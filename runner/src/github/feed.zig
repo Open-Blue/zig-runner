@@ -7,6 +7,7 @@
 //! client, its own framing) was held to the same frames by an oracle test until R6's removal pull
 //! request; `the feed's frames on the wire` keeps what that test established.
 const std = @import("std");
+const builtin = @import("builtin");
 const http = @import("http.zig");
 const net_client = @import("../net_client.zig");
 const ws_server = @import("ws_server.zig");
@@ -25,12 +26,19 @@ pub const Socket = struct {
         s.* = try openWithin(gpa, io, url, token, http.request_deadline);
     }
 
+    /// `wss://` only: the job's token goes in a header, and a cleartext feed would show it to the
+    /// network. `ws://` is allowed for the tests' own server (`ws_server`, 127.0.0.1) alone.
+    fn checkUrl(url: []const u8, allow_cleartext: bool) !void {
+        if (std.mem.startsWith(u8, url, "wss://")) return;
+        if (allow_cleartext and std.mem.startsWith(u8, url, "ws://")) return;
+        return error.NotAWebSocketUrl;
+    }
+
     /// `open`, given up at `limit` (`error.Timeout`). A feed endpoint that accepted and never answered
     /// the handshake or the upgrade held the job's start, or, opened again from `Live.run`, its end,
     /// for good (#100).
     fn openWithin(gpa: Allocator, io: std.Io, url: []const u8, token: []const u8, limit: std.Io.Duration) !Socket {
-        if (!std.mem.startsWith(u8, url, "wss://") and !std.mem.startsWith(u8, url, "ws://"))
-            return error.NotAWebSocketUrl;
+        try checkUrl(url, builtin.is_test);
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const bearer = try std.fmt.allocPrint(arena.allocator(), "Bearer {s}", .{token});
@@ -69,6 +77,16 @@ pub const Socket = struct {
 };
 
 // --- tests of `Socket` ---
+
+test "the feed is wss only: a ws:// URL is refused before anything connects" {
+    try std.testing.expectError(error.NotAWebSocketUrl, Socket.checkUrl("ws://results-receiver.example/_ws/ingest.sock", false));
+    try std.testing.expectError(error.NotAWebSocketUrl, Socket.checkUrl("https://x/_ws", false));
+    try Socket.checkUrl("wss://results-receiver.actions.githubusercontent.com/_ws/ingest.sock", false);
+    var sock: Socket = undefined;
+    // In a test the cleartext server is allowed, so refusal is shown through the check; an http URL is
+    // refused here as in production.
+    try std.testing.expectError(error.NotAWebSocketUrl, sock.open(std.testing.allocator, std.testing.io, "http://x/_ws", "tok"));
+}
 
 const Frame = ws_server.Frame;
 

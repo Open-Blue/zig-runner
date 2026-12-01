@@ -11,7 +11,13 @@ const KEEP: Duration = Duration::from_secs(3600);
 /// The least time between two reads of the bundle that a certificate unknown to the roots may cause: a server
 /// that presents a chain nobody trusts must not make every handshake read the bundle again.
 const REFRESH_AFTER_UNKNOWN: Duration = Duration::from_secs(60);
-static NATIVE: Mutex<Option<(Instant, Arc<RootCertStore>)>> = Mutex::new(None);
+/// What was read, when, and whether an unknown issuer asked for a new read (`stale`).
+struct Cached {
+    at: Instant,
+    store: Arc<RootCertStore>,
+    stale: bool,
+}
+static NATIVE: Mutex<Option<Cached>> = Mutex::new(None);
 
 /// The roots of a PEM bundle; an error names what was wrong with it.
 pub fn from_pem(pem: &[u8]) -> Result<Arc<RootCertStore>, String> {
@@ -38,9 +44,11 @@ pub fn refresh_after_unknown_issuer() -> bool {
 
 fn refresh_if_older_than(age: Duration) -> bool {
     let mut slot = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
-    match slot.as_ref() {
-        Some((at, _)) if at.elapsed() >= age => {
-            *slot = None;
+    match slot.as_mut() {
+        // The old store stays until a new one is read: a bundle that cannot be read now (a file
+        // being replaced) must not leave the runner with no roots.
+        Some(c) if c.at.elapsed() >= age => {
+            c.stale = true;
             true
         }
         // Never read: the next call reads it anyway.
@@ -49,27 +57,49 @@ fn refresh_if_older_than(age: Duration) -> bool {
     }
 }
 
-/// The system's roots.
+/// The system's roots. A read that fails keeps the roots already held (and is not tried again until
+/// they are an hour old or an unknown issuer asks, a minute later at the soonest): only the first
+/// read of all is an error.
 pub fn native() -> Result<Arc<RootCertStore>, String> {
-    let mut slot = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, store)) = slot.as_ref() {
-        if at.elapsed() < KEEP {
-            return Ok(store.clone());
+    let held = {
+        let slot = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref() {
+            Some(c) if !c.stale && c.at.elapsed() < KEEP => return Ok(c.store.clone()),
+            other => other.map(|c| c.store.clone()),
         }
+    };
+    // Read outside the lock, so other handshakes are not held for the file read, and off the
+    // runtime's worker when there is one to spare (a read of the bundle takes some milliseconds).
+    let loaded = match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(read_native),
+        _ => read_native(),
+    };
+    let mut slot = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
+    match loaded {
+        Ok(store) => {
+            *slot = Some(Cached { at: Instant::now(), store: store.clone(), stale: false });
+            Ok(store)
+        }
+        Err(why) => match held {
+            Some(store) => {
+                *slot = Some(Cached { at: Instant::now(), store: store.clone(), stale: false });
+                Ok(store)
+            }
+            None => Err(why),
+        },
     }
+}
+
+fn read_native() -> Result<Arc<RootCertStore>, String> {
     let loaded = rustls_native_certs::load_native_certs();
     let mut store = RootCertStore::empty();
     // Bundles hold certificates rustls refuses now and then (a negative serial): those are skipped.
     let (added, _ignored) = store.add_parsable_certificates(loaded.certs);
     if added == 0 {
         let why = loaded.errors.first().map(|e| e.to_string()).unwrap_or_default();
-        return Err(format!(
-            "no root certificates found (SSL_CERT_FILE, SSL_CERT_DIR, /etc/ssl/certs): {why}"
-        ));
+        return Err(format!("no root certificates found (SSL_CERT_FILE, SSL_CERT_DIR, /etc/ssl/certs): {why}"));
     }
-    let store = Arc::new(store);
-    *slot = Some((Instant::now(), store.clone()));
-    Ok(store)
+    Ok(Arc::new(store))
 }
 
 #[cfg(test)]
@@ -105,6 +135,10 @@ mod tests {
         // ...but one after it does.
         assert!(refresh_if_older_than(Duration::ZERO));
         assert_eq!(native().expect("roots").len(), 2);
+        // A bundle that cannot be read when it is asked for again keeps the roots already held.
+        std::fs::remove_file(&file).expect("remove");
+        assert!(refresh_if_older_than(Duration::ZERO));
+        assert_eq!(native().expect("the held roots, not an error").len(), 2);
         std::env::remove_var("SSL_CERT_FILE");
         *NATIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = std::fs::remove_dir_all(&dir);

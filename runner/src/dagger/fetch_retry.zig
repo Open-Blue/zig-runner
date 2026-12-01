@@ -112,9 +112,11 @@ const transient_errors = [_][]const u8{
     "DnsFailed",
     "ConnectionFailed",
     "NetworkIo",
+    // A handshake that failed or an alert the server sent that may pass (an internal error, a close);
+    // an alert that says the two cannot agree (handshake_failure, protocol_version) is `TlsProtocol`
+    // and not retried, as a certificate's error is not.
     "TlsFailed",
-    "TlsAlertCloseNotify",
-    "TlsAlertInternalError",
+    "ProxyFailed",
 };
 
 fn mentions(text: []const u8, needles: []const []const u8) bool {
@@ -141,7 +143,8 @@ pub fn transientDownload(text: []const u8) bool {
     const at = std.mem.indexOf(u8, rest, ": ") orelse return false;
     const why = std.mem.trim(u8, rest[at + 2 ..], " \r\n");
     for (transient_errors) |n| if (std.mem.eql(u8, why, n)) return true;
-    return false;
+    // A body that went quiet (`tarball.stalled_prefix`), not the whole download's 15 minutes.
+    return std.mem.startsWith(u8, why, @import("../native/tarball.zig").stalled_prefix);
 }
 
 /// The wait before attempt `attempt + 1` (`attempt` counts from 1): `base_ms` doubled for each
@@ -344,6 +347,11 @@ test "transientDownload: the client's transport errors, not a status or its own 
     try t.expect(transientDownload("could not download https://x/y: DnsFailed"));
     try t.expect(!transientDownload("could not download https://x/y: TlsUnknownIssuer"));
     try t.expect(!transientDownload("could not download https://x/y: TlsProtocol"));
+    try t.expect(transientDownload("could not download https://x/y: no data arrived for 60000 ms"));
+    try t.expect(transientDownload("could not download https://x/y: TlsFailed"));
+    try t.expect(transientDownload("could not download https://x/y: ProxyFailed"));
+    // The names the library never had (a TLS alert is `TlsFailed` or `TlsProtocol`, by its kind).
+    try t.expect(!transientDownload("could not download https://x/y: TlsAlertInternalError"));
     // A body cut short after bytes came is not told from the archive being wrong: not retried.
     try t.expect(!transientDownload("could not download https://x/y: ReadFailed"));
     // Only the error part counts: a repository named after an error is not one, and a failure

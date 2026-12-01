@@ -345,6 +345,9 @@ fn ns(d: Duration) -> u64 {
     d.as_nanos().min((UNKNOWN - 1) as u128) as u64
 }
 
+/// The most time a redirect's own body is read for, to reuse its connection.
+const REDIRECT_BODY_LIMIT: Duration = Duration::from_secs(2);
+
 fn is_redirect(s: u16) -> bool {
     matches!(s, 301 | 302 | 303 | 307 | 308)
 }
@@ -868,7 +871,11 @@ impl Client {
                 return Err((Code::Protocol, format!("a {status} redirect would send a streamed body again")));
             }
             // The redirect's own body is read (a little of it) so that its connection can be reused.
-            if let Ok(_small) = Self::drain(&mut head.incoming, 64 * 1024, spec.read_idle).await {
+            // It is read for `REDIRECT_BODY_LIMIT` at most, whatever `read_idle` says (none: for ever): a
+            // server that sends a redirect and then trickles or stalls its body must not hold the request.
+            // The connection is dropped when that ends, and the redirect followed.
+            let idle = spec.read_idle.map_or(REDIRECT_BODY_LIMIT, |d| d.min(REDIRECT_BODY_LIMIT));
+            if let Ok(Ok(_small)) = tokio::time::timeout(REDIRECT_BODY_LIMIT, Self::drain(&mut head.incoming, 64 * 1024, Some(idle))).await {
                 self.recycle(head);
             }
             target = next;
@@ -1005,6 +1012,11 @@ mod tests {
                 "/to-mapped" => ("302 Found", "Location: http://[::ffff:169.254.169.254]/\r\n".into(), vec![]),
                 "/to-short-loopback" => ("302 Found", "Location: http://127.1:1/\r\n".into(), vec![]),
                 "/to-http" => ("302 Found", format!("Location: http://127.0.0.1:{port}/echo\r\n"), vec![]),
+                "/redirect-stall" => {
+                    // A redirect that promises a body and sends none.
+                    let _ = r.get_mut().write_all(b"HTTP/1.1 302 Found\r\nLocation: /echo\r\nContent-Length: 1000\r\n\r\n").await;
+                    continue;
+                }
                 "/big" => ("200 OK", String::new(), vec![b'x'; 100_000]),
                 "/close" => ("200 OK", "Connection: close\r\n".into(), b"bye".to_vec()),
                 "/nothing" => ("204 No Content", String::new(), vec![]),
@@ -1315,6 +1327,18 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_redirect_whose_body_never_comes_is_followed_after_the_bound_not_waited_for() {
+        let s = server(opts()).await;
+        let c = client("", Proxy::default());
+        let started = Instant::now();
+        // read_idle is none (no limit asked): the redirect's body is still bounded.
+        let d = c.run(spec(Method::GET, format!("http://127.0.0.1:{}/redirect-stall", s.port))).await.ok().unwrap();
+        assert_eq!(text(&d), "GET -  ua=zr-test/1");
+        assert_eq!(d.timings.redirects, 1);
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tls_trusts_the_given_roots_and_says_why_it_does_not() {
         let s = server(Opts { tls: true, ..opts() }).await;
         let url = format!("https://localhost:{}/echo", s.port);
@@ -1460,10 +1484,13 @@ mod tests {
     #[test]
     fn a_tls_failure_of_the_link_is_told_from_one_the_peer_broke_for_good() {
         let wrap = |e: rustls::Error| std::io::Error::other(e);
-        // An alert, or the connection going in the handshake: a flaky network's, tried again by callers.
-        assert_eq!(tls_kind(&wrap(rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure))), Code::TlsFailed);
+        // An alert of the server's own trouble, or the connection going in the handshake: a flaky
+        // network's, tried again by callers.
+        assert_eq!(tls_kind(&wrap(rustls::Error::AlertReceived(rustls::AlertDescription::InternalError))), Code::TlsFailed);
         assert_eq!(tls_kind(&std::io::Error::from(std::io::ErrorKind::UnexpectedEof)), Code::TlsFailed);
-        // No shared version or cipher, or garbage records: not.
+        // No shared version or cipher (a handshake_failure or protocol_version alert from the server
+        // too: the same hello gets the same answer on every try), or garbage records: not.
+        assert_eq!(tls_kind(&wrap(rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure))), Code::TlsProtocol);
         assert_eq!(tls_kind(&wrap(rustls::Error::General("no shared cipher".into()))), Code::TlsProtocol);
         assert_eq!(tls_kind(&wrap(rustls::Error::PeerIncompatible(rustls::PeerIncompatible::Tls12NotOffered))), Code::TlsProtocol);
     }
