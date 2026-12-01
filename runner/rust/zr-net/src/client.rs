@@ -61,6 +61,83 @@ pub enum Code {
     /// version or cipher with us produces. Not a flaky link's failure (alerts and EOF are `TlsFailed`), so a caller
     /// does not try again.
     TlsProtocol = 21,
+    /// The address a connection would go to is one the request refuses (`Deny`): nothing was sent to it.
+    AddressRefused = 22,
+}
+
+/// Address classes a request refuses to connect to, checked on the address the socket is about to be
+/// connected to, on every hop of a redirect chain (so `127.1`, `2130706433`, a name that resolves to
+/// one, and a redirect to one are all caught). IPv4 embedded in an IPv6 address (mapped, compatible,
+/// NAT64 `64:ff9b::/96`, 6to4) is judged as the IPv4 it carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Deny(pub u8);
+
+impl Deny {
+    pub const NONE: Deny = Deny(0);
+    /// Loopback (127/8, ::1) and the unspecified address (0/8, ::).
+    pub const LOOPBACK: u8 = 1;
+    /// Link-local (169.254/16, fe80::/10), which includes the cloud metadata endpoints.
+    pub const LINK_LOCAL: u8 = 2;
+    /// Private ranges: RFC1918, CGNAT 100.64/10 (tailnets), unique-local fc00::/7 (fd00:ec2::254 too).
+    pub const PRIVATE: u8 = 4;
+    pub const LOCAL: Deny = Deny(Self::LOOPBACK | Self::LINK_LOCAL);
+
+    pub fn on(self) -> bool {
+        self.0 != 0
+    }
+
+    /// Why `ip` is refused, or None.
+    pub fn refuses(self, ip: std::net::IpAddr) -> Option<&'static str> {
+        use std::net::IpAddr;
+        match ip {
+            IpAddr::V4(v) => self.refuses_v4(v),
+            IpAddr::V6(v) => {
+                let s = v.segments();
+                let [a, b, c, d, e, f, g, h] = s;
+                let embedded = if (a, b, c, d, e) == (0, 0, 0, 0, 0) && (f == 0xffff || (f == 0 && (g, h) != (0, 0) && (g, h) != (0, 1))) {
+                    // ::ffff:a.b.c.d (mapped) and ::a.b.c.d (compatible; ::1 stays the IPv6 loopback)
+                    Some(std::net::Ipv4Addr::new((g >> 8) as u8, g as u8, (h >> 8) as u8, h as u8))
+                } else if (a, b, c, d, e, f) == (0x64, 0xff9b, 0, 0, 0, 0) {
+                    // NAT64 64:ff9b::a.b.c.d
+                    Some(std::net::Ipv4Addr::new((g >> 8) as u8, g as u8, (h >> 8) as u8, h as u8))
+                } else if a == 0x2002 {
+                    // 6to4 2002:a.b.c.d::
+                    Some(std::net::Ipv4Addr::new((b >> 8) as u8, b as u8, (c >> 8) as u8, c as u8))
+                } else {
+                    None
+                };
+                if let Some(v4) = embedded {
+                    if let Some(w) = self.refuses_v4(v4) {
+                        return Some(w);
+                    }
+                }
+                if v.is_unspecified() || v.is_loopback() {
+                    return (self.0 & Self::LOOPBACK != 0).then_some("loopback or unspecified");
+                }
+                if s[0] & 0xffc0 == 0xfe80 {
+                    return (self.0 & Self::LINK_LOCAL != 0).then_some("link-local");
+                }
+                if s[0] & 0xfe00 == 0xfc00 {
+                    return (self.0 & Self::PRIVATE != 0).then_some("private (unique-local)");
+                }
+                None
+            }
+        }
+    }
+
+    fn refuses_v4(self, v: std::net::Ipv4Addr) -> Option<&'static str> {
+        let o = v.octets();
+        if o[0] == 0 || o[0] == 127 {
+            return (self.0 & Self::LOOPBACK != 0).then_some("loopback or unspecified");
+        }
+        if o[0] == 169 && o[1] == 254 {
+            return (self.0 & Self::LINK_LOCAL != 0).then_some("link-local");
+        }
+        if v.is_private() || (o[0] == 100 && o[1] & 0xc0 == 64) {
+            return (self.0 & Self::PRIVATE != 0).then_some("private or shared (RFC1918, CGNAT)");
+        }
+        None
+    }
 }
 
 pub type Fail = (Code, String);
@@ -104,6 +181,7 @@ struct Key {
     https: bool,
     host: String,
     port: u16,
+    deny: Deny,
     proxy: Option<(String, u16)>,
 }
 
@@ -132,6 +210,8 @@ pub struct Spec {
     /// A connection made for this request, not one the pool kept (a streamed body sent again after a
     /// kept connection turned out to be dead).
     pub fresh: bool,
+    /// Addresses not connected to, on every hop (none for most requests).
+    pub deny: Deny,
 }
 
 /// A response whose head has been read: its body is still on the connection.
@@ -301,7 +381,7 @@ impl Client {
     }
 
     /// TCP to `host:port`: resolved (timed), each address tried in turn (timed together).
-    async fn tcp(&self, host: &str, port: u16, t: &mut (u64, u64)) -> Result<TcpStream, Fail> {
+    async fn tcp(&self, host: &str, port: u16, deny: Deny, t: &mut (u64, u64)) -> Result<TcpStream, Fail> {
         let started = Instant::now();
         let addrs: Vec<SocketAddr> = match host.parse::<std::net::IpAddr>() {
             Ok(ip) => vec![SocketAddr::new(ip, port)],
@@ -317,6 +397,11 @@ impl Client {
         let started = Instant::now();
         let mut last: Fail = (Code::ConnectFailed, String::new());
         for a in addrs {
+            // The address about to be connected to, whatever form the URL or the name's answer had.
+            if let Some(why) = deny.refuses(a.ip()) {
+                last = (Code::AddressRefused, format!("{host}: {} is {why}, which this request does not connect to", a.ip()));
+                continue;
+            }
             match tokio::time::timeout(self.settings.connect_timeout, TcpStream::connect(a)).await {
                 Ok(Ok(s)) => {
                     tune(&s);
@@ -339,21 +424,40 @@ impl Client {
     /// and the TLS handshake's (`UNKNOWN` where there was none). The HTTP client and the WebSocket
     /// (`ws.rs`) both connect here, so the proxy, roots, timeouts and socket options are one policy.
     pub(crate) async fn transport(&self, target: &Target, via: Option<&crate::proxy::Target>) -> Result<(Stream, (u64, u64), u64), Fail> {
-        match self.transport_once(target, via).await {
+        self.transport_deny(target, via, Deny::NONE).await
+    }
+
+    /// `transport` that does not connect to the addresses `deny` names. Through a proxy the proxy's
+    /// address is what is connected to, so the target's is resolved here and checked as well (best
+    /// effort: the proxy resolves again itself).
+    pub(crate) async fn transport_deny(&self, target: &Target, via: Option<&crate::proxy::Target>, deny: Deny) -> Result<(Stream, (u64, u64), u64), Fail> {
+        match self.transport_once(target, via, deny).await {
             // The system's roots may have been updated since they were read (a CA added after the
             // runner started): they are read again, at most once a minute, and the connection is
             // made once more. A certificate the new roots do not know is the same error again.
-            Err((Code::TlsUnknownIssuer, _)) if self.settings.roots_pem.is_empty() && roots::refresh_after_unknown_issuer() => self.transport_once(target, via).await,
+            Err((Code::TlsUnknownIssuer, _)) if self.settings.roots_pem.is_empty() && roots::refresh_after_unknown_issuer() => self.transport_once(target, via, deny).await,
             r => r,
         }
     }
 
-    async fn transport_once(&self, target: &Target, via: Option<&crate::proxy::Target>) -> Result<(Stream, (u64, u64), u64), Fail> {
+    async fn transport_once(&self, target: &Target, via: Option<&crate::proxy::Target>, deny: Deny) -> Result<(Stream, (u64, u64), u64), Fail> {
         let mut t = (UNKNOWN, UNKNOWN);
+        if via.is_some() && deny.on() {
+            // The proxy's own address is the proxy's business; the target is checked by name here.
+            let addrs: Vec<SocketAddr> = match target.host.parse::<std::net::IpAddr>() {
+                Ok(ip) => vec![SocketAddr::new(ip, target.port)],
+                Err(_) => tokio::net::lookup_host((target.host.as_str(), target.port)).await.map_err(|e| (Code::Dns, format!("{}: {e}", target.host)))?.collect(),
+            };
+            for a in addrs {
+                if let Some(why) = deny.refuses(a.ip()) {
+                    return Err((Code::AddressRefused, format!("{}: {} is {why}, which this request does not connect to", target.host, a.ip())));
+                }
+            }
+        }
         let mut tls_ns = UNKNOWN;
         let mut stream: Stream = match via {
-            Some(p) => Box::new(self.tcp(&p.host, p.port, &mut t).await.map_err(|(c, m)| (if c == Code::Dns || c == Code::ConnectRefused || c == Code::ConnectTimeout { c } else { Code::Proxy }, format!("proxy {}:{}: {m}", p.host, p.port)))?),
-            None => Box::new(self.tcp(&target.host, target.port, &mut t).await?),
+            Some(p) => Box::new(self.tcp(&p.host, p.port, Deny::NONE, &mut t).await.map_err(|(c, m)| (if c == Code::Dns || c == Code::ConnectRefused || c == Code::ConnectTimeout { c } else { Code::Proxy }, format!("proxy {}:{}: {m}", p.host, p.port)))?),
+            None => Box::new(self.tcp(&target.host, target.port, deny, &mut t).await?),
         };
         if let (Some(p), true) = (via, target.https) {
             // CONNECT: the tunnel to the target, whose TLS then runs inside it.
@@ -394,8 +498,8 @@ impl Client {
     }
 
     /// A new connection for `key`: through the proxy when there is one, TLS when the target is https.
-    async fn connect(&self, target: &Target, via: Option<&crate::proxy::Target>) -> Result<(Idle, bool), Fail> {
-        let (stream, t, tls_ns) = self.transport(target, via).await?;
+    async fn connect(&self, target: &Target, via: Option<&crate::proxy::Target>, deny: Deny) -> Result<(Idle, bool), Fail> {
+        let (stream, t, tls_ns) = self.transport_deny(target, via, deny).await?;
         // A read buffer of one fixed size: hyper's adaptive one grows to hundreds of KiB, and each
         // chunk of that size is a fresh mapping (musl's malloc maps what is over 128 KiB), faulted in
         // and returned for every read of a big download; 64 KiB is reused from the heap.
@@ -434,11 +538,11 @@ impl Client {
     #[allow(clippy::too_many_arguments)]
     async fn once(&self, target: &Target, method: &Method, headers: &[(HeaderName, HeaderValue)], body: &Payload, spec: &Spec, t: &mut Timings, again: bool) -> Result<Head, Fail> {
         let via = self.settings.proxy.for_url(target.https, &target.host, target.port).cloned();
-        let key = Key { https: target.https, host: target.host.clone(), port: target.port, proxy: via.as_ref().map(|p| (p.host.clone(), p.port)) };
+        let key = Key { https: target.https, host: target.host.clone(), port: target.port, deny: spec.deny, proxy: via.as_ref().map(|p| (p.host.clone(), p.port)) };
         let kept = if spec.fresh { None } else { self.take(&key) };
         let (mut idle, reused) = match kept {
             Some(i) => (i, true),
-            None => self.connect(target, via.as_ref()).await?,
+            None => self.connect(target, via.as_ref(), spec.deny).await?,
         };
         t.reused = reused;
         // A reused connection has no DNS, connect or TLS of its own to report.
@@ -500,7 +604,7 @@ impl Client {
         Box::pin(async move {
         // The pool entry for this key is dropped with the dead connection; a new one is made by
         // taking nothing: `once` with an empty pool would loop, so connect here and put it in.
-        let key = Key { https: target.https, host: target.host.clone(), port: target.port, proxy: via.map(|p| (p.host.clone(), p.port)) };
+        let key = Key { https: target.https, host: target.host.clone(), port: target.port, deny: spec.deny, proxy: via.map(|p| (p.host.clone(), p.port)) };
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         self.once(target, method, headers, body, spec, t, true).await
         })
@@ -781,6 +885,9 @@ mod tests {
                 "/see-other" => ("303 See Other", "Location: /echo\r\n".into(), vec![]),
                 "/temporary" => ("307 Temporary Redirect", "Location: /echo\r\n".into(), vec![]),
                 "/loop" => ("302 Found", "Location: /loop\r\n".into(), vec![]),
+                "/to-metadata" => ("302 Found", "Location: http://169.254.169.254/latest/meta-data/\r\n".into(), vec![]),
+                "/to-mapped" => ("302 Found", "Location: http://[::ffff:169.254.169.254]/\r\n".into(), vec![]),
+                "/to-short-loopback" => ("302 Found", "Location: http://127.1:1/\r\n".into(), vec![]),
                 "/to-http" => ("302 Found", format!("Location: http://127.0.0.1:{port}/echo\r\n"), vec![]),
                 "/big" => ("200 OK", String::new(), vec![b'x'; 100_000]),
                 "/close" => ("200 OK", "Connection: close\r\n".into(), b"bye".to_vec()),
@@ -852,7 +959,7 @@ mod tests {
     }
 
     fn spec(method: Method, url: String) -> Spec {
-        Spec { method, url, headers: vec![], body: Payload::Bytes(Bytes::new()), max_redirects: 3, max_response: 1 << 20, first_byte: None, read_idle: None, fresh: false }
+        Spec { method, url, headers: vec![], body: Payload::Bytes(Bytes::new()), max_redirects: 3, max_response: 1 << 20, first_byte: None, read_idle: None, fresh: false, deny: Deny::NONE }
     }
 
     fn auth() -> Vec<(HeaderName, HeaderValue)> {
@@ -954,6 +1061,73 @@ mod tests {
         let mut sp = spec(Method::GET, url("127.0.0.1", "/same"));
         sp.max_redirects = 0;
         assert_eq!(c.run(sp).await.err().map(|e| e.0 .0), Some(Code::TooManyRedirects));
+    }
+
+    fn ip(s: &str) -> std::net::IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn deny_classifies_every_form_of_a_refused_address() {
+        let local = Deny::LOCAL;
+        for refused in [
+            "127.0.0.1", "127.255.255.254", "0.0.0.0", "0.1.2.3", "169.254.169.254", "169.254.0.1", "::1", "::", "fe80::1", "febf::1",
+            // embedded IPv4: mapped, compatible, NAT64, 6to4
+            "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::127.0.0.1", "::a9fe:a9fe", "64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "2002:7f00:1::", "2002:a9fe:a9fe::1",
+        ] {
+            assert!(local.refuses(ip(refused)).is_some(), "{refused} must be refused");
+        }
+        for allowed in ["93.184.216.34", "1.1.1.1", "2606:4700::1111", "10.0.0.1", "192.168.1.1", "100.64.0.1", "fd00:ec2::254", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::1", "fec0::1"] {
+            assert!(local.refuses(ip(allowed)).is_none(), "{allowed} is not local");
+        }
+        // The private set: RFC1918, CGNAT (tailnets), unique-local (the EC2 IPv6 metadata address is one).
+        let all = Deny(Deny::LOCAL.0 | Deny::PRIVATE);
+        for refused in ["10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1", "100.64.0.1", "100.127.255.255", "fd00:ec2::254", "fd7a:115c:a1e0::1", "::ffff:10.1.1.1", "64:ff9b::a00:1", "::ffff:100.100.100.100"] {
+            assert!(all.refuses(ip(refused)).is_some(), "{refused} must be refused");
+        }
+        for allowed in ["172.15.255.255", "172.32.0.1", "100.63.255.255", "100.128.0.1", "8.8.8.8", "2606:4700::1111"] {
+            assert!(all.refuses(ip(allowed)).is_none(), "{allowed} is public");
+        }
+        assert!(Deny::NONE.refuses(ip("127.0.0.1")).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deny_refuses_the_connected_address_of_every_hop_and_any_written_form() {
+        let s = server(opts()).await;
+        let c = client("", Proxy::default());
+        // Loopback is the test server's own address: a request that refuses it never reaches it.
+        let mut sp = spec(Method::GET, format!("http://127.0.0.1:{}/echo", s.port));
+        sp.deny = Deny::LOCAL;
+        assert_eq!(c.run(sp).await.err().map(|e| e.0 .0), Some(Code::AddressRefused));
+        assert_eq!(s.hits.load(Ordering::SeqCst), 0, "nothing reached the server");
+        // Other written forms of 127.0.0.1 (the C library's inet_aton forms) and a name for it.
+        for host in ["127.1", "2130706433", "0x7f.1", "0177.0.0.1", "localhost", "[::1]", "[::ffff:7f00:1]", "0"] {
+            let mut sp = spec(Method::GET, format!("http://{host}:{}/echo", s.port));
+            sp.deny = Deny::LOCAL;
+            let Err(((code, m), _)) = c.run(sp).await else { panic!("{host} must not connect") };
+            assert!(code == Code::AddressRefused || code == Code::Dns, "{host}: {code:?} {m}");
+        }
+        assert_eq!(s.hits.load(Ordering::SeqCst), 0);
+        // A hop that is allowed (loopback not refused here) redirecting to link-local, to a mapped
+        // form of it, or to 127.1: refused at the second hop, with the first one counted.
+        for path in ["/to-metadata", "/to-mapped"] {
+            let mut sp = spec(Method::GET, format!("http://127.0.0.1:{}{path}", s.port));
+            sp.deny = Deny(Deny::LINK_LOCAL);
+            let Err(((code, m), t)) = c.run(sp).await else { panic!("{path} must be refused") };
+            assert_eq!((code, t.redirects), (Code::AddressRefused, 1), "{path}: {m}");
+            assert!(m.contains("link-local"), "{m}");
+        }
+        let mut sp = spec(Method::GET, format!("http://127.0.0.1:{}/to-short-loopback", s.port));
+        sp.deny = Deny(Deny::LOOPBACK);
+        assert_eq!(c.run(sp).await.err().map(|e| e.0 .0), Some(Code::AddressRefused));
+        // The same chain without the flag still follows (the redirect to 169.254.169.254 would time out,
+        // so only its refusal is asserted for the denying clients above); a plain request is unaffected.
+        let d = c.run(spec(Method::GET, format!("http://127.0.0.1:{}/echo", s.port))).await.ok().unwrap();
+        assert_eq!(d.status, 200);
+        // A connection kept for a request without the denial is not used by one with it.
+        let mut sp = spec(Method::GET, format!("http://127.0.0.1:{}/echo", s.port));
+        sp.deny = Deny::LOCAL;
+        assert_eq!(c.run(sp).await.err().map(|e| e.0 .0), Some(Code::AddressRefused));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

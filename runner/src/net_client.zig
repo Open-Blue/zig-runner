@@ -51,6 +51,8 @@ const RequestSpec = extern struct {
 const flag_stream_response = 1;
 const flag_stream_request = 2;
 const flag_fresh = 4;
+const flag_deny_local = 8;
+const flag_deny_private = 16;
 
 const Info = extern struct {
     @"error": i32,
@@ -113,6 +115,8 @@ pub const Error = error{
     WebSocketRefused,
     /// A WebSocket that ended (the peer closed it, or the connection was lost) before what was asked of it.
     WebSocketClosed,
+    /// The address a connection would go to is one `Options.deny` refuses; nothing was sent to it.
+    AddressRefused,
 } || Allocator.Error || Io.Cancelable;
 
 fn errorOf(code: i32) Error {
@@ -137,6 +141,7 @@ fn errorOf(code: i32) Error {
         19 => error.StaleConnection,
         20 => error.WebSocketRefused,
         21 => error.TlsProtocol,
+        22 => error.AddressRefused,
         else => error.NetworkIo,
     };
 }
@@ -178,6 +183,11 @@ pub const Body = struct {
     writeFn: *const fn (body: *const Body, w: *std.Io.Writer) anyerror!void,
 };
 
+/// What a request must not connect to: `local` is loopback, the unspecified address and link-local
+/// (cloud metadata), in every written form and as IPv4 embedded in IPv6; `private` adds RFC1918,
+/// CGNAT (tailnets) and unique-local ranges.
+pub const Deny = enum { none, local, private };
+
 pub const Options = struct {
     method: std.http.Method = .GET,
     url: []const u8,
@@ -205,6 +215,9 @@ pub const Options = struct {
     log: bool = true,
     /// Which attempt this is, for the line's `retry`.
     retry: u32 = 0,
+    /// Addresses the call does not connect to, judged on the address each hop's socket is connected
+    /// to (the first request and every redirect): a request whose URL a repository chose.
+    deny: Deny = .none,
     /// Roots (PEM) that replace the system's, for the client this call creates. Tests.
     roots_pem: []const u8 = "",
 };
@@ -349,6 +362,11 @@ const Live = struct {
         if (stream) flags |= flag_stream_response;
         if (opts.upload != null) flags |= flag_stream_request;
         if (opts.fresh) flags |= flag_fresh;
+        switch (opts.deny) {
+            .none => {},
+            .local => flags |= flag_deny_local,
+            .private => flags |= flag_deny_local | flag_deny_private,
+        }
         const spec: RequestSpec = .{
             .method = method.ptr,
             .method_len = method.len,
@@ -1040,6 +1058,30 @@ test "fetch: a request nobody answers is given up at its deadline, and cancellin
     const cancelled_at = Io.Clock.awake.now(io);
     try std.testing.expectError(error.Canceled, f.cancel(io));
     try std.testing.expect(cancelled_at.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 5_000);
+}
+
+test "fetch with deny: loopback in any written form is not connected to, and nothing reaches the server" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var server: testserver.Server = undefined;
+    try server.start();
+    defer server.stop();
+    const io = std.testing.io;
+    var buf: [96]u8 = undefined;
+    for ([_][]const u8{ "127.0.0.1", "127.1", "2130706433", "0x7f.1", "localhost", "[::1]", "[::ffff:127.0.0.1]" }) |host| {
+        const url = try std.fmt.bufPrint(&buf, "http://{s}:{d}/blob/10", .{ host, server.port });
+        for ([_]Deny{ .local, .private }) |deny| {
+            const r = fetch(arena, io, .{ .url = url, .deny = deny, .deadline = .fromSeconds(10) });
+            std.testing.expectError(error.AddressRefused, r) catch |e| {
+                std.debug.print("host {s}: {any}\n", .{ host, r });
+                return e;
+            };
+        }
+    }
+    // Without it the same request is answered (the flag is per request).
+    const ok = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/blob/10", .{server.port});
+    try std.testing.expectEqual(std.http.Status.ok, (try fetch(arena, io, .{ .url = ok })).status);
 }
 
 test "fetch with no deadline waits as long as it is let, and a cancel ends it at once" {

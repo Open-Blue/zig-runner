@@ -449,7 +449,10 @@ const Planning = struct {
     fn fetch(i: *dockerfile.Context, arena: Allocator, url: []const u8) anyerror!dockerfile.Fetched {
         const p: *Planning = @fieldParentPtr("context_iface", i);
         if (!p.digests) return .{ .file = "", .digest = @splat('0') };
-        const res = try net_client.fetch(arena, p.b.io, .{ .url = url, .max_response = max_add_bytes });
+        // The URL is the action repository's, which the job does not trust: the host's own services
+        // (loopback), cloud metadata (link-local) and, unless allowed, its private network are not
+        // fetched, whatever form the address is written in or a redirect leads to.
+        const res = try net_client.fetch(arena, p.b.io, .{ .url = url, .max_response = max_add_bytes, .deny = addDeny(p.b.add_allow_private) });
         if (res.status != .ok) return error.BadStatus;
         var sum: [32]u8 = undefined;
         Sha256.hash(res.body, &sum, .{});
@@ -459,6 +462,11 @@ const Planning = struct {
         return .{ .file = file, .digest = hex };
     }
 };
+
+/// What an `ADD <url>` does not connect to (`RUNNER_NATIVE_ADD_ALLOW_PRIVATE`).
+fn addDeny(allow_private: bool) net_client.Deny {
+    return if (allow_private) .local else .private;
+}
 
 /// The most an `ADD` of a URL downloads, held in memory whole.
 const max_add_bytes = 256 << 20;
@@ -1181,4 +1189,9 @@ test "on a root runner, a Docker action as the image's USER writes the workspace
         for (res2.steps) |st| try std.testing.expectEqual(dagger.Outcome.success, st.outcome);
         try std.testing.expect(std.mem.indexOf(u8, w2.written(), "wrote its output") != null);
     }
+}
+
+test "an ADD's URL is not fetched from loopback, link-local or, unless allowed, private addresses" {
+    try std.testing.expectEqual(net_client.Deny.private, addDeny(false));
+    try std.testing.expectEqual(net_client.Deny.local, addDeny(true));
 }

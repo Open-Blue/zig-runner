@@ -1,0 +1,3 @@
+kind: Security
+body: 'A Docker action''s Dockerfile ADD of a URL no longer connects to loopback, link-local (cloud metadata) or, by default, private addresses: the check is on the address each hop of the request connects to, so 127.1, 2130706433, IPv4-mapped and NAT64 forms, names and redirects to them are refused; RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1 allows the private ranges'
+time: 2026-12-01T08:55:37.550334909-05:00
