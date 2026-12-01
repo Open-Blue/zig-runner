@@ -55,6 +55,8 @@ pub const Server = struct {
     refuse: std.atomic.Value(u32) = .init(0),
     /// The same for manifest requests that are not a HEAD.
     refuse_get: std.atomic.Value(u32) = .init(0),
+    /// The same for manifest HEADs alone.
+    refuse_head: std.atomic.Value(u32) = .init(0),
     requests: std.atomic.Value(u32) = .init(0),
     /// Of `requests`, the HEADs (a tag's digest asked for, not its manifest).
     heads: std.atomic.Value(u32) = .init(0),
@@ -181,7 +183,7 @@ fn answer(s: *Server, conn: Io.net.Stream) bool {
             _ = s.limited.fetchSub(1, .acq_rel);
             return respond(s, out, "429 Too Many Requests", "Retry-After: 1\r\n", "application/json", "{\"errors\":[{\"code\":\"TOOMANYREQUESTS\"}]}");
         }
-        const refused = if (s.refuse.load(.acquire) != 0) s.refuse.load(.acquire) else if (!head_request) s.refuse_get.load(.acquire) else 0;
+        const refused = if (s.refuse.load(.acquire) != 0) s.refuse.load(.acquire) else if (!head_request) s.refuse_get.load(.acquire) else s.refuse_head.load(.acquire);
         if (std.mem.indexOf(u8, path, "/manifests/") != null and refused != 0) {
             var sb: [32]u8 = undefined;
             const line = std.fmt.bufPrint(&sb, "{d} Refused", .{refused}) catch return false;
@@ -554,16 +556,88 @@ test "native oci pull: a registry that cannot answer is covered for the maximum 
     try testing.expectEqualStrings(one.index, back.digest);
     try testing.expect(back.reused == null);
 
-    // The tag moves and the manifest fetch fails after the HEAD saw it: the old digest still runs
-    // (availability), and the reason says the tag has moved and to what.
+    // The tag moves and the manifest fetch fails after the HEAD saw it: the old digest does NOT run
+    // (the registry said the tag names another image now); the job fails and the reason says so.
     server.setRoutes(&two.routes);
     server.refuse_get.store(503, .release);
-    const moved = try pullStale(arena, store, ref, 0, 2000, &why);
-    try testing.expectEqualStrings(one.index, moved.digest);
-    try testing.expect(std.mem.indexOf(u8, moved.reused.?, "has moved to") != null);
-    try testing.expect(std.mem.indexOf(u8, moved.reused.?, two.index) != null);
+    try testing.expectError(error.HttpStatus, pullStale(arena, store, ref, 0, 2000, &why));
+    try testing.expect(std.mem.indexOf(u8, why, "has moved to") != null);
+    try testing.expect(std.mem.indexOf(u8, why, two.index) != null);
+    try testing.expect(std.mem.indexOf(u8, why, "is not run for a tag that has moved") != null);
     server.refuse_get.store(0, .release);
     try testing.expectEqualStrings(two.index, (try pullStale(arena, store, ref, 0, 2000, &why)).digest);
+}
+
+test "native oci pull: a HEAD that fails is no verdict: the manifest is asked once, and only a 429 or a GET that fails too falls back" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store: Store = .{ .root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena) };
+    const one = try tinyImage(arena, "test/img", "t", "one");
+    const two = try tinyImage(arena, "test/img", "t", "two");
+    var server: Server = .{ .routes = one.routes };
+    try server.start();
+    defer server.stop();
+    const ref = try server.image(arena, "test/img:t");
+    var why: []const u8 = "";
+    _ = try pullTag(arena, store, ref, 300, &why);
+
+    // HEAD answers 503, the tag has moved, the GET works: the new image, not the stored one.
+    server.setRoutes(&two.routes);
+    server.refuse_head.store(503, .release);
+    var before = mark(&server);
+    const got = try pullTag(arena, store, ref, 0, &why);
+    try testing.expectEqualStrings(two.index, got.digest);
+    try testing.expect(got.reused == null);
+    // One HEAD, then a manifest GET (the index, and its image's manifest and blobs after).
+    try testing.expectEqual(@as(u32, 1), since(&server, before)[1]);
+    try testing.expect(since(&server, before)[0] > 1);
+
+    // The same with the HEAD answering nothing at all (a status of 0).
+    server.refuse_head.store(0, .release);
+    server.setRoutes(&one.routes);
+    _ = try pullTag(arena, store, ref, 0, &why);
+    server.setRoutes(&two.routes);
+
+    // HEAD 503 and GET 503: the registry cannot answer, the stored image stands in.
+    server.refuse.store(503, .release);
+    const down = try pullTag(arena, store, ref, 0, &why);
+    try testing.expect(down.reused != null);
+    server.refuse.store(0, .release);
+
+    // HEAD 429: the stored image at once, with no GET (a GET counts against the limit).
+    server.limited.store(1, .release);
+    before = mark(&server);
+    const limited = try pullTag(arena, store, ref, 0, &why);
+    try testing.expect(limited.reused != null);
+    try testing.expectEqual(@as(u32, 1), since(&server, before)[0]);
+    server.limited.store(0, .release);
+
+    // A refusal for good (403) is an error, never the stored image; a HEAD alone refused with it is
+    // no verdict, and the GET decides.
+    server.refuse.store(403, .release);
+    try testing.expectError(error.HttpStatus, pullTag(arena, store, ref, 0, &why));
+    server.refuse.store(0, .release);
+    server.refuse_head.store(403, .release);
+    try testing.expectEqualStrings(two.index, (try pullTag(arena, store, ref, 0, &why)).digest);
+}
+
+test "native oci registry: what is not the registry's failure is not unavailability" {
+    var c: registry_api.Client = undefined;
+    c.status = 0;
+    inline for (.{ error.Canceled, error.OutOfMemory, error.TlsUnknownIssuer, error.TlsCertificateExpired, error.TlsNameMismatch, error.TlsCertificate }) |e|
+        try testing.expect(!c.unavailable(e));
+    inline for (.{ error.ConnectionRefused, error.Timeout, error.DnsFailed, error.TlsFailed, error.NetworkIo }) |e|
+        try testing.expect(c.unavailable(e));
+    c.status = 503;
+    try testing.expect(c.unavailable(error.HttpStatus));
+    try testing.expect(!c.unavailable(error.Canceled));
+    c.status = 404;
+    try testing.expect(!c.unavailable(error.NotFound));
+    c.status = 429;
+    try testing.expect(c.unavailable(error.HttpStatus));
 }
 
 test "native oci pull: a registry that answers 429 gives the last known digest; a first pull waits out Retry-After" {
