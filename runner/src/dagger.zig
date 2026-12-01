@@ -72,7 +72,7 @@ const Allocator = std.mem.Allocator;
 /// (renovate.json), and CI checks on every pull request that it is still an index for both
 /// (.github/scripts/ubuntu-pin.sh), which prints the digest too.
 pub const default_image = "ubuntu:24.04" ++
-    "@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852";
+    "@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b";
 /// The default image's name, which a workflow's `container:` or the config's image may give:
 /// `resolveImage` makes it the pinned image, so it is provisioned and keyed as the default is.
 const default_image_name = default_image[0..std.mem.indexOfScalar(u8, default_image, '@').?];
