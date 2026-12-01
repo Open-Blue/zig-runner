@@ -14,7 +14,7 @@ set -euo pipefail
 
 dir=${1:?usage: native-service-images.sh <dir>}
 images=(
-	"postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71"
+	"postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f"
 	"redis:8-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483"
 )
 as_root=()
