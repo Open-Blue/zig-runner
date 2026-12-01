@@ -355,7 +355,7 @@ RUNNER_NATIVE_IMAGES_MAX_MB=8192                  # default; images', rootfs' an
 RUNNER_NATIVE_MIN_FREE_PCT=10                     # default; the disk's floor, 0 for none ("Eviction")
 RUNNER_NATIVE_ROOTLESS=0                          # default; 1 for a rootless runner
 RUNNER_NATIVE_DEFER_COLLECT=true                  # default; false runs a job's store upkeep before its end returns
-RUNNER_NATIVE_SETTLE_WINDOW_MS=0                  # default (off: each job's last layer synced on its own); 100 batches, being measured (#521)
+RUNNER_NATIVE_SETTLE_WINDOW_MS=0                  # default (off: each job's last layer synced on its own); 100 batches, being measured (#521); at most 1000, more is lowered to it
 RUNNER_NATIVE_IDMAPPED_UPPER=true                 # default; false shifts each layer's ids with a
                                                   # walk instead of writing them through an
                                                   # idmapped upper ("The canonical ids")

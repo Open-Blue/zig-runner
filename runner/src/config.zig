@@ -492,6 +492,12 @@ pub const Config = struct {
         if (!native_publish.validAddresses(c.native_port_addresses)) return error.InvalidNativePortAddresses;
         if (native_publish.parseRange(c.native_port_range) == null) return error.InvalidNativePortRange;
         if (c.native_subid_base < NativeBackend.min_subid_base) return error.InvalidNativeSubidBase;
+        // A window is a pause in every job's end, while it waits for jobs that may not come: a day's
+        // worth of it is a typo, not a setting.
+        if (c.native_settle_window_ms > NativeBackend.max_settle_window_ms) {
+            std.log.warn("config: RUNNER_NATIVE_SETTLE_WINDOW_MS={d} is over the most allowed, {d}; using {d}", .{ c.native_settle_window_ms, NativeBackend.max_settle_window_ms, NativeBackend.max_settle_window_ms });
+            c.native_settle_window_ms = NativeBackend.max_settle_window_ms;
+        }
         if (c.native_cgroup.len > 0 and !std.mem.eql(u8, c.native_cgroup, "self") and
             !std.mem.eql(u8, c.native_cgroup, "none") and !native_cgroup.within(c.native_cgroup))
             return error.InvalidNativeCgroup;
@@ -1297,6 +1303,12 @@ test "the native subnet and ids: defaults, and values that are refused" {
     try std.testing.expectEqual(NativeBackend.default_settle_window_ms, (try Config.load(&env, &.{"runner"})).native_settle_window_ms);
     try env.put("RUNNER_NATIVE_SETTLE_WINDOW_MS", "0");
     try std.testing.expectEqual(@as(u32, 0), (try Config.load(&env, &.{"runner"})).native_settle_window_ms);
+    try env.put("RUNNER_NATIVE_SETTLE_WINDOW_MS", "1000");
+    try std.testing.expectEqual(@as(u32, 1000), (try Config.load(&env, &.{"runner"})).native_settle_window_ms);
+    // Over the most: lowered to it, by the environment and by the flag alike.
+    try env.put("RUNNER_NATIVE_SETTLE_WINDOW_MS", "4000000000");
+    try std.testing.expectEqual(NativeBackend.max_settle_window_ms, (try Config.load(&env, &.{"runner"})).native_settle_window_ms);
+    try std.testing.expectEqual(NativeBackend.max_settle_window_ms, (try Config.load(&env, &.{ "runner", "--native-settle-window-ms=1001" })).native_settle_window_ms);
     try env.put("RUNNER_NATIVE_SETTLE_WINDOW_MS", "soon");
     try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{"runner"}));
     _ = env.swapRemove("RUNNER_NATIVE_SETTLE_WINDOW_MS");
