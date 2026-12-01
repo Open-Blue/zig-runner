@@ -241,9 +241,16 @@ pub const Client = struct {
         return body.memory.bytes.items;
     }
 
-    /// Whether the last failure says the registry cannot answer now (the network, a 429 or a 5xx),
-    /// not that the answer is no: a reference that is not there, or credentials that are wrong.
-    pub fn unavailable(c: Client) bool {
+    /// Whether the last failure, `e`, says the registry cannot answer now (the network, a 429 or a
+    /// 5xx), not that the answer is no: a reference that is not there, or credentials that are wrong.
+    /// Nor is it a cancel, running out of memory or a certificate the runner does not accept: the
+    /// first two are not the registry's, and the last is a registry whose identity is in doubt, which
+    /// no stored image stands in for.
+    pub fn unavailable(c: Client, e: anyerror) bool {
+        switch (e) {
+            error.Canceled, error.OutOfMemory, error.TlsUnknownIssuer, error.TlsCertificateExpired, error.TlsNameMismatch, error.TlsCertificate => return false,
+            else => {},
+        }
         return c.status == 0 or c.status == 429 or c.status >= 500;
     }
 

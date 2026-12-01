@@ -581,9 +581,13 @@ error: kind=upload_failed job=123 what=job_log name="" detail=NameServerFailure
   when a native container job's registry could not answer (a 429, a 5xx, the network) and the tag's last known
   digest, still in the store, ran instead of failing the job. A tag is asked about at most once per
   `RUNNER_IMAGE_TAG_TTL` seconds (default 300), by a `HEAD` that Docker Hub does not count; a digest-pinned image
-  never. The warning also has `age_s` (seconds since the registry last confirmed the tag) and `moved=false`; when a
-  `HEAD` had already shown that the tag names another digest and only the manifest fetch then failed, it is
-  `moved=true new_digest=sha256:..` and the old image still runs (chosen for availability, within the age limit below).
+  never. The warning also has `age_s` (seconds since the registry last confirmed the tag) and `moved=false` (always
+  false now). A `HEAD` that fails other than with a 429 (a 5xx, no answer) is no verdict: the manifest is asked once,
+  and the stored image runs only when that fails too; a 429 on the `HEAD` runs it at once (a GET would count against the
+  limit). When a `HEAD` showed that the tag names another digest and the manifest fetch then fails, the stored image
+  does NOT run (the tag has moved, so it is not what the tag names): the job fails, saying the tag moved to which digest.
+  A cancel, running out of memory and a registry certificate the runner does not accept (unknown issuer, expired, wrong
+  name) are never treated as the registry being unavailable, so they never run a stored image.
   `RUNNER_IMAGE_TAG_MAX_STALE` (`--image-tag-max-stale`, seconds, default 86400, 0 never falls back) bounds that cover,
   counted from the last successful manifest or `HEAD`: past it a registry that cannot answer fails the job, naming the
   registry's error (`HTTP 429`, ...) and how long ago the stored image was confirmed, so a deleted or replaced tag is not run

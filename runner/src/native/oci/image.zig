@@ -152,6 +152,11 @@ pub fn pull(
     };
     // Past the TTL, with a digest known: a HEAD (not counted by Docker Hub) tells whether the tag
     // still names it, and the manifest is fetched only when it does not.
+    //
+    // The stored image stands in for a registry that cannot answer, never for one that has said the
+    // tag moved (`moved_to`): the job then fetches the new manifest or fails. A HEAD that failed
+    // (5xx, no answer) is no verdict on the GET, which is tried once; only a 429 on the HEAD (the
+    // registry's limit, which a GET would count against) is answered with the stored image at once.
     var moved_to: ?[]const u8 = null;
     if (fallback) |*img| {
         const k = known_tag.?;
@@ -164,13 +169,26 @@ pub fn pull(
             } else {
                 moved_to = d;
             };
-        } else |e| if (c.unavailable()) return reuse(arena, img, &c, e, req.image, k.top, age_s, null);
+        } else |e| {
+            if (e == error.Canceled or e == error.OutOfMemory) return e;
+            if (c.status == 429 and c.unavailable(e)) return reuse(arena, img, &c, e, req.image, k.top, age_s);
+            std.log.debug("image: the HEAD of {s} failed ({t}); asking for the manifest", .{ req.image, e });
+        }
     }
     const top = c.manifest(ref.reference()) catch |e| {
-        if (fallback) |*img| if (c.unavailable()) return reuse(arena, img, &c, e, req.image, known_tag.?.top, age_s, moved_to);
+        if (fallback) |*img| if (c.unavailable(e)) {
+            if (moved_to) |n| {
+                // The registry said the tag names `n` now, so the stored digest is not what the tag
+                // asks for: no stand-in, however recent the record.
+                why.* = try std.fmt.allocPrint(arena, "{s} has moved to {s} (a HEAD said so), but its manifest could not be fetched " ++
+                    "({s}); the stored image {s} is not run for a tag that has moved", .{ req.image, n, if (c.why.len > 0) c.why else @errorName(e), known_tag.?.top });
+                return e;
+            }
+            return reuse(arena, img, &c, e, req.image, known_tag.?.top, age_s);
+        };
         // A registry that cannot answer and a record too old to stand in for it: the job fails, and
         // says how stale what it holds is.
-        if (known_tag != null and !covered and c.unavailable()) {
+        if (known_tag != null and !covered and c.unavailable(e)) {
             why.* = try std.fmt.allocPrint(arena, "{s}; the stored image of {s} ({s}) was last confirmed {d} s ago, " ++
                 "past the {d} s a registry that cannot answer is covered for (RUNNER_IMAGE_TAG_MAX_STALE)", .{
                 if (c.why.len > 0) c.why else @errorName(e), req.image, known_tag.?.top, age_s, max_stale,
@@ -232,20 +250,11 @@ pub fn pull(
 }
 
 /// The last known digest's image, for a registry that cannot answer: the job goes on, and says so.
-/// `moved_to` is what a HEAD said the tag names now, when the registry did answer that far: the job
-/// then knowingly runs an image the tag has left, for the registry's sake, within the same age limit.
-fn reuse(arena: Allocator, img: *Image, c: *const registry.Client, e: anyerror, name: []const u8, digest: []const u8, age_s: i64, moved_to: ?[]const u8) !Image {
+fn reuse(arena: Allocator, img: *Image, c: *const registry.Client, e: anyerror, name: []const u8, digest: []const u8, age_s: i64) !Image {
     const reason = if (c.why.len > 0) c.why else @errorName(e);
-    img.reused = if (moved_to) |n|
-        try std.fmt.allocPrint(arena, "the registry did not answer ({s}) after saying the tag has moved to {s}; using the " ++
-            "last known digest of {s}, {s}, confirmed {d} s ago", .{ reason, n, name, digest, age_s })
-    else
-        try std.fmt.allocPrint(arena, "the registry did not answer ({s}); using the last known digest of {s}, {s}, " ++
-            "confirmed {d} s ago", .{ reason, name, digest, age_s });
-    if (moved_to) |n|
-        logfmt.warn("image_tag_reused", "image={f} digest={s} status={d} reason={s} age_s={d} moved=true new_digest={s}", .{ logfmt.q(name), digest, c.status, @errorName(e), age_s, n })
-    else
-        logfmt.warn("image_tag_reused", "image={f} digest={s} status={d} reason={s} age_s={d} moved=false", .{ logfmt.q(name), digest, c.status, @errorName(e), age_s });
+    img.reused = try std.fmt.allocPrint(arena, "the registry did not answer ({s}); using the last known digest of {s}, {s}, " ++
+        "confirmed {d} s ago", .{ reason, name, digest, age_s });
+    logfmt.warn("image_tag_reused", "image={f} digest={s} status={d} reason={s} age_s={d} moved=false", .{ logfmt.q(name), digest, c.status, @errorName(e), age_s });
     return img.*;
 }
 
