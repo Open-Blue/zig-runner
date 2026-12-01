@@ -50,7 +50,14 @@ pub const Source = struct {
     /// fetch's own retries, which see the "cut after" text): the worst a cut can cost is then this times
     /// the fetch's outer attempts less one, and the last attempt's, at most `max_bytes`.
     cut_retry_limit: u64 = 64 << 20,
+    /// A body that sends nothing for this long is given up (`error.Timeout`), not waited for until the
+    /// whole download's `limit`: a server that stalled mid-archive is a download that will not finish,
+    /// and the fetch's retry can try again (a test's is short).
+    read_idle: std.Io.Duration = .fromSeconds(60),
 };
+
+/// The reason of a download whose body (or first byte) stopped for `read_idle`: `fetch_retry` tries again.
+pub const stalled_prefix = "no data arrived for ";
 
 /// How many times a download is made again after a 429, a 5xx or a rate-limited 403. Whatever the
 /// backoff (1, 2, 4 s) and what GitHub asks (at most `ratelimit.max_wait_ms` each) come to, the
@@ -278,7 +285,13 @@ pub fn download(arena: Allocator, gpa: Allocator, io: std.Io, src: Source, path:
                 continue;
             } else return e,
             error.Timeout => {
-                why.* = "it took longer than 15 minutes";
+                // With time left in the download's limit, it was the body that went quiet (`read_idle`),
+                // or a first byte that never came: a stall, which another try may get past.
+                const remaining = src.limit.toMilliseconds() - started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+                why.* = if (remaining > 1000)
+                    try std.fmt.allocPrint(arena, "{s}{d} ms", .{ stalled_prefix, src.read_idle.toMilliseconds() })
+                else
+                    "it took longer than 15 minutes";
                 return e;
             },
             error.TooManyRedirects => {
@@ -328,6 +341,7 @@ fn attempt(arena: Allocator, io: std.Io, src: Source, file: std.Io.File, why: *[
         .max_response = max_bytes,
         .deadline = left,
         .total = left,
+        .read_idle = src.read_idle,
         // The line's `retry=` counts the attempts of this download.
         .retry = retry,
     });
@@ -534,6 +548,8 @@ const TestServer = struct {
     /// `localhost` name on this server's own port.
     redirect_port: u16 = 0,
     drop_seen: std.atomic.Value(u32) = .init(0),
+    /// `stall_path` sends its head and 100 bytes of a larger body, then nothing for 2 s.
+    stall_path: []const u8 = "",
 
     fn start(s: *TestServer) !void {
         const io = std.testing.io;
@@ -634,6 +650,13 @@ const TestServer = struct {
                 left -= n;
             }
             out.flush() catch return false;
+            return false;
+        }
+        if (s.stall_path.len > 0 and std.mem.eql(u8, path, s.stall_path)) {
+            out.writeAll("HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n") catch return false;
+            out.writeAll(&@as([100]u8, @splat('x'))) catch return false;
+            out.flush() catch return false;
+            io.sleep(.fromSeconds(2), .awake) catch return false;
             return false;
         }
         if (std.mem.eql(u8, path, s.archive_path) or (s.archive_path2.len > 0 and std.mem.eql(u8, path, s.archive_path2))) {
@@ -1359,6 +1382,26 @@ test "download: a body cut after a good part of the archive is not tried again; 
     const small = (try downloadFailure(arena, std.testing.allocator, io, .{ .url = url, .cut_retry_limit = 1 << 20 }, dest)).?;
     try std.testing.expect(std.mem.endsWith(u8, small, ": NetworkIo"));
     try std.testing.expect(retry.transientDownload(small));
+}
+
+test "download: a body that stops arriving is given up at read_idle, not at the whole download's limit" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const dest = try std.fmt.allocPrint(arena, "{s}/got.tgz", .{try tmp.dir.realPathFileAlloc(io, ".", arena)});
+    var stall: TestServer = .{ .stall_path = "/stall" };
+    try stall.start();
+    defer stall.stop();
+    const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/stall", .{stall.port});
+    const started = std.Io.Clock.awake.now(io);
+    // 15 minutes is the download's limit; the body's silence ends it after 300 ms.
+    const why = (try downloadFailure(arena, std.testing.allocator, io, .{ .url = url, .read_idle = .fromMilliseconds(300) }, dest)).?;
+    try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1900);
+    try std.testing.expect(std.mem.endsWith(u8, why, ": no data arrived for 300 ms"));
+    try std.testing.expect(@import("../dagger/fetch_retry.zig").transientDownload(why));
 }
 
 test "download: the token goes to the first origin only, a port of the same host included" {

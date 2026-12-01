@@ -275,6 +275,10 @@ pub fn transientError(err: anyerror) bool {
         error.ConnectionFailed,
         error.StaleConnection,
         error.NetworkIo,
+        // A handshake that failed or a proxy that did (not a certificate, not a protocol the peer
+        // will not speak: `TlsProtocol` and the certificate errors come again every time).
+        error.TlsFailed,
+        error.ProxyFailed,
         => true,
         else => false,
     };
@@ -811,6 +815,10 @@ test "tries stop at the budget, however many delays are left" {
 test "what is worth trying again" {
     try std.testing.expect(transientError(error.NameServerFailure));
     try std.testing.expect(transientError(error.Timeout));
+    try std.testing.expect(transientError(error.TlsFailed));
+    try std.testing.expect(transientError(error.ProxyFailed));
+    try std.testing.expect(!transientError(error.TlsProtocol));
+    try std.testing.expect(!transientError(error.TlsUnknownIssuer));
     try std.testing.expect(!transientError(error.OutOfMemory));
     try std.testing.expect(!transientError(error.Canceled));
     try std.testing.expect(!transientError(error.LogChangedWhileUploaded));

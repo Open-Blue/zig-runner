@@ -5,7 +5,7 @@ use crate::roots;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, Error, SignatureScheme};
+use rustls::{AlertDescription, CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, Error, SignatureScheme};
 use std::io::{ErrorKind, Read, Write};
 use std::sync::Arc;
 
@@ -133,6 +133,17 @@ pub fn classify(e: &Error) -> Kind {
             Kind::NameMismatch
         }
         Error::InvalidCertificate(_) | Error::NoCertificatesPresented | Error::UnsupportedNameType => Kind::Certificate,
+        // An alert that says the two sides cannot agree (no shared version, cipher or parameters) comes
+        // again on every try: a protocol failure, not retried. Any other (an internal error, a close)
+        // is the server's own trouble, and may pass.
+        Error::AlertReceived(
+            AlertDescription::HandshakeFailure
+            | AlertDescription::ProtocolVersion
+            | AlertDescription::InsufficientSecurity
+            | AlertDescription::IllegalParameter
+            | AlertDescription::DecodeError
+            | AlertDescription::NoApplicationProtocol,
+        ) => Kind::Protocol,
         Error::AlertReceived(_) => Kind::Alert,
         _ => Kind::Protocol,
     }
@@ -432,6 +443,17 @@ mod tests {
         let (_, _, chain, _) = leaf(&ca, &["a"], true);
         let (_, _, _, other_key) = leaf(&ca, &["b"], true);
         assert!(matches!(client("db.example", &ca.cert.pem(), &chain, &other_key, true), Err((Kind::Config, _))));
+    }
+
+    #[test]
+    fn an_alert_that_no_try_gets_past_is_a_protocol_failure_and_the_rest_may_pass() {
+        let alert = |a| classify(&Error::AlertReceived(a));
+        for a in [AlertDescription::HandshakeFailure, AlertDescription::ProtocolVersion, AlertDescription::InsufficientSecurity] {
+            assert!(matches!(alert(a), Kind::Protocol));
+        }
+        for a in [AlertDescription::InternalError, AlertDescription::CloseNotify, AlertDescription::UserCanceled] {
+            assert!(matches!(alert(a), Kind::Alert));
+        }
     }
 
     #[test]
