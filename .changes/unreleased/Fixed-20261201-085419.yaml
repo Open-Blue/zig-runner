@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A failed request''s log line shows the URL''s host and a redacted path, never its query: an Azure SAS signature (sig=) or a token no longer reaches the journal, in the Zig client''s warnings and in zr-net''s error messages'
+time: 2026-12-01T08:54:19.319698122-05:00

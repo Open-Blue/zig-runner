@@ -13,7 +13,7 @@
 //! received wait in a queue of their own (the feed's peer sends none), and one that does not fit is
 //! dropped and counted rather than stopping the reads that answer the peer's pings.
 use crate::body::Wake;
-use crate::client::{parse_headers, parse_url, Client, Code, Fail, Stream, UNKNOWN};
+use crate::client::{origin_of, parse_headers, parse_url, Client, Code, Fail, Stream, UNKNOWN};
 use futures_util::{Sink, Stream as FStream};
 use http::{HeaderName, HeaderValue};
 use hyper::body::Bytes;
@@ -235,7 +235,7 @@ async fn open(client: &Client, spec: &Opened) -> Result<(WebSocketStream<Stream>
     let (stream, (dns, connect), tls) = client.transport(&target, via.as_ref()).await?;
     let mut request = {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        spec.url.as_str().into_client_request().map_err(|e| (Code::BadUrl, format!("{}: {e}", spec.url)))?
+        spec.url.as_str().into_client_request().map_err(|e| (Code::BadUrl, format!("{}: {e}", origin_of(&spec.url))))?
     };
     let ua = HeaderValue::from_str(&client.settings.user_agent).map_err(|e| (Code::Config, e.to_string()))?;
     request.headers_mut().insert(http::header::USER_AGENT, ua);
@@ -248,12 +248,12 @@ async fn open(client: &Client, spec: &Opened) -> Result<(WebSocketStream<Stream>
     let r = tokio::time::timeout(spec.open, tokio_tungstenite::client_async_with_config(request, stream, Some(config))).await;
     let ttfb = ns(sent.elapsed());
     let (ws, response) = match r {
-        Err(_) => return Err((Code::Timeout, format!("{}: no answer to the upgrade within {:?}", spec.url, spec.open))),
+        Err(_) => return Err((Code::Timeout, format!("{}: no answer to the upgrade within {:?}", origin_of(&spec.url), spec.open))),
         Ok(Ok(v)) => v,
         Ok(Err(WsError::Http(resp))) => {
-            return Err((Code::WsRefused, format!("{}: the server answered {} to the upgrade", spec.url, resp.status())));
+            return Err((Code::WsRefused, format!("{}: the server answered {} to the upgrade", origin_of(&spec.url), resp.status())));
         }
-        Ok(Err(e)) => return Err(map_error(&e, &spec.url)),
+        Ok(Err(e)) => return Err(map_error(&e, &origin_of(&spec.url))),
     };
     Ok((ws, response.status().as_u16(), [dns, connect, tls, ttfb, ns(started.elapsed())]))
 }

@@ -359,8 +359,17 @@ pub(crate) struct Target {
     pub(crate) path: String,
 }
 
+/// A URL as a message may show it: scheme and host (userinfo cut), never the path or the query,
+/// which can carry a signature or a token (an Azure SAS `sig=`, a feed's access token).
+pub(crate) fn origin_of(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").map_or(("", url), |(s, r)| (s, r));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if scheme.is_empty() { host.to_string() } else { format!("{scheme}://{host}") }
+}
+
 pub(crate) fn parse_url(url: &str) -> Result<Target, Fail> {
-    let bad = |m: &str| (Code::BadUrl, format!("{url}: {m}"));
+    let bad = |m: &str| (Code::BadUrl, format!("{}: {m}", origin_of(url)));
     let uri: Uri = url.parse().map_err(|e: http::uri::InvalidUri| bad(&e.to_string()))?;
     let https = match uri.scheme_str() {
         Some("https") => true,
@@ -912,6 +921,15 @@ pub fn parse_headers(lines: &[u8]) -> Result<Vec<(HeaderName, HeaderValue)>, Fai
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_url_in_a_message_keeps_its_host_and_nothing_after() {
+        assert_eq!(origin_of("https://acct.blob.core.windows.net/c/b?sig=SECRET&se=1"), "https://acct.blob.core.windows.net");
+        assert_eq!(origin_of("wss://user:pw@feed.example:8443/x/TOKEN"), "wss://feed.example:8443");
+        assert_eq!(origin_of("example.com/a?sig=SECRET"), "example.com");
+        let Err((_, m)) = parse_url("ftp://h.example/p?sig=SECRET") else { panic!("ftp parsed") };
+        assert!(!m.contains("SECRET") && m.contains("ftp://h.example"), "{m}");
+    }
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose, SanType};
     use rustls::pki_types::PrivateKeyDer;
     use std::sync::atomic::{AtomicU32, Ordering};
