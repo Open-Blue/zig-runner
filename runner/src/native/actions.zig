@@ -317,6 +317,10 @@ test "the runner's git config turns off git's automatic maintenance and gc, as g
 /// image's `~/.gitconfig` is not read, so the fetch is the same in every image), and the rest of
 /// its config through the environment, never a command line: the job's token for the job's own
 /// repository (`own`), as Dagger's `git` has it.
+/// git's stall limit, for an action's fetch and the built-in checkout alike.
+pub const git_low_speed_limit = "1000";
+pub const git_low_speed_time = "30";
+
 fn gitEnv(b: *Backend, job: job_mod.Job, own: bool) ![]const []const u8 {
     const arena = b.arena;
     const server = std.mem.trimEnd(u8, job.github.server_url, "/");
@@ -328,8 +332,8 @@ fn gitEnv(b: *Backend, job: job_mod.Job, own: bool) ![]const []const u8 {
         "GIT_CONFIG_GLOBAL=" ++ git_config_path,
         // A transfer that moves less than 1 KB/s for 30 s is a stalled one, not a slow one
         // (an action's fetch is small): git ends it, and `fetch_retry` tries again.
-        "GIT_HTTP_LOW_SPEED_LIMIT=1000",
-        "GIT_HTTP_LOW_SPEED_TIME=30",
+        "GIT_HTTP_LOW_SPEED_LIMIT=" ++ git_low_speed_limit,
+        "GIT_HTTP_LOW_SPEED_TIME=" ++ git_low_speed_time,
     });
     var git_config: std.ArrayList([2][]const u8) = .empty;
     if (own and job.gitToken().len > 0) {
@@ -1962,4 +1966,14 @@ test "fetch retry: a fetch still making progress is not stopped at the old 120 s
     const cfg: Backend.Config = .{};
     try std.testing.expect(cfg.fetch_attempt_limit_ms >= 5 * old_limit_ms);
     try std.testing.expectEqual(Backend.default_fetch_attempt_limit_ms, cfg.fetch_attempt_limit_ms);
+}
+
+test "git's stall limit: 1 KB/s for 30 s, in an action's fetch and in the built-in checkout's git" {
+    try std.testing.expectEqual(@as(u32, 1000), try std.fmt.parseInt(u32, git_low_speed_limit, 10));
+    try std.testing.expectEqual(@as(u32, 30), try std.fmt.parseInt(u32, git_low_speed_time, 10));
+    // The checkout builds its env in `Backend.fetchCheckout`; both must name the limits, or a stalled
+    // clone never errors and the retry never starts (the review of #601).
+    const checkout = @embedFile("Backend.zig");
+    try std.testing.expect(std.mem.indexOf(u8, checkout, "\"GIT_HTTP_LOW_SPEED_LIMIT\", .value = native_actions.git_low_speed_limit") != null);
+    try std.testing.expect(std.mem.indexOf(u8, checkout, "\"GIT_HTTP_LOW_SPEED_TIME\", .value = native_actions.git_low_speed_time") != null);
 }

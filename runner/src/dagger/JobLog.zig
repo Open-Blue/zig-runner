@@ -590,6 +590,14 @@ pub fn redacted(sh: *JobLog, arena: Allocator, text: []const u8) Allocator.Error
     return redact.alloc(arena, text, sh.log.currentSecrets());
 }
 
+/// `redacted`, failing closed: when the text cannot be redacted (out of memory) it is not shown at
+/// all, never as it was.
+pub fn redactedOrWithheld(sh: *JobLog, arena: Allocator, text: []const u8) []const u8 {
+    return sh.redacted(arena, text) catch withheld;
+}
+
+pub const withheld = "(the text is withheld: it could not be checked for the job's secrets)";
+
 /// Whether `text` holds one of the job's secrets or masks, of `min_len` bytes or more.
 pub fn holdsSecret(sh: *JobLog, text: []const u8, min_len: usize) bool {
     std.debug.assert(min_len > 0);
