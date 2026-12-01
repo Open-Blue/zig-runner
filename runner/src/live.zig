@@ -330,7 +330,8 @@ pub const Live = struct {
         }
         if (steps_json) |js| {
             const r = results.updateSteps(arena, l.io, l.job.*, js, order);
-            if (!r.ok) {
+            // A send cut short by `finish` is not a failure of the steps' update: `finish` sends them.
+            if (!r.ok and !l.stop.load(.acquire)) {
                 l.steps_failed = true;
                 l.say("live steps unavailable ({s}); they appear when the job ends", .{r.detail});
             }
@@ -363,11 +364,14 @@ pub const Live = struct {
                 l.feed_last_ms = std.Io.Clock.real.now(l.io).toMilliseconds();
                 return;
             } else |e| {
+                // `finish` cancelled the sender: it closes the feed itself.
+                if (e == error.Canceled) return;
                 // What was queued in the library and never written is lost with the connection (the
                 // live view only: the log is uploaded whole at the end).
                 l.feed_unsent += l.socket.unsent();
                 l.socket.close(l.gpa);
-                if (attempt == 0 and l.feed_reopened < max_reopen) {
+                // A peer that reads nothing is not given a second connection to stall.
+                if (attempt == 0 and e != error.Timeout and l.feed_reopened < max_reopen) {
                     l.feed_reopened += 1;
                     if (l.socket.open(l.gpa, l.io, l.job.runtime.feed_url, l.job.job_token)) |_| {
                         if (l.feed_unsent > 0) l.say(
@@ -414,7 +418,13 @@ pub const Live = struct {
     pub fn finish(l: *Live, final_steps: []const Final) void {
         if (l.finished) return;
         l.stop.store(true, .release);
-        if (l.task) |*t| t.await(l.io);
+        // Cancelled, not awaited: the sender may be blocked in a send to a peer that reads nothing or in
+        // a request, and a job's end waits for neither (both end on a cancel, and a send also by its
+        // own limit). What it had taken and not sent is not on the live feed; the log is uploaded whole.
+        if (l.task) |*t| {
+            t.cancel(l.io);
+            l.task = null;
+        }
         l.sendPending();
         if (!l.steps_failed and final_steps.len > 0) {
             var arena_state: std.heap.ArenaAllocator = .init(l.gpa);

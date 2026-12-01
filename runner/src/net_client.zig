@@ -778,12 +778,17 @@ extern fn zr_net_ws_free(ws: ?*WsHandle) void;
 /// close handshake are the library's. Waits go through std.Io on a descriptor the library wakes, so
 /// a cancel ends a wait where it blocks. Must not move after `open`.
 pub const Ws = struct {
+    /// A peer that reads nothing for this long is not waited for: `send` fails with `error.Timeout`.
+    pub const default_send_wait: Io.Duration = .fromSeconds(10);
+
     io: Io,
     handle: *WsHandle,
     done: Io.File,
     own: ?*Handle,
     /// How long `close` waits in all (see `close`).
     close_limit: Io.Duration,
+    /// How long a send waits for room in a full queue (see `send`).
+    send_wait: Io.Duration = default_send_wait,
     closed: bool = false,
 
     pub const Config = struct {
@@ -804,6 +809,9 @@ pub const Ws = struct {
         /// How long what is queued may take to be written once `close` is called (null: 3 s); then the
         /// connection is dropped. The library keeps this limit itself, so it holds with no concurrent task.
         close_flush: ?Io.Duration = null,
+        /// How long a send waits for room in a full queue before it fails with `error.Timeout` (null:
+        /// `default_send_wait`). A peer that stopped reading (a zero window) never makes room.
+        send_wait: ?Io.Duration = null,
         /// Whether the upgrade writes its `request:` line.
         log: bool = true,
         /// Roots (PEM) that replace the system's, for the client this connection creates. Tests.
@@ -874,6 +882,7 @@ pub const Ws = struct {
             .done = .{ .handle = fd, .flags = .{ .nonblocking = false } },
             .own = if (own) c else null,
             .close_limit = closeLimit(opts.close_wait, opts.close_flush),
+            .send_wait = opts.send_wait orelse default_send_wait,
         };
         handed_over = true;
         errdefer w.abort();
@@ -930,7 +939,23 @@ pub const Ws = struct {
         return errorOf(info.@"error");
     }
 
+    /// Queues a message. A full queue is waited on for at most `send_wait` (`error.Timeout`): a peer
+    /// that stopped reading never makes room, and the caller, which must not hang on it, drops the
+    /// connection. A cancel ends the wait too.
     fn send(w: *Ws, kind: u32, data: []const u8) Error!void {
+        switch (zr_net_ws_send(w.handle, kind, data.ptr, data.len)) {
+            0 => return,
+            1 => {},
+            else => return w.ended(),
+        }
+        const waited = try http.within(w.io, w.send_wait, sendWaiting, .{ w, kind, data });
+        return waited orelse {
+            std.log.warn("net: websocket: the queue stayed full for {d} ms; the peer reads nothing", .{w.send_wait.toMilliseconds()});
+            return error.Timeout;
+        };
+    }
+
+    fn sendWaiting(w: *Ws, kind: u32, data: []const u8) Error!void {
         while (true) switch (zr_net_ws_send(w.handle, kind, data.ptr, data.len)) {
             0 => return,
             1 => try w.wait(),
@@ -939,7 +964,7 @@ pub const Ws = struct {
     }
 
     /// One text message, queued; waits while the queue is full (the peer reads slower than this
-    /// sends). The library writes it, in frames of `max_frame`, in the order queued.
+    /// sends), up to `send_wait`. The library writes it, in frames of `max_frame`, in the order queued.
     pub fn sendText(w: *Ws, payload: []const u8) Error!void {
         return w.send(ws_text, payload);
     }
