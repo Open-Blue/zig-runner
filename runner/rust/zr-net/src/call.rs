@@ -9,7 +9,7 @@
 //! request body (`FLAG_STREAM_REQUEST`: `body_len` bytes written with `zr_net_body_write`). Both go
 //! through queues of a fixed size, so memory does not depend on the body.
 use crate::body::{DownStream, Payload, Push, Read, UpStream, Wake};
-use crate::client::{header_lines, parse_headers, Client, Code, Fail, Settings, Spec, Timings, UNKNOWN};
+use crate::client::{header_lines, parse_headers, Client, Code, Deny, Fail, Settings, Spec, Timings, UNKNOWN};
 use crate::proxy::Proxy;
 use http::Method;
 use hyper::body::Bytes;
@@ -62,6 +62,10 @@ pub const FLAG_STREAM_RESPONSE: u32 = 1;
 pub const FLAG_STREAM_REQUEST: u32 = 2;
 /// A connection made for this call, not one the pool kept.
 pub const FLAG_FRESH: u32 = 4;
+/// Never connect to loopback, unspecified or link-local addresses (cloud metadata), on any hop of a redirect chain.
+pub const FLAG_DENY_LOCAL: u32 = 8;
+/// Also not to private ranges (RFC1918, CGNAT, unique-local); with `FLAG_DENY_LOCAL`.
+pub const FLAG_DENY_PRIVATE: u32 = 16;
 
 /// What a finished call reports.
 #[repr(C)]
@@ -231,6 +235,7 @@ pub unsafe extern "C" fn zr_net_call_start(c: *mut Arc<Client>, spec: *const Req
         first_byte: (s.first_byte_ms != 0).then(|| Duration::from_millis(s.first_byte_ms as u64)),
         read_idle: (s.read_idle_ms != 0).then(|| Duration::from_millis(s.read_idle_ms as u64)),
         fresh: s.flags & FLAG_FRESH != 0,
+        deny: Deny((if s.flags & FLAG_DENY_LOCAL != 0 { Deny::LOCAL.0 } else { 0 }) | (if s.flags & FLAG_DENY_PRIVATE != 0 { Deny::PRIVATE } else { 0 })),
     };
     let total = (s.total_ms != 0).then(|| Duration::from_millis(s.total_ms as u64));
     let Some(rt) = crate::runtime::handle() else { return fail(Code::Config, "the runtime did not start".into()) };

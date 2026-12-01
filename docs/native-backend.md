@@ -2555,6 +2555,19 @@ archive (Docker unpacks it) or a git repository, `ONBUILD`, `RUN --mount`/`--net
 `COPY --parents`/`--exclude`, a heredoc script that starts `#!`, an escape directive other than
 `\`, a `RUN` as a non-root user, and another platform than the runner's.
 
+An `ADD <url>` is fetched by the runner itself, on the host's network, from a Dockerfile the action's
+repository wrote. So that it cannot read what only the host reaches, the connection is refused to
+loopback (127/8, `::1`: the engine, Postgres, the runner's own ports), the unspecified address and
+link-local (169.254/16, `fe80::/10`: cloud metadata, 169.254.169.254), and, by default, to the private
+ranges (RFC1918, CGNAT 100.64/10 and so tailnets, unique-local `fc00::/7`, `fd00:ec2::254` among them), which
+a job's own network policy would not let it reach either. The check is on the address the socket is
+about to connect to, on the first request and on every redirect hop, so `127.1`, `2130706433`,
+`0x7f.1`, a name that resolves to one, `::ffff:169.254.169.254`, NAT64 (`64:ff9b::/96`) and 6to4 forms of
+them, and a redirect to any of them, all fail with `AddressRefused` (the build fails). Through an
+`HTTP(S)_PROXY` the proxy connects, so the target is resolved here and checked too, best effort.
+`RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1` (`--native-add-allow-private`) allows the private ranges for an
+operator whose `ADD` sources are on the LAN; loopback and link-local stay refused either way.
+
 Stages are a chain. A stage that starts `FROM` an earlier one carries on that stage's keys, so
 the layers of a stage and of the same instructions in one stage are one set in the store; a
 `COPY --from` a stage is keyed by the stage's key (a layer the store has is taken without
