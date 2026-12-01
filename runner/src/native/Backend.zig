@@ -465,6 +465,8 @@ pub const default_subid_base: u32 = 1_900_000_000;
 /// Off (each job's last layer synced on its own, as before) until the batch is measured on razorbill
 /// against it (#521, step 2: 100 ms against 0, idle and beside a writer); then the default moves.
 pub const default_settle_window_ms: u32 = 0;
+/// The most `Config.settle_window_ms` may be (`Store.max_settle_window_ms`): a longer one is lowered to it.
+pub const max_settle_window_ms: u32 = Store.max_settle_window_ms;
 /// Every id below it may be a host user's or group's (`useradd` gives up to 60000, and LDAP or
 /// SSSD ranges commonly start at 10000 or 100000).
 pub const min_subid_base: u32 = 100_000;
@@ -1071,7 +1073,7 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
             .root = cfg.store,
             .max_bytes = cfg.store_max_bytes,
             .limits = cfg.store_limits,
-            .sync_fd = Store.syncCursor(arena, io, cfg.store, sync_log),
+            .sync_fd = Store.syncCursor(arena, io, cfg.store, sync_log, cfg.settle_window_ms),
             .sync_log = sync_log,
             .defer_sync = cfg.defer_sync,
             .defer_delete = true,
@@ -1668,6 +1670,8 @@ pub fn deinit(b: *Backend) void {
     var t = phases.now();
     // A batch of the settles of jobs ending now waits for this one's (`Store.settleEnd`, below).
     b.store_cfg.announceSettle(b.io);
+    // Not waited for by a batch once this has returned, whichever way it does (`settleEnd` leaves too).
+    defer b.store_cfg.withdrawSettle(b.io);
     // First: their helpers hold the job's directory and network, and are in its cgroup. The
     // published ports go with their relay.
     b.stopDockerApi();

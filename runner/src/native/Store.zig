@@ -1122,6 +1122,10 @@ fn openFileAt(dir: linux.fd_t, name: [*:0]const u8) !linux.fd_t {
     return std.math.cast(linux.fd_t, rc) orelse error.Unreadable;
 }
 
+/// The most `settle_window_ms` is: a window is a pause in the end of every job that finds a batch
+/// gathering, and a longer one is lowered to this (`Config.load` says so; the batch does too).
+pub const max_settle_window_ms: u32 = 1000;
+
 /// The most entries (files, directories, anything) of an upper whose own files a publish syncs
 /// (`writeBack`, `syncEntries`); past it, it syncs the filesystem (`syncfs`), as fsyncs that share commits still
 /// cost the disk's cache a flush each now and then.
@@ -1138,14 +1142,15 @@ pub const sync_tree_max = sync_choice.mid_limit;
 /// entries, which are then misses.
 /// `sync_fd` for a job beginning now, and when it took the superblock's error state in `log`
 /// (`SyncLog.sampled_ns`); null when the store cannot be opened. The settle descriptor is opened
-/// first, if this process has none on the store's filesystem (`end_batch`).
-pub fn syncCursor(arena: Allocator, io: std.Io, root: []const u8, log: ?*SyncLog) ?linux.fd_t {
-    end_batch.ensure(arena, io, root, null);
+/// first, if this process has none on the store's filesystem (`end_batch`); with no window
+/// (`settle_window_ms` 0) no job's end uses it, and none is opened.
+pub fn syncCursor(arena: Allocator, io: std.Io, root: []const u8, log: ?*SyncLog, settle_window_ms: u32) ?linux.fd_t {
+    if (settle_window_ms > 0) end_batch.ensure(arena, io, root, null);
     const t = phases.now();
     const fd = openRoot(arena, root) catch return null;
     if (log) |l| l.sampled_ns = t;
     // A filesystem mounted again since: a settle descriptor on this one, for the jobs after.
-    end_batch.ensure(arena, io, root, mountOf(fd));
+    if (settle_window_ms > 0) end_batch.ensure(arena, io, root, mountOf(fd));
     return fd;
 }
 
@@ -1295,6 +1300,14 @@ pub fn announceSettle(s: Store, io: std.Io) void {
     l.announced = true;
 }
 
+/// The job is no longer counted as coming (`announceSettle`), whatever became of its settle: its
+/// end runs this in a `defer` after announcing, so a job that never reaches `settleEnd` does not
+/// leave a batch waiting for it. A no-op for a job that joined or settled (`settleEnd` has left).
+pub fn withdrawSettle(s: Store, io: std.Io) void {
+    const l = s.sync_log orelse return;
+    end_batch.leave(io, l);
+}
+
 /// `settlePending` for the job's end, its `syncfs` shared with the other jobs of this process whose
 /// ends settle at the same time: those that come while a batch's first job waits for them (within
 /// `settle_window_ms`, and only while a job has `announceSettle`d and not come), and those that
@@ -1319,7 +1332,7 @@ pub noinline fn settleEnd(s: Store, arena: Allocator, io: std.Io, ph: ?*phases.P
     const ok = if (s.settle_window_ms == 0 or l.failed or l.sampled_ns == 0 or mnt == null)
         null
     else
-        end_batch.join(io, l, mnt.?, s.settle_window_ms);
+        end_batch.join(io, l, mnt.?, @min(s.settle_window_ms, max_settle_window_ms));
     const covered = ok orelse return s.settlePending(arena, io, ph);
     l.pending = null;
     if (!covered) return s.settleFailed(arena, io, key, error.Sync);
@@ -3079,7 +3092,7 @@ test "native store: a layers directory that cannot be synced fails the job's lay
 /// A job's store that leaves its layers' data to be synced later, whatever the disk is doing.
 fn lazyStore(arena: Allocator) Store {
     const log = newSyncLog(arena);
-    return .{ .root = "", .sync_log = log, .defer_sync = true, .sync_load = .{}, .sync_fd = syncCursor(arena, std.testing.io, ".", log) };
+    return .{ .root = "", .sync_log = log, .defer_sync = true, .sync_load = .{}, .sync_fd = syncCursor(arena, std.testing.io, ".", log, 0) };
 }
 
 test "native store: a published layer counts its entries, its sync deferred or not (#487's step uppers)" {
@@ -3272,7 +3285,7 @@ const EndJob = struct {
     fn make(arena: Allocator, io: std.Io, tmp: std.testing.TmpDir, root: []const u8, name: []const u8, window_ms: u32) !EndJob {
         const log = newSyncLog(arena).?;
         var s: Store = .{ .root = root, .sync_log = log, .defer_sync = true, .sync_load = .{}, .settle_window_ms = window_ms };
-        s.sync_fd = syncCursor(arena, io, root, log);
+        s.sync_fd = syncCursor(arena, io, root, log, window_ms);
         const k, const l = try testLayer(arena, io, tmp, &s, name);
         try std.testing.expect(log.pending != null);
         return .{ .s = s, .key = k, .layer = l };
@@ -3426,6 +3439,63 @@ test "native store: a job ending after the window starts a batch of its own, as 
     try std.testing.expect(try old.durable(arena, io));
     try std.testing.expectEqual(before + 3, end_batch.syncs.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 0), end_batch.ending);
+}
+
+test "native store: a job that announced its end and never settled does not hold a batch for longer than the window, and is withdrawn" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    if (epochOf(io, ".") == null) return error.SkipZigTest;
+    const root = try endStore(arena, io, tmp);
+    // A window of a minute is lowered to `max_settle_window_ms` by the batch itself.
+    var jobs: [2]EndJob = undefined;
+    for (&jobs, 0..) |*j, i| j.* = try EndJob.make(arena, io, tmp, root, try std.fmt.allocPrint(arena, "g{d}", .{i}), 60_000);
+    defer for (&jobs) |*j| j.close(io);
+    const ending_before = end_batch.ending;
+    // The second announces and never comes (its teardown hung, or ended some other way).
+    jobs[0].s.announceSettle(io);
+    jobs[1].s.announceSettle(io);
+    try std.testing.expectEqual(ending_before + 2, end_batch.ending);
+    const t = phases.now();
+    EndJob.end(&jobs[0], io, 0);
+    const waited_ms = (phases.now() -| t) / std.time.ns_per_ms;
+    try jobs[0].result;
+    try std.testing.expect(try jobs[0].durable(arena, io));
+    try std.testing.expect(waited_ms >= max_settle_window_ms / 2);
+    try std.testing.expect(waited_ms < max_settle_window_ms + 5_000);
+    // The one that never came is still counted, until it is withdrawn, and withdrawing twice, or after
+    // a settle, changes nothing.
+    try std.testing.expectEqual(ending_before + 1, end_batch.ending);
+    jobs[1].s.withdrawSettle(io);
+    jobs[1].s.withdrawSettle(io);
+    jobs[0].s.withdrawSettle(io);
+    try std.testing.expectEqual(ending_before, end_batch.ending);
+    // A withdrawn job settles on its own or with a batch, and leaves the count as it was.
+    EndJob.end(&jobs[1], io, 0);
+    try jobs[1].result;
+    try std.testing.expect(try jobs[1].durable(arena, io));
+    try std.testing.expectEqual(ending_before, end_batch.ending);
+}
+
+test "native store: with no window no settle descriptor is opened" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try endStore(arena, io, tmp);
+    end_batch.mu.lockUncancelable(io);
+    const was = end_batch.fd;
+    end_batch.mu.unlock(io);
+    const fd = syncCursor(arena, io, root, null, 0) orelse return error.SkipZigTest;
+    defer _ = linux.close(fd);
+    end_batch.mu.lockUncancelable(io);
+    defer end_batch.mu.unlock(io);
+    try std.testing.expectEqual(was, end_batch.fd);
 }
 
 test "native store: a job already failed poisons the pending layer it never settles" {
