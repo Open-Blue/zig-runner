@@ -286,7 +286,7 @@ pub const Retrying = struct {
     /// The decision, and the warning said; the wait is `wait`'s (a caller that holds something
     /// others wait for lets it go in between).
     pub fn plan(r: *Retrying, arena: std.mem.Allocator, what: []const u8, failure: []const u8, transient: bool) !bool {
-        const safe = if (r.sh) |sh| sh.redacted(arena, failure) catch failure else failure;
+        const safe = if (r.sh) |sh| sh.redactedOrWithheld(arena, failure) else failure;
         if (!try r.at.plan(arena, what, safe, transient)) return false;
         if (r.sh) |sh| sh.append(r.num, r.at.said);
         try r.lines.append(arena, r.at.said);

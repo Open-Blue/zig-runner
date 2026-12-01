@@ -2775,6 +2775,13 @@ pub fn fetchCheckout(b: *Backend, x: *Exec, co: job_mod.Checkout, num: u32) !dag
         });
     }
     try extra.append(arena, .{ .name = "GIT_TERMINAL_PROMPT", .value = "0" });
+    // A transfer under 1 KB/s for 30 s is a stalled one: git ends it with an error and `fetch_retry`
+    // tries again, as for an action's fetch (`native_actions.gitEnv`). A large clone that moves
+    // bytes is never cut. Not part of the step's key (the key is the script).
+    try extra.appendSlice(arena, &.{
+        .{ .name = "GIT_HTTP_LOW_SPEED_LIMIT", .value = native_actions.git_low_speed_limit },
+        .{ .name = "GIT_HTTP_LOW_SPEED_TIME", .value = native_actions.git_low_speed_time },
+    });
     // The runner's global config, with `safe.directory` (`actions.git_config_file`): a file://
     // source is the host's, nobody's to the job's root on a root runner.
     try extra.append(arena, .{ .name = "GIT_CONFIG_GLOBAL", .value = native_actions.git_config_path });
@@ -2861,7 +2868,7 @@ pub fn fetchCheckout(b: *Backend, x: *Exec, co: job_mod.Checkout, num: u32) !dag
     }
     // The sandbox's own failure fails the step, as a fetch Dagger could not make does.
     const why = if (ended.failure.len > 0) ended.failure else out.tail();
-    const msg = x.sh.redacted(arena, why) catch why;
+    const msg = x.sh.redactedOrWithheld(arena, why);
     f.result = .{ .failed = try std.fmt.allocPrint(arena, "could not fetch {s}@{s}: {s}{s}", .{
         f.repo, f.ref_label, msg,
         if (checkout.looksLikeAuthFailure(msg)) " (the job's GITHUB_TOKEN reads only " ++
@@ -2937,7 +2944,7 @@ fn fetchCheckoutTarball(b: *Backend, x: *Exec, co: job_mod.Checkout, f_in: dagge
             break;
         },
         .failed => |why| {
-            const msg = x.sh.redacted(arena, why) catch why;
+            const msg = x.sh.redactedOrWithheld(arena, why);
             if (try retry.plan(arena, try std.fmt.allocPrint(arena, "{s}@{s}", .{ f.repo, f.ref_label }), msg, fetch_retry.transientDownload(msg))) {
                 // As the git path: the claim is let go while the retry waits, and taken again.
                 claim.release(b.io);
