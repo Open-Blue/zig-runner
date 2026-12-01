@@ -116,6 +116,42 @@ pub fn redactPath(out: []u8, path: []const u8) []const u8 {
     return out[0..n];
 }
 
+/// A URL as a log line may show it: scheme and host (userinfo cut) and the path through
+/// `redactPath`; never the query or fragment (an Azure SAS `sig=`, a token). Written to `out`,
+/// cut short when it does not fit (a URL that does not fit shows only its start).
+pub fn urlForLog(out: []u8, url: []const u8) []const u8 {
+    const scheme_end = if (std.mem.indexOf(u8, url, "://")) |i| i + 3 else 0;
+    const after = url[scheme_end..];
+    const auth_end = std.mem.indexOfAny(u8, after, "/?#") orelse after.len;
+    const authority = after[0..auth_end];
+    const host = authority[if (std.mem.lastIndexOfScalar(u8, authority, '@')) |i| i + 1 else 0..];
+    const head = @min(scheme_end, out.len);
+    @memcpy(out[0..head], url[0..head]);
+    var n: usize = head;
+    const h = @min(host.len, out.len - n);
+    @memcpy(out[n..][0..h], host[0..h]);
+    n += h;
+    // The path starts with its `/`, which `redactPath` would add as an empty first segment.
+    const path = after[auth_end..];
+    if (path.len > 0 and path[0] == '/' and n < out.len) {
+        out[n] = '/';
+        n += 1;
+        n += redactPath(out[n..], path[1..]).len;
+    }
+    return out[0..n];
+}
+
+test "urlForLog keeps the host and a redacted path, never the query" {
+    var buf: [300]u8 = undefined;
+    const sas = "https://acct.blob.core.windows.net/results/step-logs.txt?sv=2020&sig=SECRETSIG%3D&se=1";
+    try std.testing.expectEqualStrings("https://acct.blob.core.windows.net/results/step-logs.txt", urlForLog(&buf, sas));
+    try std.testing.expectEqualStrings("wss://feed.example:8443/_apis/x", urlForLog(&buf, "wss://u:pw@feed.example:8443/_apis/x?token=SECRET#f"));
+    try std.testing.expectEqualStrings("https://h.example", urlForLog(&buf, "https://h.example?sig=SECRET"));
+    try std.testing.expectEqualStrings("h.example/a/*", urlForLog(&buf, "h.example/a/eyJ" ++ "hbGciOiJSUzI1NiJ9.e30.sig?x=1"));
+    var tiny: [12]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, urlForLog(&tiny, sas), "SECRET") == null);
+}
+
 fn secretShaped(seg: []const u8) bool {
     if (seg.len == 0) return false;
     if (seg.len > 40) return true;

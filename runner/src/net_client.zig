@@ -479,7 +479,8 @@ const Live = struct {
         if (info_.@"error" != 0) {
             const m = try arena.alloc(u8, info_.message_len);
             const n = @min(zr_net_call_copy(l.call, 2, m.ptr, m.len), m.len);
-            std.log.warn("net: {s} {s}: {s}", .{ method, url, m[0..n] });
+            var url_buf: [300]u8 = undefined;
+            std.log.warn("net: {s} {s}: {s}", .{ method, request_log.urlForLog(&url_buf, url), m[0..n] });
             if (probe.opts.why) |w| {
                 w.len = @min(n, w.buf.len);
                 @memcpy(w.buf[0..w.len], m[0..w.len]);
@@ -631,7 +632,8 @@ pub const Stream = struct {
                     return 0;
                 },
                 else => |rc| {
-                    std.log.warn("net: {s}: {s}", .{ s.probe.opts.url, std.mem.sliceTo(&msg, 0) });
+                    var url_buf: [300]u8 = undefined;
+                    std.log.warn("net: {s}: {s}", .{ request_log.urlForLog(&url_buf, s.probe.opts.url), std.mem.sliceTo(&msg, 0) });
                     const e = errorOf(rc - 100);
                     s.log(.{ .err = @errorName(e) });
                     return e;
@@ -889,7 +891,8 @@ pub const Ws = struct {
             .total_ns = if (info.total_ns == std.math.maxInt(u64)) 0 else info.total_ns,
         };
         if (info.@"error" != 0) {
-            std.log.warn("net: GET {s}: {s}", .{ opts.url, w.message(&msg) });
+            var url_buf: [300]u8 = undefined;
+            std.log.warn("net: GET {s}: {s}", .{ request_log.urlForLog(&url_buf, opts.url), w.message(&msg) });
             return errorOf(info.@"error");
         }
         probe.status = info.status;
