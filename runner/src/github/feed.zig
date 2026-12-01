@@ -41,6 +41,8 @@ pub const Socket = struct {
             .deadline = limit,
             // The peer's close is waited for briefly: the job's end does not hang on a feed that went.
             .close_wait = .fromSeconds(1),
+            // A feed whose peer reads nothing is dropped after this, not waited on: it is best-effort.
+            .send_wait = .fromSeconds(5),
         });
         return .{ .ws = ws };
     }
@@ -305,6 +307,37 @@ test "a peer that reads slowly holds the queue at its bound, wakes the sender wh
         _ = std.fmt.bufPrint(&want, "{d:0>8}", .{i}) catch @panic("8 digits");
         try std.testing.expectEqualStrings(&want, f.payload[0..8]);
     }
+}
+
+test "a peer that never reads: a send gives up at its limit with Timeout, and the close after it is bounded" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var server: ws_server.Server = undefined;
+    try server.start(gpa, io, .stall);
+    defer server.stop();
+    var buf: [64]u8 = undefined;
+    var ws = try net_client.Ws.open(gpa, io, .{
+        .url = server.url(&buf),
+        .queue_limit = 4096,
+        .send_wait = .fromMilliseconds(300),
+        .close_wait = .fromMilliseconds(200),
+        .close_flush = .fromMilliseconds(200),
+    });
+    const msg: [2048]u8 = @splat('s');
+    const started = std.Io.Clock.awake.now(io);
+    // Until the kernel's buffers and the queue are full: then a send waits, and the limit ends it.
+    var outcome: ?anyerror = null;
+    for (0..100_000) |_| ws.sendText(&msg) catch |e| {
+        outcome = e;
+        break;
+    };
+    try std.testing.expectEqual(@as(?anyerror, error.Timeout), outcome);
+    // Bounded: the fill is fast; the wait is its 300 ms, not forever (the whole test under 30 s).
+    try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 30_000);
+    // The close of a connection whose peer reads nothing returns within its own limit.
+    const closing = std.Io.Clock.awake.now(io);
+    ws.close();
+    try std.testing.expect(closing.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 5_000);
 }
 
 test "a cancel ends a sender blocked in a full queue and a reader blocked for a message" {
