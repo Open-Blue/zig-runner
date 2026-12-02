@@ -478,6 +478,17 @@ fn pinBatch(b: *Batch, tbl: []const u8, link: []const u8, addr: [4]u8, mac: [6]u
     b.counter();
     b.verdict(nf_drop);
     b.endRule(r);
+    // `iifname <port> ether type arp arp saddr ether != <the job's MAC> counter drop`: the sender
+    // hardware address of the ARP too (offset 8 of the ARP header), or a job whose own address and
+    // frame source pass the rules above could say "10.211.1.4 is at <another job's MAC>" and steer
+    // the host's (and the gateway's) neighbour entry for itself to that job.
+    r = b.rule(tbl, "pin", linux.NLM_F_APPEND);
+    b.ifname(.iif, .eq, link);
+    b.payloadEq(nft_payload_ll_header, 12, &.{ 0x08, 0x06 });
+    b.payloadCmp(nft_payload_network_header, 8, .neq, &mac);
+    b.counter();
+    b.verdict(nf_drop);
+    b.endRule(r);
     // `iifname <port> ether type != ip ether type != arp counter drop`: nothing else, and above
     // all no VLAN tag. A tagged frame's tag is out of band by the time the hook runs, and the
     // link-layer payload puts it back (offset 12 reads 0x8100 or 0x88a8, so neither rule above
@@ -1815,7 +1826,13 @@ fn pinned(c: *Pinned, suffix: []const u8, dir: []const u8, pin: bool) void {
         \\nft add chain bridge zrt_pre c '{ type filter hook prerouting priority -300; }'
         \\nft add rule bridge zrt_pre c iifname zrh2 ip saddr 10.211.1.3 counter
         \\nft add rule bridge zrt_pre c iifname zrh2 arp saddr ip 10.211.1.3 counter
+        \\nft add rule bridge zrt_pre c iifname zrh2 arp saddr ether 02:00:00:00:00:01 counter
+        \\nft add rule bridge zrt_pre c iifname zrh2 arp saddr ip 10.211.1.4 arp saddr ether 02:00:00:00:00:02 counter
         \\nft add rule bridge zrt_pre c iifname zrh2 ether type vlan counter
+        \\# After the pin (bridge filter -200): the ARP that got through, as the bridge's stack would see it.
+        \\nft add chain bridge zrt_pre p '{ type filter hook prerouting priority -100; }'
+        \\nft add rule bridge zrt_pre p iifname zrh2 arp saddr ether 02:00:00:00:00:01 counter
+        \\nft add rule bridge zrt_pre p iifname zrh2 arp saddr ip 10.211.1.4 arp saddr ether 02:00:00:00:00:02 counter
         \\nft add table ip zrt_post
         \\nft add chain ip zrt_post f '{ type filter hook forward priority -10; }'
         \\# SYNs only: without the pin a spoof reaches the instance, whose SYN-ACK goes to the real A, which resets it from the same port.
@@ -1870,7 +1887,9 @@ fn pinned(c: *Pinned, suffix: []const u8, dir: []const u8, pin: bool) void {
         \\cat > $d/arp.py <<'EOF'
         \\import socket, struct, sys
         \\mac = bytes.fromhex(open("/sys/class/net/e0/address").read().strip().replace(":", ""))
-        \\arp = struct.pack("!HHBBH", 1, 0x0800, 6, 4, 1) + mac + socket.inet_aton(sys.argv[1]) + b"\0" * 6 + socket.inet_aton("10.211.0.1")
+        \\# argv[2], when given, is the sender hardware address inside the ARP (the frame's own source stays this link's).
+        \\sha = bytes.fromhex(sys.argv[2].replace(":", "")) if len(sys.argv) > 2 else mac
+        \\arp = struct.pack("!HHBBH", 1, 0x0800, 6, 4, 1) + sha + socket.inet_aton(sys.argv[1]) + b"\0" * 6 + socket.inet_aton("10.211.0.1")
         \\s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW); s.bind(("e0", 0))
         \\s.send(b"\xff" * 6 + mac + struct.pack("!H", 0x0806) + arp)
         \\EOF
@@ -1943,6 +1962,8 @@ fn pinned(c: *Pinned, suffix: []const u8, dir: []const u8, pin: bool) void {
         \\pin_ip() { t=$(pin); [ "$t" = none ] && echo none || echo "$t" | grep -v arp | grep 'ip saddr !=' | num; }
         \\pin_arp() { t=$(pin); [ "$t" = none ] && echo none || echo "$t" | grep 'arp saddr' | num; }
         \\pin_other() { t=$(pin); [ "$t" = none ] && echo none || echo "$t" | grep 'ether type !=' | grep -v saddr | num; }
+        \\chain_n() { nft list chain bridge zrt_pre $1 | grep "$2" | num; }
+        \\pin_arp_mac() { t=$(pin); [ "$t" = none ] && echo none || echo "$t" | grep 'arp saddr ether' | num; }
         \\pre_vlan() { nft list chain bridge zrt_pre c | grep -E 'ether type (vlan|8021q)' | num; }
         \\ip netns exec zrt-a-$sfx python3 $d/hold.py > $d/a.out &
         \\for i in $(seq 50); do grep -q answer $d/a.out 2>/dev/null && break; sleep 0.2; done
@@ -1954,11 +1975,16 @@ fn pinned(c: *Pinned, suffix: []const u8, dir: []const u8, pin: bool) void {
         \\ip netns exec zrt-b-$sfx python3 $d/spoof.py 10.211.1.3 43000 10.1.0.48 3398 2
         \\ip netns exec zrt-b-$sfx python3 $d/spoof.py 10.211.1.3 43001 10.1.0.77 80 2
         \\ip netns exec zrt-b-$sfx python3 $d/arp.py 10.211.1.3
+        \\# The sender hardware address: B's own address with A's MAC inside (steering), then its own MAC (the positive control).
+        \\ip netns exec zrt-b-$sfx python3 $d/arp.py 10.211.1.4 02:00:00:00:00:01
+        \\ip netns exec zrt-b-$sfx python3 $d/arp.py 10.211.1.4
         \\ip netns exec zrt-b-$sfx python3 $d/vlan.py 10.211.1.3 43002 10.1.0.48 3398
         \\sleep 0.7
         \\echo "arrived_ip $(pre_ip) arp $(pre_arp) vlan $(pre_vlan)"
         \\echo "pin_dropped_ip $(pin_ip) arp $(pin_arp)"
         \\echo "pin_dropped_other $(pin_other)"
+        \\bo=$(chain_n c 'arp saddr ip 10.211.1.4'); ao=$(chain_n p 'arp saddr ip 10.211.1.4')
+        \\echo "arp_sha steered_before=$(chain_n c 'arp saddr ether 02:00:00:00:00:01') steered_after=$(chain_n p 'arp saddr ether 02:00:00:00:00:01') own_all_passed=$([ "$bo" -ge 1 ] 2>/dev/null && [ "$bo" = "$ao" ] && echo yes || echo NO) pin_dropped_sha $(pin_arp_mac)"
         \\echo "reached_forward spoof=$(post_a) own=$(post_b)"
         \\echo "a_still $(ip netns exec zrt-a-$sfx python3 $d/try.py 10.1.0.48 3398)"
     ;
@@ -2020,11 +2046,15 @@ test "native nft: a job's packets carry its own source address, and nothing else
         if (pin) {
             try std.testing.expect(std.mem.indexOf(u8, out, "pin_dropped_ip 2 arp 1") != null);
             try std.testing.expect(std.mem.indexOf(u8, out, "pin_dropped_other 1") != null);
+            // The ARP naming A's MAC as its sender (B's own address in it) is dropped by the pin
+            // alone; B's own ARP, with its own address and MAC, gets through (the positive control).
+            try std.testing.expect(std.mem.indexOf(u8, out, "arp_sha steered_before=1 steered_after=0 own_all_passed=yes pin_dropped_sha 1") != null);
             try std.testing.expect(std.mem.indexOf(u8, out, "reached_forward spoof=0 own=") != null);
         } else {
             // No pin: the spoofs of A's address reach `forward` (the one to the instance, the one
             // out of the uplink, and the VLAN 0 tagged one to the instance).
             try std.testing.expect(std.mem.indexOf(u8, out, "pin_dropped_ip none arp none") != null);
+            try std.testing.expect(std.mem.indexOf(u8, out, "arp_sha steered_before=1 steered_after=1 own_all_passed=yes pin_dropped_sha none") != null);
             try std.testing.expect(std.mem.indexOf(u8, out, "reached_forward spoof=3") != null);
         }
     }

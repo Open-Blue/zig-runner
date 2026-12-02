@@ -1,0 +1,3 @@
+kind: Fixed
+body: The native job's source pin also drops an ARP whose sender hardware address is not the job's own MAC, so a job cannot steer the host's neighbour entry for its address to another job's MAC
+time: 2026-12-01T23:51:43.533606814-05:00
