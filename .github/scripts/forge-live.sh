@@ -167,15 +167,20 @@ if [ -n "${APT_MIRROR:-}" ]; then
 		[ -f "$f" ] && sed -i -E "s#https?://[A-Za-z0-9.]*(archive|security)[.]ubuntu[.]com/ubuntu/?#$APT_MIRROR#g" "$f"
 	done
 fi
-echo "forge-live: container apt: mirror ${APT_MIRROR:-none (the image archive)}, IPv4 only, 5 retries, 20 s timeout"
-grep -hE '^(URIs:|deb )' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null | sed 's/^/forge-live: apt source: /' || true
+# Also in /out/apt-facts, which the host prints in the job log (runner.log is only its tail on failure).
+say() {
+	echo "$*"
+	echo "$*" >>/out/apt-facts
+}
+say "forge-live: container apt: mirror ${APT_MIRROR:-none (the image archive)}, IPv4 only, 5 retries, 20 s timeout"
+grep -hE '^(URIs:|deb )' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null | sed 's/^/forge-live: apt source: /' | tee -a /out/apt-facts || true
 for h in archive.ubuntu.com security.ubuntu.com; do
-	echo "forge-live: $h resolves (IPv4) to: $(getent ahostsv4 "$h" | awk '{print $1}' | sort -u | tr '\n' ' ')"
+	say "forge-live: $h resolves (IPv4) to: $(getent ahostsv4 "$h" | awk '{print $1}' | sort -u | tr '\n' ' ')"
 done
 apt_log=$(mktemp)
 apt-get update -q >"$apt_log" 2>&1 && apt-get install -y -q nftables iproute2 util-linux procps ca-certificates git >>"$apt_log" 2>&1 || {
-	echo "forge-live: apt failed in the container; its output:"
-	tail -n 40 "$apt_log"
+	say "forge-live: apt failed in the container; its output:"
+	tail -n 40 "$apt_log" | tee -a /out/apt-facts
 	exit 1
 }
 mkdir -p /sys/fs/cgroup/init
@@ -206,6 +211,8 @@ IN
 		grep -aq "registered runner\|registered earlier" "$out/runner.log" 2>/dev/null && break
 		sleep 1
 	done
+	# What the container's apt used (and, when it failed, said), in the job's log either way.
+	cat "$out/apt-facts" >&2 2>/dev/null || true
 	grep -aq "registered runner\|registered earlier" "$out/runner.log" || {
 		echo "forge-live: the runner did not register; its log:" >&2
 		tail -n 30 "$out/runner.log" >&2
