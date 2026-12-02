@@ -135,6 +135,11 @@ make_rootfs() {
 	if [[ -n $prefix ]]; then
 		script="$prefix$script$(.github/scripts/apt.sh mirror-suffix)"
 	fi
+	# A hosted VM has no IPv6 route, and apt tries the archive's IPv6 addresses first: held to IPv4,
+	# with retries and a timeout, for this build only (the file is removed before the rootfs is
+	# exported, so the rootfs is the recipe's).
+	conf=/etc/apt/apt.conf.d/99zr-e2e
+	script="mkdir -p /etc/apt/apt.conf.d && printf 'Acquire::ForceIPv4 \"true\";\\nAcquire::Retries \"5\";\\nAcquire::http::Timeout \"20\";\\n' >$conf && echo 'rootfs: apt held to IPv4, 5 retries, 20 s timeout' && $script && rm -f $conf"
 	sudo rm -rf "$rootfs" "$rootfs.ok" "$rootfs.failed"
 	sudo mkdir -p "$rootfs"
 	echo "rootfs: provisioning in container $rootfs_container"
