@@ -149,13 +149,35 @@ main() {
 	# What the privileged runner container sees: the runner, its script and the registration token,
 	# and not the admin API token beside them.
 	rdir=$dir/runner-$forge
+	# The VM's own archive mirror, when its sources name one (a hosted runner's: azure.archive.ubuntu.com).
+	apt_mirror=$(grep -hoE 'https?://[A-Za-z0-9.]*azure[.]archive[.]ubuntu[.]com/ubuntu/?' /etc/apt/sources.list /etc/apt/sources.list.d/* /etc/apt/apt-mirrors.txt 2>/dev/null | head -n 1 || true)
+	echo "forge-live: container apt mirror: ${apt_mirror:-none named by the host sources (the image archive)}"
 	mkdir -p "$rdir"
 	cat >"$rdir/inner.sh" <<'IN'
 #!/bin/bash
 set -e
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq >/dev/null
-apt-get install -y -qq nftables iproute2 util-linux procps ca-certificates git >/dev/null
+# A hosted VM has no IPv6 route and Ubuntu's archive answers its IPv6 addresses first: apt is held
+# to IPv4, retries, and gives up on a silent server. The VM's own mirror (APT_MIRROR, what the host's
+# sources name: Azure's) replaces archive.ubuntu.com and security.ubuntu.com in the container's.
+mkdir -p /etc/apt/apt.conf.d
+printf 'Acquire::ForceIPv4 "true";\nAcquire::Retries "5";\nAcquire::http::Timeout "20";\n' >/etc/apt/apt.conf.d/99zr-live
+if [ -n "${APT_MIRROR:-}" ]; then
+	for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do
+		[ -f "$f" ] && sed -i -E "s#https?://[A-Za-z0-9.]*(archive|security)[.]ubuntu[.]com/ubuntu/?#$APT_MIRROR#g" "$f"
+	done
+fi
+echo "forge-live: container apt: mirror ${APT_MIRROR:-none (the image archive)}, IPv4 only, 5 retries, 20 s timeout"
+grep -hE '^(URIs:|deb )' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null | sed 's/^/forge-live: apt source: /' || true
+for h in archive.ubuntu.com security.ubuntu.com; do
+	echo "forge-live: $h resolves (IPv4) to: $(getent ahostsv4 "$h" | awk '{print $1}' | sort -u | tr '\n' ' ')"
+done
+apt_log=$(mktemp)
+apt-get update -q >"$apt_log" 2>&1 && apt-get install -y -q nftables iproute2 util-linux procps ca-certificates git >>"$apt_log" 2>&1 || {
+	echo "forge-live: apt failed in the container; its output:"
+	tail -n 40 "$apt_log"
+	exit 1
+}
 mkdir -p /sys/fs/cgroup/init
 for p in $(</sys/fs/cgroup/cgroup.procs); do echo "$p" >/sys/fs/cgroup/init/cgroup.procs || true; done
 echo "+cpu +memory +pids +io" >/sys/fs/cgroup/cgroup.subtree_control
@@ -178,7 +200,7 @@ IN
 	# shellcheck disable=SC2064
 	trap "rm -rf '$rdir'; cleanup" EXIT
 	docker run -d --name "$runner" --privileged --network host --cgroupns private --memory 4g --memory-swap 4g \
-		--oom-score-adj=800 -e FORGE_URL="$url" -e FORGE_PLATFORM="$forge" -v "$rdir:/live:ro" -v "$out:/out" -v "$store:/store" \
+		--oom-score-adj=800 -e FORGE_URL="$url" -e FORGE_PLATFORM="$forge" -e APT_MIRROR="$apt_mirror" -v "$rdir:/live:ro" -v "$out:/out" -v "$store:/store" \
 		"$base" bash -c '/live/inner.sh >>/out/runner.log 2>&1' >/dev/null
 	for _ in $(seq 360); do
 		grep -aq "registered runner\|registered earlier" "$out/runner.log" 2>/dev/null && break

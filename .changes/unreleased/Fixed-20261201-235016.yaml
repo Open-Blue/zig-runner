@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'CI''s Live gitea/forgejo job and the end-to-end native rootfs build no longer fail on a hosted VM with no IPv6 route: the container''s apt is held to IPv4 with 5 retries and a 20 s timeout, forge-live points the container at the VM''s own Azure mirror, and the job log names the mirror, the sources, the addresses and apt''s output when it fails'
+time: 2026-12-01T23:50:16.627769038-05:00
