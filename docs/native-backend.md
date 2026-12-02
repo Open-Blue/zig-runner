@@ -240,7 +240,7 @@ On a root runner, each step runs:
   The table is the runner's alone and replaced whole, so runners of one host that serve
   different instances must be one pool: the last to make the rules decides. Jobs cannot reach each other: each veth is an isolated bridge port
   (`IFLA_BRPORT_ISOLATED`), and `FORWARD` drops traffic from `zr0` back to `zr0`. A job also sends only its own frames: its port's bridge-family
-  table (`zig_runner_pin<slot>`, #603) drops IPv4 and ARP from any other address, anything that is not
+  table (`zig_runner_pin<slot>`, #603) drops IPv4 and ARP from any other address (an ARP's sender hardware address must be the job's MAC too, so a job cannot say "my address is at another job's MAC"), anything that is not
   IPv4 or ARP, and (#616) any frame whose Ethernet source is not the MAC the helper gave the job's
   `eth0` (random, set when the veth is made, so the pin names it before the port exists). The rule
   runs before the bridge learns a frame's source, so no frame it sees puts a made-up MAC in the
