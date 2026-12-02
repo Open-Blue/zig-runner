@@ -120,7 +120,7 @@ engine() {
 # script its own (--provision-script). Writes $rootfs.ok, or $rootfs.failed, which `start` waits on,
 # and its pid to $out/rootfs.pid, so that `start` can tell a build that is slow from one that died.
 make_rootfs() {
-	local bin image prefix script
+	local bin image prefix script conf
 	mkdir -p "$out"
 	echo $$ >"$out/rootfs.pid"
 	bin=$(realpath "${1:?}")
@@ -139,6 +139,7 @@ make_rootfs() {
 	# with retries and a timeout, for this build only (the file is removed before the rootfs is
 	# exported, so the rootfs is the recipe's).
 	conf=/etc/apt/apt.conf.d/99zr-e2e
+	echo "rootfs: apt held to IPv4, 5 retries, 20 s timeout (the build's own drop-in $conf)"
 	script="mkdir -p /etc/apt/apt.conf.d && printf 'Acquire::ForceIPv4 \"true\";\\nAcquire::Retries \"5\";\\nAcquire::http::Timeout \"20\";\\n' >$conf && echo 'rootfs: apt held to IPv4, 5 retries, 20 s timeout' && $script && rm -f $conf"
 	sudo rm -rf "$rootfs" "$rootfs.ok" "$rootfs.failed"
 	sudo mkdir -p "$rootfs"
@@ -181,8 +182,13 @@ rootfs_status() {
 # line and its status (rootfs_status); a timeout says the last status. Time is the clock's, not the
 # loop's: the status's archive probe can take up to 30 s.
 wait_rootfs() {
-	local start=$SECONDS deadline=$((SECONDS + timeout)) pid="" waited=0 next=60 status="none taken yet"
+	local start=$SECONDS deadline=$((SECONDS + timeout)) pid="" waited=0 next=60 status="none taken yet" said=0
 	while ((SECONDS < deadline)); do
+		# How the build's apt was set up and which mirror it took (rootfs.log's, said once in the job's log).
+		if ((! said)) && grep -aqE '^(rootfs: apt held|apt.sh: )' "$out/rootfs.log" 2>/dev/null; then
+			grep -aE '^(rootfs: apt held|apt.sh: )' "$out/rootfs.log" | head -n 8
+			said=1
+		fi
 		waited=$((SECONDS - start))
 		sudo test -e "$rootfs.ok" -o -e "$rootfs.failed" && break
 		[[ -z $pid && -e $out/rootfs.pid ]] && pid=$(<"$out/rootfs.pid")
