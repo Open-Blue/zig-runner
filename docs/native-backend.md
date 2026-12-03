@@ -2565,12 +2565,16 @@ address the socket is about to connect to, on the first request and on every red
   metadata addresses (AWS `fd00:ec2::254`, Alibaba 100.100.100.200, Azure's WireServer 168.63.129.16); 192.0.0.0/24
   (Oracle's 192.0.0.192), 198.18.0.0/15 and `64:ff9b:1::/48`; the runner's own job network
   (`RUNNER_NATIVE_SUBNET`, default 10.211.0.0/16; IPv4 only) and the host's Docker bridges (172.17.0.0/16, and
-  `docker0` and `br-*` as the routing table has them when the job starts).
+  `docker0` and `br-*` as the routing table has them, read at each `ADD`; when it cannot be read the ADD goes on
+  with 172.17.0.0/16 alone, with a warning, or fails when `RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1` is set).
+  IPv6 Docker bridges and bridges not named `docker0` or `br-*` (a custom name, podman, `virbr0`, `lxdbr0`) are
+  covered only by the private-range refusal, so they are reachable under `RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1`.
 - **Refused unless `RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1`** (`--native-add-allow-private`): RFC1918, CGNAT 100.64/10
   (tailnets) and unique-local `fc00::/7`, which a job's own network policy would not let it reach either. Set it
   for an operator whose `ADD` sources are on the LAN.
 - **Proxy:** with `HTTP(S)_PROXY` the proxy connects and resolves, so a name's address cannot be checked here: an
-  `ADD` by name fails closed with an error naming the proxy; an address written out is still checked exactly.
+  `ADD` by name fails closed with an error naming the proxy; an address written out, in any form the C library's
+  `inet_aton` reads (`127.1`, `2130706433`, `0x7f.1`, `0177.0.0.1`), is still checked exactly, with or without the opt-in.
   `RUNNER_NATIVE_ADD_VIA_PROXY=1` (`--native-add-via-proxy`) lets names through, trusting the proxy's own egress
   policy.
 

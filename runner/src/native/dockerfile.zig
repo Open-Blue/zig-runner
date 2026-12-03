@@ -447,6 +447,8 @@ pub const Context = struct {
     digestFn: *const fn (self: *Context, arena: Allocator, sources: []const []const u8) anyerror![64]u8,
     /// `ADD`'s download of `url`: the file it was saved in, and its content's digest. Null when
     /// the build cannot download.
+    /// Why the last `fetchFn` failed, when it can say (the address refused and which setting allows it).
+    fetch_why: []const u8 = "",
     fetchFn: ?*const fn (self: *Context, arena: Allocator, url: []const u8) anyerror!Fetched = null,
 };
 
@@ -860,8 +862,9 @@ const Planner = struct {
                 const is_http = std.mem.startsWith(u8, src, "http://") or std.mem.startsWith(u8, src, "https://");
                 if (!is_http) return p.refuseFmt(ins.line, "ADD of {s}: only http and https URLs are native", .{src});
                 const fetch = p.context.fetchFn orelse return p.refuse(ins.line, "ADD of a URL needs the network");
+                p.context.fetch_why = "";
                 const got = fetch(p.context, arena, src) catch |e|
-                    return p.refuseFmt(ins.line, "ADD of {s} failed: {s}", .{ src, @errorName(e) });
+                    return p.refuseFmt(ins.line, "ADD of {s} failed: {s}{s}{s}", .{ src, @errorName(e), if (p.context.fetch_why.len > 0) ": " else "", p.context.fetch_why });
                 try sources.append(arena, .{ .url = .{ .url = src, .file = got.file, .name = urlName(src) } });
                 try urls.append(arena, try arena.dupe(u8, &got.digest));
                 continue;

@@ -149,6 +149,8 @@ pub fn run(r: &Request) -> Answer {
         read_idle_ms: 3000,
         flags: FLAG_FRESH | if r.stream_response { FLAG_STREAM_RESPONSE } else { 0 },
         total_ms: 8000,
+        deny_ranges: std::ptr::null(),
+        deny_ranges_len: 0,
     };
     let (mut call, mut fd) = (std::ptr::null_mut(), -1);
     let mut msg = [0u8; 256];

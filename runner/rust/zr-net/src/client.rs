@@ -99,6 +99,36 @@ fn leaked_ranges(text: &str) -> Ranges {
     r
 }
 
+/// A host written as the C library's `inet_aton` reads it: one to four numbers, each decimal, `0x`
+/// hex or `0` octal, the last filling the remaining bytes (`127.1`, `2130706433`, `0x7f.1`,
+/// `0177.0.0.1`). None when it is not such a form (a name).
+pub(crate) fn inet_aton(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut nums = Vec::with_capacity(parts.len());
+    for p in &parts {
+        let n = if let Some(h) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            u64::from_str_radix(h, 16).ok()?
+        } else if p.len() > 1 && p.starts_with('0') {
+            u64::from_str_radix(p, 8).ok()?
+        } else {
+            p.parse::<u64>().ok().filter(|_| p.bytes().all(|b| b.is_ascii_digit()))?
+        };
+        nums.push(n);
+    }
+    let (last, head) = nums.split_last()?;
+    if head.iter().any(|n| *n > 255) || *last >= 1u64 << (8 * (5 - nums.len() as u32)) {
+        return None;
+    }
+    let mut v: u64 = *last;
+    for (i, n) in head.iter().enumerate() {
+        v |= n << (8 * (3 - i as u32));
+    }
+    Some(std::net::Ipv4Addr::from(v as u32))
+}
+
 impl Deny {
     pub const NONE: Deny = Deny { bits: 0, ranges: &[] };
     /// Loopback (127/8, ::1) and the unspecified address (0/8, ::).
@@ -516,7 +546,7 @@ impl Client {
             // The proxy connects to the target and resolves its name itself, so what this client
             // checks is not what is connected to. An address written out is checked exactly; a name
             // is refused unless the operator trusts the proxy's own egress policy (`VIA_PROXY`).
-            match target.host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+            match target.host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok().or_else(|| inet_aton(&target.host).map(std::net::IpAddr::V4)).ok_or(()) {
                 Ok(ip) => {
                     if let Some(why) = deny.refuses(ip) {
                         return Err((Code::AddressRefused, format!("{}: {ip} is {why}, which this request does not connect to", target.host)));
@@ -1142,6 +1172,16 @@ mod tests {
     }
 
     #[test]
+    fn inet_aton_reads_the_numeric_shorthands() {
+        for (host, want) in [("127.1", "127.0.0.1"), ("2130706433", "127.0.0.1"), ("0x7f.1", "127.0.0.1"), ("0177.0.0.1", "127.0.0.1"), ("0x7f000001", "127.0.0.1"), ("169.254.43518", "169.254.169.254"), ("0", "0.0.0.0"), ("1.2.3.4", "1.2.3.4")] {
+            assert_eq!(super::inet_aton(host), Some(want.parse().unwrap()), "{host}");
+        }
+        for name in ["metadata.example", "1.2.3.4.5", "256.1.1.1", "1.2.3.99999999", "0x", "08", "", "a.1"] {
+            assert_eq!(super::inet_aton(name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn deny_classifies_every_form_of_a_refused_address() {
         let local = Deny::LOCAL;
         for refused in [
@@ -1237,6 +1277,12 @@ mod tests {
         let mut sp = spec(Method::GET, "http://169.254.169.254/latest".to_string());
         sp.deny = Deny::bits(Deny::LINK_LOCAL | Deny::VIA_PROXY);
         assert_eq!(c.run(sp).await.err().map(|e| e.0 .0), Some(Code::AddressRefused));
+        // Numeric shorthands are addresses, not names, even with the opt-in.
+        for host in ["127.1", "2130706433", "0x7f.1", "0177.0.0.1", "0xa9fea9fe"] {
+            let mut sp = spec(Method::GET, format!("http://{host}/x"));
+            sp.deny = Deny::bits(Deny::LOCAL.bits | Deny::VIA_PROXY);
+            assert_eq!(c.run(sp).await.err().map(|e| e.0 .0), Some(Code::AddressRefused), "{host}");
+        }
         assert_eq!((proxy.accepts.load(Ordering::SeqCst), s.accepts.load(Ordering::SeqCst)), (0, 0), "the proxy was never connected to");
         // With the operator's opt-in a name goes through the proxy (trusting its own egress policy).
         let mut sp = spec(Method::GET, "http://metadata.example/echo".to_string());
