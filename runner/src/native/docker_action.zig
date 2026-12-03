@@ -452,7 +452,7 @@ const Planning = struct {
         // The URL is the action repository's, which the job does not trust: the host's own services
         // (loopback), cloud metadata (link-local) and, unless allowed, its private network are not
         // fetched, whatever form the address is written in or a redirect leads to.
-        const res = try net_client.fetch(arena, p.b.io, .{ .url = url, .max_response = max_add_bytes, .deny = addDeny(p.b.add_allow_private) });
+        const res = try net_client.fetch(arena, p.b.io, .{ .url = url, .max_response = max_add_bytes, .deny = addDeny(p.b.add_allow_private), .deny_via_proxy = p.b.add_via_proxy, .deny_ranges = try addRanges(arena, p.b.io, p.b.subnet) });
         if (res.status != .ok) return error.BadStatus;
         var sum: [32]u8 = undefined;
         Sha256.hash(res.body, &sum, .{});
@@ -466,6 +466,56 @@ const Planning = struct {
 /// What an `ADD <url>` does not connect to (`RUNNER_NATIVE_ADD_ALLOW_PRIVATE`).
 fn addDeny(allow_private: bool) net_client.Deny {
     return if (allow_private) .local else .private;
+}
+
+/// What an `ADD <url>` never connects to, whatever `RUNNER_NATIVE_ADD_ALLOW_PRIVATE` says, besides
+/// loopback, link-local and the cloud metadata addresses (zr-net): the runner's own job network,
+/// and the host's Docker bridges (docker0 and `br-*`, from the routing table, and Docker's default
+/// 172.17.0.0/16), where the engine and the jobs' services live. Comma-separated `a.b.c.d/p`.
+fn addRanges(arena: Allocator, io: std.Io, subnet: @import("net.zig").Subnet) ![]const u8 {
+    const route = std.Io.Dir.cwd().readFileAlloc(io, "/proc/net/route", arena, .limited(256 << 10)) catch "";
+    return ranges(arena, subnet, route);
+}
+
+fn ranges(arena: Allocator, subnet: @import("net.zig").Subnet, route: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    try w.print("{d}.{d}.{d}.{d}/{d},172.17.0.0/16", .{ subnet.base[0], subnet.base[1], subnet.base[2], subnet.base[3], subnet.prefix });
+    var lines = std.mem.tokenizeScalar(u8, route, '\n');
+    _ = lines.next(); // the header
+    while (lines.next()) |line| {
+        var f = std.mem.tokenizeAny(u8, line, " \t");
+        const iface = f.next() orelse continue;
+        if (!std.mem.eql(u8, iface, "docker0") and !std.mem.startsWith(u8, iface, "br-")) continue;
+        const dest = std.fmt.parseInt(u32, f.next() orelse continue, 16) catch continue;
+        _ = f.next(); // gateway
+        _ = f.next(); // flags
+        _ = f.next(); // refcnt
+        _ = f.next(); // use
+        _ = f.next(); // metric
+        const mask = std.fmt.parseInt(u32, f.next() orelse continue, 16) catch continue;
+        if (mask == 0 or dest == 0) continue;
+        const prefix: u8 = @popCount(mask);
+        const d = std.mem.toBytes(dest); // /proc/net/route prints the little-endian word
+        try w.print(",{d}.{d}.{d}.{d}/{d}", .{ d[0], d[1], d[2], d[3], prefix });
+    }
+    return out.written();
+}
+
+test "an ADD never connects to the runner's subnet or the host's Docker bridges" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const route =
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n" ++
+        "wlan0\t00000000\t0100A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n" ++
+        "wlan0\t0000A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n" ++
+        "docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n" ++
+        "br-1a2b3c4d5e6f\t000012AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n" ++
+        "zr0\t0000D30A\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
+    const got = try ranges(a.allocator(), .default, route);
+    // The LAN (wlan0) is not here: private ranges are the operator's to allow.
+    try std.testing.expectEqualStrings("10.211.0.0/16,172.17.0.0/16,172.17.0.0/16,172.18.0.0/16", got);
+    try std.testing.expectEqualStrings("10.211.0.0/16,172.17.0.0/16", try ranges(a.allocator(), .default, ""));
 }
 
 /// The most an `ADD` of a URL downloads, held in memory whole.

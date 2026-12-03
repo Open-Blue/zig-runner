@@ -70,25 +70,75 @@ pub enum Code {
 /// one, and a redirect to one are all caught). IPv4 embedded in an IPv6 address (mapped, compatible,
 /// NAT64 `64:ff9b::/96`, 6to4) is judged as the IPv4 it carries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Deny(pub u8);
+pub struct Deny {
+    pub bits: u8,
+    /// IPv4 ranges also refused (the runner's own subnet, the Docker bridges): `Deny::with_ranges`.
+    pub ranges: &'static [(u32, u8)],
+}
+
+type Ranges = &'static [(u32, u8)];
+
+/// The range lists made so far, kept for the life of the process: one per distinct text.
+fn leaked_ranges(text: &str) -> Ranges {
+    static MADE: std::sync::Mutex<Vec<(String, Ranges)>> = std::sync::Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, r)) = made.iter().find(|(t, _)| t == text) {
+        return r;
+    }
+    let list: Vec<(u32, u8)> = text
+        .split([',', ' ', '\n'])
+        .filter_map(|c| {
+            let (ip, p) = c.trim().split_once('/')?;
+            let ip: std::net::Ipv4Addr = ip.parse().ok()?;
+            let p: u8 = p.parse().ok().filter(|p| *p <= 32)?;
+            Some((u32::from(ip), p))
+        })
+        .collect();
+    let r: Ranges = Box::leak(list.into_boxed_slice());
+    made.push((text.to_string(), r));
+    r
+}
 
 impl Deny {
-    pub const NONE: Deny = Deny(0);
+    pub const NONE: Deny = Deny { bits: 0, ranges: &[] };
     /// Loopback (127/8, ::1) and the unspecified address (0/8, ::).
     pub const LOOPBACK: u8 = 1;
     /// Link-local (169.254/16, fe80::/10), which includes the cloud metadata endpoints.
     pub const LINK_LOCAL: u8 = 2;
-    /// Private ranges: RFC1918, CGNAT 100.64/10 (tailnets), unique-local fc00::/7 (fd00:ec2::254 too).
+    /// Private ranges: RFC1918, CGNAT 100.64/10 (tailnets), unique-local fc00::/7.
     pub const PRIVATE: u8 = 4;
-    pub const LOCAL: Deny = Deny(Self::LOOPBACK | Self::LINK_LOCAL);
+    /// Through a proxy the proxy connects and resolves, so a name cannot be checked: refused unless
+    /// this says the operator trusts the proxy's own egress policy.
+    pub const VIA_PROXY: u8 = 8;
+    pub const LOCAL: Deny = Deny { bits: Self::LOOPBACK | Self::LINK_LOCAL, ranges: &[] };
 
-    pub fn on(self) -> bool {
-        self.0 != 0
+    pub const fn bits(bits: u8) -> Deny {
+        Deny { bits, ranges: &[] }
     }
 
-    /// Why `ip` is refused, or None.
+    /// `ranges`: `a.b.c.d/p` entries separated by commas, refused whatever else is allowed.
+    pub fn with_ranges(self, ranges: &str) -> Deny {
+        Deny { ranges: leaked_ranges(ranges), ..self }
+    }
+
+    pub fn on(self) -> bool {
+        self.bits & 7 != 0 || !self.ranges.is_empty()
+    }
+
+    pub fn via_proxy(self) -> bool {
+        self.bits & Self::VIA_PROXY != 0
+    }
+
+    /// Why `ip` is refused, or None. Always refused when the request denies anything: link-local
+    /// and the cloud metadata addresses (AWS fd00:ec2::254, Alibaba 100.100.100.200, Azure's
+    /// WireServer 168.63.129.16, Oracle's 192.0.0.192 in 192.0.0.0/24; GCP, Oracle, DigitalOcean,
+    /// OpenStack and Azure IMDS answer on 169.254.169.254), the benchmarking range 198.18/15, and
+    /// the given `ranges`.
     pub fn refuses(self, ip: std::net::IpAddr) -> Option<&'static str> {
         use std::net::IpAddr;
+        if !self.on() {
+            return None;
+        }
         match ip {
             IpAddr::V4(v) => self.refuses_v4(v),
             IpAddr::V6(v) => {
@@ -112,13 +162,19 @@ impl Deny {
                     }
                 }
                 if v.is_unspecified() || v.is_loopback() {
-                    return (self.0 & Self::LOOPBACK != 0).then_some("loopback or unspecified");
+                    return (self.bits & Self::LOOPBACK != 0).then_some("loopback or unspecified");
                 }
                 if s[0] & 0xffc0 == 0xfe80 {
-                    return (self.0 & Self::LINK_LOCAL != 0).then_some("link-local");
+                    return Some("link-local");
+                }
+                if s == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+                    return Some("a cloud metadata address (AWS)");
+                }
+                if (a, b, c) == (0x64, 0xff9b, 1) {
+                    return Some("NAT64 local-use (64:ff9b:1::/48)");
                 }
                 if s[0] & 0xfe00 == 0xfc00 {
-                    return (self.0 & Self::PRIVATE != 0).then_some("private (unique-local)");
+                    return (self.bits & Self::PRIVATE != 0).then_some("private (unique-local)");
                 }
                 None
             }
@@ -127,14 +183,28 @@ impl Deny {
 
     fn refuses_v4(self, v: std::net::Ipv4Addr) -> Option<&'static str> {
         let o = v.octets();
+        let n = u32::from(v);
         if o[0] == 0 || o[0] == 127 {
-            return (self.0 & Self::LOOPBACK != 0).then_some("loopback or unspecified");
+            return (self.bits & Self::LOOPBACK != 0).then_some("loopback or unspecified");
         }
         if o[0] == 169 && o[1] == 254 {
-            return (self.0 & Self::LINK_LOCAL != 0).then_some("link-local");
+            return Some("link-local (cloud metadata)");
+        }
+        match o {
+            [100, 100, 100, 200] => return Some("a cloud metadata address (Alibaba)"),
+            [168, 63, 129, 16] => return Some("a cloud metadata address (Azure WireServer)"),
+            [192, 0, 0, _] => return Some("IETF protocol assignments 192.0.0.0/24 (Oracle metadata 192.0.0.192)"),
+            [198, 18 | 19, _, _] => return Some("benchmarking range 198.18.0.0/15"),
+            _ => {}
+        }
+        for (base, p) in self.ranges {
+            let mask = if *p == 0 { 0 } else { u32::MAX << (32 - *p as u32) };
+            if n & mask == base & mask {
+                return Some("the runner's own network or a Docker bridge");
+            }
         }
         if v.is_private() || (o[0] == 100 && o[1] & 0xc0 == 64) {
-            return (self.0 & Self::PRIVATE != 0).then_some("private or shared (RFC1918, CGNAT)");
+            return (self.bits & Self::PRIVATE != 0).then_some("private or shared (RFC1918, CGNAT)");
         }
         None
     }
@@ -442,16 +512,20 @@ impl Client {
 
     async fn transport_once(&self, target: &Target, via: Option<&crate::proxy::Target>, deny: Deny) -> Result<(Stream, (u64, u64), u64), Fail> {
         let mut t = (UNKNOWN, UNKNOWN);
-        if via.is_some() && deny.on() {
-            // The proxy's own address is the proxy's business; the target is checked by name here.
-            let addrs: Vec<SocketAddr> = match target.host.parse::<std::net::IpAddr>() {
-                Ok(ip) => vec![SocketAddr::new(ip, target.port)],
-                Err(_) => tokio::net::lookup_host((target.host.as_str(), target.port)).await.map_err(|e| (Code::Dns, format!("{}: {e}", target.host)))?.collect(),
-            };
-            for a in addrs {
-                if let Some(why) = deny.refuses(a.ip()) {
-                    return Err((Code::AddressRefused, format!("{}: {} is {why}, which this request does not connect to", target.host, a.ip())));
+        if let (Some(p), true) = (via, deny.on()) {
+            // The proxy connects to the target and resolves its name itself, so what this client
+            // checks is not what is connected to. An address written out is checked exactly; a name
+            // is refused unless the operator trusts the proxy's own egress policy (`VIA_PROXY`).
+            match target.host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+                Ok(ip) => {
+                    if let Some(why) = deny.refuses(ip) {
+                        return Err((Code::AddressRefused, format!("{}: {ip} is {why}, which this request does not connect to", target.host)));
+                    }
                 }
+                Err(_) if !deny.via_proxy() => {
+                    return Err((Code::AddressRefused, format!("{}: the request goes through the proxy {}:{}, which resolves the name itself, so its address cannot be checked; refused (the operator opts in with RUNNER_NATIVE_ADD_VIA_PROXY=1, trusting the proxy's egress policy)", target.host, p.host, p.port)));
+                }
+                Err(_) => {}
             }
         }
         let mut tls_ns = UNKNOWN;
@@ -1074,21 +1148,31 @@ mod tests {
             "127.0.0.1", "127.255.255.254", "0.0.0.0", "0.1.2.3", "169.254.169.254", "169.254.0.1", "::1", "::", "fe80::1", "febf::1",
             // embedded IPv4: mapped, compatible, NAT64, 6to4
             "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::127.0.0.1", "::a9fe:a9fe", "64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "2002:7f00:1::", "2002:a9fe:a9fe::1",
+            // the metadata list, the benchmarking range, IETF assignments, NAT64 local-use: always
+            "fd00:ec2::254", "100.100.100.200", "168.63.129.16", "192.0.0.192", "192.0.0.1", "198.18.0.1", "198.19.255.255", "64:ff9b:1::1", "::ffff:100.100.100.200", "64:ff9b::6464:64c8",
         ] {
             assert!(local.refuses(ip(refused)).is_some(), "{refused} must be refused");
         }
-        for allowed in ["93.184.216.34", "1.1.1.1", "2606:4700::1111", "10.0.0.1", "192.168.1.1", "100.64.0.1", "fd00:ec2::254", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::1", "fec0::1"] {
+        for allowed in ["93.184.216.34", "1.1.1.1", "2606:4700::1111", "10.0.0.1", "192.168.1.1", "100.64.0.1", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::1", "fec0::1"] {
             assert!(local.refuses(ip(allowed)).is_none(), "{allowed} is not local");
         }
         // The private set: RFC1918, CGNAT (tailnets), unique-local (the EC2 IPv6 metadata address is one).
-        let all = Deny(Deny::LOCAL.0 | Deny::PRIVATE);
-        for refused in ["10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1", "100.64.0.1", "100.127.255.255", "fd00:ec2::254", "fd7a:115c:a1e0::1", "::ffff:10.1.1.1", "64:ff9b::a00:1", "::ffff:100.100.100.100"] {
+        let all = Deny::bits(Deny::LOCAL.bits | Deny::PRIVATE);
+        for refused in ["10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1", "100.64.0.1", "100.127.255.255", "fd7a:115c:a1e0::1", "::ffff:10.1.1.1", "64:ff9b::a00:1", "::ffff:100.100.100.100"] {
             assert!(all.refuses(ip(refused)).is_some(), "{refused} must be refused");
         }
         for allowed in ["172.15.255.255", "172.32.0.1", "100.63.255.255", "100.128.0.1", "8.8.8.8", "2606:4700::1111"] {
             assert!(all.refuses(ip(allowed)).is_none(), "{allowed} is public");
         }
         assert!(Deny::NONE.refuses(ip("127.0.0.1")).is_none());
+        // The runner's own subnet and a Docker bridge, refused even when the private ranges are allowed.
+        let ranges = Deny::LOCAL.with_ranges("10.211.0.0/16,172.17.0.0/16");
+        for refused in ["10.211.1.3", "10.211.255.255", "172.17.0.2", "::ffff:10.211.0.1"] {
+            assert!(ranges.refuses(ip(refused)).is_some(), "{refused} must be refused");
+        }
+        for allowed in ["10.212.0.1", "172.18.0.1", "192.168.1.1", "10.0.0.1"] {
+            assert!(ranges.refuses(ip(allowed)).is_none(), "{allowed} is allowed with the private ranges");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1100,34 +1184,66 @@ mod tests {
         sp.deny = Deny::LOCAL;
         assert_eq!(c.run(sp).await.err().map(|e| e.0 .0), Some(Code::AddressRefused));
         assert_eq!(s.hits.load(Ordering::SeqCst), 0, "nothing reached the server");
+        assert_eq!(s.accepts.load(Ordering::SeqCst), 0, "not even a TCP connection was made");
         // Other written forms of 127.0.0.1 (the C library's inet_aton forms) and a name for it.
         for host in ["127.1", "2130706433", "0x7f.1", "0177.0.0.1", "localhost", "[::1]", "[::ffff:7f00:1]", "0"] {
             let mut sp = spec(Method::GET, format!("http://{host}:{}/echo", s.port));
             sp.deny = Deny::LOCAL;
             let Err(((code, m), _)) = c.run(sp).await else { panic!("{host} must not connect") };
-            assert!(code == Code::AddressRefused || code == Code::Dns, "{host}: {code:?} {m}");
+            assert_eq!(code, Code::AddressRefused, "{host}: {m}");
         }
-        assert_eq!(s.hits.load(Ordering::SeqCst), 0);
+        assert_eq!((s.hits.load(Ordering::SeqCst), s.accepts.load(Ordering::SeqCst)), (0, 0));
         // A hop that is allowed (loopback not refused here) redirecting to link-local, to a mapped
         // form of it, or to 127.1: refused at the second hop, with the first one counted.
         for path in ["/to-metadata", "/to-mapped"] {
             let mut sp = spec(Method::GET, format!("http://127.0.0.1:{}{path}", s.port));
-            sp.deny = Deny(Deny::LINK_LOCAL);
+            sp.deny = Deny::bits(Deny::LINK_LOCAL);
             let Err(((code, m), t)) = c.run(sp).await else { panic!("{path} must be refused") };
             assert_eq!((code, t.redirects), (Code::AddressRefused, 1), "{path}: {m}");
             assert!(m.contains("link-local"), "{m}");
         }
         let mut sp = spec(Method::GET, format!("http://127.0.0.1:{}/to-short-loopback", s.port));
-        sp.deny = Deny(Deny::LOOPBACK);
+        sp.deny = Deny::bits(Deny::LOOPBACK);
         assert_eq!(c.run(sp).await.err().map(|e| e.0 .0), Some(Code::AddressRefused));
         // The same chain without the flag still follows (the redirect to 169.254.169.254 would time out,
         // so only its refusal is asserted for the denying clients above); a plain request is unaffected.
         let d = c.run(spec(Method::GET, format!("http://127.0.0.1:{}/echo", s.port))).await.ok().unwrap();
         assert_eq!(d.status, 200);
+        // The pool works for requests that do not deny: the second one reuses the connection.
+        let d = c.run(spec(Method::GET, format!("http://127.0.0.1:{}/echo", s.port))).await.ok().unwrap();
+        assert_eq!(d.status, 200);
+        assert!(d.timings.reused, "the second request reused the kept connection");
+        let accepted = s.accepts.load(Ordering::SeqCst);
         // A connection kept for a request without the denial is not used by one with it.
         let mut sp = spec(Method::GET, format!("http://127.0.0.1:{}/echo", s.port));
         sp.deny = Deny::LOCAL;
         assert_eq!(c.run(sp).await.err().map(|e| e.0 .0), Some(Code::AddressRefused));
+        assert_eq!(s.accepts.load(Ordering::SeqCst), accepted, "the kept connection was not used, and none was made");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deny_through_a_proxy_fails_closed_for_names_and_checks_written_addresses() {
+        let s = server(opts()).await;
+        // A proxy that is never reached: nothing may connect to it for a refused request.
+        let proxy = server(opts()).await;
+        let p = Proxy::new(&format!("http://127.0.0.1:{}", proxy.port), "", "");
+        let c = client("", p);
+        let mut sp = spec(Method::GET, "http://metadata.example/latest".to_string());
+        sp.deny = Deny::bits(Deny::LINK_LOCAL);
+        let Err(((code, m), _)) = c.run(sp).await else { panic!("a name through a proxy must be refused") };
+        assert_eq!(code, Code::AddressRefused);
+        assert!(m.contains(&format!("127.0.0.1:{}", proxy.port)) && m.contains("RUNNER_NATIVE_ADD_VIA_PROXY"), "{m}");
+        // An address written out is checked exactly, whatever the proxy would do with it.
+        let mut sp = spec(Method::GET, "http://169.254.169.254/latest".to_string());
+        sp.deny = Deny::bits(Deny::LINK_LOCAL | Deny::VIA_PROXY);
+        assert_eq!(c.run(sp).await.err().map(|e| e.0 .0), Some(Code::AddressRefused));
+        assert_eq!((proxy.accepts.load(Ordering::SeqCst), s.accepts.load(Ordering::SeqCst)), (0, 0), "the proxy was never connected to");
+        // With the operator's opt-in a name goes through the proxy (trusting its own egress policy).
+        let mut sp = spec(Method::GET, "http://metadata.example/echo".to_string());
+        sp.deny = Deny::bits(Deny::LINK_LOCAL | Deny::VIA_PROXY);
+        let r = c.run(sp).await;
+        assert!(r.is_ok() || r.err().map(|e| e.0 .0) != Some(Code::AddressRefused));
+        assert!(proxy.accepts.load(Ordering::SeqCst) >= 1, "the opt-in reached the proxy");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

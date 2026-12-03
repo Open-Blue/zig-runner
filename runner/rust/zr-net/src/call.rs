@@ -54,6 +54,9 @@ pub struct RequestSpec {
     pub flags: u32,
     /// 0: no limit on the whole call (its body included).
     pub total_ms: u32,
+    /// `a.b.c.d/p` entries separated by commas that are refused whatever else is allowed (with a deny flag).
+    pub deny_ranges: *const u8,
+    pub deny_ranges_len: usize,
 }
 
 /// The response body is read with `zr_net_body_read`; the call finishes at its head.
@@ -66,6 +69,8 @@ pub const FLAG_FRESH: u32 = 4;
 pub const FLAG_DENY_LOCAL: u32 = 8;
 /// Also not to private ranges (RFC1918, CGNAT, unique-local); with `FLAG_DENY_LOCAL`.
 pub const FLAG_DENY_PRIVATE: u32 = 16;
+/// With a deny flag: a name may go through a proxy (the operator trusts the proxy's egress policy).
+pub const FLAG_DENY_VIA_PROXY: u32 = 32;
 
 /// What a finished call reports.
 #[repr(C)]
@@ -235,7 +240,15 @@ pub unsafe extern "C" fn zr_net_call_start(c: *mut Arc<Client>, spec: *const Req
         first_byte: (s.first_byte_ms != 0).then(|| Duration::from_millis(s.first_byte_ms as u64)),
         read_idle: (s.read_idle_ms != 0).then(|| Duration::from_millis(s.read_idle_ms as u64)),
         fresh: s.flags & FLAG_FRESH != 0,
-        deny: Deny((if s.flags & FLAG_DENY_LOCAL != 0 { Deny::LOCAL.0 } else { 0 }) | (if s.flags & FLAG_DENY_PRIVATE != 0 { Deny::PRIVATE } else { 0 })),
+        deny: {
+            let d = Deny::bits((if s.flags & FLAG_DENY_LOCAL != 0 { Deny::LOCAL.bits } else { 0 }) | (if s.flags & FLAG_DENY_PRIVATE != 0 { Deny::PRIVATE } else { 0 }) | (if s.flags & FLAG_DENY_VIA_PROXY != 0 { Deny::VIA_PROXY } else { 0 }));
+            let text = bytes(s.deny_ranges, s.deny_ranges_len);
+            if text.is_empty() {
+                d
+            } else {
+                d.with_ranges(&String::from_utf8_lossy(text))
+            }
+        },
     };
     let total = (s.total_ms != 0).then(|| Duration::from_millis(s.total_ms as u64));
     let Some(rt) = crate::runtime::handle() else { return fail(Code::Config, "the runtime did not start".into()) };
@@ -494,6 +507,8 @@ mod tests {
             read_idle_ms,
             flags,
             total_ms,
+            deny_ranges: std::ptr::null(),
+            deny_ranges_len: 0,
         };
         let (mut call, mut fd) = (std::ptr::null_mut(), -1);
         assert_eq!(unsafe { zr_net_call_start(c, &spec, &mut call, &mut fd, std::ptr::null_mut(), 0) }, 0);
