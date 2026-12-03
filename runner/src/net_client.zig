@@ -144,7 +144,7 @@ fn errorOf(code: i32) Error {
         19 => error.StaleConnection,
         20 => error.WebSocketRefused,
         21 => error.TlsProtocol,
-        22 => error.AddressRefused,
+        22, 23, 24 => error.AddressRefused,
         else => error.NetworkIo,
     };
 }
@@ -195,6 +195,10 @@ pub const Deny = enum { none, local, private };
 pub const Why = struct {
     buf: [256]u8 = undefined,
     len: usize = 0,
+    /// Which refusal it was, from the library's own code (not from the text, which is cut short).
+    class: Refusal = .none,
+
+    pub const Refusal = enum { none, always, private, via_proxy };
 
     pub fn text(w: *const Why) []const u8 {
         return w.buf[0..w.len];
@@ -474,11 +478,17 @@ const Live = struct {
         probe.timings = timingsOf(info_);
         if (info_.@"error" != 0) {
             const m = try arena.alloc(u8, info_.message_len);
-            _ = zr_net_call_copy(l.call, 2, m.ptr, m.len);
-            std.log.warn("net: {s} {s}: {s}", .{ method, url, m });
+            const n = @min(zr_net_call_copy(l.call, 2, m.ptr, m.len), m.len);
+            std.log.warn("net: {s} {s}: {s}", .{ method, url, m[0..n] });
             if (probe.opts.why) |w| {
-                w.len = @min(m.len, w.buf.len);
+                w.len = @min(n, w.buf.len);
                 @memcpy(w.buf[0..w.len], m[0..w.len]);
+                w.class = switch (info_.@"error") {
+                    22 => .always,
+                    23 => .private,
+                    24 => .via_proxy,
+                    else => .none,
+                };
             }
             return errorOf(info_.@"error");
         }

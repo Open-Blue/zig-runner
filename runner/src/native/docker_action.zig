@@ -458,7 +458,7 @@ const Planning = struct {
         };
         var why: net_client.Why = .{};
         const res = net_client.fetch(arena, p.b.io, .{ .url = url, .max_response = max_add_bytes, .deny = addDeny(p.b.add_allow_private), .deny_via_proxy = p.b.add_via_proxy, .deny_ranges = deny_ranges, .why = &why }) catch |e| {
-            if (e == error.AddressRefused) i.fetch_why = try refusal(arena, why.text(), p.b.add_allow_private);
+            if (e == error.AddressRefused) i.fetch_why = try refusal(arena, why.text(), why.class, p.b.add_allow_private);
             return e;
         };
         if (res.status != .ok) return error.BadStatus;
@@ -479,13 +479,14 @@ fn addDeny(allow_private: bool) net_client.Deny {
 /// The job-log reason of a refused ADD: the library's message (the address and its class, or the
 /// proxy), and the setting that would allow it where one does. Never the URL's credentials: the
 /// message names the host only.
-fn refusal(arena: Allocator, message: []const u8, allow_private: bool) ![]const u8 {
-    const hint = if (std.mem.indexOf(u8, message, "RUNNER_NATIVE_ADD_VIA_PROXY") != null)
-        ""
-    else if (std.mem.indexOf(u8, message, "private") != null and !allow_private)
-        " (a private range needs RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1)"
-    else
-        " (always refused)";
+fn refusal(arena: Allocator, message: []const u8, class: net_client.Why.Refusal, allow_private: bool) ![]const u8 {
+    if (message.len == 0) return "refused by the runner's ADD policy";
+    const hint: []const u8 = switch (class) {
+        // The message already names the proxy and the setting.
+        .via_proxy => "",
+        .private => if (allow_private) " (always refused)" else " (a private range needs RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1)",
+        .always, .none => " (always refused)",
+    };
     return std.fmt.allocPrint(arena, "{s}{s}", .{ message, hint });
 }
 
@@ -527,13 +528,15 @@ fn ranges(arena: Allocator, subnet: @import("net.zig").Subnet, route: []const u8
     return out.written();
 }
 
-test "an ADD's refusal says why, with the setting that allows it" {
+test "an ADD's refusal says why, with the setting that allows it, from the class and not the text" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
-    const m = "h: 10.0.0.1 is private or shared (RFC1918, CGNAT), which this request does not connect to";
-    try std.testing.expect(std.mem.endsWith(u8, try refusal(a.allocator(), m, false), "needs RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1)"));
-    try std.testing.expect(std.mem.endsWith(u8, try refusal(a.allocator(), m, true), "(always refused)"));
-    try std.testing.expectEqualStrings("p: via RUNNER_NATIVE_ADD_VIA_PROXY", try refusal(a.allocator(), "p: via RUNNER_NATIVE_ADD_VIA_PROXY", false));
+    // A host that is named "private" or "RUNNER_NATIVE_ADD_VIA_PROXY" changes nothing.
+    const m = "private.RUNNER_NATIVE_ADD_VIA_PROXY: 169.254.169.254 is link-local";
+    try std.testing.expect(std.mem.endsWith(u8, try refusal(a.allocator(), m, .always, false), "(always refused)"));
+    try std.testing.expect(std.mem.endsWith(u8, try refusal(a.allocator(), "h: 10.0.0.1 is private", .private, false), "needs RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1)"));
+    try std.testing.expectEqualStrings("p: via", try refusal(a.allocator(), "p: via", .via_proxy, false));
+    try std.testing.expectEqualStrings("refused by the runner's ADD policy", try refusal(a.allocator(), "", .none, false));
 }
 
 test "an ADD never connects to the runner's subnet or the host's Docker bridges" {
