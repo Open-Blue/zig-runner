@@ -63,6 +63,10 @@ pub enum Code {
     TlsProtocol = 21,
     /// The address a connection would go to is one the request refuses (`Deny`): nothing was sent to it.
     AddressRefused = 22,
+    /// As `AddressRefused`, for a private range, which the operator may allow.
+    AddressPrivate = 23,
+    /// A name through a proxy, whose address cannot be checked here (the operator may trust the proxy).
+    AddressViaProxy = 24,
 }
 
 /// Address classes a request refuses to connect to, checked on the address the socket is about to be
@@ -157,6 +161,11 @@ impl Deny {
 
     pub fn via_proxy(self) -> bool {
         self.bits & Self::VIA_PROXY != 0
+    }
+
+    /// `refuses` with the code that tells the kinds apart: `AddressPrivate` is the one the operator may allow.
+    pub fn refusal(self, ip: std::net::IpAddr) -> Option<(Code, &'static str)> {
+        self.refuses(ip).map(|why| (if why.starts_with("private") { Code::AddressPrivate } else { Code::AddressRefused }, why))
     }
 
     /// Why `ip` is refused, or None. Always refused when the request denies anything: link-local
@@ -498,8 +507,8 @@ impl Client {
         let mut last: Fail = (Code::ConnectFailed, String::new());
         for a in addrs {
             // The address about to be connected to, whatever form the URL or the name's answer had.
-            if let Some(why) = deny.refuses(a.ip()) {
-                last = (Code::AddressRefused, format!("{host}: {} is {why}, which this request does not connect to", a.ip()));
+            if let Some((code, why)) = deny.refusal(a.ip()) {
+                last = (code, format!("{host}: {} is {why}, which this request does not connect to", a.ip()));
                 continue;
             }
             match tokio::time::timeout(self.settings.connect_timeout, TcpStream::connect(a)).await {
@@ -546,14 +555,17 @@ impl Client {
             // The proxy connects to the target and resolves its name itself, so what this client
             // checks is not what is connected to. An address written out is checked exactly; a name
             // is refused unless the operator trusts the proxy's own egress policy (`VIA_PROXY`).
-            match target.host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok().or_else(|| inet_aton(&target.host).map(std::net::IpAddr::V4)).ok_or(()) {
+            // One trailing dot is the same name (`127.0.0.1.`), and what proxies and curl connect to.
+            let host = target.host.trim_matches(['[', ']']);
+            let host = host.strip_suffix('.').unwrap_or(host);
+            match host.parse::<std::net::IpAddr>().ok().or_else(|| inet_aton(host).map(std::net::IpAddr::V4)).ok_or(()) {
                 Ok(ip) => {
-                    if let Some(why) = deny.refuses(ip) {
-                        return Err((Code::AddressRefused, format!("{}: {ip} is {why}, which this request does not connect to", target.host)));
+                    if let Some((code, why)) = deny.refusal(ip) {
+                        return Err((code, format!("{}: {ip} is {why}, which this request does not connect to", target.host)));
                     }
                 }
                 Err(_) if !deny.via_proxy() => {
-                    return Err((Code::AddressRefused, format!("{}: the request goes through the proxy {}:{}, which resolves the name itself, so its address cannot be checked; refused (the operator opts in with RUNNER_NATIVE_ADD_VIA_PROXY=1, trusting the proxy's egress policy)", target.host, p.host, p.port)));
+                    return Err((Code::AddressViaProxy, format!("{}: the request goes through the proxy {}:{}, which resolves the name itself, so its address cannot be checked; refused (the operator opts in with RUNNER_NATIVE_ADD_VIA_PROXY=1, trusting the proxy's egress policy)", target.host, p.host, p.port)));
                 }
                 Err(_) => {}
             }
@@ -1172,6 +1184,16 @@ mod tests {
     }
 
     #[test]
+    fn refusal_tells_private_from_always() {
+        let d = Deny::bits(Deny::LOCAL.bits | Deny::PRIVATE);
+        assert_eq!(d.refusal(ip("10.0.0.1")).map(|r| r.0), Some(Code::AddressPrivate));
+        assert_eq!(d.refusal(ip("fd7a:115c:a1e0::1")).map(|r| r.0), Some(Code::AddressPrivate));
+        assert_eq!(d.refusal(ip("127.0.0.1")).map(|r| r.0), Some(Code::AddressRefused));
+        assert_eq!(d.refusal(ip("169.254.169.254")).map(|r| r.0), Some(Code::AddressRefused));
+        assert_eq!(d.refusal(ip("8.8.8.8")), None);
+    }
+
+    #[test]
     fn inet_aton_reads_the_numeric_shorthands() {
         for (host, want) in [("127.1", "127.0.0.1"), ("2130706433", "127.0.0.1"), ("0x7f.1", "127.0.0.1"), ("0177.0.0.1", "127.0.0.1"), ("0x7f000001", "127.0.0.1"), ("169.254.43518", "169.254.169.254"), ("0", "0.0.0.0"), ("1.2.3.4", "1.2.3.4")] {
             assert_eq!(super::inet_aton(host), Some(want.parse().unwrap()), "{host}");
@@ -1271,14 +1293,14 @@ mod tests {
         let mut sp = spec(Method::GET, "http://metadata.example/latest".to_string());
         sp.deny = Deny::bits(Deny::LINK_LOCAL);
         let Err(((code, m), _)) = c.run(sp).await else { panic!("a name through a proxy must be refused") };
-        assert_eq!(code, Code::AddressRefused);
+        assert_eq!(code, Code::AddressViaProxy);
         assert!(m.contains(&format!("127.0.0.1:{}", proxy.port)) && m.contains("RUNNER_NATIVE_ADD_VIA_PROXY"), "{m}");
         // An address written out is checked exactly, whatever the proxy would do with it.
         let mut sp = spec(Method::GET, "http://169.254.169.254/latest".to_string());
         sp.deny = Deny::bits(Deny::LINK_LOCAL | Deny::VIA_PROXY);
         assert_eq!(c.run(sp).await.err().map(|e| e.0 .0), Some(Code::AddressRefused));
         // Numeric shorthands are addresses, not names, even with the opt-in.
-        for host in ["127.1", "2130706433", "0x7f.1", "0177.0.0.1", "0xa9fea9fe"] {
+        for host in ["127.1", "2130706433", "0x7f.1", "0177.0.0.1", "0xa9fea9fe", "169.254.169.254.", "127.0.0.1.", "127.1.", "[::1]"] {
             let mut sp = spec(Method::GET, format!("http://{host}/x"));
             sp.deny = Deny::bits(Deny::LOCAL.bits | Deny::VIA_PROXY);
             assert_eq!(c.run(sp).await.err().map(|e| e.0 .0), Some(Code::AddressRefused), "{host}");
@@ -1288,7 +1310,7 @@ mod tests {
         let mut sp = spec(Method::GET, "http://metadata.example/echo".to_string());
         sp.deny = Deny::bits(Deny::LINK_LOCAL | Deny::VIA_PROXY);
         let r = c.run(sp).await;
-        assert!(r.is_ok() || r.err().map(|e| e.0 .0) != Some(Code::AddressRefused));
+        assert!(r.is_ok() || r.err().map(|e| e.0 .0) != Some(Code::AddressViaProxy));
         assert!(proxy.accepts.load(Ordering::SeqCst) >= 1, "the opt-in reached the proxy");
     }
 

@@ -2574,7 +2574,7 @@ address the socket is about to connect to, on the first request and on every red
   for an operator whose `ADD` sources are on the LAN.
 - **Proxy:** with `HTTP(S)_PROXY` the proxy connects and resolves, so a name's address cannot be checked here: an
   `ADD` by name fails closed with an error naming the proxy; an address written out, in any form the C library's
-  `inet_aton` reads (`127.1`, `2130706433`, `0x7f.1`, `0177.0.0.1`), is still checked exactly, with or without the opt-in.
+  `inet_aton` reads (`127.1`, `2130706433`, `0x7f.1`, `0177.0.0.1`, each also with one trailing dot, which a proxy takes as the same address), is still checked exactly, with or without the opt-in.
   `RUNNER_NATIVE_ADD_VIA_PROXY=1` (`--native-add-via-proxy`) lets names through, trusting the proxy's own egress
   policy.
 
