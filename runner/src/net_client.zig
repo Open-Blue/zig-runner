@@ -46,6 +46,8 @@ const RequestSpec = extern struct {
     read_idle_ms: u32,
     flags: u32,
     total_ms: u32,
+    deny_ranges: [*]const u8,
+    deny_ranges_len: usize,
 };
 
 const flag_stream_response = 1;
@@ -53,6 +55,7 @@ const flag_stream_request = 2;
 const flag_fresh = 4;
 const flag_deny_local = 8;
 const flag_deny_private = 16;
+const flag_deny_via_proxy = 32;
 
 const Info = extern struct {
     @"error": i32,
@@ -218,6 +221,11 @@ pub const Options = struct {
     /// Addresses the call does not connect to, judged on the address each hop's socket is connected
     /// to (the first request and every redirect): a request whose URL a repository chose.
     deny: Deny = .none,
+    /// With `deny`: a name may go through the environment's proxy, which resolves it itself (the
+    /// operator trusts its egress policy); otherwise such a request fails with `AddressRefused`.
+    deny_via_proxy: bool = false,
+    /// With `deny`: `a.b.c.d/p` entries, comma separated, refused whatever else is allowed.
+    deny_ranges: []const u8 = "",
     /// Roots (PEM) that replace the system's, for the client this call creates. Tests.
     roots_pem: []const u8 = "",
 };
@@ -367,6 +375,7 @@ const Live = struct {
             .local => flags |= flag_deny_local,
             .private => flags |= flag_deny_local | flag_deny_private,
         }
+        if (opts.deny != .none and opts.deny_via_proxy) flags |= flag_deny_via_proxy;
         const spec: RequestSpec = .{
             .method = method.ptr,
             .method_len = method.len,
@@ -382,6 +391,8 @@ const Live = struct {
             .read_idle_ms = ms(opts.read_idle),
             .flags = flags,
             .total_ms = ms(opts.total),
+            .deny_ranges = opts.deny_ranges.ptr,
+            .deny_ranges_len = if (opts.deny != .none) opts.deny_ranges.len else 0,
         };
         var handle: ?*Call = null;
         var fd: i32 = -1;

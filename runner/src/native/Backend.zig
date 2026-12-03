@@ -80,6 +80,8 @@ operator_rootfs: []const u8 = "",
 image_tag_ttl_s: u32 = oci.default_tag_ttl_s,
 /// `Config.add_allow_private`.
 add_allow_private: bool = false,
+/// `Config.add_via_proxy`.
+add_via_proxy: bool = false,
 /// `Config.provisioned_image` and `Config.provisioned_pins`.
 provisioned_image: bool = true,
 provisioned_pins: provisioned.Pins = provisioned.pinned,
@@ -320,6 +322,8 @@ pub const Config = struct {
     /// A Dockerfile's `ADD <url>` may fetch from private addresses (`RUNNER_NATIVE_ADD_ALLOW_PRIVATE`);
     /// loopback and link-local are always refused.
     add_allow_private: bool = false,
+    /// An `ADD <url>` by name may go through the environment's proxy (`RUNNER_NATIVE_ADD_VIA_PROXY`).
+    add_via_proxy: bool = false,
     /// How long a tag's last known digest covers a registry that cannot answer
     /// (`RUNNER_IMAGE_TAG_MAX_STALE`); `oci.tag_max_stale_s` takes it when the backend starts.
     image_tag_max_stale_s: u32 = oci.default_tag_max_stale_s,
@@ -534,6 +538,7 @@ pub fn configFor(
         .provisioned_image = cfg.provisioned_image,
         .image_tag_ttl_s = cfg.image_tag_ttl_secs,
         .add_allow_private = cfg.native_add_allow_private,
+        .add_via_proxy = cfg.native_add_via_proxy,
         .image_tag_max_stale_s = cfg.image_tag_max_stale_secs,
         .store = try cfg.nativeStore(arena, environ),
         .self_exe = exe.path,
@@ -1068,6 +1073,7 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
         .provisioned_pins = cfg.provisioned_pins,
         .image_tag_ttl_s = cfg.image_tag_ttl_s,
         .add_allow_private = cfg.add_allow_private,
+        .add_via_proxy = cfg.add_via_proxy,
         .fetch_backoff_ms = cfg.fetch_backoff_ms,
         .fetch_attempt_limit_ms = cfg.fetch_attempt_limit_ms,
         .fetch_budget = .{ .limit_ms = cfg.fetch_budget_ms },

@@ -187,6 +187,10 @@ pub const Config = struct {
     /// unique-local): off by default, as loopback and link-local (cloud metadata) always are refused
     /// (`RUNNER_NATIVE_ADD_ALLOW_PRIVATE`, `Backend.Config.add_allow_private`).
     native_add_allow_private: bool = false,
+    /// An `ADD <url>` by name may go through `HTTP(S)_PROXY`, which resolves the name itself, so
+    /// the runner cannot check its address: off, such an ADD fails (`RUNNER_NATIVE_ADD_VIA_PROXY`
+    /// trusts the proxy's own egress policy).
+    native_add_via_proxy: bool = false,
     /// The first host id of the native jobs' ranges on a root runner
     /// (`RUNNER_NATIVE_SUBID_BASE`, `Backend.Config.subid_base`): at least
     /// `NativeBackend.min_subid_base`.
@@ -606,6 +610,7 @@ pub const Config = struct {
         if (environ.get("RUNNER_NATIVE_DEFER_SYNC")) |v| c.native_defer_sync = try boolean(v);
         if (environ.get("RUNNER_NATIVE_SETTLE_WINDOW_MS")) |v| c.native_settle_window_ms = try num(u32, v);
         if (environ.get("RUNNER_NATIVE_ADD_ALLOW_PRIVATE")) |v| c.native_add_allow_private = try boolean(v);
+        if (environ.get("RUNNER_NATIVE_ADD_VIA_PROXY")) |v| c.native_add_via_proxy = try boolean(v);
         if (environ.get("RUNNER_NATIVE_SUBID_BASE")) |v| c.native_subid_base = try num(u32, v);
         if (environ.get("RUNNER_NATIVE_IDMAPPED_UPPER")) |v| c.native_idmapped_upper = try boolean(v);
         if (environ.get("RUNNER_NATIVE_DEFER_COLLECT")) |v| c.native_defer_collect = try boolean(v);
@@ -730,6 +735,7 @@ pub const Config = struct {
         else if (eq(key, "native-defer-sync")) c.native_defer_sync = try boolean(val) //
         else if (eq(key, "native-settle-window-ms")) c.native_settle_window_ms = try num(u32, val) //
         else if (eq(key, "native-add-allow-private")) c.native_add_allow_private = try boolean(val) //
+        else if (eq(key, "native-add-via-proxy")) c.native_add_via_proxy = try boolean(val) //
         else if (eq(key, "native-subid-base")) c.native_subid_base = try num(u32, val) //
         else if (eq(key, "native-idmapped-upper")) c.native_idmapped_upper = try boolean(val) //
         else if (eq(key, "native-defer-collect")) c.native_defer_collect = try boolean(val) //
@@ -1319,6 +1325,10 @@ test "the native subnet and ids: defaults, and values that are refused" {
     try env.put("RUNNER_NATIVE_ADD_ALLOW_PRIVATE", "1");
     try std.testing.expect((try Config.load(&env, &.{"runner"})).native_add_allow_private);
     _ = env.swapRemove("RUNNER_NATIVE_ADD_ALLOW_PRIVATE");
+    try std.testing.expect(!(try Config.load(&env, &.{"runner"})).native_add_via_proxy);
+    try env.put("RUNNER_NATIVE_ADD_VIA_PROXY", "true");
+    try std.testing.expect((try Config.load(&env, &.{"runner"})).native_add_via_proxy);
+    _ = env.swapRemove("RUNNER_NATIVE_ADD_VIA_PROXY");
     try env.put("RUNNER_NATIVE_SETTLE_WINDOW_MS", "soon");
     try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{"runner"}));
     _ = env.swapRemove("RUNNER_NATIVE_SETTLE_WINDOW_MS");

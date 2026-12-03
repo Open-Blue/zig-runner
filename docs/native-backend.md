@@ -2556,17 +2556,23 @@ archive (Docker unpacks it) or a git repository, `ONBUILD`, `RUN --mount`/`--net
 `\`, a `RUN` as a non-root user, and another platform than the runner's.
 
 An `ADD <url>` is fetched by the runner itself, on the host's network, from a Dockerfile the action's
-repository wrote. So that it cannot read what only the host reaches, the connection is refused to
-loopback (127/8, `::1`: the engine, Postgres, the runner's own ports), the unspecified address and
-link-local (169.254/16, `fe80::/10`: cloud metadata, 169.254.169.254), and, by default, to the private
-ranges (RFC1918, CGNAT 100.64/10 and so tailnets, unique-local `fc00::/7`, `fd00:ec2::254` among them), which
-a job's own network policy would not let it reach either. The check is on the address the socket is
-about to connect to, on the first request and on every redirect hop, so `127.1`, `2130706433`,
-`0x7f.1`, a name that resolves to one, `::ffff:169.254.169.254`, NAT64 (`64:ff9b::/96`) and 6to4 forms of
-them, and a redirect to any of them, all fail with `AddressRefused` (the build fails). Through an
-`HTTP(S)_PROXY` the proxy connects, so the target is resolved here and checked too, best effort.
-`RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1` (`--native-add-allow-private`) allows the private ranges for an
-operator whose `ADD` sources are on the LAN; loopback and link-local stay refused either way.
+repository wrote. So that it cannot read what only the host reaches, the connection is checked on the
+address the socket is about to connect to, on the first request and on every redirect hop (so `127.1`,
+`2130706433`, `0x7f.1`, a name that resolves to one, `::ffff:169.254.169.254`, NAT64 `64:ff9b::/96` and
+6to4 forms of them, and a redirect to any of them all fail with `AddressRefused`, and the build fails).
+- **Always refused:** loopback (127/8, `::1`) and the unspecified address; link-local (169.254/16, `fe80::/10`,
+  which is where GCP, Oracle, DigitalOcean, OpenStack and Azure's IMDS answer, 169.254.169.254); the other
+  metadata addresses (AWS `fd00:ec2::254`, Alibaba 100.100.100.200, Azure's WireServer 168.63.129.16); 192.0.0.0/24
+  (Oracle's 192.0.0.192), 198.18.0.0/15 and `64:ff9b:1::/48`; the runner's own job network
+  (`RUNNER_NATIVE_SUBNET`, default 10.211.0.0/16; IPv4 only) and the host's Docker bridges (172.17.0.0/16, and
+  `docker0` and `br-*` as the routing table has them when the job starts).
+- **Refused unless `RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1`** (`--native-add-allow-private`): RFC1918, CGNAT 100.64/10
+  (tailnets) and unique-local `fc00::/7`, which a job's own network policy would not let it reach either. Set it
+  for an operator whose `ADD` sources are on the LAN.
+- **Proxy:** with `HTTP(S)_PROXY` the proxy connects and resolves, so a name's address cannot be checked here: an
+  `ADD` by name fails closed with an error naming the proxy; an address written out is still checked exactly.
+  `RUNNER_NATIVE_ADD_VIA_PROXY=1` (`--native-add-via-proxy`) lets names through, trusting the proxy's own egress
+  policy.
 
 Stages are a chain. A stage that starts `FROM` an earlier one carries on that stage's keys, so
 the layers of a stage and of the same instructions in one stage are one set in the store; a
