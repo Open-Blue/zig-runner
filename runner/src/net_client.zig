@@ -191,6 +191,16 @@ pub const Body = struct {
 /// CGNAT (tailnets) and unique-local ranges.
 pub const Deny = enum { none, local, private };
 
+/// A failure's message, as far as 256 bytes of it go.
+pub const Why = struct {
+    buf: [256]u8 = undefined,
+    len: usize = 0,
+
+    pub fn text(w: *const Why) []const u8 {
+        return w.buf[0..w.len];
+    }
+};
+
 pub const Options = struct {
     method: std.http.Method = .GET,
     url: []const u8,
@@ -226,6 +236,9 @@ pub const Options = struct {
     deny_via_proxy: bool = false,
     /// With `deny`: `a.b.c.d/p` entries, comma separated, refused whatever else is allowed.
     deny_ranges: []const u8 = "",
+    /// Where the library's message of a failure is put (the address refused and why), for a caller
+    /// that tells the job: the library logs it too.
+    why: ?*Why = null,
     /// Roots (PEM) that replace the system's, for the client this call creates. Tests.
     roots_pem: []const u8 = "",
 };
@@ -463,6 +476,10 @@ const Live = struct {
             const m = try arena.alloc(u8, info_.message_len);
             _ = zr_net_call_copy(l.call, 2, m.ptr, m.len);
             std.log.warn("net: {s} {s}: {s}", .{ method, url, m });
+            if (probe.opts.why) |w| {
+                w.len = @min(m.len, w.buf.len);
+                @memcpy(w.buf[0..w.len], m[0..w.len]);
+            }
             return errorOf(info_.@"error");
         }
         return info_;

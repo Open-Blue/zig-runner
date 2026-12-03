@@ -452,7 +452,15 @@ const Planning = struct {
         // The URL is the action repository's, which the job does not trust: the host's own services
         // (loopback), cloud metadata (link-local) and, unless allowed, its private network are not
         // fetched, whatever form the address is written in or a redirect leads to.
-        const res = try net_client.fetch(arena, p.b.io, .{ .url = url, .max_response = max_add_bytes, .deny = addDeny(p.b.add_allow_private), .deny_via_proxy = p.b.add_via_proxy, .deny_ranges = try addRanges(arena, p.b.io, p.b.subnet) });
+        const deny_ranges = addRanges(arena, p.b.io, p.b.subnet, p.b.add_allow_private) catch |e| {
+            i.fetch_why = "the host's Docker bridges could not be listed (/proc/net/route), and RUNNER_NATIVE_ADD_ALLOW_PRIVATE is set, so no private address can be told from a bridge's";
+            return e;
+        };
+        var why: net_client.Why = .{};
+        const res = net_client.fetch(arena, p.b.io, .{ .url = url, .max_response = max_add_bytes, .deny = addDeny(p.b.add_allow_private), .deny_via_proxy = p.b.add_via_proxy, .deny_ranges = deny_ranges, .why = &why }) catch |e| {
+            if (e == error.AddressRefused) i.fetch_why = try refusal(arena, why.text(), p.b.add_allow_private);
+            return e;
+        };
         if (res.status != .ok) return error.BadStatus;
         var sum: [32]u8 = undefined;
         Sha256.hash(res.body, &sum, .{});
@@ -468,12 +476,29 @@ fn addDeny(allow_private: bool) net_client.Deny {
     return if (allow_private) .local else .private;
 }
 
+/// The job-log reason of a refused ADD: the library's message (the address and its class, or the
+/// proxy), and the setting that would allow it where one does. Never the URL's credentials: the
+/// message names the host only.
+fn refusal(arena: Allocator, message: []const u8, allow_private: bool) ![]const u8 {
+    const hint = if (std.mem.indexOf(u8, message, "RUNNER_NATIVE_ADD_VIA_PROXY") != null)
+        ""
+    else if (std.mem.indexOf(u8, message, "private") != null and !allow_private)
+        " (a private range needs RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1)"
+    else
+        " (always refused)";
+    return std.fmt.allocPrint(arena, "{s}{s}", .{ message, hint });
+}
+
 /// What an `ADD <url>` never connects to, whatever `RUNNER_NATIVE_ADD_ALLOW_PRIVATE` says, besides
 /// loopback, link-local and the cloud metadata addresses (zr-net): the runner's own job network,
 /// and the host's Docker bridges (docker0 and `br-*`, from the routing table, and Docker's default
 /// 172.17.0.0/16), where the engine and the jobs' services live. Comma-separated `a.b.c.d/p`.
-fn addRanges(arena: Allocator, io: std.Io, subnet: @import("net.zig").Subnet) ![]const u8 {
-    const route = std.Io.Dir.cwd().readFileAlloc(io, "/proc/net/route", arena, .limited(256 << 10)) catch "";
+fn addRanges(arena: Allocator, io: std.Io, subnet: @import("net.zig").Subnet, allow_private: bool) ![]const u8 {
+    const route = std.Io.Dir.cwd().readFileAlloc(io, "/proc/net/route", arena, .limited(256 << 10)) catch |e| {
+        std.log.warn("native: ADD: the host's Docker bridges cannot be listed ({t}); {s}", .{ e, if (allow_private) "refusing the ADD, as private ranges are allowed and a bridge could not be told from them" else "going on with the default 172.17.0.0/16 and the private ranges refused" });
+        if (allow_private) return error.BridgeRangesUnknown;
+        return ranges(arena, subnet, "");
+    };
     return ranges(arena, subnet, route);
 }
 
@@ -500,6 +525,15 @@ fn ranges(arena: Allocator, subnet: @import("net.zig").Subnet, route: []const u8
         try w.print(",{d}.{d}.{d}.{d}/{d}", .{ d[0], d[1], d[2], d[3], prefix });
     }
     return out.written();
+}
+
+test "an ADD's refusal says why, with the setting that allows it" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const m = "h: 10.0.0.1 is private or shared (RFC1918, CGNAT), which this request does not connect to";
+    try std.testing.expect(std.mem.endsWith(u8, try refusal(a.allocator(), m, false), "needs RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1)"));
+    try std.testing.expect(std.mem.endsWith(u8, try refusal(a.allocator(), m, true), "(always refused)"));
+    try std.testing.expectEqualStrings("p: via RUNNER_NATIVE_ADD_VIA_PROXY", try refusal(a.allocator(), "p: via RUNNER_NATIVE_ADD_VIA_PROXY", false));
 }
 
 test "an ADD never connects to the runner's subnet or the host's Docker bridges" {
