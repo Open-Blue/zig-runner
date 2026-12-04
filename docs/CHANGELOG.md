@@ -10,6 +10,13 @@ Versions up to v0.2.0 were released from
 runner was developed; their entries below are written from those releases' notes.
 
 
+## v0.38.1 - 2026-12-04
+### Fixed
+* Native image pulls: a HEAD that fails with a 5xx or no answer no longer runs the stored image without asking for the manifest once; a tag a HEAD showed to have moved is no longer run by its old digest when the manifest fetch then fails (the job fails and says the tag moved); a cancel, running out of memory or a registry certificate failure is not treated as the registry being unavailable
+* RUNNER_NATIVE_SETTLE_WINDOW_MS is lowered to 1000 ms when it is set higher, a native job that announced its end and never settled no longer leaves later batches counting it, and no settle descriptor is opened when the window is 0
+* CI's Live gitea/forgejo job and the end-to-end native rootfs build no longer fail on a hosted VM with no IPv6 route: the container's apt is held to IPv4 with 5 retries and a 20 s timeout, forge-live points the container at the VM's own Azure mirror, and the job log names the mirror, the sources, the addresses and apt's output when it fails
+* The native job's source pin also drops an ARP whose sender hardware address is not the job's own MAC, so a job cannot steer the host's neighbour entry for its address to another job's MAC
+
 ## v0.38.0 - 2026-11-21
 ### Added
 * Gitea and Forgejo steps get the variables their own runners set (#520, G5): GITEA_ACTIONS, GITEA_ACTIONS_RUNNER_VERSION and GITEA_RUN_ID on Gitea, FORGEJO_ACTIONS, FORGEJO_ACTIONS_RUNNER_VERSION and a FORGEJO_ twin of each GITHUB_ variable Forgejo's runner copies on Forgejo, and GITHUB_SERVER_URL and github.server_url have no trailing slash, as act_runner has them. The job's token is still not put in the environment (docs/GITEA.md has the table against act_runner and forgejo-runner).

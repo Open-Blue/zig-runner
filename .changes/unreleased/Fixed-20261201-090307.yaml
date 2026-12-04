@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'Native image pulls: a HEAD that fails with a 5xx or no answer no longer runs the stored image without asking for the manifest once; a tag a HEAD showed to have moved is no longer run by its old digest when the manifest fetch then fails (the job fails and says the tag moved); a cancel, running out of memory or a registry certificate failure is not treated as the registry being unavailable'
-time: 2026-12-01T09:03:07.47889405-05:00

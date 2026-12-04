@@ -1,3 +1,0 @@
-kind: Fixed
-body: RUNNER_NATIVE_SETTLE_WINDOW_MS is lowered to 1000 ms when it is set higher, a native job that announced its end and never settled no longer leaves later batches counting it, and no settle descriptor is opened when the window is 0
-time: 2026-12-01T09:15:08.154971736-05:00
