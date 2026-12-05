@@ -1,0 +1,3 @@
+kind: Fixed
+body: zr-net's test of the roots SSL_CERT_FILE names no longer reads the roots another test left held (it failed on main's CI with 2 roots for 1)
+time: 2026-12-05T18:48:11.262588039-05:00
