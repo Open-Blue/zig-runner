@@ -267,7 +267,8 @@ fn scalar(w: *std.Io.Writer, v: std.json.Value, show: bool) !void {
 /// the user info. The scheme is only one at the very start (`request_log.schemeEnd`), so a `://` in a
 /// query is not taken for one, and a `\` ends the host as a `/` does (WHATWG parsers read it so). A
 /// value with no scheme that still looks like a URL (`@`, `:/` or `\` in it: `u:tok@h/p`, `//u:tok@h`,
-/// a space before the scheme) is not shown at all; any other value is shown up to a query or fragment.
+/// a space before the scheme, a leading `//`) is not shown at all; any other value is shown up to a
+/// query or fragment.
 const HostOnly = struct {
     s: []const u8,
 
@@ -277,16 +278,25 @@ const HostOnly = struct {
         if (start == 0) {
             const plain = s[0 .. std.mem.indexOfAny(u8, s, "?#") orelse s.len];
             const url_like = std.mem.indexOfAny(u8, plain, "@\\") != null or
-                std.mem.indexOf(u8, plain, ":/") != null;
+                std.mem.indexOf(u8, plain, ":/") != null or std.mem.startsWith(u8, plain, "//");
             return w.writeAll(if (url_like) "(not shown)" else plain);
         }
         const end = std.mem.indexOfAnyPos(u8, s, start, "/?#\\") orelse s.len;
         const authority = s[start..end];
         const host = if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
         try w.writeAll(s[0..start]);
-        try w.writeAll(host);
+        // A "port" that is not a number is the start of a password whose `@` came after a `/`, `?`
+        // or `#` (`https://u:SE/CRET@h`), or one with no host at all.
+        const port_ok = std.mem.endsWith(u8, host, "]") or
+            if (std.mem.lastIndexOfScalar(u8, host, ':')) |c| allDigits(host[c + 1 ..]) else true;
+        try w.writeAll(if (port_ok) host else "(not shown)");
     }
 };
+
+fn allDigits(s: []const u8) bool {
+    for (s) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
 
 fn hostOnly(s: []const u8) HostOnly {
     return .{ .s = s };
@@ -306,6 +316,12 @@ test "hostOnly keeps the scheme and host: no path, query, fragment or user info"
         .{ "HTTPS://u:SECRET@H/p", "HTTPS://H" },
         .{ "https://h\\SECRET/x", "https://h" },
         .{ "https://", "https://" },
+        .{ "https://h.example:8443", "https://h.example:8443" },
+        .{ "https://u:SE/CRET@h/p", "https://(not shown)" },
+        .{ "https://u:p?ss@h", "https://(not shown)" },
+        .{ "https://u:SECRET", "https://(not shown)" },
+        .{ "https://[::1]", "https://[::1]" },
+        .{ "//h.example/SECRET/_apis", "(not shown)" },
         // No scheme found, but a URL all the same: nothing of it is shown.
         .{ "://u:SECRET@h/p", "(not shown)" },
         .{ "//u:SECRET@h/p", "(not shown)" },
