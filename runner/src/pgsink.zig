@@ -99,11 +99,23 @@ pub const PgSink = struct {
         stream: sink.Stream,
         line: []const u8,
     ) sink.Error!void {
-        try s.inner.append(job_id, step_number, stream, line);
+        // The console is a copy: a write cut there (a cancel, a closed pipe) does not lose the row,
+        // which is queued before the console's error is returned.
+        const forwarded = s.inner.append(job_id, step_number, stream, line);
         // Job id 0 marks messages that belong to no job (registering, waiting for work): console
         // only.
-        if (job_id == 0) return;
+        if (job_id != 0) try s.queue(job_id, step_number, step_seq, stream, line);
+        return forwarded;
+    }
 
+    fn queue(
+        s: *PgSink,
+        job_id: u64,
+        step_number: u32,
+        step_seq: ?u64,
+        stream: sink.Stream,
+        line: []const u8,
+    ) sink.Error!void {
         var aw: Io.Writer.Allocating = .init(s.gpa);
         defer aw.deinit();
         try redact.writeWith(&aw.writer, line, s.secrets, s.index);
