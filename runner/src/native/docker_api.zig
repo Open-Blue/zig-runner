@@ -460,6 +460,7 @@ fn unixAddr(path: []const u8, guard: *DirFd) !linux.sockaddr.un {
         .SUCCESS => {},
         .NOENT, .NOTDIR => return error.FileNotFound,
         .ACCES => return error.AccessDenied,
+        .NAMETOOLONG => return error.NameTooLong,
         else => return error.Syscall,
     }
     guard.fd = try fdOf(rc);
