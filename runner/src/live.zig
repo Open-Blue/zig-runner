@@ -387,7 +387,10 @@ pub const Live = struct {
                         );
                         continue;
                     } else |oe| if (oe == error.Canceled) {
-                        // As above: `finish` closes the feed; the cancel stays this task's.
+                        // As above: `finish` closes the feed; the cancel stays this task's. The socket is
+                        // closed (its handle freed): the feed is marked so, or the next batch of this
+                        // `sendPending` would send on it.
+                        l.feed_open = false;
                         l.io.recancel();
                         return;
                     }
