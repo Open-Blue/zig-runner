@@ -96,16 +96,21 @@ CYCLE = (["run"] * 10 + ["checkout"] * 4 + ["container"] * 3 + ["fail"] * 3 + ["
          ["biglog"] * 2 + ["timeout"])
 assert len(CYCLE) == 25
 
-# The jobs left out of the fits: two cycles. Resident and anonymous memory settle in steps at the
-# first use of a path (a thread's stack, a buffer's arena), and not within the first cycle: on the
-# nightly runs of 2026-11-19..12-03 (50 jobs, 20 left out) the first large log (job 22) added
-# 368 KiB, a first container job's step and the first timeout's came as late as jobs 39 and 49, and the
-# 30 fitted jobs held one or two of them, so the fit read 6 to 14 KiB/job and the verdict was
-# whichever way the 15-job Theil-Sen of the second half fell (about half the nights). A local run of
-# 100 jobs (2026-12-03, x86_64, load ~4, 12 CPUs): the whole-run line of the 75 jobs after job 25
-# +6.2+-0.4 KiB/job, after job 40 +3.9, after job 50 +1.6, after job 60 +0.7: the growth is the
-# settling, finished by about job 55, with nothing per job left under the 2.0 margin.
-WARMUP = 2 * len(CYCLE)
+# The jobs left out of the fits: 60, two cycles and a margin. Resident and anonymous memory also
+# step at the first use of a path (a thread's stack, a buffer's arena, a first large log: +370 KiB at
+# job 22, a container job's +100..140 KiB at jobs 39-41), and those steps come as late as about job
+# 55. The nightly of 2026-11-19..12-03 left out 20 of 50 jobs, fitted 30 (less than a cycle), and read
+# +4..+14 KiB/job on every night; whether it failed was the Theil-Sen of the last 15 samples, which
+# moves in 4 KiB steps (a coin flip). The growth is not only settling: three local runs (x86_64,
+# 2026-12-05, load 2-4, runner container 3 GiB, 2 CPUs; run c 125 jobs, d 250, e 90 container jobs
+# alone) read +6.6+-0.5, +6.0+-0.1 and +5.8+-0.3 KiB/job after the warm-up (50), the cycles' minima
+# of run d rising from 5572 to 6860 KiB over eight cycles without levelling off, and +21 KiB per
+# container job (the other shapes +1..3). A fourth run (g, 80 container jobs, warm-up 20) read only
+# +2.6+-0.2 (Theil-Sen +0.7): the rate varies from run to run. No counter the runner has moves (counted
+# heap 64K/2, Rust heap, threads, descriptors, mounts); the growth is in sparse pages of three
+# anonymous mappings of 1.8, 2.3 and 3.6 MiB, whose owner is not found. The warm-up leaves out the
+# settling; what is left is real growth of resident memory and fails the fit.
+WARMUP = 60
 
 # --- the counters and their margins ------------------------------------------------------------
 
@@ -275,7 +280,7 @@ def shape_growth(rows, warmup):
     container job's +21 KiB, the others' +1 to +3) shows here when the fit only says it grows."""
     steps = collections.defaultdict(list)
     ys = [r for r in rows if r.get("proc_anon_kb") is not None]
-    for a, b in zip(ys[warmup - 1:], ys[warmup:]):
+    for a, b in zip(ys[max(warmup - 1, 0):], ys[max(warmup, 1):]):
         steps[b["shape"]].append(b["proc_anon_kb"] - a["proc_anon_kb"])
     return ", ".join(f"{k} {sum(v) / len(v):+.1f} ({sum(1 for x in v if x)} of {len(v)} moved)" for k, v in sorted(steps.items()))
 
@@ -483,9 +488,16 @@ def analyze(args):
     with open(args.csv) as f:
         rows = [{k: (int(v) if re.fullmatch(r"-?\d+", v or "") else (v or None)) for k, v in r.items()}
                 for r in csv.DictReader(f)]
+    if len(rows) <= args.warmup:
+        print(f"  FAIL: {len(rows)} jobs do not outlast the warm-up of {args.warmup}: nothing to fit")
+        return 1
     fitted = len(rows) - args.warmup
+    shapes_seen = {r["shape"] for r in rows}
+    cold = sorted(shapes_seen - {r["shape"] for r in rows[:args.warmup]})
+    whole = fitted % len(CYCLE) == 0 or len(shapes_seen) < len(SHAPES)
     print(f"{len(rows)} jobs, first {args.warmup} excluded from the fits ({fitted} fitted = {fitted / len(CYCLE):.1f} cycles of "
-          f"{len(CYCLE)}; the warm-up must cover every shape once: {'it does' if args.warmup >= len(CYCLE) else 'IT DOES NOT'})")
+          f"{len(CYCLE)}: {'whole cycles' if whole else 'NOT whole cycles, a periodic shape can read as a slope'}; "
+          f"the warm-up has run {'every shape' if not cold else 'NOT ' + ', '.join(cold)})")
     print(f"  {largest_step(rows, args.warmup)}")
     print(f"  anonymous KiB per job by shape, after the warm-up: {shape_growth(rows, args.warmup)}")
     bad = 0
@@ -564,6 +576,18 @@ def selftest():
         level += 21 if CYCLE[i % 25] == "container" else 0
         per.append(dict(job=i, shape=CYCLE[i % 25], proc_anon_kb=level))
     assert "container +21.0 (6 of 6 moved)" in shape_growth(per, 25) and "run +0.0" in shape_growth(per, 25), shape_growth(per, 25)
+    # A leak on the container path alone fails; periodic noise that repeats every cycle passes; a
+    # step inside the fitted window is a rise only above its flat allowance.
+    cyc = lambda f, n=135: [dict(shape=CYCLE[i % 25], **{k: (f(i) if k == "proc_anon_kb" else 5) for k in LIMITS}) for i in range(n)]
+    leak = cyc(lambda i: 1000 + 25 * sum(1 for j in range(i + 1) if CYCLE[j % 25] == "container"))
+    assert {n for n, ok, _ in judge(leak, WARMUP) if not ok} == {"proc_anon_kb"}, "25 KiB per container job (3 KiB/job over the cycle) fails"
+    saw = cyc(lambda i: 1000 + (370 if i % 25 in (22, 23, 24, 0, 1) else 0))
+    assert all(ok for _, ok, _ in judge(saw, WARMUP)), "a 370 KiB sawtooth that repeats every cycle passes"
+    step = cyc(lambda i: 1000 + (400 if i >= 100 else 0))
+    assert all(ok for _, ok, _ in judge(step, WARMUP)), "a 400 KiB step is under the 2048 KiB allowance, and its second half is flat"
+    big = cyc(lambda i: 1000 + (3000 if i >= 100 else 0))
+    assert not dict((n, ok) for n, ok, _ in judge(big, WARMUP))["proc_anon_kb"], "a 3000 KiB step is a rise"
+    assert shape_growth(cyc(lambda i: 1000), 0) and shape_growth([], 5) == "", "shape_growth at the edges"
     print("selftest ok")
 
 
