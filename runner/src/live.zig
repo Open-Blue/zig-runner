@@ -386,7 +386,11 @@ pub const Live = struct {
                             .{ @errorName(e), l.feed_unsent },
                         );
                         continue;
-                    } else |_| {}
+                    } else |oe| if (oe == error.Canceled) {
+                        // As above: `finish` closes the feed; the cancel stays this task's.
+                        l.io.recancel();
+                        return;
+                    }
                 }
                 l.feed_open = false;
                 l.say(
