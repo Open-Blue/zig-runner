@@ -285,13 +285,30 @@ const HostOnly = struct {
         const authority = s[start..end];
         const host = if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
         try w.writeAll(s[0..start]);
-        // A "port" that is not a number is the start of a password whose `@` came after a `/`, `?`
-        // or `#` (`https://u:SE/CRET@h`), or one with no host at all.
-        const port_ok = std.mem.endsWith(u8, host, "]") or
-            if (std.mem.lastIndexOfScalar(u8, host, ':')) |c| allDigits(host[c + 1 ..]) else true;
-        try w.writeAll(if (port_ok) host else "(not shown)");
+        // An `@` after the host means user info whose `@` came after a `/`, `?`, `#` or `\`
+        // (`https://tok/en@h`, `https://u:SE?CRET@h`): what looked like the host is part of it.
+        // Only a host that is a name or `[...]`, with a numeric port or none, is shown.
+        const shown = std.mem.indexOfScalarPos(u8, s, end, '@') == null and plainHost(host);
+        try w.writeAll(if (shown) host else "(not shown)");
     }
 };
+
+/// A host name, IPv4 address or bracketed IPv6 literal, then `:port` of digits or nothing.
+fn plainHost(host: []const u8) bool {
+    var name = host;
+    if (std.mem.startsWith(u8, host, "[")) {
+        const close = std.mem.indexOfScalar(u8, host, ']') orelse return false;
+        const rest = host[close + 1 ..];
+        if (rest.len == 0) return true;
+        return rest[0] == ':' and allDigits(rest[1..]);
+    }
+    if (std.mem.lastIndexOfScalar(u8, host, ':')) |c| {
+        if (!allDigits(host[c + 1 ..])) return false;
+        name = host[0..c];
+    }
+    for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '.' and ch != '-' and ch != '_') return false;
+    return true;
+}
 
 fn allDigits(s: []const u8) bool {
     for (s) |c| if (!std.ascii.isDigit(c)) return false;
@@ -310,8 +327,17 @@ test "hostOnly keeps the scheme and host: no path, query, fragment or user info"
         .{ "https://h.example#frag", "https://h.example" },
         .{ "https://user:SECRET@h.example:8443/p", "https://h.example:8443" },
         .{ "h.example/a?sig=SECRET&next=https://x/y", "h.example/a" },
-        .{ "https://h?a=@b", "https://h" },
-        .{ "https://u@SECRET@h/p@x?q=@y", "https://h" },
+        .{ "https://h?a=@b", "https://(not shown)" },
+        .{ "https://tok/en@h", "https://(not shown)" },
+        .{ "https://tok?en@h", "https://(not shown)" },
+        .{ "https://u:4821/rest@h", "https://(not shown)" },
+        .{ "https://u:SECRET]/x@h", "https://(not shown)" },
+        .{ "https://u:SECRET:1/x@h", "https://(not shown)" },
+        .{ "https://TOKEN:/x@h", "https://(not shown)" },
+        .{ "https://[fe80::1%25eth0]:80/p", "https://[fe80::1%25eth0]:80" },
+        .{ "https://h_1.example-x:443", "https://h_1.example-x:443" },
+        .{ "https://u@SECRET@h/p", "https://h" },
+        .{ "https://u@SECRET@h/p@x?q=@y", "https://(not shown)" },
         .{ "https://u:SECRET@[::1]:8443/p", "https://[::1]:8443" },
         .{ "HTTPS://u:SECRET@H/p", "HTTPS://H" },
         .{ "https://h\\SECRET/x", "https://h" },
