@@ -1013,13 +1013,17 @@ pub const Ws = struct {
     /// waited for (the library's limit, `close_wait`, 2 s by default), and the connection freed. The
     /// whole wait is within `close_limit` (`close_wait` and 3 s more, for the queue to drain): a peer
     /// that stopped reading, or went away without a word, does not hold the caller for TCP's own
-    /// limit (90 s of unacknowledged data), the connection is dropped then. A cancel ends it too.
+    /// limit (90 s of unacknowledged data), the connection is dropped then. A cancel ends it too,
+    /// and stays the caller's: it is taken up again, so the caller's next wait is cancelled as well.
     pub fn close(w: *Ws) void {
         if (w.closed) return;
         zr_net_ws_close(w.handle);
         if (http.within(w.io, w.close_limit, untilClosed, .{w})) |ended_in_time| {
             if (ended_in_time == null) std.log.info("net: websocket: no close from the peer within {d} ms, dropped", .{w.close_limit.toMilliseconds()});
-        } else |e| std.log.debug("net: websocket close: {t}", .{e});
+        } else |e| {
+            std.log.debug("net: websocket close: {t}", .{e});
+            if (e == error.Canceled) w.io.recancel();
+        }
         w.abort();
     }
 
