@@ -143,7 +143,7 @@ pub fn urlForLog(out: []u8, url: []const u8) []const u8 {
 
 /// Where a leading `scheme://` ends, 0 for a URL with none. Only a run of scheme characters at the very
 /// start counts: a `://` further in (a query's `next=https://x`) is not a scheme.
-fn schemeEnd(url: []const u8) usize {
+pub fn schemeEnd(url: []const u8) usize {
     var i: usize = 0;
     while (i < url.len and (std.ascii.isAlphanumeric(url[i]) or url[i] == '+' or url[i] == '-' or url[i] == '.')) i += 1;
     return if (i > 0 and std.mem.startsWith(u8, url[i..], "://")) i + 3 else 0;
