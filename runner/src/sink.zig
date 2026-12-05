@@ -40,11 +40,25 @@ pub const StdoutSink = struct {
                 // line: the task's status is `.canceled`, which `recancel` asks for.
                 if (k.file) |f| if (f.err) |e| if (e == error.Canceled) {
                     f.err = null;
+                    endCutLine(&f.interface);
                     k.io.recancel();
                 };
                 k.mu.unlock(k.io);
             }
         };
+
+        /// A write cut part way leaves the line's start in the buffer and drops the piece that did
+        /// not fit, its newline too: the line is ended here, in the buffer (no write, the task is
+        /// cancelled), so the next one is not joined to it.
+        fn endCutLine(w: *std.Io.Writer) void {
+            const kept = w.buffered();
+            if (kept.len == 0 or kept[kept.len - 1] == '\n') return;
+            const mark = " (cut)\n";
+            const room = w.buffer.len - w.end;
+            const end = if (room >= mark.len) mark else if (room >= 1) "\n" else return;
+            @memcpy(w.buffer[w.end..][0..end.len], end);
+            w.end += end.len;
+        }
 
         fn take(l: ?*Lock) Held {
             const k = l orelse return .{ .lock = null };
@@ -768,7 +782,7 @@ test "a cancel taken while a line is logged stays the cancelled task's: the line
         sink: *LogSink,
         io: std.Io,
         /// Whether the cancel was still pending after each write.
-        kept: [2]bool = .{ false, false },
+        kept: [3]bool = .{ false, false, false },
 
         fn run(t: *@This()) void {
             // Waits until it is cancelled, then takes the cancel up again: it is pending while the
@@ -781,6 +795,12 @@ test "a cancel taken while a line is logged stays the cancelled task's: the line
             t.io.recancel();
             t.sink.append(1, 1, .stdout, "a step's line") catch {};
             t.kept[1] = std.meta.isError(t.io.checkCancel());
+            if (!t.kept[1]) return;
+            t.io.recancel();
+            // Longer than the console's buffer: its write is cut part way.
+            const long: [600]u8 = @splat('x');
+            t.sink.append(1, 2, .stdout, &long) catch {};
+            t.kept[2] = std.meta.isError(t.io.checkCancel());
         }
     };
     var t: Task = .{ .sink = &sink, .io = io };
@@ -789,12 +809,21 @@ test "a cancel taken while a line is logged stays the cancelled task's: the line
 
     try std.testing.expect(t.kept[0]);
     try std.testing.expect(t.kept[1]);
+    try std.testing.expect(t.kept[2]);
     try std.testing.expect(!spool.broken);
-    try std.testing.expectEqual(@as(usize, 1), sink.collect.collected(a.allocator()).len);
+    // The job's own log has every line, the cut one whole.
+    const collected = sink.collect.collected(a.allocator());
+    try std.testing.expectEqual(@as(usize, 2), collected.len);
+    try std.testing.expectEqual(@as(usize, 600), collected[1].text.len);
     // The console's writes were cut by the cancel; the lines wait in its buffer for the next flush.
     try sink.flush();
     var read_buf: [256]u8 = undefined;
     var r = out_file.reader(io, &read_buf);
-    const n = try r.interface.readSliceShort(&out_buf);
-    try std.testing.expectEqualStrings("the feed was lost\n[job 1 step 1 stdout] a step's line\n", out_buf[0..n]);
+    var got: [1024]u8 = undefined;
+    const n = try r.interface.readSliceShort(&got);
+    // The cut line is ended where it was cut, so the next line starts on its own.
+    try std.testing.expectEqualStrings(
+        "the feed was lost\n[job 1 step 1 stdout] a step's line\n[job 1 step 2 stdout]  (cut)\n",
+        got[0..n],
+    );
 }
