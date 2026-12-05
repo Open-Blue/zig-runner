@@ -454,8 +454,15 @@ fn unixAddr(path: []const u8, guard: *DirFd) !linux.sockaddr.un {
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = zpath(&dir_buf, "{s}", .{if (slash == 0) "/" else path[0..slash]}) catch
         return error.NameTooLong;
-    guard.fd = fdOf(linux.open(dir, .{ .ACCMODE = .RDONLY, .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0)) catch
-        return error.NameTooLong;
+    // The directory's own failure, not NameTooLong: a job's log names it (startDockerApi's note).
+    const rc = linux.open(dir, .{ .ACCMODE = .RDONLY, .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .NOENT, .NOTDIR => return error.FileNotFound,
+        .ACCES => return error.AccessDenied,
+        else => return error.Syscall,
+    }
+    guard.fd = try fdOf(rc);
     const via = std.fmt.bufPrint(&addr.path, "/proc/self/fd/{d}/{s}", .{ guard.fd, path[slash + 1 ..] }) catch
         return error.NameTooLong;
     addr.path[via.len] = 0;
@@ -481,7 +488,8 @@ pub fn connect(path: []const u8) !linux.fd_t {
     errdefer _ = linux.close(fd);
     var guard: DirFd = .{};
     defer guard.close();
-    const addr = try unixAddr(path, &guard);
+    // No directory means no server there, as it does for a short path (connect's ENOENT).
+    const addr = unixAddr(path, &guard) catch |e| return if (e == error.FileNotFound) error.Connect else e;
     if (linux.errno(linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un))) != .SUCCESS) return error.Connect;
     return fd;
 }
@@ -1526,6 +1534,23 @@ test "docker api: a socket path past sun_path is bound through its directory" {
     try testing.expectEqual(@as(u16, 200), statusOf(text));
     const st = try tmp.dir.statFile(testing.io, path[root.len + 1 ..], .{});
     try testing.expect(st.kind == .unix_domain_socket);
+}
+
+test "docker api: a long socket path whose directory is gone: no server, and the bind names the directory" {
+    // Past sun_path the address goes through the directory, so a missing directory used to read as
+    // NameTooLong, and the busy-connections test failed wherever its temp path ran past 107 bytes.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var dir: std.ArrayList(u8) = .empty;
+    defer dir.deinit(testing.allocator);
+    try dir.appendSlice(testing.allocator, root);
+    while (dir.items.len < 130) try dir.appendSlice(testing.allocator, "/long-directory-name");
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/docker.sock", .{dir.items});
+    defer testing.allocator.free(path);
+    try testing.expectError(error.Connect, connect(path));
+    try testing.expectError(error.FileNotFound, Server.start(testing.allocator, path, test_cfg));
 }
 
 test "docker api: the socket is 0666 and a second server on the same path is refused" {
