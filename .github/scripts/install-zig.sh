@@ -102,9 +102,13 @@ elif [ ! -d "$tree" ] || ! plain "$tree" || [ "$(digest "$tree" 2>/dev/null)" !=
 		mv -T "$tree" "$stale/tree" 2>/dev/null || true
 		if ! mv -T "$part/$dir" "$tree" 2>/dev/null && ! whole "$tree"; then
 			echo "Zig $version: could not put a whole tree at $tree" >&2
+			rm -rf "$part"
 			exit 1
 		fi
-		if [ -d "$stale/tree" ] && whole "$stale/tree"; then
+		if [ ! -d "$stale/tree" ]; then
+			rm -rf "$stale"
+			echo "Zig $version: the bad tree was already gone (another job moved it); a whole tree is in place"
+		elif whole "$stale/tree"; then
 			echo "Zig $version: the tree moved aside was another job's whole one, kept in $stale (removed by a run a day later)"
 		else
 			rm -rf "$stale"
