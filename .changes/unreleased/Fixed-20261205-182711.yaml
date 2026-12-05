@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'A cancel that arrives while a log line is being written is no longer lost: the line is written whole, the job''s log spool stays on, and the cancelled task still stops at its next wait'
-time: 2026-12-05T18:27:11.428743171-05:00
