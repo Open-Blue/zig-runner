@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'The test of native tool trees no longer fails on a slow machine: its changes to the volume from the host now stamp the volume as a foreign open, as the runner sees one, and wait for the last job''s walk'
+time: 2026-12-05T03:10:28.125881515-05:00

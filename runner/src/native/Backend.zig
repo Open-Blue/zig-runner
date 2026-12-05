@@ -6645,6 +6645,30 @@ test "native tool trees: a job's first step ends the epoch of the tool cache for
     try std.testing.expect(!waiting.verdictStands(io));
 }
 
+/// The last job out's walk of the tool cache runs on a thread of its own after the job has let go
+/// (`walkToolCacheIdle`), and may still be reading the trees: a change a test makes to the volume
+/// from outside must come after it, or the walk may or may not have seen the change.
+fn waitIdleWalks(io: std.Io) !void {
+    var n: u32 = 0;
+    while (n < 5000) : (n += 1) {
+        if (!trees_check.process_idle_walks.busy(io)) return;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// A change to the volume made by something that is not one of this process's jobs (the test's
+/// writes from the host) is, to the runner, a foreign open of the volume if anything: it stamps the
+/// lock file, which ends the epoch of the last walk's verdict (`tool_trees.Epochs`). The verdict of
+/// a walk that found no file too new to be told from a later write stands for exactly as long as
+/// that stamp does, so without it the next job is told the tree as it was (and whether the walk
+/// found such a file depends on how long the jobs took, which on a slow machine is long enough).
+fn stampVolumeFromOutside(arena: std.mem.Allocator, io: std.Io, volume: []const u8) !void {
+    const lock = try std.Io.Dir.cwd().openFile(io, try std.fmt.allocPrint(arena, "{s}.lock", .{volume}), .{});
+    defer lock.close(io);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.utimensat(lock.handle, null, null, 0)));
+}
+
 test "native tool trees: an installing step replays while its tree is held, not once changed" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -6694,7 +6718,10 @@ test "native tool trees: an installing step replays while its tree is held, not 
         if (e.kind == .directory) break e;
     } else return error.TestUnexpectedResult;
     const bin = try std.fmt.allocPrint(arena, "{s}/{s}/t/1/x64/bin", .{ tools, image.name });
+    const volume = try std.fmt.allocPrint(arena, "{s}/{s}", .{ tools, image.name });
+    try waitIdleWalks(io);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bin, .data = "v2\n" });
+    try stampVolumeFromOutside(arena, io, volume);
     _ = try runCachedJob(arena, c.cfg, install, caches, .{ .ran = "j4" });
     try std.testing.expectEqual(@as(usize, 3), runs(arena, c.shared, "install"));
     try std.testing.expectEqual(@as(usize, 3), runs(arena, c.shared, "after"));
@@ -6703,7 +6730,9 @@ test "native tool trees: an installing step replays while its tree is held, not 
     // A link added to the tree is in no digest the install script pins, and in the other one:
     // the step runs again.
     const link = try std.fmt.allocPrint(arena, "{s}/{s}/t/1/x64/lnk", .{ tools, image.name });
+    try waitIdleWalks(io);
     try std.Io.Dir.cwd().symLink(io, "bin", link, .{});
+    try stampVolumeFromOutside(arena, io, volume);
     _ = try runCachedJob(arena, c.cfg, install, caches, .{ .ran = "j5b" });
     try std.testing.expectEqual(@as(usize, 4), runs(arena, c.shared, "install"));
     _ = try runCachedJob(arena, c.cfg, install, caches, .{ .ran = "j5c" });
