@@ -19,16 +19,30 @@ pub const StdoutSink = struct {
     /// log at once). A copied pointer is only ever read.
     lock: ?*Lock = null,
 
+    /// Held for a whole line, which is written with cancellation blocked: a cancel taken in the
+    /// write comes back from std's file writer as `WriteFailed` (the `Canceled` kept in its `err`),
+    /// so the line would be lost and the cancel with it, and the cancelled task would go on with
+    /// uncancellable waits.
     pub const Lock = struct {
         io: std.Io,
         mu: std.Io.Mutex = .init,
 
-        fn take(l: ?*Lock) void {
-            if (l) |k| k.mu.lockUncancelable(k.io);
-        }
+        const Held = struct {
+            lock: ?*Lock,
+            protection: std.Io.CancelProtection = .unblocked,
 
-        fn give(l: ?*Lock) void {
-            if (l) |k| k.mu.unlock(k.io);
+            fn give(h: Held) void {
+                const k = h.lock orelse return;
+                k.mu.unlock(k.io);
+                _ = k.io.swapCancelProtection(h.protection);
+            }
+        };
+
+        fn take(l: ?*Lock) Held {
+            const k = l orelse return .{ .lock = null };
+            const protection = k.io.swapCancelProtection(.blocked);
+            k.mu.lockUncancelable(k.io);
+            return .{ .lock = k, .protection = protection };
         }
     };
 
@@ -40,8 +54,8 @@ pub const StdoutSink = struct {
         stream: Stream,
         line: []const u8,
     ) Error!void {
-        Lock.take(s.lock);
-        defer Lock.give(s.lock);
+        const held = Lock.take(s.lock);
+        defer held.give();
         try s.writer.print("[job {d} step {d} {s}] ", .{ job_id, step_number, @tagName(stream) });
         try redact.writeWith(s.writer, line, s.secrets, s.index);
         try s.writer.writeByte('\n');
@@ -52,16 +66,16 @@ pub const StdoutSink = struct {
     /// A line from the runner itself, bare: a `[job 0 step 0 ...]` prefix would pass it off as
     /// some step's output.
     pub fn say(s: *StdoutSink, line: []const u8) Error!void {
-        Lock.take(s.lock);
-        defer Lock.give(s.lock);
+        const held = Lock.take(s.lock);
+        defer held.give();
         try redact.writeWith(s.writer, line, s.secrets, s.index);
         try s.writer.writeByte('\n');
         try s.writer.flush();
     }
 
     pub fn flush(s: *StdoutSink) Error!void {
-        Lock.take(s.lock);
-        defer Lock.give(s.lock);
+        const held = Lock.take(s.lock);
+        defer held.give();
         try s.writer.flush();
     }
 
@@ -100,6 +114,10 @@ pub const Spool = struct {
     broken: bool = false,
 
     fn write(sp: *Spool, line: CollectedLine) void {
+        // Not a cancellation point: a cancel taken here would turn the spool off for the rest of
+        // the job and be lost to the task that was cancelled (see `StdoutSink.Lock`).
+        const protection = sp.io.swapCancelProtection(.blocked);
+        defer _ = sp.io.swapCancelProtection(protection);
         if (sp.w == null) sp.w = sp.file.writerStreaming(sp.io, &sp.buf);
         const w = &sp.w.?.interface;
         w.print(
@@ -710,4 +728,55 @@ test "the collector's memory is what it keeps: nothing past the cap, nothing it 
     const back = spooled.collect.collected(b.allocator());
     try std.testing.expectEqual(@as(usize, 2000), back.len);
     try std.testing.expectEqualStrings(&want, back[1999].text);
+}
+
+test "a cancel taken while a line is logged stays the cancelled task's: the line and the spool survive" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io, "out", .{ .read = true });
+    defer out_file.close(io);
+    const spool_file = try tmp.dir.createFile(io, "spool", .{ .read = true });
+    defer spool_file.close(io);
+
+    var out_buf: [256]u8 = undefined;
+    var out = out_file.writerStreaming(io, &out_buf);
+    var lock: StdoutSink.Lock = .{ .io = io };
+    var inner: LogSink = .{ .stdout = .{ .writer = &out.interface, .lock = &lock } };
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var spool: Spool = .{ .file = spool_file, .io = io };
+    var sink: LogSink = .{ .collect = .{ .arena = a.allocator(), .io = io, .inner = &inner, .spool = &spool } };
+
+    const Task = struct {
+        sink: *LogSink,
+        io: std.Io,
+        /// Whether the cancel was still pending after each write.
+        kept: [2]bool = .{ false, false },
+
+        fn run(t: *@This()) void {
+            // Waits until it is cancelled, then takes the cancel up again: it is pending while the
+            // task logs, as when `finish` cancels a sender that is about to say why the feed was lost.
+            t.io.sleep(.fromSeconds(60), .awake) catch {};
+            t.io.recancel();
+            t.sink.say("the feed was lost") catch {};
+            t.kept[0] = std.meta.isError(t.io.checkCancel());
+            if (!t.kept[0]) return;
+            t.io.recancel();
+            t.sink.append(1, 1, .stdout, "a step's line") catch {};
+            t.kept[1] = std.meta.isError(t.io.checkCancel());
+        }
+    };
+    var t: Task = .{ .sink = &sink, .io = io };
+    var task = try io.concurrent(Task.run, .{&t});
+    task.cancel(io);
+
+    try std.testing.expect(t.kept[0]);
+    try std.testing.expect(t.kept[1]);
+    try std.testing.expect(!spool.broken);
+    try std.testing.expectEqual(@as(usize, 1), sink.collect.collected(a.allocator()).len);
+    var read_buf: [256]u8 = undefined;
+    var r = out_file.reader(io, &read_buf);
+    const n = try r.interface.readSliceShort(&out_buf);
+    try std.testing.expectEqualStrings("the feed was lost\n[job 1 step 1 stdout] a step's line\n", out_buf[0..n]);
 }
