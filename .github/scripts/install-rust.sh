@@ -57,7 +57,12 @@ rust_digest() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0
 rust_plain() { [[ -z $(find "$1" ! -type f ! -type d -print -quit 2>/dev/null) ]]; }
 rust_how="reused $RUST_HOME, its files matching their digest"
 if ! { [[ -x $RUST_HOME/bin/cargo ]] && rust_plain "$RUST_HOME" && [[ $(rust_digest "$RUST_HOME") == "$rust_tree_sum" ]]; }; then
-	rust_work=$(mktemp -d)
+	# Beside the tree (the same filesystem), so it is renamed into place whole: two jobs of a pool
+	# that start cold together each unpack, and with the work in /tmp the move into the tool cache
+	# copied file by file while the other job's `rm -rf` took the tree from under its rustc
+	# ("libLLVM...so: cannot open shared object file", both jobs, 2026-12-05). As install-zig.sh does.
+	mkdir -p "$rust_tool"
+	rust_work=$(mktemp -d "$rust_tool/.part.XXXXXX")
 	rust_how="unpacked into $RUST_HOME from checked tarballs"
 	trap 'rm -rf "$rust_work"' EXIT
 	for rust_entry in "${rust_sums[@]}"; do
@@ -82,9 +87,21 @@ if ! { [[ -x $RUST_HOME/bin/cargo ]] && rust_plain "$RUST_HOME" && [[ $(rust_dig
 		echo "Rust $rust_version for $rust_arch unpacked to files that hash to $rust_got, not $rust_tree_sum: update tree_sum" >&2
 		exit 1
 	fi
-	mkdir -p "$rust_tool"
-	rm -rf "$RUST_HOME"
-	mv -T "$rust_work/home/rust" "$RUST_HOME"
+	# No tree is removed where it stands: another job may be using it. The rename works when no tree
+	# is there; a whole tree that is there is another job's, finished first, and is used as it is; a
+	# bad one is renamed aside first, then removed.
+	rust_whole() { rust_plain "$RUST_HOME" && [[ $(rust_digest "$RUST_HOME") == "$rust_tree_sum" ]]; }
+	if ! mv -T "$rust_work/home/rust" "$RUST_HOME" 2>/dev/null; then
+		if rust_whole; then
+			rust_how="another job installed $RUST_HOME at the same time; its files match their digest, so it is used"
+		else
+			rust_stale=$(mktemp -d "$rust_tool/.stale.XXXXXX")
+			mv -T "$RUST_HOME" "$rust_stale/tree" 2>/dev/null || true
+			mv -T "$rust_work/home/rust" "$RUST_HOME" || rust_whole
+			rm -rf "$rust_stale"
+			rust_how="replaced a tree at $RUST_HOME whose files did not match their digest, from checked tarballs"
+		fi
+	fi
 fi
 echo "install-rust.sh: Rust $rust_version for $rust_arch: $rust_how" >&2
 export RUST_HOME
