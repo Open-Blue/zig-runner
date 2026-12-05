@@ -19,30 +19,38 @@ pub const StdoutSink = struct {
     /// log at once). A copied pointer is only ever read.
     lock: ?*Lock = null,
 
-    /// Held for a whole line, which is written with cancellation blocked: a cancel taken in the
-    /// write comes back from std's file writer as `WriteFailed` (the `Canceled` kept in its `err`),
-    /// so the line would be lost and the cancel with it, and the cancelled task would go on with
-    /// uncancellable waits.
+    /// Held for a whole line. A cancel taken in the console's write stays the writing task's: std's
+    /// file writer turns `Canceled` into `WriteFailed` and keeps the `Canceled` in its `err`, which
+    /// lost the cancel and left the cancelled task with uncancellable waits. The write itself stays
+    /// a cancellation point, so a console whose reader has stalled (a wedged journald) does not
+    /// hold a cancelled task; the line stays in the buffer for the next flush.
     pub const Lock = struct {
         io: std.Io,
         mu: std.Io.Mutex = .init,
+        /// The console's file writer, when `writer` is its interface: its `err` says whether a
+        /// write failed because it was cancelled.
+        file: ?*std.Io.File.Writer = null,
 
         const Held = struct {
             lock: ?*Lock,
-            protection: std.Io.CancelProtection = .unblocked,
 
             fn give(h: Held) void {
                 const k = h.lock orelse return;
+                // Cleared when the lock was taken, so a `Canceled` here is this task's, from this
+                // line: the task's status is `.canceled`, which `recancel` asks for.
+                if (k.file) |f| if (f.err) |e| if (e == error.Canceled) {
+                    f.err = null;
+                    k.io.recancel();
+                };
                 k.mu.unlock(k.io);
-                _ = k.io.swapCancelProtection(h.protection);
             }
         };
 
         fn take(l: ?*Lock) Held {
             const k = l orelse return .{ .lock = null };
-            const protection = k.io.swapCancelProtection(.blocked);
             k.mu.lockUncancelable(k.io);
-            return .{ .lock = k, .protection = protection };
+            if (k.file) |f| f.err = null;
+            return .{ .lock = k };
         }
     };
 
@@ -115,7 +123,8 @@ pub const Spool = struct {
 
     fn write(sp: *Spool, line: CollectedLine) void {
         // Not a cancellation point: a cancel taken here would turn the spool off for the rest of
-        // the job and be lost to the task that was cancelled (see `StdoutSink.Lock`).
+        // the job and be lost to the task that was cancelled (see `StdoutSink.Lock`). A write to a
+        // regular file does not wait on a reader, so nothing is held up by it.
         const protection = sp.io.swapCancelProtection(.blocked);
         defer _ = sp.io.swapCancelProtection(protection);
         if (sp.w == null) sp.w = sp.file.writerStreaming(sp.io, &sp.buf);
@@ -236,8 +245,15 @@ pub const CollectSink = struct {
         const seq = s.nextSeq(step_number);
         // The number goes down with the line, so the database row and the line GitHub shows carry
         // the same one rather than two counters that happen to agree.
-        try s.inner.appendStep(job_id, step_number, seq, stream, text);
+        // The console is a copy: a write cut there (a cancel, a closed pipe) does not lose the line
+        // from the job's own log, which is kept below before the console's error is returned.
+        const forwarded = s.inner.appendStep(job_id, step_number, seq, stream, text);
         if (s.listener) |l| l.onLine(l.ptr, step_number, seq, text);
+        try s.keep(step_number, seq, text);
+        return forwarded;
+    }
+
+    fn keep(s: *CollectSink, step_number: u32, seq: u64, text: []const u8) Error!void {
         if (s.bytes + text.len > s.cap) {
             s.dropped += 1;
             return;
@@ -730,7 +746,7 @@ test "the collector's memory is what it keeps: nothing past the cap, nothing it 
     try std.testing.expectEqualStrings(&want, back[1999].text);
 }
 
-test "a cancel taken while a line is logged stays the cancelled task's: the line and the spool survive" {
+test "a cancel taken while a line is logged stays the cancelled task's: the lines and the spool survive" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -741,7 +757,7 @@ test "a cancel taken while a line is logged stays the cancelled task's: the line
 
     var out_buf: [256]u8 = undefined;
     var out = out_file.writerStreaming(io, &out_buf);
-    var lock: StdoutSink.Lock = .{ .io = io };
+    var lock: StdoutSink.Lock = .{ .io = io, .file = &out };
     var inner: LogSink = .{ .stdout = .{ .writer = &out.interface, .lock = &lock } };
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -775,6 +791,8 @@ test "a cancel taken while a line is logged stays the cancelled task's: the line
     try std.testing.expect(t.kept[1]);
     try std.testing.expect(!spool.broken);
     try std.testing.expectEqual(@as(usize, 1), sink.collect.collected(a.allocator()).len);
+    // The console's writes were cut by the cancel; the lines wait in its buffer for the next flush.
+    try sink.flush();
     var read_buf: [256]u8 = undefined;
     var r = out_file.reader(io, &read_buf);
     const n = try r.interface.readSliceShort(&out_buf);
