@@ -98,23 +98,30 @@ if ! { [[ -x $RUST_HOME/bin/cargo ]] && rust_plain "$RUST_HOME" && [[ $(rust_dig
 			rust_stale=$(mktemp -d "$rust_tool/.stale.XXXXXX")
 			mv -T "$RUST_HOME" "$rust_stale/tree" 2>/dev/null || true
 			if mv -T "$rust_work/home/rust" "$RUST_HOME" 2>/dev/null; then
-				rust_how="replaced a tree at $RUST_HOME whose files did not match their digest, from checked tarballs"
+				rust_how="put a tree from checked tarballs at $RUST_HOME"
 			elif rust_whole; then
-				rust_how="another job replaced the bad tree at $RUST_HOME at the same time; its files match their digest, so it is used"
+				rust_how="another job put a tree at $RUST_HOME at the same time; its files match their digest, so it is used"
 			else
 				echo "install-rust.sh: could not put a whole Rust tree at $RUST_HOME" >&2
 				exit 1
 			fi
 			# What was moved aside is removed only if it is not whole: when two jobs repair a bad tree
 			# at once, the second moves aside the first's good tree, which the first may be running.
-			if [[ -d $rust_stale/tree ]] && rust_plain "$rust_stale/tree" && [[ $(rust_digest "$rust_stale/tree") == "$rust_tree_sum" ]]; then
-				echo "install-rust.sh: kept $rust_stale: a whole tree another job may be using (safe to remove when no job runs)" >&2
+			if [[ ! -d $rust_stale/tree ]]; then
+				rm -rf "$rust_stale"
+				rust_how="$rust_how (the bad tree was already gone)"
+			elif rust_plain "$rust_stale/tree" && [[ $(rust_digest "$rust_stale/tree") == "$rust_tree_sum" ]]; then
+				rust_how="$rust_how; the tree moved aside was another job's whole one, kept in $rust_stale (removed by a run a day later)"
 			else
 				rm -rf "$rust_stale"
+				rust_how="$rust_how, replacing a tree whose files did not match their digest"
 			fi
 		fi
 	fi
 fi
+# Kept trees and the work of killed jobs, beside the tree under dot names (no digest walks them),
+# once no job can still be running them: a day is longer than any job's limit.
+find "$rust_tool" -mindepth 1 -maxdepth 1 \( -name '.stale.*' -o -name '.part.*' \) -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
 echo "install-rust.sh: Rust $rust_version for $rust_arch: $rust_how" >&2
 export RUST_HOME
 export PATH=$RUST_HOME/bin:$PATH
