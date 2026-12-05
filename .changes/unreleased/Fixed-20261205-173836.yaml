@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'CI: two jobs of a self-hosted pool that install the pinned Rust toolchain at the same time no longer remove each other''s tree mid-build (both failed with rustc unable to load libLLVM); the tree is unpacked beside its place and renamed in whole, as for Zig, and the job log says when another job''s tree was used'
+time: 2026-12-05T17:38:36.597305654-05:00
