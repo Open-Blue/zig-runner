@@ -102,6 +102,13 @@ fn read_native() -> Result<Arc<RootCertStore>, String> {
     Ok(Arc::new(store))
 }
 
+/// Drops the roots held, so the next `native()` reads the bundle the environment names now. Tests
+/// that set `SSL_CERT_FILE` call it, under `runtime::test_lock`, before and after.
+#[cfg(test)]
+pub(crate) fn forget() {
+    *NATIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,7 +130,7 @@ mod tests {
         std::env::set_var("SSL_CERT_FILE", &file);
         std::env::remove_var("SSL_CERT_DIR");
         std::fs::write(&file, &a).expect("write");
-        *NATIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        forget();
         assert_eq!(native().expect("roots").len(), 1);
         // A CA is added to the bundle after it was read: the cache still has the old one...
         std::fs::write(&file, format!("{a}{b}")).expect("write");
@@ -140,7 +147,7 @@ mod tests {
         assert!(refresh_if_older_than(Duration::ZERO));
         assert_eq!(native().expect("the held roots, not an error").len(), 2);
         std::env::remove_var("SSL_CERT_FILE");
-        *NATIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        forget();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

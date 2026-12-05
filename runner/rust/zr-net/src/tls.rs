@@ -467,13 +467,19 @@ mod tests {
 
     #[test]
     fn roots_come_from_ssl_cert_file() {
+        // The environment and the roots held are the process's: under the lock the roots test also
+        // takes, and from a fresh read (a store another test left held came back with its 2 roots).
+        let _g = crate::runtime::test_lock();
         let ca = ca("from the file");
         let path = std::env::temp_dir().join(format!("zr-net-roots-{}.pem", std::process::id()));
         std::fs::write(&path, ca.cert.pem()).unwrap();
         std::env::set_var("SSL_CERT_FILE", &path);
         std::env::remove_var("SSL_CERT_DIR");
+        crate::roots::forget();
         let store = crate::roots::native().unwrap();
         std::fs::remove_file(&path).ok();
+        std::env::remove_var("SSL_CERT_FILE");
+        crate::roots::forget();
         assert_eq!(store.roots.len(), 1);
     }
 
