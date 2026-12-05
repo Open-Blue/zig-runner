@@ -943,6 +943,8 @@ pub const Ws = struct {
     /// that stopped reading never makes room, and the caller, which must not hang on it, drops the
     /// connection. A cancel ends the wait too.
     fn send(w: *Ws, kind: u32, data: []const u8) Error!void {
+        // After `close` or `abort` the handle is freed: a send there is refused, never made.
+        if (w.closed) return error.WebSocketClosed;
         switch (zr_net_ws_send(w.handle, kind, data.ptr, data.len)) {
             0 => return,
             1 => {},
@@ -989,6 +991,7 @@ pub const Ws = struct {
     /// The oldest message the peer sent, into `buf`, waiting for one; null when the peer closed the
     /// connection and nothing is left. `error.BodyTooLarge` when it does not fit `buf`.
     pub fn recv(w: *Ws, buf: []u8) Error!?Message {
+        if (w.closed) return null;
         while (true) {
             var n: usize = 0;
             var kind: u32 = 0;
@@ -1004,6 +1007,7 @@ pub const Ws = struct {
 
     /// Bytes still queued to be sent, and the library's counts.
     pub fn counts(w: *Ws) struct { queued: usize, waiting: usize, dropped: u64, bytes_out: u64, close_code: u16, unsent: u64 } {
+        if (w.closed) return .{ .queued = 0, .waiting = 0, .dropped = 0, .bytes_out = 0, .close_code = 0, .unsent = 0 };
         var i: WsInfo = undefined;
         zr_net_ws_info(w.handle, &i);
         return .{ .queued = i.queued, .waiting = i.waiting, .dropped = i.dropped, .bytes_out = i.bytes_out, .close_code = i.close_code, .unsent = i.unsent };

@@ -226,6 +226,26 @@ test "a feed to a server that went away fails its next sends, which live.zig ans
     try std.testing.expect(failed.? == error.NetworkIo or failed.? == error.WebSocketClosed);
 }
 
+test "a closed feed's socket refuses sends and reports nothing: its handle is never used again" {
+    // live.feedSend once returned with the feed still marked open after a cancelled reopen; the next
+    // batch then sent on the freed handle. Ws now refuses before touching it.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var server: ws_server.Server = undefined;
+    try server.start(gpa, io, .record);
+    defer server.stop();
+    var buf: [64]u8 = undefined;
+    var sock: Socket = undefined;
+    try sock.open(gpa, io, server.url(&buf), "tok");
+    try sock.sendText("before");
+    sock.close(gpa);
+    try std.testing.expectError(error.WebSocketClosed, sock.sendText("after"));
+    try std.testing.expectError(error.WebSocketClosed, sock.ping());
+    try std.testing.expectEqual(@as(u64, 0), sock.unsent());
+    sock.close(gpa); // a second close is a no-op
+    server.waitEnded();
+}
+
 test "a URL that is not a WebSocket one is refused" {
     try std.testing.expectError(
         error.NotAWebSocketUrl,
