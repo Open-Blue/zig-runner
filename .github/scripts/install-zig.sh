@@ -93,13 +93,28 @@ elif [ ! -d "$tree" ] || ! plain "$tree" || [ "$(digest "$tree" 2>/dev/null)" !=
 	# using it (three jobs installing at once removed each other's trees mid-check, 2026-11-20).
 	# The rename works when no tree is there; a tree that is there and whole is another job's,
 	# finished first, and is used as it is; a bad one is renamed aside first, then removed.
-	if ! mv -T "$part/$dir" "$tree" 2>/dev/null && ! { plain "$tree" && [ "$(digest "$tree")" = "$tree_sum" ]; }; then
+	# What was moved aside is removed only if it is not whole: when two jobs repair a bad tree at
+	# once, the second moves aside the first's good tree, which the first may be running (the same
+	# window install-rust.sh closed, 2026-12-05).
+	whole() { plain "$1" && [ "$(digest "$1")" = "$tree_sum" ]; }
+	if ! mv -T "$part/$dir" "$tree" 2>/dev/null && ! whole "$tree"; then
 		stale=$(mktemp -d "$cache/.stale.XXXXXX")
 		mv -T "$tree" "$stale/tree" 2>/dev/null || true
-		mv -T "$part/$dir" "$tree" || { plain "$tree" && [ "$(digest "$tree")" = "$tree_sum" ]; }
-		rm -rf "$stale"
+		if ! mv -T "$part/$dir" "$tree" 2>/dev/null && ! whole "$tree"; then
+			echo "Zig $version: could not put a whole tree at $tree" >&2
+			exit 1
+		fi
+		if [ -d "$stale/tree" ] && whole "$stale/tree"; then
+			echo "Zig $version: the tree moved aside was another job's whole one, kept in $stale (removed by a run a day later)"
+		else
+			rm -rf "$stale"
+			echo "Zig $version: a tree whose files did not match their digest was replaced"
+		fi
 	fi
 	rm -rf "$part"
 fi
+# Kept trees and the work of killed jobs, beside the tree under dot names (no digest walks them),
+# once no job can still be running them: a day is longer than any job's limit.
+find "$cache" -mindepth 1 -maxdepth 1 \( -name '.stale.*' -o -name ".$dir.*" \) -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
 
 echo "$tree" >>"$GITHUB_PATH"
