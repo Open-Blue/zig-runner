@@ -11,8 +11,8 @@
 # root runs meanwhile); the container is removed when the script ends.
 #
 #   memory-soak.sh [--jobs N] [--warmup N] [--mem SIZE] [--bin PATH] [--out DIR]
-#       --jobs     500 (the long run: 2 to 3 hours, 3 on the laptop's first); 125 is the nightly (about 35 minutes: the 50 left out, then three cycles fitted)
-#       --warmup   the samples left out of the fit (50: two cycles of every shape; the settling of first uses ends by about job 55)
+#       --jobs     500 (the long run: 2 to 3 hours, 3 on the laptop's first); 135 is the nightly (about 35 minutes: the 60 left out, then three whole cycles fitted)
+#       --warmup   the samples left out of the fit (60: two cycles and a margin; the steps of first uses come as late as about job 55; --jobs must be more)
 #       --mem      the container's memory limit (6g)
 #       --bin      the runner (runner/zig-out/bin/runner, a static musl build)
 #       --out      where samples.csv and the runner's log go (a new directory under $ZR_SOAK_DIR)
@@ -34,7 +34,7 @@ set -euo pipefail
 # must not change the run (bash reads a script as it executes it).
 main() {
 
-	jobs=500 warmup=50 mem=6g own=0 shapes=
+	jobs=500 warmup=60 mem=6g own=0 shapes=
 	bin=$(cd "$(dirname "$0")/../.." && pwd)/runner/zig-out/bin/runner
 	dir=${ZR_SOAK_DIR:-$HOME/.cache/zr-soak}
 	out=""
@@ -72,6 +72,10 @@ main() {
 		*) sed -n '2,/^set -e/p' "$0" | sed 's/^# \{0,1\}//' | head -n -1 && exit 2 ;;
 		esac
 	done
+	((jobs > warmup)) || {
+		echo "memory-soak: --jobs $jobs does not outlast --warmup $warmup: no job would be fitted (the nightly is --jobs 135, --warmup 60)" >&2
+		exit 2
+	}
 	out=${out:-$dir/run-$(date +%Y%m%d-%H%M%S)}
 	url=${ZR_SOAK_URL:-http://127.0.0.1:3300}
 	token_file=${ZR_SOAK_TOKEN_FILE:-$HOME/.cache/zr-forge-tokens/gitea.token}
@@ -113,7 +117,7 @@ main() {
 	if ((own)); then
 		image=${ZR_SOAK_GITEA_IMAGE:-gitea/gitea@sha256:8967bf9deaf3c5c4adae13519436dc1b20c646ac83fe37ae810c933a1045227d}
 		url=http://127.0.0.1:3399 forge=zr-soak-gitea token_file=$dir/own-token
-		docker run -d --name "$forge" -p 127.0.0.1:3399:3000 -e GITEA__security__INSTALL_LOCK=true \
+		docker run -d --memory=1g --memory-swap=1g --oom-score-adj=800 --name "$forge" -p 127.0.0.1:3399:3000 -e GITEA__security__INSTALL_LOCK=true \
 			-e GITEA__actions__ENABLED=true -e GITEA__server__ROOT_URL="$url/" "$image" >/dev/null
 		for _ in $(seq 120); do
 			if curl -fsS -o /dev/null "$url/api/v1/version" 2>/dev/null; then break; fi
@@ -177,10 +181,10 @@ EOF
 
 	# A registration the runner saved in the store by an earlier run is forgotten, so this run
 	# registers its own (user scope, with the token above) and deletes it at the end.
-	docker run --rm -v zr-soak-store:/store ubuntu:24.04 rm -f /store/state/gitea-runner-soak.json
+	docker run --rm --memory=256m --memory-swap=256m --oom-score-adj=800 -v zr-soak-store:/store ubuntu:24.04 rm -f /store/state/gitea-runner-soak.json
 
 	# The container's cgroup namespace is its own, so the runner's jobs sit under the memory cap.
-	docker run -d --name "$name" --privileged --network host --cgroupns private --memory "$mem" --memory-swap "$mem" \
+	docker run -d --oom-score-adj=800 --name "$name" --privileged --network host --cgroupns private --memory "$mem" --memory-swap "$mem" \
 		-e SOAK_URL="$url" -v "$dir:/soak:ro" -v "$out:/out" -v zr-soak-store:/store ubuntu:24.04 \
 		bash -c '/soak/inner.sh >>/out/runner.log 2>&1' >/dev/null
 	pid=$(docker inspect -f '{{.State.Pid}}' "$name")
