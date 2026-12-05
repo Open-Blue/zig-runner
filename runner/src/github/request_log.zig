@@ -120,7 +120,7 @@ pub fn redactPath(out: []u8, path: []const u8) []const u8 {
 /// `redactPath`; never the query or fragment (an Azure SAS `sig=`, a token). Written to `out`,
 /// cut short when it does not fit (a URL that does not fit shows only its start).
 pub fn urlForLog(out: []u8, url: []const u8) []const u8 {
-    const scheme_end = if (std.mem.indexOf(u8, url, "://")) |i| i + 3 else 0;
+    const scheme_end = schemeEnd(url);
     const after = url[scheme_end..];
     const auth_end = std.mem.indexOfAny(u8, after, "/?#") orelse after.len;
     const authority = after[0..auth_end];
@@ -141,6 +141,14 @@ pub fn urlForLog(out: []u8, url: []const u8) []const u8 {
     return out[0..n];
 }
 
+/// Where a leading `scheme://` ends, 0 for a URL with none. Only a run of scheme characters at the very
+/// start counts: a `://` further in (a query's `next=https://x`) is not a scheme.
+fn schemeEnd(url: []const u8) usize {
+    var i: usize = 0;
+    while (i < url.len and (std.ascii.isAlphanumeric(url[i]) or url[i] == '+' or url[i] == '-' or url[i] == '.')) i += 1;
+    return if (i > 0 and std.mem.startsWith(u8, url[i..], "://")) i + 3 else 0;
+}
+
 test "urlForLog keeps the host and a redacted path, never the query" {
     var buf: [300]u8 = undefined;
     const sas = "https://acct.blob.core.windows.net/results/step-logs.txt?sv=2020&sig=SECRETSIG%3D&se=1";
@@ -148,6 +156,10 @@ test "urlForLog keeps the host and a redacted path, never the query" {
     try std.testing.expectEqualStrings("wss://feed.example:8443/_apis/x", urlForLog(&buf, "wss://u:pw@feed.example:8443/_apis/x?token=SECRET#f"));
     try std.testing.expectEqualStrings("https://h.example", urlForLog(&buf, "https://h.example?sig=SECRET"));
     try std.testing.expectEqualStrings("h.example/a/*", urlForLog(&buf, "h.example/a/eyJ" ++ "hbGciOiJSUzI1NiJ9.e30.sig?x=1"));
+    // A scheme-less URL whose query holds a `://` leaks nothing of it.
+    try std.testing.expectEqualStrings("h.example/a", urlForLog(&buf, "h.example/a?sig=SECRET&next=https://x"));
+    try std.testing.expectEqualStrings("h.example", urlForLog(&buf, "h.example?next=https://x/SECRET"));
+    try std.testing.expectEqualStrings("h.example", urlForLog(&buf, "h.example#https://x/SECRET"));
     var tiny: [12]u8 = undefined;
     try std.testing.expect(std.mem.indexOf(u8, urlForLog(&tiny, sas), "SECRET") == null);
 }

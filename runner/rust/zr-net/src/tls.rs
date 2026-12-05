@@ -24,9 +24,13 @@ pub enum Kind {
     NameMismatch = 4,
     /// Any other certificate problem (revoked, a CA used as a leaf, a bad signature...).
     Certificate = 5,
-    /// The server sent an alert (a client certificate it does not accept is this).
+    /// The server sent an alert that another try may get past: an internal error, a close, a
+    /// certificate it refused (`bad_certificate`, `certificate_required`: the database's client
+    /// certificate). An alert that says the two sides cannot agree is `Protocol` (`classify`).
     Alert = 6,
-    /// Anything else: malformed records, no shared protocol version or cipher.
+    /// Anything else: malformed records, no shared protocol version or cipher, and an alert that
+    /// says so (`handshake_failure`, `protocol_version`, `insufficient_security`, `illegal_parameter`,
+    /// `decode_error`, `no_application_protocol`): the same hello gets the same answer every time.
     Protocol = 7,
     /// The peer ended the connection without TLS's close.
     Eof = 8,
@@ -134,8 +138,10 @@ pub fn classify(e: &Error) -> Kind {
         }
         Error::InvalidCertificate(_) | Error::NoCertificatesPresented | Error::UnsupportedNameType => Kind::Certificate,
         // An alert that says the two sides cannot agree (no shared version, cipher or parameters) comes
-        // again on every try: a protocol failure, not retried. Any other (an internal error, a close)
-        // is the server's own trouble, and may pass.
+        // again on every try: a protocol failure, not retried. `illegal_parameter`, `decode_error` and
+        // `no_application_protocol` are in it too: each says our hello (the same bytes every try) or
+        // its answer is not one the peer takes, which a retry does not change. Any other (an internal
+        // error, a close, a refused client certificate) is the server's own trouble, and may pass.
         Error::AlertReceived(
             AlertDescription::HandshakeFailure
             | AlertDescription::ProtocolVersion
@@ -451,7 +457,10 @@ mod tests {
         for a in [AlertDescription::HandshakeFailure, AlertDescription::ProtocolVersion, AlertDescription::InsufficientSecurity] {
             assert!(matches!(alert(a), Kind::Protocol));
         }
-        for a in [AlertDescription::InternalError, AlertDescription::CloseNotify, AlertDescription::UserCanceled] {
+        for a in [AlertDescription::IllegalParameter, AlertDescription::DecodeError, AlertDescription::NoApplicationProtocol] {
+            assert!(matches!(alert(a), Kind::Protocol));
+        }
+        for a in [AlertDescription::InternalError, AlertDescription::CloseNotify, AlertDescription::UserCanceled, AlertDescription::BadCertificate, AlertDescription::CertificateRequired] {
             assert!(matches!(alert(a), Kind::Alert));
         }
     }

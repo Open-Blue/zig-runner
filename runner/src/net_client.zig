@@ -948,7 +948,14 @@ pub const Ws = struct {
             1 => {},
             else => return w.ended(),
         }
-        const waited = try http.within(w.io, w.send_wait, sendWaiting, .{ w, kind, data });
+        // With no task to bound the wait in, it fails as a timed-out one does: it is never unbounded.
+        const waited = http.withinStrict(w.io, w.send_wait, sendWaiting, .{ w, kind, data }) catch |e| switch (e) {
+            error.Unbounded => {
+                std.log.warn("net: websocket: the queue is full and no task can bound the wait; the send is given up", .{});
+                return error.Timeout;
+            },
+            error.Canceled => return error.Canceled,
+        };
         return waited orelse {
             std.log.warn("net: websocket: the queue stayed full for {d} ms; the peer reads nothing", .{w.send_wait.toMilliseconds()});
             return error.Timeout;
@@ -1006,13 +1013,17 @@ pub const Ws = struct {
     /// waited for (the library's limit, `close_wait`, 2 s by default), and the connection freed. The
     /// whole wait is within `close_limit` (`close_wait` and 3 s more, for the queue to drain): a peer
     /// that stopped reading, or went away without a word, does not hold the caller for TCP's own
-    /// limit (90 s of unacknowledged data), the connection is dropped then. A cancel ends it too.
+    /// limit (90 s of unacknowledged data), the connection is dropped then. A cancel ends it too,
+    /// and stays the caller's: it is taken up again, so the caller's next wait is cancelled as well.
     pub fn close(w: *Ws) void {
         if (w.closed) return;
         zr_net_ws_close(w.handle);
         if (http.within(w.io, w.close_limit, untilClosed, .{w})) |ended_in_time| {
             if (ended_in_time == null) std.log.info("net: websocket: no close from the peer within {d} ms, dropped", .{w.close_limit.toMilliseconds()});
-        } else |e| std.log.debug("net: websocket close: {t}", .{e});
+        } else |e| {
+            std.log.debug("net: websocket close: {t}", .{e});
+            if (e == error.Canceled) w.io.recancel();
+        }
         w.abort();
     }
 

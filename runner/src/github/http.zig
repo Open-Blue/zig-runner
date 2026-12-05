@@ -29,6 +29,34 @@ pub fn within(
 
 fn discardLate(_: void, _: anytype) void {}
 
+/// `within` that never runs the function without its limit: when there is no task to run it in or
+/// to time it with (`std.Io.concurrent` failing), it is `error.Unbounded`, not an unbounded run.
+pub fn withinStrict(
+    io: std.Io,
+    limit: std.Io.Duration,
+    function: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(function)),
+) (std.Io.Cancelable || error{Unbounded})!?@typeInfo(@TypeOf(function)).@"fn".return_type.? {
+    const Ret = @typeInfo(@TypeOf(function)).@"fn".return_type.?;
+    const Ended = union(enum) { done: Ret, timeout: void };
+    var buf: [2]Ended = undefined;
+    var sel: std.Io.Select(Ended) = .init(io, &buf);
+    sel.concurrent(.done, function, args) catch return error.Unbounded;
+    if (sel.concurrent(.timeout, sleep, .{ io, limit })) |_| {} else |_| {
+        drain(&sel, {}, discardLate);
+        return error.Unbounded;
+    }
+    const first = sel.await() catch |e| {
+        drain(&sel, {}, discardLate);
+        return e;
+    };
+    drain(&sel, {}, discardLate);
+    return switch (first) {
+        .done => |r| r,
+        .timeout => null,
+    };
+}
+
 /// `within` for a function whose result owns something (a connection): `closeLate(ctx, result)`
 /// releases a result that arrives after the time ran out, or after the caller was cancelled, which
 /// nobody would otherwise take. A connect that finished just as the limit passed is such a result.
@@ -103,6 +131,22 @@ pub fn keepAlive(fd: std.posix.socket_t) void {
     P.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPINTVL, std.mem.asBytes(&interval)) catch {};
     P.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPCNT, std.mem.asBytes(&probes)) catch {};
     P.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.USER_TIMEOUT, std.mem.asBytes(&unacked)) catch {};
+}
+
+fn quickly(x: u32) u32 {
+    return x + 1;
+}
+
+fn forever(io: std.Io) void {
+    io.sleep(.fromSeconds(600), .awake) catch return;
+}
+
+test "withinStrict: the result, a timeout as null, and no task to bound it is Unbounded, never an unbounded run" {
+    const io = std.testing.io;
+    try std.testing.expectEqual(@as(?u32, 2), try withinStrict(io, .fromSeconds(5), quickly, .{1}));
+    try std.testing.expectEqual(@as(?void, null), try withinStrict(io, .fromMilliseconds(50), forever, .{io}));
+    // `within` itself runs the function here, with no limit; `withinStrict` does not.
+    try std.testing.expectError(error.Unbounded, withinStrict(std.Io.failing, .fromSeconds(5), quickly, .{1}));
 }
 
 test "keepAlive turns TCP keepalive on, with its timings and the limit on unacked data" {
