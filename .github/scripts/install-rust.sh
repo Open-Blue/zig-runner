@@ -97,9 +97,21 @@ if ! { [[ -x $RUST_HOME/bin/cargo ]] && rust_plain "$RUST_HOME" && [[ $(rust_dig
 		else
 			rust_stale=$(mktemp -d "$rust_tool/.stale.XXXXXX")
 			mv -T "$RUST_HOME" "$rust_stale/tree" 2>/dev/null || true
-			mv -T "$rust_work/home/rust" "$RUST_HOME" || rust_whole
-			rm -rf "$rust_stale"
-			rust_how="replaced a tree at $RUST_HOME whose files did not match their digest, from checked tarballs"
+			if mv -T "$rust_work/home/rust" "$RUST_HOME" 2>/dev/null; then
+				rust_how="replaced a tree at $RUST_HOME whose files did not match their digest, from checked tarballs"
+			elif rust_whole; then
+				rust_how="another job replaced the bad tree at $RUST_HOME at the same time; its files match their digest, so it is used"
+			else
+				echo "install-rust.sh: could not put a whole Rust tree at $RUST_HOME" >&2
+				exit 1
+			fi
+			# What was moved aside is removed only if it is not whole: when two jobs repair a bad tree
+			# at once, the second moves aside the first's good tree, which the first may be running.
+			if [[ -d $rust_stale/tree ]] && rust_plain "$rust_stale/tree" && [[ $(rust_digest "$rust_stale/tree") == "$rust_tree_sum" ]]; then
+				echo "install-rust.sh: kept $rust_stale: a whole tree another job may be using (safe to remove when no job runs)" >&2
+			else
+				rm -rf "$rust_stale"
+			fi
 		fi
 	fi
 fi
