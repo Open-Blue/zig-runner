@@ -12,6 +12,8 @@ const feed = @import("github/feed.zig");
 const results = @import("github/results.zig");
 const timefmt = @import("timefmt.zig");
 const engine = @import("engine.zig");
+const net_client = @import("net_client.zig");
+const ws_server = @import("github/ws_server.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -364,8 +366,13 @@ pub const Live = struct {
                 l.feed_last_ms = std.Io.Clock.real.now(l.io).toMilliseconds();
                 return;
             } else |e| {
-                // `finish` cancelled the sender: it closes the feed itself.
-                if (e == error.Canceled) return;
+                // `finish` cancelled the sender: it closes the feed itself. The cancel is taken up again, so
+                // that every later wait of this `sendPending` (a steps update, the next batch) is
+                // cancellable too.
+                if (e == error.Canceled) {
+                    l.io.recancel();
+                    return;
+                }
                 // What was queued in the library and never written is lost with the connection (the
                 // live view only: the log is uploaded whole at the end).
                 l.feed_unsent += l.socket.unsent();
@@ -591,4 +598,118 @@ test "lines waiting for the feed are capped, and a batch stays consecutive past 
     // A short line after the cap is left out too, so the batch has no gap in it.
     Live.onLine(&l, 1, seq, "short");
     try std.testing.expectEqual(Live.max_pending_bytes / line.len, pending[1].items.len);
+}
+
+/// A Live whose feed is connected to a peer that never reads, with the feed's queue and the kernel's
+/// buffers full: the next send waits.
+const Jam = struct {
+    server: ws_server.Server = undefined,
+    pending: [2]std.ArrayList(Pending) = .{ .empty, .empty },
+    out: [4096]u8 = undefined,
+    w: std.Io.Writer = undefined,
+    console: sink.LogSink = undefined,
+    l: Live = undefined,
+    url: [64]u8 = undefined,
+
+    const job: job_mod.Job = .{
+        .plan_id = "p",
+        .job_id = "j",
+        .job_token = "t",
+        .check_run_id = 9,
+        .secrets = &.{},
+        .steps = &.{},
+    };
+
+    fn up(j: *Jam) !void {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        try j.server.start(gpa, io, .stall);
+        errdefer j.server.stop();
+        j.w = .fixed(&j.out);
+        j.console = .{ .stdout = .{ .writer = &j.w } };
+        j.l = .{ .gpa = gpa, .io = io, .job = &job, .log = &j.console, .ids = &.{ "a", "b" }, .pending = &j.pending };
+        try j.l.socket.open(gpa, io, j.server.url(&j.url), "tok");
+        j.l.feed_open = true;
+        // Until the library's queue and the kernel's buffers are full: a filler task sends until it waits.
+        const Filler = struct {
+            ws: *net_client.Ws,
+            fn run(self: *@This()) void {
+                const msg: [2048]u8 = @splat('s');
+                while (true) self.ws.sendText(&msg) catch return;
+            }
+        };
+        var filler: Filler = .{ .ws = &j.l.socket.ws };
+        var task = try io.concurrent(Filler.run, .{&filler});
+        var left: u32 = 1000;
+        var last: usize = 0;
+        var steady: u32 = 0;
+        while (left > 0 and steady < 30) : (left -= 1) {
+            try io.sleep(.fromMilliseconds(10), .awake);
+            const q = j.l.socket.ws.counts().queued;
+            steady = if (q == last and q > 0) steady + 1 else 0;
+            last = q;
+        }
+        task.cancel(io);
+        try std.testing.expect(steady >= 30);
+    }
+
+    fn down(j: *Jam) void {
+        j.server.release();
+        j.server.stop();
+    }
+};
+
+test "finish cancels a sender blocked on a peer that reads nothing, within a bound, and does not reopen the feed" {
+    var j: Jam = .{};
+    try j.up();
+    defer j.down();
+    const io = std.testing.io;
+    const l = &j.l;
+    Live.onLine(l, 1, 1, "a line the feed has no room for");
+    l.task = try io.concurrent(Live.run, .{l});
+    // The sender takes the batch at its 500 ms and waits in the full queue (its limit is 5 s).
+    try io.sleep(.fromMilliseconds(900), .awake);
+    const started = std.Io.Clock.awake.now(io);
+    l.finish(&.{});
+    const took = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    // Cancelled, not waited for: the send's own 5 s limit and the close's 4 s would be 8 s or more.
+    try std.testing.expect(took < 6500);
+    try std.testing.expect(l.task == null);
+    try std.testing.expect(!l.feed_open);
+    try std.testing.expectEqual(@as(u32, 0), l.feed_reopened);
+    try std.testing.expect(!l.steps_failed);
+    try std.testing.expectEqual(@as(u32, 1), j.server.accepts.load(.acquire));
+}
+
+test "a send that times out drops the feed and does not open it again" {
+    var j: Jam = .{};
+    try j.up();
+    defer j.down();
+    const l = &j.l;
+    defer for (&j.pending) |*p| freePending(std.testing.allocator, p);
+    l.feedSend("a message the full queue cannot take");
+    try std.testing.expect(!l.feed_open);
+    try std.testing.expectEqual(@as(u32, 0), l.feed_reopened);
+    // One connection only: the stalled peer was not given a second.
+    try std.testing.expectEqual(@as(u32, 1), j.server.accepts.load(.acquire));
+    try std.testing.expect(std.mem.indexOf(u8, j.w.buffered(), "live log feed lost (Timeout") != null);
+}
+
+test "a steps update that fails is the feed's loss of them, but one cut short by finish is not" {
+    const gpa = std.testing.allocator;
+    var pending = [_]std.ArrayList(Pending){ .empty, .empty };
+    var out: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out);
+    var console: sink.LogSink = .{ .stdout = .{ .writer = &w } };
+    var l: Live = .{ .gpa = gpa, .io = std.testing.io, .job = &Jam.job, .log = &console, .ids = &.{ "a", "b" }, .pending = &pending };
+    // The job has no results endpoint, so the update fails.
+    l.steps_changed = true;
+    l.sendPending();
+    try std.testing.expect(l.steps_failed);
+    // With `stop` set (what `finish` does before it cancels), the same failure is not held against them.
+    l.steps_failed = false;
+    l.steps_changed = true;
+    l.stop.store(true, .release);
+    l.sendPending();
+    try std.testing.expect(!l.steps_failed);
 }

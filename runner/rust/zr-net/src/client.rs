@@ -362,7 +362,13 @@ pub(crate) struct Target {
 /// A URL as a message may show it: scheme and host (userinfo cut), never the path or the query,
 /// which can carry a signature or a token (an Azure SAS `sig=`, a feed's access token).
 pub(crate) fn origin_of(url: &str) -> String {
-    let (scheme, rest) = url.split_once("://").map_or(("", url), |(s, r)| (s, r));
+    // A scheme is the run of scheme characters at the very start: a `://` further in (a query's
+    // `next=https://x`) is not one.
+    let n = url.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))).unwrap_or(url.len());
+    let (scheme, rest) = match url.get(n..).and_then(|t| t.strip_prefix("://")) {
+        Some(rest) if n > 0 => (url.get(..n).unwrap_or(""), rest),
+        _ => ("", url),
+    };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     if scheme.is_empty() { host.to_string() } else { format!("{scheme}://{host}") }
@@ -927,6 +933,8 @@ mod tests {
         assert_eq!(origin_of("https://acct.blob.core.windows.net/c/b?sig=SECRET&se=1"), "https://acct.blob.core.windows.net");
         assert_eq!(origin_of("wss://user:pw@feed.example:8443/x/TOKEN"), "wss://feed.example:8443");
         assert_eq!(origin_of("example.com/a?sig=SECRET"), "example.com");
+        assert_eq!(origin_of("h.example/a?sig=SECRET&next=https://x"), "h.example");
+        assert_eq!(origin_of("h.example?next=https://u:p@x/SECRET"), "h.example");
         let Err((_, m)) = parse_url("ftp://h.example/p?sig=SECRET") else { panic!("ftp parsed") };
         assert!(!m.contains("SECRET") && m.contains("ftp://h.example"), "{m}");
     }

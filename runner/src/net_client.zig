@@ -948,7 +948,14 @@ pub const Ws = struct {
             1 => {},
             else => return w.ended(),
         }
-        const waited = try http.within(w.io, w.send_wait, sendWaiting, .{ w, kind, data });
+        // With no task to bound the wait in, it fails as a timed-out one does: it is never unbounded.
+        const waited = http.withinStrict(w.io, w.send_wait, sendWaiting, .{ w, kind, data }) catch |e| switch (e) {
+            error.Unbounded => {
+                std.log.warn("net: websocket: the queue is full and no task can bound the wait; the send is given up", .{});
+                return error.Timeout;
+            },
+            error.Canceled => return error.Canceled,
+        };
         return waited orelse {
             std.log.warn("net: websocket: the queue stayed full for {d} ms; the peer reads nothing", .{w.send_wait.toMilliseconds()});
             return error.Timeout;
