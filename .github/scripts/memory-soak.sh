@@ -11,8 +11,8 @@
 # root runs meanwhile); the container is removed when the script ends.
 #
 #   memory-soak.sh [--jobs N] [--warmup N] [--mem SIZE] [--bin PATH] [--out DIR]
-#       --jobs     500 (the long run: 2 to 3 hours, 3 on the laptop's first); 50 is the short one (about 12 minutes)
-#       --warmup   the samples left out of the fit (20)
+#       --jobs     500 (the long run: 2 to 3 hours, 3 on the laptop's first); 125 is the nightly (about 35 minutes: the 50 left out, then three cycles fitted)
+#       --warmup   the samples left out of the fit (50: two cycles of every shape; the settling of first uses ends by about job 55)
 #       --mem      the container's memory limit (6g)
 #       --bin      the runner (runner/zig-out/bin/runner, a static musl build)
 #       --out      where samples.csv and the runner's log go (a new directory under $ZR_SOAK_DIR)
@@ -34,7 +34,7 @@ set -euo pipefail
 # must not change the run (bash reads a script as it executes it).
 main() {
 
-	jobs=500 warmup=20 mem=6g own=0 shapes=
+	jobs=500 warmup=50 mem=6g own=0 shapes=
 	bin=$(cd "$(dirname "$0")/../.." && pwd)/runner/zig-out/bin/runner
 	dir=${ZR_SOAK_DIR:-$HOME/.cache/zr-soak}
 	out=""

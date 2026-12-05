@@ -96,6 +96,17 @@ CYCLE = (["run"] * 10 + ["checkout"] * 4 + ["container"] * 3 + ["fail"] * 3 + ["
          ["biglog"] * 2 + ["timeout"])
 assert len(CYCLE) == 25
 
+# The jobs left out of the fits: two cycles. Resident and anonymous memory settle in steps at the
+# first use of a path (a thread's stack, a buffer's arena), and not within the first cycle: on the
+# nightly runs of 2026-11-19..12-03 (50 jobs, 20 left out) the first large log (job 22) added
+# 368 KiB, a first container job's step and the first timeout's came as late as jobs 39 and 49, and the
+# 30 fitted jobs held one or two of them, so the fit read 6 to 14 KiB/job and the verdict was
+# whichever way the 15-job Theil-Sen of the second half fell (about half the nights). A local run of
+# 100 jobs (2026-12-03, x86_64, load ~4, 12 CPUs): the whole-run line of the 75 jobs after job 25
+# +6.2+-0.4 KiB/job, after job 40 +3.9, after job 50 +1.6, after job 60 +0.7: the growth is the
+# settling, finished by about job 55, with nothing per job left under the 2.0 margin.
+WARMUP = 2 * len(CYCLE)
+
 # --- the counters and their margins ------------------------------------------------------------
 
 # name -> (unit, kind, max growth per job, max end-minus-start). `kind` "bytes" counters are fitted
@@ -244,6 +255,29 @@ def judge(rows, warmup, allow_cache_kb=0, window=20):
                     f"(min {min(ys)} max {max(ys)}), slope {slope:+.3f}+-{se:.3f} {unit}/job, "
                     f"Theil-Sen (second half) {ts:+.3f}" + ("; " + "; ".join(why) if why else "")))
     return out
+
+
+def largest_step(rows, warmup):
+    """The biggest one-job rise of anonymous memory in the fitted jobs and the shape that made it:
+    the decisive fact when a fit fails (one step of a shape's first use is not a per-job leak)."""
+    ys = [(r["job"], r["shape"], r["proc_anon_kb"]) for r in rows[warmup:] if r.get("proc_anon_kb") is not None]
+    steps = [(b[2] - a[2], b[0], b[1]) for a, b in zip(ys, ys[1:])]
+    if not steps:
+        return "no steps"
+    d, job, shape = max(steps)
+    total = ys[-1][2] - ys[0][2] if ys else 0
+    return f"largest one-job rise of anonymous memory after the warm-up: {d:+d} KiB at job {job} ({shape}); whole fit {total:+d} KiB"
+
+
+def shape_growth(rows, warmup):
+    """Where anonymous memory grew: the mean change from the job before to each shape's jobs after
+    the warm-up, in KiB per job, and the jobs that moved it. A leak on one path (2026-12-05: a
+    container job's +21 KiB, the others' +1 to +3) shows here when the fit only says it grows."""
+    steps = collections.defaultdict(list)
+    ys = [r for r in rows if r.get("proc_anon_kb") is not None]
+    for a, b in zip(ys[warmup - 1:], ys[warmup:]):
+        steps[b["shape"]].append(b["proc_anon_kb"] - a["proc_anon_kb"])
+    return ", ".join(f"{k} {sum(v) / len(v):+.1f} ({sum(1 for x in v if x)} of {len(v)} moved)" for k, v in sorted(steps.items()))
 
 
 def judge_shapes(rows, share=0.9):
@@ -449,7 +483,11 @@ def analyze(args):
     with open(args.csv) as f:
         rows = [{k: (int(v) if re.fullmatch(r"-?\d+", v or "") else (v or None)) for k, v in r.items()}
                 for r in csv.DictReader(f)]
-    print(f"{len(rows)} jobs, first {args.warmup} excluded from the fits")
+    fitted = len(rows) - args.warmup
+    print(f"{len(rows)} jobs, first {args.warmup} excluded from the fits ({fitted} fitted = {fitted / len(CYCLE):.1f} cycles of "
+          f"{len(CYCLE)}; the warm-up must cover every shape once: {'it does' if args.warmup >= len(CYCLE) else 'IT DOES NOT'})")
+    print(f"  {largest_step(rows, args.warmup)}")
+    print(f"  anonymous KiB per job by shape, after the warm-up: {shape_growth(rows, args.warmup)}")
     bad = 0
     if not rows:
         print("  FAIL: no jobs were run")
@@ -510,6 +548,22 @@ def selftest():
     assert judge_shapes(nine)[0][1], "9 of 10 is the share that passes"
     assert not judge_shapes(nine[1:] + [dict(nine[0], heap_blocks=None, cause="no idle sample")] * 2)[0][1], \
         "a missing idle sample counts against its shape"
+    # The settling that went wrong on 2026-11-19..12-03: anonymous memory steps up by 400 KiB over
+    # jobs 22-60 (a first use of each shape, then a plateau), which the warm-up of two cycles
+    # leaves out and a warm-up of 20 does not; a leak of 3 KiB/job on top of it still fails.
+    settle = lambda i: min(400, max(0, (i - 22) * 10))
+    flat150 = [{k: 1000 + rng.randint(-40, 40) if k.endswith("_kb") else 5 for k in LIMITS} for _ in range(150)]
+    settled = [dict(r, proc_anon_kb=r["proc_anon_kb"] + settle(i)) for i, r in enumerate(flat150)]
+    assert all(ok for _, ok, _ in judge(settled, WARMUP)), "settling inside the warm-up must pass"
+    leaky = [dict(r, proc_anon_kb=r["proc_anon_kb"] + 3 * i) for i, r in enumerate(settled)]
+    assert {n for n, ok, _ in judge(leaky, WARMUP) if not ok} == {"proc_anon_kb"}, "3 KiB/job after the warm-up fails"
+    rows = [dict(job=i, shape=CYCLE[i % 25], proc_anon_kb=1000 + (370 if i == 22 else 0)) for i in range(60)]
+    assert "+370 KiB at job 22 (biglog)" in largest_step(rows, 20), largest_step(rows, 20)
+    level, per = 1000, []
+    for i in range(75):
+        level += 21 if CYCLE[i % 25] == "container" else 0
+        per.append(dict(job=i, shape=CYCLE[i % 25], proc_anon_kb=level))
+    assert "container +21.0 (6 of 6 moved)" in shape_growth(per, 25) and "run +0.0" in shape_growth(per, 25), shape_growth(per, 25)
     print("selftest ok")
 
 
@@ -531,7 +585,7 @@ def main():
     r.add_argument("--shapes", default="", help="only these shapes, comma-separated")
     a = sub.add_parser("analyze")
     a.add_argument("csv")
-    a.add_argument("--warmup", type=int, default=20)
+    a.add_argument("--warmup", type=int, default=WARMUP)
     a.add_argument("--allow-anon-kb", type=int, default=0)
     u = sub.add_parser("unregister")
     u.add_argument("--url", required=True)
