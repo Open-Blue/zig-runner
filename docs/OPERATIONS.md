@@ -498,7 +498,7 @@ the root tests' lock, polling a local Gitea; the jobs cycle through seven shapes
 outputs, env and a summary, checkout, a container job, a failing job, a cancelled job, a 100,000-line
 log, a step that times out). After each job the script waits for the runner's `job-end:` line and
 for the first idle `health: proc` line four seconds later, and reads the runner's exact `VmRSS` and
-`RssAnon` from `/proc`. The first 20 samples are left out, and each counter is judged on the rest:
+`RssAnon` from `/proc`. The first 60 samples (the warm-up, `--warmup`) are left out, and each counter is judged on the rest:
 it fails when the fitted line and the robust (Theil-Sen) slope of the run's second half are both
 above its per-job margin, or when the median of its last 20 samples is above the median of its
 first 20 by more than its total margin. Handles, threads, mounts and zombies must not rise at all.
@@ -509,7 +509,7 @@ container job refused by Docker Hub's rate limit is "container: 0 of 3 jobs ende
 HTTP 429"), so a run in which a shape tested nothing is not a pass.
 
     .github/scripts/memory-soak.sh --jobs 500      # 2 to 3 hours (3 on the laptop, below): the long run, for a machine of one's own
-    .github/scripts/memory-soak.sh --jobs 50 --own-instance   # the nightly analysis job's: about 20 minutes
+    .github/scripts/memory-soak.sh --jobs 135 --own-instance  # the nightly analysis job's: about 35 minutes (60 left out, three whole cycles fitted)
 
 The first 500-job run (laptop, x86_64, native, 2026-11-14, 3 hours) ended with the heap at 510 KiB in
 9 blocks, `rust=` at 0K (the network library is a skeleton on main and takes no part in these
