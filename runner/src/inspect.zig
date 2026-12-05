@@ -7,6 +7,7 @@ const jitconfig = @import("github/jitconfig.zig");
 const auth = @import("github/auth.zig");
 const broker = @import("github/broker.zig");
 const runservice = @import("github/runservice.zig");
+const request_log = @import("github/request_log.zig");
 const timefmt = @import("timefmt.zig");
 const jobmsg = @import("job.zig");
 
@@ -195,7 +196,7 @@ fn showMessage(
             try out.writeAll("  body (parsed):\n");
             try shape(out, inner, 2, false);
             if (inner == .object) if (inner.object.get("run_service_url")) |u| if (u == .string)
-                try out.print("  run_service_url host: {s}\n", .{hostOnly(u.string)});
+                try out.print("  run_service_url host: {f}\n", .{hostOnly(u.string)});
             try probeRunService(arena, io, out, token, bv.string);
         } else try out.writeAll("  body is not JSON\n");
     };
@@ -252,7 +253,7 @@ fn shape(w: *std.Io.Writer, v: std.json.Value, depth: usize, show: bool) !void {
 fn scalar(w: *std.Io.Writer, v: std.json.Value, show: bool) !void {
     switch (v) {
         .string => |s| if (show) try w.print(
-            "\"{s}\"\n",
+            "\"{f}\"\n",
             .{hostOnly(s)},
         ) else try w.print("string({d})\n", .{s.len}),
         .integer => |i| if (show) try w.print("{d}\n", .{i}) else try w.writeAll("integer\n"),
@@ -262,11 +263,43 @@ fn scalar(w: *std.Io.Writer, v: std.json.Value, show: bool) !void {
     }
 }
 
-/// URLs often carry per-runner tokens in the path; keep scheme and host only.
-fn hostOnly(s: []const u8) []const u8 {
-    const scheme = std.mem.indexOf(u8, s, "://") orelse return s;
-    const path = std.mem.indexOfScalarPos(u8, s, scheme + 3, '/') orelse return s;
-    return s[0..path];
+/// A URL's scheme and host only, with `{f}`: URLs carry per-runner tokens in the path, the query or
+/// the user info. The scheme is only one at the very start (`request_log.schemeEnd`), so a `://` in a
+/// query is not taken for one; a string with no scheme is shown up to any query or fragment.
+const HostOnly = struct {
+    s: []const u8,
+
+    pub fn format(h: HostOnly, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const s = h.s;
+        const start = request_log.schemeEnd(s);
+        if (start == 0) return w.writeAll(s[0 .. std.mem.indexOfAny(u8, s, "?#") orelse s.len]);
+        const end = std.mem.indexOfAnyPos(u8, s, start, "/?#") orelse s.len;
+        const authority = s[start..end];
+        const host = if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
+        try w.writeAll(s[0..start]);
+        try w.writeAll(host);
+    }
+};
+
+fn hostOnly(s: []const u8) HostOnly {
+    return .{ .s = s };
+}
+
+test "hostOnly keeps the scheme and host: no path, query, fragment or user info" {
+    var buf: [200]u8 = undefined;
+    const cases = [_][2][]const u8{
+        .{ "https://pipelines.actions.githubusercontent.com/AbCdTokenPath/_apis/x", "https://pipelines.actions.githubusercontent.com" },
+        .{ "https://h.example?tok=SECRET", "https://h.example" },
+        .{ "https://h.example#frag", "https://h.example" },
+        .{ "https://user:SECRET@h.example:8443/p", "https://h.example:8443" },
+        .{ "h.example/a?sig=SECRET&next=https://x/y", "h.example/a" },
+        .{ "plain value", "plain value" },
+        .{ "", "" },
+    };
+    for (cases) |c| {
+        const got = try std.fmt.bufPrint(&buf, "{f}", .{hostOnly(c[0])});
+        try std.testing.expectEqualStrings(c[1], got);
+    }
 }
 
 /// Acknowledge, acquire and complete the job, printing only statuses and the shape of the response.
