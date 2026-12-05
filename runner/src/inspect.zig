@@ -265,15 +265,22 @@ fn scalar(w: *std.Io.Writer, v: std.json.Value, show: bool) !void {
 
 /// A URL's scheme and host only, with `{f}`: URLs carry per-runner tokens in the path, the query or
 /// the user info. The scheme is only one at the very start (`request_log.schemeEnd`), so a `://` in a
-/// query is not taken for one; a string with no scheme is shown up to any query or fragment.
+/// query is not taken for one, and a `\` ends the host as a `/` does (WHATWG parsers read it so). A
+/// value with no scheme that still looks like a URL (`@`, `:/` or `\` in it: `u:tok@h/p`, `//u:tok@h`,
+/// a space before the scheme) is not shown at all; any other value is shown up to a query or fragment.
 const HostOnly = struct {
     s: []const u8,
 
     pub fn format(h: HostOnly, w: *std.Io.Writer) std.Io.Writer.Error!void {
         const s = h.s;
         const start = request_log.schemeEnd(s);
-        if (start == 0) return w.writeAll(s[0 .. std.mem.indexOfAny(u8, s, "?#") orelse s.len]);
-        const end = std.mem.indexOfAnyPos(u8, s, start, "/?#") orelse s.len;
+        if (start == 0) {
+            const plain = s[0 .. std.mem.indexOfAny(u8, s, "?#") orelse s.len];
+            const url_like = std.mem.indexOfAny(u8, plain, "@\\") != null or
+                std.mem.indexOf(u8, plain, ":/") != null;
+            return w.writeAll(if (url_like) "(not shown)" else plain);
+        }
+        const end = std.mem.indexOfAnyPos(u8, s, start, "/?#\\") orelse s.len;
         const authority = s[start..end];
         const host = if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
         try w.writeAll(s[0..start]);
@@ -293,6 +300,19 @@ test "hostOnly keeps the scheme and host: no path, query, fragment or user info"
         .{ "https://h.example#frag", "https://h.example" },
         .{ "https://user:SECRET@h.example:8443/p", "https://h.example:8443" },
         .{ "h.example/a?sig=SECRET&next=https://x/y", "h.example/a" },
+        .{ "https://h?a=@b", "https://h" },
+        .{ "https://u@SECRET@h/p@x?q=@y", "https://h" },
+        .{ "https://u:SECRET@[::1]:8443/p", "https://[::1]:8443" },
+        .{ "HTTPS://u:SECRET@H/p", "HTTPS://H" },
+        .{ "https://h\\SECRET/x", "https://h" },
+        .{ "https://", "https://" },
+        // No scheme found, but a URL all the same: nothing of it is shown.
+        .{ "://u:SECRET@h/p", "(not shown)" },
+        .{ "//u:SECRET@h/p", "(not shown)" },
+        .{ "u:SECRET@h/p", "(not shown)" },
+        .{ " https://u:SECRET@h/p", "(not shown)" },
+        .{ "https:/SECRET", "(not shown)" },
+        .{ "/home/runner/_work", "/home/runner/_work" },
         .{ "plain value", "plain value" },
         .{ "", "" },
     };
