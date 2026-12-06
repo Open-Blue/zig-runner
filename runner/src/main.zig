@@ -1,7 +1,6 @@
 const std = @import("std");
 const Config = @import("config.zig").Config;
 const loop = @import("loop.zig");
-const inspect = @import("inspect.zig");
 const dagger = @import("dagger.zig");
 const provisioned = @import("dagger/provisioned.zig");
 const sandbox = @import("native/sandbox.zig");
@@ -106,7 +105,6 @@ comptime {
     _ = @import("github/rsa_sign.zig");
     _ = @import("github/auth.zig");
     _ = @import("github/app.zig");
-    _ = @import("inspect.zig");
     _ = @import("github/broker.zig");
     _ = @import("github/runservice.zig");
     _ = @import("github/results.zig");
@@ -177,7 +175,7 @@ pub fn main(process_init: std.process.Init) !u8 {
     // `RUNNER_ENGINE=cli` runs `dagger run ... sh -c ...` and `cat` for every job. The release image
     // (built FROM scratch) has none of them, and without this check each job would fail in "Set up
     // job" instead of the pool not starting.
-    if (cfg.engine == .cli and !cfg.dry_run and !cfg.inspect and !cfg.db_check) {
+    if (cfg.engine == .cli and !cfg.dry_run and !cfg.db_check) {
         if (try dagger.missingCliPrograms(arena, io, init.environ_map.get("PATH"), cfg.dagger_cmd)) |m| {
             try logfmt.line(err, .err, "config", "detail={f}", .{logfmt.q(m)});
             return @backingInt(Exit.config);
@@ -230,7 +228,7 @@ pub fn main(process_init: std.process.Init) !u8 {
     var db_sink: sink.LogSink = undefined;
     var log: *sink.LogSink = &console;
     var store: ?db.Store = null;
-    const live = !cfg.dry_run and !cfg.inspect and cfg.exec_job == null and !cfg.db_check;
+    const live = !cfg.dry_run and cfg.exec_job == null and !cfg.db_check;
     if (pg_cfg) |dbcfg| if (live and cfg.platform == .github) {
         try openDatabase(init, dbcfg, &cfg, &console, secrets, err, &db_sink, &store);
         log = &db_sink;
@@ -258,7 +256,6 @@ pub fn main(process_init: std.process.Init) !u8 {
         cfg.app_auth = &app_auth;
     }
     if (cfg.platform != .github) return giteaMain(init, &cfg, log, err, secrets, name);
-    if (cfg.inspect) return inspect.run(arena, io, &cfg, name, &stdout.interface);
 
     if (try refuseNativeWithoutEngine(arena, io, init, &cfg, err)) |code| return code;
 

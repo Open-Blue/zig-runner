@@ -24,6 +24,7 @@ const job_mod = @import("../job.zig");
 const action = @import("../action.zig");
 const expr = @import("../expr.zig");
 const dagger = @import("../dagger.zig");
+const native_reused_note = @import("../dagger/JobLog.zig").native_reused_note;
 const Backend = @import("Backend.zig");
 const sandbox = @import("sandbox.zig");
 const images = @import("images.zig");
@@ -829,8 +830,8 @@ test "a job with an action keeps its steps cached: the action's tree is keyed by
     // Fetched again by the second job, the same commit: the same key, so the base and the steps
     // above it are the first job's. Unkeyed, nothing above the fetch was ever replayed.
     errdefer std.debug.print("first:\n{s}\nsecond:\n{s}\n", .{ texts[0], texts[1] });
-    try std.testing.expect(std.mem.indexOf(u8, texts[0], dagger.native_reused_note) == null);
-    try std.testing.expect(std.mem.count(u8, texts[1], dagger.native_reused_note) >= 1);
+    try std.testing.expect(std.mem.indexOf(u8, texts[0], native_reused_note) == null);
+    try std.testing.expect(std.mem.count(u8, texts[1], native_reused_note) >= 1);
     try std.testing.expect(std.mem.indexOf(u8, texts[1], "after the action") != null);
 }
 

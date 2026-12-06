@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'The runner''s undocumented --inspect mode (an early probe of the registration flow) is gone, and so are dagger.zig''s re-exports left from its split. The store''s models are SPIN''s alone: the TLA+ modules went, their comments now beside the Promela actions, and proofs/README.md is cut to what each model checks and found (full history: git show 9394a58e:proofs/README.md).'
+time: 2026-12-06T11:16:25.071898607-05:00

@@ -378,8 +378,6 @@ pub const Config = struct {
     db_check: bool = false,
     /// Dev: run a saved acquirejob response through the executor without contacting GitHub.
     exec_job: ?[]const u8 = null,
-    /// Register one runner, print the shape of its config, delete it, exit.
-    inspect: bool = false,
 
     pub const Error = error{
         MissingGhToken,
@@ -682,7 +680,6 @@ pub const Config = struct {
     fn modeFlag(c: *Config, arg: []const u8) bool {
         if (std.mem.eql(u8, arg, "--db-check")) c.db_check = true //
         else if (std.mem.eql(u8, arg, "--dry-run")) c.dry_run = true //
-        else if (std.mem.eql(u8, arg, "--inspect")) c.inspect = true //
         else if (std.mem.eql(u8, arg, "--once")) c.once = true //
         else return false;
         return true;
