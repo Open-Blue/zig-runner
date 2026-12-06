@@ -992,6 +992,7 @@ fn testRun(arena: std.mem.Allocator) !Run {
         .shard_of = try arena.alloc(u8, 0),
         .began_ns = try arena.alloc(i128, 0),
         .ended_ns = try arena.alloc(i128, 0),
+        .running_ms = try arena.alloc(std.atomic.Value(i64), 0),
     };
 }
 
