@@ -1,0 +1,3 @@
+kind: Security
+body: 'Native jobs run as root no longer reach the networks around the host: their traffic to private ranges (10/8, 172.16/12, 192.168/16, the 100.64/10 tailnets use, link-local 169.254/16 and Azure''s wire server 168.63.129.16) is dropped, so a job reaches the internet, its nameservers and the Gitea or Forgejo instance the runner serves, but no router, NAS or other machine on the LAN. RUNNER_NATIVE_EGRESS_ALLOW names prefixes jobs may still reach out of the default-route interfaces (a LAN mirror, say); every runner on a host must agree. Rootless jobs share the host''s network and are not covered. Jobs that used a LAN service (a registry, a mirror, a proxy) need it listed after upgrading.'
+time: 2026-12-06T12:10:50.518840063-05:00
