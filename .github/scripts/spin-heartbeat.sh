@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The progress heartbeat of spin.sh and the cleanup of its workers, apart so that
-# spin-heartbeat-test.sh can run them as they are. Sourced, not run.
+# The progress heartbeat of spin.sh and the cleanup of its workers, apart from it.
+# Sourced, not run.
 
 # proc_start <pid>: the start time of the process, field 22 of /proc/<pid>/stat (clock ticks since
 # boot), empty if it is gone. With the pid it names one process: a pid reused is another start time.

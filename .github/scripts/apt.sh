@@ -28,7 +28,7 @@
 # to check https with. They carry the same pockets as the archive (release, -updates, -security),
 # so a pinned package=version resolves as it does there.
 #
-# Environment, for the test (apt-test.sh): APT_DIR (default /etc/apt), APT_MIRRORS (space
+# Environment, to try it against fakes: APT_DIR (default /etc/apt), APT_MIRRORS (space
 # separated, replaces the list for the architecture), APT_PRIMARY_PROBE (the URL that tells whether
 # the primary archive answers).
 set -euo pipefail
@@ -213,7 +213,7 @@ probe)
 	probe_primary "$@"
 	;;
 mirror-list)
-	# The default mirrors of ARCH, one per line (apt-test.sh --real-mirrors probes them).
+	# The default mirrors of ARCH, one per line.
 	APT_MIRRORS='' mirrors_for "${2:?ARCH}" | tr ' ' '\n'
 	;;
 *)
