@@ -1156,7 +1156,7 @@ What it does not do yet (debt, with the phase that pays it):
   docs/BENCHMARKS.md). std's inflater is the oracle `fuzz: zlib-ng` holds it to. It reads the first
   gzip member and ignores what follows, as std does, and refuses what std lets through: a reserved
   header flag, a wrong CRC-32 or length in the trailer, a wrong header checksum.
-- **zstd is libzstd** (`oci/libzstd.zig`, 1.5.7 vendored in `src/vendor/zstd`, the decompressor
+- **zstd is libzstd** (`oci/libzstd.zig`, 1.6.0 vendored in `src/vendor/zstd`, the decompressor
   only, compiled without a libc), which decodes 3.7 times faster than the runner's own decoder
   (`oci/zstd.zig`, 266 MB/s on ubuntu's layer, 986 MB/s libzstd; docs/BENCHMARKS.md). The own
   decoder came first, because std's took 19 s for a 500 MB layer (one bit at a time through the
