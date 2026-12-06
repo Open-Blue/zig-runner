@@ -44,7 +44,7 @@ pub const Platform = enum { github, gitea, forgejo };
 pub const StepUser = enum { runner, root };
 /// How jobs reach the Dagger engine: directly (`engine.zig`), through a `dagger run` child, or not
 /// at all (`none`, for `RUNNER_BACKEND=native`: no engine is started, waited for or watched, and a
-/// job native cannot run fails at once, `dagger.Options.engineless`).
+/// job native cannot run fails at once, `job_steps.Options.engineless`).
 pub const EngineMode = enum { direct, cli, none };
 /// What runs a job's steps: the Dagger engine, or the runner itself where it can
 /// (docs/native-backend.md), each job it cannot run going to Dagger.
@@ -270,7 +270,7 @@ pub const Config = struct {
     native_hashfiles_timeout_s: u32 = 120,
 
     /// Experimental: key the steps after one that always runs on what it produced rather than on
-    /// the step itself (see `dagger.Options.output_keys`).
+    /// the step itself (see `job_steps.Options.output_keys`).
     output_keys: bool = false,
     /// Give a step that did not name a run-specific value (`GITHUB_SHA`, `GITHUB_RUN_ID`, the
     /// actor, the refs) a constant instead of the real one, so that a step which reads one
@@ -922,7 +922,7 @@ pub const Config = struct {
         return std.fmt.parseInt(T, s, 10) catch error.InvalidNumber;
     }
 
-    /// How jobs reach the engine, for `dagger.Options.engine`: null means a `dagger run` child.
+    /// How jobs reach the engine, for `job_steps.Options.engine`: null means a `dagger run` child.
     pub fn engineEndpoint(c: *const Config) ?engine.Endpoint {
         return switch (c.engine) {
             .direct => .{
