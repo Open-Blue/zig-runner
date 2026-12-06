@@ -2869,6 +2869,9 @@ errors. Nothing is built yet (1b).
 
 ### P8: remapping the Lean proofs
 
+(History: the Lean proofs were removed on 2026-12-06; the key format below stands, held by
+`native/testdata/step_keys.tsv`.)
+
 - The theorems keep their shape; the code they cite changes. The "a container *is* its recipe"
   row points at the native key chain instead of Dagger's lazy container id, and the runner now owns
   the obligation BuildKit discharged: the key is computed from exactly what the model says.
