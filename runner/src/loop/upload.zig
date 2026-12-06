@@ -1086,7 +1086,7 @@ test "the steps GitHub shows: Set up job, pre, the job's steps, post, Complete j
         .{ .kind = .pre, .name = "Pre a", .log_step = 5, .outcome = .success, .started_ms = 900, .completed_ms = 950 },
         .{ .kind = .post, .name = "Post a", .log_step = 6, .outcome = .failure, .started_ms = 3000, .completed_ms = 3100 },
     };
-    const result: job_steps.Result = .{ .steps = &rs, .engine_error = null, .succeeded = false, .extra = &extra, .next_log_step = 7 };
+    const result: job_steps.Result = .{ .steps = &rs, .job_error = null, .succeeded = false, .extra = &extra, .next_log_step = 7 };
     const ids = [_][]const u8{ "setup", "a", "b", "c", "d", "pre-a", "post-a", "complete" };
     const shown = try shownSteps(arena, &ids, job, result, 500, .{ .log_step = 7, .started_ms = 3200, .completed_ms = 3300 });
     const names = [_][]const u8{ "Set up job", "Pre a", "a", "b", "c", "d", "Post a", "Complete job" };
@@ -1144,7 +1144,7 @@ test "step numbers as GitHub gives them (cases from hosted jobs)" {
         const rs = try arena.alloc(job_steps.StepResult, cs.steps);
         @memset(rs, .{ .outcome = .success });
         const job: job_mod.Job = .{ .plan_id = "p", .job_id = "j", .job_token = "t", .check_run_id = 1, .secrets = &.{}, .steps = steps };
-        const result: job_steps.Result = .{ .steps = rs, .engine_error = null, .succeeded = true, .extra = cs.extra, .next_log_step = cs.complete_log };
+        const result: job_steps.Result = .{ .steps = rs, .job_error = null, .succeeded = true, .extra = cs.extra, .next_log_step = cs.complete_log };
         const shown = try shownSteps(arena, &ids, job, result, 0, .{ .log_step = cs.complete_log, .started_ms = 0, .completed_ms = 0 });
         try std.testing.expectEqual(cs.want.len, shown.len);
         for (shown, cs.want) |sh, n| try std.testing.expectEqual(n, sh.number);

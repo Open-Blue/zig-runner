@@ -518,11 +518,9 @@ pub fn runContainer(
     try writeActionSecrets(arena, &q, secret.items);
     // A Docker action reaches the job's services by name, as on GitHub's container network.
     try x.writeServiceBindings(&q);
-    const nesting: ?bool = if (x.nesting) true else null;
     try q.call("withExec", .{
         .args = &[_][]const u8{ busybox_path, "sh", "-c", script },
         .expect = Raw{ .text = "ANY" },
-        .experimentalPrivilegedNesting = nesting,
     });
     try q.leaf("exitCode");
     const output_at = Recorded.position(&q);
@@ -718,123 +716,6 @@ test "service credentials go to the image's registry" {
     try std.testing.expectEqualStrings("docker.io", registryHost("bitnami/postgresql:17"));
     try std.testing.expectEqualStrings("ghcr.io", registryHost("ghcr.io/acme/db:1"));
     try std.testing.expectEqualStrings("localhost:5000", registryHost("localhost:5000/db"));
-}
-
-test "Docker actions: built or pulled, the workspace copied in and back, args, env, entrypoints and post" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
-
-    const action_yml =
-        \\inputs:
-        \\  who:
-        \\    default: nobody
-        \\runs:
-        \\  using: docker
-        \\  image: ./docker/Dockerfile
-        \\  args:
-        \\    - hello ${{ inputs.who }}
-        \\  env:
-        \\    GREETING: hi ${{ inputs.who }}
-        \\  post-entrypoint: /cleanup.sh
-    ;
-    const inputs = [_]job_mod.Input{.{ .name = "who", .value = .{ .lit = "world" } }};
-    var built = usesStep("dock", "o", "dock", "v1", &inputs);
-    built.action.uses.path = "sub";
-    var pulled = testStep("");
-    pulled.action = .{ .docker = .{ .image = "alpine:3.22", .inputs = &.{
-        .{ .name = "entrypoint", .value = .{ .lit = "sh" } },
-        .{ .name = "args", .value = .{ .lit = "-c \"echo $GREETING\" x" } },
-    } } };
-    pulled.env = &.{.{ .name = "GREETING", .value = .{ .lit = "from the step" } }};
-    const steps = [_]job_mod.Step{ built, pulled };
-    var job = testJob(&steps);
-    job.secrets = &.{"ghs_jobtoken"};
-    job.job_token = "ghs_jobtoken";
-
-    const ws = "{\"data\":{\"loadContainerFromID\":{\"directory\":{\"id\":\"WS0\"}}}}";
-    const back = "{\"data\":{\"loadContainerFromID\":{\"withoutDirectory\":{\"withDirectory\":{\"id\":\"CB\"}}}}}";
-    const secret = "{\"data\":{\"zsec0\":{\"id\":\"SEC\"}}}";
-    const ran = "{\"data\":{\"loadContainerFromID\":{\"withExec\":{\"exitCode\":0,\"stdout\":\"\",\"stderr\":\"\",\"fc_output\":{\"contents\":\"said=hi\\n\"},\"ws\":{\"id\":\"WS1\"},\"home\":{\"id\":\"H1\"}}}}}";
-    const answers = [_][]const u8{
-        base_answer,
-        try treeAnswer(arena, "D1", &.{"action.yml"}),
-        try fileAnswer(arena, action_yml),
-        // step 1: busybox, the image built from its Dockerfile, the workspace, the token, the exec, the copy back
-        "{\"data\":{\"bb\":{\"from\":{\"file\":{\"id\":\"BB\"}}},\"empty\":{\"id\":\"EMPTY\"}}}",
-        "{\"data\":{\"loadDirectoryFromID\":{\"directory\":{\"dockerBuild\":{\"id\":\"IMG\",\"entrypoint\":[\"/entry.sh\"],\"defaultArgs\":[\"unused\"],\"user\":\"actionuser\"}}}}}",
-        ws,
-        secret,
-        ran,
-        back,
-        // step 2: a pulled image; busybox is not fetched again, nor the token registered again
-        "{\"data\":{\"container\":{\"from\":{\"id\":\"ALP\",\"entrypoint\":[],\"defaultArgs\":[\"/bin/sh\"]}}}}",
-        ws,
-        ran,
-        back,
-        // post of step 1: the same image (not built again), with its post-entrypoint
-        ws,
-        ran,
-        back,
-    };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, job, &log);
-
-    const seen = fake.seen.items;
-    try std.testing.expect(res.succeeded);
-    try std.testing.expectEqual(@as(usize, 16), seen.len);
-    for (seen) |d| try std.testing.expect(braceBalanced(d));
-    try std.testing.expect(std.mem.indexOf(u8, seen[3], "from(address:\"" ++ busybox_image ++
-        "\") { file(path:\"/bin/busybox\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[3], "empty: directory { id }") != null);
-    // Built with the Dockerfile's directory as the context.
-    try std.testing.expect(std.mem.indexOf(u8, seen[4], "loadDirectoryFromID(id:\"D1\") { directory(path:\"sub/docker\") { dockerBuild(dockerfile:\"Dockerfile\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[5], "loadContainerFromID(id:\"C0\") { directory(path:\"/home/runner/work/r/r\")") != null);
-    const run1 = seen[7];
-    try std.testing.expect(std.mem.indexOf(u8, run1, "loadContainerFromID(id:\"IMG\") { withWorkdir(path:\"/github/workspace\")") != null);
-    // The image's user owns what it writes: the workspace, /github/home, file commands, the event.
-    try std.testing.expect(std.mem.indexOf(u8, run1, "withDirectory(path:\"/github/workspace\",source:\"WS0\",owner:\"actionuser\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "withDirectory(path:\"/github/home\",source:\"EMPTY\",owner:\"actionuser\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "withDirectory(path:\"/github/file_commands\",source:\"EMPTY\",owner:\"actionuser\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "withDirectory(path:\"/github/workflow\",source:\"EMPTY\",owner:\"actionuser\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "withFile(path:\"/github/_runtime/busybox\",permissions:493,source:\"BB\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "withExec(args:[\"/github/_runtime/busybox\",\"sh\",\"-c\",") != null);
-    // The image's entrypoint with the action's args, evaluated with its inputs; its env and INPUT_*.
-    try std.testing.expect(std.mem.indexOf(u8, run1, "'/entry.sh' 'hello world'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "unused") == null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "'GREETING=hi world'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "'INPUT_WHO=world'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "'HOME=/github/home'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "'ACTIONS_RUNTIME_TOKEN='\\\"$ZIG_SECRET_0\\\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "withEnvVariable(name:\"GITHUB_WORKSPACE\",value:\"/github/workspace\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "ws: directory(path:\"/github/workspace\") { id } home: directory(path:\"/github/home\") { id }") != null);
-    // The workspace it left replaces the job's.
-    try std.testing.expect(std.mem.indexOf(u8, seen[8], "withoutDirectory(path:\"/home/runner/work/r/r\") { withDirectory(path:\"/home/runner/work/r/r\",source:\"WS1\")") != null);
-    // docker://: the entrypoint input, args split like a command line, the step's env; /github/home is shared.
-    try std.testing.expect(std.mem.indexOf(u8, seen[9], "from(address:\"alpine:3.22\") { id entrypoint defaultArgs user }") != null);
-    const run2 = seen[11];
-    try std.testing.expect(std.mem.indexOf(u8, run2, "loadContainerFromID(id:\"ALP\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run2, "'sh' '-c' 'echo $GREETING' 'x'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run2, "/bin/sh") == null);
-    try std.testing.expect(std.mem.indexOf(u8, run2, "'GREETING=from the step'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run2, "withDirectory(path:\"/github/home\",source:\"H1\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run2, "owner:") == null);
-    try std.testing.expect(std.mem.indexOf(u8, run2, "loadContainerFromID(id:\"CB\")") == null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[10], "loadContainerFromID(id:\"CB\")") != null);
-    // The post: same image, its post-entrypoint with the args.
-    try std.testing.expect(std.mem.indexOf(u8, seen[14], "loadContainerFromID(id:\"IMG\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[14], "'/cleanup.sh' 'hello world'") != null);
-    for (seen) |d| if (std.mem.indexOf(u8, d, "setSecret") == null) try std.testing.expect(std.mem.indexOf(u8, d, "ghs_") == null);
-    const out = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, out, "##[group]Run o/dock/sub@v1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "image: built from sub/docker/Dockerfile") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "[job 0 step 3 stdout] Post job cleanup.") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "##[group]Post") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "image: alpine:3.22") != null);
 }
 
 test "a Docker action's runs.env only fills names the job, the step and its inputs leave unset" {
