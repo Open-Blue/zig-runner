@@ -15,12 +15,12 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 version=1.6.0
-sha256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+sha256=2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
 dest=runner/src/vendor/zstd
 files=(
 	LICENSE COPYING
 	lib/zstd.h lib/zstd_errors.h
-	lib/common/{allocations.h,bits.h,bitstream.h,compiler.h,cpu.h,debug.c,debug.h,entropy_common.c}
+	lib/common/{allocations.h,bits.h,bitstream.h,bmi2.h,compiler.h,cpu.h,debug.c,debug.h,entropy_common.c}
 	lib/common/{error_private.c,error_private.h,fse.h,fse_decompress.c,huf.h,mem.h,portability_macros.h}
 	lib/common/{xxhash.c,xxhash.h,zstd_common.c,zstd_deps.h,zstd_internal.h,zstd_trace.h}
 	lib/decompress/{huf_decompress.c,zstd_ddict.c,zstd_ddict.h,zstd_decompress.c,zstd_decompress_block.c}

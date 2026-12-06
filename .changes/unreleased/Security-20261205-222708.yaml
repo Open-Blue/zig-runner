@@ -1,0 +1,3 @@
+kind: Security
+body: 'Native image pulls decompress zstd layers with libzstd 1.6.0 (was 1.5.7), which fixes CVE-2026-124851: streaming decompression of malformed data could expose uninitialized memory'
+time: 2026-12-05T22:27:08.192943214-05:00
