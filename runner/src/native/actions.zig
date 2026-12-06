@@ -52,13 +52,50 @@ pub fn key(arena: Allocator, job: job_mod.Job, u: job_mod.Uses) ![]const u8 {
 pub fn preload(b: *Backend, job: job_mod.Job, js_runtime: config.JsRuntime) !?[]const u8 {
     b.js_runtime = js_runtime;
     for (job.steps) |step| switch (step.action) {
-        // A step that never runs (`if: false`) fetches and pulls nothing (#351).
-        .uses => |u| if (!try expr.neverTrue(b.arena, step.condition)) {
-            if (try reasonFor(b, job, u, 0)) |why| return why;
-        },
+        // A step that never runs (`if: false`) pulls nothing and decides nothing (#351), but its
+        // action is fetched: "Set up job" resolves every action, as GitHub's runner does, and
+        // looks for the pres of a composite's actions, whatever the step's `if:`.
+        .uses => |u| if (try expr.neverTrue(b.arena, step.condition)) {
+            try fetchOnly(b, job, u, 0);
+        } else if (try reasonFor(b, job, u, 0)) |why| return why,
         else => {},
     };
     return null;
+}
+
+/// The remote action `u` fetched, and through a composite action its remote actions, judged by
+/// nothing: what "Set up job" reads of a step that never runs (`preload`).
+fn fetchOnly(b: *Backend, job: job_mod.Job, u: job_mod.Uses, depth: u32) anyerror!void {
+    if (depth > max_depth or u.local) return;
+    const k = try key(b.arena, job, u);
+    const lr = b.actions.get(k) orelse lr: {
+        const fetched = try fetch(b, job, u);
+        try b.actions.put(b.arena, k, fetched);
+        break :lr fetched;
+    };
+    const act = switch (lr) {
+        .ok => |a| a,
+        .failed, .unresolved => return,
+    };
+    switch (act.meta.runs) {
+        .composite => |steps| for (steps) |st| {
+            if (nestedRepo(st)) |nested| try fetchOnly(b, job, nested, depth + 1);
+        },
+        else => {},
+    }
+}
+
+/// A composite step's `uses:` when it names a remote action other than actions/checkout, which
+/// is the built-in checkout.
+fn nestedRepo(st: action.Step) ?job_mod.Uses {
+    const r = switch (action.parseUses(st.uses orelse return null) orelse return null) {
+        .repo => |r| r,
+        .docker, .local => return null,
+    };
+    const checkout = std.ascii.eqlIgnoreCase(r.owner, "actions") and
+        std.ascii.eqlIgnoreCase(r.name, "checkout") and r.path.len == 0;
+    if (checkout) return null;
+    return .{ .owner = r.owner, .name = r.name, .path = r.path, .ref = r.ref, .inputs = &.{} };
 }
 
 /// GitHub nests composite actions at most this deep (`actions.max_composite_depth`).
@@ -138,7 +175,11 @@ fn judge(
             }
         },
         .composite => |steps| for (steps) |st| {
-            if (st.condition) |c| if (try expr.neverTrue(arena, c)) continue;
+            // As a job's step that never runs: fetched for "Set up job", not judged.
+            if (st.condition) |c| if (try expr.neverTrue(arena, c)) {
+                if (nestedRepo(st)) |nested| try fetchOnly(b, job, nested, depth + 1);
+                continue;
+            };
             const text = st.uses orelse continue;
             const parsed = action.parseUses(text) orelse continue;
             switch (parsed) {
@@ -147,17 +188,8 @@ fn judge(
                     const dir = job_mod.localActionPath(raw) orelse continue;
                     if (try localReason(b, job, dir, depth + 1)) |why| return why;
                 },
-                .repo => |r| {
-                    const checkout = std.ascii.eqlIgnoreCase(r.owner, "actions") and
-                        std.ascii.eqlIgnoreCase(r.name, "checkout") and r.path.len == 0;
-                    if (checkout) continue;
-                    const nested: job_mod.Uses = .{
-                        .owner = r.owner,
-                        .name = r.name,
-                        .path = r.path,
-                        .ref = r.ref,
-                        .inputs = &.{},
-                    };
+                .repo => {
+                    const nested = nestedRepo(st) orelse continue;
                     if (try reasonFor(b, job, nested, depth + 1)) |why| return why;
                 },
             }
@@ -790,6 +822,59 @@ test "uses: actions natively: a Dockerfile action built in layers, an image acti
         if (!std.mem.startsWith(u8, e.name, ".new-")) n += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), n);
+}
+
+test "an action whose step never runs is fetched for Set up job, not judged: the job stays native" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testActions(arena, &tmp);
+    // Its steps would send the job to Dagger if they were judged: an image not in the store.
+    try testRepo(arena, &tmp, "dead", &.{.{
+        "action.yml",
+        \\runs:
+        \\  using: composite
+        \\  steps:
+        \\    - uses: o/inner@v1
+        \\    - uses: docker://zr-test/missing:1
+    }});
+    try testRepo(arena, &tmp, "inner", &.{.{ "action.yml", "runs:\n  using: composite\n  steps:\n    - shell: sh\n      run: echo inner\n" }});
+    // A composite that runs, with a step that never does.
+    try testRepo(arena, &tmp, "live", &.{.{
+        "action.yml",
+        \\runs:
+        \\  using: composite
+        \\  steps:
+        \\    - if: false
+        \\      uses: o/dead@v1
+        \\    - shell: sh
+        \\      run: echo live ran
+    }});
+    var dead = usesStep("dead", "o", "dead", "v1", &.{});
+    dead.condition = "false";
+    const steps = [_]job_mod.Step{ dead, usesStep("live", "o", "live", "v1", &.{}) };
+    var job = testJob(&steps);
+    job.github.server_url = "file:///srv/git";
+    var env: std.process.Environ.Map = .init(arena);
+    var w: std.Io.Writer.Allocating = .init(arena);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+    const res = try dagger.run(arena, std.testing.io, &env, .{
+        .native = cfg,
+        .step_user = .root,
+        .gpa = std.testing.allocator,
+    }, job, &log);
+    const text = w.written();
+    errdefer std.debug.print("{s}\n", .{text});
+    try std.testing.expect(res.succeeded);
+    try std.testing.expectEqual(dagger.Outcome.skipped, res.steps[0].outcome);
+    try std.testing.expectEqual(dagger.Outcome.success, res.steps[1].outcome);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Engine: native") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "This job runs on Dagger") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Dagger session") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Download action repository 'o/dead@v1' (SHA:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "live ran") != null);
 }
 
 test "a job with an action keeps its steps cached: the action's tree is keyed by its commit" {
