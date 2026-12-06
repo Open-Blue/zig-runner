@@ -4247,32 +4247,29 @@ test "GITHUB_PATH: newest directory first, each once, also before a step env or 
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     var custom = testStep("custom");
     custom.env = &.{.{ .name = "PATH", .value = .{ .lit = "/custom" } }};
     var last = testStep("last");
     last.env = &.{.{ .name = "PATH", .value = .{ .lit = "/x" } }};
     const steps = [_]job_mod.Step{ testStep("first"), custom, last };
-    const answers = [_][]const u8{
-        base_answer,
-        try execFc(arena, "C1", "", "", "", "/a\\n/b\\n/a\\n/c\\n"),
-        try execFc(arena, "C2", "", "", "PATH=/env\\n", "/b\\n"),
-        try exec(arena, "C3", 0, ""),
-    };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [4096]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, testJob(&steps), &log);
-    try std.testing.expect(res.succeeded);
-    // GitHub keeps [/b, /a, /c] and prepends it reversed.
-    try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[2], "withEnvVariable(name:\"PATH\",value:\"/c:/a:/b:$PATH\",expand:true)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[2], "PATH=/c:/a:/b:/custom") != null);
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{
+        .{ .fc = &.{.{ "path", "/a\n/b\n/a\n/c\n" }} },
+        .{ .fc = &.{ .{ "env", "PATH=/env\n" }, .{ "path", "/b\n" } } },
+        .{},
+    } };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const faked = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    try std.testing.expect(faked.res.succeeded);
+    // GitHub keeps [/b, /a, /c] and prepends it reversed, before the image's PATH.
+    const s2 = try fakeStep(&fake, 2);
+    try std.testing.expect(std.mem.startsWith(u8, envValue(s2.env, "PATH").?, "/c:/a:/b:/"));
+    try std.testing.expect(std.mem.indexOf(u8, s2.script, "PATH=/c:/a:/b:/custom") != null);
     // /b again moves to the front, here and before the next step's own PATH; a PATH set
-    // through GITHUB_ENV keeps every directory in front of it.
-    try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[3], "withEnvVariable(name:\"PATH\",value:\"/b:/c:/a:/env\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[3], "$PATH") == null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[3], "PATH=/b:/c:/a:/x") != null);
+    // through GITHUB_ENV keeps every directory in front of it, and replaces the image's.
+    const s3 = try fakeStep(&fake, 3);
+    try std.testing.expectEqualStrings("/b:/c:/a:/env", envValue(s3.env, "PATH").?);
+    try std.testing.expect(std.mem.indexOf(u8, s3.script, "PATH=/b:/c:/a:/x") != null);
 }
 
 test "GITHUB_PATH in a container job: the directories, then the container's own PATH, over any PATH" {
@@ -4318,27 +4315,23 @@ test "an output set twice keeps its last value, case-insensitively; GITHUB_OUTPU
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     var first = testStep("x");
     first.context_name = "p";
     var after = testStep("");
     after.action.script.script = .{ .expr = "format('echo v={0} legacy={1} both={2}', " ++
         "steps.p.outputs.v, steps.p.outputs.LEGACY, steps.p.outputs.both)" };
     const steps = [_]job_mod.Step{ first, after };
-    const legacy = "::set-output name=Legacy::old\\n::set-output name=legacy::new\\n" ++
-        "::set-output name=both::from-command\\n";
-    const answers = [_][]const u8{
-        base_answer,
-        try execFc(arena, "C1", legacy, "v=1\\nV=2\\nboth=from-file\\n", "", ""),
-        try exec(arena, "C2", 0, ""),
-    };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [4096]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, testJob(&steps), &log);
-    try std.testing.expect(res.succeeded);
-    try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[2], "echo v=2 legacy=new both=from-file") != null);
+    const legacy = "::set-output name=Legacy::old\n::set-output name=legacy::new\n" ++
+        "::set-output name=both::from-command\n";
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{
+        .{ .out = legacy, .fc = &.{.{ "output", "v=1\nV=2\nboth=from-file\n" }} },
+        .{},
+    } };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const faked = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    try std.testing.expect(faked.res.succeeded);
+    try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 2)).script, "echo v=2 legacy=new both=from-file") != null);
 }
 
 const Recorder = struct {
@@ -4370,35 +4363,30 @@ test "the observer sees each step start and finish, including skipped and failed
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     var s2 = testStep("never");
     s2.condition = "failure()";
     var s3 = testStep("x");
     s3.action = .{ .unsupported = "not supported here" };
     const steps = [_]job_mod.Step{ testStep("ok"), s2, s3, testStep("bad") };
-    const answers = [_][]const u8{ base_answer, try exec(arena, "C1", 0, "a\\n"), try exec(arena, "C2", 1, "b\\n") };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{.{ .out = "a\n" }} };
     var rec: Recorder = .{ .arena = arena };
     var step_ends: std.Io.Writer.Allocating = .init(arena);
-    var buf: [1024]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
     // step 3 is unsupported (fails without running); step 4 is skipped by success() afterwards.
-    _ = try run(arena, std.testing.io, &env, .{
-        .test_session_argv = &.{ "sh", "-c", fake_child },
-        .test_transport = fake.transport(),
+    _ = try runFaked(arena, &tmp, &fake, .{
         .observer = .{ .ptr = &rec, .startedFn = Recorder.started, .finishedFn = Recorder.finished },
         .step_ends = &step_ends,
         .sink_job_id = 55,
-    }, testJob(&steps), &log);
+    }, testJob(&steps));
 
-    // A Dagger step's `step-end:` line has its time and result; the rest is `?`.
+    // Each step's `step-end:` line has its time and result; what it did not measure is `?`, and a
+    // step that never ran measured nothing.
     var lines = std.mem.splitScalar(u8, step_ends.written(), '\n');
     const tail = " cpu_ms=? mem_peak=? io_read=? io_write=? majflt=? minflt=? spawn_ms=? " ++
         "namespaces_ms=? overlay_ms=? binds_ms=? root_ms=? exit_ms=?";
     const first = lines.next().?;
     try std.testing.expect(std.mem.startsWith(u8, first, "step-end: job=55 step=1 name='n' result=success wall_ms="));
-    try std.testing.expect(std.mem.endsWith(u8, first, tail));
     for ([_][]const u8{
         "step-end: job=55 step=2 name='n' result=skipped wall_ms=0.0" ++ tail,
         "step-end: job=55 step=3 name='n' result=failure wall_ms=0.0" ++ tail,
@@ -4501,18 +4489,16 @@ test "steps see the name the runner registered under" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     var st = testStep("");
     st.action.script.script = .{ .expr = "format('echo {0}', runner.name)" };
     const steps = [_]job_mod.Step{st};
-    const answers = [_][]const u8{ base_answer, try exec(arena, "C1", 0, "") };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [2048]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    _ = try run(arena, std.testing.io, &env, .{ .runner_name = "zig-1a2b3c4d", .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, testJob(&steps), &log);
-    try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[0], "withEnvVariable(name:\"RUNNER_NAME\",value:\"zig-1a2b3c4d\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[1], "echo zig-1a2b3c4d") != null);
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{.{}} };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    _ = try runFaked(arena, &tmp, &fake, .{ .runner_name = "zig-1a2b3c4d" }, testJob(&steps));
+    const s1 = try fakeStep(&fake, 1);
+    try std.testing.expectEqualStrings("zig-1a2b3c4d", envValue(s1.env, "RUNNER_NAME").?);
+    try std.testing.expect(std.mem.indexOf(u8, s1.script, "echo zig-1a2b3c4d") != null);
 }
 
 test "the workspace is where GitHub's runner puts it, /__w in a container job" {
@@ -4618,7 +4604,6 @@ test "masks a step sets, and the job's secrets, keep a job output and a step's n
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     // The step's name names a secret; the step masks an OIDC-style token and outputs it (#96).
     var st = testStep("mint");
     st.context_name = "m";
@@ -4630,29 +4615,24 @@ test "masks a step sets, and the job's secrets, keep a job output and a step's n
         .{ .name = "token", .value = .{ .expr = "steps.m.outputs.token" } },
         .{ .name = "fine", .value = .{ .lit = "ok" } },
     };
-    const answers = [_][]const u8{
-        base_answer,
-        "{\"data\":{\"loadContainerFromID\":{\"withExec\":{\"id\":\"C1\",\"exitCode\":0,\"stdout\":\"::add-mask::minted-token-123\\n\",\"stderr\":\"\",\"fc_output\":{\"contents\":\"token=minted-token-123\\n\"}}}}}",
-    };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [4096]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    // As loop.zig sets the job's secrets before its steps run.
-    log.setSecrets(try redact.expand(arena, job.secrets));
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, job, &log);
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{
+        .{ .out = "::add-mask::minted-token-123\n", .fc = &.{.{ "output", "token=minted-token-123\n" }} },
+    } };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const faked = try runFaked(arena, &tmp, &fake, .{}, job);
+    const res = faked.res;
     try std.testing.expect(res.succeeded);
     try std.testing.expectEqualStrings("Deploy with ***", res.steps[0].name);
     try std.testing.expectEqual(@as(usize, 1), res.outputs.len);
     try std.testing.expectEqualStrings("fine", res.outputs[0].name);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "minted-token-123") == null);
+    try std.testing.expect(std.mem.indexOf(u8, faked.text, "minted-token-123") == null);
 }
 
 test "job outputs are evaluated after the steps; one carrying a secret is skipped" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     var st = testStep("echo version=1.2.3 >> $GITHUB_OUTPUT");
     st.context_name = "v";
     const steps = [_]job_mod.Step{st};
@@ -4664,15 +4644,10 @@ test "job outputs are evaluated after the steps; one carrying a secret is skippe
         .{ .name = "combined", .value = .{ .expr = "format('v={0}', steps.v.outputs.version)" } },
         .{ .name = "leak", .value = .{ .lit = "token s3cr3t-value" } },
     };
-    const answers = [_][]const u8{
-        base_answer,
-        "{\"data\":{\"loadContainerFromID\":{\"withExec\":{\"id\":\"C1\",\"exitCode\":0,\"stdout\":\"\",\"stderr\":\"\",\"fc_output\":{\"contents\":\"version=1.2.3\\n\"}}}}}",
-    };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [4096]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, job, &log);
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{.{ .fc = &.{.{ "output", "version=1.2.3\n" }} }} };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const res = (try runFaked(arena, &tmp, &fake, .{}, job)).res;
     try std.testing.expect(res.succeeded);
     try std.testing.expectEqual(@as(usize, 3), res.outputs.len);
     try std.testing.expectEqualStrings("version", res.outputs[0].name);
@@ -4688,7 +4663,6 @@ test "environment.url is evaluated after the steps and reported, unless it carri
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     var st = testStep("echo page=https://pr-7.example.test >> $GITHUB_OUTPUT");
     st.context_name = "deploy";
     const steps = [_]job_mod.Step{st};
@@ -4703,15 +4677,10 @@ test "environment.url is evaluated after the steps and reported, unless it carri
         var job = testJob(&steps);
         job.secrets = &.{"s3cr3t-value"};
         job.environment = .{ .name = "preview", .url = c.url };
-        const answers = [_][]const u8{
-            base_answer,
-            "{\"data\":{\"loadContainerFromID\":{\"withExec\":{\"id\":\"C1\",\"exitCode\":0,\"stdout\":\"\",\"stderr\":\"\",\"fc_output\":{\"contents\":\"page=https://pr-7.example.test\\n\"}}}}}",
-        };
-        var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-        var buf: [4096]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-        const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, job, &log);
+        var fake: FakeExec = .{ .arena = arena, .answers = &.{.{ .fc = &.{.{ "output", "page=https://pr-7.example.test\n" }} }} };
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const res = (try runFaked(arena, &tmp, &fake, .{}, job)).res;
         try std.testing.expectEqual(c.ok, res.succeeded);
         if (c.want) |u| try std.testing.expectEqualStrings(u, res.environment_url.?) else try std.testing.expect(res.environment_url == null);
         try std.testing.expectEqualStrings("Evaluate and set environment url", res.output_lines[0]);
@@ -4800,24 +4769,22 @@ test "workflow commands in a step's output: masks, groups, annotations, debug, s
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     var after = testStep("");
     after.action.script.script = .{ .expr = "format('echo got={0}', steps.cmds.outputs.legacy)" };
     var first = testStep("x");
     first.context_name = "cmds";
     const steps = [_]job_mod.Step{ first, after };
     const out1 =
-        "before s3cr3t-token\\n::add-mask::s3cr3t-token\\nafter s3cr3t-token\\n" ++
-        "::group::Install%25\\ninside\\n::endgroup::\\n" ++
-        "::error file=a.js,line=1::bad%0Asecond line\\n::warning::careful\\n::debug::hidden\\n" ++
-        "::set-output name=legacy::42\\n" ++
-        "::stop-commands::tok\\n::group::not a group\\n::add-mask::not-masked\\n::tok::\\n::notice::back\\n";
-    const answers = [_][]const u8{ base_answer, try exec(arena, "C1", 0, out1), try exec(arena, "C2", 0, "s3cr3t-token in step 2\\n") };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, testJob(&steps), &log);
+        "before s3cr3t-token\n::add-mask::s3cr3t-token\nafter s3cr3t-token\n" ++
+        "::group::Install%25\ninside\n::endgroup::\n" ++
+        "::error file=a.js,line=1::bad%0Asecond line\n::warning::careful\n::debug::hidden\n" ++
+        "::set-output name=legacy::42\n" ++
+        "::stop-commands::tok\n::group::not a group\n::add-mask::not-masked\n::tok::\n::notice::back\n";
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{ .{ .out = out1 }, .{ .out = "s3cr3t-token in step 2\n" } } };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const faked = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    const res = faked.res;
     try std.testing.expect(res.succeeded);
     const want =
         \\[job 0 step 1 stdout] before s3cr3t-token
@@ -4833,7 +4800,7 @@ test "workflow commands in a step's output: masks, groups, annotations, debug, s
         \\[job 0 step 1 stdout] ::tok::
         \\[job 0 step 1 stdout] ##[notice]back
     ;
-    const got = w.buffered();
+    const got = faked.text;
     var it = std.mem.splitScalar(u8, want, '\n');
     var pos: usize = 0;
     while (it.next()) |line| {
@@ -4852,7 +4819,7 @@ test "workflow commands in a step's output: masks, groups, annotations, debug, s
     try std.testing.expect(std.mem.indexOf(u8, got, "##[notice]back") != null);
     // The mask holds for later steps, and set-output reached steps.<id>.outputs.
     try std.testing.expect(std.mem.indexOf(u8, got, "[job 0 step 2 stdout] *** in step 2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[2], "echo got=42") != null);
+    try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 2)).script, "echo got=42") != null);
     // Annotations for completejob: the error points to its file; the others, to their line in the
     // step's log.
     try std.testing.expectEqual(@as(usize, 3), res.annotations.len);
@@ -4877,16 +4844,14 @@ test "stop-commands: a long token is masked, a refused one fails the step and st
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     const steps = [_]job_mod.Step{testStep("x")};
-    const out1 = "::stop-commands::a1b2c3d4e5f6\\n::warning::stopped\\n::a1b2c3d4e5f6::\\n" ++
-        "::stop-commands::pause-logging\\n::add-mask::hidden-after\\nsee hidden-after\\n";
-    const answers = [_][]const u8{ base_answer, try exec(arena, "C1", 0, out1) };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, testJob(&steps), &log);
+    const out1 = "::stop-commands::a1b2c3d4e5f6\n::warning::stopped\n::a1b2c3d4e5f6::\n" ++
+        "::stop-commands::pause-logging\n::add-mask::hidden-after\nsee hidden-after\n";
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{.{ .out = out1 }} };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const faked = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    const res = faked.res;
     const want =
         \\[job 0 step 1 stdout] ::stop-commands::***
         \\[job 0 step 1 stdout] ::warning::stopped
@@ -4894,7 +4859,7 @@ test "stop-commands: a long token is masked, a refused one fails the step and st
         \\[job 0 step 1 stdout] ##[error]You cannot use a endToken that is an empty string, the string 'pause-logging', or another workflow command.
         \\[job 0 step 1 stdout] see ***
     ;
-    const got = w.buffered();
+    const got = faked.text;
     var it = std.mem.splitScalar(u8, want, '\n');
     var pos: usize = 0;
     while (it.next()) |line| {
@@ -4914,34 +4879,32 @@ test "set-env and add-path fail the step, unless ACTIONS_ALLOW_UNSECURE_COMMANDS
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     var after = testStep("");
     after.action.script.script = .{ .expr = "format('echo x={0}', env.X)" };
     after.condition = "always()";
     const steps = [_]job_mod.Step{ testStep("x"), after };
-    const out1 = "::set-env name=X::1\\n::add-path::/opt/x\\n" ++
-        "::set-env name=NODE_OPTIONS::--require=/x.js\\n";
+    const out1 = "::set-env name=X::1\n::add-path::/opt/x\n" ++
+        "::set-env name=NODE_OPTIONS::--require=/x.js\n";
     for ([_]?[]const u8{ null, "false", "True" }) |allow| {
         var job = testJob(&steps);
         if (allow) |v| job.env = &.{.{ .name = "ACTIONS_ALLOW_UNSECURE_COMMANDS", .value = .{ .lit = v } }};
         const allowed = allow != null and std.mem.eql(u8, allow.?, "True");
-        const answers = [_][]const u8{ base_answer, try exec(arena, "C1", 0, out1), try exec(arena, "C2", 0, "") };
-        var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-        var buf: [8192]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-        const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, job, &log);
-        const got = w.buffered();
-        const step2 = fake.seen.items[2];
+        var fake: FakeExec = .{ .arena = arena, .answers = &.{ .{ .out = out1 }, .{} } };
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const faked = try runFaked(arena, &tmp, &fake, .{}, job);
+        const res = faked.res;
+        const got = faked.text;
+        const step2 = try fakeStep(&fake, 2);
         if (allowed) {
             // As GitHub: the variable and the directory reach the next step; NODE_OPTIONS is
             // refused with an error that does not fail the step.
             try std.testing.expect(res.succeeded);
             try std.testing.expectEqual(Outcome.success, res.steps[0].outcome);
-            try std.testing.expect(std.mem.indexOf(u8, step2, "withEnvVariable(name:\"X\",value:\"1\")") != null);
-            try std.testing.expect(std.mem.indexOf(u8, step2, "withEnvVariable(name:\"PATH\",value:\"/opt/x:$PATH\",expand:true)") != null);
-            try std.testing.expect(std.mem.indexOf(u8, step2, "echo x=1") != null);
-            try std.testing.expect(std.mem.indexOf(u8, step2, "NODE_OPTIONS") == null);
+            try std.testing.expectEqualStrings("1", envValue(step2.env, "X").?);
+            try std.testing.expect(std.mem.startsWith(u8, envValue(step2.env, "PATH").?, "/opt/x:/"));
+            try std.testing.expect(std.mem.indexOf(u8, step2.script, "echo x=1") != null);
+            try std.testing.expect(envValue(step2.env, "NODE_OPTIONS") == null);
             try std.testing.expect(std.mem.indexOf(u8, got, "##[error]Can't update NODE_OPTIONS environment variable using ::set-env:: command.") != null);
             try std.testing.expect(std.mem.indexOf(u8, got, "is disabled") == null);
         } else {
@@ -4955,8 +4918,8 @@ test "set-env and add-path fail the step, unless ACTIONS_ALLOW_UNSECURE_COMMANDS
             // No exit code is logged: GitHub logs only the process's own, and it exited 0
             // (#214).
             try std.testing.expect(std.mem.indexOf(u8, got, "Process completed with exit code") == null);
-            try std.testing.expect(std.mem.indexOf(u8, step2, "name:\"X\"") == null);
-            try std.testing.expect(std.mem.indexOf(u8, step2, "/opt/x") == null);
+            try std.testing.expect(envValue(step2.env, "X") == null);
+            try std.testing.expect(std.mem.indexOf(u8, envValue(step2.env, "PATH") orelse "", "/opt/x") == null);
         }
     }
 }
