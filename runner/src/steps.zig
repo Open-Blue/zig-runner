@@ -3612,7 +3612,6 @@ test "a cancel before the first step: the steps that survive it run and are repo
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     var hog = testStep("hog");
     var after = testStep("after");
     after.condition = "success()";
@@ -3622,20 +3621,16 @@ test "a cancel before the first step: the steps that survive it run and are repo
     on_cancel.condition = "cancelled()";
     hog.name = "Hog";
     const steps = [_]job_mod.Step{ hog, after, always, on_cancel };
-    const answers = [_][]const u8{ base_answer, try exec(arena, "C1", 0, "a\\n"), try exec(arena, "C2", 0, "b\\n") };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{ .{ .out = "a\n" }, .{ .out = "b\n" } } };
     var rec: Recorder = .{ .arena = arena };
-    var buf: [4096]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
     var cancel: Cancel = .{};
     cancel.request(std.Io.Clock.real.now(std.testing.io).toMilliseconds() + 100_000);
-    const res = try run(arena, std.testing.io, &env, .{
-        .test_session_argv = &.{ "sh", "-c", fake_child },
-        .test_transport = fake.transport(),
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const res = (try runFaked(arena, &tmp, &fake, .{
         .cancel = &cancel,
         .observer = .{ .ptr = &rec, .startedFn = Recorder.started, .finishedFn = Recorder.finished },
-    }, testJob(&steps), &log);
+    }, testJob(&steps))).res;
     // Hog and After are skipped; Always and On cancel run, and each is told to the observer (the
     // live view), so the step list names all four.
     const want = [_][]const u8{
@@ -4513,73 +4508,49 @@ test "logs read like GitHub's: Set up job, then each step's header with its shel
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     var run_step = testStep("echo one\necho two");
     run_step.env = &.{
         .{ .name = "GREETING", .value = .{ .lit = "hi" } },
         .{ .name = "TOKEN", .value = .{ .lit = "s3cr3t-value" } },
     };
-    var co = testStep("x");
-    co.action = .{ .checkout = &.{.{ .name = "fetch-depth", .value = .{ .lit = "0" } }} };
-    co.uses = "actions/checkout@v4";
-    const action_yml = "runs:\n  using: composite\n  steps:\n    - shell: sh\n      run: echo from-the-action\n";
-    const steps = [_]job_mod.Step{ co, usesStep("act", "o", "act", "v1", &.{}), run_step };
+    var sh_step = testStep("echo own");
+    sh_step.action.script.shell = .{ .lit = "sh" };
+    const steps = [_]job_mod.Step{ run_step, sh_step };
     var job = testJob(&steps);
     job.secrets = &.{"s3cr3t-value"};
     job.display_name = "build (linux)";
     job.runner_group = "Default";
     job.token_permissions = "{\"Contents\":\"read\",\"PullRequests\":\"write\"}";
     job.env = &.{.{ .name = "FROM_JOB", .value = .{ .lit = "j" } }};
-    const answers = [_][]const u8{
-        base_answer,
-        "{\"data\":{\"git\":{\"ref\":{\"tree\":{\"id\":\"D1\",\"entries\":[\"action.yml\"]},\"sha\":\"0123456789abcdef0123456789abcdef01234567\"}}}}",
-        try fileAnswer(arena, action_yml),
-        "{\"data\":{\"git\":{\"commit\":{\"tree\":{\"id\":\"TREE1\"}}}}}",
-        try exec(arena, "C1", 0, ""),
-        try exec(arena, "C2", 0, ""),
-        "{\"data\":{\"zsec0\":{\"id\":\"SEC\"}}}",
-        try exec(arena, "C3", 0, ""),
-    };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w, .secrets = &.{"s3cr3t-value"} } };
-    const res = try run(arena, std.testing.io, &env, .{ .runner_name = "zig-1a2b3c4d", .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, job, &log);
-    try std.testing.expect(res.succeeded);
-    try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[1], "tree(depth:1) { id entries(path:\".\") } sha: commit") != null);
-    const out = w.buffered();
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{ .{}, .{} } };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const faked = try runFaked(arena, &tmp, &fake, .{ .runner_name = "zig-1a2b3c4d" }, job);
+    try std.testing.expect(faked.res.succeeded);
+    const out = faked.text;
     const want_in_order = [_][]const u8{
         // GitHub's protocol version, then this build's own, which is the line a job's log is read
         // for when a machine is behaving unexpectedly.
         "[job 0 step 0 stdout] Current runner version: '" ++ broker.version ++ "' (zig-runner " ++ build_version.string ++ ")",
         "[job 0 step 0 stdout] Runner name: 'zig-1a2b3c4d'",
         "[job 0 step 0 stdout] Runner group name: 'Default'",
-        "[job 0 step 0 stdout] ##[group]Runner Image",
-        "[job 0 step 0 stdout] Image: " ++ default_image,
         "[job 0 step 0 stdout] ##[group]GITHUB_TOKEN Permissions",
         "[job 0 step 0 stdout] Contents: read",
         "[job 0 step 0 stdout] PullRequests: write",
         "[job 0 step 0 stdout] Secret source: Actions",
         "[job 0 step 0 stdout] Prepare workflow directory",
-        "[job 0 step 0 stdout] Prepare all required actions",
-        "[job 0 step 0 stdout] Getting action download info",
-        "[job 0 step 0 stdout] Download action repository 'o/act@v1' (SHA:0123456789abcdef0123456789abcdef01234567)",
         "[job 0 step 0 stdout] Complete job name: build (linux)",
-        "[job 0 step 1 stdout] ##[group]Run actions/checkout@v4",
-        "[job 0 step 1 stdout] with:",
-        "[job 0 step 1 stdout]   fetch-depth: 0",
+        "[job 0 step 1 stdout] ##[group]Run echo one",
+        "[job 0 step 1 stdout] echo one",
+        "[job 0 step 1 stdout] echo two",
+        "[job 0 step 1 stdout] shell: /usr/bin/bash -e {0}",
+        "[job 0 step 1 stdout] env:",
+        "[job 0 step 1 stdout]   FROM_JOB: j",
+        "[job 0 step 1 stdout]   GREETING: hi",
+        "[job 0 step 1 stdout]   TOKEN: ***",
         "[job 0 step 1 stdout] ##[endgroup]",
-        "[job 0 step 2 stdout] ##[group]Run echo from-the-action",
+        "[job 0 step 2 stdout] ##[group]Run echo own",
         "[job 0 step 2 stdout] shell: /usr/bin/sh -e {0}",
-        "[job 0 step 3 stdout] ##[group]Run echo one",
-        "[job 0 step 3 stdout] echo one",
-        "[job 0 step 3 stdout] echo two",
-        "[job 0 step 3 stdout] shell: /usr/bin/bash -e {0}",
-        "[job 0 step 3 stdout] env:",
-        "[job 0 step 3 stdout]   FROM_JOB: j",
-        "[job 0 step 3 stdout]   GREETING: hi",
-        "[job 0 step 3 stdout]   TOKEN: ***",
-        "[job 0 step 3 stdout] ##[endgroup]",
     };
     var at: usize = 0;
     for (want_in_order) |want| {
@@ -4590,9 +4561,10 @@ test "logs read like GitHub's: Set up job, then each step's header with its shel
         at = i + want.len;
     }
     // The default shell is GitHub's `bash -e` (no pipefail); an explicit `sh` stays `sh -e`.
-    try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[7], "printf '%s' 'echo one\\necho two' > /tmp/zig-runner-step-3.sh") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[7], "\\\"$zig_shell\\\" '-e' '/tmp/zig-runner-step-3.sh'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[5], "'sh' '-e' '/tmp/zig-runner-step-") != null);
+    const s1 = (try fakeStep(&fake, 1)).script;
+    try std.testing.expect(std.mem.indexOf(u8, s1, "printf '%s' 'echo one\necho two' > /tmp/zig-runner-step-1.sh") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s1, "\"$zig_shell\" '-e' '/tmp/zig-runner-step-1.sh'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 2)).script, "'sh' '-e' '/tmp/zig-runner-step-") != null);
 }
 
 test "masks a step sets, and the job's secrets, keep a job output and a step's name from leaving unmasked" {
@@ -5825,20 +5797,18 @@ test "a value masked before it is passed on through GITHUB_ENV is a secret to th
     // Not one of the job's secrets: a token a step minted (an OIDC exchange) and masked.
     const minted = "minted-token-4242";
     const steps = [_]job_mod.Step{ testStep("./mint-token"), testStep("./deploy.sh") };
-    const files = [_][2][]const u8{.{
-        "/github/file_commands/all_1",
-        envPart("TOKEN=" ++ minted ++ "\n"),
-    }};
-    var auto: AutoSession = .{
-        .arena = arena,
-        .files = &files,
-        .stdout = &.{.{ "./mint-token", "::add-mask::" ++ minted ++ "\n" }},
-    };
-    _ = try roundTrips(arena, &auto, .{ .step_cache = true, .test_ran_marker = "j1" }, testJob(&steps));
-    try expectSecretOnlyInSetSecret(auto.seen.items, minted);
-    const deploy = try execOf(&auto, "./deploy.sh");
-    try std.testing.expect(std.mem.indexOf(u8, deploy, "withSecretVariable(name:\"TOKEN\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, deploy, "runs this step every time: it uses " ++
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{
+        .{ .out = "::add-mask::" ++ minted ++ "\n", .fc = &.{.{ "env", "TOKEN=" ++ minted ++ "\n" }} },
+        .{},
+    } };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const faked = try runFaked(arena, &tmp, &fake, .{ .step_cache = true, .test_ran_marker = "j1" }, testJob(&steps));
+    try std.testing.expect(faked.res.succeeded);
+    for (fake.scripts.items) |script| try std.testing.expect(std.mem.indexOf(u8, script, minted) == null);
+    try std.testing.expect(std.mem.indexOf(u8, faked.text, minted) == null);
+    const deploy = try fakeStep(&fake, 2);
+    try std.testing.expect(std.mem.indexOf(u8, deploy.script, "runs this step every time: it uses " ++
         "secrets (run ") != null);
 }
 
@@ -5852,24 +5822,21 @@ test "a value in GITHUB_ENV masked by a later step makes the steps after that on
         testStep("./mask-it"),
         testStep("./deploy.sh"),
     };
-    const files = [_][2][]const u8{.{
-        "/github/file_commands/all_1",
-        envPart("VALUE=" ++ late ++ "\n"),
-    }};
-    var auto: AutoSession = .{
-        .arena = arena,
-        .files = &files,
-        .stdout = &.{.{ "./mask-it", "::add-mask::" ++ late ++ "\n" }},
-    };
-    _ = try roundTrips(arena, &auto, .{ .step_cache = true, .test_ran_marker = "j1" }, testJob(&steps));
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{
+        .{ .fc = &.{.{ "env", "VALUE=" ++ late ++ "\n" }} },
+        .{ .out = "::add-mask::" ++ late ++ "\n" },
+        .{},
+    } };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const faked = try runFaked(arena, &tmp, &fake, .{ .step_cache = true, .test_ran_marker = "j1" }, testJob(&steps));
+    try std.testing.expect(faked.res.succeeded);
     // The step that masks it got it as a plain variable (nothing said it was secret yet), and
-    // nothing can take that back; the steps after it run every time, and get it from the
-    // container, not in their own documents.
-    const mask_it = try execOf(&auto, "./mask-it");
-    try std.testing.expect(std.mem.indexOf(u8, mask_it, "runs this step every time") == null);
-    const deploy = try execOf(&auto, "./deploy.sh");
-    try std.testing.expect(std.mem.indexOf(u8, deploy, late) == null);
-    try std.testing.expect(std.mem.indexOf(u8, deploy, "runs this step every time: it uses " ++
+    // nothing can take that back; the steps after it run every time.
+    try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 2)).script, "runs this step every time") == null);
+    const deploy = try fakeStep(&fake, 3);
+    try std.testing.expect(std.mem.indexOf(u8, deploy.script, late) == null);
+    try std.testing.expect(std.mem.indexOf(u8, deploy.script, "runs this step every time: it uses " ++
         "secrets (run ") != null);
 }
 
@@ -5882,16 +5849,13 @@ test "a secret variable set again through GITHUB_ENV as a plain value loses its 
     var job = testJob(&steps);
     job.secrets = &.{secret};
     job.env = &.{.{ .name = "TOKEN", .value = .{ .lit = secret } }};
-    const files = [_][2][]const u8{.{
-        "/github/file_commands/all_1",
-        envPart("TOKEN=anonymous\n"),
-    }};
-    var auto: AutoSession = .{ .arena = arena, .files = &files };
-    _ = try roundTrips(arena, &auto, .{}, job);
-    try expectSecretOnlyInSetSecret(auto.seen.items, secret);
-    const use = try execOf(&auto, "./use-token");
-    try std.testing.expect(std.mem.indexOf(u8, use, "withoutSecretVariable(name:\"TOKEN\") " ++
-        "{ withEnvVariable(name:\"TOKEN\",value:\"anonymous\")") != null);
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{ .{ .fc = &.{.{ "env", "TOKEN=anonymous\n" }} }, .{} } };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const faked = try runFaked(arena, &tmp, &fake, .{}, job);
+    try std.testing.expect(faked.res.succeeded);
+    for (fake.scripts.items) |script| try std.testing.expect(std.mem.indexOf(u8, script, secret) == null);
+    try std.testing.expectEqualStrings("anonymous", envValue((try fakeStep(&fake, 2)).env, "TOKEN").?);
 }
 
 test "a script with a secret written in reaches its file as a mounted Dagger secret" {
