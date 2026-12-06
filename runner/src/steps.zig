@@ -23,40 +23,40 @@ const config = @import("config.zig");
 const zig_release = @import("zig_release.zig");
 const engine = @import("engine.zig");
 const Query = @import("dagger/query.zig").Query;
-const basePlan = @import("dagger/set_up.zig").basePlan;
-const baseContainerId = @import("dagger/set_up.zig").baseContainerId;
-const Base = @import("dagger/set_up.zig").Base;
+const basePlan = @import("steps/set_up.zig").basePlan;
+const baseContainerId = @import("steps/set_up.zig").baseContainerId;
+const Base = @import("steps/set_up.zig").Base;
 pub const Backend = @import("native/Backend.zig");
 const docker_action = @import("native/docker_action.zig");
-const execFor = @import("dagger/set_up.zig").execFor;
-const setUpJob = @import("dagger/set_up.zig").setUpJob;
-const package_cache_dirs = @import("dagger/set_up.zig").package_cache_dirs;
-const warmBase = @import("dagger/set_up.zig").warm;
-const Warmed = @import("dagger/set_up.zig").Warmed;
-const JobLog = @import("dagger/JobLog.zig");
-const StepMeter = @import("dagger/step_end.zig").Meter;
-const readLogs = @import("dagger/JobLog.zig").readLogs;
-const SpanDemux = @import("dagger/JobLog.zig").SpanDemux;
-const awaitLiveOrReplay = @import("dagger/JobLog.zig").awaitLiveOrReplay;
-const reused_note = @import("dagger/JobLog.zig").reused_note;
-const native_reused_note = @import("dagger/JobLog.zig").native_reused_note;
-const noteReusedSteps = @import("dagger/JobLog.zig").noteReusedSteps;
-const Evaluator = @import("dagger/Evaluator.zig");
-const StepCtx = @import("dagger/Evaluator.zig").StepCtx;
-const checkout = @import("dagger/checkout.zig");
-const shellLine = @import("dagger/scripts.zig").shellLine;
-const FakeSession = @import("dagger/testing.zig").FakeSession;
-const fake_child = @import("dagger/testing.zig").fake_child;
-const base_answer = @import("dagger/testing.zig").base_answer;
-const exec = @import("dagger/testing.zig").exec;
-const execFc = @import("dagger/testing.zig").execFc;
-const testStep = @import("dagger/testing.zig").testStep;
-const testJob = @import("dagger/testing.zig").testJob;
-const fileAnswer = @import("dagger/testing.zig").fileAnswer;
-const treeAnswer = @import("dagger/testing.zig").treeAnswer;
-const usesStep = @import("dagger/testing.zig").usesStep;
-const braceBalanced = @import("dagger/testing.zig").braceBalanced;
-const expectSecretOnlyInSetSecret = @import("dagger/testing.zig").expectSecretOnlyInSetSecret;
+const execFor = @import("steps/set_up.zig").execFor;
+const setUpJob = @import("steps/set_up.zig").setUpJob;
+const package_cache_dirs = @import("steps/set_up.zig").package_cache_dirs;
+const warmBase = @import("steps/set_up.zig").warm;
+const Warmed = @import("steps/set_up.zig").Warmed;
+const JobLog = @import("steps/JobLog.zig");
+const StepMeter = @import("steps/step_end.zig").Meter;
+const readLogs = @import("steps/JobLog.zig").readLogs;
+const SpanDemux = @import("steps/JobLog.zig").SpanDemux;
+const awaitLiveOrReplay = @import("steps/JobLog.zig").awaitLiveOrReplay;
+const reused_note = @import("steps/JobLog.zig").reused_note;
+const native_reused_note = @import("steps/JobLog.zig").native_reused_note;
+const noteReusedSteps = @import("steps/JobLog.zig").noteReusedSteps;
+const Evaluator = @import("steps/Evaluator.zig");
+const StepCtx = @import("steps/Evaluator.zig").StepCtx;
+const checkout = @import("steps/checkout.zig");
+const shellLine = @import("steps/scripts.zig").shellLine;
+const FakeSession = @import("steps/testing.zig").FakeSession;
+const fake_child = @import("steps/testing.zig").fake_child;
+const base_answer = @import("steps/testing.zig").base_answer;
+const exec = @import("steps/testing.zig").exec;
+const execFc = @import("steps/testing.zig").execFc;
+const testStep = @import("steps/testing.zig").testStep;
+const testJob = @import("steps/testing.zig").testJob;
+const fileAnswer = @import("steps/testing.zig").fileAnswer;
+const treeAnswer = @import("steps/testing.zig").treeAnswer;
+const usesStep = @import("steps/testing.zig").usesStep;
+const braceBalanced = @import("steps/testing.zig").braceBalanced;
+const expectSecretOnlyInSetSecret = @import("steps/testing.zig").expectSecretOnlyInSetSecret;
 
 const admission = @import("admission.zig");
 
@@ -698,7 +698,7 @@ pub const Observer = struct {
 /// step.
 pub const Options = struct {
     observer: ?Observer = null,
-    /// Where each step's `step-end:` line is written as the step ends (`dagger/step_end.zig`); the
+    /// Where each step's `step-end:` line is written as the step ends (`steps/step_end.zig`); the
     /// caller logs them. Null: none.
     step_ends: ?*std.Io.Writer.Allocating = null,
     /// The `dagger` command. In the tests, one that is never there: a job they did not mean for
@@ -712,7 +712,7 @@ pub const Options = struct {
     /// Pull the pre-provisioned default image where this build pins one, instead of provisioning
     /// (`RUNNER_PROVISIONED_IMAGE`); `provisioned_pins` is what it pins (tests give their own).
     provisioned_image: bool = true,
-    provisioned_pins: @import("dagger/provisioned.zig").Pins = @import("dagger/provisioned.zig").pinned,
+    provisioned_pins: @import("steps/provisioned.zig").Pins = @import("steps/provisioned.zig").pinned,
     /// How long the job has been paused by its priority: its steps' deadlines move by it
     /// (`Watch.paused`) and "Complete job" says it. `runNative` gives the job's gate's; tests give
     /// their own.
@@ -796,7 +796,7 @@ pub const Options = struct {
     test_session_argv: ?[]const []const u8 = null,
     test_transport: ?Transport = null,
     /// Tests: the first wait before a remote action's fetch is tried again (`fetch_retry.zig`).
-    test_fetch_backoff_ms: i64 = @import("dagger/fetch_retry.zig").default_base_ms,
+    test_fetch_backoff_ms: i64 = @import("steps/fetch_retry.zig").default_base_ms,
     /// Tests: this job's `ran_env` value instead of a random one.
     test_ran_marker: ?[]const u8 = null,
     /// Tests: what a minute of `timeout-minutes` is, in ms.
@@ -2339,7 +2339,7 @@ fn runStepsPaused(
     transport: Transport,
     native: ?*Backend,
 ) !Result {
-    // Each step's `step-end:` line (`dagger/step_end.zig`), made as the step finishes.
+    // Each step's `step-end:` line (`steps/step_end.zig`), made as the step finishes.
     var opts = opts_in;
     var meter: StepMeter = undefined;
     if (opts_in.step_ends) |out| {
@@ -2611,7 +2611,7 @@ pub const Mount = union(enum) {
     new_file: struct { path: []const u8, contents: []const u8, permissions: u32 },
 };
 
-pub const Exec = @import("dagger/Exec.zig");
+pub const Exec = @import("steps/Exec.zig");
 
 /// Where a job's event payload is written.
 pub const event_dir = "/github/workflow";

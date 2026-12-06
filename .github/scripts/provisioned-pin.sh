@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The pre-provisioned default images (runner/src/dagger/provisioned.zig) and their pin
-# (runner/src/dagger/provisioned_pin.zig): the one place that reads and writes both.
+# The pre-provisioned default images (runner/src/steps/provisioned.zig) and their pin
+# (runner/src/steps/provisioned_pin.zig): the one place that reads and writes both.
 #
 #   provisioned-pin.sh check         what CI's "Workflows" job runs: the pin, if there is one, names an
 #                                    index on ghcr.io that covers linux/amd64 and linux/arm64, whose
@@ -19,7 +19,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-pin_file=runner/src/dagger/provisioned_pin.zig
+pin_file=runner/src/steps/provisioned_pin.zig
 registry=https://ghcr.io/v2/open-blue/zig-runner-base
 label=dev.zig-runner.provision-fingerprint
 accept='application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'

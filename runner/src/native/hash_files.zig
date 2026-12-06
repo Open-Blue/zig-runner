@@ -27,7 +27,7 @@
 //! cancel ends a read of a file that takes hours.
 //!
 //! The runner reads as itself, but a file is hashed only if the step's user could read it, as
-//! Dagger's did (`dagger/hash_files.zig`). The two halves of that call ran as different users, and
+//! Dagger's did (`steps/hash_files.zig`). The two halves of that call ran as different users, and
 //! this keeps them apart. The search was the engine's own (`exists` and `entries` on `rootfs`), so
 //! it sees what the step's user could not, here as there; what it finds may name such a file, and
 //! a name was all Dagger's search gave too. The read was `sha256sum` as the step's user, and
@@ -45,7 +45,7 @@ const glob = @import("../glob.zig");
 const sandbox = @import("sandbox.zig");
 const images = @import("images.zig");
 const Store = @import("Store.zig");
-const dagger = @import("../dagger.zig");
+const job_steps = @import("../steps.zig");
 
 const Allocator = std.mem.Allocator;
 const Sha256 = @import("../sha256.zig").Sha256;
@@ -215,7 +215,7 @@ pub const Limits = struct {
     /// The job's cancel. A call it interrupts stops at once; one that began after it (an
     /// `if: always()` step, the job's outputs) runs on, as GitHub's does in the grace period, until
     /// its `hard_deadline_ms`. Waiting for a turn is interrupted the same way.
-    cancel: ?*const dagger.Cancel = null,
+    cancel: ?*const job_steps.Cancel = null,
     /// Tests: the awake clock the call and its wait for the turn read, one a test moves by hand.
     clock: ?*const TestClock = null,
 };
@@ -275,7 +275,7 @@ const Counted = struct {
     budget: *Budget,
     limit: usize,
     allowance: usize,
-    cancel: ?*const dagger.Cancel,
+    cancel: ?*const job_steps.Cancel,
     cancelled_before: bool,
     wait_limit_ms: u64,
     clock: ?*const TestClock = null,
@@ -1590,9 +1590,9 @@ test "native hashFiles: the job's cancel ends a call in the middle of a file" {
     const big = try f.tmp.dir.createFile(std.testing.io, "l0/ws/big", .{});
     defer big.close(std.testing.io);
     big.setLength(std.testing.io, 16 << 30) catch return error.SkipZigTest;
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     const Canceller = struct {
-        fn run(c: *dagger.Cancel, io: std.Io) void {
+        fn run(c: *job_steps.Cancel, io: std.Io) void {
             io.sleep(.fromMilliseconds(300), .awake) catch return;
             c.request(std.Io.Clock.real.now(io).toMilliseconds() + 60_000);
         }
@@ -1660,7 +1660,7 @@ test "native hashFiles: a call that began after the job's cancel runs through th
     var f = try Fixture.init(a.allocator());
     defer f.cleanup();
     try deepDir(&f, 3, 1500);
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     const now = std.Io.Clock.real.now(std.testing.io).toMilliseconds();
     cancel.request(now + 60_000);
     const stack = try f.stackOf(&.{"l0"}, .{ .cancel = &cancel });
@@ -1924,7 +1924,7 @@ test "native hashFiles: a call waiting for the turn is ended by the job's cancel
     var budget: Budget = .{};
     const held = budget.ticket();
     // By the cancel.
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     var r: Runner = .{ .fx = &f, .stack = try f.stackOf(&.{"l0"}, .{ .allowance = 64 << 10, .budget = &budget, .cancel = &cancel }), .args = &.{"**"} };
     const thread = try std.Thread.spawn(.{}, Runner.run, .{&r});
     sleepMs(200);
