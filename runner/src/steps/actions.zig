@@ -684,7 +684,7 @@ pub fn runPre(x: *Exec, num: u32, step: job_mod.Step) !void {
     };
     var plain: std.ArrayList(job_mod.EnvVar) = .empty;
     var secret: std.ArrayList(SecretRef) = .empty;
-    x.splitStepEnv(step_env, &plain, &secret) catch return error.RunnerFailed;
+    try x.splitStepEnv(step_env, &plain, &secret);
     // A step of its own, "Pre Run x@v1", logged under the next log step.
     const ls = x.next_log_step;
     x.next_log_step += 1;
@@ -743,7 +743,7 @@ fn runCompositePre(x: *Exec, num: u32, step: job_mod.Step, u: job_mod.Uses, act:
     };
     var plain: std.ArrayList(job_mod.EnvVar) = .empty;
     var secret: std.ArrayList(SecretRef) = .empty;
-    x.splitStepEnv(step_env, &plain, &secret) catch return error.RunnerFailed;
+    try x.splitStepEnv(step_env, &plain, &secret);
     // A step of its own, "Pre <step>", logged under the next log step.
     const ls = x.next_log_step;
     x.next_log_step += 1;
@@ -950,8 +950,6 @@ fn runNestedPres(
 /// Runs the registered `post` scripts, last first, each when its `post-if` (default `always()`)
 /// holds. A failing one fails the job; the steps' own results stay as they were.
 pub fn runPosts(x: *Exec) !void {
-    // Only posts follow a post, and they always run: keying them on its output gains nothing.
-    x.output_keys = null;
     var i = x.posts.items.len;
     while (i > 0) {
         i -= 1;

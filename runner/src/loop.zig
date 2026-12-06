@@ -59,8 +59,6 @@ pub const Runner = struct {
     name: []const u8,
     /// Where run state is written (SPEC §5.2); null when the runner has no database.
     store: ?*db.Store = null,
-    /// Shared by the pool: repositories whose output-key work ran over the limit.
-    slow_outputs: ?*SlowOutputs = null,
     /// Where `serve` keeps the previous cycle's ending, running in the background (`endCycle`);
     /// null ends a cycle in place, as tests and one-off commands do.
     ending: ?*?std.Io.Future(void) = null,
@@ -73,38 +71,6 @@ pub const Runner = struct {
     /// Where each job's log is spooled (`SpoolDir`), shared by the pool; null keeps job logs in
     /// memory, as tests and an empty `Config.log_spool_dir` do.
     spool_dir: ?*const SpoolDir = null,
-};
-
-/// Output keys cost two walks of the job's filesystem whatever the step changed, so they are cheap
-/// on a small checkout and not on a large one (25 s against 1 s, STUDY.md §3.6). When a job spends
-/// more than `Config.output_keys_max_ms` on them, this remembers the repository and later jobs skip
-/// them, until the runner restarts. Shared by every runner in the pool.
-pub const SlowOutputs = struct {
-    mu: std.Io.Mutex = .init,
-    io: std.Io,
-    gpa: Allocator,
-    /// Repository to the milliseconds that put it here.
-    repos: std.StringHashMapUnmanaged(i64) = .empty,
-
-    /// The milliseconds a job spent, when this repository is already known to be slow.
-    pub fn spent(so: *SlowOutputs, repo: []const u8) ?i64 {
-        so.mu.lockUncancelable(so.io);
-        defer so.mu.unlock(so.io);
-        return so.repos.get(repo);
-    }
-
-    /// Remembers a repository whose job went over. True the first time, so the caller logs it once.
-    pub fn record(so: *SlowOutputs, repo: []const u8, ms: i64) bool {
-        so.mu.lockUncancelable(so.io);
-        defer so.mu.unlock(so.io);
-        if (so.repos.contains(repo)) return false;
-        const key = so.gpa.dupe(u8, repo) catch return false;
-        so.repos.put(so.gpa, key, ms) catch {
-            so.gpa.free(key);
-            return false;
-        };
-        return true;
-    }
 };
 
 /// Poll responses are 202 when idle. A fresh token is minted before the old one can expire.
@@ -156,9 +122,6 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
     };
     defer if (spool_dir) |sd| sd.close(c.io);
     const slots = try c.arena.alloc(Slot, n);
-    // One per process, so what one runner learns about a repository the others use too.
-    const slow = try c.arena.create(SlowOutputs);
-    slow.* = .{ .io = c.io, .gpa = c.gpa };
     // One per process too, so each runner counts the others' jobs before it takes one.
     const memory: ?*admission.Admission = if (c.cfg.admission) m: {
         const m = try c.arena.create(admission.Admission);
@@ -241,7 +204,6 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
     var group: std.Io.Group = .init;
     for (slots, 0..) |*s, i| {
         s.* = .{ .c = c, .index = i, .serving = serving };
-        s.c.slow_outputs = slow;
         if (spool_dir) |*sd| s.c.spool_dir = sd;
         if (memory) |m| {
             s.gate = .{ .pool = m, .slot = i };
@@ -1693,23 +1655,6 @@ test "a stop signal ends a long poll in flight on the library, promptly, and the
     stop_signals.store(0, .release);
     const echo = try broker.request(c.arena, io, .GET, server.url(&url_buf, "127.0.0.1", "/echo"), null, .{ .token = "t", .deadline = .fromSeconds(5), .resend = .never });
     try std.testing.expectEqual(std.http.Status.ok, echo.status);
-}
-
-test "a repository whose output keys run over the limit is remembered once" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    var so: SlowOutputs = .{ .io = std.testing.io, .gpa = std.testing.allocator };
-    defer {
-        var it = so.repos.keyIterator();
-        while (it.next()) |k| std.testing.allocator.free(k.*);
-        so.repos.deinit(std.testing.allocator);
-    }
-    try std.testing.expect(so.spent("o/r") == null);
-    try std.testing.expect(so.record("o/r", 25_600)); // the first job over the limit says so
-    try std.testing.expect(!so.record("o/r", 30_000)); // later ones stay quiet
-    try std.testing.expectEqual(@as(?i64, 25_600), so.spent("o/r"));
-    // Another repository is unaffected: the cost follows the checkout's size, not the runner's.
-    try std.testing.expect(so.spent("o/small") == null);
 }
 
 test "the pool logs what it trusts once at startup, and warns when prod trusts every ref" {

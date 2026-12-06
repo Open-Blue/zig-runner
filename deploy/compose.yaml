@@ -20,6 +20,10 @@ services:
     image: ${ZIG_RUNNER_IMAGE:-ghcr.io/open-blue/zig-runner:latest@sha256:de4ff449caab91e53390289268062b522759656b42e7c18aa8a074a8723623d2}
     env_file: runner.env
     environment:
+      # Native is the only backend from this release; these two make an older image run natively
+      # too, and the runner still accepts them.
+      RUNNER_BACKEND: native
+      RUNNER_ENGINE: none
       # The container's own cgroup is its root: the runner makes the jobs' leaves under it.
       RUNNER_NATIVE_CGROUP: self
       RUNNER_NATIVE_STORE: /var/lib/zig-runner/native

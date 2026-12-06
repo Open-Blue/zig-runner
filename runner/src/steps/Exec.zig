@@ -106,21 +106,6 @@ tool_cache: ?[]const u8 = null,
 tool_trees: ?[]const u8 = null,
 /// See `Options.enforce_volatile`.
 enforce_volatile: bool,
-/// With `Options.output_keys`: the key of the cache volume that stores steps' changes by digest
-/// (scoped like the package caches), and the volume once created.
-output_keys: ?[]const u8,
-outputs_volume: ?[]const u8 = null,
-/// See `Options.output_keys_days`.
-outputs_days: u32,
-/// Always-run steps whose output keyed the next steps, and those that fell back to their own
-/// container (see `Result.output_keys`); why the last one fell back, and the reason, if any,
-/// given during the current attempt.
-outputs_applied: u32 = 0,
-outputs_fell_back: u32 = 0,
-outputs_last_reason: []const u8 = "",
-outputs_reason: ?[]const u8 = null,
-/// Milliseconds spent on output keys in this job (diff, digest, store, copy).
-outputs_ms: i64 = 0,
 /// The event payload is in ZIG_RUNNER_EVENT; each step writes it to GITHUB_EVENT_PATH.
 event_from_env: bool,
 /// Workflow-, job- or `container:`-level env carries a secret, so every step uses secrets.
@@ -594,7 +579,6 @@ pub fn loadPendingMatchers(x: *Exec, num: u32) void {
     }
 }
 
-// output_keys.zig
 /// Several execs can log as one step (a composite action's steps, a JavaScript action's pre,
 /// main and post): after the first, count each one's live lines afresh, so a cached one is
 /// replayed, and forget the lines replayed for the one before, so a line of this exec's that
@@ -671,8 +655,7 @@ pub const ActionOut = struct {
     outputs: []const job_mod.EnvVar = &.{},
 };
 
-/// `splitEnv` of a step's `env:` with this Exec's job and secret counter; the message
-/// in `x.err_msg`. The defaults GitHub sets again over the env context are left out of what the
+/// `splitEnv` of a step's `env:` with this Exec's job and secret counter. The defaults GitHub sets again over the env context are left out of what the
 /// step's process gets (`Evaluator.withoutReapplied`): `env: {GITHUB_SHA: x}` leaves the commit in
 /// `$GITHUB_SHA`, as every handler of GitHub's runner applies them after the step's env
 /// (ScriptHandler.cs, NodeScriptActionHandler.cs, ContainerActionHandler.cs). The env context
@@ -752,7 +735,6 @@ pub const jsEnv = @import("js.zig").jsEnv;
 pub const appendJsRuntimeMounts = @import("js.zig").appendJsRuntimeMounts;
 pub const nodeFallback = @import("js.zig").nodeFallback;
 
-// hash_files.zig
 /// `hashFiles(patterns)`, as GitHub computes it (`expr.HashFiles`): the job's files are in its
 /// layers (`native/hash_files.zig`).
 pub fn hashFiles(ptr: *anyopaque, arena: Allocator, args: []const []const u8) Allocator.Error!expr.HashFiles.Result {

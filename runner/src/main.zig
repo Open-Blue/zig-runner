@@ -112,7 +112,6 @@ comptime {
     _ = @import("job.zig");
     _ = @import("trust.zig");
     _ = @import("steps.zig");
-    _ = @import("steps/output_keys.zig");
     _ = @import("loop.zig");
     _ = @import("loop/job.zig");
     _ = @import("loop/exchange.zig");
@@ -841,9 +840,7 @@ fn execJobFile(
         .step_cache = cfg.step_cache,
         .step_user = cfg.step_user,
         .provisioned_image = cfg.provisioned_image,
-        .output_keys = cfg.output_keys,
         .enforce_volatile = cfg.enforce_volatile,
-        .output_keys_days = cfg.output_keys_days,
         .sink_job_id = job.check_run_id,
         // A saved job is held to the same rule as one from GitHub: native steps only where the
         // runner's trusted refs vouch for it.

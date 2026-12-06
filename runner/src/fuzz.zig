@@ -3,10 +3,10 @@
 //! patterns, an image's layers (tar, PAX, paths), references, registry challenges and
 //! manifests, minisign signatures and zstd streams (the runner's decoder, held to std's), Dockerfiles
 //! (the native builder's parser and planner, and the pattern matcher of its COPY); and
-//! property tests of the text paths that guard secrets and a job's environment: masking (secret masking), file commands and their heredocs (file
-//! commands), the broker's and run service's messages (job messages) and HTTP/2's framing
-//! (HTTP2 frames). A crash in any of them takes the whole runner down, every job on it included,
-//! so each test holds the parser to returning, with an answer or an error, whatever the input,
+//! property tests of the text paths that guard secrets and a job's environment: masking (secret
+//! masking), file commands and their heredocs (file commands), the broker's and run service's
+//! messages (job messages). A crash in any of them takes the whole runner down, every job on it
+//! included, so each test holds the parser to returning, with an answer or an error, whatever the input,
 //! plus what must hold of the answer; the property tests also hold the answer to what GitHub's
 //! runner gives for the same input, where its code says.
 //!

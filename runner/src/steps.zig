@@ -282,15 +282,6 @@ pub const Result = struct {
     /// (`Teardown.run`) once it has reported the result, on every path out, and then has the
     /// phases. Null when the job is torn down.
     teardown: ?*Teardown = null,
-    /// With output keys: how many always-run steps keyed the steps after them on their output, how
-    /// many fell back, and why the last one did. For the runner's own log, so an operator sees how
-    /// often they apply without turning on step debug.
-    output_keys: struct {
-        applied: u32 = 0,
-        fell_back: u32 = 0,
-        last_reason: []const u8 = "",
-        ms: i64 = 0,
-    } = .{},
     /// "Set up job" failed (an action could not be resolved), so no step ran.
     set_up_failed: bool = false,
 };
@@ -691,12 +682,6 @@ pub const Options = struct {
     step_cache: bool = false,
     /// Who steps run as in the default image (provisioned; see `runner_user`).
     step_user: config.StepUser = .root,
-    /// Experimental, with `step_cache`: a step that always runs (it uses secrets) no longer makes
-    /// every later step run too. What it changed is stored by content digest in a cache volume (see
-    /// `Exec.outputKeyed`), and the next step starts from the container before it plus a copy of
-    /// that content, so its key depends on what the step produced, not on the step having run. The
-    /// runner turns this on with `RUNNER_OUTPUT_KEYS`.
-    output_keys: bool = false,
     /// `Config.uv_env_in_cache`: uv's project environment goes inside its cache volume, in jobs
     /// whose steps are not cached (see `uvEnvFor`).
     uv_env_in_cache: bool = true,
@@ -714,9 +699,6 @@ pub const Options = struct {
     zig_seeds_unverified: []const []const u8 = &.{},
     /// `Config.zig_seed_registry`: told the Zig versions a `repo` job's tool cache holds.
     zig_seed_registry: ?*zig_release.Registry = null,
-    /// Stored outputs not produced again for this many days are removed
-    /// (`RUNNER_OUTPUT_KEYS_DAYS`).
-    output_keys_days: u32 = 7,
     /// Set by the runner when GitHub cancels the job.
     cancel: ?*Cancel = null,
     /// The native backend's settings (`Backend.configFor`). Null: the job fails before any step.
@@ -883,7 +865,7 @@ fn failNotNative(
 
 /// The job on the native backend (`native/Backend.zig`). The step cache is the native layer
 /// store's (`native/Store.zig`). What the native backend has no counterpart for yet is off for the
-/// job: output keys, and the tool cache's checked trees (a replayed step that points into the tool
+/// job: the tool cache's checked trees (a replayed step that points into the tool
 /// cache's volume runs again, `Exec.tool_cache`). They are caches, so a job's results do not
 /// depend on them. The cache volumes, Zig's local cache and seeds are the backend's own
 /// (`native/volumes.zig`): off here for the shared code, and handed to the backend as they were.
@@ -896,7 +878,6 @@ fn runNative(
     log: *sink.LogSink,
 ) !Result {
     var opts = opts_in;
-    opts.output_keys = false;
     opts.package_caches = false;
     opts.zig_local_cache = false;
     opts.cargo_target_cache = false;
@@ -913,7 +894,6 @@ fn runNative(
     // What failed and on which path, as "Set up job" says it (`Backend.initWhy`).
     var why: []const u8 = "";
     const made = Backend.initWhy(arena, io, opts.gpa, cfg, &why) catch |e| {
-        if (e == error.OutOfMemory or e == error.Canceled) return e;
         const what = if (why.len > 0) why else @errorName(e);
         // Its store, cgroup, slot, resolver or network could not be made, or the job would have
         // no limits (P4, P5's `job_limits`, #367; `Backend.jobCgroup` says why).
@@ -1340,13 +1320,7 @@ fn runStep(
     // Env that carries a secret goes in as a secret variable, the rest in the script.
     var plain: std.ArrayList(job_mod.EnvVar) = .empty;
     var secret: std.ArrayList(SecretRef) = .empty;
-    x.splitStepEnv(step_env, &plain, &secret) catch {
-        const msg = try std.fmt.allocPrint(arena, "The runner could not hold a secret for this step: {s}", .{
-            x.err_msg,
-        });
-        try failStep(ev, x.sh, x.observer, step, res, num, msg, coe);
-        return null;
-    };
+    try x.splitStepEnv(step_env, &plain, &secret);
 
     const how: StepRun = .{
         .coe = coe,
@@ -1691,7 +1665,6 @@ fn runStepsPaused(
             if (e == error.NotNative) return e;
             // Before any step: the image's pull, its provisioning or the base failed.
             if (e == error.BaseContainerFailed) return fail(sh, results, err_msg);
-            if (e == error.OutOfMemory or e == error.Canceled) return e;
             return fail(sh, results, try std.fmt.allocPrint(arena, "the native set-up failed " ++
                 "({s})", .{@errorName(e)}));
         };
@@ -1796,12 +1769,6 @@ fn finishJob(x: *Exec, opts: Options, results: []StepResult) !Result {
         result.succeeded = false;
     }
     result.extra = x.extra.items;
-    result.output_keys = .{
-        .applied = x.outputs_applied,
-        .fell_back = x.outputs_fell_back,
-        .last_reason = x.outputs_last_reason,
-        .ms = x.outputs_ms,
-    };
     result.next_log_step = x.next_log_step;
     result.summaries = x.summaries;
     try jobOutputs(arena, x.ev, x.sh, job.*, &result);

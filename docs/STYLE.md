@@ -41,7 +41,7 @@ What a unit does should be visible where it is read. Following one step, one job
 must not mean opening many files.
 
 - Prefer fewer, deeper files over many shallow ones. A file boundary has to hide something (Docker,
-  JavaScript runtimes, output keys, service containers) and be crossed rarely. Code that calls
+  JavaScript runtimes, the layer store, service containers) and be crossed rarely. Code that calls
   itself across a boundary in both directions belongs in one file (actions and composite steps).
 - Tests sit at the bottom of the file whose behaviour they test, including the ones that run a whole
   job through `steps.run`. Shared fakes go in `testing.zig` next to the code that uses them.

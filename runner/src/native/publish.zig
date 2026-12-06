@@ -155,8 +155,7 @@ pub fn plan(
         }
         if (p.host != 0 and std.mem.indexOfScalar(u16, operator.reserved, p.host) != null) {
             why.* = try std.fmt.allocPrint(arena, "the job container's port {f} publishes host " ++
-                "port {d}, which is one of the runner's own endpoints (its database, the engine " ++
-                "or Docker)", .{ Shown{ .p = p, .address = address }, p.host });
+                "port {d}, which is one of the runner's own endpoints (its database or Docker)", .{ Shown{ .p = p, .address = address }, p.host });
             return error.Refused;
         }
         if (p.host != 0 and !operator.range.has(p.host)) {
