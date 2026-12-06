@@ -4,7 +4,6 @@
 
 const std = @import("std");
 const job_mod = @import("../job.zig");
-const sink = @import("../sink.zig");
 const expr = @import("../expr.zig");
 const action = @import("../action.zig");
 const config = @import("../config.zig");
@@ -12,7 +11,6 @@ const Query = @import("../dagger/query.zig").Query;
 const Exec = @import("Exec.zig");
 const Mount = @import("../steps.zig").Mount;
 const SecretRef = @import("../steps.zig").SecretRef;
-const run = @import("../steps.zig").run;
 const gql = @import("../steps.zig").gql;
 const idOf = @import("../steps.zig").idOf;
 const shellQuote = @import("../steps.zig").shellQuote;
@@ -24,20 +22,13 @@ const ActionOut = @import("Exec.zig").ActionOut;
 const Loaded = @import("Exec.zig").Loaded;
 const Phase = @import("Exec.zig").Phase;
 const ContainerEnv = @import("docker.zig").ContainerEnv;
-const FakeSession = @import("testing.zig").FakeSession;
 const FakeExec = @import("testing.zig").FakeExec;
 const runFaked = @import("testing.zig").runFaked;
 const fakeStep = @import("testing.zig").fakeStep;
 const envValue = @import("testing.zig").envValue;
-const fake_child = @import("testing.zig").fake_child;
-const base_answer = @import("testing.zig").base_answer;
-const exec = @import("testing.zig").exec;
 const testStep = @import("testing.zig").testStep;
 const testJob = @import("testing.zig").testJob;
-const treeAnswer = @import("testing.zig").treeAnswer;
-const fileAnswer = @import("testing.zig").fileAnswer;
 const usesStep = @import("testing.zig").usesStep;
-const braceBalanced = @import("testing.zig").braceBalanced;
 
 const Allocator = std.mem.Allocator;
 const Backend = @import("../native/Backend.zig");
