@@ -1125,7 +1125,6 @@ const Batch = struct {
         b.cmp(.eq, &.{proto});
     }
 
-    /// `ip saddr <subnet>`: the source address loaded, masked, compared.
     /// `ip daddr <p>`: the destination address loaded, masked to the prefix, compared. A /0 is
     /// every address, and matches with no expression.
     fn destIn(b: *Batch, p: net.Prefix) void {
@@ -1137,6 +1136,7 @@ const Batch = struct {
         b.cmp(.eq, &p.base);
     }
 
+    /// `ip saddr <subnet>`: the source address loaded, masked, compared.
     fn sourceIn(b: *Batch, subnet: net.Subnet) void {
         b.expr("payload");
         const d = b.begin(nfta_expr_data);
@@ -1200,13 +1200,24 @@ const Socket = struct {
             .{ "filter", "INPUT" },   .{ "nat", "POSTROUTING" },
         };
         for (scanned) |tc| try s.bridgeRules(tc[0], tc[1], &stale);
-        var buf: [32 * 1024]u8 align(4) = undefined;
-        var b: Batch = .init(&buf, s.seq);
+        // Sized from what it holds: the operator's allow list is accepted out of every uplink.
+        const buf = try std.heap.page_allocator.alignedAlloc(u8, .@"4", batchBytes(uplinks.len, reach.len, allow.len));
+        defer std.heap.page_allocator.free(buf);
+        var b: Batch = .init(buf, s.seq);
         ruleBatch(&b, subnet, uplinks, dns, reach, allow, .{ .accept_in = accept.items, .stale = stale.items });
         const bytes = b.finish();
         if (b.overflow) return error.TooManyRules;
         s.seq = b.seq + 1;
         return s.send(bytes, b.first_seq, b.seq, b.acks);
+    }
+
+    /// Room for `ruleBatch`'s batch: 32 KiB for the rules that do not grow with the inputs, the
+    /// stale ones' removals and the host chains' accepts, and 512 bytes for each rule that grows
+    /// (about 400 measured): an uplink's, a reach entry's two, and an allowed prefix out of each
+    /// uplink. At every input's limit the batch is 140 KB, under the kernel's default socket
+    /// buffer for it (212 992 bytes); "the batch fits every input at its limit" checks it.
+    fn batchBytes(uplinks: usize, reach: usize, allow: usize) usize {
+        return 32 * 1024 + (uplinks + 2 * reach + uplinks * allow) * 512;
     }
 
     /// Sends a batch and reads one answer per message that asked for one: the first error, or
@@ -1445,10 +1456,34 @@ test "the batch: begin, every message acknowledged, end, within its buffer" {
     try std.testing.expectEqual(@as(u16, nfnl_msg_batch_begin), types.items[0]);
     try std.testing.expectEqual(@as(u16, nfnl_msg_batch_end), types.getLast());
     // 3 table messages, 4 chains, 2 uplinks' accepts and 10 more rules of ours (2 of them dropping
-    // what a job's port itself sends the host), the 5 private ranges' drops, UDP and TCP to 2
+    // what a job's port itself sends the host), the 6 blocked ranges' drops, UDP and TCP to 2
     // nameservers in forward and input, 1 removal, and 2 accepts in each of the host's 2 chains.
     try std.testing.expectEqual(@as(u32, 3 + 4 + 12 + net.lan_blocked.len + 2 * 2 * 2 + 1 + 4), b.acks);
     try std.testing.expectEqual(@as(usize, b.acks + 2), types.items.len);
+}
+
+test "the batch fits every input at its limit" {
+    var ups: [16][]const u8 = undefined;
+    for (&ups) |*u| u.* = "wlp0s20f3-long1";
+    var dns: [net.max_nameservers][4]u8 = undefined;
+    for (&dns, 0..) |*d, i| d.* = .{ 10, 0, 0, @truncate(i + 1) };
+    var reach: [net.max_reach]net.Reach = undefined;
+    for (&reach, 0..) |*r, i| r.* = .{ .addr = .{ 10, 1, @truncate(i / 256), @truncate(i % 256) }, .port = 3398 };
+    var allow: [net.max_egress_allow]net.Prefix = undefined;
+    for (&allow, 0..) |*p, i| p.* = .{ .base = .{ 10, @truncate(i), 0, 0 }, .len = 16 };
+    var stale: [64]Stale = undefined;
+    for (&stale) |*st| st.* = .{ .table = "filter", .chain = "DOCKER-USER", .handle = 7 };
+    const buf = try std.testing.allocator.alignedAlloc(u8, .@"4", Socket.batchBytes(ups.len, reach.len, allow.len));
+    defer std.testing.allocator.free(buf);
+    var b: Batch = .init(buf, 100);
+    ruleBatch(&b, net.Subnet.default, &ups, &dns, &reach, &allow, .{
+        .accept_in = &.{ "FORWARD", "DOCKER-USER", "INPUT" },
+        .stale = &stale,
+    });
+    _ = b.finish();
+    try std.testing.expect(!b.overflow);
+    // Sent whole: under the default netlink socket buffer (`net.core.wmem_default`).
+    try std.testing.expect(b.len < 212_992);
 }
 
 test "the instances jobs may reach add one accept each, the loopback's in input alone" {

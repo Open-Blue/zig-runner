@@ -1,3 +1,0 @@
-kind: Security
-body: 'Native jobs no longer reach the networks around the host: their traffic to private ranges (10/8, 172.16/12, 192.168/16, the 100.64/10 tailnets use, link-local 169.254/16) is dropped, so a job reaches the internet, its nameservers and the Gitea or Forgejo instance the runner serves, but no router, NAS or other machine on the LAN. RUNNER_NATIVE_EGRESS_ALLOW names private prefixes jobs may still reach (a LAN mirror, say); every runner on a host must agree.'
-time: 2026-12-06T11:45:31.614131672-05:00

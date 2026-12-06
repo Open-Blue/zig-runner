@@ -106,10 +106,13 @@ On a root runner, each step runs:
   ports, a veth on the runner's bridge `zr0` (`RUNNER_NATIVE_SUBNET`, default 10.211.0.0/16, refused
   when it overlaps a host route), NAT out to the internet but not to the networks around the host:
   `forward` drops what a job sends to the private ranges (10/8, 172.16/12, 192.168/16, the shared
-  100.64/10 a tailnet uses, link-local 169.254/16 with cloud metadata), so a job reaches no router,
-  NAS or other machine on the LAN, unless `RUNNER_NATIVE_EGRESS_ALLOW` names it (prefixes; every
-  runner on a host must agree). Its nameservers and the Gitea or Forgejo instance the runner serves
-  stay reachable wherever they are. The job reaches nothing on the host (`input` drops
+  100.64/10 a tailnet uses, link-local 169.254/16 with cloud metadata, Azure's wire server
+  168.63.129.16), so a job reaches no router, NAS or other machine on the LAN, unless
+  `RUNNER_NATIVE_EGRESS_ALLOW` names it (prefixes; every runner on a host must agree). An allowed
+  prefix is reached only out of the host's default-route interfaces, as the internet is: not a
+  tailnet peer behind `tailscale0`, nor the host itself; `0.0.0.0/0` turns the block off. Its
+  nameservers and the Gitea or Forgejo instance the runner serves stay reachable wherever they are.
+  Rootless jobs share the host's network (below), so none of this applies to them. The job reaches nothing on the host (`input` drops
   whatever comes from `zr0` and is not a reply) and nothing reaches the job unasked (`output` and
   `forward` drop what goes to `zr0` and is not a reply). Jobs cannot reach each other: each port is
   isolated (`IFLA_BRPORT_ISOLATED`), a per-slot bridge table pins the job's IPv4 address and MAC
