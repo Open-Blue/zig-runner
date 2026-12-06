@@ -9,6 +9,8 @@ const ran_env = @import("../steps.zig").ran_env;
 const mark_env = @import("../steps.zig").mark_env;
 const marker = @import("../steps.zig").marker;
 const scripts = @import("scripts.zig");
+const docker_action = @import("../native/docker_action.zig");
+const js = @import("js.zig");
 const Backend = @import("../native/Backend.zig");
 const sandbox = @import("../native/sandbox.zig");
 const sink = @import("../sink.zig");
@@ -352,6 +354,8 @@ pub fn runFaked(
     try tmp.dir.writeFile(io, .{ .sub_path = "rootfs/etc/group", .data = "root:x:0:\nrunner:x:1001:\n" });
     var cfg = try Backend.testConfigAt(arena, try tmp.dir.realPathFileAlloc(io, ".", arena), "/fake-exec");
     cfg.test_exec = fake.testExec();
+    // The JavaScript runtime's image, as `js.runtimes` names it: the fake runs no JavaScript.
+    cfg.images = try docker_action.testImage(arena, tmp, js.runtimes.get(.bun).image, "{}");
     var opts = opts_in;
     opts.native = cfg;
     opts.gpa = std.testing.allocator;

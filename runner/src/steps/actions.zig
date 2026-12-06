@@ -34,6 +34,7 @@ const FakeSession = @import("testing.zig").FakeSession;
 const FakeExec = @import("testing.zig").FakeExec;
 const runFaked = @import("testing.zig").runFaked;
 const fakeStep = @import("testing.zig").fakeStep;
+const envValue = @import("testing.zig").envValue;
 const fake_child = @import("testing.zig").fake_child;
 const base_answer = @import("testing.zig").base_answer;
 const exec = @import("testing.zig").exec;
@@ -1597,7 +1598,6 @@ test "JavaScript pre and post: pre runs first and hands its state on, post-if is
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     const action_yml =
         \\runs:
         \\  using: node24
@@ -1606,60 +1606,54 @@ test "JavaScript pre and post: pre runs first and hands its state on, post-if is
         \\  post: dist/post.js
         \\  post-if: success()
     ;
-    const pre_with_state = "{\"data\":{\"loadContainerFromID\":{\"withExec\":{\"id\":\"C1\",\"exitCode\":0,\"stdout\":\"\",\"stderr\":\"\",\"fc_state\":{\"contents\":\"fromPre=1\\n\"}}}}}";
     for ([_]bool{ false, true }) |pre_fails| {
         const steps = [_]job_mod.Step{ usesStep("act", "o", "act", "v1", &.{}), testStep("exit 1") };
         var job = testJob(&steps);
         job.secrets = &.{"ghs_jobtoken"};
         job.job_token = "ghs_jobtoken";
-        var answers: std.ArrayList([]const u8) = .empty;
-        try answers.appendSlice(arena, &.{
-            base_answer,
-            try treeAnswer(arena, "D1", &.{ "action.yml", "dist" }),
-            try fileAnswer(arena, action_yml),
-            "{\"data\":{\"container\":{\"from\":{\"bin\":{\"id\":\"BUN\"}}}}}",
-            "{\"data\":{\"zsec0\":{\"id\":\"S1\"}}}",
-        });
-        if (pre_fails) {
-            try answers.append(arena, try exec(arena, "C1", 1, ""));
-        } else {
-            try answers.appendSlice(arena, &.{
-                pre_with_state,
-                // main: the job token registered for pre is used again
-                try exec(arena, "C2", 0, ""),
-                try exec(arena, "C3", 1, ""), // the failing step: success() is false for the post
-            });
-        }
-        var fake: FakeSession = .{ .answers = answers.items, .arena = arena };
-        var buf: [4096]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-        const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, job, &log);
-        const seen = fake.seen.items;
-        for (seen) |d| try std.testing.expect(braceBalanced(d));
+        // pre, then main and the failing step: success() is false for the post.
+        const answers: []const FakeExec.Answer = if (pre_fails)
+            &.{.{ .code = 1 }}
+        else
+            &.{ .{ .fc = &.{.{ "state", "fromPre=1\n" }} }, .{}, .{ .code = 1 } };
+        var fake: FakeExec = .{
+            .arena = arena,
+            .answers = answers,
+            .repos = &.{.{ .url = "https://github.com/o/act.git", .files = &.{
+                .{ "action.yml", action_yml },
+                .{ "dist/pre.js", "" },
+                .{ "dist/main.js", "" },
+                .{ "dist/post.js", "" },
+            } }},
+        };
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const ran = try runFaked(arena, &tmp, &fake, .{}, job);
+        const res = ran.res;
+        errdefer std.debug.print("{s}\n", .{ran.text});
         try std.testing.expect(!res.succeeded);
-        try std.testing.expect(std.mem.indexOf(u8, seen[5], "/github/_actions/o/act/v1/dist/pre.js") != null);
+        try std.testing.expectEqual(answers.len, fake.next);
+        for (fake.scripts.items) |script| try std.testing.expect(std.mem.indexOf(u8, script, "ghs_") == null);
+        try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 1)).script, "/github/_actions/o/act/v1/dist/pre.js") != null);
         // The pre is a step of its own, logged after the job's two steps.
-        try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "##[group]Pre") == null);
+        try std.testing.expect(std.mem.indexOf(u8, ran.text, "##[group]Pre") == null);
         try std.testing.expectEqual(@as(usize, 1), res.extra.len);
         try std.testing.expectEqual(@as(u32, 3), res.extra[0].log_step);
         try std.testing.expect(std.mem.startsWith(u8, res.extra[0].name, "Pre "));
         try std.testing.expectEqual(@as(u32, 4), res.next_log_step);
         if (pre_fails) {
-            try std.testing.expectEqual(@as(usize, 6), seen.len);
             try std.testing.expectEqual(Outcome.failure, res.extra[0].outcome);
-            try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "[job 0 step 3 stdout] ##[error]Process completed with exit code 1.") != null);
+            try std.testing.expect(std.mem.indexOf(u8, ran.text, "[job 0 step 3 stdout] ##[error]Process completed with exit code 1.") != null);
             try std.testing.expectEqual(Outcome.skipped, res.steps[0].outcome);
             try std.testing.expectEqual(Outcome.skipped, res.steps[1].outcome);
         } else {
             // main gets pre's state; no post after the failing step (post-if: success()).
-            try std.testing.expectEqual(@as(usize, 8), seen.len);
-            try std.testing.expect(std.mem.indexOf(u8, seen[6], "dist/main.js") != null);
-            try std.testing.expect(std.mem.indexOf(u8, seen[6], "'STATE_fromPre=1'") != null);
-            try std.testing.expect(std.mem.indexOf(u8, seen[6], "secret:\"S1\"") != null);
+            const main = (try fakeStep(&fake, 2)).script;
+            try std.testing.expect(std.mem.indexOf(u8, main, "dist/main.js") != null);
+            try std.testing.expect(std.mem.indexOf(u8, main, "'STATE_fromPre=1'") != null);
             try std.testing.expectEqual(Outcome.success, res.steps[0].outcome);
             try std.testing.expectEqual(Outcome.failure, res.steps[1].outcome);
-            try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "Post o/act") == null);
+            try std.testing.expect(std.mem.indexOf(u8, ran.text, "Post o/act") == null);
             try std.testing.expectEqual(Outcome.success, res.extra[0].outcome);
         }
     }
@@ -1669,7 +1663,6 @@ test "a nested action's pre runs before the job's steps, whatever the step's if:
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     const secret = "pre_s3cr3t-value";
     const comp_yml =
         \\runs:
@@ -1685,9 +1678,6 @@ test "a nested action's pre runs before the job's steps, whatever the step's if:
         \\  pre: dist/pre.js
         \\  main: dist/main.js
     ;
-    const pre_with_state = "{\"data\":{\"loadContainerFromID\":{\"withExec\":{\"id\":\"C1\"," ++
-        "\"exitCode\":0,\"stdout\":\"\",\"stderr\":\"\",\"fc_state\":{\"contents\":" ++
-        "\"fromPre=1\\n\"}}}}}";
     // GitHub gives a composite action's pre step the action's own condition, not the step's
     // `if:` (`ActionManager.cs` ~386-388): the pre runs even when the step is skipped.
     for ([_][]const u8{ "success()", "false" }) |cond| {
@@ -1697,41 +1687,43 @@ test "a nested action's pre runs before the job's steps, whatever the step's if:
         const steps = [_]job_mod.Step{step};
         var job = testJob(&steps);
         job.secrets = &.{secret};
-        var answers: std.ArrayList([]const u8) = .empty;
-        try answers.appendSlice(arena, &.{
-            base_answer,
-            try treeAnswer(arena, "D1", &.{"action.yml"}),
-            try fileAnswer(arena, comp_yml),
-            // the nested action, loaded for its pre
-            try treeAnswer(arena, "D2", &.{ "action.yml", "dist" }),
-            try fileAnswer(arena, js_yml),
-            "{\"data\":{\"zsec0\":{\"id\":\"S1\"}}}",
-            "{\"data\":{\"container\":{\"from\":{\"bin\":{\"id\":\"BUN\"}}}}}",
-            pre_with_state,
-        });
         const runs_main = std.mem.eql(u8, cond, "success()");
-        if (runs_main) try answers.append(arena, try exec(arena, "C2", 0, ""));
-        var fake: FakeSession = .{ .answers = answers.items, .arena = arena };
-        var buf: [8192]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-        const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, job, &log);
-        const seen = fake.seen.items;
+        const answers: []const FakeExec.Answer = if (runs_main)
+            &.{ .{ .fc = &.{.{ "state", "fromPre=1\n" }} }, .{} }
+        else
+            &.{.{ .fc = &.{.{ "state", "fromPre=1\n" }} }};
+        var fake: FakeExec = .{
+            .arena = arena,
+            .answers = answers,
+            .repos = &.{
+                .{ .url = "https://github.com/o/comp.git", .files = &.{.{ "action.yml", comp_yml }} },
+                .{ .url = "https://github.com/o/js.git", .files = &.{ .{ "action.yml", js_yml }, .{ "dist/pre.js", "" }, .{ "dist/main.js", "" } } },
+            },
+        };
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const ran = try runFaked(arena, &tmp, &fake, .{}, job);
+        const res = ran.res;
+        errdefer std.debug.print("{s}\n", .{ran.text});
         try std.testing.expect(res.succeeded);
-        for (seen) |d| try std.testing.expect(braceBalanced(d));
-        try std.testing.expectEqual(answers.items.len, seen.len);
+        try std.testing.expectEqual(answers.len, fake.next);
         // The pre: a step of its own, "Pre <step>", before the job's step.
-        try std.testing.expect(std.mem.indexOf(u8, seen[7], "/github/_actions/o/js/v1/dist/pre.js") != null);
+        const pre = try fakeStep(&fake, 1);
+        try std.testing.expect(std.mem.indexOf(u8, pre.script, "/github/_actions/o/js/v1/dist/pre.js") != null);
         try std.testing.expectEqual(@as(usize, 1), res.extra.len);
         try std.testing.expect(std.mem.startsWith(u8, res.extra[0].name, "Pre "));
         try std.testing.expectEqual(Outcome.success, res.extra[0].outcome);
-        // The nested env holding the secret went in as a Dagger secret, before and after.
-        try std.testing.expect(std.mem.indexOf(u8, seen[7], "secret:\"S1\"") != null);
-        try expectSecretOnlyInSetSecret(seen, secret);
+        // The nested env holding the secret reaches the process, never a script or the log.
+        for (fake.scripts.items) |script| try std.testing.expect(std.mem.indexOf(u8, script, secret) == null);
+        try std.testing.expect(std.mem.indexOf(u8, ran.text, secret) == null);
+        // Under its alias (`scripts.secretAlias`): only the name is in the script.
+        try std.testing.expectEqualStrings(secret, envValue(pre.env, "ZIG_SECRET_0").?);
+        try std.testing.expect(std.mem.indexOf(u8, pre.script, "NESTED") != null);
         if (runs_main) {
             // The nested main gets the state its own pre saved.
-            try std.testing.expect(std.mem.indexOf(u8, seen[8], "dist/main.js") != null);
-            try std.testing.expect(std.mem.indexOf(u8, seen[8], "'STATE_fromPre=1'") != null);
+            const main = (try fakeStep(&fake, 2)).script;
+            try std.testing.expect(std.mem.indexOf(u8, main, "dist/main.js") != null);
+            try std.testing.expect(std.mem.indexOf(u8, main, "'STATE_fromPre=1'") != null);
             try std.testing.expectEqual(Outcome.success, res.steps[0].outcome);
         } else {
             try std.testing.expectEqual(Outcome.skipped, res.steps[0].outcome);
@@ -1743,7 +1735,6 @@ test "nested pres: pre-if, no pre for local actions, composites in composites, a
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     const comp_yml =
         \\runs:
         \\  using: composite
@@ -1786,46 +1777,40 @@ test "nested pres: pre-if, no pre for local actions, composites in composites, a
         \\  main: dist/main.js
     ;
     const steps = [_]job_mod.Step{usesStep("comp", "o", "comp", "v1", &.{})};
-    const answers = [_][]const u8{
-        base_answer,
-        try treeAnswer(arena, "D1", &.{"action.yml"}),
-        try fileAnswer(arena, comp_yml),
-        try treeAnswer(arena, "D2", &.{ "action.yml", "dist" }),
-        try fileAnswer(arena, skip_yml),
-        try treeAnswer(arena, "D3", &.{"action.yml"}),
-        try fileAnswer(arena, mid_yml),
-        try treeAnswer(arena, "D4", &.{ "action.yml", "dist" }),
-        try fileAnswer(arena, js_yml),
-        "{\"data\":{\"container\":{\"from\":{\"bin\":{\"id\":\"BUN\"}}}}}",
-        try exec(arena, "C1", 1, ""),
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{.{ .code = 1 }},
+        .repos = &.{
+            .{ .url = "https://github.com/o/comp.git", .files = &.{.{ "action.yml", comp_yml }} },
+            .{ .url = "https://github.com/o/skip.git", .files = &.{ .{ "action.yml", skip_yml }, .{ "dist/pre.js", "" } } },
+            .{ .url = "https://github.com/o/mid.git", .files = &.{.{ "action.yml", mid_yml }} },
+            .{ .url = "https://github.com/o/js.git", .files = &.{ .{ "action.yml", js_yml }, .{ "dist/pre.js", "" } } },
+        },
     };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, testJob(&steps), &log);
-    const seen = fake.seen.items;
-    for (seen) |d| try std.testing.expect(braceBalanced(d));
-    try std.testing.expectEqual(answers.len, seen.len);
-    // The local action is never read up front; o/skip's pre-if is false; o/js's pre, two levels
-    // down, runs with the inputs passed down to it.
-    for (seen) |d| try std.testing.expect(std.mem.indexOf(u8, d, "r/r/local") == null);
-    for (seen) |d| try std.testing.expect(std.mem.indexOf(u8, d, "o/skip/v1/dist/pre.js") == null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[10], "/github/_actions/o/js/v1/dist/pre.js") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[10], "'INPUT_LEVEL=two'") != null);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ran = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    const res = ran.res;
+    errdefer std.debug.print("{s}\n", .{ran.text});
+    // One step exec: o/js's pre, two levels down, with the inputs passed down to it. The local
+    // action is never read up front; o/skip's pre-if is false.
+    try std.testing.expectEqual(@as(usize, 1), fake.next);
+    for (fake.scripts.items) |d| try std.testing.expect(std.mem.indexOf(u8, d, "o/skip/v1/dist/pre.js") == null);
+    const pre = try fakeStep(&fake, 1);
+    try std.testing.expect(std.mem.indexOf(u8, pre.script, "/github/_actions/o/js/v1/dist/pre.js") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pre.script, "'INPUT_LEVEL=two'") != null);
     // It failed: the pre step and the job fail, and the step is skipped.
     try std.testing.expect(!res.succeeded);
     try std.testing.expectEqual(@as(usize, 1), res.extra.len);
     try std.testing.expectEqual(Outcome.failure, res.extra[0].outcome);
     try std.testing.expectEqual(Outcome.skipped, res.steps[0].outcome);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "##[error]Process completed with exit code 1.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "##[error]Process completed with exit code 1.") != null);
 }
 
 test "a pre-if that cannot be evaluated fails the pre and the job, at the top or nested" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     const js_yml =
         \\runs:
         \\  using: node24
@@ -1839,27 +1824,25 @@ test "a pre-if that cannot be evaluated fails the pre and the job, at the top or
             usesStep("comp", "o", "comp", "v1", &.{})
         else
             usesStep("js", "o", "js", "v1", &.{})};
-        var answers: std.ArrayList([]const u8) = .empty;
-        try answers.append(arena, base_answer);
-        if (nested) try answers.appendSlice(arena, &.{
-            try treeAnswer(arena, "D1", &.{"action.yml"}),
-            try fileAnswer(arena, comp_yml),
-        });
-        try answers.appendSlice(arena, &.{
-            try treeAnswer(arena, "D2", &.{ "action.yml", "dist" }),
-            try fileAnswer(arena, js_yml),
-        });
-        var fake: FakeSession = .{ .answers = answers.items, .arena = arena };
-        var buf: [8192]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-        const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, testJob(&steps), &log);
-        try std.testing.expectEqual(answers.items.len, fake.seen.items.len);
+        var fake: FakeExec = .{
+            .arena = arena,
+            .answers = &.{},
+            .repos = &.{
+                .{ .url = "https://github.com/o/comp.git", .files = &.{.{ "action.yml", comp_yml }} },
+                .{ .url = "https://github.com/o/js.git", .files = &.{ .{ "action.yml", js_yml }, .{ "dist/pre.js", "" } } },
+            },
+        };
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const ran = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+        const res = ran.res;
+        errdefer std.debug.print("{s}\n", .{ran.text});
+        try std.testing.expectEqual(@as(usize, 0), fake.next);
         try std.testing.expect(!res.succeeded);
         try std.testing.expectEqual(@as(usize, 1), res.extra.len);
         try std.testing.expectEqual(Outcome.failure, res.extra[0].outcome);
         try std.testing.expectEqual(Outcome.skipped, res.steps[0].outcome);
-        try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "##[error]o/js@v1: could not " ++
+        try std.testing.expect(std.mem.indexOf(u8, ran.text, "##[error]o/js@v1: could not " ++
             "evaluate the pre-if 'fromJSON('{')'") != null);
     }
 }
