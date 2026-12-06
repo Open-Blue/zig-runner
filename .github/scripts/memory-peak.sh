@@ -150,7 +150,8 @@ if [[ -r /proc/self/status ]] && command -v awk >/dev/null; then
 		trap 'forward INT 130' INT
 		# Not "$@" & alone: bash starts a background command with SIGINT and SIGQUIT ignored, so the
 		# INT forwarded to it (GitHub's first signal on a cancel) did nothing, and the step ran on
-		# until its command ended by itself or the TERM after. The subshell puts their default actions back before the exec.
+		# until its command ended by itself or the TERM after. The subshell puts their default
+		# actions back before the exec.
 		(
 			trap - INT QUIT
 			exec "$@"
