@@ -86,6 +86,9 @@ const removed_settings = [_]struct {
     .{ .env = "RUNNER_ENGINE_HOST", .flag = "engine-host" },
     .{ .env = "RUNNER_ENGINE_CONTAINER", .flag = "engine-container" },
     .{ .env = "RUNNER_ENGINE_SILENCE_TIMEOUT", .flag = "engine-silence-timeout" },
+    // The memory gate held on the engine container's own cap too.
+    .{ .env = "RUNNER_MIN_ENGINE_HEADROOM_MB", .flag = "min-engine-headroom-mb" },
+    .{ .env = "RUNNER_ENGINE_CGROUP", .flag = "engine-cgroup" },
     .{ .env = "DAGGER_CMD", .flag = "dagger-cmd" },
     // Output keys (keying the steps after an always-run step on what it produced) were Dagger's.
     .{ .env = "RUNNER_OUTPUT_KEYS", .flag = "output-keys", .passes = "false" },
@@ -387,9 +390,6 @@ pub const Config = struct {
     /// A root runner's gate counts what the other pools of the machine have reserved
     /// (`admission.Budget`).
     shared_memory_budget: bool = true,
-    /// The engine container's cgroup directory, whose memory cap the gate holds on too
-    /// (`admission.Engine`, #142). `none`: not looked for.
-    engine_cgroup: []const u8 = "",
     /// Seconds a running job may go on after a stop signal before the runner cancels it, as GitHub
     /// cancels one: its step stopped, `if: always()` steps and post scripts still run, the job
     /// reported cancelled. An update restarts the runner (docs/OPERATIONS.md) and expects jobs
@@ -672,8 +672,6 @@ pub const Config = struct {
         if (environ.get("RUNNER_MEM_MARGIN_PERCENT")) |v| l.margin_percent = try percent(v);
         if (environ.get("RUNNER_MAX_MEM_PRESSURE")) |v| l.max_pressure = try percent(v);
         if (environ.get("RUNNER_MAX_SWAP_GROWTH_MB")) |v| l.max_swap_growth_mb = try num(u32, v);
-        if (environ.get("RUNNER_MIN_ENGINE_HEADROOM_MB")) |v|
-            l.min_engine_headroom_mb = try num(u32, v);
         const pr = &l.priority;
         if (environ.get("RUNNER_PRIORITY_POLICY")) |v| c.priority_policy = v;
         if (environ.get("RUNNER_PRIORITY_DEFAULT")) |v| pr.default = try level(v);
@@ -682,7 +680,6 @@ pub const Config = struct {
         if (environ.get("RUNNER_PRIORITY_FREEZE")) |v| pr.freeze = try boolean(v);
         if (environ.get("RUNNER_PRIORITY_FREEZE_PRESSURE")) |v| pr.freeze_pressure = try percent(v) * 100;
         if (environ.get("RUNNER_PRIORITY_FREEZE_MAX_SECS")) |v| pr.freeze_max_ms = try secs(v) *| std.time.ms_per_s;
-        if (environ.get("RUNNER_ENGINE_CGROUP")) |v| c.engine_cgroup = v;
         if (environ.get("RUNNER_STOP_GRACE_SECS")) |v| c.stop_grace_secs = try secs(v);
         if (environ.get("RUNNER_TRUSTED_REFS")) |v| c.trusted_refs = v;
         if (environ.get("RUNNER_TRUSTED_EVENTS")) |v| c.trusted_events = v;
@@ -782,7 +779,6 @@ pub const Config = struct {
         else if (eq(key, "mem-margin-percent")) l.margin_percent = try percent(val) //
         else if (eq(key, "max-mem-pressure")) l.max_pressure = try percent(val) //
         else if (eq(key, "max-swap-growth-mb")) l.max_swap_growth_mb = try num(u32, val) //
-        else if (eq(key, "min-engine-headroom-mb")) l.min_engine_headroom_mb = try num(u32, val) //
         else if (eq(key, "priority-policy")) c.priority_policy = val //
         else if (eq(key, "priority-default")) l.priority.default = try level(val) //
         else if (eq(key, "priority-env-max")) l.priority.env_max = try level(val) //
@@ -790,7 +786,6 @@ pub const Config = struct {
         else if (eq(key, "priority-freeze")) l.priority.freeze = try boolean(val) //
         else if (eq(key, "priority-freeze-pressure")) l.priority.freeze_pressure = try percent(val) * 100 //
         else if (eq(key, "priority-freeze-max-secs")) l.priority.freeze_max_ms = try secs(val) *| std.time.ms_per_s //
-        else if (eq(key, "engine-cgroup")) c.engine_cgroup = val //
         else if (eq(key, "stop-grace-secs")) c.stop_grace_secs = try secs(val) //
         else if (eq(key, "trusted-refs")) c.trusted_refs = val //
         else if (eq(key, "trusted-events")) c.trusted_events = val //
@@ -1012,6 +1007,8 @@ test "a Dagger backend setting is refused by name, from the environment or a fla
     // A variable set empty is cleared, not set (compose's `RUNNER_ENGINE_HOST: ""`).
     try env.put("RUNNER_ENGINE_HOST", "");
     try env.put("DAGGER_CMD", "");
+    try env.put("RUNNER_MIN_ENGINE_HEADROOM_MB", "");
+    try env.put("RUNNER_ENGINE_CGROUP", "");
     try std.testing.expect(removedSetting(&env, &.{"runner"}) == null);
     // Anything that asks for Dagger is named.
     const cases = [_]struct { name: []const u8, value: []const u8 }{
@@ -1023,6 +1020,10 @@ test "a Dagger backend setting is refused by name, from the environment or a fla
         .{ .name = "RUNNER_ENGINE_CONTAINER", .value = "dagger-engine-custom" },
         .{ .name = "RUNNER_ENGINE_SILENCE_TIMEOUT", .value = "0" },
         .{ .name = "DAGGER_CMD", .value = "dagger" },
+        .{ .name = "RUNNER_MIN_ENGINE_HEADROOM_MB", .value = "256" },
+        .{ .name = "RUNNER_MIN_ENGINE_HEADROOM_MB", .value = "0" },
+        .{ .name = "RUNNER_ENGINE_CGROUP", .value = "/sys/fs/cgroup/system.slice/docker-e.scope" },
+        .{ .name = "RUNNER_ENGINE_CGROUP", .value = "none" },
         .{ .name = "RUNNER_OUTPUT_KEYS", .value = "true" },
         .{ .name = "RUNNER_OUTPUT_KEYS_MAX_MS", .value = "10000" },
         .{ .name = "RUNNER_OUTPUT_KEYS_DAYS", .value = "7" },
@@ -1043,12 +1044,20 @@ test "a Dagger backend setting is refused by name, from the environment or a fla
     r = removedSetting(&none, &.{ "runner", "--engine-host", "unix:///run/dagger.sock" }).?;
     try std.testing.expectEqualStrings("--engine-host", r.setting);
     try std.testing.expectEqualStrings("unix:///run/dagger.sock", r.value);
+    r = removedSetting(&none, &.{ "runner", "--min-engine-headroom-mb=512" }).?;
+    try std.testing.expectEqualStrings("--min-engine-headroom-mb", r.setting);
+    try std.testing.expectEqualStrings("512", r.value);
+    r = removedSetting(&none, &.{ "runner", "--engine-cgroup", "none" }).?;
+    try std.testing.expectEqualStrings("--engine-cgroup", r.setting);
+    try std.testing.expectEqualStrings("none", r.value);
     // A flag's value that only looks like a removed flag is a value.
     try std.testing.expect(removedSetting(&none, &.{ "runner", "--name-prefix", "--engine" }) == null);
     // Config.load refuses them too, and takes the ones that pass.
     try none.put("GH_TOKEN", "t");
     try none.put("GH_SCOPE", "o/r");
     try std.testing.expectError(error.DaggerSettingRemoved, Config.load(&none, &.{ "runner", "--engine=cli" }));
+    try std.testing.expectError(error.DaggerSettingRemoved, Config.load(&none, &.{ "runner", "--min-engine-headroom-mb=0" }));
+    try std.testing.expectError(error.DaggerSettingRemoved, Config.load(&none, &.{ "runner", "--engine-cgroup=none" }));
     _ = try Config.load(&none, &.{ "runner", "--engine=none", "--backend=native" });
     try none.put("RUNNER_ENGINE", "direct");
     try std.testing.expectError(error.DaggerSettingRemoved, Config.load(&none, &.{"runner"}));
@@ -1490,27 +1499,17 @@ test "the memory gate is on by default, with limits from the environment or flag
     try env.put("RUNNER_MAX_MEM_PRESSURE", "20");
     try env.put("RUNNER_MEM_MARGIN_PERCENT", "15");
     try env.put("RUNNER_MAX_SWAP_GROWTH_MB", "128");
-    try env.put("RUNNER_MIN_ENGINE_HEADROOM_MB", "512");
-    const scope = "/sys/fs/cgroup/system.slice/docker-e.scope";
-    try env.put("RUNNER_ENGINE_CGROUP", scope);
     const set = try Config.load(&env, &.{ "runner", "--max-mem-pressure=5" });
     try std.testing.expectEqual(admission.Limits{
         .min_available_mb = 2048,
         .per_job_mb = 0,
         .max_pressure = 5,
         .max_swap_growth_mb = 128,
-        .min_engine_headroom_mb = 512,
         .native_per_job_mb = 128,
         .margin_percent = 15,
     }, set.admission_limits);
     const native = try Config.load(&env, &.{ "runner", "--native-mem-per-job-mb=0" });
     try std.testing.expectEqual(@as(u32, 0), native.admission_limits.native_per_job_mb);
-    try std.testing.expectEqualStrings(scope, set.engine_cgroup);
-    const flags = try Config.load(&env, &.{
-        "runner", "--engine-cgroup=none", "--min-engine-headroom-mb=0",
-    });
-    try std.testing.expectEqualStrings("none", flags.engine_cgroup);
-    try std.testing.expectEqual(@as(u32, 0), flags.admission_limits.min_engine_headroom_mb);
     try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{ "runner", "--max-mem-pressure=101" }));
     try env.put("RUNNER_ADMISSION", "false");
     try std.testing.expect(!(try Config.load(&env, &.{"runner"})).admission);
