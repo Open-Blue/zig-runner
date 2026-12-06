@@ -455,8 +455,8 @@ fn rssKib() usize {
 }
 
 // `ZR_FEED_RSS=<wss://...> ZR_FEED_RSS_IMPL=<a label for the line> ZR_FEED_RSS_N=<connections>`: opens N feed
-// connections to the server named (the docs/rust-net.md measurement: std took about 0.6 MiB per TLS
-// connection, hyper about 0.07 MiB), sends 200 messages of 1 KiB on each, and prints the resident
+// connections to the server named (measured with it: std's client took about 0.6 MiB per TLS
+// connection, zr-net's about 0.07 MiB), sends 200 messages of 1 KiB on each, and prints the resident
 // set after the first connection, after N, and after the traffic. Skipped without the variable.
 test "measure: resident memory per feed connection" {
     const url = std.c.getenv("ZR_FEED_RSS") orelse return error.SkipZigTest;
