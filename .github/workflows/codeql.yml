@@ -31,12 +31,7 @@ concurrency:
   group: codeql-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Every job runs, and reports, on every change, but each language's analysis only when a change
-# could alter its results (ci-scope.sh codeql-LANGUAGE): `actions` reads the workflows, so it runs
-# for every change; `go` for the comparison tools' Go and modules; `python` for any .py file. A
-# language no change touches skips its steps, costing the checkout, and its alerts stay as the last
-# analysis left them (code scanning keeps each language's results by its category, and none is a
-# required check). The weekly run, and a run by hand, analyze all three.
+# Every language is analyzed on every run.
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
@@ -68,19 +63,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Whether this change can affect the ${{ matrix.language }} analysis
-        id: scope
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
-          LANGUAGE: ${{ matrix.language }}
-        run: .github/scripts/ci-scope.sh "codeql-$LANGUAGE"
 
       # security-extended: the default suite and the lower-precision security queries besides.
       # There is more for them to read than when default setup was chosen (the e2e harness, the
       # native backend's tooling), and its few extra false positives are cheap to dismiss with a
       # reason. The same suite for all three languages.
       - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        if: steps.scope.outputs.run == 'true'
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
@@ -88,6 +76,5 @@ jobs:
 
       # With build-mode autobuild, analyze runs the build itself before it analyzes.
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        if: steps.scope.outputs.run == 'true'
         with:
           category: /language:${{ matrix.language }}

@@ -13,7 +13,7 @@ name: security
 #                       vulnerability of moderate severity or worse, or a license outside the list
 #                       below.
 #
-# Neither is skipped by ci-scope.sh: a secret can be in any file, and dependency review reads only
+# Neither is skipped by path: a secret can be in any file, and dependency review reads only
 # the graph's diff, in seconds, finding nothing when no manifest changed.
 
 on:
@@ -101,7 +101,7 @@ jobs:
       # version GitHub's hashFiles runs, needs minimatch ^10.2.5, and overriding it would make the
       # reference something other than GitHub's. It runs weekly (hashfiles-diff.sh, compare.yml)
       # on patterns the corpus generates, never a workflow's. Remove it when @actions/glob moves
-      # to minimatch 11 (Renovate's npm manager proposes that). minimatch moved to BlueOak-1.0.0
+      # to minimatch 11 (a dependency update would propose that). minimatch moved to BlueOak-1.0.0
       # within 10.x (permissive, OSI approved): allowed by name, for the same lockfile, so another
       # dependency under that license is still flagged (docs/THIRD_PARTY.md). libfuzzer-sys
       # bundles LLVM's libFuzzer under NCSA (permissive, BSD-style, OSI approved); it is in

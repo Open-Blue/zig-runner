@@ -2,6 +2,6 @@
 @bitCast	17
 @ptrCast	78
 @alignCast	74
-@intCast	268
+@intCast	264
 @ptrFromInt	4
 catch unreachable	14

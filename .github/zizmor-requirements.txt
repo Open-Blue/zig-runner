@@ -1,5 +1,5 @@
 # zizmor, the workflow linter (.github/scripts/zizmor.sh): the version and the hash of each file PyPI
-# serves for it, checked by pip (--require-hashes) before anything runs. Renovate moves both.
+# serves for it, checked by pip (--require-hashes) before anything runs. Updated by hand.
 # zizmor has no dependencies.
 zizmor==1.33.1 \
     --hash=sha256:05d49c0ba1ba20531b1abe24d839dac3a6d5600d81944547015195d7cfccf336 \

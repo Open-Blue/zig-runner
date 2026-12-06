@@ -615,7 +615,7 @@ pub const Exe = struct {
 
 /// Process `pid`'s executable, which its helpers run: its path as `/proc/<pid>/exe` names it,
 /// while that is still the file it runs. A deployment that renames a new release over it
-/// (`zig-runner-deploy`, `install` then `mv -f`) leaves the link saying "<path> (deleted)", a
+/// (an update, `install` then `mv -f`) leaves the link saying "<path> (deleted)", a
 /// path that is not there (exec: FileNotFound), and the path itself, if read, the new release,
 /// whose helpers need not speak this one's protocol: then `/proc/<pid>/exe`, which the kernel
 /// still executes as the very file the process started from, until it restarts onto the new
@@ -11990,7 +11990,7 @@ test "a runner whose binary a deployment replaced runs native jobs on the binary
         .stderr = .ignore,
     });
     defer runner.kill(io);
-    // Deployed over, as zig-runner-deploy puts a release: written beside it, renamed over it.
+    // Deployed over, as an update puts a release: written beside it, renamed over it.
     const next = try std.fmt.allocPrint(arena, "{s}.new", .{installed});
     try cwd.writeFile(io, .{ .sub_path = next, .data = "#!/bin/sh\nexit 3\n" });
     try cwd.rename(next, cwd, installed, io);

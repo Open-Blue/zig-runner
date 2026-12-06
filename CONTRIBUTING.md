@@ -68,7 +68,7 @@ git config core.hooksPath .githooks
 - **pre-push** checks exactly the commits being pushed, in a temporary worktree. Always: the branch
   name's prefix, `zig fmt`, GitHub's expression cases, the build and tests, and the unsafe
   constructs ratchet. When runner code changed: the tests again on overlayfs (in Docker) and ZLint.
-  When the matching files changed: actionlint, zizmor and the check names the release waits for;
+  When the matching files changed: actionlint, zizmor and the required check names;
   shellcheck and shfmt; hadolint; `gofmt` and `go vet`;
   SPIN (`spin.sh` runs as many configurations at once as the cores and memory it is given allow,
   cgroup limits included; `SPIN_JOBS=N` fixes the number). A small change takes under a minute.
@@ -82,48 +82,35 @@ CI checks the same things whatever the hooks did. Don't push with `--no-verify`.
 
 ## Making a change
 
-1. **Branch from `main`** with a prefix. The prefix decides the release's version bump (below), and
-   CI refuses a branch without one.
+1. **Branch from `main`** with a prefix (`feature/`, `feat/`, `bugfix/`, `hotfix/`, `ci/`,
+   `release/`, `docs/`, `perf/` or `refactor/`); the pre-push hook refuses a branch without one.
 2. **Add a changelog entry** with `changie new` (below).
 3. **Open a pull request.** A draft until it's ready. Its checks run on GitHub's hosted runners;
    once they pass, it joins the merge queue, which runs them again on top of `main`.
 4. **After the merge,** `main`'s own CI runs on the project's runner (prod), which the hosted
    runners can't stand in for: arm64, 16 KiB pages and overlayfs. Check it is green.
 
-Every pull request bumps the version, refactors included: the version count is a count of work done.
+Every pull request adds a changelog entry, refactors included.
 
 ## Versioning
 
-Releases follow [semantic versioning](https://semver.org/) and are cut by CI, never by hand. Once a
-day (or when `version` is run by hand), everything merged into `main` since the last release becomes
-one new version, its binaries and its image, after the maintainer approves it. The bump comes from
-the merged branches' prefixes, and the largest one wins:
+Releases follow [semantic versioning](https://semver.org/) and are cut by hand ([docs/CI.md](docs/CI.md),
+"Releasing"). The bump comes from the unreleased changelog entries' kinds, and the largest one wins
+(`changie next auto` prints the next version):
 
-| Branch | Bump |
+| Kind | Bump |
 | --- | --- |
-| `bugfix/*`, `hotfix/*`, `ci/*`, Renovate's `renovate/*` | patch: `v1.2.3` → `v1.2.4` |
-| `feature/*`, `feat/*`, `release/*`, `docs/*`, `perf/*`, `refactor/*` | minor: `v1.2.3` → `v1.3.0` |
-| any of them, labelled `breaking` | major: `v1.2.3` → `v2.0.0` |
+| Fixed, Security | patch: `v1.2.3` → `v1.2.4` |
+| Added, Deprecated | minor: `v1.2.3` → `v1.3.0` |
+| Changed, Removed | major: `v1.2.3` → `v2.0.0` |
 
-`feature/*` is for larger features and `feat/*` for small ones. Neither breaks anything unless the
-pull request has the `breaking` label. Changie's kinds (Added, Changed, Fixed…) only choose the
-changelog section; they never change the bump.
+So file a change as Changed or Removed only when it breaks something a user relies on.
 
-In a stack, each pull request merged into `main` counts toward the next release. One merged into
-another's branch counts toward that one's bump when it reaches `main`.
+### Before a release
 
-The release commits the version to `runner/build.zig.zon` and the changelog to `main`, and tags
-that commit. It does so only once `main`'s own checks have passed on the commit it releases (the
-names in `.github/checks-on-main`), waiting up to 30 minutes. A check that never runs there fails
-the wait as soon as the commit's runs have finished. When the checks can't pass because of what the
-release fixes (prod's runner broken by the release before), run `version` by hand with
-`skip_main_checks`; it still waits for approval.
-
-The version comes from the branch, not from commit messages, so
-[Conventional Commits](https://www.conventionalcommits.org) tools such as
-[semantic-release](https://github.com/semantic-release/semantic-release) and
-[release-please](https://github.com/googleapis/release-please) are not used: they would decide the
-version, write the changelog and tag the release alongside this, and disagree with it.
+Run the end-to-end suite against a pool built from `main` (`.github/scripts/e2e.sh check <its
+label>`, docs/CI.md, "End to end"): CI tests the runner on hosted runners, and a release is the
+first time many machines run it.
 
 ## Changelog
 
@@ -135,7 +122,7 @@ changie new --interactive=false --kind Fixed --body "What changed, for someone r
 ```
 
 Use the command rather than writing the YAML by hand, so the file names don't collide across pull
-requests. The release batches the entries into the version's notes (`changie batch <version> &&
+requests. The release batches the entries into the version's notes (`changie batch auto &&
 changie merge`), which are also its GitHub release's notes.
 
 ## Code style
@@ -154,10 +141,9 @@ Two project rules:
 
 ## Review and merging
 
-For now, each pull request gets an automated review, and what reaches `main` is what passed CI.
-Approving the release is the human check (#104). `automerge` turns on auto-merge for every pull
-request from a branch of this repository based on `main`, so it joins the merge queue once its
-checks pass. Workflows from outside contributors' pull requests wait for approval before they run.
+Each pull request is reviewed, and merges through the merge queue once its checks pass and the
+maintainer merges it (or turns on auto-merge). Workflows from outside contributors' pull requests
+wait for approval before they run.
 
 `main` keeps a linear history: the merge queue rebases each pull request's commits onto `main`, and
 the branch ruleset refuses merge commits. To bring a branch up to date, rebase it (`git rebase

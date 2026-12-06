@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Checks the default job image, named in runner/src/dagger.zig (default_image): the shared base
 # every job's chain starts from, provisioned by set_up.zig. CI's "Workflows" job runs this on every
-# pull request. The pin must be the shape Renovate's manager reads (renovate.json; the literal is
+# pull request. The pin must be one literal in a fixed shape (the literal is
 # split over two lines with ++), and a multi-arch index on Docker Hub covering both machines the
 # runner deploys to (linux/amd64 and linux/arm64/v8), whose bytes hash to the pinned digest. So a
-# Renovate ubuntu pull request, or a re-wrapped literal that would blind Renovate, fails here, not
+# ubuntu update, or a re-wrapped literal, fails here, not
 # on a runner. Docker Hub's registry API is asked anonymously with curl, no Docker needed; the
 # tag's current digest is printed too, which is how to pin by hand. A fetch that fails exits 75
 # (EX_TEMPFAIL), which the CI step tries again.
@@ -17,7 +17,7 @@ mapfile -t found < <(tr -d '\n' <"$source" |
 	grep -oE '"ubuntu:[A-Za-z0-9._-]+" *\+\+ *"@sha256:[a-f0-9]{64}"' | tr -d '" +')
 if ((${#found[@]} != 1)); then
 	echo "ubuntu-pin: expected exactly one default_image in $source of the shape" \
-		"\"ubuntu:<tag>\" ++ \"@sha256:<64 hex>\", as renovate.json reads it; found ${#found[@]}" >&2
+		"\"ubuntu:<tag>\" ++ \"@sha256:<64 hex>\", as this check reads it; found ${#found[@]}" >&2
 	exit 1
 fi
 address=${found[0]}
@@ -59,7 +59,7 @@ if ! jq -e '
 	exit 1
 fi
 
-# Informational: a tag that moved on is Renovate's to propose, not a failure.
+# Informational: a tag that moved on is an update to make by hand, not a failure.
 current=$(curl -fsS --retry 2 -o /dev/null -D - -H "Authorization: Bearer $token" \
 	-H "Accept: $accept" "$registry/manifests/$tag" |
 	tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }') || current=unknown

@@ -91,7 +91,7 @@ sandbox, the error names it.
 
 - `runner/`: the source, `build.zig`, and the `Dockerfile` for the runner image
 - `deploy/`: systemd units, Compose files, the engine's configuration, example env files, the
-  AppArmor profile, and the release deploy agent
+  AppArmor profile
 - `db/migrations/`: the schema for the optional Postgres mode (run state and logs)
 - `proofs/`: TLA+ specifications and SPIN models
 

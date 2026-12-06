@@ -34,9 +34,9 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 	*) continue ;; # tags: the release workflow makes those
 	esac
 	case $branch in
-	feature/?* | feat/?* | bugfix/?* | hotfix/?* | ci/?* | release/?* | docs/?* | perf/?* | refactor/?* | renovate/?*) ;;
+	feature/?* | feat/?* | bugfix/?* | hotfix/?* | ci/?* | release/?* | docs/?* | perf/?* | refactor/?*) ;;
 	main) fail "pushing to main: main takes changes through pull requests" ;;
-	*) fail "'$branch' needs one of the prefixes feature/, feat/, bugfix/, hotfix/, ci/, release/, docs/, perf/ or refactor/ (CONTRIBUTING.md, \"Versioning\")" ;;
+	*) fail "'$branch' needs one of the prefixes feature/, feat/, bugfix/, hotfix/, ci/, release/, docs/, perf/ or refactor/ (CONTRIBUTING.md)" ;;
 	esac
 
 	# What changed: against the remote branch, or where a new branch left main.
@@ -94,7 +94,7 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 	)
 	say "unsafe constructs ratchet"
 	(cd "$tree" && .github/scripts/unsafe-ratchet.sh >"$quiet") || fail "more unsafe casts than the baseline: .github/scripts/unsafe-ratchet.sh shows which"
-	if grep -qE '\.sh$|^\.githooks/|^deploy/zig-runner-deploy$' <<<"$changed"; then
+	if grep -qE '\.sh$|^\.githooks/' <<<"$changed"; then
 		say "shellcheck"
 		(cd "$tree" && .github/scripts/shellcheck.sh >"$quiet") || fail "shellcheck found problems: .github/scripts/shellcheck.sh shows them"
 		say "shfmt"
@@ -115,9 +115,9 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 			fail "workflows changed, and zizmor needs python3 with venv to run (.github/scripts/zizmor.sh)"
 		(cd "$tree" && .github/scripts/zizmor.sh .github/workflows) || fail "zizmor found problems"
 	fi
-	if grep -q -e '^\.github/workflows/' -e '^\.github/checks-on-main$' <<<"$changed"; then
-		say "the check names the pipeline waits for"
-		(cd "$tree" && .github/scripts/check-names.sh) || fail "a check name the pipeline waits for is not a job that runs then (.github/scripts/check-names.sh)"
+	if grep -q '^\.github/workflows/' <<<"$changed"; then
+		say "the required check names"
+		(cd "$tree" && .github/scripts/check-names.sh) || fail "a check a ruleset requires is not a job that runs on pull requests (.github/scripts/check-names.sh)"
 	fi
 	while read -r mod; do
 		[[ -n $mod && -f $tree/$mod/go.mod ]] || continue
@@ -125,11 +125,11 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 		[[ -z $(cd "$tree/$mod" && gofmt -l .) ]] || fail "gofmt: $mod is not formatted"
 		(cd "$tree/$mod" && go vet ./...) || fail "go vet found problems in $mod"
 	done < <(grep -o '^runner/tools/[^/]*/' <<<"$changed" | sort -u)
-	if grep -qE '^proofs/(tla|spin)/|^\.github/workflows/(version|release|store-model)\.yml$|^\.github/scripts/(next-version|wait-for-checks|check-names|spin[a-z-]*)\.sh$|^\.github/checks-on-main$' <<<"$changed"; then
-		say "SPIN, the store's and the release pipeline's models (a minute)"
+	if grep -qE '^proofs/(tla|spin)/|^\.github/workflows/store-model\.yml$|^\.github/scripts/spin[a-z-]*\.sh$' <<<"$changed"; then
+		say "SPIN, the store's models (a minute)"
 		(cd "$tree" && .github/scripts/spin-heartbeat-test.sh >"$quiet") ||
 			fail "spin.sh leaves processes behind: .github/scripts/spin-heartbeat-test.sh shows it"
-		command -v spin >/dev/null || fail "the models or the release pipeline changed, and checking them needs SPIN 6.5.2 (.github/scripts/spin.sh)"
+		command -v spin >/dev/null || fail "the models changed, and checking them needs SPIN 6.5.2 (.github/scripts/spin.sh)"
 		(cd "$tree" && SPIN_DIR="${SPIN_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zig-runner-spin}" .github/scripts/spin.sh >"$quiet") ||
 			fail "SPIN found an error: .github/scripts/spin.sh shows it"
 	fi

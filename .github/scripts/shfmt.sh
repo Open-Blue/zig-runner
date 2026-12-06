@@ -8,7 +8,7 @@
 #
 # The binary is the release's, checked against the SHA-256 pinned here (GitHub's own digest of the
 # release asset; the release publishes no checksum file), as zlint.sh checks ZLint. A new version
-# (Renovate's) fails here until its checksums are updated, from the `digest` of each asset in
+# (Dependabot's or by hand) fails here until its checksums are updated, from the `digest` of each asset in
 # `gh api repos/mvdan/sh/releases/tags/vX.Y.Z`.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

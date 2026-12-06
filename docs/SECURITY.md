@@ -20,8 +20,7 @@ The runner runs other people's workflows, so these matter most:
   engine, or another job.
 - **Crashing or exhausting the runner** from a workflow, an action or a step's output (a panic, a
   stack overflow, unbounded memory): one job taking down every job on the machine.
-- **The release and deployment path**: the workflows, the release artifacts and their provenance,
-  and `deploy/zig-runner-deploy`.
+- **The release path**: the workflows, and the release artifacts and their provenance.
 
 ## Supported versions
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Model-checks the TLA+ modules with SPIN, on their Promela ports: proofs/spin/<Module>Model.pml for
-# proofs/tla/<Module>.tla, StoreLocking's, StoreDeferred's, StoreEviction's and ReleasePipeline's
+# proofs/tla/<Module>.tla, StoreLocking's, StoreDeferred's and StoreEviction's
 # (proofs/README.md, "The store's locking, in SPIN").
 # SPIN is 6.5.2, Ubuntu's spin 6.5.2+dfsg-2build1 (store-model.yml pins the package), and any other
 # version fails here, so a changed SPIN is a change made on purpose.
@@ -119,14 +119,13 @@ cgroup_limits() {
 # table_bits: 150 for the compile, the report and a mutant's states to its violation, the hash table,
 # and the states times bytes each, measured on 2026-11-15 (peak RSS of each pan, run alone) and
 # rounded up by 10 to 20%: StoreLocking 2025 MB for 16.5 M states, -crash 1719 for 14.7 M, -faults
-# 1330 for 10.8 M, StoreEviction-crash 1260 for 7.4 M, StoreEviction 593 for 3.1 M, ReleasePipeline
-# 313 for 2.0 M; the mutants and the rest 12 to 230 MB.
+# 1330 for 10.8 M, StoreEviction-crash 1260 for 7.4 M, StoreEviction 593 for 3.1 M; the mutants and
+# the rest 12 to 230 MB.
 est_mb() {
 	local ns bytes
 	ns=$(sed -n 's/^ \* spin-states: \([0-9]*\).*/\1/p' "$here/$1.pml")
 	case $1 in
 	StoreLocking*) bytes=110 ;;
-	ReleasePipeline*) bytes=140 ;;
 	*) bytes=175 ;; # StoreEviction measured about 170; a module not measured is taken at least that
 	esac
 	echo $((150 + (8 << $(table_bits "$ns")) / 1048576 + ${ns:-0} * bytes / 1048576))

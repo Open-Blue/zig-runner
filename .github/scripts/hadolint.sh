@@ -6,7 +6,7 @@
 #
 # The binary is the release's, checked against the SHA-256 pinned here (the release's
 # checksums.sha256, which GitHub's own digest of each asset matches), as zlint.sh checks ZLint. A
-# new version (Renovate's) fails here until its checksums are updated, from
+# new version (Dependabot's or by hand) fails here until its checksums are updated, from
 # `gh release view vX.Y.Z -R hadolint/hadolint --json assets`.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

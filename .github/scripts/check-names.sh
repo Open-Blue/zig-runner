@@ -1,16 +1,12 @@
 #!/usr/bin/env bash
-# Checks that the check names the pipeline waits for are names of jobs that run when it waits:
-#
-#   - each name in .github/checks-on-main, and each one release.yml's deploy job adds, is a job of
-#     a workflow that runs on a push to main, and not a job that skips itself there
-#     (`github.event_name != 'push'`);
-#   - each check a branch ruleset requires is a job of a workflow that runs on pull requests and in
-#     the merge queue (read from the API; skipped, saying so, where the rulesets cannot be read).
+# Checks that each check a branch ruleset requires is a job of a workflow that runs on pull
+# requests and in the merge queue (read from the API; skipped, saying so, where the rulesets cannot
+# be read): a required check renamed or removed in a workflow and not in the ruleset holds every
+# pull request.
 #
 # A job's name is its `name:`, or its id, with `${{ matrix.KEY }}` filled in from its matrix (a
-# name this cannot fill in fails, so it is never silently skipped). A check renamed or removed in
-# one place and not the others held a release for 30 minutes and failed it (2026-11-07). CI's
-# Workflows job and the pre-push hook run this.
+# name this cannot fill in is said, and not checked). CI's Workflows job and the pre-push hook run
+# this.
 #
 #   check-names.sh
 set -euo pipefail
@@ -136,7 +132,7 @@ def jobs(lines):
                 out = re.sub(r"\$\{\{\s*matrix\." + re.escape(u) + r"\s*\}\}", str(v), out)
             yield out, (jid, name), cond
 
-on_push, on_pr = {}, {}
+on_pr = {}
 errors = []
 unfilled = []
 for f, lines in workflows():
@@ -145,29 +141,8 @@ for f, lines in workflows():
         if name is None:
             unfilled.append(f"{f}: job {jid}: name {raw!r} cannot be filled in from its matrix")
             continue
-        skips_push = re.search(r"github\.event_name\s*!=\s*'push'", cond) is not None
-        if "push" in t and not skips_push:
-            on_push.setdefault(name, []).append(f)
         if "pull_request" in t and "merge_group" in t:
             on_pr.setdefault(name, []).append(f)
-
-def names_in(path):
-    return [l.strip() for l in open(path) if l.strip() and not l.lstrip().startswith("#")]
-
-main = names_in(".github/checks-on-main")
-for n in main:
-    if n not in on_push:
-        errors.append(f".github/checks-on-main: {n!r} is not a job that runs on a push to main")
-
-# release.yml's own additions, in its deploy job's run step.
-rel = open(".github/workflows/release.yml").read()
-m = re.search(r"\n( +)EXTRA_CHECKS:\s*\|-\n((?:\1  +\S.*\n)+)", rel)
-if not m:
-    errors.append("release.yml: no EXTRA_CHECKS list in the deploy job")
-else:
-    for n in [l.strip() for l in m.group(2).splitlines() if l.strip()]:
-        if n not in on_push:
-            errors.append(f"release.yml: EXTRA_CHECKS {n!r} is not a job that runs on a push")
 
 rs = [l.split("\t", 1) for l in os.environ.get("RULESETS", "").splitlines() if "\t" in l]
 if rs:
@@ -181,12 +156,12 @@ else:
     else:
         print("check-names: no required checks from the rulesets, so none were checked", file=sys.stderr)
 
-# Only names something waits for must be fillable; say the others once.
+# Names this cannot fill in, said once.
 for u in unfilled:
     print(f"check-names: {u} (not checked)", file=sys.stderr)
 for e in errors:
     print(f"::error::{e}")
 if errors:
     sys.exit(1)
-print(f"check-names: {len(main)} names main waits for, {len(rs)} required by rulesets: all are jobs that run then")
+print(f"check-names: {len(rs)} checks required by rulesets: all are jobs that run then")
 PY

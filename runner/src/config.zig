@@ -369,7 +369,7 @@ pub const Config = struct {
     engine_cgroup: []const u8 = "",
     /// Seconds a running job may go on after a stop signal before the runner cancels it, as GitHub
     /// cancels one: its step stopped, `if: always()` steps and post scripts still run, the job
-    /// reported cancelled. The deploy agent restarts the runner on every release and expects jobs
+    /// reported cancelled. An update restarts the runner (docs/OPERATIONS.md) and expects jobs
     /// to finish, but a stop must not wait on a stuck one (#127). 0 cancels at once. The service's
     /// `TimeoutStopSec` leaves room for this and the cancel (`stop_cancel_ms` in loop/job.zig).
     stop_grace_secs: u32 = 600,

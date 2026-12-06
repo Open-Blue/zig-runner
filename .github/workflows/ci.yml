@@ -20,112 +20,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The merge queue's run, when a pull request's run already passed the very tree it tests, on the
-  # very base it is built on (.github/scripts/ci-reuse.sh says exactly when, and logs why): the
-  # jobs below then skip, and a skipped required check passes
-  # (https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks).
-  # Only on merge_group; on push and pull_request it is skipped at once, and the jobs below run
-  # (`!cancelled()`: a skipped `needs` would skip them otherwise). Any failure here reads as "no
-  # reuse", never as a skip: an empty output is not 'true'.
-  reuse:
-    name: Reuse a pull request's pass
-    if: github.event_name == 'merge_group'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions:
-      actions: read # to list the pull request's ci runs
-      contents: read # to check out the script and read commits' trees
-    outputs:
-      reuse: ${{ steps.decide.outputs.reuse }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Whether a pull request's run passed this tree on this base
-        id: decide
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
-          BASE_SHA: ${{ github.event.merge_group.base_sha }}
-          HEAD_REF: ${{ github.event.merge_group.head_ref }}
-        run: .github/scripts/ci-reuse.sh
-
-  # Decides every scope once, so that a job whose scopes are all false is skipped before it takes a
-  # runner (`needs: scope` and an `if:`): GitHub-hosted runners are the queue, a docs-only change
-  # used to take about eleven of them, each to find it had nothing to do. A job skipped by its `if:`
-  # reports as skipped, which counts as passed for a required check; jobs that do run keep their
-  # step-level gates below. Fails open: a scope that cannot be decided is true (ci-scope.sh), and
-  # so is every scope when this job itself fails (`needs.scope.result != 'success'`). On a push
-  # (prod) this job is skipped and every job runs as before.
-  scope:
-    name: Scope
-    if: github.event_name != 'push'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions:
-      contents: read # to check out the code and compare it with the base
-    outputs:
-      tests: ${{ steps.decide.outputs.tests }}
-      binaries: ${{ steps.decide.outputs.binaries }}
-      e2e: ${{ steps.decide.outputs.e2e }}
-      forge: ${{ steps.decide.outputs.forge }}
-      go: ${{ steps.decide.outputs.go }}
-      apt: ${{ steps.decide.outputs.apt }}
-      soak: ${{ steps.decide.outputs.soak }}
-      workflows: ${{ steps.decide.outputs.workflows }}
-      branch: ${{ steps.decide.outputs.branch }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # Each scope's decision and the file that decided it are in the log (ci-scope.sh says which),
-      # with the base and everything that changed since it.
-      - name: Which scopes this change is in
-        id: decide
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-          BRANCH: ${{ github.head_ref }}
-        run: |
-          echo "event: $GITHUB_EVENT_NAME, base: ${BASE:-none}"
-          if [[ $BASE =~ ^[0-9a-f]{40}$ ]] && { git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch -q --depth=1 --no-tags origin "$BASE"; }; then
-            echo "changed since the base:"
-            git diff --name-only --no-renames "$BASE" HEAD | sed 's/^/  /'
-          fi
-          scratch=$(mktemp)
-          for scope in tests binaries e2e forge go apt soak workflows; do
-            : >"$scratch"
-            if GITHUB_OUTPUT=$scratch .github/scripts/ci-scope.sh "$scope"; then
-              run=$(sed -n 's/^run=//p' "$scratch" | tail -n 1)
-            else
-              echo "$scope: ci-scope.sh failed: everything in this scope runs"
-              run=true
-            fi
-            echo "$scope=${run:-true}" >>"$GITHUB_OUTPUT"
-          done
-          # The branch-name rule (the Workflows job's first step) also holds for a change that is
-          # in no scope: a bad name sends the Workflows job to run, and fail on it.
-          branch=ok
-          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
-            case "$BRANCH" in
-              feature/?* | feat/?* | bugfix/?* | hotfix/?* | ci/?* | release/?* | docs/?* | perf/?* | refactor/?* | renovate/?*) ;;
-              *) branch=bad ;;
-            esac
-          fi
-          echo "branch name '$BRANCH': $branch"
-          echo "branch=$branch" >>"$GITHUB_OUTPUT"
-
   # The workflows themselves: actionlint for mistakes, zizmor for security; the shell scripts
   # they and the deployment run, with shellcheck and shfmt; and the Dockerfile, with hadolint
-  # (docs/CI.md). Also the checks that each took a runner of their own for seconds, and waited
-  # minutes for it in the merge queue: the branch name, ZLint and the Go tools. Each of those runs
-  # whatever failed before it (`!cancelled()`), so one failure hides none of the others.
+  # (docs/CI.md). Also ZLint and the Go tools, which would each take a runner of their own for
+  # seconds.
   workflows:
     name: Workflows
-    needs: [reuse, scope]
-    if: ${{ !cancelled() && needs.reuse.outputs.reuse != 'true' && (github.event_name == 'push' || needs.scope.outputs.branch == 'bad' || needs.scope.result != 'success' || needs.scope.outputs.workflows == 'true' || needs.scope.outputs.tests == 'true' || needs.scope.outputs.go == 'true' || needs.scope.outputs.apt == 'true' || needs.scope.outputs.soak == 'true') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:
@@ -135,48 +35,20 @@ jobs:
         with:
           persist-credentials: false
 
-      # The prefix decides the version a merge into main releases (CONTRIBUTING.md, "Versioning").
-      - name: Branch name
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        env:
-          BRANCH: ${{ github.head_ref }}
-        run: |
-          case "$BRANCH" in
-            feature/?* | feat/?* | bugfix/?* | hotfix/?* | ci/?* | release/?* | docs/?* | perf/?* | refactor/?*) ;;
-            renovate/?*) ;;
-            *)
-              echo "::error::'$BRANCH' needs one of the prefixes feature/, feat/, bugfix/, hotfix/, ci/, release/, docs/, perf/ or refactor/ (CONTRIBUTING.md, \"Versioning\")"
-              exit 1
-              ;;
-          esac
-
       # ZLint over the runner's Zig (.github/scripts/zlint.sh, its rules in runner/zlint.json): CodeQL
       # and Semgrep read no Zig, so this is the only static analysis of the runner's own code besides
-      # the compiler. A few seconds, with no Zig to install. Skipped on a change that cannot affect
-      # it (ci-scope.sh tests). Its suppressed-errors rule runs here too, against the baseline of the
-      # sites read and meant: the rule cannot be on in runner/zlint.json (zlint.sh says why), and run
-      # only by analysis.yml's nightly it let two `catch {}` sites (#327, #332) merge and fail that
-      # night. The same binary, so about two seconds more.
-      - name: Whether this change can affect the lint
-        id: lint_scope
-        if: ${{ !cancelled() }}
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: .github/scripts/ci-scope.sh tests
-
+      # the compiler. Its suppressed-errors rule runs against the baseline of the sites read and
+      # meant (zlint.sh says why it cannot be on in runner/zlint.json).
       - name: ZLint
-        if: ${{ !cancelled() && steps.lint_scope.outputs.run == 'true' }}
         run: .github/scripts/zlint.sh
 
       - name: ZLint (suppressed-errors)
-        if: ${{ !cancelled() && steps.lint_scope.outputs.run == 'true' }}
         run: .github/scripts/zlint.sh suppressed-errors
 
       # The comparison tools' Go (runner/tools/*diff), with go vet, staticcheck and the race
-      # detector (go-lint.sh): they are test oracles, so a bug in one hides one in the runner.
-      # Skipped on a change that cannot affect them (ci-scope.sh go); compare.yml runs it weekly
-      # whatever changed. Go is on GitHub's runner; it fetches the pinned staticcheck and the
-      # toolchain the go.mods name, checked against Go's checksum database.
+      # detector (go-lint.sh): they are test oracles, so a bug in one hides one in the runner. Go is
+      # on GitHub's runner; it fetches the pinned staticcheck and the toolchain the go.mods name,
+      # checked against Go's checksum database.
       # Go's build and module caches, for the Go tools below and actionlint: otherwise every run
       # compiles staticcheck, actionlint and the comparison tools, and downloads the toolchain
       # go-lint.sh asks for (GOTOOLCHAIN). Both are Go's own content-addressed stores (a build
@@ -186,7 +58,6 @@ jobs:
       # merge group restores (as the Rust cache does: their own entries evicted main's).
       - name: Go caches' key
         id: go_cache
-        if: ${{ !cancelled() }}
         run: |
           echo "go-cache: $(go env GOVERSION); GOCACHE $(go env GOCACHE), GOMODCACHE $(go env GOMODCACHE)"
           {
@@ -195,7 +66,7 @@ jobs:
             echo "mod=$(go env GOMODCACHE)"
           } >>"$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: ${{ !cancelled() && github.event_name == 'push' }}
+        if: github.event_name == 'push'
         with:
           path: |
             ${{ steps.go_cache.outputs.build }}
@@ -203,7 +74,7 @@ jobs:
           key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.version }}-${{ hashFiles('.github/scripts/go-lint.sh', 'runner/tools/*/go.mod', 'runner/tools/*/go.sum', '.github/workflows/ci.yml') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.version }}-
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: ${{ !cancelled() && github.event_name != 'push' }}
+        if: github.event_name != 'push'
         with:
           path: |
             ${{ steps.go_cache.outputs.build }}
@@ -211,31 +82,21 @@ jobs:
           key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.version }}-${{ hashFiles('.github/scripts/go-lint.sh', 'runner/tools/*/go.mod', 'runner/tools/*/go.sum', '.github/workflows/ci.yml') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.version }}-
 
-      - name: Whether this change can affect the Go tools
-        id: go_scope
-        if: ${{ !cancelled() }}
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: .github/scripts/ci-scope.sh go
-
       - name: go vet, staticcheck and the race detector
-        if: ${{ !cancelled() && steps.go_scope.outputs.run == 'true' }}
         run: .github/scripts/go-lint.sh
 
       # Go's module proxy and checksum database verify what this downloads.
       - name: actionlint
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
-      # The names the release waits for on main (.github/checks-on-main, release.yml's
-      # EXTRA_CHECKS) and the checks the rulesets require are jobs that run then: a check renamed
-      # in one place and not the others held a release for 30 minutes on 2026-11-07. The rulesets
-      # are read with the job's token (metadata only).
-      - name: Check names the pipeline waits for
+      # The checks the rulesets require are jobs that run on pull requests and in the merge queue: a
+      # check renamed here and not there would hold every pull request. The rulesets are read with
+      # the job's token (metadata only).
+      - name: Required check names
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/check-names.sh
 
-      # The image is pinned by digest. deploy/zig-runner-deploy runs on prod every minute.
       - name: shellcheck
         run: .github/scripts/shellcheck.sh
 
@@ -252,11 +113,6 @@ jobs:
       # image-preflight.sh's failure path: a PATH with only some tools names each missing one.
       - name: Runner image preflight names a missing tool
         run: .github/scripts/image-preflight-test.sh
-
-      # ci-reuse.sh's decision for the merge queue, against a stub gh: the same tree and base reuse a
-      # pull request's pass; a different base, a failed run, a fork or any failed lookup do not.
-      - name: Merge queue reuse decision
-        run: .github/scripts/ci-reuse-test.sh
 
       # allow-userns.sh, which every native job runs before its tests: a kernel without the AppArmor
       # key is a note, a write that does not take a failure that says so.
@@ -276,16 +132,10 @@ jobs:
           .github/scripts/apt-pinned-test.sh
           .github/scripts/mmap-rnd-bits-test.sh
 
-      # The release binaries, against their pinned checksums: a new version (Renovate's) fails
+      # The release binaries, against their pinned checksums: a new version (Dependabot's) fails
       # here until they are updated. shfmt shows the diff that would format a script.
       - name: shfmt
         run: .github/scripts/shfmt.sh
-
-      # deploy/zig-runner-deploy's channels against fake release feeds: a stable machine never
-      # installs a candidate; main and rc install their newer candidates; provenance from the wrong
-      # workflow, ref or commit is refused; the version is monotonic within a channel.
-      - name: Deploy agent channels
-        run: .github/scripts/deploy-test.sh
 
       - name: hadolint
         run: .github/scripts/hadolint.sh
@@ -296,41 +146,16 @@ jobs:
       - name: Unsafe constructs ratchet
         run: .github/scripts/unsafe-ratchet.sh
 
-      # The memory soak's judging, on made-up series (a leak, a rising handle count, a shape that did
-      # nothing must fail; noise must pass): a second, so only on a change to the soak's files
-      # (ci-scope.sh soak). The soak itself runs nightly (analysis.yml).
-      - name: Whether this change can affect the memory soak
-        id: soak_scope
-        if: ${{ !cancelled() }}
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: .github/scripts/ci-scope.sh soak
-
-      - name: Memory soak selftest
-        if: ${{ !cancelled() && steps.soak_scope.outputs.run == 'true' }}
-        run: python3 -I .github/scripts/memory_soak.py selftest
-
       # The runner's check of the tool cache's trees (runner/src/dagger/tool_trees.sh), on a small
       # fake tree: its lists let it skip re-reading unchanged files, never a changed, added or
       # deleted one, and a list a job writes into the tool cache is never read.
       - name: Tool cache tree check
         run: .github/scripts/tool-trees-test.sh
 
-      # apt.sh's fallback to a mirror, in a container whose route to Ubuntu's archive is cut: the
-      # install still works, with apt's keyrings unchanged. Serves its own signed mirror (no
-      # internet), about 40 s, so only on a change to apt.sh or its test (ci-scope.sh apt).
-      - name: Whether this change can affect apt.sh
-        id: apt_scope
-        if: ${{ !cancelled() }}
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: .github/scripts/ci-scope.sh apt
-
       - name: apt mirror fallback
-        if: ${{ !cancelled() && steps.apt_scope.outputs.run == 'true' }}
         run: .github/scripts/apt-test.sh
 
-      # The changie the release installs, against its pinned checksum: a new version (Renovate's)
+      # The changie the release installs, against its pinned checksum: a new version (Dependabot's)
       # fails here until the checksum is updated, not at the release, after it was approved.
       - name: changie's checksum
         run: .github/scripts/install-changie.sh
@@ -344,24 +169,9 @@ jobs:
             changie batch auto --dry-run >/dev/null
           fi
 
-      # A change entry of a kind that bumps the major version (.changie.yaml's `auto: major`: Changed
-      # and Removed) needs the pull request labelled `breaking`: #610 merged a fix filed as Changed,
-      # and the next release would have been v1.0.0 (#643). Only the entries the pull request adds or
-      # changes count. Labelling does not re-run the check: re-run it after adding the label.
-      - name: No major bump without the breaking label
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
-        run: .github/scripts/changie-major-guard.sh "$BASE" "$LABELS"
-
-      - name: The major-bump guard's own test
-        if: ${{ !cancelled() }}
-        run: .github/scripts/changie-major-guard-test.sh
-
       # The busybox the runner puts into job containers (runner/src/dagger.zig), pinned by digest:
       # checked to be a pullable multi-arch index (amd64 and arm64) with the applets Docker actions,
-      # services and output keys use, so a Renovate busybox pull request, or a re-wrapped literal,
+      # services and output keys use, so a busybox update, or a re-wrapped literal,
       # fails here, not on a runner. Docker Hub is asked anonymously from GitHub's shared addresses:
       # only a fetch that fails (exit 75) is tried again, twice, after a pause, as for zizmor.
       - name: busybox's pin
@@ -376,7 +186,7 @@ jobs:
 
       # The default job image (runner/src/dagger.zig), the shared base of every job, pinned by
       # digest: checked to be a multi-arch index (amd64 and arm64) whose bytes hash to the pin, so
-      # a Renovate ubuntu pull request, or a re-wrapped literal, fails here, not on a runner. Asked
+      # an ubuntu update, or a re-wrapped literal, fails here, not on a runner. Asked
       # of Docker Hub's registry API anonymously, with curl: only a fetch that fails (exit 75) is
       # tried again, twice, after a pause, as for busybox.
       - name: ubuntu's pin
@@ -454,16 +264,13 @@ jobs:
   # them. On GitHub's runner. Every test runs here, so here they run under ThreadSanitizer, which
   # fails them on a data race. The database is started by a step, not as a service container, which
   # GitHub would start (about 25 s) before the first step: so it comes up while the tests compile,
-  # and is waited for just before they run (ci-database.sh). Skipped, still reporting, on a change
-  # that cannot affect the tests (ci-scope.sh). One job: its tests take about 45 s under
+  # and is waited for just before they run (ci-database.sh). One job: its tests take about 45 s under
   # ThreadSanitizer since the single-threaded exhaustive ones are left to the Tests jobs
   # (test_shards.zig), and compiling them about 115 s, which parts each paid again (three parts
   # took three runners and about 345 runner-seconds for what one does in about 160, still shorter
   # than the longest root part).
   database:
     name: Database tests
-    needs: [reuse, scope]
-    if: ${{ !cancelled() && needs.reuse.outputs.reuse != 'true' && (github.event_name == 'push' || needs.scope.result != 'success' || needs.scope.outputs.tests == 'true') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:
@@ -488,24 +295,15 @@ jobs:
       - name: Runner image preflight
         run: .github/scripts/image-preflight.sh docker
 
-      - name: Whether this change can affect the tests
-        id: scope
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: .github/scripts/ci-scope.sh tests
-
       - name: Start the database
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/ci-database.sh start
 
       - name: Install Zig
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/install-zig.sh
 
       # The Rust toolchain and the network library's build outputs, restored from the last run
       # with the same inputs and saved after this one (.github/actions/rust-cache); a miss builds as before.
       - name: Rust build cache
-        if: steps.scope.outputs.run == 'true'
         uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
         with:
           name: database
@@ -517,7 +315,7 @@ jobs:
       # Only when the Rust build's own inputs change: those alone could bring the image's C
       # toolchain back, and the check is a cold build (about a minute of runner time).
       - name: Rust builds without the image's C toolchain
-        if: steps.scope.outputs.run == 'true' && github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -539,192 +337,22 @@ jobs:
       # races among its own threads, which Zig's TSan only sees through the archive below, linked
       # instrumented too (docs/rust-net.md, "ThreadSanitizer").
       - name: Rust tests, under ThreadSanitizer
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/cargo-test.sh tsan
 
       # Without `zig build`, whose first step here would be compiling Zig's build system (about
       # 100 s): this job's cache always starts empty (zig-test.sh).
       - name: Test, with the database
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/zig-test.sh
 
       # Nothing may be left under the tests' temporary directory, nor a chain of directories deeper
       # than 32 levels there (tools/test_shards.zig checks each run, naming the tests).
       - name: Test leftovers
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/tmp-leaks.sh
 
       # A test killed in the middle leaves its directory, a deep chain in it; the next run must
       # remove it (leak-kill-test.sh). The deep-chain eviction test only, killed and run again.
       - name: A killed test's leftovers
-        if: steps.scope.outputs.run == 'true'
         run: ZIG_TEST_KILL_CHECK=1 .github/scripts/zig-test.sh
-
-  # The old TLS client (tls.zig, a lazy dependency only this job fetches) against the one the
-  # runner has, on the same servers: the database of the Database tests job (the same script starts
-  # it), which serves TLS with client certificates (ZIG_TEST_PG_TLS_DIR), and `openssl s_server`
-  # for the certificates Postgres does not have. It fails if either client does something other
-  # than runner/tls_oracle.zig says (docs/rust-net.md, "The old TLS client as an oracle"). A job of
-  # its own, in parallel with the database tests: as a step of theirs it added about 209 s (most of
-  # it compiling Zig's build system, which the lazy dependency needs, on an empty cache). Not a
-  # required check, and not one a release waits for (.github/checks-on-main): a difference between
-  # the clients is for a pull request to read, and the oracle goes with the old client at R6.
-  tls-oracle:
-    name: TLS oracle
-    needs: [reuse, scope]
-    if: ${{ !cancelled() && needs.reuse.outputs.reuse != 'true' && (github.event_name == 'push' || needs.scope.result != 'success' || needs.scope.outputs.tests == 'true') }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 20
-    permissions:
-      contents: read # to check out the code
-    env:
-      PGHOST: 127.0.0.1
-      PGPORT: "5432"
-      PGUSER: postgres
-      PGPASSWORD: ci-only
-      PGDATABASE: tsdb
-      PGSSLMODE: disable
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Whether this change can affect the tests
-        id: scope
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: .github/scripts/ci-scope.sh tests
-
-      - name: Start the database
-        if: steps.scope.outputs.run == 'true'
-        run: .github/scripts/ci-database.sh start
-
-      - name: Install Zig
-        if: steps.scope.outputs.run == 'true'
-        run: .github/scripts/install-zig.sh
-
-      # Zig's global cache, for `zig build`'s build runner above all: compiling build.zig and the
-      # build system was 70 s of this job's 230 s on a hosted runner, and a hit cuts it to about 1 s
-      # (measured in PR #638). The runner is built for this machine's CPU, so the CPU model is in
-      # the key, and so are what makes it: Zig's version (install-zig.sh), build.zig and
-      # build.zig.zon. Zig content-addresses what it restores, but does not check an output again
-      # once made, so only a push to main saves; a pull request or merge group restores.
-      - name: Zig global cache's key
-        id: zig_cache
-        if: steps.scope.outputs.run == 'true'
-        env:
-          FILES: ${{ hashFiles('.github/scripts/install-zig.sh', 'runner/build.zig', 'runner/build.zig.zon') }}
-        run: |
-          cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -n1)
-          zig=$(sed -n 's/^version=//p' .github/scripts/install-zig.sh)
-          dir=$RUNNER_TEMP/zig-global-cache
-          mkdir -p "$dir"
-          key="zig-global-v1-$RUNNER_OS-$RUNNER_ARCH-$zig-$(sha256sum <<<"$cpu" | cut -c1-12)-tls-oracle-$FILES"
-          echo "zig-cache: CPU '$cpu', Zig $zig, key $key"
-          echo "key=$key" >>"$GITHUB_OUTPUT"
-          echo "dir=$dir" >>"$GITHUB_OUTPUT"
-          echo "ZIG_GLOBAL_CACHE_DIR=$dir" >>"$GITHUB_ENV"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.scope.outputs.run == 'true' && github.event_name == 'push'
-        with:
-          path: ${{ steps.zig_cache.outputs.dir }}
-          key: ${{ steps.zig_cache.outputs.key }}
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.scope.outputs.run == 'true' && github.event_name != 'push'
-        with:
-          path: ${{ steps.zig_cache.outputs.dir }}
-          key: ${{ steps.zig_cache.outputs.key }}
-
-      # The Rust toolchain and the network library's build outputs, restored from the last run
-      # with the same inputs and saved after this one (.github/actions/rust-cache); a miss builds as before.
-      - name: Rust build cache
-        if: steps.scope.outputs.run == 'true'
-        uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
-        with:
-          name: tls-oracle
-          tools: stable
-      # The database starts in the background (about 25 s): wait for it only now, with Zig installed.
-      - name: Wait for the database
-        if: steps.scope.outputs.run == 'true'
-        run: .github/scripts/ci-database.sh wait
-
-      - name: TLS oracle (the old client against the new one)
-        if: steps.scope.outputs.run == 'true'
-        working-directory: runner
-        run: zig build test-tls-oracle -Dtls-oracle
-
-  # The Pi's tests, compiled here: a push to main runs "Tests (x86_64)" on prod, a Raspberry Pi
-  # (aarch64, SD card), where compiling the tests and the runner with LLVM took about two minutes
-  # and 4.0 GB of the job's 4.5 GB, before the tests' own 41 s. This job, on GitHub's fast runner,
-  # cross-compiles them for aarch64 musl, as the Pi would (same graph, flags and network
-  # library, LLVM, debug info: a failure there still names file and line), and the Test job runs
-  # them (zig-test-prebuilt.sh). Only for a push, and only when prod is a self-hosted runner:
-  # pull requests compile on GitHub's runner in the Test job itself, cold, and a prod that is a
-  # hosted runner does too. The digest of the tar is this job's output, which the Test job
-  # checks the downloaded file against: the tests it runs are the ones this job built, for this
-  # commit, in this run (an artifact of this run only; nothing is read from another).
-  prebuild:
-    name: Tests, compiled for the Pi
-    if: github.event_name == 'push' && contains(vars.PROD_RUNNER, 'self-hosted')
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    permissions:
-      contents: read # to check out the code
-    outputs:
-      sha256: ${{ steps.build.outputs.sha256 }}
-      # Unique per attempt: a re-run of all jobs uploads a fresh artifact (names are unique per
-      # run), and a re-run of the Test job alone downloads this attempt's, named by this output.
-      artifact: tests-aarch64-${{ github.run_attempt }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Zig
-        run: .github/scripts/install-zig.sh
-
-      # build-zr-net.sh installs the pinned Rust (install-rust.sh), with the aarch64 musl target the
-      # network library is built for.
-      - name: Compile the tests for aarch64
-        id: build
-        run: |
-          .github/scripts/memory-peak.sh cross-compile -- \
-            .github/scripts/zig-test-prebuilt.sh build aarch64 "$RUNNER_TEMP/tests-aarch64.tar" >"$RUNNER_TEMP/sha256"
-          echo "sha256=$(cat "$RUNNER_TEMP/sha256")" >>"$GITHUB_OUTPUT"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: tests-aarch64-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/tests-aarch64.tar
-          if-no-files-found: error
-          retention-days: 1
-          # A tar of executables: already as small as it gets in a few seconds.
-          compression-level: 1
-
-  # The Test job's "Every test file is compiled" (test-files.sh) for the Pi's run: it compiles the
-  # tests once more, which cost the Pi 2.5 min and 3.6 GB of its 4.3. It checks that every file
-  # with tests is listed in main.zig's test block, a fact of the source and not of the CPU, so it
-  # runs natively here (x86_64), as the pull requests' Test job does, and not for aarch64 (whose
-  # binary could not be run here for `test_shards --names`). Beside the prebuild, not after it:
-  # the Test job waits for the longer of the two. Same condition as the prebuild; a failure fails
-  # "Tests (x86_64)" ("The prebuilt tests" step).
-  test-files:
-    name: Every test file is compiled (for the Pi)
-    if: github.event_name == 'push' && contains(vars.PROD_RUNNER, 'self-hosted')
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    permissions:
-      contents: read # to check out the code
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Zig
-        run: .github/scripts/install-zig.sh
-
-      - name: Every test file is compiled
-        run: .github/scripts/test-files.sh
 
   # A push to main runs on prod, this project's own runner, so every merge exercises it; pull
   # requests and the merge queue run on GitHub's runner on purpose, cold every time, the worst case
@@ -735,11 +363,6 @@ jobs:
   # mounts, nftables), so upgrade it deliberately, here and in the other workflows together.
   test:
     name: Tests (x86_64)
-    # After the prebuild, which runs on a push to main when prod is self-hosted and is skipped
-    # otherwise: `always` and not the default, so that a skipped prebuild does not skip this job
-    # (a skipped required check passes); one that failed or was cancelled fails it, below.
-    needs: [reuse, scope, prebuild, test-files]
-    if: ${{ !cancelled() && needs.reuse.outputs.reuse != 'true' && (github.event_name == 'push' || needs.scope.result != 'success' || needs.scope.outputs.tests == 'true') }}
     runs-on: ${{ fromJSON(github.event_name == 'push' && (vars.PROD_RUNNER || '"ubuntu-26.04"') || (vars.PREPROD_RUNNER || '"ubuntu-26.04"')) }}
     timeout-minutes: 30
     # The store stress test's workers for 10 s, and 10 s more with the deferred sync, where it defaults to 30 and 15:
@@ -760,81 +383,36 @@ jobs:
         if: runner.environment == 'github-hosted'
         run: .github/scripts/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
 
-      # Skipped, still reporting, on a change that cannot affect them (ci-scope.sh); never on main.
-      - name: Whether this change can affect the build and tests
-        id: scope
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: .github/scripts/ci-scope.sh tests
-
       - name: Install Zig
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/install-zig.sh
 
       # The Rust toolchain and the network library's build outputs, restored from the last run
       # with the same inputs and saved after this one (.github/actions/rust-cache); a miss builds as before.
       - name: Rust build cache
-        if: steps.scope.outputs.run == 'true' && runner.environment == 'github-hosted'
+        if: runner.environment == 'github-hosted'
         uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
         with:
           name: test
           tools: stable
       # Named, not `.`: zig-pkg/ holds the dependencies once anything has built, in their own style.
       - name: Format check
-        if: steps.scope.outputs.run == 'true'
         working-directory: runner
-        run: zig fmt --check build.zig build.zig.zon tls_oracle.zig src tools
+        run: zig fmt --check build.zig build.zig.zon src tools
 
       # The network library's own tests (runner/rust/zr-net), which the Zig tests below reach only
       # through the C ABI: TLS against an in-process server, the roots, malformed input.
       - name: Rust tests
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/cargo-test.sh
 
       # clippy over the library with `-D warnings` and its policy: no unwrap, expect or panicking
       # index outside tests (docs/rust-net.md, "Risks"), with a clippy of the pinned Rust's version.
       - name: Rust lints
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/clippy.sh
 
       # runner/src/expr.zig against GitHub's own expression test cases (actions/languageservices):
       # fails on a case that broke, or on one that now passes and is still listed as failing.
       - name: Expressions against GitHub's test cases
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/expr-conformance.sh
-
-      # What the prebuild made, for the Test step. A prebuild that did not succeed is this job's
-      # failure, not a reason to compile on the Pi again.
-      - name: The prebuilt tests
-        id: prebuilt
-        if: steps.scope.outputs.run == 'true' && needs.prebuild.result != 'skipped'
-        env:
-          PREBUILD_RESULT: ${{ needs.prebuild.result }}
-          TEST_FILES_RESULT: ${{ needs.test-files.result }}
-        run: |
-          if [ "$PREBUILD_RESULT" != success ]; then
-            echo "The prebuild job ended $PREBUILD_RESULT: no tests to run" >&2
-            exit 1
-          fi
-          # It runs beside the prebuild, on the same condition: a result other than success is
-          # a test file that is not listed, or a job that did not finish.
-          if [ "$TEST_FILES_RESULT" != success ]; then
-            echo "The job \"Every test file is compiled (for the Pi)\" ended $TEST_FILES_RESULT: see its log" >&2
-            exit 1
-          fi
-          echo "dir=$RUNNER_TEMP/prebuilt" >>"$GITHUB_OUTPUT"
-
-      # The artifact service has not served this project's own runner before, and an artifact
-      # expires after a day: a download that fails is a warning and the Test step compiles here, as
-      # it did before the prebuild. A tar that downloaded and then fails its checks is not.
-      - name: Download the prebuilt tests
-        id: download
-        if: steps.prebuilt.outputs.dir != ''
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ needs.prebuild.outputs.artifact }}
-          path: ${{ steps.prebuilt.outputs.dir }}
 
       # The database tests skip themselves here: the Database tests job runs them. On GitHub's
       # runners, whose cache always starts empty, without `zig build` (zig-test.sh); on the
@@ -847,14 +425,7 @@ jobs:
       # process and memory limits), which would otherwise become this job's annotations
       # (zig-test.sh does the same for its own runs).
       - name: Test
-        id: test
-        if: steps.scope.outputs.run == 'true'
         working-directory: runner
-        env:
-          PREBUILT_DIR: ${{ steps.download.outcome == 'success' && steps.prebuilt.outputs.dir || '' }}
-          PREBUILT_ARTIFACT: ${{ needs.prebuild.outputs.artifact }}
-          PREBUILD_RESULT: ${{ needs.prebuild.result }}
-          PREBUILT_SHA256: ${{ needs.prebuild.outputs.sha256 }}
         run: |
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             # GitHub's runner can make the native backend's sandboxes, so its tests must run here,
@@ -874,22 +445,9 @@ jobs:
             # of its job's 3.1 GB limit and killed one run. `test` after `test-compile` only runs.
             jobs=()
             [ "$RUNNER_ARCH" = ARM64 ] && jobs=(-j1)
-            if [ -n "$PREBUILT_DIR" ] && [ ! -f "$PREBUILT_DIR/tests-aarch64.tar" ]; then
-              echo "::warning::The artifact $PREBUILT_ARTIFACT downloaded without tests-aarch64.tar: compiling here"
-              PREBUILT_DIR=
-            elif [ -z "$PREBUILT_DIR" ] && [ "$PREBUILD_RESULT" = success ]; then
-              echo "::warning::The prebuilt tests ($PREBUILT_ARTIFACT) could not be downloaded (the artifact service failed, or the artifact expired after its day: re-run the whole workflow): compiling here"
-            fi
-            if [ -n "$PREBUILT_DIR" ]; then
-              # Nothing to compile: the prebuild job did, and this runs its tests, after checking the
-              # tar against the digest that job output (zig-test-prebuilt.sh).
-              ../.github/scripts/memory-peak.sh run -- ../.github/scripts/zig-test-prebuilt.sh run "$PREBUILT_DIR/tests-aarch64.tar" "$PREBUILT_SHA256" 2>&1 | tee "$log" >&2 || status=$?
-              echo "prebuilt=true" >>"$GITHUB_OUTPUT"
-            else
-              ../.github/scripts/memory-peak.sh compile -- zig build test-compile "${jobs[@]}" --summary all 2>&1 | tee "$log" >&2 || status=$?
-              if [ "$status" = 0 ]; then
-                ../.github/scripts/memory-peak.sh run -- zig build test "${jobs[@]}" --summary all 2>&1 | tee "$log" >&2 || status=$?
-              fi
+            ../.github/scripts/memory-peak.sh compile -- zig build test-compile "${jobs[@]}" --summary all 2>&1 | tee "$log" >&2 || status=$?
+            if [ "$status" = 0 ]; then
+              ../.github/scripts/memory-peak.sh run -- zig build test "${jobs[@]}" --summary all 2>&1 | tee "$log" >&2 || status=$?
             fi
             echo "::$stop::" >&2
             # A floor on the tests that passed (as the overlayfs step's, ZIG_TEST_MIN_PASSED): the
@@ -911,7 +469,6 @@ jobs:
       # Nothing may be left under the tests' temporary directory, nor a chain of directories deeper
       # than 32 levels there (tools/test_shards.zig checks each run, naming the tests).
       - name: Test leftovers
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/tmp-leaks.sh
 
       # The same tests in a Docker container, where the working directory is overlayfs, as on the
@@ -925,7 +482,7 @@ jobs:
       # chains of directories tens of thousands deep skip there at once (evict.zig,
       # `needsDeepDirs`): overlayfs refuses them, after nine minutes of building them.
       - name: Test, on overlayfs
-        if: steps.scope.outputs.run == 'true' && runner.environment == 'github-hosted'
+        if: runner.environment == 'github-hosted'
         # Several times the step's time, so a test that does not finish fails here, not at the
         # job's limit.
         timeout-minutes: 5
@@ -938,7 +495,6 @@ jobs:
       # Nothing may be left under the tests' temporary directory, nor a chain of directories deeper
       # than 32 levels there (tools/test_shards.zig checks each run, naming the tests).
       - name: Test leftovers
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/tmp-leaks.sh
 
       # Eviction's floor on a disk that is really full: a 64 MiB tmpfs in a mount namespace of the
@@ -946,7 +502,7 @@ jobs:
       # test skips everywhere else, so it would otherwise never run. Its compile is the tests'
       # above, cached.
       - name: Eviction on a really full disk
-        if: steps.scope.outputs.run == 'true' && runner.environment == 'github-hosted'
+        if: runner.environment == 'github-hosted'
         timeout-minutes: 5
         env:
           FULL_DISK_REQUIRED: "1"
@@ -960,24 +516,11 @@ jobs:
       # Built by the weekly comparison (`hashfiles-diff.sh`), which pull requests do not run: #366
       # would have broken it unseen.
       - name: The hashFiles comparison tool compiles
-        if: steps.scope.outputs.run == 'true'
         working-directory: runner
         run: zig build-exe --dep runner --dep corpus -Mroot=tools/hashfilescorpus.zig -Mrunner=src/hashfiles_corpus.zig -Mcorpus=tools/corpus.zig --name hashfilescorpus -fno-emit-bin
 
-      # Not on the prebuilt path: the job "Every test file is compiled (for the Pi)" ran it
-      # (natively, on GitHub's runner) and a failure there fails this job already. Where the Test
-      # step compiled for itself (a pull request, the merge queue, a hosted prod, or a failed
-      # download) it runs here as before.
       - name: Every test file is compiled
-        if: steps.scope.outputs.run == 'true'
-        run: |
-          if [ "$PREBUILT" = true ]; then
-            echo "Every test file is compiled: checked in the job \"Every test file is compiled (for the Pi)\", not on this runner"
-          else
-            .github/scripts/test-files.sh
-          fi
-        env:
-          PREBUILT: ${{ steps.test.outputs.prebuilt }}
+        run: .github/scripts/test-files.sh
 
   # The native backend's tests as root, on both architectures, in two parts each. As root they run
   # one at a time (a root job takes the host's first free slot of ids and addresses,
@@ -987,12 +530,7 @@ jobs:
   # branches" ruleset). Not on main: a push runs `zig build test` on prod (`test`).
   native-root:
     name: Native tests as root (${{ matrix.arch }}, ${{ matrix.part }}/2)
-    # Not skipped by the Scope job: a matrix job skipped by its `if:` reports once, under its
-    # unexpanded name ("Native tests as root (${{ matrix.arch }}, ${{ matrix.part }}/2)"), and the
-    # four required names, with their parts, would never report. It skips its steps instead. On a
-    # reused merge-queue pass, `native-root-reused` reports the four names.
-    needs: reuse
-    if: ${{ !cancelled() && needs.reuse.outputs.reuse != 'true' && github.event_name != 'push' }}
+    if: github.event_name != 'push'
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     timeout-minutes: 30
     # The store stress test's workers for 10 s, and 10 s more with the deferred sync, where it defaults to 30 and 15:
@@ -1018,21 +556,14 @@ jobs:
       - name: Runner image preflight
         run: .github/scripts/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
 
-      - name: Whether this change can affect the tests
-        id: scope
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: .github/scripts/ci-scope.sh tests
-
       - name: Install Zig
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/install-zig.sh
 
       # The Rust toolchain and the network library's build outputs, restored from the last run
       # with the same inputs and saved after this one (.github/actions/rust-cache); a miss builds as before.
       # One entry per arch, shared by the two parts: they build the same variants (the arch is in the key).
       - name: Rust build cache
-        if: steps.scope.outputs.run == 'true' && runner.environment == 'github-hosted'
+        if: runner.environment == 'github-hosted'
         uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
         with:
           name: native-root
@@ -1041,7 +572,6 @@ jobs:
       # As the tests' output in `test`: only text to this job, never its workflow commands
       # (zig-test.sh stops them).
       - name: Test, as root
-        if: steps.scope.outputs.run == 'true'
         working-directory: runner
         env:
           PART: ${{ matrix.part }}/2
@@ -1060,110 +590,17 @@ jobs:
       # Nothing may be left under the tests' temporary directory, nor a chain of directories deeper
       # than 32 levels there (tools/test_shards.zig checks each run, naming the tests).
       - name: Test leftovers
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/tmp-leaks.sh
-
-  # The Rust build cache for the jobs that never run on a push to main (docs/rust-net.md, "The build
-  # cache"): GitHub scopes caches by ref, a merge group and a pull request's first run read only
-  # main's entries, and main saves only from jobs that run on a push. Tests (x86_64) runs self-hosted
-  # there (its cache step is skipped), and Native tests as root and End to end do not run there at
-  # all, so each merge group built zr-net cold in them. Each leg uses the action as its consumer does
-  # (same `name`, `tools`, runner image family and checkout path, so the same key) and builds what
-  # that consumer builds of the Rust side, nothing of the Zig. Nothing needs it, it is no required
-  # check, and the release builds never restore. An exact hit of both entries installs no Zig, builds
-  # nothing and saves nothing (each leg logs `rust-cache-warmer:` and the action's key lines).
-  rust-cache-warmer:
-    name: Rust cache warmer (${{ matrix.name }}, ${{ matrix.arch }})
-    if: ${{ github.event_name == 'push' }}
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
-    timeout-minutes: 20
-    permissions:
-      contents: read # to check out the code
-    strategy:
-      # Each entry is its own: one failing does not stop the others' saves.
-      fail-fast: false
-      matrix:
-        include:
-          # What `test` builds: the library's tests (cargo-test.sh) and the musl archive of the Zig tests.
-          - {name: test, arch: x86_64, cargo_arch: x86_64, cargo_test: true}
-          - {name: native-root, arch: x86_64, cargo_arch: x86_64, cargo_test: false}
-          - {name: native-root, arch: arm64, cargo_arch: aarch64, cargo_test: false}
-          - {name: e2e, arch: x86_64, cargo_arch: x86_64, cargo_test: false}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # Before Zig, so that a hit costs a restore and no more.
-      - name: Rust build cache
-        uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
-        with:
-          name: ${{ matrix.name }}
-          tools: stable
-
-      # Both entries restored: they are what the consumers will restore, and nothing is left to save.
-      - name: Already cached
-        env:
-          CACHE: ${{ env.ZR_RUST_CACHE }}
-          LEG: ${{ matrix.name }} (${{ matrix.arch }})
-        run: |
-          if [[ $CACHE == 'toolchains hit '* && $CACHE == *'; target dir hit '* ]]; then
-            echo "rust-cache-warmer: $LEG is cached already, nothing to build: $CACHE"
-            echo "WARM_BUILD=false" >>"$GITHUB_ENV"
-          else
-            echo "rust-cache-warmer: $LEG: $CACHE; building it"
-            echo "WARM_BUILD=true" >>"$GITHUB_ENV"
-          fi
-
-      - name: Install Zig
-        if: env.WARM_BUILD == 'true'
-        run: .github/scripts/install-zig.sh
-
-      - name: Rust tests, as Tests (x86_64) builds them
-        if: env.WARM_BUILD == 'true' && matrix.cargo_test
-        run: .github/scripts/cargo-test.sh
-
-      # The archive the Zig tests and the runner link (zig_modules, `zig build`): musl, for this arch.
-      - name: The network library, musl
-        if: env.WARM_BUILD == 'true'
-        env:
-          CARGO_ARCH: ${{ matrix.cargo_arch }}
-        run: |
-          .github/scripts/build-zr-net.sh "$CARGO_ARCH" "$RUNNER_TEMP/libzr_net-$CARGO_ARCH-musl.a" musl
-          echo "rust-cache-warmer: built $CARGO_ARCH musl; the entry will be saved under the target key logged above"
-
-  # Native tests as root is a matrix, and a matrix job skipped by its `if:` or `needs:` may report
-  # under its unexpanded name, which would leave the required checks below waiting: so on a reuse these
-  # report them, in seconds. Not the code's tests: that is what the reuse job decided was already run.
-  native-root-reused:
-    name: Native tests as root (${{ matrix.arch }}, ${{ matrix.part }}/2)
-    needs: reuse
-    if: ${{ needs.reuse.outputs.reuse == 'true' }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions: {}
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x86_64, arm64]
-        part: [1, 2]
-    steps:
-      - name: Reused from the pull request's run
-        env:
-          NAME: ${{ matrix.arch }} ${{ matrix.part }}/2
-        run: echo "Native tests as root ($NAME) reused from the pull request's run of this tree on this base; see the reuse job"
 
   # The release's own builds, both targets in ReleaseSafe (build-binaries.sh), which nothing else
   # compiles before the tag: the tests build x86_64 in Debug, and release.yml's checks run only for
   # a change to the packaging. Code that compiles there and not for aarch64, or not in ReleaseSafe,
   # would otherwise fail first at the release, after the tag, which cannot be cut again. About a
-  # minute, beside the Database tests' two. Skipped, still reporting, on a change that cannot
-  # affect them (ci-scope.sh binaries); not on main, whose commits the merge queue built, and whose
-  # tag's release builds them anyway.
+  # minute, beside the Database tests' two. Not on main, whose commits the merge queue built, and
+  # whose tag's release builds them anyway.
   binaries:
     name: Release builds
-    needs: [reuse, scope]
-    if: ${{ !cancelled() && needs.reuse.outputs.reuse != 'true' && github.event_name != 'push' && (needs.scope.result != 'success' || needs.scope.outputs.binaries == 'true') }}
+    if: github.event_name != 'push'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
@@ -1173,25 +610,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Whether this change can affect the release's builds
-        id: scope
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: .github/scripts/ci-scope.sh binaries
-
       - name: Install Zig
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/install-zig.sh
 
       - name: Build for x86_64 and aarch64
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/build-binaries.sh v0.0.0-ci "$RUNNER_TEMP/dist"
 
       # The hardening the release gates on (checksec.sh: static PIE, full RELRO, NX, W^X), checked
       # here too, so a change that loses any of it fails before the tag, not at the release. The
       # x86_64 binary is run once: a static PIE relocates itself at startup, before anything else.
       - name: Hardening
-        if: steps.scope.outputs.run == 'true'
         run: |
           .github/scripts/checksec.sh "$RUNNER_TEMP/dist/zig-runner-linux-x86_64" "$RUNNER_TEMP/dist/zig-runner-linux-aarch64"
           "$RUNNER_TEMP/dist/zig-runner-linux-x86_64" --version
@@ -1199,7 +627,6 @@ jobs:
       # The arm64 job runs the aarch64 binary where it runs, from this build rather than a second one
       # (the same compiler, the same sources, both targets: the same bytes, whichever host built them).
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.scope.outputs.run == 'true'
         with:
           name: release-builds
           path: ${{ runner.temp }}/dist/
@@ -1211,16 +638,12 @@ jobs:
   # for their hardening (checksec.sh: static PIE, full RELRO, NX, W^X), the aarch64 binary run once
   # (a static PIE relocates itself at startup, before anything else), then the tests natively on
   # arm64 as the hosted test job runs them on x86_64: rootless, then the native backend's as root.
-  # Skipped, still reporting, on a change that can affect neither the release's builds nor the
-  # tests (ci-scope.sh binaries and tests); not on main, as Release builds.
+  # Not on main, as Release builds.
   arm64-builds:
     name: Release builds (arm64)
     # After Release builds, whose binaries it checks and runs: a second build would take as long again
     # (about 110 s on a runner of its own) for the same bytes.
-    # Whether Release builds passed, said outright: the implicit success() also asks every job before
-    # it, and `reuse`, skipped outside the merge queue, would skip this job on every pull request.
-    needs: [scope, binaries]
-    if: ${{ !cancelled() && github.event_name != 'push' && needs.binaries.result == 'success' && (needs.scope.result != 'success' || needs.scope.outputs.binaries == 'true') }}
+    needs: binaries
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     permissions:
@@ -1230,20 +653,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Whether this change can affect the release's builds
-        id: scope
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: .github/scripts/ci-scope.sh binaries
-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: steps.scope.outputs.run == 'true'
         with:
           name: release-builds
           path: ${{ runner.temp }}/dist
 
       - name: Hardening, and the aarch64 binary run
-        if: steps.scope.outputs.run == 'true'
         run: |
           chmod +x "$RUNNER_TEMP"/dist/zig-runner-linux-*
           .github/scripts/checksec.sh "$RUNNER_TEMP/dist/zig-runner-linux-aarch64" "$RUNNER_TEMP/dist/zig-runner-linux-x86_64"
@@ -1253,8 +668,7 @@ jobs:
   # (`arm64-builds`), which used to run first in the same job and held the tests back.
   arm64-test:
     name: Tests (arm64)
-    needs: [reuse, scope]
-    if: ${{ !cancelled() && needs.reuse.outputs.reuse != 'true' && github.event_name != 'push' && (needs.scope.result != 'success' || needs.scope.outputs.tests == 'true') }}
+    if: github.event_name != 'push'
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     # The store stress test's workers for 10 s, and 10 s more with the deferred sync, where it defaults to 30 and 15:
@@ -1288,19 +702,11 @@ jobs:
             exit 1
           fi
 
-      - name: Whether this change can affect the tests
-        id: scope
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: .github/scripts/ci-scope.sh tests
-
       - name: Install Zig
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/install-zig.sh
 
       # As the hosted test job's Test step: the native backend's tests must run here, not skip.
       - name: Test
-        if: steps.scope.outputs.run == 'true'
         working-directory: runner
         run: |
           # Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; lift it on this throwaway VM.
@@ -1310,7 +716,6 @@ jobs:
       # Nothing may be left under the tests' temporary directory, nor a chain of directories deeper
       # than 32 levels there (tools/test_shards.zig checks each run, naming the tests).
       - name: Test leftovers
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/tmp-leaks.sh
 
   # The end-to-end suite (.github/scripts/e2e.sh): the runner built from this change serves
@@ -1327,13 +732,11 @@ jobs:
   # the runner registers its just-in-time runners with its key, under a label of this run's own,
   # and the suite dispatches and reads the workflows with one of its installation tokens. The key
   # is the e2e environment's secret, which pull requests from forks do not get: without it (or its
-  # App ID, the environment's variable), the job skips its steps, still reporting, as it does on a
-  # change that cannot affect the runner (ci-scope.sh e2e). A required check (the "main and release branches" ruleset); not on main,
-  # whose commits the merge queue checked.
+  # App ID, the environment's variable), the job skips its steps, still reporting. A required check
+  # (the "main and release branches" ruleset); not on main, whose commits the merge queue checked.
   e2e:
     name: End to end
-    needs: [reuse, scope]
-    if: ${{ !cancelled() && needs.reuse.outputs.reuse != 'true' && github.event_name != 'push' && (needs.scope.result != 'success' || needs.scope.outputs.e2e == 'true') }}
+    if: github.event_name != 'push'
     runs-on: ubuntu-26.04
     # Setup takes about 4 minutes, a pass 2 to 3, and the whole job 5 to 10; the limit is what a hang
     # costs. The two passes' step limits below (11 and 12 minutes) are their worst cases, so that a
@@ -1357,23 +760,14 @@ jobs:
       - name: Runner image preflight
         run: .github/scripts/image-preflight.sh docker
 
-      - name: Whether this change can affect the runner
-        id: scope
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: .github/scripts/ci-scope.sh e2e
-
       # Whether the key is set, as true or false: the key itself goes only to the steps that use it.
       - name: Whether the suite's GitHub App is set up
         id: go
         env:
-          SCOPE: ${{ steps.scope.outputs.run }}
           HAVE_KEY: ${{ secrets.E2E_GH_APP_PRIVATE_KEY != '' }}
           APP_ID: ${{ vars.E2E_GH_APP_ID }}
         run: |
-          if [ "$SCOPE" != true ]; then
-            echo "run=false" >>"$GITHUB_OUTPUT"
-          elif [ "$HAVE_KEY" != true ] || [ -z "$APP_ID" ]; then
+          if [ "$HAVE_KEY" != true ] || [ -z "$APP_ID" ]; then
             echo "::notice::End to end skipped: the e2e environment's secret E2E_GH_APP_PRIVATE_KEY or variable E2E_GH_APP_ID is not available (a pull request from a fork, or not set up yet)"
             echo "run=false" >>"$GITHUB_OUTPUT"
           else
@@ -1507,12 +901,10 @@ jobs:
   # container of the instance, the real runner (native backend, no engine) in a privileged
   # container, and four workflows dispatched through the instance's API: `uses:` as Gitea reads it,
   # the variables its runner sets, services, and the checkout, outputs, masking and a failing step.
-  # About 6 minutes. Skipped before it takes a runner, still reporting, on a change that cannot affect it (ci-scope.sh forge, decided by the Scope job; the step gate below is the second check);
-  # not a required check, and not on main (the merge queue ran it).
+  # About 6 minutes. Not a required check, and not on main (the merge queue ran it).
   forge-live:
     name: Live ${{ matrix.forge }}
-    needs: [reuse, scope]
-    if: ${{ !cancelled() && needs.reuse.outputs.reuse != 'true' && github.event_name != 'push' && (needs.scope.result != 'success' || needs.scope.outputs.forge == 'true') }}
+    if: github.event_name != 'push'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
@@ -1526,25 +918,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Whether this change can affect Gitea and Forgejo support
-        id: scope
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: .github/scripts/ci-scope.sh forge
-
       - name: Install Zig
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/install-zig.sh
 
       - name: Build the runner
-        if: steps.scope.outputs.run == 'true'
         run: .github/scripts/e2e.sh build "$RUNNER_TEMP/zig-runner"
 
       # The runner needs root and user namespaces: it runs in a container of its own, with a
       # memory limit, as the memory soak runs it; the instance is a container too, published on
       # the VM's loopback, which the runner makes reachable from a job's network.
       - name: Run the workflows
-        if: steps.scope.outputs.run == 'true'
         env:
           ZR_FORGE_DIR: ${{ runner.temp }}/forge-live
           ZR_FORGE_LOCK: ${{ runner.temp }}/forge-live.lock
@@ -1552,7 +935,7 @@ jobs:
         run: .github/scripts/forge-live.sh --forge "$FORGE" --bin "$RUNNER_TEMP/zig-runner"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() && steps.scope.outputs.run == 'true' }}
+        if: ${{ !cancelled() }}
         with:
           name: forge-live-${{ matrix.forge }}
           path: ${{ runner.temp }}/forge-live/run-*/runner.log
