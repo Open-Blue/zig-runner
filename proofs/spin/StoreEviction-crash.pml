@@ -1,6 +1,6 @@
 /* Safety across a machine's crash: two runners, a volume and a tree, a job each, a process crash,
  * the crash, and a job each after it.
- * Written from proofs/tla/StoreEviction-crash.cfg by proofs/spin/cfg.py: change the .cfg, not this.
+ * Written from proofs/spin/cfg/StoreEviction-crash.cfg by proofs/spin/cfg.py: change the .cfg, not this.
  * spin-states: 7379840 */
 #define NP 2
 #define ROUNDS 1

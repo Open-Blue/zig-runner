@@ -1,6 +1,6 @@
 /* A mutant SPIN must fail: PassGoesOn. A pass that ends at a dead tree it cannot remove: a job that can
  * make one stops eviction in every area.
- * Written from proofs/tla/StoreEviction-stuck-stops.cfg by proofs/spin/cfg.py: change the .cfg, not this. */
+ * Written from proofs/spin/cfg/StoreEviction-stuck-stops.cfg by proofs/spin/cfg.py: change the .cfg, not this. */
 #define NP 3
 #define ROUNDS 1
 #define MAXCRASH 1

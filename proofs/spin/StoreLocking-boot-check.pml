@@ -1,7 +1,7 @@
 /* What the check after a boot is for. Without the publish's sync, a crash leaves entries that
  * validate over a tree the disk lost: no job may take one, as the first job of the boot evicts it
  * and the others wait for it. The mutant below is this with the check taken away.
- * Written from proofs/tla/StoreLocking-boot-check.cfg by proofs/spin/cfg.py: change the .cfg, not this.
+ * Written from proofs/spin/cfg/StoreLocking-boot-check.cfg by proofs/spin/cfg.py: change the .cfg, not this.
  * spin-states: 382280 */
 #define NP 2
 #define NSK 1

@@ -1,6 +1,6 @@
 /* Safety as the code has it: three runners, a volume and a tree, one job each and a collect, a process
  * crash. A machine's crash is StoreEviction-crash.cfg's, the entry inside another -nested's.
- * Written from proofs/tla/StoreEviction.cfg by proofs/spin/cfg.py: change the .cfg, not this.
+ * Written from proofs/spin/cfg/StoreEviction.cfg by proofs/spin/cfg.py: change the .cfg, not this.
  * spin-states: 3109887 */
 #define NP 3
 #define ROUNDS 1

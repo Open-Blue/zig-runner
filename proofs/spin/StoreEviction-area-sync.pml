@@ -1,6 +1,6 @@
 /* A mutant SPIN must fail: NamedWhole. removeDead syncing only the area's directory: a volume's rename has
  * another source directory, so a crash can keep the name and the deletes. Found in review, in 25 states.
- * Written from proofs/tla/StoreEviction-area-sync.cfg by proofs/spin/cfg.py: change the .cfg, not this. */
+ * Written from proofs/spin/cfg/StoreEviction-area-sync.cfg by proofs/spin/cfg.py: change the .cfg, not this. */
 #define NP 2
 #define ROUNDS 1
 #define MAXCRASH 1

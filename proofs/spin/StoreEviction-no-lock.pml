@@ -1,6 +1,6 @@
 /* A mutant SPIN must fail: HeldWhole. An eviction that goes by the last use alone, without the entry's
  * lock: it takes a volume a job is using.
- * Written from proofs/tla/StoreEviction-no-lock.cfg by proofs/spin/cfg.py: change the .cfg, not this. */
+ * Written from proofs/spin/cfg/StoreEviction-no-lock.cfg by proofs/spin/cfg.py: change the .cfg, not this. */
 #define NP 2
 #define ROUNDS 1
 #define MAXCRASH 0

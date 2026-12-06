@@ -5,7 +5,7 @@
  * not whole, and a job whose end finished loses none of its layers. The ends' settles share one
  * syncfs (BatchAtEnd, RUNNER_NATIVE_SETTLE_WINDOW_MS above 0): a job may join a batch while another
  * batch's syncfs runs, and a failure poisons every layer of its batch.
- * Written from proofs/tla/StoreDeferred.cfg by proofs/spin/cfg.py: change the .cfg, not this.
+ * Written from proofs/spin/cfg/StoreDeferred.cfg by proofs/spin/cfg.py: change the .cfg, not this.
  * spin-states: 50066 */
 #define NP 2
 #define NR 1
