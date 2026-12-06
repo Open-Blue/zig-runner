@@ -341,16 +341,8 @@ pub const Admitted = struct {
         const learned = gate.ended() orelse return;
         sayUnallocated(
             a.c,
-            "job '{s}' {s} {f} at most ({s}); reserving {f} for it while it starts",
-            .{
-                a.name,
-                if (learned.native) "took" else "raised the engine's memory by",
-                admission.gb(learned.seen_mb),
-                if (learned.native)
-                    "natively, in its own cgroup"
-                else if (learned.alone) "alone" else "beside other jobs",
-                admission.gb(learned.estimate_mb),
-            },
+            "job '{s}' took {f} at most (natively, in its own cgroup); reserving {f} for it while it starts",
+            .{ a.name, admission.gb(learned.seen_mb), admission.gb(learned.estimate_mb) },
         );
     }
 };
@@ -1711,7 +1703,6 @@ test "a job with no room waits kept, starts when a reservation drops, and a canc
         .meminfo = try std.fs.path.join(arena, &.{ dir, "meminfo" }),
         .pressure = "/nonexistent",
     };
-    memory.native = true;
     // A minute: far beyond the test, so that only a change or a cancel can end the wait.
     memory.recheck = .fromSeconds(60);
     const heavy = admission.jobKey("o/r", "o/r/.github/workflows/w.yml", "zig");

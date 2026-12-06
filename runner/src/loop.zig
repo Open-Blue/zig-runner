@@ -128,7 +128,6 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
         // The last slot is the pre-warm's (`Warmer`).
         const entries = try c.arena.alloc(admission.Admission.Slot, n + 1);
         m.* = .init(c.io, c.cfg.admission_limits, entries);
-        m.native = true;
         m.health_interval_ms = c.cfg.health_interval_secs *| std.time.ms_per_s;
         if (c.cfg.priority_policy.len > 0) {
             // Read once, here: a policy that does not parse stops the runner (a rule silently
@@ -358,8 +357,8 @@ pub fn admit(c: Runner, g: *admission.Gate, hold: admission.Hold) !bool {
     return true;
 }
 
-/// `Gate.check`, and what it learned about the engine's cgroup when that changed: found at start,
-/// or not and why, which tells an operator whether the engine's cap is being watched.
+/// `Gate.check`, and the line that says a runner takes jobs although the machine has not the room
+/// when it was let through for that.
 pub fn checkGate(c: Runner, g: *admission.Gate) ?admission.Hold {
     const hold = g.check();
     if (g.forced) |h| {
@@ -367,8 +366,6 @@ pub fn checkGate(c: Runner, g: *admission.Gate) ?admission.Hold {
             "room for one, as nothing runs and waiting would not change that: {f}", .{ c.name, h });
         g.forced_told = true;
     } else if (hold == null) g.forced_told = false;
-    var buf: [512]u8 = undefined;
-    if (g.pool.engineNews(&buf)) |news| sayUnallocated(c, "{s}", .{news});
     return hold;
 }
 
@@ -664,12 +661,8 @@ pub const Warmer = struct {
         if (w.admitted and w.memory != null and ms < cached_ms) w.gate.replayed();
         if (w.admitted) if (w.memory != null) if (w.gate.ended()) |learned| sayUnallocated(
             w.c,
-            "the native pre-warm took {f} of memory at most ({s}); reserving {f} for it",
-            .{
-                admission.gb(learned.seen_mb),
-                if (learned.alone) "alone" else "beside jobs",
-                admission.gb(learned.estimate_mb),
-            },
+            "the native pre-warm took {f} of memory at most (alone); reserving {f} for it",
+            .{ admission.gb(learned.seen_mb), admission.gb(learned.estimate_mb) },
         );
         const warmed = result catch |e| {
             if (e == error.Cancelled or w.cancel.requested.load(.acquire)) return;
@@ -1483,7 +1476,7 @@ test "a held runner looks again when a reservation drops, not at its next rechec
     // Room for one runner polling (1536 + 1024), not two.
     try tmp.dir.writeFile(io, .{ .sub_path = "meminfo", .data = "MemAvailable: 3072000 kB\n" });
     var slots: [2]admission.Admission.Slot = undefined;
-    var memory: admission.Admission = .init(io, .{}, &slots);
+    var memory: admission.Admission = .init(io, .{ .native_per_job_mb = 1024 }, &slots);
     memory.paths = .{
         .meminfo = try std.fs.path.join(arena, &.{ dir, "meminfo" }),
         .pressure = "/nonexistent",
@@ -1521,67 +1514,6 @@ test "a held runner looks again when a reservation drops, not at its next rechec
     try std.testing.expect(try waiting.await(io));
     const waited_ms = std.Io.Clock.awake.now(io).toMilliseconds() - t0;
     try std.testing.expect(waited_ms < 10 * std.time.ms_per_s);
-    try std.testing.expectEqual(@as(u32, 1), memory.polling);
-}
-
-test "a runner holds while the engine is near its own cap, though the machine has memory" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const io = std.testing.io;
-    var server: @import("github/testserver.zig").Server = undefined;
-    try server.start();
-    defer server.stop();
-    var url_buf: [64]u8 = undefined;
-    const base = try arena.dupe(u8, server.url(&url_buf, "127.0.0.1", "/broker/"));
-
-    // The machine: 8 GB available, calm. The engine (#142): 3.6 of its 4 GB in use.
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    try tmp.dir.writeFile(io, .{ .sub_path = "meminfo", .data = "MemAvailable: 8388608 kB\n" });
-    try tmp.dir.createDirPath(io, "cg/docker-e.scope");
-    var scope = try tmp.dir.openDir(io, "cg/docker-e.scope", .{});
-    defer scope.close(io);
-    try scope.writeFile(io, .{ .sub_path = "memory.max", .data = "4294967296\n" });
-    try scope.writeFile(io, .{ .sub_path = "memory.current", .data = "3774873600\n" });
-    try scope.writeFile(io, .{ .sub_path = "memory.stat", .data = "inactive_file 0\n" });
-    var slots: [1]admission.Admission.Slot = undefined;
-    var memory: admission.Admission = .init(io, .{}, &slots);
-    memory.paths = .{
-        .meminfo = try std.fs.path.join(arena, &.{ dir, "meminfo" }),
-        .pressure = "/nonexistent",
-        .cgroup_root = try std.fs.path.join(arena, &.{ dir, "cg" }),
-    };
-    const cgroup = try std.fs.path.join(arena, &.{ dir, "cg", "docker-e.scope" });
-    memory.engine.source = .{ .cgroup = cgroup };
-    memory.recheck = .fromMilliseconds(10);
-    var gate: admission.Gate = .{ .pool = &memory };
-
-    var out_buf: [4096]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&out_buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
-    var err_buf: [1024]u8 = undefined;
-    var err: std.Io.Writer = .fixed(&err_buf);
-    var cfg: Config = .{ .gh_token = "", .scope = undefined };
-    var c = testRunner(arena, &log, &err, &cfg);
-    c.gate = &gate;
-    const creds: auth.Credentials = undefined;
-    var token: []const u8 = "tok";
-    var token_at = std.Io.Clock.real.now(io).toSeconds();
-
-    try std.testing.expectEqual(Cycle.held, try listen(c, creds, base, "s", &token, &token_at));
-    try std.testing.expectEqual(@as(u32, 0), server.polls.load(.acquire));
-    const hold = gate.check().?;
-    try std.testing.expect(hold == .engine);
-    // A job's compiles end: the engine is back to 1 GB, and the runner takes jobs again.
-    try scope.writeFile(io, .{ .sub_path = "memory.current", .data = "1073741824\n" });
-    try std.testing.expect(try admit(c, &gate, hold));
-    const said = out.buffered();
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, "the engine's cgroup is"));
-    try std.testing.expect(std.mem.indexOf(u8, said, "capped at 4.0 GB") != null);
-    try std.testing.expect(std.mem.indexOf(u8, said, "engine 3.5 GB of 4.0 GB in use") != null);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, "taking jobs again"));
     try std.testing.expectEqual(@as(u32, 1), memory.polling);
 }
 
