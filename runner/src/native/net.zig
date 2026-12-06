@@ -28,6 +28,111 @@ pub const max_slots = 250;
 /// user can hold a slot's lock. tmpfs: the locks go with a reboot, as the veths do.
 pub const slots_dir = "/run/zig-runner/slots";
 
+/// An IPv4 prefix, `a.b.c.d/p` (0 to 32 bits, no host bits set; a bare address is its /32): one
+/// of the private ranges a job may not reach (`lan_blocked`), or one an operator lets it reach
+/// anyway (`RUNNER_NATIVE_EGRESS_ALLOW`).
+pub const Prefix = struct {
+    base: [4]u8,
+    len: u6,
+
+    pub fn parse(text: []const u8) error{InvalidNativeEgressAllow}!Prefix {
+        const slash = std.mem.indexOfScalar(u8, text, '/');
+        const base = parseIp4(if (slash) |s| text[0..s] else text) orelse return error.InvalidNativeEgressAllow;
+        const len: u6 = if (slash) |s| std.fmt.parseInt(u6, text[s + 1 ..], 10) catch
+            return error.InvalidNativeEgressAllow else 32;
+        if (len > 32) return error.InvalidNativeEgressAllow;
+        const p: Prefix = .{ .base = base, .len = len };
+        if (std.mem.readInt(u32, &base, .big) & ~p.mask() != 0) return error.InvalidNativeEgressAllow;
+        return p;
+    }
+
+    pub fn mask(p: Prefix) u32 {
+        // Shifted in 64 bits, so a /0 shifts every bit out rather than overflowing the shift.
+        return @truncate(@as(u64, 0xffff_ffff) << (32 - p.len));
+    }
+
+    pub fn contains(p: Prefix, addr: [4]u8) bool {
+        return std.mem.readInt(u32, &addr, .big) & p.mask() == std.mem.readInt(u32, &p.base, .big);
+    }
+
+    /// Whether `parseList` takes `text`, with nothing allocated (the configuration's check).
+    pub fn checkList(text: []const u8) error{InvalidNativeEgressAllow}!void {
+        var it = std.mem.tokenizeAny(u8, text, ", \t");
+        var n: usize = 0;
+        while (it.next()) |part| : (n += 1) {
+            if (n == max_egress_allow) return error.InvalidNativeEgressAllow;
+            _ = try parse(part);
+        }
+    }
+
+    /// `RUNNER_NATIVE_EGRESS_ALLOW`: prefixes separated by commas or spaces, at most
+    /// `max_egress_allow`.
+    pub fn parseList(arena: Allocator, text: []const u8) error{ InvalidNativeEgressAllow, OutOfMemory }![]const Prefix {
+        var out: std.ArrayList(Prefix) = .empty;
+        var it = std.mem.tokenizeAny(u8, text, ", \t");
+        while (it.next()) |part| {
+            if (out.items.len == max_egress_allow) return error.InvalidNativeEgressAllow;
+            try out.append(arena, try parse(part));
+        }
+        return out.items;
+    }
+};
+
+/// The most prefixes `RUNNER_NATIVE_EGRESS_ALLOW` may name: each is a rule per uplink.
+pub const max_egress_allow = 16;
+
+/// What a job may not reach of the networks around the host, through its uplinks: the private
+/// ranges (RFC 1918), the shared address space carriers and Tailscale use (RFC 6598),
+/// link-local, where cloud metadata services answer (RFC 3927), and Azure's wire server
+/// (168.63.129.16, its VM agent's configuration; its DNS stays a job's nameserver where the host's
+/// is, as the nameservers' accepts come first). A job reaches the internet as
+/// before, and its nameservers and the instance the runner serves (Gitea, Forgejo) wherever they
+/// are; anything else on the host's LAN, a router, a NAS, another machine, only when
+/// `RUNNER_NATIVE_EGRESS_ALLOW` names it.
+pub const lan_blocked = [_]Prefix{
+    .{ .base = .{ 10, 0, 0, 0 }, .len = 8 },
+    .{ .base = .{ 172, 16, 0, 0 }, .len = 12 },
+    .{ .base = .{ 192, 168, 0, 0 }, .len = 16 },
+    .{ .base = .{ 100, 64, 0, 0 }, .len = 10 },
+    .{ .base = .{ 169, 254, 0, 0 }, .len = 16 },
+    .{ .base = .{ 168, 63, 129, 16 }, .len = 32 },
+};
+
+test "an egress prefix: a bare address is its /32, host bits and long prefixes are refused" {
+    try std.testing.expectEqual(Prefix{ .base = .{ 192, 168, 1, 5 }, .len = 32 }, try Prefix.parse("192.168.1.5"));
+    try std.testing.expectEqual(Prefix{ .base = .{ 10, 0, 0, 0 }, .len = 8 }, try Prefix.parse("10.0.0.0/8"));
+    try std.testing.expectEqual(Prefix{ .base = .{ 0, 0, 0, 0 }, .len = 0 }, try Prefix.parse("0.0.0.0/0"));
+    for ([_][]const u8{ "10.0.0.1/8", "10.0.0.0/33", "10.0.0.0/64", "10.0.0/8", "fd00::/8", "nas.local", "10.0.0.0/", "" }) |bad|
+        try std.testing.expectError(error.InvalidNativeEgressAllow, Prefix.parse(bad));
+    var buf: [24]u8 = undefined;
+    for (lan_blocked) |p| try std.testing.expectEqual(p, try Prefix.parse(try std.fmt.bufPrint(&buf, "{d}.{d}.{d}.{d}/{d}", .{ p.base[0], p.base[1], p.base[2], p.base[3], p.len })));
+}
+
+test "the blocked ranges cover the LAN, the tailnet and metadata, and not the internet" {
+    const blocked = struct {
+        fn in(addr: [4]u8) bool {
+            for (lan_blocked) |p| if (p.contains(addr)) return true;
+            return false;
+        }
+    }.in;
+    for ([_][4]u8{ .{ 192, 168, 1, 1 }, .{ 10, 1, 2, 3 }, .{ 172, 20, 0, 1 }, .{ 100, 100, 100, 100 }, .{ 169, 254, 169, 254 }, .{ 168, 63, 129, 16 } }) |a|
+        try std.testing.expect(blocked(a));
+    for ([_][4]u8{ .{ 1, 1, 1, 1 }, .{ 140, 82, 112, 3 }, .{ 172, 32, 0, 1 }, .{ 100, 128, 0, 1 }, .{ 11, 0, 0, 1 }, .{ 168, 63, 129, 17 } }) |a|
+        try std.testing.expect(!blocked(a));
+}
+
+test "the egress allow list: commas or spaces, at most its limit" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const list = try Prefix.parseList(a.allocator(), "192.168.1.5, 10.0.0.0/8 172.16.4.0/24");
+    try std.testing.expectEqual(@as(usize, 3), list.len);
+    try std.testing.expectEqual(@as(usize, 0), (try Prefix.parseList(a.allocator(), "")).len);
+    try std.testing.expectError(error.InvalidNativeEgressAllow, Prefix.parseList(a.allocator(), "10.0.0.0/8,bad"));
+    var many: std.ArrayList(u8) = .empty;
+    for (0..max_egress_allow + 1) |_| try many.appendSlice(a.allocator(), "1.0.0.1 ");
+    try std.testing.expectError(error.InvalidNativeEgressAllow, Prefix.parseList(a.allocator(), many.items));
+}
+
 /// The jobs' network (`RUNNER_NATIVE_SUBNET`): the bridge is its first address, and slot n's job
 /// its 259th + n (`jobAddress`). A prefix of 8 to 23 bits, so there is room for every slot.
 pub const Subnet = struct {
@@ -734,7 +839,8 @@ pub fn allowed(buf: *[max_reach]Reach) []const Reach {
 ///   host's uplinks (the interfaces of its default routes), so never to another job, to Docker's
 ///   containers or to the host's other networks; but DNS to the jobs' nameservers (`dns`,
 ///   `Resolver`), on port 53 only, wherever they are; and the one port of each instance `allow`
-///   was told of (`Reach`); to `zr0` replies only. The host's
+///   was told of (`Reach`); never to the private ranges around the host (`lan_blocked`) but
+///   those `egress_allow` names (`RUNNER_NATIVE_EGRESS_ALLOW`); to `zr0` replies only. The host's
 ///   iptables-nft `FORWARD` and `DOCKER-USER` chains (Docker's and ufw's, whose policies drop)
 ///   accept the bridge's traffic and leave the deciding to the runner's table.
 /// - To `zr0` from the host's own processes (`OUTPUT`), replies only, as routed traffic to it:
@@ -748,6 +854,7 @@ pub fn natRules(
     ups: []const []const u8,
     dns: []const [4]u8,
     reach: []const Reach,
+    egress_allow: []const Prefix,
 ) !?[]const u8 {
     if (ups.len == 0) return "the host has no default route for the jobs' traffic to leave by";
     const cwd = std.Io.Dir.cwd();
@@ -772,7 +879,7 @@ pub fn natRules(
         std.log.warn("native: this host has iptables-legacy tables (/proc/net/ip_tables_names), " ++
             "which the jobs' nftables rules do not reach; a legacy FORWARD policy of DROP " ++
             "would cut the jobs' traffic", .{});
-    return nft.apply(subnet, ups, dns, reach);
+    return nft.apply(subnet, ups, dns, reach, egress_allow);
 }
 
 /// The host's uplinks: the interfaces of its IPv4 default routes (`/proc/net/route`), the bridge

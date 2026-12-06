@@ -367,6 +367,8 @@ pub const Config = struct {
     /// The jobs' network on a root runner (`RUNNER_NATIVE_SUBNET`). The bridge is the host's, so
     /// every runner on a host must use the same one.
     subnet: net.Subnet = .default,
+    /// The private prefixes jobs may reach anyway (`RUNNER_NATIVE_EGRESS_ALLOW`, `net.lan_blocked`).
+    egress_allow: []const net.Prefix = &.{},
     /// Host paths mounted into every step. Tests bind the host's /usr into a rootfs of a few
     /// directories; phase 4's cache volumes will be these.
     binds: []const sandbox.Spec.Bind = &.{},
@@ -552,6 +554,7 @@ pub fn configFor(
         .defer_collect = cfg.native_defer_collect,
         .subid_base = cfg.native_subid_base,
         .subnet = try net.Subnet.parse(cfg.native_subnet),
+        .egress_allow = try net.Prefix.parseList(arena, cfg.native_egress_allow),
         .store_max_bytes = cfg.native_store_max_mb * 1024 * 1024,
         .store_limits = .{
             .volumes_max_bytes = cfg.native_volumes_max_mb * 1024 * 1024,
@@ -808,7 +811,7 @@ fn probe(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config) !?[]const u8
         if (try idsClash(arena, io, cfg.subid_base, host_id_files)) |why| return why;
         if (try net.subnetClash(arena, io, cfg.subnet)) |why| return why;
         const resolver = try net.jobResolver(arena, io, resolvPaths(&cfg), cfg.subnet);
-        if (try natRulesFor(arena, io, cfg.subnet, resolver.nameservers, true)) |why| return why;
+        if (try natRulesFor(arena, io, cfg.subnet, resolver.nameservers, cfg.egress_allow, true)) |why| return why;
     }
     // A store another user could reach or replace would hand them the host's root (its layers'
     // set-uid files and capabilities are the host's on disk): native stays off, saying why.
@@ -875,6 +878,7 @@ fn natRulesFor(
     io: std.Io,
     subnet: net.Subnet,
     dns: []const [4]u8,
+    allow: []const net.Prefix,
     probing: bool,
 ) !?[]const u8 {
     const ups = try net.uplinks(arena, io);
@@ -887,11 +891,13 @@ fn natRulesFor(
         std.mem.sliceAsBytes(dns),
         "\x02",
         std.mem.sliceAsBytes(reach),
+        "\x03",
+        std.mem.sliceAsBytes(allow),
     });
     rules_mu.lockUncancelable(io);
     defer rules_mu.unlock(io);
     if (ups.len > 0 and std.mem.eql(u8, joined, rules_for[0..rules_len])) return null;
-    if (try net.natRules(arena, io, subnet, ups, dns, reach)) |why| return why;
+    if (try net.natRules(arena, io, subnet, ups, dns, reach, allow)) |why| return why;
     // Too long to keep: the rules are made again next time.
     rules_len = if (joined.len <= rules_for.len) joined.len else 0;
     @memcpy(rules_for[0..rules_len], joined[0..rules_len]);
@@ -1529,7 +1535,7 @@ fn jobNetwork(b: *Backend, cfg: Config, why: *[]const u8) !void {
     t = b.timings.since(arena, .slot, t);
     const subnet = try std.fmt.allocPrint(arena, "{f}", .{cfg.subnet});
     // The host's uplinks and its resolver may have changed since the probe made their rules.
-    const rules = natRulesFor(arena, b.io, cfg.subnet, b.nameservers, false) catch |e|
+    const rules = natRulesFor(arena, b.io, cfg.subnet, b.nameservers, cfg.egress_allow, false) catch |e|
         return failed(why, arena, "making the jobs' NAT rules for", subnet, e);
     if (rules) |no| {
         std.log.warn("native: the jobs' NAT rules: {s}", .{no});
