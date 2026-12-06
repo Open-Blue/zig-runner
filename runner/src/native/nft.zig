@@ -249,6 +249,7 @@ fn mergedReach(own: []const net.Reach, out: *[max_shared]net.Reach) []const net.
 
 /// `lock_path` opened and locked, or null when it could not be.
 fn takeLock() ?linux.fd_t {
+    _ = linux.mkdir("/run/zig-runner", 0o755);
     const rc = linux.open(lock_path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o600);
     if (linux.errno(rc) != .SUCCESS) return null;
     const fd = std.math.cast(linux.fd_t, rc) orelse return null;
@@ -257,8 +258,9 @@ fn takeLock() ?linux.fd_t {
 }
 
 /// The file the runners of a host hold while they make the rules. Root's: only a root runner
-/// makes them.
-const lock_path = "/run/zig-runner-nft.lock";
+/// makes them. In `/run/zig-runner`, which the unit (`RuntimeDirectory`, writable under
+/// `ProtectSystem=strict`) and compose (bound from the host) share between pools.
+const lock_path = "/run/zig-runner/nft.lock";
 const lock_ex = 2; // LOCK_EX
 const max_retries = 12;
 

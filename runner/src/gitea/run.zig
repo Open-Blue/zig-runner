@@ -258,7 +258,7 @@ fn runJob(
     try log.append(job.check_run_id, complete_step, .stdout, "Cleaning up orphan processes");
     try log.flush();
     try reporter.setOutputs(result.outputs);
-    try jobs.reportCacheAndKeys(c, job, log, result);
+    try jobs.reportCache(c, job, log);
 
     // The pump ends first: the end's reports are the only ones from here.
     if (pumping.*) |*f| {

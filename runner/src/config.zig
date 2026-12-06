@@ -87,6 +87,10 @@ const removed_settings = [_]struct {
     .{ .env = "RUNNER_ENGINE_CONTAINER", .flag = "engine-container" },
     .{ .env = "RUNNER_ENGINE_SILENCE_TIMEOUT", .flag = "engine-silence-timeout" },
     .{ .env = "DAGGER_CMD", .flag = "dagger-cmd" },
+    // Output keys (keying the steps after an always-run step on what it produced) were Dagger's.
+    .{ .env = "RUNNER_OUTPUT_KEYS", .flag = "output-keys", .passes = "false" },
+    .{ .env = "RUNNER_OUTPUT_KEYS_MAX_MS", .flag = "output-keys-max-ms" },
+    .{ .env = "RUNNER_OUTPUT_KEYS_DAYS", .flag = "output-keys-days" },
 };
 
 /// The first removed Dagger setting in `environ` or `args` (as `Config.load` reads them), or null.
@@ -296,9 +300,6 @@ pub const Config = struct {
     native_hashfiles_memory_mb: ?u32 = null,
     native_hashfiles_timeout_s: u32 = 120,
 
-    /// Experimental: key the steps after one that always runs on what it produced rather than on
-    /// the step itself (see `job_steps.Options.output_keys`).
-    output_keys: bool = false,
     /// Give a step that did not name a run-specific value (`GITHUB_SHA`, `GITHUB_RUN_ID`, the
     /// actor, the refs) a constant instead of the real one, so that a step which reads one
     /// indirectly cannot be replayed with an earlier run's value. On by default, and a deliberate
@@ -362,13 +363,6 @@ pub const Config = struct {
     /// or runs out of `loop.Warmer.before_listen_max_ms_default`) before any runner registers and
     /// polls, so a machine added to a pool takes jobs only once warm.
     prewarm_before_listen: bool = false,
-    /// Output keys cost two walks of the job's filesystem, whatever the step changed: 25 s on a
-    /// large checkout against 1 s on a small one (STUDY.md §3.6). When a job spends longer than
-    /// this on them, later jobs for that repository skip them until the runner restarts. 0 never
-    /// skips.
-    output_keys_max_ms: u32 = 10_000,
-    /// With output keys: days a stored output may go unused before it is removed.
-    output_keys_days: u32 = 7,
     /// Refs a job must come from to run here, comma-separated, a trailing `*` matching any rest
     /// (`refs/heads/main,refs/tags/v*`): the run's ref and its workflow file's. Empty runs no job;
     /// `*` trusts every ref, only on a machine untrusted workflows may reach (see `trust.zig`).
@@ -394,8 +388,7 @@ pub const Config = struct {
     /// (`admission.Budget`).
     shared_memory_budget: bool = true,
     /// The engine container's cgroup directory, whose memory cap the gate holds on too
-    /// (`admission.Engine`, #142). Empty: found from `engine_host`'s unix socket; `none`: not
-    /// looked for.
+    /// (`admission.Engine`, #142). `none`: not looked for.
     engine_cgroup: []const u8 = "",
     /// Seconds a running job may go on after a stop signal before the runner cancels it, as GitHub
     /// cancels one: its step stopped, `if: always()` steps and post scripts still run, the job
@@ -656,7 +649,6 @@ pub const Config = struct {
         if (environ.get("RUNNER_NATIVE_HASHFILES_TIMEOUT_S")) |v|
             c.native_hashfiles_timeout_s = try num(u32, v);
 
-        if (environ.get("RUNNER_OUTPUT_KEYS")) |v| c.output_keys = try boolean(v);
         if (environ.get("RUNNER_ENFORCE_VOLATILE")) |v| c.enforce_volatile = try boolean(v);
         if (environ.get("RUNNER_LOG_SPOOL_DIR")) |v| c.log_spool_dir = v;
         if (environ.get("RUNNER_UV_ENV_IN_CACHE")) |v| c.uv_env_in_cache = try boolean(v);
@@ -667,8 +659,6 @@ pub const Config = struct {
         if (environ.get("RUNNER_ZIG_SEED")) |v| c.zig_seed = try zigSeed(v);
         if (environ.get("RUNNER_ZIG_SEED_VERSIONS")) |v| c.zig_seed_versions = v;
         if (environ.get("RUNNER_PREWARM")) |v| try c.setPrewarm(v);
-        if (environ.get("RUNNER_OUTPUT_KEYS_MAX_MS")) |v| c.output_keys_max_ms = try millis(v);
-        if (environ.get("RUNNER_OUTPUT_KEYS_DAYS")) |v| c.output_keys_days = try count(v);
         if (environ.get("RUNNER_ONCE")) |v| c.once = try boolean(v);
         if (environ.get("RUNNER_COUNT")) |v| c.runners = try count(v);
         if (environ.get("RUNNER_ADMISSION")) |v| c.admission = try boolean(v);
@@ -781,11 +771,8 @@ pub const Config = struct {
         else if (eq(key, "zig-seed")) c.zig_seed = try zigSeed(val) //
         else if (eq(key, "zig-seed-versions")) c.zig_seed_versions = val //
         else if (eq(key, "prewarm")) try c.setPrewarm(val) //
-        else if (eq(key, "output-keys-max-ms")) c.output_keys_max_ms = try millis(val) //
         else if (eq(key, "log-spool-dir")) c.log_spool_dir = val //
         else if (eq(key, "enforce-volatile")) c.enforce_volatile = try boolean(val) //
-        else if (eq(key, "output-keys")) c.output_keys = try boolean(val) //
-        else if (eq(key, "output-keys-days")) c.output_keys_days = try count(val) //
         else if (eq(key, "runners")) c.runners = try count(val) //
         else if (eq(key, "admission")) c.admission = try boolean(val) //
         else if (eq(key, "shared-memory-budget")) c.shared_memory_budget = try boolean(val) //
@@ -1020,7 +1007,8 @@ test "a Dagger backend setting is refused by name, from the environment or a fla
     try env.put("RUNNER_ENGINE", "none");
     try env.put("RUNNER_BACKEND", "native");
     try env.put("RUNNER_DAGGER_NESTING", "false");
-    try std.testing.expect(removedSetting(&env, &.{ "runner", "--engine=none", "--backend", "native" }) == null);
+    try env.put("RUNNER_OUTPUT_KEYS", "false");
+    try std.testing.expect(removedSetting(&env, &.{ "runner", "--engine=none", "--backend", "native", "--output-keys=false" }) == null);
     // A variable set empty is cleared, not set (compose's `RUNNER_ENGINE_HOST: ""`).
     try env.put("RUNNER_ENGINE_HOST", "");
     try env.put("DAGGER_CMD", "");
@@ -1035,6 +1023,9 @@ test "a Dagger backend setting is refused by name, from the environment or a fla
         .{ .name = "RUNNER_ENGINE_CONTAINER", .value = "dagger-engine-custom" },
         .{ .name = "RUNNER_ENGINE_SILENCE_TIMEOUT", .value = "0" },
         .{ .name = "DAGGER_CMD", .value = "dagger" },
+        .{ .name = "RUNNER_OUTPUT_KEYS", .value = "true" },
+        .{ .name = "RUNNER_OUTPUT_KEYS_MAX_MS", .value = "10000" },
+        .{ .name = "RUNNER_OUTPUT_KEYS_DAYS", .value = "7" },
     };
     for (cases) |case| {
         var one: std.process.Environ.Map = .init(std.testing.allocator);
@@ -1105,22 +1096,6 @@ test "enforce_volatile: on by default, the variable turns it off, the flag overr
     try env.put("RUNNER_ENFORCE_VOLATILE", "false");
     try std.testing.expect(!(try Config.load(&env, &.{"runner"})).enforce_volatile);
     try std.testing.expect((try Config.load(&env, &.{ "runner", "--enforce-volatile=true" })).enforce_volatile);
-}
-
-test "the output-keys limit: milliseconds, and 0 turns it off" {
-    var env: std.process.Environ.Map = .init(std.testing.allocator);
-    defer env.deinit();
-    try env.put("GH_TOKEN", "t");
-    try env.put("GH_SCOPE", "o/r");
-    try std.testing.expectEqual(@as(u32, 10_000), (try Config.load(&env, &.{"runner"})).output_keys_max_ms);
-    try env.put("RUNNER_OUTPUT_KEYS_MAX_MS", "0");
-    try std.testing.expectEqual(@as(u32, 0), (try Config.load(&env, &.{"runner"})).output_keys_max_ms);
-    try env.put("RUNNER_OUTPUT_KEYS_MAX_MS", "4000000"); // over an hour
-    try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{"runner"}));
-    // The variable is read before the flags, so a bad one fails whatever the flags say; with a good
-    // one, the flag wins.
-    try env.put("RUNNER_OUTPUT_KEYS_MAX_MS", "9000");
-    try std.testing.expectEqual(@as(u32, 2500), (try Config.load(&env, &.{ "runner", "--output-keys-max-ms=2500" })).output_keys_max_ms);
 }
 
 test "the stop grace: ten minutes by default, in seconds, 0 for none, at most a day" {

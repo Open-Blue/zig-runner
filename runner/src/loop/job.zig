@@ -4,7 +4,7 @@
 //!
 //! Two parts of it are not GitHub's. What a job needs once it is parsed (a place at the memory
 //! gate, its log and spool, the trust decision, the backend and its steps, what the memory gate
-//! learns) is `Admitted`, `openSpool`, `awaitRoom`, `unrunnable`, `execute` and `reportCacheAndKeys`,
+//! learns) is `Admitted`, `openSpool`, `awaitRoom`, `unrunnable`, `execute` and `reportCache`,
 //! and the Gitea and Forgejo runner (`gitea/run.zig`) calls them for its own jobs. What is GitHub's
 //! alone is `handleJob`'s acquire, its renewer, its cancel watch, the live feed and the uploads of
 //! its results service, completejob and the run-state database; a platform supplies its own around
@@ -209,12 +209,6 @@ const Listening = struct {
     /// The broker's message URL, with the runner `Busy`.
     url: []const u8,
 };
-
-/// Whether `repo`'s jobs have spent too long on output keys lately (see `SlowOutputs`).
-fn slowOutputs(c: Runner, repo: []const u8) bool {
-    const so = c.slow_outputs orelse return false;
-    return so.spent(repo) != null;
-}
 
 /// Whether an answer may pass with time: 5xx, 429, or a 403 that names a rate limit.
 fn retryable(r: broker.Response) bool {
@@ -460,7 +454,7 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
     if (reporter) |*r| {
         try finishReporter(c, r, job, result, job_started_ms);
     }
-    try reportCacheAndKeys(c, job, log, result);
+    try reportCache(c, job, log);
     const shown = try upload.shownSteps(c.arena, live.ids, job, result, job_started_ms, completion);
     const kept = log.collect.kept();
     {
@@ -857,9 +851,6 @@ pub fn execute(
         .step_cache = c.cfg.step_cache,
         .step_user = c.cfg.step_user,
         .provisioned_image = c.cfg.provisioned_image,
-        // Skipped for a repository whose jobs spend too long on them (see `SlowOutputs`).
-        .output_keys = c.cfg.output_keys and !slowOutputs(c, job.github.repository),
-        .output_keys_days = c.cfg.output_keys_days,
         .cancel = cancel,
         .observer = observer,
         .sink_job_id = job.check_run_id,
@@ -1013,14 +1004,9 @@ fn logCompleteJob(
 }
 
 /// On the runner's own console: how many steps the layer store replayed, as the step logs say
-/// (`reused_note`) — what step caching saved this job, next to what output keys cost it. A
-/// job with a step replayed is not learned from by the memory gate (`admission.Gate.replayed`).
-pub fn reportCacheAndKeys(
-    c: Runner,
-    job: job_mod.Job,
-    log: *sink.LogSink,
-    result: job_steps.Result,
-) !void {
+/// (`reused_note`): what step caching saved this job. A job with a step replayed is not learned
+/// from by the memory gate (`admission.Gate.replayed`).
+pub fn reportCache(c: Runner, job: job_mod.Job, log: *sink.LogSink) !void {
     if (c.cfg.step_cache and job.steps.len > 0) {
         var replayed: usize = 0;
         // Read a line at a time, not held: the log can be the 64 MiB it keeps.
@@ -1036,34 +1022,6 @@ pub fn reportCacheAndKeys(
             .{ job.check_run_id, replayed, job.steps.len },
         );
     }
-    const ok = result.output_keys;
-    if (ok.applied + ok.fell_back == 0) return;
-    try c.err.print(
-        "job {d}: output keys: {d} of {d} always-run steps applied",
-        .{ job.check_run_id, ok.applied, ok.applied + ok.fell_back },
-    );
-    const ms: u64 = @intCast(@max(ok.ms, 0));
-    try c.err.print(" in {d}.{d} s", .{ ms / 1000, ms % 1000 / 100 });
-    if (ok.fell_back > 0)
-        try c.err.print("; {d} fell back (last: {s})", .{ ok.fell_back, ok.last_reason });
-    try c.err.writeAll("\n");
-    // Over the limit: the rest of this repository's jobs do without them (see `SlowOutputs`).
-    const cap = c.cfg.output_keys_max_ms;
-    if (cap > 0 and ok.ms > cap and job.github.repository.len > 0) if (c.slow_outputs) |so| {
-        if (so.record(job.github.repository, ok.ms))
-            try c.err.print(
-                "job {d}: output keys: {d}.{d} s is over the {d}.{d} s limit, so {s}'s later " ++
-                    "jobs skip them (RUNNER_OUTPUT_KEYS_MAX_MS)\n",
-                .{
-                    job.check_run_id,
-                    ms / 1000,
-                    ms % 1000 / 100,
-                    cap / 1000,
-                    cap % 1000 / 100,
-                    job.github.repository,
-                },
-            );
-    };
 }
 
 /// The steps as completejob reports them, for the live view's last update.

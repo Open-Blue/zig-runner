@@ -26,7 +26,6 @@ const work_root = @import("../steps.zig").work_root;
 const runner_user = @import("../steps.zig").runner_user;
 const runner_home = @import("../steps.zig").runner_home;
 const docker_home = @import("../steps.zig").docker_home;
-const outputKeysKey = @import("output_keys.zig").outputKeysKey;
 const testStep = @import("testing.zig").testStep;
 const testJob = @import("testing.zig").testJob;
 const usesStep = @import("testing.zig").usesStep;
@@ -407,8 +406,6 @@ pub fn execFor(
         .step_cache = step_cache,
         // Mounted at the same path for every step user (`runnerCachePath`).
         .enforce_volatile = step_cache and opts.enforce_volatile,
-        .output_keys = try outputKeysKey(arena, ev, job.*, opts, step_cache),
-        .outputs_days = opts.output_keys_days,
         .event_from_env = step_cache and (try ev.eventJson()).len <= max_event_env,
         .job_secret_env = job_secret_env,
         // Per job, not per run: a run's matrix jobs share its id and attempt, and a step that must
@@ -592,7 +589,7 @@ pub const package_cache_dirs = [_]struct {
         .tools = &.{ "mvn", "mvnw", "maven", "java" },
     },
     // Not package caches, but state tools rewrite on every run, kept out of the container's
-    // filesystem so that what a step leaves there is what it produced (see `Options.output_keys`).
+    // filesystem so that what a step leaves there is what it produced.
     // Node's compile cache: V8 code npm and Node write and Node validates, which also lets them
     // start faster. No variable: NODE_COMPILE_CACHE would turn it on for every Node program; this
     // is where Node puts it when a program turns it on. And Go's local telemetry counters.
