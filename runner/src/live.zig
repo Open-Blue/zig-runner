@@ -640,17 +640,22 @@ const Jam = struct {
         errdefer j.l.socket.ws.abort();
         j.l.feed_open = true;
         // Until the library's queue and the kernel's buffers are full: a filler task sends until one
-        // send waits its whole limit (the feed's 5 s) with the library never taking half the queue.
-        // A queue that only looks steady is not enough: under ThreadSanitizer on a busy runner the
-        // library's writer can be starved for a while with room left in the kernel, and a test's
-        // send, woken when it drained, then went through (CI's Database tests job).
+        // send waits its whole limit (the feed's 5 s) and the queue is still exactly full at its end.
+        // Only the filler adds to the queue, so that means the library's writer took nothing for 5 s
+        // (blocked on the kernel, or starved that long). A queue that only looked steady was not enough (CI's Database
+        // tests job, under ThreadSanitizer): the writer takes a message or more after the queue
+        // fills, before the kernel stops it, and wakes no one; the test's send then fit at once.
         const Filler = struct {
             ws: *net_client.Ws,
             jammed: bool = false,
+            /// zr-net's `QUEUE_LIMIT` (ws.rs), which the feed keeps; the messages fill it exactly.
+            const queue_limit = 64 * 1024;
             fn run(self: *@This()) void {
                 const msg: [2048]u8 = @splat('s');
+                comptime std.debug.assert(queue_limit % msg.len == 0);
                 // Bounded, so a peer that does read never keeps the filler going: 64 MiB at most.
                 for (0..32 * 1024) |_| self.ws.sendText(&msg) catch |e| {
+                    if (e == error.Timeout and self.ws.counts().queued < queue_limit) continue;
                     self.jammed = e == error.Timeout;
                     return;
                 };
