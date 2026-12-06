@@ -202,13 +202,10 @@ that from happening again. It is on by default (`RUNNER_ADMISSION=false` turns i
   the jobs its pool's other runners may be handed at the same moment. It stops while memory
   pressure or swap growth says the machine is struggling. A held runner removes its registration,
   so GitHub gives the job to another runner. Running jobs are never touched.
-- Where it can find the engine container's cgroup (a runner on the host, reaching the engine over a
-  unix socket), it also holds on the engine's own memory cap and swap, since the engine can fill
-  its cap while the machine still has memory (#142). It learns what each job (by repository,
-  workflow and name) takes, so a light job reserves less than a heavy one once it has run (#144).
-- A native job (`RUNNER_BACKEND=native`) is measured in a cgroup of its own and learned apart from
-  Dagger's. It reserves 256 MB until it has run (`RUNNER_NATIVE_MEM_PER_JOB_MB`), as does a runner
-  polling: the job it is handed waits, kept, for room for its own estimate once it is named (#361).
+- It learns what each job (by repository, workflow and name) takes, measured in the job's own
+  cgroup, so a light job reserves less than a heavy one once it has run (#144). A job reserves
+  256 MB until it has run (`RUNNER_NATIVE_MEM_PER_JOB_MB`), as does a runner polling: the job it
+  is handed waits, kept, for room for its own estimate once it is named (#361).
   The runners polling count only the job that has waited longest, so small jobs aren't held behind
   a queue of heavy ones, and a job whose name has run for 60 s at most each time starts beside the
   one waiting if it fits without it (#415).
@@ -219,7 +216,8 @@ that from happening again. It is on by default (`RUNNER_ADMISSION=false` turns i
   needs `RuntimeDirectory=zig-runner` and `RuntimeDirectoryPreserve=yes`.
 - What jobs took, and how long they ran, is kept across restarts in the native store's directory
   (#407). A pool whose one job could never fit the machine doesn't start, and names the setting
-  (#406).
+  (#406). A file written before the Dagger backend went carries that backend's table too; it is
+  read and dropped, and the next write leaves it out.
 - Where jobs may swap, a job gets a `memory.high` from its estimate, so one that outgrows it is
   slowed in its own cgroup rather than taking its neighbours' memory. All native jobs together stay
   under the machine's memory less a third, with no swap, each under two thirds of that, and a job
@@ -268,8 +266,9 @@ on Gitea and Forgejo, where the runner enforces the job's limit, both move.
 While a job runs or waits, the runner logs one `health:` line a minute (`RUNNER_HEALTH_INTERVAL`
 seconds, 0 for none): `MemAvailable` and `SwapFree`, memory PSI
 (`some`/`full` avg10), I/O PSI (`some` avg10), the load averages, what the gate has reserved, the
-jobs running and waiting, and for each running job its name, elapsed time and working set (with a
-`~` when it is the engine's, which every job on it shares). After a machine drops off, the last
+jobs running and waiting, and for each running job its name, elapsed time and working set (its
+cgroup's; up to v0.39.0 a `~` before it meant the Dagger engine's, shared by every job on it, which
+no job has now). After a machine drops off, the last
 `health:` lines in the journal show what it looked like (`journalctl -u <unit> | grep health:`).
 
 Each `health:` line is followed by the runner process's own, `health: proc rss=… anon=… thr=… fds=…

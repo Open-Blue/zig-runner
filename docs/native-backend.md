@@ -441,8 +441,10 @@ Linux 6.12+, cumulative before), and the journal gets `kind=step_memory_peak`.
 
 #### The memory gate
 
-`admission.zig` measures a native job in its own cgroup, with the engine's definition of a working
-set, and learns estimates per job name apart from the engine's (`Admission.learned_native`).
+`admission.zig` measures a native job in its own cgroup (working set: `memory.current` less
+`inactive_file` and `slab_reclaimable`, as it counted the Dagger engine's before) and learns
+estimates per job name (`Admission.learned`). The engine's table is gone with the backend: a file
+written before that is read, its engine lines dropped.
 
 - **A job waits for room once it is named**, not before it is handed out (#361): a polling runner
   reserves `RUNNER_NATIVE_MEM_PER_JOB_MB` (256), and the named job waits in `Gate.start` for
