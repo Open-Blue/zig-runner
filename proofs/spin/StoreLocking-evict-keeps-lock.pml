@@ -3,7 +3,7 @@
  * LOCK_SH for ever. The canary of the liveness checks' fairness: a fairness that forced the
  * crashes (SPIN's per process, with Crash a runner's) would crash the waiter, and the job would end.
  * StoreLocking-liveness.cfg's bounds.
- * Written from proofs/tla/StoreLocking-evict-keeps-lock.cfg by proofs/spin/cfg.py: change the .cfg, not this.
+ * Written from proofs/spin/cfg/StoreLocking-evict-keeps-lock.cfg by proofs/spin/cfg.py: change the .cfg, not this.
  * spin-ltl: AllEnd */
 #define NP 2
 #define NSK 1

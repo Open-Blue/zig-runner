@@ -2,7 +2,7 @@
  * (a symmetry reduction is unsound for liveness): two runners, a step key and a build key,
  * one step a job, a process crash and a hand's change. The machine's crash ends every process, so
  * it adds nothing here.
- * Written from proofs/tla/StoreLocking-liveness.cfg by proofs/spin/cfg.py: change the .cfg, not this.
+ * Written from proofs/spin/cfg/StoreLocking-liveness.cfg by proofs/spin/cfg.py: change the .cfg, not this.
  * spin-ltl: WaitEnds AllEnd
  * spin-states: 167363 */
 #define NP 2

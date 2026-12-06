@@ -1,6 +1,6 @@
 /* Safety with a process's faults at once: two steps a job, a process crash, a hand's change, a sync
  * the disk fails and an entry an older store_format left.
- * Written from proofs/tla/StoreLocking-faults.cfg by proofs/spin/cfg.py: change the .cfg, not this.
+ * Written from proofs/spin/cfg/StoreLocking-faults.cfg by proofs/spin/cfg.py: change the .cfg, not this.
  * spin-states: 10758379 */
 #define NP 2
 #define NSK 1

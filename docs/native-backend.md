@@ -284,7 +284,7 @@ side by side.
   (`meta`'s lengths and sha256s); one that is not is evicted and runs again.
 - **Locks**: one flock per key while its exec runs, so two jobs sharing the store do not run one
   key at once; a shared flock on each layer a job uses until it ends. The protocol is
-  model-checked (`proofs/tla/StoreLocking.tla`, with SPIN).
+  model-checked (`proofs/spin/StoreLockingModel.pml`, with SPIN).
 - **GC** (`Store.collect`, after each job, on a thread, `collector.zig`): past
   `RUNNER_NATIVE_STORE_MAX_MB`, the layers no job holds go, least recently used first, each renamed
   away under its exclusive lock, then deleted. Half-built entries of dead runners and entries that
@@ -306,7 +306,7 @@ layer; another gets a miss, runs the step and keeps its copy as a job-private la
 A pending layer of another boot or mount is evicted. If a settle fails the layer is poisoned. The
 cost: a power cut between the report and the teardown's sync loses the last layer as a clean cache
 miss. With `RUNNER_NATIVE_SETTLE_WINDOW_MS` above 0, jobs ending together share one `syncfs`
-(#521, off until measured). Checked by `proofs/tla/StoreDeferred.tla` and `store-crash.sh`.
+(#521, off until measured). Checked by `proofs/spin/StoreDeferredModel.pml` and `store-crash.sh`.
 
 When a publish syncs before it renames, `sync_choice.zig` picks per-file fsyncs or one `syncfs` by
 the layer's size and the disk's pressure (PSI and dirty pages).
@@ -474,7 +474,7 @@ host has room (`Admission.growHigh`).
 
 `native/evict.zig` keeps what sits beside `layers/` within limits: the cache volumes, and together
 the blobs, images, provisioned rootfs and seeds. It runs at the end of every job's
-`Store.collect`, under `gc.lock`. Its locking is `proofs/tla/StoreEviction.tla`.
+`Store.collect`, under `gc.lock`. Its locking is `proofs/spin/StoreEvictionModel.pml`.
 
 - **Caps**: `RUNNER_NATIVE_VOLUMES_MAX_MB` for volumes, `RUNNER_NATIVE_IMAGES_MAX_MB` for images,
   rootfs and seeds (blobs first, then trees). Least recently used first, by the lock file's mtime;

@@ -2,7 +2,7 @@
  * then the crash and the first jobs of the next boot (`checkOncePerBoot`). Two steps a job, write
  * errors and an older format's entry are StoreLocking-faults.cfg's; a build key adds nothing a crash
  * can see, as a build's publish is a step's.
- * Written from proofs/tla/StoreLocking-crash.cfg by proofs/spin/cfg.py: change the .cfg, not this.
+ * Written from proofs/spin/cfg/StoreLocking-crash.cfg by proofs/spin/cfg.py: change the .cfg, not this.
  * spin-states: 14674009 */
 #define NP 2
 #define NSK 1

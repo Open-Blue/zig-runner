@@ -12,8 +12,8 @@
 #     workflows changed, shellcheck and shfmt, when shell scripts did,
 #     and hadolint, when the Dockerfile did ("Workflows"), and the unsafe constructs ratchet, always;
 #   - gofmt and go vet for the Go tools under runner/tools, when they changed;
-#   - SPIN, when the models (proofs/tla, their Promela ports in proofs/spin) or the release pipeline
-#     they model changed ("store model"). CI also runs it on changes to the store's code, which the
+#   - SPIN, when the models (proofs/spin) or their scripts
+#     changed ("store model"). CI also runs it on changes to the store's code, which the
 #     hook leaves to CI.
 #
 # CONTRIBUTING.md, "Git hooks".
@@ -121,7 +121,7 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 		[[ -z $(cd "$tree/$mod" && gofmt -l .) ]] || fail "gofmt: $mod is not formatted"
 		(cd "$tree/$mod" && go vet ./...) || fail "go vet found problems in $mod"
 	done < <(grep -o '^runner/tools/[^/]*/' <<<"$changed" | sort -u)
-	if grep -qE '^proofs/(tla|spin)/|^\.github/workflows/store-model\.yml$|^\.github/scripts/spin[a-z-]*\.sh$' <<<"$changed"; then
+	if grep -qE '^proofs/spin/|^\.github/workflows/store-model\.yml$|^\.github/scripts/spin[a-z-]*\.sh$' <<<"$changed"; then
 		say "SPIN, the store's models (a minute)"
 		command -v spin >/dev/null || fail "the models changed, and checking them needs SPIN 6.5.2 (.github/scripts/spin.sh)"
 		(cd "$tree" && SPIN_DIR="${SPIN_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zig-runner-spin}" .github/scripts/spin.sh >"$quiet") ||

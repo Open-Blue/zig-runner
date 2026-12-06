@@ -1,6 +1,6 @@
 /* A mutant SPIN must fail: NoWrongValid. A failed settle refuses its layer, but any job of the boot may
  * take a pending one: a reader takes it before its writer's settle finds the loss (or after its runner was killed).
- * Written from proofs/tla/StoreDeferred-shared-pending.cfg by proofs/spin/cfg.py: change the .cfg, not this. */
+ * Written from proofs/spin/cfg/StoreDeferred-shared-pending.cfg by proofs/spin/cfg.py: change the .cfg, not this. */
 #define NP 2
 #define NR 1
 #define NS 1

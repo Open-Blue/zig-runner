@@ -2,7 +2,7 @@
  * its LOCK_EX: collect opens an entry's lock file to evict it, a reader finding the entry broken
  * evicts it first, a builder publishes the key again and holds it, and collect's flock on the old,
  * unlinked lock file succeeds and its rename by name takes the new entry from under the builder.
- * Written from proofs/tla/StoreLocking-unchecked-evict.cfg by proofs/spin/cfg.py: change the .cfg, not this. */
+ * Written from proofs/spin/cfg/StoreLocking-unchecked-evict.cfg by proofs/spin/cfg.py: change the .cfg, not this. */
 #define NP 2
 #define NSK 0
 #define NBK 1
