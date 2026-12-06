@@ -419,8 +419,7 @@ fn matchOne(arena: Allocator, file: []const []const u8, pat: []const Part, parti
 /// stop, as minimatch does, but the answer for the rest of the pattern from a place depends only
 /// on the two places: one that failed is not tried again (one that matched ends the whole match).
 /// So each pair of places is tried once, O(file² × pattern) at worst, where without that a path
-/// and a pattern with many `**` took exponential time. The cases are minimatch's, and
-/// `proofs/Glob/Match.lean`'s `matchOne`.
+/// and a pattern with many `**` took exponential time. The cases are minimatch's `matchOne`.
 const OneMatch = struct {
     arena: Allocator,
     file: []const []const u8,

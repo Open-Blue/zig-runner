@@ -1,15 +1,16 @@
-//! The native step store's key against the Lean model's (proofs/Runner/Native.lean, P8).
+//! The native step store's key against fixed vectors in P8's format (docs/native-backend.md, P8).
 //!
-//! `testdata/step_keys.tsv` is written by the model (`keyoracle`, proofs/KeyOracle.lean) and checked
-//! to be its output by .github/scripts/key-vectors.sh. Each line is two inputs, whether the model's
-//! keys for them are equal, and for each the bytes the store must hash: `key` lines for a step's or
+//! `testdata/step_keys.tsv` was written by the Lean model of the key, which was removed on
+//! 2026-12-06; the file now stands by itself, and a change to it is a change of the store's key
+//! format (`Store.store_format`). "The model" below is what the file records. Each line is two
+//! inputs, whether their keys are equal, and for each the bytes the store must hash: `key` lines for a step's or
 //! a base's key (`Store.KeyHasher.init(tag)`, `core`, then `Backend.keyFor`'s tail), `below` lines
 //! for the digest below a base (`Backend.below`). Two checks:
 //!
 //! - the preimage: a key's bytes as P2's `Store.KeyHasher` writes them, and the digest below a
 //!   base's, must be the model's;
 //! - the relation: a key function must give equal keys exactly where the model does. This half
-//!   holds of any sound spelling (`Native.native_key_iff`), so it applies to the store's key
+//!   holds of any sound spelling, so it applies to the store's key
 //!   whatever bytes it hashes.
 //!
 //! Both go through P2's own code: keys through `Store.KeyHasher` (`init`, `core`, its `bytes`

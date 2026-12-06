@@ -15,8 +15,7 @@ You need:
   `ZIG=/path/to/zig`.
 - Docker, for the Dagger backend and the overlayfs test run.
 - Optional, for the hooks when the matching files change: Go (actionlint and the Go tools), python3
-  with venv (zizmor), Lean's `lake` from [elan](https://github.com/leanprover/elan) (the proofs),
-  and `spin` (the store's and the release pipeline's models).
+  with venv (zizmor), and `spin` (the store's and the release pipeline's models).
 
 Build and test:
 
@@ -70,7 +69,7 @@ git config core.hooksPath .githooks
   name's prefix, `zig fmt`, GitHub's expression cases, the build and tests, and the unsafe
   constructs ratchet. When runner code changed: the tests again on overlayfs (in Docker) and ZLint.
   When the matching files changed: actionlint, zizmor and the check names the release waits for;
-  shellcheck and shfmt; hadolint; `gofmt` and `go vet`; the Lean proofs and the `hashFiles()` model;
+  shellcheck and shfmt; hadolint; `gofmt` and `go vet`;
   SPIN (`spin.sh` runs as many configurations at once as the cores and memory it is given allow,
   cgroup limits included; `SPIN_JOBS=N` fixes the number). A small change takes under a minute.
 

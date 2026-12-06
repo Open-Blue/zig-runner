@@ -48,13 +48,6 @@
       "groupName": "zlib-ng"
     },
     {
-      "description": "A new Lean: its own pull request. proofs/lean-toolchain and install-lean.sh move together, and install-lean.sh's checksums are updated by hand from the release's assets, which CI enforces by failing until they are.",
-      "matchDepNames": [
-        "leanprover/lean4"
-      ],
-      "groupName": "lean"
-    },
-    {
       "description": "tls.zig, the old TLS client's library, pinned by commit in runner/build.zig.zon's URL for the TLS oracle (`zig build test-tls-oracle -Dtls-oracle`): its own pull request for each new commit on its main branch (commits have no release dates, so no week's wait). The zon's .hash must follow, which Renovate cannot compute: it is updated by hand (`zig fetch` the new URL), and the TLS oracle job fails until it is (`zig build` compares the hash with the fetched commit's), as for Zig's checksums.",
       "matchDepNames": [
         "https://github.com/ianic/tls.zig"
@@ -327,20 +320,6 @@
       ],
       "depNameTemplate": "zlib-ng/zlib-ng",
       "datasourceTemplate": "github-tags"
-    },
-    {
-      "description": "Lean: install-lean.sh and proofs/lean-toolchain (versions are releases of leanprover/lean4).",
-      "customType": "regex",
-      "managerFilePatterns": [
-        "/^\\.github/scripts/install-lean\\.sh$/",
-        "/^proofs/lean-toolchain$/"
-      ],
-      "matchStrings": [
-        "(?:\\nversion=|leanprover/lean4:v)(?<currentValue>\\d+\\.\\d+\\.\\d+)"
-      ],
-      "depNameTemplate": "leanprover/lean4",
-      "datasourceTemplate": "github-releases",
-      "extractVersionTemplate": "^v(?<version>\\d+\\.\\d+\\.\\d+)$"
     },
     {
       "description": "Images the scripts run, pinned by digest (shellcheck, and the reference implementations the diff tools compare with).",

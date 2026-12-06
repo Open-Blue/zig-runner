@@ -79,7 +79,7 @@ repository and the reason its files read as they do; keep it.
   is not obvious.
 - Name other code in backticks by the name a reader can search for (`` `Exec.outputKeyed` ``, ``
   `scan` ``). When code moves or is renamed, the same pull request updates what cites it, including
-  `proofs/README.md` and the Lean files, which name runner functions by name.
+  `proofs/README.md` and the models, which name runner functions by name.
 - No commented-out code, no TODOs without an issue.
 
 ## When they conflict

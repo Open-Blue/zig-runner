@@ -1,0 +1,3 @@
+kind: Fixed
+body: The Lean proofs are removed, with the Proofs check, the Lean toolchain, its Renovate rule and the glob and key oracles that tied them to the code. The TLA+ models and SPIN stay, and runner/src/native/testdata/step_keys.tsv stays as fixed test vectors for the native key. Lean 4.36.0's kernel checker crashed on them (#660).
+time: 2026-12-06T07:43:19.257971075-05:00

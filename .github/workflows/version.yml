@@ -6,9 +6,8 @@
 # changie, tagged. main is protected; the RELEASE_DEPLOY_KEY deploy key may bypass that, and a tag
 # it pushes starts the release workflow. The key is the prod environment's: the job waits for the
 # maintainer's approval, and only runs from main (docs/OPERATIONS.md, "Environments").
-# main is tagged only once its own checks have passed on the commit released (ci.yml's and
-# proofs.yml's push runs): the merge queue checked each merge, but not main as it stands after
-# them. A run by hand may skip that wait (skip_main_checks), for a release that fixes what makes
+# main is tagged only once its own checks have passed on the commit released (ci.yml's push
+# run): the merge queue checked each merge, but not main as it stands after them. A run by hand may skip that wait (skip_main_checks), for a release that fixes what makes
 # them fail (prod's runner, broken by the release before); it still waits for approval.
 # On a schedule, not on the pull request's closing: main takes nothing but merges, and this runs
 # main's own workflow with nothing from any pull request (no pull_request_target).
@@ -90,9 +89,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: echo "tag=$(.github/scripts/next-version.sh)" >> "$GITHUB_OUTPUT"
 
-      # On the commit checked out, which the release commit goes on top of: what ci.yml and
-      # proofs.yml run on a push to main (not "Release builds", pull requests'
-      # only). Usually long done; a merge just before may still be running them.
+      # On the commit checked out, which the release commit goes on top of: what ci.yml runs
+      # on a push to main (not "Release builds", pull requests' only). Usually long done; a merge just before may still be running them.
       - name: Wait for main's checks
         if: steps.next.outputs.tag && !inputs.skip_main_checks
         env:
