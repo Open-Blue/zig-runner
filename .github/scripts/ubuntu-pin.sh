@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks the default job image, named in runner/src/dagger.zig (default_image): the shared base
+# Checks the default job image, named in runner/src/steps.zig (default_image): the shared base
 # every job's chain starts from, provisioned by set_up.zig. CI's "Workflows" job runs this on every
 # pull request. The pin must be one literal in a fixed shape (the literal is
 # split over two lines with ++), and a multi-arch index on Docker Hub covering both machines the
@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-source=runner/src/dagger.zig
+source=runner/src/steps.zig
 # The constant's two lines joined, then the quotes, spaces and ++ dropped: ubuntu:<tag>@sha256:<hex>.
 mapfile -t found < <(tr -d '\n' <"$source" |
 	grep -oE '"ubuntu:[A-Za-z0-9._-]+" *\+\+ *"@sha256:[a-f0-9]{64}"' | tr -d '" +')

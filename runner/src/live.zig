@@ -5,7 +5,7 @@
 //! steps through the Dagger observer; a task of its own sends both every 500 ms, so neither the
 //! steps nor the log reader wait on the network. Failures are reported once and never fail a job.
 const std = @import("std");
-const dagger = @import("dagger.zig");
+const job_steps = @import("steps.zig");
 const job_mod = @import("job.zig");
 const sink = @import("sink.zig");
 const feed = @import("github/feed.zig");
@@ -30,7 +30,7 @@ pub const Live = struct {
     /// the runner's own steps. `completejob` uses the same ids.
     ids: []const []const u8,
     /// Forwarded the job's step events (the database's run state).
-    next: ?dagger.Observer = null,
+    next: ?job_steps.Observer = null,
 
     mu: std.Io.Mutex = .init,
     /// Lines logged but not sent, per log step (guarded by `mu`).
@@ -87,7 +87,7 @@ pub const Live = struct {
         job: *const job_mod.Job,
         log: *sink.LogSink,
     ) !Live {
-        const n = dagger.logSteps(job.steps.len) + 1;
+        const n = job_steps.logSteps(job.steps.len) + 1;
         const ids = try arena.alloc([]const u8, n);
         for (ids, 0..) |*id, i| {
             if (i >= 1 and i <= job.steps.len and job.steps[i - 1].id.len > 0) {
@@ -122,7 +122,7 @@ pub const Live = struct {
         return .{ .ptr = l, .onLine = onLine };
     }
 
-    pub fn observer(l: *Live) dagger.Observer {
+    pub fn observer(l: *Live) job_steps.Observer {
         return .{
             .ptr = l,
             .startedFn = stepStarted,
@@ -236,7 +236,7 @@ pub const Live = struct {
         if (l.next) |o| o.startedFn(o.ptr, number, name, started_ms);
     }
 
-    fn stepFinished(ptr: *anyopaque, number: u32, res: dagger.StepResult) void {
+    fn stepFinished(ptr: *anyopaque, number: u32, res: job_steps.StepResult) void {
         const l: *Live = @ptrCast(@alignCast(ptr));
         const in_job = number >= 1 and number <= l.job.steps.len;
         const step_name = if (in_job) l.job.steps[number - 1].name else "";
@@ -254,7 +254,7 @@ pub const Live = struct {
 
     fn extraStarted(
         ptr: *anyopaque,
-        kind: dagger.ExtraKind,
+        kind: job_steps.ExtraKind,
         log_step: u32,
         name: []const u8,
         started_ms: i64,
@@ -268,12 +268,12 @@ pub const Live = struct {
         l.begin(log_step, name, started_ms);
     }
 
-    fn extraFinished(ptr: *anyopaque, e: dagger.ExtraStep) void {
+    fn extraFinished(ptr: *anyopaque, e: job_steps.ExtraStep) void {
         const l: *Live = @ptrCast(@alignCast(ptr));
         l.end(e.log_step, e.name, conclusionOf(e.outcome, false), e.started_ms, e.completed_ms);
     }
 
-    pub fn conclusionOf(outcome: dagger.Outcome, continued: bool) Conclusion {
+    pub fn conclusionOf(outcome: job_steps.Outcome, continued: bool) Conclusion {
         return switch (outcome) {
             .success => .success,
             .failure => if (continued) .success else .failure,

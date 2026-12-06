@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks the busybox the runner puts into job containers, named in runner/src/dagger.zig
+# Checks the busybox the runner puts into job containers, named in runner/src/steps.zig
 # (busybox_image) and run by Docker actions, service containers and output keys: CI's "Workflows"
 # job runs this on every pull request. The pin must be one literal split over two lines with ++
 # (tag, then digest), still pullable, a multi-arch index
@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-source=runner/src/dagger.zig
+source=runner/src/steps.zig
 # The constant's two lines joined, then the quotes, spaces and ++ dropped: busybox:<tag>@sha256:<hex>.
 mapfile -t found < <(tr -d '\n' <"$source" |
 	grep -oE '"busybox:[A-Za-z0-9._-]+" *\+\+ *"@sha256:[a-f0-9]{64}"' | tr -d '" +')
@@ -38,7 +38,7 @@ if ! jq -e '
 	exit 1
 fi
 
-# The applets the runner's scripts run (dagger/docker.zig, services.zig, output_keys.zig), and
+# The applets the runner's scripts run (steps/docker.zig, services.zig, output_keys.zig), and
 # mv -T, which the output store relies on.
 applets=$(docker run --rm "$address" sh -c 'busybox --list && mkdir /a /b && mv -T /a /b') || {
 	echo "busybox-pin: could not run $address (pull failed, or an applet the runner uses is missing)" >&2

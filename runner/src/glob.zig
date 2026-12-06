@@ -23,7 +23,7 @@
 //!   `*`, `?`, `[...]` classes (with `!`/`^`, ranges and POSIX classes), `\` escapes and `**`.
 //!
 //! The file system is whatever `Fs` answers, many paths at a time: Dagger's API in a Dagger job
-//! (`dagger/hash_files.zig`), the job's layers in a native one (`native/hash_files.zig`), the local disk in `tools/hashfilescorpus.zig`, which compares this
+//! (`steps/hash_files.zig`), the job's layers in a native one (`native/hash_files.zig`), the local disk in `tools/hashfilescorpus.zig`, which compares this
 //! with GitHub's script (`.github/scripts/hashfiles-diff.sh`).
 const std = @import("std");
 

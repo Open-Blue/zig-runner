@@ -18,7 +18,7 @@
 const std = @import("std");
 const net_client = @import("../net_client.zig");
 const ratelimit = @import("../github/ratelimit.zig");
-const checkout = @import("../dagger/checkout.zig");
+const checkout = @import("../steps/checkout.zig");
 const sandbox = @import("sandbox.zig");
 const Backend = @import("Backend.zig");
 
@@ -503,11 +503,11 @@ test "paxCommit survives every prefix and every flipped byte of a real header" {
 
 const Io = std.Io;
 const job_mod = @import("../job.zig");
-const dagger = @import("../dagger.zig");
+const job_steps = @import("../steps.zig");
 const sink = @import("../sink.zig");
-const testStep = @import("../dagger/testing.zig").testStep;
-const testJob = @import("../dagger/testing.zig").testJob;
-const usesStep = @import("../dagger/testing.zig").usesStep;
+const testStep = @import("../steps/testing.zig").testStep;
+const testJob = @import("../steps/testing.zig").testJob;
+const usesStep = @import("../steps/testing.zig").usesStep;
 
 /// GitHub's two hosts for a tarball, on 127.0.0.1: `api_path` answers 302 to `/cdn` on "localhost"
 /// (a host that must never see the token, as codeload must not), `archive_path` answers the
@@ -928,7 +928,7 @@ test "extraction makes a mode 000 directory usable by the job's user" {
 const tree_listing = "echo BEGIN-LIST''ING; find . -path ./.git -prune -o -printf '%P|%y|%m|%s|%T@\\n' | sort; " ++
     "find . -path ./.git -prune -o -type f -exec sha256sum {} + | sort -k2; readlink link; echo END-LIST''ING";
 
-fn expectSucceeded(res: dagger.Result, text: []const u8, steps: usize) !void {
+fn expectSucceeded(res: job_steps.Result, text: []const u8, steps: usize) !void {
     for (res.steps[0..steps]) |st| if (st.outcome != .success) {
         std.debug.print("a step failed ({s}); engine {s}\n{s}\n", .{ @tagName(st.outcome), res.engine_error orelse "-", text });
         return error.TestUnexpectedResult;
@@ -963,7 +963,7 @@ test "native checkout in an image with no git: the tarball's tree is the git che
     var job1 = testJob(&.{ co, check });
     job1.github.server_url = try std.fmt.allocPrint(arena, "file://{s}", .{ar.root});
     job1.env = &.{.{ .name = "GIT_CONFIG_PARAMETERS", .value = .{ .lit = "'safe.directory=*'" } }};
-    const res1 = try dagger.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job1, &log1);
+    const res1 = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job1, &log1);
     try expectSucceeded(res1, w1.written(), 2);
 
     // Without: a `git` that is not found, and the tarball from a server.
@@ -984,7 +984,7 @@ test "native checkout in an image with no git: the tarball's tree is the git che
     var job2 = testJob(&.{ co, check });
     job2.github.server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.port});
     job2.secret_vars = &.{.{ .name = "GITHUB_TOKEN", .value = "tok-123" }};
-    const res2 = try dagger.run(arena, io, &env, .{ .native = cfg2, .step_user = .root, .gpa = std.testing.allocator }, job2, &log2);
+    const res2 = try job_steps.run(arena, io, &env, .{ .native = cfg2, .step_user = .root, .gpa = std.testing.allocator }, job2, &log2);
     try expectSucceeded(res2, w2.written(), 2);
 
     try std.testing.expect(std.mem.indexOf(u8, w2.written(), "the repository's tarball (the job's image has no git)") != null);
@@ -1036,9 +1036,9 @@ test "a remote action fetched in an image with no git: its archive extracted, th
     var env: std.process.Environ.Map = .init(arena);
     var w: Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    const res = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
     errdefer std.debug.print("{s}\n", .{w.written()});
-    try std.testing.expectEqual(dagger.Outcome.success, res.steps[0].outcome);
+    try std.testing.expectEqual(job_steps.Outcome.success, res.steps[0].outcome);
     const text = w.written();
     // The commit is the one `git archive` recorded; the action ran from its extracted tree.
     try std.testing.expect(std.mem.indexOf(u8, text, try std.fmt.allocPrint(arena, "Download action repository 'o/act@v1' (SHA:{s})", .{ar.sha})) != null);
@@ -1079,7 +1079,7 @@ test "an action on a host the workflow names is not downloaded by the runner in 
     var env: std.process.Environ.Map = .init(arena);
     var w: Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    var res = try dagger.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    var res = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
     errdefer std.debug.print("{s}\n", .{w.written()});
     try std.testing.expect(res.steps.len == 0 or res.steps[0].outcome != .success);
     try std.testing.expect(std.mem.indexOf(u8, w.written(), "the runner does not fetch other hosts from its own network") != null);
@@ -1090,8 +1090,8 @@ test "an action on a host the workflow names is not downloaded by the runner in 
     w.clearRetainingCapacity();
     job = testJob(steps[1..2]);
     job.github.server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{instance.port});
-    res = try dagger.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
-    try std.testing.expectEqual(dagger.Outcome.success, res.steps[0].outcome);
+    res = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    try std.testing.expectEqual(job_steps.Outcome.success, res.steps[0].outcome);
     try std.testing.expect(std.mem.indexOf(u8, w.written(), "instance-ran") != null);
     try std.testing.expect(instance.requests.load(.acquire) > 0);
     try std.testing.expectEqual(@as(u32, 0), other.requests.load(.acquire));
@@ -1132,7 +1132,7 @@ test "after the first fetch finds no git, the next action's fetch does not run g
     var env: std.process.Environ.Map = .init(arena);
     var w: Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    const res = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
     errdefer std.debug.print("{s}\n", .{w.written()});
     try expectSucceeded(res, w.written(), 2);
     const runs = try tmp.dir.readFileAlloc(io, "git-runs", arena, .limited(1 << 12));
@@ -1163,7 +1163,7 @@ test "an action pinned to a commit the archive is not: the step says both" {
     var env: std.process.Environ.Map = .init(arena);
     var w: Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    const res = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
     errdefer std.debug.print("{s}\n", .{w.written()});
     try std.testing.expect(res.steps[0].outcome != .success);
     const text = w.written();
@@ -1197,10 +1197,10 @@ test "fetch retry: an action fetch over the tarball whose connection is dropped 
     var env: std.process.Environ.Map = .init(arena);
     var w: Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    const res = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
     const text = w.written();
     errdefer std.debug.print("{s}\n", .{text});
-    try std.testing.expectEqual(dagger.Outcome.success, res.steps[0].outcome);
+    try std.testing.expectEqual(job_steps.Outcome.success, res.steps[0].outcome);
     // The first fetch met a connection closed on every try (the library's own try and its one
     // repeat on a new connection, both spent); the second got the archive.
     try std.testing.expectEqual(library_attempts + 1, srv.requests.load(.acquire));
@@ -1232,7 +1232,7 @@ test "fetch retry: an action fetch over the tarball that gets a 404 is not tried
     var env: std.process.Environ.Map = .init(arena);
     var w: Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    const res = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
     const text = w.written();
     errdefer std.debug.print("{s}\n", .{text});
     try std.testing.expect(!res.succeeded and res.set_up_failed);
@@ -1272,7 +1272,7 @@ test "fetch retry: a checkout over the tarball whose connection is dropped every
     var job = testJob(&.{co});
     job.github.server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.port});
     job.secret_vars = &.{.{ .name = "GITHUB_TOKEN", .value = "tok-123" }};
-    const res = try dagger.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    const res = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
     errdefer std.debug.print("{s}\n", .{w.written()});
     try expectSucceeded(res, w.written(), 1);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, w.written(), "##[warning]Failed to fetch repository 'o/r@"));
@@ -1306,7 +1306,7 @@ test "fetch retry: a tarball whose unpacking fails leaves no layer behind, so a 
     try std.testing.expect(std.mem.startsWith(u8, got.failed, "could not unpack "));
     try std.testing.expectEqual(before, b.layers.items.len);
     // And it is not the download's failure: never tried again, whatever the names in it.
-    try std.testing.expect(!@import("../dagger/fetch_retry.zig").transientDownload(got.failed));
+    try std.testing.expect(!@import("../steps/fetch_retry.zig").transientDownload(got.failed));
 }
 
 test "download: the whole download, its attempts and the waits between them, is within one limit" {
@@ -1357,7 +1357,7 @@ test "download: a status that was retried is not the reason of the failure that 
     try std.testing.expect(std.mem.endsWith(u8, msg, ": NetworkIo"));
     try std.testing.expect(std.mem.indexOf(u8, msg, "HTTP 503") == null);
     // So the fetch's own retries see a transport failure and try again.
-    try std.testing.expect(@import("../dagger/fetch_retry.zig").transientDownload(msg));
+    try std.testing.expect(@import("../steps/fetch_retry.zig").transientDownload(msg));
 }
 
 test "download: a body cut after a good part of the archive is not tried again; one cut early is" {
@@ -1369,7 +1369,7 @@ test "download: a body cut after a good part of the archive is not tried again; 
     const ar = try testArchive(arena, &tmp);
     const io = std.testing.io;
     const dest = try std.fmt.allocPrint(arena, "{s}/got.tgz", .{ar.root});
-    const retry = @import("../dagger/fetch_retry.zig");
+    const retry = @import("../steps/fetch_retry.zig");
     var cut: TestServer = .{ .cut_path = "/cut", .cut_at = 5000, .body = ar.tgz };
     try cut.start();
     defer cut.stop();
@@ -1401,7 +1401,7 @@ test "download: a body that stops arriving is given up at read_idle, not at the 
     const why = (try downloadFailure(arena, std.testing.allocator, io, .{ .url = url, .read_idle = .fromMilliseconds(300) }, dest)).?;
     try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1900);
     try std.testing.expect(std.mem.endsWith(u8, why, ": no data arrived for 300 ms"));
-    try std.testing.expect(@import("../dagger/fetch_retry.zig").transientDownload(why));
+    try std.testing.expect(@import("../steps/fetch_retry.zig").transientDownload(why));
 }
 
 test "download: the token goes to the first origin only, a port of the same host included" {

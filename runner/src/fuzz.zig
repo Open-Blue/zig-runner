@@ -39,9 +39,9 @@ const registry = @import("native/oci/registry.zig");
 const tarball = @import("native/tarball.zig");
 const redact = @import("redact.zig");
 const sink = @import("sink.zig");
-const dagger = @import("dagger.zig");
-const JobLog = @import("dagger/JobLog.zig");
-const scripts = @import("dagger/scripts.zig");
+const job_steps = @import("steps.zig");
+const JobLog = @import("steps/JobLog.zig");
+const scripts = @import("steps/scripts.zig");
 const engine = @import("engine.zig");
 const job_mod = @import("job.zig");
 const exchange = @import("loop/exchange.zig");
@@ -1373,7 +1373,7 @@ fn secretMasking(_: void, smith: *Smith) !void {
     };
     var sd: JobLog.SpanDemux = .{ .sh = &sh, .gpa = std.testing.allocator, .max_line = max_line };
     defer sd.deinit();
-    JobLog.SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = dagger.marker ++ "begin 1 m\n" });
+    JobLog.SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = job_steps.marker ++ "begin 1 m\n" });
     var at: usize = 0;
     var k: usize = 0;
     while (at < text.items.len) : (k += 1) {

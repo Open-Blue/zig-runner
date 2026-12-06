@@ -96,7 +96,7 @@ if [[ -n ${ZIG_TEST_FILTER:-} ]]; then
 	filter=(--test-filter "$ZIG_TEST_FILTER")
 fi
 # ZIG_TEST_IN_CONTAINER=1: the tests run in a Docker container of the default job image
-# (runner/src/dagger.zig), as the project's own runner runs them on a push to main, where the
+# (runner/src/steps.zig), as the project's own runner runs them on a push to main, where the
 # working directory is the container's overlayfs: not the host's ext4 or tmpfs, which pull
 # requests test on. Overlayfs differs where tests can notice (it grants a read lease over a
 # writable mapping, #332's test relied on the opposite). The user is the host's, not root; Docker's default seccomp refuses the namespaces
@@ -104,9 +104,9 @@ fi
 # container's /tmp (their `.zig-cache/tmp` is relative to it); the scratch directory and the test
 # binary's are mounted read-only at their own paths.
 if [[ ${ZIG_TEST_IN_CONTAINER:-} == 1 ]]; then
-	image=$(tr -d '\n' <../runner/src/dagger.zig | grep -oE '"ubuntu:[A-Za-z0-9._-]+" *\+\+ *"@sha256:[a-f0-9]{64}"' | tr -d '" +')
+	image=$(tr -d '\n' <../runner/src/steps.zig | grep -oE '"ubuntu:[A-Za-z0-9._-]+" *\+\+ *"@sha256:[a-f0-9]{64}"' | tr -d '" +')
 	[[ -n $image ]] || {
-		echo "zig-test.sh: no default_image in runner/src/dagger.zig" >&2
+		echo "zig-test.sh: no default_image in runner/src/steps.zig" >&2
 		exit 1
 	}
 	for attempt in 1 2 3; do

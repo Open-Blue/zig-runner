@@ -7,7 +7,7 @@ const jitconfig = @import("github/jitconfig.zig");
 const auth = @import("github/auth.zig");
 const broker = @import("github/broker.zig");
 const engine = @import("engine.zig");
-const dagger = @import("dagger.zig");
+const job_steps = @import("steps.zig");
 const db = @import("db.zig");
 const sink = @import("sink.zig");
 const admission = @import("admission.zig");
@@ -566,7 +566,7 @@ fn engineSource(cfg: *const Config) admission.Engine.Source {
 /// warm is said and nothing else: the first job builds what it needs, as before.
 ///
 /// On the native backend (`RUNNER_BACKEND=native`, with or without an engine) the same is done to
-/// the native store, once when the pool starts (`onceNative`, `dagger.warmNative`): the image's
+/// the native store, once when the pool starts (`onceNative`, `job_steps.warmNative`): the image's
 /// pull and provisioning and the Zig seeds, which an empty store otherwise makes inside the first
 /// jobs' "Set up job" (32 s of pull and provisioning, and 130 to 165 s for the seed, on the
 /// laptop). It runs in a job directory and cgroup of its own, through the memory gate as a job
@@ -590,7 +590,7 @@ pub const Warmer = struct {
     socket: ?engine.SocketIdentity = null,
     returns: ?u32 = null,
     /// Requested when the pool stops: a wait ends, and a query is aborted.
-    cancel: dagger.Cancel = .{},
+    cancel: job_steps.Cancel = .{},
     /// The current warm went through the gate, and when.
     admitted: bool = false,
     admitted_ms: i64 = 0,
@@ -599,7 +599,7 @@ pub const Warmer = struct {
     future: ?std.Io.Future(void) = null,
     calls: Calls = .{},
     /// The native backend's settings, when the pool has the native store to warm.
-    native: ?dagger.Backend.Config = null,
+    native: ?job_steps.Backend.Config = null,
     /// There is an engine to warm (`engineWarm`).
     engine_warm: bool = true,
     /// The native store's warm is over (`beforeListen` did it): `run` does not make it again.
@@ -608,8 +608,8 @@ pub const Warmer = struct {
     before_listen_max_ms: i64 = before_listen_max_ms_default,
 
     const Calls = struct {
-        warm: *const @TypeOf(dagger.warm) = dagger.warm,
-        warm_native: *const @TypeOf(dagger.warmNative) = dagger.warmNative,
+        warm: *const @TypeOf(job_steps.warm) = job_steps.warm,
+        warm_native: *const @TypeOf(job_steps.warmNative) = job_steps.warmNative,
         socket: *const @TypeOf(engine.SocketIdentity.of) = engine.SocketIdentity.of,
     };
 
@@ -637,7 +637,7 @@ pub const Warmer = struct {
         if (!c.cfg.prewarm) return null;
         // The native store has an engine-free warm of its own: what a pool with no engine has to
         // warm, and what a native pool with one warms beside the engine's.
-        const native = dagger.Backend.configFor(c.arena, c.io, c.environ, c.cfg, true) catch |e| n: {
+        const native = job_steps.Backend.configFor(c.arena, c.io, c.environ, c.cfg, true) catch |e| n: {
             try c.log.say("pre-warm: the native backend is not configured, so its store is not warmed");
             logfmt.warn("native_prewarm_not_configured", "err={t}", .{e});
             break :n null;
@@ -782,7 +782,7 @@ pub const Warmer = struct {
         return engine.SocketIdentity.changed(w.socket, now);
     }
 
-    /// The native store's warm (`dagger.warmNative`), said in one line. Once for the pool: nothing
+    /// The native store's warm (`job_steps.warmNative`), said in one line. Once for the pool: nothing
     /// wipes the store while the runner is up, and an eviction is made good by the job that
     /// needs what it took.
     fn onceNative(w: *Warmer) void {
@@ -1959,17 +1959,17 @@ test "the pool logs what it trusts once at startup, and warns when prod trusts e
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), warning) != null);
 }
 
-/// `dagger.warm` for the Warmer's tests: what it was asked, and the gate as the warm found it.
+/// `job_steps.warm` for the Warmer's tests: what it was asked, and the gate as the warm found it.
 const FakeWarm = struct {
     var calls: std.atomic.Value(u32) = .init(0);
-    var opts: dagger.Options = .{};
+    var opts: job_steps.Options = .{};
     var memory: ?*admission.Admission = null;
     var during: ?admission.Admission.Slot = null;
     /// How long the warm takes, and what it raises the engine's working set by, if measured.
     var took_ms: i64 = 0;
     var rose_mb: ?u64 = null;
 
-    fn warm(_: Allocator, _: std.Io, o: dagger.Options, ready: dagger.Ready, _: *[]const u8) anyerror!@import("dagger/set_up.zig").Warmed {
+    fn warm(_: Allocator, _: std.Io, o: job_steps.Options, ready: job_steps.Ready, _: *[]const u8) anyerror!@import("steps/set_up.zig").Warmed {
         _ = calls.fetchAdd(1, .acq_rel);
         opts = o;
         if (!ready.readyFn(ready.ptr)) return error.Cancelled;
@@ -2223,10 +2223,10 @@ test "no pre-warm when it is off, with RUNNER_ENGINE=cli, or when the runner tru
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "trusts no ref") != null);
 }
 
-/// `dagger.warmNative` for the Warmer's tests: what it was asked, and the gate as it found it.
+/// `job_steps.warmNative` for the Warmer's tests: what it was asked, and the gate as it found it.
 const FakeNative = struct {
     var calls: std.atomic.Value(u32) = .init(0);
-    var opts: dagger.Options = .{};
+    var opts: job_steps.Options = .{};
     var memory: ?*admission.Admission = null;
     var during: ?admission.Admission.Slot = null;
     var failure: ?anyerror = null;
@@ -2237,7 +2237,7 @@ const FakeNative = struct {
     var block = false;
     var released: std.atomic.Value(bool) = .init(false);
 
-    fn warm(_: Allocator, io: std.Io, o: dagger.Options, ready: dagger.Ready, msg: *[]const u8) anyerror!dagger.Backend.Warmed {
+    fn warm(_: Allocator, io: std.Io, o: job_steps.Options, ready: job_steps.Ready, msg: *[]const u8) anyerror!job_steps.Backend.Warmed {
         _ = calls.fetchAdd(1, .acq_rel);
         opts = o;
         if (!ready.readyFn(ready.ptr)) return error.Cancelled;

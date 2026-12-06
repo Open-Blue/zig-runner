@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # The default job image with the runner's packages installed: what the runner provisions every
 # new machine with (set_up.zig, `provision_script` and `provision_runner_script`), built once here
-# and pulled instead (runner/src/dagger/provisioned.zig). It holds no copy of that script: the
+# and pulled instead (runner/src/steps/provisioned.zig). It holds no copy of that script: the
 # "provisioned image" workflow gets the base image, the script and the fingerprint from the runner
 # binary itself (`--provisioned-image=VARIANT`, `--provision-script=VARIANT`) and passes them in.
 #

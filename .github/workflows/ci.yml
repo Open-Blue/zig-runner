@@ -114,7 +114,7 @@ jobs:
       - name: Unsafe constructs ratchet
         run: .github/scripts/unsafe-ratchet.sh
 
-      # The runner's check of the tool cache's trees (runner/src/dagger/tool_trees.sh), on a small
+      # The runner's check of the tool cache's trees (runner/src/steps/tool_trees.sh), on a small
       # fake tree: its lists let it skip re-reading unchanged files, never a changed, added or
       # deleted one, and a list a job writes into the tool cache is never read.
       - name: Tool cache tree check
@@ -134,7 +134,7 @@ jobs:
             changie batch auto --dry-run >/dev/null
           fi
 
-      # The busybox the runner puts into job containers (runner/src/dagger.zig), pinned by digest:
+      # The busybox the runner puts into job containers (runner/src/steps.zig), pinned by digest:
       # checked to be a pullable multi-arch index (amd64 and arm64) with the applets Docker actions,
       # services and output keys use, so a busybox update, or a re-wrapped literal,
       # fails here, not on a runner. Docker Hub is asked anonymously from GitHub's shared addresses:
@@ -149,7 +149,7 @@ jobs:
             sleep $((attempt * 15))
           done
 
-      # The default job image (runner/src/dagger.zig), the shared base of every job, pinned by
+      # The default job image (runner/src/steps.zig), the shared base of every job, pinned by
       # digest: checked to be a multi-arch index (amd64 and arm64) whose bytes hash to the pin, so
       # an ubuntu update, or a re-wrapped literal, fails here, not on a runner. Asked
       # of Docker Hub's registry API anonymously, with curl: only a fetch that fails (exit 75) is
@@ -191,7 +191,7 @@ jobs:
             sleep $((attempt * 15))
           done
 
-      # The provisioned images (runner/src/dagger/provisioned_pin.zig), pinned by digest once the
+      # The provisioned images (runner/src/steps/provisioned_pin.zig), pinned by digest once the
       # "provisioned image" workflow published them: checked to be indexes for amd64 and arm64
       # whose images are labelled with the fingerprint the pin says, so a pin of a missing or
       # another image fails here, not on a runner. (That the fingerprint is the current script's

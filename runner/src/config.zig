@@ -106,7 +106,7 @@ pub const Config = struct {
     dagger_cmd: []const u8 = "dagger",
     /// Base image for jobs. The default (pinned by digest; its bare name means the same) gets git,
     /// curl and CA certificates installed (cached by Dagger); a custom image is used as is.
-    image: []const u8 = @import("dagger.zig").default_image,
+    image: []const u8 = @import("steps.zig").default_image,
     log_flush_lines: u32 = 200,
     log_flush_ms: u32 = 500,
     /// What runs JavaScript actions (`runs.using: node*`). Bun by default; Node for exact Node
@@ -145,7 +145,7 @@ pub const Config = struct {
     /// razorbill's Install Zig under load. Only in jobs without `dagger_nesting`, whose steps
     /// cannot reach the lists' volume (`set_up.verifyToolTrees`).
     tool_trees: bool = true,
-    /// Pull the default image already provisioned (`dagger/provisioned.zig`, from ghcr.io) instead
+    /// Pull the default image already provisioned (`steps/provisioned.zig`, from ghcr.io) instead
     /// of running `apt-get install` in it, when this build pins one; any failure to pull provisions
     /// with apt as before (`RUNNER_PROVISIONED_IMAGE`). Off for a host that must pull from nowhere
     /// but the Ubuntu mirrors.
