@@ -334,6 +334,7 @@ proctype Runner() {
 		fi;
 		S.fdk = ky; S.fdg = lockIno[ky]; S.pc = FLOCK_SH;
 		if
+		/* lockBeside removes what is no regular file. */
 		:: ky == INNER -> planted = 0
 		:: else
 		fi }
@@ -382,7 +383,8 @@ proctype Runner() {
 	:: d_step { S.pc == MAKE ->
 		ky = S.key; nextId++; dirOf[ky] = nextId; tmp = tmp & ~BIT(ky); S.pc = DOWN }
 	/* Exclusive given up for shared, for the job: by holdDir again in the code, as flock's own
-	 * conversion is no more atomic, so an eviction may come between (`down`, then `flock_sh2`). */
+	 * conversion is no more atomic, so an eviction may come between (`down`, then
+	 * `flock_sh2`). */
 	/* Down */
 	:: d_step { S.pc == DOWN -> drop(ME, S.fdk, S.fdg); S.pc = FLOCK_SH2 }
 	/* FlockSh2 */
@@ -405,7 +407,8 @@ proctype Runner() {
 	:: d_step { S.pc == USE ->
 		drop(ME, S.fdk, S.fdg); S.fdk = 0; S.fdg = 0; S.held = 0; S.pc = GC_LOCK }
 
-	/* evict.run. Next1's choice of the next job's key: key 0 (or the end), then key 1. */
+	/* evict.run, at the job's end, under gc.lock, non-blocking. Next1's choice of the next
+	 * job's key: key 0 (or the end), then key 1. */
 
 	/* GcLock */
 	:: d_step { S.pc == GC_LOCK && gc == 0 ->
@@ -427,7 +430,8 @@ proctype Runner() {
 		:: cn && !STUCKGOES -> stopped = 1; S.pc = GC_END
 		:: else -> S.pc = GC_NEXT
 		fi }
-	/* GcDead: a live tree. The sync first, when one is owed; else the least live tree, three ways. */
+	/* GcDead: a live tree. The sync first, when one is owed; else the least live tree, three
+	 * ways. */
 	:: atomic { S.pc == GC_DEAD && ANYLIVE ->
 		d_step {
 			cn = 0;
@@ -597,8 +601,8 @@ end:
 	/* The machine dies: every process, and a rename to a dead name no sync covered, whose tree
 	 * comes back under its name with whatever was deleted of it. Lock files are files: they
 	 * stay. A published tree was synced before its rename (ensure), a volume has no such
-	 * promise, and neither is modelled further here: StoreLockingModel.pml has the data's order, and
-	 * the store's crash test the disk's. The processes start over. */
+	 * promise, and neither is modelled further here: StoreLockingModel.pml has the data's
+	 * order, and the store's crash test the disk's. The processes start over. */
 	/* MachineCrash: cb := back \in SUBSET cm, a dead tree at a time, then each runner's key. */
 	:: atomic { mcrashes < MC ->
 		d_step {

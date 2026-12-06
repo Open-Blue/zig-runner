@@ -1,8 +1,9 @@
 name: store model
 
 # The models of the native store's locking protocols (proofs/spin: StoreLockingModel.pml,
-# StoreDeferredModel.pml and StoreEvictionModel.pml, proofs/README.md), checked with SPIN. Their safety and liveness must hold, and each mutant (the code with one guard
-# taken away) and finding must fail. SPIN is Ubuntu's package, pinned below. On pull requests and
+# StoreDeferredModel.pml and StoreEvictionModel.pml, proofs/README.md), checked with SPIN. Their
+# safety and liveness must hold, and each mutant (the code with one guard taken away) and finding
+# must fail. SPIN is Ubuntu's package, pinned below. On pull requests and
 # pushes to main that touch the store, its callers or the models, and weekly. Not a required
 # check, so a path filter is enough, and the merge queue does not run it.
 
@@ -43,7 +44,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Every module's configurations and mutants, safety and liveness (proofs/spin), side by side on the runner's cores.
+  # Every model's configurations and mutants, safety and liveness (proofs/spin), side by side on
+  # the runner's cores.
   spin:
     name: SPIN
     runs-on: ubuntu-26.04

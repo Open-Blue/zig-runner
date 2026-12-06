@@ -160,7 +160,8 @@ HIDDEN byte TypeOK, NoWrongValid, NoLostPublish, MarkedHasData;
 #define USABLE(e) (vis[e] && !poisoned[e] && (meta[e] == M_DURABLE || \
                    (meta[e] == M_PENDING && (!CHECKBOOT || pboot[e] == boot))))
 #define TERMINATED (pc[0] == DONE && (NP < 2 || pc[NP - 1] == DONE))
-/* BatchEnd's: every live runner of the batch waits for it; a runner of it whose layer's tree is broken. */
+/* BatchEnd's: every live runner of the batch waits for it; a runner of it whose layer's tree is
+ * broken. */
 #define ATBATCH(q) (!HAS(flying, q) || !alive[q] || pc[q] == BATCH)
 #define ALLATBATCH (ATBATCH(0) && (NP < 2 || ATBATCH(NP - 1)))
 #define BRK(q) (HAS(flying, q) && broken[cur[q] - 1])
@@ -227,7 +228,8 @@ proctype Runner() {
 			dx = ME * NS + cn;
 			vis[dx] = 1; meta[dx] = M_PENDING; pboot[dx] = boot; cur[ME] = dx + 1
 		:: cn >= NS && cur[ME] != 0 && SETTLEEND && BATCHEND ->
-			/* JoinBatch: the end's settle waits for a batch's syncfs (or, the mutant, marks first) */
+			/* JoinBatch: the end's settle waits for a batch's syncfs (or, the mutant,
+			 * marks first) */
 			inb = inb | BIT(ME); pc[ME] = (BATCHFIRST -> BATCH : SETTLE_M)
 		:: cn >= NS && !(cur[ME] != 0 && SETTLEEND && BATCHEND) ->
 			pc[ME] = (cur[ME] != 0 && SETTLEEND -> SETTLING : DIRSYNC)
