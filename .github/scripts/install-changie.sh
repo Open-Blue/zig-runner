@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Installs changie, which batches the changelog at a release (version.yml), and puts it on the job's
+# Installs changie, which batches the changelog at a release (docs/CI.md, "Releasing"), and puts it on the job's
 # PATH. The download is checked against the checksum its release publishes (checksums.txt), pinned
 # here, so a changed or replaced tarball fails the job instead of writing the release. CI's
-# Workflows job runs this on every pull request, so a new version (Renovate's) fails there until
+# Workflows job runs this on every pull request, so a new version (Dependabot's or by hand) fails there until
 # its checksum is updated, not at the next release, after it was approved.
 set -euo pipefail
 

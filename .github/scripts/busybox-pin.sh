@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Checks the busybox the runner puts into job containers, named in runner/src/dagger.zig
 # (busybox_image) and run by Docker actions, service containers and output keys: CI's "Workflows"
-# job runs this on every pull request. The pin must be the shape Renovate's manager reads
-# (renovate.json; the literal is split over two lines with ++), still pullable, a multi-arch index
+# job runs this on every pull request. The pin must be one literal split over two lines with ++
+# (tag, then digest), still pullable, a multi-arch index
 # covering both machines the runner deploys to (linux/amd64 and linux/arm64), and carry the applets
-# the runner's scripts use. So a Renovate busybox pull request, or a re-wrapped literal that would
-# blind Renovate, fails here, not on a runner. The address is read from the source: no second copy
+# the runner's scripts use. So a busybox update, or a re-wrapped literal, fails here, not on a
+# runner. The address is read from the source: no second copy
 # to keep in step. A fetch that fails exits 75 (EX_TEMPFAIL), which the CI step tries again.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -16,7 +16,7 @@ mapfile -t found < <(tr -d '\n' <"$source" |
 	grep -oE '"busybox:[A-Za-z0-9._-]+" *\+\+ *"@sha256:[a-f0-9]{64}"' | tr -d '" +')
 if ((${#found[@]} != 1)); then
 	echo "busybox-pin: expected exactly one busybox_image in $source of the shape" \
-		"\"busybox:<tag>\" ++ \"@sha256:<64 hex>\", as renovate.json reads it; found ${#found[@]}" >&2
+		"\"busybox:<tag>\" ++ \"@sha256:<64 hex>\", as this check reads it; found ${#found[@]}" >&2
 	exit 1
 fi
 address=${found[0]}

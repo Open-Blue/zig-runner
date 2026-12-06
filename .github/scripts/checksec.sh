@@ -12,7 +12,7 @@
 # Run on both binaries by CI's Release builds, on every change that can affect them, and by the
 # release before anything is published. The download is checked against the checksum checksec's
 # release publishes (checksec_checksums.sha512), pinned here, so a changed or replaced tarball fails
-# the job; a new version (Renovate's) fails until its checksum is updated.
+# the job; a new version (Dependabot's or by hand) fails until its checksum is updated.
 #
 #   checksec.sh BINARY...
 set -euo pipefail

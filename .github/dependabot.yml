@@ -1,0 +1,23 @@
+# Dependency updates, as actions/runner takes them. Everything else (Zig, the vendored C, the
+# tools pinned by checksum in .github/scripts, the image digests in runner/src) is updated by hand;
+# CI's pin checks fail until a changed pin and its checksum agree (docs/CI.md, "Dependencies").
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/rust-cache
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker
+    directory: /runner
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: cargo
+    directories:
+      - /runner/rust/zr-net
+      - /runner/rust/zr-net/fuzz
+    schedule:
+      interval: weekly

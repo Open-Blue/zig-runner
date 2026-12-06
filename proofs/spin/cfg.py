@@ -103,29 +103,6 @@ def store_eviction(c):
     })
 
 
-def release_pipeline(c):
-    counted = c.value("RunsCounted")
-    if counted not in ("others", "all"):
-        sys.exit(f"{c.name}: RunsCounted is {counted}")
-    return [
-        f"#define MAXMERGES {c.value('MaxMerges')}",
-        f"#define MAXRUNS {c.value('MaxRuns')}",
-        f"#define MAXRENAMES {c.value('MaxRenames')}",
-        f"#define MAXLOST {c.value('MaxLost')}",
-        f"#define MAXFAILS {c.value('MaxFails')}",
-        f"#define WAITTICKS {c.value('WaitTicks')}",
-        f"#define GRACE {c.value('Grace')}",
-        f"#define COUNTALL {1 if counted == 'all' else 0}",
-    ] + c.flags({
-        "ListFromCommit": "LISTFROMCOMMIT",
-        "FastFails": "FASTFAILS",
-        "OtherWf": "OTHERWF",
-        "DeployIfExplicit": "DEPLOYEXPLICIT",
-        "AtomicPush": "ATOMICPUSH",
-        "ApprovalHoldsGroup": "APPROVALHOLDS",
-    })
-
-
 def store_deferred(c):
     return [
         f"#define NP {c.size('Procs')}",
@@ -150,7 +127,6 @@ def store_deferred(c):
 MODULES = {
     "StoreLocking": store_locking,
     "StoreEviction": store_eviction,
-    "ReleasePipeline": release_pipeline,
     "StoreDeferred": store_deferred,
 }
 

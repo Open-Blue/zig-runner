@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Live checks of the Gitea and Forgejo support (#520) against a real instance: a throwaway Gitea or
 # Forgejo (a container, published on 127.0.0.1), the real runner binary (native backend, no engine)
-# in a privileged container with a memory limit, as memory-soak.sh runs it, and workflows
+# in a privileged container with a memory limit, as the native tests run it, and workflows
 # dispatched through the instance's API. What they check:
 #
 #   actions    `uses:` as Gitea's model reads it: a bare owner/repo@ref (the instance's default

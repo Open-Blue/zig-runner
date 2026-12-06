@@ -10,6 +10,9 @@ otherwise:
 If a fast machine were the yardstick, a slow design could pass. Measuring on a Pi keeps the fixed
 costs visible.
 
+Some sections name benchmark tools that were removed on 2026-12-06 (`hotbench`, `impl-bench.sh`,
+`implbench.zig`, `redactbench.zig`); they are in the repository's history before that date.
+
 ## Where a job's time goes
 
 *2026-10-25, zig-runner v0.4.1.* The `test` job of this repository's CI (checkout, Install Zig,

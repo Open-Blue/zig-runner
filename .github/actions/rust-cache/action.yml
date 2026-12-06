@@ -3,7 +3,7 @@ description: >-
   The Rust toolchains unpacked by install-rust*.sh into the tool cache (checked against a pinned digest on every use) and the target directory of runner/rust, cached
   between CI runs on GitHub-hosted runners, each under a key of everything that makes its content
   (docs/rust-net.md, "The build cache"). Only for the CI jobs that build to test: the release
-  builds (release.yml, candidate.yml) never use it. A miss builds as before.
+  builds (release.yml) never use it. A miss builds as before.
 inputs:
   name:
     description: The job's own name, part of the target directory's key (each job builds its own set of variants).

@@ -14,8 +14,6 @@ time. The project's own license is in [LICENSE](../LICENSE).
 
 ## Dependencies
 
-One Zig package, never in a build of the runner: [ianic/tls.zig](https://github.com/ianic/tls.zig) (MIT), the database's TLS until the network library's rustls replaced it, is a lazy dependency in `runner/build.zig.zon` that only `zig build test-tls-oracle -Dtls-oracle` fetches, to compare the old client with the new one (`runner/tls_oracle.zig`, docs/rust-net.md). Nothing of it is in the runner binary or the SBOM.
-
 ### Rust crates and libc (from the network library, `runner/rust/zr-net`, docs/rust-net.md)
 
 Fetched by cargo at build time from crates.io, pinned by `runner/rust/zr-net/Cargo.lock` (cargo checks each crate's checksum; builds are `--locked`) and compiled into the runner as a static library. `cargo-deny` (`runner/rust/deny.toml`, `.github/scripts/cargo-deny.sh`) fails a build for a license outside MIT, Apache-2.0, ISC, BSD-3-Clause, Unicode-3.0 or Zlib, for an advisory, or for a source other than crates.io.

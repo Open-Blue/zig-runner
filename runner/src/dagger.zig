@@ -68,8 +68,8 @@ const Allocator = std.mem.Allocator;
 
 /// The image a job runs in without `container:`, and the shared base every job's chain starts
 /// from (set_up.zig provisions it). Pinned by its multi-arch index digest, which a moved tag cannot
-/// change: one pin serves amd64 and arm64/v8, as for `busybox_image`. Renovate moves the pin
-/// (renovate.json), and CI checks on every pull request that it is still an index for both
+/// change: one pin serves amd64 and arm64/v8, as for `busybox_image`. The pin is moved by hand,
+/// and CI checks on every pull request that it is still an index for both
 /// (.github/scripts/ubuntu-pin.sh), which prints the digest too.
 pub const default_image = "ubuntu:24.04" ++
     "@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b";
@@ -204,7 +204,7 @@ pub const Resolved = union(enum) {
 /// The static busybox that Docker actions, service containers and output keys run their scripts
 /// with (`Exec.busyboxFileFor`). Pinned by the multi-arch index digest, which a moved tag cannot
 /// change (#107): one pin serves amd64 and arm64/v8, the engine picking its platform from the
-/// index. Renovate moves the pin (renovate.json), and CI checks on every pull request that it is
+/// index. The pin is moved by hand, and CI checks on every pull request that it is
 /// still a pullable index with the applets the runner uses (.github/scripts/busybox-pin.sh). By
 /// hand, `docker buildx imagetools inspect busybox:1.37.0-musl` prints the index digest.
 pub const busybox_image = "busybox:1.38.0-musl" ++

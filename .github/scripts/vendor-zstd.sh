@@ -7,7 +7,7 @@
 #   vendor-zstd.sh           replaces runner/src/vendor/zstd with the pinned release's files
 #   vendor-zstd.sh --check   fails when the vendored files differ from it (CI's "Workflows" job)
 #
-# To update (Renovate moves `version`, and this check then fails until `sha256` follows, as for the
+# To update (by hand: move `version`, and this check then fails until `sha256` follows, as for the
 # other pins whose checksums it cannot compute): change `sha256` (the release's own .sha256 file has it), run this, and
 # build both targets (zig-modules.sh and runner/build.zig list the C files). A fetch that fails
 # exits 75 (EX_TEMPFAIL), which the CI step tries again.
@@ -37,7 +37,7 @@ curl -fsSL --retry 2 -o "$scratch/zstd.tar.gz" \
 got=$(sha256sum "$scratch/zstd.tar.gz" | cut -d' ' -f1)
 if [[ $got != "$sha256" ]]; then
 	echo "vendor-zstd: the zstd $version tarball hashes to $got, not the $sha256 pinned here:" \
-		"if Renovate moved \`version\`, set \`sha256\` to $got (the release's own .sha256 file says the same)," \
+		"if \`version\` moved, set \`sha256\` to $got (the release's own .sha256 file says the same)," \
 		"run this script without --check, and build both targets" >&2
 	exit 1
 fi

@@ -151,191 +151,30 @@ request beyond those three is not stored for replay in the step cache. A job con
 `volumes:` are at or around `/var/run/docker.sock` gets no API, and says so in "Set up job". Sending a job that needs more than this to an engine
 ahead of time, so that no Docker job is lost, is a later stage (#448, decision 2).
 
-## Deploying releases
+## Updating
 
-A release deploys itself to razorbill. Once its binaries and image are built and CI has passed on
-the tagged commit, `release` records a GitHub deployment of the version to the `razorbill`
-environment.
+Releases are published on GitHub ([docs/CI.md](CI.md), "Releasing"); a machine is updated by hand.
+Check the binary before installing it, as `release` does, then replace the installed one and
+restart the instances:
 
-The tagged commit is the release commit `version` pushes to `main`, which the merge queue never
-checked; the push starts `ci` on it, on prod, at the same time as `release`. So the deploy job
-waits, up to 40 minutes, until the checks in `.github/checks-on-main`, "Binaries", "Image" and
-"Image (publish)" have each completed on that commit. It fails, naming the check, as soon as one
-hasn't succeeded or once the wait runs out. (The deployment can't list them as
-`required_contexts`: GitHub matches those against commit statuses only, not Actions check runs.)
-Once the check passes (re-run it), re-run the release's failed jobs, which is the deploy job alone.
-Re-running all of its jobs works too: the binaries job finds the release published, checks it is
-complete and attested, and leaves it alone.
+```sh
+tag=v1.2.3 arch=$(uname -m)
+gh release download "$tag" --repo Open-Blue/zig-runner --pattern "zig-runner-linux-$arch" --pattern SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify "zig-runner-linux-$arch" --repo Open-Blue/zig-runner \
+  --signer-workflow Open-Blue/zig-runner/.github/workflows/release.yml \
+  --source-ref "refs/tags/$tag" --deny-self-hosted-runners
+sudo install -m 0755 "zig-runner-linux-$arch" /usr/local/bin/zig-runner.new
+sudo mv -f /usr/local/bin/zig-runner.new /usr/local/bin/zig-runner
+sudo systemctl restart 'zig-runner*.service'
+```
+
+`install` then `mv` replaces the binary in one rename, so a runner starting at that moment runs
+either the old binary or the new one, never a partial file. A running runner finishes its jobs on
+the old binary until it restarts.
 
 To rebuild one tag's image, run `release` by hand from `main` with the tag (v0.14.0 or later). It
 waits for approval in `prod`, and moves `latest` only for the newest version tag.
-
-When CI can't pass for a reason that isn't the release's (a prod runner that is down, perhaps
-because the release before broke it), a maintainer deploys by hand, with a token that can write
-deployments and no checks required. The agent on razorbill still checks the binary's checksum and
-provenance.
-
-```sh
-jq -n --arg ref v1.2.3 '{ref: $ref, environment: "razorbill", auto_merge: false,
-  required_contexts: [], description: ("zig-runner " + $ref + ", by hand")}' |
-  gh api -X POST repos/Open-Blue/zig-runner/deployments --input -
-```
-
-### The deploy agent
-
-On razorbill, `zig-runner-deploy.timer` asks GitHub every minute. For a new deployment,
-`deploy/zig-runner-deploy`:
-
-1. refuses a version older than the one installed, unless `ALLOW_DOWNGRADE` in
-   `/etc/zig-runner-deploy.env` names it (a deliberate rollback);
-2. downloads the release's binary, checks it against `SHA256SUMS`, and checks its provenance: built
-   by `release.yml`, from that tag, on GitHub's own runners (`gh attestation verify`, offline, on
-   the attestations and Sigstore trust root it fetched). A fetch that fails for a passing reason (no
-   network, a rate limit, a timeout, Sigstore's CDN) reports nothing, and the timer tries again a
-   minute later, up to `ATTEMPTS` (30) times before it reports failure. A check that fails reports
-   failure at once;
-3. installs it and restarts every runner instance (`zig-runner.service` and
-   `zig-runner@*.service`, or `UNITS`), each finishing its running jobs first. That needs
-   `KillMode=mixed` in the unit (deploy/zig-runner.service has it since v0.36.0): with systemd's
-   default, the stop's SIGTERM also reaches a native job's processes, which share the unit's cgroup,
-   and their step dies at once. A unit installed before it takes the setting with
-   `sudo systemctl edit zig-runner.service` (and `zig-runner@.service`): `[Service]` and
-   `KillMode=mixed`, then `sudo systemctl daemon-reload`;
-4. reports success once each instance is listening for jobs again, or puts the previous binary back
-   and reports failure.
-
-The outcome shows on the deployment, under the repository's Environments. The `razorbill`
-environment takes deployments of `v*` tags only. Nothing reaches into the machine: it asks GitHub,
-with a token that can only read and report deployments.
-
-To set it up on a machine, you need `gh` 2.68 or later from [cli.github.com](https://cli.github.com)
-(Debian's package can't verify provenance) and a fine-grained token for this repository with
-Deployments read and write, and Attestations and Contents read:
-
-```sh
-sudo install -m 0755 deploy/zig-runner-deploy /usr/local/bin/
-sudo install -m 0600 deploy/zig-runner-deploy.env.example /etc/zig-runner-deploy.env   # GH_TOKEN
-sudo cp deploy/zig-runner-deploy.service deploy/zig-runner-deploy.timer /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now zig-runner-deploy.timer
-```
-
-## Channels
-
-A machine follows a channel: which builds its runner binary comes from. The release is the unit of
-trust for production (every merge since the last, built once, attested, deployed after CI passed on
-it), but a change should run somewhere real before it is one. Channels (#550) put it there without
-touching what stable machines get.
-
-| Channel | Installs | Built by | Feed |
-| --- | --- | --- | --- |
-| `stable` (default) | releases only | `release.yml`, at the tag | the `razorbill` deployment, as above |
-| `rc` | release candidates `vX.Y.Z-rcN`, and releases, the newest by version | `candidate.yml` at the tag; `release.yml` for a release | GitHub's releases |
-| `main` | the candidate built from each commit on `main` | `candidate.yml`, at `main` | GitHub's releases |
-
-**Candidates.** `candidate` builds the release's binaries, both architectures, with the same
-script, hardening check and attested provenance and SBOM as a release, on every push to `main` and
-every tag `vX.Y.Z-rcN`, and publishes them as a pre-release. A main candidate is the release
-`main-N-SHA12` (N is the workflow's run number, so it only grows) whose binaries say
-`vX.Y.Z-main.N+SHA12`, X.Y.Z being the latest release with its patch raised by one. It is never
-"latest", so nothing that follows the latest release sees it, and `release` ignores any tag with a
-hyphen, so a release candidate never takes the release path (stable releases are tagged, built,
-published and signed as before). Release tags are created only by the version workflow's deploy key
-(the "release tags" ruleset), so an `-rc` tag is too. Why releases and not workflow artifacts or one rolling
-`channel-main` release: a release is public, so the agent needs no more access than for a release,
-and each candidate is immutable with its own checksum and attestation (the repository's releases are
-immutable), where artifacts expire and need a token that reads Actions, and a rolling release would
-be overwritten under a machine that was reading it.
-
-**Retention.** Candidates are pre-releases, so they are never "latest", and they are pruned:
-`prune-candidates.sh` deletes a main candidate or release candidate (and its tag) published more
-than `CANDIDATE_RETENTION_DAYS` ago (14), unless it is among the newest `CANDIDATE_KEEP` (20) of its
-kind (main candidates by run number, release candidates by version), the ref of one of the newest
-three deployments of `razorbill-rc` (what the rc pool runs, and what it rolls back to), or named
-with `--protect`. Releases, drafts and anything not named exactly like a candidate are never
-touched. `candidate` runs it after publishing, and `candidate-prune` daily (the days nothing
-merged); a run of the latter by hand defaults to a dry run, which lists what would go and deletes
-nothing (`GH_REPO=... prune-candidates.sh --dry-run --days 14 --keep 20` does the same by hand).
-What a unit on `main` runs is not recorded anywhere GitHub can read, so it is held only by being
-among the newest; keep `CANDIDATE_KEEP` above the number of merges a day times the days a machine
-might be offline. The image of a pruned release candidate stays in the registry.
-
-**The release candidate's image and deployment.** A tag `vX.Y.Z-rcN` also builds, scans (Trivy,
-as a release's) and pushes `ghcr.io/<owner>/zig-runner:vX.Y.Z-rcN` for both architectures, from the
-candidate's own binaries (checked against `SHA256SUMS` and their `candidate.yml` provenance), with
-the image's provenance and SBOM attested, and `:rc` while it is the newest release candidate. It
-never pushes `:latest` or a release's tag (`:vX.Y.Z`), so `latest` and the stable versions are what
-only `release.yml` makes. Once CI has passed on the tagged commit, a deployment is recorded to
-the environment `razorbill-rc` (a release's goes to `razorbill`, whose deployments stable machines
-install): a pool is an environment name, so another pool on `rc` is another environment and a line
-in `candidate.yml`. A main candidate gets neither image nor deployment record: one image per merge
-would fill the registry, and a machine on `main` reads the releases feed anyway.
-
-**To set up (maintainer).** Nothing is needed for the workflows to run. Optional: repository
-variables `CANDIDATE_RETENTION_DAYS` and `CANDIDATE_KEEP`; the `razorbill-rc` environment is created
-by the first deployment (add protection rules to it, or a name for another pool, by hand if wanted);
-if the "release tags" ruleset also restricts deleting tags, pruning an `-rc` tag fails (the release
-is deleted, the tag stays, logged) until the ruleset lets `github-actions` delete tags matching
-`v*-rc*`; GHCR packages may need the repository's Actions access to push (as for releases).
-
-**The agent.** `CHANNEL` in the agent's env file picks the channel (`stable` if unset, which is
-everything described under "The deploy agent", unchanged). On `rc` and `main` it reads the releases
-feed instead of deployments, picks the newest candidate of its channel and runs the same checks:
-the binary against `SHA256SUMS`, then provenance (`gh attestation verify`) from the right workflow
-at the right ref, and the binary says the version the candidate is named for:
-
-- `release`: `release.yml`, `refs/tags/<tag>`, as on `stable`;
-- `rc`: `candidate.yml`, `refs/tags/<tag>`;
-- `main`: `candidate.yml`, `refs/heads/main`, and the commit the tag points at.
-
-The version is monotonic within a channel: a main candidate is ordered by its base version
-(X.Y.Z of its release's name), then its run number N, so a restart of the run numbers under a higher
-base still advances; one that restarts under the same base cannot be ordered, and the agent says so
-in its journal (`kind=main_candidate_stalled`) instead of waiting silently. A main candidate that is not above the
-installed one, or an rc or release older than the installed one, is not installed (logged, not a
-failure; `ALLOW_DOWNGRADE` is `stable`'s). Installing, restarting, the health check and the
-`$BIN.prev` rollback are the same. A `stable` machine never installs a candidate: it takes a
-deployment's ref only if it is `vX.Y.Z`, and checks it against `release.yml`, so a candidate in a
-deployment is refused and a candidate in the feed is never read. A channel has no deployment to
-report to (any number of machines read the feed): outcomes are in the agent's journal. A candidate
-that fails a check is written to `rejected` in the agent's state directory and not fetched again;
-a newer one is tried as usual. A fetch that fails for the moment is retried every minute.
-
-**Switching.** Changing `CHANNEL` is a decision made on the machine, so the first install after
-it replaces the binary whatever its version, and logs `channel switch: stable -> main`; the order is
-checked again from then on. The channel is recorded in the state directory after a successful
-install. Moving back to `stable` installs the newest deployment that went well, though it is
-handled.
-
-**One binary has one channel.** Every instance on a machine runs `/usr/local/bin/zig-runner`, so a
-pool on another channel gets its own binary and its own agent: `zig-runner-deploy@<name>.timer`
-reads `/etc/zig-runner-deploy-<name>.env` and keeps its own state. The pool's runner unit runs
-that binary (a drop-in with `ExecStart=` and the path). Name the stable agent's `UNITS` (left empty it
-restarts every `zig-runner@*.service`) and keep the pool's instance out of it, or the stable agent
-restarts it onto the stable binary.
-
-```sh
-# A pool "qa" on main candidates, beside the stable pools:
-sudo install -m 0755 deploy/zig-runner-deploy /usr/local/bin/
-sudo cp deploy/zig-runner-deploy@.service deploy/zig-runner-deploy@.timer /etc/systemd/system/
-sudo install -m 0600 deploy/zig-runner-deploy.env.example /etc/zig-runner-deploy-qa.env
-# edit it: GH_TOKEN (Contents and Attestations read; no Deployments needed),
-#   CHANNEL=main  BIN=/usr/local/bin/zig-runner-qa  UNITS=zig-runner@qa.service
-sudo systemctl edit zig-runner@qa.service   # [Service] ExecStart= / ExecStart=/usr/local/bin/zig-runner-qa
-sudo systemctl daemon-reload && sudo systemctl enable --now zig-runner-deploy@qa.timer
-```
-
-To see what an agent would do without installing: `DRY_RUN=1 CHANNEL=main BIN=/tmp/zr
-STATE_DIR=/tmp/zr-state UNITS=<any loaded unit> GH_TOKEN=... deploy/zig-runner-deploy`. To put a
-pool on `rc`, the same with `CHANNEL=rc`; to take it off, set `CHANNEL=stable` (or remove the
-line) and let the stable agent's unit own the binary again.
-
-**Progressive environments (#550).** Channels are the ground for the rings: a razorbill `qa` pool on
-`main` runs every main commit's own build before it is a release; the bench pool on `rc` runs the
-release candidate (and then the release itself) before stable pools, which get the release only
-once it is deployed. Cutting a release candidate, the QA verdict that gates a release, and health
-checks are later pieces. The `rc` channel takes a release as soon as it is published, a few minutes
-before `release` records its deployment (which waits for CI on the tagged commit): the canary is
-the first ring, not the last check.
 
 ## A fresh install
 
@@ -488,60 +327,6 @@ While no job runs or waits, only the process's own line is logged, `health: proc
 minutes (`RUNNER_HEALTH_IDLE_INTERVAL` seconds, or `--health-idle-interval`; 0 for none, and
 `RUNNER_HEALTH_INTERVAL=0` turns it off too). It counts from the last health line of either kind, so
 growth between jobs shows, and the first one is said when the runner starts, as a baseline.
-
-### The memory soak
-
-`.github/scripts/memory-soak.sh` runs jobs one at a time through one runner process and checks that
-what the health line shows comes back to where it was. The runner is the real binary (native
-backend, no engine, `RUNNER_PLATFORM=gitea`) in a privileged container with a memory limit, under
-the root tests' lock, polling a local Gitea; the jobs cycle through seven shapes (run steps with
-outputs, env and a summary, checkout, a container job, a failing job, a cancelled job, a 100,000-line
-log, a step that times out). After each job the script waits for the runner's `job-end:` line and
-for the first idle `health: proc` line four seconds later, and reads the runner's exact `VmRSS` and
-`RssAnon` from `/proc`. The first 60 samples (the warm-up, `--warmup`) are left out, and each counter is judged on the rest:
-it fails when the fitted line and the robust (Theil-Sen) slope of the run's second half are both
-above its per-job margin, or when the median of its last 20 samples is above the median of its
-first 20 by more than its total margin. Handles, threads, mounts and zombies must not rise at all.
-The margins are `LIMITS` in `.github/scripts/memory_soak.py`. Each shape of job must also have done
-its job: at least 90% of its jobs must end as the shape says (success, failure or cancelled) and
-leave an idle sample, or the run fails, naming the shape and the cause the runner's log gave (a
-container job refused by Docker Hub's rate limit is "container: 0 of 3 jobs ended 'success' ...
-HTTP 429"), so a run in which a shape tested nothing is not a pass.
-
-    .github/scripts/memory-soak.sh --jobs 500      # 2 to 3 hours (3 on the laptop, below): the long run, for a machine of one's own
-    .github/scripts/memory-soak.sh --jobs 135 --own-instance  # the nightly analysis job's: about 35 minutes (60 left out, three whole cycles fitted)
-
-The first 500-job run (laptop, x86_64, native, 2026-11-14, 3 hours) ended with the heap at 510 KiB in
-9 blocks, `rust=` at 0K (the network library is a skeleton on main and takes no part in these
-jobs, so `rust=` covers nothing today; it becomes meaningful once the library's allocator is in use,
-when R4 and R5 merge, and its margins in `LIMITS` are unmeasured until then), and 11 descriptors, 13 threads, 14 mounts and no zombies, all exactly as at job 20; resident
-and anonymous memory rose from 7.8 and 2.6 MiB to 9.3 and 4.1 MiB, in steps at first use (threads
-touching their stacks) and then 0.87 KiB a job, which the margins of `memory_soak.py` allow and
-explain. The container shape asks Docker Hub about its image once per `RUNNER_IMAGE_TAG_TTL` (a `HEAD`, which
-Docker Hub does not count), where before #551's fix it asked on every job, and Docker Hub's
-unauthenticated limit is 100 pulls in 6 hours from one address: a runner without that fix failed those jobs ("HTTP
-429") and the run says so (`ended 'failure', expected 'success'`). `--shapes` narrows a run to some
-shapes, `ZR_SOAK_SMAPS=1` saves the runner's `/proc/<pid>/smaps` before and after (`ZR_SOAK_SMAPS_AT=N`
-after job N as well), to say which mappings grew.
-
-What the soak can tell. The runner's counted heap (its health line's `heap=` bytes and blocks, exact
-KiB) is resolved to under 1 KiB a job: `memory_soak.py selftest` pins that a synthetic leak of 1 KiB
-a job in the counted heap fails, and that 0.25 KiB a job (under the margin) does not. Memory that
-the counted heap does not see (`smp_allocator`, `page_allocator`, a C library's) shows only in
-resident and anonymous memory, which grow 0.87 KiB a job unexplained (not attributed); an uncounted
-leak below the 2.0 KiB a job margin, or below the 2048 KiB end-minus-start allowance, cannot be told
-from that growth, and the selftest pins that too (1.5 KiB a job passes, 3 KiB a job fails). A runner
-older than this check prints the heap rounded to MiB from 10 MiB up, which cannot resolve its margin.
-
-The script removes its token files and deletes the runner's registration from the instance when it
-ends (the registration is user-scope, for `zradmin`, so a persistent Gitea does not collect one per
-run). `memory_soak.py selftest` also runs in ci on a change to the soak's files.
-
-`ZR_SOAK_ALLOW_ANON_KB` is a flat allowance for memory a library keeps in a bounded cache that the
-`rust=` counter does not count (the network library's block cache, up to 8 MiB once it lands): it
-raises the end-minus-start margin of `rss` and `anon`, not the per-job one. `memory_soak.py
-selftest` checks the judging on made-up series (noise passes; a leak, a rising handle count, a step
-and a shape that did nothing are caught).
 
 ### The runner's warnings and errors
 

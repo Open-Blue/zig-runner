@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Downloads a published release's binaries and SHA256SUMS into a directory and checks them as
-# deploy/zig-runner-deploy does: each binary against SHA256SUMS, and its provenance, built by
+# Downloads a published release's binaries and SHA256SUMS into a directory and checks them: each
+# binary against SHA256SUMS, and its provenance, built by
 # release.yml from that tag on GitHub's own runners (gh attestation verify). With --complete, also
 # that the release has every file the binaries job attaches, so a run that finds it published
 # (a re-run) can trust it is whole. SIGNER_WORKFLOW (default release.yml) names the workflow whose
-# provenance counts: candidate.yml for a release candidate's image. Needs gh with GH_TOKEN and GH_REPO.
+# provenance counts. Needs gh with GH_TOKEN and GH_REPO.
 #
 #   release-binaries.sh [--complete] <tag> <dir>      e.g. release-binaries.sh v0.14.0 dist
 set -euo pipefail

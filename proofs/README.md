@@ -1,17 +1,17 @@
 # The models: TLA+ and SPIN
 
-Audience: whoever changes the native store's locking, deferred sync or eviction, or the release
-pipeline, or doubts them.
+Audience: whoever changes the native store's locking, deferred sync or eviction, or doubts them.
 
 `tla/` holds TLA+ models of the native store's locking (`StoreLocking.tla`), its deferred sync
-(`StoreDeferred.tla`) and its eviction (`StoreEviction.tla`), and of the release pipeline
-(`ReleasePipeline.tla`); `spin/` holds their Promela ports, which `store-model.yml` model-checks
+(`StoreDeferred.tla`) and its eviction (`StoreEviction.tla`); `spin/` holds their Promela ports, which `store-model.yml` model-checks
 with SPIN (`.github/scripts/spin.sh`). The sections below say what each models, what it found and
 what it leaves out.
 
 The Lean proofs that were here (the step cache's replay, keys and enforcement, the regex matcher's
 termination, the `hashFiles()` walk, and their ties to the code through `globoracle` and
-`keyoracle`) were removed on 2026-12-06; they are in the repository's history before that date.
+`keyoracle`) were removed on 2026-12-06, and so was the model of the release pipeline
+(`ReleasePipeline.tla`) with the automated release it modelled; they are in the repository's
+history before that date.
 `runner/src/native/testdata/step_keys.tsv`, which `keyoracle` wrote, stays as fixed test vectors
 for the native key.
 
@@ -25,7 +25,7 @@ two calls. `tla/StoreLocking.tla` is a TLA+ model of that layer, and what it sho
 cache treat entries as whole. It is
 checked with SPIN, safety and liveness, on a Promela port of the module that reaches exactly the
 same states ("The store's locking, in SPIN", below), and so are the other modules,
-`StoreDeferred.tla`, `StoreEviction.tla` and `ReleasePipeline.tla`. The `.tla` files are the
+`StoreDeferred.tla` and `StoreEviction.tla`. The `.tla` files are the
 documented models and are no longer machine-checked: until #496, #499 and #504 TLC checked them,
 and the ports were held to TLC's state counts in every configuration and mutant; since TLC was
 removed, SPIN is the only checker and its counts are the reference.
@@ -384,13 +384,12 @@ Every module, one configuration after another on the laptop, compiles included (
 |---|---|---|---|---|
 | `StoreLocking`, 13 configurations | 298 s | 160 s | 3.5 GB | 2.3 GB |
 | `StoreEviction`, 13 | 71 s | 53 s | 3.2 GB | 1.6 GB |
-| `ReleasePipeline`, 11 | 126 s | 58 s | 3.0 GB | 0.8 GB |
 | `StoreDeferred`, 7 | 9 s | 9 s | 0.6 GB | 17 MB |
 
 and the whole of `spin.sh`, side by side on the laptop's 12 threads, takes about 65 s
 (`StoreDeferred`'s seven are small enough that both tools' time is start-up and compiling). Most
 of a small configuration's time is gcc's: each process's actions share one copy of the invariants'
-code (the port's header says how), which took `ReleasePipeline.cfg`'s compile from 17 s to 3 s, and
+code (the port's header says how), which took one configuration's compile from 17 s to 3 s, and
 a mutant's hash table is 32 MB (`-w22`), not 512, as its search stops at the first violation.
 `spin.sh` runs the configurations side by side, one a core, rather than SPIN's multi-core search,
 which is faster for one configuration but needs every temporary in the state. Partial order reduction is off: it reduces nothing (every step
@@ -474,178 +473,3 @@ and every mutant fails with the invariant its first line names. `AllEnd` holds u
 fairness, encoded as for `StoreLocking` (each runner's `Crash` the environment's, which stutters);
 an eviction that never lets its locks go fails it with TLC (10,064 states) and SPIN alike, and SPIN
 without the stutter misses it.
-
-## The release pipeline, in TLA+
-
-`tla/ReleasePipeline.tla` models how a merge into `main` becomes a tag and a deployment, at the
-level of GitHub's runs and jobs, **as #408 has it** (with its 85dc4e8): `.github/checks-on-main`
-read from the commit the job checked out, and `wait-for-checks.sh` failing at once on a check that
-never started, once every workflow run on the commit has finished, leaving out the waiting
-workflows' own runs. Until #408 merges, `main`'s own pipeline is the mutant
-`ReleasePipeline-inline-list.cfg` (and has no fast fail at all, `-no-fast-fail.cfg`). It is checked
-by the same `.github/scripts/spin.sh`, on its Promela port (below), in `store-model.yml`, which also
-runs on changes to `version.yml`, `release.yml`, `next-version.sh`, `wait-for-checks.sh`,
-`check-names.sh` and `.github/checks-on-main`. As for the store, SPIN explores every state of a
-bounded instance; it is not a proof for every size.
-
-**What is modelled**, and what it is in the workflows:
-
-| In the model | In the workflows |
-|---|---|
-| `main`, a line of commits; `Merge` | the merge queue's merges; each may rename or add a check (as #405 renamed one), and `checks-on-main` changes with it (`check-names.sh` holds in the queue, so the names at a commit are the jobs it runs on a push: one function, `jobsOf`) |
-| `wf[c]["A"]`, `wf[c]["B"]`; `CreateWf`, `FinishWf` | `ci.yml`'s and `proofs.yml`'s push runs on a commit: created, or never (`lost`: GitHub did not start it), then passing or failing. A run's jobs end together; "t" stands for the checks no merge renames, "old"/"new" for the one renamed |
-| `wf[c]["C"]` (`OtherWf`) | a run on the commit that reports none of the checks: `codeql.yml`'s and `scorecard.yml`'s push runs, or a scheduled run made at the commit (`analysis.yml`'s, jobs of up to 75 minutes). The fast fail waits for it too. One is enough: the script only counts them |
-| `Create`, `StartPending`, `InGroup` | a scheduled or dispatched `version` run, made from `main` as it is (its `head_sha` and the `version.yml` it runs), entering `concurrency: group: version`, `cancel-in-progress: false` |
-| `Check` | the `check` job, `next-version.sh` on `main`: nothing merged since the last tag, nothing to do |
-| `Approve`, `ApprovalTimeout` | the `tag` job's `environment: prod`: approved late or never (unfair); with no approval the run fails when the environment's wait runs out |
-| `Approve`'s read of `main`; `list` | the tag job's checkout of `main` and `next-version.sh` again; the names it will wait for: `checks-on-main` at that commit (#408), or the run's own `version.yml` (before #408, `ListFromCommit = FALSE`) |
-| `Poll`, `Outcome`, `CanPoll`, `ScriptSeesDone` | one poll of `wait-for-checks.sh`: a failed check fails at once, all passed goes on, a check that never started fails once `open == 0 && total > 0` over `actions/runs?head_sha=` without `version.yml`'s and `release.yml`'s runs (`RunsCounted = "others"`) and the grace has passed, the deadline fails the rest. `el` counts polls (`WaitTicks` is `WAIT_MINUTES`, `Grace` is `GRACE_SECONDS`) |
-| `Push` | `Commit and tag` and `Push`: the release commit on the commit checked out, `git push --atomic HEAD:main refs/tags/$TAG`, refused whole when `main` moved |
-| `rel[i]`, `Build` | `release.yml` on the tag: Binaries, Image and Image (publish), one step (a failure of any is the same to the deploy job); Binaries (check) is skipped on a tag |
-| `DeployStart`, `DeployPoll` | the deploy job's `if:` (explicit results; `DeployIfExplicit = FALSE` is v0.14.0's implicit `success()`), then `wait-for-checks.sh` on the tag commit with `checks-on-main` read from the tag, then the deployment recorded |
-
-The fast fail leaves out the runs of `version.yml` and `release.yml` because they are the ones
-that wait. The job running the script is in one of them, open while it waits. A `version` run's
-`head_sha` is `main` when GitHub made it, so it is on the commit its tag job checks out whenever
-nothing merged in between, the usual case. `release.yml`'s run is always on the tag commit. A
-pending `version` run made at the commit is open too. Counting them, as the script did before
-85dc4e8 (`ReleasePipeline-own-run.cfg`), the fast fail never fired in the deploy job, and in the
-tag job only when a merge came between the run's creation and the approval. What the waits wait
-for comes from the other workflows; the release run's own Binaries and Image are done before its
-deploy job starts.
-
-GitHub's concurrency is taken from [Control the concurrency of workflows and
-jobs](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency):
-at most one run in progress in the group and, with the default `queue: single`, at most one
-pending; a run queued while one is in progress is pending, and a pending one already there is
-cancelled; with `cancel-in-progress: false` the one in progress is kept. The page does not say
-whether a run whose job waits for an environment's approval is in progress. The model takes it
-so (it has started; `ApprovalHoldsGroup = TRUE`), and checks the weaker reading too
-(`ReleasePipeline-approval-outside.cfg`: a newer run starts beside it).
-
-**What is checked**:
-
-| Property | Says |
-|---|---|
-| `TagChecked` | no tag unless every check in `checks-on-main` succeeded on the commit the release commit goes on (the release commit adds only the version and the changelog; its own checks are the deploy's) |
-| `DeployChecked` | no deployment unless the tag commit's checks and the release's own jobs passed |
-| `OneTagJob` | never two tag jobs (approved, waiting or pushing) at once |
-| `TagOnMain` | a tag is always on `main`'s history |
-| `FreshList` | the tag job waits for the names current at the commit it checked out, never a stale list |
-| `Includes` | the release includes every merge on `main` when its tag job read it |
-| `WaitBounded` | a wait ends within `WAIT_MINUTES`, and a failure names its reason |
-| `FastFail` | once every run on the commit but the waiting workflows' has finished, a check that never started ends the wait at the first poll past the grace, not at the deadline, in the tag job and in the deploy job |
-| `FastFailOnChecks` | sooner: once the runs that report the checks (`ci`'s, `proofs`') have finished, whatever else runs. Does not hold, by design (below) |
-| `TagJobEnds` | an approved tag job ends: it tags, or fails naming a reason (weak fairness of GitHub's and the jobs' steps) |
-| `DeployEnds` | a release that tagged deploys, or fails where it shows (a job failed) |
-
-**Bounds and results** (cowbird, 12 threads, `-Xmx8g`, 2026-11-07): `WaitTicks = 2`, `Grace = 1`,
-`MaxRenames = 1` everywhere. The safety configurations are checked under `LiveView` (below); the
-states without it are the model's own.
-
-| Configuration | Merges | Version runs | Push runs | Lost runs | Failures | Checks | Distinct states | Without the view | Depth | Time |
-|---|---|---|---|---|---|---|---|---|---|---|
-| `ReleasePipeline.cfg` | 1 | 3 (one in progress, one pending, one replacing it) | ci, proofs, other | 1 | 1 | safety, `FastFail` | 156,279 | 2,002,482 | 30 | 6 s |
-| `ReleasePipeline-merges.cfg` | 2 (one may come while a tag job waits) | 2 | ci, proofs | 0 | 0 | safety (`FastFail` trivially: no check goes missing) | 59,935 | 1,474,773 | 39 | 4 s |
-| `ReleasePipeline-liveness.cfg` | 1 | 2 | ci, proofs, other | 1 | 1 | safety, `FastFail`, `TagJobEnds` | 373,471 | (no view) | 33 | 37 s |
-| `ReleasePipeline-liveness-deploy.cfg` | the same | | | | | safety, `FastFail`, `DeployEnds` | 373,471 | (no view) | 33 | 41 s |
-| `ReleasePipeline-approval-outside.cfg` | 1 | 2 | ci, proofs, other | 1 | 1 | safety but `OneTagJob`, under the weaker reading of the concurrency docs | 105,604 | 1,445,110 | 29 | 4 s |
-| the mutants and the finding | | | | | | to the first violation | under 20,000 each, `-v0.14.0` 234,337 (a liveness search, no view) | | | seconds, `-v0.14.0` 24 s |
-
-**The view** (`VIEW LiveView`, in every configuration without a temporal property): TLC takes two
-states as one when their views are equal, so a view is sound when it keeps everything any action or
-property will still read. `LiveView` is the state without what no action and no invariant reads
-again: a run's `at` (its `head_sha`, read only by `Approve` without `ListFromCommit` and by the count
-of `RunsCounted = "all"`, so kept in those mutants); a wait's `el` once it has ended (a run never
-waits again, and only `WaitBounded`'s `el <= WaitTicks` is kept); a failure's `why` but for whether
-it is empty (all `WaitBounded` reads); and the checkout, the list and the `main` seen by a run that
-is not in its tag job and has no tag (`Approve` writes them before they are read again;
-`TagChecked`, `Includes` and `FreshList` read them only while it waits, pushes or has tagged). The
-module says which action reads each. Every state the model reaches has one view in the run, the
-invariants are functions of the view, and two states with one view have successors with one view
-each, so the run sees what the model has; it has 8 to 25 times fewer states. Every action TLC
-takes without the view it takes with it, and every expression it evaluates without it it evaluates
-with it (`-coverage`, in the three configurations); in `-merges` a pending run's start
-(`StartPending`) finds no state of its own any more, as the run it starts is one created when the
-group was free, but for its `at`. Every mutant still fails with its property under the view. A bug in a field the view leaves out is still found: `Approve` reading the list
-from `at` whatever `ListFromCommit` says, in `ReleasePipeline.cfg`, fails `FreshList` with the view
-(5,907 states) as without it (1,048). Liveness has no view (TLC's reduction of it is unsound for
-temporal properties), and is in two configurations, one property each: `TagJobEnds` and
-`DeployEnds` together took 1 min 8 s, each alone half of it, as TLC checks each property's tableau
-branches (two each, four together) beside every state, and the two run in different CI parts.
-
-A merge before the first run is needed for it to have anything to release, so the one-merge
-configurations cover a rename between a run's creation and its wait, and `-merges` one while a tag
-job waits (`main` moved: the push refused). Two merges with two runs, a lost run and a failure
-were stopped unfinished at 9 million states (3 minutes, no error, without the third push run) and
-are left out of CI; a third version run is what gives the cancellation of a pending run, and two
-runs what gives two releases. TLC reaches the fast fail in both waits under these bounds (in the
-tag job on the commit its run was made at, and in the deploy job), which it did not before 85dc4e8.
-
-**Mutants and the finding**, each of which SPIN must reject with the property its first line names
-(`spin.sh` fails if it does not; the state counts below are TLC's, from when it checked them):
-
-- `ReleasePipeline-own-run.cfg`, `wait-for-checks.sh` as #408 had it before 85dc4e8, counting
-  every run on the commit, the waiting job's own among them (`RunsCounted = "all"`): `FastFail`,
-  in 12 states. This model found it: a merge; a scheduled run made at it; the commit's `ci` run
-  created and passed, its `proofs` run never created, the other run passed; the check job finds
-  something to release; the approval; the tag job checks out the commit its run was made at; a poll
-  inside the grace; the next finds `proofs`' check missing and every other run finished but its own,
-  and goes on to the deadline.
-- `ReleasePipeline-no-fast-fail.cfg`, `wait-for-checks.sh` as before #408: a check that never
-  started holds the wait to its deadline. `FastFail`.
-- `ReleasePipeline-inline-list.cfg`, the names inline in `version.yml` as before #408 (the run's own
-  file, from `main` when the run was made): a rename merged before the approval is waited for under
-  its old name. `FreshList`, in 6 states.
-- `ReleasePipeline-v0.14.0.cfg`, the deploy job's `if:` as v0.14.0 had it, the implicit
-  `success()`: Binaries (check) is skipped on a tag, so the deploy is skipped and the release ends
-  green, never deployed and failing nowhere. `DeployEnds`.
-- `ReleasePipeline-non-atomic.cfg`, the push without `--atomic`: when `main` moved since the
-  checkout, its update is refused and the tag goes, on a commit off `main`. `TagOnMain`.
-- `ReleasePipeline-other-wf.cfg`, a finding about the design rather than a bug: `FastFailOnChecks`,
-  in 11 states. The fast fail waits for every run but the waiting workflows', so a run that reports
-  no check holds it after `ci`'s and `proofs`' have finished: the trace is the one above with the
-  other run still queued at the poll past the grace, and the wait goes on. Such a run ends (CodeQL's
-  job within 30 minutes, scorecard's 15), so the cost is a later fast fail, and the deadline when a
-  scheduled `analysis.yml` run made at the commit runs longer than the wait. Counting only `ci.yml`'s
-  and `proofs.yml`' runs instead would have it, but would need the list of producing workflows kept
-  in step, and would see no run at all when both were lost. If the script changes to that, this
-  configuration fails CI and goes.
-
-Under the weaker reading of the concurrency docs, two tag jobs can run at once, and everything else
-still holds: the atomic push, not the group, keeps a tag on `main` and checked (the second push is
-refused, or the second tag job finds nothing to release).
-
-**In SPIN.** `proofs/spin/ReleasePipelineModel.pml` is the module in Promela, made as
-`StoreLockingModel.pml` is ("The store's locking, in SPIN"), and `spin.sh` checks every
-configuration with it. It has no view: SPIN explores the model's own states, 8 to 25 times as many
-as TLC under `LiveView`, in seconds, so the view's soundness (above) is no longer something the
-check relies on, and each count was TLC's without the view, plus one, while TLC ran. The processes follow `Spec`'s
-fairness: GitHub (every `CreateWf` and `FinishWf`, one weakly fair action) is one process, each
-run's `Job(i)` one, and the steps that are not fair (`Merge`, `Create`, `Approve`) are the
-environment's, which stutters when built for liveness; so SPIN's weak fairness of processes is
-`WF_vars(GitHub) /\ \A i : WF_vars(Job(i))`.
-
-| Configuration | TLC, no view | SPIN |
-|---|---|---|
-| `ReleasePipeline.cfg` | 2,002,482 | 2,002,483 |
-| `ReleasePipeline-merges.cfg` | 1,474,773 | 1,474,774 |
-| `ReleasePipeline-approval-outside.cfg` | 1,445,110 | 1,445,111 |
-| `ReleasePipeline-liveness.cfg`, `-liveness-deploy.cfg`, their safety | 373,471 | 373,472 |
-| `ReleasePipeline-v0.14.0.cfg`, its safety | 234,337 | 234,338 |
-| `-inline-list`, `-no-fast-fail`, `-non-atomic`, `-own-run` and the finding `-other-wf`, `TypeOK` only | 1,762,794, 1,994,742, 2,247,573, 1,996,236, 2,002,482 | each one more |
-
-Every mutant and the finding fail with the property their first line names, `-v0.14.0`
-`DeployEnds` with an acceptance cycle of its claim, and `TagJobEnds` and `DeployEnds` hold.
-
-**Not modelled**: GitHub's own bugs (a check run reported wrong, a lost approval, an API that
-lies rather than fails: a failed request counts as a poll with nothing found, which the model's
-"not yet" covers, and the fast fail's failed request counts as a run still open); runner
-availability and queueing (a job that never gets a runner is a check still queued, which the
-deadline covers); more than 100 runs on a commit (the query reads one page); `skip_main_checks` (a
-dispatch that tags without the wait, on purpose); re-runs of a failed check (the wait has failed by
-then; the README says run `version` again); the bump `next-version.sh` computes (only whether there
-is one); the deploy agent on razorbill and its report; `release.yml` by hand (a rebuild); jobs' own
-`timeout-minutes` beyond the wait's (45 against 30 and 40); and real time: the grace is an
-assumption that GitHub creates a push's runs within `GRACE_SECONDS` (`CanPoll`), and a run that is
-created later than that is a lost one to the model.

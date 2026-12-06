@@ -44,7 +44,7 @@ openssl rsa -in client-rsa-key.pem -traditional -out client-rsa-pkcs1-key.pem 2>
 # The ECDSA key in SEC1 form ("BEGIN EC PRIVATE KEY").
 openssl ec -in client-ecdsa-key.pem -out client-ecdsa-sec1-key.pem 2>/dev/null
 # A server certificate with the name only in the subject (no subjectAltName): rustls refuses it, the
-# old client accepted it (the TLS oracle, runner/tls_oracle.zig).
+# old client (tls.zig, before the network library) accepted it.
 leaf subject-only localhost "extendedKeyUsage=serverAuth" ec -pkeyopt ec_paramgen_curve:prime256v1
 # A certificate for a CA used as a leaf (basicConstraints CA:TRUE, signed by the CA, for localhost): what
 # rustls refuses and the old client accepted.

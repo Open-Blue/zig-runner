@@ -2,7 +2,7 @@
 # Installs gitleaks, which scans the repository's commits for secrets (security.yml), and puts it on
 # the job's PATH. The download is checked against the checksum its release publishes
 # (gitleaks_<version>_checksums.txt), pinned here, so a changed or replaced tarball fails the job
-# instead of scanning with it. A new version (Renovate's) fails on its pull request until its
+# instead of scanning with it. A new version (Dependabot's or by hand) fails on its pull request until its
 # checksum is updated.
 set -euo pipefail
 

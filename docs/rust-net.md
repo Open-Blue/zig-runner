@@ -515,15 +515,13 @@ connect (`http.withinClosing`) ends it where it blocks. Errors come back with a 
 - **Memory.** The sans-IO state is small (about 40 KB of Rust heap per connection with TLS 1.3, none after `close`: a test connects and closes 50 times and the Rust heap
   is within 16 KiB of where it started). Rust's allocator is counted (`zr_net_heap_bytes`) and shown as `rust=` in `health: proc` and the job-end stats.
 - **Removed from every build:** `tls.zig` (as a dependency of the runner's build: `zig_package_hash` and the fetch of it in `zig-modules.sh`, the SBOM entry; the SBOM now
-  lists the crates of `Cargo.lock`, musl and libunwind). It stays in `build.zig.zon` as a **lazy** dependency (`.lazy = true`, pinned by commit, with its Renovate entries) that
-  only the oracle below fetches.
-- **The old TLS client as an oracle.** `zig build test-tls-oracle -Dtls-oracle` (`runner/tls_oracle.zig`, with `runner/tools/tls_oracle/pg_old.zig`: main's `pg.zig` as of 3516c49 on tls.zig,
+  lists the crates of `Cargo.lock`, musl and libunwind). It stayed in `build.zig.zon` as a lazy dependency for the oracle below until both were removed on 2026-12-06.
+- **The old TLS client as an oracle** (removed on 2026-12-06 with its CI job, once R6 had finished; this records what it found). `zig build test-tls-oracle -Dtls-oracle` (`runner/tls_oracle.zig`, with `runner/tools/tls_oracle/pg_old.zig`: main's `pg.zig` as of 3516c49 on tls.zig,
   its tests removed, three edits: a path for one import, and `sslrootcert` so that it can trust the fixture's CA) runs the old and the new client against the same servers, and fails if either does
   anything but what a table of cases says; a difference between the two must carry its reason (`why`). A lazy dependency is fetched when the build script asks for it, and the configure phase does
   not know which step was named, so the request is behind `-Dtls-oracle`: `zig build`, `zig build test` and CI's direct-compiler paths never fetch, hash or compile tls.zig. Servers: the Database
   job's Postgres (private CA, client certificates; `pg-tls-fixture.sh`) and, for certificates Postgres does not have, the test's own endpoint (it answers the SSLRequest with `S` and
-  proxies to `openssl s_server` on a Unix socket), where "outcome" is how far each client got. CI runs it in a job of its own, "TLS oracle", beside the Database tests job (same database, started by the same script; not a required check), and the analysis scope of
-  `ci-scope.sh` includes its files. Measured (laptop, TimescaleDB container, same as CI's):
+  proxies to `openssl s_server` on a Unix socket), where "outcome" is how far each client got. CI ran it in a job of its own, "TLS oracle", beside the Database tests job (same database, started by the same script; not a required check). Measured (laptop, TimescaleDB container, same as CI's):
 
   | case | old | new |
   |---|---|---|
@@ -543,8 +541,7 @@ connect (`http.withinClosing`) ends it where it blocks. Errors come back with a 
 - **Validation brought by R2**: the live TLS tests (7, in `pg.zig`, run by the Database tests job against a container started by `ci-database.sh` with
   `pg-tls-fixture.sh`'s CA and users; they skip locally unless `ZIG_TEST_PG_TLS_DIR` is set, and fail without it where `ZIG_TEST_REQUIRE_DB` is); 8 cargo tests (`cargo-test.sh`, now a CI step:
   the TLS state machine, kinds of failure, bad input, `SSL_CERT_FILE`, garbage from a server); the fuzz target `fuzz: TLS records` (what a TLS server sends, in any chunks, held to
-  no panic and bounded memory, seeded with real first flights for TLS 1.3 and 1.2; 300K runs clean locally; in the nightly matrix and in the analysis scope of `ci-scope.sh`:
-  `runner/rust/*`, `tls_stream.zig`, the corpus); the allocation counter above; Valgrind over the live tests (clean after one suppression, in `.github/valgrind.supp`, for ring's
+  no panic and bounded memory, seeded with real first flights for TLS 1.3 and 1.2; 300K runs clean locally; in the nightly matrix, and on pull requests that change the runner's code); the allocation counter above; Valgrind over the live tests (clean after one suppression, in `.github/valgrind.supp`, for ring's
   ECDSA nonce code, with why); the whole suite under TSan in the Database job (the TLS side is single-threaded: no Rust thread is involved).
 
 ## Build
@@ -558,8 +555,8 @@ connect (`http.withinClosing`) ends it where it blocks. Errors come back with a 
   rustc, so the only toolchain Rust needs for the target is a C compiler for crates with C or assembly (ring, later). `zig-cc.sh` is that
   C compiler (`zig cc -target <arch>-linux-musl`), dropping the two flags the study found Zig's driver rejects (`--target=...`
   and `--fix-cortex-a53-843419`, the study's wrapper). No `-C link-self-contained=no` was needed for a staticlib.
-- **`Cargo.lock` committed; `--locked` always.** A stale lock is a build error, not a silent update. Renovate keeps crates current (it supports
-  cargo; one grouped weekly PR, reviewed like any other).
+- **`Cargo.lock` committed; `--locked` always.** A stale lock is a build error, not a silent update. Dependabot keeps crates current (weekly,
+  reviewed like any other pull request).
 - **Vendoring / offline.** Policy: **no `cargo vendor` in the repository** (megabytes of third-party source in diffs and Zig-style
   vendoring does not fit crates; #532/#533 vendor C because it is a few hundred KB). Instead: crates.io is fetched with the lock's checksums
   (cargo verifies every crate against `Cargo.lock`), through the sparse index, cached in `~/.cargo` (CI: cache keyed on `Cargo.lock`
@@ -580,7 +577,7 @@ connect (`http.withinClosing`) ends it where it blocks. Errors come back with a 
   35 s to a release build (the two arches run in parallel after the Rust step, which is serial per arch in `zig_modules` today and parallel
   later if it matters) and 0 for a warm cache. CI jobs that build the runner on a cold GitHub runner pay the cold figure once each (no job shares a cache today:
   the cargo cache action keyed on `Cargo.lock` + toolchain version is R2's CI change, measured then).
-- **The build cache (CI).** The Database tests, TLS oracle, Tests (x86_64, hosted runner), End to end and Native tests as root (one entry per arch, shared by its two parts: they build the same variants) jobs restore the unpacked Rust toolchain
+- **The build cache (CI).** The Database tests, Tests (x86_64, hosted runner), End to end and Native tests as root (one entry per arch, shared by its two parts: they build the same variants) jobs restore the unpacked Rust toolchain
   (the toolchains the install scripts unpack into `$RUNNER_TOOL_CACHE`, whose trees they check against a pinned digest on every use; rustup's own `~/.rustup` is not cached, since nothing would re-check it) and `runner/rust/target` with
   `.github/actions/rust-cache` (actions/cache): the toolchain under a key of the OS name, the architecture, the action's own file, `install-rust*.sh` and `rust-toolchain.toml`, the target directory under a key of
   the same and `runner/rust/**` (sources, `Cargo.lock`, `rust-toolchain.toml`), the build scripts, `zig-cc.sh`, `zig-cc-host.sh`, `zig-cc-env.sh`, `zig-ar.sh`, `install-zig.sh`, the runner and the job. Exact keys only:
@@ -608,9 +605,8 @@ Each PR brings its own checks; none is left to "later".
    untrusted bytes entirely inside Rust, so the fuzz boundary is the ABI: targets feed arbitrary bytes as the *server's side* of a connection
    (a socketpair/in-memory transport handle exported only in test builds) into `zr_net_request` and `zr_net_ws`, and ciphertext
    into `zr_net_tls_give_cipher`, asserting no crash and bounded memory. They live beside the existing fuzz targets (`zig-fuzz.sh`, `src/fuzz.zig`)
-   with corpora under `src/fuzz_corpus/`. They are **wired into the analysis scope in `.github/scripts/ci-scope.sh`** (as the zstd decoder is), so a change
-   to `runner/rust/*` or `zr_net.zig` is fuzzed before it merges, not only at night: R1 already adds `runner/rust/*`, `runner/src/zr_net.zig`
-   and the build scripts to that case. Zig's fuzzer is the one that holds them to an oracle, and the shared ABI is the
+   with corpora under `src/fuzz_corpus/`. They run in `analysis` on every pull request that changes the runner's code (as the zstd decoder's do), so a change
+   to `runner/rust/*` or `zr_net.zig` is fuzzed before it merges, not only at night. Zig's fuzzer is the one that holds them to an oracle, and the shared ABI is the
    boundary that matters to the runner. Rust's libFuzzer runs the same boundary under AddressSanitizer too (`runner/rust/zr-net/fuzz`, driven by
    `.github/scripts/zr-net-fuzz.sh`: `http_response`, `request_spec` and `tls_records`, seeded from `fuzz/seeds`; a pull request builds them and the
    night runs each for a minute, in analysis.yml's `zr-net-fuzz` job; OpenSSF Scorecard's Fuzzing check looks for it). R2 brings the TLS one, R3 HTTP head and header parsing, R6 WebSocket frames (`ws_frames`).

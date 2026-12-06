@@ -938,7 +938,7 @@ test "native services: postgres and redis from real images (ZIG_RUNNER_SERVICE_I
     defer tmp.cleanup();
     var cfg = try Backend.testConfig(arena, &tmp);
     cfg.images = dir;
-    // The tags are the ones native-service-images.sh filed, so a bump there (Renovate's) needs no
+    // The tags are the ones native-service-images.sh filed, so a bump there (by hand) needs no
     // edit here.
     const postgres = try storedTag(arena, dir, "postgres");
     const redis = try storedTag(arena, dir, "redis");

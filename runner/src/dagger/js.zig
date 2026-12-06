@@ -200,8 +200,8 @@ const RuntimeSource = struct {
     npm_dir: ?[]const u8 = null,
 };
 /// The runtimes' images, each pinned by its multi-arch index digest, which a moved tag cannot
-/// change: one pin serves amd64 and arm64, as for `default_image`. Renovate moves them (the
-/// literals are split over two lines with ++, the shape renovate.json reads).
+/// change: one pin serves amd64 and arm64, as for `default_image`. They are moved by hand (the
+/// literals are split over two lines with ++, the shape CI's pin check reads).
 pub const runtimes: std.EnumArray(config.JsRuntime, RuntimeSource) = .init(.{
     .bun = .{
         .image = "oven/bun:1.4.5" ++
