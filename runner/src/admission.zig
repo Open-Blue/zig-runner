@@ -1244,8 +1244,8 @@ pub const Gate = struct {
         return hold;
     }
 
-    /// Memory one layer download in flight takes: the write buffer (1 MiB), the receive queue (up to
-    /// 1.5 MiB) and the connection's buffers (`docs/rust-net.md`).
+    /// Memory one layer download in flight takes: the write buffer (1 MiB), zr-net's body queue (1 MiB,
+    /// up to 1.5 MiB with a read landing: call.rs's queue test) and the connection's buffers.
     pub const fetch_mb = 4;
 
     /// How many layers of an image the job downloads at once, chosen when the pull starts: as many as
