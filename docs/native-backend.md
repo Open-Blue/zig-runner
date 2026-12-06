@@ -213,7 +213,7 @@ jobs' cgroups need `/sys/fs/cgroup` writable, or `Delegate=yes` with `RUNNER_NAT
 #### The rootfs
 
 The runner pulls and provisions the default image itself (P3). Where the build pins one
-(`runner/src/dagger/provisioned_pin.zig`), a job in the default image pulls the pre-provisioned
+(`runner/src/steps/provisioned_pin.zig`), a job in the default image pulls the pre-provisioned
 image the "provisioned image" workflow built instead
 (`ghcr.io/open-blue/zig-runner-base:<fingerprint>-<root|runner>@<digest>`), which saves the 22-45 s
 of `apt-get`. Its fingerprint is `sha256(default_image, "\n", script)[:12]`, taken from the
@@ -388,7 +388,7 @@ checked against a pinned sha256) is built once per release, architecture and ste
 
 The tool cache is the `toolcache` volume, in no layer. So a stored step whose `$GITHUB_PATH` or
 `$GITHUB_ENV` names a directory in it replays only when "Set up job" checked a tree that holds
-the directory (`native/tool_trees.zig`, a port of `dagger/tool_trees.sh`; `Exec.toolDirNotHeld`,
+the directory (`native/tool_trees.zig`, a port of `steps/tool_trees.sh`; `Exec.toolDirNotHeld`,
 #229), and otherwise runs again. The check gives two variables, both in every step's key:
 `ZIG_RUNNER_TOOL_TREES` (`DIGEST TREE`, the digest `install-zig.sh` pins: regular files only) and
 `ZIG_RUNNER_TOOL_TREES_FULL` (type, mode, path, content and link target of every entry). A tree
@@ -670,7 +670,7 @@ makes the directories it creates 0755.
 **The action loader** (`native/actions.zig`). `preload` fetches every remote action of the job
 (composite actions' nested ones too) by git in the job's image, before "Set up job", into the job's
 layers at `/github/_actions/<owner>/<repo>/<ref>`, keyed by repository and resolved commit. A fetch
-that fails on the network is retried (`dagger/fetch_retry.zig`: up to 5 attempts, 4-32 s apart with
+that fails on the network is retried (`steps/fetch_retry.zig`: up to 5 attempts, 4-32 s apart with
 jitter, within a 180 s budget per job; never a 404, refused credentials or a cut past 64 MiB), each
 retry a `##[warning]` in the log. git ends a transfer under 1 KB/s for 30 s. The built-in checkout
 is retried the same way.

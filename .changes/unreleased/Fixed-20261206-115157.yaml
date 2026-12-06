@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'The code both backends run steps with moved out of the Dagger backend''s directory: runner/src/dagger.zig is now steps.zig and dagger/ is now steps/, imported as job_steps. Only the Dagger GraphQL query builder stays in dagger/, which goes with the Dagger backend next. Nothing behaves differently.'
+time: 2026-12-06T11:51:57.097930178-05:00

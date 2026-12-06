@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Tests runner/src/dagger/tool_trees.sh, the runner's check of the tool cache's trees, on a small
+# Tests runner/src/steps/tool_trees.sh, the runner's check of the tool cache's trees, on a small
 # fake tree in a fake tool cache, and install-zig.sh's reading of its verdict: CI's "Workflows"
 # job runs this.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-check="$root/runner/src/dagger/tool_trees.sh"
+check="$root/runner/src/steps/tool_trees.sh"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cache="$work/toolcache" lists="$work/lists"

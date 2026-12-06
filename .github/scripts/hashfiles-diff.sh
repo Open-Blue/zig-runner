@@ -11,7 +11,7 @@
 #
 # Both read the same directories, so the files must be the same, in the same order, with the same
 # hash. In a job, glob.zig reads the container through Dagger's API instead (Fs, in
-# dagger/hash_files.zig).
+# steps/hash_files.zig).
 # Needs Go and Docker. CI runs it weekly (compare.yml), not on pull requests.
 #
 #   hashfiles-diff.sh [cases] [seed]     defaults: 400, 1

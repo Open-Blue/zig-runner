@@ -1849,7 +1849,7 @@ test "the built-in checkout fetches from the instance with the task's own GITHUB
         token = sv.value;
     };
     try testing.expect(token.len > 0);
-    const q = try @import("../dagger/checkout.zig").query(arena, j, .{}, "SECRET-REF");
+    const q = try @import("../steps/checkout.zig").query(arena, j, .{}, "SECRET-REF");
     try testing.expect(std.mem.indexOf(u8, q.doc, "git(url:\"http://127.0.0.1:3300/zradmin/probe.git\",httpAuthUsername:\"x-access-token\",httpAuthToken:\"SECRET-REF\"") != null);
     // The ref the run is for, and the trust decision's workflow ref made from it.
     try testing.expect(std.mem.indexOf(u8, q.doc, "commit(id:\"7e8c64e8651e05a3bad79436212252b686f34c82\")") != null);

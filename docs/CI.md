@@ -247,12 +247,12 @@ The workflows are written to be hard to turn against the repository.
   alone ("Image" scans and builds; "Image (publish)", on a tag, pushes and attests).
 - **Pinned inputs.** Actions are pinned by commit and images by digest, not by tag, which their
   owner can move. That covers BuildKit and its SBOM scanner, the busybox the runner puts into job
-  containers (`runner/src/dagger.zig`, a multi-arch index digest checked by
+  containers (`runner/src/steps.zig`, a multi-arch index digest checked by
   `.github/scripts/busybox-pin.sh`), the JavaScript runtimes for actions (`oven/bun` and `node`,
-  `runner/src/dagger/js.zig`), and the job base image `ubuntu:24.04` (`RUNNER_IMAGE`, checked by
+  `runner/src/steps/js.zig`), and the job base image `ubuntu:24.04` (`RUNNER_IMAGE`, checked by
   `.github/scripts/ubuntu-pin.sh`). The packages provisioning installs come from the Ubuntu archive
   on the day they are installed, and the pre-warm logs their fingerprint. Where one is pinned
-  (`runner/src/dagger/provisioned_pin.zig`, checked by `.github/scripts/provisioned-pin.sh`), the
+  (`runner/src/steps/provisioned_pin.zig`, checked by `.github/scripts/provisioned-pin.sh`), the
   runner pulls the default image already provisioned, built by `provisioned image` from the
   runner's own script, signed and by digest, instead of installing the packages (22-45 s, and
   Ubuntu's mirrors) on every new machine and empty store. A pull that fails provisions as before,

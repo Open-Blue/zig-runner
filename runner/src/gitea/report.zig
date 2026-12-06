@@ -15,7 +15,7 @@
 //! tick. A report that fails is tried again at the next tick and said once; the end is retried for
 //! a while, because a task that is never reported is failed by the instance's zombie timeout.
 const std = @import("std");
-const dagger = @import("../dagger.zig");
+const job_steps = @import("../steps.zig");
 const job_mod = @import("../job.zig");
 const sink = @import("../sink.zig");
 const redact = @import("../redact.zig");
@@ -34,7 +34,7 @@ const Step = struct {
     /// The workflow step's 0-based index for main steps, and for the pre and post steps of an
     /// action the main step they belong to (or a number of their own when that is not known).
     number: i64,
-    /// Which log step the runner's backends number it by (`dagger.ExtraStep.log_step`).
+    /// Which log step the runner's backends number it by (`job_steps.ExtraStep.log_step`).
     log_step: u32,
     name: []const u8,
     started_ms: i64 = 0,
@@ -76,7 +76,7 @@ pub const Reporter = struct {
     /// carry one are not reported.
     secrets: []const []const u8,
     /// Told when the instance cancels the task.
-    cancel: *dagger.Cancel,
+    cancel: *job_steps.Cancel,
     /// How often the pump reports. A test shortens it.
     interval_ms: u32 = 1000,
     /// How long after the instance's cancel the job's queries are stopped too, as the grace GitHub
@@ -120,7 +120,7 @@ pub const Reporter = struct {
         task_id: i64,
         log: *sink.LogSink,
         secrets: []const []const u8,
-        cancel: *dagger.Cancel,
+        cancel: *job_steps.Cancel,
         step_names: []const []const u8,
     ) Allocator.Error!Reporter {
         var r: Reporter = .{
@@ -169,7 +169,7 @@ pub const Reporter = struct {
         return .{ .ptr = r, .onLine = onLine };
     }
 
-    pub fn observer(r: *Reporter) dagger.Observer {
+    pub fn observer(r: *Reporter) job_steps.Observer {
         return .{
             .ptr = r,
             .startedFn = stepStarted,
@@ -235,7 +235,7 @@ pub const Reporter = struct {
         if (name.len > 0) r.steps.items[i].name = r.maskLocked(name);
     }
 
-    fn stepFinished(ptr: *anyopaque, number: u32, res: dagger.StepResult) void {
+    fn stepFinished(ptr: *anyopaque, number: u32, res: job_steps.StepResult) void {
         const r = Reporter.of(ptr);
         r.mu.lockUncancelable(r.io);
         defer r.mu.unlock(r.io);
@@ -249,7 +249,7 @@ pub const Reporter = struct {
 
     fn extraStarted(
         ptr: *anyopaque,
-        kind: dagger.ExtraKind,
+        kind: job_steps.ExtraKind,
         log_step: u32,
         name: []const u8,
         started_ms: i64,
@@ -261,7 +261,7 @@ pub const Reporter = struct {
         r.enter(i, started_ms);
     }
 
-    fn extraFinished(ptr: *anyopaque, e: dagger.ExtraStep) void {
+    fn extraFinished(ptr: *anyopaque, e: job_steps.ExtraStep) void {
         const r = Reporter.of(ptr);
         r.mu.lockUncancelable(r.io);
         defer r.mu.unlock(r.io);
@@ -294,7 +294,7 @@ pub const Reporter = struct {
     /// A step the runner adds to the job's own, put where the instance lists it: initialising
     /// containers and `pre` steps before the first main step, `post` steps and stopping
     /// containers before "Complete job". Null when it cannot be added.
-    fn insertExtra(r: *Reporter, kind: dagger.ExtraKind, log_step: u32, name: []const u8) ?usize {
+    fn insertExtra(r: *Reporter, kind: job_steps.ExtraKind, log_step: u32, name: []const u8) ?usize {
         if (r.indexOfLogStep(log_step)) |i| return i;
         const stage: Stage = switch (kind) {
             .initialize => .init_containers,
@@ -577,7 +577,7 @@ pub const Reporter = struct {
         r: *Reporter,
         arena: Allocator,
         result: Result,
-        run: dagger.Result,
+        run: job_steps.Result,
         summaries: []const []const u8,
     ) !void {
         r.stop.store(true, .release);
@@ -642,7 +642,7 @@ pub const Reporter = struct {
     /// Gives every step its last state: from the job's `run` where the backends have it, and the
     /// job's result for what was running when it ended. Nothing is changed that the backends said
     /// is over, except that their result wins over what was heard as it ran.
-    fn finishSteps(r: *Reporter, job_result: Result, run: dagger.Result, ended_ms: i64) void {
+    fn finishSteps(r: *Reporter, job_result: Result, run: job_steps.Result, ended_ms: i64) void {
         r.mu.lockUncancelable(r.io);
         defer r.mu.unlock(r.io);
         const cancelled = job_result == .cancelled;
@@ -694,7 +694,7 @@ pub const Reporter = struct {
 /// A step's result as the instance has it: a failure the step's `continue-on-error` allowed is a
 /// success (GitHub's conclusion, not its outcome), and a step that never ran is skipped, or
 /// cancelled when the job was cancelled.
-fn stepResult(res: dagger.StepResult, job_cancelled: bool) Result {
+fn stepResult(res: job_steps.StepResult, job_cancelled: bool) Result {
     return switch (res.outcome) {
         .success => .success,
         .failure => if (res.continued) .success else .failure,
@@ -707,7 +707,7 @@ fn stepResult(res: dagger.StepResult, job_cancelled: bool) Result {
 /// The job's result as the instance has it, from how the backends ended it: cancelled first (the
 /// instance's own cancel, the job's timeout, a stop of the runner), then whether every step that
 /// had to succeed did.
-pub fn jobResult(run: dagger.Result) Result {
+pub fn jobResult(run: job_steps.Result) Result {
     if (run.cancelled) return .cancelled;
     return if (run.succeeded) .success else .failure;
 }
@@ -721,7 +721,7 @@ const Rig = struct {
     server: testserver.Server = undefined,
     out: std.Io.Writer.Allocating,
     log: sink.LogSink = undefined,
-    cancel: dagger.Cancel = .{},
+    cancel: job_steps.Cancel = .{},
     arena: std.heap.ArenaAllocator,
     buf: [64]u8 = undefined,
 
@@ -775,7 +775,7 @@ test "a job's steps, rows and result are reported to Gitea with their ranges" {
     r.beginComplete(3, 3_000);
     r.say("Cleaning up");
     try r.setOutputs(&.{ .{ .name = "v", .value = "1" }, .{ .name = "leak", .value = "x s3cr3t y" } });
-    const steps = [_]dagger.StepResult{
+    const steps = [_]job_steps.StepResult{
         .{ .name = "first", .outcome = .success, .started_ms = 1_000, .completed_ms = 2_000 },
         .{ .name = "second", .outcome = .failure, .started_ms = 2_000, .completed_ms = 3_000 },
     };
@@ -814,7 +814,7 @@ test "Forgejo is sent the steps by workflow index only, and the summaries" {
     var r = try rig.init(.forgejo, &.{"only"}, &.{});
     defer rig.deinit(&r);
     try rig.server.reply("UpdateStepSummary", "200 OK", "{}");
-    const steps = [_]dagger.StepResult{.{ .name = "only", .outcome = .success, .started_ms = 1_000, .completed_ms = 2_000 }};
+    const steps = [_]job_steps.StepResult{.{ .name = "only", .outcome = .success, .started_ms = 1_000, .completed_ms = 2_000 }};
     const summaries = [_][]const u8{"# done"};
     try r.finish(rig.arena.allocator(), .success, .{ .steps = @constCast(&steps), .engine_error = null, .succeeded = true }, &summaries);
     const body = rig.lastTask();
@@ -863,7 +863,7 @@ test "the instance ending the task cancels the job, once, through the ladder" {
     try std.testing.expect(!rig.cancel.requested.load(.acquire));
     try r.reportState(rig.arena.allocator(), .unspecified);
     try std.testing.expect(rig.cancel.requested.load(.acquire));
-    try std.testing.expectEqual(dagger.Cancel.Why.github, rig.cancel.why.load(.acquire));
+    try std.testing.expectEqual(job_steps.Cancel.Why.github, rig.cancel.why.load(.acquire));
     try std.testing.expect(rig.cancel.hard_deadline_ms.load(.acquire) > 0);
     try std.testing.expect(has(rig.out.written(), "the instance ended the task (cancelled)"));
     try std.testing.expectEqual(Result.cancelled, r.server_result);
@@ -894,7 +894,7 @@ test "steps are given results the way the instances want them" {
     try std.testing.expectEqual(Result.skipped, stepResult(.{ .outcome = .skipped }, cancelled));
     try std.testing.expectEqual(Result.skipped, stepResult(.{ .outcome = .not_run }, false));
     try std.testing.expectEqual(Result.cancelled, stepResult(.{ .outcome = .not_run }, cancelled));
-    const none: []dagger.StepResult = &.{};
+    const none: []job_steps.StepResult = &.{};
     try std.testing.expectEqual(Result.success, jobResult(.{ .steps = none, .engine_error = null, .succeeded = true }));
     try std.testing.expectEqual(Result.failure, jobResult(.{ .steps = none, .engine_error = null, .succeeded = false }));
     // Cancelled wins, whatever the steps did before it.
@@ -909,11 +909,11 @@ test "pre and post steps are listed where the instance wants them, and a step ne
     o.extraStartedFn.?(o.ptr, .pre, 3, "Pre act", 500);
     o.startedFn(o.ptr, 1, "act", 1_000);
     o.extraStartedFn.?(o.ptr, .post, 4, "Post act", 2_000);
-    const extra = [_]dagger.ExtraStep{
+    const extra = [_]job_steps.ExtraStep{
         .{ .kind = .pre, .name = "Pre act", .log_step = 3, .outcome = .success, .started_ms = 500, .completed_ms = 600 },
         .{ .kind = .post, .name = "Post act", .log_step = 4, .outcome = .success, .started_ms = 2_000, .completed_ms = 2_100 },
     };
-    const steps = [_]dagger.StepResult{
+    const steps = [_]job_steps.StepResult{
         .{ .name = "act", .outcome = .success, .started_ms = 1_000, .completed_ms = 1_500 },
         .{ .outcome = .skipped },
     };

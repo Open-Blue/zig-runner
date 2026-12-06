@@ -13,11 +13,11 @@
 //! ladder), and nothing for `continue-on-error` of the job, which is the instance's to apply to the
 //! run: the task's result is what the job did.
 const std = @import("std");
-const dagger = @import("../dagger.zig");
+const job_steps = @import("../steps.zig");
 const job_mod = @import("../job.zig");
 const sink = @import("../sink.zig");
 const redact = @import("../redact.zig");
-const Evaluator = @import("../dagger/Evaluator.zig");
+const Evaluator = @import("../steps/Evaluator.zig");
 const loop = @import("../loop.zig");
 const admission = @import("../admission.zig");
 const jobs = @import("../loop/job.zig");
@@ -49,7 +49,7 @@ pub fn timeoutMinutes(written: ?[]const u8) i64 {
 pub const JobTimeout = struct {
     io: std.Io,
     log: *sink.LogSink,
-    cancel: *dagger.Cancel,
+    cancel: *job_steps.Cancel,
     task_id: i64,
     minutes: i64,
     /// The grace for what still runs after the cancel.
@@ -65,7 +65,7 @@ pub const JobTimeout = struct {
     pub fn of(
         io: std.Io,
         log: *sink.LogSink,
-        cancel: *dagger.Cancel,
+        cancel: *job_steps.Cancel,
         task_id: i64,
         minutes: i64,
         gate: ?*admission.Gate,
@@ -130,7 +130,7 @@ pub fn task(c: loop.Runner, client: client_mod.Client, t: client_mod.Task) void 
     );
 }
 
-const noSteps: dagger.Result = .{
+const noSteps: job_steps.Result = .{
     .steps = &.{},
     .engine_error = null,
     .succeeded = false,
@@ -156,7 +156,7 @@ fn runTask(c: loop.Runner, client: client_mod.Client, t: client_mod.Task) !void 
 
     const names = try c.arena.alloc([]const u8, job.steps.len);
     for (job.steps, names) |s, *n| n.* = s.name;
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     var reporter = try Reporter.init(c.gpa, c.io, client, t.id, c.log, secrets, &cancel, names);
     defer reporter.deinit();
     var pumping: ?std.Io.Future(void) = c.io.concurrent(Reporter.pump, .{&reporter}) catch null;
@@ -189,7 +189,7 @@ fn runJob(
     converted: convert.Converted,
     collect: *sink.LogSink,
     reporter: *Reporter,
-    cancel: *dagger.Cancel,
+    cancel: *job_steps.Cancel,
     pumping: *?std.Io.Future(void),
 ) !void {
     var job = converted.job;
@@ -281,7 +281,7 @@ fn runJob(
 
 /// A workflow the runner cannot read: the task fails with the reason, which is all the log holds.
 fn failUnread(c: loop.Runner, client: client_mod.Client, t: client_mod.Task, why: []const u8) !void {
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     const secrets = try redact.expand(c.arena, c.secrets);
     var r = try Reporter.init(c.gpa, c.io, client, t.id, c.log, secrets, &cancel, &.{});
     defer r.deinit();
@@ -305,7 +305,7 @@ test "a job paused for longer than its timeout is not cancelled while paused, an
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     var log: sink.LogSink = .{ .stdout = .{ .writer = &out.writer } };
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     const start = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
     // 200 ms of timeout, paused for 400 ms: the job is cancelled at 600 ms, not at 200.
     const pause: std.atomic.Value(i64) = .init(400);
@@ -314,10 +314,10 @@ test "a job paused for longer than its timeout is not cancelled while paused, an
     const took = std.Io.Clock.awake.now(std.testing.io).toMilliseconds() - start;
     try std.testing.expect(took >= 600);
     try std.testing.expect(cancel.requested.load(.acquire));
-    try std.testing.expectEqual(dagger.Cancel.Why.job_timeout, cancel.why.load(.acquire));
+    try std.testing.expectEqual(job_steps.Cancel.Why.job_timeout, cancel.why.load(.acquire));
 
     // The same job never paused ends at its limit: the control.
-    var plain_cancel: dagger.Cancel = .{};
+    var plain_cancel: job_steps.Cancel = .{};
     const t0 = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
     var plain: JobTimeout = .{ .io = std.testing.io, .log = &log, .cancel = &plain_cancel, .task_id = 6, .minutes = 200, .unit_ms = 1 };
     plain.run();
@@ -329,7 +329,7 @@ test "a job's gate pauses move its limit: a job paused for longer than its limit
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     var log: sink.LogSink = .{ .stdout = .{ .writer = &out.writer } };
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     var slots = [_]admission.Admission.Slot{.{}};
     var pool: admission.Admission = .init(io, .{}, &slots);
     var gate: admission.Gate = .{ .pool = &pool, .slot = 0 };
@@ -352,7 +352,7 @@ test "a job's gate pauses move its limit: a job paused for longer than its limit
     w.unit_ms = 1;
     w.run();
     try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - t0 >= 790);
-    try std.testing.expectEqual(dagger.Cancel.Why.job_timeout, cancel.why.load(.acquire));
+    try std.testing.expectEqual(job_steps.Cancel.Why.job_timeout, cancel.why.load(.acquire));
     // No gate: nothing moves it.
     const plain: JobTimeout = .of(io, &log, &cancel, 9, 1, null);
     try std.testing.expect(plain.paused == null);
@@ -362,15 +362,15 @@ test "a job past its timeout is cancelled as a timeout, with a grace; one that e
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     var log: sink.LogSink = .{ .stdout = .{ .writer = &out.writer } };
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     var w: JobTimeout = .{ .io = std.testing.io, .log = &log, .cancel = &cancel, .task_id = 3, .minutes = 30, .unit_ms = 1 };
     w.run();
     try std.testing.expect(cancel.requested.load(.acquire));
-    try std.testing.expectEqual(dagger.Cancel.Why.job_timeout, cancel.why.load(.acquire));
+    try std.testing.expectEqual(job_steps.Cancel.Why.job_timeout, cancel.why.load(.acquire));
     try std.testing.expect(cancel.hard_deadline_ms.load(.acquire) > std.Io.Clock.real.now(std.testing.io).toMilliseconds());
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "ran past its timeout of 30 minute(s)") != null);
 
-    var other: dagger.Cancel = .{};
+    var other: job_steps.Cancel = .{};
     var done: JobTimeout = .{ .io = std.testing.io, .log = &log, .cancel = &other, .task_id = 4, .minutes = 60, .unit_ms = 60_000 };
     done.stop.store(true, .release);
     done.run();
@@ -389,7 +389,7 @@ test "a cancel from the instance reaches a running job through the pump's heartb
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     var log: sink.LogSink = .{ .stdout = .{ .writer = &out.writer } };
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     var buf: [64]u8 = undefined;
     const client: client_mod.Client = .{ .url = server.url(&buf), .deadline = .fromSeconds(5) };
     var r = try Reporter.init(std.testing.allocator, std.testing.io, client, 9, &log, &.{}, &cancel, &.{});

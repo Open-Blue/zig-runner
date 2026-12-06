@@ -18,11 +18,11 @@ const runservice = @import("../github/runservice.zig");
 pub const proc_stats = @import("../proc_stats.zig");
 const job_mod = @import("../job.zig");
 const trust = @import("../trust.zig");
-const Evaluator = @import("../dagger/Evaluator.zig");
-const packageCacheScope = @import("../dagger/set_up.zig").packageCacheScope;
-const dagger = @import("../dagger.zig");
-const reused_note = @import("../dagger/JobLog.zig").reused_note;
-const native_reused_note = @import("../dagger/JobLog.zig").native_reused_note;
+const Evaluator = @import("../steps/Evaluator.zig");
+const packageCacheScope = @import("../steps/set_up.zig").packageCacheScope;
+const job_steps = @import("../steps.zig");
+const reused_note = @import("../steps/JobLog.zig").reused_note;
+const native_reused_note = @import("../steps/JobLog.zig").native_reused_note;
 const zig_release = @import("../zig_release.zig");
 const db = @import("../db.zig");
 const sink = @import("../sink.zig");
@@ -64,7 +64,7 @@ const Reporter = struct {
     /// `finishReporter` reports how many failed since this count, taken when the job started.
     failed_before: u64 = 0,
 
-    fn observer(r: *Reporter) dagger.Observer {
+    fn observer(r: *Reporter) job_steps.Observer {
         return .{ .ptr = r, .startedFn = stepStartedFn, .finishedFn = stepFinishedFn };
     }
 
@@ -89,7 +89,7 @@ const Reporter = struct {
         }) catch {};
     }
 
-    fn stepFinishedFn(ptr: *anyopaque, number: u32, res: dagger.StepResult) void {
+    fn stepFinishedFn(ptr: *anyopaque, number: u32, res: job_steps.StepResult) void {
         const r: *Reporter = @ptrCast(@alignCast(ptr));
         r.store.upsertStep(.{
             .job_id = r.job_id,
@@ -193,7 +193,7 @@ pub fn jobName(job: job_mod.Job) []const u8 {
 }
 
 /// Same vocabulary as the DB's `steps.conclusion`: success | failure | cancelled | skipped.
-fn stepConclusion(res: dagger.StepResult) []const u8 {
+fn stepConclusion(res: job_steps.StepResult) []const u8 {
     return switch (res.outcome) {
         .success => "success",
         .failure => if (res.continued) "success" else "failure",
@@ -382,7 +382,7 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
 
     // GitHub cancels a job (in its UI, or at the job's timeout-minutes) through the runner's
     // session.
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     // Keep the hold on the job while it runs, as GitHub's runner does (see `Renewer`).
     var renewer = Renewer.init(c, job, jr, &cancel);
     var renewing: ?std.Io.Future(void) = c.io.concurrent(Renewer.run, .{&renewer}) catch null;
@@ -501,7 +501,7 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
     return .{ .job = result.succeeded };
 }
 
-/// The `step-end:` lines the job's steps made (`dagger/step_end.zig`).
+/// The `step-end:` lines the job's steps made (`steps/step_end.zig`).
 fn sayStepEnds(c: Runner, lines: *std.Io.Writer.Allocating) void {
     c.err.writeAll(lines.written()) catch return;
 }
@@ -536,7 +536,7 @@ pub fn awaitRoom(
     gate: *admission.Gate,
     log: *sink.LogSink,
     job: job_mod.Job,
-    cancel: *dagger.Cancel,
+    cancel: *job_steps.Cancel,
 ) !void {
     var since_ms: ?i64 = null;
     while (true) {
@@ -599,7 +599,7 @@ fn finishReporter(
     c: Runner,
     r: *Reporter,
     job: job_mod.Job,
-    result: dagger.Result,
+    result: job_steps.Result,
     job_started_ms: i64,
 ) !void {
     const ended_ms = std.Io.Clock.real.now(c.io).toMilliseconds();
@@ -616,7 +616,7 @@ fn recordFinished(
     r: *Reporter,
     job: job_mod.Job,
     runner_name: []const u8,
-    result: dagger.Result,
+    result: job_steps.Result,
     started_ms: i64,
     ended_ms: i64,
 ) void {
@@ -655,7 +655,7 @@ test "integration: a job failed before its steps is recorded with Set up job fai
 }
 
 /// What completejob is told: cancelled first, then whether every step that had to succeed did.
-fn jobConclusion(result: dagger.Result) runservice.Conclusion {
+fn jobConclusion(result: job_steps.Result) runservice.Conclusion {
     if (result.cancelled) return .canceled;
     if (result.succeeded) return .succeeded;
     return .failed;
@@ -755,7 +755,7 @@ pub const SpoolDir = struct {
 };
 
 /// The job's conclusion as the run-state database records it.
-fn reporterConclusion(result: dagger.Result) []const u8 {
+fn reporterConclusion(result: job_steps.Result) []const u8 {
     if (result.cancelled) return "cancelled";
     return if (result.succeeded) "success" else "failure";
 }
@@ -786,13 +786,13 @@ fn runJobSteps(
     c: Runner,
     job: job_mod.Job,
     log: *sink.LogSink,
-    cancel: *dagger.Cancel,
+    cancel: *job_steps.Cancel,
     live: *Live,
     /// Told of the steps first; passes them on to `live`.
     step_logs: *upload.StepLogs,
     reporter: ?*Reporter,
     step_ends: ?*std.Io.Writer.Allocating,
-) !dagger.Result {
+) !job_steps.Result {
     if (try unrunnable(c, job, log)) |failed| return failed;
     return execute(c, job, log, cancel, observer: {
         live.next = if (reporter) |r| r.observer() else null;
@@ -803,7 +803,7 @@ fn runJobSteps(
 /// The result of a job this runner does not run: one it does not trust (`trust.zig`), or whose
 /// `container:` or `services:` it does not support, failed in "Set up job" rather than run in ways
 /// that would fail confusingly without them. Null when the job may run.
-pub fn unrunnable(c: Runner, job: job_mod.Job, log: *sink.LogSink) !?dagger.Result {
+pub fn unrunnable(c: Runner, job: job_mod.Job, log: *sink.LogSink) !?job_steps.Result {
     const cfg = c.cfg;
     const refused = try trust.refusal(c.arena, cfg.trusted_refs, cfg.trusted_events, job.github);
     if (refused) |why| try logfmt.line(c.err, .warn, "job_refused", "job={d} why={f}", .{ job.check_run_id, logfmt.q(why) });
@@ -819,21 +819,21 @@ pub fn unrunnable(c: Runner, job: job_mod.Job, log: *sink.LogSink) !?dagger.Resu
 /// The steps of a job that may run, on the backend the runner is set up for, told to `observer` as
 /// each starts and ends. The result carries the native teardown not run yet (`defer_teardown`): the
 /// caller runs it once it has reported, as `handleJob` does. `step_ends` collects each step's
-/// `step-end:` line (`dagger/step_end.zig`), or null for none.
+/// `step-end:` line (`steps/step_end.zig`), or null for none.
 pub fn execute(
     c: Runner,
     job: job_mod.Job,
     log: *sink.LogSink,
-    cancel: *dagger.Cancel,
-    observer: ?dagger.Observer,
+    cancel: *job_steps.Cancel,
+    observer: ?job_steps.Observer,
     step_ends: ?*std.Io.Writer.Allocating,
-) !dagger.Result {
+) !job_steps.Result {
     const cfg = c.cfg;
     const zig_seeds: zig_release.Resolved = if (cfg.zig_seed_registry) |r|
         try r.forJob(c.arena)
     else
         .{ .seeds = cfg.zig_seeds, .unverified = cfg.zig_seeds_unverified };
-    var native = try dagger.Backend.configFor(
+    var native = try job_steps.Backend.configFor(
         c.arena,
         c.io,
         c.environ,
@@ -842,7 +842,7 @@ pub fn execute(
     );
     // A native job is measured in its own cgroup (`admission.Gate.native`).
     if (native) |*n| n.gate = c.gate;
-    var result = try dagger.run(c.arena, c.io, c.environ, .{
+    var result = try job_steps.run(c.arena, c.io, c.environ, .{
         .dagger_cmd = c.cfg.dagger_cmd,
         .image = c.cfg.image,
         .js_runtime = c.cfg.js_runtime,
@@ -898,8 +898,8 @@ pub fn execute(
 
 /// A job failed before any of its steps: "Set up job" failed, as GitHub's runner shows it, and the
 /// steps keep their numbers without running (so "Complete job" does not take the first one's).
-fn failedInSetUp(arena: std.mem.Allocator, steps: usize) !dagger.Result {
-    const step_results = try arena.alloc(dagger.StepResult, steps);
+fn failedInSetUp(arena: std.mem.Allocator, steps: usize) !job_steps.Result {
+    const step_results = try arena.alloc(job_steps.StepResult, steps);
     @memset(step_results, .{});
     return .{
         .steps = step_results,
@@ -975,7 +975,7 @@ test "the gate learns a job in its trust scope, and not at all from one the runn
     gate.assigned(gateKey(c, job, "zig"));
     pool.slots[0].base_mb = 0;
     pool.slots[0].peak_mb = 5000;
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     var log: sink.LogSink = .{ .collect = .{ .arena = arena, .io = std.testing.io, .inner = &stdout_log } };
     const result = try runJobSteps(runner, job, &log, &cancel, undefined, undefined, null, null);
     try std.testing.expect(result.set_up_failed);
@@ -999,7 +999,7 @@ fn logCompleteJob(
     job: job_mod.Job,
     log: *sink.LogSink,
     live: *Live,
-    result: dagger.Result,
+    result: job_steps.Result,
     job_started_ms: i64,
 ) !upload.CompleteStep {
     const complete_started = std.Io.Clock.real.now(c.io).toMilliseconds();
@@ -1030,7 +1030,7 @@ pub fn reportCacheAndKeys(
     c: Runner,
     job: job_mod.Job,
     log: *sink.LogSink,
-    result: dagger.Result,
+    result: job_steps.Result,
 ) !void {
     if (c.cfg.step_cache and job.steps.len > 0) {
         var replayed: usize = 0;
@@ -1101,7 +1101,7 @@ fn completeJobWithRetry(
     job: job_mod.Job,
     conclusion: runservice.Conclusion,
     shown: []const upload.Shown,
-    result: dagger.Result,
+    result: job_steps.Result,
     /// The job's secrets and masks, which annotations are redacted with.
     secrets: []const []const u8,
 ) !?Cycle {
@@ -1193,7 +1193,7 @@ const Renewer = struct {
         c: Runner,
         job: job_mod.Job,
         jr: runservice.JobRequest,
-        cancel: *dagger.Cancel,
+        cancel: *job_steps.Cancel,
     ) Renewer {
         return .{
             .c = c,
@@ -1213,7 +1213,7 @@ const Renewer = struct {
     job_id: []const u8,
     log_job: u64,
     /// Set when GitHub no longer has the job (404): it ended it, so nothing of it runs on.
-    cancel: *dagger.Cancel,
+    cancel: *job_steps.Cancel,
     stop: std.atomic.Value(bool) = .init(false),
 
     pub const interval_secs = 60;
@@ -1279,7 +1279,7 @@ const Renewer = struct {
 /// job definition does not carry it). The timeout is the grace period for what still runs after the
 /// cancel (`if: always()` steps, post scripts); past it, the job's queries are ended too.
 pub const CancelWatch = struct {
-    fn init(c: Runner, session: Listening, job: job_mod.Job, cancel: *dagger.Cancel) CancelWatch {
+    fn init(c: Runner, session: Listening, job: job_mod.Job, cancel: *job_steps.Cancel) CancelWatch {
         return .{
             .c = c,
             .session = session,
@@ -1293,7 +1293,7 @@ pub const CancelWatch = struct {
     session: Listening,
     job_id: []const u8,
     log_job: u64,
-    cancel: *dagger.Cancel,
+    cancel: *job_steps.Cancel,
     stop: std.atomic.Value(bool) = .init(false),
 
     fn run(w: *CancelWatch) void {
@@ -1375,7 +1375,7 @@ pub const CancelWatch = struct {
 /// `stop_cancel_ms`, and the job is reported cancelled.
 pub const StopDeadline = struct {
     c: Runner,
-    cancel: *dagger.Cancel,
+    cancel: *job_steps.Cancel,
     log_job: u64,
     stop: std.atomic.Value(bool) = .init(false),
 
@@ -1626,7 +1626,7 @@ test "a job's cancel watch stops at once when the job ends, mid-poll" {
         .secrets = &.{},
         .steps = &.{},
     };
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     // No token refresh is due, so the credentials are never read.
     var watcher = CancelWatch.init(c, .{
         .creds = undefined,
@@ -1721,7 +1721,7 @@ test "a second cancel from GitHub shortens the job's limit, and a later longer o
         .secrets = &.{},
         .steps = &.{},
     };
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     var watcher = CancelWatch.init(c, .{
         .creds = undefined,
         .token = "token",
@@ -1804,13 +1804,13 @@ test "a job with no room waits kept, starts when a reservation drops, and a canc
     const Wait = struct {
         done: std.atomic.Value(bool) = .init(false),
 
-        fn run(w: *@This(), cc: Runner, g: *admission.Gate, l: *sink.LogSink, j: job_mod.Job, cn: *dagger.Cancel) anyerror!void {
+        fn run(w: *@This(), cc: Runner, g: *admission.Gate, l: *sink.LogSink, j: job_mod.Job, cn: *job_steps.Cancel) anyerror!void {
             defer w.done.store(true, .release);
             try awaitRoom(cc, g, l, j, cn);
         }
     };
-    var cancel_a: dagger.Cancel = .{};
-    var cancel_b: dagger.Cancel = .{};
+    var cancel_a: job_steps.Cancel = .{};
+    var cancel_b: job_steps.Cancel = .{};
     var wait_a: Wait = .{};
     var wait_b: Wait = .{};
     var waiting_a = try io.concurrent(Wait.run, .{ &wait_a, c, &gates[1], &log_a, job, &cancel_a });
@@ -1864,7 +1864,7 @@ test "a stop cancels a running job once its grace has passed, and not a job that
     defer stop_signals.store(0, .release);
 
     // Past its grace: cancelled, with a minute for what still runs.
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     var deadline: StopDeadline = .{ .c = c, .cancel = &cancel, .log_job = 7 };
     const before = std.Io.Clock.real.now(io).toMilliseconds();
     var running = try io.concurrent(StopDeadline.run, .{&deadline});
@@ -1878,7 +1878,7 @@ test "a stop cancels a running job once its grace has passed, and not a job that
 
     // A job that ends within its grace is left alone, and its end is not kept waiting.
     cfg.stop_grace_secs = 60;
-    var left: dagger.Cancel = .{};
+    var left: job_steps.Cancel = .{};
     var ending: StopDeadline = .{ .c = c, .cancel = &left, .log_job = 8 };
     var waiting = try io.concurrent(StopDeadline.run, .{&ending});
     try io.sleep(.fromMilliseconds(300), .awake);

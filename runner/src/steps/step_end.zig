@@ -18,7 +18,7 @@
 //! lines go to `Options.step_ends`, which the caller writes out with the job's other lines.
 
 const std = @import("std");
-const dagger = @import("../dagger.zig");
+const job_steps = @import("../steps.zig");
 const phases = @import("../native/phases.zig");
 const admission = @import("../admission.zig");
 const cgroup = @import("../native/cgroup.zig");
@@ -146,7 +146,7 @@ const Peak = cgroup.Peak;
 /// The observer that writes a `step-end:` line as each step finishes, and passes everything on to
 /// `inner`. Steps run one at a time, so one step is under measurement at a time.
 pub const Meter = struct {
-    inner: ?dagger.Observer,
+    inner: ?job_steps.Observer,
     io: std.Io,
     out: *std.Io.Writer.Allocating,
     job: u64,
@@ -159,7 +159,7 @@ pub const Meter = struct {
     counters: Counters = .{},
     peak: Peak = .{},
 
-    pub fn observer(m: *Meter) dagger.Observer {
+    pub fn observer(m: *Meter) job_steps.Observer {
         // The extras and the post count are passed on only when the inner observer takes them.
         const i = m.inner;
         return .{
@@ -183,19 +183,19 @@ pub const Meter = struct {
         if (m.inner) |i| i.startedFn(i.ptr, number, name, started_ms);
     }
 
-    fn finished(ptr: *anyopaque, number: u32, res: dagger.StepResult) void {
+    fn finished(ptr: *anyopaque, number: u32, res: job_steps.StepResult) void {
         const m = self(ptr);
         m.end(number, res);
         if (m.inner) |i| i.finishedFn(i.ptr, number, res);
     }
 
-    fn extraStarted(ptr: *anyopaque, kind: dagger.ExtraKind, log_step: u32, name: []const u8, started_ms: i64) void {
+    fn extraStarted(ptr: *anyopaque, kind: job_steps.ExtraKind, log_step: u32, name: []const u8, started_ms: i64) void {
         const m = self(ptr);
         const i = m.inner.?;
         i.extraStartedFn.?(i.ptr, kind, log_step, name, started_ms);
     }
 
-    fn extraFinished(ptr: *anyopaque, e: dagger.ExtraStep) void {
+    fn extraFinished(ptr: *anyopaque, e: job_steps.ExtraStep) void {
         const m = self(ptr);
         const i = m.inner.?;
         i.extraFinishedFn.?(i.ptr, e);
@@ -221,7 +221,7 @@ pub const Meter = struct {
     }
 
     /// A step ends (or was skipped, never begun): its line is written.
-    pub fn end(m: *Meter, number: u32, res: dagger.StepResult) void {
+    pub fn end(m: *Meter, number: u32, res: job_steps.StepResult) void {
         defer {
             m.peak.close();
             m.peak = .{};

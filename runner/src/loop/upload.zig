@@ -5,7 +5,7 @@
 const std = @import("std");
 const Config = @import("../config.zig").Config;
 const job_mod = @import("../job.zig");
-const dagger = @import("../dagger.zig");
+const job_steps = @import("../steps.zig");
 const results = @import("../github/results.zig");
 const http = @import("../github/http.zig");
 const sink = @import("../sink.zig");
@@ -28,7 +28,7 @@ pub const Shown = struct {
     number: u32,
     name: []const u8,
     /// Which lines are its log (`sink.CollectedLine.step`): 0 is "Set up job", 1..n the job's
-    /// steps, then `pre`/`post` scripts and "Complete job" (see `dagger.ExtraStep`).
+    /// steps, then `pre`/`post` scripts and "Complete job" (see `job_steps.ExtraStep`).
     log_step: u32,
     /// succeeded / failed / skipped, as completejob takes them.
     conclusion: []const u8,
@@ -44,7 +44,7 @@ pub fn shownSteps(
     arena: Allocator,
     ids: []const []const u8,
     job: job_mod.Job,
-    result: dagger.Result,
+    result: job_steps.Result,
     job_started_ms: i64,
     complete: CompleteStep,
 ) ![]Shown {
@@ -141,7 +141,7 @@ pub fn liveConclusion(c: []const u8) Live.Conclusion {
     return .skipped;
 }
 
-fn extraShown(ids: []const []const u8, e: dagger.ExtraStep) Shown {
+fn extraShown(ids: []const []const u8, e: job_steps.ExtraStep) Shown {
     return .{
         .id = ids[e.log_step],
         .number = 0,
@@ -414,7 +414,7 @@ pub const StepLogs = struct {
     ids: []const []const u8,
     /// Where lines and step events go on to (the live view).
     inner: sink.CollectSink.Listener,
-    next: dagger.Observer,
+    next: job_steps.Observer,
     up: Uploader = .{},
 
     mu: std.Io.Mutex = .init,
@@ -459,7 +459,7 @@ pub const StepLogs = struct {
         job: *const job_mod.Job,
         ids: []const []const u8,
         inner: sink.CollectSink.Listener,
-        next: dagger.Observer,
+        next: job_steps.Observer,
     ) !StepLogs {
         const steps = try gpa.alloc(Step, ids.len);
         @memset(steps, .{});
@@ -514,7 +514,7 @@ pub const StepLogs = struct {
         return .{ .ptr = s, .onLine = onLine };
     }
 
-    pub fn observer(s: *StepLogs) dagger.Observer {
+    pub fn observer(s: *StepLogs) job_steps.Observer {
         return .{
             .ptr = s,
             .startedFn = stepStarted,
@@ -600,7 +600,7 @@ pub const StepLogs = struct {
         s.next.startedFn(s.next.ptr, number, name, started_ms);
     }
 
-    fn stepFinished(ptr: *anyopaque, number: u32, res: dagger.StepResult) void {
+    fn stepFinished(ptr: *anyopaque, number: u32, res: job_steps.StepResult) void {
         const s: *StepLogs = @ptrCast(@alignCast(ptr));
         s.next.finishedFn(s.next.ptr, number, res);
         s.send(number);
@@ -608,7 +608,7 @@ pub const StepLogs = struct {
 
     fn extraStarted(
         ptr: *anyopaque,
-        kind: dagger.ExtraKind,
+        kind: job_steps.ExtraKind,
         log_step: u32,
         name: []const u8,
         started_ms: i64,
@@ -617,7 +617,7 @@ pub const StepLogs = struct {
         s.next.extraStartedFn.?(s.next.ptr, kind, log_step, name, started_ms);
     }
 
-    fn extraFinished(ptr: *anyopaque, e: dagger.ExtraStep) void {
+    fn extraFinished(ptr: *anyopaque, e: job_steps.ExtraStep) void {
         const s: *StepLogs = @ptrCast(@alignCast(ptr));
         if (s.next.extraFinishedFn) |f| f(s.next.ptr, e);
         s.send(e.log_step);
@@ -651,7 +651,7 @@ const max_annotation_message = 4096;
 pub fn annotationsJson(
     arena: Allocator,
     shown: []const Shown,
-    annotations: []const dagger.Annotation,
+    annotations: []const job_steps.Annotation,
     secrets: []const []const u8,
 ) ![]const u8 {
     const Item = struct {
@@ -825,11 +825,11 @@ const FakeLive = struct {
         _ = l.lines.fetchAdd(1, .monotonic);
     }
     fn started(_: *anyopaque, _: u32, _: []const u8, _: i64) void {}
-    fn finishedFn(ptr: *anyopaque, _: u32, _: dagger.StepResult) void {
+    fn finishedFn(ptr: *anyopaque, _: u32, _: job_steps.StepResult) void {
         const l: *FakeLive = @ptrCast(@alignCast(ptr));
         _ = l.finished.fetchAdd(1, .monotonic);
     }
-    fn extraFinished(ptr: *anyopaque, _: dagger.ExtraStep) void {
+    fn extraFinished(ptr: *anyopaque, _: job_steps.ExtraStep) void {
         const l: *FakeLive = @ptrCast(@alignCast(ptr));
         _ = l.finished.fetchAdd(1, .monotonic);
     }
@@ -1076,17 +1076,17 @@ test "the steps GitHub shows: Set up job, pre, the job's steps, post, Complete j
     };
     const steps = [_]job_mod.Step{ mk.step("a"), mk.step("b"), mk.step("c"), mk.step("d") };
     const job: job_mod.Job = .{ .plan_id = "p", .job_id = "j", .job_token = "t", .check_run_id = 1, .secrets = &.{}, .steps = &steps };
-    var rs = [_]dagger.StepResult{
+    var rs = [_]job_steps.StepResult{
         .{ .outcome = .success, .started_ms = 1000, .completed_ms = 2000 },
         .{ .outcome = .failure, .exit_code = 5, .continued = true },
         .{ .outcome = .failure, .exit_code = 2 },
         .{ .outcome = .skipped },
     };
-    const extra = [_]dagger.ExtraStep{
+    const extra = [_]job_steps.ExtraStep{
         .{ .kind = .pre, .name = "Pre a", .log_step = 5, .outcome = .success, .started_ms = 900, .completed_ms = 950 },
         .{ .kind = .post, .name = "Post a", .log_step = 6, .outcome = .failure, .started_ms = 3000, .completed_ms = 3100 },
     };
-    const result: dagger.Result = .{ .steps = &rs, .engine_error = null, .succeeded = false, .extra = &extra, .next_log_step = 7 };
+    const result: job_steps.Result = .{ .steps = &rs, .engine_error = null, .succeeded = false, .extra = &extra, .next_log_step = 7 };
     const ids = [_][]const u8{ "setup", "a", "b", "c", "d", "pre-a", "post-a", "complete" };
     const shown = try shownSteps(arena, &ids, job, result, 500, .{ .log_step = 7, .started_ms = 3200, .completed_ms = 3300 });
     const names = [_][]const u8{ "Set up job", "Pre a", "a", "b", "c", "d", "Post a", "Complete job" };
@@ -1126,7 +1126,7 @@ test "step numbers as GitHub gives them (cases from hosted jobs)" {
         }
     };
     const ids = [_][]const u8{ "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" };
-    const Case = struct { steps: usize, extra: []const dagger.ExtraStep, complete_log: u32, want: []const u32 };
+    const Case = struct { steps: usize, extra: []const job_steps.ExtraStep, complete_log: u32, want: []const u32 };
     const cases = [_]Case{
         // checkout, a run step, github-script; checkout's post: 1 2 3 4 · 8 9.
         .{ .steps = 3, .extra = &.{.{ .kind = .post, .name = "Post Run actions/checkout@v6", .log_step = 4, .outcome = .success, .started_ms = 0, .completed_ms = 0 }}, .complete_log = 5, .want = &.{ 1, 2, 3, 4, 8, 9 } },
@@ -1141,10 +1141,10 @@ test "step numbers as GitHub gives them (cases from hosted jobs)" {
     for (cases) |cs| {
         const steps = try arena.alloc(job_mod.Step, cs.steps);
         for (steps, 0..) |*st, i| st.* = mk.step(ids[i + 1]);
-        const rs = try arena.alloc(dagger.StepResult, cs.steps);
+        const rs = try arena.alloc(job_steps.StepResult, cs.steps);
         @memset(rs, .{ .outcome = .success });
         const job: job_mod.Job = .{ .plan_id = "p", .job_id = "j", .job_token = "t", .check_run_id = 1, .secrets = &.{}, .steps = steps };
-        const result: dagger.Result = .{ .steps = rs, .engine_error = null, .succeeded = true, .extra = cs.extra, .next_log_step = cs.complete_log };
+        const result: job_steps.Result = .{ .steps = rs, .engine_error = null, .succeeded = true, .extra = cs.extra, .next_log_step = cs.complete_log };
         const shown = try shownSteps(arena, &ids, job, result, 0, .{ .log_step = cs.complete_log, .started_ms = 0, .completed_ms = 0 });
         try std.testing.expectEqual(cs.want.len, shown.len);
         for (shown, cs.want) |sh, n| try std.testing.expectEqual(n, sh.number);

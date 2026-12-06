@@ -1,10 +1,10 @@
-//! Fakes and fixtures shared by the tests of `dagger.zig` and the files split out of it: a
+//! Fakes and fixtures shared by the tests of `steps.zig` and the files split out of it: a
 //! scripted Dagger session (`FakeSession`), the answers it gives, and the steps and jobs the tests
 //! run.
 
 const std = @import("std");
 const job_mod = @import("../job.zig");
-const Transport = @import("../dagger.zig").Transport;
+const Transport = @import("../steps.zig").Transport;
 
 const Allocator = std.mem.Allocator;
 
