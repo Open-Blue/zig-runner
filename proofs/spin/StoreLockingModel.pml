@@ -257,7 +257,7 @@ HIDDEN byte TypeOK, NoBadRead, HeldIntact, KeyMutex, NoWrongValid, NoLostUpper, 
 /* A flock belongs to an open file description, not to a process: a job holding a layer that opens
  * it again holds two locks, and closing one keeps the other. A process opens at most one lock file
  * per step, so <<p, step, life>> names the descriptor. */
-#define MEID ID(ME, S.step, S.life)
+#define MEID ID(ME, S.step, S.life) /* the directory this step publishes from */
 
 /* x \in Pub(k) */
 #define ISPUB(x, k) (dirs[x].name == N_PUB && dirs[x].key == (k))
@@ -290,10 +290,6 @@ HIDDEN byte TypeOK, NoBadRead, HeldIntact, KeyMutex, NoWrongValid, NoLostUpper, 
  * 382,279 and 191,178: every orbit. */
 #define RANK(q, x) ((STEPOF(x) * (MC + 1) + LIFEOF(x)) * 2 + (PROCOF(x) != (q) -> 1 : 0))
 #define CORRUPTIBLE(x) (ND > (x) && dirs[x].name == N_PUB && dirs[x].recOk)
-/* Step i begins, the job's layers `h` held: a cached step's key goes through claimKey, a build
- * layer's through layers.Store.get (open without the key's lock). After the last step, the job's
- * end. Choosing the key touches nothing shared, so it is folded into the step before (StepEnd) and
- * Init: fewer interleavings, the same behaviours. */
 /* Begin(i, ...) ends the job: i past the job's steps. */
 #define PASTSTEPS(i, e) ((i) > ((e) == 0 -> NS : 1))
 
@@ -350,6 +346,10 @@ inline idle(q) {
 
 /* st[q] := the member of Begin(nv, hm, cn, gv) with key k (the caller sets those four first, as
  * an inline's argument may not be a record's field). */
+/* Step i begins, the job's layers `h` held: a cached step's key goes through claimKey, a build
+ * layer's through layers.Store.get (open without the key's lock). After the last step, the job's
+ * end. Choosing the key touches nothing shared, so it is folded into the step before (StepEnd) and
+ * Init: fewer interleavings, the same behaviours. */
 inline begin(q, k) {
 	idle(q);
 	st[q].step = nv; st[q].held = hm; st[q].life = cn; st[q].pubd = gv;
@@ -404,8 +404,8 @@ inline evReturn(ok) {
 	if
 	:: S.evRet == R_GC -> S.pc = GC_NEXT
 	:: S.evRet == R_BC -> S.pc = BC_NEXT
-	:: S.evRet == R_OPEN && ok -> missed()
-	:: S.evRet == R_OPEN && !ok -> invalid()
+	:: S.evRet == R_OPEN && ok -> missed() /* open: null, a miss */
+	:: S.evRet == R_OPEN && !ok -> invalid() /* open: error.Invalid */
 	fi
 }
 
@@ -686,6 +686,9 @@ proctype Runner() {
 		:: S.moved && (dirs[dx].parts & FS) -> dirs[dx].parts = dirs[dx].parts & ~FS
 		:: else
 		fi;
+		/* After a lookup under the lock missed, a refused publish fails the build (`try`);
+		 * a
+		 * disk that failed the sync fails it honestly. */
 		S.lost = (S.mode == M_LOOKUP && !S.werr);
 		S.moved = 0;
 		if
@@ -779,7 +782,11 @@ proctype Runner() {
 			S.todo = S.todo & ~BIT(dx);
 			if
 			:: dirs[dx].name == N_NONE -> skip
+			/* .dead-: removed */
 			:: dirs[dx].name == N_DEAD -> removeTree(dx, GC_NEXT)
+			/* .tmp-: removed only when its key's lock is free, under that lock
+			 * (createFile,
+			 * LOCK_EX | LOCK_NB, removeTree, then the deferred close). */
 			:: dirs[dx].name == N_TMP ->
 				if
 				:: kino[ky] == 0 ->
@@ -792,6 +799,9 @@ proctype Runner() {
 					:: else
 					fi
 				fi
+			/* An entry: not whole (an older format's among them) is evicted; past the
+			 * cap, the
+			 * layers no job holds go, any of them here. */
 			:: dirs[dx].name == N_PUB ->
 				if
 				:: LOOKSWHOLE(dx) && !cb -> skip
@@ -894,6 +904,7 @@ proctype Runner() {
 	:: d_step { S.pc == EV_RENAME ->
 		ky = S.evk; lowestPub(ky);
 		if
+		/* Removed by the dead name, which it has from here on. */
 		:: dx != NODIR -> dirs[dx].name = N_DEAD; removeTree(dx, EV_DONE)
 		:: else ->
 			if
@@ -943,9 +954,9 @@ proctype Runner() {
 	od
 }
 
+/* What happens to the processes. */
 /* A process dies between two system calls: the kernel closes its files, so its flocks go; what it
  * made stays. */
-/* What happens to the processes. */
 /* Crash(q): Env's, not runner q's, so that a runner's steps are Proc(q) and nothing else, which is
  * what the module's weak fairness is of. Env stays at its loop's head, as a runner does, so the
  * states are the same whichever process takes the step. */
@@ -1040,6 +1051,9 @@ end:
 	od
 }
 
+/* Liveness, under weak fairness of each process. */
+/* Every process that can take a step takes one; crashes, the machine's and the hand's changes are
+ * never forced. */
 /* Liveness, the module's temporal properties, checked one at a time (pan -a -f -N <name>) on a
  * configuration that defines LIVENESS. The module's fairness is WF_vars(Proc(p)) for each p, which
  * is SPIN's weak fairness of each runner process: Proc(p) is enabled exactly when runner p has an
@@ -1049,9 +1063,6 @@ end:
 #define INLOCK(q) (NP > (q) && st[q].pc >= LK_CREATE && st[q].pc <= LK_SAME)
 /* A claim waiting on its key's lock gets it, or is cancelled, or its process dies: a holder that
  * finishes or crashes lets it go on. */
-/* Liveness, under weak fairness of each process. */
-/* Every process that can take a step takes one; crashes, the machine's and the hand's changes are
- * never forced. */
 #ifdef LTL_WaitEnds
 ltl WaitEnds { [] ((INLOCK(0) -> <> !INLOCK(0)) && (INLOCK(1) -> <> !INLOCK(1)) &&
                    (INLOCK(2) -> <> !INLOCK(2)) && (INLOCK(3) -> <> !INLOCK(3))) }

@@ -138,8 +138,8 @@ test "a layer is published once, whole, under its key" {
 }
 
 test "a layer is published under its key's lock, so collect never takes its entry for a dead one's" {
-    // The counterexample of proofs/spin/StoreLockingModel.pml: a build's publish ran without the key's
-    // lock, so another runner's `collect`, finding the lock free, removed the `.tmp-` entry while
+    // The counterexample of proofs/spin/StoreLockingModel.pml: a build's publish ran without the
+    // key's lock, so another runner's `collect`, finding the lock free, removed the `.tmp-` entry while
     // it was renamed into place, and readers took a layer emptied under them.
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();

@@ -4,12 +4,12 @@
 # SPIN is 6.5.2, Ubuntu's spin 6.5.2+dfsg-2build1 (store-model.yml pins the package), and any other
 # version fails here, so a changed SPIN is a change made on purpose.
 #
-# Each proofs/spin/<Module>*.pml but <Module>Model.pml is a configuration written from the proofs/spin/cfg
-# .cfg of the same name (proofs/spin/cfg.py; a stale one fails the job). A configuration of the
+# Each proofs/spin/<Module>*.pml but <Module>Model.pml is a configuration written from the
+# proofs/spin/cfg .cfg of the same name (proofs/spin/cfg.py; a stale one fails the job). A configuration of the
 # protocol as the code has it must hold, and must reach exactly the states its `spin-states:` line
 # says, the reference (cfg.py copies it from the .cfg). A different count means the Promela changed
-# in a way its comments do not say: change both, and the count with them. A configuration with temporal properties (its `spin-ltl:` line) then checks
-# each of them alone, with SPIN's weak fairness (pan -a -f), on the model built with LIVENESS. A
+# in a way its comments do not say: change both, and the count with them. A configuration with
+# temporal properties (its `spin-ltl:` line) then checks each of them alone, with SPIN's weak fairness (pan -a -f), on the model built with LIVENESS. A
 # mutant, the code with one guard taken away, says "must fail: <property>" in its first line and must
 # fail with that invariant's assertion, or, for a temporal property, with that property's claim.
 #

@@ -39,8 +39,7 @@ pub fn fcPath(arena: Allocator, kind: []const u8, n: u32) ![]const u8 {
 /// This text is part of every step's cache key, so none of it is only for the log: changing the
 /// markers, the file-command paths or the order of the lines gives every step of every job a new
 /// key, and the first run after such a change replays nothing. What keeps two steps of one job
-/// apart is not the number here but the container each starts from (see proofs/,
-/// `Runner.Counterexamples.SameStepTwice`).
+/// apart is not the number here but the container each starts from.
 ///
 /// The script's stderr goes to its stdout (`stream_prologue`), so its output is one stream in the
 /// order it was written: the live log and a replay of the recorded stdout are the same lines in
