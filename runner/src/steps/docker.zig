@@ -52,6 +52,9 @@ const writeCombinedFileCommands = @import("scripts.zig").writeCombinedFileComman
 const writeEndMarker = @import("scripts.zig").writeEndMarker;
 const secretAlias = @import("scripts.zig").secretAlias;
 const FakeSession = @import("testing.zig").FakeSession;
+const FakeExec = @import("testing.zig").FakeExec;
+const runFaked = @import("testing.zig").runFaked;
+const envValue = @import("testing.zig").envValue;
 const fake_child = @import("testing.zig").fake_child;
 const base_answer = @import("testing.zig").base_answer;
 const testStep = @import("testing.zig").testStep;
@@ -838,7 +841,6 @@ test "a Docker action's runs.env only fills names the job, the step and its inpu
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
 
     const action_yml =
         \\inputs:
@@ -846,7 +848,7 @@ test "a Docker action's runs.env only fills names the job, the step and its inpu
         \\    default: nobody
         \\runs:
         \\  using: docker
-        \\  image: Dockerfile
+        \\  image: docker://zr-test/tool:1
         \\  env:
         \\    GREETING: from the action
         \\    FROM_JOB: from the action
@@ -861,33 +863,23 @@ test "a Docker action's runs.env only fills names the job, the step and its inpu
     job.env = &.{.{ .name = "FROM_JOB", .value = .{ .lit = "from the job" } }};
     job.secrets = &.{"ghs_jobtoken"};
     job.job_token = "ghs_jobtoken";
-
-    const answers = [_][]const u8{
-        base_answer,
-        try treeAnswer(arena, "D1", &.{"action.yml"}),
-        try fileAnswer(arena, action_yml),
-        "{\"data\":{\"bb\":{\"from\":{\"file\":{\"id\":\"BB\"}}},\"empty\":{\"id\":\"EMPTY\"}}}",
-        "{\"data\":{\"loadDirectoryFromID\":{\"directory\":{\"dockerBuild\":{\"id\":\"IMG\"," ++
-            "\"entrypoint\":[\"/entry.sh\"],\"defaultArgs\":[],\"user\":\"\"}}}}}",
-        "{\"data\":{\"loadContainerFromID\":{\"directory\":{\"id\":\"WS0\"}}}}",
-        "{\"data\":{\"zsec0\":{\"id\":\"SEC\"}}}",
-        "{\"data\":{\"loadContainerFromID\":{\"withExec\":{\"exitCode\":0,\"stdout\":\"\"," ++
-            "\"stderr\":\"\",\"ws\":{\"id\":\"WS1\"},\"home\":{\"id\":\"H1\"}}}}}",
-        "{\"data\":{\"loadContainerFromID\":{\"withoutDirectory\":{\"withDirectory\":" ++
-            "{\"id\":\"CB\"}}}}}",
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{},
+        .repos = &.{.{ .url = "https://github.com/o/dock.git", .files = &.{.{ "action.yml", action_yml }} }},
+        .images = &.{"zr-test/tool:1"},
     };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, job, &log);
-    try std.testing.expect(res.succeeded);
-    const exec = fake.seen.items[7];
-    try std.testing.expect(std.mem.indexOf(u8, exec, "'GREETING=from the step'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, exec, "'FROM_JOB=from the job'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, exec, "'INPUT_WHO=world'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, exec, "'ONLY_ACTION=from the action'") != null);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, exec, "from the action"));
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ran = try runFaked(arena, &tmp, &fake, .{}, job);
+    errdefer std.debug.print("{s}\n", .{ran.text});
+    try std.testing.expect(ran.res.succeeded);
+    // The action's exec: its env, whatever the image runs.
+    const env = fake.envs.items[fake.envs.items.len - 1];
+    try std.testing.expectEqualStrings("from the step", envValue(env, "GREETING").?);
+    try std.testing.expectEqualStrings("from the job", envValue(env, "FROM_JOB").?);
+    try std.testing.expectEqualStrings("world", envValue(env, "INPUT_WHO").?);
+    try std.testing.expectEqualStrings("from the action", envValue(env, "ONLY_ACTION").?);
 }
 
 test "splitArgs splits like a command line, with double quotes" {
