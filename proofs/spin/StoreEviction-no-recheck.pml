@@ -1,6 +1,6 @@
 /* A mutant SPIN must fail: HeldWhole. volumes.open without sameFile: a job holds the lock file an
  * eviction has just removed, while the entry goes.
- * Written from proofs/tla/StoreEviction-no-recheck.cfg by proofs/spin/cfg.py: change the .cfg, not this. */
+ * Written from proofs/spin/cfg/StoreEviction-no-recheck.cfg by proofs/spin/cfg.py: change the .cfg, not this. */
 #define NP 2
 #define ROUNDS 2
 #define MAXCRASH 0

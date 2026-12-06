@@ -1,8 +1,8 @@
-/* Safety of the protocol as the code has it (proofs/README.md, "The store's locking, in TLA+"):
+/* Safety of the protocol as the code has it (proofs/README.md, "The store's locking"):
  * three runners, a step key and a build key, one step a job, a process crash. Two-step jobs, the
  * machine's crash and a hand's change are StoreLocking-crash.cfg's; liveness is
  * StoreLocking-liveness.cfg's.
- * Written from proofs/tla/StoreLocking.cfg by proofs/spin/cfg.py: change the .cfg, not this.
+ * Written from proofs/spin/cfg/StoreLocking.cfg by proofs/spin/cfg.py: change the .cfg, not this.
  * spin-states: 16495443 */
 #define NP 3
 #define NSK 1

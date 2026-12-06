@@ -83,7 +83,7 @@ sandbox, the error names it.
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Changing it: set-up, hooks, branches and versions, tests, the changelog |
 | [docs/CI.md](docs/CI.md) | The CI pipeline, workflow by workflow, and how it is hardened |
 | [docs/STYLE.md](docs/STYLE.md) | Code style |
-| [proofs/README.md](proofs/README.md) | The TLA+ and SPIN models |
+| [proofs/README.md](proofs/README.md) | The SPIN models of the native store |
 | [docs/SECURITY.md](docs/SECURITY.md) | Reporting a vulnerability |
 | [docs/CHANGELOG.md](docs/CHANGELOG.md) | What changed in each release |
 
@@ -93,7 +93,7 @@ sandbox, the error names it.
 - `deploy/`: systemd units, Compose files, the engine's configuration, example env files, the
   AppArmor profile
 - `db/migrations/`: the schema for the optional Postgres mode (run state and logs)
-- `proofs/`: TLA+ specifications and SPIN models
+- `proofs/`: SPIN models of the native store
 
 ## Origin
 

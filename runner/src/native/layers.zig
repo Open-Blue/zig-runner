@@ -64,7 +64,7 @@ pub const Store = struct {
     /// path. When another builder stored the key first, its layer is used and this one removed.
     /// Under the key's lock, as a step's publish is (`Backend.claimKey`): `collect` takes a
     /// `.tmp-` entry whose key's lock is free for a dead runner's and removes it, which, under a
-    /// publish, would empty the entry the rename makes visible (proofs/tla/StoreLocking.tla).
+    /// publish, would empty the entry the rename makes visible (proofs/spin/StoreLockingModel.pml).
     pub fn publish(s: Store, arena: Allocator, io: std.Io, built: []const u8, hex: []const u8) ![]const u8 {
         const k = try s.key(hex);
         const key_lock = try s.store.lockKey(arena, io, k, s.stop);
@@ -138,8 +138,8 @@ test "a layer is published once, whole, under its key" {
 }
 
 test "a layer is published under its key's lock, so collect never takes its entry for a dead one's" {
-    // The counterexample of proofs/tla/StoreLocking.tla: a build's publish ran without the key's
-    // lock, so another runner's `collect`, finding the lock free, removed the `.tmp-` entry while
+    // The counterexample of proofs/spin/StoreLockingModel.pml: a build's publish ran without the
+    // key's lock, so another runner's `collect`, finding the lock free, removed the `.tmp-` entry while
     // it was renamed into place, and readers took a layer emptied under them.
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();

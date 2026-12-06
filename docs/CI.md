@@ -36,7 +36,7 @@ path-based skipping and no reuse of a pull request's run.
 | --- | --- | --- |
 | `ci` | pull requests, merge queue, `main` | workflows, format, build, tests, release builds, end to end |
 | `release` | version tags; pull requests and the merge queue (build only) | binaries, image, provenance |
-| `store model` | changes to the store or its models, weekly | the TLA+ models, with SPIN on their Promela ports |
+| `store model` | changes to the store or its models, weekly | the store's models, with SPIN |
 | `provisioned image` | pull requests (build only), `main`, by hand | the default job image with the runner's packages installed, both architectures |
 | `security` | pull requests, weekly | gitleaks, cargo-deny and dependency review |
 | `codeql` | pull requests, `main`, weekly (not the merge queue) | CodeQL `security-extended` |
@@ -233,10 +233,9 @@ for information).
 
 ### store model
 
-`store model` checks the TLA+ models of the native store's locking, deferred sync and eviction with
-SPIN, on their Promela ports, which reached the same states as TLC in every
-configuration before TLC was removed; SPIN's counts are now the reference, and the TLA+ modules
-the documentation ([proofs/README.md](../proofs/README.md)). Each model's mutants must fail.
+`store model` checks the models of the native store's locking, deferred sync and eviction with
+SPIN; each configuration must reach the states its `spin-states:` line says
+([proofs/README.md](../proofs/README.md)). Each model's mutants must fail.
 
 ## Hardening
 

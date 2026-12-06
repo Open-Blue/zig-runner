@@ -2283,7 +2283,7 @@ test "package caches: one volume per tool, keyed by repository, shared only by v
         try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[0], try std.fmt.allocPrint(arena, "c0: cacheVolume(key:\"zig-runner/o/r/{s}/toolcache/ubuntu:24.04\")", .{scope})) != null);
         try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[0], try std.fmt.allocPrint(arena, "cacheVolume(key:\"zig-runner/o/r/{s}/zig-packages\")", .{scope})) != null);
         // Asked for by key alone: a `source:` seed would put a Directory ID into every step's
-        // recipe, so one may only ever be a trusted, pinned input (proofs/README.md, `Key` row).
+        // recipe, so one may only ever be a trusted, pinned input.
         try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[0], "source:") == null);
         try std.testing.expect(std.mem.indexOf(u8, fake.seen.items[0], "sharing:") == null);
         // Mounted on the base container, so every step has them.

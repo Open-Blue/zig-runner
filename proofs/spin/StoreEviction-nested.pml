@@ -1,5 +1,5 @@
 /* Safety with a volume inside another's directory: three runners, a process crash.
- * Written from proofs/tla/StoreEviction-nested.cfg by proofs/spin/cfg.py: change the .cfg, not this.
+ * Written from proofs/spin/cfg/StoreEviction-nested.cfg by proofs/spin/cfg.py: change the .cfg, not this.
  * spin-states: 955705 */
 #define NP 3
 #define ROUNDS 1

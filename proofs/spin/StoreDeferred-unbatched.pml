@@ -1,6 +1,6 @@
 /* The deferred sync with each job's end syncing on its own (RUNNER_NATIVE_SETTLE_WINDOW_MS=0, as
  * before the shared settle), in StoreDeferred.cfg's bounds: the same guarantees.
- * Written from proofs/tla/StoreDeferred-unbatched.cfg by proofs/spin/cfg.py: change the .cfg, not this.
+ * Written from proofs/spin/cfg/StoreDeferred-unbatched.cfg by proofs/spin/cfg.py: change the .cfg, not this.
  * spin-states: 36662 */
 #define NP 2
 #define NR 1

@@ -1,9 +1,27 @@
 /*
- * proofs/tla/StoreEviction.tla in Promela, for SPIN (proofs/README.md, "Eviction beside the
- * layers"). The TLA+ module is the documented model, no longer machine-checked, and this is the
- * same model, action for action, in the way StoreLockingModel.pml is StoreLocking.tla's (its header
- * says how a module becomes Promela with the same states): a change to one is a change to the
- * other.
+ * Eviction beside the layers, at the level of system calls (runner/src/native/evict.zig,
+ * volumes.open, and oci/Store.zig's hold and ensure; docs/native-backend.md, "Eviction").
+ * StoreLockingModel.pml is the layers', whose lock is inside each entry. Here the lock is beside
+ * the entry (`<dir>.lock`), and an eviction removes it. SPIN checks it (proofs/README.md,
+ * "Eviction beside the layers").
+ *
+ * An entry is a directory a job uses by its path until the job ends: a volume, made in place by
+ * whoever opens it first, or a tree (a rootfs, an image, a seed), made aside under the lock taken
+ * exclusively and published by a rename. `Outer` and `Inner` are the one case of an entry inside
+ * another's directory (a step user's volume under the same key as a root's, volumes.plan), whose
+ * lock file goes with the outer's rename; a job holding the outer one can write what is at the
+ * inner lock's name, so anything may be there (`planted`), and could delete a real lock, which is
+ * no worse than the rm -r of the inner volume that job can do anyway. Each runner process runs
+ * `Rounds` jobs of one entry each, then a collect. Any process may die between any two actions,
+ * and the machine may die; the jobs after that find what the crash left.
+ *
+ * Actions name the code by function. Paths are relative to runner/src/native/.
+ *
+ * It was written first as a TLA+ module, StoreEviction.tla, and ported here action for action; the
+ * module went once SPIN alone checked it (git show 9394a58e:proofs/tla/StoreEviction.tla). "The
+ * module" below means this model as that module defined it: its actions, constants and fairness.
+ * Each action is one atomic step of SPIN's, under the action's name, with what it stands for in
+ * the code in the comment above it.
  *
  * A configuration (StoreEviction*.pml, written from the .cfg of the same name by cfg.py) defines
  * the constants, the invariants and the temporal properties it checks, then includes this file:
@@ -82,6 +100,38 @@ typedef Locals {
 	unsigned evk : 2
 };
 
+/* The module's constants (the configuration's defines, above):
+ *   Volumes            entries made in place (volumes.open)
+ *   Trees              entries made aside and renamed in (ensure, Backend.seed)
+ *   Outer, Inner       an entry in Volumes and the one inside it; NoKey when there is none
+ *   MaxPlants          things jobs leave at the inner lock's name
+ *   MaxStuck           dead trees that cannot be removed
+ *   OpenRechecks       whoever takes a lock checks it is the file the path names (sameFile)
+ *   DowngradeRechecks  ensure looks again after it gives up exclusive for shared
+ *   EvictLocks         an eviction takes the lock exclusively, non-blocking
+ *   EvictRechecks      an eviction checks its lock is on the file the path names
+ *   TakesInnerLock     an eviction takes the lock of the entry inside the one it takes
+ *   RenameFirst        the tree goes to a dead name before anything of it is deleted
+ *   SyncsRename        that rename is on disk before anything of it is deleted
+ *   SyncsFilesystem    removeDead syncs the filesystem, as it cannot know a rename's source
+ *   ClearsPlanted      innerLock removes what is no regular file at the lock's name
+ *   StuckStopsNothing  a dead tree that cannot be removed does not end the pass
+ *
+ * Its variables, declared here:
+ *   st       each process's program counter and locals
+ *   lockIno  <k>.lock: the generation of the file the path names, 0 for none
+ *   lockGen  the last generation made, so a file made again is a new inode
+ *   locks    flocks: <<<<key, generation>>, process, "sh" or "ex">>
+ *   dirOf    the tree the name k names: its id, 0 for none
+ *   nextId   the last tree id
+ *   half     ids of trees something was deleted from
+ *   tmp      keys with a tree being made aside (`.tmp-<key>`), by a live or dead maker
+ *   dead     trees under a dead name: [id, key, synced, src, stuck]; `synced` its directory,
+ *            `src` the directory it came from, which for a volume is another
+ *   gc       who holds gc.lock
+ *   planted  something no regular file is at the inner lock's name
+ *   pinned   ghost: what a job planted kept a volume from going
+ *   stopped  ghost: a dead tree that would not go ended a pass */
 Locals st[NP];
 byte lockIno[NK];
 byte lockGen[NK];
@@ -152,6 +202,7 @@ inline dropMine(q) {
 }
 
 /* st[q] := Idle */
+/* `fd` the open lock file; `held` the tree the job's mounts name. */
 inline idle(q) {
 	st[q].pc = OPEN; st[q].round = 1; st[q].key = 0; st[q].fdk = 0; st[q].fdg = 0; st[q].fd2k = 0;
 	st[q].fd2g = 0; st[q].held = 0; st[q].todo = 0; st[q].evk = 0
@@ -166,6 +217,8 @@ inline begin(q, i, k) {
 	fi
 }
 
+/* The file the path names, made if none (lockBeside). The entry inside another's directory:
+ * createDirPath makes the directory first, a prefix of a key if no job opens it as a volume. */
 /* Fresh(k) */
 inline fresh(k) { lockGen[k]++; lockIno[k] = lockGen[k] }
 
@@ -191,11 +244,14 @@ inline leastLive() {
 }
 
 inline check() {
+/* Safety. */
 #ifdef CHK_TypeOK
 	TypeOK = ((gc & (gc - 1)) == 0);
 	for (ix : 0 .. NK - 1) { TypeOK = TypeOK && lockIno[ix] <= lockGen[ix] && lockGen[ix] < 255 }
 	assert(TypeOK);
 #endif
+/* What a job uses, it uses by its path: the name still names that tree, and nothing of it was
+ * deleted, until the job ends. */
 #ifdef CHK_HeldWhole
 	HeldWhole = 1;
 	for (jx : 0 .. NP - 1) {
@@ -209,11 +265,14 @@ inline check() {
 	}
 	assert(HeldWhole);
 #endif
+/* No name ever names a tree something was deleted from: an entry is whole or gone, whatever
+ * crashes. */
 #ifdef CHK_NamedWhole
 	NamedWhole = 1;
 	for (ix : 0 .. NK - 1) { NamedWhole = NamedWhole && !HAS(half, dirOf[ix]) }
 	assert(NamedWhole);
 #endif
+/* Two jobs of one tree do not make it twice. */
 #ifdef CHK_OneMaker
 	OneMaker = 1;
 	for (jx : 0 .. NP - 1) {
@@ -224,14 +283,17 @@ inline check() {
 	}
 	assert(OneMaker);
 #endif
+/* Nothing a job leaves at the inner lock's name keeps a volume from going. */
 #ifdef CHK_NotPinned
 	NotPinned = !pinned;
 	assert(NotPinned);
 #endif
+/* A dead tree that will not go ends no pass: it would end every pass. */
 #ifdef CHK_PassGoesOn
 	PassGoesOn = !stopped;
 	assert(PassGoesOn);
 #endif
+/* At most one flock exclusive on an inode, none beside it shared. */
 #ifdef CHK_LocksExclude
 	/* Two flocks on one inode are both shared: per process at most one on a key's files, so two
 	 * processes on the same generation. */
@@ -262,6 +324,7 @@ proctype Runner() {
 	if
 	/* A job. */
 
+	/* A job (volumes.open, oci.Store.hold and ensure, Backend.seed). */
 	/* Open */
 	:: d_step { S.pc == OPEN ->
 		ky = S.key;
@@ -271,12 +334,15 @@ proctype Runner() {
 		fi;
 		S.fdk = ky; S.fdg = lockIno[ky]; S.pc = FLOCK_SH;
 		if
+		/* lockBeside removes what is no regular file. */
 		:: ky == INNER -> planted = 0
 		:: else
 		fi }
+	/* flock(LOCK_SH), blocking: waits out a maker and an eviction. */
 	/* FlockSh */
 	:: d_step { S.pc == FLOCK_SH && NOEX(S.fdk, S.fdg) ->
 		add(ME, S.fdk, S.fdg, 0); S.pc = SAME }
+	/* sameFile: an eviction removed the file: closed, and again. */
 	/* Same */
 	:: d_step { S.pc == SAME ->
 		if
@@ -284,6 +350,9 @@ proctype Runner() {
 			drop(ME, S.fdk, S.fdg); S.fdk = 0; S.fdg = 0; S.pc = OPEN
 		:: else -> S.pc = LOOK
 		fi }
+	/* The directory, under the lock held shared. A volume is made here (mkdir, EEXIST fine); a
+	 * tree missing is ensure's to make, so the lock goes exclusive; flock gives the shared one
+	 * up first, so another may come between. */
 	/* Look */
 	:: d_step { S.pc == LOOK ->
 		ky = S.key;
@@ -296,6 +365,7 @@ proctype Runner() {
 	/* FlockEx */
 	:: d_step { S.pc == FLOCK_EX && FREE(S.fdk, S.fdg) ->
 		add(ME, S.fdk, S.fdg, 1); S.pc = SAME_EX }
+	/* Looked at again under the lock: a maker came first, or the file went. */
 	/* SameEx */
 	:: d_step { S.pc == SAME_EX ->
 		ky = S.key;
@@ -308,26 +378,37 @@ proctype Runner() {
 			:: else -> tmp = tmp | BIT(ky); S.pc = MAKE
 			fi
 		fi }
+	/* The maker's rename, its tree synced first (ensure, adoptSeed). */
 	/* Make */
 	:: d_step { S.pc == MAKE ->
 		ky = S.key; nextId++; dirOf[ky] = nextId; tmp = tmp & ~BIT(ky); S.pc = DOWN }
+	/* Exclusive given up for shared, for the job: by holdDir again in the code, as flock's own
+	 * conversion is no more atomic, so an eviction may come between (`down`, then
+	 * `flock_sh2`). */
 	/* Down */
 	:: d_step { S.pc == DOWN -> drop(ME, S.fdk, S.fdg); S.pc = FLOCK_SH2 }
 	/* FlockSh2 */
 	:: d_step { S.pc == FLOCK_SH2 && NOEX(S.fdk, S.fdg) ->
 		add(ME, S.fdk, S.fdg, 0); S.pc = (DOWNRECHECK -> SAME : ASSUME) }
+	/* The mutant: what it made is taken to be there. */
 	/* Assume */
 	:: d_step { S.pc == ASSUME ->
 		ky = S.key;
 		S.held = (dirOf[ky] != 0 -> dirOf[ky] : nextId); S.pc = USE }
+	/* A job holding the outer volume leaves something at the inner lock's name: a symlink, a
+	 * FIFO, anything. Not over a lock a job holds: that job's volume is inside this one's,
+	 * which can rm -r it whatever a lock says, so that is outside what any protocol here can
+	 * keep. */
 	/* Plant */
 	:: d_step { S.pc == USE && S.key == OUTER && plants < MAXPLANT && FREE(INNER, lockIno[INNER]) ->
 		plants++; planted = 1; lockIno[INNER] = 0 }
+	/* The job's steps run on the path, then its end lets the lock go. */
 	/* Use */
 	:: d_step { S.pc == USE ->
 		drop(ME, S.fdk, S.fdg); S.fdk = 0; S.fdg = 0; S.held = 0; S.pc = GC_LOCK }
 
-	/* evict.run. Next1's choice of the next job's key: key 0 (or the end), then key 1. */
+	/* evict.run, at the job's end, under gc.lock, non-blocking. Next1's choice of the next
+	 * job's key: key 0 (or the end), then key 1. */
 
 	/* GcLock */
 	:: d_step { S.pc == GC_LOCK && gc == 0 ->
@@ -335,6 +416,12 @@ proctype Runner() {
 	:: d_step { S.pc == GC_LOCK && gc != 0 -> gv = S.round + 1; begin(ME, gv, 0) }
 	:: d_step { S.pc == GC_LOCK && gc != 0 && NK > 1 && !PAST(S.round + 1) ->
 		gv = S.round + 1; begin(ME, gv, 1) }
+	/* removeDead: the filesystem synced first, as the runner that renamed a tree there may have
+	 * died before its own sync (TLC found the other order: another runner's pass deleted from a
+	 * rename a crash then lost, and the name came back on a tree half gone). The filesystem,
+	 * not the area's directory: a volume came from a directory no one here can name (TLC again,
+	 * in 25 states). Then one tree at a time, a deadline anywhere, and one that will not go is
+	 * passed over. */
 	/* GcDead: no live tree */
 	:: d_step { S.pc == GC_DEAD && !ANYLIVE ->
 		cn = 0;
@@ -343,7 +430,8 @@ proctype Runner() {
 		:: cn && !STUCKGOES -> stopped = 1; S.pc = GC_END
 		:: else -> S.pc = GC_NEXT
 		fi }
-	/* GcDead: a live tree. The sync first, when one is owed; else the least live tree, three ways. */
+	/* GcDead: a live tree. The sync first, when one is owed; else the least live tree, three
+	 * ways. */
 	:: atomic { S.pc == GC_DEAD && ANYLIVE ->
 		d_step {
 			cn = 0;
@@ -379,6 +467,9 @@ proctype Runner() {
 	:: d_step { S.pc == GC_END -> gc = 0; gv = S.round + 1; begin(ME, gv, 0) }
 	:: d_step { S.pc == GC_END && NK > 1 && !PAST(S.round + 1) ->
 		gc = 0; gv = S.round + 1; begin(ME, gv, 1) }
+	/* One key: a stray `.tmp-` under its free lock, a stray lock file, or the entry evicted,
+	 * which any entry here may be, but the volume inside a volume: the walk does not look in
+	 * there, and it goes with the outer. */
 	/* GcNext, the keys done */
 	:: d_step { S.pc == GC_NEXT && S.todo == 0 -> gc = 0; gv = S.round + 1; begin(ME, gv, 0) }
 	:: d_step { S.pc == GC_NEXT && S.todo == 0 && NK > 1 && !PAST(S.round + 1) ->
@@ -393,6 +484,7 @@ proctype Runner() {
 	              ((HAS(S.todo, 0) -> 0 : (HAS(S.todo, 1) -> 1 : 2)) == INNER && dirOf[OUTER] != 0)) ->
 		ky = (HAS(S.todo, 0) -> 0 : (HAS(S.todo, 1) -> 1 : 2));
 		S.todo = S.todo & ~BIT(ky); S.evk = ky; S.pc = EV_OPEN }
+	/* The lock file opened by name, none: nothing to do. */
 	/* EvOpen */
 	:: d_step { S.pc == EV_OPEN ->
 		ky = S.evk;
@@ -400,6 +492,7 @@ proctype Runner() {
 		:: lockIno[ky] == 0 -> S.pc = GC_NEXT
 		:: else -> S.fdk = ky; S.fdg = lockIno[ky]; S.pc = (EVLOCKS -> EV_FLOCK : EV_INNER)
 		fi }
+	/* LOCK_EX | LOCK_NB: a job holding it keeps it. */
 	/* EvFlock */
 	:: d_step { S.pc == EV_FLOCK ->
 		if
@@ -412,6 +505,10 @@ proctype Runner() {
 		:: EVRECHECK && lockIno[S.evk] != S.fdg -> drop(ME, S.fdk, S.fdg); evFail()
 		:: else -> S.pc = EV_INNER
 		fi }
+	/* A dead maker's tree goes here too: the lock is free, so it is no one's. innerLock: the
+	 * lock of the entry that may be inside this one, made if there is none, so a job starting
+	 * now waits and then finds its path gone. What was planted there is removed first. The
+	 * mutant gives up. */
 	/* EvInner */
 	:: d_step { S.pc == EV_INNER ->
 		ky = S.evk;
@@ -431,6 +528,8 @@ proctype Runner() {
 			fi
 		:: else -> S.pc = EV_RENAME
 		fi }
+	/* The rename to `.dead-<n>`. What is inside goes with it: the inner entry's directory and
+	 * lock file. The mutant deletes first. */
 	/* EvRename */
 	:: d_step { S.pc == EV_RENAME ->
 		ky = S.evk; dx = dirOf[ky];
@@ -451,6 +550,7 @@ proctype Runner() {
 			fi;
 			S.pc = EV_SYNC
 		fi }
+	/* syncDirOf, both directories: where it went and where it came from. */
 	/* EvSync */
 	:: d_step { S.pc == EV_SYNC ->
 		if
@@ -464,6 +564,8 @@ proctype Runner() {
 		:: else
 		fi;
 		S.pc = EV_UNLINK }
+	/* `forget`: the lock file's path gone, then every lock let go, so a job that waited finds
+	 * no file at that path. */
 	/* EvUnlink */
 	:: d_step { S.pc == EV_UNLINK ->
 		ky = S.evk;
@@ -477,6 +579,7 @@ proctype Runner() {
 	od
 }
 
+/* What happens to the processes. */
 /* Crash(q), Env's (StoreLockingModel.pml says why). */
 inline crash(q) {
 	d_step { NP > (q) && crashes < MAXCRASH && st[q].pc != DONE && st[q].pc != CRASHED ->
@@ -495,6 +598,11 @@ end:
 	:: crash(0)
 	:: crash(1)
 	:: crash(2)
+	/* The machine dies: every process, and a rename to a dead name no sync covered, whose tree
+	 * comes back under its name with whatever was deleted of it. Lock files are files: they
+	 * stay. A published tree was synced before its rename (ensure), a volume has no such
+	 * promise, and neither is modelled further here: StoreLockingModel.pml has the data's
+	 * order, and the store's crash test the disk's. The processes start over. */
 	/* MachineCrash: cb := back \in SUBSET cm, a dead tree at a time, then each runner's key. */
 	:: atomic { mcrashes < MC ->
 		d_step {
@@ -555,6 +663,7 @@ end:
 	od
 }
 
+/* Liveness: no job waits for ever, and what a collect finds dead goes. */
 #ifdef LTL_AllEnd
 ltl AllEnd { <> TERMINATED }
 #endif

@@ -1,5 +1,5 @@
 //! Broker session and message long-poll (v2 flow). Endpoints and bodies come from `actions/runner`
-//! source and are verified live via `runner --inspect`; see SPEC §3.
+//! source and were verified live (SPEC §3).
 const std = @import("std");
 const jitconfig = @import("jitconfig.zig");
 const auth = @import("auth.zig");
