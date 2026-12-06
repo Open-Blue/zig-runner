@@ -5112,7 +5112,10 @@ fn lookup(passwd: []const u8, name: ?[]const u8, uid: ?u32) ?[2]u32 {
 /// What `Exec.writePendingEnv` adds to Dagger's container before a step: the variables and PATH
 /// entries the steps before it asked for (`GITHUB_ENV`, `GITHUB_PATH`), then forgotten. A PATH
 /// set through GITHUB_ENV gets every GITHUB_PATH directory in front, as GitHub's runner puts
-/// them; otherwise the new directories go in front of the container's PATH.
+/// them; otherwise the new directories go in front of the container's PATH. In a `container:`
+/// job, GitHub's runner gives a step every GITHUB_PATH directory, then the container's own PATH
+/// (`ContainerStepHost`: `-e PATH="<directories>:<ContainerRuntimePath>"`, after the step's
+/// env), so a PATH from GITHUB_ENV is not under them: as `Exec.writePendingEnv` does on Dagger.
 fn applyPendingEnv(b: *Backend, x: *Exec) !void {
     const ev = x.ev;
     var path_set = false;
@@ -5120,12 +5123,18 @@ fn applyPendingEnv(b: *Backend, x: *Exec) !void {
         const path = std.mem.eql(u8, e.name, "PATH") and ev.path_prepend.items.len > 0;
         const value = if (path) try std.fmt.allocPrint(b.arena, "{s}:{s}", .{
             try Evaluator.prependPath(b.arena, ev.path_prepend.items),
-            e.value,
+            x.container_path orelse e.value,
         }) else e.value;
         path_set = path_set or path;
         try b.put(e.name, value);
     }
-    if (ev.pending_path.items.len > 0 and !path_set) {
+    if (ev.pending_path.items.len > 0 and !path_set) if (x.container_path) |own| {
+        // Every directory, then the container's own PATH, over any other.
+        try b.put("PATH", try std.fmt.allocPrint(b.arena, "{s}:{s}", .{
+            try Evaluator.prependPath(b.arena, ev.path_prepend.items),
+            own,
+        }));
+    } else {
         const current = for (b.env.items) |e| {
             if (std.mem.eql(u8, e.name, "PATH")) break e.value;
         } else "";
@@ -5133,7 +5142,7 @@ fn applyPendingEnv(b: *Backend, x: *Exec) !void {
             try Evaluator.prependPath(b.arena, ev.pending_path.items),
             current,
         }));
-    }
+    };
     ev.pending_env.clearRetainingCapacity();
     ev.pending_path.clearRetainingCapacity();
 }
@@ -7955,6 +7964,41 @@ fn testImageLayersWith(arena: Allocator, etc_files: bool) ![]const []const u8 {
     var t2: oci_layer.TestTar = .{ .a = arena };
     try t2.add(.{ .path = "etc/.wh.gone" });
     return arena.dupe([]const u8, &.{ try t.finish(), try t2.finish() });
+}
+
+test "a native container job's GITHUB_PATH goes in front of the container's own PATH, over a PATH from GITHUB_ENV" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    const img = try testregistry.testImage(arena, "test/img", "1", try testImageLayers(arena), "\"PATH=/usr/bin:/bin\"", true);
+    var server: testregistry.Server = .{ .routes = img.routes };
+    try server.start();
+    defer server.stop();
+    // As actions/runner's ContainerStepHost: `-e PATH="<GITHUB_PATH directories>:<the
+    // container's PATH>"`, after the step's env and GITHUB_ENV's.
+    var job = testJob(&.{
+        testStep("echo /a >> \"$GITHUB_PATH\"; echo /b >> \"$GITHUB_PATH\""),
+        testStep("echo PATH=/from-github-env >> \"$GITHUB_ENV\"; echo second=$PATH"),
+        testStep("echo third=$PATH"),
+    });
+    job.container = .{ .name = "", .image = .{ .lit = try server.image(arena, "test/img:1") } };
+    var env: std.process.Environ.Map = .init(arena);
+    var w: std.Io.Writer.Allocating = .init(arena);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+    const res = try dagger.run(arena, std.testing.io, &env, .{
+        .native = cfg,
+        .step_user = .root,
+        .gpa = std.testing.allocator,
+    }, job, &log);
+    const text = w.written();
+    errdefer std.debug.print("{s}\n", .{text});
+    try std.testing.expect(res.succeeded);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Engine: native") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "second=/b:/a:/usr/bin:/bin\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "third=/b:/a:/usr/bin:/bin\n") != null);
 }
 
 test "a container job on the native backend: its image pulled with its credentials, its env, no Dagger" {
