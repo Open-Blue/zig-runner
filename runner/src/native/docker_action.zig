@@ -184,7 +184,7 @@ pub fn find(
 
 /// `Exec.runContainer` on the native backend: the action's command run as step `num` in its
 /// image, its output streamed into the step's log, its file commands applied. Null when it
-/// cannot run (the step failed and logged); `error.EngineFailed` with `x.err_msg` when the
+/// cannot run (the step failed and logged); `error.RunnerFailed` with `x.err_msg` when the
 /// sandbox failed or the step was stopped.
 pub fn run(
     b: *Backend,
@@ -313,11 +313,11 @@ pub fn run(
     x.sh.flush();
     if (ended.failure.len > 0) {
         x.err_msg = ended.failure;
-        return error.EngineFailed;
+        return error.RunnerFailed;
     }
     if (ended.killed) {
         x.err_msg = "the step was stopped";
-        return error.EngineFailed;
+        return error.RunnerFailed;
     }
 
     const layer = try b.layerPath(b.layers.items.len - 1);

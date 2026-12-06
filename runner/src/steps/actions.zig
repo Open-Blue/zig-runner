@@ -684,7 +684,7 @@ pub fn runPre(x: *Exec, num: u32, step: job_mod.Step) !void {
     };
     var plain: std.ArrayList(job_mod.EnvVar) = .empty;
     var secret: std.ArrayList(SecretRef) = .empty;
-    x.splitStepEnv(step_env, &plain, &secret) catch return error.EngineFailed;
+    x.splitStepEnv(step_env, &plain, &secret) catch return error.RunnerFailed;
     // A step of its own, "Pre Run x@v1", logged under the next log step.
     const ls = x.next_log_step;
     x.next_log_step += 1;
@@ -743,7 +743,7 @@ fn runCompositePre(x: *Exec, num: u32, step: job_mod.Step, u: job_mod.Uses, act:
     };
     var plain: std.ArrayList(job_mod.EnvVar) = .empty;
     var secret: std.ArrayList(SecretRef) = .empty;
-    x.splitStepEnv(step_env, &plain, &secret) catch return error.EngineFailed;
+    x.splitStepEnv(step_env, &plain, &secret) catch return error.RunnerFailed;
     // A step of its own, "Pre <step>", logged under the next log step.
     const ls = x.next_log_step;
     x.next_log_step += 1;
@@ -993,7 +993,7 @@ pub fn runPosts(x: *Exec) !void {
             );
         const stopped = if (x.watch) |w| w.end() != .none else false;
         // Stopped near the job's limit, it fails as a post script, and the next one still runs.
-        const post_out = ran catch |e| if (e == error.EngineFailed and stopped) null else return e;
+        const post_out = ran catch |e| if (e == error.RunnerFailed and stopped) null else return e;
         const ok = if (post_out) |out| out.code == 0 else false;
         try x.addExtra(.{
             .kind = .post,

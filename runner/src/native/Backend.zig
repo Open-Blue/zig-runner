@@ -21,7 +21,7 @@ const config = @import("../config.zig");
 const pg = @import("../pg.zig");
 const expr = @import("../expr.zig");
 const job_steps = @import("../steps.zig");
-const native_reused_note = @import("../steps/JobLog.zig").native_reused_note;
+const reused_note = @import("../steps/JobLog.zig").reused_note;
 const sandbox = @import("sandbox.zig");
 const net = @import("net.zig");
 const nft = @import("nft.zig");
@@ -666,7 +666,7 @@ pub const Slot = struct { n: u32, lock: std.Io.File };
 /// default for an image whose config sets none.
 pub const image_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// `runner_user`'s ids in the provisioned image (`set_up.provision_runner_script`).
-const runner_uid = 1001;
+const runner_uid = volumes.runner_uid;
 /// Overlay takes at most 500 lower layers, and its options one page: past this many, the stack
 /// is merged into one layer (`flatten`), which costs directories and hard links.
 pub const default_flatten_at = 100;
@@ -2062,7 +2062,7 @@ fn baseEnv(b: *Backend, ev: *Evaluator, plan: anytype) !void {
 }
 
 /// `Exec.execScript` on this backend: one step's script, its output streamed into the job's log,
-/// its file commands applied. `error.EngineFailed` (with `x.err_msg`) when the sandbox failed or
+/// its file commands applied. `error.RunnerFailed` (with `x.err_msg`) when the sandbox failed or
 /// the step was stopped (`abort`).
 ///
 /// Under step caching, a step that does not always run (`Resolved.run.always_run`: no secret, no
@@ -2136,7 +2136,7 @@ pub fn execScript(
         const claim = b.claimKey(key, label) catch |e| switch (e) {
             error.Stopped => {
                 x.err_msg = "the step was stopped";
-                return error.EngineFailed;
+                return error.RunnerFailed;
             },
             else => return e,
         };
@@ -2187,11 +2187,11 @@ pub fn execScript(
         x.sh.flush();
         if (ended.failure.len > 0) {
             x.err_msg = ended.failure;
-            return error.EngineFailed;
+            return error.RunnerFailed;
         }
         if (ended.killed) {
             x.err_msg = "the step was stopped";
-            return error.EngineFailed;
+            return error.RunnerFailed;
         }
         const all_path = try scripts.fcPath(arena, "all", fc);
         const all = switch (try sandbox.readIn(arena, layer, all_path, max_read)) {
@@ -2233,7 +2233,7 @@ fn stepPhases(b: *Backend, x: *Exec, num: u32, mark: phases.Phases.Mark) void {
 /// (`execScript` replays it): its exit code 0, its output and its file commands. Its file
 /// commands' ran marker is the earlier job's, so `Exec.collect` replays the output
 /// (`JobLog.replayNotLive`) and the job's end notes the step as reused
-/// (`JobLog.native_reused_note`).
+/// (`JobLog.reused_note`).
 fn recordAnswer(arena: Allocator, rec: Store.Record) !std.json.Value {
     // Built as values, not JSON text: a log need not be UTF-8.
     var fc_all: std.json.ObjectMap = .empty;
@@ -4760,9 +4760,7 @@ fn hasHostVolume(arena: Allocator, job: job_mod.Job) bool {
 /// default: a source the operator's `RUNNER_NATIVE_HOST_PATHS` does not allow, once its symlinks
 /// are resolved now, fails the job naming the setting, as does any host path in a job the runner
 /// does not vouch for, or a fork's pull request on one that does (scope `untrusted`): the host's
-/// directories are the operator's, and a job they do not trust gets none. Failed, not sent to
-/// Dagger: Dagger ignores a job container's `volumes:`, so the job would run without the
-/// directory it asked for and the refusal would be a warning in "Set up job".
+/// directories are the operator's, and a job they do not trust gets none.
 fn hostVolumes(b: *Backend, ev: *Evaluator, list: []const container_options.Volume, err_msg: *[]const u8) !void {
     const arena = b.arena;
     var n: usize = 0;
@@ -5895,12 +5893,11 @@ test "unsupported: what native cannot run, and the first reason given" {
     container.container.?.options = .{ .lit = "--hostname h --add-host a:10.0.0.1 --shm-size 1g " ++
         "--tmpfs /scratch --memory 1g --init" };
     try std.testing.expect(unsupported(io, container, root, ok) == null);
-    // What would widen the sandbox is never native: each is named, and Dagger's drop of it said.
+    // What would widen the sandbox is never native: each is named.
     for ([_][]const u8{ "--privileged", "--cap-add NET_ADMIN", "--security-opt apparmor=unconfined", "--device /dev/fuse", "--network host", "--pid host", "--ipc host", "--userns host" }) |flag| {
         container.container.?.options = .{ .lit = flag };
         const why = unsupported(io, container, root, ok);
         try expectReason(flag[0 .. std.mem.indexOfScalar(u8, flag, ' ') orelse flag.len], why);
-        try expectReason("Dagger drops", why);
     }
     container.container.?.options = .{ .expr = "matrix.options" };
     try expectReason("expression", unsupported(io, container, root, ok));
@@ -6166,10 +6163,10 @@ test "native step cache: a checkout with submodules never replays one without, o
             std.debug.print("wanted {s} on the first run:\n{s}\n", .{ want, first.text });
             return error.TestUnexpectedResult;
         }
-        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, first.text, native_reused_note));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, first.text, reused_note));
         const again = try runCached(arena, c.cfg, job, try std.fmt.allocPrint(arena, "b{d}", .{i}));
         try expectSucceeded(again);
-        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, again.text, native_reused_note));
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, again.text, reused_note));
         try std.testing.expect(std.mem.indexOf(u8, again.text, want) != null);
     }
 }
@@ -6199,7 +6196,7 @@ test "native step cache: a checkout with submodules and tags is fetched again, n
     const again = try runCached(arena, c.cfg, job, "b");
     try expectSucceeded(again);
     try std.testing.expect(std.mem.indexOf(u8, again.text, "sub=yes") != null);
-    try std.testing.expect(std.mem.count(u8, again.text, native_reused_note) < 2);
+    try std.testing.expect(std.mem.count(u8, again.text, reused_note) < 2);
 }
 
 test "a native checkout that cannot fetch fails its step with why" {
@@ -6281,7 +6278,7 @@ test "native step cache: a checkout of a commit with fetch-tags sees the tags as
     // With the tags as they were, the checkout and the step after it are replayed.
     const third = try runCached(arena, c.cfg, job, "j3");
     try expectSucceeded(third);
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, third.text, native_reused_note));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, third.text, reused_note));
 }
 
 test "parity: a run-only job gives the same results and step output on Dagger and native" {
@@ -9664,7 +9661,7 @@ fn expectSucceeded(r: anytype) !void {
 fn replayableLines(arena: Allocator, text: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     for (try stepLines(arena, text)) |l| {
-        if (std.mem.indexOf(u8, l, native_reused_note) != null) continue;
+        if (std.mem.indexOf(u8, l, reused_note) != null) continue;
         if (cgroup.isPeakLine(l)) continue;
         try out.append(arena, l);
     }
@@ -9711,8 +9708,8 @@ test "native step cache: a job run again is replayed, its log byte for byte, its
     // The second job ran nothing: both steps, and its base, came from the store.
     try std.testing.expectEqual(@as(usize, 1), runs(arena, c.shared, "s1"));
     try std.testing.expectEqual(@as(usize, 1), runs(arena, c.shared, "s2"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, first.text, native_reused_note));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, second.text, native_reused_note));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, first.text, reused_note));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, second.text, reused_note));
     try std.testing.expectEqual(@as(usize, 3), try storeLayers(arena, c.cfg.store));
     // The replayed log is the live one, line for line: blank lines, a last line without a
     // newline, stderr, masks and workflow commands.
@@ -9755,7 +9752,7 @@ test "native step cache: a failure is not replayed, and the steps before it are"
     try std.testing.expectEqual(@as(usize, 1), runs(arena, c.shared, "s1"));
     try std.testing.expectEqual(@as(usize, 2), runs(arena, c.shared, "s2"));
     try expectLines(second.text, &.{"MODE=ci"});
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, second.text, native_reused_note));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, second.text, reused_note));
     // Now it passed, it is kept.
     const third = try runCached(arena, c.cfg, job, "j3");
     try expectSucceeded(third);
@@ -9960,8 +9957,8 @@ test "native step cache: two jobs with one key at once run it once; the other re
     var it = dir.iterate();
     while (try it.next(io)) |e| made += @intFromBool(std.mem.startsWith(u8, e.name, "slow."));
     try std.testing.expectEqual(@as(usize, 1), made);
-    const notes = std.mem.count(u8, mine.text, native_reused_note) +
-        std.mem.count(u8, other_text, native_reused_note);
+    const notes = std.mem.count(u8, mine.text, reused_note) +
+        std.mem.count(u8, other_text, reused_note);
     try std.testing.expectEqual(@as(usize, 1), notes);
 }
 
@@ -10013,7 +10010,7 @@ test "native step cache: with the deferred sync, a job that lost a key to anothe
     try expectSucceeded(third);
     try std.testing.expectEqual(before_first, madeBy(io, c.shared, "first."));
     try std.testing.expectEqual(before_second, madeBy(io, c.shared, "second."));
-    try std.testing.expect(std.mem.count(u8, third.text, native_reused_note) >= 2);
+    try std.testing.expect(std.mem.count(u8, third.text, reused_note) >= 2);
 }
 
 /// The first host id of the job's range, from "Set up job" ("ids 0-65535 are host ids N-...").
@@ -10067,7 +10064,7 @@ test "root runner: jobs in different slots share a stored layer, its owners thei
 
     // The second job replayed the first's layer (its base's and its step's), in its own range.
     try std.testing.expectEqual(@as(usize, 1), runs(arena, c.shared, "made"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, second.text, native_reused_note));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, second.text, reused_note));
     try expectLines(second.text, &.{
         "seen /w/mine 1001:1001 644",
         "seen /w/suid 0:0 4755",
@@ -10233,7 +10230,7 @@ test "root runner: an idmapped upper leaves the layers the shift does, and each 
     try std.testing.expectEqualStrings(seen, try seenLines(arena, reads_shifted.text));
     // Replayed, not run again: the other store's layers were taken.
     for ([_]CachedRun{ reads_idmapped, reads_shifted }) |r| {
-        try std.testing.expect(std.mem.count(u8, r.text, native_reused_note) >= 1);
+        try std.testing.expect(std.mem.count(u8, r.text, reused_note) >= 1);
     }
 }
 
@@ -11033,7 +11030,7 @@ fn expectUntrustedLeavesTrustedAlone(arena: Allocator, kind: Untrusted) !void {
     const again = try runCachedJob(arena, hostile_cfg, hostile, hostile_caches, .{ .ran = "h2" });
     try expectSucceeded(again);
     try std.testing.expectEqual(@as(usize, 1), runs(arena, c.shared, "b1"));
-    try std.testing.expect(std.mem.count(u8, again.text, native_reused_note) >= 2);
+    try std.testing.expect(std.mem.count(u8, again.text, reused_note) >= 2);
 
     // The same steps as a trusted job: nothing replays, whatever the hostile job published. Each
     // step runs, and writes its own commit into the trusted volumes.
@@ -11044,7 +11041,7 @@ fn expectUntrustedLeavesTrustedAlone(arena: Allocator, kind: Untrusted) !void {
     try expectSucceeded(trusted);
     try std.testing.expectEqual(@as(usize, 2), runs(arena, c.shared, "b1"));
     try std.testing.expectEqual(@as(usize, 2), runs(arena, c.shared, "b2"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trusted.text, native_reused_note));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trusted.text, reused_note));
     try std.testing.expectEqualStrings(who_trusted, try readTrimmed(arena, try std.fmt.allocPrint(arena, "{s}/npm/head", .{volumes_dir})));
     try std.testing.expectEqualStrings("secret", try readTrimmed(arena, try std.fmt.allocPrint(arena, "{s}/npm/trusted-secret", .{volumes_dir})));
     // And what the hostile job planted in its own scope is still its own.
@@ -11065,7 +11062,7 @@ fn expectUntrustedLeavesTrustedAlone(arena: Allocator, kind: Untrusted) !void {
     try expectSucceeded(plain_trusted);
     try std.testing.expectEqual(@as(usize, 2), runs(arena, c.shared, "c1"));
     try std.testing.expectEqual(@as(usize, 2), runs(arena, c.shared, "c2"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, plain_trusted.text, native_reused_note));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, plain_trusted.text, reused_note));
 
     // A trusted job that reads the caches finds the trusted ones only.
     const reader = testJob(&.{testStep("cat /root/.npm/head # npm\ncat $RUNNER_TOOL_CACHE/head\n" ++
@@ -12029,7 +12026,7 @@ test "native hashFiles: steps read the files the steps before them left, replaye
     try expectSucceeded(second);
     for ([_][]const u8{ "s1", "s2", "s3", "s4", "s5", "s6" }) |name|
         try std.testing.expectEqual(@as(usize, 1), runs(arena, c.shared, name));
-    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, second.text, native_reused_note));
+    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, second.text, reused_note));
     try std.testing.expectEqualStrings(&changed, second.res.outputs[0].value);
     try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "named-{s}", .{&sub_only}), second.res.steps[2].name);
     const live = try replayableLines(arena, first.text);
@@ -12839,10 +12836,10 @@ fn replayedWithApi(arena: Allocator, cfg: Config, scripts_in: []const []const u8
     const job = testJob(steps);
     const first = try runCached(arena, cfg, job, try std.fmt.allocPrint(arena, "{s}-a", .{tag}));
     try expectSucceeded(first);
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, first.text, native_reused_note));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, first.text, reused_note));
     const again = try runCached(arena, cfg, job, try std.fmt.allocPrint(arena, "{s}-b", .{tag}));
     try expectSucceeded(again);
-    return std.mem.count(u8, again.text, native_reused_note);
+    return std.mem.count(u8, again.text, reused_note);
 }
 
 test "native docker api: a step that made a request beyond ping, version and info is not stored, even one it never read the answer of; the next runs uncached" {

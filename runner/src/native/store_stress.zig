@@ -48,7 +48,7 @@ const evict = @import("evict.zig");
 const layers = @import("layers.zig");
 const OciStore = @import("oci/Store.zig");
 const job_steps = @import("../steps.zig");
-const native_reused_note = @import("../steps/JobLog.zig").native_reused_note;
+const reused_note = @import("../steps/JobLog.zig").reused_note;
 const sink = @import("../sink.zig");
 const job_mod = @import("../job.zig");
 const set_up = @import("../steps/set_up.zig");
@@ -578,7 +578,7 @@ fn runJob(w: *Worker, arena: Allocator, io: std.Io, n: usize) !void {
         var lines = std.mem.splitScalar(u8, text, '\n');
         while (lines.next()) |l| {
             if (!std.mem.startsWith(u8, l, "[job ") or std.mem.indexOf(u8, l, prefix) == null) continue;
-            if (std.mem.indexOf(u8, l, native_reused_note) != null) {
+            if (std.mem.indexOf(u8, l, reused_note) != null) {
                 replayed = true;
                 continue;
             }
