@@ -78,6 +78,14 @@ bundling one would undo the point. A pool that runs `dagger call` in steps keeps
 The design is described by the phases that built it. Each phase landed behind the knob with the
 default unchanged. Code comments cite these sections by phase ("docs/native-backend.md, P4").
 
+What still sends a job to Dagger is `Backend.unsupported`'s list, and "Set up job" names the
+reason: a machine whose probe fails; a job the runner does not vouch for, unless the runner is root
+and bounds its jobs (P5); a job that cannot get a cgroup ("Bounded jobs"); on a rootless runner,
+`services:`, `ports:`, a non-root image `USER` and the provisioned default image ("Rootless"); a
+container option, volume or port the native job does not carry out ("Job container options"); a
+Dockerfile feature the builder refuses, or a JavaScript action whose runtime cannot be pulled (P7);
+a service image given by an expression (P6); and nesting ("What still needs an engine").
+
 ### P1: the sandbox
 
 A step runs in a sandbox the runner builds itself. "Set up job" says what the job got ("Native
@@ -112,7 +120,11 @@ On a root runner, each step runs:
   included).
 - **Gitea and Forgejo**: the instance's address and port (and the one its tasks name) are opened
   to the job so a checkout works. An instance on the host's loopback is served at the bridge's
-  address by a forwarder in the runner.
+  address by a forwarder in the runner, and the host's own INPUT chain gets `-i zr0 -j ACCEPT`
+  (ufw's policy drops). The runner's table is replaced whole, so runners of one host that serve
+  different instances must be one pool: the last to make the rules decides.
+- **Low ports and ping** work without capabilities: `ip_unprivileged_port_start=0` and
+  `ping_group_range` are set in the job's namespace only.
 - **In mount, PID, UTS and IPC namespaces**, with the overlay as `/` by `pivot_root`, a /dev of six
   nodes plus devpts, shm and mqueue, /proc with runc's masked and read-only paths (a mask that
   cannot be applied fails the step), and /sys read-only.
@@ -314,7 +326,8 @@ symlink). Both kinds mix freely.
   token goes to the registry's origin only, never through a redirect.
 - `oci/image.zig`: an index narrowed to linux/amd64 or linux/arm64; each blob checked against its
   digest and size, kept content-addressed; layers applied into one flattened directory under the
-  manifest's digest. Three layers are fetched at a time while earlier ones unpack.
+  manifest's digest. Layers download in parallel while earlier ones unpack: up to 8 at once,
+  as many as the gate's `fetchConcurrency` allows for the layers and cores (3 with no gate).
 - **Tags**: a tag's resolution is reused for `RUNNER_IMAGE_TAG_TTL` seconds (300), then checked with
   one `HEAD` of the manifest (Docker Hub does not count it). A digest-pinned image in the store
   needs no request. When the registry cannot answer (network, 429, 5xx) and the store holds the
@@ -561,6 +574,13 @@ the native set-up fails with the reason and the job never runs natively without 
   `nobody` to the job. A filesystem that cannot be idmapped fails the step unless
   `RUNNER_NATIVE_HOST_PATHS_UNMAPPED=true`. Root runners and trusted jobs only. Step caching is off.
 
+Also refused (Dagger): one name at two targets or two volumes at one target; a target that is
+relative, has `..`, is `/`, is under `/proc`, `/sys` or `/dev`, or is one the runner mounts itself
+(`/__w`, `/__t`, `/__e`, `/github/home`, `/github/workflow`, `/var/run/docker.sock`); a source that
+is not a Docker volume name (`[a-zA-Z0-9][a-zA-Z0-9_.-]+`); an expression in the list; and a named
+volume the job's `services:` also list. A volume over the workspace, `RUNNER_TEMP` or a cache
+volume's mount fails the job, naming both.
+
 A refused host path or port fails the job natively rather than going to Dagger, which would ignore
 it and run the job without it.
 
@@ -571,7 +591,13 @@ differ from Docker on purpose:
 
 - **127.0.0.1 only** unless `RUNNER_NATIVE_PORT_ADDRESSES` says otherwise (`0.0.0.0` for all).
   Beyond loopback, the relay refuses peers in local containers (the job subnet, any host bridge's
-  subnet, routed veths, tun/tap).
+  subnet, routed veths, tun/tap), and every peer beyond loopback when the routes cannot be
+  read. A host whose LAN NIC is enslaved to a bridge (`br0` for VMs) has its LAN treated as local
+  containers too: publish on a specific address and let the firewall decide. A peer at 127/8 is
+  always let through, which assumes the kernel drops 127/8 sources arriving on other interfaces,
+  as it does unless `route_localnet` is on for one (kube-proxy turns it on). With it on for a
+  bridge, a container there can send a UDP datagram that appears to come from 127.0.0.1, so don't
+  publish UDP ports beyond loopback on such a host.
 - **Host ports in 49152-65535** (`RUNNER_NATIVE_PORT_RANGE`), never below 1024, never the
   runner's own endpoints' ports.
 - **Bounded**: 64 ports, non-blocking connects, idle connections closed after 5 minutes
@@ -601,6 +627,10 @@ layer of the container's own, with the workspace, `/github/home`, `/github/file_
 `docker run` starts it, as root, in the job's network. The env, inputs and file commands are the
 Dagger path's shared code. A non-root image `USER` gets the shares through idmapped layers
 (`sandbox.jobView`) that swap the job's user with the image's, so nothing is copied or chowned.
+An image that cannot be pulled, a `USER` the image's /etc/passwd or /etc/group lacks or that lies
+past the job's 65536 ids, and a non-root `USER` on a rootless runner go to Dagger. A secret in
+`with: args` is on the action's command line, readable in `/proc/<pid>/cmdline` as on GitHub and
+Dagger: secrets belong in `env:`.
 
 **The Dockerfile builder** (`native/dockerfile.zig`). `parse` reads a Dockerfile as Docker does;
 `plan` evaluates each instruction into the image's config and a key,
@@ -614,8 +644,8 @@ every key.
 Supported: multi-stage builds and `COPY --from`, wildcards, `.dockerignore`, `ADD` of an http(s)
 URL, heredocs, `SHELL`, `--chown`, `--chmod`, `--link`, `FROM scratch`, `FROM --platform` the
 runner's own. Not: `ADD` of an archive or git repository, `ONBUILD`, `RUN --mount`/`--network`,
-`COPY --parents`/`--exclude`, a `RUN` as a non-root user, another platform. Those go to Dagger, or
-fail with no engine.
+`COPY --parents`/`--exclude`, a heredoc script that starts `#!`, an escape directive other than
+`\`, a `RUN` as a non-root user, another platform. Those go to Dagger, or fail with no engine.
 
 `ADD <url>` is fetched on the host's network, so the address is checked on every connect and
 redirect: loopback, link-local, cloud metadata addresses, the job subnet and Docker bridges are
