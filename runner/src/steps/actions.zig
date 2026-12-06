@@ -1479,6 +1479,9 @@ test "a composite action's uses: steps: nested actions, outputs, and the nesting
         \\      uses: o/inner@v1
         \\      with:
         \\        name: ${{ inputs.who }}
+        \\    - uses: actions/checkout@v4
+        \\      with:
+        \\        path: sub
         \\    - shell: bash
         \\      run: echo "inner said ${{ steps.inner.outputs.greeting }}"
     ;
@@ -1502,10 +1505,12 @@ test "a composite action's uses: steps: nested actions, outputs, and the nesting
     const steps = [_]job_mod.Step{ usesStep("outer", "o", "outer", "v1", &inputs), after };
     var fake: FakeExec = .{
         .arena = arena,
-        .answers = &.{ .{ .fc = &.{.{ "output", "text=hello zig\n" }} }, .{}, .{} },
+        .answers = &.{ .{ .fc = &.{.{ "output", "text=hello zig\n" }} }, .{}, .{}, .{} },
         .repos = &.{
             .{ .url = "https://github.com/o/outer.git", .files = &.{.{ "action.yml", outer_yml }} },
             .{ .url = "https://github.com/o/inner.git", .files = &.{.{ "action.yml", inner_yml }} },
+            // The job's own repository, for the built-in checkout.
+            .{ .url = "https://github.com/o/r.git", .files = &.{.{ "README.md", "" }}, .sha = "0123456789012345678901234567890123456789" },
         },
     };
     var tmp = std.testing.tmpDir(.{});
@@ -1513,14 +1518,21 @@ test "a composite action's uses: steps: nested actions, outputs, and the nesting
     const ran = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
     errdefer std.debug.print("{s}\n", .{ran.text});
     try std.testing.expect(ran.res.succeeded);
-    try std.testing.expectEqual(@as(usize, 3), fake.next);
+    try std.testing.expectEqual(@as(usize, 4), fake.next);
     // The nested action gets the outer action's input, and its own directory.
     const inner = try fakeStep(&fake, 1);
     try std.testing.expect(std.mem.indexOf(u8, inner.script, "text=hello zig") != null);
     try std.testing.expect(std.mem.indexOf(u8, inner.script, "'GITHUB_ACTION_PATH=/github/_actions/o/inner/v1'") != null);
+    // actions/checkout is the built-in checkout, at its path, not an action fetched.
+    var checkouts: usize = 0;
+    for (fake.scripts.items) |sc| {
+        if (std.mem.indexOf(u8, sc, "/home/runner/work/r/r/sub") != null and std.mem.indexOf(u8, sc, "git") != null) checkouts += 1;
+        try std.testing.expect(std.mem.indexOf(u8, sc, "actions/checkout.git") == null);
+    }
+    try std.testing.expect(checkouts > 0);
     // Its outputs reach the outer action's steps and outputs, and the job's next step.
-    try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 2)).script, "inner said hello zig") != null);
-    try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 3)).script, "echo hello zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 3)).script, "inner said hello zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 4)).script, "echo hello zig") != null);
 
     // An action that uses itself stops at GitHub's limit of 9 levels; it is fetched once.
     const loop_yml = "runs:\n  using: composite\n  steps:\n    - uses: o/loop@v1\n";
