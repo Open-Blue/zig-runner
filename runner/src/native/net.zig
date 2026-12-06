@@ -82,8 +82,10 @@ pub const Prefix = struct {
 pub const max_egress_allow = 16;
 
 /// What a job may not reach of the networks around the host, through its uplinks: the private
-/// ranges (RFC 1918), the shared address space carriers and Tailscale use (RFC 6598) and
-/// link-local, where cloud metadata services answer (RFC 3927). A job reaches the internet as
+/// ranges (RFC 1918), the shared address space carriers and Tailscale use (RFC 6598),
+/// link-local, where cloud metadata services answer (RFC 3927), and Azure's wire server
+/// (168.63.129.16, its VM agent's configuration; its DNS stays a job's nameserver where the host's
+/// is, as the nameservers' accepts come first). A job reaches the internet as
 /// before, and its nameservers and the instance the runner serves (Gitea, Forgejo) wherever they
 /// are; anything else on the host's LAN, a router, a NAS, another machine, only when
 /// `RUNNER_NATIVE_EGRESS_ALLOW` names it.
@@ -93,6 +95,7 @@ pub const lan_blocked = [_]Prefix{
     .{ .base = .{ 192, 168, 0, 0 }, .len = 16 },
     .{ .base = .{ 100, 64, 0, 0 }, .len = 10 },
     .{ .base = .{ 169, 254, 0, 0 }, .len = 16 },
+    .{ .base = .{ 168, 63, 129, 16 }, .len = 32 },
 };
 
 test "an egress prefix: a bare address is its /32, host bits and long prefixes are refused" {
@@ -112,9 +115,9 @@ test "the blocked ranges cover the LAN, the tailnet and metadata, and not the in
             return false;
         }
     }.in;
-    for ([_][4]u8{ .{ 192, 168, 1, 1 }, .{ 10, 1, 2, 3 }, .{ 172, 20, 0, 1 }, .{ 100, 100, 100, 100 }, .{ 169, 254, 169, 254 } }) |a|
+    for ([_][4]u8{ .{ 192, 168, 1, 1 }, .{ 10, 1, 2, 3 }, .{ 172, 20, 0, 1 }, .{ 100, 100, 100, 100 }, .{ 169, 254, 169, 254 }, .{ 168, 63, 129, 16 } }) |a|
         try std.testing.expect(blocked(a));
-    for ([_][4]u8{ .{ 1, 1, 1, 1 }, .{ 140, 82, 112, 3 }, .{ 172, 32, 0, 1 }, .{ 100, 128, 0, 1 }, .{ 11, 0, 0, 1 } }) |a|
+    for ([_][4]u8{ .{ 1, 1, 1, 1 }, .{ 140, 82, 112, 3 }, .{ 172, 32, 0, 1 }, .{ 100, 128, 0, 1 }, .{ 11, 0, 0, 1 }, .{ 168, 63, 129, 17 } }) |a|
         try std.testing.expect(!blocked(a));
 }
 
