@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
-# Model-checks the TLA+ modules with SPIN, on their Promela ports: proofs/spin/<Module>Model.pml for
-# proofs/tla/<Module>.tla, StoreLocking's, StoreDeferred's and StoreEviction's
-# (proofs/README.md, "The store's locking, in SPIN").
+# Model-checks the native store's models with SPIN: proofs/spin/<Module>Model.pml, StoreLocking's,
+# StoreDeferred's and StoreEviction's (proofs/README.md).
 # SPIN is 6.5.2, Ubuntu's spin 6.5.2+dfsg-2build1 (store-model.yml pins the package), and any other
 # version fails here, so a changed SPIN is a change made on purpose.
 #
-# Each proofs/spin/<Module>*.pml but <Module>Model.pml is a configuration written from the proofs/tla
+# Each proofs/spin/<Module>*.pml but <Module>Model.pml is a configuration written from the proofs/spin/cfg
 # .cfg of the same name (proofs/spin/cfg.py; a stale one fails the job). A configuration of the
 # protocol as the code has it must hold, and must reach exactly the states its `spin-states:` line
 # says, the reference (cfg.py copies it from the .cfg). A different count means the Promela changed
-# in a way the TLA+ module, its documentation, does not say: change both, and the count with them. A configuration with temporal properties (its `spin-ltl:` line) then checks
+# in a way its comments do not say: change both, and the count with them. A configuration with temporal properties (its `spin-ltl:` line) then checks
 # each of them alone, with SPIN's weak fairness (pan -a -f), on the model built with LIVENESS. A
 # mutant, the code with one guard taken away, says "must fail: <property>" in its first line and must
 # fail with that invariant's assertion, or, for a temporal property, with that property's claim.
@@ -43,7 +42,7 @@ python3 -I "$here/cfg.py" --check
 # build <name> safety|liveness: spin -a and gcc in the current directory, pan-<kind> the verifier.
 # The safety one has no never claim; the liveness one has the stutter of LIVENESS and the claims.
 # A variable no step reads (a ghost a mutant does not check) stays in the state (-o2), as it is in
-# the TLA+ module's.
+# the model's.
 build() {
 	local name=$1 kind=$2
 	if [[ $kind == safety ]]; then
@@ -206,7 +205,7 @@ check() {
 			if ! grep -q 'errors: 0$' pan.out || grep -qE 'max search depth too small|violated|out of memory' pan.out; then
 				verdict="$name: SPIN found an error, or did not finish"
 			elif [[ $(stored pan.out) != "$want" ]]; then
-				verdict="$name: $(stored pan.out) states, not the $want of its spin-states line: the Promela and the TLA+ differ"
+				verdict="$name: $(stored pan.out) states, not the $want of its spin-states line: the model changed"
 			else
 				verdict="ok: holds, $(stored pan.out) states, $(elapsed pan.out)"
 				if [[ -n $ltl ]] && ! build "$name" liveness; then

@@ -1,8 +1,28 @@
 /*
- * proofs/tla/StoreLocking.tla in Promela, for SPIN (proofs/README.md, "The store's locking, in
- * SPIN"). The TLA+ module is the documented model, no longer machine-checked, and this is the same
- * model, action for action, which SPIN checks: a change to one is a change to the other. Each TLA+ action is one atomic step of SPIN's here,
- * under the action's name; what it stands for in the code is said in the module, not again here.
+ * The native layer store's locking protocol at the level of system calls
+ * (runner/src/native/Store.zig, its callers in Backend.zig and layers.zig; docs/native-backend.md,
+ * P2). The step cache's design treats a store operation as one step on whole entries; this model
+ * is what lets it: the flocks, the temporary and dead names, the renames, the half-removed trees
+ * and the processes that die between any two system calls. SPIN checks it (proofs/README.md, "The
+ * store's locking").
+ *
+ * Several runner processes share one store. Each runs one job of `Steps` steps; a step is either a
+ * cached `run:` step (a key in StepKeys: the key's flock while it runs, Backend.claimKey and
+ * publishTop) or a Dockerfile build layer (a key in BuildKeys: layers.zig, which publishes the
+ * same way but runs nothing under the key's lock). At the job's end the process lets go of its
+ * layers and collects (Store.collect). Any process may die between any two of its actions (the
+ * kernel releases its flocks; its files stay), and the machine may die (every process, the data no
+ * one synced and the renames no one synced); the jobs after that are the first of a boot
+ * (Store.checkOncePerBoot).
+ *
+ * Every action names the code it stands for by function, as line numbers do not last. Paths are
+ * relative to runner/src/native/.
+ *
+ * It was written first as a TLA+ module, StoreLocking.tla, and ported here action for action; the
+ * module went once SPIN alone checked it (git show 9394a58e:proofs/tla/StoreLocking.tla). "The
+ * module" below means this model as that module defined it: its actions, constants and fairness.
+ * Each action is one atomic step of SPIN's, under the action's name, with what it stands for in
+ * the code in the comment above it.
  *
  * A configuration (StoreLocking*.pml, written from the .cfg of the same name by cfg.py) defines
  * the constants and the invariants it checks, then includes this file:
@@ -46,6 +66,9 @@
  */
 
 #define NK (NSK + NBK)
+/* The entry an older store_format left: every key holds the format, so no job's key finds it, and
+ * to collect it is not whole (Meta.parse refuses the format), whichever bump left it (#317 the
+ * last). */
 #define OLDKEY NK
 #define ND (NP * NS + NP * MC + 1)
 #define OLDID (ND - 1)
@@ -56,6 +79,10 @@
 #define PROCOF(x) ((x) < NP * NS -> (x) / NS : ((x) < NP * NS + NP * MC -> ((x) - NP * NS) / DIVMC : NP))
 #define STEPOF(x) ((x) < NP * NS -> (x) % NS + 1 : 1)
 #define LIFEOF(x) ((x) < NP * NS -> 0 : ((x) < NP * NS + NP * MC -> ((x) - NP * NS) % DIVMC + 1 : 0))
+/* A layers/ directory, by who made it: in one life of the machine (an epoch, one more for each
+ * crash) process p's step i builds at most one entry (publishTimed's `.tmp-<key>-<random>`), so
+ * <<p, i, e>> names a directory for its whole life, whatever it is renamed to. A job after a crash
+ * has one step: it is there to see what the crash left. */
 #define ID(q, i, e) ((e) == 0 -> (q) * NS + (i) - 1 : NP * NS + (q) * MC + (e) - 1)
 /* The ids whose runner is q: Others(q, s) is s & ~PMASK(q). */
 #define PMASK(q) ((((1 << NS) - 1) << ((q) * NS)) | (((1 << MC) - 1) << (NP * NS + (q) * MC)))
@@ -105,6 +132,8 @@
 #define N_TMP 1
 #define N_PUB 2
 #define N_DEAD 3
+/* An entry's files (Store.zig's header): `meta`, the record (`log` and `fc`, checked together
+ * against meta), the layer's `lock` and the tree `fs`. */
 /* Parts */
 #define META 1
 #define REC 2
@@ -149,6 +178,8 @@ typedef Locals {
 	byte pubd
 };
 
+/* `linked`: the rename that published it is on disk: a publish does not sync it, the job's end does
+ * (syncLayers), and until then a crash may lose it, and the entry is a `.tmp-` again. */
 typedef Dir {
 	unsigned name : 2;
 	unsigned key : 2;
@@ -160,6 +191,37 @@ typedef Dir {
 	bit old
 };
 
+/* The module's constants (the configuration's defines, above):
+ *   Procs              the runner processes sharing the store
+ *   StepKeys           keys of steps run under their key's lock (claimKey)
+ *   BuildKeys          keys of Dockerfile build layers (layers.zig)
+ *   Steps              steps per job
+ *   MaxCrashes         process crashes, all told
+ *   MachineCrashes     machine crashes (0 or 1); a job after one is the first of a boot
+ *   MaxCorrupts        entries a hand changes behind the store's back
+ *   MaxWriteErrors     syncs the disk fails during a publish
+ *   OldEntry           the store starts with an entry an older store_format left
+ *   BuildHoldsKeyLock  layers.zig takes the key's lock around its publish (the fix)
+ *   SyncBeforePublish  publishTimed syncs the entry before the rename
+ *   HeedSyncErrors     publishTimed fails when a sync fails (error.Sync)
+ *   SyncLayersAtEnd    a job that published fsyncs layers/ at its end (syncLayers)
+ *   CheckAfterBoot     the first job of a boot checks every tree (checkOncePerBoot)
+ *   EvictRechecks      evict checks its lock is on the file the path names (the fix)
+ *   BuildLooksUpFirst  layers.zig looks its key up under the key's lock before it publishes
+ *   EvictUnlocks       evict's deferred close lets its exclusive lock go
+ *
+ * Its variables, declared here:
+ *   st         each process's program counter and locals
+ *   dirs       layers/: each directory's name, key, files and their state
+ *   sh         the descriptors (Fd) holding each entry's lock file shared
+ *   ex         ... and exclusively (at most one)
+ *   kino       keys/<k>.lock: the generation of the file the path names, 0 for none
+ *   kgen       the last generation made, so a file made again is a new inode
+ *   gc         who holds gc.lock (collect, checkOncePerBoot)
+ *   booted     the store's `boot` mark names this boot (checkOncePerBoot finished)
+ *   badRead    ghost: a job took an entry that was not whole and right
+ *   lostUpper  ghost: a step's upper was deleted under it
+ *   promised   ghost: entries a job that ended had published */
 Locals st[NP];
 Dir dirs[ND];
 byte sh[ND];
@@ -192,22 +254,46 @@ HIDDEN byte TypeOK, NoBadRead, HeldIntact, KeyMutex, NoWrongValid, NoLostUpper, 
 
 #define ME (_pid - 1)
 #define S st[ME]
+/* A flock belongs to an open file description, not to a process: a job holding a layer that opens
+ * it again holds two locks, and closing one keeps the other. A process opens at most one lock file
+ * per step, so <<p, step, life>> names the descriptor. */
 #define MEID ID(ME, S.step, S.life)
 
 /* x \in Pub(k) */
 #define ISPUB(x, k) (dirs[x].name == N_PUB && dirs[x].key == (k))
+/* No key lock inode is held by anyone. */
 /* KFree(<<k, g>>) */
 #define HOLDS(q, k, g) (NP > (q) && st[q].klk && st[q].kfk == (k) && st[q].kfg == (g))
 #define KFREE(k, g) (!HOLDS(0, k, g) && !HOLDS(1, k, g) && !HOLDS(2, k, g) && !HOLDS(3, k, g))
+/* readEntry passes: meta parses, this format's, the tree is a directory, the record's lengths and
+ * sha256s are meta's. It does not look inside the tree. One check at one instant: a published entry
+ * changes only under its lock taken exclusively, which excludes a reader holding it shared, so in
+ * the protocol as fixed nothing changes during the read. */
 #define VALIDATES(x) (dirs[x].name == N_PUB && (dirs[x].parts & (META | REC | FS)) == (META | REC | FS) && \
                       dirs[x].recOk && !dirs[x].old)
+/* entryLooksWhole: meta, this format's, the tree, the lengths. The hand's change keeps lengths, so
+ * only open's sha256 sees it. */
 #define LOOKSWHOLE(x) ((dirs[x].parts & (META | REC | FS)) == (META | REC | FS) && !dirs[x].old)
+/* treeAsCounted: meta parses and the tree takes the bytes it counted. */
 #define ASCOUNTED(x) ((dirs[x].parts & (META | FS)) == (META | FS) && dirs[x].fsOk && !dirs[x].old)
+/* What a job may use: published, every file there, the tree whole. */
 #define INTACT(x) (dirs[x].name == N_PUB && dirs[x].parts == PARTS && dirs[x].fsOk)
 #define ENDED(q) (NP <= (q) || st[q].pc == DONE || st[q].pc == CRASHED)
 #define TERMINATED (ENDED(0) && ENDED(1) && ENDED(2) && ENDED(3))
+/* readdir's order, fixed here (every interleaving with the other processes is still explored), as
+ * the lister p sees it: by the step that made a directory, then its epoch, then p's own before the
+ * other runners'; directories of two other runners alike in all three come in either order. An
+ * order by the runners' names (a CHOOSE over the ids, which name them, as the model had it before)
+ * tells the runners apart, and ProcSymmetry then leaves behaviours unexplored: with that CHOOSE,
+ * StoreLocking-boot-check.cfg has 536,011 states without the symmetry and 205,674 with it, fewer
+ * than the 268,006 orbits at least that two runners' symmetry leaves. With First the two counts are
+ * 382,279 and 191,178: every orbit. */
 #define RANK(q, x) ((STEPOF(x) * (MC + 1) + LIFEOF(x)) * 2 + (PROCOF(x) != (q) -> 1 : 0))
 #define CORRUPTIBLE(x) (ND > (x) && dirs[x].name == N_PUB && dirs[x].recOk)
+/* Step i begins, the job's layers `h` held: a cached step's key goes through claimKey, a build
+ * layer's through layers.Store.get (open without the key's lock). After the last step, the job's
+ * end. Choosing the key touches nothing shared, so it is folded into the step before (StepEnd) and
+ * Init: fewer interleavings, the same behaviours. */
 /* Begin(i, ...) ends the job: i past the job's steps. */
 #define PASTSTEPS(i, e) ((i) > ((e) == 0 -> NS : 1))
 
@@ -250,6 +336,10 @@ inline pick() {
 }
 
 /* st[q] := Idle */
+/* A process's locals. `kfd` is its open keys/<k>.lock (an inode, <<key, generation>>) and `klk`
+ * whether it holds that inode's flock; `owns`, that it passed lockKey's check and is running the
+ * key. `od` is open's lock file, `evd` evict's, `held` the job's layers (Backend.held), `pubd` the
+ * steps' entries it published (Backend.published), `life` the epoch it runs in. */
 inline idle(q) {
 	st[q].pc = START; st[q].step = 1; st[q].key = 0; st[q].mode = M_STEP; st[q].after = OP_FILE;
 	st[q].kfk = 0; st[q].kfg = 0; st[q].klk = 0; st[q].owns = 0; st[q].keyed = 0; st[q].opd = NODIR;
@@ -275,6 +365,11 @@ inline begin(q, k) {
 	fi
 }
 
+/* open found nothing to replay. claimKey (`orelse return .{ .key = k, .lock = lock }`): the step
+ * runs keyed. A build runs (dockerfile.build). Its lookup under the key's lock missing (`lookup`,
+ * BuildLooksUpFirst): it publishes. Publishing first, a refused rename looks again (`retry`);
+ * finding nothing, the build fails (`orelse return e`) though a layer was there a moment before:
+ * `lost`. */
 /* S := Missed(S) */
 inline missed() {
 	if
@@ -285,6 +380,9 @@ inline missed() {
 	fi
 }
 
+/* open's error.Invalid: the entry is broken and another job holds it. claimKey: the key's lock let
+ * go, the step runs uncached. A build's `try s.store.open` fails the build (layers.Store.get and
+ * publish). */
 /* S := Invalid(S) */
 inline invalid() {
 	if
@@ -293,10 +391,13 @@ inline invalid() {
 	fi
 }
 
+/* Calls, with the return label in the locals. */
 /* S := RemoveTree(S, x, ret); S := Evict(S, k, ret) */
 inline removeTree(x, ret) { S.pc = RT; S.rtd = x; S.rtOrig = dirs[x].name; S.rtRet = ret }
 inline evict(k, ret) { S.pc = EV_OPEN; S.evk = k; S.evRet = ret }
 
+/* Store.evict, from open (a broken entry), from collect or from the check after a boot. It returns
+ * whether it removed the entry. */
 /* S := EvReturn(S, ok) */
 inline evReturn(ok) {
 	S.evd = NODIR;
@@ -308,6 +409,7 @@ inline evReturn(ok) {
 	fi
 }
 
+/* Safety. */
 /* The invariants the configuration checks, in the state the step reached; then the choices are
  * set back to 0. Every step ends with it, in the atomic of the process that took the step. */
 inline check() {
@@ -320,10 +422,13 @@ inline check() {
 	for (ix : 0 .. NK - 1) { TypeOK = TypeOK && kino[ix] <= kgen[ix] && kgen[ix] < 255 }
 	assert(TypeOK);
 #endif
+/* A job never takes an entry half published, half evicted or wrong. */
 #ifdef CHK_NoBadRead
 	NoBadRead = !badRead;
 	assert(NoBadRead);
 #endif
+/* What a job holds stays published and whole until it lets go: a held layer is never evicted,
+ * renamed or emptied under it. */
 #ifdef CHK_HeldIntact
 	HeldIntact = 1;
 	for (jx : 0 .. NP - 1) {
@@ -331,6 +436,7 @@ inline check() {
 	}
 	assert(HeldIntact);
 #endif
+/* At most one process runs a step's key at a time (lockKey's purpose). */
 #ifdef CHK_KeyMutex
 	KeyMutex = 1;
 	for (ix : 0 .. NSK - 1) {
@@ -345,6 +451,8 @@ inline check() {
 	}
 	assert(KeyMutex);
 #endif
+/* No crash, of a process or the machine, leaves an entry that open would take whose tree is not
+ * whole. */
 #ifdef CHK_NoWrongValid
 	NoWrongValid = 1;
 	for (ix : 0 .. ND - 1) {
@@ -352,10 +460,12 @@ inline check() {
 	}
 	assert(NoWrongValid);
 #endif
+/* A step's upper is never deleted under it by another process. */
 #ifdef CHK_NoLostUpper
 	NoLostUpper = !lostUpper;
 	assert(NoLostUpper);
 #endif
+/* One entry per key (renameat2's NOREPLACE). */
 #ifdef CHK_OnePub
 	OnePub = 1;
 	for (jx : 0 .. NK - 1) {
@@ -370,16 +480,25 @@ inline check() {
 	}
 	assert(OnePub);
 #endif
+/* A build that built its layer gets one: its own published, or the one another builder stored.
+ * Publishing first, a refused rename then a collect evicting the other builder's layer before the
+ * lookup failed the build for nothing (found by store_stress.zig, after #299). */
 #ifdef CHK_NoBuildLost
 	NoBuildLost = 1;
 	for (jx : 0 .. NP - 1) { NoBuildLost = NoBuildLost && !st[jx].lost }
 	assert(NoBuildLost);
 #endif
+/* syncLayers' promise: a step's entry a finished job published is not lost by a crash. An eviction
+ * may take it; a crash may not put it back to a `.tmp-`. */
 #ifdef CHK_NoLostPublish
 	NoLostPublish = 1;
 	for (ix : 0 .. ND - 1) { NoLostPublish = NoLostPublish && (!HAS(promised, ix) || dirs[ix].name != N_TMP) }
 	assert(NoLostPublish);
 #endif
+/* An older format's entry does not stay: no key reaches it, so nothing but collect can take it, and
+ * every job's end does. Under the cap it goes all the same: it is not whole to collect
+ * (entryLooksWhole), so an upgrade across store_format empties layers/ at its first job's end, not
+ * "under the cap". */
 #ifdef CHK_OldGoes
 	OldGoes = !(TERMINATED && crashes == 0) || dirs[OLDID].name == N_NONE;
 	assert(OldGoes);
@@ -399,6 +518,7 @@ proctype Runner() {
 	if
 	/* The job's steps. */
 
+	/* lockKey. createFile(truncate = false) makes the file when the path names none. */
 	/* LkCreate */
 	:: d_step { S.pc == LK_CREATE ->
 		ky = S.key;
@@ -407,11 +527,17 @@ proctype Runner() {
 		:: else -> S.kfk = ky; S.kfg = kino[ky]
 		fi;
 		S.pc = LK_FLOCK }
+	/* lockKey's flock(LOCK_EX | LOCK_NB); on failure the file is closed, and the poll (folded
+	 * in, as it touches nothing shared) tries again, or a step's wait ends on a cancel or a
+	 * timeout (`stop`, Backend.abort) and the step fails. A build's publish waits only for
+	 * another publish of its layer, and is not cancelled (layers.Store.stop). */
 	/* LkFlock */
 	:: d_step { S.pc == LK_FLOCK && KFREE(S.kfk, S.kfg) -> S.klk = 1; S.pc = LK_SAME }
 	:: d_step { S.pc == LK_FLOCK && !KFREE(S.kfk, S.kfg) -> S.kfk = 0; S.kfg = 0; S.pc = LK_CREATE }
 	:: d_step { S.pc == LK_FLOCK && !KFREE(S.kfk, S.kfg) && S.mode == M_STEP ->
 		S.kfk = 0; S.kfg = 0; S.pc = STEP_END }
+	/* sameFile in lockKey: the lock counts only on the file the path names now; else closed
+	 * (its flock with it) and again. */
 	/* LkSame */
 	:: d_step { S.pc == LK_SAME ->
 		ky = S.key;
@@ -419,6 +545,7 @@ proctype Runner() {
 		:: kino[ky] != 0 && S.kfk == ky && S.kfg == kino[ky] -> S.owns = (S.mode == M_STEP); S.pc = S.after
 		:: else -> S.klk = 0; S.kfk = 0; S.kfg = 0; S.pc = LK_CREATE
 		fi }
+	/* Store.open: the entry's lock file opened (no entry or no lock file: a miss). */
 	/* OpFile */
 	:: d_step { S.pc == OP_FILE ->
 		ky = S.key; lowestPub(ky);
@@ -426,9 +553,12 @@ proctype Runner() {
 		:: dx != NODIR && (dirs[dx].parts & LOCK) -> S.opd = dx; S.pc = OP_FLOCK
 		:: else -> missed()
 		fi }
+	/* open's flock(LOCK_SH), blocking: waits out an eviction. */
 	/* OpFlock */
 	:: d_step { S.pc == OP_FLOCK && ex[S.opd] == 0 ->
 		sh[S.opd] = sh[S.opd] | BIT(MEID); S.pc = OP_SAME }
+	/* open's sameFile: an entry evicted meanwhile leaves the path naming nothing, or another
+	 * entry's lock: a miss. */
 	/* OpSame */
 	:: d_step { S.pc == OP_SAME ->
 		dx = S.opd;
@@ -436,6 +566,8 @@ proctype Runner() {
 		:: ISPUB(dx, S.key) && (dirs[dx].parts & LOCK) -> S.pc = OP_READ
 		:: else -> sh[dx] = sh[dx] & ~BIT(MEID); S.opd = NODIR; missed()
 		fi }
+	/* open's readEntry. Whole: the job holds it to its end (Backend.held, layers.Store.held)
+	 * and the step replays or the build stacks it. Not whole: closed, then evicted by name. */
 	/* OpRead */
 	:: d_step { S.pc == OP_READ ->
 		dx = S.opd;
@@ -444,6 +576,12 @@ proctype Runner() {
 			badRead = badRead || !INTACT(dx); S.held = S.held | BIT(dx); S.opd = NODIR; S.pc = STEP_END
 		:: else -> sh[dx] = sh[dx] & ~BIT(MEID); S.opd = NODIR; ky = S.key; evict(ky, R_OPEN)
 		fi }
+	/* The step's exec or the build's RUN or COPY. A success is published when the claim has a
+	 * key: publishTop moves the top layer with Store.publish while the key's lock is held (the
+	 * claim is released at the step's end). A build publishes through layers.Store.publish,
+	 * which takes the key's lock first when BuildHoldsKeyLock and did not before, and under it
+	 * looks the key up before it publishes when BuildLooksUpFirst (`lookup`), or publishes
+	 * first (`retry`) as #299 did. */
 	/* Run: ok = FALSE, then ok = TRUE by its cases. */
 	:: d_step { S.pc == RUN -> S.pc = STEP_END }
 	:: d_step { S.pc == RUN && S.mode == M_BUILD && BUILDHOLDS && LOOKUPFIRST ->
@@ -452,12 +590,14 @@ proctype Runner() {
 		S.pc = LK_CREATE; S.after = PB_MKDIR }
 	:: d_step { S.pc == RUN && ((S.mode == M_BUILD && !BUILDHOLDS) || (S.mode != M_BUILD && S.keyed)) ->
 		S.pc = PB_MKDIR }
+	/* Store.publishTimed. layers/.tmp-<key>-<n> made. Nothing of it is on disk until its sync. */
 	/* PbMkdir */
 	:: d_step { S.pc == PB_MKDIR ->
 		dx = MEID;
 		dirs[dx].name = N_TMP; dirs[dx].key = S.key; dirs[dx].parts = 0; dirs[dx].fsOk = 1;
 		dirs[dx].recOk = 1; dirs[dx].synced = 0; dirs[dx].linked = 0; dirs[dx].old = 0;
 		S.moved = 0; S.pc = PB_WRITE }
+	/* log and fc written; into a directory that is gone they fail, and the errdefer runs. */
 	/* PbWrite */
 	:: d_step { S.pc == PB_WRITE ->
 		dx = MEID;
@@ -465,6 +605,7 @@ proctype Runner() {
 		:: dirs[dx].name == N_NONE -> S.pc = PB_FAIL
 		:: else -> dirs[dx].parts = dirs[dx].parts | REC; S.pc = PB_LOCK
 		fi }
+	/* The lock file made and held shared before the entry is visible. */
 	/* PbLock: enabled when Gone, or when no one holds the lock exclusively. */
 	:: d_step { S.pc == PB_LOCK && (dirs[MEID].name == N_NONE || ex[MEID] == 0) ->
 		dx = MEID;
@@ -472,6 +613,7 @@ proctype Runner() {
 		:: dirs[dx].name == N_NONE -> S.pc = PB_FAIL
 		:: else -> dirs[dx].parts = dirs[dx].parts | LOCK; sh[dx] = sh[dx] | BIT(dx); S.pc = PB_MOVE
 		fi }
+	/* The upper renamed in as fs. */
 	/* PbMove */
 	:: d_step { S.pc == PB_MOVE ->
 		dx = MEID;
@@ -479,10 +621,16 @@ proctype Runner() {
 		:: dirs[dx].name == N_NONE -> S.pc = PB_FAIL
 		:: else -> dirs[dx].parts = dirs[dx].parts | FS; dirs[dx].fsOk = 1; S.moved = 1; S.pc = PB_BACK
 		fi }
+	/* writeBack: the tree's data written and waited for, no journal commit, so nothing here is
+	 * durable yet (a large tree's syncDisk is the same step and the next one at once; the model
+	 * takes the fsyncs' promise only in pb_sync, and a syncfs keeps it). Since #309 the meta
+	 * comes after this, so it counts a tree that is written (treeBytes). */
 	/* PbBack */
 	:: d_step { S.pc == PB_BACK -> S.pc = PB_META }
 	:: d_step { S.pc == PB_BACK && werrors < MAXWERR ->
 		werrors++; S.werr = 1; S.pc = (HEEDSYNC -> PB_FAIL : PB_META) }
+	/* The meta written and its writeback started, after the tree: one journal commit takes the
+	 * entry whole (#309). Into a directory that is gone it fails. */
 	/* PbMeta */
 	:: d_step { S.pc == PB_META ->
 		dx = MEID;
@@ -490,6 +638,11 @@ proctype Runner() {
 		:: dirs[dx].name == N_NONE -> S.pc = PB_FAIL
 		:: else -> dirs[dx].parts = dirs[dx].parts | META; S.pc = PB_SYNC
 		fi }
+	/* syncEntries, every file and directory fsynced from its threads, and the meta's fsync (or
+	 * syncDisk). Everything the rename will name is on disk. A failed one is error.Sync. The
+	 * model credits only this entry. */
+	/* A sync that fails (`syncFails`, a write the disk refused): publishTimed fails with
+	 * error.Sync, unless HeedSyncErrors is off, the mutant. */
 	/* PbSync */
 	:: d_step { S.pc == PB_SYNC ->
 		dx = MEID;
@@ -500,6 +653,10 @@ proctype Runner() {
 		S.pc = PB_RENAME }
 	:: d_step { S.pc == PB_SYNC && werrors < MAXWERR ->
 		werrors++; S.werr = 1; S.pc = (HEEDSYNC -> PB_FAIL : PB_RENAME) }
+	/* renameat2(RENAME_NOREPLACE): visible whole, or not at all when the key has an entry. The
+	 * job holds it from here (publishTop; layers.Store), and a step's goes on the job's list
+	 * for syncLayers (Backend.published; a build layer's does not, so a crash may lose its
+	 * rename: a miss). */
 	/* PbRename */
 	:: d_step { S.pc == PB_RENAME ->
 		ky = S.key; lowestPub(ky);
@@ -513,6 +670,10 @@ proctype Runner() {
 			fi
 		:: else -> S.pc = PB_FAIL
 		fi }
+	/* publish's errdefer: the lock closed, the upper renamed back when it moved, and the
+	 * temporary entry removed; an upper that cannot be put back is left there and logged. A
+	 * step goes on uncached (publishTop); a build takes the entry that won
+	 * (layers.Store.publish: open again). */
 	/* PbFail */
 	:: d_step { S.pc == PB_FAIL ->
 		dx = MEID;
@@ -535,11 +696,15 @@ proctype Runner() {
 		:: back && !gone -> removeTree(dx, nv)
 		:: else -> S.pc = nv
 		fi }
+	/* The claim released (`defer claim.release`; layers.Store.publish's key lock's `defer`). */
 	/* StepEnd: Begin's member with key 0 (or the job's end), then with key 1. */
 	:: d_step { S.pc == STEP_END ->
 		nv = S.step + 1; hm = S.held; cn = S.life; gv = S.pubd; begin(ME, 0) }
 	:: d_step { S.pc == STEP_END && NK > 1 && !PASTSTEPS(S.step + 1, S.life) ->
 		nv = S.step + 1; hm = S.held; cn = S.life; gv = S.pubd; begin(ME, 1) }
+	/* The job's end (Backend.deinit): its layers let go, layers/ fsynced if it published
+	 * (syncLayers: every rename so far is on disk, and the model credits what the directory
+	 * held), then collect. */
 	/* End */
 	:: d_step { S.pc == END ->
 		for (ix : 0 .. ND - 1) {
@@ -571,6 +736,8 @@ proctype Runner() {
 
 	/* Store.collect. */
 
+	/* gc.lock, exclusive and non-blocking; layers/ listed. An entry made after the listing may
+	 * be missed, as readdir allows. */
 	/* GcLock */
 	:: d_step { S.pc == GC_LOCK ->
 		if
@@ -585,6 +752,7 @@ proctype Runner() {
 			S.pc = GC_NEXT
 		:: else -> S.pc = DONE
 		fi }
+	/* One entry, by the name it has now, the first of the listing left. */
 	/* GcNext, the listing done */
 	:: d_step { S.pc == GC_NEXT && S.todo == 0 ->
 		S.ktodo = 0;
@@ -632,6 +800,8 @@ proctype Runner() {
 			fi } }
 	/* GcUnlock */
 	:: d_step { S.pc == GC_UNLOCK -> S.kfk = 0; S.kfg = 0; S.klk = 0; S.pc = GC_NEXT }
+	/* dropKeyLocks: keys/ listed, each lock file taken exclusively and non-blocking, then its
+	 * path deleted. */
 	/* DkNext */
 	:: d_step { S.pc == DK_NEXT ->
 		if
@@ -650,6 +820,10 @@ proctype Runner() {
 
 	/* Store.checkOncePerBoot. */
 
+	/* Store.checkOncePerBoot, before a job's first step (Backend.init): a job that finds the
+	 * mark goes on; else it waits for gc.lock (blocking, as a collect holds it a moment), looks
+	 * at the mark again, and evicts every entry whose tree is not what meta counted. A job
+	 * waits for the check, so no job holds a layer it could evict. */
 	/* Boot: goes on (Begin's member with key 0, then key 1), or waits for gc.lock. */
 	:: d_step { S.pc == BOOT && (booted || !CHECKBOOT) ->
 		nv = 1; hm = 0; cn = S.life; gv = 0; begin(ME, 0) }
@@ -684,6 +858,8 @@ proctype Runner() {
 
 	/* Store.evict. */
 
+	/* The lock file opened by the entry's name; an entry without one is taken without a lock.
+	 * No entry: the rename below fails, and so does the eviction. */
 	/* EvOpen */
 	:: d_step { S.pc == EV_OPEN ->
 		ky = S.evk; lowestPub(ky);
@@ -695,6 +871,7 @@ proctype Runner() {
 			:: else -> S.evd = NODIR; S.pc = EV_RENAME
 			fi
 		fi }
+	/* evictOpened's LOCK_EX | LOCK_NB: a job holding it keeps it. */
 	/* EvFlock */
 	:: d_step { S.pc == EV_FLOCK ->
 		dx = S.evd;
@@ -702,6 +879,9 @@ proctype Runner() {
 		:: sh[dx] == 0 && ex[dx] == 0 -> ex[dx] = BIT(ME); S.pc = (EVRECHECK -> EV_SAME : EV_RENAME)
 		:: else -> evReturn(0)
 		fi }
+	/* sameFile on the lock (the fix): an entry evicted by another runner since its lock file
+	 * was opened left that file unlinked and free, and the path may name an entry published
+	 * since. The lock, on a file no path names, is kept until the deferred close (evict). */
 	/* EvSame */
 	:: d_step { S.pc == EV_SAME ->
 		dx = S.evd;
@@ -709,6 +889,7 @@ proctype Runner() {
 		:: ISPUB(dx, S.evk) && (dirs[dx].parts & LOCK) -> S.pc = EV_RENAME
 		:: else -> ex[dx] = 0; evReturn(0)
 		fi }
+	/* Renamed to .dead-<n> by name, then removed under the lock (the close is evict's `defer`). */
 	/* EvRename */
 	:: d_step { S.pc == EV_RENAME ->
 		ky = S.evk; lowestPub(ky);
@@ -721,6 +902,9 @@ proctype Runner() {
 			fi;
 			evReturn(0)
 		fi }
+	/* The deferred close. Without it (~EvictUnlocks, a liveness mutant) the lock stays on the
+	 * unlinked file, and open's blocking LOCK_SH on it, opened before the rename, waits for
+	 * ever. */
 	/* EvDone */
 	:: d_step { S.pc == EV_DONE ->
 		if
@@ -728,6 +912,11 @@ proctype Runner() {
 		:: else
 		fi;
 		evReturn(1) }
+	/* removeTree over std.Io.Dir.deleteTree: the directory's entries deleted one at a time in
+	 * readdir's order through the descriptor it opened, so a directory renamed meanwhile is
+	 * emptied where it went; the tree's contents go before the tree itself. Then the directory
+	 * is removed by the name it had, and a name that names nothing now is no error
+	 * (deleteTree's FileNotFound). */
 	/* Rt: \E x \in parts, an option a part ("fs" is emptied, then removed), and the end. */
 	:: d_step { S.pc == RT && (dirs[S.rtd].parts & META) ->
 		dirs[S.rtd].parts = dirs[S.rtd].parts & ~META }
@@ -754,6 +943,9 @@ proctype Runner() {
 	od
 }
 
+/* A process dies between two system calls: the kernel closes its files, so its flocks go; what it
+ * made stays. */
+/* What happens to the processes. */
 /* Crash(q): Env's, not runner q's, so that a runner's steps are Proc(q) and nothing else, which is
  * what the module's weak fairness is of. Env stays at its loop's head, as a runner does, so the
  * states are the same whichever process takes the step. */
@@ -777,6 +969,13 @@ end:
 	:: crash(1)
 	:: crash(2)
 	:: crash(3)
+	/* The machine dies: every process, every file's data no one synced, and any publish's
+	 * rename no directory sync covered (syncLayers), which leaves the entry a `.tmp-` again.
+	 * Other metadata (creates, renames, unlinks) is taken as kept in order, as a journal keeps
+	 * it: a crash keeping less is a crash at an earlier state, with no more synced data, which
+	 * this action also explores. Lost data is taken at its worst for a reader: the record and
+	 * meta survive (so the entry still validates) and the tree does not. Every process starts
+	 * again, a job of one step of the new boot, whose mark is not there yet. */
 	/* MachineCrash: cb := lost \in SUBSET cm, a directory at a time. */
 	:: atomic { mcrashes < MC ->
 		d_step {
@@ -810,6 +1009,8 @@ end:
 			}
 			gc = 0;
 			booted = 0 } }
+	/* A hand changes an entry's record, its length kept: only open's sha256 sees it, and evicts
+	 * it. */
 	/* Corrupt */
 	:: atomic { corrupts < MAXCORR &&
 		(CORRUPTIBLE(0) || CORRUPTIBLE(1) || CORRUPTIBLE(2) || CORRUPTIBLE(3) ||
@@ -846,10 +1047,16 @@ end:
  * pc, or takes a member from a set it works through). Env is fair too, which its stutter keeps
  * from forcing anything. */
 #define INLOCK(q) (NP > (q) && st[q].pc >= LK_CREATE && st[q].pc <= LK_SAME)
+/* A claim waiting on its key's lock gets it, or is cancelled, or its process dies: a holder that
+ * finishes or crashes lets it go on. */
+/* Liveness, under weak fairness of each process. */
+/* Every process that can take a step takes one; crashes, the machine's and the hand's changes are
+ * never forced. */
 #ifdef LTL_WaitEnds
 ltl WaitEnds { [] ((INLOCK(0) -> <> !INLOCK(0)) && (INLOCK(1) -> <> !INLOCK(1)) &&
                    (INLOCK(2) -> <> !INLOCK(2)) && (INLOCK(3) -> <> !INLOCK(3))) }
 #endif
+/* Every job ends (and with it every blocking flock). */
 #ifdef LTL_AllEnd
 ltl AllEnd { <> TERMINATED }
 #endif

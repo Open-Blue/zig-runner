@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Writes proofs/spin/<Module>*.pml, SPIN's configurations, from proofs/tla/<Module>*.cfg.
+"""Writes proofs/spin/<Module>*.pml, SPIN's configurations, from proofs/spin/cfg/<Module>*.cfg.
 
 One .pml for each configuration of each module ported (MODULES): the .cfg's comment, its
 constants as #defines, its invariants as CHK_ defines and its temporal properties as LTL_ defines
 (with a `spin-ltl:` line naming them, for spin.sh), and, for one that must hold, the number of
-states SPIN must find (the .cfg's `spin-states:`, the reference count). The .cfg files stay the
-configurations' source, beside the TLA+ modules they configure.
+states SPIN must find (the .cfg's `spin-states:`, the reference count). The .cfg files, in TLC's
+format from when TLC checked the models, stay the configurations' source.
 
     proofs/spin/cfg.py           write them
     proofs/spin/cfg.py --check   fail if one is missing, stale or left over (spin.sh runs this)
@@ -15,7 +15,7 @@ import re
 import sys
 
 spin = pathlib.Path(__file__).resolve().parent
-tla = spin.parent / "tla"
+cfgs = spin / "cfg"
 
 
 class Cfg:
@@ -135,7 +135,7 @@ def render(module, path):
     c = Cfg(path)
     prose = [l for l in c.comments if not l.startswith("spin-states:")]
     out = ["/* " + prose[0]] + [" * " + l for l in prose[1:]]
-    out.append(f" * Written from proofs/tla/{c.name} by proofs/spin/cfg.py: change the .cfg, not this.")
+    out.append(f" * Written from proofs/spin/cfg/{c.name} by proofs/spin/cfg.py: change the .cfg, not this.")
     properties = c.section("PROPERT(?:Y|IES)")
     if properties:
         out.append(" * spin-ltl: " + " ".join(properties))
@@ -157,7 +157,7 @@ def main():
     check = sys.argv[1:] == ["--check"]
     want = {}
     for module in MODULES:
-        for path in sorted(tla.glob(module + "*.cfg")):
+        for path in sorted(cfgs.glob(module + "*.cfg")):
             if re.fullmatch(module + r"(-.*)?\.cfg", path.name):
                 want[path.stem + ".pml"] = render(module, path)
     have = {p.name for p in spin.glob("*.pml")} - {m + "Model.pml" for m in MODULES}
@@ -165,7 +165,7 @@ def main():
     bad += sorted(have - set(want))
     if check:
         if bad:
-            sys.exit("proofs/spin: run proofs/spin/cfg.py, as these differ from proofs/tla's .cfg files: " + " ".join(bad))
+            sys.exit("proofs/spin: run proofs/spin/cfg.py, as these differ from proofs/spin/cfg's .cfg files: " + " ".join(bad))
         return
     for n in have - set(want):
         (spin / n).unlink()

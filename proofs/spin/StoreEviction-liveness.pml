@@ -1,5 +1,5 @@
 /* Every job ends, without symmetry (unsound for liveness): two runners, a volume and a tree.
- * Written from proofs/tla/StoreEviction-liveness.cfg by proofs/spin/cfg.py: change the .cfg, not this.
+ * Written from proofs/spin/cfg/StoreEviction-liveness.cfg by proofs/spin/cfg.py: change the .cfg, not this.
  * spin-ltl: AllEnd
  * spin-states: 11744 */
 #define NP 2

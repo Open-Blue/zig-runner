@@ -1,7 +1,7 @@
 /* A mutant SPIN must fail: NoWrongValid. layers.zig's publish as it was before the fix, without the
  * key's lock: another runner's collect, finding the lock free, removes the build's .tmp- entry while
  * it is renamed into place, so an entry validates whose tree is half deleted.
- * Written from proofs/tla/StoreLocking-unlocked-build.cfg by proofs/spin/cfg.py: change the .cfg, not this. */
+ * Written from proofs/spin/cfg/StoreLocking-unlocked-build.cfg by proofs/spin/cfg.py: change the .cfg, not this. */
 #define NP 2
 #define NSK 0
 #define NBK 1

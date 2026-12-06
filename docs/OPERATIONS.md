@@ -43,7 +43,7 @@ With step caching, these volumes are the runner's own, and what they hold is out
 key (their identity, repository and trust scope are in it). A replayed step doesn't write into them
 again, so a step that installs a tool into the tool cache itself (not through a setup action, which
 runs every time) and is replayed after the volume was pruned leaves a later step a PATH to a
-directory that is gone (proofs/README.md, "Against today's code"; #102).
+directory that is gone (#102).
 
 ### The Zig cache seed
 
