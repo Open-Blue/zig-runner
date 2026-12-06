@@ -457,11 +457,40 @@ pub fn sayUnallocated(c: Runner, comptime fmt: []const u8, args: anytype) void {
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     const text = if (w.print(fmt, args)) |_| w.buffered() else |_| cut: {
-        // The fixed writer fills the buffer before it fails, so all of it is the line's start.
-        @memcpy(buf[buf.len - cut_mark.len ..], cut_mark);
-        break :cut buf[0..];
+        // A formatter's own failure stops short of the end: only what it wrote is the line. An
+        // overflow fills the buffer first, so all of it is the line's start.
+        if (w.end < buf.len) break :cut w.buffered();
+        const end = cutEnd(&buf, buf.len - cut_mark.len, c.log.currentSecrets());
+        @memcpy(buf[end..][0..cut_mark.len], cut_mark);
+        break :cut buf[0 .. end + cut_mark.len];
     };
     c.log.say(text) catch {};
+}
+
+/// Where `line`, cut at `at` (< its length), ends: before a tail that begins a secret, which
+/// redaction, matching whole secrets only, would let through, and on a UTF-8 boundary (the byte
+/// after the end is not a continuation byte).
+fn cutEnd(line: []const u8, at: usize, secrets: []const []const u8) usize {
+    std.debug.assert(at < line.len);
+    const start = line[0..at];
+    var end = at;
+    // Each step only moves the end back, so this stops; a cut can expose a new tail, hence again.
+    var moved = true;
+    while (moved) {
+        moved = false;
+        for (secrets) |secret| {
+            var k = @min(secret.len -| 1, end);
+            while (k > 0) : (k -= 1) {
+                if (std.mem.endsWith(u8, start[0..end], secret[0..k])) {
+                    end -= k;
+                    moved = true;
+                    break;
+                }
+            }
+        }
+    }
+    while (end > 0 and line[end] & 0xC0 == 0x80) end -= 1;
+    return end;
 }
 
 /// The end of a line `sayUnallocated` cut to its buffer.
@@ -485,6 +514,20 @@ test "sayUnallocated says a line longer than its buffer cut, never drops it" {
     try std.testing.expect(std.mem.endsWith(u8, long, cut_mark));
     try std.testing.expect(long.len <= 512);
     try std.testing.expectEqualStrings("short 7", lines.next().?);
+}
+
+test "a cut line ends before the start of a secret and on a UTF-8 boundary" {
+    var line: [512]u8 = @splat('x');
+    // A secret whose first 5 bytes end the kept part: redaction would miss them, so they go.
+    @memcpy(line[483..488], "hunte");
+    try std.testing.expectEqual(@as(usize, 483), cutEnd(&line, 488, &.{"hunter2-token"}));
+    // Not a secret's start: kept whole.
+    try std.testing.expectEqual(@as(usize, 488), cutEnd(&line, 488, &.{"zzz"}));
+    // A two-byte character the cut would split after its first byte: the end moves to before it.
+    @memcpy(line[487..489], "\xc3\xa9");
+    try std.testing.expectEqual(@as(usize, 487), cutEnd(&line, 488, &.{}));
+    // Cut just after it: whole, kept.
+    try std.testing.expectEqual(@as(usize, 489), cutEnd(&line, 489, &.{}));
 }
 
 /// A new registration name: the prefix and a random suffix.
