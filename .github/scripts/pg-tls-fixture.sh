@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The files for a Postgres that requires TLS and client certificates, for pg.zig's TLS tests
-# (docs/rust-net.md, R2): a private CA, a server certificate for localhost and 127.0.0.1 (ECDSA),
+# (docs/rust-net.md, "Postgres TLS"): a private CA, a server certificate for localhost and 127.0.0.1 (ECDSA),
 # client certificates for two users, one with an ECDSA key (`pgecdsa`) and one with an RSA key
 # (`pgrsa`, in PKCS#8 and in PKCS#1 form), a second, unrelated CA, the two certificates rustls refuses
 # (a CA used as a leaf, a name only in the subject), and an init script for the

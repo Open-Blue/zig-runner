@@ -1,0 +1,3 @@
+kind: Fixed
+body: docs/rust-net.md and docs/BENCHMARKS.md describe the network library and the current measurements (292 and 167 lines, from 679 and 448); the R1-R6 series log, its oracle and older studies stay in git history. The unimplemented eBPF research note is removed from docs/research.
+time: 2026-12-06T10:13:19.782384993-05:00
