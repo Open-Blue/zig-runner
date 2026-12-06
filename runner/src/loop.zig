@@ -450,11 +450,41 @@ fn sampleAndReport(c: Runner, m: *admission.Admission) void {
 }
 
 /// As `say`, on the stack: `serve`'s runner has the process's arena, which a line for every hold
-/// would grow for as long as the runner runs.
+/// would grow for as long as the runner runs. A line longer than the buffer is said cut, with its
+/// start and `cut_mark`, not dropped: a long error or image name once took a whole "pre-warm
+/// failed" line out of the log, and the bench harness waited 15 minutes for it.
 pub fn sayUnallocated(c: Runner, comptime fmt: []const u8, args: anytype) void {
     var buf: [512]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    var w: std.Io.Writer = .fixed(&buf);
+    const text = if (w.print(fmt, args)) |_| w.buffered() else |_| cut: {
+        // The fixed writer fills the buffer before it fails, so all of it is the line's start.
+        @memcpy(buf[buf.len - cut_mark.len ..], cut_mark);
+        break :cut buf[0..];
+    };
     c.log.say(text) catch {};
+}
+
+/// The end of a line `sayUnallocated` cut to its buffer.
+const cut_mark = " [line cut at 512 bytes]";
+
+test "sayUnallocated says a line longer than its buffer cut, never drops it" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var buf: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
+    var cfg: Config = .{ .gh_token = "", .scope = undefined };
+    const c = testRunner(a.allocator(), &log, &w, &cfg);
+
+    const why: [600]u8 = @splat('x');
+    sayUnallocated(c, "pre-warm failed ({s}): {s}; the first job builds it", .{ "Engine", &why });
+    sayUnallocated(c, "short {d}", .{7});
+    var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
+    const long = lines.next().?;
+    try std.testing.expect(std.mem.startsWith(u8, long, "pre-warm failed (Engine): xxx"));
+    try std.testing.expect(std.mem.endsWith(u8, long, cut_mark));
+    try std.testing.expect(long.len <= 512);
+    try std.testing.expectEqualStrings("short 7", lines.next().?);
 }
 
 /// A new registration name: the prefix and a random suffix.
