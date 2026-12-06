@@ -258,18 +258,19 @@ pub const FakeExec = struct {
             try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(at).?);
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = at, .data = file[1] });
         }
-        const path = try std.fmt.allocPrint(arena, "{s}{s}", .{ layer, all });
-        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
-        try std.Io.Dir.cwd().writeFile(io, .{
-            .sub_path = path,
-            .data = try scripts.combine(arena, a.fc, ran),
-        });
+        // A step stopped by a timeout or a cancel never gets to write its file commands.
         if (a.hold) {
             f.holding.store(true, .release);
             defer f.holding.store(false, .release);
             while (f.aborted.load(.acquire) == 0) try io.sleep(.fromMilliseconds(5), .awake);
             return .{ .code = 137, .failure = "", .killed = true };
         }
+        const path = try std.fmt.allocPrint(arena, "{s}{s}", .{ layer, all });
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
+        try std.Io.Dir.cwd().writeFile(io, .{
+            .sub_path = path,
+            .data = try scripts.combine(arena, a.fc, ran),
+        });
         return .{ .code = a.code, .failure = "" };
     }
 
@@ -304,9 +305,10 @@ pub const FakeExec = struct {
 
     /// Stops the exec under way (`Backend.abort`); false when none is holding.
     pub fn abort(f: *FakeExec) bool {
-        if (!f.holding.load(.acquire)) return false;
+        // Counted even before an exec holds, so a stop that comes first is not lost (the hold
+        // then ends at once, as a sandbox killed while starting would).
         _ = f.aborted.fetchAdd(1, .acq_rel);
-        return true;
+        return f.holding.load(.acquire);
     }
 
     /// The log step a script's markers name (`echo '::zig-step::begin <n>'`), as text.
