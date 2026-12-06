@@ -1,4 +1,4 @@
-//! One job, from acquire to completejob: the job's log and spool, its run through Dagger, the
+//! One job, from acquire to completejob: the job's log and spool, its run, the
 //! run state in the database, and what watches it meanwhile (the hold renewer, the cancel watch
 //! and the stop deadline).
 //!
@@ -777,7 +777,7 @@ fn startReporter(c: Runner, job: job_mod.Job, job_started_ms: i64) !?Reporter {
     return reporter;
 }
 
-/// The steps, through Dagger — or failed up front (`unrunnable`).
+/// The steps — or failed up front (`unrunnable`).
 fn runJobSteps(
     c: Runner,
     job: job_mod.Job,
@@ -1012,7 +1012,7 @@ fn logCompleteJob(
     };
 }
 
-/// On the runner's own console: how many steps the engine served from cache, as the step logs say
+/// On the runner's own console: how many steps the layer store replayed, as the step logs say
 /// (`reused_note`) — what step caching saved this job, next to what output keys cost it. A
 /// job with a step replayed is not learned from by the memory gate (`admission.Gate.replayed`).
 pub fn reportCacheAndKeys(
@@ -1358,7 +1358,7 @@ pub const CancelWatch = struct {
 /// Cancels the job once the runner has been asked to stop (SIGTERM from systemd, Docker or a
 /// deploy) and the job has had `Config.stop_grace_secs` to finish on its own. Before, a stop
 /// waited for a running job however long it took: a stuck one held `systemctl stop` until the
-/// unit's `TimeoutStopSec`, and the engine ran its step all that time (#127). The cancel is
+/// unit's `TimeoutStopSec`, and its step ran all that time (#127). The cancel is
 /// GitHub's: the running step is stopped, `if: always()` steps and post scripts get
 /// `stop_cancel_ms`, and the job is reported cancelled.
 pub const StopDeadline = struct {

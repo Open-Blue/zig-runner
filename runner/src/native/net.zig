@@ -1,8 +1,7 @@
 //! A job's own network on a root runner (docs/native-backend.md, P1): a network namespace for all
 //! of the job's steps, joined to a bridge of the runner's (`bridge`) by a veth pair, with an
 //! address of its own and a default route through the bridge. So each job has its own `lo` and
-//! port space, and no step reaches the host's 127.0.0.1. Dagger gives each exec the same through
-//! BuildKit's CNI network.
+//! port space, and no step reaches the host's 127.0.0.1.
 //!
 //! Links, addresses and routes are made over rtnetlink here, with no `ip`; the NAT that takes the
 //! jobs' traffic out, and the rules that keep them from the host and each other, over nftables

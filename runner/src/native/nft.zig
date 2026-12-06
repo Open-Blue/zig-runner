@@ -119,7 +119,7 @@ fn fail(msg: []const u8) u8 {
 /// reloading) is tried again after a pause of a random length that grows with each failure. The
 /// runners of one host take turns (`lock_path`): each removes the rules the others read, and
 /// eight of them starting together lost the rules to each other three times running, which
-/// sent a native job to Dagger.
+/// failed a native job.
 pub fn apply(
     subnet: net.Subnet,
     uplinks: []const []const u8,

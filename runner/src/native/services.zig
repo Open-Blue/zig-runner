@@ -1,10 +1,9 @@
 //! A native job's `services:` (docs/native-backend.md, P6): "Initialize containers" starts each
 //! service as a long-running sandbox of its own (`sandbox.zig`, as a step's, from its image's
 //! filesystem, `images.zig`), in the job's network namespace, which the steps share; waits until
-//! each is ready (`health.zig`); and "Stop containers" stops them and prints their logs. What the
-//! Dagger path does in `steps/services.zig`, the log lines included.
+//! each is ready (`health.zig`); and "Stop containers" stops them and prints their logs, in the form GitHub's runner prints them.
 //!
-//! How a job sees its services, as on the Dagger path: by name (`postgres:5432`, an `/etc/hosts`
+//! How a job sees its services, as on GitHub: by name (`postgres:5432`, an `/etc/hosts`
 //! line of the job's that names the loopback, `Backend.serviceHosts`) and on `localhost` at each
 //! published port (`ports: ['15432:5432']`, relayed by `forward.zig` when the numbers differ).
 //! Nothing outside the job reaches them: the job's network is its own (P1's isolation), and so
@@ -67,8 +66,7 @@ const Service = struct {
     }
 };
 
-/// A service's output, split into lines for "Stop containers" (`JobLog.serviceLine`, as the
-/// Dagger path keeps it).
+/// A service's output, split into lines for "Stop containers" (`JobLog.serviceLine`).
 const Lines = struct {
     sh: *JobLog,
     n: u32,
@@ -173,7 +171,7 @@ pub fn start(b: *Backend, x: *Exec) !bool {
     return true;
 }
 
-/// One service: its spec evaluated (`serviceSpec`, the Dagger path's, which logs its image and
+/// One service: its spec evaluated (`serviceSpec`, which logs its image and
 /// the options it does not carry out), its image found, its sandbox started. Null when that
 /// failed (logged).
 fn startOne(
@@ -408,7 +406,7 @@ pub fn stop(b: *Backend, x: *Exec) !void {
             s.name,
         }));
     }
-    // The job container (P3's pulled image) goes with the job, as on Dagger.
+    // The job container (P3's pulled image) goes with the job.
     if (x.job.container != null) x.sh.append(
         ls,
         try std.fmt.allocPrint(x.arena, "Stop and remove container: job ({s})", .{x.job_image}),
@@ -630,7 +628,7 @@ test "native services: by name and on localhost, health checks and port probes, 
                 "'import socket; socket.create_connection((\\\"127.0.0.1\\\", {d}), 1)'\" " ++
                 "--health-interval 2s --health-retries 15 --cpus 1", .{web_port}) },
         },
-        // No health check: ready once its port accepts connections, as on the Dagger path.
+        // No health check: ready once its port accepts connections.
         .{ .name = "echo", .image = .{ .lit = "fixture/echo:1" }, .ports = &.{.{ .lit = echo }} },
     };
     try std.testing.expect(Backend.unsupported(io, job, .{ .step_user = .root }, cfg) == null);
@@ -648,7 +646,7 @@ test "native services: by name and on localhost, health checks and port probes, 
         "by-name hi from web",
         "relayed hi from web",
         "plain hi from echo",
-        // An option it does not carry out is reported, as on the Dagger path.
+        // An option it does not carry out is reported.
         "Service options not supported and ignored: --cpus 1",
         "Print service container logs: web",
         "web listening, uid 0 greeting hello ci true cwd /srv",

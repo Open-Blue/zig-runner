@@ -10,8 +10,8 @@
 //! an image the current script did not make. A test fails the build in that state, so it is a pull
 //! request's to fix (`provisioned-pin.sh --update`), not a runner's to find.
 //!
-//! Dagger `from`s the reference and skips the provisioning exec; the native backend pulls it as
-//! any image (`Backend.fetchRootfs`). Either falls back to provisioning when the pull fails.
+//! The native backend pulls the reference as any image (`Backend.fetchRootfs`), skipping the
+//! provisioning exec, and falls back to provisioning when the pull fails.
 
 const std = @import("std");
 const Sha256 = @import("../sha256.zig").Sha256;
@@ -61,9 +61,8 @@ pub const Variant = enum {
 pub const fingerprint_len = 12;
 
 /// The script and the image it runs on, hashed: `sha256(default_image ++ "\n" ++ script)`, 12 hex
-/// digits. Not the installed packages' fingerprint (`set_up.package_fingerprint_script`), which
-/// follows the archive's day and so cannot be known before the image is built; the workflow logs
-/// that one.
+/// digits. Not a fingerprint of the installed packages, which follows the archive's day and so
+/// cannot be known before the image is built.
 pub fn fingerprint(v: Variant) [fingerprint_len]u8 {
     var h: Sha256 = .init(.{});
     h.update(default_image);

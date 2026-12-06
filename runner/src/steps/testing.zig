@@ -1,6 +1,5 @@
 //! Fakes and fixtures shared by the tests of `steps.zig` and the files split out of it: a
-//! scripted Dagger session (`FakeSession`), the answers it gives, and the steps and jobs the tests
-//! run.
+//! scripted executor (`FakeExec`), the answers it gives, and the steps and jobs the tests run.
 
 const std = @import("std");
 const job_mod = @import("../job.zig");
@@ -271,7 +270,7 @@ pub fn runFaked(
     var opts = opts_in;
     opts.native = cfg;
     opts.gpa = std.testing.allocator;
-    // The runner without an engine, as it will be: what native cannot do fails, never goes to Dagger.
+    // What the native backend cannot run fails in "Set up job"; nothing else takes the job.
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
     // As the runner's loop does: the log masks the job's secrets.

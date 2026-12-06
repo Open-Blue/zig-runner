@@ -15,7 +15,6 @@ const mark_env = @import("../steps.zig").mark_env;
 const ran_env = @import("../steps.zig").ran_env;
 const volatile_env = @import("../steps.zig").volatile_env;
 const volatile_sentinel = @import("../steps.zig").volatile_sentinel;
-const containerScript = @import("docker.zig").containerScript;
 const readsRunSpecific = @import("../steps.zig").readsRunSpecific;
 
 const Allocator = std.mem.Allocator;
@@ -33,7 +32,7 @@ pub fn fcPath(arena: Allocator, kind: []const u8, n: u32) ![]const u8 {
 /// The `sh -c` script of step number `n` (1-based). Its exit code is the step's.
 ///
 /// The script creates the step's file commands first and touches them again afterwards, so the
-/// query can always read them even if the step deleted them. A `run:` step sees them as
+/// runner can always read them even if the step deleted them. A `run:` step sees them as
 /// `$GITHUB_OUTPUT`, `$GITHUB_ENV`, `$GITHUB_PATH` and `$GITHUB_STEP_SUMMARY`.
 ///
 /// This text is part of every step's cache key, so none of it is only for the log: changing the
@@ -67,8 +66,8 @@ pub fn stepScriptFc(
     switch (r) {
         .run => |sc| try writeRunScript(w, arena, sc, fc, action_name),
         .checkout => |f| {
-            // The tree is mounted by the query (`withDirectory`); the step reports it in the shape
-            // actions/checkout's log has (the same folds, and the commit last), with what happened.
+            // The tree is fetched before the script runs (`Backend.fetchCheckout`); the step reports
+            // it in the shape actions/checkout's log has (the same folds, and the commit last), with what happened.
             for (try checkout.log(arena, f)) |line| {
                 try w.writeAll("printf '%s\\n' ");
                 try shellQuote(w, line);
@@ -84,8 +83,8 @@ pub fn stepScriptFc(
     }
     try writeEndMarker(w, n);
     // The script file goes once it ran: otherwise every later step's filesystem holds it,
-    // and with it whatever the script embeds (a commit from `${{ github.sha }}`). A mounted one
-    // is unmounted by the query instead.
+    // and with it whatever the script embeds (a commit from `${{ github.sha }}`). A secret one
+    // is the sandbox's file, removed by it (`Backend.execScript`).
     switch (r) {
         .run => |sc| if (!sc.script_mounted)
             try w.print("rm -f {s}\n", .{try scriptPath(arena, fc, sc.shell)}),
@@ -102,7 +101,7 @@ pub fn stepScriptFc(
 /// The first line of every step's script: its stderr from here on is its stdout.
 ///
 /// Why one stream. A step's output is logged as it streams, and replayed from the exec's recorded
-/// `stdout` and `stderr` when Dagger serves the exec from cache. Recorded as two strings, the order
+/// `stdout` and `stderr` when the layer store replays the step. Recorded as two strings, the order
 /// between them is lost, and workflow commands depend on it: an `::add-mask::` on stdout masks a
 /// stderr line after it, `::stop-commands::` turns later lines of either stream into text, and
 /// problem matchers read lines in order. With one stream the recorded stdout is the log in the
@@ -129,12 +128,11 @@ pub fn writeMarkerEcho(w: *std.Io.Writer, kind: []const u8, n: u32) !void {
 
 /// The `end` marker, written straight after the step's `rc=$?`, before the script's own
 /// bookkeeping (the file commands touched and combined, the script file removed). The runner
-/// waits for it after the exec has answered (`JobLog.awaitLive`), and the engine exports a
-/// container's output in batches about 100 ms apart: each process started between the step's
-/// last line and the marker widens the window in which a batch boundary falls between them, and
-/// one that does holds the step's end for the next batch. That bookkeeping (eight processes, about
-/// 20 ms) put the marker a batch late after about a third of the steps. It prints nothing, so the
-/// marker still follows every line of the step.
+/// waits for it after the exec has answered (`JobLog.awaitLive`). It was put before the
+/// bookkeeping (eight processes, about 20 ms) when output reached the runner in batches about
+/// 100 ms apart, as Dagger's did: the bookkeeping put the marker a batch late after about a third
+/// of the steps. The order is kept, as it is part of every step's key. The bookkeeping prints
+/// nothing, so the marker still follows every line of the step.
 pub fn writeEndMarker(w: *std.Io.Writer, n: u32) !void {
     try writeMarkerEcho(w, "end", n);
 }
@@ -195,8 +193,8 @@ fn writeRunScript(
     try w.writeAll(")\nrc=$?\n");
 }
 
-/// After a step: its file commands in one file (`all_<fc>`), so the query reads one file instead
-/// of one per kind (each read mounts the step's snapshot in the engine). Each kind's file follows a
+/// After a step: its file commands in one file (`all_<fc>`), so the runner reads one file instead
+/// of one per kind (`Exec.collect`). Each kind's file follows a
 /// `::zig-file-command::<kind> <bytes>` line, which says how long it is, and one newline; the
 /// job's ran marker comes last, on the line after `::zig-file-command::ran` (`combinedPart` reads
 /// it). Only `cat`, `wc` and `printf` are needed.
@@ -220,7 +218,7 @@ pub fn writeCombinedFileCommands(
             .{ k, prefix, path, prefix, path },
         );
     }
-    // The job's marker (see `ran_env`): a result replayed from Dagger's cache has an earlier job's.
+    // The job's marker (see `ran_env`): a result replayed from the layer store has an earlier job's.
     try w.writeAll("printf '%s\\n%s\\n' '" ++ fc_marker ++ "ran' \"${" ++ ran_env ++ "-}\"; ");
     try w.print("}} > {s}\n", .{try fcPath(arena, "all", fc)});
 }
@@ -459,10 +457,9 @@ pub fn scriptPath(arena: Allocator, fc: u32, shell: ?[]const u8) ![]const u8 {
     );
 }
 
-/// The name under which a step's `i`th secret variable is attached to the container. Dagger
-/// silently drops variables whose names are not identifiers (`INPUT_GITHUB-TOKEN`), and a variable
-/// attached to the container would outlive the step; the alias is removed again after the step's
-/// exec.
+/// The name under which a step's `i`th secret variable reaches its script (`Backend.execScript`).
+/// The script gives the value its real name with `env`, so any name works (`INPUT_GITHUB-TOKEN` is
+/// no shell identifier), and the step's own process does not inherit the alias (`env -u`).
 pub fn secretAlias(arena: Allocator, i: usize) ![]const u8 {
     return std.fmt.allocPrint(arena, "ZIG_SECRET_{d}", .{i});
 }
@@ -542,11 +539,6 @@ test "script quotes, applies env, shell and working directory, and propagates th
     // The end marker straight after the step, with nothing started in between (`writeEndMarker`).
     const end_2 = "echo '" ++ marker ++ "end 2' \"${ZIG_RUNNER_MARK-}\"\n";
     try std.testing.expect(std.mem.indexOf(u8, w, ")\nrc=$?\n" ++ end_2 ++ "rm -f ") != null);
-    // A Docker action's script too.
-    const c = try containerScript(a.allocator(), 3, 3, &.{.{ .text = "/entry" }}, &.{}, &.{}, null, false, false, "x");
-    try std.testing.expect(std.mem.startsWith(u8, c, "exec 2>&1\necho '" ++ marker ++ "begin 3' \"${ZIG_RUNNER_MARK-}\"\n"));
-    try std.testing.expect(std.mem.indexOf(u8, c, "-u ZIG_RUNNER_MARK ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, c, "\nrc=$?\necho '" ++ marker ++ "end 3' \"${ZIG_RUNNER_MARK-}\"\n: >> ") != null);
 }
 
 test "a step's end marker follows its output and comes before the script's bookkeeping" {

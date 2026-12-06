@@ -798,7 +798,7 @@ const Planner = struct {
             text = std.mem.trimStart(u8, text[end..], " \t");
             if (std.mem.startsWith(u8, flag, "--chown=")) {
                 chown = flag["--chown=".len..];
-                // What BuildKit makes of `:group` is not checked here: the engine decides.
+                // What BuildKit makes of `:group` is not checked here: BuildKit decides.
                 if (std.mem.startsWith(u8, chown, ":")) return p.refuse(ins.line, "`--chown` with no user is not native yet");
             } else if (std.mem.startsWith(u8, flag, "--chmod=")) {
                 const mode = flag["--chmod=".len..];

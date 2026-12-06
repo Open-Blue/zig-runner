@@ -111,7 +111,7 @@ fn runtimeFiles(x: *Exec, rt: RuntimeSource, msg: *[]const u8) !?std.json.Value 
 }
 
 /// The C++ runtime a musl runtime needs (`libstdc++.so*`, `libgcc_s.so*`), copied from its
-/// image's /usr/lib into a directory of the job's own, as Dagger's `filter` takes them: binding the
+/// image's /usr/lib into a directory of the job's own, as `filter`ed: binding the
 /// whole /usr/lib would put the image's other libraries on the runtime's library path. Its
 /// symlinks are copied as symlinks (they name their neighbours), nothing is followed out of it.
 fn cxxRuntime(
@@ -348,7 +348,7 @@ fn command(
 
 /// Inputs as INPUT_<NAME> (spaces become underscores, as in @actions/core), the action's
 /// location, and the services actions/cache and artifact actions talk to — on top of the step's
-/// env, split into plain variables and Dagger secrets.
+/// env, split into plain variables and secrets.
 pub fn jsEnv(
     x: *Exec,
     act: Loaded,

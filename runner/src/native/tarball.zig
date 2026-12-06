@@ -1,7 +1,6 @@
 //! A repository as the archive GitHub serves, for a job whose image has no git: the built-in
 //! checkout and the fetch of a `uses:` action run `git` in the job's image (`Backend.fetchCheckout`,
-//! `actions.fetch`), and a slim or Alpine image has none. The Dagger engine fetched with its own
-//! git, so such a job used to go to Dagger, and fails with no engine. Here the runner downloads the
+//! `actions.fetch`), and a slim or Alpine image has none. Here the runner downloads the
 //! tarball itself, as actions/checkout does when git is missing (`downloadRepository`), and the
 //! step extracts it with the image's `tar` from a read-only bind of the download, so the files get
 //! the job's ids and the layer exactly as any step's do.
@@ -123,7 +122,7 @@ pub fn checkoutSource(arena: Allocator, server_url: []const u8, repo: []const u8
 }
 
 /// An action's source: the web archive of a public repository, as git over HTTPS reads it with no
-/// token (the Dagger path sends none either, for an action in another repository). `ref` is a
+/// token (an action in another repository is fetched with none). `ref` is a
 /// commit, a tag or a branch. The job's own repository takes `checkoutSource`, with its token.
 pub fn actionSource(arena: Allocator, server_url: []const u8, repo: []const u8, ref: []const u8) !Source {
     const server = std.mem.trimEnd(u8, server_url, "/");
@@ -930,7 +929,7 @@ const tree_listing = "echo BEGIN-LIST''ING; find . -path ./.git -prune -o -print
 
 fn expectSucceeded(res: job_steps.Result, text: []const u8, steps: usize) !void {
     for (res.steps[0..steps]) |st| if (st.outcome != .success) {
-        std.debug.print("a step failed ({s}); engine {s}\n{s}\n", .{ @tagName(st.outcome), res.job_error orelse "-", text });
+        std.debug.print("a step failed ({s}); job error {s}\n{s}\n", .{ @tagName(st.outcome), res.job_error orelse "-", text });
         return error.TestUnexpectedResult;
     };
 }

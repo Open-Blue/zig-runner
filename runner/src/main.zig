@@ -325,7 +325,7 @@ fn resolveZigSeeds(
 }
 
 /// A Gitea or Forgejo pool (`gitea/poller.zig`): none of the GitHub set-up above applies (App,
-/// registrations to settle, stale sweep, database). The engine and Zig seed checks, the HTTP
+/// registrations to settle, stale sweep, database). The Zig seed checks, the HTTP
 /// client and the end's wait for the native store's upkeep are the jobs' own, as GitHub's.
 fn giteaMain(
     init: std.process.Init,
@@ -801,7 +801,7 @@ fn onStopSignal(_: std.posix.SIG) callconv(.c) void {
     if (loop.stop_signals.fetchAdd(1, .acq_rel) >= 1) std.process.exit(130);
 }
 
-/// `--exec-job`, a dev helper: runs a saved acquirejob response through the Dagger executor.
+/// `--exec-job`, a dev helper: runs a saved acquirejob response through the native executor.
 fn execJobFile(
     init: std.process.Init,
     cfg: *const Config,

@@ -1,5 +1,5 @@
 //! `uses:` actions on the native backend (docs/native-backend.md, P7): each remote action fetched
-//! by git in the job's image into the job's layers, at the path Dagger mounts it
+//! by git in the job's image into the job's layers, at the path GitHub's runner has it
 //! (`/github/_actions/<owner>/<repo>/<ref>`), and its `action.yml` read from there.
 //!
 //! Whether a job can run is decided before the job starts, for the whole job. What a `uses:`
@@ -45,7 +45,7 @@ pub fn key(arena: Allocator, job: job_mod.Job, u: job_mod.Uses) ![]const u8 {
 
 /// Fetches and reads every remote action of `job` into `b.actions`, and says why the job cannot
 /// run natively, or null. An action that cannot be fetched or read is not a reason: native
-/// "Set up job" fails with it, as Dagger's would.
+/// "Set up job" fails with it.
 pub fn preload(b: *Backend, job: job_mod.Job, js_runtime: config.JsRuntime) !?[]const u8 {
     b.js_runtime = js_runtime;
     for (job.steps) |step| switch (step.action) {
@@ -135,7 +135,7 @@ fn judge(
 ) anyerror!?[]const u8 {
     const arena = b.arena;
     switch (meta.runs) {
-        // The runtime from the image store, as Dagger takes it from its image (`js.zig`).
+        // The runtime from the image store (`js.zig`).
         .node => {
             // The musl build on a musl image (`container: alpine`), as `js.zig` mounts it.
             const rt = (if (b.isMusl()) js.runtimes_musl else js.runtimes).get(b.js_runtime);
@@ -179,8 +179,7 @@ fn judge(
 }
 
 /// `Exec.loadLocal` on this backend: the local action's `action.yml` read from the workspace as
-/// the job's last step left it, layer by layer through no symlink (`Backend.readFile`), with
-/// Dagger's messages. Its files are in the job's layers already: nothing is mounted.
+/// the job's last step left it, layer by layer through no symlink (`Backend.readFile`). Its files are in the job's layers already: nothing is mounted.
 pub fn loadLocal(b: *Backend, x: *Exec, u: job_mod.Uses) !Exec.LoadResult {
     const arena = b.arena;
     const abs = if (u.path.len > 0)
@@ -262,7 +261,7 @@ test "the runner's git config turns off git's automatic maintenance and gc, as g
 /// yet): its PATH and HOME, no prompt, its global config the runner's own (`git_config_file`: the
 /// image's `~/.gitconfig` is not read, so the fetch is the same in every image), and the rest of
 /// its config through the environment, never a command line: the job's token for the job's own
-/// repository (`own`), as Dagger's `git` has it.
+/// repository (`own`).
 /// git's stall limit, for an action's fetch and the built-in checkout alike.
 pub const git_low_speed_limit = "1000";
 pub const git_low_speed_time = "30";
@@ -302,7 +301,7 @@ fn gitEnv(b: *Backend, job: job_mod.Job, own: bool) ![]const []const u8 {
 
 /// The action's repository fetched at its ref into a new layer of the job, as the built-in
 /// checkout fetches (`Backend.fetchCheckout`): only the commit, with the job's token for the job's
-/// own repository and anonymously for others, as the Dagger path fetches. `Loaded.dir` is the
+/// own repository and anonymously for others. `Loaded.dir` is the
 /// repository's host directory in that layer, for a Dockerfile's build context.
 fn fetch(b: *Backend, job: job_mod.Job, u: job_mod.Uses) !Exec.LoadResult {
     const arena = b.arena;
@@ -468,7 +467,6 @@ fn isInstanceServer(job: job_mod.Job, server: []const u8) bool {
 /// other server, under `@<server>` (its whole URL, scheme included, as one escaped segment: `http`
 /// and `https` of one host, and two servers' `o/r@v1`, are two trees) with the ref as one directory
 /// name (its `/` escaped, so that no mount is inside another, as `o/r@a/b` would be in `o/r@a`).
-/// The native and the Dagger path both mount here.
 pub fn mountFor(arena: Allocator, job: job_mod.Job, from: job_mod.Resolved) ![]const u8 {
     const default = std.mem.trimEnd(u8, if (job.github.actions_url.len > 0) job.github.actions_url else job.github.server_url, "/");
     if (std.mem.eql(u8, from.server, default))
@@ -743,7 +741,7 @@ test "an action whose step never runs is fetched for Set up job, not judged: the
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const cfg = try testActions(arena, &tmp);
-    // Its steps would send the job to Dagger if they were judged: an image not in the store.
+    // Its steps would be a reason the job cannot run natively if they were judged: an image not in the store.
     try testRepo(arena, &tmp, "dead", &.{.{
         "action.yml",
         \\runs:
@@ -782,7 +780,6 @@ test "an action whose step never runs is fetched for Set up job, not judged: the
     try std.testing.expectEqual(job_steps.Outcome.skipped, res.steps[0].outcome);
     try std.testing.expectEqual(job_steps.Outcome.success, res.steps[1].outcome);
     try std.testing.expect(std.mem.indexOf(u8, text, "Engine: native") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "Dagger session") == null);
     try std.testing.expect(std.mem.indexOf(u8, text, "Download action repository 'o/dead@v1' (SHA:") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "live ran") != null);
 }
@@ -1156,7 +1153,7 @@ test "each post script of a native job hears its own SIGINT at the job's limit" 
 }
 
 test "root runner: a post step that runs as a non-root user, signalled at its start, hears its SIGINT" {
-    // A rootless runner runs a Docker action as root only, and sends this one to Dagger.
+    // A rootless runner runs a Docker action as root only, and refuses this one.
     try Backend.requireRoot();
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -1194,7 +1191,7 @@ test "root runner: a post step that runs as a non-root user, signalled at its st
     try Backend.expectLines(r.text, &.{"heard-int-user"});
 }
 
-test "preload: a JavaScript action, a local one, or an image not in the store sends the job to Dagger" {
+test "preload: a JavaScript action, a local one, or an image not in the store is a reason the job cannot run natively" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -1413,7 +1410,7 @@ test "local actions natively: judged from the job's commit before the job, read 
             return error.TestUnexpectedResult;
         };
 
-    // Not at the job's commit, or built from a Dockerfile the builder refuses: to Dagger.
+    // Not at the job's commit, or built from a Dockerfile the builder refuses: the job cannot run natively.
     const Case = struct { path: []const u8, why: []const u8 };
     for ([_]Case{
         .{ .path = "made/by/a/step", .why = "is not in o/r at" },
@@ -1465,8 +1462,8 @@ test "a local action no commit holds is read from the workspace when its step ru
     try std.testing.expect(std.mem.indexOf(u8, w.written(), "made-by-an-earlier-step") != null);
 }
 
-/// Runs `steps` natively with no engine, in a job at `sha` of `o/r`: what its log says, and whether it succeeded.
-fn runEngineless(arena: Allocator, cfg: Backend.Config, steps: []const job_mod.Step, sha: []const u8) !struct {
+/// Runs `steps` natively, in a job at `sha` of `o/r`: what its log says, and whether it succeeded.
+fn runLocalSteps(arena: Allocator, cfg: Backend.Config, steps: []const job_mod.Step, sha: []const u8) !struct {
     succeeded: bool,
     log: []const u8,
 } {
@@ -1496,7 +1493,7 @@ fn localUses(path: []const u8) job_mod.Step {
     return st;
 }
 
-test "no engine: a Dockerfile local action an earlier step wrote, action.yml and Dockerfile both, is built and run" {
+test "a Dockerfile local action an earlier step wrote, action.yml and Dockerfile both, is built and run" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -1511,13 +1508,13 @@ test "no engine: a Dockerfile local action an earlier step wrote, action.yml and
         \\printf 'runs:\n  using: docker\n  image: Dockerfile\n' > "$d/action.yml"
         \\printf 'FROM zr-test/base:1\nRUN echo ws-built > /marker\nENTRYPOINT ["sh","-c","echo ran $(cat /marker)"]\n' > "$d/Dockerfile"
     );
-    const res = try runEngineless(arena, cfg, &.{ co, make, localUses("made") }, sha);
+    const res = try runLocalSteps(arena, cfg, &.{ co, make, localUses("made") }, sha);
     errdefer std.debug.print("{s}\n", .{res.log});
     try std.testing.expect(res.succeeded);
     try expectLog(res.log, &.{ "Engine: native", "ran ws-built" });
 }
 
-test "no engine: a local action whose action.yml is in the commit and whose Dockerfile an earlier step wrote is built, not refused" {
+test "a local action whose action.yml is in the commit and whose Dockerfile an earlier step wrote is built, not refused" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -1531,14 +1528,14 @@ test "no engine: a local action whose action.yml is in the commit and whose Dock
     const make = testStep(
         \\printf 'FROM zr-test/base:1\nENTRYPOINT ["sh","-c","echo late-dockerfile"]\n' > "$GITHUB_WORKSPACE/act/Dockerfile"
     );
-    const res = try runEngineless(arena, cfg, &.{ co, make, localUses("act") }, sha);
+    const res = try runLocalSteps(arena, cfg, &.{ co, make, localUses("act") }, sha);
     errdefer std.debug.print("{s}\n", .{res.log});
     try std.testing.expect(res.succeeded);
     try expectLog(res.log, &.{"late-dockerfile"});
     try std.testing.expect(std.mem.indexOf(u8, res.log, "is not in o/r") == null);
 }
 
-test "no engine: a local action is judged from the Dockerfile an earlier step changed, not the commit's" {
+test "a local action is judged from the Dockerfile an earlier step changed, not the commit's" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -1556,13 +1553,13 @@ test "no engine: a local action is judged from the Dockerfile an earlier step ch
     const change = testStep(
         \\printf 'FROM zr-test/base:1\nENTRYPOINT ["sh","-c","echo changed-dockerfile"]\n' > "$GITHUB_WORKSPACE/act/Dockerfile"
     );
-    const res = try runEngineless(arena, cfg, &.{ co, change, localUses("act") }, sha);
+    const res = try runLocalSteps(arena, cfg, &.{ co, change, localUses("act") }, sha);
     errdefer std.debug.print("{s}\n", .{res.log});
     try std.testing.expect(res.succeeded);
     try expectLog(res.log, &.{"changed-dockerfile"});
 }
 
-test "no engine: a local action whose Dockerfile an earlier step spoiled fails its step, though the commit's is fine" {
+test "a local action whose Dockerfile an earlier step spoiled fails its step, though the commit's is fine" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -1579,13 +1576,13 @@ test "no engine: a local action whose Dockerfile an earlier step spoiled fails i
     const spoil = testStep(
         \\printf 'FROM zr-test/base:1\nONBUILD RUN true\n' > "$GITHUB_WORKSPACE/act/Dockerfile"
     );
-    const failed = try runEngineless(arena, cfg, &.{ co, spoil, localUses("act") }, bad);
+    const failed = try runLocalSteps(arena, cfg, &.{ co, spoil, localUses("act") }, bad);
     try std.testing.expect(!failed.succeeded);
     try expectLog(failed.log, &.{"ONBUILD"});
     try std.testing.expect(std.mem.indexOf(u8, failed.log, "commit-dockerfile") == null);
 }
 
-test "no engine: a node local action in an image with no JavaScript runtime fails its step, saying why" {
+test "a node local action in an image with no JavaScript runtime fails its step, saying why" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -1600,7 +1597,7 @@ test "no engine: a node local action in an image with no JavaScript runtime fail
         \\printf 'runs:\n  using: node20\n  main: index.js\n' > "$d/action.yml"
         \\echo 'console.log("ne" + "ver")' > "$d/index.js"
     );
-    const res = try runEngineless(arena, cfg, &.{ co, make, localUses("js") }, sha);
+    const res = try runLocalSteps(arena, cfg, &.{ co, make, localUses("js") }, sha);
     errdefer std.debug.print("{s}\n", .{res.log});
     try std.testing.expect(!res.succeeded);
     try expectLog(res.log, &.{ "JavaScript", "runtime" });

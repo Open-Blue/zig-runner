@@ -1,17 +1,16 @@
-//! Shared between the main task (which runs queries) and the reader task (which streams logs).
+//! Shared between the main task (which runs the steps) and the task that reads their output.
 //!
-//! Live output comes from `dagger run`'s progress log on stderr, read by a reader task. Each step's
-//! script brackets its output with marker lines so lines can be attributed to the step:
+//! Live output is what each exec writes, joined into lines per span by `SpanDemux` (one span per
+//! exec, `Backend.Live`). Each step's script brackets its output with marker lines so lines can be attributed to the step:
 //!
 //!     <marker>begin N <mark>      <marker>end N <mark>
 //!
 //! `<mark>` is the job's secret (`mark_env`), so a step cannot forge another step's markers by
 //! printing text; see `scan`.
 //!
-//! Dagger's log frontend may repeat a span's header when it switches spans, so lines are attributed
-//! to the step named in the most recent span header (a single line that contains the step's `begin`
-//! marker text), not simply the last `begin`. A step served from cache prints no log lines at all;
-//! its stdout/stderr from the query result are replayed.
+//! A span's lines are attributed to the step named in the span's latest `begin` marker, not to the
+//! last `begin` of the job (`SpanDemux.line`). A step replayed from the layer store prints no live
+//! lines at all; its recorded output is replayed.
 
 const JobLog = @This();
 
@@ -51,7 +50,8 @@ bun_refused: std.atomic.Value(u32) = .init(0),
 /// This job's `mark_env` value: a `begin` or `end` marker without it is a step's output.
 /// Set before the log reader starts, and never changed.
 mark: []const u8 = "",
-/// Dagger's own progress lines outside any step (guarded by `mu`), kept for engine errors.
+/// The last lines of output outside any step (guarded by `mu`), kept for the job's error message
+/// (`steps.finish`).
 tail: [20][]const u8 = undefined,
 tail_len: usize = 0,
 /// Lines replayed from a query result whose live copy may still arrive late (guarded by `mu`).
@@ -60,7 +60,7 @@ replayed: std.StringHashMapUnmanaged(u32) = .empty,
 /// Workflow-command state per step (index = step - 1, guarded by `mu`).
 commands: []StepCommands = &.{},
 /// Steps whose recorded output was replayed (index = step - 1, guarded by `mu`). If no live
-/// line ever arrives for one, Dagger served it from cache (see `noteReusedSteps`).
+/// line ever arrives for one, the layer store replayed it (see `noteReusedSteps`).
 replayed_steps: []bool = &.{},
 /// `ACTIONS_STEP_DEBUG`: show `::debug::` lines.
 step_debug: bool = false,
@@ -72,9 +72,9 @@ annotations: std.ArrayList(Annotation) = .empty,
 /// Problem matchers in force for the job (`::add-matcher::`, see matcher.zig), and the files a
 /// step asked for but which have not been read yet (guarded by `mu`).
 ///
-/// Reading the file needs a Dagger query, and this runs in the log path under `mu`: blocking
-/// output on a round trip would stall the live feed. So a path is queued here and loaded
-/// between steps, where the transport is at hand — which means a matcher takes effect from the
+/// Reading the file takes the job's layers (`Backend.readFile`), and this runs in the log path
+/// under `mu`: blocking output on a read would stall the live feed. So a path is queued here and
+/// loaded between steps, where the backend is at hand — which means a matcher takes effect from the
 /// *next* step rather than part-way through the one that registered it. In practice that is
 /// where it is wanted: `setup-node` registers tsc's matcher in its own step and the compiler
 /// runs in a later one. SPEC.md §9 records the difference.
