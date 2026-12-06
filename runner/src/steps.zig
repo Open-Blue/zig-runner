@@ -1341,7 +1341,7 @@ fn runStep(
     var plain: std.ArrayList(job_mod.EnvVar) = .empty;
     var secret: std.ArrayList(SecretRef) = .empty;
     x.splitStepEnv(step_env, &plain, &secret) catch {
-        const msg = try std.fmt.allocPrint(arena, "Dagger could not register a secret: {s}", .{
+        const msg = try std.fmt.allocPrint(arena, "The runner could not hold a secret for this step: {s}", .{
             x.err_msg,
         });
         try failStep(ev, x.sh, x.observer, step, res, num, msg, coe);
