@@ -7,7 +7,7 @@
 (*                                                                         *)
 (* The native layer store's locking protocol at the level of system calls *)
 (* (runner/src/native/Store.zig, its callers in Backend.zig and layers.zig; *)
-(* docs/native-backend.md, P2).  proofs/Runner/Native.lean treats a store  *)
+(* docs/native-backend.md, P2).  The step cache's design treats a store    *)
 (* operation as one step on whole entries; this module is what lets it:    *)
 (* the flocks, the temporary and dead names, the renames, the half-removed *)
 (* trees and the processes that die between any two system calls.         *)

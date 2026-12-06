@@ -3507,7 +3507,7 @@ fn layerName(b: *Backend, kind: u8) ![]const u8 {
 }
 
 /// The key of an exec of `script` on the stack as it is, in P8's format (`Store.KeyHasher`):
-/// the model's `Key = parent · script · stable env` (proofs/Runner/Model.lean, `keyOf`). Null
+/// `Key = parent · script · stable env` (docs/native-backend.md, P8). Null
 /// without the store, or when the stack's top is not in it (a step that always runs, or failed,
 /// or was not published, a Docker action's step, a JavaScript action's mount points): nothing
 /// after such a layer is replayed or published, as under Dagger a new parent makes every later

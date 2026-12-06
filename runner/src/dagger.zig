@@ -743,8 +743,8 @@ pub const Options = struct {
     trusted: bool = false,
     /// Give a step that did not name a run-specific value `volatile_sentinel` instead of the real
     /// one, and `withheld_event` instead of the event payload. On by default: without it, such a step is replayed with an
-    /// earlier run's value, which proofs/Runner/Enforce.agda shows is the one hypothesis behind
-    /// step caching that the runner can discharge rather than assume.
+    /// earlier run's value: withholding it discharges the one hypothesis behind step caching that
+    /// the runner can discharge rather than assume (docs/SPEC.md).
     /// `RUNNER_ENFORCE_VOLATILE=false` restores GitHub's behaviour for a workflow that needs it.
     enforce_volatile: bool = true,
     /// Reuse unchanged steps' results across runs (see `volatile_env`). The runner turns this on
@@ -2666,8 +2666,8 @@ pub const volatile_env = [_][]const u8{
 /// key and cannot vary; and it is visible, so a step that prints it says so in its log.
 ///
 /// This is a deliberate divergence from GitHub's runner, which always sets the real values. See
-/// docs/SPEC.md "Where this runner differs from GitHub's" and proofs/Runner/Enforce.agda, which is
-/// why it is sound: an unmarked step's input becomes a function of its cache key.
+/// docs/SPEC.md "Where this runner differs from GitHub's" for why it is sound: an unmarked step's
+/// input becomes a function of its cache key.
 pub const volatile_sentinel = "zig-runner-withheld";
 
 /// What a replayable step finds at GITHUB_EVENT_PATH instead of the event payload: the payload

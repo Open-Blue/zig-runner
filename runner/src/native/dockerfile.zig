@@ -12,7 +12,7 @@
 //! (`contextDigest`). An instruction that changes only the config gets a key and no layer, so a
 //! later `RUN` that sees it is keyed on it. `build` makes the layers that are not in the store
 //! yet (`layers.zig`): `COPY` and `ADD` by the runner, `RUN` through `Runner`, the sandbox.
-//! Every preimage is in P8's format (proofs/Runner/Native.lean, `encBuild`).
+//! Every preimage is in P8's format (docs/native-backend.md, P8).
 //!
 //! Multi-stage builds are a chain of builds: a stage that starts `FROM` an earlier one continues
 //! its keys, and `COPY --from` a stage is keyed on that stage's final key, so a

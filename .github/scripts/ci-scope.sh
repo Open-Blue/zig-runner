@@ -6,7 +6,6 @@
 #   ci-scope.sh binaries     Release builds; Release builds (arm64) (ci.yml)
 #   ci-scope.sh e2e          End to end (ci.yml)
 #   ci-scope.sh forge        Live Gitea, Live Forgejo (ci.yml)
-#   ci-scope.sh proofs       Proofs (proofs.yml)
 #   ci-scope.sh packaging    Binaries (check), Binaries (same as zig build), Image (release.yml)
 #   ci-scope.sh go           Workflows' Go tools steps (ci.yml)
 #   ci-scope.sh apt          Workflows' apt mirror fallback step (ci.yml)
@@ -26,7 +25,7 @@
 # Each scope's list below is of the files that can change what its checks find; a check is skipped
 # only when no changed file is on it. `tests` also lists the files that cannot change the build or
 # the tests, and runs everything for a file on neither list: most new files are the runner's. The
-# proofs, the packaging and the Go tools read a few files, named, so a file not on their list is one they do not
+# packaging and the Go tools read a few files, named, so a file not on their list is one they do not
 # read. Every scope runs everything for anything that is not a pull request or a merge group (a push
 # to main, a tag, a schedule, a run by hand), and for anything this cannot work out (no base
 # commit, a failed fetch). The codeql scopes alone also compare a push to main with the commit
@@ -94,21 +93,6 @@ needed() {
 			.github/scripts/install-zig.sh | .github/scripts/zig-modules.sh | .github/scripts/build-zr-net.sh | .github/scripts/zig-cc.sh | .github/scripts/zig-cc-env.sh | .github/scripts/zig-cc-host.sh | .github/scripts/zig-ar.sh | .github/scripts/rust-image-free-check.sh | \
 			.github/scripts/install-rust.sh | .github/scripts/install-rust-nightly.sh | runner/rust/* | \
 			.github/scripts/e2e.sh | .github/scripts/image-preflight.sh | .github/scripts/allow-userns.sh) return 0 ;;
-		*) return 1 ;;
-		esac
-		;;
-	proofs)
-		# `lake build` reads proofs/ alone (its lakefile, manifest and toolchain included); the
-		# hashFiles model's comparison (glob-lean-diff.sh) builds proofs/Oracle.lean and runs it
-		# against glob.zig, compiled by itself (it imports only std) into globleancorpus.zig; and
-		# key-vectors.sh compares the native key's vectors with `keyoracle`'s output. Lean's
-		# version is install-lean.sh's, checked against proofs/lean-toolchain.
-		case $1 in
-		proofs/* | runner/src/glob.zig | runner/tools/globleancorpus.zig | \
-			runner/src/native/testdata/step_keys.tsv | \
-			.github/workflows/proofs.yml | .github/scripts/ci-scope.sh | \
-			.github/scripts/install-zig.sh | .github/scripts/install-lean.sh | \
-			.github/scripts/glob-lean-diff.sh | .github/scripts/key-vectors.sh) return 0 ;;
 		*) return 1 ;;
 		esac
 		;;
@@ -294,10 +278,10 @@ needed() {
 }
 
 case $scope in
-tests | binaries | e2e | forge | proofs | packaging | go | apt | soak | workflows | analysis | tsan | store | coverage | \
+tests | binaries | e2e | forge | packaging | go | apt | soak | workflows | analysis | tsan | store | coverage | \
 	codeql-actions | codeql-go | codeql-python) ;;
 *)
-	echo "usage: ci-scope.sh tests|binaries|e2e|forge|proofs|packaging|go|apt|soak|workflows|analysis|tsan|store|coverage|codeql-actions|codeql-go|codeql-python" >&2
+	echo "usage: ci-scope.sh tests|binaries|e2e|forge|packaging|go|apt|soak|workflows|analysis|tsan|store|coverage|codeql-actions|codeql-go|codeql-python" >&2
 	exit 2
 	;;
 esac

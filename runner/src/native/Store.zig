@@ -1,7 +1,7 @@
 //! The native backend's layer store (docs/native-backend.md, P2): the layers steps left, kept
 //! between jobs under the key of what made them, so a step whose inputs are unchanged since an
 //! earlier job is replayed instead of run. It stands where BuildKit's cache stood for the Dagger
-//! backend, and keeps the model's key (proofs/Runner/Model.lean, `keyOf`): a step's key is its
+//! backend, and keeps the step cache's key (docs/native-backend.md, P8): a step's key is its
 //! parent's key, its script and its stable environment, never the volatile variables or the
 //! mounts' content.
 //!
@@ -83,12 +83,12 @@ pub fn hex(k: Key) [2 * Sha256.digest_length]u8 {
 /// finds none of the layers an older one left (`collect` removes them, as not whole).
 pub const store_format = "zig-runner native store 5";
 
-/// What a key is of (P8's tag, proofs/Runner/Native.lean): a job's base, a step's container (a
+/// What a key is of (P8's tag, docs/native-backend.md): a job's base, a step's container (a
 /// `run:` step's exec, or a checkout's fetch), or one keyed on what a step produced.
 pub const Tag = enum(u64) { base = 0, step = 1, output_keyed = 2 };
 
-/// A key, from its preimage as P8 fixes it (proofs/Runner/Native.lean, `stepPreimage`; test
-/// vectors in P8's `native/testdata/step_keys.tsv`): the tag as a u64, then the parent's key, the
+/// A key, from its preimage as P8 fixes it (docs/native-backend.md, P8; test vectors in
+/// `native/testdata/step_keys.tsv`): the tag as a u64, then the parent's key, the
 /// script's text, the count of stable bindings and each name and value (`core`), every field
 /// prefixed with its length as a u64, little-endian, so two different lists of fields never hash
 /// alike. What the runner adds to P8's model (who runs it, where, the files kept) follows the
@@ -2354,7 +2354,7 @@ pub fn treeDigest(arena: Allocator, io: std.Io, p: []const u8, depth: Depth, ids
 }
 
 /// `treeDigest`, with its preimage written to `bytes` when given: P8's layer vectors
-/// (`key_vectors.zig`) check it against the model's (proofs/Runner/Native.lean, `walkPreimage`).
+/// (`key_vectors.zig`) check it against the fixed vectors in `testdata/step_keys.tsv`.
 pub fn treeDigestTo(
     arena: Allocator,
     io: std.Io,

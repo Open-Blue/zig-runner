@@ -121,7 +121,6 @@ src/sink.zig	47017f6905872bf8	s.flush() catch {};
 src/yaml.zig	2575e611ef33ef49	const n = std.unicode.utf8Encode(@intCast(cp), &enc) catch unreachable;
 src/zig_release.zig	f3b032d75b879c37	const pk = minisign.PublicKey.parse(public_key) catch unreachable;
 tools/exprcorpus.zig	79bdabb2a1be65b6	defer out.flush() catch {};
-tools/globleancorpus.zig	79bdabb2a1be65b6	defer out.flush() catch {};
 tools/hashfilescorpus.zig	79bdabb2a1be65b6	defer out.flush() catch {};
 tools/hotbench.zig	79bdabb2a1be65b6	defer out.flush() catch {};
 tools/hpackcorpus.zig	79bdabb2a1be65b6	defer out.flush() catch {};

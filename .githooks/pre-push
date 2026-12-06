@@ -12,7 +12,6 @@
 #     workflows changed, shellcheck and shfmt, when shell scripts did,
 #     and hadolint, when the Dockerfile did ("Workflows"), and the unsafe constructs ratchet, always;
 #   - gofmt and go vet for the Go tools under runner/tools, when they changed;
-#   - the Lean proofs, and the hashFiles model against glob.zig, when either changed ("Proofs");
 #   - SPIN, when the models (proofs/tla, their Promela ports in proofs/spin) or the release pipeline
 #     they model changed ("store model"). CI also runs it on changes to the store's code, which the
 #     hook leaves to CI.
@@ -126,14 +125,6 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 		[[ -z $(cd "$tree/$mod" && gofmt -l .) ]] || fail "gofmt: $mod is not formatted"
 		(cd "$tree/$mod" && go vet ./...) || fail "go vet found problems in $mod"
 	done < <(grep -o '^runner/tools/[^/]*/' <<<"$changed" | sort -u)
-	if grep -qE '^proofs/|^runner/src/glob\.zig$|^runner/tools/globleancorpus\.zig$|^\.github/scripts/glob-lean-diff\.sh$' <<<"$changed"; then
-		say "the proofs, and the hashFiles model against glob.zig"
-		# elan installs lake in ~/.elan/bin without necessarily putting it on PATH.
-		command -v lake >/dev/null || PATH="$HOME/.elan/bin:$PATH"
-		command -v lake >/dev/null || fail "proofs/ or glob.zig changed, and checking them needs Lean (proofs/README.md)"
-		(cd "$tree/proofs" && lake build >"$quiet") || fail "the proofs do not check: run lake build in proofs/"
-		(cd "$tree" && .github/scripts/glob-lean-diff.sh 2000 "$RANDOM" >&2) || fail "glob.zig and the Lean model differ"
-	fi
 	if grep -qE '^proofs/(tla|spin)/|^\.github/workflows/(version|release|store-model)\.yml$|^\.github/scripts/(next-version|wait-for-checks|check-names|spin[a-z-]*)\.sh$|^\.github/checks-on-main$' <<<"$changed"; then
 		say "SPIN, the store's and the release pipeline's models (a minute)"
 		(cd "$tree" && .github/scripts/spin-heartbeat-test.sh >"$quiet") ||

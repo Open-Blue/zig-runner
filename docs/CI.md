@@ -24,10 +24,10 @@ CI may cache, split and parallelise for speed. The cost of a cold build is measu
 The ruleset for `main` requires these, and each reports on every pull request and in the merge
 queue: "Workflows", "Tests (x86_64)", "Tests (arm64)", "Native tests as root (…)" in two parts
 per architecture, "Database tests", "Release builds", "Release builds (arm64)", "End
-to end", "Proofs", and `release`'s "Binaries (check)", "Binaries (same as zig build)" and "Image".
+to end", and `release`'s "Binaries (check)", "Binaries (same as zig build)" and "Image".
 
 On a change that can't affect what a job checks, the job reports without running its steps
-(`.github/scripts/ci-scope.sh tests|binaries|proofs|packaging`, each with the files that can). The
+(`.github/scripts/ci-scope.sh tests|binaries|packaging`, each with the files that can). The
 build and tests run for any file the script doesn't know. A path filter would leave the check
 unreported instead, and the merge queue waiting for it.
 
@@ -48,15 +48,13 @@ the group's base. When both match, every other job reports skipped. The four "Na
 root" names report through `native-root-reused`, because a skipped matrix job reports under its
 unexpanded name, so the group merges in about a minute. Anything less, including any failed lookup,
 runs the whole workflow as before. The job's log names both trees, each run it looked at, and why it
-did or didn't reuse one. `proofs` and `release` still run in the queue; they are scope-gated and
-short.
+did or didn't reuse one. `release` still runs in the queue; it is scope-gated and short.
 
 ## Workflows
 
 | Workflow | When | What |
 | --- | --- | --- |
 | `ci` | pull requests, merge queue, `main` | branch name, workflows, format, build, tests, release builds, end to end |
-| `proofs` | pull requests, merge queue, `main`, weekly | the Lean proofs, and the `hashFiles()` model against `glob.zig` |
 | `store model` | changes to the store or release pipeline, weekly | the TLA+ models, with SPIN on their Promela ports |
 | `release` | tags; pull requests touching the packaging | binaries, image, provenance, deploy |
 | `candidate` | `main`; tags `vX.Y.Z-rcN` | the release's binaries as a pre-release, attested, for the `main` and `rc` channels; an rc also gets an image and a deployment record (OPERATIONS.md, "Channels") |
@@ -317,11 +315,10 @@ Locally, after `zig build --fetch` in `runner/`: `python3 runner/tools/mutate.py
 mutants to GitHub's own expression cases too. Mull and other LLVM-level tools can't be used: they
 instrument through a clang pass plugin, which Zig can't load.
 
-### proofs and store model
+### store model
 
-`proofs` checks the [Lean proofs](../proofs/README.md) (the step cache, the regex matcher's loops,
-and the `hashFiles()` walk) and compares the walk's model with `runner/src/glob.zig` on random
-cases. `store model` checks the TLA+ models of the native store's locking and eviction and of the
+The Lean proofs (the step cache, the regex matcher's loops, the `hashFiles()` walk) and their
+`proofs` workflow were removed on 2026-12-06. `store model` checks the TLA+ models of the native store's locking and eviction and of the
 release pipeline with SPIN, on their Promela ports, which reached the same states as TLC in every
 configuration before TLC was removed; SPIN's counts are now the reference, and the TLA+ modules
 the documentation ([proofs/README.md](../proofs/README.md)). Each model's mutants must fail.

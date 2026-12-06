@@ -7,9 +7,8 @@ name: store model
 # documentation. Their safety and liveness must hold, and each mutant (the code with one guard
 # taken away) and finding must fail. SPIN is Ubuntu's package, pinned below. On pull requests and
 # pushes to main that touch the store, its callers,
-# the release's workflows and scripts, or the models, and weekly with the proofs. Not a required
-# check, so a path filter is enough (proofs.yml needs ci-scope.sh because it is one), and the merge
-# queue does not run it.
+# the release's workflows and scripts, or the models, and weekly. Not a required check, so a path
+# filter is enough (a required one needs ci-scope.sh), and the merge queue does not run it.
 
 on:
   push:
@@ -52,7 +51,7 @@ on:
       - .github/scripts/spin.sh
       - .github/scripts/apt-pinned.sh
   schedule:
-    - cron: "41 5 * * 1" # Mondays, 05:41 UTC, with proofs.yml
+    - cron: "41 5 * * 1" # Mondays, 05:41 UTC
   workflow_dispatch:
 
 permissions: {}
