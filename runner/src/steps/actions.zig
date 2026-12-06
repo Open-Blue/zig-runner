@@ -37,15 +37,11 @@ const fakeStep = @import("testing.zig").fakeStep;
 const envValue = @import("testing.zig").envValue;
 const fake_child = @import("testing.zig").fake_child;
 const base_answer = @import("testing.zig").base_answer;
-const exec = @import("testing.zig").exec;
-const execFc = @import("testing.zig").execFc;
 const testStep = @import("testing.zig").testStep;
 const testJob = @import("testing.zig").testJob;
 const treeAnswer = @import("testing.zig").treeAnswer;
 const fileAnswer = @import("testing.zig").fileAnswer;
 const usesStep = @import("testing.zig").usesStep;
-const braceBalanced = @import("testing.zig").braceBalanced;
-const expectSecretOnlyInSetSecret = @import("testing.zig").expectSecretOnlyInSetSecret;
 
 const Allocator = std.mem.Allocator;
 

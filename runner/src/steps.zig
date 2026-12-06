@@ -13,7 +13,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const job_mod = @import("job.zig");
 const sink = @import("sink.zig");
-const redact = @import("redact.zig");
 const broker = @import("github/broker.zig");
 const build_version = @import("version.zig");
 const expr = @import("expr.zig");
@@ -51,11 +50,8 @@ const oci_layer = @import("native/oci/layer.zig");
 const fake_child = @import("steps/testing.zig").fake_child;
 const base_answer = @import("steps/testing.zig").base_answer;
 const exec = @import("steps/testing.zig").exec;
-const execFc = @import("steps/testing.zig").execFc;
 const testStep = @import("steps/testing.zig").testStep;
 const testJob = @import("steps/testing.zig").testJob;
-const fileAnswer = @import("steps/testing.zig").fileAnswer;
-const treeAnswer = @import("steps/testing.zig").treeAnswer;
 const usesStep = @import("steps/testing.zig").usesStep;
 const braceBalanced = @import("steps/testing.zig").braceBalanced;
 const expectSecretOnlyInSetSecret = @import("steps/testing.zig").expectSecretOnlyInSetSecret;
@@ -3134,38 +3130,6 @@ test "a cancel during a pause still stops the step, whatever the pause has added
     try std.testing.expectEqual(@as(u32, 1), f.aborted);
     try std.testing.expectEqual(Watch.Interrupt.cancelled, w.end());
 }
-
-/// A session that answers the base, then holds the next query (a step's exec) until `abort`.
-/// One at a time (a file's state, so no cast is needed to find it): the test that uses it resets it.
-const HoldingSession = struct {
-    var sent: std.atomic.Value(u32) = .init(0);
-    var holding: std.atomic.Value(bool) = .init(false);
-    var aborted: std.atomic.Value(u32) = .init(0);
-
-    fn reset() void {
-        sent.store(0, .release);
-        holding.store(false, .release);
-        aborted.store(0, .release);
-    }
-
-    fn send(_: *anyopaque, _: Allocator, _: []const u8, _: usize) anyerror![]const u8 {
-        if (sent.fetchAdd(1, .acq_rel) == 0) return base_answer;
-        holding.store(true, .release);
-        defer holding.store(false, .release);
-        while (aborted.load(.acquire) == 0) std.testing.io.sleep(.fromMilliseconds(5), .awake) catch return error.Canceled;
-        return error.QueryAborted;
-    }
-
-    fn abort(_: *anyopaque) bool {
-        if (!holding.load(.acquire)) return false;
-        _ = aborted.fetchAdd(1, .acq_rel);
-        return true;
-    }
-
-    fn transport(ctx: *anyopaque) Transport {
-        return .{ .ptr = ctx, .sendFn = send, .abortFn = abort };
-    }
-};
 
 /// Ends a pause `after_ms` on, as `Admission.thaw` does once the steps are thawed.
 fn endPauseAfter(pool: *admission.Admission, slot: usize, after_ms: i64) void {
