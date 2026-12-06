@@ -302,6 +302,8 @@ seed_layers: std.ArrayList([]const u8) = .empty,
 seed_ids: std.ArrayList([]const u8) = .empty,
 /// Tests: the Zig cache seed's build, in place of downloading and running a Zig release.
 test_seed_script: ?[]const u8 = null,
+/// Tests: see `Config.test_exec`.
+test_exec: ?TestExec = null,
 /// How long a new named volume's filling from the image may take (`seedVolume`); tests shorten it.
 volume_seed_limit_ms: u64 = volumes.seed_limit_ms,
 /// Tests: the filling's script, in place of `cp -a`.
@@ -446,6 +448,24 @@ pub const Config = struct {
     /// Tests: the host's resolver file a root runner's jobs get theirs from (`net.jobResolver`),
     /// instead of the host's own (`net.resolv_paths`).
     test_resolv_conf: []const u8 = "",
+    /// Tests of the steps code (`steps/testing.zig`'s `FakeExec`): every exec is answered by it
+    /// instead of run in a sandbox, so those tests run where no sandbox can be made.
+    test_exec: ?TestExec = null,
+};
+
+/// What answers a job's execs in tests (`Config.test_exec`): given the exec's argv and env and
+/// the directory of the layer it would write, it sends the exec's output to `out` and writes
+/// into the layer what the exec would have.
+pub const TestExec = struct {
+    ptr: *anyopaque,
+    runFn: *const fn (
+        ptr: *anyopaque,
+        arena: Allocator,
+        argv: []const []const u8,
+        env: []const []const u8,
+        layer: []const u8,
+        out: sandbox.Output,
+    ) anyerror!sandbox.Ended,
 };
 
 /// One layer of the job's overlay.
@@ -752,6 +772,9 @@ fn servicesUnsupported(job: job_mod.Job, cfg: Config) ?[]const u8 {
 /// runner, it also makes the network's NAT rules (`net.natRules`) and checks the jobs' ids and
 /// subnet against the host's.
 pub fn usable(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config) ?[]const u8 {
+    // A fake's execs need no sandbox (`Config.test_exec`), nor the probe's cache, which is the
+    // process's and other tests' too.
+    if (cfg.test_exec != null) return null;
     probe_mu.lockUncancelable(io);
     defer probe_mu.unlock(io);
     const now = std.Io.Clock.awake.now(io).toMilliseconds();
@@ -1113,6 +1136,7 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
         .idmapped_min_entries = cfg.idmapped_min_entries,
         .gate = cfg.gate,
         .test_seed_script = cfg.test_seed_script,
+        .test_exec = cfg.test_exec,
         .volume_seed_limit_ms = cfg.test_volume_seed_limit_ms orelse volumes.seed_limit_ms,
         .test_volume_seed = cfg.test_volume_seed,
         .images_dir = cfg.images,
@@ -3310,6 +3334,11 @@ fn runIn(
     const upper = if (new_layer) try b.layerName('L') else "BU";
     const upper_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ b.dir, upper });
     try std.Io.Dir.cwd().createDirPath(b.io, upper_path);
+    if (b.test_exec) |t| {
+        const ended = try t.runFn(t.ptr, arena, argv, env, upper_path, out);
+        if (new_layer) try b.pushLayer(upper, upper_path, idmapped);
+        return ended;
+    }
     const base_id = b.idBase();
     const netns = b.networkPath() catch return .{
         .code = 1,
@@ -3370,11 +3399,14 @@ fn runIn(
         .container_opts = b.sandbox_opts,
     }, &b.running, out);
     b.timings.helper(arena, ended.helper, ended.spawned, ended.ended);
-    if (new_layer) {
-        try b.layers.append(arena, .{ .name = upper, .path = upper_path, .canonical = idmapped });
-        b.layers_pushed += 1;
-    }
+    if (new_layer) try b.pushLayer(upper, upper_path, idmapped);
     return ended;
+}
+
+/// The layer an exec wrote (`runIn`), now the job's top.
+fn pushLayer(b: *Backend, name: []const u8, path: []const u8, canonical: bool) !void {
+    try b.layers.append(b.arena, .{ .name = name, .path = path, .canonical = canonical });
+    b.layers_pushed += 1;
 }
 
 /// The fewest entries (files, directories, anything) a step's layer must be expected to hold for
