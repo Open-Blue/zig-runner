@@ -1,3 +1,0 @@
-kind: Security
-body: A Docker action's Dockerfile ADD of a URL no longer connects to loopback, link-local, cloud metadata addresses (169.254.169.254, fd00:ec2::254, 100.100.100.200, 168.63.129.16), the runner's own job network or the host's Docker bridges, and by default not to private ranges (RFC1918, CGNAT, unique-local; RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1 allows those). The check is on the address each redirect hop connects to, so 127.1, 2130706433 and IPv4-mapped or NAT64 forms are refused too. Through HTTP(S)_PROXY an ADD by name fails closed unless RUNNER_NATIVE_ADD_VIA_PROXY=1
-time: 2026-12-02T21:03:00.025728546-05:00

@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'The shard runner''s own tests compile again: their Run is built with the field #699 added (main''s Pi compile failed on it)'
-time: 2026-12-05T20:20:32.209342383-05:00

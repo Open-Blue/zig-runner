@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'A test that runs longer than 5 minutes is named in the test log (ZIG_TEST_STALL_S sets the limit): a CI job cut off at its time limit used to show nothing of the test it waited on'
-time: 2026-12-05T19:16:14.00346238-05:00

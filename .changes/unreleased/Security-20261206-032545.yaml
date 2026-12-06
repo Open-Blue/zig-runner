@@ -1,3 +1,0 @@
-kind: Security
-body: 'osv-scanner ignores GHSA-c859-jr93-m5j4 (minimatch.escape) in the hashfilesdiff test reference, with the reason: neither it nor @actions/glob 0.7.0 calls minimatch.escape(), and it never ships'
-time: 2026-12-06T03:25:45.03392169-05:00

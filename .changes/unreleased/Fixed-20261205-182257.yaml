@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'runner inspect shows only a URL''s scheme and host: user info, a query or fragment after the host, and a query in a string with no scheme are no longer printed'
-time: 2026-12-05T18:22:57.759076844-05:00

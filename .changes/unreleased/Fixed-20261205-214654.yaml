@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'Tests: the live feed''s stalled-peer fixture counts the queue as full only once a send waited its whole limit and the queue is still exactly full, so a writer that took more after it filled no longer fails the send-limit test'
-time: 2026-12-05T21:46:54.55823855-05:00

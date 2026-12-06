@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'A cancel that arrives while a log line is written is no longer lost: the cancelled task still stops at its next wait, the line stays in the job''s log and on the console for the next flush, and the job''s log spool stays on'
-time: 2026-12-05T18:41:38.510921481-05:00

@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'Native Docker API: when a job''s socket path is longer than a unix address holds and its directory cannot be opened, the job log now names the directory''s failure (FileNotFound or AccessDenied) instead of NameTooLong, and a client connecting there gets a refused connection, as for a short path'
-time: 2026-12-05T17:26:27.45937781-05:00

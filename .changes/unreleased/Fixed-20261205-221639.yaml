@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'Tests: the native services test runs postgres 19 (was 18), and takes each image tag from the directory native-service-images.sh fills, so an image bump there needs no edit in the test'
-time: 2026-12-05T22:16:39.18186576-05:00

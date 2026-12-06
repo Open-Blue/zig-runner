@@ -1,3 +1,0 @@
-kind: Fixed
-body: The nightly memory soak decided a real growth of anonymous memory (about 6 KiB per job, 21 KiB per container job, measured over 250 jobs) by the Theil-Sen slope of its last 15 samples, so it passed or failed by chance; it now runs 135 jobs, leaves out the first 60, fits three whole cycles, refuses --jobs not above --warmup, and prints the largest one-job step and the growth per job shape
-time: 2026-12-05T03:26:11.154583012-05:00

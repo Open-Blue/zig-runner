@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'Network-library hardening from the R6 review: a failed TLS handshake or proxy is retried like other transient errors for the results service''s calls; a server''s handshake_failure, protocol_version or insufficient_security TLS alert is a protocol failure that is not retried (other alerts still are), and the dead TlsAlert names are gone from the fetch retry; a roots reload that fails keeps the roots already held and no longer reads the bundle while holding the lock; tarball downloads give up a body that sends nothing for 60 s (retried) instead of waiting for the 15 minutes; a redirect''s own body is read for 2 s at most; and the live feed accepts wss:// URLs only'
-time: 2026-12-01T09:11:24.288898579-05:00

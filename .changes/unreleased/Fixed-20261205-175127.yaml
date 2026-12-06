@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'CI: two jobs repairing a bad Zig tree in a self-hosted pool''s tool cache at the same time no longer delete the tree one of them runs (the moved-aside tree is kept when it is whole), the job log says which repair happened, and kept trees and the work of killed jobs are removed a day later'
-time: 2026-12-05T17:51:27.653937171-05:00

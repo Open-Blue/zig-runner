@@ -1,3 +1,0 @@
-kind: Added
-body: 'docs: a research spike on eBPF and kernel hardening (cgroup stats in job logs, a cgroup-BPF egress backstop, Landlock), with a recommended order'
-time: 2026-12-05T01:36:41.711306419-05:00
