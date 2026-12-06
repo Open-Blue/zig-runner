@@ -7980,9 +7980,13 @@ test "a native container job's GITHUB_PATH goes in front of the container's own 
     // As actions/runner's ContainerStepHost: `-e PATH="<GITHUB_PATH directories>:<the
     // container's PATH>"`, after the step's env and GITHUB_ENV's.
     var job = testJob(&.{
-        testStep("echo /a >> \"$GITHUB_PATH\"; echo /b >> \"$GITHUB_PATH\""),
-        testStep("echo PATH=/from-github-env >> \"$GITHUB_ENV\"; echo second=$PATH"),
-        testStep("echo third=$PATH"),
+        // A PATH from GITHUB_ENV with no GITHUB_PATH entry yet: the step's own (a bare `-e PATH`).
+        testStep("echo PATH=/from-github-env:/usr/bin:/bin >> \"$GITHUB_ENV\""),
+        testStep("echo second=$PATH; echo /a >> \"$GITHUB_PATH\""),
+        // GITHUB_PATH alone: the container's own PATH under it, not the earlier GITHUB_ENV one.
+        testStep("echo third=$PATH; echo /b >> \"$GITHUB_PATH\"; echo PATH=/again:/usr/bin:/bin >> \"$GITHUB_ENV\""),
+        // GITHUB_PATH with a PATH from GITHUB_ENV: the container's own PATH under them too.
+        testStep("echo fourth=$PATH"),
     });
     job.container = .{ .name = "", .image = .{ .lit = try server.image(arena, "test/img:1") } };
     var env: std.process.Environ.Map = .init(arena);
@@ -7997,8 +8001,9 @@ test "a native container job's GITHUB_PATH goes in front of the container's own 
     errdefer std.debug.print("{s}\n", .{text});
     try std.testing.expect(res.succeeded);
     try std.testing.expect(std.mem.indexOf(u8, text, "Engine: native") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "second=/b:/a:/usr/bin:/bin\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "third=/b:/a:/usr/bin:/bin\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "second=/from-github-env:/usr/bin:/bin\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "third=/a:/usr/bin:/bin\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fourth=/b:/a:/usr/bin:/bin\n") != null);
 }
 
 test "a container job on the native backend: its image pulled with its credentials, its env, no Dagger" {
