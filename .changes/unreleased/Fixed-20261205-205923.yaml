@@ -1,0 +1,3 @@
+kind: Fixed
+body: A live-feed test that fails before it closes the feed now fails at once instead of hanging the test run (it held CI's Database tests job to its time limit)
+time: 2026-12-05T20:59:23.57351421-05:00
