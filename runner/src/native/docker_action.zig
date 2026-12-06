@@ -336,7 +336,7 @@ pub fn run(
         .fc_all = .{ .contents = try combined(arena, layer, fc) },
     }, .{}, &answer.writer);
     const data = try std.json.parseFromSliceLeaky(std.json.Value, arena, answer.written(), .{});
-    return try x.collect(num, data, .{ .doc = "", .at = 0 });
+    return try x.collect(num, data);
 }
 
 /// Gives everything the step's layer holds under `shared` (a directory the container shares with

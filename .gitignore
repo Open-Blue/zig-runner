@@ -53,7 +53,6 @@ runner/prebuilt/
 runner/tools/exprdiff/exprdiff
 runner/tools/gitea-jobdiff/gitea-jobdiff
 runner/tools/hashfilesdiff/hashfilesdiff
-runner/tools/hpackdiff/hpackdiff
 runner/tools/regexdiff/regexdiff
 runner/tools/rsadiff/rsadiff
 runner/tools/yamldiff/yamldiff

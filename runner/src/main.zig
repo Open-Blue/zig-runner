@@ -113,7 +113,6 @@ comptime {
     _ = @import("trust.zig");
     _ = @import("steps.zig");
     _ = @import("steps/output_keys.zig");
-    _ = @import("hpack.zig");
     _ = @import("loop.zig");
     _ = @import("loop/job.zig");
     _ = @import("loop/exchange.zig");

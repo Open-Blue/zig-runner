@@ -1849,10 +1849,10 @@ test "the built-in checkout fetches from the instance with the task's own GITHUB
         token = sv.value;
     };
     try testing.expect(token.len > 0);
-    const q = try @import("../steps/checkout.zig").query(arena, j, .{}, "SECRET-REF");
-    try testing.expect(std.mem.indexOf(u8, q.doc, "git(url:\"http://127.0.0.1:3300/zradmin/probe.git\",httpAuthUsername:\"x-access-token\",httpAuthToken:\"SECRET-REF\"") != null);
+    const f = try @import("../steps/checkout.zig").describe(arena, j, .{});
+    try testing.expectEqualStrings("http://127.0.0.1:3300/zradmin/probe", f.url);
     // The ref the run is for, and the trust decision's workflow ref made from it.
-    try testing.expect(std.mem.indexOf(u8, q.doc, "commit(id:\"7e8c64e8651e05a3bad79436212252b686f34c82\")") != null);
+    try testing.expectEqualStrings("7e8c64e8651e05a3bad79436212252b686f34c82", f.want);
     try testing.expectEqualStrings("zradmin/probe/probe.yml@refs/heads/main", j.github.workflow_ref);
     const trust = @import("../trust.zig");
     try testing.expect((try trust.refusal(arena, "refs/heads/main", "push", j.github)) == null);

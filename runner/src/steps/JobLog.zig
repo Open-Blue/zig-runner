@@ -19,7 +19,6 @@ const std = @import("std");
 const job_mod = @import("../job.zig");
 const sink = @import("../sink.zig");
 const redact = @import("../redact.zig");
-const engine = @import("../engine.zig");
 const matcher = @import("../matcher.zig");
 /// commands.zig; not `commands`, which is a field of `JobLog`.
 const commands_mod = @import("../commands.zig");
@@ -539,12 +538,6 @@ fn annotateLocked(sh: *JobLog, step: u32, an: commands_mod.Annotation) void {
     sh.annotations.append(sh.arena, .{ .step = step, .an = copy }) catch {};
 }
 
-/// Appends one formatted line to `step`'s log, taking the lock `appendLocked` needs.
-pub fn appendFmt(sh: *JobLog, step: u32, comptime fmt: []const u8, args: anytype) void {
-    const text = std.fmt.allocPrint(sh.arena, fmt, args) catch return;
-    sh.appendLocked(step, text);
-}
-
 /// Masks `value` (and each of its lines) in everything logged from now on, in every sink.
 ///
 /// The set keeps them longest first, so a secret that begins with another is masked whole. It
@@ -871,11 +864,9 @@ pub fn readLogs(io: std.Io, sh: *JobLog, file: std.Io.File) void {
     }
 }
 
-/// Routes a direct session's log records to steps. Each exec is a span: its output arrives as
-/// records with the span's id, in pieces that are joined into lines here. A span belongs to the
-/// step whose `begin` marker it prints; records the engine marks verbose (a repeat of output it
-/// already logged, such as a `stdout` field's value) are skipped, as in Dagger's own progress
-/// output.
+/// Routes the output of a job's execs to steps. Each exec is a span: its output arrives as records
+/// with the span's id, in pieces that are joined into lines here. A span belongs to the step whose
+/// `begin` marker it prints.
 pub const SpanDemux = struct {
     sh: *JobLog,
     gpa: Allocator,
@@ -894,9 +885,17 @@ pub const SpanDemux = struct {
 
     pub const max_line_bytes = 1024 * 1024;
 
-    pub fn onRecord(ptr: *anyopaque, rec: engine.LogRecord) void {
+    /// A piece of an exec's output.
+    pub const Record = struct {
+        /// The exec's span ("" when the record has none).
+        span: []const u8,
+        /// 1 stdout, 2 stderr, 0 unknown.
+        stream: u8,
+        text: []const u8,
+    };
+
+    pub fn onRecord(ptr: *anyopaque, rec: Record) void {
         const d: *SpanDemux = @ptrCast(@alignCast(ptr));
-        if (rec.verbose) return;
         d.mu.lockUncancelable(d.sh.io);
         defer d.mu.unlock(d.sh.io);
         const gop = d.spans.getOrPut(d.gpa, rec.span) catch return;
@@ -932,10 +931,6 @@ pub const SpanDemux = struct {
                 span.partial.replaceRangeAssumeCapacity(0, c.at, &.{});
                 if (span.partial.items.len == 0) span.partial.clearAndFree(d.gpa);
             }
-        }
-        if (rec.eof and span.partial.items.len > 0) {
-            d.line(span, span.partial.items);
-            span.partial.clearRetainingCapacity();
         }
     }
 

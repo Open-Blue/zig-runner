@@ -137,12 +137,9 @@ pub fn start(b: *Backend, x: *Exec) !bool {
     }) catch {};
     ev.diag = "";
     const sc = try ev.scope(&.{});
-    // A `container:` job's image, pulled for the job's base (P3): said here, as on Dagger.
-    if (x.job.container) |jc| {
-        if (!try x.pullJobContainer(ls, jc)) {
-            ok = false;
-            return false;
-        }
+    // A `container:` job's image, pulled for the job's base (P3): said here, as GitHub does.
+    if (x.job.container != null) {
+        _ = try x.pullJobContainer(ls);
         if (x.job.services.len == 0) return true;
     }
     var names: std.ArrayList([]const u8) = .empty;
@@ -472,8 +469,6 @@ test "the services' names in the job's hosts file: the loopback, and only names 
 
 // --- tests ---
 
-const job_steps = @import("../steps.zig");
-const engine = @import("../engine.zig");
 const testStep = @import("../steps/testing.zig").testStep;
 const testJob = @import("../steps/testing.zig").testJob;
 

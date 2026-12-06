@@ -3,25 +3,9 @@
 
 const std = @import("std");
 const job_mod = @import("../job.zig");
-const sink = @import("../sink.zig");
-const Query = @import("../dagger/query.zig").Query;
-const fetch_retry = @import("fetch_retry.zig");
-const Transport = @import("../steps.zig").Transport;
 const Fetched = @import("../steps.zig").Fetched;
-const Outcome = @import("../steps.zig").Outcome;
-const run = @import("../steps.zig").run;
-const gql = @import("../steps.zig").gql;
-const jsonFind = @import("../steps.zig").jsonFind;
-const jsonFindString = @import("../steps.zig").jsonFindString;
 const shellQuote = @import("../steps.zig").shellQuote;
 const jobWorkspace = @import("../steps.zig").jobWorkspace;
-const FakeSession = @import("testing.zig").FakeSession;
-const fake_child = @import("testing.zig").fake_child;
-const base_answer = @import("testing.zig").base_answer;
-const exec = @import("testing.zig").exec;
-const testStep = @import("testing.zig").testStep;
-const testJob = @import("testing.zig").testJob;
-const braceBalanced = @import("testing.zig").braceBalanced;
 
 const Allocator = std.mem.Allocator;
 
@@ -36,85 +20,6 @@ pub fn isSha(s: []const u8) bool {
 
 /// The time checked-out files get: 2000-01-01 00:00 UTC (see `query`).
 pub const mtime: i64 = 946684800;
-
-/// The query that resolves a checkout to a Directory id, or null with a reason. `auth`: a Dagger
-/// secret holding the job's GITHUB_TOKEN, sent as GitHub expects a token over HTTPS (user
-/// `x-access-token`), so private repositories can be checked out, as actions/checkout does.
-pub fn query(
-    arena: Allocator,
-    job: job_mod.Job,
-    co: job_mod.Checkout,
-    auth: ?[]const u8,
-) !union(enum) { doc: []const u8, err: []const u8 } {
-    const repo = co.repository orelse job.github.repository;
-    if (repo.len == 0)
-        return .{ .err = "no repository to check out (the job has no github.repository)" };
-    const own = co.repository == null or std.mem.eql(u8, repo, job.github.repository);
-    const url = try std.fmt.allocPrint(
-        arena,
-        "{s}/{s}.git",
-        .{ std.mem.trimEnd(u8, job.github.server_url, "/"), repo },
-    );
-
-    var q: Query = .init(arena);
-    // The token, sent as GitHub expects one over HTTPS (user `x-access-token`).
-    const auth_user: ?[]const u8 = if (auth != null) "x-access-token" else null;
-    try q.call(
-        "git",
-        .{ .url = url, .httpAuthUsername = auth_user, .httpAuthToken = auth, .keepGitDir = true },
-    );
-    if (co.ref orelse (if (own and job.github.sha.len > 0) job.github.sha else null)) |ref| {
-        if (isSha(ref))
-            try q.call("commit", .{ .id = ref })
-        else
-            try q.call("ref", .{ .name = ref });
-    } else {
-        try q.open("head");
-    }
-    // `depth` is always sent: Dagger's default is 1, and 0 is what fetches the full history.
-    // Dagger's git gives every file the time 1970-01-01 00:00:01. Tools reject that (Python wheels
-    // are zips, which cannot hold times before 1980: "ZIP does not support timestamps before
-    // 1980"); a fixed later time keeps the tree the same from run to run, so cached steps still
-    // match. Without `submodules`, the root's entries say whether there are any to empty (see
-    // `fetch`).
-    const include_tags: ?bool = if (co.fetch_tags) true else null;
-    try q.call("tree", .{ .depth = co.fetch_depth, .includeTags = include_tags });
-    try q.call("withTimestamps", .{ .timestamp = mtime });
-    try q.leaf("id");
-    if (!co.submodules) try q.leaf("entries");
-    return .{ .doc = try q.finish() };
-}
-
-/// The tree with each submodule's directory emptied, as actions/checkout leaves them without
-/// `submodules` (Dagger's git always checks them out). The paths come from `.gitmodules`.
-fn withoutSubmodules(
-    arena: Allocator,
-    t: Transport,
-    dir: []const u8,
-    msg: *[]const u8,
-) !?[]const u8 {
-    var read: Query = .init(arena);
-    try read.call("loadDirectoryFromID", .{ .id = dir });
-    try read.call("file", .{ .path = ".gitmodules" });
-    try read.leaf("contents");
-    const data = gql(arena, t, try read.finish(), msg) catch return null;
-    const paths = try gitmodulePaths(arena, jsonFindString(data, "contents") orelse "");
-    if (paths.len == 0) return dir;
-    var q: Query = .init(arena);
-    try q.call("loadDirectoryFromID", .{ .id = dir });
-    for (paths) |p| {
-        try q.call("withoutDirectory", .{ .path = p });
-        try q.call("withNewDirectory", .{ .path = p });
-    }
-    // The new directories get the checkout's fixed time, as every other file has.
-    try q.call("withTimestamps", .{ .timestamp = mtime });
-    try q.leaf("id");
-    const out = gql(arena, t, try q.finish(), msg) catch return null;
-    return jsonFindString(out, "id") orelse {
-        msg.* = "Dagger returned no tree";
-        return null;
-    };
-}
 
 /// The `path = ...` of each submodule in a `.gitmodules` file.
 fn gitmodulePaths(arena: Allocator, text: []const u8) ![]const []const u8 {
@@ -255,48 +160,6 @@ pub fn looksLikeAuthFailure(text: []const u8) bool {
     return false;
 }
 
-pub fn fetch(
-    arena: Allocator,
-    t: Transport,
-    job: job_mod.Job,
-    co: job_mod.Checkout,
-    auth: ?[]const u8,
-    retry: *fetch_retry.Retrying,
-) !Fetched {
-    var f = try describe(arena, job, co);
-    const repo = f.repo;
-    const label = f.ref_label;
-
-    const doc = switch (try query(arena, job, co, auth)) {
-        .err => |msg| {
-            f.result = .{ .failed = msg };
-            return f;
-        },
-        .doc => |d| d,
-    };
-    var msg: []const u8 = "";
-    // The engine's git failing on the network is tried again (`fetch_retry.zig`).
-    while (true) {
-        msg = "";
-        if (gql(arena, t, doc, &msg)) |data| {
-            if (jsonFindString(data, "id")) |id| {
-                f.result = try checkedOutTree(arena, t, co, repo, data, id, &msg);
-                return f;
-            }
-            msg = "Dagger returned no tree";
-        } else |_| {
-            if (try retry.again(arena, try std.fmt.allocPrint(arena, "{s}@{s}", .{ repo, label }), msg, fetch_retry.transientText(msg))) continue;
-        }
-        break;
-    }
-    f.result = .{ .failed = try std.fmt.allocPrint(arena, "could not fetch {s}@{s}: {s}{s}", .{
-        repo, label, msg,
-        if (looksLikeAuthFailure(msg)) " (the job's GITHUB_TOKEN reads only " ++
-            "the job's own repository; another private one cannot be checked out)" else "",
-    }) };
-    return f;
-}
-
 /// What a checkout fetches and where it goes, before anything is fetched: the `Fetched` with its
 /// result still to be set. Shared with the native backend's checkout (`Backend.fetchCheckout`).
 pub fn describe(arena: Allocator, job: job_mod.Job, co: job_mod.Checkout) !Fetched {
@@ -332,38 +195,6 @@ fn gitRef(co: job_mod.Checkout, job: job_mod.Job) ?[]const u8 {
     if (co.ref) |r| return if (isSha(r)) null else r;
     if (co.repository == null and job.github.ref.len > 0) return job.github.ref;
     return null;
-}
-
-/// Whether the tree's root lists a `.gitmodules` (the query asks for `entries` only without
-/// `submodules`).
-fn hasGitmodules(data: std.json.Value) bool {
-    const es = jsonFind(data, "entries") orelse return false;
-    if (es != .array) return false;
-    for (es.array.items) |e| {
-        if (e == .string and std.mem.eql(u8, e.string, ".gitmodules")) return true;
-    }
-    return false;
-}
-
-/// The tree as checked out: `id`, or with its submodule directories emptied when the checkout did
-/// not ask for them.
-fn checkedOutTree(
-    arena: Allocator,
-    t: Transport,
-    co: job_mod.Checkout,
-    repo: []const u8,
-    data: std.json.Value,
-    id: []const u8,
-    msg: *[]const u8,
-) !@FieldType(Fetched, "result") {
-    if (co.submodules or !hasGitmodules(data)) return .{ .dir = id };
-    const dir = try withoutSubmodules(arena, t, id, msg) orelse return .{
-        .failed = try std.fmt.allocPrint(arena, "could not leave {s}'s submodules out: {s}", .{
-            repo,
-            msg.*,
-        }),
-    };
-    return .{ .dir = dir };
 }
 
 test "the checkout log names the ref as the checkout leaves it" {
@@ -405,25 +236,6 @@ test "the submodules to leave empty come from .gitmodules" {
     try std.testing.expectEqual(@as(usize, 2), paths.len);
     try std.testing.expectEqualStrings("themes/PaperMod", paths[0]);
     try std.testing.expectEqualStrings("public", paths[1]);
-}
-
-test "query picks commit, ref or head and honours fetch-depth" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const job = testJob(&.{});
-    const own = (try query(a.allocator(), job, .{}, null)).doc;
-    try std.testing.expectEqualStrings("{ git(url:\"https://github.com/o/r.git\",keepGitDir:true) { commit(id:\"0123456789012345678901234567890123456789\") { tree(depth:1) { withTimestamps(timestamp:946684800) { id entries } } } } }", own);
-    const by_ref = (try query(a.allocator(), job, .{ .ref = "refs/pull/7/merge", .fetch_depth = 0 }, null)).doc;
-    try std.testing.expectEqualStrings("{ git(url:\"https://github.com/o/r.git\",keepGitDir:true) { ref(name:\"refs/pull/7/merge\") { tree(depth:0) { withTimestamps(timestamp:946684800) { id entries } } } } }", by_ref);
-    const tags = (try query(a.allocator(), job, .{ .fetch_tags = true }, "SEC")).doc;
-    try std.testing.expect(std.mem.indexOf(u8, tags, "tree(depth:1,includeTags:true) { withTimestamps(timestamp:946684800) { id entries }") != null);
-    // With the job's GITHUB_TOKEN (a secret), as GitHub expects a token over HTTPS.
-    try std.testing.expect(std.mem.indexOf(u8, tags, "git(url:\"https://github.com/o/r.git\",httpAuthUsername:\"x-access-token\",httpAuthToken:\"SEC\",keepGitDir:true)") != null);
-    const other = (try query(a.allocator(), job, .{ .repository = "x/y", .fetch_depth = 3 }, null)).doc;
-    try std.testing.expect(std.mem.indexOf(u8, other, "x/y.git") != null and std.mem.indexOf(u8, other, "{ head { tree(depth:3)") != null);
-    var empty = job;
-    empty.github.repository = "";
-    try std.testing.expect((try query(a.allocator(), empty, .{}, null)) == .err);
 }
 
 test "a checkout gets the refs actions/checkout leaves" {
