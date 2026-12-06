@@ -1969,7 +1969,7 @@ const FakeWarm = struct {
     var took_ms: i64 = 0;
     var rose_mb: ?u64 = null;
 
-    fn warm(_: Allocator, _: std.Io, o: dagger.Options, ready: dagger.Ready, _: *[]const u8) anyerror!dagger.Warmed {
+    fn warm(_: Allocator, _: std.Io, o: dagger.Options, ready: dagger.Ready, _: *[]const u8) anyerror!@import("dagger/set_up.zig").Warmed {
         _ = calls.fetchAdd(1, .acq_rel);
         opts = o;
         if (!ready.readyFn(ready.ptr)) return error.Cancelled;

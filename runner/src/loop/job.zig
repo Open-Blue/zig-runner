@@ -21,6 +21,8 @@ const trust = @import("../trust.zig");
 const Evaluator = @import("../dagger/Evaluator.zig");
 const packageCacheScope = @import("../dagger/set_up.zig").packageCacheScope;
 const dagger = @import("../dagger.zig");
+const reused_note = @import("../dagger/JobLog.zig").reused_note;
+const native_reused_note = @import("../dagger/JobLog.zig").native_reused_note;
 const zig_release = @import("../zig_release.zig");
 const db = @import("../db.zig");
 const sink = @import("../sink.zig");
@@ -1022,7 +1024,7 @@ fn logCompleteJob(
 }
 
 /// On the runner's own console: how many steps the engine served from cache, as the step logs say
-/// (`dagger.reused_note`) — what step caching saved this job, next to what output keys cost it. A
+/// (`reused_note`) — what step caching saved this job, next to what output keys cost it. A
 /// job with a step replayed is not learned from by the memory gate (`admission.Gate.replayed`).
 pub fn reportCacheAndKeys(
     c: Runner,
@@ -1037,8 +1039,8 @@ pub fn reportCacheAndKeys(
         var it = kept.iterate(c.io, try upload.keptBuffer(c));
         while (it.next() catch null) |l| {
             if (l.step >= 1 and l.step <= job.steps.len and
-                ((it.textIs(dagger.reused_note) catch false) or
-                    (it.textIs(dagger.native_reused_note) catch false))) replayed += 1;
+                ((it.textIs(reused_note) catch false) or
+                    (it.textIs(native_reused_note) catch false))) replayed += 1;
         }
         if (replayed > 0) if (c.gate) |gate| gate.replayed();
         try c.err.print(
