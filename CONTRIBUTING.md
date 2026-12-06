@@ -13,7 +13,7 @@ You need:
 
 - The project's Zig (`minimum_zig_version` in `runner/build.zig.zon`) first on `PATH`, or
   `ZIG=/path/to/zig`.
-- Docker, for the Dagger backend and the overlayfs test run.
+- Docker, for the overlayfs test run.
 - Optional, for the hooks when the matching files change: Go (actionlint and the Go tools), python3
   with venv (zizmor), and `spin` (the store's and the release pipeline's models).
 
