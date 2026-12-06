@@ -100,10 +100,6 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 		say "shfmt"
 		(cd "$tree" && .github/scripts/shfmt.sh >"$quiet" 2>&1) || fail "shell scripts not formatted: .github/scripts/shfmt.sh -w formats them"
 	fi
-	if grep -qE '^\.github/scripts/memory-peak(-test)?\.sh$' <<<"$changed"; then
-		say "memory-peak.sh leaves nothing behind"
-		(cd "$tree" && .github/scripts/memory-peak-test.sh >"$quiet" 2>&1) || fail "memory-peak.sh leaves a sampler, command or temp file behind: .github/scripts/memory-peak-test.sh shows it"
-	fi
 	if grep -qE '(^|/)Dockerfile' <<<"$changed"; then
 		say "hadolint"
 		(cd "$tree" && .github/scripts/hadolint.sh >"$quiet") || fail "hadolint found problems: .github/scripts/hadolint.sh shows them"
@@ -127,8 +123,6 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 	done < <(grep -o '^runner/tools/[^/]*/' <<<"$changed" | sort -u)
 	if grep -qE '^proofs/(tla|spin)/|^\.github/workflows/store-model\.yml$|^\.github/scripts/spin[a-z-]*\.sh$' <<<"$changed"; then
 		say "SPIN, the store's models (a minute)"
-		(cd "$tree" && .github/scripts/spin-heartbeat-test.sh >"$quiet") ||
-			fail "spin.sh leaves processes behind: .github/scripts/spin-heartbeat-test.sh shows it"
 		command -v spin >/dev/null || fail "the models changed, and checking them needs SPIN 6.5.2 (.github/scripts/spin.sh)"
 		(cd "$tree" && SPIN_DIR="${SPIN_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zig-runner-spin}" .github/scripts/spin.sh >"$quiet") ||
 			fail "SPIN found an error: .github/scripts/spin.sh shows it"

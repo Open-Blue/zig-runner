@@ -13,7 +13,7 @@
 #
 # Writes with sudo (nothing when already root); fails if the value is not 0 afterwards. Never run
 # it on a machine you use for other things: it lifts a protection. ALLOW_USERNS_PROC_SYS (default
-# /proc/sys) and ALLOW_USERNS_SUDO (default sudo) exist for allow-userns-test.sh alone.
+# /proc/sys) and ALLOW_USERNS_SUDO (default sudo) exist to try it against fakes.
 set -euo pipefail
 
 proc=${ALLOW_USERNS_PROC_SYS:-/proc/sys}

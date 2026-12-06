@@ -8,7 +8,7 @@
 #   .github/scripts/mmap-rnd-bits.sh BITS
 #
 # The key is root's to read as well as to write (mode 0600), so it is read with sudo too. PROC_SYS
-# replaces /proc/sys, SYSCTL the write command and READ the read command (mmap-rnd-bits-test.sh).
+# replaces /proc/sys, SYSCTL the write command and READ the read command, to try it against fakes.
 set -uo pipefail
 
 bits=${1:?usage: mmap-rnd-bits.sh BITS}
