@@ -302,7 +302,7 @@ fn finish(
     while (true) {
         const n = child.stdout.?.readStreaming(io, &.{&buf}) catch |e| {
             if (e != error.Canceled) break;
-            // The task's own cancel, not the job's (`dagger.Cancel`): it stops the step, whose
+            // The task's own cancel, not the job's (`job_steps.Cancel`): it stops the step, whose
             // output and end are still to come. It is delivered once, so `run`'s caller sees it
             // only if it is delivered again, which waits until the helper is gone.
             canceled = true;
@@ -360,7 +360,7 @@ pub const Output = struct {
 };
 
 /// The helper running now, if any, for `warn` and `kill` from another task (a timeout or a cancel,
-/// through `dagger.Watch`): its lifeline, the write end of its stdin.
+/// through `job_steps.Watch`): its lifeline, the write end of its stdin.
 pub const Running = struct {
     mu: std.Io.Mutex = .init,
     lifeline: ?std.Io.File = null,

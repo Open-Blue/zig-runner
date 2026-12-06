@@ -2097,7 +2097,7 @@ pub fn jobKey(repository: []const u8, workflow_ref: []const u8, name: []const u8
 }
 
 /// `jobKey` within a trust scope: what an untrusted job took is learned apart from what a trusted
-/// job of the same name took (`dagger.packageCacheScope`, the scope the backends keep volumes
+/// job of the same name took (`job_steps.packageCacheScope`, the scope the backends keep volumes
 /// apart by). Without the scope, a fork's pull request that edits only a workflow's body, with the
 /// same file and job name, taught the heavy trusted job's estimate and run time its own tiny ones
 /// (#465). The trusted key is the one the gate always had, so the entries a persisted file already
