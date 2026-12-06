@@ -239,9 +239,6 @@ pub const FakeExec = struct {
         try f.scripts.append(f.arena, try f.arena.dupe(u8, script));
         try f.envs.append(f.arena, try f.arena.dupe([]const u8, env));
         if (std.mem.indexOf(u8, script, "git checkout -q --detach FETCH_HEAD") != null) return f.fetch(arena, script, layer, out);
-        // A look at the job's commit for a local action (`native/actions.zig`'s `readOwn`): the
-        // commit holds none, so the step reads it from the workspace.
-        if (std.mem.indexOf(u8, script, "zig-runner-preflight-") != null) return .{ .code = 3, .failure = "" };
         const all = combinedPath(script) orelse return .{ .code = 0, .failure = "" };
         if (f.next >= f.answers.len) return error.NoMoreAnswers;
         const a = f.answers[f.next];
@@ -375,13 +372,11 @@ pub fn runFaked(
     opts.native = cfg;
     opts.gpa = std.testing.allocator;
     // The runner without an engine, as it will be: what native cannot do fails, never goes to Dagger.
-    opts.engineless = true;
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
     // As the runner's loop does: the log masks the job's secrets.
     log.setSecrets(try redact.expand(arena, job.secrets));
-    const res = try runJob(arena, io, &env, opts, job, &log);
+    const res = try runJob(arena, io, opts, job, &log);
     return .{ .res = res, .text = w.written() };
 }
 

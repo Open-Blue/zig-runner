@@ -475,7 +475,6 @@ pub fn runNestedScript(
     try x.mounted_actions.put(arena, act.mount, {});
     if (out.code != 0) {
         logExitCode(x.sh, num, out);
-        x.noteNestingWithheld(num, script);
     }
     try outcome.record(ev, arena, step.ctx_id, out.code == 0, step.coe, out.outputs, out.code);
 }
@@ -1855,86 +1854,27 @@ test "a pre-if that cannot be evaluated fails the pre and the job, at the top or
     }
 }
 
-test "an action fetch on Dagger that fails on the network is tried again; a missing repository is not" {
+test "actions that cannot be resolved fail Set up job, all named, and no step runs" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
-    const dns = "{\"errors\":[{\"message\":\"git error: failed to fetch remote https://github.com/o/act: " ++
-        "Could not resolve host: github.com\"}]}";
-    const yml = "runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo hi\n";
-    const steps = [_]job_mod.Step{usesStep("act", "o", "act", "v1", &.{})};
-
-    // Two failures, then the tree: two warnings with the error, and the action downloaded.
-    const answers = [_][]const u8{
-        base_answer,
-        dns,
-        dns,
-        try treeAnswer(arena, "DL", &.{"action.yml"}),
-        try fileAnswer(arena, yml),
-    };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [16384]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    _ = try run(arena, std.testing.io, &env, .{
-        .test_session_argv = &.{ "sh", "-c", fake_child },
-        .test_transport = fake.transport(),
-        .test_fetch_backoff_ms = 1,
-    }, testJob(&steps), &log);
-    const out = w.buffered();
-    errdefer std.debug.print("{s}\n", .{out});
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "##[warning]Failed to fetch action 'o/act@v1' (attempt "));
-    try std.testing.expect(std.mem.indexOf(u8, out, "Could not resolve host: github.com. Retrying in ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "Download action repository 'o/act@v1'") != null);
-
-    // Not there: one query, the answer.
-    const gone = [_][]const u8{
-        base_answer,
-        "{\"errors\":[{\"message\":\"git error: git authentication failed\"}]}",
-    };
-    var fake2: FakeSession = .{ .answers = &gone, .arena = arena };
-    var buf2: [8192]u8 = undefined;
-    var w2: std.Io.Writer = .fixed(&buf2);
-    var log2: sink.LogSink = .{ .stdout = .{ .writer = &w2 } };
-    const res2 = try run(arena, std.testing.io, &env, .{
-        .test_session_argv = &.{ "sh", "-c", fake_child },
-        .test_transport = fake2.transport(),
-        .test_fetch_backoff_ms = 1,
-    }, testJob(&steps), &log2);
-    try std.testing.expect(res2.set_up_failed);
-    try std.testing.expectEqual(@as(usize, 2), fake2.seen.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "Failed to fetch action") == null);
-}
-
-test "an action fetch's warning on Dagger never carries the job's secret" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
-    const dns = "{\"errors\":[{\"message\":\"git error: failed to fetch https://x-access-token:tok-123@github.com/o/act: " ++
-        "Could not resolve host: github.com\"}]}";
-    const steps = [_]job_mod.Step{usesStep("act", "o", "act", "v1", &.{})};
-    var job = testJob(&steps);
-    job.secret_vars = &.{.{ .name = "GITHUB_TOKEN", .value = "tok-123" }};
-    const answers = [_][]const u8{
-        base_answer,
-        dns,
-        try treeAnswer(arena, "DL", &.{"action.yml"}),
-        try fileAnswer(arena, "runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo hi\n"),
-    };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [16384]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    log.setSecrets(try @import("../redact.zig").expand(arena, &.{"tok-123"}));
-    _ = try run(arena, std.testing.io, &env, .{
-        .test_session_argv = &.{ "sh", "-c", fake_child },
-        .test_transport = fake.transport(),
-        .test_fetch_backoff_ms = 1,
-    }, job, &log);
-    const out = w.buffered();
-    errdefer std.debug.print("{s}\n", .{out});
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "##[warning]Failed to fetch action 'o/act@v1'"));
-    try std.testing.expect(std.mem.indexOf(u8, out, "tok-123") == null);
+    // The second action's step would be skipped; GitHub resolves it anyway.
+    var skipped = usesStep("gone", "Someone", "Gone", "v1", &.{});
+    skipped.condition = "failure()";
+    const steps = [_]job_mod.Step{ testStep("echo before"), usesStep("uv", "astral-sh", "setup-uv", "v10", &.{}), skipped };
+    // Neither repository is there: the fetch fails as git does.
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{} };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ran = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    errdefer std.debug.print("{s}\n", .{ran.text});
+    try std.testing.expect(!ran.res.succeeded and ran.res.set_up_failed);
+    for (ran.res.steps) |r| try std.testing.expectEqual(Outcome.not_run, r.outcome);
+    // Nothing ran but the fetches.
+    try std.testing.expectEqual(@as(usize, 0), fake.next);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "Unable to resolve action") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "astral-sh/setup-uv") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "someone/gone") != null or
+        std.mem.indexOf(u8, ran.text, "Someone/Gone") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "Complete job name") == null);
 }

@@ -3,7 +3,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const zig_release = @import("zig_release.zig");
 const pg = @import("pg.zig");
-const engine = @import("engine.zig");
 const admission = @import("admission.zig");
 const trust = @import("trust.zig");
 const app = @import("github/app.zig");
@@ -42,13 +41,6 @@ pub const Platform = enum { github, gitea, forgejo };
 /// Who steps run as in the default image: `runner` (uid 1001, passwordless sudo), as on GitHub's
 /// hosted runners, or root.
 pub const StepUser = enum { runner, root };
-/// How jobs reach the Dagger engine: directly (`engine.zig`), through a `dagger run` child, or not
-/// at all (`none`, for `RUNNER_BACKEND=native`: no engine is started, waited for or watched, and a
-/// job native cannot run fails at once, `job_steps.Options.engineless`).
-pub const EngineMode = enum { direct, cli, none };
-/// What runs a job's steps: the Dagger engine, or the runner itself where it can
-/// (docs/native-backend.md), each job it cannot run going to Dagger.
-pub const StepBackend = enum { dagger, native };
 /// The Zig release a Zig global-cache seed is built with (`RUNNER_ZIG_SEED=<version>=<sha256>`):
 /// its version and the sha256 of its tarball for the engine host's architecture, from
 /// https://ziglang.org/download/index.json.
@@ -73,6 +65,61 @@ pub fn validZigVersion(v: []const u8) bool {
             return false;
     }
     return true;
+}
+
+/// A setting of the Dagger backend, which this runner no longer has, set to something that asks
+/// for it: its name (the variable, or the flag with its dashes) and value. The runner refuses to
+/// start on one (`main`), so a pool that still means Dagger is not quietly run another way.
+/// `RUNNER_ENGINE=none`, `RUNNER_BACKEND=native` and `RUNNER_DAGGER_NESTING=false` say what the
+/// runner does anyway, and pass.
+pub const Removed = struct { setting: []const u8, value: []const u8 };
+
+const removed_settings = [_]struct {
+    env: []const u8,
+    flag: []const u8,
+    /// The one value that does not ask for Dagger, if any.
+    passes: ?[]const u8 = null,
+}{
+    .{ .env = "RUNNER_ENGINE", .flag = "engine", .passes = "none" },
+    .{ .env = "RUNNER_BACKEND", .flag = "backend", .passes = "native" },
+    .{ .env = "RUNNER_DAGGER_NESTING", .flag = "dagger-nesting", .passes = "false" },
+    .{ .env = "RUNNER_ENGINE_HOST", .flag = "engine-host" },
+    .{ .env = "RUNNER_ENGINE_CONTAINER", .flag = "engine-container" },
+    .{ .env = "RUNNER_ENGINE_SILENCE_TIMEOUT", .flag = "engine-silence-timeout" },
+    .{ .env = "DAGGER_CMD", .flag = "dagger-cmd" },
+};
+
+/// The first removed Dagger setting in `environ` or `args` (as `Config.load` reads them), or null.
+pub fn removedSetting(environ: *const std.process.Environ.Map, args: []const [:0]const u8) ?Removed {
+    for (removed_settings) |r| if (environ.get(r.env)) |v| {
+        if (!passes(r.passes, v)) return .{ .setting = r.env, .value = v };
+    };
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg: []const u8 = args[i];
+        if (!std.mem.startsWith(u8, arg, "--")) continue;
+        const eq = std.mem.indexOfScalar(u8, arg, '=');
+        const key = arg[2 .. eq orelse arg.len];
+        const value_next = eq == null and i + 1 < args.len;
+        for (removed_settings) |r| if (std.mem.eql(u8, key, r.flag)) {
+            const v: []const u8 = if (eq) |at| arg[at + 1 ..] else if (value_next) args[i + 1] else "";
+            if (!passes(r.passes, v)) return .{ .setting = arg[0 .. 2 + key.len], .value = v };
+        };
+        // A flag's value is not a flag (`--name-prefix --engine`).
+        if (value_next and !isModeFlag(arg)) i += 1;
+    }
+    return null;
+}
+
+fn passes(allowed: ?[]const u8, value: []const u8) bool {
+    const a = allowed orelse return false;
+    return std.ascii.eqlIgnoreCase(value, a) or (std.mem.eql(u8, a, "false") and std.mem.eql(u8, value, "0"));
+}
+
+/// The flags that take no value (`Config.modeFlag`).
+fn isModeFlag(arg: []const u8) bool {
+    for ([_][]const u8{ "--db-check", "--dry-run", "--once" }) |f| if (std.mem.eql(u8, arg, f)) return true;
+    return false;
 }
 
 pub const Config = struct {
@@ -103,26 +150,15 @@ pub const Config = struct {
     name_prefix: []const u8 = "zig",
     /// Absent means "log to stdout only" (StdoutSink).
     database_url: ?[]const u8 = null,
-    dagger_cmd: []const u8 = "dagger",
     /// Base image for jobs. The default (pinned by digest; its bare name means the same) gets git,
-    /// curl and CA certificates installed (cached by Dagger); a custom image is used as is.
+    /// curl and CA certificates installed (or is pulled already provisioned); a custom image is
+    /// used as is.
     image: []const u8 = @import("steps.zig").default_image,
     log_flush_lines: u32 = 200,
     log_flush_ms: u32 = 500,
     /// What runs JavaScript actions (`runs.using: node*`). Bun by default; Node for exact Node
     /// behaviour.
     js_runtime: JsRuntime = .bun,
-    engine: EngineMode = .direct,
-    /// The engine container `direct` sessions run `buildctl dial-stdio` in.
-    engine_container: []const u8 = "dagger-engine-v0.21.10",
-    /// The engine's own listener (`tcp://host:port`, `unix:///path`) for `direct` sessions, reached
-    /// without the Docker API; empty to go through `engine_container`.
-    engine_host: []const u8 = "",
-    /// Seconds a step's query may go on with nothing at all heard from the engine (no health
-    /// check, no answer, no log line) before its session is aborted and the step failed
-    /// (`engine.Session.watch`, #100). 0 turns it off. Ten minutes: a swapping engine answers
-    /// late, not that late.
-    engine_silence_timeout_secs: u32 = 600,
     /// Seconds between the health lines in the log (`admission.Admission.heartbeat`), said only
     /// while a job runs or waits. 0 turns them off.
     health_interval_secs: u32 = 60,
@@ -131,12 +167,6 @@ pub const Config = struct {
     health_idle_interval_secs: u32 = 900,
     /// The Docker API socket (from DOCKER_HOST when it is `unix://`).
     docker_socket: []const u8 = "/var/run/docker.sock",
-    /// Give each step's commands access to the job's Dagger engine
-    /// (`experimentalPrivilegedNesting`), so `dagger call` inside a job works, as
-    /// dagger/dagger-for-github expects, and only in jobs the runner vouches for. That access is
-    /// enough to run privileged containers and open any cache volume by its key, so a job with it
-    /// controls the runner's host: off unless a pool that needs it turns it on.
-    dagger_nesting: bool = false,
     /// Mount persistent Dagger cache volumes at package managers' cache directories in every job.
     package_caches: bool = true,
     /// Check the tool cache's trees in "Set up job", before any step can write there, from lists
@@ -163,9 +193,6 @@ pub const Config = struct {
     step_cache: bool = true,
     /// Who steps run as in the default image (`RUNNER_STEP_USER`).
     step_user: StepUser = .runner,
-    /// What runs steps (`RUNNER_BACKEND`): Dagger, or the native backend with Dagger for the jobs
-    /// it cannot run yet.
-    backend: StepBackend = .dagger,
     /// The native backend's rootfs, the default image provisioned, used instead of pulling and
     /// provisioning it natively (`RUNNER_NATIVE_ROOTFS`; "" to pull it), and where jobs' layers,
     /// pulled images and provisioned rootfs go (`RUNNER_NATIVE_STORE`; "" for the default,
@@ -399,7 +426,6 @@ pub const Config = struct {
         MissingGiteaUrl,
         InvalidGiteaUrl,
         InvalidStepUser,
-        InvalidBackend,
         InvalidNativeRootfs,
         InvalidNativeSubnet,
         InvalidNativeEgressAllow,
@@ -408,13 +434,11 @@ pub const Config = struct {
         InvalidNativeMinFree,
         InvalidNativeSubidBase,
         InvalidNativeCgroup,
-        InvalidEngine,
-        EngineNoneNeedsNative,
-        EngineNoneNoNesting,
         InvalidBool,
         InvalidZigSeed,
         UnknownFlag,
         MissingFlagValue,
+        DaggerSettingRemoved,
         ProdTrustsNoRef,
     };
 
@@ -425,9 +449,6 @@ pub const Config = struct {
                 "not set, so this runner would fail every job. Set it to the refs prod may run " ++
                 "(RUNNER_TRUSTED_REFS=refs/heads/main,refs/tags/v*), or to * to trust every ref " ++
                 "(docs/OPERATIONS.md, \"Environments\").",
-            error.EngineNoneNoNesting => "RUNNER_DAGGER_NESTING lets `dagger call` run in a step, " ++
-                "which needs a Dagger engine, and RUNNER_ENGINE=none has none: keep an engine for " ++
-                "this pool (RUNNER_ENGINE not `none`), or turn nesting off.",
             error.InvalidNativeRootfs => "RUNNER_NATIVE_ROOTFS is a directory's absolute path: " ++
                 "overlay takes it as a layer from the job's directory.",
             error.InvalidNativePortAddresses => "RUNNER_NATIVE_PORT_ADDRESSES is a list of IPv4 " ++
@@ -467,6 +488,9 @@ pub const Config = struct {
             error.InvalidZigSeed => "RUNNER_ZIG_SEED is <version>=<sha256>: a Zig version and " ++
                 "the sha256 of its Linux tarball for this machine's architecture, from " ++
                 "https://ziglang.org/download/index.json.",
+            error.DaggerSettingRemoved => "A setting of the Dagger backend is set, and this " ++
+                "runner has no Dagger backend: jobs run natively (docs/native-backend.md). " ++
+                "Remove it (RUNNER_ENGINE=none and RUNNER_BACKEND=native may stay).",
             else => null,
         };
     }
@@ -477,6 +501,7 @@ pub const Config = struct {
             .token = nonEmpty(environ.get("GH_TOKEN")),
             .scope = environ.get("GH_SCOPE"),
         };
+        if (removedSetting(environ, args) != null) return error.DaggerSettingRemoved;
         var c: Config = .{ .gh_token = "", .scope = undefined };
         try c.fromEnviron(environ);
 
@@ -497,10 +522,6 @@ pub const Config = struct {
             }
             try c.applyFlag(key, val, &creds);
         }
-        // No engine and no native backend would be a runner that can run nothing.
-        if (c.engine == .none and c.backend != .native) return error.EngineNoneNeedsNative;
-        // Nesting gives a step the engine's session, which `none` has not: every job would fail.
-        if (c.engine == .none and c.dagger_nesting) return error.EngineNoneNoNesting;
         if (c.native_rootfs.len > 0 and !std.fs.path.isAbsolutePosix(c.native_rootfs))
             return error.InvalidNativeRootfs;
         _ = try native_net.Subnet.parse(c.native_subnet);
@@ -588,22 +609,15 @@ pub const Config = struct {
         if (environ.get("RUNNER_GROUP_ID")) |v| c.runner_group_id = try num(u64, v);
         if (environ.get("RUNNER_NAME_PREFIX")) |v| c.name_prefix = v;
         if (environ.get("DATABASE_URL")) |v| c.database_url = v;
-        if (environ.get("DAGGER_CMD")) |v| c.dagger_cmd = v;
         if (environ.get("RUNNER_IMAGE")) |v| c.image = v;
         if (environ.get("LOG_FLUSH_LINES")) |v| c.log_flush_lines = try num(u32, v);
         if (environ.get("LOG_FLUSH_MS")) |v| c.log_flush_ms = try num(u32, v);
         if (environ.get("RUNNER_JS_RUNTIME")) |v| c.js_runtime = try jsRuntime(v);
-        if (environ.get("RUNNER_ENGINE")) |v| c.engine = try engineMode(v);
-        if (environ.get("RUNNER_ENGINE_CONTAINER")) |v| c.engine_container = v;
-        if (environ.get("RUNNER_ENGINE_HOST")) |v| c.engine_host = v;
-        if (environ.get("RUNNER_ENGINE_SILENCE_TIMEOUT")) |v|
-            c.engine_silence_timeout_secs = try secs(v);
         if (environ.get("RUNNER_HEALTH_INTERVAL")) |v| c.health_interval_secs = try secs(v);
         if (environ.get("RUNNER_HEALTH_IDLE_INTERVAL")) |v| c.health_idle_interval_secs = try secs(v);
         if (environ.get("DOCKER_HOST")) |v| if (std.mem.startsWith(u8, v, "unix://")) {
             c.docker_socket = v["unix://".len..];
         };
-        if (environ.get("RUNNER_DAGGER_NESTING")) |v| c.dagger_nesting = try boolean(v);
         if (environ.get("RUNNER_PACKAGE_CACHES")) |v| c.package_caches = try boolean(v);
         if (environ.get("RUNNER_TOOL_TREES")) |v| c.tool_trees = try boolean(v);
         if (environ.get("RUNNER_PROVISIONED_IMAGE")) |v| c.provisioned_image = try boolean(v);
@@ -611,7 +625,6 @@ pub const Config = struct {
         if (environ.get("RUNNER_IMAGE_TAG_MAX_STALE")) |v| c.image_tag_max_stale_secs = try secs(v);
         if (environ.get("RUNNER_STEP_CACHE")) |v| c.step_cache = try boolean(v);
         if (environ.get("RUNNER_STEP_USER")) |v| c.step_user = try stepUser(v);
-        if (environ.get("RUNNER_BACKEND")) |v| c.backend = try stepBackend(v);
         if (environ.get("RUNNER_NATIVE_ROOTFS")) |v| c.native_rootfs = v;
         if (environ.get("RUNNER_NATIVE_STORE")) |v| c.native_store = v;
         if (environ.get("RUNNER_NATIVE_ROOTLESS")) |v| c.native_rootless = try boolean(v);
@@ -688,6 +701,7 @@ pub const Config = struct {
     }
 
     /// The flags that take no value and choose what the process does. True when `arg` was one.
+    /// One of `isModeFlag`'s.
     fn modeFlag(c: *Config, arg: []const u8) bool {
         if (std.mem.eql(u8, arg, "--db-check")) c.db_check = true //
         else if (std.mem.eql(u8, arg, "--dry-run")) c.dry_run = true //
@@ -704,6 +718,8 @@ pub const Config = struct {
             }
         }.f;
         const l = &c.admission_limits;
+        // What passed `removedSetting`: what the runner does anyway.
+        for (removed_settings) |r| if (eq(key, r.flag)) return;
         if (eq(key, "token")) creds.token = val //
         else if (eq(key, "scope")) creds.scope = val //
         else if (eq(key, "exec-job")) c.exec_job = val //
@@ -717,18 +733,12 @@ pub const Config = struct {
         else if (eq(key, "group-id")) c.runner_group_id = try num(u64, val) //
         else if (eq(key, "name-prefix")) c.name_prefix = val //
         else if (eq(key, "database-url")) c.database_url = val //
-        else if (eq(key, "dagger-cmd")) c.dagger_cmd = val //
         else if (eq(key, "image")) c.image = val //
         else if (eq(key, "log-flush-lines")) c.log_flush_lines = try num(u32, val) //
         else if (eq(key, "log-flush-ms")) c.log_flush_ms = try num(u32, val) //
         else if (eq(key, "js-runtime")) c.js_runtime = try jsRuntime(val) //
-        else if (eq(key, "engine")) c.engine = try engineMode(val) //
-        else if (eq(key, "engine-container")) c.engine_container = val //
-        else if (eq(key, "engine-host")) c.engine_host = val //
-        else if (eq(key, "engine-silence-timeout")) c.engine_silence_timeout_secs = try secs(val) //
         else if (eq(key, "health-interval")) c.health_interval_secs = try secs(val) //
         else if (eq(key, "health-idle-interval")) c.health_idle_interval_secs = try secs(val) //
-        else if (eq(key, "dagger-nesting")) c.dagger_nesting = try boolean(val) //
         else if (eq(key, "package-caches")) c.package_caches = try boolean(val) //
         else if (eq(key, "tool-trees")) c.tool_trees = try boolean(val) //
         else if (eq(key, "provisioned-image")) c.provisioned_image = try boolean(val) //
@@ -736,7 +746,6 @@ pub const Config = struct {
         else if (eq(key, "image-tag-max-stale")) c.image_tag_max_stale_secs = try secs(val) //
         else if (eq(key, "step-cache")) c.step_cache = try boolean(val) //
         else if (eq(key, "step-user")) c.step_user = try stepUser(val) //
-        else if (eq(key, "backend")) c.backend = try stepBackend(val) //
         else if (eq(key, "native-rootfs")) c.native_rootfs = val //
         else if (eq(key, "native-store")) c.native_store = val //
         else if (eq(key, "native-rootless")) c.native_rootless = try boolean(val) //
@@ -859,10 +868,6 @@ pub const Config = struct {
         return rest.len > 0 and std.mem.indexOfAny(u8, rest, "/?# ") == null;
     }
 
-    fn engineMode(s: []const u8) error{InvalidEngine}!EngineMode {
-        return std.meta.stringToEnum(EngineMode, s) orelse error.InvalidEngine;
-    }
-
     fn minFree(s: []const u8) error{InvalidNativeMinFree}!u8 {
         const n = std.fmt.parseInt(u8, s, 10) catch return error.InvalidNativeMinFree;
         return if (n <= 100) n else error.InvalidNativeMinFree;
@@ -870,10 +875,6 @@ pub const Config = struct {
 
     fn stepUser(s: []const u8) error{InvalidStepUser}!StepUser {
         return std.meta.stringToEnum(StepUser, s) orelse error.InvalidStepUser;
-    }
-
-    fn stepBackend(s: []const u8) error{InvalidBackend}!StepBackend {
-        return std.meta.stringToEnum(StepBackend, s) orelse error.InvalidBackend;
     }
 
     /// Where the native backend keeps jobs' layers: `native_store`, else under /var/lib for root
@@ -920,27 +921,6 @@ pub const Config = struct {
 
     fn num(comptime T: type, s: []const u8) error{InvalidNumber}!T {
         return std.fmt.parseInt(T, s, 10) catch error.InvalidNumber;
-    }
-
-    /// How jobs reach the engine, for `job_steps.Options.engine`: null means a `dagger run` child.
-    pub fn engineEndpoint(c: *const Config) ?engine.Endpoint {
-        return switch (c.engine) {
-            .direct => .{
-                .host = c.engine_host,
-                .docker_socket = c.docker_socket,
-                .container = c.engine_container,
-                .silence_timeout = if (c.engine_silence_timeout_secs == 0)
-                    null
-                else
-                    .fromSeconds(c.engine_silence_timeout_secs),
-            },
-            .cli, .none => null,
-        };
-    }
-
-    /// `RUNNER_ENGINE=none`: no Dagger engine to start, wait for or watch.
-    pub fn engineless(c: *const Config) bool {
-        return c.engine == .none;
     }
 
     const max_millis = std.time.ms_per_hour;
@@ -1022,50 +1002,63 @@ test "load: missing token" {
     try std.testing.expectError(error.MissingGhToken, Config.load(&env, &.{"runner"}));
 }
 
-test "RUNNER_ENGINE, RUNNER_ENGINE_CONTAINER and DOCKER_HOST" {
+test "DOCKER_HOST: a unix socket's path, else the default" {
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
     try env.put("GH_TOKEN", "t");
     try env.put("GH_SCOPE", "o/r");
     const d = try Config.load(&env, &.{"runner"});
-    try std.testing.expectEqual(EngineMode.direct, d.engine);
     try std.testing.expectEqualStrings("/var/run/docker.sock", d.docker_socket);
     try env.put("DOCKER_HOST", "unix:///run/user/1000/docker.sock");
-    try env.put("RUNNER_ENGINE_CONTAINER", "dagger-engine-custom");
-    const c = try Config.load(&env, &.{ "runner", "--engine=cli" });
-    try std.testing.expectEqual(EngineMode.cli, c.engine);
+    const c = try Config.load(&env, &.{"runner"});
     try std.testing.expectEqualStrings("/run/user/1000/docker.sock", c.docker_socket);
-    try std.testing.expectEqualStrings("dagger-engine-custom", c.engine_container);
-    const flagged = try Config.load(&env, &.{ "runner", "--engine-container=from-flag" });
-    try std.testing.expectEqualStrings("from-flag", flagged.engine_container);
-    try std.testing.expectError(error.InvalidEngine, Config.load(&env, &.{ "runner", "--engine=go" }));
-    try env.put("RUNNER_ENGINE_HOST", "tcp://dagger-engine:1234");
-    try std.testing.expectEqualStrings("tcp://dagger-engine:1234", (try Config.load(&env, &.{"runner"})).engineEndpoint().?.host);
 }
 
-test "RUNNER_ENGINE=none needs the native backend, and leaves no engine to reach" {
+test "a Dagger backend setting is refused by name, from the environment or a flag; none and native pass" {
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
-    try env.put("GH_TOKEN", "t");
-    try env.put("GH_SCOPE", "o/r");
-    try std.testing.expect(!(try Config.load(&env, &.{"runner"})).engineless());
+    try std.testing.expect(removedSetting(&env, &.{"runner"}) == null);
+    // What a native pool set before the Dagger backend went still means what it did.
     try env.put("RUNNER_ENGINE", "none");
-    try std.testing.expectError(error.EngineNoneNeedsNative, Config.load(&env, &.{"runner"}));
     try env.put("RUNNER_BACKEND", "native");
-    const c = try Config.load(&env, &.{"runner"});
-    try std.testing.expectEqual(EngineMode.none, c.engine);
-    try std.testing.expect(c.engineless());
-    try std.testing.expect(c.engineEndpoint() == null);
-    // The default is unchanged: cli and direct still reach an engine.
-    try std.testing.expect(!(try Config.load(&env, &.{ "runner", "--engine=cli" })).engineless());
-    // Steps that use the engine cannot run without one: a configuration error, not failed jobs.
-    try env.put("RUNNER_DAGGER_NESTING", "true");
-    try std.testing.expectError(error.EngineNoneNoNesting, Config.load(&env, &.{"runner"}));
-    // The operator is told why, and what to do about it.
-    const why = Config.explain(error.EngineNoneNoNesting).?;
-    for ([_][]const u8{ "`dagger call` run in a step", "needs a Dagger engine", "RUNNER_ENGINE not `none`", "turn nesting off" }) |part|
-        try std.testing.expect(std.mem.indexOf(u8, why, part) != null);
-    try std.testing.expect((try Config.load(&env, &.{ "runner", "--engine=cli" })).dagger_nesting);
+    try env.put("RUNNER_DAGGER_NESTING", "false");
+    try std.testing.expect(removedSetting(&env, &.{ "runner", "--engine=none", "--backend", "native" }) == null);
+    // Anything that asks for Dagger is named.
+    const cases = [_]struct { name: []const u8, value: []const u8 }{
+        .{ .name = "RUNNER_ENGINE", .value = "direct" },
+        .{ .name = "RUNNER_ENGINE", .value = "cli" },
+        .{ .name = "RUNNER_BACKEND", .value = "dagger" },
+        .{ .name = "RUNNER_DAGGER_NESTING", .value = "true" },
+        .{ .name = "RUNNER_ENGINE_HOST", .value = "tcp://dagger-engine:1234" },
+        .{ .name = "RUNNER_ENGINE_CONTAINER", .value = "dagger-engine-custom" },
+        .{ .name = "RUNNER_ENGINE_SILENCE_TIMEOUT", .value = "0" },
+        .{ .name = "DAGGER_CMD", .value = "dagger" },
+    };
+    for (cases) |case| {
+        var one: std.process.Environ.Map = .init(std.testing.allocator);
+        defer one.deinit();
+        try one.put(case.name, case.value);
+        const r = removedSetting(&one, &.{"runner"}) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(case.name, r.setting);
+        try std.testing.expectEqualStrings(case.value, r.value);
+    }
+    var none: std.process.Environ.Map = .init(std.testing.allocator);
+    defer none.deinit();
+    var r = removedSetting(&none, &.{ "runner", "--once", "--engine=cli" }).?;
+    try std.testing.expectEqualStrings("--engine", r.setting);
+    try std.testing.expectEqualStrings("cli", r.value);
+    r = removedSetting(&none, &.{ "runner", "--engine-host", "unix:///run/dagger.sock" }).?;
+    try std.testing.expectEqualStrings("--engine-host", r.setting);
+    try std.testing.expectEqualStrings("unix:///run/dagger.sock", r.value);
+    // A flag's value that only looks like a removed flag is a value.
+    try std.testing.expect(removedSetting(&none, &.{ "runner", "--name-prefix", "--engine" }) == null);
+    // Config.load refuses them too, and takes the ones that pass.
+    try none.put("GH_TOKEN", "t");
+    try none.put("GH_SCOPE", "o/r");
+    try std.testing.expectError(error.DaggerSettingRemoved, Config.load(&none, &.{ "runner", "--engine=cli" }));
+    _ = try Config.load(&none, &.{ "runner", "--engine=none", "--backend=native" });
+    try none.put("RUNNER_ENGINE", "direct");
+    try std.testing.expectError(error.DaggerSettingRemoved, Config.load(&none, &.{"runner"}));
 }
 
 test "--runners and RUNNER_COUNT" {
@@ -1141,24 +1134,6 @@ test "the stop grace: ten minutes by default, in seconds, 0 for none, at most a 
     try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{"runner"}));
 }
 
-test "the engine silence timeout: ten minutes by default, in seconds, 0 turns it off" {
-    var env: std.process.Environ.Map = .init(std.testing.allocator);
-    defer env.deinit();
-    try env.put("GH_TOKEN", "t");
-    try env.put("GH_SCOPE", "o/r");
-    var c = try Config.load(&env, &.{"runner"});
-    try std.testing.expectEqual(@as(u32, 600), c.engine_silence_timeout_secs);
-    const limit = c.engineEndpoint().?.silence_timeout.?;
-    try std.testing.expectEqual(@as(i64, 600_000), limit.toMilliseconds());
-    try env.put("RUNNER_ENGINE_SILENCE_TIMEOUT", "0");
-    c = try Config.load(&env, &.{"runner"});
-    try std.testing.expect(c.engineEndpoint().?.silence_timeout == null);
-    c = try Config.load(&env, &.{ "runner", "--engine-silence-timeout=1200" });
-    try std.testing.expectEqual(@as(u32, 1200), c.engine_silence_timeout_secs);
-    try env.put("RUNNER_ENGINE_SILENCE_TIMEOUT", "86401");
-    try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{"runner"}));
-}
-
 test "the health interval: a minute by default, in seconds, 0 turns it off" {
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
@@ -1189,19 +1164,6 @@ test "the idle health interval: fifteen minutes by default, in seconds, 0 turns 
     try std.testing.expectEqual(@as(u32, 60), c.health_idle_interval_secs);
     try env.put("RUNNER_HEALTH_IDLE_INTERVAL", "often");
     try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{"runner"}));
-}
-
-test "dagger nesting is off by default and can be turned on" {
-    var env: std.process.Environ.Map = .init(std.testing.allocator);
-    defer env.deinit();
-    try env.put("GH_TOKEN", "t");
-    try env.put("GH_SCOPE", "o/r");
-    try std.testing.expect(!(try Config.load(&env, &.{"runner"})).dagger_nesting);
-    try env.put("RUNNER_DAGGER_NESTING", "true");
-    try std.testing.expect((try Config.load(&env, &.{"runner"})).dagger_nesting);
-    try std.testing.expect(!(try Config.load(&env, &.{ "runner", "--dagger-nesting=false" })).dagger_nesting);
-    try env.put("RUNNER_DAGGER_NESTING", "maybe");
-    try std.testing.expectError(error.InvalidBool, Config.load(&env, &.{"runner"}));
 }
 
 test "the native hashFiles() limits: GitHub's 120 seconds and a share of memory, or what is set" {

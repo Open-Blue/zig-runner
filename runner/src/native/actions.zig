@@ -2,22 +2,19 @@
 //! by git in the job's image into the job's layers, at the path Dagger mounts it
 //! (`/github/_actions/<owner>/<repo>/<ref>`), and its `action.yml` read from there.
 //!
-//! Which backend runs a job is decided before the job starts, for the whole job (never per step:
-//! the steps after a switch would need the native layers exported into Dagger). What a `uses:`
+//! Whether a job can run is decided before the job starts, for the whole job. What a `uses:`
 //! action is, though, is in its `action.yml`. So `preload` fetches every remote action the job
 //! uses, its composite actions' nested ones too, before "Set up job", with nothing logged, and
-//! says why the job cannot be native when one of them is something native cannot run yet; the
-//! job then goes to Dagger, which fetches them again. Otherwise "Set up job" takes the loaded
-//! actions from the Backend (`Exec.loadAction`) and logs them as Dagger's would be.
+//! says why the job cannot run when one of them is something native cannot run yet; the job then
+//! fails before any step. Otherwise "Set up job" takes the loaded actions from the Backend
+//! (`Exec.loadAction`) and logs them.
 //!
 //! What runs natively: Docker actions, with a `docker://` image from the native image store or
 //! built from their Dockerfile (`docker_action.zig`, `dockerfile.zig`), and composite actions,
-//! whose steps are scripts, nested actions and checkouts like the job's. JavaScript actions need
-//! a JavaScript runtime mounted in the job's image, which the Dagger path takes from its own
-//! image; they send the job to Dagger. Local actions (`uses: ./path`) are judged from the job's
-//! commit before the job (`localReason`), which sends the job to Dagger when one is not there; on a
-//! runner with no engine nothing is judged before the job: each is read from the workspace when its
-//! step runs, whatever the steps before it wrote.
+//! whose steps are scripts, nested actions and checkouts like the job's, and JavaScript actions,
+//! with a runtime from the image store mounted in the job's image. Local actions (`uses: ./path`)
+//! are not judged before the job: each is read from the workspace when its step runs, whatever the
+//! steps before it wrote, and fails saying why when native cannot run it.
 
 const std = @import("std");
 const job_mod = @import("../job.zig");
@@ -109,7 +106,8 @@ const max_depth = 10;
 fn reasonFor(b: *Backend, job: job_mod.Job, u: job_mod.Uses, depth: u32) anyerror!?[]const u8 {
     const arena = b.arena;
     if (depth > max_depth) return null;
-    if (u.local) return localReason(b, job, u.path, depth);
+    // Read from the workspace when its step runs (see the top of this file).
+    if (u.local) return null;
     const k = try key(arena, job, u);
     const lr = b.actions.get(k) orelse lr: {
         const fetched = try fetch(b, job, u);
@@ -120,19 +118,11 @@ fn reasonFor(b: *Backend, job: job_mod.Job, u: job_mod.Uses, depth: u32) anyerro
         .ok => |a| a,
         .failed, .unresolved => return null,
     };
-    return judge(b, job, act.meta, act.ref_label, .{ .fetched = .{
-        .dir = act.dir,
-        .sub = act.sub,
-    } }, depth);
+    return judge(b, job, act.meta, act.ref_label, .{ .dir = act.dir, .sub = act.sub }, depth);
 }
 
 /// Where a fetched action's Dockerfile is, for `docker_action.buildReason`.
 const Tree = struct { dir: []const u8, sub: []const u8 };
-
-/// Where an action's files are when it is judged: fetched, in a layer of the job; or local, in
-/// the job's repository at its commit (the path of the action's directory), where only what
-/// git can read before the job is known.
-const Where = union(enum) { fetched: Tree, local: []const u8 };
 
 /// Why an action with metadata `meta` cannot run natively, or null.
 fn judge(
@@ -140,7 +130,7 @@ fn judge(
     job: job_mod.Job,
     meta: action.Metadata,
     label: []const u8,
-    where: Where,
+    where: Tree,
     depth: u32,
 ) anyerror!?[]const u8 {
     const arena = b.arena;
@@ -158,26 +148,13 @@ fn judge(
         .docker => |dk| {
             if (std.mem.startsWith(u8, dk.image, "docker://"))
                 return imageReason(b, dk.image["docker://".len..]);
-            switch (where) {
-                .fetched => |t| {
-                    const from = if (t.sub.len > 0) t.sub else ".";
-                    const rel = try std.fs.path.resolvePosix(arena, &.{ from, dk.image });
-                    return docker_action.buildReason(b, .{
-                        .dir = t.dir,
-                        .context = std.fs.path.dirnamePosix(rel) orelse ".",
-                        .dockerfile = std.fs.path.basenamePosix(rel),
-                    }, label);
-                },
-                // Its Dockerfile read from the commit, as its `action.yml` was: what it asks of the
-                // builder is in the text. Its context is read from the workspace by the step.
-                .local => |at| {
-                    const rel = try std.fs.path.resolvePosix(arena, &.{ if (at.len > 0) at else ".", dk.image });
-                    const text = (try readOwn(b, job, std.fs.path.dirnamePosix(rel) orelse "", &.{std.fs.path.basenamePosix(rel)})) orelse
-                        return try std.fmt.allocPrint(arena, "the Dockerfile {s} of {s} is not in {s} at " ++
-                            "{s}, so what it builds cannot be known before the job", .{ rel, label, job.github.repository, job.github.sha });
-                    return docker_action.buildReasonText(b, text, label);
-                },
-            }
+            const from = if (where.sub.len > 0) where.sub else ".";
+            const rel = try std.fs.path.resolvePosix(arena, &.{ from, dk.image });
+            return docker_action.buildReason(b, .{
+                .dir = where.dir,
+                .context = std.fs.path.dirnamePosix(rel) orelse ".",
+                .dockerfile = std.fs.path.basenamePosix(rel),
+            }, label);
         },
         .composite => |steps| for (steps) |st| {
             // As a job's step that never runs: fetched for "Set up job", not judged.
@@ -189,10 +166,8 @@ fn judge(
             const parsed = action.parseUses(text) orelse continue;
             switch (parsed) {
                 .docker => |image| if (try imageReason(b, image)) |why| return why,
-                .local => |raw| {
-                    const dir = job_mod.localActionPath(raw) orelse continue;
-                    if (try localReason(b, job, dir, depth + 1)) |why| return why;
-                },
+                // Read from the workspace when its step runs, as a job's own.
+                .local => {},
                 .repo => {
                     const nested = nestedRepo(st) orelse continue;
                     if (try reasonFor(b, job, nested, depth + 1)) |why| return why;
@@ -201,73 +176,6 @@ fn judge(
         },
     }
     return null;
-}
-
-/// A local action (`uses: ./<path>`) judged from the job's own repository at the job's commit,
-/// which is what a checkout of it puts in the workspace: its `action.yml` read by git in the
-/// job's image, without the rest of the tree (a blobless fetch of that one commit). The step
-/// itself reads the workspace, as on Dagger (`loadLocal`). One that is not in the repository at
-/// that commit (made by a step, or another repository checked out there) sends the job to
-/// Dagger, since nothing can be known of it before the job.
-///
-/// With no engine (`Backend.engineless`) there is nowhere to send the job, and the commit is not
-/// what the step will find (an earlier step may have made or changed any of its files), so it is
-/// not read: the step reads the workspace, judges what it finds there and builds a Dockerfile
-/// from the job's layers, and fails saying why when native cannot run it.
-fn localReason(b: *Backend, job: job_mod.Job, path: []const u8, depth: u32) anyerror!?[]const u8 {
-    if (b.engineless) return null;
-    const arena = b.arena;
-    const label = try std.fmt.allocPrint(arena, "./{s}", .{path});
-    const not_known = try std.fmt.allocPrint(arena, "the local action {s} is not in {s} at " ++
-        "{s}, so what it is cannot be known before the job", .{ label, job.github.repository, job.github.sha });
-    if (job.github.repository.len == 0 or job.github.sha.len == 0) return not_known;
-    const text = (try readOwn(b, job, path, &.{ "action.yml", "action.yaml" })) orelse return not_known;
-    const meta = switch (try action.parse(arena, text)) {
-        .ok => |m| m,
-        // The step reads it again and fails with why, as on Dagger.
-        .invalid => return null,
-    };
-    return judge(b, job, meta, label, .{ .local = path }, depth);
-}
-
-/// The first of the files `names` in the directory `path` of the job's repository at its commit
-/// (an action's `action.yml` or `.yaml`, its Dockerfile), or null.
-fn readOwn(b: *Backend, job: job_mod.Job, path: []const u8, names: []const []const u8) !?[]const u8 {
-    const arena = b.arena;
-    // The task's own repository and commit, which go to git and a URL as an action's do.
-    const own: job_mod.Resolved = .{ .server = "", .repository = job.github.repository, .ref = job.github.sha, .token = true };
-    if (own.problem() != null) return null;
-    const server = std.mem.trimEnd(u8, job.github.server_url, "/");
-    b.preflights += 1;
-    const out_path = try std.fmt.allocPrint(arena, "/tmp/zig-runner-preflight-{d}.yml", .{b.preflights});
-    var aw: std.Io.Writer.Allocating = .init(arena);
-    const w = &aw.writer;
-    try w.writeAll("set -e\nd=$(mktemp -d)\ntrap 'rm -rf \"$d\"' EXIT\ncd \"$d\"\ngit init -q\n" ++
-        "git remote add origin ");
-    try job_steps.shellQuote(w, try std.fmt.allocPrint(arena, "{s}/{s}.git", .{ server, job.github.repository }));
-    try w.writeAll("\ngit -c protocol.version=2 fetch -q --depth=1 --filter=blob:none --no-tags -- origin ");
-    try job_steps.shellQuote(w, job.github.sha);
-    try w.writeAll("\nfor f in");
-    for (names) |n| {
-        try w.writeByte(' ');
-        try job_steps.shellQuote(w, n);
-    }
-    try w.writeAll("; do\n  if git cat-file -e FETCH_HEAD:");
-    try job_steps.shellQuote(w, try std.fmt.allocPrint(arena, "{s}{s}", .{ path, if (path.len > 0) "/" else "" }));
-    try w.writeAll("\"$f\" 2>/dev/null; then git cat-file -p FETCH_HEAD:");
-    try job_steps.shellQuote(w, try std.fmt.allocPrint(arena, "{s}{s}", .{ path, if (path.len > 0) "/" else "" }));
-    try w.print("\"$f\" > {s}; exit 0; fi\ndone\nexit 3\n", .{out_path});
-    var out: Backend.Captured = .{ .arena = arena };
-    const ended = try b.execOn(&.{ "sh", "-c", aw.written() }, try gitEnv(b, job, true), &.{git_config_file}, 0, 0, out.output(), null);
-    const layer = try b.layerPath(b.layers.items.len - 1);
-    // Its layer is a look, nothing the job keeps: dropped, so it leaves no unkeyed layer below
-    // the base, and the job's steps keep their keys (P2).
-    defer b.dropTop();
-    if (ended.failure.len > 0 or ended.code != 0) return null;
-    return switch (try sandbox.readIn(arena, layer, out_path, Backend.max_read)) {
-        .text => |t| t,
-        .missing, .whiteout => null,
-    };
 }
 
 /// `Exec.loadLocal` on this backend: the local action's `action.yml` read from the workspace as
@@ -791,10 +699,9 @@ test "uses: actions natively: a Dockerfile action built in layers, an image acti
     var job = testJob(&steps);
     job.github.server_url = "file:///srv/git";
 
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -862,10 +769,9 @@ test "an action whose step never runs is fetched for Set up job, not judged: the
     const steps = [_]job_mod.Step{ dead, usesStep("live", "o", "live", "v1", &.{}) };
     var job = testJob(&steps);
     job.github.server_url = "file:///srv/git";
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -876,7 +782,6 @@ test "an action whose step never runs is fetched for Set up job, not judged: the
     try std.testing.expectEqual(job_steps.Outcome.skipped, res.steps[0].outcome);
     try std.testing.expectEqual(job_steps.Outcome.success, res.steps[1].outcome);
     try std.testing.expect(std.mem.indexOf(u8, text, "Engine: native") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "This job runs on Dagger") == null);
     try std.testing.expect(std.mem.indexOf(u8, text, "Dagger session") == null);
     try std.testing.expect(std.mem.indexOf(u8, text, "Download action repository 'o/dead@v1' (SHA:") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "live ran") != null);
@@ -902,10 +807,9 @@ test "a job with an action keeps its steps cached: the action's tree is keyed by
     job.github.server_url = "file:///srv/git";
     var texts: [2][]const u8 = undefined;
     for (&texts, [_][]const u8{ "ran-1", "ran-2" }) |*text, ran| {
-        var env: std.process.Environ.Map = .init(arena);
         var w: std.Io.Writer.Allocating = .init(arena);
         var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-        const res = try job_steps.run(arena, std.testing.io, &env, .{
+        const res = try job_steps.run(arena, std.testing.io, .{
             .native = cfg,
             .step_user = .root,
             .step_cache = true,
@@ -966,10 +870,9 @@ test "an action is fetched from the server its `uses` names: the default actions
         job.github.sha = "v1";
         job.github.server_url = c.server;
         job.github.actions_url = c.actions;
-        var env: std.process.Environ.Map = .init(arena);
         var w: std.Io.Writer.Allocating = .init(arena);
         var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-        const res = try job_steps.run(arena, std.testing.io, &env, .{
+        const res = try job_steps.run(arena, std.testing.io, .{
             .native = cfg,
             .step_user = .root,
             .gpa = std.testing.allocator,
@@ -1007,10 +910,9 @@ test "an action's failed fetch leaves nothing the next fetch of the same reposit
     steps[0].action.uses.url = "file:///srv/nowhere";
     var job = testJob(&steps);
     job.github.server_url = "file:///srv/git";
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -1053,10 +955,9 @@ test "a ref with a slash and the ref that is its prefix are two trees, in either
         };
         var job = testJob(&steps);
         job.github.server_url = "file:///srv/git";
-        var env: std.process.Environ.Map = .init(arena);
         var w: std.Io.Writer.Allocating = .init(arena);
         var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-        const res = try job_steps.run(arena, std.testing.io, &env, .{
+        const res = try job_steps.run(arena, std.testing.io, .{
             .native = cfg,
             .step_user = .root,
             .gpa = std.testing.allocator,
@@ -1102,10 +1003,9 @@ test "an action's name or ref that moves a path or starts an option is not fetch
     };
     var job = testJob(&bad);
     job.github.server_url = "file:///srv/git";
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    _ = try job_steps.run(arena, std.testing.io, &env, .{
+    _ = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -1127,7 +1027,7 @@ test "an action's name or ref that moves a path or starts an option is not fetch
     job = testJob(&two);
     job.github.server_url = "file:///srv/git";
     w.clearRetainingCapacity();
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -1159,10 +1059,9 @@ test "a Dockerfile action whose base image changed under its tag is built again,
     job.github.server_url = "file:///srv/git";
     const Run = struct {
         fn go(ar: Allocator, c: Backend.Config, j: job_mod.Job) ![]const u8 {
-            var env: std.process.Environ.Map = .init(ar);
             var w: std.Io.Writer.Allocating = .init(ar);
             var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-            const res = try job_steps.run(ar, std.testing.io, &env, .{
+            const res = try job_steps.run(ar, std.testing.io, .{
                 .native = c,
                 .step_user = .root,
                 .gpa = std.testing.allocator,
@@ -1390,10 +1289,9 @@ test "JavaScript actions natively: pre, main and post with their inputs, state, 
     var job = testJob(&.{ usesStep("js", "o", "js", "v1", &who), s2, usesStep("no", "o", "jsno", "v1", &.{}) });
     job.github.server_url = "file:///srv/git";
 
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, io, &env, .{
+    const res = try job_steps.run(arena, io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -1494,10 +1392,9 @@ test "local actions natively: judged from the job's commit before the job, read 
     job.github.server_url = "file:///srv/git";
     job.github.sha = sha;
 
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -1535,7 +1432,7 @@ test "local actions natively: judged from the job's commit before the job, read 
     }
 }
 
-test "no engine: a local action no commit holds is read from the workspace when its step runs, not refused" {
+test "a local action no commit holds is read from the workspace when its step runs, not refused" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -1551,26 +1448,21 @@ test "no engine: a local action no commit holds is read from the workspace when 
     var job = testJob(&.{ make, use });
     job.github.server_url = "file:///srv/git";
 
-    // With an engine to go to, it goes there (`preload` says so); with none, it runs.
+    // Not judged before the job (`preload`), but run.
     var b = try Backend.init(arena, std.testing.io, std.testing.allocator, cfg);
     defer b.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, (try preload(&b, job, .bun)) orelse "", "is not in o/r at") != null);
-    b.engineless = true;
     try std.testing.expect((try preload(&b, job, .bun)) == null);
 
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
-        .engineless = true,
         .gpa = std.testing.allocator,
     }, job, &log);
     errdefer std.debug.print("{s}\n", .{w.written()});
     try std.testing.expect(res.succeeded);
     try std.testing.expect(std.mem.indexOf(u8, w.written(), "made-by-an-earlier-step") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "needs the Dagger engine") == null);
 }
 
 /// Runs `steps` natively with no engine, in a job at `sha` of `o/r`: what its log says, and whether it succeeded.
@@ -1581,13 +1473,11 @@ fn runEngineless(arena: Allocator, cfg: Backend.Config, steps: []const job_mod.S
     var job = testJob(steps);
     job.github.server_url = "file:///srv/git";
     job.github.sha = sha;
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
-        .engineless = true,
         .gpa = std.testing.allocator,
     }, job, &log);
     return .{ .succeeded = res.succeeded, .log = w.written() };
@@ -1776,11 +1666,10 @@ fn flakyJob(arena: Allocator, tmp: *std.testing.TmpDir, cfg: Backend.Config, can
     var job = testJob(&steps);
     job.github.server_url = "file:///srv/git";
     job.secret_vars = &.{.{ .name = "GITHUB_TOKEN", .value = "tok-123" }};
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
     log.setSecrets(try @import("../redact.zig").expand(arena, &.{"tok-123"}));
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -1897,13 +1786,11 @@ fn checkoutJob(arena: Allocator, tmp: *std.testing.TmpDir, cfg: Backend.Config, 
     var job = testJob(&steps);
     job.github.server_url = "file:///srv/git";
     job.github.sha = sha;
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
-        .engineless = true,
         .gpa = std.testing.allocator,
         .cancel = cancel,
     }, job, &log);

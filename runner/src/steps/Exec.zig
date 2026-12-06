@@ -104,11 +104,6 @@ actions: std.StringHashMapUnmanaged(LoadResult) = .empty,
 posts: std.ArrayList(Post) = .empty,
 /// A `pre` or `post` script failed: the job fails, whatever its steps' results.
 hook_failed: bool = false,
-/// Steps may use the job's Dagger engine (see `Options.nesting`).
-nesting: bool,
-/// `Options.nesting` asked for it, but the runner does not vouch for the job, so its steps do not
-/// get the engine (`set_up.execFor`, #228).
-nesting_withheld: bool = false,
 /// Unchanged steps may be reused across runs (see `Options.step_cache`).
 step_cache: bool,
 /// What a minute of `timeout-minutes` is, in ms; the tests make it shorter.
@@ -612,11 +607,9 @@ fn writeScriptExec(
     script_mount: ?[]const u8,
 ) !usize {
     const arena = x.arena;
-    const nesting: ?bool = if (x.nesting) true else null;
     try q.call("withExec", .{
         .args = &[_][]const u8{ "sh", "-c", script },
         .expect = Raw{ .text = "ANY" },
-        .experimentalPrivilegedNesting = nesting,
     });
     try q.leaf("exitCode");
     const output_at = Recorded.position(q);
@@ -950,18 +943,6 @@ fn ranThisRun(x: *Exec, data: std.json.Value) ?bool {
     return std.mem.eql(u8, std.mem.trim(u8, m, " \n"), x.ran_marker);
 }
 
-/// After a `run:` step failed: when it names Dagger and its job was not given the engine, why
-/// its `dagger` found none, rather than leaving the step's connection error to explain it.
-pub fn noteNestingWithheld(x: *Exec, num: u32, script: []const u8) void {
-    if (!x.nesting_withheld) return;
-    if (std.ascii.findIgnoreCase(script, "dagger") == null) return;
-    x.sh.errorLine(num, nesting_withheld_note);
-}
-
-pub const nesting_withheld_note = "This step names Dagger, but steps do not get the Dagger " ++
-    "engine in jobs this runner does not vouch for (docs/OPERATIONS.md, \"Environments\"): a step's own " ++
-    "Dagger client could open the cache volumes of the jobs it does vouch for.";
-
 /// The first directory of the tool cache that an answer's $GITHUB_PATH entries or $GITHUB_ENV
 /// values name and no tree "Set up job" checked holds (`tool_trees`); null when the tool cache
 /// is not a volume, whose content then goes with the container like any other (#229).
@@ -1189,18 +1170,7 @@ pub fn logSetUp(x: *Exec, opts: Options) !void {
     } else |_| {}
     x.setUpLine("##[group]Runner Image");
     x.setUpLine(try std.fmt.allocPrint(arena, "Image: {s}", .{x.job_image}));
-    x.setUpLine(if (x.native != null)
-        "Engine: native (namespaces, overlayfs and pivot_root in the runner)"
-    else if (opts.engine) |ep|
-        try std.fmt.allocPrint(
-            arena,
-            "Engine: Dagger {s}, direct session ({s})",
-            .{ engine.client_version, if (ep.host.len > 0) ep.host else ep.container },
-        )
-    else
-        "Engine: Dagger, through `dagger run`");
-    if (x.nesting_withheld) x.setUpLine("Dagger in steps: off, as for every job this runner " ++
-        "does not vouch for (docs/OPERATIONS.md, \"Environments\")");
+    x.setUpLine("Engine: native (namespaces, overlayfs and pivot_root in the runner)");
     x.setUpLine("##[endgroup]");
     if (x.job.token_permissions.len > 0) {
         const perms = std.json.parseFromSliceLeaky(

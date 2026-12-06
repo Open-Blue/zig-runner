@@ -553,10 +553,9 @@ fn runJob(w: *Worker, arena: Allocator, io: std.Io, n: usize) !void {
     for (steps[0..depth], 1..) |*st, i| st.* = testStep(try stepScript(arena, c[0..i], w.cfg.defer_sync));
     steps[depth] = testStep(try finalScript(arena, c));
 
-    var env: std.process.Environ.Map = .init(arena);
     var out: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &out.writer } };
-    const res = try job_steps.run(arena, io, &env, .{
+    const res = try job_steps.run(arena, io, .{
         .native = w.cfg,
         .step_cache = true,
         .test_ran_marker = try print(arena, "w{d}-{d}", .{ w.index, n }),
@@ -565,7 +564,7 @@ fn runJob(w: *Worker, arena: Allocator, io: std.Io, n: usize) !void {
     const text = out.written();
     w.stats.jobs += 1;
     if (!res.succeeded)
-        return w.fault("job {d} ({s}) failed: {s}\n{s}", .{ n, c, res.engine_error orelse "-", w.log(text) });
+        return w.fault("job {d} ({s}) failed: {s}\n{s}", .{ n, c, res.job_error orelse "-", w.log(text) });
 
     var nonces: [max_depth][]const u8 = undefined;
     for (0..depth) |i| {
@@ -630,13 +629,12 @@ fn runVolumeJob(w: *Worker, arena: Allocator, io: std.Io, n: usize) !void {
     steps[2] = testStep(try print(arena,
         \\: $GITHUB_SHA; sha256sum -c {s}/{s}.sum && echo "@whole {s}"; rm -f {s}/{s}.data
     , .{ cache, nonce, nonce, cache, nonce }));
-    var env: std.process.Environ.Map = .init(arena);
     var out: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &out.writer } };
     var job = testJob(steps);
     // A few, so that some are free when others are not.
     job.github.repository = try print(arena, "o/r{d}", .{n % 3});
-    const res = try job_steps.run(arena, io, &env, .{
+    const res = try job_steps.run(arena, io, .{
         .native = w.cfg,
         .step_cache = false,
         .package_caches = true,
@@ -647,7 +645,7 @@ fn runVolumeJob(w: *Worker, arena: Allocator, io: std.Io, n: usize) !void {
     const text = out.written();
     w.stats.volume_jobs += 1;
     if (!res.succeeded)
-        return w.fault("volume job {d} lost its volume: {s}\n{s}", .{ n, res.engine_error orelse "-", w.log(text) });
+        return w.fault("volume job {d} lost its volume: {s}\n{s}", .{ n, res.job_error orelse "-", w.log(text) });
     if (std.mem.indexOf(u8, text, try print(arena, "@whole {s}", .{nonce})) == null)
         return w.fault("volume job {d}: its files were not whole at its end:\n{s}", .{ n, w.log(text) });
     if (std.mem.indexOf(u8, text, "@empty 0") != null) w.stats.volume_new += 1;

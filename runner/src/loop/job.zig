@@ -451,9 +451,6 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
     defer if (result.teardown) |t| {
         _ = t.run();
     };
-    // The engine was starting when this job opened its session, so its cache may have been
-    // wiped: warmed again for the next job.
-    if (result.engine_waited) if (c.warmer) |w| w.request();
     // The steps are done: register the next runner, and open its session, while this job is
     // wrapped up.
     if (c.next) |slot| if (slot.* == null and !stopRequested()) {
@@ -841,15 +838,11 @@ pub fn execute(
         trust.vouches(cfg.trusted_refs, cfg.trusted_events, job.github),
     );
     // A native job is measured in its own cgroup (`admission.Gate.native`).
-    if (native) |*n| n.gate = c.gate;
-    var result = try job_steps.run(c.arena, c.io, c.environ, .{
-        .dagger_cmd = c.cfg.dagger_cmd,
+    native.gate = c.gate;
+    var result = try job_steps.run(c.arena, c.io, .{
         .image = c.cfg.image,
         .js_runtime = c.cfg.js_runtime,
-        .engine = c.cfg.engineEndpoint(),
-        .engineless = c.cfg.engineless(),
         .gpa = c.gpa,
-        .nesting = c.cfg.dagger_nesting,
         .package_caches = c.cfg.package_caches,
         .tool_trees = c.cfg.tool_trees,
         // The same rule as the gate above, without its `*`: a runner that lets every job through
@@ -881,16 +874,13 @@ pub fn execute(
     errdefer if (result.teardown) |t| {
         _ = t.run();
     };
-    // A cancel can also end the job through a query it cut short (past the grace period).
+    // A cancel can also end the job through a step it cut short (past the grace period).
     if (cancel.requested.load(.acquire)) {
         result.cancelled = true;
         result.succeeded = false;
     }
-    if (result.engine_error) |msg| if (!result.cancelled) {
-        try log.append(job.check_run_id, 0, .stderr, if (c.cfg.engineless())
-            "the job could not run before its steps:"
-        else
-            "dagger failed before running the steps:");
+    if (result.job_error) |msg| if (!result.cancelled) {
+        try log.append(job.check_run_id, 0, .stderr, "the job could not run before its steps:");
         try log.append(job.check_run_id, 0, .stderr, msg);
     };
     return result;
@@ -903,7 +893,7 @@ fn failedInSetUp(arena: std.mem.Allocator, steps: usize) !job_steps.Result {
     @memset(step_results, .{});
     return .{
         .steps = step_results,
-        .engine_error = null,
+        .job_error = null,
         .succeeded = false,
         .set_up_failed = true,
     };
