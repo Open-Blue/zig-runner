@@ -453,22 +453,12 @@ pub const Config = struct {
     test_exec: ?TestExec = null,
 };
 
-/// What answers a job's execs in tests (`Config.test_exec`): given the exec's argv and env and
-/// the directory of the layer it would write, it sends the exec's output to `out` and writes
-/// into the layer what the exec would have.
-pub const TestExec = struct {
-    ptr: *anyopaque,
-    runFn: *const fn (
-        ptr: *anyopaque,
-        arena: Allocator,
-        argv: []const []const u8,
-        env: []const []const u8,
-        layer: []const u8,
-        out: sandbox.Output,
-    ) anyerror!sandbox.Ended,
-    /// Stops the exec under way, as `abort` stops a sandbox's; false when none is.
-    abortFn: ?*const fn (ptr: *anyopaque) bool = null,
-};
+/// What answers a job's execs in tests (`Config.test_exec`): the fake of `steps/testing.zig`,
+/// which, given the exec's argv and env and the directory of the layer it would write, sends the
+/// exec's output to `out` and writes into the layer what the exec would have (`FakeExec.run`),
+/// and stops the exec under way as `abort` stops a sandbox's (`FakeExec.abort`).
+/// Only in tests: the runner itself never imports the fake.
+pub const TestExec = if (builtin.is_test) *@import("../steps/testing.zig").FakeExec else noreturn;
 
 /// One layer of the job's overlay.
 pub const Layer = struct {
@@ -3202,7 +3192,7 @@ fn send(ptr: *anyopaque, arena: Allocator, doc: []const u8, limit: usize) anyerr
 /// another job running the same key (`claimKey`).
 fn abort(ptr: *anyopaque) bool {
     const b: *Backend = @ptrCast(@alignCast(ptr));
-    if (b.test_exec) |t| if (t.abortFn) |f| return f(t.ptr);
+    if (builtin.is_test) if (b.test_exec) |f| return f.abort();
     // A paused (frozen) job takes no signal until it is thawed: thawed first (`Gate.thaw`).
     if (b.gate) |g| g.thaw();
     if (b.running.kill(b.io)) return true;
@@ -3337,11 +3327,11 @@ fn runIn(
     const upper = if (new_layer) try b.layerName('L') else "BU";
     const upper_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ b.dir, upper });
     try std.Io.Dir.cwd().createDirPath(b.io, upper_path);
-    if (b.test_exec) |t| {
-        const ended = try t.runFn(t.ptr, arena, argv, env, upper_path, out);
+    if (builtin.is_test) if (b.test_exec) |t| {
+        const ended = try t.run(arena, argv, env, upper_path, out);
         if (new_layer) try b.pushLayer(upper, upper_path, idmapped);
         return ended;
-    }
+    };
     const base_id = b.idBase();
     const netns = b.networkPath() catch return .{
         .code = 1,
