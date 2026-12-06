@@ -14,7 +14,10 @@
 //!   UDP and TCP to port 53 of the jobs' nameservers (`net.Resolver`, at most three IPv4
 //!   addresses), out of whichever interface the host routes them by, so a resolver behind
 //!   Tailscale (MagicDNS's 100.100.100.100 through `tailscale0`) or on another network of the
-//!   host's answers a job, and nothing else there is reached.
+//!   host's answers a job, and nothing else there is reached. Out of an uplink, nothing to the
+//!   private ranges around the host (`net.lan_blocked`: the LAN, a tailnet, cloud metadata) but
+//!   the prefixes the operator allows (`RUNNER_NATIVE_EGRESS_ALLOW`): a job reaches the internet,
+//!   not the router, a NAS or the other machines next to the host.
 //! - The instances jobs may reach (`net.Reach`, a Gitea or Forgejo the runner serves): in `forward`
 //!   and `input`, TCP from the bridge to that address and port, out of whichever interface leads
 //!   there (a LAN, Tailscale) or to the host's own address. On the host's loopback an instance
@@ -62,14 +65,15 @@ const net = @import("net.zig");
 pub const table = "zig_runner";
 
 /// The helper's subcommand that makes the rules in the caller's network namespace (`main.zig`
-/// dispatches it): `zig-runner native-nft <subnet> [uplink...] [dns=<IPv4>...]`. The runner makes
+/// dispatches it): `zig-runner native-nft <subnet> [uplink...] [dns=<IPv4>...] [reach=<IPv4>:<port>...]
+/// [allow=<prefix>...]`. The runner makes
 /// them itself
 /// (`net.natRules`); this is for the tests, which make them in a namespace of their own, and for
 /// an operator making them ahead of the runner.
 pub const command = "native-nft";
 
 pub fn main(args: []const []const u8) u8 {
-    if (args.len < 1) return fail("native nft: usage: native-nft <subnet> [uplink...] [dns=<IPv4>...]");
+    if (args.len < 1) return fail("native nft: usage: native-nft <subnet> [uplink...] [dns=<IPv4>...] [reach=<IPv4>:<port>...] [allow=<prefix>...]");
     const subnet = net.Subnet.parse(args[0]) catch return fail("native nft: a subnet");
     var ups_buf: [16][]const u8 = undefined;
     var ups: std.ArrayList([]const u8) = .initBuffer(&ups_buf);
@@ -77,8 +81,13 @@ pub fn main(args: []const []const u8) u8 {
     var dns: std.ArrayList([4]u8) = .initBuffer(&dns_buf);
     var reach_buf: [net.max_reach]net.Reach = undefined;
     var reach: std.ArrayList(net.Reach) = .initBuffer(&reach_buf);
+    var allow_buf: [net.max_egress_allow]net.Prefix = undefined;
+    var allow: std.ArrayList(net.Prefix) = .initBuffer(&allow_buf);
     for (args[1..]) |arg| {
-        if (std.mem.cutPrefix(u8, arg, "reach=")) |text| {
+        if (std.mem.cutPrefix(u8, arg, "allow=")) |text| {
+            const p = net.Prefix.parse(text) catch return fail("native nft: an allow=<prefix>");
+            allow.appendBounded(p) catch return fail("native nft: too many allowed prefixes");
+        } else if (std.mem.cutPrefix(u8, arg, "reach=")) |text| {
             const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return fail("native nft: reach=<IPv4>:<port>");
             const a = net.parseIp4(text[0..colon]) orelse return fail("native nft: a reach address");
             const port = std.fmt.parseInt(u16, text[colon + 1 ..], 10) catch return fail("native nft: a reach port");
@@ -91,7 +100,7 @@ pub fn main(args: []const []const u8) u8 {
             ups.appendBounded(arg) catch return fail("native nft: too many uplinks");
         }
     }
-    if (apply(subnet, ups.items, dns.items, reach.items)) |why| {
+    if (apply(subnet, ups.items, dns.items, reach.items, allow.items)) |why| {
         var buf: [512]u8 = undefined;
         return fail(std.fmt.bufPrint(&buf, "native nft: {s}", .{why}) catch "native nft: failed");
     }
@@ -116,6 +125,7 @@ pub fn apply(
     uplinks: []const []const u8,
     dns: []const [4]u8,
     reach: []const net.Reach,
+    allow: []const net.Prefix,
 ) ?[]const u8 {
     var sock = Socket.open() catch return "cannot open an nftables netlink socket";
     defer sock.close();
@@ -128,7 +138,7 @@ pub fn apply(
     const merged = mergedReach(reach, &merged_buf);
     var attempt: u32 = 0;
     while (true) : (attempt += 1) {
-        const e = sock.replace(subnet, uplinks, dns, merged) catch |err| return @errorName(err);
+        const e = sock.replace(subnet, uplinks, dns, merged, allow) catch |err| return @errorName(err);
         switch (e) {
             .SUCCESS => return null,
             // A rule removed or a chain made under us: read again.
@@ -535,6 +545,7 @@ fn ruleBatch(
     uplinks: []const []const u8,
     dns: []const [4]u8,
     reach: []const net.Reach,
+    allow: []const net.Prefix,
     host: HostChains,
 ) void {
     // Made if missing, then removed and made afresh: one batch is one transaction, so no packet
@@ -559,19 +570,37 @@ fn ruleBatch(
         b.endRule(rr);
     }
 
-    // forward: from the bridge out through an uplink, and DNS to the jobs' nameservers out of
-    // any interface, nothing else from it; to it, replies only.
+    // forward: DNS to the jobs' nameservers and the instances they may reach, out of any
+    // interface; the prefixes the operator allows, out through an uplink; then nothing to the
+    // private ranges around the host (the LAN, a tailnet, metadata); then anything else out through
+    // an uplink, nothing else from the bridge; to it, replies only.
+    dnsRules(b, "forward", dns);
+    reachRules(b, "forward", reach, subnet);
+    for (allow) |p| for (uplinks) |up| {
+        const r = b.rule(table, "forward", linux.NLM_F_APPEND);
+        b.ifname(.iif, .eq, bridge_name);
+        const name = uplinkName(up);
+        b.ifname(.oif, .eq, name.slice());
+        b.destIn(p);
+        b.verdict(nf_accept);
+        b.endRule(r);
+    };
+    for (net.lan_blocked) |p| {
+        const r = b.rule(table, "forward", linux.NLM_F_APPEND);
+        b.ifname(.iif, .eq, bridge_name);
+        b.destIn(p);
+        b.counter();
+        b.verdict(nf_drop);
+        b.endRule(r);
+    }
     for (uplinks) |up| {
         const r = b.rule(table, "forward", linux.NLM_F_APPEND);
         b.ifname(.iif, .eq, bridge_name);
-        var name: [16]u8 = @splat(0);
-        @memcpy(name[0..up.len], up);
-        b.ifname(.oif, .eq, name[0 .. up.len + 1]);
+        const name = uplinkName(up);
+        b.ifname(.oif, .eq, name.slice());
         b.verdict(nf_accept);
         b.endRule(r);
     }
-    dnsRules(b, "forward", dns);
-    reachRules(b, "forward", reach, subnet);
     var r = b.rule(table, "forward", linux.NLM_F_APPEND);
     b.ifname(.iif, .eq, bridge_name);
     b.verdict(nf_drop);
@@ -630,6 +659,21 @@ fn ruleBatch(
         b.verdict(nf_accept);
         b.endRule(h);
     };
+}
+
+/// An uplink's name as iptables-nft matches an interface exactly: with its terminating zero.
+const UplinkName = struct {
+    buf: [16]u8,
+    len: usize,
+    fn slice(n: *const UplinkName) []const u8 {
+        return n.buf[0..n.len];
+    }
+};
+
+fn uplinkName(up: []const u8) UplinkName {
+    var n: UplinkName = .{ .buf = @splat(0), .len = up.len + 1 };
+    @memcpy(n.buf[0..up.len], up);
+    return n;
 }
 
 /// In `chain`: from the bridge, UDP and TCP to port 53 of each of the jobs' nameservers accepted.
@@ -1082,6 +1126,17 @@ const Batch = struct {
     }
 
     /// `ip saddr <subnet>`: the source address loaded, masked, compared.
+    /// `ip daddr <p>`: the destination address loaded, masked to the prefix, compared. A /0 is
+    /// every address, and matches with no expression.
+    fn destIn(b: *Batch, p: net.Prefix) void {
+        if (p.len == 0) return;
+        b.payloadLoad(nft_payload_network_header, 16, 4);
+        var mask: [4]u8 = undefined;
+        std.mem.writeInt(u32, &mask, p.mask(), .big);
+        if (p.len < 32) b.bitwise(&mask);
+        b.cmp(.eq, &p.base);
+    }
+
     fn sourceIn(b: *Batch, subnet: net.Subnet) void {
         b.expr("payload");
         const d = b.begin(nfta_expr_data);
@@ -1125,6 +1180,7 @@ const Socket = struct {
         uplinks: []const []const u8,
         dns: []const [4]u8,
         reach: []const net.Reach,
+        allow: []const net.Prefix,
     ) !linux.E {
         var stale_buf: [64]Stale = undefined;
         var stale: std.ArrayList(Stale) = .initBuffer(&stale_buf);
@@ -1146,7 +1202,7 @@ const Socket = struct {
         for (scanned) |tc| try s.bridgeRules(tc[0], tc[1], &stale);
         var buf: [32 * 1024]u8 align(4) = undefined;
         var b: Batch = .init(&buf, s.seq);
-        ruleBatch(&b, subnet, uplinks, dns, reach, .{ .accept_in = accept.items, .stale = stale.items });
+        ruleBatch(&b, subnet, uplinks, dns, reach, allow, .{ .accept_in = accept.items, .stale = stale.items });
         const bytes = b.finish();
         if (b.overflow) return error.TooManyRules;
         s.seq = b.seq + 1;
@@ -1376,7 +1432,7 @@ test "the batch: begin, every message acknowledged, end, within its buffer" {
     var b: Batch = .init(&buf, 100);
     const stale = [_]Stale{.{ .table = "filter", .chain = "FORWARD", .handle = 7 }};
     const dns = [_][4]u8{ .{ 100, 100, 100, 100 }, .{ 192, 168, 1, 1 } };
-    ruleBatch(&b, net.Subnet.default, &.{ "eth0", "wlp0s20f3" }, &dns, &.{}, .{
+    ruleBatch(&b, net.Subnet.default, &.{ "eth0", "wlp0s20f3" }, &dns, &.{}, &.{}, .{
         .accept_in = &.{ "FORWARD", "DOCKER-USER" },
         .stale = &stale,
     });
@@ -1389,9 +1445,9 @@ test "the batch: begin, every message acknowledged, end, within its buffer" {
     try std.testing.expectEqual(@as(u16, nfnl_msg_batch_begin), types.items[0]);
     try std.testing.expectEqual(@as(u16, nfnl_msg_batch_end), types.getLast());
     // 3 table messages, 4 chains, 2 uplinks' accepts and 10 more rules of ours (2 of them dropping
-    // what a job's port itself sends the host), UDP and TCP to 2
+    // what a job's port itself sends the host), the 5 private ranges' drops, UDP and TCP to 2
     // nameservers in forward and input, 1 removal, and 2 accepts in each of the host's 2 chains.
-    try std.testing.expectEqual(@as(u32, 3 + 4 + 12 + 2 * 2 * 2 + 1 + 4), b.acks);
+    try std.testing.expectEqual(@as(u32, 3 + 4 + 12 + net.lan_blocked.len + 2 * 2 * 2 + 1 + 4), b.acks);
     try std.testing.expectEqual(@as(usize, b.acks + 2), types.items.len);
 }
 
@@ -1400,7 +1456,7 @@ test "the instances jobs may reach add one accept each, the loopback's in input 
         fn acks(reach: []const net.Reach) u32 {
             var buf: [32 * 1024]u8 align(4) = undefined;
             var b: Batch = .init(&buf, 100);
-            ruleBatch(&b, net.Subnet.default, &.{"eth0"}, &.{}, reach, .{ .accept_in = &.{}, .stale = &.{} });
+            ruleBatch(&b, net.Subnet.default, &.{"eth0"}, &.{}, reach, &.{}, .{ .accept_in = &.{}, .stale = &.{} });
             _ = b.finish();
             std.testing.expect(!b.overflow) catch @panic("the batch overflowed");
             return b.acks;
@@ -1506,7 +1562,7 @@ fn contendedApply(c: *Contended) void {
 
 fn applyRounds(c: *Contended) void {
     for (0..applies) |_| {
-        const why = apply(net.Subnet.default, &.{"eth0"}, &.{}, &.{}) orelse continue;
+        const why = apply(net.Subnet.default, &.{"eth0"}, &.{}, &.{}, &.{}) orelse continue;
         _ = c.failures.fetchAdd(1, .monotonic);
         while (!c.mu.tryLock()) std.atomic.spinLoopHint();
         defer c.mu.unlock();
@@ -1663,7 +1719,7 @@ fn dockerPublished(c: *Published, suffix: []const u8, dir: []const u8) void {
         c.fail("the topology: {s}", .{ran.stderr[0..@min(ran.stderr.len, 600)]});
         return;
     }
-    if (apply(net.Subnet.default, &.{"d0"}, &.{}, &.{.{ .addr = .{ 10, 1, 0, 48 }, .port = 3398 }})) |why| {
+    if (apply(net.Subnet.default, &.{"d0"}, &.{}, &.{.{ .addr = .{ 10, 1, 0, 48 }, .port = 3398 }}, &.{})) |why| {
         c.fail("apply: {s}", .{why});
         return;
     }
@@ -1938,7 +1994,7 @@ fn pinned(c: *Pinned, suffix: []const u8, dir: []const u8, pin: bool) void {
             return;
         }
     };
-    if (apply(net.Subnet.default, &.{"d0"}, &.{}, &.{.{ .addr = .{ 10, 1, 0, 48 }, .port = 3398 }})) |why| {
+    if (apply(net.Subnet.default, &.{"d0"}, &.{}, &.{.{ .addr = .{ 10, 1, 0, 48 }, .port = 3398 }}, &.{})) |why| {
         c.fail("apply: {s}", .{why});
         return;
     }
@@ -2420,7 +2476,7 @@ fn linkLocal(c: *Pinned, suffix: []const u8, dir: []const u8, mode: LinkLocalMod
         c.fail("pinSource: {s}", .{why});
         return;
     }
-    if (mode.rules) if (apply(net.Subnet.default, &.{"d0"}, &.{}, &.{})) |why| {
+    if (mode.rules) if (apply(net.Subnet.default, &.{"d0"}, &.{}, &.{}, &.{})) |why| {
         c.fail("apply: {s}", .{why});
         return;
     };
@@ -2530,4 +2586,133 @@ test "native nft: a job's frames to a link-local group address reach nothing of 
         if (mode.guard) try std.testing.expect(std.mem.indexOf(u8, out, "ingress_dropped 20") != null);
         try std.testing.expect(std.mem.indexOf(u8, out, "forwarded 0") != null);
     }
+}
+
+/// What `lanBlocked` found, as `Published` holds it for the instance's test.
+const Lan = Published;
+
+/// The host in a network namespace of its own (this thread's): the jobs' bridge `zr0` with one job
+/// on it, and an uplink `up0` (the host's default route) to a "LAN" namespace that holds the
+/// router's private address, 192.168.77.2, and a public one, 203.0.113.5 (TEST-NET-3), both
+/// answering on :8080. The runner's rules are applied with nothing allowed, and then with the
+/// router's address allowed: the job reaches the public address both times, the router only the
+/// second.
+fn lanBlocked(c: *Lan, suffix: []const u8, dir: []const u8) void {
+    const unshared = linux.unshare(linux.CLONE.NEWNET);
+    if (linux.errno(unshared) != .SUCCESS) {
+        c.skip = "no network namespace of its own";
+        return;
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    const tools = std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", "command -v ip python3 >/dev/null" } }) catch null;
+    if (tools == null or tools.?.term != .exited or tools.?.term.exited != 0) {
+        c.skip = "ip or python3 is missing";
+        return;
+    }
+    const setup =
+        \\set -e
+        \\sfx=$1; d=$2
+        \\ip link set lo up
+        \\ip link add zr0 type bridge; ip addr add 10.211.0.1/16 dev zr0; ip link set zr0 up
+        \\ip netns add zrt-j-$sfx; ip netns add zrt-lan-$sfx
+        \\ip link add vj type veth peer name vj1; ip link set vj1 netns zrt-j-$sfx; ip link set vj master zr0; ip link set vj up
+        \\ip netns exec zrt-j-$sfx sh -c "ip link set lo up; ip addr add 10.211.0.2/16 dev vj1; ip link set vj1 up; ip route add default via 10.211.0.1"
+        \\ip link add up0 type veth peer name up1; ip link set up1 netns zrt-lan-$sfx
+        \\ip addr add 192.168.77.1/24 dev up0; ip link set up0 up; ip route add default via 192.168.77.2
+        \\ip netns exec zrt-lan-$sfx sh -c "ip link set lo up; ip addr add 192.168.77.2/24 dev up1; ip addr add 203.0.113.5/32 dev lo; ip link set up1 up"
+        \\echo 1 > /proc/sys/net/ipv4/ip_forward
+        \\cat > $d/serve.py <<'EOF'
+        \\import socket
+        \\s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", 8080)); s.listen(8)
+        \\while True:
+        \\    c, _ = s.accept(); c.sendall(b"hi"); c.close()
+        \\EOF
+        \\cat > $d/try.py <<'EOF'
+        \\import socket, sys
+        \\try:
+        \\    s = socket.create_connection((sys.argv[1], 8080), 2); print("answer" if s.recv(2) else "silent")
+        \\except OSError:
+        \\    print("none")
+        \\EOF
+        \\ip netns exec zrt-lan-$sfx python3 $d/serve.py >/dev/null 2>&1 &
+        \\sleep 0.5
+    ;
+    const ran = std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", setup, "sh", suffix, dir } }) catch |e| {
+        c.fail("the topology: {s}", .{@errorName(e)});
+        return;
+    };
+    if (ran.term != .exited or ran.term.exited != 0) {
+        c.fail("the topology: {s}", .{ran.stderr[0..@min(ran.stderr.len, 600)]});
+        return;
+    }
+    const probe =
+        \\sfx=$1; d=$2; tag=$3
+        \\echo "$tag public $(ip netns exec zrt-j-$sfx python3 $d/try.py 203.0.113.5)"
+        \\echo "$tag router $(ip netns exec zrt-j-$sfx python3 $d/try.py 192.168.77.2)"
+    ;
+    var out: std.ArrayList(u8) = .empty;
+    const rounds = [_]struct { []const u8, []const net.Prefix }{
+        .{ "blocked", &.{} },
+        .{ "allowed", &.{.{ .base = .{ 192, 168, 77, 2 }, .len = 32 }} },
+    };
+    for (rounds) |round| {
+        if (apply(net.Subnet.default, &.{"up0"}, &.{}, &.{}, round[1])) |why| {
+            c.fail("apply: {s}", .{why});
+            return;
+        }
+        const got = std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", probe, "sh", suffix, dir, round[0] } }) catch |e| {
+            c.fail("the probe: {s}", .{@errorName(e)});
+            return;
+        };
+        out.appendSlice(arena, got.stdout) catch return;
+    }
+    c.out_len = @min(out.items.len, c.out.len);
+    @memcpy(c.out[0..c.out_len], out.items[0..c.out_len]);
+}
+
+test "native nft: a job reaches the internet but not the host's LAN, unless the operator allows it" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
+    const suffix = try std.fmt.allocPrint(arena, "{d}", .{linux.getpid()});
+    const required = blk: {
+        var env = try std.testing.environ.createMap(arena);
+        break :blk std.mem.eql(u8, env.get("ZIG_RUNNER_REQUIRE_NATIVE") orelse "", "1");
+    };
+    var c: Lan = .{};
+    const t = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, lanBlocked, .{ &c, suffix, dir });
+    t.join();
+    // The LAN's server is stopped (deleting a namespace does not end its processes), and the
+    // namespaces go.
+    const clean = try std.fmt.allocPrint(
+        arena,
+        "for n in j lan; do for p in $(ip netns pids zrt-$n-{s} 2>/dev/null); do kill $p; done; ip netns del zrt-$n-{s} 2>/dev/null; done; true",
+        .{ suffix, suffix },
+    );
+    _ = std.process.run(arena, std.testing.io, .{ .argv = &.{ "sh", "-c", clean } }) catch {};
+    if (c.skip) |why| {
+        if (required) {
+            std.debug.print("native nft: cannot run ({s}), and ZIG_RUNNER_REQUIRE_NATIVE=1\n", .{why});
+            return error.TestUnexpectedResult;
+        }
+        return error.SkipZigTest;
+    }
+    if (c.failed) {
+        std.debug.print("native nft: {s}\n", .{c.why[0..c.why_len]});
+        return error.TestUnexpectedResult;
+    }
+    const out = c.out[0..c.out_len];
+    errdefer std.debug.print("native nft: {s}\n", .{out});
+    // The control: the public address answers, so the job's way out works.
+    try std.testing.expect(std.mem.indexOf(u8, out, "blocked public answer") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "blocked router none") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "allowed public answer") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "allowed router answer") != null);
 }
