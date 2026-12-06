@@ -3177,11 +3177,10 @@ fn endPauseAfter(pool: *admission.Admission, slot: usize, after_ms: i64) void {
 }
 
 test "a whole job: a step paused longer than its timeout is not stopped while paused, only at the extended deadline, and the pause is reported" {
-    const io = std.testing.io;
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
+    const io = std.testing.io;
     var hog = testStep("hog");
     hog.timeout_minutes = .{ .lit = "1" };
     const steps = [_]job_mod.Step{hog};
@@ -3189,29 +3188,25 @@ test "a whole job: a step paused longer than its timeout is not stopped while pa
     var slots = [_]admission.Admission.Slot{.{}};
     var pool: admission.Admission = .init(io, .{}, &slots);
     var gate: admission.Gate = .{ .pool = &pool, .slot = 0 };
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{.{ .hold = true }} };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ends: std.Io.Writer.Allocating = .init(arena);
     const t0 = std.Io.Clock.awake.now(io).toMilliseconds();
     slots[0].paused = true;
     slots[0].paused_since_ms = t0;
     var ending = try io.concurrent(endPauseAfter, .{ &pool, 0, 1_200 });
     defer ending.cancel(io);
-    HoldingSession.reset();
-    var unused: u8 = 0;
-    var ends: std.Io.Writer.Allocating = .init(arena);
-    var buf: [4096]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, io, &env, .{
-        .test_session_argv = &.{ "sh", "-c", fake_child },
-        .test_transport = HoldingSession.transport(&unused),
+    const res = (try runFaked(arena, &tmp, &fake, .{
         .test_timeout_unit_ms = 300,
         .pause = gate.pauseClock(),
         .step_ends = &ends,
-    }, testJob(&steps), &log);
+    }, testJob(&steps))).res;
     const took = std.Io.Clock.awake.now(io).toMilliseconds() - t0;
     // Not stopped before the pause ended and the 300 ms after it were out: 1_500 ms from the start
     // of the pause, less a few ms the step began late.
     try std.testing.expect(took >= 1_490);
-    try std.testing.expectEqual(@as(u32, 1), HoldingSession.aborted.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), fake.aborted.load(.acquire));
     try std.testing.expectEqual(Outcome.failure, res.steps[0].outcome);
     // At most the pause as it was: endPauseAfter counts from its start to when it ended, which is
     // 1_200 ms plus however late the sleep woke (tens of ms on a busy arm64 runner, 2026-11-20).
@@ -5055,40 +5050,29 @@ test "with id-token: write, every step can request OIDC tokens, and so always ru
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     const steps = [_]job_mod.Step{ testStep("one"), testStep("two") };
     for ([_]bool{ true, false }) |granted| {
         var job = testJob(&steps);
         job.secrets = &.{"ghs_jobtoken"};
         job.job_token = "ghs_jobtoken";
         if (granted) job.runtime.id_token_url = "https://token.test/idtoken?api-version=2.0";
-        const answers = [_][]const u8{
-            base_answer,
-            "{\"data\":{\"zsec0\":{\"id\":\"SEC_ID\"}}}", // registered once for the job
-            try exec(arena, "C1", 0, ""),
-            try exec(arena, "C2", 0, ""),
-        };
-        var fake: FakeSession = .{ .answers = if (granted) &answers else &.{ answers[0], answers[2], answers[3] }, .arena = arena };
-        var buf: [4096]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-        const res = try run(arena, std.testing.io, &env, .{ .step_cache = true, .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, job, &log);
+        var fake: FakeExec = .{ .arena = arena, .answers = &.{ .{}, .{} } };
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const res = (try runFaked(arena, &tmp, &fake, .{ .step_cache = true }, job)).res;
         try std.testing.expect(res.succeeded);
-        const seen = fake.seen.items;
-        for (seen) |d| try std.testing.expect(braceBalanced(d));
-        if (!granted) {
-            try std.testing.expectEqual(@as(usize, 3), seen.len);
-            for (seen) |d| try std.testing.expect(std.mem.indexOf(u8, d, "ACTIONS_ID_TOKEN") == null);
-            continue;
-        }
-        try std.testing.expectEqual(@as(usize, 4), seen.len);
-        try std.testing.expect(std.mem.indexOf(u8, seen[1], "setSecret") != null);
-        for ([_][]const u8{ seen[2], seen[3] }) |d| {
-            try std.testing.expect(std.mem.indexOf(u8, d, "'ACTIONS_ID_TOKEN_REQUEST_URL=https://token.test/idtoken?api-version=2.0'") != null);
-            try std.testing.expect(std.mem.indexOf(u8, d, "withSecretVariable(name:\"ZIG_SECRET_0\",secret:\"SEC_ID\")") != null);
-            try std.testing.expect(std.mem.indexOf(u8, d, "'ACTIONS_ID_TOKEN_REQUEST_TOKEN='\\\"$ZIG_SECRET_0\\\"") != null);
-            try std.testing.expect(std.mem.indexOf(u8, d, "runs this step every time: it can request OIDC tokens (id-token: write)") != null);
-            try std.testing.expect(std.mem.indexOf(u8, d, "ghs_") == null);
+        try std.testing.expectEqual(@as(usize, 2), fake.next);
+        for (fake.scripts.items) |script| try std.testing.expect(std.mem.indexOf(u8, script, "ghs_") == null);
+        for (1..3) |n| {
+            const s = try fakeStep(&fake, n);
+            if (!granted) {
+                try std.testing.expect(std.mem.indexOf(u8, s.script, "ACTIONS_ID_TOKEN") == null);
+                try std.testing.expect(envValue(s.env, "ACTIONS_ID_TOKEN_REQUEST_URL") == null);
+                continue;
+            }
+            try std.testing.expect(std.mem.indexOf(u8, s.script, "'ACTIONS_ID_TOKEN_REQUEST_URL=https://token.test/idtoken?api-version=2.0'") != null);
+            try std.testing.expect(std.mem.indexOf(u8, s.script, "'ACTIONS_ID_TOKEN_REQUEST_TOKEN='") != null);
+            try std.testing.expect(std.mem.indexOf(u8, s.script, "runs this step every time: it can request OIDC tokens (id-token: write)") != null);
         }
     }
 }

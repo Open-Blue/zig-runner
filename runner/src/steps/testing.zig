@@ -186,6 +186,9 @@ pub const FakeExec = struct {
     /// Each exec's script (`sh -c`'s argument, or its argv joined by spaces), and its env.
     scripts: std.ArrayList([]const u8) = .empty,
     envs: std.ArrayList([]const []const u8) = .empty,
+    /// Whether an exec is holding (`Answer.hold`), and how many times one was stopped.
+    holding: std.atomic.Value(bool) = .init(false),
+    aborted: std.atomic.Value(u32) = .init(0),
 
     pub const Answer = struct {
         code: i32 = 0,
@@ -199,10 +202,13 @@ pub const FakeExec = struct {
         bare: bool = false,
         /// Files the exec leaves in the job's filesystem: an absolute path and its text each.
         files: []const [2][]const u8 = &.{},
+        /// The exec goes on until it is stopped (`Backend.abort`, a timeout's or a cancel's),
+        /// and ends killed.
+        hold: bool = false,
     };
 
     pub fn testExec(f: *FakeExec) Backend.TestExec {
-        return .{ .ptr = f, .runFn = run };
+        return .{ .ptr = f, .runFn = run, .abortFn = abort };
     }
 
     fn run(
@@ -242,7 +248,20 @@ pub const FakeExec = struct {
             .sub_path = path,
             .data = try scripts.combine(arena, a.fc, ran),
         });
+        if (a.hold) {
+            f.holding.store(true, .release);
+            defer f.holding.store(false, .release);
+            while (f.aborted.load(.acquire) == 0) try io.sleep(.fromMilliseconds(5), .awake);
+            return .{ .code = 137, .failure = "", .killed = true };
+        }
         return .{ .code = a.code, .failure = "" };
+    }
+
+    fn abort(ptr: *anyopaque) bool {
+        const f: *FakeExec = @ptrCast(@alignCast(ptr));
+        if (!f.holding.load(.acquire)) return false;
+        _ = f.aborted.fetchAdd(1, .acq_rel);
+        return true;
     }
 
     /// The log step a script's markers name (`echo '::zig-step::begin <n>'`), as text.
