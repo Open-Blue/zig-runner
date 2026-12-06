@@ -1191,7 +1191,7 @@ test "root runner: a post step that runs as a non-root user, signalled at its st
     try Backend.expectLines(r.text, &.{"heard-int-user"});
 }
 
-test "preload: a JavaScript action, a local one, or an image not in the store is a reason the job cannot run natively" {
+test "preload: a JavaScript action or an image not in the store is a reason the job cannot run natively; a local action is not looked at" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -1219,7 +1219,8 @@ test "preload: a JavaScript action, a local one, or an image not in the store is
         .{ .step = never, .why = null },
         .{ .step = never_pre, .why = "o/jspre@v1 is a JavaScript action" },
         .{ .step = usesStep("j", "o", "js", "v1", &.{}), .why = "o/js@v1 is a JavaScript action" },
-        .{ .step = local, .why = "is not in o/r at" },
+        // A local action is read when its step runs, from the workspace as earlier steps left it.
+        .{ .step = local, .why = null },
         .{ .step = usesStep("f", "o", "far", "v1", &.{}), .why = "zr-test/other:1 is not in the tests' images directory" },
         .{ .step = usesStep("m", "o", "multi", "v1", &.{}), .why = "line 2: ADD of an archive" },
         // One that cannot be fetched is not a reason: native "Set up job" fails with it.
@@ -1328,7 +1329,7 @@ fn ownRepo(arena: Allocator, tmp: *std.testing.TmpDir, files: []const [2][]const
     return std.mem.trim(u8, res.stdout, "\n");
 }
 
-test "local actions natively: judged from the job's commit before the job, read from the workspace in it" {
+test "local actions natively: read from the workspace when their step runs, a refused Dockerfile failing that step" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -1410,23 +1411,28 @@ test "local actions natively: judged from the job's commit before the job, read 
             return error.TestUnexpectedResult;
         };
 
-    // Not at the job's commit, or built from a Dockerfile the builder refuses: the job cannot run natively.
-    const Case = struct { path: []const u8, why: []const u8 };
-    for ([_]Case{
-        .{ .path = "made/by/a/step", .why = "is not in o/r at" },
-        .{ .path = ".github/actions/onbuild", .why = "ONBUILD" },
-    }) |c| {
-        var st = testStep("");
-        st.action = .{ .uses = .{ .owner = "", .name = "", .path = c.path, .ref = "", .local = true } };
-        var j = testJob(&.{st});
-        j.github.server_url = "file:///srv/git";
-        j.github.sha = sha;
+    // Not looked at before the job: a local action is not in any commit the runner fetched.
+    {
         var b = try Backend.init(arena, std.testing.io, std.testing.allocator, cfg);
         defer b.deinit();
-        const why = try preload(&b, j, .bun);
-        errdefer std.debug.print("got: {?s}\n", .{why});
-        try std.testing.expect(std.mem.indexOf(u8, why orelse "", c.why) != null);
+        try std.testing.expect(try preload(&b, job, .bun) == null);
     }
+    // A Dockerfile the builder refuses fails the action's step, saying why, when the step runs.
+    var onbuild = testStep("");
+    onbuild.action = .{ .uses = .{ .owner = "", .name = "", .path = ".github/actions/onbuild", .ref = "", .local = true } };
+    var refused = testJob(&.{ co, onbuild });
+    refused.github.server_url = "file:///srv/git";
+    refused.github.sha = sha;
+    var w2: std.Io.Writer.Allocating = .init(arena);
+    var log2: sink.LogSink = .{ .stdout = .{ .writer = &w2.writer } };
+    const res2 = try job_steps.run(arena, std.testing.io, .{
+        .native = cfg,
+        .step_user = .root,
+        .gpa = std.testing.allocator,
+    }, refused, &log2);
+    errdefer std.debug.print("{s}\n", .{w2.written()});
+    try std.testing.expect(!res2.succeeded);
+    try std.testing.expect(std.mem.indexOf(u8, w2.written(), "ONBUILD") != null);
 }
 
 test "a local action no commit holds is read from the workspace when its step runs, not refused" {
