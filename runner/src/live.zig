@@ -561,11 +561,24 @@ fn uuid(io: std.Io, out: *[36]u8) void {
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     const hex = std.fmt.bytesToHex(b, .lower);
-    _ = std.fmt.bufPrint(
-        out,
-        "{s}-{s}-{s}-{s}-{s}",
-        .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] },
-    ) catch unreachable;
+    // 8-4-4-4-12 hex digits, with a dash between each group.
+    @memcpy(out[0..8], hex[0..8]);
+    @memcpy(out[9..13], hex[8..12]);
+    @memcpy(out[14..18], hex[12..16]);
+    @memcpy(out[19..23], hex[16..20]);
+    @memcpy(out[24..36], hex[20..32]);
+    for ([_]usize{ 8, 13, 18, 23 }) |i| out[i] = '-';
+}
+
+test "a log step's UUID is version 4, in five dashed groups of hex" {
+    var out: [36]u8 = undefined;
+    uuid(std.testing.io, &out);
+    for (out, 0..) |ch, i| switch (i) {
+        8, 13, 18, 23 => try std.testing.expectEqual(@as(u8, '-'), ch),
+        else => try std.testing.expect(std.ascii.isHex(ch) and !std.ascii.isUpper(ch)),
+    };
+    try std.testing.expectEqual(@as(u8, '4'), out[14]);
+    try std.testing.expect(std.mem.indexOfScalar(u8, "89ab", out[19]) != null);
 }
 
 test "feed message: the lines, their step and where they start in its log" {
