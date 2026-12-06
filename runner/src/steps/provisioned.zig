@@ -16,7 +16,7 @@
 const std = @import("std");
 const Sha256 = @import("../sha256.zig").Sha256;
 const set_up = @import("set_up.zig");
-const default_image = @import("../dagger.zig").default_image;
+const default_image = @import("../steps.zig").default_image;
 const pin = @import("provisioned_pin.zig");
 
 pub const Pin = pin.Pin;

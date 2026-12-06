@@ -1,8 +1,8 @@
-# The provisioned image: the default job image (runner/src/dagger.zig, `default_image`) with the
+# The provisioned image: the default job image (runner/src/steps.zig, `default_image`) with the
 # runner's packages installed (set_up.zig, `provision_script` and `provision_runner_script`), for
 # linux/amd64 and linux/arm64, on GitHub's container registry, one image per way steps run (root and
 # the runner user) tagged `<fingerprint>-<variant>`. The runner pulls it, by the digest pinned in
-# runner/src/dagger/provisioned_pin.zig, instead of running apt-get on every new machine and empty
+# runner/src/steps/provisioned_pin.zig, instead of running apt-get on every new machine and empty
 # store (22-45 s, and Ubuntu's mirrors).
 #
 # The script is the runner's own: the binary this builds prints it, the image it runs on and the
@@ -23,9 +23,9 @@ on:
   pull_request:
     paths:
       - runner/provisioned.Dockerfile
-      - runner/src/dagger.zig
-      - runner/src/dagger/set_up.zig
-      - runner/src/dagger/provisioned.zig
+      - runner/src/steps.zig
+      - runner/src/steps/set_up.zig
+      - runner/src/steps/provisioned.zig
       - runner/src/main.zig
       - .github/workflows/provisioned-image.yml
       - .github/scripts/provisioned-pin.sh
@@ -33,9 +33,9 @@ on:
     branches: [main]
     paths:
       - runner/provisioned.Dockerfile
-      - runner/src/dagger.zig
-      - runner/src/dagger/set_up.zig
-      - runner/src/dagger/provisioned.zig
+      - runner/src/steps.zig
+      - runner/src/steps/set_up.zig
+      - runner/src/steps/provisioned.zig
       - runner/src/main.zig
       - .github/workflows/provisioned-image.yml
   workflow_dispatch:

@@ -3,20 +3,20 @@
 
 const std = @import("std");
 const job_mod = @import("../job.zig");
-const Resolved = @import("../dagger.zig").Resolved;
-const shellQuote = @import("../dagger.zig").shellQuote;
-const marker = @import("../dagger.zig").marker;
+const Resolved = @import("../steps.zig").Resolved;
+const shellQuote = @import("../steps.zig").shellQuote;
+const marker = @import("../steps.zig").marker;
 const checkout = @import("checkout.zig");
-const event_dir = @import("../dagger.zig").event_dir;
-const event_path = @import("../dagger.zig").event_path;
-const event_env = @import("../dagger.zig").event_env;
-const withheld_event = @import("../dagger.zig").withheld_event;
-const mark_env = @import("../dagger.zig").mark_env;
-const ran_env = @import("../dagger.zig").ran_env;
-const volatile_env = @import("../dagger.zig").volatile_env;
-const volatile_sentinel = @import("../dagger.zig").volatile_sentinel;
+const event_dir = @import("../steps.zig").event_dir;
+const event_path = @import("../steps.zig").event_path;
+const event_env = @import("../steps.zig").event_env;
+const withheld_event = @import("../steps.zig").withheld_event;
+const mark_env = @import("../steps.zig").mark_env;
+const ran_env = @import("../steps.zig").ran_env;
+const volatile_env = @import("../steps.zig").volatile_env;
+const volatile_sentinel = @import("../steps.zig").volatile_sentinel;
 const containerScript = @import("docker.zig").containerScript;
-const readsRunSpecific = @import("../dagger.zig").readsRunSpecific;
+const readsRunSpecific = @import("../steps.zig").readsRunSpecific;
 
 const Allocator = std.mem.Allocator;
 

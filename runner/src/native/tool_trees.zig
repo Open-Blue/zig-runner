@@ -1,5 +1,5 @@
 //! The tool cache's trees, checked in "Set up job" (docs/native-backend.md, "The tool cache's
-//! trees"): the native counterpart of `dagger/tool_trees.sh`, which the Dagger backend runs in a
+//! trees"): the native counterpart of `steps/tool_trees.sh`, which the Dagger backend runs in a
 //! container. A script that pins a tree's digest (install-zig.sh pins Zig's) skips its own check
 //! of the tree when the runner gives it the same one (`ZIG_RUNNER_TOOL_TREES`), and a replayed
 //! step that names a directory in the tool cache is trusted only when a tree here holds it
@@ -52,7 +52,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
-const dagger = @import("../dagger.zig");
+const job_steps = @import("../steps.zig");
 const sandbox = @import("sandbox.zig");
 const hash_files = @import("hash_files.zig");
 
@@ -131,7 +131,7 @@ pub fn check(
     lists: []const u8,
     mount: []const u8,
     limits: Limits,
-    cancel: ?*const dagger.Cancel,
+    cancel: ?*const job_steps.Cancel,
 ) Allocator.Error!Verdict {
     return (try walk(arena, gpa, io, cache, lists, mount, limits, cancel)).verdict;
 }
@@ -155,7 +155,7 @@ fn walk(
     lists: []const u8,
     mount: []const u8,
     limits: Limits,
-    cancel: ?*const dagger.Cancel,
+    cancel: ?*const job_steps.Cancel,
 ) Allocator.Error!Walked {
     var c: Check = .{
         .io = io,
@@ -332,7 +332,7 @@ pub fn checkOnce(
     cache: []const u8,
     lists: []const u8,
     mount: []const u8,
-    cancel: ?*const dagger.Cancel,
+    cancel: ?*const job_steps.Cancel,
 ) Allocator.Error!Verdict {
     const key = try std.fmt.allocPrint(std.heap.smp_allocator, "{s}\x00{s}\x00{s}", .{ cache, lists, mount });
     defer std.heap.smp_allocator.free(key);
@@ -851,7 +851,7 @@ pub fn walkIdle(
     mount: []const u8,
     left: Left,
     limits: Limits,
-    cancel: ?*const dagger.Cancel,
+    cancel: ?*const job_steps.Cancel,
 ) bool {
     // Whatever stands there is of an older state, and is no longer to be read.
     if (!dropVerdict(arena, io, lists)) return false;
@@ -911,7 +911,7 @@ pub const IdleWalks = struct {
         h: Handoff,
         io: std.Io,
         is: *IdleWalks,
-        cancel: dagger.Cancel = .{},
+        cancel: job_steps.Cancel = .{},
 
         fn free(w: *Idle) void {
             const a = std.heap.smp_allocator;
@@ -1069,7 +1069,7 @@ const Check = struct {
     io: std.Io,
     gpa: Allocator,
     limits: Limits,
-    cancel: ?*const dagger.Cancel,
+    cancel: ?*const job_steps.Cancel,
     deadline_ms: i64,
     /// Files with a ctime from here on are "racy" (ns since the epoch).
     racy_from: i128,
@@ -1953,7 +1953,7 @@ fn expectIn(haystack: []const u8, needle: []const u8) !void {
     }
 }
 
-fn checkWith(arena: Allocator, f: anytype, limits: Limits, cancel: ?*const dagger.Cancel) !Verdict {
+fn checkWith(arena: Allocator, f: anytype, limits: Limits, cancel: ?*const job_steps.Cancel) !Verdict {
     const gpa = std.testing.allocator;
     return check(arena, gpa, std.testing.io, f.cache, f.lists, "/t", limits, cancel);
 }
@@ -2085,7 +2085,7 @@ test "tool trees: a check is bounded in files, bytes and depth, and ends with th
     try expectIn(bytes.note, "stopped: too many bytes");
     const deep = try checkWith(arena, f, .{ .depth = 0 }, null);
     try expectIn(deep.note, "(too deep)");
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     cancel.request(0);
     const v = try checkWith(arena, f, .{}, &cancel);
     try std.testing.expectEqualStrings("", v.env);

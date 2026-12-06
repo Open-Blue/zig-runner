@@ -102,7 +102,7 @@ This is one job at a time on a quiet machine; the lead shrinks as a machine fill
 new-commit job takes about 76 s against GitHub's 41 s: the Pi, not the runner, is the difference.
 
 A step whose script names a run-specific variable (`GITHUB_RUN_ID`, `GITHUB_SHA` and the rest of
-`volatile_env` in `runner/src/dagger.zig`) is never replayed, and the check reads the script's text,
+`volatile_env` in `runner/src/steps.zig`) is never replayed, and the check reads the script's text,
 comments included.
 
 ## Position-independent executable

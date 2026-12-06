@@ -47,13 +47,13 @@ const Store = @import("Store.zig");
 const evict = @import("evict.zig");
 const layers = @import("layers.zig");
 const OciStore = @import("oci/Store.zig");
-const dagger = @import("../dagger.zig");
-const native_reused_note = @import("../dagger/JobLog.zig").native_reused_note;
+const job_steps = @import("../steps.zig");
+const native_reused_note = @import("../steps/JobLog.zig").native_reused_note;
 const sink = @import("../sink.zig");
 const job_mod = @import("../job.zig");
-const set_up = @import("../dagger/set_up.zig");
-const testStep = @import("../dagger/testing.zig").testStep;
-const testJob = @import("../dagger/testing.zig").testJob;
+const set_up = @import("../steps/set_up.zig");
+const testStep = @import("../steps/testing.zig").testStep;
+const testJob = @import("../steps/testing.zig").testJob;
 const print = std.fmt.allocPrint;
 
 /// Set in a worker's environment: `root|index|seed|deadline_ms|cap`.
@@ -556,7 +556,7 @@ fn runJob(w: *Worker, arena: Allocator, io: std.Io, n: usize) !void {
     var env: std.process.Environ.Map = .init(arena);
     var out: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &out.writer } };
-    const res = try dagger.run(arena, io, &env, .{
+    const res = try job_steps.run(arena, io, &env, .{
         .native = w.cfg,
         .step_cache = true,
         .test_ran_marker = try print(arena, "w{d}-{d}", .{ w.index, n }),
@@ -636,7 +636,7 @@ fn runVolumeJob(w: *Worker, arena: Allocator, io: std.Io, n: usize) !void {
     var job = testJob(steps);
     // A few, so that some are free when others are not.
     job.github.repository = try print(arena, "o/r{d}", .{n % 3});
-    const res = try dagger.run(arena, io, &env, .{
+    const res = try job_steps.run(arena, io, &env, .{
         .native = w.cfg,
         .step_cache = false,
         .package_caches = true,

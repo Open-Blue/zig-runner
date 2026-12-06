@@ -2,7 +2,7 @@
 //! service as a long-running sandbox of its own (`sandbox.zig`, as a step's, from its image's
 //! filesystem, `images.zig`), in the job's network namespace, which the steps share; waits until
 //! each is ready (`health.zig`); and "Stop containers" stops them and prints their logs. What the
-//! Dagger path does in `dagger/services.zig`, the log lines included.
+//! Dagger path does in `steps/services.zig`, the log lines included.
 //!
 //! How a job sees its services, as on the Dagger path: by name (`postgres:5432`, an `/etc/hosts`
 //! line of the job's that names the loopback, `Backend.serviceHosts`) and on `localhost` at each
@@ -19,16 +19,16 @@
 const std = @import("std");
 const job_mod = @import("../job.zig");
 const expr = @import("../expr.zig");
-const Exec = @import("../dagger/Exec.zig");
-const Evaluator = @import("../dagger/Evaluator.zig");
-const JobLog = @import("../dagger/JobLog.zig");
+const Exec = @import("../steps/Exec.zig");
+const Evaluator = @import("../steps/Evaluator.zig");
+const JobLog = @import("../steps/JobLog.zig");
 const redact = @import("../redact.zig");
 const Backend = @import("Backend.zig");
 const sandbox = @import("sandbox.zig");
 const health = @import("health.zig");
 const images = @import("images.zig");
 const registry = @import("oci/registry.zig");
-const docker = @import("../dagger/docker.zig");
+const docker = @import("../steps/docker.zig");
 const forward = @import("forward.zig");
 
 const Allocator = std.mem.Allocator;
@@ -114,7 +114,7 @@ const Lines = struct {
 const ready_cap_ms = 30 * 60 * 1000;
 const poll_ms = 10;
 
-/// "Initialize containers" on the native backend (`dagger/services.zig`'s `startServices` hands
+/// "Initialize containers" on the native backend (`steps/services.zig`'s `startServices` hands
 /// it here): every service started, then each waited for, then the published ports relayed.
 /// False when one could not start or never became ready: the job then fails without running
 /// its steps, as on GitHub. The services started so far are stopped with the job
@@ -472,10 +472,10 @@ test "the services' names in the job's hosts file: the loopback, and only names 
 
 // --- tests ---
 
-const dagger = @import("../dagger.zig");
+const job_steps = @import("../steps.zig");
 const engine = @import("../engine.zig");
-const testStep = @import("../dagger/testing.zig").testStep;
-const testJob = @import("../dagger/testing.zig").testJob;
+const testStep = @import("../steps/testing.zig").testStep;
+const testJob = @import("../steps/testing.zig").testJob;
 
 /// A fixture image in the test's images directory (`Config.images`): the test's rootfs, with the
 /// host's /usr bound in for services as for steps (`Config.service_binds`), and a configuration
@@ -1070,7 +1070,7 @@ test "native services: Initialize containers against Dagger's (ZIG_RUNNER_MEASUR
         for (0..runs + 1) |i| {
             var w: std.Io.Writer.Allocating = .init(arena);
             var log: @import("../sink.zig").LogSink = .{ .stdout = .{ .writer = &w.writer } };
-            const res = try dagger.run(arena, io, &env, .{
+            const res = try job_steps.run(arena, io, &env, .{
                 .native = if (native) cfg else null,
                 .engine = if (native) null else .{ .container = container },
                 .step_user = .root,

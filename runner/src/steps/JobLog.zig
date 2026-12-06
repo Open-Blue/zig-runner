@@ -23,9 +23,9 @@ const engine = @import("../engine.zig");
 const matcher = @import("../matcher.zig");
 /// commands.zig; not `commands`, which is a field of `JobLog`.
 const commands_mod = @import("../commands.zig");
-const Annotation = @import("../dagger.zig").Annotation;
-const marker = @import("../dagger.zig").marker;
-const bun_load_errors = @import("../dagger.zig").bun_load_errors;
+const Annotation = @import("../steps.zig").Annotation;
+const marker = @import("../steps.zig").marker;
+const bun_load_errors = @import("../steps.zig").bun_load_errors;
 
 const Allocator = std.mem.Allocator;
 

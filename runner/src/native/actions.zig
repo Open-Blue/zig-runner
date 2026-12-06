@@ -23,17 +23,17 @@ const std = @import("std");
 const job_mod = @import("../job.zig");
 const action = @import("../action.zig");
 const expr = @import("../expr.zig");
-const dagger = @import("../dagger.zig");
-const native_reused_note = @import("../dagger/JobLog.zig").native_reused_note;
+const job_steps = @import("../steps.zig");
+const native_reused_note = @import("../steps/JobLog.zig").native_reused_note;
 const Backend = @import("Backend.zig");
 const sandbox = @import("sandbox.zig");
 const images = @import("images.zig");
 const docker_action = @import("docker_action.zig");
 const tarball = @import("tarball.zig");
-const fetch_retry = @import("../dagger/fetch_retry.zig");
-const checkout_mod = @import("../dagger/checkout.zig");
-const Exec = @import("../dagger/Exec.zig");
-const js = @import("../dagger/js.zig");
+const fetch_retry = @import("../steps/fetch_retry.zig");
+const checkout_mod = @import("../steps/checkout.zig");
+const Exec = @import("../steps/Exec.zig");
+const js = @import("../steps/js.zig");
 const config = @import("../config.zig");
 
 const Allocator = std.mem.Allocator;
@@ -207,18 +207,18 @@ fn readOwn(b: *Backend, job: job_mod.Job, path: []const u8, names: []const []con
     const w = &aw.writer;
     try w.writeAll("set -e\nd=$(mktemp -d)\ntrap 'rm -rf \"$d\"' EXIT\ncd \"$d\"\ngit init -q\n" ++
         "git remote add origin ");
-    try dagger.shellQuote(w, try std.fmt.allocPrint(arena, "{s}/{s}.git", .{ server, job.github.repository }));
+    try job_steps.shellQuote(w, try std.fmt.allocPrint(arena, "{s}/{s}.git", .{ server, job.github.repository }));
     try w.writeAll("\ngit -c protocol.version=2 fetch -q --depth=1 --filter=blob:none --no-tags -- origin ");
-    try dagger.shellQuote(w, job.github.sha);
+    try job_steps.shellQuote(w, job.github.sha);
     try w.writeAll("\nfor f in");
     for (names) |n| {
         try w.writeByte(' ');
-        try dagger.shellQuote(w, n);
+        try job_steps.shellQuote(w, n);
     }
     try w.writeAll("; do\n  if git cat-file -e FETCH_HEAD:");
-    try dagger.shellQuote(w, try std.fmt.allocPrint(arena, "{s}{s}", .{ path, if (path.len > 0) "/" else "" }));
+    try job_steps.shellQuote(w, try std.fmt.allocPrint(arena, "{s}{s}", .{ path, if (path.len > 0) "/" else "" }));
     try w.writeAll("\"$f\" 2>/dev/null; then git cat-file -p FETCH_HEAD:");
-    try dagger.shellQuote(w, try std.fmt.allocPrint(arena, "{s}{s}", .{ path, if (path.len > 0) "/" else "" }));
+    try job_steps.shellQuote(w, try std.fmt.allocPrint(arena, "{s}{s}", .{ path, if (path.len > 0) "/" else "" }));
     try w.print("\"$f\" > {s}; exit 0; fi\ndone\nexit 3\n", .{out_path});
     var out: Backend.Captured = .{ .arena = arena };
     const ended = try b.execOn(&.{ "sh", "-c", aw.written() }, try gitEnv(b, job, true), &.{git_config_file}, 0, 0, out.output(), null);
@@ -385,17 +385,17 @@ fn fetch(b: *Backend, job: job_mod.Job, u: job_mod.Uses) !Exec.LoadResult {
     // server, the repository and the ref) is made over: `git init` and `remote set-url` are
     // repeatable, and the fetch and the checkout overwrite.
     try w.writeAll("set -e\nmkdir -p ");
-    try dagger.shellQuote(w, mount);
+    try job_steps.shellQuote(w, mount);
     try w.writeAll(" && cd ");
-    try dagger.shellQuote(w, mount);
+    try job_steps.shellQuote(w, mount);
     const url = try std.fmt.allocPrint(arena, "{s}/{s}.git", .{ server, repository });
     try w.writeAll("\ngit init -q\n(git remote add origin ");
-    try dagger.shellQuote(w, url);
+    try job_steps.shellQuote(w, url);
     try w.writeAll(" || git remote set-url origin ");
-    try dagger.shellQuote(w, url);
+    try job_steps.shellQuote(w, url);
     try w.writeAll(")");
     try w.writeAll("\ngit -c protocol.version=2 fetch -q --depth=1 --no-tags -- origin ");
-    try dagger.shellQuote(w, ref);
+    try job_steps.shellQuote(w, ref);
     try w.writeAll("\ngit checkout -q --detach FETCH_HEAD\nrm -f .git/FETCH_HEAD\n" ++
         "git rev-parse HEAD\n");
 
@@ -629,9 +629,9 @@ fn readAction(
 // --- tests ---
 
 const sink = @import("../sink.zig");
-const testStep = @import("../dagger/testing.zig").testStep;
-const testJob = @import("../dagger/testing.zig").testJob;
-const usesStep = @import("../dagger/testing.zig").usesStep;
+const testStep = @import("../steps/testing.zig").testStep;
+const testJob = @import("../steps/testing.zig").testJob;
+const usesStep = @import("../steps/testing.zig").usesStep;
 
 /// A repository `o/<name>` at `<tmp>/git/o/<name>.git`, bare, holding `files` in one commit
 /// tagged `v1`: what the job fetches as `file:///srv/git/o/<name>.git` (`testActions`).
@@ -757,14 +757,14 @@ test "uses: actions natively: a Dockerfile action built in layers, an image acti
     var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, &env, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
     }, job, &log);
     const text = w.written();
     errdefer std.debug.print("{s}\n", .{text});
-    for (res.steps) |st| try std.testing.expectEqual(dagger.Outcome.success, st.outcome);
+    for (res.steps) |st| try std.testing.expectEqual(job_steps.Outcome.success, st.outcome);
     const expect = [_][]const u8{
         "Engine: native",
         "Download action repository 'o/dock@v1' (SHA:",
@@ -815,7 +815,7 @@ test "a job with an action keeps its steps cached: the action's tree is keyed by
         var env: std.process.Environ.Map = .init(arena);
         var w: std.Io.Writer.Allocating = .init(arena);
         var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-        const res = try dagger.run(arena, std.testing.io, &env, .{
+        const res = try job_steps.run(arena, std.testing.io, &env, .{
             .native = cfg,
             .step_user = .root,
             .step_cache = true,
@@ -825,7 +825,7 @@ test "a job with an action keeps its steps cached: the action's tree is keyed by
         text.* = w.written();
         errdefer std.debug.print("{s}\n", .{text.*});
         try std.testing.expect(std.mem.indexOf(u8, text.*, "Engine: native") != null);
-        for (res.steps) |st| try std.testing.expectEqual(dagger.Outcome.success, st.outcome);
+        for (res.steps) |st| try std.testing.expectEqual(job_steps.Outcome.success, st.outcome);
     }
     // Fetched again by the second job, the same commit: the same key, so the base and the steps
     // above it are the first job's. Unkeyed, nothing above the fetch was ever replayed.
@@ -879,7 +879,7 @@ test "an action is fetched from the server its `uses` names: the default actions
         var env: std.process.Environ.Map = .init(arena);
         var w: std.Io.Writer.Allocating = .init(arena);
         var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-        const res = try dagger.run(arena, std.testing.io, &env, .{
+        const res = try job_steps.run(arena, std.testing.io, &env, .{
             .native = cfg,
             .step_user = .root,
             .gpa = std.testing.allocator,
@@ -887,7 +887,7 @@ test "an action is fetched from the server its `uses` names: the default actions
         const text = w.written();
         errdefer std.debug.print("{s}\n", .{text});
         try std.testing.expectEqual(c.run.len, res.steps.len);
-        for (res.steps) |st| try std.testing.expectEqual(dagger.Outcome.success, st.outcome);
+        for (res.steps) |st| try std.testing.expectEqual(job_steps.Outcome.success, st.outcome);
         try std.testing.expectEqual(c.run.len, std.mem.count(u8, text, "stdout] composite ran"));
     }
 }
@@ -920,7 +920,7 @@ test "an action's failed fetch leaves nothing the next fetch of the same reposit
     var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, &env, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -966,14 +966,14 @@ test "a ref with a slash and the ref that is its prefix are two trees, in either
         var env: std.process.Environ.Map = .init(arena);
         var w: std.Io.Writer.Allocating = .init(arena);
         var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-        const res = try dagger.run(arena, std.testing.io, &env, .{
+        const res = try job_steps.run(arena, std.testing.io, &env, .{
             .native = cfg,
             .step_user = .root,
             .gpa = std.testing.allocator,
         }, job, &log);
         const text = w.written();
         errdefer std.debug.print("{s}\n", .{text});
-        for (res.steps) |st| try std.testing.expectEqual(dagger.Outcome.success, st.outcome);
+        for (res.steps) |st| try std.testing.expectEqual(job_steps.Outcome.success, st.outcome);
         // Each step ran from its own tree, both after both fetches (not only its action.yml).
         const tag = lineWith(text, "tree[/github/_actions/o/comp/v1]: action.yml") orelse return error.TestUnexpectedResult;
         try std.testing.expect(std.mem.indexOf(u8, tag, "only-v1.txt") != null);
@@ -1015,7 +1015,7 @@ test "an action's name or ref that moves a path or starts an option is not fetch
     var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    _ = try dagger.run(arena, std.testing.io, &env, .{
+    _ = try job_steps.run(arena, std.testing.io, &env, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -1037,14 +1037,14 @@ test "an action's name or ref that moves a path or starts an option is not fetch
     job = testJob(&two);
     job.github.server_url = "file:///srv/git";
     w.clearRetainingCapacity();
-    const res = try dagger.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, &env, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
     }, job, &log);
     const text2 = w.written();
     errdefer std.debug.print("{s}\n", .{text2});
-    for (res.steps) |st| try std.testing.expectEqual(dagger.Outcome.success, st.outcome);
+    for (res.steps) |st| try std.testing.expectEqual(job_steps.Outcome.success, st.outcome);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text2, "stdout] from-first-server"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text2, "stdout] from-second-server"));
 }
@@ -1072,7 +1072,7 @@ test "a Dockerfile action whose base image changed under its tag is built again,
             var env: std.process.Environ.Map = .init(ar);
             var w: std.Io.Writer.Allocating = .init(ar);
             var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-            const res = try dagger.run(ar, std.testing.io, &env, .{
+            const res = try job_steps.run(ar, std.testing.io, &env, .{
                 .native = c,
                 .step_user = .root,
                 .gpa = std.testing.allocator,
@@ -1113,7 +1113,7 @@ test "a Dockerfile's RUN stopped by a native cancel stores no layer, though its 
         .step_cache = true,
     });
     errdefer std.debug.print("took {d} ms:\n{s}\n", .{ r.took_ms, r.text });
-    try std.testing.expectEqual(dagger.Outcome.cancelled, r.res.steps[0].outcome);
+    try std.testing.expectEqual(job_steps.Outcome.cancelled, r.res.steps[0].outcome);
     const layers_path = try std.fmt.allocPrint(arena, "{s}/layers", .{cfg.store});
     var stored = try std.Io.Dir.cwd().openDir(io, layers_path, .{ .iterate = true });
     defer stored.close(io);
@@ -1298,7 +1298,7 @@ test "JavaScript actions natively: pre, main and post with their inputs, state, 
     var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, io, &env, .{
+    const res = try job_steps.run(arena, io, &env, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -1402,7 +1402,7 @@ test "local actions natively: judged from the job's commit before the job, read 
     var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, &env, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -1466,7 +1466,7 @@ test "no engine: a local action no commit holds is read from the workspace when 
     var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, &env, .{
         .native = cfg,
         .step_user = .root,
         .engineless = true,
@@ -1489,7 +1489,7 @@ fn runEngineless(arena: Allocator, cfg: Backend.Config, steps: []const job_mod.S
     var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, &env, .{
         .native = cfg,
         .step_user = .root,
         .engineless = true,
@@ -1668,7 +1668,7 @@ const hang = "HANG";
 
 const dns_failure = "fatal: unable to access 'https://github.com/o/comp.git/': Could not resolve host: github.com";
 
-fn flakyJob(arena: Allocator, tmp: *std.testing.TmpDir, cfg: Backend.Config, cancel: ?*dagger.Cancel) !struct { res: dagger.Result, text: []const u8, fetches: u32 } {
+fn flakyJob(arena: Allocator, tmp: *std.testing.TmpDir, cfg: Backend.Config, cancel: ?*job_steps.Cancel) !struct { res: job_steps.Result, text: []const u8, fetches: u32 } {
     try testRepo(arena, tmp, "comp", &.{.{
         "action.yml",
         \\runs:
@@ -1685,7 +1685,7 @@ fn flakyJob(arena: Allocator, tmp: *std.testing.TmpDir, cfg: Backend.Config, can
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
     log.setSecrets(try @import("../redact.zig").expand(arena, &.{"tok-123"}));
-    const res = try dagger.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, &env, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -1706,7 +1706,7 @@ test "fetch retry: a native action fetch that fails on DNS twice is tried again,
     try testFlakyGit(arena, &tmp, &cfg, 2, dns_failure);
     const r = try flakyJob(arena, &tmp, cfg, null);
     errdefer std.debug.print("{s}\n", .{r.text});
-    try std.testing.expectEqual(dagger.Outcome.success, r.res.steps[0].outcome);
+    try std.testing.expectEqual(job_steps.Outcome.success, r.res.steps[0].outcome);
     // The third fetch was the first that worked; the first two were said, with the git error.
     try std.testing.expectEqual(@as(u32, 3), r.fetches);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.text, "##[warning]Failed to fetch action 'o/comp@v1' (attempt "));
@@ -1766,10 +1766,10 @@ test "fetch retry: a job's cancel during an action fetch's backoff stops the wai
     // An hour's wait: only the cancel can end it.
     cfg.fetch_backoff_ms = 60 * 60 * 1000;
     try testFlakyGit(arena, &tmp, &cfg, 1000, dns_failure);
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     const io = std.testing.io;
     const T = struct {
-        fn later(c: *dagger.Cancel, where: std.Io, dir: std.Io.Dir) void {
+        fn later(c: *job_steps.Cancel, where: std.Io, dir: std.Io.Dir) void {
             // After the first attempt failed and its wait began (the counter is its fetch's).
             var tries: u32 = 0;
             while (tries < 600) : (tries += 1) {
@@ -1794,7 +1794,7 @@ test "fetch retry: a job's cancel during an action fetch's backoff stops the wai
 
 /// A job of one checkout step of the repository `o/r` (at `<tmp>/git/o/r.git`, which the fake
 /// git's `fetch` fails for), after `first`, a step that runs before it.
-fn checkoutJob(arena: Allocator, tmp: *std.testing.TmpDir, cfg: Backend.Config, first: ?[]const u8, cancel: ?*dagger.Cancel) !struct { res: dagger.Result, text: []const u8, fetches: u32 } {
+fn checkoutJob(arena: Allocator, tmp: *std.testing.TmpDir, cfg: Backend.Config, first: ?[]const u8, cancel: ?*job_steps.Cancel) !struct { res: job_steps.Result, text: []const u8, fetches: u32 } {
     const sha = try ownRepo(arena, tmp, &.{.{ "README", "x\n" }});
     var co = testStep("");
     co.action = .{ .checkout = &.{} };
@@ -1805,7 +1805,7 @@ fn checkoutJob(arena: Allocator, tmp: *std.testing.TmpDir, cfg: Backend.Config, 
     var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, &env, .{
         .native = cfg,
         .step_user = .root,
         .engineless = true,
@@ -1883,10 +1883,10 @@ test "fetch retry: a job's cancel during a checkout's backoff stops the waiting 
     var cfg = try testActions(arena, &tmp);
     cfg.fetch_backoff_ms = 60 * 60 * 1000;
     try testFlakyGit(arena, &tmp, &cfg, 1000, dns_failure);
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     const io = std.testing.io;
     const T = struct {
-        fn later(c: *dagger.Cancel, where: std.Io, dir: std.Io.Dir) void {
+        fn later(c: *job_steps.Cancel, where: std.Io, dir: std.Io.Dir) void {
             var tries: u32 = 0;
             while (tries < 600) : (tries += 1) {
                 var buf: [16]u8 = undefined;
@@ -1919,7 +1919,7 @@ test "fetch retry: an action fetch that never answers is stopped at the attempt'
     try testFlakyGit(arena, &tmp, &cfg, 2, hang);
     const r = try flakyJob(arena, &tmp, cfg, null);
     errdefer std.debug.print("{s}\n", .{r.text});
-    try std.testing.expectEqual(dagger.Outcome.success, r.res.steps[0].outcome);
+    try std.testing.expectEqual(job_steps.Outcome.success, r.res.steps[0].outcome);
     try std.testing.expectEqual(@as(u32, 3), r.fetches);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.text, "the fetch took longer than 2 seconds. Retrying in "));
 }

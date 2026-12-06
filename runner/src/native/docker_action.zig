@@ -3,7 +3,7 @@
 //! the job's workspace and its file-command, home and workflow directories bound in at the paths
 //! GitHub binds them (`shares`), its command started as `docker run` starts it.
 //!
-//! Everything about what the action gets is the Dagger path's, shared (`dagger/docker.zig`): its
+//! Everything about what the action gets is the Dagger path's, shared (`steps/docker.zig`): its
 //! argv (`Exec.containerArgv`), its env (`Exec.containerEnv`), the step's log group, the file
 //! commands applied (`Exec.collect`). What differs is how it runs. Dagger copies the workspace
 //! into the container and back, and starts the command under a static busybox that writes the
@@ -15,14 +15,14 @@
 
 const std = @import("std");
 const job_mod = @import("../job.zig");
-const dagger = @import("../dagger.zig");
+const job_steps = @import("../steps.zig");
 const Backend = @import("Backend.zig");
 const sandbox = @import("sandbox.zig");
 const images = @import("images.zig");
 const expr = @import("../expr.zig");
-const Exec = @import("../dagger/Exec.zig");
-const SpanDemux = @import("../dagger/JobLog.zig").SpanDemux;
-const scripts = @import("../dagger/scripts.zig");
+const Exec = @import("../steps/Exec.zig");
+const SpanDemux = @import("../steps/JobLog.zig").SpanDemux;
+const scripts = @import("../steps/scripts.zig");
 const dockerfile = @import("dockerfile.zig");
 const Store = @import("Store.zig");
 const layers = @import("layers.zig");
@@ -39,10 +39,10 @@ const Allocator = std.mem.Allocator;
 /// Docker action as GitHub keeps `_github_home`.
 fn shares(arena: Allocator, workspace: []const u8) ![]const sandbox.Spec.Container.Share {
     return arena.dupe(sandbox.Spec.Container.Share, &.{
-        .{ .from = workspace, .at = dagger.docker_workspace },
-        .{ .from = dagger.docker_home, .at = dagger.docker_home },
+        .{ .from = workspace, .at = job_steps.docker_workspace },
+        .{ .from = job_steps.docker_home, .at = job_steps.docker_home },
         .{ .from = scripts.fc_dir, .at = scripts.fc_dir },
-        .{ .from = dagger.event_dir, .at = dagger.event_dir },
+        .{ .from = job_steps.event_dir, .at = job_steps.event_dir },
     });
 }
 
@@ -266,7 +266,7 @@ pub fn run(
         .own = true,
     });
     try files.append(arena, .{
-        .path = dagger.event_path,
+        .path = job_steps.event_path,
         .contents = try x.ev.eventJson(),
         .mode = 0o644,
         .keep = true,
@@ -287,7 +287,7 @@ pub fn run(
     }
 
     // The step's env after the job's: the last value of a variable decides (`runContainer`).
-    x.sh.beginCommands(num, try dagger.envContext(arena, x.ev.job_env.items, dr.step_env));
+    x.sh.beginCommands(num, try job_steps.envContext(arena, x.ev.job_env.items, dr.step_env));
     x.beginExec(num);
     var demux: SpanDemux = .{ .sh = x.sh, .gpa = b.gpa };
     defer demux.deinit();
@@ -297,7 +297,7 @@ pub fn run(
     out.chunkFn(out.ptr, try markerLine(arena, "begin", num, x.sh.mark));
     // It starts in the workspace, as `docker run --workdir /github/workspace`.
     const workdir = b.workdir;
-    b.workdir = dagger.docker_workspace;
+    b.workdir = job_steps.docker_workspace;
     defer b.workdir = workdir;
     const ended = try b.execOn(argv, env, files.items, step_user.uid, step_user.gid, out, .{
         .lowers = img_lowers,
@@ -784,7 +784,7 @@ fn processEnv(
         arena,
         &all,
         e.name,
-        if (std.mem.eql(u8, e.name, "GITHUB_WORKSPACE")) dagger.docker_workspace else e.value,
+        if (std.mem.eql(u8, e.name, "GITHUB_WORKSPACE")) job_steps.docker_workspace else e.value,
     );
     const ce = try x.containerEnv(dr, state);
     for (ce.plain) |e| try put(arena, &all, e.name, e.value);
@@ -811,7 +811,7 @@ fn put(arena: Allocator, env: *std.ArrayList(job_mod.EnvVar), name: []const u8, 
 
 /// `<marker><kind> <n> <mark>`, a line as `echo '<marker><kind> <n>' "$ZIG_RUNNER_MARK"` prints it.
 fn markerLine(arena: Allocator, kind: []const u8, n: u32, mark: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(arena, dagger.marker ++ "{s} {d} {s}\n", .{ kind, n, mark });
+    return std.fmt.allocPrint(arena, job_steps.marker ++ "{s} {d} {s}\n", .{ kind, n, mark });
 }
 
 /// The step's file commands as one text, as `scripts.writeCombinedFileCommands` writes `all_<fc>`:
@@ -831,8 +831,8 @@ fn combined(arena: Allocator, layer: []const u8, fc: u32) ![]const u8 {
 
 const sink = @import("../sink.zig");
 const runner_config = @import("../config.zig");
-const testStep = @import("../dagger/testing.zig").testStep;
-const testJob = @import("../dagger/testing.zig").testJob;
+const testStep = @import("../steps/testing.zig").testStep;
+const testJob = @import("../steps/testing.zig").testJob;
 
 /// An image in the native store at `<tmp>/images`, as `images.zig` reads it: a rootfs of a few
 /// directories (the tests bind the host's /usr over it, as over the job's) holding
@@ -908,7 +908,7 @@ test "a docker:// step runs natively in its image, with the workspace and file c
     var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, &env, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -916,11 +916,11 @@ test "a docker:// step runs natively in its image, with the workspace and file c
     const text = w.written();
     errdefer std.debug.print("{s}\n", .{text});
 
-    try std.testing.expectEqual(dagger.Outcome.success, res.steps[1].outcome);
-    try std.testing.expectEqual(dagger.Outcome.success, res.steps[2].outcome);
-    try std.testing.expectEqual(dagger.Outcome.failure, res.steps[3].outcome);
+    try std.testing.expectEqual(job_steps.Outcome.success, res.steps[1].outcome);
+    try std.testing.expectEqual(job_steps.Outcome.success, res.steps[2].outcome);
+    try std.testing.expectEqual(job_steps.Outcome.failure, res.steps[3].outcome);
     try std.testing.expectEqual(@as(i32, 4), res.steps[3].exit_code);
-    try std.testing.expectEqual(dagger.Outcome.failure, res.steps[4].outcome);
+    try std.testing.expectEqual(job_steps.Outcome.failure, res.steps[4].outcome);
     try std.testing.expectEqual(@as(i32, 127), res.steps[4].exit_code);
     const expect = [_][]const u8{
         "Engine: native",
@@ -969,8 +969,8 @@ test "a Docker action's own PID 1 hears a native cancel, as `docker stop` tells 
     s2.condition = "always()";
     const r = try Backend.runCancelled(arena, cfg, testJob(&.{ s1, s2 }), .{ .when = "613.77" });
     errdefer std.debug.print("took {d} ms:\n{s}\n", .{ r.took_ms, r.text });
-    try std.testing.expectEqual(dagger.Outcome.cancelled, r.res.steps[0].outcome);
-    try std.testing.expectEqual(dagger.Outcome.success, r.res.steps[1].outcome);
+    try std.testing.expectEqual(job_steps.Outcome.cancelled, r.res.steps[0].outcome);
+    try std.testing.expectEqual(job_steps.Outcome.success, r.res.steps[1].outcome);
     try std.testing.expect(r.took_ms < 5_000);
 }
 
@@ -1036,14 +1036,14 @@ test "on a root runner, what a Docker action writes in the workspace is the runn
     var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, io, &env, .{
+    const res = try job_steps.run(arena, io, &env, .{
         .native = cfg,
         .step_user = .runner,
         .gpa = std.testing.allocator,
     }, job, &log);
     const text = w.written();
     errdefer std.debug.print("{s}\n", .{text});
-    for (res.steps) |st| try std.testing.expectEqual(dagger.Outcome.success, st.outcome);
+    for (res.steps) |st| try std.testing.expectEqual(job_steps.Outcome.success, st.outcome);
     // The action ran as root, the step after it as the runner user, and every file the action
     // made or changed is the runner user's; the symlink's target was not followed.
     try std.testing.expect(std.mem.indexOf(u8, text, "step 2 stdout] 0") != null);
@@ -1061,13 +1061,13 @@ test "on a root runner, what a Docker action writes in the workspace is the runn
         "echo wrote its output");
     var w2: std.Io.Writer.Allocating = .init(arena);
     var log2: sink.LogSink = .{ .stdout = .{ .writer = &w2.writer } };
-    const res2 = try dagger.run(arena, io, &env, .{
+    const res2 = try job_steps.run(arena, io, &env, .{
         .native = cfg,
         .step_user = .runner,
         .gpa = std.testing.allocator,
     }, testJob(&.{ first, after }), &log2);
     errdefer std.debug.print("{s}\n", .{w2.written()});
-    for (res2.steps) |st| try std.testing.expectEqual(dagger.Outcome.success, st.outcome);
+    for (res2.steps) |st| try std.testing.expectEqual(job_steps.Outcome.success, st.outcome);
     try std.testing.expect(std.mem.indexOf(u8, w2.written(), "wrote its output") != null);
 }
 
@@ -1122,15 +1122,15 @@ test "a job whose docker:// step never runs stays native, though its image canno
     var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, &env, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
     }, job, &log);
     const text = w.written();
     errdefer std.debug.print("{s}\n", .{text});
-    try std.testing.expectEqual(dagger.Outcome.skipped, res.steps[0].outcome);
-    try std.testing.expectEqual(dagger.Outcome.success, res.steps[1].outcome);
+    try std.testing.expectEqual(job_steps.Outcome.skipped, res.steps[0].outcome);
+    try std.testing.expectEqual(job_steps.Outcome.success, res.steps[1].outcome);
     try std.testing.expect(std.mem.indexOf(u8, text, "Engine: native") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "This job runs on Dagger") == null);
     try std.testing.expect(std.mem.indexOf(u8, text, "ran in image") != null);
@@ -1238,14 +1238,14 @@ test "on a root runner, a Docker action as the image's USER writes the workspace
         var env: std.process.Environ.Map = .init(arena);
         var w: std.Io.Writer.Allocating = .init(arena);
         var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-        const res = try dagger.run(arena, io, &env, .{
+        const res = try job_steps.run(arena, io, &env, .{
             .native = cfg,
             .step_user = c.user,
             .gpa = std.testing.allocator,
         }, job, &log);
         const text = w.written();
         errdefer std.debug.print("{s}\n", .{text});
-        for (res.steps) |st| try std.testing.expectEqual(dagger.Outcome.success, st.outcome);
+        for (res.steps) |st| try std.testing.expectEqual(job_steps.Outcome.success, st.outcome);
         try std.testing.expect(std.mem.indexOf(u8, text, "Engine: native") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "ids=1500:1500:1500 50") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "HOME=/github/home") != null);
@@ -1267,13 +1267,13 @@ test "on a root runner, a Docker action as the image's USER writes the workspace
             "echo wrote its output");
         var w2: std.Io.Writer.Allocating = .init(arena);
         var log2: sink.LogSink = .{ .stdout = .{ .writer = &w2.writer } };
-        const res2 = try dagger.run(arena, io, &env, .{
+        const res2 = try job_steps.run(arena, io, &env, .{
             .native = cfg,
             .step_user = c.user,
             .gpa = std.testing.allocator,
         }, testJob(&.{ first, after }), &log2);
         errdefer std.debug.print("{s}\n", .{w2.written()});
-        for (res2.steps) |st| try std.testing.expectEqual(dagger.Outcome.success, st.outcome);
+        for (res2.steps) |st| try std.testing.expectEqual(job_steps.Outcome.success, st.outcome);
         try std.testing.expect(std.mem.indexOf(u8, w2.written(), "wrote its output") != null);
     }
 }

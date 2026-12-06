@@ -1,8 +1,8 @@
 const std = @import("std");
 const Config = @import("config.zig").Config;
 const loop = @import("loop.zig");
-const dagger = @import("dagger.zig");
-const provisioned = @import("dagger/provisioned.zig");
+const job_steps = @import("steps.zig");
+const provisioned = @import("steps/provisioned.zig");
 const sandbox = @import("native/sandbox.zig");
 const net = @import("native/net.zig");
 const nft = @import("native/nft.zig");
@@ -47,8 +47,8 @@ comptime {
     _ = @import("native/reaper.zig");
     _ = @import("native/collector.zig");
     _ = @import("proc_stats.zig");
-    _ = @import("dagger/step_end.zig");
-    _ = @import("dagger/fetch_retry.zig");
+    _ = @import("steps/step_end.zig");
+    _ = @import("steps/fetch_retry.zig");
     _ = @import("github/request_log.zig");
     _ = @import("native/sync_choice.zig");
     _ = @import("native/sandbox.zig");
@@ -112,8 +112,8 @@ comptime {
     _ = @import("live.zig");
     _ = @import("job.zig");
     _ = @import("trust.zig");
-    _ = @import("dagger.zig");
-    _ = @import("dagger/output_keys.zig");
+    _ = @import("steps.zig");
+    _ = @import("steps/output_keys.zig");
     _ = @import("engine.zig");
     _ = @import("hpack.zig");
     _ = @import("loop.zig");
@@ -176,7 +176,7 @@ pub fn main(process_init: std.process.Init) !u8 {
     // (built FROM scratch) has none of them, and without this check each job would fail in "Set up
     // job" instead of the pool not starting.
     if (cfg.engine == .cli and !cfg.dry_run and !cfg.db_check) {
-        if (try dagger.missingCliPrograms(arena, io, init.environ_map.get("PATH"), cfg.dagger_cmd)) |m| {
+        if (try job_steps.missingCliPrograms(arena, io, init.environ_map.get("PATH"), cfg.dagger_cmd)) |m| {
             try logfmt.line(err, .err, "config", "detail={f}", .{logfmt.q(m)});
             return @backingInt(Exit.config);
         }
@@ -193,8 +193,8 @@ pub fn main(process_init: std.process.Init) !u8 {
             )});
             return @backingInt(Exit.config);
         }
-        var refusal: dagger.Backend.HostPathRefusal = .{};
-        cfg.native_host_allowed = dagger.Backend.hostPathsOf(arena, io, init.environ_map, &cfg, &refusal) catch |e| {
+        var refusal: job_steps.Backend.HostPathRefusal = .{};
+        cfg.native_host_allowed = job_steps.Backend.hostPathsOf(arena, io, init.environ_map, &cfg, &refusal) catch |e| {
             try logfmt.line(err, .err, "config", "setting=RUNNER_NATIVE_HOST_PATHS entry={f} why={f} err={t}", .{
                 logfmt.q(refusal.entry),
                 logfmt.q(refusal.why),
@@ -296,11 +296,11 @@ fn refuseNativeWithoutEngine(
     err: *std.Io.Writer,
 ) !?u8 {
     if (!cfg.engineless()) return null;
-    const native = dagger.Backend.configFor(arena, io, init.environ_map, cfg, true) catch |e| {
+    const native = job_steps.Backend.configFor(arena, io, init.environ_map, cfg, true) catch |e| {
         try logfmt.line(err, .err, "config", "setting=RUNNER_ENGINE=none detail=\"the native backend is not configured\" err={t}", .{e});
         return @backingInt(Exit.config);
     };
-    if (nativeRefusal(cfg, arena, io, init.gpa, native, dagger.Backend.reprobe, .{})) |why| {
+    if (nativeRefusal(cfg, arena, io, init.gpa, native, job_steps.Backend.reprobe, .{})) |why| {
         // May pass later (nftables busy, no network yet for the image): a code systemd and
         // compose restart on, after the retries.
         try logfmt.line(err, .err, "native_unusable", "setting=RUNNER_ENGINE=none why={f} exit={d} " ++
@@ -391,7 +391,7 @@ fn nativeRefusal(
     arena: std.mem.Allocator,
     io: std.Io,
     gpa: std.mem.Allocator,
-    native: ?dagger.Backend.Config,
+    native: ?job_steps.Backend.Config,
     probe: anytype,
     retry: Retry,
 ) ?[]const u8 {
@@ -419,7 +419,7 @@ test "a runner with no engine refuses to start when the native probe fails" {
     const stub = struct {
         var calls: u32 = 0;
         var fail_first: u32 = 100;
-        fn probe(_: std.mem.Allocator, _: std.Io, _: std.mem.Allocator, _: dagger.Backend.Config) ?[]const u8 {
+        fn probe(_: std.mem.Allocator, _: std.Io, _: std.mem.Allocator, _: job_steps.Backend.Config) ?[]const u8 {
             calls += 1;
             if (calls > fail_first) return null;
             return "nftables is busy";
@@ -427,7 +427,7 @@ test "a runner with no engine refuses to start when the native probe fails" {
     };
     const arena = std.testing.allocator;
     const io = std.testing.io;
-    const native: dagger.Backend.Config = .{};
+    const native: job_steps.Backend.Config = .{};
     // With an engine, jobs fall back to it: nothing is probed.
     const with_engine = try Config.load(&env, &.{"runner"});
     try std.testing.expect(nativeRefusal(&with_engine, arena, io, arena, native, stub.probe, .{}) == null);
@@ -849,7 +849,7 @@ fn execJobFile(
     log.setSecrets(job.secrets);
     // A native job's last-out walk of the tool cache runs on a thread: ended before this returns.
     defer tool_trees.process_idle_walks.stopAll(io);
-    const res = try dagger.run(arena, io, init.environ_map, .{
+    const res = try job_steps.run(arena, io, init.environ_map, .{
         .dagger_cmd = cfg.dagger_cmd,
         .image = cfg.image,
         .js_runtime = cfg.js_runtime,
@@ -873,7 +873,7 @@ fn execJobFile(
         .sink_job_id = job.check_run_id,
         // A saved job is held to the same rule as one from GitHub: native steps only where the
         // runner's trusted refs vouch for it.
-        .native = try dagger.Backend.configFor(
+        .native = try job_steps.Backend.configFor(
             arena,
             io,
             init.environ_map,

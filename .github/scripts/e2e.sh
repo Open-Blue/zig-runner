@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The end-to-end suite: real workflows through the real runner, GitHub's broker protocol and a real
-# Dagger engine, which no unit test reaches (dagger.zig's run against a fake session). The
+# Dagger engine, which no unit test reaches (steps.zig's run against a fake session). The
 # workflows are runner-bench's e2e.yml and e2e-cancel.yml (Open-Blue/runner-bench), dispatched with
 # a runner label of their own; this waits for them and checks the jobs' and steps' conclusions and
 # their logs through GitHub's API: a script installing into the tool cache (v0.22.0 broke that), a
@@ -124,7 +124,7 @@ make_rootfs() {
 	mkdir -p "$out"
 	echo $$ >"$out/rootfs.pid"
 	bin=$(realpath "${1:?}")
-	image=$(tr -d '\n' <runner/src/dagger.zig |
+	image=$(tr -d '\n' <runner/src/steps.zig |
 		grep -oE '"ubuntu:[A-Za-z0-9._-]+" *\+\+ *"@sha256:[a-f0-9]{64}"' | tr -d '" +')
 	script=$("$bin" --provision-script)
 	echo "rootfs: building from $image for $(dpkg --print-architecture), with the runner's provision script (apt-get, quiet: its progress is the waiting job's status lines)"

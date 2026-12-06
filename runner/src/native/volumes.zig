@@ -48,9 +48,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const config = @import("../config.zig");
-const dagger = @import("../dagger.zig");
+const job_steps = @import("../steps.zig");
 const job_mod = @import("../job.zig");
-const set_up = @import("../dagger/set_up.zig");
+const set_up = @import("../steps/set_up.zig");
 const sandbox = @import("sandbox.zig");
 const OciStore = @import("oci/Store.zig");
 const Store = @import("Store.zig");
@@ -59,7 +59,7 @@ const tool_trees = @import("tool_trees.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// What the job's options say of caches: `dagger.Options`' own, kept by `runNative` before it
+/// What the job's options say of caches: `job_steps.Options`' own, kept by `runNative` before it
 /// turns them off for the shared code (which would ask a Dagger session for volumes).
 pub const Options = struct {
     package_caches: bool = false,
@@ -73,9 +73,9 @@ pub const Options = struct {
     /// "Set up job" checks the tool cache's trees (`tool_trees.zig`).
     tool_trees: bool = false,
     /// The job's cancel, which ends that check.
-    cancel: ?*const dagger.Cancel = null,
+    cancel: ?*const job_steps.Cancel = null,
 
-    pub fn of(opts: dagger.Options) Options {
+    pub fn of(opts: job_steps.Options) Options {
         return .{
             .package_caches = opts.package_caches,
             .trusted = opts.trusted,
@@ -328,7 +328,7 @@ pub const seed_limit_ms: u64 = 10 * 60 * 1000;
 pub const Wait = struct {
     /// Past the longest seeding, by a margin: a holder past it is stuck, not slow.
     ms: u64 = seed_limit_ms + 60 * 1000,
-    /// The job's cancel (`dagger.Cancel.requested`): the open gives up at once when it is set.
+    /// The job's cancel (`job_steps.Cancel.requested`): the open gives up at once when it is set.
     cancel: ?*const std.atomic.Value(bool) = null,
     /// Told of the open when it has stamped the lock file, in the same critical section.
     stamped: ?*Stamped = null,
@@ -727,7 +727,7 @@ pub fn plan(
     opts: Options,
     scope: []const u8,
     job: job_mod.Job,
-    /// The job's image (`dagger.resolveImage`): the tool cache is one per image, as on Dagger.
+    /// The job's image (`job_steps.resolveImage`): the tool cache is one per image, as on Dagger.
     job_image: []const u8,
     as_runner: bool,
     step_cache: bool,
@@ -752,8 +752,8 @@ pub fn plan(
         var key: std.ArrayList([]const u8) = .empty;
         try key.appendSlice(arena, &.{ repo_owner, repo_name, scope, d.name });
         // The tool cache holds binaries built for one image: one per image, by name.
-        if (std.mem.eql(u8, d.name, "toolcache")) try key.append(arena, dagger.imageName(job_image));
-        if (as_runner) try key.append(arena, dagger.runner_user);
+        if (std.mem.eql(u8, d.name, "toolcache")) try key.append(arena, job_steps.imageName(job_image));
+        if (as_runner) try key.append(arena, job_steps.runner_user);
         const path = if (as_runner) try set_up.runnerCachePath(arena, i) else d.path;
         const is_tool = std.mem.eql(u8, d.name, "toolcache");
         // Told as the open stamps the volume, before anything of this job can write to it. The
@@ -809,7 +809,7 @@ pub fn plan(
         if (std.mem.eql(u8, scope, "repo")) {
             const key = [_][]const u8{ repo_owner, repo_name, scope, "zig-local" };
             const keyed = if (as_runner)
-                try std.mem.concat(arena, []const u8, &.{ &key, &.{dagger.runner_user} })
+                try std.mem.concat(arena, []const u8, &.{ &key, &.{job_steps.runner_user} })
             else
                 &key;
             const v = try openWaiting(arena, io, store, keyed, .shared, owner, wait);
@@ -827,7 +827,7 @@ pub fn plan(
             // that is otherwise the job's own (`set_up.zigBuiltinDir`).
             const builtin_key = [_][]const u8{ repo_owner, repo_name, scope, "zig-builtin" };
             const builtin_keyed = if (as_runner)
-                try std.mem.concat(arena, []const u8, &.{ &builtin_key, &.{dagger.runner_user} })
+                try std.mem.concat(arena, []const u8, &.{ &builtin_key, &.{job_steps.runner_user} })
             else
                 &builtin_key;
             const b = try openWaiting(arena, io, store, builtin_keyed, .shared, owner, wait);
@@ -874,7 +874,7 @@ pub fn seedFor(arena: Allocator, store: []const u8, seed: config.ZigSeed, as_run
             store,
             @tagName(builtin.cpu.arch),
             try component(arena, seed.version),
-            if (as_runner) dagger.runner_user else "root",
+            if (as_runner) job_steps.runner_user else "root",
         }),
         .cache = std.mem.trimStart(u8, cache, "/"),
     };
@@ -1095,7 +1095,7 @@ test "native volumes: the job's caches, by scope and step user, as the Dagger ba
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("npm ci && zig build test && uv sync")});
     job.github.repository = "o/r";
     job.github.ref = "refs/heads/main";
@@ -1107,7 +1107,7 @@ test "native volumes: the job's caches, by scope and step user, as the Dagger ba
         .zig_local_cache_max_mb = 512,
         .zig_seeds = &.{.{ .version = "0.17.0", .sha256 = "ab" }},
     };
-    var trusted = try plan(arena, io, store, opts, "repo", job, dagger.default_image, true, false, null);
+    var trusted = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, true, false, null);
     defer trusted.release(io);
     var ats: std.ArrayList([]const u8) = .empty;
     for (trusted.binds.items) |b| {
@@ -1147,7 +1147,7 @@ test "native volumes: the job's caches, by scope and step user, as the Dagger ba
     try std.testing.expectEqual(@as(usize, 1), trusted.early_env.items.len);
     var cargo_opts = opts;
     cargo_opts.cargo_target_cache = true;
-    var with_cargo = try plan(arena, io, store, cargo_opts, "repo", job, dagger.default_image, true, false, null);
+    var with_cargo = try plan(arena, io, store, cargo_opts, "repo", job, job_steps.default_image, true, false, null);
     defer with_cargo.release(io);
     try std.testing.expectEqualStrings("CARGO_TARGET_DIR", with_cargo.early_env.items[1].name);
     try std.testing.expectEqualStrings(
@@ -1163,7 +1163,7 @@ test "native volumes: the job's caches, by scope and step user, as the Dagger ba
     try std.testing.expectEqualStrings(set_up.tool_cache_dir, trusted.tool_cache.?);
 
     // Untrusted: its own tree, and no shared Zig local cache.
-    var untrusted = try plan(arena, io, store, opts, "untrusted", job, dagger.default_image, false, false, null);
+    var untrusted = try plan(arena, io, store, opts, "untrusted", job, job_steps.default_image, false, false, null);
     defer untrusted.release(io);
     for (untrusted.binds.items) |b| {
         try std.testing.expect(std.mem.indexOf(u8, b.host, "/volumes/o/r/untrusted/") != null);
@@ -1177,10 +1177,10 @@ test "native volumes: the job's caches, by scope and step user, as the Dagger ba
     // No caches, or no repository to key them by: nothing.
     var off = opts;
     off.package_caches = false;
-    const none = try plan(arena, io, store, off, "repo", job, dagger.default_image, false, false, null);
+    const none = try plan(arena, io, store, off, "repo", job, job_steps.default_image, false, false, null);
     try std.testing.expectEqual(@as(usize, 0), none.binds.items.len);
     // With step caching (P2), uv's environment stays in the workspace (#70).
-    var cached = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, true, null);
+    var cached = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, true, null);
     defer cached.release(io);
     try std.testing.expect(cached.uv_env == null);
 }
@@ -1193,7 +1193,7 @@ test "native volumes: whatever an untrusted job names, its volumes stay in its o
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("npm ci && zig build test && uv sync")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = false, .zig_local_cache = true };
@@ -1238,13 +1238,13 @@ test "native volumes: the pre-warm names a seed where a job's plan does, for eac
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("zig build test")});
     job.github.repository = "o/r";
     const seed: config.ZigSeed = .{ .version = "0.17.0", .sha256 = "ab" };
     const opts: Options = .{ .package_caches = true, .trusted = true, .zig_seeds = &.{seed} };
     for ([_]bool{ false, true }) |as_runner| {
-        var p = try plan(arena, io, store, opts, "repo", job, dagger.default_image, as_runner, false, null);
+        var p = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, as_runner, false, null);
         defer p.release(io);
         const named = try seedFor(arena, store, seed, as_runner);
         try std.testing.expectEqual(@as(usize, 1), p.seeds.items.len);
@@ -1410,7 +1410,7 @@ test "native volumes: the last job out leaves the tool cache's trees for the nex
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const cwd = std.Io.Dir.cwd();
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -1418,7 +1418,7 @@ test "native volumes: the last job out leaves the tool cache's trees for the nex
     lim.racy_s = 0;
 
     // The first job finds nothing, installs a tool, and is the last out: it walks for the next.
-    var one = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var one = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     try std.testing.expect(one.tool_verdict == null);
     const volume = one.tool_cache_host.?;
     try installTool(arena, io, volume, "zig binary\n");
@@ -1431,17 +1431,17 @@ test "native volumes: the last job out leaves the tool cache's trees for the nex
     try cwd.access(io, try verdictFile(arena, store, one), .{});
 
     // A second job is told what the first left, before any step of it can write, and takes it.
-    var two = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var two = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     const told = two.tool_verdict orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOf(u8, told.env, "zig-x86_64-linux-0.17.0") != null);
     try std.testing.expectError(error.FileNotFound, cwd.access(io, try verdictFile(arena, store, two), .{}));
     // One that opens meanwhile, before any step has run, is told the same.
-    var three = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var three = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     try std.testing.expect(three.tool_verdict != null);
     // And one that opens after the first step started finds none, whatever the step did to the tree.
     try installTool(arena, io, volume, "changed by a step\n");
     tool_trees.process_epochs.end(io, volume);
-    var three_b = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var three_b = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     try std.testing.expect(three_b.tool_verdict == null);
     three_b.release(io);
     // And two that hold it are not the last out.
@@ -1450,24 +1450,24 @@ test "native volumes: the last job out leaves the tool cache's trees for the nex
     three.release(io);
 
     // A job that does not check the trees still takes the verdict away, so none is read after it.
-    var four = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var four = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     const idle_four = four.idleToolCache(arena) orelse return error.TestUnexpectedResult;
     try std.testing.expect(tool_trees.walkIdle(arena, std.testing.allocator, io, idle_four.dir, lists, mount, idle_four.left, lim, null));
     four.release(io);
     var other = opts;
     other.tool_trees = false;
-    var five = try plan(arena, io, store, other, "repo", job, dagger.default_image, false, false, null);
+    var five = try plan(arena, io, store, other, "repo", job, job_steps.default_image, false, false, null);
     try std.testing.expect(five.tool_verdict == null);
     try std.testing.expectError(error.FileNotFound, cwd.access(io, try verdictFile(arena, store, five), .{}));
     try installTool(arena, io, volume, "changed again\n");
     five.release(io);
-    var six = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var six = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     defer six.release(io);
     try std.testing.expect(six.tool_verdict == null);
 }
 
 fn leaveOne(arena: Allocator, io: std.Io, store: []const u8, job: job_mod.Job, opts: Options, scope: []const u8) !Plan {
-    return plan(arena, io, store, opts, scope, job, dagger.default_image, false, false, null);
+    return plan(arena, io, store, opts, scope, job, job_steps.default_image, false, false, null);
 }
 
 /// A volume with a verdict left by a last job out, as the next job finds it: its lists and mount,
@@ -1493,7 +1493,7 @@ test "native volumes: jobs that open before any step ran share the verdict, and 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -1535,7 +1535,7 @@ test "native volumes: an open that is not this process's ends the epoch, for tho
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -1545,7 +1545,7 @@ test "native volumes: an open that is not this process's ends the epoch, for tho
         var one = try leaveOne(arena, io, store, job, opts, "repo");
         try std.testing.expect(one.tool_verdict != null);
         // Another runner opens the volume (it stamps the lock file) and may write at once.
-        const key = [_][]const u8{ "o", "r", "repo", "toolcache", dagger.imageName(dagger.default_image) };
+        const key = [_][]const u8{ "o", "r", "repo", "toolcache", job_steps.imageName(job_steps.default_image) };
         const foreign = try open(arena, io, store, &key, .shared, null);
         switch (when) {
             .before_check => try std.testing.expect(!one.verdictStands(io)),
@@ -1576,7 +1576,7 @@ test "native volumes: an epoch is of one scope, ends with its last member, and a
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -1621,7 +1621,7 @@ test "native volumes: an epoch is of one scope, ends with its last member, and a
 fn leaveVerdictAs(arena: Allocator, io: std.Io, store: []const u8, job: job_mod.Job, opts: Options, as_runner: bool) !?[]const u8 {
     var lim = tool_trees.idle_limits;
     lim.racy_s = 0;
-    var r = try plan(arena, io, store, opts, "repo", job, dagger.default_image, as_runner, false, null);
+    var r = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, as_runner, false, null);
     const volume = r.tool_cache_host.?;
     try installTool(arena, io, volume, "tool\n");
     const lists = try tool_trees.listsDir(arena, store, volume);
@@ -1639,7 +1639,7 @@ test "native volumes: a step that mounts a volume ends the epochs of it and of t
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -1673,7 +1673,7 @@ test "native volumes: the step user's volume shares a verdict as any other, and 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -1685,8 +1685,8 @@ test "native volumes: the step user's volume shares a verdict as any other, and 
     try std.testing.expect(std.mem.eql(u8, runner_volume, try std.fmt.allocPrint(arena, "{s}/" ++ evict.nested, .{root_volume})));
 
     // The step user's jobs share, as the default deployment's do.
-    var r1 = try plan(arena, io, store, opts, "repo", job, dagger.default_image, true, false, null);
-    var r2 = try plan(arena, io, store, opts, "repo", job, dagger.default_image, true, false, null);
+    var r1 = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, true, false, null);
+    var r2 = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, true, false, null);
     try std.testing.expect(r1.tool_epoch != null and r2.tool_verdict != null);
     try std.testing.expect(r1.verdictStands(io) and r2.verdictStands(io));
     // Opening it moved the root volume's lock, outside any volume: a root-user job of another
@@ -1696,7 +1696,7 @@ test "native volumes: the step user's volume shares a verdict as any other, and 
     const rl = try std.Io.Dir.cwd().openFile(io, root_lock, .{});
     defer rl.close(io);
     const before = tool_trees.leftBy(rl.handle).?;
-    var r3 = try plan(arena, io, store, opts, "repo", job, dagger.default_image, true, false, null);
+    var r3 = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, true, false, null);
     const after = tool_trees.leftBy(rl.handle).?;
     try std.testing.expect(before.sec != after.sec or before.nsec != after.nsec);
     // A root-user open moves the step user's lock, so the step user's members, which cannot see
@@ -1705,7 +1705,7 @@ test "native volumes: the step user's volume shares a verdict as any other, and 
     const il = try std.Io.Dir.cwd().openFile(io, inner, .{});
     defer il.close(io);
     const inner_before = tool_trees.leftBy(il.handle).?;
-    var root = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var root = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     const inner_after = tool_trees.leftBy(il.handle).?;
     try std.testing.expect(inner_before.sec != inner_after.sec or inner_before.nsec != inner_after.nsec);
     try std.testing.expect(!r1.verdictStands(io) and !r2.verdictStands(io) and !r3.verdictStands(io));
@@ -1715,9 +1715,9 @@ test "native volumes: the step user's volume shares a verdict as any other, and 
     // member of this process's that no endEpochs call has reached.
     const again = (try leaveVerdictAs(arena, io, store, job, opts, false)) orelse return error.SkipZigTest;
     _ = again;
-    var member = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var member = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     try std.testing.expect(member.tool_epoch != null and member.verdictStands(io));
-    var step_user = try plan(arena, io, store, opts, "repo", job, dagger.default_image, true, false, null);
+    var step_user = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, true, false, null);
     try std.testing.expect(!member.verdictStands(io));
     step_user.release(io);
     member.release(io);
@@ -1742,7 +1742,7 @@ test "native volumes: a job's lock on the step user's lock file stops sharing an
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -1754,7 +1754,7 @@ test "native volumes: a job's lock on the step user's lock file stops sharing an
     defer _ = linux.close(hostile);
     const started = std.Io.Clock.awake.now(io);
     for ([_]bool{ false, true }) |as_runner| {
-        var p = try plan(arena, io, store, opts, "repo", job, dagger.default_image, as_runner, false, null);
+        var p = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, as_runner, false, null);
         defer p.release(io);
         // The open went through and was told nothing it could share.
         try std.testing.expect(p.tool_epoch == null);
@@ -1771,7 +1771,7 @@ test "native volumes: no verdict is made of a volume while a job holds the other
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -1779,15 +1779,15 @@ test "native volumes: no verdict is made of a volume while a job holds the other
     _ = try leaveVerdictAs(arena, io, store, job, opts, false);
     _ = try leaveVerdictAs(arena, io, store, job, opts, true);
     for ([_]bool{ false, true }) |first_is_runner| {
-        var one = try plan(arena, io, store, opts, "repo", job, dagger.default_image, first_is_runner, false, null);
-        var other = try plan(arena, io, store, opts, "repo", job, dagger.default_image, !first_is_runner, false, null);
+        var one = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, first_is_runner, false, null);
+        var other = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, !first_is_runner, false, null);
         // The other user's job can write to this walk's trees (it is in the same directory tree).
         try std.testing.expect(one.idleToolCache(arena) == null);
         one.release(io);
         // It let go: the volume is idle, and so is the other's once this one has.
         try std.testing.expect(other.idleToolCache(arena) != null);
         other.release(io);
-        var alone = try plan(arena, io, store, opts, "repo", job, dagger.default_image, first_is_runner, false, null);
+        var alone = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, first_is_runner, false, null);
         try std.testing.expect(alone.idleToolCache(arena) != null);
         alone.release(io);
     }
@@ -1923,7 +1923,7 @@ test "native volumes: a verdict is not used after the volume was opened by anyth
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -1931,7 +1931,7 @@ test "native volumes: a verdict is not used after the volume was opened by anyth
     lim.racy_s = 0;
     const cwd = std.Io.Dir.cwd();
     for ([_]enum { opened_by_another, evicted }{ .opened_by_another, .evicted }) |how| {
-        var one = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+        var one = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
         const volume = one.tool_cache_host.?;
         try installTool(arena, io, volume, "zig binary\n");
         const lists = try tool_trees.listsDir(arena, store, volume);
@@ -1942,7 +1942,7 @@ test "native volumes: a verdict is not used after the volume was opened by anyth
         switch (how) {
             // A runner of another version, which knows nothing of verdicts, opens it and writes.
             .opened_by_another => {
-                const key = [_][]const u8{ "o", "r", "repo", "toolcache", dagger.imageName(dagger.default_image) };
+                const key = [_][]const u8{ "o", "r", "repo", "toolcache", job_steps.imageName(job_steps.default_image) };
                 const old = try open(arena, io, store, &key, .shared, null);
                 try installTool(arena, io, volume, "written by an older runner's step\n");
                 old.release(io);
@@ -1953,7 +1953,7 @@ test "native volumes: a verdict is not used after the volume was opened by anyth
                 try cwd.deleteFile(io, try std.fmt.allocPrint(arena, "{s}.lock", .{volume}));
             },
         }
-        var next = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+        var next = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
         defer next.release(io);
         try std.testing.expect(next.tool_verdict == null);
     }
@@ -1967,18 +1967,18 @@ test "native volumes: a job waits for the last job's walk and is still cancelled
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true, .cancel = &cancel };
-    var one = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var one = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     defer one.release(io);
     // The volume is exclusively the last job's now.
     try std.testing.expect(one.idleToolCache(arena) != null);
     const Waiter = struct {
         fn run(ar: Allocator, st: []const u8, o: Options, j: job_mod.Job, out: *?anyerror) void {
-            if (plan(ar, std.testing.io, st, o, "repo", j, dagger.default_image, false, false, null)) |p| {
+            if (plan(ar, std.testing.io, st, o, "repo", j, job_steps.default_image, false, false, null)) |p| {
                 var q = p;
                 q.release(std.testing.io);
                 out.* = null;
@@ -2046,11 +2046,11 @@ test "native volumes: the last job's walk runs after it let go, holds the volume
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
-    var one = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var one = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     const volume = one.tool_cache_host.?;
     var hold: std.atomic.Value(bool) = .init(true);
     const started = tool_trees.process_idle_walks.started;
@@ -2062,7 +2062,7 @@ test "native volumes: the last job's walk runs after it let go, holds the volume
     hold.store(false, .release);
     try waitIdle(io);
     try std.testing.expect(try lockIsFree(arena, volume));
-    var next = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var next = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     defer next.release(io);
     // A filesystem that does not prove its files at rest keeps no verdict, which is as it was.
     if (next.tool_verdict == null) return error.SkipZigTest;
@@ -2076,16 +2076,16 @@ test "native volumes: a job that opens the volume waits for the last job's walk 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
-    var one = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var one = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     var hold: std.atomic.Value(bool) = .init(true);
     _ = try handOff(arena, io, store, &one, &hold);
     const Opener = struct {
         fn run(ar: Allocator, st: []const u8, o: Options, j: job_mod.Job, out: *?anyerror, told: *bool) void {
-            if (plan(ar, std.testing.io, st, o, "repo", j, dagger.default_image, false, false, null)) |p| {
+            if (plan(ar, std.testing.io, st, o, "repo", j, job_steps.default_image, false, false, null)) |p| {
                 var q = p;
                 told.* = q.tool_verdict != null;
                 q.release(std.testing.io);
@@ -2118,16 +2118,16 @@ test "native volumes: a cancelled open does not wait for the last job's walk" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
-    var cancel: dagger.Cancel = .{};
+    var cancel: job_steps.Cancel = .{};
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true, .cancel = &cancel };
-    var one = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var one = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     var hold: std.atomic.Value(bool) = .init(true);
     _ = try handOff(arena, io, store, &one, &hold);
     cancel.requested.store(true, .release);
-    try std.testing.expectError(error.Canceled, plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null));
+    try std.testing.expectError(error.Canceled, plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null));
     // The walk was never asked to stop: it goes on, and ends when it is let begin.
     try std.testing.expect(tool_trees.process_idle_walks.busy(io));
     hold.store(false, .release);
@@ -2142,11 +2142,11 @@ test "native volumes: a walk with no thread to run on is the caller's, its descr
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
-    var one = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var one = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     const volume = one.tool_cache_host.?;
     const idle = one.idleToolCache(arena) orelse return error.TestUnexpectedResult;
     const held = one.idleHandoff() orelse return error.TestUnexpectedResult;
@@ -2176,11 +2176,11 @@ test "native volumes: a runner that stops ends the last job's walk and frees its
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
-    var one = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var one = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     const volume = one.tool_cache_host.?;
     var hold: std.atomic.Value(bool) = .init(true);
     const lists = (try handOff(arena, io, store, &one, &hold)).?;
@@ -2199,11 +2199,11 @@ test "native volumes: a runner that stops while a walk runs waits for it, and th
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../dagger/testing.zig");
+    const testing = @import("../steps/testing.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
-    var one = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var one = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     const volume = one.tool_cache_host.?;
     var hold: std.atomic.Value(bool) = .init(true);
     _ = try handOff(arena, io, store, &one, &hold);
@@ -2214,6 +2214,6 @@ test "native volumes: a runner that stops while a walk runs waits for it, and th
     tool_trees.process_idle_walks.stopAll(io);
     try std.testing.expect(!tool_trees.process_idle_walks.busy(io));
     try std.testing.expect(try lockIsFree(arena, volume));
-    var next = try plan(arena, io, store, opts, "repo", job, dagger.default_image, false, false, null);
+    var next = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, false, null);
     next.release(io);
 }

@@ -29,7 +29,7 @@ const linux = std.os.linux;
 
 const Allocator = std.mem.Allocator;
 const Sha256 = @import("../sha256.zig").Sha256;
-const dagger = @import("../dagger.zig");
+const job_steps = @import("../steps.zig");
 const Eviction = @import("evict.zig");
 const reaper = @import("reaper.zig");
 const sync_choice = @import("sync_choice.zig");
@@ -147,12 +147,12 @@ pub const KeyHasher = struct {
 };
 
 /// Whether a container variable is part of a key. Not the run-specific ones
-/// (`dagger.volatile_env`), which steps are given withheld (`dagger.volatile_sentinel`) unless
+/// (`job_steps.volatile_env`), which steps are given withheld (`job_steps.volatile_sentinel`) unless
 /// they always run, nor the runner's own per-job values, volatile under Dagger too (the event, the
 /// ran marker, the markers' secret), nor the secret aliases.
 pub fn stableEnv(name: []const u8) bool {
-    if (dagger.isVolatile(name)) return false;
-    for ([_][]const u8{ dagger.event_env, dagger.ran_env, dagger.mark_env }) |n|
+    if (job_steps.isVolatile(name)) return false;
+    for ([_][]const u8{ job_steps.event_env, job_steps.ran_env, job_steps.mark_env }) |n|
         if (std.mem.eql(u8, name, n)) return false;
     return !std.mem.startsWith(u8, name, "ZIG_SECRET_");
 }
@@ -369,10 +369,10 @@ pub const Record = struct {
 };
 
 /// A step that printed more than this is not published: its replay would hold it all in memory.
-/// Dagger's limit on a recorded output (`dagger.max_recorded_bytes`).
-pub const max_record_bytes = dagger.max_recorded_bytes;
+/// Dagger's limit on a recorded output (`job_steps.max_recorded_bytes`).
+pub const max_record_bytes = job_steps.max_recorded_bytes;
 
-const combinedPart = @import("../dagger/scripts.zig").combinedPart;
+const combinedPart = @import("../steps/scripts.zig").combinedPart;
 
 /// Why a record cannot be stored or replayed as a `kind`'s, or null when it can.
 fn recordFault(kind: Kind, rec: Record) ?anyerror {
