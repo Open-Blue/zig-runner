@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A native job with a remote `uses:` step whose `if:` is always false no longer fails Set up job with "could not reach the Dagger session": the step''s action is fetched, as GitHub''s runner does, though not judged (#351 left it out entirely).'
+time: 2026-12-06T13:17:18.01735509-05:00
