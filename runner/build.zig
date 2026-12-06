@@ -160,7 +160,7 @@ fn versionFile(b: *std.Build) std.Build.LazyPath {
     return git.captureStdOut(.{ .basename = "version" });
 }
 
-/// libzstd's decompressor (`src/vendor/zstd`, 1.5.7) for the layer path (`src/native/oci/libzstd.zig`),
+/// libzstd's decompressor (`src/vendor/zstd`, 1.6.0) for the layer path (`src/native/oci/libzstd.zig`),
 /// compiled without a libc, as the runner links none. The files and flags are
 /// `.github/scripts/zig-modules.sh`'s too: "Binaries (same as zig build)" compares the two builds
 /// byte for byte.
