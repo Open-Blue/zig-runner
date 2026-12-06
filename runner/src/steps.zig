@@ -29,7 +29,7 @@ const JobLog = @import("steps/JobLog.zig");
 const StepMeter = @import("steps/step_end.zig").Meter;
 const SpanDemux = @import("steps/JobLog.zig").SpanDemux;
 const awaitLiveOrReplay = @import("steps/JobLog.zig").awaitLiveOrReplay;
-const native_reused_note = @import("steps/JobLog.zig").native_reused_note;
+const reused_note = @import("steps/JobLog.zig").reused_note;
 const noteReusedSteps = @import("steps/JobLog.zig").noteReusedSteps;
 const Evaluator = @import("steps/Evaluator.zig");
 const StepCtx = @import("steps/Evaluator.zig").StepCtx;
@@ -922,7 +922,7 @@ fn runNative(
     var sh = try jobLogFor(arena, io, opts, job, log);
     defer sh.flush();
     // After the last step: each replayed step's log ends with the note.
-    defer noteReusedSteps(&sh, native_reused_note);
+    defer noteReusedSteps(&sh, reused_note);
     // What failed and on which path, as "Set up job" says it (`Backend.initWhy`).
     var why: []const u8 = "";
     const made = Backend.initWhy(arena, io, opts.gpa, cfg, &why) catch |e| {
@@ -1497,7 +1497,7 @@ fn runActionStep(
     // However it ended, a step stopped was stopped, as on GitHub (`ThrowIfCancellationRequested`):
     // an exec's failure here, a Dockerfile's `RUN` for one, is the stop's doing.
     if (intr != .none) {
-        _ = ran catch |e| if (e != error.EngineFailed) return e;
+        _ = ran catch |e| if (e != error.RunnerFailed) return e;
         try stepInterrupted(
             x.ev,
             x.sh,
@@ -1512,7 +1512,7 @@ fn runActionStep(
         return null;
     }
     const out = ran catch |e| switch (e) {
-        error.EngineFailed => return try engineFailed(x, x.observer, res, num, how.coe, results),
+        error.RunnerFailed => return try runnerFailed(x, x.observer, res, num, how.coe, results),
         else => return e,
     };
     try recordOutcome(
@@ -1553,7 +1553,7 @@ fn runResolvedStep(
     // However it ended, a step stopped was stopped, as on GitHub (`ThrowIfCancellationRequested`):
     // an exec's failure here, a Dockerfile's `RUN` for one, is the stop's doing.
     if (intr != .none) {
-        _ = ran catch |e| if (e != error.EngineFailed) return e;
+        _ = ran catch |e| if (e != error.RunnerFailed) return e;
         try stepInterrupted(
             x.ev,
             x.sh,
@@ -1568,7 +1568,7 @@ fn runResolvedStep(
         return null;
     }
     const out = ran catch |e| switch (e) {
-        error.EngineFailed => return try engineFailed(x, x.observer, res, num, how.coe, results),
+        error.RunnerFailed => return try runnerFailed(x, x.observer, res, num, how.coe, results),
         else => return e,
     };
     if (resolved == .run and out.code != 0) {
@@ -1780,7 +1780,7 @@ fn runPres(
             _ = w.end();
         };
         x.runPre(@intCast(n), step) catch |e| switch (e) {
-            error.EngineFailed => return try finish(arena, sh, results, x.err_msg),
+            error.RunnerFailed => return try finish(arena, sh, results, x.err_msg),
             else => return e,
         };
     };
@@ -1796,7 +1796,7 @@ fn finishJob(x: *Exec, opts: Options, results: []StepResult) !Result {
     if (x.posts.items.len > 0 or stopping)
         if (opts.observer) |o| if (o.postsFn) |f| f(o.ptr, @intCast(x.posts.items.len), stopping);
     x.runPosts() catch |e| switch (e) {
-        error.EngineFailed => return finish(arena, x.sh, results, x.err_msg),
+        error.RunnerFailed => return finish(arena, x.sh, results, x.err_msg),
         else => return e,
     };
     try x.stopServices();
@@ -2060,7 +2060,6 @@ pub fn firstLine(s: []const u8) []const u8 {
     return t[0 .. std.mem.indexOfScalar(u8, t, '\n') orelse t.len];
 }
 
-/// Dagger itself failed during a step: the step and the job fail with what Dagger said.
 /// A step its timeout or the job's cancellation stopped, logged as GitHub's runner logs it. A timed
 /// out step failed (continue-on-error applies); a cancelled one is `cancelled`, and so is the job.
 fn stepInterrupted(
@@ -2096,7 +2095,9 @@ fn stepInterrupted(
     if (observer) |o| o.finished(num, res.*);
 }
 
-fn engineFailed(
+/// The runner could not run a step (its sandbox, a layer, or a stop it could not carry out): the
+/// step and the job fail with why.
+fn runnerFailed(
     x: *Exec,
     observer: ?Observer,
     res: *StepResult,
@@ -2113,7 +2114,7 @@ fn engineFailed(
         .completed_ms = std.Io.Clock.real.now(x.io).toMilliseconds(),
         .paused_ms = res.paused_ms,
     };
-    x.sh.append(num, try std.fmt.allocPrint(x.arena, "Dagger error: {s}", .{x.err_msg}));
+    x.sh.errorLine(num, try std.fmt.allocPrint(x.arena, "The runner could not run this step: {s}", .{x.err_msg}));
     if (observer) |o| o.finished(num, res.*);
     return finish(x.arena, x.sh, results, x.err_msg);
 }

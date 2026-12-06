@@ -22,7 +22,6 @@ const Evaluator = @import("../steps/Evaluator.zig");
 const packageCacheScope = @import("../steps/set_up.zig").packageCacheScope;
 const job_steps = @import("../steps.zig");
 const reused_note = @import("../steps/JobLog.zig").reused_note;
-const native_reused_note = @import("../steps/JobLog.zig").native_reused_note;
 const zig_release = @import("../zig_release.zig");
 const db = @import("../db.zig");
 const sink = @import("../sink.zig");
@@ -1029,8 +1028,7 @@ pub fn reportCacheAndKeys(
         var it = kept.iterate(c.io, try upload.keptBuffer(c));
         while (it.next() catch null) |l| {
             if (l.step >= 1 and l.step <= job.steps.len and
-                ((it.textIs(reused_note) catch false) or
-                    (it.textIs(native_reused_note) catch false))) replayed += 1;
+                (it.textIs(reused_note) catch false)) replayed += 1;
         }
         if (replayed > 0) if (c.gate) |gate| gate.replayed();
         try c.err.print(
