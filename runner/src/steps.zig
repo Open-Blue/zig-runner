@@ -46,6 +46,8 @@ const StepCtx = @import("steps/Evaluator.zig").StepCtx;
 const checkout = @import("steps/checkout.zig");
 const shellLine = @import("steps/scripts.zig").shellLine;
 const FakeSession = @import("steps/testing.zig").FakeSession;
+const testregistry = @import("native/oci/testregistry.zig");
+const oci_layer = @import("native/oci/layer.zig");
 const fake_child = @import("steps/testing.zig").fake_child;
 const base_answer = @import("steps/testing.zig").base_answer;
 const exec = @import("steps/testing.zig").exec;
@@ -4261,39 +4263,40 @@ test "GITHUB_PATH in a container job: the directories, then the container's own 
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     var custom = testStep("custom");
     custom.env = &.{.{ .name = "PATH", .value = .{ .lit = "/custom" } }};
     const steps = [_]job_mod.Step{ testStep("first"), custom, testStep("last") };
-    var job = testJob(&steps);
-    job.container = .{ .name = "", .image = .{ .lit = "node:20" } };
+    // The container's image, from a registry, with its own PATH.
     const own = "/usr/local/bin:/usr/bin";
-    const answers = [_][]const u8{
-        "{\"data\":{\"container\":{\"from\":{\"zig_runtime_path\":\"" ++ own ++ "\"," ++
-            "\"withWorkdir\":{\"id\":\"C0\"}}}}}",
-        // starting the job container: its image pulled, its digest, and whether it is musl
-        "{\"data\":{\"container\":{\"from\":{\"entrypoint\":[]}}}}",
-        "{\"data\":{\"container\":{\"from\":{\"imageRef\":\"node:20\"}}}}",
-        "{\"data\":{\"container\":{\"from\":{\"directory\":{\"entries\":[]}}}}}",
-        try execFc(arena, "C1", "", "", "", "/a\\n/b\\n"),
-        try execFc(arena, "C2", "", "", "PATH=/from-github-env\\n", ""),
-        try exec(arena, "C3", 0, ""),
+    var tar: oci_layer.TestTar = .{ .a = arena };
+    try tar.add(.{ .path = "etc/passwd", .body = "root:x:0:0:root:/root:/bin/sh\n" });
+    const img = try testregistry.testImage(arena, "test/node", "20", &.{try tar.finish()}, "\"PATH=" ++ own ++ "\"", false);
+    var server: testregistry.Server = .{ .routes = img.routes };
+    try server.start();
+    defer server.stop();
+    var job = testJob(&steps);
+    job.container = .{ .name = "", .image = .{ .lit = try server.image(arena, "test/node:20") } };
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{
+            .{ .fc = &.{.{ "path", "/a\n/b\n" }} },
+            .{ .fc = &.{.{ "env", "PATH=/from-github-env\n" }} },
+            .{},
+        },
     };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [4096]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, job, &log);
-    try std.testing.expect(res.succeeded);
-    const seen = fake.seen.items;
-    try std.testing.expect(std.mem.indexOf(u8, seen[0], "zig_runtime_path: envVariable(name:\"PATH\")") != null);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ran = try runFaked(arena, &tmp, &fake, .{}, job);
+    errdefer std.debug.print("{s}\n", .{ran.text});
+    try std.testing.expect(ran.res.succeeded);
     // GitHub's `docker exec -e PATH="<directories>:<container PATH>"` comes after the step's env.
-    try std.testing.expect(std.mem.indexOf(u8, seen[5], "withEnvVariable(name:\"PATH\",value:\"/b:/a:" ++ own ++ "\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[5], "PATH=/b:/a:" ++ own) != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[5], "/custom") == null);
+    const second = try fakeStep(&fake, 2);
+    try std.testing.expectEqualStrings("/b:/a:" ++ own, envValue(second.env, "PATH").?);
+    try std.testing.expect(std.mem.indexOf(u8, second.script, "/custom") == null);
     // ...and after a PATH written to GITHUB_ENV.
-    try std.testing.expect(std.mem.indexOf(u8, seen[6], "withEnvVariable(name:\"PATH\",value:\"/b:/a:" ++ own ++ "\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[6], "/from-github-env") == null);
+    const third = try fakeStep(&fake, 3);
+    try std.testing.expectEqualStrings("/b:/a:" ++ own, envValue(third.env, "PATH").?);
+    try std.testing.expect(std.mem.indexOf(u8, third.script, "/from-github-env") == null);
 }
 
 test "an output set twice keeps its last value, case-insensitively; GITHUB_OUTPUT beats set-output" {
@@ -4935,7 +4938,6 @@ test "the 1 MiB summary limit is per file: a composite's steps add up past it, o
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     const composite =
         \\runs:
         \\  using: composite
@@ -4947,31 +4949,29 @@ test "the 1 MiB summary limit is per file: a composite's steps add up past it, o
     ;
     const steps = [_]job_mod.Step{ usesStep("sum", "o", "sum", "v1", &.{}), testStep("big") };
     const summary = struct {
-        fn answer(ar: Allocator, id: []const u8, size: usize) ![]const u8 {
+        fn of(ar: Allocator, size: usize) ![]const u8 {
             const text = try ar.alloc(u8, size);
             @memset(text, 'a');
-            return std.fmt.allocPrint(ar, "{{\"data\":{{\"loadContainerFromID\":{{\"withExec\":" ++
-                "{{\"id\":\"{s}\",\"exitCode\":0,\"stdout\":\"\",\"stderr\":\"\"," ++
-                "\"fc_step_summary\":{{\"contents\":\"{s}\"}}}}}}}}}}", .{ id, text });
+            return text;
         }
-    }.answer;
-    const answers = [_][]const u8{
-        base_answer,
-        try treeAnswer(arena, "D1", &.{"action.yml"}),
-        try fileAnswer(arena, composite),
-        try summary(arena, "C1", 700 * 1024),
-        try summary(arena, "C2", 700 * 1024),
-        try summary(arena, "C3", 1024 * 1024 + 1),
+    }.of;
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{
+            .{ .fc = &.{.{ "step_summary", try summary(arena, 700 * 1024) }} },
+            .{ .fc = &.{.{ "step_summary", try summary(arena, 700 * 1024) }} },
+            .{ .fc = &.{.{ "step_summary", try summary(arena, 1024 * 1024 + 1) }} },
+        },
+        .repos = &.{.{ .url = "https://github.com/o/sum.git", .files = &.{.{ "action.yml", composite }} }},
     };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, testJob(&steps), &log);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ran = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    const res = ran.res;
     try std.testing.expectEqual(@as(usize, 1400 * 1024), res.summaries[0].len);
     try std.testing.expectEqual(@as(usize, 0), res.summaries[1].len);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "[job 0 step 2 stdout] ##[error]$GITHUB_STEP_SUMMARY upload aborted, supports content up to a size of 1024k, got 1024k.") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "step 1 stdout] ##[error]$GITHUB_STEP_SUMMARY") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "[job 0 step 2 stdout] ##[error]$GITHUB_STEP_SUMMARY upload aborted, supports content up to a size of 1024k, got 1024k.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "step 1 stdout] ##[error]$GITHUB_STEP_SUMMARY") == null);
 }
 
 test "step caching: run-specific values are volatile, steps with secrets always run, workflows can opt out" {
