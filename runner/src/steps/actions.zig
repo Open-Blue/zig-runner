@@ -4,18 +4,11 @@
 
 const std = @import("std");
 const job_mod = @import("../job.zig");
-const sink = @import("../sink.zig");
 const expr = @import("../expr.zig");
 const action = @import("../action.zig");
-const Query = @import("../dagger/query.zig").Query;
 const Evaluator = @import("Evaluator.zig");
 const Exec = @import("Exec.zig");
 const SecretRef = @import("../steps.zig").SecretRef;
-const run = @import("../steps.zig").run;
-const gql = @import("../steps.zig").gql;
-const fetch_retry = @import("fetch_retry.zig");
-const jsonFind = @import("../steps.zig").jsonFind;
-const jsonFindString = @import("../steps.zig").jsonFindString;
 const splitEnv = @import("../steps.zig").splitEnv;
 const withEntries = @import("../steps.zig").withEntries;
 const firstLine = @import("../steps.zig").firstLine;
@@ -30,17 +23,12 @@ const LoadResult = @import("Exec.zig").LoadResult;
 const Loaded = @import("Exec.zig").Loaded;
 const checkout = @import("checkout.zig");
 const shellLine = @import("scripts.zig").shellLine;
-const FakeSession = @import("testing.zig").FakeSession;
 const FakeExec = @import("testing.zig").FakeExec;
 const runFaked = @import("testing.zig").runFaked;
 const fakeStep = @import("testing.zig").fakeStep;
 const envValue = @import("testing.zig").envValue;
-const fake_child = @import("testing.zig").fake_child;
-const base_answer = @import("testing.zig").base_answer;
 const testStep = @import("testing.zig").testStep;
 const testJob = @import("testing.zig").testJob;
-const treeAnswer = @import("testing.zig").treeAnswer;
-const fileAnswer = @import("testing.zig").fileAnswer;
 const usesStep = @import("testing.zig").usesStep;
 
 const Allocator = std.mem.Allocator;
@@ -89,24 +77,6 @@ fn joinPath(arena: Allocator, dir: []const u8, name: []const u8) ![]const u8 {
     if (dir.len == 0) return name;
     if (name.len == 0) return dir;
     return std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, name });
-}
-
-/// `action.yml` when the directory has one, else `action.yaml`, else null.
-fn actionFileName(data: std.json.Value) ?[]const u8 {
-    const entries = jsonFind(data, "entries") orelse return null;
-    if (entries != .array) return null;
-    var found: ?[]const u8 = null;
-    for (entries.array.items) |e| {
-        if (e != .string) continue;
-        if (std.mem.eql(u8, e.string, "action.yml")) return e.string;
-        if (found == null and std.mem.eql(u8, e.string, "action.yaml")) found = e.string;
-    }
-    return found;
-}
-
-/// A `uses:` step that cannot run, with why, in the "Set up job" log.
-fn loadFailed(arena: Allocator, comptime fmt: []const u8, args: anytype) !Exec.LoadResult {
-    return .{ .failed = try std.fmt.allocPrint(arena, fmt, args) };
 }
 
 fn findInput(inputs: []const job_mod.Input, name: []const u8) ?job_mod.Template {
@@ -346,17 +316,15 @@ pub fn nestedEnv(
     const arena = x.arena;
     try plain.appendSlice(arena, comp.step_env);
     try secret.appendSlice(arena, comp.step_secret);
-    splitEnv(
+    try splitEnv(
         arena,
-        x.transport,
         x.job.*,
         x.sh,
         &x.secrets,
         try x.ev.withoutReapplied(nested_env),
         plain,
         secret,
-        &x.err_msg,
-    ) catch return error.EngineFailed;
+    );
 }
 
 /// A composite action's `uses:` step: its `with:` is evaluated here, in the action's scope; it
@@ -587,12 +555,7 @@ pub fn runNestedCheckout(
         .ok => |c| c,
         .unsupported => |why| return x.actionFailed(num, "{s}", .{why}),
     };
-    const f = if (x.native) |b|
-        try b.fetchCheckout(x, co, num)
-    else blk: {
-        var retry = x.fetchRetry("repository", num, x.fetch_backoff_ms);
-        break :blk try checkout.fetch(arena, x.transport, x.job.*, co, x.gitAuth(), &retry);
-    };
+    const f = try x.native.fetchCheckout(x, co, num);
     if (f.result == .failed) return x.actionFailed(num, "{s}", .{f.result.failed});
     const m = [_]Mount{.{ .dir = .{
         .path = f.mount,
@@ -1076,169 +1039,21 @@ pub fn nestedFailed(
 pub fn loadAction(x: *Exec, u: job_mod.Uses) !LoadResult {
     const key = try @import("../native/actions.zig").key(x.arena, x.job.*, u);
     if (x.actions.get(key)) |lr| return lr;
-    // On the native backend every remote action was fetched before the job started
-    // (`native/actions.zig`).
-    if (x.native) |b| if (b.actions.get(key)) |lr| {
-        try x.actions.put(x.arena, key, lr);
-        return lr;
-    };
-    const lr = try x.fetchAction(u);
+    // Every remote action was fetched before the job started (`native/actions.preload`).
+    const lr: LoadResult = x.native.actions.get(key) orelse .{ .failed = try std.fmt.allocPrint(
+        x.arena,
+        "the action {s} was not fetched before the job",
+        .{key},
+    ) };
     try x.actions.put(x.arena, key, lr);
     return lr;
-}
-
-/// Fetches the action's repository (Dagger's git support, cached by the engine) and reads its
-/// `action.yml` or `action.yaml`.
-pub fn fetchAction(x: *Exec, u: job_mod.Uses) !LoadResult {
-    const arena = x.arena;
-    const from = try u.resolve(arena, x.job.*);
-    const repository = from.repository;
-    const sub = if (u.path.len > 0) try std.fmt.allocPrint(arena, "/{s}", .{u.path}) else "";
-    const ref_label = try std.fmt.allocPrint(arena, "{s}{s}@{s}", .{ repository, sub, from.ref });
-    if (from.problem()) |why| return .{ .unresolved = try std.fmt.allocPrint(
-        arena,
-        "Unable to resolve action `{s}`: {s}",
-        .{ ref_label, why },
-    ) };
-    // GITHUB_TOKEN reads only the job's own repository; other actions are fetched anonymously.
-    const own_repo = from.token;
-    var msg: []const u8 = "";
-    const tree_query = try x.actionTreeQuery(u, from, own_repo);
-    // The engine's git failing on the network (a lookup, a connection) is tried again
-    // (`fetch_retry.zig`); a missing repository or version is the answer at once.
-    var retry = x.fetchRetry("action", 0, x.fetch_backoff_ms);
-    const data = while (true) {
-        msg = "";
-        break gql(arena, x.transport, tree_query, &msg) catch |e| {
-            if (e == error.DaggerQueryFailed and try retry.again(arena, ref_label, msg, fetch_retry.transientText(msg))) continue;
-            return .{ .unresolved = try unresolvedMessage(arena, u, msg, own_repo) };
-        };
-    };
-    const dir = jsonFindString(data, "id") orelse
-        return loadFailed(arena, "could not fetch {s}: Dagger returned no tree", .{ref_label});
-    const name = actionFileName(data) orelse
-        return loadFailed(arena, "{s} has no action.yml or action.yaml", .{ref_label});
-
-    const file_path = try joinPath(arena, u.path, name);
-    var fq: Query = .init(arena);
-    try fq.call("loadDirectoryFromID", .{ .id = dir });
-    try fq.call("file", .{ .path = file_path });
-    try fq.leaf("contents");
-    const fdata = gql(arena, x.transport, try fq.finish(), &msg) catch
-        return loadFailed(arena, "could not read {s} of {s}: {s}", .{ name, ref_label, msg });
-    const text = jsonFindString(fdata, "contents") orelse
-        return loadFailed(arena, "could not read {s} of {s}", .{ name, ref_label });
-
-    const meta = switch (try action.parse(arena, text)) {
-        .ok => |m| m,
-        .invalid => |why| return loadFailed(arena, "{s} of {s} {s}", .{ name, ref_label, why }),
-    };
-    const mount = try @import("../native/actions.zig").mountFor(arena, x.job.*, from);
-    return .{ .ok = .{
-        .meta = meta,
-        .dir = dir,
-        .mount = mount,
-        .path = try joinPath(arena, mount, u.path),
-        .sub = u.path,
-        .ref_label = ref_label,
-        .sha = jsonFindString(data, "sha") orelse "",
-        .repository = repository,
-        .ref = from.ref,
-    } };
-}
-
-/// The action's repository at its ref: the tree's id, the entries of the action's directory
-/// (to find its metadata file), and the commit it resolved to. The job's token only for its
-/// own repository.
-pub fn actionTreeQuery(
-    x: *Exec,
-    u: job_mod.Uses,
-    from: job_mod.Resolved,
-    own_repo: bool,
-) ![]const u8 {
-    const arena = x.arena;
-    const url = try std.fmt.allocPrint(arena, "{s}/{s}.git", .{ from.server, from.repository });
-    const auth: ?[]const u8 = if (own_repo) x.gitAuth() else null;
-    const auth_user: ?[]const u8 = if (auth != null) "x-access-token" else null;
-    var q: Query = .init(arena);
-    try q.call("git", .{ .url = url, .httpAuthUsername = auth_user, .httpAuthToken = auth });
-    if (checkout.isSha(from.ref)) {
-        try q.call("commit", .{ .id = from.ref });
-    } else {
-        try q.call("ref", .{ .name = from.ref });
-    }
-    try q.call("tree", .{ .depth = @as(u32, 1) });
-    try q.leaf("id");
-    try q.leafArgs(null, "entries", .{ .path = if (u.path.len > 0) u.path else "." });
-    try q.close(1);
-    try q.leafAs("sha", "commit");
-    return q.finish();
 }
 
 /// Reads a local action (`uses: ./path`) from the workspace as the job's container has it now,
 /// so the repository must have been checked out first (GitHub says the same). Nothing is
 /// mounted: the action's files are already there.
 pub fn loadLocal(x: *Exec, u: job_mod.Uses) !LoadResult {
-    if (x.native) |b| return @import("../native/actions.zig").loadLocal(b, x, u);
-    const arena = x.arena;
-    const abs = if (u.path.len > 0) try std.fmt.allocPrint(
-        arena,
-        "{s}/{s}",
-        .{ x.ev.workspace, u.path },
-    ) else x.ev.workspace;
-    const label = try std.fmt.allocPrint(arena, "./{s}", .{u.path});
-    const missing = try std.fmt.allocPrint(
-        arena,
-        "Can't find 'action.yml' or 'action.yaml' under '{s}'. Did you forget to run " ++
-            "actions/checkout before running your local action?",
-        .{abs},
-    );
-    var q: Query = .init(arena);
-    try q.call("loadContainerFromID", .{ .id = x.container_id });
-    try q.call("directory", .{ .path = abs });
-    try q.leaf("id");
-    try q.leaf("entries");
-    const doc = try q.finish();
-    var msg: []const u8 = "";
-    const data = gql(arena, x.transport, doc, &msg) catch return .{ .failed = missing };
-    const dir = jsonFindString(data, "id") orelse return .{ .failed = missing };
-    var file_name: ?[]const u8 = null;
-    if (jsonFind(data, "entries")) |entries|
-        if (entries == .array) for (entries.array.items) |e| {
-            if (e != .string) continue;
-            if (std.mem.eql(u8, e.string, "action.yml") or (file_name == null and
-                std.mem.eql(u8, e.string, "action.yaml"))) file_name = e.string;
-        };
-    const name = file_name orelse return .{ .failed = missing };
-    var fq: Query = .init(arena);
-    try fq.call("loadDirectoryFromID", .{ .id = dir });
-    try fq.call("file", .{ .path = name });
-    try fq.leaf("contents");
-    const fdoc = try fq.finish();
-    const fdata = gql(arena, x.transport, fdoc, &msg) catch
-        return .{ .failed = try std.fmt.allocPrint(
-            arena,
-            "could not read {s} of {s}: {s}",
-            .{ name, label, msg },
-        ) };
-    const text = jsonFindString(fdata, "contents") orelse
-        return loadFailed(arena, "could not read {s} of {s}", .{ name, label });
-    const meta = switch (try action.parse(arena, text)) {
-        .ok => |m| m,
-        .invalid => |why| return .{ .failed = try std.fmt.allocPrint(
-            arena,
-            "{s} of {s} {s}",
-            .{ name, label, why },
-        ) },
-    };
-    try x.mounted_actions.put(arena, abs, {});
-    return .{ .ok = .{
-        .meta = meta,
-        .dir = dir,
-        .mount = abs,
-        .path = abs,
-        .ref_label = label,
-    } };
+    return @import("../native/actions.zig").loadLocal(x.native, x, u);
 }
 
 test "a composite action runs its steps with its inputs, and its outputs reach later steps" {

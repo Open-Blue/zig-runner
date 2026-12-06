@@ -193,7 +193,7 @@ and every test with its sweeps in full (`ZIG_TEST_FULL=1`).
 - **Fuzz** runs each of `runner/src/fuzz.zig`'s targets with Zig's coverage-guided fuzzer
   (`.github/scripts/zig-fuzz.sh`, LLVM-built, for a bounded number of runs): an image layer's tar,
   PAX and paths applied beside a directory it must not reach; image references, registry challenges
-  and manifests; expressions, YAML, regular expressions, HPACK, `hashFiles()` patterns, minisign
+  and manifests; expressions, YAML, regular expressions, `hashFiles()` patterns, minisign
   signatures, workflow commands and problem matchers; and the runner's zstd decoder against std's,
   input for input. Each target's corpus is kept in the Actions cache. A crash, failed check, leak
   or hang fails the job, named after the target, with the input as an artifact. `zig build test`
@@ -220,7 +220,7 @@ and every test with its sweeps in full (`ZIG_TEST_FULL=1`).
 ### compare
 
 Weekly, the comparison tools (`.github/scripts/*-diff.sh`) check the expression evaluator, YAML
-reader, `hashFiles()`, problem matcher regular expressions, HPACK decoder and RS256 signing against
+reader, `hashFiles()`, problem matcher regular expressions and RS256 signing against
 the implementations they follow, on fresh random cases. One of them, `gitea-job-diff.sh`, has no
 random cases: it compares the `job.Job` built from each Gitea and Forgejo task in a committed
 corpus with what Gitea's own workflow model reads from the same task. Another,

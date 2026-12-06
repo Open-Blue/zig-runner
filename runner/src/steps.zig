@@ -10,7 +10,6 @@
 //! earlier results (conditions, expressions, step outputs), and `withExec(expect: ANY)` returns the
 //! real exit code and separate stdout/stderr, even for steps served from Dagger's cache.
 const std = @import("std");
-const builtin = @import("builtin");
 const job_mod = @import("job.zig");
 const sink = @import("sink.zig");
 const broker = @import("github/broker.zig");
@@ -20,41 +19,26 @@ const context = @import("context.zig");
 const commands = @import("commands.zig");
 const config = @import("config.zig");
 const zig_release = @import("zig_release.zig");
-const engine = @import("engine.zig");
-const Query = @import("dagger/query.zig").Query;
 const basePlan = @import("steps/set_up.zig").basePlan;
-const baseContainerId = @import("steps/set_up.zig").baseContainerId;
 const Base = @import("steps/set_up.zig").Base;
 pub const Backend = @import("native/Backend.zig");
 const docker_action = @import("native/docker_action.zig");
 const execFor = @import("steps/set_up.zig").execFor;
 const setUpJob = @import("steps/set_up.zig").setUpJob;
-const package_cache_dirs = @import("steps/set_up.zig").package_cache_dirs;
-const warmBase = @import("steps/set_up.zig").warm;
-const Warmed = @import("steps/set_up.zig").Warmed;
 const JobLog = @import("steps/JobLog.zig");
 const StepMeter = @import("steps/step_end.zig").Meter;
-const readLogs = @import("steps/JobLog.zig").readLogs;
 const SpanDemux = @import("steps/JobLog.zig").SpanDemux;
 const awaitLiveOrReplay = @import("steps/JobLog.zig").awaitLiveOrReplay;
-const reused_note = @import("steps/JobLog.zig").reused_note;
 const native_reused_note = @import("steps/JobLog.zig").native_reused_note;
 const noteReusedSteps = @import("steps/JobLog.zig").noteReusedSteps;
 const Evaluator = @import("steps/Evaluator.zig");
 const StepCtx = @import("steps/Evaluator.zig").StepCtx;
-const checkout = @import("steps/checkout.zig");
 const shellLine = @import("steps/scripts.zig").shellLine;
-const FakeSession = @import("steps/testing.zig").FakeSession;
 const testregistry = @import("native/oci/testregistry.zig");
 const oci_layer = @import("native/oci/layer.zig");
-const fake_child = @import("steps/testing.zig").fake_child;
-const base_answer = @import("steps/testing.zig").base_answer;
-const exec = @import("steps/testing.zig").exec;
 const testStep = @import("steps/testing.zig").testStep;
 const testJob = @import("steps/testing.zig").testJob;
 const usesStep = @import("steps/testing.zig").usesStep;
-const braceBalanced = @import("steps/testing.zig").braceBalanced;
-const expectSecretOnlyInSetSecret = @import("steps/testing.zig").expectSecretOnlyInSetSecret;
 const FakeExec = @import("steps/testing.zig").FakeExec;
 const runFaked = @import("steps/testing.zig").runFaked;
 const fakeStep = @import("steps/testing.zig").fakeStep;
@@ -239,15 +223,6 @@ pub fn shownInputs(arena: Allocator, inputs: []const expr.Value.Entry) ![]const 
     return out.items;
 }
 
-/// The strings of a JSON array (an image's entrypoint or command); empty for anything else.
-pub fn jsonStrings(arena: Allocator, v: ?std.json.Value) ![]const []const u8 {
-    const arr = v orelse return &.{};
-    if (arr != .array) return &.{};
-    var out: std.ArrayList([]const u8) = .empty;
-    for (arr.array.items) |item| if (item == .string) try out.append(arena, item.string);
-    return out.items;
-}
-
 /// What a step ended as; `not_run` is a step that never started (an earlier one stopped the job).
 pub const Outcome = enum { not_run, success, failure, skipped, cancelled };
 
@@ -364,27 +339,15 @@ pub fn logSteps(n: usize) usize {
     return n * 3 + 3;
 }
 
-/// Sends one GraphQL document to the Dagger session and returns the response body.
+/// How `Watch` stops the running step, from another task, for a timeout or a cancel.
 pub const Transport = struct {
     ptr: *anyopaque,
-    /// The answer to `doc`, or `error.ResponseTooLarge` once it is past `limit` bytes.
-    sendFn: *const fn (
-        ptr: *anyopaque,
-        arena: Allocator,
-        doc: []const u8,
-        limit: usize,
-    ) anyerror![]const u8,
-    /// Ends the document being sent, from another task, so `send` fails; false when none was in
-    /// flight. Null when the transport cannot: its steps then run to their end.
+    /// Stops the running step; false when none was running. Null when the transport cannot: its
+    /// steps then run to their end.
     abortFn: ?*const fn (ptr: *anyopaque) bool = null,
     /// Sends `sig` to every process of the running step, which goes on until it ends or `abort`
-    /// ends it. Null when the transport has no way to (Dagger: BuildKit's cancel is a SIGKILL, and
-    /// a step gets no warning): `Watch` then aborts at once.
+    /// ends it. Null when the transport has no way to: `Watch` then aborts at once.
     warnFn: ?*const fn (ptr: *anyopaque, sig: std.os.linux.SIG) Warned = null,
-
-    fn send(t: Transport, arena: Allocator, doc: []const u8, limit: usize) ![]const u8 {
-        return t.sendFn(t.ptr, arena, doc, limit);
-    }
 
     fn abort(t: Transport) bool {
         return if (t.abortFn) |f| f(t.ptr) else false;
@@ -805,53 +768,6 @@ pub fn jsonFindString(v: std.json.Value, key: []const u8) ?[]const u8 {
     return if (f == .string) f.string else null;
 }
 
-/// Runs a document and returns the parsed `data`, or the first GraphQL error message.
-pub fn gql(arena: Allocator, t: Transport, doc: []const u8, err_msg: *[]const u8) !std.json.Value {
-    return gqlAtMost(arena, t, doc, engine.no_limit, err_msg);
-}
-
-/// As `gql`, failing with `error.ResponseTooLarge` (and no `err_msg`) when the answer is past
-/// `limit` bytes, before more than that is held.
-pub fn gqlAtMost(
-    arena: Allocator,
-    t: Transport,
-    doc: []const u8,
-    limit: usize,
-    err_msg: *[]const u8,
-) !std.json.Value {
-    const body = t.send(arena, doc, limit) catch |e| {
-        if (e == error.ResponseTooLarge) return e;
-        // Said in full: the runner gave up on the engine, and how to change that (#100).
-        if (e == error.EngineSilent) {
-            err_msg.* = "the Dagger engine went silent while this step ran (no health check, " ++
-                "no answer and no log line for RUNNER_ENGINE_SILENCE_TIMEOUT), so the runner " ++
-                "aborted its session; raise RUNNER_ENGINE_SILENCE_TIMEOUT, or set it to 0 to " ++
-                "turn this off";
-            return error.DaggerQueryFailed;
-        }
-        err_msg.* = try std.fmt.allocPrint(
-            arena,
-            "could not reach the Dagger session: {s}",
-            .{@errorName(e)},
-        );
-        return error.DaggerQueryFailed;
-    };
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch {
-        err_msg.* = "Dagger returned a response that is not JSON";
-        return error.DaggerQueryFailed;
-    };
-    if (root == .object) {
-        if (root.object.get("errors")) |errs| if (errs == .array and errs.array.items.len > 0) {
-            err_msg.* = jsonFindString(errs.array.items[0], "message") orelse
-                "Dagger returned an error";
-            return error.DaggerQueryFailed;
-        };
-        if (root.object.get("data")) |d| return d;
-    }
-    err_msg.* = "Dagger returned no data";
-    return error.DaggerQueryFailed;
-}
-
 // --- secrets in the environment ---
 
 /// Whether a value contains a secret. Such env values reach the step through a Dagger secret
@@ -887,73 +803,14 @@ pub const Secrets = struct {
     /// Secrets registered so far, for their names (`zig-secret-<n>`).
     counter: u32 = 0,
     ids: std.StringHashMapUnmanaged([]const u8) = .empty,
-    /// The native backend's: values get their names without a session, and the native backend
-    /// hands each step the value its name stands for (`Backend.execScript`).
-    local: bool = false,
 
-    /// The values in `plaintexts` not registered yet, each once.
-    pub fn missing(s: *const Secrets, arena: Allocator, plaintexts: []const []const u8) ![]const []const u8 {
-        var out: std.ArrayList([]const u8) = .empty;
+    /// Names the values in `plaintexts` not named yet, each once. The native backend hands each
+    /// step the value its name stands for (`Backend.execScript`), so no value is in a command.
+    pub fn register(s: *Secrets, arena: Allocator, plaintexts: []const []const u8) !void {
         for (plaintexts) |p| {
             if (s.ids.contains(p)) continue;
-            for (out.items) |o| {
-                if (std.mem.eql(u8, o, p)) break;
-            } else try out.append(arena, p);
-        }
-        return out.items;
-    }
-
-    /// One `setSecret` per value in `pending` (from `missing`), aliased `zsec<i>`, as root fields of
-    /// `q`, which must have nothing open.
-    pub fn write(s: *const Secrets, arena: Allocator, q: *Query, pending: []const []const u8) !void {
-        for (pending, 0..) |p, i| {
-            const name = try std.fmt.allocPrint(arena, "zig-secret-{d}", .{s.counter + i + 1});
-            const alias = try std.fmt.allocPrint(arena, "zsec{d}", .{i});
-            try q.callAs(alias, "setSecret", .{ .name = name, .plaintext = p });
-            try q.leaf("id");
-            try q.close(1);
-        }
-    }
-
-    /// The ids of `pending` from the answer to `write`'s fields. False when one is missing; none
-    /// is kept then.
-    pub fn read(s: *Secrets, arena: Allocator, data: std.json.Value, pending: []const []const u8) !bool {
-        const ids = try arena.alloc([]const u8, pending.len);
-        for (ids, 0..) |*id, i| {
-            const f = jsonFind(data, try std.fmt.allocPrint(arena, "zsec{d}", .{i})) orelse
-                return false;
-            id.* = jsonFindString(f, "id") orelse return false;
-        }
-        for (pending, ids) |p, id| try s.ids.put(arena, p, id);
-        s.counter += @intCast(pending.len);
-        return true;
-    }
-
-    /// Registers the values not registered yet, in one query (none when there are none).
-    pub fn register(
-        s: *Secrets,
-        arena: Allocator,
-        t: Transport,
-        plaintexts: []const []const u8,
-        err_msg: *[]const u8,
-    ) !void {
-        const pending = try s.missing(arena, plaintexts);
-        if (pending.len == 0) return;
-        if (s.local) {
-            for (pending) |p| {
-                s.counter += 1;
-                try s.ids.put(arena, p, try std.fmt.allocPrint(arena, "zig-secret-{d}", .{
-                    s.counter,
-                }));
-            }
-            return;
-        }
-        var q: Query = .init(arena);
-        try s.write(arena, &q, pending);
-        const data = try gql(arena, t, try q.finish(), err_msg);
-        if (!try s.read(arena, data, pending)) {
-            err_msg.* = "Dagger returned no secret id";
-            return error.DaggerQueryFailed;
+            s.counter += 1;
+            try s.ids.put(arena, p, try std.fmt.allocPrint(arena, "zig-secret-{d}", .{s.counter}));
         }
     }
 };
@@ -961,12 +818,10 @@ pub const Secrets = struct {
 /// `plaintext` as a Dagger secret in this session: its id, registered if it is not yet.
 pub fn newSecret(
     arena: Allocator,
-    t: Transport,
     secrets: *Secrets,
     plaintext: []const u8,
-    err_msg: *[]const u8,
 ) ![]const u8 {
-    try secrets.register(arena, t, &.{plaintext}, err_msg);
+    try secrets.register(arena, &.{plaintext});
     return secrets.ids.get(plaintext).?;
 }
 
@@ -974,18 +829,16 @@ pub fn newSecret(
 /// secrets, those not registered yet in one query).
 pub fn splitEnv(
     arena: Allocator,
-    t: Transport,
     job: job_mod.Job,
     sh: ?*JobLog,
     secrets: *Secrets,
     env: []const job_mod.EnvVar,
     plain: *std.ArrayList(job_mod.EnvVar),
     secret: *std.ArrayList(SecretRef),
-    err_msg: *[]const u8,
 ) !void {
     var values: std.ArrayList([]const u8) = .empty;
     for (env) |e| if (holdsSecret(job, sh, e.value)) try values.append(arena, e.value);
-    try secrets.register(arena, t, values.items, err_msg);
+    try secrets.register(arena, values.items);
     for (env) |e| {
         if (holdsSecret(job, sh, e.value)) {
             try secret.append(arena, .{ .name = e.name, .id = secrets.ids.get(e.value).? });
@@ -1302,27 +1155,6 @@ pub fn envContext(
     return out.items;
 }
 
-/// Sends GraphQL over a direct session.
-const SessionTransport = struct {
-    s: *engine.Session,
-
-    fn send(ptr: *anyopaque, arena: Allocator, doc: []const u8, limit: usize) anyerror![]const u8 {
-        const t: *SessionTransport = @ptrCast(@alignCast(ptr));
-        return t.s.query(arena, doc, limit);
-    }
-
-    fn abort(ptr: *anyopaque) bool {
-        const t: *SessionTransport = @ptrCast(@alignCast(ptr));
-        return t.s.abort();
-    }
-};
-
-/// Run-specific values do not take part in exec cache keys under step caching, so unchanged steps
-/// are reused: they travel in a volatile variable rather than an ordinary one.
-pub fn envVarNode(is_volatile: bool) []const u8 {
-    return if (is_volatile) "withVolatileVariable" else "withEnvVariable";
-}
-
 /// A `run:` step's script, shell and working directory, evaluated, with its header logged as GitHub
 /// logs it. Null when evaluation failed: the step has been failed and recorded, and the loop moves
 /// on.
@@ -1425,12 +1257,7 @@ fn prepareCheckout(
             return null;
         },
     };
-    const f = if (x.native) |b|
-        try b.fetchCheckout(x, co, num)
-    else blk: {
-        var retry = x.fetchRetry("repository", num, x.fetch_backoff_ms);
-        break :blk try checkout.fetch(arena, x.transport, x.job.*, co, x.gitAuth(), &retry);
-    };
+    const f = try x.native.fetchCheckout(x, co, num);
     if (f.result == .failed) {
         try failStep(ev, sh, x.observer, step, res, num, f.result.failed, coe);
         return null;
@@ -1818,13 +1645,13 @@ fn runSteps(
     sh: *JobLog,
     results: []StepResult,
     transport: Transport,
-    /// The job runs on the native backend (`runNative`): the base is made there, and each exec
-    /// goes there (`Exec.execScript`).
-    native: ?*Backend,
+    /// The job's backend (`runNative`): the base is made there, and each exec goes there
+    /// (`Exec.execScript`).
+    native: *Backend,
 ) !Result {
-    // A native job's pauses are its gate's (`admission.Gate.pausedMs`).
+    // A job's pauses are its gate's (`admission.Gate.pausedMs`).
     var opts = opts_in;
-    if (opts.pause == null) if (native) |b| if (b.gate) |g| {
+    if (opts.pause == null) if (native.gate) |g| {
         opts.pause = g.pauseClock();
     };
     var result = try runStepsPaused(arena, io, opts, job, sh, results, transport, native);
@@ -1841,7 +1668,7 @@ fn runStepsPaused(
     sh: *JobLog,
     results: []StepResult,
     transport: Transport,
-    native: ?*Backend,
+    native: *Backend,
 ) !Result {
     // Each step's `step-end:` line (`steps/step_end.zig`), made as the step finishes.
     var opts = opts_in;
@@ -1852,8 +1679,8 @@ fn runStepsPaused(
             .io = io,
             .out = out,
             .job = opts_in.sink_job_id,
-            .timings = if (native) |b| &b.timings else null,
-            .cgroup = if (native) |b| if (b.job_cgroup) |j| j.stepsDir() else null else null,
+            .timings = &native.timings,
+            .cgroup = if (native.job_cgroup) |j| j.stepsDir() else null,
         };
         opts.observer = meter.observer();
     }
@@ -1865,23 +1692,13 @@ fn runStepsPaused(
     // leaves a fresh database empty), so a job with services runs every step.
     const no_services = job.services.len == 0;
     const step_cache = opts.step_cache and !optsOutOfStepCache(ev.job_env.items) and no_services;
-    var secrets: Secrets = .{ .local = native != null };
-    const plan = basePlan(
-        arena,
-        io,
-        transport,
-        &ev,
-        job,
-        opts,
-        step_cache,
-        sh.mark,
-        &secrets,
-        &err_msg,
-    ) catch |e| switch (e) {
+    const secrets: Secrets = .{};
+    const plan = basePlan(arena, io, &ev, job, opts, step_cache, sh.mark, &err_msg) catch |e| switch (e) {
         error.BaseContainerFailed => return fail(sh, results, err_msg),
         else => return e,
     };
-    const base: Base = if (native) |b| base: {
+    const b = native;
+    const base: Base = base: {
         b.live_log = sh;
         b.base(&ev, plan, &err_msg) catch |e| {
             if (e == error.NotNative) return e;
@@ -1896,21 +1713,16 @@ fn runStepsPaused(
             .runtime_path = b.runtime_path,
             .tool_trees = b.tool_trees,
         };
-    } else baseContainerId(arena, transport, &ev, job, plan, &secrets, &err_msg) catch |e|
-        switch (e) {
-            error.BaseContainerFailed => return fail(sh, results, err_msg),
-            else => return e,
-        };
-    var x = try execFor(arena, io, transport, sh, &ev, &job, opts, plan, base.id, secrets, step_cache);
+    };
+    var x = try execFor(arena, io, transport, native, sh, &ev, &job, opts, plan, base.id, secrets, step_cache);
     x.container_path = base.runtime_path;
     x.timeout_unit_ms = opts.test_timeout_unit_ms;
-    x.native = native;
     x.fetch_backoff_ms = opts.test_fetch_backoff_ms;
     x.tool_trees = base.tool_trees;
     // A native job's tool cache is its `toolcache` volume, in no layer, so a replayed step that
     // points at a tree there runs again (#229), unless "Set up job" checked a tree that holds it
     // (`Backend.checkToolTrees`).
-    if (native) |b| x.tool_cache = b.cache_plan.tool_cache;
+    x.tool_cache = b.cache_plan.tool_cache;
     ev.hash_files = .{ .ptr = &x, .hashFn = Exec.hashFiles };
 
     var watch: Watch = .{ .io = io, .transport = transport, .cancel = opts.cancel, .log = sh };
@@ -1925,13 +1737,10 @@ fn runStepsPaused(
     };
 
     if (try setUpJob(&x, opts, results)) |failed| return failed;
-    if (plan.pulled_note) |note| x.setUpLine(note);
-    if (plan.zig_seed_note) |note| x.setUpLine(note);
-    if (plan.zig_local_note) |note| x.setUpLine(note);
     if (base.tool_trees_note) |note| x.setUpLine(note);
     if (opts.backend_note) |note| x.setUpLine(note);
-    if (native) |b| for (b.notes.items) |note| x.setUpLine(note);
-    if (native) |b| if (sh.step_debug) x.setUpLine(try std.fmt.allocPrint(arena, "##[debug]Native " ++
+    for (b.notes.items) |note| x.setUpLine(note);
+    if (sh.step_debug) x.setUpLine(try std.fmt.allocPrint(arena, "##[debug]Native " ++
         "set-up took {d} ms: {s}", .{ b.timings.setUpMs(), try b.timings.text(arena, null, .set_up) }));
 
     if (job.container != null or !no_services) {
@@ -2372,9 +2181,6 @@ const FakeAbort = struct {
     in_flight: bool = false,
     aborted: u32 = 0,
 
-    fn send(_: *anyopaque, _: Allocator, _: []const u8, _: usize) anyerror![]const u8 {
-        return "";
-    }
     fn abort(ptr: *anyopaque) bool {
         const f: *FakeAbort = @ptrCast(@alignCast(ptr));
         if (!f.in_flight) return false;
@@ -2383,64 +2189,7 @@ const FakeAbort = struct {
         return true;
     }
     fn transport(f: *FakeAbort) Transport {
-        return .{ .ptr = f, .sendFn = send, .abortFn = abort };
-    }
-};
-
-/// A stand-in for the `dagger run` session's HTTP endpoint: takes one query, then either answers
-/// it `answer_after_ms` later (after `answer_when` is set, when there is one) or never, and notes
-/// when the client goes.
-const FakeQueryServer = struct {
-    answer_after_ms: ?i64 = null,
-    /// Answer only once this is set: a test orders its own step before the answer instead of
-    /// racing a timer, which a loaded machine can pause past.
-    answer_when: ?*const std.atomic.Value(bool) = null,
-    got_query: std.atomic.Value(bool) = .init(false),
-    client_gone: std.atomic.Value(bool) = .init(false),
-
-    fn run(f: *FakeQueryServer, l: *std.Io.net.Server) void {
-        const io = std.testing.io;
-        const s = l.accept(io) catch return;
-        defer s.close(io);
-        var rbuf: [4096]u8 = undefined;
-        var r = s.reader(io, &rbuf);
-        // The request ends with the JSON body's `"}`, which the document `{ a }` cannot contain.
-        var prev: u8 = 0;
-        for (0..rbuf.len) |_| {
-            const b = r.interface.takeByte() catch return;
-            if (prev == '"' and b == '}') break;
-            prev = b;
-        }
-        f.got_query.store(true, .release);
-        if (f.answer_after_ms) |ms| {
-            if (f.answer_when) |when| waitFor(when) catch return;
-            io.sleep(.fromMilliseconds(ms), .awake) catch return;
-            var wbuf: [256]u8 = undefined;
-            var w = s.writer(io, &wbuf);
-            w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n" ++
-                "Connection: close\r\n\r\n{}") catch return;
-            w.interface.flush() catch return;
-            return;
-        }
-        while (true) _ = r.interface.takeByte() catch break;
-        f.client_gone.store(true, .release);
-    }
-
-    /// Waits for `flag`, at most about five seconds, so a failure is a failed test, not a hang.
-    fn waitFor(flag: *const std.atomic.Value(bool)) !void {
-        for (0..500) |_| {
-            if (flag.load(.acquire)) return;
-            try std.testing.io.sleep(.fromMilliseconds(10), .awake);
-        }
-        return error.TimedOut;
-    }
-
-    /// Lets a `run` still waiting in `accept` return: connects and goes.
-    fn release(f: *FakeQueryServer, port: u16) void {
-        if (f.got_query.load(.acquire)) return;
-        const addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch return;
-        const c = addr.connect(std.testing.io, .{ .mode = .stream }) catch return;
-        c.close(std.testing.io);
+        return .{ .ptr = f, .abortFn = abort };
     }
 };
 
@@ -2666,7 +2415,7 @@ const FakeWarn = struct {
         return FakeAbort.abort(&f.fake);
     }
     fn transport(f: *FakeWarn) Transport {
-        return .{ .ptr = f, .sendFn = FakeAbort.send, .abortFn = abort, .warnFn = warn };
+        return .{ .ptr = f, .abortFn = abort, .warnFn = warn };
     }
     fn signals(f: *const FakeWarn) []const std.os.linux.SIG {
         return f.sent[0..f.n];
@@ -3035,16 +2784,6 @@ test "evalCondition" {
     try std.testing.expectEqual(@as(?bool, true), evalCondition("failure()", true));
     try std.testing.expectEqual(@as(?bool, true), evalCondition(" always() ", true));
     try std.testing.expectEqual(@as(?bool, null), evalCondition("github.ref == 'x'", false));
-}
-
-/// An exec's answer that says whether it ran in the job marked `ran` (`Exec.ranThisRun`).
-fn execRan(arena: Allocator, id: []const u8, code: i32, out: []const u8, ran: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(
-        arena,
-        "{{\"data\":{{\"loadContainerFromID\":{{\"withExec\":{{\"id\":\"{s}\"," ++
-            "\"exitCode\":{d},\"stdout\":\"{s}\",\"stderr\":\"\",\"fc_ran\":{{\"contents\":\"{s}\"}}}}}}}}}}",
-        .{ id, code, out, ran },
-    );
 }
 
 test "step caching: GITHUB_ENV cannot set the run marker or the runner's other variables" {
@@ -4243,11 +3982,6 @@ test "a step's env cannot change the variables GitHub sets again, though its env
     // The env context, and the log header, have what the step wrote.
     try std.testing.expect(std.mem.indexOf(u8, s1, "echo ctx=/elsewhere") != null);
     try std.testing.expect(std.mem.indexOf(u8, faked.text, "  RUNNER_TEMP: /elsewhere") != null);
-}
-
-/// A combined file holding only GITHUB_ENV's `text` (`scripts.combine`).
-fn envPart(comptime text: []const u8) []const u8 {
-    return "::zig-file-command::env " ++ std.fmt.comptimePrint("{d}", .{text.len}) ++ "\n" ++ text ++ "\n";
 }
 
 test "a value masked before it is passed on through GITHUB_ENV is a secret to the steps after" {

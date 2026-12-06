@@ -2152,7 +2152,7 @@ pub fn execScript(
                     "a volume in no layer", .{dir});
                 continue;
             };
-            const out = try x.collect(num, data, .{ .doc = "", .at = 0 });
+            const out = try x.collect(num, data);
             x.loadPendingMatchers(num);
             return out;
         }
@@ -2204,7 +2204,7 @@ pub fn execScript(
             .fc_all = if (all) |text| .{ .contents = text } else null,
         }, .{ .emit_null_optional_fields = false }, &answer.writer);
         const data = try std.json.parseFromSliceLeaky(std.json.Value, arena, answer.written(), .{});
-        const out = try x.collect(num, data, .{ .doc = "", .at = 0 });
+        const out = try x.collect(num, data);
         x.loadPendingMatchers(num);
         // What a step did through the job's Docker API is in no key: it is not stored, and the
         // steps after it run uncached (as after a log too big to store).
@@ -3162,15 +3162,9 @@ pub fn layerPath(b: *Backend, i: usize) ![]const u8 {
     return b.layers.items[i].path;
 }
 
-/// `job_steps.Transport` for the shared code: the native backend has no Dagger session, so a query
-/// is a bug in what decided the job could run here (`unsupported`).
+/// How the job's `job_steps.Watch` stops or warns the running step.
 pub fn transport(b: *Backend) job_steps.Transport {
-    return .{ .ptr = b, .sendFn = send, .abortFn = abort, .warnFn = warn };
-}
-
-fn send(ptr: *anyopaque, arena: Allocator, doc: []const u8, limit: usize) anyerror![]const u8 {
-    _ = .{ ptr, arena, doc, limit };
-    return error.NativeBackendHasNoDaggerSession;
+    return .{ .ptr = b, .abortFn = abort, .warnFn = warn };
 }
 
 /// Stops the running step (`job_steps.Watch`, for a timeout or a cancel), or ends its wait for
@@ -5235,11 +5229,7 @@ pub const Captured = struct {
 const sink = @import("../sink.zig");
 const testStep = @import("../steps/testing.zig").testStep;
 const testJob = @import("../steps/testing.zig").testJob;
-const FakeSession = @import("../steps/testing.zig").FakeSession;
-const fake_child = @import("../steps/testing.zig").fake_child;
 const forward = @import("forward.zig");
-const base_answer = @import("../steps/testing.zig").base_answer;
-const execAnswer = @import("../steps/testing.zig").exec;
 
 /// A native backend for tests, or `error.SkipZigTest` with the reason printed when this machine
 /// cannot run one (a failure instead where `ZIG_RUNNER_REQUIRE_NATIVE=1`, as CI sets: there they
