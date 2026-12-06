@@ -61,7 +61,13 @@ pub const StdoutSink = struct {
             if (kept.len > 0 and kept[kept.len - 1] == '\n') return;
             const mark = " (cut)\n";
             const room = w.buffer.len - w.end;
-            const end = if (room >= mark.len) mark else if (room >= 1) "\n" else return;
+            if (room == 0) {
+                if (w.end == 0) return; // no buffer at all
+                // A full buffer: its last byte gives way to the line's end.
+                w.buffer[w.end - 1] = '\n';
+                return;
+            }
+            const end = if (room >= mark.len) mark else "\n";
             @memcpy(w.buffer[w.end..][0..end.len], end);
             w.end += end.len;
         }
@@ -857,9 +863,14 @@ test "a cut console line is ended once: after its start was written, buffered, o
     try w.writeAll("done\n");
     StdoutSink.Lock.endCutLine(&w, true);
     try std.testing.expectEqualStrings("done\n", w.buffered());
-    // No room left: nothing is written past the buffer.
+    // Room for less than the mark: the newline alone.
+    w = .fixed(&buf);
+    try w.writeAll("0123456789abc");
+    StdoutSink.Lock.endCutLine(&w, true);
+    try std.testing.expectEqualStrings("0123456789abc\n", w.buffered());
+    // No room left: the last byte gives way, nothing is written past the buffer.
     w = .fixed(&buf);
     try w.writeAll("0123456789abcdef");
     StdoutSink.Lock.endCutLine(&w, true);
-    try std.testing.expectEqualStrings("0123456789abcdef", w.buffered());
+    try std.testing.expectEqualStrings("0123456789abcde\n", w.buffered());
 }
