@@ -6,10 +6,10 @@
 # operator makes one too (docs/native-backend.md, P6). CI's hosted test job runs it before the
 # native tests' root pass and points ZIG_RUNNER_SERVICE_IMAGES at <dir>.
 #
-# The images are pinned by their multi-arch index digests and filed under their tags, which is
-# what the test names. The filesystem is unpacked as root (sudo when not), so its files keep the
-# image's owners: a service's entrypoint changes to its own user (postgres, redis) and must find
-# its files as the image has them.
+# The images are pinned by their multi-arch index digests and filed under their tags, which the
+# test reads from <dir> (one per name), so a bump here needs no edit there. The filesystem is
+# unpacked as root (sudo when not), so its files keep the image's owners: a service's entrypoint
+# changes to its own user (postgres, redis) and must find its files as the image has them.
 set -euo pipefail
 
 dir=${1:?usage: native-service-images.sh <dir>}

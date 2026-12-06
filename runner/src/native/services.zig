@@ -938,6 +938,10 @@ test "native services: postgres and redis from real images (ZIG_RUNNER_SERVICE_I
     defer tmp.cleanup();
     var cfg = try Backend.testConfig(arena, &tmp);
     cfg.images = dir;
+    // The tags are the ones native-service-images.sh filed, so a bump there (Renovate's) needs no
+    // edit here.
+    const postgres = try storedTag(arena, dir, "postgres");
+    const redis = try storedTag(arena, dir, "redis");
     const check =
         \\python3 - <<'EOF'
         \\import socket, struct
@@ -959,7 +963,7 @@ test "native services: postgres and redis from real images (ZIG_RUNNER_SERVICE_I
     job.services = &.{
         .{
             .name = "postgres",
-            .image = .{ .lit = "postgres:18-alpine" },
+            .image = .{ .lit = postgres },
             .env = &.{.{ .name = "POSTGRES_PASSWORD", .value = .{ .lit = "postgres" } }},
             .ports = &.{.{ .lit = "5432:5432" }},
             // Over TCP: the entrypoint's first, set-up server listens on its socket alone.
@@ -968,7 +972,7 @@ test "native services: postgres and redis from real images (ZIG_RUNNER_SERVICE_I
         },
         .{
             .name = "redis",
-            .image = .{ .lit = "redis:8-alpine" },
+            .image = .{ .lit = redis },
             .ports = &.{.{ .lit = "16379:6379" }},
             .options = .{ .lit = "--health-cmd \"redis-cli ping\" --health-interval 10s " ++
                 "--health-timeout 5s --health-retries 5" },
@@ -990,9 +994,45 @@ test "native services: postgres and redis from real images (ZIG_RUNNER_SERVICE_I
         "Ready to accept connections",
     });
     for (r.res.extra) |e| if (e.kind == .initialize) std.debug.print("native services: " ++
-        "Initialize containers took {d} ms (postgres:18-alpine, redis:8-alpine)\n", .{
-        e.completed_ms - e.started_ms,
+        "Initialize containers took {d} ms ({s}, {s})\n", .{
+        e.completed_ms - e.started_ms, postgres, redis,
     });
+}
+
+/// The one image `name:<tag>` in the test's image directory, as native-service-images.sh files it.
+fn storedTag(arena: std.mem.Allocator, dir_path: []const u8, name: []const u8) ![]const u8 {
+    const io = std.testing.io;
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    const prefix = try std.fmt.allocPrint(arena, "{s}:", .{name});
+    var found: ?[]const u8 = null;
+    var it = dir.iterate();
+    while (try it.next(io)) |e| {
+        if (!std.mem.startsWith(u8, e.name, prefix)) continue;
+        if (found != null) {
+            std.debug.print("native services: more than one {s} image in {s}\n", .{ name, dir_path });
+            return error.TestUnexpectedResult;
+        }
+        found = try arena.dupe(u8, e.name);
+    }
+    return found orelse {
+        std.debug.print("native services: no {s} image in {s}\n", .{ name, dir_path });
+        return error.TestUnexpectedResult;
+    };
+}
+
+test "native services: the image directory's one tag of a name is the test's" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "postgres:19-alpine/rootfs");
+    try tmp.dir.createDirPath(io, "redis:8-alpine/rootfs");
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a.allocator());
+    try std.testing.expectEqualStrings("postgres:19-alpine", try storedTag(a.allocator(), path, "postgres"));
+    try std.testing.expectEqualStrings("redis:8-alpine", try storedTag(a.allocator(), path, "redis"));
+    try std.testing.expectError(error.TestUnexpectedResult, storedTag(a.allocator(), path, "mysql"));
 }
 
 test "native services: Initialize containers against Dagger's (ZIG_RUNNER_MEASURE_SERVICES)" {
