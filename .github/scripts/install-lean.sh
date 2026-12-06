@@ -10,11 +10,11 @@ version=4.36.0
 case $(uname -m) in
 x86_64)
 	asset="lean-$version-linux"
-	sum=7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d
+	sum=2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
 	;;
 aarch64)
 	asset="lean-$version-linux_aarch64"
-	sum=c8f0f8a3920e839718b1343e6781fd80a3e9b1024fbcd7078eb30f54e806b028
+	sum=35471998152191ef809418ce5bf61f8fc5f209e5e3be05b48bdc4949fdb3e726
 	;;
 *)
 	echo "no Lean $version checksum for $(uname -m)" >&2
