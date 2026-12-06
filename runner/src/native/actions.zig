@@ -56,17 +56,19 @@ pub fn preload(b: *Backend, job: job_mod.Job, js_runtime: config.JsRuntime) !?[]
         // action is fetched: "Set up job" resolves every action, as GitHub's runner does, and
         // looks for the pres of a composite's actions, whatever the step's `if:`.
         .uses => |u| if (try expr.neverTrue(b.arena, step.condition)) {
-            try fetchOnly(b, job, u, 0);
+            if (try fetchOnly(b, job, u, 0)) |why| return why;
         } else if (try reasonFor(b, job, u, 0)) |why| return why,
         else => {},
     };
     return null;
 }
 
-/// The remote action `u` fetched, and through a composite action its remote actions, judged by
-/// nothing: what "Set up job" reads of a step that never runs (`preload`).
-fn fetchOnly(b: *Backend, job: job_mod.Job, u: job_mod.Uses, depth: u32) anyerror!void {
-    if (depth > max_depth or u.local) return;
+/// The remote action `u` fetched, and through a composite action its remote actions: what "Set up
+/// job" reads of a step that never runs (`preload`). Only an action with a `pre` is judged, as
+/// its pre runs whatever the step's `if:` (GitHub's rule, `Exec.runPre`); why it cannot run
+/// natively, or null.
+fn fetchOnly(b: *Backend, job: job_mod.Job, u: job_mod.Uses, depth: u32) anyerror!?[]const u8 {
+    if (depth > max_depth or u.local) return null;
     const k = try key(b.arena, job, u);
     const lr = b.actions.get(k) orelse lr: {
         const fetched = try fetch(b, job, u);
@@ -75,14 +77,17 @@ fn fetchOnly(b: *Backend, job: job_mod.Job, u: job_mod.Uses, depth: u32) anyerro
     };
     const act = switch (lr) {
         .ok => |a| a,
-        .failed, .unresolved => return,
+        .failed, .unresolved => return null,
     };
     switch (act.meta.runs) {
         .composite => |steps| for (steps) |st| {
-            if (nestedRepo(st)) |nested| try fetchOnly(b, job, nested, depth + 1);
+            const nested = nestedRepo(st) orelse continue;
+            if (try fetchOnly(b, job, nested, depth + 1)) |why| return why;
         },
-        else => {},
+        .node => |nd| if (nd.pre != null) return reasonFor(b, job, u, depth),
+        .docker => |dk| if (dk.pre_entrypoint != null) return reasonFor(b, job, u, depth),
     }
+    return null;
 }
 
 /// A composite step's `uses:` when it names a remote action other than actions/checkout, which
@@ -177,7 +182,7 @@ fn judge(
         .composite => |steps| for (steps) |st| {
             // As a job's step that never runs: fetched for "Set up job", not judged.
             if (st.condition) |c| if (try expr.neverTrue(arena, c)) {
-                if (nestedRepo(st)) |nested| try fetchOnly(b, job, nested, depth + 1);
+                if (nestedRepo(st)) |nested| if (try fetchOnly(b, job, nested, depth + 1)) |why| return why;
                 continue;
             };
             const text = st.uses orelse continue;
@@ -1299,6 +1304,7 @@ test "preload: a JavaScript action, a local one, or an image not in the store se
     const cfg = try testActions(arena, &tmp);
     try testRepo(arena, &tmp, "js", &.{.{ "action.yml", "runs:\n  using: node20\n  main: index.js\n" }});
     try testRepo(arena, &tmp, "far", &.{.{ "action.yml", "runs:\n  using: docker\n  image: docker://zr-test/other:1\n" }});
+    try testRepo(arena, &tmp, "jspre", &.{.{ "action.yml", "runs:\n  using: node24\n  pre: pre.js\n  main: main.js\n" }});
     // Multi-stage builds are native now; an archive in `ADD` is still not.
     try testRepo(arena, &tmp, "multi", &.{
         .{ "action.yml", "runs:\n  using: docker\n  image: Dockerfile\n" },
@@ -1310,8 +1316,12 @@ test "preload: a JavaScript action, a local one, or an image not in the store se
     // The same action in a step that never runs is not looked at (#351).
     var never = usesStep("f", "o", "far", "v1", &.{});
     never.condition = "false";
+    // But one with a pre is: its pre runs whatever the step's `if:`.
+    var never_pre = usesStep("p", "o", "jspre", "v1", &.{});
+    never_pre.condition = "false";
     for ([_]Case{
         .{ .step = never, .why = null },
+        .{ .step = never_pre, .why = "o/jspre@v1 is a JavaScript action" },
         .{ .step = usesStep("j", "o", "js", "v1", &.{}), .why = "o/js@v1 is a JavaScript action" },
         .{ .step = local, .why = "is not in o/r at" },
         .{ .step = usesStep("f", "o", "far", "v1", &.{}), .why = "zr-test/other:1 is not in the tests' images directory" },
