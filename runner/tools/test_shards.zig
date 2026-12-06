@@ -198,7 +198,43 @@ const Run = struct {
     /// When each began and ended, by index, on the real clock (a directory's creation time is on it).
     began_ns: []i128,
     ended_ns: []i128,
+    /// When the test now running on its shard began, by index, in milliseconds of the awake
+    /// clock; 0 while it is not running. Read by `watch` while the shards run.
+    running_ms: []std.atomic.Value(i64),
+    /// Set once the shards are joined: `watch` ends.
+    done: std.atomic.Value(bool) = .init(false),
 };
+
+/// A test that runs longer than this is named in the log (ZIG_TEST_STALL_S): a job cut off by its
+/// timeout (the Database tests job's 20 minutes, on #698) printed nothing of the test it waited on.
+const stall_s_default = 300;
+
+fn stallSeconds(environ_map: *const std.process.Environ.Map) u64 {
+    const v = environ_map.get("ZIG_TEST_STALL_S") orelse return stall_s_default;
+    return std.fmt.parseInt(u64, v, 10) catch stall_s_default;
+}
+
+fn awakeMs(io: Io) i64 {
+    return @intCast(@divFloor(Io.Clock.awake.now(io).toNanoseconds(), std.time.ns_per_ms));
+}
+
+/// Names each test still running `stall_s` after it began, once, with its shard: the line a run
+/// that never ends (a test waiting on a peer, a lock) leaves in the log before it is killed.
+fn watch(run: *Run, stall_s: u64, named: []bool) void {
+    const stall_ms: i64 = @intCast(stall_s * std.time.ms_per_s);
+    while (!run.done.load(.acquire)) {
+        run.io.sleep(.fromSeconds(1), .awake) catch return;
+        const now = awakeMs(run.io);
+        for (run.running_ms, named, 0..) |*since, *was_named, i| {
+            const began = since.load(.acquire);
+            if (began == 0 or was_named.* or now - began < stall_ms) continue;
+            was_named.* = true;
+            std.debug.print("still running after {d} s (shard {d}): {s}\n", .{
+                @divFloor(now - began, std.time.ms_per_s), run.shard_of[i], run.names[i],
+            });
+        }
+    }
+}
 
 /// What the shards run with: this process's environment, and where the build copied the runner
 /// binary the native tests start, unless told otherwise. The build cannot give that path as an
@@ -282,7 +318,11 @@ pub fn main(init: std.process.Init) !u8 {
         .shard_of = try arena.alloc(u8, names.len),
         .began_ns = try arena.alloc(i128, names.len),
         .ended_ns = try arena.alloc(i128, names.len),
+        .running_ms = try arena.alloc(std.atomic.Value(i64), names.len),
     };
+    for (run.running_ms) |*r| r.* = .init(0);
+    const named = try arena.alloc(bool, names.len);
+    @memset(named, false);
     @memset(run.began_ns, 0);
     @memset(run.ended_ns, 0);
     _ = run.skipped.fetchAdd(tsan_skipped, .monotonic);
@@ -292,7 +332,10 @@ pub fn main(init: std.process.Init) !u8 {
     const threads = try arena.alloc(std.Thread, shards);
     for (threads, 0..) |*t, i|
         t.* = try std.Thread.spawn(.{}, work, .{ &run, @as(u8, @intCast(i)), if (i == 0) first else null });
+    const watcher = try std.Thread.spawn(.{}, watch, .{ &run, stallSeconds(init.environ_map), named });
     for (threads) |t| t.join();
+    run.done.store(true, .release);
+    watcher.join();
     leakCheck(arena, &run, tmp_path, kept);
 
     const failed = run.failed.load(.monotonic);
@@ -514,6 +557,8 @@ fn work(run: *Run, id: u8, started: ?Shard) void {
 
 fn runOne(run: *Run, shard: *?Shard, id: u8, index: u32) void {
     run.shard_of[index] = id;
+    run.running_ms[index].store(@max(1, awakeMs(run.io)), .release);
+    defer run.running_ms[index].store(0, .release);
     if (shard.* == null) shard.* = Shard.start(run.gpa, run.io, run.argv) catch |e| {
         _ = run.failed.fetchAdd(1, .monotonic);
         say(run, index, "the test binary did not start: {t}\n", .{e});
