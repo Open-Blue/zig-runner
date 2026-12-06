@@ -3,7 +3,7 @@
 How the runner runs a job's steps itself, with Linux namespaces, overlayfs, cgroup v2 and seccomp,
 in place of the Dagger engine (BuildKit). This is the design as it stands. How it got here, the
 measurements of each phase and what each one taught are in git history:
-`git show c693b050:docs/native-backend.md` is the last version with the full phase log.
+`git show 9394a58e:docs/native-backend.md` is the last version with the full phase log.
 
 ## Goal and decision
 
