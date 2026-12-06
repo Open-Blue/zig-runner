@@ -1,6 +1,6 @@
 //! Zstandard decompression of layer blobs with libzstd, as a `std.Io.Reader`: the same interface as
 //! `zstd.zig`'s own decoder, which it replaced on the layer path because libzstd decodes 3.5 times
-//! faster (docs/BENCHMARKS.md, "Decompression and hashing in C and Rust"). The Zig decoder stays
+//! faster (docs/BENCHMARKS.md, "zstd layers: libzstd against the runner's own decoder"). The Zig decoder stays
 //! as the oracle: the tests and "fuzz: libzstd" hold this one to it, byte for byte.
 //!
 //! libzstd 1.6.0 is vendored in `src/vendor/zstd` (`.github/scripts/vendor-zstd.sh`) and compiled
