@@ -195,6 +195,9 @@ pub const FakeExec = struct {
     aborted: std.atomic.Value(u32) = .init(0),
     /// The repositories an action's fetch finds: its URL (`<server>/<owner>/<name>.git`) and files.
     repos: []const Repo = &.{},
+    /// Images in the job's image store (`docker://` steps and image actions), each with a shell
+    /// entrypoint: references as a workflow writes them.
+    images: []const []const u8 = &.{},
 
     pub const Repo = struct {
         url: []const u8,
@@ -367,6 +370,9 @@ pub fn runFaked(
         try tmp.dir.writeFile(io, .{ .sub_path = bin, .data = "", .flags = .{ .permissions = .fromMode(0o755) } });
         if (rt.npm_dir) |npm| try tmp.dir.createDirPath(io, try std.fmt.allocPrint(arena, "{s}{s}", .{ rootfs, npm }));
     }
+    for (fake.images) |ref| cfg.images = try docker_action.testImage(arena, tmp, ref,
+        \\{"config":{"Env":["PATH=/usr/bin:/bin"],"Entrypoint":["/bin/sh","-c"],"Cmd":["true"]}}
+    );
     var opts = opts_in;
     opts.native = cfg;
     opts.gpa = std.testing.allocator;
