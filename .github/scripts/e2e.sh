@@ -706,7 +706,7 @@ check() {
 	# The rerun of `cache`: the same steps with the same nonce, so the step cache replays them, and
 	# the runner notes each one "Reused from Dagger's cache" or "... the native step store".
 	# Natively in whichever slot the rerun lands: a stored layer has the canonical ids, which every
-	# slot's job sees as its own (docs/native-backend.md, "A layer has the canonical ids").
+	# slot's job sees as its own (docs/native-backend.md, "The canonical ids").
 	#
 	# Attempt 2 only has to succeed. The run's jobs share one tool cache, and `toolcache` installs
 	# into it while `cache` runs: a tree added between two attempts changes the tree list that

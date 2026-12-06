@@ -78,7 +78,7 @@ sandbox, the error names it.
 | --- | --- |
 | [docs/OPERATIONS.md](docs/OPERATIONS.md) | Running it: trust and environments, caches, deploying releases, rebooting, memory |
 | [docs/GITEA.md](docs/GITEA.md) | Serving a Gitea or Forgejo instance: setup, labels, trust, actions, variables, services |
-| [docs/native-backend.md](docs/native-backend.md) | The native backend's design, its phases and what each one taught |
+| [docs/native-backend.md](docs/native-backend.md) | The native backend's design as it stands |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Measurements on the reference machine, a Raspberry Pi 5 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Changing it: set-up, hooks, branches and versions, tests, the changelog |
 | [docs/CI.md](docs/CI.md) | The CI pipeline, workflow by workflow, and how it is hardened |
