@@ -25,6 +25,10 @@ const Loaded = @import("Exec.zig").Loaded;
 const Phase = @import("Exec.zig").Phase;
 const ContainerEnv = @import("docker.zig").ContainerEnv;
 const FakeSession = @import("testing.zig").FakeSession;
+const FakeExec = @import("testing.zig").FakeExec;
+const runFaked = @import("testing.zig").runFaked;
+const fakeStep = @import("testing.zig").fakeStep;
+const envValue = @import("testing.zig").envValue;
 const fake_child = @import("testing.zig").fake_child;
 const base_answer = @import("testing.zig").base_answer;
 const exec = @import("testing.zig").exec;
@@ -509,81 +513,61 @@ test "a JavaScript action Bun refuses to load runs again with Node" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     const action_yml =
         \\runs:
         \\  using: node24
         \\  main: dist/setup/index.js
     ;
     const steps = [_]job_mod.Step{usesStep("sp", "actions", "setup-python", "v7", &.{})};
-    const job = testJob(&steps);
-    const refused = "{\"data\":{\"loadContainerFromID\":{\"withExec\":{\"id\":\"C1\",\"exitCode\":1,\"stdout\":\"\",\"stderr\":\"error: Cannot use import statement with CommonJS-only features\\n\"}}}}";
-    const answers = [_][]const u8{
-        base_answer,
-        try treeAnswer(arena, "D1", &.{ "action.yml", "dist" }),
-        try fileAnswer(arena, action_yml),
-        "{\"data\":{\"container\":{\"from\":{\"bin\":{\"id\":\"BUN\"}}}}}",
-        refused,
-        "{\"data\":{\"container\":{\"from\":{\"bin\":{\"id\":\"NODE\"}}}}}",
-        try exec(arena, "C2", 0, "set up\\n"),
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{
+            .{ .code = 1, .out = "error: Cannot use import statement with CommonJS-only features\n" },
+            .{ .out = "set up\n" },
+        },
+        .repos = &.{.{ .url = "https://github.com/actions/setup-python.git", .files = &.{ .{ "action.yml", action_yml }, .{ "dist/setup/index.js", "" } } }},
     };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, job, &log);
-    const seen = fake.seen.items;
-    try std.testing.expect(res.succeeded);
-    try std.testing.expectEqual(@as(usize, 7), seen.len);
-    for (seen) |d| try std.testing.expect(braceBalanced(d));
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ran = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    errdefer std.debug.print("{s}\n", .{ran.text});
+    try std.testing.expect(ran.res.succeeded);
+    try std.testing.expectEqual(@as(usize, 2), fake.next);
     // Bun first; then Node, from the image RUNNER_JS_RUNTIME=node uses, for the same script.
-    try std.testing.expect(std.mem.indexOf(u8, seen[4], "exec /github/_runtime/node/node") != null);
-    const from_node = try std.fmt.allocPrint(arena, "from(address:\"{s}\") {{ bin: file(path:\"/usr/local/bin/node\")", .{runtimes.get(.node).image});
-    try std.testing.expect(std.mem.indexOf(u8, seen[5], from_node) != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[6], "withFile(path:\"/github/_runtime/fallback/node\",source:\"NODE\"") != null);
-    // From where the first try started, not from its result, with the action's code mounted again.
-    try std.testing.expect(std.mem.startsWith(u8, seen[6], "{ loadContainerFromID(id:\"C0\")"));
-    try std.testing.expect(std.mem.indexOf(u8, seen[6], "withDirectory(path:\"/github/_actions/actions/setup-python/v7\",source:\"D1\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[6], "exec /github/_runtime/fallback/node ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[6], "dist/setup/index.js") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "Bun could not load this action's code; running it with Node instead.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 1)).script, "exec /github/_runtime/node/node") != null);
+    const again = (try fakeStep(&fake, 2)).script;
+    try std.testing.expect(std.mem.indexOf(u8, again, "exec /github/_runtime/fallback/node ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, again, "dist/setup/index.js") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "Bun could not load this action's code; running it with Node instead.") != null);
 }
 
 test "a JavaScript action that fails for another reason does not run again" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     const action_yml =
         \\runs:
         \\  using: node24
         \\  main: dist/index.js
     ;
     const steps = [_]job_mod.Step{usesStep("x", "o", "act", "v1", &.{})};
-    const job = testJob(&steps);
-    const failed = "{\"data\":{\"loadContainerFromID\":{\"withExec\":{\"id\":\"C1\",\"exitCode\":1,\"stdout\":\"\",\"stderr\":\"TypeError: x is not a function\\n\"}}}}";
-    const answers = [_][]const u8{
-        base_answer,
-        try treeAnswer(arena, "D1", &.{ "action.yml", "dist" }),
-        try fileAnswer(arena, action_yml),
-        "{\"data\":{\"container\":{\"from\":{\"bin\":{\"id\":\"BUN\"}}}}}",
-        failed,
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{.{ .code = 1, .out = "TypeError: x is not a function\n" }},
+        .repos = &.{.{ .url = "https://github.com/o/act.git", .files = &.{ .{ "action.yml", action_yml }, .{ "dist/index.js", "" } } }},
     };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, job, &log);
-    try std.testing.expect(!res.succeeded);
-    try std.testing.expectEqual(@as(usize, 5), fake.seen.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "running it with Node") == null);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ran = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    try std.testing.expect(!ran.res.succeeded);
+    try std.testing.expectEqual(@as(usize, 1), fake.next);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "running it with Node") == null);
 }
 
 test "a JavaScript action runs its main with the runtime, inputs as INPUT_*, the runtime services, and the event" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
 
     const action_yml =
         \\inputs:
@@ -615,76 +599,68 @@ test "a JavaScript action runs its main with the runtime, inputs as INPUT_*, the
     ;
     job.context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena, ctx_json, .{});
 
-    const main_with_state = "{\"data\":{\"loadContainerFromID\":{\"withExec\":{\"id\":\"C1\",\"exitCode\":0,\"stdout\":\"\",\"stderr\":\"\",\"fc_output\":{\"contents\":\"result=42\\n\"},\"fc_state\":{\"contents\":\"pid=7\\n\"}}}}}";
-    const answers = [_][]const u8{
-        base_answer,
-        // Every action is fetched at the start of the job (the `pre` pass), as GitHub does, once
-        // however many steps use it.
-        try treeAnswer(arena, "D1", &.{ "action.yml", "dist" }),
-        try fileAnswer(arena, action_yml),
-        "{\"data\":{\"container\":{\"from\":{\"bin\":{\"id\":\"BUN\"}}}}}",
-        // INPUT_GITHUB-TOKEN and ACTIONS_RUNTIME_TOKEN, in one query, once for the job.
-        "{\"data\":{\"zsec0\":{\"id\":\"SEC_TOKEN\"},\"zsec1\":{\"id\":\"SEC_RUNTIME\"}}}",
-        main_with_state,
-        try exec(arena, "C2", 0, ""),
-        try exec(arena, "C3", 0, ""),
-        // posts, last step first
-        try exec(arena, "C4", 0, ""),
-        try exec(arena, "C5", 0, ""),
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{
+            .{ .fc = &.{ .{ "output", "result=42\n" }, .{ "state", "pid=7\n" } } },
+            .{},
+            .{},
+            // posts, last step first
+            .{},
+            .{},
+        },
+        .repos = &.{.{ .url = "https://github.com/actions/github-script.git", .files = &.{
+            .{ "action.yml", action_yml },
+            .{ "dist/index.js", "" },
+            .{ "dist/post.js", "" },
+        } }},
     };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, job, &log);
-
-    const seen = fake.seen.items;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ran = try runFaked(arena, &tmp, &fake, .{}, job);
+    const res = ran.res;
+    errdefer std.debug.print("{s}\n", .{ran.text});
     try std.testing.expect(res.succeeded);
-    try std.testing.expectEqual(@as(usize, 10), seen.len);
-    for (seen) |d| try std.testing.expect(braceBalanced(d));
-    // The event payload is written for GITHUB_EVENT_PATH.
-    try std.testing.expect(std.mem.indexOf(u8, seen[0], "withNewFile(path:\"/github/workflow/event.json\",contents:\"{\\n  \\\"ref\\\": \\\"refs/heads/x\\\"\\n}\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[0], "withEnvVariable(name:\"GITHUB_EVENT_PATH\",value:\"/github/workflow/event.json\")") != null);
-    // Bun comes from its image, once per job.
-    const from_bun = try std.fmt.allocPrint(arena, "from(address:\"{s}\") {{ bin: file(path:\"/usr/local/bin/bun\")", .{runtimes.get(.bun).image});
-    try std.testing.expect(std.mem.indexOf(u8, seen[3], from_bun) != null);
-    const run1 = seen[5];
-    try std.testing.expect(std.mem.indexOf(u8, run1, "withFile(path:\"/github/_runtime/node/node\",source:\"BUN\",permissions:493)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "withNewFile(path:\"/github/_runtime/bin/node\"") != null);
-    // npx is `bun x`, through the same binary named bun.
-    try std.testing.expect(std.mem.indexOf(u8, run1, "withFile(path:\"/github/_runtime/node/bun\",source:\"BUN\",permissions:493)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "withNewFile(path:\"/github/_runtime/bin/npx\",contents:\"#!/bin/sh\\ncase \\\"$1\\\" in -y|--yes) shift ;; esac\\nexec /github/_runtime/node/bun x \\\"$@\\\"\\n\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "withDirectory(path:\"/github/_actions/actions/github-script/v9\",source:\"D1\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "exec /github/_runtime/node/node '\\\\''/github/_actions/actions/github-script/v9/dist/index.js'\\\\''") != null);
+    try std.testing.expectEqual(@as(usize, 5), fake.next);
+    // Every action is fetched at the start of the job, as GitHub does, once however many steps
+    // use it.
+    var fetches: usize = 0;
+    for (fake.scripts.items) |s| {
+        if (std.mem.indexOf(u8, s, "git checkout -q --detach FETCH_HEAD") != null) fetches += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), fetches);
+    const run1 = try fakeStep(&fake, 1);
+    try std.testing.expect(std.mem.indexOf(u8, run1.script, "exec /github/_runtime/node/node '\\''/github/_actions/actions/github-script/v9/dist/index.js'\\''") != null);
+    // The event payload is there for GITHUB_EVENT_PATH.
+    try std.testing.expectEqualStrings("/github/workflow/event.json", envValue(run1.env, "GITHUB_EVENT_PATH").?);
     // Inputs: given, defaulted (github.token, a secret, under its hyphenated name), names upper-cased with spaces as underscores.
-    try std.testing.expect(std.mem.indexOf(u8, run1, "'INPUT_SCRIPT=return 42'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "'INPUT_RESULT_ENCODING=json'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "'INPUT_GITHUB-TOKEN='\\\"$ZIG_SECRET_0\\\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "'ACTIONS_RUNTIME_TOKEN='\\\"$ZIG_SECRET_1\\\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "'ACTIONS_CACHE_URL=https://cache.test/'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "'ACTIONS_CACHE_SERVICE_V2=True'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "GITHUB_STATE=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run1.script, "'INPUT_SCRIPT=return 42'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run1.script, "'INPUT_RESULT_ENCODING=json'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run1.script, "'INPUT_GITHUB-TOKEN='\"$ZIG_SECRET_") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run1.script, "'ACTIONS_RUNTIME_TOKEN='\"$ZIG_SECRET_") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run1.script, "'ACTIONS_CACHE_URL=https://cache.test/'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run1.script, "'ACTIONS_CACHE_SERVICE_V2=True'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run1.script, "GITHUB_STATE=") != null);
     // bash where there is one, not dash, starts the runtime (dash would drop INPUT_GITHUB-TOKEN).
-    try std.testing.expect(std.mem.indexOf(u8, run1, "printf '%s' 'PATH=\\\"/github/_runtime/bin:$PATH\\\" exec") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "if command -v bash >/dev/null 2>&1; then zig_shell=bash; else zig_shell=sh; fi") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "$zig_shell\\\" '-e' '/tmp/zig-runner-step-") != null);
-    // No token in any command; the runtime is fetched only once.
-    for (seen) |d| if (std.mem.indexOf(u8, d, "setSecret") == null) try std.testing.expect(std.mem.indexOf(u8, d, "ghs_") == null);
-    // Both tokens registered in one query, and reused by the second step and the posts.
-    try std.testing.expect(std.mem.indexOf(u8, seen[4], "zsec0: setSecret(name:\"zig-secret-1\",plaintext:\"ghs_secret\") { id } zsec1: setSecret(name:\"zig-secret-2\",plaintext:\"ghs_jobtoken\") { id }") != null);
-    for (seen[6..]) |d| try std.testing.expect(std.mem.indexOf(u8, d, "secret:\"SEC_RUNTIME\"") != null or std.mem.indexOf(u8, d, "echo 42") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[6], "withFile(path:\"/github/_runtime/node/node\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, run1.script, "if command -v bash >/dev/null 2>&1; then zig_shell=bash; else zig_shell=sh; fi") != null);
+    // The tokens reach the process under their aliases, never in a script.
+    var tokens: usize = 0;
+    for (run1.env) |e| if (std.mem.startsWith(u8, e, "ZIG_SECRET_") and std.mem.indexOf(u8, e, "=ghs_") != null) {
+        tokens += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 2), tokens);
+    for (fake.scripts.items) |script| try std.testing.expect(std.mem.indexOf(u8, script, "ghs_") == null);
     // The action's output reaches the next step.
-    try std.testing.expect(std.mem.indexOf(u8, seen[7], "echo 42") != null);
-    const out = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 3)).script, "echo 42") != null);
     // Posts run after the steps, last step first, with the state the main script saved.
-    try std.testing.expect(std.mem.indexOf(u8, seen[8], "/github/_actions/actions/github-script/v9/dist/post.js") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[8], "STATE_pid") == null); // the second step saved nothing
-    try std.testing.expect(std.mem.indexOf(u8, seen[9], "dist/post.js") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[9], "'STATE_pid=7'") != null);
-    // The action directory and runtime are not mounted again for the post.
-    try std.testing.expect(std.mem.indexOf(u8, seen[9], "withDirectory") == null);
+    const post1 = (try fakeStep(&fake, 4)).script;
+    try std.testing.expect(std.mem.indexOf(u8, post1, "/github/_actions/actions/github-script/v9/dist/post.js") != null);
+    try std.testing.expect(std.mem.indexOf(u8, post1, "STATE_pid") == null); // the second step saved nothing
+    const post2 = (try fakeStep(&fake, 5)).script;
+    try std.testing.expect(std.mem.indexOf(u8, post2, "dist/post.js") != null);
+    try std.testing.expect(std.mem.indexOf(u8, post2, "'STATE_pid=7'") != null);
     // Each post is a step of its own (log steps 4 and 5, after the job's three), starting as GitHub's do.
+    const out = ran.text;
     try std.testing.expect(std.mem.indexOf(u8, out, "[job 0 step 4 stdout] Post job cleanup.") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "[job 0 step 5 stdout] Post job cleanup.") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "##[group]Post") == null);
