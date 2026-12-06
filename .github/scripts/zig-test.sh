@@ -36,6 +36,20 @@ if [[ ${ZIG_TEST_SANITIZE_THREAD:-} == 1 ]]; then
 	# The one report that is not a race (.github/tsan.supp: tokio's epoll hand-over).
 	tsan_supp=$(realpath ../.github/tsan.supp)
 	export TSAN_OPTIONS="suppressions=$tsan_supp ${TSAN_OPTIONS:-}"
+	# A race report is symbolized by llvm-symbolizer when there is one (a versioned name on hosted
+	# images): TSan's fallback, addr2line once per frame on the test binary, ran past the Database
+	# tests job's 20 minutes on #696 and #698, and the report never reached the log.
+	symbolizer=$(command -v llvm-symbolizer || true)
+	if [[ -z $symbolizer ]]; then
+		newest=$(compgen -c llvm-symbolizer- | sort -V | tail -n 1 || true)
+		[[ -z $newest ]] || symbolizer=$(command -v "$newest" || true)
+	fi
+	if [[ -n $symbolizer ]]; then
+		TSAN_OPTIONS="external_symbolizer_path=$symbolizer $TSAN_OPTIONS"
+		echo "zig-test.sh: ThreadSanitizer reports symbolized by $symbolizer" >&2
+	else
+		echo "zig-test.sh: no llvm-symbolizer found; ThreadSanitizer reports fall back to addr2line (slow)" >&2
+	fi
 	zig_modules "$scratch" "$scratch/version" -fsanitize-thread
 	tests=("${modules[@]}")
 	runner=("${modules[@]}")
