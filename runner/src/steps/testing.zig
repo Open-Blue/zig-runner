@@ -189,6 +189,15 @@ pub const FakeExec = struct {
     /// Whether an exec is holding (`Answer.hold`), and how many times one was stopped.
     holding: std.atomic.Value(bool) = .init(false),
     aborted: std.atomic.Value(u32) = .init(0),
+    /// The repositories an action's fetch finds: its URL (`<server>/<owner>/<name>.git`) and files.
+    repos: []const Repo = &.{},
+
+    pub const Repo = struct {
+        url: []const u8,
+        files: []const [2][]const u8,
+        /// The commit the fetch prints.
+        sha: []const u8 = "0123456789abcdef0123456789abcdef01234567",
+    };
 
     pub const Answer = struct {
         code: i32 = 0,
@@ -226,6 +235,10 @@ pub const FakeExec = struct {
             try std.mem.join(f.arena, " ", argv);
         try f.scripts.append(f.arena, try f.arena.dupe(u8, script));
         try f.envs.append(f.arena, try f.arena.dupe([]const u8, env));
+        if (std.mem.indexOf(u8, script, "git checkout -q --detach FETCH_HEAD") != null) return f.fetch(arena, script, layer, out);
+        // A look at the job's commit for a local action (`native/actions.zig`'s `readOwn`): the
+        // commit holds none, so the step reads it from the workspace.
+        if (std.mem.indexOf(u8, script, "zig-runner-preflight-") != null) return .{ .code = 3, .failure = "" };
         const all = combinedPath(script) orelse return .{ .code = 0, .failure = "" };
         if (f.next >= f.answers.len) return error.NoMoreAnswers;
         const a = f.answers[f.next];
@@ -255,6 +268,35 @@ pub const FakeExec = struct {
             return .{ .code = 137, .failure = "", .killed = true };
         }
         return .{ .code = a.code, .failure = "" };
+    }
+
+    /// An action's fetch (`native/actions.zig`): the repository's files in its mount, and the
+    /// commit printed; a repository not in `repos` fails as git does.
+    fn fetch(f: *FakeExec, arena: Allocator, script: []const u8, layer: []const u8, out: sandbox.Output) !sandbox.Ended {
+        const url = quotedAfter(script, "git remote add origin ") orelse return error.NoFetchUrl;
+        const mount = quotedAfter(script, "mkdir -p ") orelse return error.NoFetchMount;
+        for (f.repos) |r| {
+            if (!std.mem.eql(u8, r.url, url)) continue;
+            const io = std.testing.io;
+            for (r.files) |file| {
+                const at = try std.fmt.allocPrint(arena, "{s}{s}/{s}", .{ layer, mount, file[0] });
+                try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(at).?);
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = at, .data = file[1] });
+            }
+            out.chunkFn(out.ptr, try std.fmt.allocPrint(arena, "{s}\n", .{r.sha}));
+            return .{ .code = 0, .failure = "" };
+        }
+        out.chunkFn(out.ptr, try std.fmt.allocPrint(arena, "fatal: repository '{s}' not found\n", .{url}));
+        return .{ .code = 128, .failure = "" };
+    }
+
+    /// The single-quoted word after `prefix` in `script`.
+    fn quotedAfter(script: []const u8, prefix: []const u8) ?[]const u8 {
+        const at = std.mem.indexOf(u8, script, prefix) orelse return null;
+        const rest = script[at + prefix.len ..];
+        if (rest.len == 0 or rest[0] != '\'') return null;
+        const end = std.mem.indexOfScalarPos(u8, rest, 1, '\'') orelse return null;
+        return rest[1..end];
     }
 
     fn abort(ptr: *anyopaque) bool {
@@ -313,6 +355,8 @@ pub fn runFaked(
     var opts = opts_in;
     opts.native = cfg;
     opts.gpa = std.testing.allocator;
+    // The runner without an engine, as it will be: what native cannot do fails, never goes to Dagger.
+    opts.engineless = true;
     var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };

@@ -31,6 +31,9 @@ const Loaded = @import("Exec.zig").Loaded;
 const checkout = @import("checkout.zig");
 const shellLine = @import("scripts.zig").shellLine;
 const FakeSession = @import("testing.zig").FakeSession;
+const FakeExec = @import("testing.zig").FakeExec;
+const runFaked = @import("testing.zig").runFaked;
+const fakeStep = @import("testing.zig").fakeStep;
 const fake_child = @import("testing.zig").fake_child;
 const base_answer = @import("testing.zig").base_answer;
 const exec = @import("testing.zig").exec;
@@ -1246,7 +1249,6 @@ test "a composite action runs its steps with its inputs, and its outputs reach l
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
 
     const action_yml =
         \\inputs:
@@ -1276,48 +1278,36 @@ test "a composite action runs its steps with its inputs, and its outputs reach l
     var after = testStep("");
     after.action.script.script = .{ .expr = "format('echo {0}', steps.dag.outputs.out)" };
     const steps = [_]job_mod.Step{ usesStep("dag", "o", "act", "v1", &inputs), after };
-    const answers = [_][]const u8{
-        base_answer,
-        try treeAnswer(arena, "D1", &.{ "README.md", "action.yml" }),
-        try fileAnswer(arena, action_yml),
-        try exec(arena, "C1", 0, ""),
-        try execFc(arena, "C2", "", "result=ok\\n", "", ""),
-        try exec(arena, "C3", 0, ""),
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{ .{}, .{ .fc = &.{.{ "output", "result=ok\n" }} }, .{} },
+        .repos = &.{.{ .url = "https://github.com/o/act.git", .files = &.{ .{ "README.md", "" }, .{ "action.yml", action_yml } } }},
     };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, testJob(&steps), &log);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ran = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    const res = ran.res;
 
     try std.testing.expect(res.succeeded);
     try std.testing.expectEqual(Outcome.success, res.steps[0].outcome);
-    const seen = fake.seen.items;
-    try std.testing.expectEqual(@as(usize, 6), seen.len); // the skipped step never runs
-    for (seen) |d| try std.testing.expect(braceBalanced(d));
-    try std.testing.expect(std.mem.indexOf(u8, seen[1], "git(url:\"https://github.com/o/act.git\") { ref(name:\"v1\") { tree(depth:1) { id entries(path:\".\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[2], "loadDirectoryFromID(id:\"D1\") { file(path:\"action.yml\")") != null);
-    // First step: interpolated inputs (given and default) and action path; the action is mounted once.
-    try std.testing.expect(std.mem.indexOf(u8, seen[3], "echo v=0.21.10 verb=call path=/github/_actions/o/act/v1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[3], "withDirectory(path:\"/github/_actions/o/act/v1\",source:\"D1\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[3], "/github/file_commands/output_3") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[4], "withDirectory") == null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[4], "'X=0.21.10'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[4], "'GITHUB_ACTION_PATH=/github/_actions/o/act/v1'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[4], "/github/file_commands/output_4") != null);
+    // The skipped step never runs: the action's two steps and the job's next one.
+    try std.testing.expectEqual(@as(usize, 3), fake.next);
+    // First step: interpolated inputs (given and default) and the action's path.
+    const first = try fakeStep(&fake, 1);
+    try std.testing.expect(std.mem.indexOf(u8, first.script, "echo v=0.21.10 verb=call path=/github/_actions/o/act/v1") != null);
+    const second = try fakeStep(&fake, 2);
+    try std.testing.expect(std.mem.indexOf(u8, second.script, "'X=0.21.10'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second.script, "'GITHUB_ACTION_PATH=/github/_actions/o/act/v1'") != null);
     // The action's output, built from its own step's output and input, reaches the next job step.
-    try std.testing.expect(std.mem.indexOf(u8, seen[5], "echo ok-0.21.10") != null);
-    const out = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, out, "Warning: Unexpected input(s) 'bogus', valid inputs are ['version', 'verb']") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "##[group]Run echo v=0.21.10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 3)).script, "echo ok-0.21.10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "Warning: Unexpected input(s) 'bogus', valid inputs are ['version', 'verb']") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "##[group]Run echo v=0.21.10") != null);
 }
 
-test "action failures: an image that cannot be pulled, a missing action.yml, and a failing step with failure() cleanup" {
+test "action failures: a missing action.yml, and a failing step with failure() cleanup" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
-
     const failing_yml =
         \\runs:
         \\  using: composite
@@ -1330,51 +1320,39 @@ test "action failures: an image that cannot be pulled, a missing action.yml, and
         \\    - shell: bash
         \\      run: echo not after a failure
     ;
-    var s2 = usesStep("missing", "o", "none", "v1", &.{});
+    var s2 = usesStep("fails", "o", "act2", "0123456789012345678901234567890123456789", &.{});
     s2.condition = "always()";
-    var s3 = usesStep("fails", "o", "act2", "0123456789012345678901234567890123456789", &.{});
-    s3.condition = "always()";
-    const steps = [_]job_mod.Step{ usesStep("dock", "o", "dock", "v1", &.{}), s2, s3 };
-    const answers = [_][]const u8{
-        base_answer,
-        try treeAnswer(arena, "D1", &.{"action.yml"}),
-        try fileAnswer(arena, "runs:\n  using: docker\n  image: docker://nope:1\n"),
-        try treeAnswer(arena, "D2", &.{"README.md"}),
-        try treeAnswer(arena, "D3", &.{"action.yaml"}),
-        try fileAnswer(arena, failing_yml),
-        "{\"data\":{\"bb\":{\"from\":{\"file\":{\"id\":\"BB\"}}},\"empty\":{\"id\":\"EMPTY\"}}}",
-        "{\"errors\":[{\"message\":\"pull access denied for nope\"}]}",
-        try exec(arena, "C1", 3, ""),
-        try exec(arena, "C2", 0, ""),
+    const steps = [_]job_mod.Step{ usesStep("missing", "o", "none", "v1", &.{}), s2 };
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{ .{ .code = 3 }, .{} },
+        .repos = &.{
+            .{ .url = "https://github.com/o/none.git", .files = &.{.{ "README.md", "" }} },
+            .{ .url = "https://github.com/o/act2.git", .files = &.{.{ "action.yaml", failing_yml }} },
+        },
     };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, testJob(&steps), &log);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ran = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    const res = ran.res;
+    errdefer std.debug.print("{s}\n", .{ran.text});
 
     try std.testing.expect(!res.succeeded);
     try std.testing.expectEqual(Outcome.failure, res.steps[0].outcome);
     try std.testing.expectEqual(Outcome.failure, res.steps[1].outcome);
-    try std.testing.expectEqual(Outcome.failure, res.steps[2].outcome);
-    try std.testing.expectEqual(@as(i32, 3), res.steps[2].exit_code);
-    const seen = fake.seen.items;
-    try std.testing.expectEqual(@as(usize, 10), seen.len); // the step after the failure is skipped
-    try std.testing.expect(std.mem.indexOf(u8, seen[4], "commit(id:\"0123456789012345678901234567890123456789\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[5], "file(path:\"action.yaml\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[9], "echo cleanup") != null);
-    const out = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, out, "could not pull nope:1 for o/dock@v1: pull access denied for nope") != null);
+    try std.testing.expectEqual(@as(i32, 3), res.steps[1].exit_code);
+    // The step after the failure is skipped; the cleanup runs.
+    try std.testing.expectEqual(@as(usize, 2), fake.next);
+    try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 2)).script, "echo cleanup") != null);
     // As GitHub's runner logs a script that exits non-zero.
-    try std.testing.expect(std.mem.indexOf(u8, out, "##[error]Process completed with exit code 3.") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "o/none@v1 has no action.yml or action.yaml") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "##[error]Process completed with exit code 3.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "has no action.yml or action.yaml") != null);
 }
 
 test "composite run: steps: a shell or directory error fails the step; GitHub's defaults stay" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     // As a job's own steps (#205, #214): GitHub evaluates an inner step's inputs the same way.
     const yml =
         \\runs:
@@ -1394,37 +1372,33 @@ test "composite run: steps: a shell or directory error fails the step; GitHub's 
         \\      run: echo ctx=${{ env.RUNNER_TEMP }}
     ;
     const steps = [_]job_mod.Step{usesStep("act", "o", "act", "v1", &.{})};
-    const answers = [_][]const u8{
-        base_answer,
-        try treeAnswer(arena, "D1", &.{"action.yml"}),
-        try fileAnswer(arena, yml),
-        try exec(arena, "C1", 0, ""),
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{.{}},
+        .repos = &.{.{ .url = "https://github.com/o/act.git", .files = &.{.{ "action.yml", yml }} }},
     };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, testJob(&steps), &log);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ran = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    const res = ran.res;
     try std.testing.expect(!res.succeeded);
     try std.testing.expectEqual(Outcome.failure, res.steps[0].outcome);
-    // Neither failing step ran: the only exec is the last one's.
-    const seen = fake.seen.items;
-    try std.testing.expectEqual(@as(usize, 4), seen.len);
-    const out = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, out, "could not evaluate shell: ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "could not evaluate working-directory: ") != null);
+    // Neither failing step ran: the only step exec is the last one's.
+    try std.testing.expectEqual(@as(usize, 1), fake.next);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "could not evaluate shell: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "could not evaluate working-directory: ") != null);
     // The inner step's env reaches its process but for the defaults GitHub sets again; its env
     // context has what it wrote.
-    try std.testing.expect(std.mem.indexOf(u8, seen[3], "echo ctx=/elsewhere") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[3], "'RUNNER_TEMP=/elsewhere'") == null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[3], "'OWN=kept'") != null);
+    const last = (try fakeStep(&fake, 1)).script;
+    try std.testing.expect(std.mem.indexOf(u8, last, "echo ctx=/elsewhere") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last, "'RUNNER_TEMP=/elsewhere'") == null);
+    try std.testing.expect(std.mem.indexOf(u8, last, "'OWN=kept'") != null);
 }
 
 test "inside a composite action, job.status is the job's, while success() is the action's" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     // On GitHub the job's status changes only between the job's own steps, and an action's steps
     // share the job's `job` context (actions/runner src/Runner.Worker/StepsRunner.cs, where
     // `JobContext.Status` is set before each step).
@@ -1433,30 +1407,24 @@ test "inside a composite action, job.status is the job's, while success() is the
     var after = usesStep("act", "o", "act", "v1", &.{});
     after.condition = "always()";
     const steps = [_]job_mod.Step{ testStep("exit 1"), after };
-    const answers = [_][]const u8{
-        base_answer,
-        try treeAnswer(arena, "D1", &.{"action.yml"}),
-        try fileAnswer(arena, yml),
-        try exec(arena, "C1", 1, ""),
-        try exec(arena, "C2", 0, ""),
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{ .{ .code = 1 }, .{} },
+        .repos = &.{.{ .url = "https://github.com/o/act.git", .files = &.{.{ "action.yml", yml }} }},
     };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, testJob(&steps), &log);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const res = (try runFaked(arena, &tmp, &fake, .{}, testJob(&steps))).res;
     try std.testing.expect(!res.succeeded);
     try std.testing.expectEqual(Outcome.success, res.steps[1].outcome);
-    const seen = fake.seen.items;
-    try std.testing.expectEqual(@as(usize, 5), seen.len);
-    try std.testing.expect(std.mem.indexOf(u8, seen[4], "echo status=failure") != null);
+    try std.testing.expectEqual(@as(usize, 2), fake.next);
+    try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 2)).script, "echo status=failure") != null);
 }
 
 test "a local action is read from the workspace when its step runs, and is not mounted" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     const action_yml =
         \\inputs:
         \\  who:
@@ -1476,40 +1444,30 @@ test "a local action is read from the workspace when its step runs, and is not m
     missing.action.uses.local = true;
     missing.condition = "always()";
     const steps = [_]job_mod.Step{ testStep("echo checkout"), greet, missing };
-    const answers = [_][]const u8{
-        base_answer,
-        try exec(arena, "C1", 0, ""),
-        "{\"data\":{\"loadContainerFromID\":{\"directory\":{\"id\":\"LD\",\"entries\":[\"action.yml\"]}}}}",
-        try fileAnswer(arena, action_yml),
-        try exec(arena, "C2", 0, ""),
-        "{\"errors\":[{\"message\":\"lstat /home/runner/work/r/r/nope: no such file or directory\"}]}",
-    };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, testJob(&steps), &log);
-    const seen = fake.seen.items;
-    try std.testing.expectEqual(@as(usize, 6), seen.len);
-    for (seen) |d| try std.testing.expect(braceBalanced(d));
-    // Read after the earlier step, from the container that step left; nothing is fetched up front.
-    try std.testing.expect(std.mem.indexOf(u8, seen[2], "loadContainerFromID(id:\"C1\") { directory(path:\"/home/runner/work/r/r/.github/actions/greet\") { id entries } }") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[3], "loadDirectoryFromID(id:\"LD\") { file(path:\"action.yml\")") != null);
-    const run1 = seen[4];
-    try std.testing.expect(std.mem.indexOf(u8, run1, "withDirectory") == null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "hi you from $GITHUB_ACTION_PATH ()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "'GITHUB_ACTION_PATH=/home/runner/work/r/r/.github/actions/greet'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run1, "'GITHUB_ACTION_REPOSITORY='") != null);
+    // The first step writes the action into the workspace; nothing is fetched up front.
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{
+        .{ .files = &.{.{ "/home/runner/work/r/r/.github/actions/greet/action.yml", action_yml }} },
+        .{},
+    } };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ran = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    const res = ran.res;
+    errdefer std.debug.print("{s}\n", .{ran.text});
+    try std.testing.expectEqual(@as(usize, 2), fake.next);
+    const run1 = try fakeStep(&fake, 2);
+    try std.testing.expect(std.mem.indexOf(u8, run1.script, "hi you from $GITHUB_ACTION_PATH ()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run1.script, "'GITHUB_ACTION_PATH=/home/runner/work/r/r/.github/actions/greet'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run1.script, "'GITHUB_ACTION_REPOSITORY='") != null);
     try std.testing.expectEqual(Outcome.success, res.steps[1].outcome);
     try std.testing.expectEqual(Outcome.failure, res.steps[2].outcome);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "Can't find 'action.yml' or 'action.yaml' under '/home/runner/work/r/r/nope'. Did you forget to run actions/checkout") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "Can't find 'action.yml' or 'action.yaml' under '/home/runner/work/r/r/nope'. Did you forget to run actions/checkout") != null);
 }
 
-test "a composite action's uses: steps: nested actions, the built-in checkout, outputs, and the nesting limit" {
+test "a composite action's uses: steps: nested actions, outputs, and the nesting limit" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     const outer_yml =
         \\inputs:
         \\  who:
@@ -1524,9 +1482,6 @@ test "a composite action's uses: steps: nested actions, the built-in checkout, o
         \\      uses: o/inner@v1
         \\      with:
         \\        name: ${{ inputs.who }}
-        \\    - uses: actions/checkout@v4
-        \\      with:
-        \\        path: sub
         \\    - shell: bash
         \\      run: echo "inner said ${{ steps.inner.outputs.greeting }}"
     ;
@@ -1548,62 +1503,52 @@ test "a composite action's uses: steps: nested actions, the built-in checkout, o
     var after = testStep("");
     after.action.script.script = .{ .expr = "format('echo {0}', steps.outer.outputs.greeting)" };
     const steps = [_]job_mod.Step{ usesStep("outer", "o", "outer", "v1", &inputs), after };
-    const answers = [_][]const u8{
-        base_answer,
-        try treeAnswer(arena, "D1", &.{"action.yml"}),
-        try fileAnswer(arena, outer_yml),
-        // the nested action, loaded when its step runs
-        try treeAnswer(arena, "D2", &.{"action.yml"}),
-        try fileAnswer(arena, inner_yml),
-        "{\"data\":{\"loadContainerFromID\":{\"withExec\":{\"id\":\"C1\",\"exitCode\":0,\"stdout\":\"\",\"stderr\":\"\",\"fc_output\":{\"contents\":\"text=hello zig\\n\"}}}}}",
-        // the checkout
-        "{\"data\":{\"git\":{\"commit\":{\"tree\":{\"id\":\"TREE1\"}}}}}",
-        try exec(arena, "C2", 0, ""),
-        try exec(arena, "C3", 0, ""),
-        try exec(arena, "C4", 0, ""),
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{ .{ .fc = &.{.{ "output", "text=hello zig\n" }} }, .{}, .{} },
+        .repos = &.{
+            .{ .url = "https://github.com/o/outer.git", .files = &.{.{ "action.yml", outer_yml }} },
+            .{ .url = "https://github.com/o/inner.git", .files = &.{.{ "action.yml", inner_yml }} },
+        },
     };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, testJob(&steps), &log);
-    try std.testing.expect(res.succeeded);
-    const seen = fake.seen.items;
-    try std.testing.expectEqual(@as(usize, 10), seen.len);
-    for (seen) |d| try std.testing.expect(braceBalanced(d));
-    try std.testing.expect(std.mem.indexOf(u8, seen[3], "git(url:\"https://github.com/o/inner.git\")") != null);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ran = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    errdefer std.debug.print("{s}\n", .{ran.text});
+    try std.testing.expect(ran.res.succeeded);
+    try std.testing.expectEqual(@as(usize, 3), fake.next);
     // The nested action gets the outer action's input, and its own directory.
-    try std.testing.expect(std.mem.indexOf(u8, seen[5], "withDirectory(path:\"/github/_actions/o/inner/v1\",source:\"D2\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[5], "echo \\\"text=hello zig\\\"") != null);
-    // actions/checkout is the built-in checkout, at its path.
-    try std.testing.expect(std.mem.indexOf(u8, seen[7], "withDirectory(path:\"/home/runner/work/r/r/sub\",source:\"TREE1\")") != null);
+    const inner = try fakeStep(&fake, 1);
+    try std.testing.expect(std.mem.indexOf(u8, inner.script, "text=hello zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inner.script, "'GITHUB_ACTION_PATH=/github/_actions/o/inner/v1'") != null);
     // Its outputs reach the outer action's steps and outputs, and the job's next step.
-    try std.testing.expect(std.mem.indexOf(u8, seen[8], "inner said hello zig") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[9], "echo hello zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 2)).script, "inner said hello zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 3)).script, "echo hello zig") != null);
 
     // An action that uses itself stops at GitHub's limit of 9 levels; it is fetched once.
     const loop_yml = "runs:\n  using: composite\n  steps:\n    - uses: o/loop@v1\n";
-    const loop_answers = [_][]const u8{
-        base_answer,
-        try treeAnswer(arena, "DL", &.{"action.yml"}),
-        try fileAnswer(arena, loop_yml),
-    };
     const loop_steps = [_]job_mod.Step{usesStep("loop", "o", "loop", "v1", &.{})};
-    var fake2: FakeSession = .{ .answers = &loop_answers, .arena = arena };
-    var buf2: [8192]u8 = undefined;
-    var w2: std.Io.Writer = .fixed(&buf2);
-    var log2: sink.LogSink = .{ .stdout = .{ .writer = &w2 } };
-    const res2 = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake2.transport() }, testJob(&loop_steps), &log2);
-    try std.testing.expect(!res2.succeeded);
-    try std.testing.expectEqual(@as(usize, 3), fake2.seen.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "o/loop@v1: composite actions can be nested at most 9 levels deep") != null);
+    var fake2: FakeExec = .{
+        .arena = arena,
+        .answers = &.{},
+        .repos = &.{.{ .url = "https://github.com/o/loop.git", .files = &.{.{ "action.yml", loop_yml }} }},
+    };
+    var tmp2 = std.testing.tmpDir(.{});
+    defer tmp2.cleanup();
+    const ran2 = try runFaked(arena, &tmp2, &fake2, .{}, testJob(&loop_steps));
+    try std.testing.expect(!ran2.res.succeeded);
+    var fetches: usize = 0;
+    for (fake2.scripts.items) |s| {
+        if (std.mem.indexOf(u8, s, "git checkout -q --detach FETCH_HEAD") != null) fetches += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), fetches);
+    try std.testing.expect(std.mem.indexOf(u8, ran2.text, "o/loop@v1: composite actions can be nested at most 9 levels deep") != null);
 }
 
 test "two servers' o/act@v1 are two mounts, and each step runs its own action" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     const composite = "runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo ran-{s}\n";
     var steps = [_]job_mod.Step{
         usesStep("dflt", "o", "act", "v1", &.{}),
@@ -1613,30 +1558,27 @@ test "two servers' o/act@v1 are two mounts, and each step runs its own action" {
     var job = testJob(&steps);
     job.github.server_url = "https://git.example.org";
     job.github.actions_url = "https://github.com";
-    const answers = [_][]const u8{
-        base_answer,
-        try treeAnswer(arena, "D1", &.{"action.yml"}),
-        try fileAnswer(arena, try std.fmt.allocPrint(arena, composite, .{"github"})),
-        try treeAnswer(arena, "D2", &.{"action.yml"}),
-        try fileAnswer(arena, try std.fmt.allocPrint(arena, composite, .{"instance"})),
-        try exec(arena, "C1", 0, ""),
-        try exec(arena, "C2", 0, ""),
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{ .{}, .{} },
+        .repos = &.{
+            .{ .url = "https://github.com/o/act.git", .files = &.{.{ "action.yml", try std.fmt.allocPrint(arena, composite, .{"github"}) }} },
+            .{ .url = "https://git.example.org/o/act.git", .files = &.{.{ "action.yml", try std.fmt.allocPrint(arena, composite, .{"instance"}) }} },
+        },
     };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, &env, .{ .test_session_argv = &.{ "sh", "-c", fake_child }, .test_transport = fake.transport() }, job, &log);
-    errdefer std.debug.print("{s}\n", .{w.buffered()});
-    try std.testing.expect(res.succeeded);
-    const seen = fake.seen.items;
-    try std.testing.expectEqual(@as(usize, 7), seen.len);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ran = try runFaked(arena, &tmp, &fake, .{}, job);
+    errdefer std.debug.print("{s}\n", .{ran.text});
+    try std.testing.expect(ran.res.succeeded);
     // The first action is where GitHub's runner puts it, the second under its server: two
-    // directories mounted, not the first one's tree under both.
-    try std.testing.expect(std.mem.indexOf(u8, seen[5], "ran-github") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[5], "withDirectory(path:\"/github/_actions/o/act/v1\",source:\"D1\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[6], "ran-instance") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen[6], "withDirectory(path:\"/github/_actions/@https%3A%2F%2Fgit.example.org/o/act/v1\",source:\"D2\")") != null);
+    // directories, not the first one's tree under both.
+    const first = (try fakeStep(&fake, 1)).script;
+    try std.testing.expect(std.mem.indexOf(u8, first, "ran-github") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "'GITHUB_ACTION_PATH=/github/_actions/o/act/v1'") != null);
+    const second = (try fakeStep(&fake, 2)).script;
+    try std.testing.expect(std.mem.indexOf(u8, second, "ran-instance") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "'GITHUB_ACTION_PATH=/github/_actions/@https%3A%2F%2Fgit.example.org/o/act/v1'") != null);
 }
 
 test "an action that cannot be resolved: GitHub's message" {
