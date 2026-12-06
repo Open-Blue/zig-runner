@@ -5,6 +5,17 @@
 const std = @import("std");
 const job_mod = @import("../job.zig");
 const Transport = @import("../steps.zig").Transport;
+const ran_env = @import("../steps.zig").ran_env;
+const mark_env = @import("../steps.zig").mark_env;
+const marker = @import("../steps.zig").marker;
+const scripts = @import("scripts.zig");
+const Backend = @import("../native/Backend.zig");
+const sandbox = @import("../native/sandbox.zig");
+const sink = @import("../sink.zig");
+const redact = @import("../redact.zig");
+const runJob = @import("../steps.zig").run;
+const Options = @import("../steps.zig").Options;
+const Result = @import("../steps.zig").Result;
 
 const Allocator = std.mem.Allocator;
 
@@ -160,4 +171,161 @@ pub fn usesStep(
         .condition = "success()",
         .action = .{ .uses = .{ .owner = owner, .name = name, .ref = ref, .inputs = inputs } },
     };
+}
+
+/// A stand-in for the native sandbox in the tests of the steps code (`Backend.Config.test_exec`),
+/// so they run where no sandbox can be made. Each step's exec takes the next answer: its output
+/// goes out as the step's would, live, and its file commands are written where the step's script
+/// would have put them (`scripts.combine`), with the job's ran marker from the exec's env. Execs
+/// that are not a step's (no combined file in their script: the base's, a fetch's) exit 0 and
+/// take no answer. Every exec's script and env are kept, in order.
+pub const FakeExec = struct {
+    arena: Allocator,
+    answers: []const Answer,
+    next: usize = 0,
+    /// Each exec's script (`sh -c`'s argument, or its argv joined by spaces), and its env.
+    scripts: std.ArrayList([]const u8) = .empty,
+    envs: std.ArrayList([]const []const u8) = .empty,
+
+    pub const Answer = struct {
+        code: i32 = 0,
+        out: []const u8 = "",
+        /// File commands the step wrote: a kind of `scripts.fc_kinds` and its file's text each.
+        fc: []const [2][]const u8 = &.{},
+        /// The ran marker, when not the exec's own (a result replayed from an earlier job).
+        ran: ?[]const u8 = null,
+        /// `out` as is, without the step's begin and end markers around it that its script
+        /// prints (`scripts.zig`).
+        bare: bool = false,
+        /// Files the exec leaves in the job's filesystem: an absolute path and its text each.
+        files: []const [2][]const u8 = &.{},
+    };
+
+    pub fn testExec(f: *FakeExec) Backend.TestExec {
+        return .{ .ptr = f, .runFn = run };
+    }
+
+    fn run(
+        ptr: *anyopaque,
+        arena: Allocator,
+        argv: []const []const u8,
+        env: []const []const u8,
+        layer: []const u8,
+        out: sandbox.Output,
+    ) anyerror!sandbox.Ended {
+        const f: *FakeExec = @ptrCast(@alignCast(ptr));
+        const script = if (argv.len == 3 and std.mem.eql(u8, argv[1], "-c"))
+            argv[2]
+        else
+            try std.mem.join(f.arena, " ", argv);
+        try f.scripts.append(f.arena, try f.arena.dupe(u8, script));
+        try f.envs.append(f.arena, try f.arena.dupe([]const u8, env));
+        const all = combinedPath(script) orelse return .{ .code = 0, .failure = "" };
+        if (f.next >= f.answers.len) return error.NoMoreAnswers;
+        const a = f.answers[f.next];
+        f.next += 1;
+        const ran = a.ran orelse valueIn(env, ran_env) orelse "";
+        const step = stepNumber(script);
+        const mark = valueIn(env, mark_env) orelse "";
+        if (!a.bare) if (step) |n| out.chunkFn(out.ptr, try std.fmt.allocPrint(arena, marker ++ "begin {s} {s}\n", .{ n, mark }));
+        if (a.out.len > 0) out.chunkFn(out.ptr, a.out);
+        if (!a.bare) if (step) |n| out.chunkFn(out.ptr, try std.fmt.allocPrint(arena, marker ++ "end {s} {s}\n", .{ n, mark }));
+        const io = std.testing.io;
+        for (a.files) |file| {
+            const at = try std.fmt.allocPrint(arena, "{s}{s}", .{ layer, file[0] });
+            try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(at).?);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = at, .data = file[1] });
+        }
+        const path = try std.fmt.allocPrint(arena, "{s}{s}", .{ layer, all });
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
+        try std.Io.Dir.cwd().writeFile(io, .{
+            .sub_path = path,
+            .data = try scripts.combine(arena, a.fc, ran),
+        });
+        return .{ .code = a.code, .failure = "" };
+    }
+
+    /// The log step a script's markers name (`echo '::zig-step::begin <n>'`), as text.
+    fn stepNumber(script: []const u8) ?[]const u8 {
+        const prefix = marker ++ "begin ";
+        const at = std.mem.indexOf(u8, script, prefix) orelse return null;
+        var end = at + prefix.len;
+        while (end < script.len and std.ascii.isDigit(script[end])) end += 1;
+        return if (end > at + prefix.len) script[at + prefix.len .. end] else null;
+    }
+
+    fn valueIn(env: []const []const u8, name: []const u8) ?[]const u8 {
+        return envValue(env, name);
+    }
+
+    /// The combined file (`scripts.fcPath("all", n)`) a step's script writes, if it is a step's.
+    fn combinedPath(script: []const u8) ?[]const u8 {
+        const prefix = scripts.fc_dir ++ "/all_";
+        const at = std.mem.indexOf(u8, script, prefix) orelse return null;
+        var end = at + prefix.len;
+        while (end < script.len and std.ascii.isDigit(script[end])) end += 1;
+        return if (end > at + prefix.len) script[at..end] else null;
+    }
+};
+
+/// What a job run on a `FakeExec` gave (`runFaked`): its result, and its log as text.
+pub const Faked = struct { res: Result, text: []const u8 };
+
+/// Runs `job` on the native backend with `fake` answering its execs: in `tmp`, a rootfs of
+/// directories only (the base needs nothing from it) and the job's store. `opts` as given, with
+/// the native backend's config and a gpa added.
+pub fn runFaked(
+    arena: Allocator,
+    tmp: *std.testing.TmpDir,
+    fake: *FakeExec,
+    opts_in: Options,
+    job: job_mod.Job,
+) !Faked {
+    const io = std.testing.io;
+    for ([_][]const u8{ "rootfs/etc", "rootfs/tmp", "rootfs/home", "store" }) |p|
+        try tmp.dir.createDirPath(io, p);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "rootfs/etc/passwd",
+        .data = "root:x:0:0:root:/root:/bin/bash\nrunner:x:1001:1001::/home/runner:/bin/bash\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "rootfs/etc/group", .data = "root:x:0:\nrunner:x:1001:\n" });
+    var cfg = try Backend.testConfigAt(arena, try tmp.dir.realPathFileAlloc(io, ".", arena), "/fake-exec");
+    cfg.test_exec = fake.testExec();
+    var opts = opts_in;
+    opts.native = cfg;
+    opts.gpa = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(arena);
+    var w: std.Io.Writer.Allocating = .init(arena);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+    // As the runner's loop does: the log masks the job's secrets.
+    log.setSecrets(try redact.expand(arena, job.secrets));
+    const res = try runJob(arena, io, &env, opts, job, &log);
+    return .{ .res = res, .text = w.written() };
+}
+
+/// Step `n`'s exec on a `FakeExec` (1-based, counting only the execs of steps): its script and env.
+pub fn fakeStep(f: *const FakeExec, n: usize) !struct { script: []const u8, env: []const []const u8 } {
+    var seen: usize = 0;
+    for (f.scripts.items, f.envs.items) |script, env| {
+        if (FakeExec.combinedPath(script) == null) continue;
+        seen += 1;
+        if (seen == n) return .{ .script = script, .env = env };
+    }
+    return error.NoSuchStep;
+}
+
+/// Whether `env` holds `entry` ("NAME=value") as is.
+pub fn hasEnv(env: []const []const u8, entry: []const u8) bool {
+    for (env) |e| if (std.mem.eql(u8, e, entry)) return true;
+    return false;
+}
+
+/// The value of `name` in `env`, the last one set.
+pub fn envValue(env: []const []const u8, name: []const u8) ?[]const u8 {
+    var found: ?[]const u8 = null;
+    for (env) |e| {
+        if (e.len > name.len and e[name.len] == '=' and std.mem.startsWith(u8, e, name))
+            found = e[name.len + 1 ..];
+    }
+    return found;
 }
