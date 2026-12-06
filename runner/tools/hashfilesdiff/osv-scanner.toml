@@ -10,7 +10,7 @@ reason = "Test-only reference (hashfiles-diff.sh) that must match @actions/glob 
 
 # minimatch.escape() output matching more or less than its input (CVE-2026-140006). Neither
 # reference.mjs nor @actions/glob 0.7.0 calls minimatch.escape(): glob escapes paths itself
-# (internal-pattern.js) and uses only new Minimatch() and match().
+# (internal-pattern.js) and uses only new Minimatch(), match() and matchOne().
 [[IgnoredVulns]]
 id = "GHSA-c859-jr93-m5j4"
 reason = "Not reachable: neither reference.mjs nor @actions/glob 0.7.0 calls minimatch.escape(); test-only reference that must match @actions/glob 0.7.0's minimatch, never shipped"
