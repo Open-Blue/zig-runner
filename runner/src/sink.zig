@@ -30,6 +30,10 @@ pub const StdoutSink = struct {
         /// The console's file writer, when `writer` is its interface: its `err` says whether a
         /// write failed because it was cancelled.
         file: ?*std.Io.File.Writer = null,
+        /// Where the holder's line starts in the console's output (`file.pos` and what is buffered,
+        /// when the lock was taken): a cut line whose start was already written left the buffer
+        /// empty, and only this says that something of it went out.
+        line_start: u64 = 0,
 
         const Held = struct {
             lock: ?*Lock,
@@ -40,19 +44,21 @@ pub const StdoutSink = struct {
                 // line: the task's status is `.canceled`, which `recancel` asks for.
                 if (k.file) |f| if (f.err) |e| if (e == error.Canceled) {
                     f.err = null;
-                    endCutLine(&f.interface);
+                    endCutLine(&f.interface, f.pos + f.interface.end > k.line_start);
                     k.io.recancel();
                 };
                 k.mu.unlock(k.io);
             }
         };
 
-        /// A write cut part way leaves the line's start in the buffer and drops the piece that did
-        /// not fit, its newline too: the line is ended here, in the buffer (no write, the task is
-        /// cancelled), so the next one is not joined to it.
-        fn endCutLine(w: *std.Io.Writer) void {
+        /// A write cut part way leaves the line's start written or in the buffer and drops the piece
+        /// that did not fit, its newline too: the line is ended here, in the buffer (no write, the
+        /// task is cancelled), so the next one is not joined to it. `started`: something of the line
+        /// was written or buffered (its newline is the last byte, so it was not reached).
+        fn endCutLine(w: *std.Io.Writer, started: bool) void {
+            if (!started) return;
             const kept = w.buffered();
-            if (kept.len == 0 or kept[kept.len - 1] == '\n') return;
+            if (kept.len > 0 and kept[kept.len - 1] == '\n') return;
             const mark = " (cut)\n";
             const room = w.buffer.len - w.end;
             const end = if (room >= mark.len) mark else if (room >= 1) "\n" else return;
@@ -63,7 +69,10 @@ pub const StdoutSink = struct {
         fn take(l: ?*Lock) Held {
             const k = l orelse return .{ .lock = null };
             k.mu.lockUncancelable(k.io);
-            if (k.file) |f| f.err = null;
+            if (k.file) |f| {
+                f.err = null;
+                k.line_start = f.pos + f.interface.end;
+            }
             return .{ .lock = k };
         }
     };
@@ -826,4 +835,31 @@ test "a cancel taken while a line is logged stays the cancelled task's: the line
         "the feed was lost\n[job 1 step 1 stdout] a step's line\n[job 1 step 2 stdout]  (cut)\n",
         got[0..n],
     );
+}
+
+test "a cut console line is ended once: after its start was written, buffered, or not at all" {
+    var buf: [16]u8 = undefined;
+    // Its start already written (the buffer drained, then the cut): ended all the same.
+    var w: std.Io.Writer = .fixed(&buf);
+    StdoutSink.Lock.endCutLine(&w, true);
+    try std.testing.expectEqualStrings(" (cut)\n", w.buffered());
+    // Nothing of it went out: nothing to end.
+    w = .fixed(&buf);
+    StdoutSink.Lock.endCutLine(&w, false);
+    try std.testing.expectEqualStrings("", w.buffered());
+    // Its start in the buffer.
+    w = .fixed(&buf);
+    try w.writeAll("[job 1] ab");
+    StdoutSink.Lock.endCutLine(&w, true);
+    try std.testing.expectEqualStrings("[job 1] ab\n", w.buffered());
+    // A line already ended (a cancel in the last flush).
+    w = .fixed(&buf);
+    try w.writeAll("done\n");
+    StdoutSink.Lock.endCutLine(&w, true);
+    try std.testing.expectEqualStrings("done\n", w.buffered());
+    // No room left: nothing is written past the buffer.
+    w = .fixed(&buf);
+    try w.writeAll("0123456789abcdef");
+    StdoutSink.Lock.endCutLine(&w, true);
+    try std.testing.expectEqualStrings("0123456789abcdef", w.buffered());
 }

@@ -99,13 +99,12 @@ pub const PgSink = struct {
         stream: sink.Stream,
         line: []const u8,
     ) sink.Error!void {
-        // The console is a copy: a write cut there (a cancel, a closed pipe) does not lose the row,
-        // which is queued before the console's error is returned.
-        const forwarded = s.inner.append(job_id, step_number, stream, line);
         // Job id 0 marks messages that belong to no job (registering, waiting for work): console
-        // only.
+        // only. The row is queued first: a console write cut by a cancel (or a closed pipe) does
+        // not lose it, and a cancel the console gives back is not met by this queue's own write
+        // to the database (without a flusher, `flushLocked`), which would take it.
         if (job_id != 0) try s.queue(job_id, step_number, step_seq, stream, line);
-        return forwarded;
+        return s.inner.append(job_id, step_number, stream, line);
     }
 
     fn queue(
