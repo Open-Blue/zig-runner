@@ -639,28 +639,27 @@ const Jam = struct {
         // As in `down`: a failure from here on must not leave `stop` waiting on a connected client.
         errdefer j.l.socket.ws.abort();
         j.l.feed_open = true;
-        // Until the library's queue and the kernel's buffers are full: a filler task sends until it waits.
+        // Until the library's queue and the kernel's buffers are full: a filler task sends until one
+        // send waits its whole limit (the feed's 5 s) with the library never taking half the queue.
+        // A queue that only looks steady is not enough: under ThreadSanitizer on a busy runner the
+        // library's writer can be starved for a while with room left in the kernel, and a test's
+        // send, woken when it drained, then went through (CI's Database tests job).
         const Filler = struct {
             ws: *net_client.Ws,
+            jammed: bool = false,
             fn run(self: *@This()) void {
                 const msg: [2048]u8 = @splat('s');
-                while (true) self.ws.sendText(&msg) catch return;
+                // Bounded, so a peer that does read never keeps the filler going: 64 MiB at most.
+                for (0..32 * 1024) |_| self.ws.sendText(&msg) catch |e| {
+                    self.jammed = e == error.Timeout;
+                    return;
+                };
             }
         };
         var filler: Filler = .{ .ws = &j.l.socket.ws };
         var task = try io.concurrent(Filler.run, .{&filler});
-        var left: u32 = 1000;
-        var last: usize = 0;
-        var steady: u32 = 0;
-        while (left > 0 and steady < 30) : (left -= 1) {
-            // Not `try`: the filler is cancelled below on every path.
-            io.sleep(.fromMilliseconds(10), .awake) catch break;
-            const q = j.l.socket.ws.counts().queued;
-            steady = if (q == last and q > 0) steady + 1 else 0;
-            last = q;
-        }
-        task.cancel(io);
-        try std.testing.expect(steady >= 30);
+        task.await(io);
+        try std.testing.expect(filler.jammed);
     }
 
     fn down(j: *Jam) void {
