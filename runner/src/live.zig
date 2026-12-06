@@ -661,6 +661,11 @@ const Jam = struct {
     }
 
     fn down(j: *Jam) void {
+        // A test that failed before the feed was closed leaves the client connected, and the
+        // server's session, once released, reads until the client goes away: `stop`, which joins
+        // it, waited for good (CI's Database tests job, cut off at its time limit). The connection
+        // is dropped first; on a feed already closed this does nothing.
+        j.l.socket.ws.abort();
         j.server.release();
         j.server.stop();
     }
