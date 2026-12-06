@@ -8,7 +8,7 @@
 # differs, fails, naming it; the fix is its import in main.zig's test block. CI's "Format, build and
 # test" job and the pre-push hook run this, after the tests, where zig-test.sh has cached the compile.
 #
-# For test-files-test.sh: TEST_FILES_ROOT replaces the runner directory, and TEST_FILES_NAMES, a
+# To try it against a fixture: TEST_FILES_ROOT replaces the runner directory, and TEST_FILES_NAMES, a
 # file of the binary's test names, replaces the compile.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

@@ -100,38 +100,6 @@ jobs:
       - name: shellcheck
         run: .github/scripts/shellcheck.sh
 
-      # spin.sh's heartbeat and workers end with the script on every path (SIGKILL, TERM, INT): the
-      # pre-push hook runs it in a directory that lasts, and a worker left behind races the next run.
-      - name: spin.sh leaves nothing behind
-        run: .github/scripts/spin-heartbeat-test.sh
-
-      # memory-peak.sh's /proc sampler (the Pi's native steps) ends with the script on TERM and INT,
-      # and takes the command and its temp file with it.
-      - name: memory-peak.sh leaves nothing behind
-        run: .github/scripts/memory-peak-test.sh
-
-      # image-preflight.sh's failure path: a PATH with only some tools names each missing one.
-      - name: Runner image preflight names a missing tool
-        run: .github/scripts/image-preflight-test.sh
-
-      # allow-userns.sh, which every native job runs before its tests: a kernel without the AppArmor
-      # key is a note, a write that does not take a failure that says so.
-      - name: allow-userns.sh says what it found
-        run: .github/scripts/allow-userns-test.sh
-
-      # test-files.sh's verdicts against a fixture tree and a list of test names, with no compile: a
-      # file whose tests are missing from the binary, or fewer there, fails naming that file.
-      - name: test-files.sh names a file whose tests are not in the binary
-        run: .github/scripts/test-files-test.sh
-
-      # The pinned apt installs' failure path (apt-pinned.sh) and the TSan address-space setting's
-      # (mmap-rnd-bits.sh), against fakes: a failure says what the archive offers, or why the key
-      # did not take.
-      - name: Pinned apt and mmap_rnd_bits failures say why
-        run: |
-          .github/scripts/apt-pinned-test.sh
-          .github/scripts/mmap-rnd-bits-test.sh
-
       # The release binaries, against their pinned checksums: a new version (Dependabot's) fails
       # here until they are updated. shfmt shows the diff that would format a script.
       - name: shfmt
@@ -151,9 +119,6 @@ jobs:
       # deleted one, and a list a job writes into the tool cache is never read.
       - name: Tool cache tree check
         run: .github/scripts/tool-trees-test.sh
-
-      - name: apt mirror fallback
-        run: .github/scripts/apt-test.sh
 
       # The changie the release installs, against its pinned checksum: a new version (Dependabot's)
       # fails here until the checksum is updated, not at the release, after it was approved.

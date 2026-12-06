@@ -1,0 +1,3 @@
+kind: Fixed
+body: CI no longer runs tests of its own helper scripts (apt fallback, pinned apt, allow-userns, image preflight, memory-peak, spin heartbeat, test-files, mmap_rnd_bits, e2e.sh); the runner's own behaviour tests stay.
+time: 2026-12-06T11:02:21.940529768-05:00
