@@ -9,7 +9,7 @@ Measured on the reference machine, **razorbill**, except where a section says ot
 If a fast machine were the yardstick, a slow design could pass. Measuring on a Pi keeps the fixed
 costs visible. The harnesses live in the companion `runner-bench` repository. Older measurements,
 and the studies behind decisions already taken, are in this file's git history
-(`git show c693b050:docs/BENCHMARKS.md`).
+(`git show 9394a58e:docs/BENCHMARKS.md`).
 
 ## Where a job's time goes
 

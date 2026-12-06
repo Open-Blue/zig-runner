@@ -6,7 +6,7 @@ The runner has one network and TLS stack, with exact timings and no shims around
 `std.http.Client` is not used in production.
 
 This is the design as it stands. The R1-R6 series that built it, its oracle against the std client,
-and its measurements are in git history (`git show c693b050:docs/rust-net.md`).
+and its measurements are in git history (`git show 9394a58e:docs/rust-net.md`).
 
 ## Linking: musl, unwind and a second heap
 
@@ -36,7 +36,7 @@ What linking libc changes:
 
 ```
 runner/rust/
-  rust-toolchain.toml      Rust 1.99.1, both musl targets (for a plain `cargo` typed by hand)
+  rust-toolchain.toml      Rust 1.100.1, both musl targets (for a plain `cargo` typed by hand)
   deny.toml                cargo-deny: licenses, advisories, sources, bans
   zr-net/
     Cargo.toml, Cargo.lock   (lock committed; builds are --locked)
