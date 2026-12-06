@@ -474,10 +474,15 @@ fn cutEnd(line: []const u8, at: usize, secrets: []const []const u8) usize {
     std.debug.assert(at < line.len);
     const start = line[0..at];
     var end = at;
-    // Each step only moves the end back, so this stops; a cut can expose a new tail, hence again.
+    // Each step only moves the end back, so this stops. Either can expose a tail the other must
+    // move past (a secret's start before a character the cut split), hence both until neither moves.
     var moved = true;
     while (moved) {
         moved = false;
+        while (end > 0 and line[end] & 0xC0 == 0x80) {
+            end -= 1;
+            moved = true;
+        }
         for (secrets) |secret| {
             var k = @min(secret.len -| 1, end);
             while (k > 0) : (k -= 1) {
@@ -489,7 +494,6 @@ fn cutEnd(line: []const u8, at: usize, secrets: []const []const u8) usize {
             }
         }
     }
-    while (end > 0 and line[end] & 0xC0 == 0x80) end -= 1;
     return end;
 }
 
@@ -528,6 +532,10 @@ test "a cut line ends before the start of a secret and on a UTF-8 boundary" {
     try std.testing.expectEqual(@as(usize, 487), cutEnd(&line, 488, &.{}));
     // Cut just after it: whole, kept.
     try std.testing.expectEqual(@as(usize, 489), cutEnd(&line, 489, &.{}));
+    // A secret's start, then a character the cut splits: moving off the character exposes the
+    // secret's start, which goes too.
+    @memcpy(line[482..487], "hunte");
+    try std.testing.expectEqual(@as(usize, 482), cutEnd(&line, 488, &.{"hunter2-token"}));
 }
 
 /// A new registration name: the prefix and a random suffix.
