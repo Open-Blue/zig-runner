@@ -1,0 +1,3 @@
+kind: Fixed
+body: The shared step tests that ran on Dagger's scripted session run on a test-only fake of the native backend's step exec, unprivileged, so they keep testing what native jobs do once the Dagger backend is removed.
+time: 2026-12-06T14:26:04.263616997-05:00
