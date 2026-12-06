@@ -89,7 +89,7 @@ const resume_max_age_s = 7 * 24 * 60 * 60;
 const max_entries = 16 * 1024;
 /// How deep a key goes, from `<owner>`, 0: `<owner>/<repository>/<scope>/<name>/<image>/runner`.
 const max_key_depth = 5;
-/// The name a step user's volume adds below its key (`dagger.runner_user`): the only volume that
+/// The name a step user's volume adds below its key (`job_steps.runner_user`): the only volume that
 /// can be inside another's directory (`volumes.plan`).
 pub const nested = "runner";
 
