@@ -83,6 +83,30 @@ jobs:
             echo "published=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # What a tag may release, now that tags are pushed by hand (docs/CI.md, "Releasing"): a
+      # commit on main, which the merge queue tested, whose build.zig.zon says the tag's version.
+      # Either failing publishes nothing.
+      - name: The tag is a release commit on main
+        if: steps.published.outputs.published == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
+          echo "release-gate: $TAG at $GITHUB_SHA is $status relative to main"
+          case $status in
+          identical | behind) ;;
+          *)
+            echo "::error::$TAG points at $GITHUB_SHA, which is not on main ($status): tag a commit the merge queue merged"
+            exit 1
+            ;;
+          esac
+          zon=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",$/\1/p' runner/build.zig.zon)
+          echo "release-gate: build.zig.zon says $zon"
+          if [ "v$zon" != "$TAG" ]; then
+            echo "::error::$TAG, but runner/build.zig.zon says $zon: set .version in the release pull request (docs/CI.md, \"Releasing\")"
+            exit 1
+          fi
+
       - name: Install Zig
         if: steps.published.outputs.published == 'false'
         run: .github/scripts/install-zig.sh
@@ -166,7 +190,6 @@ jobs:
         with:
           persist-credentials: false
 
-
       - name: Install Zig
         run: .github/scripts/install-zig.sh
 
@@ -202,7 +225,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
 
       - name: Install Zig
         run: .github/scripts/install-zig.sh

@@ -36,8 +36,8 @@ removed, SPIN is the only checker and its counts are the reference.
 ```
 
 CI runs them (`store-model.yml`) on pull requests and pushes that touch `runner/src/native/Store.zig`,
-`Backend.zig`, `layers.zig`, `evict.zig`, `volumes.zig`, `oci/Store.zig` or the model, and weekly with
-the proofs. It is not a proof: SPIN explores every state of a bounded instance, and the bounds
+`Backend.zig`, `layers.zig`, `evict.zig`, `volumes.zig`, `oci/Store.zig` or the model, and weekly. It
+is not a proof: SPIN explores every state of a bounded instance, and the bounds
 are below. (The TLC figures below are from when TLC checked the module.)
 
 **What is modelled**, each action citing the code it stands for (file:line, in the module):

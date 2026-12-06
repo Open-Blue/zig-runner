@@ -63,7 +63,6 @@ jobs:
         with:
           persist-credentials: false
 
-
       # security-extended: the default suite and the lower-precision security queries besides.
       # There is more for them to read than when default setup was chosen (the e2e harness, the
       # native backend's tooling), and its few extra false positives are cheap to dismiss with a

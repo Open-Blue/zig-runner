@@ -137,7 +137,10 @@ Releases are cut by hand, as in actions/runner:
    `.version` in `runner/build.zig.zon` to it. Open the pull request; it merges like any other.
 2. Smoke-test `main` on a pool of your own (CONTRIBUTING.md, "Before a release").
 3. Tag the merged commit and push the tag:
-   `git tag -a vX.Y.Z -m vX.Y.Z <commit> && git push origin vX.Y.Z`. `release` does the rest.
+   `git tag -a vX.Y.Z -m vX.Y.Z <commit> && git push origin vX.Y.Z`. `release` does the rest. It
+   publishes nothing unless the tagged commit is on `main` (so the merge queue tested it) and
+   `build.zig.zon` says the tag's version. It does not wait for `main`'s own CI on that commit,
+   which runs on prod: check it is green before tagging.
 
 Machines are updated by hand from the release ([docs/OPERATIONS.md](OPERATIONS.md), "Updating").
 
