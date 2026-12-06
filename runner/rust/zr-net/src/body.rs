@@ -1,4 +1,4 @@
-//! Streaming bodies (docs/rust-net.md, "Streaming (R4)"): a response whose body the caller reads as it
+//! Streaming bodies (docs/rust-net.md, "Streaming"): a response whose body the caller reads as it
 //! arrives, and a request body the caller writes as it is sent, each through a queue of a fixed size
 //! (`QUEUE_LIMIT`) so that memory never depends on the size of the body: a full queue stops the
 //! reader of the socket (TCP's window does the rest) or tells the writer to wait. Nothing here blocks
