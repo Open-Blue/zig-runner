@@ -1,0 +1,3 @@
+kind: Fixed
+body: A runner log line longer than 512 bytes (a pre-warm failure with a long error, a job's wait for memory, a Gitea task's outcome) is logged cut, ending in [line cut at 512 bytes], instead of not at all
+time: 2026-12-06T04:22:34.723897688-05:00
