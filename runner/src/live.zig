@@ -636,6 +636,8 @@ const Jam = struct {
         j.console = .{ .stdout = .{ .writer = &j.w } };
         j.l = .{ .gpa = gpa, .io = io, .job = &job, .log = &j.console, .ids = &.{ "a", "b" }, .pending = &j.pending };
         try j.l.socket.open(gpa, io, j.server.url(&j.url), "tok");
+        // As in `down`: a failure from here on must not leave `stop` waiting on a connected client.
+        errdefer j.l.socket.ws.abort();
         j.l.feed_open = true;
         // Until the library's queue and the kernel's buffers are full: a filler task sends until it waits.
         const Filler = struct {
@@ -651,7 +653,8 @@ const Jam = struct {
         var last: usize = 0;
         var steady: u32 = 0;
         while (left > 0 and steady < 30) : (left -= 1) {
-            try io.sleep(.fromMilliseconds(10), .awake);
+            // Not `try`: the filler is cancelled below on every path.
+            io.sleep(.fromMilliseconds(10), .awake) catch break;
             const q = j.l.socket.ws.counts().queued;
             steady = if (q == last and q > 0) steady + 1 else 0;
             last = q;
