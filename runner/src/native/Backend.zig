@@ -466,6 +466,8 @@ pub const TestExec = struct {
         layer: []const u8,
         out: sandbox.Output,
     ) anyerror!sandbox.Ended,
+    /// Stops the exec under way, as `abort` stops a sandbox's; false when none is.
+    abortFn: ?*const fn (ptr: *anyopaque) bool = null,
 };
 
 /// One layer of the job's overlay.
@@ -3200,6 +3202,7 @@ fn send(ptr: *anyopaque, arena: Allocator, doc: []const u8, limit: usize) anyerr
 /// another job running the same key (`claimKey`).
 fn abort(ptr: *anyopaque) bool {
     const b: *Backend = @ptrCast(@alignCast(ptr));
+    if (b.test_exec) |t| if (t.abortFn) |f| return f(t.ptr);
     // A paused (frozen) job takes no signal until it is thawed: thawed first (`Gate.thaw`).
     if (b.gate) |g| g.thaw();
     if (b.running.kill(b.io)) return true;
