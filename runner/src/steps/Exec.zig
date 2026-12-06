@@ -50,11 +50,14 @@ transport: Transport,
 sh: *JobLog,
 ev: *Evaluator,
 job: *const job_mod.Job,
-/// The container after the last exec; each exec starts from it.
+/// The job's container, named `native`: there is one, the backend's own, and every exec starts
+/// from the layers the steps before it left (`Backend`).
 container_id: []const u8,
-/// What Dagger said when a query failed.
+/// Why the runner failed a step or the set-up itself (`error.RunnerFailed`): the sandbox's failure,
+/// or that the step was stopped.
 err_msg: []const u8 = "",
-/// The secrets registered in the session (see `Secrets`).
+/// The secret values this job's steps use, each with the name it is passed around by (see
+/// `Secrets`).
 secrets: Secrets,
 /// File-command ids for the steps of composite actions, after the job's own step numbers.
 next_fc: u32,
@@ -122,9 +125,6 @@ outputs_ms: i64 = 0,
 event_from_env: bool,
 /// Workflow-, job- or `container:`-level env carries a secret, so every step uses secrets.
 job_secret_env: bool,
-/// The variables the job's container holds as Dagger secrets (`withSecretVariable`), by name:
-/// one set again as a plain variable (`writePendingEnv`) loses its secret first.
-secret_vars: std.StringHashMapUnmanaged(void) = .empty,
 /// Differs for every job (the run, its attempt, and `ran_marker`): makes steps that use secrets
 /// run every time, in every job.
 run_nonce: []const u8,
@@ -136,14 +136,11 @@ replayed_last: bool = false,
 /// Who owns what the runner copies into the job's container (checkouts, actions, the workspace
 /// a Docker action leaves): `runner_user` when steps run as it, else root (null).
 dir_owner: ?[]const u8 = null,
-/// The job token as a Dagger secret, for ACTIONS_ID_TOKEN_REQUEST_TOKEN (registered on first
+/// The job token's secret name (`Secrets`), for ACTIONS_ID_TOKEN_REQUEST_TOKEN (made on first
 /// use).
 id_token_secret: ?[]const u8 = null,
-/// The job's GITHUB_TOKEN as a Dagger secret, for git fetches (see `gitAuth`).
+/// The job's GITHUB_TOKEN's secret name (`Secrets`), for git fetches (see `gitAuth`).
 git_auth: ?union(enum) { none, id: []const u8 } = null,
-/// Docker actions: the static busybox that starts their command, their images (pulled or built
-/// once per job, by `DockerRun.Image` key), and /github/home, which they share, as on GitHub.
-busybox_id: ?[]const u8 = null,
 /// How deep composite actions are nested right now (see `max_composite_depth`).
 depth: u32 = 0,
 /// An empty Directory, for the directories a Docker action's container needs.
@@ -290,7 +287,8 @@ pub fn execScript(
 const ScriptRun = struct {
     resolved: Resolved,
     secret_env: []const SecretRef,
-    /// The script as a Dagger secret, when it holds one (`Resolved.run.script_mounted`).
+    /// The script's secret name (`Secrets`), when it holds a secret (`Resolved.run.script_mounted`):
+    /// `Backend.execScript` writes it to its file as a file of the sandbox's.
     script_secret: ?[]const u8 = null,
 };
 
@@ -320,8 +318,8 @@ pub fn resolveRunStep(
         };
         resolved.run.env = env;
     }
-    // A script with a secret written in (`${{ secrets.X }}`) reaches its file as a Dagger
-    // secret: in the command, the plaintext would be in the engine's cache metadata (#101).
+    // A script with a secret written in (`${{ secrets.X }}`) reaches its file as a file the
+    // sandbox writes, not in the command (#101).
     const script_secret: ?[]const u8 = if (holdsSecret(x.job.*, x.sh, resolved.run.script))
         try newSecret(arena, &x.secrets, resolved.run.script)
     else
@@ -673,7 +671,7 @@ pub const ActionOut = struct {
     outputs: []const job_mod.EnvVar = &.{},
 };
 
-/// `splitEnv` of a step's `env:` with this Exec's session, job and secret counter; the message
+/// `splitEnv` of a step's `env:` with this Exec's job and secret counter; the message
 /// in `x.err_msg`. The defaults GitHub sets again over the env context are left out of what the
 /// step's process gets (`Evaluator.withoutReapplied`): `env: {GITHUB_SHA: x}` leaves the commit in
 /// `$GITHUB_SHA`, as every handler of GitHub's runner applies them after the step's env
@@ -782,7 +780,7 @@ pub fn setUpLine(x: *Exec, line: []const u8) void {
 }
 
 /// The start of "Set up job", in the form GitHub's runner uses for a self-hosted runner: the
-/// runner, then (for this runner) the image and engine, the GITHUB_TOKEN's permissions, where
+/// runner, then (for this runner) the image and the backend, the GITHUB_TOKEN's permissions, where
 /// secrets come from, and the preparation steps.
 pub fn logSetUp(x: *Exec, opts: Options) !void {
     const arena = x.arena;
@@ -838,7 +836,7 @@ pub fn logSetUp(x: *Exec, opts: Options) !void {
     x.setUpLine("Getting action download info");
 }
 
-/// The job's GITHUB_TOKEN as a Dagger secret, registered on first use: what checkouts (and
+/// The job's GITHUB_TOKEN's secret name (`Secrets`), made on first use: what checkouts (and
 /// fetches of actions in the job's own repository) authenticate with. Null when the job has
 /// none or it could not be registered (the fetch then goes without, as for a public
 /// repository).
@@ -862,7 +860,7 @@ pub fn gitAuth(x: *Exec) ?[]const u8 {
 }
 
 /// With `id-token: write` (GitHub then sends GenerateIdTokenUrl), the variables every step
-/// requests OIDC tokens with: the URL, and the job token as a Dagger secret (registered once
+/// requests OIDC tokens with: the URL, and the job token's secret name (made once
 /// per job).
 pub fn idToken(x: *Exec) !?struct { url: job_mod.EnvVar, token: SecretRef } {
     if (x.job.runtime.id_token_url.len == 0) return null;
@@ -976,8 +974,9 @@ pub const stopServices = @import("services.zig").stopServices;
 
 pub const Loaded = struct {
     meta: action.Metadata,
-    /// Dagger Directory id of the action's repository (of the action's own directory, for a
-    /// local action).
+    /// Where the action's repository is in the job's layers on the host (`<layer><mount>`), or
+    /// `native` for a local action, whose tree is in the workspace already. Nothing is mounted from
+    /// it: only a `host:` id is bound (`Backend.applyMounts`).
     dir: []const u8,
     /// Where the repository is mounted, and the action's own directory inside it.
     mount: []const u8,

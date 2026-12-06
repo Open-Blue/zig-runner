@@ -6,8 +6,6 @@ const std = @import("std");
 const job_mod = @import("../job.zig");
 const expr = @import("../expr.zig");
 const Exec = @import("Exec.zig");
-const shellQuote = @import("../steps.zig").shellQuote;
-const busybox_path = @import("../steps.zig").busybox_path;
 const native_services = @import("../native/services.zig");
 
 const Allocator = std.mem.Allocator;
@@ -40,24 +38,6 @@ fn parsePort(text: []const u8) ?Port {
     return .{ .host = host, .container = container };
 }
 
-/// Shell lines that forward each published port from localhost (IPv4 and IPv6) to its service, with
-/// busybox's `tcpsvd` and `nc`, in the background for the step's duration.
-fn forwardPrelude(arena: Allocator, services: []const Exec.RunningService) ![]const u8 {
-    var aw: std.Io.Writer.Allocating = .init(arena);
-    const w = &aw.writer;
-    for (services) |r| for (r.ports) |p| {
-        for ([_][]const u8{ "127.0.0.1", "::1" }) |addr| {
-            try w.print(
-                "\"" ++ busybox_path ++ "\" tcpsvd {s} {d} \"" ++ busybox_path ++ "\" nc ",
-                .{ addr, p.host },
-            );
-            try shellQuote(w, r.name);
-            try w.print(" {d} >/dev/null 2>&1 &\n", .{p.container});
-        }
-    };
-    return aw.written();
-}
-
 /// The `options:` of a service that are not carried out, as written. Health checks are: the service
 /// is ready when its ports accept connections (`--health-*` is accepted and not run).
 fn ignoredOptions(arena: Allocator, options: []const u8) ![]const u8 {
@@ -88,9 +68,8 @@ fn ignoredOptions(arena: Allocator, options: []const u8) ![]const u8 {
 }
 
 /// "Initialize containers": starts each of the job's `services:` and keeps it running for the
-/// whole job (an explicitly started service lives until the session ends, so its data carries
-/// from step to step), then binds them to the job's container under their names and forwards
-/// their published ports to localhost in every step. False when one could not start: the job
+/// whole job (a service lives until the job ends, so its data carries from step to step), then binds them to the job's container under their names and forwards
+/// their published ports to localhost (`native/forward.zig`). False when one could not start: the job
 /// then fails without running its steps, as on GitHub.
 pub fn startServices(x: *Exec) !bool {
     return native_services.start(x.native, x);
@@ -204,15 +183,4 @@ test "service options: health checks are accepted, the rest reported" {
     const ar = a.allocator();
     try std.testing.expectEqualStrings("", try ignoredOptions(ar, "--health-cmd \"pg_isready -U postgres\" --health-interval 2s --health-timeout=5s --health-retries 30"));
     try std.testing.expectEqualStrings("--shm-size 1g", try ignoredOptions(ar, "--health-cmd 'redis-cli ping' --shm-size 1g"));
-}
-
-test "each published port is forwarded from localhost to its service" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const svcs = [_]Exec.RunningService{.{ .name = "postgres", .id = "S", .ports = &.{.{ .host = 15432, .container = 5432 }} }};
-    try std.testing.expectEqualStrings(
-        "\"" ++ busybox_path ++ "\" tcpsvd 127.0.0.1 15432 \"" ++ busybox_path ++ "\" nc 'postgres' 5432 >/dev/null 2>&1 &\n" ++
-            "\"" ++ busybox_path ++ "\" tcpsvd ::1 15432 \"" ++ busybox_path ++ "\" nc 'postgres' 5432 >/dev/null 2>&1 &\n",
-        try forwardPrelude(a.allocator(), &svcs),
-    );
 }

@@ -19,8 +19,8 @@
 //! processes reach; an entry with no address takes the first one), host ports named explicitly only
 //! inside `RUNNER_NATIVE_PORT_RANGE` (49152-65535 by default, IANA's dynamic range, where no
 //! service is registered: a job must not take 5432 while the host's PostgreSQL is down and collect
-//! what its clients send), never a port of the runner's own endpoints (its database, the Dagger
-//! engine, the Docker daemon), and none for a job the runner does not vouch for (a fork's pull
+//! what its clients send), never a port of the runner's own endpoints (its database, the Docker
+//! daemon), and none for a job the runner does not vouch for (a fork's pull
 //! request included): its port would be a way in to code no one reviewed, on the host's address.
 //! A bare port gets one the kernel picks from its ephemeral range, as Docker's does, never one of
 //! the runner's endpoints. A port another process holds fails the job naming it, as Docker's bind
@@ -63,8 +63,7 @@ pub fn parseRange(text: []const u8) ?Range {
 }
 
 /// The ports of the runner's own endpoints that a job must never publish on the host: the
-/// database's (`port`), and those of `urls` given as `tcp://host:port` or `host:port` (the
-/// engine's, Docker's). A unix socket (a path, or another scheme's URL) has none.
+/// database's (`port`), and those of `urls` given as `tcp://host:port` or `host:port` (Docker's). A unix socket (a path, or another scheme's URL) has none.
 pub fn reservedPorts(arena: Allocator, db_port: ?u16, urls: []const []const u8) ![]const u16 {
     var out: std.ArrayList(u16) = .empty;
     if (db_port) |p| try out.append(arena, p);

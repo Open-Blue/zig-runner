@@ -1,5 +1,5 @@
-//! The built-in checkout: the query that fetches a repository with Dagger's git, the
-//! submodules left empty, and the log and refs it leaves as actions/checkout does.
+//! The built-in checkout: what it fetches and where it goes (`describe`), and the log and refs it
+//! leaves as actions/checkout does. The fetch itself is the backend's (`Backend.fetchCheckout`).
 
 const std = @import("std");
 const job_mod = @import("../job.zig");
@@ -18,23 +18,8 @@ pub fn isSha(s: []const u8) bool {
     return true;
 }
 
-/// The time checked-out files get: 2000-01-01 00:00 UTC (see `query`).
+/// The time checked-out files get: 2000-01-01 00:00 UTC (see `Backend.fetchCheckout`).
 pub const mtime: i64 = 946684800;
-
-/// The `path = ...` of each submodule in a `.gitmodules` file.
-fn gitmodulePaths(arena: Allocator, text: []const u8) ![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
-        if (!std.mem.eql(u8, std.mem.trim(u8, line[0..eq], " \t"), "path")) continue;
-        const p = std.mem.trim(u8, std.mem.trim(u8, line[eq + 1 ..], " \t"), "\"/");
-        if (p.len == 0 or std.mem.indexOf(u8, p, "..") != null) continue;
-        try out.append(arena, p);
-    }
-    return out.items;
-}
 
 /// The checkout step's log up to the commit: actions/checkout's folds ("Fetching the repository",
 /// "Checking out the ref"), filled with what the built-in checkout did instead of git commands it
@@ -94,11 +79,9 @@ pub fn log(arena: Allocator, f: Fetched) ![]const []const u8 {
     return out.items;
 }
 
-/// Shell lines that give a fetched tree the refs actions/checkout leaves: Dagger's tree has a
+/// Shell lines that give a fetched tree the refs actions/checkout leaves: the fetched tree has a
 /// detached HEAD and no refs at all. Without a ref at HEAD, a later `git fetch` in the job cannot
-/// tell the server what it already has and downloads the whole tree again; that is also why the
-/// dagger CLI warned "failed to fetch branch" on pull requests (its go-git reads the PR head right
-/// after such a fetch, and does not see the new pack file the large fetch produced). refs/heads/B
+/// tell the server what it already has and downloads the whole tree again. refs/heads/B
 /// -> refs/remotes/origin/B and a local branch B tracking it, checked out refs/pull/N/merge   ->
 /// refs/remotes/pull/N/merge (detached), likewise refs/pull/N/head refs/tags/T         ->
 /// refs/tags/T (detached) other refs/...      -> the same ref (detached) a bare name         ->
@@ -217,25 +200,6 @@ test "the checkout log names the ref as the checkout leaves it" {
         try std.testing.expectEqualStrings("Depth: full history", lines[4]);
         try std.testing.expectEqualStrings("Ref: refs/pull/7/merge", lines[3]);
     }
-}
-
-test "the submodules to leave empty come from .gitmodules" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const paths = try gitmodulePaths(a.allocator(),
-        \\[submodule "themes/PaperMod"]
-        \\    path = themes/PaperMod
-        \\    url = https://github.com/adityatelange/hugo-PaperMod.git
-        \\
-        \\[submodule "public"]
-        \\    path=public/
-        \\    url = https://github.com/lementknight/lementknight.github.io.git
-        \\[submodule "escape"]
-        \\    path = ../outside
-    );
-    try std.testing.expectEqual(@as(usize, 2), paths.len);
-    try std.testing.expectEqualStrings("themes/PaperMod", paths[0]);
-    try std.testing.expectEqualStrings("public", paths[1]);
 }
 
 test "a checkout gets the refs actions/checkout leaves" {

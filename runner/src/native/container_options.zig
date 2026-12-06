@@ -524,7 +524,7 @@ fn refusePort(arena: Allocator, why: *[]const u8, raw: []const u8, reason: []con
 /// `DockerCommandManager.DockerCreate`; Docker's grammar is `nat.ParsePortSpec`):
 /// `[ip:][hostPort:]containerPort[/proto]`. Carried out: an IPv4 address or none, a host port or
 /// none (`80`, `ip::80`: one the kernel picks), `tcp` (the default) and `udp`. Refused, with why
-/// (the job goes to Dagger, which ignores it): ranges (`8000-8010:8000-8010`), IPv6 addresses,
+/// (the job fails in "Set up job"): ranges (`8000-8010:8000-8010`), IPv6 addresses,
 /// `sctp`, port 0 and what is not a port.
 pub fn parsePort(arena: Allocator, raw: []const u8, why: *[]const u8) Error!Port {
     var t = std.mem.trim(u8, raw, " ");
@@ -693,7 +693,7 @@ pub fn withoutCgroup(o: Options) ?[]const u8 {
 /// long as the job, and a named one, read-only or not, which outlives the job as Docker's does
 /// (`volumes.openNamed`, bound from the store). A path of the host as the source, read-only or
 /// not, is read here and decided when the job starts (`host_paths.zig`: off unless the operator
-/// allows the directory, and failed then, not sent to Dagger). Refused, with why: an anonymous
+/// allows the directory, and failed then). Refused, with why: an anonymous
 /// read-only volume (that would need a mount of its own), and a target that is not a plain
 /// directory of the container.
 pub fn parseVolume(arena: Allocator, raw: []const u8, why: *[]const u8) Error!Volume {
@@ -727,7 +727,7 @@ pub fn parseVolumeWith(arena: Allocator, raw: []const u8, why: *[]const u8, sock
     if (name) |s| {
         if (s[0] == '/') {
             // Decided at the job's start against the operator's list (`host_paths.zig`), and
-            // failed there when it is not on it: never sent to Dagger, which would drop it.
+            // failed there when it is not on it.
             host = s;
             name = null;
         } else if (!volumeName(s)) return refuseVolume(arena, why, raw, "has a source that is " ++
@@ -1192,7 +1192,7 @@ test "unsupported: ports and volumes fall back, options by what they hold" {
     try std.testing.expect(unsupported(jc, false, &.{}) == null);
     jc.volumes = &.{};
 
-    // The sandbox's own powers are not for a workflow to ask for: each goes to Dagger by name.
+    // The sandbox's own powers are not for a workflow to ask for: each is refused by name.
     for ([_][]const u8{
         "--privileged",   "--cap-add SYS_ADMIN", "--security-opt seccomp=unconfined", "--device /dev/kvm",
         "--network host", "--net=host",          "--pid=host",                        "--ipc host",
@@ -1209,7 +1209,7 @@ test "unsupported: ports and volumes fall back, options by what they hold" {
     try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false, &.{}).?, "expression") != null);
 
     // Ports Docker publishes are native (`publish.zig` decides at the job's start what the
-    // operator allows); the forms that are not go to Dagger, which warns and ignores them, and the
+    // operator allows); the forms that are not are refused, and the
     // reason says so.
     jc = base;
     for ([_][]const u8{ "8080:80", "80", "127.0.0.1:8080:80/tcp", "0.0.0.0::53/udp" }) |p| {
@@ -1316,7 +1316,7 @@ test "volumes carried out: an anonymous, a named or a host path's volume, read a
     try expectVolume(arena, "/a//b/./c/", null, "/a/b/c");
     try expectVolume(arena, "v2:/opt//x", "v2", "/opt/x");
     // A host path, read-only or not: read here, decided against the operator's list when the
-    // job starts (`host_paths.zig`), never sent to Dagger.
+    // job starts (`host_paths.zig`).
     const h = try parseVolume(arena, "/srv/data:/data", &why);
     try std.testing.expectEqualStrings("/srv/data", h.host.?);
     try std.testing.expect(h.name == null and !h.read_only);
@@ -1475,7 +1475,7 @@ test "without a job cgroup: an unsized tmpfs is refused, and sizes are capped" {
 test "allocation failures: a container's options, ports and volumes" {
     const af = @import("../alloc_failures.zig");
     // A refusal says why in the arena, and when that allocation fails the answer is out of memory,
-    // not `Refused` (which would send the job to Dagger over a lack of memory). So a refused input
+    // not `Refused` (which would fail the job as unsupported over a lack of memory). So a refused input
     // is `Refused` in every run that is not failed, and `checkOne` fails any run where an allocation
     // failed and the answer was still `Refused` or a result.
     const S = struct {

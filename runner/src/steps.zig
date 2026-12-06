@@ -1,14 +1,10 @@
-//! Runs a job's steps through Dagger (DESIGN §4, SPEC §6).
+//! Runs a job's steps (DESIGN §4, SPEC §6): `run` checks that the native backend can run the job,
+//! `runNative` makes the job's sandbox (`native/Backend.zig`) and `runSteps` takes the steps in
+//! order.
 //!
-//! One long-lived Dagger session hosts the whole job: the runner starts `dagger run`, which runs a
-//! tiny child that prints the session's port and token and then waits. The runner then speaks
-//! GraphQL to that session over HTTP (as the Dagger SDKs do), one query per step, threading the
-//! container through by id. Container ids only live as long as the session, which is why this is
-//! not one `dagger query` per step.
-//!
-//! Compared to a single query for the whole job this lets the runner decide what to run next from
-//! earlier results (conditions, expressions, step outputs), and `withExec(expect: ANY)` returns the
-//! real exit code and separate stdout/stderr, even for steps served from Dagger's cache.
+//! The runner decides what to run next from earlier results (conditions, expressions, step
+//! outputs). Each step's script runs through `Backend.execScript`, which gives back its real exit
+//! code and its output, whether the step ran or was replayed from the layer store.
 const std = @import("std");
 const job_mod = @import("job.zig");
 const sink = @import("sink.zig");
@@ -51,7 +47,7 @@ const Allocator = std.mem.Allocator;
 
 /// The image a job runs in without `container:`, and the shared base every job's chain starts
 /// from (set_up.zig provisions it). Pinned by its multi-arch index digest, which a moved tag cannot
-/// change: one pin serves amd64 and arm64/v8, as for `busybox_image`. The pin is moved by hand,
+/// change: one pin serves amd64 and arm64/v8. The pin is moved by hand,
 /// and CI checks on every pull request that it is still an index for both
 /// (.github/scripts/ubuntu-pin.sh), which prints the digest too.
 pub const default_image = "ubuntu:24.04" ++
@@ -130,7 +126,8 @@ pub fn evalCondition(cond: []const u8, job_failed: bool) ?bool {
 
 /// A checkout step after its repository was fetched, or failed to be.
 pub const Fetched = struct {
-    /// Dagger Directory id of the fetched tree, or why it could not be fetched.
+    /// `native` (the fetched tree is in the job's layers, so nothing is mounted from it), or why it
+    /// could not be fetched.
     result: union(enum) { dir: []const u8, failed: []const u8 },
     repo: []const u8,
     /// What was checked out, for the log (a short sha or the requested ref).
@@ -146,9 +143,9 @@ pub const Fetched = struct {
     want: []const u8 = "",
     depth: u32 = 1,
     tags: bool = false,
-    /// What fetched it, for the step's log: Dagger's git, or git in the image on the native
-    /// backend (`Backend.fetchCheckout`).
-    fetched_with: []const u8 = "Dagger's git support",
+    /// What fetched it, for the step's log: git in the job's image, or the repository's tarball
+    /// (`Backend.fetchCheckout`, which sets it).
+    fetched_with: []const u8 = "",
 };
 
 /// A step with its expressions evaluated, ready to become a script.
@@ -159,7 +156,7 @@ pub const Resolved = union(enum) {
         shell: ?[]const u8,
         working_directory: ?[]const u8,
         env: []const job_mod.EnvVar,
-        /// Names of env variables whose values are Dagger secrets. The `i`th arrives in the
+        /// Names of env variables whose values are secrets. The `i`th arrives in the
         /// container as `ZIG_SECRET_<i>` and the script gives it its real name (any name works, see
         /// `secretAlias`).
         secret_env: []const []const u8 = &.{},
@@ -173,28 +170,18 @@ pub const Resolved = union(enum) {
         /// `Options.enforce_volatile`). Set for a step that is *not* always-run, where a real value
         /// would be one it could read without the runner knowing and be replayed with.
         withhold_volatile: bool = false,
-        /// The script holds a secret, so its file (`scripts.scriptPath`) is a mounted Dagger
-        /// secret instead of being written by the command, which the engine keeps (#101).
+        /// The script holds a secret, so its file (`scripts.scriptPath`) is written by the sandbox
+        /// (`Backend.execScript`) instead of by the command (#101).
         script_mounted: bool = false,
-        /// The working directory holds a secret, so it is a Dagger secret attached under this
-        /// alias (`secretAlias`) and `working_directory` is null: in the command, its `cd`
-        /// would be in the engine's cache metadata (#102).
+        /// The working directory holds a secret, so it reaches the script under this alias
+        /// (`secretAlias`) and `working_directory` is null: in the command, its `cd` would hold
+        /// the plaintext (#102).
         working_directory_alias: ?[]const u8 = null,
     },
     checkout: Fetched,
 };
 
-/// The static busybox that Docker actions, service containers and output keys run their scripts
-/// with (`Exec.busyboxFileFor`). Pinned by the multi-arch index digest, which a moved tag cannot
-/// change (#107): one pin serves amd64 and arm64/v8, the engine picking its platform from the
-/// index. The pin is moved by hand, and CI checks on every pull request that it is
-/// still a pullable index with the applets the runner uses (.github/scripts/busybox-pin.sh). By
-/// hand, `docker buildx imagetools inspect busybox:1.37.0-musl` prints the index digest.
-pub const busybox_image = "busybox:1.38.0-musl" ++
-    "@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
-/// Where a Docker action's container gets its static busybox, and HOME (shared by the job's Docker
-/// actions, as GitHub mounts one /github/home into each).
-pub const busybox_path = "/github/_runtime/busybox";
+/// HOME of the Docker actions of a job, shared by them as GitHub mounts one /github/home into each.
 pub const docker_home = "/github/home";
 
 /// Inputs as INPUT_<NAME> (upper case, spaces as underscores, as `@actions/core` reads them).
@@ -263,13 +250,13 @@ pub const Teardown = struct {
     }
 };
 
-/// How a job went: every step, the engine's error if it had one, and the annotations.
+/// How a job went: every step, the runner's error if it had one, and the annotations.
 pub const Result = struct {
     steps: []StepResult,
     /// Set when the job failed outside its steps (its set-up, its image's pull, a job native cannot
     /// run): why, as "Set up job" said it.
     job_error: ?[]const u8,
-    /// False if any step failed without continue-on-error, or the engine failed before running
+    /// False if any step failed without continue-on-error, or the runner failed before running
     /// them.
     succeeded: bool,
     /// GitHub cancelled the job while it ran (a cancel in the UI, or the job's `timeout-minutes`).
@@ -293,7 +280,7 @@ pub const Result = struct {
     native_phases: ?[]const u8 = null,
     /// With `Options.defer_teardown`, a native job's teardown not run yet: the caller runs it
     /// (`Teardown.run`) once it has reported the result, on every path out, and then has the
-    /// phases. Null when the job is torn down, or ran on Dagger.
+    /// phases. Null when the job is torn down.
     teardown: ?*Teardown = null,
     /// With output keys: how many always-run steps keyed the steps after them on their output, how
     /// many fell back, and why the last one did. For the runner's own log, so an operator sees how
@@ -411,8 +398,8 @@ pub const Cancel = struct {
 };
 
 /// Stops a step that runs past its `timeout-minutes`, or that is running when the job is cancelled
-/// and whose condition no longer holds (`survivesCancel`), by aborting the step's query (the
-/// engine then cancels the exec). A task of its own checks every 200 ms; `begin` and `end` bracket
+/// and whose condition no longer holds (`survivesCancel`), by aborting the step
+/// (`Transport.abortFn`). A task of its own checks every 200 ms; `begin` and `end` bracket
 /// each step, so an interrupt meant for one step never reaches the next.
 ///
 /// A transport that can warn a step (`Transport.warnFn`, the native backend) gets GitHub's ladder
@@ -658,7 +645,7 @@ pub const Observer = struct {
     }
 };
 
-/// How `run` runs a job: its engine, image, user, native backend and the observer told of each
+/// How `run` runs a job: its image, user, native backend and the observer told of each
 /// step.
 pub const Options = struct {
     observer: ?Observer = null,
@@ -721,7 +708,7 @@ pub const Options = struct {
     /// `Config.cargo_target_cache`: cargo's target directory goes in the Zig local cache's volume.
     cargo_target_cache: bool = false,
     /// `Config.zig_seeds`: the verified Zig releases Zig jobs' global cache is seeded from (see
-    /// `set_up.zigSeedFor`); empty for none.
+    /// `volumes.seedFor`); empty for none.
     zig_seeds: []const config.ZigSeed = &.{},
     /// `Config.zig_seeds_unverified`: releases left unseeded because they did not verify.
     zig_seeds_unverified: []const []const u8 = &.{},
@@ -770,9 +757,9 @@ pub fn jsonFindString(v: std.json.Value, key: []const u8) ?[]const u8 {
 
 // --- secrets in the environment ---
 
-/// Whether a value contains a secret. Such env values reach the step through a Dagger secret
-/// (`withSecretVariable`), so they are not written into the command (which Dagger would keep in its
-/// cache metadata and print in its progress log). Very short secret values are ignored: they would
+/// Whether a value contains a secret. Such env values reach the step as secret variables
+/// (`Backend.execScript`), so they are not written into the command (which any user on the host can
+/// read). Very short secret values are ignored: they would
 /// match unrelated text.
 pub fn containsSecret(job: job_mod.Job, value: []const u8) bool {
     for (job.secrets) |sec|
@@ -793,12 +780,12 @@ pub fn holdsSecret(job: job_mod.Job, sh: ?*JobLog, value: []const u8) bool {
     return log.holdsSecret(value, min_secret_len);
 }
 
-/// A Dagger secret by its name and id.
+/// A secret by its name and id. The id is a name made by `Secrets.register` (`zig-secret-3`) that
+/// `Backend.plaintext` maps back to the value.
 pub const SecretRef = struct { name: []const u8, id: []const u8 };
 
-/// The Dagger secrets this job's session holds, by plaintext. A value is registered once per job,
-/// however many steps use it (the job token reaches every action, a step's secret env every run of
-/// it), and values first needed together are registered in one query.
+/// The secrets this job names, by plaintext. A value is registered once per job, however many
+/// steps use it (the job token reaches every action, a step's secret env every run of it).
 pub const Secrets = struct {
     /// Secrets registered so far, for their names (`zig-secret-<n>`).
     counter: u32 = 0,
@@ -815,7 +802,7 @@ pub const Secrets = struct {
     }
 };
 
-/// `plaintext` as a Dagger secret in this session: its id, registered if it is not yet.
+/// `plaintext`'s secret id (`SecretRef.id`), registered if it is not yet.
 pub fn newSecret(
     arena: Allocator,
     secrets: *Secrets,
@@ -825,8 +812,8 @@ pub fn newSecret(
     return secrets.ids.get(plaintext).?;
 }
 
-/// Splits env into plain variables and secret-bearing ones (`holdsSecret`, registered as Dagger
-/// secrets, those not registered yet in one query).
+/// Splits env into plain variables and secret-bearing ones (`holdsSecret`, registered as
+/// secrets).
 pub fn splitEnv(
     arena: Allocator,
     job: job_mod.Job,
@@ -1306,7 +1293,7 @@ fn logCheckoutHeader(
 
 /// One step of the job: its condition, env and timeout evaluated, then run as a script, a checkout,
 /// an action or an image, and recorded. Null means the loop moves to the next step — the step ran,
-/// was skipped, or was failed and recorded; a Result means the engine failed and the job is over.
+/// was skipped, or was failed and recorded; a Result means the runner failed and the job is over.
 fn runStep(
     x: *Exec,
     watch: *Watch,
@@ -1350,7 +1337,7 @@ fn runStep(
     else
         written;
 
-    // Env that carries a secret goes in as a Dagger secret, the rest in the script.
+    // Env that carries a secret goes in as a secret variable, the rest in the script.
     var plain: std.ArrayList(job_mod.EnvVar) = .empty;
     var secret: std.ArrayList(SecretRef) = .empty;
     x.splitStepEnv(step_env, &plain, &secret) catch {
@@ -1737,7 +1724,6 @@ fn runStepsPaused(
     };
 
     if (try setUpJob(&x, opts, results)) |failed| return failed;
-    if (base.tool_trees_note) |note| x.setUpLine(note);
     if (opts.backend_note) |note| x.setUpLine(note);
     for (b.notes.items) |note| x.setUpLine(note);
     if (sh.step_debug) x.setUpLine(try std.fmt.allocPrint(arena, "##[debug]Native " ++
@@ -1766,7 +1752,7 @@ fn servicesFailed(x: *Exec, arena: Allocator, sh: *JobLog, results: []StepResult
 }
 
 /// JavaScript actions' `pre` scripts, before any step, as on GitHub. The job's result when the
-/// engine failed on one; null to go on.
+/// runner failed on one; null to go on.
 fn runPres(
     x: *Exec,
     arena: Allocator,
@@ -1927,7 +1913,7 @@ pub const event_path = event_dir ++ "/event.json";
 pub const event_env = "ZIG_RUNNER_EVENT";
 /// A value new for every job, in a volatile variable (not part of exec cache keys). Each step
 /// writes it with its file commands, so the runner knows for certain whether a step ran in this job
-/// or its result was replayed from Dagger's cache, instead of guessing from whether its log lines
+/// or its result was replayed from the layer store, instead of guessing from whether its log lines
 /// arrived in time.
 pub const ran_env = "ZIG_RUNNER_RAN";
 /// The job's secret that its step markers carry (`writeMarkerEcho`): a value new for every job,
@@ -2143,10 +2129,10 @@ fn fail(sh: *JobLog, results: []StepResult, msg: []const u8) !Result {
     return .{ .steps = results, .job_error = msg, .succeeded = false };
 }
 
-/// Builds the job's `Result` from its steps' results: flushes the log, and keeps the engine's
-/// message with the log's last lines as `job_error` when the engine said something or a step did
+/// Builds the job's `Result` from its steps' results: flushes the log, and keeps the runner's
+/// message with the log's last lines as `job_error` when the runner said something or a step did
 /// not run though none failed.
-pub fn finish(arena: Allocator, sh: *JobLog, results: []StepResult, engine_msg: []const u8) !Result {
+pub fn finish(arena: Allocator, sh: *JobLog, results: []StepResult, runner_msg: []const u8) !Result {
     sh.flush();
     var any_failed = false;
     var any_not_run = false;
@@ -2155,15 +2141,15 @@ pub fn finish(arena: Allocator, sh: *JobLog, results: []StepResult, engine_msg: 
         if (res.outcome == .not_run) any_not_run = true;
     }
     var job_error: ?[]const u8 = null;
-    if ((any_not_run and !any_failed) or engine_msg.len > 0) {
+    if ((any_not_run and !any_failed) or runner_msg.len > 0) {
         sh.mu.lockUncancelable(sh.io);
         defer sh.mu.unlock(sh.io);
         const tail = try std.mem.join(arena, "\n", sh.tail[0..sh.tail_len]);
-        job_error = if (engine_msg.len > 0)
+        job_error = if (runner_msg.len > 0)
             try std.fmt.allocPrint(
                 arena,
                 "{s}{s}{s}",
-                .{ engine_msg, if (tail.len > 0) "\n" else "", tail },
+                .{ runner_msg, if (tail.len > 0) "\n" else "", tail },
             )
         else
             tail;
@@ -4051,16 +4037,6 @@ test "a secret variable set again through GITHUB_ENV as a plain value loses its 
     try std.testing.expect(faked.res.succeeded);
     for (fake.scripts.items) |script| try std.testing.expect(std.mem.indexOf(u8, script, secret) == null);
     try std.testing.expectEqualStrings("anonymous", envValue((try fakeStep(&fake, 2)).env, "TOKEN").?);
-}
-
-test "busybox is pinned by digest" {
-    // A truncated or upper-case paste fails here, before CI's busybox-pin.sh pulls it.
-    const at = std.mem.indexOfScalar(u8, busybox_image, '@') orelse
-        return error.TestUnexpectedResult;
-    const name = busybox_image[0..at];
-    try std.testing.expect(std.mem.startsWith(u8, name, "busybox:"));
-    try std.testing.expect(std.mem.endsWith(u8, name, "-musl"));
-    try expectDigest(busybox_image[at..]);
 }
 
 test "the default image is pinned by digest, and its bare name resolves to the pin" {

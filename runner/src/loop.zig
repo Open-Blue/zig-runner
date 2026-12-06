@@ -1,5 +1,5 @@
 //! The runner's main flow (DESIGN §6): register a JIT runner, open a broker session, wait for one
-//! job, acquire it, execute it through Dagger, report the result, and start over with a new
+//! job, acquire it, execute it, report the result, and start over with a new
 //! registration (`serve`), or exit after one job with `--once`.
 const std = @import("std");
 const Config = @import("config.zig").Config;
@@ -26,7 +26,7 @@ const logfmt = @import("logfmt.zig");
 const Allocator = std.mem.Allocator;
 
 /// SPEC §2 exit codes.
-/// `native` is a runner with no engine whose machine could not run native steps just now, which
+/// `native` is a runner whose machine could not run native steps just now, which
 /// may pass (nftables busy, no network yet): unlike `config` and `github`, systemd restarts it
 /// (`RestartPreventExitStatus=1 2`).
 pub const Exit = enum(u8) { done = 0, config = 1, github = 2, db = 3, native = 4 };
@@ -125,7 +125,7 @@ pub const Cycle = union(enum) {
 };
 
 /// Runs `n` runners in this process as concurrent tasks (`std.Io.Group`), each serving jobs one
-/// after another (`serve`) with its own registrations, memory per job and Dagger session per job.
+/// after another (`serve`) with its own registrations, and memory per job.
 /// They share the configuration, the log sinks and the database connection (all safe to share).
 /// Returns once every runner has stopped: the most severe exit code among them.
 pub fn pool(c: Runner, n: u32) !Exit {
@@ -492,11 +492,11 @@ test "sayUnallocated says a line longer than its buffer cut, never drops it" {
     const c = testRunner(a.allocator(), &log, &w, &cfg);
 
     const why: [600]u8 = @splat('x');
-    sayUnallocated(c, "pre-warm failed ({s}): {s}; the first job builds it", .{ "Engine", &why });
+    sayUnallocated(c, "pre-warm failed ({s}): {s}; the first job builds it", .{ "StoreUnsafe", &why });
     sayUnallocated(c, "short {d}", .{7});
     var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
     const long = lines.next().?;
-    try std.testing.expect(std.mem.startsWith(u8, long, "pre-warm failed (Engine): xxx"));
+    try std.testing.expect(std.mem.startsWith(u8, long, "pre-warm failed (StoreUnsafe): xxx"));
     try std.testing.expect(std.mem.endsWith(u8, long, cut_mark));
     try std.testing.expect(long.len <= 512);
     try std.testing.expectEqualStrings("short 7", lines.next().?);

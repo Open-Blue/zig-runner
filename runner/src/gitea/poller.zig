@@ -405,7 +405,7 @@ test "a pool registers once, keeps the registration, fetches, runs the task and 
     try s.reply("FetchTask", "200 OK", "{\"tasksVersion\":\"1\"}");
     try std.testing.expectEqual(loop.Exit.done, try r.runUntil(4));
 
-    // The task is described by names, run (here it fails: no engine) and reported before the
+    // The task is described by names, run (here it fails: no native backend is set up) and reported before the
     // runner asks again.
     try std.testing.expect(s.count("FetchTask") >= 4);
     const log = r.out.written();

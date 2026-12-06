@@ -327,7 +327,7 @@ test "the process's stats read, a child left unwaited counts as a zombie, and a 
 }
 
 test "growing large buffers on several threads through the heap wrapper does not trip ThreadSanitizer" {
-    // The pattern of the engine's log readers (`Sse.take`): each thread grows its own buffer to a few
+    // The pattern of log readers: each thread grows its own buffer to a few
     // MB, which the page allocator does with `mremap`. Under `-Dsanitize-thread` and without the
     // refusal in `Heap.remap`, this reports a race in `SafeAllocator.AllocFooter.populate`
     // (intermittent: 17 to 22 reports in 4 of 4 runs of the standalone program).

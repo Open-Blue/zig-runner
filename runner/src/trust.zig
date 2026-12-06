@@ -47,7 +47,7 @@ pub fn refusal(
 /// they trust. For what a job may share with the repository's trusted jobs, the package caches'
 /// `repo` scope (#105). A `*` in either list lets every job through without vouching for any: such
 /// a runner is where untrusted code runs (pre-prod), and none of its jobs may write what prod
-/// reads, even on an engine the two share.
+/// reads, even where the two share a machine.
 pub fn vouches(refs: []const u8, events: []const u8, g: Github) bool {
     return verdict(refs, events, g) == .trusted and !everything(refs) and !everything(events);
 }

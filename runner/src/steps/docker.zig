@@ -1,6 +1,6 @@
 //! Docker actions (`runs.using: docker` and `docker://` steps): the image pulled or built, the
-//! command run under busybox with the workspace copied in and back, and registry credentials
-//! for private images.
+//! command and env the action gets, and registry credentials for private images. The container
+//! itself runs in `native/docker_action.zig`.
 
 const std = @import("std");
 const job_mod = @import("../job.zig");
@@ -12,25 +12,12 @@ const SecretRef = @import("../steps.zig").SecretRef;
 const splitEnv = @import("../steps.zig").splitEnv;
 const inputEnv = @import("../steps.zig").inputEnv;
 const shownInputs = @import("../steps.zig").shownInputs;
-const shellQuote = @import("../steps.zig").shellQuote;
-const busybox_path = @import("../steps.zig").busybox_path;
 const docker_home = @import("../steps.zig").docker_home;
-const event_dir = @import("../steps.zig").event_dir;
-const event_env = @import("../steps.zig").event_env;
-const event_path = @import("../steps.zig").event_path;
 const ActionOut = @import("Exec.zig").ActionOut;
 const DockerRun = @import("Exec.zig").DockerRun;
 const ImageInfo = @import("Exec.zig").ImageInfo;
 const Loaded = @import("Exec.zig").Loaded;
 const Phase = @import("Exec.zig").Phase;
-const stream_prologue = @import("scripts.zig").stream_prologue;
-const writeMarkerEcho = @import("scripts.zig").writeMarkerEcho;
-const fc_dir = @import("scripts.zig").fc_dir;
-const fc_kinds = @import("scripts.zig").fc_kinds;
-const fcPath = @import("scripts.zig").fcPath;
-const writeEnvCommand = @import("scripts.zig").writeEnvCommand;
-const writeCombinedFileCommands = @import("scripts.zig").writeCombinedFileCommands;
-const writeEndMarker = @import("scripts.zig").writeEndMarker;
 const FakeExec = @import("testing.zig").FakeExec;
 const runFaked = @import("testing.zig").runFaked;
 const envValue = @import("testing.zig").envValue;
@@ -38,73 +25,6 @@ const testJob = @import("testing.zig").testJob;
 const usesStep = @import("testing.zig").usesStep;
 
 const Allocator = std.mem.Allocator;
-
-/// An argument of a Docker action's command: its text, or the alias of the Dagger secret that
-/// holds it (`secretAlias`), which the script expands as one word whatever it holds, so the
-/// arguments are the same either way.
-const Arg = union(enum) { text: []const u8, alias: []const u8 };
-
-/// The busybox `sh -c` script that runs a Docker action's command `argv` as step `n`: as
-/// `stepScriptFc`, with the image's command in place of a shell script, and busybox's own `mkdir`,
-/// `printf` and `env` (the image may have none).
-pub fn containerScript(
-    arena: Allocator,
-    n: u32,
-    fc: u32,
-    argv: []const Arg,
-    env: []const job_mod.EnvVar,
-    secret_env: []const []const u8,
-    always_run: ?[]const u8,
-    write_event: bool,
-    withhold_volatile: bool,
-    action_name: []const u8,
-) ![]const u8 {
-    var aw: std.Io.Writer.Allocating = .init(arena);
-    const w = &aw.writer;
-    try w.writeAll(stream_prologue);
-    try writeMarkerEcho(w, "begin", n);
-    try w.writeAll("B=" ++ busybox_path ++ "\n\"$B\" mkdir -p " ++ fc_dir ++ " " ++
-        docker_home ++ " " ++ event_dir ++ " && : ");
-    for (fc_kinds) |k| try w.print("> {s} ", .{try fcPath(arena, k, fc)});
-    try w.writeByte('\n');
-    if (always_run) |why| {
-        try w.writeAll(": ");
-        try shellQuote(w, why);
-        try w.writeByte('\n');
-    }
-    if (write_event) try w.writeAll("if [ -n \"${" ++ event_env ++ "+x}\" ]; then " ++
-        "\"$B\" printf '%s' \"$" ++ event_env ++ "\" > " ++ event_path ++ "; fi\n");
-    // An argument's alias is the shell's, not the action's: the command does not inherit it.
-    var env_cmd: std.Io.Writer.Allocating = .init(arena);
-    try env_cmd.writer.writeAll("\"$B\" env ");
-    for (argv) |a| if (a == .alias) try env_cmd.writer.print("-u {s} ", .{a.alias});
-    try writeEnvCommand(
-        w,
-        arena,
-        env_cmd.written(),
-        env,
-        secret_env,
-        write_event,
-        withhold_volatile,
-        fc,
-        action_name,
-    );
-    for (argv) |a| {
-        switch (a) {
-            .text => |t| try shellQuote(w, t),
-            .alias => |name| try w.print("\"${s}\"", .{name}),
-        }
-        try w.writeByte(' ');
-    }
-    try w.writeAll("\nrc=$?\n");
-    try writeEndMarker(w, n);
-    try w.writeAll(": ");
-    for (fc_kinds) |k| try w.print(">> {s} ", .{try fcPath(arena, k, fc)});
-    try w.writeByte('\n');
-    try writeCombinedFileCommands(w, arena, "\"$B\" ", fc);
-    try w.writeAll("exit $rc\n");
-    return aw.written();
-}
 
 /// Splits `with: args` of a `docker://` step into arguments as GitHub's runner does (it hands the
 /// string to `docker run`): at whitespace, with double quotes grouping and `\"` a literal quote.
@@ -367,12 +287,6 @@ pub fn runImageStep(
     return .{ .failed = out.code != 0, .exit_code = out.code, .outputs = out.outputs };
 }
 
-/// Runs a Docker action's container as (part of) step `num`, as GitHub does with `docker run`:
-/// the job's workspace is copied in at /github/workspace (the working directory), with the
-/// event file, the file commands and /github/home, and the workspace is copied back into the
-/// job's container afterwards, deletions included. The command is started by a static busybox
-/// (`busybox_image`), so images without a shell work too. Null when the image could not be
-/// pulled or built (logged).
 /// The step's log group, with the image the action runs in.
 pub fn logContainerStart(x: *Exec, num: u32, phase: Phase, dr: DockerRun) !void {
     const arena = x.arena;
@@ -424,7 +338,7 @@ pub fn containerArgv(x: *Exec, num: u32, dr: DockerRun, img: ImageInfo) !?[]cons
 }
 
 /// What a Docker action's container gets in its environment, split into plain variables and
-/// Dagger secrets.
+/// secrets.
 pub const ContainerEnv = struct { plain: []const job_mod.EnvVar, secret: []const SecretRef };
 
 /// The job's env (workflow, job, GITHUB_ENV) without the defaults GitHub sets again over it

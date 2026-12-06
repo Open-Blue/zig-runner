@@ -227,7 +227,7 @@ pub fn entryOf(text: []const u8, name: ?[]const u8, id: ?u32) ?[4][]const u8 {
 /// The most groups a process may have (`NGROUPS_MAX`).
 pub const max_groups = 65536;
 
-/// The supplementary groups of an image's `USER` as the engine gave them (BuildKit's `GetUser`,
+/// The supplementary groups of an image's `USER` as BuildKit gave them (`GetUser`,
 /// moby's `GetExecUser`): those whose member list names it, for a name or a uid `passwd` has, and
 /// none with an explicit group (`app:staff`, `1000:1000`) or for a uid not there. Sorted, each
 /// once, the first `max_groups`: a job's image writes these files, and a list past what the kernel

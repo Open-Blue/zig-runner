@@ -42,7 +42,7 @@ pub const Platform = enum { github, gitea, forgejo };
 /// hosted runners, or root.
 pub const StepUser = enum { runner, root };
 /// The Zig release a Zig global-cache seed is built with (`RUNNER_ZIG_SEED=<version>=<sha256>`):
-/// its version and the sha256 of its tarball for the engine host's architecture, from
+/// its version and the sha256 of its tarball for this host's architecture, from
 /// https://ziglang.org/download/index.json.
 pub const ZigSeed = struct { version: []const u8, sha256: []const u8 };
 /// A GitHub App the runner authenticates as to manage its registrations, in place of `GH_TOKEN`
@@ -168,13 +168,12 @@ pub const Config = struct {
     health_idle_interval_secs: u32 = 900,
     /// The Docker API socket (from DOCKER_HOST when it is `unix://`).
     docker_socket: []const u8 = "/var/run/docker.sock",
-    /// Mount persistent Dagger cache volumes at package managers' cache directories in every job.
+    /// Mount persistent cache volumes at package managers' cache directories in every job.
     package_caches: bool = true,
     /// Check the tool cache's trees in "Set up job", before any step can write there, from lists
     /// kept in a volume no step mounts, and hand steps their digests (ZIG_RUNNER_TOOL_TREES), so a
     /// script that pins a tree's digest (install-zig.sh) need not read the tree again: 10-19 s of
-    /// razorbill's Install Zig under load. Only in jobs without `dagger_nesting`, whose steps
-    /// cannot reach the lists' volume (`set_up.verifyToolTrees`).
+    /// razorbill's Install Zig under load (`Backend.checkToolTrees`).
     tool_trees: bool = true,
     /// Pull the default image already provisioned (`steps/provisioned.zig`, from ghcr.io) instead
     /// of running `apt-get install` in it, when this build pins one; any failure to pull provisions
@@ -201,7 +200,7 @@ pub const Config = struct {
     native_rootfs: []const u8 = "",
     native_store: []const u8 = "",
     /// Native steps on a runner that is not root (`RUNNER_NATIVE_ROOTLESS`), with only root
-    /// mapped inside (`Backend.Config.rootless`); off, such a runner sends every job to Dagger.
+    /// mapped inside (`Backend.Config.rootless`); off, such a runner fails every job.
     native_rootless: bool = false,
     /// Whether a native job's last layer is renamed into the store before its data is on disk and
     /// made durable in the job's teardown (`RUNNER_NATIVE_DEFER_SYNC`, `Store.defer_sync`); off,
@@ -249,7 +248,7 @@ pub const Config = struct {
     /// (`RUNNER_NATIVE_PORT_IDLE_TIMEOUT`, `native/forward.zig`); 0 never closes one for that.
     native_port_idle_timeout: u64 = 300,
     /// The ports of the runner's own endpoints, which no job publishes (`publish.reservedPorts`),
-    /// as `main.zig` found them: its database's, and a `tcp://` engine or Docker host's.
+    /// as `main.zig` found them: its database's, and a `tcp://` Docker host's.
     native_reserved_ports: ?[]const u16 = null,
     /// The host directories a native job container's `volumes:` may bind, colon- or
     /// comma-separated (`RUNNER_NATIVE_HOST_PATHS`, `native/host_paths.zig`); empty, the default,
@@ -322,7 +321,7 @@ pub const Config = struct {
     /// Keep Zig's local cache (`.zig-cache`) between jobs, in a cache volume of its own: about 1.2 s
     /// off every `zig build test` of zig-runner itself, and 4-6 s when the previous build of the
     /// repository had the same source. Off by default: Zig never removes anything from that cache,
-    /// so it grows by about 50 MB for every source version built, until the engine collects it.
+    /// so it grows by about 50 MB for every source version built, until the native store evicts it.
     zig_local_cache: bool = false,
     /// With `zig_local_cache`, the size in MB past which Zig's local cache starts over, whole, in a
     /// new generation of its volume (`set_up.zig`, `zig_local_roll_script`): Zig grows it by about
@@ -356,14 +355,12 @@ pub const Config = struct {
     /// Zig versions as they are found and verified (set by `main`; null with `zig_seed`).
     zig_seed_registry: ?*zig_release.Registry = null,
     /// Build the default image's provisioned base container, and the Zig cache seed, in the
-    /// background when the runner starts and when the engine comes back after a restart (its
-    /// cache may be wiped then), so the first job does not spend 27-40 s, and the seed's 104 s,
-    /// in "Set up job" (`loop.Warmer`). Direct engines only (not `RUNNER_ENGINE=cli`).
+    /// background when the runner starts, so the first job does not spend 27-40 s, and the seed's
+    /// 104 s, in "Set up job" (`loop.Warmer`).
     prewarm: bool = true,
     /// `RUNNER_PREWARM=before-listen`: with `prewarm`, the native store's warm finishes (or fails,
     /// or runs out of `loop.Warmer.before_listen_max_ms_default`) before any runner registers and
-    /// polls, so a machine added to a pool takes jobs only once warm. The engine's warm stays in
-    /// the background.
+    /// polls, so a machine added to a pool takes jobs only once warm.
     prewarm_before_listen: bool = false,
     /// Output keys cost two walks of the job's filesystem, whatever the step changed: 25 s on a
     /// large checkout against 1 s on a small one (STUDY.md §3.6). When a job spends longer than

@@ -398,7 +398,7 @@ pub fn keptBuffer(c: Runner) ![]u8 {
 /// GitHub's runner has them.
 ///
 /// Lines come from the job's log sink (its listener, so as redacted as everything else uploaded)
-/// and are passed on to the live view; steps' ends from the Dagger observer, passed on too. A
+/// and are passed on to the live view; steps' ends from the step observer, passed on too. A
 /// step's lines are kept here, already formatted, only until its upload: one that logs more than
 /// `max_bytes` gives up its early upload and is uploaded at the end from the spool, so the job's
 /// memory never holds more than that per step on top of what it did before.
