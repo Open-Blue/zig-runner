@@ -1,9 +1,10 @@
 # The native step backend
 
-How the runner runs a job's steps itself, with Linux namespaces, overlayfs, cgroup v2 and seccomp,
-in place of the Dagger engine (BuildKit). This is the design as it stands. How it got here, the
-measurements of each phase and what each one taught are in git history:
-`git show 9394a58e:docs/native-backend.md` is the last version with the full phase log.
+How the runner runs a job's steps itself, with Linux namespaces, overlayfs, cgroup v2 and seccomp.
+It replaced the Dagger engine (BuildKit), the runner's first backend, removed in 2026-12. This is
+the design as it stands. How it got here, the measurements of each phase and what each one taught
+are in git history: `git show 9394a58e:docs/native-backend.md` is the last version with the full
+phase log.
 
 ## Goal and decision
 
@@ -14,8 +15,8 @@ cold trivial step costs about 33 ms and a replayed one 0.37 ms (laptop, P1 and P
 **Decision (2026-10-31): build the full native backend, with a hybrid as the fallback.** "Full"
 means native covers everything Dagger does for this runner: run steps, checkout, the step cache
 and replay, images, cache volumes, trust scopes, the memory gate, services and Docker actions.
-"Hybrid" is where we stop if the measurements say the rest is not worth it (see "Revert
-criterion"): native for the jobs it covers, Dagger for the others, chosen per job.
+"Hybrid" was where we would have stopped if the measurements said the rest was not worth it (see
+"Revert criterion"). They did not: native is now the only backend.
 
 Native ports, not dependencies: the OCI pull, the layer store and the sandbox are Zig in this
 repository. There is no runc, containerd, skopeo or fuse-overlayfs at runtime. External tools are
@@ -34,57 +35,47 @@ The runner has two halves:
   script that `scripts.stepScriptFc` builds on top of what the previous exec left, stream its lines
   into `JobLog`, and return the exit code and `/github/file_commands/all_<n>`.
 
-A backend implements only the second half. Both backends run the same script, so markers, file
-commands, shells and `env -u` are byte-identical across them. The native side lives in
-`runner/src/native/`: `Backend.zig` is the job side, `sandbox.zig` one step's sandbox (the runner's
-own binary started as `zig-runner native-step`, its spec as one JSON line on stdin, never on a
-command line, with stdin kept open as its lifeline), `net.zig` the job's network.
+The backend implements only the second half. The native side lives in `runner/src/native/`:
+`Backend.zig` is the job side, `sandbox.zig` one step's sandbox (the runner's own binary started as
+`zig-runner native-step`, its spec as one JSON line on stdin, never on a command line, with stdin
+kept open as its lifeline), `net.zig` the job's network.
 
-### The knob
+### Jobs native cannot run
 
-`RUNNER_BACKEND=dagger|native`, default `dagger`. With `native`, each job is checked before it
-starts (`Backend.unsupported`, `usable`). A job that uses something native cannot do runs on
-Dagger, and "Set up job" names the first reason ("This job runs on Dagger: ..."). The choice is
-per job, never per step: switching mid-job would mean exporting native layers into Dagger and
-splitting the step cache's key chain across two stores.
-
-### Running with no engine
-
-`RUNNER_ENGINE=none` (with `RUNNER_BACKEND=native`; anything else is `EngineNoneNeedsNative`) is a
-runner with no Dagger engine. It is a setting, not a detection: a runner that changed behaviour
-when the engine vanished would turn a restarting engine, which makes jobs wait, into failed jobs.
+Each job is checked before it starts (`Backend.unsupported`, `usable`). There is no other backend
+to send it to: a job that uses something native cannot do fails in "Set up job" with "this job
+cannot run on this runner: " and the first reason. `RUNNER_ENGINE=none` and
+`RUNNER_BACKEND=native` are still accepted and change nothing; the Dagger settings
+(`RUNNER_ENGINE=direct|cli`, `RUNNER_ENGINE_HOST`, `DAGGER_CMD`, `RUNNER_DAGGER_NESTING=true`,
+`RUNNER_BACKEND=dagger` and the rest) stop the runner at start-up, naming the setting.
 
 - **Start-up.** The native probe runs before the runner registers (`Backend.reprobe`), five tries
   with pauses doubling from 5 s. A machine that still cannot run native steps exits 4 with the
-  reason, which systemd and compose restart on. `RUNNER_DAGGER_NESTING=true` with `none` is a
-  configuration error.
-- **Pre-warm.** The native store is warmed instead of the engine (`loop.Warmer.onceNative`): the
-  default image's provisioning and the Zig cache seeds, under the locks a job uses, in a job
-  directory and cgroup of its own and through the memory gate. `RUNNER_PREWARM=before-listen`
-  finishes it before any runner polls (at most 15 minutes), so a machine added for scaling takes
-  jobs only once warm; `RUNNER_PREWARM=false` turns it off.
-- **Jobs.** A job native cannot run fails in "Set up job" with "this job needs the Dagger engine,
-  and this runner has none (RUNNER_ENGINE=none)" and the reason native gave. No `dagger` child is
-  started and no socket is dialled.
-- **Deploy.** `deploy/compose.engineless.yaml` over `compose.yaml` drops the engine service and
-  gives the runner what native needs ("Under `deploy/compose.yaml`", below).
+  reason, which systemd and compose restart on.
+- **Pre-warm.** The native store is warmed (`loop.Warmer.onceNative`): the default image's
+  provisioning and the Zig cache seeds, under the locks a job uses, in a job directory and cgroup
+  of its own and through the memory gate. `RUNNER_PREWARM=before-listen` finishes it before any
+  runner polls (at most 15 minutes), so a machine added for scaling takes jobs only once warm;
+  `RUNNER_PREWARM=false` turns it off.
+- **Deploy.** `deploy/compose.yaml` gives the runner what native needs ("Under
+  `deploy/compose.yaml`", below).
 
-**What still needs an engine**: whatever `Backend.unsupported` lists at the time, and nesting
-(`RUNNER_DAGGER_NESTING`, `dagger call` in a step) for good: a Dagger client needs an engine, and
-bundling one would undo the point. A pool that runs `dagger call` in steps keeps an engine.
+Nesting (`dagger call` in a step) is not offered: a Dagger client needs an engine, and bundling
+one would undo the point.
 
 ## Phases
 
-The design is described by the phases that built it. Each phase landed behind the knob with the
-default unchanged. Code comments cite these sections by phase ("docs/native-backend.md, P4").
+The design is described by the phases that built it. Each phase landed behind a knob, with Dagger
+still the default, until Dagger was removed. Code comments cite these sections by phase
+("docs/native-backend.md, P4").
 
-What still sends a job to Dagger is `Backend.unsupported`'s list, and "Set up job" names the
-reason: a machine whose probe fails; a job the runner does not vouch for, unless the runner is root
-and bounds its jobs (P5); a job that cannot get a cgroup ("Bounded jobs"); on a rootless runner,
-`services:`, `ports:`, a non-root image `USER` and the provisioned default image ("Rootless"); a
-container option, volume or port the native job does not carry out ("Job container options"); a
-Dockerfile feature the builder refuses, or a JavaScript action whose runtime cannot be pulled (P7);
-a service image given by an expression (P6); and nesting ("What still needs an engine").
+What still fails a job is `Backend.unsupported`'s list, and "Set up job" names the reason: a machine
+whose probe fails; a job the runner does not vouch for, unless the runner is root and bounds its
+jobs (P5); a job that cannot get a cgroup ("Bounded jobs"); on a rootless runner, `services:`,
+`ports:`, a non-root image `USER` and the provisioned default image ("Rootless"); a container
+option, volume or port the native job does not carry out ("Job container options"); a Dockerfile
+feature the builder refuses, or a JavaScript action whose runtime cannot be pulled (P7); a service
+image given by an expression (P6).
 
 ### P1: the sandbox
 
@@ -148,7 +139,7 @@ Steps run on the host's kernel, as containers do: a kernel bug is a breakout.
 
 #### Stopping a step
 
-A cancel, a `timeout-minutes` and a runner's stop take one route, `dagger.Watch`, which warns the
+A cancel, a `timeout-minutes` and a runner's stop take one route, `steps.Watch`, which warns the
 step before it kills it (#379), as GitHub's runner does (`ProcessInvoker.cs`: SIGINT, SIGTERM
 7500 ms later, the kill 2500 ms after that, not configurable).
 
@@ -170,7 +161,7 @@ step before it kills it (#379), as GitHub's runner does (`ProcessInvoker.cs`: SI
 Rootless is for tests and the laptop, off unless `RUNNER_NATIVE_ROOTLESS=1`. A user namespace maps
 the runner's user to root, with overlay's `userxattr` (Linux 5.11). Only one id is mapped and
 steps share the host's network, so `services:`, `ports:`, non-root image users and the
-provisioned default image go to Dagger. Per-job cgroups need a delegated cgroup:
+provisioned default image are refused. Per-job cgroups need a delegated cgroup:
 `systemd-run --user --scope -p Delegate=yes zig-runner ...` with `RUNNER_NATIVE_CGROUP=self`.
 
 Where AppArmor restricts unprivileged user namespaces
@@ -230,8 +221,6 @@ rootfs's fingerprint (`Store.rootfsFingerprint`).
 #### Running it
 
 ```
-RUNNER_BACKEND=native              # default dagger
-RUNNER_ENGINE=none                 # optional: no Dagger engine at all
 RUNNER_NATIVE_ROOTFS=              # optional; absolute
 RUNNER_NATIVE_STORE=/var/lib/zig-runner/native    # default as root
 RUNNER_NATIVE_SUBID_BASE=1900000000               # default; at least 100000
@@ -282,14 +271,14 @@ side by side.
   them is keyed or replayed. The price is cached steps, never a wrong replay.
 - **Publish** only a step that exited 0, holds no secret, OIDC token or run-specific value, and
   whose parent is stored. Failures are never replayed (#69). Logs over
-  `dagger.max_recorded_bytes` are not kept. A commit's checkout is a layer keyed on its script,
+  `steps.max_recorded_bytes` are not kept. A commit's checkout is a layer keyed on its script,
   never the token; a branch's fetch always runs. The upper is staged under `layers/.tmp-<key>-<n>`
   and published by one `renameat2(RENAME_NOREPLACE)`.
 - **A sync that fails fails closed**: nothing is renamed in, the step's result stands uncached, the
   job publishes nothing more, and its layers renamed since its last good sync are evicted at its
   end (Linux reports a write error once per descriptor, so a later success proves nothing).
-- **Replay** feeds the stored raw output and file commands through `Exec.collect`, as Dagger's
-  cached exec does, so the log is byte-identical by construction. Each hit is checked whole first
+- **Replay** feeds the stored raw output and file commands through `Exec.collect`, as a
+  step that runs does, so the log is byte-identical by construction. Each hit is checked whole first
   (`meta`'s lengths and sha256s); one that is not is evicted and runs again.
 - **Locks**: one flock per key while its exec runs, so two jobs sharing the store do not run one
   key at once; a shared flock on each layer a job uses until it ends. The protocol is
@@ -374,13 +363,13 @@ never gets a named volume, a host path or a published port.
 
 #### Cache volumes
 
-`native/volumes.zig` gives a job Dagger's cache volumes by name, path and rule (`set_up.cachesUsed`)
+`native/volumes.zig` gives a job its cache volumes by name, path and rule (`set_up.cachesUsed`)
 as directories under `volumes/<owner>/<repository>/<scope>/<name>[/<image>][/runner]`, bound into
 every step and in no layer. Each has an flock beside it, held for the job: shared (the default),
 locked (exclusive) or private (a fresh copy when busy). On a root runner a volume's files belong to
 an id range of their own (`Backend.volumeIdBase`) and each step sees them as its own ids through
 an idmapped mount, nosuid and nodev, the same in every slot. Zig's local cache rolls its
-generations with the Dagger backend's script; the Zig cache seed (minisign-verified, its tarball
+generations with a script of its own; the Zig cache seed (minisign-verified, its tarball
 checked against a pinned sha256) is built once per release, architecture and step user under
 `seeds/` and stacked as an image layer.
 
@@ -436,12 +425,11 @@ setting and no host tuning (#367):
 - **Several runners** sharing a parent ask for the same numbers. One with other settings only
   tightens down to what is in use; what stands is kept and said. Runners with different parents
   (each `RUNNER_NATIVE_CGROUP=self`) cannot see each other: give them one parent or a slice.
-- **A job that cannot be bounded is refused**: it goes to Dagger, or fails with
-  `RUNNER_ENGINE=none`, unless `RUNNER_NATIVE_CGROUP=none` accepts the risk ("Set up job" then
-  says UNBOUNDED). A root runner at the root of a cgroup namespace (a container) acts as `self`;
-  Docker needs `privileged: true` or `writable-cgroups=true` for that.
-- **The total does not cover a Dagger engine** beside the jobs. On a machine shared with one, set
-  `RUNNER_NATIVE_MEMORY_TOTAL_MB` or cap the engine lower.
+- **A job that cannot be bounded is refused**: it fails, unless `RUNNER_NATIVE_CGROUP=none` accepts
+  the risk ("Set up job" then says UNBOUNDED). A root runner at the root of a cgroup namespace (a
+  container) acts as `self`; Docker needs `privileged: true` or `writable-cgroups=true` for that.
+- **The total does not cover other services** beside the jobs. On a machine shared with them, set
+  `RUNNER_NATIVE_MEMORY_TOTAL_MB` lower.
 
 `native/cgroup.zig` puts each step's helper into the job's cgroup before anything else
 (`sandbox.joinCgroup`), keeps the cgroup between steps, and kills (`cgroup.kill`) and removes it
@@ -533,16 +521,16 @@ Not done: rootless untrusted jobs (a userspace network stack and subordinate ids
 - **Stopped** in "Stop containers", all at once, then each one's output printed. However the job
   ends, `Backend.deinit` stops them first.
 - **Images** come from P3's pull with the service's `credentials:`. An image given by an expression
-  goes to Dagger. Service `options:` the native path does not carry out are logged and ignored, as
-  on Dagger; service `volumes:` too.
+  fails the job. Service `options:` the native path does not carry out are logged and ignored;
+  service `volumes:` too.
 - **One port space per job**: services and steps share the job's loopback, so two services on one
   port cannot both run. On GitHub each container has its own.
 
 ### Job container options
 
 `native/container_options.zig` reads a `container:` job's `options:`. A native job carries out or
-accepts only the flags below. Any other flag, a stray word, or an expression sends the job to
-Dagger, naming the flag in "Set up job" (Dagger drops it, and says so).
+accepts only the flags below. Any other flag, a stray word, or an expression fails the job,
+naming the flag in "Set up job".
 
 | Flag | Native job |
 |---|---|
@@ -559,7 +547,7 @@ Dagger, naming the flag in "Set up job" (Dagger drops it, and says so).
 | `-c`/`--cpu-shares` | The job's `cpu.weight`, converted as systemd does (1024 is 100), not as runc does. |
 | `--cpuset-cpus`, `--cpuset-mems` | The job's `cpuset`, checked against what the kernel gives it. |
 | `--privileged`, `--cap-add`, `--cap-drop`, `--security-opt`, `--device`, `--userns`, `--network`, `--pid`, `--ipc`, `--uts`, `--cgroup-parent`, `--cgroupns`, `--sysctl`, `--runtime`, `--gpus` | Never native: each asks for more than the sandbox grants. |
-| Everything else | Refused (Dagger, which drops it). |
+| Everything else | Refused. |
 
 The cpu and cpuset flags need the controllers delegated to the job's parent; where they are not,
 the native set-up fails with the reason and the job never runs natively without its limit.
@@ -567,7 +555,7 @@ the native set-up fails with the reason and the job never runs natively without 
 **`volumes:`** (read as GitHub's runner reads them):
 
 - **Anonymous** (`- /data`): a directory of the job's filesystem, made by the base, there for every
-  step, gone with the job. `:ro` is refused (Dagger).
+  step, gone with the job. `:ro` is refused.
 - **Named** (`- cache:/cache[:ro]`): a directory under
   `volumes/<owner>/<repository>/<scope>/named/<name>`, bound into every step, kept between jobs,
   filled from the image only when new, held shared by each job, idmapped as a cache volume. Trusted
@@ -583,15 +571,14 @@ the native set-up fails with the reason and the job never runs natively without 
   `nobody` to the job. A filesystem that cannot be idmapped fails the step unless
   `RUNNER_NATIVE_HOST_PATHS_UNMAPPED=true`. Root runners and trusted jobs only. Step caching is off.
 
-Also refused (Dagger): one name at two targets or two volumes at one target; a target that is
+Also refused: one name at two targets or two volumes at one target; a target that is
 relative, has `..`, is `/`, is under `/proc`, `/sys` or `/dev`, or is one the runner mounts itself
 (`/__w`, `/__t`, `/__e`, `/github/home`, `/github/workflow`, `/var/run/docker.sock`); a source that
 is not a Docker volume name (`[a-zA-Z0-9][a-zA-Z0-9_.-]+`); an expression in the list; and a named
 volume the job's `services:` also list. A volume over the workspace, `RUNNER_TEMP` or a cache
 volume's mount fails the job, naming both.
 
-A refused host path or port fails the job natively rather than going to Dagger, which would ignore
-it and run the job without it.
+A refused host path or port fails the job rather than running it without that path or port.
 
 **`ports:`** (on a root runner, `native/publish.zig`, `-p` grammar): a relay of the runner's binds
 the host's address and port, then joins the job's namespace and becomes the job's `nobody` with
@@ -611,7 +598,7 @@ differ from Docker on purpose:
   runner's own endpoints' ports.
 - **Bounded**: 64 ports, non-blocking connects, idle connections closed after 5 minutes
   (`RUNNER_NATIVE_PORT_IDLE_TIMEOUT`), UDP clients capped per second.
-- Untrusted jobs publish nothing; ranges, IPv6, `sctp` and rootless runners go to Dagger.
+- Untrusted jobs publish nothing; ranges, IPv6, `sctp` and rootless runners are refused.
 
 ### Job priority (#549)
 
@@ -634,12 +621,12 @@ from a dead runner is cleared by the next job.
 layer of the container's own, with the workspace, `/github/home`, `/github/file_commands` and
 `/github/workflow` bound in from the job's overlay, as GitHub binds them. The command starts as
 `docker run` starts it, as root, in the job's network. The env, inputs and file commands are the
-Dagger path's shared code. A non-root image `USER` gets the shares through idmapped layers
-(`sandbox.jobView`) that swap the job's user with the image's, so nothing is copied or chowned.
-An image that cannot be pulled, a `USER` the image's /etc/passwd or /etc/group lacks or that lies
-past the job's 65536 ids, and a non-root `USER` on a rootless runner go to Dagger. A secret in
-`with: args` is on the action's command line, readable in `/proc/<pid>/cmdline` as on GitHub and
-Dagger: secrets belong in `env:`.
+shared steps code (`runner/src/steps/`). A non-root image `USER` gets the shares through idmapped
+layers (`sandbox.jobView`) that swap the job's user with the image's, so nothing is copied or
+chowned. An image that cannot be pulled, a `USER` the image's /etc/passwd or /etc/group lacks or
+that lies past the job's 65536 ids, and a non-root `USER` on a rootless runner fail the job. A
+secret in `with: args` is on the action's command line, readable in `/proc/<pid>/cmdline` as on
+GitHub: secrets belong in `env:`.
 
 **The Dockerfile builder** (`native/dockerfile.zig`). `parse` reads a Dockerfile as Docker does;
 `plan` evaluates each instruction into the image's config and a key,
@@ -654,7 +641,7 @@ Supported: multi-stage builds and `COPY --from`, wildcards, `.dockerignore`, `AD
 URL, heredocs, `SHELL`, `--chown`, `--chmod`, `--link`, `FROM scratch`, `FROM --platform` the
 runner's own. Not: `ADD` of an archive or git repository, `ONBUILD`, `RUN --mount`/`--network`,
 `COPY --parents`/`--exclude`, a heredoc script that starts `#!`, an escape directive other than
-`\`, a `RUN` as a non-root user, another platform. Those go to Dagger, or fail with no engine.
+`\`, a `RUN` as a non-root user, another platform. Those fail the job.
 
 `ADD <url>` is fetched on the host's network, so the address is checked on every connect and
 redirect: loopback, link-local, cloud metadata addresses, the job subnet and Docker bridges are
@@ -675,13 +662,12 @@ jitter, within a 180 s budget per job; never a 404, refused credentials or a cut
 retry a `##[warning]` in the log. git ends a transfer under 1 KB/s for 30 s. The built-in checkout
 is retried the same way.
 
-**JavaScript actions** run through the Dagger path's own code (`js.zig`); the runtime
+**JavaScript actions** run through the shared steps code (`steps/js.zig`); the runtime
 (`oven/bun` or `node`, a musl build in a musl image) comes from P3's pull and is bound read-only,
 nosuid, nodev.
 
-**Local actions** are judged from the job's commit (a blobless fetch, only `action.yml` and the
-Dockerfile read). With `RUNNER_ENGINE=none` each local action is judged by its own step, from the
-workspace as earlier steps left it. A Dockerfile action is built from a view of the job's layers.
+**Local actions** are judged by their own step, from the workspace as earlier steps left it. A
+Dockerfile action is built from a view of the job's layers.
 
 **Images with no git** (`native/tarball.zig`): when git is missing in the job's image, the checkout
 and action fetches use the repository's tarball, downloaded by the runner (the token to the first
@@ -733,7 +719,8 @@ on purpose.
 ### P9: Pi validation, then the decision
 
 Run the full pool natively on the Pi (aarch64) and the laptop: real workloads, hostile-job tests,
-cache growth, the memory gate. Then retire Dagger or keep the hybrid, by the criterion below.
+cache growth, the memory gate. Then retire Dagger or keep the hybrid, by the criterion below. Dagger
+was retired (2026-12).
 
 ## Revert criterion
 

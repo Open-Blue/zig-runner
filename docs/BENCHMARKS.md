@@ -3,8 +3,9 @@
 Measured on the reference machine, **razorbill**, except where a section says otherwise:
 
 - a Raspberry Pi 5 with 8 GB of memory and a 117 GB SD card, which also runs other home services
-- the Dagger engine v0.21.10 in Docker, capped at 3 CPUs and 4 GB, with its cache capped at 20 GB
-  ([`deploy/engine.json`](../deploy/engine.json))
+- for the sections before the Dagger backend's removal (2026-12), the Dagger engine v0.21.10 in
+  Docker, capped at 3 CPUs and 4 GB, with its cache capped at 20 GB (`deploy/engine.json`, removed
+  with it: `git show af149d6f:deploy/engine.json`)
 
 If a fast machine were the yardstick, a slow design could pass. Measuring on a Pi keeps the fixed
 costs visible. The harnesses live in the companion `runner-bench` repository. Older measurements,
@@ -42,8 +43,8 @@ to stop, and the engine needs longer.
 | `docker stop -t 300` | clean stop in 21.6 s, no wipe; re-run 3 s from cache |
 | Engine recreated with `--stop-timeout 80` | no wipe; re-run 3 s from cache |
 
-The engine now gets 80 s (`stop_grace_period` in [`deploy/compose.yaml`](../deploy/compose.yaml)),
-under the 90 s at which systemd kills Docker itself during a shutdown.
+The engine then got 80 s (`stop_grace_period` in `deploy/compose.yaml`), under the 90 s at which
+systemd kills Docker itself during a shutdown. The engine is gone since the Dagger backend's removal.
 
 ## Installing Zig
 

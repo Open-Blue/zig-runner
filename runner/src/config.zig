@@ -91,8 +91,9 @@ const removed_settings = [_]struct {
 
 /// The first removed Dagger setting in `environ` or `args` (as `Config.load` reads them), or null.
 pub fn removedSetting(environ: *const std.process.Environ.Map, args: []const [:0]const u8) ?Removed {
+    // An empty variable asks for nothing: `VAR=` in an env file or compose clears it.
     for (removed_settings) |r| if (environ.get(r.env)) |v| {
-        if (!passes(r.passes, v)) return .{ .setting = r.env, .value = v };
+        if (v.len > 0 and !passes(r.passes, v)) return .{ .setting = r.env, .value = v };
     };
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -1023,6 +1024,10 @@ test "a Dagger backend setting is refused by name, from the environment or a fla
     try env.put("RUNNER_BACKEND", "native");
     try env.put("RUNNER_DAGGER_NESTING", "false");
     try std.testing.expect(removedSetting(&env, &.{ "runner", "--engine=none", "--backend", "native" }) == null);
+    // A variable set empty is cleared, not set (compose's `RUNNER_ENGINE_HOST: ""`).
+    try env.put("RUNNER_ENGINE_HOST", "");
+    try env.put("DAGGER_CMD", "");
+    try std.testing.expect(removedSetting(&env, &.{"runner"}) == null);
     // Anything that asks for Dagger is named.
     const cases = [_]struct { name: []const u8, value: []const u8 }{
         .{ .name = "RUNNER_ENGINE", .value = "direct" },
