@@ -6,7 +6,7 @@
 #
 #   sudo .github/scripts/apt-pinned.sh [apt-get options] PACKAGE=VERSION...
 #
-# APT_SH replaces apt.sh (apt-pinned-test.sh).
+# APT_SH replaces apt.sh, to try it against a fake.
 set -uo pipefail
 
 apt_sh=${APT_SH:-$(dirname "$0")/apt.sh}
