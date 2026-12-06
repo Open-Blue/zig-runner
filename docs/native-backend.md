@@ -104,7 +104,12 @@ On a root runner, each step runs:
   (Linux 5.19), not copied per range.
 - **In a network namespace of the job's own**, shared by its steps and services: its own `lo` and
   ports, a veth on the runner's bridge `zr0` (`RUNNER_NATIVE_SUBNET`, default 10.211.0.0/16, refused
-  when it overlaps a host route), NAT out. The job reaches nothing on the host (`input` drops
+  when it overlaps a host route), NAT out to the internet but not to the networks around the host:
+  `forward` drops what a job sends to the private ranges (10/8, 172.16/12, 192.168/16, the shared
+  100.64/10 a tailnet uses, link-local 169.254/16 with cloud metadata), so a job reaches no router,
+  NAS or other machine on the LAN, unless `RUNNER_NATIVE_EGRESS_ALLOW` names it (prefixes; every
+  runner on a host must agree). Its nameservers and the Gitea or Forgejo instance the runner serves
+  stay reachable wherever they are. The job reaches nothing on the host (`input` drops
   whatever comes from `zr0` and is not a reply) and nothing reaches the job unasked (`output` and
   `forward` drop what goes to `zr0` and is not a reply). Jobs cannot reach each other: each port is
   isolated (`IFLA_BRPORT_ISOLATED`), a per-slot bridge table pins the job's IPv4 address and MAC
@@ -228,6 +233,7 @@ RUNNER_NATIVE_ROOTFS=              # optional; absolute
 RUNNER_NATIVE_STORE=/var/lib/zig-runner/native    # default as root
 RUNNER_NATIVE_SUBID_BASE=1900000000               # default; at least 100000
 RUNNER_NATIVE_SUBNET=10.211.0.0/16                # default; a prefix of 8 to 23 bits
+RUNNER_NATIVE_EGRESS_ALLOW=                       # default; private prefixes jobs may reach
 RUNNER_NATIVE_STORE_MAX_MB=10240                  # the layer store's cap (P2)
 RUNNER_NATIVE_VOLUMES_MAX_MB=16384                # the cache volumes' cap, 0 for none ("Eviction")
 RUNNER_NATIVE_IMAGES_MAX_MB=8192                  # images', rootfs' and seeds' cap ("Eviction")
