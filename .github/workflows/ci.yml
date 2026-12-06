@@ -134,26 +134,11 @@ jobs:
             changie batch auto --dry-run >/dev/null
           fi
 
-      # The busybox the runner puts into job containers (runner/src/steps.zig), pinned by digest:
-      # checked to be a pullable multi-arch index (amd64 and arm64) with the applets Docker actions,
-      # services and output keys use, so a busybox update, or a re-wrapped literal,
-      # fails here, not on a runner. Docker Hub is asked anonymously from GitHub's shared addresses:
-      # only a fetch that fails (exit 75) is tried again, twice, after a pause, as for zizmor.
-      - name: busybox's pin
-        run: |
-          for attempt in 1 2 3; do
-            status=0
-            .github/scripts/busybox-pin.sh || status=$?
-            ((status == 75 && attempt < 3)) || exit "$status"
-            echo "::warning::busybox-pin.sh could not reach Docker Hub (attempt $attempt of 3): trying again"
-            sleep $((attempt * 15))
-          done
-
       # The default job image (runner/src/steps.zig), the shared base of every job, pinned by
       # digest: checked to be a multi-arch index (amd64 and arm64) whose bytes hash to the pin, so
       # an ubuntu update, or a re-wrapped literal, fails here, not on a runner. Asked
       # of Docker Hub's registry API anonymously, with curl: only a fetch that fails (exit 75) is
-      # tried again, twice, after a pause, as for busybox.
+      # tried again, twice, after a pause, as for zizmor.
       - name: ubuntu's pin
         run: |
           for attempt in 1 2 3; do
@@ -383,8 +368,8 @@ jobs:
       # runners, whose cache always starts empty, without `zig build` (zig-test.sh); on the
       # project's own, whose cache is kept, through it, as developers build. On the Pi (ARM64),
       # -j1 compiles the tests and the runner one after the other: together they peak at about
-      # 1.7 GB, one at a time about 1 GB, so two jobs fit under the engine's 4 GB cap instead of
-      # queueing behind its memory gate. Each job takes about 25 s longer, and the pool finishes
+      # 1.7 GB, one at a time about 1 GB, so two jobs fit at once instead of queueing behind the
+      # memory gate. Each job takes about 25 s longer, and the pool finishes
       # about 38% more of them. The tests' output is only text to this job, never its workflow
       # commands: the native backend's tests write `##[error]` lines into their jobs' logs (the
       # process and memory limits), which would otherwise become this job's annotations
@@ -685,13 +670,12 @@ jobs:
 
   # The end-to-end suite (.github/scripts/e2e.sh): the runner built from this change serves
   # runner-bench's e2e workflows (Open-Blue/runner-bench, e2e.yml and e2e-cancel.yml) on GitHub's
-  # runner, through GitHub's broker and a real Dagger engine, once on Dagger and once native, and
-  # the suite checks the jobs, their steps and their logs through the API: a script installing into
-  # the tool cache (v0.22.0 broke that), a service, a docker:// step, a JavaScript action, the file
-  # commands, a masked secret, a cancelled run, and a rerun replayed from the step cache. The tests
-  # run every step against a fake engine session; this is the only check before a merge of the real
-  # thing, which otherwise first ran on prod. Each job's times on both backends go to the
-  # e2e-timings artifact.
+  # runner, through GitHub's broker and the native backend's real sandbox, and the suite checks the
+  # jobs, their steps and their logs through the API: a script installing into the tool cache
+  # (v0.22.0 broke that), a service, a docker:// step, a JavaScript action, the file commands, a
+  # masked secret, a cancelled run, and a rerun replayed from the step cache. The tests run steps
+  # against a fake exec; this is the only check before a merge of the real thing, which otherwise
+  # first ran on prod. Each job's times go to the e2e-timings artifact.
   #
   # Everything on runner-bench is done as the GitHub App zig-runner-e2e (installed there only):
   # the runner registers its just-in-time runners with its key, under a label of this run's own,
@@ -703,9 +687,9 @@ jobs:
     name: End to end
     if: github.event_name != 'push'
     runs-on: ubuntu-26.04
-    # Setup takes about 4 minutes, a pass 2 to 3, and the whole job 5 to 10; the limit is what a hang
-    # costs. The two passes' step limits below (11 and 12 minutes) are their worst cases, so that a
-    # hang ends in a step with its own message, and the log steps after it still run.
+    # Setup takes about 4 minutes, the pass 2 to 3, and the whole job 5 to 10; the limit is what a
+    # hang costs. The pass's step limit below (12 minutes) is its worst case, so that a hang ends in
+    # a step with its own message, and the log steps after it still run.
     timeout-minutes: 30
     environment: e2e
     env:
@@ -739,13 +723,6 @@ jobs:
             echo "run=true" >>"$GITHUB_OUTPUT"
           fi
 
-      # Pulled and started in the background, while Zig installs and the runner compiles.
-      - name: Start the engine
-        if: steps.go.outputs.run == 'true'
-        run: |
-          mkdir -p "$RUNNER_TEMP/e2e"
-          nohup .github/scripts/e2e.sh engine >"$RUNNER_TEMP/e2e/engine.log" 2>&1 &
-
       - name: Install Zig
         if: steps.go.outputs.run == 'true'
         run: .github/scripts/install-zig.sh
@@ -763,11 +740,13 @@ jobs:
         if: steps.go.outputs.run == 'true'
         run: .github/scripts/e2e.sh build "$RUNNER_TEMP/zig-runner"
 
-      # The native pass's rootfs (apt in a container, about a minute), in the background: done
-      # while the Dagger pass runs (when it does), before the native one, which waits for it.
+      # The rootfs (apt in a container, about a minute), in the background while the token and key
+      # are made; the pass waits for it.
       - name: Make the native rootfs
         if: steps.go.outputs.run == 'true'
-        run: nohup .github/scripts/e2e.sh rootfs "$RUNNER_TEMP/zig-runner" >"$RUNNER_TEMP/e2e/rootfs.log" 2>&1 &
+        run: |
+          mkdir -p "$RUNNER_TEMP/e2e"
+          nohup .github/scripts/e2e.sh rootfs "$RUNNER_TEMP/zig-runner" >"$RUNNER_TEMP/e2e/rootfs.log" 2>&1 &
 
       # What the suite needs on runner-bench, and nothing else the App may do.
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -788,35 +767,6 @@ jobs:
           KEY: ${{ secrets.E2E_GH_APP_PRIVATE_KEY }}
         run: (umask 077 && printf '%s\n' "$KEY" >"$RUNNER_TEMP/e2e-app.pem")
 
-      - name: End to end on Dagger
-        id: e2e_dagger
-        # Not on a pull request or in the merge queue, where it cost a pass of about four runner
-        # minutes for a result that gated nothing; the native pass is the check there. This job
-        # does not run on a push to main or on a schedule either, so the step runs only if one of
-        # those events is ever added to it; the Dagger backend is run end to end every night by
-        # analysis.yml's "ThreadSanitizer, end to end" (the same suite, a ThreadSanitizer build).
-        if: ${{ steps.go.outputs.run == 'true' && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
-        # Reported, not a gate: on GitHub's runner the engine is slow enough that the cancel check and
-        # the suite's limit fail jobs that are right (#484 and #481 left the merge queue so, with the
-        # native pass green and main green). The default backend is still Dagger, so it keeps being
-        # run; it goes with the Dagger backend.
-        continue-on-error: true
-        # Worst case: the engine's wait 180 s, the suite 300 s and the reads after it 90 s, stop 35 s.
-        timeout-minutes: 11
-        env:
-          GH_APP_ID: ${{ vars.E2E_GH_APP_ID }}
-          E2E_GH_TOKEN: ${{ steps.app.outputs.token }}
-          E2E_ZIG_RUNNER_REF: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          label="e2e-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-dagger"
-          GH_APP_PRIVATE_KEY_FILE="$RUNNER_TEMP/e2e-app.pem" .github/scripts/e2e.sh start "$RUNNER_TEMP/zig-runner" dagger "$label"
-          status=0
-          .github/scripts/e2e.sh check "$label" dagger || status=$?
-          .github/scripts/e2e.sh stop
-          exit "$status"
-
-      # Run whatever Dagger's pass found, when it ran, so one run shows both. The engine is still
-      # started: the native backend hands some jobs to Dagger.
       - name: End to end, native
         if: ${{ !cancelled() && steps.go.outputs.run == 'true' }}
         # Worst case: the rootfs's wait 240 s, the suite 300 s and the reads after it 90 s, stop 35 s.
@@ -827,19 +777,18 @@ jobs:
           E2E_ZIG_RUNNER_REF: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           label="e2e-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-native"
-          GH_APP_PRIVATE_KEY_FILE="$RUNNER_TEMP/e2e-app.pem" .github/scripts/e2e.sh start "$RUNNER_TEMP/zig-runner" native "$label"
+          GH_APP_PRIVATE_KEY_FILE="$RUNNER_TEMP/e2e-app.pem" .github/scripts/e2e.sh start "$RUNNER_TEMP/zig-runner" "$label"
           status=0
-          .github/scripts/e2e.sh check "$label" native || status=$?
+          .github/scripts/e2e.sh check "$label" || status=$?
           .github/scripts/e2e.sh stop
           exit "$status"
 
       # The runner masks the jobs' secrets in its own log; any token-shaped string is masked again.
       # The jobs' own workflow commands in it (`##[error]`, `::add-mask::`) are only text here.
       - name: The runner's log, on a failure
-        # The Dagger pass does not fail the job (`continue-on-error`), so its failure is asked for.
-        if: ${{ (failure() || steps.e2e_dagger.outcome == 'failure') && steps.go.outputs.run == 'true' }}
+        if: ${{ failure() && steps.go.outputs.run == 'true' }}
         run: |
-          for f in "$RUNNER_TEMP"/e2e/engine.log "$RUNNER_TEMP"/e2e/rootfs.log "$RUNNER_TEMP"/e2e/runner-*.log; do
+          for f in "$RUNNER_TEMP"/e2e/rootfs.log "$RUNNER_TEMP"/e2e/runner-*.log; do
             [ -e "$f" ] || continue
             stop="e2e-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
             echo "::group::$(basename "$f")"

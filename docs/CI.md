@@ -85,16 +85,13 @@ The GitHub client's tests run over real connections to a local server
 ### End to end
 
 "End to end" (`.github/scripts/e2e.sh`) runs the runner built from the pull request for real, on a
-hosted runner. It starts the pinned Dagger engine as `deploy/compose.yaml` does, registers
-just-in-time runners on the private `Open-Blue/runner-bench` under a label of the run's own,
+hosted runner. It registers just-in-time runners on the private `Open-Blue/runner-bench` under a label of the run's own,
 dispatches that repository's `e2e.yml` and `e2e-cancel.yml`, and checks the jobs, steps and logs
 through GitHub's API: a script installing into the tool cache, a service, a `docker://` step, a
 JavaScript action, the file commands, a masked secret, a cancelled run, and a rerun replayed from
-the step cache. On a pull request and in the merge queue it runs with `RUNNER_BACKEND=native` only
-(the engine is still started, since native hands some jobs to Dagger); the Dagger pass, which is
-reported rather than a gate, is not run there. The nightly `analysis` run's "ThreadSanitizer, end to
-end" runs the same suite on both backends. Each pass leaves its queue and run times in the
-`e2e-timings` artifact.
+the step cache. The nightly `analysis` run's "ThreadSanitizer, end to end" runs the same suite with a
+runner built under ThreadSanitizer. Each job's queue and run times go to the `e2e-timings`
+artifact.
 
 Everything on runner-bench is done as the GitHub App `zig-runner-e2e`, whose key is the `e2e`
 environment's secret. A pull request from a fork doesn't get it, so the job skips its steps and
@@ -106,7 +103,7 @@ against a pool from `main`: `.github/scripts/e2e.sh check <its label>`, with gh 
 "Live gitea" and "Live forgejo" (`.github/scripts/forge-live.sh`) run the Gitea and Forgejo support
 against a real instance of each, on a hosted runner, with no secrets: a throwaway instance (a
 container, published on the VM's own address, its default actions URL its own), the runner built from
-the pull request in a privileged container with a memory limit (native backend, no engine), and
+the pull request in a privileged container with a memory limit, and
 five workflows, in `forge-live-workflows.sh`, dispatched through the instance's API and read back
 from its run list. They check `uses:` as Gitea's model reads it (a bare `owner/repo@ref`, `self:`, an
 absolute URL, a directory of the repository, `$/path`), the variables the instance's own runner sets
@@ -149,7 +146,7 @@ Dependabot proposes updates to the actions the workflows use, the base images in
 `runner/Dockerfile`, and the network library's crates (`runner/rust/zr-net`), weekly. The rest is
 updated by hand: Zig, the vendored C (`vendor-zstd.sh`, `vendor-zlib-ng.sh`), the tools CI installs
 by pinned checksum (changie, checksec, gitleaks, hadolint, shfmt, ZLint, the Rust toolchain), zizmor's
-hashes, and the image digests in `runner/src` (busybox, ubuntu, the JavaScript runtimes). Each has a
+hashes, and the image digests in `runner/src` (ubuntu, the JavaScript runtimes). Each has a
 check in CI that fails until a changed pin and its checksum agree.
 
 ### security
@@ -246,9 +243,7 @@ The workflows are written to be hard to turn against the repository.
   release's own jobs can publish: pull requests' and the merge queue's checks have read access
   alone ("Image" scans and builds; "Image (publish)", on a tag, pushes and attests).
 - **Pinned inputs.** Actions are pinned by commit and images by digest, not by tag, which their
-  owner can move. That covers BuildKit and its SBOM scanner, the busybox the runner puts into job
-  containers (`runner/src/steps.zig`, a multi-arch index digest checked by
-  `.github/scripts/busybox-pin.sh`), the JavaScript runtimes for actions (`oven/bun` and `node`,
+  owner can move. That covers BuildKit and its SBOM scanner, the JavaScript runtimes for actions (`oven/bun` and `node`,
   `runner/src/steps/js.zig`), and the job base image `ubuntu:24.04` (`RUNNER_IMAGE`, checked by
   `.github/scripts/ubuntu-pin.sh`). The packages provisioning installs come from the Ubuntu archive
   on the day they are installed, and the pre-warm logs their fingerprint. Where one is pinned
@@ -259,9 +254,7 @@ The workflows are written to be hard to turn against the repository.
   and `RUNNER_PROVISIONED_IMAGE=false` never pulls it. zizmor is installed
   from PyPI by hash. GitHub's expression test cases are pinned by commit, the Rust crates by `Cargo.lock`'s checksums. Zig, changie,
   checksec, gitleaks and the Rust toolchain are checked against pinned checksums before they run;
-  a new version fails until its checksums are updated ("Dependencies", above). The one
-  exception is the Dagger engine in `deploy/compose.yaml`, pinned by tag and held on purpose: the
-  runner speaks one engine version's protocol, and a new engine starts with an empty cache.
+  a new version fails until its checksums are updated ("Dependencies", above).
 - **Verifiable releases.** Every binary and image has a signed provenance attestation saying which
   workflow built it from which commit. Check a binary built by `release.yml`
   from its tag on GitHub's own runners:
@@ -278,7 +271,7 @@ The workflows are written to be hard to turn against the repository.
   besides the runner's own), attested too, and both attestations' bundles for checking offline
   (`--bundle zig-runner.provenance.intoto.jsonl`; `zig-runner.provenance.jsonl` up to v0.28.1). A
   release is published only once all of it is attached.
-- **Hardened binaries.** The runner runs as root on prod and parses what GitHub, the engine and
+- **Hardened binaries.** The runner runs as root on prod and parses what GitHub, registries and
   jobs send it, so its binaries are hard to exploit, and the release checks that they are before
   publishing them. Both are static position-independent executables (`runner/build.zig`'s `pie`,
   on by default, so `zig build`, the image and the release make the same binary), loaded at a

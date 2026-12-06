@@ -7,8 +7,8 @@
 #   2. Zig, from install-zig.sh: pinned, checked against ziglang.org's published checksum
 #   3. `zig build -Doptimize=ReleaseSafe` in runner/, the README's own command
 #   4. the native tests as root, ZIG_RUNNER_REQUIRE_NATIVE=1 (CI's "Native tests as root", both parts)
-#   5. a real job through the built binary: `--exec-job` on a saved job, native backend, no Dagger
-#      engine, so it needs no credentials, no Docker and no GitHub (it pulls ubuntu:24.04 itself)
+#   5. a real job through the built binary: `--exec-job` on a saved job, so it needs no
+#      credentials, no Docker and no GitHub (it pulls ubuntu:24.04 itself)
 #   6. optionally, a runner registered with GitHub (below)
 #
 # Run it as root, from a checkout of the commit to test (`git clone` it first, so it is the clean
@@ -19,7 +19,7 @@
 # Settings:
 #   FRESH_INSTALL_WORK        where the Zig tarball and the job's files go (default /var/tmp/zig-runner-fresh)
 #   FRESH_INSTALL_STORE       the native store (default /var/lib/zig-runner-fresh/store). Keep it under
-#                             root-owned directories, or the job stage falls back to Dagger and fails.
+#                             root-owned directories, or the job stage fails.
 #   FRESH_INSTALL_SKIP_TESTS  1: skip step 4 (the build and the job still run)
 #   FRESH_INSTALL_LIFT_APPARMOR
 #                             1: set kernel.apparmor_restrict_unprivileged_userns=0 for the run and
@@ -116,8 +116,8 @@ do_tests() {
 }
 
 # The job a runner is handed (an `acquirejob` response), as small as one can be: two script steps.
-# The github context is a push to main, which the trust settings below vouch for, so the steps run
-# in the native sandbox and not (as an untrusted job would) in Dagger.
+# The github context is a push to main, which the trust settings below vouch for: a job the runner
+# does not vouch for fails.
 write_job() {
 	cat >"$work/job.json" <<'JSON'
 {"plan":{"planId":"fresh-install"},"jobId":"fresh-install",
@@ -135,13 +135,13 @@ JSON
 do_job() {
 	write_job
 	mkdir -p "$store"
-	# The native backend, no engine (docs/native-backend.md), and the trust a runner needs to run a
-	# job natively. RUNNER_NATIVE_STORE keeps the pulled image and layers under root-owned directories.
-	env RUNNER_BACKEND=native RUNNER_ENGINE=none RUNNER_NATIVE_STORE="$store" \
+	# The trust a runner needs to run a job (docs/native-backend.md). RUNNER_NATIVE_STORE keeps the
+	# pulled image and layers under root-owned directories.
+	env RUNNER_NATIVE_STORE="$store" \
 		RUNNER_TRUSTED_REFS=refs/heads/main RUNNER_TRUSTED_EVENTS=push \
 		"$root/runner/zig-out/bin/runner" --exec-job "$work/job.json" 2>&1 | tee "$work/job.out"
 	grep -q '^job succeeded' "$work/job.out"
-	# Not a run that quietly went through Dagger instead.
+	# "Set up job" says where it ran.
 	grep -q 'Engine: native' "$work/job.out"
 	grep -q 'fresh-install-job-ok' "$work/job.out"
 }
@@ -155,7 +155,7 @@ do_register() {
 	local label seconds=${FRESH_INSTALL_REGISTER_SECONDS:-90}
 	label=fresh-install-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 	echo "registering with label $label for $seconds s; dispatch a job with runs-on: [self-hosted, $label]"
-	env RUNNER_BACKEND=native RUNNER_ENGINE=none RUNNER_NATIVE_STORE="$store" RUNNER_COUNT=1 \
+	env RUNNER_NATIVE_STORE="$store" RUNNER_COUNT=1 \
 		RUNNER_LABELS="self-hosted,linux,$label" RUNNER_NAME_PREFIX=fresh \
 		RUNNER_TRUSTED_REFS=refs/heads/main RUNNER_TRUSTED_EVENTS=push,workflow_dispatch \
 		timeout -s TERM "$seconds" "$root/runner/zig-out/bin/runner" 2>&1 | tee "$work/register.out" || true

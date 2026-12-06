@@ -11,7 +11,8 @@
 # the runner's build needs Rust and Zig (docs/rust-net.md), neither of which an Alpine stage has.
 # deploy/compose.yaml pulls the published image.
 #
-# Steps run in the Dagger engine, not here; deploy/compose.yaml runs the two together.
+# Jobs run on the native backend inside this container: deploy/compose.yaml gives it the
+# privileges, network, cgroup and store volume that needs (docs/native-backend.md).
 
 # Pinned by digest, which a moved tag cannot change; Dependabot moves the pin.
 FROM --platform=$BUILDPLATFORM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS certs
