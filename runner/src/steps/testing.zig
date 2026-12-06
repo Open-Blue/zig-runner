@@ -223,19 +223,15 @@ pub const FakeExec = struct {
         hold: bool = false,
     };
 
-    pub fn testExec(f: *FakeExec) Backend.TestExec {
-        return .{ .ptr = f, .runFn = run, .abortFn = abort };
-    }
-
-    fn run(
-        ptr: *anyopaque,
+    /// A job's exec (`Backend.Config.test_exec`).
+    pub fn run(
+        f: *FakeExec,
         arena: Allocator,
         argv: []const []const u8,
         env: []const []const u8,
         layer: []const u8,
         out: sandbox.Output,
     ) anyerror!sandbox.Ended {
-        const f: *FakeExec = @ptrCast(@alignCast(ptr));
         const script = if (argv.len == 3 and std.mem.eql(u8, argv[1], "-c"))
             argv[2]
         else
@@ -306,8 +302,8 @@ pub const FakeExec = struct {
         return rest[1..end];
     }
 
-    fn abort(ptr: *anyopaque) bool {
-        const f: *FakeExec = @ptrCast(@alignCast(ptr));
+    /// Stops the exec under way (`Backend.abort`); false when none is holding.
+    pub fn abort(f: *FakeExec) bool {
         if (!f.holding.load(.acquire)) return false;
         _ = f.aborted.fetchAdd(1, .acq_rel);
         return true;
@@ -358,7 +354,7 @@ pub fn runFaked(
     });
     try tmp.dir.writeFile(io, .{ .sub_path = "rootfs/etc/group", .data = "root:x:0:\nrunner:x:1001:\n" });
     var cfg = try Backend.testConfigAt(arena, try tmp.dir.realPathFileAlloc(io, ".", arena), "/fake-exec");
-    cfg.test_exec = fake.testExec();
+    cfg.test_exec = fake;
     // The JavaScript runtimes' images, as `js.runtimes` names them, with a file where each binary
     // is: the fake runs no JavaScript.
     for ([_]config.JsRuntime{ .bun, .node }) |which| {
