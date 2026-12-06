@@ -4190,8 +4190,8 @@ test "native store: a record that cannot be replayed is refused, and a broken en
 }
 
 test "native store: an eviction whose entry went meanwhile leaves the one published since" {
-    // The counterexample of proofs/spin/StoreLockingModel.pml: `collect` opened an entry's lock file to
-    // evict it; another runner, finding the entry broken, evicted it first, and a job published the
+    // The counterexample of proofs/spin/StoreLockingModel.pml: `collect` opened an entry's lock
+    // file to evict it; another runner, finding the entry broken, evicted it first, and a job published the
     // key again and held it; `collect`'s LOCK_EX on the old, unlinked lock file succeeded, and its
     // rename by name took the new entry from under the job.
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
