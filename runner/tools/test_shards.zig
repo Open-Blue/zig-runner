@@ -211,7 +211,8 @@ const stall_s_default = 300;
 
 fn stallSeconds(environ_map: *const std.process.Environ.Map) u64 {
     const v = environ_map.get("ZIG_TEST_STALL_S") orelse return stall_s_default;
-    return std.fmt.parseInt(u64, v, 10) catch stall_s_default;
+    // At most a year: a larger value means "never", and its milliseconds must fit an i64.
+    return @min(std.fmt.parseInt(u64, v, 10) catch stall_s_default, 365 * std.time.s_per_day);
 }
 
 fn awakeMs(io: Io) i64 {
@@ -330,9 +331,10 @@ pub fn main(init: std.process.Init) !u8 {
     @memset(run.shard_of, 0);
     const started = Io.Clock.awake.now(io);
     const threads = try arena.alloc(std.Thread, shards);
+    // Before the shards: a watcher that does not start leaves no shard unjoined.
+    const watcher = try std.Thread.spawn(.{}, watch, .{ &run, stallSeconds(init.environ_map), named });
     for (threads, 0..) |*t, i|
         t.* = try std.Thread.spawn(.{}, work, .{ &run, @as(u8, @intCast(i)), if (i == 0) first else null });
-    const watcher = try std.Thread.spawn(.{}, watch, .{ &run, stallSeconds(init.environ_map), named });
     for (threads) |t| t.join();
     run.done.store(true, .release);
     watcher.join();
