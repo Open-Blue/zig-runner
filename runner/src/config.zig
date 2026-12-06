@@ -205,6 +205,11 @@ pub const Config = struct {
     native_defer_collect: bool = true,
     /// The native jobs' network on a root runner (`RUNNER_NATIVE_SUBNET`, `net.Subnet.parse`).
     native_subnet: []const u8 = native_net.Subnet.default_text,
+    /// The private addresses a native job may reach through the host's uplinks, which it may not
+    /// otherwise (`net.lan_blocked`: the LAN, a tailnet, link-local): IPv4 prefixes separated by
+    /// commas or spaces (`RUNNER_NATIVE_EGRESS_ALLOW`, `net.Prefix.parseList`). Every runner on a
+    /// host makes the same table, so they must agree.
+    native_egress_allow: []const u8 = "",
     /// The host addresses a native job container's `ports:` may be published on, colon- or
     /// comma-separated IPv4 (`RUNNER_NATIVE_PORT_ADDRESSES`, `native/publish.zig`); the first is
     /// where an entry with no address goes. Empty, the default: 127.0.0.1 alone.
@@ -397,6 +402,7 @@ pub const Config = struct {
         InvalidBackend,
         InvalidNativeRootfs,
         InvalidNativeSubnet,
+        InvalidNativeEgressAllow,
         InvalidNativePortAddresses,
         InvalidNativePortRange,
         InvalidNativeMinFree,
@@ -433,6 +439,9 @@ pub const Config = struct {
             error.InvalidNativeSubnet => "RUNNER_NATIVE_SUBNET is an IPv4 network a.b.c.d/p " ++
                 "with no host bits set and a prefix of 8 to 23 bits (room for every job's " ++
                 "address), by default " ++ native_net.Subnet.default_text ++ ".",
+            error.InvalidNativeEgressAllow => "RUNNER_NATIVE_EGRESS_ALLOW is up to " ++
+                std.fmt.comptimePrint("{d}", .{native_net.max_egress_allow}) ++ " IPv4 prefixes a.b.c.d/p " ++
+                "(a bare address is a /32) with no host bits set, separated by commas or spaces.",
             error.InvalidNativeSubidBase => "RUNNER_NATIVE_SUBID_BASE is at least 100000, " ++
                 "above every id a host's users and groups have.",
             error.InvalidNativeCgroup => "RUNNER_NATIVE_CGROUP is `self` (the runner's own " ++
@@ -495,6 +504,7 @@ pub const Config = struct {
         if (c.native_rootfs.len > 0 and !std.fs.path.isAbsolutePosix(c.native_rootfs))
             return error.InvalidNativeRootfs;
         _ = try native_net.Subnet.parse(c.native_subnet);
+        try native_net.Prefix.checkList(c.native_egress_allow);
         if (!native_publish.validAddresses(c.native_port_addresses)) return error.InvalidNativePortAddresses;
         if (native_publish.parseRange(c.native_port_range) == null) return error.InvalidNativePortRange;
         if (c.native_subid_base < NativeBackend.min_subid_base) return error.InvalidNativeSubidBase;
@@ -613,6 +623,7 @@ pub const Config = struct {
         if (environ.get("RUNNER_NATIVE_IDMAPPED_UPPER")) |v| c.native_idmapped_upper = try boolean(v);
         if (environ.get("RUNNER_NATIVE_DEFER_COLLECT")) |v| c.native_defer_collect = try boolean(v);
         if (environ.get("RUNNER_NATIVE_SUBNET")) |v| c.native_subnet = v;
+        if (environ.get("RUNNER_NATIVE_EGRESS_ALLOW")) |v| c.native_egress_allow = v;
         if (environ.get("RUNNER_NATIVE_PORT_ADDRESSES")) |v| c.native_port_addresses = v;
         if (environ.get("RUNNER_NATIVE_PORT_RANGE")) |v| c.native_port_range = v;
         if (environ.get("RUNNER_NATIVE_PORT_IDLE_TIMEOUT")) |v| c.native_port_idle_timeout = try num(u64, v);
@@ -737,6 +748,7 @@ pub const Config = struct {
         else if (eq(key, "native-idmapped-upper")) c.native_idmapped_upper = try boolean(val) //
         else if (eq(key, "native-defer-collect")) c.native_defer_collect = try boolean(val) //
         else if (eq(key, "native-subnet")) c.native_subnet = val //
+        else if (eq(key, "native-egress-allow")) c.native_egress_allow = val //
         else if (eq(key, "native-port-addresses")) c.native_port_addresses = val //
         else if (eq(key, "native-port-range")) c.native_port_range = val //
         else if (eq(key, "native-port-idle-timeout")) c.native_port_idle_timeout = try num(u64, val) //
@@ -1273,6 +1285,15 @@ test "the native subnet and ids: defaults, and values that are refused" {
     _ = env.swapRemove("RUNNER_NATIVE_MIN_FREE_PCT");
     try env.put("RUNNER_NATIVE_SUBNET", "10.88.0.0/24");
     try std.testing.expectError(error.InvalidNativeSubnet, Config.load(&env, &.{"runner"}));
+    try env.put("RUNNER_NATIVE_EGRESS_ALLOW", "192.168.1.0/16");
+    try std.testing.expectError(error.InvalidNativeSubnet, Config.load(&env, &.{"runner"}));
+    _ = env.swapRemove("RUNNER_NATIVE_SUBNET");
+    // Host bits set: refused, naming the setting.
+    try std.testing.expectError(error.InvalidNativeEgressAllow, Config.load(&env, &.{"runner"}));
+    try env.put("RUNNER_NATIVE_EGRESS_ALLOW", "192.168.1.5, 10.0.0.0/8");
+    try std.testing.expectEqualStrings("192.168.1.5, 10.0.0.0/8", (try Config.load(&env, &.{"runner"})).native_egress_allow);
+    _ = env.swapRemove("RUNNER_NATIVE_EGRESS_ALLOW");
+    try env.put("RUNNER_NATIVE_SUBNET", "10.88.0.0/24");
     try std.testing.expectEqualStrings("172.30.0.0/20", (try Config.load(&env, &.{
         "runner",
         "--native-subnet=172.30.0.0/20",
