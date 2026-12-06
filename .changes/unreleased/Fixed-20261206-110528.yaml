@@ -1,0 +1,3 @@
+kind: Fixed
+body: docs/native-backend.md describes the native backend as it works today, in about 700 lines instead of 3,900; the phase log, measurements and learnings stay in git history (git show 9394a58e:docs/native-backend.md)
+time: 2026-12-06T11:05:28.368619726-05:00
