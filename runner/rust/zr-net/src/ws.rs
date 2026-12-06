@@ -1,4 +1,4 @@
-//! The WebSocket client (docs/rust-net.md, "The WebSocket feed (R6)"): `tokio-tungstenite` on the
+//! The WebSocket client (docs/rust-net.md, "The WebSocket feed"): `tokio-tungstenite` on the
 //! connection the HTTP client makes (`Client::transport`: the same proxy, roots, TLS, timeouts and
 //! socket options), behind the C ABI. A `Ws` is a handle like a `Call`: `zr_net_ws_connect` returns at
 //! once with a descriptor that becomes readable when something happened (the upgrade finished, the
