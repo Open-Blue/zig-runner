@@ -7992,7 +7992,7 @@ test "a native container job's GITHUB_PATH goes in front of the container's own 
     var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, &env, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
