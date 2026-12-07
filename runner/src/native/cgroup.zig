@@ -1682,11 +1682,10 @@ test "native cgroup: under pressure the lower job's steps are frozen and use no 
     try tmp.dir.writeFile(io, .{ .sub_path = "pressure", .data = "some avg10=50.00 avg60=0.00 avg300=0.00 total=0\n" });
     const pressure = try std.fmt.allocPrint(arena, "{s}/pressure", .{try tmp.dir.realPathFileAlloc(io, ".", arena)});
     var pool: admission.Admission = .init(io, .{ .priority = .{ .freeze = true } }, &slots);
-    pool.native = true;
     pool.paths.pressure = pressure;
     const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
     for (&slots, [_]Job{ hi, lo }, [_]u8{ priority.high, priority.low }) |*s, j, level| {
-        s.* = .{ .started_ms = now_ms, .native = true, .level = level, .est_mb = 64 };
+        s.* = .{ .started_ms = now_ms, .level = level, .est_mb = 64 };
         @memcpy(s.cgroup_buf[0..j.dir.len], j.dir);
         s.cgroup_len = j.dir.len;
     }

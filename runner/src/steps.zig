@@ -837,7 +837,7 @@ pub fn run(
         Backend.usable(arena, io, opts.gpa, cfg);
     if (why) |w| {
         // The gate took it for a native job: it ends here, before it has a cgroup.
-        if (cfg.gate) |g| g.backToEngine();
+        if (cfg.gate) |g| g.endedBeforeCgroup();
         return failNotNative(arena, io, opts, job, log, w);
     }
     return runNative(arena, io, opts, cfg, job, log);
@@ -897,7 +897,7 @@ fn runNative(
         const what = if (why.len > 0) why else @errorName(e);
         // Its store, cgroup, slot, resolver or network could not be made, or the job would have
         // no limits (P4, P5's `job_limits`, #367; `Backend.jobCgroup` says why).
-        if (cfg.gate) |g| g.backToEngine();
+        if (cfg.gate) |g| g.endedBeforeCgroup();
         return fail(&sh, results, if (e == error.NoJobLimits)
             try std.fmt.allocPrint(arena, not_native ++ "{s}", .{what})
         else

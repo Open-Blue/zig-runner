@@ -5462,7 +5462,6 @@ test "root runner: a cancel of a job whose steps are frozen thaws them first, an
     var slots: [1]admission.Admission.Slot = undefined;
     var pool: admission.Admission = .init(io, .{ .margin_percent = 0, .priority = .{ .freeze = true } }, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var gate: admission.Gate = .{ .pool = &pool };
     var gated = cfg;
     gated.gate = &gate;
@@ -5492,7 +5491,6 @@ test "root runner: a job's own --cpu-shares wins over the weight its priority gi
     var slots: [1]admission.Admission.Slot = undefined;
     var pool: admission.Admission = .init(io, .{ .margin_percent = 0 }, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var gate: admission.Gate = .{ .pool = &pool };
     var gated = cfg;
     gated.gate = &gate;
@@ -11429,7 +11427,7 @@ test "root runner: a step's processes, and their children, get oom_score_adj 500
     };
 }
 
-test "root runner: native gate accuracy, each job's own cgroup against the engine-wide reading" {
+test "root runner: native gate accuracy, each job's own cgroup measures its own memory" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -11439,23 +11437,13 @@ test "root runner: native gate accuracy, each job's own cgroup against the engin
     var cfg = try testConfig(arena, &tmp);
     const test_cgroup = try testCgroup(arena, &cfg);
     defer test_cgroup.remove(arena);
-    const parent = test_cgroup.dir;
-    // The jobs' parent stands for the engine's cgroup: one cgroup for every job, as the engine
-    // is, read as the gate reads the engine's (which needs a cap to be read at all). The first
-    // job replaces this cap with all jobs' limit, which serves as well.
-    const cap = try std.fmt.allocPrintSentinel(arena, "{s}/memory.max", .{parent}, 0);
-    const fd = std.os.linux.open(cap, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
-    if (std.os.linux.errno(fd) != .SUCCESS) return skip(true, "the cgroup parent's memory.max");
-    _ = std.os.linux.write(@intCast(fd), "68719476736", 11);
-    _ = std.os.linux.close(@intCast(fd));
 
     // Two jobs as on razorbill's soak: the second starts while the first holds its memory.
     const mb = 300;
-    var slots: [4]admission.Admission.Slot = undefined;
+    var slots: [2]admission.Admission.Slot = undefined;
     var pool: admission.Admission = .init(io, .{ .margin_percent = 0 }, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.engine.dir = parent;
-    var gates: [4]admission.Gate = undefined;
+    var gates: [2]admission.Gate = undefined;
     for (&gates, 0..) |*g, i| g.* = .{ .pool = &pool, .slot = i };
     var sampling = try io.concurrent(admission.Admission.sample, .{&pool});
     defer sampling.cancel(io);
@@ -11473,37 +11461,29 @@ test "root runner: native gate accuracy, each job's own cgroup against the engin
         .init(std.testing.allocator),
     };
     defer for (&arenas) |*x| x.deinit();
-    // Each job twice at the gate: natively (its cgroup), and as the engine-wide reading saw it
-    // (a slot measured from the parent from the same moment).
     var first_cfg = cfg;
     first_cfg.gate = &gates[0];
     gates[0].leave(true);
     gates[0].assigned(admission.jobKey("o/r", "ci.yml", "first"));
-    gates[2].leave(true);
-    gates[2].assigned(admission.jobKey("o/r", "ci.yml", "first (engine-wide)"));
     var first = try io.concurrent(Run.one, .{ arenas[0].allocator(), first_cfg, 8, mb, &results[0] });
     try io.sleep(.fromSeconds(3), .awake);
     var second_cfg = cfg;
     second_cfg.gate = &gates[1];
     gates[1].leave(true);
     gates[1].assigned(admission.jobKey("o/r", "ci.yml", "second"));
-    gates[3].leave(true);
-    gates[3].assigned(admission.jobKey("o/r", "ci.yml", "second (engine-wide)"));
     Run.one(arenas[1].allocator(), second_cfg, 3, mb, &results[1]);
     first.await(io);
     for (results) |r| try std.testing.expect(r != null and r.?.steps[0].outcome == .success);
-    var seen: [4]u32 = undefined;
+    var seen: [2]u32 = undefined;
     for (&gates, &seen) |*g, *s| s.* = (g.ended() orelse return error.TestUnexpectedResult).seen_mb;
     std.debug.print("native gate accuracy ({d} MB held by each of two overlapping jobs): " ++
-        "first job {d} MB own cgroup, {d} MB engine-wide; second job {d} MB own cgroup, {d} MB " ++
-        "engine-wide\n", .{ mb, seen[0], seen[2], seen[1], seen[3] });
-    // Each job's own reading is its own memory (python's, and the helper's and shell's few MB);
-    // the engine-wide reading charges the first job for both.
-    for ([_]u32{ seen[0], seen[1] }) |own| {
+        "first job {d} MB own cgroup; second job {d} MB own cgroup\n", .{ mb, seen[0], seen[1] });
+    // Each job's own reading is its own memory (python's, and the helper's and shell's few MB),
+    // although the other job held as much beside it.
+    for (seen) |own| {
         try std.testing.expect(own >= mb - 10);
         try std.testing.expect(own <= mb + 60);
     }
-    try std.testing.expect(seen[2] >= 2 * mb - 20);
 }
 
 test "root runner: a native job with no options has memory.swap.max 0 and no memory.high, though the runner lets jobs swap" {
@@ -11523,7 +11503,6 @@ test "root runner: a native job with no options has memory.swap.max 0 and no mem
     var slots: [1]admission.Admission.Slot = undefined;
     var pool: admission.Admission = .init(io, .{ .margin_percent = 0 }, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var gate: admission.Gate = .{ .pool = &pool };
     var gated = cfg;
     gated.gate = &gate;
@@ -11556,7 +11535,6 @@ test "root runner: a job that asks for swap with --memory-swap gets memory.high,
     var slots: [1]admission.Admission.Slot = undefined;
     var pool: admission.Admission = .init(io, .{ .margin_percent = 0 }, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var gate: admission.Gate = .{ .pool = &pool };
     var gated = cfg;
     gated.gate = &gate;
@@ -11587,7 +11565,6 @@ test "root runner: with no swap a job past what the gate reserves is not held th
     var slots: [1]admission.Admission.Slot = undefined;
     var pool: admission.Admission = .init(io, .{ .margin_percent = 0 }, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var gate: admission.Gate = .{ .pool = &pool };
     cfg.gate = &gate;
     var sampling = try io.concurrent(admission.Admission.sample, .{&pool});
