@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'The collector''s tests hold its thread only once the last one has gone, so a thread still finishing a pass no longer takes jobs a test meant to queue (a ThreadSanitizer run on #714 counted 10 taken of 8).'
+time: 2026-12-06T20:30:49.819034638-05:00
