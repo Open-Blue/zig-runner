@@ -865,7 +865,7 @@ test "an action whose step never runs is fetched for Set up job, not judged: the
     var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try dagger.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, &env, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -873,8 +873,8 @@ test "an action whose step never runs is fetched for Set up job, not judged: the
     const text = w.written();
     errdefer std.debug.print("{s}\n", .{text});
     try std.testing.expect(res.succeeded);
-    try std.testing.expectEqual(dagger.Outcome.skipped, res.steps[0].outcome);
-    try std.testing.expectEqual(dagger.Outcome.success, res.steps[1].outcome);
+    try std.testing.expectEqual(job_steps.Outcome.skipped, res.steps[0].outcome);
+    try std.testing.expectEqual(job_steps.Outcome.success, res.steps[1].outcome);
     try std.testing.expect(std.mem.indexOf(u8, text, "Engine: native") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "This job runs on Dagger") == null);
     try std.testing.expect(std.mem.indexOf(u8, text, "Dagger session") == null);
