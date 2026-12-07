@@ -1,12 +1,12 @@
 //! Fuzz tests for the parsers that read what jobs, workflows and servers hand the runner: workflow
 //! commands, problem matchers and their regular expressions, YAML, expressions, hashFiles()
-//! patterns, HPACK, an image's layers (tar, PAX, paths), references, registry challenges and
+//! patterns, an image's layers (tar, PAX, paths), references, registry challenges and
 //! manifests, minisign signatures and zstd streams (the runner's decoder, held to std's), Dockerfiles
 //! (the native builder's parser and planner, and the pattern matcher of its COPY); and
-//! property tests of the text paths that guard secrets and a job's environment: masking (secret masking), file commands and their heredocs (file
-//! commands), the broker's and run service's messages (job messages) and HTTP/2's framing
-//! (HTTP2 frames). A crash in any of them takes the whole runner down, every job on it included,
-//! so each test holds the parser to returning, with an answer or an error, whatever the input,
+//! property tests of the text paths that guard secrets and a job's environment: masking (secret
+//! masking), file commands and their heredocs (file commands), the broker's and run service's
+//! messages (job messages). A crash in any of them takes the whole runner down, every job on it
+//! included, so each test holds the parser to returning, with an answer or an error, whatever the input,
 //! plus what must hold of the answer; the property tests also hold the answer to what GitHub's
 //! runner gives for the same input, where its code says.
 //!
@@ -21,7 +21,6 @@ const linux = std.os.linux;
 const commands = @import("commands.zig");
 const expr = @import("expr.zig");
 const glob = @import("glob.zig");
-const hpack = @import("hpack.zig");
 const matcher = @import("matcher.zig");
 const minisign = @import("minisign.zig");
 const regex = @import("regex.zig");
@@ -42,7 +41,6 @@ const sink = @import("sink.zig");
 const job_steps = @import("steps.zig");
 const JobLog = @import("steps/JobLog.zig");
 const scripts = @import("steps/scripts.zig");
-const engine = @import("engine.zig");
 const job_mod = @import("job.zig");
 const exchange = @import("loop/exchange.zig");
 const loop_job = @import("loop/job.zig");
@@ -346,40 +344,6 @@ fn hashFilesPatterns(_: void, smith: *Smith) !void {
         },
         .failed => {},
     }
-}
-
-test "fuzz: HPACK" {
-    try std.testing.fuzz({}, hpackBlocks, .{
-        .corpus = comptime seeds(&.{
-            // :status 200, then a literal with incremental indexing and its dynamic-table reference.
-            &.{ "\x88\x40\x0acustom-key\x0dcustom-header\xbe", "\x8c\x82" },
-            // A Huffman-coded literal (www.example.com) and a table size update.
-            &.{ "\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff", "\x3f\xe1\x1f\x82" },
-        }),
-    });
-}
-
-fn hpackBlocks(_: void, smith: *Smith) !void {
-    var d: hpack.Decoder = .{ .gpa = std.testing.allocator };
-    defer d.deinit();
-    var buf: [2048]u8 = undefined;
-    const Sum = struct {
-        fn on(n: *usize, name: []const u8, value: []const u8) void {
-            n.* += name.len + value.len;
-        }
-    };
-    var seen: usize = 0;
-    // Blocks in turn, as one connection's: the dynamic table carries over.
-    while (!smith.eos()) {
-        d.decode(take(smith, &buf), &seen, Sum.on) catch |e| switch (e) {
-            error.OutOfMemory => return e,
-            else => return,
-        };
-        try std.testing.expect(d.size <= d.max_size);
-    }
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    _ = hpack.huffmanDecode(a.allocator(), take(smith, &buf)) catch {};
 }
 
 // --- images: layers, references, challenges, manifests ---
@@ -1665,7 +1629,6 @@ test "fuzz: job messages" {
         &.{ "{\"runner_request_id\":\"r\",\"run_service_url\":\"u\",\"billing_owner_id\":\"b\",\"should_acknowledge\":true}", "should_acknowledge", "\"x\"" },
         &.{ job_base, "Steps", "{\"type\":\"action\"}" },
         &.{ "{\"messageType\":\"JobCancellation\",\"body\":\"{\\\"jobId\\\":\\\"j\\\",\\\"timeout\\\":\\\"0.00:05:00.0000\\\"}\"}", "timeout", "1e999" },
-        &.{ "{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"body\":{\"bytesValue\":\"aGk=\"},\"attributes\":[{\"key\":\"stdio.stream\",\"value\":{\"intValue\":\"-9\"}}],\"spanId\":\"s\"}]}]}]}", "", "" },
         &.{ "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]", "", "" },
     }) });
 }
@@ -1680,8 +1643,7 @@ const job_base =
 
 /// The messages the broker and the run service send, as the runner reads them: a poll's message
 /// (`exchange.jsonString`), the job request in its body (`runservice.parseJobRequest`), the job
-/// (`job.parse`), a cancellation's timeout (`timeSpanMs`), and the engine's log records
-/// (`engine.eachLogRecord`). Each returns, an answer or an error, within a heap of a fixed size
+/// (`job.parse`) and a cancellation's timeout (`timeSpanMs`). Each returns, an answer or an error, within a heap of a fixed size
 /// (no panic, and memory in proportion to the message); and a field the runner does not know is
 /// ignored, as GitHub's runner ignores one, wherever it is, whatever it holds.
 ///
@@ -1704,14 +1666,6 @@ fn jobMessages(_: void, smith: *Smith) !void {
     _ = runservice.parseJobRequest(ar, msg) catch |e| if (e == error.OutOfMemory) return e;
     _ = job_mod.parse(ar, msg) catch |e| if (e == error.OutOfMemory) return e;
     _ = loop_job.timeSpanMs(msg);
-    const Count = struct {
-        fn on(ptr: *anyopaque, rec: engine.LogRecord) void {
-            _ = ptr;
-            std.debug.assert(rec.stream <= 2);
-        }
-    };
-    var dummy: u8 = 0;
-    engine.eachLogRecord(ar, msg, .{ .ptr = &dummy, .onRecord = Count.on });
     try std.testing.expect(fba.end_index < capped_heap.len);
 
     // An unknown field, anywhere, changes nothing.
@@ -1963,91 +1917,6 @@ fn httpStreams(_: void, smith: *Smith) !void {
     }
     try std.testing.expect(total <= 1 << 16);
     try std.testing.expect(s.queuePeak() < (1 << 20) + (1 << 19));
-}
-
-// --- HTTP/2 framing ---
-
-test "fuzz: HTTP2 frames" {
-    try std.testing.fuzz({}, http2Frames, .{
-        .corpus = comptime seeds(&.{
-            // SETTINGS, PING, HEADERS for a health check, DATA, WINDOW_UPDATE, GOAWAY.
-            &.{"\x04\x00\x00\x06\x00\x03\x00\x00\x00\x64\x06\x00\x00\x0812345678\x01\x04\x01\x1e\x04\x1c/grpc.health.v1.Health/Check\x00\x01\x01\x05\x00\x00\x00\x00\x00\x08\x00\x00\x04\x00\x00\x00\x10\x07\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00"},
-            // Padding and priority, and a header block in CONTINUATIONs.
-            &.{"\x01\x28\x01\x0a\x02\x00\x00\x00\x03\x10\x82\x84\x00\x00\x09\x00\x01\x01\x86\x09\x04\x01\x01\x87"},
-            // CONTINUATIONs that never end the block, repeated; a frame past 16 KiB.
-            &.{"\x01\x00\x01\x40\x41\x49\x00\x01\xff\x41\x80\x00\x01\xff"},
-        }),
-    });
-}
-
-/// What "fuzz: HTTP2 frames" hands the connection, a few hundred bytes a read; a global, so the
-/// reader needs no cast of its context.
-const H2Input = struct {
-    data: []const u8 = "",
-    pos: usize = 0,
-
-    fn read(_: *anyopaque, dst: []u8) anyerror!usize {
-        const s = &h2_input;
-        const n = @min(dst.len, 777, s.data.len - s.pos);
-        @memcpy(dst[0..n], s.data[s.pos..][0..n]);
-        s.pos += n;
-        return n;
-    }
-};
-var h2_input: H2Input = .{};
-
-/// The engine's HTTP/2 connection (`engine.h2.serve`), with frames of any type, flags, stream,
-/// length and payload, in any order: SETTINGS, PING, WINDOW_UPDATE, GOAWAY, DATA, HEADERS with
-/// padding and priority, CONTINUATION sequences, repeated (a flood), and longer than a peer may
-/// send. It returns or fails with an error, never panics, and never takes more memory than a heap
-/// of a fixed size; it answers at most one call per HEADERS frame.
-///
-/// Input: frames, each a type (`| 0x40`: the frame repeated, as many times as its length byte
-/// says; `| 0x80`: its length times 128), its flags, its stream (0 to 3) and its length (a byte),
-/// then its payload, from what follows and zeros past it.
-fn http2Frames(_: void, smith: *Smith) !void {
-    var sbuf: [2048]u8 = undefined;
-    const spec = take(smith, &sbuf);
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const ar = a.allocator();
-    var input: std.ArrayList(u8) = .empty;
-    try input.appendSlice(ar, engine.h2.preface);
-    var headers: usize = 0;
-    var i: usize = 0;
-    while (i + 4 <= spec.len) {
-        const t = spec[i];
-        const kind = (t & 0x3f) % 11;
-        const len: usize = if (t & 0x80 != 0) @as(usize, spec[i + 3]) * 128 else spec[i + 3];
-        const times: usize = if (t & 0x40 != 0) @max(1, spec[i + 3]) else 1;
-        var hdr: [9]u8 = undefined;
-        std.mem.writeInt(u24, hdr[0..3], @truncate(len), .big);
-        hdr[3] = kind;
-        hdr[4] = spec[i + 1];
-        std.mem.writeInt(u32, hdr[5..9], spec[i + 2] % 4, .big);
-        i += 4;
-        const have = @min(len, spec.len - i);
-        const payload = spec[i..][0..have];
-        i += have;
-        for (0..times) |_| {
-            // Past the most a header block may hold, four times over: more only slows a run.
-            if (input.items.len > 4 * engine.h2.max_header_block) break;
-            try input.appendSlice(ar, &hdr);
-            try input.appendSlice(ar, payload);
-            try input.appendNTimes(ar, 0, len - have);
-            if (kind == 1) headers += 1;
-        }
-    }
-    h2_input = .{ .data = input.items };
-    var in: engine.In = .{ .src = .{ .ptr = &h2_input, .readFn = H2Input.read } };
-    var fba: std.heap.FixedBufferAllocator = .init(capped_heap[0 .. 1 << 20]);
-    var w: std.Io.Writer.Discarding = .init(&.{});
-    if (engine.h2.serve(fba.allocator(), &in, &w.writer)) |answered| {
-        try std.testing.expect(answered <= headers);
-    } else |e| switch (e) {
-        error.OutOfMemory => return e,
-        else => {},
-    }
 }
 
 // A Dockerfile can be anything an action's author wrote, or a fork's pull request: it is read by

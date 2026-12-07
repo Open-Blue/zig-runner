@@ -166,7 +166,7 @@ pub fn pool(c: loop.Runner, n: u32) !loop.Exit {
         .exit => |code| return code,
     };
     // A native job's network reaches nothing of the host's: the instance's address is opened to it.
-    if (cfg.backend == .native) {
+    {
         const subnet = net.Subnet.parse(cfg.native_subnet) catch net.Subnet.default;
         if (reach.allow(c.arena, c.io, subnet, cfg.gitea_url)) |why| try c.log.say(why) else try c.log.say(
             "native jobs may reach the instance's address and port, and no other service of the host's",
@@ -405,7 +405,7 @@ test "a pool registers once, keeps the registration, fetches, runs the task and 
     try s.reply("FetchTask", "200 OK", "{\"tasksVersion\":\"1\"}");
     try std.testing.expectEqual(loop.Exit.done, try r.runUntil(4));
 
-    // The task is described by names, run (here it fails: no engine) and reported before the
+    // The task is described by names, run (here it fails: no native backend is set up) and reported before the
     // runner asks again.
     try std.testing.expect(s.count("FetchTask") >= 4);
     const log = r.out.written();

@@ -37,7 +37,7 @@ pub const Action = union(enum) {
         shell: ?Template,
         working_directory: ?Template,
     },
-    /// `uses: actions/checkout`, replaced by a built-in checkout (Dagger's git support). The raw
+    /// `uses: actions/checkout`, replaced by a built-in checkout (`Backend.fetchCheckout`). The raw
     /// inputs are validated and turned into a `Checkout` when the step runs (`checkoutFromInputs`).
     checkout: []const Input,
     /// `uses: owner/repo[/path]@ref` of any other action. The runner reads the action's
@@ -186,7 +186,7 @@ pub const Checkout = struct {
     /// `fetch-tags`: also fetch the repository's tags.
     fetch_tags: bool = false,
     /// `submodules`: false (actions/checkout's default) leaves each submodule's directory empty.
-    /// Dagger's git always fetches them, recursively, so `true` gives nested ones too.
+    /// `true` fetches them, one level deep.
     submodules: bool = false,
     /// `submodules: recursive`: the native backend fetches nested submodules too, as GitHub's
     /// checkout does for `recursive` and not for `true`.
@@ -1401,8 +1401,8 @@ test "parse job fixture" {
     try std.testing.expectEqualStrings("cache", cache.name);
     try std.testing.expectEqualStrings("v4", cache.ref);
     try std.testing.expectEqualStrings("", cache.path);
-    // submodules: true and recursive fetch them (Dagger's git always does, recursively); false and
-    // the default leave their directories empty, as actions/checkout does
+    // submodules: true and recursive fetch them; false and the default leave their directories
+    // empty, as actions/checkout does
     try std.testing.expect((try checkoutFromInputs(a.allocator(), try litEnv(a.allocator(), job.steps[5].action.checkout))).ok.submodules);
     for ([_][]const u8{ "true", "recursive", "Recursive" }) |v| {
         try std.testing.expect((try checkoutFromInputs(a.allocator(), &.{.{ .name = "submodules", .value = v }})).ok.submodules);

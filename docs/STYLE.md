@@ -41,10 +41,10 @@ What a unit does should be visible where it is read. Following one step, one job
 must not mean opening many files.
 
 - Prefer fewer, deeper files over many shallow ones. A file boundary has to hide something (Docker,
-  JavaScript runtimes, output keys, service containers) and be crossed rarely. Code that calls
+  JavaScript runtimes, the layer store, service containers) and be crossed rarely. Code that calls
   itself across a boundary in both directions belongs in one file (actions and composite steps).
 - Tests sit at the bottom of the file whose behaviour they test, including the ones that run a whole
-  job through `dagger.run`. Shared fakes go in `testing.zig` next to the code that uses them.
+  job through `steps.run`. Shared fakes go in `testing.zig` next to the code that uses them.
 - Constants sit next to the code that reads them, not in a file of constants.
 
 ## The rest: TigerStyle
@@ -63,7 +63,7 @@ must not mean opening many files.
   arrays it indexes, numbers that only grow, a query closed before it is sent. Releases are built
   `ReleaseSafe`, so assertions stay on in production, and a failed one takes down the whole process
   with every runner and job in it. Assert only what is a bug in this code if false. Anything that
-  comes from GitHub, the engine, a workflow or the network is validated and returned as an error.
+  comes from GitHub, an image registry, a workflow or the network is validated and returned as an error.
 - **Smallest scope.** Declare a variable where it is first needed, in the innermost block that uses
   it; prefer `const`.
 - **Important code first.** In a file, the public entry point and the main types before their

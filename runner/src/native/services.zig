@@ -1,10 +1,9 @@
 //! A native job's `services:` (docs/native-backend.md, P6): "Initialize containers" starts each
 //! service as a long-running sandbox of its own (`sandbox.zig`, as a step's, from its image's
 //! filesystem, `images.zig`), in the job's network namespace, which the steps share; waits until
-//! each is ready (`health.zig`); and "Stop containers" stops them and prints their logs. What the
-//! Dagger path does in `steps/services.zig`, the log lines included.
+//! each is ready (`health.zig`); and "Stop containers" stops them and prints their logs, in the form GitHub's runner prints them.
 //!
-//! How a job sees its services, as on the Dagger path: by name (`postgres:5432`, an `/etc/hosts`
+//! How a job sees its services, as on GitHub: by name (`postgres:5432`, an `/etc/hosts`
 //! line of the job's that names the loopback, `Backend.serviceHosts`) and on `localhost` at each
 //! published port (`ports: ['15432:5432']`, relayed by `forward.zig` when the numbers differ).
 //! Nothing outside the job reaches them: the job's network is its own (P1's isolation), and so
@@ -67,8 +66,7 @@ const Service = struct {
     }
 };
 
-/// A service's output, split into lines for "Stop containers" (`JobLog.serviceLine`, as the
-/// Dagger path keeps it).
+/// A service's output, split into lines for "Stop containers" (`JobLog.serviceLine`).
 const Lines = struct {
     sh: *JobLog,
     n: u32,
@@ -137,12 +135,9 @@ pub fn start(b: *Backend, x: *Exec) !bool {
     }) catch {};
     ev.diag = "";
     const sc = try ev.scope(&.{});
-    // A `container:` job's image, pulled for the job's base (P3): said here, as on Dagger.
-    if (x.job.container) |jc| {
-        if (!try x.pullJobContainer(ls, jc)) {
-            ok = false;
-            return false;
-        }
+    // A `container:` job's image, pulled for the job's base (P3): said here, as GitHub does.
+    if (x.job.container != null) {
+        _ = try x.pullJobContainer(ls);
         if (x.job.services.len == 0) return true;
     }
     var names: std.ArrayList([]const u8) = .empty;
@@ -176,7 +171,7 @@ pub fn start(b: *Backend, x: *Exec) !bool {
     return true;
 }
 
-/// One service: its spec evaluated (`serviceSpec`, the Dagger path's, which logs its image and
+/// One service: its spec evaluated (`serviceSpec`, which logs its image and
 /// the options it does not carry out), its image found, its sandbox started. Null when that
 /// failed (logged).
 fn startOne(
@@ -411,7 +406,7 @@ pub fn stop(b: *Backend, x: *Exec) !void {
             s.name,
         }));
     }
-    // The job container (P3's pulled image) goes with the job, as on Dagger.
+    // The job container (P3's pulled image) goes with the job.
     if (x.job.container != null) x.sh.append(
         ls,
         try std.fmt.allocPrint(x.arena, "Stop and remove container: job ({s})", .{x.job_image}),
@@ -472,8 +467,6 @@ test "the services' names in the job's hosts file: the loopback, and only names 
 
 // --- tests ---
 
-const job_steps = @import("../steps.zig");
-const engine = @import("../engine.zig");
 const testStep = @import("../steps/testing.zig").testStep;
 const testJob = @import("../steps/testing.zig").testJob;
 
@@ -635,7 +628,7 @@ test "native services: by name and on localhost, health checks and port probes, 
                 "'import socket; socket.create_connection((\\\"127.0.0.1\\\", {d}), 1)'\" " ++
                 "--health-interval 2s --health-retries 15 --cpus 1", .{web_port}) },
         },
-        // No health check: ready once its port accepts connections, as on the Dagger path.
+        // No health check: ready once its port accepts connections.
         .{ .name = "echo", .image = .{ .lit = "fixture/echo:1" }, .ports = &.{.{ .lit = echo }} },
     };
     try std.testing.expect(Backend.unsupported(io, job, .{ .step_user = .root }, cfg) == null);
@@ -653,7 +646,7 @@ test "native services: by name and on localhost, health checks and port probes, 
         "by-name hi from web",
         "relayed hi from web",
         "plain hi from echo",
-        // An option it does not carry out is reported, as on the Dagger path.
+        // An option it does not carry out is reported.
         "Service options not supported and ignored: --cpus 1",
         "Print service container logs: web",
         "web listening, uid 0 greeting hello ci true cwd /srv",
@@ -1033,68 +1026,4 @@ test "native services: the image directory's one tag of a name is the test's" {
     try std.testing.expectEqualStrings("postgres:19-alpine", try storedTag(a.allocator(), path, "postgres"));
     try std.testing.expectEqualStrings("redis:8-alpine", try storedTag(a.allocator(), path, "redis"));
     try std.testing.expectError(error.TestUnexpectedResult, storedTag(a.allocator(), path, "mysql"));
-}
-
-test "native services: Initialize containers against Dagger's (ZIG_RUNNER_MEASURE_SERVICES)" {
-    // A measurement for docs/native-backend.md, run by hand: the same job, with one service
-    // (traefik/whoami, which listens on WHOAMI_PORT_NUMBER and needs no root of its own) waited
-    // for on its port, through both backends, a warm-up each and then `runs` timed. Needs the
-    // image in the store at $ZIG_RUNNER_MEASURE_SERVICES, and for Dagger a v0.21.10 engine
-    // container, reached directly as the deployed runner reaches it (`engine.zig`), named by
-    // $ZIG_RUNNER_MEASURE_ENGINE (by default `engine.default_container`; "" leaves Dagger out).
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const io = std.testing.io;
-    var env = try std.testing.environ.createMap(arena);
-    const dir = env.get("ZIG_RUNNER_MEASURE_SERVICES") orelse return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var cfg = try Backend.testConfig(arena, &tmp);
-    cfg.images = dir;
-    cfg.test_rootless_services = true;
-    const port = try freePort();
-    const port_text = try std.fmt.allocPrint(arena, "{d}", .{port});
-    var job = testJob(&.{testStep("true")});
-    job.services = &.{.{
-        .name = "whoami",
-        .image = .{ .lit = "traefik/whoami:v1.10.3" },
-        .env = &.{.{ .name = "WHOAMI_PORT_NUMBER", .value = .{ .lit = port_text } }},
-        .ports = &.{.{ .lit = port_text }},
-    }};
-    const runs = 5;
-    const container = env.get("ZIG_RUNNER_MEASURE_ENGINE") orelse engine.default_container;
-    for ([_]bool{ true, false }) |native| {
-        if (!native and container.len == 0) continue;
-        var ms: [runs]i64 = undefined;
-        for (0..runs + 1) |i| {
-            var w: std.Io.Writer.Allocating = .init(arena);
-            var log: @import("../sink.zig").LogSink = .{ .stdout = .{ .writer = &w.writer } };
-            const res = try job_steps.run(arena, io, &env, .{
-                .native = if (native) cfg else null,
-                .engine = if (native) null else .{ .container = container },
-                .step_user = .root,
-                .step_cache = false,
-                .package_caches = false,
-                .gpa = std.testing.allocator,
-            }, job, &log);
-            if (!res.succeeded) {
-                std.debug.print("{s}\n", .{w.written()});
-                return error.TestUnexpectedResult;
-            }
-            if (i == 0) continue;
-            for (res.extra) |e| if (e.kind == .initialize) {
-                ms[i - 1] = e.completed_ms - e.started_ms;
-            };
-        }
-        std.mem.sort(i64, &ms, {}, std.sort.asc(i64));
-        std.debug.print("services: Initialize containers on {s}: median {d} ms, " ++
-            "min {d}, max {d} ({d} runs)\n", .{
-            if (native) "native" else "Dagger",
-            ms[runs / 2],
-            ms[0],
-            ms[runs - 1],
-            runs,
-        });
-    }
 }

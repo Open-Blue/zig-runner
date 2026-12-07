@@ -18,8 +18,7 @@
 //! Refused, never ignored: `--privileged`, `--cap-add`, `--security-opt`, `--device`,
 //! `--network`, `--pid`, `--ipc`, `--userns` and the rest change the container beyond what the
 //! sandbox grants, so a job that silently lost one would run differently from its workflow. The
-//! job goes to Dagger with the flag named instead, and Dagger reads none of `options:`: there the
-//! flag is dropped, which the note says (`dropped`).
+//! job fails before its first step instead, with the flag named.
 //!
 //! Only literal text is read here. An `options:` with an expression in it is decided when the job
 //! is, before any expression can be evaluated, so it falls back too.
@@ -491,12 +490,8 @@ fn userIsPlain(user: []const u8) bool {
     return true;
 }
 
-/// Said wherever a flag sends the job to Dagger: Dagger reads none of `options:`, so the flag is
-/// dropped there, not carried out (a reader of "Set up job" must not take it for supported).
-const dropped = "; Dagger drops a container's `options:`, so it is not applied there either";
-
 fn refuse(arena: Allocator, why: *[]const u8, word: []const u8, reason: []const u8) Error {
-    const fmt = "the job container's option `{s}` {s}" ++ dropped;
+    const fmt = "the job container's option `{s}` {s}";
     why.* = std.fmt.allocPrint(arena, fmt, .{ word, reason }) catch return error.OutOfMemory;
     return error.Refused;
 }
@@ -504,12 +499,6 @@ fn refuse(arena: Allocator, why: *[]const u8, word: []const u8, reason: []const 
 /// Where `unsupported` reads: its answer points in here, so it holds until the next call on the
 /// same thread, which is long enough for the caller to print it.
 threadlocal var scratch: [8192]u8 = undefined;
-
-/// Said wherever `ports:` or `volumes:` send the job to Dagger, which reads neither: it warns
-/// "Job container ports/volumes not supported here and ignored" (`set_up.warnDroppedContainerSettings`,
-/// #368), so they are not applied there either.
-const dropped_ports = "; Dagger ignores a job container's `ports:`, so they are not published there either";
-const dropped_volumes = "; Dagger ignores a job container's `volumes:`, so they are not mounted there either";
 
 /// One `ports:` entry the native job carries out: published from the host into the job's
 /// network (`publish.zig`).
@@ -524,7 +513,7 @@ pub const Port = struct {
 };
 
 fn refusePort(arena: Allocator, why: *[]const u8, raw: []const u8, reason: []const u8) Error {
-    why.* = std.fmt.allocPrint(arena, "a job container's port `{s}` {s}" ++ dropped_ports, .{
+    why.* = std.fmt.allocPrint(arena, "a job container's port `{s}` {s}", .{
         raw,
         reason,
     }) catch return error.OutOfMemory;
@@ -535,7 +524,7 @@ fn refusePort(arena: Allocator, why: *[]const u8, raw: []const u8, reason: []con
 /// `DockerCommandManager.DockerCreate`; Docker's grammar is `nat.ParsePortSpec`):
 /// `[ip:][hostPort:]containerPort[/proto]`. Carried out: an IPv4 address or none, a host port or
 /// none (`80`, `ip::80`: one the kernel picks), `tcp` (the default) and `udp`. Refused, with why
-/// (the job goes to Dagger, which ignores it): ranges (`8000-8010:8000-8010`), IPv6 addresses,
+/// (the job fails in "Set up job"): ranges (`8000-8010:8000-8010`), IPv6 addresses,
 /// `sctp`, port 0 and what is not a port.
 pub fn parsePort(arena: Allocator, raw: []const u8, why: *[]const u8) Error!Port {
     var t = std.mem.trim(u8, raw, " ");
@@ -599,8 +588,7 @@ pub fn ports(arena: Allocator, list: []const job_mod.Template, why: *[]const u8)
         const raw = switch (t) {
             .lit => |l| l,
             .expr => {
-                why.* = "a job container's `ports:` given by an expression are not native yet" ++
-                    dropped_ports;
+                why.* = "a job container's `ports:` given by an expression are not native yet";
                 return error.Refused;
             },
         };
@@ -643,7 +631,7 @@ pub const Volumes = struct {
 };
 
 fn refuseVolume(arena: Allocator, why: *[]const u8, raw: []const u8, reason: []const u8) Error {
-    why.* = std.fmt.allocPrint(arena, "a job container's volume `{s}` {s}" ++ dropped_volumes, .{
+    why.* = std.fmt.allocPrint(arena, "a job container's volume `{s}` {s}", .{
         raw,
         reason,
     }) catch return error.OutOfMemory;
@@ -705,7 +693,7 @@ pub fn withoutCgroup(o: Options) ?[]const u8 {
 /// long as the job, and a named one, read-only or not, which outlives the job as Docker's does
 /// (`volumes.openNamed`, bound from the store). A path of the host as the source, read-only or
 /// not, is read here and decided when the job starts (`host_paths.zig`: off unless the operator
-/// allows the directory, and failed then, not sent to Dagger). Refused, with why: an anonymous
+/// allows the directory, and failed then). Refused, with why: an anonymous
 /// read-only volume (that would need a mount of its own), and a target that is not a plain
 /// directory of the container.
 pub fn parseVolume(arena: Allocator, raw: []const u8, why: *[]const u8) Error!Volume {
@@ -739,7 +727,7 @@ pub fn parseVolumeWith(arena: Allocator, raw: []const u8, why: *[]const u8, sock
     if (name) |s| {
         if (s[0] == '/') {
             // Decided at the job's start against the operator's list (`host_paths.zig`), and
-            // failed there when it is not on it: never sent to Dagger, which would drop it.
+            // failed there when it is not on it.
             host = s;
             name = null;
         } else if (!volumeName(s)) return refuseVolume(arena, why, raw, "has a source that is " ++
@@ -805,8 +793,7 @@ pub fn volumesWith(arena: Allocator, list: []const job_mod.Template, why: *[]con
         const raw = switch (t) {
             .lit => |l| l,
             .expr => {
-                why.* = "a job container's `volumes:` given by an expression are not native yet" ++
-                    dropped_volumes;
+                why.* = "a job container's `volumes:` given by an expression are not native yet";
                 return error.Refused;
             },
         };
@@ -842,8 +829,7 @@ pub fn unsupportedWith(jc: job_mod.Service, provisioned: bool, services: []const
         var why: []const u8 = "";
         _ = ports(fba.allocator(), jc.ports, &why) catch |e| return switch (e) {
             error.Refused => why,
-            error.OutOfMemory => "a job container's `ports:` are too long to read natively" ++
-                dropped_ports,
+            error.OutOfMemory => "a job container's `ports:` are too long to read natively",
         };
     }
     if (jc.volumes.len > 0) {
@@ -851,18 +837,17 @@ pub fn unsupportedWith(jc: job_mod.Service, provisioned: bool, services: []const
         var why: []const u8 = "";
         const found = volumesWith(fba.allocator(), jc.volumes, &why, socket_ok) catch |e| return switch (e) {
             error.Refused => why,
-            error.OutOfMemory => "a job container's `volumes:` are too long to read natively" ++
-                dropped_volumes,
+            error.OutOfMemory => "a job container's `volumes:` are too long to read natively",
         };
         if (found.named > 0) for (services) |svc| if (svc.volumes.len > 0) return "a job " ++
             "container's named volume could be one a service mounts too, and native services " ++
-            "mount no volume" ++ dropped_volumes;
+            "mount no volume";
     }
     const t = jc.options orelse return null;
     const text = switch (t) {
         .lit => |l| l,
         .expr => return "a job container's `options:` given by an expression are not native " ++
-            "yet" ++ dropped,
+            "yet",
     };
     var fba: std.heap.FixedBufferAllocator = .init(&scratch);
     var why: []const u8 = "";
@@ -871,13 +856,13 @@ pub fn unsupportedWith(jc: job_mod.Service, provisioned: bool, services: []const
         error.OutOfMemory => "a job container's `options:` are too long to read natively",
     };
     if (o.user != null and provisioned) return "a job container's `--user` on the default " ++
-        "image, whose steps run as RUNNER_STEP_USER's user, is not native" ++ dropped;
+        "image, whose steps run as RUNNER_STEP_USER's user, is not native";
     if (o.tmpfs.len > 0 and jc.volumes.len > 0) {
         // Fail closed: a job whose volumes cannot be read here is not one to run natively.
         const found = volumesWith(fba.allocator(), jc.volumes, &why, socket_ok) catch return "a job container's " ++
-            "`--tmpfs` could not be checked against its `volumes:`" ++ dropped;
+            "`--tmpfs` could not be checked against its `volumes:`";
         for (o.tmpfs) |fs| for (found.targets) |v| if (under(fs.target, v) or under(v, fs.target))
-            return "a job container's `--tmpfs` is at or beside a path a volume mounts" ++ dropped;
+            return "a job container's `--tmpfs` is at or beside a path a volume mounts";
     }
     return null;
 }
@@ -1207,7 +1192,7 @@ test "unsupported: ports and volumes fall back, options by what they hold" {
     try std.testing.expect(unsupported(jc, false, &.{}) == null);
     jc.volumes = &.{};
 
-    // The sandbox's own powers are not for a workflow to ask for: each goes to Dagger by name.
+    // The sandbox's own powers are not for a workflow to ask for: each is refused by name.
     for ([_][]const u8{
         "--privileged",   "--cap-add SYS_ADMIN", "--security-opt seccomp=unconfined", "--device /dev/kvm",
         "--network host", "--net=host",          "--pid=host",                        "--ipc host",
@@ -1217,18 +1202,14 @@ test "unsupported: ports and volumes fall back, options by what they hold" {
         const why = unsupported(jc, false, &.{}).?;
         const name = flag[0 .. std.mem.indexOfAny(u8, flag, " =") orelse flag.len];
         try std.testing.expect(std.mem.indexOf(u8, why, name) != null);
-        try std.testing.expect(std.mem.indexOf(u8, why, "drops") != null);
     }
     jc.options = .{ .lit = "--privileged" };
     try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false, &.{}).?, "--privileged") != null);
-    // Dagger reads none of `options:`: the note says the flag is dropped there, not carried out.
-    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false, &.{}).?, "drops") != null);
     jc.options = .{ .expr = "matrix.options" };
     try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false, &.{}).?, "expression") != null);
-    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false, &.{}).?, "drops") != null);
 
     // Ports Docker publishes are native (`publish.zig` decides at the job's start what the
-    // operator allows); the forms that are not go to Dagger, which warns and ignores them, and the
+    // operator allows); the forms that are not are refused, and the
     // reason says so.
     jc = base;
     for ([_][]const u8{ "8080:80", "80", "127.0.0.1:8080:80/tcp", "0.0.0.0::53/udp" }) |p| {
@@ -1239,7 +1220,6 @@ test "unsupported: ports and volumes fall back, options by what they hold" {
         jc.ports = &.{.{ .lit = p }};
         const why = unsupported(jc, false, &.{}).?;
         try std.testing.expect(std.mem.indexOf(u8, why, p) != null);
-        try std.testing.expect(std.mem.indexOf(u8, why, "Dagger ignores") != null);
     }
     jc.ports = &.{.{ .expr = "matrix.ports" }};
     try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false, &.{}).?, "expression") != null);
@@ -1280,7 +1260,7 @@ test "ports read as docker create -p reads them" {
     }) |c| {
         why = "";
         try std.testing.expectError(error.Refused, parsePort(arena, c[0], &why));
-        if (std.mem.indexOf(u8, why, c[1]) == null or std.mem.indexOf(u8, why, "Dagger ignores") == null) {
+        if (std.mem.indexOf(u8, why, c[1]) == null) {
             std.debug.print("{s} refused as: {s}\n", .{ c[0], why });
             return error.TestUnexpectedResult;
         }
@@ -1310,9 +1290,7 @@ fn expectVolumeRefused(arena: Allocator, raw: []const u8, mentions: []const u8) 
         std.debug.print("{s} is carried out as {?s}:{s}\n", .{ raw, v.name, v.target });
         return error.TestUnexpectedResult;
     } else |e| try std.testing.expectEqual(error.Refused, e);
-    if (std.mem.indexOf(u8, why, mentions) == null or std.mem.indexOf(u8, why, raw) == null or
-        std.mem.indexOf(u8, why, "Dagger ignores") == null)
-    {
+    if (std.mem.indexOf(u8, why, mentions) == null or std.mem.indexOf(u8, why, raw) == null) {
         std.debug.print("{s} is refused as: {s}\n", .{ raw, why });
         return error.TestUnexpectedResult;
     }
@@ -1338,7 +1316,7 @@ test "volumes carried out: an anonymous, a named or a host path's volume, read a
     try expectVolume(arena, "/a//b/./c/", null, "/a/b/c");
     try expectVolume(arena, "v2:/opt//x", "v2", "/opt/x");
     // A host path, read-only or not: read here, decided against the operator's list when the
-    // job starts (`host_paths.zig`), never sent to Dagger.
+    // job starts (`host_paths.zig`).
     const h = try parseVolume(arena, "/srv/data:/data", &why);
     try std.testing.expectEqualStrings("/srv/data", h.host.?);
     try std.testing.expect(h.name == null and !h.read_only);
@@ -1403,11 +1381,10 @@ test "unsupported: a list of volumes is carried out whole, or the job falls back
     try std.testing.expect(unsupported(jc, false, &.{}) == null);
     const hv = try volumes(a.allocator(), jc.volumes, &why);
     try std.testing.expectEqualStrings("/srv", hv.list[1].host.?);
-    // One that is not carried out takes the whole list to Dagger, and the reason names it.
+    // One that is not carried out refuses the whole list, and the reason names it.
     jc.volumes = &.{ .{ .lit = "/data" }, .{ .lit = "/other:ro" } };
     const ro = unsupported(jc, false, &.{}).?;
     try std.testing.expect(std.mem.indexOf(u8, ro, "`/other:ro`") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ro, "Dagger ignores a job container's `volumes:`") != null);
     // An expression is read after this is decided.
     jc.volumes = &.{.{ .expr = "matrix.volume" }};
     try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false, &.{}).?, "expression") != null);
@@ -1498,7 +1475,7 @@ test "without a job cgroup: an unsized tmpfs is refused, and sizes are capped" {
 test "allocation failures: a container's options, ports and volumes" {
     const af = @import("../alloc_failures.zig");
     // A refusal says why in the arena, and when that allocation fails the answer is out of memory,
-    // not `Refused` (which would send the job to Dagger over a lack of memory). So a refused input
+    // not `Refused` (which would fail the job as unsupported over a lack of memory). So a refused input
     // is `Refused` in every run that is not failed, and `checkOne` fails any run where an allocation
     // failed and the answer was still `Refused` or a result.
     const S = struct {

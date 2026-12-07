@@ -27,7 +27,6 @@ const results = @import("github/results.zig");
 const jitconfig = @import("github/jitconfig.zig");
 const gitea_poller = @import("gitea/poller.zig");
 const app = @import("github/app.zig");
-const engine = @import("engine.zig");
 const build_version = @import("version.zig");
 const logfmt = @import("logfmt.zig");
 
@@ -113,9 +112,6 @@ comptime {
     _ = @import("job.zig");
     _ = @import("trust.zig");
     _ = @import("steps.zig");
-    _ = @import("steps/output_keys.zig");
-    _ = @import("engine.zig");
-    _ = @import("hpack.zig");
     _ = @import("loop.zig");
     _ = @import("loop/job.zig");
     _ = @import("loop/exchange.zig");
@@ -168,23 +164,19 @@ pub fn main(process_init: std.process.Init) !u8 {
     if (try printProvisionIfAsked(io, args)) return @backingInt(Exit.done);
 
     var cfg = Config.load(init.environ_map, args) catch |e| {
-        try logfmt.line(err, .err, "config", "detail={f}", .{logfmt.q(Config.explain(e) orelse @errorName(e))});
+        // Named, so the operator knows which line of the pool's settings to take out.
+        if (@import("config.zig").removedSetting(init.environ_map, args)) |r| try logfmt.line(err, .err, "config", "setting={s} value={f} detail={f}", .{
+            r.setting,
+            logfmt.q(r.value),
+            logfmt.q(Config.explain(e).?),
+        }) else try logfmt.line(err, .err, "config", "detail={f}", .{logfmt.q(Config.explain(e) orelse @errorName(e))});
         return @backingInt(Exit.config);
     };
     request_log.enabled.store(cfg.log_requests, .monotonic);
-    // `RUNNER_ENGINE=cli` runs `dagger run ... sh -c ...` and `cat` for every job. The release image
-    // (built FROM scratch) has none of them, and without this check each job would fail in "Set up
-    // job" instead of the pool not starting.
-    if (cfg.engine == .cli and !cfg.dry_run and !cfg.db_check) {
-        if (try job_steps.missingCliPrograms(arena, io, init.environ_map.get("PATH"), cfg.dagger_cmd)) |m| {
-            try logfmt.line(err, .err, "config", "detail={f}", .{logfmt.q(m)});
-            return @backingInt(Exit.config);
-        }
-    }
     // The host paths jobs may bind are checked once, now: a bad entry is the operator's to fix,
     // never a list quietly narrower or wider than the one they wrote.
     // The list every job is then held to (`Backend.configFor`), never read from the setting again.
-    if (cfg.backend == .native and cfg.native_host_paths.len > 0) {
+    if (cfg.native_host_paths.len > 0) {
         // A rootless runner's job root is the runner's own user on the host, with no idmapping:
         // what it wrote there would be the runner's, and it could change the runner's files.
         if (std.os.linux.geteuid() != 0) {
@@ -212,7 +204,6 @@ pub fn main(process_init: std.process.Init) !u8 {
     const secrets = try allSecrets(arena, &cfg, pg_cfg);
     // The ports a job container must never publish on the host (`native/publish.zig`).
     cfg.native_reserved_ports = try native_publish.reservedPorts(arena, if (pg_cfg) |p| p.port else null, &.{
-        cfg.engine_host,
         cfg.docker_socket,
         init.environ_map.get("DOCKER_HOST") orelse "",
     });
@@ -257,7 +248,7 @@ pub fn main(process_init: std.process.Init) !u8 {
     }
     if (cfg.platform != .github) return giteaMain(init, &cfg, log, err, secrets, name);
 
-    if (try refuseNativeWithoutEngine(arena, io, init, &cfg, err)) |code| return code;
+    if (try refuseUnusableNative(arena, io, init, &cfg, err)) |code| return code;
 
     // The network library's client, which every call uses (the live feed included), is made on first
     // use and freed here, once the runners are done (`net_client.zig`).
@@ -286,24 +277,23 @@ pub fn main(process_init: std.process.Init) !u8 {
     return result;
 }
 
-/// With no engine a job native cannot run fails, so a machine that cannot run native steps would
-/// fail every job: found now, before registering, not per job. The exit code to stop with, or null.
-fn refuseNativeWithoutEngine(
+/// A machine that cannot run native steps would fail every job: found now, before registering, not
+/// per job. The exit code to stop with, or null.
+fn refuseUnusableNative(
     arena: std.mem.Allocator,
     io: std.Io,
     init: std.process.Init,
     cfg: *const Config,
     err: *std.Io.Writer,
 ) !?u8 {
-    if (!cfg.engineless()) return null;
     const native = job_steps.Backend.configFor(arena, io, init.environ_map, cfg, true) catch |e| {
-        try logfmt.line(err, .err, "config", "setting=RUNNER_ENGINE=none detail=\"the native backend is not configured\" err={t}", .{e});
+        try logfmt.line(err, .err, "config", "detail=\"the native backend is not configured\" err={t}", .{e});
         return @backingInt(Exit.config);
     };
-    if (nativeRefusal(cfg, arena, io, init.gpa, native, job_steps.Backend.reprobe, .{})) |why| {
+    if (nativeRefusal(arena, io, init.gpa, native, job_steps.Backend.reprobe, .{})) |why| {
         // May pass later (nftables busy, no network yet for the image): a code systemd and
         // compose restart on, after the retries.
-        try logfmt.line(err, .err, "native_unusable", "setting=RUNNER_ENGINE=none why={f} exit={d} " ++
+        try logfmt.line(err, .err, "native_unusable", "why={f} exit={d} " ++
             "effect=\"systemd restarts the runner, which refuses again until the machine can\"", .{
             logfmt.q(why), @backingInt(Exit.native),
         });
@@ -334,7 +324,7 @@ fn resolveZigSeeds(
 }
 
 /// A Gitea or Forgejo pool (`gitea/poller.zig`): none of the GitHub set-up above applies (App,
-/// registrations to settle, stale sweep, database). The engine and Zig seed checks, the HTTP
+/// registrations to settle, stale sweep, database). The Zig seed checks, the HTTP
 /// client and the end's wait for the native store's upkeep are the jobs' own, as GitHub's.
 fn giteaMain(
     init: std.process.Init,
@@ -345,7 +335,7 @@ fn giteaMain(
     name: []const u8,
 ) !u8 {
     const arena = init.arena.allocator();
-    if (try refuseNativeWithoutEngine(arena, init.io, init, cfg, err)) |code| return code;
+    if (try refuseUnusableNative(arena, init.io, init, cfg, err)) |code| return code;
     // The network library's process-wide client (the instance's calls go through it), freed once
     // the runners are done.
     defer net_client.deinit();
@@ -381,13 +371,11 @@ fn giteaMain(
 /// that doubles, `attempts` times in all (about 75 s with the defaults).
 const Retry = struct { attempts: u32 = 5, first_wait_ms: u32 = 5000 };
 
-/// Why a runner with no engine (`RUNNER_ENGINE=none`) cannot start: the native backend's probe
-/// (`Backend.reprobe`, passed as `probe`) found the machine unable to run native steps on each
-/// of the attempts. Null when the runner has an engine, which has the fallback, or when an
-/// attempt passed. (`Backend.usable` remembers a failure for five minutes, so the same answer
+/// Why the runner cannot start: the native backend's probe (`Backend.reprobe`, passed as `probe`)
+/// found the machine unable to run native steps on each of the attempts. Null when an attempt
+/// passed. (`Backend.usable` remembers a failure for five minutes, so the same answer
 /// would burn every job in that time.)
 fn nativeRefusal(
-    cfg: *const Config,
     arena: std.mem.Allocator,
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -395,7 +383,6 @@ fn nativeRefusal(
     probe: anytype,
     retry: Retry,
 ) ?[]const u8 {
-    if (!cfg.engineless()) return null;
     const n = native orelse return "the native backend is not configured";
     var why: ?[]const u8 = null;
     var wait_ms = retry.first_wait_ms;
@@ -410,12 +397,7 @@ fn nativeRefusal(
     return why;
 }
 
-test "a runner with no engine refuses to start when the native probe fails" {
-    var env: std.process.Environ.Map = .init(std.testing.allocator);
-    defer env.deinit();
-    try env.put("GH_TOKEN", "t");
-    try env.put("GH_SCOPE", "o/r");
-    try env.put("RUNNER_BACKEND", "native");
+test "the runner refuses to start when the native probe fails, after trying again" {
     const stub = struct {
         var calls: u32 = 0;
         var fail_first: u32 = 100;
@@ -428,23 +410,18 @@ test "a runner with no engine refuses to start when the native probe fails" {
     const arena = std.testing.allocator;
     const io = std.testing.io;
     const native: job_steps.Backend.Config = .{};
-    // With an engine, jobs fall back to it: nothing is probed.
-    const with_engine = try Config.load(&env, &.{"runner"});
-    try std.testing.expect(nativeRefusal(&with_engine, arena, io, arena, native, stub.probe, .{}) == null);
-    try std.testing.expectEqual(@as(u32, 0), stub.calls);
-    // With none, the probe's reason is the refusal.
-    try env.put("RUNNER_ENGINE", "none");
-    const none = try Config.load(&env, &.{"runner"});
     const retry: Retry = .{ .attempts = 3, .first_wait_ms = 0 };
-    const why = nativeRefusal(&none, arena, io, arena, native, stub.probe, retry).?;
+    const why = nativeRefusal(arena, io, arena, native, stub.probe, retry).?;
     try std.testing.expectEqualStrings("nftables is busy", why);
     // Tried again before giving up, since a failure may pass.
     try std.testing.expectEqual(@as(u32, 3), stub.calls);
     // And a failure that passes on the way lets the runner start.
     stub.calls = 0;
     stub.fail_first = 2;
-    try std.testing.expect(nativeRefusal(&none, arena, io, arena, native, stub.probe, retry) == null);
+    try std.testing.expect(nativeRefusal(arena, io, arena, native, stub.probe, retry) == null);
     try std.testing.expectEqual(@as(u32, 3), stub.calls);
+    // No native configuration is a refusal too.
+    try std.testing.expect(nativeRefusal(arena, io, arena, null, stub.probe, retry) != null);
 }
 
 /// The GitHub App's installation tokens, with the first one minted now: a key GitHub does not
@@ -603,8 +580,8 @@ fn printVersionIfAsked(io: std.Io, args: []const [:0]const u8) !bool {
         var out_buf: [256]u8 = undefined;
         var w: std.Io.File.Writer = .initStreaming(.stdout(), io, &out_buf);
         try w.interface.print(
-            "zig-runner {s} (runner protocol {s}, Dagger {s})\n",
-            .{ build_version.string, broker.version, engine.client_version },
+            "zig-runner {s} (runner protocol {s})\n",
+            .{ build_version.string, broker.version },
         );
         try w.interface.flush();
         return true;
@@ -823,7 +800,7 @@ fn onStopSignal(_: std.posix.SIG) callconv(.c) void {
     if (loop.stop_signals.fetchAdd(1, .acq_rel) >= 1) std.process.exit(130);
 }
 
-/// `--exec-job`, a dev helper: runs a saved acquirejob response through the Dagger executor.
+/// `--exec-job`, a dev helper: runs a saved acquirejob response through the native executor.
 fn execJobFile(
     init: std.process.Init,
     cfg: *const Config,
@@ -849,14 +826,10 @@ fn execJobFile(
     log.setSecrets(job.secrets);
     // A native job's last-out walk of the tool cache runs on a thread: ended before this returns.
     defer tool_trees.process_idle_walks.stopAll(io);
-    const res = try job_steps.run(arena, io, init.environ_map, .{
-        .dagger_cmd = cfg.dagger_cmd,
+    const res = try job_steps.run(arena, io, .{
         .image = cfg.image,
         .js_runtime = cfg.js_runtime,
-        .engine = cfg.engineEndpoint(),
-        .engineless = cfg.engineless(),
         .gpa = init.gpa,
-        .nesting = cfg.dagger_nesting,
         .package_caches = cfg.package_caches,
         .tool_trees = cfg.tool_trees,
         .uv_env_in_cache = cfg.uv_env_in_cache,
@@ -867,9 +840,7 @@ fn execJobFile(
         .step_cache = cfg.step_cache,
         .step_user = cfg.step_user,
         .provisioned_image = cfg.provisioned_image,
-        .output_keys = cfg.output_keys,
         .enforce_volatile = cfg.enforce_volatile,
-        .output_keys_days = cfg.output_keys_days,
         .sink_job_id = job.check_run_id,
         // A saved job is held to the same rule as one from GitHub: native steps only where the
         // runner's trusted refs vouch for it.
@@ -898,7 +869,7 @@ fn execJobFile(
         if (a.an.title) |t| try err.print(" [{s}]", .{t});
         try err.print(" {s}\n", .{a.an.message});
     }
-    if (res.engine_error) |m| try err.print("dagger error:\n{s}\n", .{m});
+    if (res.job_error) |m| try err.print("job error:\n{s}\n", .{m});
     try err.print("job {s}\n", .{if (res.succeeded) "succeeded" else "failed"});
     return @backingInt(if (res.succeeded) Exit.done else Exit.github);
 }

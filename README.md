@@ -2,14 +2,10 @@
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Open-Blue/zig-runner/badge)](https://scorecard.dev/viewer/?uri=github.com/Open-Blue/zig-runner)
 
-A self-hosted GitHub Actions runner written in Zig. One small process runs many runners, and each
-job's steps run in one of two backends:
-
-- **Dagger** (the default): each step runs in a [Dagger](https://dagger.io) engine, which caches
-  steps across runs.
-- **Native** (`RUNNER_BACKEND=native`): the runner runs steps itself, with Linux namespaces,
-  overlayfs, cgroup v2 and seccomp. The image pull, layer store and sandbox are Zig in this
-  repository, with no runc or containerd. See [docs/native-backend.md](docs/native-backend.md).
+A self-hosted GitHub Actions runner written in Zig. One small process runs many runners, and runs
+each job's steps itself, with Linux namespaces, overlayfs, cgroup v2 and seccomp. The image pull,
+the layer store that caches steps across runs, and the sandbox are Zig in this repository, with no
+Docker, runc or containerd. See [docs/native-backend.md](docs/native-backend.md).
 
 It is built for trusted jobs on machines you own. It splits jobs by trust, keeps untrusted jobs
 away from trusted caches, and takes a job only when the machine has the memory for it.
@@ -17,12 +13,11 @@ away from trusted caches, and takes a job only when the machine has the memory f
 ## Quick start
 
 You need Zig 0.17 and, on a bare machine, `git curl xz-utils sudo nftables iproute2 util-linux procps`
-(the native backend needs the last four). To get Zig, run `.github/scripts/install-zig.sh`, which
+(the sandbox needs the last four). To get Zig, run `.github/scripts/install-zig.sh`, which
 installs the pinned version after checking ziglang.org's published checksum (it appends the
 directory to the file `GITHUB_PATH` names), or download it from
-[ziglang.org](https://ziglang.org/download/) and check the checksum yourself. The Dagger backend also
-needs Docker; the native backend with `RUNNER_ENGINE=none` needs none. A cold build takes about five
-minutes. [.github/scripts/fresh-install.sh](.github/scripts/fresh-install.sh) does all of this on a
+[ziglang.org](https://ziglang.org/download/) and check the checksum yourself. Docker is not needed.
+A cold build takes about five minutes. [.github/scripts/fresh-install.sh](.github/scripts/fresh-install.sh) does all of this on a
 throwaway machine ([docs/OPERATIONS.md](docs/OPERATIONS.md), "A fresh install").
 
 ```sh
@@ -68,8 +63,8 @@ sudo install -m 0644 deploy/apparmor/usr.local.bin.zig-runner /etc/apparmor.d/
 sudo apparmor_parser -r /etc/apparmor.d/usr.local.bin.zig-runner
 ```
 
-The profile attaches by path, so edit it if the runner is installed elsewhere. Root runners and the
-Dagger backend don't need it. The runner never installs it, but when the restriction stops its
+The profile attaches by path, so edit it if the runner is installed elsewhere. Root runners don't
+need it. The runner never installs it, but when the restriction stops its
 sandbox, the error names it.
 
 ## Documentation
@@ -90,8 +85,7 @@ sandbox, the error names it.
 ## Repository layout
 
 - `runner/`: the source, `build.zig`, and the `Dockerfile` for the runner image
-- `deploy/`: systemd units, Compose files, the engine's configuration, example env files, the
-  AppArmor profile
+- `deploy/`: the systemd unit, the Compose file, example env files, the AppArmor profile
 - `db/migrations/`: the schema for the optional Postgres mode (run state and logs)
 - `proofs/`: SPIN models of the native store
 

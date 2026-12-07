@@ -1,7 +1,7 @@
 # Gitea and Forgejo (#520)
 
-zig-runner can serve a Gitea or Forgejo instance instead of GitHub: the same runner, its native or
-Dagger backend, its step cache and its trust rules, for the tasks an instance hands out. This page
+zig-runner can serve a Gitea or Forgejo instance instead of GitHub: the same runner, its sandbox,
+its step cache and its trust rules, for the tasks an instance hands out. This page
 is how to set it up and what a job from an instance sees. Linux only, as everywhere else.
 
 Tested live against Gitea 28.3 and Forgejo 13.0 (register, fetch, run, report, cancel), and the
@@ -10,17 +10,14 @@ weekly oracle run compares 79 real tasks from both with what Gitea's own workflo
 
 ## Install
 
-Build or download the runner as the [README](../README.md#quick-start) says. The native backend
-with `RUNNER_ENGINE=none` needs no Docker and no GitHub credentials; the instance's runner token is
-the only secret. In `/etc/zig-runner.env` (or the unit's environment):
+Build or download the runner as the [README](../README.md#quick-start) says. It needs no Docker and
+no GitHub credentials; the instance's runner token is the only secret. In `/etc/zig-runner.env` (or the unit's environment):
 
 ```sh
 RUNNER_PLATFORM=gitea                      # or forgejo
 RUNNER_GITEA_URL=https://git.example.com   # the instance's address: http(s)://host[:port], no path
 RUNNER_GITEA_REGISTRATION_TOKEN=...        # only until the runner is registered
 RUNNER_LABELS=self-hosted,linux,zig        # what workflows name in runs-on
-RUNNER_BACKEND=native
-RUNNER_ENGINE=none
 RUNNER_TRUSTED_REFS=refs/heads/main        # see Trust, below
 ```
 
@@ -125,9 +122,7 @@ workflow is read as Gitea's model reads it: a service is an image, or a mapping 
 `ports`, `volumes`, `options` and `credentials`, and Gitea's own `cmd`.
 
 - `cmd: [a, b]` starts the image's entrypoint with these arguments in place of the image's default
-  command (Docker's `create IMAGE COMMAND`). Each element may be an expression. The native backend
-  does it; the Dagger backend logs "Service cmd is not supported by the Dagger backend and was
-  ignored".
+  command (Docker's `create IMAGE COMMAND`). Each element may be an expression.
 - `volumes` and the options the native backend does not carry out are logged and ignored, as for a
   GitHub job.
 - A `container:` job with `services:` is the same job as on GitHub.

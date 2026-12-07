@@ -3,12 +3,12 @@
 //! downloaded from ziglang.org with its `.minisig`, the signature and its trusted comment are
 //! verified against Zig's pinned public key (`minisign.zig`), and only then is the tarball's
 //! sha256 handed to the seed build, whose exec checks the tarball it downloads against it. The seed
-//! stays a function of the version and that digest, so the engine still caches it by its recipe.
+//! stays a function of the version and that digest, so a seed is built once per release.
 //!
 //! Which versions are seeded is configuration (`Config.zig_seed_versions`), never a job's choice,
 //! and even a list a job could influence would only pick which official, signed release is seeded,
 //! never what is in it. A few at most (`max_versions`): each costs a download at startup, a seed
-//! build per engine and about 60 MB in every Zig job's global cache.
+//! build and about 60 MB in every Zig job's global cache.
 const std = @import("std");
 const Sha256 = @import("sha256.zig").Sha256;
 const builtin = @import("builtin");
@@ -23,7 +23,7 @@ pub const public_key = "RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
 
 pub const max_versions = 3;
 
-/// The release tarball for this machine's architecture (the engine's: they share a host). A
+/// The release tarball for this machine's architecture (the runner's own). A
 /// development build is under `builds/`, a release under `download/<version>/`.
 pub fn tarballUrl(arena: std.mem.Allocator, version: []const u8) ![]const u8 {
     const name = try tarballName(arena, version);

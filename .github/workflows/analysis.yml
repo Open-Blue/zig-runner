@@ -7,7 +7,7 @@ name: analysis
 #                  bounded number of runs (.github/scripts/zig-fuzz.sh): the parsers that read what
 #                  registries, workflows, jobs and servers hand the runner, and the text paths
 #                  that guard secrets and a job's environment (masking, file commands, the
-#                  broker's messages, HTTP/2 framing) held to GitHub's runner, and the runner's own
+#                  broker's messages) held to GitHub's runner, and the runner's own
 #                  zstd decoder held to std's, and libzstd, which reads the layers, to that decoder,
 #                  and zlib-ng's inflater held to std's, on every input (an image layer from any
 #                  registry), and the native Dockerfile builder's parser and planner, which read
@@ -25,8 +25,8 @@ name: analysis
 #                  with it too: ci's pass runs where the native backend cannot make a sandbox, so
 #                  its tests skip there.
 #   ThreadSanitizer, end to end
-#                  the end-to-end suite (ci's "End to end", .github/scripts/e2e.sh) on both
-#                  backends with a runner built under ThreadSanitizer: the runner's main loop, its
+#                  the end-to-end suite (ci's "End to end", .github/scripts/e2e.sh) with a
+#                  runner built under ThreadSanitizer: the runner's main loop, its
 #                  pool and its helpers, which no test reaches. Any report in the runner's log or
 #                  the jobs' fails it.
 #   Tests, every sweep in full
@@ -116,7 +116,7 @@ jobs:
     strategy:
       fail-fast: false
       # About five minutes of fuzzing each on GitHub's runner, from the first run's speeds (2,000
-      # runs a second for regular expressions, HPACK and minisign, 25,000 for references and
+      # runs a second for regular expressions and minisign, 25,000 for references and
       # manifests; the build before them takes about two minutes). zig-fuzz.sh gives each 30,
       # since a corpus that grows slows its target, and a run past them is taken for a hang.
       matrix:
@@ -131,7 +131,6 @@ jobs:
           - { target: expressions, runs: 1M }
           - { target: YAML, runs: 5M }
           - { target: regular expressions, runs: 1M }
-          - { target: HPACK, runs: 1M }
           - { target: hashFiles patterns, runs: 1M }
           - { target: minisign, runs: 1M }
           - { target: workflow commands, runs: 3M }
@@ -139,12 +138,11 @@ jobs:
           # The text paths that guard secrets and a job's environment: about ten minutes of
           # fuzzing each, from their first run here (pull request #300): 600 runs a second for
           # secret masking (each run a whole step's log through records, line cuts, commands and
-          # masking), 2,300 for file commands, 4,600 for job messages, 1,400 for HTTP2 frames,
-          # with room for corpora that grow.
+          # masking), 2,300 for file commands, 4,600 for job messages, with room for corpora that
+          # grow.
           - { target: secret masking, runs: 300K }
           - { target: file commands, runs: 1M }
           - { target: job messages, runs: 2M }
-          - { target: HTTP2 frames, runs: 800K }
           # Two decoders per input, std's slow one among them (libzstd's target runs the runner's
           # decoder and libzstd instead): about 500 runs a second on a laptop
           # and 1,000 on GitHub's runner (the first run, pull request #426: 200K in 3 minutes after
@@ -386,7 +384,7 @@ jobs:
             .github/scripts/zig-test.sh
 
   # ci's "End to end" (its comments say what each step is for), with the runner built under
-  # ThreadSanitizer (`e2e.sh build BIN tsan`), and each pass followed by `e2e.sh races`, which
+  # ThreadSanitizer (`e2e.sh build BIN tsan`), and the pass followed by `e2e.sh races`, which
   # fails on any report in the runner's log or the jobs' logs. The same e2e environment, App and
   # runner-bench workflows; skipped, still reporting, without its key.
   #
@@ -418,12 +416,6 @@ jobs:
             echo "run=true" >>"$GITHUB_OUTPUT"
           fi
 
-      - name: Start the engine
-        if: steps.go.outputs.run == 'true'
-        run: |
-          mkdir -p "$RUNNER_TEMP/e2e"
-          nohup .github/scripts/e2e.sh engine >"$RUNNER_TEMP/e2e/engine.log" 2>&1 &
-
       - name: Install Zig
         if: steps.go.outputs.run == 'true'
         run: .github/scripts/install-zig.sh
@@ -439,7 +431,9 @@ jobs:
 
       - name: Make the native rootfs
         if: steps.go.outputs.run == 'true'
-        run: nohup .github/scripts/e2e.sh rootfs "$RUNNER_TEMP/zig-runner" >"$RUNNER_TEMP/e2e/rootfs.log" 2>&1 &
+        run: |
+          mkdir -p "$RUNNER_TEMP/e2e"
+          nohup .github/scripts/e2e.sh rootfs "$RUNNER_TEMP/zig-runner" >"$RUNNER_TEMP/e2e/rootfs.log" 2>&1 &
 
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         if: steps.go.outputs.run == 'true'
@@ -457,7 +451,7 @@ jobs:
           KEY: ${{ secrets.E2E_GH_APP_PRIVATE_KEY }}
         run: (umask 077 && printf '%s\n' "$KEY" >"$RUNNER_TEMP/e2e-app.pem")
 
-      # A pass's suite failing and its races are both reported, the races last. The TSan runner
+      # The suite failing and its races are both reported, the races last. The TSan runner
       # has not stopped on its SIGTERM within 60 s in these passes, and `stop` then kills it
       # (#628). The cause first assumed here, that TSan defers a signal to its thread's next call
       # into libc while std.Io parks its threads in raw futex syscalls, did not reproduce: a
@@ -466,40 +460,25 @@ jobs:
       # thread's state, stacks and signal masks and the log's end before it kills, which is
       # where to read why. Reports are written as races happen, so only a race in the shutdown
       # itself is lost.
-      - name: End to end on Dagger
+      - name: End to end, native
         if: steps.go.outputs.run == 'true'
         env:
           GH_APP_ID: ${{ vars.E2E_GH_APP_ID }}
           E2E_GH_TOKEN: ${{ steps.app.outputs.token }}
           E2E_ZIG_RUNNER_REF: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          label="tsan-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-dagger"
-          GH_APP_PRIVATE_KEY_FILE="$RUNNER_TEMP/e2e-app.pem" .github/scripts/e2e.sh start "$RUNNER_TEMP/zig-runner" dagger "$label"
-          status=0
-          .github/scripts/e2e.sh check "$label" dagger || status=$?
-          .github/scripts/e2e.sh stop
-          .github/scripts/e2e.sh races dagger || status=1
-          exit "$status"
-
-      - name: End to end, native
-        if: ${{ !cancelled() && steps.go.outputs.run == 'true' }}
-        env:
-          GH_APP_ID: ${{ vars.E2E_GH_APP_ID }}
-          E2E_GH_TOKEN: ${{ steps.app.outputs.token }}
-          E2E_ZIG_RUNNER_REF: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
           label="tsan-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-native"
-          GH_APP_PRIVATE_KEY_FILE="$RUNNER_TEMP/e2e-app.pem" .github/scripts/e2e.sh start "$RUNNER_TEMP/zig-runner" native "$label"
+          GH_APP_PRIVATE_KEY_FILE="$RUNNER_TEMP/e2e-app.pem" .github/scripts/e2e.sh start "$RUNNER_TEMP/zig-runner" "$label"
           status=0
-          .github/scripts/e2e.sh check "$label" native || status=$?
+          .github/scripts/e2e.sh check "$label" || status=$?
           .github/scripts/e2e.sh stop
-          .github/scripts/e2e.sh races native || status=1
+          .github/scripts/e2e.sh races || status=1
           exit "$status"
 
       - name: The runner's log, on a failure
         if: ${{ failure() && steps.go.outputs.run == 'true' }}
         run: |
-          for f in "$RUNNER_TEMP"/e2e/engine.log "$RUNNER_TEMP"/e2e/rootfs.log "$RUNNER_TEMP"/e2e/runner-*.log; do
+          for f in "$RUNNER_TEMP"/e2e/rootfs.log "$RUNNER_TEMP"/e2e/runner-*.log; do
             [ -e "$f" ] || continue
             stop="e2e-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
             echo "::group::$(basename "$f")"
@@ -511,7 +490,7 @@ jobs:
           # The whole logs, tokens masked, as an artifact: the 300 lines above are the end of a run,
           # and a leg whose jobs never started (11-19, Dagger) has its cause at the start.
           mkdir -p "$RUNNER_TEMP/e2e-logs"
-          for f in "$RUNNER_TEMP"/e2e/engine.log "$RUNNER_TEMP"/e2e/rootfs.log "$RUNNER_TEMP"/e2e/runner-*.log; do
+          for f in "$RUNNER_TEMP"/e2e/rootfs.log "$RUNNER_TEMP"/e2e/runner-*.log; do
             [ -e "$f" ] || continue
             sed -E 's/(gh[opsu]|github_pat)_[A-Za-z0-9_]{20,}/***/g' "$f" >"$RUNNER_TEMP/e2e-logs/$(basename "$f")"
           done

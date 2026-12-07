@@ -7,11 +7,9 @@ const job_mod = @import("../job.zig");
 const expr = @import("../expr.zig");
 const action = @import("../action.zig");
 const config = @import("../config.zig");
-const Query = @import("../dagger/query.zig").Query;
 const Exec = @import("Exec.zig");
 const Mount = @import("../steps.zig").Mount;
 const SecretRef = @import("../steps.zig").SecretRef;
-const gql = @import("../steps.zig").gql;
 const idOf = @import("../steps.zig").idOf;
 const shellQuote = @import("../steps.zig").shellQuote;
 const inputEnv = @import("../steps.zig").inputEnv;
@@ -70,40 +68,15 @@ const npm_node_shim =
     \\
 ;
 
-/// The ids of a JavaScript runtime's files in its image: the binary (`bin`), npm when the runtime
-/// ships it (`npm`), and on musl the C++ runtime it needs (`libs`).
-fn runtimeQuery(arena: Allocator, rt: RuntimeSource, musl: bool) ![]const u8 {
-    var q: Query = .init(arena);
-    try q.open("container");
-    try q.call("from", .{ .address = rt.image });
-    try q.callAs("bin", "file", .{ .path = rt.binary });
-    try q.leaf("id");
-    try q.close(1);
-    if (rt.npm_dir) |npm| {
-        try q.callAs("npm", "directory", .{ .path = npm });
-        try q.leaf("id");
-        try q.close(1);
-    }
-    if (musl) {
-        try q.callAs("libs", "directory", .{ .path = "/usr/lib" });
-        try q.call("filter", .{ .include = &[_][]const u8{ "libstdc++.so*", "libgcc_s.so*" } });
-        try q.leaf("id");
-        try q.close(2);
-    }
-    return q.finish();
-}
-
-/// The ids of a runtime's files (`runtimeQuery`'s answer): from Dagger, or on the native backend
-/// the files' host paths in the native store, the image pulled by P3 (`docker_action.find`), as
-/// `host:<path>` ids that the native backend binds (`Backend.applyMounts`), nosuid and nodev. On
-/// musl (any image is native since P3: `container: alpine`), the musl runtime with its C++ runtime
-/// (`libs`), as Dagger's query filters it from the image's /usr/lib. Null with `msg` when the
-/// image cannot be had.
+/// The ids of a runtime's files: their host paths in the native store, the image pulled by P3
+/// (`docker_action.find`), as `host:<path>` ids that the native backend binds
+/// (`Backend.applyMounts`), nosuid and nodev. On musl (`container: alpine`), the musl runtime
+/// with its C++ runtime (`libs`), from the image's /usr/lib. Null with `msg` when the image
+/// cannot be had.
 fn runtimeFiles(x: *Exec, rt: RuntimeSource, msg: *[]const u8) !?std.json.Value {
     const arena = x.arena;
-    const b = x.native orelse
-        return gql(arena, x.transport, try runtimeQuery(arena, rt, x.musl), msg) catch null;
-    // P3's pull (or the tests' images directory), as Dagger pulls the runtime's image.
+    const b = x.native;
+    // P3's pull (or the tests' images directory).
     const img = switch (try docker_action.find(arena, b.gpa, b.io, b.images_dir, b.store_cfg.root, rt.image, b.image_tag_ttl_s, &b.held)) {
         .image => |i| i,
         .missing => |why| {
@@ -138,7 +111,7 @@ fn runtimeFiles(x: *Exec, rt: RuntimeSource, msg: *[]const u8) !?std.json.Value 
 }
 
 /// The C++ runtime a musl runtime needs (`libstdc++.so*`, `libgcc_s.so*`), copied from its
-/// image's /usr/lib into a directory of the job's own, as Dagger's `filter` takes them: binding the
+/// image's /usr/lib into a directory of the job's own, as `filter`ed: binding the
 /// whole /usr/lib would put the image's other libraries on the runtime's library path. Its
 /// symlinks are copied as symlinks (they name their neighbours), nothing is followed out of it.
 fn cxxRuntime(
@@ -375,7 +348,7 @@ fn command(
 
 /// Inputs as INPUT_<NAME> (spaces become underscores, as in @actions/core), the action's
 /// location, and the services actions/cache and artifact actions talk to — on top of the step's
-/// env, split into plain variables and Dagger secrets.
+/// env, split into plain variables and secrets.
 pub fn jsEnv(
     x: *Exec,
     act: Loaded,
@@ -394,17 +367,15 @@ pub fn jsEnv(
     var secret: std.ArrayList(SecretRef) = .empty;
     try plain.appendSlice(arena, step_env);
     try secret.appendSlice(arena, step_secret);
-    splitEnv(
+    try splitEnv(
         arena,
-        x.transport,
         x.job.*,
         x.sh,
         &x.secrets,
         env.items,
         &plain,
         &secret,
-        &x.err_msg,
-    ) catch return error.EngineFailed;
+    );
     return .{ .plain = plain.items, .secret = secret.items };
 }
 
