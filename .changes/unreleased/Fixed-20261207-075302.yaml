@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'Netlink requests no longer send uninitialised pad bytes to the kernel: the request buffer starts zeroed (Valgrind''s memcheck reported them in the bridge set-up).'
+time: 2026-12-07T07:53:02.243306565-05:00
