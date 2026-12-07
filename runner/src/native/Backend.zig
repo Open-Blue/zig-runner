@@ -302,6 +302,8 @@ seed_layers: std.ArrayList([]const u8) = .empty,
 seed_ids: std.ArrayList([]const u8) = .empty,
 /// Tests: the Zig cache seed's build, in place of downloading and running a Zig release.
 test_seed_script: ?[]const u8 = null,
+/// Tests: see `Config.test_exec`.
+test_exec: ?TestExec = null,
 /// How long a new named volume's filling from the image may take (`seedVolume`); tests shorten it.
 volume_seed_limit_ms: u64 = volumes.seed_limit_ms,
 /// Tests: the filling's script, in place of `cp -a`.
@@ -446,7 +448,17 @@ pub const Config = struct {
     /// Tests: the host's resolver file a root runner's jobs get theirs from (`net.jobResolver`),
     /// instead of the host's own (`net.resolv_paths`).
     test_resolv_conf: []const u8 = "",
+    /// Tests of the steps code (`steps/testing.zig`'s `FakeExec`): every exec is answered by it
+    /// instead of run in a sandbox, so those tests run where no sandbox can be made.
+    test_exec: ?TestExec = null,
 };
+
+/// What answers a job's execs in tests (`Config.test_exec`): the fake of `steps/testing.zig`,
+/// which, given the exec's argv and env and the directory of the layer it would write, sends the
+/// exec's output to `out` and writes into the layer what the exec would have (`FakeExec.run`),
+/// and stops the exec under way as `abort` stops a sandbox's (`FakeExec.abort`).
+/// Only in tests: the runner itself never imports the fake.
+pub const TestExec = if (builtin.is_test) *@import("../steps/testing.zig").FakeExec else noreturn;
 
 /// One layer of the job's overlay.
 pub const Layer = struct {
@@ -752,6 +764,9 @@ fn servicesUnsupported(job: job_mod.Job, cfg: Config) ?[]const u8 {
 /// runner, it also makes the network's NAT rules (`net.natRules`) and checks the jobs' ids and
 /// subnet against the host's.
 pub fn usable(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config) ?[]const u8 {
+    // A fake's execs need no sandbox (`Config.test_exec`), nor the probe's cache, which is the
+    // process's and other tests' too.
+    if (cfg.test_exec != null) return null;
     probe_mu.lockUncancelable(io);
     defer probe_mu.unlock(io);
     const now = std.Io.Clock.awake.now(io).toMilliseconds();
@@ -1113,6 +1128,7 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
         .idmapped_min_entries = cfg.idmapped_min_entries,
         .gate = cfg.gate,
         .test_seed_script = cfg.test_seed_script,
+        .test_exec = cfg.test_exec,
         .volume_seed_limit_ms = cfg.test_volume_seed_limit_ms orelse volumes.seed_limit_ms,
         .test_volume_seed = cfg.test_volume_seed,
         .images_dir = cfg.images,
@@ -3176,6 +3192,7 @@ fn send(ptr: *anyopaque, arena: Allocator, doc: []const u8, limit: usize) anyerr
 /// another job running the same key (`claimKey`).
 fn abort(ptr: *anyopaque) bool {
     const b: *Backend = @ptrCast(@alignCast(ptr));
+    if (builtin.is_test) if (b.test_exec) |f| return f.abort();
     // A paused (frozen) job takes no signal until it is thawed: thawed first (`Gate.thaw`).
     if (b.gate) |g| g.thaw();
     if (b.running.kill(b.io)) return true;
@@ -3310,6 +3327,11 @@ fn runIn(
     const upper = if (new_layer) try b.layerName('L') else "BU";
     const upper_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ b.dir, upper });
     try std.Io.Dir.cwd().createDirPath(b.io, upper_path);
+    if (builtin.is_test) if (b.test_exec) |t| {
+        const ended = try t.run(arena, argv, env, upper_path, out);
+        if (new_layer) try b.pushLayer(upper, upper_path, idmapped);
+        return ended;
+    };
     const base_id = b.idBase();
     const netns = b.networkPath() catch return .{
         .code = 1,
@@ -3370,11 +3392,14 @@ fn runIn(
         .container_opts = b.sandbox_opts,
     }, &b.running, out);
     b.timings.helper(arena, ended.helper, ended.spawned, ended.ended);
-    if (new_layer) {
-        try b.layers.append(arena, .{ .name = upper, .path = upper_path, .canonical = idmapped });
-        b.layers_pushed += 1;
-    }
+    if (new_layer) try b.pushLayer(upper, upper_path, idmapped);
     return ended;
+}
+
+/// The layer an exec wrote (`runIn`), now the job's top.
+fn pushLayer(b: *Backend, name: []const u8, path: []const u8, canonical: bool) !void {
+    try b.layers.append(b.arena, .{ .name = name, .path = path, .canonical = canonical });
+    b.layers_pushed += 1;
 }
 
 /// The fewest entries (files, directories, anything) a step's layer must be expected to hold for
@@ -5112,7 +5137,10 @@ fn lookup(passwd: []const u8, name: ?[]const u8, uid: ?u32) ?[2]u32 {
 /// What `Exec.writePendingEnv` adds to Dagger's container before a step: the variables and PATH
 /// entries the steps before it asked for (`GITHUB_ENV`, `GITHUB_PATH`), then forgotten. A PATH
 /// set through GITHUB_ENV gets every GITHUB_PATH directory in front, as GitHub's runner puts
-/// them; otherwise the new directories go in front of the container's PATH.
+/// them; otherwise the new directories go in front of the container's PATH. In a `container:`
+/// job, GitHub's runner gives a step every GITHUB_PATH directory, then the container's own PATH
+/// (`ContainerStepHost`: `-e PATH="<directories>:<ContainerRuntimePath>"`, after the step's
+/// env), so a PATH from GITHUB_ENV is not under them: as `Exec.writePendingEnv` does on Dagger.
 fn applyPendingEnv(b: *Backend, x: *Exec) !void {
     const ev = x.ev;
     var path_set = false;
@@ -5120,12 +5148,18 @@ fn applyPendingEnv(b: *Backend, x: *Exec) !void {
         const path = std.mem.eql(u8, e.name, "PATH") and ev.path_prepend.items.len > 0;
         const value = if (path) try std.fmt.allocPrint(b.arena, "{s}:{s}", .{
             try Evaluator.prependPath(b.arena, ev.path_prepend.items),
-            e.value,
+            x.container_path orelse e.value,
         }) else e.value;
         path_set = path_set or path;
         try b.put(e.name, value);
     }
-    if (ev.pending_path.items.len > 0 and !path_set) {
+    if (ev.pending_path.items.len > 0 and !path_set) if (x.container_path) |own| {
+        // Every directory, then the container's own PATH, over any other.
+        try b.put("PATH", try std.fmt.allocPrint(b.arena, "{s}:{s}", .{
+            try Evaluator.prependPath(b.arena, ev.path_prepend.items),
+            own,
+        }));
+    } else {
         const current = for (b.env.items) |e| {
             if (std.mem.eql(u8, e.name, "PATH")) break e.value;
         } else "";
@@ -5133,7 +5167,7 @@ fn applyPendingEnv(b: *Backend, x: *Exec) !void {
             try Evaluator.prependPath(b.arena, ev.pending_path.items),
             current,
         }));
-    }
+    };
     ev.pending_env.clearRetainingCapacity();
     ev.pending_path.clearRetainingCapacity();
 }
@@ -7955,6 +7989,46 @@ fn testImageLayersWith(arena: Allocator, etc_files: bool) ![]const []const u8 {
     var t2: oci_layer.TestTar = .{ .a = arena };
     try t2.add(.{ .path = "etc/.wh.gone" });
     return arena.dupe([]const u8, &.{ try t.finish(), try t2.finish() });
+}
+
+test "a native container job's GITHUB_PATH goes in front of the container's own PATH, over a PATH from GITHUB_ENV" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    const img = try testregistry.testImage(arena, "test/img", "1", try testImageLayers(arena), "\"PATH=/usr/bin:/bin\"", true);
+    var server: testregistry.Server = .{ .routes = img.routes };
+    try server.start();
+    defer server.stop();
+    // As actions/runner's ContainerStepHost: `-e PATH="<GITHUB_PATH directories>:<the
+    // container's PATH>"`, after the step's env and GITHUB_ENV's.
+    var job = testJob(&.{
+        // A PATH from GITHUB_ENV with no GITHUB_PATH entry yet: the step's own (a bare `-e PATH`).
+        testStep("echo PATH=/from-github-env:/usr/bin:/bin >> \"$GITHUB_ENV\""),
+        testStep("echo second=$PATH; echo /a >> \"$GITHUB_PATH\""),
+        // GITHUB_PATH alone: the container's own PATH under it, not the earlier GITHUB_ENV one.
+        testStep("echo third=$PATH; echo /b >> \"$GITHUB_PATH\"; echo PATH=/again:/usr/bin:/bin >> \"$GITHUB_ENV\""),
+        // GITHUB_PATH with a PATH from GITHUB_ENV: the container's own PATH under them too.
+        testStep("echo fourth=$PATH"),
+    });
+    job.container = .{ .name = "", .image = .{ .lit = try server.image(arena, "test/img:1") } };
+    var env: std.process.Environ.Map = .init(arena);
+    var w: std.Io.Writer.Allocating = .init(arena);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+    const res = try job_steps.run(arena, std.testing.io, &env, .{
+        .native = cfg,
+        .step_user = .root,
+        .gpa = std.testing.allocator,
+    }, job, &log);
+    const text = w.written();
+    errdefer std.debug.print("{s}\n", .{text});
+    try std.testing.expect(res.succeeded);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Engine: native") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "second=/from-github-env:/usr/bin:/bin\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "third=/a:/usr/bin:/bin\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fourth=/b:/a:/usr/bin:/bin\n") != null);
 }
 
 test "a container job on the native backend: its image pulled with its credentials, its env, no Dagger" {
