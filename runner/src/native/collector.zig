@@ -223,6 +223,18 @@ fn pass(io: std.Io, tasks: []const *Task) void {
 
 const testing = std.testing;
 
+/// Holds the thread once the last one has gone. `drain` returns when a batch is served, while its
+/// thread may still be past its hold check and about to take the next job handed over: a hold set
+/// then does not hold it.
+fn holdIdle(io: std.Io) !void {
+    var waited: u32 = 0;
+    while (pending(io)) : (waited += 1) {
+        if (waited == 10_000) return error.TestCollectorBusy;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    test_hold.store(true, .release);
+}
+
 fn testStore(arena: std.mem.Allocator, io: std.Io, tmp: std.testing.TmpDir) !Store {
     var s: Store = .{ .root = "", .defer_collect = true, .sync_log = Store.newSyncLog(arena) };
     const k, const l = try Store.testLayer(arena, io, tmp, &s, "seed");
@@ -240,7 +252,7 @@ test "collector: a job's upkeep runs on the thread, after submit returned, from 
     s.max_bytes = 0;
     const root = try testing.allocator.dupe(u8, s.root);
     defer testing.allocator.free(root);
-    test_hold.store(true, .release);
+    try holdIdle(io);
     defer test_hold.store(false, .release);
     try testing.expect(submit(io, s, true, 0));
     // The job's end returns and frees its arena: the thread has only its own copy.
@@ -263,7 +275,7 @@ test "collector: jobs ending together are served by one pass at a time, and each
     defer a.deinit();
     const arena = a.allocator();
     const s = try testStore(arena, io, tmp);
-    test_hold.store(true, .release);
+    try holdIdle(io);
     defer test_hold.store(false, .release);
     const passes_before = passes.load(.monotonic);
     most_active.store(0, .monotonic);
@@ -274,7 +286,7 @@ test "collector: jobs ending together are served by one pass at a time, and each
     try testing.expectEqual(passes_before + 1, passes.load(.monotonic));
     try testing.expectEqual(@as(u32, 1), most_active.load(.monotonic));
     // A queue longer than `max_queued` is the caller's own.
-    test_hold.store(true, .release);
+    try holdIdle(io);
     var taken: usize = 0;
     for (0..max_queued + 3) |_| taken += @intFromBool(submit(io, s, false, 0));
     try testing.expectEqual(@as(usize, max_queued), taken);
@@ -337,7 +349,7 @@ test "collector: a runner that stops waits for the thread within its limit and n
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     const s = try testStore(a.allocator(), io, tmp);
-    test_hold.store(true, .release);
+    try holdIdle(io);
     defer test_hold.store(false, .release);
     try testing.expect(submit(io, s, true, 0));
     const t = phases.now();
@@ -352,7 +364,7 @@ test "collector: a runner that stops waits for the thread within its limit and n
 
 /// A pass paused after its scan, for a test to act in the middle of it.
 fn pausedPass(io: std.Io, s: Store, sync: bool) !void {
-    test_hold.store(true, .release);
+    try holdIdle(io);
     Store.test_scanned.store(false, .release);
     Store.test_pause_after_scan.store(true, .release);
     try testing.expect(submit(io, s, sync, 0));
@@ -416,7 +428,7 @@ test "collector: a failed directory sync on the thread marks the batch, and the 
     other.sync_log = &other_log;
     Store.test_dir_fd = -1;
     defer Store.test_dir_fd = null;
-    test_hold.store(true, .release);
+    try holdIdle(io);
     defer test_hold.store(false, .release);
     try testing.expect(submit(io, s, true, 1));
     try testing.expect(submit(io, other, true, 2));
@@ -437,7 +449,7 @@ test "collector: a wait is for what was handed over before it, not for the threa
     defer a.deinit();
     const s = try testStore(a.allocator(), io, tmp);
     // Nothing handed over: nothing to wait for, though a pass is running.
-    test_hold.store(true, .release);
+    try holdIdle(io);
     defer test_hold.store(false, .release);
     try testing.expect(drain(io, 0));
     try testing.expect(submit(io, s, true, 0));
