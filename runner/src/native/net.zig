@@ -719,7 +719,9 @@ fn findAttr(buf: []const u8, path: []const u16) ?[]const u8 {
 /// One netlink request being built: a header, a fixed part, then attributes, nested ones with
 /// `begin` and `end`.
 const Message = struct {
-    buf: [1024]u8 align(4) = undefined,
+    /// Zeroed: `put` and `attrBytes` round to 4 bytes, and the kernel is sent those pad bytes too
+    /// (Valgrind's memcheck reported them uninitialised in `ensureBridge`'s request).
+    buf: [1024]u8 align(4) = @splat(0),
     len: usize = @sizeOf(linux.nlmsghdr),
     type: linux.NetlinkMessageType,
     flags: u16,
