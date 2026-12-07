@@ -22,8 +22,8 @@
 //! - **Matching**: minimatch with `dot`, `nobrace`, `noext`, `nonegate`, `nocomment`, case-sensitive:
 //!   `*`, `?`, `[...]` classes (with `!`/`^`, ranges and POSIX classes), `\` escapes and `**`.
 //!
-//! The file system is whatever `Fs` answers, many paths at a time: Dagger's API in a Dagger job
-//! (`steps/hash_files.zig`), the job's layers in a native one (`native/hash_files.zig`), the local disk in `tools/hashfilescorpus.zig`, which compares this
+//! The file system is whatever `Fs` answers, many paths at a time: the job's layers in a job
+//! (`native/hash_files.zig`), the local disk in `tools/hashfilescorpus.zig`, which compares this
 //! with GitHub's script (`.github/scripts/hashfiles-diff.sh`).
 const std = @import("std");
 
@@ -770,8 +770,7 @@ const Node = struct {
 
 const no_node = std.math.maxInt(u32);
 
-/// How many files and directories one walk may visit on the native backend (`walk` itself, and the
-/// Dagger path, have no limit). With `--follow-symbolic-links` a tree of
+/// How many files and directories one walk may visit on the native backend (`walk` itself has no limit). With `--follow-symbolic-links` a tree of
 /// links can name the same directory by exponentially many paths (a directory whose two links lead
 /// to the next, twenty-five deep), and @actions/glob only breaks cycles through a directory's own
 /// ancestors. A real monorepo with its `node_modules` has a few hundred thousand entries (the

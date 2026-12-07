@@ -3,8 +3,7 @@
 //! runner reaches a container's published port. The steps and the services share the job's
 //! network namespace, so a port published as itself (`5432:5432`, `6379`) needs nothing: the
 //! service listens on the job's loopback already. Only a port published under another number
-//! needs this, a small TCP relay of the runner's own in the job's namespace, where the Dagger
-//! path runs busybox's `tcpsvd` and `nc` in every step.
+//! needs this, a small TCP relay of the runner's own in the job's namespace.
 //!
 //! It is a helper (`zig-runner native-forward`), as the job's network is made by one: a thread of
 //! the runner must not change its namespace. Its spec is one line of JSON on stdin, which then
@@ -131,7 +130,7 @@ pub fn main(arena: Allocator) u8 {
             sandbox.fatal(what, @as(u32, 98));
         };
         listeners.append(arena, .{ .fd = v4, .to = m.container }) catch sandbox.oom();
-        // ::1 too, as the Dagger path forwards it, where the namespace has IPv6.
+        // ::1 too, where the namespace has IPv6.
         const v6 = listen(m.host, true) orelse continue;
         listeners.append(arena, .{ .fd = v6, .to = m.container, .v6 = true }) catch sandbox.oom();
     }
@@ -334,7 +333,7 @@ fn openRoute() linux.fd_t {
 
 /// Who may reach a port published beyond the host's loopback: not the runner's own jobs (their
 /// subnet; the runner's table drops them at the bridge already) and not a container or VM of the
-/// host's (on Docker's bridge, the Dagger engine's, a Dagger-fallback job's, a veth routed to as
+/// host's (on Docker's bridge, a veth routed to as
 /// Calico's are, a tap as Firecracker's): those are local, and not the host's to let in through a
 /// trusted job's port. The host's links are read from its routes on each such peer, so one made
 /// since the job started is refused too.

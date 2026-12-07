@@ -1,8 +1,7 @@
 //! A cgroup v2 per native job (docs/native-backend.md, P4): `memory.max` and `pids.max` hold a
 //! runaway job inside its own limits, so a memory hog is OOM-killed in its own cgroup and a fork
 //! bomb stops at its own process limit, without touching its neighbours; `memory.current` and
-//! `memory.stat` give the memory gate (`admission.zig`) the job's own working set, where the
-//! Dagger engine's one cgroup charges every job running for all of them; and `memory.high`, from
+//! `memory.stat` give the memory gate (`admission.zig`) the job's own working set, not the machine's; and `memory.high`, from
 //! what the gate reserves for the job (`Job.setHigh`), slows a job that outgrows that before it
 //! takes its neighbours' memory, below `memory.max`, which kills. That needs swap: with none,
 //! there is nothing to reclaim its memory into, and it stops dead (`canSwap`).
@@ -39,8 +38,7 @@
 //!   runner writes none there, and theirs holds over everything under it.
 //! - `none`: no cgroup, on the operator's word: the job runs unbounded, and "Set up job" says so
 //!   plainly. Nothing else runs a job without limits: a rootless runner without `self`, or a
-//!   parent that cannot be made, sends it to Dagger, or fails it where there is no engine
-//!   (`Backend.jobCgroup`).
+//!   parent that cannot be made, fails it (`Backend.jobCgroup`).
 
 const std = @import("std");
 const logfmt = @import("../logfmt.zig");
@@ -135,13 +133,12 @@ pub const Limits = struct {
 };
 
 /// What all native jobs may hold of `memory` by default: a third is kept for the rest of the
-/// machine (the runner, the engine, a desktop), at least 2 GiB and at most 12 GiB so that a small
+/// machine (the runner, a desktop), at least 2 GiB and at most 12 GiB so that a small
 /// machine stays usable and a large one is not wasted, and jobs get at least half whatever the
 /// reserve says. 20 GiB of a 30 GiB laptop, 5.3 GiB of an 8 GiB Pi, and each job two thirds of
 /// that (`Limits.compute`): 3.6 GiB on the Pi, 3.15 GiB under razorbill's `MemoryMax=90%`, above
 /// the 2.4 GB of anonymous memory its build reaches, while a job that runs away still leaves its
-/// neighbours a third. Whatever else the machine runs is not known here: an engine beside the
-/// jobs is not subtracted, as razorbill's 4 GB cap would leave a job less than that build.
+/// neighbours a third. Whatever else the machine runs is not known here, so none of it is subtracted.
 fn totalOf(memory: u64) u64 {
     const reserve = std.math.clamp(memory / 3, reserve_min, reserve_max);
     return @max(memory -| reserve, memory / 2);

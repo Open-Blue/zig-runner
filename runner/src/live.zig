@@ -2,7 +2,7 @@
 //! (`WorkflowStepsUpdate`), and their log lines as they are logged (the WebSocket feed), as
 //! actions/runner sends them. Without it GitHub shows a running job with no steps and no output
 //! until `completejob`. Lines arrive from the job (any task) through the log sink's listener and
-//! steps through the Dagger observer; a task of its own sends both every 500 ms, so neither the
+//! steps through the step observer; a task of its own sends both every 500 ms, so neither the
 //! steps nor the log reader wait on the network. Failures are reported once and never fail a job.
 const std = @import("std");
 const job_steps = @import("steps.zig");
@@ -11,7 +11,6 @@ const sink = @import("sink.zig");
 const feed = @import("github/feed.zig");
 const results = @import("github/results.zig");
 const timefmt = @import("timefmt.zig");
-const engine = @import("engine.zig");
 const net_client = @import("net_client.zig");
 const ws_server = @import("github/ws_server.zig");
 
@@ -94,7 +93,7 @@ pub const Live = struct {
                 id.* = job.steps[i - 1].id;
             } else {
                 var buf: [36]u8 = undefined;
-                engine.uuid(io, &buf);
+                uuid(io, &buf);
                 id.* = try arena.dupe(u8, &buf);
             }
         }
@@ -553,6 +552,33 @@ pub fn feedMessage(
     try std.json.Stringify.value(step_id, .{}, w);
     try w.print(",\"startLine\":{d}}}", .{start_line});
     return aw.written();
+}
+
+/// A random (version 4) UUID, for a log step GitHub has no id for.
+fn uuid(io: std.Io, out: *[36]u8) void {
+    var b: [16]u8 = undefined;
+    io.random(&b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const hex = std.fmt.bytesToHex(b, .lower);
+    // 8-4-4-4-12 hex digits, with a dash between each group.
+    @memcpy(out[0..8], hex[0..8]);
+    @memcpy(out[9..13], hex[8..12]);
+    @memcpy(out[14..18], hex[12..16]);
+    @memcpy(out[19..23], hex[16..20]);
+    @memcpy(out[24..36], hex[20..32]);
+    for ([_]usize{ 8, 13, 18, 23 }) |i| out[i] = '-';
+}
+
+test "a log step's UUID is version 4, in five dashed groups of hex" {
+    var out: [36]u8 = undefined;
+    uuid(std.testing.io, &out);
+    for (out, 0..) |ch, i| switch (i) {
+        8, 13, 18, 23 => try std.testing.expectEqual(@as(u8, '-'), ch),
+        else => try std.testing.expect(std.ascii.isHex(ch) and !std.ascii.isUpper(ch)),
+    };
+    try std.testing.expectEqual(@as(u8, '4'), out[14]);
+    try std.testing.expect(std.mem.indexOfScalar(u8, "89ab", out[19]) != null);
 }
 
 test "feed message: the lines, their step and where they start in its log" {

@@ -1,17 +1,16 @@
-//! Shared between the main task (which runs queries) and the reader task (which streams logs).
+//! Shared between the main task (which runs the steps) and the task that reads their output.
 //!
-//! Live output comes from `dagger run`'s progress log on stderr, read by a reader task. Each step's
-//! script brackets its output with marker lines so lines can be attributed to the step:
+//! Live output is what each exec writes, joined into lines per span by `SpanDemux` (one span per
+//! exec, `Backend.Live`). Each step's script brackets its output with marker lines so lines can be attributed to the step:
 //!
 //!     <marker>begin N <mark>      <marker>end N <mark>
 //!
 //! `<mark>` is the job's secret (`mark_env`), so a step cannot forge another step's markers by
 //! printing text; see `scan`.
 //!
-//! Dagger's log frontend may repeat a span's header when it switches spans, so lines are attributed
-//! to the step named in the most recent span header (a single line that contains the step's `begin`
-//! marker text), not simply the last `begin`. A step served from cache prints no log lines at all;
-//! its stdout/stderr from the query result are replayed.
+//! A span's lines are attributed to the step named in the span's latest `begin` marker, not to the
+//! last `begin` of the job (`SpanDemux.line`). A step replayed from the layer store prints no live
+//! lines at all; its recorded output is replayed.
 
 const JobLog = @This();
 
@@ -19,7 +18,6 @@ const std = @import("std");
 const job_mod = @import("../job.zig");
 const sink = @import("../sink.zig");
 const redact = @import("../redact.zig");
-const engine = @import("../engine.zig");
 const matcher = @import("../matcher.zig");
 /// commands.zig; not `commands`, which is a field of `JobLog`.
 const commands_mod = @import("../commands.zig");
@@ -38,9 +36,6 @@ mu: std.Io.Mutex = .init,
 /// seen.
 live_lines: []std.atomic.Value(u32),
 ended: []std.atomic.Value(bool),
-/// The log stream reached its end (`readLogs`): no step's lines can arrive any more, so a step
-/// with none is not waited for (`awaitLive`).
-stream_ended: std.atomic.Value(bool) = .init(false),
 /// Once a step's lines are arriving, how long it may go without one (`live_stall_ms`); tests
 /// shorten it.
 stall_ms: u32 = live_stall_ms,
@@ -55,7 +50,8 @@ bun_refused: std.atomic.Value(u32) = .init(0),
 /// This job's `mark_env` value: a `begin` or `end` marker without it is a step's output.
 /// Set before the log reader starts, and never changed.
 mark: []const u8 = "",
-/// Dagger's own progress lines outside any step (guarded by `mu`), kept for engine errors.
+/// The last lines of output outside any step (guarded by `mu`), kept for the job's error message
+/// (`steps.finish`).
 tail: [20][]const u8 = undefined,
 tail_len: usize = 0,
 /// Lines replayed from a query result whose live copy may still arrive late (guarded by `mu`).
@@ -64,7 +60,7 @@ replayed: std.StringHashMapUnmanaged(u32) = .empty,
 /// Workflow-command state per step (index = step - 1, guarded by `mu`).
 commands: []StepCommands = &.{},
 /// Steps whose recorded output was replayed (index = step - 1, guarded by `mu`). If no live
-/// line ever arrives for one, Dagger served it from cache (see `noteReusedSteps`).
+/// line ever arrives for one, the layer store replayed it (see `noteReusedSteps`).
 replayed_steps: []bool = &.{},
 /// `ACTIONS_STEP_DEBUG`: show `::debug::` lines.
 step_debug: bool = false,
@@ -76,9 +72,9 @@ annotations: std.ArrayList(Annotation) = .empty,
 /// Problem matchers in force for the job (`::add-matcher::`, see matcher.zig), and the files a
 /// step asked for but which have not been read yet (guarded by `mu`).
 ///
-/// Reading the file needs a Dagger query, and this runs in the log path under `mu`: blocking
-/// output on a round trip would stall the live feed. So a path is queued here and loaded
-/// between steps, where the transport is at hand — which means a matcher takes effect from the
+/// Reading the file takes the job's layers (`Backend.readFile`), and this runs in the log path
+/// under `mu`: blocking output on a read would stall the live feed. So a path is queued here and
+/// loaded between steps, where the backend is at hand — which means a matcher takes effect from the
 /// *next* step rather than part-way through the one that registered it. In practice that is
 /// where it is wanted: `setup-node` registers tsc's matcher in its own step and the compiler
 /// runs in a later one. SPEC.md §9 records the difference.
@@ -539,12 +535,6 @@ fn annotateLocked(sh: *JobLog, step: u32, an: commands_mod.Annotation) void {
     sh.annotations.append(sh.arena, .{ .step = step, .an = copy }) catch {};
 }
 
-/// Appends one formatted line to `step`'s log, taking the lock `appendLocked` needs.
-pub fn appendFmt(sh: *JobLog, step: u32, comptime fmt: []const u8, args: anytype) void {
-    const text = std.fmt.allocPrint(sh.arena, fmt, args) catch return;
-    sh.appendLocked(step, text);
-}
-
 /// Masks `value` (and each of its lines) in everything logged from now on, in every sink.
 ///
 /// The set keeps them longest first, so a secret that begins with another is masked whole. It
@@ -797,85 +787,9 @@ pub fn scan(line: []const u8) ?Scan {
     return .{ .before = line[0..i], .marker = m, .mark = mark };
 }
 
-/// Dagger prefixes span headers with a block glyph (U+25xx, e.g. "▼", "▋").
-fn isSpanHeader(line: []const u8) bool {
-    return line.len >= 4 and line[0] == 0xE2 and line[1] == 0x96;
-}
-
-/// Step number from a script line such as `echo '::zig-step::begin 2'`.
-fn headerStep(line: []const u8) ?u32 {
-    const i = std.mem.indexOf(u8, line, marker ++ "begin ") orelse return null;
-    const rest = line[i + marker.len + "begin ".len ..];
-    var n: usize = 0;
-    while (n < rest.len and std.ascii.isDigit(rest[n])) n += 1;
-    if (n == 0) return null;
-    return std.fmt.parseInt(u32, rest[0..n], 10) catch null;
-}
-
-/// Splits Dagger's log stream into per-step output.
-const Demux = struct {
-    sh: *JobLog,
-    span_step: ?u32 = null,
-
-    fn feed(d: *Demux, line: []const u8) void {
-        // Span headers are one line (the script's newlines are escaped) and name the step.
-        if (isSpanHeader(line)) {
-            d.span_step = headerStep(line);
-            return;
-        }
-        if (scan(line)) |sc| {
-            // A step can print a marker itself: that is its output, not a marker.
-            if (!d.sh.isOwn(sc, d.span_step)) {
-                if (d.span_step) |c| d.sh.emitLive(c, line) else if (line.len > 0) d.sh.noise(line);
-                return;
-            }
-            if (d.span_step) |c| if (sc.before.len > 0) d.sh.emitLive(c, sc.before);
-            switch (sc.marker) {
-                .begin => |n| d.span_step = n,
-                .end => |n| {
-                    if (n >= 1 and n <= d.sh.ended.len) d.sh.ended[n - 1].store(true, .release);
-                    d.sh.flush();
-                    d.sh.advance();
-                    d.span_step = null;
-                },
-                .service => {},
-            }
-        } else if (d.span_step) |c| {
-            d.sh.emitLive(c, line);
-        } else if (line.len > 0) {
-            d.sh.noise(line);
-        }
-    }
-};
-
-/// Reads `dagger run`'s progress log from `file` to its end, handing each line to the step it
-/// belongs to, then tells `awaitLive` that no more arrive.
-pub fn readLogs(io: std.Io, sh: *JobLog, file: std.Io.File) void {
-    defer {
-        sh.stream_ended.store(true, .release);
-        sh.advance();
-    }
-    var demux: Demux = .{ .sh = sh };
-    var rbuf: [64 * 1024]u8 = undefined;
-    var fr = file.readerStreaming(io, &rbuf);
-    const r = &fr.interface;
-    while (true) {
-        const raw = r.takeDelimiter('\n') catch |e| switch (e) {
-            error.StreamTooLong => {
-                _ = r.discardDelimiterInclusive('\n') catch return;
-                continue;
-            },
-            error.ReadFailed => return,
-        } orelse return;
-        demux.feed(std.mem.trimEnd(u8, raw, "\r"));
-    }
-}
-
-/// Routes a direct session's log records to steps. Each exec is a span: its output arrives as
-/// records with the span's id, in pieces that are joined into lines here. A span belongs to the
-/// step whose `begin` marker it prints; records the engine marks verbose (a repeat of output it
-/// already logged, such as a `stdout` field's value) are skipped, as in Dagger's own progress
-/// output.
+/// Routes the output of a job's execs to steps. Each exec is a span: its output arrives as records
+/// with the span's id, in pieces that are joined into lines here. A span belongs to the step whose
+/// `begin` marker it prints.
 pub const SpanDemux = struct {
     sh: *JobLog,
     gpa: Allocator,
@@ -894,9 +808,17 @@ pub const SpanDemux = struct {
 
     pub const max_line_bytes = 1024 * 1024;
 
-    pub fn onRecord(ptr: *anyopaque, rec: engine.LogRecord) void {
+    /// A piece of an exec's output.
+    pub const Record = struct {
+        /// The exec's span ("" when the record has none).
+        span: []const u8,
+        /// 1 stdout, 2 stderr, 0 unknown.
+        stream: u8,
+        text: []const u8,
+    };
+
+    pub fn onRecord(ptr: *anyopaque, rec: Record) void {
         const d: *SpanDemux = @ptrCast(@alignCast(ptr));
-        if (rec.verbose) return;
         d.mu.lockUncancelable(d.sh.io);
         defer d.mu.unlock(d.sh.io);
         const gop = d.spans.getOrPut(d.gpa, rec.span) catch return;
@@ -932,10 +854,6 @@ pub const SpanDemux = struct {
                 span.partial.replaceRangeAssumeCapacity(0, c.at, &.{});
                 if (span.partial.items.len == 0) span.partial.clearAndFree(d.gpa);
             }
-        }
-        if (rec.eof and span.partial.items.len > 0) {
-            d.line(span, span.partial.items);
-            span.partial.clearRetainingCapacity();
         }
     }
 
@@ -1037,15 +955,12 @@ pub fn awaitLive(io: std.Io, sh: *JobLog, step: u32) bool {
         // Read before the conditions: whatever changes them after this ends the sleep below.
         const progress = sh.progress.load(.seq_cst);
         if (sh.ended[idx].load(.acquire)) break;
-        // Read before the count, which then holds every line the stream delivered.
-        const stream_ended = sh.stream_ended.load(.acquire);
         const lines = sh.live_lines[idx].load(.monotonic);
         const now = std.Io.Clock.awake.now(io).toMilliseconds();
         if (lines != seen) {
             seen = lines;
             line_at = now;
         }
-        if (lines == 0 and stream_ended) break;
         const until = if (lines == 0)
             start + live_grace_ms
         else
@@ -1134,16 +1049,14 @@ fn replayRecorded(sh: *JobLog, step: u32, stdout: []const u8, stderr: []const u8
     }
 }
 
-/// The note a replayed step's log ends with. The runner counts it per job (see `loop/job.zig`), so
-/// a step cached by the engine is visible in the runner's own log, not only in the step's.
-pub const reused_note = "Reused from Dagger's cache: this step's inputs were unchanged since " ++
-    "an earlier run, so the output above was recorded then.";
-/// The same note for a step the native backend replayed from its layer store (`native/Store.zig`).
-pub const native_reused_note = "Reused from the native step store: this step's inputs were " ++
+/// The note the log of a step replayed from the layer store (`native/Store.zig`) ends with. The
+/// runner counts it per job (see `loop/job.zig`), so a replayed step is visible in the runner's own
+/// log, not only in the step's.
+pub const reused_note = "Reused from the native step store: this step's inputs were " ++
     "unchanged since an earlier run, so the output above was recorded then.";
 
-/// Says which steps Dagger served from cache. Decided once the session has ended and the log stream
-/// is fully read, not when a step's output is replayed: the live stream can lag behind a step that
+/// Says which steps were replayed from the store. Decided once the job has ended and its output is
+/// fully read, not when a step's output is replayed: the live stream can lag behind a step that
 /// did run, and its lines then arrive (and are dropped as duplicates) after the replay. Only a step
 /// none of whose live lines ever arrived was reused. The note goes to that step's own log, after
 /// its output.
@@ -1200,7 +1113,6 @@ test "scan finds markers, with and without leading output" {
     try std.testing.expect(scan(marker ++ "bogus 1") == null);
     // Script source shown in a span header must not parse as a marker.
     try std.testing.expect(scan("echo '" ++ marker ++ "begin 2'\\''") == null);
-    try std.testing.expectEqual(@as(?u32, 2), headerStep("echo '" ++ marker ++ "begin 2'\\''"));
 }
 
 test "the marker a step's script prints is one `scan` reads, with the secret after the number" {
@@ -1214,31 +1126,6 @@ test "the marker a step's script prints is one `scan` reads, with the secret aft
     try std.testing.expectEqual(@as(u32, 2), e.marker.end);
     try std.testing.expectEqualStrings("out " ++ marker, e.before);
     try std.testing.expect(scan(marker ++ "end 2 m extra") == null);
-}
-
-test "once the log stream has ended, a step with no live lines is not waited for" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    var w: std.Io.Writer.Discarding = .init(&.{});
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    var live = [_]std.atomic.Value(u32){.init(0)};
-    var ended = [_]std.atomic.Value(bool){.init(false)};
-    var sh: JobLog = .{
-        .io = std.testing.io,
-        .arena = a.allocator(),
-        .log = &log,
-        .sink_job_id = 0,
-        .live_lines = &live,
-        .ended = &ended,
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "log", .data = "" });
-    const file = try tmp.dir.openFile(std.testing.io, "log", .{});
-    defer file.close(std.testing.io);
-    readLogs(std.testing.io, &sh, file);
-    try std.testing.expect(sh.stream_ended.load(.acquire));
-    try std.testing.expect(!awaitLive(std.testing.io, &sh, 1));
 }
 
 test "awaitLive wakes when the end marker arrives, not at its next look or bound" {
@@ -1320,11 +1207,13 @@ test "a marker a step prints itself, naming no step of the job, is output, not a
     const live = [_]std.atomic.Value(u32){.init(0)};
     const ended = [_]std.atomic.Value(bool){.init(false)};
     var sh: JobLog = .{ .io = std.testing.io, .arena = a.allocator(), .log = &log, .sink_job_id = 0, .live_lines = @constCast(&live), .ended = @constCast(&ended) };
-    var d: Demux = .{ .sh = &sh };
-    d.feed(marker ++ "begin 1");
-    d.feed(marker ++ "begin 4000000000"); // printed by the step
-    d.feed("still step 1");
-    d.feed(marker ++ "end 1");
+    var sd: SpanDemux = .{ .sh = &sh, .gpa = std.testing.allocator };
+    defer sd.deinit();
+    var span: SpanDemux.Span = .{};
+    sd.line(&span, marker ++ "begin 1");
+    sd.line(&span, marker ++ "begin 4000000000"); // printed by the step
+    sd.line(&span, "still step 1");
+    sd.line(&span, marker ++ "end 1");
     const out = w.buffered();
     try std.testing.expect(std.mem.indexOf(u8, out, marker ++ "begin 4000000000") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "still step 1") != null);
@@ -1404,7 +1293,7 @@ test "a marker a step prints for another step of the job is output, not a marker
     var replayed = [_]bool{ false, false, false };
     var cmds = [_]JobLog.StepCommands{ .{}, .{}, .{} };
     var sh: JobLog = .{ .io = std.testing.io, .arena = a.allocator(), .log = &log, .sink_job_id = 0, .live_lines = &live, .ended = &ended, .replayed_steps = &replayed, .commands = &cmds, .mark = "s3cr3t" };
-    for ([_]bool{ false, true }) |direct| {
+    {
         // Step 1 prints step 3's markers, in the old form and with a guessed secret.
         const lines = [_][]const u8{
             marker ++ "begin 1 s3cr3t",
@@ -1414,26 +1303,19 @@ test "a marker a step prints for another step of the job is output, not a marker
             marker ++ "end 3",
             "partial" ++ marker ++ "end 1 s3cr3t",
         };
-        if (direct) {
-            var sd: SpanDemux = .{ .sh = &sh, .gpa = std.testing.allocator };
-            defer sd.deinit();
-            var span: SpanDemux.Span = .{};
-            for (lines) |l| sd.line(&span, l);
-        } else {
-            var d: Demux = .{ .sh = &sh };
-            for (lines) |l| d.feed(l);
-        }
+        var sd: SpanDemux = .{ .sh = &sh, .gpa = std.testing.allocator };
+        defer sd.deinit();
+        var span: SpanDemux.Span = .{};
+        for (lines) |l| sd.line(&span, l);
         try std.testing.expect(ended[0].load(.acquire));
         // Nothing reached step 3: it is still free to be replayed.
         try std.testing.expectEqual(@as(u32, 0), live[2].load(.monotonic));
         try std.testing.expect(!ended[2].load(.acquire));
         try std.testing.expectEqual(@as(u32, 5), live[0].load(.monotonic));
-        ended[0].store(false, .release);
-        live[0].store(0, .monotonic);
     }
     const out = w.buffered();
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "[job 0 step 1 stdout] " ++ marker ++ "begin 3 guess\n"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "[job 0 step 1 stdout] partial\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "[job 0 step 1 stdout] " ++ marker ++ "begin 3 guess\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "[job 0 step 1 stdout] partial\n"));
     try std.testing.expect(std.mem.indexOf(u8, out, "step 3") == null);
     // Step 3, replayed, is processed: its `::set-output` counts.
     try std.testing.expect(awaitLiveOrReplay(std.testing.io, &sh, 3, marker ++ "begin 3 earlier\n::set-output name=v::from-3\n" ++ marker ++ "end 3 earlier\n", "", false));
@@ -1456,7 +1338,7 @@ test "a step is noted as reused only if none of its live lines ever arrived" {
     // lines arrived: it ran. Step 3 streamed live.
     noteReusedSteps(&sh, reused_note);
     const got = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, got, "[job 0 step 1 stdout] Reused from Dagger's cache") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "[job 0 step 1 stdout] Reused from the native step store") != null);
     try std.testing.expect(std.mem.indexOf(u8, got, "step 2") == null);
     try std.testing.expect(std.mem.indexOf(u8, got, "step 3") == null);
 }

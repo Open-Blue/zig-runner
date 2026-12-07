@@ -22,7 +22,7 @@ trust, and the runner itself enforces the split.
 - **pre-prod**, where pull requests and the merge queue run, is GitHub's hosted `ubuntu-26.04`.
   Nothing there is trusted or holds a secret. A self-hosted pre-prod is possible (`PREPROD_RUNNER`,
   and `deploy/runner.preprod.env.example` for a runner that trusts every ref and event, with no
-  secrets and no access to its Dagger engine from steps), but the project leaves it unset.
+  secrets), but the project leaves it unset.
 
 Workflows name `prod` (or `pre-prod`, should one exist), never just `zig`, which every one of this
 project's runners carries.
@@ -62,9 +62,10 @@ tarball it downloads against. A release that doesn't verify isn't seeded, and "S
 `RUNNER_ZIG_SEED=<version>=<sha256>` pins one release by digest instead. The seed never takes
 anything from a job, so one seed safely serves `repo` and `untrusted` jobs in every repository.
 
-On the laptop, a seed cut a cold `zig build test` of zig-runner from 146 s to 49 s, and the engine's
-working-set rise per job from 0.98 to 0.55 GB (runner-bench `zig-seed.yml`). A seed that can't be
-built leaves the job unseeded, and "Set up job" says which happened.
+On the laptop, a seed cut a cold `zig build test` of zig-runner from 146 s to 49 s, and the Dagger
+engine's working-set rise per job (the backend then) from 0.98 to 0.55 GB (runner-bench
+`zig-seed.yml`). A seed that can't be built leaves the job unseeded, and "Set up job" says which
+happened.
 
 Zig's global cache is never shared between jobs: Zig runs what it finds in `o/` without checking
 it, so each job gets its own copy of the seed (or an empty cache), and what it adds is gone when it
@@ -75,7 +76,7 @@ runner vouches for.
 ### Cargo's caches
 
 Two caches keep a Rust build from starting over in every job, each in the scope of the job's other
-caches (`repo` or `untrusted`, never across them), on the Dagger and the native backends:
+caches (`repo` or `untrusted`, never across them):
 
 * The crate registry and git checkouts (`~/.cargo/registry`, `~/.cargo/git`) are cache volumes of the
   scope, as before. In the `repo` scope they are now mounted for jobs that run Zig as well as those
@@ -103,41 +104,13 @@ the job's temp directory unless `~/.cargo/registry` is a mount of its own, and b
 `--frozen` first when the registry has crates, so a job whose crates.io lookup fails still builds
 from the cache; if a crate is missing it builds again with `--locked` and the network.
 
-### Running jobs through the dagger CLI
-
-`RUNNER_ENGINE=cli` runs each job as `dagger run --progress=logs sh -c ...` (`DAGGER_CMD`, default
-`dagger`) and reads the session's port and token from it, instead of opening a session itself. It
-needs the dagger CLI, `sh` and `cat` on `PATH`. The release image is built `FROM scratch` and has
-none of them, so cli mode suits a runner installed on the host, or an image you extend with them.
-The runner checks for the three once at start-up and exits with a config error naming the ones it
-cannot find, so a pool without them never takes a job. If one goes missing later, "Set up job"
-names it as well, instead of blaming the Docker daemon.
-
-### Dagger inside steps
-
-Steps get the Dagger engine (privileged nesting, for `dagger call` inside a step) only when a pool
-turns it on with `RUNNER_DAGGER_NESTING=true` (off by default; the runner logs which at startup),
-and then only in jobs the runner vouches for. A step's own Dagger client can open any cache volume
-by its key, which is no secret, so in any other job it could write what trusted jobs read (#228). A
-step there that uses Dagger and fails is told why, and "Set up job" says `Dagger in steps: off`.
-
-The native backend refuses nesting for good, because `dagger call` needs a Dagger engine and native
-steps run without one. A pool that needs it keeps an engine (`RUNNER_ENGINE` not `none`), and its
-jobs run on Dagger; `RUNNER_ENGINE=none` with nesting on stops at start-up, saying so. Otherwise
-turn nesting off.
-
-Run **one engine per trust level**. Untrusted jobs on one engine share its `untrusted` volumes; the
-engine's other state (its layer cache, and through a trusted job's nesting the engine itself) is
-not scoped at all; and nesting is control of the host. A second instance on prod's machine
-(`zig-runner@sandbox.service`) gets its own engine, or none.
-
 ### A Docker API for native jobs (stage 1a of #448)
 
 `RUNNER_NATIVE_DOCKER_API=true` (`--native-docker-api`; off by default) gives every native job a
 Docker-compatible API of its own: a unix socket in the job's directory, bound into each step at
 `/var/run/docker.sock`, with `DOCKER_HOST=unix:///var/run/docker.sock` and `DOCKER_BUILDKIT=0` in
 the step's environment (a workflow's own `env:` wins). It is the runner's thread that answers, not
-the host's Docker daemon and not a Dagger engine, and only that job's steps have the socket; it is
+the host's Docker daemon, and only that job's steps have the socket; it is
 removed with the job. Nothing changes for a job while the option is off.
 
 This first stage answers `/_ping`, `/version` and `/info`, so a `docker` CLI in the step (an image
@@ -148,8 +121,8 @@ is. Every other endpoint, `docker build` included for now, gets HTTP 501 with
 `info: kind=native_docker_api job=.. connections=.. requests=.. unsupported=.. refused=..
 timeouts=.. busy=..` line when it ends. Each job's API answers at most 100 requests a second (429 past that), and a step that makes any
 request beyond those three is not stored for replay in the step cache. A job container whose
-`volumes:` are at or around `/var/run/docker.sock` gets no API, and says so in "Set up job". Sending a job that needs more than this to an engine
-ahead of time, so that no Docker job is lost, is a later stage (#448, decision 2).
+`volumes:` are at or around `/var/run/docker.sock` gets no API, and says so in "Set up job". Taking a job that needs more than this
+without losing it is a later stage (#448).
 
 ## Updating
 
@@ -183,7 +156,7 @@ it (#377). As root, from a fresh `git clone`, it installs the packages the build
 need, installs Zig with `install-zig.sh` (pinned, checked against ziglang.org's checksum), builds
 with `zig build -Doptimize=ReleaseSafe`, runs the native tests as root with
 `ZIG_RUNNER_REQUIRE_NATIVE=1`, and runs a real job through the built binary: `--exec-job` on a saved
-job, native backend, no Dagger engine. That job needs no credentials, no Docker and no GitHub, only
+job on the native backend. That job needs no credentials, no Docker and no GitHub, only
 a registry to pull `ubuntu:24.04` from. Each stage's output is in `$FRESH_INSTALL_WORK/log`
 (`/var/tmp/zig-runner-fresh` by default), and the script ends with the time each took.
 
@@ -211,27 +184,19 @@ token or the App's installation after.
 
 ## Rebooting the machine
 
-The engine keeps its cache across a restart only if it can mark the cache clean first (see
-[docs/BENCHMARKS.md](BENCHMARKS.md)), and Docker gives a container 10 s at shutdown. So stop the
-runner instances (each finishes its running jobs), then the engine with time to spare, then reboot:
+Stop the runner instances first: each finishes its running jobs, and the native store settles what
+they wrote. Then reboot:
 
 ```sh
 sudo systemctl stop zig-runner.service 'zig-runner@*.service'
-docker stop -t 300 <engine container>
 sudo reboot
 ```
 
-The engine's restart policy is `unless-stopped`, and Docker counts a `docker stop` as stopped on
-purpose: after the reboot the engine stays down while the runners come back, and every job fails
-with no engine socket. Start it again (`docker start <engine container>`), then check that
-`/run/dagger/engine.sock` exists and the engine's log has no `unclean` or `wiping` line.
-
 ## Memory
 
-Four heavy jobs taken at once on razorbill filled the engine's 4 GB, then the Pi's 2 GB of swap, and
-the machine thrashed for hours (#126). Two things keep that from happening again.
-
-**The runner's memory gate**, on by default (`RUNNER_ADMISSION=false` turns it off):
+Four heavy jobs taken at once on razorbill filled the Dagger engine's 4 GB (the backend then), then
+the Pi's 2 GB of swap, and the machine thrashed for hours (#126). The runner's memory gate keeps
+that from happening again. It is on by default (`RUNNER_ADMISSION=false` turns it off):
 
 - A runner asks GitHub for a job only while the machine has the memory for it, reserving room for
   the jobs its pool's other runners may be handed at the same moment. It stops while memory
@@ -263,13 +228,6 @@ the machine thrashed for hours (#126). Two things keep that from happening again
 - The gate sees only its own process's runners: run one pool per machine. The limits, and why they
   are what they are, are in `deploy/runner.env.example` (`RUNNER_MIN_MEM_AVAILABLE_MB` and the
   rest).
-
-**No swap for the engine**, optional. With `--memory 4g` alone, Docker lets a container swap as
-much again; `--memory-swap` equal to `--memory` (`memswap_limit` in Compose) gives it none. A job
-that outgrows the engine then fails inside it, killed by the kernel, instead of the whole machine
-slowing to a crawl. The trade-off is a failed job in place of a slow one, and the risk that the
-process killed is the engine itself, whose unclean restart wipes its cache: check which process the
-kernel picks before relying on it. razorbill doesn't use it today.
 
 ### Job priority (#549)
 
@@ -415,11 +373,10 @@ A native step's figures are what its cgroup gained between the step's start and 
 elsewhere it is the peak since the job started and the line ends with `peak_scope=job`. `io_read`
 and `io_write` are `?` where the cgroup has no io controller. The six `*_ms` fields are the step's
 samples of the same phases `native phases` shows (its helper's start, namespaces, overlay, binds,
-root and exit); a step replayed from the store has none, so they are 0.0. A step run by Dagger has
-its `wall_ms` and `result` only. A step skipped has `wall_ms=0.0` and `?` for the rest. A quote in
+root and exit); a step replayed from the store has none, so they are 0.0. A step skipped has `wall_ms=0.0` and `?` for the rest. A quote in
 the name is shown as `"` and a control character as a space.
 
-Each HTTP request to GitHub, Gitea or Forgejo (not the Dagger engine's) makes one `request:` line,
+Each HTTP request to GitHub, Gitea or Forgejo makes one `request:` line,
 written when it ends:
 
 ```
@@ -445,11 +402,3 @@ holds anything else, starts as a token does (`ghp_`, `gho_`, `ghu_`, `ghs_`, `gh
 it is a UUID. Numbers, names, UUIDs and endpoint names (`generate-jitconfig`) stay.
 `RUNNER_LOG_REQUESTS=0` turns the lines off (on by default).
 
-### An engine that stops answering
-
-An engine that stops answering altogether (frozen, deadlocked) would hold a step for good. So a
-step's query with nothing heard from the engine for `RUNNER_ENGINE_SILENCE_TIMEOUT` seconds (600 by
-default) is aborted and the step failed, saying why (#100). "Nothing heard" means no health check
-(the engine sends one every 5 s), no byte of an answer and no log line; a swapping engine answers
-late, but not that late, and keeps logging. It applies only while a step runs, and the runner logs
-the timeout when it starts. Raise it for an engine that is often that slow; `0` turns it off.

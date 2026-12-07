@@ -23,8 +23,6 @@ race_filters=(
 	upload
 	# A job's Docker API: its threads, its deadlines, its stop (`docker api:` tests).
 	'docker api:'
-	# The step cache's output keys after an always() step: it failed once in the merge queue (#293).
-	'output keys: the step after one that always runs'
 )
 
 # race_build SCRATCH [FLAG...]: compiles the runner (for the native backend's tests, which run steps

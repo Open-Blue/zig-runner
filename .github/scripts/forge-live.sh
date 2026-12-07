@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Live checks of the Gitea and Forgejo support (#520) against a real instance: a throwaway Gitea or
-# Forgejo (a container, published on 127.0.0.1), the real runner binary (native backend, no engine)
+# Forgejo (a container, published on 127.0.0.1), the real runner binary
 # in a privileged container with a memory limit, as the native tests run it, and workflows
 # dispatched through the instance's API. What they check:
 #
@@ -191,7 +191,7 @@ nft add table ip filter
 nft add chain ip filter FORWARD '{ type filter hook forward priority 0; policy drop; }'
 mkdir -p /store/tmp /store/state /store/native
 export TMPDIR=/store/tmp
-export RUNNER_BACKEND=native RUNNER_ENGINE=none RUNNER_PREWARM=false RUNNER_COUNT=1
+export RUNNER_PREWARM=false RUNNER_COUNT=1
 export RUNNER_TRUSTED_REFS=refs/heads/main RUNNER_TRUSTED_EVENTS=workflow_dispatch RUNNER_LABELS=live
 export RUNNER_PLATFORM="$FORGE_PLATFORM" RUNNER_GITEA_URL="$FORGE_URL" RUNNER_GITEA_FETCH_INTERVAL=1
 export RUNNER_GITEA_REGISTRATION_TOKEN="$(</live/reg-token)"

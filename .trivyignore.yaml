@@ -3,10 +3,9 @@ misconfigurations:
   - id: DS-0002
     paths: ["runner/Dockerfile", "Dockerfile"]
     statement: >-
-      The runner runs as root in its container because it reaches the Dagger engine through the
-      engine's unix socket, which the engine (privileged, as it must be to run steps) creates as
-      root. A non-root runner needs that socket's ownership arranged in every deployment first;
-      until then root here grants nothing the privileged engine beside it does not already have.
+      The runner runs as root in its container because it builds each job's sandbox itself
+      (namespaces, overlayfs mounts, cgroups, nftables), which needs root in the container; the
+      container is privileged for the same reason, so a USER here would only make jobs fail.
   - id: DS-0002
     paths: ["runner/provisioned.Dockerfile", "provisioned.Dockerfile"]
     statement: >-

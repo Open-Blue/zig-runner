@@ -3,15 +3,12 @@
 //! the job's workspace and its file-command, home and workflow directories bound in at the paths
 //! GitHub binds them (`shares`), its command started as `docker run` starts it.
 //!
-//! Everything about what the action gets is the Dagger path's, shared (`steps/docker.zig`): its
-//! argv (`Exec.containerArgv`), its env (`Exec.containerEnv`), the step's log group, the file
-//! commands applied (`Exec.collect`). What differs is how it runs. Dagger copies the workspace
-//! into the container and back, and starts the command under a static busybox that writes the
-//! step's markers and file commands (`containerScript`), since the image may have no shell. Here
-//! the workspace is bound, as GitHub's `docker run -v` binds it, so what the action writes lands in
-//! the job's next layer without a copy; and the runner itself does the script's part: the markers
-//! around the output, the file-command files made before and combined after. No shell or busybox
-//! enters the image.
+//! What the action gets is shared with the other steps (`steps/docker.zig`): its argv
+//! (`Exec.containerArgv`), its env (`Exec.containerEnv`), the step's log group, the file commands
+//! applied (`Exec.collect`). The workspace is bound, as GitHub's `docker run -v` binds it, so what
+//! the action writes lands in the job's next layer without a copy; and the runner itself does a
+//! script's part: the markers around the output, the file-command files made before and combined
+//! after. No shell or busybox enters the image, which may have none.
 
 const std = @import("std");
 const job_mod = @import("../job.zig");
@@ -137,14 +134,14 @@ pub fn unsupported(
             .docker => |d| d,
             else => continue,
         };
-        // A step that never runs (`if: false`) pulls nothing: a failed pull would send the whole
-        // job to Dagger for an image no step uses (#351). A step that may run is pulled, as a
-        // pull that fails is Dagger's to try, and the job cannot start natively without it.
+        // A step that never runs (`if: false`) pulls nothing: a failed pull would fail the whole
+        // job for an image no step uses (#351). A step that may run is pulled, and a pull that
+        // fails fails the job: it cannot start without it.
         if (try expr.neverTrue(arena, step.condition)) continue;
         switch (try find(arena, gpa, io, cfg.images, cfg.store, d.image, cfg.image_tag_ttl_s, null)) {
             .missing => |why| return why,
             // GitHub's documentation asks for root ("Docker actions must be run by the default
-            // Docker user"); Dagger's path gives another USER the directories it writes, which
+            // Docker user"); another USER could not write the directories the action shares, which
             // here are idmapped shares of the workspace.
             .image => |img| if (try userReason(arena, &.{img.rootfs}, d.image, img.user)) |why|
                 return why,
@@ -184,7 +181,7 @@ pub fn find(
 
 /// `Exec.runContainer` on the native backend: the action's command run as step `num` in its
 /// image, its output streamed into the step's log, its file commands applied. Null when it
-/// cannot run (the step failed and logged); `error.EngineFailed` with `x.err_msg` when the
+/// cannot run (the step failed and logged); `error.RunnerFailed` with `x.err_msg` when the
 /// sandbox failed or the step was stopped.
 pub fn run(
     b: *Backend,
@@ -256,7 +253,7 @@ pub fn run(
     const env = try processEnv(arena, x, dr, img, state, fc);
 
     // The file commands made empty, and the event payload, in the job's overlay under the
-    // directories the container shares: what Dagger's `withDirectory` and `withNewFile` give it.
+    // directories the container shares.
     var files: std.ArrayList(sandbox.Spec.File) = .empty;
     for (scripts.fc_kinds) |k| try files.append(arena, .{
         .path = try scripts.fcPath(arena, k, fc),
@@ -313,16 +310,15 @@ pub fn run(
     x.sh.flush();
     if (ended.failure.len > 0) {
         x.err_msg = ended.failure;
-        return error.EngineFailed;
+        return error.RunnerFailed;
     }
     if (ended.killed) {
         x.err_msg = "the step was stopped";
-        return error.EngineFailed;
+        return error.RunnerFailed;
     }
 
     const layer = try b.layerPath(b.layers.items.len - 1);
-    // Root's files in the directories it shares are the step user's, as Dagger copies them back
-    // owned by it: a later step as the runner user can change what the action wrote, and write
+    // Root's files in the directories it shares are the step user's: a later step as the runner user can change what the action wrote, and write
     // its own file commands where the action's were made (the directory too, when the action
     // was the job's first step and made it).
     // The layer's ids are the slot's host ids, or the canonical ones when its upper was written
@@ -336,7 +332,7 @@ pub fn run(
         .fc_all = .{ .contents = try combined(arena, layer, fc) },
     }, .{}, &answer.writer);
     const data = try std.json.parseFromSliceLeaky(std.json.Value, arena, answer.written(), .{});
-    return try x.collect(num, data, .{ .doc = "", .at = 0 });
+    return try x.collect(num, data);
 }
 
 /// Gives everything the step's layer holds under `shared` (a directory the container shares with
@@ -493,7 +489,7 @@ fn refusal(arena: Allocator, message: []const u8, class: net_client.Why.Refusal,
 /// What an `ADD <url>` never connects to, whatever `RUNNER_NATIVE_ADD_ALLOW_PRIVATE` says, besides
 /// loopback, link-local and the cloud metadata addresses (zr-net): the runner's own job network,
 /// and the host's Docker bridges (docker0 and `br-*`, from the routing table, and Docker's default
-/// 172.17.0.0/16), where the engine and the jobs' services live. Comma-separated `a.b.c.d/p`.
+/// 172.17.0.0/16), where Docker's containers live. Comma-separated `a.b.c.d/p`.
 fn addRanges(arena: Allocator, io: std.Io, subnet: @import("net.zig").Subnet, allow_private: bool) ![]const u8 {
     const route = std.Io.Dir.cwd().readFileAlloc(io, "/proc/net/route", arena, .limited(256 << 10)) catch |e| {
         std.log.warn("native: ADD: the host's Docker bridges cannot be listed ({t}); {s}", .{ e, if (allow_private) "refusing the ADD, as private ranges are allowed and a bridge could not be told from them" else "going on with the default 172.17.0.0/16 and the private ranges refused" });
@@ -760,8 +756,7 @@ const BuildRunner = struct {
     }
 };
 
-/// The action's environment, as the Dagger path's container gives its command
-/// (`containerScript`): the image's `ENV`, GitHub's default variables with GITHUB_WORKSPACE at
+/// The action's environment, as `docker run` gives its command: the image's `ENV`, GitHub's default variables with GITHUB_WORKSPACE at
 /// /github/workspace (`writeActionEnv`), the job's, step's and action's env with the runtime's
 /// (`Exec.containerEnv`), its secrets by value, then the file commands and GITHUB_ACTION, last so
 /// nothing points them elsewhere (`writeEnvCommand`). The runner's markers and the event variable
@@ -905,10 +900,9 @@ test "a docker:// step runs natively in its image, with the workspace and file c
     s5.continue_on_error = .{ .lit = "true" };
     const job = testJob(&.{ s1, s2, s3, s4, s5 });
 
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -1033,10 +1027,9 @@ test "on a root runner, what a Docker action writes in the workspace is the runn
         "stat -c 'link %u' /etc/passwd");
     const job = testJob(&.{ s1, s2, s3 });
 
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, io, &env, .{
+    const res = try job_steps.run(arena, io, .{
         .native = cfg,
         .step_user = .runner,
         .gpa = std.testing.allocator,
@@ -1061,7 +1054,7 @@ test "on a root runner, what a Docker action writes in the workspace is the runn
         "echo wrote its output");
     var w2: std.Io.Writer.Allocating = .init(arena);
     var log2: sink.LogSink = .{ .stdout = .{ .writer = &w2.writer } };
-    const res2 = try job_steps.run(arena, io, &env, .{
+    const res2 = try job_steps.run(arena, io, .{
         .native = cfg,
         .step_user = .runner,
         .gpa = std.testing.allocator,
@@ -1119,10 +1112,9 @@ test "a job whose docker:// step never runs stays native, though its image canno
     dead.condition = "false";
     // The step that runs follows, so a job the pre-check leaves to the native backend runs it.
     const job = testJob(&.{ dead, dockerStep("zr-test/tool:1", &.{}) });
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -1132,7 +1124,6 @@ test "a job whose docker:// step never runs stays native, though its image canno
     try std.testing.expectEqual(job_steps.Outcome.skipped, res.steps[0].outcome);
     try std.testing.expectEqual(job_steps.Outcome.success, res.steps[1].outcome);
     try std.testing.expect(std.mem.indexOf(u8, text, "Engine: native") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "This job runs on Dagger") == null);
     try std.testing.expect(std.mem.indexOf(u8, text, "ran in image") != null);
 }
 
@@ -1235,10 +1226,9 @@ test "on a root runner, a Docker action as the image's USER writes the workspace
             "ls keep-dir | wc -l");
         const job = testJob(&.{ s1, s2, s3 });
 
-        var env: std.process.Environ.Map = .init(arena);
         var w: std.Io.Writer.Allocating = .init(arena);
         var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-        const res = try job_steps.run(arena, io, &env, .{
+        const res = try job_steps.run(arena, io, .{
             .native = cfg,
             .step_user = c.user,
             .gpa = std.testing.allocator,
@@ -1267,7 +1257,7 @@ test "on a root runner, a Docker action as the image's USER writes the workspace
             "echo wrote its output");
         var w2: std.Io.Writer.Allocating = .init(arena);
         var log2: sink.LogSink = .{ .stdout = .{ .writer = &w2.writer } };
-        const res2 = try job_steps.run(arena, io, &env, .{
+        const res2 = try job_steps.run(arena, io, .{
             .native = cfg,
             .step_user = c.user,
             .gpa = std.testing.allocator,

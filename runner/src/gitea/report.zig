@@ -780,7 +780,7 @@ test "a job's steps, rows and result are reported to Gitea with their ranges" {
         .{ .name = "second", .outcome = .failure, .started_ms = 2_000, .completed_ms = 3_000 },
     };
     try rig.server.reply("UpdateTask", "200 OK", "{\"state\":{},\"sentOutputs\":[\"v\"]}");
-    try r.finish(rig.arena.allocator(), .failure, .{ .steps = @constCast(&steps), .engine_error = null, .succeeded = false }, &.{});
+    try r.finish(rig.arena.allocator(), .failure, .{ .steps = @constCast(&steps), .job_error = null, .succeeded = false }, &.{});
 
     const body = rig.lastTask();
     try std.testing.expect(has(body, "\"result\":\"RESULT_FAILURE\",\"startedAt\""));
@@ -816,7 +816,7 @@ test "Forgejo is sent the steps by workflow index only, and the summaries" {
     try rig.server.reply("UpdateStepSummary", "200 OK", "{}");
     const steps = [_]job_steps.StepResult{.{ .name = "only", .outcome = .success, .started_ms = 1_000, .completed_ms = 2_000 }};
     const summaries = [_][]const u8{"# done"};
-    try r.finish(rig.arena.allocator(), .success, .{ .steps = @constCast(&steps), .engine_error = null, .succeeded = true }, &summaries);
+    try r.finish(rig.arena.allocator(), .success, .{ .steps = @constCast(&steps), .job_error = null, .succeeded = true }, &summaries);
     const body = rig.lastTask();
     try std.testing.expect(!has(body, "reportedSteps"));
     try std.testing.expect(!has(body, "STEP_STAGE"));
@@ -895,10 +895,10 @@ test "steps are given results the way the instances want them" {
     try std.testing.expectEqual(Result.skipped, stepResult(.{ .outcome = .not_run }, false));
     try std.testing.expectEqual(Result.cancelled, stepResult(.{ .outcome = .not_run }, cancelled));
     const none: []job_steps.StepResult = &.{};
-    try std.testing.expectEqual(Result.success, jobResult(.{ .steps = none, .engine_error = null, .succeeded = true }));
-    try std.testing.expectEqual(Result.failure, jobResult(.{ .steps = none, .engine_error = null, .succeeded = false }));
+    try std.testing.expectEqual(Result.success, jobResult(.{ .steps = none, .job_error = null, .succeeded = true }));
+    try std.testing.expectEqual(Result.failure, jobResult(.{ .steps = none, .job_error = null, .succeeded = false }));
     // Cancelled wins, whatever the steps did before it.
-    try std.testing.expectEqual(Result.cancelled, jobResult(.{ .steps = none, .engine_error = null, .succeeded = true, .cancelled = true }));
+    try std.testing.expectEqual(Result.cancelled, jobResult(.{ .steps = none, .job_error = null, .succeeded = true, .cancelled = true }));
 }
 
 test "pre and post steps are listed where the instance wants them, and a step never run is skipped" {
@@ -918,7 +918,7 @@ test "pre and post steps are listed where the instance wants them, and a step ne
         .{ .outcome = .skipped },
     };
     r.beginComplete(5, 2_200);
-    try r.finish(rig.arena.allocator(), .success, .{ .steps = @constCast(&steps), .engine_error = null, .succeeded = true, .extra = &extra }, &.{});
+    try r.finish(rig.arena.allocator(), .success, .{ .steps = @constCast(&steps), .job_error = null, .succeeded = true, .extra = &extra }, &.{});
     const body = rig.lastTask();
     const pre = std.mem.indexOf(u8, body, "\"name\":\"Pre act\"").?;
     const main = std.mem.indexOf(u8, body, "\"name\":\"act\"").?;

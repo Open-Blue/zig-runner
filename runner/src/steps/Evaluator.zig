@@ -285,7 +285,7 @@ pub fn setServices(
 ) !void {
     const arena = ev.arena;
     const container = try arena.alloc(expr.Value.Entry, if (container_id != null) 2 else 1);
-    container[0] = .{ .key = "network", .value = .{ .string = "dagger" } };
+    container[0] = .{ .key = "network", .value = .{ .string = job_network } };
     if (container_id) |id| {
         container[1] = .{ .key = "id", .value = .{ .string = try stableId(arena, id) } };
     }
@@ -299,18 +299,22 @@ pub fn setServices(
         };
         const fields = try arena.alloc(expr.Value.Entry, 3);
         fields[0] = .{ .key = "id", .value = .{ .string = try stableId(arena, r.id) } };
-        fields[1] = .{ .key = "network", .value = .{ .string = "dagger" } };
+        fields[1] = .{ .key = "network", .value = .{ .string = job_network } };
         fields[2] = .{ .key = "ports", .value = .{ .object = ports } };
         e.* = .{ .key = r.name, .value = .{ .object = fields } };
     }
     ev.services = .{ .object = entries };
 }
 
-/// A stable id for a running container, from its Dagger id (GitHub gives the Docker container's
-/// id, which no step here can use, so only its shape matters).
-fn stableId(arena: Allocator, dagger_id: []const u8) ![]const u8 {
+/// `job.container.network` and each service's `network`: the bridge a job's containers are on
+/// (GitHub gives the Docker network's name, which no step here can use).
+const job_network = @import("../native/net.zig").bridge;
+
+/// A stable id for a running container, from the runner's own id for it (GitHub gives the Docker
+/// container's id, which no step here can use, so only its shape matters).
+fn stableId(arena: Allocator, own_id: []const u8) ![]const u8 {
     var digest: [32]u8 = undefined;
-    Sha256.hash(dagger_id, &digest, .{});
+    Sha256.hash(own_id, &digest, .{});
     return std.fmt.allocPrint(arena, "{x}", .{&digest});
 }
 
@@ -628,6 +632,6 @@ test "the job context is contextData's job, with status, services and container 
     }) |c| try std.testing.expectEqualStrings(c[1], try ev.render(.{ .expr = c[0] }, try ev.scope(&.{})));
     // A container job's containers have started: `job.container` has its network and an id.
     try ev.setServices(&.{}, "C0");
-    try std.testing.expectEqualStrings("dagger", try ev.render(.{ .expr = "job.container.network" }, try ev.scope(&.{})));
+    try std.testing.expectEqualStrings("zr0", try ev.render(.{ .expr = "job.container.network" }, try ev.scope(&.{})));
     try std.testing.expectEqual(@as(usize, 64), (try ev.render(.{ .expr = "job.container.id" }, try ev.scope(&.{}))).len);
 }

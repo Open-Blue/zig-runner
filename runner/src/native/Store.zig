@@ -1,6 +1,6 @@
 //! The native backend's layer store (docs/native-backend.md, P2): the layers steps left, kept
 //! between jobs under the key of what made them, so a step whose inputs are unchanged since an
-//! earlier job is replayed instead of run. It stands where BuildKit's cache stood for the Dagger
+//! earlier job is replayed instead of run. It stands where BuildKit's cache stood before this
 //! backend, and keeps the step cache's key (docs/native-backend.md, P8): a step's key is its
 //! parent's key, its script and its stable environment, never the volatile variables or the
 //! mounts' content.
@@ -148,7 +148,7 @@ pub const KeyHasher = struct {
 
 /// Whether a container variable is part of a key. Not the run-specific ones
 /// (`job_steps.volatile_env`), which steps are given withheld (`job_steps.volatile_sentinel`) unless
-/// they always run, nor the runner's own per-job values, volatile under Dagger too (the event, the
+/// they always run, nor the runner's own per-job values, volatile too (the event, the
 /// ran marker, the markers' secret), nor the secret aliases.
 pub fn stableEnv(name: []const u8) bool {
     if (job_steps.isVolatile(name)) return false;
@@ -369,7 +369,7 @@ pub const Record = struct {
 };
 
 /// A step that printed more than this is not published: its replay would hold it all in memory.
-/// Dagger's limit on a recorded output (`job_steps.max_recorded_bytes`).
+/// The limit on a recorded output (`job_steps.max_recorded_bytes`).
 pub const max_record_bytes = job_steps.max_recorded_bytes;
 
 const combinedPart = @import("../steps/scripts.zig").combinedPart;
@@ -2510,7 +2510,7 @@ fn xattrValue(arena: Allocator, p: [:0]const u8, name: []const u8) !?[]const u8 
 }
 
 /// A layer's digest (`treeDigest` of its tree), computed when first asked for and then kept
-/// beside it. What `changes(from:).layer.digest` gives the Dagger backend's output keys.
+/// beside it. What output keys are made from (`Backend.layerDigest`).
 pub fn layerDigest(s: Store, arena: Allocator, io: std.Io, key: Key, ids: Ids) !Key {
     const dir = try s.layerDir(arena, key);
     const cwd = std.Io.Dir.cwd();

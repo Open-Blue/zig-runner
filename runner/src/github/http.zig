@@ -1,7 +1,7 @@
 //! What the runner's network calls share around the library (`net_client.zig`): the limit of one
 //! request (`request_deadline`), `within` (a function run next to a timer, cancelled when the time
 //! passes or the caller is cancelled) and the keepalive of the sockets Zig itself opens (the
-//! database's, the Dagger engine's).
+//! database's).
 const std = @import("std");
 const builtin = @import("builtin");
 

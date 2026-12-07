@@ -227,9 +227,6 @@ pub const Options = struct {
     read_idle: ?Io.Duration = null,
     /// Null for none (a long poll, a request that lasts as long as something else does).
     deadline: ?Io.Duration = http.request_deadline,
-    /// Whether the call writes its `request:` line (off for the Dagger engine's queries, which go to
-    /// this machine).
-    log: bool = true,
     /// Which attempt this is, for the line's `retry`.
     retry: u32 = 0,
     /// Addresses the call does not connect to, judged on the address each hop's socket is connected
@@ -324,7 +321,6 @@ const Probe = struct {
     fn finish(p: *Probe, outcome: request_log.Status) void {
         if (p.logged) return;
         p.logged = true;
-        if (!p.opts.log) return;
         const uri = std.Uri.parse(p.opts.url) catch std.Uri{ .scheme = "" };
         var host_buf: [255 + 6]u8 = undefined;
         const name = if (uri.host) |h| (h.toRaw(host_buf[0..255]) catch "?") else "?";
@@ -812,8 +808,6 @@ pub const Ws = struct {
         /// How long a send waits for room in a full queue before it fails with `error.Timeout` (null:
         /// `default_send_wait`). A peer that stopped reading (a zero window) never makes room.
         send_wait: ?Io.Duration = null,
-        /// Whether the upgrade writes its `request:` line.
-        log: bool = true,
         /// Roots (PEM) that replace the system's, for the client this connection creates. Tests.
         roots_pem: []const u8 = "",
     };
@@ -824,7 +818,7 @@ pub const Ws = struct {
     /// Connects within `opts.deadline`, with the upgrade's `request:` line. An error is the library's
     /// (`Error`): `WebSocketRefused` for a server that answered with another status.
     pub fn open(arena: Allocator, io: Io, opts: Config) Error!Ws {
-        var line: Probe = .{ .io = io, .opts = .{ .url = opts.url, .log = opts.log } };
+        var line: Probe = .{ .io = io, .opts = .{ .url = opts.url } };
         line.start(io);
         const limit = opts.deadline orelse no_deadline;
         const r = http.withinClosing(io, limit, upgrade, .{ arena, io, opts, &line }, {}, dropLate) catch |e| {
