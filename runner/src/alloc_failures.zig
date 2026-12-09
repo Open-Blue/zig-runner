@@ -15,7 +15,6 @@ const std = @import("std");
 
 const expr = @import("expr.zig");
 const glob = @import("glob.zig");
-const hpack = @import("hpack.zig");
 const exchange = @import("loop/exchange.zig");
 const regex = @import("regex.zig");
 const runservice = @import("github/runservice.zig");
@@ -602,33 +601,6 @@ test "allocation failures: regular expressions" {
         .{ "(?i)HELLO\\s+\\w+", "hello world" },
         .{ "(unclosed", "" },
     }) |c| try checkOne(S.run, .{ c[0], c[1] });
-}
-
-test "allocation failures: HPACK" {
-    const S = struct {
-        fn on(n: *usize, name: []const u8, value: []const u8) void {
-            n.* += name.len + value.len;
-        }
-        fn run(a: Allocator, blocks: []const []const u8) !void {
-            var d: hpack.Decoder = .{ .gpa = a };
-            defer d.deinit();
-            var seen: usize = 0;
-            for (blocks) |b| try d.decode(b, &seen, on);
-            var arena: Scratch = .init(a);
-            defer arena.deinit();
-            _ = try hpack.huffmanDecode(arena.allocator(), "\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff");
-        }
-    };
-    // RFC 7541 C.3 and C.4: literals added to the dynamic table, references to them, Huffman.
-    try checkOne(S.run, .{@as([]const []const u8, &.{
-        "\x82\x86\x84\x41\x0fwww.example.com",
-        "\x82\x86\x84\xbe\x58\x08no-cache",
-        "\x82\x87\x85\xbf\x40\x0acustom-key\x0ccustom-value",
-        "\x82\x86\x84\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff",
-        // A table size update that evicts, then more entries.
-        "\x3f\xe1\x1f\x40\x01k\x01v",
-        "\x20\x40\x01k\x01v",
-    })});
 }
 
 /// A small tree for the glob walk: /w holding a/x.txt, a/b/y and b.txt.

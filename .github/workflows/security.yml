@@ -92,9 +92,6 @@ jobs:
       # Copyleft (GPL, LGPL, MPL) is not on it: such a dependency needs a decision, not a merge.
       # A dependency whose license the graph does not know is reported, not failed (the actions).
       #
-      # golang.org/x/net is BSD-3-Clause with Go's patent grant, which the graph reads as a
-      # second license (LicenseRef-scancode-google-patent-license-golang) that no SPDX list names;
-      # the grant only adds rights. hpackdiff's go.mod pins it (docs/THIRD_PARTY.md).
       # GHSA-g3hv-75wg-m249 (minimatch before 11.0.1, a denial of service from a crafted pattern)
       # is allowed, for the whole repository (the action has no per-file allow), because of its
       # only user here, runner/tools/hashfilesdiff/package-lock.json: @actions/glob 0.7.0, the
@@ -115,4 +112,4 @@ jobs:
             MIT, MIT-0, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD, Zlib, Unicode-3.0,
             Unicode-DFS-2016
           allow-dependencies-licenses: >-
-            pkg:golang/golang.org/x/net, pkg:npm/minimatch, pkg:cargo/libfuzzer-sys
+            pkg:npm/minimatch, pkg:cargo/libfuzzer-sys
