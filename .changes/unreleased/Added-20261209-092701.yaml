@@ -1,0 +1,3 @@
+kind: Added
+body: 'docs/docker-api.md: the plan for a Docker API with no daemon (#448). The runner answers the Docker API per job and turns each request into its native parts: build, then run, push, compose and BuildKit, in stages, each one also explaining how that part of Docker works.'
+time: 2026-12-09T09:27:01.80651-05:00
