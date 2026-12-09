@@ -1570,7 +1570,7 @@ test "no engine: a local action no commit holds is read from the workspace when 
     errdefer std.debug.print("{s}\n", .{w.written()});
     try std.testing.expect(res.succeeded);
     try std.testing.expect(std.mem.indexOf(u8, w.written(), "made-by-an-earlier-step") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "needs the Dagger engine") == null);
+    try std.testing.expect(std.mem.indexOf(u8, w.written(), "cannot run natively") == null);
 }
 
 /// Runs `steps` natively with no engine, in a job at `sha` of `o/r`: what its log says, and whether it succeeded.

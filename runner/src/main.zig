@@ -286,8 +286,9 @@ pub fn main(process_init: std.process.Init) !u8 {
     return result;
 }
 
-/// With no engine a job native cannot run fails, so a machine that cannot run native steps would
-/// fail every job: found now, before registering, not per job. The exit code to stop with, or null.
+/// With no engine (every runner, now that the Dagger backend is gone) a job native cannot run
+/// fails, so a machine that cannot run native steps would fail every job: found now, before
+/// registering, not per job. The exit code to stop with, or null.
 fn refuseNativeWithoutEngine(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -297,13 +298,13 @@ fn refuseNativeWithoutEngine(
 ) !?u8 {
     if (!cfg.engineless()) return null;
     const native = job_steps.Backend.configFor(arena, io, init.environ_map, cfg, true) catch |e| {
-        try logfmt.line(err, .err, "config", "setting=RUNNER_ENGINE=none detail=\"the native backend is not configured\" err={t}", .{e});
+        try logfmt.line(err, .err, "config", "detail=\"the native backend is not configured\" err={t}", .{e});
         return @backingInt(Exit.config);
     };
     if (nativeRefusal(cfg, arena, io, init.gpa, native, job_steps.Backend.reprobe, .{})) |why| {
         // May pass later (nftables busy, no network yet for the image): a code systemd and
         // compose restart on, after the retries.
-        try logfmt.line(err, .err, "native_unusable", "setting=RUNNER_ENGINE=none why={f} exit={d} " ++
+        try logfmt.line(err, .err, "native_unusable", "why={f} exit={d} " ++
             "effect=\"systemd restarts the runner, which refuses again until the machine can\"", .{
             logfmt.q(why), @backingInt(Exit.native),
         });
@@ -381,7 +382,7 @@ fn giteaMain(
 /// that doubles, `attempts` times in all (about 75 s with the defaults).
 const Retry = struct { attempts: u32 = 5, first_wait_ms: u32 = 5000 };
 
-/// Why a runner with no engine (`RUNNER_ENGINE=none`) cannot start: the native backend's probe
+/// Why a runner with no engine (every runner now) cannot start: the native backend's probe
 /// (`Backend.reprobe`, passed as `probe`) found the machine unable to run native steps on each
 /// of the attempts. Null when the runner has an engine, which has the fallback, or when an
 /// attempt passed. (`Backend.usable` remembers a failure for five minutes, so the same answer
@@ -410,12 +411,11 @@ fn nativeRefusal(
     return why;
 }
 
-test "a runner with no engine refuses to start when the native probe fails" {
+test "a runner refuses to start when the native probe fails" {
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
     try env.put("GH_TOKEN", "t");
     try env.put("GH_SCOPE", "o/r");
-    try env.put("RUNNER_BACKEND", "native");
     const stub = struct {
         var calls: u32 = 0;
         var fail_first: u32 = 100;
@@ -428,12 +428,7 @@ test "a runner with no engine refuses to start when the native probe fails" {
     const arena = std.testing.allocator;
     const io = std.testing.io;
     const native: job_steps.Backend.Config = .{};
-    // With an engine, jobs fall back to it: nothing is probed.
-    const with_engine = try Config.load(&env, &.{"runner"});
-    try std.testing.expect(nativeRefusal(&with_engine, arena, io, arena, native, stub.probe, .{}) == null);
-    try std.testing.expectEqual(@as(u32, 0), stub.calls);
-    // With none, the probe's reason is the refusal.
-    try env.put("RUNNER_ENGINE", "none");
+    // Every runner is native: the probe's reason is the refusal.
     const none = try Config.load(&env, &.{"runner"});
     const retry: Retry = .{ .attempts = 3, .first_wait_ms = 0 };
     const why = nativeRefusal(&none, arena, io, arena, native, stub.probe, retry).?;

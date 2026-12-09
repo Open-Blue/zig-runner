@@ -191,7 +191,7 @@ nft add table ip filter
 nft add chain ip filter FORWARD '{ type filter hook forward priority 0; policy drop; }'
 mkdir -p /store/tmp /store/state /store/native
 export TMPDIR=/store/tmp
-export RUNNER_BACKEND=native RUNNER_ENGINE=none RUNNER_PREWARM=false RUNNER_COUNT=1
+export RUNNER_PREWARM=false RUNNER_COUNT=1
 export RUNNER_TRUSTED_REFS=refs/heads/main RUNNER_TRUSTED_EVENTS=workflow_dispatch RUNNER_LABELS=live
 export RUNNER_PLATFORM="$FORGE_PLATFORM" RUNNER_GITEA_URL="$FORGE_URL" RUNNER_GITEA_FETCH_INTERVAL=1
 export RUNNER_GITEA_REGISTRATION_TOKEN="$(</live/reg-token)"
