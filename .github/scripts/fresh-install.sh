@@ -135,13 +135,13 @@ JSON
 do_job() {
 	write_job
 	mkdir -p "$store"
-	# The native backend, no engine (docs/native-backend.md), and the trust a runner needs to run a
-	# job natively. RUNNER_NATIVE_STORE keeps the pulled image and layers under root-owned directories.
-	env RUNNER_BACKEND=native RUNNER_ENGINE=none RUNNER_NATIVE_STORE="$store" \
+	# The trust a runner needs to run a job natively (docs/native-backend.md), and the store:
+	# RUNNER_NATIVE_STORE keeps the pulled image and layers under root-owned directories.
+	env RUNNER_NATIVE_STORE="$store" \
 		RUNNER_TRUSTED_REFS=refs/heads/main RUNNER_TRUSTED_EVENTS=push \
 		"$root/runner/zig-out/bin/runner" --exec-job "$work/job.json" 2>&1 | tee "$work/job.out"
 	grep -q '^job succeeded' "$work/job.out"
-	# Not a run that quietly went through Dagger instead.
+	# Its steps ran natively, as "Set up job" says.
 	grep -q 'Engine: native' "$work/job.out"
 	grep -q 'fresh-install-job-ok' "$work/job.out"
 }
@@ -155,7 +155,7 @@ do_register() {
 	local label seconds=${FRESH_INSTALL_REGISTER_SECONDS:-90}
 	label=fresh-install-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 	echo "registering with label $label for $seconds s; dispatch a job with runs-on: [self-hosted, $label]"
-	env RUNNER_BACKEND=native RUNNER_ENGINE=none RUNNER_NATIVE_STORE="$store" RUNNER_COUNT=1 \
+	env RUNNER_NATIVE_STORE="$store" RUNNER_COUNT=1 \
 		RUNNER_LABELS="self-hosted,linux,$label" RUNNER_NAME_PREFIX=fresh \
 		RUNNER_TRUSTED_REFS=refs/heads/main RUNNER_TRUSTED_EVENTS=push,workflow_dispatch \
 		timeout -s TERM "$seconds" "$root/runner/zig-out/bin/runner" 2>&1 | tee "$work/register.out" || true

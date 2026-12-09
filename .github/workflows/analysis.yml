@@ -25,8 +25,8 @@ name: analysis
 #                  with it too: ci's pass runs where the native backend cannot make a sandbox, so
 #                  its tests skip there.
 #   ThreadSanitizer, end to end
-#                  the end-to-end suite (ci's "End to end", .github/scripts/e2e.sh) on both
-#                  backends with a runner built under ThreadSanitizer: the runner's main loop, its
+#                  the end-to-end suite (ci's "End to end", .github/scripts/e2e.sh) with a
+#                  runner built under ThreadSanitizer: the runner's main loop, its
 #                  pool and its helpers, which no test reaches. Any report in the runner's log or
 #                  the jobs' fails it.
 #   Tests, every sweep in full
@@ -386,7 +386,7 @@ jobs:
             .github/scripts/zig-test.sh
 
   # ci's "End to end" (its comments say what each step is for), with the runner built under
-  # ThreadSanitizer (`e2e.sh build BIN tsan`), and each pass followed by `e2e.sh races`, which
+  # ThreadSanitizer (`e2e.sh build BIN tsan`), and the pass followed by `e2e.sh races`, which
   # fails on any report in the runner's log or the jobs' logs. The same e2e environment, App and
   # runner-bench workflows; skipped, still reporting, without its key.
   #
@@ -418,12 +418,6 @@ jobs:
             echo "run=true" >>"$GITHUB_OUTPUT"
           fi
 
-      - name: Start the engine
-        if: steps.go.outputs.run == 'true'
-        run: |
-          mkdir -p "$RUNNER_TEMP/e2e"
-          nohup .github/scripts/e2e.sh engine >"$RUNNER_TEMP/e2e/engine.log" 2>&1 &
-
       - name: Install Zig
         if: steps.go.outputs.run == 'true'
         run: .github/scripts/install-zig.sh
@@ -439,7 +433,9 @@ jobs:
 
       - name: Make the native rootfs
         if: steps.go.outputs.run == 'true'
-        run: nohup .github/scripts/e2e.sh rootfs "$RUNNER_TEMP/zig-runner" >"$RUNNER_TEMP/e2e/rootfs.log" 2>&1 &
+        run: |
+          mkdir -p "$RUNNER_TEMP/e2e"
+          nohup .github/scripts/e2e.sh rootfs "$RUNNER_TEMP/zig-runner" >"$RUNNER_TEMP/e2e/rootfs.log" 2>&1 &
 
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         if: steps.go.outputs.run == 'true'
@@ -457,8 +453,8 @@ jobs:
           KEY: ${{ secrets.E2E_GH_APP_PRIVATE_KEY }}
         run: (umask 077 && printf '%s\n' "$KEY" >"$RUNNER_TEMP/e2e-app.pem")
 
-      # A pass's suite failing and its races are both reported, the races last. The TSan runner
-      # has not stopped on its SIGTERM within 60 s in these passes, and `stop` then kills it
+      # The suite failing and its races are both reported, the races last. The TSan runner
+      # has not stopped on its SIGTERM within 60 s in this pass, and `stop` then kills it
       # (#628). The cause first assumed here, that TSan defers a signal to its thread's next call
       # into libc while std.Io parks its threads in raw futex syscalls, did not reproduce: a
       # signal sent to a thread parked in a raw futex is handled at once in a TSan build, and an
@@ -466,21 +462,6 @@ jobs:
       # thread's state, stacks and signal masks and the log's end before it kills, which is
       # where to read why. Reports are written as races happen, so only a race in the shutdown
       # itself is lost.
-      - name: End to end on Dagger
-        if: steps.go.outputs.run == 'true'
-        env:
-          GH_APP_ID: ${{ vars.E2E_GH_APP_ID }}
-          E2E_GH_TOKEN: ${{ steps.app.outputs.token }}
-          E2E_ZIG_RUNNER_REF: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          label="tsan-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-dagger"
-          GH_APP_PRIVATE_KEY_FILE="$RUNNER_TEMP/e2e-app.pem" .github/scripts/e2e.sh start "$RUNNER_TEMP/zig-runner" dagger "$label"
-          status=0
-          .github/scripts/e2e.sh check "$label" dagger || status=$?
-          .github/scripts/e2e.sh stop
-          .github/scripts/e2e.sh races dagger || status=1
-          exit "$status"
-
       - name: End to end, native
         if: ${{ !cancelled() && steps.go.outputs.run == 'true' }}
         env:
@@ -499,7 +480,7 @@ jobs:
       - name: The runner's log, on a failure
         if: ${{ failure() && steps.go.outputs.run == 'true' }}
         run: |
-          for f in "$RUNNER_TEMP"/e2e/engine.log "$RUNNER_TEMP"/e2e/rootfs.log "$RUNNER_TEMP"/e2e/runner-*.log; do
+          for f in "$RUNNER_TEMP"/e2e/rootfs.log "$RUNNER_TEMP"/e2e/runner-*.log; do
             [ -e "$f" ] || continue
             stop="e2e-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
             echo "::group::$(basename "$f")"
@@ -511,7 +492,7 @@ jobs:
           # The whole logs, tokens masked, as an artifact: the 300 lines above are the end of a run,
           # and a leg whose jobs never started (11-19, Dagger) has its cause at the start.
           mkdir -p "$RUNNER_TEMP/e2e-logs"
-          for f in "$RUNNER_TEMP"/e2e/engine.log "$RUNNER_TEMP"/e2e/rootfs.log "$RUNNER_TEMP"/e2e/runner-*.log; do
+          for f in "$RUNNER_TEMP"/e2e/rootfs.log "$RUNNER_TEMP"/e2e/runner-*.log; do
             [ -e "$f" ] || continue
             sed -E 's/(gh[opsu]|github_pat)_[A-Za-z0-9_]{20,}/***/g' "$f" >"$RUNNER_TEMP/e2e-logs/$(basename "$f")"
           done

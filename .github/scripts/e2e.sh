@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
-# The end-to-end suite: real workflows through the real runner, GitHub's broker protocol and a real
-# Dagger engine, which no unit test reaches (steps.zig's run against a fake session). The
+# The end-to-end suite: real workflows through the real runner, GitHub's broker protocol and real
+# native sandboxes, which no unit test reaches (steps.zig's run against a fake). The
 # workflows are runner-bench's e2e.yml and e2e-cancel.yml (Open-Blue/runner-bench), dispatched with
 # a runner label of their own; this waits for them and checks the jobs' and steps' conclusions and
 # their logs through GitHub's API: a script installing into the tool cache (v0.22.0 broke that), a
 # service, a docker:// step, a JavaScript action, the file commands, a masked secret, a cancelled
 # run, and a rerun replayed from the step cache. Each job's queue and run times go to
-# $E2E_OUT/timings.tsv, with the backend it ran on, so one harness also compares Dagger and native.
-# In CI the Dagger pass (where it runs: not on a pull request) comes first, on an engine just
-# started: its times include the pulls and the pre-warm. The native pass's jobs that native hands
-# to Dagger (ran_on dagger) then find the engine warm, so compare them with a Dagger job run
-# again, not with the first pass; without the Dagger pass, those jobs find it cold.
+# $E2E_OUT/timings.tsv, with what it ran on: `native`, or `none` for a job that failed before its
+# steps (one native cannot run fails in "Set up job", saying why).
 #
 #   e2e.sh check LABEL [BACKEND]    the suite, on the runners already serving LABEL
 #
@@ -19,11 +16,10 @@
 # E2E_GH_TOKEN (Actions: read and write on runner-bench) when set. BACKEND only labels the timings.
 #
 # CI's "End to end" job (ci.yml) builds the runner and serves the suite itself, on GitHub's runner,
-# root through sudo, once on Dagger and once native:
+# root through sudo:
 #
 #   e2e.sh build BIN [tsan]         the runner, x86_64 ReleaseSafe, compiled directly (zig-modules.sh);
 #                                   with tsan, under ThreadSanitizer (analysis.yml)
-#   e2e.sh engine                   start the pinned engine, as deploy/compose.yaml runs it
 #   e2e.sh rootfs BIN               the native backend's rootfs: ubuntu:24.04, provisioned
 #   e2e.sh start BIN BACKEND LABEL  a pool of the runner, in the background, serving LABEL
 #   e2e.sh stop                     stop it, as a deployment stops it (SIGTERM)
@@ -54,12 +50,6 @@ suite_end=$((SECONDS + ${E2E_SUITE_LIMIT:-1800}))
 hard_end=$((suite_end + 90))
 out=$(realpath -m "${E2E_OUT:-${RUNNER_TEMP:-/tmp}/e2e}")
 mkdir -p "$out"
-# The engine the runner speaks to (runner/src/engine.zig, client_version), pinned by digest;
-# `start` checks it is the runner's.
-engine_image=registry.dagger.io/engine:v0.21.10@sha256:2a7c054e0864e297671c24a0726ebf1c9747d70291b8843b1726daaff200a334
-engine_name=zig-runner-e2e-engine
-# The engine's socket, on the host: the runner reaches it as compose's runner does, with no Docker.
-engine_dir=/run/zig-runner-e2e
 rootfs=/var/lib/zig-runner-e2e/rootfs
 # The container make_rootfs provisions in; wait_rootfs looks into it for its status lines.
 rootfs_container=zig-runner-e2e-rootfs
@@ -69,7 +59,7 @@ usage() {
 	exit 2
 }
 
-# --- the runner, its engine and rootfs (CI) -------------------------------------------------------
+# --- the runner and its rootfs (CI) ---------------------------------------------------------------
 
 build() {
 	local bin scratch target=(-target x86_64-linux-musl)
@@ -95,24 +85,6 @@ build() {
 		echo "the runner was built without ThreadSanitizer" >&2
 		exit 1
 	fi
-}
-
-engine() {
-	sudo mkdir -p "$engine_dir"
-	docker run -d --name "$engine_name" --privileged -e GOGC=400 \
-		-v zig-runner-e2e-engine:/var/lib/dagger -v "$engine_dir:/run/dagger" \
-		-v "$PWD/deploy/engine.json:/etc/dagger/engine.json:ro" \
-		"$engine_image" --addr unix:///run/dagger/engine.sock >/dev/null
-	for _ in $(seq 120); do
-		if sudo test -S "$engine_dir/engine.sock"; then
-			echo "engine up: $engine_image"
-			return 0
-		fi
-		sleep 1
-	done
-	echo "the engine's socket did not appear within 2 minutes" >&2
-	docker logs "$engine_name" >&2 || true
-	exit 1
 }
 
 # The default image, provisioned for steps run as the runner user, exported into a directory
@@ -220,24 +192,11 @@ start() {
 	local bin=${2:?} backend=${3:?} label=${4:?} log
 	bin=$(realpath "$bin")
 	: "${GH_APP_ID:?}" "${GH_APP_PRIVATE_KEY_FILE:?}"
-	[[ $backend == dagger || $backend == native ]] || usage
-	local version=${engine_image%@*}
-	version=${version##*:}
-	[[ $("$bin" --version) == *"Dagger $version)"* ]] ||
-		{ echo "the runner does not speak engine $version: $("$bin" --version)" >&2 && exit 1; }
-	# `engine` may still be pulling, in the background.
-	for _ in $(seq 180); do
-		sudo test -S "$engine_dir/engine.sock" && break
-		sleep 1
-	done
-	sudo test -S "$engine_dir/engine.sock" || { echo "no engine (e2e.sh engine)" >&2 && exit 1; }
-	local native=()
-	if [[ $backend == native ]]; then
-		wait_rootfs
-		# Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; the helper lifts it, as ci.yml's Test does.
-		.github/scripts/allow-userns.sh
-		native=(RUNNER_NATIVE_ROOTFS="$rootfs")
-	fi
+	# Native is the only backend; BACKEND stays an argument as it names the pass's logs and timings.
+	[[ $backend == native ]] || usage
+	wait_rootfs
+	# Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; the helper lifts it, as ci.yml's Test does.
+	.github/scripts/allow-userns.sh
 	log=$out/runner-$backend.log
 	# One runner per job the suite runs at once (eight), on a machine that is the suite's alone:
 	# the memory gate is off, so how fast the jobs start depends on GitHub, not on a reservation.
@@ -247,9 +206,8 @@ start() {
 		GH_APP_PRIVATE_KEY_FILE="$GH_APP_PRIVATE_KEY_FILE" \
 		RUNNER_LABELS="self-hosted,linux,zig,$label" RUNNER_NAME_PREFIX="e2e-$backend" \
 		RUNNER_COUNT=8 RUNNER_ADMISSION=false RUNNER_ZIG_SEED_VERSIONS= \
-		RUNNER_ENGINE_HOST="unix://$engine_dir/engine.sock" \
 		RUNNER_TRUSTED_REFS="refs/heads/$ref" RUNNER_TRUSTED_EVENTS=workflow_dispatch \
-		RUNNER_STOP_GRACE_SECS=30 RUNNER_BACKEND="$backend" "${native[@]}" \
+		RUNNER_STOP_GRACE_SECS=30 RUNNER_NATIVE_ROOTFS="$rootfs" \
 		"$bin" >"$log" 2>&1 &
 	echo $! >"$out/runner.pid"
 	# For `stop`, which runs as its own invocation and has no $backend (stuck_runner reads it).
@@ -308,11 +266,6 @@ stuck_runner() {
 		sudo gnutimeout 30 gdb -p "$runner" -batch -ex 'thread apply all bt' 2>&1 | tail -n 300 || true
 	else
 		echo "== gdb is not installed on this image: no userspace stacks"
-	fi
-	if [[ $backend == dagger ]] && docker inspect "$engine_name" >/dev/null 2>&1; then
-		echo "== the engine's container: its state and the last 60 lines of its log"
-		docker ps -a --filter "name=$engine_name" --format '{{.Status}}' 2>&1 || true
-		docker logs --tail 60 "$engine_name" 2>&1 | sed -E 's/(gh[opsu]|github_pat)_[A-Za-z0-9_]{20,}/***/g' || true
 	fi
 	for f in "$out"/runner-*.log; do
 		[[ -e $f ]] || continue
@@ -528,9 +481,9 @@ record() {
 	local wf=$1 attempt=$2 jobs=$3 id name conclusion queue run on
 	while IFS=$'\t' read -r id name conclusion queue run; do
 		job_log "$id" "$conclusion" >"$out/logs/$backend-$wf-$name-$attempt.log"
-		# Native only where "Set up job" says so ("Engine: native"); a job native cannot run yet
-		# says "This job runs on Dagger: ..." instead.
-		on=dagger
+		# Native where "Set up job" says so ("Engine: native"); a job native cannot run fails
+		# there instead ("this job cannot run natively: ..."), before any step.
+		on=none
 		grep -qF 'Engine: native' "$out/logs/$backend-$wf-$name-$attempt.log" && on=native
 		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$backend" "$wf" "$name" "$attempt" \
 			"$conclusion" "$on" "$queue" "$run" >>"$out/timings.tsv"
@@ -593,7 +546,7 @@ expect() {
 
 check() {
 	label=${2:?}
-	backend=${3:-dagger}
+	backend=${3:-native}
 	local nonce tag jobs jobid state started running log=$out/runner-$backend.log
 	if [[ -n ${E2E_GH_TOKEN:-} ]]; then
 		export GH_TOKEN=$E2E_GH_TOKEN
@@ -704,7 +657,7 @@ check() {
 	expect "$out/logs/$backend-e2e-cancel-hog-1.log" "e2e-cancelled ran" e2e-cancel
 
 	# The rerun of `cache`: the same steps with the same nonce, so the step cache replays them, and
-	# the runner notes each one "Reused from Dagger's cache" or "... the native step store".
+	# the runner notes each one "Reused from ... the native step store".
 	# Natively in whichever slot the rerun lands: a stored layer has the canonical ids, which every
 	# slot's job sees as its own (docs/native-backend.md, "The canonical ids").
 	#
@@ -735,7 +688,6 @@ check() {
 
 case ${1:-} in
 build) build "${2:?}" "${3:-}" ;;
-engine) engine ;;
 rootfs) make_rootfs "${2:?}" ;;
 start) start "$@" ;;
 stop) stop ;;

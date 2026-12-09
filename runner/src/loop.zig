@@ -149,11 +149,6 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
     try c.log.say(try trust.mode(c.arena, refs, c.cfg.trusted_events));
     if (trust.everything(refs) and trust.prodLabel(c.cfg.labels))
         sayLine(c, .warn, "prod_trusts_every_ref", "label=prod trusted_refs=*", .{});
-    // Nesting is control of the host, so whether it is on is said beside the trust it rides on.
-    try c.log.say(if (c.cfg.dagger_nesting)
-        "Dagger in steps: on, in jobs this runner vouches for (RUNNER_DAGGER_NESTING=true)"
-    else
-        "Dagger in steps: off (RUNNER_DAGGER_NESTING=true turns it on)");
     // When a silent engine fails a step, so it is no surprise (#100).
     if (c.cfg.engineEndpoint() != null) {
         const t = c.cfg.engine_silence_timeout_secs;
@@ -550,7 +545,7 @@ fn runnerNameBuf(buf: []u8, c: Runner) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}-{x}", .{ c.cfg.name_prefix, suffix });
 }
 
-/// Where the gate looks for the engine's cgroup: nowhere with no engine (`RUNNER_ENGINE=none`) or
+/// Where the gate looks for the engine's cgroup: nowhere with no engine (every runner now) or
 /// `RUNNER_ENGINE_CGROUP=none`, else the cgroup named, else the one of `engine_host`'s socket.
 fn engineSource(cfg: *const Config) admission.Engine.Source {
     if (cfg.engineless() or std.mem.eql(u8, cfg.engine_cgroup, "none")) return .off;
@@ -643,7 +638,7 @@ pub const Warmer = struct {
             break :n null;
         };
         const engine_why: ?[]const u8 = if (c.cfg.engineless())
-            "RUNNER_ENGINE=none, there is no engine to warm"
+            "there is no engine to warm"
         else if (c.cfg.engineEndpoint() == null)
             "RUNNER_ENGINE=cli opens no session of its own"
         else
@@ -1937,13 +1932,8 @@ test "the pool logs what it trusts once at startup, and warns when prod trusts e
         "trusting refs refs/heads/main,refs/tags/v* and events push,workflow_dispatch",
     ));
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "WARNING") == null);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "Dagger in steps: off") != null);
-
-    w.end = 0;
-    cfg.dagger_nesting = true;
-    _ = try pool(c, 0);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "Dagger in steps: on") != null);
-    cfg.dagger_nesting = false;
+    // There is no Dagger to put in steps any more, so the pool says nothing of it.
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "Dagger in steps") == null);
 
     w.end = 0;
     cfg.trusted_refs = "";
@@ -2215,7 +2205,7 @@ test "no pre-warm when it is off, with RUNNER_ENGINE=cli, or when the runner tru
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "pre-warm skipped: RUNNER_ENGINE=cli") != null);
     cfg.engine = .none;
     try std.testing.expect(try Warmer.init(c, null, 1) == null);
-    const none_said = "pre-warm skipped: RUNNER_ENGINE=none";
+    const none_said = "pre-warm skipped: there is no engine to warm";
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), none_said) != null);
     cfg.engine = .direct;
     cfg.trusted_refs = "";
@@ -2294,7 +2284,7 @@ test "the native pre-warm runs with no engine, through the gate, for what a job 
     // No engine to warm; the native store is.
     try std.testing.expect(!w.engine_warm);
     try std.testing.expect(w.native != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "RUNNER_ENGINE=none, there is no engine to warm; warming the native store") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "pre-warm: there is no engine to warm; warming the native store") != null);
     w.calls.warm_native = FakeNative.warm;
     w.calls.warm = FakeWarm.warm;
     FakeWarm.calls.store(0, .release);

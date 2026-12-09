@@ -787,8 +787,8 @@ pub const Options = struct {
     defer_teardown: bool = false,
     /// Why a job that could have been native runs on Dagger, for "Set up job" (set by `run`).
     backend_note: ?[]const u8 = null,
-    /// `RUNNER_ENGINE=none`: this runner has no Dagger engine, so a job native cannot run fails at
-    /// once, saying why (`failNoEngine`), instead of waiting for one.
+    /// No Dagger engine, as on every runner now that the Dagger backend is gone: a job native
+    /// cannot run fails at once, saying why (`failNoEngine`), instead of waiting for one.
     engineless: bool = false,
     /// Talk to the Dagger engine directly (`engine.zig`) instead of through a `dagger run` child.
     engine: ?engine.Endpoint = null,
@@ -1259,9 +1259,9 @@ pub fn run(
     return runSteps(arena, io, opts, job, &sh, results, transport, null);
 }
 
-/// A job that has to run on Dagger on a runner without an engine (`Options.engineless`): fails
-/// before any step, naming why native did not take it (`backend_note`), as a missing `dagger`
-/// binary does, rather than hanging on an engine that will never come.
+/// A job the native backend cannot run, on a runner without an engine (`Options.engineless`, every
+/// runner now): fails before any step, naming why native did not take it (`backend_note`), rather
+/// than hanging on an engine that will never come.
 /// How a note on a job sent to Dagger begins (`Options.backend_note`).
 const dagger_prefix = "This job runs on Dagger: ";
 
@@ -1279,8 +1279,8 @@ fn failNoEngine(
     // here: only the reason is kept.
     const note = opts.backend_note orelse "this runner is not set to run jobs natively.";
     const why = if (std.mem.startsWith(u8, note, dagger_prefix)) note[dagger_prefix.len..] else note;
-    return fail(&sh, results, try std.fmt.allocPrint(arena, "this job needs the Dagger engine, " ++
-        "and this runner has none (RUNNER_ENGINE=none). It cannot run natively: {s}", .{why}));
+    return fail(&sh, results, try std.fmt.allocPrint(arena, "this job cannot run natively: {s} " ++
+        "zig-runner runs steps natively only (its Dagger backend is gone).", .{why}));
 }
 
 /// The job on the native backend (`native/Backend.zig`): no Dagger session, the same steps code.
@@ -6034,10 +6034,10 @@ test "without an engine, a job native cannot run fails at once and says why, sta
     try std.testing.expectEqual(@as(usize, 2), res.steps.len);
     try std.testing.expectEqual(Outcome.not_run, res.steps[0].outcome);
     var msg = res.engine_error orelse return error.TestUnexpectedResult;
-    try std.testing.expect(std.mem.indexOf(u8, msg, "this job needs the Dagger engine, and this " ++
-        "runner has none (RUNNER_ENGINE=none). It cannot run natively: the native store is not " ++
-        "set up") != null);
-    // Native refuses it for a reason only Dagger answers: steps that use the engine.
+    try std.testing.expect(std.mem.indexOf(u8, msg, "this job cannot run natively: the native " ++
+        "store is not set up. zig-runner runs steps natively only (its Dagger backend is gone).") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "This job runs on Dagger") == null);
+    // Native refuses it for a reason only Dagger answered: steps that use the engine.
     res = try run(arena, std.testing.io, &env, .{
         .native = .{ .vouched = true, .rootless = true, .store = "/x", .self_exe = "/x" },
         .nesting = true,
@@ -6046,10 +6046,8 @@ test "without an engine, a job native cannot run fails at once and says why, sta
     }, testJob(&steps), &log);
     try std.testing.expect(!res.succeeded);
     msg = res.engine_error orelse return error.TestUnexpectedResult;
-    try std.testing.expect(std.mem.indexOf(u8, msg, "RUNNER_ENGINE=none). It cannot run natively: " ++
-        "`dagger call` in a step (RUNNER_DAGGER_NESTING) needs a Dagger engine, which the " ++
-        "native backend does not provide; a pool that needs it keeps an engine (RUNNER_ENGINE not " ++
-        "`none`).") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "this job cannot run natively: `dagger call` " ++
+        "in a step needs a Dagger engine, which zig-runner no longer has.") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "could not start Dagger") == null);
     // No native backend at all: the same refusal, with no reason to give.
     res = try run(arena, std.testing.io, &env, .{
@@ -6057,7 +6055,7 @@ test "without an engine, a job native cannot run fails at once and says why, sta
         .test_session_argv = hang,
     }, testJob(&steps), &log);
     try std.testing.expect(!res.succeeded);
-    try std.testing.expect(std.mem.indexOf(u8, res.engine_error.?, "RUNNER_ENGINE=none") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.engine_error.?, "this job cannot run natively") != null);
 }
 
 test "with an engine, a job native cannot run still goes to Dagger and runs there" {
