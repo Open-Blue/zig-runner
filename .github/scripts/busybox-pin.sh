@@ -38,8 +38,8 @@ if ! jq -e '
 	exit 1
 fi
 
-# The applets the runner's scripts run (steps/docker.zig, services.zig), and mv -T, which the
-# Dagger output store relied on (still checked, so a pin that drops it is seen).
+# The applets the runner's scripts run (steps/docker.zig, services.zig), and mv -T, which an
+# earlier output store relied on (still checked, so a pin that drops it is seen).
 applets=$(docker run --rm "$address" sh -c 'busybox --list && mkdir /a /b && mv -T /a /b') || {
 	echo "busybox-pin: could not run $address (pull failed, or an applet the runner uses is missing)" >&2
 	exit 75
