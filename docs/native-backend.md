@@ -379,7 +379,7 @@ checked against a pinned sha256) is built once per release, architecture and ste
 
 The tool cache is the `toolcache` volume, in no layer. So a stored step whose `$GITHUB_PATH` or
 `$GITHUB_ENV` names a directory in it replays only when "Set up job" checked a tree that holds
-the directory (`native/tool_trees.zig`, a port of `steps/tool_trees.sh`; `Exec.toolDirNotHeld`,
+the directory (`native/tool_trees.zig`; `Exec.toolDirNotHeld`,
 #229), and otherwise runs again. The check gives two variables, both in every step's key:
 `ZIG_RUNNER_TOOL_TREES` (`DIGEST TREE`, the digest `install-zig.sh` pins: regular files only) and
 `ZIG_RUNNER_TOOL_TREES_FULL` (type, mode, path, content and link target of every entry). A tree

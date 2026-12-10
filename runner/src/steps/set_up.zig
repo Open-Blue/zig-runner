@@ -248,17 +248,8 @@ pub const Base = struct {
     tool_trees: ?[]const u8 = null,
 };
 
-// The tool cache's trees, checked in "Set up job". A script that pins a tree's digest, as
-// install-zig.sh pins Zig's, would otherwise read the whole tree in every job (19,500 files and
-// 309 MB for Zig: 0.7-1 s on the laptop, 10-19 s on razorbill under load), because the tool cache
-// is shared by every job of its scope and any of them could have changed it. tool_trees.sh reads
-// only the files whose stat changed since a list it keeps; that list is only worth trusting if
-// no job can write it, so it lives in a volume of its own that only this exec mounts, on a branch
-// of the base container that no step starts from. A job that could write the list could record a
-// replaced file's new stat line with its old hash. The stat lines rely on the clock too, which no
-// step can set (#228).
-
-/// What steps are given: one `DIGEST TREE` line per tree checked, TREE an absolute path.
+/// What steps are given: one `DIGEST TREE` line per tree of the tool cache checked in "Set up
+/// job", TREE an absolute path (`native/tool_trees.zig`, #228).
 pub const tool_trees_env = "ZIG_RUNNER_TOOL_TREES";
 const tool_cache_index = for (package_cache_dirs, 0..) |d, i| {
     if (std.mem.eql(u8, d.name, "toolcache")) break i;
@@ -266,55 +257,6 @@ const tool_cache_index = for (package_cache_dirs, 0..) |d, i| {
 /// Where the tool cache volume (`toolcache` in `package_cache_dirs`) is mounted in the job's
 /// container.
 pub const tool_cache_dir = package_cache_dirs[tool_cache_index].path;
-
-/// `tool_trees_env`'s value and "Set up job"'s line, from tool_trees.sh's `DIGEST TREE FILES
-/// REHASHED` lines. A line that does not have that form, or names a tree outside the tool cache
-/// or through a dot-named directory, is left out: a step then checks that tree itself.
-fn toolTreesVerdict(
-    arena: Allocator,
-    out: []const u8,
-) !struct { env: []const u8, note: []const u8 } {
-    var env: std.ArrayList(u8) = .empty;
-    var note: std.ArrayList(u8) = .empty;
-    var lines = std.mem.tokenizeScalar(u8, out, '\n');
-    while (lines.next()) |line| {
-        var fields = std.mem.tokenizeScalar(u8, line, ' ');
-        const digest = fields.next() orelse continue;
-        const tree = fields.next() orelse continue;
-        const files = fields.next() orelse continue;
-        const rehashed = fields.next() orelse continue;
-        if (fields.next() != null) continue;
-        if (digest.len != 64 or std.mem.indexOfNone(u8, digest, "0123456789abcdef") != null)
-            continue;
-        if (!std.mem.startsWith(u8, tree, tool_cache_dir ++ "/") or
-            std.mem.indexOf(u8, tree, "/.") != null or
-            std.mem.indexOfNone(u8, tree, path_chars) != null) continue;
-        if (std.mem.indexOfNone(u8, files, "0123456789") != null or
-            std.mem.indexOfNone(u8, rehashed, "0123456789") != null) continue;
-        // One string of an environment may not pass 128 KiB (`execve`): past this a tree is left
-        // out, as one the script did not print is, rather than every later job failing to start.
-        if (env.items.len + digest.len + tree.len + 2 > max_tool_trees_env) continue;
-        try env.print(arena, "{s}{s} {s}", .{ if (env.items.len > 0) "\n" else "", digest, tree });
-        try note.print(arena, "{s}{s} ({s} files, {s} read)", .{
-            if (note.items.len > 0) ", " else "",
-            tree[tool_cache_dir.len + 1 ..],
-            files,
-            rehashed,
-        });
-    }
-    return .{
-        .env = env.items,
-        .note = if (note.items.len == 0)
-            "Tool cache: no trees to check"
-        else
-            try std.fmt.allocPrint(arena, "Tool cache: checked {s}", .{note.items}),
-    };
-}
-
-const max_tool_trees_env = 64 << 10;
-
-/// What tool_trees.sh lets into a tree's path: no spaces, quotes or newlines.
-const path_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-/";
 
 /// A `container:` job's own `env:`, evaluated, without the names the job's env sets: those win
 /// on GitHub (`docker exec -e` over `docker create -e`), and a secret variable and a plain one of
@@ -815,32 +757,4 @@ test "cachesUsed: a job mounts the caches of the tools it names, Zig's as usesZi
         try std.testing.expectEqual(go, u);
     }
     try std.testing.expect(cachesUsed(testJob(&.{testStep("python3 -m pip install .")}))[4]);
-}
-
-const zig_tree = tool_cache_dir ++ "/zig/0.17.0/zig-x86_64-linux-0.17.0";
-const zig_digest = "310d0a4a95f328f94a350c4339226a4796daee589472b23f2a816d18874efaed";
-
-test "toolTreesVerdict keeps only well-formed lines for trees in the tool cache" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const node = tool_cache_dir ++ "/node/22.1.0/x64";
-    const out = zig_digest ++ " " ++ zig_tree ++ " 19500 0\n" ++
-        // Outside the tool cache, through a dot-named directory, an odd path, a short digest,
-        // uppercase hex, a missing or an extra field, a count that is not one: all left out.
-        zig_digest ++ " /etc/x/y/z 1 1\n" ++
-        zig_digest ++ " " ++ tool_cache_dir ++ "/zig/../../etc 1 1\n" ++
-        zig_digest ++ " " ++ tool_cache_dir ++ "/a/b/c\"d 1 1\n" ++
-        zig_digest[1..] ++ " " ++ node ++ " 1 1\n" ++
-        "310D0A4A95F328F94A350C4339226A4796DAEE589472B23F2A816D18874EFAED " ++ node ++ " 1 1\n" ++
-        zig_digest ++ " " ++ node ++ " 1\n" ++
-        zig_digest ++ " " ++ node ++ " 1 1 1\n" ++
-        zig_digest ++ " " ++ node ++ " 7 x\n" ++
-        zig_digest ++ " " ++ node ++ " 7 7\n";
-    const v = try toolTreesVerdict(arena, out);
-    try std.testing.expectEqualStrings(zig_digest ++ " " ++ zig_tree ++ "\n" ++ zig_digest ++ " " ++ node, v.env);
-    try std.testing.expectEqualStrings("Tool cache: checked zig/0.17.0/zig-x86_64-linux-0.17.0 (19500 files, 0 read), node/22.1.0/x64 (7 files, 7 read)", v.note);
-    const none = try toolTreesVerdict(arena, "");
-    try std.testing.expectEqualStrings("", none.env);
-    try std.testing.expectEqualStrings("Tool cache: no trees to check", none.note);
 }
