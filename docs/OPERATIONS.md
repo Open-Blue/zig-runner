@@ -113,9 +113,10 @@ for it is told so rather than run differently unasked:
   `--dagger-nesting`) are taken with the values every runner now has (`native`, `none`, `false`),
   with a warning that they can be removed. Any other value stops the runner at start-up
   (`DaggerRemoved`), saying what to do.
-- The engine's own settings (`RUNNER_ENGINE_HOST`, `RUNNER_ENGINE_CONTAINER`, `RUNNER_ENGINE_CGROUP`,
-  `RUNNER_MIN_ENGINE_HEADROOM_MB`, `RUNNER_ENGINE_SILENCE_TIMEOUT`, `DAGGER_CMD` and
-  `RUNNER_OUTPUT_KEYS*`) do nothing, and the runner warns once that they can be removed.
+- The engine's own settings (`RUNNER_ENGINE_HOST`, `RUNNER_ENGINE_CONTAINER`,
+  `RUNNER_ENGINE_CGROUP`, `RUNNER_MIN_ENGINE_HEADROOM_MB`, `RUNNER_ENGINE_SILENCE_TIMEOUT`,
+  `DAGGER_CMD` and `RUNNER_OUTPUT_KEYS*`) do nothing, and the runner warns once that they can be
+  removed.
 - A job native cannot run yet fails in "Set up job", saying why, where it used to go to Dagger
   ([docs/native-backend.md](native-backend.md), "What native does not run yet"). There is no
   engine for a step's own `dagger call`.
@@ -126,7 +127,8 @@ for it is told so rather than run differently unasked:
 Docker-compatible API of its own: a unix socket in the job's directory, bound into each step at
 `/var/run/docker.sock`, with `DOCKER_HOST=unix:///var/run/docker.sock` and `DOCKER_BUILDKIT=0` in
 the step's environment (a workflow's own `env:` wins). It is the runner's thread that answers, not
-the host's Docker daemon, and only that job's steps have the socket; it is removed with the job. Nothing changes for a job while the option is off.
+the host's Docker daemon, and only that job's steps have the socket; it is removed with the job.
+Nothing changes for a job while the option is off.
 
 This first stage answers `/_ping`, `/version` and `/info`, so a `docker` CLI in the step (an image
 that has one, or a setup action; the runner does not provide it) finds a server and says what it
@@ -208,13 +210,14 @@ sudo reboot
 ```
 
 The native store is on disk and survives the reboot; a layer not yet made durable when the machine
-went down is evicted as a clean miss ([docs/native-backend.md](native-backend.md), P2). `/run/zig-runner` (the slots' locks and the
-shared memory budget) starts empty, as it should.
+went down is evicted as a clean miss ([docs/native-backend.md](native-backend.md), P2).
+`/run/zig-runner` (the slots' locks and the shared memory budget) starts empty, as it should.
 
 ## Memory
 
 Four heavy jobs taken at once on razorbill (then on the Dagger engine, capped at 4 GB) filled it,
-then the Pi's 2 GB of swap, and the machine thrashed for hours (#126). Two things keep that from happening again.
+then the Pi's 2 GB of swap, and the machine thrashed for hours (#126). Two things keep that from
+happening again.
 
 **The runner's memory gate**, on by default (`RUNNER_ADMISSION=false` turns it off):
 
@@ -224,11 +227,11 @@ then the Pi's 2 GB of swap, and the machine thrashed for hours (#126). Two thing
   so GitHub gives the job to another runner. Running jobs are never touched.
 - It learns what each job (by repository, workflow and name) takes, so a light job reserves less
   than a heavy one once it has run (#144).
-- A job is measured in a cgroup of its own. It reserves 256 MB until it has run (`RUNNER_NATIVE_MEM_PER_JOB_MB`), as does a runner
-  polling: the job it is handed waits, kept, for room for its own estimate once it is named (#361).
-  The runners polling count only the job that has waited longest, so small jobs aren't held behind
-  a queue of heavy ones, and a job whose name has run for 60 s at most each time starts beside the
-  one waiting if it fits without it (#415).
+- A job is measured in a cgroup of its own. It reserves 256 MB until it has run
+  (`RUNNER_NATIVE_MEM_PER_JOB_MB`), as does a runner polling: the job it is handed waits, kept, for
+  room for its own estimate once it is named (#361). The runners polling count only the job that has
+  waited longest, so small jobs aren't held behind a queue of heavy ones, and a job whose name has
+  run for 60 s at most each time starts beside the one waiting if it fits without it (#415).
 - Pools on one machine share one budget (`RUNNER_SHARED_MEMORY_BUDGET`, on for a root runner): each
   writes what its jobs still ramping up have reserved to `/run/zig-runner/memory-budget`, and every
   gate takes the other pools' live lines off `MemAvailable`, so two pools don't admit a job each
@@ -283,9 +286,9 @@ on Gitea and Forgejo, where the runner enforces the job's limit, both move.
 ### The health line
 
 While a job runs or waits, the runner logs one `health:` line a minute (`RUNNER_HEALTH_INTERVAL`
-seconds, 0 for none): `MemAvailable` and `SwapFree`, memory PSI
-(`some`/`full` avg10), I/O PSI (`some` avg10), the load averages, what the gate has reserved, the
-jobs running and waiting, and for each running job its name, elapsed time and working set. After a machine drops off, the last
+seconds, 0 for none): `MemAvailable` and `SwapFree`, memory PSI (`some`/`full` avg10), I/O PSI
+(`some` avg10), the load averages, what the gate has reserved, the jobs running and waiting, and for
+each running job its name, elapsed time and working set. After a machine drops off, the last
 `health:` lines in the journal show what it looked like (`journalctl -u <unit> | grep health:`).
 
 Each `health:` line is followed by the runner process's own, `health: proc rss=… anon=… thr=… fds=…
@@ -389,8 +392,9 @@ A native step's figures are what its cgroup gained between the step's start and 
 elsewhere it is the peak since the job started and the line ends with `peak_scope=job`. `io_read`
 and `io_write` are `?` where the cgroup has no io controller. The six `*_ms` fields are the step's
 samples of the same phases `native phases` shows (its helper's start, namespaces, overlay, binds,
-root and exit); a step replayed from the store has none, so they are 0.0. A step skipped has `wall_ms=0.0` and `?` for the rest. A quote in
-the name is shown as `"` and a control character as a space.
+root and exit); a step replayed from the store has none, so they are 0.0. A step skipped has
+`wall_ms=0.0` and `?` for the rest. A quote in the name is shown as `"` and a control character as a
+space.
 
 Each HTTP request to GitHub, Gitea or Forgejo makes one `request:` line,
 written when it ends:
