@@ -1,4 +1,4 @@
-//! Retrying a `uses:` action's fetch (native `actions.fetch`, Dagger `actions.fetchAction`) when
+//! Retrying a `uses:` action's fetch (`native/actions.zig`'s `fetch`) when
 //! the network blinks: a DNS lookup that fails for a second, a connection refused or reset, a TLS
 //! handshake that times out, a 5xx or a 429. One failed git attempt used to fail "Set up job".
 //!
@@ -24,8 +24,9 @@ pub const default_base_ms: i64 = 4000;
 /// No wait is longer than this, whatever the attempt.
 const cap_ms: i64 = 32_000;
 
-/// What marks a failure worth another try: what git and curl print, what the Dagger engine's Go
-/// network code prints, and the 5xx and 429 a server answers with. Compared without case.
+/// What marks a failure worth another try: what git and curl print, what Go's network code prints
+/// (kept from the Dagger engine's fetches: harmless, and some tools print it too), and the 5xx and
+/// 429 a server answers with. Compared without case.
 const transient_needles = [_][]const u8{
     // DNS
     "could not resolve host",
@@ -124,7 +125,7 @@ fn mentions(text: []const u8, needles: []const []const u8) bool {
     return false;
 }
 
-/// Whether the output of a failed git (or the engine's message for one) is a network failure
+/// Whether the output of a failed git, or a fetch's message, is a network failure
 /// that may not come again.
 pub fn transientText(text: []const u8) bool {
     return mentions(text, &transient_needles) and !mentions(text, &permanent_needles);

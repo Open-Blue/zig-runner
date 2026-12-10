@@ -35,10 +35,10 @@ const Allocator = std.mem.Allocator;
 /// `ubuntu-latest` most often assume without a setup action. `sudo` (steps run as `runner_user`, as
 /// on GitHub, and many call `sudo apt-get`), compilers and `make`, Python with pip and venv (and
 /// `python`), `psql` for a Postgres service, archive and transfer tools, and what composite actions
-/// often use (`jq`, `curl`). Installed once per engine: Dagger caches this exec, and the pre-warm
-/// (`warm`) builds it before the first job.
+/// often use (`jq`, `curl`). Installed once per store: the native backend keeps the provisioned
+/// base, and the pre-warm builds it before the first job.
 ///
-/// The packages are not pinned: they come from the archive on the day the engine builds this exec,
+/// The packages are not pinned: they come from the archive on the day this exec runs,
 /// so the seed is "image-pinned, packages from the archive on build date". Pinning `pkg=version`
 /// breaks provisioning within weeks, as noble-updates and noble-security list only their latest
 /// versions; snapshot.ubuntu.com serves amd64 only (not ubuntu-ports, which arm64 installs from).
@@ -65,8 +65,8 @@ pub const provision_runner_script = provision_script ++
     " && mkdir -p " ++ work_root ++ " " ++ docker_home ++ runnerCacheDirs() ++
     " && chown -R " ++ runner_user ++ ":" ++ runner_user ++ " /github " ++ runner_home;
 
-/// The package caches' directories under the user's home, made in advance: Dagger creates a cache
-/// mount's missing parents as root (`/home/runner/go` for `/home/runner/go/pkg/mod`), and then the
+/// The package caches' directories under the user's home, made in advance: a cache mount's
+/// missing parents are made as root (`/home/runner/go` for `/home/runner/go/pkg/mod`), and then the
 /// user could not create anything next to the mount (setup-go's `~/go/bin`).
 fn runnerCacheDirs() []const u8 {
     comptime {
@@ -227,7 +227,6 @@ fn packageList() []const u8 {
     }
 }
 
-/// Runs the job's steps once a session is up (through `dagger run` or directly).
 /// What the base container is built from, decided before any query is sent.
 const BasePlan = struct {
     job_image: []const u8,
@@ -256,10 +255,8 @@ pub const Base = struct {
 // only the files whose stat changed since a list it keeps; that list is only worth trusting if
 // no job can write it, so it lives in a volume of its own that only this exec mounts, on a branch
 // of the base container that no step starts from. A job that could write the list could record a
-// replaced file's new stat line with its old hash.
-//
-// Never in a job with Dagger nesting: its steps can open any cache volume by its key, and run
-// privileged containers that can set the clock, which the stat lines rely on (#228).
+// replaced file's new stat line with its old hash. The stat lines rely on the clock too, which no
+// step can set (#228).
 
 /// What steps are given: one `DIGEST TREE` line per tree checked, TREE an absolute path.
 pub const tool_trees_env = "ZIG_RUNNER_TOOL_TREES";
@@ -321,8 +318,8 @@ const path_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234567
 
 /// A `container:` job's own `env:`, evaluated, without the names the job's env sets: those win
 /// on GitHub (`docker exec -e` over `docker create -e`), and a secret variable and a plain one of
-/// one name would leave it to the engine which of them a step sees. Null when it cannot be
-/// evaluated (the reason in `ev.diag`).
+/// one name would leave which of them a step sees to the order they are set in. Null when it cannot
+/// be evaluated (the reason in `ev.diag`).
 fn containerEnv(arena: Allocator, ev: *Evaluator, job: job_mod.Job) !?[]const job_mod.EnvVar {
     const jc = job.container orelse return &.{};
     const env = ev.renderEnv(jc.env, try ev.scope(&.{})) catch return null;
@@ -403,7 +400,7 @@ pub fn execFor(
     step_cache: bool,
     native: *Backend,
 ) !Exec {
-    // What the base container set as Dagger secrets (`writeJobEnv`, `writeImage`).
+    // What the job's env and the container's hold as secret variables.
     var secret_vars: std.StringHashMapUnmanaged(void) = .empty;
     const job_env = try ev.withoutReapplied(ev.job_env.items);
     for ([_][]const job_mod.EnvVar{ job_env, plan.container_env }) |env| for (env) |e| {
@@ -629,12 +626,12 @@ const rust_tools = [_][]const u8{ "cargo", "rust", "rustup", "rustc" };
 
 /// Which package caches the job mounts: those whose `tools` a `run:` script or an action's owner or
 /// name names as a word (`setup-node`, `python3 -m pip`), and Zig's when `usesZig`. Each mount costs
-/// every step engine time (about 45 ms of CPU for all of them), so a job pays only for those it
-/// plausibly uses: a miss there costs a cold cache, the tool filling its directory under the home
-/// directory as on a fresh machine. The tool cache is the exception, mounted for every job: it is
-/// under /opt, where the step user cannot make it, so a miss there failed the job (v0.22.0: a
-/// script file that installs into it, such as zig-runner's install-zig.sh, names it nowhere in the
-/// workflow). A step's key holds its mounts, so a job's keys change only when its mounts do.
+/// every step time, so a job pays only for those it plausibly uses: a miss there costs a cold
+/// cache, the tool filling its directory under the home directory as on a fresh machine. The tool
+/// cache is the exception, mounted for every job: it is under /opt, where the step user cannot make
+/// it, so a miss there failed the job (v0.22.0: a script file that installs into it, such as
+/// zig-runner's install-zig.sh, names it nowhere in the workflow). A step's key holds its mounts,
+/// so a job's keys change only when its mounts do.
 pub fn cachesUsed(job: job_mod.Job) [package_cache_dirs.len]bool {
     var used: [package_cache_dirs.len]bool = @splat(false);
     for (job.steps) |st| for (package_cache_dirs, &used) |d, *u| switch (st.action) {
@@ -715,9 +712,9 @@ pub fn packageCacheScope(
 // the Zig tarball, checked against the pinned sha256 inside the exec, and a `build.zig` the runner
 // writes. Nothing a job produced or can write goes in, which is why one seed may go to every
 // repository's jobs, `repo` and `untrusted` alike, and what a job adds to it stays in that job
-// (`writeCacheMounts`). The engine caches the exec by its recipe, so
-// it runs once per engine, and Zig builds it bit for bit the same. Zig keys it on its version, the
-// OS and ABI and the CPU model, which the exec's `zig` detects in the default image on the engine's
+// (`writeCacheMounts`). The native backend builds it once per store, under the seed's lock
+// (`Backend.buildSeed`), and Zig builds it bit for bit the same. Zig keys it on its version, the
+// OS and ABI and the CPU model, which the exec's `zig` detects in the default image on the runner's
 // host just as a job's does there.
 
 /// The project the seed is built from, outside where Zig is unpacked: Zig names a file in its
@@ -733,9 +730,8 @@ pub const zig_seed_build_zig =
 /// Where the seed is built.
 pub const zig_seed_dir = "/zig-seed";
 
-/// The exec that builds the seed: Zig for the engine host's architecture (the runner's own: they
-/// share a machine), checked against its pinned sha256 before it runs, then `zig build --help`,
-/// and the cache without `tmp/`.
+/// The exec that builds the seed: Zig for the runner's architecture, checked against its pinned
+/// sha256 before it runs, then `zig build --help`, and the cache without `tmp/`.
 pub fn zigSeedScript(arena: Allocator, seed: config.ZigSeed) ![]const u8 {
     const tree = try std.fmt.allocPrint(
         arena,

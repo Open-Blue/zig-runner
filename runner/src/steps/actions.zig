@@ -38,7 +38,7 @@ const max_composite_depth = 9;
 
 /// GitHub's error for an action it cannot resolve (verified next to `ubuntu-latest`): a missing
 /// version names the action and the version, a repository it cannot see is "not found" by its
-/// lower-case name. Dagger's message is kept for other failures (a network error).
+/// lower-case name. The fetch's own message is kept for other failures (a network error).
 fn unresolvedMessage(
     arena: Allocator,
     u: job_mod.Uses,
@@ -303,7 +303,7 @@ const NestedStep = struct {
     coe: bool,
 };
 
-/// The `uses:` step's env, split into plain variables and Dagger secrets, on top of the
+/// The `uses:` step's env, split into plain variables and secret variables, on top of the
 /// composite step's own; without the defaults GitHub sets again, as `Exec.splitStepEnv` leaves
 /// them out of the `uses:` step's.
 pub fn nestedEnv(
@@ -415,7 +415,7 @@ pub fn runNestedScript(
         return x.nestedFailed(num, step.ctx_id, display, msg, outcome);
     };
 
-    // Env that carries a secret goes in as a Dagger secret, the rest in the script.
+    // Env that carries a secret goes in as a secret variable, the rest in the script.
     var plain: std.ArrayList(job_mod.EnvVar) = .empty;
     var secret: std.ArrayList(SecretRef) = .empty;
     try x.nestedEnv(comp, step.nested_env, &plain, &secret);
@@ -903,7 +903,7 @@ fn runNestedPres(
             .failed => continue,
             .ok => |in| in,
         };
-        // Env that carries a secret or a mask goes in as a Dagger secret, as for the main.
+        // Env that carries a secret or a mask goes in as a secret variable, as for the main.
         var plain: std.ArrayList(job_mod.EnvVar) = .empty;
         var secret: std.ArrayList(SecretRef) = .empty;
         try x.nestedEnv(comp, nested_env.items, &plain, &secret);

@@ -1,17 +1,16 @@
-//! Shared between the main task (which runs queries) and the reader task (which streams logs).
+//! Shared between the main task (which runs the steps) and the tasks that stream their output.
 //!
-//! Live output comes from `dagger run`'s progress log on stderr, read by a reader task. Each step's
-//! script brackets its output with marker lines so lines can be attributed to the step:
+//! Live output comes from each exec's stdout and stderr, as records of a span (the exec) that
+//! `SpanDemux` joins into lines. Each step's script brackets its output with marker lines so lines
+//! can be attributed to the step:
 //!
 //!     <marker>begin N <mark>      <marker>end N <mark>
 //!
 //! `<mark>` is the job's secret (`mark_env`), so a step cannot forge another step's markers by
 //! printing text; see `scan`.
 //!
-//! Dagger's log frontend may repeat a span's header when it switches spans, so lines are attributed
-//! to the step named in the most recent span header (a single line that contains the step's `begin`
-//! marker text), not simply the last `begin`. A step served from cache prints no log lines at all;
-//! its stdout/stderr from the query result are replayed.
+//! A span belongs to the step whose `begin` marker it prints. A step replayed from the step store
+//! prints no log lines at all; its recorded stdout and stderr are replayed.
 
 const JobLog = @This();
 
@@ -54,16 +53,16 @@ bun_refused: std.atomic.Value(u32) = .init(0),
 /// This job's `mark_env` value: a `begin` or `end` marker without it is a step's output.
 /// Set before the log reader starts, and never changed.
 mark: []const u8 = "",
-/// Dagger's own progress lines outside any step (guarded by `mu`), kept for engine errors.
+/// Output outside any step (guarded by `mu`), kept for the runner's own errors (`engine_error`).
 tail: [20][]const u8 = undefined,
 tail_len: usize = 0,
-/// Lines replayed from a query result whose live copy may still arrive late (guarded by `mu`).
+/// Lines replayed from a step's record whose live copy may still arrive late (guarded by `mu`).
 /// Key is "<step>:<text>"; the value is how many live copies to swallow.
 replayed: std.StringHashMapUnmanaged(u32) = .empty,
 /// Workflow-command state per step (index = step - 1, guarded by `mu`).
 commands: []StepCommands = &.{},
 /// Steps whose recorded output was replayed (index = step - 1, guarded by `mu`). If no live
-/// line ever arrives for one, Dagger served it from cache (see `noteReusedSteps`).
+/// line ever arrives for one, it was served from the step store (see `noteReusedSteps`).
 replayed_steps: []bool = &.{},
 /// `ACTIONS_STEP_DEBUG`: show `::debug::` lines.
 step_debug: bool = false,
@@ -75,7 +74,7 @@ annotations: std.ArrayList(Annotation) = .empty,
 /// Problem matchers in force for the job (`::add-matcher::`, see matcher.zig), and the files a
 /// step asked for but which have not been read yet (guarded by `mu`).
 ///
-/// Reading the file needs a Dagger query, and this runs in the log path under `mu`: blocking
+/// Reading the file needs the job's filesystem, and this runs in the log path under `mu`: blocking
 /// output on a round trip would stall the live feed. So a path is queued here and loaded
 /// between steps, where the transport is at hand — which means a matcher takes effect from the
 /// *next* step rather than part-way through the one that registered it. In practice that is
@@ -790,7 +789,8 @@ pub fn scan(line: []const u8) ?Scan {
     return .{ .before = line[0..i], .marker = m, .mark = mark };
 }
 
-/// Dagger prefixes span headers with a block glyph (U+25xx, e.g. "▼", "▋").
+/// A progress log's span header starts with a block glyph (U+25xx, e.g. "▼", "▋"), as the Dagger
+/// engine's did (`Demux`).
 fn isSpanHeader(line: []const u8) bool {
     return line.len >= 4 and line[0] == 0xE2 and line[1] == 0x96;
 }
@@ -805,7 +805,8 @@ fn headerStep(line: []const u8) ?u32 {
     return std.fmt.parseInt(u32, rest[0..n], 10) catch null;
 }
 
-/// Splits Dagger's log stream into per-step output.
+/// Splits a progress log with span headers into per-step output, as the Dagger engine's was. Only
+/// its test uses it now: the native backend's output goes through `SpanDemux`.
 const Demux = struct {
     sh: *JobLog,
     span_step: ?u32 = null,
@@ -1121,11 +1122,11 @@ fn replayRecorded(sh: *JobLog, step: u32, stdout: []const u8, stderr: []const u8
 pub const native_reused_note = "Reused from the native step store: this step's inputs were " ++
     "unchanged since an earlier run, so the output above was recorded then.";
 
-/// Says which steps were served from cache. Decided once the session has ended and the log stream
-/// is fully read, not when a step's output is replayed: the live stream can lag behind a step that
-/// did run, and its lines then arrive (and are dropped as duplicates) after the replay. Only a step
-/// none of whose live lines ever arrived was reused. The note goes to that step's own log, after
-/// its output.
+/// Says which steps were served from the step store. Decided once the job's steps have ended and
+/// their output is fully read, not when a step's output is replayed: the live stream can lag behind
+/// a step that did run, and its lines then arrive (and are dropped as duplicates) after the replay.
+/// Only a step none of whose live lines ever arrived was reused. The note goes to that step's own
+/// log, after its output.
 pub fn noteReusedSteps(sh: *JobLog, note: []const u8) void {
     for (sh.replayed_steps, 0..) |replayed, idx| {
         if (!replayed or sh.live_lines[idx].load(.monotonic) > 0 or sh.ended[idx].load(.acquire))

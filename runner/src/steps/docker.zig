@@ -39,7 +39,7 @@ const usesStep = @import("testing.zig").usesStep;
 
 const Allocator = std.mem.Allocator;
 
-/// An argument of a Docker action's command: its text, or the alias of the Dagger secret that
+/// An argument of a Docker action's command: its text, or the alias of the secret variable that
 /// holds it (`secretAlias`), which the script expands as one word whatever it holds, so the
 /// arguments are the same either way.
 const Arg = union(enum) { text: []const u8, alias: []const u8 };
@@ -420,7 +420,7 @@ pub fn containerArgv(x: *Exec, num: u32, dr: DockerRun, img: ImageInfo) !?[]cons
 }
 
 /// What a Docker action's container gets in its environment, split into plain variables and
-/// Dagger secrets.
+/// secret variables.
 pub const ContainerEnv = struct { plain: []const job_mod.EnvVar, secret: []const SecretRef };
 
 /// The job's env (workflow, job, GITHUB_ENV) without the defaults GitHub sets again over it

@@ -13,8 +13,8 @@
 //! `memory.peak`, which is reset when the step starts where the kernel allows (Linux 6.12: a write
 //! resets it for the file descriptor that wrote it, which is kept to the step's end); otherwise
 //! it is the peak since the job's start, and `peak_scope=job` follows the line. The set-up fields
-//! are the step's samples of the same phases as `native phases` (`native/phases.zig`). A Dagger
-//! step has its time and its result only. `Meter` is the observer that measures the steps; the
+//! are the step's samples of the same phases as `native phases` (`native/phases.zig`). A step with
+//! no cgroup has its time and its result only. `Meter` is the observer that measures the steps; the
 //! lines go to `Options.step_ends`, which the caller writes out with the job's other lines.
 
 const std = @import("std");
@@ -150,7 +150,7 @@ pub const Meter = struct {
     io: std.Io,
     out: *std.Io.Writer.Allocating,
     job: u64,
-    /// The native backend's phases, and the cgroup its steps run in; both null for Dagger.
+    /// The native backend's phases, and the cgroup its steps run in; null when there are none.
     timings: ?*const phases.Phases = null,
     cgroup: ?[]const u8 = null,
     // The step under measurement.
@@ -357,7 +357,7 @@ test "a step's deltas come from its cgroup's counters between its start and its 
         out.written(),
     );
 
-    // Without a cgroup (Dagger): the time and the result.
+    // Without a cgroup: the time and the result.
     out.clearRetainingCapacity();
     var plain: Meter = .{ .inner = null, .io = std.testing.io, .out = &out, .job = 9 };
     plain.begin();

@@ -68,16 +68,16 @@ const npm_node_shim =
     \\
 ;
 
-/// The ids of a runtime's files (`runtimeQuery`'s answer): from Dagger, or on the native backend
-/// the files' host paths in the native store, the image pulled by P3 (`docker_action.find`), as
+/// The ids of a runtime's files (`runtimeQuery`'s answer): the files' host paths in the native
+/// store, the image pulled by P3 (`docker_action.find`), as
 /// `host:<path>` ids that the native backend binds (`Backend.applyMounts`), nosuid and nodev. On
 /// musl (any image is native since P3: `container: alpine`), the musl runtime with its C++ runtime
-/// (`libs`), as Dagger's query filters it from the image's /usr/lib. Null with `msg` when the
+/// (`libs`), taken from the image's /usr/lib. Null with `msg` when the
 /// image cannot be had.
 fn runtimeFiles(x: *Exec, rt: RuntimeSource, msg: *[]const u8) !?std.json.Value {
     const arena = x.arena;
     const b = x.native;
-    // P3's pull (or the tests' images directory), as Dagger pulls the runtime's image.
+    // P3's pull (or the tests' images directory) of the runtime's image.
     const img = switch (try docker_action.find(arena, b.gpa, b.io, b.images_dir, b.store_cfg.root, rt.image, b.image_tag_ttl_s, &b.held)) {
         .image => |i| i,
         .missing => |why| {
@@ -112,7 +112,7 @@ fn runtimeFiles(x: *Exec, rt: RuntimeSource, msg: *[]const u8) !?std.json.Value 
 }
 
 /// The C++ runtime a musl runtime needs (`libstdc++.so*`, `libgcc_s.so*`), copied from its
-/// image's /usr/lib into a directory of the job's own, as Dagger's `filter` takes them: binding the
+/// image's /usr/lib into a directory of the job's own: binding the
 /// whole /usr/lib would put the image's other libraries on the runtime's library path. Its
 /// symlinks are copied as symlinks (they name their neighbours), nothing is followed out of it.
 fn cxxRuntime(
@@ -349,7 +349,7 @@ fn command(
 
 /// Inputs as INPUT_<NAME> (spaces become underscores, as in @actions/core), the action's
 /// location, and the services actions/cache and artifact actions talk to — on top of the step's
-/// env, split into plain variables and Dagger secrets.
+/// env, split into plain variables and secret variables.
 pub fn jsEnv(
     x: *Exec,
     act: Loaded,
