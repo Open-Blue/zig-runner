@@ -132,8 +132,8 @@ or TLS of its own; with redirects the phases are the last hop's.
   service's signed-URL requests, and the POSTs the server answers the same twice (`acquirejob`,
   `renewjob`, `completejob`; Gitea's `Declare` and `UpdateLog`), as actions/runner's `RunServer`
   retries them. `.never`: session creation, `acknowledge`, the results service's metadata and
-  step updates, Gitea's `Register`, `FetchTask`, `UpdateTask` and `UpdateStepSummary`, and the
-  Dagger engine's queries; their callers ask again on their own beat.
+  step updates, and Gitea's `Register`, `FetchTask`, `UpdateTask` and `UpdateStepSummary`; their
+  callers ask again on their own beat.
 - **Redirects.** Followed by the library up to each call's limit. `Authorization`, `Cookie` and
   `Proxy-Authorization` are dropped when the origin (scheme, host, port) changes. 303 (and 301 or
   302 for a POST) becomes a GET without its body; 307 and 308 keep both. https to http is refused.

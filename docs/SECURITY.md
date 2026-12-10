@@ -16,8 +16,8 @@ The runner runs other people's workflows, so these matter most:
   on a runner configured to refuse it (docs/OPERATIONS.md, "Environments").
 - **Secrets**: a secret, token or credential that reaches a log, an annotation, the database or a
   step that should not see it (`runner/src/redact.zig`, `runner/src/sink.zig`).
-- **Escaping a job**: a step that reaches the runner's own process, its credentials, its Dagger
-  engine, or another job.
+- **Escaping a job**: a step that reaches the runner's own process, its credentials, the host, or
+  another job.
 - **Crashing or exhausting the runner** from a workflow, an action or a step's output (a panic, a
   stack overflow, unbounded memory): one job taking down every job on the machine.
 - **The release path**: the workflows, and the release artifacts and their provenance.
