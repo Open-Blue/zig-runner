@@ -545,16 +545,16 @@ pub const Warmer = struct {
     /// have nothing to do.
     pub fn init(c: Runner, memory: ?*admission.Admission, slot: usize) !?*Warmer {
         if (!c.cfg.prewarm) return null;
+        if (trust.none(c.cfg.trusted_refs)) {
+            try c.log.say("pre-warm skipped: this runner trusts no ref, so runs no job");
+            return null;
+        }
         const configured = job_steps.Backend.configFor(c.arena, c.io, c.environ, c.cfg, true) catch |e| {
             try c.log.say("pre-warm skipped: the native backend is not configured, so there is no store to warm");
             logfmt.warn("native_prewarm_not_configured", "err={t}", .{e});
             return null;
         };
         const native = configured orelse return null;
-        if (trust.none(c.cfg.trusted_refs)) {
-            try c.log.say("pre-warm skipped: this runner trusts no ref, so runs no job");
-            return null;
-        }
         const w = try c.arena.create(Warmer);
         w.* = .{ .c = c, .arena = .init(c.gpa), .memory = memory, .native = native };
         if (memory) |m| {
