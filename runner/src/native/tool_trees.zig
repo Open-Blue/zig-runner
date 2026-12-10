@@ -1,6 +1,5 @@
 //! The tool cache's trees, checked in "Set up job" (docs/native-backend.md, "The tool cache's
-//! trees"), done by the runner itself in place of a script in a container
-//! (`steps/tool_trees.sh`, which nothing runs now). A script that pins a tree's digest
+//! trees"), done by the runner itself. A script that pins a tree's digest
 //! (install-zig.sh pins Zig's) skips its own check of the tree when the runner gives it the same
 //! one (`ZIG_RUNNER_TOOL_TREES`), and a replayed step that names a directory in the tool cache is
 //! trusted only when a tree here holds it (`Exec.toolDirNotHeld`, #229).
@@ -1722,7 +1721,7 @@ fn pathLess(_: void, a: []const u8, b: []const u8) bool {
 }
 
 /// A name that can be a tree's (or its parents'): what a tool cache's directories are called,
-/// and the characters `set_up.path_chars` lets into a path.
+/// and the characters a tree's path may hold: no spaces, quotes or newlines.
 fn treeName(name: []const u8) bool {
     if (name.len == 0 or name.len > max_name or name[0] == '.') return false;
     for (name) |ch| {
