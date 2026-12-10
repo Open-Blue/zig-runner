@@ -319,7 +319,6 @@ pub fn nestedEnv(
     try secret.appendSlice(arena, comp.step_secret);
     splitEnv(
         arena,
-        x.transport,
         x.job.*,
         x.sh,
         &x.secrets,

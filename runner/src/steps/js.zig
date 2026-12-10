@@ -370,7 +370,6 @@ pub fn jsEnv(
     try secret.appendSlice(arena, step_secret);
     splitEnv(
         arena,
-        x.transport,
         x.job.*,
         x.sh,
         &x.secrets,

@@ -3186,15 +3186,9 @@ pub fn layerPath(b: *Backend, i: usize) ![]const u8 {
     return b.layers.items[i].path;
 }
 
-/// `job_steps.Transport` for the shared code: the native backend has no Dagger session, so a query
-/// is a bug in what decided the job could run here (`unsupported`).
-pub fn transport(b: *Backend) job_steps.Transport {
-    return .{ .ptr = b, .sendFn = send, .abortFn = abort, .warnFn = warn };
-}
-
-fn send(ptr: *anyopaque, arena: Allocator, doc: []const u8, limit: usize) anyerror![]const u8 {
-    _ = .{ ptr, arena, doc, limit };
-    return error.NativeBackendHasNoDaggerSession;
+/// `job_steps.Control` for the shared code: how `job_steps.Watch` stops a step.
+pub fn control(b: *Backend) job_steps.Control {
+    return .{ .ptr = b, .abortFn = abort, .warnFn = warn };
 }
 
 /// Stops the running step (`job_steps.Watch`, for a timeout or a cancel), or ends its wait for
@@ -3212,7 +3206,7 @@ fn abort(ptr: *anyopaque) bool {
 
 /// A stage of `job_steps.Watch`'s ladder: `sig` to the running step. An exec only waiting for its
 /// key's lock has nothing to warn, and stops as `abort` stops it.
-fn warn(ptr: *anyopaque, sig: std.os.linux.SIG) job_steps.Transport.Warned {
+fn warn(ptr: *anyopaque, sig: std.os.linux.SIG) job_steps.Control.Warned {
     const b: *Backend = @ptrCast(@alignCast(ptr));
     // Thawed before the first signal of the ladder, or its stages wait in a frozen cgroup.
     if (b.gate) |g| g.thaw();
@@ -10793,8 +10787,8 @@ test "native cargo target cache: two repo jobs share cargo's target directory, a
     try expectLines(third.text, &.{ "target-set", "target-own", "registry-not-mounted" });
     try std.testing.expect(std.mem.indexOf(u8, third.text, "stdout] leaked") == null);
     // A trusted job's own mark, as the control: the count finds marks where they are shared.
-    const control = testStep("mkdir -p $CARGO_TARGET_DIR && echo x > $CARGO_TARGET_DIR/trusted-mark");
-    _ = try runCachedJob(arena, cfg, testJob(&.{control}), caches, .{});
+    const trusted = testStep("mkdir -p $CARGO_TARGET_DIR && echo x > $CARGO_TARGET_DIR/trusted-mark");
+    _ = try runCachedJob(arena, cfg, testJob(&.{trusted}), caches, .{});
     const marks = testStep("echo trusted-marks=$(find " ++ local ++ " -name trusted-mark | wc -l)\n" ++
         "echo untrusted-marks=$(find " ++ local ++ " -name untrusted-mark | wc -l)");
     const seen = try runCachedJob(arena, cfg, testJob(&.{marks}), caches, .{});
