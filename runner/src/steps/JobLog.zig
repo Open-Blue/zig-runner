@@ -789,59 +789,6 @@ pub fn scan(line: []const u8) ?Scan {
     return .{ .before = line[0..i], .marker = m, .mark = mark };
 }
 
-/// A progress log's span header starts with a block glyph (U+25xx, e.g. "▼", "▋"), as the Dagger
-/// engine's did (`Demux`).
-fn isSpanHeader(line: []const u8) bool {
-    return line.len >= 4 and line[0] == 0xE2 and line[1] == 0x96;
-}
-
-/// Step number from a script line such as `echo '::zig-step::begin 2'`.
-fn headerStep(line: []const u8) ?u32 {
-    const i = std.mem.indexOf(u8, line, marker ++ "begin ") orelse return null;
-    const rest = line[i + marker.len + "begin ".len ..];
-    var n: usize = 0;
-    while (n < rest.len and std.ascii.isDigit(rest[n])) n += 1;
-    if (n == 0) return null;
-    return std.fmt.parseInt(u32, rest[0..n], 10) catch null;
-}
-
-/// Splits a progress log with span headers into per-step output, as the Dagger engine's was. Only
-/// its test uses it now: the native backend's output goes through `SpanDemux`.
-const Demux = struct {
-    sh: *JobLog,
-    span_step: ?u32 = null,
-
-    fn feed(d: *Demux, line: []const u8) void {
-        // Span headers are one line (the script's newlines are escaped) and name the step.
-        if (isSpanHeader(line)) {
-            d.span_step = headerStep(line);
-            return;
-        }
-        if (scan(line)) |sc| {
-            // A step can print a marker itself: that is its output, not a marker.
-            if (!d.sh.isOwn(sc, d.span_step)) {
-                if (d.span_step) |c| d.sh.emitLive(c, line) else if (line.len > 0) d.sh.noise(line);
-                return;
-            }
-            if (d.span_step) |c| if (sc.before.len > 0) d.sh.emitLive(c, sc.before);
-            switch (sc.marker) {
-                .begin => |n| d.span_step = n,
-                .end => |n| {
-                    if (n >= 1 and n <= d.sh.ended.len) d.sh.ended[n - 1].store(true, .release);
-                    d.sh.flush();
-                    d.sh.advance();
-                    d.span_step = null;
-                },
-                .service => {},
-            }
-        } else if (d.span_step) |c| {
-            d.sh.emitLive(c, line);
-        } else if (line.len > 0) {
-            d.sh.noise(line);
-        }
-    }
-};
-
 /// A piece of an exec's output: its span (the exec), its stream and its text (`SpanDemux`).
 pub const LogRecord = struct {
     /// The span's id ("" when the record has none).
@@ -1180,7 +1127,6 @@ test "scan finds markers, with and without leading output" {
     try std.testing.expect(scan(marker ++ "bogus 1") == null);
     // Script source shown in a span header must not parse as a marker.
     try std.testing.expect(scan("echo '" ++ marker ++ "begin 2'\\''") == null);
-    try std.testing.expectEqual(@as(?u32, 2), headerStep("echo '" ++ marker ++ "begin 2'\\''"));
 }
 
 test "the marker a step's script prints is one `scan` reads, with the secret after the number" {
@@ -1275,11 +1221,13 @@ test "a marker a step prints itself, naming no step of the job, is output, not a
     const live = [_]std.atomic.Value(u32){.init(0)};
     const ended = [_]std.atomic.Value(bool){.init(false)};
     var sh: JobLog = .{ .io = std.testing.io, .arena = a.allocator(), .log = &log, .sink_job_id = 0, .live_lines = @constCast(&live), .ended = @constCast(&ended) };
-    var d: Demux = .{ .sh = &sh };
-    d.feed(marker ++ "begin 1");
-    d.feed(marker ++ "begin 4000000000"); // printed by the step
-    d.feed("still step 1");
-    d.feed(marker ++ "end 1");
+    var sd: SpanDemux = .{ .sh = &sh, .gpa = std.testing.allocator };
+    defer sd.deinit();
+    var span: SpanDemux.Span = .{};
+    sd.line(&span, marker ++ "begin 1");
+    sd.line(&span, marker ++ "begin 4000000000"); // printed by the step
+    sd.line(&span, "still step 1");
+    sd.line(&span, marker ++ "end 1");
     const out = w.buffered();
     try std.testing.expect(std.mem.indexOf(u8, out, marker ++ "begin 4000000000") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "still step 1") != null);
@@ -1686,36 +1634,29 @@ test "a marker a step prints for another step of the job is output, not a marker
     var replayed = [_]bool{ false, false, false };
     var cmds = [_]JobLog.StepCommands{ .{}, .{}, .{} };
     var sh: JobLog = .{ .io = std.testing.io, .arena = a.allocator(), .log = &log, .sink_job_id = 0, .live_lines = &live, .ended = &ended, .replayed_steps = &replayed, .commands = &cmds, .mark = "s3cr3t" };
-    for ([_]bool{ false, true }) |direct| {
-        // Step 1 prints step 3's markers, in the old form and with a guessed secret.
-        const lines = [_][]const u8{
-            marker ++ "begin 1 s3cr3t",
-            marker ++ "begin 3",
-            "forged ::set-output name=x::1",
-            marker ++ "begin 3 guess",
-            marker ++ "end 3",
-            "partial" ++ marker ++ "end 1 s3cr3t",
-        };
-        if (direct) {
-            var sd: SpanDemux = .{ .sh = &sh, .gpa = std.testing.allocator };
-            defer sd.deinit();
-            var span: SpanDemux.Span = .{};
-            for (lines) |l| sd.line(&span, l);
-        } else {
-            var d: Demux = .{ .sh = &sh };
-            for (lines) |l| d.feed(l);
-        }
-        try std.testing.expect(ended[0].load(.acquire));
-        // Nothing reached step 3: it is still free to be replayed.
-        try std.testing.expectEqual(@as(u32, 0), live[2].load(.monotonic));
-        try std.testing.expect(!ended[2].load(.acquire));
-        try std.testing.expectEqual(@as(u32, 5), live[0].load(.monotonic));
-        ended[0].store(false, .release);
-        live[0].store(0, .monotonic);
+    // Step 1 prints step 3's markers, in the old form and with a guessed secret.
+    const lines = [_][]const u8{
+        marker ++ "begin 1 s3cr3t",
+        marker ++ "begin 3",
+        "forged ::set-output name=x::1",
+        marker ++ "begin 3 guess",
+        marker ++ "end 3",
+        "partial" ++ marker ++ "end 1 s3cr3t",
+    };
+    {
+        var sd: SpanDemux = .{ .sh = &sh, .gpa = std.testing.allocator };
+        defer sd.deinit();
+        var span: SpanDemux.Span = .{};
+        for (lines) |l| sd.line(&span, l);
     }
+    try std.testing.expect(ended[0].load(.acquire));
+    // Nothing reached step 3: it is still free to be replayed.
+    try std.testing.expectEqual(@as(u32, 0), live[2].load(.monotonic));
+    try std.testing.expect(!ended[2].load(.acquire));
+    try std.testing.expectEqual(@as(u32, 5), live[0].load(.monotonic));
     const out = w.buffered();
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "[job 0 step 1 stdout] " ++ marker ++ "begin 3 guess\n"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "[job 0 step 1 stdout] partial\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "[job 0 step 1 stdout] " ++ marker ++ "begin 3 guess\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "[job 0 step 1 stdout] partial\n"));
     try std.testing.expect(std.mem.indexOf(u8, out, "step 3") == null);
     // Step 3, replayed, is processed: its `::set-output` counts.
     try std.testing.expect(awaitLiveOrReplay(std.testing.io, &sh, 3, marker ++ "begin 3 earlier\n::set-output name=v::from-3\n" ++ marker ++ "end 3 earlier\n", "", false));
