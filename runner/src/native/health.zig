@@ -5,7 +5,7 @@
 //!
 //! A service is ready, as on GitHub, when its health check passes: `options: --health-cmd ...`,
 //! or the image's own `HEALTHCHECK` (`healthFor`). Without one, it is ready when each of its
-//! `ports:` accepts a connection, as the Dagger path's `start` waits; with neither, once it has
+//! `ports:` accepts a connection; with neither, once it has
 //! started. The helper writes the answer once to a file of the job's (`Ready.status`), which the
 //! runner reads (`services.zig`); the service cannot reach that file, which is outside its root.
 //!
