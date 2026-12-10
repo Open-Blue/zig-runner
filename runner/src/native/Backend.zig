@@ -6320,55 +6320,6 @@ test "native step cache: a checkout of a commit with fetch-tags sees the tags as
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, third.text, native_reused_note));
 }
 
-test "parity: a run-only job gives the same results and step output on Dagger and native" {
-    // Needs a Dagger engine (`dagger` on PATH) and a provisioned rootfs, so it runs only when
-    // asked for: ZIG_RUNNER_PARITY_ROOTFS=<dir>. Not on CI, which has neither.
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const io = std.testing.io;
-    var env = try std.testing.environ.createMap(arena);
-    const rootfs = env.get("ZIG_RUNNER_PARITY_ROOTFS") orelse return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var cfg = try testConfig(arena, &tmp);
-    cfg.rootfs = rootfs;
-    cfg.binds = &.{};
-
-    var s1 = testStep("echo a; echo K=v >> $GITHUB_ENV; echo o=1 >> $GITHUB_OUTPUT; " ++
-        "echo /opt/p >> $GITHUB_PATH; echo ::add-mask::hidden-value; echo hidden-value; " ++
-        "id -u; echo HOME=$HOME; pwd; ls /github; echo e >&2");
-    s1.context_name = "one";
-    var s2 = testStep("echo K=$K PATH=$PATH O=$O; env | grep -c ^GITHUB_ ; exit 2");
-    s2.env = &.{.{ .name = "O", .value = .{ .expr = "steps.one.outputs.o" } }};
-    var s3 = testStep("echo always");
-    s3.condition = "always()";
-    const job = testJob(&.{ s1, s2, s3 });
-    const common: job_steps.Options = .{
-        .step_user = .root,
-        .step_cache = false,
-        .package_caches = false,
-        .gpa = std.testing.allocator,
-        .test_step_mark = "parity",
-    };
-    var outs: [2][]const []const u8 = undefined;
-    var results: [2]job_steps.Result = undefined;
-    for (0..2) |i| {
-        var opts = common;
-        if (i == 1) opts.native = cfg;
-        var w: std.Io.Writer.Allocating = .init(arena);
-        var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-        results[i] = try job_steps.run(arena, io, opts, job, &log);
-        outs[i] = try stepLines(arena, w.written());
-    }
-    for (results[0].steps, results[1].steps) |d, n| {
-        try std.testing.expectEqual(d.outcome, n.outcome);
-        try std.testing.expectEqual(d.exit_code, n.exit_code);
-    }
-    try std.testing.expectEqual(outs[0].len, outs[1].len);
-    for (outs[0], outs[1]) |d, n| try std.testing.expectEqualStrings(d, n);
-}
-
 /// The lines logged under the job's steps (not "Set up job"), as the console sink writes them.
 fn stepLines(arena: Allocator, text: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;

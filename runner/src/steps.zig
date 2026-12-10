@@ -729,8 +729,6 @@ pub const Options = struct {
     test_ran_marker: ?[]const u8 = null,
     /// Tests: what a minute of `timeout-minutes` is, in ms.
     test_timeout_unit_ms: i64 = std.time.ms_per_min,
-    /// Tests: this job's `mark_env` value instead of a random one.
-    test_step_mark: ?[]const u8 = null,
 };
 
 /// The first value under `key` anywhere in `v` (searched depth first), or null.
@@ -1020,7 +1018,7 @@ fn jobLogFor(
     @memset(service_logs, .empty);
     const service_dropped = try arena.alloc(u32, job.services.len);
     @memset(service_dropped, 0);
-    const mark = opts.test_step_mark orelse mark: {
+    const mark = mark: {
         var raw: [12]u8 = undefined;
         io.random(&raw);
         break :mark try arena.dupe(u8, &std.fmt.bytesToHex(raw, .lower));
