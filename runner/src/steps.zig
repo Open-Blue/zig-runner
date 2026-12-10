@@ -671,7 +671,7 @@ pub const Options = struct {
     /// runner turns this on (`RUNNER_PACKAGE_CACHES`, on by default).
     package_caches: bool = false,
     /// `Config.tool_trees`: "Set up job" checks the tool cache's trees and hands steps their
-    /// digests (`set_up.verifyToolTrees`). Off here, on in the runner.
+    /// digests (`Backend.checkToolTrees`). Off here, on in the runner.
     tool_trees: bool = false,
     /// The runner vouches for the job (`trust.vouches`): its package caches and output-key store
     /// are the repository's shared `repo` volumes. Otherwise they are `untrusted` ones (see
@@ -699,7 +699,7 @@ pub const Options = struct {
     /// `Config.cargo_target_cache`: cargo's target directory goes in the Zig local cache's volume.
     cargo_target_cache: bool = false,
     /// `Config.zig_seeds`: the verified Zig releases Zig jobs' global cache is seeded from (see
-    /// `set_up.zigSeedFor`); empty for none.
+    /// `Backend.buildSeed`); empty for none.
     zig_seeds: []const config.ZigSeed = &.{},
     /// `Config.zig_seeds_unverified`: releases left unseeded because they did not verify.
     zig_seeds_unverified: []const []const u8 = &.{},
