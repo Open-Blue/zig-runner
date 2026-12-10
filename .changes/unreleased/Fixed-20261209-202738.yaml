@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'Docs, log lines and error messages no longer describe the removed Dagger backend: a job native cannot run is said to fail in Set up job (not to go to Dagger), "Dagger error:" is now "Runner error:", and docs/RUNNER-LOGIC.md maps the runner''s logic in diagrams. The busybox pin, the shell tool-cache check and other Dagger-only code that was left behind are removed.'
+time: 2026-12-09T20:27:38.001926-05:00
