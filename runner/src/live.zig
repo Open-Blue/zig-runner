@@ -2,8 +2,9 @@
 //! (`WorkflowStepsUpdate`), and their log lines as they are logged (the WebSocket feed), as
 //! actions/runner sends them. Without it GitHub shows a running job with no steps and no output
 //! until `completejob`. Lines arrive from the job (any task) through the log sink's listener and
-//! steps through the Dagger observer; a task of its own sends both every 500 ms, so neither the
-//! steps nor the log reader wait on the network. Failures are reported once and never fail a job.
+//! steps through their observer (`job_steps.Observer`); a task of its own sends both every 500 ms,
+//! so neither the steps nor the log reader wait on the network. Failures are reported once and
+//! never fail a job.
 const std = @import("std");
 const job_steps = @import("steps.zig");
 const job_mod = @import("job.zig");
