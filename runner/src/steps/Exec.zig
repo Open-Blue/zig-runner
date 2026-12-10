@@ -19,7 +19,6 @@ const combinedPart = @import("scripts.zig").combinedPart;
 const combinedWhole = @import("scripts.zig").combinedWhole;
 const secretAlias = @import("scripts.zig").secretAlias;
 const Port = @import("services.zig").Port;
-const Transport = @import("../steps.zig").Transport;
 const SecretRef = @import("../steps.zig").SecretRef;
 const Secrets = @import("../steps.zig").Secrets;
 const Mount = @import("../steps.zig").Mount;
@@ -46,7 +45,6 @@ const Allocator = std.mem.Allocator;
 
 arena: Allocator,
 io: std.Io,
-transport: Transport,
 sh: *JobLog,
 ev: *Evaluator,
 job: *const job_mod.Job,
@@ -305,7 +303,7 @@ pub fn resolveRunStep(
     // A script with a secret written in (`${{ secrets.X }}`) reaches its file as a Dagger
     // secret: in the command, the plaintext would be in the engine's cache metadata (#101).
     const script_secret: ?[]const u8 = if (holdsSecret(x.job.*, x.sh, resolved.run.script))
-        newSecret(arena, x.transport, &x.secrets, resolved.run.script, &x.err_msg) catch
+        newSecret(arena, &x.secrets, resolved.run.script, &x.err_msg) catch
             return error.EngineFailed
     else
         null;
@@ -333,7 +331,6 @@ pub fn resolveRunStep(
     if (wd_secret) {
         const id = newSecret(
             arena,
-            x.transport,
             &x.secrets,
             resolved.run.working_directory.?,
             &x.err_msg,
@@ -678,7 +675,6 @@ pub fn splitStepEnv(
     const counter = &x.secrets;
     return splitEnv(
         x.arena,
-        x.transport,
         x.job.*,
         x.sh,
         counter,
@@ -839,7 +835,6 @@ pub fn gitAuth(x: *Exec) ?[]const u8 {
         if (std.mem.eql(u8, sv.name, "GITHUB_TOKEN") and sv.value.len > 0) {
             const id = newSecret(
                 x.arena,
-                x.transport,
                 &x.secrets,
                 sv.value,
                 &x.err_msg,
@@ -858,7 +853,6 @@ pub fn idToken(x: *Exec) !?struct { url: job_mod.EnvVar, token: SecretRef } {
     const id = x.id_token_secret orelse id: {
         const id = newSecret(
             x.arena,
-            x.transport,
             &x.secrets,
             x.job.job_token,
             &x.err_msg,

@@ -11,7 +11,6 @@ const zig_release = @import("../zig_release.zig");
 const JobLog = @import("JobLog.zig");
 const Evaluator = @import("Evaluator.zig");
 const Exec = @import("Exec.zig");
-const Transport = @import("../steps.zig").Transport;
 const Secrets = @import("../steps.zig").Secrets;
 const Options = @import("../steps.zig").Options;
 const StepResult = @import("../steps.zig").StepResult;
@@ -395,7 +394,6 @@ pub fn basePlan(
 pub fn execFor(
     arena: Allocator,
     io: std.Io,
-    transport: Transport,
     sh: *JobLog,
     ev: *Evaluator,
     job: *const job_mod.Job,
@@ -415,7 +413,6 @@ pub fn execFor(
     return .{
         .arena = arena,
         .io = io,
-        .transport = transport,
         .sh = sh,
         .ev = ev,
         .job = job,

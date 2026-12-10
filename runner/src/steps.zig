@@ -329,34 +329,22 @@ pub fn logSteps(n: usize) usize {
     return n * 3 + 3;
 }
 
-/// Sends one GraphQL document to the Dagger session and returns the response body.
-pub const Transport = struct {
+/// How `Watch` stops the running step: kills it, or warns it first with a signal.
+pub const Control = struct {
     ptr: *anyopaque,
-    /// The answer to `doc`, or `error.ResponseTooLarge` once it is past `limit` bytes.
-    sendFn: *const fn (
-        ptr: *anyopaque,
-        arena: Allocator,
-        doc: []const u8,
-        limit: usize,
-    ) anyerror![]const u8,
-    /// Ends the document being sent, from another task, so `send` fails; false when none was in
-    /// flight. Null when the transport cannot: its steps then run to their end.
+    /// Kills the running step, from another task; false when none was running. Null when there is
+    /// no way to: steps then run to their end.
     abortFn: ?*const fn (ptr: *anyopaque) bool = null,
     /// Sends `sig` to every process of the running step, which goes on until it ends or `abort`
-    /// ends it. Null when the transport has no way to (Dagger: BuildKit's cancel is a SIGKILL, and
-    /// a step gets no warning): `Watch` then aborts at once.
+    /// ends it. Null when there is no way to: `Watch` then aborts at once.
     warnFn: ?*const fn (ptr: *anyopaque, sig: std.os.linux.SIG) Warned = null,
 
-    fn send(t: Transport, arena: Allocator, doc: []const u8, limit: usize) ![]const u8 {
-        return t.sendFn(t.ptr, arena, doc, limit);
+    fn abort(c: Control) bool {
+        return if (c.abortFn) |f| f(c.ptr) else false;
     }
 
-    fn abort(t: Transport) bool {
-        return if (t.abortFn) |f| f(t.ptr) else false;
-    }
-
-    fn warn(t: Transport, sig: std.os.linux.SIG) Warned {
-        return t.warnFn.?(t.ptr, sig);
+    fn warn(c: Control, sig: std.os.linux.SIG) Warned {
+        return c.warnFn.?(c.ptr, sig);
     }
 
     /// What `warnFn` found: nothing running; a step, now told; or a wait with no process to warn,
@@ -413,11 +401,11 @@ pub const Cancel = struct {
 };
 
 /// Stops a step that runs past its `timeout-minutes`, or that is running when the job is cancelled
-/// and whose condition no longer holds (`survivesCancel`), by aborting the step's query (the
-/// engine then cancels the exec). A task of its own checks every 200 ms; `begin` and `end` bracket
+/// and whose condition no longer holds (`survivesCancel`), by killing it (`Control.abort`). A
+/// task of its own checks every 200 ms; `begin` and `end` bracket
 /// each step, so an interrupt meant for one step never reaches the next.
 ///
-/// A transport that can warn a step (`Transport.warnFn`, the native backend) gets GitHub's ladder
+/// A control that can warn a step (`Control.warnFn`, the native backend's) gets GitHub's ladder
 /// first, whatever the reason for the stop (actions/runner `ProcessInvoker.cs`,
 /// `CancelAndKillProcessTree`): SIGINT, SIGTERM `sigint_ms` later, the kill `sigterm_ms` after
 /// that, each only if the step has not ended. The whole of it fits inside the job's cancel limit
@@ -428,7 +416,7 @@ pub const Cancel = struct {
 /// off; only the limit is a wall clock's, as GitHub gives it.
 pub const Watch = struct {
     io: std.Io,
-    transport: Transport,
+    control: Control,
     cancel: ?*Cancel,
     /// Where a step is told why it was stopped; the log's step is `step`.
     log: ?*JobLog = null,
@@ -556,9 +544,9 @@ pub const Watch = struct {
         return @max(0, w.pausedTotal() - w.paused_base_ms);
     }
 
-    /// What the transport needs of the job's cancel limit to stop a step.
+    /// What the control needs of the job's cancel limit to stop a step.
     fn graceMs(w: *const Watch) i64 {
-        return if (w.transport.warnFn != null) ladder_ms else 0;
+        return if (w.control.warnFn != null) ladder_ms else 0;
     }
 
     /// How long a ladder begun at `started_real_ms` lasts: its full length, or less to end by the
@@ -575,14 +563,14 @@ pub const Watch = struct {
         return @divTrunc(length_ms * sigterm_ms, ladder_ms);
     }
 
-    /// Starts stopping what is running: its ladder, or at once when the transport has none or the
+    /// Starts stopping what is running: its ladder, or at once when the control has none or the
     /// job's limit is already here. False when nothing was running.
     fn stop(w: *Watch, now: i64, awake: i64, why: Interrupt, note: *Note) bool {
         const length = w.ladderMs(now);
-        if (w.transport.warnFn == null or length <= 0) {
-            if (!w.transport.abort()) return false;
+        if (w.control.warnFn == null or length <= 0) {
+            if (!w.control.abort()) return false;
             w.say(note, "{s}: the step is stopped.", .{w.reason(why)});
-        } else switch (w.transport.warn(.INT)) {
+        } else switch (w.control.warn(.INT)) {
             .nothing => return false,
             .ended => w.say(note, "{s}: the step is stopped.", .{w.reason(why)}),
             .warned => {
@@ -601,14 +589,14 @@ pub const Watch = struct {
         const length = w.ladderMs(l.started_real_ms);
         const elapsed = awake - l.started_ms;
         if (elapsed >= length) {
-            if (!w.transport.abort()) return;
+            if (!w.control.abort()) return;
             w.ladder = null;
             w.say(note, "The step did not stop: killing it.", .{});
             return;
         }
         if (l.terminated or elapsed < length - ladderTail(length)) return;
         // Between two execs there is no one to tell: the next exec is, as with SIGINT.
-        switch (w.transport.warn(.TERM)) {
+        switch (w.control.warn(.TERM)) {
             .nothing => return,
             .ended => {},
             .warned => w.say(note, "The step is still running: SIGTERM sent.", .{}),
@@ -815,11 +803,10 @@ pub const Secrets = struct {
     pub fn register(
         s: *Secrets,
         arena: Allocator,
-        t: Transport,
         plaintexts: []const []const u8,
         err_msg: *[]const u8,
     ) !void {
-        _ = .{ t, err_msg };
+        _ = err_msg;
         for (try s.missing(arena, plaintexts)) |p| {
             s.counter += 1;
             try s.ids.put(arena, p, try std.fmt.allocPrint(arena, "zig-secret-{d}", .{s.counter}));
@@ -830,19 +817,17 @@ pub const Secrets = struct {
 /// `plaintext`'s id (`Secrets`), named if it is not yet.
 pub fn newSecret(
     arena: Allocator,
-    t: Transport,
     secrets: *Secrets,
     plaintext: []const u8,
     err_msg: *[]const u8,
 ) ![]const u8 {
-    try secrets.register(arena, t, &.{plaintext}, err_msg);
+    try secrets.register(arena, &.{plaintext}, err_msg);
     return secrets.ids.get(plaintext).?;
 }
 
 /// Splits env into plain variables and secret-bearing ones (`holdsSecret`, named in `secrets`).
 pub fn splitEnv(
     arena: Allocator,
-    t: Transport,
     job: job_mod.Job,
     sh: ?*JobLog,
     secrets: *Secrets,
@@ -853,7 +838,7 @@ pub fn splitEnv(
 ) !void {
     var values: std.ArrayList([]const u8) = .empty;
     for (env) |e| if (holdsSecret(job, sh, e.value)) try values.append(arena, e.value);
-    try secrets.register(arena, t, values.items, err_msg);
+    try secrets.register(arena, values.items, err_msg);
     for (env) |e| {
         if (holdsSecret(job, sh, e.value)) {
             try secret.append(arena, .{ .name = e.name, .id = secrets.ids.get(e.value).? });
@@ -974,7 +959,7 @@ fn runNative(
     b.cancel = opts.cancel;
     // Which ids the job's steps have, as "Set up job" says (`Backend.idsNote`).
     opts.backend_note = try b.idsNote(arena);
-    var result = runSteps(arena, io, opts, job, &sh, results, b.transport(), b) catch |e| switch (e) {
+    var result = runSteps(arena, io, opts, job, &sh, results, b.control(), b) catch |e| switch (e) {
         // What its `uses:` actions are is known once they are fetched, in the job's image as the
         // base pulled and provisioned it, and the base itself can fail to be made: either way
         // before anything is logged (`native/actions.zig`, `Backend.base`).
@@ -1092,7 +1077,7 @@ pub fn warmNative(
     defer b.deinit();
     b.cancel = opts.cancel;
     // A stop kills the sandbox that is building, as it does a step.
-    var watch: Watch = .{ .io = io, .transport = b.transport(), .cancel = opts.cancel };
+    var watch: Watch = .{ .io = io, .control = b.control(), .cancel = opts.cancel };
     watch.begin(0, 0, false);
     var watching = io.concurrent(Watch.run, .{&watch}) catch null;
     defer if (watching) |*f| {
@@ -1675,7 +1660,7 @@ fn runSteps(
     job: job_mod.Job,
     sh: *JobLog,
     results: []StepResult,
-    transport: Transport,
+    control: Control,
     /// The job's native backend (`runNative`): the base is made there, and each exec goes there
     /// (`Exec.execScript`).
     native: *Backend,
@@ -1685,7 +1670,7 @@ fn runSteps(
     if (opts.pause == null) if (native.gate) |g| {
         opts.pause = g.pauseClock();
     };
-    var result = try runStepsPaused(arena, io, opts, job, sh, results, transport, native);
+    var result = try runStepsPaused(arena, io, opts, job, sh, results, control, native);
     // On every way out, a failed job's too: "Complete job" says how long the job was paused.
     try pausedNote(arena, opts.pause, &result);
     return result;
@@ -1698,7 +1683,7 @@ fn runStepsPaused(
     job: job_mod.Job,
     sh: *JobLog,
     results: []StepResult,
-    transport: Transport,
+    control: Control,
     native: *Backend,
 ) !Result {
     // Each step's `step-end:` line (`steps/step_end.zig`), made as the step finishes.
@@ -1751,18 +1736,18 @@ fn runStepsPaused(
             .tool_trees = b.tool_trees,
         };
     };
-    var x = try execFor(arena, io, transport, sh, &ev, &job, opts, plan, base.id, secrets, step_cache, native);
+    var x = try execFor(arena, io, sh, &ev, &job, opts, plan, base.id, secrets, step_cache, native);
     x.container_path = base.runtime_path;
     x.timeout_unit_ms = opts.test_timeout_unit_ms;
     x.fetch_backoff_ms = opts.test_fetch_backoff_ms;
     x.tool_trees = base.tool_trees;
     ev.hash_files = .{ .ptr = &x, .hashFn = Exec.hashFiles };
 
-    var watch: Watch = .{ .io = io, .transport = transport, .cancel = opts.cancel, .log = sh };
+    var watch: Watch = .{ .io = io, .control = control, .cancel = opts.cancel, .log = sh };
     // A pause by the job's priority moves its steps' deadlines (`Watch.paused`).
     watch.paused = opts.pause;
     var watching: ?std.Io.Future(void) = null;
-    if (transport.abortFn != null) watching = io.concurrent(Watch.run, .{&watch}) catch null;
+    if (control.abortFn != null) watching = io.concurrent(Watch.run, .{&watch}) catch null;
     x.watch = &watch;
     defer if (watching) |*f| {
         watch.done.store(true, .release);
@@ -2208,9 +2193,6 @@ const FakeAbort = struct {
     in_flight: bool = false,
     aborted: u32 = 0,
 
-    fn send(_: *anyopaque, _: Allocator, _: []const u8, _: usize) anyerror![]const u8 {
-        return "";
-    }
     fn abort(ptr: *anyopaque) bool {
         const f: *FakeAbort = @ptrCast(@alignCast(ptr));
         if (!f.in_flight) return false;
@@ -2218,14 +2200,14 @@ const FakeAbort = struct {
         f.in_flight = false;
         return true;
     }
-    fn transport(f: *FakeAbort) Transport {
-        return .{ .ptr = f, .sendFn = send, .abortFn = abort };
+    fn control(f: *FakeAbort) Control {
+        return .{ .ptr = f, .abortFn = abort };
     }
 };
 
 test "a step past its timeout is stopped, and only that step" {
     var f: FakeAbort = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = null };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null };
     w.begin(0, 1_000, false);
     f.in_flight = true;
     w.tick(999, 999);
@@ -2257,7 +2239,7 @@ const FakePaused = struct {
 test "a step paused for longer than its time left does not time out while paused, and does at the extended deadline" {
     var f: FakeAbort = .{};
     var p: FakePaused = .{ .n = .init(300) }; // paused before the step: not the step's
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = null, .paused = p.clock() };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null, .paused = p.clock() };
     w.begin(0, 1_000, false);
     f.in_flight = true;
     // Paused from 500 on: the clock runs past the deadline and the step does not time out.
@@ -2276,7 +2258,7 @@ test "a step paused for longer than its time left does not time out while paused
 test "pauses of one step add up, a pause under way at the step's end is counted to it, and the next step starts at none" {
     var f: FakeAbort = .{};
     var p: FakePaused = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = null, .paused = p.clock() };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null, .paused = p.clock() };
     w.begin(0, 1_000, false);
     f.in_flight = true;
     p.set(500); // a first pause, ended
@@ -2306,7 +2288,7 @@ test "a cancel during a pause still stops the step, whatever the pause has added
     var f: FakeAbort = .{};
     var c: Cancel = .{};
     var p: FakePaused = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = &c, .paused = p.clock() };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = &c, .paused = p.clock() };
     w.begin(0, 60_000, false);
     f.in_flight = true;
     p.set(30_000);
@@ -2377,7 +2359,7 @@ test "a whole job: a step paused longer than its timeout is not stopped while pa
 
 test "a deadline passed between a step's queries stops its next query" {
     var f: FakeAbort = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = null };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null };
     w.begin(0, 1_000, false);
     w.tick(2_000, 2_000); // no query in flight
     f.in_flight = true;
@@ -2388,7 +2370,7 @@ test "a deadline passed between a step's queries stops its next query" {
 test "a cancel stops the running step, not the always() steps after it, until the grace period ends" {
     var f: FakeAbort = .{};
     var c: Cancel = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = &c };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = &c };
     w.begin(0, 0, false);
     f.in_flight = true;
     c.hard_deadline_ms.store(10_000, .release);
@@ -2412,7 +2394,7 @@ test "a cancel stops the running step, not the always() steps after it, until th
 test "an if: always() step runs on through a cancel, until the grace period ends" {
     var f: FakeAbort = .{};
     var c: Cancel = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = &c };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = &c };
     w.begin(0, 0, true);
     f.in_flight = true;
     c.hard_deadline_ms.store(10_000, .release);
@@ -2424,7 +2406,7 @@ test "an if: always() step runs on through a cancel, until the grace period ends
     try std.testing.expectEqual(Watch.Interrupt.cancelled, w.end());
 }
 
-/// A transport with a ladder, as the native backend's: the signals it was asked to send.
+/// A control with a ladder, as the native backend's: the signals it was asked to send.
 const FakeWarn = struct {
     fake: FakeAbort = .{},
     sent: [8]std.os.linux.SIG = undefined,
@@ -2432,7 +2414,7 @@ const FakeWarn = struct {
     /// What runs is a wait with no process (`Backend.warn`).
     waiting: bool = false,
 
-    fn warn(ptr: *anyopaque, sig: std.os.linux.SIG) Transport.Warned {
+    fn warn(ptr: *anyopaque, sig: std.os.linux.SIG) Control.Warned {
         const f: *FakeWarn = @ptrCast(@alignCast(ptr));
         if (!f.fake.in_flight) return .nothing;
         f.sent[f.n] = sig;
@@ -2444,8 +2426,8 @@ const FakeWarn = struct {
         const f: *FakeWarn = @ptrCast(@alignCast(ptr));
         return FakeAbort.abort(&f.fake);
     }
-    fn transport(f: *FakeWarn) Transport {
-        return .{ .ptr = f, .sendFn = FakeAbort.send, .abortFn = abort, .warnFn = warn };
+    fn control(f: *FakeWarn) Control {
+        return .{ .ptr = f, .abortFn = abort, .warnFn = warn };
     }
     fn signals(f: *const FakeWarn) []const std.os.linux.SIG {
         return f.sent[0..f.n];
@@ -2455,7 +2437,7 @@ const FakeWarn = struct {
 test "a cancel climbs GitHub's ladder: SIGINT, SIGTERM 7500 ms on, the kill 2500 ms after that" {
     var f: FakeWarn = .{};
     var c: Cancel = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = &c };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = &c };
     w.begin(0, 0, false);
     f.fake.in_flight = true;
     c.request(1_000_000);
@@ -2476,7 +2458,7 @@ test "a cancel climbs GitHub's ladder: SIGINT, SIGTERM 7500 ms on, the kill 2500
 
 test "a step past its timeout takes the same ladder, and no limit cuts it short" {
     var f: FakeWarn = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = null };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null };
     w.begin(0, 1_000, false);
     f.fake.in_flight = true;
     w.tick(1_001, 1_001);
@@ -2491,7 +2473,7 @@ test "a step past its timeout takes the same ladder, and no limit cuts it short"
 test "a ladder ends by the job's cancel limit, in proportion, and a second cancel only shortens" {
     var f: FakeWarn = .{};
     var c: Cancel = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = &c };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = &c };
     w.begin(0, 0, false);
     f.fake.in_flight = true;
     // 4 s left of the limit: SIGTERM three quarters of the way, the kill at the limit.
@@ -2515,7 +2497,7 @@ test "a ladder ends by the job's cancel limit, in proportion, and a second cance
 test "a second cancel at once skips what is left of a ladder" {
     var f: FakeWarn = .{};
     var c: Cancel = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = &c };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = &c };
     w.begin(0, 0, false);
     f.fake.in_flight = true;
     c.request(100_000);
@@ -2529,7 +2511,7 @@ test "a second cancel at once skips what is left of a ladder" {
 test "a job already past its limit is stopped with no ladder" {
     var f: FakeWarn = .{};
     var c: Cancel = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = &c };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = &c };
     w.begin(0, 0, false);
     f.fake.in_flight = true;
     c.request(900);
@@ -2542,7 +2524,7 @@ test "a job already past its limit is stopped with no ladder" {
 test "an if: always() step's ladder ends with the job's limit, not after it" {
     var f: FakeWarn = .{};
     var c: Cancel = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = &c };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = &c };
     w.begin(0, 0, true);
     f.fake.in_flight = true;
     c.request(100_000);
@@ -2562,7 +2544,7 @@ test "an if: always() step's ladder ends with the job's limit, not after it" {
 test "a step that ended during its ladder takes none of it to the next step" {
     var f: FakeWarn = .{};
     var c: Cancel = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = &c };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = &c };
     w.begin(0, 0, false);
     f.fake.in_flight = true;
     c.request(100_000);
@@ -2583,7 +2565,7 @@ test "a step that ended during its ladder takes none of it to the next step" {
 test "a ladder's kill that finds nothing between two execs reaches the next exec" {
     // A timeout's: `stop` has cleared the deadline.
     var f: FakeWarn = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = null };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null };
     w.begin(0, 1_000, false);
     f.fake.in_flight = true;
     w.tick(1_001, 1_001);
@@ -2597,7 +2579,7 @@ test "a ladder's kill that finds nothing between two execs reaches the next exec
     // A cancel's, with the job's limit far off.
     var g: FakeWarn = .{};
     var c: Cancel = .{};
-    var x: Watch = .{ .io = std.testing.io, .transport = g.transport(), .cancel = &c };
+    var x: Watch = .{ .io = std.testing.io, .control = g.control(), .cancel = &c };
     x.begin(0, 0, false);
     g.fake.in_flight = true;
     c.request(300_000);
@@ -2611,7 +2593,7 @@ test "a ladder's kill that finds nothing between two execs reaches the next exec
 
 test "a ladder keeps the awake clock's time when the wall clock is stepped back" {
     var f: FakeWarn = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = null };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null };
     w.begin(0, 3_600_000, false);
     f.fake.in_flight = true;
     w.tick(3_600_001, 50);
@@ -2624,7 +2606,7 @@ test "a ladder keeps the awake clock's time when the wall clock is stepped back"
 
 test "a ladder's SIGTERM that finds nothing between two execs reaches the next exec" {
     var f: FakeWarn = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = null };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null };
     w.begin(0, 1_000, false);
     f.fake.in_flight = true;
     w.tick(1_001, 1_001);
@@ -2643,7 +2625,7 @@ test "a ladder's SIGTERM that finds nothing between two execs reaches the next e
 test "a job cancelled during a timeout's ladder reports the step cancelled, as GitHub does" {
     var f: FakeWarn = .{};
     var c: Cancel = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = &c };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = &c };
     w.begin(0, 1_000, false);
     f.fake.in_flight = true;
     w.tick(1_001, 1_001);
@@ -2651,7 +2633,7 @@ test "a job cancelled during a timeout's ladder reports the step cancelled, as G
     try std.testing.expectEqual(Watch.Interrupt.cancelled, w.end());
     // A timeout alone stays one.
     var g: FakeWarn = .{};
-    var y: Watch = .{ .io = std.testing.io, .transport = g.transport(), .cancel = null };
+    var y: Watch = .{ .io = std.testing.io, .control = g.control(), .cancel = null };
     y.begin(0, 1_000, false);
     g.fake.in_flight = true;
     y.tick(1_001, 1_001);
@@ -2661,7 +2643,7 @@ test "a job cancelled during a timeout's ladder reports the step cancelled, as G
 test "a wait with no process to warn starts no ladder" {
     var f: FakeWarn = .{ .waiting = true };
     var c: Cancel = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = &c };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = &c };
     w.begin(0, 0, false);
     f.fake.in_flight = true;
     c.request(100_000);
@@ -2688,7 +2670,7 @@ test "a stuck log does not hold the watch's lock, so the step's end is not held 
 
     var f: FakeWarn = .{};
     var c: Cancel = .{};
-    var w: Watch = .{ .io = io, .transport = f.transport(), .cancel = &c, .log = &sh };
+    var w: Watch = .{ .io = io, .control = f.control(), .cancel = &c, .log = &sh };
     w.begin(1, 0, false);
     f.fake.in_flight = true;
     c.request(100_000);
@@ -2798,7 +2780,7 @@ test "a cancel before the first step: the steps that survive it run and are repo
 test "a cancel between steps does not stop the next step" {
     var f: FakeAbort = .{};
     var c: Cancel = .{};
-    var w: Watch = .{ .io = std.testing.io, .transport = f.transport(), .cancel = &c };
+    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = &c };
     c.requested.store(true, .release);
     w.tick(1_000, 1_000);
     w.begin(0, 0, false);

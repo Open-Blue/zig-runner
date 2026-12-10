@@ -443,7 +443,6 @@ pub fn containerEnv(x: *Exec, dr: DockerRun, state: []const job_mod.EnvVar) !Con
     try secret.appendSlice(arena, dr.secret);
     splitEnv(
         arena,
-        x.transport,
         x.job.*,
         x.sh,
         &x.secrets,
