@@ -67,8 +67,9 @@ pub fn stepScriptFc(
     switch (r) {
         .run => |sc| try writeRunScript(w, arena, sc, fc, action_name),
         .checkout => |f| {
-            // The tree is mounted by the query (`withDirectory`); the step reports it in the shape
-            // actions/checkout's log has (the same folds, and the commit last), with what happened.
+            // The tree is fetched already (`Backend.fetchCheckout`); the step reports it in the
+            // shape actions/checkout's log has (the same folds, and the commit last), with what
+            // happened.
             for (try checkout.log(arena, f)) |line| {
                 try w.writeAll("printf '%s\\n' ");
                 try shellQuote(w, line);

@@ -106,7 +106,7 @@ event_from_env: bool,
 /// Workflow-, job- or `container:`-level env carries a secret, so every step uses secrets.
 job_secret_env: bool,
 /// The variables the job holds as secret variables (`Secrets`, `scripts.secretAlias`), by name:
-/// one set again as a plain variable (`writePendingEnv`) loses its secret first.
+/// one set again as a plain variable (`Backend.applyPendingEnv`) loses its secret first.
 secret_vars: std.StringHashMapUnmanaged(void) = .empty,
 /// Differs for every job (the run, its attempt, and `ran_marker`): makes steps that use secrets
 /// run every time, in every job.
@@ -599,7 +599,7 @@ pub fn toolDirNotHeld(x: *Exec, data: std.json.Value) !?[]const u8 {
     return null;
 }
 
-/// Whether one of `trees` (`DIGEST TREE` lines, `set_up.verifyToolTrees`) holds `dir`: is it or
+/// Whether one of `trees` (`DIGEST TREE` lines, `Backend.checkToolTrees`) holds `dir`: is it or
 /// is under it, through no `..`.
 fn treeHolds(trees: []const u8, dir: []const u8) bool {
     if (std.mem.indexOf(u8, dir, "/..") != null) return false;

@@ -588,7 +588,7 @@ pub const package_cache_dirs = [_]struct {
         .env = "BUN_INSTALL_CACHE_DIR",
         .tools = &.{ "bun", "bunx" },
     },
-    // Zig's global cache, of which only the package tarballs are in the volume (`writeCacheMounts`).
+    // Zig's global cache, of which only the package tarballs are in the volume (`volumes.plan`).
     // Decided by `usesZig`, as the seed is.
     .{
         .name = zig_packages,
@@ -712,7 +712,7 @@ pub fn packageCacheScope(
 // the Zig tarball, checked against the pinned sha256 inside the exec, and a `build.zig` the runner
 // writes. Nothing a job produced or can write goes in, which is why one seed may go to every
 // repository's jobs, `repo` and `untrusted` alike, and what a job adds to it stays in that job
-// (`writeCacheMounts`). The native backend builds it once per store, under the seed's lock
+// (`volumes.plan`). The native backend builds it once per store, under the seed's lock
 // (`Backend.buildSeed`), and Zig builds it bit for bit the same. Zig keys it on its version, the
 // OS and ABI and the CPU model, which the exec's `zig` detects in the default image on the runner's
 // host just as a job's does there.
