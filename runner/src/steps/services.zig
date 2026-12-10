@@ -6,7 +6,6 @@ const std = @import("std");
 const job_mod = @import("../job.zig");
 const expr = @import("../expr.zig");
 const Exec = @import("Exec.zig");
-const shellQuote = @import("../steps.zig").shellQuote;
 const native_services = @import("../native/services.zig");
 
 const Allocator = std.mem.Allocator;

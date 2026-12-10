@@ -612,16 +612,6 @@ fn treeHolds(trees: []const u8, dir: []const u8) bool {
     return false;
 }
 
-/// Whether an answer is one the cache kept from an earlier run (#69), given its marker
-/// (`ranThisRun`). Without one (its file commands cut short by a full disk, or never written
-/// because the step's own `trap 'kill 0' EXIT` killed the shell first), it is an earlier run's
-/// unless the step showed it ran in this job, with a live line or its end marker: a cached
-/// exec prints nothing, and a failing step that did run here must not run twice (#102).
-fn failedEarlier(io: std.Io, sh: *JobLog, num: u32, ran: ?bool) bool {
-    if (ran) |r| return !r;
-    return !awaitLive(io, sh, num) and !sh.ended[num - 1].load(.acquire);
-}
-
 /// Text a step added to $GITHUB_STEP_SUMMARY; past the size limit the summary is dropped, in
 /// GitHub's runner's words.
 fn appendSummary(x: *Exec, num: u32, text: []const u8) !void {
@@ -1001,36 +991,6 @@ fn fileCommand(data: std.json.Value, alias: []const u8) ?[]const u8 {
     const f = jsonFind(data, alias) orelse return null;
     const text = jsonFindString(f, "contents") orelse return null;
     return if (text.len == 0) null else text;
-}
-
-test "a failed answer without a ran marker is an earlier run's unless the step showed it ran here" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    var w: std.Io.Writer.Discarding = .init(&.{});
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    var live = [_]std.atomic.Value(u32){.init(0)};
-    var ended = [_]std.atomic.Value(bool){.init(false)};
-    var sh: JobLog = .{
-        .io = std.testing.io,
-        .arena = a.allocator(),
-        .log = &log,
-        .sink_job_id = 0,
-        .live_lines = &live,
-        .ended = &ended,
-        // The live line below never gets its end marker: not 5 s of waiting for it.
-        .stall_ms = 50,
-    };
-    // The marker decides when there is one.
-    try std.testing.expect(failedEarlier(std.testing.io, &sh, 1, false));
-    try std.testing.expect(!failedEarlier(std.testing.io, &sh, 1, true));
-    // Without one: nothing reached the live log, so the cache answered.
-    try std.testing.expect(failedEarlier(std.testing.io, &sh, 1, null));
-    // A live line, or the end marker alone: it ran in this job.
-    live[0].store(1, .monotonic);
-    try std.testing.expect(!failedEarlier(std.testing.io, &sh, 1, null));
-    live[0].store(0, .monotonic);
-    ended[0].store(true, .release);
-    try std.testing.expect(!failedEarlier(std.testing.io, &sh, 1, null));
 }
 
 test "a cached exec is replayed though the exec before it, of the same step, is still arriving" {

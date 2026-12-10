@@ -21,7 +21,6 @@ const envContext = @import("../steps.zig").envContext;
 const ActionOut = @import("Exec.zig").ActionOut;
 const LoadResult = @import("Exec.zig").LoadResult;
 const Loaded = @import("Exec.zig").Loaded;
-const checkout = @import("checkout.zig");
 const shellLine = @import("scripts.zig").shellLine;
 const FakeExec = @import("testing.zig").FakeExec;
 const runFaked = @import("testing.zig").runFaked;
@@ -35,42 +34,6 @@ const Allocator = std.mem.Allocator;
 
 /// GitHub's limit on composite actions inside composite actions.
 const max_composite_depth = 9;
-
-/// GitHub's error for an action it cannot resolve (verified next to `ubuntu-latest`): a missing
-/// version names the action and the version, a repository it cannot see is "not found" by its
-/// lower-case name. The fetch's own message is kept for other failures (a network error).
-fn unresolvedMessage(
-    arena: Allocator,
-    u: job_mod.Uses,
-    msg: []const u8,
-    own_repo: bool,
-) ![]const u8 {
-    if (std.mem.indexOf(u8, msg, "does not contain ref") != null)
-        return std.fmt.allocPrint(
-            arena,
-            "Unable to resolve action `{s}/{s}@{s}`, unable to find version `{s}`",
-            .{ u.owner, u.name, u.ref, u.ref },
-        );
-    if (checkout.looksLikeAuthFailure(msg)) {
-        const repo = try std.ascii.allocLowerString(
-            arena,
-            try std.fmt.allocPrint(arena, "{s}/{s}", .{ u.owner, u.name }),
-        );
-        // GitHub can be given access to a private action elsewhere; this runner fetches it
-        // anonymously.
-        return std.fmt.allocPrint(
-            arena,
-            "Unable to resolve action {s}, repository not found{s}",
-            .{ repo, if (own_repo) "" else " (or private: the job's GITHUB_TOKEN reads only " ++
-                "the job's own repository)" },
-        );
-    }
-    return std.fmt.allocPrint(
-        arena,
-        "Unable to resolve action `{s}/{s}@{s}`, {s}",
-        .{ u.owner, u.name, u.ref, msg },
-    );
-}
 
 /// `dir/name`; one of them alone when the other is empty.
 fn joinPath(arena: Allocator, dir: []const u8, name: []const u8) ![]const u8 {
@@ -1399,18 +1362,6 @@ test "two servers' o/act@v1 are two mounts, and each step runs its own action" {
     const second = (try fakeStep(&fake, 2)).script;
     try std.testing.expect(std.mem.indexOf(u8, second, "ran-instance") != null);
     try std.testing.expect(std.mem.indexOf(u8, second, "'GITHUB_ACTION_PATH=/github/_actions/@https%3A%2F%2Fgit.example.org/o/act/v1'") != null);
-}
-
-test "an action that cannot be resolved: GitHub's message" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const u: job_mod.Uses = .{ .owner = "astral-sh", .name = "setup-uv", .ref = "v10" };
-    try std.testing.expectEqualStrings("Unable to resolve action `astral-sh/setup-uv@v10`, unable to find version `v10`", try unresolvedMessage(arena, u, "git error: repository does not contain ref \"v10\"", false));
-    const missing: job_mod.Uses = .{ .owner = "Lementknight", .name = "No-Such", .ref = "v1" };
-    try std.testing.expectEqualStrings("Unable to resolve action lementknight/no-such, repository not found (or private: the job's GITHUB_TOKEN reads only the job's own repository)", try unresolvedMessage(arena, missing, "git error: git authentication failed", false));
-    try std.testing.expectEqualStrings("Unable to resolve action lementknight/no-such, repository not found", try unresolvedMessage(arena, missing, "git error: git authentication failed", true));
-    try std.testing.expectEqualStrings("Unable to resolve action `astral-sh/setup-uv@v10`, dial tcp: i/o timeout", try unresolvedMessage(arena, u, "dial tcp: i/o timeout", false));
 }
 
 test "JavaScript pre and post: pre runs first and hands its state on, post-if is honoured, a failing pre fails the job" {
