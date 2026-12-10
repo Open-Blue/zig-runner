@@ -7920,16 +7920,14 @@ test "a container job on the native backend: its image pulled with its credentia
         .step_user = .root,
         .gpa = std.testing.allocator,
     }, job, &log3);
-    const text3 = w3.written();
-    errdefer std.debug.print("{s}\n", .{text3});
     try std.testing.expect(!res3.succeeded);
+    // The reason is the job's error, which the runner writes under Set up job (`loop/job.zig`).
+    const why = res3.engine_error orelse "";
+    errdefer std.debug.print("engine_error: {s}\nlog:\n{s}\n", .{ why, w3.written() });
     for ([_][]const u8{
         "this job cannot run natively: the native set-up failed (could not pull 127.0.0.1:",
         "credentials",
-    }) |e| if (std.mem.indexOf(u8, text3, e) == null) {
-        std.debug.print("missing {s}\n", .{e});
-        return error.TestUnexpectedResult;
-    };
+    }) |e| if (std.mem.indexOf(u8, why, e) == null) return error.TestUnexpectedResult;
     try std.testing.expectEqual(job_steps.Outcome.not_run, res3.steps[0].outcome);
 }
 

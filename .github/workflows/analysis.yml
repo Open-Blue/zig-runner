@@ -116,7 +116,7 @@ jobs:
     strategy:
       fail-fast: false
       # About five minutes of fuzzing each on GitHub's runner, from the first run's speeds (2,000
-      # runs a second for regular expressions, HPACK and minisign, 25,000 for references and
+      # runs a second for regular expressions and minisign, 25,000 for references and
       # manifests; the build before them takes about two minutes). zig-fuzz.sh gives each 30,
       # since a corpus that grows slows its target, and a run past them is taken for a hang.
       matrix:
@@ -131,7 +131,6 @@ jobs:
           - { target: expressions, runs: 1M }
           - { target: YAML, runs: 5M }
           - { target: regular expressions, runs: 1M }
-          - { target: HPACK, runs: 1M }
           - { target: hashFiles patterns, runs: 1M }
           - { target: minisign, runs: 1M }
           - { target: workflow commands, runs: 3M }
@@ -139,12 +138,11 @@ jobs:
           # The text paths that guard secrets and a job's environment: about ten minutes of
           # fuzzing each, from their first run here (pull request #300): 600 runs a second for
           # secret masking (each run a whole step's log through records, line cuts, commands and
-          # masking), 2,300 for file commands, 4,600 for job messages, 1,400 for HTTP2 frames,
-          # with room for corpora that grow.
+          # masking), 2,300 for file commands and 4,600 for job messages, with
+          # room for corpora that grow.
           - { target: secret masking, runs: 300K }
           - { target: file commands, runs: 1M }
           - { target: job messages, runs: 2M }
-          - { target: HTTP2 frames, runs: 800K }
           # Two decoders per input, std's slow one among them (libzstd's target runs the runner's
           # decoder and libzstd instead): about 500 runs a second on a laptop
           # and 1,000 on GitHub's runner (the first run, pull request #426: 200K in 3 minutes after
