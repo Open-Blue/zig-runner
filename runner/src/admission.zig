@@ -4309,6 +4309,308 @@ test "the cgroup limit the runner runs under is compared too (#406)" {
     try std.testing.expectEqual(@as(?Misfit, null), pool.misfit());
 }
 
+test "a job known to be light lets the next runner through where the worst case would hold" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var job_buf: [256]u8 = undefined;
+    const job = try std.fmt.bufPrint(&job_buf, ".zig-cache/tmp/{s}/job", .{tmp.sub_path});
+    var slots: [2]Admission.Slot = undefined;
+    var pool: Admission = .init(io, no_margin, &slots);
+    pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
+    pool.native = true;
+    var gates: [2]Gate = .{ .{ .pool = &pool, .slot = 0 }, .{ .pool = &pool, .slot = 1 } };
+    const workflow = "o/r/.github/workflows/ci.yml@refs/heads/main";
+    const uv = jobKey("o/r", workflow, "uv");
+    const zig = jobKey("o/r", workflow, "test (zig)");
+
+    // `zig build test` once: 1.6 GB, the worst case a name not seen yet reserves from now.
+    gates[0].leave(true);
+    gates[0].assigned(zig);
+    try writeCgroup(tmp.dir, "job", "max", 0, .{}, null);
+    _ = gates[0].native(job);
+    try writeCgroup(tmp.dir, "job", "max", 1600 * mib, .{}, null);
+    pool.samplePeaks();
+    gates[0].nativeDone();
+    try std.testing.expectEqual(@as(u32, 1600), gates[0].ended().?.estimate_mb);
+
+    // A uv job's first run: the worst case while it waits to start, and 300 MB learned when it
+    // ends.
+    gates[0].leave(true);
+    gates[0].assigned(uv);
+    try std.testing.expectEqual(@as(?u32, 1600), slots[0].est_mb);
+    try writeCgroup(tmp.dir, "job", "max", 0, .{}, null);
+    _ = gates[0].native(job);
+    try writeCgroup(tmp.dir, "job", "max", 300 * mib, .{}, null);
+    pool.samplePeaks();
+    try writeCgroup(tmp.dir, "job", "max", 100 * mib, .{}, null);
+    pool.samplePeaks();
+    gates[0].nativeDone();
+    const change: Learned.Change = .{ .seen_mb = 300, .estimate_mb = 300, .alone = true, .native = true };
+    try std.testing.expectEqual(change, gates[0].ended().?);
+
+    // 2.2 GB available. A job named but not seen yet, and the runner asking (the native default):
+    // 1600 + 256 + 1536 MB do not fit.
+    const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+    const signals: Signals = .{ .available_mb = 2200 };
+    gates[0].leave(true);
+    gates[0].assigned(jobKey("o/r", workflow, "new"));
+    try std.testing.expectEqual(@as(?u32, 1600), slots[0].est_mb);
+    try std.testing.expect(decide(pool.limits, signals, pool.reserved(now_ms, 1, true), false).? == .memory);
+    _ = gates[0].ended();
+    // It is the uv job again: 300 + 256 + 1536 MB do.
+    gates[0].leave(true);
+    gates[0].assigned(uv);
+    try std.testing.expectEqual(@as(?u32, 300), slots[0].est_mb);
+    try std.testing.expect(decide(pool.limits, signals, pool.reserved(now_ms, 1, true), false) == null);
+    // It took less this time (the 64 MB floor): still 300 MB reserved, so nothing to say.
+    try writeCgroup(tmp.dir, "job", "max", 0, .{}, null);
+    _ = gates[0].native(job);
+    try writeCgroup(tmp.dir, "job", "max", 10 * mib, .{}, null);
+    pool.samplePeaks();
+    gates[0].nativeDone();
+    try std.testing.expectEqual(@as(?Learned.Change, null), gates[0].ended());
+}
+
+test "a job's dentries and inodes are not learned as its size" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var job_buf: [256]u8 = undefined;
+    const job = try std.fmt.bufPrint(&job_buf, ".zig-cache/tmp/{s}/job", .{tmp.sub_path});
+    var slots: [1]Admission.Slot = undefined;
+    var pool: Admission = .init(io, no_margin, &slots);
+    pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
+    pool.native = true;
+    var gate: Gate = .{ .pool = &pool, .slot = 0 };
+    const zig = jobKey("o/r", "o/r/.github/workflows/ci.yml@refs/heads/main", "test (zig)");
+
+    // Hashing the tool cache grows the job cgroup's reclaimable slab by 200 MB while its
+    // memory.current grows by 1.5 GB: the job is learned at 1.3 GB, as if the slab had not moved.
+    gate.leave(true);
+    gate.assigned(zig);
+    try writeCgroup(tmp.dir, "job", "max", 0, .{}, null);
+    _ = gate.native(job);
+    try writeCgroup(tmp.dir, "job", "max", 1500 * mib, .{ .slab_reclaimable = 200 * mib }, null);
+    pool.samplePeaks();
+    gate.nativeDone();
+    const change: Learned.Change = .{ .seen_mb = 1300, .estimate_mb = 1300, .alone = true, .native = true };
+    try std.testing.expectEqual(change, gate.ended().?);
+}
+
+test "a job heavier than configured raises what a name not seen yet reserves, not what a poller does" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var job_buf: [256]u8 = undefined;
+    const job = try std.fmt.bufPrint(&job_buf, ".zig-cache/tmp/{s}/job", .{tmp.sub_path});
+    var slots: [2]Admission.Slot = undefined;
+    var pool: Admission = .init(io, no_margin, &slots);
+    pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
+    pool.native = true;
+    var gates: [2]Gate = .{ .{ .pool = &pool, .slot = 0 }, .{ .pool = &pool, .slot = 1 } };
+    const workflow = "o/r/.github/workflows/ci.yml@refs/pull/7/merge";
+    try std.testing.expectEqual(@as(u32, 256), pool.unknown());
+    try std.testing.expectEqual(@as(u32, 256), pool.worstCase(true));
+
+    // `zig build test`: 1.6 GB in its own cgroup.
+    gates[0].leave(true);
+    gates[0].assigned(jobKey("o/r", workflow, "test (zig)"));
+    try writeCgroup(tmp.dir, "job", "max", 0, .{}, null);
+    _ = gates[0].native(job);
+    try writeCgroup(tmp.dir, "job", "max", 1600 * mib, .{}, null);
+    pool.samplePeaks();
+    gates[0].nativeDone();
+    try std.testing.expectEqual(@as(u32, 1600), gates[0].ended().?.estimate_mb);
+    // The worst case rises; a runner polling still reserves the native default (#361).
+    try std.testing.expectEqual(@as(u32, 1600), pool.worstCase(true));
+    try std.testing.expectEqual(@as(u32, 256), pool.unknown());
+
+    // A name not seen yet, once named: the new worst case, while it waits to start.
+    gates[1].leave(true);
+    gates[1].assigned(jobKey("o/r", workflow, "lint"));
+    try std.testing.expectEqual(@as(?u32, 1600), slots[1].est_mb);
+    const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+    try std.testing.expectEqual(@as(u64, 1600 + 256), pool.reserved(now_ms, 1, true).mb);
+    // `native_per_job_mb` off reserves nothing, whatever was learned.
+    pool.limits.native_per_job_mb = 0;
+    try std.testing.expectEqual(@as(u32, 0), pool.worstCase(true));
+    try std.testing.expectEqual(@as(u32, 0), pool.unknown());
+}
+
+test "sampling raises the peaks of jobs running only; a job seen to take nothing takes 64 MB" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var job_buf: [256]u8 = undefined;
+    const job = try std.fmt.bufPrint(&job_buf, ".zig-cache/tmp/{s}/job", .{tmp.sub_path});
+    var slots: [3]Admission.Slot = undefined;
+    var pool: Admission = .init(io, no_margin, &slots);
+    pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
+    pool.native = true;
+    var running: Gate = .{ .pool = &pool, .slot = 0 };
+    // Handed a job whose name is not known yet: not measured.
+    var handed: Gate = .{ .pool = &pool, .slot = 1 };
+    running.leave(true);
+    running.assigned(jobKey("o/r", "o/r/.github/workflows/ci.yml", "build"));
+    try writeCgroup(tmp.dir, "job", "max", 0, .{}, null);
+    _ = running.native(job);
+    handed.leave(true);
+    try writeCgroup(tmp.dir, "job", "max", 500 * mib, .{}, null);
+    pool.samplePeaks();
+    try writeCgroup(tmp.dir, "job", "max", 200 * mib, .{}, null);
+    pool.samplePeaks();
+    try std.testing.expectEqual(@as(u64, 500), slots[0].peak_mb);
+    try std.testing.expectEqual(@as(?u64, null), slots[1].base_mb);
+    try std.testing.expectEqual(@as(u64, 0), slots[1].peak_mb);
+    try std.testing.expectEqual(Admission.Slot{}, slots[2]);
+    try std.testing.expectEqual(@as(?Learned.Change, null), handed.ended());
+    try std.testing.expectEqual(@as(u32, 500), running.ended().?.seen_mb);
+
+    // A job seen to take next to nothing: the floor is learned.
+    running.leave(true);
+    running.assigned(jobKey("o/r", "o/r/.github/workflows/ci.yml", "fmt"));
+    try writeCgroup(tmp.dir, "job", "max", 0, .{}, null);
+    _ = running.native(job);
+    try writeCgroup(tmp.dir, "job", "max", 5 * mib, .{}, null);
+    pool.samplePeaks();
+    try std.testing.expectEqual(@as(u32, Learned.min_mb), running.ended().?.estimate_mb);
+}
+
+test "a native job is measured in its own cgroup, alone" {
+    // Two jobs at once, as on razorbill (#144): each job's cgroup sees only its own growth.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var a_buf: [256]u8 = undefined;
+    const job_a = try std.fmt.bufPrint(&a_buf, ".zig-cache/tmp/{s}/a", .{tmp.sub_path});
+    var b_buf: [256]u8 = undefined;
+    const job_b = try std.fmt.bufPrint(&b_buf, ".zig-cache/tmp/{s}/b", .{tmp.sub_path});
+    try writeCgroup(tmp.dir, "a", "max", 0, .{}, null);
+    try writeCgroup(tmp.dir, "b", "max", 0, .{}, null);
+    var slots: [2]Admission.Slot = undefined;
+    var pool: Admission = .init(io, no_margin, &slots);
+    pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
+    pool.native = true;
+    var first: Gate = .{ .pool = &pool, .slot = 0 };
+    var second: Gate = .{ .pool = &pool, .slot = 1 };
+    first.leave(true);
+    first.assigned(jobKey("o/r", "o/r/.github/workflows/ci.yml", "first"));
+    second.leave(true);
+    second.assigned(jobKey("o/r", "o/r/.github/workflows/ci.yml", "second"));
+    // Not learned yet: the native default (256 MB), and a memory.high from it.
+    try std.testing.expectEqual(@as(?u32, 1024), first.native(job_a));
+    try std.testing.expectEqual(@as(?u32, 1024), second.native(job_b));
+    // Neither is beside the other: each has a cgroup of its own.
+    try std.testing.expect(!slots[0].overlapped() and !slots[1].overlapped());
+    try writeCgroup(tmp.dir, "a", "max", 900 * mib, .{}, null);
+    try writeCgroup(tmp.dir, "b", "max", 700 * mib, .{}, null);
+    pool.samplePeaks();
+    try writeCgroup(tmp.dir, "a", "max", 300 * mib, .{}, null);
+    pool.samplePeaks();
+    // Each reserves its 256 MB natively.
+    const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+    const r = pool.reserved(now_ms, 0, true);
+    try std.testing.expectEqual(@as(u64, 2 * 256), r.native_mb);
+    // Its cgroup goes before the job ends: read a last time, then left alone.
+    try writeCgroup(tmp.dir, "a", "max", 950 * mib, .{}, null);
+    first.nativeDone();
+    try writeCgroup(tmp.dir, "a", "max", 4000 * mib, .{}, null);
+    pool.samplePeaks();
+    const a_learned = first.ended().?;
+    try std.testing.expectEqual(@as(u32, 950), a_learned.seen_mb);
+    try std.testing.expect(a_learned.alone and a_learned.native);
+    // The other ran beside it, but in a cgroup of its own: alone, its reading all its own.
+    second.nativeDone();
+    const b_learned = second.ended().?;
+    try std.testing.expectEqual(@as(u32, 700), b_learned.seen_mb);
+    try std.testing.expect(b_learned.alone and b_learned.native);
+
+    // A native job without a cgroup is not measured: nothing is learned from it, and it has no
+    // cgroup to give a memory.high.
+    first.leave(true);
+    first.assigned(jobKey("o/r", "o/r/.github/workflows/ci.yml", "uncounted"));
+    try std.testing.expectEqual(@as(?u32, null), first.native(null));
+    pool.samplePeaks();
+    try std.testing.expectEqual(@as(?Learned.Change, null), first.ended());
+}
+
+test "a native job is learned from its own cgroup under its name" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var job_buf: [256]u8 = undefined;
+    const job = try std.fmt.bufPrint(&job_buf, ".zig-cache/tmp/{s}/job", .{tmp.sub_path});
+    var slots: [1]Admission.Slot = undefined;
+    var pool: Admission = .init(io, no_margin, &slots);
+    pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
+    pool.native = true;
+    var gate: Gate = .{ .pool = &pool };
+    const zig = jobKey("o/r", "o/r/.github/workflows/ci.yml@refs/heads/main", "test (zig)");
+
+    // Named and never run: the native default, and a memory.high from it.
+    gate.leave(true);
+    gate.assigned(zig);
+    try writeCgroup(tmp.dir, "job", "max", 0, .{}, null);
+    try std.testing.expectEqual(@as(?u32, 1024), gate.native(job));
+    try std.testing.expectEqual(@as(?u32, 256), slots[0].est_mb);
+    // Its cgroup's working set is learned: 700 MB of memory.current, 100 MB of it inactive file
+    // cache.
+    try writeCgroup(tmp.dir, "job", "max", 700 * mib, .{ .inactive_file = 100 * mib }, null);
+    pool.samplePeaks();
+    gate.nativeDone();
+    const change: Learned.Change = .{ .seen_mb = 600, .estimate_mb = 600, .alone = true, .native = true };
+    try std.testing.expectEqual(change, gate.ended().?);
+    try std.testing.expectEqual(@as(?u32, 600), pool.learned_native.estimate(zig));
+    try std.testing.expectEqual(@as(?u32, null), pool.learned.estimate(zig));
+
+    // Its next run reserves the 600 MB it took, its memory.high from that.
+    gate.leave(true);
+    gate.assigned(zig);
+    try std.testing.expectEqual(@as(?u32, 600), slots[0].est_mb);
+    try std.testing.expectEqual(@as(?u32, 2 * 600 + high_headroom_mb), gate.native(job));
+    _ = gate.ended();
+    // A runner polling reserves the native default however heavy a job was (#361), the job
+    // itself what it took.
+    try std.testing.expectEqual(@as(u32, 256), pool.unknown());
+    try std.testing.expectEqual(@as(u32, 600), pool.worstCase(true));
+}
+
+test "a job that replayed steps from the cache is not learned from, and still frees its slot" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var job_buf: [256]u8 = undefined;
+    const job = try std.fmt.bufPrint(&job_buf, ".zig-cache/tmp/{s}/job", .{tmp.sub_path});
+    var slots: [1]Admission.Slot = undefined;
+    var pool: Admission = .init(io, no_margin, &slots);
+    pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
+    pool.native = true;
+    var gate: Gate = .{ .pool = &pool };
+    const zig = jobKey("o/r", "o/r/.github/workflows/ci.yml@refs/heads/main", "test (zig)");
+    // A re-run of one commit: its steps replayed, 100 MB where a real run takes 1.6 GB.
+    gate.leave(true);
+    gate.assigned(zig);
+    try writeCgroup(tmp.dir, "job", "max", 0, .{}, null);
+    _ = gate.native(job);
+    try writeCgroup(tmp.dir, "job", "max", 100 * mib, .{}, null);
+    pool.samplePeaks();
+    gate.replayed();
+    gate.nativeDone();
+    try std.testing.expectEqual(@as(?Learned.Change, null), gate.ended());
+    try std.testing.expectEqual(Admission.Slot{}, slots[0]);
+    try std.testing.expectEqual(@as(?u32, null), pool.learned_native.estimate(zig));
+    // The next run is real: learned, and not flagged by the replay before it.
+    gate.leave(true);
+    gate.assigned(zig);
+    try writeCgroup(tmp.dir, "job", "max", 0, .{}, null);
+    _ = gate.native(job);
+    try writeCgroup(tmp.dir, "job", "max", 1600 * mib, .{}, null);
+    pool.samplePeaks();
+    gate.nativeDone();
+    try std.testing.expectEqual(@as(u32, 1600), gate.ended().?.estimate_mb);
+}
+
 // ---- The pools of a machine share one budget ----
 
 const Shared = struct {
