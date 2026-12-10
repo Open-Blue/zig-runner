@@ -50,7 +50,7 @@ ev: *Evaluator,
 job: *const job_mod.Job,
 /// The container after the last exec; each exec starts from it.
 container_id: []const u8,
-/// What Dagger said when a query failed.
+/// What went wrong when the runner itself failed (`error.EngineFailed`).
 err_msg: []const u8 = "",
 /// The secrets registered in the session (see `Secrets`).
 secrets: Secrets,
@@ -105,7 +105,7 @@ enforce_volatile: bool,
 event_from_env: bool,
 /// Workflow-, job- or `container:`-level env carries a secret, so every step uses secrets.
 job_secret_env: bool,
-/// The variables the job's container holds as Dagger secrets (`withSecretVariable`), by name:
+/// The variables the job holds as secret variables (`Secrets`, `scripts.secretAlias`), by name:
 /// one set again as a plain variable (`writePendingEnv`) loses its secret first.
 secret_vars: std.StringHashMapUnmanaged(void) = .empty,
 /// Differs for every job (the run, its attempt, and `ran_marker`): makes steps that use secrets
@@ -116,10 +116,10 @@ ran_marker: []const u8,
 /// Who owns what the runner copies into the job's container (checkouts, actions, the workspace
 /// a Docker action leaves): `runner_user` when steps run as it, else root (null).
 dir_owner: ?[]const u8 = null,
-/// The job token as a Dagger secret, for ACTIONS_ID_TOKEN_REQUEST_TOKEN (registered on first
-/// use).
+/// The job token as a registered secret (`Secrets`), for ACTIONS_ID_TOKEN_REQUEST_TOKEN (registered
+/// on first use).
 id_token_secret: ?[]const u8 = null,
-/// The job's GITHUB_TOKEN as a Dagger secret, for git fetches (see `gitAuth`).
+/// The job's GITHUB_TOKEN as a registered secret, for git fetches (see `gitAuth`).
 git_auth: ?union(enum) { none, id: []const u8 } = null,
 /// Docker actions: the static busybox that starts their command, their images (pulled or built
 /// once per job, by `DockerRun.Image` key), and /github/home, which they share, as on GitHub.
@@ -251,7 +251,7 @@ pub const Out = struct {
 };
 
 /// Runs one script in the job's container, logging as step `num`, and applies its file
-/// commands. `error.EngineFailed` (with `err_msg`) when Dagger itself failed.
+/// commands. `error.EngineFailed` (with `err_msg`) when the runner itself failed (the sandbox).
 pub fn execScript(
     x: *Exec,
     num: u32,
@@ -270,7 +270,7 @@ pub fn execScript(
 const ScriptRun = struct {
     resolved: Resolved,
     secret_env: []const SecretRef,
-    /// The script as a Dagger secret, when it holds one (`Resolved.run.script_mounted`).
+    /// The script as a registered secret, when it holds one (`Resolved.run.script_mounted`).
     script_secret: ?[]const u8 = null,
 };
 
@@ -300,8 +300,9 @@ pub fn resolveRunStep(
         };
         resolved.run.env = env;
     }
-    // A script with a secret written in (`${{ secrets.X }}`) reaches its file as a Dagger
-    // secret: in the command, the plaintext would be in the engine's cache metadata (#101).
+    // A script with a secret written in (`${{ secrets.X }}`) reaches its file as a secret, which
+    // the sandbox writes and removes: in the command, the plaintext would be in the step's key
+    // (#101).
     const script_secret: ?[]const u8 = if (holdsSecret(x.job.*, x.sh, resolved.run.script))
         newSecret(arena, &x.secrets, resolved.run.script, &x.err_msg) catch
             return error.EngineFailed
@@ -821,7 +822,7 @@ pub fn logSetUp(x: *Exec, opts: Options) !void {
     x.setUpLine("Getting action download info");
 }
 
-/// The job's GITHUB_TOKEN as a Dagger secret, registered on first use: what checkouts (and
+/// The job's GITHUB_TOKEN as a secret, registered on first use: what checkouts (and
 /// fetches of actions in the job's own repository) authenticate with. Null when the job has
 /// none or it could not be registered (the fetch then goes without, as for a public
 /// repository).
@@ -846,7 +847,7 @@ pub fn gitAuth(x: *Exec) ?[]const u8 {
 }
 
 /// With `id-token: write` (GitHub then sends GenerateIdTokenUrl), the variables every step
-/// requests OIDC tokens with: the URL, and the job token as a Dagger secret (registered once
+/// requests OIDC tokens with: the URL, and the job token as a secret (registered once
 /// per job).
 pub fn idToken(x: *Exec) !?struct { url: job_mod.EnvVar, token: SecretRef } {
     if (x.job.runtime.id_token_url.len == 0) return null;
@@ -962,8 +963,7 @@ pub const stopServices = @import("services.zig").stopServices;
 
 pub const Loaded = struct {
     meta: action.Metadata,
-    /// Dagger Directory id of the action's repository (of the action's own directory, for a
-    /// local action).
+    /// Where the action's repository is (the action's own directory, for a local action).
     dir: []const u8,
     /// Where the repository is mounted, and the action's own directory inside it.
     mount: []const u8,

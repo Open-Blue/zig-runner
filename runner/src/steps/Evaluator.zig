@@ -306,8 +306,8 @@ pub fn setServices(
     ev.services = .{ .object = entries };
 }
 
-/// A stable id for a running container, from its Dagger id (GitHub gives the Docker container's
-/// id, which no step here can use, so only its shape matters).
+/// A stable id for a running container, from the id the runner gives it (GitHub gives the Docker
+/// container's id, which no step here can use, so only its shape matters).
 fn stableId(arena: Allocator, dagger_id: []const u8) ![]const u8 {
     var digest: [32]u8 = undefined;
     Sha256.hash(dagger_id, &digest, .{});

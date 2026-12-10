@@ -94,11 +94,10 @@ pub fn log(arena: Allocator, f: Fetched) ![]const []const u8 {
     return out.items;
 }
 
-/// Shell lines that give a fetched tree the refs actions/checkout leaves: Dagger's tree has a
-/// detached HEAD and no refs at all. Without a ref at HEAD, a later `git fetch` in the job cannot
-/// tell the server what it already has and downloads the whole tree again; that is also why the
-/// dagger CLI warned "failed to fetch branch" on pull requests (its go-git reads the PR head right
-/// after such a fetch, and does not see the new pack file the large fetch produced). refs/heads/B
+/// Shell lines that give a fetched tree the refs actions/checkout leaves: a tree fetched by its
+/// commit has a detached HEAD and no refs at all. Without a ref at HEAD, a later `git fetch` in
+/// the job cannot tell the server what it already has and downloads the whole tree again.
+/// refs/heads/B
 /// -> refs/remotes/origin/B and a local branch B tracking it, checked out refs/pull/N/merge   ->
 /// refs/remotes/pull/N/merge (detached), likewise refs/pull/N/head refs/tags/T         ->
 /// refs/tags/T (detached) other refs/...      -> the same ref (detached) a bare name         ->

@@ -10,8 +10,8 @@
 //! an image the current script did not make. A test fails the build in that state, so it is a pull
 //! request's to fix (`provisioned-pin.sh --update`), not a runner's to find.
 //!
-//! Dagger `from`s the reference and skips the provisioning exec; the native backend pulls it as
-//! any image (`Backend.fetchRootfs`). Either falls back to provisioning when the pull fails.
+//! The native backend pulls it as any image (`Backend.fetchRootfs`), and falls back to
+//! provisioning when the pull fails.
 
 const std = @import("std");
 const Sha256 = @import("../sha256.zig").Sha256;

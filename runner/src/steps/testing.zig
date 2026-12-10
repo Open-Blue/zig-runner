@@ -264,7 +264,7 @@ pub fn runFaked(
     var opts = opts_in;
     opts.native = cfg;
     opts.gpa = std.testing.allocator;
-    // The runner without an engine, as it will be: what native cannot do fails, never goes to Dagger.
+    // As the runner runs: what native cannot do fails in "Set up job", saying why.
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
     // As the runner's loop does: the log masks the job's secrets.

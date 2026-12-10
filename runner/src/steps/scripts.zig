@@ -102,7 +102,7 @@ pub fn stepScriptFc(
 /// The first line of every step's script: its stderr from here on is its stdout.
 ///
 /// Why one stream. A step's output is logged as it streams, and replayed from the exec's recorded
-/// `stdout` and `stderr` when Dagger serves the exec from cache. Recorded as two strings, the order
+/// `stdout` and `stderr` when the step store serves it. Recorded as two strings, the order
 /// between them is lost, and workflow commands depend on it: an `::add-mask::` on stdout masks a
 /// stderr line after it, `::stop-commands::` turns later lines of either stream into text, and
 /// problem matchers read lines in order. With one stream the recorded stdout is the log in the
@@ -129,12 +129,11 @@ pub fn writeMarkerEcho(w: *std.Io.Writer, kind: []const u8, n: u32) !void {
 
 /// The `end` marker, written straight after the step's `rc=$?`, before the script's own
 /// bookkeeping (the file commands touched and combined, the script file removed). The runner
-/// waits for it after the exec has answered (`JobLog.awaitLive`), and the engine exports a
-/// container's output in batches about 100 ms apart: each process started between the step's
-/// last line and the marker widens the window in which a batch boundary falls between them, and
-/// one that does holds the step's end for the next batch. That bookkeeping (eight processes, about
-/// 20 ms) put the marker a batch late after about a third of the steps. It prints nothing, so the
-/// marker still follows every line of the step.
+/// waits for it after the exec has answered (`JobLog.awaitLive`), so the marker should follow the
+/// step's last line as closely as it can. (The Dagger engine exported output in batches about
+/// 100 ms apart, and that bookkeeping, eight processes in about 20 ms, put the marker a batch
+/// late after a third of the steps.) The bookkeeping prints nothing, so the marker still follows
+/// every line of the step.
 pub fn writeEndMarker(w: *std.Io.Writer, n: u32) !void {
     try writeMarkerEcho(w, "end", n);
 }
@@ -196,7 +195,7 @@ fn writeRunScript(
 }
 
 /// After a step: its file commands in one file (`all_<fc>`), so the query reads one file instead
-/// of one per kind (each read mounts the step's snapshot in the engine). Each kind's file follows a
+/// of one per kind. Each kind's file follows a
 /// `::zig-file-command::<kind> <bytes>` line, which says how long it is, and one newline; the
 /// job's ran marker comes last, on the line after `::zig-file-command::ran` (`combinedPart` reads
 /// it). Only `cat`, `wc` and `printf` are needed.
@@ -220,7 +219,7 @@ pub fn writeCombinedFileCommands(
             .{ k, prefix, path, prefix, path },
         );
     }
-    // The job's marker (see `ran_env`): a result replayed from Dagger's cache has an earlier job's.
+    // The job's marker (see `ran_env`): a result replayed from the step store has an earlier job's.
     try w.writeAll("printf '%s\\n%s\\n' '" ++ fc_marker ++ "ran' \"${" ++ ran_env ++ "-}\"; ");
     try w.print("}} > {s}\n", .{try fcPath(arena, "all", fc)});
 }
@@ -459,10 +458,9 @@ pub fn scriptPath(arena: Allocator, fc: u32, shell: ?[]const u8) ![]const u8 {
     );
 }
 
-/// The name under which a step's `i`th secret variable is attached to the container. Dagger
-/// silently drops variables whose names are not identifiers (`INPUT_GITHUB-TOKEN`), and a variable
-/// attached to the container would outlive the step; the alias is removed again after the step's
-/// exec.
+/// The name under which a step's `i`th secret variable reaches its script. An alias that is always
+/// an identifier carries a variable whose name is not one (`INPUT_GITHUB-TOKEN`), and the script
+/// gives the value its real name; the alias is unset again (`-u`) before the step's own command.
 pub fn secretAlias(arena: Allocator, i: usize) ![]const u8 {
     return std.fmt.allocPrint(arena, "ZIG_SECRET_{d}", .{i});
 }

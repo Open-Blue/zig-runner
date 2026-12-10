@@ -1,14 +1,9 @@
-//! Runs a job's steps through Dagger (DESIGN §4, SPEC §6).
+//! Runs a job's steps (DESIGN §4, SPEC §6) on the native backend (`native/Backend.zig`): each step
+//! a script in a sandbox of its own, on an overlay of the layers the steps before it left.
 //!
-//! One long-lived Dagger session hosts the whole job: the runner starts `dagger run`, which runs a
-//! tiny child that prints the session's port and token and then waits. The runner then speaks
-//! GraphQL to that session over HTTP (as the Dagger SDKs do), one query per step, threading the
-//! container through by id. Container ids only live as long as the session, which is why this is
-//! not one `dagger query` per step.
-//!
-//! Compared to a single query for the whole job this lets the runner decide what to run next from
-//! earlier results (conditions, expressions, step outputs), and `withExec(expect: ANY)` returns the
-//! real exit code and separate stdout/stderr, even for steps served from Dagger's cache.
+//! Steps run one at a time, so the runner decides what to run next from earlier results
+//! (conditions, expressions, step outputs), and every step gives its real exit code and separate
+//! stdout and stderr, even one replayed from the step store.
 const std = @import("std");
 const job_mod = @import("job.zig");
 const sink = @import("sink.zig");
@@ -128,7 +123,8 @@ pub fn evalCondition(cond: []const u8, job_failed: bool) ?bool {
 
 /// A checkout step after its repository was fetched, or failed to be.
 pub const Fetched = struct {
-    /// Dagger Directory id of the fetched tree, or why it could not be fetched.
+    /// The fetched tree (on the native backend, `"native"`: the tree is in the step's layer), or
+    /// why it could not be fetched.
     result: union(enum) { dir: []const u8, failed: []const u8 },
     repo: []const u8,
     /// What was checked out, for the log (a short sha or the requested ref).
@@ -144,9 +140,9 @@ pub const Fetched = struct {
     want: []const u8 = "",
     depth: u32 = 1,
     tags: bool = false,
-    /// What fetched it, for the step's log: Dagger's git, or git in the image on the native
-    /// backend (`Backend.fetchCheckout`).
-    fetched_with: []const u8 = "Dagger's git support",
+    /// What fetched it, for the step's log: git in the job's image, or the repository's tarball
+    /// (`Backend.fetchCheckout` sets it).
+    fetched_with: []const u8 = "git",
 };
 
 /// A step with its expressions evaluated, ready to become a script.
@@ -157,8 +153,8 @@ pub const Resolved = union(enum) {
         shell: ?[]const u8,
         working_directory: ?[]const u8,
         env: []const job_mod.EnvVar,
-        /// Names of env variables whose values are Dagger secrets. The `i`th arrives in the
-        /// container as `ZIG_SECRET_<i>` and the script gives it its real name (any name works, see
+        /// Names of env variables whose values are secrets. The `i`th arrives in the
+        /// sandbox as `ZIG_SECRET_<i>` and the script gives it its real name (any name works, see
         /// `secretAlias`).
         secret_env: []const []const u8 = &.{},
         /// Set for steps that must run every time (they use secrets or read run-specific values): a
@@ -171,21 +167,21 @@ pub const Resolved = union(enum) {
         /// `Options.enforce_volatile`). Set for a step that is *not* always-run, where a real value
         /// would be one it could read without the runner knowing and be replayed with.
         withhold_volatile: bool = false,
-        /// The script holds a secret, so its file (`scripts.scriptPath`) is a mounted Dagger
-        /// secret instead of being written by the command, which the engine keeps (#101).
+        /// The script holds a secret, so its file (`scripts.scriptPath`) is written by the sandbox
+        /// and removed after, instead of by the command, which the step's key records (#101).
         script_mounted: bool = false,
-        /// The working directory holds a secret, so it is a Dagger secret attached under this
-        /// alias (`secretAlias`) and `working_directory` is null: in the command, its `cd`
-        /// would be in the engine's cache metadata (#102).
+        /// The working directory holds a secret, so it is a secret variable under this alias
+        /// (`secretAlias`) and `working_directory` is null: in the command, its `cd` would be in
+        /// the step's key (#102).
         working_directory_alias: ?[]const u8 = null,
     },
     checkout: Fetched,
 };
 
-/// The static busybox that Docker actions, service containers and output keys run their scripts
-/// with (`Exec.busyboxFileFor`). Pinned by the multi-arch index digest, which a moved tag cannot
-/// change (#107): one pin serves amd64 and arm64/v8, the engine picking its platform from the
-/// index. The pin is moved by hand, and CI checks on every pull request that it is
+/// The static busybox that Docker actions and service containers run their scripts with
+/// (`Exec.busyboxFileFor`). Pinned by the multi-arch index digest, which a moved tag cannot
+/// change (#107): one pin serves amd64 and arm64/v8, the pull picking the runner's platform from
+/// the index. The pin is moved by hand, and CI checks on every pull request that it is
 /// still a pullable index with the applets the runner uses (.github/scripts/busybox-pin.sh). By
 /// hand, `docker buildx imagetools inspect busybox:1.37.0-musl` prints the index digest.
 pub const busybox_image = "busybox:1.38.0-musl" ++
@@ -261,12 +257,13 @@ pub const Teardown = struct {
     }
 };
 
-/// How a job went: every step, the engine's error if it had one, and the annotations.
+/// How a job went: every step, the runner's own error if it had one, and the annotations.
 pub const Result = struct {
     steps: []StepResult,
-    /// Set when the engine itself failed (pull error, session lost): what Dagger said.
+    /// Set when the runner itself failed, not a step (an image pull, the sandbox, a job native
+    /// cannot run): what went wrong. The name is from when an engine ran the steps.
     engine_error: ?[]const u8,
-    /// False if any step failed without continue-on-error, or the engine failed before running
+    /// False if any step failed without continue-on-error, or the runner failed before running
     /// them.
     succeeded: bool,
     /// GitHub cancelled the job while it ran (a cancel in the UI, or the job's `timeout-minutes`).
@@ -290,7 +287,7 @@ pub const Result = struct {
     native_phases: ?[]const u8 = null,
     /// With `Options.defer_teardown`, a native job's teardown not run yet: the caller runs it
     /// (`Teardown.run`) once it has reported the result, on every path out, and then has the
-    /// phases. Null when the job is torn down, or ran on Dagger.
+    /// phases. Null when the job is torn down.
     teardown: ?*Teardown = null,
     /// "Set up job" failed (an action could not be resolved), so no step ran.
     set_up_failed: bool = false,
@@ -646,8 +643,7 @@ pub const Observer = struct {
     }
 };
 
-/// How `run` runs a job: its engine, image, user, native backend and the observer told of each
-/// step.
+/// How `run` runs a job: its image, user, native backend and the observer told of each step.
 pub const Options = struct {
     observer: ?Observer = null,
     /// Where each step's `step-end:` line is written as the step ends (`steps/step_end.zig`); the
@@ -748,10 +744,10 @@ pub fn jsonFindString(v: std.json.Value, key: []const u8) ?[]const u8 {
 
 // --- secrets in the environment ---
 
-/// Whether a value contains a secret. Such env values reach the step through a Dagger secret
-/// (`withSecretVariable`), so they are not written into the command (which Dagger would keep in its
-/// cache metadata and print in its progress log). Very short secret values are ignored: they would
-/// match unrelated text.
+/// Whether a value contains a secret. Such env values reach the step as secret variables, under
+/// an alias (`scripts.secretAlias`), so they are not written into the command (which the step's
+/// key records, and any user on the host could read on its command line). Very short secret values
+/// are ignored: they would match unrelated text.
 pub fn containsSecret(job: job_mod.Job, value: []const u8) bool {
     for (job.secrets) |sec|
         if (sec.len >= min_secret_len and std.mem.indexOf(u8, value, sec) != null) return true;
@@ -1320,7 +1316,7 @@ fn logCheckoutHeader(
 
 /// One step of the job: its condition, env and timeout evaluated, then run as a script, a checkout,
 /// an action or an image, and recorded. Null means the loop moves to the next step — the step ran,
-/// was skipped, or was failed and recorded; a Result means the engine failed and the job is over.
+/// was skipped, or was failed and recorded; a Result means the runner failed and the job is over.
 fn runStep(
     x: *Exec,
     watch: *Watch,
@@ -1364,13 +1360,12 @@ fn runStep(
     else
         written;
 
-    // Env that carries a secret goes in as a Dagger secret, the rest in the script.
+    // Env that carries a secret reaches the step under an alias (`scripts.secretAlias`), the rest
+    // in the script.
     var plain: std.ArrayList(job_mod.EnvVar) = .empty;
     var secret: std.ArrayList(SecretRef) = .empty;
-    x.splitStepEnv(step_env, &plain, &secret) catch {
-        const msg = try std.fmt.allocPrint(arena, "Dagger could not register a secret: {s}", .{
-            x.err_msg,
-        });
+    x.splitStepEnv(step_env, &plain, &secret) catch |e| {
+        const msg = try std.fmt.allocPrint(arena, "the step's secrets could not be set up: {t}", .{e});
         try failStep(ev, x.sh, x.observer, step, res, num, msg, coe);
         return null;
     };
@@ -1780,7 +1775,7 @@ fn servicesFailed(x: *Exec, arena: Allocator, sh: *JobLog, results: []StepResult
 }
 
 /// JavaScript actions' `pre` scripts, before any step, as on GitHub. The job's result when the
-/// engine failed on one; null to go on.
+/// runner failed on one; null to go on.
 fn runPres(
     x: *Exec,
     arena: Allocator,
@@ -1935,7 +1930,7 @@ pub const event_path = event_dir ++ "/event.json";
 pub const event_env = "ZIG_RUNNER_EVENT";
 /// A value new for every job, in a volatile variable (not part of exec cache keys). Each step
 /// writes it with its file commands, so the runner knows for certain whether a step ran in this job
-/// or its result was replayed from Dagger's cache, instead of guessing from whether its log lines
+/// or its result was replayed from the step store, instead of guessing from whether its log lines
 /// arrived in time.
 pub const ran_env = "ZIG_RUNNER_RAN";
 /// The job's secret that its step markers carry (`writeMarkerEcho`): a value new for every job,
@@ -2068,7 +2063,6 @@ pub fn firstLine(s: []const u8) []const u8 {
     return t[0 .. std.mem.indexOfScalar(u8, t, '\n') orelse t.len];
 }
 
-/// Dagger itself failed during a step: the step and the job fail with what Dagger said.
 /// A step its timeout or the job's cancellation stopped, logged as GitHub's runner logs it. A timed
 /// out step failed (continue-on-error applies); a cancelled one is `cancelled`, and so is the job.
 fn stepInterrupted(
@@ -2104,6 +2098,8 @@ fn stepInterrupted(
     if (observer) |o| o.finished(num, res.*);
 }
 
+/// The runner itself failed during a step (`error.EngineFailed`: the sandbox, an image, a
+/// secret): the step and the job fail with what went wrong.
 fn engineFailed(
     x: *Exec,
     observer: ?Observer,
@@ -2121,7 +2117,7 @@ fn engineFailed(
         .completed_ms = std.Io.Clock.real.now(x.io).toMilliseconds(),
         .paused_ms = res.paused_ms,
     };
-    x.sh.append(num, try std.fmt.allocPrint(x.arena, "Dagger error: {s}", .{x.err_msg}));
+    x.sh.append(num, try std.fmt.allocPrint(x.arena, "Runner error: {s}", .{x.err_msg}));
     if (observer) |o| o.finished(num, res.*);
     return finish(x.arena, x.sh, results, x.err_msg);
 }
@@ -2150,9 +2146,9 @@ fn fail(sh: *JobLog, results: []StepResult, msg: []const u8) !Result {
     return .{ .steps = results, .engine_error = msg, .succeeded = false };
 }
 
-/// Builds the job's `Result` from its steps' results: flushes the log, and keeps the engine's
-/// message with the log's last lines as `engine_error` when the engine said something or a step did
-/// not run though none failed.
+/// Builds the job's `Result` from its steps' results: flushes the log, and keeps the runner's
+/// message with the log's last lines as `engine_error` when there is one or a step did not run
+/// though none failed.
 pub fn finish(arena: Allocator, sh: *JobLog, results: []StepResult, engine_msg: []const u8) !Result {
     sh.flush();
     var any_failed = false;
