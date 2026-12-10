@@ -81,16 +81,15 @@ pub const RequestOptions = struct {
     extra_headers: []const std.http.Header = &.{},
     /// How long one attempt may take (`net_client.Options.deadline`); null for none, for a caller
     /// that bounds the request itself or a request that lasts as long as something else does (a
-    /// Dagger query runs as long as its step, a long poll as long as its poll).
+    /// long poll lasts as long as its poll).
     deadline: ?std.Io.Duration = http.request_deadline,
-    /// The most of the body read; past it the request fails with `error.ResponseTooLarge` (a
-    /// Dagger query whose answer is a step's whole output).
+    /// The most of the body read; past it the request fails with `error.ResponseTooLarge`.
     max_body: usize = std.math.maxInt(usize),
     /// The request's body written out as it is sent, in place of `payload`: one too big to hold
     /// (a job's log, `results.upload`).
     body: ?*const Body = null,
-    /// Whether the request gets a `request:` line (`request_log`). Off for the Dagger engine's
-    /// queries, which go to the engine on this machine.
+    /// Whether the request gets a `request:` line (`request_log`). Off for a request to this
+    /// machine.
     log: bool = true,
 };
 

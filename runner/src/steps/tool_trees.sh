@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# The runner's check of the tool cache's trees (`set_up.verifyToolTrees`), run in "Set up job"
-# before any step, with the tool cache and a volume of lists that no step ever mounts:
+# A check of the tool cache's trees for "Set up job", which nothing runs now (the runner does it
+# itself, native/tool_trees.zig). It ran before any step, with the tool
+# cache and a volume of lists that no step ever mounts:
 #
 #   tool_trees.sh TOOL_CACHE LISTS
 #

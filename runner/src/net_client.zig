@@ -227,8 +227,7 @@ pub const Options = struct {
     read_idle: ?Io.Duration = null,
     /// Null for none (a long poll, a request that lasts as long as something else does).
     deadline: ?Io.Duration = http.request_deadline,
-    /// Whether the call writes its `request:` line (off for the Dagger engine's queries, which go to
-    /// this machine).
+    /// Whether the call writes its `request:` line (off for a request to this machine).
     log: bool = true,
     /// Which attempt this is, for the line's `retry`.
     retry: u32 = 0,

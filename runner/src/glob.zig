@@ -22,9 +22,9 @@
 //! - **Matching**: minimatch with `dot`, `nobrace`, `noext`, `nonegate`, `nocomment`, case-sensitive:
 //!   `*`, `?`, `[...]` classes (with `!`/`^`, ranges and POSIX classes), `\` escapes and `**`.
 //!
-//! The file system is whatever `Fs` answers, many paths at a time: Dagger's API in a Dagger job
-//! (`steps/hash_files.zig`), the job's layers in a native one (`native/hash_files.zig`), the local disk in `tools/hashfilescorpus.zig`, which compares this
-//! with GitHub's script (`.github/scripts/hashfiles-diff.sh`).
+//! The file system is whatever `Fs` answers, many paths at a time: a job's layers
+//! (`native/hash_files.zig`), or the local disk in `tools/hashfilescorpus.zig`, which compares
+//! this with GitHub's script (`.github/scripts/hashfiles-diff.sh`).
 const std = @import("std");
 
 const Allocator = std.mem.Allocator;
@@ -770,14 +770,14 @@ const Node = struct {
 
 const no_node = std.math.maxInt(u32);
 
-/// How many files and directories one walk may visit on the native backend (`walk` itself, and the
-/// Dagger path, have no limit). With `--follow-symbolic-links` a tree of
-/// links can name the same directory by exponentially many paths (a directory whose two links lead
-/// to the next, twenty-five deep), and @actions/glob only breaks cycles through a directory's own
-/// ancestors. A real monorepo with its `node_modules` has a few hundred thousand entries (the
-/// Linux kernel has about 90,000 files), so a million leaves room. A walk costs about 1.5 KB of
-/// counted memory an entry with `**` (`native/hash_files.zig`, Limits), more than the default
-/// memory allows for a million: on a small host that, not this, is what stops a big walk.
+/// How many files and directories one walk may visit on the native backend (`walk` itself has no
+/// limit). With `--follow-symbolic-links` a tree of links can name the same directory by
+/// exponentially many paths (a directory whose two links lead to the next, twenty-five deep), and
+/// @actions/glob only breaks cycles through a directory's own ancestors. A real monorepo with its
+/// `node_modules` has a few hundred thousand entries (the Linux kernel has about 90,000 files), so
+/// a million leaves room. A walk costs about 1.5 KB of counted memory an entry with `**`
+/// (`native/hash_files.zig`, Limits), more than the default memory allows for a million: on a small
+/// host that, not this, is what stops a big walk.
 pub const max_nodes: usize = 1_000_000;
 
 /// @actions/glob's walk (`globGenerator`), batched: each level of the tree is matched, looked at
