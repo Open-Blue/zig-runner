@@ -32,13 +32,11 @@ The lock file lists the others (all permissive; the tokio skeleton adds `pin-pro
 ## Followed, not copied
 
 - **GitHub Actions' runner protocol** (registration, the broker, the run and results services, the live log feed) is not publicly documented. The runner implements it in new Zig code, based on reading [`actions/runner`](https://github.com/actions/runner) and on running the same workflows on GitHub-hosted runners side by side. A few log messages reproduce `actions/runner`'s wording, so that logs read like GitHub's. `actions/runner` is under the MIT License, Copyright (c) 2019 GitHub, reproduced below.
-- **Dagger's client protocol** is implemented in `runner/src/engine.zig`, based on [Dagger](https://github.com/dagger/dagger)'s documentation and source (Apache-2.0).
 - Talking to GitHub's services is governed by GitHub's terms of service, which are separate from any of these licenses.
 
 ## Used at run time, not included
 
-The Dagger engine pulls these images when jobs run; none of them is part of this repository or its builds:
-- the Dagger engine image `registry.dagger.io/engine` (Apache-2.0);
+The runner pulls these images when jobs run; none of them is part of this repository or its builds:
 - `ubuntu:24.04` and the Ubuntu packages provisioned into it (their own licenses), also published as
   `ghcr.io/open-blue/zig-runner-base` (the same image with the packages installed);
 - `busybox` (musl build, GPL-2.0), pinned by digest in `runner/src/steps.zig`, run unmodified inside job containers;

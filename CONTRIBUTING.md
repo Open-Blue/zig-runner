@@ -4,8 +4,8 @@ Thanks for helping. This page covers setting up, making a change, and how a chan
 release. The CI pipeline itself is in [docs/CI.md](docs/CI.md).
 
 Report a vulnerability privately, as [docs/SECURITY.md](docs/SECURITY.md) says, not in an issue.
-Report a bug in an issue with the runner's version, its backend (`RUNNER_BACKEND`), what the job
-did, and the runner's log around it, with secrets removed.
+Report a bug in an issue with the runner's version, whether it runs as root or rootless, what the
+job did, and the runner's log around it, with secrets removed.
 
 ## Set-up
 
@@ -13,7 +13,7 @@ You need:
 
 - The project's Zig (`minimum_zig_version` in `runner/build.zig.zon`) first on `PATH`, or
   `ZIG=/path/to/zig`.
-- Docker, for the Dagger backend and the overlayfs test run.
+- Docker, for the overlayfs test run (the pre-push hook's "tests on overlayfs").
 - Optional, for the hooks when the matching files change: Go (actionlint and the Go tools), python3
   with venv (zizmor), and `spin` (the store's and the release pipeline's models).
 
