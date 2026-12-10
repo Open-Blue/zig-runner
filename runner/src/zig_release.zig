@@ -171,8 +171,8 @@ pub fn resolve(
 }
 
 /// The seeds jobs get, shared by the process's runners: the configured releases (`resolve`, at
-/// startup), and the Zig versions `repo` jobs' tool caches hold (`discover`, from the runner's own
-/// tree check, `set_up.verifyToolTrees`), each verified before any job is seeded from it
+/// startup), and the Zig versions `repo` jobs' tool caches hold (`discover`, which no tree check
+/// calls now: `native/tool_trees.zig` does not), each verified before any job is seeded from it
 /// (`forJob`). Every version tried counts against `max_versions`, verified or not, so a tool cache
 /// full of made-up versions costs a few failed downloads, once each, and no more. Only `repo` jobs
 /// add to it: an untrusted job cannot choose what trusted jobs are seeded from, even among
