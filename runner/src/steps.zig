@@ -2932,23 +2932,6 @@ test "a matcher and a mask in a step's last lines are its own, and apply to the 
     try std.testing.expect(std.mem.indexOf(u8, got, "mask *** end") != null);
 }
 
-test "run names a missing dagger CLI, not the Docker daemon, when it cannot start one" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
-    try env.put("PATH", "/nonexistent-path-dir");
-    const steps = [_]job_mod.Step{testStep("a")};
-    var buf: [256]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    const res = try run(arena, std.testing.io, .{}, testJob(&steps), &log);
-    try std.testing.expect(!res.succeeded);
-    const msg = res.engine_error.?;
-    try std.testing.expect(std.mem.indexOf(u8, msg, "`/nonexistent/dagger`, `sh`, `cat` not found on PATH") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "Docker daemon") == null);
-}
-
 test "run evaluates expressions in conditions, names, env, scripts and the steps context" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();

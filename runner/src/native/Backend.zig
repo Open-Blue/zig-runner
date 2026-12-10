@@ -6009,24 +6009,6 @@ fn expectReason(part: []const u8, why: ?[]const u8) !void {
     }
 }
 
-test "a job sent to Dagger that cannot start it fails with the reason it was sent and what Dagger lacked" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    var w: std.Io.Writer.Allocating = .init(arena);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    // No `dagger_cmd` that exists (a test's is /nonexistent/dagger), as in a stress test's workers.
-    const res = try job_steps.run(arena, std.testing.io, .{
-        .native = .{ .vouched = true, .rootless = true },
-    }, testJob(&.{testStep("echo hi")}), &log);
-    try std.testing.expect(!res.succeeded);
-    const msg = res.engine_error orelse "";
-    try std.testing.expect(std.mem.indexOf(u8, msg, "`/nonexistent/dagger`") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "not found on PATH") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, ". This job runs on Dagger: the native " ++
-        "store is not set up") != null);
-}
-
 test "the native checkout: the commit, its .git, and the checkout's fixed time" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -12918,13 +12900,12 @@ test "a job that cannot be native fails before any step, and Set up job says why
     }, testJob(&.{testStep("echo hi")}), &log);
     try std.testing.expect(!res.succeeded);
     try std.testing.expectEqual(job_steps.Outcome.not_run, res.steps[0].outcome);
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "this job cannot run natively: the " ++
-        "native store is not set up. zig-runner runs steps natively only (its Dagger backend is " ++
-        "gone).") != null);
+    // The reason is the job's error, which the runner writes under Set up job (`loop/job.zig`).
+    try std.testing.expectEqualStrings("this job cannot run natively: the native store is not " ++
+        "set up. zig-runner runs steps natively only (its Dagger backend is gone).", res.engine_error.?);
     // With no native configuration at all, the same, saying so.
-    w.clearRetainingCapacity();
     const none = try job_steps.run(arena, std.testing.io, .{}, testJob(&.{testStep("echo hi")}), &log);
     try std.testing.expect(!none.succeeded);
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "this job cannot run natively: this " ++
-        "runner is not set to run jobs natively.") != null);
+    try std.testing.expect(std.mem.startsWith(u8, none.engine_error.?, "this job cannot run " ++
+        "natively: this runner is not set to run jobs natively."));
 }
