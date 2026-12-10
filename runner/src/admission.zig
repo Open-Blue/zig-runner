@@ -40,9 +40,9 @@
 //!
 //! A native job (`Gate.native`, docs/native-backend.md P4) is measured in a cgroup of its own, and
 //! learned in a table of its own (`Admission.learned_native`): the engine's reading of a job is the
-//! job plus whatever the engine grew by for it, so the two are not the same quantity, and a job
-//! that runs natively one day and on Dagger the next would otherwise mix them. Native jobs have
-//! their own default too (`Limits.native_per_job_mb`): razorbill's six native runners held e2e
+//! job plus whatever the engine grew by for it, so the two are not the same quantity. Every pool is
+//! native now; the engine's table stays in the gate file, whose format is unchanged. Native jobs
+//! have their own default too (`Limits.native_per_job_mb`): razorbill's six native runners held e2e
 //! jobs of a few MB for 87-150 s each behind 1.5 GB reserved per job not learned yet, sized for
 //! `zig build test` on the engine. What lets a native default be low is the cgroup: a native job
 //! that outgrows its estimate meets its `memory.high` (`nativeHighMb`) and is slowed and reclaimed
@@ -2128,7 +2128,7 @@ pub fn read(io: std.Io, paths: Paths) Sample {
 /// its own change. `docker stats` and the kubelet subtract `inactive_file` only, so on the Pi they
 /// read the reclaimable slab higher than the log. A key missing from memory.stat subtracts nothing,
 /// so the gate can only charge more than meant. A native job's own cgroup is read so
-/// (`Gate.native`); this was first written for the Dagger engine's cgroup, whose numbers the
+/// (`Gate.native`); this was first written for a container engine's cgroup, whose numbers the
 /// examples above are. Null unless usage is readable.
 pub fn workingSetMb(io: std.Io, dir: []const u8) ?u64 {
     const current = readBytes(io, dir, "memory.current") orelse return null;
@@ -3276,7 +3276,7 @@ test "on the engine a job is never held after it is named, and a native pool's j
     gates[0].leave(true);
     gates[0].assigned(jobKey("o/r", "o/r/.github/workflows/ci.yml", "new"));
     try std.testing.expectEqual(@as(?u32, 2600), slots[0].est_mb);
-    // The Dagger pool: no waiting, whatever the memory.
+    // A pool that is not native (only tests make one now): no waiting, whatever the memory.
     pool.native = false;
     gates[1].leave(true);
     gates[1].assigned(burst_heavy);
@@ -4271,7 +4271,7 @@ test "a reservation that can never fit is named at start, with the setting and t
     var floor = try fitPool(tmp.dir, &tmp.sub_path, &slots, 4000, .{ .min_available_mb = 4000, .native_per_job_mb = 256 });
     floor.native = true;
     try std.testing.expectEqualStrings("RUNNER_MIN_MEM_AVAILABLE_MB", floor.misfit().?.floor_setting);
-    // The Dagger pool's setting.
+    // A pool that is not native (only tests make one now): its setting.
     var dagger = try fitPool(tmp.dir, &tmp.sub_path, &slots, 2000, .{});
     try std.testing.expectEqualStrings("RUNNER_MEM_PER_JOB_MB", dagger.misfit().?.setting);
     // The defaults fit anywhere that runs jobs at all, and the gate off (0) never is a misfit.

@@ -1,6 +1,6 @@
 //! The runner's main flow (DESIGN §6): register a JIT runner, open a broker session, wait for one
-//! job, acquire it, execute it through Dagger, report the result, and start over with a new
-//! registration (`serve`), or exit after one job with `--once`.
+//! job, acquire it, run its steps natively (`steps.zig`), report the result, and start over with a
+//! new registration (`serve`), or exit after one job with `--once`.
 const std = @import("std");
 const Config = @import("config.zig").Config;
 const jitconfig = @import("github/jitconfig.zig");
@@ -91,7 +91,7 @@ pub const Cycle = union(enum) {
 };
 
 /// Runs `n` runners in this process as concurrent tasks (`std.Io.Group`), each serving jobs one
-/// after another (`serve`) with its own registrations, memory per job and Dagger session per job.
+/// after another (`serve`) with its own registrations and memory per job.
 /// They share the configuration, the log sinks and the database connection (all safe to share).
 /// Returns once every runner has stopped: the most severe exit code among them.
 pub fn pool(c: Runner, n: u32) !Exit {
@@ -1615,8 +1615,6 @@ test "the pool logs what it trusts once at startup, and warns when prod trusts e
         "trusting refs refs/heads/main,refs/tags/v* and events push,workflow_dispatch",
     ));
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "WARNING") == null);
-    // There is no Dagger to put in steps any more, so the pool says nothing of it.
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "Dagger in steps") == null);
 
     w.end = 0;
     cfg.trusted_refs = "";
