@@ -7,8 +7,8 @@
 #   2. Zig, from install-zig.sh: pinned, checked against ziglang.org's published checksum
 #   3. `zig build -Doptimize=ReleaseSafe` in runner/, the README's own command
 #   4. the native tests as root, ZIG_RUNNER_REQUIRE_NATIVE=1 (CI's "Native tests as root", both parts)
-#   5. a real job through the built binary: `--exec-job` on a saved job, native backend, no Dagger
-#      engine, so it needs no credentials, no Docker and no GitHub (it pulls ubuntu:24.04 itself)
+#   5. a real job through the built binary: `--exec-job` on a saved job, run natively, so it needs
+#      no credentials, no Docker and no GitHub (it pulls ubuntu:24.04 itself)
 #   6. optionally, a runner registered with GitHub (below)
 #
 # Run it as root, from a checkout of the commit to test (`git clone` it first, so it is the clean
@@ -19,7 +19,7 @@
 # Settings:
 #   FRESH_INSTALL_WORK        where the Zig tarball and the job's files go (default /var/tmp/zig-runner-fresh)
 #   FRESH_INSTALL_STORE       the native store (default /var/lib/zig-runner-fresh/store). Keep it under
-#                             root-owned directories, or the job stage falls back to Dagger and fails.
+#                             root-owned directories, or the job fails in "Set up job".
 #   FRESH_INSTALL_SKIP_TESTS  1: skip step 4 (the build and the job still run)
 #   FRESH_INSTALL_LIFT_APPARMOR
 #                             1: set kernel.apparmor_restrict_unprivileged_userns=0 for the run and
@@ -116,8 +116,8 @@ do_tests() {
 }
 
 # The job a runner is handed (an `acquirejob` response), as small as one can be: two script steps.
-# The github context is a push to main, which the trust settings below vouch for, so the steps run
-# in the native sandbox and not (as an untrusted job would) in Dagger.
+# The github context is a push to main, which the trust settings below vouch for, so the job is a
+# trusted one.
 write_job() {
 	cat >"$work/job.json" <<'JSON'
 {"plan":{"planId":"fresh-install"},"jobId":"fresh-install",
@@ -135,7 +135,7 @@ JSON
 do_job() {
 	write_job
 	mkdir -p "$store"
-	# The trust a runner needs to run a job natively (docs/native-backend.md), and the store:
+	# The trust settings that vouch for the job (docs/native-backend.md), and the store:
 	# RUNNER_NATIVE_STORE keeps the pulled image and layers under root-owned directories.
 	env RUNNER_NATIVE_STORE="$store" \
 		RUNNER_TRUSTED_REFS=refs/heads/main RUNNER_TRUSTED_EVENTS=push \
