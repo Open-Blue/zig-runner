@@ -15,7 +15,6 @@ const Secrets = @import("../steps.zig").Secrets;
 const Options = @import("../steps.zig").Options;
 const StepResult = @import("../steps.zig").StepResult;
 const Result = @import("../steps.zig").Result;
-const run = @import("../steps.zig").run;
 const containsSecret = @import("../steps.zig").containsSecret;
 const logSteps = @import("../steps.zig").logSteps;
 const finish = @import("../steps.zig").finish;

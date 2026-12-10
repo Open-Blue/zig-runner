@@ -52,7 +52,6 @@ const proc_stats = @import("proc_stats.zig");
 const std = @import("std");
 const logfmt = @import("logfmt.zig");
 const priority = @import("priority.zig");
-const builtin = @import("builtin");
 
 /// The thresholds (`RUNNER_MIN_MEM_AVAILABLE_MB` and the rest, see deploy/runner.env.example). 0
 /// turns a check off.
