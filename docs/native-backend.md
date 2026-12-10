@@ -159,7 +159,8 @@ step before it kills it (#379), as GitHub's runner does (`ProcessInvoker.cs`: SI
 
 #### Rootless
 
-Rootless is for tests and the laptop, off unless `RUNNER_NATIVE_ROOTLESS=1`. A user namespace maps
+Rootless is for tests and the laptop, off unless `RUNNER_NATIVE_ROOTLESS=1`: without it, a runner
+that is not root refuses to start, saying why. A user namespace maps
 the runner's user to root, with overlay's `userxattr` (Linux 5.11). Only one id is mapped and steps
 share the host's network, so `services:`, `ports:`, non-root image users and the provisioned default
 image fail the job ("What native does not run yet"). Per-job cgroups need a delegated cgroup:
