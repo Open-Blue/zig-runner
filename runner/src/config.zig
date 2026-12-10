@@ -3,7 +3,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const zig_release = @import("zig_release.zig");
 const pg = @import("pg.zig");
-const engine = @import("engine.zig");
 const admission = @import("admission.zig");
 const trust = @import("trust.zig");
 const app = @import("github/app.zig");
@@ -42,16 +41,8 @@ pub const Platform = enum { github, gitea, forgejo };
 /// Who steps run as in the default image: `runner` (uid 1001, passwordless sudo), as on GitHub's
 /// hosted runners, or root.
 pub const StepUser = enum { runner, root };
-/// How jobs reached the Dagger engine. The Dagger backend is gone: every runner is `none` (no
-/// engine is started, waited for or watched, and a job native cannot run fails at once,
-/// `job_steps.Options.engineless`). `direct` and `cli` remain only for the Dagger code still to be
-/// removed, which nothing reaches (`Config.load` refuses them).
-pub const EngineMode = enum { direct, cli, none };
-/// What runs a job's steps: the runner itself (docs/native-backend.md). `dagger` remains only for
-/// the Dagger code still to be removed, which nothing reaches (`Config.load` refuses it).
-pub const StepBackend = enum { dagger, native };
 /// The Zig release a Zig global-cache seed is built with (`RUNNER_ZIG_SEED=<version>=<sha256>`):
-/// its version and the sha256 of its tarball for the engine host's architecture, from
+/// its version and the sha256 of its tarball for the machine's architecture, from
 /// https://ziglang.org/download/index.json.
 pub const ZigSeed = struct { version: []const u8, sha256: []const u8 };
 /// A GitHub App the runner authenticates as to manage its registrations, in place of `GH_TOKEN`
@@ -104,28 +95,14 @@ pub const Config = struct {
     name_prefix: []const u8 = "zig",
     /// Absent means "log to stdout only" (StdoutSink).
     database_url: ?[]const u8 = null,
-    dagger_cmd: []const u8 = "dagger",
     /// Base image for jobs. The default (pinned by digest; its bare name means the same) gets git,
-    /// curl and CA certificates installed (cached by Dagger); a custom image is used as is.
+    /// curl and CA certificates installed (kept in the native store); a custom image is used as is.
     image: []const u8 = @import("steps.zig").default_image,
     log_flush_lines: u32 = 200,
     log_flush_ms: u32 = 500,
     /// What runs JavaScript actions (`runs.using: node*`). Bun by default; Node for exact Node
     /// behaviour.
     js_runtime: JsRuntime = .bun,
-    /// `none` for every runner (`load`): `RUNNER_ENGINE` is a removed setting (`daggerSetting`).
-    /// The default is for the Dagger code's own tests, until that code goes.
-    engine: EngineMode = .direct,
-    /// The engine container `direct` sessions run `buildctl dial-stdio` in.
-    engine_container: []const u8 = "dagger-engine-v0.21.10",
-    /// The engine's own listener (`tcp://host:port`, `unix:///path`) for `direct` sessions, reached
-    /// without the Docker API; empty to go through `engine_container`.
-    engine_host: []const u8 = "",
-    /// Seconds a step's query may go on with nothing at all heard from the engine (no health
-    /// check, no answer, no log line) before its session is aborted and the step failed
-    /// (`engine.Session.watch`, #100). 0 turns it off. Ten minutes: a swapping engine answers
-    /// late, not that late.
-    engine_silence_timeout_secs: u32 = 600,
     /// Seconds between the health lines in the log (`admission.Admission.heartbeat`), said only
     /// while a job runs or waits. 0 turns them off.
     health_interval_secs: u32 = 60,
@@ -134,16 +111,12 @@ pub const Config = struct {
     health_idle_interval_secs: u32 = 900,
     /// The Docker API socket (from DOCKER_HOST when it is `unix://`).
     docker_socket: []const u8 = "/var/run/docker.sock",
-    /// False for every runner: `RUNNER_DAGGER_NESTING` (`dagger call` in a step, through the job's
-    /// Dagger engine) is a removed setting, as there is no engine (`daggerNesting`).
-    dagger_nesting: bool = false,
-    /// Mount persistent Dagger cache volumes at package managers' cache directories in every job.
+    /// Mount persistent cache volumes at package managers' cache directories in every job.
     package_caches: bool = true,
     /// Check the tool cache's trees in "Set up job", before any step can write there, from lists
     /// kept in a volume no step mounts, and hand steps their digests (ZIG_RUNNER_TOOL_TREES), so a
     /// script that pins a tree's digest (install-zig.sh) need not read the tree again: 10-19 s of
-    /// razorbill's Install Zig under load. Only in jobs without `dagger_nesting`, whose steps
-    /// cannot reach the lists' volume (`set_up.verifyToolTrees`).
+    /// razorbill's Install Zig under load.
     tool_trees: bool = true,
     /// Pull the default image already provisioned (`steps/provisioned.zig`, from ghcr.io) instead
     /// of running `apt-get install` in it, when this build pins one; any failure to pull provisions
@@ -163,9 +136,6 @@ pub const Config = struct {
     step_cache: bool = true,
     /// Who steps run as in the default image (`RUNNER_STEP_USER`).
     step_user: StepUser = .runner,
-    /// `native` for every runner (`load`): `RUNNER_BACKEND` is a removed setting (`daggerSetting`).
-    /// The default is for the Dagger code's own tests, until that code goes.
-    backend: StepBackend = .dagger,
     /// The native backend's rootfs, the default image provisioned, used instead of pulling and
     /// provisioning it natively (`RUNNER_NATIVE_ROOTFS`; "" to pull it), and where jobs' layers,
     /// pulled images and provisioned rootfs go (`RUNNER_NATIVE_STORE`; "" for the default,
@@ -173,7 +143,7 @@ pub const Config = struct {
     native_rootfs: []const u8 = "",
     native_store: []const u8 = "",
     /// Native steps on a runner that is not root (`RUNNER_NATIVE_ROOTLESS`), with only root
-    /// mapped inside (`Backend.Config.rootless`); off, such a runner sends every job to Dagger.
+    /// mapped inside (`Backend.Config.rootless`); off, such a runner cannot run jobs.
     native_rootless: bool = false,
     /// Whether a native job's last layer is renamed into the store before its data is on disk and
     /// made durable in the job's teardown (`RUNNER_NATIVE_DEFER_SYNC`, `Store.defer_sync`); off,
@@ -221,7 +191,7 @@ pub const Config = struct {
     /// (`RUNNER_NATIVE_PORT_IDLE_TIMEOUT`, `native/forward.zig`); 0 never closes one for that.
     native_port_idle_timeout: u64 = 300,
     /// The ports of the runner's own endpoints, which no job publishes (`publish.reservedPorts`),
-    /// as `main.zig` found them: its database's, and a `tcp://` engine or Docker host's.
+    /// as `main.zig` found them: its database's, and a `tcp://` Docker host's.
     native_reserved_ports: ?[]const u16 = null,
     /// The host directories a native job container's `volumes:` may bind, colon- or
     /// comma-separated (`RUNNER_NATIVE_HOST_PATHS`, `native/host_paths.zig`); empty, the default,
@@ -269,9 +239,6 @@ pub const Config = struct {
     native_hashfiles_memory_mb: ?u32 = null,
     native_hashfiles_timeout_s: u32 = 120,
 
-    /// Experimental: key the steps after one that always runs on what it produced rather than on
-    /// the step itself (see `job_steps.Options.output_keys`).
-    output_keys: bool = false,
     /// Give a step that did not name a run-specific value (`GITHUB_SHA`, `GITHUB_RUN_ID`, the
     /// actor, the refs) a constant instead of the real one, so that a step which reads one
     /// indirectly cannot be replayed with an earlier run's value. On by default, and a deliberate
@@ -294,7 +261,7 @@ pub const Config = struct {
     /// Keep Zig's local cache (`.zig-cache`) between jobs, in a cache volume of its own: about 1.2 s
     /// off every `zig build test` of zig-runner itself, and 4-6 s when the previous build of the
     /// repository had the same source. Off by default: Zig never removes anything from that cache,
-    /// so it grows by about 50 MB for every source version built, until the engine collects it.
+    /// so it grows by about 50 MB for every source version built.
     zig_local_cache: bool = false,
     /// With `zig_local_cache`, the size in MB past which Zig's local cache starts over, whole, in a
     /// new generation of its volume (`set_up.zig`, `zig_local_roll_script`): Zig grows it by about
@@ -327,23 +294,13 @@ pub const Config = struct {
     /// Where the seeds live once the runner runs jobs: the configured ones, and the tool caches'
     /// Zig versions as they are found and verified (set by `main`; null with `zig_seed`).
     zig_seed_registry: ?*zig_release.Registry = null,
-    /// Build the default image's provisioned base container, and the Zig cache seed, in the
-    /// background when the runner starts and when the engine comes back after a restart (its
-    /// cache may be wiped then), so the first job does not spend 27-40 s, and the seed's 104 s,
-    /// in "Set up job" (`loop.Warmer`). Direct engines only (not `RUNNER_ENGINE=cli`).
+    /// Warm the native store (the default image's provisioned rootfs) in the background when the
+    /// runner starts, so the first job does not spend that in "Set up job" (`loop.Warmer`).
     prewarm: bool = true,
     /// `RUNNER_PREWARM=before-listen`: with `prewarm`, the native store's warm finishes (or fails,
     /// or runs out of `loop.Warmer.before_listen_max_ms_default`) before any runner registers and
-    /// polls, so a machine added to a pool takes jobs only once warm. The engine's warm stays in
-    /// the background.
+    /// polls, so a machine added to a pool takes jobs only once warm.
     prewarm_before_listen: bool = false,
-    /// Output keys cost two walks of the job's filesystem, whatever the step changed: 25 s on a
-    /// large checkout against 1 s on a small one (STUDY.md §3.6). When a job spends longer than
-    /// this on them, later jobs for that repository skip them until the runner restarts. 0 never
-    /// skips.
-    output_keys_max_ms: u32 = 10_000,
-    /// With output keys: days a stored output may go unused before it is removed.
-    output_keys_days: u32 = 7,
     /// Refs a job must come from to run here, comma-separated, a trailing `*` matching any rest
     /// (`refs/heads/main,refs/tags/v*`): the run's ref and its workflow file's. Empty runs no job;
     /// `*` trusts every ref, only on a machine untrusted workflows may reach (see `trust.zig`).
@@ -368,10 +325,6 @@ pub const Config = struct {
     /// A root runner's gate counts what the other pools of the machine have reserved
     /// (`admission.Budget`).
     shared_memory_budget: bool = true,
-    /// The engine container's cgroup directory, whose memory cap the gate holds on too
-    /// (`admission.Engine`, #142). Empty: found from `engine_host`'s unix socket; `none`: not
-    /// looked for.
-    engine_cgroup: []const u8 = "",
     /// Seconds a running job may go on after a stop signal before the runner cancels it, as GitHub
     /// cancels one: its step stopped, `if: always()` steps and post scripts still run, the job
     /// reported cancelled. An update restarts the runner (docs/OPERATIONS.md) and expects jobs
@@ -476,8 +429,7 @@ pub const Config = struct {
             .token = nonEmpty(environ.get("GH_TOKEN")),
             .scope = environ.get("GH_SCOPE"),
         };
-        // Native, with no engine: the only way a runner runs since the Dagger backend went.
-        var c: Config = .{ .gh_token = "", .scope = undefined, .backend = .native, .engine = .none };
+        var c: Config = .{ .gh_token = "", .scope = undefined };
         try c.fromEnviron(environ);
 
         var i: usize = 1; // args[0] is the program name
@@ -584,16 +536,16 @@ pub const Config = struct {
         if (environ.get("RUNNER_GROUP_ID")) |v| c.runner_group_id = try num(u64, v);
         if (environ.get("RUNNER_NAME_PREFIX")) |v| c.name_prefix = v;
         if (environ.get("DATABASE_URL")) |v| c.database_url = v;
-        if (environ.get("DAGGER_CMD")) |v| c.dagger_cmd = v;
+        if (environ.get("DAGGER_CMD")) |v| daggerIgnored("DAGGER_CMD", v);
         if (environ.get("RUNNER_IMAGE")) |v| c.image = v;
         if (environ.get("LOG_FLUSH_LINES")) |v| c.log_flush_lines = try num(u32, v);
         if (environ.get("LOG_FLUSH_MS")) |v| c.log_flush_ms = try num(u32, v);
         if (environ.get("RUNNER_JS_RUNTIME")) |v| c.js_runtime = try jsRuntime(v);
         if (environ.get("RUNNER_ENGINE")) |v| try daggerSetting("RUNNER_ENGINE", v, "none");
-        if (environ.get("RUNNER_ENGINE_CONTAINER")) |v| c.engine_container = v;
-        if (environ.get("RUNNER_ENGINE_HOST")) |v| c.engine_host = v;
+        if (environ.get("RUNNER_ENGINE_CONTAINER")) |v| daggerIgnored("RUNNER_ENGINE_CONTAINER", v);
+        if (environ.get("RUNNER_ENGINE_HOST")) |v| daggerIgnored("RUNNER_ENGINE_HOST", v);
         if (environ.get("RUNNER_ENGINE_SILENCE_TIMEOUT")) |v|
-            c.engine_silence_timeout_secs = try secs(v);
+            daggerIgnored("RUNNER_ENGINE_SILENCE_TIMEOUT", v);
         if (environ.get("RUNNER_HEALTH_INTERVAL")) |v| c.health_interval_secs = try secs(v);
         if (environ.get("RUNNER_HEALTH_IDLE_INTERVAL")) |v| c.health_idle_interval_secs = try secs(v);
         if (environ.get("DOCKER_HOST")) |v| if (std.mem.startsWith(u8, v, "unix://")) {
@@ -641,7 +593,7 @@ pub const Config = struct {
         if (environ.get("RUNNER_NATIVE_HASHFILES_TIMEOUT_S")) |v|
             c.native_hashfiles_timeout_s = try num(u32, v);
 
-        if (environ.get("RUNNER_OUTPUT_KEYS")) |v| c.output_keys = try boolean(v);
+        if (environ.get("RUNNER_OUTPUT_KEYS")) |v| daggerIgnored("RUNNER_OUTPUT_KEYS", v);
         if (environ.get("RUNNER_ENFORCE_VOLATILE")) |v| c.enforce_volatile = try boolean(v);
         if (environ.get("RUNNER_LOG_SPOOL_DIR")) |v| c.log_spool_dir = v;
         if (environ.get("RUNNER_UV_ENV_IN_CACHE")) |v| c.uv_env_in_cache = try boolean(v);
@@ -652,8 +604,8 @@ pub const Config = struct {
         if (environ.get("RUNNER_ZIG_SEED")) |v| c.zig_seed = try zigSeed(v);
         if (environ.get("RUNNER_ZIG_SEED_VERSIONS")) |v| c.zig_seed_versions = v;
         if (environ.get("RUNNER_PREWARM")) |v| try c.setPrewarm(v);
-        if (environ.get("RUNNER_OUTPUT_KEYS_MAX_MS")) |v| c.output_keys_max_ms = try millis(v);
-        if (environ.get("RUNNER_OUTPUT_KEYS_DAYS")) |v| c.output_keys_days = try count(v);
+        if (environ.get("RUNNER_OUTPUT_KEYS_MAX_MS")) |v| daggerIgnored("RUNNER_OUTPUT_KEYS_MAX_MS", v);
+        if (environ.get("RUNNER_OUTPUT_KEYS_DAYS")) |v| daggerIgnored("RUNNER_OUTPUT_KEYS_DAYS", v);
         if (environ.get("RUNNER_ONCE")) |v| c.once = try boolean(v);
         if (environ.get("RUNNER_COUNT")) |v| c.runners = try count(v);
         if (environ.get("RUNNER_ADMISSION")) |v| c.admission = try boolean(v);
@@ -668,7 +620,7 @@ pub const Config = struct {
         if (environ.get("RUNNER_MAX_MEM_PRESSURE")) |v| l.max_pressure = try percent(v);
         if (environ.get("RUNNER_MAX_SWAP_GROWTH_MB")) |v| l.max_swap_growth_mb = try num(u32, v);
         if (environ.get("RUNNER_MIN_ENGINE_HEADROOM_MB")) |v|
-            l.min_engine_headroom_mb = try num(u32, v);
+            daggerIgnored("RUNNER_MIN_ENGINE_HEADROOM_MB", v);
         const pr = &l.priority;
         if (environ.get("RUNNER_PRIORITY_POLICY")) |v| c.priority_policy = v;
         if (environ.get("RUNNER_PRIORITY_DEFAULT")) |v| pr.default = try level(v);
@@ -677,7 +629,7 @@ pub const Config = struct {
         if (environ.get("RUNNER_PRIORITY_FREEZE")) |v| pr.freeze = try boolean(v);
         if (environ.get("RUNNER_PRIORITY_FREEZE_PRESSURE")) |v| pr.freeze_pressure = try percent(v) * 100;
         if (environ.get("RUNNER_PRIORITY_FREEZE_MAX_SECS")) |v| pr.freeze_max_ms = try secs(v) *| std.time.ms_per_s;
-        if (environ.get("RUNNER_ENGINE_CGROUP")) |v| c.engine_cgroup = v;
+        if (environ.get("RUNNER_ENGINE_CGROUP")) |v| daggerIgnored("RUNNER_ENGINE_CGROUP", v);
         if (environ.get("RUNNER_STOP_GRACE_SECS")) |v| c.stop_grace_secs = try secs(v);
         if (environ.get("RUNNER_TRUSTED_REFS")) |v| c.trusted_refs = v;
         if (environ.get("RUNNER_TRUSTED_EVENTS")) |v| c.trusted_events = v;
@@ -713,15 +665,15 @@ pub const Config = struct {
         else if (eq(key, "group-id")) c.runner_group_id = try num(u64, val) //
         else if (eq(key, "name-prefix")) c.name_prefix = val //
         else if (eq(key, "database-url")) c.database_url = val //
-        else if (eq(key, "dagger-cmd")) c.dagger_cmd = val //
+        else if (eq(key, "dagger-cmd")) daggerIgnored("--dagger-cmd", val) //
         else if (eq(key, "image")) c.image = val //
         else if (eq(key, "log-flush-lines")) c.log_flush_lines = try num(u32, val) //
         else if (eq(key, "log-flush-ms")) c.log_flush_ms = try num(u32, val) //
         else if (eq(key, "js-runtime")) c.js_runtime = try jsRuntime(val) //
         else if (eq(key, "engine")) try daggerSetting("--engine", val, "none") //
-        else if (eq(key, "engine-container")) c.engine_container = val //
-        else if (eq(key, "engine-host")) c.engine_host = val //
-        else if (eq(key, "engine-silence-timeout")) c.engine_silence_timeout_secs = try secs(val) //
+        else if (eq(key, "engine-container")) daggerIgnored("--engine-container", val) //
+        else if (eq(key, "engine-host")) daggerIgnored("--engine-host", val) //
+        else if (eq(key, "engine-silence-timeout")) daggerIgnored("--engine-silence-timeout", val) //
         else if (eq(key, "health-interval")) c.health_interval_secs = try secs(val) //
         else if (eq(key, "health-idle-interval")) c.health_idle_interval_secs = try secs(val) //
         else if (eq(key, "dagger-nesting")) try daggerNesting("--dagger-nesting", val) //
@@ -770,11 +722,11 @@ pub const Config = struct {
         else if (eq(key, "zig-seed")) c.zig_seed = try zigSeed(val) //
         else if (eq(key, "zig-seed-versions")) c.zig_seed_versions = val //
         else if (eq(key, "prewarm")) try c.setPrewarm(val) //
-        else if (eq(key, "output-keys-max-ms")) c.output_keys_max_ms = try millis(val) //
+        else if (eq(key, "output-keys-max-ms")) daggerIgnored("--output-keys-max-ms", val) //
         else if (eq(key, "log-spool-dir")) c.log_spool_dir = val //
         else if (eq(key, "enforce-volatile")) c.enforce_volatile = try boolean(val) //
-        else if (eq(key, "output-keys")) c.output_keys = try boolean(val) //
-        else if (eq(key, "output-keys-days")) c.output_keys_days = try count(val) //
+        else if (eq(key, "output-keys")) daggerIgnored("--output-keys", val) //
+        else if (eq(key, "output-keys-days")) daggerIgnored("--output-keys-days", val) //
         else if (eq(key, "runners")) c.runners = try count(val) //
         else if (eq(key, "admission")) c.admission = try boolean(val) //
         else if (eq(key, "shared-memory-budget")) c.shared_memory_budget = try boolean(val) //
@@ -784,7 +736,7 @@ pub const Config = struct {
         else if (eq(key, "mem-margin-percent")) l.margin_percent = try percent(val) //
         else if (eq(key, "max-mem-pressure")) l.max_pressure = try percent(val) //
         else if (eq(key, "max-swap-growth-mb")) l.max_swap_growth_mb = try num(u32, val) //
-        else if (eq(key, "min-engine-headroom-mb")) l.min_engine_headroom_mb = try num(u32, val) //
+        else if (eq(key, "min-engine-headroom-mb")) daggerIgnored("--min-engine-headroom-mb", val) //
         else if (eq(key, "priority-policy")) c.priority_policy = val //
         else if (eq(key, "priority-default")) l.priority.default = try level(val) //
         else if (eq(key, "priority-env-max")) l.priority.env_max = try level(val) //
@@ -792,7 +744,7 @@ pub const Config = struct {
         else if (eq(key, "priority-freeze")) l.priority.freeze = try boolean(val) //
         else if (eq(key, "priority-freeze-pressure")) l.priority.freeze_pressure = try percent(val) * 100 //
         else if (eq(key, "priority-freeze-max-secs")) l.priority.freeze_max_ms = try secs(val) *| std.time.ms_per_s //
-        else if (eq(key, "engine-cgroup")) c.engine_cgroup = val //
+        else if (eq(key, "engine-cgroup")) daggerIgnored("--engine-cgroup", val) //
         else if (eq(key, "stop-grace-secs")) c.stop_grace_secs = try secs(val) //
         else if (eq(key, "trusted-refs")) c.trusted_refs = val //
         else if (eq(key, "trusted-events")) c.trusted_events = val //
@@ -873,6 +825,14 @@ pub const Config = struct {
             "gone; the setting can be removed", .{ name, val });
     }
 
+    /// A setting only the Dagger backend read (its engine, its output keys, the admission gate's
+    /// hold on the engine's memory): ignored, with a warning to remove it, as it changes nothing
+    /// a native runner does (unlike `daggerSetting`'s, which would change what runs).
+    fn daggerIgnored(name: []const u8, val: []const u8) void {
+        std.log.warn("config: {s}={s} was a setting of the Dagger backend, which is gone; it is " ++
+            "ignored and can be removed", .{ name, val });
+    }
+
     fn minFree(s: []const u8) error{InvalidNativeMinFree}!u8 {
         const n = std.fmt.parseInt(u8, s, 10) catch return error.InvalidNativeMinFree;
         return if (n <= 100) n else error.InvalidNativeMinFree;
@@ -928,36 +888,7 @@ pub const Config = struct {
         return std.fmt.parseInt(T, s, 10) catch error.InvalidNumber;
     }
 
-    /// How jobs reach the engine, for `job_steps.Options.engine`: null means a `dagger run` child.
-    pub fn engineEndpoint(c: *const Config) ?engine.Endpoint {
-        return switch (c.engine) {
-            .direct => .{
-                .host = c.engine_host,
-                .docker_socket = c.docker_socket,
-                .container = c.engine_container,
-                .silence_timeout = if (c.engine_silence_timeout_secs == 0)
-                    null
-                else
-                    .fromSeconds(c.engine_silence_timeout_secs),
-            },
-            .cli, .none => null,
-        };
-    }
-
-    /// No Dagger engine to start, wait for or watch: every runner `load` makes.
-    pub fn engineless(c: *const Config) bool {
-        return c.engine == .none;
-    }
-
-    const max_millis = std.time.ms_per_hour;
     const max_count = 1024;
-
-    /// Milliseconds, up to an hour; 0 turns the limit off.
-    fn millis(s: []const u8) error{InvalidNumber}!u32 {
-        const n = try num(u32, s);
-        if (n > max_millis) return error.InvalidNumber;
-        return n;
-    }
 
     /// Seconds, up to a day.
     fn secs(s: []const u8) error{InvalidNumber}!u32 {
@@ -1038,19 +969,6 @@ test "DOCKER_HOST" {
     try std.testing.expectEqualStrings("/run/user/1000/docker.sock", (try Config.load(&env, &.{"runner"})).docker_socket);
 }
 
-test "every runner is native, with no engine to reach" {
-    var env: std.process.Environ.Map = .init(std.testing.allocator);
-    defer env.deinit();
-    try env.put("GH_TOKEN", "t");
-    try env.put("GH_SCOPE", "o/r");
-    const c = try Config.load(&env, &.{"runner"});
-    try std.testing.expectEqual(StepBackend.native, c.backend);
-    try std.testing.expectEqual(EngineMode.none, c.engine);
-    try std.testing.expect(c.engineless());
-    try std.testing.expect(c.engineEndpoint() == null);
-    try std.testing.expect(!c.dagger_nesting);
-}
-
 test "Dagger's settings: what the runner does anyway is taken, anything else refused" {
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
@@ -1060,9 +978,7 @@ test "Dagger's settings: what the runner does anyway is taken, anything else ref
     try env.put("RUNNER_BACKEND", "native");
     try env.put("RUNNER_ENGINE", "none");
     try env.put("RUNNER_DAGGER_NESTING", "false");
-    const kept = try Config.load(&env, &.{ "runner", "--backend=native", "--engine=none", "--dagger-nesting=0" });
-    try std.testing.expect(kept.engineless());
-    try std.testing.expectEqual(StepBackend.native, kept.backend);
+    _ = try Config.load(&env, &.{ "runner", "--backend=native", "--engine=none", "--dagger-nesting=0" });
     // A pool set up for Dagger stops at start, rather than running its jobs natively unasked.
     for ([_][2][]const u8{
         .{ "RUNNER_BACKEND", "dagger" },
@@ -1129,20 +1045,26 @@ test "enforce_volatile: on by default, the variable turns it off, the flag overr
     try std.testing.expect((try Config.load(&env, &.{ "runner", "--enforce-volatile=true" })).enforce_volatile);
 }
 
-test "the output-keys limit: milliseconds, and 0 turns it off" {
+test "the Dagger backend's other settings are ignored, whatever their value" {
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
     try env.put("GH_TOKEN", "t");
     try env.put("GH_SCOPE", "o/r");
-    try std.testing.expectEqual(@as(u32, 10_000), (try Config.load(&env, &.{"runner"})).output_keys_max_ms);
-    try env.put("RUNNER_OUTPUT_KEYS_MAX_MS", "0");
-    try std.testing.expectEqual(@as(u32, 0), (try Config.load(&env, &.{"runner"})).output_keys_max_ms);
-    try env.put("RUNNER_OUTPUT_KEYS_MAX_MS", "4000000"); // over an hour
-    try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{"runner"}));
-    // The variable is read before the flags, so a bad one fails whatever the flags say; with a good
-    // one, the flag wins.
-    try env.put("RUNNER_OUTPUT_KEYS_MAX_MS", "9000");
-    try std.testing.expectEqual(@as(u32, 2500), (try Config.load(&env, &.{ "runner", "--output-keys-max-ms=2500" })).output_keys_max_ms);
+    const plain = try Config.load(&env, &.{"runner"});
+    // Nothing a native runner does depends on them, so a pool's old settings do not stop it, even
+    // a value they would once have refused.
+    for ([_][]const u8{
+        "DAGGER_CMD",                    "RUNNER_ENGINE_CONTAINER",       "RUNNER_ENGINE_HOST",
+        "RUNNER_ENGINE_SILENCE_TIMEOUT", "RUNNER_OUTPUT_KEYS",            "RUNNER_OUTPUT_KEYS_MAX_MS",
+        "RUNNER_OUTPUT_KEYS_DAYS",       "RUNNER_MIN_ENGINE_HEADROOM_MB", "RUNNER_ENGINE_CGROUP",
+    }) |name| try env.put(name, "not a number");
+    const c = try Config.load(&env, &.{
+        "runner",                 "--dagger-cmd=x",             "--engine-container=x",
+        "--engine-host=x",        "--engine-silence-timeout=x", "--output-keys=x",
+        "--output-keys-max-ms=x", "--output-keys-days=x",       "--min-engine-headroom-mb=x",
+        "--engine-cgroup=x",
+    });
+    try std.testing.expectEqual(plain.admission_limits, c.admission_limits);
 }
 
 test "the stop grace: ten minutes by default, in seconds, 0 for none, at most a day" {
@@ -1537,27 +1459,17 @@ test "the memory gate is on by default, with limits from the environment or flag
     try env.put("RUNNER_MAX_MEM_PRESSURE", "20");
     try env.put("RUNNER_MEM_MARGIN_PERCENT", "15");
     try env.put("RUNNER_MAX_SWAP_GROWTH_MB", "128");
-    try env.put("RUNNER_MIN_ENGINE_HEADROOM_MB", "512");
-    const scope = "/sys/fs/cgroup/system.slice/docker-e.scope";
-    try env.put("RUNNER_ENGINE_CGROUP", scope);
     const set = try Config.load(&env, &.{ "runner", "--max-mem-pressure=5" });
     try std.testing.expectEqual(admission.Limits{
         .min_available_mb = 2048,
         .per_job_mb = 0,
         .max_pressure = 5,
         .max_swap_growth_mb = 128,
-        .min_engine_headroom_mb = 512,
         .native_per_job_mb = 128,
         .margin_percent = 15,
     }, set.admission_limits);
     const native = try Config.load(&env, &.{ "runner", "--native-mem-per-job-mb=0" });
     try std.testing.expectEqual(@as(u32, 0), native.admission_limits.native_per_job_mb);
-    try std.testing.expectEqualStrings(scope, set.engine_cgroup);
-    const flags = try Config.load(&env, &.{
-        "runner", "--engine-cgroup=none", "--min-engine-headroom-mb=0",
-    });
-    try std.testing.expectEqualStrings("none", flags.engine_cgroup);
-    try std.testing.expectEqual(@as(u32, 0), flags.admission_limits.min_engine_headroom_mb);
     try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{ "runner", "--max-mem-pressure=101" }));
     try env.put("RUNNER_ADMISSION", "false");
     try std.testing.expect(!(try Config.load(&env, &.{"runner"})).admission);
