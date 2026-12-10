@@ -137,12 +137,12 @@ pub fn start(b: *Backend, x: *Exec) !bool {
     }) catch {};
     ev.diag = "";
     const sc = try ev.scope(&.{});
-    // A `container:` job's image, pulled for the job's base (P3): said here, as on Dagger.
-    if (x.job.container) |jc| {
-        if (!try x.pullJobContainer(ls, jc)) {
+    // A `container:` job's image, pulled for the job's base (P3): said here.
+    if (x.job.container != null) {
+        x.pullJobContainer(ls) catch |e| {
             ok = false;
-            return false;
-        }
+            return e;
+        };
         if (x.job.services.len == 0) return true;
     }
     var names: std.ArrayList([]const u8) = .empty;
@@ -472,8 +472,6 @@ test "the services' names in the job's hosts file: the loopback, and only names 
 
 // --- tests ---
 
-const job_steps = @import("../steps.zig");
-const engine = @import("../engine.zig");
 const testStep = @import("../steps/testing.zig").testStep;
 const testJob = @import("../steps/testing.zig").testJob;
 
@@ -1033,68 +1031,4 @@ test "native services: the image directory's one tag of a name is the test's" {
     try std.testing.expectEqualStrings("postgres:19-alpine", try storedTag(a.allocator(), path, "postgres"));
     try std.testing.expectEqualStrings("redis:8-alpine", try storedTag(a.allocator(), path, "redis"));
     try std.testing.expectError(error.TestUnexpectedResult, storedTag(a.allocator(), path, "mysql"));
-}
-
-test "native services: Initialize containers against Dagger's (ZIG_RUNNER_MEASURE_SERVICES)" {
-    // A measurement for docs/native-backend.md, run by hand: the same job, with one service
-    // (traefik/whoami, which listens on WHOAMI_PORT_NUMBER and needs no root of its own) waited
-    // for on its port, through both backends, a warm-up each and then `runs` timed. Needs the
-    // image in the store at $ZIG_RUNNER_MEASURE_SERVICES, and for Dagger a v0.21.10 engine
-    // container, reached directly as the deployed runner reaches it (`engine.zig`), named by
-    // $ZIG_RUNNER_MEASURE_ENGINE (by default `engine.default_container`; "" leaves Dagger out).
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const io = std.testing.io;
-    var env = try std.testing.environ.createMap(arena);
-    const dir = env.get("ZIG_RUNNER_MEASURE_SERVICES") orelse return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var cfg = try Backend.testConfig(arena, &tmp);
-    cfg.images = dir;
-    cfg.test_rootless_services = true;
-    const port = try freePort();
-    const port_text = try std.fmt.allocPrint(arena, "{d}", .{port});
-    var job = testJob(&.{testStep("true")});
-    job.services = &.{.{
-        .name = "whoami",
-        .image = .{ .lit = "traefik/whoami:v1.10.3" },
-        .env = &.{.{ .name = "WHOAMI_PORT_NUMBER", .value = .{ .lit = port_text } }},
-        .ports = &.{.{ .lit = port_text }},
-    }};
-    const runs = 5;
-    const container = env.get("ZIG_RUNNER_MEASURE_ENGINE") orelse engine.default_container;
-    for ([_]bool{ true, false }) |native| {
-        if (!native and container.len == 0) continue;
-        var ms: [runs]i64 = undefined;
-        for (0..runs + 1) |i| {
-            var w: std.Io.Writer.Allocating = .init(arena);
-            var log: @import("../sink.zig").LogSink = .{ .stdout = .{ .writer = &w.writer } };
-            const res = try job_steps.run(arena, io, &env, .{
-                .native = if (native) cfg else null,
-                .engine = if (native) null else .{ .container = container },
-                .step_user = .root,
-                .step_cache = false,
-                .package_caches = false,
-                .gpa = std.testing.allocator,
-            }, job, &log);
-            if (!res.succeeded) {
-                std.debug.print("{s}\n", .{w.written()});
-                return error.TestUnexpectedResult;
-            }
-            if (i == 0) continue;
-            for (res.extra) |e| if (e.kind == .initialize) {
-                ms[i - 1] = e.completed_ms - e.started_ms;
-            };
-        }
-        std.mem.sort(i64, &ms, {}, std.sort.asc(i64));
-        std.debug.print("services: Initialize containers on {s}: median {d} ms, " ++
-            "min {d}, max {d} ({d} runs)\n", .{
-            if (native) "native" else "Dagger",
-            ms[runs / 2],
-            ms[0],
-            ms[runs - 1],
-            runs,
-        });
-    }
 }

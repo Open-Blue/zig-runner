@@ -336,7 +336,7 @@ pub fn run(
         .fc_all = .{ .contents = try combined(arena, layer, fc) },
     }, .{}, &answer.writer);
     const data = try std.json.parseFromSliceLeaky(std.json.Value, arena, answer.written(), .{});
-    return try x.collect(num, data, .{ .doc = "", .at = 0 });
+    return try x.collect(num, data);
 }
 
 /// Gives everything the step's layer holds under `shared` (a directory the container shares with
@@ -905,10 +905,9 @@ test "a docker:// step runs natively in its image, with the workspace and file c
     s5.continue_on_error = .{ .lit = "true" };
     const job = testJob(&.{ s1, s2, s3, s4, s5 });
 
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -1033,10 +1032,9 @@ test "on a root runner, what a Docker action writes in the workspace is the runn
         "stat -c 'link %u' /etc/passwd");
     const job = testJob(&.{ s1, s2, s3 });
 
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, io, &env, .{
+    const res = try job_steps.run(arena, io, .{
         .native = cfg,
         .step_user = .runner,
         .gpa = std.testing.allocator,
@@ -1061,7 +1059,7 @@ test "on a root runner, what a Docker action writes in the workspace is the runn
         "echo wrote its output");
     var w2: std.Io.Writer.Allocating = .init(arena);
     var log2: sink.LogSink = .{ .stdout = .{ .writer = &w2.writer } };
-    const res2 = try job_steps.run(arena, io, &env, .{
+    const res2 = try job_steps.run(arena, io, .{
         .native = cfg,
         .step_user = .runner,
         .gpa = std.testing.allocator,
@@ -1119,10 +1117,9 @@ test "a job whose docker:// step never runs stays native, though its image canno
     dead.condition = "false";
     // The step that runs follows, so a job the pre-check leaves to the native backend runs it.
     const job = testJob(&.{ dead, dockerStep("zr-test/tool:1", &.{}) });
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -1235,10 +1232,9 @@ test "on a root runner, a Docker action as the image's USER writes the workspace
             "ls keep-dir | wc -l");
         const job = testJob(&.{ s1, s2, s3 });
 
-        var env: std.process.Environ.Map = .init(arena);
         var w: std.Io.Writer.Allocating = .init(arena);
         var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-        const res = try job_steps.run(arena, io, &env, .{
+        const res = try job_steps.run(arena, io, .{
             .native = cfg,
             .step_user = c.user,
             .gpa = std.testing.allocator,
@@ -1267,7 +1263,7 @@ test "on a root runner, a Docker action as the image's USER writes the workspace
             "echo wrote its output");
         var w2: std.Io.Writer.Allocating = .init(arena);
         var log2: sink.LogSink = .{ .stdout = .{ .writer = &w2.writer } };
-        const res2 = try job_steps.run(arena, io, &env, .{
+        const res2 = try job_steps.run(arena, io, .{
             .native = cfg,
             .step_user = c.user,
             .gpa = std.testing.allocator,

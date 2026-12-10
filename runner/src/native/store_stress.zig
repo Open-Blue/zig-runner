@@ -553,10 +553,9 @@ fn runJob(w: *Worker, arena: Allocator, io: std.Io, n: usize) !void {
     for (steps[0..depth], 1..) |*st, i| st.* = testStep(try stepScript(arena, c[0..i], w.cfg.defer_sync));
     steps[depth] = testStep(try finalScript(arena, c));
 
-    var env: std.process.Environ.Map = .init(arena);
     var out: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &out.writer } };
-    const res = try job_steps.run(arena, io, &env, .{
+    const res = try job_steps.run(arena, io, .{
         .native = w.cfg,
         .step_cache = true,
         .test_ran_marker = try print(arena, "w{d}-{d}", .{ w.index, n }),
@@ -630,13 +629,12 @@ fn runVolumeJob(w: *Worker, arena: Allocator, io: std.Io, n: usize) !void {
     steps[2] = testStep(try print(arena,
         \\: $GITHUB_SHA; sha256sum -c {s}/{s}.sum && echo "@whole {s}"; rm -f {s}/{s}.data
     , .{ cache, nonce, nonce, cache, nonce }));
-    var env: std.process.Environ.Map = .init(arena);
     var out: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &out.writer } };
     var job = testJob(steps);
     // A few, so that some are free when others are not.
     job.github.repository = try print(arena, "o/r{d}", .{n % 3});
-    const res = try job_steps.run(arena, io, &env, .{
+    const res = try job_steps.run(arena, io, .{
         .native = w.cfg,
         .step_cache = false,
         .package_caches = true,

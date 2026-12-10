@@ -957,13 +957,12 @@ test "native checkout in an image with no git: the tarball's tree is the git che
     const check = testStep(tree_listing);
 
     // With git: the old path, and the reference.
-    var env: std.process.Environ.Map = .init(arena);
     var w1: Io.Writer.Allocating = .init(arena);
     var log1: sink.LogSink = .{ .stdout = .{ .writer = &w1.writer } };
     var job1 = testJob(&.{ co, check });
     job1.github.server_url = try std.fmt.allocPrint(arena, "file://{s}", .{ar.root});
     job1.env = &.{.{ .name = "GIT_CONFIG_PARAMETERS", .value = .{ .lit = "'safe.directory=*'" } }};
-    const res1 = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job1, &log1);
+    const res1 = try job_steps.run(arena, io, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job1, &log1);
     try expectSucceeded(res1, w1.written(), 2);
 
     // Without: a `git` that is not found, and the tarball from a server.
@@ -984,7 +983,7 @@ test "native checkout in an image with no git: the tarball's tree is the git che
     var job2 = testJob(&.{ co, check });
     job2.github.server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.port});
     job2.secret_vars = &.{.{ .name = "GITHUB_TOKEN", .value = "tok-123" }};
-    const res2 = try job_steps.run(arena, io, &env, .{ .native = cfg2, .step_user = .root, .gpa = std.testing.allocator }, job2, &log2);
+    const res2 = try job_steps.run(arena, io, .{ .native = cfg2, .step_user = .root, .gpa = std.testing.allocator }, job2, &log2);
     try expectSucceeded(res2, w2.written(), 2);
 
     try std.testing.expect(std.mem.indexOf(u8, w2.written(), "the repository's tarball (the job's image has no git)") != null);
@@ -1033,10 +1032,9 @@ test "a remote action fetched in an image with no git: its archive extracted, th
     const steps = [_]job_mod.Step{usesStep("act", "o", "act", "v1", &v)};
     var job = testJob(&steps);
     job.github.server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.port});
-    var env: std.process.Environ.Map = .init(arena);
     var w: Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    const res = try job_steps.run(arena, io, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
     errdefer std.debug.print("{s}\n", .{w.written()});
     try std.testing.expectEqual(job_steps.Outcome.success, res.steps[0].outcome);
     const text = w.written();
@@ -1076,10 +1074,9 @@ test "an action on a host the workflow names is not downloaded by the runner in 
     steps[0].action.uses.url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{other.port});
     var job = testJob(steps[0..1]);
     job.github.server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{instance.port});
-    var env: std.process.Environ.Map = .init(arena);
     var w: Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    var res = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    var res = try job_steps.run(arena, io, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
     errdefer std.debug.print("{s}\n", .{w.written()});
     try std.testing.expect(res.steps.len == 0 or res.steps[0].outcome != .success);
     try std.testing.expect(std.mem.indexOf(u8, w.written(), "the runner does not fetch other hosts from its own network") != null);
@@ -1090,7 +1087,7 @@ test "an action on a host the workflow names is not downloaded by the runner in 
     w.clearRetainingCapacity();
     job = testJob(steps[1..2]);
     job.github.server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{instance.port});
-    res = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    res = try job_steps.run(arena, io, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
     try std.testing.expectEqual(job_steps.Outcome.success, res.steps[0].outcome);
     try std.testing.expect(std.mem.indexOf(u8, w.written(), "instance-ran") != null);
     try std.testing.expect(instance.requests.load(.acquire) > 0);
@@ -1129,10 +1126,9 @@ test "after the first fetch finds no git, the next action's fetch does not run g
     const steps = [_]job_mod.Step{ usesStep("one", "o", "one", "v1", &.{}), usesStep("two", "o", "two", "v1", &.{}) };
     var job = testJob(&steps);
     job.github.server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.port});
-    var env: std.process.Environ.Map = .init(arena);
     var w: Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    const res = try job_steps.run(arena, io, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
     errdefer std.debug.print("{s}\n", .{w.written()});
     try expectSucceeded(res, w.written(), 2);
     const runs = try tmp.dir.readFileAlloc(io, "git-runs", arena, .limited(1 << 12));
@@ -1160,10 +1156,9 @@ test "an action pinned to a commit the archive is not: the step says both" {
     const steps = [_]job_mod.Step{usesStep("act", "o", "act", asked, &.{})};
     var job = testJob(&steps);
     job.github.server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.port});
-    var env: std.process.Environ.Map = .init(arena);
     var w: Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    const res = try job_steps.run(arena, io, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
     errdefer std.debug.print("{s}\n", .{w.written()});
     try std.testing.expect(res.steps[0].outcome != .success);
     const text = w.written();
@@ -1194,10 +1189,9 @@ test "fetch retry: an action fetch over the tarball whose connection is dropped 
     const steps = [_]job_mod.Step{usesStep("act", "o", "act", "v1", &.{})};
     var job = testJob(&steps);
     job.github.server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.port});
-    var env: std.process.Environ.Map = .init(arena);
     var w: Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    const res = try job_steps.run(arena, io, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
     const text = w.written();
     errdefer std.debug.print("{s}\n", .{text});
     try std.testing.expectEqual(job_steps.Outcome.success, res.steps[0].outcome);
@@ -1229,10 +1223,9 @@ test "fetch retry: an action fetch over the tarball that gets a 404 is not tried
     const steps = [_]job_mod.Step{usesStep("act", "o", "act", "v1", &.{})};
     var job = testJob(&steps);
     job.github.server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.port});
-    var env: std.process.Environ.Map = .init(arena);
     var w: Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    const res = try job_steps.run(arena, io, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
     const text = w.written();
     errdefer std.debug.print("{s}\n", .{text});
     try std.testing.expect(!res.succeeded and res.set_up_failed);
@@ -1266,13 +1259,12 @@ test "fetch retry: a checkout over the tarball whose connection is dropped every
     var co = testStep("");
     co.name = "checkout";
     co.action = .{ .checkout = &.{.{ .name = "ref", .value = .{ .lit = ar.sha } }} };
-    var env: std.process.Environ.Map = .init(arena);
     var w: Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
     var job = testJob(&.{co});
     job.github.server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.port});
     job.secret_vars = &.{.{ .name = "GITHUB_TOKEN", .value = "tok-123" }};
-    const res = try job_steps.run(arena, io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    const res = try job_steps.run(arena, io, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
     errdefer std.debug.print("{s}\n", .{w.written()});
     try expectSucceeded(res, w.written(), 1);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, w.written(), "##[warning]Failed to fetch repository 'o/r@"));

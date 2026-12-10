@@ -196,7 +196,7 @@ fn runJob(
     const t_id = reporter.task_id;
     // A native job reaches the instance its task names (its ROOT_URL, which may not be the address
     // the runner was given), and fetches through the bridge when that is the host's loopback.
-    if (c.cfg.backend == .native) {
+    {
         const subnet = try @import("../native/net.zig").Subnet.parse(c.cfg.native_subnet);
         if (reach.allow(c.arena, c.io, subnet, job.github.server_url)) |why| loop.sayUnallocated(c, "gitea: task {d}: {s}", .{ t_id, why });
         job = try reach.viewed(c.arena, c.io, subnet, job);
@@ -248,7 +248,6 @@ fn runJob(
         try log.append(job.check_run_id, 0, .stderr, "the job could not run before its steps:");
         try log.append(job.check_run_id, 0, .stderr, msg);
     };
-    if (result.engine_waited) if (c.warmer) |w| w.request();
 
     // "Complete job": the job's outputs as the runner logs them, then reported with the result.
     const complete_started = std.Io.Clock.real.now(c.io).toMilliseconds();
@@ -259,7 +258,7 @@ fn runJob(
     try log.append(job.check_run_id, complete_step, .stdout, "Cleaning up orphan processes");
     try log.flush();
     try reporter.setOutputs(result.outputs);
-    try jobs.reportCacheAndKeys(c, job, log, result);
+    try jobs.reportCache(c, job, log);
 
     // The pump ends first: the end's reports are the only ones from here.
     if (pumping.*) |*f| {

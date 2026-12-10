@@ -166,7 +166,7 @@ pub fn pool(c: loop.Runner, n: u32) !loop.Exit {
         .exit => |code| return code,
     };
     // A native job's network reaches nothing of the host's: the instance's address is opened to it.
-    if (cfg.backend == .native) {
+    {
         const subnet = net.Subnet.parse(cfg.native_subnet) catch net.Subnet.default;
         if (reach.allow(c.arena, c.io, subnet, cfg.gitea_url)) |why| try c.log.say(why) else try c.log.say(
             "native jobs may reach the instance's address and port, and no other service of the host's",
