@@ -3,8 +3,12 @@
 Measured on the reference machine, **razorbill**, except where a section says otherwise:
 
 - a Raspberry Pi 5 with 8 GB of memory and a 117 GB SD card, which also runs other home services
-- the Dagger engine v0.21.10 in Docker, capped at 3 CPUs and 4 GB, with its cache capped at 20 GB
-  ([`deploy/engine.json`](../deploy/engine.json))
+- for the sections marked *Dagger*: the Dagger engine v0.21.10 in Docker, capped at 3 CPUs and
+  4 GB, with its cache capped at 20 GB
+
+The Dagger backend has since been removed (#727, #729): every job now runs natively. The sections
+marked *Dagger* are kept as measured, for what they taught (the memory gate came from them); their
+numbers say nothing about today's native jobs.
 
 If a fast machine were the yardstick, a slow design could pass. Measuring on a Pi keeps the fixed
 costs visible. The harnesses live in the companion `runner-bench` repository. Older measurements,
@@ -31,9 +35,9 @@ by caches surviving, and by the disk.
 
 ## Restarting the engine keeps its cache, if it is allowed to stop
 
-*2026-10-25.* After a reboot the engine logged `dagql persistence store marked unclean; wiping and
-cold-starting`, and its cache went from 21.4 GB to 0: Docker kills a container 10 s after asking it
-to stop, and the engine needs longer.
+*2026-10-25, Dagger.* After a reboot the engine logged `dagql persistence store marked unclean;
+wiping and cold-starting`, and its cache went from 21.4 GB to 0: Docker kills a container 10 s
+after asking it to stop, and the engine needed longer.
 
 | The same `test` job | Result |
 | --- | --- |
@@ -42,8 +46,8 @@ to stop, and the engine needs longer.
 | `docker stop -t 300` | clean stop in 21.6 s, no wipe; re-run 3 s from cache |
 | Engine recreated with `--stop-timeout 80` | no wipe; re-run 3 s from cache |
 
-The engine now gets 80 s (`stop_grace_period` in [`deploy/compose.yaml`](../deploy/compose.yaml)),
-under the 90 s at which systemd kills Docker itself during a shutdown.
+The engine was given 80 s to stop, under the 90 s at which systemd kills Docker itself during a
+shutdown, until the Dagger backend was removed.
 
 ## Installing Zig
 
@@ -79,9 +83,9 @@ mix of `zig build test` and `uv sync`, stopped when the Pi fell under 1.5 GB ava
 - **With the gate learning each job's size from its own runs** (v0.18.0, engine cap 5.5 GB): 124
   jobs in 60 minutes, all passed, 2.02 jobs/min, at least 1.8 GB available, swap +858 MB.
 - **So this Pi runs one `zig build test` at a time, safely, at about 2 jobs a minute in this mix.**
-  On Dagger a runner cannot know its job before it asks for one, so every runner asking must have
-  room for the heaviest. A native pool waits for room after the job is named instead (#361;
-  docs/native-backend.md, P4).
+  On Dagger a runner could not know its job before it asked for one, so every runner asking had
+  to have room for the heaviest. A native pool waits for room after the job is named instead
+  (#361; docs/native-backend.md, P4).
 
 ## Against GitHub's hosted runner
 
