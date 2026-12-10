@@ -3,15 +3,13 @@
 //! the job's workspace and its file-command, home and workflow directories bound in at the paths
 //! GitHub binds them (`shares`), its command started as `docker run` starts it.
 //!
-//! Everything about what the action gets is the Dagger path's, shared (`steps/docker.zig`): its
+//! Everything about what the action gets is the shared step code's (`steps/docker.zig`): its
 //! argv (`Exec.containerArgv`), its env (`Exec.containerEnv`), the step's log group, the file
-//! commands applied (`Exec.collect`). What differs is how it runs. Dagger copies the workspace
-//! into the container and back, and starts the command under a static busybox that writes the
-//! step's markers and file commands (`containerScript`), since the image may have no shell. Here
-//! the workspace is bound, as GitHub's `docker run -v` binds it, so what the action writes lands in
-//! the job's next layer without a copy; and the runner itself does the script's part: the markers
-//! around the output, the file-command files made before and combined after. No shell or busybox
-//! enters the image.
+//! commands applied (`Exec.collect`). The workspace is bound, as GitHub's `docker run -v` binds
+//! it, so what the action writes lands in the job's next layer without a copy; and the runner
+//! itself writes the step's markers around the output and makes the file-command files before
+//! and combines them after, since the image may have no shell. No shell or busybox enters the
+//! image.
 
 const std = @import("std");
 const job_mod = @import("../job.zig");
@@ -137,15 +135,15 @@ pub fn unsupported(
             .docker => |d| d,
             else => continue,
         };
-        // A step that never runs (`if: false`) pulls nothing: a failed pull would send the whole
-        // job to Dagger for an image no step uses (#351). A step that may run is pulled, as a
-        // pull that fails is Dagger's to try, and the job cannot start natively without it.
+        // A step that never runs (`if: false`) pulls nothing: a failed pull would fail the whole
+        // job for an image no step uses (#351). A step that may run is pulled: the job cannot
+        // start without it.
         if (try expr.neverTrue(arena, step.condition)) continue;
         switch (try find(arena, gpa, io, cfg.images, cfg.store, d.image, cfg.image_tag_ttl_s, null)) {
             .missing => |why| return why,
             // GitHub's documentation asks for root ("Docker actions must be run by the default
-            // Docker user"); Dagger's path gives another USER the directories it writes, which
-            // here are idmapped shares of the workspace.
+            // Docker user"); another USER would need the directories it writes, which here are
+            // idmapped shares of the workspace.
             .image => |img| if (try userReason(arena, &.{img.rootfs}, d.image, img.user)) |why|
                 return why,
         }
@@ -256,7 +254,7 @@ pub fn run(
     const env = try processEnv(arena, x, dr, img, state, fc);
 
     // The file commands made empty, and the event payload, in the job's overlay under the
-    // directories the container shares: what Dagger's `withDirectory` and `withNewFile` give it.
+    // directories the container shares, as GitHub's runner makes them before `docker run`.
     var files: std.ArrayList(sandbox.Spec.File) = .empty;
     for (scripts.fc_kinds) |k| try files.append(arena, .{
         .path = try scripts.fcPath(arena, k, fc),
@@ -321,10 +319,9 @@ pub fn run(
     }
 
     const layer = try b.layerPath(b.layers.items.len - 1);
-    // Root's files in the directories it shares are the step user's, as Dagger copies them back
-    // owned by it: a later step as the runner user can change what the action wrote, and write
-    // its own file commands where the action's were made (the directory too, when the action
-    // was the job's first step and made it).
+    // Root's files in the directories it shares are made the step user's: a later step as the
+    // runner user can change what the action wrote, and write its own file commands where the
+    // action's were made (the directory too, when the action was the job's first step and made it).
     // The layer's ids are the slot's host ids, or the canonical ones when its upper was written
     // through an idmapped mount (`Backend.idmappedUpper`).
     const host_base: u32 = if (b.layers.items[b.layers.items.len - 1].canonical) 0 else b.idBase();
@@ -760,13 +757,12 @@ const BuildRunner = struct {
     }
 };
 
-/// The action's environment, as the Dagger path's container gives its command
-/// (`containerScript`): the image's `ENV`, GitHub's default variables with GITHUB_WORKSPACE at
-/// /github/workspace (`writeActionEnv`), the job's, step's and action's env with the runtime's
-/// (`Exec.containerEnv`), its secrets by value, then the file commands and GITHUB_ACTION, last so
-/// nothing points them elsewhere (`writeEnvCommand`). The runner's markers and the event variable
-/// are not in it, as the script's `env -u` leaves them out. Secret values reach the helper over
-/// its stdin, never a command line, as P1's steps' do.
+/// The action's environment, as GitHub's `docker run` gives its command: the image's `ENV`,
+/// GitHub's default variables with GITHUB_WORKSPACE at /github/workspace, the job's, step's and
+/// action's env with the runtime's (`Exec.containerEnv`), its secrets by value, then the file
+/// commands and GITHUB_ACTION, last so nothing points them elsewhere (`writeEnvCommand`). The
+/// runner's markers and the event variable are not in it, as the script's `env -u` leaves them out.
+/// Secret values reach the helper over its stdin, never a command line, as P1's steps' do.
 fn processEnv(
     arena: Allocator,
     x: *Exec,
@@ -1129,7 +1125,6 @@ test "a job whose docker:// step never runs stays native, though its image canno
     try std.testing.expectEqual(job_steps.Outcome.skipped, res.steps[0].outcome);
     try std.testing.expectEqual(job_steps.Outcome.success, res.steps[1].outcome);
     try std.testing.expect(std.mem.indexOf(u8, text, "Engine: native") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "This job runs on Dagger") == null);
     try std.testing.expect(std.mem.indexOf(u8, text, "ran in image") != null);
 }
 

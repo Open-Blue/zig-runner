@@ -1,9 +1,9 @@
-//! Cache volumes for native jobs (docs/native-backend.md, P4): what Dagger's `cacheVolume`s are
-//! to the Dagger backend, as host directories bound into every step. A volume is never part of a
+//! Cache volumes for native jobs (docs/native-backend.md, P4): host directories bound into every
+//! step, as BuildKit's cache mounts are. A volume is never part of a
 //! step's layers, so it is never part of what P2 will key a step on (`Input.mounts` in the
 //! model), and it outlives the job.
 //!
-//! The volumes are the Dagger backend's, by the same names, paths and rules (`set_up.zig`):
+//! The volumes' names, paths and rules are `set_up.zig`'s:
 //! one per package manager the job uses (`set_up.cachesUsed`), the tool cache for every job,
 //! Zig's package tarballs under its global cache, Zig's local cache in the `repo` scope only, and
 //! uv's project environment inside uv's volume. Each lives under the store at
@@ -11,8 +11,8 @@
 //! `untrusted` scopes of `set_up.packageCacheScope` are separate directory trees: an untrusted
 //! job can plant nothing a trusted one reads.
 //!
-//! Dagger's sharing modes are kept with an flock on `<volume>.lock` beside each volume, held for
-//! the job: `shared` (Dagger's default, and every volume's here) takes it shared, so jobs use a
+//! BuildKit's sharing modes are kept with an flock on `<volume>.lock` beside each volume, held for
+//! the job: `shared` (BuildKit's default, and every volume's here) takes it shared, so jobs use a
 //! volume at once and only an eviction (`evict.zig`) has to wait, which it does not: it takes the
 //! lock non-blocking and leaves a volume in use alone. `locked` takes it exclusive, so jobs take
 //! turns; `private` takes it exclusive if it is free and otherwise gives the job a fresh volume of
@@ -37,10 +37,10 @@
 //!
 //! The Zig cache seed (`Options.zig_seeds`, minisign-verified releases) is a layer, not a volume:
 //! the global cache `zig build --help` leaves, built once per release, architecture and step user
-//! in a sandbox from the release's tarball checked against its pinned sha256, as the Dagger
-//! backend builds it (`set_up.zigSeedScript`), and kept under `seeds/`. It sits between the
+//! in a sandbox from the release's tarball checked against its pinned sha256
+//! (`set_up.zigSeedScript`), and kept under `seeds/`. It sits between the
 //! rootfs and the job's layers, so what a job adds to its global cache goes in the job's own
-//! layers, as Dagger mounts the seed as a directory whose writes go with the container. Nothing a
+//! layers, as a lower layer's would. Nothing a
 //! job wrote is in it, which is why one seed may go to every scope's jobs. A job holds each seed it
 //! runs on until it ends (`Backend.holdSeed`), and `evict.zig` takes one no job holds.
 
@@ -60,7 +60,7 @@ const tool_trees = @import("tool_trees.zig");
 const Allocator = std.mem.Allocator;
 
 /// What the job's options say of caches: `job_steps.Options`' own, kept by `runNative` before it
-/// turns them off for the shared code (which would ask a Dagger session for volumes).
+/// turns them off for the shared code.
 pub const Options = struct {
     package_caches: bool = false,
     trusted: bool = false,
@@ -95,7 +95,7 @@ const lock_sh: i32 = 1;
 const lock_ex: i32 = 2;
 const lock_nb: i32 = 4;
 
-/// Dagger's cache sharing modes (`CacheSharingMode`).
+/// BuildKit's cache sharing modes.
 pub const Sharing = enum { shared, locked, private };
 
 /// A volume a job holds: its directory, and the lock that holds it.
@@ -579,7 +579,7 @@ pub const Plan = struct {
     /// Set right after the image's own env, before the job's (`set_up.writeFrom`): Zig's local
     /// cache directory.
     early_env: std.ArrayList(job_mod.EnvVar) = .empty,
-    /// Set before GitHub's defaults (`set_up.writeRunEnv`): uv's project environment.
+    /// Set before GitHub's defaults (`Evaluator.defaultEnv`): uv's project environment.
     env: std.ArrayList(job_mod.EnvVar) = .empty,
     /// uv's environment in its volume: the workspace's `.venv` links to it.
     uv_env: ?[]const u8 = null,
@@ -717,7 +717,7 @@ pub fn without(arena: Allocator, binds: []const sandbox.Spec.Bind, host: []const
     return kept.items;
 }
 
-/// The job's caches, as the Dagger backend gives them (`set_up.basePlan`): its volumes opened
+/// The job's caches, as `set_up.basePlan` names them: its volumes opened
 /// and held, their mounts, the variables that point at them, and the seeds it runs with.
 /// `volume_owner` is the volumes' first on-disk id on a root runner (null rootless).
 pub fn plan(
@@ -727,7 +727,7 @@ pub fn plan(
     opts: Options,
     scope: []const u8,
     job: job_mod.Job,
-    /// The job's image (`job_steps.resolveImage`): the tool cache is one per image, as on Dagger.
+    /// The job's image (`job_steps.resolveImage`): the tool cache is one per image.
     job_image: []const u8,
     as_runner: bool,
     step_cache: bool,
@@ -887,7 +887,7 @@ const zig_index = for (set_up.package_cache_dirs, 0..) |d, i| {
 /// `runner_user`'s uid in the provisioned image.
 pub const dagger_runner_uid = 1001;
 
-/// "Set up job"'s line on the seeds, as the Dagger backend says it (`set_up.zigSeedFor`).
+/// "Set up job"'s line on the seeds.
 pub fn seedNote(
     arena: Allocator,
     opts: Options,
@@ -1159,7 +1159,7 @@ test "native volumes: the job's caches, by scope and step user, as the Dagger ba
     try std.testing.expect(std.mem.endsWith(u8, trusted.zig_builtin.?.host, "/runner"));
     try std.testing.expectEqual(@as(usize, 1), trusted.seeds.items.len);
     try std.testing.expectEqualStrings("home/runner/.cache/zig", trusted.seeds.items[0].cache);
-    // The tool cache is bound where Dagger mounts it, for every step user.
+    // The tool cache is bound at `set_up.tool_cache_dir`, for every step user.
     try std.testing.expectEqualStrings(set_up.tool_cache_dir, trusted.tool_cache.?);
 
     // Untrusted: its own tree, and no shared Zig local cache.

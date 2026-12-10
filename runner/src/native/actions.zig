@@ -1,6 +1,6 @@
 //! `uses:` actions on the native backend (docs/native-backend.md, P7): each remote action fetched
-//! by git in the job's image into the job's layers, at the path Dagger mounts it
-//! (`/github/_actions/<owner>/<repo>/<ref>`), and its `action.yml` read from there.
+//! by git in the job's image into the job's layers, at `/github/_actions/<owner>/<repo>/<ref>`
+//! (`mountFor`), and its `action.yml` read from there.
 //!
 //! Whether a job can run is decided before the job starts, for the whole job. What a `uses:`
 //! action is, though, is in its `action.yml`. So `preload` fetches every remote action the job
@@ -12,8 +12,8 @@
 //! What runs natively: Docker actions, with a `docker://` image from the native image store or
 //! built from their Dockerfile (`docker_action.zig`, `dockerfile.zig`), and composite actions,
 //! whose steps are scripts, nested actions and checkouts like the job's. JavaScript actions need
-//! a JavaScript runtime mounted in the job's image, which the Dagger path takes from its own
-//! image. Local actions (`uses: ./path`) are not judged before the job: each is read from the
+//! a JavaScript runtime mounted in the job's image, from the runner's image store (`js.zig`).
+//! Local actions (`uses: ./path`) are not judged before the job: each is read from the
 //! workspace when its step runs, whatever the steps before it wrote, and fails saying why when
 //! native cannot run it.
 
@@ -46,7 +46,7 @@ pub fn key(arena: Allocator, job: job_mod.Job, u: job_mod.Uses) ![]const u8 {
 
 /// Fetches and reads every remote action of `job` into `b.actions`, and says why the job cannot
 /// run natively, or null. An action that cannot be fetched or read is not a reason: native
-/// "Set up job" fails with it, as Dagger's would.
+/// "Set up job" fails with it.
 pub fn preload(b: *Backend, job: job_mod.Job, js_runtime: config.JsRuntime) !?[]const u8 {
     b.js_runtime = js_runtime;
     for (job.steps) |step| switch (step.action) {
@@ -136,7 +136,7 @@ fn judge(
 ) anyerror!?[]const u8 {
     const arena = b.arena;
     switch (meta.runs) {
-        // The runtime from the image store, as Dagger takes it from its image (`js.zig`).
+        // The runtime from the image store (`js.zig`).
         .node => {
             // The musl build on a musl image (`container: alpine`), as `js.zig` mounts it.
             const rt = (if (b.isMusl()) js.runtimes_musl else js.runtimes).get(b.js_runtime);
@@ -181,7 +181,7 @@ fn judge(
 
 /// `Exec.loadLocal` on this backend: the local action's `action.yml` read from the workspace as
 /// the job's last step left it, layer by layer through no symlink (`Backend.readFile`), with
-/// Dagger's messages. Its files are in the job's layers already: nothing is mounted.
+/// the shared messages (`Exec`). Its files are in the job's layers already: nothing is mounted.
 pub fn loadLocal(b: *Backend, x: *Exec, u: job_mod.Uses) !Exec.LoadResult {
     const arena = b.arena;
     const abs = if (u.path.len > 0)
@@ -263,7 +263,7 @@ test "the runner's git config turns off git's automatic maintenance and gc, as g
 /// yet): its PATH and HOME, no prompt, its global config the runner's own (`git_config_file`: the
 /// image's `~/.gitconfig` is not read, so the fetch is the same in every image), and the rest of
 /// its config through the environment, never a command line: the job's token for the job's own
-/// repository (`own`), as Dagger's `git` has it.
+/// repository (`own`), as actions/checkout has it.
 /// git's stall limit, for an action's fetch and the built-in checkout alike.
 pub const git_low_speed_limit = "1000";
 pub const git_low_speed_time = "30";
@@ -303,7 +303,7 @@ fn gitEnv(b: *Backend, job: job_mod.Job, own: bool) ![]const []const u8 {
 
 /// The action's repository fetched at its ref into a new layer of the job, as the built-in
 /// checkout fetches (`Backend.fetchCheckout`): only the commit, with the job's token for the job's
-/// own repository and anonymously for others, as the Dagger path fetches. `Loaded.dir` is the
+/// own repository and anonymously for others. `Loaded.dir` is the
 /// repository's host directory in that layer, for a Dockerfile's build context.
 fn fetch(b: *Backend, job: job_mod.Job, u: job_mod.Uses) !Exec.LoadResult {
     const arena = b.arena;
@@ -469,7 +469,6 @@ fn isInstanceServer(job: job_mod.Job, server: []const u8) bool {
 /// other server, under `@<server>` (its whole URL, scheme included, as one escaped segment: `http`
 /// and `https` of one host, and two servers' `o/r@v1`, are two trees) with the ref as one directory
 /// name (its `/` escaped, so that no mount is inside another, as `o/r@a/b` would be in `o/r@a`).
-/// The native and the Dagger path both mount here.
 pub fn mountFor(arena: Allocator, job: job_mod.Job, from: job_mod.Resolved) ![]const u8 {
     const default = std.mem.trimEnd(u8, if (job.github.actions_url.len > 0) job.github.actions_url else job.github.server_url, "/");
     if (std.mem.eql(u8, from.server, default))
@@ -744,7 +743,7 @@ test "an action whose step never runs is fetched for Set up job, not judged: the
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const cfg = try testActions(arena, &tmp);
-    // Its steps would send the job to Dagger if they were judged: an image not in the store.
+    // Its steps would fail the job if they were judged: an image not in the store.
     try testRepo(arena, &tmp, "dead", &.{.{
         "action.yml",
         \\runs:
@@ -783,8 +782,6 @@ test "an action whose step never runs is fetched for Set up job, not judged: the
     try std.testing.expectEqual(job_steps.Outcome.skipped, res.steps[0].outcome);
     try std.testing.expectEqual(job_steps.Outcome.success, res.steps[1].outcome);
     try std.testing.expect(std.mem.indexOf(u8, text, "Engine: native") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "This job runs on Dagger") == null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "Dagger session") == null);
     try std.testing.expect(std.mem.indexOf(u8, text, "Download action repository 'o/dead@v1' (SHA:") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "live ran") != null);
 }
@@ -1158,7 +1155,7 @@ test "each post script of a native job hears its own SIGINT at the job's limit" 
 }
 
 test "root runner: a post step that runs as a non-root user, signalled at its start, hears its SIGINT" {
-    // A rootless runner runs a Docker action as root only, and sends this one to Dagger.
+    // A rootless runner runs a Docker action as root only, and refuses this one.
     try Backend.requireRoot();
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();

@@ -1,6 +1,6 @@
 //! The registry side of an image pull: image references, the distribution API's manifests and
 //! blobs over HTTPS, and its token auth, with a private registry's credentials when the job gives
-//! them (the same `container: credentials:` the Dagger path hands `withRegistryAuth`).
+//! them (`container: credentials:`).
 //!
 //! Auth is the registry's challenge, answered once per pull: a request without credentials, a
 //! `401` naming a `Bearer` realm (a token service, Docker Hub's `auth.docker.io`) or `Basic`, then

@@ -73,8 +73,8 @@ pub const default_tag_ttl_s: u32 = 300;
 /// A pulled image: its rootfs and what its config says steps start with.
 pub const Image = struct {
     rootfs: []const u8,
-    /// What the reference resolved to: the index's digest for a multi-platform image, as Dagger's
-    /// `imageRef` reports it.
+    /// What the reference resolved to: the index's digest for a multi-platform image, as
+    /// `docker inspect`'s RepoDigests report it.
     digest: []const u8,
     /// The platform's manifest's digest: the image's key in the store.
     manifest: []const u8,

@@ -9,8 +9,8 @@
 //! non-directory hides what is below it, and a directory marked opaque stops the directories
 //! below it from adding their entries. Overlay's redirects and metacopy, which the runner never
 //! asks for but a host's kernel may default to, are refused (the call fails) rather than read
-//! wrongly. Mounts (the cache volumes, an action's runtime) are in no layer, so they are not seen,
-//! as Dagger's `rootfs` does not see them either.
+//! wrongly. Mounts (the cache volumes, an action's runtime) are in no layer, so they are not
+//! seen.
 //!
 //! The layers are the job's to write, so every look at one goes through `sandbox.openIn` with no
 //! symlink followed: a link in a layer is read, never taken. The links of the merged view (the
@@ -26,16 +26,15 @@
 //! sparse: the hash is GitHub's, which has no shortcut for holes, so only the time limit or a
 //! cancel ends a read of a file that takes hours.
 //!
-//! The runner reads as itself, but a file is hashed only if the step's user could read it, as
-//! Dagger's did (`steps/hash_files.zig`). The two halves of that call ran as different users, and
-//! this keeps them apart. The search was the engine's own (`exists` and `entries` on `rootfs`), so
-//! it sees what the step's user could not, here as there; what it finds may name such a file, and
-//! a name was all Dagger's search gave too. The read was `sha256sum` as the step's user, and
+//! The runner reads as itself, but a file is hashed only if the step's user could read it
+//! (`steps/hash_files.zig`). The call has two halves, and this keeps them apart. The search is
+//! the runner's own, so it sees what the step's user could not; what it finds may name such a
+//! file, but a name is all it gives. The read is as `sha256sum` as the step's user would, and
 //! `realpath` when links are followed as well: those two are `Merged.checked`. Which of the
 //! kernel's checks that takes is in `Merged.stepMay`, for a file, and in `Merged.walkPath`, for
 //! the directories on the way, where a search permission missing ends the walk before the name is
 //! looked up: to `sha256sum`, what is behind such a directory, or is not, then reads the same. The
-//! search still tells them apart, with links followed, as Dagger's did: `hashFiles()` gives away
+//! search still tells them apart, with links followed: `hashFiles()` gives away
 //! whether a path exists, what it is, and names in the job's own tree, but none of a file's content.
 
 const std = @import("std");
@@ -253,7 +252,7 @@ pub const Stack = struct {
 
 /// The step's user, for whom a call reads, as the job's namespace sees it. Null in `Stack.step`
 /// for root, which needs no check on either kind of runner: root in a step has `CAP_DAC_OVERRIDE`
-/// (`sandbox.docker_caps`), as Dagger's had, and a rootless runner's steps are all root.
+/// (`sandbox.docker_caps`), as in Docker, and a rootless runner's steps are all root.
 pub const Step = struct {
     uid: u32,
     gid: u32,
@@ -555,8 +554,8 @@ fn hashAll(m: *Merged, ws: []const u8, home: []const u8, args: []const []const u
         path.clearRetainingCapacity();
         try path.print(arena, "{s}/{s}", .{ ws, name });
         // Not `[ -d ]`'s skip when the walk is refused: `stat` fails under a directory the user
-        // cannot enter, so Dagger's script took even a directory for a file, and `sha256sum`
-        // failed on it.
+        // cannot enter, so a script would take even a directory for a file, and `sha256sum`
+        // fail on it.
         const at = (try m.resolve(path.items, true)) orelse return .{ .failed = if (m.denied)
             try std.fmt.allocPrint(arena, "sha256sum: {s}: Permission denied", .{name})
         else
@@ -1184,7 +1183,7 @@ const Merged = struct {
 
     /// Each path with every link taken. A path that is not there cannot be listed or followed:
     /// the walk asks only about directories it has just seen.
-    /// `realpath` ran as the step's user on Dagger, so these are that user's walks, which fail the
+    /// `realpath` as the step's user would: these are that user's walks, which fail the
     /// call on a directory reached through one it cannot enter.
     fn realpathAll(ptr: *anyopaque, arena: Allocator, paths: []const []const u8) Error![]const []const u8 {
         const m = erased(ptr);
@@ -2101,7 +2100,7 @@ test "native hashFiles: anyone else has the others' bits, also through a link to
     try expectHash(&hashOf(&.{"a"}), try hashAs(f, &.{"l0"}, other, &.{"a"}));
     try setMode(f, "l0/ws/a", 0o640);
     try expectFailed("sha256sum: a: " ++ denied, try hashAs(f, &.{"l0"}, other, &.{"a"}));
-    // The link is the job's, the file it leads to is not its user's. Dagger's `sha256sum` failed.
+    // The link is the job's, the file it leads to is not its user's: `sha256sum` would fail.
     try setMode(f, "l0/etc/shadow", 0o640);
     try expectFailed("sha256sum: s: " ++ denied, try hashAs(f, &.{"l0"}, other, &.{"s"}));
     // One name it may not read fails the call, as `sha256sum`'s exit did: no hash of the rest.

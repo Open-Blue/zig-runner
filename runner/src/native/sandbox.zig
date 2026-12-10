@@ -14,8 +14,8 @@
 //! as it is read; its stderr carries only its own failures, so anything there means the sandbox,
 //! not the step, failed.
 //!
-//! What it replaces in Dagger: BuildKit's runc executor. runc did implicitly several things a
-//! step relies on, each now explicit here: HOME from the image's /etc/passwd when the env has
+//! It does what BuildKit's runc executor would. runc does implicitly several things a step
+//! relies on, each explicit here: HOME from the image's /etc/passwd when the env has
 //! none, the host's /etc/resolv.conf and /etc/hosts, a /dev of a few nodes, /proc for the step's
 //! PID namespace with runc's masked and read-only paths, the working directory made when it is
 //! missing, umask 022, Docker's default capability set and seccomp profile (its allow list,
@@ -66,8 +66,8 @@ pub const Spec = struct {
     exec: []const u8 = "/bin/sh",
     /// `NAME=value`, the whole environment.
     env: []const []const u8,
-    /// Files written into the overlay before the step and removed after it, as Dagger mounts a
-    /// secret file for one exec (a script holding a secret, `Resolved.run.script_mounted`).
+    /// Files written into the overlay before the step and removed after it (a script holding a
+    /// secret, `Resolved.run.script_mounted`), or left in it (`File.keep`).
     files: []const File = &.{},
     /// Host paths mounted into the step (`Backend.Config.binds`, and the job's resolv.conf).
     binds: []const Bind = &.{},
@@ -156,7 +156,7 @@ pub const Spec = struct {
         /// A cache volume's root, `<store>/volumes`: `host` is below it. Reached as the operator
         /// set it up, links and all; from there on no link is followed (`openVolume`).
         volume_root: []const u8 = "",
-        /// Its mount point is made when the overlay has none, owned by the job's root, as Dagger
+        /// Its mount point is made when the overlay has none, owned by the job's root, as BuildKit
         /// makes a cache mount's missing parents.
         make: bool = false,
         /// nosuid and nodev (a JavaScript runtime's files from the store, `Backend.applyMounts`):
@@ -215,7 +215,7 @@ pub const Spec = struct {
         path: []const u8,
         contents: []const u8,
         mode: u32 = 0o444,
-        /// Left in the layer, as `withNewFile` leaves a file (the event payload). Otherwise the
+        /// Left in the layer, as a file of the job's (the event payload). Otherwise the
         /// file holds a secret (a script with one in it) and never reaches the store's disk: it
         /// is written to a tmpfs of the step's own (`secrets_dir`) and bound at `path` over an
         /// empty file, which goes once the step ends.
@@ -860,7 +860,7 @@ fn bindAll(arena: Allocator, spec: Spec, volume_ns: ?linux.fd_t) void {
         if (bd.make) makeDirsIn(arena, root, bd.at, owner);
     };
     for (spec.binds) |bd| {
-        // Nor the job's cache volumes (P4): Dagger gives a Docker action's container none either.
+        // Nor the job's cache volumes (P4): a Docker action's container gets none.
         if (spec.container != null and (bd.volume or bd.host_path)) continue;
         if (bd.volume) {
             bindVolumeIn(arena, root, bd.volume_root, bd.host, bd.at, bd.read_only, volume_ns);
@@ -2387,8 +2387,8 @@ fn procFd(arena: Allocator, fd: linux.fd_t) [*:0]const u8 {
     return z(arena, std.fmt.allocPrint(arena, "/proc/self/fd/{d}", .{fd}) catch oom());
 }
 
-/// Writes `f` into the overlay, `f.path` resolved inside it, its missing parents made as
-/// `withNewFile` makes them (root's, 0755).
+/// Writes `f` into the overlay, `f.path` resolved inside it, its missing parents made root's,
+/// 0755.
 fn writeFileIn(arena: Allocator, root: linux.fd_t, f: Spec.File, owner: ?Spec.Container.Owner) void {
     const fd = createIn(arena, root, f.path, f.mode, true);
     defer _ = linux.close(fd);
@@ -2465,8 +2465,7 @@ fn writeProc(path: [*:0]const u8, text: []const u8) void {
     check("write a user namespace map", linux.write(@intCast(fd), text.ptr, text.len));
 }
 
-/// The env, with HOME from the image's /etc/passwd when it has none: runc sets it so, and every
-/// step under Dagger saw it.
+/// The env, with HOME from the image's /etc/passwd when it has none, as runc sets it.
 pub fn withHome(arena: Allocator, root: linux.fd_t, spec: Spec) []const []const u8 {
     for (spec.env) |e| if (std.mem.startsWith(u8, e, "HOME=")) return spec.env;
     const home = passwdHome(arena, root, spec.uid) orelse "/";

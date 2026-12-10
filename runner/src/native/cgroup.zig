@@ -1,8 +1,8 @@
 //! A cgroup v2 per native job (docs/native-backend.md, P4): `memory.max` and `pids.max` hold a
 //! runaway job inside its own limits, so a memory hog is OOM-killed in its own cgroup and a fork
 //! bomb stops at its own process limit, without touching its neighbours; `memory.current` and
-//! `memory.stat` give the memory gate (`admission.zig`) the job's own working set, where the
-//! Dagger engine's one cgroup charges every job running for all of them; and `memory.high`, from
+//! `memory.stat` give the memory gate (`admission.zig`) the job's own working set, where one
+//! cgroup for every job would charge each for all of them; and `memory.high`, from
 //! what the gate reserves for the job (`Job.setHigh`), slows a job that outgrows that before it
 //! takes its neighbours' memory, below `memory.max`, which kills. That needs swap: with none,
 //! there is nothing to reclaim its memory into, and it stops dead (`canSwap`).
@@ -39,8 +39,7 @@
 //!   runner writes none there, and theirs holds over everything under it.
 //! - `none`: no cgroup, on the operator's word: the job runs unbounded, and "Set up job" says so
 //!   plainly. Nothing else runs a job without limits: a rootless runner without `self`, or a
-//!   parent that cannot be made, sends it to Dagger, or fails it where there is no engine
-//!   (`Backend.jobCgroup`).
+//!   parent that cannot be made, fails it in "Set up job", saying why (`Backend.jobCgroup`).
 
 const std = @import("std");
 const logfmt = @import("../logfmt.zig");

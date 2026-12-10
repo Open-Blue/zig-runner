@@ -1,9 +1,9 @@
 //! The tool cache's trees, checked in "Set up job" (docs/native-backend.md, "The tool cache's
-//! trees"): the native counterpart of `steps/tool_trees.sh`, which the Dagger backend runs in a
-//! container. A script that pins a tree's digest (install-zig.sh pins Zig's) skips its own check
-//! of the tree when the runner gives it the same one (`ZIG_RUNNER_TOOL_TREES`), and a replayed
-//! step that names a directory in the tool cache is trusted only when a tree here holds it
-//! (`Exec.toolDirNotHeld`, #229).
+//! trees"), done by the runner itself in place of a script in a container
+//! (`steps/tool_trees.sh`, which nothing runs now). A script that pins a tree's digest
+//! (install-zig.sh pins Zig's) skips its own check of the tree when the runner gives it the same
+//! one (`ZIG_RUNNER_TOOL_TREES`), and a replayed step that names a directory in the tool cache is
+//! trusted only when a tree here holds it (`Exec.toolDirNotHeld`, #229).
 //!
 //! For each directory `TOOL/VERSION/NAME` of the tool cache (the layout actions/tool-cache gives
 //! what setup actions unpack, and install-zig.sh's `zig/VERSION/zig-ARCH-linux-VERSION`) the
