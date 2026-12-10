@@ -788,8 +788,8 @@ key. Symlinks in a layer resolve inside the view, never on the host.
 
 ### Root or rootless
 
-A runner that is not root needs `RUNNER_NATIVE_ROOTLESS=1`; without it every job fails in "Set up
-job", saying so.
+A runner that is not root needs `RUNNER_NATIVE_ROOTLESS=1`; without it the runner refuses to
+start, saying so (`Backend.rootlessRefusal`, asked by the start-up probe and again for each job).
 
 ```mermaid
 flowchart LR
