@@ -12,24 +12,12 @@ const Exec = @import("Exec.zig");
 const SecretRef = @import("../steps.zig").SecretRef;
 const splitEnv = @import("../steps.zig").splitEnv;
 const inputEnv = @import("../steps.zig").inputEnv;
-const shellQuote = @import("../steps.zig").shellQuote;
 const docker_home = @import("../steps.zig").docker_home;
-const event_dir = @import("../steps.zig").event_dir;
-const event_env = @import("../steps.zig").event_env;
-const event_path = @import("../steps.zig").event_path;
 const ActionOut = @import("Exec.zig").ActionOut;
 const DockerRun = @import("Exec.zig").DockerRun;
 const ImageInfo = @import("Exec.zig").ImageInfo;
 const Loaded = @import("Exec.zig").Loaded;
 const Phase = @import("Exec.zig").Phase;
-const stream_prologue = @import("scripts.zig").stream_prologue;
-const writeMarkerEcho = @import("scripts.zig").writeMarkerEcho;
-const fc_dir = @import("scripts.zig").fc_dir;
-const fc_kinds = @import("scripts.zig").fc_kinds;
-const fcPath = @import("scripts.zig").fcPath;
-const writeEnvCommand = @import("scripts.zig").writeEnvCommand;
-const writeCombinedFileCommands = @import("scripts.zig").writeCombinedFileCommands;
-const writeEndMarker = @import("scripts.zig").writeEndMarker;
 const FakeExec = @import("testing.zig").FakeExec;
 const runFaked = @import("testing.zig").runFaked;
 const envValue = @import("testing.zig").envValue;
@@ -65,16 +53,6 @@ fn splitArgs(arena: Allocator, s: []const u8) ![]const []const u8 {
     }
     if (in_arg) try out.append(arena, try cur.toOwnedSlice(arena));
     return out.items;
-}
-
-/// The registry an image is pulled from, for its credentials: the first part of the reference when
-/// it names a host (a dot, a port or `localhost`), else Docker Hub.
-pub fn registryHost(image: []const u8) []const u8 {
-    const slash = std.mem.indexOfScalar(u8, image, '/') orelse return "docker.io";
-    const first = image[0..slash];
-    if (std.mem.indexOfAny(u8, first, ".:") != null or std.mem.eql(u8, first, "localhost"))
-        return first;
-    return "docker.io";
 }
 
 /// A registry username and password (the job container's or a service's), evaluated; null
@@ -381,13 +359,6 @@ pub fn containerEnv(x: *Exec, dr: DockerRun, state: []const job_mod.EnvVar) !Con
         try secret.append(arena, t.token);
     }
     return .{ .plain = plain.items, .secret = secret.items };
-}
-
-test "service credentials go to the image's registry" {
-    try std.testing.expectEqualStrings("docker.io", registryHost("postgres:17"));
-    try std.testing.expectEqualStrings("docker.io", registryHost("bitnami/postgresql:17"));
-    try std.testing.expectEqualStrings("ghcr.io", registryHost("ghcr.io/acme/db:1"));
-    try std.testing.expectEqualStrings("localhost:5000", registryHost("localhost:5000/db"));
 }
 
 test "a Docker action's runs.env only fills names the job, the step and its inputs leave unset" {

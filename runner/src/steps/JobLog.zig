@@ -923,23 +923,6 @@ pub const SpanDemux = struct {
 /// instead.
 const live_grace_ms = 60;
 
-/// Gives the reader a moment to deliver this step's lines; if none show up the step was served from
-/// cache, so its recorded output is logged instead (`replayRecorded`). `ran`: whether the step ran
-/// in this job, when its marker says so (see `ran_env`); null when there is none, and then a step
-/// counts as cached if neither its lines nor its end marker arrived in time.
-pub fn awaitLiveOrReplay(
-    io: std.Io,
-    sh: *JobLog,
-    step: u32,
-    stdout: []const u8,
-    stderr: []const u8,
-    ran: ?bool,
-) bool {
-    // A cached exec prints nothing: lines counted for its step are an earlier exec's (#102).
-    if (ran != false and awaitLive(io, sh, step)) return false;
-    return replayNotLive(sh, step, stdout, stderr, ran);
-}
-
 /// Once a step's lines are arriving, how long it may go without a new one before the runner stops
 /// waiting for its `end` marker, and how long it waits at most. The exec has answered, so what is
 /// left of its output is finite: the stream is behind, by seconds after a step that printed a lot
@@ -1009,7 +992,11 @@ pub fn servedFromCache(sh: *JobLog, step: u32, ran: ?bool) bool {
     return if (ran) |r| !r else !sh.ended[step - 1].load(.acquire);
 }
 
-/// The rest of `awaitLiveOrReplay`, once none of the step's lines arrived live.
+/// Once none of the step's lines arrived live (`awaitLive`): if the step was served from cache, its
+/// recorded output is logged instead (`replayRecorded`). `ran`: whether the step ran in this job,
+/// when its marker says so (see `ran_env`); null when there is none, and then a step counts as
+/// cached if its end marker did not arrive either. A cached exec prints nothing, so lines counted
+/// for its step are an earlier exec's (#102).
 pub fn replayNotLive(sh: *JobLog, step: u32, stdout: []const u8, stderr: []const u8, ran: ?bool) bool {
     const idx = step - 1;
     // The step ran (its end marker arrived) but none of its lines did. Before a step's stderr went
@@ -1287,10 +1274,10 @@ test "a step that ran but streamed no lines shows its result's output, not as re
     var ended = [_]std.atomic.Value(bool){ .init(true), .init(false) };
     var replayed = [_]bool{ false, false };
     var sh: JobLog = .{ .io = std.testing.io, .arena = a.allocator(), .log = &log, .sink_job_id = 0, .live_lines = &live, .ended = &ended, .replayed_steps = &replayed };
-    try std.testing.expect(!awaitLiveOrReplay(std.testing.io, &sh, 1, "", "error: Cannot use import statement\n", null));
+    try std.testing.expect(!replayNotLive(&sh, 1, "", "error: Cannot use import statement\n", null));
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "[job 0 step 1 stdout] error: Cannot use import statement") != null);
     try std.testing.expect(!replayed[0]);
-    try std.testing.expect(awaitLiveOrReplay(std.testing.io, &sh, 2, "from cache\n", "", null));
+    try std.testing.expect(replayNotLive(&sh, 2, "from cache\n", "", null));
     try std.testing.expect(replayed[1]);
 }
 
@@ -1659,7 +1646,7 @@ test "a marker a step prints for another step of the job is output, not a marker
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "[job 0 step 1 stdout] partial\n"));
     try std.testing.expect(std.mem.indexOf(u8, out, "step 3") == null);
     // Step 3, replayed, is processed: its `::set-output` counts.
-    try std.testing.expect(awaitLiveOrReplay(std.testing.io, &sh, 3, marker ++ "begin 3 earlier\n::set-output name=v::from-3\n" ++ marker ++ "end 3 earlier\n", "", false));
+    try std.testing.expect(replayNotLive(&sh, 3, marker ++ "begin 3 earlier\n::set-output name=v::from-3\n" ++ marker ++ "end 3 earlier\n", "", false));
     const outs = sh.takeOutputs(3);
     try std.testing.expectEqual(@as(usize, 1), outs.len);
     try std.testing.expectEqualStrings("from-3", outs[0].value);

@@ -23,7 +23,7 @@ const Sha256 = @import("../../sha256.zig").Sha256;
 /// An image reference, normalized as Docker does: `ubuntu:24.04` is
 /// `docker.io/library/ubuntu:24.04`, pulled from `registry-1.docker.io`.
 pub const Ref = struct {
-    /// Where credentials are looked up (`docker.registryHost`'s answer): `docker.io` for Docker Hub.
+    /// Where credentials are looked up (the reference's first part when it names a host): `docker.io` for Docker Hub.
     registry: []const u8,
     /// The host the API is reached at.
     host: []const u8,
