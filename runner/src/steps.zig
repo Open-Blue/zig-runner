@@ -44,7 +44,7 @@ const Allocator = std.mem.Allocator;
 
 /// The image a job runs in without `container:`, and the shared base every job's chain starts
 /// from (set_up.zig provisions it). Pinned by its multi-arch index digest, which a moved tag cannot
-/// change: one pin serves amd64 and arm64/v8, as for `busybox_image`. The pin is moved by hand,
+/// change: one pin serves amd64 and arm64/v8. The pin is moved by hand,
 /// and CI checks on every pull request that it is still an index for both
 /// (.github/scripts/ubuntu-pin.sh), which prints the digest too.
 pub const default_image = "ubuntu:24.04" ++
@@ -178,17 +178,8 @@ pub const Resolved = union(enum) {
     checkout: Fetched,
 };
 
-/// The static busybox that Docker actions and service containers run their scripts with
-/// (`Exec.busyboxFileFor`). Pinned by the multi-arch index digest, which a moved tag cannot
-/// change (#107): one pin serves amd64 and arm64/v8, the pull picking the runner's platform from
-/// the index. The pin is moved by hand, and CI checks on every pull request that it is
-/// still a pullable index with the applets the runner uses (.github/scripts/busybox-pin.sh). By
-/// hand, `docker buildx imagetools inspect busybox:1.37.0-musl` prints the index digest.
-pub const busybox_image = "busybox:1.38.0-musl" ++
-    "@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
-/// Where a Docker action's container gets its static busybox, and HOME (shared by the job's Docker
-/// actions, as GitHub mounts one /github/home into each).
-pub const busybox_path = "/github/_runtime/busybox";
+/// HOME in a Docker action's container, shared by the job's Docker actions, as GitHub mounts one
+/// /github/home into each.
 pub const docker_home = "/github/home";
 
 /// Inputs as INPUT_<NAME> (upper case, spaces as underscores, as `@actions/core` reads them).
@@ -3945,16 +3936,6 @@ test "a secret variable set again through GITHUB_ENV as a plain value loses its 
     try std.testing.expect(faked.res.succeeded);
     for (fake.scripts.items) |script| try std.testing.expect(std.mem.indexOf(u8, script, secret) == null);
     try std.testing.expectEqualStrings("anonymous", envValue((try fakeStep(&fake, 2)).env, "TOKEN").?);
-}
-
-test "busybox is pinned by digest" {
-    // A truncated or upper-case paste fails here, before CI's busybox-pin.sh pulls it.
-    const at = std.mem.indexOfScalar(u8, busybox_image, '@') orelse
-        return error.TestUnexpectedResult;
-    const name = busybox_image[0..at];
-    try std.testing.expect(std.mem.startsWith(u8, name, "busybox:"));
-    try std.testing.expect(std.mem.endsWith(u8, name, "-musl"));
-    try expectDigest(busybox_image[at..]);
 }
 
 test "the default image is pinned by digest, and its bare name resolves to the pin" {

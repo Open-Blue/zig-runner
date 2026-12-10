@@ -134,26 +134,11 @@ jobs:
             changie batch auto --dry-run >/dev/null
           fi
 
-      # The busybox the runner puts into job containers (runner/src/steps.zig), pinned by digest:
-      # checked to be a pullable multi-arch index (amd64 and arm64) with the applets Docker actions,
-      # services and output keys use, so a busybox update, or a re-wrapped literal,
-      # fails here, not on a runner. Docker Hub is asked anonymously from GitHub's shared addresses:
-      # only a fetch that fails (exit 75) is tried again, twice, after a pause, as for zizmor.
-      - name: busybox's pin
-        run: |
-          for attempt in 1 2 3; do
-            status=0
-            .github/scripts/busybox-pin.sh || status=$?
-            ((status == 75 && attempt < 3)) || exit "$status"
-            echo "::warning::busybox-pin.sh could not reach Docker Hub (attempt $attempt of 3): trying again"
-            sleep $((attempt * 15))
-          done
-
       # The default job image (runner/src/steps.zig), the shared base of every job, pinned by
       # digest: checked to be a multi-arch index (amd64 and arm64) whose bytes hash to the pin, so
       # an ubuntu update, or a re-wrapped literal, fails here, not on a runner. Asked
       # of Docker Hub's registry API anonymously, with curl: only a fetch that fails (exit 75) is
-      # tried again, twice, after a pause, as for busybox.
+      # tried again, twice, after a pause, as for zizmor.
       - name: ubuntu's pin
         run: |
           for attempt in 1 2 3; do
