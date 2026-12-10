@@ -1,5 +1,5 @@
-//! The built-in checkout: the query that fetches a repository with Dagger's git, the
-//! submodules left empty, and the log and refs it leaves as actions/checkout does.
+//! The built-in checkout (fetched natively, `Backend.fetchCheckout`): the
+//! log and refs it leaves as actions/checkout does.
 
 const std = @import("std");
 const job_mod = @import("../job.zig");

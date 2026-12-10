@@ -6,7 +6,6 @@ const Config = @import("config.zig").Config;
 const jitconfig = @import("github/jitconfig.zig");
 const auth = @import("github/auth.zig");
 const broker = @import("github/broker.zig");
-const engine = @import("engine.zig");
 const job_steps = @import("steps.zig");
 const db = @import("db.zig");
 const sink = @import("sink.zig");
@@ -27,7 +26,7 @@ const logfmt = @import("logfmt.zig");
 const Allocator = std.mem.Allocator;
 
 /// SPEC §2 exit codes.
-/// `native` is a runner with no engine whose machine could not run native steps just now, which
+/// `native` is a runner whose machine could not run native steps just now, which
 /// may pass (nftables busy, no network yet): unlike `config` and `github`, systemd restarts it
 /// (`RestartPreventExitStatus=1 2`).
 pub const Exit = enum(u8) { done = 0, config = 1, github = 2, db = 3, native = 4 };
@@ -60,8 +59,6 @@ pub const Runner = struct {
     name: []const u8,
     /// Where run state is written (SPEC §5.2); null when the runner has no database.
     store: ?*db.Store = null,
-    /// Shared by the pool: repositories whose output-key work ran over the limit.
-    slow_outputs: ?*SlowOutputs = null,
     /// Where `serve` keeps the previous cycle's ending, running in the background (`endCycle`);
     /// null ends a cycle in place, as tests and one-off commands do.
     ending: ?*?std.Io.Future(void) = null,
@@ -74,40 +71,6 @@ pub const Runner = struct {
     /// Where each job's log is spooled (`SpoolDir`), shared by the pool; null keeps job logs in
     /// memory, as tests and an empty `Config.log_spool_dir` do.
     spool_dir: ?*const SpoolDir = null,
-    /// The pool's pre-warm, asked for again after a job that waited for the engine; null for none.
-    warmer: ?*Warmer = null,
-};
-
-/// Output keys cost two walks of the job's filesystem whatever the step changed, so they are cheap
-/// on a small checkout and not on a large one (25 s against 1 s, STUDY.md §3.6). When a job spends
-/// more than `Config.output_keys_max_ms` on them, this remembers the repository and later jobs skip
-/// them, until the runner restarts. Shared by every runner in the pool.
-pub const SlowOutputs = struct {
-    mu: std.Io.Mutex = .init,
-    io: std.Io,
-    gpa: Allocator,
-    /// Repository to the milliseconds that put it here.
-    repos: std.StringHashMapUnmanaged(i64) = .empty,
-
-    /// The milliseconds a job spent, when this repository is already known to be slow.
-    pub fn spent(so: *SlowOutputs, repo: []const u8) ?i64 {
-        so.mu.lockUncancelable(so.io);
-        defer so.mu.unlock(so.io);
-        return so.repos.get(repo);
-    }
-
-    /// Remembers a repository whose job went over. True the first time, so the caller logs it once.
-    pub fn record(so: *SlowOutputs, repo: []const u8, ms: i64) bool {
-        so.mu.lockUncancelable(so.io);
-        defer so.mu.unlock(so.io);
-        if (so.repos.contains(repo)) return false;
-        const key = so.gpa.dupe(u8, repo) catch return false;
-        so.repos.put(so.gpa, key, ms) catch {
-            so.gpa.free(key);
-            return false;
-        };
-        return true;
-    }
 };
 
 /// Poll responses are 202 when idle. A fresh token is minted before the old one can expire.
@@ -149,14 +112,6 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
     try c.log.say(try trust.mode(c.arena, refs, c.cfg.trusted_events));
     if (trust.everything(refs) and trust.prodLabel(c.cfg.labels))
         sayLine(c, .warn, "prod_trusts_every_ref", "label=prod trusted_refs=*", .{});
-    // When a silent engine fails a step, so it is no surprise (#100).
-    if (c.cfg.engineEndpoint() != null) {
-        const t = c.cfg.engine_silence_timeout_secs;
-        if (t == 0) {
-            try c.log.say("engine silence timeout: off (RUNNER_ENGINE_SILENCE_TIMEOUT=0)");
-        } else try say(c, "engine silence timeout: {d} s (RUNNER_ENGINE_SILENCE_TIMEOUT): a " ++
-            "step's query with nothing heard from the engine for that long is aborted", .{t});
-    }
     // Made once here and shared: each job's spool file is created in it (`SpoolDir`). One that is
     // not safe to use is said once and the jobs keep their logs in memory, as with no directory.
     const base = c.cfg.log_spool_dir;
@@ -167,16 +122,13 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
     };
     defer if (spool_dir) |sd| sd.close(c.io);
     const slots = try c.arena.alloc(Slot, n);
-    // One per process, so what one runner learns about a repository the others use too.
-    const slow = try c.arena.create(SlowOutputs);
-    slow.* = .{ .io = c.io, .gpa = c.gpa };
     // One per process too, so each runner counts the others' jobs before it takes one.
     const memory: ?*admission.Admission = if (c.cfg.admission) m: {
         const m = try c.arena.create(admission.Admission);
         // The last slot is the pre-warm's (`Warmer`).
         const entries = try c.arena.alloc(admission.Admission.Slot, n + 1);
         m.* = .init(c.io, c.cfg.admission_limits, entries);
-        m.native = c.cfg.backend == .native;
+        m.native = true;
         m.health_interval_ms = c.cfg.health_interval_secs *| std.time.ms_per_s;
         if (c.cfg.priority_policy.len > 0) {
             // Read once, here: a policy that does not parse stops the runner (a rule silently
@@ -192,7 +144,6 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
             try say(c, "priority: {d} rules from {s}", .{ m.policy.rules.len, c.cfg.priority_policy });
         }
         m.health_idle_interval_ms = c.cfg.health_idle_interval_secs *| std.time.ms_per_s;
-        m.engine.source = engineSource(c.cfg);
         // Only a root runner shares the record: its directory is root's, so no other user can
         // write the reservations the gates take on trust (`admission.Budget`).
         if (c.cfg.shared_memory_budget and std.os.linux.geteuid() == 0) m.budget = .open(
@@ -245,7 +196,7 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
     const warmer = if (n > 0) try Warmer.init(c, memory, n) else null;
     defer if (warmer) |w| w.stop();
     // `RUNNER_PREWARM=before-listen`: the exception, nothing registers until the native warm is over.
-    if (warmer) |w| if (c.cfg.prewarm_before_listen and w.native != null) {
+    if (warmer) |w| if (c.cfg.prewarm_before_listen) {
         w.beforeListen();
         if (stopRequested()) return .done;
     };
@@ -253,8 +204,6 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
     var group: std.Io.Group = .init;
     for (slots, 0..) |*s, i| {
         s.* = .{ .c = c, .index = i, .serving = serving };
-        s.c.warmer = warmer;
-        s.c.slow_outputs = slow;
         if (spool_dir) |*sd| s.c.spool_dir = sd;
         if (memory) |m| {
             s.gate = .{ .pool = m, .slot = i };
@@ -409,8 +358,8 @@ pub fn admit(c: Runner, g: *admission.Gate, hold: admission.Hold) !bool {
     return true;
 }
 
-/// `Gate.check`, and what it learned about the engine's cgroup when that changed: found at start,
-/// or not and why, which tells an operator whether the engine's cap is being watched.
+/// `Gate.check`, saying once when the gate lets a runner take a job though the machine has not
+/// the room for one.
 pub fn checkGate(c: Runner, g: *admission.Gate) ?admission.Hold {
     const hold = g.check();
     if (g.forced) |h| {
@@ -418,8 +367,6 @@ pub fn checkGate(c: Runner, g: *admission.Gate) ?admission.Hold {
             "room for one, as nothing runs and waiting would not change that: {f}", .{ c.name, h });
         g.forced_told = true;
     } else if (hold == null) g.forced_told = false;
-    var buf: [512]u8 = undefined;
-    if (g.pool.engineNews(&buf)) |news| sayUnallocated(c, "{s}", .{news});
     return hold;
 }
 
@@ -505,11 +452,11 @@ test "sayUnallocated says a line longer than its buffer cut, never drops it" {
     const c = testRunner(a.allocator(), &log, &w, &cfg);
 
     const why: [600]u8 = @splat('x');
-    sayUnallocated(c, "pre-warm failed ({s}): {s}; the first job builds it", .{ "Engine", &why });
+    sayUnallocated(c, "pre-warm failed ({s}): {s}; the first job makes what it needs", .{ "Store", &why });
     sayUnallocated(c, "short {d}", .{7});
     var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
     const long = lines.next().?;
-    try std.testing.expect(std.mem.startsWith(u8, long, "pre-warm failed (Engine): xxx"));
+    try std.testing.expect(std.mem.startsWith(u8, long, "pre-warm failed (Store): xxx"));
     try std.testing.expect(std.mem.endsWith(u8, long, cut_mark));
     try std.testing.expect(long.len <= 512);
     try std.testing.expectEqualStrings("short 7", lines.next().?);
@@ -545,67 +492,38 @@ fn runnerNameBuf(buf: []u8, c: Runner) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}-{x}", .{ c.cfg.name_prefix, suffix });
 }
 
-/// Where the gate looks for the engine's cgroup: nowhere with no engine (every runner now) or
-/// `RUNNER_ENGINE_CGROUP=none`, else the cgroup named, else the one of `engine_host`'s socket.
-fn engineSource(cfg: *const Config) admission.Engine.Source {
-    if (cfg.engineless() or std.mem.eql(u8, cfg.engine_cgroup, "none")) return .off;
-    if (cfg.engine_cgroup.len > 0) return .{ .cgroup = cfg.engine_cgroup };
-    return .{ .host = cfg.engine_host };
-}
-
-/// Builds what every job builds before its first step, with no job (`set_up.warm`): the base
-/// container, and the Zig cache seeds (`Config.zig_seeds`). On the laptop the first job after an
-/// engine wipe spent 169 s in "Set up job" on them, the next 1 s. So it warms the engine when the
-/// pool starts (a new runner, or an engine restarted while it was down), when the engine starts
-/// again (a wipe happens only then), and after a job that had to wait for the engine. A failed
-/// warm is said and nothing else: the first job builds what it needs, as before.
+/// Makes in the native store, with no job, what every job makes before its first step when the
+/// store is empty (`job_steps.warmNative`): the image's pull and provisioning and the Zig seeds
+/// (`Config.zig_seeds`), which otherwise take the first jobs' "Set up job" (32 s of pull and
+/// provisioning, and 130 to 165 s for the seed, on the laptop). Once, when the pool starts:
+/// nothing wipes the store while the runner is up, and an eviction is made good by the job that
+/// needs what it took. A failed warm is said and nothing else: the first job makes what it needs.
 ///
-/// On the native backend (`RUNNER_BACKEND=native`, with or without an engine) the same is done to
-/// the native store, once when the pool starts (`onceNative`, `job_steps.warmNative`): the image's
-/// pull and provisioning and the Zig seeds, which an empty store otherwise makes inside the first
-/// jobs' "Set up job" (32 s of pull and provisioning, and 130 to 165 s for the seed, on the
-/// laptop). It runs in a job directory and cgroup of its own, through the memory gate as a job
-/// of its own, and a job that comes while it runs waits on the store's locks for the piece being
-/// made, as two jobs always did, instead of making it too.
-///
-/// An engine start is the memory gate's to see where it sees the engine's cgroup (it is found
-/// again after it was not, `Admission.engineReturns`); otherwise, as under deploy/compose.yaml,
-/// it is the engine's socket appearing or being replaced (`engine.SocketIdentity`). The warm is a
-/// job to the gate, in the pool's extra slot, taken only once the engine accepted the session, so
-/// a warm waiting for an engine that is down holds no memory.
+/// It runs in a job directory and cgroup of its own, through the memory gate as a job of its own,
+/// in the pool's extra slot, and a job that comes while it runs waits on the store's locks for the
+/// piece being made, as two jobs always did, instead of making it too.
 pub const Warmer = struct {
     c: Runner,
-    /// Backs each warm, reset before the next.
+    /// Backs the warm.
     arena: std.heap.ArenaAllocator,
     memory: ?*admission.Admission,
     gate: admission.Gate = undefined,
-    /// Warms asked for since the last began; the pool's start is the first.
-    requests: std.atomic.Value(u32) = .init(1),
-    /// What `engineStarted` saw last.
-    socket: ?engine.SocketIdentity = null,
-    returns: ?u32 = null,
-    /// Requested when the pool stops: a wait ends, and a query is aborted.
+    /// Requested when the pool stops: a wait ends, and the warm is killed.
     cancel: job_steps.Cancel = .{},
-    /// The current warm went through the gate, and when.
+    /// The warm went through the gate, and when.
     admitted: bool = false,
     admitted_ms: i64 = 0,
-    /// The last warm's error, so a failure that repeats is said once.
-    failed: ?anyerror = null,
     future: ?std.Io.Future(void) = null,
     calls: Calls = .{},
-    /// The native backend's settings, when the pool has the native store to warm.
-    native: ?job_steps.Backend.Config = null,
-    /// There is an engine to warm (`engineWarm`).
-    engine_warm: bool = true,
+    /// The native backend's settings: the store to warm.
+    native: job_steps.Backend.Config,
     /// The native store's warm is over (`beforeListen` did it): `run` does not make it again.
     native_done: bool = false,
     /// How long `beforeListen` waits for the native warm before listening anyway.
     before_listen_max_ms: i64 = before_listen_max_ms_default,
 
     const Calls = struct {
-        warm: *const @TypeOf(job_steps.warm) = job_steps.warm,
         warm_native: *const @TypeOf(job_steps.warmNative) = job_steps.warmNative,
-        socket: *const @TypeOf(engine.SocketIdentity.of) = engine.SocketIdentity.of,
     };
 
     /// The longest `RUNNER_PREWARM=before-listen` keeps the pool from listening: over four times
@@ -615,13 +533,10 @@ pub const Warmer = struct {
 
     /// What the warm is learned under at the gate.
     pub const job_name = "zig-runner pre-warm";
-    /// How often the engine is looked at for a start: a stat, or the gate's count.
-    const look_ms = 5 * std.time.ms_per_s;
-    /// A warm shorter than this found everything in the engine's cache and is not learned from,
-    /// as a job that replayed steps is not (`Gate.replayed`): on razorbill a warm after the other
-    /// instance's took 0.4 s and was learned at 0 GB, against 1.3 GB cold, so the warm after the
-    /// next wipe would have reserved nothing. A cold warm pulls an image and builds a container,
-    /// far longer than this. Judged by time, not by a near-zero peak: a real run beside a job that
+    /// A warm shorter than this found everything in the store and is not learned from, as a job
+    /// that replayed steps is not (`Gate.replayed`): learned at 0 GB, the warm after the store
+    /// was emptied would reserve nothing. A cold warm pulls an image and provisions it, far
+    /// longer than this. Judged by time, not by a near-zero peak: a real run beside a job that
     /// frees memory can measure 0 too (`Learned.min_mb`), and a warm misjudged as cached only
     /// reserves the worst case again.
     const cached_ms = 3 * std.time.ms_per_s;
@@ -630,44 +545,21 @@ pub const Warmer = struct {
     /// have nothing to do.
     pub fn init(c: Runner, memory: ?*admission.Admission, slot: usize) !?*Warmer {
         if (!c.cfg.prewarm) return null;
-        // The native store has an engine-free warm of its own: what a pool with no engine has to
-        // warm, and what a native pool with one warms beside the engine's.
-        const native = job_steps.Backend.configFor(c.arena, c.io, c.environ, c.cfg, true) catch |e| n: {
-            try c.log.say("pre-warm: the native backend is not configured, so its store is not warmed");
+        const configured = job_steps.Backend.configFor(c.arena, c.io, c.environ, c.cfg, true) catch |e| {
+            try c.log.say("pre-warm skipped: the native backend is not configured, so there is no store to warm");
             logfmt.warn("native_prewarm_not_configured", "err={t}", .{e});
-            break :n null;
-        };
-        const engine_why: ?[]const u8 = if (c.cfg.engineless())
-            "there is no engine to warm"
-        else if (c.cfg.engineEndpoint() == null)
-            "RUNNER_ENGINE=cli opens no session of its own"
-        else
-            null;
-        if (engine_why != null and native == null) {
-            try c.log.say(try std.fmt.allocPrint(c.arena, "pre-warm skipped: {s}", .{engine_why.?}));
             return null;
-        }
+        };
+        const native = configured orelse return null;
         if (trust.none(c.cfg.trusted_refs)) {
             try c.log.say("pre-warm skipped: this runner trusts no ref, so runs no job");
             return null;
         }
         const w = try c.arena.create(Warmer);
         w.* = .{ .c = c, .arena = .init(c.gpa), .memory = memory, .native = native };
-        w.engine_warm = engine_why == null;
-        if (memory) |m| w.gate = .{ .pool = m, .slot = slot, .warm = true };
-        if (memory != null) if (w.native) |*n| {
-            n.gate = &w.gate;
-        };
-        // What is there now is what the first warm warms.
-        if (w.engine_warm) {
-            w.socket = w.calls.socket(c.io, c.cfg.engine_host);
-            if (memory) |m| w.returns = m.engineReturns();
-        } else {
-            try c.log.say(try std.fmt.allocPrint(
-                c.arena,
-                "pre-warm: {s}; warming the native store",
-                .{engine_why.?},
-            ));
+        if (memory) |m| {
+            w.gate = .{ .pool = m, .slot = slot, .warm = true };
+            w.native.gate = &w.gate;
         }
         return w;
     }
@@ -744,42 +636,11 @@ pub const Warmer = struct {
         w.arena.deinit();
     }
 
-    /// Asks for one more warm, after the one under way if there is one.
-    pub fn request(w: *Warmer) void {
-        _ = w.requests.fetchAdd(1, .acq_rel);
-    }
-
     fn run(w: *Warmer) void {
-        // First: the native store is what the pool's first jobs run on.
-        if (w.native != null and !w.native_done and !stopRequested() and !w.cancel.requested.load(.acquire)) w.onceNative();
-        if (!w.engine_warm) return;
-        var since_look: i64 = 0;
-        while (!stopRequested() and !w.cancel.requested.load(.acquire)) {
-            if (since_look >= look_ms) {
-                since_look = 0;
-                if (w.engineStarted()) w.request();
-            }
-            if (w.requests.swap(0, .acq_rel) > 0) w.once();
-            w.c.io.sleep(.fromMilliseconds(200), .awake) catch return;
-            since_look += 200;
-        }
+        if (!w.native_done and !stopRequested() and !w.cancel.requested.load(.acquire)) w.onceNative();
     }
 
-    /// Whether the engine started since this was last asked.
-    fn engineStarted(w: *Warmer) bool {
-        if (w.memory) |m| if (m.engineReturns()) |n| {
-            defer w.returns = n;
-            // First seen now: what the socket said until then covered it.
-            return if (w.returns) |before| n != before else false;
-        };
-        const now = w.calls.socket(w.c.io, w.c.cfg.engine_host);
-        defer w.socket = now;
-        return engine.SocketIdentity.changed(w.socket, now);
-    }
-
-    /// The native store's warm (`job_steps.warmNative`), said in one line. Once for the pool: nothing
-    /// wipes the store while the runner is up, and an eviction is made good by the job that
-    /// needs what it took.
+    /// The native store's warm (`job_steps.warmNative`), said in one line.
     fn onceNative(w: *Warmer) void {
         _ = w.arena.reset(.retain_capacity);
         const arena = w.arena.allocator();
@@ -836,107 +697,7 @@ pub const Warmer = struct {
         );
     }
 
-    /// One warm, said in one line.
-    fn once(w: *Warmer) void {
-        const turn = w.engineTurn() orelse return;
-        defer if (turn) |dir| dir.close(w.c.io);
-        _ = w.arena.reset(.retain_capacity);
-        const arena = w.arena.allocator();
-        const cfg = w.c.cfg;
-        w.admitted = false;
-        var msg: []const u8 = "";
-        const result = w.calls.warm(arena, w.c.io, .{
-            .dagger_cmd = cfg.dagger_cmd,
-            .image = cfg.image,
-            .engine = cfg.engineEndpoint(),
-            .gpa = w.c.gpa,
-            .package_caches = cfg.package_caches,
-            .zig_local_cache = cfg.zig_local_cache,
-            .zig_local_cache_max_mb = cfg.zig_local_cache_max_mb,
-            .cargo_target_cache = cfg.cargo_target_cache,
-            .zig_seeds = cfg.zig_seeds,
-            .step_user = cfg.step_user,
-            .provisioned_image = cfg.provisioned_image,
-            .cancel = &w.cancel,
-        }, .{ .ptr = w, .readyFn = ready }, &msg);
-        const ms = std.Io.Clock.awake.now(w.c.io).toMilliseconds() - w.admitted_ms;
-        if (w.admitted and w.memory != null and ms < cached_ms) w.gate.replayed();
-        if (w.admitted) if (w.memory != null) if (w.gate.ended()) |learned| sayUnallocated(
-            w.c,
-            "the pre-warm raised the engine's memory by {f} at most ({s}); reserving {f} for it",
-            .{
-                admission.gb(learned.seen_mb),
-                if (learned.alone) "alone" else "beside jobs",
-                admission.gb(learned.estimate_mb),
-            },
-        );
-        const warmed = result catch |e| {
-            if (e == error.Cancelled or w.cancel.requested.load(.acquire)) return;
-            if (w.failed) |f| if (f == e) return;
-            w.failed = e;
-            sayUnallocated(w.c, "pre-warm failed ({s}): {s}; the first job builds it", .{
-                @errorName(e),
-                if (msg.len > 0) msg else "no message",
-            });
-            return;
-        };
-        w.failed = null;
-        // The packages' fingerprint names the provisioned seed, whose packages are the archive's
-        // on the day it was built (set_up.zig, `provision_packages`).
-        sayUnallocated(w.c, "pre-warm: base container{s} built in {d}.{d} s ({s}{s}{s})", .{
-            if (warmed.seeded) " and Zig seed" else "",
-            @divTrunc(ms, 1000),
-            @divTrunc(@mod(ms, 1000), 100),
-            warmed.image,
-            if (warmed.packages != null) ", packages " else "",
-            warmed.packages orelse "",
-        });
-        if (warmed.pulled_note) |note| sayUnallocated(w.c, "pre-warm: {s}", .{note});
-    }
-
-    /// This warm's turn on the engine: the directory of the engine's socket, locked, which closing
-    /// unlocks; null inside when there is nothing to lock; null outside when a stop came first.
-    /// Pools that share an engine (razorbill's two systemd units) started together and both built
-    /// the base container and the seed in parallel, 205 s each: the engine does not merge two
-    /// identical builds. One at a time, the second finds it all cached (`cached_ms`). The lock is
-    /// on the socket's directory because it is the one place every runner of an engine can open:
-    /// under systemd's ProtectSystem=strict and PrivateTmp it is read-only and /tmp is private, and
-    /// under compose the engine-socket volume is all the runner shares with the engine. Opening it
-    /// only needs read access, and flock works through a read-only mount and across containers (it
-    /// locks the inode). A holder that dies releases it with its descriptors. A TCP engine, or a
-    /// directory that cannot be opened or locked, warms unlocked, as before.
-    fn engineTurn(w: *Warmer) ??std.Io.Dir {
-        const io = w.c.io;
-        const host = w.c.cfg.engine_host;
-        if (!std.mem.startsWith(u8, host, "unix://")) return @as(?std.Io.Dir, null);
-        const path = std.fs.path.dirname(host["unix://".len..]) orelse
-            return @as(?std.Io.Dir, null);
-        // Iterable: opened for reading, not as a bare path, which flock refuses.
-        const dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch
-            return @as(?std.Io.Dir, null);
-        const file: std.Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
-        var said = false;
-        while (true) {
-            const taken = file.tryLock(io, .exclusive) catch {
-                dir.close(io);
-                return @as(?std.Io.Dir, null);
-            };
-            if (taken) return dir;
-            if (!said) sayUnallocated(
-                w.c,
-                "pre-warm waiting for another runner's warm on this engine ({s})",
-                .{path},
-            );
-            said = true;
-            // In steps, so a stop is not kept waiting.
-            if (stopRequested() or w.cancel.requested.load(.acquire)) break;
-            io.sleep(.fromMilliseconds(200), .awake) catch break;
-        }
-        dir.close(io);
-        return null;
-    }
-
-    /// The engine accepted the session: through the gate, as a job of its own, unless a stop
+    /// The warm is about to make something: through the gate, as a job of its own, unless a stop
     /// comes first.
     fn ready(ptr: *anyopaque) bool {
         const w: *Warmer = @ptrCast(@alignCast(ptr));
@@ -1762,67 +1523,6 @@ test "a held runner looks again when a reservation drops, not at its next rechec
     try std.testing.expectEqual(@as(u32, 1), memory.polling);
 }
 
-test "a runner holds while the engine is near its own cap, though the machine has memory" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const io = std.testing.io;
-    var server: @import("github/testserver.zig").Server = undefined;
-    try server.start();
-    defer server.stop();
-    var url_buf: [64]u8 = undefined;
-    const base = try arena.dupe(u8, server.url(&url_buf, "127.0.0.1", "/broker/"));
-
-    // The machine: 8 GB available, calm. The engine (#142): 3.6 of its 4 GB in use.
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    try tmp.dir.writeFile(io, .{ .sub_path = "meminfo", .data = "MemAvailable: 8388608 kB\n" });
-    try tmp.dir.createDirPath(io, "cg/docker-e.scope");
-    var scope = try tmp.dir.openDir(io, "cg/docker-e.scope", .{});
-    defer scope.close(io);
-    try scope.writeFile(io, .{ .sub_path = "memory.max", .data = "4294967296\n" });
-    try scope.writeFile(io, .{ .sub_path = "memory.current", .data = "3774873600\n" });
-    try scope.writeFile(io, .{ .sub_path = "memory.stat", .data = "inactive_file 0\n" });
-    var slots: [1]admission.Admission.Slot = undefined;
-    var memory: admission.Admission = .init(io, .{}, &slots);
-    memory.paths = .{
-        .meminfo = try std.fs.path.join(arena, &.{ dir, "meminfo" }),
-        .pressure = "/nonexistent",
-        .cgroup_root = try std.fs.path.join(arena, &.{ dir, "cg" }),
-    };
-    const cgroup = try std.fs.path.join(arena, &.{ dir, "cg", "docker-e.scope" });
-    memory.engine.source = .{ .cgroup = cgroup };
-    memory.recheck = .fromMilliseconds(10);
-    var gate: admission.Gate = .{ .pool = &memory };
-
-    var out_buf: [4096]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&out_buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
-    var err_buf: [1024]u8 = undefined;
-    var err: std.Io.Writer = .fixed(&err_buf);
-    var cfg: Config = .{ .gh_token = "", .scope = undefined };
-    var c = testRunner(arena, &log, &err, &cfg);
-    c.gate = &gate;
-    const creds: auth.Credentials = undefined;
-    var token: []const u8 = "tok";
-    var token_at = std.Io.Clock.real.now(io).toSeconds();
-
-    try std.testing.expectEqual(Cycle.held, try listen(c, creds, base, "s", &token, &token_at));
-    try std.testing.expectEqual(@as(u32, 0), server.polls.load(.acquire));
-    const hold = gate.check().?;
-    try std.testing.expect(hold == .engine);
-    // A job's compiles end: the engine is back to 1 GB, and the runner takes jobs again.
-    try scope.writeFile(io, .{ .sub_path = "memory.current", .data = "1073741824\n" });
-    try std.testing.expect(try admit(c, &gate, hold));
-    const said = out.buffered();
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, "the engine's cgroup is"));
-    try std.testing.expect(std.mem.indexOf(u8, said, "capped at 4.0 GB") != null);
-    try std.testing.expect(std.mem.indexOf(u8, said, "engine 3.5 GB of 4.0 GB in use") != null);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, "taking jobs again"));
-    try std.testing.expectEqual(@as(u32, 1), memory.polling);
-}
-
 test "a poll that is never answered is given up after its timeout" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -1895,23 +1595,6 @@ test "a stop signal ends a long poll in flight on the library, promptly, and the
     try std.testing.expectEqual(std.http.Status.ok, echo.status);
 }
 
-test "a repository whose output keys run over the limit is remembered once" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    var so: SlowOutputs = .{ .io = std.testing.io, .gpa = std.testing.allocator };
-    defer {
-        var it = so.repos.keyIterator();
-        while (it.next()) |k| std.testing.allocator.free(k.*);
-        so.repos.deinit(std.testing.allocator);
-    }
-    try std.testing.expect(so.spent("o/r") == null);
-    try std.testing.expect(so.record("o/r", 25_600)); // the first job over the limit says so
-    try std.testing.expect(!so.record("o/r", 30_000)); // later ones stay quiet
-    try std.testing.expectEqual(@as(?i64, 25_600), so.spent("o/r"));
-    // Another repository is unaffected: the cost follows the checkout's size, not the runner's.
-    try std.testing.expect(so.spent("o/small") == null);
-}
-
 test "the pool logs what it trusts once at startup, and warns when prod trusts every ref" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -1949,245 +1632,7 @@ test "the pool logs what it trusts once at startup, and warns when prod trusts e
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), warning) != null);
 }
 
-/// `job_steps.warm` for the Warmer's tests: what it was asked, and the gate as the warm found it.
-const FakeWarm = struct {
-    var calls: std.atomic.Value(u32) = .init(0);
-    var opts: job_steps.Options = .{};
-    var memory: ?*admission.Admission = null;
-    var during: ?admission.Admission.Slot = null;
-    /// How long the warm takes, and what it raises the engine's working set by, if measured.
-    var took_ms: i64 = 0;
-    var rose_mb: ?u64 = null;
-
-    fn warm(_: Allocator, _: std.Io, o: job_steps.Options, ready: job_steps.Ready, _: *[]const u8) anyerror!@import("steps/set_up.zig").Warmed {
-        _ = calls.fetchAdd(1, .acq_rel);
-        opts = o;
-        if (!ready.readyFn(ready.ptr)) return error.Cancelled;
-        const w: *Warmer = @ptrCast(@alignCast(ready.ptr));
-        w.admitted_ms -= took_ms;
-        if (memory) |m| {
-            const s = &m.slots[m.slots.len - 1];
-            during = s.*;
-            if (rose_mb) |mb| {
-                s.base_mb = 600;
-                s.peak_mb = 600 + mb;
-            }
-        }
-        return .{ .image = "docker.io/library/ubuntu:24.04@sha256:abc", .seeded = o.zig_seeds.len > 0, .packages = "0123456789ab" };
-    }
-    fn socket(_: std.Io, _: []const u8) ?engine.SocketIdentity {
-        return sockets[@min(looks, sockets.len - 1)];
-    }
-    var sockets: []const ?engine.SocketIdentity = &.{null};
-    var looks: usize = 0;
-    const calls_: Warmer.Calls = .{ .warm = warm, .socket = socket };
-};
-
-fn testWarmer(c: Runner, memory: ?*admission.Admission) !*Warmer {
-    const w = (try Warmer.init(c, memory, 1)).?;
-    w.calls = FakeWarm.calls_;
-    FakeWarm.calls.store(0, .release);
-    FakeWarm.memory = memory;
-    FakeWarm.during = null;
-    FakeWarm.took_ms = 0;
-    FakeWarm.rose_mb = null;
-    return w;
-}
-
-test "the pre-warm builds the job's base container and Zig seed through the memory gate, as a job of its own" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    try tmp.dir.writeFile(io, .{ .sub_path = "meminfo", .data = "MemAvailable: 8388608 kB\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "pressure", .data = "some avg10=50.00 avg60=20.00 avg300=5.00 total=900\n" });
-    // One runner and the pre-warm, as `pool` makes them.
-    var slots: [2]admission.Admission.Slot = undefined;
-    var memory: admission.Admission = .init(io, .{}, &slots);
-    memory.paths = .{
-        .meminfo = try std.fs.path.join(arena, &.{ dir, "meminfo" }),
-        .pressure = try std.fs.path.join(arena, &.{ dir, "pressure" }),
-    };
-    memory.recheck = .fromMilliseconds(10);
-
-    var out_buf: [4096]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&out_buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
-    var cfg: Config = .{
-        .gh_token = "",
-        .scope = undefined,
-        .trusted_refs = "refs/heads/main",
-        .zig_seeds = &.{.{ .version = "0.17.0", .sha256 = "00" }},
-    };
-    const c = testRunner(arena, &log, &out, &cfg);
-    const w = try testWarmer(c, &memory);
-    defer w.arena.deinit();
-
-    // A stop while the gate holds the warm: it gives up there, having taken nothing.
-    w.cancel.request(1);
-    w.once();
-    try std.testing.expectEqual(@as(u32, 1), FakeWarm.calls.load(.acquire));
-    try std.testing.expect(FakeWarm.during == null);
-    try std.testing.expectEqual(@as(u32, 0), memory.polling);
-    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), slots[1].started_ms);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "pre-warm holding back"));
-    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "pre-warm:") == null);
-
-    // Memory back: the warm takes the pool's extra slot while it runs, under its own name, and
-    // asks for what a job of this runner builds, the seed included.
-    w.cancel = .{};
-    try tmp.dir.writeFile(io, .{ .sub_path = "pressure", .data = "some avg10=0.00 avg60=0.00 avg300=0.00 total=900\n" });
-    w.once();
-    const during = FakeWarm.during.?;
-    try std.testing.expect(during.started_ms != std.math.minInt(i64));
-    try std.testing.expectEqual(admission.jobKey("", "", Warmer.job_name), during.key.?);
-    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), slots[0].started_ms);
-    try std.testing.expectEqualStrings("0.17.0", FakeWarm.opts.zig_seeds[0].version);
-    try std.testing.expect(FakeWarm.opts.cancel == &w.cancel);
-    // Over: it reserves nothing, and said what it built from which image.
-    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), slots[1].started_ms);
-    try std.testing.expectEqual(@as(u32, 0), memory.polling);
-    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "pre-warm: base container and Zig seed built in 0.") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "(docker.io/library/ubuntu:24.04@sha256:abc, packages 0123456789ab)") != null);
-}
-
-test "a pre-warm that found everything cached is not learned from: the cold warm's estimate stays" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    var out_buf: [4096]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&out_buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
-    var cfg: Config = .{ .gh_token = "", .scope = undefined, .trusted_refs = "refs/heads/main" };
-    const c = testRunner(arena, &log, &out, &cfg);
-    var slots: [2]admission.Admission.Slot = undefined;
-    var memory: admission.Admission = .init(std.testing.io, .{ .margin_percent = 0 }, &slots);
-    memory.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    const w = try testWarmer(c, &memory);
-    defer w.arena.deinit();
-
-    // razorbill's cold warm: 40 s, 1.3 GB.
-    FakeWarm.took_ms = 40 * std.time.ms_per_s;
-    FakeWarm.rose_mb = 1340;
-    w.once();
-    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "reserving 1.3 GB for it") != null);
-    // Then warms that found it all cached, 0.4 s and nothing raised, more of them than a name
-    // keeps runs of: each still reserves the cold estimate, and none is learned.
-    FakeWarm.took_ms = 400;
-    FakeWarm.rose_mb = 0;
-    for (0..admission.Learned.kept + 1) |_| {
-        out.end = 0;
-        w.once();
-        try std.testing.expectEqual(@as(?u32, 1340), FakeWarm.during.?.est_mb);
-        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "reserving") == null);
-    }
-    // A restart whose first warm is cached, the other instance having warmed the engine: nothing
-    // learned, so the warm after the next wipe reserves the worst case.
-    memory.learned = .{};
-    w.once();
-    w.once();
-    try std.testing.expectEqual(@as(?u32, null), FakeWarm.during.?.est_mb);
-}
-
-test "an engine start asks for a pre-warm: the gate's count where it sees the engine, else its socket appearing or replaced" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    var out_buf: [1024]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&out_buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
-    var cfg: Config = .{ .gh_token = "", .scope = undefined, .trusted_refs = "refs/heads/main" };
-    const c = testRunner(arena, &log, &out, &cfg);
-
-    // No cgroup to see (compose): the socket. Absent at start, then there, then replaced.
-    const one: engine.SocketIdentity = .{ .inode = 1, .ctime = .{ .nanoseconds = 5 } };
-    const two: engine.SocketIdentity = .{ .inode = 2, .ctime = .{ .nanoseconds = 9 } };
-    FakeWarm.sockets = &.{ null, null, one, one, two, null };
-    FakeWarm.looks = 0;
-    const w = try testWarmer(c, null);
-    defer w.arena.deinit();
-    w.socket = null;
-    var started: [5]bool = undefined;
-    for (&started) |*s| {
-        FakeWarm.looks += 1;
-        s.* = w.engineStarted();
-    }
-    try std.testing.expectEqualSlices(bool, &.{ false, true, false, true, false }, &started);
-
-    // The gate sees the engine: its count, whatever the socket does.
-    var slots: [2]admission.Admission.Slot = undefined;
-    var memory: admission.Admission = .init(std.testing.io, .{}, &slots);
-    w.memory = &memory;
-    try std.testing.expect(!w.engineStarted());
-    memory.engine.seen = true;
-    try std.testing.expect(!w.engineStarted());
-    try std.testing.expect(!w.engineStarted());
-    memory.engine.returns += 1;
-    try std.testing.expect(w.engineStarted());
-    try std.testing.expect(!w.engineStarted());
-
-    // Asked for by the pool's start, and again by a job that waited for the engine.
-    try std.testing.expectEqual(@as(u32, 1), w.requests.load(.acquire));
-    w.request();
-    try std.testing.expectEqual(@as(u32, 2), w.requests.load(.acquire));
-}
-
-test "two pools on one engine pre-warm one after the other, and a stop ends the wait" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    var out_buf: [2048]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&out_buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
-    var cfg: Config = .{
-        .gh_token = "",
-        .scope = undefined,
-        .trusted_refs = "refs/heads/main",
-        .engine_host = try std.fmt.allocPrint(arena, "unix://{s}/engine.sock", .{dir}),
-    };
-    const c = testRunner(arena, &log, &out, &cfg);
-    // Each its own open of the directory, as two processes have.
-    const first = try testWarmer(c, null);
-    defer first.arena.deinit();
-    const second = try testWarmer(c, null);
-    defer second.arena.deinit();
-
-    // The first is warming: the second waits for it, building nothing meanwhile, and warms once
-    // it is done.
-    const turn = first.engineTurn().?.?;
-    const t = try std.Thread.spawn(.{}, Warmer.once, .{second});
-    try io.sleep(.fromMilliseconds(600), .awake);
-    try std.testing.expectEqual(@as(u32, 0), FakeWarm.calls.load(.acquire));
-    turn.close(io);
-    t.join();
-    try std.testing.expectEqual(@as(u32, 1), FakeWarm.calls.load(.acquire));
-    const waiting = "pre-warm waiting for another runner's warm on this engine";
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), waiting));
-    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "pre-warm: base container") != null);
-
-    // A stop while it waits: it gives up there, having built nothing.
-    out.end = 0;
-    const again = first.engineTurn().?.?;
-    defer again.close(io);
-    second.cancel.request(1);
-    second.once();
-    try std.testing.expectEqual(@as(u32, 1), FakeWarm.calls.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), waiting));
-    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "pre-warm:") == null);
-
-    // A TCP engine has no directory to share: warmed unlocked, as before.
-    cfg.engine_host = "tcp://127.0.0.1:1234";
-    try std.testing.expect(first.engineTurn().? == null);
-}
-
-test "no pre-warm when it is off, with RUNNER_ENGINE=cli, or when the runner trusts no ref" {
+test "no pre-warm when it is off, or when the runner trusts no ref" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -2196,18 +1641,10 @@ test "no pre-warm when it is off, with RUNNER_ENGINE=cli, or when the runner tru
     var log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
     var cfg: Config = .{ .gh_token = "", .scope = undefined, .trusted_refs = "refs/heads/main", .prewarm = false };
     const c = testRunner(arena, &log, &out, &cfg);
-    // Off: nothing made, so nothing is sent, and a job that waited asks no one.
+    // Off: nothing made, so nothing is said.
     try std.testing.expect(try Warmer.init(c, null, 1) == null);
     try std.testing.expectEqual(@as(usize, 0), out.buffered().len);
     cfg.prewarm = true;
-    cfg.engine = .cli;
-    try std.testing.expect(try Warmer.init(c, null, 1) == null);
-    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "pre-warm skipped: RUNNER_ENGINE=cli") != null);
-    cfg.engine = .none;
-    try std.testing.expect(try Warmer.init(c, null, 1) == null);
-    const none_said = "pre-warm skipped: there is no engine to warm";
-    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), none_said) != null);
-    cfg.engine = .direct;
     cfg.trusted_refs = "";
     try std.testing.expect(try Warmer.init(c, null, 1) == null);
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "trusts no ref") != null);
@@ -2222,6 +1659,9 @@ const FakeNative = struct {
     var failure: ?anyerror = null;
     /// A stop comes while it builds: the seed's build was killed, and the warm returns as made.
     var stopped_during = false;
+    /// How long the warm takes, and what it raises its slot's working set by, if measured.
+    var took_ms: i64 = 0;
+    var rose_mb: ?u64 = null;
 
     /// It runs until `released` or a cancel, as a warm that takes minutes does.
     var block = false;
@@ -2231,11 +1671,20 @@ const FakeNative = struct {
         _ = calls.fetchAdd(1, .acq_rel);
         opts = o;
         if (!ready.readyFn(ready.ptr)) return error.Cancelled;
+        const w: *Warmer = @ptrCast(@alignCast(ready.ptr));
+        w.admitted_ms -= took_ms;
         while (block and !released.load(.acquire)) {
             if (o.cancel.?.requested.load(.acquire)) return error.Cancelled;
             io.sleep(.fromMilliseconds(5), .awake) catch return error.Cancelled;
         }
-        if (memory) |m| during = m.slots[m.slots.len - 1];
+        if (memory) |m| {
+            const s = &m.slots[m.slots.len - 1];
+            during = s.*;
+            if (rose_mb) |mb| {
+                s.base_mb = 600;
+                s.peak_mb = 600 + mb;
+            }
+        }
         if (stopped_during) {
             o.cancel.?.request(1);
             return .{ .seed_failure = "its build exited 137" };
@@ -2248,7 +1697,7 @@ const FakeNative = struct {
     }
 };
 
-test "the native pre-warm runs with no engine, through the gate, for what a job gets, and a failure is only said" {
+test "the native pre-warm runs through the gate, for what a job gets, and a failure is only said" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -2273,30 +1722,21 @@ test "the native pre-warm runs with no engine, through the gate, for what a job 
         .gh_token = "",
         .scope = undefined,
         .trusted_refs = "refs/heads/main",
-        .backend = .native,
-        .engine = .none,
         .native_store = "/nonexistent/native",
         .zig_seeds = &.{.{ .version = "0.17.0", .sha256 = "00" }},
     };
     const c = testRunner(arena, &log, &out, &cfg);
     const w = (try Warmer.init(c, &memory, 1)).?;
     defer w.arena.deinit();
-    // No engine to warm; the native store is.
-    try std.testing.expect(!w.engine_warm);
-    try std.testing.expect(w.native != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "pre-warm: there is no engine to warm; warming the native store") != null);
     w.calls.warm_native = FakeNative.warm;
-    w.calls.warm = FakeWarm.warm;
-    FakeWarm.calls.store(0, .release);
     FakeNative.calls.store(0, .release);
     FakeNative.memory = &memory;
     FakeNative.during = null;
     FakeNative.failure = null;
 
-    // What `run` does for a pool with no engine: the native warm, then nothing more to wait for.
+    // What `run` does: the native warm, then nothing more to wait for.
     w.run();
     try std.testing.expectEqual(@as(u32, 1), FakeNative.calls.load(.acquire));
-    try std.testing.expectEqual(@as(u32, 0), FakeWarm.calls.load(.acquire));
     // What a job is given: the runner's image and seeds, the native settings, and the warm's gate,
     // whose slot is held under the warm's own name while it runs.
     try std.testing.expectEqualStrings(cfg.image, FakeNative.opts.image);
@@ -2333,6 +1773,57 @@ test "the native pre-warm runs with no engine, through the gate, for what a job 
     try std.testing.expectEqual(@as(u32, 3), FakeNative.calls.load(.acquire));
 }
 
+test "a pre-warm that found everything in the store is not learned from: the cold warm's estimate stays" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var out_buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
+    var cfg: Config = .{
+        .gh_token = "",
+        .scope = undefined,
+        .trusted_refs = "refs/heads/main",
+        .native_store = "/nonexistent/native",
+    };
+    const c = testRunner(arena, &log, &out, &cfg);
+    var slots: [2]admission.Admission.Slot = undefined;
+    var memory: admission.Admission = .init(std.testing.io, .{ .margin_percent = 0 }, &slots);
+    memory.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
+    const w = (try Warmer.init(c, &memory, 1)).?;
+    defer w.arena.deinit();
+    w.calls.warm_native = FakeNative.warm;
+    FakeNative.memory = &memory;
+    FakeNative.failure = null;
+    FakeNative.stopped_during = false;
+    defer {
+        FakeNative.took_ms = 0;
+        FakeNative.rose_mb = null;
+    }
+
+    // A cold warm: 40 s, 1.3 GB.
+    FakeNative.took_ms = 40 * std.time.ms_per_s;
+    FakeNative.rose_mb = 1340;
+    w.onceNative();
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "reserving 1.3 GB for it") != null);
+    // Then warms that found it all made, 0.4 s and nothing raised, more of them than a name
+    // keeps runs of: each still reserves the cold estimate, and none is learned.
+    FakeNative.took_ms = 400;
+    FakeNative.rose_mb = 0;
+    for (0..admission.Learned.kept + 1) |_| {
+        out.end = 0;
+        w.onceNative();
+        try std.testing.expectEqual(@as(?u32, 1340), FakeNative.during.?.est_mb);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "reserving") == null);
+    }
+    // A restart whose first warm finds it all made: nothing learned, so the warm after the store
+    // is emptied reserves the worst case.
+    memory.learned = .{};
+    w.onceNative();
+    w.onceNative();
+    try std.testing.expectEqual(@as(?u32, null), FakeNative.during.?.est_mb);
+}
+
 fn releaseAfter(io: std.Io, ms: i64) void {
     io.sleep(.fromMilliseconds(ms), .awake) catch return;
     FakeNative.released.store(true, .release);
@@ -2349,8 +1840,6 @@ test "before-listen: the pool waits for the native warm, and a failure, a stop o
         .gh_token = "",
         .scope = undefined,
         .trusted_refs = "refs/heads/main",
-        .backend = .native,
-        .engine = .none,
         .native_store = "/nonexistent/native",
         .prewarm_before_listen = true,
     };
@@ -2425,20 +1914,4 @@ test "before-listen: the pool waits for the native warm, and a failure, a stop o
         w.beforeListen();
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), register) == null);
     }
-}
-
-test "the gate looks for the engine's cgroup only where there is an engine" {
-    var cfg: Config = .{
-        .gh_token = "",
-        .scope = undefined,
-        .engine_host = "unix:///run/dagger/engine.sock",
-    };
-    try std.testing.expectEqualStrings(cfg.engine_host, engineSource(&cfg).host);
-    cfg.engine_cgroup = "/sys/fs/cgroup/engine";
-    try std.testing.expectEqualStrings(cfg.engine_cgroup, engineSource(&cfg).cgroup);
-    cfg.engine_cgroup = "none";
-    try std.testing.expect(engineSource(&cfg) == .off);
-    cfg.engine_cgroup = "";
-    cfg.engine = .none;
-    try std.testing.expect(engineSource(&cfg) == .off);
 }
