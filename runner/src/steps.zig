@@ -10,7 +10,6 @@
 //! earlier results (conditions, expressions, step outputs), and `withExec(expect: ANY)` returns the
 //! real exit code and separate stdout/stderr, even for steps served from Dagger's cache.
 const std = @import("std");
-const builtin = @import("builtin");
 const job_mod = @import("job.zig");
 const sink = @import("sink.zig");
 const broker = @import("github/broker.zig");
@@ -32,7 +31,6 @@ const native_reused_note = @import("steps/JobLog.zig").native_reused_note;
 const noteReusedSteps = @import("steps/JobLog.zig").noteReusedSteps;
 const Evaluator = @import("steps/Evaluator.zig");
 const StepCtx = @import("steps/Evaluator.zig").StepCtx;
-const checkout = @import("steps/checkout.zig");
 const shellLine = @import("steps/scripts.zig").shellLine;
 const testregistry = @import("native/oci/testregistry.zig");
 const oci_layer = @import("native/oci/layer.zig");

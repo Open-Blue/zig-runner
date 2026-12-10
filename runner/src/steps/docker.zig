@@ -10,7 +10,6 @@ const action = @import("../action.zig");
 const Evaluator = @import("Evaluator.zig");
 const Exec = @import("Exec.zig");
 const SecretRef = @import("../steps.zig").SecretRef;
-const run = @import("../steps.zig").run;
 const splitEnv = @import("../steps.zig").splitEnv;
 const inputEnv = @import("../steps.zig").inputEnv;
 const shellQuote = @import("../steps.zig").shellQuote;
