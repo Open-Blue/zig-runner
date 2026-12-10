@@ -16,18 +16,10 @@ src/steps/js.zig	4268dbbb4a224ea1	cwd.deleteTree(io, out) catch {};
 src/steps/services.zig	ee65620980ca9c0f	}) catch {};
 src/dbtest.zig	1042c3527a624164	) catch "select 1") catch {};
 src/dbtest.zig	1042c3527a624164	) catch "select 1") catch {};
-src/engine.zig	2b83a819b1027f0f	) catch unreachable;
-src/engine.zig	2cfcd63d57948dff	_ = std.fmt.bufPrint(&traceparent, "00-{x}-{x}-01", .{ &trace, &span }) catch unreachable;
-src/engine.zig	4ccb3045d250b134	send(c, ok) catch {};
-src/engine.zig	6a9b75e3d3117e62	s.io.sleep(.fromMilliseconds(100), .awake) catch {};
-src/engine.zig	bae694dfb25cbf7f	head(b) catch {}; // until the client goes
-src/engine.zig	c5231938590805ff	_ = s.request(arena_state.allocator(), "POST", "/shutdown", "", no_limit) catch {};
-src/engine.zig	ec4edcf479326b49	c.stream.shutdown(c.io, .both) catch {};
 src/expr.zig	7613333f1b89398c	const n = std.unicode.utf8Encode(@intCast(c), &buf) catch unreachable;
 src/expr.zig	b854a1489067ccef	unreachable) catch n;
 src/fuzz.zig	2d30a7cf5ab206f2	_ = std.Uri.parse(ch.realm) catch {};
 src/fuzz.zig	5e7e5f598f975c12	_ = std.json.parseFromSliceLeaky(image.Config, arena, json, .{ .ignore_unknown_fields = true }) catch {};
-src/fuzz.zig	62efc7d3848ec219	_ = hpack.huffmanDecode(a.allocator(), take(smith, &buf)) catch {};
 src/fuzz.zig	eb7745f4ed55531b	_ = minisign.verify(pk, content, sig) catch {};
 src/github/feed.zig	015e7cab012a0c81	writeFrame(s.io, w, Opcode.close, true, &.{ 0x03, 0xE8 }) catch {};
 src/github/feed.zig	4045dfff4fa88126	sel.concurrent(.timeout, sleep, .{ io, limit }) catch {};
@@ -122,7 +114,6 @@ src/yaml.zig	2575e611ef33ef49	const n = std.unicode.utf8Encode(@intCast(cp), &en
 src/zig_release.zig	f3b032d75b879c37	const pk = minisign.PublicKey.parse(public_key) catch unreachable;
 tools/exprcorpus.zig	79bdabb2a1be65b6	defer out.flush() catch {};
 tools/hashfilescorpus.zig	79bdabb2a1be65b6	defer out.flush() catch {};
-tools/hpackcorpus.zig	79bdabb2a1be65b6	defer out.flush() catch {};
 tools/regexcorpus.zig	79bdabb2a1be65b6	defer out.flush() catch {};
 tools/rsacorpus.zig	79bdabb2a1be65b6	defer out.flush() catch {};
 tools/test_shards.zig	4fa12925106b3fd1	s.writer.interface.flush() catch {};

@@ -19,7 +19,6 @@ const std = @import("std");
 const job_mod = @import("../job.zig");
 const sink = @import("../sink.zig");
 const redact = @import("../redact.zig");
-const engine = @import("../engine.zig");
 const matcher = @import("../matcher.zig");
 /// commands.zig; not `commands`, which is a field of `JobLog`.
 const commands_mod = @import("../commands.zig");
@@ -539,12 +538,6 @@ fn annotateLocked(sh: *JobLog, step: u32, an: commands_mod.Annotation) void {
     sh.annotations.append(sh.arena, .{ .step = step, .an = copy }) catch {};
 }
 
-/// Appends one formatted line to `step`'s log, taking the lock `appendLocked` needs.
-pub fn appendFmt(sh: *JobLog, step: u32, comptime fmt: []const u8, args: anytype) void {
-    const text = std.fmt.allocPrint(sh.arena, fmt, args) catch return;
-    sh.appendLocked(step, text);
-}
-
 /// Masks `value` (and each of its lines) in everything logged from now on, in every sink.
 ///
 /// The set keeps them longest first, so a secret that begins with another is masked whole. It
@@ -848,34 +841,22 @@ const Demux = struct {
     }
 };
 
-/// Reads `dagger run`'s progress log from `file` to its end, handing each line to the step it
-/// belongs to, then tells `awaitLive` that no more arrive.
-pub fn readLogs(io: std.Io, sh: *JobLog, file: std.Io.File) void {
-    defer {
-        sh.stream_ended.store(true, .release);
-        sh.advance();
-    }
-    var demux: Demux = .{ .sh = sh };
-    var rbuf: [64 * 1024]u8 = undefined;
-    var fr = file.readerStreaming(io, &rbuf);
-    const r = &fr.interface;
-    while (true) {
-        const raw = r.takeDelimiter('\n') catch |e| switch (e) {
-            error.StreamTooLong => {
-                _ = r.discardDelimiterInclusive('\n') catch return;
-                continue;
-            },
-            error.ReadFailed => return,
-        } orelse return;
-        demux.feed(std.mem.trimEnd(u8, raw, "\r"));
-    }
-}
+/// A piece of an exec's output: its span (the exec), its stream and its text (`SpanDemux`).
+pub const LogRecord = struct {
+    /// The span's id ("" when the record has none).
+    span: []const u8,
+    /// 1 stdout, 2 stderr, 0 unknown.
+    stream: u8,
+    text: []const u8,
+    /// A repeat of output already logged: skipped.
+    verbose: bool = false,
+    /// The span's stream ended.
+    eof: bool = false,
+};
 
-/// Routes a direct session's log records to steps. Each exec is a span: its output arrives as
-/// records with the span's id, in pieces that are joined into lines here. A span belongs to the
-/// step whose `begin` marker it prints; records the engine marks verbose (a repeat of output it
-/// already logged, such as a `stdout` field's value) are skipped, as in Dagger's own progress
-/// output.
+/// Routes execs' output to steps (`Backend` and `docker_action` feed it). Each exec is a span: its
+/// output arrives as records with the span's id, in pieces that are joined into lines here. A span
+/// belongs to the step whose `begin` marker it prints.
 pub const SpanDemux = struct {
     sh: *JobLog,
     gpa: Allocator,
@@ -894,7 +875,7 @@ pub const SpanDemux = struct {
 
     pub const max_line_bytes = 1024 * 1024;
 
-    pub fn onRecord(ptr: *anyopaque, rec: engine.LogRecord) void {
+    pub fn onRecord(ptr: *anyopaque, rec: LogRecord) void {
         const d: *SpanDemux = @ptrCast(@alignCast(ptr));
         if (rec.verbose) return;
         d.mu.lockUncancelable(d.sh.io);
@@ -1134,15 +1115,13 @@ fn replayRecorded(sh: *JobLog, step: u32, stdout: []const u8, stderr: []const u8
     }
 }
 
-/// The note a replayed step's log ends with. The runner counts it per job (see `loop/job.zig`), so
-/// a step cached by the engine is visible in the runner's own log, not only in the step's.
-pub const reused_note = "Reused from Dagger's cache: this step's inputs were unchanged since " ++
-    "an earlier run, so the output above was recorded then.";
-/// The same note for a step the native backend replayed from its layer store (`native/Store.zig`).
+/// The note the log of a step the native backend replayed from its layer store ends with
+/// (`native/Store.zig`). The runner counts it per job (see `loop/job.zig`), so a replayed step is
+/// visible in the runner's own log, not only in the step's.
 pub const native_reused_note = "Reused from the native step store: this step's inputs were " ++
     "unchanged since an earlier run, so the output above was recorded then.";
 
-/// Says which steps Dagger served from cache. Decided once the session has ended and the log stream
+/// Says which steps were served from cache. Decided once the session has ended and the log stream
 /// is fully read, not when a step's output is replayed: the live stream can lag behind a step that
 /// did run, and its lines then arrive (and are dropped as duplicates) after the replay. Only a step
 /// none of whose live lines ever arrived was reused. The note goes to that step's own log, after
@@ -1214,31 +1193,6 @@ test "the marker a step's script prints is one `scan` reads, with the secret aft
     try std.testing.expectEqual(@as(u32, 2), e.marker.end);
     try std.testing.expectEqualStrings("out " ++ marker, e.before);
     try std.testing.expect(scan(marker ++ "end 2 m extra") == null);
-}
-
-test "once the log stream has ended, a step with no live lines is not waited for" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    var w: std.Io.Writer.Discarding = .init(&.{});
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    var live = [_]std.atomic.Value(u32){.init(0)};
-    var ended = [_]std.atomic.Value(bool){.init(false)};
-    var sh: JobLog = .{
-        .io = std.testing.io,
-        .arena = a.allocator(),
-        .log = &log,
-        .sink_job_id = 0,
-        .live_lines = &live,
-        .ended = &ended,
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "log", .data = "" });
-    const file = try tmp.dir.openFile(std.testing.io, "log", .{});
-    defer file.close(std.testing.io);
-    readLogs(std.testing.io, &sh, file);
-    try std.testing.expect(sh.stream_ended.load(.acquire));
-    try std.testing.expect(!awaitLive(std.testing.io, &sh, 1));
 }
 
 test "awaitLive wakes when the end marker arrives, not at its next look or bound" {
@@ -1332,116 +1286,6 @@ test "a marker a step prints itself, naming no step of the job, is output, not a
     try std.testing.expect(ended[0].load(.acquire));
 }
 
-test "a long line is cut where it splits no secret" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    var f: LogPathFixture = undefined;
-    f.init(a.allocator());
-    var out: std.Io.Writer.Allocating = .init(a.allocator());
-    f.log = .{ .stdout = .{ .writer = &out.writer } };
-    f.log.setSecrets(try redact.expand(a.allocator(), &.{"s3cret-value"}));
-    f.sh.mark = "m";
-    var sd: SpanDemux = .{ .sh = &f.sh, .gpa = std.testing.allocator, .max_line = 16 };
-    defer sd.deinit();
-    SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = marker ++ "begin 1 m\n" });
-    // 32 bytes with no newline, the secret across byte 16, in pieces of 5.
-    const text = "0123456789abc s3cret-value 98765";
-    var i: usize = 0;
-    while (i < text.len) : (i += 5)
-        SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = text[i..@min(i + 5, text.len)] });
-    SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = "\n" });
-    // Cut where the secret was not, so it is masked whole: cut at byte 16, its two halves
-    // were each shown.
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "s3cret") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "value") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "***") != null);
-    // A command is not cut short of four times the length: cut, `::add-mask::` masked its
-    // value's start and logged the rest.
-    const add = "::add-mask::a-long-added-mask-value\n";
-    for (add) |ch| SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = &.{ch} });
-    SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = "then a-long-added-mask-value\n" });
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "mask-value") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "then ***") != null);
-}
-
-test "output with no newline is cut into lines of max_line_bytes, not held whole" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    var log: sink.LogSink = .{ .stdout = .{ .writer = undefined } };
-    // No step is open, so the lines are noise: kept in `tail`, not logged.
-    var live = [_]std.atomic.Value(u32){.init(0)};
-    var ended = [_]std.atomic.Value(bool){.init(false)};
-    var sh: JobLog = .{
-        .io = std.testing.io,
-        .arena = a.allocator(),
-        .log = &log,
-        .sink_job_id = 0,
-        .live_lines = &live,
-        .ended = &ended,
-    };
-    var sd: SpanDemux = .{ .sh = &sh, .gpa = std.testing.allocator };
-    defer sd.deinit();
-    // 3.5 MiB in 64 KiB pieces, none of them ending a line.
-    const piece: [64 * 1024]u8 = @splat('x');
-    for (0..56) |_| {
-        SpanDemux.onRecord(&sd, .{ .span = "s1", .stream = 1, .text = &piece });
-        const span = sd.spans.get("s1").?;
-        try std.testing.expect(span.partial.capacity <= 2 * SpanDemux.max_line_bytes);
-    }
-    try std.testing.expectEqual(@as(usize, 3), sh.tail_len);
-    const left = sd.spans.get("s1").?.partial.items.len;
-    try std.testing.expectEqual(SpanDemux.max_line_bytes / 2, left);
-}
-
-test "a marker a step prints for another step of the job is output, not a marker" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    var buf: [2048]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
-    var live = [_]std.atomic.Value(u32){ .init(0), .init(0), .init(0) };
-    var ended = [_]std.atomic.Value(bool){ .init(false), .init(false), .init(false) };
-    var replayed = [_]bool{ false, false, false };
-    var cmds = [_]JobLog.StepCommands{ .{}, .{}, .{} };
-    var sh: JobLog = .{ .io = std.testing.io, .arena = a.allocator(), .log = &log, .sink_job_id = 0, .live_lines = &live, .ended = &ended, .replayed_steps = &replayed, .commands = &cmds, .mark = "s3cr3t" };
-    for ([_]bool{ false, true }) |direct| {
-        // Step 1 prints step 3's markers, in the old form and with a guessed secret.
-        const lines = [_][]const u8{
-            marker ++ "begin 1 s3cr3t",
-            marker ++ "begin 3",
-            "forged ::set-output name=x::1",
-            marker ++ "begin 3 guess",
-            marker ++ "end 3",
-            "partial" ++ marker ++ "end 1 s3cr3t",
-        };
-        if (direct) {
-            var sd: SpanDemux = .{ .sh = &sh, .gpa = std.testing.allocator };
-            defer sd.deinit();
-            var span: SpanDemux.Span = .{};
-            for (lines) |l| sd.line(&span, l);
-        } else {
-            var d: Demux = .{ .sh = &sh };
-            for (lines) |l| d.feed(l);
-        }
-        try std.testing.expect(ended[0].load(.acquire));
-        // Nothing reached step 3: it is still free to be replayed.
-        try std.testing.expectEqual(@as(u32, 0), live[2].load(.monotonic));
-        try std.testing.expect(!ended[2].load(.acquire));
-        try std.testing.expectEqual(@as(u32, 5), live[0].load(.monotonic));
-        ended[0].store(false, .release);
-        live[0].store(0, .monotonic);
-    }
-    const out = w.buffered();
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "[job 0 step 1 stdout] " ++ marker ++ "begin 3 guess\n"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "[job 0 step 1 stdout] partial\n"));
-    try std.testing.expect(std.mem.indexOf(u8, out, "step 3") == null);
-    // Step 3, replayed, is processed: its `::set-output` counts.
-    try std.testing.expect(awaitLiveOrReplay(std.testing.io, &sh, 3, marker ++ "begin 3 earlier\n::set-output name=v::from-3\n" ++ marker ++ "end 3 earlier\n", "", false));
-    const outs = sh.takeOutputs(3);
-    try std.testing.expectEqual(@as(usize, 1), outs.len);
-    try std.testing.expectEqualStrings("from-3", outs[0].value);
-}
-
 test "a step is noted as reused only if none of its live lines ever arrived" {
     var buf: [1024]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
@@ -1454,9 +1298,9 @@ test "a step is noted as reused only if none of its live lines ever arrived" {
     var sh: JobLog = .{ .io = std.testing.io, .arena = a.allocator(), .log = &log, .sink_job_id = 0, .live_lines = &live, .ended = &ended, .replayed_steps = &replayed };
     // Step 1 was replayed and no live line came: cached. Step 2 was replayed but its (late) live
     // lines arrived: it ran. Step 3 streamed live.
-    noteReusedSteps(&sh, reused_note);
+    noteReusedSteps(&sh, native_reused_note);
     const got = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, got, "[job 0 step 1 stdout] Reused from Dagger's cache") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "[job 0 step 1 stdout] Reused from the native step store") != null);
     try std.testing.expect(std.mem.indexOf(u8, got, "step 2") == null);
     try std.testing.expect(std.mem.indexOf(u8, got, "step 3") == null);
 }
@@ -1767,4 +1611,114 @@ test "::echo::on logs commands' own lines; add-mask with nothing to mask warns" 
     sh.step_debug = true;
     sh.beginCommands(1, &.{});
     try std.testing.expect(cmds[0].echo);
+}
+
+test "a long line is cut where it splits no secret" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var f: LogPathFixture = undefined;
+    f.init(a.allocator());
+    var out: std.Io.Writer.Allocating = .init(a.allocator());
+    f.log = .{ .stdout = .{ .writer = &out.writer } };
+    f.log.setSecrets(try redact.expand(a.allocator(), &.{"s3cret-value"}));
+    f.sh.mark = "m";
+    var sd: SpanDemux = .{ .sh = &f.sh, .gpa = std.testing.allocator, .max_line = 16 };
+    defer sd.deinit();
+    SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = marker ++ "begin 1 m\n" });
+    // 32 bytes with no newline, the secret across byte 16, in pieces of 5.
+    const text = "0123456789abc s3cret-value 98765";
+    var i: usize = 0;
+    while (i < text.len) : (i += 5)
+        SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = text[i..@min(i + 5, text.len)] });
+    SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = "\n" });
+    // Cut where the secret was not, so it is masked whole: cut at byte 16, its two halves
+    // were each shown.
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "s3cret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "value") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "***") != null);
+    // A command is not cut short of four times the length: cut, `::add-mask::` masked its
+    // value's start and logged the rest.
+    const add = "::add-mask::a-long-added-mask-value\n";
+    for (add) |ch| SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = &.{ch} });
+    SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = "then a-long-added-mask-value\n" });
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "mask-value") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "then ***") != null);
+}
+
+test "output with no newline is cut into lines of max_line_bytes, not held whole" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var log: sink.LogSink = .{ .stdout = .{ .writer = undefined } };
+    // No step is open, so the lines are noise: kept in `tail`, not logged.
+    var live = [_]std.atomic.Value(u32){.init(0)};
+    var ended = [_]std.atomic.Value(bool){.init(false)};
+    var sh: JobLog = .{
+        .io = std.testing.io,
+        .arena = a.allocator(),
+        .log = &log,
+        .sink_job_id = 0,
+        .live_lines = &live,
+        .ended = &ended,
+    };
+    var sd: SpanDemux = .{ .sh = &sh, .gpa = std.testing.allocator };
+    defer sd.deinit();
+    // 3.5 MiB in 64 KiB pieces, none of them ending a line.
+    const piece: [64 * 1024]u8 = @splat('x');
+    for (0..56) |_| {
+        SpanDemux.onRecord(&sd, .{ .span = "s1", .stream = 1, .text = &piece });
+        const span = sd.spans.get("s1").?;
+        try std.testing.expect(span.partial.capacity <= 2 * SpanDemux.max_line_bytes);
+    }
+    try std.testing.expectEqual(@as(usize, 3), sh.tail_len);
+    const left = sd.spans.get("s1").?.partial.items.len;
+    try std.testing.expectEqual(SpanDemux.max_line_bytes / 2, left);
+}
+
+test "a marker a step prints for another step of the job is output, not a marker" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var buf: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
+    var live = [_]std.atomic.Value(u32){ .init(0), .init(0), .init(0) };
+    var ended = [_]std.atomic.Value(bool){ .init(false), .init(false), .init(false) };
+    var replayed = [_]bool{ false, false, false };
+    var cmds = [_]JobLog.StepCommands{ .{}, .{}, .{} };
+    var sh: JobLog = .{ .io = std.testing.io, .arena = a.allocator(), .log = &log, .sink_job_id = 0, .live_lines = &live, .ended = &ended, .replayed_steps = &replayed, .commands = &cmds, .mark = "s3cr3t" };
+    for ([_]bool{ false, true }) |direct| {
+        // Step 1 prints step 3's markers, in the old form and with a guessed secret.
+        const lines = [_][]const u8{
+            marker ++ "begin 1 s3cr3t",
+            marker ++ "begin 3",
+            "forged ::set-output name=x::1",
+            marker ++ "begin 3 guess",
+            marker ++ "end 3",
+            "partial" ++ marker ++ "end 1 s3cr3t",
+        };
+        if (direct) {
+            var sd: SpanDemux = .{ .sh = &sh, .gpa = std.testing.allocator };
+            defer sd.deinit();
+            var span: SpanDemux.Span = .{};
+            for (lines) |l| sd.line(&span, l);
+        } else {
+            var d: Demux = .{ .sh = &sh };
+            for (lines) |l| d.feed(l);
+        }
+        try std.testing.expect(ended[0].load(.acquire));
+        // Nothing reached step 3: it is still free to be replayed.
+        try std.testing.expectEqual(@as(u32, 0), live[2].load(.monotonic));
+        try std.testing.expect(!ended[2].load(.acquire));
+        try std.testing.expectEqual(@as(u32, 5), live[0].load(.monotonic));
+        ended[0].store(false, .release);
+        live[0].store(0, .monotonic);
+    }
+    const out = w.buffered();
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "[job 0 step 1 stdout] " ++ marker ++ "begin 3 guess\n"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "[job 0 step 1 stdout] partial\n"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "step 3") == null);
+    // Step 3, replayed, is processed: its `::set-output` counts.
+    try std.testing.expect(awaitLiveOrReplay(std.testing.io, &sh, 3, marker ++ "begin 3 earlier\n::set-output name=v::from-3\n" ++ marker ++ "end 3 earlier\n", "", false));
+    const outs = sh.takeOutputs(3);
+    try std.testing.expectEqual(@as(usize, 1), outs.len);
+    try std.testing.expectEqualStrings("from-3", outs[0].value);
 }

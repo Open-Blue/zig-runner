@@ -149,9 +149,6 @@ fetch_attempt_limit_ms: u64 = default_fetch_attempt_limit_ms,
 layers_pushed: u64 = 0,
 /// The JavaScript runtime JavaScript actions run with (`Options.js_runtime`, `actions.preload`).
 js_runtime: config.JsRuntime = .bun,
-/// This runner has no Dagger engine to send a job to (`Options.engineless`): what native cannot
-/// know before the job it finds out in the job, instead of sending the job somewhere that is not there.
-engineless: bool = false,
 /// Set when the job is cancelled, which ends a `hashFiles()` in the middle of a file; the runner's
 /// (`job_steps.runNative` hands it over).
 cancel: ?*job_steps.Cancel = null,
@@ -164,12 +161,11 @@ preflights: u32 = 0,
 no_git: bool = false,
 /// Why the last Dockerfile could not be planned or built, for the step's message.
 build_reason: []const u8 = "",
-/// Why the job runs on Dagger after all, found in `base` (`error.NativeToDagger`): one of its
+/// Why the job cannot run natively after all, found in `base` (`error.NotNative`): one of its
 /// actions is something native steps cannot run yet (`actions.preload`).
-to_dagger: []const u8 = "",
-/// Set when `base` failed because of the job itself, which Dagger would not mend (a `--user` the
-/// image does not know): the job fails with the reason instead of falling back, where the
-/// option would be dropped and the steps run as root.
+not_native: []const u8 = "",
+/// Set when `base` failed because of the job itself (a `--user` the image does not know): the
+/// job fails with the reason as it is, not as one native cannot run.
 job_fault: bool = false,
 binds: []const sandbox.Spec.Bind,
 /// The host's resolver and hosts file over the image's (`jobBinds`), in `binds` too; services get
@@ -384,7 +380,7 @@ pub const Config = struct {
     /// How long a published port's connection may be quiet before the relay closes it, in
     /// milliseconds (`RUNNER_NATIVE_PORT_IDLE_TIMEOUT`); 0 never closes one for that.
     port_idle_ms: u64 = 300_000,
-    /// The ports of the runner's own endpoints (its database, the engine, Docker), never
+    /// The ports of the runner's own endpoints (its database, Docker), never
     /// published (`publish.reservedPorts`).
     reserved_ports: []const u16 = &.{},
     /// The directories a job container's host-path volume may be in (`RUNNER_NATIVE_HOST_PATHS`,
@@ -504,7 +500,7 @@ pub fn volumeIdBase(subid_base: u32) u32 {
     return subid_base + net.max_slots * ids_per_slot;
 }
 
-/// The native backend's settings from the runner's, or null when it runs steps on Dagger alone.
+/// The native backend's settings from the runner's (never null now that it is the only backend).
 pub fn configFor(
     arena: Allocator,
     io: std.Io,
@@ -512,7 +508,6 @@ pub fn configFor(
     cfg: *const config.Config,
     vouched: bool,
 ) !?Config {
-    if (cfg.backend != .native) return null;
     const cg: cgroup.Config = .{
         .parent = cfg.native_cgroup,
         .memory_max_mb = cfg.native_memory_max_mb,
@@ -543,7 +538,7 @@ pub fn configFor(
         .reserved_ports = cfg.native_reserved_ports orelse try publish.reservedPorts(
             arena,
             if (cfg.database_url) |u| if (pg.parseUrl(arena, u)) |c| c.port else |_| null else null,
-            &.{ cfg.engine_host, cfg.docker_socket },
+            &.{cfg.docker_socket},
         ),
         .host_paths = allowed,
         .host_paths_closed = closed.items,
@@ -706,8 +701,6 @@ pub fn unsupported(io: std.Io, job: job_mod.Job, opts: job_steps.Options, cfg: C
     if (job.container) |jc| if (jc.ports.len > 0 and std.os.linux.geteuid() != 0)
         return "a job container's `ports:` need the job's own network, which a rootless " ++
             "runner does not give: its steps already share the host's (phase 5)";
-    if (opts.nesting) return "`dagger call` in a step needs a Dagger engine, which zig-runner " ++
-        "no longer has";
     // dpkg gives files to other users and groups (`root:adm`), which one mapped id cannot hold.
     if (std.os.linux.geteuid() != 0 and cfg.rootfs.len == 0 and opts.provision and
         std.mem.eql(u8, job_steps.resolveImage(if (job.container) |jc| switch (jc.image) {
@@ -1924,16 +1917,16 @@ pub fn base(
 
     // The job's remote actions, fetched by git in its image now that the image is pulled and
     // provisioned, below the base's layer, each keyed by its commit (`actions.preload`,
-    // `keyFetched`). One that native steps cannot run sends the job to Dagger
-    // (`error.NativeToDagger`), before "Set up job" has said anything. From `/`, as the
+    // `keyFetched`). One that native steps cannot run fails the job (`error.NotNative`), before
+    // "Set up job" has said anything. From `/`, as the
     // workspace is not there yet.
     {
         const workdir = b.workdir;
         b.workdir = "/";
         defer b.workdir = workdir;
         if (try native_actions.preload(b, ev.job.*, b.js_runtime)) |why| {
-            b.to_dagger = why;
-            return error.NativeToDagger;
+            b.not_native = why;
+            return error.NotNative;
         }
     }
     t = b.timings.since(arena, .actions, t);
@@ -2183,7 +2176,7 @@ pub fn execScript(
                     "a volume in no layer", .{dir});
                 continue;
             };
-            const out = try x.collect(num, data, .{ .doc = "", .at = 0 });
+            const out = try x.collect(num, data);
             x.loadPendingMatchers(num);
             return out;
         }
@@ -2235,7 +2228,7 @@ pub fn execScript(
             .fc_all = if (all) |text| .{ .contents = text } else null,
         }, .{ .emit_null_optional_fields = false }, &answer.writer);
         const data = try std.json.parseFromSliceLeaky(std.json.Value, arena, answer.written(), .{});
-        const out = try x.collect(num, data, .{ .doc = "", .at = 0 });
+        const out = try x.collect(num, data);
         x.loadPendingMatchers(num);
         // What a step did through the job's Docker API is in no key: it is not stored, and the
         // steps after it run uncached (as after a log too big to store).
@@ -5278,11 +5271,7 @@ pub const Captured = struct {
 const sink = @import("../sink.zig");
 const testStep = @import("../steps/testing.zig").testStep;
 const testJob = @import("../steps/testing.zig").testJob;
-const FakeSession = @import("../steps/testing.zig").FakeSession;
-const fake_child = @import("../steps/testing.zig").fake_child;
 const forward = @import("forward.zig");
-const base_answer = @import("../steps/testing.zig").base_answer;
-const execAnswer = @import("../steps/testing.zig").exec;
 
 /// A native backend for tests, or `error.SkipZigTest` with the reason printed when this machine
 /// cannot run one (a failure instead where `ZIG_RUNNER_REQUIRE_NATIVE=1`, as CI sets: there they
@@ -5408,10 +5397,9 @@ test "a run-only job on the native backend: file commands, masks, exit codes and
     var job = testJob(&.{ s1, s2, s3, s4, s5 });
     job.secrets = &.{"j0b-secret-value"};
 
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -5467,10 +5455,9 @@ test "a native job's result comes back before its teardown, which holds the job'
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const cfg = try testConfig(arena, &tmp);
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    var res = try job_steps.run(arena, std.testing.io, &env, .{
+    var res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -5703,11 +5690,10 @@ test "a task's cancel stops a native step at once, and the job's own end still r
 
     const Job = struct {
         fn run(arena_: Allocator, cfg_: Config) anyerror!job_steps.Result {
-            var env: std.process.Environ.Map = .init(arena_);
             var w: std.Io.Writer.Allocating = .init(arena_);
             var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
             // It ends by itself if the cancel does nothing, and the check below then fails.
-            return job_steps.run(arena_, io, &env, .{
+            return job_steps.run(arena_, io, .{
                 .native = cfg_,
                 .step_user = .root,
                 .gpa = std.testing.allocator,
@@ -5778,100 +5764,7 @@ test "a task's cancel that lands in a sink's write of a native step's output is 
     try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - started < 8_000);
 }
 
-/// `job_steps.Watch`'s first stage, for the tests that wait it out.
-const sigint_ms = 7_500;
-
-/// How `runCancelled` cancels a job.
-pub const CancelPlan = struct {
-    /// A number on a `sleep` the job runs (`processRuns`): the cancel comes once it is running.
-    when: []const u8,
-    /// What the job's cancel limit leaves, from the cancel.
-    grace_ms: i64 = 60_000,
-    why: job_steps.Cancel.Why = .github,
-    /// The job uses the layer store, shared with later jobs.
-    step_cache: bool = false,
-    /// The job's steps are frozen, as the priority governor does it, just before the cancel.
-    freeze: ?*admission.Gate = null,
-};
-
-/// `job` on the native backend, cancelled as `plan` says; `took_ms` runs from the cancel to the
-/// job's end. Its `sleep`s are what the cancel waits for, so a slow machine still cancels a step
-/// that has set its traps.
-pub fn runCancelled(arena: Allocator, cfg: Config, job: job_mod.Job, plan: CancelPlan) !struct {
-    res: job_steps.Result,
-    text: []const u8,
-    took_ms: i64,
-} {
-    const io = std.testing.io;
-    var cancel: job_steps.Cancel = .{};
-    var cancelled_at: std.atomic.Value(i64) = .init(0);
-    var env: std.process.Environ.Map = .init(arena);
-    var w: std.Io.Writer.Allocating = .init(arena);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    var canceller = try io.concurrent(cancelOnce, .{ &cancel, plan, &cancelled_at });
-    defer canceller.cancel(io);
-    const res = try job_steps.run(arena, io, &env, .{
-        .native = cfg,
-        .step_user = .root,
-        .gpa = std.testing.allocator,
-        .cancel = &cancel,
-        .step_cache = plan.step_cache,
-    }, job, &log);
-    return .{
-        .res = res,
-        .text = w.written(),
-        .took_ms = std.Io.Clock.awake.now(io).toMilliseconds() - cancelled_at.load(.acquire),
-    };
-}
-
-fn cancelOnce(cancel: *job_steps.Cancel, plan: CancelPlan, at: *std.atomic.Value(i64)) void {
-    const io = std.testing.io;
-    waitForProcess(plan.when) catch return;
-    if (plan.freeze) |g| {
-        g.pool.mu.lockUncancelable(io);
-        const s = &g.pool.slots[g.slot];
-        s.paused = g.pool.setFrozen(s, true);
-        g.pool.mu.unlock(io);
-        io.sleep(.fromMilliseconds(300), .awake) catch return;
-    }
-    at.store(std.Io.Clock.awake.now(io).toMilliseconds(), .release);
-    cancel.requestBecause(std.Io.Clock.real.now(io).toMilliseconds() + plan.grace_ms, plan.why);
-}
-
-/// Waits until `processRuns(number)`, for a minute at the most: whoever waits then fails on what
-/// it expected, and does not hang.
-fn waitForProcess(number: []const u8) !void {
-    for (0..600) |_| {
-        if (processRuns(number)) return;
-        try std.testing.io.sleep(.fromMilliseconds(100), .awake);
-    }
-}
-
-/// Whether a `sleep <number>` runs on this machine, seen from outside any namespace. The numbers
-/// are the tests' own. Exactly that command line, or `sleep` behind a path or a shebang's
-/// arguments (RHEL's single-binary coreutils shows `/usr/bin/coreutils --coreutils-prog-shebang=sleep
-/// /usr/bin/sleep 613.7`): a step's `sh -c` holds its script's text too.
-fn processRuns(number: []const u8) bool {
-    const io = std.testing.io;
-    var name_buf: [64]u8 = undefined;
-    const want = std.fmt.bufPrint(&name_buf, "sleep\x00{s}\x00", .{number}) catch return false;
-    var proc = std.Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return false;
-    defer proc.close(io);
-    var it = proc.iterate();
-    while (it.next(io) catch null) |e| {
-        _ = std.fmt.parseInt(u32, e.name, 10) catch continue;
-        var path_buf: [64]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "{s}/cmdline", .{e.name}) catch continue;
-        var buf: [128]u8 = undefined;
-        const line = proc.readFile(io, path, &buf) catch continue;
-        if (!std.mem.endsWith(u8, line, want)) continue;
-        const before = line.len - want.len;
-        if (before == 0 or line[before - 1] == '/') return true;
-    }
-    return false;
-}
-
-test "unsupported: what sends a job to Dagger, and the first reason given" {
+test "unsupported: what a job cannot run natively with, and the first reason given" {
     const io = std.testing.io;
     const ok: Config = .{
         .rootfs = "/",
@@ -5967,12 +5860,6 @@ test "unsupported: what sends a job to Dagger, and the first reason given" {
     try std.testing.expect(unsupported(io, run_only, custom, ok) == null);
     custom.provision = false;
     try std.testing.expect(unsupported(io, run_only, custom, ok) == null);
-    var nesting = root;
-    nesting.nesting = true;
-    const nesting_why = unsupported(io, run_only, nesting, ok);
-    try expectReason("`dagger call` in a step", nesting_why);
-    try expectReason("needs a Dagger engine", nesting_why);
-    try expectReason("which zig-runner no longer has", nesting_why);
 
     // A job the runner does not vouch for, from GitHub or a saved one (`--exec-job`).
     var remote = ok;
@@ -6022,6 +5909,98 @@ test "unsupported: what sends a job to Dagger, and the first reason given" {
     } else try expectReason("runner user", why);
 }
 
+/// `job_steps.Watch`'s first stage, for the tests that wait it out.
+const sigint_ms = 7_500;
+
+/// How `runCancelled` cancels a job.
+pub const CancelPlan = struct {
+    /// A number on a `sleep` the job runs (`processRuns`): the cancel comes once it is running.
+    when: []const u8,
+    /// What the job's cancel limit leaves, from the cancel.
+    grace_ms: i64 = 60_000,
+    why: job_steps.Cancel.Why = .github,
+    /// The job uses the layer store, shared with later jobs.
+    step_cache: bool = false,
+    /// The job's steps are frozen, as the priority governor does it, just before the cancel.
+    freeze: ?*admission.Gate = null,
+};
+
+/// `job` on the native backend, cancelled as `plan` says; `took_ms` runs from the cancel to the
+/// job's end. Its `sleep`s are what the cancel waits for, so a slow machine still cancels a step
+/// that has set its traps.
+pub fn runCancelled(arena: Allocator, cfg: Config, job: job_mod.Job, plan: CancelPlan) !struct {
+    res: job_steps.Result,
+    text: []const u8,
+    took_ms: i64,
+} {
+    const io = std.testing.io;
+    var cancel: job_steps.Cancel = .{};
+    var cancelled_at: std.atomic.Value(i64) = .init(0);
+    var w: std.Io.Writer.Allocating = .init(arena);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+    var canceller = try io.concurrent(cancelOnce, .{ &cancel, plan, &cancelled_at });
+    defer canceller.cancel(io);
+    const res = try job_steps.run(arena, io, .{
+        .native = cfg,
+        .step_user = .root,
+        .gpa = std.testing.allocator,
+        .cancel = &cancel,
+        .step_cache = plan.step_cache,
+    }, job, &log);
+    return .{
+        .res = res,
+        .text = w.written(),
+        .took_ms = std.Io.Clock.awake.now(io).toMilliseconds() - cancelled_at.load(.acquire),
+    };
+}
+
+fn cancelOnce(cancel: *job_steps.Cancel, plan: CancelPlan, at: *std.atomic.Value(i64)) void {
+    const io = std.testing.io;
+    waitForProcess(plan.when) catch return;
+    if (plan.freeze) |g| {
+        g.pool.mu.lockUncancelable(io);
+        const s = &g.pool.slots[g.slot];
+        s.paused = g.pool.setFrozen(s, true);
+        g.pool.mu.unlock(io);
+        io.sleep(.fromMilliseconds(300), .awake) catch return;
+    }
+    at.store(std.Io.Clock.awake.now(io).toMilliseconds(), .release);
+    cancel.requestBecause(std.Io.Clock.real.now(io).toMilliseconds() + plan.grace_ms, plan.why);
+}
+
+/// Waits until `processRuns(number)`, for a minute at the most: whoever waits then fails on what
+/// it expected, and does not hang.
+fn waitForProcess(number: []const u8) !void {
+    for (0..600) |_| {
+        if (processRuns(number)) return;
+        try std.testing.io.sleep(.fromMilliseconds(100), .awake);
+    }
+}
+
+/// Whether a `sleep <number>` runs on this machine, seen from outside any namespace. The numbers
+/// are the tests' own. Exactly that command line, or `sleep` behind a path or a shebang's
+/// arguments (RHEL's single-binary coreutils shows `/usr/bin/coreutils --coreutils-prog-shebang=sleep
+/// /usr/bin/sleep 613.7`): a step's `sh -c` holds its script's text too.
+fn processRuns(number: []const u8) bool {
+    const io = std.testing.io;
+    var name_buf: [64]u8 = undefined;
+    const want = std.fmt.bufPrint(&name_buf, "sleep\x00{s}\x00", .{number}) catch return false;
+    var proc = std.Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return false;
+    defer proc.close(io);
+    var it = proc.iterate();
+    while (it.next(io) catch null) |e| {
+        _ = std.fmt.parseInt(u32, e.name, 10) catch continue;
+        var path_buf: [64]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/cmdline", .{e.name}) catch continue;
+        var buf: [128]u8 = undefined;
+        const line = proc.readFile(io, path, &buf) catch continue;
+        if (!std.mem.endsWith(u8, line, want)) continue;
+        const before = line.len - want.len;
+        if (before == 0 or line[before - 1] == '/') return true;
+    }
+    return false;
+}
+
 fn expectReason(part: []const u8, why: ?[]const u8) !void {
     const w = why orelse return error.TestExpectedReason;
     if (std.mem.indexOf(u8, w, part) == null) {
@@ -6030,35 +6009,14 @@ fn expectReason(part: []const u8, why: ?[]const u8) !void {
     }
 }
 
-test "a job that cannot be native runs on Dagger, and Set up job says why" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
-    const answers = [_][]const u8{ base_answer, try execAnswer(arena, "C1", 0, "hi\\n") };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-    var w: std.Io.Writer.Allocating = .init(arena);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
-        .test_session_argv = &.{ "sh", "-c", fake_child },
-        .test_transport = fake.transport(),
-        .native = .{ .vouched = true, .rootless = true },
-    }, testJob(&.{testStep("echo hi")}), &log);
-    try std.testing.expectEqual(job_steps.Outcome.success, res.steps[0].outcome);
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "This job runs on Dagger: the " ++
-        "native store is not set up") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "Engine: Dagger") != null);
-}
-
 test "a job sent to Dagger that cannot start it fails with the reason it was sent and what Dagger lacked" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
     // No `dagger_cmd` that exists (a test's is /nonexistent/dagger), as in a stress test's workers.
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = .{ .vouched = true, .rootless = true },
     }, testJob(&.{testStep("echo hi")}), &log);
     try std.testing.expect(!res.succeeded);
@@ -6067,79 +6025,6 @@ test "a job sent to Dagger that cannot start it fails with the reason it was sen
     try std.testing.expect(std.mem.indexOf(u8, msg, "not found on PATH") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, ". This job runs on Dagger: the native " ++
         "store is not set up") != null);
-}
-
-test "parity: a native job's base has the environment of Dagger's base container" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    var job = testJob(&.{testStep("true")});
-    job.env = &.{
-        .{ .name = "WORKFLOW_VAR", .value = .{ .lit = "w" } },
-        .{ .name = "CI", .value = .{ .lit = "overridden" } },
-    };
-    var env: std.process.Environ.Map = .init(arena);
-    var w: std.Io.Writer.Discarding = .init(&.{});
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    for ([_]config.StepUser{ .root, .runner }) |user| {
-        // Dagger's base container, the job's first query, with what `runNative` turns off off.
-        const answers = [_][]const u8{ base_answer, try execAnswer(arena, "C1", 0, "") };
-        var fake: FakeSession = .{ .answers = &answers, .arena = arena };
-        _ = try job_steps.run(arena, std.testing.io, &env, .{
-            .test_session_argv = &.{ "sh", "-c", fake_child },
-            .test_transport = fake.transport(),
-            .test_step_mark = "m4rk",
-            .step_user = user,
-            .step_cache = false,
-            .package_caches = false,
-        }, job, &log);
-        const doc = fake.seen.items[0];
-
-        var ev = try Evaluator.init(arena, &job);
-        var b: Backend = .{
-            .arena = arena,
-            .io = std.testing.io,
-            .gpa = std.testing.allocator,
-            .dir = "",
-            .rootfs = "",
-            .binds = &.{},
-            .lock = undefined,
-            .how = .{ .argv_prefix = &.{}, .userns = .mapped },
-        };
-        try b.baseEnv(&ev, .{
-            .as_runner = user == .runner,
-            .mark = "m4rk",
-            .container_env = &[_]job_mod.EnvVar{},
-        });
-        // Every variable Dagger sets is set natively, to the same value...
-        var dagger_names: std.StringHashMapUnmanaged(void) = .empty;
-        var rest: []const u8 = doc;
-        const call = "withEnvVariable(name:\"";
-        while (std.mem.indexOf(u8, rest, call)) |i| {
-            rest = rest[i + call.len ..];
-            const name = rest[0..std.mem.indexOfScalar(u8, rest, '"').?];
-            try dagger_names.put(arena, name, {});
-            const native = for (b.env.items) |e| {
-                if (std.mem.eql(u8, e.name, name)) break e.value;
-            } else {
-                std.debug.print("{s} is in Dagger's base, not the native one\n", .{name});
-                return error.TestUnexpectedResult;
-            };
-            const both = try std.fmt.allocPrint(arena, call ++ "{s}\",value:\"{s}\"", .{
-                name,
-                native,
-            });
-            if (std.mem.indexOf(u8, doc, both) == null) {
-                std.debug.print("{s} is {s} natively, not Dagger's value\n", .{ name, native });
-                return error.TestUnexpectedResult;
-            }
-        }
-        // ...and nothing more but the image's PATH, which Dagger's container has from the image.
-        try std.testing.expectEqual(dagger_names.count() + 1, b.env.items.len);
-        try std.testing.expectEqualStrings("PATH", b.env.items[0].name);
-        try std.testing.expectEqualStrings(ev.workspace, b.workdir);
-        try std.testing.expectEqual(@as(u32, if (user == .runner) runner_uid else 0), b.uid);
-    }
 }
 
 test "the native checkout: the commit, its .git, and the checkout's fixed time" {
@@ -6177,10 +6062,9 @@ test "the native checkout: the commit, its .git, and the checkout's fixed time" 
     // namespace, and git refuses to fetch from a repository someone else owns. A repository on
     // GitHub, fetched over HTTPS, has no owner to check.
     job.env = &.{.{ .name = "GIT_CONFIG_PARAMETERS", .value = .{ .lit = "'safe.directory=*'" } }};
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, io, &env, .{
+    const res = try job_steps.run(arena, io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -6287,10 +6171,9 @@ test "the native checkout's submodules: `true` the first level, `recursive` all,
         job.github.server_url = try std.fmt.allocPrint(arena, "file://{s}", .{repos.root});
         job.github.sha = repos.sha;
         job.env = &file_repos_env;
-        var env: std.process.Environ.Map = .init(arena);
         var w: std.Io.Writer.Allocating = .init(arena);
         var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-        const res = try job_steps.run(arena, std.testing.io, &env, .{
+        const res = try job_steps.run(arena, std.testing.io, .{
             .native = cfg,
             .step_user = .root,
             .gpa = std.testing.allocator,
@@ -6390,10 +6273,9 @@ test "a native checkout that cannot fetch fails its step with why" {
     co.action = .{ .checkout = &.{} };
     var job = testJob(&.{co});
     job.github.server_url = "file:///nonexistent";
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -6500,7 +6382,7 @@ test "parity: a run-only job gives the same results and step output on Dagger an
         if (i == 1) opts.native = cfg;
         var w: std.Io.Writer.Allocating = .init(arena);
         var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-        results[i] = try job_steps.run(arena, io, &env, opts, job, &log);
+        results[i] = try job_steps.run(arena, io, opts, job, &log);
         outs[i] = try stepLines(arena, w.written());
     }
     for (results[0].steps, results[1].steps) |d, n| {
@@ -6529,10 +6411,9 @@ pub fn runNativeJob(
     job: job_mod.Job,
     user: config.StepUser,
 ) !struct { res: job_steps.Result, text: []const u8 } {
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = user,
         .gpa = std.testing.allocator,
@@ -7536,10 +7417,9 @@ test "root runner: a native checkout and an action's fetch resolve through the j
 
     const Run = struct {
         fn job(arena_: Allocator, cfg_: Config, j: job_mod.Job, caches_: volumes.Options, user: config.StepUser) ![]const u8 {
-            var environ: std.process.Environ.Map = .init(arena_);
             var w: std.Io.Writer.Allocating = .init(arena_);
             var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-            _ = try job_steps.run(arena_, std.testing.io, &environ, .{
+            _ = try job_steps.run(arena_, std.testing.io, .{
                 .native = cfg_,
                 .step_user = user,
                 .gpa = std.testing.allocator,
@@ -8029,10 +7909,9 @@ test "a native container job's GITHUB_PATH goes in front of the container's own 
         testStep("echo fourth=$PATH"),
     });
     job.container = .{ .name = "", .image = .{ .lit = try server.image(arena, "test/img:1") } };
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -8046,7 +7925,7 @@ test "a native container job's GITHUB_PATH goes in front of the container's own 
     try std.testing.expect(std.mem.indexOf(u8, text, "fourth=/b:/a:/usr/bin:/bin\n") != null);
 }
 
-test "a container job on the native backend: its image pulled with its credentials, its env, no Dagger" {
+test "a container job on the native backend: its image pulled with its credentials, its env" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -8068,10 +7947,9 @@ test "a container job on the native backend: its image pulled with its credentia
         .username = .{ .lit = "user" },
         .password = .{ .lit = "pass" },
     };
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -8100,56 +7978,32 @@ test "a container job on the native backend: its image pulled with its credentia
     const before = server.requests.load(.acquire);
     var w2: std.Io.Writer.Allocating = .init(arena);
     var log2: sink.LogSink = .{ .stdout = .{ .writer = &w2.writer } };
-    const res2 = try job_steps.run(arena, std.testing.io, &env, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log2);
+    const res2 = try job_steps.run(arena, std.testing.io, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log2);
     try std.testing.expect(res2.succeeded);
     try std.testing.expect(std.mem.indexOf(u8, w2.written(), "Image: from the native store") != null);
     try std.testing.expect(server.requests.load(.acquire) - before <= 4);
 
-    // Without its credentials, the native pull is refused, before any step: the job goes to
-    // Dagger (here a scripted session, which pulls the image as it is given it), "Set up job"
-    // saying why, and the memory gate, told of the job's native cgroup, measures it on the
-    // engine again. Dagger's own failure would be the job's: nothing native is tried again.
+    // Without its credentials, the native pull is refused, before any step: the job fails,
+    // "Set up job" saying why, and no step runs.
     job.container.?.password = null;
-    var slots: [1]admission.Admission.Slot = undefined;
-    var pool: admission.Admission = .init(std.testing.io, .{}, &slots);
-    pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    var gate: admission.Gate = .{ .pool = &pool };
-    gate.leave(true);
-    gate.assigned(admission.jobKey("o/r", "ci.yml", "refused natively"));
-    var gated = cfg;
-    gated.gate = &gate;
-    const answers = [_][]const u8{
-        "{\"data\":{\"container\":{\"from\":{\"zig_runtime_path\":\"/usr/bin:/bin\"," ++
-            "\"withWorkdir\":{\"id\":\"C0\"}}}}}",
-        "{\"data\":{\"container\":{\"from\":{\"entrypoint\":[]}}}}",
-        "{\"data\":{\"container\":{\"from\":{\"imageRef\":\"img\"}}}}",
-        "{\"data\":{\"container\":{\"from\":{\"directory\":{\"entries\":[]}}}}}",
-        try execAnswer(arena, "C1", 0, "on dagger\\n"),
-    };
-    var fake: FakeSession = .{ .answers = &answers, .arena = arena };
     var w3: std.Io.Writer.Allocating = .init(arena);
     var log3: sink.LogSink = .{ .stdout = .{ .writer = &w3.writer } };
-    const res3 = try job_steps.run(arena, std.testing.io, &env, .{
-        .native = gated,
+    const res3 = try job_steps.run(arena, std.testing.io, .{
+        .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
-        .test_session_argv = &.{ "sh", "-c", fake_child },
-        .test_transport = fake.transport(),
     }, job, &log3);
     const text3 = w3.written();
-    if (!res3.succeeded) std.debug.print("{s}\n", .{text3});
-    try std.testing.expect(res3.succeeded);
+    errdefer std.debug.print("{s}\n", .{text3});
+    try std.testing.expect(!res3.succeeded);
     for ([_][]const u8{
-        "This job runs on Dagger: the native set-up failed (could not pull 127.0.0.1:",
+        "this job cannot run natively: the native set-up failed (could not pull 127.0.0.1:",
         "credentials",
-        "Engine: Dagger",
-        "on dagger",
     }) |e| if (std.mem.indexOf(u8, text3, e) == null) {
-        std.debug.print("missing {s} in:\n{s}\n", .{ e, text3 });
+        std.debug.print("missing {s}\n", .{e});
         return error.TestUnexpectedResult;
     };
-    try std.testing.expect(std.mem.indexOf(u8, text3, "Engine: native") == null);
-    try std.testing.expect(!slots[0].native);
+    try std.testing.expectEqual(job_steps.Outcome.not_run, res3.steps[0].outcome);
 }
 
 test "a container job's options on the native backend: --user and --env, the rest noted" {
@@ -8184,10 +8038,9 @@ test "a container job's options on the native backend: --user and --env, the res
             "BOTH=options -e \"SPACED=two words\" -e HOME=/elsewhere --workdir /nowhere " ++
             "--health-cmd true --health-interval 5s", .{user}) },
     };
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -8495,10 +8348,9 @@ test "a container job's volumes on the native backend: directories of the job, t
             .{ .lit = "deep:/var/lib//deep/er:rw" },
         },
     };
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         // Named volumes are kept between jobs, which only trusted jobs get.
@@ -8542,10 +8394,9 @@ test "a container job's volume where the runner mounts something fails the job, 
         .image = .{ .lit = try server.image(arena, "test/volclash:1") },
         .volumes = &.{.{ .lit = "/__w/r" }},
     };
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -8573,10 +8424,9 @@ const PortJob = struct {
 
     fn runOrFail(p: *PortJob) !void {
         const arena = p.arena.allocator();
-        var env: std.process.Environ.Map = .init(arena);
         var w: std.Io.Writer.Allocating = .init(arena);
         var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-        const res = try job_steps.run(arena, std.testing.io, &env, .{
+        const res = try job_steps.run(arena, std.testing.io, .{
             .native = p.cfg,
             .step_user = .root,
             .trusted = true,
@@ -8591,10 +8441,9 @@ const PortJob = struct {
 /// One job of `job` on `cfg`, trusted or not: whether it passed, what it printed, and why it
 /// failed (its engine error, else its log).
 fn runVolumeJob(arena: Allocator, cfg: Config, job: job_mod.Job, trusted: bool) !struct { ok: bool, text: []const u8, why: []const u8 } {
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .trusted = trusted,
@@ -9429,10 +9278,9 @@ test "a container job's --user the image does not know fails the job, never runs
         .image = .{ .lit = try server.image(arena, "test/typo:1") },
         .options = .{ .lit = "--user typo" },
     };
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -9801,10 +9649,9 @@ test "the default image pulled and provisioned natively, then a job in it (ZIG_R
     var job = testJob(&.{testStep("git --version; python3 --version; jq --version; " ++
         "grep PRETTY /etc/os-release")});
     job.github.repository = "o/r";
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
         .gpa = std.testing.allocator,
@@ -9856,10 +9703,9 @@ fn runCachedAs(
     ran: []const u8,
     user: config.StepUser,
 ) !CachedRun {
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = user,
         .step_cache = true,
@@ -10793,10 +10639,9 @@ fn runCachedJob(
     caches: volumes.Options,
     how: struct { user: config.StepUser = .root, ran: ?[]const u8 = null },
 ) !struct { res: job_steps.Result, text: []const u8 } {
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = how.user,
         .step_cache = how.ran != null,
@@ -11724,83 +11569,6 @@ test "root runner: a step's processes, and their children, get oom_score_adj 500
     };
 }
 
-test "root runner: native gate accuracy, each job's own cgroup against the engine-wide reading" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var cfg = try testConfig(arena, &tmp);
-    const test_cgroup = try testCgroup(arena, &cfg);
-    defer test_cgroup.remove(arena);
-    const parent = test_cgroup.dir;
-    // The jobs' parent stands for the engine's cgroup: one cgroup for every job, as the engine
-    // is, read as the gate reads the engine's (which needs a cap to be read at all). The first
-    // job replaces this cap with all jobs' limit, which serves as well.
-    const cap = try std.fmt.allocPrintSentinel(arena, "{s}/memory.max", .{parent}, 0);
-    const fd = std.os.linux.open(cap, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
-    if (std.os.linux.errno(fd) != .SUCCESS) return skip(true, "the cgroup parent's memory.max");
-    _ = std.os.linux.write(@intCast(fd), "68719476736", 11);
-    _ = std.os.linux.close(@intCast(fd));
-
-    // Two jobs as on razorbill's soak: the second starts while the first holds its memory.
-    const mb = 300;
-    var slots: [4]admission.Admission.Slot = undefined;
-    var pool: admission.Admission = .init(io, .{ .margin_percent = 0 }, &slots);
-    pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.engine.dir = parent;
-    var gates: [4]admission.Gate = undefined;
-    for (&gates, 0..) |*g, i| g.* = .{ .pool = &pool, .slot = i };
-    var sampling = try io.concurrent(admission.Admission.sample, .{&pool});
-    defer sampling.cancel(io);
-    const Run = struct {
-        fn one(arena_: Allocator, cfg_: Config, hold_s: u32, pool_mb: u32, out: *?job_steps.Result) void {
-            const script = std.fmt.allocPrint(arena_, "python3 -c 'import time; " ++
-                "x = b\"x\" * ({d} << 20); time.sleep({d})'", .{ pool_mb, hold_s }) catch return;
-            const r = runNativeJob(arena_, cfg_, testJob(&.{testStep(script)}), .root) catch return;
-            out.* = r.res;
-        }
-    };
-    var results: [2]?job_steps.Result = .{ null, null };
-    var arenas: [2]std.heap.ArenaAllocator = .{
-        .init(std.testing.allocator),
-        .init(std.testing.allocator),
-    };
-    defer for (&arenas) |*x| x.deinit();
-    // Each job twice at the gate: natively (its cgroup), and as the engine-wide reading saw it
-    // (a slot measured from the parent from the same moment).
-    var first_cfg = cfg;
-    first_cfg.gate = &gates[0];
-    gates[0].leave(true);
-    gates[0].assigned(admission.jobKey("o/r", "ci.yml", "first"));
-    gates[2].leave(true);
-    gates[2].assigned(admission.jobKey("o/r", "ci.yml", "first (engine-wide)"));
-    var first = try io.concurrent(Run.one, .{ arenas[0].allocator(), first_cfg, 8, mb, &results[0] });
-    try io.sleep(.fromSeconds(3), .awake);
-    var second_cfg = cfg;
-    second_cfg.gate = &gates[1];
-    gates[1].leave(true);
-    gates[1].assigned(admission.jobKey("o/r", "ci.yml", "second"));
-    gates[3].leave(true);
-    gates[3].assigned(admission.jobKey("o/r", "ci.yml", "second (engine-wide)"));
-    Run.one(arenas[1].allocator(), second_cfg, 3, mb, &results[1]);
-    first.await(io);
-    for (results) |r| try std.testing.expect(r != null and r.?.steps[0].outcome == .success);
-    var seen: [4]u32 = undefined;
-    for (&gates, &seen) |*g, *s| s.* = (g.ended() orelse return error.TestUnexpectedResult).seen_mb;
-    std.debug.print("native gate accuracy ({d} MB held by each of two overlapping jobs): " ++
-        "first job {d} MB own cgroup, {d} MB engine-wide; second job {d} MB own cgroup, {d} MB " ++
-        "engine-wide\n", .{ mb, seen[0], seen[2], seen[1], seen[3] });
-    // Each job's own reading is its own memory (python's, and the helper's and shell's few MB);
-    // the engine-wide reading charges the first job for both.
-    for ([_]u32{ seen[0], seen[1] }) |own| {
-        try std.testing.expect(own >= mb - 10);
-        try std.testing.expect(own <= mb + 60);
-    }
-    try std.testing.expect(seen[2] >= 2 * mb - 20);
-}
-
 test "root runner: a native job with no options has memory.swap.max 0 and no memory.high, though the runner lets jobs swap" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -12673,11 +12441,10 @@ test "root runner: each step of a short job ends with a step-end line from its o
     heavy.name = "heavy";
     var light = testStep("true");
     light.name = "light";
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
     var step_ends: std.Io.Writer.Allocating = .init(arena);
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_ends = &step_ends,
         .sink_job_id = 4242,
@@ -12715,12 +12482,11 @@ test "root runner: each native step's log says its memory peak, the next step's 
     // About 200 MB held in a shell variable (the pipe's copies add to it, well under the caps).
     var heavy = testStep("x=$(head -c 200000000 /dev/zero | tr '\\0' a); echo ${#x}");
     var light = testStep("true");
-    var env: std.process.Environ.Map = .init(arena);
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
     heavy.name = "heavy";
     light.name = "light";
-    const res = try job_steps.run(arena, std.testing.io, &env, .{
+    const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .sink_job_id = 4243,
         .gpa = std.testing.allocator,
@@ -13139,4 +12905,26 @@ test "fetch retry: a failed attempt that ran nothing leaves the job's earlier la
     b.dropPushedSince(mark2);
     try std.testing.expectEqual(@as(usize, 1), b.layers.items.len);
     try std.testing.expectEqualStrings("earlier", b.layers.items[0].name);
+}
+
+test "a job that cannot be native fails before any step, and Set up job says why" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var w: std.Io.Writer.Allocating = .init(arena);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+    const res = try job_steps.run(arena, std.testing.io, .{
+        .native = .{ .vouched = true, .rootless = true },
+    }, testJob(&.{testStep("echo hi")}), &log);
+    try std.testing.expect(!res.succeeded);
+    try std.testing.expectEqual(job_steps.Outcome.not_run, res.steps[0].outcome);
+    try std.testing.expect(std.mem.indexOf(u8, w.written(), "this job cannot run natively: the " ++
+        "native store is not set up. zig-runner runs steps natively only (its Dagger backend is " ++
+        "gone).") != null);
+    // With no native configuration at all, the same, saying so.
+    w.clearRetainingCapacity();
+    const none = try job_steps.run(arena, std.testing.io, .{}, testJob(&.{testStep("echo hi")}), &log);
+    try std.testing.expect(!none.succeeded);
+    try std.testing.expect(std.mem.indexOf(u8, w.written(), "this job cannot run natively: this " ++
+        "runner is not set to run jobs natively.") != null);
 }

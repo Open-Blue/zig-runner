@@ -11,7 +11,6 @@ const sink = @import("sink.zig");
 const feed = @import("github/feed.zig");
 const results = @import("github/results.zig");
 const timefmt = @import("timefmt.zig");
-const engine = @import("engine.zig");
 const net_client = @import("net_client.zig");
 const ws_server = @import("github/ws_server.zig");
 
@@ -94,7 +93,7 @@ pub const Live = struct {
                 id.* = job.steps[i - 1].id;
             } else {
                 var buf: [36]u8 = undefined;
-                engine.uuid(io, &buf);
+                uuid(io, &buf);
                 id.* = try arena.dupe(u8, &buf);
             }
         }
@@ -492,6 +491,20 @@ pub const Live = struct {
         l.log.say(text) catch {};
     }
 };
+
+/// A random (version 4) UUID, as GitHub gives a step that has no id of its own.
+fn uuid(io: std.Io, out: *[36]u8) void {
+    var b: [16]u8 = undefined;
+    io.random(&b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const hex = std.fmt.bytesToHex(b, .lower);
+    _ = std.fmt.bufPrint(
+        out,
+        "{s}-{s}-{s}-{s}-{s}",
+        .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] },
+    ) catch unreachable;
+}
 
 fn freeLines(gpa: Allocator, lines: []const Pending) void {
     for (lines) |line| gpa.free(line.text);
