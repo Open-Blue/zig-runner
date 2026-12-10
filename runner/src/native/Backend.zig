@@ -694,9 +694,7 @@ pub fn unsupported(io: std.Io, job: job_mod.Job, opts: job_steps.Options, cfg: C
         "`unshare`, which cannot run the one the runner started from (restarting the runner " ++
         "onto the new one runs them natively again)";
     if (!cfg.vouched) if (untrustedRefusal(cfg)) |why| return why;
-    if (std.os.linux.geteuid() != 0 and !cfg.rootless) return "the runner is not root, and " ++
-        "rootless native steps have only one id mapped (RUNNER_NATIVE_ROOTLESS=1 runs them " ++
-        "anyway; subordinate ids are phase 5's)";
+    if (rootlessRefusal(cfg, std.os.linux.geteuid())) |why| return why;
     if (job.container) |jc| {
         const default_image = switch (jc.image) {
             .lit => |l| std.mem.eql(u8, job_steps.resolveImage(l), job_steps.default_image),
@@ -820,7 +818,26 @@ const ProbeCache = struct {
     }
 };
 
+/// Why a runner that is not root runs no job natively, unless `RUNNER_NATIVE_ROOTLESS=1` accepts
+/// rootless steps; null when it may. Asked for each job (`unsupported`) and at start-up (`probe`),
+/// so such a pool refuses to start, saying why, rather than start and fail every job.
+pub fn rootlessRefusal(cfg: Config, euid: std.os.linux.uid_t) ?[]const u8 {
+    if (euid == 0 or cfg.rootless) return null;
+    return "the runner is not root, and rootless native steps have only one id mapped " ++
+        "(RUNNER_NATIVE_ROOTLESS=1 runs them anyway; subordinate ids are phase 5's)";
+}
+
+test "a runner that is not root is refused at start-up and per job, unless rootless steps are accepted" {
+    var cfg: Config = .{};
+    try std.testing.expect(rootlessRefusal(cfg, 0) == null);
+    const why = rootlessRefusal(cfg, 1000).?;
+    try std.testing.expect(std.mem.indexOf(u8, why, "RUNNER_NATIVE_ROOTLESS=1") != null);
+    cfg.rootless = true;
+    try std.testing.expect(rootlessRefusal(cfg, 1000) == null);
+}
+
 fn probe(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config) !?[]const u8 {
+    if (rootlessRefusal(cfg, std.os.linux.geteuid())) |why| return why;
     if (std.os.linux.geteuid() == 0) {
         if (try idsClash(arena, io, cfg.subid_base, host_id_files)) |why| return why;
         if (try net.subnetClash(arena, io, cfg.subnet)) |why| return why;
