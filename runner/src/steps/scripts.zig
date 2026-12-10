@@ -15,7 +15,6 @@ const mark_env = @import("../steps.zig").mark_env;
 const ran_env = @import("../steps.zig").ran_env;
 const volatile_env = @import("../steps.zig").volatile_env;
 const volatile_sentinel = @import("../steps.zig").volatile_sentinel;
-const containerScript = @import("docker.zig").containerScript;
 const readsRunSpecific = @import("../steps.zig").readsRunSpecific;
 
 const Allocator = std.mem.Allocator;
@@ -541,11 +540,6 @@ test "script quotes, applies env, shell and working directory, and propagates th
     // The end marker straight after the step, with nothing started in between (`writeEndMarker`).
     const end_2 = "echo '" ++ marker ++ "end 2' \"${ZIG_RUNNER_MARK-}\"\n";
     try std.testing.expect(std.mem.indexOf(u8, w, ")\nrc=$?\n" ++ end_2 ++ "rm -f ") != null);
-    // A Docker action's script too.
-    const c = try containerScript(a.allocator(), 3, 3, &.{.{ .text = "/entry" }}, &.{}, &.{}, null, false, false, "x");
-    try std.testing.expect(std.mem.startsWith(u8, c, "exec 2>&1\necho '" ++ marker ++ "begin 3' \"${ZIG_RUNNER_MARK-}\"\n"));
-    try std.testing.expect(std.mem.indexOf(u8, c, "-u ZIG_RUNNER_MARK ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, c, "\nrc=$?\necho '" ++ marker ++ "end 3' \"${ZIG_RUNNER_MARK-}\"\n: >> ") != null);
 }
 
 test "a step's end marker follows its output and comes before the script's bookkeeping" {

@@ -147,7 +147,7 @@ Dependabot proposes updates to the actions the workflows use, the base images in
 `runner/Dockerfile`, and the network library's crates (`runner/rust/zr-net`), weekly. The rest is
 updated by hand: Zig, the vendored C (`vendor-zstd.sh`, `vendor-zlib-ng.sh`), the tools CI installs
 by pinned checksum (changie, checksec, gitleaks, hadolint, shfmt, ZLint, the Rust toolchain), zizmor's
-hashes, and the image digests in `runner/src` (busybox, ubuntu, the JavaScript runtimes). Each has a
+hashes, and the image digests in `runner/src` (ubuntu, the JavaScript runtimes). Each has a
 check in CI that fails until a changed pin and its checksum agree.
 
 ### security
@@ -244,9 +244,7 @@ The workflows are written to be hard to turn against the repository.
   release's own jobs can publish: pull requests' and the merge queue's checks have read access
   alone ("Image" scans and builds; "Image (publish)", on a tag, pushes and attests).
 - **Pinned inputs.** Actions are pinned by commit and images by digest, not by tag, which their
-  owner can move. That covers BuildKit and its SBOM scanner, the busybox the runner puts into job
-  containers (`runner/src/steps.zig`, a multi-arch index digest checked by
-  `.github/scripts/busybox-pin.sh`), the JavaScript runtimes for actions (`oven/bun` and `node`,
+  owner can move. That covers BuildKit and its SBOM scanner, the JavaScript runtimes for actions (`oven/bun` and `node`,
   `runner/src/steps/js.zig`), and the job base image `ubuntu:24.04` (`RUNNER_IMAGE`, checked by
   `.github/scripts/ubuntu-pin.sh`). The packages provisioning installs come from the Ubuntu archive
   on the day they are installed, and the pre-warm logs their fingerprint. Where one is pinned
