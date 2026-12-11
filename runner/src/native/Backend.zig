@@ -56,6 +56,7 @@ const set_up = @import("../steps/set_up.zig");
 const provisioned = @import("../steps/provisioned.zig");
 const phases = @import("phases.zig");
 const docker_api = @import("docker_api.zig");
+const api_build = @import("api_build.zig");
 const build_version = @import("../version.zig");
 const hash_files = @import("hash_files.zig");
 const key_diff = @import("key_diff.zig");
@@ -158,8 +159,6 @@ preflights: u32 = 0,
 /// The job's image has no git (a fetch ran `git` and the image said it is not found): the
 /// checkout and the actions' fetch download the repository's tarball instead (`tarball.zig`).
 no_git: bool = false,
-/// Why the last Dockerfile could not be planned or built, for the step's message.
-build_reason: []const u8 = "",
 /// Why the job cannot run natively after all, found in `base` (`error.NotNative`): one of its
 /// actions is something native steps cannot run yet (`actions.preload`).
 not_native: []const u8 = "",
@@ -175,6 +174,9 @@ etc_binds: []const sandbox.Spec.Bind = &.{},
 docker_api_server: ?*docker_api.Server = null,
 /// Where its socket is, in the job's directory.
 docker_api_path: []const u8 = "",
+/// What runs the builds its clients ask for (`api_build.zig`): its gate is opened around each of
+/// the job thread's waits on a sandbox (`runIn`), when a client can be.
+api_builds: ?*api_build.Builds = null,
 /// Where in `notes` the note that the job has the API is, for `dropDockerApi` to take away.
 docker_api_note: usize = 0,
 /// Whether the runner put `DOCKER_HOST` and `DOCKER_BUILDKIT` in the job's env (`baseEnv`).
@@ -1180,10 +1182,15 @@ fn makeEmptyFile(io: std.Io, file: []const u8) !void {
 
 fn startDockerApi(b: *Backend, id: []const u8, cfg_delay: u32) !void {
     const path = try std.fmt.allocPrint(b.arena, "{s}/docker.sock", .{b.dir});
+    const builds = try b.arena.create(api_build.Builds);
+    builds.* = .{ .io = b.io };
     const server = docker_api.Server.start(b.gpa, b.io, path, .{
         .job = id,
         .version = build_version.string,
         .test_route_delay_ms = cfg_delay,
+        // A build's context is received and unpacked in the job's directory, and gone with it.
+        .scratch = b.dir,
+        .builder = builds.builder(),
     }) catch |e| {
         try b.notes.append(b.arena, try std.fmt.allocPrint(b.arena, "Docker API: not served to " ++
             "this job (RUNNER_NATIVE_DOCKER_API): the socket {s} could not be made: {t}", .{ path, e }));
@@ -1202,6 +1209,7 @@ fn startDockerApi(b: *Backend, id: []const u8, cfg_delay: u32) !void {
     }
     b.docker_api_server = server;
     b.docker_api_path = path;
+    b.api_builds = builds;
     b.docker_api_note = b.notes.items.len;
     b.binds = try std.mem.concat(b.arena, sandbox.Spec.Bind, &.{ b.binds, &.{.{
         .host = path,
@@ -1211,8 +1219,9 @@ fn startDockerApi(b: *Backend, id: []const u8, cfg_delay: u32) !void {
     }} });
     try b.notes.append(b.arena, "Docker API: this job's steps (and a Docker action's container) have a " ++
         "Docker-compatible API at " ++ docker_api.socket_at ++ " (DOCKER_HOST, DOCKER_BUILDKIT=0 set " ++
-        "unless the image, the container or the workflow sets them): /_ping, /version, /info and the " ++
-        "job's own images (docker images, image inspect, tag, rmi) are answered, everything else is " ++
+        "unless the image, the container or the workflow sets them): /_ping, /version, /info, " ++
+        "docker build (the runner's own Dockerfile builder) and the job's own images (docker images, " ++
+        "image inspect, tag, rmi) are answered, everything else is " ++
         "501 \"not supported by zig-runner yet\". A step that uses it beyond /_ping, /version and " ++
         "/info is not stored for replay.");
 }
@@ -3234,7 +3243,7 @@ pub fn execOn(
     out: sandbox.Output,
     container: ?sandbox.Spec.Container,
 ) !sandbox.Ended {
-    return b.execIn(argv, env, files, uid, gid, out, container, true);
+    return b.execIn(argv, env, files, uid, gid, out, container, true, null);
 }
 
 pub const default_fetch_attempt_limit_ms: u64 = 15 * 60 * 1000;
@@ -3280,9 +3289,25 @@ pub fn execBuild(
     gid: u32,
     out: sandbox.Output,
     container: sandbox.Spec.Container,
+    at: BuildAt,
 ) !sandbox.Ended {
-    return b.execIn(argv, env, &.{}, uid, gid, out, container, false);
+    return b.execIn(argv, env, &.{}, uid, gid, out, container, false, at);
 }
+
+/// Where a build's RUN runs in the job (`execBuild`): a Docker action's, on the job thread
+/// between steps, or one the job's Docker API asked for during a step (`api`), which uses
+/// nothing the step's own run does: not its `Running`, its overlay's directories, its socket, or
+/// a flatten of the job's layers under it (`api_build.zig`).
+pub const BuildAt = struct {
+    running: *sandbox.Running,
+    /// The job overlay's upper, work and merged directories, in the job's.
+    upper: []const u8,
+    work: []const u8,
+    merged: []const u8,
+    workdir: []const u8,
+    binds: []const sandbox.Spec.Bind,
+    api: bool,
+};
 
 fn execIn(
     b: *Backend,
@@ -3294,9 +3319,12 @@ fn execIn(
     out: sandbox.Output,
     container: ?sandbox.Spec.Container,
     new_layer: bool,
+    at: ?BuildAt,
 ) !sandbox.Ended {
     const arena = b.arena;
-    if (b.layers.items.len >= b.flatten_at) b.flattenTimed() catch |e| return if (e == error.LayerNotShifted) e else .{
+    // Never under an API build: the step it runs during has the layers as they are.
+    const api = if (at) |x| x.api else false;
+    if (!api and b.layers.items.len >= b.flatten_at) b.flattenTimed() catch |e| return if (e == error.LayerNotShifted) e else .{
         .code = 1,
         .failure = try std.fmt.allocPrint(arena, "could not flatten the job's {d} layers " ++
             "into one: {s}", .{ b.layers.items.len, @errorName(e) }),
@@ -3304,7 +3332,7 @@ fn execIn(
     // A container with an owner has its own idmaps of the job's directory (`sandbox.jobView`).
     const owned = if (container) |c| c.owner != null else false;
     const idmapped = new_layer and !owned and b.upperIdmapped() and b.idmappedUpper();
-    return b.runIn(argv, env, files, uid, gid, out, container, new_layer, idmapped);
+    return b.runIn(argv, env, files, uid, gid, out, container, new_layer, idmapped, at);
 }
 
 /// `execIn` after its layers are in order: the step run, its upper written through an idmapped
@@ -3320,9 +3348,12 @@ fn runIn(
     container: ?sandbox.Spec.Container,
     new_layer: bool,
     idmapped: bool,
+    at: ?BuildAt,
 ) !sandbox.Ended {
     const arena = b.arena;
-    const upper = if (new_layer) try b.layerName('L') else "BU";
+    const api = if (at) |x| x.api else false;
+    const binds = if (at) |x| x.binds else b.binds;
+    const upper = if (new_layer) try b.layerName('L') else if (at) |x| x.upper else "BU";
     const upper_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ b.dir, upper });
     try std.Io.Dir.cwd().createDirPath(b.io, upper_path);
     if (builtin.is_test) if (b.test_exec) |t| {
@@ -3358,14 +3389,18 @@ fn runIn(
     // Before the process exists: from then on a step may write to a tree, and no job is told of
     // the trees by a verdict again (`tool_trees.Epochs`). Every start with a volume mounted, a
     // step, an action's pre or post script, a Docker build or a set-up script alike.
-    volumes.endEpochs(b.io, b.binds);
-    const ended = try sandbox.run(arena, b.io, b.how.argv_prefix, .{
+    volumes.endEpochs(b.io, binds);
+    // While the job thread waits on its sandbox, its Docker API's clients may build: they can
+    // only be in it (`api_build.Builds`). An API build's own RUN opens nothing.
+    const gate = if (api) null else b.api_builds;
+    if (gate) |g| g.open(b);
+    const run = sandbox.run(arena, b.io, b.how.argv_prefix, .{
         .root = b.dir,
         .lowers = lowers,
         .upper = upper,
-        .work = "W",
-        .merged = "M",
-        .workdir = b.workdir,
+        .work = if (at) |x| x.work else "W",
+        .merged = if (at) |x| x.merged else "M",
+        .workdir = if (at) |x| x.workdir else b.workdir,
         .uid = uid,
         .gid = gid,
         .groups = if (container != null and container.?.owner != null)
@@ -3374,7 +3409,7 @@ fn runIn(
         .argv = argv,
         .env = env,
         .files = files,
-        .binds = b.binds,
+        .binds = binds,
         .userns = b.how.userns,
         .id_base = base_id,
         .id_count = ids_per_slot,
@@ -3388,8 +3423,12 @@ fn runIn(
         .volume_id_base = volumeIdBase(b.subid_base),
         .container = container,
         .container_opts = b.sandbox_opts,
-    }, &b.running, out);
-    b.timings.helper(arena, ended.helper, ended.spawned, ended.ended);
+    }, if (at) |x| x.running else &b.running, out);
+    // The builds stopped and returned before the job goes on.
+    if (gate) |g| g.close();
+    const ended = try run;
+    // The timings are the job thread's.
+    if (!api) b.timings.helper(arena, ended.helper, ended.spawned, ended.ended);
     if (new_layer) try b.pushLayer(upper, upper_path, idmapped);
     return ended;
 }
@@ -3515,7 +3554,7 @@ const idmapped_trial = "mkdir /idmapped-trial && echo x > /idmapped-trial/f && "
 fn tryIdmappedUpper(b: *Backend) ?[]const u8 {
     const arena = b.arena;
     var out: Captured = .{ .arena = arena };
-    const ended = b.runIn(&.{ "sh", "-c", idmapped_trial }, &.{"PATH=/usr/bin:/bin"}, &.{}, 0, 0, out.output(), null, true, true) catch |e|
+    const ended = b.runIn(&.{ "sh", "-c", idmapped_trial }, &.{"PATH=/usr/bin:/bin"}, &.{}, 0, 0, out.output(), null, true, true, null) catch |e|
         return @errorName(e);
     const top = b.layers.pop() orelse return "no layer was made";
     defer removeTree(arena, b.io, top.path);
@@ -12514,6 +12553,44 @@ test "native docker api: a step reaches its job's socket at /var/run/docker.sock
         std.debug.print("ERROR a job's directory is left: {s}\n", .{e.name});
         return error.TestUnexpectedResult;
     }
+}
+
+test "native docker api: a step's docker build is built by the runner, its RUN without the socket, the image the job's for later steps" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    cfg.docker_api = true;
+    cfg.images = try @import("docker_action.zig").testImage(arena, &tmp, "zr-test/base:1",
+        \\{"config":{"Env":["PATH=/usr/bin:/bin"]}}
+    );
+    const build =
+        \\mkdir -p /tmp/ctx/app && cd /tmp/ctx
+        \\printf 'FROM zr-test/base:1\nARG WHO\nCOPY app /app\nRUN echo "built for $WHO" > /built && cat /built && (test -S /var/run/docker.sock || echo no-socket-in-run)\nCMD ["/app/run"]\n' > Dockerfile
+        \\echo hi > app/run
+        \\tar -cf /tmp/ctx.tar -C /tmp/ctx .
+        \\curl -sS --max-time 120 --unix-socket /var/run/docker.sock -X POST -H 'Content-Type: application/x-tar' \
+        \\  --data-binary @/tmp/ctx.tar 'http://localhost/v1.45/build?t=mine:1&buildargs=%7B%22WHO%22%3A%22zr%22%7D'
+    ;
+    const later =
+        \\echo "inspect: $(curl -sS --max-time 10 --unix-socket /var/run/docker.sock http://localhost/v1.45/images/mine:1/json)"
+    ;
+    const job = testJob(&.{ testStep(build), testStep(later) });
+    const got = try runNativeJob(arena, cfg, job, .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    try expectAll(got.text, &.{
+        "{\"stream\":\"RUN echo \\\"built for $WHO\\\"",
+        "{\"stream\":\"built for zr\\n\"}",
+        "no-socket-in-run",
+        "{\"aux\":{\"ID\":\"sha256:",
+        "Successfully tagged mine:1",
+        "inspect: {\"Id\":\"sha256:",
+        "\"Cmd\":[\"/app/run\"]",
+        "\"RepoTags\":[\"mine:1\"]",
+    });
 }
 
 test "native docker api: a job can neither reach another job's socket nor the host's" {

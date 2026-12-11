@@ -557,20 +557,21 @@ const max_add_bytes = 256 << 20;
 
 /// The Dockerfile of `bd` read from `context` and planned, with the base images from the native
 /// store, the sources' content and the images' identity keyed (a build).
-fn planBuild(b: *Backend, bd: Build, context: *layer_view.View) !dockerfile.Plan {
+fn planBuild(b: *Backend, bd: Build, context: *layer_view.View, o: BuildOptions, why: *[]const u8) !dockerfile.Plan {
     const arena = b.arena;
     const df = (try context.resolve(bd.dockerfile, true)) orelse return error.NoDockerfile;
     if (df.kind != .file) return error.NoDockerfile;
     const text = try df.parent().readFileAlloc(b.io, df.name, arena, .limited(max_dockerfile));
-    try ignoreFiles(b, bd, context);
-    return planText(b, text, context);
+    try ignoreFiles(b, bd, context, o.api == null);
+    return planText(b, text, context, o, why);
 }
 
 /// What the context leaves out of a build: its `.dockerignore` (a `<Dockerfile>.dockerignore`
 /// beside the Dockerfile is the one then), and, for an action fetched by git, the repository's
-/// own `.git`, which GitHub's copy of the action has not. Set on the view once the Dockerfile,
-/// which is always the builder's to read, has been read through it.
-fn ignoreFiles(b: *Backend, bd: Build, context: *layer_view.View) !void {
+/// own `.git`, which GitHub's copy of the action has not (`action_git`; a context a client sent
+/// has the `.git` it sent). Set on the view once the Dockerfile, which is always the builder's to
+/// read, has been read through it.
+fn ignoreFiles(b: *Backend, bd: Build, context: *layer_view.View, action_git: bool) !void {
     const arena = b.arena;
     var text: []const u8 = "";
     const specific = try std.fmt.allocPrint(arena, "{s}.dockerignore", .{bd.dockerfile});
@@ -580,7 +581,7 @@ fn ignoreFiles(b: *Backend, bd: Build, context: *layer_view.View) !void {
         text = try e.parent().readFileAlloc(b.io, e.name, arena, .limited(max_dockerfile));
         break;
     }
-    const always: []const []const u8 = if (std.fs.path.isAbsolutePosix(bd.dir)) &.{".git"} else &.{};
+    const always: []const []const u8 = if (action_git and std.fs.path.isAbsolutePosix(bd.dir)) &.{".git"} else &.{};
     const ignore = try arena.create(dockerfile.Ignore);
     ignore.* = try dockerfile.Ignore.parse(arena, text, always);
     context.filter = ignore.filter();
@@ -591,33 +592,34 @@ const max_dockerfile = 1 << 20;
 
 /// `text` planned: with a `context`, a build's (what the sources hold and what the images are
 /// keyed); without, only whether it can be built, with fixed keys and nothing downloaded.
-fn planText(b: *Backend, text: []const u8, context: ?*layer_view.View) !dockerfile.Plan {
+/// Refused, `why` says why.
+fn planText(b: *Backend, text: []const u8, context: ?*layer_view.View, o: BuildOptions, why: *[]const u8) !dockerfile.Plan {
     const arena = b.arena;
     const digests = context != null;
     const ins = switch (try dockerfile.parse(arena, text)) {
         .ok => |i| i,
         .refused => |r| {
-            b.build_reason = try std.fmt.allocPrint(arena, "line {d}: {s}", .{ r.line, r.why });
+            why.* = try std.fmt.allocPrint(arena, "line {d}: {s}", .{ r.line, r.why });
             return error.Refused;
         },
     };
     var planning: Planning = .{ .b = b, .context = context, .digests = digests };
-    const p = switch (try dockerfile.plan(arena, ins, planning.bases(), &.{}, planning.ctx())) {
+    const p = switch (try dockerfile.planTarget(arena, ins, planning.bases(), o.build_args, planning.ctx(), o.target)) {
         .ok => |p| p,
         .refused => |r| {
-            b.build_reason = try std.fmt.allocPrint(arena, "line {d}: {s}", .{ r.line, r.why });
+            why.* = try std.fmt.allocPrint(arena, "line {d}: {s}", .{ r.line, r.why });
             return error.Refused;
         },
     };
     // Whether the USER is one the image has is known once it is built (`run`).
     const user = p.stages[p.final].config.user;
     if (!images.runsAsRoot(user) and b.how.userns != .mapped) {
-        b.build_reason = try std.fmt.allocPrint(arena, "the image runs as USER {s}, and a " ++
+        why.* = try std.fmt.allocPrint(arena, "the image runs as USER {s}, and a " ++
             "rootless runner's Docker actions run as root only", .{user});
         return error.Refused;
     }
     for (p.stages) |stage| for (stage.steps) |st| if (st.op == .run and !images.runsAsRoot(st.op.run.user)) {
-        b.build_reason = try std.fmt.allocPrint(arena, "line {d}: a RUN as USER {s} is not " ++
+        why.* = try std.fmt.allocPrint(arena, "line {d}: a RUN as USER {s} is not " ++
             "native yet", .{ st.line, st.op.run.user });
         return error.Refused;
     };
@@ -642,9 +644,10 @@ pub fn buildReason(b: *Backend, bd: Build, label: []const u8) !?[]const u8 {
 /// `buildReason` for a Dockerfile whose text is all there is (a local action's, read from the
 /// job's commit before the job: its context is not anywhere yet).
 pub fn buildReasonText(b: *Backend, text: []const u8, label: []const u8) !?[]const u8 {
-    _ = planText(b, text, null) catch |e| return switch (e) {
+    var why: []const u8 = "";
+    _ = planText(b, text, null, .{}, &why) catch |e| return switch (e) {
         error.Refused => try std.fmt.allocPrint(b.arena, "{s}'s Dockerfile cannot be built " ++
-            "natively: {s}", .{ label, b.build_reason }),
+            "natively: {s}", .{ label, why }),
         else => e,
     };
     return null;
@@ -655,16 +658,44 @@ pub const Built = union(enum) {
     failed: []const u8,
 };
 
+/// What a build is given beyond its Dockerfile and context (`docker build`'s options), and,
+/// for the job's Docker API's, where it runs.
+pub const BuildOptions = struct {
+    build_args: []const dockerfile.Var = &.{},
+    /// The stage the image is (`--target`); "" for the last.
+    target: []const u8 = "",
+    no_cache: bool = false,
+    /// A build the job's Docker API asked for during a step (`api_build.zig`); null for a Docker
+    /// action's, which the job thread runs between steps.
+    api: ?Api = null,
+
+    pub const Api = struct {
+        /// Its RUNs' own, apart from the step's (`Backend.running`).
+        running: *sandbox.Running,
+        /// The job's binds without the Docker API's socket: a build asked for from a build's RUN
+        /// would wait for the build it is in.
+        binds: []const sandbox.Spec.Bind,
+        /// Where each RUN is announced and its output goes, besides the build's failure.
+        out: sandbox.Output,
+    };
+};
+
 /// A Dockerfile action's image, built natively on its base from the image store: each
 /// instruction's layer taken from the native layer store by its key, or made and stored there
 /// (`dockerfile.build`), a RUN in a sandbox on the layers before it (`Backend.execBuild`).
 pub fn buildImage(b: *Backend, bd: Build) !Built {
+    return buildImageWith(b, bd, .{});
+}
+
+/// `buildImage` with `docker build`'s options (`BuildOptions`).
+pub fn buildImageWith(b: *Backend, bd: Build, o: BuildOptions) !Built {
     const arena = b.arena;
     const ctx = (try openContext(b, bd)) orelse return .{ .failed = "the build context is " ++
         "not a directory of the action" };
     defer ctx.close();
-    const p = planBuild(b, bd, ctx) catch |e| return switch (e) {
-        error.Refused => .{ .failed = b.build_reason },
+    var why: []const u8 = "";
+    const p = planBuild(b, bd, ctx, o, &why) catch |e| return switch (e) {
+        error.Refused => .{ .failed = why },
         error.NoDockerfile => .{ .failed = "the action has no such Dockerfile" },
         else => e,
     };
@@ -676,10 +707,11 @@ pub fn buildImage(b: *Backend, bd: Build) !Built {
         .scope = b.scope,
         .userns = @tagName(b.how.userns),
     };
-    var runner: BuildRunner = .{ .b = b };
+    var runner: BuildRunner = .{ .b = b, .api = o.api };
     return switch (try dockerfile.build(arena, b.io, p, store, runner.runner(), .{
         .context = ctx,
         .opaque_xattr = b.opaqueXattr(),
+        .no_cache = o.no_cache,
     })) {
         .ok => |built| if (built.lowers.len == 0)
             .{ .failed = "the Dockerfile builds an image with no files" }
@@ -706,8 +738,33 @@ pub fn buildImage(b: *Backend, bd: Build) !Built {
 /// (`Store.unshift`), so the layer is the same whichever job's range built it.
 const BuildRunner = struct {
     b: *Backend,
+    /// An API build's (`BuildOptions.api`): its RUNs apart from the step's.
+    api: ?BuildOptions.Api = null,
     last: Backend.Captured = undefined,
     failure: []const u8 = "",
+    /// The output both to `last` and to the API's client.
+    tee: Tee = undefined,
+
+    const Tee = struct {
+        a: sandbox.Output,
+        b: sandbox.Output,
+
+        fn output(t: *Tee) sandbox.Output {
+            return .{ .ptr = t, .chunkFn = chunk };
+        }
+
+        fn chunk(ptr: *anyopaque, bytes: []const u8) void {
+            const t: *Tee = @ptrCast(@alignCast(ptr));
+            t.a.chunkFn(t.a.ptr, bytes);
+            t.b.chunkFn(t.b.ptr, bytes);
+        }
+    };
+
+    /// The overlay's directories a RUN uses in the job's: the job's upper, work and merged, and
+    /// its container's work and merged. An API build's are its own, as the step it runs during
+    /// uses the job's `W` and `M`.
+    const action_dirs = [5][]const u8{ "BU", "W", "M", "BW", "BC" };
+    const api_dirs = [5][]const u8{ "AU", "AW", "AM", "AX", "AC" };
 
     fn runner(r: *BuildRunner) dockerfile.Runner {
         return .{ .ptr = r, .runFn = runStep };
@@ -722,22 +779,36 @@ const BuildRunner = struct {
         const r: *BuildRunner = @ptrCast(@alignCast(ptr));
         const b = r.b;
         const arena = b.arena;
-        for ([_][]const u8{ "BU", "BW", "BC" }) |d|
+        const dirs = if (r.api != null) api_dirs else action_dirs;
+        for (dirs) |d|
             try std.Io.Dir.cwd().createDirPath(b.io, try std.fmt.allocPrint(arena, "{s}/{s}", .{ b.dir, d }));
         const mapped = b.how.userns == .mapped;
         if (mapped) {
             const p = try arena.dupeSentinel(u8, upper, 0);
             _ = std.os.linux.chown(p, b.idBase(), b.idBase());
         }
-        const workdir = b.workdir;
-        b.workdir = op.workdir;
-        defer b.workdir = workdir;
         r.last = .{ .arena = arena };
-        const ended = try b.execBuild(op.argv, op.env, 0, 0, r.last.output(), .{
+        var out = r.last.output();
+        if (r.api) |api| {
+            const shown = if (op.argv.len > 0) op.argv[op.argv.len - 1] else "";
+            const line = try std.fmt.allocPrint(arena, "RUN {s}\n", .{shown});
+            api.out.chunkFn(api.out.ptr, line);
+            r.tee = .{ .a = out, .b = api.out };
+            out = r.tee.output();
+        }
+        const ended = try b.execBuild(op.argv, op.env, 0, 0, out, .{
             .lowers = lowers,
             .upper = upper,
-            .work = "BW",
-            .merged = "BC",
+            .work = dirs[3],
+            .merged = dirs[4],
+        }, .{
+            .running = if (r.api) |api| api.running else &b.running,
+            .upper = dirs[0],
+            .work = dirs[1],
+            .merged = dirs[2],
+            .workdir = op.workdir,
+            .binds = if (r.api) |api| api.binds else b.binds,
+            .api = r.api != null,
         });
         // The sandbox's own failure is the build's, with why.
         if (ended.failure.len > 0) {

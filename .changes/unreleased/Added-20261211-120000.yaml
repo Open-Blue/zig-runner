@@ -1,3 +1,3 @@
 kind: Added
-body: 'With RUNNER_NATIVE_DOCKER_API=true, a job''s Docker API now keeps the job''s own images: docker images, docker image inspect, docker tag and docker rmi are answered (#448, stage 1b). Tags belong to the job and go with it. A step that makes any request other than /_ping, /version or /info is not stored for replay, whatever the answer.'
+body: 'With RUNNER_NATIVE_DOCKER_API=true, a job''s Docker API now keeps the job''s own images and builds them (#448, stage 1b). docker images, docker image inspect, docker tag and docker rmi are answered, and docker build (classic) is built by the runner''s own Dockerfile builder, with -t, -f, --build-arg, --target and --no-cache. Tags belong to the job and go with it. A step that makes any request other than /_ping, /version or /info is not stored for replay, whatever the answer.'
 time: 2026-12-11T12:00:00.000000000-05:00

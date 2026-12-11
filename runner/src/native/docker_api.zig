@@ -1464,11 +1464,11 @@ fn isTrue(v: []const u8) bool {
     return false;
 }
 
-/// A layer as `docker image inspect` lists it: never its place on the host, but a digest of its
-/// name in the store, which is its key.
+/// A layer as `docker image inspect` lists it: never its place on the host, but a digest of it
+/// (a stored layer's path names its key; every one ends in `fs`).
 fn layerId(a: Allocator, lower: []const u8) ![]const u8 {
     var sum: [32]u8 = undefined;
-    Sha256.hash(std.fs.path.basename(lower), &sum, .{});
+    Sha256.hash(lower, &sum, .{});
     return std.fmt.allocPrint(a, "sha256:{s}", .{&std.fmt.bytesToHex(sum, .lower)});
 }
 
