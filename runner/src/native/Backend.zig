@@ -1180,7 +1180,7 @@ fn makeEmptyFile(io: std.Io, file: []const u8) !void {
 
 fn startDockerApi(b: *Backend, id: []const u8, cfg_delay: u32) !void {
     const path = try std.fmt.allocPrint(b.arena, "{s}/docker.sock", .{b.dir});
-    const server = docker_api.Server.start(b.gpa, path, .{
+    const server = docker_api.Server.start(b.gpa, b.io, path, .{
         .job = id,
         .version = build_version.string,
         .test_route_delay_ms = cfg_delay,
@@ -1211,9 +1211,10 @@ fn startDockerApi(b: *Backend, id: []const u8, cfg_delay: u32) !void {
     }} });
     try b.notes.append(b.arena, "Docker API: this job's steps (and a Docker action's container) have a " ++
         "Docker-compatible API at " ++ docker_api.socket_at ++ " (DOCKER_HOST, DOCKER_BUILDKIT=0 set " ++
-        "unless the image, the container or the workflow sets them): /_ping, /version and /info are " ++
-        "answered, everything else is 501 \"not supported by zig-runner yet\". A step that uses it " ++
-        "beyond those is not stored for replay.");
+        "unless the image, the container or the workflow sets them): /_ping, /version, /info and the " ++
+        "job's own images (docker images, image inspect, tag, rmi) are answered, everything else is " ++
+        "501 \"not supported by zig-runner yet\". A step that uses it beyond /_ping, /version and " ++
+        "/info is not stored for replay.");
 }
 
 /// Gives the job no Docker API after all, because the job binds the socket's path itself (a
@@ -12489,7 +12490,7 @@ test "native docker api: a step reaches its job's socket at /var/run/docker.sock
         "env: DOCKER_HOST=unix:///var/run/docker.sock DOCKER_BUILDKIT=0",
         "ping: OK",
         "\"ID\":\"",
-        "not supported by zig-runner yet: GET /images/json",
+        "images: []",
         "env: DOCKER_HOST=tcp://workflow:2375 DOCKER_BUILDKIT=1",
     });
     // A second job gets a socket and an API of its own: another id, and not the first's.
@@ -12759,7 +12760,8 @@ test "native docker api: a step that made a request beyond ping, version and inf
         ping ++ "; curl -sS --unix-socket /var/run/docker.sock http://localhost/version >/dev/null; echo one",
         "echo two",
     }, "ctl"));
-    // One 501: that step is not stored, and the step after it is keyed on nothing: neither replays.
+    // One image list (answered, and beyond all the same): that step is not stored, and the step
+    // after it is keyed on nothing: neither replays.
     try std.testing.expectEqual(@as(usize, 0), try replayedWithApi(arena, cfg, &.{
         "curl -sS --max-time 10 --unix-socket /var/run/docker.sock http://localhost/images/json; echo one",
         "echo two",

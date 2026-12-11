@@ -679,7 +679,7 @@ and action fetches use the repository's tarball, downloaded by the runner (the t
 host only) and extracted with the image's `tar`, modes normalised as git's. No `.git`, history,
 tags, submodules or LFS content, as with actions/checkout without git.
 
-### The job's Docker API (#448, stage 1a)
+### The job's Docker API (#448, stages 1a and 1b)
 
 `RUNNER_NATIVE_DOCKER_API=true` (off by default) serves a Docker-compatible API per job
 (`native/docker_api.zig`), so the `docker` CLI in a step talks to the runner, not to a daemon.
@@ -688,12 +688,15 @@ tags, submodules or LFS content, as with actions/checkout without git.
   `/var/run/docker.sock`, never the host's. `DOCKER_HOST` and `DOCKER_BUILDKIT=0` are set unless the
   image, container or workflow sets them. A job whose volumes cover the path gets no API.
 - **Stage 1a answers** `/_ping`, `/version` and `/info`; everything else is 501 "not supported by
-  zig-runner yet", BuildKit's endpoints with a hint. Builds are stage 1b; the stages after it
+  zig-runner yet", BuildKit's endpoints with a hint.
+- **Stage 1b** (under way) adds the job's own images (`native/docker_images.zig`): `docker images`,
+  `docker image inspect`, `docker tag` and `docker rmi`. Tags are the job's alone and go with it; an
+  image's ID is the runner's own, not Docker's. `docker build` comes next. The stages after it
   (`run`, `push`, compose, BuildKit) are in [docs/docker-api.md](docker-api.md).
 - **Bounded**: 8 connections, deadlines on every read and write, malformed requests 400, and a
   token bucket of 100 requests a second per job.
-- **Step cache**: a step that makes any request beyond ping, version and info is not stored, until
-  1b keys the API's state.
+- **Step cache**: a step that makes any request beyond ping, version and info is not stored, whatever
+  the answer: what it did or saw is the job's images, which no key holds.
 - **The log**: one `kind=native_docker_api` line per job that used it.
 
 ### hashFiles()
