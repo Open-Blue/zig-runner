@@ -380,6 +380,13 @@ pub const Running = struct {
         r.killed = false;
     }
 
+    /// Whether `stop` was called.
+    pub fn wasStopped(r: *Running, io: std.Io) bool {
+        r.mu.lockUncancelable(io);
+        defer r.mu.unlock(io);
+        return r.stopped;
+    }
+
     fn wasKilled(r: *Running, io: std.Io) bool {
         r.mu.lockUncancelable(io);
         defer r.mu.unlock(io);

@@ -689,10 +689,22 @@ tags, submodules or LFS content, as with actions/checkout without git.
   image, container or workflow sets them. A job whose volumes cover the path gets no API.
 - **Stage 1a answers** `/_ping`, `/version` and `/info`; everything else is 501 "not supported by
   zig-runner yet", BuildKit's endpoints with a hint.
-- **Stage 1b** (under way) adds the job's own images (`native/docker_images.zig`): `docker images`,
+- **Stage 1b** adds the job's own images (`native/docker_images.zig`): `docker images`,
   `docker image inspect`, `docker tag` and `docker rmi`. Tags are the job's alone and go with it; an
-  image's ID is the runner's own, not Docker's. `docker build` comes next. The stages after it
-  (`run`, `push`, compose, BuildKit) are in [docs/docker-api.md](docker-api.md).
+  image's ID is the runner's own, not Docker's. The stages after it (`run`, `push`, compose,
+  BuildKit) are in [docs/docker-api.md](docker-api.md).
+- **`docker build`** (classic, `DOCKER_BUILDKIT=0`) is built by the runner's own Dockerfile builder,
+  the one Dockerfile actions use (`native/api_build.zig`). The context is received into the job's
+  directory (at most 2 GiB and 500,000 entries), unpacked by the image layers' extractor, and
+  removed after. `-t`, `-f`, `--build-arg`, `--target` and `--no-cache` work. Labels, `--platform`
+  for another architecture, `--network` other than the default, and the other options the classic
+  builder has are refused before the context is read. Each RUN's output streams back as the build's
+  progress; layers go to the native store, keyed as a Dockerfile action's are, so a second build
+  reuses them. `FROM` takes images in the native store; an image the job built is not one yet.
+- **A build runs during the step that asked for it**, on the API's thread, while the job thread
+  waits on the step. It uses none of what the step does: its own stop handle, its own overlay
+  directories, and no Docker socket in its RUNs. Builds run one at a time. When the step ends, what
+  a build is running is stopped, and the job waits for the build to return.
 - **Bounded**: 8 connections, deadlines on every read and write, malformed requests 400, and a
   token bucket of 100 requests a second per job.
 - **Step cache**: a step that makes any request beyond ping, version and info is not stored, whatever

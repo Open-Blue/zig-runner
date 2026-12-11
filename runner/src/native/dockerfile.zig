@@ -481,7 +481,20 @@ pub fn plan(
     build_args: []const Var,
     context: *Context,
 ) !Planned {
-    var p: Planner = .{ .arena = arena, .bases = bases, .build_args = build_args, .context = context };
+    return planTarget(arena, instructions, bases, build_args, context, "");
+}
+
+/// `plan`, the image being the stage named `target` (`docker build --target`) rather than the
+/// file's last; "" for the last. Only the stages `target` needs are planned.
+pub fn planTarget(
+    arena: Allocator,
+    instructions: []const Instruction,
+    bases: *Bases,
+    build_args: []const Var,
+    context: *Context,
+    target: []const u8,
+) !Planned {
+    var p: Planner = .{ .arena = arena, .bases = bases, .build_args = build_args, .context = context, .target = target };
     const got = p.run(instructions) catch |e| switch (e) {
         error.Refused => return .{ .refused = p.refusal },
         else => return e,
@@ -494,6 +507,8 @@ const Planner = struct {
     bases: *Bases,
     build_args: []const Var,
     context: *Context,
+    /// The stage the image is, by its name; "" for the file's last.
+    target: []const u8 = "",
     refusal: Refusal = .{ .line = 0, .why = "" },
     /// The ARGs before the first FROM, which only FROM sees.
     global: std.ArrayList(Var) = .empty,
@@ -553,11 +568,17 @@ const Planner = struct {
         const ends = try arena.alloc(usize, n);
         for (ends, 0..) |*e, s| e.* = if (s + 1 < n) starts.items[s + 1] else ins.len;
 
-        // The stages the last one needs, through the stages it starts from and copies from.
+        // The image's stage: the last, or the one named `target` (stage names are in lower case,
+        // and Docker compares a target as one).
+        const final: usize = if (p.target.len == 0) n - 1 else for (froms, 0..) |f, s| {
+            if (f.name.len > 0 and std.ascii.eqlIgnoreCase(f.name, p.target)) break s;
+        } else return p.refuseFmt(ins[starts.items[0]].line, "failed to reach build target {s} in Dockerfile", .{p.target});
+
+        // The stages the image's needs, through the stages it starts from and copies from.
         const needed = try arena.alloc(bool, n);
         @memset(needed, false);
         var work: std.ArrayList(usize) = .empty;
-        try work.append(arena, n - 1);
+        try work.append(arena, final);
         while (work.pop()) |s| {
             if (needed[s]) continue;
             needed[s] = true;
@@ -585,7 +606,7 @@ const Planner = struct {
             const stage = try p.planStage(s, froms, ins[starts.items[s]..ends[s]]);
             try p.stages.append(arena, stage);
         }
-        return .{ .stages = p.stages.items, .final = @intCast(n - 1) };
+        return .{ .stages = p.stages.items, .final = @intCast(final) };
     }
 
     /// The `--from=` value of a COPY, with the global ARGs substituted; null when it has none.
@@ -1295,6 +1316,10 @@ pub const Sources = struct {
     /// The build context; null for a build that copies nothing from one.
     context: ?*View,
     opaque_xattr: [:0]const u8,
+    /// `docker build --no-cache`: no step's layer is taken from the store, and each made is
+    /// stored under its key salted with this build's own, so a later build does not take it
+    /// either: what a RUN fetches is fetched again.
+    no_cache: bool = false,
 };
 
 pub const Failed = struct {
@@ -1333,6 +1358,11 @@ pub fn build(
         .src = src,
         .made = try arena.alloc(?[]const []const u8, p.stages.len),
     };
+    if (src.no_cache) {
+        var salt: [16]u8 = undefined;
+        io.random(&salt);
+        b.salt = salt;
+    }
     @memset(b.made, null);
     return switch (try b.stage(p.final)) {
         .ok => |l| .{ .ok = .{ .lowers = l, .config = p.stages[p.final].config } },
@@ -1349,6 +1379,17 @@ const Builder = struct {
     src: Sources,
     /// Each stage's layers once made, top first.
     made: []?[]const []const u8,
+    /// A `no_cache` build's own, which its layers' keys are salted with.
+    salt: ?[16]u8 = null,
+
+    /// The key a step's layer is stored under: its own, or salted (`Sources.no_cache`).
+    fn storeKey(b: *Builder, key: *const [64]u8) ![]const u8 {
+        const salt = b.salt orelse return key;
+        var h: std.crypto.hash.sha2.Sha256 = .init(.{});
+        h.update(key);
+        h.update(&salt);
+        return b.arena.dupe(u8, &std.fmt.bytesToHex(h.finalResult(), .lower));
+    }
 
     const Made = union(enum) { ok: []const []const u8, failed: Failed };
 
@@ -1369,13 +1410,16 @@ const Builder = struct {
         }
         for (st.steps) |step| {
             if (step.op == .none) continue;
-            if (try b.store.get(arena, io, &step.key)) |layer| {
-                try stack.insert(arena, 0, layer);
-                continue;
+            const key = try b.storeKey(&step.key);
+            if (b.salt == null) {
+                if (try b.store.get(arena, io, key)) |layer| {
+                    try stack.insert(arena, 0, layer);
+                    continue;
+                }
             }
             // A directory the image has needs no layer.
             if (step.op == .mkdir and try b.hasDir(step.op.mkdir.path, stack.items)) continue;
-            const upper = try b.store.begin(arena, io, &step.key);
+            const upper = try b.store.begin(arena, io, key);
             errdefer discard(io, upper);
             switch (step.op) {
                 .none => unreachable,
@@ -1395,7 +1439,7 @@ const Builder = struct {
                     return .{ .failed = .{ .line = step.line, .what = .workdir, .why = why } };
                 },
             }
-            try stack.insert(arena, 0, try b.store.publish(arena, io, upper, &step.key));
+            try stack.insert(arena, 0, try b.store.publish(arena, io, upper, key));
         }
         b.made[i] = stack.items;
         return .{ .ok = stack.items };
@@ -2329,14 +2373,20 @@ const Harness = struct {
 
     /// `text` planned and built over `rootfs`, with the context `ctx` of the tmp dir.
     fn run(h: *Harness, text: []const u8, rec: *Recorder) !Built {
+        return h.runWith(text, rec, .{});
+    }
+
+    /// `run`, with `docker build`'s `--target` and `--no-cache`.
+    fn runWith(h: *Harness, text: []const u8, rec: *Recorder, o: struct { target: []const u8 = "", no_cache: bool = false }) !Built {
         const arena = h.arena;
         const view = try testView(arena, h.tmp, "ctx");
         var c: Ctx = .{ .view = view };
         var fb = h.base();
-        const p = (try plan(arena, (try parse(arena, text)).ok, fb.bases(), &.{}, &c.iface)).ok;
+        const p = (try planTarget(arena, (try parse(arena, text)).ok, fb.bases(), &.{}, &c.iface, o.target)).ok;
         return build(arena, std.testing.io, p, h.store, rec.runner(), .{
             .context = view,
             .opaque_xattr = "user.overlay.opaque",
+            .no_cache = o.no_cache,
         });
     }
 };
@@ -2533,6 +2583,44 @@ test "build: COPY --from a stage, an image, with the stage built only when a lay
     try std.testing.expect(failed.what == .copy);
     try std.testing.expectEqual(@as(u32, 4), failed.line);
     try std.testing.expect(std.mem.indexOf(u8, failed.why, "/nope") != null);
+}
+
+test "build: --target builds the stage it names and what that stage needs, and --no-cache runs every RUN again" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var held: std.ArrayList(std.Io.File) = .empty;
+    defer for (held.items) |f| f.close(io);
+    var h = try Harness.init(arena, &tmp, &held);
+    try plant(&tmp, "ctx", &.{.{ "f", "f" }});
+    const text = "FROM alpine AS deps\nRUN deps\nFROM deps AS Test\nRUN test\nFROM alpine\nCOPY f /f\n";
+    // The test stage, in any case, and the stage it starts from; not the last.
+    var rec: Recorder = .{ .arena = arena };
+    const t = (try h.runWith(text, &rec, .{ .target = "TEST" })).ok;
+    try std.testing.expectEqual(@as(usize, 2), rec.runs.items.len);
+    try expectFile(arena, t.lowers, "test", "built");
+    // Built again, from the store; with --no-cache, every RUN again, and a later build does not
+    // take what --no-cache stored.
+    var cached: Recorder = .{ .arena = arena };
+    _ = (try h.runWith(text, &cached, .{ .target = "test" })).ok;
+    try std.testing.expectEqual(@as(usize, 0), cached.runs.items.len);
+    var fresh: Recorder = .{ .arena = arena };
+    const f = (try h.runWith(text, &fresh, .{ .target = "test", .no_cache = true })).ok;
+    try std.testing.expectEqual(@as(usize, 2), fresh.runs.items.len);
+    try std.testing.expect(!std.mem.eql(u8, f.lowers[0], t.lowers[0]));
+    var after: Recorder = .{ .arena = arena };
+    const later = (try h.runWith(text, &after, .{ .target = "test" })).ok;
+    try std.testing.expectEqualStrings(t.lowers[0], later.lowers[0]);
+
+    // A target the file has not is Docker's error, on the first FROM's line.
+    var f2: FixedBases = .{ .arena = arena };
+    var c: Fixed = .{};
+    const refused = try planTarget(arena, (try parse(arena, text)).ok, f2.bases(), &.{}, c.context(), "nope");
+    try std.testing.expectEqualStrings("failed to reach build target nope in Dockerfile", refused.refused.why);
+    try std.testing.expectEqual(@as(u32, 1), refused.refused.line);
 }
 
 test "build: a stage that continues another, and an identical prefix is one set of layers" {
