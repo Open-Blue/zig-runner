@@ -7,6 +7,16 @@
 //!   GET|HEAD /_ping      `OK`, with `API-Version`, `Builder-Version: 1` and `OSType: linux`
 //!   GET /version, /info  JSON a real `docker version` and `docker info` print
 //!   POST /build          501 "not supported by zig-runner yet (stage 1b)"
+//!
+//! Stage 1b adds the job's own images (`docker_images.zig`), what `docker build -t` will make:
+//!
+//!   GET /images/json              `docker images` (no filters yet)
+//!   GET /images/{name}/json       `docker image inspect`
+//!   POST /images/{name}/tag       `docker tag`
+//!   DELETE /images/{name}         `docker rmi`
+//!
+//! and the rest:
+//!
 //!   /grpc, /session, /build?version=2
 //!                        501 with the BuildKit hint (the classic builder is the first stage)
 //!   anything else        501 `{"message":"not supported by zig-runner yet: <METHOD> <path>"}`
@@ -30,6 +40,9 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 
 const Allocator = std.mem.Allocator;
+const docker_images = @import("docker_images.zig");
+const timefmt = @import("../timefmt.zig");
+const Sha256 = @import("../sha256.zig").Sha256;
 
 /// The newest API version served, answered as `API-Version`.
 pub const api_version = "1.52";
@@ -101,14 +114,18 @@ pub const Stats = struct {
     busy: u32 = 0,
     /// Answered 429: over the job's request budget.
     limited: u32 = 0,
-    /// Requests that were anything but a 200 (`/_ping`, `/version`, `/info`) answered: those that
-    /// would have an effect once there are any (1b), which the step cache must not replay.
+    /// Requests other than `/_ping`, `/version` and `/info`, whatever their answer: what they did
+    /// or saw is the job's API's state (its images), in no step's key, so the step cache must not
+    /// replay a step that made one.
     beyond: u32 = 0,
 };
 
 pub const Server = struct {
     gpa: Allocator,
+    io: std.Io,
     cfg: Config,
+    /// The job's images (stage 1b): its tags, and what each image is.
+    images: docker_images.Index,
     path: []const u8,
     listen_fd: linux.fd_t,
     /// Readable for good once `stop` is called.
@@ -148,7 +165,7 @@ pub const Server = struct {
 
     /// Listens on a socket made at `path` (made `0666`) and answers on a thread of its own. The
     /// socket's file is removed by `stop`.
-    pub fn start(gpa: Allocator, path: []const u8, cfg: Config) !*Server {
+    pub fn start(gpa: Allocator, io: std.Io, path: []const u8, cfg: Config) !*Server {
         const lfd = try listenAt(path);
         errdefer {
             _ = linux.close(lfd);
@@ -180,7 +197,9 @@ pub const Server = struct {
         for (slots) |*sl| sl.* = .{};
         s.* = .{
             .gpa = gpa,
+            .io = io,
             .cfg = own_cfg,
+            .images = .init(gpa, io),
             .path = owned,
             .listen_fd = lfd,
             .wake_fd = wfd,
@@ -212,6 +231,7 @@ pub const Server = struct {
         gpa.free(s.version_body);
         gpa.free(s.info_body);
         gpa.free(s.slots);
+        s.images.deinit();
         gpa.destroy(s);
         return st;
     }
@@ -669,17 +689,13 @@ fn serve(s: *Server, slot: *Server.Slot, arena: *std.heap.ArenaAllocator) void {
         }
         if (s.cfg.test_route_delay_ms > 0) _ = waitStop(s, s.cfg.test_route_delay_ms);
         const answer = route(a, s, req.method, req.target) catch Answer.oom;
+        if (!answer.plain) s.bump("beyond");
         switch (answer.status) {
-            200 => {},
-            501 => {
-                s.bump("unsupported");
-                s.bump("beyond");
-            },
-            400...428, 430...499 => {
-                s.bump("refused");
-                s.bump("beyond");
-            },
-            else => s.bump("beyond"),
+            501 => s.bump("unsupported"),
+            // What the client got wrong; an image that is not there (404) or in use (409) is an
+            // answer like any other.
+            400...403, 405...408, 410...428, 430...499 => s.bump("refused"),
+            else => {},
         }
         // A request with a body is answered and the connection closed: the body is not kept.
         const keep = req.keep_alive and !has_body and served < lim.max_requests;
@@ -788,7 +804,9 @@ const Answer = struct {
     status: u16,
     body: []const u8,
     content_type: []const u8 = "application/json",
-    /// Only on /_ping: Docker's headers (the others carry them too, as the daemon's do).
+    /// `/_ping`, `/version` or `/info`: what the server is, the same for every step. Any other
+    /// request is `Stats.beyond`.
+    plain: bool = false,
     const oom: Answer = .{ .status = 500, .body = "{\"message\":\"out of memory\"}\n" };
 };
 
@@ -812,7 +830,10 @@ fn failure(a: Allocator, status: u16, message: []const u8) !Answer {
 fn reasonOf(status: u16) []const u8 {
     return switch (status) {
         200 => "OK",
+        201 => "Created",
         400 => "Bad Request",
+        404 => "Not Found",
+        409 => "Conflict",
         408 => "Request Timeout",
         414 => "URI Too Long",
         431 => "Request Header Fields Too Large",
@@ -867,7 +888,7 @@ fn cleanText(a: Allocator, text: []const u8, max: usize) ![]const u8 {
 
 /// What `method target` is answered, for the server's config. A status of 0 in an `Answer` the
 /// caller makes itself (`error_json`) stands for the one it gives.
-fn route(a: Allocator, s: *const Server, method: []const u8, target: []const u8) !Answer {
+fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answer {
     const q = std.mem.indexOfScalar(u8, target, '?');
     var path = target[0 .. q orelse target.len];
     const query = if (q) |i| target[i + 1 ..] else "";
@@ -891,9 +912,11 @@ fn route(a: Allocator, s: *const Server, method: []const u8, target: []const u8)
     }
     const is_get = std.mem.eql(u8, method, "GET");
     if ((is_get or std.mem.eql(u8, method, "HEAD")) and std.mem.eql(u8, path, "/_ping"))
-        return .{ .status = 200, .body = "OK", .content_type = "text/plain; charset=utf-8" };
-    if (is_get and std.mem.eql(u8, path, "/version")) return .{ .status = 200, .body = s.version_body };
-    if (is_get and std.mem.eql(u8, path, "/info")) return .{ .status = 200, .body = s.info_body };
+        return .{ .status = 200, .body = "OK", .content_type = "text/plain; charset=utf-8", .plain = true };
+    if (is_get and std.mem.eql(u8, path, "/version")) return .{ .status = 200, .body = s.version_body, .plain = true };
+    if (is_get and std.mem.eql(u8, path, "/info")) return .{ .status = 200, .body = s.info_body, .plain = true };
+    if (std.mem.startsWith(u8, path, "/images/")) if (try routeImages(a, s, method, path["/images/".len..], query)) |answer|
+        return answer;
     // `docker buildx build` looks for its builder's container (`buildx_buildkit_<name>`) first.
     if (std.mem.eql(u8, path, "/grpc") or std.mem.eql(u8, path, "/session") or
         std.mem.startsWith(u8, path, "/containers/buildx_buildkit"))
@@ -909,6 +932,174 @@ fn route(a: Allocator, s: *const Server, method: []const u8, target: []const u8)
         "not supported by zig-runner yet: {s} {s}",
         .{ try cleanText(a, method, 16), try cleanText(a, path, 200) },
     ));
+}
+
+// --- images (stage 1b) ---
+
+/// The endpoints under `/images/` (`rest` is the path after it), or null for one that is not
+/// served yet (push, history, pull: later stages).
+fn routeImages(a: Allocator, s: *Server, method: []const u8, rest: []const u8, query: []const u8) !?Answer {
+    const is_get = std.mem.eql(u8, method, "GET");
+    if (is_get and std.mem.eql(u8, rest, "json")) {
+        // `docker images <name>` filters by reference: a filter not applied would list the wrong
+        // images, so it is said instead.
+        if (try queryParam(a, query, "filters")) |f| if (f.len > 0 and !std.mem.eql(u8, f, "{}"))
+            return try failure(a, 501, "not supported by zig-runner yet: GET /images/json with filters");
+        return .{ .status = 200, .body = try imageListJson(a, try s.images.list(a)) };
+    }
+    if (is_get and std.mem.endsWith(u8, rest, "/json")) {
+        const name = rest[0 .. rest.len - "/json".len];
+        const named = s.images.inspect(a, name) catch |e| return try imageFailure(a, e, name);
+        return .{ .status = 200, .body = try imageInspectJson(a, named) };
+    }
+    if (std.mem.eql(u8, method, "POST") and std.mem.endsWith(u8, rest, "/tag")) {
+        const name = rest[0 .. rest.len - "/tag".len];
+        const repo = (try queryParam(a, query, "repo")) orelse "";
+        const tag = (try queryParam(a, query, "tag")) orelse "";
+        s.images.tag(name, repo, tag) catch |e| return try imageFailure(a, e, name);
+        return .{ .status = 201, .body = "", .content_type = "text/plain; charset=utf-8" };
+    }
+    if (std.mem.eql(u8, method, "DELETE") and rest.len > 0) {
+        const force = if (try queryParam(a, query, "force")) |f| isTrue(f) else false;
+        const removed = s.images.remove(a, rest, force) catch |e| return try imageFailure(a, e, rest);
+        return .{ .status = 200, .body = try removedJson(a, removed) };
+    }
+    return null;
+}
+
+/// Docker's answer to what the index refused.
+fn imageFailure(a: Allocator, e: docker_images.Error, name: []const u8) !Answer {
+    const shown = try cleanText(a, name, 300);
+    return switch (e) {
+        error.NoSuchImage => failure(a, 404, try std.fmt.allocPrint(a, "No such image: {s}", .{shown})),
+        error.InvalidReference => failure(a, 400, try std.fmt.allocPrint(a, "invalid reference format: {s}", .{shown})),
+        error.Ambiguous => failure(a, 400, try std.fmt.allocPrint(a, "the ID prefix {s} names more than one image", .{shown})),
+        error.Conflict => failure(a, 409, try std.fmt.allocPrint(a, "conflict: unable to delete {s} " ++
+            "(must be forced) - image is referenced in multiple repositories", .{docker_images.short(shown)})),
+        error.Full => failure(a, 500, std.fmt.comptimePrint("this job's images are at their limit " ++
+            "({d} images, {d} tags): remove some first", .{ docker_images.max_images, docker_images.max_tags })),
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
+/// The value of `name` in a query (`a=1&b=x%2Fy`), decoded; null when it is not there.
+fn queryParam(a: Allocator, query: []const u8, name: []const u8) !?[]const u8 {
+    var params = std.mem.splitScalar(u8, query, '&');
+    while (params.next()) |p| {
+        const eq = std.mem.indexOfScalar(u8, p, '=') orelse p.len;
+        if (!std.mem.eql(u8, p[0..eq], name)) continue;
+        return try percentDecode(a, if (eq < p.len) p[eq + 1 ..] else "");
+    }
+    return null;
+}
+
+/// A query value as a form encodes it: `%XX` a byte, `+` a space. A `%` with no two hex digits
+/// after it stays as it is.
+fn percentDecode(a: Allocator, text: []const u8) ![]const u8 {
+    const out = try a.alloc(u8, text.len);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (n += 1) {
+        if (text[i] == '%' and i + 2 < text.len) {
+            if (std.fmt.parseInt(u8, text[i + 1 .. i + 3], 16)) |byte| {
+                out[n] = byte;
+                i += 3;
+                continue;
+            } else |_| {}
+        }
+        out[n] = if (text[i] == '+') ' ' else text[i];
+        i += 1;
+    }
+    return out[0..n];
+}
+
+/// Docker's booleans in a query: `1`, `true`, `True`, ... (Go's `strconv.ParseBool`).
+fn isTrue(v: []const u8) bool {
+    for ([_][]const u8{ "1", "t", "T", "true", "TRUE", "True" }) |t| if (std.mem.eql(u8, v, t)) return true;
+    return false;
+}
+
+/// A layer as `docker image inspect` lists it: never its place on the host, but a digest of its
+/// name in the store, which is its key.
+fn layerId(a: Allocator, lower: []const u8) ![]const u8 {
+    var sum: [32]u8 = undefined;
+    Sha256.hash(std.fs.path.basename(lower), &sum, .{});
+    return std.fmt.allocPrint(a, "sha256:{s}", .{&std.fmt.bytesToHex(sum, .lower)});
+}
+
+/// An empty list as Docker's `null`, as its JSON has it for an image's unset `Cmd`/`Entrypoint`.
+fn orNull(items: []const []const u8) ?[]const []const u8 {
+    return if (items.len == 0) null else items;
+}
+
+/// What `docker image inspect` prints of one image.
+fn imageInspectJson(a: Allocator, n: docker_images.Named) ![]const u8 {
+    const img = n.image;
+    const layer_ids = try a.alloc([]const u8, img.lowers.len);
+    for (img.lowers, layer_ids) |l, *id| id.* = try layerId(a, l);
+    return jsonLine(a, .{
+        .Id = img.id,
+        .RepoTags = n.tags,
+        .RepoDigests = &[_][]const u8{},
+        .Parent = "",
+        .Comment = "",
+        .Created = try timefmt.isoTime(a, img.created_ms),
+        .Config = .{
+            .User = img.config.user,
+            .Env = img.config.env,
+            .Cmd = orNull(img.config.cmd),
+            .Entrypoint = orNull(img.config.entrypoint),
+            .WorkingDir = img.config.workdir,
+            .Labels = empty_object,
+        },
+        .Architecture = archName(),
+        .Os = "linux",
+        .Size = @as(u64, 0),
+        .RootFS = .{ .Type = "layers", .Layers = layer_ids },
+        .Metadata = .{ .LastTagTime = "0001-01-01T00:00:00Z" },
+    });
+}
+
+/// What `docker images` lists.
+fn imageListJson(a: Allocator, all: []const docker_images.Named) ![]const u8 {
+    const Summary = struct {
+        Id: []const u8,
+        ParentId: []const u8 = "",
+        RepoTags: []const []const u8,
+        RepoDigests: []const []const u8 = &.{},
+        Created: i64,
+        Size: u64 = 0,
+        SharedSize: i64 = -1,
+        Labels: @TypeOf(empty_object) = empty_object,
+        Containers: i64 = -1,
+    };
+    const out = try a.alloc(Summary, all.len);
+    for (all, out) |n, *o| o.* = .{
+        .Id = n.image.id,
+        .RepoTags = n.tags,
+        .Created = @divFloor(n.image.created_ms, 1000),
+    };
+    return jsonLine(a, out);
+}
+
+/// What `docker rmi` prints: each tag untagged, then the image if it went.
+fn removedJson(a: Allocator, r: docker_images.Removed) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    var js: std.json.Stringify = .{ .writer = &out.writer };
+    try js.beginArray();
+    for (r.untagged) |t| try js.write(.{ .Untagged = t });
+    if (r.deleted) |d| try js.write(.{ .Deleted = d });
+    try js.endArray();
+    try out.writer.writeByte('\n');
+    return out.written();
+}
+
+/// `value` as JSON and a newline, as Docker's daemon writes its answers.
+fn jsonLine(a: Allocator, value: anytype) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    try std.json.Stringify.value(value, .{}, &out.writer);
+    try out.writer.writeByte('\n');
+    return out.written();
 }
 
 /// `{}` where a struct's field must be an object and an empty tuple would be `[]`.
@@ -1112,7 +1303,7 @@ const Fixture = struct {
         defer testing.allocator.free(dir);
         f.path = try std.fmt.allocPrint(testing.allocator, "{s}/docker.sock", .{dir});
         errdefer testing.allocator.free(f.path);
-        f.server = try Server.start(testing.allocator, f.path, cfg);
+        f.server = try Server.start(testing.allocator, testing.io, f.path, cfg);
         return f;
     }
 
@@ -1271,13 +1462,104 @@ test "docker api: every other endpoint is 501 naming the method and the path" {
     const prefix = "not supported by zig-runner yet: ";
     try expectMessage(&f, "GET", "/containers/json", 501, prefix ++ "GET /containers/json");
     try expectMessage(&f, "POST", "/v1.43/containers/create?name=x", 501, prefix ++ "POST /containers/create");
-    try expectMessage(&f, "DELETE", "/images/alpine", 501, prefix ++ "DELETE /images/alpine");
-    try expectMessage(&f, "GET", "/v1.52/images/json", 501, prefix ++ "GET /images/json");
+    try expectMessage(&f, "POST", "/images/create?fromImage=alpine", 501, prefix ++ "POST /images/create");
+    try expectMessage(&f, "POST", "/v1.52/images/alpine/push", 501, prefix ++ "POST /images/alpine/push");
     try expectMessage(&f, "POST", "/_ping", 501, prefix ++ "POST /_ping");
     try expectMessage(&f, "GET", "/", 501, prefix ++ "GET /");
     try expectMessage(&f, "GET", "/v1.30", 501, prefix ++ "GET /");
     // A path with quotes and slashes stays valid JSON.
     try expectMessage(&f, "GET", "/a\"b\\c", 501, prefix ++ "GET /a\"b\\c");
+}
+
+/// `method target` with no body, on a connection of its own: the status and the body.
+fn call(path: []const u8, a: Allocator, method: []const u8, target: []const u8) !struct { status: u16, body: []const u8 } {
+    const req = try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .{ method, target });
+    const heard = try ask(path, req, 3000);
+    defer testing.allocator.free(heard.text);
+    return .{ .status = statusOf(heard.text), .body = try a.dupe(u8, bodyOf(heard.text)) };
+}
+
+fn testImage(comptime digit: u8) docker_images.Image {
+    return .{
+        .id = "sha256:" ++ @as([64]u8, @splat(digit)),
+        .created_ms = 1_765_000_000_123,
+        .config = .{ .cmd = &.{ "sh", "-c", "echo hi" }, .env = &.{"PATH=/usr/bin:/bin"}, .workdir = "/app" },
+        .lowers = &.{ "/var/lib/zig-runner/native/layers/k1", "/var/lib/zig-runner/native/layers/k2" },
+    };
+}
+
+test "docker api: image inspect, tag, list and rmi over the job's images" {
+    var f = try Fixture.start(test_cfg);
+    defer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var r = try call(f.path, a, "GET", "/v1.52/images/app/json");
+    try testing.expectEqual(404, r.status);
+    try expectContains(r.body, "No such image: app");
+    r = try call(f.path, a, "GET", "/images/json");
+    try testing.expectEqualStrings("[]\n", r.body);
+
+    _ = try f.server.images.put(testImage('a'), "app");
+    r = try call(f.path, a, "GET", "/v1.52/images/app:latest/json");
+    try testing.expectEqual(200, r.status);
+    const got = try std.json.parseFromSliceLeaky(std.json.Value, a, r.body, .{});
+    try testing.expectEqualStrings("sha256:" ++ repeat("a", 64), got.object.get("Id").?.string);
+    try testing.expectEqualStrings("app:latest", got.object.get("RepoTags").?.array.items[0].string);
+    try testing.expectEqualStrings("2025-12-06T05:46:40.123Z", got.object.get("Created").?.string);
+    const config = got.object.get("Config").?.object;
+    try testing.expectEqualStrings("/app", config.get("WorkingDir").?.string);
+    try testing.expectEqual(.null, std.meta.activeTag(config.get("Entrypoint").?));
+    try testing.expectEqualStrings("echo hi", config.get("Cmd").?.array.items[2].string);
+    // Layers by their store keys' digests: no host path reaches the job.
+    const layers_ = got.object.get("RootFS").?.object.get("Layers").?.array.items;
+    try testing.expectEqual(2, layers_.len);
+    try testing.expect(std.mem.indexOf(u8, r.body, "/var/lib") == null);
+
+    // `docker tag app localhost:5000/app:v1`, as the CLI encodes it.
+    r = try call(f.path, a, "POST", "/v1.52/images/app/tag?repo=localhost%3A5000%2Fapp&tag=v1");
+    try testing.expectEqual(201, r.status);
+    r = try call(f.path, a, "POST", "/images/nothing/tag?repo=x");
+    try testing.expectEqual(404, r.status);
+    r = try call(f.path, a, "POST", "/images/app/tag?repo=Upper");
+    try testing.expectEqual(400, r.status);
+    try expectContains(r.body, "invalid reference format");
+    r = try call(f.path, a, "GET", "/images/json?manifests=1");
+    try expectContains(r.body, "\"RepoTags\":[\"app:latest\",\"localhost:5000/app:v1\"]");
+    r = try call(f.path, a, "GET", "/images/json?filters=%7B%22reference%22%3A%7B%22app%22%3Atrue%7D%7D");
+    try testing.expectEqual(501, r.status);
+
+    r = try call(f.path, a, "DELETE", "/v1.52/images/aaaa");
+    try testing.expectEqual(409, r.status);
+    try expectContains(r.body, "unable to delete aaaa (must be forced)");
+    r = try call(f.path, a, "DELETE", "/images/app");
+    try testing.expectEqualStrings("[{\"Untagged\":\"app:latest\"}]\n", r.body);
+    r = try call(f.path, a, "DELETE", "/images/localhost:5000/app:v1?force=1");
+    try testing.expectEqualStrings("[{\"Untagged\":\"localhost:5000/app:v1\"},{\"Deleted\":\"sha256:" ++ repeat("a", 64) ++ "\"}]\n", r.body);
+    r = try call(f.path, a, "GET", "/images/json");
+    try testing.expectEqualStrings("[]\n", r.body);
+}
+
+test "docker api: every image request is beyond ping, version and info, a 404 too, and is no client error" {
+    var f = try Fixture.start(test_cfg);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    _ = try call(f.path, arena.allocator(), "GET", "/images/none/json");
+    _ = try call(f.path, arena.allocator(), "GET", "/images/json");
+    _ = try call(f.path, arena.allocator(), "GET", "/version");
+    const st = f.finish();
+    try testing.expectEqual(Stats{ .connections = 3, .requests = 3, .beyond = 2 }, st);
+}
+
+test "docker api: query values are decoded as a form encodes them" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("localhost:5000/a b", (try queryParam(a, "x=1&repo=localhost%3A5000%2Fa+b", "repo")).?);
+    try testing.expectEqualStrings("%zz%4", (try queryParam(a, "repo=%zz%4", "repo")).?);
+    try testing.expectEqualStrings("", (try queryParam(a, "repo", "repo")).?);
+    try testing.expectEqual(null, try queryParam(a, "repository=x", "repo"));
 }
 
 test "docker api: BuildKit's endpoints get the hint, the classic /build says stage 1b" {
@@ -1528,7 +1810,7 @@ test "docker api: a socket path past sun_path is bound through its directory" {
     }
     const path = try std.fmt.allocPrint(testing.allocator, "{s}/docker.sock", .{dir.items});
     defer testing.allocator.free(path);
-    const server = try Server.start(testing.allocator, path, test_cfg);
+    const server = try Server.start(testing.allocator, testing.io, path, test_cfg);
     defer _ = server.stop();
     const text = try get(path, "/_ping");
     defer testing.allocator.free(text);
@@ -1551,7 +1833,7 @@ test "docker api: a long socket path whose directory is gone: no server, and the
     const path = try std.fmt.allocPrint(testing.allocator, "{s}/docker.sock", .{dir.items});
     defer testing.allocator.free(path);
     try testing.expectError(error.Connect, connect(path));
-    try testing.expectError(error.FileNotFound, Server.start(testing.allocator, path, test_cfg));
+    try testing.expectError(error.FileNotFound, Server.start(testing.allocator, testing.io, path, test_cfg));
 }
 
 test "docker api: the socket is 0666 and a second server on the same path is refused" {
@@ -1562,14 +1844,14 @@ test "docker api: the socket is 0666 and a second server on the same path is ref
     var stx: linux.Statx = undefined;
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.statx(linux.AT.FDCWD, z, 0, .{ .MODE = true }, &stx)));
     try testing.expectEqual(@as(u16, 0o666), stx.mode & 0o7777);
-    try testing.expectError(error.AddressInUse, Server.start(testing.allocator, f.path, test_cfg));
+    try testing.expectError(error.AddressInUse, Server.start(testing.allocator, testing.io, f.path, test_cfg));
 }
 
 test "docker api: the log line's counts" {
     var f = try Fixture.start(test_cfg);
     const a = try get(f.path, "/_ping");
     testing.allocator.free(a);
-    const b = try get(f.path, "/images/json");
+    const b = try get(f.path, "/containers/json");
     testing.allocator.free(b);
     const c = try ask(f.path, "junk\r\n\r\n", 3000);
     testing.allocator.free(c.text);
@@ -1584,7 +1866,7 @@ test "docker api: serve for a real CLI (ZIG_TEST_DOCKER_API_SERVE=<socket>, ends
     var env = try std.testing.environ.createMap(testing.allocator);
     defer env.deinit();
     const path = env.get("ZIG_TEST_DOCKER_API_SERVE") orelse return error.SkipZigTest;
-    const server = try Server.start(testing.allocator, path, .{ .job = "0123456789abcdef", .version = "v0.0.0-recorded" });
+    const server = try Server.start(testing.allocator, testing.io, path, .{ .job = "0123456789abcdef", .version = "v0.0.0-recorded" });
     defer _ = server.stop();
     const stop = try std.fmt.allocPrint(testing.allocator, "{s}.stop", .{path});
     defer testing.allocator.free(stop);
