@@ -6,10 +6,13 @@
 //!
 //!   GET|HEAD /_ping      `OK`, with `API-Version`, `Builder-Version: 1` and `OSType: linux`
 //!   GET /version, /info  JSON a real `docker version` and `docker info` print
-//!   POST /build          501 "not supported by zig-runner yet (stage 1b)"
 //!
-//! Stage 1b adds the job's own images (`docker_images.zig`), what `docker build -t` will make:
+//! Stage 1b adds `docker build` and the job's own images (`docker_images.zig`):
 //!
+//!   POST /build                   the classic builder: the context (a tar) received and unpacked
+//!                                 in the job's directory, built by `Config.builder`, its progress
+//!                                 streamed back as Docker's JSON messages, the image indexed
+//!                                 under its `-t` tags (`serveBuild`). 501 without a builder.
 //!   GET /images/json              `docker images` (no filters yet)
 //!   GET /images/{name}/json       `docker image inspect`
 //!   POST /images/{name}/tag       `docker tag`
@@ -42,6 +45,7 @@ const linux = std.os.linux;
 const Allocator = std.mem.Allocator;
 const docker_images = @import("docker_images.zig");
 const timefmt = @import("../timefmt.zig");
+const oci_layer = @import("oci/layer.zig");
 const Sha256 = @import("../sha256.zig").Sha256;
 
 /// The newest API version served, answered as `API-Version`.
@@ -85,6 +89,51 @@ pub const Limits = struct {
     deny_delay_ms: u32 = 100,
     /// How long `settle` waits for the connections to take in what they were sent.
     settle_ms: u32 = 2000,
+    /// A build's context: the most bytes its body and its unpacked files may be, the most entries,
+    /// and the longest its body may go without a byte.
+    context_bytes: u64 = 2 << 30,
+    context_entries: u64 = 500_000,
+    body_idle_ms: u32 = 30_000,
+};
+
+/// A build's arguments, as `POST /build` gives them.
+pub const BuildRequest = struct {
+    /// The context, unpacked: a directory of the runner's, removed after the build.
+    context: []const u8,
+    /// The Dockerfile's path in the context.
+    dockerfile: []const u8,
+    /// `--build-arg`s with a value (one the CLI found unset is left out, as Docker leaves it).
+    args: []const Arg,
+    /// `--target`: the stage the image is; "" for the last.
+    target: []const u8,
+    /// `--no-cache`: every step made anew.
+    no_cache: bool,
+
+    pub const Arg = struct { name: []const u8, value: []const u8 };
+};
+
+/// Where a build says how it goes: each text is one of Docker's `{"stream": ...}` messages
+/// (`Step 1/3 : FROM alpine`, a RUN's output), shown by the CLI as it comes.
+pub const Progress = struct {
+    ptr: *anyopaque,
+    sayFn: *const fn (ptr: *anyopaque, text: []const u8) void,
+
+    pub fn say(p: Progress, text: []const u8) void {
+        p.sayFn(p.ptr, text);
+    }
+};
+
+pub const Built = union(enum) {
+    image: docker_images.Image,
+    /// Why not, shown to the CLI as the build's error.
+    failed: []const u8,
+};
+
+/// What builds an image for `POST /build`, on the connection's thread: `Backend`'s, over the
+/// native builder (`docker_action.zig`); a fake in the tests.
+pub const Builder = struct {
+    ptr: *anyopaque,
+    buildFn: *const fn (ptr: *anyopaque, a: Allocator, req: BuildRequest, progress: Progress) anyerror!Built,
 };
 
 pub const Config = struct {
@@ -95,6 +144,10 @@ pub const Config = struct {
     /// The runner's version, as `--version` prints it.
     version: []const u8,
     limits: Limits = .{},
+    /// Where a build's context is received and unpacked: the job's directory.
+    scratch: []const u8 = "",
+    /// What builds `POST /build`'s images; null, and a build is 501.
+    builder: ?Builder = null,
     /// Tests only: how long a request waits before it is routed and counted, so that a test can
     /// end a step with its request still unread (`settle`).
     test_route_delay_ms: u32 = 0,
@@ -114,6 +167,9 @@ pub const Stats = struct {
     busy: u32 = 0,
     /// Answered 429: over the job's request budget.
     limited: u32 = 0,
+    /// `POST /build`s handed to the builder, and the ones that made an image.
+    builds: u32 = 0,
+    built: u32 = 0,
     /// Requests other than `/_ping`, `/version` and `/info`, whatever their answer: what they did
     /// or saw is the job's API's state (its images), in no step's key, so the step cache must not
     /// replay a step that made one.
@@ -149,6 +205,8 @@ pub const Server = struct {
         busy: std.atomic.Value(u32) = .init(0),
         limited: std.atomic.Value(u32) = .init(0),
         beyond: std.atomic.Value(u32) = .init(0),
+        builds: std.atomic.Value(u32) = .init(0),
+        built: std.atomic.Value(u32) = .init(0),
     } = .{},
 
     const Slot = struct {
@@ -186,6 +244,8 @@ pub const Server = struct {
         errdefer gpa.free(own_cfg.version);
         own_cfg.hostname = try gpa.dupe(u8, cfg.hostname);
         errdefer gpa.free(own_cfg.hostname);
+        own_cfg.scratch = try gpa.dupe(u8, cfg.scratch);
+        errdefer gpa.free(own_cfg.scratch);
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const version_body = try gpa.dupe(u8, try versionJson(arena.allocator(), own_cfg));
@@ -228,6 +288,7 @@ pub const Server = struct {
         gpa.free(s.cfg.job);
         gpa.free(s.cfg.version);
         gpa.free(s.cfg.hostname);
+        gpa.free(s.cfg.scratch);
         gpa.free(s.version_body);
         gpa.free(s.info_body);
         gpa.free(s.slots);
@@ -247,6 +308,8 @@ pub const Server = struct {
             .busy = c.busy.load(.acquire),
             .limited = c.limited.load(.acquire),
             .beyond = c.beyond.load(.acquire),
+            .builds = c.builds.load(.acquire),
+            .built = c.built.load(.acquire),
         };
     }
 
@@ -353,7 +416,7 @@ pub const Server = struct {
             slot.ack.store(0, .release);
             slot.generation.store(slot.generation.load(.monotonic) +% 1, .release);
             slot.live.store(true, .release);
-            slot.thread = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, connection, .{slot}) catch {
+            slot.thread = std.Thread.spawn(.{ .stack_size = connection_stack }, connection, .{slot}) catch {
                 // No thread will clear it: a `settle` would wait for a connection that is not.
                 slot.live.store(false, .release);
                 _ = linux.close(fd);
@@ -376,6 +439,11 @@ pub const Server = struct {
         return free;
     }
 };
+
+/// A connection's thread's stack: a build runs the native builder on it (`serveBuild`), which
+/// unpacks a tar and plans and runs a Dockerfile, as the job's own thread does. Address space,
+/// not memory: only what a connection touches is ever made.
+const connection_stack = 16 << 20;
 
 const accept_backoff_ms = 100;
 const busy_delay_ms = 10;
@@ -690,6 +758,8 @@ fn serve(s: *Server, slot: *Server.Slot, arena: *std.heap.ArenaAllocator) void {
         if (s.cfg.test_route_delay_ms > 0) _ = waitStop(s, s.cfg.test_route_delay_ms);
         const answer = route(a, s, req.method, req.target) catch Answer.oom;
         if (!answer.plain) s.bump("beyond");
+        // A build reads its body and answers as it goes, then closes the connection.
+        if (answer.build) |query| return serveBuild(s, fd, a, req, query, head_buf[end..have]);
         switch (answer.status) {
             501 => s.bump("unsupported"),
             // What the client got wrong; an image that is not there (404) or in use (409) is an
@@ -807,6 +877,8 @@ const Answer = struct {
     /// `/_ping`, `/version` or `/info`: what the server is, the same for every step. Any other
     /// request is `Stats.beyond`.
     plain: bool = false,
+    /// A build for `serveBuild`, with its query: the answer is not this one but the build's.
+    build: ?[]const u8 = null,
     const oom: Answer = .{ .status = 500, .body = "{\"message\":\"out of memory\"}\n" };
 };
 
@@ -834,6 +906,7 @@ fn reasonOf(status: u16) []const u8 {
         400 => "Bad Request",
         404 => "Not Found",
         409 => "Conflict",
+        413 => "Payload Too Large",
         408 => "Request Timeout",
         414 => "URI Too Long",
         431 => "Request Header Fields Too Large",
@@ -925,7 +998,8 @@ fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answ
         var params = std.mem.splitScalar(u8, query, '&');
         while (params.next()) |p| if (std.mem.eql(u8, p, "version=2"))
             return failure(a, 501, buildkit_hint);
-        return failure(a, 501, build_stage_1b);
+        if (s.cfg.builder == null) return failure(a, 501, build_stage_1b);
+        return .{ .status = 200, .body = "", .build = query };
     }
     return failure(a, 501, try std.fmt.allocPrint(
         a,
@@ -933,6 +1007,377 @@ fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answ
         .{ try cleanText(a, method, 16), try cleanText(a, path, 200) },
     ));
 }
+
+// --- builds (stage 1b) ---
+
+/// `POST /build`: its query checked, its body (the context, a tar, plain or compressed)
+/// received into a file and unpacked into a directory of the job's, then built by
+/// `Config.builder`. The answer is Docker's: `200` at once once the context is in, then a chunked
+/// stream of JSON messages (`{"stream": ...}` as the build goes, `{"aux":{"ID": ...}}` and
+/// `Successfully built/tagged` at the end, or `{"error": ...}`), and the connection closed.
+fn serveBuild(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, query: []const u8, prefix: []const u8) void {
+    const has_body = req.chunked or (req.content_length orelse 0) > 0;
+    const answered = buildOf(s, fd, a, req, query, prefix) catch |e| switch (e) {
+        error.OutOfMemory => Answer.oom,
+        else => error_json(a, "the build failed to start"),
+    };
+    if (answered) |answer| {
+        // Refused before or while its body came: answered, and what is left of the body dropped.
+        if (answer.status != 0 and answer.status != 500) s.bump("refused");
+        if (reply(s, fd, a, 400, answer, false, false) and has_body) drain(s, fd, s.cfg.limits);
+    }
+}
+
+/// What `serveBuild` answers instead of the build, or null once the build was answered.
+fn buildOf(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, query: []const u8, prefix: []const u8) !?Answer {
+    const lim = s.cfg.limits;
+    var params = try buildParams(a, query);
+    switch (params) {
+        .refused => |why| return try failure(a, why.status, why.message),
+        .ok => {},
+    }
+    const p = &params.ok;
+    if (s.cfg.scratch.len == 0) return try failure(a, 500, "this job has no directory for a build's context");
+    const n = s.counters.builds.fetchAdd(1, .acq_rel) + 1;
+    const tar_path = try std.fmt.allocPrint(a, "{s}/build-{d}.tar", .{ s.cfg.scratch, n });
+    const dir_path = try std.fmt.allocPrint(a, "{s}/build-{d}", .{ s.cfg.scratch, n });
+    const cwd = std.Io.Dir.cwd();
+    defer cwd.deleteFile(s.io, tar_path) catch {};
+    defer cwd.deleteTree(s.io, dir_path) catch {};
+    // The body, whole, before anything is answered: the CLI sends it all first.
+    {
+        const file = try cwd.createFile(s.io, tar_path, .{ .exclusive = true });
+        defer file.close(s.io);
+        var wbuf: [64 * 1024]u8 = undefined;
+        var w = file.writer(s.io, &wbuf);
+        var src: BodySource = .{ .s = s, .fd = fd, .idle_ms = lim.body_idle_ms };
+        src.start(prefix);
+        receiveBody(&src, req, &w.interface, lim.context_bytes) catch |e| return switch (e) {
+            error.TooLarge => try failure(a, 413, try std.fmt.allocPrint(a, "the build context " ++
+                "is over this job's limit of {d} MiB", .{lim.context_bytes >> 20})),
+            error.Timeout => blk: {
+                s.bump("timeouts");
+                break :blk try failure(a, 408, "the build context stopped arriving");
+            },
+            error.Malformed => try failure(a, 400, "malformed chunked body"),
+            error.WriteFailed => try failure(a, 500, "the build context could not be written"),
+            error.Gone => null,
+        };
+        w.interface.flush() catch return try failure(a, 500, "the build context could not be written");
+    }
+    if (unpackContext(s, a, tar_path, dir_path)) |why| return try failure(a, 400, why);
+    var stream: BuildStream = .{ .s = s, .fd = fd };
+    defer stream.deinit();
+    if (!stream.begin()) return null;
+    const builder = s.cfg.builder.?;
+    const built = builder.buildFn(builder.ptr, a, .{
+        .context = dir_path,
+        .dockerfile = p.dockerfile,
+        .args = p.args,
+        .target = p.target,
+        .no_cache = p.no_cache,
+    }, stream.progress()) catch |e| Built{ .failed = try std.fmt.allocPrint(a, "the build failed: {t}", .{e}) };
+    switch (built) {
+        .failed => |why| stream.fail(why),
+        .image => |img| {
+            if (s.images.put(img, null)) |_| {} else |e| {
+                stream.fail(if (e == error.Full) "this job's images are at their limit: remove some first" else @errorName(e));
+                return stream.end();
+            }
+            stream.send(.{ .aux = .{ .ID = img.id } });
+            stream.say(try std.fmt.allocPrint(a, "Successfully built {s}\n", .{docker_images.short(img.id)}));
+            for (p.tags) |t| {
+                _ = s.images.put(img, t) catch |e| {
+                    stream.fail(try std.fmt.allocPrint(a, "tagging {s}: {t}", .{ t, e }));
+                    return stream.end();
+                };
+                stream.say(try std.fmt.allocPrint(a, "Successfully tagged {s}\n", .{t}));
+            }
+            _ = s.counters.built.fetchAdd(1, .acq_rel);
+        },
+    }
+    return stream.end();
+}
+
+const BuildParams = union(enum) {
+    ok: struct {
+        tags: []const []const u8,
+        dockerfile: []const u8,
+        args: []const BuildRequest.Arg,
+        target: []const u8,
+        no_cache: bool,
+    },
+    refused: struct { status: u16, message: []const u8 },
+};
+
+/// The build's query, as the docker CLI sends it (`docker build -t a -t b --build-arg K=V
+/// --target t -f path --no-cache`). What would change the image and is not served yet is refused
+/// by name rather than ignored; what only tunes Docker's own daemon (`rm`, `forcerm`, `pull`,
+/// `memory`, `cachefrom`, ...) is accepted and has nothing to do here.
+fn buildParams(a: Allocator, query: []const u8) !BuildParams {
+    var tags: std.ArrayList([]const u8) = .empty;
+    var args: std.ArrayList(BuildRequest.Arg) = .empty;
+    var dockerfile: []const u8 = "Dockerfile";
+    var target: []const u8 = "";
+    var no_cache = false;
+    var it = std.mem.splitScalar(u8, query, '&');
+    while (it.next()) |raw| {
+        if (raw.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, raw, '=') orelse raw.len;
+        const key = raw[0..eq];
+        const value = try percentDecode(a, if (eq < raw.len) raw[eq + 1 ..] else "");
+        if (std.mem.eql(u8, key, "t")) {
+            var buf: [400]u8 = undefined;
+            const name = docker_images.normalize(&buf, value) catch
+                return .{ .refused = .{ .status = 400, .message = try std.fmt.allocPrint(a, "invalid reference format: {s}", .{try cleanText(a, value, 300)}) } };
+            try tags.append(a, try a.dupe(u8, name));
+        } else if (std.mem.eql(u8, key, "dockerfile")) {
+            if (value.len > 0) dockerfile = value;
+        } else if (std.mem.eql(u8, key, "target")) {
+            target = value;
+        } else if (std.mem.eql(u8, key, "nocache")) {
+            no_cache = isTrue(value);
+        } else if (std.mem.eql(u8, key, "buildargs")) {
+            if (value.len == 0) continue;
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, value, .{}) catch
+                return .{ .refused = .{ .status = 400, .message = "buildargs is not a JSON object" } };
+            if (parsed != .object) return .{ .refused = .{ .status = 400, .message = "buildargs is not a JSON object" } };
+            var e = parsed.object.iterator();
+            while (e.next()) |kv| switch (kv.value_ptr.*) {
+                .string => |v| try args.append(a, .{ .name = kv.key_ptr.*, .value = v }),
+                .null => {},
+                else => return .{ .refused = .{ .status = 400, .message = "a build argument's value is not a string" } },
+            };
+        } else if (std.mem.eql(u8, key, "labels") or std.mem.eql(u8, key, "outputs") or
+            std.mem.eql(u8, key, "squash") or std.mem.eql(u8, key, "extrahosts") or std.mem.eql(u8, key, "isolation"))
+        {
+            if (value.len == 0 or std.mem.eql(u8, value, "{}") or std.mem.eql(u8, value, "[]") or
+                std.mem.eql(u8, value, "0") or std.mem.eql(u8, value, "false") or std.mem.eql(u8, value, "default")) continue;
+            return .{ .refused = .{ .status = 501, .message = try std.fmt.allocPrint(a, "not supported by zig-runner yet: docker build's {s}", .{key}) } };
+        } else if (std.mem.eql(u8, key, "remote")) {
+            if (value.len > 0) return .{ .refused = .{ .status = 501, .message = "not supported by zig-runner yet: a build context that is a URL" } };
+        } else if (std.mem.eql(u8, key, "platform")) {
+            if (value.len == 0) continue;
+            const want = "linux/" ++ comptime archName();
+            if (!std.mem.eql(u8, value, want) and !std.mem.eql(u8, value, "linux"))
+                return .{ .refused = .{ .status = 501, .message = try std.fmt.allocPrint(a, "not supported by zig-runner yet: building for {s} on {s}", .{ try cleanText(a, value, 64), want }) } };
+        } else if (std.mem.eql(u8, key, "networkmode")) {
+            if (value.len > 0 and !std.mem.eql(u8, value, "default") and !std.mem.eql(u8, value, "bridge"))
+                return .{ .refused = .{ .status = 501, .message = try std.fmt.allocPrint(a, "not supported by zig-runner yet: a build's --network {s}", .{try cleanText(a, value, 64)}) } };
+        }
+    }
+    if (std.mem.indexOf(u8, dockerfile, "..") != null or std.fs.path.isAbsolutePosix(dockerfile))
+        return .{ .refused = .{ .status = 400, .message = "the Dockerfile must be a path inside the build context" } };
+    return .{ .ok = .{ .tags = tags.items, .dockerfile = dockerfile, .args = args.items, .target = target, .no_cache = no_cache } };
+}
+
+/// A request's body as it arrives: what came with the head first, then the socket, every wait
+/// at most `idle_ms`.
+const BodySource = struct {
+    s: *Server,
+    fd: linux.fd_t,
+    idle_ms: u32,
+    buf: [64 * 1024]u8 = undefined,
+    head: usize = 0,
+    tail: usize = 0,
+
+    const Error = error{ Timeout, Gone };
+
+    fn start(b: *BodySource, prefix: []const u8) void {
+        @memcpy(b.buf[0..prefix.len], prefix);
+        b.tail = prefix.len;
+    }
+
+    /// At least one byte buffered.
+    fn fill(b: *BodySource) Error!void {
+        if (b.head < b.tail) return;
+        b.head = 0;
+        b.tail = 0;
+        const deadline = nowMs() + b.idle_ms;
+        while (true) {
+            switch (waitFor(b.s, b.fd, linux.POLL.IN, deadline)) {
+                .ready => {},
+                .timeout => return error.Timeout,
+                .stopped, .gone => return error.Gone,
+            }
+            const rc = linux.recvfrom(b.fd, &b.buf, b.buf.len, linux.MSG.DONTWAIT, null, null);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {},
+                .INTR, .AGAIN => continue,
+                else => return error.Gone,
+            }
+            if (rc == 0) return error.Gone;
+            b.tail = rc;
+            return;
+        }
+    }
+
+    fn byte(b: *BodySource) Error!u8 {
+        try b.fill();
+        b.head += 1;
+        return b.buf[b.head - 1];
+    }
+
+    /// Up to `max` bytes, at least one.
+    fn some(b: *BodySource, max: u64) Error![]const u8 {
+        try b.fill();
+        const n: usize = @intCast(@min(max, b.tail - b.head));
+        b.head += n;
+        return b.buf[b.head - n .. b.head];
+    }
+};
+
+const BodyError = BodySource.Error || error{ TooLarge, Malformed, WriteFailed };
+
+/// The body of `req` (by its length, or chunked) written to `out`: at most `max` bytes.
+fn receiveBody(src: *BodySource, req: Request, out: *std.Io.Writer, max: u64) BodyError!void {
+    if (!req.chunked) {
+        var left = req.content_length orelse 0;
+        if (left > max) return error.TooLarge;
+        while (left > 0) {
+            const got = try src.some(left);
+            try out.writeAll(got);
+            left -= got.len;
+        }
+        return;
+    }
+    var total: u64 = 0;
+    while (true) {
+        // `<hex size>[;extension]\r\n`
+        var size: u64 = 0;
+        var digits: usize = 0;
+        var in_ext = false;
+        while (true) {
+            const c = try src.byte();
+            if (c == '\r') {
+                if (try src.byte() != '\n') return error.Malformed;
+                break;
+            }
+            if (in_ext) continue;
+            if (c == ';') {
+                in_ext = true;
+                continue;
+            }
+            const v = std.fmt.charToDigit(c, 16) catch return error.Malformed;
+            digits += 1;
+            if (digits > 15) return error.Malformed;
+            size = size * 16 + v;
+        }
+        if (digits == 0) return error.Malformed;
+        if (size == 0) break;
+        total += size;
+        if (total > max) return error.TooLarge;
+        var left = size;
+        while (left > 0) {
+            const got = try src.some(left);
+            try out.writeAll(got);
+            left -= got.len;
+        }
+        if (try src.byte() != '\r' or try src.byte() != '\n') return error.Malformed;
+    }
+    // Trailers, if any, to the blank line.
+    var line_len: usize = 0;
+    var lines: usize = 0;
+    while (true) {
+        const c = try src.byte();
+        if (c == '\n') {
+            if (line_len == 0) return;
+            line_len = 0;
+            lines += 1;
+            if (lines > 64) return error.Malformed;
+        } else if (c != '\r') {
+            line_len += 1;
+            if (line_len > 8192) return error.Malformed;
+        }
+    }
+}
+
+/// The context's tar (plain, gzip or zstd) unpacked into `dir`, as an image layer is: nothing in
+/// it can name a place outside `dir` (`oci/layer.zig`). Null, or why it could not be.
+fn unpackContext(s: *Server, a: Allocator, tar_path: []const u8, dir: []const u8) ?[]const u8 {
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDirPath(s.io, dir) catch return "the build context's directory could not be made";
+    const dz = a.dupeSentinel(u8, dir, 0) catch return "out of memory";
+    const rc = linux.open(dz, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return "the build context's directory could not be opened";
+    const root: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(root);
+    const file = cwd.openFile(s.io, tar_path, .{}) catch return "the build context could not be read";
+    defer file.close(s.io);
+    var buf: [64 * 1024]u8 = undefined;
+    var fr = file.reader(s.io, &buf);
+    var totals: oci_layer.Totals = .{};
+    const lim = s.cfg.limits;
+    oci_layer.apply(s.gpa, s.io, root, &fr.interface, "", .{
+        .owners = false,
+        .max_bytes = lim.context_bytes,
+        .max_entries = lim.context_entries,
+        .pipeline = false,
+    }, &totals) catch |e| return std.fmt.allocPrint(a, "the build context is not a tar " ++
+        "this runner unpacks: {t}", .{e}) catch "out of memory";
+    return null;
+}
+
+/// The build's answer: a chunked stream of Docker's JSON messages, one chunk each. A client
+/// gone mid-build ends nothing: the build goes on, and what it says goes nowhere.
+const BuildStream = struct {
+    s: *Server,
+    fd: linux.fd_t,
+    ok: bool = true,
+    arena: ?std.heap.ArenaAllocator = null,
+
+    fn deinit(st: *BuildStream) void {
+        if (st.arena) |*ar| ar.deinit();
+    }
+
+    fn begin(st: *BuildStream) bool {
+        st.arena = .init(st.s.gpa);
+        st.raw("HTTP/1.1 200 OK\r\nApi-Version: " ++ api_version ++ "\r\nBuilder-Version: 1\r\n" ++
+            "Docker-Experimental: false\r\nOstype: linux\r\nServer: zig-runner (linux)\r\n" ++
+            "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+        return st.ok;
+    }
+
+    fn raw(st: *BuildStream, bytes: []const u8) void {
+        if (!st.ok) return;
+        sendAll(st.s, st.fd, bytes, st.s.cfg.limits.write_ms) catch {
+            st.ok = false;
+        };
+    }
+
+    /// One message, as one chunk.
+    fn send(st: *BuildStream, value: anytype) void {
+        if (!st.ok) return;
+        const ar = &st.arena.?;
+        defer _ = ar.reset(.retain_capacity);
+        const a = ar.allocator();
+        const line = jsonLine(a, value) catch return;
+        const chunk = std.fmt.allocPrint(a, "{x}\r\n{s}\r\n", .{ line.len, line }) catch return;
+        st.raw(chunk);
+    }
+
+    fn say(st: *BuildStream, text: []const u8) void {
+        st.send(.{ .stream = text });
+    }
+
+    fn fail(st: *BuildStream, why: []const u8) void {
+        st.send(.{ .errorDetail = .{ .message = why }, .@"error" = why });
+    }
+
+    fn end(st: *BuildStream) ?Answer {
+        st.raw("0\r\n\r\n");
+        return null;
+    }
+
+    fn progress(st: *BuildStream) Progress {
+        return .{ .ptr = st, .sayFn = sayOpaque };
+    }
+
+    fn sayOpaque(ptr: *anyopaque, text: []const u8) void {
+        const st: *BuildStream = @ptrCast(@alignCast(ptr));
+        st.say(text);
+    }
+};
 
 // --- images (stage 1b) ---
 
@@ -1560,6 +2005,249 @@ test "docker api: query values are decoded as a form encodes them" {
     try testing.expectEqualStrings("%zz%4", (try queryParam(a, "repo=%zz%4", "repo")).?);
     try testing.expectEqualStrings("", (try queryParam(a, "repo", "repo")).?);
     try testing.expectEqual(null, try queryParam(a, "repository=x", "repo"));
+}
+
+/// What `FakeBuilder` builds: static, as a real builder's ID outlives its call.
+const fake_id = "sha256:" ++ repeat("7", 64);
+
+/// A builder that builds nothing: it says what it was asked, and what the context held.
+const FakeBuilder = struct {
+    arena: std.heap.ArenaAllocator,
+    calls: u32 = 0,
+    dockerfile: []const u8 = "",
+    dockerfile_text: []const u8 = "",
+    script: []const u8 = "",
+    args: []const BuildRequest.Arg = &.{},
+    target: []const u8 = "",
+    no_cache: bool = false,
+
+    fn init() FakeBuilder {
+        return .{ .arena = .init(testing.allocator) };
+    }
+
+    fn deinit(fb: *FakeBuilder) void {
+        fb.arena.deinit();
+    }
+
+    fn builder(fb: *FakeBuilder) Builder {
+        return .{ .ptr = fb, .buildFn = build };
+    }
+
+    fn build(ptr: *anyopaque, _: Allocator, req: BuildRequest, progress: Progress) anyerror!Built {
+        const fb: *FakeBuilder = @ptrCast(@alignCast(ptr));
+        const a = fb.arena.allocator();
+        fb.calls += 1;
+        fb.dockerfile = try a.dupe(u8, req.dockerfile);
+        fb.target = try a.dupe(u8, req.target);
+        fb.no_cache = req.no_cache;
+        const args = try a.alloc(BuildRequest.Arg, req.args.len);
+        for (req.args, args) |x, *y| y.* = .{ .name = try a.dupe(u8, x.name), .value = try a.dupe(u8, x.value) };
+        fb.args = args;
+        const ctx = try std.Io.Dir.cwd().openDir(testing.io, req.context, .{});
+        defer ctx.close(testing.io);
+        fb.dockerfile_text = try ctx.readFileAlloc(testing.io, req.dockerfile, a, .limited(4096));
+        fb.script = ctx.readFileAlloc(testing.io, "app/run.sh", a, .limited(4096)) catch "";
+        progress.say("Step 1/2 : FROM scratch\n");
+        if (std.mem.indexOf(u8, fb.dockerfile_text, "FAIL") != null)
+            return .{ .failed = "the RUN on line 2 exited with 1: boom" };
+        progress.say("Step 2/2 : COPY app /app\n");
+        return .{ .image = .{
+            .id = fake_id,
+            .created_ms = 1_765_000_000_000,
+            .config = .{ .cmd = &.{"/app/run.sh"} },
+            .lowers = &.{"/store/k"},
+        } };
+    }
+};
+
+/// A server with `fb` as its builder, its scratch directory the fixture's.
+fn startBuilding(fb: *FakeBuilder, limits: Limits) !Fixture {
+    var cfg = test_cfg;
+    cfg.builder = fb.builder();
+    cfg.limits = limits;
+    var f: Fixture = .{ .tmp = std.testing.tmpDir(.{}), .path = "", .server = undefined };
+    errdefer f.tmp.cleanup();
+    const dir = try f.tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    cfg.scratch = dir;
+    f.path = try std.fmt.allocPrint(testing.allocator, "{s}/docker.sock", .{dir});
+    errdefer testing.allocator.free(f.path);
+    f.server = try Server.start(testing.allocator, testing.io, f.path, cfg);
+    return f;
+}
+
+/// A build context: a Dockerfile and `app/run.sh`.
+fn contextTar(a: Allocator, dockerfile: []const u8) ![]const u8 {
+    var t: oci_layer.TestTar = .{ .a = a };
+    try t.add(.{ .path = "Dockerfile", .body = dockerfile });
+    try t.add(.{ .path = "app/", .kind = .directory, .mode = 0o755 });
+    try t.add(.{ .path = "app/run.sh", .body = "#!/bin/sh\necho hi\n", .mode = 0o755 });
+    return t.finish();
+}
+
+/// `body` as a chunked request's: in pieces of `piece` bytes.
+fn chunked(a: Allocator, body: []const u8, piece: usize) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < body.len) : (i += piece) {
+        const part = body[i..@min(body.len, i + piece)];
+        try out.print(a, "{x};ext=1\r\n{s}\r\n", .{ part.len, part });
+    }
+    try out.appendSlice(a, "0\r\nX-Trailer: y\r\n\r\n");
+    return out.items;
+}
+
+/// A chunked answer's body, whole.
+fn dechunk(a: Allocator, body: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var rest = body;
+    while (std.mem.indexOf(u8, rest, "\r\n")) |eol| {
+        const n = try std.fmt.parseInt(usize, rest[0..eol], 16);
+        if (n == 0) break;
+        try out.appendSlice(a, rest[eol + 2 ..][0..n]);
+        rest = rest[eol + 2 + n + 2 ..];
+    }
+    return out.items;
+}
+
+/// `POST target` with `body` (chunked unless `length`): the status and the answer's body.
+fn postBuild(path: []const u8, a: Allocator, target: []const u8, body: []const u8, length: bool) !struct { status: u16, body: []const u8 } {
+    const req = if (length)
+        try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-tar\r\nContent-Length: {d}\r\n\r\n{s}", .{ target, body.len, body })
+    else
+        try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-tar\r\nTransfer-Encoding: chunked\r\n\r\n{s}", .{ target, try chunked(a, body, 700) });
+    const heard = try ask(path, req, 5000);
+    defer testing.allocator.free(heard.text);
+    const raw = bodyOf(heard.text);
+    const chunked_answer = std.ascii.findIgnoreCase(heard.text[0 .. heard.text.len - raw.len], "transfer-encoding: chunked") != null;
+    return .{ .status = statusOf(heard.text), .body = if (chunked_answer) try dechunk(a, raw) else try a.dupe(u8, raw) };
+}
+
+test "docker api: docker build -t: the context unpacked, the builder's progress streamed, the image tagged" {
+    var fb: FakeBuilder = .init();
+    defer fb.deinit();
+    var f = try startBuilding(&fb, .{});
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tar = try contextTar(a, "FROM scratch\nCOPY app /app\n");
+    const r = try postBuild(f.path, a, "/v1.52/build?t=app&t=localhost%3A5000%2Fapp%3Av1&dockerfile=Dockerfile" ++
+        "&buildargs=%7B%22V%22%3A%221%22%2C%22UNSET%22%3Anull%7D&target=final&nocache=1&rm=1&labels=%7B%7D&version=1", tar, false);
+    try testing.expectEqual(200, r.status);
+    for ([_][]const u8{
+        "{\"stream\":\"Step 1/2 : FROM scratch\\n\"}\n",
+        "{\"stream\":\"Step 2/2 : COPY app /app\\n\"}\n",
+        "{\"aux\":{\"ID\":\"sha256:" ++ repeat("7", 64) ++ "\"}}\n",
+        "{\"stream\":\"Successfully built 777777777777\\n\"}\n",
+        "{\"stream\":\"Successfully tagged app:latest\\n\"}\n",
+        "{\"stream\":\"Successfully tagged localhost:5000/app:v1\\n\"}\n",
+    }) |want| try expectContains(r.body, want);
+    const got = try call(f.path, a, "GET", "/images/localhost:5000/app:v1/json");
+    try testing.expectEqual(200, got.status);
+    try expectContains(got.body, "\"RepoTags\":[\"app:latest\",\"localhost:5000/app:v1\"]");
+    // Stopped, but its directory kept until it is looked at below.
+    const st = f.server.stop();
+    defer f.tmp.cleanup();
+    defer testing.allocator.free(f.path);
+    try testing.expectEqual(1, st.builds);
+    try testing.expectEqual(1, st.built);
+    try testing.expectEqual(1, fb.calls);
+    try testing.expectEqualStrings("FROM scratch\nCOPY app /app\n", fb.dockerfile_text);
+    try testing.expectEqualStrings("#!/bin/sh\necho hi\n", fb.script);
+    try testing.expectEqual(1, fb.args.len);
+    try testing.expectEqualStrings("V", fb.args[0].name);
+    try testing.expectEqualStrings("1", fb.args[0].value);
+    try testing.expectEqualStrings("final", fb.target);
+    try testing.expect(fb.no_cache);
+    // The context and its tar are gone with the build.
+    var dir = try f.tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
+    defer dir.close(testing.io);
+    var it = dir.iterate();
+    while (try it.next(testing.io)) |e| try testing.expect(!std.mem.startsWith(u8, e.name, "build-"));
+}
+
+test "docker api: a build's context by Content-Length, a Dockerfile elsewhere, a failure as Docker's error message" {
+    var fb: FakeBuilder = .init();
+    defer fb.deinit();
+    var f = try startBuilding(&fb, .{});
+    defer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t: oci_layer.TestTar = .{ .a = a };
+    try t.add(.{ .path = "ci/build.Dockerfile", .body = "FROM scratch\nRUN FAIL\n" });
+    const r = try postBuild(f.path, a, "/build?t=app&dockerfile=ci%2Fbuild.Dockerfile", try t.finish(), true);
+    try testing.expectEqual(200, r.status);
+    try expectContains(r.body, "{\"errorDetail\":{\"message\":\"the RUN on line 2 exited with 1: boom\"},\"error\":\"the RUN on line 2 exited with 1: boom\"}\n");
+    try testing.expect(std.mem.indexOf(u8, r.body, "Successfully") == null);
+    try testing.expectEqualStrings("ci/build.Dockerfile", fb.dockerfile);
+    try testing.expectEqual(404, (try call(f.path, a, "GET", "/images/app/json")).status);
+}
+
+test "docker api: a real docker CLI's `docker build .`, replayed, is built" {
+    var fb: FakeBuilder = .init();
+    defer fb.deinit();
+    var f = try startBuilding(&fb, .{});
+    defer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const heard = try ask(f.path, captures[2].request, 5000);
+    defer testing.allocator.free(heard.text);
+    // The ping's answer, then the build's.
+    const second = std.mem.indexOfPos(u8, heard.text, 1, "HTTP/1.1 ") orelse return error.TestUnexpectedResult;
+    const build = heard.text[second..];
+    try testing.expectEqual(200, statusOf(build));
+    try expectContains(try dechunk(a, bodyOf(build)), "Successfully built 777777777777");
+    try testing.expectEqualStrings("FROM alpine:3.22\nRUN echo hello\n", fb.dockerfile_text);
+}
+
+test "docker api: a build refused before it starts: bad tags, options not served, a context too big, stalled or escaping" {
+    var fb: FakeBuilder = .init();
+    defer fb.deinit();
+    var f = try startBuilding(&fb, .{ .context_bytes = 4096, .body_idle_ms = 200 });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tar = try contextTar(a, "FROM scratch\n");
+    const cases = [_]struct { target: []const u8, status: u16, message: []const u8 }{
+        .{ .target = "/build?t=App", .status = 400, .message = "invalid reference format: App" },
+        .{ .target = "/build?labels=%7B%22a%22%3A%22b%22%7D", .status = 501, .message = "not supported by zig-runner yet: docker build's labels" },
+        .{ .target = "/build?remote=https%3A%2F%2Fexample.com%2Fr.git", .status = 501, .message = "not supported by zig-runner yet: a build context that is a URL" },
+        .{ .target = "/build?platform=linux%2Fs390x", .status = 501, .message = "not supported by zig-runner yet: building for linux/s390x on linux/" ++ comptime archName() },
+        .{ .target = "/build?dockerfile=..%2FDockerfile", .status = 400, .message = "the Dockerfile must be a path inside the build context" },
+        .{ .target = "/build?buildargs=%5B1%5D", .status = 400, .message = "buildargs is not a JSON object" },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case {s}\n", .{c.target});
+        const r = try postBuild(f.path, a, c.target, tar, false);
+        try testing.expectEqual(c.status, r.status);
+        try expectContains(r.body, c.message);
+    }
+    // Over the limit, by its declared length and as it arrives.
+    const big = try a.alloc(u8, 8192);
+    @memset(big, 0);
+    var r = try postBuild(f.path, a, "/build", big, true);
+    try testing.expectEqual(413, r.status);
+    r = try postBuild(f.path, a, "/build", big, false);
+    try testing.expectEqual(413, r.status);
+    // A path out of the context.
+    var t: oci_layer.TestTar = .{ .a = a };
+    try t.add(.{ .path = "../escape", .body = "x" });
+    r = try postBuild(f.path, a, "/build", try t.finish(), true);
+    try testing.expectEqual(400, r.status);
+    try expectContains(r.body, "PathEscapesRootfs");
+    // A body that stops coming.
+    const stalled = try ask(f.path, "POST /build HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabc", 3000);
+    defer testing.allocator.free(stalled.text);
+    try testing.expectEqual(408, statusOf(stalled.text));
+    // A chunk size that is no number.
+    const bad = try ask(f.path, "POST /build HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", 3000);
+    defer testing.allocator.free(bad.text);
+    try testing.expectEqual(400, statusOf(bad.text));
+    const st = f.finish();
+    try testing.expectEqual(0, fb.calls);
+    try testing.expectEqual(0, st.built);
 }
 
 test "docker api: BuildKit's endpoints get the hint, the classic /build says stage 1b" {
