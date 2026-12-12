@@ -12577,7 +12577,14 @@ test "native docker api: a step's docker build is built by the runner, its RUN w
     const later =
         \\echo "inspect: $(curl -sS --max-time 10 --unix-socket /var/run/docker.sock http://localhost/v1.45/images/mine:1/json)"
     ;
-    const job = testJob(&.{ testStep(build), testStep(later) });
+    // The docker CLI's own, when the host has one (CI's runners do): what a workflow runs.
+    const cli =
+        \\if ! command -v docker >/dev/null; then echo "cli: none"; exit 0; fi
+        \\cd /tmp/ctx && docker build -t cli:1 --build-arg WHO=cli . 2>&1
+        \\echo "listed: $(docker images --format '{{.Repository}}:{{.Tag}}' | sort | tr '\n' ' ')"
+        \\docker tag cli:1 cli:2 && docker rmi cli:1 >/dev/null && echo "cmd: $(docker image inspect -f '{{json .Config.Cmd}}' cli:2)"
+    ;
+    const job = testJob(&.{ testStep(build), testStep(later), testStep(cli) });
     const got = try runNativeJob(arena, cfg, job, .root);
     if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
     try std.testing.expect(got.res.succeeded);
@@ -12590,6 +12597,12 @@ test "native docker api: a step's docker build is built by the runner, its RUN w
         "inspect: {\"Id\":\"sha256:",
         "\"Cmd\":[\"/app/run\"]",
         "\"RepoTags\":[\"mine:1\"]",
+    });
+    if (std.mem.indexOf(u8, got.text, "cli: none") == null) try expectAll(got.text, &.{
+        "built for cli",
+        "Successfully tagged cli:1",
+        "listed: cli:1 mine:1 ",
+        "cmd: [\"/app/run\"]",
     });
 }
 
