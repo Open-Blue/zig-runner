@@ -65,7 +65,8 @@ pub const Builds = struct {
             const n = x.inside;
             x.mu.unlock(x.io);
             if (n == 0) return;
-            x.io.sleep(.fromMilliseconds(5), .awake) catch {};
+            // Not a cancelable sleep: the job must not go on while a build is inside.
+            _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
         }
     }
 
