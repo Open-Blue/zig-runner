@@ -2018,6 +2018,7 @@ fn stepInit(
     // From here the helper's failures would be the step's output; the step's stderr is its
     // stdout, as the script's `exec 2>&1` would make it anyway.
     _ = linux.dup2(1, 2);
+    defaultSignals();
     if (in_image) execCommand(argv, envp);
     const path = switch (program) {
         .path => |p| z(arena, p),
@@ -2025,6 +2026,25 @@ fn stepInit(
     };
     const rc = linux.execve(path, argv, envp);
     fatal(about(arena, "exec", std.mem.span(path)), @backingInt(linux.errno(rc)));
+}
+
+/// Every signal at its default action, and none blocked, for the step's program: what the runner
+/// was started with is not the step's. An exec keeps an ignored signal ignored and the mask as it
+/// was, so a runner started with SIGINT ignored (a background job of a script, `nohup`, some
+/// service managers) gave every step an ignored SIGINT: a cancel's first stage reached nothing, a
+/// step's `trap ... INT` could not be set (a shell cannot trap what it was started ignoring), and
+/// SIGTERM ended the step 7.5 s later with its clean-up never run. Container runtimes start a
+/// container's process so too.
+fn defaultSignals() void {
+    const dfl: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
+    var n: u32 = 1;
+    while (n < linux.NSIG) : (n += 1) {
+        const sig: linux.SIG = @fromBackingInt(@intCast(n));
+        if (sig == .KILL or sig == .STOP) continue;
+        _ = linux.sigaction(sig, &dfl, null);
+    }
+    const none = linux.sigemptyset();
+    _ = linux.sigprocmask(linux.SIG.SETMASK, &none, null);
 }
 
 /// What a sandbox's first process executes: a path, or a name looked up in PATH once inside.

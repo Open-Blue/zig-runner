@@ -5599,6 +5599,30 @@ test "root runner: a job's own --cpu-shares wins over the weight its priority gi
     try expectLines(alone, &.{"weight=300"});
 }
 
+test "a step starts with every signal at its default and none blocked, though the runner ignores SIGINT" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    // As a background job of a script starts it (`cmd &`, job control off): SIGINT and SIGQUIT
+    // ignored, which an exec keeps. The tests of one process run one at a time, so this process's
+    // dispositions are this test's until it puts them back.
+    const linux = std.os.linux;
+    const ign: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.IGN }, .mask = linux.sigemptyset(), .flags = 0 };
+    var old_int: linux.Sigaction = undefined;
+    var old_quit: linux.Sigaction = undefined;
+    _ = linux.sigaction(.INT, &ign, &old_int);
+    defer _ = linux.sigaction(.INT, &old_int, null);
+    _ = linux.sigaction(.QUIT, &ign, &old_quit);
+    defer _ = linux.sigaction(.QUIT, &old_quit, null);
+    const r = try runNativeJob(arena, cfg, testJob(&.{testStep("grep -E '^Sig(Ign|Blk):' /proc/self/status")}), .root);
+    errdefer std.debug.print("{s}\n", .{r.text});
+    try std.testing.expect(r.res.succeeded);
+    try expectLines(r.text, &.{ "SigIgn:\t0000000000000000", "SigBlk:\t0000000000000000" });
+}
+
 test "a cancel's SIGINT reaches a native step's foreground child, and the step's trap then runs" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
