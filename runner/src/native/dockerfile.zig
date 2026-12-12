@@ -28,7 +28,7 @@
 //! two stages, is one set of layers in the store; the layers hold no timestamps of the build.
 //!
 //! What it refuses, with the reason, so the action fails as a build that cannot run would:
-//! `ADD` of an archive (which Docker unpacks) or of a git repository, `ONBUILD`, `FROM` for another
+//! `ADD` of a bzip2 archive or of a git repository, `ONBUILD`, `FROM` for another
 //! platform, `RUN` with `--mount`, `--network` or `--security`, `COPY` with `--parents` or
 //! `--exclude`, a heredoc script with a `#!` line, and an escape directive other than `\`.
 //! Metadata Docker records but a Docker action never uses (`EXPOSE`, `VOLUME`, `STOPSIGNAL`, `HEALTHCHECK`, `MAINTAINER`) is accepted and ignored.
@@ -39,6 +39,9 @@ const linux = std.os.linux;
 const images = @import("images.zig");
 const layers = @import("layers.zig");
 const layer_view = @import("layer_view.zig");
+const oci_layer = @import("oci/layer.zig");
+const gzip = @import("oci/zlibng.zig");
+const zstd = @import("oci/libzstd.zig");
 const KeyHasher = @import("Store.zig").KeyHasher;
 
 const Allocator = std.mem.Allocator;
@@ -376,6 +379,9 @@ pub const Copy = struct {
     /// `--chmod` (null to keep the source's).
     chown: []const u8,
     chmod: ?u32,
+    /// An `ADD` of the context's files: one that is a tar (plain, gzip, zstd or xz, by its content,
+    /// as Docker tells one) is unpacked into the destination instead of copied (`Copier.unpack`).
+    unpack: bool = false,
 };
 
 /// Where a `COPY`'s path sources are: the build's context, the filesystem a stage built, or an
@@ -901,8 +907,6 @@ const Planner = struct {
                 try urls.append(arena, try arena.dupe(u8, &got.digest));
                 continue;
             }
-            if (ins.kind == .add and isArchive(src))
-                return p.refuse(ins.line, "ADD of an archive, which Docker unpacks, is not native yet");
             if (from == .context and !insideContext(src)) return p.refuseFmt(ins.line, "{s} is outside the build context", .{src});
             try sources.append(arena, .{ .path = src });
             try paths.append(arena, src);
@@ -927,8 +931,11 @@ const Planner = struct {
             reads = try arena.dupe(u8, &listDigest(all.items));
         }
 
-        // Plain paths of the context keep the key they always had.
+        // An ADD of the context's files may unpack them, which a COPY of the same never does.
+        const unpack = ins.kind == .add and from == .context and paths.items.len > 0;
+        // Plain paths of the context keep the key they always had, a COPY's.
         var fields: std.ArrayList([]const u8) = .empty;
+        if (unpack) try fields.append(arena, "\x00add");
         const plain = from == .context and paths.items.len == sources.items.len;
         if (!plain) {
             try fields.append(arena, "\x00sources");
@@ -942,7 +949,7 @@ const Planner = struct {
         } else try fields.appendSlice(arena, paths.items);
         try fields.appendSlice(arena, &.{ dest, chown, try std.fmt.allocPrint(arena, "{?o}", .{chmod}) });
         return .{
-            .op = .{ .from = from, .sources = sources.items, .dest = dest, .chown = chown, .chmod = chmod },
+            .op = .{ .from = from, .sources = sources.items, .dest = dest, .chown = chown, .chmod = chmod, .unpack = unpack },
             .evaluated = try arena.dupe(u8, &listDigest(fields.items)),
             .reads = reads,
         };
@@ -979,12 +986,6 @@ fn isGit(src: []const u8) bool {
     if (std.mem.indexOf(u8, src, "://") == null) return false;
     const before_query = src[0 .. std.mem.indexOfScalar(u8, src, '?') orelse src.len];
     return std.mem.indexOfScalar(u8, src, '#') != null or std.mem.endsWith(u8, before_query, ".git");
-}
-
-fn isArchive(src: []const u8) bool {
-    for ([_][]const u8{ ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar.zst" }) |ext|
-        if (std.mem.endsWith(u8, src, ext)) return true;
-    return false;
 }
 
 /// A source path stays inside the context: `..` never climbs above it (Docker resolves it so; it
@@ -1512,6 +1513,43 @@ const Builder = struct {
 
 const Owner = struct { uid: u32, gid: u32 };
 
+/// What a file's first bytes are, as Docker's `ADD` tells: a tar, plain or compressed (gzip, zstd,
+/// xz), its first header read and its checksum right; bzip2, which is not read here; or no
+/// archive. An empty tar is no archive, as for Docker.
+fn archiveKind(gpa: Allocator, head: []const u8) !enum { tar, bzip2, no } {
+    if (std.mem.startsWith(u8, head, "BZh")) return .bzip2;
+    var hdr: [512]u8 = undefined;
+    var in: std.Io.Reader = .fixed(head);
+    if (std.mem.startsWith(u8, head, "\x1f\x8b")) {
+        const d = try gzip.Decompress.create(gpa, &in);
+        defer d.destroy();
+        d.reader.readSliceAll(&hdr) catch return .no;
+    } else if (std.mem.startsWith(u8, head, "\x28\xb5\x2f\xfd")) {
+        const d = try zstd.Decompress.create(gpa, &in);
+        defer d.destroy();
+        d.reader.readSliceAll(&hdr) catch return .no;
+    } else if (std.mem.startsWith(u8, head, "\xfd7zXZ\x00")) {
+        var d = std.compress.xz.Decompress.init(&in, gpa, try gpa.alloc(u8, 0)) catch return .no;
+        defer d.deinit();
+        d.reader.readSliceAll(&hdr) catch return .no;
+    } else {
+        if (head.len < hdr.len) return .no;
+        @memcpy(&hdr, head[0..hdr.len]);
+    }
+    return if (tarHeader(&hdr)) .tar else .no;
+}
+
+/// Whether `h` is a tar header: its checksum (the bytes summed, the checksum's own as spaces) the
+/// one it holds in octal. All zeros is the archive's end, not a header.
+fn tarHeader(h: *const [512]u8) bool {
+    var sum: u32 = 0;
+    for (h, 0..) |b, i| sum += if (i >= 148 and i < 156) ' ' else b;
+    if (sum == 8 * ' ') return false;
+    const field = std.mem.trim(u8, h[148..156], " \x00");
+    const want = std.fmt.parseInt(u32, field, 8) catch return false;
+    return want == sum;
+}
+
 /// A failed step's upper removed; one that stays is only disk used, so it is logged, not the build's error.
 fn discard(io: std.Io, upper: []const u8) void {
     std.Io.Dir.cwd().deleteTree(io, upper) catch |e|
@@ -1560,6 +1598,7 @@ const Copier = struct {
                 for (matches) |m| {
                     const e = (try view.resolve(m, true)) orelse
                         return c.fail("{s} is not in the source of the copy", .{pattern});
+                    if (c.op.unpack and e.kind == .file and try c.unpack(e, m, dest)) continue;
                     try c.entry(e, std.fs.path.basenamePosix(m), into, dest);
                 }
                 std.debug.assert(!literal or matches.len == 1);
@@ -1570,6 +1609,49 @@ const Copier = struct {
                 try c.download(u.name, u.file, into, dest);
             },
         };
+    }
+
+    /// An `ADD`ed file that is a tar, unpacked into `dest` as a directory, as Docker unpacks one
+    /// (`tar -x` as root: the archive's modes and owners). False when it is no tar: it is copied.
+    /// The archive is the context's, so it is untrusted: the image layers' extractor writes it
+    /// (`oci/layer.zig`: no path out of `dest`, no device, the size and entries capped), with
+    /// `.wh.` names files like any other.
+    fn unpack(c: *Copier, e: layer_view.Entry, name: []const u8, dest: []const u8) !bool {
+        const gpa = std.heap.smp_allocator;
+        {
+            var f = try e.parent().openFile(c.io, e.name, .{});
+            defer f.close(c.io);
+            var buf: [64 * 1024]u8 = undefined;
+            var fr = f.reader(c.io, &buf);
+            fr.interface.fill(buf.len) catch |err| switch (err) {
+                error.EndOfStream => {},
+                error.ReadFailed => return fr.err orelse error.ReadFailed,
+            };
+            switch (try archiveKind(gpa, fr.interface.buffered())) {
+                .no => return false,
+                .bzip2 => return c.fail("ADD of {s}: a bzip2 archive is not native yet (gzip, zstd and xz are)", .{name}),
+                .tar => {},
+            }
+        }
+        if (c.op.chown.len > 0 or c.op.chmod != null)
+            return c.fail("ADD --chown or --chmod of {s}, an archive, is not native yet", .{name});
+        var to = try c.placeDir(dest, null);
+        defer to.close(c.io);
+        var f = try e.parent().openFile(c.io, e.name, .{});
+        defer f.close(c.io);
+        var buf: [64 * 1024]u8 = undefined;
+        var fr = f.reader(c.io, &buf);
+        var totals: oci_layer.Totals = .{};
+        oci_layer.apply(gpa, c.io, to.handle, &fr.interface, "", .{
+            // A root runner's layers have the image's own ids; a rootless one can give none but its own.
+            .owners = linux.geteuid() == 0,
+            .pipeline = false,
+            .whiteouts = false,
+        }, &totals) catch |err| return switch (err) {
+            error.OutOfMemory => err,
+            else => c.fail("ADD of {s}: the archive could not be unpacked: {t}", .{ name, err }),
+        };
+        return true;
     }
 
     /// Whether `dest` is a directory of the image already (a file copied there goes into it).
@@ -2008,7 +2090,6 @@ test "plan: what a Dockerfile does not do natively is refused, with the line's r
     const arena = a.allocator();
     const Bad = struct { []const u8, []const u8 };
     for ([_]Bad{
-        .{ "FROM a\nADD app.tar.gz /", "archive" },
         .{ "FROM a\nADD git@github.com:o/r.git /r", "git repository" },
         .{ "FROM a\nADD https://github.com/o/r.git#v1 /r", "git repository" },
         .{ "FROM a\nADD ftp://example.com/x /r", "only http and https" },
@@ -2663,6 +2744,77 @@ test "build: an image of layers (one the job built) is a base and a COPY --from 
     try expectFile(arena, built.lowers, "etc/os", "base");
     try expectFile(arena, built.lowers, "etc/which", "top");
     try expectFile(arena, built.lowers, "copied", "top");
+}
+
+test "build: ADD unpacks a tar by its content (plain, gzip, zstd), keeps a .wh. name a file, and copies what is no tar" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var held: std.ArrayList(std.Io.File) = .empty;
+    defer for (held.items) |f| f.close(io);
+    var h = try Harness.init(arena, &tmp, &held);
+    var t: oci_layer.TestTar = .{ .a = arena };
+    try t.add(.{ .path = "inside/", .kind = .directory, .mode = 0o755 });
+    try t.add(.{ .path = "inside/file", .body = "in tar\n" });
+    try t.add(.{ .path = ".wh.keep", .body = "kept\n" });
+    const plain = try t.finish();
+    try plant(&tmp, "ctx", &.{
+        .{ "plain-no-extension", plain },
+        .{ "app.tgz", &oci_layer.test_gzip },
+        .{ "z.tar.zst", &oci_layer.test_zstd },
+        .{ "fake.tar.gz", "not an archive\n" },
+    });
+    var rec: Recorder = .{ .arena = arena };
+    const built = (try h.run(
+        \\FROM alpine
+        \\ADD plain-no-extension /opt/
+        \\ADD app.tgz /opt
+        \\ADD z.tar.zst /opt/z
+        \\ADD fake.tar.gz /notes/
+        \\COPY plain-no-extension /copied
+    , &rec)).ok;
+    try expectFile(arena, built.lowers, "opt/inside/file", "in tar\n");
+    try expectFile(arena, built.lowers, "opt/.wh.keep", "kept\n");
+    try expectFile(arena, built.lowers, "opt/gzip.txt", "gzip\n");
+    try expectFile(arena, built.lowers, "opt/z/zstd.txt", "zstd\n");
+    try expectFile(arena, built.lowers, "notes/fake.tar.gz", "not an archive\n");
+    // COPY never unpacks.
+    try expectFile(arena, built.lowers, "copied", plain);
+
+    // --chown over an archive is refused, on its line, rather than half applied.
+    var other: Recorder = .{ .arena = arena };
+    const refused = (try h.run("FROM alpine\nADD --chown=1:1 app.tgz /x/", &other)).failed;
+    try std.testing.expectEqual(@as(u32, 2), refused.line);
+    try std.testing.expect(std.mem.indexOf(u8, refused.why, "--chown") != null);
+
+    // An ADD of a file is not a COPY of it: it may unpack, so it is keyed apart.
+    var f: FixedBases = .{ .arena = arena };
+    var c: Fixed = .{};
+    const copy = try planOf(arena, "FROM a\nCOPY f /x", &f, &c);
+    const add = try planOf(arena, "FROM a\nADD f /x", &f, &c);
+    try std.testing.expect(!std.mem.eql(u8, &copy.stages[0].steps[0].key, &add.stages[0].steps[0].key));
+}
+
+test "archiveKind: a tar by its first header's checksum, an empty one none, bzip2 told apart" {
+    var hdr: [512]u8 = @splat(0);
+    try std.testing.expect(!tarHeader(&hdr));
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var t: oci_layer.TestTar = .{ .a = a.allocator() };
+    try t.add(.{ .path = "x", .body = "x" });
+    const tar = try t.finish();
+    try std.testing.expectEqual(.tar, try archiveKind(std.testing.allocator, tar));
+    var bad = tar[0..512].*;
+    bad[0] ^= 1;
+    try std.testing.expect(!tarHeader(&bad));
+    try std.testing.expectEqual(.no, try archiveKind(std.testing.allocator, "hello"));
+    try std.testing.expectEqual(.tar, try archiveKind(std.testing.allocator, &oci_layer.test_xz));
+    try std.testing.expectEqual(.tar, try archiveKind(std.testing.allocator, &oci_layer.test_gzip));
+    try std.testing.expectEqual(.tar, try archiveKind(std.testing.allocator, &oci_layer.test_zstd));
+    try std.testing.expectEqual(.bzip2, try archiveKind(std.testing.allocator, "BZh91AY&SY"));
 }
 
 test "build: a stage that continues another, and an identical prefix is one set of layers" {

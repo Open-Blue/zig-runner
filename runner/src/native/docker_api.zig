@@ -1312,6 +1312,8 @@ fn unpackContext(s: *Server, a: Allocator, tar_path: []const u8, dir: []const u8
         .max_bytes = lim.context_bytes,
         .max_entries = lim.context_entries,
         .pipeline = false,
+        // A context is files: one named `.wh.x` is one, not an image layer's whiteout.
+        .whiteouts = false,
     }, &totals) catch |e| return std.fmt.allocPrint(a, "the build context is not a tar " ++
         "this runner unpacks: {t}", .{e}) catch "out of memory";
     return null;
@@ -2085,12 +2087,14 @@ fn startBuilding(fb: *FakeBuilder, limits: Limits) !Fixture {
     return f;
 }
 
-/// A build context: a Dockerfile and `app/run.sh`.
+/// A build context: a Dockerfile and `app/run.sh`, then `app/.wh.run.sh`, which as an image
+/// layer's whiteout would remove `run.sh`, and in a context is a file of its own.
 fn contextTar(a: Allocator, dockerfile: []const u8) ![]const u8 {
     var t: oci_layer.TestTar = .{ .a = a };
     try t.add(.{ .path = "Dockerfile", .body = dockerfile });
     try t.add(.{ .path = "app/", .kind = .directory, .mode = 0o755 });
     try t.add(.{ .path = "app/run.sh", .body = "#!/bin/sh\necho hi\n", .mode = 0o755 });
+    try t.add(.{ .path = "app/.wh.run.sh", .body = "a file\n" });
     return t.finish();
 }
 
