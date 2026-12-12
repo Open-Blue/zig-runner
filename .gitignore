@@ -13,6 +13,8 @@ zig-out/
 *.key
 .credentials*
 .runner
+# A contributor's own lefthook settings (CONTRIBUTING.md, "Git hooks")
+lefthook-local.yml
 
 # Node (api/, web/)
 node_modules/

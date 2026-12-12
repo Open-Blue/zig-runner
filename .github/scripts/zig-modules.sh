@@ -72,7 +72,7 @@ zig_target_arch() {
 # panics at start when the counters and the pc table disagree).
 zig_libzstd_args() {
 	local zstd=src/vendor/zstd
-	# shellcheck disable=SC2034 # for the caller
+	# shellcheck disable=SC2034,SC2054 # for the caller; the commas are one flag's list
 	libzstd_args=(-cflags -O3 -ffreestanding -fno-sanitize=undefined
 		-fno-sanitize-coverage=edge,trace-pc-guard,inline-8bit-counters,pc-table,trace-cmp,trace-div,trace-gep
 		-DDEBUGLEVEL=0 -DZSTD_LEGACY_SUPPORT=0 -DZSTD_DISABLE_ASM -DXXH_NAMESPACE=ZSTD_
@@ -100,7 +100,7 @@ zig_libzlibng_args() {
 		return 1
 		;;
 	esac
-	# shellcheck disable=SC2034 # for the caller
+	# shellcheck disable=SC2034,SC2054 # for the caller; the commas are one flag's list
 	libzlibng_args=(-cflags -O3 -ffreestanding -fno-sanitize=undefined
 		-fno-sanitize-coverage=edge,trace-pc-guard,inline-8bit-counters,pc-table,trace-cmp,trace-div,trace-gep
 		-DNDEBUG -DZLIBNG_NATIVE_API -DDISABLE_RUNTIME_CPU_DETECTION -DWITH_OPTIM -DHAVE_ATTRIBUTE_ALIGNED

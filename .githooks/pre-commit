@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Before a commit: no commits on main, what is being committed holds no secret (gitleaks), is
-# formatted (Zig, Go), and its workflows lint clean. Checks the staged content, not the working
-# tree. pre-push runs the rest of CI's checks. CONTRIBUTING.md, "Git hooks".
+# Before a commit: no commits on main, and what is being committed holds no secret (gitleaks); then
+# .githooks/checks.sh's pre-commit checks, on the staged content, not the working tree: Zig, Go and
+# shell formatted (and the fix staged), and workflows linted. pre-push runs the rest of CI's checks.
+# CONTRIBUTING.md, "Git hooks".
 set -euo pipefail
 hook=pre-commit
 top=$(git rev-parse --show-toplevel)
@@ -24,32 +25,10 @@ else
 	say "gitleaks is not installed, so the staged changes were not scanned for secrets (.github/scripts/install-gitleaks.sh, or brew install gitleaks)"
 fi
 
-mapfile -t staged < <(git diff --cached --name-only --diff-filter=ACMR)
-bad=()
-zig_used=false
-for f in "${staged[@]}"; do
-	case $f in
-	runner/zig-pkg/*) ;;
-	*.zig | *.zon)
-		$zig_used || {
-			use_zig "$top"
-			zig_used=true
-		}
-		git show ":$f" | zig fmt --stdin --check >/dev/null 2>&1 || bad+=("$f (zig fmt)")
-		;;
-	*.go)
-		[[ -z $(git show ":$f" | gofmt -l 2>&1) ]] || bad+=("$f (gofmt)")
-		;;
-	esac
-done
-((${#bad[@]} == 0)) || fail "not formatted: ${bad[*]}"
-
-workflows=()
-for f in "${staged[@]}"; do
-	[[ $f == .github/workflows/*.yml ]] && workflows+=("$f")
-done
-if ((${#workflows[@]})); then
-	say "actionlint ${workflows[*]}"
-	go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 "${workflows[@]}" ||
-		fail "actionlint found problems (CI's \"Workflows\" job runs it)"
-fi
+ZR_CHANGED=$(mktemp -t pre-commit-staged.XXXXXX)
+trap 'rm -f "$ZR_CHANGED"' EXIT
+export ZR_CHANGED
+git diff --cached --name-only --diff-filter=ACMR >"$ZR_CHANGED"
+[[ -s $ZR_CHANGED ]] || exit 0
+! grep -qE '\.(zig|zon)$' "$ZR_CHANGED" || use_zig "$top"
+.githooks/lib/run-checks.sh pre-commit || fail "a check failed (above)"
