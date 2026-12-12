@@ -12647,6 +12647,8 @@ test "native docker api: a step's docker build is built by the runner, its RUN w
 }
 
 test "native docker api: a build's RUN runs as the stage's USER: its ids, groups and home, its WORKDIR its own, root's files not" {
+    // A rootless runner's job has one id: such a RUN is refused there, when it is planned.
+    try requireRoot();
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
