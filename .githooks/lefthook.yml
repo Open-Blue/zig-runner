@@ -1,0 +1,197 @@
+# Written by .githooks/lib/gen-lefthook.sh from .githooks/checks.sh: change that, then run this.
+#
+# lefthook (github.com/evilmartians/lefthook) runs the hooks' checks when Go is there to build it
+# (.githooks/lib/run-checks.sh), as .githooks/pre-push and pre-commit hand them over; it is not
+# installed as the hooks itself, and its hooks are named pre-push-checks and pre-commit-checks, not
+# git's, so it leaves working out the changed files to them. Each job runs one check through
+# .githooks/lib/check.sh.
+# CONTRIBUTING.md, "Git hooks".
+
+# A muted teal and a muted red of the same lightness (256-colour 66 and 131): red beside blue on a
+# dark background seems to sit apart (chromostereopsis), the brighter the more, and a brighter line
+# seems wider (irradiation). The plain bash runner draws the same.
+colors:
+  cyan: 66
+  red: 131
+  green: 71
+  yellow: 179
+  gray: 244
+
+output:
+  - meta
+  - summary
+  - success
+  - failure
+  - execution
+  - execution_out
+  - skips
+
+pre-push-checks:
+  parallel: true
+  # A rebase or a merge replays commits that were checked when they were made.
+  skip:
+    - merge
+    - rebase
+  jobs:
+    - name: "zig fmt"
+      tags: [fast, zig]
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'zig fmt'
+      fail_text: "run zig fmt on the files above (the pre-commit formats what is staged)"
+    - name: "zig, one at a time"
+      group:
+        piped: true
+        jobs:
+          - name: "build and tests"
+            tags: [slow, zig]
+            run: |-
+              "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'build and tests'
+            fail_text: "the build or the tests failed (runner/: ../.github/scripts/zig-test.sh)"
+          - name: "files the tests left"
+            tags: [slow, zig]
+            run: |-
+              "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'files the tests left'
+            fail_text: "the tests left files under runner/.zig-cache/tmp (above; removed)"
+          - name: "every test file is compiled"
+            tags: [zig]
+            run: |-
+              "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'every test file is compiled'
+            fail_text: "a file's tests are not in the test binary: ../.github/scripts/test-files.sh shows which"
+          - name: "GitHub's expression cases"
+            tags: [zig]
+            run: |-
+              "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'GitHub'\''s expression cases'
+            fail_text: "../.github/scripts/expr-conformance.sh --report shows what changed"
+          - name: "the tests on overlayfs, in Docker"
+            tags: [slow, zig]
+            skip:
+              - run: |-
+                  "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'the tests on overlayfs, in Docker'
+            run: |-
+              "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'the tests on overlayfs, in Docker'
+            fail_text: "the tests failed on overlayfs (runner/: ZIG_TEST_IN_CONTAINER=1 ../.github/scripts/zig-test.sh)"
+          - name: "ZLint, and its suppressed errors"
+            tags: [lint, zig]
+            skip:
+              - run: |-
+                  "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'ZLint, and its suppressed errors'
+            run: |-
+              "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'ZLint, and its suppressed errors'
+            fail_text: "a new catch {} or catch unreachable, or another finding: ../.github/scripts/zlint.sh shows it"
+    - name: "unsafe constructs ratchet"
+      tags: [fast, zig]
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'unsafe constructs ratchet'
+      fail_text: "more unsafe casts than the baseline: .github/scripts/unsafe-ratchet.sh shows which"
+    - name: "shellcheck"
+      tags: [fast, shell, lint]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'shellcheck'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'shellcheck'
+      fail_text: ".github/scripts/shellcheck.sh shows the findings"
+    - name: "shfmt"
+      tags: [fast, shell, lint]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'shfmt'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'shfmt'
+      fail_text: ".github/scripts/shfmt.sh -w formats them (the pre-commit formats what is staged)"
+    - name: "hadolint"
+      tags: [lint]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'hadolint'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'hadolint'
+      fail_text: ".github/scripts/hadolint.sh shows the findings"
+    - name: "actionlint"
+      tags: [lint, workflows]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'actionlint'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'actionlint'
+      fail_text: "actionlint found problems in the workflows (CI's \"Workflows\" job)"
+    - name: "zizmor"
+      tags: [lint, workflows]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'zizmor'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'zizmor'
+      fail_text: "zizmor found problems in the workflows"
+    - name: "the required check names"
+      tags: [workflows]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'the required check names'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'the required check names'
+      fail_text: "a check a ruleset requires is not a job that runs on pull requests (.github/scripts/check-names.sh)"
+    - name: "gofmt and go vet"
+      tags: [go, lint]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'gofmt and go vet'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'gofmt and go vet'
+      fail_text: "gofmt -w, or what go vet says, in the module above"
+    - name: "SPIN, the store's models"
+      tags: [slow, models]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'SPIN, the store'\''s models'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'SPIN, the store'\''s models'
+      fail_text: "SPIN found an error: .github/scripts/spin.sh shows it"
+    - name: "the hooks' lefthook.yml"
+      tags: [fast, shell]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'the hooks'\'' lefthook.yml'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'the hooks'\'' lefthook.yml'
+      fail_text: ".githooks/lefthook.yml is not what checks.sh says: .githooks/lib/gen-lefthook.sh writes it"
+
+pre-commit-checks:
+  piped: true
+  # A rebase or a merge replays commits that were checked when they were made.
+  skip:
+    - merge
+    - rebase
+  jobs:
+    - name: "zig fmt (formats)"
+      tags: [fast, zig]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-commit 'zig fmt (formats)'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-commit 'zig fmt (formats)'
+      fail_text: "zig fmt could not parse the file above"
+    - name: "gofmt (formats)"
+      tags: [fast, go]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-commit 'gofmt (formats)'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-commit 'gofmt (formats)'
+      fail_text: "gofmt could not parse the file above"
+    - name: "shfmt (formats)"
+      tags: [fast, shell]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-commit 'shfmt (formats)'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-commit 'shfmt (formats)'
+      fail_text: "shfmt could not parse the script above"
+    - name: "actionlint"
+      tags: [lint, workflows]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-commit 'actionlint'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-commit 'actionlint'
+      fail_text: "actionlint found problems (CI's \"Workflows\" job runs it)"

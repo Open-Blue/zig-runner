@@ -1,0 +1,3 @@
+kind: Added
+body: 'The git hooks list their checks once, in .githooks/checks.sh, and show them as they run: each running check with its latest line, each finished one with its output if it failed, then a summary with times, why a check was skipped and how to fix one that failed. Checks run at the same time where they can. lefthook runs them when Go is installed (built once, pinned), plain bash otherwise; LEFTHOOK_EXCLUDE=slow or a lefthook-local.yml leaves checks out. The pre-commit now formats what is staged (zig fmt, gofmt, shfmt) and stages the fix rather than refusing the commit, leaving edits that are not staged alone.'
+time: 2026-12-12T21:00:00.000000000-05:00

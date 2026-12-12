@@ -62,9 +62,11 @@ clone:
 git config core.hooksPath .githooks
 ```
 
-- **pre-commit** refuses a commit on `main`, and checks that what is staged holds no secret
-  (gitleaks, with CI's `.gitleaks.toml`; skipped with a note when gitleaks is not installed), is
-  formatted (`zig fmt`, `gofmt`), and that staged workflows pass actionlint.
+- **pre-commit** refuses a commit on `main`, checks that what is staged holds no secret (gitleaks,
+  with CI's `.gitleaks.toml`; skipped with a note when gitleaks is not installed), and formats what
+  is staged (`zig fmt`, `gofmt`, `shfmt`), staging the fix, and runs actionlint on staged workflows.
+  A file with edits you have not staged keeps them as they were: only its staged content is
+  formatted, and the hook says so.
 - **pre-push** checks exactly the commits being pushed, in a temporary worktree. Always: the branch
   name's prefix, `zig fmt`, GitHub's expression cases, the build and tests, and the unsafe
   constructs ratchet. When runner code changed: the tests again on overlayfs (in Docker) and ZLint.
@@ -73,10 +75,41 @@ git config core.hooksPath .githooks
   SPIN (`spin.sh` runs as many configurations at once as the cores and memory it is given allow,
   cgroup limits included; `SPIN_JOBS=N` fixes the number). A small change takes under a minute.
 
-Each pre-push step prints its name and, when it ends, one summary line; a check's own output is
-hidden unless it fails. The long steps name their log as they start (`build and tests (output:
-/tmp/pre-push-tests.…)`), so `tail -f` on that file follows them. `PRE_PUSH_VERBOSE=1 git push`
-shows every check's output as it runs instead.
+The checks are listed once, in [`.githooks/checks.sh`](.githooks/checks.sh): what each runs, when
+it runs (the changed files it looks at), its tags, and what to do when it fails. Checks run at the
+same time, except a group (the runner's build and tests, which share a cache) and the pre-commit's,
+which run one after another. While they run you see each running check and its latest line; as one
+ends, its name, and its output if it failed; then a summary with each check's time, why one was
+skipped, and the fix for one that failed. A check's own output is hidden unless it fails.
+`PRE_PUSH_VERBOSE=1 git push` shows every check's output.
+
+Two runners show this, both from `checks.sh`:
+
+- **[lefthook](https://github.com/evilmartians/lefthook)**, when Go is installed: built once, pinned
+  (v2.3.2), into `~/.cache/zig-runner-hooks`. Its config, [`.githooks/lefthook.yml`](.githooks/lefthook.yml),
+  is written from `checks.sh` by `.githooks/lib/gen-lefthook.sh` (pre-push fails when it is stale).
+  The hooks hand their checks to lefthook; don't `lefthook install`. A `lefthook-local.yml` at the
+  repository's root (git ignores it) changes things for you alone, such as leaving the slow checks
+  out:
+
+  ```yaml
+  pre-push-checks:
+    exclude_tags: [slow]
+  ```
+
+- **plain bash**, without Go, or with `ZR_HOOKS=bash` (`ZR_HOOKS=lefthook` insists on the other).
+  It shows the same, and reads `LEFTHOOK_EXCLUDE`, not `lefthook-local.yml`.
+
+`LEFTHOOK_EXCLUDE=slow git push` leaves out the checks tagged `slow` with either runner (the tags:
+`fast`, `slow`, `zig`, `shell`, `lint`, `workflows`, `go`, `models`). To run checks by hand on your
+checkout, against what your branch changed since `main`:
+
+```sh
+.githooks/lib/run-checks.sh pre-push --tag fast   # or --job shfmt; ZR_HOOKS=bash for the other runner
+.githooks/lib/check.sh pre-push shfmt             # one check, its output if it fails
+```
+
+To add a check, add a `check` line to `checks.sh` and run `.githooks/lib/gen-lefthook.sh`.
 
 CI checks the same things whatever the hooks did. Don't push with `--no-verify`.
 
