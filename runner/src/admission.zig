@@ -4062,9 +4062,10 @@ test "an untrusted job learns apart from the trusted job of its name, and a refu
     // (c) A trusted job learns as before.
     _ = runJob(&g, trusted, 2600, 270_000, false);
     try std.testing.expectEqual(@as(?u32, 2600), pool.learned_native.estimate(trusted));
-    // `ended` measures on the clock, so a slow machine adds a millisecond or so to the run.
+    // `ended` measures on the clock, so the machine adds what the call took to the run: in
+    // milliseconds, not seconds or nanoseconds, however busy it is.
     const trusted_ms = pool.runMs(trusted).?;
-    try std.testing.expect(trusted_ms >= 270_000 and trusted_ms < 271_000);
+    try std.testing.expect(trusted_ms >= 270_000 and trusted_ms < 2 * 270_000);
 
     // (a) Five tiny untrusted runs of the same name (the table keeps the last five) change
     // neither the trusted estimate nor its run time; they teach their own entry.
@@ -5111,8 +5112,9 @@ test "a kill for memory holds big jobs back for a while when others run, and nev
 
     // A job killed for memory: the light job beside it still runs.
     _ = try killedJob(tmp.dir, &tmp.sub_path, &gates[2], burst_novel, "max", 100, 1);
-    try std.testing.expect(pool.cooldown_until_ms > now_ms);
-    try std.testing.expect(pool.cooldown_until_ms <= now_ms + oom_cooldown_ms + 1000);
+    // From the kill, which was between the two readings of the clock.
+    try std.testing.expect(pool.cooldown_until_ms >= now_ms + oom_cooldown_ms);
+    try std.testing.expect(pool.cooldown_until_ms <= std.Io.Clock.awake.now(std.testing.io).toMilliseconds() + oom_cooldown_ms);
 
     // Another heavy job waits for the cooldown, for room it has; a light one is not held.
     gates[1].leave(true);

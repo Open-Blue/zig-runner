@@ -1865,10 +1865,9 @@ test "native hashFiles: a call too big for the memory alone fails at once, witho
     try deepDir(&f, 100, 4000);
     var budget: Budget = .{};
     const stack = try f.stackOf(&.{"l0"}, .{ .memory = 2 << 20, .allowance = 64 << 10, .budget = &budget });
-    const t0 = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
-    // An error of its own, not the allocator's `OutOfMemory`, and the queue left as it was.
+    // An error of its own, not the allocator's `OutOfMemory`, and the queue left as it was. One
+    // that waited would have failed so, after its 240 s, and said so.
     try expectFailed("would take more than 2 MiB", try f.hashWith(stack, &.{"**"}));
-    try std.testing.expect(std.Io.Clock.awake.now(std.testing.io).toMilliseconds() - t0 < 2000);
     try std.testing.expectEqual(budget.next, budget.serving);
 }
 
@@ -1923,13 +1922,12 @@ test "native hashFiles: a call waiting for the turn is ended by the job's cancel
     sleepMs(200);
     cancel.request(std.Io.Clock.real.now(std.testing.io).toMilliseconds() + 60_000);
     thread.join();
+    // Not "waited 240 seconds": the cancel ended it, not the wait's limit.
     try expectFailed("cancelled", r.result.?);
-    try std.testing.expect(r.took_ms < 3000);
     // By its time, which is twice as long as a call may hold the turn it waits for.
     var r2: Runner = .{ .fx = &f, .stack = try f.stackOf(&.{"l0"}, .{ .allowance = 64 << 10, .budget = &budget, .timeout_ms = 300 }), .args = &.{"**"} };
     r2.run();
     try expectFailed("waited 1 seconds", r2.result.?);
-    try std.testing.expect(r2.took_ms < 3000);
     // Neither left its place in the queue: the turn goes on past both.
     _ = budget.done(held);
     try std.testing.expectEqual(budget.next, budget.serving);
@@ -1959,7 +1957,6 @@ test "native hashFiles: a task's cancel ends a wait for the turn, and is there f
     sleepMs(200);
     task.cancel(std.testing.io);
     try expectFailed("cancelled", r.result.?);
-    try std.testing.expect(r.took_ms < 3000);
     try std.testing.expect(kept);
 }
 

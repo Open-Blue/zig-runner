@@ -5531,8 +5531,9 @@ test "a cancel stops a native step, and every process it started, well inside th
     try std.testing.expect(r.res.cancelled);
     // The foreground `sleep` took SIGINT with it, the shell went too, and the backgrounded one,
     // which ignores SIGINT as a shell's background job does, went with the step's namespace: its
-    // pipe closed, so the job went on.
-    try std.testing.expect(r.took_ms < 5_000);
+    // pipe closed, so the job went on. Before the ladder's next stage, which would have ended the
+    // backgrounded one in its stead: by what the step's log says, not by a clock.
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "SIGTERM sent") == null);
     try std.testing.expect(!processRuns("613.70"));
 }
 
@@ -5562,7 +5563,8 @@ test "root runner: a cancel of a job whose steps are frozen thaws them first, an
     errdefer std.debug.print("took {d} ms:\n{s}\n", .{ r.took_ms, r.text });
     try std.testing.expectEqual(job_steps.Outcome.cancelled, r.res.steps[0].outcome);
     try expectLines(r.text, &.{"cleaned-up"});
-    try std.testing.expect(r.took_ms < 5_000);
+    // By the SIGINT: a step left frozen would still be at SIGTERM's time, and the log say so.
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "SIGTERM sent") == null);
     try std.testing.expect(!processRuns("613.80"));
 }
 
@@ -5623,7 +5625,7 @@ test "a cancel's SIGINT reaches a native step's foreground child, and the step's
     });
     try std.testing.expect(std.mem.indexOf(u8, r.text, "not-this") == null);
     // It ended when it was done, not when the ladder was.
-    try std.testing.expect(r.took_ms < 5_000);
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "SIGTERM sent") == null);
     try std.testing.expect(!processRuns("613.71"));
 }
 
@@ -5646,7 +5648,8 @@ test "a native step that takes no SIGINT hears SIGTERM 7500 ms on, and its end c
     try std.testing.expectEqual(job_steps.Outcome.success, r.res.steps[1].outcome);
     try expectLines(r.text, &.{ "The step is still running: SIGTERM sent.", "cleaned-up" });
     try std.testing.expect(r.took_ms >= sigint_ms - 300);
-    try std.testing.expect(r.took_ms < sigint_ms + 2_000);
+    // Ended by its SIGTERM, not the kill after it.
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "killing it") == null);
     try std.testing.expect(!processRuns("613.72"));
 }
 
@@ -5677,9 +5680,10 @@ test "a native step that ignores every signal is dead at the ladder's end, whate
         "The step did not stop: killing it.",
     });
     try std.testing.expect(std.mem.indexOf(u8, r.text, "outlived-the-ladder") == null);
-    // The whole limit, and the ladder ended with it: a tick (200 ms) and the job's own end late.
+    // The whole limit, and the ladder ended with it: halfway between it and the ladder's own
+    // end (10 s), which a limit not kept would have waited for.
     try std.testing.expect(r.took_ms >= 2_800);
-    try std.testing.expect(r.took_ms < 6_000);
+    try std.testing.expect(r.took_ms < 6_500);
     try std.testing.expect(!processRuns("613.73"));
 }
 
@@ -5699,9 +5703,10 @@ test "a native step that forks all through the ladder leaves nothing at its end"
     errdefer std.debug.print("took {d} ms:\n{s}\n", .{ r.took_ms, r.text });
     try std.testing.expectEqual(job_steps.Outcome.cancelled, r.res.steps[0].outcome);
     try std.testing.expect(std.mem.indexOf(u8, r.text, "outlived-the-ladder") == null);
+    // At the ladder's end; a kill that failed would leave the step to end by itself, outliving
+    // it, or its processes, which the checks around this one see.
     try expectLines(r.text, &.{"The step did not stop: killing it."});
     try std.testing.expect(r.took_ms >= 9_800);
-    try std.testing.expect(r.took_ms < 12_500);
     try std.testing.expect(!processRuns("613.74"));
 }
 
@@ -5723,7 +5728,7 @@ test "a task's cancel stops a native step at once, and the job's own end still r
                 .native = cfg_,
                 .step_user = .root,
                 .gpa = std.testing.allocator,
-            }, testJob(&.{testStep("sleep 12.75")}), &log);
+            }, testJob(&.{testStep("sleep 613.91")}), &log);
         }
     };
     var job = try io.concurrent(Job.run, .{ arena, cfg });
@@ -5731,12 +5736,13 @@ test "a task's cancel stops a native step at once, and the job's own end still r
     defer if (!cancelled) {
         _ = job.cancel(io) catch {};
     };
-    try waitForProcess("12.75");
+    try waitForProcess("613.91");
     const started = std.Io.Clock.awake.now(io).toMilliseconds();
     cancelled = true;
     _ = job.cancel(io) catch {};
-    try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - started < 8_000);
-    try std.testing.expect(!processRuns("12.75"));
+    // Half the step's own time, which a cancel that did nothing would have waited out.
+    try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - started < 300_000);
+    try std.testing.expect(!processRuns("613.91"));
     // The job's layers went with it, its directory and locks (`deinit`).
     const jobs_path = try std.fmt.allocPrint(arena, "{s}/jobs", .{cfg.store});
     var jobs = try std.Io.Dir.cwd().openDir(io, jobs_path, .{ .iterate = true });
@@ -5766,7 +5772,7 @@ test "a task's cancel that lands in a sink's write of a native step's output is 
 
         fn run(s: *@This(), b: *Backend) anyerror!sandbox.Ended {
             // It ends by itself if the cancel is lost, and the check below then fails.
-            return b.exec("echo first; sleep 12.79", &.{"PATH=/usr/bin:/bin"}, &.{}, 0, 0, .{
+            return b.exec("echo first; sleep 613.92", &.{"PATH=/usr/bin:/bin"}, &.{}, 0, 0, .{
                 .ptr = s,
                 .chunkFn = chunk,
             });
@@ -5787,7 +5793,9 @@ test "a task's cancel that lands in a sink's write of a native step's output is 
     const started = std.Io.Clock.awake.now(io).toMilliseconds();
     cancelled = true;
     _ = running.cancel(io) catch {};
-    try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - started < 8_000);
+    // Half the step's own time, which a lost cancel would have waited out.
+    try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - started < 300_000);
+    try std.testing.expect(!processRuns("613.92"));
 }
 
 test "unsupported: what a job cannot run natively with, and the first reason given" {

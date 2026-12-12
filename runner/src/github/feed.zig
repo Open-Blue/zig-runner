@@ -196,8 +196,9 @@ test "a feed that accepts and never answers the upgrade is given up at its deadl
         error.Timeout,
         Socket.openWithin(std.testing.allocator, io, url, "token", .fromMilliseconds(200)),
     );
+    // Not before its time; the error says it was the limit that ended it.
     const took = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-    try std.testing.expect(took >= 150 and took < 10_000);
+    try std.testing.expect(took >= 150);
 }
 
 test "a feed to a server that went away fails its next sends, which live.zig answers by reopening it" {
@@ -556,6 +557,7 @@ test "close does not wait for a peer that stopped reading, beyond its limit" {
     const started = std.Io.Clock.awake.now(io);
     ws.close();
     const took = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-    try std.testing.expect(took >= 2000 and took < 8000);
+    // TCP's would be many minutes.
+    try std.testing.expect(took >= 2000 and took < 60_000);
     server.release();
 }

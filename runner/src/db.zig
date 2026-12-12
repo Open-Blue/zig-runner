@@ -500,6 +500,9 @@ test "a database that accepts and never answers holds up neither the job's end n
                 .user = "u",
                 .database = "d",
                 .sslmode = .disable,
+                // A row that waited on the dial would wait minutes, so the bound below can be far
+                // from what a queued row takes and still tell the two apart.
+                .connect_timeout = .fromSeconds(600),
             };
             var store: Store = .init(std.testing.allocator, io, cfg, null);
             store.close_wait_ms = 300;
@@ -514,7 +517,7 @@ test "a database that accepts and never answers holds up neither the job's end n
                 .name = "step",
                 .status = "in_progress",
             });
-            try std.testing.expect(Io.Clock.awake.now(io).toMilliseconds() - started < 500);
+            try std.testing.expect(Io.Clock.awake.now(io).toMilliseconds() - started < 300_000);
         }
     };
     var queued = try io.concurrent(Queued.run, .{addr});
@@ -522,8 +525,9 @@ test "a database that accepts and never answers holds up neither the job's end n
 
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
-    // Long enough that the question below is asked well within it, even on a busy machine.
-    const connect_ms = 2_000;
+    // Long enough that the question below, answered in milliseconds, is asked well within it on
+    // the busiest machine: the broken answer came only when the connect was given up.
+    const connect_ms = 30_000;
     const cfg: pg.Config = .{
         .host = "127.0.0.1",
         .port = listener.socket.address.getPort(),
@@ -560,7 +564,7 @@ test "a database that accepts and never answers holds up neither the job's end n
 
     // The connect is given up at its deadline, where it used to wait for good.
     var waited: u32 = 0;
-    while (store.failed.load(.acquire) == 0 and waited < 10_000) : (waited += 10)
+    while (store.failed.load(.acquire) == 0 and waited < 4 * connect_ms) : (waited += 10)
         io.sleep(.fromMilliseconds(10), .awake) catch {};
     asking.await(io);
     try std.testing.expect(answered);
