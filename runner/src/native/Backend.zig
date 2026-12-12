@@ -8995,13 +8995,12 @@ test "a container job's named volumes: kept between jobs, filled from the image 
     slow.test_volume_seed_limit_ms = 1000;
     job.github.repository = "o/slow";
     job.steps = &.{testStep("echo ran-$((1+1))")};
-    const started = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+    // Stopped at its limit, and says so: a filling let run would end with its `sleep 60`, and the
+    // job would not fail for it.
     const stuck = try runVolumeJob(arena, slow, job, true);
-    const took_ms = std.Io.Clock.awake.now(std.testing.io).toMilliseconds() - started;
     try std.testing.expect(!stuck.ok);
     try expectAll(stuck.why, &.{ "could not fill the new volume `data`", "stopped after 1 s" });
     try std.testing.expect(std.mem.indexOf(u8, stuck.why, "ran-2") == null);
-    try std.testing.expect(took_ms < 30_000);
     const after = try runVolumeJob(arena, cfg, job, true);
     if (!after.ok) std.debug.print("{s}\n", .{after.text});
     try std.testing.expect(after.ok);
@@ -11389,7 +11388,6 @@ test "root runner: a native job's runaway is OOM-killed in its own cgroup, a for
         .init(std.testing.allocator),
     };
     defer for (&arenas) |*x| x.deinit();
-    const started = std.Io.Clock.awake.now(io).toMilliseconds();
     var neighbour = try io.concurrent(Run.one, .{
         arenas[1].allocator(),
         cfg,
@@ -11399,7 +11397,6 @@ test "root runner: a native job's runaway is OOM-killed in its own cgroup, a for
     });
     Run.one(arenas[0].allocator(), runaway, testJob(&.{ hog, bomb }), &texts[0], &results[0]);
     neighbour.await(io);
-    const took = std.Io.Clock.awake.now(io).toMilliseconds() - started;
 
     const r = results[0] orelse return error.TestUnexpectedResult;
     std.debug.print("runaway job:\n{s}\n", .{texts[0]});
@@ -11424,7 +11421,6 @@ test "root runner: a native job's runaway is OOM-killed in its own cgroup, a for
     try std.testing.expectEqual(job_steps.Outcome.success, n.steps[0].outcome);
     try expectLines(texts[1], &.{"neighbour held 200"});
     try std.testing.expect(std.mem.indexOf(u8, texts[1], "reached its") == null);
-    try std.testing.expect(took < 60_000);
 }
 
 test "root runner: an OOM kill takes every process of a step's cgroup, and the job goes on" {

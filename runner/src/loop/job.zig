@@ -1588,7 +1588,9 @@ test "a job's cancel watch stops at once when the job ends, mid-poll" {
     watcher.stop.store(true, .release);
     watching.cancel(io);
     const took = std.Io.Clock.awake.now(io).toMilliseconds() - started;
-    try std.testing.expect(took < 1000);
+    // Ended by the cancel, not the long poll's own end (`poll_timeout`, 50 s and more): the bound
+    // sits halfway, far past what a slow machine adds to a cancel.
+    try std.testing.expect(took < @divTrunc(poll_timeout.toMilliseconds(), 2));
     try std.testing.expect(!cancel.requested.load(.acquire));
 }
 

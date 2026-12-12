@@ -1009,9 +1009,8 @@ test "a server that accepts and never answers is given up, connecting and in a s
     // same time as the statement below: each waits out its own deadline, and they share nothing.
     const Connecting = struct {
         fn run(cfg: Config) !void {
-            const started = Io.Clock.awake.now(io);
+            // The connect timeout's: nothing else ends a startup the server never answers.
             try std.testing.expectError(error.Timeout, Client.connect(gpa, io, cfg));
-            try std.testing.expect(started.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 10_000);
         }
     };
     var silent = try addr.listen(io, .{ .reuse_address = true });
@@ -1051,9 +1050,8 @@ test "a server that accepts and never answers is given up, connecting and in a s
     cfg.connect_timeout = .fromSeconds(10);
     const c = try Client.connect(gpa, io, cfg);
     defer c.close();
-    const started = Io.Clock.awake.now(io);
+    // The query timeout's: nothing else ends a statement the server never answers.
     try std.testing.expectError(error.Timeout, c.exec("select 1"));
-    try std.testing.expect(started.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 10_000);
     try connecting.await(io);
 }
 

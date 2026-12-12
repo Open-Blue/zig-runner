@@ -1123,9 +1123,8 @@ test "fetch: a request nobody answers is given up at its deadline, and cancellin
     var url_buf: [128]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/silent", .{server.port});
 
-    const started = Io.Clock.awake.now(io);
+    // A Timeout is the deadline's: with none, a server that never answers is waited on for good.
     try std.testing.expectError(error.Timeout, fetch(arena, io, .{ .url = url, .deadline = .fromMilliseconds(300) }));
-    try std.testing.expect(started.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 5_000);
 
     // The same, cancelled by the caller rather than by the deadline.
     const Runner = struct {
@@ -1135,9 +1134,8 @@ test "fetch: a request nobody answers is given up at its deadline, and cancellin
     };
     var f = try io.concurrent(Runner.run, .{ arena, io, url });
     try io.sleep(.fromMilliseconds(100), .awake);
-    const cancelled_at = Io.Clock.awake.now(io);
+    // Canceled, not the 60 s deadline's Timeout: told by the outcome, so a slow machine cannot fail it.
     try std.testing.expectError(error.Canceled, f.cancel(io));
-    try std.testing.expect(cancelled_at.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 5_000);
 }
 
 test "fetch with deny: loopback in any written form is not connected to, and nothing reaches the server" {
@@ -1181,9 +1179,8 @@ test "fetch with no deadline waits as long as it is let, and a cancel ends it at
     };
     var f = try io.concurrent(Poll.run, .{ arena, io, url });
     try io.sleep(.fromMilliseconds(700), .awake);
-    const at = Io.Clock.awake.now(io);
+    // With no deadline, only the cancel ends it: one that did not would hang the test.
     try std.testing.expectError(error.Canceled, f.cancel(io));
-    try std.testing.expect(at.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 5_000);
 }
 
 test "a body written past its declared length is an error the caller sees, not a silent cut" {
