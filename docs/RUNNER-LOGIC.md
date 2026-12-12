@@ -28,9 +28,9 @@ are what to search for.
 ## 1. The big picture
 
 One process runs many runners. Each runner slot registers with the forge, waits for a job, runs it,
-reports it, and starts again. Every job's steps run natively: the runner runs them itself, in
-sandboxes it makes from Linux namespaces, overlayfs and cgroups, with no Docker daemon and no
-container engine. A job the native backend cannot run fails in "Set up job", saying why.
+reports it, and starts again. Every step runs natively: the runner makes each step's sandbox
+itself, with no container engine. A job the native backend cannot run fails in "Set up job", saying
+why.
 
 ```mermaid
 flowchart LR
@@ -42,10 +42,11 @@ flowchart LR
         Slot["N runner slots<br/>each registers,<br/>waits, runs,<br/>reports"]
         Gate["admission gate<br/>memory, priority"] -.->|"may hold"| Slot
         Slot --> Exec["job executor<br/>steps.zig"]
-        Exec --> Native["native backend<br/>namespaces,<br/>overlayfs, cgroups"]
     end
+    Native["native backend<br/>namespaces,<br/>overlayfs, cgroups,<br/>layer store"]
     GH <-->|"jobs, logs, results"| Slot
     GT <-->|"tasks, logs, state"| Slot
+    Exec --> Native
 ```
 
 ## 2. Starting the process
@@ -65,7 +66,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    Pre["checks<br/>native host paths,<br/>database settings,<br/>secrets, reserved ports"] --> Sink["log sink<br/>console, or Postgres<br/>on GitHub"]
+    Pre["checks<br/>native host paths,<br/>secrets, reserved ports"] --> Sink["log sink<br/>console, or Postgres<br/>on GitHub"]
     Sink --> Mode{"mode"}
     Mode -->|"--db-check"| DbCheck["dbCheck"]
     Mode -->|"--exec-job"| ExecJob["execJobFile<br/>run a saved job offline"]
@@ -85,18 +86,16 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    Refuse["native probe<br/>refuseNativeWithoutEngine:<br/>Backend.reprobe x5"] -->|"native unusable"| Exit4(["exit 4 native"])
+    Refuse["refuseNativeWithoutEngine<br/>probe the native backend:<br/>Backend.reprobe x5"] -->|"native unusable"| Exit4(["exit 4 native"])
     Refuse --> Prep["resolveZigSeeds,<br/>settleRegistrations,<br/>stop signals,<br/>StaleSweep"]
     Prep --> Pool["runPool<br/>loop.pool"]
     Pool --> Drain["drain collector"]
     Drain --> Exit(["exit with the worst<br/>code of any slot"])
 ```
 
-Every runner probes the native backend before it registers: a machine that cannot run native
-steps would fail every job, so it stops with the reason instead, and systemd or compose restarts
-it. The probe is tried five times, 5 s apart at first and doubling, since a failure such as a busy
-nftables may pass. (`refuseNativeWithoutEngine` is named for the time when only a runner with no
-engine was native; it now runs for every runner, Gitea's too.)
+A machine that cannot run native steps would fail every job, so it is found before registering, not
+per job; systemd and Compose restart on exit 4, and the runner probes again.
+(`refuseNativeWithoutEngine` keeps its name from the Dagger days; #733 renames what is left.)
 
 `settleRegistrations` follows a renamed repository and finds stale runners from earlier runs, which
 `StaleSweep` removes later. Gitea's pool ends the same way, through `loop.poolWith`.
@@ -118,11 +117,6 @@ flowchart LR
     Sample --> Warm["Warmer<br/>pre-warm the<br/>native store"]
     Warm --> Slots(["one Slot.main<br/>per runner,<br/>each runs serve"])
 ```
-
-The pre-warm pulls and provisions the default image, and makes the Zig seeds, in a job directory
-and cgroup of its own, through the gate as a job named `zig-runner pre-warm`. It runs once, in the
-background; with `RUNNER_PREWARM=before-listen` no runner registers until it is done (at most 15
-minutes).
 
 `serve` is the loop of one slot. Each pass is a *cycle*: one registration and at most one job.
 
@@ -172,7 +166,7 @@ covers a timeout, a 202, and any message that isn't a `RunnerJobRequest`.
 ## 4. Handling one job
 
 `loop/job.zig` `handleJob`. Gitea's `gitea/run.zig` reuses the same parts: `Admitted`,
-`awaitRoom`, `unrunnable` and `execute`.
+`awaitRoom`, `unrunnable`, `execute` and `reportCache`.
 
 ```mermaid
 flowchart LR
@@ -185,17 +179,17 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    Room{"gate<br/>on?"} -->|"yes"| Await["awaitRoom<br/>Gate.start: started,<br/>wait or forced"]
+    Room{"native<br/>gate?"} -->|"yes"| Await["awaitRoom<br/>Gate.start: started,<br/>wait or forced"]
     Room -->|"no"| Rep
     Await --> Rep["startReporter<br/>Postgres, if any"]
-    Rep --> U{"unrunnable?<br/>trust refused, or<br/>container or services<br/>unreadable"}
+    Rep --> U{"unrunnable?<br/>trust refused or<br/>unsupported"}
     U -->|"yes"| SetUpFail(["fail in Set up job;<br/>gate learns nothing"])
     U -->|"no"| Run(["Backend.configFor,<br/>then job_steps.run<br/>section 9"])
 ```
 
 ```mermaid
 flowchart LR
-    Next["start the next<br/>Registering; log<br/>Complete job;<br/>finishReporter"] --> Keys["reportCache<br/>steps replayed;<br/>if any, gate<br/>learns nothing"]
+    Next["start the next<br/>Registering; log<br/>Complete job;<br/>finishReporter"] --> Keys["reportCache<br/>how many steps<br/>were replayed"]
     Keys --> Up["upload logs and<br/>summaries, alongside<br/>Live.finish"]
     Up --> Comp["completejob<br/>retry 2, 5, 10 s,<br/>then once without<br/>annotations"]
     Comp --> Tear["stop Renewer,<br/>native teardown,<br/>job-end line"]
@@ -229,15 +223,12 @@ flowchart LR
 ```
 
 The gate learns each job's size from its own runs, keyed by the job and its trust, so an untrusted
-job cannot teach a trusted job's size. Each job runs in a cgroup of its own, so what it took is
-measured alone, whatever else ran beside it. A pool whose one job could never fit (the
-reservation plus the floor over the machine's memory, or the cgroup limit the runner runs under)
-refuses to start, naming the setting.
+job cannot teach a trusted job's size.
 
 ```mermaid
 flowchart LR
     Leave["Gate.leave true<br/>job taken"] --> Assigned["Gate.assigned<br/>estimate from Learned"]
-    Assigned --> Tick["Admission.tick, 1 s<br/>sample peaks from<br/>the job's cgroup"]
+    Assigned --> Tick["Admission.tick, 1 s<br/>sample peaks:<br/>the job's cgroup"]
     Tick --> Ended["Gate.ended<br/>peak minus base"]
     Ended --> Skip{"replayed, refused,<br/>or OOM killed?"}
     Skip -->|"replayed or refused"| NoLearn["not learned"]
@@ -464,38 +455,23 @@ A refused job fails in "Set up job" with the reason in its log.
 
 ## 9. Running a job's steps
 
-`steps.zig` `run`. Whether the native backend can run a job is decided once, before any step,
-from what the job uses and what the machine can do. A job it cannot run fails in "Set up job"
-("this job cannot run natively: ..."); nothing runs it anywhere else.
+`steps.zig` `run`. Whether the native backend can run the job is decided once, before any step:
+`Backend.unsupported` checks the job, and `docker_action.unsupported` its Docker actions'
+Dockerfiles.
 
 ```mermaid
 flowchart LR
-    Run(["run"]) --> Cfg{"native<br/>configured?"}
-    Cfg -->|"no"| F(["fail in<br/>Set up job,<br/>saying why"])
-    Cfg -->|"yes"| Can{"a reason?<br/>Backend.unsupported,<br/>docker_action.unsupported,<br/>Backend.usable"}
-    Can -->|"yes"| F
-    Can -->|"no"| RN(["runNative,<br/>below"])
+    Run(["run"]) --> Can{"native can<br/>run this job?<br/>Backend.unsupported,<br/>docker_action.unsupported"}
+    Can -->|"no"| F(["failNotNative<br/>fails in Set up job:<br/>this job cannot run<br/>natively: why"])
+    Can -->|"yes"| RN(["runNative<br/>Backend.init,<br/>runSteps"])
 ```
-
-```mermaid
-flowchart LR
-    RN(["runNative"]) --> Init["Backend.initWhy<br/>store, network,<br/>cgroup"]
-    Init -->|"failed"| F(["fail in<br/>Set up job"])
-    Init --> RS["runSteps"]
-    RS -->|"NotNative: an<br/>action or the base<br/>can't run here"| F
-    RS --> Done(["the steps run,<br/>below"])
-```
-
-What it refuses is listed in [native-backend.md](native-backend.md): for example a rootless runner's
-services and ports, some Dockerfile instructions, or `dagger call` in a step. A step's own `docker`
-commands are a separate matter: see [docker-api.md](docker-api.md).
 
 `runStepsPaused` is the job's backbone.
 
 ```mermaid
 flowchart LR
     Ev["Evaluator.init<br/>step cache on unless<br/>services or opted out"] --> Plan["basePlan<br/>image, provisioning,<br/>Zig seed, cache volumes<br/>and their scope"]
-    Plan --> Base["base container<br/>Backend.base: image,<br/>provisioned, layers"]
+    Plan --> Base["base container<br/>Backend.base"]
     Base --> X["execFor<br/>builds the Exec;<br/>Watch starts"]
     X --> Phases(["phases, below"])
 ```
@@ -553,7 +529,7 @@ flowchart LR
 flowchart LR
     I{"watch.end:<br/>interrupted?"} -->|"timeout"| TO["timed out after<br/>N minutes:<br/>a failure"]
     I -->|"cancel"| CA(["The operation<br/>was canceled"])
-    I -->|"backend failed"| EF(["job ends now:<br/>its error"])
+    I -->|"the runner failed"| EF(["job ends now:<br/>the sandbox or an<br/>image failed"])
     I -->|"no"| Rec["recordOutcome<br/>success or failure"]
     TO --> Rec
     Rec --> JF{"failed, no<br/>continue-on-<br/>error?"}
@@ -561,8 +537,8 @@ flowchart LR
     JF -->|"no"| Line(["step-end line"])
 ```
 
-"Backend failed" is `error.EngineFailed`, a name kept from the Dagger backend: the sandbox itself
-could not run the step, rather than the step failing, so the job ends with that error.
+"The runner failed" is `error.EngineFailed`, a name from when an engine ran the steps: the sandbox
+could not start, or an image could not be had. The step and the job fail with why.
 
 The `Evaluator` carries what one step leaves for the next: `GITHUB_ENV` and `GITHUB_PATH` changes,
 which apply from the next exec, each step's outputs and outcome, and whether the job has failed or
@@ -570,13 +546,13 @@ been cancelled.
 
 ## 11. Logs, workflow commands and masking
 
-Every step runs the same shell script (`scripts.stepScriptFc`), so markers, file commands and
-shells are the same for scripts, actions and composite steps. The sandbox only has to run it and
-return its lines, exit code and combined file-command file.
+Every step runs one generated shell script (`scripts.stepScriptFc`): markers, file commands and
+the shell are the script's, so the sandbox only has to run it and return its lines, exit code and
+combined file-command file.
 
 ```mermaid
 flowchart LR
-    Scr["stepScriptFc<br/>exec 2>&1, a begin<br/>marker, the script in<br/>its shell, file commands<br/>combined into all_n"] --> BE["the sandbox<br/>runs it; lines<br/>stream back"]
+    Scr["stepScriptFc<br/>exec 2>&1, a begin<br/>marker, the script in<br/>its shell, file commands<br/>combined into all_n"] --> BE["the sandbox<br/>runs it"]
     BE --> Attr["JobLog<br/>lines to steps<br/>by marker"]
     Attr --> Cmd["stepOutput<br/>workflow commands,<br/>matchers"]
     Cmd --> Sink["sink redacts every<br/>line: console,<br/>Postgres, Live, logs"]
@@ -595,8 +571,7 @@ flowchart LR
     P -->|"no"| Mt["problem matchers,<br/>then the log"]
 ```
 
-After each exec, `Exec.collect` reads the combined file-command file (the native backend hands it
-the exit code and the file's contents). A file that is broken or not
+After each exec, `Exec.collect` reads the combined file-command file. A file that is broken or not
 whole fails the step.
 
 ```mermaid
@@ -633,18 +608,17 @@ flowchart LR
 flowchart LR
     W["Watch<br/>every 200 ms"] --> Sv{"step survives<br/>a cancel? if:<br/>always or cancelled"}
     Sv -->|"yes"| Keep["keeps running<br/>until the hard<br/>deadline"]
-    Sv -->|"no"| Lad["Control.warn: SIGINT,<br/>SIGTERM 7.5 s later;<br/>Control.abort 2.5 s<br/>after; squeezed to<br/>fit the deadline"]
+    Sv -->|"no"| Lad["SIGINT, SIGTERM<br/>7.5 s later, kill<br/>2.5 s after; squeezed<br/>to fit the deadline"]
     Lad --> After(["later plain steps<br/>skip; job canceled"])
 ```
 
-`steps.Control` is the backend's handle for this: `warn` signals every process of the running
-step, `abort` kills it. A step's own `timeout-minutes` stops it through the same ladder. Time a step spent paused by the
+A step's own `timeout-minutes` stops it through the same ladder. Time a step spent paused by the
 priority freeze is added to its timeout.
 
 ## 13. The native backend
 
 `native/`. The runner runs steps itself: overlayfs over stored layers, Linux namespaces, cgroup v2
-and seccomp, with no runc, containerd or engine. See also [native-backend.md](native-backend.md).
+and seccomp, with no runc or containerd. See also [native-backend.md](native-backend.md).
 
 ### Setting up a job
 
@@ -773,12 +747,10 @@ flowchart LR
     DA["Docker actions"] --> Pb{"image or<br/>Dockerfile?"}
     Pb -->|"image"| Pull["pull"]
     Pb -->|"Dockerfile"| Bld["dockerfile.build<br/>each instruction<br/>keyed and stored"]
-    Api["Docker API<br/>a socket per job,<br/>opt-in"] --> Ans["ping, version, info<br/>answered; the rest 501"]
+    Api["Docker API<br/>a socket per job"] --> Ans["ping, version, info;<br/>build, images, tag, rmi;<br/>the rest 501"]
+    Ans -->|"POST /build"| AB["api_build.Builds<br/>one build at a time,<br/>stopped with its step"]
+    AB --> Bld
 ```
-
-The Docker API (`RUNNER_NATIVE_DOCKER_API=true`) is the first stage of giving steps `docker build`,
-`run` and `push` with no daemon, each request turned into the parts above. The plan is in
-[docker-api.md](docker-api.md).
 
 A Dockerfile build reads its context and `COPY` sources through `layer_view`, which merges the
 layers read-only, the way overlay does, without mounting them: a rootless runner can't mount, and
@@ -788,16 +760,13 @@ key. Symlinks in a layer resolve inside the view, never on the host.
 
 ### Root or rootless
 
-A runner that is not root needs `RUNNER_NATIVE_ROOTLESS=1`; without it the runner refuses to
-start, saying so (`Backend.rootlessRefusal`, asked by the start-up probe and again for each job).
-
 ```mermaid
 flowchart LR
     U{"euid 0?"} -->|"yes"| M["mapped<br/>id range per slot,<br/>own netns, cgroups"]
     U -->|"no"| A{"AppArmor restricts<br/>user namespaces?"}
     A -->|"yes"| Inh["inherited<br/>launched under<br/>unshare --user"]
     A -->|"no"| Self["self<br/>the helper makes<br/>its own"]
-    Inh --> RL(["rootless: no services,<br/>ports, untrusted jobs<br/>or provisioning;<br/>those fail in Set up job"])
+    Inh --> RL(["rootless: no services,<br/>ports, untrusted jobs<br/>or provisioning;<br/>such a job fails in<br/>Set up job"])
     Self --> RL
 ```
 
@@ -808,7 +777,7 @@ zr-net`: hyper, rustls, tokio-tungstenite) behind a C ABI. See [rust-net.md](rus
 
 ```mermaid
 flowchart LR
-    Callers["callers<br/>broker.request, auth,<br/>jitconfig, results,<br/>feed, registry"] --> NC["net_client.zig<br/>fetch, open,<br/>Stream, Ws"]
+    Callers["callers<br/>broker.request, auth,<br/>jitconfig, results,<br/>registry, oci pulls"] --> NC["net_client.zig<br/>fetch, open,<br/>Stream, Ws"]
     NC --> FFI["C ABI<br/>zr_net_call_start, ..."]
     FFI --> Rust["zr-net<br/>hyper, rustls, tokio;<br/>pool, redirects,<br/>proxies, keepalive"]
     Rust -.->|"socketpair fd<br/>readable"| NC
@@ -823,7 +792,7 @@ socket.
 | Area | Files |
 | --- | --- |
 | Start-up, flags, configuration | `main.zig`, `config.zig` |
-| Pool, slots, cycles, pre-warm | `loop.zig` |
+| Pool, slots, cycles | `loop.zig` |
 | One job: acquire, renew, cancel, report | `loop/job.zig`, `loop/exchange.zig`, `loop/upload.zig`, `live.zig` |
 | Memory gate, priority, health line | `admission.zig`, `priority.zig`, `proc_stats.zig` |
 | Trust | `trust.zig` |
@@ -836,5 +805,5 @@ socket.
 | Native: store and eviction | `native/Store.zig`, `native/evict.zig`, `native/reaper.zig`, `native/collector.zig`, `native/volumes.zig` |
 | Native: images | `native/oci/`, `native/images.zig`, `native/dockerfile.zig`, `native/docker_action.zig` |
 | Native: network | `native/net.zig`, `native/nft.zig`, `native/forward.zig`, `native/publish.zig`, `native/dns_probe.zig` |
-| Native: services, Docker API | `native/services.zig`, `native/health.zig`, `native/docker_api.zig` |
+| Native: services, Docker API | `native/services.zig`, `native/health.zig`, `native/docker_api.zig`, `native/api_build.zig`, `native/docker_images.zig` |
 | Network library | `net_client.zig`, `zr_net.zig`, `tls_stream.zig`, `runner/rust/zr-net` |
