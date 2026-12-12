@@ -28,6 +28,8 @@ const layers = @import("layers.zig");
 const layer_view = @import("layer_view.zig");
 const net_client = @import("../net_client.zig");
 const Sha256 = @import("../sha256.zig").Sha256;
+const volumes = @import("volumes.zig");
+const container_options = @import("container_options.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -875,6 +877,17 @@ const BuildRunner = struct {
             const p = try arena.dupeSentinel(u8, upper, 0);
             _ = std.os.linux.chown(p, b.idBase(), b.idBase());
         }
+        // The RUN's cache mounts, held until it ends.
+        var held: std.ArrayList(volumes.Volume) = .empty;
+        defer for (held.items) |v| v.release(b.io);
+        const base_binds = if (r.api) |api| api.binds else b.binds;
+        const binds = switch (try cacheBinds(b, op.mounts, base_binds, &held)) {
+            .ok => |binds| binds,
+            .refused => |why| {
+                r.failure = why;
+                return 125;
+            },
+        };
         r.last = .{ .arena = arena };
         var out = r.last.output();
         if (r.api) |api| {
@@ -895,7 +908,7 @@ const BuildRunner = struct {
             .merged = dirs[2],
             .workdir = op.workdir,
             .groups = as.groups,
-            .binds = if (r.api) |api| api.binds else b.binds,
+            .binds = binds,
             .api = r.api != null,
         });
         // The sandbox's own failure is the build's, with why.
@@ -915,6 +928,62 @@ const BuildRunner = struct {
         return ended.code;
     }
 };
+
+/// A RUN's cache mounts (`dockerfile.CacheMount`) as binds over `binds`: each a cache volume of
+/// the job's repository in its trust scope (`volumes.buildCacheKey`, the scope its layers are
+/// kept in), held as its `sharing` says in `held` until the RUN ends, nosuid and nodev, and
+/// evicted as every cache volume is (least recently used, past `RUNNER_NATIVE_VOLUMES_MAX_MB`).
+/// Its root is given the mount's `uid`, `gid` and `mode` on each RUN, as BuildKit makes one; on
+/// a rootless runner every id is the job's one, so only the mode is.
+fn cacheBinds(
+    b: *Backend,
+    mounts: []const dockerfile.CacheMount,
+    binds: []const sandbox.Spec.Bind,
+    held: *std.ArrayList(volumes.Volume),
+) !union(enum) { ok: []const sandbox.Spec.Bind, refused: []const u8 } {
+    if (mounts.len == 0) return .{ .ok = binds };
+    const arena = b.arena;
+    const mapped = b.how.userns == .mapped;
+    const owner: ?u32 = if (mapped) Backend.volumeIdBase(b.subid_base) else null;
+    var out: std.ArrayList(sandbox.Spec.Bind) = .empty;
+    try out.appendSlice(arena, binds);
+    for (mounts) |m| {
+        for (binds) |bind| if (container_options.under(m.target, bind.at) or container_options.under(bind.at, m.target))
+            return .{ .refused = try std.fmt.allocPrint(arena, "the RUN's cache mount at {s} overlaps " ++
+                "{s}, which the runner binds itself", .{ m.target, bind.at }) };
+        if (mapped and (m.uid >= Backend.ids_per_slot or m.gid >= Backend.ids_per_slot))
+            return .{ .refused = try std.fmt.allocPrint(arena, "the RUN's cache mount at {s} is owned " ++
+                "by {d}:{d}, past the {d} ids a job has", .{ m.target, m.uid, m.gid, Backend.ids_per_slot }) };
+        const key = volumes.buildCacheKey(arena, b.repository, b.scope, m.id) catch |e| switch (e) {
+            error.NoRepository => return .{ .refused = "a RUN's cache mount is kept per repository, " ++
+                "and the job names none" },
+            else => return e,
+        };
+        const vol = volumes.open(arena, b.io, b.store_cfg.root, key, switch (m.sharing) {
+            .shared => .shared,
+            .private => .private,
+            .locked => .locked,
+        }, owner) catch |e|
+            return .{ .refused = try std.fmt.allocPrint(arena, "could not open the RUN's cache " ++
+                "mount at {s}: {s}", .{ m.target, @errorName(e) }) };
+        try held.append(arena, vol);
+        const dir = try arena.dupeSentinel(u8, vol.dir, 0);
+        if (owner) |o| if (std.os.linux.errno(std.os.linux.lchown(dir, o + m.uid, o + m.gid)) != .SUCCESS)
+            return .{ .refused = try std.fmt.allocPrint(arena, "could not give the RUN's cache mount " ++
+                "at {s} its owner", .{m.target}) };
+        _ = std.os.linux.chmod(dir, m.mode);
+        try out.append(arena, .{
+            .host = vol.dir,
+            .volume_root = vol.root,
+            .at = m.target,
+            .read_only = m.read_only,
+            .volume = true,
+            .make = true,
+            .in_container = true,
+        });
+    }
+    return .{ .ok = out.items };
+}
 
 /// A RUN as its progress shows it: a shell form's script, an exec form as its JSON array.
 fn shownArgv(arena: Allocator, argv: []const []const u8) ![]const u8 {

@@ -304,6 +304,21 @@ pub fn namedKey(arena: Allocator, repository: []const u8, scope: []const u8, nam
     return arena.dupe([]const u8, &.{ repo_owner, parts.rest(), scope, named_part, name });
 }
 
+pub const build_cache_part = "buildkit";
+
+/// The key of a Dockerfile RUN's cache mount `id` (`--mount=type=cache,id=...`):
+/// `<owner>/<repository>/<scope>/buildkit/<id>`. BuildKit's caches are the builder's, one
+/// namespace for every build; here, as a named volume's, an id is the repository's in its trust
+/// scope, so no other repository's build, nor an untrusted build of this one, can plant what a
+/// trusted build runs or ships. An id is one part of the key (`component`), so `a/b` and `a-b`
+/// are one cache.
+pub fn buildCacheKey(arena: Allocator, repository: []const u8, scope: []const u8, id: []const u8) ![]const []const u8 {
+    if (repository.len == 0) return error.NoRepository;
+    var parts = std.mem.splitScalar(u8, repository, '/');
+    const repo_owner = parts.next().?;
+    return arena.dupe([]const u8, &.{ repo_owner, parts.rest(), scope, build_cache_part, id });
+}
+
 /// A job container's named volume (`namedKey`), made if missing, held for the job as a cache
 /// volume is (its lock shared, so jobs use it at once as Docker's containers do, and an eviction
 /// takes none in use). One this open made is `new`, its root owned by `owner` (a host id; null

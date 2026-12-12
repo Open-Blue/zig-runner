@@ -648,10 +648,17 @@ them, with its home; a user the image lacks fails the RUN with why. A rootless r
 id, so it refuses such a RUN. `ADD` of a context file that is a tar (plain, gzip or zstd, told by
 its content as Docker tells it, not its name) unpacks it into the destination with the image
 layers' extractor: its modes, and on a root runner its owners, and a `.wh.` name is a file. A file
-that is no tar is copied. Not: `ADD` of an xz or bzip2 archive (Zig's xz decoder holds a whole
+that is no tar is copied. `RUN --mount=type=cache` binds a cache volume at its target for that
+RUN: `id` (the target when none is given), `sharing` (`shared`, `locked`, or `private`, which gets a
+fresh copy of its own while another RUN holds the cache), `ro`, and `uid`, `gid` and `mode` for its
+root. It is kept at `volumes/<owner>/<repository>/<scope>/buildkit/<id>`: one repository's, in the
+trust scope its layers are kept in, so no other repository's build, nor a fork's pull request,
+plants what a trusted build reads. What is in it is in neither the RUN's layer nor its key, and it
+is evicted with the other cache volumes (least recently used, past `RUNNER_NATIVE_VOLUMES_MAX_MB`),
+so a RUN must be able to fill it again. Not: `ADD` of an xz or bzip2 archive (Zig's xz decoder holds a whole
 block in memory, and there is no bzip2 one), `ADD --chown`/`--chmod` of an archive,
 `ADD` of a git repository, `ONBUILD`,
-`RUN --mount`/`--network`, `COPY --parents`/`--exclude`, a heredoc script that starts `#!`, an
+a `RUN --mount` other than a cache (or a cache `from=` a stage), `RUN --network`/`--security`, `COPY --parents`/`--exclude`, a heredoc script that starts `#!`, an
 escape directive other than `\`, another platform. Those fail the job; closing them is stage 1c of
 [docs/docker-api.md](docker-api.md).
 

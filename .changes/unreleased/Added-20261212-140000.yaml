@@ -1,0 +1,3 @@
+kind: Added
+body: 'A native Dockerfile build supports RUN --mount=type=cache (#448, stage 1c): a cache volume per repository and trust scope, with id, sharing (shared, locked, private), ro, uid, gid and mode, kept out of the layer and evicted with the other cache volumes. Other mount types are refused with the reason.'
+time: 2026-12-12T14:00:00.000000000-05:00
