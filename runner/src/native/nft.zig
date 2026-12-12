@@ -1704,6 +1704,7 @@ fn dockerPublished(c: *Published, suffix: []const u8, dir: []const u8) void {
         \\cat > $d/server.py <<'EOF'
         \\import socket, threading, time
         \\s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", 3000)); s.listen()
+        \\print("listening", flush=True)
         \\s.settimeout(1)
         \\def hold(c):
         \\    c.sendall(b"hi\n"); time.sleep(12); c.close()
@@ -1744,7 +1745,12 @@ fn dockerPublished(c: *Published, suffix: []const u8, dir: []const u8) void {
         \\r.sendto(ip + tcp, (dst, 0))
         \\EOF
         \\echo 1 > /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal
-        \\ip netns exec zrt-c-$sfx python3 $d/server.py >/dev/null 2>&1 &
+        \\# A server is listening once it says so, not after a guess at how long python3 takes to start;
+        \\# one that never does fails the test with what it said (on stdout too, for a script whose
+        \\# stderr is not shown).
+        \\ready() { for i in $(seq 600); do grep -q listening "$1" 2>/dev/null && return; sleep 0.1; done; m="the server never listened: $(cat "$1")"; echo "$m"; echo "$m" >&2; exit 1; }
+        \\ip netns exec zrt-c-$sfx python3 $d/server.py >$d/server.log 2>&1 &
+        \\ready $d/server.log
     ;
     const ran = std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", setup, "sh", suffix, dir } }) catch |e| {
         c.fail("the topology: {s}", .{@errorName(e)});
@@ -1943,6 +1949,7 @@ fn pinned(c: *Pinned, suffix: []const u8, dir: []const u8, pin: bool) void {
         \\cat > $d/server.py <<'EOF'
         \\import socket, threading, time
         \\s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", 3000)); s.listen()
+        \\print("listening", flush=True)
         \\s.settimeout(1)
         \\def hold(c):
         \\    c.sendall(b"hi\n"); time.sleep(12); c.close()
@@ -2010,7 +2017,12 @@ fn pinned(c: *Pinned, suffix: []const u8, dir: []const u8, pin: bool) void {
         \\print("answer" if s.recv(8) else "silent", flush=True)
         \\time.sleep(8)
         \\EOF
+        \\# A server is listening once it says so, not after a guess at how long python3 takes to start;
+        \\# one that never does fails the test with what it said (on stdout too, for a script whose
+        \\# stderr is not shown).
+        \\ready() { for i in $(seq 600); do grep -q listening "$1" 2>/dev/null && return; sleep 0.1; done; m="the server never listened: $(cat "$1")"; echo "$m"; echo "$m" >&2; exit 1; }
         \\ip netns exec zrt-c-$sfx python3 $d/server.py >$d/server.log 2>&1 &
+        \\ready $d/server.log
     ;
     for (&[_][]const u8{base}) |script| {
         const ran = std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", script, "sh", suffix, dir } }) catch |e| {
@@ -2188,6 +2200,7 @@ fn fdbWire(c: *Pinned, suffix: []const u8, dir: []const u8, mode: FdbMode) void 
         \\cat > $d/server.py <<'EOF'
         \\import socket, time
         \\s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", 3000)); s.listen()
+        \\print("listening", flush=True)
         \\s.settimeout(1)
         \\end = time.time() + 40
         \\while time.time() < end:
@@ -2309,9 +2322,13 @@ fn fdbWire(c: *Pinned, suffix: []const u8, dir: []const u8, mode: FdbMode) void 
         \\foreign() { fdb | grep -v -e "$amac" -e "$bmac" -e permanent -e static -e ' self' | wc -l; }
         \\a_on() { fdb | grep "^$amac" | grep -o 'dev zrh[0-9]*' | sort -u | tr '\n' ' '; }
         \\pin_saddr() { t=$(nft list table bridge zig_runner_pin2 2>/dev/null || echo none); [ "$t" = none ] && echo none || echo "$t" | grep 'ether saddr !=' | num; }
+        \\# A server is listening once it says so, not after a guess at how long python3 takes to start;
+        \\# one that never does fails the test with what it said (on stdout too, for a script whose
+        \\# stderr is not shown).
+        \\ready() { for i in $(seq 600); do grep -q listening "$1" 2>/dev/null && return; sleep 0.1; done; m="the server never listened: $(cat "$1")"; echo "$m"; echo "$m" >&2; exit 1; }
         \\ip netns exec zrt-a-$sfx python3 $d/server.py >$d/a.log 2>&1 &
         \\ip netns exec zrt-b-$sfx python3 $d/server.py >$d/b.log 2>&1 &
-        \\sleep 1
+        \\ready $d/a.log && ready $d/b.log
         \\echo "before a=$(python3 $d/try.py 10.211.1.3 3000) b=$(python3 $d/try.py 10.211.1.4 3000)"
         \\echo "foreign_before $(foreign) a_on_before $(a_on)"
         \\python3 $d/listen.py zr0 02aa00000001 3 > $d/up.out &

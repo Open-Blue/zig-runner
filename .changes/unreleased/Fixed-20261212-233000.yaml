@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'Three native nft tests wait for their test server to say it is listening before the first connection, rather than starting it in the background and connecting at once (or after a second): one failed on a pull request when the connection came first and was refused.'
+time: 2026-12-12T23:30:00.000000000-05:00
