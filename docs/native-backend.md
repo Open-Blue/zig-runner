@@ -645,10 +645,11 @@ URL, heredocs, `SHELL`, `--chown`, `--chmod`, `--link`, `FROM scratch`, `FROM --
 runner's own, and a `RUN` as a non-root `USER` on a root runner. That RUN runs as the user's ids
 and supplementary groups from the image's /etc/passwd and /etc/group as the layers below it have
 them, with its home; a user the image lacks fails the RUN with why. A rootless runner's job has one
-id, so it refuses such a RUN. `ADD` of a context file that is a tar (plain, gzip, zstd or xz, told
-by its content as Docker tells it, not its name) unpacks it into the destination with the image
+id, so it refuses such a RUN. `ADD` of a context file that is a tar (plain, gzip or zstd, told by
+its content as Docker tells it, not its name) unpacks it into the destination with the image
 layers' extractor: its modes, and on a root runner its owners, and a `.wh.` name is a file. A file
-that is no tar is copied. Not: `ADD` of a bzip2 archive, `ADD --chown`/`--chmod` of an archive,
+that is no tar is copied. Not: `ADD` of an xz or bzip2 archive (Zig's xz decoder holds a whole
+block in memory, and there is no bzip2 one), `ADD --chown`/`--chmod` of an archive,
 `ADD` of a git repository, `ONBUILD`,
 `RUN --mount`/`--network`, `COPY --parents`/`--exclude`, a heredoc script that starts `#!`, an
 escape directive other than `\`, another platform. Those fail the job; closing them is stage 1c of

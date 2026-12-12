@@ -28,7 +28,7 @@
 //! two stages, is one set of layers in the store; the layers hold no timestamps of the build.
 //!
 //! What it refuses, with the reason, so the action fails as a build that cannot run would:
-//! `ADD` of a bzip2 archive or of a git repository, `ONBUILD`, `FROM` for another
+//! `ADD` of an xz or bzip2 archive or of a git repository, `ONBUILD`, `FROM` for another
 //! platform, `RUN` with `--mount`, `--network` or `--security`, `COPY` with `--parents` or
 //! `--exclude`, a heredoc script with a `#!` line, and an escape directive other than `\`.
 //! Metadata Docker records but a Docker action never uses (`EXPOSE`, `VOLUME`, `STOPSIGNAL`, `HEALTHCHECK`, `MAINTAINER`) is accepted and ignored.
@@ -379,7 +379,7 @@ pub const Copy = struct {
     /// `--chmod` (null to keep the source's).
     chown: []const u8,
     chmod: ?u32,
-    /// An `ADD` of the context's files: one that is a tar (plain, gzip, zstd or xz, by its content,
+    /// An `ADD` of the context's files: one that is a tar (plain, gzip or zstd, by its content,
     /// as Docker tells one) is unpacked into the destination instead of copied (`Copier.unpack`).
     unpack: bool = false,
 };
@@ -1332,11 +1332,14 @@ pub const Sources = struct {
     /// stored under its key salted with this build's own, so a later build does not take it
     /// either: what a RUN fetches is fetched again.
     no_cache: bool = false,
+    /// Set when whoever asked for the build is gone: no step starts after it is.
+    stop: ?*const std.atomic.Value(bool) = null,
 };
 
 pub const Failed = struct {
     line: u32,
-    what: enum { run, copy, workdir },
+    /// `stopped`: `Sources.stop` was set before the step on `line` began.
+    what: enum { run, copy, workdir, stopped },
     /// The `RUN`'s exit code.
     code: i32 = 0,
     /// What the `COPY` could not do.
@@ -1422,6 +1425,7 @@ const Builder = struct {
         }
         for (st.steps) |step| {
             if (step.op == .none) continue;
+            if (b.src.stop) |s| if (s.load(.acquire)) return .{ .failed = .{ .line = step.line, .what = .stopped } };
             const key = try b.storeKey(&step.key);
             if (b.salt == null) {
                 if (try b.store.get(arena, io, key)) |layer| {
@@ -1513,11 +1517,13 @@ const Builder = struct {
 
 const Owner = struct { uid: u32, gid: u32 };
 
-/// What a file's first bytes are, as Docker's `ADD` tells: a tar, plain or compressed (gzip, zstd,
-/// xz), its first header read and its checksum right; bzip2, which is not read here; or no
-/// archive. An empty tar is no archive, as for Docker.
-fn archiveKind(gpa: Allocator, head: []const u8) !enum { tar, bzip2, no } {
+/// What a file's first bytes are, as Docker's `ADD` tells: a tar, plain or compressed (gzip,
+/// zstd), its first header read and its checksum right; xz or bzip2, which Docker unpacks and the
+/// runner does not yet (`oci_layer.Error.UnsupportedCompression`); or no archive. An empty tar is
+/// no archive, as for Docker.
+fn archiveKind(gpa: Allocator, head: []const u8) !enum { tar, xz, bzip2, no } {
     if (std.mem.startsWith(u8, head, "BZh")) return .bzip2;
+    if (std.mem.startsWith(u8, head, oci_layer.xz_magic)) return .xz;
     var hdr: [512]u8 = undefined;
     var in: std.Io.Reader = .fixed(head);
     if (std.mem.startsWith(u8, head, "\x1f\x8b")) {
@@ -1527,10 +1533,6 @@ fn archiveKind(gpa: Allocator, head: []const u8) !enum { tar, bzip2, no } {
     } else if (std.mem.startsWith(u8, head, "\x28\xb5\x2f\xfd")) {
         const d = try zstd.Decompress.create(gpa, &in);
         defer d.destroy();
-        d.reader.readSliceAll(&hdr) catch return .no;
-    } else if (std.mem.startsWith(u8, head, "\xfd7zXZ\x00")) {
-        var d = std.compress.xz.Decompress.init(&in, gpa, try gpa.alloc(u8, 0)) catch return .no;
-        defer d.deinit();
         d.reader.readSliceAll(&hdr) catch return .no;
     } else {
         if (head.len < hdr.len) return .no;
@@ -1629,7 +1631,7 @@ const Copier = struct {
             };
             switch (try archiveKind(gpa, fr.interface.buffered())) {
                 .no => return false,
-                .bzip2 => return c.fail("ADD of {s}: a bzip2 archive is not native yet (gzip, zstd and xz are)", .{name}),
+                .bzip2, .xz => |k| return c.fail("ADD of {s}: a {t} archive is not native yet (plain, gzip and zstd are)", .{ name, k }),
                 .tar => {},
             }
         }
@@ -2475,6 +2477,7 @@ const Harness = struct {
         target: []const u8 = "",
         no_cache: bool = false,
         layers: []const []const u8 = &.{},
+        stop: ?*const std.atomic.Value(bool) = null,
     }) !Built {
         const arena = h.arena;
         const view = try testView(arena, h.tmp, "ctx");
@@ -2486,6 +2489,7 @@ const Harness = struct {
             .context = view,
             .opaque_xattr = "user.overlay.opaque",
             .no_cache = o.no_cache,
+            .stop = o.stop,
         });
     }
 };
@@ -2811,10 +2815,29 @@ test "archiveKind: a tar by its first header's checksum, an empty one none, bzip
     bad[0] ^= 1;
     try std.testing.expect(!tarHeader(&bad));
     try std.testing.expectEqual(.no, try archiveKind(std.testing.allocator, "hello"));
-    try std.testing.expectEqual(.tar, try archiveKind(std.testing.allocator, &oci_layer.test_xz));
+    try std.testing.expectEqual(.xz, try archiveKind(std.testing.allocator, "\xfd7zXZ\x00\x00\x01"));
     try std.testing.expectEqual(.tar, try archiveKind(std.testing.allocator, &oci_layer.test_gzip));
     try std.testing.expectEqual(.tar, try archiveKind(std.testing.allocator, &oci_layer.test_zstd));
     try std.testing.expectEqual(.bzip2, try archiveKind(std.testing.allocator, "BZh91AY&SY"));
+}
+
+test "build: once stopped, no step starts, and the build says which line it stopped at" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var held: std.ArrayList(std.Io.File) = .empty;
+    defer for (held.items) |f| f.close(io);
+    var h = try Harness.init(arena, &tmp, &held);
+    try plant(&tmp, "ctx", &.{.{ "f", "f" }});
+    var stop: std.atomic.Value(bool) = .init(true);
+    var rec: Recorder = .{ .arena = arena };
+    const failed = (try h.runWith("FROM alpine\nRUN one\nCOPY f /f", &rec, .{ .stop = &stop })).failed;
+    try std.testing.expect(failed.what == .stopped);
+    try std.testing.expectEqual(@as(u32, 2), failed.line);
+    try std.testing.expectEqual(@as(usize, 0), rec.runs.items.len);
 }
 
 test "build: a stage that continues another, and an identical prefix is one set of layers" {

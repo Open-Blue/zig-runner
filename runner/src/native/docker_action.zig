@@ -385,15 +385,15 @@ const Build = @FieldType(Exec.DockerRun.Image, "build");
 /// is no host path), in the job's own layers at the action's place (`bd.path`), where its files
 /// are as the steps before left them. Looked into through no symlink, as a view the builder
 /// reads its sources and the Dockerfile through. Null when it is no directory of the action.
-fn openContext(b: *Backend, bd: Build) !?*layer_view.View {
+fn openContext(b: *Backend, arena: Allocator, bd: Build) !?*layer_view.View {
     var parts = std.mem.tokenizeScalar(u8, bd.context, '/');
     while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return null;
     if (std.fs.path.isAbsolutePosix(bd.dir))
-        return layer_view.View.open(b.arena, b.io, &.{bd.dir}, bd.context, b.opaqueXattr());
+        return layer_view.View.open(arena, b.io, &.{bd.dir}, bd.context, b.opaqueXattr());
     var at = std.mem.tokenizeScalar(u8, bd.path, '/');
     while (at.next()) |part| if (std.mem.eql(u8, part, "..")) return null;
-    const base = try std.fmt.allocPrint(b.arena, "{s}/{s}", .{ bd.path, bd.context });
-    return layer_view.View.open(b.arena, b.io, try b.jobLayers(b.arena), base, b.opaqueXattr());
+    const base = try std.fmt.allocPrint(arena, "{s}/{s}", .{ bd.path, bd.context });
+    return layer_view.View.open(arena, b.io, try b.jobLayers(arena), base, b.opaqueXattr());
 }
 
 /// What a build's base image is, for its keys (`dockerfile.fromKey`): its reference only names it,
@@ -414,11 +414,19 @@ const Planning = struct {
     /// The job's own images (`docker_images.zig`), looked up first: an API build's `FROM` takes an
     /// image the job built. Null for a Docker action's.
     index: ?*docker_images.Index = null,
+    /// An API build's `BuildOptions.Api.stop`: no image is pulled and no URL fetched once it is set.
+    stop: ?*const std.atomic.Value(bool) = null,
+
     /// The context to read the sources' content from; null when `digests` is not wanted.
     context: ?*layer_view.View,
     digests: bool,
     bases_iface: dockerfile.Bases = .{ .resolveFn = resolve },
     context_iface: dockerfile.Context = .{ .digestFn = digest, .fetchFn = fetch },
+
+    fn stopped(p: *const Planning) bool {
+        const s = p.stop orelse return false;
+        return s.load(.acquire);
+    }
 
     fn bases(p: *Planning) *dockerfile.Bases {
         return &p.bases_iface;
@@ -427,8 +435,13 @@ const Planning = struct {
     fn resolve(iface: *dockerfile.Bases, arena: Allocator, ref: []const u8, why: *[]const u8) anyerror!?dockerfile.BaseImage {
         const p: *Planning = @fieldParentPtr("bases_iface", iface);
         const b = p.b;
+        if (p.stopped()) {
+            why.* = stopped_why;
+            return null;
+        }
         if (p.index) |x| if (try jobImage(arena, x, ref)) |i| return i;
-        switch (try find(arena, b.gpa, b.io, b.images_dir, b.store_cfg.root, ref, b.image_tag_ttl_s, &b.held)) {
+        // In the job's arena: a pull's lock is the job's (`Backend.held`), and so is the store's state.
+        switch (try find(b.arena, b.gpa, b.io, b.images_dir, b.store_cfg.root, ref, b.image_tag_ttl_s, &b.held)) {
             .image => |i| return .{ .config = i, .id = if (p.digests) try baseId(arena, b.io, i) else "" },
             .missing => |w| {
                 why.* = w;
@@ -451,6 +464,10 @@ const Planning = struct {
     fn fetch(i: *dockerfile.Context, arena: Allocator, url: []const u8) anyerror!dockerfile.Fetched {
         const p: *Planning = @fieldParentPtr("context_iface", i);
         if (!p.digests) return .{ .file = "", .digest = @splat('0') };
+        if (p.stopped()) {
+            i.fetch_why = stopped_why;
+            return error.Stopped;
+        }
         // The URL is the action repository's, which the job does not trust: the host's own services
         // (loopback), cloud metadata (link-local) and, unless allowed, its private network are not
         // fetched, whatever form the address is written in or a redirect leads to.
@@ -472,6 +489,8 @@ const Planning = struct {
         return .{ .file = file, .digest = hex };
     }
 };
+
+const stopped_why = "the build was stopped: the step that asked for it has ended";
 
 /// The image `ref` names in the job's own, as a base: its layers, its ID what it is. Null when the
 /// job has none by that name (the native store is looked in then, as Docker looks in its own).
@@ -594,11 +613,11 @@ const max_add_bytes = 256 << 20;
 /// The Dockerfile of `bd` read from `context` and planned, with the base images from the native
 /// store, the sources' content and the images' identity keyed (a build).
 fn planBuild(b: *Backend, bd: Build, context: *layer_view.View, o: BuildOptions, why: *[]const u8) !dockerfile.Plan {
-    const arena = b.arena;
+    const arena = o.arenaOf(b);
     const df = (try context.resolve(bd.dockerfile, true)) orelse return error.NoDockerfile;
     if (df.kind != .file) return error.NoDockerfile;
     const text = try df.parent().readFileAlloc(b.io, df.name, arena, .limited(max_dockerfile));
-    try ignoreFiles(b, bd, context, o.api == null);
+    try ignoreFiles(b, arena, bd, context, o.api == null);
     return planText(b, text, context, o, why);
 }
 
@@ -607,8 +626,7 @@ fn planBuild(b: *Backend, bd: Build, context: *layer_view.View, o: BuildOptions,
 /// own `.git`, which GitHub's copy of the action has not (`action_git`; a context a client sent
 /// has the `.git` it sent). Set on the view once the Dockerfile, which is always the builder's to
 /// read, has been read through it.
-fn ignoreFiles(b: *Backend, bd: Build, context: *layer_view.View, action_git: bool) !void {
-    const arena = b.arena;
+fn ignoreFiles(b: *Backend, arena: Allocator, bd: Build, context: *layer_view.View, action_git: bool) !void {
     var text: []const u8 = "";
     const specific = try std.fmt.allocPrint(arena, "{s}.dockerignore", .{bd.dockerfile});
     for ([_][]const u8{ specific, ".dockerignore" }) |name| {
@@ -630,7 +648,7 @@ const max_dockerfile = 1 << 20;
 /// keyed); without, only whether it can be built, with fixed keys and nothing downloaded.
 /// Refused, `why` says why.
 fn planText(b: *Backend, text: []const u8, context: ?*layer_view.View, o: BuildOptions, why: *[]const u8) !dockerfile.Plan {
-    const arena = b.arena;
+    const arena = o.arenaOf(b);
     const digests = context != null;
     const ins = switch (try dockerfile.parse(arena, text)) {
         .ok => |i| i,
@@ -639,7 +657,13 @@ fn planText(b: *Backend, text: []const u8, context: ?*layer_view.View, o: BuildO
             return error.Refused;
         },
     };
-    var planning: Planning = .{ .b = b, .context = context, .digests = digests, .index = if (o.api) |api| api.images else null };
+    var planning: Planning = .{
+        .b = b,
+        .context = context,
+        .digests = digests,
+        .index = if (o.api) |api| api.images else null,
+        .stop = if (o.api) |api| api.stop else null,
+    };
     const p = switch (try dockerfile.planTarget(arena, ins, planning.bases(), o.build_args, planning.ctx(), o.target)) {
         .ok => |p| p,
         .refused => |r| {
@@ -668,7 +692,7 @@ fn planText(b: *Backend, text: []const u8, context: ?*layer_view.View, o: BuildO
 /// Why the Dockerfile action `label` cannot be built natively, or null (`actions.preload`).
 pub fn buildReason(b: *Backend, bd: Build, label: []const u8) !?[]const u8 {
     const arena = b.arena;
-    const ctx = (try openContext(b, bd)) orelse return try std.fmt.allocPrint(
+    const ctx = (try openContext(b, arena, bd)) orelse return try std.fmt.allocPrint(
         arena,
         "the build context {s} of {s} is not a directory of the action",
         .{ bd.context, label },
@@ -718,7 +742,18 @@ pub const BuildOptions = struct {
         out: sandbox.Output,
         /// The job's own images, which its `FROM` and `COPY --from` may name.
         images: *docker_images.Index,
+        /// Set when the step that asked has ended: nothing more is pulled, downloaded or built.
+        stop: *const std.atomic.Value(bool),
+        /// The build's own arena, freed when it returns: what it reads, plans, downloads and
+        /// copies is not the job's to keep (a job builds as often as it likes). The store's state,
+        /// the locks it holds for the job and a pulled image's are the job's (`layers.Store.job_arena`).
+        arena: Allocator,
     };
+
+    /// Where the build allocates: its own arena, or the job's.
+    fn arenaOf(o: BuildOptions, b: *Backend) Allocator {
+        return if (o.api) |api| api.arena else b.arena;
+    }
 };
 
 /// A Dockerfile action's image, built natively on its base from the image store: each
@@ -730,8 +765,8 @@ pub fn buildImage(b: *Backend, bd: Build) !Built {
 
 /// `buildImage` with `docker build`'s options (`BuildOptions`).
 pub fn buildImageWith(b: *Backend, bd: Build, o: BuildOptions) !Built {
-    const arena = b.arena;
-    const ctx = (try openContext(b, bd)) orelse return .{ .failed = "the build context is " ++
+    const arena = o.arenaOf(b);
+    const ctx = (try openContext(b, arena, bd)) orelse return .{ .failed = "the build context is " ++
         "not a directory of the action" };
     defer ctx.close();
     var why: []const u8 = "";
@@ -745,6 +780,7 @@ pub fn buildImageWith(b: *Backend, bd: Build, o: BuildOptions) !Built {
         .dir = b.dir,
         .store = b.store_cfg,
         .held = &b.held,
+        .job_arena = b.arena,
         .scope = b.scope,
         .userns = @tagName(b.how.userns),
     };
@@ -753,12 +789,14 @@ pub fn buildImageWith(b: *Backend, bd: Build, o: BuildOptions) !Built {
         .context = ctx,
         .opaque_xattr = b.opaqueXattr(),
         .no_cache = o.no_cache,
+        .stop = if (o.api) |api| api.stop else null,
     })) {
         .ok => |built| if (built.lowers.len == 0)
             .{ .failed = "the Dockerfile builds an image with no files" }
         else
             .{ .image = .{ .lowers = built.lowers, .config = built.config } },
         .failed => |f| switch (f.what) {
+            .stopped => .{ .failed = stopped_why },
             .copy => .{ .failed = try std.fmt.allocPrint(arena, "the COPY on line {d}: {s}", .{ f.line, f.why }) },
             .workdir => .{ .failed = try std.fmt.allocPrint(arena, "the WORKDIR on line {d}: {s}", .{ f.line, f.why }) },
             .run => .{ .failed = if (runner.failure.len > 0)
@@ -840,8 +878,7 @@ const BuildRunner = struct {
         r.last = .{ .arena = arena };
         var out = r.last.output();
         if (r.api) |api| {
-            const shown = if (op.argv.len > 0) op.argv[op.argv.len - 1] else "";
-            const line = try std.fmt.allocPrint(arena, "RUN {s}\n", .{shown});
+            const line = try std.fmt.allocPrint(arena, "RUN {s}\n", .{try shownArgv(arena, op.argv)});
             api.out.chunkFn(api.out.ptr, line);
             r.tee = .{ .a = out, .b = api.out };
             out = r.tee.output();
@@ -878,6 +915,19 @@ const BuildRunner = struct {
         return ended.code;
     }
 };
+
+/// A RUN as its progress shows it: a shell form's script, an exec form as its JSON array.
+fn shownArgv(arena: Allocator, argv: []const []const u8) ![]const u8 {
+    if (argv.len == 3 and std.mem.eql(u8, argv[1], "-c")) return argv[2];
+    return std.json.Stringify.valueAlloc(arena, argv, .{});
+}
+
+test "a RUN's progress shows its script, or its exec form whole" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    try std.testing.expectEqualStrings("make all", try shownArgv(a.allocator(), &.{ "/bin/sh", "-c", "make all" }));
+    try std.testing.expectEqualStrings("[\"apk\",\"add\",\"git\"]", try shownArgv(a.allocator(), &.{ "apk", "add", "git" }));
+}
 
 /// The action's environment, as GitHub's `docker run` gives its command: the image's `ENV`,
 /// GitHub's default variables with GITHUB_WORKSPACE at /github/workspace, the job's, step's and

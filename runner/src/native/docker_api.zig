@@ -112,8 +112,9 @@ pub const BuildRequest = struct {
     pub const Arg = struct { name: []const u8, value: []const u8 };
 };
 
-/// Where a build says how it goes: each text is one of Docker's `{"stream": ...}` messages
-/// (`Step 1/3 : FROM alpine`, a RUN's output), shown by the CLI as it comes.
+/// Where a build says how it goes: each text is one of Docker's `{"stream": ...}` messages (the
+/// native builder's are each RUN it runs, `RUN <script>`, and its output; a layer taken from the
+/// store says nothing), shown by the CLI as it comes.
 pub const Progress = struct {
     ptr: *anyopaque,
     sayFn: *const fn (ptr: *anyopaque, text: []const u8) void,
@@ -1023,7 +1024,12 @@ fn serveBuild(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, query: []c
     };
     if (answered) |answer| {
         // Refused before or while its body came: answered, and what is left of the body dropped.
-        if (answer.status != 0 and answer.status != 500) s.bump("refused");
+        // Counted as `serve` counts any other answer: an option not served is `unsupported`.
+        switch (answer.status) {
+            501 => s.bump("unsupported"),
+            400...499 => s.bump("refused"),
+            else => {},
+        }
         if (reply(s, fd, a, 400, answer, false, false) and has_body) drain(s, fd, s.cfg.limits);
     }
 }
@@ -1068,6 +1074,14 @@ fn buildOf(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, query: []cons
     var stream: BuildStream = .{ .s = s, .fd = fd };
     defer stream.deinit();
     if (!stream.begin()) return null;
+    // From here the answer is the stream: whatever fails is said in it, never a second answer.
+    streamBuild(s, a, &stream, p, dir_path) catch |e|
+        stream.fail(if (e == error.OutOfMemory) "the runner ran out of memory for this build" else @errorName(e));
+    return stream.end();
+}
+
+/// The build run, and its image recorded and tagged, said on the stream `begin` started.
+fn streamBuild(s: *Server, a: Allocator, stream: *BuildStream, p: anytype, dir_path: []const u8) !void {
     const builder = s.cfg.builder.?;
     const built = builder.buildFn(builder.ptr, a, .{
         .context = dir_path,
@@ -1081,21 +1095,20 @@ fn buildOf(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, query: []cons
         .image => |img| {
             if (s.images.put(img, null)) |_| {} else |e| {
                 stream.fail(if (e == error.Full) "this job's images are at their limit: remove some first" else @errorName(e));
-                return stream.end();
+                return;
             }
             stream.send(.{ .aux = .{ .ID = img.id } });
             stream.say(try std.fmt.allocPrint(a, "Successfully built {s}\n", .{docker_images.short(img.id)}));
             for (p.tags) |t| {
                 _ = s.images.put(img, t) catch |e| {
                     stream.fail(try std.fmt.allocPrint(a, "tagging {s}: {t}", .{ t, e }));
-                    return stream.end();
+                    return;
                 };
                 stream.say(try std.fmt.allocPrint(a, "Successfully tagged {s}\n", .{t}));
             }
             _ = s.counters.built.fetchAdd(1, .acq_rel);
         },
     }
-    return stream.end();
 }
 
 const BuildParams = union(enum) {
@@ -1165,7 +1178,12 @@ fn buildParams(a: Allocator, query: []const u8) !BuildParams {
                 return .{ .refused = .{ .status = 501, .message = try std.fmt.allocPrint(a, "not supported by zig-runner yet: a build's --network {s}", .{try cleanText(a, value, 64)}) } };
         }
     }
-    if (std.mem.indexOf(u8, dockerfile, "..") != null or std.fs.path.isAbsolutePosix(dockerfile))
+    // A `..` component, not `..` in a name (`Dockerfile..ci`), climbs out.
+    var parts = std.mem.tokenizeScalar(u8, dockerfile, '/');
+    const climbs = while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) break true;
+    } else false;
+    if (climbs or std.fs.path.isAbsolutePosix(dockerfile))
         return .{ .refused = .{ .status = 400, .message = "the Dockerfile must be a path inside the build context" } };
     return .{ .ok = .{ .tags = tags.items, .dockerfile = dockerfile, .args = args.items, .target = target, .no_cache = no_cache } };
 }
@@ -2261,6 +2279,11 @@ test "docker api: a build refused before it starts: bad tags, options not served
     const st = f.finish();
     try testing.expectEqual(0, fb.calls);
     try testing.expectEqual(0, st.built);
+    // The options not served are counted as such, not as the client's errors.
+    try testing.expectEqual(3, st.unsupported);
+    // `..` in a name is no `..` component.
+    try testing.expect(try buildParams(a, "dockerfile=ci%2FDockerfile..prod") == .ok);
+    try testing.expect(try buildParams(a, "dockerfile=ci%2F..%2F..%2FDockerfile") == .refused);
 }
 
 test "docker api: BuildKit's endpoints get the hint, the classic /build says stage 1b" {
