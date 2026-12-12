@@ -12602,8 +12602,14 @@ test "native docker api: a step's docker build is built by the runner, its RUN w
         \\curl -sS --max-time 120 --unix-socket /var/run/docker.sock -X POST -H 'Content-Type: application/x-tar' \
         \\  --data-binary @/tmp/ctx.tar 'http://localhost/v1.45/build?t=mine:1&buildargs=%7B%22WHO%22%3A%22zr%22%7D'
     ;
+    // The job's own image as a base, and as a COPY's source.
     const later =
         \\echo "inspect: $(curl -sS --max-time 10 --unix-socket /var/run/docker.sock http://localhost/v1.45/images/mine:1/json)"
+        \\mkdir -p /tmp/ctx2 && cd /tmp/ctx2
+        \\printf 'FROM mine:1\nCOPY --from=mine:1 /built /copied\nRUN echo "derived: $(cat /built /copied /app/run | tr "\\n" " ")"\n' > Dockerfile
+        \\tar -cf /tmp/ctx2.tar -C /tmp/ctx2 .
+        \\curl -sS --max-time 120 --unix-socket /var/run/docker.sock -X POST -H 'Content-Type: application/x-tar' \
+        \\  --data-binary @/tmp/ctx2.tar 'http://localhost/v1.45/build?t=derived:1'
     ;
     // The docker CLI's own, when the host has one (CI's runners do): what a workflow runs.
     const cli =
@@ -12627,11 +12633,13 @@ test "native docker api: a step's docker build is built by the runner, its RUN w
         "inspect: {\"Id\":\"sha256:",
         "\"Cmd\":[\"/app/run\"]",
         "\"RepoTags\":[\"mine:1\"]",
+        "derived: built for zr built for zr hi ",
+        "Successfully tagged derived:1",
     });
     if (std.mem.indexOf(u8, got.text, "cli: none") == null) try expectAll(got.text, &.{
         "built for cli",
         "Successfully tagged cli:1",
-        "listed: cli:1 mine:1 ",
+        "listed: cli:1 derived:1 mine:1 ",
         "cmd: [\"/app/run\"]",
     });
 }

@@ -380,7 +380,8 @@ pub const Copy = struct {
 
 /// Where a `COPY`'s path sources are: the build's context, the filesystem a stage built, or an
 /// image's (`COPY --from=alpine:3.22`).
-pub const From = union(enum) { context, stage: u32, rootfs: []const u8 };
+/// An image's is its layers, top first (`BaseImage.layersOf`).
+pub const From = union(enum) { context, stage: u32, rootfs: []const []const u8 };
 
 pub const Source = union(enum) {
     /// A path, or a pattern (`*`, `?`, `[a-z]`), in the tree copied from; relative, or absolute
@@ -395,8 +396,8 @@ pub const Source = union(enum) {
 
 /// What a stage starts from.
 pub const Base = union(enum) {
-    /// An image's filesystem, a directory (`images.Image.rootfs`).
-    image: struct { ref: []const u8, rootfs: []const u8 },
+    /// An image's filesystem: its layers, top first (`BaseImage.layersOf`).
+    image: struct { ref: []const u8, layers: []const []const u8 },
     /// The result of an earlier stage (`FROM build`).
     stage: u32,
     /// Nothing (`FROM scratch`).
@@ -428,10 +429,20 @@ pub const Planned = union(enum) { ok: Plan, refused: Refusal };
 
 /// An image the build starts from or copies from.
 pub const BaseImage = struct {
-    /// Its config (`rootfs` is its filesystem's directory).
+    /// Its config (`rootfs` is its filesystem's directory, unless it has `layers`).
     config: images.Image,
     /// What the image is, in every key it makes (`docker_action.baseId`), or "" to plan without.
     id: []const u8,
+    /// Its filesystem as layers, top first, for an image that is more than one directory (one the
+    /// job's Docker API built); empty for `config.rootfs` alone.
+    layers: []const []const u8 = &.{},
+
+    pub fn layersOf(i: BaseImage, arena: Allocator) ![]const []const u8 {
+        if (i.layers.len > 0) return i.layers;
+        const one = try arena.alloc([]const u8, 1);
+        one[0] = i.config.rootfs;
+        return one;
+    }
 };
 
 /// An interface an implementation embeds as a field and recovers itself from with `@fieldParentPtr`.
@@ -669,7 +680,7 @@ const Planner = struct {
             var why: []const u8 = "";
             const img = (try p.bases.resolveFn(p.bases, arena, from.image, &why)) orelse
                 return p.refuse(from_ins.line, why);
-            base = .{ .image = .{ .ref = from.image, .rootfs = img.config.rootfs } };
+            base = .{ .image = .{ .ref = from.image, .layers = try img.layersOf(arena) } };
             st = .{
                 .cfg = img.config,
                 .key = fromKey(try images.normalize(arena, from.image), img.id, null),
@@ -858,7 +869,7 @@ const Planner = struct {
                 var why: []const u8 = "";
                 const img = (try p.bases.resolveFn(p.bases, arena, name, &why)) orelse
                     return p.refuse(ins.line, why);
-                from = .{ .rootfs = img.config.rootfs };
+                from = .{ .rootfs = try img.layersOf(arena) };
                 base_reads = img.id;
                 from_id = try images.normalize(arena, name);
             }
@@ -1401,7 +1412,7 @@ const Builder = struct {
         std.debug.assert(st.needed);
         var stack: std.ArrayList([]const u8) = .empty;
         switch (st.base) {
-            .image => |im| try stack.append(arena, im.rootfs),
+            .image => |im| try stack.appendSlice(arena, im.layers),
             .stage => |parent| switch (try b.stage(parent)) {
                 .ok => |l| try stack.appendSlice(arena, l),
                 .failed => |f| return .{ .failed = f },
@@ -1485,7 +1496,7 @@ const Builder = struct {
                 .ok => |l| try View.open(arena, b.io, l, "", b.src.opaque_xattr),
                 .failed => |f| return f,
             },
-            .rootfs => |r| try View.open(arena, b.io, &.{r}, "", b.src.opaque_xattr),
+            .rootfs => |r| try View.open(arena, b.io, r, "", b.src.opaque_xattr),
         };
         defer if (c.from != .context) if (src) |s| s.close();
         var layer = try std.Io.Dir.cwd().openDir(b.io, upper, .{});
@@ -1784,6 +1795,8 @@ const Copier = struct {
 const FixedBases = struct {
     config: images.Image = .{ .rootfs = "" },
     id: []const u8 = "base",
+    /// The image's layers, for one of more than its rootfs.
+    layers: []const []const u8 = &.{},
     /// The references asked for, in order.
     asked: std.ArrayList([]const u8) = .empty,
     arena: Allocator,
@@ -1801,7 +1814,7 @@ const FixedBases = struct {
             why.* = "the image missing could not be pulled";
             return null;
         }
-        return .{ .config = f.config, .id = f.id };
+        return .{ .config = f.config, .id = f.id, .layers = f.layers };
     }
 };
 
@@ -2377,11 +2390,16 @@ const Harness = struct {
     }
 
     /// `run`, with `docker build`'s `--target` and `--no-cache`.
-    fn runWith(h: *Harness, text: []const u8, rec: *Recorder, o: struct { target: []const u8 = "", no_cache: bool = false }) !Built {
+    fn runWith(h: *Harness, text: []const u8, rec: *Recorder, o: struct {
+        target: []const u8 = "",
+        no_cache: bool = false,
+        layers: []const []const u8 = &.{},
+    }) !Built {
         const arena = h.arena;
         const view = try testView(arena, h.tmp, "ctx");
         var c: Ctx = .{ .view = view };
         var fb = h.base();
+        fb.layers = o.layers;
         const p = (try planTarget(arena, (try parse(arena, text)).ok, fb.bases(), &.{}, &c.iface, o.target)).ok;
         return build(arena, std.testing.io, p, h.store, rec.runner(), .{
             .context = view,
@@ -2621,6 +2639,30 @@ test "build: --target builds the stage it names and what that stage needs, and -
     const refused = try planTarget(arena, (try parse(arena, text)).ok, f2.bases(), &.{}, c.context(), "nope");
     try std.testing.expectEqualStrings("failed to reach build target nope in Dockerfile", refused.refused.why);
     try std.testing.expectEqual(@as(u32, 1), refused.refused.line);
+}
+
+test "build: an image of layers (one the job built) is a base and a COPY --from source, its top layer over the others" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var held: std.ArrayList(std.Io.File) = .empty;
+    defer for (held.items) |f| f.close(io);
+    var h = try Harness.init(arena, &tmp, &held);
+    try plant(&tmp, "ctx", &.{.{ "f", "f" }});
+    try plant(&tmp, "rootfs", &.{ .{ "etc/os", "base" }, .{ "etc/which", "bottom" } });
+    try plant(&tmp, "top", &.{ .{ "app", "app" }, .{ "etc/which", "top" } });
+    const stack: []const []const u8 = &.{ h.path("top"), h.path("rootfs") };
+    var rec: Recorder = .{ .arena = arena };
+    const built = (try h.runWith("FROM job/built:1\nCOPY f /f\nCOPY --from=job/built:1 /etc/which /copied\n", &rec, .{ .layers = stack })).ok;
+    // Its own two layers on the image's two.
+    try std.testing.expectEqual(@as(usize, 4), built.lowers.len);
+    try expectFile(arena, built.lowers, "app", "app");
+    try expectFile(arena, built.lowers, "etc/os", "base");
+    try expectFile(arena, built.lowers, "etc/which", "top");
+    try expectFile(arena, built.lowers, "copied", "top");
 }
 
 test "build: a stage that continues another, and an identical prefix is one set of layers" {

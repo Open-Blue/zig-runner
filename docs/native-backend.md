@@ -700,7 +700,8 @@ tags, submodules or LFS content, as with actions/checkout without git.
   for another architecture, `--network` other than the default, and the other options the classic
   builder has are refused before the context is read. Each RUN's output streams back as the build's
   progress; layers go to the native store, keyed as a Dockerfile action's are, so a second build
-  reuses them. `FROM` takes images in the native store; an image the job built is not one yet.
+  reuses them. `FROM` and `COPY --from` take the job's own images first (an image an earlier
+  build made, as its layers), then the native store's.
 - **A build runs during the step that asked for it**, on the API's thread, while the job thread
   waits on the step. It uses none of what the step does: its own stop handle, its own overlay
   directories, and no Docker socket in its RUNs. Builds run one at a time. When the step ends, what
