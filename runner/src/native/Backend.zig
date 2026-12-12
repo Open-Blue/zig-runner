@@ -12594,7 +12594,9 @@ test "native docker api: a step's docker build is built by the runner, its RUN w
     try std.testing.expect(got.res.succeeded);
     try expectAll(got.text, &.{
         "{\"stream\":\"RUN echo \\\"built for $WHO\\\"",
-        "{\"stream\":\"built for zr\\n\"}",
+        // The RUN's lines, in however many stream messages its pipe gave them: two writes are one
+        // read or two by the machine's timing.
+        "built for zr\\n",
         "no-socket-in-run",
         "{\"aux\":{\"ID\":\"sha256:",
         "Successfully tagged mine:1",
