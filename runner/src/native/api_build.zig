@@ -9,7 +9,9 @@
 //!   thread waits on that sandbox (`Backend.runIn`). Then the job thread does nothing with the
 //!   Backend but write the step's output (into its arena, which is thread-safe). `Builds.open`
 //!   and `close` bracket that wait. A build asked for outside it is refused. When the sandbox
-//!   ends, `close` stops what the build runs and waits for it to return before the job goes on.
+//!   ends, `close` stops the build (its RUN killed, no step, pull or download begun after) and
+//!   waits for it to return before the job goes on. A pull, download or copy already under way
+//!   runs to its own limits first.
 //! - Place. A build uses nothing the step's run does (`Backend.BuildAt`): not its `Running`, its
 //!   overlay's directories (`AU`, `AW`, `AM`, and `AX`, `AC` for its container), or a flatten of
 //!   the job's layers under it. Its RUNs have no Docker socket, because a build asked for from a
@@ -37,6 +39,8 @@ pub const Builds = struct {
     one: std.Io.Mutex = .init,
     /// What the build running runs now; stopped for good by `close`.
     running: sandbox.Running = .{},
+    /// Set by `close`: the build pulls, downloads and builds nothing more (`dockerfile.Sources.stop`).
+    stopping: std.atomic.Value(bool) = .init(false),
 
     pub fn builder(x: *Builds) docker_api.Builder {
         return .{ .ptr = x, .buildFn = build };
@@ -48,6 +52,7 @@ pub const Builds = struct {
         defer x.mu.unlock(x.io);
         // No build is inside: the last `close` waited for them all, and none entered since.
         x.running = .{};
+        x.stopping.store(false, .release);
         x.backend = b;
     }
 
@@ -59,6 +64,7 @@ pub const Builds = struct {
             defer x.mu.unlock(x.io);
             x.backend = null;
         }
+        x.stopping.store(true, .release);
         x.running.stop(x.io);
         while (true) {
             x.mu.lockUncancelable(x.io);
@@ -100,6 +106,9 @@ pub const Builds = struct {
         // It may have ended while another build ran.
         if (!x.isOpen()) return .{ .failed = ended };
 
+        // The build's own arena, freed when it returns.
+        var own: std.heap.ArenaAllocator = .init(b.gpa);
+        defer own.deinit();
         const args = try a.alloc(dockerfile.Var, req.args.len);
         for (req.args, args) |from, *to| to.* = .{ .name = from.name, .value = from.value };
         var out: Said = .{ .progress = progress };
@@ -117,10 +126,13 @@ pub const Builds = struct {
                 .out = out.output(),
                 // The server is the job's while a build runs: it stops after the job's last step.
                 .images = &b.docker_api_server.?.images,
+                .stop = &x.stopping,
+                .arena = own.allocator(),
             },
         });
+        // Into the request's arena before the build's goes: the server keeps what it needs.
         return switch (built) {
-            .failed => |why| .{ .failed = if (x.running.wasStopped(x.io)) ended else why },
+            .failed => |why| .{ .failed = if (x.running.wasStopped(x.io)) ended else try a.dupe(u8, why) },
             .image => |img| .{ .image = try imageOf(a, img.lowers, img.config, realMs()) },
         };
     }
@@ -165,18 +177,25 @@ fn imageOf(a: Allocator, lowers: []const []const u8, config: images.Image, creat
     field(&h, config.workdir);
     field(&h, config.user);
     const id = try std.fmt.allocPrint(a, "sha256:{s}", .{&std.fmt.bytesToHex(h.finalResult(), .lower)});
+    // Copied: what the build made is in its own arena, gone when it returns.
     return .{
         .id = id,
         .created_ms = created_ms,
         .config = .{
-            .entrypoint = config.entrypoint,
-            .cmd = config.cmd,
-            .env = config.env,
-            .workdir = config.workdir,
-            .user = config.user,
+            .entrypoint = try dupeAll(a, config.entrypoint),
+            .cmd = try dupeAll(a, config.cmd),
+            .env = try dupeAll(a, config.env),
+            .workdir = try a.dupe(u8, config.workdir),
+            .user = try a.dupe(u8, config.user),
         },
-        .lowers = lowers,
+        .lowers = try dupeAll(a, lowers),
     };
+}
+
+fn dupeAll(a: Allocator, items: []const []const u8) ![]const []const u8 {
+    const out = try a.alloc([]const u8, items.len);
+    for (items, out) |i, *o| o.* = try a.dupe(u8, i);
+    return out;
 }
 
 /// `bytes` into `h`, its length first: no two lists of fields hash alike.

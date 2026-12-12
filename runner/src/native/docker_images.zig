@@ -19,8 +19,10 @@
 //! is `x`). A name without a tag is `:latest`. Digest references (`name@sha256:...`) name no image
 //! here: the index has no digests until push gives them.
 //!
-//! The index is bounded (`max_images`, `max_tags`) and its memory is one arena, freed with it: a
-//! job that floods it is refused, not grown without end.
+//! The index is bounded (`max_images`, `max_tags`) and its memory is one arena, freed with it. An
+//! image or a tag removed is not freed before then, so the arena itself is capped too
+//! (`Index.max_bytes`): a job that floods it, even by tagging and removing in a loop, is refused,
+//! not grown without end.
 
 const std = @import("std");
 
@@ -61,7 +63,8 @@ pub const Image = struct {
     /// When it was built, in milliseconds since the epoch.
     created_ms: i64,
     config: Config,
-    /// Its layers in the native store, lowest first: what a container of it is made of (stage 2).
+    /// Its layers in the native store, top first, the base's rootfs last: what a container of it is
+    /// made of (stage 2).
     lowers: []const []const u8,
 };
 
@@ -90,6 +93,8 @@ pub const Index = struct {
     mu: std.Io.Mutex = .init,
     images: std.ArrayList(*const Image) = .empty,
     tags: std.ArrayList(Tag) = .empty,
+    /// The most the arena holds: what was added, removed or not, since the job began.
+    max_bytes: usize = 16 << 20,
 
     pub fn init(gpa: Allocator, io: std.Io) Index {
         return .{ .io = io, .arena = .init(gpa) };
@@ -118,7 +123,7 @@ pub const Index = struct {
         const kept = for (x.images.items) |have| {
             if (std.mem.eql(u8, have.id, img.id)) break have;
         } else blk: {
-            if (x.images.items.len >= max_images) return error.Full;
+            if (x.images.items.len >= max_images or x.arena.queryCapacity() > x.max_bytes) return error.Full;
             const a = x.arena.allocator();
             const copy = try a.create(Image);
             copy.* = .{
@@ -146,7 +151,7 @@ pub const Index = struct {
             t.image = img;
             return;
         };
-        if (x.tags.items.len >= max_tags) return error.Full;
+        if (x.tags.items.len >= max_tags or x.arena.queryCapacity() > x.max_bytes) return error.Full;
         const a = x.arena.allocator();
         try x.tags.append(a, .{ .name = try a.dupe(u8, name), .image = img });
     }
@@ -516,4 +521,24 @@ test "docker images: the index is bounded" {
     // The same ID again is no new image.
     img.id = "sha256:" ++ repeat("0", 64);
     _ = try x.put(img, "t");
+}
+
+test "docker images: tagging and removing in a loop fills the arena's cap and is refused, never grown past it" {
+    var x: Index = .init(testing.allocator, testing.io);
+    defer x.deinit();
+    x.max_bytes = 64 << 10;
+    var answers: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer answers.deinit();
+    _ = try x.put(testImage('a'), "base");
+    var name: [64]u8 = undefined;
+    var i: usize = 0;
+    const refused = while (i < 100_000) : (i += 1) {
+        const n = try std.fmt.bufPrint(&name, "loop{d}:" ++ repeat("v", 40), .{i});
+        x.tag("base", n, "") catch |e| break e;
+        _ = try x.remove(answers.allocator(), n, false);
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(error.Full, refused);
+    try testing.expect(x.arena.queryCapacity() < 2 * x.max_bytes);
+    // What is there is still answered.
+    _ = try x.inspect(answers.allocator(), "base");
 }

@@ -32,6 +32,9 @@ pub const Store = struct {
     /// Ends `publish`'s wait for its key's lock (`P2Store.lockKey`). That wait is only for another
     /// builder's publish of the same layer, so nothing sets it but the tests.
     stop: *const std.atomic.Value(bool) = &never_stop,
+    /// The job's arena, for the store's own state and `held` when a build allocates in an arena of
+    /// its own (the job's Docker API's): those outlive the build. Null: the caller's is the job's.
+    job_arena: ?Allocator = null,
 
     fn key(s: Store, hex: []const u8) !P2Store.Key {
         var k: P2Store.Key = undefined;
@@ -41,7 +44,8 @@ pub const Store = struct {
     }
 
     /// The layer stored under `key`, held for the job, or null.
-    pub fn get(s: Store, arena: Allocator, io: std.Io, hex: []const u8) !?[]const u8 {
+    pub fn get(s: Store, build_arena: Allocator, io: std.Io, hex: []const u8) !?[]const u8 {
+        const arena = s.job_arena orelse build_arena;
         const hit = (try s.store.open(arena, io, try s.key(hex))) orelse return null;
         try s.held.append(arena, hit.layer.lock);
         return hit.layer.fs;
@@ -65,7 +69,8 @@ pub const Store = struct {
     /// Under the key's lock, as a step's publish is (`Backend.claimKey`): `collect` takes a
     /// `.tmp-` entry whose key's lock is free for a dead runner's and removes it, which, under a
     /// publish, would empty the entry the rename makes visible (proofs/spin/StoreLockingModel.pml).
-    pub fn publish(s: Store, arena: Allocator, io: std.Io, built: []const u8, hex: []const u8) ![]const u8 {
+    pub fn publish(s: Store, build_arena: Allocator, io: std.Io, built: []const u8, hex: []const u8) ![]const u8 {
+        const arena = s.job_arena orelse build_arena;
         const k = try s.key(hex);
         const key_lock = try s.store.lockKey(arena, io, k, s.stop);
         defer key_lock.close(io);
