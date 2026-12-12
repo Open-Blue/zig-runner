@@ -1203,10 +1203,10 @@ test "preload: a JavaScript action or an image not in the store is a reason the 
     try testRepo(arena, &tmp, "js", &.{.{ "action.yml", "runs:\n  using: node20\n  main: index.js\n" }});
     try testRepo(arena, &tmp, "far", &.{.{ "action.yml", "runs:\n  using: docker\n  image: docker://zr-test/other:1\n" }});
     try testRepo(arena, &tmp, "jspre", &.{.{ "action.yml", "runs:\n  using: node24\n  pre: pre.js\n  main: main.js\n" }});
-    // Multi-stage builds are native now; an archive in `ADD` is still not.
+    // Multi-stage builds and `ADD` of an archive are native now; `RUN --network` is still not.
     try testRepo(arena, &tmp, "multi", &.{
         .{ "action.yml", "runs:\n  using: docker\n  image: Dockerfile\n" },
-        .{ "Dockerfile", "FROM scratch\nADD app.tar.gz /\n" },
+        .{ "Dockerfile", "FROM scratch\nRUN --network=none true\n" },
     });
     const Case = struct { step: job_mod.Step, why: ?[]const u8 };
     var local = testStep("");
@@ -1224,7 +1224,7 @@ test "preload: a JavaScript action or an image not in the store is a reason the 
         // Read when its step runs (`loadLocal`), from the workspace the steps before it left.
         .{ .step = local, .why = null },
         .{ .step = usesStep("f", "o", "far", "v1", &.{}), .why = "zr-test/other:1 is not in the tests' images directory" },
-        .{ .step = usesStep("m", "o", "multi", "v1", &.{}), .why = "line 2: ADD of an archive" },
+        .{ .step = usesStep("m", "o", "multi", "v1", &.{}), .why = "line 2: `RUN --network` is not native yet" },
         // One that cannot be fetched is not a reason: native "Set up job" fails with it.
         .{ .step = usesStep("n", "o", "nope", "v1", &.{}), .why = null },
     }) |c| {
