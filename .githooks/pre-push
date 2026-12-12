@@ -34,9 +34,9 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 	*) continue ;; # tags: the release workflow makes those
 	esac
 	case $branch in
-	feature/?* | feat/?* | fix/?* | bugfix/?* | hotfix/?* | security/?* | ci/?* | release/?* | docs/?* | perf/?* | refactor/?*) ;;
+	feature/?* | feat/?* | bugfix/?* | hotfix/?* | security/?* | ci/?* | release/?* | docs/?* | perf/?* | refactor/?*) ;;
 	main) fail "pushing to main: main takes changes through pull requests" ;;
-	*) fail "'$branch' needs one of the prefixes feature/, feat/, fix/, bugfix/, hotfix/, security/, ci/, release/, docs/, perf/ or refactor/ (CONTRIBUTING.md)" ;;
+	*) fail "'$branch' needs one of the prefixes feature/, feat/, bugfix/, hotfix/, security/, ci/, release/, docs/, perf/ or refactor/ (CONTRIBUTING.md)" ;;
 	esac
 
 	# What changed: against the remote branch, or where a new branch left main.
