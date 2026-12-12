@@ -3305,6 +3305,8 @@ pub const BuildAt = struct {
     work: []const u8,
     merged: []const u8,
     workdir: []const u8,
+    /// The RUN's user's supplementary groups, as the job's ids (`docker_action.resolveUser`).
+    groups: []const u32 = &.{},
     binds: []const sandbox.Spec.Bind,
     api: bool,
 };
@@ -3405,7 +3407,7 @@ fn runIn(
         .gid = gid,
         .groups = if (container != null and container.?.owner != null)
             container.?.owner.?.groups
-        else if (uid == b.uid and gid == b.gid) b.groups else &.{},
+        else if (at) |x| x.groups else if (uid == b.uid and gid == b.gid) b.groups else &.{},
         .argv = argv,
         .env = env,
         .files = files,
@@ -12641,6 +12643,45 @@ test "native docker api: a step's docker build is built by the runner, its RUN w
         "Successfully tagged cli:1",
         "listed: cli:1 derived:1 mine:1 ",
         "cmd: [\"/app/run\"]",
+    });
+}
+
+test "native docker api: a build's RUN runs as the stage's USER: its ids, groups and home, its WORKDIR its own, root's files not" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    cfg.docker_api = true;
+    cfg.images = try @import("docker_action.zig").testImage(arena, &tmp, "zr-test/base:1",
+        \\{"config":{"Env":["PATH=/usr/bin:/bin"]}}
+    );
+    const build =
+        \\mkdir -p /tmp/uctx && cd /tmp/uctx
+        \\printf 'root:x:0:0:root:/root:/bin/sh\napp:x:1000:1000:app:/home/app:/bin/sh\n' > passwd
+        \\printf 'root:x:0:\napp:x:1000:\ntools:x:2000:app\n' > group
+        \\printf '%s\n' 'FROM zr-test/base:1' 'COPY passwd group /etc/' 'USER app' 'WORKDIR /home/app' \
+        \\  'RUN echo "as: $(id -u):$(id -g) groups: $(id -G) home: $HOME" && touch mine && echo "owner: $(stat -c %u:%g mine)" && (touch /etc/x 2>/dev/null && echo wrote-etc || echo no-etc)' \
+        \\  'USER root' 'RUN echo "then: $(id -u) $(stat -c %u /home/app/mine)"' > Dockerfile
+        \\tar -cf /tmp/uctx.tar -C /tmp/uctx .
+        \\curl -sS --max-time 120 --unix-socket /var/run/docker.sock -X POST -H 'Content-Type: application/x-tar' \
+        \\  --data-binary @/tmp/uctx.tar 'http://localhost/v1.45/build?t=user:1'
+        \\printf '%s\n' 'FROM zr-test/base:1' 'USER nobody-here' 'RUN true' > /tmp/uctx/Dockerfile
+        \\tar -cf /tmp/uctx.tar -C /tmp/uctx .
+        \\curl -sS --max-time 120 --unix-socket /var/run/docker.sock -X POST -H 'Content-Type: application/x-tar' \
+        \\  --data-binary @/tmp/uctx.tar 'http://localhost/v1.45/build?t=nouser:1'
+    ;
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(build)}), .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    try expectAll(got.text, &.{
+        "as: 1000:1000 groups: 1000 2000 home: /home/app",
+        "owner: 1000:1000",
+        "no-etc",
+        "then: 0 1000",
+        "Successfully tagged user:1",
+        "the image's USER nobody-here is not in its /etc/passwd or /etc/group",
     });
 }
 
