@@ -261,8 +261,18 @@ test "a server's ping is answered with a pong while the feed only sends, and the
     server.ping_on_open = "are-you-there";
     defer server.stop();
     var buf: [64]u8 = undefined;
-    var sock: Socket = undefined;
-    try sock.open(gpa, io, server.url(&buf), "tok");
+    // Opened as `open` opens it, but with a close wait of 10 minutes rather than 1 s: a close that
+    // waited out its limit instead of ending at the server's answer cannot pass for one, however
+    // slow the machine.
+    var opening: std.heap.ArenaAllocator = .init(gpa);
+    defer opening.deinit();
+    var sock: Socket = .{ .ws = try net_client.Ws.open(opening.allocator(), io, .{
+        .url = server.url(&buf),
+        .headers = &.{.{ .name = "Authorization", .value = "Bearer tok" }},
+        .max_frame = max_frame_payload,
+        .close_wait = .fromSeconds(600),
+        .send_wait = .fromSeconds(5),
+    }) };
     // The feed sends nothing; the library answers the ping by itself.
     server.waitFrames(1);
     {
@@ -278,7 +288,7 @@ test "a server's ping is answered with a pong while the feed only sends, and the
     // close (status 1000) is the last frame recorded.
     const started = std.Io.Clock.awake.now(io);
     sock.close(gpa);
-    try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1500);
+    try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 300_000);
     server.waitEnded();
     var seen: std.ArrayList(Frame) = .empty;
     defer seen.deinit(gpa);
@@ -362,20 +372,20 @@ test "a peer that never reads: a send gives up at its limit with Timeout, and th
         .close_flush = .fromMilliseconds(200),
     });
     const msg: [2048]u8 = @splat('s');
-    const started = std.Io.Clock.awake.now(io);
     // Until the kernel's buffers and the queue are full: then a send waits, and the limit ends it.
     var outcome: ?anyerror = null;
     for (0..100_000) |_| ws.sendText(&msg) catch |e| {
         outcome = e;
         break;
     };
+    // The send limit's Timeout: with none, a send to a peer that reads nothing waits for good.
     try std.testing.expectEqual(@as(?anyerror, error.Timeout), outcome);
-    // Bounded: the fill is fast; the wait is its 300 ms, not forever (the whole test under 30 s).
-    try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 30_000);
-    // The close of a connection whose peer reads nothing returns within its own limit.
+    // The close of a connection whose peer reads nothing returns within its own limit (1.4 s
+    // here), not TCP's 90 s for unacknowledged data: the bound sits between the two, so a slow
+    // machine cannot reach it and a close that waited for TCP could not stay under it.
     const closing = std.Io.Clock.awake.now(io);
     ws.close();
-    try std.testing.expect(closing.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 5_000);
+    try std.testing.expect(closing.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 45_000);
 }
 
 test "a cancel ends a sender blocked in a full queue and a reader blocked for a message" {

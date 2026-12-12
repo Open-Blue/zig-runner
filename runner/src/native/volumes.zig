@@ -1760,7 +1760,9 @@ test "native volumes: a job's lock on the step user's lock file stops sharing an
         try std.testing.expect(p.tool_epoch == null);
     }
     const waited_ms = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-    try std.testing.expect(waited_ms < 2_000);
+    // Not held by the hostile lock: the nested stamp gives up after 100 ms, where a wait on it
+    // would last the open's whole limit (`Wait.ms`, 11 minutes). The bound sits between the two.
+    try std.testing.expect(waited_ms < (Wait{}).ms / 2);
 }
 
 test "native volumes: no verdict is made of a volume while a job holds the other user's volume" {

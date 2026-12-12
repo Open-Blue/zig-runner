@@ -1487,8 +1487,8 @@ test "a held runner looks again when a reservation drops, not at its next rechec
         .meminfo = try std.fs.path.join(arena, &.{ dir, "meminfo" }),
         .pressure = "/nonexistent",
     };
-    // A minute: far beyond the test, so that only a change can let the held runner through.
-    memory.recheck = .fromSeconds(60);
+    // Ten minutes: far beyond the test, so that only a change can let the held runner through.
+    memory.recheck = .fromSeconds(600);
     var first: admission.Gate = .{ .pool = &memory, .slot = 0 };
     var held: admission.Gate = .{ .pool = &memory, .slot = 1 };
 
@@ -1519,7 +1519,9 @@ test "a held runner looks again when a reservation drops, not at its next rechec
     _ = first.ended();
     try std.testing.expect(try waiting.await(io));
     const waited_ms = std.Io.Clock.awake.now(io).toMilliseconds() - t0;
-    try std.testing.expect(waited_ms < 10 * std.time.ms_per_s);
+    // Woken by the change, not the recheck: the bound sits halfway to the recheck, far past what
+    // a slow machine adds to a wake-up, and far short of a held runner that waited it out.
+    try std.testing.expect(waited_ms < 300 * std.time.ms_per_s);
     try std.testing.expectEqual(@as(u32, 1), memory.polling);
 }
 

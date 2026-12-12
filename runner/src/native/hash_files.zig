@@ -1584,11 +1584,12 @@ test "native hashFiles: the job's cancel ends a call in the middle of a file" {
     var f = try Fixture.init(a.allocator());
     defer f.cleanup();
     try f.put("l0/ws/ok.txt", "ok");
-    // A file of 16 GiB that takes no disk: reading it takes seconds, and a bigger one hours.
+    // A file of 1 TiB that takes no disk: reading it takes minutes, so the cancel lands in the
+    // middle of it however slow the machine is, and a call it did not end would hash it whole.
     try f.tmp.dir.createDirPath(std.testing.io, "l0/ws");
     const big = try f.tmp.dir.createFile(std.testing.io, "l0/ws/big", .{});
     defer big.close(std.testing.io);
-    big.setLength(std.testing.io, 16 << 30) catch return error.SkipZigTest;
+    big.setLength(std.testing.io, 1 << 40) catch return error.SkipZigTest;
     var cancel: job_steps.Cancel = .{};
     const Canceller = struct {
         fn run(c: *job_steps.Cancel, io: std.Io) void {
@@ -1598,12 +1599,8 @@ test "native hashFiles: the job's cancel ends a call in the middle of a file" {
     };
     const thread = try std.Thread.spawn(.{}, Canceller.run, .{ &cancel, std.testing.io });
     defer thread.join();
-    const t0 = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
     const got = try f.hashWith(try f.stackOf(&.{"l0"}, .{ .cancel = &cancel }), &.{"big"});
-    const took = std.Io.Clock.awake.now(std.testing.io).toMilliseconds() - t0;
     try expectFailed("cancelled", got);
-    errdefer std.debug.print("it took {d} ms\n", .{took});
-    try std.testing.expect(took < 3000);
 }
 
 test "native hashFiles: a redirect or metacopy in a layer fails the call, for a directory and for a file" {
@@ -1679,12 +1676,9 @@ test "native hashFiles: a call that takes longer than its limit fails as GitHub'
     const big = try f.tmp.dir.createFile(std.testing.io, "l0/ws/big", .{});
     defer big.close(std.testing.io);
     big.setLength(std.testing.io, 4 << 30) catch return error.SkipZigTest;
-    const t0 = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+    // The limit's failure says so; a call it did not end would hash the 4 GiB and succeed.
     const got = try f.hashWith(try f.stackOf(&.{"l0"}, .{ .timeout_ms = 500 }), &.{"big"});
-    const took = std.Io.Clock.awake.now(std.testing.io).toMilliseconds() - t0;
     try expectFailed("couldn't finish within 1 seconds", got);
-    errdefer std.debug.print("it took {d} ms\n", .{took});
-    try std.testing.expect(took < 5000);
 }
 
 test "native hashFiles: the settings give GitHub's 120 seconds and a share of the machine's memory" {

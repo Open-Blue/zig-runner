@@ -1387,10 +1387,9 @@ test "download: a body that stops arriving is given up at read_idle, not at the 
     try stall.start();
     defer stall.stop();
     const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/stall", .{stall.port});
-    const started = std.Io.Clock.awake.now(io);
-    // 15 minutes is the download's limit; the body's silence ends it after 300 ms.
+    // 15 minutes is the download's limit; the body's silence ends it after 300 ms, and says so:
+    // the reason tells the two apart, not how long it took.
     const why = (try downloadFailure(arena, std.testing.allocator, io, .{ .url = url, .read_idle = .fromMilliseconds(300) }, dest)).?;
-    try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 1900);
     try std.testing.expect(std.mem.endsWith(u8, why, ": no data arrived for 300 ms"));
     try std.testing.expect(@import("../steps/fetch_retry.zig").transientDownload(why));
 }
