@@ -5625,6 +5625,29 @@ test "a step starts with every signal at its default and none blocked, though th
     try expectLines(r.text, &.{ "SigIgn:\t0000000000000000", "SigBlk:\t0000000000000000" });
 }
 
+test "a descriptor the runner inherited without close-on-exec never reaches a step" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    // As a service manager or a wrapper script may leave one: a host directory, open across exec.
+    const linux = std.os.linux;
+    try tmp.dir.createDirPath(std.testing.io, "zr-leak-6142");
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, "zr-leak-6142", arena);
+    const rc = linux.open(try arena.dupeSentinel(u8, dir, 0), .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.TestUnexpectedResult;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    const script = try std.fmt.allocPrint(arena, "readlink /proc/self/fd/{d} || true; echo fds-looked", .{fd});
+    const r = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+    errdefer std.debug.print("{s}\n", .{r.text});
+    try std.testing.expect(r.res.succeeded);
+    try expectLines(r.text, &.{"fds-looked"});
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "zr-leak-6142") == null);
+}
+
 test "a cancel's SIGINT reaches a native step's foreground child, and the step's trap then runs" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
