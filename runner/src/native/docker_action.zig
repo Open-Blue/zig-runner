@@ -22,6 +22,7 @@ const Exec = @import("../steps/Exec.zig");
 const SpanDemux = @import("../steps/JobLog.zig").SpanDemux;
 const scripts = @import("../steps/scripts.zig");
 const dockerfile = @import("dockerfile.zig");
+const docker_images = @import("docker_images.zig");
 const Store = @import("Store.zig");
 const layers = @import("layers.zig");
 const layer_view = @import("layer_view.zig");
@@ -410,6 +411,9 @@ fn baseId(arena: Allocator, io: std.Io, base: images.Image) ![]const u8 {
 /// read: the keys are not used, and nothing is downloaded.
 const Planning = struct {
     b: *Backend,
+    /// The job's own images (`docker_images.zig`), looked up first: an API build's `FROM` takes an
+    /// image the job built. Null for a Docker action's.
+    index: ?*docker_images.Index = null,
     /// The context to read the sources' content from; null when `digests` is not wanted.
     context: ?*layer_view.View,
     digests: bool,
@@ -423,6 +427,7 @@ const Planning = struct {
     fn resolve(iface: *dockerfile.Bases, arena: Allocator, ref: []const u8, why: *[]const u8) anyerror!?dockerfile.BaseImage {
         const p: *Planning = @fieldParentPtr("bases_iface", iface);
         const b = p.b;
+        if (p.index) |x| if (try jobImage(arena, x, ref)) |i| return i;
         switch (try find(arena, b.gpa, b.io, b.images_dir, b.store_cfg.root, ref, b.image_tag_ttl_s, &b.held)) {
             .image => |i| return .{ .config = i, .id = if (p.digests) try baseId(arena, b.io, i) else "" },
             .missing => |w| {
@@ -467,6 +472,37 @@ const Planning = struct {
         return .{ .file = file, .digest = hex };
     }
 };
+
+/// The image `ref` names in the job's own, as a base: its layers, its ID what it is. Null when the
+/// job has none by that name (the native store is looked in then, as Docker looks in its own).
+fn jobImage(arena: Allocator, x: *docker_images.Index, ref: []const u8) !?dockerfile.BaseImage {
+    const named = x.inspect(arena, ref) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        else => return null,
+    };
+    const img = named.image;
+    const stack = try arena.alloc([]const u8, img.lowers.len);
+    for (img.lowers, stack) |l, *to| to.* = try arena.dupe(u8, l);
+    const dupeAll = struct {
+        fn of(ar: Allocator, items: []const []const u8) ![]const []const u8 {
+            const out = try ar.alloc([]const u8, items.len);
+            for (items, out) |i, *o| o.* = try ar.dupe(u8, i);
+            return out;
+        }
+    }.of;
+    return .{
+        .config = .{
+            .rootfs = stack[stack.len - 1],
+            .entrypoint = try dupeAll(arena, img.config.entrypoint),
+            .cmd = try dupeAll(arena, img.config.cmd),
+            .env = try dupeAll(arena, img.config.env),
+            .workdir = try arena.dupe(u8, img.config.workdir),
+            .user = try arena.dupe(u8, img.config.user),
+        },
+        .id = try arena.dupe(u8, img.id),
+        .layers = stack,
+    };
+}
 
 /// What an `ADD <url>` does not connect to (`RUNNER_NATIVE_ADD_ALLOW_PRIVATE`).
 fn addDeny(allow_private: bool) net_client.Deny {
@@ -603,7 +639,7 @@ fn planText(b: *Backend, text: []const u8, context: ?*layer_view.View, o: BuildO
             return error.Refused;
         },
     };
-    var planning: Planning = .{ .b = b, .context = context, .digests = digests };
+    var planning: Planning = .{ .b = b, .context = context, .digests = digests, .index = if (o.api) |api| api.images else null };
     const p = switch (try dockerfile.planTarget(arena, ins, planning.bases(), o.build_args, planning.ctx(), o.target)) {
         .ok => |p| p,
         .refused => |r| {
@@ -677,6 +713,8 @@ pub const BuildOptions = struct {
         binds: []const sandbox.Spec.Bind,
         /// Where each RUN is announced and its output goes, besides the build's failure.
         out: sandbox.Output,
+        /// The job's own images, which its `FROM` and `COPY --from` may name.
+        images: *docker_images.Index,
     };
 };
 

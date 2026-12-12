@@ -111,7 +111,13 @@ pub const Builds = struct {
             .build_args = args,
             .target = req.target,
             .no_cache = req.no_cache,
-            .api = .{ .running = &x.running, .binds = try bindsOf(a, b), .out = out.output() },
+            .api = .{
+                .running = &x.running,
+                .binds = try bindsOf(a, b),
+                .out = out.output(),
+                // The server is the job's while a build runs: it stops after the job's last step.
+                .images = &b.docker_api_server.?.images,
+            },
         });
         return switch (built) {
             .failed => |why| .{ .failed = if (x.running.wasStopped(x.io)) ended else why },
