@@ -79,7 +79,7 @@ Each stage names the Docker endpoints it adds, what serves them, and what it sho
 
 **What it shows:** how the CLI finds a server and negotiates an API version.
 
-### 1b. `docker build`
+### 1b. `docker build` (done, #734)
 
 **Endpoints:**
 
@@ -101,16 +101,18 @@ the trust scope.
 **What it shows:** a Dockerfile becomes a chain of keyed steps, and a rebuild with the same inputs
 is a lookup, not a build. The keys are described in docs/native-backend.md, P8.
 
-### 1c. The builder gaps real Dockerfiles hit
+### 1c. The builder gaps real Dockerfiles hit (done, #736)
 
-These are each their own change, under the builder:
+Each is a change under the builder:
 
 - `RUN` as a non-root `USER`;
 - `RUN --mount=type=cache`;
 - `ADD` of an archive.
 
-`dockerfile.zig` refuses each of these today, with the reason. The same fixes widen the Docker
-actions native can run.
+`dockerfile.zig` refused each of these, with the reason, until #736. The same fixes widen the Docker
+actions native can run. A cache mount is a cache volume of the repository in its trust scope
+(docs/native-backend.md). Still refused: `RUN --mount` of a `bind`, `tmpfs`, `secret` or `ssh`, and
+a cache seeded `from=` a stage.
 
 ### 2. `docker run`
 
