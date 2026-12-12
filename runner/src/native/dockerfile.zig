@@ -29,7 +29,7 @@
 //!
 //! What it refuses, with the reason, so the action fails as a build that cannot run would:
 //! `ADD` of an xz or bzip2 archive or of a git repository, `ONBUILD`, `FROM` for another
-//! platform, `RUN` with `--mount`, `--network` or `--security`, `COPY` with `--parents` or
+//! platform, `RUN` with a `--mount` other than a cache, `--network` or `--security`, `COPY` with `--parents` or
 //! `--exclude`, a heredoc script with a `#!` line, and an escape directive other than `\`.
 //! Metadata Docker records but a Docker action never uses (`EXPOSE`, `VOLUME`, `STOPSIGNAL`, `HEALTHCHECK`, `MAINTAINER`) is accepted and ignored.
 
@@ -180,6 +180,68 @@ fn kindOf(word: []const u8) ?Kind {
 /// The words of a JSON array of strings; null for anything else, which is the shell form. Out of
 /// memory is an error, not null: `ENTRYPOINT ["/run.sh"]` read as shell text runs `["/run.sh"]`
 /// through `sh -c`, which is no entrypoint at all.
+/// A `--mount=` flag's value (`type=cache,target=/root/.cache,sharing=locked`), as BuildKit
+/// reads one. Only a cache is native; a `bind`, `tmpfs`, `secret` or `ssh` mount, a cache from
+/// a stage (`from=`), and a value with quotes or a variable in it are refused with the reason.
+fn cacheMount(arena: Allocator, value: []const u8, workdir: []const u8) Allocator.Error!union(enum) {
+    ok: CacheMount,
+    refused: []const u8,
+} {
+    if (std.mem.indexOfAny(u8, value, "\"'$") != null)
+        return .{ .refused = "a `RUN --mount` with quotes or a variable in it is not native yet" };
+    var kind: []const u8 = "bind";
+    var target: ?[]const u8 = null;
+    var m: CacheMount = .{ .id = "", .target = "" };
+    var fields = std.mem.splitScalar(u8, value, ',');
+    while (fields.next()) |field| {
+        if (field.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, field, '=');
+        const key = std.ascii.lowerString(try arena.alloc(u8, (eq orelse field.len)), field[0 .. eq orelse field.len]);
+        const v: ?[]const u8 = if (eq) |i| field[i + 1 ..] else null;
+        if (std.mem.eql(u8, key, "type")) {
+            kind = v orelse "";
+        } else if (std.mem.eql(u8, key, "target") or std.mem.eql(u8, key, "dst") or std.mem.eql(u8, key, "destination")) {
+            target = v orelse "";
+        } else if (std.mem.eql(u8, key, "id")) {
+            m.id = v orelse "";
+        } else if (std.mem.eql(u8, key, "sharing")) {
+            m.sharing = std.meta.stringToEnum(CacheMount.Sharing, v orelse "") orelse return .{ .refused = try std.fmt.allocPrint(
+                arena,
+                "`RUN --mount` has sharing `{s}`: it is shared, private or locked",
+                .{v orelse ""},
+            ) };
+        } else if (std.mem.eql(u8, key, "ro") or std.mem.eql(u8, key, "readonly") or
+            std.mem.eql(u8, key, "rw") or std.mem.eql(u8, key, "readwrite"))
+        {
+            const on = if (v) |s| (std.ascii.eqlIgnoreCase(s, "true") or std.mem.eql(u8, s, "1")) else true;
+            if (v) |s| if (!on and !std.ascii.eqlIgnoreCase(s, "false") and !std.mem.eql(u8, s, "0"))
+                return .{ .refused = try std.fmt.allocPrint(arena, "`RUN --mount` has {s}={s}: it is true or false", .{ key, s }) };
+            const says_ro = std.mem.eql(u8, key, "ro") or std.mem.eql(u8, key, "readonly");
+            m.read_only = if (says_ro) on else !on;
+        } else if (std.mem.eql(u8, key, "uid") or std.mem.eql(u8, key, "gid") or std.mem.eql(u8, key, "mode")) {
+            const n = std.fmt.parseInt(u32, v orelse "", if (key[0] == 'm') 8 else 10) catch
+                return .{ .refused = try std.fmt.allocPrint(arena, "`RUN --mount` has {s}={s}: not a number", .{ key, v orelse "" }) };
+            switch (key[0]) {
+                'u' => m.uid = n,
+                'g' => m.gid = n,
+                else => m.mode = n & 0o7777,
+            }
+        } else if (std.mem.eql(u8, key, "from") or std.mem.eql(u8, key, "source") or std.mem.eql(u8, key, "src")) {
+            return .{ .refused = "a `RUN --mount` cache seeded from a stage or image (`from=`) is not native yet" };
+        } else {
+            return .{ .refused = try std.fmt.allocPrint(arena, "`RUN --mount` has `{s}`, which is not native yet", .{key}) };
+        }
+    }
+    if (!std.ascii.eqlIgnoreCase(kind, "cache"))
+        return .{ .refused = try std.fmt.allocPrint(arena, "`RUN --mount=type={s}` is not native yet: only a cache is", .{kind}) };
+    const t = target orelse return .{ .refused = "a `RUN --mount` names no target" };
+    if (t.len == 0) return .{ .refused = "a `RUN --mount` names no target" };
+    m.target = try std.fs.path.resolvePosix(arena, &.{ "/", workdir, t });
+    if (std.mem.eql(u8, m.target, "/")) return .{ .refused = "a `RUN --mount` cache cannot be at /" };
+    if (m.id.len == 0) m.id = m.target;
+    return .{ .ok = m };
+}
+
 fn jsonForm(arena: Allocator, text: []const u8) Allocator.Error!?[]const []const u8 {
     if (!std.mem.startsWith(u8, text, "[")) return null;
     return std.json.parseFromSliceLeaky([]const []const u8, arena, text, .{}) catch |e| switch (e) {
@@ -361,12 +423,35 @@ pub const Step = struct {
             env: []const []const u8,
             workdir: []const u8,
             user: []const u8,
+            /// `--mount=type=cache` caches bound in for the RUN, never part of its layer.
+            mounts: []const CacheMount = &.{},
         },
         copy: Copy,
         /// `WORKDIR`'s directory, made in a layer unless the image has it (as Docker makes it),
         /// owned by the `USER` in effect.
         mkdir: struct { path: []const u8, user: []const u8 },
     };
+};
+
+/// A RUN's `--mount=type=cache`: a directory kept between builds and bound at `target` for the
+/// RUN, as BuildKit's cache mount is. What is in it is never in the RUN's layer or its key: a
+/// cache can be empty at any time, as BuildKit's can, so a RUN must be able to fill it again.
+/// Where it is kept, and for whom, is the runner's (`docker_action.BuildRunner.cacheBinds`).
+pub const CacheMount = struct {
+    /// The cache's name (`id=`), the target when none is given, as BuildKit's default is.
+    id: []const u8,
+    /// Absolute: one written relative is under the RUN's WORKDIR, as BuildKit takes it.
+    target: []const u8,
+    sharing: Sharing = .shared,
+    read_only: bool = false,
+    /// The owner and mode of the cache's root directory (`uid=`, `gid=`, `mode=`).
+    uid: u32 = 0,
+    gid: u32 = 0,
+    mode: u32 = 0o755,
+
+    /// BuildKit's: `shared` builds use it at once, `locked` ones take turns, and a `private`
+    /// one gets a fresh cache of its own when another has it.
+    pub const Sharing = enum { shared, private, locked };
 };
 
 /// A `COPY` or `ADD`: what it takes, from where, and where it puts it.
@@ -742,23 +827,47 @@ const Planner = struct {
                     st.cmd_set = true;
                 },
                 .run => {
-                    if (std.mem.startsWith(u8, x.text, "--")) {
-                        const end = std.mem.indexOfAny(u8, x.text, " \t=") orelse x.text.len;
-                        return p.refuseFmt(x.line, "`RUN {s}` is not native yet", .{x.text[0..end]});
+                    // `--mount=type=cache` flags taken off the front; any other flag refused.
+                    var mounts: std.ArrayList(CacheMount) = .empty;
+                    var rest = x.text;
+                    while (std.mem.startsWith(u8, rest, "--")) {
+                        const end = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
+                        const flag = rest[0..end];
+                        if (!std.mem.startsWith(u8, flag, "--mount=")) {
+                            const name_end = std.mem.indexOfAny(u8, flag, "=") orelse flag.len;
+                            return p.refuseFmt(x.line, "`RUN {s}` is not native yet", .{flag[0..name_end]});
+                        }
+                        const m = switch (try cacheMount(arena, flag["--mount=".len..], st.workdir)) {
+                            .ok => |m| m,
+                            .refused => |why| return p.refuse(x.line, why),
+                        };
+                        for (mounts.items) |o| if (std.mem.eql(u8, o.target, m.target))
+                            return p.refuseFmt(x.line, "two `RUN --mount`s at {s}", .{m.target});
+                        try mounts.append(arena, m);
+                        rest = std.mem.trimStart(u8, rest[end..], " \t");
+                    }
+                    var run_ins = x;
+                    if (mounts.items.len > 0) {
+                        run_ins.text = rest;
+                        run_ins.json = try jsonForm(arena, rest);
                     }
                     var run_env: std.ArrayList([]const u8) = .empty;
                     for (st.env.items) |v| try run_env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ v.name, v.value }));
                     for (st.args.items) |v| if (lookup(st.env.items, v.name) == null)
                         try run_env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ v.name, v.value }));
-                    const argv = try p.command(&st, x);
+                    const argv = try p.command(&st, run_ins);
                     op = .{ .run = .{
                         .argv = argv,
                         .env = run_env.items,
                         .workdir = st.workdir,
                         .user = st.cfg.user,
+                        .mounts = mounts.items,
                     } };
                     // A heredoc's lines are part of what runs, though not of the instruction's text.
-                    if (x.heredocs.len > 0) evaluated = argv[argv.len - 1];
+                    if (x.heredocs.len > 0) evaluated = try std.mem.concat(arena, u8, &.{
+                        x.text[0 .. x.text.len - rest.len],
+                        argv[argv.len - 1],
+                    });
                     // A RUN's result depends on the build arguments it sees, as BuildKit keys it.
                     reads = try arena.dupe(u8, &listDigest(run_env.items));
                 },
@@ -2097,7 +2206,17 @@ test "plan: what a Dockerfile does not do natively is refused, with the line's r
         .{ "FROM a\nADD ftp://example.com/x /r", "only http and https" },
         .{ "FROM a\nCOPY ../secret /x", "outside the build context" },
         .{ "FROM a\nCOPY a b /dir", "ends with /" },
-        .{ "FROM a\nRUN --mount=type=cache,target=/c make", "RUN --mount" },
+        .{ "FROM a\nRUN --mount=target=/c make", "type=bind" },
+        .{ "FROM a\nRUN --mount=type=secret,id=t make", "type=secret" },
+        .{ "FROM a\nRUN --mount=type=cache make", "no target" },
+        .{ "FROM a\nRUN --mount=type=cache,target=/ make", "at /" },
+        .{ "FROM a\nRUN --mount=type=cache,target=/c,from=b make", "from=" },
+        .{ "FROM a\nRUN --mount=type=cache,target=/c,sharing=odd make", "shared, private or locked" },
+        .{ "FROM a\nRUN --mount=type=cache,target=/c,uid=me make", "not a number" },
+        .{ "FROM a\nRUN --mount=type=cache,target=/c,size=1 make", "`size`" },
+        .{ "FROM a\nRUN --mount=type=cache,target=$D make", "variable" },
+        .{ "FROM a\nRUN --mount=type=cache,target=/c --mount=type=cache,target=/c/ make", "two" },
+        .{ "FROM a\nRUN --network=none make", "RUN --network" },
         .{ "FROM a\nCOPY --parents a /b", "--parents" },
         .{ "FROM a\nRUN <<EOF\n#!/usr/bin/env python3\nprint(1)\nEOF", "#!" },
         .{ "FROM a\nSHELL powershell", "JSON array" },
@@ -2115,6 +2234,50 @@ test "plan: what a Dockerfile does not do natively is refused, with the line's r
         errdefer std.debug.print("{s}\n  -> {s}\n", .{ b[0], why });
         try std.testing.expect(std.mem.indexOf(u8, why, b[1]) != null);
     }
+}
+
+test "plan: a RUN's cache mounts, taken off its command, in its key but never its argv" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var f: FixedBases = .{ .arena = arena };
+    var c: Fixed = .{};
+    const p = try planOf(arena,
+        \\FROM a
+        \\WORKDIR /src
+        \\RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,id=go,dst=gocache,sharing=locked,uid=1000,gid=2000,mode=0700,ro pip install x
+        \\RUN --mount=type=cache,target=/c ["make", "all"]
+        \\RUN --mount=type=cache,target=/c,rw=false <<EOF
+        \\make
+        \\EOF
+        \\RUN pip install x
+    , &f, &c);
+    const steps = p.stages[p.final].steps;
+    const one = steps[1].op.run;
+    try std.testing.expectEqualStrings("pip install x", one.argv[one.argv.len - 1]);
+    try std.testing.expectEqual(2, one.mounts.len);
+    try std.testing.expectEqualStrings("/root/.cache/pip", one.mounts[0].id);
+    try std.testing.expectEqualStrings("/root/.cache/pip", one.mounts[0].target);
+    try std.testing.expectEqual(CacheMount.Sharing.shared, one.mounts[0].sharing);
+    try std.testing.expect(!one.mounts[0].read_only);
+    const go = one.mounts[1];
+    try std.testing.expectEqualStrings("go", go.id);
+    // Relative to the WORKDIR, as BuildKit takes it.
+    try std.testing.expectEqualStrings("/src/gocache", go.target);
+    try std.testing.expectEqual(CacheMount.Sharing.locked, go.sharing);
+    try std.testing.expect(go.read_only);
+    try std.testing.expectEqual(1000, go.uid);
+    try std.testing.expectEqual(2000, go.gid);
+    try std.testing.expectEqual(0o700, go.mode);
+    // The exec form is still JSON once the flags are off it.
+    try std.testing.expectEqualStrings("make", steps[2].op.run.argv[0]);
+    try std.testing.expectEqual(2, steps[2].op.run.argv.len);
+    // A heredoc's body is the script; `rw=false` is read-only.
+    try std.testing.expectEqualStrings("make\n", steps[3].op.run.argv[steps[3].op.run.argv.len - 1]);
+    try std.testing.expect(steps[3].op.run.mounts[0].read_only);
+    // The same command without the mount is another layer: what is bound in is part of the key.
+    try std.testing.expectEqual(0, steps[4].op.run.mounts.len);
+    try std.testing.expect(!std.mem.eql(u8, &steps[1].key, &steps[4].key));
 }
 
 test "plan: multi-stage builds, keyed stage by stage, and only the stages the last one needs" {

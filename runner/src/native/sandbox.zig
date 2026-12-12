@@ -159,6 +159,9 @@ pub const Spec = struct {
         /// Its mount point is made when the overlay has none, owned by the job's root, as BuildKit
         /// makes a cache mount's missing parents.
         make: bool = false,
+        /// A build's `RUN --mount=type=cache` (`docker_action.cacheBinds`): bound into the
+        /// container, its mount point made there, though the job's own volumes never are.
+        in_container: bool = false,
         /// nosuid and nodev (a JavaScript runtime's files from the store, `Backend.applyMounts`):
         /// a setuid file or a device node there is never one for the step.
         nosuid: bool = false,
@@ -863,12 +866,13 @@ fn bindAll(arena: Allocator, spec: Spec, volume_ns: ?linux.fd_t) void {
     const owner: ?u32 = if (spec.userns == .mapped) spec.id_base else null;
     // A Docker action's image gets a bind only where it has the path: the job's binds are made
     // for the job's image, and nothing is made in the image for them.
-    if (spec.container == null) for (spec.binds) |bd| {
-        if (bd.make) makeDirsIn(arena, root, bd.at, owner);
-    };
+    // A build's cache mounts are the one exception: they are the container's own.
+    for (spec.binds) |bd| {
+        if (bd.make and (spec.container == null or bd.in_container)) makeDirsIn(arena, root, bd.at, owner);
+    }
     for (spec.binds) |bd| {
         // Nor the job's cache volumes (P4): a Docker action's container gets none.
-        if (spec.container != null and (bd.volume or bd.host_path)) continue;
+        if (spec.container != null and (bd.volume or bd.host_path) and !bd.in_container) continue;
         if (bd.volume) {
             bindVolumeIn(arena, root, bd.volume_root, bd.host, bd.at, bd.read_only, volume_ns);
             continue;

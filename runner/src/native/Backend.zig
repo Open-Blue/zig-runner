@@ -12687,6 +12687,63 @@ test "native docker api: a build's RUN runs as the stage's USER: its ids, groups
     });
 }
 
+test "native docker api: a build's RUN --mount=type=cache: kept between builds by id, never in the layer, read-only and owned as asked" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    cfg.docker_api = true;
+    cfg.images = try @import("docker_action.zig").testImage(arena, &tmp, "zr-test/base:1",
+        \\{"config":{"Env":["PATH=/usr/bin:/bin"]}}
+    );
+    const build =
+        \\mkdir -p /tmp/cctx && cd /tmp/cctx
+        \\b() { tar -cf /tmp/cctx.tar -C /tmp/cctx . && curl -sS --max-time 120 --unix-socket /var/run/docker.sock \
+        \\  -X POST -H 'Content-Type: application/x-tar' --data-binary @/tmp/cctx.tar "http://localhost/v1.45/build?t=$1"; }
+        \\printf '%s\n' 'FROM zr-test/base:1' 'RUN --mount=type=cache,target=/cache echo one > /cache/one && echo "a: $(ls /cache)"' > Dockerfile
+        \\b a:1
+        \\printf '%s\n' 'FROM zr-test/base:1' 'WORKDIR /w' \
+        \\  'RUN --mount=type=cache,id=/cache,target=x echo "b: $(cat /w/x/one)"' \
+        \\  'RUN echo "in layer: $(ls -A /w/x | wc -l)"' \
+        \\  'RUN --mount=type=cache,id=/cache,target=/r,ro sh -c "touch /r/new 2>/dev/null && echo ro-wrote || echo ro-refused"' \
+        \\  'RUN --mount=type=cache,id=own,target=/u,uid=1000,gid=2000,mode=0750 stat -c "u: %u:%g %a" /u' \
+        \\  'RUN --mount=type=cache,id=/cache,target=/l,sharing=locked --mount=type=cache,id=/cache,target=/p,sharing=private echo "locked: $(ls /l) private: $(ls /p | wc -l)"' > Dockerfile
+        \\b b:1
+        \\printf '%s\n' 'FROM zr-test/base:1' 'RUN --mount=type=bind,target=/x true' > Dockerfile
+        \\b c:1
+    ;
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(build)}), .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    try expectAll(got.text, &.{
+        "a: one",
+        "b: one",
+        "in layer: 0",
+        "ro-refused",
+        // On a rootless runner every id is the job's one: only the mode is given.
+        if (std.os.linux.geteuid() == 0) "u: 1000:2000 750" else "u: 0:0 750",
+        // A private one finds the cache taken by the locked one: a fresh copy of its own.
+        "locked: one private: 0",
+        "Successfully tagged b:1",
+        "`RUN --mount=type=bind` is not native yet",
+    });
+    // Kept in the store, the repository's in its trust scope; a private copy gone with its RUN.
+    var found = false;
+    for ([_][]const u8{ "repo", "untrusted" }) |scope| {
+        const dir = try std.fmt.allocPrint(arena, "{s}/volumes/o/r/{s}/buildkit", .{ cfg.store, scope });
+        var d = std.Io.Dir.cwd().openDir(std.testing.io, dir, .{ .iterate = true }) catch continue;
+        defer d.close(std.testing.io);
+        var it = d.iterate();
+        while (try it.next(std.testing.io)) |e| {
+            try std.testing.expect(std.mem.indexOf(u8, e.name, ".private-") == null);
+            if (std.mem.eql(u8, e.name, "-cache")) found = true;
+        }
+    }
+    try std.testing.expect(found);
+}
+
 test "native docker api: a job can neither reach another job's socket nor the host's" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
