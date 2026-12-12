@@ -1042,8 +1042,7 @@ fn buildOf(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, query: []cons
     const tar_path = try std.fmt.allocPrint(a, "{s}/build-{d}.tar", .{ s.cfg.scratch, n });
     const dir_path = try std.fmt.allocPrint(a, "{s}/build-{d}", .{ s.cfg.scratch, n });
     const cwd = std.Io.Dir.cwd();
-    defer cwd.deleteFile(s.io, tar_path) catch {};
-    defer cwd.deleteTree(s.io, dir_path) catch {};
+    defer removeScratch(s.io, tar_path, dir_path);
     // The body, whole, before anything is answered: the CLI sends it all first.
     {
         const file = try cwd.createFile(s.io, tar_path, .{ .exclusive = true });
@@ -1462,6 +1461,16 @@ fn percentDecode(a: Allocator, text: []const u8) ![]const u8 {
 fn isTrue(v: []const u8) bool {
     for ([_][]const u8{ "1", "t", "T", "true", "TRUE", "True" }) |t| if (std.mem.eql(u8, v, t)) return true;
     return false;
+}
+
+/// A build's context and its tar, gone with the build; one that cannot be removed is said, as it
+/// stays in the job's directory until the job's end.
+fn removeScratch(io: std.Io, tar_path: []const u8, dir_path: []const u8) void {
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteFile(io, tar_path) catch |e| if (e != error.FileNotFound)
+        std.log.warn("docker api: a build's context {s} is left until the job ends: {t}", .{ tar_path, e });
+    cwd.deleteTree(io, dir_path) catch |e|
+        std.log.warn("docker api: a build's context {s} is left until the job ends: {t}", .{ dir_path, e });
 }
 
 /// A layer as `docker image inspect` lists it: never its place on the host, but a digest of it
