@@ -642,9 +642,12 @@ every key.
 
 Supported: multi-stage builds and `COPY --from`, wildcards, `.dockerignore`, `ADD` of an http(s)
 URL, heredocs, `SHELL`, `--chown`, `--chmod`, `--link`, `FROM scratch`, `FROM --platform` the
-runner's own. Not: `ADD` of an archive or git repository, `ONBUILD`, `RUN --mount`/`--network`,
-`COPY --parents`/`--exclude`, a heredoc script that starts `#!`, an escape directive other than
-`\`, a `RUN` as a non-root user, another platform. Those fail the job; closing them is stage 1c of
+runner's own, and a `RUN` as a non-root `USER` on a root runner. That RUN runs as the user's ids
+and supplementary groups from the image's /etc/passwd and /etc/group as the layers below it have
+them, with its home; a user the image lacks fails the RUN with why. A rootless runner's job has one
+id, so it refuses such a RUN. Not: `ADD` of an archive or git repository, `ONBUILD`,
+`RUN --mount`/`--network`, `COPY --parents`/`--exclude`, a heredoc script that starts `#!`, an
+escape directive other than `\`, another platform. Those fail the job; closing them is stage 1c of
 [docs/docker-api.md](docker-api.md).
 
 `ADD <url>` is fetched on the host's network, so the address is checked on every connect and

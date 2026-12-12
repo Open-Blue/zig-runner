@@ -647,16 +647,19 @@ fn planText(b: *Backend, text: []const u8, context: ?*layer_view.View, o: BuildO
             return error.Refused;
         },
     };
-    // Whether the USER is one the image has is known once it is built (`run`).
+    // Whether the USER is one the image has is known once it is built (`run`). An API build's
+    // image is not run here: its USER is the client's to run as.
     const user = p.stages[p.final].config.user;
-    if (!images.runsAsRoot(user) and b.how.userns != .mapped) {
+    if (o.api == null and !images.runsAsRoot(user) and b.how.userns != .mapped) {
         why.* = try std.fmt.allocPrint(arena, "the image runs as USER {s}, and a " ++
             "rootless runner's Docker actions run as root only", .{user});
         return error.Refused;
     }
-    for (p.stages) |stage| for (stage.steps) |st| if (st.op == .run and !images.runsAsRoot(st.op.run.user)) {
-        why.* = try std.fmt.allocPrint(arena, "line {d}: a RUN as USER {s} is not " ++
-            "native yet", .{ st.line, st.op.run.user });
+    // A RUN as another USER runs as its ids, which a rootless runner has not: its job has one id.
+    // Whether the image has the user is known when the RUN's layers are there (`BuildRunner`).
+    if (b.how.userns != .mapped) for (p.stages) |stage| for (stage.steps) |st| if (st.op == .run and !images.runsAsRoot(st.op.run.user)) {
+        why.* = try std.fmt.allocPrint(arena, "line {d}: a RUN as USER {s} needs a root runner " ++
+            "(a rootless runner's job has one id)", .{ st.line, st.op.run.user });
         return error.Refused;
     };
     return p;
@@ -817,6 +820,15 @@ const BuildRunner = struct {
         const r: *BuildRunner = @ptrCast(@alignCast(ptr));
         const b = r.b;
         const arena = b.arena;
+        // As the stage's USER, from the image's /etc/passwd and /etc/group as the RUN sees them.
+        var as: ImageUser = .{ .uid = 0, .gid = 0, .groups = &.{} };
+        if (!images.runsAsRoot(op.user)) switch (try resolveUser(arena, lowers, op.user)) {
+            .ok => |u| as = u,
+            .refused => |why| {
+                r.failure = why;
+                return 125;
+            },
+        };
         const dirs = if (r.api != null) api_dirs else action_dirs;
         for (dirs) |d|
             try std.Io.Dir.cwd().createDirPath(b.io, try std.fmt.allocPrint(arena, "{s}/{s}", .{ b.dir, d }));
@@ -834,7 +846,7 @@ const BuildRunner = struct {
             r.tee = .{ .a = out, .b = api.out };
             out = r.tee.output();
         }
-        const ended = try b.execBuild(op.argv, op.env, 0, 0, out, .{
+        const ended = try b.execBuild(op.argv, op.env, as.uid, as.gid, out, .{
             .lowers = lowers,
             .upper = upper,
             .work = dirs[3],
@@ -845,6 +857,7 @@ const BuildRunner = struct {
             .work = dirs[1],
             .merged = dirs[2],
             .workdir = op.workdir,
+            .groups = as.groups,
             .binds = if (r.api) |api| api.binds else b.binds,
             .api = r.api != null,
         });
