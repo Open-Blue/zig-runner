@@ -716,13 +716,20 @@ test "finish cancels a sender blocked on a peer that reads nothing, within a bou
     const l = &j.l;
     Live.onLine(l, 1, 1, "a line the feed has no room for");
     l.task = try io.concurrent(Live.run, .{l});
-    // The sender takes the batch at its 500 ms and waits in the full queue (its limit is 5 s).
-    try io.sleep(.fromMilliseconds(900), .awake);
-    const started = std.Io.Clock.awake.now(io);
+    // The sender takes the batch at its 500 ms, then sends it into the full queue (its limit is
+    // 5 s). Waited for by what it did, not for a time: on a loaded machine a fixed sleep could end
+    // before it took the batch, and `finish` would send it itself, waiting out that limit.
+    while (true) {
+        l.mu.lockUncancelable(io);
+        const taken = l.pending[1].items.len == 0;
+        l.mu.unlock(io);
+        if (taken) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
     l.finish(&.{});
-    const took = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-    // Cancelled, not waited for: the send's own 5 s limit and the close's 4 s would be 8 s or more.
-    try std.testing.expect(took < 6500);
+    // Cancelled, not waited for: a send that ran to its limit says the feed was lost to a Timeout.
+    // Told by what was said, not how long it took, so a slow machine cannot fail it.
+    try std.testing.expect(std.mem.indexOf(u8, j.w.buffered(), "live log feed lost") == null);
     try std.testing.expect(l.task == null);
     try std.testing.expect(!l.feed_open);
     try std.testing.expectEqual(@as(u32, 0), l.feed_reopened);
