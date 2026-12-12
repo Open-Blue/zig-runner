@@ -2022,6 +2022,12 @@ fn stepInit(
     // From here the helper's failures would be the step's output; the step's stderr is its
     // stdout, as the script's `exec 2>&1` would make it anyway.
     _ = linux.dup2(1, 2);
+    // Nothing but those three reaches the step's program. Every descriptor the runner opens is
+    // close-on-exec, but one it inherited without (a service manager's, a wrapper script's) would
+    // otherwise pass through to the step: inside the sandbox, past `pivot_root`, where a
+    // descriptor of a host directory is a way out of it (runc's CVE-2024-21626). Marked, not
+    // closed, so a failed exec can still say why on stdout. Linux 5.11, as overlay's `userxattr`.
+    check("close what the runner inherited", linux.close_range(3, std.math.maxInt(linux.fd_t), .{ .UNSHARE = false, .CLOEXEC = true }));
     defaultSignals();
     if (in_image) execCommand(argv, envp);
     const path = switch (program) {
