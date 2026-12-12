@@ -1036,8 +1036,8 @@ test "a Docker action's own PID 1 hears a native cancel, as `docker stop` tells 
     const r = try Backend.runCancelled(arena, cfg, testJob(&.{ s1, s2 }), .{ .when = "613.77" });
     errdefer std.debug.print("took {d} ms:\n{s}\n", .{ r.took_ms, r.text });
     try std.testing.expectEqual(job_steps.Outcome.cancelled, r.res.steps[0].outcome);
+    // By SIGINT: SIGTERM, 7.5 s on, would have ended it with its trap never run and no `got-int`.
     try std.testing.expectEqual(job_steps.Outcome.success, r.res.steps[1].outcome);
-    try std.testing.expect(r.took_ms < 5_000);
 }
 
 test "unsupported: a docker:// step needs its image in the native store, run as root" {

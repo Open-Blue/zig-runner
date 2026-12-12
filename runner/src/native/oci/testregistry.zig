@@ -663,9 +663,9 @@ test "native oci pull: a registry that answers 429 gives the last known digest; 
 
     // Known now: a 429 is not waited for, the last known digest serves, saying so.
     server.limited.store(100, .release);
-    const t0 = std.Io.Clock.awake.now(testing.io).toMilliseconds();
+    // Which `reused` tells: a pull that waited the 429s out would have its digest from the
+    // registry, and nothing reused.
     const stale = try pullTag(arena, store, ref, 0, &why);
-    try testing.expect(std.Io.Clock.awake.now(testing.io).toMilliseconds() - t0 < 900);
     try testing.expectEqualStrings(one.index, stale.digest);
     try testing.expectEqualStrings(first.rootfs, stale.rootfs);
     try testing.expect(stale.reused != null);

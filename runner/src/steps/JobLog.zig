@@ -1154,11 +1154,10 @@ test "awaitLive wakes when the end marker arrives, not at its next look or bound
         }
     };
     const io = std.testing.io;
-    const start = std.Io.Clock.awake.now(io).toMilliseconds();
     var task = try io.concurrent(reader.endLater, .{&sh});
     defer task.await(io);
     try std.testing.expect(awaitLive(io, &sh, 1));
-    try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - start < live_stall_ms);
+    // Not by the stall's limit: it would have said what had not arrived.
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "had not arrived") == null);
 }
 

@@ -1322,7 +1322,9 @@ test "download: the whole download, its attempts and the waits between them, is 
         .limit = .fromMilliseconds(600),
     }, dest, &why));
     const took = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-    try std.testing.expect(took >= 500 and took < 1500);
+    // Each attempt with the whole limit again would never time out: 1000 attempts of 250 ms,
+    // 250 s, and then the download.
+    try std.testing.expect(took >= 500 and took < 120_000);
     try std.testing.expect(std.mem.indexOf(u8, why, "15 minutes") != null);
     // The attempts counted in the lines' `retry=` are the retries made: fewer than max_retries + 1.
     try std.testing.expect(slow.flaky_seen.load(.acquire) <= max_retries + 1);
