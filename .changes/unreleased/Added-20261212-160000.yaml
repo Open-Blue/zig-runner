@@ -1,0 +1,3 @@
+kind: Added
+body: 'docs/RUNNER-LOGIC.md: a map of the runner''s logic in diagrams, from the process starting to one step in its sandbox, each box named after the function to search for: the pool, one job, the memory gate, GitHub and Gitea, trust, steps, logs and masking, cancellation, the native backend and its Docker API, and the network library.'
+time: 2026-12-12T16:00:00.000000000-05:00
