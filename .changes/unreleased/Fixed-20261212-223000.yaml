@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'CONTRIBUTING.md lists the branch prefixes the pre-push hook takes: fix/ is not one of them (bugfix/ and hotfix/ are)'
+time: 2026-12-12T22:30:00.000000000-05:00

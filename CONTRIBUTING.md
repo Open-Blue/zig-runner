@@ -115,8 +115,8 @@ CI checks the same things whatever the hooks did. Don't push with `--no-verify`.
 
 ## Making a change
 
-1. **Branch from `main`** with a prefix (`feature/`, `feat/`, `fix/`, `bugfix/`, `hotfix/`,
-   `security/`, `ci/`, `release/`, `docs/`, `perf/` or `refactor/`); the pre-push hook refuses a
+1. **Branch from `main`** with a prefix (`feature/`, `feat/`, `bugfix/`, `hotfix/`, `security/`,
+   `ci/`, `release/`, `docs/`, `perf/` or `refactor/`); the pre-push hook refuses a
    branch without one. The prefix only sorts branches: the release's bump comes from the
    changelog entries (below).
 2. **Add a changelog entry** with `changie new` (below).
