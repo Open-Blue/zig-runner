@@ -1010,8 +1010,11 @@ const Planner = struct {
                 if (!is_http) return p.refuseFmt(ins.line, "ADD of {s}: only http and https URLs are native", .{src});
                 const fetch = p.context.fetchFn orelse return p.refuse(ins.line, "ADD of a URL needs the network");
                 p.context.fetch_why = "";
-                const got = fetch(p.context, arena, src) catch |e|
+                const got = fetch(p.context, arena, src) catch |e| {
+                    // A cancel is the build's stop, not a refusal of the Dockerfile.
+                    if (e == error.Canceled) return error.Canceled;
                     return p.refuseFmt(ins.line, "ADD of {s} failed: {s}{s}{s}", .{ src, @errorName(e), if (p.context.fetch_why.len > 0) ": " else "", p.context.fetch_why });
+                };
                 try sources.append(arena, .{ .url = .{ .url = src, .file = got.file, .name = urlName(src) } });
                 try urls.append(arena, try arena.dupe(u8, &got.digest));
                 continue;
@@ -1662,8 +1665,12 @@ fn tarHeader(h: *const [512]u8) bool {
 }
 
 /// A failed step's upper removed; one that stays is only disk used, so it is logged, not the build's error.
+/// A cancel is not logged: it cannot be returned from here, so it is re-armed (std.Io delivers it
+/// once) for the build's next cancelation point.
 fn discard(io: std.Io, upper: []const u8) void {
-    std.Io.Dir.cwd().deleteTree(io, upper) catch |e|
+    std.Io.Dir.cwd().deleteTree(io, upper) catch |e| if (e == error.Canceled)
+        io.recancel()
+    else
         std.log.warn("native: cannot remove a failed step's layer {s}: {s}", .{ upper, @errorName(e) });
 }
 
@@ -1758,9 +1765,15 @@ const Copier = struct {
             .owners = linux.geteuid() == 0,
             .pipeline = false,
             .whiteouts = false,
-        }, &totals) catch |err| return switch (err) {
-            error.OutOfMemory => err,
-            else => c.fail("ADD of {s}: the archive could not be unpacked: {t}", .{ name, err }),
+        }, &totals) catch |err| {
+            // A cancel is the build's stop, not an archive that could not be unpacked; one that came
+            // while the archive was read reaches `oci_layer` as a read that failed.
+            const read_canceled = if (fr.err) |re| re == error.Canceled else false;
+            if (err == error.Canceled or (err == error.ReadFailed and read_canceled)) return error.Canceled;
+            return switch (err) {
+                error.OutOfMemory => err,
+                else => c.fail("ADD of {s}: the archive could not be unpacked: {t}", .{ name, err }),
+            };
         };
         return true;
     }

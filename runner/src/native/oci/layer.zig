@@ -66,7 +66,7 @@ pub const Error = error{
     /// bzip2, which Zig's standard library does not read, or xz, whose decoder there holds a
     /// whole block in memory: a few megabytes could be gigabytes, outside any job's cgroup.
     UnsupportedCompression,
-} || Allocator.Error || FsError;
+} || Allocator.Error || FsError || std.Io.Cancelable;
 
 pub const FsError = error{FsFailed};
 
@@ -159,8 +159,15 @@ fn applyPiped(
     // Closed whatever came before: a producer blocked on a full queue (the tar ended early, or
     // failed) is let go.
     pipe.queue.close(io);
+    // A cancel the queue gave the tar reader came to it as a read that failed (`Pipe.stream`):
+    // it is the job's stop, not the layer's fault, and std.Io delivers it once. The producer is
+    // cancelled, not waited for: blocked on the registry's connection, it would hold up the cancel.
+    if (pipe.canceled) {
+        group.cancel(io);
+        return error.Canceled;
+    }
     // Canceled means the pull is being abandoned; the group has ended all the same.
-    group.await(io) catch return error.ReadFailed;
+    try group.await(io);
     // The producer's failure first: the tar reader sees it only as an archive that ends.
     if (pipe.failed) return error.ReadFailed;
     try result;
@@ -177,6 +184,8 @@ const Pipe = struct {
     hasher: Sha256 = .init(.{}),
     /// Set by the producer before it closes the queue, read after the group is awaited.
     failed: bool = false,
+    /// Set by the consumer when the queue's wait was cancelled: a reader's error cannot say so.
+    canceled: bool = false,
     reader: std.Io.Reader,
     io: std.Io,
     /// The producer's chunk, then the queue's storage, then the consumer's buffer.
@@ -230,7 +239,10 @@ const Pipe = struct {
         const dest = limit.slice(&buf);
         const n = p.queue.get(p.io, dest, 1) catch |e| switch (e) {
             error.Closed => return error.EndOfStream,
-            error.Canceled => return error.ReadFailed,
+            error.Canceled => {
+                p.canceled = true;
+                return error.ReadFailed;
+            },
         };
         // Hashed here, not by the producer: inflating is the slower of the two, and this thread
         // waits for it.
@@ -664,7 +676,7 @@ fn whiteout(
         var dir: std.Io.Dir = .{ .handle = parent };
         var names: std.ArrayList([]const u8) = .empty;
         var it = dir.iterate();
-        while (it.next(io) catch return fsFail("read a directory", .IO)) |child| {
+        while (it.next(io) catch |e| return if (e == error.Canceled) error.Canceled else fsFail("read a directory", .IO)) |child| {
             const full = if (parent_path.len == 0)
                 child.name
             else
@@ -695,7 +707,8 @@ fn replace(io: std.Io, parent: linux.fd_t, name: [:0]const u8, dir: bool) Error!
 
 /// Removes `name` in `parent` and, for a directory, everything under it, through no symlink. A
 /// directory without write permission for its owner gets it first (a rootless runner's files).
-pub fn removeAt(io: std.Io, parent: linux.fd_t, name: [:0]const u8) FsError!void {
+/// A cancel while a directory is read is returned as it is: it is no failure of the filesystem.
+pub fn removeAt(io: std.Io, parent: linux.fd_t, name: [:0]const u8) (FsError || std.Io.Cancelable)!void {
     const rc = linux.unlinkat(parent, name, 0);
     switch (linux.errno(rc)) {
         .SUCCESS, .NOENT => return,
@@ -716,7 +729,7 @@ pub fn removeAt(io: std.Io, parent: linux.fd_t, name: [:0]const u8) FsError!void
         var dir: std.Io.Dir = .{ .handle = fd };
         var it = dir.iterate();
         var name_buf: [256]u8 = undefined;
-        while (it.next(io) catch return fsFail("read a directory", .IO)) |child| {
+        while (it.next(io) catch |e| return if (e == error.Canceled) error.Canceled else fsFail("read a directory", .IO)) |child| {
             if (child.name.len >= name_buf.len) return fsFail("read a directory", .NAMETOOLONG);
             @memcpy(name_buf[0..child.name.len], child.name);
             name_buf[child.name.len] = 0;
@@ -1155,3 +1168,40 @@ test "allocation failures: a layer applied, with PAX headers, whiteouts, gzip an
 /// The fixtures of the gzip and zstd test (see there).
 pub const test_zstd = [_]u8{ 0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x68, 0x6d, 0x02, 0x00, 0x72, 0x43, 0x0b, 0x10, 0xb0, 0xeb, 0x67, 0x14, 0xca, 0x57, 0xc3, 0x12, 0x09, 0x43, 0x5a, 0xe0, 0x5b, 0x89, 0x72, 0x0a, 0x05, 0x4d, 0xa5, 0x96, 0xdd, 0x85, 0x92, 0xb5, 0xd6, 0xa1, 0x78, 0x82, 0xe8, 0xda, 0xf7, 0x39, 0x1f, 0xe5, 0xd8, 0xe2, 0xde, 0x18, 0x37, 0x5d, 0x8a, 0x94, 0xec, 0x05, 0x0b, 0x20, 0x80, 0x19, 0x99, 0x07, 0xf7, 0x05, 0x18, 0x07, 0x64, 0xc3, 0x79, 0x0a, 0x63, 0x00, 0x84, 0xbf, 0x9f, 0xc3, 0x83, 0x39, 0xc1, 0xa0, 0x00, 0xc3, 0xa9, 0xca, 0x01, 0xd8, 0x22, 0x42, 0x6f };
 pub const test_gzip = [_]u8{ 0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xed, 0xd1, 0x31, 0x0a, 0xc2, 0x40, 0x10, 0x05, 0xd0, 0xad, 0x3d, 0x85, 0x27, 0x90, 0xdd, 0xb8, 0xd9, 0x9c, 0xc7, 0x2a, 0x58, 0x45, 0xe2, 0x06, 0x82, 0xa7, 0x77, 0xb5, 0xb4, 0xd0, 0xca, 0x40, 0xe0, 0xbd, 0xe6, 0xc3, 0xfc, 0x66, 0x98, 0x19, 0x1f, 0xd7, 0xdb, 0xa9, 0xae, 0x35, 0xfc, 0x51, 0x6c, 0x4a, 0xc9, 0xef, 0x6c, 0x3e, 0xb3, 0xe9, 0x43, 0xca, 0x7d, 0x97, 0x87, 0x21, 0xe6, 0xd7, 0x3c, 0xa5, 0x73, 0x57, 0xc2, 0x31, 0x86, 0x0d, 0x2c, 0xf7, 0x7a, 0x99, 0xdb, 0x2a, 0xf3, 0x34, 0x7d, 0x3d, 0xc2, 0xaf, 0x7e, 0xa7, 0xc6, 0xf6, 0xff, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x6f, 0x9e, 0xdf, 0x2f, 0x78, 0xa5, 0x00, 0x28, 0x00, 0x00 };
+
+test "native oci layer: a cancel while a layer unpacks on two threads is a cancel, not a read that failed" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try openRoot(testing.io, &tmp, a.allocator());
+    defer _ = linux.close(root);
+
+    const Task = struct {
+        root: linux.fd_t,
+        got: Error!bool = false,
+
+        /// A registry that never sends the layer's bytes: the producer waits in it until cancelled,
+        /// and the tar reader on an empty queue, where the pending cancel reaches it.
+        fn silent(_: *std.Io.Reader, _: *std.Io.Writer, _: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            testing.io.sleep(.fromSeconds(600), .awake) catch return error.ReadFailed;
+            return error.EndOfStream;
+        }
+
+        fn run(t: *@This()) void {
+            var buf: [64]u8 = undefined;
+            var src: std.Io.Reader = .{ .vtable = &.{ .stream = silent }, .buffer = &buf, .seek = 0, .end = 0 };
+            // Waits until it is cancelled, then takes the cancel up again: it is pending while the
+            // layer unpacks, as when a job is cancelled during its image's pull.
+            testing.io.sleep(.fromSeconds(600), .awake) catch {};
+            testing.io.recancel();
+            var totals: Totals = .{};
+            t.got = applyPiped(testing.allocator, testing.io, t.root, &src, "", .{ .owners = false, .pipeline = true }, &totals);
+        }
+    };
+    var t: Task = .{ .root = root };
+    var task = try testing.io.concurrent(Task.run, .{&t});
+    // Returns once the task has: the producer, cancelled too, did not hold it up for its 600 s.
+    task.cancel(testing.io);
+    try testing.expectError(error.Canceled, t.got);
+}

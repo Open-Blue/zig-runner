@@ -103,8 +103,10 @@ pub fn holdDir(arena: Allocator, io: std.Io, dir: []const u8) !?std.Io.File {
     if (std.Io.Dir.cwd().access(io, dir, .{})) |_| {
         _ = linux.utimensat(f.handle, null, null, 0);
         return f;
-    } else |_| {
+    } else |e| {
         f.close(io);
+        // A cancel is not "not there": taken for it, `ensure` would make the tree again.
+        if (e == error.Canceled) return error.Canceled;
         return null;
     }
 }
@@ -132,7 +134,8 @@ pub fn ensure(
         if (try holdDir(arena, io, dir)) |lock| return .{ .dir = dir, .made = made, .lock = lock };
         const lock = try lockDir(arena, io, dir, lock_ex);
         defer lock.close(io);
-        if (cwd.access(io, dir, .{})) |_| {} else |_| {
+        if (cwd.access(io, dir, .{})) |_| {} else |e| {
+            if (e == error.Canceled) return error.Canceled;
             // A runner that died while making it left this; the lock says no one is making it now.
             const tmp = try std.fmt.allocPrint(arena, "{s}/{s}/.tmp-{s}", .{ s.root, kind, key });
             removeTree(io, tmp);
@@ -189,10 +192,14 @@ pub fn removeTree(io: std.Io, path: []const u8) void {
     }, 0);
     if (linux.errno(rc) != .SUCCESS) return;
     defer _ = linux.close(@intCast(rc));
-    layer.removeAt(io, @intCast(rc), name) catch
-        std.log.warn("native: cannot remove {s}: {s} ({s})", .{
+    layer.removeAt(io, @intCast(rc), name) catch |e| switch (e) {
+        // Not a failure to say: the job is stopping. Nothing here can return it, and std.Io
+        // delivers it once, so it is re-armed for what runs next.
+        error.Canceled => io.recancel(),
+        error.FsFailed => std.log.warn("native: cannot remove {s}: {s} ({s})", .{
             path, layer.last_fs_error.op, @tagName(layer.last_fs_error.errno),
-        });
+        }),
+    };
 }
 
 // --- a step's upper flattened onto its lower ---

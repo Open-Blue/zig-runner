@@ -185,7 +185,12 @@ pub fn fetchInto(b: *Backend, mount: []const u8, src: Source, expect: ?[]const u
     const dir = try std.fmt.allocPrint(arena, "{s}/source-{d}", .{ b.dir, b.preflights });
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(b.io, dir);
-    defer cwd.deleteTree(b.io, dir) catch |e| std.log.warn("native: the downloaded archive in {s} is left behind: {s}", .{ dir, @errorName(e) });
+    // A cancel is not a failure to warn of; a defer cannot return it, so it is re-armed (std.Io
+    // delivers it once) for what the job runs next.
+    defer cwd.deleteTree(b.io, dir) catch |e| if (e == error.Canceled)
+        b.io.recancel()
+    else
+        std.log.warn("native: the downloaded archive in {s} is left behind: {s}", .{ dir, @errorName(e) });
     const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, archive_name });
 
     if (try downloadFailure(arena, b.gpa, b.io, src, path)) |msg| return .{ .failed = msg };
@@ -220,11 +225,13 @@ pub fn fetchInto(b: *Backend, mount: []const u8, src: Source, expect: ?[]const u
 }
 
 /// Why `src` could not be downloaded into `path`, for the step to say, or null when it was. Only
-/// the download's own failures are one: memory that ran out is an error, not a verdict on it.
+/// the download's own failures are one: memory that ran out, or a cancel, is an error, not a
+/// verdict on it.
 fn downloadFailure(arena: Allocator, gpa: Allocator, io: std.Io, src: Source, path: []const u8) !?[]const u8 {
     var why: []const u8 = "";
     download(arena, gpa, io, src, path, &why) catch |e| switch (e) {
-        error.OutOfMemory => return e,
+        // Nor is a cancel: the job stops, and the step does not say it failed.
+        error.OutOfMemory, error.Canceled => return e,
         else => return try std.fmt.allocPrint(
             arena,
             "could not download {s}: {s}",
@@ -389,7 +396,12 @@ pub fn commitOf(arena: Allocator, io: std.Io, path: []const u8) !?[]const u8 {
     var window: [std.compress.flate.max_window_len]u8 = undefined;
     var d: std.compress.flate.Decompress = .init(&fr.interface, .gzip, &window);
     var head: [1024]u8 = undefined;
-    const n = d.reader.readSliceShort(&head) catch return null;
+    const n = d.reader.readSliceShort(&head) catch {
+        // A cancel reaches the decompressor as a read that failed: it is the job's, not an
+        // archive without a commit.
+        if (fr.err) |e| if (e == error.Canceled) return error.Canceled;
+        return null;
+    };
     return paxCommit(arena, head[0..n]);
 }
 

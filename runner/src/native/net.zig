@@ -861,12 +861,15 @@ pub fn natRules(
     if (ups.len == 0) return "the host has no default route for the jobs' traffic to leave by";
     const cwd = std.Io.Dir.cwd();
     const fwd_path = "/proc/sys/net/ipv4/ip_forward";
-    const fwd = readProc(arena, io, fwd_path) orelse "0";
+    const fwd = (try readProcCancelable(arena, io, fwd_path)) orelse "0";
     if (!std.mem.startsWith(u8, fwd, "1")) {
-        cwd.writeFile(io, .{ .sub_path = fwd_path, .data = "1" }) catch |e|
+        cwd.writeFile(io, .{ .sub_path = fwd_path, .data = "1" }) catch |e| {
+            // A cancel is the job's stop, not the host refusing: it is returned, never the reason.
+            if (e == error.Canceled) return error.Canceled;
             return try std.fmt.allocPrint(arena, "cannot turn on IPv4 forwarding: {s}", .{
                 @errorName(e),
             });
+        };
         std.log.warn("native: turned on IPv4 forwarding (net.ipv4.ip_forward=1, host-wide) for " ++
             "the jobs' NAT; it stays on (docs/native-backend.md)", .{});
     }
@@ -876,7 +879,7 @@ pub fn natRules(
             "traffic has rules of its own)", .{});
     // Rules made with iptables-legacy are not nftables': a legacy FORWARD policy of DROP would
     // drop the jobs' traffic past the runner's accepts.
-    const legacy = readProc(arena, io, "/proc/net/ip_tables_names") orelse "";
+    const legacy = (try readProcCancelable(arena, io, "/proc/net/ip_tables_names")) orelse "";
     if (std.mem.indexOf(u8, legacy, "filter") != null)
         std.log.warn("native: this host has iptables-legacy tables (/proc/net/ip_tables_names), " ++
             "which the jobs' nftables rules do not reach; a legacy FORWARD policy of DROP " ++
@@ -887,7 +890,7 @@ pub fn natRules(
 /// The host's uplinks: the interfaces of its IPv4 default routes (`/proc/net/route`), the bridge
 /// left out.
 pub fn uplinks(arena: Allocator, io: std.Io) ![]const []const u8 {
-    const text = routeTable(arena, io) orelse return &.{};
+    const text = (try routeTable(arena, io)) orelse return &.{};
     var out: std.ArrayList([]const u8) = .empty;
     var it = routes(text);
     while (it.next()) |r| {
@@ -903,23 +906,35 @@ pub fn uplinks(arena: Allocator, io: std.Io) ![]const []const u8 {
 /// Docker's or podman's bridge, a VPN) other than the bridge's covers some of it. Null when none
 /// does. Default routes are left out: everything overlaps them.
 pub fn subnetClash(arena: Allocator, io: std.Io, subnet: Subnet) !?[]const u8 {
-    return clashIn(arena, routeTable(arena, io) orelse return null, subnet);
+    return clashIn(arena, (try routeTable(arena, io)) orelse return null, subnet);
 }
 
-fn routeTable(arena: Allocator, io: std.Io) ?[]const u8 {
-    return readProc(arena, io, "/proc/net/route");
+fn routeTable(arena: Allocator, io: std.Io) std.Io.Cancelable!?[]const u8 {
+    return readProcCancelable(arena, io, "/proc/net/route");
 }
 
 /// A /proc file's contents, read to its end (up to 1 MiB): /proc reports its files' sizes as 0,
-/// so a read sized by `stat` (`readFileAlloc`) gets nothing.
+/// so a read sized by `stat` (`readFileAlloc`) gets nothing. A cancel cannot be returned here, so
+/// it is re-armed for the caller's next cancelation point (std.Io delivers it once).
 pub fn readProc(arena: Allocator, io: std.Io, path: []const u8) ?[]const u8 {
-    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    return readProcCancelable(arena, io, path) catch {
+        io.recancel();
+        return null;
+    };
+}
+
+/// `readProc`, with a cancel returned: the file is not missing, and nothing is to be decided as if
+/// it were.
+fn readProcCancelable(arena: Allocator, io: std.Io, path: []const u8) std.Io.Cancelable!?[]const u8 {
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch |e|
+        return if (e == error.Canceled) error.Canceled else null;
     defer f.close(io);
     var out: std.ArrayList(u8) = .empty;
     var buf: [4096]u8 = undefined;
     while (out.items.len < 1 << 20) {
         const n = f.readStreaming(io, &.{&buf}) catch |e| switch (e) {
             error.EndOfStream => break,
+            error.Canceled => return error.Canceled,
             else => return null,
         };
         if (n == 0) break;
@@ -1022,8 +1037,11 @@ pub const fallback_nameservers = [_][4]u8{ .{ 8, 8, 8, 8 }, .{ 8, 8, 4, 4 } };
 pub fn jobResolver(arena: Allocator, io: std.Io, paths: []const []const u8, subnet: Subnet) !Resolver {
     var first: ?Resolver = null;
     for (paths) |p| {
-        const text = std.Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(64 * 1024)) catch
-            continue;
+        // A cancel is not a file missing: taken for one, the job was given the public fallback.
+        const text = std.Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(64 * 1024)) catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            else => continue,
+        };
         const r = try filterResolvConf(arena, text, subnet, p);
         if (!r.fallback) return r;
         if (first == null) first = r;

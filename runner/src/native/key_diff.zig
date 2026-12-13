@@ -218,8 +218,8 @@ fn indexPath(arena: Allocator, root: []const u8, id: []const u8) ![]const u8 {
 }
 
 pub fn readIndex(arena: Allocator, io: std.Io, root: []const u8, id: []const u8) ?Entry {
-    const text = std.Io.Dir.cwd().readFileAlloc(io, indexPath(arena, root, id) catch return null, arena, .limited(max_bytes)) catch
-        return null;
+    const text = std.Io.Dir.cwd().readFileAlloc(io, indexPath(arena, root, id) catch return null, arena, .limited(max_bytes)) catch |e|
+        return rearmed(io, e, @as(?Entry, null));
     const nl = std.mem.indexOfScalar(u8, text, '\n') orelse return null;
     const head = text[0..nl];
     if (!std.mem.startsWith(u8, head, "key ")) return null;
@@ -248,10 +248,11 @@ pub fn writeIndex(
         root, &std.fmt.bytesToHex(raw, .lower),
     }) catch return;
     const cwd = std.Io.Dir.cwd();
-    cwd.writeFile(io, .{ .sub_path = tmp, .data = text }) catch return;
+    cwd.writeFile(io, .{ .sub_path = tmp, .data = text }) catch |e| return rearm(io, e);
     cwd.rename(tmp, cwd, indexPath(arena, root, id) catch return, io) catch |e| {
-        logfmt.warn("step_index_not_written", "err={t}", .{e});
+        if (e != error.Canceled) logfmt.warn("step_index_not_written", "err={t}", .{e});
         cwd.deleteFile(io, tmp) catch |e2| std.log.debug("native: {s}: {s}", .{ tmp, @errorName(e2) });
+        rearm(io, e);
     };
 }
 
@@ -262,7 +263,7 @@ pub fn writeIndex(
 pub fn readEntries(arena: Allocator, io: std.Io, root: []const u8, id: []const u8) ?u64 {
     const path = std.fmt.allocPrint(arena, "{s}/steps/{s}.n", .{ root, id }) catch return null;
     var buf: [32]u8 = undefined;
-    const text = std.Io.Dir.cwd().readFile(io, path, &buf) catch return null;
+    const text = std.Io.Dir.cwd().readFile(io, path, &buf) catch |e| return rearmed(io, e, @as(?u64, null));
     return std.fmt.parseInt(u64, std.mem.trim(u8, text, " \n"), 10) catch null;
 }
 
@@ -276,11 +277,23 @@ pub fn writeEntries(arena: Allocator, io: std.Io, root: []const u8, id: []const 
     io.random(&raw);
     const tmp = std.fmt.allocPrint(arena, "{s}/steps/.tmp-{s}", .{ root, &std.fmt.bytesToHex(raw, .lower) }) catch return;
     const cwd = std.Io.Dir.cwd();
-    cwd.writeFile(io, .{ .sub_path = tmp, .data = text }) catch return;
+    cwd.writeFile(io, .{ .sub_path = tmp, .data = text }) catch |e| return rearm(io, e);
     cwd.rename(tmp, cwd, path, io) catch |e| {
-        logfmt.warn("step_size_not_written", "err={t}", .{e});
+        if (e != error.Canceled) logfmt.warn("step_size_not_written", "err={t}", .{e});
         cwd.deleteFile(io, tmp) catch |e2| std.log.debug("native: {s}: {s}", .{ tmp, @errorName(e2) });
+        rearm(io, e);
     };
+}
+
+/// The index is best effort: what fails here costs a miss, and is dropped. A cancel is not: std.Io
+/// delivers it once, so it is re-armed for what the job runs next, and is never logged as a failure.
+fn rearm(io: std.Io, e: anyerror) void {
+    if (e == error.Canceled) io.recancel();
+}
+
+fn rearmed(io: std.Io, e: anyerror, as: anytype) @TypeOf(as) {
+    rearm(io, e);
+    return as;
 }
 
 test "a step's last layer size is kept and read back" {
@@ -302,15 +315,21 @@ test "a step's last layer size is kept and read back" {
 pub fn sweep(arena: Allocator, io: std.Io, root: []const u8) void {
     const cwd = std.Io.Dir.cwd();
     const dir_path = std.fmt.allocPrint(arena, "{s}/steps", .{root}) catch return;
-    var dir = cwd.openDir(io, dir_path, .{ .iterate = true }) catch return;
+    var dir = cwd.openDir(io, dir_path, .{ .iterate = true }) catch |e| return rearm(io, e);
     defer dir.close(io);
     const old = std.Io.Clock.real.now(io).toNanoseconds() -
         @as(i128, index_days) * std.time.ns_per_day;
     var it = dir.iterate();
-    while (it.next(io) catch null) |e| {
-        const st = dir.statFile(io, e.name, .{}) catch continue;
-        if (st.mtime.toNanoseconds() < old) dir.deleteFile(io, e.name) catch |err|
+    // A cancel ends the sweep, re-armed; any other failure skips what it was about.
+    while (it.next(io) catch |e| return rearm(io, e)) |e| {
+        const st = dir.statFile(io, e.name, .{}) catch |err| {
+            if (err == error.Canceled) return rearm(io, err);
+            continue;
+        };
+        if (st.mtime.toNanoseconds() < old) dir.deleteFile(io, e.name) catch |err| {
+            if (err == error.Canceled) return rearm(io, err);
             std.log.debug("native: {s}: {s}", .{ e.name, @errorName(err) });
+        };
     }
 }
 

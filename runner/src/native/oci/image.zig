@@ -120,7 +120,7 @@ pub fn pull(
     // A pinned reference seen before: its platform's manifest is known, and its rootfs is here.
     if (ref.digest) |d| {
         const known = cwd.readFileAlloc(io, try store.refPath(arena, d, platform.name()), arena, .limited(128)) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
+            error.OutOfMemory, error.Canceled => |x| return x,
             else => null,
         };
         if (known) |m| if (registry.validDigest(m)) {
@@ -176,6 +176,8 @@ pub fn pull(
         }
     }
     const top = c.manifest(ref.reference()) catch |e| {
+        // A cancel is no failure of the registry's: nothing is said of it (`fail`).
+        if (e == error.Canceled) return e;
         if (fallback) |*img| if (c.unavailable(e)) {
             if (moved_to) |n| {
                 // The registry said the tag names `n` now, so the stored digest is not what the tag
@@ -232,6 +234,7 @@ pub fn pull(
         .ptr = &unpack,
         .makeFn = Unpack.make,
     }) catch |e| {
+        if (e == error.Canceled) return e;
         if (unpack.why.len > 0) why.* = unpack.why;
         return fail(arena, why, &c, e, "its layers");
     };
@@ -259,6 +262,8 @@ fn reuse(arena: Allocator, img: *Image, c: *const registry.Client, e: anyerror, 
 }
 
 fn fail(arena: Allocator, why: *[]const u8, c: *const registry.Client, e: anyerror, what: []const u8) anyerror {
+    // A cancel is the job's stop, not a pull that failed: it is returned with nothing to say.
+    if (e == error.Canceled) return e;
     // Returns the error rather than an error union: out of memory, that is the error returned.
     if (why.len == 0) why.* = if (c.why.len > 0)
         c.why
@@ -302,13 +307,14 @@ pub fn tagPath(arena: Allocator, io: std.Io, store: Store, ref: registry.Ref, cr
 /// logged): made from random bytes the first time, written aside and renamed so a reader never sees
 /// half of it, and read back, so that runners racing to make it use the one that won. A file that
 /// is missing, short or unreadable is replaced; records made under the old one are then never
-/// found, and the registry is asked. Null when it can be neither read nor written.
-fn storeSecret(arena: Allocator, io: std.Io, store: Store) Allocator.Error!?[32]u8 {
+/// found, and the registry is asked. Null when it can be neither read nor written. A cancel is
+/// returned, never taken for a missing file: a fresh secret written then would orphan every record.
+fn storeSecret(arena: Allocator, io: std.Io, store: Store) error{ OutOfMemory, Canceled }!?[32]u8 {
     const path = try std.fmt.allocPrint(arena, "{s}/oci/refs.key", .{store.root});
     const cwd = std.Io.Dir.cwd();
     for (0..2) |_| {
         if (readSecret(arena, io, path)) |k| return k else |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
+            error.OutOfMemory, error.Canceled => |x| return x,
             error.NoSecret => {},
         }
         var fresh: [32]u8 = undefined;
@@ -317,26 +323,31 @@ fn storeSecret(arena: Allocator, io: std.Io, store: Store) Allocator.Error!?[32]
         io.random(&raw);
         const tmp = try std.fmt.allocPrint(arena, "{s}.tmp-{s}", .{ path, &std.fmt.bytesToHex(raw, .lower) });
         {
-            const f = cwd.createFile(io, tmp, .{ .permissions = .fromMode(0o600), .exclusive = true }) catch return null;
+            const f = cwd.createFile(io, tmp, .{ .permissions = .fromMode(0o600), .exclusive = true }) catch |e|
+                return if (e == error.Canceled) error.Canceled else null;
             defer f.close(io);
-            f.writeStreamingAll(io, &fresh) catch return null;
+            f.writeStreamingAll(io, &fresh) catch |e|
+                return if (e == error.Canceled) error.Canceled else null;
             if (linux.errno(linux.fsync(f.handle)) != .SUCCESS) return null;
         }
         cwd.rename(tmp, cwd, path, io) catch |e| {
             cwd.deleteFile(io, tmp) catch |d| std.log.debug("image store: {s} not removed: {t}", .{ tmp, d });
+            if (e == error.Canceled) return error.Canceled;
             std.log.debug("image store: the secret was not put in place: {t}", .{e});
             return null;
         };
     }
     return readSecret(arena, io, path) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
+        error.OutOfMemory, error.Canceled => |x| return x,
         error.NoSecret => null,
     };
 }
 
-fn readSecret(arena: Allocator, io: std.Io, path: []const u8) error{ OutOfMemory, NoSecret }![32]u8 {
+/// The secret at `path`. A read that was cancelled is `error.Canceled`, not `error.NoSecret`: the
+/// file may be whole, and is not to be replaced.
+fn readSecret(arena: Allocator, io: std.Io, path: []const u8) error{ OutOfMemory, Canceled, NoSecret }![32]u8 {
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64)) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
+        error.OutOfMemory, error.Canceled => |x| return x,
         else => return error.NoSecret,
     };
     if (raw.len != 32) return error.NoSecret;
@@ -344,9 +355,9 @@ fn readSecret(arena: Allocator, io: std.Io, path: []const u8) error{ OutOfMemory
 }
 
 /// The record at `path`, or null when there is none or it is not one.
-fn readTag(arena: Allocator, io: std.Io, path: []const u8) Allocator.Error!?TagRecord {
+fn readTag(arena: Allocator, io: std.Io, path: []const u8) error{ OutOfMemory, Canceled }!?TagRecord {
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256)) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
+        error.OutOfMemory, error.Canceled => |x| return x,
         else => return null,
     };
     var it = std.mem.tokenizeAny(u8, raw, " \n");
@@ -357,7 +368,7 @@ fn readTag(arena: Allocator, io: std.Io, path: []const u8) Allocator.Error!?TagR
     return .{ .manifest = manifest, .top = top, .at = at };
 }
 
-fn writeTag(arena: Allocator, io: std.Io, path: []const u8, top: []const u8, manifest: []const u8) Allocator.Error!void {
+fn writeTag(arena: Allocator, io: std.Io, path: []const u8, top: []const u8, manifest: []const u8) error{ OutOfMemory, Canceled }!void {
     const text = try std.fmt.allocPrint(arena, "{s} {s} {d}\n", .{ manifest, top, std.Io.Clock.real.now(io).toSeconds() });
     try writeRef(arena, io, path, text);
 }
@@ -374,10 +385,10 @@ fn imageKey(arena: Allocator, manifest: []const u8, owners: bool) ![]const u8 {
 fn fromStore(arena: Allocator, io: std.Io, store: Store, digest: []const u8, manifest: []const u8, owners: bool, lock: std.Io.File) !?Image {
     const dir = try std.fmt.allocPrint(arena, "{s}/oci/images/{s}", .{ store.root, try imageKey(arena, manifest, owners) });
     const cwd = std.Io.Dir.cwd();
-    // Out of memory is not "not in the store": read as one, the pull reported that the store lost
-    // the image it had just unpacked.
+    // Out of memory, or a cancel, is not "not in the store": read as one, the pull reported that the
+    // store lost the image it had just unpacked.
     const raw = cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/config.json", .{dir}), arena, .limited(max_config)) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
+        error.OutOfMemory, error.Canceled => |x| return x,
         else => return null,
     };
     const cfg = parseConfig(arena, raw) catch |e| switch (e) {
@@ -396,20 +407,23 @@ fn fromStore(arena: Allocator, io: std.Io, store: Store, digest: []const u8, man
 }
 
 /// Records which manifest a pinned index gives this platform: written aside and renamed, so a
-/// reader never sees half of it.
-fn writeRef(arena: Allocator, io: std.Io, path: []const u8, manifest: []const u8) Allocator.Error!void {
+/// reader never sees half of it. A record not written costs a lookup later; a cancel is returned.
+fn writeRef(arena: Allocator, io: std.Io, path: []const u8, manifest: []const u8) error{ OutOfMemory, Canceled }!void {
     var raw: [8]u8 = undefined;
     io.random(&raw);
     const tmp = try std.fmt.allocPrint(arena, "{s}.tmp-{s}", .{ path, &std.fmt.bytesToHex(raw, .lower) });
     const cwd = std.Io.Dir.cwd();
     {
-        const f = cwd.createFile(io, tmp, .{}) catch return;
+        const f = cwd.createFile(io, tmp, .{}) catch |e| return if (e == error.Canceled) error.Canceled else {};
         defer f.close(io);
-        f.writeStreamingAll(io, manifest) catch return;
+        f.writeStreamingAll(io, manifest) catch |e| return if (e == error.Canceled) error.Canceled else {};
         // On disk before its name is: a crash must not leave an empty record under it.
         if (linux.errno(linux.fsync(f.handle)) != .SUCCESS) return;
     }
-    cwd.rename(tmp, cwd, path, io) catch cwd.deleteFile(io, tmp) catch {};
+    cwd.rename(tmp, cwd, path, io) catch |e| {
+        cwd.deleteFile(io, tmp) catch {};
+        if (e == error.Canceled) return error.Canceled;
+    };
 }
 
 const max_config = 8 << 20;
@@ -568,6 +582,10 @@ const Unpack = struct {
             var buf: [64 * 1024]u8 = undefined;
             var fr = f.reader(io, &buf);
             layer.apply(u.gpa, io, root, &fr.interface, diff_id, .{ .owners = u.owners }, &u.totals) catch |e| {
+                // A cancel is the job's stop, not a bad layer: nothing is said of it. One that came
+                // while the blob was read reaches `layer` as a read that failed.
+                const read_canceled = if (fr.err) |re| re == error.Canceled else false;
+                if (e == error.Canceled or (e == error.ReadFailed and read_canceled)) return error.Canceled;
                 u.why = try std.fmt.allocPrint(arena, "{s}: layer {d} ({s}): {s}{s}", .{
                     u.image, n, l.digest, @errorName(e),
                     if (e == error.FsFailed) try std.fmt.allocPrint(arena, " ({s}: {s})", .{
@@ -689,7 +707,7 @@ const Prefetch = struct {
             // Its last use, which an eviction goes by, on the file's own mtime.
             _ = linux.utimensat(linux.AT.FDCWD, try arena.dupeSentinel(u8, path, 0), null, 0);
             return 0;
-        } else |_| {}
+        } else |e| if (e == error.Canceled) return e;
         const tmp = try p.u.store.blobTemp(arena, io, l.digest);
         const f = try cwd.createFile(io, tmp, .{ .exclusive = true });
         {
@@ -766,4 +784,38 @@ test "allocation failures: OCI manifests, indexes and image configs" {
         \\{"architecture":"amd64","os":"linux","config":{"Env":["PATH=/bin","A=1"],"User":"u","WorkingDir":"/w"},
         \\ "rootfs":{"type":"layers","diff_ids":["sha256:1","sha256:2"]},"history":[{"created_by":"x"}]}
     });
+}
+
+test "native oci pull: a cancel while the store's secret is read never writes a fresh one over it" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store: Store = .{ .root = try tmp.dir.realPathFileAlloc(io, ".", arena) };
+    try store.prepare(arena, io);
+    const key = (try storeSecret(arena, io, store)).?;
+
+    const Task = struct {
+        store: Store,
+        io: std.Io,
+        got: (error{ OutOfMemory, Canceled }!?[32]u8) = null,
+
+        fn run(t: *@This()) void {
+            var ta: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer ta.deinit();
+            // Waits until it is cancelled, then takes the cancel up again: it is pending when the
+            // secret is read, as when a job is cancelled while its image is pulled.
+            t.io.sleep(.fromSeconds(60), .awake) catch {};
+            t.io.recancel();
+            t.got = storeSecret(ta.allocator(), t.io, t.store);
+        }
+    };
+    var t: Task = .{ .store = store, .io = io };
+    var task = try io.concurrent(Task.run, .{&t});
+    task.cancel(io);
+    try testing.expectError(error.Canceled, t.got);
+    // The key is the one every tag record was named under, not a fresh one.
+    try testing.expectEqualSlices(u8, &key, &(try readSecret(arena, io, try std.fmt.allocPrint(arena, "{s}/oci/refs.key", .{store.root}))));
 }
