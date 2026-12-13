@@ -6032,8 +6032,35 @@ test "a native job cancelled at the end of any phase, by GitHub or by the runner
     }
     const before = try Leftovers.take(arena, cfg, root);
 
+    // Every phase but those this job may not have: an image (`container:` jobs), `syncfs` (one of
+    // the store's sync modes, which the machine decides), a flattened layer (image builds), and
+    // as rootless the network's, which a rootless job shares with the host. A sweep that reached
+    // fewer would test less than it says, and a phase added later is swept or listed here.
+    var unreached: std.EnumSet(phases.Phase) = .initMany(&.{ .image, .provision, .syncfs, .flatten });
+    if (std.os.linux.geteuid() != 0) for ([_]phases.Phase{ .slot, .nat, .netns }) |p| unreached.insert(p);
+
+    // ZIG_TEST_CANCEL_SWEEP=one (zig-race-tests.sh's, for the stress rounds and Valgrind, which
+    // run this test again and again and whose rounds have a time limit): one phase for each
+    // cancel, picked from ZIG_TEST_CANCEL_SWEEP_SEED (random, printed), not every one.
+    var env = try std.testing.environ.createMap(arena);
+    const just_one = if (env.get("ZIG_TEST_CANCEL_SWEEP")) |v| std.mem.eql(u8, v, "one") else false;
+    var picked: [2]phases.Phase = @splat(std.enums.values(phases.Phase)[0]);
+    if (just_one) {
+        const sweep_seed = if (env.get("ZIG_TEST_CANCEL_SWEEP_SEED")) |v| try std.fmt.parseInt(u64, v, 10) else seed: {
+            var raw: [8]u8 = undefined;
+            io.random(&raw);
+            break :seed std.mem.readInt(u64, &raw, .little);
+        };
+        var prng: std.Random.DefaultPrng = .init(sweep_seed);
+        var sweepable: std.ArrayList(phases.Phase) = .empty;
+        for (std.enums.values(phases.Phase)) |p| if (!unreached.contains(p)) try sweepable.append(arena, p);
+        for (&picked) |*p| p.* = sweepable.items[prng.random().uintLessThan(usize, sweepable.items.len)];
+        std.debug.print("cancel-point sweep: ZIG_TEST_CANCEL_SWEEP_SEED={d}: GitHub's cancel at the end of {t}, the runner's at {t}\n", .{ sweep_seed, picked[0], picked[1] });
+    }
+
     var reached: [2]std.EnumSet(phases.Phase) = .{ .empty, .empty };
-    for ([_]SweepHook.How{ .github, .task }, &reached) |how, *seen| for (std.enums.values(phases.Phase)) |at| {
+    for ([_]SweepHook.How{ .github, .task }, &reached, picked) |how, *seen, pick| for (std.enums.values(phases.Phase)) |at| {
+        if (just_one and at != pick) continue;
         var cancel: job_steps.Cancel = .{};
         var hook: SweepHook = .{ .io = io, .at = at, .how = how, .cancel = &cancel };
         phases.test_hook = .{ .ctx = &hook, .ended = SweepHook.ended };
@@ -6097,12 +6124,11 @@ test "a native job cancelled at the end of any phase, by GitHub or by the runner
         try std.testing.expect(res.succeeded);
         try std.testing.expectEqualDeep(before, try Leftovers.take(arena, cfg, root));
     };
-    // Every phase but those this job may not have: an image (`container:` jobs), `syncfs` (one of
-    // the store's sync modes, which the machine decides), a flattened layer (image builds), and
-    // as rootless the network's, which a rootless job shares with the host. A sweep that reached
-    // fewer would test less than it says, and a phase added later is swept or listed here.
-    var unreached: std.EnumSet(phases.Phase) = .initMany(&.{ .image, .provision, .syncfs, .flatten });
-    if (std.os.linux.geteuid() != 0) for ([_]phases.Phase{ .slot, .nat, .netns }) |p| unreached.insert(p);
+    if (just_one) {
+        // The picked phases are reached: each is one every job of this kind has.
+        for (reached, picked) |seen, p| try std.testing.expect(seen.contains(p));
+        return;
+    }
     for (reached, [_][]const u8{ "GitHub's", "the runner's" }) |seen, who| {
         errdefer {
             var missing: std.ArrayList(u8) = .empty;
