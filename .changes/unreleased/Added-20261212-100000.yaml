@@ -1,3 +1,0 @@
-kind: Added
-body: 'A native Dockerfile build unpacks an ADDed tar from the context (plain, gzip or zstd, told by its content) into its destination, as Docker does (#448, stage 1c). xz, bzip2 and ADD --chown of an archive are refused with the reason.'
-time: 2026-12-12T10:00:00.000000000-05:00

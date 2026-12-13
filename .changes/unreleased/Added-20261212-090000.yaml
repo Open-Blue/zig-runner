@@ -1,3 +1,0 @@
-kind: Added
-body: 'A native Dockerfile build (a Dockerfile action, or docker build through the job''s Docker API) runs a RUN as a non-root USER on a root runner: as the user''s ids, groups and home from the image''s /etc/passwd and /etc/group (#448, stage 1c).'
-time: 2026-12-12T09:00:00.000000000-05:00

@@ -1,6 +1,6 @@
 .{
     .name = .zig_actions_runner,
-    .version = "0.39.0",
+    .version = "1.0.0",
     .dependencies = .{},
     .minimum_zig_version = "0.17.0",
     .paths = .{ "build.zig", "build.zig.zon", "src" },

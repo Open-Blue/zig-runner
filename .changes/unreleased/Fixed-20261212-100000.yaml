@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'A docker build context through the job''s Docker API holding a file named .wh.<name> keeps it as a file; it was applied as an image layer''s whiteout.'
-time: 2026-12-12T10:00:01.000000000-05:00
