@@ -1192,7 +1192,7 @@ const Renewer = struct {
             if (resp.status == .not_found) {
                 // Seen when a cancelled job's grace period ran out: GitHub closed the job itself.
                 r.say(arena, "GitHub no longer has the job (renewjob: HTTP 404); stopping it", .{});
-                r.cancel.requestBecause(std.Io.Clock.real.now(r.c.io).toMilliseconds(), .job_lost);
+                r.cancel.requestBecause(job_steps.deadlineNow(r.c.io), .job_lost);
                 return;
             }
             if (resp.status.class() != .success) {
@@ -1252,7 +1252,7 @@ pub const CancelWatch = struct {
             defer call.deinit();
             var cc = w.c;
             cc.arena = call.allocator();
-            const now = std.Io.Clock.real.now(cc.io).toSeconds();
+            const now = std.Io.Clock.awake.now(cc.io).toSeconds();
             if (now - token_at > token_refresh_secs) {
                 var status: std.http.Status = .ok;
                 if (mintToken(cc, w.session.creds, &status)) |t| {
@@ -1288,7 +1288,7 @@ pub const CancelWatch = struct {
             const grace_ms = timeSpanMs((jsonString(cc.arena, inner, "timeout") catch null) orelse "") orelse
                 default_grace_ms;
             const limit_ms = cancelLimitMs(grace_ms);
-            w.cancel.request(std.Io.Clock.real.now(cc.io).toMilliseconds() + limit_ms);
+            w.cancel.request(job_steps.deadlineNow(cc.io) + limit_ms);
             const text = std.fmt.allocPrint(
                 cc.arena,
                 "job {d}: cancelled by GitHub; stopping the running step ({d} s for what still " ++
@@ -1339,7 +1339,7 @@ pub const StopDeadline = struct {
         }
         if (s.stop.load(.acquire)) return;
         s.cancel.requestBecause(
-            std.Io.Clock.real.now(s.c.io).toMilliseconds() + stop_cancel_ms,
+            job_steps.deadlineNow(s.c.io) + stop_cancel_ms,
             .runner_stopping,
         );
         sayUnallocated(
@@ -1577,7 +1577,7 @@ test "a job's cancel watch stops at once when the job ends, mid-poll" {
     var watcher = CancelWatch.init(c, .{
         .creds = undefined,
         .token = "token",
-        .token_at = std.Io.Clock.real.now(io).toSeconds(),
+        .token_at = std.Io.Clock.awake.now(io).toSeconds(),
         .url = url,
     }, job, &cancel);
     var watching = try io.concurrent(CancelWatch.run, .{&watcher});
@@ -1673,10 +1673,10 @@ test "a second cancel from GitHub shortens the job's limit, and a later longer o
     var watcher = CancelWatch.init(c, .{
         .creds = undefined,
         .token = "token",
-        .token_at = std.Io.Clock.real.now(io).toSeconds(),
+        .token_at = std.Io.Clock.awake.now(io).toSeconds(),
         .url = url,
     }, job, &cancel);
-    const before = std.Io.Clock.real.now(io).toMilliseconds();
+    const before = job_steps.deadlineNow(io);
     var watching = try io.concurrent(CancelWatch.run, .{&watcher});
     defer {
         watcher.stop.store(true, .release);
@@ -1814,13 +1814,13 @@ test "a stop cancels a running job once its grace has passed, and not a job that
     // Past its grace: cancelled, with a minute for what still runs.
     var cancel: job_steps.Cancel = .{};
     var deadline: StopDeadline = .{ .c = c, .cancel = &cancel, .log_job = 7 };
-    const before = std.Io.Clock.real.now(io).toMilliseconds();
+    const before = job_steps.deadlineNow(io);
     var running = try io.concurrent(StopDeadline.run, .{&deadline});
     running.await(io);
     try std.testing.expect(cancel.requested.load(.acquire));
     const hard = cancel.hard_deadline_ms.load(.acquire);
     try std.testing.expect(hard >= before + stop_cancel_ms);
-    try std.testing.expect(hard <= std.Io.Clock.real.now(io).toMilliseconds() + stop_cancel_ms);
+    try std.testing.expect(hard <= job_steps.deadlineNow(io) + stop_cancel_ms);
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "job 7: the runner is stopping") !=
         null);
 

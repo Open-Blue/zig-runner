@@ -88,7 +88,7 @@ pub const JobTimeout = struct {
             if (std.Io.Clock.awake.now(w.io).toMilliseconds() - started - paused >= limit_ms) break;
             w.io.sleep(.fromMilliseconds(@min(100, @max(1, limit_ms))), .awake) catch return;
         } else return;
-        w.cancel.requestBecause(std.Io.Clock.real.now(w.io).toMilliseconds() + w.grace_ms, .job_timeout);
+        w.cancel.requestBecause(job_steps.deadlineNow(w.io) + w.grace_ms, .job_timeout);
         var buf: [256]u8 = undefined;
         const text = std.fmt.bufPrint(
             &buf,
@@ -366,7 +366,7 @@ test "a job past its timeout is cancelled as a timeout, with a grace; one that e
     w.run();
     try std.testing.expect(cancel.requested.load(.acquire));
     try std.testing.expectEqual(job_steps.Cancel.Why.job_timeout, cancel.why.load(.acquire));
-    try std.testing.expect(cancel.hard_deadline_ms.load(.acquire) > std.Io.Clock.real.now(std.testing.io).toMilliseconds());
+    try std.testing.expect(cancel.hard_deadline_ms.load(.acquire) > job_steps.deadlineNow(std.testing.io));
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "ran past its timeout of 30 minute(s)") != null);
 
     var other: job_steps.Cancel = .{};

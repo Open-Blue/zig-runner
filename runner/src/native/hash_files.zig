@@ -346,7 +346,7 @@ const Counted = struct {
                 if (!c.cancelled_before and cancel.requested.load(.acquire)) return c.abandon(.cancelled);
                 if (c.cancelled_before) {
                     const hard = cancel.hard_deadline_ms.load(.acquire);
-                    if (hard > 0 and nowMs(c.io, .real) > hard) return c.abandon(.cancelled);
+                    if (hard > 0 and job_steps.deadlineNow(c.io) > hard) return c.abandon(.cancelled);
                 }
             }
             if (c.wait_limit_ms != std.math.maxInt(u64) and awakeMs(c.io, c.clock) - moved > c.wait_limit_ms)
@@ -693,7 +693,7 @@ const Merged = struct {
         // Begun after the cancel, it runs to the end of the grace period GitHub gives.
         if (m.limits.cancel) |c| if (m.cancelled_before) {
             const hard = c.hard_deadline_ms.load(.acquire);
-            if (hard > 0 and nowMs(m.io, .real) > hard)
+            if (hard > 0 and job_steps.deadlineNow(m.io) > hard)
                 return m.fail("hashFiles() stopped: the job's grace period after its cancel is over", .{});
         };
     }
@@ -1594,7 +1594,7 @@ test "native hashFiles: the job's cancel ends a call in the middle of a file" {
     const Canceller = struct {
         fn run(c: *job_steps.Cancel, io: std.Io) void {
             io.sleep(.fromMilliseconds(300), .awake) catch return;
-            c.request(std.Io.Clock.real.now(io).toMilliseconds() + 60_000);
+            c.request(job_steps.deadlineNow(io) + 60_000);
         }
     };
     const thread = try std.Thread.spawn(.{}, Canceller.run, .{ &cancel, std.testing.io });
@@ -1657,7 +1657,7 @@ test "native hashFiles: a call that began after the job's cancel runs through th
     defer f.cleanup();
     try deepDir(&f, 3, 1500);
     var cancel: job_steps.Cancel = .{};
-    const now = std.Io.Clock.real.now(std.testing.io).toMilliseconds();
+    const now = job_steps.deadlineNow(std.testing.io);
     cancel.request(now + 60_000);
     const stack = try f.stackOf(&.{"l0"}, .{ .cancel = &cancel });
     // An `if: always()` step, or the job's outputs: evaluated as they are on GitHub.
@@ -1920,7 +1920,7 @@ test "native hashFiles: a call waiting for the turn is ended by the job's cancel
     var r: Runner = .{ .fx = &f, .stack = try f.stackOf(&.{"l0"}, .{ .allowance = 64 << 10, .budget = &budget, .cancel = &cancel }), .args = &.{"**"} };
     const thread = try std.Thread.spawn(.{}, Runner.run, .{&r});
     sleepMs(200);
-    cancel.request(std.Io.Clock.real.now(std.testing.io).toMilliseconds() + 60_000);
+    cancel.request(job_steps.deadlineNow(std.testing.io) + 60_000);
     thread.join();
     // Not "waited 240 seconds": the cancel ended it, not the wait's limit.
     try expectFailed("cancelled", r.result.?);
