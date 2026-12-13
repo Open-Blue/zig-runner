@@ -419,8 +419,10 @@ pub const Reporter = struct {
     }
 
     fn noteFailure(r: *Reporter, method: []const u8, said: *bool, e: anyerror) void {
-        // The pump ending cancels the report in flight: not a failure of the instance's.
-        if (e == error.Canceled or said.*) return;
+        // The pump ending cancels the report in flight: not a failure of the instance's. The
+        // cancel is asked for again, so the pump's next sleep ends it.
+        if (e == error.Canceled) return r.io.recancel();
+        if (said.*) return;
         said.* = true;
         var buf: [256]u8 = undefined;
         const text = std.fmt.bufPrint(
@@ -434,7 +436,12 @@ pub const Reporter = struct {
                 r.refusal[0..r.refusal_len],
             },
         ) catch return;
-        r.log.say(text) catch |le| std.log.warn("gitea: log: {s}", .{@errorName(le)});
+        // A write cut by the pump's cancel fails too (`WriteFailed`): not a failure to warn of, and
+        // the cancel is asked for again for the pump's next sleep.
+        r.log.say(text) catch |le| {
+            r.io.checkCancel() catch return r.io.recancel();
+            std.log.warn("gitea: log: {s}", .{@errorName(le)});
+        };
     }
 
     /// Sends the rows not acknowledged, up to `noMore` and the end of them when `all`: the instance's
@@ -520,7 +527,11 @@ pub const Reporter = struct {
                     "({d} s for what still runs)",
                 .{ r.task_id, @tagName(answer.result), @divTrunc(limit_ms, 1000) },
             ) catch return;
-            r.log.say(text) catch |e| std.log.warn("gitea: log: {s}", .{@errorName(e)});
+            // A write cut by a cancel fails too (`WriteFailed`): the cancel is passed on instead.
+            r.log.say(text) catch |e| {
+                r.io.checkCancel() catch return error.Canceled;
+                std.log.warn("gitea: log: {s}", .{@errorName(e)});
+            };
         }
         if (result != .unspecified) for (r.outputs.items) |o| if (!o.sent) return error.OutputsNotAccepted;
     }
@@ -593,10 +604,12 @@ pub const Reporter = struct {
             if (attempt > 0) {
                 const wait_ms: u64 = (@as(u64, 100) << attempt) / 2;
                 const wait = std.math.cast(i64, @min(wait_ms, 10_000)) orelse 10_000;
-                r.io.sleep(.fromMilliseconds(wait), .awake) catch break;
+                // Cancelled: given up, and the cancel is the caller's to see, not a failure.
+                try r.io.sleep(.fromMilliseconds(wait), .awake);
             }
             failure = null;
             r.flushLog(arena, true) catch |e| {
+                if (e == error.Canceled) return e;
                 failure = e;
                 continue;
             };
@@ -604,6 +617,7 @@ pub const Reporter = struct {
             r.send_mu.lockUncancelable(r.io);
             defer r.send_mu.unlock(r.io);
             r.reportStateLocked(arena, result, ended_ms) catch |e| {
+                if (e == error.Canceled) return e;
                 failure = e;
                 continue;
             };
@@ -628,6 +642,8 @@ pub const Reporter = struct {
         if (list.items.len == 0) return;
         var failure: Failure = .{};
         r.client.updateStepSummary(arena, r.io, r.task_id, list.items, &failure) catch |e| {
+            // Cancelled: not a failure to say; asked for again, so `finish` sees it next.
+            if (e == error.Canceled) return r.io.recancel();
             var buf: [200]u8 = undefined;
             const text = std.fmt.bufPrint(&buf, "gitea: task {d}: step summaries not reported ({s}{s}{s})", .{
                 r.task_id,

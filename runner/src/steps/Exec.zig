@@ -396,7 +396,9 @@ pub fn loadPendingMatchers(x: *Exec, num: u32) void {
     if (pending.len == 0) return;
     // Each read on its own, so the others still load and the warning names one that failed.
     for (pending) |path| {
-        const text = x.readMatcherFile(path) orelse {
+        // Cancelled: not a file that could not be read, so nothing is said and the rest are not
+        // read; the cancel is asked for again for the caller's next cancelation point.
+        const text = (x.readMatcherFile(path) catch return x.io.recancel()) orelse {
             x.warnMatcher(num, "Could not read the problem matcher '{s}'", .{path});
             continue;
         };
@@ -415,8 +417,8 @@ pub fn loadPendingMatchers(x: *Exec, num: u32) void {
 }
 
 /// The contents of `path` in the job's container; null when it could not be read.
-fn readMatcherFile(x: *Exec, path: []const u8) ?[]const u8 {
-    return x.native.readFile(path) catch null;
+fn readMatcherFile(x: *Exec, path: []const u8) error{Canceled}!?[]const u8 {
+    return x.native.readFile(path) catch |e| if (e == error.Canceled) error.Canceled else null;
 }
 
 /// Several execs can log as one step (a composite action's steps, a JavaScript action's pre,

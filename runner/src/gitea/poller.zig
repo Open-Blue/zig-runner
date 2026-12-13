@@ -104,6 +104,9 @@ const Shared = struct {
                     });
                     return .github;
                 },
+                // Cancelled with the pool (a later runner could not start): not a failed fetch,
+                // and the runner ends here instead of polling until a stop.
+                error.Canceled => return .done,
                 else => {
                     streak +|= 1;
                     slot.tell(arena, "warn: kind=gitea_fetch_failed runner={d} err={s} message={f} retry_ms={d}", .{
@@ -116,7 +119,8 @@ const Shared = struct {
             }
             var rnd: [4]u8 = undefined;
             c.io.random(&rnd);
-            sleepOrStop(c.io, sh.pace.waitMs(streak, std.mem.readInt(u32, &rnd, .little)));
+            sleepOrStop(c.io, sh.pace.waitMs(streak, std.mem.readInt(u32, &rnd, .little))) catch
+                return .done;
         }
         return .done;
     }
@@ -149,7 +153,12 @@ const Slot = struct {
     /// A line in the log; one that cannot be written is no reason to stop fetching.
     fn tell(s: *Slot, arena: Allocator, comptime fmt: []const u8, args: anytype) void {
         const text = std.fmt.allocPrint(arena, fmt, args) catch return;
-        s.c.log.say(text) catch |e| std.log.warn("gitea: log: {s}", .{@errorName(e)});
+        // A write cut by a cancel fails too (`WriteFailed`): not a failure to warn of, and the
+        // cancel is asked for again for the poller's next cancelation point.
+        s.c.log.say(text) catch |e| {
+            s.c.io.checkCancel() catch return s.c.io.recancel();
+            std.log.warn("gitea: log: {s}", .{@errorName(e)});
+        };
     }
 };
 
@@ -295,11 +304,12 @@ fn splitLabels(arena: Allocator, labels: []const u8) Allocator.Error![]const []c
     return out.items;
 }
 
-fn sleepOrStop(io: std.Io, ms: u32) void {
+/// Cancellation is an error, not a stop: the caller ends rather than poll again.
+fn sleepOrStop(io: std.Io, ms: u32) error{Canceled}!void {
     var left: u32 = ms;
     while (left > 0 and !loop.stopRequested()) {
         const step = @min(left, 200);
-        io.sleep(.fromMilliseconds(step), .awake) catch return;
+        try io.sleep(.fromMilliseconds(step), .awake);
         left -= step;
     }
 }

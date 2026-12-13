@@ -117,6 +117,16 @@ pub const KeptBlob = struct {
     fn write(body: *const net_client.Body, w: *std.Io.Writer) anyerror!void {
         const b: *const KeptBlob = @fieldParentPtr("body", body);
         var it = b.kept.iterate(b.io, b.buf);
+        writeLines(b, &it, w) catch |e| {
+            // A cancel in the spool's read comes back as `ReadFailed`, with its cause in the
+            // reader: it is passed on as the cancel it is, not a failed read.
+            if (e == error.ReadFailed) if (it.reader) |r| if (r.err) |re| if (re == error.Canceled)
+                return error.Canceled;
+            return e;
+        };
+    }
+
+    fn writeLines(b: *const KeptBlob, it: *Kept.Iterator, w: *std.Io.Writer) anyerror!void {
         var written: usize = 0;
         while (try it.next()) |l| {
             if (b.step) |s| if (l.step != s) continue;
@@ -144,6 +154,8 @@ pub const Result = struct {
     transient: bool = false,
     /// How long GitHub asked to wait before another try (`broker.Response.wait_ms`), in milliseconds.
     wait_ms: i64 = 0,
+    /// Cancelled before it ended (the job's end gave up on it): `detail` is not why it failed.
+    canceled: bool = false,
 };
 
 /// What every call answers for a job that names no results service.
@@ -226,6 +238,7 @@ fn tryOnce(comptime try_fn: anytype, args: anytype) Result {
         .ok = false,
         .detail = @errorName(e),
         .transient = transientError(e),
+        .canceled = e == error.Canceled,
     };
 }
 
@@ -240,7 +253,12 @@ fn retrying(io: std.Io, retry: Retry, comptime try_fn: anytype, args: anytype) R
         // runs out first: then this gives up now, not after sleeping to the end of it.
         const elapsed = std.Io.Clock.awake.now(io).toNanoseconds() - started;
         const delay_ns = delayWithinBudget(io, retry, attempt, r.wait_ms, elapsed) orelse return r;
-        io.sleep(.fromNanoseconds(delay_ns), .awake) catch return r;
+        // Cancelled in the wait: given up, which the caller says, not the last try's failure.
+        io.sleep(.fromNanoseconds(delay_ns), .awake) catch {
+            var cancelled = r;
+            cancelled.canceled = true;
+            return cancelled;
+        };
     }
 }
 

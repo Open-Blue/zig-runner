@@ -260,7 +260,7 @@ pub fn logs(
         group.concurrent(c.io, Upload.run, .{ u, c.gpa, c.io, job, up }) catch
             Upload.run(u, c.gpa, c.io, job, up);
     }
-    // Whatever is still running at the limit is cancelled, and reported as failed (Canceled).
+    // Whatever is still running at the limit is cancelled, and reported as not finished in time.
     _ = awaitAtMost(c.io, &group, up.limit);
     defer for (uploads.items) |*u| u.arena.deinit();
     for (covered.items) |cv| if (cv.whole and cv.early.result.ok) try c.err.print(
@@ -326,8 +326,17 @@ const Upload = struct {
             .log => |w| up.log(arena, io, job, w, u.blob),
             .summary => |id| up.summary(arena, io, job, id, u.markdown),
         };
+        u.result.detail = cutShort(arena, u.result, up.limit);
     }
 };
+
+/// The detail of an upload's result, or why it ended where it was cancelled: what is still running
+/// at a time limit is cancelled on purpose, and the limit is the cause, not the cancel.
+fn cutShort(arena: Allocator, r: results.Result, limit: std.Io.Duration) []const u8 {
+    if (!r.canceled) return r.detail;
+    const secs = @as(f64, @floatFromInt(limit.nanoseconds)) / std.time.ns_per_s;
+    return std.fmt.allocPrint(arena, "not finished within {d:.1} s", .{secs}) catch "not finished in time";
+}
 
 /// The results service's uploads, and how long the job's end waits for them; replaced in tests.
 const Uploader = struct {
@@ -356,7 +365,13 @@ const Uploader = struct {
 /// did.
 fn awaitAtMost(io: std.Io, group: *std.Io.Group, limit: std.Io.Duration) bool {
     // Cancelling a task in `Group.await` cancels the group's tasks too.
-    const done = http.within(io, limit, awaitGroup, .{ group, io }) catch null;
+    const done = http.within(io, limit, awaitGroup, .{ group, io }) catch {
+        // The caller was cancelled: the uploads are, and the cancel is asked for again for the
+        // caller's next cancelation point.
+        group.cancel(io);
+        io.recancel();
+        return false;
+    };
     if (done == null) group.cancel(io);
     return done != null;
 }
@@ -448,6 +463,7 @@ pub const StepLogs = struct {
         /// memory until it ends (the spool has them).
         fn run(e: *Early, gpa: Allocator, io: std.Io, job: *const job_mod.Job, up: Uploader) void {
             e.result = up.log(e.arena.allocator(), io, job.*, .{ .step = e.id }, e.blob);
+            e.result.detail = cutShort(e.arena.allocator(), e.result, up.early_wait);
             gpa.free(e.blob.text);
             e.blob.text = &.{};
         }
@@ -983,7 +999,7 @@ const HungResults = struct {
             .job => true,
         };
         if (hang) io.sleep(.fromSeconds(600), .awake) catch
-            return .{ .ok = false, .detail = "Canceled" };
+            return .{ .ok = false, .detail = "Canceled", .canceled = true };
         return .{ .ok = true, .detail = "up" };
     }
 
@@ -1057,12 +1073,13 @@ test "hung uploads hold up the job's end no longer than its limit, and a hung st
     try std.testing.expect(std.mem.indexOf(u8, said, "kind=step_upload_late job=") != null);
     // Step a: given up as the step finished, and up at the end.
     try std.testing.expectEqual(@as(u32, 2), HungResults.a_calls.load(.acquire));
-    try std.testing.expect(std.mem.indexOf(u8, said, "log upload 'a': ok, up (again; as the step finished: Canceled)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "log upload 'a': ok, up (again; as the step finished: not finished within 0.2 s)") != null);
     try std.testing.expect(std.mem.indexOf(u8, said, "log upload 'Set up job': ok, up") != null);
     // The job's whole log: cancelled at the limit, and reported.
     try std.testing.expect(std.mem.indexOf(u8, said, "kind=upload_failed job=") != null);
     try std.testing.expect(std.mem.indexOf(u8, said, "what=job_log") != null);
-    try std.testing.expect(std.mem.indexOf(u8, said, "detail=Canceled") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "detail=\"not finished within 0.6 s\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "Canceled") == null);
 }
 
 test "the steps GitHub shows: Set up job, pre, the job's steps, post, Complete job, numbered in order" {

@@ -240,6 +240,9 @@ fn SlotOf(comptime Serving: type) type {
             var c = s.c;
             c.err = &err_w.interface;
             s.exit = if (Serving == void) serve(c) catch |e| blk: {
+                // Cancelled with the pool (a later runner could not start): not a stop to report.
+                // The task ends here, the cancel with it.
+                if (e == error.Canceled) break :blk .done;
                 logfmt.line(c.err, .err, "runner_stopped", "err={t}", .{e}) catch |we| std.log.debug("log: {t}", .{we});
                 break :blk .github;
             } else s.serving.run(c, s.index);
@@ -386,8 +389,11 @@ fn sampleAndReport(c: Runner, m: *admission.Admission) void {
         c.io.sleep(.fromSeconds(1), .awake) catch return;
         m.tick();
         var buf: [2048]u8 = undefined;
-        if (m.heartbeat(&buf)) |line| c.log.say(line) catch |e|
+        // A write cut by the pool's cancel fails too (`WriteFailed`): the task ends, nothing failed.
+        if (m.heartbeat(&buf)) |line| c.log.say(line) catch |e| {
+            c.io.checkCancel() catch return;
             logfmt.warn("health_not_written", "err={t}", .{e});
+        };
     }
 }
 
@@ -901,7 +907,8 @@ fn poll(c: Runner, url: []const u8, token: []const u8, timeout: std.Io.Duration)
     try sel.concurrent(.poll, pollOnce, .{ c.arena, c.io, url, token });
     try sel.concurrent(.stop, waitForStop, .{c});
     try sel.concurrent(.timeout, waitFor, .{ c.io, timeout });
-    const first = sel.await() catch Polled{ .stop = {} };
+    // A cancel of the poll itself is passed on, not taken for a stop: `errdefer` ends the tasks.
+    const first = try sel.await();
     while (sel.cancel()) |_| {}
     return first;
 }
@@ -941,14 +948,20 @@ fn waitForStop(c: Runner) void {
 fn removeRegistration(c: Runner, id: u64, name: []const u8) void {
     var last: []const u8 = "";
     for (0..3) |attempt| {
+        // Cancelled (the pool is going away): no more tries and nothing to report, and the cancel
+        // is asked for again so the caller's next cancelation point sees it.
         if (attempt > 0)
-            c.io.sleep(.fromMilliseconds(@as(i64, @intCast(attempt)) * 1000), .awake) catch {};
+            c.io.sleep(.fromMilliseconds(@as(i64, @intCast(attempt)) * 1000), .awake) catch
+                return c.io.recancel();
         if (jitconfig.deleteRunner(c.arena, c.io, c.cfg, id)) |status| {
             const code = @backingInt(status);
             if (status.class() == .success or code == 404) return;
             last = std.fmt.allocPrint(c.arena, "HTTP {d}", .{code}) catch "HTTP error";
             if (code != 422 and status.class() != .server_error) break;
-        } else |e| last = @errorName(e);
+        } else |e| {
+            if (e == error.Canceled) return c.io.recancel();
+            last = @errorName(e);
+        }
     }
     // Through the log, not `c.err`: this can run in the background while the runner's next cycle
     // writes to its own buffer.
@@ -1180,8 +1193,11 @@ fn withSlash(arena: Allocator, url: []const u8) ![]const u8 {
 /// Ends the broker session; best effort, on the way out.
 fn deleteSession(c: Runner, base: []const u8, sid: []const u8, token: []const u8) void {
     const url = std.fmt.allocPrint(c.arena, "{s}session?sessionId={s}", .{ base, sid }) catch "";
-    _ = broker.call(c.arena, c.io, .DELETE, url, token, null, .once_more) catch |e|
+    _ = broker.call(c.arena, c.io, .DELETE, url, token, null, .once_more) catch |e| {
+        // Cancelled: not a failure to report, and asked for again for the caller to see.
+        if (e == error.Canceled) return c.io.recancel();
         logfmt.warn("broker_session_not_deleted", "err={t}", .{e});
+    };
 }
 
 /// `prefix` (`RUNNER_NAME_PREFIX`) as a file name: letters, digits, `_`, `-` and `.` as they are,

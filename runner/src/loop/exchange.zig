@@ -60,6 +60,8 @@ const github_failure: Cycle = .{ .failed = .{ .exit = .github } };
 
 /// Reports a failed exchange to stderr (the error's name, redacted) and returns the cycle's ending.
 pub fn fail(c: Runner, what: []const u8, e: anyerror) !Cycle {
+    // The cycle was cancelled (`serve`'s pool), as in `registrationFailed`: not a failure.
+    if (e == error.Canceled) return error.Canceled;
     var buf: [128]u8 = undefined;
     try logfmt.line(c.err, .err, "exchange_failed", "what={f} err={f}", .{
         logfmt.q(what),
@@ -70,6 +72,7 @@ pub fn fail(c: Runner, what: []const u8, e: anyerror) !Cycle {
 
 /// `fail` for a failed token request, which also has the HTTP status.
 pub fn failHttp(c: Runner, what: []const u8, e: anyerror, status: std.http.Status) !Cycle {
+    if (e == error.Canceled) return error.Canceled;
     try logfmt.line(c.err, .err, "exchange_failed", "what={f} err={t} http={d}", .{
         logfmt.q(what), e, @backingInt(status),
     });

@@ -811,6 +811,9 @@ pub const Admission = struct {
         const path = std.fmt.bufPrint(&path_buf, "{s}/memory.low", .{target}) catch return;
         const text = std.fmt.bufPrint(&text_buf, "{d}", .{sum_mb << 20}) catch return;
         std.Io.Dir.cwd().writeFile(a.io, .{ .sub_path = path, .data = text }) catch |e| {
+            // Cancelled: not a failure to warn of, and left to be written again; the cancel is
+            // asked for again for the caller's next cancelation point.
+            if (e == error.Canceled) return a.io.recancel();
             logfmt.warn("memory_low_not_set", "path={f} err={t}", .{ logfmt.q(path), e });
             a.protected_mb = sum_mb;
             return;
@@ -862,6 +865,8 @@ pub const Admission = struct {
         const path = std.fmt.bufPrint(&path_buf, "{s}/memory.high", .{dir}) catch return;
         const text = std.fmt.bufPrint(&text_buf, "{d}", .{@as(u64, next) << 20}) catch return;
         std.Io.Dir.cwd().writeFile(a.io, .{ .sub_path = path, .data = text }) catch |e| {
+            // Cancelled: not a failure to warn of; asked for again for the caller to see.
+            if (e == error.Canceled) return a.io.recancel();
             logfmt.warn("memory_high_not_raised", "path={f} err={t}", .{ logfmt.q(path), e });
             return;
         };
@@ -935,6 +940,9 @@ pub const Admission = struct {
             persist.warned = false;
         } else |e| {
             persist.dirty = true;
+            // Cancelled (the pool's end): kept for the next write, not a failure to warn of, and
+            // asked for again for the caller to see.
+            if (e == error.Canceled) return a.io.recancel();
             if (!persist.warned) logfmt.warn(
                 "memory_gate_estimates_not_saved",
                 "path={f} err={t}",
@@ -1889,11 +1897,11 @@ pub fn writeFileAtomic(io: std.Io, path: []const u8, data: []const u8) !void {
 }
 
 fn removeTemp(io: std.Io, tmp: []const u8) void {
-    std.Io.Dir.cwd().deleteFile(io, tmp) catch |e| logfmt.warn(
-        "memory_gate_temp_not_removed",
-        "path={f} err={t}",
-        .{ logfmt.q(tmp), e },
-    );
+    std.Io.Dir.cwd().deleteFile(io, tmp) catch |e| {
+        // Cancelled: not a failure to warn of; asked for again for the caller to see.
+        if (e == error.Canceled) return io.recancel();
+        logfmt.warn("memory_gate_temp_not_removed", "path={f} err={t}", .{ logfmt.q(tmp), e });
+    };
 }
 
 /// A file of 128 names is about 28 KB.
@@ -2379,13 +2387,13 @@ pub const Budget = struct {
     /// missing, damaged or cannot be locked.
     pub fn peers(b: *Budget, io: std.Io, now_ms: i64) Peers {
         const f = b.lock(io, .shared, false) catch |e| {
-            if (e != error.FileNotFound) b.warn(e);
+            if (e != error.FileNotFound) b.warn(io, e);
             return .{};
         };
         defer f.close(io);
         var buf: [max_bytes]u8 = undefined;
         const n = f.readPositionalAll(io, &buf, 0) catch |e| {
-            b.warn(e);
+            b.warn(io, e);
             return .{};
         };
         if (n == buf.len) return .{};
@@ -2408,7 +2416,7 @@ pub const Budget = struct {
     pub fn publish(b: *Budget, io: std.Io, now_ms: i64, own: []const Mine) void {
         if (own.len == 0 and !b.wrote) return;
         b.write(io, now_ms, own) catch |e| {
-            b.warn(e);
+            b.warn(io, e);
             return;
         };
         b.wrote = own.len > 0;
@@ -2439,7 +2447,9 @@ pub const Budget = struct {
         try f.writePositionalAll(io, w.buffered(), 0);
     }
 
-    fn warn(b: *Budget, e: anyerror) void {
+    fn warn(b: *Budget, io: std.Io, e: anyerror) void {
+        // Cancelled: not a failure to warn of; asked for again for the caller to see.
+        if (e == error.Canceled) return io.recancel();
         if (b.warned) return;
         b.warned = true;
         logfmt.warn(
