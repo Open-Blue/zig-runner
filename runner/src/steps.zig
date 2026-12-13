@@ -852,7 +852,7 @@ pub fn run(
     // What the job uses, then what this machine can do (found once per process).
     const why = Backend.unsupported(io, job, opts, cfg) orelse
         try docker_action.unsupported(arena, opts.gpa, io, job, cfg) orelse
-        Backend.usable(arena, io, opts.gpa, cfg);
+        try Backend.usable(arena, io, opts.gpa, cfg);
     if (why) |w| {
         const note = try std.fmt.allocPrint(arena, "{s}.", .{w});
         std.log.warn("native: this job cannot run natively: {s}", .{note});
@@ -1061,14 +1061,15 @@ pub fn warmNative(
 ) anyerror!Backend.Warmed {
     const cfg = opts.native orelse return error.NeedsNative;
     // What a job asks first: a machine that cannot run native steps has nothing to warm.
-    if (Backend.usable(arena, io, opts.gpa, cfg)) |no| {
+    if (try Backend.usable(arena, io, opts.gpa, cfg)) |no| {
         err_msg.* = no;
         return error.NativeUnusable;
     }
     if (!ready.readyFn(ready.ptr)) return error.Cancelled;
     var why: []const u8 = "";
     var b = Backend.initWhy(arena, io, opts.gpa, cfg, &why) catch |e| {
-        err_msg.* = if (why.len > 0) why else @errorName(e);
+        // A cancel (the runner's stop) leaves nothing to say of the warm.
+        if (e != error.Canceled) err_msg.* = if (why.len > 0) why else @errorName(e);
         return e;
     };
     defer b.deinit();

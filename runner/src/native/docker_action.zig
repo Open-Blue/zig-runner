@@ -171,16 +171,20 @@ pub fn find(
     if (dir.len > 0) return images.lookup(arena, io, dir, ref);
     var why: []const u8 = "";
     const owners = std.os.linux.geteuid() == 0;
-    const img = Backend.pullAt(arena, gpa, io, store, owners, ref, null, tag_ttl_s, &why) catch |e|
+    const img = Backend.pullAt(arena, gpa, io, store, owners, ref, null, tag_ttl_s, &why) catch |e| {
+        if (e == error.Canceled) return e;
         return .{ .missing = try std.fmt.allocPrint(arena, "the image {s} could not be pulled " ++
             "natively: {s}", .{ ref, if (why.len > 0) why else @errorName(e) }) };
+    };
     if (held) |h| h.append(arena, img.lock) catch |e| {
         img.lock.close(io);
         return e;
     } else img.lock.close(io);
-    return .{ .image = images.fromPulled(arena, io, img.rootfs, img.digest, img.manifest) catch
+    return .{ .image = images.fromPulled(arena, io, img.rootfs, img.digest, img.manifest) catch |e| {
+        if (e == error.Canceled) return e;
         return .{ .missing = try std.fmt.allocPrint(arena, "the image {s} has a config the " ++
-            "runner cannot read", .{ref}) } };
+            "runner cannot read", .{ref}) };
+    } };
 }
 
 /// `Exec.runContainer` on the native backend: the action's command run as step `num` in its
@@ -317,6 +321,9 @@ pub fn run(
         return error.EngineFailed;
     }
     if (ended.killed) {
+        // Killed for the task's cancel (`sandbox.finish` re-armed it): the job ends with it.
+        // Otherwise the step's watch stopped it, and says so.
+        try b.io.checkCancel();
         x.err_msg = "the step was stopped";
         return error.EngineFailed;
     }
@@ -550,6 +557,7 @@ fn refusal(arena: Allocator, message: []const u8, class: net_client.Why.Refusal,
 /// 172.17.0.0/16), where the engine and the jobs' services live. Comma-separated `a.b.c.d/p`.
 fn addRanges(arena: Allocator, io: std.Io, subnet: @import("net.zig").Subnet, allow_private: bool) ![]const u8 {
     const route = std.Io.Dir.cwd().readFileAlloc(io, "/proc/net/route", arena, .limited(256 << 10)) catch |e| {
+        if (e == error.Canceled) return e;
         std.log.warn("native: ADD: the host's Docker bridges cannot be listed ({t}); {s}", .{ e, if (allow_private) "refusing the ADD, as private ranges are allowed and a bridge could not be told from them" else "going on with the default 172.17.0.0/16 and the private ranges refused" });
         if (allow_private) return error.BridgeRangesUnknown;
         return ranges(arena, subnet, "");
@@ -921,6 +929,7 @@ const BuildRunner = struct {
         // The layer gets the canonical ids, as P2 gives a step's before it is stored
         // (`Store.unshift`, #276), so it serves every slot. Half shifted, it must not be stored.
         if (mapped) Store.unshift(b.arena, b.io, upper, b.slotIds()) catch |e| {
+            if (e == error.Canceled) return e;
             r.failure = try std.fmt.allocPrint(b.arena, "the RUN's layer could not be given the " ++
                 "image's ids: {s}", .{@errorName(e)});
             return 125;
@@ -963,9 +972,11 @@ fn cacheBinds(
             .shared => .shared,
             .private => .private,
             .locked => .locked,
-        }, owner) catch |e|
+        }, owner) catch |e| {
+            if (e == error.Canceled) return e;
             return .{ .refused = try std.fmt.allocPrint(arena, "could not open the RUN's cache " ++
                 "mount at {s}: {s}", .{ m.target, @errorName(e) }) };
+        };
         try held.append(arena, vol);
         const dir = try arena.dupeSentinel(u8, vol.dir, 0);
         if (owner) |o| if (std.os.linux.errno(std.os.linux.lchown(dir, o + m.uid, o + m.gid)) != .SUCCESS)

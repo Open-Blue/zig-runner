@@ -213,11 +213,11 @@ pub const Parent = union(enum) { dir: []const u8, none: []const u8 };
 /// processes once), and kept in buffers of its own, since the arena it came from is a job's. A
 /// parent not found is looked for again at the next job: a cgroup made late, or a controller
 /// given since, is then taken.
-pub fn parent(arena: Allocator, io: std.Io, want: []const u8) Parent {
+pub fn parent(arena: Allocator, io: std.Io, want: []const u8) error{Canceled}!Parent {
     mu.lockUncancelable(io);
     defer mu.unlock(io);
     if (cache.found and std.mem.eql(u8, cache.want(), want)) return cache.get();
-    const found = resolve(arena, io, want);
+    const found = try resolve(arena, io, want);
     if (found == .none) return found;
     cache.put(want, found);
     return cache.get();
@@ -263,7 +263,9 @@ pub const not_delegated = "the runner is not root and RUNNER_NATIVE_CGROUP does 
     "cgroup delegated to it (`self` under `systemd-run --user --scope -p Delegate=yes`, or a " ++
     "unit with `Delegate=yes`)";
 
-fn resolve(arena: Allocator, io: std.Io, want: []const u8) Parent {
+/// A cancel while it reads the runner's own cgroup is returned, not said as one that cannot hold
+/// the jobs': the next job looks again.
+fn resolve(arena: Allocator, io: std.Io, want: []const u8) error{Canceled}!Parent {
     if (std.mem.eql(u8, want, "none")) return .{ .none = "RUNNER_NATIVE_CGROUP=none" };
     if (!isCgroup2(arena, mount_point)) return .{ .none = "there is no cgroup v2 hierarchy " ++
         "at " ++ mount_point };
@@ -282,7 +284,7 @@ fn resolve(arena: Allocator, io: std.Io, want: []const u8) Parent {
         if (!self) return .{ .dir = default_parent };
     }
     const dir: []const u8 = if (self)
-        selfParent(arena, io) catch |e| return .{ .none = std.fmt.allocPrint(
+        selfParent(arena, io) catch |e| return if (e == error.Canceled) error.Canceled else .{ .none = std.fmt.allocPrint(
             arena,
             "the runner's own cgroup cannot hold its jobs' ({s}): is it delegated to the runner?",
             .{@errorName(e)},
@@ -1560,7 +1562,7 @@ fn autoSelfChild(arena: Allocator, io: std.Io, ns: []const u8) u8 {
     _ = linux.umount2(mount_point, linux.MNT.DETACH);
     if (linux.errno(linux.mount("none", mount_point, "cgroup2", 0, 0)) != .SUCCESS) return 4;
     if (!atNamespaceRoot(io)) return 5;
-    const found = resolve(arena, io, "");
+    const found = resolve(arena, io, "") catch return 8;
     if (found == .none) {
         std.debug.print("{s}\n", .{found.none});
         return 6;
@@ -1621,9 +1623,9 @@ test "native cgroup: a parent must be a cgroup's path, through no dot directory"
 test "native cgroup: none is none, and the answer is kept per setting" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
-    const p = parent(a.allocator(), std.testing.io, "none");
+    const p = try parent(a.allocator(), std.testing.io, "none");
     try std.testing.expectEqualStrings("RUNNER_NATIVE_CGROUP=none", p.none);
-    const bad = parent(a.allocator(), std.testing.io, "/etc");
+    const bad = try parent(a.allocator(), std.testing.io, "/etc");
     try std.testing.expect(bad == .none);
 }
 
