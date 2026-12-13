@@ -342,7 +342,8 @@ pub const Client = struct {
             var err_body: Body = .{ .memory = .{ .arena = c.arena, .limit = 4096 } };
             // What cannot be read of the body is left out of the message; running out of memory is not.
             err_body.take(&stream) catch |e| {
-                if (e == error.OutOfMemory) return e;
+                // Nor is a cancel: the job stops, and it is not the registry's answer.
+                if (e == error.OutOfMemory or e == error.Canceled) return e;
                 std.log.debug("registry: the error body was cut short: {t}", .{e});
             };
             c.why = try std.fmt.allocPrint(c.arena, "{f}: HTTP {d} {s}", .{
@@ -398,7 +399,8 @@ pub const Client = struct {
             .max_redirects = 0,
             .max_response = 1 << 20,
         }) catch |e| {
-            if (e == error.OutOfMemory) return e;
+            // A cancel is the job's, not the token service's refusal: it is returned as it is.
+            if (e == error.OutOfMemory or e == error.Canceled) return e;
             c.why = try std.fmt.allocPrint(c.arena, "{f}: the token service: {s}", .{ c.ref, @errorName(e) });
             return error.Unauthorized;
         };

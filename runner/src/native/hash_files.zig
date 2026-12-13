@@ -79,7 +79,11 @@ pub const Settings = struct {
 /// `MemTotal` in /proc/meminfo, in bytes.
 fn memTotal(io: std.Io) ?usize {
     var buf: [4096]u8 = undefined;
-    const text = std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &buf) catch return null;
+    // A cancel is re-armed (std.Io delivers it once) for the job's next cancelation point.
+    const text = std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &buf) catch |e| {
+        if (e == error.Canceled) io.recancel();
+        return null;
+    };
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "MemTotal:")) continue;
@@ -1162,9 +1166,15 @@ const Merged = struct {
             defer _ = linux.close(fd);
             const d: std.Io.Dir = .{ .handle = fd };
             var it = d.iterateAssumeFirstIteration();
-            while (it.next(m.io) catch |e|
-                return m.fail("cannot list {s} in the job's layers: {t}", .{ real, e })) |e|
-            {
+            while (it.next(m.io) catch |e| {
+                // A cancel is no failure to list: the call stops as for the job's own cancel. It
+                // cannot be returned from here, so it is re-armed (std.Io delivers it once).
+                if (e == error.Canceled) {
+                    m.io.recancel();
+                    return m.fail("hashFiles() stopped: the job was cancelled", .{});
+                }
+                return m.fail("cannot list {s} in the job's layers: {t}", .{ real, e });
+            }) |e| {
                 try m.tick();
                 if (seen.contains(e.name)) continue;
                 const name = try arena.dupe(u8, e.name);

@@ -40,7 +40,8 @@ const system_trees = [_][]const u8{ "/proc", "/sys", "/dev", "/run" };
 /// Why an entry of the setting was refused.
 pub const Refusal = struct { entry: []const u8 = "", why: []const u8 = "" };
 
-pub const Error = error{ Refused, OutOfMemory };
+/// `Canceled` is the job's (or the runner's) stop, never a verdict on a path.
+pub const Error = error{ Refused, OutOfMemory, Canceled };
 
 /// An allowed directory, as checked when the runner started.
 pub const Entry = struct {
@@ -84,7 +85,7 @@ pub fn parse(
     var mine: std.ArrayList([]const u8) = .empty;
     for (runner_paths) |d| {
         if (d.len == 0) continue;
-        try mine.append(arena, canonical(arena, io, d) orelse d);
+        try mine.append(arena, (try canonical(arena, io, d)) orelse d);
     }
     var it = std.mem.tokenizeAny(u8, raw, ":,");
     while (it.next()) |entry_raw| {
@@ -92,7 +93,7 @@ pub fn parse(
         if (entry.len == 0) continue;
         refusal.entry = entry;
         if (entry[0] != '/') return refuse(refusal, "is not an absolute path");
-        const real = canonical(arena, io, entry) orelse
+        const real = (try canonical(arena, io, entry)) orelse
             return refuse(refusal, "cannot be resolved (it must exist when the runner starts)");
         const id = dirId(arena, real) orelse return refuse(refusal, "is not a directory");
         if (std.mem.eql(u8, real, "/")) return refuse(refusal, "is the root directory");
@@ -122,7 +123,7 @@ pub fn parse(
                 .{ real, at },
             ));
         } else |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
+            error.OutOfMemory, error.Canceled => |x| return x,
             error.Unknown => return refuse(refusal, try std.fmt.allocPrint(
                 arena,
                 "resolves to {s}, whose mounts cannot be read from /proc/self/mountinfo",
@@ -159,15 +160,16 @@ pub fn recheck(
     var out: std.ArrayList(Entry) = .empty;
     for (entries) |e| {
         const still = still: {
-            const real = canonical(arena, io, e.written) orelse break :still false;
+            const real = (try canonical(arena, io, e.written)) orelse break :still false;
             if (!std.mem.eql(u8, real, e.real)) break :still false;
             const id = dirId(arena, real) orelse break :still false;
             if (id.dev_major != e.dev_major or id.dev_minor != e.dev_minor or id.ino != e.ino)
                 break :still false;
             if (!opts.mount_flags) break :still true;
             if (!safeMount(arena, real)) break :still false;
+            // A cancel is not a mount table that cannot be read: the path is not closed for it.
             const elsewhere = exposedElsewhere(arena, io, real) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
+                error.OutOfMemory, error.Canceled => |x| return x,
                 error.Unknown => break :still false,
             };
             break :still elsewhere == null;
@@ -177,9 +179,11 @@ pub fn recheck(
     return out.items;
 }
 
-/// `path` with every symlink resolved, or null when it cannot be (it is not there).
-fn canonical(arena: Allocator, io: std.Io, path: []const u8) ?[]const u8 {
-    const real = std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch return null;
+/// `path` with every symlink resolved, or null when it cannot be (it is not there). A cancel is
+/// returned: it says nothing of the path.
+fn canonical(arena: Allocator, io: std.Io, path: []const u8) std.Io.Cancelable!?[]const u8 {
+    const real = std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch |e|
+        return if (e == error.Canceled) error.Canceled else null;
     return real;
 }
 
@@ -229,7 +233,7 @@ const mountinfo_max = 4 << 20;
 /// enough: the same filesystem may show the directory at another path too (`/srv` bound at
 /// `/mnt/srv`), where a setuid file a job left runs. Other namespaces' mounts are not seen.
 /// `error.Unknown` when the table cannot be read or has no mount for `path`.
-fn exposedElsewhere(arena: Allocator, io: std.Io, path: []const u8) error{ Unknown, OutOfMemory }!?[]const u8 {
+fn exposedElsewhere(arena: Allocator, io: std.Io, path: []const u8) error{ Unknown, OutOfMemory, Canceled }!?[]const u8 {
     const own = try readTable(arena, io, "/proc/self/mountinfo");
     // And the host's own view, pid 1's: a service manager may give the runner a mount namespace of
     // its own (deploy/zig-runner.service's ProtectSystem and PrivateTmp), which is not what host
@@ -240,14 +244,16 @@ fn exposedElsewhere(arena: Allocator, io: std.Io, path: []const u8) error{ Unkno
 
 /// A mount table, read to its end, not by its size: procfs gives it as 0. Cut short, it could
 /// leave out the very mount that shows the directory, so a table past the limit is not read at all.
-fn readTable(arena: Allocator, io: std.Io, path: []const u8) error{ Unknown, OutOfMemory }![]const u8 {
-    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return error.Unknown;
+fn readTable(arena: Allocator, io: std.Io, path: []const u8) error{ Unknown, OutOfMemory, Canceled }![]const u8 {
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch |e|
+        return if (e == error.Canceled) error.Canceled else error.Unknown;
     defer f.close(io);
     var table: std.ArrayList(u8) = .empty;
     var buf: [4096]u8 = undefined;
     while (true) {
         const n = f.readStreaming(io, &.{&buf}) catch |e| switch (e) {
             error.EndOfStream => break,
+            error.Canceled => return error.Canceled,
             else => return error.Unknown,
         };
         if (n == 0) break;
@@ -427,7 +433,7 @@ pub fn resolve(
         why.* = not_allowed;
         return null;
     }
-    const real = canonical(arena, io, clean) orelse {
+    const real = (try canonical(arena, io, clean)) orelse {
         why.* = not_allowed;
         return null;
     };

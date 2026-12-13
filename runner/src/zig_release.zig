@@ -146,12 +146,15 @@ pub fn resolve(
         const url = try tarballUrl(tmp.allocator(), v);
         var digests: Digests = .{};
         download(tmp.allocator(), io, url, &digests) catch |e| {
+            // A cancel says nothing of the release: it is returned, not recorded as unverified.
+            if (e == error.Canceled) return error.Canceled;
             std.log.warn("Zig seed: {s} not seeded, {s}: {s}", .{ v, url, @errorName(e) });
             try unverified.append(arena, v);
             continue;
         };
         const sig_url = try std.mem.concat(tmp.allocator(), u8, &.{ url, ".minisig" });
         const sig = downloadSmall(tmp.allocator(), io, sig_url) catch |e| {
+            if (e == error.Canceled) return error.Canceled;
             std.log.warn("Zig seed: {s} not seeded, {s}: {s}", .{ v, sig_url, @errorName(e) });
             try unverified.append(arena, v);
             continue;
@@ -252,7 +255,18 @@ pub const Registry = struct {
         }
         if (taken.len > 0) {
             const todo = try std.mem.join(arena, ",", taken);
-            const got = try resolve(r.gpa, r.gpa, r.io, todo);
+            const got = resolve(r.gpa, r.gpa, r.io, todo) catch |e| {
+                // Not verified, nor found wanting (a cancel): queued again for the next job.
+                r.mu.lockUncancelable(r.io);
+                defer r.mu.unlock(r.io);
+                for (taken) |v| for (r.inflight.items, 0..) |w, i| {
+                    if (std.mem.eql(u8, v, w)) {
+                        r.pending.append(r.gpa, r.inflight.orderedRemove(i)) catch r.gpa.free(w);
+                        break;
+                    }
+                };
+                return e;
+            };
             r.mu.lockUncancelable(r.io);
             defer r.mu.unlock(r.io);
             for (taken) |v| for (r.inflight.items, 0..) |w, i| {

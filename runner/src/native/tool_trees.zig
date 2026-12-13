@@ -361,6 +361,10 @@ pub fn checkOnce(
     flight.users += 1;
     // A walk numbered above this began after this call did.
     const arrived = flight.begun;
+    // A cancel the wait below took, re-armed once the call is done (deferred first, so it runs
+    // last): not sooner, or each wait would return at once and the loop would spin.
+    var io_canceled = false;
+    defer if (io_canceled) io.recancel();
     defer {
         flight.users -= 1;
         if (flight.users == 0) fl.drop(flight);
@@ -385,7 +389,8 @@ pub fn checkOnce(
                 .clock = .awake,
             } }) catch |e| switch (e) {
                 // Either way the loop looks at the cancel and the walk again.
-                error.Timeout, error.Canceled => {},
+                error.Timeout => {},
+                error.Canceled => io_canceled = true,
             };
             continue;
         }
@@ -529,7 +534,7 @@ pub fn takeVerdict(
 ) ?Verdict {
     const path = std.fmt.allocPrint(arena, "{s}/{s}", .{ lists, verdict_name }) catch return null;
     const cwd = std.Io.Dir.cwd();
-    const text = if (take) cwd.readFileAlloc(io, path, arena, .limited(max_verdict_bytes)) catch null else null;
+    const text = if (take) cwd.readFileAlloc(io, path, arena, .limited(max_verdict_bytes)) catch |e| rearmed(io, e, @as(?[]u8, null)) else null;
     if (!dropVerdict(arena, io, lists)) return null;
     const now_ms = std.Io.Clock.boot.now(io).toMilliseconds();
     const p = parseVerdict(text orelse return null) orelse return null;
@@ -1011,7 +1016,7 @@ pub const IdleWalks = struct {
     /// kernel releases a lock only when no thread still holds its descriptor. A walk looks at its
     /// cancel at every 64th entry and every block it reads, so this takes a block's read.
     pub fn stopAll(is: *IdleWalks, io: std.Io) void {
-        while (is.ask(io)) io.sleep(.fromMilliseconds(1), .awake) catch return;
+        while (is.ask(io)) io.sleep(.fromMilliseconds(1), .awake) catch |e| return rearm(io, e);
     }
 
     /// Asks every walk to stop; whether any is still there.

@@ -458,6 +458,9 @@ const Live = struct {
             if (u.err) |c| return c;
             if (u.overrun) return error.BodyLongerThanDeclared;
             if (u.over) return;
+            // A writer that was cancelled failed for the caller's cancel, not the body's: it is
+            // the call's error as it is, and no warning.
+            if (e == error.Canceled) return error.Canceled;
             std.log.warn("net: the request body could not be written: {t}", .{e});
             return error.UploadFailed;
         };
@@ -479,7 +482,9 @@ const Live = struct {
             const m = try arena.alloc(u8, info_.message_len);
             const n = @min(zr_net_call_copy(l.call, 2, m.ptr, m.len), m.len);
             var url_buf: [300]u8 = undefined;
-            std.log.warn("net: {s} {s}: {s}", .{ method, request_log.urlForLog(&url_buf, url), m[0..n] });
+            // A cancel is the caller's, not the request's failure: no warning for it.
+            if (errorOf(info_.@"error") != error.Canceled)
+                std.log.warn("net: {s} {s}: {s}", .{ method, request_log.urlForLog(&url_buf, url), m[0..n] });
             if (probe.opts.why) |w| {
                 w.len = @min(n, w.buf.len);
                 @memcpy(w.buf[0..w.len], m[0..w.len]);
@@ -631,9 +636,13 @@ pub const Stream = struct {
                     return 0;
                 },
                 else => |rc| {
-                    var url_buf: [300]u8 = undefined;
-                    std.log.warn("net: {s}: {s}", .{ request_log.urlForLog(&url_buf, s.probe.opts.url), std.mem.sliceTo(&msg, 0) });
                     const e = errorOf(rc - 100);
+                    // A cancel is the caller's, not the connection's: the request's line says it,
+                    // with no warning.
+                    if (e != error.Canceled) {
+                        var url_buf: [300]u8 = undefined;
+                        std.log.warn("net: {s}: {s}", .{ request_log.urlForLog(&url_buf, s.probe.opts.url), std.mem.sliceTo(&msg, 0) });
+                    }
                     s.log(.{ .err = @errorName(e) });
                     return e;
                 },
@@ -900,7 +909,8 @@ pub const Ws = struct {
         };
         if (info.@"error" != 0) {
             var url_buf: [300]u8 = undefined;
-            std.log.warn("net: GET {s}: {s}", .{ request_log.urlForLog(&url_buf, opts.url), w.message(&msg) });
+            if (errorOf(info.@"error") != error.Canceled)
+                std.log.warn("net: GET {s}: {s}", .{ request_log.urlForLog(&url_buf, opts.url), w.message(&msg) });
             return errorOf(info.@"error");
         }
         probe.status = info.status;
@@ -934,7 +944,7 @@ pub const Ws = struct {
             std.log.info("net: websocket: {s}", .{w.message(&msg)});
             return error.WebSocketClosed;
         }
-        std.log.warn("net: websocket: {s}", .{w.message(&msg)});
+        if (errorOf(info.@"error") != error.Canceled) std.log.warn("net: websocket: {s}", .{w.message(&msg)});
         return errorOf(info.@"error");
     }
 
