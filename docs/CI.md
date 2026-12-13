@@ -227,7 +227,9 @@ and every test with its sweeps in full (`ZIG_TEST_FULL=1`).
   store's locks, the database, the broker's long-poll, log uploads;
   `.github/scripts/zig-race-tests.sh` names them) 100 times under stress-ng's CPU and memory load,
   and fails on the first round that fails, with its output as an artifact
-  (`.github/scripts/zig-stress.sh`). It runs as four jobs of 25 rounds, "Stress (1/4)" to "(4/4)".
+  (`.github/scripts/zig-stress.sh`). It runs as four jobs of 25 rounds, "Stress (1/4)" to "(4/4)",
+  and again on arm64, "Stress (arm64, 1/4)" to "(arm64, 4/4)": arm64's memory is weakly ordered,
+  so a race x86_64 hides can show there. A pull request runs one x86_64 job of 5 rounds.
 ### compare
 
 Weekly, the comparison tools (`.github/scripts/*-diff.sh`) check the expression evaluator, YAML
