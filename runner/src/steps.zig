@@ -910,6 +910,10 @@ fn runNative(
     // What failed and on which path, as "Set up job" says it (`Backend.initWhy`).
     var why: []const u8 = "";
     const made = Backend.initWhy(arena, io, opts.gpa, cfg, &why) catch |e| {
+        // No memory: the job ends with the error, as anywhere else.
+        if (e == error.OutOfMemory) return e;
+        // A cancel, the task's or GitHub's, is not a set-up that failed.
+        if (stoppedSetUp(opts, e)) return stoppedBeforeSteps(io, &sh, results);
         const what = if (why.len > 0) why else @errorName(e);
         // A job that would have no limits (P4, P5's `job_limits`, #367; `Backend.jobCgroup` says
         // why).
@@ -919,17 +923,12 @@ fn runNative(
             .{what},
         ));
         // Its store, cgroup, slot, resolver or network could not be made.
-        if (setUpFailure(opts, e)) return try fail(&sh, results, try std.fmt.allocPrint(
+        return try fail(&sh, results, try std.fmt.allocPrint(
             arena,
             "this job cannot run natively: the native set-up failed (could not make the job's " ++
                 "sandbox: {s}).",
             .{what},
         ));
-        return try fail(
-            &sh,
-            results,
-            try std.fmt.allocPrint(arena, "could not make the job's native store: {s}", .{what}),
-        );
     };
     // In the arena, so the teardown can outlive this call (`Teardown`).
     const b = try arena.create(Backend);
@@ -972,13 +971,23 @@ fn runNative(
     return result;
 }
 
-/// Whether a native set-up that failed with `e`, before any step ran, is said as the job not
-/// being able to run natively (`runNative`): yes, unless the job was cancelled meanwhile or the
-/// runner ran out of memory, where the job ends as it would have.
-fn setUpFailure(opts: Options, e: anyerror) bool {
-    if (e == error.OutOfMemory or e == error.Canceled) return false;
-    if (opts.cancel) |c| if (c.requested.load(.acquire)) return false;
-    return true;
+/// Whether a native set-up that failed with `e`, before any step ran, was stopped rather than
+/// failed: by the task's cancel (`error.Canceled`, or `error.Stopped`, which a wait that took it
+/// re-arms it for), or by GitHub's while it ran. Such a job is not said to have failed: see
+/// `stoppedBeforeSteps`.
+fn stoppedSetUp(opts: Options, e: anyerror) bool {
+    if (e == error.Canceled or e == error.Stopped) return true;
+    if (opts.cancel) |c| if (c.requested.load(.acquire)) return true;
+    return false;
+}
+
+/// The end of a job stopped before it had a sandbox for its steps (`stoppedSetUp`): the task's
+/// cancel goes on up as `error.Canceled`, whoever took it first having re-armed it, and GitHub's
+/// ends the job cancelled, with nothing of it run and no error of the runner's.
+fn stoppedBeforeSteps(io: std.Io, sh: *JobLog, results: []StepResult) !Result {
+    try io.checkCancel();
+    sh.flush();
+    return .{ .steps = results, .engine_error = null, .succeeded = false, .cancelled = true };
 }
 
 /// What every task of a job shares: the log, and one slot per log step — the job's steps, then
@@ -1704,13 +1713,14 @@ fn runStepsPaused(
         const b = native;
         b.live_log = sh;
         b.base(&ev, plan, &err_msg) catch |e| {
-            if (e == error.NotNative) return e;
+            if (e == error.NotNative or e == error.OutOfMemory) return e;
+            // A cancel, the task's or GitHub's, is not a set-up that failed.
+            if (stoppedSetUp(opts, e)) return stoppedBeforeSteps(io, sh, results);
             // Before any step, and before "Set up job" has said anything: a native set-up that
             // failed (the image's pull, its provisioning, the base) is said as the job not being
-            // able to run natively (`runNative`), unless the job is at fault, cancelled, or the
-            // runner is out of memory.
+            // able to run natively (`runNative`), unless the job is at fault.
             const why = if (e == error.BaseContainerFailed) err_msg else @errorName(e);
-            if (setUpFailure(opts, e) and !b.job_fault) {
+            if (!b.job_fault) {
                 b.not_native = try std.fmt.allocPrint(arena, "the native set-up failed ({s})", .{why});
                 return error.NotNative;
             }
@@ -2138,6 +2148,7 @@ fn failStep(
 }
 
 fn fail(sh: *JobLog, results: []StepResult, msg: []const u8) !Result {
+    JobLog.noCancelSaid(msg);
     sh.flush();
     return .{ .steps = results, .engine_error = msg, .succeeded = false };
 }
@@ -2146,6 +2157,7 @@ fn fail(sh: *JobLog, results: []StepResult, msg: []const u8) !Result {
 /// message with the log's last lines as `engine_error` when there is one or a step did not run
 /// though none failed.
 pub fn finish(arena: Allocator, sh: *JobLog, results: []StepResult, engine_msg: []const u8) !Result {
+    JobLog.noCancelSaid(engine_msg);
     sh.flush();
     var any_failed = false;
     var any_not_run = false;

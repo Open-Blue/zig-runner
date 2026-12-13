@@ -15,6 +15,7 @@
 const JobLog = @This();
 
 const std = @import("std");
+const builtin = @import("builtin");
 const job_mod = @import("../job.zig");
 const sink = @import("../sink.zig");
 const redact = @import("../redact.zig");
@@ -128,8 +129,19 @@ const Unsecure = struct {
     failed: bool,
 };
 
+/// Tests only: a cancel is never said as a failure, in a job's log or as its error. The task's
+/// cancel (`error.Canceled`) goes on up, and GitHub's ends the job cancelled; neither is a
+/// runner's error, warning or note. A test that reaches a line saying one fails here, with the
+/// line and where it was made.
+pub fn noCancelSaid(text: []const u8) void {
+    if (!builtin.is_test) return;
+    if (std.mem.indexOf(u8, text, "Canceled") != null)
+        std.debug.panic("a cancel said as a failure in a job's log: {s}", .{text});
+}
+
 /// A line from the runner itself; never read as a workflow command.
 pub fn append(sh: *JobLog, step: u32, text: []const u8) void {
+    noCancelSaid(text);
     sh.mu.lockUncancelable(sh.io);
     defer sh.mu.unlock(sh.io);
     sh.appendLocked(step, text);
@@ -280,12 +292,14 @@ pub fn errorLine(sh: *JobLog, step: u32, msg: []const u8) void {
 }
 
 fn errorLineLocked(sh: *JobLog, step: u32, msg: []const u8) void {
+    noCancelSaid(msg);
     sh.appendScratch(step, "##[error]{s}", .{msg});
     sh.annotateLocked(step, .{ .level = "error", .message = msg });
 }
 
 /// `errorLineLocked` for a warning (GitHub's `context.Warning`).
 fn warningLineLocked(sh: *JobLog, step: u32, msg: []const u8) void {
+    noCancelSaid(msg);
     sh.appendScratch(step, "##[warning]{s}", .{msg});
     sh.annotateLocked(step, .{ .level = "warning", .message = msg });
 }

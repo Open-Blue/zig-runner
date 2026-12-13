@@ -2002,11 +2002,9 @@ pub fn base(
     b.workdir = "/";
     defer b.workdir = workdir;
     const key = try b.keyFor(.base, mk, files, mk_uid, mk_gid);
-    // Nothing can stop the base: no step is running, so no cancel reaches it.
-    const claim = b.claimKey(key, "base") catch |e| {
-        err_msg.* = @errorName(e);
-        return error.BaseContainerFailed;
-    };
+    // A wait for another job's base ends at the task's cancel as `error.Stopped`, which the job
+    // ends on as a cancel (`job_steps.stoppedSetUp`), not as a base that failed.
+    const claim = try b.claimKey(key, "base");
     defer claim.release(b.io);
     if (claim.hit != null) return;
     const ended = try b.exec(mk, try b.envStrings(&.{}), files, mk_uid, mk_gid, out.output());
@@ -2167,6 +2165,9 @@ pub fn execScript(
         const label = try std.fmt.allocPrint(arena, "step {d}", .{num});
         const claim = b.claimKey(key, label) catch |e| switch (e) {
             error.Stopped => {
+                // The task's cancel, which the claim re-armed: the job ends with it. GitHub's or a
+                // timeout's is the step's watch's, which says the step was stopped.
+                try b.io.checkCancel();
                 x.err_msg = "the step was stopped";
                 return error.EngineFailed;
             },
@@ -2850,6 +2851,7 @@ pub fn fetchCheckout(b: *Backend, x: *Exec, co: job_mod.Checkout, num: u32) !job
         try b.keyFor(.step, try std.fmt.allocPrint(arena, "{s}\n# tags {s}", .{ aw.written(), tags.? }), &.{}, b.uid, b.gid);
     var claim = b.claimKey(key, "fetch") catch |e| switch (e) {
         error.Stopped => {
+            try b.io.checkCancel();
             f.result = .{ .failed = "the step was stopped" };
             return f;
         },
@@ -2894,6 +2896,7 @@ pub fn fetchCheckout(b: *Backend, x: *Exec, co: job_mod.Checkout, num: u32) !job
         if (!retry.wait()) break;
         claim = b.claimKey(key, "fetch") catch |e| switch (e) {
             error.Stopped => {
+                try b.io.checkCancel();
                 f.result = .{ .failed = "the step was stopped" };
                 return f;
             },
@@ -2974,6 +2977,7 @@ fn fetchCheckoutTarball(b: *Backend, x: *Exec, co: job_mod.Checkout, f_in: job_s
         null;
     var claim = b.claimKey(key, "fetch") catch |e| switch (e) {
         error.Stopped => {
+            try b.io.checkCancel();
             f.result = .{ .failed = "the step was stopped" };
             return f;
         },
@@ -3001,6 +3005,7 @@ fn fetchCheckoutTarball(b: *Backend, x: *Exec, co: job_mod.Checkout, f_in: job_s
                 if (retry.wait()) {
                     claim = b.claimKey(key, "fetch") catch |e| switch (e) {
                         error.Stopped => {
+                            try b.io.checkCancel();
                             f.result = .{ .failed = "the step was stopped" };
                             return f;
                         },
@@ -5997,22 +6002,24 @@ test "a native job cancelled at the end of any phase, by GitHub or by the runner
 
         // It ends: well inside the ladder, which the steps here never need (`sleep` takes SIGINT).
         try std.testing.expect(took < 30_000);
-        // The runner cancels a job's task only when the job's end is reported no more: the
-        // pre-warm's, and every job's at the process's own end. GitHub's and Gitea's cancels, a
-        // timeout and the runner's stop all go through `Cancel`. So a job ended by its task's
-        // cancel is held only to what it leaves, below, whatever it returned.
-        if (how == .github) {
-            const res = try got;
+        // A cancel is never said as a failure: not in the job's log, nor as its error. Either
+        // cancel ends the job as cancelled (the runner's may also end it with `error.Canceled`,
+        // which the caller then has), or, landing once its steps were done, as it would have.
+        try std.testing.expect(std.mem.indexOf(u8, r.text, "Canceled") == null);
+        if (got) |res| {
             errdefer std.debug.print("succeeded {} cancelled {} engine_error {?s}\n", .{
                 res.succeeded, res.cancelled, res.engine_error,
             });
-            // A job cancelled while it still had steps to run says so, and its always() step ran;
-            // one that was not reached, or cancelled once its steps were done, succeeded.
+            if (res.engine_error) |msg| try std.testing.expect(std.mem.indexOf(u8, msg, "Canceled") == null);
             if (res.cancelled) {
                 try std.testing.expect(!res.succeeded);
-                try expectLines(r.text, &.{"always-ran"});
+                // GitHub's cancel leaves the always() steps to run.
+                if (how == .github) try expectLines(r.text, &.{"always-ran"});
             } else try std.testing.expect(res.succeeded);
-        } else if (got) |_| {} else |e| try std.testing.expectEqual(error.Canceled, e);
+        } else |e| {
+            try std.testing.expectEqual(SweepHook.How.task, how);
+            try std.testing.expectEqual(error.Canceled, e);
+        }
         // Nothing of it is left: its directory and locks, its cgroups, mounts, descriptors and
         // processes.
         const after = try Leftovers.take(arena, cfg, root);
