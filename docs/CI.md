@@ -132,12 +132,25 @@ Releases are cut by hand, as in actions/runner:
 1. On a `release/vX.Y.Z` branch from `main`: `changie batch auto && changie merge` (the version is
    the one `changie next auto` prints, from the kinds of the unreleased entries), and set
    `.version` in `runner/build.zig.zon` to it. Open the pull request; it merges like any other.
+   `.github/scripts/install-changie.sh` fetches the pinned changie into
+   `${RUNNER_TEMP:-/tmp}/changie-<version>`. `release/*` branches are ordinary pull request
+   branches: the rules that protect `main` do not cover them.
 2. Smoke-test `main` on a pool of your own (CONTRIBUTING.md, "Before a release").
 3. Tag the merged commit and push the tag:
    `git tag -a vX.Y.Z -m vX.Y.Z <commit> && git push origin vX.Y.Z`. `release` does the rest. It
    publishes nothing unless the tagged commit is on `main` (so the merge queue tested it) and
    `build.zig.zon` says the tag's version. It does not wait for `main`'s own CI on that commit,
-   which runs on prod: check it is green before tagging.
+   which runs on prod: check it is green before tagging. Creating a `v*` tag is restricted (the
+   "release tags" ruleset): repository admins bypass it, and push says so ("Bypassed rule
+   violations"); nobody can move or delete one. An annotated tag needs a git identity, for its
+   tagger.
+
+A fix for a vulnerability reported privately is made in the advisory's temporary private fork, but
+it is not merged from there: the advisory's "Merge pull request" is blocked by `main`'s rules (the
+checks, linear history, the merge queue). It lands as an ordinary pull request, worded by what it
+changes rather than how it is exploited, with a Security changelog entry that names the advisory.
+After the release is tagged, set the advisory's patched version, close the private fork's pull
+request (an advisory with one open cannot be published), publish it, and request its CVE.
 
 Machines are updated by hand from the release ([docs/OPERATIONS.md](OPERATIONS.md), "Updating").
 
