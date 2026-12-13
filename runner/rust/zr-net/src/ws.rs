@@ -1321,7 +1321,11 @@ mod tests {
             }
         });
         let c = spec_with(&url(port), "", |s| s.recv_limit = 1024);
-        c.open();
+        // Not `open()`: the server sends, is answered and closes at once, so a test thread that
+        // looks late (a busy machine) finds the connection already CLOSED. That it opened, with no
+        // error, is what counts here.
+        let i = c.until(|i| i.state != CONNECTING);
+        assert_eq!(i.error, 0, "{}", c.message());
         let i = c.until(|i| i.dropped >= 3);
         assert_eq!((i.waiting, i.dropped), (600, 3));
         let started = Instant::now();
