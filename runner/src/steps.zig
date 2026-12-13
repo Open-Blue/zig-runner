@@ -3688,6 +3688,9 @@ test "what a step writes to GITHUB_STEP_SUMMARY is kept for upload" {
     defer tmp.cleanup();
     const faked = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
     const res = faked.res;
+    errdefer std.debug.print("{s}\n", .{faked.text});
+    // A job that never ran its steps has none: a failure here, not an index out of bounds.
+    try std.testing.expect(res.summaries.len >= 2);
     try std.testing.expectEqualStrings("# Results\n| a | b |\n", res.summaries[0]);
     try std.testing.expectEqualStrings("", res.summaries[1]);
 }
