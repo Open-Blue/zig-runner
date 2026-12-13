@@ -574,7 +574,7 @@ pub fn configFor(
             .memory_mb = cfg.native_hashfiles_memory_mb,
             .timeout_s = cfg.native_hashfiles_timeout_s,
         },
-        .job_limits = jobLimits(arena, io, cg),
+        .job_limits = try jobLimits(arena, io, cg),
     };
 }
 
@@ -650,11 +650,11 @@ pub fn exeOf(arena: Allocator, io: std.Io, pid: std.os.linux.pid_t) Exe {
 /// `Config.job_limits`): a parent to make it under, and no limit configured away, of the job's or
 /// of all jobs'. `init` fails a job the runner does not vouch for when its cgroup could not be
 /// made after all (`jobCgroup`), so this never lets one run unlimited.
-fn jobLimits(arena: Allocator, io: std.Io, cg: cgroup.Config) bool {
+fn jobLimits(arena: Allocator, io: std.Io, cg: cgroup.Config) error{Canceled}!bool {
     const l = cgroup.Limits.compute(cg, null);
     if (l.memory_max == null or l.pids_max == null) return false;
     if (l.memory_total == null or l.pids_total == null) return false;
-    return cgroup.parent(arena, io, cg.parent) == .dir;
+    return try cgroup.parent(arena, io, cg.parent) == .dir;
 }
 
 /// How sandboxes are started on this machine (`launch`).
@@ -754,7 +754,8 @@ fn servicesUnsupported(job: job_mod.Job, cfg: Config) ?[]const u8 {
 /// ready (nftables busy, a module not loaded yet) does not keep native off until a restart. On a
 /// root runner, it also makes the network's NAT rules (`net.natRules`) and checks the jobs' ids and
 /// subnet against the host's.
-pub fn usable(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config) ?[]const u8 {
+/// A cancel while it probes is returned and remembered as nothing: it said nothing of the machine.
+pub fn usable(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config) error{Canceled}!?[]const u8 {
     // A fake's execs need no sandbox (`Config.test_exec`), nor the probe's cache, which is the
     // process's and other tests' too.
     if (cfg.test_exec != null) return null;
@@ -762,13 +763,16 @@ pub fn usable(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config) ?[]cons
     defer probe_mu.unlock(io);
     const now = std.Io.Clock.awake.now(io).toMilliseconds();
     if (probe_cache.fresh(now)) return probe_cache.why();
-    const why = probe(arena, io, gpa, cfg) catch |e| @errorName(e);
+    const why = probe(arena, io, gpa, cfg) catch |e| switch (e) {
+        error.Canceled => return error.Canceled,
+        else => @errorName(e),
+    };
     return probe_cache.store(now, why);
 }
 
 /// `usable`, asked again now: the remembered failure is forgotten first. For a start-up that
 /// retries (`main.nativeRefusal`), where waiting out the back-off would defeat the retry.
-pub fn reprobe(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config) ?[]const u8 {
+pub fn reprobe(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config) error{Canceled}!?[]const u8 {
     {
         probe_mu.lockUncancelable(io);
         defer probe_mu.unlock(io);
@@ -855,9 +859,11 @@ fn probe(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config) !?[]const u8
     // whether this machine can pull.
     if (b.rootfs.len == 0) {
         var why: []const u8 = "";
-        b.rootfs = (b.pull(job_steps.default_image, null, &why) catch
+        b.rootfs = (b.pull(job_steps.default_image, null, &why) catch |e| {
+            if (e == error.Canceled) return e;
             return try std.fmt.allocPrint(arena, "this machine cannot pull the default image " ++
-                "natively ({s})", .{why})).rootfs;
+                "natively ({s})", .{why});
+        }).rootfs;
     }
     var out: Captured = .{ .arena = arena };
     const ended = try b.exec("true", &.{"PATH=/usr/bin:/bin"}, &.{}, 0, 0, out.output());
@@ -1045,7 +1051,7 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
         return error.StoreUnsafe;
     }
     t = ph.since(arena, .store, t);
-    const cg_parent = cgroup.parent(arena, io, cfg.cgroup.parent);
+    const cg_parent = try cgroup.parent(arena, io, cfg.cgroup.parent);
     sweep(arena, io, cfg.store, switch (cg_parent) {
         .dir => |d| d,
         .none => null,
@@ -1192,6 +1198,7 @@ fn startDockerApi(b: *Backend, id: []const u8, cfg_delay: u32) !void {
         .scratch = b.dir,
         .builder = builds.builder(),
     }) catch |e| {
+        if (e == error.Canceled) return e;
         try b.notes.append(b.arena, try std.fmt.allocPrint(b.arena, "Docker API: not served to " ++
             "this job (RUNNER_NATIVE_DOCKER_API): the socket {s} could not be made: {t}", .{ path, e }));
         return;
@@ -1202,6 +1209,7 @@ fn startDockerApi(b: *Backend, id: []const u8, cfg_delay: u32) !void {
         const made: ?anyerror = if (makeEmptyFile(b.io, file)) null else |e| e;
         if (made) |e| {
             _ = server.stop();
+            if (e == error.Canceled) return error.Canceled;
             try b.notes.append(b.arena, try std.fmt.allocPrint(b.arena, "Docker API: not served to " ++
                 "this job (RUNNER_NATIVE_DOCKER_API): making {s} failed: {t}", .{ file, e }));
             return;
@@ -1281,8 +1289,9 @@ fn stopDockerApi(b: *Backend) void {
 }
 
 /// Says in `why` that `what` failed on `path` with `e`, as "Set up job" shows it (`initWhy`),
-/// and returns `e`.
+/// and returns `e`. A cancel failed nothing: it is returned with `why` left as it was.
 fn failed(why: *[]const u8, arena: Allocator, what: []const u8, path: []const u8, e: anyerror) anyerror {
+    if (e == error.Canceled) return e;
     why.* = std.fmt.allocPrint(arena, "{s} {s}: {s}", .{ what, path, @errorName(e) }) catch
         @errorName(e);
     return e;
@@ -1382,7 +1391,7 @@ fn jobCgroup(
                 "stop a job past it instead of slowing it. memory.max ends one that takes " ++
                 "too much.");
             return;
-        } else |e| try std.fmt.allocPrint(arena, "it could not be made under {s}: {s}", .{
+        } else |e| if (e == error.Canceled) return e else try std.fmt.allocPrint(arena, "it could not be made under {s}: {s}", .{
             dir,
             @errorName(e),
         }),
@@ -2208,6 +2217,10 @@ pub fn execScript(
             b.gid,
             live.output(),
         );
+        // Killed for the task's cancel (`sandbox.finish` re-armed it): taken here, so the step's
+        // own end below (its secrets' files, its output, its peak) is done whole, and the job ends
+        // with it after.
+        const task_canceled = ended.killed and std.meta.isError(b.io.checkCancel());
         const layer = b.layers.items[b.layers.items.len - 1].path;
         // The helper removes it; when it was stopped before it could, the runner does, so no later
         // step's layers hold the secret. A mount's file (a runtime's shim) stays for the steps after.
@@ -2223,6 +2236,8 @@ pub fn execScript(
             return error.EngineFailed;
         }
         if (ended.killed) {
+            // Otherwise the step's watch stopped it, and says so.
+            if (task_canceled) return error.Canceled;
             x.err_msg = "the step was stopped";
             return error.EngineFailed;
         }
@@ -2501,6 +2516,8 @@ fn seedBuiltin(b: *Backend, volume: sandbox.Spec.Bind, as_runner: bool) void {
     var out: Captured = .{ .arena = arena };
     const user: u32 = if (as_runner) runner_uid else 0;
     const ended = b.exec(script, &.{"PATH=" ++ image_path}, &.{}, user, user, out.output()) catch |e| {
+        // It returns nothing: a cancel is re-armed for what runs next, and not said.
+        if (e == error.Canceled) return b.io.recancel();
         std.log.warn("native: Zig builtin volume not filled: {s}", .{@errorName(e)});
         return;
     };
@@ -2528,6 +2545,8 @@ fn rollZigLocal(b: *Backend, as_runner: bool) void {
     defer b.binds = saved;
     b.binds = b.withoutToolCache(saved);
     const ended = b.exec(script, &.{"PATH=" ++ image_path}, &.{}, 0, 0, out.output()) catch |e| {
+        // It returns nothing: a cancel is re-armed for what runs next, and not said.
+        if (e == error.Canceled) return b.io.recancel();
         std.log.warn("native: Zig local cache not rolled: {s}", .{@errorName(e)});
         return;
     };
@@ -2546,8 +2565,11 @@ fn pinCargoTarget(b: *Backend, as_runner: bool) void {
         const link = std.fmt.allocPrint(b.arena, "{s}/current", .{host}) catch |err|
             return unpinned(@errorName(err));
         var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const n = std.Io.Dir.readLinkAbsolute(b.io, link, &buf) catch |err|
+        const n = std.Io.Dir.readLinkAbsolute(b.io, link, &buf) catch |err| {
+            // It returns nothing: a cancel is re-armed for what runs next, and not said.
+            if (err == error.Canceled) return b.io.recancel();
             return unpinned(@errorName(err));
+        };
         const gen = set_up.generationOf(buf[0..n]) orelse return unpinned("current is not a generation");
         e.value = set_up.cargoTargetIn(b.arena, as_runner, b.caches.zig_local_cache_max_mb, gen) catch |err|
             return unpinned(@errorName(err));
@@ -2568,7 +2590,7 @@ fn seeds(b: *Backend, as_runner: bool) !void {
     var seeded: std.ArrayList([]const u8) = .empty;
     var failure: ?[]const u8 = null;
     for (b.cache_plan.seeds.items) |s| {
-        if (b.seed(s, as_runner)) |why| {
+        if (try b.seed(s, as_runner)) |why| {
             failure = why;
             continue;
         }
@@ -2628,7 +2650,7 @@ pub fn warm(b: *Backend, w: Warm, err_msg: *[]const u8) !Warmed {
     for (w.seeds) |sd| {
         const s = try volumes.seedFor(arena, b.store_cfg.root, sd, w.as_runner);
         const there = if (std.Io.Dir.cwd().access(b.io, s.dir, .{})) |_| true else |_| false;
-        if (b.seed(s, w.as_runner)) |why| {
+        if (try b.seed(s, w.as_runner)) |why| {
             out.seed_failure = why;
         } else if (there) {
             out.seeds_found += 1;
@@ -2640,12 +2662,19 @@ pub fn warm(b: *Backend, w: Warm, err_msg: *[]const u8) !Warmed {
     return out;
 }
 
+/// `e` as the "why" a refusal or note gives, or the task's cancel handed on: a cancel failed
+/// nothing, so it is never said as a reason.
+fn whyOf(e: anyerror) error{Canceled}![]const u8 {
+    if (e == error.Canceled) return error.Canceled;
+    return @errorName(e);
+}
+
 /// Builds `seed` unless it is there; null when it is, else why not.
-fn seed(b: *Backend, s: volumes.Seed, as_runner: bool) ?[]const u8 {
+fn seed(b: *Backend, s: volumes.Seed, as_runner: bool) error{Canceled}!?[]const u8 {
     const arena = b.arena;
     const cwd = std.Io.Dir.cwd();
     const seeds_dir = std.fs.path.dirname(s.dir).?;
-    cwd.createDirPath(b.io, seeds_dir) catch |e| return @errorName(e);
+    cwd.createDirPath(b.io, seeds_dir) catch |e| return try whyOf(e);
     // Only the runner's user may look in, as in the volumes'.
     const seeds_z = arena.dupeSentinel(u8, seeds_dir, 0) catch return "out of memory";
     _ = std.os.linux.chmod(seeds_z, 0o700);
@@ -2655,12 +2684,15 @@ fn seed(b: *Backend, s: volumes.Seed, as_runner: bool) ?[]const u8 {
     for (0..seed_builds_max) |_| {
         if (b.holdSeed(s.dir)) |held| {
             if (held) return null;
-        } else |e| return @errorName(e);
-        const lock = ImageStore.lockDir(arena, b.io, s.dir, 2) catch |e| return @errorName(e);
+        } else |e| return try whyOf(e);
+        const lock = ImageStore.lockDir(arena, b.io, s.dir, 2) catch |e| return try whyOf(e);
         defer lock.close(b.io);
-        if (cwd.access(b.io, s.dir, .{})) |_| {} else |_| if (b.buildSeed(s, as_runner)) |why| return why;
+        if (cwd.access(b.io, s.dir, .{})) |_| {} else |e| {
+            if (e == error.Canceled) return error.Canceled;
+            if (try b.buildSeed(s, as_runner)) |why| return why;
+        }
     }
-    const held = b.holdSeed(s.dir) catch |e| return @errorName(e);
+    const held = b.holdSeed(s.dir) catch |e| return try whyOf(e);
     return if (held) null else "it was evicted as it was built, each time";
 }
 
@@ -2677,7 +2709,7 @@ fn holdSeed(b: *Backend, dir: []const u8) !bool {
 
 /// `seed`'s build, under the seed's lock, moved into place (`volumes.adoptSeed`); null when it
 /// worked, else why not.
-fn buildSeed(b: *Backend, s: volumes.Seed, as_runner: bool) ?[]const u8 {
+fn buildSeed(b: *Backend, s: volumes.Seed, as_runner: bool) error{Canceled}!?[]const u8 {
     const arena = b.arena;
     const script = b.test_seed_script orelse set_up.zigSeedScript(arena, s.seed) catch
         return "out of memory";
@@ -2689,7 +2721,7 @@ fn buildSeed(b: *Backend, s: volumes.Seed, as_runner: bool) ?[]const u8 {
     }};
     var out: Captured = .{ .arena = arena };
     const env = [_][]const u8{ "PATH=" ++ image_path, "HOME=/root" };
-    const ended = b.exec(script, &env, &files, 0, 0, out.output()) catch |e| return @errorName(e);
+    const ended = b.exec(script, &env, &files, 0, 0, out.output()) catch |e| return try whyOf(e);
     defer b.dropLastLayer();
     if (ended.failure.len > 0) return ended.failure;
     if (ended.code != 0) return std.fmt.allocPrint(arena, "its build exited {d}: {s}", .{
@@ -2701,7 +2733,7 @@ fn buildSeed(b: *Backend, s: volumes.Seed, as_runner: bool) ?[]const u8 {
         std.mem.trimStart(u8, set_up.zig_seed_dir, "/"),
     }) catch return "out of memory";
     const user: ?u32 = if (b.how.userns != .mapped) null else if (as_runner) runner_uid else 0;
-    volumes.adoptSeed(arena, b.io, built, s, b.rootfs, user) catch |e| return @errorName(e);
+    volumes.adoptSeed(arena, b.io, built, s, b.rootfs, user) catch |e| return try whyOf(e);
     return null;
 }
 
@@ -3331,14 +3363,14 @@ fn execIn(
     const arena = b.arena;
     // Never under an API build: the step it runs during has the layers as they are.
     const api = if (at) |x| x.api else false;
-    if (!api and b.layers.items.len >= b.flatten_at) b.flattenTimed() catch |e| return if (e == error.LayerNotShifted) e else .{
+    if (!api and b.layers.items.len >= b.flatten_at) b.flattenTimed() catch |e| return if (e == error.LayerNotShifted or e == error.Canceled) e else .{
         .code = 1,
         .failure = try std.fmt.allocPrint(arena, "could not flatten the job's {d} layers " ++
             "into one: {s}", .{ b.layers.items.len, @errorName(e) }),
     };
     // A container with an owner has its own idmaps of the job's directory (`sandbox.jobView`).
     const owned = if (container) |c| c.owner != null else false;
-    const idmapped = new_layer and !owned and b.upperIdmapped() and b.idmappedUpper();
+    const idmapped = new_layer and !owned and b.upperIdmapped() and try b.idmappedUpper();
     return b.runIn(argv, env, files, uid, gid, out, container, new_layer, idmapped, at);
 }
 
@@ -3426,7 +3458,7 @@ fn runIn(
         .image_layers = @intCast(b.seed_layers.items.len + 1),
         .canonical = canonical,
         .upper_canonical = idmapped,
-        .upper_userns = if (idmapped) (b.keepUserns() orelse "") else "",
+        .upper_userns = if (idmapped) ((try b.keepUserns()) orelse "") else "",
         .volume_id_base = volumeIdBase(b.subid_base),
         .container = container,
         .container_opts = b.sandbox_opts,
@@ -3502,7 +3534,7 @@ test "a step's upper is idmapped once its job has the namespace, or by its layer
 /// the same map every step would make (`sandbox.upperUserns`, from the job's own ids), reachable
 /// only through this job's directory, and unmounted with the job (`teardown`, `sweep`). Null when
 /// the helper failed; the steps then make their own.
-fn keepUserns(b: *Backend) ?[]const u8 {
+fn keepUserns(b: *Backend) error{Canceled}!?[]const u8 {
     if (b.upper_userns_tried) return b.upper_userns;
     b.upper_userns_tried = true;
     const arena = b.arena;
@@ -3513,6 +3545,11 @@ fn keepUserns(b: *Backend) ?[]const u8 {
     const ran = std.process.run(arena, b.io, .{
         .argv = &.{ b.self_exe, sandbox.userns_command, full, first, count },
     }) catch |e| {
+        // A cancel tried nothing: the next exec tries again.
+        if (e == error.Canceled) {
+            b.upper_userns_tried = false;
+            return error.Canceled;
+        }
         std.log.warn("native: cannot start the user namespace's helper: {s}", .{@errorName(e)});
         return null;
     };
@@ -3534,14 +3571,15 @@ var idmapped_upper_known: std.atomic.Value(u8) = .init(0); // 0: not asked yet
 const idmapped_yes = 1;
 const idmapped_no = 2;
 
-fn idmappedUpper(b: *Backend) bool {
+fn idmappedUpper(b: *Backend) error{Canceled}!bool {
     if (b.how.userns != .mapped or !b.idmapped_upper) return false;
     switch (idmapped_upper_known.load(.acquire)) {
         idmapped_yes => return true,
         idmapped_no => return false,
         else => {},
     }
-    const why = b.tryIdmappedUpper();
+    // A cancel decided nothing: the next step tries again.
+    const why = try b.tryIdmappedUpper();
     idmapped_upper_known.store(if (why == null) idmapped_yes else idmapped_no, .release);
     if (why) |w| std.log.info("native: a step's upper is not idmapped on this machine ({s}); " ++
         "each layer is shifted after its step instead", .{w});
@@ -3558,11 +3596,11 @@ const idmapped_trial = "mkdir /idmapped-trial && echo x > /idmapped-trial/f && "
 /// One step with an idmapped upper on the job's own stack, its layer dropped again: null when it
 /// ran and left the ids the job's own on disk, else why not. An upper the kernel did not idmap
 /// (or idmapped another way) would have left the job's host ids.
-fn tryIdmappedUpper(b: *Backend) ?[]const u8 {
+fn tryIdmappedUpper(b: *Backend) error{Canceled}!?[]const u8 {
     const arena = b.arena;
     var out: Captured = .{ .arena = arena };
     const ended = b.runIn(&.{ "sh", "-c", idmapped_trial }, &.{"PATH=/usr/bin:/bin"}, &.{}, 0, 0, out.output(), null, true, true, null) catch |e|
-        return @errorName(e);
+        return if (e == error.Canceled) error.Canceled else @errorName(e);
     const top = b.layers.pop() orelse return "no layer was made";
     defer removeTree(arena, b.io, top.path);
     if (ended.failure.len > 0) return ended.failure;
@@ -3606,7 +3644,7 @@ fn keyFor(
     const parent = if (b.layers.items.len > 0)
         b.layers.items[b.layers.items.len - 1].key orelse return null
     else
-        b.below() orelse return null;
+        (try b.below()) orelse return null;
     var h: Store.KeyHasher = .init(tag);
     h.core(parent, script, b.env.items);
     h.int(uid);
@@ -3715,8 +3753,10 @@ fn explainMiss(b: *Backend, c: Pending, label: []const u8) ?[]const u8 {
 /// would show the wrong files). Not the slot: a stored layer has the canonical ids, which every
 /// slot's job sees as its own (`Store.unshift`, `Spec.canonical`). Null, and the job uncached, when
 /// the rootfs cannot be read.
-fn below(b: *Backend) ?Store.Key {
+fn below(b: *Backend) error{Canceled}!?Store.Key {
     const fp = Store.rootfsFingerprint(b.arena, b.io, b.rootfs, b.store_cfg.root) catch |e| {
+        // A cancel read nothing of the rootfs: the store stays, and the job ends.
+        if (e == error.Canceled) return error.Canceled;
         std.log.warn("native: the rootfs's fingerprint: {s}; the job's steps are not cached", .{
             @errorName(e),
         });
@@ -3840,11 +3880,13 @@ pub fn slotIds(b: *const Backend) Store.Ids {
 /// is published or flattened; each step then sees it through the job's ids. A failure ends the
 /// job (`error.LayerNotShifted`, which no step's `if: always()` survives) and poisons the layer:
 /// half shifted, it is never shifted again, which would take its canonical ids for outsiders.
-fn canonicalize(b: *Backend, l: *Layer) error{LayerNotShifted}!void {
+fn canonicalize(b: *Backend, l: *Layer) error{ LayerNotShifted, Canceled }!void {
     if (b.how.userns != .mapped or l.canonical) return;
     if (l.poisoned) return error.LayerNotShifted;
     Store.unshift(b.arena, b.io, l.path, b.slotIds()) catch |e| {
+        // Half shifted either way, so never stored; a cancel ends the job as one, unsaid.
         l.poisoned = true;
+        if (e == error.Canceled) return error.Canceled;
         std.log.err("native: a step's layer could not be given the canonical ids: {s}", .{@errorName(e)});
         return error.LayerNotShifted;
     };
@@ -3904,10 +3946,15 @@ fn claimKey(
     b.waiting.store(false, .release);
     // A stored entry another job holds, but that cannot be replayed: run, and keep nothing.
     const hit = (s.open(arena, b.io, k) catch |e| {
+        lock.close(b.io);
+        // As the lock's wait above: the task's cancel stops the step, and what runs next sees it.
+        if (e == error.Canceled) {
+            b.io.recancel();
+            return error.Stopped;
+        }
         std.log.warn("native: a stored layer cannot be replayed ({s}); the step runs", .{
             @errorName(e),
         });
-        lock.close(b.io);
         return .{};
     }) orelse return .{
         .key = k,
@@ -3922,11 +3969,15 @@ fn claimKey(
     const name = try b.layerName('l');
     const link = try std.fmt.allocPrint(arena, "{s}/{s}", .{ b.dir, name });
     std.Io.Dir.cwd().symLink(b.io, hit.layer.fs, link, .{}) catch |e| {
+        hit.layer.lock.close(b.io);
+        lock.close(b.io);
+        if (e == error.Canceled) {
+            b.io.recancel();
+            return error.Stopped;
+        }
         std.log.warn("native: a stored layer cannot be linked ({s}); the step runs", .{
             @errorName(e),
         });
-        hit.layer.lock.close(b.io);
-        lock.close(b.io);
         return .{};
     };
     b.held.appendAssumeCapacity(hit.layer.lock);
@@ -3989,10 +4040,15 @@ fn publishTop(b: *Backend, key: Store.Key, kind: Store.Kind, rec_in: Store.Recor
     // Made first, dangling until the layer is there: once it moved, the stack must reach it.
     const cwd = std.Io.Dir.cwd();
     cwd.symLink(b.io, layer_fs, link, .{}) catch |e| {
+        if (e == error.Canceled) return e;
         std.log.warn("native: cannot link a layer into the store: {s}", .{@errorName(e)});
         return;
     };
     const layer = s.publishTimed(arena, b.io, key, kind, top.path, rec, &b.timings) catch |e| {
+        if (e == error.Canceled) {
+            cwd.deleteFile(b.io, link) catch {};
+            return e;
+        }
         // A failed sync was logged with its errno, once, by the store.
         if (e != error.Sync) std.log.warn("native: cannot publish a layer to the store: {s}", .{@errorName(e)});
         cwd.deleteFile(b.io, link) catch {};
@@ -4044,7 +4100,10 @@ pub fn keyFetched(b: *Backend, what: []const u8) !void {
     const parent = if (b.layers.items.len > 0)
         b.layers.items[b.layers.items.len - 1].key
     else
-        b.below();
+        b.below() catch |e| {
+            b.layers.appendAssumeCapacity(fetched);
+            return e;
+        };
     const p = parent orelse {
         b.layers.appendAssumeCapacity(fetched);
         return;
@@ -4172,6 +4231,7 @@ fn fetchRootfs(
         return img;
     };
     const img = b.pull(image, creds, &why) catch |e| {
+        if (e == error.Canceled) return e;
         err_msg.* = try std.fmt.allocPrint(arena, "could not pull {s} natively: {s}", .{
             image,
             if (why.len > 0) why else @errorName(e),
@@ -4215,6 +4275,8 @@ fn pullProvisioned(b: *Backend, as_runner: bool) !?oci.Image {
         return null;
     var why: []const u8 = "";
     const img = b.pullBefore(ref, null, provisioned_pull_deadline, &why) catch |e| {
+        // A cancel is not a pull that failed: no other image is pulled in its place.
+        if (e == error.Canceled) return e;
         try b.notes.append(arena, try provisioned.fallbackNote(arena, ref, if (why.len > 0) why else @errorName(e)));
         return null;
     };
@@ -4565,6 +4627,7 @@ fn publishPorts(b: *Backend, ev: *Evaluator, err_msg: *[]const u8) !void {
             if (m.address[0] != 127) break .{ .subnet = b.subnet.base, .prefix = b.subnet.prefix };
         } else null,
     }, &why) catch |e| {
+        if (e == error.Canceled) return e;
         b.job_fault = true;
         err_msg.* = try std.fmt.allocPrint(arena, "the job container's ports could not be " ++
             "published: {s}", .{if (why.len > 0) why else @errorName(e)});
@@ -4674,10 +4737,12 @@ fn containerVolumes(b: *Backend, ev: *Evaluator, err_msg: *[]const u8) !void {
             .ms = b.volume_seed_limit_ms + 60 * 1000,
             .cancel = if (b.cancel) |c| &c.requested else null,
         }) catch |e| {
+            // The task's cancel, or GitHub's while it waited: the job ends cancelled
+            // (`job_steps.stoppedSetUp`), not with a volume that could not be opened.
+            if (e == error.Canceled) return e;
             err_msg.* = try std.fmt.allocPrint(arena, "could not open the job container's " ++
                 "volume `{s}`: {s}", .{ name, switch (e) {
                 error.VolumeBusy => "another job has been filling it for longer than a filling may take",
-                error.Canceled => "the job was cancelled while another job filled it",
                 else => @errorName(e),
             } });
             return error.BaseContainerFailed;
@@ -4691,7 +4756,7 @@ fn containerVolumes(b: *Backend, ev: *Evaluator, err_msg: *[]const u8) !void {
             .make = true,
         };
         if (vol.new) {
-            if (b.seedVolume(bind)) |failure| {
+            if (try b.seedVolume(bind)) |failure| {
                 vol.discard(b.io);
                 b.job_fault = true;
                 err_msg.* = try std.fmt.allocPrint(arena, "could not fill the new volume `{s}` " ++
@@ -4773,7 +4838,7 @@ test "a volume's filling is stopped at the job's cancel, well before its time li
 /// directory's files, and its owner and mode (`cp -a`, run in the job's image as its root, so the
 /// ids are the job's as every step sees them), in a sandbox whose layer is dropped. Nothing there,
 /// or no directory (a symlink is not followed), leaves it empty. Null, or why it failed.
-fn seedVolume(b: *Backend, volume: sandbox.Spec.Bind) ?[]const u8 {
+fn seedVolume(b: *Backend, volume: sandbox.Spec.Bind) error{Canceled}!?[]const u8 {
     const arena = b.arena;
     const saved = b.binds;
     const workdir = b.workdir;
@@ -4801,7 +4866,7 @@ fn seedVolume(b: *Backend, volume: sandbox.Spec.Bind) ?[]const u8 {
     const ended = b.exec(b.test_volume_seed orelse w.written(), &.{"PATH=" ++ image_path}, &.{}, 0, 0, out.output()) catch |e| {
         dog.done.store(true, .release);
         watch.await(b.io);
-        return @errorName(e);
+        return if (e == error.Canceled) error.Canceled else @errorName(e);
     };
     dog.done.store(true, .release);
     watch.await(b.io);
@@ -5011,7 +5076,7 @@ pub fn pullImage(
     };
     const img = try b.pull(image, creds, why);
     return images.fromPulled(b.arena, b.io, img.rootfs, img.digest, img.manifest) catch |e| {
-        why.* = "its configuration cannot be read";
+        if (e != error.Canceled) why.* = "its configuration cannot be read";
         return e;
     };
 }
@@ -5061,6 +5126,7 @@ fn provision(b: *Backend, img: oci.Image, script: []const u8, err_msg: *[]const 
     // ids, not a stacked layer with a record, and P2's `collect` must not take it for a broken
     // entry (nor its `.tmp-` for a dead publisher's).
     const made = store.ensure(arena, b.io, "rootfs", key, .{ .ptr = &p, .makeFn = Provision.make }) catch |e| {
+        if (e == error.Canceled) return e;
         err_msg.* = try std.fmt.allocPrint(arena, "could not provision the image natively: {s}", .{
             if (p.why.len > 0) p.why else @errorName(e),
         });
@@ -5357,7 +5423,7 @@ pub fn testConfig(arena: Allocator, tmp: *std.testing.TmpDir) !Config {
     // As root, the root runner's path where this machine has it: under limits, in a tree of the
     // tests' own. They do not depend on it: nothing here takes more than it asks for by itself,
     // and the tests that reach limits have parents of their own (`testCgroup`).
-    if (std.os.linux.geteuid() == 0 and cgroup.parent(arena, io, test_parent) == .dir)
+    if (std.os.linux.geteuid() == 0 and try cgroup.parent(arena, io, test_parent) == .dir)
         cfg.cgroup.parent = test_parent;
     // One sandbox, to see whether this machine lets us make them at all.
     var b = try init(arena, io, std.testing.allocator, cfg);
@@ -5369,7 +5435,7 @@ pub fn testConfig(arena: Allocator, tmp: *std.testing.TmpDir) !Config {
             "native step's sandbox ({s}, exit {d})", .{ ended.failure, ended.code }));
     // What `job_steps.run` asks before a job goes native: a refusal here would fail the tests'
     // jobs in "Set up job".
-    if (usable(arena, io, std.testing.allocator, cfg)) |why| return skip(required, why);
+    if (try usable(arena, io, std.testing.allocator, cfg)) |why| return skip(required, why);
     return cfg;
 }
 
@@ -9127,7 +9193,7 @@ test "a container job's host-path volumes: only where the operator allows, nosui
         if (!c.vouched) {
             // As `configFor` decides it: a job the runner does not vouch for runs natively only
             // under per-job limits (else it fails in "Set up job").
-            case_cfg.job_limits = jobLimits(arena, io, case_cfg.cgroup);
+            case_cfg.job_limits = try jobLimits(arena, io, case_cfg.cgroup);
             if (!case_cfg.job_limits) {
                 std.debug.print("skipped the unvouched case: no cgroup for per-job limits\n", .{});
                 continue;
@@ -9316,7 +9382,7 @@ test "a container job's named volumes: kept between jobs, filled from the image 
     try std.testing.expect(std.mem.indexOf(u8, untrusted.why, "kept-") == null);
     var unvouched = cfg;
     unvouched.vouched = false;
-    unvouched.job_limits = jobLimits(arena, std.testing.io, unvouched.cgroup);
+    unvouched.job_limits = try jobLimits(arena, std.testing.io, unvouched.cgroup);
     if (unvouched.job_limits) {
         const refused = try runVolumeJob(arena, unvouched, job, true);
         try std.testing.expect(!refused.ok);
@@ -10686,7 +10752,7 @@ test "root runner: a step whose kept user namespace is unmounted makes its own a
     var b = try init(arena, io, std.testing.allocator, cfg);
     defer b.deinit();
     b.idmapped_min_entries = 0;
-    if (!b.idmappedUpper()) return error.SkipZigTest;
+    if (!try b.idmappedUpper()) return error.SkipZigTest;
     var out: Captured = .{ .arena = arena };
     const first = try b.exec("echo one > /f", &.{"PATH=/usr/bin"}, &.{}, 0, 0, out.output());
     try std.testing.expect(first.failure.len == 0 and first.code == 0);
@@ -11285,7 +11351,7 @@ fn expectUntrustedLeavesTrustedAlone(arena: Allocator, kind: Untrusted) !void {
         hostile_cfg.vouched = false;
         hostile_caches.trusted = false;
         parent = try testCgroup(arena, &hostile_cfg);
-        hostile_cfg.job_limits = jobLimits(arena, io, hostile_cfg.cgroup);
+        hostile_cfg.job_limits = try jobLimits(arena, io, hostile_cfg.cgroup);
         if (!hostile_cfg.job_limits) {
             std.debug.print("skipped the unvouched case: no cgroup for per-job limits\n", .{});
             return error.SkipZigTest;
@@ -11552,7 +11618,7 @@ fn testCgroup(arena: Allocator, cfg: *Config) !TestCgroup {
             "(ZIG_RUNNER_TEST_CGROUP=self)\n", .{});
         return error.SkipZigTest;
     }
-    switch (cgroup.parent(arena, io, cfg.cgroup.parent)) {
+    switch (try cgroup.parent(arena, io, cfg.cgroup.parent)) {
         .dir => |d| return .{
             .dir = try arena.dupe(u8, d),
             .top = if (own) cfg.cgroup.parent else null,
@@ -11692,7 +11758,7 @@ test "a native job that cannot be bounded is refused, unless the operator accept
     probe_cache = .{};
     defer probe_cache = .{};
     cfg.cgroup.parent = no_parent;
-    try std.testing.expect(usable(arena, io, std.testing.allocator, cfg) == null);
+    try std.testing.expect(try usable(arena, io, std.testing.allocator, cfg) == null);
 }
 
 test "root runner: a native job's runaway is OOM-killed in its own cgroup, a fork bomb stops at pids.max" {

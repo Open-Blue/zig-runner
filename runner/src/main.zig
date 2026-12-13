@@ -287,7 +287,7 @@ fn refuseNativeWithoutEngine(
         try logfmt.line(err, .err, "config", "detail=\"the native backend is not configured\" err={t}", .{e});
         return @backingInt(Exit.config);
     };
-    if (nativeRefusal(arena, io, init.gpa, native, job_steps.Backend.reprobe, .{})) |why| {
+    if (try nativeRefusal(arena, io, init.gpa, native, job_steps.Backend.reprobe, .{})) |why| {
         // May pass later (nftables busy, no network yet for the image): a code systemd and
         // compose restart on, after the retries.
         try logfmt.line(err, .err, "native_unusable", "why={f} exit={d} " ++
@@ -379,13 +379,13 @@ fn nativeRefusal(
     native: ?job_steps.Backend.Config,
     probe: anytype,
     retry: Retry,
-) ?[]const u8 {
+) error{Canceled}!?[]const u8 {
     const n = native orelse return "the native backend is not configured";
     var why: ?[]const u8 = null;
     var wait_ms = retry.first_wait_ms;
     var attempt: u32 = 0;
     while (attempt < retry.attempts) : (attempt += 1) {
-        why = probe(arena, io, gpa, n) orelse return null;
+        why = try probe(arena, io, gpa, n) orelse return null;
         if (loop.stopRequested() or attempt + 1 == retry.attempts) break;
         logfmt.warn("native_not_usable", "why={f} retry_ms={d}", .{ logfmt.q(why.?), wait_ms });
         io.sleep(.fromMilliseconds(wait_ms), .awake) catch break;
@@ -398,7 +398,7 @@ test "a runner refuses to start when the native probe fails" {
     const stub = struct {
         var calls: u32 = 0;
         var fail_first: u32 = 100;
-        fn probe(_: std.mem.Allocator, _: std.Io, _: std.mem.Allocator, _: job_steps.Backend.Config) ?[]const u8 {
+        fn probe(_: std.mem.Allocator, _: std.Io, _: std.mem.Allocator, _: job_steps.Backend.Config) error{Canceled}!?[]const u8 {
             calls += 1;
             if (calls > fail_first) return null;
             return "nftables is busy";
@@ -409,14 +409,14 @@ test "a runner refuses to start when the native probe fails" {
     const native: job_steps.Backend.Config = .{};
     // Every runner is native: the probe's reason is the refusal.
     const retry: Retry = .{ .attempts = 3, .first_wait_ms = 0 };
-    const why = nativeRefusal(arena, io, arena, native, stub.probe, retry).?;
+    const why = (try nativeRefusal(arena, io, arena, native, stub.probe, retry)).?;
     try std.testing.expectEqualStrings("nftables is busy", why);
     // Tried again before giving up, since a failure may pass.
     try std.testing.expectEqual(@as(u32, 3), stub.calls);
     // And a failure that passes on the way lets the runner start.
     stub.calls = 0;
     stub.fail_first = 2;
-    try std.testing.expect(nativeRefusal(arena, io, arena, native, stub.probe, retry) == null);
+    try std.testing.expect(try nativeRefusal(arena, io, arena, native, stub.probe, retry) == null);
     try std.testing.expectEqual(@as(u32, 3), stub.calls);
 }
 

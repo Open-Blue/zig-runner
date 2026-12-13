@@ -124,6 +124,10 @@ pub const Volume = struct {
     /// and seeds it. Its lock is still held exclusively here: no job is in it.
     pub fn discard(v: Volume, io: std.Io) void {
         std.debug.assert(v.new);
+        // Never left half removed for a cancel: the next job would take what is left for a
+        // volume that was filled.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
         std.Io.Dir.cwd().deleteTree(io, v.dir) catch |e|
             std.log.warn("native: cannot remove {s}: {s}", .{ v.dir, @errorName(e) });
         v.lock.close(io);
@@ -133,6 +137,9 @@ pub const Volume = struct {
     pub fn release(v: Volume, io: std.Io) void {
         defer v.lock.close(io);
         if (!v.private) return;
+        // A private copy is the job's alone, and nothing else removes it: never left for a cancel.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
         const cwd = std.Io.Dir.cwd();
         cwd.deleteTree(io, v.dir) catch |e|
             std.log.warn("native: cannot remove {s}: {s}", .{ v.dir, @errorName(e) });

@@ -599,7 +599,11 @@ pub fn checkOncePerBoot(s: Store, arena: Allocator, io: std.Io) void {
     var dir = cwd.openDir(io, layers, .{ .iterate = true }) catch return;
     defer dir.close(io);
     var it = dir.iterate();
-    while (it.next(io) catch null) |e| {
+    while (it.next(io) catch |e| {
+        // Unmarked, so the next job checks again; a cancel re-armed for what runs next.
+        if (e == error.Canceled) io.recancel();
+        return;
+    }) |e| {
         if (e.name[0] == '.') continue;
         var pass: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
         defer pass.deinit();
@@ -616,8 +620,11 @@ pub fn checkOncePerBoot(s: Store, arena: Allocator, io: std.Io) void {
     defer f.close(io);
     f.writeStreamingAll(io, boot) catch return;
     if (linux.errno(linux.fsync(f.handle)) != .SUCCESS) return;
-    cwd.rename(tmp, cwd, mark, io) catch |e|
+    cwd.rename(tmp, cwd, mark, io) catch |e| {
+        // It returns nothing: a cancel is re-armed for what runs next, and not said.
+        if (e == error.Canceled) return io.recancel();
         std.log.warn("native: cannot mark {s}, so the next job checks it again: {s}", .{ mark, @errorName(e) });
+    };
 }
 
 fn checkedIn(arena: Allocator, io: std.Io, mark: []const u8, boot: []const u8) bool {
@@ -769,7 +776,10 @@ fn publishStaged(
     if (rec.components.len > 0) cwd.writeFile(io, .{
         .sub_path = try join(arena, tmp, "components"),
         .data = rec.components,
-    }) catch |e| std.log.warn("native: a layer's key components cannot be written: {s}", .{@errorName(e)});
+    }) catch |e| {
+        if (e == error.Canceled) return e;
+        std.log.warn("native: a layer's key components cannot be written: {s}", .{@errorName(e)});
+    };
     lock = try cwd.createFile(io, try join(arena, tmp, "lock"), .{});
     if (!flock(lock.?, lock_sh)) return error.Locked;
     try cwd.rename(upper, cwd, fs_tmp, io);
@@ -1274,7 +1284,15 @@ pub noinline fn settlePending(s: Store, arena: Allocator, io: std.Io, ph: ?*phas
         return error.Sync;
     }
     const t = phases.now();
-    s.settle(arena, io, key, false) catch |e| return s.settleFailed(arena, io, key, e);
+    s.settle(arena, io, key, false) catch |e| {
+        // A cancel failed nothing: the layer is still pending on disk, and the job's end (whose
+        // cancels are blocked, `settleEnd`) settles it as any other.
+        if (e == error.Canceled) {
+            l.pending = key;
+            return error.Canceled;
+        }
+        return s.settleFailed(arena, io, key, e);
+    };
     if (ph) |p| _ = p.since(arena, .settle, t);
 }
 
@@ -1474,6 +1492,10 @@ pub const end_batch = struct {
 /// `meta.bad`, so `open` finds a broken entry and evicts it when no job holds it, and `collect`
 /// does too. If it cannot be renamed, the meta is removed; if not even that, it is logged.
 fn poison(s: Store, arena: Allocator, io: std.Io, key: Key) void {
+    // Short, and never left half done for a cancel: a layer whose sync failed is refused on disk
+    // before anything else may look it up.
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
     const cwd = std.Io.Dir.cwd();
     const dir = s.layerDir(arena, key) catch return;
     const meta = join(arena, dir, "meta") catch return;
@@ -1879,10 +1901,15 @@ pub fn sameFile(f: std.Io.File, p: []const u8) bool {
 /// delete fails (a step's `chmod 000`, overlay's work directory). What still fails is logged.
 pub fn removeTree(arena: Allocator, io: std.Io, p: []const u8) void {
     const cwd = std.Io.Dir.cwd();
-    cwd.deleteTree(io, p) catch {
+    cwd.deleteTree(io, p) catch |first| {
+        // It returns nothing: a cancel is re-armed for what runs next, and the tree is left to
+        // the sweep, as any a job left.
+        if (first == error.Canceled) return io.recancel();
         chmodDirs(arena, io, p);
-        cwd.deleteTree(io, p) catch |e|
+        cwd.deleteTree(io, p) catch |e| {
+            if (e == error.Canceled) return io.recancel();
             std.log.warn("native: cannot remove {s}: {s}", .{ p, @errorName(e) });
+        };
     };
 }
 

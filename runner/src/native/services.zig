@@ -194,6 +194,7 @@ fn startOne(
     if (try docker.registryCredentials(x.ev, svc)) |c| creds = .{ .username = c.user, .password = c.pass };
     var why: []const u8 = "";
     const image = b.pullImage(spec.image, creds, &why) catch |e| {
+        if (e == error.Canceled) return e;
         x.sh.errorLine(ls, try std.fmt.allocPrint(arena, "Failed to pull {s} for service {s}: {s}", .{
             spec.image,
             svc.name,
@@ -312,7 +313,11 @@ fn waitReady(x: *Exec, ls: u32, s: *Service) !bool {
     const began = std.Io.Clock.awake.now(io).toMilliseconds();
     while (true) {
         var buf: [256]u8 = undefined;
-        const text = std.Io.Dir.cwd().readFile(io, s.status, &buf) catch "";
+        const text = std.Io.Dir.cwd().readFile(io, s.status, &buf) catch |e| switch (e) {
+            // Not yet written, or mid-write, is read again; a cancel ends the wait.
+            error.Canceled => return error.Canceled,
+            else => "",
+        };
         // Complete only once its line has ended: it is written once, and may be read mid-write.
         if (std.mem.endsWith(u8, text, "\n")) {
             const line = std.mem.trimEnd(u8, text, "\n");
