@@ -1013,6 +1013,11 @@ pub fn idsClash(arena: Allocator, io: std.Io, first: u32, files: IdFiles) !?[]co
 /// `unshare`, which is on that list where its profile is installed.
 pub fn launch(arena: Allocator, io: std.Io, cfg: Config) !Launch {
     const self: []const []const u8 = try arena.dupe([]const u8, &.{cfg.self_exe});
+    // A fake's execs (`Config.test_exec`) start no process: its job takes the rootless path, as
+    // its tests are written for, even as root. Mapped, it took a slot and started the network's
+    // helper from its config's runner binary, which is no real one: every faked job failed in
+    // set-up when the stress rounds ran the steps tests as root.
+    if (builtin.is_test and cfg.test_exec != null) return .{ .argv_prefix = self, .userns = .self };
     const userns = usernsHere(io);
     if (userns != .inherited) return .{ .argv_prefix = self, .userns = userns };
     const unshare = [_][]const u8{ "unshare", "--user", "--map-root-user", "--mount", "--" };
