@@ -5625,6 +5625,39 @@ test "a step starts with every signal at its default and none blocked, though th
     try expectLines(r.text, &.{ "SigIgn:\t0000000000000000", "SigBlk:\t0000000000000000" });
 }
 
+test "a step's stack limit is Linux's 8 MiB, not the 16 MiB Zig's start raises the runner's to" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    // This process's soft limit is the runner's, and the helper's start keeps it or raises it. The
+    // tests of one process run one at a time, so the limit is this test's until it puts it back.
+    const linux = std.os.linux;
+    var old: linux.rlimit = undefined;
+    _ = linux.getrlimit(.STACK, &old);
+    defer _ = linux.setrlimit(.STACK, &old);
+    const raised = sandbox.gnuStackBytes() orelse return error.SkipZigTest;
+    const mib = 1024 * 1024;
+    const Case = struct { soft: u64, step_kib: u64 };
+    // What the raise makes goes back to 8 MiB; an operator's 32 MiB, which the raise leaves
+    // alone, stays; 4 MiB is raised to 16 MiB by the helper's own start, and so ends at 8 MiB too.
+    const cases = [_]Case{
+        .{ .soft = @min(raised, old.max), .step_kib = 8192 },
+        .{ .soft = 32 * mib, .step_kib = 32 * 1024 },
+        .{ .soft = 4 * mib, .step_kib = 8192 },
+    };
+    for (cases) |c| {
+        if (c.soft > old.max) continue;
+        _ = linux.setrlimit(.STACK, &.{ .cur = c.soft, .max = old.max });
+        const r = try runNativeJob(arena, cfg, testJob(&.{testStep("echo \"stack=$(ulimit -s)\"")}), .root);
+        errdefer std.debug.print("soft {d}:\n{s}\n", .{ c.soft, r.text });
+        try std.testing.expect(r.res.succeeded);
+        try expectLines(r.text, &.{try std.fmt.allocPrint(arena, "stack={d}", .{c.step_kib})});
+    }
+}
+
 test "a descriptor the runner inherited without close-on-exec never reaches a step" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();

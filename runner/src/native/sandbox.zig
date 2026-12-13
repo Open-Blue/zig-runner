@@ -2029,6 +2029,7 @@ fn stepInit(
     // closed, so a failed exec can still say why on stdout. Linux 5.11, as overlay's `userxattr`.
     check("close what the runner inherited", linux.close_range(3, std.math.maxInt(linux.fd_t), .{ .UNSHARE = false, .CLOEXEC = true }));
     defaultSignals();
+    restoreStackLimit();
     if (in_image) execCommand(argv, envp);
     const path = switch (program) {
         .path => |p| z(arena, p),
@@ -2055,6 +2056,49 @@ fn defaultSignals() void {
     }
     const none = linux.sigemptyset();
     _ = linux.sigprocmask(linux.SIG.SETMASK, &none, null);
+}
+
+/// The stack limit Linux starts a process with (`_STK_LIM`), and the one runc and GitHub's runners
+/// give a step.
+const linux_stack_bytes: u64 = 8 * 1024 * 1024;
+
+/// The step's soft stack limit as the runner was started with it, as near as can be told. Zig's
+/// start (`expandStackSize`) raises it to the binary's PT_GNU_STACK size, 16 MiB, in the runner
+/// and again in this helper, and an exec keeps it: every step had `ulimit -s` 16384 where GitHub's
+/// have 8192, and glibc gives each thread it starts a stack of the soft limit, so a step's threads
+/// took twice the address space. What was there before the raise is kept nowhere, so a limit that
+/// is exactly what the raise makes goes back to Linux's 8 MiB; any other (unlimited, or one an
+/// operator set that the raise left alone) stays. Lowering a soft limit needs no privilege.
+pub fn restoreStackLimit() void {
+    var lim: linux.rlimit = undefined;
+    if (linux.errno(linux.getrlimit(.STACK, &lim)) != .SUCCESS) return;
+    const cur = stackLimitFor(lim, gnuStackBytes()) orelse return;
+    _ = linux.setrlimit(.STACK, &.{ .cur = cur, .max = lim.max });
+}
+
+/// The soft stack limit to put back, or null to leave `lim` as it is: see `restoreStackLimit`.
+fn stackLimitFor(lim: linux.rlimit, raised_to: ?u64) ?u64 {
+    const raised = raised_to orelse return null;
+    if (lim.cur <= linux_stack_bytes or lim.cur != @min(raised, lim.max)) return null;
+    return linux_stack_bytes;
+}
+
+/// This binary's PT_GNU_STACK size, which Zig's start raises the soft stack limit to. Read from
+/// the program headers `dl_iterate_phdr` gives, the executable's first.
+pub fn gnuStackBytes() ?u64 {
+    var found: ?u64 = null;
+    std.posix.dl_iterate_phdr(&found, error{Seen}, struct {
+        fn executable(info: *std.posix.dl_phdr_info, _: usize, out: *?u64) error{Seen}!void {
+            for (info.phdr[0..info.phnum]) |p| {
+                if (p.type == std.elf.PT.GNU_STACK and p.memsz > 0) out.* = p.memsz;
+            }
+            // The executable is the first one given: the rest are libraries.
+            return error.Seen;
+        }
+    }.executable) catch |e| switch (e) {
+        error.Seen => {},
+    };
+    return found;
 }
 
 /// What a sandbox's first process executes: a path, or a name looked up in PATH once inside.
@@ -2691,6 +2735,26 @@ test "readIn reads inside a layer: no symlink is followed, and a whiteout is tol
     for ([_][]const u8{ "/github/abs", "/github/rel", "/github/dir/outside", "/../outside" }) |p|
         try std.testing.expect(try readIn(arena, layer, p, 1024) == .missing);
     try std.testing.expect(try readIn(arena, layer, "/github/ok", 2) == .missing);
+}
+
+test "a stack limit Zig's start raised goes back to 8 MiB, and any other stays" {
+    const mib: u64 = 1024 * 1024;
+    const inf = linux.RLIM.INFINITY;
+    const raised: ?u64 = 16 * mib;
+    // Raised from 8 MiB (or less) under an unlimited or a higher hard limit: back to 8 MiB.
+    try std.testing.expectEqual(@as(?u64, 8 * mib), stackLimitFor(.{ .cur = 16 * mib, .max = inf }, raised));
+    try std.testing.expectEqual(@as(?u64, 8 * mib), stackLimitFor(.{ .cur = 16 * mib, .max = 64 * mib }, raised));
+    // Raised only as far as a hard limit of 12 MiB allowed.
+    try std.testing.expectEqual(@as(?u64, 8 * mib), stackLimitFor(.{ .cur = 12 * mib, .max = 12 * mib }, raised));
+    // Not what the raise makes: unlimited, an operator's 32 MiB, 8 MiB or less already.
+    try std.testing.expectEqual(@as(?u64, null), stackLimitFor(.{ .cur = inf, .max = inf }, raised));
+    try std.testing.expectEqual(@as(?u64, null), stackLimitFor(.{ .cur = 32 * mib, .max = inf }, raised));
+    try std.testing.expectEqual(@as(?u64, null), stackLimitFor(.{ .cur = 8 * mib, .max = inf }, raised));
+    try std.testing.expectEqual(@as(?u64, null), stackLimitFor(.{ .cur = 4 * mib, .max = 4 * mib }, raised));
+    // A binary with no stack size asks for no raise.
+    try std.testing.expectEqual(@as(?u64, null), stackLimitFor(.{ .cur = 16 * mib, .max = inf }, null));
+    // This binary's is Zig's default, which the runner's shares.
+    try std.testing.expectEqual(@as(?u64, 16 * mib), gnuStackBytes());
 }
 
 test "a step's oom_score_adj is GitHub's 500, or the env's within -1000 to 1000, never lowered" {
