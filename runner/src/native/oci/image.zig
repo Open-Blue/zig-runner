@@ -421,7 +421,7 @@ fn writeRef(arena: Allocator, io: std.Io, path: []const u8, manifest: []const u8
         if (linux.errno(linux.fsync(f.handle)) != .SUCCESS) return;
     }
     cwd.rename(tmp, cwd, path, io) catch |e| {
-        cwd.deleteFile(io, tmp) catch {};
+        cwd.deleteFile(io, tmp) catch |d| std.log.debug("image store: {s} not removed: {t}", .{ tmp, d });
         if (e == error.Canceled) return error.Canceled;
     };
 }

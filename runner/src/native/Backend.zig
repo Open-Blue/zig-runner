@@ -4046,12 +4046,12 @@ fn publishTop(b: *Backend, key: Store.Key, kind: Store.Kind, rec_in: Store.Recor
     };
     const layer = s.publishTimed(arena, b.io, key, kind, top.path, rec, &b.timings) catch |e| {
         if (e == error.Canceled) {
-            cwd.deleteFile(b.io, link) catch {};
+            cwd.deleteFile(b.io, link) catch |d| std.log.debug("native: {s} not removed: {s}", .{ link, @errorName(d) });
             return e;
         }
         // A failed sync was logged with its errno, once, by the store.
         if (e != error.Sync) std.log.warn("native: cannot publish a layer to the store: {s}", .{@errorName(e)});
-        cwd.deleteFile(b.io, link) catch {};
+        cwd.deleteFile(b.io, link) catch |d| std.log.debug("native: {s} not removed: {s}", .{ link, @errorName(d) });
         // The key has an entry already (another job's, perhaps not yet durable, so this job could not
         // replay it): this job's own upper stays its own layer under the key, which is derived from
         // what made it, so its later steps are keyed and cached as if it were the stored one. Nothing
