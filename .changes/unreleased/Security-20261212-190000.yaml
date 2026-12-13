@@ -1,3 +1,0 @@
-kind: Security
-body: 'A native step no longer inherits file descriptors the runner was started with and did not mark close-on-exec (a service manager''s, a wrapper script''s): every descriptor above stderr is closed when the step''s program starts. GHSA-wwh5-97pv-c5gh'
-time: 2026-12-12T14:00:00.000000000-05:00

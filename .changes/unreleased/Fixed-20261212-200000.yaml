@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'The pre-push hook takes branches named security/ as well as bugfix/ and hotfix/'
-time: 2026-12-12T15:00:00.000000000-05:00

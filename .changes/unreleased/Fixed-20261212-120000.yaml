@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'Tests no longer flake on a loaded machine: none bounds how long something took close to how long it should take. A test of a timeout or a cancel tells by its outcome (Timeout, Canceled, the reason given) which one ended it; where the time is the point, the slow path is made minutes long and the bound sits halfway, so only a broken one can reach it.'
-time: 2026-12-12T12:00:00.000000000-05:00

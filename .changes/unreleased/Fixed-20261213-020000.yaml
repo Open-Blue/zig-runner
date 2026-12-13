@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'The network library''s test of a WebSocket inbox that overflows no longer fails on a busy machine: its server sends, is answered and closes at once, and a test that looked late found the connection already closed where it asked for it open. It failed main''s CI twice when two runs shared the runner.'
-time: 2026-12-13T02:00:00.000000000-05:00
