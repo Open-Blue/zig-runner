@@ -249,6 +249,7 @@ fn startCheck(
         if (linux.errno(devnull) == .SUCCESS) {
             for ([_]i32{ 0, 1, 2 }) |fd| _ = linux.dup2(@intCast(devnull), fd);
         }
+        sandbox.restoreStackLimit();
         const path = if (h.search) sandbox.lookPath(arena, h.argv[0], env) else argv[0].?;
         _ = linux.execve(path, argv, envp);
         linux.exit_group(127);
