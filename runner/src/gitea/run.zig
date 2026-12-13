@@ -96,7 +96,11 @@ pub const JobTimeout = struct {
                 "({d} s for what still runs)",
             .{ w.task_id, w.minutes, @divTrunc(w.grace_ms, 1000) },
         ) catch return;
-        w.log.say(text) catch |e| std.log.warn("gitea: log: {s}", .{@errorName(e)});
+        // A write cut by the task's cancel fails too (`WriteFailed`): the task ends, nothing failed.
+        w.log.say(text) catch |e| {
+            w.io.checkCancel() catch return;
+            std.log.warn("gitea: log: {s}", .{@errorName(e)});
+        };
     }
 };
 
@@ -123,11 +127,16 @@ pub fn task(c: loop.Runner, client: client_mod.Client, t: client_mod.Task) void 
     defer arena_state.deinit();
     var cc = c;
     cc.arena = arena_state.allocator();
-    runTask(cc, client, t) catch |e| loop.sayUnallocated(
-        c,
-        "gitea: task {d}: not reported to the end ({s}); the instance fails it after its zombie timeout",
-        .{ t.id, @errorName(e) },
-    );
+    runTask(cc, client, t) catch |e| {
+        // Cancelled (the pool is going away): not a failure to say, and asked for again so the
+        // poller's next cancelation point ends it.
+        if (e == error.Canceled) return c.io.recancel();
+        loop.sayUnallocated(
+            c,
+            "gitea: task {d}: not reported to the end ({s}); the instance fails it after its zombie timeout",
+            .{ t.id, @errorName(e) },
+        );
+    };
 }
 
 const noSteps: job_steps.Result = .{
@@ -169,15 +178,26 @@ fn runTask(c: loop.Runner, client: client_mod.Client, t: client_mod.Task) !void 
 
     // An error in what follows still ends the task: reported failed, with the error in its log.
     runJob(c, converted, &collect, &reporter, &cancel, &pumping) catch |e| {
-        var buf: [160]u8 = undefined;
-        reporter.say(std.fmt.bufPrint(&buf, "The runner could not run the task: {s}", .{@errorName(e)}) catch
-            "The runner could not run the task");
+        // Cancelled (the pool is going away): not the runner failing to run it. The task is
+        // reported cancelled while that is still possible, and the cancel is passed on whether or
+        // not the report went through: one that did not is left to the zombie timeout.
+        const canceled = e == error.Canceled;
+        if (!canceled) {
+            var buf: [160]u8 = undefined;
+            reporter.say(std.fmt.bufPrint(&buf, "The runner could not run the task: {s}", .{@errorName(e)}) catch
+                "The runner could not run the task");
+        }
         if (pumping) |*f| {
             reporter.stop.store(true, .release);
             f.cancel(c.io);
             pumping = null;
         }
-        if (!reporter.finished) try reporter.finish(c.arena, .failure, noSteps, &.{});
+        if (!reporter.finished) {
+            if (canceled)
+                reporter.finish(c.arena, .cancelled, noSteps, &.{}) catch {}
+            else
+                try reporter.finish(c.arena, .failure, noSteps, &.{});
+        }
         return e;
     };
 }

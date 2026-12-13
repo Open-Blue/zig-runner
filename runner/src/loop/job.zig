@@ -37,6 +37,7 @@ const Cycle = @import("../loop.zig").Cycle;
 const Registering = @import("../loop.zig").Registering;
 const stopRequested = @import("../loop.zig").stopRequested;
 const ratelimit = @import("../github/ratelimit.zig");
+const rsa_sign = @import("../github/rsa_sign.zig");
 const stop_signals = &@import("../loop.zig").stop_signals;
 const say = @import("exchange.zig").say;
 const sayUnallocated = @import("../loop.zig").sayUnallocated;
@@ -241,7 +242,8 @@ fn acquire(
             if (try sleepUnlessStopped(c.io, ratelimit.wait(c.io, retry_ms[attempt], r.wait_ms))) return r;
             continue;
         } else |e| {
-            if (last or e == error.OutOfMemory) return e;
+            // Cancelled: given up, not a failure to say or to try again.
+            if (last or e == error.OutOfMemory or e == error.Canceled) return e;
             try say(c, "'{s}': acquirejob failed ({s}); trying again", .{ c.name, @errorName(e) });
             if (try sleepUnlessStopped(c.io, retry_ms[attempt])) return e;
         }
@@ -1113,7 +1115,8 @@ fn completeJob(
             annotations_json,
             environment_url,
         );
-        const retry = if (r) |resp| retryable(resp) else |_| true;
+        // Cancelled: not tried again, nor reported as a retry.
+        const retry = if (r) |resp| retryable(resp) else |e| e != error.Canceled;
         if (!retry or attempt == delays.len) return r;
         const asked: i64 = if (r) |resp| resp.wait_ms else |_| 0;
         const wait_ms = ratelimit.wait(c.io, delays[attempt] * std.time.ms_per_s, asked);
@@ -1255,10 +1258,13 @@ pub const CancelWatch = struct {
             const now = std.Io.Clock.awake.now(cc.io).toSeconds();
             if (now - token_at > token_refresh_secs) {
                 var status: std.http.Status = .ok;
+                // Cancelled at the job's end mid-refresh: the poll below would not be, and the
+                // job's end waited for it (`poll_timeout`). As the poll's, the cancel can come back
+                // as another error, so the stop is checked as well.
                 if (mintToken(cc, w.session.creds, &status)) |t| {
                     token = state.allocator().dupe(u8, t) catch token;
                     token_at = now;
-                } else |_| {}
+                } else |e| if (e == error.Canceled or w.stop.load(.acquire)) return;
             }
             // Stopped at the job's end by cancelling this poll, which the HTTP client can report as
             // an error other than Canceled. Without the `stop` check the watch then slept 5 s that
@@ -1590,6 +1596,72 @@ test "a job's cancel watch stops at once when the job ends, mid-poll" {
     const took = std.Io.Clock.awake.now(io).toMilliseconds() - started;
     // Ended by the cancel, not the long poll's own end (`poll_timeout`, 50 s and more): the bound
     // sits halfway, far past what a slow machine adds to a cancel.
+    try std.testing.expect(took < @divTrunc(poll_timeout.toMilliseconds(), 2));
+    try std.testing.expect(!cancel.requested.load(.acquire));
+}
+
+test "a job's cancel watch stops at once when the job ends mid token refresh" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    // The token endpoint and the poll are both never answered, so the watch is in the middle of
+    // its token refresh when the job ends.
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/message", .{port});
+    const token_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/token", .{port});
+
+    var out_buf: [1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
+    var err_buf: [1024]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    var cfg: Config = .{ .gh_token = "", .scope = undefined };
+    const c: Runner = .{
+        .arena = arena,
+        .gpa = std.testing.allocator,
+        .io = io,
+        .environ = undefined,
+        .cfg = &cfg,
+        .log = &log,
+        .err = &err,
+        .secrets = &.{},
+        .name = "t",
+    };
+    const job: job_mod.Job = .{
+        .plan_id = "p",
+        .job_id = "j",
+        .job_token = "t",
+        .check_run_id = 7,
+        .secrets = &.{},
+        .steps = &.{},
+    };
+    var cancel: job_steps.Cancel = .{};
+    // A token made long ago: the refresh is due at once.
+    var watcher = CancelWatch.init(c, .{
+        .creds = .{
+            .client_id = "cid",
+            .authorization_url = token_url,
+            .modulus = &rsa_sign.test_n,
+            .private_exponent = &rsa_sign.test_d,
+        },
+        .token = "token",
+        .token_at = std.Io.Clock.awake.now(io).toSeconds() - token_refresh_secs - 1,
+        .url = url,
+    }, job, &cancel);
+    var watching = try io.concurrent(CancelWatch.run, .{&watcher});
+    // The refresh's request has connected, and is never answered: the watch waits in it.
+    const refreshing = try listener.accept(io);
+    defer refreshing.close(io);
+
+    const started = std.Io.Clock.awake.now(io).toMilliseconds();
+    watcher.stop.store(true, .release);
+    watching.cancel(io);
+    const took = std.Io.Clock.awake.now(io).toMilliseconds() - started;
+    // Ended by the cancel, not by the poll that followed the refresh (`poll_timeout`).
     try std.testing.expect(took < @divTrunc(poll_timeout.toMilliseconds(), 2));
     try std.testing.expect(!cancel.requested.load(.acquire));
 }

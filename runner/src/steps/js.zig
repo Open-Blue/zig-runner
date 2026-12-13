@@ -101,6 +101,8 @@ fn runtimeFiles(x: *Exec, rt: RuntimeSource, msg: *[]const u8) !?std.json.Value 
     if (rt.npm_dir) |npm| try obj.put(arena, "npm", try id(arena, img.rootfs, npm));
     if (x.musl) {
         const libs = cxxRuntime(arena, b.io, b.dir, img.rootfs, rt.image) catch |e| {
+            // Cancelled: not why the step failed, and passed on.
+            if (e == error.Canceled) return error.Canceled;
             msg.* = try std.fmt.allocPrint(arena, "its C++ runtime could not be taken: {s}", .{
                 @errorName(e),
             });
@@ -124,7 +126,8 @@ fn cxxRuntime(
 ) ![]const u8 {
     const out = try std.fmt.allocPrint(arena, "{s}/JSLIB-{x}", .{ job_dir, std.hash.Wyhash.hash(0, image) });
     const cwd = std.Io.Dir.cwd();
-    cwd.deleteTree(io, out) catch {};
+    // Whatever else is in the way is found by what follows; a cancel is passed on.
+    cwd.deleteTree(io, out) catch |e| if (e == error.Canceled) return e;
     try cwd.createDirPath(io, out);
     var to = try cwd.openDir(io, out, .{});
     defer to.close(io);

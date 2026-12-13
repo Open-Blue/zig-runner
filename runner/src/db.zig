@@ -329,6 +329,9 @@ pub const Store = struct {
         if (s.client) |c| return c;
         if (s.outage.backingOff(s.io)) return error.ConnectionClosed;
         s.dial() catch |e| {
+            // Cancelled (`close` gave up waiting): not a failed connect to back off from or
+            // report, and the writer is to see it as the cancel it is.
+            if (e == error.Canceled) return error.Canceled;
             // Without the wait, `mu` was hardly ever free: the next attempt followed at once.
             s.outage.backOff(s.io);
             s.remember("connect failed", @errorName(e));
@@ -368,15 +371,18 @@ pub const Store = struct {
     /// One statement, on the connection (dialled if need be). Called with `mu` held.
     fn execLocked(s: *Store, sql: []const u8) pg.Error!void {
         const c = s.ensure() catch |e| {
-            _ = s.failed.fetchAdd(1, .monotonic);
+            if (e != error.Canceled) _ = s.failed.fetchAdd(1, .monotonic);
             return e;
         };
         c.exec(sql) catch |e| {
-            _ = s.failed.fetchAdd(1, .monotonic);
-            s.remember(
-                "write failed",
-                if (c.last_error.len > 0) c.last_error else @errorName(e),
-            );
+            // A cancel is not a failed write: neither counted nor remembered for `Reporter`.
+            if (e != error.Canceled) {
+                _ = s.failed.fetchAdd(1, .monotonic);
+                s.remember(
+                    "write failed",
+                    if (c.last_error.len > 0) c.last_error else @errorName(e),
+                );
+            }
             // A connection the server has dropped is let go, so the next row dials again instead
             // of failing for the life of the process. A `ServerError` is the statement's problem,
             // not the connection's, so that one is kept. One given up mid-statement (`Timeout`,

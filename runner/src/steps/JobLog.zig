@@ -986,7 +986,12 @@ pub fn awaitLive(io: std.Io, sh: *JobLog, step: u32) bool {
             .raw = .fromMilliseconds(until - now),
             .clock = .awake,
         } };
-        io.futexWaitTimeout(u32, &sh.progress.raw, progress, wait) catch {};
+        // Cancelled: no more waiting, and no warning of output that had not arrived; the cancel
+        // is asked for again for the caller's next cancelation point.
+        io.futexWaitTimeout(u32, &sh.progress.raw, progress, wait) catch {
+            io.recancel();
+            break;
+        };
     }
     // Not in a `defer`: with one, this returned false whatever the count (Zig 0.17, Debug).
     _ = sh.waiters.fetchSub(1, .seq_cst);
