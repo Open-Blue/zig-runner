@@ -29,7 +29,9 @@ race_filters=(
 
 # race_build SCRATCH [FLAG...]: compiles the runner (for the native backend's tests, which run steps
 # through it: zig-test.sh) and only the tests race_filters names, each module with FLAG...; sets
-# race_test to the test binary and exports ZIG_RUNNER_TEST_EXE.
+# race_test to the test binary and exports ZIG_RUNNER_TEST_EXE, and ZIG_TEST_CANCEL_SWEEP=one: the
+# cancel-point sweep (a `cancel` test) cancels at one phase picked each run, not at all of them,
+# which under load takes most of a stress round's time limit.
 race_build() {
 	local scratch=$1 f
 	shift
@@ -40,7 +42,7 @@ race_build() {
 	# shellcheck disable=SC2154 # zig_modules sets it
 	zig build-exe "${modules[@]}" --name runner -femit-bin="$scratch/runner"
 	zig test "${modules[@]}" "${filters[@]}" --test-no-exec -femit-bin="$scratch/test"
-	export ZIG_RUNNER_TEST_EXE="$scratch/runner"
+	export ZIG_RUNNER_TEST_EXE="$scratch/runner" ZIG_TEST_CANCEL_SWEEP=one
 	# shellcheck disable=SC2034 # for the caller
 	race_test=$scratch/test
 }
