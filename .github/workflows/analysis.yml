@@ -36,9 +36,9 @@ name: analysis
 #   Stress         the concurrency-sensitive tests (.github/scripts/zig-race-tests.sh: cancels,
 #                  deadlines, the memory gate, the native store's locks, the database, the
 #                  broker's long-poll, log uploads) 100 times over under CPU and memory load
-#                  (.github/scripts/zig-stress.sh), with the database, as four jobs of 25 rounds;
-#                  the first failing round fails its job, its output an artifact
-#                  (stress-output-K).
+#                  (.github/scripts/zig-stress.sh), with the database, as four jobs of 25 rounds,
+#                  on x86_64 and on arm64 (weakly ordered memory); the first failing round fails
+#                  its job, its output an artifact (stress-output-ARCH-K).
 #   Store stress   the native layer store under load (runner/src/native/store_stress.zig): eight
 #                  processes sharing one store under a small cap, ten minutes rootless and ten as
 #                  root, on x86_64 and arm64, where ci runs it for 30 s each. A failure prints the
@@ -513,15 +513,19 @@ jobs:
   # runner's own cores size it (stress-ng takes one worker a CPU), so what a round reaches is the
   # same on four runners as on one; what differs is which machines the 100 land on. A pull request
   # runs one job of 5 rounds, about a minute of load after the build.
+  #
+  # On arm64 too, where memory is weakly ordered: a store another thread sees late, or out of order,
+  # is a race x86_64's stronger ordering hides. Nightly only; a pull request runs x86_64's.
   stress:
-    name: Stress (${{ matrix.part }}/4)
+    name: Stress (${{ matrix.arch == 'arm64' && 'arm64, ' || '' }}${{ matrix.part }}/4)
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-26.04
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         part: ${{ fromJSON(github.event_name == 'pull_request' && '[1]' || '[1, 2, 3, 4]') }}
+        arch: ${{ fromJSON(github.event_name == 'pull_request' && '["x86_64"]' || '["x86_64", "arm64"]') }}
     permissions:
       contents: read # to check out the code
     # The database's tests run too (ci.yml's Database tests job, whose database this is), and fail
@@ -563,7 +567,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: stress-output-${{ matrix.part }}
+          name: stress-output-${{ matrix.arch }}-${{ matrix.part }}
           path: ${{ runner.temp }}/stress
           if-no-files-found: ignore
 
