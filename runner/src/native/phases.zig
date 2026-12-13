@@ -9,9 +9,16 @@
 //! and its helper share.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 
 const Allocator = std.mem.Allocator;
+
+/// Tests only: called as each phase ends (`Phases.add`), on the thread that timed it, so a test can
+/// act at an exact point of a job's life: the cancel-point sweep in Backend.zig. The tests of one
+/// process run one at a time, so one test at a time sets it.
+pub var test_hook: if (builtin.is_test) ?Hook else void = if (builtin.is_test) null else {};
+pub const Hook = struct { ctx: *anyopaque, ended: *const fn (ctx: *anyopaque, p: Phase) void };
 
 pub const Phase = enum {
     // The job's set-up (`Backend.initWhy`, then `Backend.base`).
@@ -103,6 +110,7 @@ pub const Phases = struct {
     pub fn add(ps: *Phases, arena: Allocator, p: Phase, ns: u64) void {
         const us = std.math.cast(u32, ns / std.time.ns_per_us) orelse std.math.maxInt(u32);
         ps.samples[@backingInt(p)].append(arena, us) catch {};
+        if (builtin.is_test) if (test_hook) |h| h.ended(h.ctx, p);
     }
 
     /// The helper's phases (`Helper`), between `spawned` (before it was started) and `ended` (once

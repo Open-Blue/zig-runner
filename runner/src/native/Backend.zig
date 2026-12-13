@@ -5792,6 +5792,255 @@ test "a native step that forks all through the ladder leaves nothing at its end"
     try std.testing.expect(!processRuns("613.74"));
 }
 
+/// The cancel-point sweep's hook (`phases.test_hook`): at the first end of `at`, a cancel of the
+/// kind `how` says, on the thread that timed the phase.
+const SweepHook = struct {
+    io: std.Io,
+    at: phases.Phase,
+    how: How,
+    cancel: *job_steps.Cancel,
+    reached: std.atomic.Value(bool) = .init(false),
+    /// `.task`: the test's cancel of the job's task was taken by the hook's wait, so the job's next
+    /// cancelation point has it. Not when the phase was timed off the job's task, or with its
+    /// cancels blocked: the cancel then lands wherever the job next takes one.
+    landed: std.atomic.Value(bool) = .init(false),
+
+    const How = enum {
+        /// GitHub's, or a timeout's: `Cancel.request`, which the steps' ladder answers.
+        github,
+        /// The runner's, at its shutdown or the instance ending the task: the job's task cancelled,
+        /// `error.Canceled` from its next cancelation point on.
+        task,
+    };
+
+    fn ended(ctx: *anyopaque, p: phases.Phase) void {
+        const h: *SweepHook = @ptrCast(@alignCast(ctx));
+        if (p != h.at or h.reached.swap(true, .acq_rel)) return;
+        switch (h.how) {
+            .github => h.cancel.requestBecause(job_steps.deadlineNow(h.io) + 60_000, .github),
+            // Until the test cancels the job's task, which this wait then takes and leaves for the
+            // job's next cancelation point.
+            .task => h.io.sleep(.fromSeconds(5), .awake) catch {
+                h.landed.store(true, .release);
+                h.io.recancel();
+            },
+        }
+    }
+};
+
+/// What a native job could leave behind once it has ended: counted, for the sweep to compare
+/// with what was there before the job.
+const Leftovers = struct {
+    /// Entries of the store's `jobs` directory: each job's directory, its layers and locks.
+    jobs: usize,
+    /// Directories under the jobs' cgroup parent, when the tests have one (as root).
+    cgroups: usize,
+    /// Mounts anywhere under the test's directory, in this process's namespace.
+    mounts: usize,
+    /// This process's open descriptors.
+    fds: usize,
+    /// This process's children, its zombies too.
+    children: usize,
+
+    fn take(arena: Allocator, cfg: Config, root: []const u8) !Leftovers {
+        const io = std.testing.io;
+        const cwd = std.Io.Dir.cwd();
+        return .{
+            .jobs = try countEntries(try std.fmt.allocPrint(arena, "{s}/jobs", .{cfg.store}), .any),
+            .cgroups = if (cfg.cgroup.parent.len == 0) 0 else try countEntries(cfg.cgroup.parent, .directory),
+            .mounts = mounts: {
+                const text = try cwd.readFileAlloc(io, "/proc/self/mountinfo", arena, .limited(1 << 22));
+                var n: usize = 0;
+                var lines = std.mem.splitScalar(u8, text, '\n');
+                while (lines.next()) |l| {
+                    if (std.mem.indexOf(u8, l, root) != null) n += 1;
+                }
+                break :mounts n;
+            },
+            .fds = try countEntries("/proc/self/fd", .any),
+            .children = children: {
+                const me = std.os.linux.getpid();
+                var proc = try cwd.openDir(io, "/proc", .{ .iterate = true });
+                defer proc.close(io);
+                var n: usize = 0;
+                var it = proc.iterate();
+                while (try it.next(io)) |e| {
+                    _ = std.fmt.parseInt(u32, e.name, 10) catch continue;
+                    var buf: [512]u8 = undefined;
+                    const path = try std.fmt.allocPrint(arena, "/proc/{s}/stat", .{e.name});
+                    const stat = cwd.readFile(io, path, &buf) catch continue;
+                    // `pid (comm) state ppid ...`: the name may hold spaces and parentheses.
+                    const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse continue;
+                    var fields = std.mem.tokenizeScalar(u8, stat[close + 1 ..], ' ');
+                    _ = fields.next();
+                    const ppid = std.fmt.parseInt(i32, fields.next() orelse continue, 10) catch continue;
+                    if (ppid == me) n += 1;
+                }
+                break :children n;
+            },
+        };
+    }
+
+    fn countEntries(path: []const u8, kind: enum { any, directory }) !usize {
+        const io = std.testing.io;
+        var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |e| switch (e) {
+            error.FileNotFound => return 0,
+            else => return e,
+        };
+        defer dir.close(io);
+        var n: usize = 0;
+        var it = dir.iterate();
+        while (try it.next(io)) |e| {
+            if (kind == .any or e.kind == .directory) n += 1;
+        }
+        return n;
+    }
+};
+
+test "a native job cancelled at the end of any phase, by GitHub or by the runner, leaves nothing and the next job runs" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    const io = std.testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    // A step the store keeps, one the cancel stops, and one that runs through it. Each run's own
+    // (`n`), so that they run and their layers are stored, which the job after it then replays.
+    const Steps = struct {
+        keep: job_mod.Step,
+        more: job_mod.Step,
+        always: job_mod.Step,
+
+        fn of(arena_: Allocator, n: usize) !*@This() {
+            const s = try arena_.create(@This());
+            s.keep = testStep(try std.fmt.allocPrint(arena_, "echo kept-{d} > kept.txt; echo first-ran", .{n}));
+            s.keep.name = "keep";
+            s.more = testStep(try std.fmt.allocPrint(arena_, "sleep 0.2; echo second-ran-{d}", .{n}));
+            s.more.name = "more";
+            s.always = testStep(try std.fmt.allocPrint(arena_, "echo always-ran; echo {d} >/dev/null", .{n}));
+            s.always.name = "always";
+            s.always.condition = "always()";
+            return s;
+        }
+
+        fn job(s: *const @This(), arena_: Allocator) !job_mod.Job {
+            return testJob(try arena_.dupe(job_mod.Step, &.{ s.keep, s.more, s.always }));
+        }
+    };
+    var n_run: usize = 0;
+
+    const Run = struct {
+        text: []const u8 = "",
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn go(r: *@This(), arena_: Allocator, cfg_: Config, job_: job_mod.Job, cancel: ?*job_steps.Cancel) anyerror!job_steps.Result {
+            defer r.done.store(true, .release);
+            var w: std.Io.Writer.Allocating = .init(arena_);
+            var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+            defer r.text = w.written();
+            return job_steps.run(arena_, std.testing.io, .{
+                .native = cfg_,
+                .step_user = .root,
+                .gpa = std.testing.allocator,
+                .cancel = cancel,
+                .step_cache = true,
+            }, job_, &log);
+        }
+    };
+
+    // One job first, uncancelled: what the store and this process hold from then on (the store's
+    // own files, the helper binary's descriptor) is what every later job must leave as it found.
+    {
+        var r: Run = .{};
+        const res = try r.go(arena, cfg, try (try Steps.of(arena, n_run)).job(arena), null);
+        errdefer std.debug.print("{s}\n", .{r.text});
+        try std.testing.expect(res.succeeded);
+    }
+    const before = try Leftovers.take(arena, cfg, root);
+
+    var reached: [2]std.EnumSet(phases.Phase) = .{ .empty, .empty };
+    for ([_]SweepHook.How{ .github, .task }, &reached) |how, *seen| for (std.enums.values(phases.Phase)) |at| {
+        var cancel: job_steps.Cancel = .{};
+        var hook: SweepHook = .{ .io = io, .at = at, .how = how, .cancel = &cancel };
+        phases.test_hook = .{ .ctx = &hook, .ended = SweepHook.ended };
+        defer phases.test_hook = null;
+
+        n_run += 1;
+        const job = try (try Steps.of(arena, n_run)).job(arena);
+        var r: Run = .{};
+        const started = std.Io.Clock.awake.now(io).toMilliseconds();
+        const got: anyerror!job_steps.Result = switch (how) {
+            .github => r.go(arena, cfg, job, &cancel),
+            .task => task: {
+                var running = try io.concurrent(Run.go, .{ &r, arena, cfg, job, null });
+                // A minute: a job that neither gets there nor ends fails here, not the whole run.
+                for (0..6000) |_| {
+                    if (hook.reached.load(.acquire) or r.done.load(.acquire)) break;
+                    try io.sleep(.fromMilliseconds(10), .awake);
+                } else {
+                    _ = running.cancel(io) catch {};
+                    std.debug.print("{t}: the job neither reached it nor ended in a minute\n", .{at});
+                    return error.TestUnexpectedResult;
+                }
+                break :task if (hook.reached.load(.acquire)) running.cancel(io) else running.await(io);
+            },
+        };
+        phases.test_hook = null;
+        const took = std.Io.Clock.awake.now(io).toMilliseconds() - started;
+        errdefer std.debug.print("{t} cancel at the end of {t} (reached {}, took {d} ms):\n{s}\n", .{
+            how, at, hook.reached.load(.acquire), took, r.text,
+        });
+        if (hook.reached.load(.acquire)) seen.insert(at);
+
+        // It ends: well inside the ladder, which the steps here never need (`sleep` takes SIGINT).
+        try std.testing.expect(took < 30_000);
+        // The runner cancels a job's task only when the job's end is reported no more: the
+        // pre-warm's, and every job's at the process's own end. GitHub's and Gitea's cancels, a
+        // timeout and the runner's stop all go through `Cancel`. So a job ended by its task's
+        // cancel is held only to what it leaves, below, whatever it returned.
+        if (how == .github) {
+            const res = try got;
+            errdefer std.debug.print("succeeded {} cancelled {} engine_error {?s}\n", .{
+                res.succeeded, res.cancelled, res.engine_error,
+            });
+            // A job cancelled while it still had steps to run says so, and its always() step ran;
+            // one that was not reached, or cancelled once its steps were done, succeeded.
+            if (res.cancelled) {
+                try std.testing.expect(!res.succeeded);
+                try expectLines(r.text, &.{"always-ran"});
+            } else try std.testing.expect(res.succeeded);
+        } else if (got) |_| {} else |e| try std.testing.expectEqual(error.Canceled, e);
+        // Nothing of it is left: its directory and locks, its cgroups, mounts, descriptors and
+        // processes.
+        const after = try Leftovers.take(arena, cfg, root);
+        try std.testing.expectEqualDeep(before, after);
+        // And the next job, sharing the store with it, runs.
+        var next: Run = .{};
+        const res = try next.go(arena, cfg, job, null);
+        errdefer std.debug.print("the job after it:\n{s}\n", .{next.text});
+        try std.testing.expect(res.succeeded);
+        try std.testing.expectEqualDeep(before, try Leftovers.take(arena, cfg, root));
+    };
+    // Every phase but those this job may not have: an image (`container:` jobs), `syncfs` (one of
+    // the store's sync modes, which the machine decides), a flattened layer (image builds), and
+    // as rootless the network's, which a rootless job shares with the host. A sweep that reached
+    // fewer would test less than it says, and a phase added later is swept or listed here.
+    var unreached: std.EnumSet(phases.Phase) = .initMany(&.{ .image, .provision, .syncfs, .flatten });
+    if (std.os.linux.geteuid() != 0) for ([_]phases.Phase{ .slot, .nat, .netns }) |p| unreached.insert(p);
+    for (reached, [_][]const u8{ "GitHub's", "the runner's" }) |seen, who| {
+        errdefer {
+            var missing: std.ArrayList(u8) = .empty;
+            for (std.enums.values(phases.Phase)) |p| if (!seen.contains(p) and !unreached.contains(p))
+                missing.print(arena, " {t}", .{p}) catch {};
+            std.debug.print("cancel-point sweep, {s} cancel: phases not reached:{s}\n", .{ who, missing.items });
+        }
+        for (std.enums.values(phases.Phase)) |p| if (!unreached.contains(p)) try std.testing.expect(seen.contains(p));
+    }
+}
+
 test "a task's cancel stops a native step at once, and the job's own end still runs" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
