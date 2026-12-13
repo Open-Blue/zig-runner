@@ -585,17 +585,17 @@ pub const Warmer = struct {
             const waited = std.Io.Clock.awake.now(w.c.io).toMilliseconds() - t0;
             if (stopRequested()) {
                 outcome = "stopped";
-                w.cancel.request(std.Io.Clock.real.now(w.c.io).toMilliseconds());
+                w.cancel.request(job_steps.deadlineNow(w.c.io));
                 break;
             }
             if (waited >= w.before_listen_max_ms) {
                 outcome = "gave up";
-                w.cancel.request(std.Io.Clock.real.now(w.c.io).toMilliseconds());
+                w.cancel.request(job_steps.deadlineNow(w.c.io));
                 break;
             }
             w.c.io.sleep(.fromMilliseconds(hold_step_ms), .awake) catch {
                 outcome = "stopped";
-                w.cancel.request(std.Io.Clock.real.now(w.c.io).toMilliseconds());
+                w.cancel.request(job_steps.deadlineNow(w.c.io));
                 break;
             };
         }
@@ -631,7 +631,7 @@ pub const Warmer = struct {
 
     /// Ends a warm under way, waiting for it, and frees what it used.
     pub fn stop(w: *Warmer) void {
-        w.cancel.request(std.Io.Clock.real.now(w.c.io).toMilliseconds());
+        w.cancel.request(job_steps.deadlineNow(w.c.io));
         if (w.future) |*f| f.cancel(w.c.io);
         w.arena.deinit();
     }
@@ -837,7 +837,8 @@ const Session = struct {
     base: []const u8,
     sid: []const u8,
     token: []const u8,
-    /// When `token` was minted, in seconds (see `token_refresh_secs`).
+    /// When `token` was minted, in seconds on the awake clock (see `token_refresh_secs`): its age
+    /// decides the refresh, which a wall clock stepped back would put off by the step.
     token_at: i64,
 
     fn copy(s: Session, arena: Allocator) !Session {
@@ -857,7 +858,7 @@ fn openSession(c: Runner, jit: jitconfig.Jit) ?Session {
     const settings = broker.parseSettings(c.arena, jit.files) catch return null;
     var status: std.http.Status = .ok;
     const token = mintToken(c, creds, &status) catch return null;
-    const token_at = std.Io.Clock.real.now(c.io).toSeconds();
+    const token_at = std.Io.Clock.awake.now(c.io).toSeconds();
     const base = withSlash(c.arena, settings.broker_url) catch return null;
     const url = std.fmt.allocPrint(c.arena, "{s}session", .{base}) catch return null;
     const body = broker.sessionBody(c.arena, settings, "zig-runner") catch return null;
@@ -1063,7 +1064,7 @@ pub fn cycle(c: Runner) !Cycle {
             return fail(c, "runner settings", e);
         token = mintToken(c, creds, &status) catch |e|
             return failHttp(c, "oauth token", e, status);
-        token_at = std.Io.Clock.real.now(c.io).toSeconds();
+        token_at = std.Io.Clock.awake.now(c.io).toSeconds();
 
         base = try withSlash(c.arena, settings.broker_url);
         const session_url = try std.fmt.allocPrint(c.arena, "{s}session", .{base});
@@ -1098,7 +1099,7 @@ fn listen(
             holdingBack(c, g, hold);
             return .held;
         };
-        const now = std.Io.Clock.real.now(c.io).toSeconds();
+        const now = std.Io.Clock.awake.now(c.io).toSeconds();
         if (now - token_at.* > token_refresh_secs) {
             token.* = mintToken(c, creds, &status) catch |e|
                 return failHttp(c, "oauth token refresh", e, status);
@@ -1424,7 +1425,7 @@ test "a runner short of memory stops asking for jobs, and asks again once memory
     // A token minted now is not refreshed, so the credentials are never read.
     const creds: auth.Credentials = undefined;
     var token: []const u8 = "tok";
-    var token_at = std.Io.Clock.real.now(io).toSeconds();
+    var token_at = std.Io.Clock.awake.now(io).toSeconds();
 
     // Under pressure the cycle ends before its first poll: nothing asked, nothing counted.
     try std.testing.expectEqual(Cycle.held, try listen(c, creds, base, "s", &token, &token_at));

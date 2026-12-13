@@ -99,7 +99,9 @@ pub const Limits = struct {
 
 /// What steps are given (`env`, `full`: `DIGEST TREE` lines, `Exec.tool_trees`) and the line
 /// "Set up job" says.
-/// `at_ms` is when the walk that made it began, for a verdict taken from the store (`takeVerdict`).
+/// `at_ms` is when the walk that made it began, for a verdict taken from the store (`takeVerdict`),
+/// on the boot clock (`std.Io.Clock.boot`): a verdict is only used within the boot that made it, and
+/// that clock is not moved when the wall clock is set.
 pub const Verdict = struct { env: []const u8, full: []const u8, note: []const u8, at_ms: i64 = 0 };
 
 const resolve_no_xdev = 0x01;
@@ -434,7 +436,8 @@ const unproven_name = ".unproven";
 const verdict_magic = "zig-runner tool-trees verdict 1";
 const max_verdict_bytes = 3 * max_env + max_note + 4096;
 /// A verdict older than this is not used. Any host-side change to the volume while no job is in it
-/// is seen by the next job at the latest this long after the last job left.
+/// is seen by the next job at the latest this long after the last job left. Measured on the boot
+/// clock, so setting the wall clock neither keeps a verdict past this nor ends it early.
 pub const verdict_max_age_ms: i64 = 60 * 60 * 1000;
 
 /// What the volume's lock file looked like (`leftBy`): the last open of the volume set its mtime.
@@ -528,7 +531,7 @@ pub fn takeVerdict(
     const cwd = std.Io.Dir.cwd();
     const text = if (take) cwd.readFileAlloc(io, path, arena, .limited(max_verdict_bytes)) catch null else null;
     if (!dropVerdict(arena, io, lists)) return null;
-    const now_ms = std.Io.Clock.real.now(io).toMilliseconds();
+    const now_ms = std.Io.Clock.boot.now(io).toMilliseconds();
     const p = parseVerdict(text orelse return null) orelse return null;
     const boot = bootId(arena, io) orelse return null;
     const mine = left orelse return null;
@@ -589,7 +592,7 @@ pub const Epochs = struct {
     ) Entered {
         es.mu.lockUncancelable(io);
         defer es.mu.unlock(io);
-        const now_ms = std.Io.Clock.real.now(io).toMilliseconds();
+        const now_ms = std.Io.Clock.boot.now(io).toMilliseconds();
         // An open that cannot tell its stamp from what it found could not be told from a foreign
         // one by the next: nothing is shared through it, and what stands ends.
         const known = if (left) |l| if (stamp) |t| !sameLeft(l, t) else false else false;
@@ -648,7 +651,7 @@ pub const Epochs = struct {
             return false;
         };
         // A difference is a foreign open, or one that has stamped but not joined yet: a walk.
-        if (!sameLeft(now, e.last) or !e.young(std.Io.Clock.real.now(io).toMilliseconds())) {
+        if (!sameLeft(now, e.last) or !e.young(std.Io.Clock.boot.now(io).toMilliseconds())) {
             e.ended = true;
             return false;
         }
@@ -860,7 +863,7 @@ pub fn walkIdle(
         else => return rearmed(io, e, false),
     }
     // The age counts from when the walk began: a write it had not seen yet is no younger.
-    const at_ms = std.Io.Clock.real.now(io).toMilliseconds();
+    const at_ms = std.Io.Clock.boot.now(io).toMilliseconds();
     const w = walk(arena, gpa, io, cache, lists, mount, limits, cancel) catch return false;
     if (!w.clean) return false;
     return writeVerdict(arena, io, lists, w.verdict, mount, left, at_ms);
@@ -2636,7 +2639,7 @@ test "tool trees: a verdict is not used for another boot, mount, last open, age,
     try skipWithoutLeases(arena, f);
     const cwd = std.Io.Dir.cwd();
     const path = try verdictPath(arena, f);
-    const now_ms = std.Io.Clock.real.now(io).toMilliseconds();
+    const now_ms = std.Io.Clock.boot.now(io).toMilliseconds();
     const boot = bootId(arena, io) orelse return error.SkipZigTest;
     const lim = idleNow();
     // Each is a verdict that a walk made, changed in one thing, or taken by a job in another.
@@ -2671,7 +2674,7 @@ test "tool trees: a verdict is not used for another boot, mount, last open, age,
     try std.testing.expect(walkIdle(arena, std.testing.allocator, io, f.cache, f.lists, "/t", left_now, lim, null));
     try std.testing.expectEqual(@as(?Verdict, null), takeVerdict(arena, io, f.lists, "/t", left_now, false));
     try std.testing.expectEqual(@as(?Verdict, null), takeVerdict(arena, io, f.lists, "/t", left_now, true));
-    // Age: past the limit, and from the future (a clock set back).
+    // Age: past the limit, and from the future (one this boot's clock cannot have made).
     for ([_]i64{ now_ms - verdict_max_age_ms - 5_000, now_ms + 60_000 }) |at_ms| {
         try std.testing.expect(walkIdle(arena, std.testing.allocator, io, f.cache, f.lists, "/t", left_now, lim, null));
         const text = try cwd.readFileAlloc(io, path, arena, .unlimited);
@@ -2876,7 +2879,7 @@ test "tool trees: an epoch is as old as its walk, not its taking, when it is joi
     const third: Left = .{ .ino = ino, .sec = 1_700_000_000, .nsec = 3 };
     var es: Epochs = .{};
     // The walk was 59 minutes and 59.5 seconds ago: taken now, young; in a second, too old.
-    const now_ms = std.Io.Clock.real.now(io).toMilliseconds();
+    const now_ms = std.Io.Clock.boot.now(io).toMilliseconds();
     const told = (try epochFor(arena, &es, f, fd, first, second, now_ms - verdict_max_age_ms + 500)) orelse return error.SkipZigTest;
     const e = told.epoch orelse return error.TestUnexpectedResult;
     setMtime(fd, second);
@@ -2924,7 +2927,7 @@ test "tool trees: checks, ends and leaves from threads at once neither crash nor
     defer _ = linux.close(fd);
     const ino = leftBy(fd).?.ino;
     var es: Epochs = .{};
-    const now_ms = std.Io.Clock.real.now(io).toMilliseconds();
+    const now_ms = std.Io.Clock.boot.now(io).toMilliseconds();
     var last: Left = .{ .ino = ino, .sec = 1_700_000_000, .nsec = 1 };
     const told = (try epochFor(arena, &es, f, fd, .{ .ino = ino, .sec = 1_700_000_000, .nsec = 0 }, last, now_ms)) orelse return error.SkipZigTest;
     const e = told.epoch.?;

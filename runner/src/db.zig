@@ -168,12 +168,14 @@ pub const Outage = struct {
 
     /// Waits `retry_ms` from now, not from when the failed attempt began: one that took its whole
     /// time (a database that accepts and never answers) was followed at once by the next (#100).
+    /// On the awake clock: the wall clock stepped back would hold every retry off by the step, and
+    /// forward would skip the wait.
     pub fn backOff(o: *Outage, io: Io) void {
-        o.retry_after_ms = Io.Clock.real.now(io).toMilliseconds() + retry_ms;
+        o.retry_after_ms = Io.Clock.awake.now(io).toMilliseconds() + retry_ms;
     }
 
     pub fn backingOff(o: *const Outage, io: Io) bool {
-        return Io.Clock.real.now(io).toMilliseconds() < o.retry_after_ms;
+        return Io.Clock.awake.now(io).toMilliseconds() < o.retry_after_ms;
     }
 };
 
@@ -541,7 +543,7 @@ test "a database that accepts and never answers holds up neither the job's end n
     try store.startWriter();
     defer store.close();
 
-    const started = Io.Clock.real.now(io).toMilliseconds();
+    const started = Io.Clock.awake.now(io).toMilliseconds();
     try store.upsertStep(.{ .job_id = 1, .number = 1, .name = "step", .status = "in_progress" });
     io.sleep(.fromMilliseconds(50), .awake) catch {};
     // The writer is dialling, holding `mu`. The job's end asks what failed (`finishReporter`),

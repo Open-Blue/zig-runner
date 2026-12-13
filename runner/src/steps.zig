@@ -338,12 +338,22 @@ pub const Control = struct {
     pub const Warned = enum { nothing, warned, ended };
 };
 
+/// Now, on the clock a job's deadlines are on (ms): a step's `timeout-minutes` and the job's cancel
+/// limit are durations the runner counts itself (GitHub gives the cancel's as a span, not a time),
+/// so they run on the awake clock, which NTP stepping the wall clock, a date set by hand or a VM's
+/// resume never moves. A forward step of the wall clock would end every running step at once as
+/// past its timeout; a backward one would put the kill off by as much. The wall clock is for
+/// timestamps that are shown or sent (a step's `started_ms`).
+pub fn deadlineNow(io: std.Io) i64 {
+    return std.Io.Clock.awake.now(io).toMilliseconds();
+}
+
 /// Set by the runner when the job is cancelled (GitHub's `JobCancellation` message, GitHub no
 /// longer having the job, or the runner stopping), read by the job.
 pub const Cancel = struct {
     requested: std.atomic.Value(bool) = .init(false),
-    /// When whatever still runs is stopped too (the grace period GitHub gives after a cancel), in
-    /// ms since the epoch; 0 for none.
+    /// When whatever still runs is stopped too (the grace period GitHub gives after a cancel), on
+    /// `deadlineNow`'s clock; 0 for none.
     hard_deadline_ms: std.atomic.Value(i64) = .init(0),
     /// Why, for the job's log: the first reason given.
     why: std.atomic.Value(Why) = .init(.none),
@@ -398,8 +408,9 @@ pub const Cancel = struct {
 /// (`ladderMs`), and a step that outlives the ladder is killed by `abort`, tried again on every
 /// tick until something was there to kill. The timing lives here and not in the helper so that a
 /// second cancel, which can only bring `Cancel.hard_deadline_ms` forward, shortens a ladder under
-/// way. A ladder is timed on the awake clock, so a wall clock stepped back cannot put the kill
-/// off; only the limit is a wall clock's, as GitHub gives it.
+/// way. Everything here is on `deadlineNow`'s clock (the step's deadline, the job's limit, the
+/// ladder), never the wall clock, so a wall clock stepped either way neither ends a step early nor
+/// puts its kill off.
 pub const Watch = struct {
     io: std.Io,
     control: Control,
@@ -436,10 +447,7 @@ pub const Watch = struct {
     const ladder_ms = sigint_ms + sigterm_ms;
 
     const Ladder = struct {
-        /// On the awake clock.
         started_ms: i64,
-        /// On the wall clock, which the limit is on.
-        started_real_ms: i64,
         terminated: bool = false,
     };
 
@@ -484,21 +492,18 @@ pub const Watch = struct {
     fn run(w: *Watch) void {
         while (!w.done.load(.acquire)) {
             w.io.sleep(.fromMilliseconds(200), .awake) catch return;
-            w.tick(
-                std.Io.Clock.real.now(w.io).toMilliseconds(),
-                std.Io.Clock.awake.now(w.io).toMilliseconds(),
-            );
+            w.tick(deadlineNow(w.io));
         }
     }
 
-    /// One look, with the time on the wall clock (`now`) and the awake clock.
-    fn tick(w: *Watch, now: i64, awake: i64) void {
+    /// One look, at `now` on `deadlineNow`'s clock.
+    fn tick(w: *Watch, now: i64) void {
         var note: Note = .{};
-        w.check(now, awake, &note);
+        w.check(now, &note);
         if (note.len > 0) if (w.log) |log| log.append(note.step, note.buf[0..note.len]);
     }
 
-    fn check(w: *Watch, now: i64, awake: i64, note: *Note) void {
+    fn check(w: *Watch, now: i64, note: *Note) void {
         w.mu.lockUncancelable(w.io);
         defer w.mu.unlock(w.io);
         if (w.cancel) |c| {
@@ -511,13 +516,13 @@ pub const Watch = struct {
             // starts in time to end with it.
             if (w.cancel_seen and hard > 0 and now > hard - w.graceMs()) w.cancel_pending = true;
         }
-        if (w.ladder) |*l| return w.climb(l, awake, note);
-        if (w.cancel_pending and w.stop(now, awake, .cancelled, note)) {
+        if (w.ladder) |*l| return w.climb(l, now, note);
+        if (w.cancel_pending and w.stop(now, .cancelled, note)) {
             w.cancel_pending = false;
             return;
         }
         if (w.in_step and w.deadline_ms > 0 and now > w.deadline_ms + w.pausedSince() and
-            w.stop(now, awake, .timed_out, note)) w.deadline_ms = 0;
+            w.stop(now, .timed_out, note)) w.deadline_ms = 0;
     }
 
     /// The job's whole paused time so far (0 where nothing can pause it).
@@ -535,13 +540,13 @@ pub const Watch = struct {
         return if (w.control.warnFn != null) ladder_ms else 0;
     }
 
-    /// How long a ladder begun at `started_real_ms` lasts: its full length, or less to end by the
+    /// How long a ladder begun at `started_ms` lasts: its full length, or less to end by the
     /// job's cancel limit. `Cancel.request` only ever brings the limit forward, so this never
     /// grows, and a second cancel shortens the ladder but cannot lengthen it.
-    fn ladderMs(w: *const Watch, started_real_ms: i64) i64 {
+    fn ladderMs(w: *const Watch, started_ms: i64) i64 {
         const c = w.cancel orelse return ladder_ms;
         const hard = c.hard_deadline_ms.load(.acquire);
-        return if (hard > 0) @min(ladder_ms, hard - started_real_ms) else ladder_ms;
+        return if (hard > 0) @min(ladder_ms, hard - started_ms) else ladder_ms;
     }
 
     /// The ladder's last stage, in ms: its share of the whole when the job's limit cut it short.
@@ -551,7 +556,7 @@ pub const Watch = struct {
 
     /// Starts stopping what is running: its ladder, or at once when the control has none or the
     /// job's limit is already here. False when nothing was running.
-    fn stop(w: *Watch, now: i64, awake: i64, why: Interrupt, note: *Note) bool {
+    fn stop(w: *Watch, now: i64, why: Interrupt, note: *Note) bool {
         const length = w.ladderMs(now);
         if (w.control.warnFn == null or length <= 0) {
             if (!w.control.abort()) return false;
@@ -560,7 +565,7 @@ pub const Watch = struct {
             .nothing => return false,
             .ended => w.say(note, "{s}: the step is stopped.", .{w.reason(why)}),
             .warned => {
-                w.ladder = .{ .started_ms = awake, .started_real_ms = now };
+                w.ladder = .{ .started_ms = now };
                 w.say(note, "{s}: stopping the step with SIGINT, then SIGTERM in {d} ms and " ++
                     "SIGKILL in {d} ms.", .{ w.reason(why), length - ladderTail(length), length });
             },
@@ -571,9 +576,9 @@ pub const Watch = struct {
 
     /// The ladder's next stage, once it is due. Its kill stays due until there is something to
     /// kill: between two execs of a step there is not, and the next one must not run on.
-    fn climb(w: *Watch, l: *Ladder, awake: i64, note: *Note) void {
-        const length = w.ladderMs(l.started_real_ms);
-        const elapsed = awake - l.started_ms;
+    fn climb(w: *Watch, l: *Ladder, now: i64, note: *Note) void {
+        const length = w.ladderMs(l.started_ms);
+        const elapsed = now - l.started_ms;
         if (elapsed >= length) {
             if (!w.control.abort()) return;
             w.ladder = null;
@@ -1485,7 +1490,7 @@ fn runActionStep(
 ) !?Result {
     res.started_ms = std.Io.Clock.real.now(x.io).toMilliseconds();
     if (x.observer) |o| o.started(num, res.name, res.started_ms);
-    const deadline_ms = if (how.timeout_ms > 0) res.started_ms + how.timeout_ms else 0;
+    const deadline_ms = if (how.timeout_ms > 0) deadlineNow(x.io) + how.timeout_ms else 0;
     watch.begin(num, deadline_ms, how.survives_cancel);
     const ran = switch (step.action) {
         .uses => |u| x.runAction(num, u, how.scope, plain, secret, false),
@@ -1544,7 +1549,7 @@ fn runResolvedStep(
 ) !?Result {
     res.started_ms = std.Io.Clock.real.now(x.io).toMilliseconds();
     if (x.observer) |o| o.started(num, res.name, res.started_ms);
-    const deadline_ms = if (how.timeout_ms > 0) res.started_ms + how.timeout_ms else 0;
+    const deadline_ms = if (how.timeout_ms > 0) deadlineNow(x.io) + how.timeout_ms else 0;
     watch.begin(num, deadline_ms, how.survives_cancel);
     const name = if (step.context_name.len > 0) step.context_name else step.id;
     const ran = x.execScript(num, num, resolved, name, secret, mounts);
@@ -2193,15 +2198,15 @@ test "a step past its timeout is stopped, and only that step" {
     var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null };
     w.begin(0, 1_000, false);
     f.in_flight = true;
-    w.tick(999, 999);
+    w.tick(999);
     try std.testing.expectEqual(@as(u32, 0), f.aborted);
-    w.tick(1_001, 1_001);
+    w.tick(1_001);
     try std.testing.expectEqual(@as(u32, 1), f.aborted);
     try std.testing.expectEqual(Watch.Interrupt.timed_out, w.end());
     // The next step has no timeout: nothing reaches it.
     w.begin(0, 0, false);
     f.in_flight = true;
-    w.tick(5_000, 5_000);
+    w.tick(5_000);
     try std.testing.expectEqual(@as(u32, 1), f.aborted);
     try std.testing.expectEqual(Watch.Interrupt.none, w.end());
 }
@@ -2227,12 +2232,12 @@ test "a step paused for longer than its time left does not time out while paused
     f.in_flight = true;
     // Paused from 500 on: the clock runs past the deadline and the step does not time out.
     p.set(300 + 4_000);
-    w.tick(4_500, 4_500);
+    w.tick(4_500);
     try std.testing.expectEqual(@as(u32, 0), f.aborted);
     // Thawed at 4500 (paused 4000): the deadline is 1000 + 4000, and the step ran 1000 of it.
-    w.tick(5_000, 5_000);
+    w.tick(5_000);
     try std.testing.expectEqual(@as(u32, 0), f.aborted);
-    w.tick(5_001, 5_001);
+    w.tick(5_001);
     try std.testing.expectEqual(@as(u32, 1), f.aborted);
     try std.testing.expectEqual(Watch.Interrupt.timed_out, w.end());
     try std.testing.expectEqual(@as(i64, 4_000), w.last_paused_ms);
@@ -2245,9 +2250,9 @@ test "pauses of one step add up, a pause under way at the step's end is counted 
     w.begin(0, 1_000, false);
     f.in_flight = true;
     p.set(500); // a first pause, ended
-    w.tick(1_400, 1_400);
+    w.tick(1_400);
     p.set(500 + 700); // a second, under way
-    w.tick(1_800, 1_800);
+    w.tick(1_800);
     try std.testing.expectEqual(@as(u32, 0), f.aborted);
     // The step ends in the middle of the second pause: what ran of it is the step's.
     try std.testing.expectEqual(Watch.Interrupt.none, w.end());
@@ -2256,9 +2261,9 @@ test "pauses of one step add up, a pause under way at the step's end is counted 
     w.begin(0, 3_000, false); // began at 2_000, 1_000 ms allowed
     f.in_flight = true;
     p.set(1_200 + 100);
-    w.tick(3_050, 3_050); // 1_050 ms in the step, 100 of them paused
+    w.tick(3_050); // 1_050 ms in the step, 100 of them paused
     try std.testing.expectEqual(@as(u32, 0), f.aborted);
-    w.tick(3_101, 3_101); // 1_101 in the step, 100 paused: past 1_000 + 100
+    w.tick(3_101); // 1_101 in the step, 100 paused: past 1_000 + 100
     try std.testing.expectEqual(@as(u32, 1), f.aborted);
     try std.testing.expectEqual(Watch.Interrupt.timed_out, w.end());
     try std.testing.expectEqual(@as(i64, 100), w.last_paused_ms);
@@ -2277,7 +2282,7 @@ test "a cancel during a pause still stops the step, whatever the pause has added
     p.set(30_000);
     c.hard_deadline_ms.store(100_000, .release);
     c.requested.store(true, .release);
-    w.tick(2_000, 2_000);
+    w.tick(2_000);
     try std.testing.expectEqual(@as(u32, 1), f.aborted);
     try std.testing.expectEqual(Watch.Interrupt.cancelled, w.end());
 }
@@ -2344,9 +2349,9 @@ test "a deadline passed between a step's queries stops its next query" {
     var f: FakeAbort = .{};
     var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null };
     w.begin(0, 1_000, false);
-    w.tick(2_000, 2_000); // no query in flight
+    w.tick(2_000); // no query in flight
     f.in_flight = true;
-    w.tick(2_200, 2_200);
+    w.tick(2_200);
     try std.testing.expectEqual(Watch.Interrupt.timed_out, w.end());
 }
 
@@ -2358,18 +2363,18 @@ test "a cancel stops the running step, not the always() steps after it, until th
     f.in_flight = true;
     c.hard_deadline_ms.store(10_000, .release);
     c.requested.store(true, .release);
-    w.tick(1_000, 1_000);
+    w.tick(1_000);
     try std.testing.expectEqual(Watch.Interrupt.cancelled, w.end());
     // An `if: always()` step after it runs.
     w.begin(0, 0, false);
     f.in_flight = true;
-    w.tick(2_000, 2_000);
+    w.tick(2_000);
     try std.testing.expectEqual(@as(u32, 1), f.aborted);
     try std.testing.expectEqual(Watch.Interrupt.none, w.end());
     // Past the grace period, whatever runs is stopped.
     w.begin(0, 0, false);
     f.in_flight = true;
-    w.tick(10_001, 10_001);
+    w.tick(10_001);
     try std.testing.expectEqual(@as(u32, 2), f.aborted);
     try std.testing.expectEqual(Watch.Interrupt.cancelled, w.end());
 }
@@ -2382,9 +2387,9 @@ test "an if: always() step runs on through a cancel, until the grace period ends
     f.in_flight = true;
     c.hard_deadline_ms.store(10_000, .release);
     c.requested.store(true, .release);
-    w.tick(1_000, 1_000);
+    w.tick(1_000);
     try std.testing.expectEqual(@as(u32, 0), f.aborted);
-    w.tick(10_001, 10_001);
+    w.tick(10_001);
     try std.testing.expectEqual(@as(u32, 1), f.aborted);
     try std.testing.expectEqual(Watch.Interrupt.cancelled, w.end());
 }
@@ -2424,17 +2429,17 @@ test "a cancel climbs GitHub's ladder: SIGINT, SIGTERM 7500 ms on, the kill 2500
     w.begin(0, 0, false);
     f.fake.in_flight = true;
     c.request(1_000_000);
-    w.tick(1_000, 1_000);
+    w.tick(1_000);
     try std.testing.expectEqualSlices(std.os.linux.SIG, &.{.INT}, f.signals());
     try std.testing.expectEqual(@as(u32, 0), f.fake.aborted);
-    w.tick(8_499, 8_499);
+    w.tick(8_499);
     try std.testing.expectEqualSlices(std.os.linux.SIG, &.{.INT}, f.signals());
-    w.tick(8_500, 8_500);
-    w.tick(8_700, 8_700);
+    w.tick(8_500);
+    w.tick(8_700);
     try std.testing.expectEqualSlices(std.os.linux.SIG, &.{ .INT, .TERM }, f.signals());
-    w.tick(10_999, 10_999);
+    w.tick(10_999);
     try std.testing.expectEqual(@as(u32, 0), f.fake.aborted);
-    w.tick(11_000, 11_000);
+    w.tick(11_000);
     try std.testing.expectEqual(@as(u32, 1), f.fake.aborted);
     try std.testing.expectEqual(Watch.Interrupt.cancelled, w.end());
 }
@@ -2444,11 +2449,11 @@ test "a step past its timeout takes the same ladder, and no limit cuts it short"
     var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null };
     w.begin(0, 1_000, false);
     f.fake.in_flight = true;
-    w.tick(1_001, 1_001);
-    w.tick(8_501, 8_501);
+    w.tick(1_001);
+    w.tick(8_501);
     try std.testing.expectEqualSlices(std.os.linux.SIG, &.{ .INT, .TERM }, f.signals());
     try std.testing.expectEqual(@as(u32, 0), f.fake.aborted);
-    w.tick(11_001, 11_001);
+    w.tick(11_001);
     try std.testing.expectEqual(@as(u32, 1), f.fake.aborted);
     try std.testing.expectEqual(Watch.Interrupt.timed_out, w.end());
 }
@@ -2461,18 +2466,18 @@ test "a ladder ends by the job's cancel limit, in proportion, and a second cance
     f.fake.in_flight = true;
     // 4 s left of the limit: SIGTERM three quarters of the way, the kill at the limit.
     c.request(5_000);
-    w.tick(1_000, 1_000);
-    w.tick(3_999, 3_999);
+    w.tick(1_000);
+    w.tick(3_999);
     try std.testing.expectEqualSlices(std.os.linux.SIG, &.{.INT}, f.signals());
     // A later cancel with more time changes nothing.
     c.request(60_000);
-    w.tick(4_000, 4_000);
+    w.tick(4_000);
     try std.testing.expectEqualSlices(std.os.linux.SIG, &.{ .INT, .TERM }, f.signals());
     // A second cancel with less brings the kill forward.
     c.request(4_500);
-    w.tick(4_400, 4_400);
+    w.tick(4_400);
     try std.testing.expectEqual(@as(u32, 0), f.fake.aborted);
-    w.tick(4_500, 4_500);
+    w.tick(4_500);
     try std.testing.expectEqual(@as(u32, 1), f.fake.aborted);
     try std.testing.expectEqual(Watch.Interrupt.cancelled, w.end());
 }
@@ -2484,9 +2489,9 @@ test "a second cancel at once skips what is left of a ladder" {
     w.begin(0, 0, false);
     f.fake.in_flight = true;
     c.request(100_000);
-    w.tick(1_000, 1_000);
+    w.tick(1_000);
     c.request(1_500);
-    w.tick(1_600, 1_600);
+    w.tick(1_600);
     try std.testing.expectEqualSlices(std.os.linux.SIG, &.{.INT}, f.signals());
     try std.testing.expectEqual(@as(u32, 1), f.fake.aborted);
 }
@@ -2498,7 +2503,7 @@ test "a job already past its limit is stopped with no ladder" {
     w.begin(0, 0, false);
     f.fake.in_flight = true;
     c.request(900);
-    w.tick(1_000, 1_000);
+    w.tick(1_000);
     try std.testing.expectEqual(@as(usize, 0), f.n);
     try std.testing.expectEqual(@as(u32, 1), f.fake.aborted);
     try std.testing.expectEqual(Watch.Interrupt.cancelled, w.end());
@@ -2511,15 +2516,15 @@ test "an if: always() step's ladder ends with the job's limit, not after it" {
     w.begin(0, 0, true);
     f.fake.in_flight = true;
     c.request(100_000);
-    w.tick(1_000, 1_000);
-    w.tick(90_000, 90_000);
+    w.tick(1_000);
+    w.tick(90_000);
     try std.testing.expectEqual(@as(usize, 0), f.n);
-    w.tick(90_001, 90_001);
-    w.tick(97_501, 97_501);
+    w.tick(90_001);
+    w.tick(97_501);
     try std.testing.expectEqualSlices(std.os.linux.SIG, &.{ .INT, .TERM }, f.signals());
-    w.tick(99_999, 99_999);
+    w.tick(99_999);
     try std.testing.expectEqual(@as(u32, 0), f.fake.aborted);
-    w.tick(100_000, 100_000);
+    w.tick(100_000);
     try std.testing.expectEqual(@as(u32, 1), f.fake.aborted);
     try std.testing.expectEqual(Watch.Interrupt.cancelled, w.end());
 }
@@ -2531,15 +2536,15 @@ test "a step that ended during its ladder takes none of it to the next step" {
     w.begin(0, 0, false);
     f.fake.in_flight = true;
     c.request(100_000);
-    w.tick(1_000, 1_000);
+    w.tick(1_000);
     f.fake.in_flight = false;
     try std.testing.expectEqual(Watch.Interrupt.cancelled, w.end());
     // An `if: always()` step after it hears nothing, and is not killed when the ladder would have
     // ended.
     w.begin(0, 0, true);
     f.fake.in_flight = true;
-    w.tick(8_600, 8_600);
-    w.tick(11_100, 11_100);
+    w.tick(8_600);
+    w.tick(11_100);
     try std.testing.expectEqualSlices(std.os.linux.SIG, &.{.INT}, f.signals());
     try std.testing.expectEqual(@as(u32, 0), f.fake.aborted);
     try std.testing.expectEqual(Watch.Interrupt.none, w.end());
@@ -2551,11 +2556,11 @@ test "a ladder's kill that finds nothing between two execs reaches the next exec
     var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null };
     w.begin(0, 1_000, false);
     f.fake.in_flight = true;
-    w.tick(1_001, 1_001);
+    w.tick(1_001);
     f.fake.in_flight = false;
-    w.tick(11_001, 11_001);
+    w.tick(11_001);
     f.fake.in_flight = true;
-    w.tick(11_201, 11_201);
+    w.tick(11_201);
     try std.testing.expectEqual(@as(u32, 1), f.fake.aborted);
     try std.testing.expectEqual(Watch.Interrupt.timed_out, w.end());
 
@@ -2566,25 +2571,12 @@ test "a ladder's kill that finds nothing between two execs reaches the next exec
     x.begin(0, 0, false);
     g.fake.in_flight = true;
     c.request(300_000);
-    x.tick(1_000, 1_000);
+    x.tick(1_000);
     g.fake.in_flight = false;
-    x.tick(11_000, 11_000);
+    x.tick(11_000);
     g.fake.in_flight = true;
-    x.tick(11_200, 11_200);
+    x.tick(11_200);
     try std.testing.expectEqual(@as(u32, 1), g.fake.aborted);
-}
-
-test "a ladder keeps the awake clock's time when the wall clock is stepped back" {
-    var f: FakeWarn = .{};
-    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null };
-    w.begin(0, 3_600_000, false);
-    f.fake.in_flight = true;
-    w.tick(3_600_001, 50);
-    // An hour back, on the wall clock alone.
-    w.tick(1_000, 7_600);
-    try std.testing.expectEqualSlices(std.os.linux.SIG, &.{ .INT, .TERM }, f.signals());
-    w.tick(1_100, 10_050);
-    try std.testing.expectEqual(@as(u32, 1), f.fake.aborted);
 }
 
 test "a ladder's SIGTERM that finds nothing between two execs reaches the next exec" {
@@ -2592,15 +2584,15 @@ test "a ladder's SIGTERM that finds nothing between two execs reaches the next e
     var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null };
     w.begin(0, 1_000, false);
     f.fake.in_flight = true;
-    w.tick(1_001, 1_001);
+    w.tick(1_001);
     f.fake.in_flight = false;
-    w.tick(8_501, 8_501);
+    w.tick(8_501);
     try std.testing.expectEqualSlices(std.os.linux.SIG, &.{.INT}, f.signals());
     f.fake.in_flight = true;
-    w.tick(8_701, 8_701);
+    w.tick(8_701);
     try std.testing.expectEqualSlices(std.os.linux.SIG, &.{ .INT, .TERM }, f.signals());
     // Once.
-    w.tick(8_901, 8_901);
+    w.tick(8_901);
     try std.testing.expectEqualSlices(std.os.linux.SIG, &.{ .INT, .TERM }, f.signals());
     try std.testing.expectEqual(@as(u32, 0), f.fake.aborted);
 }
@@ -2611,7 +2603,7 @@ test "a job cancelled during a timeout's ladder reports the step cancelled, as G
     var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = &c };
     w.begin(0, 1_000, false);
     f.fake.in_flight = true;
-    w.tick(1_001, 1_001);
+    w.tick(1_001);
     c.request(100_000);
     try std.testing.expectEqual(Watch.Interrupt.cancelled, w.end());
     // A timeout alone stays one.
@@ -2619,7 +2611,7 @@ test "a job cancelled during a timeout's ladder reports the step cancelled, as G
     var y: Watch = .{ .io = std.testing.io, .control = g.control(), .cancel = null };
     y.begin(0, 1_000, false);
     g.fake.in_flight = true;
-    y.tick(1_001, 1_001);
+    y.tick(1_001);
     try std.testing.expectEqual(Watch.Interrupt.timed_out, y.end());
 }
 
@@ -2630,9 +2622,9 @@ test "a wait with no process to warn starts no ladder" {
     w.begin(0, 0, false);
     f.fake.in_flight = true;
     c.request(100_000);
-    w.tick(1_000, 1_000);
+    w.tick(1_000);
     try std.testing.expect(w.ladder == null);
-    w.tick(8_600, 8_600);
+    w.tick(8_600);
     try std.testing.expectEqual(@as(usize, 1), f.n);
     try std.testing.expectEqual(Watch.Interrupt.cancelled, w.end());
 }
@@ -2659,7 +2651,7 @@ test "a stuck log does not hold the watch's lock, so the step's end is not held 
     c.request(100_000);
     const Tick = struct {
         fn run(watch: *Watch) void {
-            watch.tick(1_000, 1_000);
+            watch.tick(1_000);
         }
     };
     // The log is stuck for as long as this holds its lock.
@@ -2736,7 +2728,7 @@ test "a cancel before the first step: the steps that survive it run and are repo
     var fake: FakeExec = .{ .arena = arena, .answers = &.{ .{ .out = "a\n" }, .{ .out = "b\n" } } };
     var rec: Recorder = .{ .arena = arena };
     var cancel: Cancel = .{};
-    cancel.request(std.Io.Clock.real.now(std.testing.io).toMilliseconds() + 100_000);
+    cancel.request(deadlineNow(std.testing.io) + 100_000);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const res = (try runFaked(arena, &tmp, &fake, .{
@@ -2765,10 +2757,10 @@ test "a cancel between steps does not stop the next step" {
     var c: Cancel = .{};
     var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = &c };
     c.requested.store(true, .release);
-    w.tick(1_000, 1_000);
+    w.tick(1_000);
     w.begin(0, 0, false);
     f.in_flight = true;
-    w.tick(1_200, 1_200);
+    w.tick(1_200);
     try std.testing.expectEqual(@as(u32, 0), f.aborted);
     try std.testing.expectEqual(Watch.Interrupt.none, w.end());
 }

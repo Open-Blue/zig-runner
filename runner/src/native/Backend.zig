@@ -6047,7 +6047,7 @@ fn cancelOnce(cancel: *job_steps.Cancel, plan: CancelPlan, at: *std.atomic.Value
         io.sleep(.fromMilliseconds(300), .awake) catch return;
     }
     at.store(std.Io.Clock.awake.now(io).toMilliseconds(), .release);
-    cancel.requestBecause(std.Io.Clock.real.now(io).toMilliseconds() + plan.grace_ms, plan.why);
+    cancel.requestBecause(job_steps.deadlineNow(io) + plan.grace_ms, plan.why);
 }
 
 /// Waits until `processRuns(number)`, for a minute at the most: whoever waits then fails on what

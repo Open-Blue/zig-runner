@@ -128,7 +128,7 @@ pub const PgSink = struct {
         const seq = gop.value_ptr.*;
         gop.value_ptr.* += 1;
         try s.rows.append(s.gpa, .{
-            .ts_ms = now(s.io),
+            .ts_ms = Io.Clock.real.now(s.io).toMilliseconds(),
             .job_id = job_id,
             .step = step_number,
             .seq = seq,
@@ -257,8 +257,11 @@ pub const PgSink = struct {
         return s.outage.lastError();
     }
 
+    /// For the flush interval and a write's age: the awake clock, which a step of the wall clock
+    /// does not move (back an hour, it held every timed flush off an hour). A line's `ts_ms` is the
+    /// wall clock's, a timestamp.
     fn now(io: Io) i64 {
-        return Io.Clock.real.now(io).toMilliseconds();
+        return Io.Clock.awake.now(io).toMilliseconds();
     }
 
     /// After a write failed: says why, lets the connection go (the next write dials again) and
@@ -394,7 +397,7 @@ test "integration: a quiet job's last lines are written by the background flushe
     try pgs.startFlusher();
     defer pgs.close();
 
-    pgs.last_flush_ms = Io.Clock.real.now(std.testing.io).toMilliseconds();
+    pgs.last_flush_ms = PgSink.now(std.testing.io);
     try pgs.append(5, 1, .stdout, "only line, then silence");
     try std.testing.expectEqual(@as(u64, 0), try countLogs(&sc)); // not yet: below the thresholds
     // The flusher wakes every 100 ms, but a loaded machine can hold it off much longer: wait for its
@@ -440,7 +443,7 @@ test "the buffer is capped: the oldest lines are dropped and counted when the da
     pgs.max_buffered = 5;
     pgs.flush_lines = 1_000_000;
     pgs.flush_ms = 1_000_000;
-    pgs.last_flush_ms = Io.Clock.real.now(std.testing.io).toMilliseconds();
+    pgs.last_flush_ms = PgSink.now(std.testing.io);
     defer pgs.close();
     for (0..8) |_| try pgs.append(1, 0, .stdout, "x");
     try std.testing.expectEqual(@as(usize, 5), pgs.rows.items.len);

@@ -50,7 +50,8 @@ pub const Live = struct {
 
     socket: feed.Socket = undefined,
     feed_open: bool = false,
-    /// When the feed last sent something (see `keepalive_ms`); used by the sending task only.
+    /// When the feed last sent something (see `keepalive_ms`), on the awake clock (a wall clock
+    /// stepped back would hold the keepalive off by the step); used by the sending task only.
     feed_last_ms: i64 = 0,
     feed_reopened: u32 = 0,
     /// Queued messages the feed lost with connections that were lost, over the job (the live view only).
@@ -108,7 +109,7 @@ pub const Live = struct {
         if (l.job.runtime.feed_url.len > 0) {
             if (l.socket.open(l.gpa, l.io, l.job.runtime.feed_url, l.job.job_token)) |_| {
                 l.feed_open = true;
-                l.feed_last_ms = std.Io.Clock.real.now(l.io).toMilliseconds();
+                l.feed_last_ms = std.Io.Clock.awake.now(l.io).toMilliseconds();
             } else |e| l.say(
                 "live log feed unavailable ({s}); the log appears when the job ends",
                 .{@errorName(e)},
@@ -348,7 +349,7 @@ pub const Live = struct {
         }
         // A step that prints nothing for a while (`npm install`, a compiler) would leave the feed
         // idle, and idle feeds were closed on the way within about a minute.
-        const idle_ms = std.Io.Clock.real.now(l.io).toMilliseconds() - l.feed_last_ms;
+        const idle_ms = std.Io.Clock.awake.now(l.io).toMilliseconds() - l.feed_last_ms;
         if (l.feed_open and idle_ms >= keepalive_ms) l.feedSend(null);
     }
 
@@ -363,7 +364,7 @@ pub const Live = struct {
         while (true) : (attempt += 1) {
             const sent = if (msg) |m| l.socket.sendText(m) else l.socket.ping();
             if (sent) |_| {
-                l.feed_last_ms = std.Io.Clock.real.now(l.io).toMilliseconds();
+                l.feed_last_ms = std.Io.Clock.awake.now(l.io).toMilliseconds();
                 return;
             } else |e| {
                 // `finish` cancelled the sender: it closes the feed itself. The cancel is taken up again, so

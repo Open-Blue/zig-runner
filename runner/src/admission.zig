@@ -977,7 +977,7 @@ pub const Admission = struct {
     /// read.
     fn refreshPeers(a: *Admission) void {
         const b = &(a.budget orelse return);
-        a.peers = b.peers(a.io, std.Io.Clock.real.now(a.io).toMilliseconds());
+        a.peers = b.peers(a.io, std.Io.Clock.awake.now(a.io).toMilliseconds());
     }
 
     /// Writes this pool's reservations to the shared record (`Budget.publish`): one for each job
@@ -988,7 +988,6 @@ pub const Admission = struct {
     fn publish(a: *Admission) void {
         const b = &(a.budget orelse return);
         const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
-        const wall_ms = std.Io.Clock.real.now(a.io).toMilliseconds();
         var own: [Budget.max_own]Budget.Mine = undefined;
         var n: usize = 0;
         for (a.slots, 0..) |s, i| {
@@ -997,11 +996,11 @@ pub const Admission = struct {
             own[n] = .{
                 .slot = @truncate(i),
                 .mb = a.slotMb(s),
-                .expiry_ms = wall_ms + (s.started_ms + ramp_ms - now_ms),
+                .expiry_ms = s.started_ms + ramp_ms,
             };
             n += 1;
         }
-        b.publish(a.io, wall_ms, own[0..n]);
+        b.publish(a.io, now_ms, own[0..n]);
     }
 
     /// Takes this pool's lines out of the shared record, at the pool's end: what a runner stopped
@@ -1010,7 +1009,7 @@ pub const Admission = struct {
         a.mu.lockUncancelable(a.io);
         defer a.mu.unlock(a.io);
         const b = &(a.budget orelse return);
-        b.publish(a.io, std.Io.Clock.real.now(a.io).toMilliseconds(), &.{});
+        b.publish(a.io, std.Io.Clock.awake.now(a.io).toMilliseconds(), &.{});
     }
 };
 
@@ -2265,8 +2264,12 @@ pub const Peers = struct { jobs: u32 = 0, mb: u64 = 0 };
 /// root does not share one, see `Admission.budget`), updated under an exclusive `flock` and read
 /// under a shared one. A line holds the pool's name, its process (pid and start time, so that a
 /// pid that was reused is not taken for the process that wrote it), the runner's slot, the MB and
-/// when the reservation expires (wall clock, ms: the pools do not share a monotonic clock). A line
-/// whose process is gone or that has expired is ignored, and pruned at the next write: a runner
+/// when the reservation expires (ms on the awake clock: `CLOCK_MONOTONIC` is the same in every
+/// process on the host, unless one is in a time namespace of its own, which no container runtime
+/// makes by default; the wall clock, which jumps, made a forward step expire every pool's ramping
+/// jobs at once, and the pools over-admitted). A runner of an earlier version wrote wall-clock
+/// times: each version ignores the other's lines (expired, or too far off), so while a host runs
+/// both, its pools do not see each other's ramping jobs. A line whose process is gone or that has expired is ignored, and pruned at the next write: a runner
 /// that crashed leaves its lines to expire, at most `ramp_ms` after they were written. A file
 /// that is missing, damaged or locked for a second counts as no reservations: the gate is then as
 /// it was before the pools shared one, which is the safe side for a runner and the worse side
@@ -4776,11 +4779,12 @@ test "a pool does not count its own lines, and the record lists each job once" {
     again.pid = 101;
     again.start = 1001;
     try s.process(101, 1001);
-    try std.testing.expectEqual(Peers{ .jobs = 2, .mb = 800 }, again.peers(std.testing.io, wallNow()));
+    try std.testing.expectEqual(Peers{ .jobs = 2, .mb = 800 }, again.peers(std.testing.io, budgetNow()));
 }
 
-fn wallNow() i64 {
-    return std.Io.Clock.real.now(std.testing.io).toMilliseconds();
+/// Now, on the clock the shared record's expiries are on.
+fn budgetNow() i64 {
+    return std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
 }
 
 test "a line whose process is gone, that was reused, or that expired is not counted, and is pruned" {
@@ -4792,7 +4796,7 @@ test "a line whose process is gone, that was reused, or that expired is not coun
     defer Shared.free(&ci);
     try s.process(300, 3000); // alive
     try s.process(400, 4001); // the pid was reused: it started after the line's writer
-    const now = wallNow();
+    const now = budgetNow();
     var text: [1024]u8 = undefined;
     const lines = try std.fmt.bufPrint(
         &text,
@@ -4873,7 +4877,7 @@ test "a job that has started using memory is not counted twice, in the record or
     var f = std.mem.tokenizeScalar(u8, text[std.mem.indexOfScalar(u8, text, '\n').? + 1 ..], ' ');
     for (0..5) |_| _ = f.next();
     const expiry = try std.fmt.parseInt(i64, std.mem.trimEnd(u8, f.next().?, "\n"), 10);
-    try std.testing.expect(expiry > wallNow() and expiry <= wallNow() + 5_000);
+    try std.testing.expect(expiry > budgetNow() and expiry <= budgetNow() + 5_000);
 }
 
 test "a pool that stops takes its lines out, and a pool that never reserved leaves the file alone" {

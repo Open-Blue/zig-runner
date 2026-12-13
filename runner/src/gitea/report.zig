@@ -512,7 +512,7 @@ pub const Reporter = struct {
         if (result == .unspecified and answer.result != .unspecified and r.server_result == .unspecified) {
             r.server_result = answer.result;
             const limit_ms = r.cancel_limit_ms;
-            r.cancel.request(now(r.io) + limit_ms);
+            r.cancel.request(job_steps.deadlineNow(r.io) + limit_ms);
             var buf: [256]u8 = undefined;
             const text = std.fmt.bufPrint(
                 &buf,
