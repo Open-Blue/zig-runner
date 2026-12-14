@@ -6120,7 +6120,7 @@ fn cancelSweep(how: SweepHook.How) !void {
                     if (hook.reached.load(.acquire) or r.done.load(.acquire)) break;
                     try io.sleep(.fromMilliseconds(10), .awake);
                 } else {
-                    _ = running.cancel(io) catch {};
+                    if (running.cancel(io)) |_| {} else |err| std.debug.print("{t}: the job, cancelled: {t}\n", .{ at, err });
                     std.debug.print("{t}: the job neither reached it nor ended in a minute\n", .{at});
                     return error.TestUnexpectedResult;
                 }
