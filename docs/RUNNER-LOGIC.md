@@ -791,12 +791,13 @@ flowchart LR
     DA["Docker actions"] --> Pb{"image or<br/>Dockerfile?"}
     Pb -->|"image"| Pull["pull"]
     Pb -->|"Dockerfile"| Bld["dockerfile.build<br/>each instruction<br/>keyed and stored"]
-    Api["Docker API<br/>a socket per job"] --> Ans["ping, version, info;<br/>build, images, pull,<br/>push; containers;<br/>the rest 501"]
+    Api["Docker API<br/>a socket per job"] --> Ans["docker_api.endpoints<br/>(docker-api.md,<br/>What is served);<br/>the rest 501"]
     Ans -->|"POST /build"| AB["api_build.Builds<br/>one build at a time,<br/>stopped with its step"]
     AB --> Bld
     Ans -->|"create, start"| AR["api_run.Runs<br/>a sandbox per container,<br/>killed with the job"]
 ```
 
+What the API answers is listed once, in [docker-api.md, "What is served"](docker-api.md#what-is-served).
 A container the API starts (`docker run`, `docker create` and `start`) is a sandbox like a
 service's: a fresh overlay on its image's layers, the job's ids, capabilities and seccomp filter,
 the job's network namespace, its processes in the job's cgroup. It has no Docker socket and none of

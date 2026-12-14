@@ -1265,14 +1265,14 @@ fn startDockerApi(b: *Backend, id: []const u8, cfg_delay: u32) !void {
         .read_only = false,
         .optional = true,
     }} });
+    // What it answers is the API's own table of what it serves (`docker_api.endpoints`).
     try b.notes.append(b.arena, "Docker API: this job's steps (and a Docker action's container) have a " ++
         "Docker-compatible API at " ++ docker_api.socket_at ++ " (DOCKER_HOST, DOCKER_BUILDKIT=0 set " ++
-        "unless the image, the container or the workflow sets them): /_ping, /version, /info, " ++
-        "docker build (the runner's own Dockerfile builder), the job's own images (docker images, " ++
-        "image inspect, tag, rmi, pull, push) and containers (docker run, create, start, wait, logs, kill, " ++
-        "stop, ps, inspect, rm: each a sandbox of the job's, all gone with it) are answered, everything else is " ++
-        "501 \"not supported by zig-runner yet\". A step that uses it beyond /_ping, /version and " ++
-        "/info is not stored for replay.");
+        "unless the image, the container or the workflow sets them). It answers " ++
+        docker_api.served_commands ++ ", with the runner's own Dockerfile builder, and images and " ++
+        "containers of the job's own (each container a sandbox of the job's), all gone with it; " ++
+        "everything else is 501 \"not supported by zig-runner yet\". A step that uses it beyond " ++
+        "/_ping, /version and /info is not stored for replay.");
 }
 
 /// Why a job whose cache scope is `untrusted` gets no Docker API (`base`), for "Set up job".

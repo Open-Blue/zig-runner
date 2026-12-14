@@ -737,12 +737,12 @@ tags, submodules or LFS content, as with actions/checkout without git.
   image, container or workflow sets them. A job whose volumes cover the path gets no API, nor does
   a job whose cache scope is `untrusted` (one the runner does not vouch for, or a fork's pull
   request) unless `RUNNER_NATIVE_DOCKER_API_UNTRUSTED=true`.
-- **Stage 1a answers** `/_ping`, `/version` and `/info`; everything else is 501 "not supported by
-  zig-runner yet", BuildKit's endpoints with a hint.
-- **Stage 1b** adds the job's own images (`native/docker_images.zig`): `docker images`,
-  `docker image inspect`, `docker tag` and `docker rmi`. Tags are the job's alone and go with it; an
-  image's ID is the runner's own, not Docker's. The stages after it (`run`, `push`, compose,
-  BuildKit) are in [docs/docker-api.md](docker-api.md).
+- **What it answers** is listed once, in [docker-api.md, "What is served"](docker-api.md#what-is-served)
+  (`docker_api.endpoints`); everything else is 501 "not supported by zig-runner yet", BuildKit's
+  endpoints with a hint. The stages still to come (`push`, compose, BuildKit) are in the same
+  document.
+- **The job's own images** (`native/docker_images.zig`): tags are the job's alone and go with it;
+  an image's ID is the runner's own, not Docker's.
 - **`docker build`** (classic, `DOCKER_BUILDKIT=0`) is built by the runner's own Dockerfile builder,
   the one Dockerfile actions use (`native/api_build.zig`). The context is received into the job's
   directory (at most 2 GiB and 500,000 entries), unpacked by the image layers' extractor, and

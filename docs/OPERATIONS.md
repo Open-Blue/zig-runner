@@ -346,7 +346,7 @@ for it is told so rather than run differently unasked:
   ([docs/native-backend.md](native-backend.md), "What native does not run yet"). There is no
   engine for a step's own `dagger call`.
 
-### A Docker API for native jobs (stage 1a of #448)
+### A Docker API for native jobs (#448)
 
 `RUNNER_NATIVE_DOCKER_API=true` (`--native-docker-api`; off by default) gives every native job a
 Docker-compatible API of its own: a unix socket in the job's directory, bound into each step at
@@ -363,17 +363,17 @@ a job has otherwise, as host paths and named volumes are. `RUNNER_NATIVE_DOCKER_
 (`--native-docker-api-untrusted`) gives it to those jobs too; their builds' layers are still keyed
 in their own scope, apart from the trusted jobs'.
 
-This first stage answers `/_ping`, `/version` and `/info`, so a `docker` CLI in the step (an image
-that has one, or a setup action; the runner does not provide it) finds a server and says what it
-is. Every other endpoint, `docker build` included for now, gets HTTP 501 with
+What it answers (`docker build`, `docker run` and the job's own images and containers, so far) is
+listed in [docs/docker-api.md, "What is served"](docker-api.md#what-is-served); a `docker` CLI in
+the step (an image that has one, or a setup action; the runner does not provide it) finds a server
+and says what it is. Every other endpoint gets HTTP 501 with
 `{"message":"not supported by zig-runner yet: <METHOD> <path>"}`, and BuildKit's (`docker buildx`,
 `docker/build-push-action`) a hint that they need a later stage. A job that uses the API logs one
 `info: kind=native_docker_api job=.. connections=.. requests=.. unsupported=.. refused=..
 timeouts=.. busy=..` line when it ends. Each job's API answers at most 100 requests a second (429 past that), and a step that makes any
-request beyond those three is not stored for replay in the step cache. A job container whose
+request beyond `/_ping`, `/version` and `/info` is not stored for replay in the step cache. A job container whose
 `volumes:` are at or around `/var/run/docker.sock` gets no API, and says so in "Set up job". The
-later stages (`docker build`, `run`, `push`, compose and BuildKit) are planned in
-[docs/docker-api.md](docker-api.md).
+later stages (`push`, compose and BuildKit) are planned in the same document.
 
 ## Updating
 

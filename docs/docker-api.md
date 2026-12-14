@@ -53,22 +53,55 @@ and container jobs already use. This keeps three things true:
 - **Readable.** Each part can be read and taught on its own: the builder shows how a Dockerfile
   becomes layers, the sandbox what a container is, the registry client how images move.
 
+## What is served
+
+The endpoints the runner answers today, in the order a request is matched against them. This is
+`endpoints` in `runner/src/native/docker_api.zig`, the one table the router serves from and the
+"Set up job" note lists; a test fails if the router serves anything else. Other documents link
+here rather than repeat it. An optional `/v1.NN` prefix (1.24 to 1.52) comes before each path;
+`{name}` is an image's name, which may hold `/`s, and `{id}` a container's ID or name.
+
+| Method | Path | Serves | Stage |
+|---|---|---|---|
+| `GET`, `HEAD` | `/_ping` | every command, first | 1a |
+| `GET` | `/version` | `docker version` | 1a |
+| `GET` | `/info` | `docker info` | 1a |
+| `POST` | `/build` | `docker build` (classic) | 1b |
+| `GET` | `/images/json` | `docker images` | 1b |
+| `POST` | `/images/create` | `docker pull` | 2 |
+| `GET` | `/images/{name}/json` | `docker image inspect` | 1b |
+| `POST` | `/images/{name}/tag` | `docker tag` | 1b |
+| `POST` | `/images/{name}/push` | `docker push` | 3 |
+| `DELETE` | `/images/{name}` | `docker rmi` | 1b |
+| `GET` | `/containers/json` | `docker ps` | 2 |
+| `POST` | `/containers/create` | `docker run`, `docker create` | 2 |
+| `POST` | `/containers/{id}/start` | `docker start` | 2 |
+| `POST` | `/containers/{id}/attach` | `docker run`'s output (a hijacked stream) | 2 |
+| `POST` | `/containers/{id}/wait` | `docker wait` | 2 |
+| `POST` | `/containers/{id}/kill` | `docker kill` | 2 |
+| `POST` | `/containers/{id}/stop` | `docker stop` | 2 |
+| `GET` | `/containers/{id}/logs` | `docker logs` | 2 |
+| `GET` | `/containers/{id}/json` | `docker inspect` | 2 |
+| `DELETE` | `/containers/{id}` | `docker rm` | 2 |
+
+Anything else gets HTTP 501 with `not supported by zig-runner yet: <METHOD> <path>`; BuildKit's
+`/grpc` and `/session`, `/build?version=2` and buildx's lookup of its builder's container get a
+hint to use the classic builder instead. Each stage below says what its endpoints do.
+
 ## The stages
 
-Each stage names the Docker endpoints it adds, what serves them, and what it shows.
+Each stage names the Docker endpoints it adds, what serves them, and what it shows. For the stages
+done, the endpoints are those of [What is served](#what-is-served).
 
 ### 1a. The skeleton (done)
 
 `RUNNER_NATIVE_DOCKER_API=true` starts the server.
 
-**Endpoints:** `/_ping`, `/version`, `/info`.
-
 **What it does:**
 
 - Each job gets a socket in its own directory, bound into every step at `/var/run/docker.sock`.
 - `DOCKER_HOST` and `DOCKER_BUILDKIT=0` are set in each step; a workflow's own `env:` wins.
-- Anything else gets HTTP 501 with `not supported by zig-runner yet: <METHOD> <path>`.
-- BuildKit's `/grpc` and `/session` get a hint to use the classic builder instead.
+- Anything not [served](#what-is-served) gets HTTP 501, BuildKit's endpoints with a hint.
 
 **The server never hangs on a client:**
 
@@ -81,12 +114,8 @@ Each stage names the Docker endpoints it adds, what serves them, and what it sho
 
 ### 1b. `docker build` (done, #734)
 
-**Endpoints:**
-
-- `POST /build`: a tar context, with `t=`, `buildargs`, `labels`, `target` and `dockerfile`;
-- `GET /images/{name}/json`;
-- `POST /images/{name}/tag`;
-- `DELETE /images/{name}`.
+**Endpoints:** `POST /build` (a tar context, with `t=`, `buildargs`, `target` and `dockerfile`), and
+the job's images: `docker images`, `image inspect`, `tag` and `rmi`.
 
 **Served by:** the native Dockerfile builder, `docker_action.buildImage` over `dockerfile.plan` and
 `dockerfile.build`. It runs in the job's cgroup, and its layers go in the shared store, keyed with
@@ -116,16 +145,8 @@ a cache seeded `from=` a stage.
 
 ### 2. `docker run` (done, partly)
 
-**Endpoints:**
-
-- `POST /containers/create`, `/containers/{id}/start`, `/containers/{id}/wait`,
-  `/containers/{id}/kill`, `/containers/{id}/stop`;
-- `POST /containers/{id}/attach`, a hijacked stream;
-- `GET /containers/{id}/logs`, `/containers/{id}/json`, `/containers/json`;
-- `DELETE /containers/{id}`;
-- `POST /images/create`, which is pull.
-
-Together they serve `docker run` (attached or `-d`, `--rm`, `--name`, `-e`, `-w`, `-u`,
+**Endpoints:** those under `/containers/`, and `POST /images/create`, which is pull. Together they
+serve `docker run` (attached or `-d`, `--rm`, `--name`, `-e`, `-w`, `-u`,
 `--entrypoint`, `-h`, `-l`, `--shm-size`, `--stop-timeout`), `docker create` and `start`, `docker
 logs` (`-f`, `--tail`), `docker wait`, `docker kill` (KILL, TERM, INT), `docker stop`, `docker ps`
 (`-a`, `-q`, and filters by name, id, status and label), `docker inspect`, `docker rm` (`-f`) and

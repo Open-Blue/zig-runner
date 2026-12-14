@@ -90,18 +90,20 @@ flowchart LR
     R -->|"POST /build"| SB(["serveBuild<br/>streams progress"])
 ```
 
-`route` takes the method and target and returns an `Answer` (status, body, content type). It
-works through a fixed order:
+`route` takes the method and target and returns an `Answer` (status, body, content type). What it
+serves is one table, `endpoints`: each entry a method, a path with at most one parameter (`{name}`,
+an image's name, `/`s and all, or `{id}`, a container's, one segment), a `Route`, and the docker
+commands it serves. It works through a fixed order:
 
 1. Strip and check an optional `/v1.NN` prefix (`versionPrefix`). A version outside 1.24 to 1.52
    gets Docker's own 400 wording.
-2. `/_ping`, `/version` and `/info`. These are the only answers with `plain = true`.
-3. Anything under `/images/` goes to `routeImages`, which returns null for what it does not
-   serve.
-4. BuildKit's `/grpc`, `/session` and buildx's builder lookup get a 501 with `buildkit_hint`.
-5. `POST /build` returns `.build`, and `serve` hands the connection to `serveBuild`, which reads
-   the body and streams Docker's JSON progress.
-6. Everything else: `501 {"message":"not supported by zig-runner yet: <METHOD> <path>"}`. The
+2. BuildKit's `/grpc`, `/session` and buildx's builder lookup get a 501 with `buildkit_hint`.
+3. `match` finds the first entry of `endpoints` with the request's method and path, and a `switch`
+   on its `Route` answers it. `/_ping`, `/version` and `/info` are the only answers with
+   `plain = true`. `POST /build` returns `.build`, and `serve` hands the connection to
+   `serveBuild`, which reads the body and streams Docker's JSON progress; attach, wait, logs,
+   create and pull return a `handoff` the same way.
+4. Everything else: `501 {"message":"not supported by zig-runner yet: <METHOD> <path>"}`. The
    method and path pass through `cleanText` first, so a client cannot put arbitrary bytes into
    the JSON or the log. `serve` counts the answer as `Stats.unsupported`.
 
@@ -132,23 +134,22 @@ works through a fixed order:
 
 ### Worked example: `docker history`
 
-`docker history <image>` sends `GET /images/{name}/history`. `routeImages` does not match it, so
-today it gets the 501. To serve it:
+`docker history <image>` sends `GET /images/{name}/history`. No entry of `endpoints` matches it,
+so today it gets the 501. To serve it:
 
-1. In `routeImages`, before `return null`, match `GET` with a `rest` ending in `/history`, look
-   the image up with `s.images.inspect` as the `/json` branch does, and map its errors with
-   `imageFailure`, so an unknown name is Docker's 404 `No such image: <name>`.
+1. Add `.image_history` to `Route`, and an entry to `endpoints`:
+   `.{ .method = "GET", .path = "/images/{name}/history", .route = .image_history, .serves =
+   "docker history" }`. The compiler then asks for its case in `route`'s `switch`: look the image
+   up with `s.images.inspect` as `.image_inspect` does, and map its errors with `imageFailure`, so
+   an unknown name is Docker's 404 `No such image: <name>`.
 2. Next to `imageInspectJson`, write `imageHistoryJson`: one entry per layer in
    `img.lowers`, newest first, in the shape the CLI reads (Docker's API reference lists `Id`,
    `Created`, `CreatedBy`, `Tags`, `Size` and `Comment`). Record a real CLI's traffic (below)
    rather than trusting memory for the exact fields. The runner does not record what made each
    layer, so say less rather than invent: leave `CreatedBy` empty.
-3. Update every place that lists what the API answers:
-   - the endpoint table at the top of `docker_api.zig`;
-   - the "Set up job" note in `Backend.startDockerApi`;
-   - "The job's Docker API" in [native-backend.md](native-backend.md);
-   - the stage list in [docker-api.md](docker-api.md);
-   - the Docker API box in [RUNNER-LOGIC.md, section 13](RUNNER-LOGIC.md#13-the-native-backend).
+3. Add its row to [docker-api.md, "What is served"](docker-api.md#what-is-served), the one
+   document that lists the endpoints (the others link to it). The "Set up job" note
+   (`Backend.startDockerApi`) lists the table's `serves` by itself (`served_commands`).
 
 ### Tests
 
@@ -167,7 +168,9 @@ At the bottom of `native/docker_api.zig`:
   files to `captures`. (Which proxy recorded the existing ones is not in the repository.) The
   replay compares the answers by shape (`sameShape`), so a machine's own values do not break it.
 - **The 501 test.** "docker api: every other endpoint is 501 naming the method and the path"
-  lists endpoints that must stay 501. If you serve one of them, move it out of that test.
+  lists endpoints that must stay 501. If you serve one of them, move it out of that test. "docker
+  api: the router serves exactly the endpoints of its table" sends a request of every entry and
+  fails if one is answered as not served, or is shadowed by an earlier entry.
 - **A step that uses it**, in `native/Backend.zig` (the tests named `native docker api: ...`,
   which need user namespaces), when the endpoint touches the job: what the step sees, and that
   the step is not stored.
