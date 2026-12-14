@@ -141,12 +141,42 @@ logs show how Docker multiplexes stdout and stderr on one stream.
 
 **Endpoint:** `POST /images/{name}/push`, with `X-Registry-Auth`.
 
-**Served by:** new code in `oci/registry.zig`, which today only pulls. Pushing means:
+**Served by:** `oci/push.zig`, which makes an image the job holds into blobs and a manifest, and the
+push half of `oci/registry.zig`, which speaks the distribution protocol both ways now.
 
-- a blob upload session per layer, skipped when the registry has the blob;
-- then a manifest `PUT`.
+**Done: the push client** (`push.push`, `registry.Client.pushImage`). It is given the image's
+layers (`docker_images.Image.lowers`) and config, the target `registry/repository:tag`, the
+credentials from `X-Registry-Auth` (`registry.parseRegistryAuth`), and the base image's reference
+when known. Then:
 
-Here images get their real OCI digests.
+- **Layers.** Each layer directory becomes an OCI layer: a tar in byte order of names, overlay's
+  whiteouts as `.wh.` files and its opaque directories as `.wh..wh..opq`, owners as the image sees
+  them, file capabilities kept. Layers are **gzip-compressed**, the one compression every registry
+  and client takes.
+- **Digests, once.** The tar is hashed as it is compressed (the diff id) and the gzip stream as it
+  is written (the blob's digest), in one pass, into a blob of the store. The two digests are kept
+  beside the layer (`oci-blob`), so the next push of that layer, by any job, sends the same blob
+  without making it again.
+- **The base image** goes as the blobs it was pulled as: the pull now keeps each image's manifest
+  (`manifest.json`). A base whose blobs are gone from the store, and cannot be mounted, and are not
+  at the registry already, goes as its flattened rootfs: one layer.
+- **The protocol.** A `HEAD` per blob, and a blob the registry has is skipped. One with the base's
+  repository on the same registry is mounted (`POST ?mount=&from=`); a registry that will not mount
+  answers with an upload session, which takes it. Any other blob goes up in an upload session: one
+  `PUT ?digest=` (the default), or `PATCH`es of a set size and an empty `PUT`. Then the config,
+  then the manifest `PUT` under the tag. Its digest is the manifest's bytes' own.
+- **Auth.** The pull's challenge flow, with the scope `repository:<name>:pull,push`, and `pull` on
+  the repository a mount comes from. An identity token goes to the token realm by OAuth2's refresh
+  grant, never to the registry. Credentials go to the token service alone, and never into a log, a
+  message or the progress.
+- **Errors.** A registry's refusal is reported with the code and message of its error format
+  (`DENIED: requested access to the resource is denied`). A cancel is returned as the cancel, with
+  nothing said of a failure.
+
+**Still to do: the endpoint.** `POST /images/{name}/push` in `docker_api.zig`: find the image in
+the job's index, decode `X-Registry-Auth`, call `push.push`, and stream Docker's JSON progress
+(`registry.Progress`: `Preparing`, `Layer already exists`, `Mounted from`, `Pushing`, `Pushed`,
+then the digest line).
 
 **What it shows:** the OCI distribution protocol in both directions, and why a layer's digest, not
 its name, is what moves.
@@ -191,7 +221,7 @@ content streamed on demand.
    Dagger. There is no Dagger now. With the API off, a step's `docker` fails as it would on a
    machine with no daemon. With it on, an endpoint not built yet answers 501, naming what is
    missing. The job log should make that plain.
-3. **The image ID is the runner's own** until push (stage 3) gives real digests.
+3. **The image ID is the runner's own.** A push gives the image its real OCI digests (stage 3).
 4. **Tags are per job.** Nothing is shared across jobs or trust scopes; layers are, keyed with the
    trust scope, as the store already does.
 5. **Rootless runners** use the same design, tested once.
