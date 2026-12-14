@@ -533,9 +533,62 @@ test "a database that accepts and never answers holds up neither the job's end n
 
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
-    // Long enough that the question below, answered in milliseconds, is asked well within it on
-    // the busiest machine: the broken answer came only when the connect was given up.
-    const connect_ms = 30_000;
+    // A connect that outlasts the test: the question below is asked while it goes on, on any
+    // machine, and the writer only lets `mu` go once `close` cancels it.
+    const cfg: pg.Config = .{
+        .host = "127.0.0.1",
+        .port = listener.socket.address.getPort(),
+        .user = "u",
+        .database = "d",
+        .sslmode = .disable,
+        .connect_timeout = .fromSeconds(600),
+    };
+    var store: Store = .init(std.testing.allocator, io, cfg, null);
+    store.close_wait_ms = 300;
+    try store.startWriter();
+    defer store.close();
+
+    try store.upsertStep(.{ .job_id = 1, .number = 1, .name = "step", .status = "in_progress" });
+    // Until the writer is dialling, holding `mu`: the one row is the only reason it takes it.
+    while (store.mu.tryLock()) {
+        store.mu.unlock(io);
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    // The job's end asks what failed (`finishReporter`), before completejob: it is answered while
+    // the connect goes on. Where the answer waited on `mu`, it came only once the connect was
+    // given up, minutes on, which the bound below tells apart from the milliseconds it takes:
+    // not a time limit on the answer, which comes as soon as the task runs.
+    const Ask = struct {
+        fn run(st: *Store, done: *std.atomic.Value(bool)) void {
+            std.testing.allocator.free(st.lastError(std.testing.allocator));
+            done.store(true, .release);
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    var asking = try io.concurrent(Ask.run, .{ &store, &done });
+    var waited: u32 = 0;
+    while (!done.load(.acquire) and waited < 60_000) : (waited += 10)
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    const answered = done.load(.acquire);
+    // A broken answer is still waiting on `mu`: the dial's cancel, as `close` makes it, ends it.
+    if (!answered) if (store.writer) |*f| {
+        store.abandon.store(true, .release);
+        f.cancel(io);
+        store.writer = null;
+    };
+    asking.await(io);
+    try std.testing.expect(answered);
+    try std.testing.expectEqual(@as(u64, 0), store.failed.load(.acquire));
+    try queued.await(io);
+}
+
+test "a database that accepts and never answers is given up at the connect's deadline, and the next dial waits from its end" {
+    const io = std.testing.io;
+    const addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    // Short: what is checked is that the connect ends, and how, not how soon.
+    const connect_ms = 300;
     const cfg: pg.Config = .{
         .host = "127.0.0.1",
         .port = listener.socket.address.getPort(),
@@ -551,31 +604,10 @@ test "a database that accepts and never answers holds up neither the job's end n
 
     const started = Io.Clock.awake.now(io).toMilliseconds();
     try store.upsertStep(.{ .job_id = 1, .number = 1, .name = "step", .status = "in_progress" });
-    io.sleep(.fromMilliseconds(50), .awake) catch {};
-    // The writer is dialling, holding `mu`. The job's end asks what failed (`finishReporter`),
-    // before completejob: it is answered while the connect still goes on, not once it is given
-    // up (which the writer counts in `failed` before it lets `mu` go). Not a time limit: on a
-    // busy CI machine 100 ms was not always enough to see the answer.
-    const Ask = struct {
-        fn run(st: *Store, done: *std.atomic.Value(bool)) void {
-            std.testing.allocator.free(st.lastError(std.testing.allocator));
-            done.store(true, .release);
-        }
-    };
-    var done: std.atomic.Value(bool) = .init(false);
-    var asking = try io.concurrent(Ask.run, .{ &store, &done });
-    while (!done.load(.acquire) and store.failed.load(.acquire) == 0)
-        io.sleep(.fromMilliseconds(10), .awake) catch {};
-    // In this order: answered, and the connect not yet given up after that.
-    const asked = done.load(.acquire);
-    const answered = asked and store.failed.load(.acquire) == 0;
-
-    // The connect is given up at its deadline, where it used to wait for good.
+    // Given up at its deadline, where it used to wait for good. The bound only ends a broken run.
     var waited: u32 = 0;
-    while (store.failed.load(.acquire) == 0 and waited < 4 * connect_ms) : (waited += 10)
+    while (store.failed.load(.acquire) == 0 and waited < 120_000) : (waited += 10)
         io.sleep(.fromMilliseconds(10), .awake) catch {};
-    asking.await(io);
-    try std.testing.expect(answered);
     try std.testing.expectEqual(@as(u64, 1), store.failed.load(.acquire));
     const last = store.lastError(std.testing.allocator);
     defer std.testing.allocator.free(last);
@@ -585,5 +617,4 @@ test "a database that accepts and never answers holds up neither the job's end n
     const retry_after = store.outage.retry_after_ms;
     store.mu.unlock(io);
     try std.testing.expect(retry_after >= started + connect_ms + Outage.retry_ms);
-    try queued.await(io);
 }

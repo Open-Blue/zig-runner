@@ -744,6 +744,9 @@ test "a send that times out drops the feed and does not open it again" {
     defer j.down();
     const l = &j.l;
     defer for (&j.pending) |*p| freePending(std.testing.allocator, p);
+    // `up` saw the library's writer take nothing for a whole limit: the peer reads nothing, and so
+    // the queue stays full however long this send waits. Its own limit only says when it gives up.
+    l.socket.ws.send_wait = .fromMilliseconds(200);
     l.feedSend("a message the full queue cannot take");
     try std.testing.expect(!l.feed_open);
     try std.testing.expectEqual(@as(u32, 0), l.feed_reopened);
