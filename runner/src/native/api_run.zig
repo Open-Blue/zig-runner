@@ -169,6 +169,9 @@ pub const Runs = struct {
     }
 };
 
+/// How much of a container's stderr is read at a time.
+const stderr_buf = 32 * 1024;
+
 /// A container's run thread's stack: `sandbox.run` and the JSON of its spec, as a step's task.
 const run_stack = 4 << 20;
 
@@ -222,7 +225,10 @@ const Run = struct {
         // The helper is gone, and with it every process of the container: no writer is left.
         const one: u64 = 1;
         _ = linux.write(r.stop_fd, std.mem.asBytes(&one).ptr, @sizeOf(u64));
-        if (reader) |th| th.join() else r.drainStderr();
+        if (reader) |th| th.join() else {
+            var buf: [stderr_buf]u8 = undefined;
+            r.drainStderr(&buf);
+        }
         r.done.store(true, .release);
         const failure = ended.failure;
         if (failure.len > 0 and !ended.killed) {
@@ -248,7 +254,8 @@ const Run = struct {
     /// The container's stderr, from its FIFO, into its log, until every writer has closed it, or
     /// the helper is gone (`stop_fd`), when what is left in it is taken.
     fn readStderr(r: *Run) void {
-        var buf: [64 * 1024]u8 = undefined;
+        // One buffer for the reads and the drain: two would not fit the reader's stack.
+        var buf: [stderr_buf]u8 = undefined;
         while (true) {
             var fds = [_]linux.pollfd{
                 .{ .fd = r.stderr_fd, .events = linux.POLL.IN, .revents = 0 },
@@ -258,9 +265,9 @@ const Run = struct {
             switch (linux.errno(rc)) {
                 .SUCCESS => {},
                 .INTR => continue,
-                else => return r.drainStderr(),
+                else => return r.drainStderr(&buf),
             }
-            if (fds[1].revents != 0) return r.drainStderr();
+            if (fds[1].revents != 0) return r.drainStderr(&buf);
             if (fds[0].revents == 0) continue;
             const n = linux.read(r.stderr_fd, &buf, buf.len);
             switch (linux.errno(n)) {
@@ -275,10 +282,9 @@ const Run = struct {
     }
 
     /// What is left in the FIFO, read without waiting.
-    fn drainStderr(r: *Run) void {
-        var buf: [64 * 1024]u8 = undefined;
+    fn drainStderr(r: *Run, buf: *[stderr_buf]u8) void {
         while (true) {
-            const n = linux.read(r.stderr_fd, &buf, buf.len);
+            const n = linux.read(r.stderr_fd, buf, buf.len);
             switch (linux.errno(n)) {
                 .SUCCESS => {},
                 .INTR => continue,
