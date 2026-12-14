@@ -188,6 +188,10 @@ pub fn imageOf(
     }
     field(&h, config.workdir);
     field(&h, config.user);
+    for (config.labels) |l| {
+        field(&h, l.name);
+        field(&h, l.value);
+    }
     const id = try std.fmt.allocPrint(a, "sha256:{s}", .{&std.fmt.bytesToHex(h.finalResult(), .lower)});
     // Copied: what the build made is in its own arena, gone when it returns.
     return .{
@@ -199,6 +203,7 @@ pub fn imageOf(
             .env = try dupeAll(a, config.env),
             .workdir = try a.dupe(u8, config.workdir),
             .user = try a.dupe(u8, config.user),
+            .labels = try docker_images.dupeLabels(a, config.labels),
         },
         .lowers = try dupeAll(a, lowers),
         .base = try a.dupe(u8, base),
@@ -239,6 +244,15 @@ test "an API build's image ID is what the image is: its layers and its config" {
     try std.testing.expect(!std.mem.eql(u8, one.id, split.id));
     const moved = try imageOf(a, &.{ "/i/rootfs", "/s/1/fs" }, .{ .rootfs = "", .cmd = &.{"sh"} }, "", 1);
     try std.testing.expect(!std.mem.eql(u8, one.id, moved.id));
+    // A label is the config too, and is kept.
+    const labelled = try imageOf(a, &.{ "/s/1/fs", "/i/rootfs" }, .{
+        .rootfs = "",
+        .cmd = &.{"sh"},
+        .labels = &.{.{ .name = "team", .value = "ci" }},
+    }, "", 1);
+    try std.testing.expect(!std.mem.eql(u8, one.id, labelled.id));
+    try std.testing.expectEqualStrings("team", labelled.config.labels[0].name);
+    try std.testing.expectEqualStrings("ci", labelled.config.labels[0].value);
 }
 
 test "a build asked for while no sandbox runs is refused, and close waits for the builds inside" {

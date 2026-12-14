@@ -5,8 +5,8 @@
 //! What Docker keeps in its daemon for every user of the host, a job keeps here for itself:
 //!
 //! - **An image** is its ID, its config (what `docker run` would start: entrypoint, command, env,
-//!   working directory, user) and its layers, which are in the native layer store and shared with
-//!   every job of the same trust scope. Only the index is the job's.
+//!   working directory, user; and its labels) and its layers, which are in the native layer store
+//!   and shared with every job of the same trust scope. Only the index is the job's.
 //! - **A tag** is a name pointing at one image. Many tags may point at one image; an image with no
 //!   tag stays until it is removed by ID, as Docker's dangling images do.
 //! - **The ID** is the runner's own (`sha256:` and 64 hex digits), not Docker's: what the builder
@@ -25,6 +25,7 @@
 //! not grown without end.
 
 const std = @import("std");
+const images = @import("images.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -55,6 +56,8 @@ pub const Config = struct {
     env: []const []const u8 = &.{},
     workdir: []const u8 = "",
     user: []const u8 = "",
+    /// Its `LABEL`s, by name, each once.
+    labels: []const images.Label = &.{},
 };
 
 pub const Image = struct {
@@ -139,6 +142,7 @@ pub const Index = struct {
                     .env = try dupeAll(a, img.config.env),
                     .workdir = try a.dupe(u8, img.config.workdir),
                     .user = try a.dupe(u8, img.config.user),
+                    .labels = try dupeLabels(a, img.config.labels),
                 },
                 .lowers = try dupeAll(a, img.lowers),
                 .base = try a.dupe(u8, img.base),
@@ -289,6 +293,13 @@ pub const Index = struct {
 fn dupeAll(a: Allocator, items: []const []const u8) Allocator.Error![]const []const u8 {
     const out = try a.alloc([]const u8, items.len);
     for (items, out) |s, *d| d.* = try a.dupe(u8, s);
+    return out;
+}
+
+/// `labels` copied into `a`, names and values.
+pub fn dupeLabels(a: Allocator, labels: []const images.Label) Allocator.Error![]const images.Label {
+    const out = try a.alloc(images.Label, labels.len);
+    for (labels, out) |l, *d| d.* = .{ .name = try a.dupe(u8, l.name), .value = try a.dupe(u8, l.value) };
     return out;
 }
 

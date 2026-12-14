@@ -391,6 +391,15 @@ fn writeConfig(
         try js.objectField("WorkingDir");
         try js.write(cfg.workdir);
     }
+    if (cfg.labels.len > 0) {
+        try js.objectField("Labels");
+        try js.beginObject();
+        for (cfg.labels) |l| {
+            try js.objectField(l.name);
+            try js.write(l.value);
+        }
+        try js.endObject();
+    }
     try js.endObject();
     try js.objectField("rootfs");
     try js.beginObject();
@@ -895,9 +904,15 @@ test "native oci push: a built image on a flattened base goes up and comes back 
     defer server.stop();
     const target = try server.image(arena, "test/app:v1");
     var why: []const u8 = "";
+    const config: docker_images.Config = .{
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .cmd = &.{"/app/main"},
+        .workdir = "/app",
+        .labels = &.{.{ .name = "org.opencontainers.image.title", .value = "app" }},
+    };
     const pushed = push(arena, testing.allocator, io, store, .{
         .lowers = &.{ l2.root, l1.root, b.root },
-        .config = .{ .env = &.{"PATH=/usr/bin:/bin"}, .cmd = &.{"/app/main"}, .workdir = "/app" },
+        .config = config,
         .created_ms = 1_700_000_000_000,
     }, .{ .target = target, .ids = ownIds() }, &why) catch |e| {
         std.debug.print("push: {s}\n", .{why});
@@ -914,13 +929,19 @@ test "native oci push: a built image on a flattened base goes up and comes back 
     const Cfg = struct {
         created: []const u8,
         os: []const u8,
-        config: struct { Cmd: []const []const u8, WorkingDir: []const u8, Env: []const []const u8 },
+        config: struct {
+            Cmd: []const []const u8,
+            WorkingDir: []const u8,
+            Env: []const []const u8,
+            Labels: std.json.ArrayHashMap([]const u8),
+        },
         rootfs: struct { diff_ids: []const []const u8 },
         history: []const struct { created_by: []const u8 },
     };
     const cfg = try std.json.parseFromSliceLeaky(Cfg, arena, cfg_text, .{ .ignore_unknown_fields = true });
     try testing.expectEqualStrings("2023-11-14T22:13:20Z", cfg.created);
     try testing.expectEqualStrings("/app/main", cfg.config.Cmd[0]);
+    try testing.expectEqualStrings("app", cfg.config.Labels.map.get("org.opencontainers.image.title").?);
     try testing.expectEqual(@as(usize, 3), cfg.rootfs.diff_ids.len);
     try testing.expectEqual(@as(usize, 3), cfg.history.len);
 
@@ -934,7 +955,7 @@ test "native oci push: a built image on a flattened base goes up and comes back 
     const sessions = server.sessions.load(.acquire);
     _ = try push(arena, testing.allocator, io, store, .{
         .lowers = &.{ l2.root, l1.root, b.root },
-        .config = .{ .env = &.{"PATH=/usr/bin:/bin"}, .cmd = &.{"/app/main"}, .workdir = "/app" },
+        .config = config,
         .created_ms = 1_700_000_000_000,
     }, .{ .target = target, .ids = ownIds() }, &why);
     try testing.expectEqual(sessions, server.sessions.load(.acquire));

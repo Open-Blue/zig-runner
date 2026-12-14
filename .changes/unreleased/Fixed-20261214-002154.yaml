@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A Dockerfile''s `LABEL`s are kept in the image''s config: `docker image inspect` and `docker images` on the job''s Docker API showed `Labels: {}` for an image built with them. As in Docker, a later `LABEL` replaces an earlier one of the same name, an image has its base image''s labels (a pulled one''s, or an earlier stage''s), the config the push client sends holds them (for `docker push`, still to come), and a container started with `docker run` has its image''s labels under its own `--label`s.'
+time: 2026-12-14T00:21:54.353194-05:00

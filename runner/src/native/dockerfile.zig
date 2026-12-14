@@ -737,6 +737,8 @@ const Planner = struct {
     const State = struct {
         cfg: images.Image,
         env: std.ArrayList(Var) = .empty,
+        /// The image's labels: the base's, then each `LABEL`'s, a later one over an earlier name.
+        labels: std.ArrayList(Var) = .empty,
         args: std.ArrayList(Var) = .empty,
         workdir: []const u8 = "/",
         shell: []const []const u8 = default_shell,
@@ -781,6 +783,7 @@ const Planner = struct {
             const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
             try put(arena, &st.env, kv[0..eq], kv[eq + 1 ..]);
         }
+        for (st.cfg.labels) |l| try put(arena, &st.labels, l.name, l.value);
         if (st.cfg.workdir.len > 0) st.workdir = st.cfg.workdir;
 
         var steps: std.ArrayList(Step) = .empty;
@@ -799,7 +802,10 @@ const Planner = struct {
                     evaluated = try substitute(arena, x.text, scope);
                     for (try pairs(arena, evaluated)) |v| try put(arena, &st.env, v.name, v.value);
                 },
-                .label => evaluated = try substitute(arena, x.text, scope),
+                .label => {
+                    evaluated = try substitute(arena, x.text, scope);
+                    for (try pairs(arena, evaluated)) |v| try put(arena, &st.labels, v.name, v.value);
+                },
                 .workdir => {
                     const w = try substitute(arena, x.text, scope);
                     st.workdir = try std.fs.path.resolvePosix(arena, &.{ st.workdir, w });
@@ -884,6 +890,16 @@ const Planner = struct {
         var env_out: std.ArrayList([]const u8) = .empty;
         for (st.env.items) |v| try env_out.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ v.name, v.value }));
         st.cfg.env = env_out.items;
+        // By name, as Docker's config has them (a JSON object, its keys sorted): the same labels
+        // are the same config whatever order the instructions gave them in.
+        std.mem.sort(Var, st.labels.items, {}, struct {
+            fn lt(_: void, l: Var, r: Var) bool {
+                return std.mem.lessThan(u8, l.name, r.name);
+            }
+        }.lt);
+        const labels_out = try arena.alloc(images.Label, st.labels.items.len);
+        for (st.labels.items, labels_out) |v, *l| l.* = .{ .name = v.name, .value = v.value };
+        st.cfg.labels = labels_out;
         return .{
             .name = from.name,
             .base = base,
@@ -2375,6 +2391,43 @@ test "plan: a stage inherits the config of the one it starts from, SHELL include
     try std.testing.expectEqualStrings("/bin/bash", last.config.cmd[0]);
     try std.testing.expectEqualStrings("run it", last.config.cmd[4]);
     try std.testing.expectEqualStrings("/go/sub", last.config.workdir);
+}
+
+test "plan: LABELs in the image's config: the base's first, a later one over an earlier name" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var f: FixedBases = .{ .arena = arena, .config = .{
+        .rootfs = "",
+        .labels = &.{ .{ .name = "vendor", .value = "base" }, .{ .name = "version", .value = "0" } },
+    } };
+    var ctx: Fixed = .{};
+    const p = try planOf(arena,
+        \\FROM base AS one
+        \\ARG V=2
+        \\LABEL version=1 "description"="a tool, quoted" tag=$V
+        \\LABEL maintainer me and you
+        \\FROM one
+        \\LABEL version="3"
+    , &f, &ctx);
+    const want = [_]images.Label{
+        .{ .name = "description", .value = "a tool, quoted" },
+        .{ .name = "maintainer", .value = "me and you" },
+        .{ .name = "tag", .value = "2" },
+        .{ .name = "vendor", .value = "base" },
+        .{ .name = "version", .value = "1" },
+    };
+    // The first stage: the base image's, each LABEL's over them (its legacy form too), by name.
+    try std.testing.expectEqualDeep(@as([]const images.Label, &want), p.stages[0].config.labels);
+    // A stage from another has its labels, and its own over them.
+    const last = p.stages[1].config.labels;
+    try std.testing.expectEqual(want.len, last.len);
+    try std.testing.expectEqualStrings("version", last[4].name);
+    try std.testing.expectEqualStrings("3", last[4].value);
+    // A LABEL changes no layer but is keyed, as every config change is.
+    try std.testing.expect(p.stages[0].steps[1].op == .none);
+    const other = try planOf(arena, "FROM base AS one\nARG V=2\nLABEL version=9", &f, &ctx);
+    try std.testing.expect(!std.mem.eql(u8, &p.stages[0].steps[1].key, &other.stages[0].steps[1].key));
 }
 
 test "plan: ARG scopes: before FROM only FROM sees it, a stage redeclares it, platform arguments are the runner's" {
