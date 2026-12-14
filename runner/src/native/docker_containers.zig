@@ -51,7 +51,8 @@ pub const State = enum {
     }
 };
 
-pub const Label = struct { name: []const u8, value: []const u8 };
+/// A container's label: the same as an image's, whose labels a container's would start from.
+pub const Label = @import("images.zig").Label;
 
 /// What a container runs: decided at its create, from the request and its image, and never
 /// changed after.
@@ -975,8 +976,8 @@ fn clean(a: Allocator, text: []const u8) ![]const u8 {
 
 /// What a container of `img` asked for by `req` runs, as Docker decides it: an entrypoint of the
 /// request's replaces the image's and drops its command; a command of the request's replaces
-/// the image's; the env is the image's with the request's over it; the hostname is the given one
-/// or the container's short ID (`short_id`).
+/// the image's; the env and the labels are the image's with the request's over them; the hostname
+/// is the given one or the container's short ID (`short_id`).
 pub fn configFor(a: Allocator, req: Request, img: *const docker_images.Image, short_id: []const u8) !Config {
     const entrypoint = req.entrypoint orelse img.config.entrypoint;
     // `--entrypoint ""` is no entrypoint.
@@ -988,6 +989,9 @@ pub fn configFor(a: Allocator, req: Request, img: *const docker_images.Image, sh
     if (!hasEnv(env.items, "PATH")) try env.append(a, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
     const hostname = if (req.hostname.len > 0) req.hostname else short_id;
     if (!hasEnv(env.items, "HOSTNAME")) try env.append(a, try std.fmt.allocPrint(a, "HOSTNAME={s}", .{hostname}));
+    var labels: std.ArrayList(Label) = .empty;
+    for (img.config.labels) |l| if (!hasLabel(req.labels, l.name)) try labels.append(a, l);
+    try labels.appendSlice(a, req.labels);
     return .{
         .image = req.image,
         .image_id = img.id,
@@ -999,7 +1003,7 @@ pub fn configFor(a: Allocator, req: Request, img: *const docker_images.Image, sh
         .workdir = if (req.workdir.len > 0) req.workdir else if (img.config.workdir.len > 0) img.config.workdir else "/",
         .user = if (req.user.len > 0) req.user else img.config.user,
         .hostname = hostname,
-        .labels = req.labels,
+        .labels = labels.items,
         .auto_remove = req.auto_remove,
         .shm_size = req.shm_size,
         .stop_timeout = req.stop_timeout,
@@ -1013,6 +1017,11 @@ fn putEnv(a: Allocator, env: *std.ArrayList([]const u8), kv: []const u8) !void {
         return;
     };
     try env.append(a, kv);
+}
+
+fn hasLabel(labels: []const Label, name: []const u8) bool {
+    for (labels) |l| if (eql(l.name, name)) return true;
+    return false;
 }
 
 fn hasEnv(env: []const []const u8, name: []const u8) bool {
@@ -1097,20 +1106,33 @@ test "docker api containers: what a container may never have is 400, what is not
     _ = try parsedOk(a, "{\"Image\":\"a\",\"SomethingNew\":{\"x\":0,\"y\":[]}}");
 }
 
-test "docker api containers: entrypoint, command, env, workdir and hostname as Docker decides them" {
+test "docker api containers: entrypoint, command, env, workdir, hostname and labels as Docker decides them" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const img: docker_images.Image = .{
         .id = test_image_id,
         .created_ms = 0,
-        .config = .{ .entrypoint = &.{"/entry"}, .cmd = &.{"serve"}, .env = &.{ "PATH=/bin", "A=1" }, .workdir = "/srv" },
+        .config = .{
+            .entrypoint = &.{"/entry"},
+            .cmd = &.{"serve"},
+            .env = &.{ "PATH=/bin", "A=1" },
+            .workdir = "/srv",
+            .labels = &.{ .{ .name = "team", .value = "img" }, .{ .name = "tier", .value = "db" } },
+        },
         .lowers = &.{"/l/fs"},
     };
     const plain = try configFor(a, try parsedOk(a, "{\"Image\":\"x\"}"), &img, "abcdefabcdef");
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "/entry", "serve" }), plain.argv);
     try testing.expectEqualStrings("/srv", plain.workdir);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "PATH=/bin", "A=1", "HOSTNAME=abcdefabcdef" }), plain.env);
+    try testing.expectEqualDeep(img.config.labels, plain.labels);
+    // The image's labels, with the request's over them, as Docker merges them.
+    const labelled = try configFor(a, try parsedOk(a, "{\"Image\":\"x\",\"Labels\":{\"team\":\"ci\"}}"), &img, "abcdefabcdef");
+    try testing.expectEqualDeep(@as([]const Label, &.{
+        .{ .name = "tier", .value = "db" },
+        .{ .name = "team", .value = "ci" },
+    }), labelled.labels);
     const cmd = try configFor(a, try parsedOk(a, "{\"Image\":\"x\",\"Cmd\":[\"run\",\"it\"],\"Env\":[\"A=2\",\"UNSET\"]}"), &img, "abcdefabcdef");
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "/entry", "run", "it" }), cmd.argv);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "PATH=/bin", "A=2", "HOSTNAME=abcdefabcdef" }), cmd.env);

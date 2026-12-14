@@ -723,7 +723,8 @@ tags, submodules or LFS content, as with actions/checkout without git.
 - **`docker build`** (classic, `DOCKER_BUILDKIT=0`) is built by the runner's own Dockerfile builder,
   the one Dockerfile actions use (`native/api_build.zig`). The context is received into the job's
   directory (at most 2 GiB and 500,000 entries), unpacked by the image layers' extractor, and
-  removed after. `-t`, `-f`, `--build-arg`, `--target` and `--no-cache` work. Labels, `--platform`
+  removed after. `-t`, `-f`, `--build-arg`, `--target` and `--no-cache` work, and a Dockerfile's
+  `LABEL`s are in the image's config (`docker image inspect`). `--label`, `--platform`
   for another architecture, `--network` other than the default, and the other options the classic
   builder has are refused before the context is read. Each RUN's output streams back as the build's
   progress; layers go to the native store, keyed as a Dockerfile action's are, so a second build

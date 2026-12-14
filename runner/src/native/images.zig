@@ -30,6 +30,8 @@ pub const Image = struct {
     /// `user`, `uid`, `user:group` or `uid:gid`, as the image's `USER`; "" for root.
     user: []const u8 = "",
     healthcheck: ?health.ImageCheck = null,
+    /// The image's `LABEL`s, each name once.
+    labels: []const Label = &.{},
     /// `sha256:...`, when the configuration says which digest it was pulled as.
     digest: ?[]const u8 = null,
     /// The platform's manifest's digest, when P3's pull gave the image (`fromPulled`): what the
@@ -37,6 +39,9 @@ pub const Image = struct {
     /// is told apart by this and not by the reference (or by `digest`, an index's).
     manifest: ?[]const u8 = null,
 };
+
+/// A `LABEL` of an image: its config's `Labels`, a JSON object of strings.
+pub const Label = struct { name: []const u8, value: []const u8 };
 
 /// The entry's name in the images directory: the reference with each `/` as `+`, which no
 /// reference holds.
@@ -134,6 +139,13 @@ pub fn parseConfig(arena: Allocator, text: []const u8) !Image {
         image.env = try strings(arena, c.object.get("Env"));
         image.workdir = string(c.object.get("WorkingDir"));
         image.user = string(c.object.get("User"));
+        if (c.object.get("Labels")) |l| if (l == .object) {
+            var labels: std.ArrayList(Label) = .empty;
+            var it = l.object.iterator();
+            while (it.next()) |e| if (e.value_ptr.* == .string)
+                try labels.append(arena, .{ .name = e.key_ptr.*, .value = e.value_ptr.string });
+            image.labels = labels.items;
+        };
         if (c.object.get("Healthcheck")) |h| if (h == .object) {
             image.healthcheck = .{
                 .test_cmd = try strings(arena, h.object.get("Test")),
@@ -378,9 +390,15 @@ test "an image's configuration, from docker image inspect or an OCI configuratio
     try std.testing.expectEqual(@as(u64, 2_000_000_000), img.healthcheck.?.interval_ns);
     try std.testing.expectEqual(@as(u32, 4), img.healthcheck.?.retries);
     const oci = try parseConfig(arena, "{\"architecture\":\"amd64\",\"config\":" ++
-        "{\"Cmd\":[\"sh\"],\"Entrypoint\":null}}");
+        "{\"Cmd\":[\"sh\"],\"Entrypoint\":null,\"Labels\":{\"org.opencontainers.image.title\":" ++
+        "\"tool\",\"odd\":1}}}");
     try std.testing.expectEqualStrings("sh", oci.cmd[0]);
     try std.testing.expectEqual(@as(usize, 0), oci.entrypoint.len);
+    // The labels are the strings of its `Labels`; a value that is not one is no label.
+    try std.testing.expectEqual(@as(usize, 1), oci.labels.len);
+    try std.testing.expectEqualStrings("org.opencontainers.image.title", oci.labels[0].name);
+    try std.testing.expectEqualStrings("tool", oci.labels[0].value);
+    try std.testing.expectEqual(@as(usize, 0), img.labels.len);
     try std.testing.expectError(error.BadImageConfig, parseConfig(arena, "[1]"));
 }
 

@@ -1652,7 +1652,7 @@ fn imageInspectJson(a: Allocator, n: docker_images.Named) ![]const u8 {
             .Cmd = orNull(img.config.cmd),
             .Entrypoint = orNull(img.config.entrypoint),
             .WorkingDir = img.config.workdir,
-            .Labels = empty_object,
+            .Labels = try labelMap(a, img.config.labels),
         },
         .Architecture = archName(),
         .Os = "linux",
@@ -1672,7 +1672,7 @@ fn imageListJson(a: Allocator, all: []const docker_images.Named) ![]const u8 {
         Created: i64,
         Size: u64 = 0,
         SharedSize: i64 = -1,
-        Labels: @TypeOf(empty_object) = empty_object,
+        Labels: std.json.ArrayHashMap([]const u8),
         Containers: i64 = -1,
     };
     const out = try a.alloc(Summary, all.len);
@@ -1680,6 +1680,7 @@ fn imageListJson(a: Allocator, all: []const docker_images.Named) ![]const u8 {
         .Id = n.image.id,
         .RepoTags = n.tags,
         .Created = @divFloor(n.image.created_ms, 1000),
+        .Labels = try labelMap(a, n.image.config.labels),
     };
     return jsonLine(a, out);
 }
@@ -3035,7 +3036,15 @@ fn testImage(comptime digit: u8) docker_images.Image {
     return .{
         .id = "sha256:" ++ @as([64]u8, @splat(digit)),
         .created_ms = 1_765_000_000_123,
-        .config = .{ .cmd = &.{ "sh", "-c", "echo hi" }, .env = &.{"PATH=/usr/bin:/bin"}, .workdir = "/app" },
+        .config = .{
+            .cmd = &.{ "sh", "-c", "echo hi" },
+            .env = &.{"PATH=/usr/bin:/bin"},
+            .workdir = "/app",
+            .labels = &.{
+                .{ .name = "org.opencontainers.image.title", .value = "app" },
+                .{ .name = "maintainer", .value = "me" },
+            },
+        },
         .lowers = &.{ "/var/lib/zig-runner/native/layers/k1", "/var/lib/zig-runner/native/layers/k2" },
     };
 }
@@ -3064,6 +3073,11 @@ test "docker api: image inspect, tag, list and rmi over the job's images" {
     try testing.expectEqualStrings("/app", config.get("WorkingDir").?.string);
     try testing.expectEqual(.null, std.meta.activeTag(config.get("Entrypoint").?));
     try testing.expectEqualStrings("echo hi", config.get("Cmd").?.array.items[2].string);
+    // The image's LABELs, as an object.
+    const labels = config.get("Labels").?.object;
+    try testing.expectEqual(2, labels.count());
+    try testing.expectEqualStrings("app", labels.get("org.opencontainers.image.title").?.string);
+    try testing.expectEqualStrings("me", labels.get("maintainer").?.string);
     // Layers by their store keys' digests: no host path reaches the job.
     const layers_ = got.object.get("RootFS").?.object.get("Layers").?.array.items;
     try testing.expectEqual(2, layers_.len);
@@ -3079,6 +3093,7 @@ test "docker api: image inspect, tag, list and rmi over the job's images" {
     try expectContains(r.body, "invalid reference format");
     r = try call(f.path, a, "GET", "/images/json?manifests=1");
     try expectContains(r.body, "\"RepoTags\":[\"app:latest\",\"localhost:5000/app:v1\"]");
+    try expectContains(r.body, "\"Labels\":{\"org.opencontainers.image.title\":\"app\",\"maintainer\":\"me\"}");
     r = try call(f.path, a, "GET", "/images/json?filters=%7B%22reference%22%3A%7B%22app%22%3Atrue%7D%7D");
     try testing.expectEqual(501, r.status);
 

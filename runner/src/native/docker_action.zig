@@ -526,6 +526,7 @@ fn jobImage(arena: Allocator, x: *docker_images.Index, ref: []const u8) !?docker
             .env = try dupeAll(arena, img.config.env),
             .workdir = try arena.dupe(u8, img.config.workdir),
             .user = try arena.dupe(u8, img.config.user),
+            .labels = try docker_images.dupeLabels(arena, img.config.labels),
         },
         .id = try arena.dupe(u8, img.id),
         .layers = stack,
