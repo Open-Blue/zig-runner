@@ -367,8 +367,22 @@ pub const Kept = struct {
         text_left: usize = 0,
         current: CollectedLine = undefined,
 
-        /// The next line; its `text` is set only when it is held in memory.
+        /// The next line; its `text` is set only when it is held in memory. A cancel while the
+        /// spool is read is `error.Canceled`, here and in `writeText` and `textIs`: the file
+        /// reader gives it as `ReadFailed`, with its cause in `err`, and a caller would report a
+        /// log that could not be read.
         pub fn next(it: *Iterator) !?CollectedLine {
+            return it.nextLine() catch |e| return it.cause(e);
+        }
+
+        /// `e`, or `error.Canceled` when it is the reader's `ReadFailed` for a cancel.
+        fn cause(it: *const Iterator, e: anyerror) anyerror {
+            if (e == error.ReadFailed) if (it.reader) |r| if (r.err) |re| if (re == error.Canceled)
+                return error.Canceled;
+            return e;
+        }
+
+        fn nextLine(it: *Iterator) !?CollectedLine {
             if (it.reader) |*r| {
                 try it.skipText();
                 if (it.spool_left > 0) {
@@ -399,6 +413,10 @@ pub const Kept = struct {
 
         /// The current line's text, written to `w`.
         pub fn writeText(it: *Iterator, w: *std.Io.Writer) !void {
+            return it.writeTextOf(w) catch |e| return it.cause(e);
+        }
+
+        fn writeTextOf(it: *Iterator, w: *std.Io.Writer) !void {
             if (it.text_left == 0) return w.writeAll(it.current.text);
             // Through the reader's buffer, not `streamExact`: a file reader streams into the
             // writer's buffer, and an HTTP request's body writer has none (`broker.send`), which
@@ -416,6 +434,10 @@ pub const Kept = struct {
 
         /// Whether the current line's text is `s`.
         pub fn textIs(it: *Iterator, s: []const u8) !bool {
+            return it.textIsOf(s) catch |e| return it.cause(e);
+        }
+
+        fn textIsOf(it: *Iterator, s: []const u8) !bool {
             if (it.text_left == 0) return std.mem.eql(u8, it.current.text, s);
             if (it.text_left != s.len + 1) return false;
             return std.mem.eql(u8, try it.reader.?.interface.peek(s.len), s);
@@ -659,6 +681,44 @@ test "a spooled job's lines come back from disk, in order, with their numbers" {
     try std.testing.expectEqual(@as(u64, 1), back[1].seq);
     try std.testing.expectEqual(@as(u64, 2), back[2].seq);
     try std.testing.expectEqualStrings("two\nlines", back[2].text);
+}
+
+test "a cancel while a kept log is read from its spool is a cancel, not a log that cannot be read" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const file = try tmp.dir.createFile(io, "spool", .{ .read = true });
+    defer file.close(io);
+
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var inner: LogSink = .{ .stdout = .{ .writer = &w } };
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var spool: Spool = .{ .file = file, .io = io };
+    var sink: LogSink = .{ .collect = .{ .arena = a.allocator(), .io = io, .inner = &inner, .spool = &spool } };
+    try sink.append(1, 1, .stdout, "first");
+    try sink.append(1, 2, .stdout, "second");
+    const kept = sink.collect.kept();
+
+    const Task = struct {
+        kept: *const Kept,
+        next: anyerror!?CollectedLine = null,
+
+        fn run(t: *@This()) void {
+            // Waits until it is cancelled, then takes the cancel up again: it is pending when the
+            // spool is read, as when a job is cancelled while its log goes up.
+            std.testing.io.sleep(.fromSeconds(600), .awake) catch {};
+            std.testing.io.recancel();
+            var read_buf: [256]u8 = undefined;
+            var it = t.kept.iterate(std.testing.io, &read_buf);
+            t.next = it.next();
+        }
+    };
+    var t: Task = .{ .kept = &kept };
+    var task = try io.concurrent(Task.run, .{&t});
+    task.cancel(io);
+    try std.testing.expectError(error.Canceled, t.next);
 }
 
 test "a spool whose lines are near the cap comes back whole, headers and all" {

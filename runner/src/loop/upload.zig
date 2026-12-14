@@ -175,6 +175,8 @@ pub fn logs(
     const sizes = try c.arena.alloc(results.KeptBlob.Size, log_steps);
     const job_size: results.KeptBlob.Size =
         results.KeptBlob.count(kept, c.io, try keptBuffer(c), sizes) catch |e| blk: {
+            // A cancel is the job's end, not a log that could not be read.
+            if (e == error.Canceled) return error.Canceled;
             try logfmt.line(c.err, .err, "job_log_unreadable", "job={d} err={t} uploaded=false", .{ job.check_run_id, e });
             @memset(sizes, .{});
             break :blk .{};

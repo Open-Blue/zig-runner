@@ -117,13 +117,8 @@ pub const KeptBlob = struct {
     fn write(body: *const net_client.Body, w: *std.Io.Writer) anyerror!void {
         const b: *const KeptBlob = @fieldParentPtr("body", body);
         var it = b.kept.iterate(b.io, b.buf);
-        writeLines(b, &it, w) catch |e| {
-            // A cancel in the spool's read comes back as `ReadFailed`, with its cause in the
-            // reader: it is passed on as the cancel it is, not a failed read.
-            if (e == error.ReadFailed) if (it.reader) |r| if (r.err) |re| if (re == error.Canceled)
-                return error.Canceled;
-            return e;
-        };
+        // A cancel in the spool's read is `error.Canceled` (`Kept.Iterator`), passed on as is.
+        return writeLines(b, &it, w);
     }
 
     fn writeLines(b: *const KeptBlob, it: *Kept.Iterator, w: *std.Io.Writer) anyerror!void {
