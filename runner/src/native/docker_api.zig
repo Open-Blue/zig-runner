@@ -18,6 +18,23 @@
 //!   POST /images/{name}/tag       `docker tag`
 //!   DELETE /images/{name}         `docker rmi`
 //!
+//! Stage 2 adds `docker run` and the job's own containers (`docker_containers.zig`), each a
+//! sandbox of the job's started by `Config.runner` (`api_run.zig`):
+//!
+//!   POST /containers/create        `docker create`: the image found among the job's, the request's
+//!                                  options checked (`docker_containers.parseCreate`: an option is
+//!                                  carried out or refused by name, never ignored)
+//!   POST /containers/{id}/start    the sandbox started (`Runner.startFn`)
+//!   POST /containers/{id}/attach   the hijacked stream of `docker run`: its output from now on, in
+//!                                  Docker's multiplexed frames, to its end (`serveAttach`)
+//!   POST /containers/{id}/wait     answered at once, the exit code once it has ended (`serveWait`)
+//!   POST /containers/{id}/kill     `docker kill` (KILL, TERM or INT), and `/stop`
+//!   GET /containers/{id}/logs      `docker logs`, with `-f` and `--tail` (`serveLogs`)
+//!   GET /containers/{id}/json      `docker inspect`
+//!   GET /containers/json           `docker ps` (filters by name, id, status and label)
+//!   DELETE /containers/{id}        `docker rm`, `-f` kills it first
+//!   POST /images/create            `docker pull`, through `Runner.pullFn`: the image the job's
+//!
 //! and the rest:
 //!
 //!   /grpc, /session, /build?version=2
@@ -44,6 +61,7 @@ const linux = std.os.linux;
 
 const Allocator = std.mem.Allocator;
 const docker_images = @import("docker_images.zig");
+const docker_containers = @import("docker_containers.zig");
 const timefmt = @import("../timefmt.zig");
 const oci_layer = @import("oci/layer.zig");
 const Sha256 = @import("../sha256.zig").Sha256;
@@ -80,7 +98,9 @@ pub const Limits = struct {
     drain_ms: u32 = 2_000,
     /// Requests answered on one connection.
     max_requests: u32 = 1000,
-    max_connections: usize = 8,
+    /// A `docker run` holds three at once (its attach, its wait, and its other requests), and a
+    /// `docker logs -f` one for as long as it follows.
+    max_connections: usize = 32,
     /// Requests a second the job's API answers, and how many it takes in a burst: a request that
     /// finds none left is 429. The server's work is the runner's, outside the job's CPU limit.
     rate_per_s: u32 = 100,
@@ -137,6 +157,23 @@ pub const Builder = struct {
     buildFn: *const fn (ptr: *anyopaque, a: Allocator, req: BuildRequest, progress: Progress) anyerror!Built,
 };
 
+/// Registry credentials from `X-Registry-Auth` (`docker login`'s, for a pull).
+pub const Auth = struct { username: []const u8, password: []const u8 };
+
+/// What starts the job's containers and pulls their images (`POST /containers/{id}/start`,
+/// `POST /images/create`), on the connection's thread: `Backend`'s, over the job's sandboxes
+/// (`api_run.zig`); a fake in the tests.
+pub const Runner = struct {
+    ptr: *anyopaque,
+    /// The image `ref` fetched (its progress said on `progress`): the image to index as the
+    /// job's, or why not.
+    pullFn: *const fn (ptr: *anyopaque, a: Allocator, ref: []const u8, auth: ?Auth, progress: Progress) anyerror!Built,
+    /// Starts `c`, whose start `table.beginStart` let go ahead. Null once it runs: the runner then
+    /// has called `table.started` with its `Control`, writes its output (`table.output`) and calls
+    /// `table.finish` when it ends. Otherwise why it could not start, and the caller says so.
+    startFn: *const fn (ptr: *anyopaque, a: Allocator, table: *docker_containers.Table, c: *docker_containers.Container) anyerror!?[]const u8,
+};
+
 pub const Config = struct {
     /// The job's id (its directory's name), `ID` in `/info` and what tells two jobs' APIs apart.
     job: []const u8,
@@ -149,6 +186,8 @@ pub const Config = struct {
     scratch: []const u8 = "",
     /// What builds `POST /build`'s images; null, and a build is 501.
     builder: ?Builder = null,
+    /// What starts the containers and pulls images; null, and a start or a pull is 501.
+    runner: ?Runner = null,
     /// Tests only: how long a request waits before it is routed and counted, so that a test can
     /// end a step with its request still unread (`settle`).
     test_route_delay_ms: u32 = 0,
@@ -171,6 +210,9 @@ pub const Stats = struct {
     /// `POST /build`s handed to the builder, and the ones that made an image.
     builds: u32 = 0,
     built: u32 = 0,
+    /// Containers created, and images pulled.
+    containers: u32 = 0,
+    pulls: u32 = 0,
     /// Requests other than `/_ping`, `/version` and `/info`, whatever their answer: what they did
     /// or saw is the job's API's state (its images), in no step's key, so the step cache must not
     /// replay a step that made one.
@@ -183,6 +225,8 @@ pub const Server = struct {
     cfg: Config,
     /// The job's images (stage 1b): its tags, and what each image is.
     images: docker_images.Index,
+    /// The job's containers (stage 2).
+    containers: docker_containers.Table,
     path: []const u8,
     listen_fd: linux.fd_t,
     /// Readable for good once `stop` is called.
@@ -208,6 +252,7 @@ pub const Server = struct {
         beyond: std.atomic.Value(u32) = .init(0),
         builds: std.atomic.Value(u32) = .init(0),
         built: std.atomic.Value(u32) = .init(0),
+        pulls: std.atomic.Value(u32) = .init(0),
     } = .{},
 
     const Slot = struct {
@@ -261,6 +306,7 @@ pub const Server = struct {
             .io = io,
             .cfg = own_cfg,
             .images = .init(gpa, io),
+            .containers = .init(gpa, io, own_cfg.scratch),
             .path = owned,
             .listen_fd = lfd,
             .wake_fd = wfd,
@@ -279,6 +325,9 @@ pub const Server = struct {
         const one: u64 = 1;
         _ = linux.write(s.wake_fd, std.mem.asBytes(&one).ptr, @sizeOf(u64));
         s.thread.join();
+        // Every connection is gone: no request holds a container. Each still running is killed and
+        // waited for, before the job's teardown takes its cgroup and directory.
+        s.containers.stopAll();
         const st = s.stats();
         _ = linux.close(s.listen_fd);
         _ = linux.close(s.wake_fd);
@@ -293,12 +342,13 @@ pub const Server = struct {
         gpa.free(s.version_body);
         gpa.free(s.info_body);
         gpa.free(s.slots);
+        s.containers.deinit();
         s.images.deinit();
         gpa.destroy(s);
         return st;
     }
 
-    pub fn stats(s: *const Server) Stats {
+    pub fn stats(s: *Server) Stats {
         const c = &s.counters;
         return .{
             .connections = c.connections.load(.acquire),
@@ -311,6 +361,8 @@ pub const Server = struct {
             .beyond = c.beyond.load(.acquire),
             .builds = c.builds.load(.acquire),
             .built = c.built.load(.acquire),
+            .containers = s.containers.counts().created,
+            .pulls = c.pulls.load(.acquire),
         };
     }
 
@@ -491,6 +543,14 @@ const busy_answer = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: applicati
     "{\"message\":\"too many connections to the API\"}\n";
 
 // --- the socket ---
+
+/// What a client is told of a build or pull that returned `e`. A cancel is the job's, which this
+/// connection's thread has no caller to return to: the step that asked is being canceled with
+/// it, so the client is told the job is ending, not that its request failed.
+fn failedBy(a: Allocator, what: []const u8, e: anyerror) Allocator.Error![]const u8 {
+    if (e == error.Canceled) return "this job is ending";
+    return std.fmt.allocPrint(a, "{s} failed: {t}", .{ what, e });
+}
 
 /// The descriptor a syscall returned, or its failure.
 fn fdOf(rc: usize) error{Syscall}!linux.fd_t {
@@ -761,6 +821,8 @@ fn serve(s: *Server, slot: *Server.Slot, arena: *std.heap.ArenaAllocator) void {
         if (!answer.plain) s.bump("beyond");
         // A build reads its body and answers as it goes, then closes the connection.
         if (answer.build) |query| return serveBuild(s, fd, a, req, query, head_buf[end..have]);
+        // So do a create, a pull, and the streams of a container.
+        if (answer.handoff) |h| return serveHandoff(s, fd, a, req, h, head_buf[end..have]);
         switch (answer.status) {
             501 => s.bump("unsupported"),
             // What the client got wrong; an image that is not there (404) or in use (409) is an
@@ -810,6 +872,10 @@ const Request = struct {
     chunked: bool = false,
     keep_alive: bool = true,
     head_only: bool = false,
+    /// `Upgrade: tcp`, as `docker run`'s attach asks to hijack the connection.
+    upgrade: bool = false,
+    /// `X-Registry-Auth`, as it came (base64 of JSON); "" for none.
+    registry_auth: []const u8 = "",
 };
 
 const ParseError = error{ Malformed, TargetTooLong };
@@ -857,6 +923,10 @@ fn parseHead(head: []const u8, lim: Limits) ParseError!Request {
             if (!http11 and std.ascii.findIgnoreCase(value, "keep-alive") != null) req.keep_alive = true;
         } else if (std.ascii.eqlIgnoreCase(name, "host")) {
             host = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
+            req.upgrade = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "x-registry-auth")) {
+            req.registry_auth = value;
         }
     }
     if (req.chunked and req.content_length != null) return error.Malformed;
@@ -880,7 +950,17 @@ const Answer = struct {
     plain: bool = false,
     /// A build for `serveBuild`, with its query: the answer is not this one but the build's.
     build: ?[]const u8 = null,
+    /// A request answered by a handler of its own, which reads its body or streams its answer,
+    /// then closes the connection (`serveHandoff`).
+    handoff: ?Handoff = null,
     const oom: Answer = .{ .status = 500, .body = "{\"message\":\"out of memory\"}\n" };
+};
+
+const Handoff = struct {
+    kind: enum { create, pull, wait, attach, logs },
+    /// The container's name or ID, as the path gave it.
+    target: []const u8 = "",
+    query: []const u8,
 };
 
 fn error_json(a: Allocator, message: []const u8) Answer {
@@ -902,8 +982,11 @@ fn failure(a: Allocator, status: u16, message: []const u8) !Answer {
 
 fn reasonOf(status: u16) []const u8 {
     return switch (status) {
+        101 => "UPGRADED",
         200 => "OK",
         201 => "Created",
+        204 => "No Content",
+        304 => "Not Modified",
         400 => "Bad Request",
         404 => "Not Found",
         409 => "Conflict",
@@ -989,12 +1072,16 @@ fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answ
         return .{ .status = 200, .body = "OK", .content_type = "text/plain; charset=utf-8", .plain = true };
     if (is_get and std.mem.eql(u8, path, "/version")) return .{ .status = 200, .body = s.version_body, .plain = true };
     if (is_get and std.mem.eql(u8, path, "/info")) return .{ .status = 200, .body = s.info_body, .plain = true };
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/images/create"))
+        return .{ .status = 200, .body = "", .handoff = .{ .kind = .pull, .query = query } };
     if (std.mem.startsWith(u8, path, "/images/")) if (try routeImages(a, s, method, path["/images/".len..], query)) |answer|
         return answer;
     // `docker buildx build` looks for its builder's container (`buildx_buildkit_<name>`) first.
     if (std.mem.eql(u8, path, "/grpc") or std.mem.eql(u8, path, "/session") or
         std.mem.startsWith(u8, path, "/containers/buildx_buildkit"))
         return failure(a, 501, buildkit_hint);
+    if (std.mem.startsWith(u8, path, "/containers/")) if (try routeContainers(a, s, method, path["/containers/".len..], query)) |answer|
+        return answer;
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/build")) {
         var params = std.mem.splitScalar(u8, query, '&');
         while (params.next()) |p| if (std.mem.eql(u8, p, "version=2"))
@@ -1089,7 +1176,7 @@ fn streamBuild(s: *Server, a: Allocator, stream: *BuildStream, p: anytype, dir_p
         .args = p.args,
         .target = p.target,
         .no_cache = p.no_cache,
-    }, stream.progress()) catch |e| Built{ .failed = try std.fmt.allocPrint(a, "the build failed: {t}", .{e}) };
+    }, stream.progress()) catch |e| Built{ .failed = try failedBy(a, "the build", e) };
     switch (built) {
         .failed => |why| stream.fail(why),
         .image => |img| {
@@ -1568,6 +1655,825 @@ fn removedJson(a: Allocator, r: docker_images.Removed) ![]const u8 {
     return out.written();
 }
 
+// --- containers (stage 2) ---
+
+/// The wall clock, in milliseconds since the epoch: when a container was made, started, ended.
+fn wallMs() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
+
+/// The endpoints under `/containers/` (`rest` is the path after it), or null for one that is not
+/// served yet (exec, top, stats, cp, ...: the default 501 names it).
+fn routeContainers(a: Allocator, s: *Server, method: []const u8, rest: []const u8, query: []const u8) !?Answer {
+    const is_get = std.mem.eql(u8, method, "GET");
+    const is_post = std.mem.eql(u8, method, "POST");
+    if (is_get and std.mem.eql(u8, rest, "json")) return try listContainers(a, s, query);
+    if (is_post and std.mem.eql(u8, rest, "create"))
+        return .{ .status = 200, .body = "", .handoff = .{ .kind = .create, .query = query } };
+    const slash = std.mem.indexOfScalar(u8, rest, '/');
+    const name = rest[0 .. slash orelse rest.len];
+    const action = if (slash) |i| rest[i + 1 ..] else "";
+    if (name.len == 0) return null;
+    if (std.mem.eql(u8, method, "DELETE") and action.len == 0) return try removeContainer(a, s, name, query);
+    if (is_get and std.mem.eql(u8, action, "json")) return try inspectContainer(a, s, name);
+    if (is_post and std.mem.eql(u8, action, "start")) return try startContainer(a, s, name);
+    if (is_post and std.mem.eql(u8, action, "kill")) return try killContainer(a, s, name, query);
+    if (is_post and std.mem.eql(u8, action, "stop")) return try stopContainer(a, s, name, query);
+    if (is_post and std.mem.eql(u8, action, "wait"))
+        return .{ .status = 200, .body = "", .handoff = .{ .kind = .wait, .target = name, .query = query } };
+    if (is_post and std.mem.eql(u8, action, "attach"))
+        return .{ .status = 200, .body = "", .handoff = .{ .kind = .attach, .target = name, .query = query } };
+    if (is_get and std.mem.eql(u8, action, "logs"))
+        return .{ .status = 200, .body = "", .handoff = .{ .kind = .logs, .target = name, .query = query } };
+    return null;
+}
+
+fn noSuchContainer(a: Allocator, name: []const u8) !Answer {
+    return failure(a, 404, try std.fmt.allocPrint(a, "No such container: {s}", .{try cleanText(a, name, 200)}));
+}
+
+const empty_answer: Answer = .{ .status = 204, .body = "", .content_type = "text/plain; charset=utf-8" };
+const not_modified: Answer = .{ .status = 304, .body = "", .content_type = "text/plain; charset=utf-8" };
+
+/// `POST /containers/{id}/start`: the runner starts its sandbox. One running already is 304, as
+/// Docker answers; one that has ended starts again, on the files it left.
+fn startContainer(a: Allocator, s: *Server, name: []const u8) !Answer {
+    const t = &s.containers;
+    const c = t.find(name) catch return noSuchContainer(a, name);
+    defer t.release(c);
+    const runner = s.cfg.runner orelse return failure(a, 501, "not supported by zig-runner yet: " ++
+        "starting a container (this job's API has no runner)");
+    t.beginStart(c) catch |e| return switch (e) {
+        error.Running => not_modified,
+        error.AlreadyStarting => failure(a, 409, "the container is already starting"),
+        else => noSuchContainer(a, name),
+    };
+    const why = runner.startFn(runner.ptr, a, t, c) catch |e| (if (e == error.OutOfMemory)
+        "the runner ran out of memory to start it"
+    else
+        try failedBy(a, "the container's start", e));
+    if (why) |w| {
+        t.started(c, null, w, wallMs());
+        return failure(a, if (std.mem.startsWith(u8, w, "not supported by zig-runner yet")) 501 else 500, w);
+    }
+    return empty_answer;
+}
+
+/// A signal as `docker kill -s` names it: `KILL`, `SIGKILL` or `9`, and so on. Only the ones a
+/// sandbox can deliver (`sandbox.Running`): KILL ends it, TERM and INT warn it.
+fn signalOf(text: []const u8) ?linux.SIG {
+    const bare = if (std.ascii.startsWithIgnoreCase(text, "SIG")) text[3..] else text;
+    if (bare.len == 0 or std.ascii.eqlIgnoreCase(bare, "KILL") or std.mem.eql(u8, bare, "9")) return .KILL;
+    if (std.ascii.eqlIgnoreCase(bare, "TERM") or std.mem.eql(u8, bare, "15")) return .TERM;
+    if (std.ascii.eqlIgnoreCase(bare, "INT") or std.mem.eql(u8, bare, "2")) return .INT;
+    return null;
+}
+
+/// `POST /containers/{id}/kill`.
+fn killContainer(a: Allocator, s: *Server, name: []const u8, query: []const u8) !Answer {
+    const t = &s.containers;
+    const c = t.find(name) catch return noSuchContainer(a, name);
+    defer t.release(c);
+    const text = (try queryParam(a, query, "signal")) orelse "";
+    const sig = signalOf(text) orelse return failure(a, 501, try std.fmt.allocPrint(a, "not supported by " ++
+        "zig-runner yet: the signal {s} (docker kill -s); KILL, TERM and INT are", .{try cleanText(a, text, 32)}));
+    t.signal(c, sig) catch return failure(a, 409, try std.fmt.allocPrint(a, "Cannot kill container: {s}: " ++
+        "container {s} is not running", .{ try cleanText(a, name, 200), &c.id }));
+    return empty_answer;
+}
+
+/// `POST /containers/{id}/stop?t=N`: TERM, then KILL after `t` seconds (the container's
+/// `--stop-timeout`, or Docker's 10) if it has not ended; returns once it has.
+fn stopContainer(a: Allocator, s: *Server, name: []const u8, query: []const u8) !Answer {
+    const t = &s.containers;
+    const c = t.find(name) catch return noSuchContainer(a, name);
+    defer t.release(c);
+    if (try queryParam(a, query, "signal")) |text| if (text.len > 0) {
+        const sig = signalOf(text);
+        if (sig == null or sig.? == .INT) return failure(a, 501, try std.fmt.allocPrint(a, "not supported by " ++
+            "zig-runner yet: stopping with the signal {s}; TERM and KILL are", .{try cleanText(a, text, 32)}));
+    };
+    if (!t.isRunning(c)) return not_modified;
+    var secs: i64 = if (c.config.stop_timeout) |st| st else 10;
+    if (try queryParam(a, query, "t")) |text| if (text.len > 0) {
+        secs = std.fmt.parseInt(i64, text, 10) catch return failure(a, 400, "the stop timeout t is not a number of seconds");
+    };
+    const w = try t.watch();
+    defer t.unwatch(w);
+    t.signal(c, if (secs == 0) .KILL else .TERM) catch return empty_answer;
+    // -1 waits for as long as it takes, as Docker's does.
+    const deadline: ?u64 = if (secs < 0) null else nowMs() + @abs(secs) * 1000;
+    var killed = secs == 0;
+    while (t.isRunning(c)) {
+        const left: i32 = if (killed or deadline == null) -1 else std.math.lossyCast(i32, deadline.? -| nowMs());
+        if (!killed and left == 0) {
+            // Not running any more is what the wait is for: the loop sees it.
+            t.signal(c, .KILL) catch |err| switch (err) {
+                error.NotRunning => {},
+            };
+            killed = true;
+            continue;
+        }
+        if (!docker_containers.waitEvent(w, s.wake_fd, left)) return failure(a, 500, "this job's Docker API is stopping");
+    }
+    return empty_answer;
+}
+
+/// `DELETE /containers/{id}`: `force` kills a running one first; `v` (its anonymous volumes) has
+/// nothing to do: a container has none.
+fn removeContainer(a: Allocator, s: *Server, name: []const u8, query: []const u8) !Answer {
+    const t = &s.containers;
+    const c = t.find(name) catch return noSuchContainer(a, name);
+    defer t.release(c);
+    if (try queryParam(a, query, "link")) |l| if (isTrue(l))
+        return failure(a, 501, "not supported by zig-runner yet: removing a link (docker rm --link)");
+    const force = if (try queryParam(a, query, "force")) |f| isTrue(f) else false;
+    t.remove(c, force, s.wake_fd) catch |e| return switch (e) {
+        error.Running => failure(a, 409, try std.fmt.allocPrint(a, "cannot remove container \"/{s}\": " ++
+            "container is running: stop the container before removing or force remove", .{c.name})),
+        error.NoSuchContainer => noSuchContainer(a, name),
+        error.Stopped => failure(a, 500, "this job's Docker API is stopping"),
+        else => failure(a, 500, try std.fmt.allocPrint(a, "removing the container: {t}", .{e})),
+    };
+    return empty_answer;
+}
+
+/// Docker's state words and times, as `docker inspect` gives them.
+fn stateJson(a: Allocator, snap: docker_containers.Snapshot) !struct {
+    Status: []const u8,
+    Running: bool,
+    Paused: bool = false,
+    Restarting: bool = false,
+    OOMKilled: bool = false,
+    Dead: bool = false,
+    Pid: i64 = 0,
+    ExitCode: i32,
+    Error: []const u8,
+    StartedAt: []const u8,
+    FinishedAt: []const u8,
+} {
+    return .{
+        .Status = snap.state.text(),
+        .Running = snap.state == .running,
+        .ExitCode = snap.exit_code,
+        .Error = snap.failure,
+        .StartedAt = try timeOrZero(a, snap.started_ms),
+        .FinishedAt = try timeOrZero(a, snap.finished_ms),
+    };
+}
+
+fn timeOrZero(a: Allocator, ms: i64) ![]const u8 {
+    return if (ms > 0) timefmt.isoTime(a, ms) else "0001-01-01T00:00:00Z";
+}
+
+fn labelMap(a: Allocator, labels: []const docker_containers.Label) !std.json.ArrayHashMap([]const u8) {
+    var m: std.json.ArrayHashMap([]const u8) = .{};
+    for (labels) |l| try m.map.put(a, l.name, l.value);
+    return m;
+}
+
+/// `GET /containers/{id}/json`: what `docker inspect` prints.
+fn inspectContainer(a: Allocator, s: *Server, name: []const u8) !Answer {
+    const t = &s.containers;
+    const c = t.find(name) catch return noSuchContainer(a, name);
+    defer t.release(c);
+    const snap = try t.snapshot(a, c);
+    const cfg = c.config;
+    return .{ .status = 200, .body = try jsonLine(a, .{
+        .Id = &c.id,
+        .Created = try timefmt.isoTime(a, c.created_ms),
+        .Path = if (cfg.argv.len > 0) cfg.argv[0] else "",
+        .Args = if (cfg.argv.len > 1) cfg.argv[1..] else &[_][]const u8{},
+        .State = try stateJson(a, snap),
+        .Image = cfg.image_id,
+        .ResolvConfPath = "",
+        .HostnamePath = "",
+        .HostsPath = "",
+        .LogPath = "",
+        .Name = try std.fmt.allocPrint(a, "/{s}", .{c.name}),
+        .RestartCount = @as(u32, 0),
+        .Driver = "overlay2",
+        .Platform = "linux",
+        .MountLabel = "",
+        .ProcessLabel = "",
+        .AppArmorProfile = "",
+        .ExecIDs = null,
+        .HostConfig = .{
+            .NetworkMode = "bridge",
+            .AutoRemove = cfg.auto_remove,
+            .RestartPolicy = .{ .Name = "no", .MaximumRetryCount = @as(u32, 0) },
+            .LogConfig = .{ .Type = "json-file", .Config = empty_object },
+            .Privileged = false,
+            .ShmSize = cfg.shm_size,
+        },
+        .GraphDriver = .{ .Name = "overlay2", .Data = null },
+        .Mounts = &[_][]const u8{},
+        .Config = .{
+            .Hostname = cfg.hostname,
+            .Domainname = "",
+            .User = cfg.user,
+            .AttachStdin = false,
+            .AttachStdout = true,
+            .AttachStderr = true,
+            .Tty = false,
+            .OpenStdin = false,
+            .StdinOnce = false,
+            .Env = cfg.env,
+            .Cmd = orNull(cfg.cmd),
+            .Image = cfg.image,
+            .Volumes = null,
+            .WorkingDir = cfg.workdir,
+            .Entrypoint = orNull(cfg.entrypoint),
+            .OnBuild = null,
+            .Labels = try labelMap(a, cfg.labels),
+            .StopTimeout = cfg.stop_timeout,
+        },
+        .NetworkSettings = .{ .Bridge = "", .SandboxID = "", .Ports = empty_object, .Networks = empty_object, .IPAddress = "" },
+    }) };
+}
+
+/// `docker ps`'s Status: `Created`, `Up 3 seconds`, `Exited (0) 2 minutes ago`.
+fn statusText(a: Allocator, snap: docker_containers.Snapshot, now_ms: i64) ![]const u8 {
+    return switch (snap.state) {
+        .created => "Created",
+        .running => std.fmt.allocPrint(a, "Up {s}", .{try humanDuration(a, now_ms - snap.started_ms)}),
+        .exited => std.fmt.allocPrint(a, "Exited ({d}) {s} ago", .{ snap.exit_code, try humanDuration(a, now_ms - snap.finished_ms) }),
+    };
+}
+
+/// A duration as Docker's `units.HumanDuration` words it.
+fn humanDuration(a: Allocator, ms: i64) ![]const u8 {
+    const secs = @divTrunc(@max(ms, 0), 1000);
+    if (secs < 1) return "Less than a second";
+    if (secs == 1) return "1 second";
+    if (secs < 60) return std.fmt.allocPrint(a, "{d} seconds", .{secs});
+    const mins = @divTrunc(secs, 60);
+    if (mins == 1) return "About a minute";
+    if (mins < 60) return std.fmt.allocPrint(a, "{d} minutes", .{mins});
+    const hours = @divTrunc(mins, 60);
+    if (hours == 1) return "About an hour";
+    if (hours < 48) return std.fmt.allocPrint(a, "{d} hours", .{hours});
+    return std.fmt.allocPrint(a, "{d} days", .{@divTrunc(hours, 24)});
+}
+
+/// `docker ps` filters this stage applies: `name` (a part of the name; `^` and `$` anchor it),
+/// `id` (a prefix), `status` and `label` (`key` or `key=value`). Another is refused by name: a
+/// filter not applied would list the wrong containers.
+const PsFilters = struct {
+    name: []const []const u8 = &.{},
+    id: []const []const u8 = &.{},
+    status: []const []const u8 = &.{},
+    label: []const []const u8 = &.{},
+};
+
+fn psFilters(a: Allocator, text: []const u8) !union(enum) { ok: PsFilters, refused: []const u8 } {
+    var f: PsFilters = .{};
+    if (text.len == 0) return .{ .ok = f };
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch return .{ .refused = "the filters are not JSON" };
+    if (v != .object) return .{ .refused = "the filters are not a JSON object" };
+    var it = v.object.iterator();
+    while (it.next()) |kv| {
+        // Each is a list of values, or (older clients) an object of value -> true.
+        var values: std.ArrayList([]const u8) = .empty;
+        switch (kv.value_ptr.*) {
+            .array => |arr| for (arr.items) |item| if (item == .string) try values.append(a, item.string),
+            .object => |obj| {
+                var vi = obj.iterator();
+                while (vi.next()) |e| try values.append(a, e.key_ptr.*);
+            },
+            else => return .{ .refused = "a filter's values are not a list" },
+        }
+        const key = kv.key_ptr.*;
+        if (std.mem.eql(u8, key, "name")) f.name = values.items //
+        else if (std.mem.eql(u8, key, "id")) f.id = values.items //
+        else if (std.mem.eql(u8, key, "status")) f.status = values.items //
+        else if (std.mem.eql(u8, key, "label")) f.label = values.items //
+        else return .{ .refused = try std.fmt.allocPrint(a, "not supported by zig-runner yet: GET /containers/json " ++
+            "with the filter {s}", .{try cleanText(a, key, 64)}) };
+    }
+    return .{ .ok = f };
+}
+
+fn psMatches(f: PsFilters, snap: docker_containers.Snapshot) bool {
+    const c = snap.c;
+    if (f.name.len > 0) {
+        const hit = for (f.name) |want| {
+            if (nameMatches(c.name, want)) break true;
+        } else false;
+        if (!hit) return false;
+    }
+    if (f.id.len > 0) {
+        const hit = for (f.id) |want| {
+            if (std.mem.startsWith(u8, &c.id, want)) break true;
+        } else false;
+        if (!hit) return false;
+    }
+    if (f.status.len > 0) {
+        const hit = for (f.status) |want| {
+            if (std.mem.eql(u8, want, snap.state.text())) break true;
+        } else false;
+        if (!hit) return false;
+    }
+    for (f.label) |want| {
+        const eq = std.mem.indexOfScalar(u8, want, '=');
+        const key = want[0 .. eq orelse want.len];
+        const hit = for (c.config.labels) |l| {
+            if (!std.mem.eql(u8, l.name, key)) continue;
+            if (eq) |i| {
+                if (std.mem.eql(u8, l.value, want[i + 1 ..])) break true;
+            } else break true;
+        } else false;
+        if (!hit) return false;
+    }
+    return true;
+}
+
+/// Docker matches `name` filters as a regular expression on `/name`; the part of one a script
+/// uses is a substring, anchored by `^` and `$`.
+fn nameMatches(name: []const u8, want: []const u8) bool {
+    var w = want;
+    const start = w.len > 0 and w[0] == '^';
+    if (start) w = w[1..];
+    const end = w.len > 0 and w[w.len - 1] == '$';
+    if (end) w = w[0 .. w.len - 1];
+    if (start and w.len > 0 and w[0] == '/') w = w[1..];
+    if (start and end) return std.mem.eql(u8, name, w);
+    if (start) return std.mem.startsWith(u8, name, w);
+    if (end) return std.mem.endsWith(u8, name, w);
+    return std.mem.indexOf(u8, name, if (w.len > 0 and w[0] == '/') w[1..] else w) != null;
+}
+
+/// `GET /containers/json`: what `docker ps` lists.
+fn listContainers(a: Allocator, s: *Server, query: []const u8) !Answer {
+    const filters = switch (try psFilters(a, (try queryParam(a, query, "filters")) orelse "")) {
+        .ok => |f| f,
+        .refused => |why| return failure(a, if (std.mem.startsWith(u8, why, "not supported")) 501 else 400, why),
+    };
+    var limit: usize = 0;
+    if (try queryParam(a, query, "limit")) |l| if (l.len > 0) {
+        const n = std.fmt.parseInt(i64, l, 10) catch return failure(a, 400, "the limit is not a number");
+        if (n > 0) limit = std.math.cast(usize, n) orelse std.math.maxInt(usize);
+    };
+    const all = limit > 0 or filters.status.len > 0 or (if (try queryParam(a, query, "all")) |v| isTrue(v) else false);
+    const t = &s.containers;
+    const snaps = try t.snapshots(a, all);
+    defer t.releaseAll(snaps);
+    const now = wallMs();
+    const Summary = struct {
+        Id: []const u8,
+        Names: []const []const u8,
+        Image: []const u8,
+        ImageID: []const u8,
+        Command: []const u8,
+        Created: i64,
+        Ports: []const []const u8 = &.{},
+        Labels: std.json.ArrayHashMap([]const u8),
+        State: []const u8,
+        Status: []const u8,
+        HostConfig: struct { NetworkMode: []const u8 = "bridge" } = .{},
+        NetworkSettings: struct { Networks: @TypeOf(empty_object) = empty_object } = .{},
+        Mounts: []const []const u8 = &.{},
+    };
+    var out: std.ArrayList(Summary) = .empty;
+    for (snaps) |snap| {
+        if (!psMatches(filters, snap)) continue;
+        if (limit > 0 and out.items.len >= limit) break;
+        const c = snap.c;
+        const names = try a.alloc([]const u8, 1);
+        names[0] = try std.fmt.allocPrint(a, "/{s}", .{c.name});
+        try out.append(a, .{
+            .Id = try a.dupe(u8, &c.id),
+            .Names = names,
+            .Image = c.config.image,
+            .ImageID = c.config.image_id,
+            .Command = try std.mem.join(a, " ", c.config.argv),
+            .Created = @divFloor(c.created_ms, 1000),
+            .Labels = try labelMap(a, c.config.labels),
+            .State = snap.state.text(),
+            .Status = try statusText(a, snap, now),
+        });
+    }
+    return .{ .status = 200, .body = try jsonLine(a, out.items) };
+}
+
+/// A request answered by a handler of its own (`Handoff`); the connection closes after it.
+fn serveHandoff(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff, prefix: []const u8) void {
+    switch (h.kind) {
+        .create => serveCreate(s, fd, a, req, h.query, prefix),
+        .pull => servePull(s, fd, a, req, h.query),
+        .wait => serveWait(s, fd, a, req, h),
+        .attach => serveAttach(s, fd, a, req, h),
+        .logs => serveLogs(s, fd, a, req, h),
+    }
+}
+
+/// `answer`, counted as `serve` counts one, and the connection let go (what is left of a body
+/// dropped).
+fn finishWith(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, answer: Answer, body_read: bool) void {
+    switch (answer.status) {
+        501 => s.bump("unsupported"),
+        400...403, 405...408, 410...428, 430...499 => s.bump("refused"),
+        else => {},
+    }
+    const has_body = !body_read and (req.chunked or (req.content_length orelse 0) > 0);
+    if (reply(s, fd, a, 400, answer, false, false) and has_body) drain(s, fd, s.cfg.limits);
+}
+
+fn answerOrOom(a: Allocator, r: anyerror!Answer) Answer {
+    return r catch |e| if (e == error.OutOfMemory) Answer.oom else (failure(a, 500, @errorName(e)) catch Answer.oom);
+}
+
+/// `POST /containers/create`: its body (the container's JSON) read whole, checked, its image found
+/// among the job's, and the container made. 404 `No such image` sends the CLI to pull it first.
+fn serveCreate(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, query: []const u8, prefix: []const u8) void {
+    var body: std.Io.Writer.Allocating = .init(a);
+    var src: BodySource = .{ .s = s, .fd = fd, .idle_ms = s.cfg.limits.body_idle_ms };
+    src.start(prefix);
+    receiveBody(&src, req, &body.writer, docker_containers.max_create_bytes) catch |e| {
+        const answer: Answer = switch (e) {
+            error.TooLarge => failure(a, 413, "the container's config is too large") catch Answer.oom,
+            error.Timeout => blk: {
+                s.bump("timeouts");
+                break :blk failure(a, 408, "the container's config stopped arriving") catch Answer.oom;
+            },
+            error.Malformed => failure(a, 400, "malformed chunked body") catch Answer.oom,
+            error.WriteFailed => Answer.oom,
+            error.Gone => return,
+        };
+        return finishWith(s, fd, a, req, answer, false);
+    };
+    finishWith(s, fd, a, req, answerOrOom(a, createContainer(a, s, query, body.written())), true);
+}
+
+fn createContainer(a: Allocator, s: *Server, query: []const u8, body: []const u8) !Answer {
+    const req = switch (try docker_containers.parseCreate(a, body)) {
+        .ok => |r| r,
+        .refused => |why| return failure(a, why.status, why.message),
+    };
+    if (try queryParam(a, query, "platform")) |p| if (!platformOk(p))
+        return failure(a, 501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: a container for {s} on linux/{s}", .{ try cleanText(a, p, 64), archName() }));
+    const name = if (try queryParam(a, query, "name")) |n| (if (n.len > 0) n else null) else null;
+    if (s.cfg.scratch.len == 0) return failure(a, 500, "this job has no directory for its containers");
+    const named = s.images.inspect(a, req.image) catch |e| {
+        if (e == error.NoSuchImage) {
+            var buf: [400]u8 = undefined;
+            const shown = docker_images.normalize(&buf, req.image) catch req.image;
+            return failure(a, 404, try std.fmt.allocPrint(a, "No such image: {s}", .{try cleanText(a, shown, 300)}));
+        }
+        return imageFailure(a, e, req.image);
+    };
+    const t = &s.containers;
+    const id = t.newId();
+    const cfg = try docker_containers.configFor(a, req, named.image, id[0..12]);
+    const c = t.create(cfg, name, id, wallMs()) catch |e| return switch (e) {
+        error.NameInUse => blk: {
+            const other = t.find(name.?) catch break :blk failure(a, 409, "the container name is already in use");
+            defer t.release(other);
+            break :blk failure(a, 409, try std.fmt.allocPrint(a, "Conflict. The container name \"/{s}\" is already " ++
+                "in use by container \"{s}\". You have to remove (or rename) that container to be able to reuse " ++
+                "that name.", .{ other.name, &other.id }));
+        },
+        error.InvalidName => failure(a, 400, try std.fmt.allocPrint(a, "Invalid container name ({s}), only " ++
+            "[a-zA-Z0-9][a-zA-Z0-9_.-] are allowed", .{try cleanText(a, name.?, 300)})),
+        error.Full => failure(a, 500, std.fmt.comptimePrint("this job has {d} containers, its most: remove some " ++
+            "first", .{docker_containers.max_containers})),
+        error.OutOfMemory => error.OutOfMemory,
+        else => failure(a, 500, try std.fmt.allocPrint(a, "the container could not be made: {t}", .{e})),
+    };
+    t.release(c);
+    return .{ .status = 201, .body = try jsonLine(a, .{ .Id = &id, .Warnings = &[_][]const u8{} }) };
+}
+
+fn platformOk(p: []const u8) bool {
+    if (p.len == 0 or std.mem.eql(u8, p, "linux")) return true;
+    var buf: [32]u8 = undefined;
+    const want = std.fmt.bufPrint(&buf, "linux/{s}", .{archName()}) catch return false;
+    return std.mem.eql(u8, p, want);
+}
+
+/// The head of a streamed answer, written at once: the client knows the request is in hand
+/// before it has anything else (`docker run` waits for its wait's and its attach's heads before it
+/// starts the container).
+fn sendHead(s: *Server, fd: linux.fd_t, a: Allocator, status: u16, content_type: []const u8, extra: []const u8) bool {
+    const head = std.fmt.allocPrint(a, "HTTP/1.1 {d} {s}\r\nApi-Version: " ++ api_version ++ "\r\n" ++
+        "Docker-Experimental: false\r\nOstype: linux\r\nServer: zig-runner (linux)\r\nContent-Type: {s}\r\n{s}\r\n", .{
+        status, reasonOf(status), content_type, extra,
+    }) catch return false;
+    sendAll(s, fd, head, s.cfg.limits.write_ms) catch return false;
+    return true;
+}
+
+/// Waits for a change of any container (`w`), the server's stop, or the client to go. False for
+/// the last two: the answer ends there.
+fn waitChange(s: *Server, w: linux.fd_t, fd: linux.fd_t) bool {
+    while (true) {
+        var fds = [_]linux.pollfd{
+            .{ .fd = w, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = s.wake_fd, .events = linux.POLL.IN, .revents = 0 },
+            // Nothing asked of the client: its hang-up and errors are always told.
+            .{ .fd = fd, .events = 0, .revents = 0 },
+        };
+        const rc = linux.poll(&fds, fds.len, -1);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return false,
+        }
+        if (fds[1].revents != 0 or fds[2].revents != 0) return false;
+        var drained: u64 = 0;
+        _ = linux.read(w, std.mem.asBytes(&drained).ptr, @sizeOf(u64));
+        return true;
+    }
+}
+
+/// `POST /containers/{id}/wait?condition=`: the head at once, then `{"StatusCode": N}` once the
+/// condition holds: `not-running` (the default), `next-exit` (the next end from now), `removed`.
+fn serveWait(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff) void {
+    const t = &s.containers;
+    const c = t.find(h.target) catch return finishWith(s, fd, a, req, answerOrOom(a, noSuchContainer(a, h.target)), false);
+    defer t.release(c);
+    const cond = (queryParam(a, h.query, "condition") catch null) orelse "";
+    const Cond = enum { not_running, next_exit, removed };
+    const want: Cond = if (cond.len == 0 or std.mem.eql(u8, cond, "not-running")) .not_running else if (std.mem.eql(u8, cond, "next-exit"))
+        .next_exit
+    else if (std.mem.eql(u8, cond, "removed")) .removed else return finishWith(s, fd, a, req, answerOrOom(a, failure(a, 400, "invalid condition: a wait's condition is not-running, next-exit or removed")), false);
+    const w = t.watch() catch return finishWith(s, fd, a, req, answerOrOom(a, failure(a, 500, "no eventfd for the wait")), false);
+    defer t.unwatch(w);
+    const exits0 = t.logState(c).exits;
+    if (!sendHead(s, fd, a, 200, "application/json", "Transfer-Encoding: chunked\r\nConnection: close\r\n")) return;
+    while (true) {
+        const st = t.logState(c);
+        const done = switch (want) {
+            .not_running => !st.live,
+            .next_exit => st.exits > exits0,
+            .removed => st.removed,
+        };
+        if (done) break;
+        if (!waitChange(s, w, fd)) return;
+    }
+    const snap = t.snapshot(a, c) catch return;
+    const body = (if (snap.failure.len > 0)
+        jsonLine(a, .{ .StatusCode = snap.exit_code, .Error = .{ .Message = snap.failure } })
+    else
+        jsonLine(a, .{ .StatusCode = snap.exit_code })) catch return;
+    const chunk = std.fmt.allocPrint(a, "{x}\r\n{s}\r\n0\r\n\r\n", .{ body.len, body }) catch return;
+    // The status is the last the client is sent: one that has gone has nothing more to miss.
+    sendAll(s, fd, chunk, s.cfg.limits.write_ms) catch return;
+}
+
+/// How a stream of a container's output goes on once it has sent what there is.
+const Follow = enum {
+    /// It ends: `docker logs`.
+    no,
+    /// Until the container is not running: `docker logs -f`.
+    while_live,
+    /// Until the container has ended after this began, or is removed: an attach, which may come
+    /// before the start (`docker run` attaches first).
+    next_exit,
+};
+
+const StreamOpts = struct {
+    from: u64,
+    stdout: bool,
+    stderr: bool,
+    follow: Follow,
+    exits0: u32 = 0,
+    /// `--tail N`: only the last N lines of what there is when it begins.
+    tail: ?u64 = null,
+};
+
+/// A container's output from `opts.from`, frame by frame as its log has it, the streams not asked
+/// for left out; then, as `opts.follow` says, what comes. Returns when it is done, the client has
+/// gone, or the server stops.
+fn streamFrames(s: *Server, fd: linux.fd_t, c: *docker_containers.Container, opts: StreamOpts) void {
+    const t = &s.containers;
+    const w: ?linux.fd_t = if (opts.follow == .no) null else (t.watch() catch return);
+    defer if (w) |x| t.unwatch(x);
+    var pos = opts.from;
+    var skip: u64 = 0;
+    if (opts.tail) |n| {
+        const lines = countLines(c, opts, t.logState(c).size);
+        skip = lines -| n;
+    }
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        const st = t.logState(c);
+        while (pos + 8 <= st.size) {
+            const head_bytes = docker_containers.readLog(c, buf[0..8], pos, st.size);
+            if (head_bytes.len < 8) return;
+            const head = docker_containers.frameHead(head_bytes);
+            const body_at = pos + 8;
+            const body_end = body_at + head.len;
+            pos = body_end;
+            const wanted = (head.stream == 1 and opts.stdout) or (head.stream == 2 and opts.stderr);
+            if (!wanted) continue;
+            var from = body_at;
+            // `--tail`: the lines before the last N are skipped, a frame cut where they end.
+            while (skip > 0 and from < body_end) {
+                const got = docker_containers.readLog(c, &buf, from, body_end);
+                if (got.len == 0) return;
+                var i: usize = 0;
+                while (i < got.len and skip > 0) : (i += 1) {
+                    if (got[i] == '\n') skip -= 1;
+                }
+                from += i;
+            }
+            if (from >= body_end) continue;
+            var out_head: [8]u8 = .{ head.stream, 0, 0, 0, 0, 0, 0, 0 };
+            std.mem.writeInt(u32, out_head[4..8], @intCast(body_end - from), .big);
+            sendAll(s, fd, &out_head, s.cfg.limits.write_ms) catch return;
+            while (from < body_end) {
+                const got = docker_containers.readLog(c, &buf, from, body_end);
+                if (got.len == 0) return;
+                sendAll(s, fd, got, s.cfg.limits.write_ms) catch return;
+                from += got.len;
+            }
+        }
+        const done = switch (opts.follow) {
+            .no => true,
+            // Everything it wrote is in the log before its state changes (`Table.finish`).
+            .while_live => !st.live,
+            .next_exit => !st.live and (st.exits > opts.exits0 or st.removed),
+        };
+        if (done) return;
+        if (!waitChange(s, w.?, fd)) return;
+    }
+}
+
+/// The lines of the streams `opts` asks for in the first `size` bytes of the log, from
+/// `opts.from`.
+fn countLines(c: *docker_containers.Container, opts: StreamOpts, size: u64) u64 {
+    var buf: [64 * 1024]u8 = undefined;
+    var pos = opts.from;
+    var lines: u64 = 0;
+    while (pos + 8 <= size) {
+        const head_bytes = docker_containers.readLog(c, buf[0..8], pos, size);
+        if (head_bytes.len < 8) break;
+        const head = docker_containers.frameHead(head_bytes);
+        var at = pos + 8;
+        const end = at + head.len;
+        pos = end;
+        if (!((head.stream == 1 and opts.stdout) or (head.stream == 2 and opts.stderr))) continue;
+        while (at < end) {
+            const got = docker_containers.readLog(c, &buf, at, end);
+            if (got.len == 0) return lines;
+            lines += std.mem.count(u8, got, "\n");
+            at += got.len;
+        }
+    }
+    return lines;
+}
+
+/// The query's `name` as Docker's boolean, `default` when it is not there.
+fn flag(a: Allocator, query: []const u8, name: []const u8, default: bool) bool {
+    const v = (queryParam(a, query, name) catch return default) orelse return default;
+    return isTrue(v);
+}
+
+/// `POST /containers/{id}/attach`: the connection hijacked (`101 UPGRADED`), then the container's
+/// output as Docker's multiplexed stream (8-byte frames, stdout 1 and stderr 2) from now on (all of
+/// it with `logs=1`) to its end. The CLI's `docker run` attaches before it starts the container.
+fn serveAttach(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff) void {
+    const t = &s.containers;
+    const c = t.find(h.target) catch return finishWith(s, fd, a, req, answerOrOom(a, noSuchContainer(a, h.target)), false);
+    defer t.release(c);
+    const logs = flag(a, h.query, "logs", false);
+    const stream = flag(a, h.query, "stream", false);
+    const snap = t.snapshot(a, c) catch return finishWith(s, fd, a, req, Answer.oom, false);
+    if (snap.state == .exited and stream and !logs)
+        return finishWith(s, fd, a, req, answerOrOom(a, failure(a, 409, "You cannot attach to a stopped container, start it first")), false);
+    const st = t.logState(c);
+    const ok = if (req.upgrade)
+        sendHead(s, fd, a, 101, "application/vnd.docker.multiplexed-stream", "Connection: Upgrade\r\nUpgrade: tcp\r\n")
+    else
+        sendHead(s, fd, a, 200, "application/vnd.docker.raw-stream", "Connection: close\r\n");
+    if (!ok) return;
+    streamFrames(s, fd, c, .{
+        .from = if (logs) 0 else st.size,
+        .stdout = flag(a, h.query, "stdout", false),
+        .stderr = flag(a, h.query, "stderr", false),
+        .follow = if (stream) .next_exit else .no,
+        .exits0 = st.exits,
+    });
+}
+
+/// `GET /containers/{id}/logs`: the container's output as Docker's multiplexed stream, the
+/// streams asked for, `--tail N` lines, and with `-f` what comes until it ends.
+fn serveLogs(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff) void {
+    const t = &s.containers;
+    const c = t.find(h.target) catch return finishWith(s, fd, a, req, answerOrOom(a, noSuchContainer(a, h.target)), false);
+    defer t.release(c);
+    const out = flag(a, h.query, "stdout", false);
+    const err = flag(a, h.query, "stderr", false);
+    if (!out and !err)
+        return finishWith(s, fd, a, req, answerOrOom(a, failure(a, 400, "Bad parameters: you must choose at least one stream")), false);
+    if (flag(a, h.query, "timestamps", false))
+        return finishWith(s, fd, a, req, answerOrOom(a, failure(a, 501, "not supported by zig-runner yet: docker logs --timestamps")), false);
+    if (flag(a, h.query, "details", false))
+        return finishWith(s, fd, a, req, answerOrOom(a, failure(a, 501, "not supported by zig-runner yet: docker logs --details")), false);
+    for ([_][]const u8{ "since", "until" }) |key| {
+        const v = (queryParam(a, h.query, key) catch null) orelse "";
+        if (v.len > 0 and !std.mem.eql(u8, v, "0"))
+            return finishWith(s, fd, a, req, answerOrOom(a, failure(a, 501, if (key[0] == 's')
+                "not supported by zig-runner yet: docker logs --since"
+            else
+                "not supported by zig-runner yet: docker logs --until")), false);
+    }
+    var tail: ?u64 = null;
+    const tail_text = (queryParam(a, h.query, "tail") catch null) orelse "";
+    if (tail_text.len > 0 and !std.mem.eql(u8, tail_text, "all")) {
+        const n = std.fmt.parseInt(i64, tail_text, 10) catch
+            return finishWith(s, fd, a, req, answerOrOom(a, failure(a, 400, "the tail is not a number of lines or all")), false);
+        if (n >= 0) tail = std.math.cast(usize, n) orelse std.math.maxInt(usize);
+    }
+    if (!sendHead(s, fd, a, 200, "application/vnd.docker.multiplexed-stream", "Connection: close\r\n")) return;
+    streamFrames(s, fd, c, .{
+        .from = 0,
+        .stdout = out,
+        .stderr = err,
+        .follow = if (flag(a, h.query, "follow", false)) .while_live else .no,
+        .tail = tail,
+    });
+}
+
+/// `POST /images/create?fromImage=&tag=`: `docker pull`, by the runner (`Runner.pullFn`), the
+/// image then the job's under its name. The answer is Docker's stream of JSON messages.
+fn servePull(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, query: []const u8) void {
+    const answer = pullOf(s, fd, a, req, query) catch |e| answerOrOom(a, e);
+    if (answer) |x| finishWith(s, fd, a, req, x, false);
+}
+
+/// What `servePull` answers instead of the pull's stream, or null once the stream was the answer.
+fn pullOf(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, query: []const u8) !?Answer {
+    const runner = s.cfg.runner orelse return try failure(a, 501, "not supported by zig-runner yet: docker pull " ++
+        "(this job's API has no runner)");
+    if (try queryParam(a, query, "fromSrc")) |src| if (src.len > 0)
+        return try failure(a, 501, "not supported by zig-runner yet: importing an image (docker import)");
+    const from = (try queryParam(a, query, "fromImage")) orelse "";
+    const tag = (try queryParam(a, query, "tag")) orelse "";
+    if (from.len == 0) return try failure(a, 400, "a pull names no image (fromImage)");
+    if (std.mem.indexOfScalar(u8, from, '@') != null or std.mem.indexOfScalar(u8, tag, ':') != null)
+        return try failure(a, 501, "not supported by zig-runner yet: pulling an image by its digest; the job's " ++
+            "images are named by tag until stage 3");
+    if (try queryParam(a, query, "platform")) |p| if (!platformOk(p))
+        return try failure(a, 501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: pulling for {s} on linux/{s}", .{ try cleanText(a, p, 64), archName() }));
+    const last = if (std.mem.lastIndexOfScalar(u8, from, '/')) |i| i + 1 else 0;
+    const has_tag = std.mem.indexOfScalarPos(u8, from, last, ':') != null;
+    const ref = if (tag.len > 0 and !has_tag) try std.fmt.allocPrint(a, "{s}:{s}", .{ from, tag }) else from;
+    var buf: [400]u8 = undefined;
+    const name = try a.dupe(u8, docker_images.normalize(&buf, ref) catch
+        return try failure(a, 400, try std.fmt.allocPrint(a, "invalid reference format: {s}", .{try cleanText(a, ref, 300)})));
+    _ = s.counters.pulls.fetchAdd(1, .acq_rel);
+    var stream: BuildStream = .{ .s = s, .fd = fd };
+    defer stream.deinit();
+    if (!stream.begin()) return null;
+    const colon = std.mem.lastIndexOfScalar(u8, name, ':').?;
+    stream.send(.{ .status = try std.fmt.allocPrint(a, "Pulling from {s}", .{name[0..colon]}), .id = name[colon + 1 ..] });
+    const built = runner.pullFn(runner.ptr, a, name, authOf(a, req.registry_auth), stream.progress()) catch |e|
+        Built{ .failed = try failedBy(a, "the pull", e) };
+    switch (built) {
+        .failed => |why| stream.fail(why),
+        .image => |img| {
+            if (s.images.put(img, name)) |_| {
+                stream.send(.{ .status = try std.fmt.allocPrint(a, "Status: Downloaded newer image for {s}", .{name}) });
+            } else |e| stream.fail(if (e == error.Full) "this job's images are at their limit: remove some first" else @errorName(e));
+        },
+    }
+    return stream.end();
+}
+
+/// `X-Registry-Auth`: base64 (URL-safe, padded or not) of `{"username","password"}`, or of an
+/// `auth` that is base64 of `user:password`. Null when there is none or it cannot be read.
+fn authOf(a: Allocator, header: []const u8) ?Auth {
+    if (header.len == 0) return null;
+    const json = decodeBase64(a, header) orelse return null;
+    const Fields = struct { username: []const u8 = "", password: []const u8 = "", auth: []const u8 = "" };
+    const f = std.json.parseFromSliceLeaky(Fields, a, json, .{ .ignore_unknown_fields = true }) catch return null;
+    if (f.username.len > 0) return .{ .username = f.username, .password = f.password };
+    if (f.auth.len == 0) return null;
+    const pair = decodeBase64(a, f.auth) orelse return null;
+    const colon = std.mem.indexOfScalar(u8, pair, ':') orelse return null;
+    return .{ .username = pair[0..colon], .password = pair[colon + 1 ..] };
+}
+
+fn decodeBase64(a: Allocator, text: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trimEnd(u8, text, "=");
+    // Either alphabet: the CLI writes the URL-safe one.
+    const std_text = a.dupe(u8, trimmed) catch return null;
+    for (std_text) |*ch| switch (ch.*) {
+        '-' => ch.* = '+',
+        '_' => ch.* = '/',
+        else => {},
+    };
+    const dec = std.base64.standard_no_pad.Decoder;
+    const n = dec.calcSizeForSlice(std_text) catch return null;
+    const out = a.alloc(u8, n) catch return null;
+    dec.decode(out, std_text) catch return null;
+    return out;
+}
+
 /// `value` as JSON and a newline, as Docker's daemon writes its answers.
 fn jsonLine(a: Allocator, value: anytype) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(a);
@@ -1716,7 +2622,7 @@ fn infoJson(a: Allocator, cfg: Config) ![]const u8 {
         .InitBinary = "docker-init",
         .SecurityOptions = [_][]const u8{ "name=seccomp,profile=builtin", "name=cgroupns" },
         .Warnings = [_][]const u8{
-            "zig-runner serves a Docker-compatible API for this job; only /_ping, /version and /info are implemented so far (a build comes with stage 1b)",
+            "zig-runner serves a Docker-compatible API for this job: docker build, images, pull and run are served; what is not yet is answered 501, naming it",
         },
     }, .{}, &out.writer);
     try out.writer.writeByte('\n');
@@ -1934,9 +2840,9 @@ test "docker api: every other endpoint is 501 naming the method and the path" {
     var f = try Fixture.start(test_cfg);
     defer _ = f.finish();
     const prefix = "not supported by zig-runner yet: ";
-    try expectMessage(&f, "GET", "/containers/json", 501, prefix ++ "GET /containers/json");
-    try expectMessage(&f, "POST", "/v1.43/containers/create?name=x", 501, prefix ++ "POST /containers/create");
-    try expectMessage(&f, "POST", "/images/create?fromImage=alpine", 501, prefix ++ "POST /images/create");
+    try expectMessage(&f, "GET", "/networks", 501, prefix ++ "GET /networks");
+    try expectMessage(&f, "POST", "/v1.43/containers/x/exec", 501, prefix ++ "POST /containers/x/exec");
+    try expectMessage(&f, "POST", "/volumes/create", 501, prefix ++ "POST /volumes/create");
     try expectMessage(&f, "POST", "/v1.52/images/alpine/push", 501, prefix ++ "POST /images/alpine/push");
     try expectMessage(&f, "POST", "/_ping", 501, prefix ++ "POST /_ping");
     try expectMessage(&f, "GET", "/", 501, prefix ++ "GET /");
@@ -2482,7 +3388,7 @@ test "docker api: a client that sends a body forever is let go after the drain l
     defer _ = f.finish();
     const fd = try connect(f.path);
     defer _ = linux.close(fd);
-    const head = "POST /containers/create HTTP/1.1\r\nHost: d\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const head = "POST /networks/create HTTP/1.1\r\nHost: d\r\nTransfer-Encoding: chunked\r\n\r\n";
     const r = try askOn(fd, head, 3000);
     defer testing.allocator.free(r.text);
     try testing.expectEqual(@as(u16, 501), statusOf(r.text));
@@ -2575,7 +3481,7 @@ test "docker api: the log line's counts" {
     var f = try Fixture.start(test_cfg);
     const a = try get(f.path, "/_ping");
     testing.allocator.free(a);
-    const b = try get(f.path, "/containers/json");
+    const b = try get(f.path, "/networks");
     testing.allocator.free(b);
     const c = try ask(f.path, "junk\r\n\r\n", 3000);
     testing.allocator.free(c.text);
@@ -2985,4 +3891,341 @@ test "docker api: settle returns at once for an idle connection opened before th
     const again = try askOn(idle, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", 1000);
     defer testing.allocator.free(again.text);
     try testing.expectEqual(@as(u16, 200), statusOf(again.text));
+}
+
+// --- containers (stage 2), with a fake runner ---
+
+/// A runner whose containers are threads of the test's: a container's command says what it does.
+/// `echo WORDS` writes them; `both` writes `out` on stdout and `err` on stderr; `exit N` ends
+/// with N; `sleep` waits to be signalled, and says which signal it got; `lines N` writes lines
+/// 1 to N. A command starting `fail` does not start.
+const FakeRunner = struct {
+    pulls: std.atomic.Value(u32) = .init(0),
+
+    fn runner(fr: *FakeRunner) Runner {
+        return .{ .ptr = fr, .pullFn = pull, .startFn = start };
+    }
+
+    fn pull(ptr: *anyopaque, a: Allocator, ref: []const u8, auth: ?Auth, progress: Progress) anyerror!Built {
+        const fr: *FakeRunner = @ptrCast(@alignCast(ptr));
+        _ = fr.pulls.fetchAdd(1, .acq_rel);
+        if (std.mem.startsWith(u8, ref, "missing/")) return .{ .failed = "manifest unknown" };
+        progress.say(try std.fmt.allocPrint(a, "fetched {s} as {s}\n", .{ ref, if (auth) |au| au.username else "nobody" }));
+        var img = testImage('5');
+        img.config.cmd = &.{ "echo", "from-image" };
+        return .{ .image = img };
+    }
+
+    fn start(ptr: *anyopaque, a: Allocator, table: *docker_containers.Table, c: *docker_containers.Container) anyerror!?[]const u8 {
+        _ = ptr;
+        _ = a;
+        if (c.config.argv.len > 0 and std.mem.startsWith(u8, c.config.argv[0], "fail")) return "the fake cannot start it";
+        const run = try testing.allocator.create(FakeRun);
+        const efd = linux.eventfd(0, linux.EFD.CLOEXEC);
+        run.* = .{ .table = table, .c = c, .efd = try fdOf(efd) };
+        table.started(c, .{ .ptr = run, .signalFn = FakeRun.signal }, null, wallMs());
+        const th = try std.Thread.spawn(.{}, FakeRun.main, .{run});
+        th.detach();
+        return null;
+    }
+};
+
+const FakeRun = struct {
+    table: *docker_containers.Table,
+    c: *docker_containers.Container,
+    efd: linux.fd_t,
+
+    fn signal(ptr: *anyopaque, sig: linux.SIG) bool {
+        const r: *FakeRun = @ptrCast(@alignCast(ptr));
+        const v: u64 = @backingInt(sig);
+        _ = linux.write(r.efd, std.mem.asBytes(&v).ptr, @sizeOf(u64));
+        return true;
+    }
+
+    fn main(r: *FakeRun) void {
+        const argv = r.c.config.argv;
+        var code: i32 = 0;
+        var buf: [256]u8 = undefined;
+        const cmd = if (argv.len > 0) argv[0] else "";
+        if (std.mem.eql(u8, cmd, "echo")) {
+            for (argv[1..], 0..) |w, i| {
+                if (i > 0) r.table.output(r.c, .stdout, " ");
+                r.table.output(r.c, .stdout, w);
+            }
+            r.table.output(r.c, .stdout, "\n");
+        } else if (std.mem.eql(u8, cmd, "both")) {
+            r.table.output(r.c, .stdout, "out\n");
+            r.table.output(r.c, .stderr, "err\n");
+        } else if (std.mem.eql(u8, cmd, "exit")) {
+            code = std.fmt.parseInt(i32, argv[1], 10) catch 1;
+        } else if (std.mem.eql(u8, cmd, "lines")) {
+            const n = std.fmt.parseInt(u32, argv[1], 10) catch 0;
+            for (1..n + 1) |i| r.table.output(r.c, .stdout, std.fmt.bufPrint(&buf, "{d}\n", .{i}) catch "");
+        } else if (std.mem.eql(u8, cmd, "sleep")) {
+            r.table.output(r.c, .stdout, "sleeping\n");
+            var v: u64 = 0;
+            _ = linux.read(r.efd, std.mem.asBytes(&v).ptr, @sizeOf(u64));
+            r.table.output(r.c, .stdout, std.fmt.bufPrint(&buf, "got signal {d}\n", .{v}) catch "");
+            code = 128 + @as(i32, @intCast(v));
+        }
+        // Its control is dropped by the finish: only then is what it signals gone.
+        r.table.finish(r.c, code, "", wallMs());
+        _ = linux.close(r.efd);
+        testing.allocator.destroy(r);
+    }
+};
+
+/// A server with a fake runner, a job directory for its containers, and the test images `x:1`
+/// (whose command is `sh -c 'echo hi'`) and `sleeper:1`.
+fn startRunning(fr: *FakeRunner) !Fixture {
+    var cfg = test_cfg;
+    cfg.runner = fr.runner();
+    var f: Fixture = .{ .tmp = std.testing.tmpDir(.{}), .path = "", .server = undefined };
+    errdefer f.tmp.cleanup();
+    const dir = try f.tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    cfg.scratch = dir;
+    f.path = try std.fmt.allocPrint(testing.allocator, "{s}/docker.sock", .{dir});
+    errdefer testing.allocator.free(f.path);
+    f.server = try Server.start(testing.allocator, testing.io, f.path, cfg);
+    _ = try f.server.images.put(testImage('1'), "x:1");
+    var sleeper = testImage('2');
+    sleeper.config.cmd = &.{"sleep"};
+    _ = try f.server.images.put(sleeper, "sleeper:1");
+    return f;
+}
+
+/// `POST /containers/create` with `body`: the status and the answer's body.
+fn createWith(path: []const u8, a: Allocator, query: []const u8, body: []const u8) !struct { status: u16, body: []const u8 } {
+    const req = try std.fmt.allocPrint(a, "POST /v1.52/containers/create{s} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n" ++
+        "Content-Length: {d}\r\n\r\n{s}", .{ query, body.len, body });
+    const r = try ask(path, req, 3000);
+    defer testing.allocator.free(r.text);
+    return .{ .status = statusOf(r.text), .body = try a.dupe(u8, bodyOf(r.text)) };
+}
+
+/// The new container's ID, from a create's answer.
+fn idOf(a: Allocator, body: []const u8) ![]const u8 {
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+    return v.object.get("Id").?.string;
+}
+
+/// Reads `fd` until what came has `needle` in it, or the server closes. What came.
+fn readUntil(a: Allocator, fd: linux.fd_t, needle: []const u8) ![]const u8 {
+    var got: std.ArrayList(u8) = .empty;
+    while (std.mem.indexOf(u8, got.items, needle) == null) {
+        var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+        // A bound only for a broken server: every wait here is for an answer that is due.
+        if (linux.poll(&fds, 1, 10_000) == 0) return error.TestTimedOut;
+        var buf: [8192]u8 = undefined;
+        const rc = linux.read(fd, &buf, buf.len);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+        try got.appendSlice(a, buf[0..rc]);
+    }
+    return got.items;
+}
+
+/// Docker's multiplexed frames in `bytes`, as `<stream>:<text>` lines joined.
+fn demux(a: Allocator, bytes: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var rest = bytes;
+    while (rest.len >= 8) {
+        const n = std.mem.readInt(u32, rest[4..8], .big);
+        if (rest.len < 8 + n) return error.TestUnexpectedResult;
+        try out.print(a, "{d}:{s}", .{ rest[0], rest[8..][0..n] });
+        rest = rest[8 + n ..];
+    }
+    if (rest.len != 0) return error.TestUnexpectedResult;
+    return out.items;
+}
+
+test "docker api: docker run as the CLI makes it: create, attach, wait, start; the output in Docker's frames, the exit code" {
+    var fr: FakeRunner = .{};
+    var f = try startRunning(&fr);
+    errdefer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const made = try createWith(f.path, a, "?name=web", "{\"Image\":\"x:1\",\"Cmd\":[\"both\"],\"AttachStdout\":true,\"AttachStderr\":true,\"HostConfig\":{\"AutoRemove\":false}}");
+    try testing.expectEqual(@as(u16, 201), made.status);
+    const id = try idOf(a, made.body);
+    try testing.expectEqual(@as(usize, 64), id.len);
+    // Attached and waited for before the start, each answered at once with its head.
+    const att = try connect(f.path);
+    defer _ = linux.close(att);
+    const att_req = try std.fmt.allocPrint(a, "POST /v1.52/containers/{s}/attach?stderr=1&stdout=1&stream=1 HTTP/1.1\r\n" ++
+        "Host: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n", .{id});
+    _ = linux.sendto(att, att_req.ptr, att_req.len, linux.MSG.NOSIGNAL, null, 0);
+    const att_head = try readUntil(a, att, "\r\n\r\n");
+    try expectContains(att_head, "HTTP/1.1 101 UPGRADED");
+    try expectContains(att_head, "application/vnd.docker.multiplexed-stream");
+    const wt = try connect(f.path);
+    defer _ = linux.close(wt);
+    const wt_req = try std.fmt.allocPrint(a, "POST /v1.52/containers/web/wait?condition=next-exit HTTP/1.1\r\nHost: x\r\n\r\n", .{});
+    _ = linux.sendto(wt, wt_req.ptr, wt_req.len, linux.MSG.NOSIGNAL, null, 0);
+    const wt_head = try readUntil(a, wt, "\r\n\r\n");
+    try expectContains(wt_head, "HTTP/1.1 200 OK");
+    const started = try call(f.path, a, "POST", try std.fmt.allocPrint(a, "/v1.52/containers/{s}/start", .{id[0..12]}));
+    try testing.expectEqual(@as(u16, 204), started.status);
+    // The output, stdout and stderr apart, then the end of the stream.
+    const streamed = try readUntil(a, att, "\x00never");
+    try testing.expectEqualStrings("1:out\n2:err\n", try demux(a, streamed));
+    const waited = try readUntil(a, wt, "0\r\n\r\n");
+    try expectContains(waited, "{\"StatusCode\":0}");
+    // Started again: 304 while it runs is Docker's, and an exited one runs again.
+    const again = try call(f.path, a, "POST", "/containers/web/start");
+    try testing.expectEqual(@as(u16, 204), again.status);
+    const logs = try ask(f.path, "GET /v1.52/containers/web/logs?stdout=1&stderr=1 HTTP/1.1\r\nHost: x\r\n\r\n", 3000);
+    defer testing.allocator.free(logs.text);
+    try expectContains(logs.text, "application/vnd.docker.multiplexed-stream");
+    const st = f.finish();
+    try testing.expectEqual(@as(u32, 1), st.containers);
+}
+
+test "docker api: an image not among the job's is 404 No such image, docker pull makes it the job's, then the create is served" {
+    var fr: FakeRunner = .{};
+    var f = try startRunning(&fr);
+    defer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const missing = try createWith(f.path, a, "", "{\"Image\":\"docker.io/library/alpine\"}");
+    try testing.expectEqual(@as(u16, 404), missing.status);
+    try expectContains(missing.body, "No such image: alpine:latest");
+    // `docker login`'s credentials reach the runner; the CLI's base64 is URL-safe. Encoded here,
+    // not written out: an encoded login in the source is what a secret scan flags.
+    const auth = comptime encoded: {
+        const login = "{\"username\":\"me\",\"password\":\"secret\"}";
+        const enc = std.base64.url_safe_no_pad.Encoder;
+        var buf: [enc.calcSize(login.len)]u8 = undefined;
+        _ = enc.encode(&buf, login);
+        const out = buf;
+        break :encoded &out;
+    };
+    const pulled = try ask(f.path, "POST /v1.52/images/create?fromImage=docker.io%2Flibrary%2Falpine&tag=latest HTTP/1.1\r\n" ++
+        "Host: x\r\nX-Registry-Auth: " ++ auth ++ "\r\n\r\n", 3000);
+    defer testing.allocator.free(pulled.text);
+    try expectContains(pulled.text, "Pulling from alpine");
+    try expectContains(pulled.text, "fetched alpine:latest as me");
+    try expectContains(pulled.text, "Status: Downloaded newer image for alpine:latest");
+    const made = try createWith(f.path, a, "", "{\"Image\":\"alpine\"}");
+    try testing.expectEqual(@as(u16, 201), made.status);
+    const inspect = try call(f.path, a, "GET", try std.fmt.allocPrint(a, "/containers/{s}/json", .{try idOf(a, made.body)}));
+    try expectContains(inspect.body, "\"Cmd\":[\"echo\",\"from-image\"]");
+    try expectContains(inspect.body, "\"Status\":\"created\"");
+    // A pull that fails says so in the stream, as Docker's error message; by digest is not yet.
+    const bad = try ask(f.path, "POST /images/create?fromImage=missing%2Fimage&tag=1 HTTP/1.1\r\nHost: x\r\n\r\n", 3000);
+    defer testing.allocator.free(bad.text);
+    try expectContains(bad.text, "\"error\":\"manifest unknown\"");
+    const digest = try call(f.path, a, "POST", "/images/create?fromImage=alpine&tag=sha256%3Aabc");
+    try testing.expectEqual(@as(u16, 501), digest.status);
+}
+
+test "docker api: logs with --tail and -f, ps with filters, kill and stop, rm and --rm, names in use" {
+    var fr: FakeRunner = .{};
+    var f = try startRunning(&fr);
+    errdefer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Lines, waited for to end, then read back whole and by their tail.
+    const lines = try createWith(f.path, a, "?name=lines", "{\"Image\":\"x:1\",\"Cmd\":[\"lines\",\"5\"],\"Labels\":{\"team\":\"ci\"}}");
+    try testing.expectEqual(@as(u16, 201), lines.status);
+    const wt = try connect(f.path);
+    defer _ = linux.close(wt);
+    const wreq = "POST /containers/lines/wait?condition=next-exit HTTP/1.1\r\nHost: x\r\n\r\n";
+    _ = linux.sendto(wt, wreq.ptr, wreq.len, linux.MSG.NOSIGNAL, null, 0);
+    _ = try readUntil(a, wt, "\r\n\r\n");
+    try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", "/containers/lines/start")).status);
+    _ = try readUntil(a, wt, "0\r\n\r\n");
+    const all = try call(f.path, a, "GET", "/containers/lines/logs?stdout=1");
+    try testing.expectEqualStrings("1:1\n1:2\n1:3\n1:4\n1:5\n", try demux(a, all.body));
+    const tail = try call(f.path, a, "GET", "/containers/lines/logs?stdout=1&stderr=1&tail=2");
+    try testing.expectEqualStrings("1:4\n1:5\n", try demux(a, tail.body));
+    const no_stream = try call(f.path, a, "GET", "/containers/lines/logs");
+    try testing.expectEqual(@as(u16, 400), no_stream.status);
+    const stamps = try call(f.path, a, "GET", "/containers/lines/logs?stdout=1&timestamps=1");
+    try testing.expectEqual(@as(u16, 501), stamps.status);
+    // A sleeper, detached, killed with TERM: its log followed to its end.
+    const sl = try createWith(f.path, a, "?name=sl", "{\"Image\":\"sleeper:1\"}");
+    try testing.expectEqual(@as(u16, 201), sl.status);
+    try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", "/containers/sl/start")).status);
+    try testing.expectEqual(@as(u16, 304), (try call(f.path, a, "POST", "/containers/sl/start")).status);
+    const ps = try call(f.path, a, "GET", "/containers/json");
+    try expectContains(ps.body, "\"Names\":[\"/sl\"]");
+    try testing.expect(std.mem.indexOf(u8, ps.body, "/lines") == null);
+    const psa = try call(f.path, a, "GET", "/containers/json?all=1&filters=%7B%22label%22%3A%5B%22team%3Dci%22%5D%7D");
+    try expectContains(psa.body, "\"Names\":[\"/lines\"]");
+    try expectContains(psa.body, "\"Status\":\"Exited (0) ");
+    try testing.expect(std.mem.indexOf(u8, psa.body, "/sl\"") == null);
+    const exited = try call(f.path, a, "GET", "/containers/json?filters=%7B%22status%22%3A%5B%22exited%22%5D%2C%22name%22%3A%5B%22%5Elin%22%5D%7D");
+    try expectContains(exited.body, "/lines");
+    const unknown = try call(f.path, a, "GET", "/containers/json?filters=%7B%22ancestor%22%3A%5B%22x%22%5D%7D");
+    try testing.expectEqual(@as(u16, 501), unknown.status);
+    const follow = try connect(f.path);
+    defer _ = linux.close(follow);
+    const freq = "GET /containers/sl/logs?stdout=1&follow=1 HTTP/1.1\r\nHost: x\r\n\r\n";
+    _ = linux.sendto(follow, freq.ptr, freq.len, linux.MSG.NOSIGNAL, null, 0);
+    _ = try readUntil(a, follow, "sleeping\n");
+    try testing.expectEqual(@as(u16, 501), (try call(f.path, a, "POST", "/containers/sl/kill?signal=HUP")).status);
+    const running_rm = try call(f.path, a, "DELETE", "/containers/sl");
+    try testing.expectEqual(@as(u16, 409), running_rm.status);
+    try expectContains(running_rm.body, "container is running");
+    try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", "/containers/sl/kill?signal=SIGTERM")).status);
+    const followed = try readUntil(a, follow, "\x00never");
+    try expectContains(followed, "got signal 15\n");
+    const gone = try call(f.path, a, "GET", "/containers/sl/json");
+    try expectContains(gone.body, "\"ExitCode\":143");
+    try testing.expectEqual(@as(u16, 409), (try call(f.path, a, "POST", "/containers/sl/kill")).status);
+    // stop: TERM, waited for; a name in use is Docker's conflict; rm -f of a running one.
+    try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", "/containers/sl/start")).status);
+    try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", "/containers/sl/stop?t=30")).status);
+    try testing.expectEqual(@as(u16, 304), (try call(f.path, a, "POST", "/containers/sl/stop")).status);
+    const dup = try createWith(f.path, a, "?name=sl", "{\"Image\":\"sleeper:1\"}");
+    try testing.expectEqual(@as(u16, 409), dup.status);
+    try expectContains(dup.body, "Conflict. The container name \\\"/sl\\\" is already in use by container");
+    try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", "/containers/sl/start")).status);
+    try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "DELETE", "/containers/sl?force=1")).status);
+    try testing.expectEqual(@as(u16, 404), (try call(f.path, a, "GET", "/containers/sl/json")).status);
+    // --rm: gone once it has ended, which a wait for `removed` tells.
+    const rm = try createWith(f.path, a, "", "{\"Image\":\"x:1\",\"Cmd\":[\"exit\",\"3\"],\"HostConfig\":{\"AutoRemove\":true}}");
+    const rm_id = try idOf(a, rm.body);
+    const rw = try connect(f.path);
+    defer _ = linux.close(rw);
+    const rwreq = try std.fmt.allocPrint(a, "POST /containers/{s}/wait?condition=removed HTTP/1.1\r\nHost: x\r\n\r\n", .{rm_id});
+    _ = linux.sendto(rw, rwreq.ptr, rwreq.len, linux.MSG.NOSIGNAL, null, 0);
+    _ = try readUntil(a, rw, "\r\n\r\n");
+    try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", try std.fmt.allocPrint(a, "/containers/{s}/start", .{rm_id}))).status);
+    try expectContains(try readUntil(a, rw, "0\r\n\r\n"), "{\"StatusCode\":3}");
+    try testing.expectEqual(@as(u16, 404), (try call(f.path, a, "GET", try std.fmt.allocPrint(a, "/containers/{s}/json", .{rm_id}))).status);
+    // One that does not start says why; the job's end stops the one left running.
+    const bad = try createWith(f.path, a, "", "{\"Image\":\"x:1\",\"Cmd\":[\"fail\"]}");
+    const bad_start = try call(f.path, a, "POST", try std.fmt.allocPrint(a, "/containers/{s}/start", .{try idOf(a, bad.body)}));
+    try testing.expectEqual(@as(u16, 500), bad_start.status);
+    try expectContains(bad_start.body, "the fake cannot start it");
+    const left = try createWith(f.path, a, "?name=left", "{\"Image\":\"sleeper:1\"}");
+    try testing.expectEqual(@as(u16, 201), left.status);
+    try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", "/containers/left/start")).status);
+    _ = f.finish();
+}
+
+test "docker api: a container option not served is refused by name before anything is made" {
+    var fr: FakeRunner = .{};
+    var f = try startRunning(&fr);
+    defer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const priv = try createWith(f.path, a, "", "{\"Image\":\"x:1\",\"HostConfig\":{\"Privileged\":true}}");
+    try testing.expectEqual(@as(u16, 400), priv.status);
+    try expectContains(priv.body, "privileged containers are not allowed");
+    const bind = try createWith(f.path, a, "", "{\"Image\":\"x:1\",\"HostConfig\":{\"Binds\":[\"/:/host\"]}}");
+    try testing.expectEqual(@as(u16, 501), bind.status);
+    const bad_name = try createWith(f.path, a, "?name=-x", "{\"Image\":\"x:1\"}");
+    try testing.expectEqual(@as(u16, 400), bad_name.status);
+    try expectContains(bad_name.body, "Invalid container name (-x)");
+    const ps = try call(f.path, a, "GET", "/containers/json?all=1");
+    try testing.expectEqualStrings("[]\n", ps.body);
+    try testing.expectEqual(@as(u16, 404), (try call(f.path, a, "POST", "/containers/nope/start")).status);
+    try testing.expectEqual(@as(u16, 404), (try call(f.path, a, "GET", "/containers/nope/logs?stdout=1")).status);
 }

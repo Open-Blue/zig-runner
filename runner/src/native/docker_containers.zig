@@ -1,0 +1,1158 @@
+//! The containers a job's Docker API knows (`docker_api.zig`, stage 2 of docs/docker-api.md):
+//! what `docker create` and `docker run` made, for `docker start`, `wait`, `kill`, `logs`, `ps`,
+//! `inspect` and `rm`.
+//!
+//! What Docker's daemon keeps for every container of the host, a job keeps here for itself:
+//!
+//! - **A container** is its ID (64 hex digits, random, as Docker's), its name, what it runs
+//!   (`Config`: its image's layers and command, its env, working directory and user, decided once
+//!   at its create), its state (created, running, exited) and its output.
+//! - **Its output** is a file in its directory in the job's (`C<n>/log`), written as Docker's
+//!   multiplexed stream: each piece of stdout or stderr behind an 8-byte header that says which
+//!   and how long (`frame`). `docker logs` and `docker attach` read it back from where they start;
+//!   the file is the stream, so a client gets the bytes as written. It is bounded
+//!   (`max_log_bytes`): what a container writes past it is dropped, and said once.
+//! - **Running it** is not this file's: a `Runner` (`api_run.zig`, the job's sandboxes) starts it
+//!   and hands back a `Control` to signal it, writes its output here (`Table.output`) and says how
+//!   it ended (`Table.finish`).
+//!
+//! Every container is counted (`refs`): the table holds one while it is listed, a run holds one
+//! while it runs, and each request that uses it holds one, so a `docker rm` during a `docker logs
+//! -f` frees nothing the stream reads. A change of any container (output, state, removal) wakes
+//! every request that waits on one (`Table.watch`), and each looks again at what it waits for.
+//!
+//! Nothing here is shared between jobs, and it all goes with the job's API (`Table.stopAll`):
+//! every container still running is killed, and waited for, before the job's teardown goes on.
+
+const std = @import("std");
+const linux = std.os.linux;
+
+const Allocator = std.mem.Allocator;
+const docker_images = @import("docker_images.zig");
+const Store = @import("Store.zig");
+
+/// The most containers a job keeps at once, running or not: one more is refused until some are
+/// removed.
+pub const max_containers = 256;
+/// The most of a container's output kept: past it, what it writes is dropped, and said once.
+pub const max_log_bytes: u64 = 256 << 20;
+/// A request's body, a create's JSON: Docker's own are a few KB.
+pub const max_create_bytes = 1 << 20;
+
+pub const Stream = enum(u8) { stdout = 1, stderr = 2 };
+
+pub const State = enum {
+    created,
+    running,
+    exited,
+
+    pub fn text(s: State) []const u8 {
+        return @tagName(s);
+    }
+};
+
+pub const Label = struct { name: []const u8, value: []const u8 };
+
+/// What a container runs: decided at its create, from the request and its image, and never
+/// changed after.
+pub const Config = struct {
+    /// The image as the request named it (`Config.Image`, what `docker ps` shows), and the one it
+    /// is.
+    image: []const u8,
+    image_id: []const u8,
+    /// Its image's layers, top first.
+    lowers: []const []const u8,
+    /// Its entrypoint and command, as Docker decides them (`docker run --entrypoint`, and the
+    /// command after the image), and the two together: its PID 1's argv.
+    entrypoint: []const []const u8,
+    cmd: []const []const u8,
+    argv: []const []const u8,
+    /// `NAME=value`: the image's, then the request's, each name once.
+    env: []const []const u8,
+    workdir: []const u8,
+    /// As the request or the image's `USER` gives it; "" for root.
+    user: []const u8,
+    hostname: []const u8,
+    labels: []const Label,
+    /// `docker run --rm`: removed once it has ended.
+    auto_remove: bool,
+    /// `/dev/shm`'s size in bytes (`--shm-size`); 0 for the sandbox's default.
+    shm_size: u64,
+    /// `--stop-timeout`, in seconds: how long `docker stop` waits before it kills.
+    stop_timeout: ?u32,
+};
+
+/// What signals a running container, the `Runner`'s: `.KILL` ends it and every process of it at
+/// once, `.TERM` and `.INT` warn it. False when nothing ran to be signalled.
+pub const Control = struct {
+    ptr: *anyopaque,
+    signalFn: *const fn (ptr: *anyopaque, sig: linux.SIG) bool,
+
+    pub fn signal(c: Control, sig: linux.SIG) bool {
+        return c.signalFn(c.ptr, sig);
+    }
+};
+
+pub const Container = struct {
+    table: *Table,
+    arena: std.heap.ArenaAllocator,
+    id: [64]u8,
+    /// Without Docker's leading `/`.
+    name: []const u8,
+    /// Its directory in the job's: `<scratch>/C<n>` (`dir`).
+    n: u32,
+    dir: []const u8,
+    created_ms: i64,
+    config: Config,
+    log_fd: linux.fd_t,
+
+    // Under the table's lock from here.
+    state: State = .created,
+    /// A start is under way (`Table.beginStart`): another is refused, and its state is not yet
+    /// `running`.
+    starting: bool = false,
+    started_ms: i64 = 0,
+    finished_ms: i64 = 0,
+    exit_code: i32 = 0,
+    /// Why its sandbox failed, when it did (Docker's `State.Error`).
+    failure: []const u8 = "",
+    /// How many times it has ended: a `wait?condition=next-exit` waits for one more.
+    exits: u32 = 0,
+    log_size: u64 = 0,
+    log_full: bool = false,
+    control: ?Control = null,
+    /// Out of the table: a `docker rm`, or `--rm` once it ended. Found by nothing.
+    removed: bool = false,
+    refs: u32 = 1,
+
+    pub fn shortId(c: *const Container) []const u8 {
+        return c.id[0..12];
+    }
+};
+
+/// What `Table.snapshot` copies of a container for one answer: its state as it was.
+pub const Snapshot = struct {
+    c: *Container,
+    state: State,
+    started_ms: i64,
+    finished_ms: i64,
+    exit_code: i32,
+    failure: []const u8,
+    restarting: bool = false,
+};
+
+pub const Error = error{
+    NoSuchContainer,
+    /// A name already taken (`docker create --name`), or a request that the state refuses.
+    NameInUse,
+    Running,
+    NotRunning,
+    AlreadyStarting,
+    Full,
+    InvalidName,
+} || Allocator.Error;
+
+pub const Table = struct {
+    gpa: Allocator,
+    io: std.Io,
+    /// The job's directory: each container's is made in it.
+    scratch: []const u8,
+    mu: std.Io.Mutex = .init,
+    list: std.ArrayList(*Container) = .empty,
+    /// Every waiting request's eventfd (`watch`).
+    watchers: std.ArrayList(linux.fd_t) = .empty,
+    next_n: u32 = 0,
+    /// Runs under way: a start begun and not yet finished (`stopAll` waits for none).
+    runs: u32 = 0,
+    /// Every container ever created, for `Stats`.
+    created: u32 = 0,
+
+    pub fn init(gpa: Allocator, io: std.Io, scratch: []const u8) Table {
+        return .{ .gpa = gpa, .io = io, .scratch = scratch };
+    }
+
+    /// Frees every container. `stopAll` first: nothing runs, and no request holds one.
+    pub fn deinit(t: *Table) void {
+        for (t.list.items) |c| t.free(c);
+        t.list.deinit(t.gpa);
+        t.watchers.deinit(t.gpa);
+    }
+
+    fn lock(t: *Table) void {
+        t.mu.lockUncancelable(t.io);
+    }
+
+    fn unlock(t: *Table) void {
+        t.mu.unlock(t.io);
+    }
+
+    /// Wakes every request that waits on a container: something changed. Under the lock.
+    fn notify(t: *Table) void {
+        const one: u64 = 1;
+        for (t.watchers.items) |fd| _ = linux.write(fd, std.mem.asBytes(&one).ptr, @sizeOf(u64));
+    }
+
+    /// An eventfd that is readable after any container changed, from now on; `unwatch` it.
+    pub fn watch(t: *Table) !linux.fd_t {
+        const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        const fd = std.math.cast(linux.fd_t, rc) orelse return error.SystemResources;
+        if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
+        t.lock();
+        defer t.unlock();
+        t.watchers.append(t.gpa, fd) catch |e| {
+            _ = linux.close(fd);
+            return e;
+        };
+        return fd;
+    }
+
+    pub fn unwatch(t: *Table, fd: linux.fd_t) void {
+        t.lock();
+        for (t.watchers.items, 0..) |w, i| if (w == fd) {
+            _ = t.watchers.swapRemove(i);
+            break;
+        };
+        t.unlock();
+        _ = linux.close(fd);
+    }
+
+    /// A container's ID: 32 random bytes in hex, as Docker's.
+    pub fn newId(t: *Table) [64]u8 {
+        var raw: [32]u8 = undefined;
+        t.io.random(&raw);
+        return std.fmt.bytesToHex(raw, .lower);
+    }
+
+    /// A new container `id` (`newId`) of `cfg` (copied) named `name` (one is made when null): its
+    /// directory and its empty log made. Returned with a reference of the caller's (`release`).
+    pub fn create(t: *Table, cfg: Config, name: ?[]const u8, id: [64]u8, now_ms: i64) !*Container {
+        if (name) |n| if (!validName(n)) return error.InvalidName;
+        t.lock();
+        const n = blk: {
+            defer t.unlock();
+            if (t.list.items.len >= max_containers) return error.Full;
+            if (name) |want| for (t.list.items) |c| if (std.mem.eql(u8, c.name, trimSlash(want))) return error.NameInUse;
+            t.next_n += 1;
+            break :blk t.next_n;
+        };
+        const c = try t.gpa.create(Container);
+        errdefer t.gpa.destroy(c);
+        c.* = .{
+            .table = t,
+            .arena = .init(t.gpa),
+            .id = id,
+            .name = "",
+            .n = n,
+            .dir = "",
+            .created_ms = now_ms,
+            .config = undefined,
+            .log_fd = -1,
+        };
+        errdefer c.arena.deinit();
+        const a = c.arena.allocator();
+        c.name = if (name) |want| try a.dupe(u8, trimSlash(want)) else try std.fmt.allocPrint(a, "zr_{s}", .{id[0..12]});
+        c.dir = try std.fmt.allocPrint(a, "{s}/C{d}", .{ t.scratch, n });
+        c.config = try copyConfig(a, cfg);
+        const cwd = std.Io.Dir.cwd();
+        try cwd.createDirPath(t.io, c.dir);
+        errdefer Store.removeTree(a, t.io, c.dir);
+        const log_path = try std.fmt.allocPrintSentinel(a, "{s}/log", .{c.dir}, 0);
+        const rc = linux.open(log_path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
+        if (linux.errno(rc) != .SUCCESS) return error.LogFailed;
+        c.log_fd = std.math.cast(linux.fd_t, rc) orelse return error.LogFailed;
+        errdefer _ = linux.close(c.log_fd);
+        t.lock();
+        defer t.unlock();
+        // Checked again: another create may have taken the name meanwhile.
+        if (t.list.items.len >= max_containers) return error.Full;
+        for (t.list.items) |o| if (std.mem.eql(u8, o.name, c.name)) return error.NameInUse;
+        try t.list.append(t.gpa, c);
+        t.created += 1;
+        // The table's, and the caller's.
+        c.refs = 2;
+        t.notify();
+        return c;
+    }
+
+    /// The container `name` names: its ID, its name (with or without `/`), or a prefix of one ID,
+    /// as Docker looks one up. With a reference of the caller's (`release`).
+    pub fn find(t: *Table, name: []const u8) Error!*Container {
+        t.lock();
+        defer t.unlock();
+        const c = try t.findLocked(name);
+        c.refs += 1;
+        return c;
+    }
+
+    fn findLocked(t: *Table, name: []const u8) Error!*Container {
+        if (name.len == 0) return error.NoSuchContainer;
+        for (t.list.items) |c| if (std.mem.eql(u8, &c.id, name)) return c;
+        const bare = trimSlash(name);
+        for (t.list.items) |c| if (std.mem.eql(u8, c.name, bare)) return c;
+        for (name) |ch| if (!std.ascii.isHex(ch)) return error.NoSuchContainer;
+        var found: ?*Container = null;
+        for (t.list.items) |c| if (std.mem.startsWith(u8, &c.id, name)) {
+            // Docker's own word for a prefix of two: no such container, by that prefix alone.
+            if (found != null) return error.NoSuchContainer;
+            found = c;
+        };
+        return found orelse error.NoSuchContainer;
+    }
+
+    /// Lets go of a reference: the last of a removed container frees it.
+    pub fn release(t: *Table, c: *Container) void {
+        t.lock();
+        c.refs -= 1;
+        const gone = c.refs == 0;
+        t.unlock();
+        if (gone) t.free(c);
+    }
+
+    fn free(t: *Table, c: *Container) void {
+        if (c.log_fd >= 0) _ = linux.close(c.log_fd);
+        c.arena.deinit();
+        t.gpa.destroy(c);
+    }
+
+    /// Its state now, copied into `a`.
+    pub fn snapshot(t: *Table, a: Allocator, c: *Container) !Snapshot {
+        t.lock();
+        defer t.unlock();
+        return t.snapshotLocked(a, c);
+    }
+
+    fn snapshotLocked(t: *Table, a: Allocator, c: *Container) !Snapshot {
+        _ = t;
+        return .{
+            .c = c,
+            .state = c.state,
+            .started_ms = c.started_ms,
+            .finished_ms = c.finished_ms,
+            .exit_code = c.exit_code,
+            .failure = try a.dupe(u8, c.failure),
+        };
+    }
+
+    /// Every container listed (`all`) or the running ones, newest first, each with a reference of
+    /// the caller's (`releaseAll`).
+    pub fn snapshots(t: *Table, a: Allocator, all: bool) ![]Snapshot {
+        t.lock();
+        defer t.unlock();
+        var out: std.ArrayList(Snapshot) = .empty;
+        var i = t.list.items.len;
+        while (i > 0) {
+            i -= 1;
+            const c = t.list.items[i];
+            if (!all and c.state != .running) continue;
+            try out.append(a, try t.snapshotLocked(a, c));
+            c.refs += 1;
+        }
+        return out.items;
+    }
+
+    pub fn releaseAll(t: *Table, list: []const Snapshot) void {
+        for (list) |s| t.release(s.c);
+    }
+
+    /// A start may go ahead: the container is not running nor starting. A run is counted from
+    /// here (`started`, `finish`), with a reference of its own.
+    pub fn beginStart(t: *Table, c: *Container) Error!void {
+        t.lock();
+        defer t.unlock();
+        if (c.removed) return error.NoSuchContainer;
+        if (c.starting) return error.AlreadyStarting;
+        if (c.state == .running) return error.Running;
+        c.starting = true;
+        c.refs += 1;
+        t.runs += 1;
+    }
+
+    /// The start begun by `beginStart` has the container running (`control` signals it), or did
+    /// not get it to run (`why`).
+    pub fn started(t: *Table, c: *Container, control: ?Control, why: ?[]const u8, now_ms: i64) void {
+        t.lock();
+        c.starting = false;
+        if (control) |ctl| {
+            c.state = .running;
+            c.control = ctl;
+            c.started_ms = now_ms;
+            c.failure = "";
+            t.notify();
+            t.unlock();
+            return;
+        }
+        c.failure = c.arena.allocator().dupe(u8, why orelse "it did not start") catch "it did not start";
+        t.runs -= 1;
+        t.notify();
+        t.unlock();
+        t.release(c);
+    }
+
+    /// A piece of the container's output, appended to its log as one frame of Docker's stream.
+    /// Past `max_log_bytes` it is dropped, and the log says so once.
+    pub fn output(t: *Table, c: *Container, stream: Stream, bytes: []const u8) void {
+        if (bytes.len == 0) return;
+        t.lock();
+        defer t.unlock();
+        if (c.log_full) return;
+        const max_frame = std.math.maxInt(u32);
+        var rest = bytes;
+        while (rest.len > 0) {
+            const piece = rest[0..@min(rest.len, max_frame)];
+            rest = rest[piece.len..];
+            if (c.log_size + 8 + piece.len > max_log_bytes) {
+                c.log_full = true;
+                const note = std.fmt.comptimePrint("zig-runner: this container's output past {d} MiB is not kept\n", .{max_log_bytes >> 20});
+                _ = writeFrame(c, .stderr, note);
+                break;
+            }
+            if (!writeFrame(c, stream, piece)) {
+                c.log_full = true;
+                break;
+            }
+        }
+        t.notify();
+    }
+
+    /// The container's run has ended: with `code`, and `failure` when its sandbox failed. Its
+    /// control is dropped, and with `--rm` it is removed. Its run's reference goes: the run
+    /// touches it no more.
+    pub fn finish(t: *Table, c: *Container, code: i32, failure: []const u8, now_ms: i64) void {
+        t.lock();
+        c.state = .exited;
+        c.control = null;
+        c.exit_code = code;
+        c.finished_ms = now_ms;
+        c.exits += 1;
+        c.failure = c.arena.allocator().dupe(u8, failure) catch "";
+        t.runs -= 1;
+        const drop = c.config.auto_remove and !c.removed;
+        if (drop) t.unlistLocked(c);
+        t.notify();
+        t.unlock();
+        if (drop) {
+            t.removeDir(c);
+            t.release(c);
+        }
+        t.release(c);
+    }
+
+    /// Sends `sig` to a running container (`Control`). `error.NotRunning` when it is not.
+    pub fn signal(t: *Table, c: *Container, sig: linux.SIG) error{NotRunning}!void {
+        t.lock();
+        defer t.unlock();
+        const ctl = c.control orelse return error.NotRunning;
+        if (c.state != .running) return error.NotRunning;
+        if (!ctl.signal(sig)) return error.NotRunning;
+    }
+
+    /// Whether it is running, or about to be.
+    pub fn isRunning(t: *Table, c: *Container) bool {
+        t.lock();
+        defer t.unlock();
+        return c.state == .running or c.starting;
+    }
+
+    /// `docker rm`: out of the table and its directory removed. A running one is refused, or
+    /// killed and waited for when `force`d; `wake_fd` (the server's stop) ends that wait.
+    pub fn remove(t: *Table, c: *Container, force: bool, wake_fd: linux.fd_t) !void {
+        {
+            t.lock();
+            defer t.unlock();
+            if (c.removed) return error.NoSuchContainer;
+            if ((c.state == .running or c.starting) and !force) return error.Running;
+        }
+        if (force) try t.killAndWait(c, wake_fd);
+        t.lock();
+        if (c.removed) {
+            t.unlock();
+            return error.NoSuchContainer;
+        }
+        t.unlistLocked(c);
+        t.notify();
+        t.unlock();
+        t.removeDir(c);
+        t.release(c);
+    }
+
+    /// Kills the container if it runs (or is starting), and returns once it has ended.
+    fn killAndWait(t: *Table, c: *Container, wake_fd: linux.fd_t) !void {
+        const w = try t.watch();
+        defer t.unwatch(w);
+        while (true) {
+            t.lock();
+            const busy = c.state == .running or c.starting;
+            if (c.control) |ctl| if (c.state == .running) {
+                _ = ctl.signal(.KILL);
+            };
+            t.unlock();
+            if (!busy) return;
+            if (!waitEvent(w, wake_fd, -1)) return error.Stopped;
+        }
+    }
+
+    /// Takes `c` out of the list, and drops the table's reference to it in the caller's
+    /// `release` that follows. Under the lock.
+    fn unlistLocked(t: *Table, c: *Container) void {
+        c.removed = true;
+        for (t.list.items, 0..) |o, i| if (o == c) {
+            _ = t.list.orderedRemove(i);
+            break;
+        };
+    }
+
+    fn removeDir(t: *Table, c: *Container) void {
+        var arena: std.heap.ArenaAllocator = .init(t.gpa);
+        defer arena.deinit();
+        Store.removeTree(arena.allocator(), t.io, c.dir);
+    }
+
+    /// Kills every container still running and waits for every run to end: the job's end. No
+    /// request is served any more (the server's threads are joined first).
+    pub fn stopAll(t: *Table) void {
+        const w = t.watch() catch {
+            // No eventfd: the runs are looked at again every few milliseconds instead.
+            t.stopAllPolling();
+            return;
+        };
+        defer t.unwatch(w);
+        while (true) {
+            t.lock();
+            for (t.list.items) |c| if (c.control) |ctl| {
+                if (c.state == .running) _ = ctl.signal(.KILL);
+            };
+            const left = t.runs;
+            t.unlock();
+            if (left == 0) return;
+            _ = waitEvent(w, -1, 50);
+        }
+    }
+
+    fn stopAllPolling(t: *Table) void {
+        while (true) {
+            t.lock();
+            for (t.list.items) |c| if (c.control) |ctl| {
+                if (c.state == .running) _ = ctl.signal(.KILL);
+            };
+            const left = t.runs;
+            t.unlock();
+            if (left == 0) return;
+            _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
+        }
+    }
+
+    /// The log's size and whether it can grow: what a reader may read now, and whether to wait
+    /// for more.
+    pub fn logState(t: *Table, c: *Container) struct { size: u64, live: bool, removed: bool, exits: u32 } {
+        t.lock();
+        defer t.unlock();
+        return .{ .size = c.log_size, .live = c.state == .running or c.starting, .removed = c.removed, .exits = c.exits };
+    }
+
+    /// Counts for the job's log line.
+    pub fn counts(t: *Table) struct { created: u32, live: u32 } {
+        t.lock();
+        defer t.unlock();
+        var live: u32 = 0;
+        for (t.list.items) |c| live += @intFromBool(c.state == .running);
+        return .{ .created = t.created, .live = live };
+    }
+};
+
+/// Waits for `fd` (an eventfd, drained) or `wake_fd` (left as it is), at most `ms` (-1 for no
+/// limit). False when it was `wake_fd`.
+pub fn waitEvent(fd: linux.fd_t, wake_fd: linux.fd_t, ms: i32) bool {
+    var fds = [_]linux.pollfd{
+        .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 },
+        .{ .fd = wake_fd, .events = linux.POLL.IN, .revents = 0 },
+    };
+    const rc = linux.poll(&fds, fds.len, ms);
+    if (linux.errno(rc) != .SUCCESS) return true;
+    if (fds[1].revents != 0) return false;
+    if (fds[0].revents != 0) {
+        var drained: u64 = 0;
+        _ = linux.read(fd, std.mem.asBytes(&drained).ptr, @sizeOf(u64));
+    }
+    return true;
+}
+
+/// One frame of Docker's multiplexed stream at the log's end: the stream, three zero bytes, the
+/// length (big-endian), the bytes. Under the table's lock.
+fn writeFrame(c: *Container, stream: Stream, bytes: []const u8) bool {
+    var head: [8]u8 = .{ @backingInt(stream), 0, 0, 0, 0, 0, 0, 0 };
+    std.mem.writeInt(u32, head[4..8], @intCast(bytes.len), .big);
+    if (!pwriteAll(c.log_fd, &head, c.log_size)) return false;
+    if (!pwriteAll(c.log_fd, bytes, c.log_size + 8)) return false;
+    c.log_size += 8 + bytes.len;
+    return true;
+}
+
+fn pwriteAll(fd: linux.fd_t, bytes: []const u8, at: u64) bool {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const rc = linux.pwrite(fd, bytes[done..].ptr, bytes.len - done, @intCast(at + done));
+        switch (linux.errno(rc)) {
+            .SUCCESS => done += rc,
+            .INTR => {},
+            else => return false,
+        }
+    }
+    return true;
+}
+
+/// Up to `buf.len` bytes of the log at `at`, below `end`.
+pub fn readLog(c: *const Container, buf: []u8, at: u64, end: u64) []const u8 {
+    if (at >= end) return buf[0..0];
+    const want: usize = @intCast(@min(buf.len, end - at));
+    var done: usize = 0;
+    while (done < want) {
+        const rc = linux.pread(c.log_fd, buf[done..].ptr, want - done, @intCast(at + done));
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) break;
+                done += rc;
+            },
+            .INTR => {},
+            else => break,
+        }
+    }
+    return buf[0..done];
+}
+
+/// Docker's frame header of `bytes`, which must be at least 8 long.
+pub fn frameHead(bytes: []const u8) struct { stream: u8, len: u32 } {
+    return .{ .stream = bytes[0], .len = std.mem.readInt(u32, bytes[4..8], .big) };
+}
+
+/// Docker's rule for a container's name: `[a-zA-Z0-9][a-zA-Z0-9_.-]+`, an optional `/` first.
+pub fn validName(name: []const u8) bool {
+    const n = trimSlash(name);
+    if (n.len < 2 or n.len > 255) return false;
+    if (!std.ascii.isAlphanumeric(n[0])) return false;
+    for (n[1..]) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '.' or ch == '-')) return false;
+    return true;
+}
+
+fn trimSlash(name: []const u8) []const u8 {
+    return if (name.len > 0 and name[0] == '/') name[1..] else name;
+}
+
+fn copyConfig(a: Allocator, cfg: Config) !Config {
+    const labels = try a.alloc(Label, cfg.labels.len);
+    for (cfg.labels, labels) |l, *o| o.* = .{ .name = try a.dupe(u8, l.name), .value = try a.dupe(u8, l.value) };
+    return .{
+        .image = try a.dupe(u8, cfg.image),
+        .image_id = try a.dupe(u8, cfg.image_id),
+        .lowers = try dupeAll(a, cfg.lowers),
+        .entrypoint = try dupeAll(a, cfg.entrypoint),
+        .cmd = try dupeAll(a, cfg.cmd),
+        .argv = try dupeAll(a, cfg.argv),
+        .env = try dupeAll(a, cfg.env),
+        .workdir = try a.dupe(u8, cfg.workdir),
+        .user = try a.dupe(u8, cfg.user),
+        .hostname = try a.dupe(u8, cfg.hostname),
+        .labels = labels,
+        .auto_remove = cfg.auto_remove,
+        .shm_size = cfg.shm_size,
+        .stop_timeout = cfg.stop_timeout,
+    };
+}
+
+fn dupeAll(a: Allocator, items: []const []const u8) Allocator.Error![]const []const u8 {
+    const out = try a.alloc([]const u8, items.len);
+    for (items, out) |i, *o| o.* = try a.dupe(u8, i);
+    return out;
+}
+
+// --- a create's request ---
+
+/// What `POST /containers/create` asks for, checked: what the container is made of once its image
+/// is found (`configFor`).
+pub const Request = struct {
+    image: []const u8,
+    /// Null: the image's. An empty list: none (`--entrypoint ""`).
+    entrypoint: ?[]const []const u8,
+    cmd: ?[]const []const u8,
+    env: []const []const u8,
+    workdir: []const u8,
+    user: []const u8,
+    hostname: []const u8,
+    labels: []const Label,
+    auto_remove: bool,
+    shm_size: u64,
+    stop_timeout: ?u32,
+};
+
+pub const Parsed = union(enum) {
+    ok: Request,
+    /// Docker's status and message: 400 for what a container may never have here, 501 for what is
+    /// not built yet.
+    refused: struct { status: u16, message: []const u8 },
+};
+
+/// The create's JSON body (Docker's `Config`, with `HostConfig` and `NetworkingConfig` in it), as
+/// the docker CLI sends it. Every option is either carried out or refused by name: an option at its
+/// zero value (`false`, `0`, `""`, `null`, an empty list or object, as the CLI sends every one it
+/// was not given) asks for nothing, and any other is refused unless it is one this stage serves.
+pub fn parseCreate(a: Allocator, body: []const u8) !Parsed {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch
+        return refuse(400, "the container's config is not JSON");
+    if (root != .object) return refuse(400, "the container's config is not a JSON object");
+    var req: Request = .{
+        .image = "",
+        .entrypoint = null,
+        .cmd = null,
+        .env = &.{},
+        .workdir = "",
+        .user = "",
+        .hostname = "",
+        .labels = &.{},
+        .auto_remove = false,
+        .shm_size = 0,
+        .stop_timeout = null,
+    };
+    var it = root.object.iterator();
+    while (it.next()) |kv| {
+        const key = kv.key_ptr.*;
+        const v = kv.value_ptr.*;
+        if (eql(key, "Image")) {
+            req.image = stringOf(v) orelse return refuse(400, "the container's Image is not a string");
+        } else if (eql(key, "Cmd")) {
+            req.cmd = (try strslice(a, v)) orelse return refuse(400, "the container's Cmd is not a list of strings");
+            if (v == .null) req.cmd = null;
+        } else if (eql(key, "Entrypoint")) {
+            req.entrypoint = (try strslice(a, v)) orelse return refuse(400, "the container's Entrypoint is not a list of strings");
+            if (v == .null) req.entrypoint = null;
+        } else if (eql(key, "Env")) {
+            const list = (try strslice(a, v)) orelse return refuse(400, "the container's Env is not a list of strings");
+            var kept: std.ArrayList([]const u8) = .empty;
+            // A bare `NAME` is one the CLI found unset: Docker leaves it out.
+            for (list) |e| if (std.mem.indexOfScalar(u8, e, '=') != null) try kept.append(a, e);
+            req.env = kept.items;
+        } else if (eql(key, "WorkingDir")) {
+            req.workdir = stringOf(v) orelse return refuse(400, "the container's WorkingDir is not a string");
+            if (req.workdir.len > 0 and req.workdir[0] != '/')
+                return refuse(400, try std.fmt.allocPrint(a, "the working directory '{s}' is invalid, it needs to be an absolute path", .{req.workdir}));
+        } else if (eql(key, "User")) {
+            req.user = stringOf(v) orelse return refuse(400, "the container's User is not a string");
+        } else if (eql(key, "Hostname")) {
+            req.hostname = stringOf(v) orelse return refuse(400, "the container's Hostname is not a string");
+            if (req.hostname.len > 63) return refuse(400, "the container's Hostname is longer than 63 characters");
+        } else if (eql(key, "Labels")) {
+            req.labels = (try labelsOf(a, v)) orelse return refuse(400, "the container's Labels are not an object of strings");
+        } else if (eql(key, "StopTimeout")) {
+            if (v == .integer and v.integer >= 0) req.stop_timeout = std.math.lossyCast(u32, v.integer) else if (v != .null)
+                return refuse(400, "the container's StopTimeout is not a number of seconds");
+        } else if (eql(key, "StopSignal")) {
+            const sig = stringOf(v) orelse "";
+            if (sig.len > 0 and !eql(sig, "SIGTERM") and !eql(sig, "TERM") and !eql(sig, "15"))
+                return try notYet(a, "a stop signal other than SIGTERM (--stop-signal)");
+        } else if (eql(key, "Tty")) {
+            if (!isZero(v)) return try notYet(a, "a container with a TTY (docker run -t); run it without -t");
+        } else if (eql(key, "OpenStdin") or eql(key, "AttachStdin") or eql(key, "StdinOnce")) {
+            if (!isZero(v)) return try notYet(a, "a container's stdin (docker run -i)");
+        } else if (eql(key, "Volumes")) {
+            if (!isZero(v)) return try notYet(a, "volumes (docker run -v); they come with stage 4");
+        } else if (eql(key, "Healthcheck")) {
+            if (!isZero(v)) return try notYet(a, "a container's health check (--health-cmd)");
+        } else if (eql(key, "HostConfig")) {
+            if (v == .null) continue;
+            if (v != .object) return refuse(400, "the container's HostConfig is not an object");
+            if (try hostConfig(a, v.object, &req)) |why| return why;
+        } else if (eql(key, "NetworkingConfig")) {
+            if (try networking(a, v)) |why| return why;
+        } else if (eql(key, "AttachStdout") or eql(key, "AttachStderr") or eql(key, "ExposedPorts") or
+            eql(key, "ArgsEscaped") or eql(key, "OnBuild") or eql(key, "Shell"))
+        {
+            // What only says how the client attaches, or describes the image: nothing to carry out.
+        } else if (!isZero(v)) {
+            return try notYet(a, try std.fmt.allocPrint(a, "the container option {s}", .{try clean(a, key)}));
+        }
+    }
+    if (req.image.len == 0) return refuse(400, "the container's config names no Image");
+    return .{ .ok = req };
+}
+
+/// `HostConfig`: what the container may have of the host. Null when it is all served.
+fn hostConfig(a: Allocator, obj: std.json.ObjectMap, req: *Request) !?Parsed {
+    var it = obj.iterator();
+    while (it.next()) |kv| {
+        const key = kv.key_ptr.*;
+        const v = kv.value_ptr.*;
+        if (eql(key, "AutoRemove")) {
+            req.auto_remove = v == .bool and v.bool;
+        } else if (eql(key, "NetworkMode")) {
+            const mode = stringOf(v) orelse "";
+            if (mode.len == 0 or eql(mode, "default") or eql(mode, "bridge")) continue;
+            if (eql(mode, "host")) return refuse(400, "the host's network is not given to a container: " ++
+                "it has the job's network, as the job's steps do");
+            return try notYet(a, try std.fmt.allocPrint(a, "the network {s} (docker run --network); a container " ++
+                "has the job's network", .{try clean(a, mode)}));
+        } else if (eql(key, "RestartPolicy")) {
+            const name = if (v == .object) (if (v.object.get("Name")) |n| stringOf(n) orelse "" else "") else "";
+            if (name.len > 0 and !eql(name, "no")) return try notYet(a, "a restart policy (--restart)");
+        } else if (eql(key, "PortBindings")) {
+            if (try portBindings(a, v)) |why| return why;
+        } else if (eql(key, "LogConfig")) {
+            const kind = if (v == .object) (if (v.object.get("Type")) |n| stringOf(n) orelse "" else "") else "";
+            if (kind.len > 0 and !eql(kind, "json-file") and !eql(kind, "local"))
+                return try notYet(a, try std.fmt.allocPrint(a, "the log driver {s}", .{try clean(a, kind)}));
+        } else if (eql(key, "ShmSize")) {
+            if (v == .integer and v.integer >= 0) req.shm_size = @intCast(v.integer) else if (v != .null)
+                return refuse(400, "the container's ShmSize is not a number of bytes");
+        } else if (eql(key, "ConsoleSize") or eql(key, "ContainerIDFile")) {
+            // The client's own concerns.
+        } else if (eql(key, "MemorySwappiness") or eql(key, "PidsLimit")) {
+            // -1 is the CLI's "not given" for both, as 0 is.
+            if (!isZero(v) and !(v == .integer and v.integer == -1))
+                return try notYet(a, try std.fmt.allocPrint(a, "the container option HostConfig.{s}", .{key}));
+        } else if (eql(key, "CgroupnsMode") or eql(key, "IpcMode") or eql(key, "PidMode") or
+            eql(key, "UTSMode") or eql(key, "UsernsMode") or eql(key, "Isolation") or eql(key, "Runtime"))
+        {
+            const mode = stringOf(v) orelse "";
+            if (mode.len == 0 or eql(mode, "private") or eql(mode, "default") or eql(mode, "runc") or
+                (eql(key, "IpcMode") and eql(mode, "shareable"))) continue;
+            if (eql(mode, "host")) return refuse(400, try std.fmt.allocPrint(a, "{s} host is not given to a " ++
+                "container: a container is a sandbox like any step's", .{key}));
+            return try notYet(a, try std.fmt.allocPrint(a, "{s} {s}", .{ key, try clean(a, mode) }));
+        } else if (eql(key, "Privileged")) {
+            if (!isZero(v)) return refuse(400, "privileged containers are not allowed: a container is a " ++
+                "sandbox like any step's, with the same capabilities and seccomp filter");
+        } else if (eql(key, "CapAdd")) {
+            if (!isZero(v)) return refuse(400, "added capabilities (--cap-add) are not allowed: a container " ++
+                "has the capabilities a step has");
+        } else if (eql(key, "Devices") or eql(key, "DeviceRequests") or eql(key, "DeviceCgroupRules")) {
+            if (!isZero(v)) return refuse(400, "the host's devices are not given to a container");
+        } else if (eql(key, "CgroupParent") or eql(key, "Cgroup")) {
+            if (!isZero(v)) return refuse(400, "a container's cgroup is the job's");
+        } else if (eql(key, "Binds") or eql(key, "Mounts") or eql(key, "VolumesFrom") or eql(key, "VolumeDriver")) {
+            if (!isZero(v)) return try notYet(a, "bind mounts and volumes (docker run -v, --mount, --volumes-from); " ++
+                "a container has only its image's files, and volumes come with stage 4");
+        } else if (eql(key, "SecurityOpt")) {
+            if (!isZero(v)) return try notYet(a, "security options (--security-opt): a container has a step's " ++
+                "seccomp filter and capabilities");
+        } else if (!isZero(v)) {
+            return try notYet(a, try std.fmt.allocPrint(a, "the container option HostConfig.{s}", .{try clean(a, key)}));
+        }
+    }
+    return null;
+}
+
+/// `-p`: a container has the job's network, so its ports are on the job's addresses already. A
+/// port published as itself asks for nothing more; under another number it would need a relay.
+fn portBindings(a: Allocator, v: std.json.Value) !?Parsed {
+    if (v == .null) return null;
+    if (v != .object) return refuse(400, "the container's PortBindings is not an object");
+    var it = v.object.iterator();
+    while (it.next()) |kv| {
+        const spec = kv.key_ptr.*;
+        const slash = std.mem.indexOfScalar(u8, spec, '/') orelse spec.len;
+        const port = spec[0..slash];
+        const binds = kv.value_ptr.*;
+        if (binds == .null) continue;
+        if (binds != .array) return refuse(400, "a port's bindings are not a list");
+        for (binds.array.items) |b| {
+            if (b != .object) return refuse(400, "a port binding is not an object");
+            const host_port = if (b.object.get("HostPort")) |h| stringOf(h) orelse "" else "";
+            const host_ip = if (b.object.get("HostIp")) |h| stringOf(h) orelse "" else "";
+            if (host_port.len > 0 and !eql(host_port, port))
+                return try notYet(a, try std.fmt.allocPrint(a, "publishing port {s} as {s} (docker run -p); a container " ++
+                    "has the job's network, where it is reachable on {s} itself", .{ try clean(a, port), try clean(a, host_port), try clean(a, port) }));
+            if (host_ip.len > 0 and !eql(host_ip, "0.0.0.0") and !eql(host_ip, "127.0.0.1") and !eql(host_ip, "::"))
+                return try notYet(a, try std.fmt.allocPrint(a, "publishing on the address {s}", .{try clean(a, host_ip)}));
+        }
+    }
+    return null;
+}
+
+/// `NetworkingConfig`: only the default network, which is the job's.
+fn networking(a: Allocator, v: std.json.Value) !?Parsed {
+    if (v == .null) return null;
+    if (v != .object) return refuse(400, "the container's NetworkingConfig is not an object");
+    const eps = v.object.get("EndpointsConfig") orelse return null;
+    if (eps == .null) return null;
+    if (eps != .object) return refuse(400, "the container's EndpointsConfig is not an object");
+    var it = eps.object.iterator();
+    while (it.next()) |kv| {
+        const name = kv.key_ptr.*;
+        if (!eql(name, "bridge") and !eql(name, "default"))
+            return try notYet(a, try std.fmt.allocPrint(a, "the network {s}; a container has the job's network", .{try clean(a, name)}));
+        if (!isZero(kv.value_ptr.*))
+            return try notYet(a, "network options (aliases, addresses); they come with stage 4");
+    }
+    return null;
+}
+
+/// Whether a JSON value asks for nothing: `null`, `false`, `0`, `""`, or a list or object of only
+/// such values (as `RestartPolicy {"Name":"","MaximumRetryCount":0}` or `ConsoleSize [0,0]`).
+pub fn isZero(v: std.json.Value) bool {
+    return switch (v) {
+        .null => true,
+        .bool => |b| !b,
+        .integer => |i| i == 0,
+        .float => |f| f == 0,
+        .number_string => |s| eql(s, "0"),
+        .string => |s| s.len == 0,
+        .array => |arr| for (arr.items) |item| {
+            if (!isZero(item)) break false;
+        } else true,
+        .object => |obj| blk: {
+            var it = obj.iterator();
+            while (it.next()) |kv| if (!isZero(kv.value_ptr.*)) break :blk false;
+            break :blk true;
+        },
+    };
+}
+
+/// Docker's `strslice`: a list of strings, or one string, or null (an empty list). Null when it is
+/// none of those.
+fn strslice(a: Allocator, v: std.json.Value) !?[]const []const u8 {
+    switch (v) {
+        .null => return &.{},
+        .string => |s| {
+            const one = try a.alloc([]const u8, 1);
+            one[0] = s;
+            return one;
+        },
+        .array => |arr| {
+            const out = try a.alloc([]const u8, arr.items.len);
+            for (arr.items, out) |item, *o| o.* = stringOf(item) orelse return null;
+            return out;
+        },
+        else => return null,
+    }
+}
+
+fn labelsOf(a: Allocator, v: std.json.Value) !?[]const Label {
+    if (v == .null) return &.{};
+    if (v != .object) return null;
+    var out: std.ArrayList(Label) = .empty;
+    var it = v.object.iterator();
+    while (it.next()) |kv| try out.append(a, .{ .name = kv.key_ptr.*, .value = stringOf(kv.value_ptr.*) orelse return null });
+    return out.items;
+}
+
+fn stringOf(v: std.json.Value) ?[]const u8 {
+    return switch (v) {
+        .string => |s| s,
+        .null => "",
+        else => null,
+    };
+}
+
+fn eql(x: []const u8, y: []const u8) bool {
+    return std.mem.eql(u8, x, y);
+}
+
+fn refuse(status: u16, message: []const u8) Parsed {
+    return .{ .refused = .{ .status = status, .message = message } };
+}
+
+fn notYet(a: Allocator, what: []const u8) !Parsed {
+    return refuse(501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: {s}", .{what}));
+}
+
+/// A client's text, cut and printable, for a message.
+fn clean(a: Allocator, text: []const u8) ![]const u8 {
+    const cut = text[0..@min(text.len, 100)];
+    const out = try a.dupe(u8, cut);
+    for (out) |*ch| if (ch.* < ' ' or ch.* >= 127) {
+        ch.* = '?';
+    };
+    return out;
+}
+
+/// What a container of `img` asked for by `req` runs, as Docker decides it: an entrypoint of the
+/// request's replaces the image's and drops its command; a command of the request's replaces
+/// the image's; the env is the image's with the request's over it; the hostname is the given one
+/// or the container's short ID (`short_id`).
+pub fn configFor(a: Allocator, req: Request, img: *const docker_images.Image, short_id: []const u8) !Config {
+    const entrypoint = req.entrypoint orelse img.config.entrypoint;
+    // `--entrypoint ""` is no entrypoint.
+    const ep = if (entrypoint.len == 1 and entrypoint[0].len == 0) &[_][]const u8{} else entrypoint;
+    const cmd: []const []const u8 = if (req.cmd) |c| (if (c.len > 0) c else if (req.entrypoint != null) &.{} else img.config.cmd) else if (req.entrypoint != null) &.{} else img.config.cmd;
+    var env: std.ArrayList([]const u8) = .empty;
+    for (img.config.env) |e| try putEnv(a, &env, e);
+    for (req.env) |e| try putEnv(a, &env, e);
+    if (!hasEnv(env.items, "PATH")) try env.append(a, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    const hostname = if (req.hostname.len > 0) req.hostname else short_id;
+    if (!hasEnv(env.items, "HOSTNAME")) try env.append(a, try std.fmt.allocPrint(a, "HOSTNAME={s}", .{hostname}));
+    return .{
+        .image = req.image,
+        .image_id = img.id,
+        .lowers = img.lowers,
+        .entrypoint = ep,
+        .cmd = cmd,
+        .argv = try std.mem.concat(a, []const u8, &.{ ep, cmd }),
+        .env = env.items,
+        .workdir = if (req.workdir.len > 0) req.workdir else if (img.config.workdir.len > 0) img.config.workdir else "/",
+        .user = if (req.user.len > 0) req.user else img.config.user,
+        .hostname = hostname,
+        .labels = req.labels,
+        .auto_remove = req.auto_remove,
+        .shm_size = req.shm_size,
+        .stop_timeout = req.stop_timeout,
+    };
+}
+
+fn putEnv(a: Allocator, env: *std.ArrayList([]const u8), kv: []const u8) !void {
+    const eq = std.mem.indexOfScalar(u8, kv, '=') orelse return;
+    for (env.items) |*have| if (std.mem.startsWith(u8, have.*, kv[0 .. eq + 1])) {
+        have.* = kv;
+        return;
+    };
+    try env.append(a, kv);
+}
+
+fn hasEnv(env: []const []const u8, name: []const u8) bool {
+    for (env) |e| if (e.len > name.len and std.mem.startsWith(u8, e, name) and e[name.len] == '=') return true;
+    return false;
+}
+
+// --- tests ---
+
+const testing = std.testing;
+
+const test_image_id = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+/// The create body the docker CLI 29.1.3 sends for `docker run --rm alpine echo hi`, recorded from
+/// it against a stand-in socket.
+const cli_create =
+    \\{"Hostname":"","Domainname":"","User":"","AttachStdin":false,"AttachStdout":true,"AttachStderr":true,"Tty":false,"OpenStdin":false,"StdinOnce":false,"Env":null,"Cmd":["echo","hi"],"Image":"alpine","Volumes":{},"WorkingDir":"","Entrypoint":null,"Labels":{},"HostConfig":{"Binds":null,"ContainerIDFile":"","LogConfig":{"Type":"","Config":{}},"NetworkMode":"default","PortBindings":{},"RestartPolicy":{"Name":"no","MaximumRetryCount":0},"AutoRemove":true,"VolumeDriver":"","VolumesFrom":null,"ConsoleSize":[0,0],"CapAdd":null,"CapDrop":null,"CgroupnsMode":"","Dns":null,"DnsOptions":[],"DnsSearch":[],"ExtraHosts":null,"GroupAdd":null,"IpcMode":"","Cgroup":"","Links":null,"OomScoreAdj":0,"PidMode":"","Privileged":false,"PublishAllPorts":false,"ReadonlyRootfs":false,"SecurityOpt":null,"UTSMode":"","UsernsMode":"","ShmSize":0,"Isolation":"","CpuShares":0,"Memory":0,"NanoCpus":0,"CgroupParent":"","BlkioWeight":0,"BlkioWeightDevice":[],"BlkioDeviceReadBps":[],"BlkioDeviceWriteBps":[],"BlkioDeviceReadIOps":[],"BlkioDeviceWriteIOps":[],"CpuPeriod":0,"CpuQuota":0,"CpuRealtimePeriod":0,"CpuRealtimeRuntime":0,"CpusetCpus":"","CpusetMems":"","Devices":[],"DeviceCgroupRules":null,"DeviceRequests":null,"MemoryReservation":0,"MemorySwap":0,"MemorySwappiness":-1,"OomKillDisable":false,"PidsLimit":0,"Ulimits":[],"CpuCount":0,"CpuPercent":0,"IOMaximumIOps":0,"IOMaximumBandwidth":0,"MaskedPaths":null,"ReadonlyPaths":null},"NetworkingConfig":{"EndpointsConfig":{"default":{"IPAMConfig":null,"Links":null,"Aliases":null,"DriverOpts":null,"GwPriority":0,"NetworkID":"","EndpointID":"","Gateway":"","IPAddress":"","MacAddress":"","IPPrefixLen":0,"IPv6Gateway":"","GlobalIPv6Address":"","GlobalIPv6PrefixLen":0,"DNSNames":null}}}}
+;
+
+fn parsedOk(a: Allocator, body: []const u8) !Request {
+    return switch (try parseCreate(a, body)) {
+        .ok => |r| r,
+        .refused => |r| {
+            std.debug.print("ERROR refused {d}: {s}\n", .{ r.status, r.message });
+            return error.TestUnexpectedResult;
+        },
+    };
+}
+
+fn expectRefused(a: Allocator, body: []const u8, status: u16, needle: []const u8) !void {
+    switch (try parseCreate(a, body)) {
+        .ok => {
+            std.debug.print("ERROR accepted: {s}\n", .{body});
+            return error.TestUnexpectedResult;
+        },
+        .refused => |r| {
+            errdefer std.debug.print("ERROR for {s}: {d} {s}\n", .{ body, r.status, r.message });
+            try testing.expectEqual(status, r.status);
+            try testing.expect(std.mem.indexOf(u8, r.message, needle) != null);
+        },
+    }
+}
+
+test "docker api containers: the docker CLI's create of docker run --rm is served, every option it did not give at its zero" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const req = try parsedOk(a, cli_create);
+    try testing.expectEqualStrings("alpine", req.image);
+    try testing.expectEqualDeep(@as(?[]const []const u8, &.{ "echo", "hi" }), req.cmd);
+    try testing.expectEqual(@as(?[]const []const u8, null), req.entrypoint);
+    try testing.expect(req.auto_remove);
+}
+
+test "docker api containers: what a container may never have is 400, what is not built yet 501, each by name" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { body: []const u8, status: u16, says: []const u8 };
+    const cases = [_]Case{
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Privileged\":true}}", .status = 400, .says = "privileged" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"NetworkMode\":\"host\"}}", .status = 400, .says = "host's network" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"CapAdd\":[\"SYS_ADMIN\"]}}", .status = 400, .says = "--cap-add" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Devices\":[{\"PathOnHost\":\"/dev/kvm\"}]}}", .status = 400, .says = "devices" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PidMode\":\"host\"}}", .status = 400, .says = "PidMode host" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/etc:/x\"]}}", .status = 501, .says = "bind mounts" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Memory\":1048576}}", .status = 501, .says = "HostConfig.Memory" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[{\"HostIp\":\"\",\"HostPort\":\"8080\"}]}}}", .status = 501, .says = "publishing port 80 as 8080" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"always\"}}}", .status = 501, .says = "--restart" },
+        .{ .body = "{\"Image\":\"a\",\"Tty\":true}", .status = 501, .says = "TTY" },
+        .{ .body = "{\"Image\":\"a\",\"OpenStdin\":true}", .status = 501, .says = "stdin" },
+        .{ .body = "{\"Image\":\"a\",\"SomethingNew\":{\"x\":1}}", .status = 501, .says = "SomethingNew" },
+        .{ .body = "{\"Image\":\"a\",\"NetworkingConfig\":{\"EndpointsConfig\":{\"mynet\":{}}}}", .status = 501, .says = "mynet" },
+        .{ .body = "{\"Image\":\"a\",\"WorkingDir\":\"rel\"}", .status = 400, .says = "absolute path" },
+        .{ .body = "{\"Cmd\":[\"x\"]}", .status = 400, .says = "no Image" },
+        .{ .body = "[1]", .status = 400, .says = "not a JSON object" },
+    };
+    for (cases) |c| try expectRefused(a, c.body, c.status, c.says);
+    // A port published as itself asks for nothing more, and a newer CLI's option at its zero value
+    // is no option.
+    _ = try parsedOk(a, "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"5432/tcp\":[{\"HostIp\":\"\",\"HostPort\":\"5432\"}]},\"Annotations\":null}}");
+    _ = try parsedOk(a, "{\"Image\":\"a\",\"SomethingNew\":{\"x\":0,\"y\":[]}}");
+}
+
+test "docker api containers: entrypoint, command, env, workdir and hostname as Docker decides them" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const img: docker_images.Image = .{
+        .id = test_image_id,
+        .created_ms = 0,
+        .config = .{ .entrypoint = &.{"/entry"}, .cmd = &.{"serve"}, .env = &.{ "PATH=/bin", "A=1" }, .workdir = "/srv" },
+        .lowers = &.{"/l/fs"},
+    };
+    const plain = try configFor(a, try parsedOk(a, "{\"Image\":\"x\"}"), &img, "abcdefabcdef");
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "/entry", "serve" }), plain.argv);
+    try testing.expectEqualStrings("/srv", plain.workdir);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "PATH=/bin", "A=1", "HOSTNAME=abcdefabcdef" }), plain.env);
+    const cmd = try configFor(a, try parsedOk(a, "{\"Image\":\"x\",\"Cmd\":[\"run\",\"it\"],\"Env\":[\"A=2\",\"UNSET\"]}"), &img, "abcdefabcdef");
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "/entry", "run", "it" }), cmd.argv);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "PATH=/bin", "A=2", "HOSTNAME=abcdefabcdef" }), cmd.env);
+    // An entrypoint of the request's drops the image's command; "" is none at all.
+    const ep = try configFor(a, try parsedOk(a, "{\"Image\":\"x\",\"Entrypoint\":[\"sh\"],\"Hostname\":\"h\"}"), &img, "abcdefabcdef");
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"sh"}), ep.argv);
+    try testing.expectEqualStrings("h", ep.hostname);
+    const none = try configFor(a, try parsedOk(a, "{\"Image\":\"x\",\"Entrypoint\":[\"\"],\"Cmd\":[\"ls\"]}"), &img, "abcdefabcdef");
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"ls"}), none.argv);
+}
+
+test "docker api containers: names are Docker's, looked up by ID, name or a prefix, and freed only by the last reference" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    var t: Table = .init(testing.allocator, testing.io, dir);
+    defer t.deinit();
+    const cfg: Config = .{
+        .image = "x",
+        .image_id = test_image_id,
+        .lowers = &.{},
+        .entrypoint = &.{},
+        .cmd = &.{"true"},
+        .argv = &.{"true"},
+        .env = &.{},
+        .workdir = "/",
+        .user = "",
+        .hostname = "h",
+        .labels = &.{},
+        .auto_remove = false,
+        .shm_size = 0,
+        .stop_timeout = null,
+    };
+    try testing.expectError(error.InvalidName, t.create(cfg, "-bad", t.newId(), 0));
+    const c = try t.create(cfg, "/web", t.newId(), 0);
+    defer t.release(c);
+    try testing.expectError(error.NameInUse, t.create(cfg, "web", t.newId(), 0));
+    const by_name = try t.find("web");
+    t.release(by_name);
+    const by_prefix = try t.find(c.id[0..5]);
+    t.release(by_prefix);
+    try testing.expectEqual(c, by_prefix);
+    // Its output, as Docker's frames.
+    t.output(c, .stdout, "out\n");
+    t.output(c, .stderr, "err\n");
+    var buf: [64]u8 = undefined;
+    const log = readLog(c, &buf, 0, t.logState(c).size);
+    try testing.expectEqualSlices(u8, "\x01\x00\x00\x00\x00\x00\x00\x04out\n\x02\x00\x00\x00\x00\x00\x00\x04err\n", log);
+    // Removed while a request holds it: gone from the table, its memory kept for the request.
+    const held = try t.find("web");
+    try t.remove(c, false, -1);
+    try testing.expectError(error.NoSuchContainer, t.find("web"));
+    try testing.expectEqualStrings("web", held.name);
+    t.release(held);
+}
