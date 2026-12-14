@@ -79,7 +79,7 @@ check pre-push "hadolint" tags=lint when='(^|/)Dockerfile' \
 	hint='.github/scripts/hadolint.sh shows the findings'
 
 check pre-push "actionlint" tags=lint,workflows when='^\.github/workflows/' \
-	run='go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12' \
+	run='.github/scripts/actionlint.sh' \
 	hint="actionlint found problems in the workflows (CI's \"Workflows\" job)"
 
 check pre-push "zizmor" tags=lint,workflows when='^\.github/workflows/' \
@@ -129,5 +129,5 @@ check pre-commit "shfmt (formats)" tags=fast,shell when="$shell_code" \
 	hint='shfmt could not parse the script above'
 
 check pre-commit "actionlint" tags=lint,workflows when='^\.github/workflows/.*\.yml$' \
-	run='grep -E "^\.github/workflows/.*\.yml$" "$ZR_CHANGED" | xargs go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12' \
+	run='grep -E "^\.github/workflows/.*\.yml$" "$ZR_CHANGED" | xargs .github/scripts/actionlint.sh' \
 	hint="actionlint found problems (CI's \"Workflows\" job runs it)"

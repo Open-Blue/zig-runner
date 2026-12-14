@@ -5,7 +5,7 @@
 
 fail() {
 	printf '\033[31m%s:\033[0m %s\n' "$hook" "$*" >&2
-	printf '(git %s --no-verify skips the hooks, and CI will check the same things)\n' "${hook#pre-}" >&2
+	printf '(fix it and run git %s again: CI checks the same things)\n' "${hook#pre-}" >&2
 	exit 1
 }
 

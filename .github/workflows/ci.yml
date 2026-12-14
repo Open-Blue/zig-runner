@@ -71,7 +71,7 @@ jobs:
           path: |
             ${{ steps.go_cache.outputs.build }}
             ${{ steps.go_cache.outputs.mod }}
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.version }}-${{ hashFiles('.github/scripts/go-lint.sh', 'runner/tools/*/go.mod', 'runner/tools/*/go.sum', '.github/workflows/ci.yml') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.version }}-${{ hashFiles('.github/scripts/go-lint.sh', '.github/scripts/actionlint.sh', 'runner/tools/*/go.mod', 'runner/tools/*/go.sum', '.github/workflows/ci.yml') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.version }}-
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name != 'push'
@@ -79,15 +79,14 @@ jobs:
           path: |
             ${{ steps.go_cache.outputs.build }}
             ${{ steps.go_cache.outputs.mod }}
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.version }}-${{ hashFiles('.github/scripts/go-lint.sh', 'runner/tools/*/go.mod', 'runner/tools/*/go.sum', '.github/workflows/ci.yml') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.version }}-${{ hashFiles('.github/scripts/go-lint.sh', '.github/scripts/actionlint.sh', 'runner/tools/*/go.mod', 'runner/tools/*/go.sum', '.github/workflows/ci.yml') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.version }}-
 
       - name: go vet, staticcheck and the race detector
         run: .github/scripts/go-lint.sh
 
-      # Go's module proxy and checksum database verify what this downloads.
       - name: actionlint
-        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+        run: .github/scripts/actionlint.sh
 
       # The checks the rulesets require are jobs that run on pull requests and in the merge queue: a
       # check renamed here and not there would hold every pull request. The rulesets are read with
