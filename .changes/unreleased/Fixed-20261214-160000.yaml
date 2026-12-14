@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A native job whose steps run as the runner user, with no Zig cache seed, on a root filesystem that does not already give that user ~/.cache/zig (the provisioned image does), could not compile: ~/.cache/zig, made only as the parent of the Zig cache volumes'' mount points, was root''s, and zig build failed with "failed to create path ''h'' in local cache directory: AccessDenied". The job''s base now hands the directories of the runner user''s home that lie around its cache volumes (~/.cache, ~/.cache/zig) to that user.'
+time: 2026-12-14T16:00:00.000000000-05:00

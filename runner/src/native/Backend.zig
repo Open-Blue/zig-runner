@@ -2018,6 +2018,15 @@ pub fn base(
     // layer instead, made here: the step user cannot make it under /opt, and what a step puts
     // there is then in the step's layer and comes back with its replay.
     const tool_dir = if (b.cache_plan.tool_cache == null) " " ++ set_up.tool_cache_dir else "";
+    // And, for the runner user, the directories of its home that only the cache volumes' mount
+    // points made (`homeMountParents`): `~/.cache/zig` holds Zig's global cache when no seed
+    // layer brings one, and a mount point's parents are made the job's root's.
+    const home_dirs = if (plan.as_runner) try homeMountParents(arena, b.binds) else "";
+    const home_chown = if (home_dirs.len == 0) "" else try std.fmt.allocPrint(
+        arena,
+        " && mkdir -p{s} && chown {d}:{d}{s}",
+        .{ home_dirs, b.uid, b.gid, home_dirs },
+    );
     const chown = if (plan.as_runner) try std.fmt.allocPrint(arena, " && chown -R {s}:{s} {s}{s}", .{
         job_steps.runner_user,
         job_steps.runner_user,
@@ -2035,12 +2044,13 @@ pub fn base(
     // images do. Root's own mkdir stays tolerant of an image that cannot be written.
     const unprivileged = !plan.provision and (b.uid != 0 or b.gid != 0);
     const mk_work = if (plan.provision or unprivileged)
-        try std.fmt.allocPrint(arena, "mkdir -p {s} {s}{s}{s}{s}", .{
+        try std.fmt.allocPrint(arena, "mkdir -p {s} {s}{s}{s}{s}{s}", .{
             ev.workspace,
             ev.temp,
             tool_dir,
             link,
             if (unprivileged) try ownedBy(arena, b.uid, b.gid, tool_dir, ev.job.container != null) else chown,
+            home_chown,
         })
     else
         try std.fmt.allocPrint(arena, "mkdir -p {s} {s}{s} 2>/dev/null{s} || true", .{
@@ -2089,6 +2099,50 @@ pub fn base(
         if (hasHostVolume(arena, ev.job.*)) b.job_fault = true;
         return error.BaseContainerFailed;
     }
+}
+
+/// The directories below the runner user's home that lie between it and a mount point the
+/// sandbox makes (`Bind.make`), each once, parents first, as " a b": the mount points themselves
+/// are the volumes' own. A step user who is not root must be able to write in them, as in its
+/// home's other directories (Zig's global cache is `~/.cache/zig`, around the `p/` and `b/`
+/// volumes).
+fn homeMountParents(arena: Allocator, binds: []const sandbox.Spec.Bind) ![]const u8 {
+    const home = job_steps.runner_home ++ "/";
+    var dirs: std.ArrayList([]const u8) = .empty;
+    for (binds) |bd| {
+        if (!bd.make or !std.mem.startsWith(u8, bd.at, home)) continue;
+        var end = home.len;
+        while (std.mem.indexOfScalarPos(u8, bd.at, end, '/')) |slash| : (end = slash + 1) {
+            const dir = bd.at[0..slash];
+            const mounted = for (binds) |o| {
+                if (std.mem.eql(u8, o.at, dir)) break true;
+            } else false;
+            const seen = for (dirs.items) |d| {
+                if (std.mem.eql(u8, d, dir)) break true;
+            } else false;
+            if (!mounted and !seen) try dirs.append(arena, dir);
+        }
+    }
+    var out: std.ArrayList(u8) = .empty;
+    for (dirs.items) |d| try out.print(arena, " {s}", .{d});
+    return out.items;
+}
+
+test "homeMountParents: the runner's home directories around its mount points, once each" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const binds = [_]sandbox.Spec.Bind{
+        .{ .host = "/v/p", .at = "/home/runner/.cache/zig/p", .make = true },
+        .{ .host = "/v/b", .at = "/home/runner/.cache/zig/b", .make = true },
+        .{ .host = "/v/l", .at = "/home/runner/.cache/zig-local", .make = true },
+        .{ .host = "/v/n", .at = "/home/runner/.npm", .make = true },
+        .{ .host = "/v/t", .at = "/opt/hostedtoolcache", .make = true },
+        .{ .host = "/h", .at = "/home/runner/.cache/other/x" },
+    };
+    try std.testing.expectEqualStrings(
+        " /home/runner/.cache /home/runner/.cache/zig",
+        try homeMountParents(a.allocator(), &binds),
+    );
 }
 
 /// The shell that gives the job's work root, and the tool cache when it is made in the base
@@ -11684,6 +11738,53 @@ test "native cargo target cache under step caching: a re-run replays every step 
     try std.testing.expectEqual(@as(usize, 2), runs(arena, c.shared, "build"));
     try std.testing.expectEqual(@as(usize, 1), runs(arena, c.shared, "read2"));
     try expectLines(later.text, &.{"v1"});
+}
+
+test "native Zig local cache, no seed: a real Zig compile in a repo job builds and runs, as root and as the runner user, with the cargo target cache on and off (ZIG_RUNNER_TEST_ZIG)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    const environ = try std.testing.environ.createMap(arena);
+    const zig_dir = environ.get("ZIG_RUNNER_TEST_ZIG") orelse return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    try tmp.dir.createDirPath(io, "rootfs/opt/zig");
+    cfg.binds = try std.mem.concat(arena, sandbox.Spec.Bind, &.{
+        cfg.binds,
+        &.{.{ .host = zig_dir, .at = "/opt/zig", .read_only = true }},
+    });
+    // The test rootfs's /tmp, where a step's script goes, as an image has it.
+    const tmp_dir = try std.fmt.allocPrintSentinel(arena, "{s}/tmp", .{cfg.rootfs}, 0);
+    _ = std.os.linux.chmod(tmp_dir, 0o1777);
+    // A program compiled with no seed: Zig's local cache is the volume, and its global cache is
+    // `~/.cache/zig`, the directory the `p/` and `b/` volumes are mounted in, which Zig must write
+    // (its `h/`, `o/`, `z/`, and compiler_rt's build). As the bench's `zig build` did, and in a
+    // few seconds rather than a build runner's minutes. The program's exit code is the outcome.
+    const build = testStep("export PATH=/opt/zig:$PATH\nmkdir -p app && cd app\n" ++
+        "printf 'pub fn main() u8 {\\n    return 7;\\n}\\n' > hi.zig\n" ++
+        "zig build-exe hi.zig\n./hi || echo ran-$?\necho local=$ZIG_LOCAL_CACHE_DIR");
+    const runs_of = [_]struct { user: config.StepUser, cargo: bool }{
+        .{ .user = .runner, .cargo = false },
+        .{ .user = .runner, .cargo = true },
+        // Again: the local cache and the cargo slot as the last job left them.
+        .{ .user = .runner, .cargo = true },
+        .{ .user = .root, .cargo = true },
+    };
+    for (runs_of) |r| {
+        if (r.user == .runner and std.os.linux.geteuid() != 0) continue;
+        const caches: volumes.Options = .{
+            .package_caches = true,
+            .trusted = true,
+            .zig_local_cache = true,
+            .zig_local_cache_max_mb = 8192,
+            .cargo_target_cache = r.cargo,
+        };
+        const job = try runCachedJob(arena, cfg, testJob(&.{build}), caches, .{ .user = r.user });
+        try std.testing.expect(job.res.succeeded);
+        try expectLines(job.text, &.{ "ran-7", "local=/" });
+    }
 }
 
 /// A fork's pull request for `job`: its head repository is another's, so its cache scope is
