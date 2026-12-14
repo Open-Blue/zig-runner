@@ -115,7 +115,8 @@ pub fn build(b: *std.Build) void {
 /// per set of `-D` options, so a version read while configuring survives HEAD moving: the first
 /// version of this produced an aarch64 binary that named the commit before the one it was built
 /// from, which is worse than no version at all. `has_side_effects` makes git run every build, and
-/// the compilation downstream of it only redo itself when the output actually changes.
+/// the compilation downstream of it only redo itself when the output actually changes: an
+/// `@embedFile` is compared by its bytes (a linked object is not: `addZrNet`).
 ///
 /// `-Dversion=...` skips git, which is how the builds with no history to read get a real version:
 /// the release workflow passes the tag, the image build takes a build argument. Where there is
@@ -234,16 +235,22 @@ fn addLibzlibng(module: *std.Build.Module, arch: std.Target.Cpu.Arch) void {
 /// the target with `zig cc` (`.github/scripts/build-zr-net.sh`, which the release runs too), and the
 /// module links it. Rust's standard library is built on libc, so this is where the runner starts
 /// linking musl (Zig's own), and Rust's unwinder (Zig's bundled libunwind) for the symbols std
-/// references even with `panic = "abort"`. The step runs on every build, as the version's does:
-/// cargo has its own cache and a clean tree costs it about a second; the Zig compilation after it
-/// repeats only when the archive's bytes change.
+/// references even with `panic = "abort"`.
+///
+/// The step is cached on what the archive is built from, which the script names in a dependency
+/// file: the crate's sources (cargo's dep-info), Cargo.toml, Cargo.lock and the scripts. It does not
+/// run on every build, as the version's step does, because the compilations after it do not look
+/// at an object's bytes: Zig's cache takes a link input whose mtime moved as changed, so an
+/// archive copied again with the same bytes relinked the runner and recompiled the tests every
+/// time. Not inputs here: the environment (RUSTFLAGS, CARGO_TARGET_DIR), and crates of the
+/// registry, which Cargo.lock pins by checksum.
 fn addZrNet(module: *std.Build.Module, arch: std.Target.Cpu.Arch, abi: std.Target.Abi, sanitize_thread: bool) void {
     const b = module.owner;
     const cargo = b.addSystemCommand(&.{ "../.github/scripts/build-zr-net.sh", @tagName(arch) });
     const archive = cargo.addOutputFileArg("libzr_net.a");
     // Under ThreadSanitizer the archive is built instrumented too (nightly Rust, `-Zsanitizer=thread`).
     cargo.addArg(if (sanitize_thread) "tsan" else if (abi.isMusl()) "musl" else "gnu");
-    cargo.has_side_effects = true;
+    _ = cargo.addDepFileOutputArg("libzr_net.d");
     module.addObjectFile(archive);
     module.link_libc = true;
     // Zig's own libunwind, never the host's through pkg-config: a host libunwind-dev (Ubuntu's adds
