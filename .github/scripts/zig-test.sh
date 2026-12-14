@@ -68,6 +68,9 @@ fi
 # build.zig's test step gives it to them. It compiles beside the tests; they start once it is
 # there, or once its compile failed (the tests then fail on the missing binary).
 export ZIG_RUNNER_TEST_EXE="$scratch/runner"
+# The Zig that builds the tests, for the native tests that run a real `zig build` in a job.
+ZIG_RUNNER_TEST_ZIG=$(dirname "$(realpath "$(command -v zig)")")
+export ZIG_RUNNER_TEST_ZIG
 (
 	rc=0
 	zig build-exe tools/test_shards.zig -femit-bin="$scratch/test_shards" &
@@ -91,7 +94,7 @@ filter=()
 if [[ ${ZIG_TEST_NATIVE_AS_ROOT:-} == 1 ]]; then
 	filter=(--test-filter native)
 	run+=(--test-cmd sudo
-		--test-cmd '--preserve-env=ZIG_RUNNER_TEST_EXE,ZIG_RUNNER_REQUIRE_NATIVE,ZIG_RUNNER_SERVICE_IMAGES,ZIG_RUNNER_DOCKERFILE_ORACLE,ZIG_RUNNER_DOCKERFILE_ORACLE_ONLY,ZIG_TEST_STORE_STRESS_SECONDS,ZIG_TEST_STORE_STRESS_PROCS,ZIG_TEST_STORE_STRESS_SEED,ZIG_TEST_CANCEL_SWEEP,ZIG_TEST_CANCEL_SWEEP_SEED,ZIG_TEST_SHARDS,ZIG_TEST_PART,ZIG_TEST_TIMES,ZIG_TEST_FULL,TSAN_OPTIONS')
+		--test-cmd '--preserve-env=ZIG_RUNNER_TEST_EXE,ZIG_RUNNER_TEST_ZIG,ZIG_RUNNER_REQUIRE_NATIVE,ZIG_RUNNER_SERVICE_IMAGES,ZIG_RUNNER_DOCKERFILE_ORACLE,ZIG_RUNNER_DOCKERFILE_ORACLE_ONLY,ZIG_TEST_STORE_STRESS_SECONDS,ZIG_TEST_STORE_STRESS_PROCS,ZIG_TEST_STORE_STRESS_SEED,ZIG_TEST_CANCEL_SWEEP,ZIG_TEST_CANCEL_SWEEP_SEED,ZIG_TEST_SHARDS,ZIG_TEST_PART,ZIG_TEST_TIMES,ZIG_TEST_FULL,TSAN_OPTIONS')
 fi
 if [[ -n ${ZIG_TEST_FILTER:-} ]]; then
 	filter=(--test-filter "$ZIG_TEST_FILTER")
