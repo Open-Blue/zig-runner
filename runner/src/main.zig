@@ -42,6 +42,9 @@ comptime {
     _ = @import("sink.zig");
     _ = @import("native/Backend.zig");
     _ = @import("native/docker_api.zig");
+    _ = @import("hpack.zig");
+    _ = @import("h2.zig");
+    _ = @import("protobuf.zig");
     _ = @import("native/docker_images.zig");
     _ = @import("native/api_build.zig");
     _ = @import("native/docker_containers.zig");
