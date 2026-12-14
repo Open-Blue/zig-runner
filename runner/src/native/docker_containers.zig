@@ -382,10 +382,22 @@ pub const Table = struct {
             return;
         }
         c.failure = c.arena.allocator().dupe(u8, why orelse "it did not start") catch "it did not start";
-        t.runs -= 1;
         t.notify();
         t.unlock();
         t.release(c);
+        // Last: once no run is counted `stopAll` returns, and the table may be freed.
+        t.runEnded();
+    }
+
+    /// A run is over, and touches the table no more after this: the runner's last call, made
+    /// after `finish` and after it let go of its own things. `stopAll` waits for every run's.
+    /// Counted down in `finish` instead, `stopAll` could return while `finish` still released the
+    /// container, and the table be freed under it.
+    pub fn runEnded(t: *Table) void {
+        t.lock();
+        defer t.unlock();
+        t.runs -= 1;
+        t.notify();
     }
 
     /// A piece of the container's output, appended to its log as one frame of Docker's stream.
@@ -416,7 +428,7 @@ pub const Table = struct {
 
     /// The container's run has ended: with `code`, and `failure` when its sandbox failed. Its
     /// control is dropped, and with `--rm` it is removed. Its run's reference goes: the run
-    /// touches it no more.
+    /// touches it no more. The run itself is counted until `runEnded`.
     pub fn finish(t: *Table, c: *Container, code: i32, failure: []const u8, now_ms: i64) void {
         t.lock();
         c.state = .exited;
@@ -425,7 +437,6 @@ pub const Table = struct {
         c.finished_ms = now_ms;
         c.exits += 1;
         c.failure = c.arena.allocator().dupe(u8, failure) catch "";
-        t.runs -= 1;
         const drop = c.config.auto_remove and !c.removed;
         if (drop) t.unlistLocked(c);
         t.notify();

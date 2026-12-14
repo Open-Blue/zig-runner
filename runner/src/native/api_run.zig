@@ -157,6 +157,7 @@ pub const Runs = struct {
             }, realMs());
             run.drop();
             run.drop();
+            table.runEnded();
             return null;
         };
         thread.detach();
@@ -240,6 +241,9 @@ const Run = struct {
         const code: i32 = if (failure.len > 0 and !ended.killed) 125 else ended.code;
         t.finish(c, code, if (ended.killed) "" else failure, realMs());
         r.drop();
+        // Last: the run's own things are let go first; once it is not counted, the job's end may
+        // free the table.
+        t.runEnded();
     }
 
     fn output(r: *Run) sandbox.Output {
