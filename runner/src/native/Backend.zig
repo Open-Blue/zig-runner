@@ -2690,7 +2690,8 @@ fn takeCargoTargets(b: *Backend) !?[]const u8 {
     const io = b.io;
     const cwd = std.Io.Dir.cwd();
     // What a save that was cut short left (`keepCargoTargets`): the slot is this job's alone.
-    cwd.deleteTree(io, try std.fmt.allocPrint(arena, "{s}/.new", .{slot})) catch {};
+    const left = try std.fmt.allocPrint(arena, "{s}/.new", .{slot});
+    cwd.deleteTree(io, left) catch |err| logfmt.warn("cargo_targets_left_over", "backend=native path={s} why={t}", .{ left, err });
     const targets = try std.fmt.allocPrint(arena, "{s}/targets", .{slot});
     var dir = cwd.openDir(io, targets, .{ .iterate = true, .follow_symlinks = false }) catch return null;
     defer dir.close(io);
@@ -2710,7 +2711,7 @@ fn takeCargoTargets(b: *Backend) !?[]const u8 {
     var moved: std.ArrayList([]const u8) = .empty;
     next: for (names.items) |name| {
         const rel = try set_up.cargoTargetPath(arena, name) orelse {
-            dir.deleteTree(io, name) catch {};
+            dir.deleteTree(io, name) catch |err| logfmt.warn("cargo_targets_not_removed", "backend=native name={s} why={t}", .{ name, err });
             continue;
         };
         for (stack) |l| {
@@ -2881,19 +2882,19 @@ fn keepCargoTargetsIn(b: *Backend, slot: []const u8) !void {
         };
         const bottom_first = try arena.dupe(std.os.linux.fd_t, e.dirs);
         std.mem.reverse(std.os.linux.fd_t, bottom_first);
-        cwd.deleteTree(io, new) catch {};
+        try cwd.deleteTree(io, new);
         Store.linkMerge(arena, io, bottom_first, new, b.opaqueXattr()) catch |err| {
-            cwd.deleteTree(io, new) catch {};
+            cwd.deleteTree(io, new) catch |left| logfmt.warn("cargo_targets_left_over", "backend=native path={s} why={t}", .{ new, left });
             return err;
         };
-        cwd.deleteTree(io, dest) catch {};
+        try cwd.deleteTree(io, dest);
         const max = @as(u64, b.caches.cargo_target_cache_max_mb) << 20;
         if (max == 0 or try Store.treeBytes(arena, io, new) <= max) {
             try cwd.rename(new, cwd, dest, io);
             kept += 1;
             continue;
         }
-        cwd.deleteTree(io, new) catch {};
+        try cwd.deleteTree(io, new);
         // Where it is, for the next job to build in from nothing.
         try cwd.createDirPath(io, dest);
         empty += 1;
