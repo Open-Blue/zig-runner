@@ -425,7 +425,10 @@ fn saveTimes(
     const tmp = std.fmt.allocPrint(arena, "{s}.{x}", .{ path, random }) catch return;
     const cwd = Io.Dir.cwd();
     cwd.writeFile(io, .{ .sub_path = tmp, .data = text.items, .flags = .{ .exclusive = true } }) catch return;
-    cwd.rename(tmp, cwd, path, io) catch cwd.deleteFile(io, tmp) catch {};
+    // The times only order the next run: one that cannot be kept is said, not fatal.
+    cwd.rename(tmp, cwd, path, io) catch {
+        cwd.deleteFile(io, tmp) catch |err| std.debug.print("test_shards: {s} is left over: {t}\n", .{ tmp, err });
+    };
 }
 
 test "the times of one run order the next, longest first, and the tests it did not see keep their place" {
