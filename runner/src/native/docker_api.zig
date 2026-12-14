@@ -14,8 +14,12 @@
 //! `Runner.pushFn` and `servePush`); stage 5 adds BuildKit's API (`buildkit.zig`), for `docker
 //! buildx build` and docker/build-push-action with the `docker` driver: `/grpc` and `/session`,
 //! each upgraded to h2c (BuildKit's Control and gateway; the CLI's session, its files and
-//! credentials). Everything else is 501 `{"message":"not supported by zig-runner yet: <METHOD>
-//! <path>"}`; `/build?version=2` and the `docker-container` driver's builder container get the
+//! credentials); stage 5b stands in for the builder of buildx's `docker-container` driver
+//! (`api_buildx.zig`), so that docker/setup-buildx-action's default builder works with no
+//! container run: the entries it shares with the job's own images and containers answer for its
+//! pull of moby/buildkit, its GPU probe and its `buildx_buildkit_*` container first
+//! (`standIn`), and its execs and state volume have entries of their own. Everything else is 501
+//! `{"message":"not supported by zig-runner yet: <METHOD> <path>"}`; `/build?version=2` gets the
 //! hint of what is served instead.
 //!
 //! An optional `/v1.NN` prefix is stripped (1.24 to 1.52 are served; others get Docker's own 400).
@@ -43,6 +47,8 @@ const timefmt = @import("../timefmt.zig");
 const oci_layer = @import("oci/layer.zig");
 const registry = @import("oci/registry.zig");
 const buildkit = @import("buildkit.zig");
+const api_buildx = @import("api_buildx.zig");
+const h2 = @import("../h2.zig");
 const Sha256 = @import("../sha256.zig").Sha256;
 
 /// The newest API version served, answered as `API-Version`.
@@ -59,10 +65,9 @@ pub const env_host = "unix://" ++ socket_at;
 
 pub const buildkit_hint = "not supported by zig-runner yet: BuildKit's builds as POST /build?version=2; " ++
     "docker buildx build (and docker build, which runs it) is served through /grpc and /session";
-/// What a `docker-container` driver's builder gets: its container is not run (stage 5b).
-pub const builder_container_hint = "not supported by zig-runner yet: a BuildKit builder container " ++
-    "(buildx's docker-container driver, moby/buildkit); use the docker driver: driver: docker in " ++
-    "docker/setup-buildx-action, or no setup-buildx-action step (docker buildx use default)";
+/// What a `docker-container` driver's builder container is told of a request not stood in for.
+pub const builder_container_hint = "buildx's builder container (its docker-container driver, " ++
+    "moby/buildkit), which zig-runner stands in for: its BuildKit is the runner's own";
 pub const build_stage_1b = "not supported by zig-runner yet (stage 1b)";
 
 pub const Limits = struct {
@@ -242,6 +247,8 @@ pub const Server = struct {
     containers: docker_containers.Table,
     /// BuildKit's sessions, builds and provenance (stage 5).
     buildkit: buildkit.Hub = .{},
+    /// buildx's docker-container builders, stood in for (stage 5b).
+    builders: api_buildx.Stand = .{},
     path: []const u8,
     listen_fd: linux.fd_t,
     /// Readable for good once `stop` is called.
@@ -978,7 +985,7 @@ const Answer = struct {
 };
 
 const Handoff = struct {
-    kind: enum { create, pull, push, wait, attach, logs, grpc, session },
+    kind: enum { create, pull, push, wait, attach, logs, grpc, session, exec_create, exec_start, archive },
     /// The container's name or ID, or the image's name for a push, as the path gave it.
     target: []const u8 = "",
     query: []const u8,
@@ -1094,9 +1101,8 @@ fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answ
         .{ try cleanText(a, method, 16), try cleanText(a, path, 200) },
     ));
     const name = m.param;
-    // The docker-container driver's builder (`buildx_buildkit_<name>`, moby/buildkit): not run.
-    if (std.mem.startsWith(u8, path, "/containers/buildx_buildkit") or try builderContainer(a, method, path, query))
-        return failure(a, 501, builder_container_hint);
+    // buildx's docker-container builder (moby/buildkit, `buildx_buildkit_<name>`): stood in for.
+    if (try standIn(a, s, m.endpoint.route, method, path, name, query)) |answer| return answer;
     return switch (m.endpoint.route) {
         .ping => .{ .status = 200, .body = "OK", .content_type = "text/plain; charset=utf-8", .plain = true },
         .version => .{ .status = 200, .body = s.version_body, .plain = true },
@@ -1144,14 +1150,32 @@ fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answ
         .container_remove => try removeContainer(a, s, name, query),
         .grpc => .{ .status = 200, .body = "", .handoff = .{ .kind = .grpc, .query = query } },
         .session => .{ .status = 200, .body = "", .handoff = .{ .kind = .session, .query = query } },
+        // Only buildx's builder is exec'd into, or copied to (`standIn`); a job's own container
+        // is not, yet.
+        .container_exec => try failure(a, 501, "not supported by zig-runner yet: docker exec in a container of the job's"),
+        .container_archive => try failure(a, 501, "not supported by zig-runner yet: docker cp into a container of the job's"),
+        .exec_start => .{ .status = 200, .body = "", .handoff = .{ .kind = .exec_start, .target = name, .query = query } },
+        .exec_inspect => try inspectExec(a, s, name),
+        .volume_remove => {
+            // The builder's state volume is the only one the API has.
+            if (!std.mem.startsWith(u8, name, api_buildx.prefix))
+                return try failure(a, 501, "not supported by zig-runner yet: docker volume rm of a volume not buildx's builder's");
+            const st = &s.builders;
+            st.lock(s.io);
+            defer st.unlock(s.io);
+            return switch (st.removeVolume(name)) {
+                .removed => empty_answer,
+                .in_use => try failure(a, 409, try std.fmt.allocPrint(a, "remove {s}: volume is in use", .{try cleanText(a, name, 200)})),
+                .none => try failure(a, 404, try std.fmt.allocPrint(a, "get {s}: no such volume", .{try cleanText(a, name, 200)})),
+            };
+        },
     };
 }
 
 /// Every endpoint the API serves, in the order a request is matched against them: `route`
 /// answers a request only through the entry it matches, and anything that matches none is 501.
-/// The "Set up
-/// job" note lists their `serves` (`served_commands`), and docs/docker-api.md, "What is served",
-/// is this table for readers.
+/// The "Set up job" note lists their `serves` (`served_commands`), and docs/docker-api.md, "What
+/// is served", is this table for readers.
 pub const endpoints = [_]Endpoint{
     .{ .method = "GET", .path = "/_ping", .route = .ping, .serves = "" },
     .{ .method = "HEAD", .path = "/_ping", .route = .ping, .serves = "" },
@@ -1177,14 +1201,20 @@ pub const endpoints = [_]Endpoint{
     // BuildKit's API (stage 5), each an upgrade to h2c.
     .{ .method = "POST", .path = "/grpc", .route = .grpc, .serves = "docker buildx build" },
     .{ .method = "POST", .path = "/session", .route = .session, .serves = "" },
+    // buildx's docker-container builder, stood in for (stage 5b): its execs and its state volume.
+    .{ .method = "POST", .path = "/containers/{id}/exec", .route = .container_exec, .serves = "docker buildx create" },
+    .{ .method = "PUT", .path = "/containers/{id}/archive", .route = .container_archive, .serves = "" },
+    .{ .method = "POST", .path = "/exec/{id}/start", .route = .exec_start, .serves = "" },
+    .{ .method = "GET", .path = "/exec/{id}/json", .route = .exec_inspect, .serves = "" },
+    .{ .method = "DELETE", .path = "/volumes/{id}", .route = .volume_remove, .serves = "docker buildx rm" },
 };
 
 /// One endpoint of `endpoints`.
 pub const Endpoint = struct {
     method: []const u8,
     /// The path after the version prefix. At most one parameter: `{name}`, an image's name, which
-    /// may hold `/`s (`localhost:5000/app:v1`), or `{id}`, a container's ID or name, which does not.
-    /// Either is at least one byte.
+    /// may hold `/`s (`localhost:5000/app:v1`), or `{id}`, a container's ID or name (or an exec's
+    /// ID, or a volume's name), which does not. Either is at least one byte.
     path: []const u8,
     route: Route,
     /// The docker commands it serves, `, `-separated, for the "Set up job" note; "" for none of
@@ -1232,6 +1262,11 @@ pub const Route = enum {
     container_remove,
     grpc,
     session,
+    container_exec,
+    container_archive,
+    exec_start,
+    exec_inspect,
+    volume_remove,
 };
 
 comptime {
@@ -2212,22 +2247,317 @@ fn serveHandoff(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Hando
         .attach => serveAttach(s, fd, a, req, h),
         .logs => serveLogs(s, fd, a, req, h),
         .grpc, .session => serveUpgrade(s, fd, a, req, h, prefix),
+        .exec_create => serveExecCreate(s, fd, a, req, h, prefix),
+        .exec_start => serveExecStart(s, fd, a, req, h, prefix),
+        .archive => serveArchive(s, fd, a, req, h, prefix),
     }
 }
 
-/// A request of buildx's docker-container driver for its builder: its container's create
-/// (`buildx_buildkit_<name>`), or the pull of the image it runs (`moby/buildkit:buildx-stable-1`).
-fn builderContainer(a: Allocator, method: []const u8, path: []const u8, query: []const u8) !bool {
-    if (!std.mem.eql(u8, method, "POST")) return false;
-    if (std.mem.eql(u8, path, "/containers/create")) {
-        const name = (try queryParam(a, query, "name")) orelse return false;
-        return std.mem.startsWith(u8, std.mem.trimStart(u8, name, "/"), "buildx_buildkit_");
+// --- buildx's docker-container builder, stood in for (stage 5b, `api_buildx.zig`) ---
+
+/// What buildx's docker-container builder gets of an entry the job's own images and containers
+/// have too: its pull of moby/buildkit (answered, nothing pulled), its GPU probe (whose start is
+/// Docker's "no GPU"), and its `buildx_buildkit_*` container (inspect, start, stop, removal, its
+/// execs and its config's copy). Null for a request that is not the builder's.
+fn standIn(a: Allocator, s: *Server, r: Route, method: []const u8, path: []const u8, name: []const u8, query: []const u8) !?Answer {
+    const st = &s.builders;
+    switch (r) {
+        .pull => {
+            const from = (try queryParam(a, query, "fromImage")) orelse return null;
+            const tag = (try queryParam(a, query, "tag")) orelse "";
+            const sep: []const u8 = if (tag.len == 0) "" else if (std.mem.startsWith(u8, tag, "sha256:")) "@" else ":";
+            const ref = try std.mem.concat(a, u8, &.{ from, sep, tag });
+            if (!api_buildx.isBuildkitImage(ref)) return null;
+            return .{ .status = 200, .body = try std.mem.concat(a, u8, &.{
+                try jsonLine(a, .{ .status = "Pulling from moby/buildkit", .id = if (tag.len > 0) tag else "latest" }),
+                try jsonLine(a, .{ .status = "Not pulled: zig-runner stands in for moby/buildkit, buildx's builder, and runs none" }),
+            }) };
+        },
+        .container_start, .container_attach, .container_wait, .container_kill, .container_stop, .container_logs, .container_inspect, .container_remove, .container_exec, .container_archive => {},
+        else => return null,
     }
-    if (std.mem.eql(u8, path, "/images/create")) {
-        const tag = (try queryParam(a, query, "tag")) orelse "";
-        return std.mem.eql(u8, tag, "buildx-stable-1");
+    st.lock(s.io);
+    if (st.probe(name, false)) {
+        // buildx's GPU probe: its start says what Docker says on a machine with no GPUs, and it
+        // is gone (AutoRemove).
+        _ = st.probe(name, true);
+        st.unlock(s.io);
+        if (r == .container_start) return try failure(a, 500, api_buildx.no_gpu);
+        if (r == .container_remove) return empty_answer;
+        return try noSuchContainer(a, name);
     }
-    return false;
+    const found = st.find(name);
+    st.unlock(s.io);
+    if (found == null and !std.mem.startsWith(u8, std.mem.trimStart(u8, name, "/"), api_buildx.prefix)) return null;
+    if (found == null) return try noSuchContainer(a, name);
+    return switch (r) {
+        .container_inspect => try inspectBuilder(a, s, name),
+        .container_start => try runBuilder(a, s, name, true),
+        .container_stop => try runBuilder(a, s, name, false),
+        .container_remove => try removeBuilder(a, s, name, query),
+        .container_exec => .{ .status = 200, .body = "", .handoff = .{ .kind = .exec_create, .target = name, .query = query } },
+        .container_archive => .{ .status = 200, .body = "", .handoff = .{ .kind = .archive, .target = name, .query = query } },
+        else => try failure(a, 501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: {s} {s} of " ++ builder_container_hint, .{
+            try cleanText(a, method, 16), try cleanText(a, path, 200),
+        })),
+    };
+}
+
+/// `GET /containers/{builder}/json`: what `docker inspect` of the builder's container shows, with
+/// a label that says no container runs.
+fn inspectBuilder(a: Allocator, s: *Server, name: []const u8) !Answer {
+    const st = &s.builders;
+    st.lock(s.io);
+    const b = (st.find(name) orelse {
+        st.unlock(s.io);
+        return noSuchContainer(a, name);
+    }).*;
+    st.unlock(s.io);
+    var labels: std.json.ArrayHashMap([]const u8) = .{};
+    try labels.map.put(a, api_buildx.stand_in_label, api_buildx.stand_in_text);
+    const Mount = struct {
+        Type: []const u8 = "volume",
+        Name: []const u8,
+        Source: []const u8 = "",
+        Destination: []const u8 = "/var/lib/buildkit",
+        Driver: []const u8 = "local",
+        Mode: []const u8 = "z",
+        RW: bool = true,
+        Propagation: []const u8 = "",
+    };
+    const mounts: []const Mount = if (b.volume().len > 0) &.{.{ .Name = b.volume() }} else &.{};
+    return .{ .status = 200, .body = try jsonLine(a, .{
+        .Id = &b.id,
+        .Created = try timefmt.isoTime(a, b.created_ms),
+        .Path = "buildkitd",
+        .Args = &[_][]const u8{},
+        .State = .{
+            .Status = if (b.running) "running" else if (b.started_ms > 0) "exited" else "created",
+            .Running = b.running,
+            .Paused = false,
+            .Restarting = false,
+            .OOMKilled = false,
+            .Dead = false,
+            .Pid = @as(u32, 0),
+            .ExitCode = @as(u32, 0),
+            .Error = "",
+            .StartedAt = try timeOrZero(a, b.started_ms),
+            .FinishedAt = try timeOrZero(a, b.finished_ms),
+        },
+        .Image = "",
+        .Name = try std.fmt.allocPrint(a, "/{s}", .{b.name()}),
+        .RestartCount = @as(u32, 0),
+        .Driver = "overlay2",
+        .Platform = "linux",
+        .HostConfig = .{
+            .NetworkMode = if (b.network().len > 0) b.network() else "bridge",
+            .Privileged = true,
+            .RestartPolicy = .{ .Name = "unless-stopped", .MaximumRetryCount = @as(u32, 0) },
+        },
+        .Mounts = mounts,
+        .Config = .{
+            .Hostname = b.id[0..12],
+            .Image = b.image(),
+            .Env = &[_][]const u8{},
+            .Cmd = &[_][]const u8{},
+            .Labels = labels,
+        },
+        .NetworkSettings = .{ .Networks = empty_object },
+    }) };
+}
+
+/// `POST /containers/{builder}/start` and `/stop`: the builder's state, as buildx reads it.
+fn runBuilder(a: Allocator, s: *Server, name: []const u8, run: bool) !Answer {
+    const st = &s.builders;
+    st.lock(s.io);
+    defer st.unlock(s.io);
+    const b = st.find(name) orelse return noSuchContainer(a, name);
+    if (b.running == run) return not_modified;
+    b.running = run;
+    if (run) b.started_ms = wallMs() else b.finished_ms = wallMs();
+    return empty_answer;
+}
+
+/// `DELETE /containers/{builder}`: `force` (as `docker buildx rm` asks) removes a running one.
+fn removeBuilder(a: Allocator, s: *Server, name: []const u8, query: []const u8) !Answer {
+    const force = if (try queryParam(a, query, "force")) |f| isTrue(f) else false;
+    const st = &s.builders;
+    st.lock(s.io);
+    defer st.unlock(s.io);
+    const b = st.find(name) orelse return noSuchContainer(a, name);
+    if (b.running and !force) return failure(a, 409, try std.fmt.allocPrint(a, "cannot remove container \"/{s}\": " ++
+        "container is running: stop the container before removing or force remove", .{b.name()}));
+    st.remove(b);
+    return empty_answer;
+}
+
+/// The most of an exec's config or a builder's config archive read.
+const max_builder_body = 1 << 20;
+
+/// A request's body, read whole into memory (at most `max`), or the answer that refuses it.
+fn smallBody(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, src: *BodySource, max: u64) !union(enum) { body: []const u8, answer: Answer } {
+    var body: std.Io.Writer.Allocating = .init(a);
+    receiveBody(src, req, &body.writer, max) catch |e| return .{ .answer = switch (e) {
+        error.TooLarge => try failure(a, 413, "the request's body is too large"),
+        error.Timeout => blk: {
+            s.bump("timeouts");
+            break :blk try failure(a, 408, "the request's body stopped arriving");
+        },
+        error.Malformed => try failure(a, 400, "malformed chunked body"),
+        error.WriteFailed => Answer.oom,
+        error.Gone => .{ .status = 0, .body = "" },
+    } };
+    _ = fd;
+    return .{ .body = body.written() };
+}
+
+/// `POST /containers/{builder}/exec`: buildx's `buildctl debug workers` or `buildctl dial-stdio`,
+/// recorded to be started (`serveExecStart`); any other command is refused.
+fn serveExecCreate(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff, prefix: []const u8) void {
+    var src: BodySource = .{ .s = s, .fd = fd, .idle_ms = s.cfg.limits.body_idle_ms };
+    src.start(prefix);
+    const got = smallBody(s, fd, a, req, &src, max_builder_body) catch return finishWith(s, fd, a, req, Answer.oom, false);
+    const body = switch (got) {
+        .answer => |x| return if (x.status != 0) finishWith(s, fd, a, req, x, false),
+        .body => |b| b,
+    };
+    finishWith(s, fd, a, req, answerOrOom(a, execCreate(a, s, h.target, body)), true);
+}
+
+fn execCreate(a: Allocator, s: *Server, name: []const u8, body: []const u8) !Answer {
+    const command = switch (try api_buildx.commandOf(body, a)) {
+        .ok => |c| c,
+        .refused => |why| return failure(a, 501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: {s}", .{why})),
+    };
+    const st = &s.builders;
+    st.lock(s.io);
+    defer st.unlock(s.io);
+    const b = st.find(name) orelse return noSuchContainer(a, name);
+    if (!b.running) return failure(a, 409, try std.fmt.allocPrint(a, "container {s} is not running", .{&b.id}));
+    const id = s.containers.newId();
+    st.addExec(.{ .id = id, .builder = b.id, .command = command }) catch
+        return failure(a, 500, "the builder has as many execs under way as it may");
+    return .{ .status = 201, .body = try jsonLine(a, .{ .Id = &id }) };
+}
+
+/// `GET /exec/{id}/json`: whether it runs, and its exit code once it has ended.
+fn inspectExec(a: Allocator, s: *Server, id: []const u8) !Answer {
+    const st = &s.builders;
+    st.lock(s.io);
+    const e = (st.findExec(id) orelse {
+        st.unlock(s.io);
+        return failure(a, 404, try std.fmt.allocPrint(a, "No such exec instance: {s}", .{try cleanText(a, id, 200)}));
+    }).*;
+    st.unlock(s.io);
+    const args: []const []const u8 = switch (e.command) {
+        .workers => &.{ "debug", "workers" },
+        .dial_stdio => &.{"dial-stdio"},
+    };
+    return .{ .status = 200, .body = try jsonLine(a, .{
+        .ID = &e.id,
+        .Running = e.state == .running,
+        .ExitCode = if (e.state == .done) @as(?i32, e.exit_code) else null,
+        .ProcessConfig = .{ .tty = false, .entrypoint = "buildctl", .arguments = args, .privileged = false },
+        .OpenStdin = true,
+        .OpenStderr = true,
+        .OpenStdout = true,
+        .CanRemove = false,
+        .ContainerID = &e.builder,
+        .DetachKeys = "",
+        .Pid = @as(u32, 0),
+    }) };
+}
+
+/// `POST /exec/{id}/start`, hijacked as `docker exec` hijacks it (`101 UPGRADED`): `buildctl debug
+/// workers` prints the runner's worker and ends; `buildctl dial-stdio` is BuildKit's API, the
+/// client's bytes raw on the connection and the runner's in Docker's stdout frames, until the
+/// client goes. The exec is done, exit code 0, before its stream ends, for the inspect buildx
+/// makes then.
+fn serveExecStart(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff, prefix: []const u8) void {
+    var src: BodySource = .{ .s = s, .fd = fd, .idle_ms = s.cfg.limits.body_idle_ms };
+    src.start(prefix);
+    const got = smallBody(s, fd, a, req, &src, max_builder_body) catch return finishWith(s, fd, a, req, Answer.oom, false);
+    const body = switch (got) {
+        .answer => |x| return if (x.status != 0) finishWith(s, fd, a, req, x, false),
+        .body => |b| b,
+    };
+    if (body.len > 0) {
+        const v = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch
+            return finishWith(s, fd, a, req, failure(a, 400, "the exec's start is not JSON") catch Answer.oom, true);
+        if (v == .object) if (v.object.get("Detach")) |d| if (d == .bool and d.bool)
+            return finishWith(s, fd, a, req, failure(a, 501, "not supported by zig-runner yet: a detached exec in " ++
+                builder_container_hint) catch Answer.oom, true);
+    }
+    const st = &s.builders;
+    st.lock(s.io);
+    const e = st.findExec(h.target) orelse {
+        st.unlock(s.io);
+        return finishWith(s, fd, a, req, failure(a, 404, std.fmt.allocPrint(a, "No such exec instance: {s}", .{cleanText(a, h.target, 200) catch ""}) catch "No such exec instance") catch Answer.oom, true);
+    };
+    if (e.state != .created) {
+        st.unlock(s.io);
+        return finishWith(s, fd, a, req, failure(a, 409, "Error: Exec command is already running") catch Answer.oom, true);
+    }
+    e.state = .running;
+    const command = e.command;
+    const id = e.id;
+    st.unlock(s.io);
+    defer {
+        st.lock(s.io);
+        if (st.findExec(&id)) |x| {
+            x.state = .done;
+            x.exit_code = 0;
+        }
+        st.unlock(s.io);
+    }
+    const ok = if (req.upgrade)
+        sendHead(s, fd, a, 101, "application/vnd.docker.multiplexed-stream", "Connection: Upgrade\r\nUpgrade: tcp\r\n")
+    else
+        sendHead(s, fd, a, 200, "application/vnd.docker.multiplexed-stream", "Connection: close\r\n");
+    if (!ok) return;
+    switch (command) {
+        .workers => {
+            const text = api_buildx.workersText(a, archName()) catch return;
+            var head: [8]u8 = .{ 1, 0, 0, 0, 0, 0, 0, 0 };
+            std.mem.writeInt(u32, head[4..8], @intCast(text.len), .big);
+            // Done before the client sees the end of its output, and inspects it.
+            st.lock(s.io);
+            if (st.findExec(&id)) |x| x.state = .done;
+            st.unlock(s.io);
+            sendAll(s, fd, &head, s.cfg.limits.write_ms) catch return;
+            sendAll(s, fd, text, s.cfg.limits.write_ms) catch return;
+        },
+        .dial_stdio => buildkit.serveExecStream(s, fd, src.buf[src.head..src.tail]),
+    }
+}
+
+/// `PUT /containers/{builder}/archive?path=/etc`: buildx's copy of the builder's BuildKit config,
+/// taken when it sets nothing (`api_buildx.configRefusal`).
+fn serveArchive(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff, prefix: []const u8) void {
+    const at = (queryParam(a, h.query, "path") catch null) orelse "";
+    if (!std.mem.eql(u8, at, "/etc") and !std.mem.eql(u8, at, "/etc/"))
+        return finishWith(s, fd, a, req, failure(a, 501, std.fmt.allocPrint(a, "not supported by zig-runner yet: " ++
+            "copying files to {s} in " ++ builder_container_hint, .{cleanText(a, at, 200) catch ""}) catch "not supported") catch Answer.oom, false);
+    var src: BodySource = .{ .s = s, .fd = fd, .idle_ms = s.cfg.limits.body_idle_ms };
+    src.start(prefix);
+    const got = smallBody(s, fd, a, req, &src, max_builder_body) catch return finishWith(s, fd, a, req, Answer.oom, false);
+    const body = switch (got) {
+        .answer => |x| return if (x.status != 0) finishWith(s, fd, a, req, x, false),
+        .body => |b| b,
+    };
+    finishWith(s, fd, a, req, answerOrOom(a, archiveTo(a, s, h.target, body)), true);
+}
+
+fn archiveTo(a: Allocator, s: *Server, name: []const u8, tar: []const u8) !Answer {
+    {
+        const st = &s.builders;
+        st.lock(s.io);
+        defer st.unlock(s.io);
+        if (st.find(name) == null) return noSuchContainer(a, name);
+    }
+    if (try api_buildx.configRefusal(a, tar)) |why|
+        return failure(a, 501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: {s}", .{why}));
+    return .{ .status = 200, .body = "", .content_type = "text/plain; charset=utf-8" };
 }
 
 /// `/grpc` and `/session`: the connection upgraded to h2c (`101`), then BuildKit's
@@ -2284,6 +2614,30 @@ fn serveCreate(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, query: []
 }
 
 fn createContainer(a: Allocator, s: *Server, query: []const u8, body: []const u8) !Answer {
+    // buildx's builder and its GPU probe: recorded, never run (stage 5b).
+    const asked = if (try queryParam(a, query, "name")) |n| (if (n.len > 0) n else null) else null;
+    switch (try api_buildx.classify(a, asked, body)) {
+        .other => {},
+        .probe => {
+            const id = s.containers.newId();
+            s.builders.lock(s.io);
+            defer s.builders.unlock(s.io);
+            s.builders.addProbe(id) catch return failure(a, 500, "this job has as many GPU probes as it may");
+            return .{ .status = 201, .body = try jsonLine(a, .{ .Id = &id, .Warnings = &[_][]const u8{} }) };
+        },
+        .builder => |spec| {
+            const id = s.containers.newId();
+            s.builders.lock(s.io);
+            defer s.builders.unlock(s.io);
+            _ = s.builders.add(id, spec, wallMs()) catch |e| return switch (e) {
+                error.NameInUse => failure(a, 409, try std.fmt.allocPrint(a, "Conflict. The container name \"/{s}\" " ++
+                    "is already in use. You have to remove (or rename) that container to be able to reuse that name.", .{spec.name})),
+                error.Full => failure(a, 500, "this job has as many builders as it may: remove some first (docker buildx rm)"),
+            };
+            return .{ .status = 201, .body = try jsonLine(a, .{ .Id = &id, .Warnings = &[_][]const u8{} }) };
+        },
+        .refused => |why| return failure(a, 501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: {s}", .{why})),
+    }
     const req = switch (try docker_containers.parseCreate(a, body)) {
         .ok => |r| r,
         .refused => |why| return failure(a, why.status, why.message),
@@ -3147,7 +3501,12 @@ test "docker api: every other endpoint is 501 naming the method and the path" {
     defer _ = f.finish();
     const prefix = "not supported by zig-runner yet: ";
     try expectMessage(&f, "GET", "/networks", 501, prefix ++ "GET /networks");
-    try expectMessage(&f, "POST", "/v1.43/containers/x/exec", 501, prefix ++ "POST /containers/x/exec");
+    try expectMessage(&f, "GET", "/v1.43/containers/x/top", 501, prefix ++ "GET /containers/x/top");
+    // An exec, a copy or a volume's removal is buildx's builder's alone (stage 5b): any other is
+    // refused by name.
+    try expectMessage(&f, "POST", "/v1.43/containers/x/exec", 501, prefix ++ "docker exec in a container of the job's");
+    try expectMessage(&f, "PUT", "/containers/x/archive?path=%2F", 501, prefix ++ "docker cp into a container of the job's");
+    try expectMessage(&f, "DELETE", "/volumes/data", 501, prefix ++ "docker volume rm of a volume not buildx's builder's");
     try expectMessage(&f, "POST", "/volumes/create", 501, prefix ++ "POST /volumes/create");
     try expectMessage(&f, "GET", "/v1.52/images/alpine/history", 501, prefix ++ "GET /images/alpine/history");
     try expectMessage(&f, "POST", "/_ping", 501, prefix ++ "POST /_ping");
@@ -3185,10 +3544,11 @@ test "docker api: the router serves exactly the endpoints of its table" {
                 return error.TestUnexpectedResult;
             }
         }
-        // The same path under a method no entry has is not served.
-        const r = try call(f.path, a, "PUT", path);
+        // The same path under a method no entry has (PUT has one, buildx's config copy) is not
+        // served.
+        const r = try call(f.path, a, "PATCH", path);
         try testing.expectEqual(501, r.status);
-        try expectContains(r.body, try std.fmt.allocPrint(a, "not supported by zig-runner yet: PUT {s}", .{path}));
+        try expectContains(r.body, try std.fmt.allocPrint(a, "not supported by zig-runner yet: PATCH {s}", .{path}));
     }
     // A container's parameter is one segment; an image's is at least one byte.
     try testing.expectEqual(null, match("GET", "/containers/a/b/json"));
@@ -3560,18 +3920,222 @@ test "docker api: a build refused before it starts: bad tags, options not served
     try testing.expect(try buildParams(a, "dockerfile=ci%2F..%2F..%2FDockerfile") == .refused);
 }
 
-test "docker api: BuildKit's endpoints want an upgrade, a builder container is refused with the fix, the classic /build says stage 1b" {
+test "docker api: BuildKit's endpoints want an upgrade, a builder not made is no such container, the classic /build says stage 1b" {
     var f = try Fixture.start(test_cfg);
     defer _ = f.finish();
     try expectMessage(&f, "POST", "/grpc", 400, "BuildKit's endpoints are an upgrade to h2c (Connection: Upgrade, Upgrade: h2c)");
     try expectMessage(&f, "POST", "/v1.47/session", 400, "BuildKit's endpoints are an upgrade to h2c (Connection: Upgrade, Upgrade: h2c)");
     try expectMessage(&f, "POST", "/build?version=2&t=x", 501, buildkit_hint);
-    try expectMessage(&f, "GET", "/v1.52/containers/buildx_buildkit_default/json", 501, builder_container_hint);
-    try expectMessage(&f, "POST", "/v1.52/containers/create?name=buildx_buildkit_ci0", 501, builder_container_hint);
-    try expectMessage(&f, "POST", "/v1.52/images/create?fromImage=docker.io%2Fmoby%2Fbuildkit&tag=buildx-stable-1", 501, builder_container_hint);
+    try expectMessage(&f, "GET", "/v1.52/containers/buildx_buildkit_default/json", 404, "No such container: buildx_buildkit_default");
+    try expectMessage(&f, "GET", "/v1.52/exec/0123/json", 404, "No such exec instance: 0123");
+    try expectMessage(&f, "DELETE", "/v1.52/volumes/buildx_buildkit_x0_state", 404, "get buildx_buildkit_x0_state: no such volume");
     try expectMessage(&f, "POST", "/v1.41/build?t=x&dockerfile=Dockerfile", 501, build_stage_1b);
     try expectMessage(&f, "POST", "/build", 501, build_stage_1b);
-    try testing.expect(std.mem.indexOf(u8, builder_container_hint, "driver: docker") != null);
+}
+
+/// `method target` with a JSON (or any) `body`, on a connection of its own.
+fn send(path: []const u8, a: Allocator, method: []const u8, target: []const u8, body: []const u8) !struct { status: u16, body: []const u8 } {
+    const req = try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n" ++
+        "Content-Length: {d}\r\n\r\n{s}", .{ method, target, body.len, body });
+    const r = try ask(path, req, 3000);
+    defer testing.allocator.free(r.text);
+    return .{ .status = statusOf(r.text), .body = try a.dupe(u8, bodyOf(r.text)) };
+}
+
+/// `POST /exec/{id}/start`, hijacked as the docker CLI starts an exec: the connection, its answer's
+/// head read byte by byte (what follows is the exec's stream).
+fn startExec(path: []const u8, a: Allocator, id: []const u8) !struct { fd: linux.fd_t, head: []const u8 } {
+    const fd = try connect(path);
+    errdefer _ = linux.close(fd);
+    const body = "{\"Detach\":false,\"Tty\":false}\n";
+    const req = try std.fmt.allocPrint(a, "POST /v1.51/exec/{s}/start HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\n" ++
+        "Upgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ id, body.len, body });
+    _ = linux.sendto(fd, req.ptr, req.len, linux.MSG.NOSIGNAL, null, 0);
+    var head: std.ArrayList(u8) = .empty;
+    while (!std.mem.endsWith(u8, head.items, "\r\n\r\n")) {
+        var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+        if (linux.poll(&fds, 1, 10_000) == 0) return error.TestTimedOut;
+        var b: [1]u8 = undefined;
+        const rc = linux.read(fd, &b, 1);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return error.TestUnexpectedResult;
+        try head.append(a, b[0]);
+    }
+    return .{ .fd = fd, .head = head.items };
+}
+
+/// buildx's side of `buildctl dial-stdio`: an HTTP/2 client whose bytes go raw on the exec's
+/// connection, and whose server's come in Docker's frames, taken apart by a thread into a socket
+/// the client reads.
+const DialClient = struct {
+    fd: linux.fd_t,
+    pair: [2]linux.fd_t = undefined,
+    raw: h2.Fd = undefined,
+    end: h2.Fd = undefined,
+    conn: h2.Conn = undefined,
+    threads: [2]std.Thread = undefined,
+    stderr: std.atomic.Value(u32) = .init(0),
+
+    fn start(dc: *DialClient) !void {
+        var pair: [2]i32 = undefined;
+        if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)) != .SUCCESS) return error.TestUnexpectedResult;
+        dc.pair = pair;
+        dc.raw = .{ .fd = dc.fd };
+        dc.end = .{ .fd = dc.pair[0] };
+        dc.conn = .init(testing.allocator, testing.io, .client, dc.raw.sink());
+        dc.conn.limits.wait_ms = 5000;
+        try dc.conn.start();
+        dc.threads[0] = try std.Thread.spawn(.{}, demuxInto, .{dc});
+        dc.threads[1] = try std.Thread.spawn(.{}, h2.Conn.run, .{ &dc.conn, &dc.end, @as([]const u8, "") });
+    }
+
+    fn demuxInto(dc: *DialClient) void {
+        defer _ = linux.shutdown(dc.pair[1], linux.SHUT.WR);
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        while (true) {
+            var chunk: [16384]u8 = undefined;
+            const rc = linux.read(dc.fd, &chunk, chunk.len);
+            if (linux.errno(rc) != .SUCCESS or rc == 0) return;
+            buf.appendSlice(testing.allocator, chunk[0..rc]) catch return;
+            while (buf.items.len >= 8) {
+                const n = std.mem.readInt(u32, buf.items[4..8], .big);
+                if (buf.items.len < 8 + n) break;
+                if (buf.items[0] == 1) {
+                    _ = linux.sendto(dc.pair[1], buf.items[8..].ptr, n, linux.MSG.NOSIGNAL, null, 0);
+                } else _ = dc.stderr.fetchAdd(1, .acq_rel);
+                buf.replaceRangeAssumeCapacity(0, 8 + n, &.{});
+            }
+        }
+    }
+
+    fn stop(dc: *DialClient) void {
+        _ = linux.shutdown(dc.fd, linux.SHUT.RDWR);
+        dc.threads[0].join();
+        dc.threads[1].join();
+        dc.conn.waitUnused();
+        dc.conn.deinit();
+        _ = linux.close(dc.pair[0]);
+        _ = linux.close(dc.pair[1]);
+        _ = linux.close(dc.fd);
+    }
+};
+
+/// An exec's state as `GET /exec/{id}/json` says it.
+fn execState(path: []const u8, a: Allocator, id: []const u8) !struct { running: bool, exit_code: ?i64 } {
+    const got = try call(path, a, "GET", try std.fmt.allocPrint(a, "/v1.51/exec/{s}/json", .{id}));
+    try testing.expectEqual(@as(u16, 200), got.status);
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, got.body, .{});
+    const code = v.object.get("ExitCode").?;
+    return .{ .running = v.object.get("Running").?.bool, .exit_code = if (code == .integer) code.integer else null };
+}
+
+test "docker api: buildx's docker-container builder, as buildx 0.30 made it: probe, pull, create, config, start, workers, dial-stdio's BuildKit, stop, rm, its volume" {
+    var f = try Fixture.start(test_cfg);
+    defer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b = "/v1.51/containers/buildx_buildkit_zrcap0";
+    // `docker buildx create --bootstrap`, in the captured order.
+    try testing.expectEqual(@as(u16, 404), (try call(f.path, a, "GET", b ++ "/json")).status);
+    const pulled = try call(f.path, a, "POST", "/v1.51/images/create?fromImage=docker.io%2Fmoby%2Fbuildkit&tag=buildx-stable-1");
+    try testing.expectEqual(@as(u16, 200), pulled.status);
+    try expectContains(pulled.body, "Not pulled: zig-runner stands in for moby/buildkit");
+    // The GPU probe: made, and its start is Docker's answer on a machine with none.
+    const probe = try createWith(f.path, a, "", api_buildx.captured_probe);
+    try testing.expectEqual(@as(u16, 201), probe.status);
+    const probed = try call(f.path, a, "POST", try std.fmt.allocPrint(a, "/v1.51/containers/{s}/start", .{try idOf(a, probe.body)}));
+    try testing.expectEqual(@as(u16, 500), probed.status);
+    try expectContains(probed.body, "could not select device driver");
+    const made = try createWith(f.path, a, "?name=buildx_buildkit_zrcap0", api_buildx.captured_builder);
+    try testing.expectEqual(@as(u16, 201), made.status);
+    const id = try idOf(a, made.body);
+    try testing.expectEqual(@as(u16, 409), (try createWith(f.path, a, "?name=buildx_buildkit_zrcap0", api_buildx.captured_builder)).status);
+    // Its config: buildx's empty archive taken, one with settings refused naming the file.
+    const empty: [1024]u8 = @splat(0);
+    try testing.expectEqual(@as(u16, 200), (try send(f.path, a, "PUT", b ++ "/archive?noOverwriteDirNonDir=true&path=%2Fetc", &empty)).status);
+    var toml: [2048]u8 = @splat(0);
+    @memcpy(toml[0..23], "buildkit/buildkitd.toml");
+    _ = try std.fmt.bufPrint(toml[124..135], "{o:0>11}", .{12});
+    toml[156] = '0';
+    @memcpy(toml[512..524], "debug = true");
+    const config = try send(f.path, a, "PUT", b ++ "/archive?path=%2Fetc", &toml);
+    try testing.expectEqual(@as(u16, 501), config.status);
+    try expectContains(config.body, "/etc/buildkit/buildkitd.toml");
+    // Not running: no exec yet.
+    const workers_cmd = "{\"AttachStdin\":true,\"AttachStderr\":true,\"AttachStdout\":true,\"Cmd\":[\"buildctl\",\"debug\",\"workers\"],\"Detach\":false}";
+    try testing.expectEqual(@as(u16, 409), (try send(f.path, a, "POST", b ++ "/exec", workers_cmd)).status);
+    try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", b ++ "/start")).status);
+    try testing.expectEqual(@as(u16, 304), (try call(f.path, a, "POST", b ++ "/start")).status);
+    const inspected = try call(f.path, a, "GET", try std.fmt.allocPrint(a, "/v1.51/containers/{s}/json", .{id[0..12]}));
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, inspected.body, .{});
+    try testing.expect(v.object.get("State").?.object.get("Running").?.bool);
+    try testing.expectEqualStrings("moby/buildkit:buildx-stable-1", v.object.get("Config").?.object.get("Image").?.string);
+    try testing.expectEqualStrings(api_buildx.stand_in_text, v.object.get("Config").?.object.get("Labels").?.object.get(api_buildx.stand_in_label).?.string);
+    try testing.expectEqualStrings("buildx_buildkit_zrcap0_state", v.object.get("Mounts").?.array.items[0].object.get("Name").?.string);
+    // Readiness: the workers listed, the exec done with 0 by the end of its output.
+    const w = try send(f.path, a, "POST", b ++ "/exec", workers_cmd);
+    try testing.expectEqual(@as(u16, 201), w.status);
+    const wid = try idOf(a, w.body);
+    try testing.expectEqual(@as(?i64, null), (try execState(f.path, a, wid)).exit_code);
+    const ws = try startExec(f.path, a, wid);
+    defer _ = linux.close(ws.fd);
+    try expectContains(ws.head, "HTTP/1.1 101 UPGRADED");
+    try expectContains(ws.head, "application/vnd.docker.multiplexed-stream");
+    const listed = try demux(a, try readUntil(a, ws.fd, "\x00never"));
+    try expectContains(listed, "1:ID");
+    try expectContains(listed, "zig-runner");
+    const done = try execState(f.path, a, wid);
+    try testing.expect(!done.running);
+    try testing.expectEqual(@as(?i64, 0), done.exit_code);
+    // Started once only.
+    const again = try startExec(f.path, a, wid);
+    defer _ = linux.close(again.fd);
+    try expectContains(again.head, "HTTP/1.1 409");
+    // Anything else run in it is refused, naming it.
+    const other = try send(f.path, a, "POST", b ++ "/exec", "{\"Cmd\":[\"cat\",\"/etc/passwd\"]}");
+    try testing.expectEqual(@as(u16, 501), other.status);
+    try expectContains(other.body, "running cat /etc/passwd in buildx's builder container");
+    // dial-stdio: BuildKit's API on the exec's stream, as on /grpc.
+    const d = try send(f.path, a, "POST", b ++ "/exec", "{\"AttachStdin\":true,\"AttachStdout\":true,\"AttachStderr\":true,\"Cmd\":[\"buildctl\",\"dial-stdio\"]}");
+    try testing.expectEqual(@as(u16, 201), d.status);
+    const did = try idOf(a, d.body);
+    const ds = try startExec(f.path, a, did);
+    try expectContains(ds.head, "HTTP/1.1 101 UPGRADED");
+    var dc: DialClient = .{ .fd = ds.fd };
+    try dc.start();
+    var stopped = false;
+    defer if (!stopped) dc.stop();
+    {
+        const st = try h2.call(&dc.conn, "/moby.buildkit.v1.Control/ListWorkers", &.{});
+        defer st.release();
+        try h2.writeMessage(st, "", true);
+        var msgs: std.ArrayList([]const u8) = .empty;
+        while (try h2.readMessage(st, a, h2.max_message)) |m| try msgs.append(a, m);
+        try testing.expectEqual(@as(usize, 1), msgs.items.len);
+        try expectContains(msgs.items[0], "zig-runner");
+        try testing.expectEqual(h2.Status.ok, (try h2.ended(st, a)).status);
+    }
+    try testing.expect((try execState(f.path, a, did)).running);
+    dc.stop();
+    stopped = true;
+    try testing.expectEqual(@as(u32, 0), dc.stderr.load(.acquire));
+    // `docker buildx rm`: stop, remove, then its volume, which is in use until then.
+    const vol = "/v1.51/volumes/buildx_buildkit_zrcap0_state";
+    try testing.expectEqual(@as(u16, 409), (try call(f.path, a, "DELETE", vol)).status);
+    try testing.expectEqual(@as(u16, 501), (try call(f.path, a, "POST", b ++ "/kill")).status);
+    try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", b ++ "/stop")).status);
+    try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "DELETE", b ++ "?force=1&v=1")).status);
+    try testing.expectEqual(@as(u16, 404), (try call(f.path, a, "GET", b ++ "/json")).status);
+    try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "DELETE", vol)).status);
+    try testing.expectEqual(@as(u16, 404), (try call(f.path, a, "DELETE", vol)).status);
+    // Any other moby/buildkit container, and a builder that would run otherwise, are refused.
+    const lone = try createWith(f.path, a, "", "{\"Image\":\"moby/buildkit:latest\"}");
+    try testing.expectEqual(@as(u16, 501), lone.status);
+    try expectContains(lone.body, "other than buildx's builder");
+    const flagged = try createWith(f.path, a, "?name=buildx_buildkit_x0", "{\"Image\":\"moby/buildkit:latest\",\"Cmd\":[\"--oci-worker=false\"]}");
+    try testing.expectEqual(@as(u16, 501), flagged.status);
+    try expectContains(flagged.body, "buildkitd flag --oci-worker=false");
 }
 
 test "docker api: a version out of 1.24 to 1.52 is Docker's 400" {

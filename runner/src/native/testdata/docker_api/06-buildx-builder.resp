@@ -8,14 +8,14 @@ Content-Type: text/plain; charset=utf-8
 Content-Length: 2
 Connection: keep-alive
 
-HTTP/1.1 501 Not Implemented
+HTTP/1.1 404 Not Found
 Api-Version: 1.52
 Builder-Version: 2
 Docker-Experimental: false
 Ostype: linux
 Server: zig-runner/0.0.0-recorded (linux)
 Content-Type: application/json
-Content-Length: 255
+Content-Length: 57
 Connection: keep-alive
 
-{"message":"not supported by zig-runner yet: a BuildKit builder container (buildx's docker-container driver, moby/buildkit); use the docker driver: driver: docker in docker/setup-buildx-action, or no setup-buildx-action step (docker buildx use default)"}
+{"message":"No such container: buildx_buildkit_default"}

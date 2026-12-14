@@ -799,9 +799,43 @@ const Calls = struct {
 
 /// `/grpc`, upgraded: BuildKit's services served on `fd` until the CLI goes or the job ends.
 pub fn serveGrpc(s: *Server, fd: linux.fd_t, initial: []const u8) void {
+    serveOn(s, fd, initial, false);
+}
+
+/// `buildctl dial-stdio` in the docker-container driver's builder (`api_buildx.zig`): the same
+/// services, on an exec's hijacked connection. The client's bytes come raw, as an exec's stdin;
+/// the runner's go as its stdout does, in Docker's multiplexed frames.
+pub fn serveExecStream(s: *Server, fd: linux.fd_t, initial: []const u8) void {
+    serveOn(s, fd, initial, true);
+}
+
+/// What the connection writes, each write one frame of stream 1 (stdout): an 8-byte head (the
+/// stream, three zeros, the length) and the bytes. A write is the connection's whole (`h2.Conn`
+/// writes under its lock), so frames never interleave.
+const Framed = struct {
+    end: *h2.Fd,
+
+    fn sink(f: *Framed) h2.Sink {
+        return .{ .ptr = f, .writeFn = write };
+    }
+
+    fn write(ptr: *anyopaque, parts: []const []const u8) error{Gone}!void {
+        const f: *Framed = @ptrCast(@alignCast(ptr));
+        var total: usize = 0;
+        for (parts) |p| total += p.len;
+        var head: [8]u8 = .{ 1, 0, 0, 0, 0, 0, 0, 0 };
+        std.mem.writeInt(u32, head[4..8], std.math.cast(u32, total) orelse return error.Gone, .big);
+        const inner = f.end.sink();
+        try inner.writeFn(inner.ptr, &.{&head});
+        try inner.writeFn(inner.ptr, parts);
+    }
+};
+
+fn serveOn(s: *Server, fd: linux.fd_t, initial: []const u8, framed: bool) void {
     var end: h2.Fd = .{ .fd = fd, .wake_fd = s.wake_fd, .write_ms = s.cfg.limits.write_ms };
+    var frames: Framed = .{ .end = &end };
     var calls: Calls = .{ .s = s };
-    var conn: h2.Conn = .init(s.gpa, s.io, .server, end.sink());
+    var conn: h2.Conn = .init(s.gpa, s.io, .server, if (framed) frames.sink() else end.sink());
     conn.on_stream = .{ .ptr = &calls, .onFn = Calls.onStream };
     conn.start() catch return;
     conn.run(&end, initial);
