@@ -727,7 +727,12 @@ pub fn buildReasonText(b: *Backend, text: []const u8, label: []const u8) !?[]con
 }
 
 pub const Built = union(enum) {
-    image: struct { lowers: []const []const u8, config: images.Image },
+    image: struct {
+        lowers: []const []const u8,
+        config: images.Image,
+        /// The registry reference of the image the build starts from (`baseRef`).
+        base: []const u8 = "",
+    },
     failed: []const u8,
 };
 
@@ -804,7 +809,11 @@ pub fn buildImageWith(b: *Backend, bd: Build, o: BuildOptions) !Built {
         .ok => |built| if (built.lowers.len == 0)
             .{ .failed = "the Dockerfile builds an image with no files" }
         else
-            .{ .image = .{ .lowers = built.lowers, .config = built.config } },
+            .{ .image = .{
+                .lowers = built.lowers,
+                .config = built.config,
+                .base = try baseRef(arena, p, o),
+            } },
         .failed => |f| switch (f.what) {
             .stopped => .{ .failed = stopped_why },
             .copy => .{ .failed = try std.fmt.allocPrint(arena, "the COPY on line {d}: {s}", .{ f.line, f.why }) },
@@ -819,6 +828,27 @@ pub fn buildImageWith(b: *Backend, bd: Build, o: BuildOptions) !Built {
                 }) },
         },
     };
+}
+
+/// The registry reference of the image the plan's last stage starts from, through the stages it
+/// continues (`FROM build`): what a push mounts the base's blobs from (`push.Request.base`). An
+/// image of the job's own (an API build's `FROM mine:1`) gives its own base; "" for `FROM scratch`.
+fn baseRef(arena: Allocator, p: dockerfile.Plan, o: BuildOptions) ![]const u8 {
+    var stage = p.final;
+    // Each stage continues an earlier one, so the walk ends.
+    for (0..p.stages.len) |_| switch (p.stages[stage].base) {
+        .stage => |s| stage = s,
+        .scratch => return "",
+        .image => |i| {
+            const api = o.api orelse return i.ref;
+            const named = api.images.inspect(arena, i.ref) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => return i.ref,
+            };
+            return named.image.base;
+        },
+    };
+    return "";
 }
 
 /// `dockerfile.Runner` over the sandbox: a RUN on the image's layers so far (each idmapped on a

@@ -1,5 +1,6 @@
 //! `docker run` through the job's Docker API (`docker_api.zig`, stage 2 of #448): the API's
-//! `Runner`, which starts the job's containers and pulls their images.
+//! `Runner`, which starts the job's containers, pulls their images, and pushes the job's images
+//! (`docker push`, stage 3: `Runs.push`).
 //!
 //! A container is a sandbox of the job's, as a service is (`services.zig`): a fresh overlay on its
 //! image's layers (`C<n>/U` in the job's directory, kept until it is removed, so a container
@@ -26,6 +27,7 @@ const Backend = @import("Backend.zig");
 const sandbox = @import("sandbox.zig");
 const images = @import("images.zig");
 const registry = @import("oci/registry.zig");
+const oci_push = @import("oci/push.zig");
 const docker_api = @import("docker_api.zig");
 const docker_containers = @import("docker_containers.zig");
 const api_build = @import("api_build.zig");
@@ -39,7 +41,7 @@ pub const Runs = struct {
     gate: *api_build.Builds,
 
     pub fn runner(x: *Runs) docker_api.Runner {
-        return .{ .ptr = x, .pullFn = pull, .startFn = start };
+        return .{ .ptr = x, .pullFn = pull, .startFn = start, .pushFn = push };
     }
 
     /// `docker pull`: the image fetched into the store, or found there, as a service's is
@@ -58,7 +60,45 @@ pub const Runs = struct {
             return .{ .failed = try std.fmt.allocPrint(a, "pulling {s}: {s}", .{ ref, if (why.len > 0) why else @errorName(e) }) };
         };
         if (img.digest) |d| progress.say(try std.fmt.allocPrint(a, "Digest: {s}\n", .{d}));
-        return .{ .image = try api_build.imageOf(a, &.{img.rootfs}, img, realMs()) };
+        // Its own name is where its blobs came from: a push of it mounts them from there.
+        return .{ .image = try api_build.imageOf(a, &.{img.rootfs}, img, ref, realMs()) };
+    }
+
+    /// `docker push`: the image's layers made OCI blobs in the image store, or taken from there,
+    /// and sent with its config and manifest (`oci/push.zig`). Through the gate, so it runs only
+    /// while a step does, and the job's locks on the image's layers are held throughout; but not
+    /// one at a time with builds and starts: it reads only layers, which nothing changes once they
+    /// are published, and the image store, whose blobs it holds against an eviction itself.
+    fn push(ptr: *anyopaque, a: Allocator, req: docker_api.PushRequest) anyerror!docker_api.Pushed {
+        const x: *Runs = @ptrCast(@alignCast(ptr));
+        const b = x.gate.enter() orelse return .{ .failed = ended_step };
+        defer x.gate.leave();
+        // The push is made from the runner's network. A root runner's jobs have one of their own,
+        // where loopback is the job's (a registry in its `services:` on `localhost`, which the
+        // runner does not reach), and link-local is closed to them (cloud metadata, `net.zig`):
+        // the push goes to neither, whatever name or redirect leads there.
+        const own_network = b.how.userns == .mapped;
+        var why: []const u8 = "";
+        const pushed = oci_push.push(a, x.gpa, x.io, .{ .root = b.store_cfg.root }, .{
+            .lowers = req.image.lowers,
+            .config = req.image.config,
+            .created_ms = req.image.created_ms,
+        }, .{
+            .target = req.target,
+            .creds = req.creds,
+            .base = if (req.image.base.len > 0) req.image.base else null,
+            .ids = b.ids(),
+            .deny = if (own_network) .local else .none,
+            .progress = req.progress,
+        }, &why) catch |e| {
+            if (e == error.Canceled) return e;
+            if (e == error.AddressRefused) return .{ .failed = try std.fmt.allocPrint(a, "not " ++
+                "supported by zig-runner yet: {s}; this job has a network of its own, and the " ++
+                "runner pushes from the host's, where such an address is not the job's", .{why}) };
+            if (why.len == 0) why = try std.fmt.allocPrint(a, "pushing {s}: {t}", .{ req.target, e });
+            return .{ .failed = why };
+        };
+        return .{ .pushed = pushed };
     }
 
     /// `docker start`: the container's sandbox set up from what the Backend has now, and run on a

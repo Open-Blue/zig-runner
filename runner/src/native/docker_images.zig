@@ -66,6 +66,10 @@ pub const Image = struct {
     /// Its layers in the native store, top first, the base's rootfs last: what a container of it is
     /// made of (stage 2).
     lowers: []const []const u8,
+    /// The registry reference its base image came from (a build's `FROM`, a pull's own name), or
+    /// "" when unknown (`FROM scratch`): a push mounts the base's blobs from there
+    /// (`push.Request.base`).
+    base: []const u8 = "",
 };
 
 /// An image and the tags that point at it, copied out for one answer.
@@ -137,6 +141,7 @@ pub const Index = struct {
                     .user = try a.dupe(u8, img.config.user),
                 },
                 .lowers = try dupeAll(a, img.lowers),
+                .base = try a.dupe(u8, img.base),
             };
             try x.images.append(a, copy);
             break :blk copy;
@@ -188,6 +193,29 @@ pub const Index = struct {
         const out = try a.alloc(Named, x.images.items.len);
         for (x.images.items, 0..) |img, i| out[out.len - 1 - i] = .{ .image = img, .tags = try x.tagsOf(a, img) };
         return out;
+    }
+
+    /// A tag and the image it points at, copied out (`inRepository`).
+    pub const Tagged = struct { name: []const u8, image: *const Image };
+
+    /// Every tag of the repository `repo` (a name without a tag), oldest tag first, as
+    /// `docker push --all-tags` pushes them. An image stays valid for as long as the index: one
+    /// removed is not freed before then.
+    pub fn inRepository(x: *Index, a: Allocator, repo: []const u8) Error![]const Tagged {
+        if (hasTag(repo)) return error.InvalidReference;
+        var buf: [max_name + 1 + max_tag]u8 = undefined;
+        const n = try normalize(&buf, repo);
+        const want = n[0 .. std.mem.lastIndexOfScalar(u8, n, ':').? + 1];
+        x.lock();
+        defer x.unlock();
+        var out: std.ArrayList(Tagged) = .empty;
+        for (x.tags.items) |t| {
+            const rest = std.mem.cutPrefix(u8, t.name, want) orelse continue;
+            // `app:5000/x:v1` starts with `app:` too: its `app:5000` is a registry.
+            if (std.mem.indexOfAny(u8, rest, ":/") != null) continue;
+            try out.append(a, .{ .name = try a.dupe(u8, t.name), .image = t.image });
+        }
+        return out.items;
     }
 
     /// `docker rmi <name>`. A tag is untagged, and its image deleted when no tag is left. An ID
@@ -281,7 +309,7 @@ pub fn short(id: []const u8) []const u8 {
 }
 
 /// Whether `ref`'s last component has a tag (a `:` before the last `/` is a registry's port).
-fn hasTag(ref: []const u8) bool {
+pub fn hasTag(ref: []const u8) bool {
     const last = ref[(if (std.mem.lastIndexOfScalar(u8, ref, '/')) |s| s + 1 else 0)..];
     return std.mem.indexOfScalar(u8, last, ':') != null;
 }
@@ -441,6 +469,34 @@ test "docker images: a tag moves to the newer build, and the older image stays u
     _ = try x.put(testImage('b'), "app:v2");
     try testing.expectEqual(2, (try x.list(a)).len);
     try testing.expectEqual(2, (try x.inspect(a, "bbbb")).tags.len);
+}
+
+test "docker images: a repository's tags, for a push of them all, and the base an image came from" {
+    var x: Index = .init(testing.allocator, testing.io);
+    defer x.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var based = testImage('a');
+    based.base = "alpine:3.22";
+    _ = try x.put(based, "localhost:5000/app:v1");
+    _ = try x.put(testImage('b'), "localhost:5000/app:v2");
+    // Another repository, and one whose registry's name starts as this one's does.
+    _ = try x.put(testImage('c'), "localhost:5000/app/sub:v1");
+    _ = try x.put(testImage('c'), "localhost:5000/other:v1");
+    _ = try x.put(testImage('c'), "app:v1");
+    _ = try x.put(testImage('c'), "app:5000/x:v1");
+    const got = try x.inRepository(a, "localhost:5000/app");
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqualStrings("localhost:5000/app:v1", got[0].name);
+    try testing.expectEqualStrings("alpine:3.22", got[0].image.base);
+    try testing.expectEqualStrings("localhost:5000/app:v2", got[1].name);
+    try testing.expectEqualStrings("", got[1].image.base);
+    const short_name = try x.inRepository(a, "docker.io/library/app");
+    try testing.expectEqual(1, short_name.len);
+    try testing.expectEqualStrings("app:v1", short_name[0].name);
+    try testing.expectEqual(0, (try x.inRepository(a, "none")).len);
+    try testing.expectError(error.InvalidReference, x.inRepository(a, "app:v1"));
 }
 
 test "docker images: tag, then rmi by tag untags and deletes with the last one" {

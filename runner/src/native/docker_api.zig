@@ -35,6 +35,12 @@
 //!   DELETE /containers/{id}        `docker rm`, `-f` kills it first
 //!   POST /images/create            `docker pull`, through `Runner.pullFn`: the image the job's
 //!
+//! Stage 3 adds `docker push` (`oci/push.zig`):
+//!
+//!   POST /images/{name}/push       the job's image `name:tag` (every tag of `name` without one)
+//!                                  pushed by `Runner.pushFn`, with `X-Registry-Auth`'s
+//!                                  credentials, its progress streamed as Docker's (`servePush`)
+//!
 //! and the rest:
 //!
 //!   /grpc, /session, /build?version=2
@@ -64,6 +70,7 @@ const docker_images = @import("docker_images.zig");
 const docker_containers = @import("docker_containers.zig");
 const timefmt = @import("../timefmt.zig");
 const oci_layer = @import("oci/layer.zig");
+const registry = @import("oci/registry.zig");
 const Sha256 = @import("../sha256.zig").Sha256;
 
 /// The newest API version served, answered as `API-Version`.
@@ -160,8 +167,28 @@ pub const Builder = struct {
 /// Registry credentials from `X-Registry-Auth` (`docker login`'s, for a pull).
 pub const Auth = struct { username: []const u8, password: []const u8 };
 
-/// What starts the job's containers and pulls their images (`POST /containers/{id}/start`,
-/// `POST /images/create`), on the connection's thread: `Backend`'s, over the job's sandboxes
+/// What `POST /images/{name}/push` hands the runner (`Runner.pushFn`): one tag of the job's.
+pub const PushRequest = struct {
+    /// The image, which the index keeps for as long as the job (`docker_images.Index`).
+    image: *const docker_images.Image,
+    /// Where it goes: `registry/repository:tag`, as `docker_images.normalize` writes it.
+    target: []const u8,
+    /// From `X-Registry-Auth` (`registry.parseRegistryAuth`); null for an anonymous push. Never
+    /// logged, and never in a message.
+    creds: ?registry.Credentials,
+    /// Told of each blob, and said to the client as Docker's push progress.
+    progress: registry.Progress,
+};
+
+pub const Pushed = union(enum) {
+    pushed: registry.Pushed,
+    /// Why not, shown to the CLI as the push's error.
+    failed: []const u8,
+};
+
+/// What starts the job's containers, pulls their images and pushes the job's images
+/// (`POST /containers/{id}/start`, `POST /images/create`, `POST /images/{name}/push`), on the
+/// connection's thread: `Backend`'s, over the job's sandboxes and the image store
 /// (`api_run.zig`); a fake in the tests.
 pub const Runner = struct {
     ptr: *anyopaque,
@@ -172,6 +199,9 @@ pub const Runner = struct {
     /// has called `table.started` with its `Control`, writes its output (`table.output`) and calls
     /// `table.finish` when it ends. Otherwise why it could not start, and the caller says so.
     startFn: *const fn (ptr: *anyopaque, a: Allocator, table: *docker_containers.Table, c: *docker_containers.Container) anyerror!?[]const u8,
+    /// Pushes `req.image` to `req.target` (`oci/push.zig`): its manifest's digest and size, or why
+    /// not. A cancel is returned as the error it is.
+    pushFn: *const fn (ptr: *anyopaque, a: Allocator, req: PushRequest) anyerror!Pushed,
 };
 
 pub const Config = struct {
@@ -186,7 +216,8 @@ pub const Config = struct {
     scratch: []const u8 = "",
     /// What builds `POST /build`'s images; null, and a build is 501.
     builder: ?Builder = null,
-    /// What starts the containers and pulls images; null, and a start or a pull is 501.
+    /// What starts the containers, pulls images and pushes them; null, and a start, a pull or a
+    /// push is 501.
     runner: ?Runner = null,
     /// Tests only: how long a request waits before it is routed and counted, so that a test can
     /// end a step with its request still unread (`settle`).
@@ -210,9 +241,10 @@ pub const Stats = struct {
     /// `POST /build`s handed to the builder, and the ones that made an image.
     builds: u32 = 0,
     built: u32 = 0,
-    /// Containers created, and images pulled.
+    /// Containers created, images pulled, and tags pushed (each tag of a `--all-tags` push).
     containers: u32 = 0,
     pulls: u32 = 0,
+    pushes: u32 = 0,
     /// Requests other than `/_ping`, `/version` and `/info`, whatever their answer: what they did
     /// or saw is the job's API's state (its images), in no step's key, so the step cache must not
     /// replay a step that made one.
@@ -253,6 +285,7 @@ pub const Server = struct {
         builds: std.atomic.Value(u32) = .init(0),
         built: std.atomic.Value(u32) = .init(0),
         pulls: std.atomic.Value(u32) = .init(0),
+        pushes: std.atomic.Value(u32) = .init(0),
     } = .{},
 
     const Slot = struct {
@@ -363,6 +396,7 @@ pub const Server = struct {
             .built = c.built.load(.acquire),
             .containers = s.containers.counts().created,
             .pulls = c.pulls.load(.acquire),
+            .pushes = c.pushes.load(.acquire),
         };
     }
 
@@ -957,8 +991,8 @@ const Answer = struct {
 };
 
 const Handoff = struct {
-    kind: enum { create, pull, wait, attach, logs },
-    /// The container's name or ID, as the path gave it.
+    kind: enum { create, pull, push, wait, attach, logs },
+    /// The container's name or ID, or the image's name for a push, as the path gave it.
     target: []const u8 = "",
     query: []const u8,
 };
@@ -1488,9 +1522,16 @@ const BuildStream = struct {
 // --- images (stage 1b) ---
 
 /// The endpoints under `/images/` (`rest` is the path after it), or null for one that is not
-/// served yet (push, history, pull: later stages).
+/// served yet (history, save, load, prune: later stages).
 fn routeImages(a: Allocator, s: *Server, method: []const u8, rest: []const u8, query: []const u8) !?Answer {
     const is_get = std.mem.eql(u8, method, "GET");
+    // `docker push`: streamed by `servePush`.
+    const is_push = std.mem.endsWith(u8, rest, "/push") and rest.len > "/push".len;
+    if (std.mem.eql(u8, method, "POST") and is_push) {
+        const name = rest[0 .. rest.len - "/push".len];
+        const h: Handoff = .{ .kind = .push, .target = name, .query = query };
+        return .{ .status = 200, .body = "", .handoff = h };
+    }
     if (is_get and std.mem.eql(u8, rest, "json")) {
         // `docker images <name>` filters by reference: a filter not applied would list the wrong
         // images, so it is said instead.
@@ -2063,6 +2104,7 @@ fn serveHandoff(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Hando
     switch (h.kind) {
         .create => serveCreate(s, fd, a, req, h.query, prefix),
         .pull => servePull(s, fd, a, req, h.query),
+        .push => servePush(s, fd, a, req, h),
         .wait => serveWait(s, fd, a, req, h),
         .attach => serveAttach(s, fd, a, req, h),
         .logs => serveLogs(s, fd, a, req, h),
@@ -2416,7 +2458,7 @@ fn pullOf(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, query: []const
     if (from.len == 0) return try failure(a, 400, "a pull names no image (fromImage)");
     if (std.mem.indexOfScalar(u8, from, '@') != null or std.mem.indexOfScalar(u8, tag, ':') != null)
         return try failure(a, 501, "not supported by zig-runner yet: pulling an image by its digest; the job's " ++
-            "images are named by tag until stage 3");
+            "images are named by tag, with no digests");
     if (try queryParam(a, query, "platform")) |p| if (!platformOk(p))
         return try failure(a, 501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: pulling for {s} on linux/{s}", .{ try cleanText(a, p, 64), archName() }));
     const last = if (std.mem.lastIndexOfScalar(u8, from, '/')) |i| i + 1 else 0;
@@ -2473,6 +2515,136 @@ fn decodeBase64(a: Allocator, text: []const u8) ?[]const u8 {
     dec.decode(out, std_text) catch return null;
     return out;
 }
+
+// --- push (stage 3) ---
+
+/// `POST /images/{name}/push?tag=`: `docker push`, by the runner (`Runner.pushFn`, over
+/// `oci/push.zig`), of the job's image `name:tag`, or of every tag of `name` when there is no tag
+/// (`docker push --all-tags`). The answer is Docker's stream of JSON messages: `The push refers to
+/// repository [...]`, then each blob's `Preparing`, `Layer already exists`, `Mounted from <repo>`,
+/// `Pushing` (with its `progressDetail`) and `Pushed`, and for each tag
+/// `<tag>: digest: <digest> size: <size>` with an `aux` saying the same, or an `errorDetail`.
+fn servePush(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff) void {
+    const answer = pushOf(s, fd, a, req, h) catch |e| answerOrOom(a, e);
+    if (answer) |x| finishWith(s, fd, a, req, x, false);
+}
+
+/// What `servePush` answers instead of the push's stream, or null once the stream was the answer.
+fn pushOf(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff) !?Answer {
+    const runner = s.cfg.runner orelse return try failure(a, 501, "not supported by zig-runner " ++
+        "yet: docker push (this job's API has no runner)");
+    if (try queryParam(a, h.query, "platform")) |p| if (!pushPlatformOk(a, p))
+        return try failure(a, 501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: " ++
+            "pushing for the platform {s}; this job's images are linux/{s}", .{
+            try cleanText(a, p, 128), archName(),
+        }));
+    // Never echoed: what is wrong with it is said, never what it holds.
+    const creds = registry.parseRegistryAuth(a, req.registry_auth) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.BadRegistryAuth => return try failure(a, 400, "the X-Registry-Auth header is not " ++
+            "base64 of Docker's JSON credentials (docker login's)"),
+    };
+    const tag = (try queryParam(a, h.query, "tag")) orelse "";
+    const asked = if (tag.len == 0) h.target else try std.fmt.allocPrint(a, "{s}:{s}", .{
+        h.target, tag,
+    });
+    const shown = try cleanText(a, asked, 300);
+    const invalid = try std.fmt.allocPrint(a, "invalid reference format: {s}", .{shown});
+    // A tag in the name and another in the query is no reference; a digest names no image here.
+    const tag_twice = tag.len > 0 and docker_images.hasTag(h.target);
+    const digest = std.mem.indexOfScalar(u8, asked, '@') != null;
+    if (tag_twice or digest) return try failure(a, 400, invalid);
+    var buf: [400]u8 = undefined;
+    const normal = docker_images.normalize(&buf, asked) catch return try failure(a, 400, invalid);
+    const one = try a.dupe(u8, normal);
+    // Without a tag, `--all-tags`: every tag of the repository.
+    const tags: []const docker_images.Index.Tagged = if (!docker_images.hasTag(asked))
+        s.images.inRepository(a, asked) catch |e| return try imageFailure(a, e, shown)
+    else if (s.images.inspect(a, one)) |named|
+        try a.dupe(docker_images.Index.Tagged, &.{.{ .name = one, .image = named.image }})
+    else |e| switch (e) {
+        error.NoSuchImage => &.{},
+        else => return try imageFailure(a, e, shown),
+    };
+    // Docker's words, which the CLI shows as they are.
+    if (tags.len == 0) return try failure(a, 404, try std.fmt.allocPrint(a, "An image does not " ++
+        "exist locally with the tag: {s}", .{one[0..std.mem.lastIndexOfScalar(u8, one, ':').?]}));
+    const ref = registry.parseRef(a, tags[0].name) catch return try failure(a, 400, invalid);
+
+    var stream: BuildStream = .{ .s = s, .fd = fd };
+    defer stream.deinit();
+    if (!stream.begin()) return null;
+    stream.send(.{ .status = try std.fmt.allocPrint(a, "The push refers to repository [{s}/{s}]", .{
+        ref.registry, ref.repository,
+    }) });
+    var said: PushSaid = .{ .stream = &stream };
+    for (tags) |t| {
+        _ = s.counters.pushes.fetchAdd(1, .acq_rel);
+        const pushed = runner.pushFn(runner.ptr, a, .{
+            .image = t.image,
+            .target = t.name,
+            .creds = creds,
+            .progress = said.progress(),
+        }) catch |e| Pushed{ .failed = try failedBy(a, "the push", e) };
+        switch (pushed) {
+            .failed => |why| {
+                stream.fail(why);
+                break;
+            },
+            .pushed => |p| {
+                const name = t.name[std.mem.lastIndexOfScalar(u8, t.name, ':').? + 1 ..];
+                stream.send(.{ .status = try std.fmt.allocPrint(a, "{s}: digest: {s} size: {d}", .{
+                    name, p.digest, p.size,
+                }) });
+                stream.send(.{
+                    .progressDetail = empty_object,
+                    .aux = .{ .Tag = name, .Digest = p.digest, .Size = p.size },
+                });
+            },
+        }
+    }
+    return stream.end();
+}
+
+/// A push's `platform` (API 1.46: JSON of an OCI platform), which may only name what the job's
+/// images are: this machine's linux. A field not known here (a variant, an OS version) is not one
+/// to ignore, so it is refused.
+fn pushPlatformOk(a: Allocator, text: []const u8) bool {
+    if (text.len == 0 or std.mem.eql(u8, text, "{}")) return true;
+    const P = struct { os: []const u8 = "", architecture: []const u8 = "" };
+    const p = std.json.parseFromSliceLeaky(P, a, text, .{}) catch return false;
+    return (p.os.len == 0 or std.mem.eql(u8, p.os, "linux")) and
+        (p.architecture.len == 0 or std.mem.eql(u8, p.architecture, archName()));
+}
+
+/// A push's blobs, as Docker says them: one message each time one moves on, under its short
+/// digest (`registry.Progress`).
+const PushSaid = struct {
+    stream: *BuildStream,
+
+    fn progress(p: *PushSaid) registry.Progress {
+        return .{ .ptr = p, .eventFn = event };
+    }
+
+    fn event(ptr: *anyopaque, e: registry.Progress.Event) void {
+        const p: *PushSaid = @ptrCast(@alignCast(ptr));
+        const st = p.stream;
+        var buf: [320]u8 = undefined;
+        const status = switch (e.what) {
+            .preparing => "Preparing",
+            .exists => "Layer already exists",
+            .mounted => std.fmt.bufPrint(&buf, "Mounted from {s}", .{e.from}) catch
+                "Mounted from another repository",
+            .pushing => return st.send(.{
+                .status = "Pushing",
+                .progressDetail = .{ .current = e.bytes, .total = e.total },
+                .id = e.digest,
+            }),
+            .pushed => "Pushed",
+        };
+        st.send(.{ .status = status, .progressDetail = empty_object, .id = e.digest });
+    }
+};
 
 /// `value` as JSON and a newline, as Docker's daemon writes its answers.
 fn jsonLine(a: Allocator, value: anytype) ![]const u8 {
@@ -2843,7 +3015,7 @@ test "docker api: every other endpoint is 501 naming the method and the path" {
     try expectMessage(&f, "GET", "/networks", 501, prefix ++ "GET /networks");
     try expectMessage(&f, "POST", "/v1.43/containers/x/exec", 501, prefix ++ "POST /containers/x/exec");
     try expectMessage(&f, "POST", "/volumes/create", 501, prefix ++ "POST /volumes/create");
-    try expectMessage(&f, "POST", "/v1.52/images/alpine/push", 501, prefix ++ "POST /images/alpine/push");
+    try expectMessage(&f, "GET", "/v1.52/images/alpine/history", 501, prefix ++ "GET /images/alpine/history");
     try expectMessage(&f, "POST", "/_ping", 501, prefix ++ "POST /_ping");
     try expectMessage(&f, "GET", "/", 501, prefix ++ "GET /");
     try expectMessage(&f, "GET", "/v1.30", 501, prefix ++ "GET /");
@@ -3901,9 +4073,52 @@ test "docker api: settle returns at once for an idle connection opened before th
 /// 1 to N. A command starting `fail` does not start.
 const FakeRunner = struct {
     pulls: std.atomic.Value(u32) = .init(0),
+    /// What it was asked to push, `<target> <image ID's short form> <base> <user>` a line.
+    pushed: std.ArrayList(u8) = .empty,
+    /// An image store of the test's: its pushes are then the real one (`oci/push.zig`), the test's
+    /// own user the image's root, as on a rootless runner (`Backend.ids`).
+    store: []const u8 = "",
 
     fn runner(fr: *FakeRunner) Runner {
-        return .{ .ptr = fr, .pullFn = pull, .startFn = start };
+        return .{ .ptr = fr, .pullFn = pull, .startFn = start, .pushFn = push };
+    }
+
+    /// Says each kind of progress once, as `push.push` would, and fails a target in `denied/`
+    /// with a registry's words; with a `store`, the real push.
+    fn push(ptr: *anyopaque, a: Allocator, req: PushRequest) anyerror!Pushed {
+        const fr: *FakeRunner = @ptrCast(@alignCast(ptr));
+        if (fr.store.len > 0) {
+            var why: []const u8 = "";
+            const pushed = oci_push.push(a, testing.allocator, testing.io, .{ .root = fr.store }, .{
+                .lowers = req.image.lowers,
+                .config = req.image.config,
+                .created_ms = req.image.created_ms,
+            }, .{
+                .target = req.target,
+                .creds = req.creds,
+                .ids = .{ .base = linux.getuid(), .count = 1 },
+                .progress = req.progress,
+            }, &why) catch |e| return .{ .failed = if (why.len > 0) why else @errorName(e) };
+            return .{ .pushed = pushed };
+        }
+        try fr.pushed.print(testing.allocator, "{s} {s} {s} {s}\n", .{
+            req.target,
+            docker_images.short(req.image.id),
+            req.image.base,
+            if (req.creds) |cr| cr.username else "nobody",
+        });
+        if (std.mem.indexOf(u8, req.target, "denied/") != null)
+            return .{ .failed = "registry.test/denied/app:v1: HTTP 403 DENIED: requested access to the resource is denied" };
+        const p = req.progress;
+        p.eventFn(p.ptr, .{ .digest = "aaaaaaaaaaaa", .what = .preparing });
+        p.eventFn(p.ptr, .{ .digest = "aaaaaaaaaaaa", .what = .exists });
+        p.eventFn(p.ptr, .{ .digest = "bbbbbbbbbbbb", .what = .preparing });
+        p.eventFn(p.ptr, .{ .digest = "bbbbbbbbbbbb", .what = .mounted, .from = "library/alpine" });
+        p.eventFn(p.ptr, .{ .digest = "cccccccccccc", .what = .preparing });
+        p.eventFn(p.ptr, .{ .digest = "cccccccccccc", .what = .pushing, .total = 10 });
+        p.eventFn(p.ptr, .{ .digest = "cccccccccccc", .what = .pushing, .bytes = 10, .total = 10 });
+        p.eventFn(p.ptr, .{ .digest = "cccccccccccc", .what = .pushed, .bytes = 10, .total = 10 });
+        return .{ .pushed = .{ .digest = try std.fmt.allocPrint(a, "sha256:{s}", .{&@as([64]u8, @splat('d'))}), .size = 528 } };
     }
 
     fn pull(ptr: *anyopaque, a: Allocator, ref: []const u8, auth: ?Auth, progress: Progress) anyerror!Built {
@@ -4231,4 +4446,209 @@ test "docker api: a container option not served is refused by name before anythi
     try testing.expectEqualStrings("[]\n", ps.body);
     try testing.expectEqual(@as(u16, 404), (try call(f.path, a, "POST", "/containers/nope/start")).status);
     try testing.expectEqual(@as(u16, 404), (try call(f.path, a, "GET", "/containers/nope/logs?stdout=1")).status);
+}
+
+// --- push (stage 3) ---
+
+const oci_push = @import("oci/push.zig");
+const testregistry = @import("oci/testregistry.zig");
+
+/// `X-Registry-Auth` for `login` (Docker's JSON), as the CLI writes it: URL-safe base64. Encoded
+/// at run time: an encoded login in the source is what a secret scan flags.
+fn registryAuth(a: Allocator, login: []const u8) ![]const u8 {
+    const enc = std.base64.url_safe.Encoder;
+    const out = try a.alloc(u8, enc.calcSize(login.len));
+    return enc.encode(out, login);
+}
+
+/// `POST target`, with `X-Registry-Auth: auth` unless it is "", on a connection of its own, read to
+/// its end: the status, and the body (a stream's messages, dechunked).
+fn postPush(path: []const u8, a: Allocator, target: []const u8, auth: []const u8) !struct { status: u16, body: []const u8 } {
+    const fd = try connect(path);
+    defer _ = linux.close(fd);
+    const req = try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nHost: x\r\n{s}{s}{s}\r\n", .{
+        target,
+        if (auth.len > 0) "X-Registry-Auth: " else "",
+        auth,
+        if (auth.len > 0) "\r\n" else "",
+    });
+    _ = linux.sendto(fd, req.ptr, req.len, linux.MSG.NOSIGNAL, null, 0);
+    // A stream ends with its last chunk; any other answer closes the connection.
+    const text = try readUntil(a, fd, "\r\n0\r\n\r\n");
+    const head_end = std.mem.indexOf(u8, text, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+    const streamed = std.mem.indexOf(u8, text[0..head_end], "Transfer-Encoding: chunked") != null;
+    return .{ .status = statusOf(text), .body = if (streamed) try dechunk(a, bodyOf(text)) else bodyOf(text) };
+}
+
+test "docker api: docker push: each blob's progress as Docker says it, the digest line and its aux; every tag of a repository; a refusal ends it" {
+    var fr: FakeRunner = .{};
+    defer fr.pushed.deinit(testing.allocator);
+    var f = try startRunning(&fr);
+    defer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var based = testImage('6');
+    based.base = "alpine:3.22";
+    _ = try f.server.images.put(based, "registry.test/team/app:v1");
+
+    const auth = try registryAuth(a, "{\"username\":\"me\",\"password\":\"secret\"}");
+    const one = try postPush(f.path, a, "/v1.52/images/registry.test/team/app/push?tag=v1", auth);
+    try testing.expectEqual(@as(u16, 200), one.status);
+    const d = "sha256:" ++ repeat("d", 64);
+    try testing.expectEqualStrings("{\"status\":\"The push refers to repository [registry.test/team/app]\"}\n" ++
+        "{\"status\":\"Preparing\",\"progressDetail\":{},\"id\":\"aaaaaaaaaaaa\"}\n" ++
+        "{\"status\":\"Layer already exists\",\"progressDetail\":{},\"id\":\"aaaaaaaaaaaa\"}\n" ++
+        "{\"status\":\"Preparing\",\"progressDetail\":{},\"id\":\"bbbbbbbbbbbb\"}\n" ++
+        "{\"status\":\"Mounted from library/alpine\",\"progressDetail\":{},\"id\":\"bbbbbbbbbbbb\"}\n" ++
+        "{\"status\":\"Preparing\",\"progressDetail\":{},\"id\":\"cccccccccccc\"}\n" ++
+        "{\"status\":\"Pushing\",\"progressDetail\":{\"current\":0,\"total\":10},\"id\":\"cccccccccccc\"}\n" ++
+        "{\"status\":\"Pushing\",\"progressDetail\":{\"current\":10,\"total\":10},\"id\":\"cccccccccccc\"}\n" ++
+        "{\"status\":\"Pushed\",\"progressDetail\":{},\"id\":\"cccccccccccc\"}\n" ++
+        "{\"status\":\"v1: digest: " ++ d ++ " size: 528\"}\n" ++
+        "{\"progressDetail\":{},\"aux\":{\"Tag\":\"v1\",\"Digest\":\"" ++ d ++ "\",\"Size\":528}}\n", one.body);
+    // The runner had the image, where its base came from and the credentials; the client's answer
+    // has nothing of them.
+    try testing.expectEqualStrings("registry.test/team/app:v1 666666666666 alpine:3.22 me\n", fr.pushed.items);
+    try testing.expect(std.mem.indexOf(u8, one.body, "secret") == null);
+
+    // With no tag, every tag of the repository, each with its digest line.
+    _ = try f.server.images.put(testImage('7'), "registry.test/team/app:v2");
+    _ = try f.server.images.put(testImage('7'), "registry.test/team/other:v2");
+    fr.pushed.clearRetainingCapacity();
+    const all = try postPush(f.path, a, "/images/registry.test/team/app/push", "");
+    try testing.expectEqual(@as(u16, 200), all.status);
+    try expectContains(all.body, "{\"status\":\"v1: digest: ");
+    try expectContains(all.body, "{\"status\":\"v2: digest: ");
+    try expectContains(all.body, "\"aux\":{\"Tag\":\"v2\",");
+    try testing.expectEqualStrings("registry.test/team/app:v1 666666666666 alpine:3.22 nobody\n" ++
+        "registry.test/team/app:v2 777777777777  nobody\n", fr.pushed.items);
+
+    // A refusal is Docker's error message in the stream, and the tags after it are not tried.
+    _ = try f.server.images.put(testImage('8'), "registry.test/denied/app:v1");
+    _ = try f.server.images.put(testImage('8'), "registry.test/denied/app:v2");
+    fr.pushed.clearRetainingCapacity();
+    const denied = try postPush(f.path, a, "/images/registry.test/denied/app/push", "");
+    try testing.expectEqual(@as(u16, 200), denied.status);
+    const why = "registry.test/denied/app:v1: HTTP 403 DENIED: requested access to the resource is denied";
+    try expectContains(denied.body, "{\"errorDetail\":{\"message\":\"" ++ why ++ "\"},\"error\":\"" ++ why ++ "\"}\n");
+    try testing.expect(std.mem.indexOf(u8, denied.body, "digest:") == null);
+    try testing.expectEqualStrings("registry.test/denied/app:v1 888888888888  nobody\n", fr.pushed.items);
+    // Each tag handed to the runner is counted, and so is each request beyond ping.
+    const st = f.server.stats();
+    try testing.expectEqual(@as(u32, 4), st.pushes);
+    try testing.expectEqual(@as(u32, 3), st.beyond);
+}
+
+test "docker api: a push refused before it starts: an image the job lacks, unreadable credentials, two tags, a digest, another platform, no runner" {
+    var fr: FakeRunner = .{};
+    defer fr.pushed.deinit(testing.allocator);
+    var f = try startRunning(&fr);
+    defer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Docker's words for an image the job does not have, by one tag or all of them.
+    for ([_][]const u8{ "/v1.52/images/nope/push?tag=v1", "/images/nope/push", "/images/x/push?tag=2" }) |target| {
+        const missing = try postPush(f.path, a, target, "");
+        try testing.expectEqual(@as(u16, 404), missing.status);
+        try expectContains(missing.body, "An image does not exist locally with the tag: ");
+    }
+    // Credentials that cannot be read are said to be so, and are not echoed.
+    const bad_auth = try postPush(f.path, a, "/images/x/push?tag=1", "not-base64!");
+    try testing.expectEqual(@as(u16, 400), bad_auth.status);
+    try expectContains(bad_auth.body, "the X-Registry-Auth header is not base64");
+    try testing.expect(std.mem.indexOf(u8, bad_auth.body, "not-base64!") == null);
+    // A tag in the name and in the query, or a digest, names no image to push.
+    const twice = try postPush(f.path, a, "/images/x:1/push?tag=1", "");
+    try testing.expectEqual(@as(u16, 400), twice.status);
+    try expectContains(twice.body, "invalid reference format: x:1:1");
+    const digest = try postPush(f.path, a, "/images/x@sha256:" ++ repeat("0", 64) ++ "/push", "");
+    try testing.expectEqual(@as(u16, 400), digest.status);
+    // Another platform, or one with a field not known here, is refused; this machine's is pushed.
+    const other = "%7B%22os%22%3A%22linux%22%2C%22architecture%22%3A%22s390x%22%7D";
+    const variant = "%7B%22os%22%3A%22linux%22%2C%22variant%22%3A%22v7%22%7D";
+    for ([_][]const u8{ other, variant }) |p| {
+        const refused = try postPush(f.path, a, try std.fmt.allocPrint(a, "/images/x/push?tag=1&platform={s}", .{p}), "");
+        try testing.expectEqual(@as(u16, 501), refused.status);
+        try expectContains(refused.body, "not supported by zig-runner yet: pushing for the platform {");
+    }
+    try testing.expectEqualStrings("", fr.pushed.items);
+    const own = try std.fmt.allocPrint(a, "/images/x/push?tag=1&platform=%7B%22os%22%3A%22linux%22%2C" ++
+        "%22architecture%22%3A%22{s}%22%7D", .{archName()});
+    const pushed = try postPush(f.path, a, own, "");
+    try testing.expectEqual(@as(u16, 200), pushed.status);
+    try expectContains(pushed.body, "{\"status\":\"1: digest: ");
+    try testing.expectEqualStrings("x:1 111111111111  nobody\n", fr.pushed.items);
+
+    // An API with no runner pushes nothing, and says so.
+    var bare = try Fixture.start(test_cfg);
+    defer _ = bare.finish();
+    _ = try bare.server.images.put(testImage('1'), "x:1");
+    const no_runner = try postPush(bare.path, a, "/images/x/push?tag=1", "");
+    try testing.expectEqual(@as(u16, 501), no_runner.status);
+    try expectContains(no_runner.body, "not supported by zig-runner yet: docker push");
+}
+
+test "docker api: docker push of a built image to a registry: its real digests, its blobs sent once, the credentials to the registry alone" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var server: testregistry.PushRegistry = .{ .private = true };
+    try server.start();
+    defer server.stop();
+    var fr: FakeRunner = .{ .store = try std.fmt.allocPrint(a, "{s}/store", .{root}) };
+    var cfg = test_cfg;
+    cfg.runner = fr.runner();
+    var f = try Fixture.start(cfg);
+    defer _ = f.finish();
+
+    // A built image as the layer store keeps one: `<dir>/fs` a layer, top first, its base's last.
+    try tmp.dir.createDirPath(io, "base/fs/etc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "base/fs/etc/os-release", .data = "ID=test\n" });
+    try tmp.dir.createDirPath(io, "l1/fs/app");
+    try tmp.dir.writeFile(io, .{ .sub_path = "l1/fs/app/main", .data = "built\n" });
+    const tag = try server.image(a, "test/app:v1");
+    _ = try f.server.images.put(.{
+        .id = "sha256:" ++ repeat("9", 64),
+        .created_ms = 1_700_000_000_000,
+        .config = .{ .cmd = &.{"/app/main"} },
+        .lowers = &.{ try std.fmt.allocPrint(a, "{s}/l1/fs", .{root}), try std.fmt.allocPrint(a, "{s}/base/fs", .{root}) },
+    }, tag);
+    const target = try std.fmt.allocPrint(a, "/v1.52/images/127.0.0.1:{d}/test/app/push?tag=v1", .{server.port});
+
+    // Credentials the registry's token service refuses: its words in the stream, never theirs.
+    const wrong = try postPush(f.path, a, target, try registryAuth(a, "{\"username\":\"user\",\"password\":\"wrong-one\"}"));
+    try testing.expectEqual(@as(u16, 200), wrong.status);
+    try expectContains(wrong.body, "\"errorDetail\":{\"message\":\"");
+    try expectContains(wrong.body, "token service answered HTTP 401");
+    try testing.expect(std.mem.indexOf(u8, wrong.body, "wrong-one") == null);
+    try testing.expect((try server.manifest(a, "test/app", "v1")) == null);
+
+    const ok = try postPush(f.path, a, target, try registryAuth(a, "{\"username\":\"user\",\"password\":\"pass\"}"));
+    try testing.expectEqual(@as(u16, 200), ok.status);
+    // The digest said is the manifest's the registry has: what the tag names now.
+    const m = (try server.manifest(a, "test/app", "v1")) orelse {
+        std.debug.print("push:\n{s}\n", .{ok.body});
+        return error.TestUnexpectedResult;
+    };
+    const digest = try registry.digestOf(a, m);
+    try expectContains(ok.body, try std.fmt.allocPrint(a, "The push refers to repository [127.0.0.1:{d}/test/app]", .{server.port}));
+    try expectContains(ok.body, try std.fmt.allocPrint(a, "{{\"status\":\"v1: digest: {s} size: {d}\"}}\n", .{ digest, m.len }));
+    try expectContains(ok.body, try std.fmt.allocPrint(a, "\"aux\":{{\"Tag\":\"v1\",\"Digest\":\"{s}\",\"Size\":{d}}}", .{ digest, m.len }));
+    // Each of the two layers prepared and pushed; the config is no layer to the client.
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, ok.body, "{\"status\":\"Pushed\""));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, ok.body, "{\"status\":\"Preparing\""));
+    try testing.expect(std.mem.indexOf(u8, ok.body, "pass") == null);
+
+    // Again: every blob is at the registry, so none is sent, and the tag names the same manifest.
+    const sessions = server.sessions.load(.acquire);
+    const again = try postPush(f.path, a, target, try registryAuth(a, "{\"username\":\"user\",\"password\":\"pass\"}"));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, again.body, "{\"status\":\"Layer already exists\""));
+    try expectContains(again.body, try std.fmt.allocPrint(a, "v1: digest: {s} size: {d}", .{ digest, m.len }));
+    try testing.expectEqual(sessions, server.sessions.load(.acquire));
 }

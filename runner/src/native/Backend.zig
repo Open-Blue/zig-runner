@@ -1239,7 +1239,7 @@ fn startDockerApi(b: *Backend, id: []const u8, cfg_delay: u32) !void {
         "Docker-compatible API at " ++ docker_api.socket_at ++ " (DOCKER_HOST, DOCKER_BUILDKIT=0 set " ++
         "unless the image, the container or the workflow sets them): /_ping, /version, /info, " ++
         "docker build (the runner's own Dockerfile builder), the job's own images (docker images, " ++
-        "image inspect, tag, rmi, pull) and containers (docker run, create, start, wait, logs, kill, " ++
+        "image inspect, tag, rmi, pull, push) and containers (docker run, create, start, wait, logs, kill, " ++
         "stop, ps, inspect, rm: each a sandbox of the job's, all gone with it) are answered, everything else is " ++
         "501 \"not supported by zig-runner yet\". A step that uses it beyond /_ping, /version and " ++
         "/info is not stored for replay.");
@@ -1287,7 +1287,8 @@ fn stopDockerApi(b: *Backend) void {
     b.docker_api_server = null;
     const st = s.stop();
     if (st.connections > 0) logfmt.info("native_docker_api", "job={s} connections={d} " ++
-        "requests={d} unsupported={d} refused={d} timeouts={d} busy={d} limited={d} containers={d} pulls={d}", .{
+        "requests={d} unsupported={d} refused={d} timeouts={d} busy={d} limited={d} containers={d} " ++
+        "pulls={d} pushes={d}", .{
         std.fs.path.basename(b.dir),
         st.connections,
         st.requests,
@@ -1298,6 +1299,7 @@ fn stopDockerApi(b: *Backend) void {
         st.limited,
         st.containers,
         st.pulls,
+        st.pushes,
     });
 }
 
@@ -3874,9 +3876,10 @@ pub fn belowKey(in: Below, bytes: ?*std.Io.Writer) Store.Key {
     return h.final();
 }
 
-/// How the job's namespace sees a stored layer's ids (`Store.Ids`), for its digest: on a root
-/// runner they are the canonical ids already (`Store.unshift`), rootless the runner's own user's.
-fn ids(b: *const Backend) Store.Ids {
+/// How the job's namespace sees a stored layer's ids (`Store.Ids`), for its digest and for the
+/// owners a push writes (`api_run.Runs.push`): on a root runner they are the canonical ids already
+/// (`Store.unshift`), rootless the runner's own user's.
+pub fn ids(b: *const Backend) Store.Ids {
     return if (b.how.userns == .mapped)
         .{ .base = 0, .count = ids_per_slot }
     else
@@ -13061,6 +13064,65 @@ test "native docker api: a step's docker build is built by the runner, its RUN w
         "listed: cli:1 derived:1 mine:1 ",
         "cmd: [\"/app/run\"]",
     });
+}
+
+test "native docker api: a step's docker push sends the image its job built, by its digests; a root runner's job not to the host's loopback" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    cfg.docker_api = true;
+    cfg.images = try @import("docker_action.zig").testImage(arena, &tmp, "zr-test/base:1",
+        \\{"config":{"Env":["PATH=/usr/bin:/bin"]}}
+    );
+    // On the host's loopback: a rootless runner's jobs share the host's network, a root runner's
+    // have their own.
+    var server: testregistry.PushRegistry = .{};
+    try server.start();
+    defer server.stop();
+    const script = try std.fmt.allocPrint(arena,
+        \\mkdir -p /tmp/ctx && cd /tmp/ctx
+        \\printf 'FROM zr-test/base:1\nRUN echo built > /built\nCMD ["cat", "/built"]\n' > Dockerfile
+        \\tar -cf /tmp/ctx.tar -C /tmp/ctx .
+        \\curl -sS --max-time 120 --unix-socket /var/run/docker.sock -X POST -H 'Content-Type: application/x-tar' \
+        \\  --data-binary @/tmp/ctx.tar 'http://localhost/v1.45/build?t=127.0.0.1:{d}/test/app:v1' >/dev/null
+        \\echo "push: $(curl -sS --max-time 120 --unix-socket /var/run/docker.sock -X POST \
+        \\  'http://localhost/v1.45/images/127.0.0.1:{d}/test/app/push?tag=v1')"
+        \\# The docker CLI's own, when the host has one: it reads the stream as Docker's.
+        \\if ! command -v docker >/dev/null; then echo "cli: none"; exit 0; fi
+        \\echo "cli: $(docker push 127.0.0.1:{d}/test/app:v1 2>&1 | tr '\n' ' ')"
+    , .{ server.port, server.port, server.port });
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    try expectAll(got.text, &.{try std.fmt.allocPrint(arena, "The push refers to repository [127.0.0.1:{d}/test/app]", .{server.port})});
+    const cli = std.mem.indexOf(u8, got.text, "cli: none") == null;
+    if (std.os.linux.geteuid() == 0) {
+        try expectAll(got.text, &.{"not supported by zig-runner yet: 127.0.0.1:"});
+        if (cli) try expectAll(got.text, &.{"cli: The push refers to repository"});
+        try std.testing.expect((try server.manifest(arena, "test/app", "v1")) == null);
+        try std.testing.expectEqual(@as(u32, 0), server.blob_heads.load(.acquire));
+        return;
+    }
+    const m = (try server.manifest(arena, "test/app", "v1")) orelse {
+        std.debug.print("{s}\n", .{got.text});
+        return error.TestUnexpectedResult;
+    };
+    const digest_line = try std.fmt.allocPrint(arena, "v1: digest: {s} size: {d}", .{ try registry.digestOf(arena, m), m.len });
+    try expectAll(got.text, &.{digest_line});
+    // Pushed again by the CLI: every layer is there, and the tag names the same manifest.
+    if (cli) {
+        try expectAll(got.text, &.{"Layer already exists"});
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, got.text, digest_line));
+    }
+    // The base, flattened (a test image is no pulled one), and the RUN's layer, with the config.
+    const Doc = struct { config: struct { digest: []const u8 }, layers: []const struct { digest: []const u8 } };
+    const doc = try std.json.parseFromSliceLeaky(Doc, arena, m, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqual(@as(usize, 2), doc.layers.len);
+    const cfg_text = (try server.blob(arena, "test/app", doc.config.digest)).?;
+    try std.testing.expect(std.mem.indexOf(u8, cfg_text, "\"Cmd\":[\"cat\",\"/built\"]") != null);
 }
 
 test "native docker api: a build's RUN runs as the stage's USER: its ids, groups and home, its WORKDIR its own, root's files not" {
