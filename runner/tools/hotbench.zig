@@ -55,7 +55,8 @@ pub fn main(init: std.process.Init) !u8 {
     var out_buf: [4096]u8 = undefined;
     var out_w: std.Io.File.Writer = .initStreaming(.stdout(), io, &out_buf);
     const out = &out_w.interface;
-    defer out.flush() catch {};
+    // A result that cannot be written is said: a benchmark whose numbers vanish is worse than none.
+    defer out.flush() catch |err| std.debug.print("hotbench: writing the results: {t}\n", .{err});
 
     var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena_state.deinit();
