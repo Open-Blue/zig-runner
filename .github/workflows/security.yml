@@ -2,8 +2,9 @@ name: security
 
 # Secrets and dependencies (docs/CI.md):
 #
-#   Secrets             gitleaks over a pull request's own commits, and weekly over main's whole
-#                       history (with the rules a newer gitleaks brings). Any finding fails the job;
+#   Secrets             gitleaks over a pull request's own commits, again over the merge queue's
+#                       (a required check), and weekly over main's whole history (with the rules a
+#                       newer gitleaks brings). Any finding fails the job;
 #                       one that is not a secret is allowed, narrowly and with why, in
 #                       .gitleaks.toml. The log shows the rule, file, line and commit, never the
 #                       value (--redact).
@@ -18,6 +19,9 @@ name: security
 
 on:
   pull_request:
+  # Secrets is a required check, so it reports in the merge queue too; the other jobs do not run
+  # there.
+  merge_group:
   schedule:
     - cron: "37 6 * * 1" # Mondays, 06:37 UTC
   workflow_dispatch:
@@ -48,13 +52,14 @@ jobs:
       - name: Install gitleaks
         run: .github/scripts/install-gitleaks.sh
 
-      # A pull request: the commits on its branch since its base (not main's, already scanned).
-      # Anything else: everything reachable from the commit checked out. `gitleaks:allow` comments
-      # are ignored: a finding is allowed only in .gitleaks.toml, where its reason is written down.
+      # A pull request: the commits on its branch since its base (not main's, already scanned). The
+      # merge queue: the group's commits since the main it is built on. Anything else: everything
+      # reachable from the commit checked out. `gitleaks:allow` comments are ignored: a finding is
+      # allowed only in .gitleaks.toml, where its reason is written down.
       - name: Scan
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: |
           range=()
           if [[ -n "$BASE" ]]; then
@@ -67,6 +72,7 @@ jobs:
   # cargo-deny reads Cargo.lock.
   cargo-deny:
     name: Rust dependencies
+    if: github.event_name != 'merge_group'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
