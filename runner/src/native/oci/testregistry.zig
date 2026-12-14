@@ -291,6 +291,337 @@ pub fn testImage(a: Allocator, repo: []const u8, tag: []const u8, layers: []cons
     return .{ .routes = routes.items, .index = index_digest, .manifest = manifest_digest };
 }
 
+// --- a registry for the push's tests ---
+
+/// A registry the push's tests push to, on 127.0.0.1 and an ephemeral port: the distribution API's
+/// blob uploads (`POST`, `PATCH`, `PUT ?digest=`, a mount's `?mount=&from=`), blob `HEAD`s and
+/// `GET`s, and manifests by tag and by digest, kept in memory per repository; behind token auth as
+/// `Server`'s when `private` (a 401 naming the realm, a token for `user:pass` as Basic or for the
+/// identity token `idtok` by a refresh grant). What it is asked is counted; the scopes a token was
+/// asked for are kept (`scopes`), and so is every request's head (`heads_seen`), for the tests that
+/// look for credentials where they must not be.
+///
+/// An upload is checked as a registry checks it: the bytes must hash to `digest=`, a chunk's
+/// `Content-Range` must start where the upload is, and a manifest must name only blobs the
+/// repository has. `deny` refuses every upload session with `403` and the registry's error format;
+/// `hold` keeps every upload's `PATCH` or `PUT` unanswered until the client goes away (a cancel),
+/// with `holding` set once one is held.
+pub const PushRegistry = struct {
+    listener: Io.net.Server = undefined,
+    port: u16 = 0,
+    thread: std.Thread = undefined,
+    private: bool = false,
+    /// A mount from another repository is refused with an upload session (`202`), as a registry
+    /// that will not mount answers.
+    no_mount: bool = false,
+    deny: std.atomic.Value(bool) = .init(false),
+    hold: std.atomic.Value(bool) = .init(false),
+    holding: std.atomic.Value(bool) = .init(false),
+    tokens: std.atomic.Value(u32) = .init(0),
+    blob_heads: std.atomic.Value(u32) = .init(0),
+    mounts: std.atomic.Value(u32) = .init(0),
+    sessions: std.atomic.Value(u32) = .init(0),
+    patches: std.atomic.Value(u32) = .init(0),
+    puts: std.atomic.Value(u32) = .init(0),
+    manifests_put: std.atomic.Value(u32) = .init(0),
+    unauthorized: std.atomic.Value(u32) = .init(0),
+
+    /// What it holds, and what it saw; behind `mu` (the tests read it from their own thread).
+    mu: std.atomic.Mutex = .unlocked,
+    mem: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    /// `<repo> <digest>` to the blob's bytes; `<repo> <reference>` to a manifest's.
+    blobs: std.StringHashMapUnmanaged([]const u8) = .empty,
+    manifests: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// An upload session's id to its repository and its bytes so far.
+    uploads: std.StringHashMapUnmanaged(Upload) = .empty,
+    next_upload: u32 = 0,
+    scopes: std.ArrayList(u8) = .empty,
+    heads_seen: std.ArrayList(u8) = .empty,
+
+    const Upload = struct { repo: []const u8, bytes: std.ArrayList(u8) = .empty };
+
+    pub fn start(s: *PushRegistry) !void {
+        const io = std.testing.io;
+        const addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+        s.listener = try addr.listen(io, .{ .reuse_address = true });
+        s.port = s.listener.socket.address.getPort();
+        s.thread = try std.Thread.spawn(.{}, serve, .{s});
+    }
+
+    pub fn stop(s: *PushRegistry) void {
+        const io = std.testing.io;
+        s.hold.store(false, .release);
+        // Without it the thread is never joined, and the test hangs: said, for whoever looks.
+        sendQuit(s.port) catch |e| std.debug.print("push registry: /quit not sent: {t}\n", .{e});
+        s.thread.join();
+        s.listener.deinit(io);
+        s.mem.deinit();
+    }
+
+    fn sendQuit(port: u16) !void {
+        const io = std.testing.io;
+        const conn = try (try Io.net.IpAddress.parse("127.0.0.1", port)).connect(io, .{ .mode = .stream });
+        defer conn.close(io);
+        var wb: [64]u8 = undefined;
+        var w = conn.writer(io, &wb);
+        try w.interface.writeAll("GET /quit HTTP/1.1\r\nHost: x\r\n\r\n");
+        try w.interface.flush();
+    }
+
+    /// `127.0.0.1:<port>/<repo>:<tag>`.
+    pub fn image(s: *const PushRegistry, a: Allocator, repo_tag: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "127.0.0.1:{d}/{s}", .{ s.port, repo_tag });
+    }
+
+    /// Puts a blob in `repo`, as an earlier push would have.
+    pub fn seed(s: *PushRegistry, repo: []const u8, bytes: []const u8) !void {
+        s.lock();
+        defer s.mu.unlock();
+        const a = s.mem.allocator();
+        const digest = try digestOf(a, bytes);
+        try s.blobs.put(a, try std.fmt.allocPrint(a, "{s} {s}", .{ repo, digest }), try a.dupe(u8, bytes));
+    }
+
+    /// The blob `digest` of `repo`, copied into `a`, or null.
+    pub fn blob(s: *PushRegistry, a: Allocator, repo: []const u8, digest: []const u8) !?[]const u8 {
+        s.lock();
+        defer s.mu.unlock();
+        var kb: [512]u8 = undefined;
+        const got = s.blobs.get(try std.fmt.bufPrint(&kb, "{s} {s}", .{ repo, digest })) orelse return null;
+        return try a.dupe(u8, got);
+    }
+
+    /// The manifest `reference` (a tag or a digest) of `repo`, copied into `a`, or null.
+    pub fn manifest(s: *PushRegistry, a: Allocator, repo: []const u8, reference: []const u8) !?[]const u8 {
+        s.lock();
+        defer s.mu.unlock();
+        var kb: [512]u8 = undefined;
+        const got = s.manifests.get(try std.fmt.bufPrint(&kb, "{s} {s}", .{ repo, reference })) orelse return null;
+        return try a.dupe(u8, got);
+    }
+
+    /// What it saw, copied into `a`: the scopes tokens were asked for, and every request's head.
+    pub fn seen(s: *PushRegistry, a: Allocator) ![2][]const u8 {
+        s.lock();
+        defer s.mu.unlock();
+        return .{ try a.dupe(u8, s.scopes.items), try a.dupe(u8, s.heads_seen.items) };
+    }
+
+    fn lock(s: *PushRegistry) void {
+        while (!s.mu.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    fn serve(s: *PushRegistry) void {
+        while (true) {
+            const conn = s.listener.accept(std.testing.io) catch return;
+            const quit = s.answer(conn) catch false;
+            conn.close(std.testing.io);
+            if (quit) return;
+        }
+    }
+
+    /// One request; true for /quit.
+    fn answer(s: *PushRegistry, conn: Io.net.Stream) !bool {
+        const io = std.testing.io;
+        var rb: [16 * 1024]u8 = undefined;
+        var r = conn.reader(io, &rb);
+        var wb: [16 * 1024]u8 = undefined;
+        var w = conn.writer(io, &wb);
+        const out = &w.interface;
+        var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+
+        const first = try a.dupe(u8, try r.interface.takeDelimiterInclusive('\n'));
+        var parts = std.mem.tokenizeAny(u8, first, " \r\n");
+        const method = parts.next() orelse return false;
+        const target = parts.next() orelse return false;
+        var auth: []const u8 = "";
+        var length: usize = 0;
+        var range: []const u8 = "";
+        var head_text: std.ArrayList(u8) = .empty;
+        try head_text.appendSlice(a, first);
+        while (true) {
+            const line = try r.interface.takeDelimiterInclusive('\n');
+            try head_text.appendSlice(a, line);
+            const header = std.mem.trimEnd(u8, line, "\r\n");
+            if (header.len == 0) break;
+            const colon = std.mem.indexOfScalar(u8, header, ':') orelse continue;
+            const name = header[0..colon];
+            const value = std.mem.trim(u8, header[colon + 1 ..], " ");
+            if (std.ascii.eqlIgnoreCase(name, "authorization")) auth = try a.dupe(u8, value);
+            if (std.ascii.eqlIgnoreCase(name, "content-length")) length = try std.fmt.parseInt(usize, value, 10);
+            if (std.ascii.eqlIgnoreCase(name, "content-range")) range = try a.dupe(u8, value);
+        }
+        if (std.mem.eql(u8, target, "/quit")) return true;
+        {
+            s.lock();
+            defer s.mu.unlock();
+            try s.heads_seen.appendSlice(s.mem.allocator(), head_text.items);
+        }
+        const is_upload = std.mem.indexOf(u8, target, "/blobs/uploads/") != null;
+        if (is_upload and s.hold.load(.acquire) and (std.mem.eql(u8, method, "PUT") or std.mem.eql(u8, method, "PATCH"))) {
+            // Held: read whatever comes until the client goes away.
+            s.holding.store(true, .release);
+            var sink: [4096]u8 = undefined;
+            while (s.hold.load(.acquire)) {
+                const n = r.interface.readSliceShort(&sink) catch return false;
+                if (n == 0) return false;
+            }
+            return false;
+        }
+        if (length > 64 << 20) return error.TooLarge;
+        const body = try r.interface.readAlloc(a, length);
+        const head = std.mem.eql(u8, method, "HEAD");
+
+        if (std.mem.startsWith(u8, target, "/token")) {
+            _ = s.tokens.fetchAdd(1, .acq_rel);
+            {
+                s.lock();
+                defer s.mu.unlock();
+                const m = s.mem.allocator();
+                const q = if (std.mem.indexOfScalar(u8, target, '?')) |i| target[i + 1 ..] else body;
+                try s.scopes.appendSlice(m, q);
+                try s.scopes.append(m, '\n');
+                if (std.mem.eql(u8, method, "POST")) {
+                    try s.scopes.appendSlice(m, body);
+                    try s.scopes.append(m, '\n');
+                }
+            }
+            const by_password = std.mem.eql(u8, auth, "Basic dXNlcjpwYXNz");
+            const by_refresh = std.mem.eql(u8, method, "POST") and std.mem.indexOf(u8, body, "refresh_token=idtok") != null;
+            if (s.private and !by_password and !by_refresh)
+                return respondPush(out, "401 Unauthorized", "", "text/plain", "bad credentials", false);
+            const t = if (by_refresh) "{\"access_token\":\"tok\"}" else "{\"token\":\"tok\"}";
+            return respondPush(out, "200 OK", "", "application/json", t, false);
+        }
+        if (!std.mem.startsWith(u8, target, "/v2/")) return respondPush(out, "404 Not Found", "", "text/plain", "", head);
+        if (s.private and !std.mem.eql(u8, auth, "Bearer tok")) {
+            _ = s.unauthorized.fetchAdd(1, .acq_rel);
+            const ch = try std.fmt.allocPrint(a, "WWW-Authenticate: Bearer realm=\"http://127.0.0.1:{d}/token\",service=\"test\"\r\n", .{s.port});
+            return respondPush(out, "401 Unauthorized", ch, "application/json", "{\"errors\":[{\"code\":\"UNAUTHORIZED\",\"message\":\"authentication required\"}]}", head);
+        }
+        const path_end = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
+        const path = target[0..path_end];
+        const query = target[path_end..];
+        s.lock();
+        defer s.mu.unlock();
+        const m = s.mem.allocator();
+
+        if (std.mem.indexOf(u8, path, "/blobs/uploads/")) |at| {
+            const repo = path["/v2/".len..at];
+            const id = path[at + "/blobs/uploads/".len ..];
+            if (std.mem.eql(u8, method, "POST")) {
+                if (s.deny.load(.acquire))
+                    return respondPush(out, "403 Forbidden", "", "application/json", "{\"errors\":[{\"code\":\"DENIED\",\"message\":\"requested access to the resource is denied\"}]}", false);
+                if (queryParam(query, "mount")) |digest| {
+                    _ = s.mounts.fetchAdd(1, .acq_rel);
+                    const from = decode(a, queryParam(query, "from") orelse "");
+                    if (!s.no_mount) if (s.blobs.get(try std.fmt.allocPrint(a, "{s} {s}", .{ from, decode(a, digest) }))) |bytes| {
+                        const d = decode(a, digest);
+                        try s.blobs.put(m, try std.fmt.allocPrint(m, "{s} {s}", .{ repo, d }), bytes);
+                        const extra = try std.fmt.allocPrint(a, "Location: /v2/{s}/blobs/{s}\r\nDocker-Content-Digest: {s}\r\n", .{ repo, d, d });
+                        return respondPush(out, "201 Created", extra, "text/plain", "", false);
+                    };
+                }
+                _ = s.sessions.fetchAdd(1, .acq_rel);
+                s.next_upload += 1;
+                const new_id = try std.fmt.allocPrint(m, "u{d}", .{s.next_upload});
+                try s.uploads.put(m, new_id, .{ .repo = try m.dupe(u8, repo) });
+                const extra = try std.fmt.allocPrint(a, "Location: /v2/{s}/blobs/uploads/{s}?_state=s{d}\r\nDocker-Upload-UUID: {s}\r\n", .{ repo, new_id, s.next_upload, new_id });
+                return respondPush(out, "202 Accepted", extra, "text/plain", "", false);
+            }
+            const up = s.uploads.getPtr(id) orelse
+                return respondPush(out, "404 Not Found", "", "application/json", "{\"errors\":[{\"code\":\"BLOB_UPLOAD_UNKNOWN\",\"message\":\"blob upload unknown to registry\"}]}", false);
+            if (queryParam(query, "_state") == null)
+                return respondPush(out, "400 Bad Request", "", "application/json", "{\"errors\":[{\"code\":\"BLOB_UPLOAD_INVALID\",\"message\":\"no state\"}]}", false);
+            if (std.mem.eql(u8, method, "PATCH")) {
+                _ = s.patches.fetchAdd(1, .acq_rel);
+                const dash = std.mem.indexOfScalar(u8, range, '-') orelse 0;
+                const from = std.fmt.parseInt(usize, range[0..dash], 10) catch std.math.maxInt(usize);
+                if (from != up.bytes.items.len)
+                    return respondPush(out, "416 Range Not Satisfiable", "", "application/json", "{\"errors\":[{\"code\":\"BLOB_UPLOAD_INVALID\",\"message\":\"bad range\"}]}", false);
+                try up.bytes.appendSlice(m, body);
+                const extra = try std.fmt.allocPrint(a, "Location: /v2/{s}/blobs/uploads/{s}?_state=p{d}\r\nRange: 0-{d}\r\n", .{ repo, id, up.bytes.items.len, up.bytes.items.len -| 1 });
+                return respondPush(out, "202 Accepted", extra, "text/plain", "", false);
+            }
+            if (std.mem.eql(u8, method, "PUT")) {
+                _ = s.puts.fetchAdd(1, .acq_rel);
+                try up.bytes.appendSlice(m, body);
+                const want = decode(a, queryParam(query, "digest") orelse "");
+                const got = try digestOf(a, up.bytes.items);
+                if (!std.mem.eql(u8, want, got))
+                    return respondPush(out, "400 Bad Request", "", "application/json", "{\"errors\":[{\"code\":\"DIGEST_INVALID\",\"message\":\"provided digest did not match uploaded content\"}]}", false);
+                try s.blobs.put(m, try std.fmt.allocPrint(m, "{s} {s}", .{ repo, got }), up.bytes.items);
+                _ = s.uploads.remove(id);
+                const extra = try std.fmt.allocPrint(a, "Location: /v2/{s}/blobs/{s}\r\nDocker-Content-Digest: {s}\r\n", .{ repo, got, got });
+                return respondPush(out, "201 Created", extra, "text/plain", "", false);
+            }
+            return respondPush(out, "405 Method Not Allowed", "", "text/plain", "", head);
+        }
+        if (std.mem.indexOf(u8, path, "/blobs/")) |at| {
+            const repo = path["/v2/".len..at];
+            const digest = path[at + "/blobs/".len ..];
+            if (head) _ = s.blob_heads.fetchAdd(1, .acq_rel);
+            const bytes = s.blobs.get(try std.fmt.allocPrint(a, "{s} {s}", .{ repo, digest })) orelse
+                return respondPush(out, "404 Not Found", "", "application/json", "{\"errors\":[{\"code\":\"BLOB_UNKNOWN\",\"message\":\"blob unknown to registry\"}]}", head);
+            const extra = try std.fmt.allocPrint(a, "Docker-Content-Digest: {s}\r\n", .{digest});
+            return respondPush(out, "200 OK", extra, "application/octet-stream", bytes, head);
+        }
+        if (std.mem.indexOf(u8, path, "/manifests/")) |at| {
+            const repo = path["/v2/".len..at];
+            const reference = path[at + "/manifests/".len ..];
+            if (std.mem.eql(u8, method, "PUT")) {
+                _ = s.manifests_put.fetchAdd(1, .acq_rel);
+                // Every blob it names must be in the repository.
+                const Desc = struct { digest: []const u8 };
+                const Doc = struct { config: Desc, layers: []const Desc };
+                const doc = std.json.parseFromSliceLeaky(Doc, a, body, .{ .ignore_unknown_fields = true }) catch
+                    return respondPush(out, "400 Bad Request", "", "application/json", "{\"errors\":[{\"code\":\"MANIFEST_INVALID\",\"message\":\"manifest invalid\"}]}", false);
+                for ([_][]const Desc{ &.{doc.config}, doc.layers }) |list| for (list) |d| {
+                    if (s.blobs.get(try std.fmt.allocPrint(a, "{s} {s}", .{ repo, d.digest })) == null)
+                        return respondPush(out, "400 Bad Request", "", "application/json", "{\"errors\":[{\"code\":\"MANIFEST_BLOB_UNKNOWN\",\"message\":\"blob unknown to registry\"}]}", false);
+                };
+                const digest = try digestOf(m, body);
+                const kept = try m.dupe(u8, body);
+                try s.manifests.put(m, try std.fmt.allocPrint(m, "{s} {s}", .{ repo, reference }), kept);
+                try s.manifests.put(m, try std.fmt.allocPrint(m, "{s} {s}", .{ repo, digest }), kept);
+                const extra = try std.fmt.allocPrint(a, "Location: /v2/{s}/manifests/{s}\r\nDocker-Content-Digest: {s}\r\n", .{ repo, digest, digest });
+                return respondPush(out, "201 Created", extra, "text/plain", "", false);
+            }
+            const bytes = s.manifests.get(try std.fmt.allocPrint(a, "{s} {s}", .{ repo, reference })) orelse
+                return respondPush(out, "404 Not Found", "", "application/json", "{\"errors\":[{\"code\":\"MANIFEST_UNKNOWN\",\"message\":\"manifest unknown\"}]}", head);
+            const extra = try std.fmt.allocPrint(a, "Docker-Content-Digest: {s}\r\n", .{try digestOf(a, bytes)});
+            return respondPush(out, "200 OK", extra, "application/vnd.oci.image.manifest.v1+json", bytes, head);
+        }
+        return respondPush(out, "404 Not Found", "", "text/plain", "", head);
+    }
+
+    fn queryParam(query: []const u8, name: []const u8) ?[]const u8 {
+        var it = std.mem.tokenizeAny(u8, query, "?&");
+        while (it.next()) |kv| {
+            const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+            if (std.mem.eql(u8, kv[0..eq], name)) return kv[eq + 1 ..];
+        }
+        return null;
+    }
+
+    /// `%3A` and `%2F` back to `:` and `/`, the escapes a digest and a repository have.
+    fn decode(a: Allocator, v: []const u8) []const u8 {
+        const colon = std.mem.replaceOwned(u8, a, v, "%3A", ":") catch return v;
+        return std.mem.replaceOwned(u8, a, colon, "%2F", "/") catch colon;
+    }
+};
+
+fn respondPush(out: *Io.Writer, status: []const u8, extra: []const u8, ct: []const u8, body: []const u8, head: bool) !bool {
+    try out.print("HTTP/1.1 {s}\r\n{s}Content-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{
+        status, extra, ct, body.len,
+    });
+    if (!head) try out.writeAll(body);
+    try out.flush();
+    return false;
+}
+
 // --- the pull's tests ---
 
 const image = @import("image.zig");
