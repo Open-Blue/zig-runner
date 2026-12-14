@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'Two more places where a cancel was reported as a failure. A job cancelled while its kept log was read for upload was logged as `job_log_unreadable err=ReadFailed`, and its "steps replayed from the cache" count stopped where the cancel landed; the cancel is now passed on. A Gitea runner stopped while it was starting up, as it read its saved registration, said the file was not a registration (`saved_registration_unreadable err=BadState`) and exited with a configuration error; it now stops as it was asked to.'
+time: 2026-12-13T16:00:00.000000000-05:00

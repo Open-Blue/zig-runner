@@ -1014,9 +1014,17 @@ pub fn reportCache(c: Runner, job: job_mod.Job, log: *sink.LogSink) !void {
         // Read a line at a time, not held: the log can be the 64 MiB it keeps.
         const kept = log.collect.kept();
         var it = kept.iterate(c.io, try upload.keptBuffer(c));
-        while (it.next() catch null) |l| {
-            if (l.step >= 1 and l.step <= job.steps.len and
-                (it.textIs(native_reused_note) catch false)) replayed += 1;
+        // A log that cannot be read counts what was read; a cancel is passed on, not taken for
+        // the log's end.
+        while (it.next() catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            else => null,
+        }) |l| {
+            if (l.step < 1 or l.step > job.steps.len) continue;
+            if (it.textIs(native_reused_note) catch |e| switch (e) {
+                error.Canceled => return error.Canceled,
+                else => false,
+            }) replayed += 1;
         }
         if (replayed > 0) if (c.gate) |gate| gate.replayed();
         try c.err.print(

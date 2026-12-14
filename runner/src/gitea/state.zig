@@ -34,8 +34,10 @@ pub fn load(arena: Allocator, io: std.Io, dir: []const u8, file: []const u8) Err
     const path = try std.fs.path.join(arena, &.{ dir, file });
     const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 * 1024)) catch |e| switch (e) {
         error.FileNotFound => return null,
-        // Out of memory is no word on the file: BadState tells the operator it is not state.
+        // Out of memory, or a cancel (the runner stopping as it starts), is no word on the file:
+        // BadState tells the operator it is not state.
         error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
         else => return error.BadState,
     };
     return std.json.parseFromSliceLeaky(State, arena, text, .{}) catch |e| switch (e) {
@@ -139,4 +141,33 @@ test "allocation failures: the state saved and loaded" {
         }
     };
     try af.checkOne(S.run, .{root});
+}
+
+test "a cancel while the saved state is read is a cancel, not a file that holds no state" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a.allocator());
+    try tmp.dir.writeFile(io, .{ .sub_path = "state.json", .data = "{}\n" });
+
+    const Task = struct {
+        dir: []const u8,
+        got: Error!?State = null,
+
+        fn run(t: *@This()) void {
+            var ta: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer ta.deinit();
+            // Waits until it is cancelled, then takes the cancel up again: it is pending when the
+            // file is read, as when the runner is stopped as it starts.
+            std.testing.io.sleep(.fromSeconds(600), .awake) catch {};
+            std.testing.io.recancel();
+            t.got = load(ta.allocator(), std.testing.io, t.dir, "state.json");
+        }
+    };
+    var t: Task = .{ .dir = dir };
+    var task = try io.concurrent(Task.run, .{&t});
+    task.cancel(io);
+    try std.testing.expectError(error.Canceled, t.got);
 }

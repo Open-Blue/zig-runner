@@ -214,6 +214,8 @@ fn connect(c: loop.Runner) !Connected {
     var failure: Failure = .{};
 
     const saved = state_mod.load(c.arena, c.io, dir, file) catch |e| {
+        // Stopped as it starts: not a registration that cannot be read.
+        if (e == error.Canceled) return error.Canceled;
         try logfmt.line(c.err, .err, "config", "what=saved_registration_unreadable path={f}/{f} err={t}", .{
             logfmt.q(dir), logfmt.q(file), e,
         });
