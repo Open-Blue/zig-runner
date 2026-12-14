@@ -29,7 +29,9 @@ directly. `ZIG_TEST_FILTER="native eviction"` runs a subset, and `ZIG_TEST_PART=
 
 `ZIG_TEST_TIMES=1` prints every test's wall time (longest first), each shard's busy time and the
 tests' summed time before the totals line; `ZIG_TEST_SHARDS=4` sets the number of shards (CI's Pi
-has 4 cores). Measure with both, and say the machine's load.
+has 4 cores). Measure with both, and say the machine's load. Each run keeps its tests' times in
+`runner/.zig-cache/test-times`, and the next starts the longest first; delete the file to measure a
+run that starts without them, as on CI's hosted runners.
 
 Exhaustive sweeps run sampled by default, so that a test run stays short: the allocation-failure
 tests (`runner/src/alloc_failures.zig`) fail the first and last allocations of a run and, of each
