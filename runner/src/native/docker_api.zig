@@ -1,51 +1,19 @@
 //! A Docker-compatible API for one native job (issue #448): a unix socket in the job's directory,
 //! bound into every step at `/var/run/docker.sock`, and a thread of the runner that answers on it.
 //!
-//! Stage 1a is the skeleton, so that a step's `docker` CLI finds a server, says what it is and
-//! learns plainly what is not there yet:
-//!
-//!   GET|HEAD /_ping      `OK`, with `API-Version`, `Builder-Version: 1` and `OSType: linux`
-//!   GET /version, /info  JSON a real `docker version` and `docker info` print
-//!
-//! Stage 1b adds `docker build` and the job's own images (`docker_images.zig`):
-//!
-//!   POST /build                   the classic builder: the context (a tar) received and unpacked
-//!                                 in the job's directory, built by `Config.builder`, its progress
-//!                                 streamed back as Docker's JSON messages, the image indexed
-//!                                 under its `-t` tags (`serveBuild`). 501 without a builder.
-//!   GET /images/json              `docker images` (no filters yet)
-//!   GET /images/{name}/json       `docker image inspect`
-//!   POST /images/{name}/tag       `docker tag`
-//!   DELETE /images/{name}         `docker rmi`
-//!
-//! Stage 2 adds `docker run` and the job's own containers (`docker_containers.zig`), each a
-//! sandbox of the job's started by `Config.runner` (`api_run.zig`):
-//!
-//!   POST /containers/create        `docker create`: the image found among the job's, the request's
-//!                                  options checked (`docker_containers.parseCreate`: an option is
-//!                                  carried out or refused by name, never ignored)
-//!   POST /containers/{id}/start    the sandbox started (`Runner.startFn`)
-//!   POST /containers/{id}/attach   the hijacked stream of `docker run`: its output from now on, in
-//!                                  Docker's multiplexed frames, to its end (`serveAttach`)
-//!   POST /containers/{id}/wait     answered at once, the exit code once it has ended (`serveWait`)
-//!   POST /containers/{id}/kill     `docker kill` (KILL, TERM or INT), and `/stop`
-//!   GET /containers/{id}/logs      `docker logs`, with `-f` and `--tail` (`serveLogs`)
-//!   GET /containers/{id}/json      `docker inspect`
-//!   GET /containers/json           `docker ps` (filters by name, id, status and label)
-//!   DELETE /containers/{id}        `docker rm`, `-f` kills it first
-//!   POST /images/create            `docker pull`, through `Runner.pullFn`: the image the job's
-//!
-//! Stage 3 adds `docker push` (`oci/push.zig`):
-//!
-//!   POST /images/{name}/push       the job's image `name:tag` (every tag of `name` without one)
-//!                                  pushed by `Runner.pushFn`, with `X-Registry-Auth`'s
-//!                                  credentials, its progress streamed as Docker's (`servePush`)
-//!
-//! and the rest:
-//!
-//!   /grpc, /session, /build?version=2
-//!                        501 with the BuildKit hint (the classic builder is the first stage)
-//!   anything else        501 `{"message":"not supported by zig-runner yet: <METHOD> <path>"}`
+//! What it answers is `endpoints`, the one table of them: the router serves a request only through
+//! the entry it matches, and the "Set up job" note and docs/docker-api.md ("What is served") are
+//! made from it or follow it. Stage 1a of docs/docker-api.md is the skeleton (`/_ping`, `/version`,
+//! `/info`), so that a step's `docker` CLI finds a server, says what it is and learns plainly what
+//! is not there yet; stage 1b adds `docker build` (the classic builder, `Config.builder`, through
+//! `serveBuild`) and the job's own images (`docker_images.zig`); stage 2 adds `docker run` and the
+//! job's own containers (`docker_containers.zig`), each a sandbox of the job's started by
+//! `Config.runner` (`api_run.zig`), whose create checks every option (`parseCreate`: carried out
+//! or refused by name, never ignored), and whose attach, wait and logs take over the connection
+//! (`serveAttach`, `serveWait`, `serveLogs`); stage 3 adds `docker push` (`oci/push.zig`, through
+//! `Runner.pushFn` and `servePush`). Everything else is 501
+//! `{"message":"not supported by zig-runner yet: <METHOD> <path>"}`, and BuildKit's `/grpc`,
+//! `/session` and `/build?version=2` get the hint that the classic builder is the one served.
 //!
 //! An optional `/v1.NN` prefix is stripped (1.24 to 1.52 are served; others get Docker's own 400).
 //!
@@ -1101,34 +1069,194 @@ fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answ
             path = if (v.rest.len == 0) "/" else v.rest;
         },
     }
-    const is_get = std.mem.eql(u8, method, "GET");
-    if ((is_get or std.mem.eql(u8, method, "HEAD")) and std.mem.eql(u8, path, "/_ping"))
-        return .{ .status = 200, .body = "OK", .content_type = "text/plain; charset=utf-8", .plain = true };
-    if (is_get and std.mem.eql(u8, path, "/version")) return .{ .status = 200, .body = s.version_body, .plain = true };
-    if (is_get and std.mem.eql(u8, path, "/info")) return .{ .status = 200, .body = s.info_body, .plain = true };
-    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/images/create"))
-        return .{ .status = 200, .body = "", .handoff = .{ .kind = .pull, .query = query } };
-    if (std.mem.startsWith(u8, path, "/images/")) if (try routeImages(a, s, method, path["/images/".len..], query)) |answer|
-        return answer;
     // `docker buildx build` looks for its builder's container (`buildx_buildkit_<name>`) first.
     if (std.mem.eql(u8, path, "/grpc") or std.mem.eql(u8, path, "/session") or
         std.mem.startsWith(u8, path, "/containers/buildx_buildkit"))
         return failure(a, 501, buildkit_hint);
-    if (std.mem.startsWith(u8, path, "/containers/")) if (try routeContainers(a, s, method, path["/containers/".len..], query)) |answer|
-        return answer;
-    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/build")) {
-        var params = std.mem.splitScalar(u8, query, '&');
-        while (params.next()) |p| if (std.mem.eql(u8, p, "version=2"))
-            return failure(a, 501, buildkit_hint);
-        if (s.cfg.builder == null) return failure(a, 501, build_stage_1b);
-        return .{ .status = 200, .body = "", .build = query };
-    }
-    return failure(a, 501, try std.fmt.allocPrint(
+    const m = match(method, path) orelse return failure(a, 501, try std.fmt.allocPrint(
         a,
         "not supported by zig-runner yet: {s} {s}",
         .{ try cleanText(a, method, 16), try cleanText(a, path, 200) },
     ));
+    const name = m.param;
+    return switch (m.endpoint.route) {
+        .ping => .{ .status = 200, .body = "OK", .content_type = "text/plain; charset=utf-8", .plain = true },
+        .version => .{ .status = 200, .body = s.version_body, .plain = true },
+        .info => .{ .status = 200, .body = s.info_body, .plain = true },
+        .build => {
+            var params = std.mem.splitScalar(u8, query, '&');
+            while (params.next()) |p| if (std.mem.eql(u8, p, "version=2"))
+                return failure(a, 501, buildkit_hint);
+            if (s.cfg.builder == null) return failure(a, 501, build_stage_1b);
+            return .{ .status = 200, .body = "", .build = query };
+        },
+        .images => {
+            // `docker images <name>` filters by reference: a filter not applied would list the
+            // wrong images, so it is said instead.
+            if (try queryParam(a, query, "filters")) |f| if (f.len > 0 and !std.mem.eql(u8, f, "{}"))
+                return try failure(a, 501, "not supported by zig-runner yet: GET /images/json with filters");
+            return .{ .status = 200, .body = try imageListJson(a, try s.images.list(a)) };
+        },
+        .pull => .{ .status = 200, .body = "", .handoff = .{ .kind = .pull, .query = query } },
+        .image_inspect => {
+            const named = s.images.inspect(a, name) catch |e| return try imageFailure(a, e, name);
+            return .{ .status = 200, .body = try imageInspectJson(a, named) };
+        },
+        .image_tag => {
+            const repo = (try queryParam(a, query, "repo")) orelse "";
+            const tag = (try queryParam(a, query, "tag")) orelse "";
+            s.images.tag(name, repo, tag) catch |e| return try imageFailure(a, e, name);
+            return .{ .status = 201, .body = "", .content_type = "text/plain; charset=utf-8" };
+        },
+        .image_push => .{ .status = 200, .body = "", .handoff = .{ .kind = .push, .target = name, .query = query } },
+        .image_remove => {
+            const force = if (try queryParam(a, query, "force")) |f| isTrue(f) else false;
+            const removed = s.images.remove(a, name, force) catch |e| return try imageFailure(a, e, name);
+            return .{ .status = 200, .body = try removedJson(a, removed) };
+        },
+        .containers => try listContainers(a, s, query),
+        .container_create => .{ .status = 200, .body = "", .handoff = .{ .kind = .create, .query = query } },
+        .container_start => try startContainer(a, s, name),
+        .container_attach => .{ .status = 200, .body = "", .handoff = .{ .kind = .attach, .target = name, .query = query } },
+        .container_wait => .{ .status = 200, .body = "", .handoff = .{ .kind = .wait, .target = name, .query = query } },
+        .container_kill => try killContainer(a, s, name, query),
+        .container_stop => try stopContainer(a, s, name, query),
+        .container_logs => .{ .status = 200, .body = "", .handoff = .{ .kind = .logs, .target = name, .query = query } },
+        .container_inspect => try inspectContainer(a, s, name),
+        .container_remove => try removeContainer(a, s, name, query),
+    };
 }
+
+/// Every endpoint the API serves, in the order a request is matched against them: `route`
+/// answers a request only through the entry it matches, and anything that matches none is 501
+/// (BuildKit's `/grpc` and `/session`, and buildx's builder lookup, with the hint). The "Set up
+/// job" note lists their `serves` (`served_commands`), and docs/docker-api.md, "What is served",
+/// is this table for readers.
+pub const endpoints = [_]Endpoint{
+    .{ .method = "GET", .path = "/_ping", .route = .ping, .serves = "" },
+    .{ .method = "HEAD", .path = "/_ping", .route = .ping, .serves = "" },
+    .{ .method = "GET", .path = "/version", .route = .version, .serves = "docker version" },
+    .{ .method = "GET", .path = "/info", .route = .info, .serves = "docker info" },
+    .{ .method = "POST", .path = "/build", .route = .build, .serves = "docker build" },
+    .{ .method = "GET", .path = "/images/json", .route = .images, .serves = "docker images" },
+    .{ .method = "POST", .path = "/images/create", .route = .pull, .serves = "docker pull" },
+    .{ .method = "GET", .path = "/images/{name}/json", .route = .image_inspect, .serves = "docker image inspect" },
+    .{ .method = "POST", .path = "/images/{name}/tag", .route = .image_tag, .serves = "docker tag" },
+    .{ .method = "POST", .path = "/images/{name}/push", .route = .image_push, .serves = "docker push" },
+    .{ .method = "DELETE", .path = "/images/{name}", .route = .image_remove, .serves = "docker rmi" },
+    .{ .method = "GET", .path = "/containers/json", .route = .containers, .serves = "docker ps" },
+    .{ .method = "POST", .path = "/containers/create", .route = .container_create, .serves = "docker run, docker create" },
+    .{ .method = "POST", .path = "/containers/{id}/start", .route = .container_start, .serves = "docker start" },
+    .{ .method = "POST", .path = "/containers/{id}/attach", .route = .container_attach, .serves = "docker run" },
+    .{ .method = "POST", .path = "/containers/{id}/wait", .route = .container_wait, .serves = "docker wait" },
+    .{ .method = "POST", .path = "/containers/{id}/kill", .route = .container_kill, .serves = "docker kill" },
+    .{ .method = "POST", .path = "/containers/{id}/stop", .route = .container_stop, .serves = "docker stop" },
+    .{ .method = "GET", .path = "/containers/{id}/logs", .route = .container_logs, .serves = "docker logs" },
+    .{ .method = "GET", .path = "/containers/{id}/json", .route = .container_inspect, .serves = "docker inspect" },
+    .{ .method = "DELETE", .path = "/containers/{id}", .route = .container_remove, .serves = "docker rm" },
+};
+
+/// One endpoint of `endpoints`.
+pub const Endpoint = struct {
+    method: []const u8,
+    /// The path after the version prefix. At most one parameter: `{name}`, an image's name, which
+    /// may hold `/`s (`localhost:5000/app:v1`), or `{id}`, a container's ID or name, which does not.
+    /// Either is at least one byte.
+    path: []const u8,
+    route: Route,
+    /// The docker commands it serves, `, `-separated, for the "Set up job" note; "" for none of
+    /// its own (`/_ping`, which every command sends).
+    serves: []const u8,
+
+    /// What `path` has for the parameter (`""` when the endpoint has none), or null when it is not
+    /// this endpoint's path.
+    fn param(e: *const Endpoint, path: []const u8) ?[]const u8 {
+        const open = std.mem.indexOfScalar(u8, e.path, '{') orelse
+            return if (std.mem.eql(u8, path, e.path)) "" else null;
+        const close = std.mem.indexOfScalarPos(u8, e.path, open, '}').?;
+        const prefix = e.path[0..open];
+        const suffix = e.path[close + 1 ..];
+        if (path.len < prefix.len + 1 + suffix.len) return null;
+        if (!std.mem.startsWith(u8, path, prefix) or !std.mem.endsWith(u8, path, suffix)) return null;
+        const value = path[prefix.len .. path.len - suffix.len];
+        if (std.mem.eql(u8, e.path[open..close], "{id") and std.mem.indexOfScalar(u8, value, '/') != null)
+            return null;
+        return value;
+    }
+};
+
+/// What `route` does with a request, one per kind of answer: each is in `endpoints`.
+pub const Route = enum {
+    ping,
+    version,
+    info,
+    build,
+    images,
+    pull,
+    image_inspect,
+    image_tag,
+    image_push,
+    image_remove,
+    containers,
+    container_create,
+    container_start,
+    container_attach,
+    container_wait,
+    container_kill,
+    container_stop,
+    container_logs,
+    container_inspect,
+    container_remove,
+};
+
+comptime {
+    // Each route served by an entry, and each entry's path a parameter the router reads.
+    @setEvalBranchQuota(20_000);
+    for (std.enums.values(Route)) |r| {
+        for (endpoints) |e| {
+            if (e.route == r) break;
+        } else @compileError("docker api: no endpoint for the route " ++ @tagName(r));
+    }
+    for (endpoints) |e| {
+        const open = std.mem.indexOfScalar(u8, e.path, '{') orelse continue;
+        const close = std.mem.indexOfScalar(u8, e.path, '}') orelse
+            @compileError("docker api: an unclosed parameter in " ++ e.path);
+        const kind = e.path[open..close];
+        if (!std.mem.eql(u8, kind, "{name") and !std.mem.eql(u8, kind, "{id"))
+            @compileError("docker api: a parameter other than {name} or {id} in " ++ e.path);
+        if (std.mem.indexOfScalar(u8, e.path[close..], '{') != null)
+            @compileError("docker api: more than one parameter in " ++ e.path);
+    }
+}
+
+const Match = struct { endpoint: *const Endpoint, param: []const u8 };
+
+/// The first of `endpoints` that `method path` is, and its parameter.
+fn match(method: []const u8, path: []const u8) ?Match {
+    for (&endpoints) |*e| {
+        if (!std.mem.eql(u8, e.method, method)) continue;
+        if (e.param(path)) |value| return .{ .endpoint = e, .param = value };
+    }
+    return null;
+}
+
+/// The docker commands `endpoints` serve, each once, in the table's order, `, `-separated: what
+/// the "Set up job" note says the API answers.
+pub const served_commands = blk: {
+    @setEvalBranchQuota(100_000);
+    var out: []const u8 = "";
+    for (endpoints) |e| {
+        var it = std.mem.splitSequence(u8, e.serves, ", ");
+        while (it.next()) |cmd| {
+            if (cmd.len == 0) continue;
+            var seen = false;
+            var have = std.mem.splitSequence(u8, out, ", ");
+            while (have.next()) |h| seen = seen or std.mem.eql(u8, h, cmd);
+            if (!seen) out = if (out.len == 0) cmd else out ++ ", " ++ cmd;
+        }
+    }
+    break :blk out;
+};
 
 // --- builds (stage 1b) ---
 
@@ -1521,44 +1649,6 @@ const BuildStream = struct {
 
 // --- images (stage 1b) ---
 
-/// The endpoints under `/images/` (`rest` is the path after it), or null for one that is not
-/// served yet (history, save, load, prune: later stages).
-fn routeImages(a: Allocator, s: *Server, method: []const u8, rest: []const u8, query: []const u8) !?Answer {
-    const is_get = std.mem.eql(u8, method, "GET");
-    // `docker push`: streamed by `servePush`.
-    const is_push = std.mem.endsWith(u8, rest, "/push") and rest.len > "/push".len;
-    if (std.mem.eql(u8, method, "POST") and is_push) {
-        const name = rest[0 .. rest.len - "/push".len];
-        const h: Handoff = .{ .kind = .push, .target = name, .query = query };
-        return .{ .status = 200, .body = "", .handoff = h };
-    }
-    if (is_get and std.mem.eql(u8, rest, "json")) {
-        // `docker images <name>` filters by reference: a filter not applied would list the wrong
-        // images, so it is said instead.
-        if (try queryParam(a, query, "filters")) |f| if (f.len > 0 and !std.mem.eql(u8, f, "{}"))
-            return try failure(a, 501, "not supported by zig-runner yet: GET /images/json with filters");
-        return .{ .status = 200, .body = try imageListJson(a, try s.images.list(a)) };
-    }
-    if (is_get and std.mem.endsWith(u8, rest, "/json")) {
-        const name = rest[0 .. rest.len - "/json".len];
-        const named = s.images.inspect(a, name) catch |e| return try imageFailure(a, e, name);
-        return .{ .status = 200, .body = try imageInspectJson(a, named) };
-    }
-    if (std.mem.eql(u8, method, "POST") and std.mem.endsWith(u8, rest, "/tag")) {
-        const name = rest[0 .. rest.len - "/tag".len];
-        const repo = (try queryParam(a, query, "repo")) orelse "";
-        const tag = (try queryParam(a, query, "tag")) orelse "";
-        s.images.tag(name, repo, tag) catch |e| return try imageFailure(a, e, name);
-        return .{ .status = 201, .body = "", .content_type = "text/plain; charset=utf-8" };
-    }
-    if (std.mem.eql(u8, method, "DELETE") and rest.len > 0) {
-        const force = if (try queryParam(a, query, "force")) |f| isTrue(f) else false;
-        const removed = s.images.remove(a, rest, force) catch |e| return try imageFailure(a, e, rest);
-        return .{ .status = 200, .body = try removedJson(a, removed) };
-    }
-    return null;
-}
-
 /// Docker's answer to what the index refused.
 fn imageFailure(a: Allocator, e: docker_images.Error, name: []const u8) !Answer {
     const shown = try cleanText(a, name, 300);
@@ -1704,32 +1794,6 @@ fn wallMs() i64 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.REALTIME, &ts);
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
-}
-
-/// The endpoints under `/containers/` (`rest` is the path after it), or null for one that is not
-/// served yet (exec, top, stats, cp, ...: the default 501 names it).
-fn routeContainers(a: Allocator, s: *Server, method: []const u8, rest: []const u8, query: []const u8) !?Answer {
-    const is_get = std.mem.eql(u8, method, "GET");
-    const is_post = std.mem.eql(u8, method, "POST");
-    if (is_get and std.mem.eql(u8, rest, "json")) return try listContainers(a, s, query);
-    if (is_post and std.mem.eql(u8, rest, "create"))
-        return .{ .status = 200, .body = "", .handoff = .{ .kind = .create, .query = query } };
-    const slash = std.mem.indexOfScalar(u8, rest, '/');
-    const name = rest[0 .. slash orelse rest.len];
-    const action = if (slash) |i| rest[i + 1 ..] else "";
-    if (name.len == 0) return null;
-    if (std.mem.eql(u8, method, "DELETE") and action.len == 0) return try removeContainer(a, s, name, query);
-    if (is_get and std.mem.eql(u8, action, "json")) return try inspectContainer(a, s, name);
-    if (is_post and std.mem.eql(u8, action, "start")) return try startContainer(a, s, name);
-    if (is_post and std.mem.eql(u8, action, "kill")) return try killContainer(a, s, name, query);
-    if (is_post and std.mem.eql(u8, action, "stop")) return try stopContainer(a, s, name, query);
-    if (is_post and std.mem.eql(u8, action, "wait"))
-        return .{ .status = 200, .body = "", .handoff = .{ .kind = .wait, .target = name, .query = query } };
-    if (is_post and std.mem.eql(u8, action, "attach"))
-        return .{ .status = 200, .body = "", .handoff = .{ .kind = .attach, .target = name, .query = query } };
-    if (is_get and std.mem.eql(u8, action, "logs"))
-        return .{ .status = 200, .body = "", .handoff = .{ .kind = .logs, .target = name, .query = query } };
-    return null;
 }
 
 fn noSuchContainer(a: Allocator, name: []const u8) !Answer {
@@ -3022,6 +3086,46 @@ test "docker api: every other endpoint is 501 naming the method and the path" {
     try expectMessage(&f, "GET", "/v1.30", 501, prefix ++ "GET /");
     // A path with quotes and slashes stays valid JSON.
     try expectMessage(&f, "GET", "/a\"b\\c", 501, prefix ++ "GET /a\"b\\c");
+}
+
+test "docker api: the router serves exactly the endpoints of its table" {
+    var f = try Fixture.start(test_cfg);
+    defer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (&endpoints) |*e| {
+        // A path of the entry's, its parameter filled in (an image's name with a `/` in it).
+        const open = std.mem.indexOfScalar(u8, e.path, '{');
+        const path = if (open) |o| try std.mem.concat(a, u8, &.{
+            e.path[0..o],
+            if (std.mem.startsWith(u8, e.path[o..], "{name}")) "localhost:5000/app:v1" else "abc",
+            e.path[std.mem.indexOfScalar(u8, e.path, '}').? + 1 ..],
+        }) else e.path;
+        // No earlier entry takes its requests.
+        const m = match(e.method, path) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(e, m.endpoint);
+        // Served: whatever the answer (a 404 for an image or a container the job does not have),
+        // never the 501 of what is not served, with and without a version prefix.
+        const generic = try std.fmt.allocPrint(a, "not supported by zig-runner yet: {s} {s}", .{ e.method, path });
+        for ([_][]const u8{ "", "/v1.52" }) |prefix| {
+            const r = try call(f.path, a, e.method, try std.mem.concat(a, u8, &.{ prefix, path }));
+            try testing.expect(r.status != 0);
+            if (std.mem.indexOf(u8, r.body, generic) != null) {
+                std.debug.print("{s} {s}{s} is in the table but answered as not served\n", .{ e.method, prefix, path });
+                return error.TestUnexpectedResult;
+            }
+        }
+        // The same path under a method no entry has is not served.
+        const r = try call(f.path, a, "PUT", path);
+        try testing.expectEqual(501, r.status);
+        try expectContains(r.body, try std.fmt.allocPrint(a, "not supported by zig-runner yet: PUT {s}", .{path}));
+    }
+    // A container's parameter is one segment; an image's is at least one byte.
+    try testing.expectEqual(null, match("GET", "/containers/a/b/json"));
+    try testing.expectEqual(null, match("GET", "/images//json"));
+    // The note's list has each docker command once.
+    try testing.expectEqual(1, std.mem.count(u8, served_commands, "docker run,"));
 }
 
 /// `method target` with no body, on a connection of its own: the status and the body.
