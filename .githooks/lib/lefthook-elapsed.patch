@@ -1,0 +1,95 @@
+--- a/internal/logger/spinner.go
++++ b/internal/logger/spinner.go
+@@ -17,6 +17,8 @@
+ 	spinnerCharSet     = 14
+ 	spinnerRefreshRate = 80 * time.Millisecond
+ 	spinnerText        = " running"
++	// A job's time is shown beside its name once it has run this long (zig-runner's patch).
++	elapsedAfter = 5 * time.Second
+ )
+ 
+ type Spinner struct {
+@@ -24,6 +26,13 @@
+ 	terminalWidth int
+ 	spinner       *spinner.Spinner
+ 	names         []string
++
++	// The running names and when each began, for the frame's suffix (`timedSuffix`). Their own
++	// lock: the frame hook holds the spinner's, and AddName holds mu while it stops the spinner,
++	// so taking mu in the hook could deadlock.
++	timesMu sync.Mutex
++	timed   []string
++	started map[string]time.Time
+ }
+ 
+ func NewSpinner() *Spinner {
+@@ -38,13 +47,44 @@
+ 		s.Disable()
+ 	}
+ 
+-	return &Spinner{
++	sp := &Spinner{
+ 		names:         make([]string, 0, 10), //nolint:mnd // reduce extra allocations
+ 		terminalWidth: width,
+ 		spinner:       s,
++		started:       make(map[string]time.Time),
+ 	}
++	// Run before each frame, under the spinner's own lock: the suffix with each name's time.
++	s.PreUpdate = func(s *spinner.Spinner) { s.Suffix = sp.timedSuffix() }
++
++	return sp
+ }
+ 
++// timedSuffix is the suffix with each name that has run for elapsedAfter followed by its time.
++func (s *Spinner) timedSuffix() string {
++	s.timesMu.Lock()
++	defer s.timesMu.Unlock()
++
++	shown := make([]string, len(s.timed))
++	for i, name := range s.timed {
++		shown[i] = name
++		if took := time.Since(s.started[name]); took >= elapsedAfter {
++			shown[i] = name + " " + formatElapsed(took)
++		}
++	}
++
++	return formatSpinnerSuffix(shown, s.terminalWidth)
++}
++
++// formatElapsed is 42s under a minute, 3m07s from there.
++func formatElapsed(d time.Duration) string {
++	secs := int(d / time.Second)
++	if secs < 60 { //nolint:mnd // seconds in a minute
++		return fmt.Sprintf("%ds", secs)
++	}
++
++	return fmt.Sprintf("%dm%02ds", secs/60, secs%60) //nolint:mnd // seconds in a minute
++}
++
+ func (s *Spinner) Start() {
+ 	s.spinner.Start()
+ }
+@@ -68,6 +108,11 @@
+ 
+ 	s.names = append(s.names, name)
+ 	s.spinner.Suffix = formatSpinnerSuffix(s.names, s.terminalWidth)
++
++	s.timesMu.Lock()
++	s.timed = append(s.timed, name)
++	s.started[name] = time.Now()
++	s.timesMu.Unlock()
+ }
+ 
+ func (s *Spinner) RemoveName(nameToRemove string) {
+@@ -91,6 +136,11 @@
+ 
+ 	s.names = s.names[:j]
+ 	s.spinner.Suffix = formatSpinnerSuffix(s.names, s.terminalWidth)
++
++	s.timesMu.Lock()
++	s.timed = append(s.timed[:0:0], s.names...)
++	delete(s.started, nameToRemove)
++	s.timesMu.Unlock()
+ }
+ 
+ func formatSpinnerSuffix(names []string, width int) string {
