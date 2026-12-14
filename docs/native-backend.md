@@ -768,8 +768,9 @@ tags, submodules or LFS content, as with actions/checkout without git.
   the same builder. `--load`, `--push` (the session's credentials), `--iidfile` and
   `--metadata-file` work, with a `mode=min` SLSA provenance: pushed as an attestation manifest in an
   image index, as Docker does. What it cannot honour (`mode=max`, cache import and export, `--pull`,
-  other exporters and platforms, ...) fails the build naming it; a `docker-container` builder is
-  refused with a hint to use `driver: docker`. See [docs/docker-api.md](docker-api.md), stage 5.
+  other exporters and platforms, ...) fails the build naming it. A `docker-container` builder
+  (`setup-buildx-action`'s default) is stood in for: no container runs, and its builds are the
+  runner's, as on the `docker` driver. See [docs/docker-api.md](docker-api.md), stages 5 and 5b.
 - **A build runs during the step that asked for it**, on the API's thread, while the job thread
   waits on the step. It uses none of what the step does: its own stop handle, its own overlay
   directories, and no Docker socket in its RUNs. Builds run one at a time. When the step ends, what

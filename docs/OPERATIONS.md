@@ -369,8 +369,8 @@ a `docker` CLI in the step (an image that has one, or a setup action; the runner
 it) finds a server and says what it is. Every other endpoint gets HTTP 501 with
 `{"message":"not supported by zig-runner yet: <METHOD> <path>"}`. Stage 5 serves BuildKit's API
 (`/grpc`, `/session`), so `docker buildx build`, `docker build` and `docker/build-push-action` work
-with buildx's `docker` driver; a `docker-container` builder (`setup-buildx-action`'s default) is
-refused with a hint to set `driver: docker`. A job that uses the API logs one
+with buildx's `docker` driver and with its `docker-container` driver (`setup-buildx-action`'s
+default), whose builder container the runner's own BuildKit stands in for, running none. A job that uses the API logs one
 `info: kind=native_docker_api job=.. connections=.. requests=.. unsupported=.. refused=..
 timeouts=.. busy=..` line when it ends. Each job's API answers at most 100 requests a second (429 past that), and a step that makes any
 request beyond `/_ping`, `/version` and `/info` is not stored for replay in the step cache. A job container whose
