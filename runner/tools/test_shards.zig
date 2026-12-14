@@ -23,8 +23,9 @@
 //! cores this process may use.
 //! ZIG_TEST_PART=K/N runs only part K of N, so N machines share a suite (CI's native tests as root,
 //! which run one at a time on each): the longest tests (`heavy`) are shared out by their measured
-//! time, the others every N-th, starting at the K-th. ZIG_TEST_HEAVY_CHECK=1 (CI's root parts)
-//! fails a run whose times are far from that table's (`heavyDrift`), naming the lines to write.
+//! time, the others every N-th, starting at the K-th. ZIG_TEST_HEAVY_CHECK=<file> (CI's root
+//! parts) writes there the tests whose share of the run is far from that table's (`checkHeavy`),
+//! with the lines to write; a report for the job's warnings, never a failure.
 //! `zig build test -Dshard-tests=false` runs the tests without it.
 //! ZIG_TEST_TIMES=1 prints every test's wall time (`time: 1.234 s name`, longest first) and each
 //! shard's busy time and test count before the totals line; off by default (only the five slowest
@@ -93,9 +94,9 @@ fn slow(name: []const u8) bool {
 /// and sharing out every N-th test left one part with most of the long ones. These are shared out
 /// first, each to the part with the least weight so far (longest first: the table stays sorted),
 /// and the rest alternate as before: a deterministic split, the same in every process, needing no
-/// file at run time. CI keeps it honest (ZIG_TEST_HEAVY_CHECK=1, `heavyDrift`): a test whose time
-/// is `drift_fail_ns` or more off its weight here (none, when it is not listed) fails the root run,
-/// naming the line to write. Refresh: run the root part with ZIG_TEST_TIMES=1 (`time:` lines,
+/// file at run time. CI keeps it in view (ZIG_TEST_HEAVY_CHECK, `checkHeavy`): a test whose
+/// time, scaled to this table's machine, is `drift_report_ns` or more off its weight here (none,
+/// when it is not listed) is a warning on the root part, with the line to write. Refresh: run the root part with ZIG_TEST_TIMES=1 (`time:` lines,
 /// longest first), and put the tests of 1 s and more here; a test missing or out of date only
 /// makes the parts less equal, never drops or repeats a test.
 const heavy = [_]struct { u32, []const u8 }{
@@ -169,46 +170,59 @@ fn heavyWeight(name: []const u8) ?u32 {
     return null;
 }
 
-/// How far a test's time may be from its weight in `heavy` (0 when it is not there) before CI's
-/// root parts fail (ZIG_TEST_HEAVY_CHECK=1): far past what a test's time varies between runs (the
-/// longest, 2 min, by 20 s between x86_64 and arm64), so the check fails on a table that is out of
-/// date, never on a slow run; and short of what unbalances the parts (a sweep of 106 s and a test
-/// of 147 s, both unlisted, made one part 446 s and its other 187 s).
-const drift_fail_ns = 60 * std.time.ns_per_s;
+/// How far a test's time may be from its weight in `heavy` (0 when it is not there), in this
+/// machine's time scaled to the table's (`checkHeavy`), before CI's root parts report it
+/// (ZIG_TEST_HEAVY_CHECK): far past what a test's time varies between runs (the longest, 2 min, by
+/// 20 s between x86_64 and arm64), and short of what unbalances the parts (a sweep of 106 s and a
+/// test of 147 s, both unlisted, made one part 446 s and its other 187 s). A report, never a
+/// failure: a clock says when the table is worth refreshing, not whether the code works.
+const drift_report_ns = 60 * std.time.ns_per_s;
 
-/// The table line a test that passed in `took_ns` should have, when its weight in `heavy` is
-/// `drift_fail_ns` or more off (or, unlisted, it took that long); null when the table holds.
+/// The table line a test that passed in `took_ns` (scaled to the table's machine) should have, when
+/// its weight in `heavy` is `drift_report_ns` or more off (or, unlisted, it took that long); null
+/// when the table holds.
 fn heavyDrift(name: []const u8, took_ns: u64) ?u32 {
     const listed_ns = @as(u64, heavyWeight(name) orelse 0) * (std.time.ns_per_s / 10);
     const off = if (took_ns > listed_ns) took_ns - listed_ns else listed_ns - took_ns;
-    if (off < drift_fail_ns) return null;
+    if (off < drift_report_ns) return null;
     return @intCast(@min((took_ns + std.time.ns_per_s / 20) / (std.time.ns_per_s / 10), std.math.maxInt(u32)));
 }
 
-/// ZIG_TEST_HEAVY_CHECK=1 (CI's root parts): each test that passed and is `heavyDrift`, named with
-/// the line `heavy` should have instead; the run fails. A skipped or failed test's time says
+/// ZIG_TEST_HEAVY_CHECK=<file> (CI's root parts): each test that passed and is `heavyDrift`, as a
+/// line `<took s>\t<table s>\t<the line heavy should have>`, which the job turns into a warning;
+/// the run's result is not touched. Times are relative: each is scaled by how the listed tests that
+/// passed here compare with their weights (a machine twice as slow, as the Pi is, halves them), so
+/// only a test whose share of the run has moved is named. A skipped or failed test's time says
 /// nothing of its weight.
-fn checkHeavy(run: *Run) void {
-    var stale: usize = 0;
+fn checkHeavy(arena: std.mem.Allocator, run: *const Run) ![]const u8 {
+    var listed_ns: u128 = 0;
+    var took_ns: u128 = 0;
     for (run.names, run.took_ns, run.ok) |name, ns, ok| {
         if (!ok) continue;
-        const weight = heavyDrift(name, ns) orelse continue;
+        const w = heavyWeight(name) orelse continue;
+        listed_ns += @as(u128, w) * (std.time.ns_per_s / 10);
+        took_ns += ns;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    for (run.names, run.took_ns, run.ok) |name, ns, ok| {
+        if (!ok) continue;
+        const scaled: u64 = if (listed_ns == 0 or took_ns == 0) ns else @intCast(@min(@as(u128, ns) * listed_ns / took_ns, std.math.maxInt(u64)));
+        const weight = heavyDrift(name, scaled) orelse continue;
         const test_name = if (std.mem.indexOf(u8, name, ".test.")) |at| name[at + ".test.".len ..] else name;
-        std.debug.print("test_shards: took {d:.1} s where `heavy` says {d:.1} s, which splits the parts unevenly; " ++
-            "refresh the table (ZIG_TEST_TIMES=1), this test's line: .{{ {d}, \"{s}\" }},\n", .{
-            @as(f64, @floatFromInt(ns)) / std.time.ns_per_s,
+        try out.print(arena, "{d:.1}\t{d:.1}\t.{{ {d}, \"{s}\" }},\n", .{
+            @as(f64, @floatFromInt(scaled)) / std.time.ns_per_s,
             @as(f64, @floatFromInt(heavyWeight(name) orelse 0)) / 10,
             weight,
             test_name,
         });
-        stale += 1;
     }
-    _ = run.failed.fetchAdd(stale, .monotonic);
+    return out.items;
 }
 
-fn heavyCheckWanted(environ_map: *const std.process.Environ.Map) bool {
-    const v = environ_map.get("ZIG_TEST_HEAVY_CHECK") orelse return false;
-    return std.mem.eql(u8, v, "1");
+/// Where ZIG_TEST_HEAVY_CHECK asks `checkHeavy`'s lines to go, or null.
+fn heavyCheckPath(environ_map: *const std.process.Environ.Map) ?[]const u8 {
+    const v = environ_map.get("ZIG_TEST_HEAVY_CHECK") orelse return null;
+    return if (v.len == 0) null else v;
 }
 
 /// Tests that are single-threaded and exhaustive (every bit of a seed flipped, every allocation
@@ -410,7 +424,13 @@ pub fn main(init: std.process.Init) !u8 {
     watcher.join();
     leakCheck(arena, &run, tmp_path, kept, .all);
     saveTimes(arena, io, times_path, &run, last_ms);
-    if (heavyCheckWanted(init.environ_map)) checkHeavy(&run);
+    if (heavyCheckPath(init.environ_map)) |path| {
+        // Said here, and written for the job's warnings; the run's result stays the tests'.
+        const lines = checkHeavy(arena, &run) catch "";
+        if (lines.len > 0) std.debug.print("test_shards: the `heavy` table is out of date (took s, table s, the line to write):\n{s}", .{lines});
+        Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = lines }) catch |err|
+            std.debug.print("test_shards: could not write {s}: {t}\n", .{ path, err });
+    }
 
     const failed = run.failed.load(.monotonic);
     const took = started.durationTo(Io.Clock.awake.now(io));
@@ -586,7 +606,7 @@ test "every test is in exactly one part, the heavy ones shared by weight" {
     try std.testing.expect(@max(weight[0], weight[1]) - @min(weight[0], weight[1]) < 20);
 }
 
-test "the heavy table is longest first, and a time far off its weight is caught" {
+test "the heavy table is longest first, and a time far off its weight is reported" {
     // `inPart` shares the table out in its order: longest first is what makes it even.
     for (heavy[0 .. heavy.len - 1], heavy[1..]) |a, b| try std.testing.expect(a[0] >= b[0]);
     const s = std.time.ns_per_s;
@@ -600,15 +620,22 @@ test "the heavy table is longest first, and a time far off its weight is caught"
     try std.testing.expectEqual(@as(?u32, heavy[0][0] + 600), heavyDrift(listed, listed_ns + 60 * s));
     try std.testing.expectEqual(@as(?u32, 0), heavyDrift(listed, 0));
     try std.testing.expectEqual(@as(?u32, 612), heavyDrift("native.Y.test.not listed", 61 * s + s / 5 - 1));
-    // Only the tests that passed are weighed; each stale one fails the run.
+    // Only the tests that passed are weighed, and only reported: the run does not fail.
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
-    var run = try testRun(a.allocator());
-    run.names = &.{ "native.Y.test.not listed", "native.Y.test.skipped", "native.Y.test.quick" };
-    run.took_ns = try a.allocator().dupe(u64, &.{ 70 * s, 90 * s, s });
-    run.ok = try a.allocator().dupe(bool, &.{ true, false, true });
-    checkHeavy(&run);
-    try std.testing.expectEqual(@as(usize, 1), run.failed.load(.monotonic));
+    const arena = a.allocator();
+    var run = try testRun(arena);
+    run.names = &.{ "native.Y.test.not listed", "native.Y.test.skipped", "native.Y.test.quick", listed };
+    run.took_ns = try arena.dupe(u64, &.{ 70 * s, 90 * s, s, listed_ns });
+    run.ok = try arena.dupe(bool, &.{ true, false, true, true });
+    try std.testing.expectEqualStrings("70.0\t0.0\t.{ 700, \"not listed\" },\n", try checkHeavy(arena, &run));
+    try std.testing.expectEqual(@as(usize, 0), run.failed.load(.monotonic));
+    // A machine twice as slow, every test twice as long: nothing moved, nothing named. The test
+    // not listed is 70 s of the table's machine, as above.
+    run.took_ns = try arena.dupe(u64, &.{ 140 * s, 180 * s, 2 * s, 2 * listed_ns });
+    try std.testing.expectEqualStrings("70.0\t0.0\t.{ 700, \"not listed\" },\n", try checkHeavy(arena, &run));
+    run.took_ns = try arena.dupe(u64, &.{ 2 * s, 180 * s, 2 * s, 2 * listed_ns });
+    try std.testing.expectEqualStrings("", try checkHeavy(arena, &run));
 }
 
 test "every test is in exactly one part when the heavy table is stale or names repeat" {

@@ -100,9 +100,10 @@ Dependency updates come from Dependabot (`.github/dependabot.yml`), as in action
 - **Native tests as root**: the native backend's root-only tests, in two parts per architecture,
   split by measured time: the tests of a second and more (`test_shards.zig`'s `heavy`, refreshed
   from the parts' `time:` lines) go longest first to the lighter part, the rest alternate. A test a
-  minute or more off its time there (or missing from it) fails the part
-  (`ZIG_TEST_HEAVY_CHECK=1`), naming the line to write, so the parts stay even. In ci the store
-  stress test runs for 10 s, where analysis runs it for minutes.
+  minute or more off its time there (or missing from it), its time scaled by how the listed tests
+  ran on that machine so a slower runner names none for being slower, is a warning on the part
+  and in its summary, with the line to write (`ZIG_TEST_HEAVY_CHECK`); never a failure. In ci the
+  store stress test runs for 10 s, where analysis runs it for minutes.
 - **Database tests**: against TimescaleDB, every test under ThreadSanitizer but the single-threaded
   exhaustive ones, which the Tests jobs run (`test_shards.zig`).
 - **Release builds** and **Release builds (arm64)**: the release's own builds for both targets in
