@@ -353,8 +353,25 @@ const Node = union(enum) {
     bin: struct { op: BinOp, l: *Node, r: *Node },
 };
 
+/// The status functions: the job's state, with no arguments. Their names are the only list of
+/// them: the parser's `functions`, the evaluator (`statusFunction`), the implicit `success()`
+/// (`nodeHasStatus`) and `isConstant` all read this enum.
+const Status = enum {
+    success,
+    always,
+    cancelled,
+    failure,
+
+    /// The status function `name` calls, if it is one: case-insensitive, as every function is.
+    fn of(name: []const u8) ?Status {
+        inline for (comptime std.enums.values(Status)) |s|
+            if (std.ascii.eqlIgnoreCase(name, @tagName(s))) return s;
+        return null;
+    }
+};
+
 /// The functions there are, with how many arguments each takes.
-const functions = [_]struct { name: []const u8, min: usize, max: usize }{
+const functions = [_]Function{
     .{ .name = "contains", .min = 2, .max = 2 },
     .{ .name = "startsWith", .min = 2, .max = 2 },
     .{ .name = "endsWith", .min = 2, .max = 2 },
@@ -364,11 +381,14 @@ const functions = [_]struct { name: []const u8, min: usize, max: usize }{
     .{ .name = "fromJSON", .min = 1, .max = 1 },
     .{ .name = "hashFiles", .min = 1, .max = std.math.maxInt(usize) },
     .{ .name = "case", .min = 3, .max = std.math.maxInt(usize) },
-    .{ .name = "success", .min = 0, .max = 0 },
-    .{ .name = "always", .min = 0, .max = 0 },
-    .{ .name = "cancelled", .min = 0, .max = 0 },
-    .{ .name = "failure", .min = 0, .max = 0 },
+} ++ status: {
+    const all = std.enums.values(Status);
+    var fs: [all.len]Function = undefined;
+    for (all, &fs) |s, *f| f.* = .{ .name = @tagName(s), .min = 0, .max = 0 };
+    break :status fs;
 };
+
+const Function = struct { name: []const u8, min: usize, max: usize };
 
 /// GitHub refuses an expression nested deeper than this ("Exceeded max expression depth 50"). It
 /// also keeps the parser's and the evaluator's recursion bounded: `action.yml` files are read as
@@ -1044,12 +1064,12 @@ fn callCase(arena: Allocator, arg_nodes: []*Node, scope: Scope, level: usize) Er
 
 /// `success()`, `always()`, `cancelled()`, `failure()`: the job's state, no arguments evaluated.
 fn statusFunction(name: []const u8, scope: Scope) ?Value {
-    const eql = std.ascii.eqlIgnoreCase;
-    if (eql(name, "success")) return .{ .boolean = !scope.job_failed and !scope.cancelled };
-    if (eql(name, "always")) return .{ .boolean = true };
-    if (eql(name, "cancelled")) return .{ .boolean = scope.cancelled };
-    if (eql(name, "failure")) return .{ .boolean = scope.job_failed and !scope.cancelled };
-    return null;
+    return .{ .boolean = switch (Status.of(name) orelse return null) {
+        .success => !scope.job_failed and !scope.cancelled,
+        .always => true,
+        .cancelled => scope.cancelled,
+        .failure => scope.job_failed and !scope.cancelled,
+    } };
 }
 
 fn callHashFiles(arena: Allocator, args: []const Value, scope: Scope) Error!Value {
@@ -1545,8 +1565,7 @@ pub fn hasStatusFunction(arena: Allocator, text: []const u8) Allocator.Error!boo
 fn nodeHasStatus(n: *const Node) bool {
     return switch (n.*) {
         .call => |c| blk: {
-            for ([_][]const u8{ "success", "always", "failure", "cancelled" }) |f|
-                if (std.ascii.eqlIgnoreCase(c.name, f)) break :blk true;
+            if (Status.of(c.name) != null) break :blk true;
             for (c.args) |a| if (nodeHasStatus(a)) break :blk true;
             break :blk false;
         },
@@ -1599,8 +1618,8 @@ fn isConstant(n: *const Node) bool {
         .literal => true,
         .ident, .prop, .index, .star => false,
         .call => |c| blk: {
-            for ([_][]const u8{ "success", "always", "failure", "cancelled", "hashFiles" }) |f|
-                if (std.ascii.eqlIgnoreCase(c.name, f)) break :blk false;
+            if (Status.of(c.name) != null) break :blk false;
+            if (std.ascii.eqlIgnoreCase(c.name, "hashFiles")) break :blk false;
             for (c.args) |a| if (!isConstant(a)) break :blk false;
             break :blk true;
         },
