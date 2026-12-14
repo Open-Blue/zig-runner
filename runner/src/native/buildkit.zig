@@ -237,6 +237,143 @@ fn sessionFor(s: *Server, caller: *h2.Conn, uuid: []const u8) error{Canceled}!?*
     }
 }
 
+// --- the session, tunnelled: the docker-container driver's ---
+
+/// `Control/Session`: the session as a BuildKit of the client's own takes it (buildx's
+/// docker-container driver, and so the builder `api_buildx.zig` stands in for): HTTP/2 inside a
+/// bidirectional gRPC stream of `BytesMessage`s (BuildKit's grpchijack), where the docker driver
+/// upgrades `/session` instead. The session's headers come as the call's metadata. The tunnel is a
+/// socket pair: one end is served as `/session` is (`serveSession`), and what the other end reads
+/// and writes goes out and comes in as the stream's messages, until either side ends.
+fn tunnel(c: *Call) !void {
+    const s = c.s;
+    var head: SessionHead = .{};
+    for (c.st.headers orelse &.{}) |f| {
+        if (std.mem.eql(u8, f.name, "x-docker-expose-session-uuid")) {
+            head.uuid = f.value;
+        } else if (std.mem.eql(u8, f.name, "x-docker-expose-session-grpc-method")) {
+            try head.methods.append(c.a, f.value);
+        }
+    }
+    if (head.uuid.len == 0) return c.failWith(.invalid_argument, "a session needs its X-Docker-Expose-Session-Uuid");
+    var pair: [2]i32 = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)) != .SUCCESS)
+        return c.failWith(.resource_exhausted, "the runner could not make the session's tunnel");
+    var closed: [2]bool = .{ false, false };
+    defer for (pair, closed) |fd, x| if (!x) {
+        _ = linux.close(fd);
+    };
+    const inner = try std.Thread.spawn(.{}, tunnelInner, .{ s, pair[0], &head });
+    var inner_joined = false;
+    defer if (!inner_joined) {
+        _ = linux.shutdown(pair[1], linux.SHUT.RDWR);
+        inner.join();
+    };
+    var out: TunnelOut = .{ .c = c, .end = .{ .fd = pair[1], .wake_fd = s.wake_fd, .write_ms = s.cfg.limits.write_ms } };
+    const outward = try std.Thread.spawn(.{}, TunnelOut.run, .{&out});
+    // In: the client's messages, their bytes to the session, to the end of its stream.
+    const into = out.end.sink();
+    var oom = false;
+    while (true) {
+        const m = (nextTunnelled(c) catch |e| switch (e) {
+            error.OutOfMemory => {
+                oom = true;
+                break;
+            },
+            else => break,
+        }) orelse break;
+        defer s.gpa.free(m);
+        var r: pb.Reader = .init(m);
+        while (r.next() catch break) |f| if (f.num == 1) {
+            const bytes = f.bytes() catch break;
+            into.writeFn(into.ptr, &.{bytes}) catch break;
+        };
+    }
+    // The client is done: the session sees its end, and what it still says goes out.
+    _ = linux.shutdown(pair[1], linux.SHUT.WR);
+    inner.join();
+    inner_joined = true;
+    _ = linux.close(pair[0]);
+    closed[0] = true;
+    outward.join();
+    if (oom) return error.OutOfMemory;
+    if (out.failed) return error.Closed;
+    return c.ok(null);
+}
+
+/// The session's end of the tunnel, served as `/session` is; shut once it ends, so the tunnel's
+/// other end sees it.
+fn tunnelInner(s: *Server, fd: linux.fd_t, head: *const SessionHead) void {
+    serveSession(s, fd, head.*, "");
+    _ = linux.shutdown(fd, linux.SHUT.RDWR);
+}
+
+/// The next message of the client's on the tunnel's stream, its first byte waited for for as long
+/// as the call lasts (a build may say nothing for longer than `h2.Limits.wait_ms`), in `gpa`; null
+/// at its end.
+fn nextTunnelled(c: *Call) !?[]u8 {
+    var first: [1]u8 = undefined;
+    while (true) {
+        const n = c.st.read(&first) catch |e| switch (e) {
+            // Nothing was read: the wait goes on while the connection does.
+            error.Timeout => if (c.st.conn.isClosed()) return error.Closed else continue,
+            else => return e,
+        };
+        if (n == 0) return null;
+        break;
+    }
+    var rest: [4]u8 = undefined;
+    try c.st.readAll(&rest);
+    if (first[0] != 0) return error.BadRequest;
+    const len = std.mem.readInt(u32, &rest, .big);
+    if (len > h2.max_message) return error.BadRequest;
+    const out = try c.s.gpa.alloc(u8, len);
+    errdefer c.s.gpa.free(out);
+    try c.st.readAll(out);
+    return out;
+}
+
+/// Out: what the session writes, read from the tunnel and sent as the call's messages
+/// (`BytesMessage`), to the tunnel's end.
+const TunnelOut = struct {
+    c: *Call,
+    end: h2.Fd,
+    failed: bool = false,
+
+    fn run(t: *TunnelOut) void {
+        var buf: [16 + 32 * 1024]u8 = undefined;
+        const data_at = 8;
+        while (true) {
+            if (!t.end.wait(linux.POLL.IN, std.math.maxInt(u64))) return;
+            const rc = linux.recvfrom(t.end.fd, buf[data_at..].ptr, buf.len - data_at, linux.MSG.DONTWAIT, null, null);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {},
+                .INTR, .AGAIN => continue,
+                else => return,
+            }
+            if (rc == 0) return;
+            // `BytesMessage{data = 1}`: its tag and length just before the bytes.
+            var lenbuf: [6]u8 = undefined;
+            var n: usize = 0;
+            var v: usize = rc;
+            while (true) {
+                const byte: u8 = @intCast(v & 0x7f);
+                v >>= 7;
+                lenbuf[n] = if (v > 0) byte | 0x80 else byte;
+                n += 1;
+                if (v == 0) break;
+            }
+            const start = data_at - n - 1;
+            buf[start] = 0x0a;
+            @memcpy(buf[start + 1 .. data_at], lenbuf[0..n]);
+            t.c.reply.send(buf[start .. data_at + rc]) catch {
+                t.failed = true;
+                return;
+            };
+        }
+    }
+};
+
 // --- fsutil's DiffCopy, received ---
 
 /// fsutil's packet types (`types.Packet`).
@@ -908,6 +1045,7 @@ fn dispatch(c: *Call, path: []const u8) !void {
     if (std.mem.eql(u8, path, control ++ "Status")) return streamStatus(c);
     if (std.mem.eql(u8, path, control ++ "Solve")) return solve(c);
     if (std.mem.eql(u8, path, control ++ "ListenBuildHistory")) return history(c);
+    if (std.mem.eql(u8, path, control ++ "Session")) return tunnel(c);
     if (std.mem.eql(u8, path, bridge ++ "Ping")) return ping(c);
     if (std.mem.eql(u8, path, bridge ++ "Solve")) return gatewaySolve(c);
     if (std.mem.eql(u8, path, bridge ++ "Return")) return gatewayReturn(c);
@@ -1964,6 +2102,11 @@ const FakeCli = struct {
     grpc: h2.Conn = undefined,
     session: h2.Conn = undefined,
     threads: [2]std.Thread = undefined,
+    /// The docker-container driver's session (`startTunnelled`): its call, the socket its server's
+    /// bytes go through, and the two threads that carry them.
+    tunnel: ?*h2.Stream = null,
+    tunnel_fd: linux.fd_t = -1,
+    pumps: [2]std.Thread = undefined,
     files: *Files,
     served: std.ArrayList(std.Thread) = .empty,
     mu: std.Io.Mutex = .init,
@@ -1997,6 +2140,66 @@ const FakeCli = struct {
         return .{ .fd = fd, .rest = "" };
     }
 
+    /// The session as the docker-container driver opens it: `Control/Session` on the gRPC
+    /// connection, the CLI's HTTP/2 server inside the call's messages (`tunnel`), carried by two
+    /// threads between the call and a socket pair.
+    fn startTunnelled(cli: *FakeCli, path: []const u8, methods: []const []const u8) !void {
+        try cli.startGrpc(path);
+        var extra: std.ArrayList(h2.Header) = .empty;
+        defer extra.deinit(testing.allocator);
+        try extra.append(testing.allocator, .{ .name = "x-docker-expose-session-uuid", .value = "sess-1" });
+        try extra.append(testing.allocator, .{ .name = "x-docker-expose-session-sharedkey", .value = "k" });
+        for (methods) |m| try extra.append(testing.allocator, .{ .name = "x-docker-expose-session-grpc-method", .value = m });
+        const st = try h2.call(&cli.grpc, control ++ "Session", extra.items);
+        cli.tunnel = st;
+        var pair: [2]i32 = undefined;
+        if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)) != .SUCCESS) return error.TestUnexpectedResult;
+        cli.session_fd = pair[0];
+        cli.tunnel_fd = pair[1];
+        cli.session_end = .{ .fd = pair[0] };
+        cli.session = .init(testing.allocator, testing.io, .server, cli.session_end.sink());
+        cli.session.limits.wait_ms = 5000;
+        cli.session.on_stream = .{ .ptr = cli, .onFn = onSessionStream };
+        try cli.session.start();
+        cli.threads[1] = try std.Thread.spawn(.{}, h2.Conn.run, .{ &cli.session, &cli.session_end, @as([]const u8, "") });
+        cli.pumps[0] = try std.Thread.spawn(.{}, toTunnel, .{cli});
+        cli.pumps[1] = try std.Thread.spawn(.{}, fromTunnel, .{cli});
+    }
+
+    /// What the CLI's session server writes, sent as the call's `BytesMessage`s; the call's end
+    /// once it writes no more.
+    fn toTunnel(cli: *FakeCli) void {
+        var buf: [16 + 16384]u8 = undefined;
+        while (true) {
+            const rc = linux.read(cli.tunnel_fd, buf[8..].ptr, buf.len - 8);
+            if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+            var w: pb.Writer = .init(testing.allocator);
+            defer w.out.deinit(testing.allocator);
+            w.bytes(1, buf[8..][0..rc]) catch break;
+            h2.writeMessage(cli.tunnel.?, w.bytesWritten(), false) catch break;
+        }
+        // The test's runner fails on what it does not get.
+        cli.tunnel.?.write("", true) catch return;
+    }
+
+    /// The runner's messages on the call, their bytes to the CLI's session server.
+    fn fromTunnel(cli: *FakeCli) void {
+        defer _ = linux.shutdown(cli.tunnel_fd, linux.SHUT.WR);
+        while (true) {
+            const m = (h2.readMessage(cli.tunnel.?, testing.allocator, h2.max_message) catch |e| switch (e) {
+                // A build's quiet spell: the session lasts as long as the call.
+                error.Timeout => continue,
+                else => return,
+            }) orelse return;
+            defer testing.allocator.free(m);
+            var r: pb.Reader = .init(m);
+            while (r.next() catch return) |f| if (f.num == 1) {
+                const bytes = f.bytes() catch return;
+                _ = linux.sendto(cli.tunnel_fd, bytes.ptr, bytes.len, linux.MSG.NOSIGNAL, null, 0);
+            };
+        }
+    }
+
     fn start(cli: *FakeCli, path: []const u8, methods: []const []const u8) !void {
         var head: std.ArrayList(u8) = .empty;
         defer head.deinit(testing.allocator);
@@ -2012,7 +2215,10 @@ const FakeCli = struct {
         cli.session.on_stream = .{ .ptr = cli, .onFn = onSessionStream };
         try cli.session.start();
         cli.threads[1] = try std.Thread.spawn(.{}, h2.Conn.run, .{ &cli.session, &cli.session_end, @as([]const u8, "") });
+        try cli.startGrpc(path);
+    }
 
+    fn startGrpc(cli: *FakeCli, path: []const u8) !void {
         const grpc = try upgrade(path, "POST /grpc HTTP/1.1\r\nHost: \r\nContent-Length: 0\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n");
         cli.grpc_fd = grpc.fd;
         cli.grpc_end = .{ .fd = grpc.fd };
@@ -2024,6 +2230,13 @@ const FakeCli = struct {
     }
 
     fn stop(cli: *FakeCli) void {
+        if (cli.tunnel) |st| {
+            // The session's end, as buildx ends it: the call's, and the tunnel's.
+            _ = linux.shutdown(cli.tunnel_fd, linux.SHUT.RDWR);
+            for (cli.pumps) |t| t.join();
+            st.release();
+            _ = linux.close(cli.tunnel_fd);
+        }
         _ = linux.shutdown(cli.grpc_fd, linux.SHUT.RDWR);
         _ = linux.shutdown(cli.session_fd, linux.SHUT.RDWR);
         for (cli.threads) |t| t.join();
@@ -2427,6 +2640,78 @@ test "buildkit: buildx's build through the gateway: the session's files, the ima
     cli.stop();
     _ = s.stop();
     stopped = true;
+}
+
+test "buildkit: the docker-container driver's session, tunnelled in Control/Session, serves its build as /session does" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fb: FakeBuilder = .{};
+    defer fb.arena.deinit();
+    var fr: FakeRunner = .{};
+    defer fr.arena.deinit();
+    const s = try testServer(&fb, &fr, &tmp);
+    var stopped = false;
+    defer if (!stopped) {
+        _ = s.stop();
+    };
+    var files: FakeCli.Files = .{
+        .dockerfile = "FROM alpine:3.22\nCOPY app /app\n",
+        .context = &.{
+            .{ .path = ".dockerignore", .body = "skip.txt\n" },
+            .{ .path = "app", .body = null },
+            .{ .path = "app/hello.txt", .body = "hello through the tunnel" },
+            .{ .path = "skip.txt", .body = "left out" },
+        },
+    };
+    defer {
+        for (files.excludes.items) |x| testing.allocator.free(x);
+        files.excludes.deinit(testing.allocator);
+    }
+    var cli: FakeCli = .{ .files = &files };
+    try cli.startTunnelled(s.path, &.{ "/moby.filesync.v1.FileSync/DiffCopy", "/moby.filesync.v1.Auth/Credentials" });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const attrs = [_][2][]const u8{ .{ "filename", "Dockerfile" }, .{ "build-arg:WHO", "tunnel" } };
+    const built = try runBuild(&cli, a, "ref-tunnel", &attrs, &.{.{ "name", "app:tunnel" }});
+    try testing.expectEqual(h2.Status.ok, built.solved.status);
+    try testing.expectEqualStrings("FROM alpine:3.22\nCOPY app /app\n", fb.dockerfile_text);
+    try testing.expectEqualStrings("hello through the tunnel", fb.hello);
+    try testing.expect(fb.skipped);
+    try testing.expectEqualStrings("tunnel", fb.args[0].value);
+    _ = try s.images.inspect(a, "app:tunnel");
+    // A push asks the tunnelled session for the CLI's credentials.
+    const pushed = try runBuild(&cli, a, "ref-tunnel-push", &attrs, &.{ .{ "name", "registry.example.com/t/app:1" }, .{ "push", "true" } });
+    try testing.expectEqual(h2.Status.ok, pushed.solved.status);
+    try testing.expectEqualStrings("ci-user", fr.user);
+    cli.stop();
+    _ = s.stop();
+    stopped = true;
+}
+
+test "buildkit: a tunnelled session without its uuid is refused at once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fb: FakeBuilder = .{};
+    defer fb.arena.deinit();
+    var fr: FakeRunner = .{};
+    defer fr.arena.deinit();
+    const s = try testServer(&fb, &fr, &tmp);
+    defer _ = s.stop();
+    var files: FakeCli.Files = .{ .dockerfile = "", .context = &.{} };
+    var cli: FakeCli = .{ .files = &files };
+    try cli.startGrpc(s.path);
+    cli.session_fd = -1;
+    cli.threads[1] = try std.Thread.spawn(.{}, struct {
+        fn f() void {}
+    }.f, .{});
+    cli.session = .init(testing.allocator, testing.io, .server, cli.grpc_end.sink());
+    defer cli.stop();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const got = try cli.call(arena.allocator(), control ++ "Session", &.{}, "");
+    try testing.expectEqual(h2.Status.invalid_argument, got.status);
+    try testing.expect(std.mem.indexOf(u8, got.message, "X-Docker-Expose-Session-Uuid") != null);
 }
 
 test "buildkit: what is not served is refused by name at once, and an unknown method never hangs" {
