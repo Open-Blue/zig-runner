@@ -25,7 +25,8 @@ CI may cache and parallelise for speed. The cost of a cold build is measured on 
 The ruleset for `main` requires these, and each reports on every pull request and in the merge
 queue: "Workflows", "Tests (x86_64)", "Tests (arm64)", "Native tests as root (…)" in two parts
 per architecture, "Database tests", "Release builds", "Release builds (arm64)", "End
-to end", and `release`'s "Binaries (check)", "Binaries (same as zig build)" and "Image".
+to end", `release`'s "Binaries (check)", "Binaries (same as zig build)" and "Image", and
+`security`'s "Secrets".
 
 Every required check runs in full on every pull request and in the merge queue: there is no
 path-based skipping and no reuse of a pull request's run.
@@ -165,11 +166,12 @@ check in CI that fails until a changed pin and its checksum agree.
 
 ### security
 
-Neither check is required yet.
+Secrets is a required check; Dependency review is not.
 
 - **Secrets** runs [gitleaks](https://github.com/gitleaks/gitleaks)
   (`.github/scripts/install-gitleaks.sh`, pinned by version and checksum) over the pull request's
-  own commits, and weekly over `main`'s whole history, failing on any finding. The log names the
+  own commits, again over the merge queue's, and weekly over `main`'s whole history, failing on
+  any finding. The log names the
   rule, file, line and commit, never the value. A finding that isn't a secret (a test fixture, an
   example key, a hash) is allowed in `.gitleaks.toml`, as narrowly as it can be, with a comment
   saying why. `gitleaks:allow` comments in the code are ignored, so every exception is in that file.
