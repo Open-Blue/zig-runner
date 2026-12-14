@@ -306,15 +306,7 @@ fn splitLabels(arena: Allocator, labels: []const u8) Allocator.Error![]const []c
     return out.items;
 }
 
-/// Cancellation is an error, not a stop: the caller ends rather than poll again.
-fn sleepOrStop(io: std.Io, ms: u32) error{Canceled}!void {
-    var left: u32 = ms;
-    while (left > 0 and !loop.stopRequested()) {
-        const step = @min(left, 200);
-        try io.sleep(.fromMilliseconds(step), .awake);
-        left -= step;
-    }
-}
+const sleepOrStop = loop.sleepOrStop;
 
 test "the wait doubles while there is nothing, stays under the cap, and is spread by jitter" {
     const p: Pace = .{ .interval_ms = 2_000, .max_ms = 60_000 };

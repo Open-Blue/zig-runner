@@ -5,6 +5,7 @@ const Scope = @import("../config.zig").Scope;
 const broker = @import("broker.zig");
 const net_client = @import("../net_client.zig");
 const app = @import("app.zig");
+const ratelimit = @import("ratelimit.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -27,62 +28,79 @@ pub const Jit = struct {
 };
 
 pub const Error = error{
-    /// Non-2xx from GitHub. Maps to exit code 2.
+    /// Non-2xx from GitHub, other than its rate limit. Maps to exit code 2.
     GithubRejected,
+    /// GitHub's API rate limit for the token is spent (`ratelimit.limit`). Not a refusal: the same
+    /// request goes through once the limit resets, `Refusal.limit_ms` from now. The caller waits.
+    RateLimited,
     BadResponse,
 } || Allocator.Error || net_client.Error || std.Io.Writer.Error || app.Error;
 
+/// Why GitHub did not do a runner-management call, for diagnostics: its HTTP status, its reason
+/// ("Resource not accessible by personal access token"), and, for `error.RateLimited`, how long
+/// until it takes the token's requests again.
+pub const Refusal = struct {
+    status: std.http.Status = .ok,
+    message: []const u8 = "",
+    /// Milliseconds; set only with `error.RateLimited`.
+    limit_ms: ?i64 = null,
+};
+
 /// The token runner management sends: `GH_TOKEN`, or the GitHub App's installation token. When
-/// GitHub will not give the App one, its status and reason go to `status_out` and `message_out`.
+/// GitHub will not give the App one, why goes to `refusal`.
 fn token(
     arena: Allocator,
     io: std.Io,
     cfg: *const Config,
-    status_out: *std.http.Status,
-    message_out: *[]const u8,
+    refusal: *Refusal,
 ) app.Error![]const u8 {
     const a = cfg.app_auth orelse return cfg.gh_token;
-    return a.token(arena, io, status_out, message_out);
+    return a.token(arena, io, refusal);
 }
 
 /// A runner-management request with no body, with the configured credentials. With a GitHub App,
 /// a 401 drops the cached installation token (revoked, or the App's permissions changed) and the
-/// request goes once more with a new one: GitHub processed nothing it answered 401.
+/// request goes once more with a new one: GitHub processed nothing it answered 401. A spent rate
+/// limit is `error.RateLimited`, with why in `refusal`; any other answer is returned.
 fn manage(
     arena: Allocator,
     io: std.Io,
     cfg: *const Config,
     method: std.http.Method,
     url: []const u8,
+    refusal: *Refusal,
 ) !broker.Response {
     var attempt: u32 = 0;
-    while (true) : (attempt += 1) {
-        var status: std.http.Status = .ok;
-        var message: []const u8 = "";
-        const t = try token(arena, io, cfg, &status, &message);
+    const r = while (true) : (attempt += 1) {
+        const t = try token(arena, io, cfg, refusal);
         const r = try broker.request(arena, io, method, url, null, .{
             .token = t,
             .extra_headers = &.{api_version_header},
             // A list or a delete: the same answer the second time (404 for a delete that was done).
             .resend = .once_more,
         });
-        if (r.status != .unauthorized or attempt > 0) return r;
-        const a = cfg.app_auth orelse return r;
+        if (r.status != .unauthorized or attempt > 0) break r;
+        const a = cfg.app_auth orelse break r;
         a.invalidate(io, t);
+    };
+    if (r.limit_ms) |ms| {
+        refusal.* = .{ .status = r.status, .message = errorMessage(arena, r.body), .limit_ms = ms };
+        return error.RateLimited;
     }
+    return r;
 }
 
 fn runnersUrl(arena: Allocator, cfg: *const Config) Allocator.Error![]const u8 {
     return switch (cfg.scope) {
         .repo => |r| std.fmt.allocPrint(
             arena,
-            "https://api.github.com/repos/{s}/{s}/actions/runners",
-            .{ r.owner, r.name },
+            "{s}/repos/{s}/{s}/actions/runners",
+            .{ cfg.github_api, r.owner, r.name },
         ),
         .org => |o| std.fmt.allocPrint(
             arena,
-            "https://api.github.com/orgs/{s}/actions/runners",
-            .{o},
+            "{s}/orgs/{s}/actions/runners",
+            .{ cfg.github_api, o },
         ),
     };
 }
@@ -90,32 +108,32 @@ fn runnersUrl(arena: Allocator, cfg: *const Config) Allocator.Error![]const u8 {
 /// Removes a registered runner (cleanup for runners that never ran a job). Goes through
 /// `broker.request`: GitHub answers 204 with no Content-Length, and `std.http.Client.fetch` then
 /// waits on the idle connection until GitHub closes it, which kept the runner from exiting for
-/// minutes after its job.
+/// minutes after its job. A spent rate limit is `error.RateLimited`, with why in `refusal`.
 pub fn deleteRunner(
     arena: Allocator,
     io: std.Io,
     cfg: *const Config,
     runner_id: u64,
+    refusal: *Refusal,
 ) !std.http.Status {
     const url = try std.fmt.allocPrint(
         arena,
         "{s}/{d}",
         .{ try runnersUrl(arena, cfg), runner_id },
     );
-    const r = try manage(arena, io, cfg, .DELETE, url);
+    const r = try manage(arena, io, cfg, .DELETE, url, refusal);
     return r.status;
 }
 
-/// Request a JIT config for `name`. All returned memory is allocated from `arena`.
-/// `status_out` receives the HTTP status, and `message_out` GitHub's reason when it refuses
-/// ("Resource not accessible by personal access token"), for diagnostics.
+/// Request a JIT config for `name`. All returned memory is allocated from `arena`. When GitHub
+/// does not make it, why goes to `refusal`: `error.RateLimited` for its spent rate limit, which
+/// passes, and `error.GithubRejected` for any other answer.
 pub fn generate(
     arena: Allocator,
     io: std.Io,
     cfg: *const Config,
     name: []const u8,
-    status_out: *std.http.Status,
-    message_out: *[]const u8,
+    refusal: *Refusal,
 ) Error!Jit {
     const url = try std.fmt.allocPrint(
         arena,
@@ -134,12 +152,11 @@ pub fn generate(
         .labels = labels.items,
     }, .{}, &body.writer);
 
-    var resp: []const u8 = "";
     // Sent again only after a 401 with a GitHub App, with a new token (see `manage`): a
     // registration GitHub refused was not made, so the second does not make two.
     var attempt: u32 = 0;
     const result = while (true) : (attempt += 1) {
-        const t = try token(arena, io, cfg, status_out, message_out);
+        const t = try token(arena, io, cfg, refusal);
         const r = try net_client.fetch(arena, io, .{
             .url = url,
             .method = .POST,
@@ -152,18 +169,25 @@ pub fn generate(
             },
             .retry = attempt,
         });
-        resp = r.body;
         if (r.status != .unauthorized or attempt > 0) break r;
         const a = cfg.app_auth orelse break r;
         a.invalidate(io, t);
     };
-    status_out.* = result.status;
+    refusal.status = result.status;
     if (result.status.class() != .success) {
-        message_out.* = errorMessage(arena, resp);
-        return error.GithubRejected;
+        refusal.message = errorMessage(arena, result.body);
+        refusal.limit_ms = ratelimit.limit(
+            result.status,
+            result.header("retry-after"),
+            result.header("x-ratelimit-remaining"),
+            result.header("x-ratelimit-reset"),
+            result.body,
+            std.Io.Clock.real.now(io).toMilliseconds(),
+        );
+        return if (refusal.limit_ms != null) error.RateLimited else error.GithubRejected;
     }
 
-    return parseResponse(arena, resp);
+    return parseResponse(arena, result.body);
 }
 
 /// The `message` of a GitHub API error body; "" when there is none.
@@ -271,10 +295,11 @@ pub fn movedRepo(arena: Allocator, io: std.Io, cfg: *const Config) ?Scope {
     };
     const url = std.fmt.allocPrint(
         arena,
-        "https://api.github.com/repos/{s}/{s}",
-        .{ r.owner, r.name },
+        "{s}/repos/{s}/{s}",
+        .{ cfg.github_api, r.owner, r.name },
     ) catch return null;
-    const resp = manage(arena, io, cfg, .GET, url) catch return null;
+    var refusal: Refusal = .{};
+    const resp = manage(arena, io, cfg, .GET, url, &refusal) catch return null;
     if (resp.status.class() != .success) return null;
     return currentName(arena, cfg.scope, resp.body);
 }
@@ -311,7 +336,8 @@ pub fn staleRegistrations(arena: Allocator, io: std.Io, cfg: *const Config) ![]c
                 "{s}?per_page={d}&page={d}",
                 .{ g.base, per_page, n },
             );
-            const resp = try manage(g.arena, g.io, g.cfg, .GET, url);
+            var refusal: Refusal = .{};
+            const resp = try manage(g.arena, g.io, g.cfg, .GET, url, &refusal);
             if (resp.status.class() != .success) return error.GithubRejected;
             return resp.body;
         }
@@ -356,7 +382,8 @@ pub fn removeStillStale(
     const now = staleRegistrations(arena, io, cfg) catch return 0;
     var removed: u32 = 0;
     for (stillStale(earlier, now)) |id| {
-        const status = deleteRunner(arena, io, cfg, id) catch continue;
+        var refusal: Refusal = .{};
+        const status = deleteRunner(arena, io, cfg, id, &refusal) catch continue;
         if (status.class() == .success) removed += 1;
     }
     return removed;
@@ -500,11 +527,12 @@ test "with a GitHub App, a 401 gets a new installation token and one more try" {
     var buf: [128]u8 = undefined;
 
     // The server takes only the second token it mints there.
-    const r = try manage(arena, io, &cfg, .GET, server.url(&buf, "127.0.0.1", "/app-token/ghs_2"));
+    var refusal: Refusal = .{};
+    const r = try manage(arena, io, &cfg, .GET, server.url(&buf, "127.0.0.1", "/app-token/ghs_2"), &refusal);
     try std.testing.expectEqual(std.http.Status.ok, r.status);
     try std.testing.expectEqual(@as(u32, 2), server.app_tokens.load(.acquire));
     // Never a third: a second 401 is GitHub's answer.
-    const no = try manage(arena, io, &cfg, .GET, server.url(&buf, "127.0.0.1", "/app-token/x"));
+    const no = try manage(arena, io, &cfg, .GET, server.url(&buf, "127.0.0.1", "/app-token/x"), &refusal);
     try std.testing.expectEqual(std.http.Status.unauthorized, no.status);
     try std.testing.expectEqual(@as(u32, 3), server.app_tokens.load(.acquire));
 }

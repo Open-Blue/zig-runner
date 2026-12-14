@@ -76,6 +76,11 @@ pub const Config = struct {
     /// The App's installation tokens, set up by `main` from `gh_app`. Every runner-management call
     /// takes its token from here when set (`jitconfig`).
     app_auth: ?*app.Auth = null,
+    /// GitHub's REST API, which runner management calls (`jitconfig`); a test server's in tests.
+    github_api: []const u8 = "https://api.github.com",
+    /// The longest one wait for GitHub's spent rate limit lasts (`loop.waitOutLimit`): as long as
+    /// GitHub asks, which `ratelimit.limit` already bounds. Tests shorten it.
+    rate_limit_wait_max_ms: i64 = std.math.maxInt(i64),
     labels: []const u8 = "self-hosted,linux,zig",
     platform: Platform = .github,
     /// With `platform` gitea: the instance's address (`https://gitea.example.com`, no path), and the

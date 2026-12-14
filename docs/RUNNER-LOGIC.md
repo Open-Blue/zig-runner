@@ -147,6 +147,7 @@ flowchart LR
     C(["cycle"]) --> Reg{"registration<br/>made early?"}
     Reg -->|"yes"| Take["take it"]
     Reg -->|"no"| Gen["jitconfig<br/>.generate"]
+    Gen -->|"rate limit spent:<br/>wait for its reset"| Gen
     Gen -->|"401, 403,<br/>404, 422"| Fatal(["failed, fatal"])
     Gen --> Creds
     Take --> Creds["parse .runner and<br/>.credentials"]

@@ -1,7 +1,8 @@
 //! How long GitHub asks a client to wait before it asks again, from a 429, 503 or secondary-rate-
 //! limit 403's headers: `Retry-After` (seconds, or an HTTP date), else `X-RateLimit-Reset` (epoch
 //! seconds) when `X-RateLimit-Remaining` is 0. Retries wait at least this long (`wait`), unless a
-//! deadline of the caller's comes first.
+//! deadline of the caller's comes first. A runner-management call that finds the token's rate
+//! limit spent waits longer, until GitHub resets it (`limit`).
 const std = @import("std");
 
 /// The longest wait a retry honours without a deadline of its own: a job's cancel or its end must
@@ -28,19 +29,63 @@ pub fn parse(
     return clamp(at *| std.time.ms_per_s -| now_ms);
 }
 
+/// How long until GitHub takes this token's requests again, in milliseconds, when `status` and
+/// `body` say its API rate limit is spent; null when they say anything else. GitHub answers a
+/// spent limit with 403 or 429: the primary limit (5000 requests an hour, shared by every tool
+/// that uses the token) with `X-RateLimit-Remaining: 0` and `X-RateLimit-Reset`, a secondary one
+/// with `Retry-After`, and either with a message that says "rate limit". A 403 with none of these
+/// is a refusal (a permission the token lacks), which waiting does not fix. The wait is what
+/// GitHub asks, else a minute (its advice for a secondary limit that names no time), at least
+/// `min_limit_wait_ms` and at most `max_limit_wait_ms`, and `limit_margin_ms` more.
+pub fn limit(
+    status: std.http.Status,
+    retry_after: ?[]const u8,
+    remaining: ?[]const u8,
+    reset: ?[]const u8,
+    body: []const u8,
+    now_ms: i64,
+) ?i64 {
+    if (status != .forbidden and status != .too_many_requests) return null;
+    const spent = if (remaining) |r| std.mem.eql(u8, std.mem.trim(u8, r, " "), "0") else false;
+    const says = std.ascii.findIgnoreCase(body, "rate limit") != null;
+    if (status == .forbidden and !spent and retry_after == null and !says) return null;
+    const asked: i64 = asked: {
+        if (retry_after) |v| if (retryAfterUpTo(v, now_ms, max_limit_wait_ms)) |ms| break :asked ms;
+        if (spent) if (reset) |r| if (std.fmt.parseInt(i64, std.mem.trim(u8, r, " "), 10)) |at|
+            break :asked at *| std.time.ms_per_s -| now_ms
+        else |_| {};
+        break :asked std.time.ms_per_min;
+    };
+    return std.math.clamp(asked, min_limit_wait_ms, max_limit_wait_ms) + limit_margin_ms;
+}
+
+/// The longest one wait for a spent rate limit lasts: GitHub's primary limit resets within the
+/// hour. A runner still limited then waits again.
+pub const max_limit_wait_ms: i64 = std.time.ms_per_hour;
+/// The least: a reset already past (this machine's clock ahead of GitHub's) is not asked again
+/// at once, and again, until the clocks agree.
+pub const min_limit_wait_ms: i64 = 5 * std.time.ms_per_s;
+/// Added to every wait, so that the request goes after GitHub's reset, not on its second.
+pub const limit_margin_ms: i64 = std.time.ms_per_s;
+
 /// A `Retry-After` value: whole seconds, or an HTTP date (IMF-fixdate, the form GitHub uses).
 /// Seconds too many for any integer are the longest wait, not garbage. A negative number, text,
 /// and the obsolete date forms (RFC 850 "Sunday, 06-Nov-94 ...", asctime "Sun Nov  6 ...") are
 /// null: the caller falls back to the rate limit's reset header, else its own backoff.
 fn retryAfter(value: []const u8, now_ms: i64) ?i64 {
+    return retryAfterUpTo(value, now_ms, max_wait_ms);
+}
+
+/// `retryAfter`, at most `max_ms`.
+fn retryAfterUpTo(value: []const u8, now_ms: i64, max_ms: i64) ?i64 {
     const v = std.mem.trim(u8, value, " ");
     if (v.len > 0 and std.mem.indexOfNone(u8, v, "0123456789") == null) {
-        const s = std.fmt.parseInt(u64, v, 10) catch return max_wait_ms;
-        const secs: i64 = @min(s, max_wait_ms / std.time.ms_per_s);
+        const s = std.fmt.parseInt(u64, v, 10) catch return max_ms;
+        const secs: i64 = @intCast(@min(s, @as(u64, @intCast(@divTrunc(max_ms, std.time.ms_per_s)))));
         return secs * std.time.ms_per_s;
     }
     const at = httpDate(v) orelse return null;
-    return clamp(at *| std.time.ms_per_s -| now_ms);
+    return std.math.clamp(at *| std.time.ms_per_s -| now_ms, 0, max_ms);
 }
 
 fn clamp(ms: i64) i64 {
@@ -130,6 +175,31 @@ test "a huge, negative, garbage or obsolete-form Retry-After" {
     try t.expectEqual(@as(i64, 4000), parse(.too_many_requests, "Sun Nov  6 08:49:37 1994", "0", "4", 0));
     // A date far in the future is bounded too.
     try t.expectEqual(max_wait_ms, parse(.too_many_requests, "Fri, 31 Dec 9999 23:59:59 GMT", null, null, 0));
+}
+
+test "a spent rate limit: GitHub's reset, Retry-After, or its message; not a plain 403" {
+    const t = std.testing;
+    const margin = limit_margin_ms;
+    const msg = "{\"message\":\"API rate limit exceeded for user ID 1.\"}";
+    // The primary limit: until the reset, 30 minutes on.
+    try t.expectEqual(@as(?i64, 1_800_000 + margin), limit(.forbidden, null, "0", "2800", msg, 1_000_000));
+    // As 429 too, and without the message.
+    try t.expectEqual(@as(?i64, 1_800_000 + margin), limit(.too_many_requests, null, "0", "2800", "", 1_000_000));
+    // A secondary limit: as long as Retry-After asks, longer than a retry's minute.
+    try t.expectEqual(@as(?i64, 120_000 + margin), limit(.forbidden, "120", null, null, "", 0));
+    // Only the message: a minute.
+    try t.expectEqual(@as(?i64, 60_000 + margin), limit(.forbidden, null, null, null, "You have exceeded a secondary rate limit", 0));
+    // A reset already past: the least wait, not none. One a day away: an hour at most.
+    try t.expectEqual(@as(?i64, min_limit_wait_ms + margin), limit(.forbidden, null, "0", "10", msg, 1_000_000));
+    try t.expectEqual(@as(?i64, max_limit_wait_ms + margin), limit(.forbidden, null, "0", "87400", msg, 1_000_000));
+    try t.expectEqual(@as(?i64, max_limit_wait_ms + margin), limit(.too_many_requests, "99999999999999999999", null, null, "", 0));
+    // A refusal is not a limit: a 403 with requests left and its own message, or with nothing.
+    const refused = "{\"message\":\"Resource not accessible by personal access token\"}";
+    try t.expectEqual(@as(?i64, null), limit(.forbidden, null, "4999", "2800", refused, 0));
+    try t.expectEqual(@as(?i64, null), limit(.forbidden, null, null, null, "", 0));
+    // Nor any other status, whatever its headers say.
+    try t.expectEqual(@as(?i64, null), limit(.not_found, "7", "0", "2800", msg, 0));
+    try t.expectEqual(@as(?i64, null), limit(.created, null, "0", "2800", "", 0));
 }
 
 test "a wait is the server's request over the backoff, bounded" {

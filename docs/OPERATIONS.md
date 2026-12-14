@@ -476,6 +476,18 @@ error: kind=upload_failed job=123 what=job_log name="" detail=NameServerFailure
   (`CONFIG_NF_TABLES_NETDEV` off), so the job's port has no ingress rule dropping frames to link-local group
   addresses. The job's network is made anyway: the runner's `ip` table drops what `zrh*` sends the host's
   stack in IPv4, and the port has IPv6 off.
+- GitHub's rate limit: `warn: kind=github_rate_limited what=registration http=403
+  until=2026-12-14T11:00:01.000Z wait_s=1834 message="API rate limit exceeded for user ID 1."
+  action=...` when a runner-management call (`what=registration`, `runner_removal`, or the GitHub
+  App's `app_token` at the start) finds the token's REST budget spent. GH_TOKEN's 5000 requests an
+  hour are its user's, shared with every other tool that uses the same user. GitHub says so with a
+  403 or 429 and `x-ratelimit-remaining: 0` (the runner waits until `x-ratelimit-reset`), a
+  `retry-after` (a secondary limit), or a message naming the rate limit (a minute). The runner
+  waits, an hour at most, then asks again; a stop ends the wait at once. It is not a refusal: no
+  `github_registration` error, no permissions hint, and the runner does not exit. A 403 without
+  those signs is a refusal: `error: kind=github_registration err=GithubRejected http=403` and
+  `kind=github_registration_hint` naming the permission the token needs, and the runner exits 2,
+  which systemd does not restart (`RestartPreventExitStatus=1 2`).
 - `info` lines (`info(scope): …`) and the lines with formats of their own are not warnings and
   keep them: `health:`, `job-end:`, `step-end:`, `request:`, and the plain `job N: …` progress
   lines. What a job's log shows to the user (GitHub's `##[warning]`, an action's `Warning:`) is

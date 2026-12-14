@@ -26,6 +26,11 @@
 //!   /app/installations/<id>/access_tokens  201, installation token `ghs_<n>` (n counts them, in
 //!                `Server.app_tokens`) expiring at 2030-01-01T00:00:00Z, for a JWT
 //!   /app-token/<token>  200 "ok" with `Authorization: Bearer <token>`, else 401
+//!   /repos/o/r/actions/runners/...  runner management, each request counted in
+//!                `Server.runners`: the first `runners_limited` answer 403 for GitHub's spent rate
+//!                limit (`X-RateLimit-Remaining: 0`, a reset in 2100, GitHub's message); with
+//!                `runners_refuse`, every one a plain 403 (a token without the permission). Else
+//!                POST .../generate-jitconfig 201, runner 7 `zig-t`; DELETE .../<id> 204
 //!   /results/twirp/results.services.receiver.Receiver/<Method>  200, a `logs_url` naming
 //!                /results-blob for the Get...SignedBlobURL methods, "{}" for the rest; /results-blob
 //!                (PUT) 201. Each kind counted in `Server.results`. The first `results_fail`
@@ -67,6 +72,12 @@ pub const Server = struct {
     app_tokens: std.atomic.Value(u32),
     /// Requests to /silent-once/... so far.
     silent_once: std.atomic.Value(u32),
+    /// Requests to /repos/o/r/actions/runners/... so far.
+    runners: std.atomic.Value(u32),
+    /// How many of those answer for a spent rate limit (set before the requests).
+    runners_limited: u32,
+    /// Whether they are refused (set before the requests).
+    runners_refuse: bool,
     /// Connections left unanswered (/silent, /keep), closed by `stop`; used by the thread only.
     held: [16]Io.net.Stream,
     held_len: usize,
@@ -81,6 +92,9 @@ pub const Server = struct {
         s.accepts = .init(0);
         s.app_tokens = .init(0);
         s.silent_once = .init(0);
+        s.runners = .init(0);
+        s.runners_limited = 0;
+        s.runners_refuse = false;
         s.results = .{};
         s.results_fail = 0;
         s.results_drop = 0;
@@ -363,6 +377,26 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
                 .{n},
             ) catch return .close;
             respond(out, "201 Created", null, body);
+        }
+    } else if (std.mem.startsWith(u8, path, "/repos/o/r/actions/runners")) {
+        const n = s.runners.fetchAdd(1, .acq_rel);
+        if (n < s.runners_limited) {
+            const body = "{\"message\":\"API rate limit exceeded for user ID 1.\"," ++
+                "\"documentation_url\":\"https://docs.github.com/rest\"}";
+            out.print("HTTP/1.1 403 Forbidden\r\nContent-Length: {d}\r\nConnection: close\r\n" ++
+                "X-RateLimit-Remaining: 0\r\nX-RateLimit-Limit: 5000\r\n" ++
+                "X-RateLimit-Reset: 4102444800\r\nX-RateLimit-Resource: core\r\n\r\n{s}", .{
+                body.len, body,
+            }) catch return .close;
+        } else if (s.runners_refuse) {
+            respond(out, "403 Forbidden", null, "{\"message\":\"Resource not accessible by " ++
+                "personal access token\"}");
+        } else if (std.mem.eql(u8, method, "DELETE")) {
+            out.writeAll("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n") catch return .close;
+        } else {
+            // {".runner":"e30="}: settings of `{}`, and no credentials.
+            respond(out, "201 Created", null, "{\"runner\":{\"id\":7,\"name\":\"zig-t\"}," ++
+                "\"encoded_jit_config\":\"eyIucnVubmVyIjoiZTMwPSJ9\"}");
         }
     } else if (std.mem.startsWith(u8, path, "/app-token/")) {
         const want = path["/app-token/".len..];
