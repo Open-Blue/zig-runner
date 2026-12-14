@@ -59,7 +59,8 @@ The endpoints the runner answers today, in the order a request is matched agains
 `endpoints` in `runner/src/native/docker_api.zig`, the one table the router serves from and the
 "Set up job" note lists; a test fails if the router serves anything else. Other documents link
 here rather than repeat it. An optional `/v1.NN` prefix (1.24 to 1.52) comes before each path;
-`{name}` is an image's name, which may hold `/`s, and `{id}` a container's ID or name.
+`{name}` is an image's name, which may hold `/`s, and `{id}` a container's ID or name (an exec's
+ID, a volume's name), which does not.
 
 | Method | Path | Serves | Stage |
 |---|---|---|---|
@@ -68,8 +69,9 @@ here rather than repeat it. An optional `/v1.NN` prefix (1.24 to 1.52) comes bef
 | `GET` | `/info` | `docker info` | 1a |
 | `POST` | `/build` | `docker build` (classic) | 1b |
 | `GET` | `/images/json` | `docker images` | 1b |
-| `POST` | `/images/create` | `docker pull` | 2 |
-| `GET` | `/images/{name}/json` | `docker image inspect` | 1b |
+| `POST` | `/images/create` | `docker pull`; buildx's pull of `moby/buildkit`, stood in for | 2, 5b |
+| `POST` | `/images/load` | `docker load` of a build's own `--load` | 5b |
+| `GET` | `/images/{name}/json` | `docker image inspect`; `moby/buildkit`'s after its pull | 1b, 5b |
 | `POST` | `/images/{name}/tag` | `docker tag` | 1b |
 | `POST` | `/images/{name}/push` | `docker push` | 3 |
 | `DELETE` | `/images/{name}` | `docker rmi` | 1b |
@@ -85,11 +87,18 @@ here rather than repeat it. An optional `/v1.NN` prefix (1.24 to 1.52) comes bef
 | `DELETE` | `/containers/{id}` | `docker rm` | 2 |
 | `POST` | `/grpc` | `docker buildx build` (BuildKit's API, upgraded to h2c) | 5 |
 | `POST` | `/session` | the CLI's session for a build (upgraded to h2c) | 5 |
+| `POST` | `/containers/{id}/exec` | buildx's two `buildctl` commands in its builder | 5b |
+| `PUT` | `/containers/{id}/archive` | buildx's copy of its builder's (empty) config | 5b |
+| `POST` | `/exec/{id}/start` | those commands, run (a hijacked stream) | 5b |
+| `GET` | `/exec/{id}/json` | their state and exit code | 5b |
+| `DELETE` | `/volumes/{id}` | `docker buildx rm`: its builder's state volume | 5b |
 
-Anything else gets HTTP 501 with `not supported by zig-runner yet: <METHOD> <path>`;
-`/build?version=2` gets a hint that BuildKit's builds come through `/grpc`, and buildx's
-`docker-container` builder (its container, its create and its `moby/buildkit` pull) one to use the
-`docker` driver. Each stage below says what its endpoints do.
+The `docker-container` driver's builder shares the container entries with the job's own
+containers: its GPU probe and its `buildx_buildkit_*` container answer as [stage 5b](#5b-the-docker-container-driver-stood-in-for)
+says, any other container as stage 2 does. An exec, a copy or a volume's removal of anything but
+the builder's is 501 naming it (`docker exec`, `docker cp`, `docker volume rm`). Anything else gets
+HTTP 501 with `not supported by zig-runner yet: <METHOD> <path>`; `/build?version=2` gets a hint
+that BuildKit's builds come through `/grpc`. Each stage below says what its endpoints do.
 
 ## The stages
 
@@ -312,7 +321,7 @@ later choice.
 
 **What it shows:** multi-container wiring: names, networks and start order.
 
-### 5. BuildKit and buildx (done for buildx's `docker` driver)
+### 5. BuildKit and buildx (done: buildx's `docker` driver, and `docker-container` as 5b)
 
 **Endpoints:** `/session` and `/grpc`, which hijack the connection for HTTP/2 (h2c) and BuildKit's
 gRPC APIs. `docker/build-push-action` always uses buildx, so this is the stage that serves the
@@ -411,11 +420,16 @@ capture of `docker buildx create --driver docker-container --bootstrap` and a bu
   the same Control and LLBBridge calls as above;
 - the session goes inside gRPC, as `Control/Session`: HTTP/2 frames tunnelled in a bidirectional
   gRPC stream, not `/session`;
-- `--load` exports a Docker tarball through the session and sends it to `POST /images/load`.
+- `--load` asks for the `oci` exporter (on a Docker whose `/info` says it uses containerd's
+  snapshotter) or the `docker` exporter (the same layout with Docker's `manifest.json`), whose tar
+  BuildKit sends through the session (`FileSend/DiffCopy`, the exporter's response in the call's
+  headers); buildx pipes it to `POST /images/load`. `--push` asks for the `image` exporter with
+  `push=true`.
+- `docker buildx rm`: `stop`, `DELETE /containers/<name>?force=1&v=1`, `DELETE /volumes/<name>_state`.
 
 Stage 2 cannot run this, and should not: a privileged container, volumes, `exec`, and a real
-`buildkitd`, which needs nested user namespaces or privileges a step never has. The options are a
-decision for the user (recorded under the open questions).
+`buildkitd`, which needs nested user namespaces or privileges a step never has. So the API stands
+in for the builder instead (stage 5b, below).
 
 #### As built
 
@@ -467,10 +481,49 @@ naming it, at once, never silently does less:
 - `--pull`, a platform other than the machine's, several platforms, `--network` other than the
   default, `--add-host`, `--ulimit`, `--cgroup-parent`, `--shm-size`, named contexts
   (`--build-context`), and frontend options it does not know;
-- exporters other than `moby` (`--output type=local`, `type=tar`, `type=oci`, ...), more than one,
-  and `moby` options other than `name`, `push` and `unpack`;
+- exporters other than `moby`, `image` (with a push), `oci` and `docker` (`--output type=local`,
+  `type=tar`, ...), more than one, and their options other than `name`, `push`, `unpack` and
+  `prefer-image-digest`;
 - an LLB definition sent by the client (`Control/Solve` with a definition, `docker buildx bake`
   with non-Dockerfile targets) and frontends other than `dockerfile.v0`.
+
+#### 5b. The `docker-container` driver, stood in for
+
+The builder container is **recorded and never run**: its BuildKit is the runner's own, the same
+server as the `docker` driver's. `native/api_buildx.zig` holds what is recorded and what is
+checked; `docker_api.zig` serves it, through the entries of [What is served](#what-is-served):
+`standIn` answers for the builder on the entries it shares with the job's own images and
+containers.
+
+| Request | The runner's answer |
+|---|---|
+| `POST /images/create` of `moby/buildkit` | a pull stream saying it is not pulled: nothing runs it |
+| the GPU probe's create and start | `201`, then Docker's own `500 could not select device driver "" with capabilities: [[gpu]]`, as on a machine with no GPU |
+| `POST /containers/create?name=buildx_buildkit_*` | `201`, recorded, if it is what buildx sends: image `moby/buildkit`, its own state volume at `/var/lib/buildkit`, a privileged bridge or host network, the restart policy, buildkitd flags that only allow entitlements or ask for debug; anything else (binds, devices, env, limits, other mounts or flags) `501` naming it |
+| `PUT /containers/<builder>/archive?path=/etc` | `200` for a config that sets nothing (directories, blank or comment-only files, as buildx copies with no config given); a setting is `501` naming its file (`buildkitd-config`, `buildkitd-config-inline`) |
+| `start`, `stop`, `GET .../json`, `DELETE` | as Docker's, the inspect's state its own; a label (`org.zig-runner.stand-in`) says no container runs |
+| `POST /containers/<builder>/exec`, `/exec/<id>/start`, `/exec/<id>/json` | `buildctl debug workers`: one worker, this machine's platform; `buildctl dial-stdio`: the hijacked connection served as `/grpc` is, its output in Docker's multiplexed frames; any other command `501` |
+| `Control/Session` (inside dial-stdio) | the session's HTTP/2, carried in the call's `BytesMessage`s to the same session server `/session` has |
+| the `oci` and `docker` exporters | the image kept in the job's index under no name, made an OCI layout by the blobs a push makes (`oci/push.zig`), and sent through the session; its manifest's digest is what buildx reports |
+| `POST /images/load` | the tar's `index.json` read as it streams by: an image of this job's builds, by its manifest's digest, is named as the layout names it (`Loaded image: <name>`); any other tar is `501` |
+| the `image` exporter with `push=true` | the push the `moby` exporter makes, with its provenance |
+| `DELETE /volumes/buildx_buildkit_*_state` | `204` once its builder is gone, `409` while it is there |
+
+- **One BuildKit for every builder.** Two builders are two records over the same server, which
+  holds no state between builds: what a job builds is in the job's index, as always.
+- **Provenance on `--load`.** buildx asks it `inline-only`: BuildKit leaves it out of a layout,
+  and so does the runner. A layout export asking it otherwise is refused (set `provenance: false`,
+  or push).
+- **A refused build ends at once.** buildx runs a build's gateway beside its `Control/Solve`;
+  when the Solve is refused, the gateway's waiting calls are answered `NotFound` at once.
+
+**Not covered by 5b:** a builder's BuildKit config with settings, a custom BuildKit image or flags,
+`docker ps` listing the builder (it is not a container of the job's), `docker buildx du` and
+`prune`, `--output type=oci,dest=...` and `type=docker,dest=...` were not tried against real buildx
+(they go the same way as `--load`, the tar written by the CLI), `docker load` of any tar but a
+build's own, and the `image` exporter without a push (`--output type=image`). The pulled
+`moby/buildkit` is no image of the job's: `docker image inspect moby/buildkit` finds nothing. The
+loaded image's ID is the runner's own; buildx reports the layout's manifest digest.
 
 **Not covered yet:** credentials for a private base image in a buildx build (the session's
 `Auth/FetchToken` is not called), `--secret` and `--ssh` mounts, the history API without
@@ -529,19 +582,14 @@ Every endpoint that builds or starts a container gives a step more reach. The ru
 - **Negative tests:**
   - an endpoint not built yet answers within a second;
   - an RPC not served answers a gRPC `Unimplemented` naming it within a second;
-  - buildx's `docker-container` builder gets its hint;
+  - buildx's `docker-container` builder asking for what the stand-in cannot be (a config with
+    settings, binds, devices, other commands) is refused naming it;
   - a build argument never reaches the log;
   - an untrusted job never sees a trusted job's tag.
 - **The Dockerfile oracle** (`runner/tools/dockerfile_oracle`), run through the API path as well as
   the action path.
 
 ## Open questions
-
-- **buildx's `docker-container` driver** (stage 5b). `setup-buildx-action` uses it by default.
-  For now its builder container is refused with a hint naming `driver: docker`. Next, the API
-  stands in for the builder's container: it recognises `moby/buildkit` containers named
-  `buildx_buildkit_*`, runs none, answers `buildctl debug workers`, connects `buildctl dial-stdio`
-  to its own BuildKit server, and serves `Control/Session`'s tunnel and `/images/load`.
 
 - **Default on?** Should `RUNNER_NATIVE_DOCKER_API` become the default once build and run work,
   since GitHub's runners have Docker by default?

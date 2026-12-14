@@ -105,8 +105,10 @@ commands it serves. It works through a fixed order:
    return a handoff too, and `serveUpgrade` answers `101 Switching Protocols` and hands the
    connection to `buildkit.serveGrpc` or `buildkit.serveSession` (HTTP/2 and gRPC). An RPC
    `buildkit.dispatch` does not know gets gRPC `Unimplemented`, naming it. `POST /build?version=2`
-   gets a 501 with `buildkit_hint`, and buildx's `docker-container` builder (its
-   `buildx_buildkit_*` container, its create and its `moby/buildkit` pull) one with
+   gets a 501 with `buildkit_hint`. Before the `switch`, `standIn` answers for buildx's
+   `docker-container` builder on the entries it shares with the job's own images and containers
+   (its `moby/buildkit` pull and that image's inspect, its GPU probe, its `buildx_buildkit_*`
+   container); an action of the builder's it does not serve is a 501 with
    `builder_container_hint`.
 3. Everything else: `501 {"message":"not supported by zig-runner yet: <METHOD> <path>"}`. The
    method and path pass through `cleanText` first, so a client cannot put arbitrary bytes into
