@@ -4075,9 +4075,25 @@ const FakeRunner = struct {
     pulls: std.atomic.Value(u32) = .init(0),
     /// What it was asked to push, `<target> <image ID's short form> <base> <user>` a line.
     pushed: std.ArrayList(u8) = .empty,
+    /// `pushed` is written on the server's connection thread and read on the test's: the answer
+    /// coming back over the socket orders them, but only this lock says so to ThreadSanitizer.
+    pushed_mu: std.Io.Mutex = .init,
     /// An image store of the test's: its pushes are then the real one (`oci/push.zig`), the test's
     /// own user the image's root, as on a rootless runner (`Backend.ids`).
     store: []const u8 = "",
+
+    /// What it was asked to push so far, read under the lock its push writes under.
+    fn pushedSoFar(fr: *FakeRunner) []const u8 {
+        fr.pushed_mu.lockUncancelable(testing.io);
+        defer fr.pushed_mu.unlock(testing.io);
+        return fr.pushed.items;
+    }
+
+    fn clearPushed(fr: *FakeRunner) void {
+        fr.pushed_mu.lockUncancelable(testing.io);
+        defer fr.pushed_mu.unlock(testing.io);
+        fr.pushed.clearRetainingCapacity();
+    }
 
     fn runner(fr: *FakeRunner) Runner {
         return .{ .ptr = fr, .pullFn = pull, .startFn = start, .pushFn = push };
@@ -4101,12 +4117,16 @@ const FakeRunner = struct {
             }, &why) catch |e| return .{ .failed = if (why.len > 0) why else @errorName(e) };
             return .{ .pushed = pushed };
         }
-        try fr.pushed.print(testing.allocator, "{s} {s} {s} {s}\n", .{
-            req.target,
-            docker_images.short(req.image.id),
-            req.image.base,
-            if (req.creds) |cr| cr.username else "nobody",
-        });
+        {
+            fr.pushed_mu.lockUncancelable(testing.io);
+            defer fr.pushed_mu.unlock(testing.io);
+            try fr.pushed.print(testing.allocator, "{s} {s} {s} {s}\n", .{
+                req.target,
+                docker_images.short(req.image.id),
+                req.image.base,
+                if (req.creds) |cr| cr.username else "nobody",
+            });
+        }
         if (std.mem.indexOf(u8, req.target, "denied/") != null)
             return .{ .failed = "registry.test/denied/app:v1: HTTP 403 DENIED: requested access to the resource is denied" };
         const p = req.progress;
@@ -4509,31 +4529,31 @@ test "docker api: docker push: each blob's progress as Docker says it, the diges
         "{\"progressDetail\":{},\"aux\":{\"Tag\":\"v1\",\"Digest\":\"" ++ d ++ "\",\"Size\":528}}\n", one.body);
     // The runner had the image, where its base came from and the credentials; the client's answer
     // has nothing of them.
-    try testing.expectEqualStrings("registry.test/team/app:v1 666666666666 alpine:3.22 me\n", fr.pushed.items);
+    try testing.expectEqualStrings("registry.test/team/app:v1 666666666666 alpine:3.22 me\n", fr.pushedSoFar());
     try testing.expect(std.mem.indexOf(u8, one.body, "secret") == null);
 
     // With no tag, every tag of the repository, each with its digest line.
     _ = try f.server.images.put(testImage('7'), "registry.test/team/app:v2");
     _ = try f.server.images.put(testImage('7'), "registry.test/team/other:v2");
-    fr.pushed.clearRetainingCapacity();
+    fr.clearPushed();
     const all = try postPush(f.path, a, "/images/registry.test/team/app/push", "");
     try testing.expectEqual(@as(u16, 200), all.status);
     try expectContains(all.body, "{\"status\":\"v1: digest: ");
     try expectContains(all.body, "{\"status\":\"v2: digest: ");
     try expectContains(all.body, "\"aux\":{\"Tag\":\"v2\",");
     try testing.expectEqualStrings("registry.test/team/app:v1 666666666666 alpine:3.22 nobody\n" ++
-        "registry.test/team/app:v2 777777777777  nobody\n", fr.pushed.items);
+        "registry.test/team/app:v2 777777777777  nobody\n", fr.pushedSoFar());
 
     // A refusal is Docker's error message in the stream, and the tags after it are not tried.
     _ = try f.server.images.put(testImage('8'), "registry.test/denied/app:v1");
     _ = try f.server.images.put(testImage('8'), "registry.test/denied/app:v2");
-    fr.pushed.clearRetainingCapacity();
+    fr.clearPushed();
     const denied = try postPush(f.path, a, "/images/registry.test/denied/app/push", "");
     try testing.expectEqual(@as(u16, 200), denied.status);
     const why = "registry.test/denied/app:v1: HTTP 403 DENIED: requested access to the resource is denied";
     try expectContains(denied.body, "{\"errorDetail\":{\"message\":\"" ++ why ++ "\"},\"error\":\"" ++ why ++ "\"}\n");
     try testing.expect(std.mem.indexOf(u8, denied.body, "digest:") == null);
-    try testing.expectEqualStrings("registry.test/denied/app:v1 888888888888  nobody\n", fr.pushed.items);
+    try testing.expectEqualStrings("registry.test/denied/app:v1 888888888888  nobody\n", fr.pushedSoFar());
     // Each tag handed to the runner is counted, and so is each request beyond ping.
     const st = f.server.stats();
     try testing.expectEqual(@as(u32, 4), st.pushes);
@@ -4573,13 +4593,13 @@ test "docker api: a push refused before it starts: an image the job lacks, unrea
         try testing.expectEqual(@as(u16, 501), refused.status);
         try expectContains(refused.body, "not supported by zig-runner yet: pushing for the platform {");
     }
-    try testing.expectEqualStrings("", fr.pushed.items);
+    try testing.expectEqualStrings("", fr.pushedSoFar());
     const own = try std.fmt.allocPrint(a, "/images/x/push?tag=1&platform=%7B%22os%22%3A%22linux%22%2C" ++
         "%22architecture%22%3A%22{s}%22%7D", .{archName()});
     const pushed = try postPush(f.path, a, own, "");
     try testing.expectEqual(@as(u16, 200), pushed.status);
     try expectContains(pushed.body, "{\"status\":\"1: digest: ");
-    try testing.expectEqualStrings("x:1 111111111111  nobody\n", fr.pushed.items);
+    try testing.expectEqualStrings("x:1 111111111111  nobody\n", fr.pushedSoFar());
 
     // An API with no runner pushes nothing, and says so.
     var bare = try Fixture.start(test_cfg);
