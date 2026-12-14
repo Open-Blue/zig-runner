@@ -29,6 +29,7 @@ const health = @import("health.zig");
 const images = @import("images.zig");
 const registry = @import("oci/registry.zig");
 const docker = @import("../steps/docker.zig");
+const container_options = @import("container_options.zig");
 const forward = @import("forward.zig");
 
 const Allocator = std.mem.Allocator;
@@ -175,9 +176,9 @@ pub fn start(b: *Backend, x: *Exec) !bool {
     return true;
 }
 
-/// One service: its spec evaluated (`serviceSpec`, shared, which logs its image and
-/// the options it does not carry out), its image found, its sandbox started. Null when that
-/// failed (logged).
+/// One service: its spec evaluated (`serviceSpec`, shared, which logs its image and refuses the
+/// options and volumes it does not carry out), its image found, its sandbox started. Null when
+/// that failed (logged).
 fn startOne(
     b: *Backend,
     x: *Exec,
@@ -203,10 +204,12 @@ fn startOne(
         return null;
     };
     if (image.digest) |d| x.sh.append(ls, try std.fmt.allocPrint(arena, "Digest: {s}", .{d}));
-    // Docker's `create IMAGE COMMAND`: a command of the service's own replaces the image's.
+    const opts = spec.options;
+    // Docker's `create IMAGE COMMAND`: a command of the service's own replaces the image's, and
+    // an `--entrypoint` the image's entrypoint and its command with it.
     const argv = try std.mem.concat(arena, []const u8, &.{
-        image.entrypoint,
-        if (spec.cmd.len > 0) spec.cmd else image.cmd,
+        if (opts.entrypoint) |ep| &.{ep} else image.entrypoint,
+        if (spec.cmd.len > 0) spec.cmd else if (opts.entrypoint != null) &.{} else image.cmd,
     });
     if (argv.len == 0) {
         x.sh.errorLine(ls, try std.fmt.allocPrint(arena, "The image {s} of service {s} has no " ++
@@ -215,19 +218,26 @@ fn startOne(
     }
     const passwd = textIn(arena, image.rootfs, "/etc/passwd");
     const group = textIn(arena, image.rootfs, "/etc/group");
-    const ids = images.userIds(image.user, passwd, group) orelse {
-        x.sh.errorLine(ls, try std.fmt.allocPrint(arena, "Unable to find user {s} of image {s} " ++
-            "for service {s}", .{ image.user, spec.image, svc.name }));
+    const user = opts.user orelse image.user;
+    const ids = images.userIds(user, passwd, group) orelse {
+        x.sh.errorLine(ls, try std.fmt.allocPrint(arena, "Unable to find user {s}{s} of image {s} " ++
+            "for service {s}", .{ user, if (opts.user != null) " (its --user)" else "", spec.image, svc.name }));
+        return null;
+    };
+    // A tmpfs and /dev/shm are charged to the job's cgroup; with none, the job container's rule.
+    if (b.job_cgroup == null) if (container_options.withoutCgroup(opts)) |reason| {
+        x.sh.errorLine(ls, try std.fmt.allocPrint(arena, "Unsupported options for service " ++
+            "'{s}': {s}", .{ svc.name, reason }));
         return null;
     };
     var bad: std.ArrayList([]const u8) = .empty;
-    const options = if (svc.options) |t| x.ev.render(t, sc) catch "" else "";
-    const check = try health.healthFor(arena, options, image.healthcheck, &bad);
+    const check = try health.healthFor(arena, spec.options_text, image.healthcheck, &bad);
     for (bad.items) |w| x.sh.append(ls, try std.fmt.allocPrint(arena, "##[warning]Service " ++
         "option not understood, Docker's default kept: {s}", .{w}));
 
-    // The image's environment, then what GitHub's runner sets for service containers, then the
-    // service's `env:`, each over the one before.
+    // The image's environment, then what GitHub's runner sets for service containers, then its
+    // `options:`' `--env`, then the service's `env:`, each over the one before (GitHub's runner
+    // puts the options before the `-e` of the `env:`).
     var env: std.ArrayList(job_mod.EnvVar) = .empty;
     for (image.env) |kv| {
         const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
@@ -235,6 +245,7 @@ fn startOne(
     }
     try Evaluator.putEnv(arena, &env, "GITHUB_ACTIONS", "true");
     try Evaluator.putEnv(arena, &env, "CI", "true");
+    for (opts.env) |e| try Evaluator.putEnv(arena, &env, e.name, e.value);
     for (spec.env) |e| try Evaluator.putEnv(arena, &env, e.name, e.value);
     const env_strings = try arena.alloc([]const u8, env.items.len);
     for (env.items, env_strings) |e, *o| o.* = try std.fmt.allocPrint(arena, "{s}={s}", .{
@@ -242,6 +253,14 @@ fn startOne(
         e.value,
     });
 
+    const tmpfs = try arena.alloc(sandbox.Spec.Tmpfs, opts.tmpfs.len);
+    for (opts.tmpfs, tmpfs) |t, *out| out.* = .{
+        .path = t.target,
+        .size = t.size,
+        .mode = t.mode,
+        .exec = t.exec,
+        .read_only = t.read_only,
+    };
     var ports: std.ArrayList(u16) = .empty;
     if (check == null) for (spec.ports) |p| try ports.append(arena, p.container);
     const dirs = try b.serviceDirs(index, image.rootfs);
@@ -258,7 +277,7 @@ fn startOne(
         .upper = dirs.upper,
         .work = dirs.work,
         .merged = dirs.merged,
-        .workdir = if (image.workdir.len > 0) image.workdir else "/",
+        .workdir = opts.workdir orelse if (image.workdir.len > 0) image.workdir else "/",
         .uid = ids.uid,
         .gid = ids.gid,
         .argv = argv,
@@ -274,6 +293,12 @@ fn startOne(
         // the job's limits and measured with it.
         .cgroup = if (b.job_cgroup) |j| j.servicesDir() else null,
         .service = .{ .status = dirs.status, .health = check, .ports = ports.items },
+        // Its own `--hostname`, `/dev/shm` and tmpfs mounts, as a job container's steps get theirs.
+        .container_opts = .{
+            .hostname = opts.hostname orelse "",
+            .shm_size = opts.shm_size orelse 0,
+            .tmpfs = tmpfs,
+        },
     };
     try b.service_set.list.append(arena, s);
     s.task = io.concurrent(serve, .{ s, arena, io, b.how.argv_prefix, box }) catch |e| {
@@ -635,7 +660,7 @@ test "native services: by name and on localhost, health checks and port probes, 
             }) }},
             .options = .{ .lit = try std.fmt.allocPrint(arena, "--health-cmd \"python3 -c " ++
                 "'import socket; socket.create_connection((\\\"127.0.0.1\\\", {d}), 1)'\" " ++
-                "--health-interval 2s --health-retries 15 --cpus 1", .{web_port}) },
+                "--health-interval 2s --health-retries 15", .{web_port}) },
         },
         // No health check: ready once its port accepts connections.
         .{ .name = "echo", .image = .{ .lit = "fixture/echo:1" }, .ports = &.{.{ .lit = echo }} },
@@ -655,8 +680,6 @@ test "native services: by name and on localhost, health checks and port probes, 
         "by-name hi from web",
         "relayed hi from web",
         "plain hi from echo",
-        // An option it does not carry out is reported.
-        "Service options not supported and ignored: --cpus 1",
         "Print service container logs: web",
         "web listening, uid 0 greeting hello ci true cwd /srv",
         "Stop and remove container: echo",
@@ -752,6 +775,85 @@ test "native services from a Gitea task: by name and on localhost, the task's ow
     });
     try std.testing.expect(std.mem.indexOf(u8, r.text, "image-default") == null);
     try std.testing.expect(!reachable(.{ 127, 0, 0, 1 }, web_published));
+}
+
+test "native services: options carried out in the service's own sandbox: env, workdir, entrypoint, hostname, tmpfs" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try Backend.testConfig(arena, &tmp);
+    cfg.test_rootless_services = true;
+    // The image's own command never runs: `--entrypoint` drops it, as `docker create` does.
+    try fixtureImage(arena, &tmp, &cfg, "fixture+opts:1", &.{ "python3", "-c", "print('the image cmd ran')" });
+    var job = testJob(&.{testStep("echo the-step-ran")});
+    job.services = &.{.{
+        .name = "opts",
+        .image = .{ .lit = "fixture/opts:1" },
+        .env = &.{.{ .name = "GREETING", .value = .{ .lit = "from-env" } }},
+        // Gitea's `cmd:`, the arguments of the entrypoint the option gives.
+        .cmd = &.{
+            .{ .lit = "-c" },
+            .{ .lit = "echo \"opts env=$FROM_OPTION greeting=$GREETING cwd=$(pwd) " ++
+                "host=$(cat /proc/sys/kernel/hostname) tmpfs=$(grep -c ' /scratch tmpfs ' /proc/mounts)\"; " ++
+                "touch /scratch/started; exec sleep 600" },
+        },
+        // Ready once its script has written what it saw: its health check reads the tmpfs.
+        .options = .{ .lit = "-e FROM_OPTION=1 -e GREETING=from-option --workdir /tmp --entrypoint sh " ++
+            "--hostname svc-host --tmpfs /scratch:size=1m --name ignored -l team=ci " ++
+            "--health-cmd 'test -e /scratch/started' --health-interval 1s --health-retries 60" },
+    }};
+    try std.testing.expect(Backend.unsupported(io, job, .{ .step_user = .root }, cfg) == null);
+    const r = try Backend.runNativeJob(arena, cfg, job, .root);
+    if (!r.res.succeeded) {
+        std.debug.print("{s}\n", .{r.text});
+        return error.TestUnexpectedResult;
+    }
+    try Backend.expectLines(r.text, &.{
+        "opts service is healthy.",
+        "the-step-ran",
+        "Print service container logs: opts",
+        // The service's `env:` over the option's `-e`, as GitHub's runner orders them.
+        "opts env=1 greeting=from-env cwd=/tmp host=svc-host tmpfs=1",
+    });
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "the image cmd ran") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "##[warning]") == null);
+}
+
+test "native services: an option or volume a service cannot have fails the job, by name, never ignored" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try Backend.testConfig(arena, &tmp);
+    cfg.test_rootless_services = true;
+    try fixtureImage(arena, &tmp, &cfg, "fixture+db:1", &.{ "python3", "-c", "print(1)" });
+    var job = testJob(&.{testStep("echo the-step-ran")});
+    var svc: job_mod.Service = .{ .name = "db", .image = .{ .lit = "fixture/db:1" } };
+    // Literal: decided before the job runs, so it fails in "Set up job".
+    svc.options = .{ .lit = "--health-cmd true --memory 1g" };
+    job.services = &.{svc};
+    try std.testing.expectEqualStrings("the service `db`'s option `--memory` is not carried out for a " ++
+        "service natively: a job's services share one cgroup, under the job's limits", Backend.unsupported(io, job, .{ .step_user = .root }, cfg).?);
+    svc.options = null;
+    svc.volumes = &.{.{ .lit = "pgdata:/var/lib/postgresql/data" }};
+    job.services = &.{svc};
+    try std.testing.expect(std.mem.indexOf(u8, Backend.unsupported(io, job, .{ .step_user = .root }, cfg).?, "the service `db`'s volume `pgdata:/var/lib/postgresql/data` is a named volume") != null);
+    // From an expression: decided when the service starts, failing "Initialize containers".
+    svc.volumes = &.{};
+    svc.options = .{ .expr = "'--add-host other:10.0.0.1'" };
+    job.services = &.{svc};
+    try std.testing.expect(Backend.unsupported(io, job, .{ .step_user = .root }, cfg) == null);
+    const r = try Backend.runNativeJob(arena, cfg, job, .root);
+    errdefer std.debug.print("{s}\n", .{r.text});
+    try std.testing.expect(!r.res.succeeded);
+    try Backend.expectLines(r.text, &.{"Unsupported options for service 'db': the service `db`'s option " ++
+        "`--add-host` is not carried out for a service natively: a job's services share its hosts file"});
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "the-step-ran") == null);
 }
 
 test "native services: a cmd that does not evaluate fails the service, it does not start with an empty argument" {

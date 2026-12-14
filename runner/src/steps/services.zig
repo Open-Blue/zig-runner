@@ -7,8 +7,7 @@ const job_mod = @import("../job.zig");
 const expr = @import("../expr.zig");
 const Exec = @import("Exec.zig");
 const native_services = @import("../native/services.zig");
-
-const Allocator = std.mem.Allocator;
+const container_options = @import("../native/container_options.zig");
 
 /// A published service port: steps reach `localhost:<host>`, forwarded to the service's
 /// `container`.
@@ -38,35 +37,6 @@ fn parsePort(text: []const u8) ?Port {
     return .{ .host = host, .container = container };
 }
 
-/// The `options:` of a service that are not carried out, as written. Health checks are: the service
-/// is ready when its ports accept connections (`--health-*` is accepted and not run).
-fn ignoredOptions(arena: Allocator, options: []const u8) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var it = std.mem.tokenizeAny(u8, options, " \t\n");
-    var skip_value = false;
-    var in_quote: ?u8 = null;
-    while (it.next()) |tok| {
-        if (in_quote) |q| {
-            if (tok[tok.len - 1] == q) in_quote = null;
-            continue;
-        }
-        if (skip_value) {
-            skip_value = false;
-            if (tok[0] == '"' or tok[0] == '\'') {
-                if (tok.len == 1 or tok[tok.len - 1] != tok[0]) in_quote = tok[0];
-            }
-            continue;
-        }
-        if (std.mem.startsWith(u8, tok, "--health-")) {
-            skip_value = std.mem.indexOfScalar(u8, tok, '=') == null;
-            continue;
-        }
-        if (out.items.len > 0) try out.append(arena, ' ');
-        try out.appendSlice(arena, tok);
-    }
-    return out.items;
-}
-
 /// "Initialize containers": starts each of the job's `services:` and keeps it running for the
 /// whole job (an explicitly started service lives until the session ends, so its data carries
 /// from step to step), then binds them to the job's container under their names and forwards
@@ -90,13 +60,17 @@ pub fn pullJobContainer(x: *Exec, ls: u32) !void {
     x.sh.append(ls, "##[endgroup]");
 }
 
-/// A service's `image`, `env` and `ports` as written, evaluated; its unsupported options noted.
+/// A service's `image`, `env`, `ports` and `options:` as written, evaluated.
 const Spec = struct {
     image: []const u8,
     env: []const job_mod.EnvVar,
     ports: []const Port,
     /// Gitea's `cmd:`, evaluated; empty when the service has none.
     cmd: []const []const u8 = &.{},
+    /// Its `options:` as written, evaluated: the health checks' (`health.healthFor`) ...
+    options_text: []const u8 = "",
+    /// ... and what the rest ask for, every one carried out (`container_options.parseFor`).
+    options: container_options.Options = .{},
 };
 
 /// What a service container needs to start (its image, env and ports) with expressions evaluated,
@@ -149,17 +123,47 @@ pub fn serviceSpec(x: *Exec, ls: u32, sc: expr.Scope, svc: job_mod.Service) !?Sp
         try cmd.append(arena, arg);
     }
     x.sh.append(ls, try std.fmt.allocPrint(arena, "Image: {s}", .{image}));
+    // Carried out or refused by name, never ignored, as a job container's are: the literal ones
+    // were checked before the job ran (`container_options.serviceUnsupported`), these with what
+    // their expressions gave.
+    var why: []const u8 = "";
+    var options_text: []const u8 = "";
+    var options: container_options.Options = .{};
     if (svc.options) |t| {
-        const ignored = try ignoredOptions(arena, ev.render(t, sc) catch "");
-        if (ignored.len > 0) x.sh.append(
-            ls,
-            try std.fmt.allocPrint(arena, "##[warning]Service options not supported and " ++
-                "ignored: {s}", .{ignored}),
-        );
+        options_text = ev.render(t, sc) catch {
+            x.sh.errorLine(ls, try std.fmt.allocPrint(arena, "Could not evaluate the options of " ++
+                "service '{s}': {s}", .{ svc.name, ev.diag }));
+            return null;
+        };
+        options = container_options.parseFor(arena, options_text, &why, .{ .service = svc.name }) catch |e| {
+            if (e == error.OutOfMemory) return e;
+            x.sh.errorLine(ls, try std.fmt.allocPrint(arena, "Unsupported options for service " ++
+                "'{s}': {s}", .{ svc.name, why }));
+            return null;
+        };
     }
-    if (svc.volumes.len > 0)
-        x.sh.append(ls, "##[warning]Service volumes are not supported and were ignored.");
-    return .{ .image = image, .env = env, .ports = ports.items, .cmd = cmd.items };
+    for (svc.volumes) |t| {
+        const raw = ev.render(t, sc) catch {
+            x.sh.errorLine(ls, try std.fmt.allocPrint(arena, "Could not evaluate the volumes of " ++
+                "service '{s}': {s}", .{ svc.name, ev.diag }));
+            return null;
+        };
+        // An anonymous volume is the service's own directory, gone with the job as the service is.
+        container_options.serviceVolume(arena, svc.name, raw, &why) catch |e| {
+            if (e == error.OutOfMemory) return e;
+            x.sh.errorLine(ls, try std.fmt.allocPrint(arena, "Unsupported volume for service " ++
+                "'{s}': {s}", .{ svc.name, why }));
+            return null;
+        };
+    }
+    return .{
+        .image = image,
+        .env = env,
+        .ports = ports.items,
+        .cmd = cmd.items,
+        .options_text = options_text,
+        .options = options,
+    };
 }
 
 /// "Stop containers", after the post scripts, as GitHub's runner ends a job with services.
@@ -175,12 +179,4 @@ test "service ports: as GitHub writes them" {
     try std.testing.expect(parsePort("53/udp") == null);
     try std.testing.expect(parsePort("http") == null);
     try std.testing.expect(parsePort("0") == null);
-}
-
-test "service options: health checks are accepted, the rest reported" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const ar = a.allocator();
-    try std.testing.expectEqualStrings("", try ignoredOptions(ar, "--health-cmd \"pg_isready -U postgres\" --health-interval 2s --health-timeout=5s --health-retries 30"));
-    try std.testing.expectEqualStrings("--shm-size 1g", try ignoredOptions(ar, "--health-cmd 'redis-cli ping' --shm-size 1g"));
 }

@@ -206,17 +206,18 @@ what a step sees. It becomes `Below.container_opts`, part of the digest under ev
 keys stay the same. An option that changes a step's environment, filesystem or limits that a
 step can observe belongs in `opts_key`.
 
-**Services work differently.** A service's `options:` are not read by `container_options.zig`.
-`health.healthFor` reads the `--health-*` flags. Every other flag is written to the log as
-`##[warning]Service options not supported and ignored: ...` (`steps/services.zig`,
-`ignoredOptions`), and the service starts without it. That breaks the "refuse, never ignore"
-rule the job container follows. To carry out an option for a service, parse it in
-`native/services.zig` `startOne`, where the service's `sandbox.Spec` is built, and take it out of
-what `ignoredOptions` reports.
+**Services use the same parser.** A service's `options:` are read by `parseFor` with
+`.{ .service = name }`, which carries out what a service's own sandbox can do and refuses what
+would be the job's (`--add-host`, the resource limits in `job_limits`). `health.healthFor` reads
+the `--health-*` flags; `native/services.zig` `startOne` applies the rest to the service's
+`sandbox.Spec`. To carry out a new flag for a service, decide it in `parseIn` for both subjects,
+and apply it in `startOne`. Literal options are checked in "Set up job"
+(`serviceUnsupported`); ones with an expression in `steps/services.zig` `serviceSpec`.
 
 ### How a refusal is worded
 
-`refuse` writes ``the job container's option `<flag as written>` <reason>``. The reason is short,
+`refuse` writes ``option `<flag as written>` <reason>``, and `parseFor` puts whose it is in front:
+``the job container's option ...``, or ``the service `<name>`'s option ...``. The reason is short,
 says why in Docker's terms (what Docker accepts, or what the sandbox will not grant), and needs
 no knowledge of the runner. For example: "is below the 6 MiB Docker takes", or "copies a variable
 from the runner's environment". The same sentence comes out when the job is decided and when it
@@ -229,7 +230,7 @@ A test suite that opens many files asks for `--ulimit nofile=65536:65536`. Today
 under "everything else" and the job fails. To carry it out for `nofile` only:
 
 1. **Parse.** Add `.{ .long = "--ulimit" }` to `valued`. Add `ulimits: []const Ulimit` to
-   `Options`, read `name=soft[:hard]` in `parse`, and refuse every name but `nofile` ("is not
+   `Options`, read `name=soft[:hard]` in `parseIn`, and refuse every name but `nofile` ("is not
    carried out natively: only `nofile` is"), a soft limit above the hard one, and a name given
    twice. The step's helper drops its capabilities, so it cannot raise a hard limit above its
    own: refuse a hard limit above the runner's (`getrlimit(.NOFILE)` when the job is set up),
