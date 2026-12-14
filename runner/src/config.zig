@@ -269,22 +269,26 @@ pub const Config = struct {
     uv_env_in_cache: bool = true,
     /// Keep Zig's local cache (`.zig-cache`) between jobs, in a cache volume of its own: about 1.2 s
     /// off every `zig build test` of zig-runner itself, and 4-6 s when the previous build of the
-    /// repository had the same source. Off by default: Zig never removes anything from that cache,
-    /// so it grows by about 50 MB for every source version built.
-    zig_local_cache: bool = false,
+    /// repository had the same source. On by default since the size limit below keeps it bounded;
+    /// only the jobs the runner vouches for share it (`set_up.zigLocalShared`).
+    zig_local_cache: bool = true,
     /// With `zig_local_cache`, the size in MB past which Zig's local cache starts over, whole, in a
     /// new generation of its volume (`set_up.zig`, `zig_local_roll_script`): Zig grows it by about
     /// 111 MB for every commit built, and a Zig cache must never lose part of itself. 0 lets it
     /// grow, in the volume's root as before.
     zig_local_cache_max_mb: u32 = 4096,
-    /// With `zig_local_cache`, cargo's target directory (`CARGO_TARGET_DIR`) goes in Zig's local
-    /// cache volume, in `cargo-target/` beside Zig's own directories: a Rust library a Zig build
-    /// compiles (zig-runner's `zr-net`) is not compiled again by the next job. The same volume, so
-    /// the same scope (only the jobs the runner vouches for, `set_up.zigLocalShared`), the same size
-    /// limit and generations: cargo's compiled outputs and build scripts run unchecked in later
-    /// jobs, as Zig's `o/` does. Off by default, because it moves `target/` out of the workspace
-    /// (a workflow's own `CARGO_TARGET_DIR` wins).
-    cargo_target_cache: bool = false,
+    /// Keep the cargo target directories a job's workspace has (`target/`, or wherever a build put
+    /// one inside the workspace) between the jobs the runner vouches for, so cargo does not compile
+    /// again what did not change (about 25 s of a zig-runner CI job). The workspace's `target/`
+    /// stays a real directory with the output in it: the cache is a layer below the job's, moved in
+    /// when the job starts and back when it ends (`Backend.takeCargoTargets`), so nothing a
+    /// workflow does with `target/` changes. A workflow's own `CARGO_TARGET_DIR` wins, as it is
+    /// never set.
+    cargo_target_cache: bool = true,
+    /// With `cargo_target_cache`, the size in MB past which a kept target directory starts over,
+    /// whole, when a job ends: cargo never removes what it compiled for an older commit. 0 keeps
+    /// it whatever its size.
+    cargo_target_cache_max_mb: u32 = 4096,
     /// Seed Zig jobs' global cache with what every `zig build` compiles before it reads any
     /// project: the build runner, 104 s on one core and about 1 GB on the laptop (`set_up.zig`,
     /// "The Zig cache seed"). The Zig releases to seed, comma-separated, at most three
@@ -616,6 +620,8 @@ pub const Config = struct {
         if (environ.get("RUNNER_ZIG_LOCAL_CACHE_MAX_MB")) |v|
             c.zig_local_cache_max_mb = try num(u32, v);
         if (environ.get("RUNNER_CARGO_TARGET_CACHE")) |v| c.cargo_target_cache = try boolean(v);
+        if (environ.get("RUNNER_CARGO_TARGET_CACHE_MAX_MB")) |v|
+            c.cargo_target_cache_max_mb = try num(u32, v);
         if (environ.get("RUNNER_ZIG_SEED")) |v| c.zig_seed = try zigSeed(v);
         if (environ.get("RUNNER_ZIG_SEED_VERSIONS")) |v| c.zig_seed_versions = v;
         if (environ.get("RUNNER_PREWARM")) |v| try c.setPrewarm(v);
@@ -736,6 +742,7 @@ pub const Config = struct {
         else if (eq(key, "zig-local-cache")) c.zig_local_cache = try boolean(val) //
         else if (eq(key, "zig-local-cache-max-mb")) c.zig_local_cache_max_mb = try num(u32, val) //
         else if (eq(key, "cargo-target-cache")) c.cargo_target_cache = try boolean(val) //
+        else if (eq(key, "cargo-target-cache-max-mb")) c.cargo_target_cache_max_mb = try num(u32, val) //
         else if (eq(key, "zig-seed")) c.zig_seed = try zigSeed(val) //
         else if (eq(key, "zig-seed-versions")) c.zig_seed_versions = val //
         else if (eq(key, "prewarm")) try c.setPrewarm(val) //
@@ -1355,22 +1362,26 @@ test "RUNNER_ZIG_SEED, the explicit override, names a version and a sha256" {
     }
 }
 
-test "Zig's local cache is kept only when asked for, and uv's setting is read" {
+test "Zig's local cache and cargo's target cache are kept unless turned off, and uv's setting is read" {
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
     try env.put("GH_TOKEN", "t");
     try env.put("GH_SCOPE", "o/r");
-    try std.testing.expect(!(try Config.load(&env, &.{"runner"})).zig_local_cache);
-    try std.testing.expect((try Config.load(&env, &.{ "runner", "--zig-local-cache=true" })).zig_local_cache);
-    try env.put("RUNNER_ZIG_LOCAL_CACHE", "1");
     try std.testing.expect((try Config.load(&env, &.{"runner"})).zig_local_cache);
+    try std.testing.expect(!(try Config.load(&env, &.{ "runner", "--zig-local-cache=false" })).zig_local_cache);
+    try env.put("RUNNER_ZIG_LOCAL_CACHE", "false");
+    try std.testing.expect(!(try Config.load(&env, &.{"runner"})).zig_local_cache);
     try std.testing.expectEqual(@as(u32, 4096), (try Config.load(&env, &.{"runner"})).zig_local_cache_max_mb);
     try env.put("RUNNER_ZIG_LOCAL_CACHE_MAX_MB", "0");
     try std.testing.expectEqual(@as(u32, 0), (try Config.load(&env, &.{"runner"})).zig_local_cache_max_mb);
-    try std.testing.expect(!(try Config.load(&env, &.{"runner"})).cargo_target_cache);
-    try std.testing.expect((try Config.load(&env, &.{ "runner", "--cargo-target-cache=true" })).cargo_target_cache);
-    try env.put("RUNNER_CARGO_TARGET_CACHE", "true");
     try std.testing.expect((try Config.load(&env, &.{"runner"})).cargo_target_cache);
+    try std.testing.expect(!(try Config.load(&env, &.{ "runner", "--cargo-target-cache=false" })).cargo_target_cache);
+    try env.put("RUNNER_CARGO_TARGET_CACHE", "false");
+    try std.testing.expect(!(try Config.load(&env, &.{"runner"})).cargo_target_cache);
+    try std.testing.expectEqual(@as(u32, 4096), (try Config.load(&env, &.{"runner"})).cargo_target_cache_max_mb);
+    try env.put("RUNNER_CARGO_TARGET_CACHE_MAX_MB", "0");
+    try std.testing.expectEqual(@as(u32, 0), (try Config.load(&env, &.{"runner"})).cargo_target_cache_max_mb);
+    try std.testing.expectEqual(@as(u32, 9), (try Config.load(&env, &.{ "runner", "--cargo-target-cache-max-mb=9" })).cargo_target_cache_max_mb);
     try env.put("RUNNER_UV_ENV_IN_CACHE", "false");
     try std.testing.expect(!(try Config.load(&env, &.{"runner"})).uv_env_in_cache);
 }

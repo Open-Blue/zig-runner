@@ -11,9 +11,9 @@
 # (docs/rust-net.md, "ThreadSanitizer"). `gnu` is the same target uninstrumented, with the stable Rust.
 #
 # Cargo.lock is committed and `--locked` makes a stale one an error. CARGO_TARGET_DIR defaults to
-# runner/rust/target (gitignored), so cargo's own cache serves every build on the machine; the
-# runner sets it for jobs of a trusted scope (RUNNER_CARGO_TARGET_CACHE), so a fresh checkout's
-# build does not start from nothing.
+# runner/rust/target (gitignored), so cargo's own cache serves every build on the machine;
+# zig-runner keeps that directory between a trusted scope's jobs (RUNNER_CARGO_TARGET_CACHE), so a
+# fresh checkout's build does not start from nothing.
 #
 # DEPS, if given, is written as a Makefile dependency file naming every file the archive is built
 # from: the crate's sources as cargo's own dep-info lists them, Cargo.toml and Cargo.lock, and these

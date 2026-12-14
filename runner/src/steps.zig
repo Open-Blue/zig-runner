@@ -692,8 +692,12 @@ pub const Options = struct {
     /// `Config.zig_local_cache_max_mb`: past it, Zig's local cache starts over in a new generation
     /// (`set_up.rollZigLocal`). 0, the default here, keeps it in the volume's root, unbounded.
     zig_local_cache_max_mb: u32 = 0,
-    /// `Config.cargo_target_cache`: cargo's target directory goes in the Zig local cache's volume.
+    /// `Config.cargo_target_cache`: the workspace's cargo target directories are kept between
+    /// jobs (`Backend.takeCargoTargets`).
     cargo_target_cache: bool = false,
+    /// `Config.cargo_target_cache_max_mb`: past it, a kept target directory starts over. 0, the
+    /// default here, keeps it whatever its size.
+    cargo_target_cache_max_mb: u32 = 0,
     /// `Config.zig_seeds`: the verified Zig releases Zig jobs' global cache is seeded from (see
     /// `Backend.buildSeed`); empty for none.
     zig_seeds: []const config.ZigSeed = &.{},

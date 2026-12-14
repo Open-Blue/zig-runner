@@ -375,6 +375,20 @@ generations with the same script as before; the Zig cache seed (minisign-verifie
 checked against a pinned sha256) is built once per release, architecture and step user under
 `seeds/` and stacked as an image layer.
 
+Cargo's target directories (`RUNNER_CARGO_TARGET_CACHE`, docs/OPERATIONS.md, "Cargo's caches")
+are not a volume a step sees: a volume bound at `target/` cannot be removed (`rm -rf target`,
+`cargo clean` and `git clean -fdx` fail with EBUSY), and a symlink to one is archived, copied and
+sent to a Docker build as a link. So the workspace keeps real directories, and the runner moves
+them. A job of the `repo` scope that may run cargo holds a slot of the repository's cache
+exclusively (`volumes.cargoSlot`, a volume no step mounts). At its start the slot's directories
+are renamed into a layer of the job's own at the workspace paths they had
+(`Backend.takeCargoTargets`), below the rootfs so that a directory the image has keeps the
+image's owner and mode; at its end the runner finds the directories cargo made in the workspace
+(`CACHEDIR.TAG` and `.rustc_info.json`), and moves each, merged from the job's layers as the
+overlay shows it, back into the slot (`Store.moveMerge`: renames, whiteouts applied, the steps'
+files given the canonical ids first on a root runner). The layer's files keep the canonical ids a
+stored layer has. Such a job is not step-cached: what the layer holds is in no key.
+
 #### The tool cache's trees
 
 The tool cache is the `toolcache` volume, in no layer. So a stored step whose `$GITHUB_PATH` or

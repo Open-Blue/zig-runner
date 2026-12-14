@@ -58,6 +58,7 @@ const phases = @import("phases.zig");
 const docker_api = @import("docker_api.zig");
 const api_build = @import("api_build.zig");
 const api_run = @import("api_run.zig");
+const layer_view = @import("layer_view.zig");
 const build_version = @import("../version.zig");
 const hash_files = @import("hash_files.zig");
 const key_diff = @import("key_diff.zig");
@@ -298,6 +299,15 @@ tool_trees: ?[]const u8 = null,
 tool_trees_full: ?[]const u8 = null,
 /// The Zig cache seeds' layers, between the job's layers and the rootfs.
 seed_layers: std.ArrayList([]const u8) = .empty,
+/// The cargo target directories the job took from its slot of the cache (`takeCargoTargets`): a
+/// layer of the job's directory below the rootfs, and where in the workspace they are.
+cargo_layer: ?[]const u8 = null,
+cargo_targets: []const []const u8 = &.{},
+/// That layer before the base has run: stacked only after it, as the base's `chown -R` of the work
+/// root would otherwise copy every file of it up into the base's layer.
+cargo_taken: ?[]const u8 = null,
+/// The workspace, once the job has one: where `keepCargoTargets` looks at its end.
+cargo_ws: []const u8 = "",
 /// What the keys know each seed by (`volumes.seedId`): its path, and which build it is.
 seed_ids: std.ArrayList([]const u8) = .empty,
 /// Tests: the Zig cache seed's build, in place of downloading and running a Zig release.
@@ -1788,6 +1798,8 @@ pub fn deinit(b: *Backend) void {
     }
     t = b.timings.since(arena, .cgroup_rm, t);
     if (processes_gone) b.walkToolCacheIdle() else b.noteProcessesMayRemain();
+    // While the job still holds its slot, and before its directory, where its layers are, goes.
+    b.keepCargoTargets();
     b.cache_plan.release(b.io);
     t = b.timings.since(arena, .tool_walk, t);
     // The namespace's last reference goes with its mount, and the kernel then takes the veth down
@@ -1950,13 +1962,19 @@ pub fn base(
     try b.containerVolumes(ev, err_msg);
     t = b.timings.since(arena, .caches, t);
     try b.baseEnv(ev, plan);
+    try b.takeCargoTargets(ev.workspace);
     // Not with services (P6): what a step got from a service (its image, its env, its data) is
     // in no key, so a replay could stand for a run against another service. Nor with a named
     // volume or a host path: what a step read from it or wrote to it is in no key and no layer,
     // so a replay would stand for a run against other contents and leave the volume as it was.
+    // Nor with cargo target directories from the cache: a replayed build would leave `target/`
+    // as another commit's job left it.
     if (plan.step_cache and ev.job.services.len == 0) {
         const has_host = hasHostVolume(arena, ev.job.*);
-        if (b.named_volumes == 0 and !has_host) b.store = b.store_cfg else try b.notes.append(arena, "Step " ++
+        if (b.cargo_taken != null) {
+            try b.notes.append(arena, "Step cache: off for this job, as its cargo target " ++
+                "directories come from the cargo target cache, whose contents no key holds");
+        } else if (b.named_volumes == 0 and !has_host) b.store = b.store_cfg else try b.notes.append(arena, "Step " ++
             "cache: off for this job, as it mounts named volumes or binds host paths, whose " ++
             "contents no key holds");
     }
@@ -2060,6 +2078,7 @@ pub fn base(
     const ended = try b.exec(mk, try b.envStrings(&.{}), files, mk_uid, mk_gid, out.output());
     if (ended.failure.len == 0 and ended.code == 0) {
         if (claim.key) |k| try b.publishTop(k, .base, .{ .log = "", .fc = "" });
+        b.cargo_layer = b.cargo_taken;
     } else {
         err_msg.* = try std.fmt.allocPrint(arena, "could not set up the job's base: {s}{s}", .{
             ended.failure,
@@ -2439,10 +2458,7 @@ fn setUpCaches(b: *Backend, ev: *Evaluator, plan: anytype) !void {
         if (b.seed_layers.items.len > 0) b.seedBuiltin(v, plan.as_runner);
         b.binds = try std.mem.concat(arena, sandbox.Spec.Bind, &.{ b.binds, &.{v} });
     }
-    if (b.cache_plan.zig_local_roll != null) {
-        b.rollZigLocal(plan.as_runner);
-        b.pinCargoTarget(plan.as_runner);
-    }
+    if (b.cache_plan.zig_local_roll != null) b.rollZigLocal(plan.as_runner);
     if (b.caches.tool_trees) try b.checkToolTrees();
 }
 
@@ -2596,31 +2612,258 @@ fn rollZigLocal(b: *Backend, as_runner: bool) void {
         std.log.warn("native: Zig local cache not rolled: {s}{s}", .{ ended.failure, out.tail() });
 }
 
-/// CARGO_TARGET_DIR in the generation `current` points at now (`set_up.cargoTargetIn`), for the
-/// whole job: cargo resolves the path on every file operation, so through `current` it would
-/// follow a roll another job starts while this one's cargo runs. Without a link it stays as is.
-fn pinCargoTarget(b: *Backend, as_runner: bool) void {
-    const host = b.cache_plan.zig_local_roll orelse return;
-    for (b.cache_plan.early_env.items) |*e| {
-        if (!std.mem.eql(u8, e.name, "CARGO_TARGET_DIR")) continue;
-        const link = std.fmt.allocPrint(b.arena, "{s}/current", .{host}) catch |err|
-            return unpinned(@errorName(err));
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const n = std.Io.Dir.readLinkAbsolute(b.io, link, &buf) catch |err| {
-            // It returns nothing: a cancel is re-armed for what runs next, and not said.
-            if (err == error.Canceled) return b.io.recancel();
-            return unpinned(@errorName(err));
+/// The cargo target directories the job's slot of the cache holds (`volumes.cargoSlot`), moved
+/// (renamed: no byte is copied) into a layer of the job's own at the workspace paths the earlier
+/// jobs had them at, below the rootfs (`fillStack`), stacked once the base has run: the
+/// workspace's `target/` is then a plain directory of the job's overlay, which cargo builds in
+/// where it always does and anything else reads, copies, archives or removes as it would without
+/// the cache. What the steps change goes
+/// in their layers as any write does; `keepCargoTargets` moves the result back at the job's end.
+/// Nothing of it fails the job: a slot that cannot be read leaves the job without the cache.
+fn takeCargoTargets(b: *Backend, ws: []const u8) !void {
+    const slot = b.cache_plan.cargo_slot orelse return;
+    b.cargo_ws = ws;
+    const arena = b.arena;
+    const io = b.io;
+    const cwd = std.Io.Dir.cwd();
+    // What a save that was cut short left (`keepCargoTargets`): the slot is this job's alone.
+    cwd.deleteTree(io, try std.fmt.allocPrint(arena, "{s}/.new", .{slot})) catch {};
+    const targets = try std.fmt.allocPrint(arena, "{s}/targets", .{slot});
+    var dir = cwd.openDir(io, targets, .{ .iterate = true, .follow_symlinks = false }) catch return;
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |e| try names.append(arena, try arena.dupe(u8, e.name));
+    if (names.items.len == 0) return;
+    std.mem.sortUnstable([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    const layer = try std.fmt.allocPrint(arena, "{s}/cargo-targets", .{b.dir});
+    try cwd.createDirPath(io, layer);
+    const ws_rel = std.mem.trim(u8, ws, "/");
+    var moved: std.ArrayList([]const u8) = .empty;
+    for (names.items) |name| {
+        const rel = try set_up.cargoTargetPath(arena, name) orelse {
+            dir.deleteTree(io, name) catch {};
+            continue;
         };
-        const gen = set_up.generationOf(buf[0..n]) orelse return unpinned("current is not a generation");
-        e.value = set_up.cargoTargetIn(b.arena, as_runner, b.caches.zig_local_cache_max_mb, gen) catch |err|
-            return unpinned(@errorName(err));
+        // Its parents, in the layer: the workspace's own and those inside it the step user's (a
+        // checkout writes there), those above it root's. The rootfs is above this layer, so a
+        // directory the image has keeps the image's owner and mode.
+        const parent = std.fs.path.dirname(rel) orelse "";
+        const inside = try std.fs.path.join(arena, &.{ ws_rel, parent });
+        var at: std.ArrayList(u8) = .empty;
+        try at.appendSlice(arena, layer);
+        var parts = std.mem.tokenizeScalar(u8, inside, '/');
+        var depth: usize = 0;
+        const ws_depth = std.mem.count(u8, ws_rel, "/") + 1;
+        while (parts.next()) |part| : (depth += 1) {
+            try at.append(arena, '/');
+            try at.appendSlice(arena, part);
+            const z = try arena.dupeSentinel(u8, at.items, 0);
+            if (std.os.linux.errno(std.os.linux.mkdir(z, 0o755)) != .SUCCESS) continue;
+            _ = std.os.linux.chmod(z, 0o755);
+            if (b.how.userns != .mapped) continue;
+            const id: u32 = if (depth + 1 >= ws_depth) b.uid else 0;
+            const gid: u32 = if (depth + 1 >= ws_depth) b.gid else 0;
+            _ = std.os.linux.lchown(z, id, gid);
+        }
+        const from = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ targets, name }, 0);
+        const leaf = std.fs.path.basename(rel);
+        const to = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ at.items, leaf }, 0);
+        switch (std.os.linux.errno(std.os.linux.rename(from, to))) {
+            .SUCCESS => try moved.append(arena, rel),
+            else => |e| {
+                // Another filesystem (`volumes/` moved away from the store) cannot be renamed
+                // across: the job builds in its own workspace, and the slot keeps what it had.
+                logfmt.warn("cargo_targets_not_taken", "backend=native why={t}", .{e});
+                break;
+            },
+        }
     }
+    if (moved.items.len == 0) return;
+    b.cargo_taken = layer;
+    b.cargo_targets = moved.items;
+    try b.notes.append(arena, try std.fmt.allocPrint(arena, "Cargo target cache: {s} as this " ++
+        "repository's earlier jobs left {s}", .{
+        try std.mem.join(arena, ", ", moved.items),
+        if (moved.items.len == 1) "it" else "them",
+    }));
 }
 
-/// The job's cargo keeps `.../current/cargo-target`, which a roll another job starts moves: said,
-/// with why, in the journal (`kind=cargo_target_unpinned`).
-fn unpinned(why: []const u8) void {
-    logfmt.warn("cargo_target_unpinned", "backend=native why={f}", .{logfmt.q(why)});
+/// How many cargo target directories a slot keeps, how deep in the workspace they are looked for
+/// and how many entries the look may read (`cargoTargetsFound`): past those the job's are left out,
+/// and the next job builds them.
+const cargo_targets_max = 8;
+const cargo_targets_depth = 6;
+const cargo_targets_budget = 200_000;
+
+/// At the job's end, the cargo target directories its workspace has (`cargoTargetsFound`), each
+/// moved from the job's layers into its slot as the job's overlay shows it (`Store.moveMerge`),
+/// for the next job to take (`takeCargoTargets`). One that is over the limit
+/// (`RUNNER_CARGO_TARGET_CACHE_MAX_MB`) starts over: it is kept empty, and the next job builds it
+/// whole. A job whose layers are not all its own to move from (its steps were stored for replay,
+/// so some are the store's) only notes where its directories are, kept empty likewise. A failure
+/// costs the next job its build, never this one anything.
+fn keepCargoTargets(b: *Backend) void {
+    const slot = b.cache_plan.cargo_slot orelse return;
+    if (b.cargo_ws.len == 0) return;
+    // A job that ended before its base had them in its stack: they go back all the same.
+    b.cargo_layer = b.cargo_taken;
+    b.keepCargoTargetsIn(slot) catch |e| {
+        if (e == error.Canceled) return b.io.recancel();
+        logfmt.warn("cargo_targets_not_kept", "backend=native why={t}", .{e});
+    };
+}
+
+fn keepCargoTargetsIn(b: *Backend, slot: []const u8) !void {
+    const arena = b.arena;
+    const io = b.io;
+    const cwd = std.Io.Dir.cwd();
+    const ws_rel = std.mem.trim(u8, b.cargo_ws, "/");
+    const layers = try b.jobLayers(arena);
+    const found = try cargoTargetsFound(arena, io, layers, ws_rel, b.opaqueXattr());
+    const view = (try layer_view.View.open(arena, io, layers, ws_rel, b.opaqueXattr())) orelse return;
+    defer view.close();
+    const targets = try std.fmt.allocPrint(arena, "{s}/targets", .{slot});
+    try cwd.createDirPath(io, targets);
+    const new = try std.fmt.allocPrint(arena, "{s}/.new", .{slot});
+    const own_prefix = try std.fmt.allocPrint(arena, "{s}/", .{b.dir});
+    var kept: u32 = 0;
+    var empty: u32 = 0;
+    for (found) |rel| {
+        const name = (try set_up.cargoTargetName(arena, rel)).?;
+        const dest = try std.fmt.allocPrint(arena, "{s}/{s}", .{ targets, name });
+        cwd.deleteTree(io, dest) catch {};
+        const e = (try view.resolve(rel, false)) orelse continue;
+        // Only the job's own layers are moved from: a stored one is other jobs' to replay.
+        const movable = for (layers) |l| {
+            if (std.mem.startsWith(u8, l, own_prefix)) continue;
+            const there = try std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{ l, ws_rel, rel });
+            cwd.access(io, there, .{ .follow_symlinks = false }) catch continue;
+            break false;
+        } else true;
+        if (movable) {
+            // On a root runner, what the steps wrote has the slot's host ids: given the canonical
+            // ids the cache's layer has (`Store.unshift`) before it goes in.
+            if (b.how.userns == .mapped) for (b.layers.items) |l| {
+                if (l.canonical) continue;
+                const there = try std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{ l.path, ws_rel, rel });
+                cwd.access(io, there, .{}) catch continue;
+                try Store.unshift(arena, io, there, b.slotIds());
+            };
+            const bottom_first = try arena.dupe(std.os.linux.fd_t, e.dirs);
+            std.mem.reverse(std.os.linux.fd_t, bottom_first);
+            cwd.deleteTree(io, new) catch {};
+            Store.moveMerge(arena, io, bottom_first, new, b.opaqueXattr()) catch |err| {
+                cwd.deleteTree(io, new) catch {};
+                return err;
+            };
+            const max = @as(u64, b.caches.cargo_target_cache_max_mb) << 20;
+            if (max == 0 or try Store.treeBytes(arena, io, new) <= max) {
+                try cwd.rename(new, cwd, dest, io);
+                kept += 1;
+                continue;
+            }
+            cwd.deleteTree(io, new) catch {};
+        }
+        // Where it is, for the next job to build in from nothing.
+        try cwd.createDirPath(io, dest);
+        empty += 1;
+    }
+    logfmt.info("cargo_targets", "backend=native kept={d} empty={d}", .{ kept, empty });
+}
+
+/// The cargo target directories of the workspace `ws` (a path in each layer, `layers` topmost
+/// first), as workspace paths: a directory cargo made (`CACHEDIR.TAG` and `.rustc_info.json` in
+/// it) that the merge shows, at most `cargo_targets_depth` down, none inside another, none whose
+/// parent holds nothing else (a place an earlier job's checkout had, which this one's no longer
+/// has: only the cache's own layer made it), at most `cargo_targets_max` of them. Each layer is
+/// read on its own for candidates, and the merge decides (`layer_view.View`).
+fn cargoTargetsFound(
+    arena: Allocator,
+    io: std.Io,
+    layers: []const []const u8,
+    ws: []const u8,
+    opaque_xattr: [:0]const u8,
+) ![]const []const u8 {
+    var candidates: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var budget: u32 = cargo_targets_budget;
+    for (layers) |l| {
+        const at = try std.fs.path.join(arena, &.{ l, ws });
+        const flags: std.Io.Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
+        var dir = std.Io.Dir.cwd().openDir(io, at, flags) catch continue;
+        defer dir.close(io);
+        try cargoTagsIn(arena, io, dir, "", cargo_targets_depth, &candidates, &budget);
+    }
+    const sorted = try arena.dupe([]const u8, candidates.keys());
+    std.mem.sortUnstable([]const u8, sorted, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    const view = (try layer_view.View.open(arena, io, layers, ws, opaque_xattr)) orelse return &.{};
+    defer view.close();
+    var found: std.ArrayList([]const u8) = .empty;
+    next: for (sorted) |rel| {
+        if (found.items.len == cargo_targets_max) break;
+        if (try set_up.cargoTargetName(arena, rel) == null) continue;
+        for (found.items) |f|
+            if (std.mem.startsWith(u8, rel, f) and rel[f.len] == '/') continue :next;
+        const e = (try view.resolve(rel, false)) orelse continue;
+        if (e.kind != .dir) continue;
+        for ([_][]const u8{ "CACHEDIR.TAG", ".rustc_info.json" }) |made| {
+            const c = (try view.child(e, made)) orelse continue :next;
+            if (c.kind != .file) continue :next;
+        }
+        const up = std.fs.path.dirname(rel);
+        const parent = (try view.resolve(up orelse "", false)) orelse continue;
+        if (parent.kind != .dir) continue;
+        if (up != null and (try view.names(parent)).len < 2) continue;
+        try found.append(arena, rel);
+    }
+    return found.items;
+}
+
+/// The directories under `dir` (one layer's) that hold a `CACHEDIR.TAG`, as paths after `prefix`,
+/// `depth` levels down, into none that is hidden (`.git`) or `node_modules`, and not into one found.
+fn cargoTagsIn(
+    arena: Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    prefix: []const u8,
+    depth: u32,
+    out: *std.StringArrayHashMapUnmanaged(void),
+    budget: *u32,
+) !void {
+    var subs: std.ArrayList([]const u8) = .empty;
+    var tagged = false;
+    var it = dir.iterate();
+    while (try it.next(io)) |e| {
+        if (budget.* == 0) return;
+        budget.* -= 1;
+        if (e.kind == .file and std.mem.eql(u8, e.name, "CACHEDIR.TAG")) tagged = true;
+        if (e.kind != .directory or e.name[0] == '.') continue;
+        if (std.mem.eql(u8, e.name, "node_modules")) continue;
+        try subs.append(arena, try arena.dupe(u8, e.name));
+    }
+    if (tagged and prefix.len > 0) {
+        try out.put(arena, prefix, {});
+        return;
+    }
+    if (depth == 0) return;
+    for (subs.items) |name| {
+        const flags: std.Io.Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
+        var sub = dir.openDir(io, name, flags) catch continue;
+        defer sub.close(io);
+        const rel = if (prefix.len == 0)
+            name
+        else
+            try std.fmt.allocPrint(arena, "{s}/{s}", .{ prefix, name });
+        try cargoTagsIn(arena, io, sub, rel, depth - 1, out, budget);
+    }
 }
 
 /// The job's Zig cache seeds, each built once per release, architecture and step user, under a
@@ -3162,15 +3405,28 @@ pub fn readFile(b: *Backend, path: []const u8) Allocator.Error!?[]const u8 {
 pub const max_read = 16 * 1024 * 1024;
 
 /// The job's layers as its next step's overlay stacks them, topmost first: its own, newest first,
-/// the Zig cache seeds' and the rootfs (`hashFiles`' stack, a Dockerfile's context read from the
-/// workspace).
+/// the Zig cache seeds', the rootfs and the cargo target cache's (`hashFiles`' stack, a
+/// Dockerfile's context read from the workspace).
 pub fn jobLayers(b: *Backend, arena: Allocator) ![]const []const u8 {
+    const out = try arena.alloc([]const u8, b.stackLen());
+    b.fillStack(out);
+    return out;
+}
+
+/// How many layers `fillStack` fills.
+fn stackLen(b: *const Backend) usize {
+    return b.layers.items.len + b.seed_layers.items.len + 1 + @intFromBool(b.cargo_layer != null);
+}
+
+/// `out` (`stackLen` long) as a step's overlay stacks the job's layers, topmost first: the job's
+/// own by path, newest first. The cargo target cache's is below the rootfs, so a directory the
+/// image has keeps the image's owner and mode (`takeCargoTargets`).
+fn fillStack(b: *const Backend, out: [][]const u8) void {
     const n = b.layers.items.len;
-    const out = try arena.alloc([]const u8, n + b.seed_layers.items.len + 1);
     for (b.layers.items, 0..) |l, i| out[n - 1 - i] = l.path;
     @memcpy(out[n..][0..b.seed_layers.items.len], b.seed_layers.items);
-    out[out.len - 1] = b.rootfs;
-    return out;
+    out[n + b.seed_layers.items.len] = b.rootfs;
+    if (b.cargo_layer) |c| out[out.len - 1] = c;
 }
 
 /// `hashFiles(args)` over the job's files as the next step would see them (`native/hash_files.zig`):
@@ -3183,12 +3439,9 @@ pub fn hashFiles(
     args: []const []const u8,
 ) Allocator.Error!expr.HashFiles.Result {
     // Topmost first, as `execIn`'s overlay stacks them.
-    const n = b.layers.items.len;
-    const layers = try b.gpa.alloc([]const u8, n + b.seed_layers.items.len + 1);
+    const layers = try b.gpa.alloc([]const u8, b.stackLen());
     defer b.gpa.free(layers);
-    for (b.layers.items, 0..) |l, i| layers[n - 1 - i] = l.path;
-    @memcpy(layers[n..][0..b.seed_layers.items.len], b.seed_layers.items);
-    layers[layers.len - 1] = b.rootfs;
+    b.fillStack(layers);
     var limits = b.hash_settings.limits(b.io);
     limits.cancel = b.cancel;
     const layer_ids = try b.gpa.alloc(Store.Ids, layers.len);
@@ -3455,17 +3708,17 @@ fn runIn(
         _ = std.os.linux.chown(p, root_id, root_id);
         _ = std.os.linux.chmod(p, 0o755);
     }
-    // The job's layers, newest first, then the seeds' and the rootfs: the image's own.
+    // The job's layers, newest first, then the seeds' and the rootfs: the image's own, and below
+    // it the cargo target cache's, which has the canonical ids as they have (`takeCargoTargets`).
     const n = b.layers.items.len;
-    const lowers = try arena.alloc([]const u8, n + b.seed_layers.items.len + 1);
+    const lowers = try arena.alloc([]const u8, b.stackLen());
+    b.fillStack(lowers);
     // Which of the job's layers to see through the job's ids: those with the canonical ids.
     const canonical = try arena.alloc(bool, n);
     for (b.layers.items, 0..) |l, i| {
         lowers[n - 1 - i] = l.name;
         canonical[n - 1 - i] = l.canonical;
     }
-    @memcpy(lowers[n .. lowers.len - 1], b.seed_layers.items);
-    lowers[lowers.len - 1] = b.rootfs;
     // Before the process exists: from then on a step may write to a tree, and no job is told of
     // the trees by a verdict again (`tool_trees.Epochs`). Every start with a volume mounted, a
     // step, an action's pre or post script, a Docker build or a set-up script alike.
@@ -3496,7 +3749,7 @@ fn runIn(
         .netns = netns,
         .mount_points = if (b.docker_api_server != null) api_mount_points else mount_points,
         .cgroup = if (b.job_cgroup) |j| j.stepsDir() else null,
-        .image_layers = @intCast(b.seed_layers.items.len + 1),
+        .image_layers = @intCast(b.seed_layers.items.len + 1 + @intFromBool(b.cargo_layer != null)),
         .canonical = canonical,
         .upper_canonical = idmapped,
         .upper_userns = if (idmapped) ((try b.keepUserns()) orelse "") else "",
@@ -11098,6 +11351,7 @@ fn runCachedJob(
         .zig_local_cache = caches.zig_local_cache,
         .zig_local_cache_max_mb = caches.zig_local_cache_max_mb,
         .cargo_target_cache = caches.cargo_target_cache,
+        .cargo_target_cache_max_mb = caches.cargo_target_cache_max_mb,
         .zig_seeds = caches.zig_seeds,
         .zig_seeds_unverified = caches.zig_seeds_unverified,
         .tool_trees = caches.tool_trees,
@@ -11194,7 +11448,22 @@ test "native cache volumes: kept between jobs, apart by scope, Zig's local cache
     try std.testing.expect(std.mem.indexOf(u8, third.text, "stdout] leaked") == null);
 }
 
-test "native cargo target cache: two repo jobs share cargo's target directory, a roll does not move a running job's, an untrusted job and a job without the option do not" {
+/// What cargo does to its target directory, for the cargo target cache's tests: builds `app` into
+/// `$CARGO_TARGET_DIR`, or `target/` where it runs, unless it is there already, and marks the
+/// directory as cargo does (`CACHEDIR.TAG`, `.rustc_info.json`). Named so that a step that runs it
+/// names cargo (`set_up.cachesUsed`).
+const fake_cargo = "cargo() {\n" ++
+    "  t=${CARGO_TARGET_DIR:-$PWD/target}\n" ++
+    "  if [ -f \"$t/release/app\" ]; then echo \"cargo: fresh $(cat \"$t/release/app\")\"\n" ++
+    "  else mkdir -p \"$t/release\" && echo \"$1\" > \"$t/release/app\" && echo cargo: compiled; fi\n" ++
+    "  echo 'Signature: 8a477f597d28d172789f06886806bc55' > \"$t/CACHEDIR.TAG\"\n" ++
+    "  echo '{}' > \"$t/.rustc_info.json\"\n" ++
+    "}\n" ++
+    // A workspace further down, whose manifest a checkout puts there in every job: a target
+    // directory whose parent holds nothing else is a place the repository no longer has.
+    "mkdir -p sub/ws && touch sub/ws/Cargo.toml\n";
+
+test "native cargo target cache: a repo job finds the target directories the last one left, in its workspace as cargo leaves them, rm -rf and CARGO_TARGET_DIR as without it, untrusted jobs apart" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -11204,106 +11473,97 @@ test "native cargo target cache: two repo jobs share cargo's target directory, a
     const caches: volumes.Options = .{
         .package_caches = true,
         .trusted = true,
-        .zig_local_cache = true,
-        .zig_local_cache_max_mb = 1,
         .cargo_target_cache = true,
+        .cargo_target_cache_max_mb = 1,
     };
-    const local = "/root/.cache/zig-local";
-
-    // The registry's path, spelled so that no script names cargo or its paths, which would mount
-    // the registry whatever the Zig rule says.
-    const reg = "c=car; d=/root/.${c}go/registry\n";
-    // A Zig job (whose build may run cargo) gets the crate registry as a mount of its own, which
-    // is what keeps `build-zr-net.sh` from putting CARGO_HOME in the job's temp directory. Its
-    // target directory is in the generation `current` pointed at when it started.
-    const build = testStep("echo TARGET=$CARGO_TARGET_DIR\n" ++
-        "mkdir -p $CARGO_TARGET_DIR/release && echo compiled > $CARGO_TARGET_DIR/release/libzr_net.a\n" ++
-        reg ++ "grep -q \" $d \" /proc/self/mountinfo && echo registry-mounted\n" ++
-        "echo crate > $d/crate-marker # zig");
+    // The workspace's root package's `target/`, and one of a workspace further down, whose
+    // directory has a manifest (a checkout would put it there).
+    const both = fake_cargo ++ "cargo $V\n(cd sub/ws && cargo $V)\n";
+    var build = testStep("V=v1\n" ++ both);
     const first = try runCachedJob(arena, cfg, testJob(&.{build}), caches, .{});
-    try expectLines(first.text, &.{ "TARGET=" ++ local ++ "/gen-0/cargo-target", "registry-mounted" });
+    try expectLines(first.text, &.{ "cargo: compiled", "cargo: compiled" });
 
-    // The next job of the repository finds what the first compiled, and the crate it downloaded.
-    const again = testStep(reg ++ "cat $CARGO_TARGET_DIR/release/libzr_net.a\ncat $d/crate-marker # zig");
-    const second = try runCachedJob(arena, cfg, testJob(&.{again}), caches, .{});
-    try expectLines(second.text, &.{ "compiled", "crate" });
+    // The next job finds both where they were, built: cargo has nothing to do, and a later step
+    // reads the output in the workspace, a plain directory a step may copy or archive.
+    build = testStep("V=v2\n" ++ both);
+    const read = testStep("cat target/release/app sub/ws/target/release/app\n" ++
+        "test -L target || echo target-is-a-directory\n" ++
+        "grep -q \" $PWD/target \" /proc/self/mountinfo && echo target-mounted || echo target-not-mounted\n" ++
+        "tar -cf /tmp/t.tar target && echo tar-has=$(tar -tf /tmp/t.tar | grep -c release/app)");
+    const second = try runCachedJob(arena, cfg, testJob(&.{ build, read }), caches, .{});
+    try expectLines(second.text, &.{
+        "Cargo target cache: sub/ws/target, target as this repository's earlier jobs left them",
+        "cargo: fresh v1",
+        "cargo: fresh v1",
+        "v1",
+        "v1",
+        "target-is-a-directory",
+        "target-not-mounted",
+        "tar-has=1",
+    });
 
-    // The cache is over its limit now, so the next job rolls it to gen-1 and builds there. A roll
-    // another job starts while this one runs (here a step that re-points `current`) does not move
-    // its target directory: cargo resolves the path on every file operation.
-    const big = testStep("head -c 2000000 /dev/zero > $ZIG_LOCAL_CACHE_DIR/big");
-    _ = try runCachedJob(arena, cfg, testJob(&.{big}), caches, .{});
-    const before = testStep("echo TARGET=$CARGO_TARGET_DIR\n" ++
-        "mkdir " ++ local ++ "/gen-77 && ln -s gen-77 " ++ local ++ "/.moved && mv -T " ++ local ++ "/.moved " ++ local ++ "/current\n" ++
-        "readlink " ++ local ++ "/current");
-    const after = testStep("mkdir -p $CARGO_TARGET_DIR && echo late > $CARGO_TARGET_DIR/late\n" ++
-        "test -e " ++ local ++ "/gen-1/cargo-target/late && echo write-in-gen-1\n" ++
-        "test -e " ++ local ++ "/gen-77/cargo-target/late && echo write-in-gen-$((70 + 7)) || true");
-    const rolled = try runCachedJob(arena, cfg, testJob(&.{ before, after }), caches, .{});
-    try expectLines(rolled.text, &.{ "TARGET=" ++ local ++ "/gen-1/cargo-target", "gen-77", "write-in-gen-1" });
-    try std.testing.expect(std.mem.indexOf(u8, rolled.text, "write-in-gen-77\n") == null);
+    // `rm -rf target` works as it does without the cache, and what the job builds after it is
+    // what the next job finds. `cargo clean` removes the directory the same way.
+    const clean = testStep(fake_cargo ++ "rm -rf target && echo rm-ok\ntest -e target || echo gone\ncargo v3");
+    const after = testStep("cat target/release/app");
+    const third = try runCachedJob(arena, cfg, testJob(&.{ clean, after }), caches, .{});
+    try expectLines(third.text, &.{ "rm-ok", "gone", "cargo: compiled", "v3" });
+    const fourth = try runCachedJob(arena, cfg, testJob(&.{testStep(fake_cargo ++ "cargo v4\n(cd sub/ws && cargo v4)")}), caches, .{});
+    try expectLines(fourth.text, &.{ "cargo: fresh v3", "cargo: fresh v1" });
 
-    // A job the runner does not trust with the repository's caches (a fork's pull request) has its
-    // own target directory (the variable is set, and what it writes is on no shared volume), its
-    // own crates, and no cargo registry just for running Zig.
+    // A workflow's own CARGO_TARGET_DIR wins: cargo builds there, and the workspace's `target/`
+    // is still the cache's.
+    const own = testStep(fake_cargo ++ "CARGO_TARGET_DIR=/tmp/elsewhere cargo v5\ncat /tmp/elsewhere/release/app\n" ++
+        "cat target/release/app");
+    const fifth = try runCachedJob(arena, cfg, testJob(&.{own}), caches, .{});
+    try expectLines(fifth.text, &.{ "cargo: compiled", "v5", "v3" });
+
+    // Under step caching, a job with target directories from the cache stores no step: a replay
+    // would leave `target/` as another commit's job left it.
+    const cached = try runCachedJob(arena, cfg, testJob(&.{testStep(fake_cargo ++ "cargo v6")}), caches, .{ .ran = "r6" });
+    try expectLines(cached.text, &.{
+        "Step cache: off for this job, as its cargo target directories come from the cargo " ++
+            "target cache, whose contents no key holds",
+        "cargo: fresh v3",
+    });
+
+    // A job the runner does not trust with the repository's caches builds in its own workspace,
+    // and leaves nothing for the trusted jobs.
     var untrusted = caches;
     untrusted.trusted = false;
-    const apart = testStep("test -n \"$CARGO_TARGET_DIR\" && echo target-set\n" ++
-        "mkdir -p $CARGO_TARGET_DIR && echo x > $CARGO_TARGET_DIR/untrusted-mark\n" ++
-        "test -e $CARGO_TARGET_DIR/release && echo leaked || echo target-own\n" ++
-        reg ++ "grep -q \" $d \" /proc/self/mountinfo && echo leaked-mount || echo registry-not-mounted # zig");
-    const third = try runCachedJob(arena, cfg, testJob(&.{apart}), untrusted, .{});
-    try expectLines(third.text, &.{ "target-set", "target-own", "registry-not-mounted" });
-    try std.testing.expect(std.mem.indexOf(u8, third.text, "stdout] leaked") == null);
-    // A trusted job's own mark, as the control: the count finds marks where they are shared.
-    const trusted = testStep("mkdir -p $CARGO_TARGET_DIR && echo x > $CARGO_TARGET_DIR/trusted-mark");
-    _ = try runCachedJob(arena, cfg, testJob(&.{trusted}), caches, .{});
-    const marks = testStep("echo trusted-marks=$(find " ++ local ++ " -name trusted-mark | wc -l)\n" ++
-        "echo untrusted-marks=$(find " ++ local ++ " -name untrusted-mark | wc -l)");
-    const seen = try runCachedJob(arena, cfg, testJob(&.{marks}), caches, .{});
-    try expectLines(seen.text, &.{ "trusted-marks=1", "untrusted-marks=0" });
+    const apart = testStep(fake_cargo ++ "test -e target && echo leaked || echo target-own\ncargo untrusted\n" ++
+        "echo planted > target/release/app");
+    const sixth = try runCachedJob(arena, cfg, testJob(&.{apart}), untrusted, .{});
+    try expectLines(sixth.text, &.{ "target-own", "cargo: compiled" });
+    try std.testing.expect(std.mem.indexOf(u8, sixth.text, "stdout] leaked") == null);
+    const trusted_again = try runCachedJob(arena, cfg, testJob(&.{testStep("cat target/release/app # cargo")}), caches, .{});
+    try expectLines(trusted_again.text, &.{"v3"});
 
-    // A trusted job that names neither Zig nor cargo gets no registry: the rule is Zig's alone.
-    const plain = testStep(reg ++ "grep -q \" $d \" /proc/self/mountinfo && echo leaked-mount || echo registry-absent");
-    const plain_run = try runCachedJob(arena, cfg, testJob(&.{plain}), caches, .{});
-    try expectLines(plain_run.text, &.{"registry-absent"});
+    // Past its limit (1 MB here) a target directory starts over: the next job builds it whole.
+    const big = testStep(fake_cargo ++ "cargo v7\nhead -c 2000000 /dev/zero > target/big");
+    _ = try runCachedJob(arena, cfg, testJob(&.{big}), caches, .{});
+    const over = try runCachedJob(arena, cfg, testJob(&.{testStep(fake_cargo ++ "cargo v8")}), caches, .{});
+    try expectLines(over.text, &.{"cargo: compiled"});
 
-    // Without the option the variable is not set, and cargo keeps `target/` in the workspace.
+    // Without the option, nothing of it.
     var off = caches;
     off.cargo_target_cache = false;
-    const none = testStep("echo target=${CARGO_TARGET_DIR:-unset}");
-    const fourth = try runCachedJob(arena, cfg, testJob(&.{none}), off, .{});
-    try expectLines(fourth.text, &.{"target=unset"});
-}
+    const none = testStep("test -e target && echo leaked || echo no-target # cargo");
+    const seventh = try runCachedJob(arena, cfg, testJob(&.{none}), off, .{});
+    try expectLines(seventh.text, &.{"no-target"});
+    try std.testing.expect(std.mem.indexOf(u8, seventh.text, "Cargo target cache") == null);
 
-test "native: a container: job's own env CARGO_TARGET_DIR wins over the runner's, as on Dagger" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const job = testJob(&.{testStep("true")});
-    var ev = try Evaluator.init(arena, &job);
-    for ([_]bool{ true, false }) |own| {
-        var b: Backend = .{
-            .arena = arena,
-            .io = std.testing.io,
-            .gpa = std.testing.allocator,
-            .dir = "",
-            .rootfs = "",
-            .binds = &.{},
-            .lock = undefined,
-            .how = .{ .argv_prefix = &.{}, .userns = .mapped },
-        };
-        try b.cache_plan.early_env.append(arena, .{ .name = "CARGO_TARGET_DIR", .value = "/runner/gen-1/cargo-target" });
-        const own_env = [_]job_mod.EnvVar{.{ .name = "CARGO_TARGET_DIR", .value = "/mine" }};
-        try b.baseEnv(&ev, .{
-            .as_runner = false,
-            .mark = "m4rk",
-            .container_env = if (own) &own_env else &[_]job_mod.EnvVar{},
-        });
-        try std.testing.expectEqualStrings(
-            if (own) "/mine" else "/runner/gen-1/cargo-target",
-            b.envValue("CARGO_TARGET_DIR").?,
-        );
+    // As the runner user on a root runner: the directories the cache makes on the way to a
+    // target directory are the step user's, so a checkout's files can go in them.
+    if (std.os.linux.geteuid() == 0) {
+        // The test rootfs's /tmp, where a step's script goes, as an image has it.
+        const tmp_dir = try std.fmt.allocPrintSentinel(arena, "{s}/tmp", .{cfg.rootfs}, 0);
+        _ = std.os.linux.chmod(tmp_dir, 0o1777);
+        const as_runner = testStep(fake_cargo ++ "(cd sub/ws && cargo r1)\nstat -c 'sub %U' sub");
+        const r1 = try runCachedJob(arena, cfg, testJob(&.{as_runner}), caches, .{ .user = .runner });
+        try expectLines(r1.text, &.{ "cargo: compiled", "sub runner" });
+        const r2 = try runCachedJob(arena, cfg, testJob(&.{as_runner}), caches, .{ .user = .runner });
+        try expectLines(r2.text, &.{ "cargo: fresh r1", "sub runner" });
     }
 }
 
