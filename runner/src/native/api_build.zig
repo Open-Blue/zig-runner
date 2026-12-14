@@ -136,7 +136,9 @@ pub const Builds = struct {
         // Into the request's arena before the build's goes: the server keeps what it needs.
         return switch (built) {
             .failed => |why| .{ .failed = if (x.running.wasStopped(x.io)) ended else try a.dupe(u8, why) },
-            .image => |img| .{ .image = try imageOf(a, img.lowers, img.config, realMs()) },
+            .image => |img| .{
+                .image = try imageOf(a, img.lowers, img.config, img.base, realMs()),
+            },
         };
     }
 };
@@ -168,8 +170,15 @@ fn bindsOf(a: Allocator, b: *const Backend) ![]const sandbox.Spec.Bind {
 }
 
 /// The built image as the job's index keeps it. Its ID is a digest of what it is, its layers
-/// (top first) and its config, so the same build is the same image, as Docker's is.
-pub fn imageOf(a: Allocator, lowers: []const []const u8, config: images.Image, created_ms: i64) !docker_images.Image {
+/// (top first) and its config, so the same build is the same image, as Docker's is. `base` is where
+/// its base came from (`docker_images.Image.base`), which is not what it is.
+pub fn imageOf(
+    a: Allocator,
+    lowers: []const []const u8,
+    config: images.Image,
+    base: []const u8,
+    created_ms: i64,
+) !docker_images.Image {
     var h: Sha256 = .init(.{});
     for (lowers) |l| field(&h, l);
     h.update("\x01");
@@ -192,6 +201,7 @@ pub fn imageOf(a: Allocator, lowers: []const []const u8, config: images.Image, c
             .user = try a.dupe(u8, config.user),
         },
         .lowers = try dupeAll(a, lowers),
+        .base = try a.dupe(u8, base),
     };
 }
 
@@ -219,14 +229,15 @@ test "an API build's image ID is what the image is: its layers and its config" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const one = try imageOf(a, &.{ "/s/1/fs", "/i/rootfs" }, .{ .rootfs = "", .cmd = &.{"sh"} }, 1);
-    const same = try imageOf(a, &.{ "/s/1/fs", "/i/rootfs" }, .{ .rootfs = "", .cmd = &.{"sh"} }, 2);
+    const one = try imageOf(a, &.{ "/s/1/fs", "/i/rootfs" }, .{ .rootfs = "", .cmd = &.{"sh"} }, "", 1);
+    // When it was made, and where its base was pulled from, are not what it is.
+    const same = try imageOf(a, &.{ "/s/1/fs", "/i/rootfs" }, .{ .rootfs = "", .cmd = &.{"sh"} }, "alpine", 2);
     try std.testing.expectEqualStrings(one.id, same.id);
     try std.testing.expect(docker_images.validId(one.id));
     // A field's bytes are not another's: a cmd of "s","h" is not one of "sh".
-    const split = try imageOf(a, &.{ "/s/1/fs", "/i/rootfs" }, .{ .rootfs = "", .cmd = &.{ "s", "h" } }, 1);
+    const split = try imageOf(a, &.{ "/s/1/fs", "/i/rootfs" }, .{ .rootfs = "", .cmd = &.{ "s", "h" } }, "", 1);
     try std.testing.expect(!std.mem.eql(u8, one.id, split.id));
-    const moved = try imageOf(a, &.{ "/i/rootfs", "/s/1/fs" }, .{ .rootfs = "", .cmd = &.{"sh"} }, 1);
+    const moved = try imageOf(a, &.{ "/i/rootfs", "/s/1/fs" }, .{ .rootfs = "", .cmd = &.{"sh"} }, "", 1);
     try std.testing.expect(!std.mem.eql(u8, one.id, moved.id));
 }
 
