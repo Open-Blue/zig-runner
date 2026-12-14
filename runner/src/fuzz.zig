@@ -2077,7 +2077,11 @@ fn hpackBlocks(_: void, smith: *Smith) !void {
     }
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
-    _ = hpack.huffmanDecode(a.allocator(), take(smith, &buf)) catch {};
+    // Malformed input is refused; only a crash or a leak fails it.
+    _ = hpack.huffmanDecode(a.allocator(), take(smith, &buf)) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.BadHpack => {},
+    };
 }
 
 test "fuzz: HTTP2 frames" {
@@ -2172,7 +2176,10 @@ fn grpcMessages(_: void, smith: *Smith) !void {
     while (rest.len > 0) {
         const m = (h2.parseMessage(rest, 1024) catch return) orelse return;
         try std.testing.expect(m.used == m.payload.len + 5 and m.used <= rest.len);
-        _ = protobuf.walk(m.payload, 4) catch {};
+        // A message that is not protobuf is refused; only a crash fails it.
+        _ = protobuf.walk(m.payload, 4) catch |e| switch (e) {
+            error.BadProtobuf => {},
+        };
         if (protobuf.mapEntry(m.payload)) |e| {
             try std.testing.expect(e.key.len + e.value.len <= m.payload.len);
         } else |_| {}

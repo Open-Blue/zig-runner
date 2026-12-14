@@ -26,7 +26,6 @@ pub fn main(init: std.process.Init) !u8 {
     var out_buf: [8192]u8 = undefined;
     var out_w: Io.File.Writer = .initStreaming(.stdout(), io, &out_buf);
     const out = &out_w.interface;
-    defer out.flush() catch {};
 
     var debug: std.heap.DebugAllocator(.{}) = .init;
     const cases = try Io.Dir.cwd().readFileAlloc(io, args[1], arena, .limited(1 << 30));
@@ -90,6 +89,7 @@ pub fn main(init: std.process.Init) !u8 {
     try out.print("\n{d} blocks decode the same, {d} differ, {d} broken blocks refused by hpack.zig only, {d} by both\n", .{
         same, differ, refused, both_refuse,
     });
+    try out.flush();
     return if (differ == 0 and !leaked) 0 else 1;
 }
 
