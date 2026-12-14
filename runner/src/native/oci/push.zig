@@ -35,6 +35,7 @@ const image = @import("image.zig");
 const Store = @import("Store.zig");
 const LayerStore = @import("../Store.zig");
 const docker_images = @import("../docker_images.zig");
+const net_client = @import("../../net_client.zig");
 
 const Allocator = std.mem.Allocator;
 const Sha256 = @import("../../sha256.zig").Sha256;
@@ -60,6 +61,8 @@ pub const Request = struct {
     /// own user as root (`Backend.ids`).
     ids: LayerStore.Ids,
     platform: ?image.Platform = null,
+    /// Addresses the push does not connect to (`registry.Client.deny`).
+    deny: net_client.Deny = .none,
     /// `registry.PushOptions`.
     chunk_bytes: u64 = 0,
     progress: ?registry.Progress = null,
@@ -102,6 +105,7 @@ pub fn push(arena: Allocator, gpa: Allocator, io: std.Io, store: Store, img: Ima
         .creds = req.creds,
         .access = .push,
         .mount_from = if (mount_from) |m| try arena.dupe([]const u8, &.{m}) else &.{},
+        .deny = req.deny,
     };
 
     var layers: std.ArrayList(registry.Blob) = .empty;

@@ -144,6 +144,9 @@ pub const Credentials = struct {
     /// one, Docker's `identitytoken`): exchanged at the token realm for an access token
     /// (`Client.token`), never sent to the registry itself.
     identity_token: []const u8 = "",
+    /// A bearer token for the registry itself (Docker's `registrytoken`), sent as it is where the
+    /// registry asks for a token: the token service is not asked.
+    registry_token: []const u8 = "",
 };
 
 /// Every manifest type a pull takes, the platform-independent lists first.
@@ -187,6 +190,11 @@ pub const Client = struct {
     /// A 429 is waited out as its `Retry-After` asks (`ratelimit`), up to `max_waits` times; off
     /// when the pull has a last known digest to fall back on instead.
     wait_on_limit: bool = true,
+    /// Addresses not connected to, the registry's, its token service's and any redirect's, judged
+    /// on the address each connection is made to (`net_client.Options.deny`): a reference a job
+    /// chose, on a runner whose jobs may not reach them (`api_run.Runs.push`). A name the
+    /// environment's proxy resolves goes through it: its egress policy is the operator's.
+    deny: net_client.Deny = .none,
 
     pub const Access = enum { pull, push };
 
@@ -280,8 +288,9 @@ pub const Client = struct {
     /// Pushes an image: each of `layers` (bottom first) and `config`, the blobs, then the
     /// manifest naming them under the reference's tag. A blob the registry has already is not sent
     /// (a HEAD); one with a `from` on this registry is mounted from there when the registry lets
-    /// it; any other goes up in an upload session (`pushBlob`). The manifest's digest and size, as
-    /// `docker push` reports them. On failure `why` says what the registry said.
+    /// it; any other goes up in an upload session (`pushBlob`). The progress tells of the layers
+    /// alone, as Docker's does: the config is no layer to the client. The manifest's digest and
+    /// size, as `docker push` reports them. On failure `why` says what the registry said.
     pub fn pushImage(c: *Client, layers: []const Blob, config: Blob, o: PushOptions) !Pushed {
         std.debug.assert(c.access == .push);
         if (c.ref.digest != null) {
@@ -289,7 +298,7 @@ pub const Client = struct {
             return error.InvalidImageReference;
         }
         for (layers) |l| try c.pushBlob(l, o);
-        try c.pushBlob(config, o);
+        try c.pushBlob(config, .{ .chunk_bytes = o.chunk_bytes });
         const bytes = try manifestOf(c.arena, config, layers);
         const digest = try digestOf(c.arena, bytes);
         try c.putManifest(c.ref.tag, oci_manifest, bytes, digest);
@@ -538,8 +547,13 @@ pub const Client = struct {
             .max_response = body.limit(),
             .deadline = s.deadline,
             .read_idle = read_idle,
+            .deny = c.deny,
+            .deny_via_proxy = true,
         }) catch |e| {
             if (e == error.TooManyRedirects) c.why = try std.fmt.allocPrint(c.arena, "{s}: too many redirects", .{s.url});
+            if (e == error.AddressRefused) c.why = try std.fmt.allocPrint(c.arena, "{f}: {s} is on " ++
+                "a loopback, link-local or unspecified address, which this runner does not reach " ++
+                "for it", .{ c.ref, c.ref.host });
             return e;
         };
         defer stream.close();
@@ -617,17 +631,22 @@ pub const Client = struct {
                         "password (a private image needs `credentials:`)", .{c.ref});
                     return error.Unauthorized;
                 };
-                // A refresh token is for a token realm: a registry of Basic auth takes no other.
-                if (cr.identity_token.len > 0) {
+                // A refresh token is for a token realm, and a registry token is a bearer token: a
+                // registry of Basic auth takes neither.
+                if (cr.identity_token.len > 0 or cr.registry_token.len > 0) {
                     c.why = try std.fmt.allocPrint(c.arena, "{f}: the registry asks for a " ++
-                        "password, and the credentials are an identity token", .{c.ref});
+                        "password, and the credentials are {s} token", .{
+                        c.ref, if (cr.identity_token.len > 0) "an identity" else "a registry",
+                    });
                     return error.Unauthorized;
                 }
                 c.authorization = try basic(c.arena, cr);
             },
-            .bearer => c.authorization = try std.fmt.allocPrint(c.arena, "Bearer {s}", .{
-                try c.token(ch),
-            }),
+            .bearer => {
+                const given: []const u8 = if (c.creds) |cr| cr.registry_token else "";
+                const t = if (given.len > 0) given else try c.token(ch);
+                c.authorization = try std.fmt.allocPrint(c.arena, "Bearer {s}", .{t});
+            },
         }
     }
 
@@ -666,6 +685,8 @@ pub const Client = struct {
             .payload = form,
             .max_redirects = 0,
             .max_response = 1 << 20,
+            .deny = c.deny,
+            .deny_via_proxy = true,
         }) catch |e| {
             // A cancel is the job's, not the token service's refusal: it is returned as it is.
             if (e == error.OutOfMemory or e == error.Canceled) return e;
@@ -846,9 +867,9 @@ pub fn parseRegistryError(arena: Allocator, body: []const u8) Allocator.Error!?R
 
 /// The credentials of a Docker client's `X-Registry-Auth` header: base64 (URL-safe, as the CLI
 /// writes it, or standard; padded or not) of a JSON `AuthConfig`: `username` and `password`,
-/// `auth` (base64 of `user:password`), or `identitytoken`. Null for none (`{}`, or an empty
-/// header): an anonymous push. Nothing of it is ever logged; an error says only that it is
-/// malformed.
+/// `auth` (base64 of `user:password`), `identitytoken`, or `registrytoken`. Null for none (`{}`,
+/// or an empty header): an anonymous push. Nothing of it is ever logged; an error says only that
+/// it is malformed.
 pub fn parseRegistryAuth(arena: Allocator, header: []const u8) error{ OutOfMemory, BadRegistryAuth }!?Credentials {
     const text = std.mem.trim(u8, header, " ");
     if (text.len == 0) return null;
@@ -858,9 +879,12 @@ pub fn parseRegistryAuth(arena: Allocator, header: []const u8) error{ OutOfMemor
         password: []const u8 = "",
         auth: []const u8 = "",
         identitytoken: []const u8 = "",
+        registrytoken: []const u8 = "",
     };
     const a = std.json.parseFromSliceLeaky(A, arena, json, .{ .ignore_unknown_fields = true }) catch |e|
         return if (e == error.OutOfMemory) error.OutOfMemory else error.BadRegistryAuth;
+    if (a.registrytoken.len > 0)
+        return .{ .username = a.username, .password = "", .registry_token = a.registrytoken };
     if (a.identitytoken.len > 0) return .{ .username = a.username, .password = "", .identity_token = a.identitytoken };
     if (a.username.len > 0 or a.password.len > 0) return .{ .username = a.username, .password = a.password };
     if (a.auth.len > 0) {
@@ -1110,10 +1134,11 @@ test "native oci registry auth: X-Registry-Auth in each of its forms, and nothin
     defer a.deinit();
     const arena = a.allocator();
     const enc = std.base64.url_safe.Encoder;
-    const forms = [_]struct { json: []const u8, user: []const u8, password: []const u8, token: []const u8 }{
+    const forms = [_]struct { json: []const u8, user: []const u8, password: []const u8, token: []const u8, bearer: []const u8 = "" }{
         .{ .json = "{\"username\":\"u\",\"password\":\"p?>~\",\"serveraddress\":\"ghcr.io\"}", .user = "u", .password = "p?>~", .token = "" },
         .{ .json = "{\"auth\":\"dTpwOnE=\"}", .user = "u", .password = "p:q", .token = "" },
         .{ .json = "{\"username\":\"u\",\"identitytoken\":\"rt\"}", .user = "u", .password = "", .token = "rt" },
+        .{ .json = "{\"registrytoken\":\"bt\"}", .user = "", .password = "", .token = "", .bearer = "bt" },
     };
     for (forms) |f| {
         const header = try arena.alloc(u8, enc.calcSize(f.json.len));
@@ -1122,6 +1147,7 @@ test "native oci registry auth: X-Registry-Auth in each of its forms, and nothin
         try testing.expectEqualStrings(f.user, cr.username);
         try testing.expectEqualStrings(f.password, cr.password);
         try testing.expectEqualStrings(f.token, cr.identity_token);
+        try testing.expectEqualStrings(f.bearer, cr.registry_token);
         // The standard alphabet, unpadded, is taken too.
         const std_header = try arena.alloc(u8, std.base64.standard_no_pad.Encoder.calcSize(f.json.len));
         _ = std.base64.standard_no_pad.Encoder.encode(std_header, f.json);
@@ -1232,8 +1258,10 @@ test "native oci push: a blob the registry has is not sent again; the rest go up
     try testing.expectEqual(@as(u32, 2), server.sessions.load(.acquire));
     try testing.expectEqual(@as(u32, 2), server.puts.load(.acquire));
     try testing.expectEqual(@as(u32, 0), server.patches.load(.acquire));
+    // Of the layers alone, as Docker says them: the config is no layer to the client.
     try testing.expectEqual(@as(usize, 1), said.count("exists "));
-    try testing.expectEqual(@as(usize, 2), said.count("pushed "));
+    try testing.expectEqual(@as(usize, 1), said.count("pushed "));
+    try testing.expectEqual(@as(usize, 2), said.count("preparing "));
     try testing.expectEqualStrings("the built layer, longer", (try server.blob(arena, "test/app", img.layers[1].digest)).?);
     try testing.expectEqualStrings(img.config.bytes.?, (try server.blob(arena, "test/app", img.config.digest)).?);
 
@@ -1368,6 +1396,50 @@ test "native oci push: a 401, a token for push and pull, and the request again; 
     };
     const scopes = (try server.seen(arena))[0];
     try testing.expect(std.mem.indexOf(u8, scopes, "grant_type=refresh_token&client_id=zig-runner&refresh_token=idtok&service=test&scope=repository%3Atest%2Fapp%3Apull%2Cpush") != null);
+}
+
+test "native oci push: a registry token is sent to the registry as it is, the token service never asked; a wrong one is unauthorized" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var server: testregistry.PushRegistry = .{ .private = true };
+    try server.start();
+    defer server.stop();
+    const img = try TestPush.make(arena, tmp.dir, &.{"a layer"});
+
+    var c = try pushClient(arena, &server, "test/app:v1", .{ .username = "", .password = "", .registry_token = "tok" });
+    _ = c.pushImage(img.layers, img.config, .{}) catch |e| {
+        std.debug.print("push: {s}\n", .{c.why});
+        return e;
+    };
+    try testing.expect((try server.manifest(arena, "test/app", "v1")) != null);
+    try testing.expectEqual(@as(u32, 0), server.tokens.load(.acquire));
+
+    var wrong = try pushClient(arena, &server, "test/app:v2", .{ .username = "", .password = "", .registry_token = "not-it" });
+    try testing.expectError(error.Unauthorized, wrong.pushImage(img.layers, img.config, .{}));
+    try testing.expectEqual(@as(u32, 0), server.tokens.load(.acquire));
+    try testing.expect(std.mem.indexOf(u8, wrong.why, "not-it") == null);
+    try testing.expect((try server.manifest(arena, "test/app", "v2")) == null);
+}
+
+test "native oci push: a registry on a denied address is never connected to, and the push says why" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var server: testregistry.PushRegistry = .{};
+    try server.start();
+    defer server.stop();
+    const img = try TestPush.make(arena, tmp.dir, &.{"a layer"});
+    var c = try pushClient(arena, &server, "test/app:v1", null);
+    c.deny = .local;
+    try testing.expectError(error.AddressRefused, c.pushImage(img.layers, img.config, .{}));
+    try testing.expect(std.mem.indexOf(u8, c.why, "is on a loopback, link-local or unspecified address") != null);
+    try testing.expectEqual(@as(u32, 0), server.blob_heads.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), server.sessions.load(.acquire));
 }
 
 test "native oci push: a registry's refusal is reported with its code and message" {
