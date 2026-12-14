@@ -6,7 +6,8 @@
 //!
 //! The binary keeps Zig's own test runner. Each shard is a copy of it started with `--listen=-`
 //! and told which test to run over that runner's protocol (`std.zig.Client`), as the build system
-//! does, one test at a time. Here the next test goes to whichever shard is free. A shard's stderr
+//! does, one test at a time. Here the next test goes to whichever shard is free, longest first by
+//! what the last run on this machine measured (`.zig-cache/test-times`). A shard's stderr
 //! is a file, read between its test's start and its result, so one test's output is never mixed
 //! with another's.
 //!
@@ -18,7 +19,8 @@
 //! Tests that cannot run beside each other run one after another (`serial`). One shard, or one
 //! test (a `--test-filter`), runs the binary itself, as without this program.
 //! `--names` only prints the binary's test names, one a line, as `.github/scripts/test-files.sh`
-//! compares them with the source's. ZIG_TEST_SHARDS=N sets the number of shards; the default is the cores this process may use.
+//! compares them with the source's. ZIG_TEST_SHARDS=N sets the number of shards; the default is the
+//! cores this process may use.
 //! ZIG_TEST_PART=K/N runs only part K of N, so N machines share a suite (CI's native tests as root,
 //! which run one at a time on each): the longest tests (`heavy`) are shared out by their measured
 //! time, the others every N-th, starting at the K-th.
@@ -57,18 +59,25 @@ fn serial(name: []const u8, root: bool) bool {
 }
 
 /// The tests that take seconds, which start first: the run ends with its last test, so one that
-/// starts late makes the others wait for it. The first is work (6 s alone, an allocation failure at
-/// a time over a whole job), the next two wait for a peer, then workers on a store, and the rest
-/// are the root tests that took 10-18 s each in CI (the `slow:` lines a run prints). They are also
-/// shared out among a run's parts on their own (ZIG_TEST_PART), so no part gets most of them, as
-/// every N-th test did: one root part ran 162 s of tests where its other took about 100. A test
-/// missing here only starts later than it could, and is shared out with the others.
+/// starts late makes the others wait for it. Where an earlier run left its times (`times_path`),
+/// they order the tests instead, and this list only stands for what they do not know (a test
+/// added since, a cache that starts empty, as on CI's hosted runners). The first is work (6 s
+/// alone, an allocation failure at a time over a whole job), the next two wait for a peer, then
+/// workers on a store, and the rest are the root tests that took 10-18 s each in CI (the `slow:`
+/// lines a run prints). They are also shared out among a run's parts on their own (ZIG_TEST_PART),
+/// so no part gets most of them, as every N-th test did: one root part ran 162 s of tests where
+/// its other took about 100. A test missing here only starts later than it could, and is shared
+/// out with the others.
 fn slow(name: []const u8) bool {
     const parts = [_][]const u8{
         "allocation failures",          "never answers",
         "slow to answer",               "store under load",
         "a job's own network",          "stay under the limit on their parent",
         "forks all through the ladder", "a container job's ports",
+        // The live feed's, which first fill a peer that reads nothing, until a send waits 5 s.
+        "a peer that reads nothing",    "drops the feed",
+        // The native cancel-point sweeps, a minute each where native tests run beside each other.
+        "at the end of any phase",      "job B cannot reach A's socket",
     };
     for (parts) |part| {
         if (std.mem.indexOf(u8, name, part) != null) return true;
@@ -308,6 +317,11 @@ pub fn main(init: std.process.Init) !u8 {
                 try (if (serial(name, root)) &alone else &free).append(arena, @intCast(i));
         }
     }
+    // Longest first, by what the last run here measured: the run ends with its last test, and a
+    // long one that starts late makes the others wait for it. A test it did not see keeps its place.
+    const last_ms = loadTimes(arena, io, times_path);
+    longestFirst(names, free.items, last_ms);
+    longestFirst(names, alone.items, last_ms);
     var run: Run = .{
         .io = io,
         .gpa = std.heap.smp_allocator,
@@ -339,6 +353,7 @@ pub fn main(init: std.process.Init) !u8 {
     run.done.store(true, .release);
     watcher.join();
     leakCheck(arena, &run, tmp_path, kept, .all);
+    saveTimes(arena, io, times_path, &run, last_ms);
 
     const failed = run.failed.load(.monotonic);
     const took = started.durationTo(Io.Clock.awake.now(io));
@@ -348,6 +363,102 @@ pub fn main(init: std.process.Init) !u8 {
         run.passed.load(.monotonic), run.skipped.load(.monotonic), failed, shards, seconds,
     });
     return if (failed == 0) 0 else 1;
+}
+
+/// Where each test's time is kept between runs, for `longestFirst`: in the build's cache, never
+/// committed, so it is this machine's own and corrects itself every run. Without it (an empty
+/// cache, CI's hosted runners) the order is `slow`'s.
+const times_path = ".zig-cache/test-times";
+
+/// A test's time, in milliseconds, by name, as `saveTimes` wrote them: a line each, `<ms> <name>`.
+/// Empty when there is no file or it cannot be read; a line that does not parse is passed over.
+fn loadTimes(arena: std.mem.Allocator, io: Io, path: []const u8) std.StringHashMapUnmanaged(u32) {
+    var times: std.StringHashMapUnmanaged(u32) = .empty;
+    const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 << 20)) catch return times;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const space = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+        const ms = std.fmt.parseUnsigned(u32, line[0..space], 10) catch continue;
+        times.put(arena, line[space + 1 ..], ms) catch return times;
+    }
+    return times;
+}
+
+/// Sorts `order` (indexes into `names`) by the time each took last (`last_ms`), longest first; a
+/// test with no time keeps its place after those with one, so `slow`'s order stands for them.
+fn longestFirst(names: []const []const u8, order: []u32, last_ms: std.StringHashMapUnmanaged(u32)) void {
+    const Ctx = struct {
+        names: []const []const u8,
+        last_ms: std.StringHashMapUnmanaged(u32),
+        fn longer(c: @This(), a: u32, b: u32) bool {
+            const ta = c.last_ms.get(c.names[a]) orelse return false;
+            const tb = c.last_ms.get(c.names[b]) orelse return true;
+            return ta > tb;
+        }
+    };
+    std.mem.sort(u32, order, Ctx{ .names = names, .last_ms = last_ms }, Ctx.longer);
+}
+
+/// Writes each test's time for the next run's `longestFirst`: this run's, and the earlier ones of
+/// tests it did not run (a part, a filter). Through a file of its own, renamed over the old, so that
+/// two runs at once never leave half a file. Best effort: a file that cannot be written only leaves
+/// the next run in `slow`'s order.
+fn saveTimes(
+    arena: std.mem.Allocator,
+    io: Io,
+    path: []const u8,
+    run: *const Run,
+    last_ms: std.StringHashMapUnmanaged(u32),
+) void {
+    var times = last_ms.clone(arena) catch return;
+    for (run.names, run.took_ns, run.began_ns) |name, ns, began| {
+        if (began == 0) continue; // not run here
+        if (std.mem.indexOfScalar(u8, name, '\n') != null) continue;
+        const ms: u32 = @intCast(@min(ns / std.time.ns_per_ms, std.math.maxInt(u32)));
+        times.put(arena, name, ms) catch return;
+    }
+    var text: std.ArrayList(u8) = .empty;
+    var it = times.iterator();
+    while (it.next()) |e| text.print(arena, "{d} {s}\n", .{ e.value_ptr.*, e.key_ptr.* }) catch return;
+    var random: [8]u8 = undefined;
+    io.random(&random);
+    const tmp = std.fmt.allocPrint(arena, "{s}.{x}", .{ path, random }) catch return;
+    const cwd = Io.Dir.cwd();
+    cwd.writeFile(io, .{ .sub_path = tmp, .data = text.items, .flags = .{ .exclusive = true } }) catch return;
+    cwd.rename(tmp, cwd, path, io) catch cwd.deleteFile(io, tmp) catch {};
+}
+
+test "the times of one run order the next, longest first, and the tests it did not see keep their place" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/times", .{tmp.sub_path});
+    const names = [_][]const u8{ "quick", "new slow", "long", "new", "longest" };
+    // No file yet: no times, and the order stays.
+    var last = loadTimes(arena, io, path);
+    try std.testing.expectEqual(@as(u32, 0), last.count());
+    // A run of all but the two new ones; and an earlier time of a test since gone, which is kept.
+    var run = try testRun(arena);
+    run.names = &names;
+    run.took_ns = try arena.dupe(u64, &.{ 5 * std.time.ns_per_ms, 0, 900 * std.time.ns_per_ms, 0, 3 * std.time.ns_per_s });
+    run.began_ns = try arena.dupe(i128, &.{ 1, 0, 1, 0, 1 });
+    try last.put(arena, "gone", 7);
+    saveTimes(arena, io, path, &run, last);
+    last = loadTimes(arena, io, path);
+    try std.testing.expectEqual(@as(u32, 4), last.count());
+    try std.testing.expectEqual(@as(?u32, 3000), last.get("longest"));
+    try std.testing.expectEqual(@as(?u32, 7), last.get("gone"));
+    var order = [_]u32{ 1, 0, 2, 3, 4 };
+    longestFirst(&names, &order, last);
+    try std.testing.expectEqualSlices(u32, &.{ 4, 2, 0, 1, 3 }, &order);
+    // A line that does not parse is passed over; the rest are read.
+    try tmp.dir.writeFile(io, .{ .sub_path = "times", .data = "12 long\nnot a time\n\n40x quick\n" });
+    last = loadTimes(arena, io, path);
+    try std.testing.expectEqual(@as(u32, 1), last.count());
+    try std.testing.expectEqual(@as(?u32, 12), last.get("long"));
 }
 
 /// Which of `names` are in `part` (all of them without one): the heavy ones to the part with the
@@ -521,7 +632,11 @@ fn partOf(environ_map: *const std.process.Environ.Map) !?Part {
     return error.InvalidPart;
 }
 
-/// ZIG_TEST_SHARDS, or the cores this process may use.
+/// ZIG_TEST_SHARDS, or the cores this process may use. Twice as many were faster (on 4 cores of an
+/// arm64 VM, native tests skipped: 27 s with 4 shards, 15 s with 8; on 4 x86_64 CPUs with them,
+/// rootless: 88 s and 56 s), but native tests fail beside so many: the step cache's (a layer
+/// missed that the test takes as durable) in 2 runs of 10, and on main a forked step's cancel in
+/// 1 of 4. Measured 2026-12-14; none failed with as many shards as cores.
 fn shardCount(environ_map: *const std.process.Environ.Map) !usize {
     if (environ_map.get("ZIG_TEST_SHARDS")) |text| {
         const n = std.fmt.parseUnsigned(usize, text, 10) catch 0;
