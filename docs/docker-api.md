@@ -309,20 +309,118 @@ later choice.
 
 ### 5. BuildKit and buildx
 
-**Endpoints:** `/session` and `/grpc`, which hijack the connection for HTTP/2 and BuildKit's gRPC
-control API. `docker/build-push-action` always uses buildx, so this is the stage that serves the
+**Endpoints:** `/session` and `/grpc`, which hijack the connection for HTTP/2 (h2c) and BuildKit's
+gRPC APIs. `docker/build-push-action` always uses buildx, so this is the stage that serves the
 most common real-world build.
 
-**Served by:** the same builder, behind BuildKit's protocol. There is a head start in git history.
-The Dagger engine is built on BuildKit, and the runner answered that engine's session the way
-buildx's would need answering: an HTTP/1.1 upgrade, then gRPC over HTTP/2. That code lives in
-`engine.zig` (its `h2` part) and `hpack.zig`, an HPACK decoder (RFC 7541) with a fuzz target and a
-differential test against a reference implementation. Both go with the Dagger code (#727's
-follow-up), so this stage starts by restoring them as a server of the runner's own. The network
-library (zr-net) is a client and speaks HTTP/1.1 only, so it is no help here.
+#### What buildx sends (captured)
 
-**What it shows:** what BuildKit adds over the classic builder: sessions, a build graph, and
-content streamed on demand.
+A real buildx (0.30.1, Ubuntu's `docker-buildx`) was run against Docker 29.1.3 through a proxy
+that recorded every byte, then decoded (HTTP/1.1, HTTP/2 frames, HPACK, gRPC messages). The
+default builder uses buildx's `docker` driver: it talks to the daemon's socket, nothing else.
+
+`docker buildx version` sends nothing. `docker buildx inspect` (with or without `--bootstrap`) and
+`docker buildx ls`, which `docker/setup-buildx-action` runs:
+
+1. `HEAD /_ping`, `GET /version`.
+2. `POST /grpc` with `Connection: Upgrade`, `Upgrade: h2c`, an empty body. The daemon answers
+   `101 Switching Protocols` and its HTTP/2 SETTINGS; the client then sends HTTP/2's preface. The
+   daemon is the gRPC **server** on this connection.
+3. `moby.buildkit.v1.Control/ListWorkers` (the worker's id, labels, platforms, GC policy) and
+   `Control/Info` (BuildKit's version).
+
+`docker buildx build --load -t x --build-arg ... --label ... --iidfile f --metadata-file m .`:
+
+1. `/_ping`, `/version`, `/info`, and `/grpc` (`ListWorkers`), as above.
+2. `POST /session`, also upgraded to h2c, with `X-Docker-Expose-Session-Uuid` (the session's id),
+   `X-Docker-Expose-Session-Sharedkey`, and one `X-Docker-Expose-Session-Grpc-Method` header for
+   each method the client serves. Here the roles turn: the **client** is the gRPC server, and the
+   daemon calls it. It serves `FileSync/DiffCopy` and `TarStream`, `Auth/Credentials`,
+   `FetchToken`, `GetTokenAuthority`, `VerifyTokenAuthority`, `Secrets/GetSecret`,
+   `SSH/CheckAgent` and `ForwardAgent`, and gRPC health.
+3. On `/grpc`, a probe build: `Control/Status` and `Control/Solve` (a build id, the session,
+   `Internal: true`, no frontend), then `LLBBridge/Ping` (the gateway's capabilities, sent with
+   header `buildkit-controlapi-buildid`) and an empty `LLBBridge/Return`.
+4. The build itself, on the same connection:
+   - `Control/Status(ref)`: a server stream of `StatusResponse` (vertexes, their progress
+     statuses, logs) until the build ends.
+   - `Control/Solve`: the ref, the session, **no frontend** (`Frontend: ""`), the frontend
+     attributes (`filename`, `build-arg:NAME`, `label:NAME`, `target`, `platform`,
+     `image-resolve-mode`, `attest:provenance`), and the exporters: type `moby` with `name`
+     (comma-separated tags) and, for `--push`, `push=true`. Its answer comes when the build and
+     export end: `containerimage.digest`, `containerimage.descriptor` (base64 JSON) and
+     `image.name`, from which buildx writes `--iidfile` and `--metadata-file`. A failure is a gRPC
+     status 2 with the message, which buildx prints as `ERROR: failed to build: ...`.
+   - `LLBBridge/Ping`, then `LLBBridge/Solve` with frontend **`dockerfile.v0`** and the same
+     options: the gateway. buildx runs its build as a gateway client (`client.Build`), so the
+     Dockerfile frontend is asked for by name and runs on the server. The answer is a result: a
+     ref id, metadata (`containerimage.config`, `refs.platforms`), and the LLB definition the
+     frontend made, which buildx only hands back.
+   - `LLBBridge/Return` with that result. Then the server exports it and answers the `Solve`.
+5. While the frontend runs, the daemon calls the client over `/session`:
+   - `FileSync/DiffCopy` with headers `dir-name: dockerfile` and `followpaths: Dockerfile`, for
+     the Dockerfile; then `dir-name: context` with `followpaths: .dockerignore`; then the context
+     with `exclude-patterns` (the `.dockerignore`, applied by the client) and `followpaths` (what
+     the Dockerfile's `COPY`s name). DiffCopy is fsutil's packet stream: the client sends a
+     `STAT` per file and an empty one; the server sends `REQ` for the files it wants by index;
+     the client sends each as `DATA` packets and an empty one; then `FIN` both ways.
+   - `Auth/GetTokenAuthority` and `Auth/FetchToken` for a pull of the base image (the client's
+     `docker login`); `Auth/Credentials` for a push.
+6. After the build, for `--metadata-file`'s provenance: `Control/ListenBuildHistory`, first with
+   ref `buildx-test-history-api-feature` to learn whether the history API exists, then
+   containerd's `Content/Info` and `Content/Read` for the provenance blob. Last,
+   `opentelemetry.proto.collector.trace.v1.TraceService/Export`, buildx's own traces.
+
+**The hypothesis holds, by another route.** No LLB is evaluated by the server, ever: buildx names
+`dockerfile.v0` and never sends a definition of its own. The route is the gateway
+(`LLBBridge/Solve` then `Return`) under a `Control/Solve` that carries the exporters, not a
+`Control/Solve` with the frontend in it. So the runner can serve buildx with its own builder:
+
+| RPC | The runner's answer |
+|---|---|
+| `Control/ListWorkers`, `Control/Info` | one worker, this machine's platform; a version string |
+| `Control/Status` | the build's steps as vertexes, their output as logs, until it ends |
+| `Control/Solve` | waits for its gateway's `Return`, then exports; answers the digest and name |
+| `LLBBridge/Ping` | the capabilities buildx checks |
+| `LLBBridge/Solve` (`dockerfile.v0`) | pulls the Dockerfile and context through the session's `DiffCopy`, builds with `dockerfile.zig`; answers a ref of its own, with the image config |
+| `LLBBridge/Return` | the result to export |
+| `Control/ListenBuildHistory` | `Unimplemented`: buildx probes for it, and skips provenance without it |
+| anything else (`Content/*`, `TraceService/Export`, ...) | `Unimplemented`, at once |
+
+On `/session` the runner is the HTTP/2 and gRPC **client**: `DiffCopy` for the Dockerfile and the
+context, and `Auth/Credentials` for a push's or pull's credentials.
+
+#### The `docker-container` driver
+
+`docker/setup-buildx-action` creates a builder with the `docker-container` driver by default. The
+capture of `docker buildx create --driver docker-container --bootstrap` and a build on it:
+
+- a probe container (`Entrypoint: ["/bin/true"]`, `NetworkMode: none`, a GPU device request);
+- `POST /images/create` of `moby/buildkit:buildx-stable-1`;
+- `POST /containers/create?name=buildx_buildkit_<name>0`, **privileged**, with a named volume
+  at `/var/lib/buildkit` and a restart policy;
+- `PUT /containers/<name>/archive?path=/etc` (BuildKit's config), then `start`;
+- `POST /containers/<name>/exec` of `buildctl debug workers` (readiness), then of
+  `buildctl dial-stdio`, hijacked (`Upgrade: tcp`): the exec's stdin and stdout carry raw HTTP/2,
+  the same Control and LLBBridge calls as above;
+- the session goes inside gRPC, as `Control/Session`: HTTP/2 frames tunnelled in a bidirectional
+  gRPC stream, not `/session`;
+- `--load` exports a Docker tarball through the session and sends it to `POST /images/load`.
+
+Stage 2 cannot run this, and should not: a privileged container, volumes, `exec`, and a real
+`buildkitd`, which needs nested user namespaces or privileges a step never has. The options are a
+decision for the user (recorded under the open questions).
+
+**Served by:** the same builder, behind BuildKit's protocol. The head start is in git history:
+`engine.zig`'s `h2` part (a server that answered the Dagger engine's health checks) and
+`hpack.zig`, an HPACK decoder (RFC 7541) with a fuzz target and a differential test, removed in
+#727's follow-up (last at 88024c6f). This stage restores them as a server of the runner's own and
+adds what they lacked: flow control, concurrent streams, a client side for `/session`, and gRPC.
+The network library (zr-net) is a client and speaks HTTP/1.1 only, so it is no help here.
+
+**What it shows:** what BuildKit adds over the classic builder: sessions, in which the server
+calls the client for files and credentials; a gateway, through which a frontend is named rather
+than run by the client; and a build's progress as a stream of vertexes.
 
 ## Decisions carried from #448, updated for native-only
 
@@ -369,6 +467,12 @@ Every endpoint that builds or starts a container gives a step more reach. The ru
   the action path.
 
 ## Open questions
+
+- **buildx's `docker-container` driver** (stage 5). `setup-buildx-action` uses it by default.
+  Either workflows set `driver: docker` (a clear error at `buildx create` says so), or the API
+  stands in for the builder's container: it recognises `moby/buildkit` containers named
+  `buildx_buildkit_*`, runs none, answers `buildctl debug workers`, connects `buildctl dial-stdio`
+  to its own BuildKit server, and serves `Control/Session`'s tunnel and `/images/load`.
 
 - **Default on?** Should `RUNNER_NATIVE_DOCKER_API` become the default once build and run work,
   since GitHub's runners have Docker by default?
