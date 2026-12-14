@@ -169,3 +169,94 @@ against a 64 Kibit table of the first two bytes any mask can start with (`Set.ne
 the trie. Over 2.4 MB of text with no secret in it: 958 MB/s with 5 secrets (50 masks), 937 with
 20, 641 with 100, against 104-200 MB/s before, and faster than Rust's `aho-corasick` (359 MB/s with
 20). A step that logs 10 MB spends about 11 ms masking it.
+
+## CPU features, the network library's build, PGO and BOLT
+
+*2026-12-14, main after a8050fc2.* Four ways to make the release binaries faster without changing
+their code, measured on two machines, none of them razorbill:
+
+- **x86_64**: zr-test2, a KVM guest with 4 vCPUs of a Ryzen 5 PRO 4650U (Zen 2: SHA-NI, AVX2),
+  Ubuntu 26.04. Its host was running other benchmarks in another guest at the time.
+- **aarch64**: an OrbStack Linux guest on an Apple Silicon Mac, 9 CPUs (SHA-2, SHA-512), shared
+  with other work.
+
+The harnesses: `runner/tools/hotbench.sh` (the hot paths of `tools/hotbench.zig`: expressions,
+YAML, the hashFiles() glob, secret masking, SHA-256 of 32 MiB with std's and with the runner's own,
+and a 376-390 MB layer, the Zig toolchain's tar, decoded from zstd `-3` and gzip `-6`) and
+`runner/tools/netbench.sh` (the HTTP client through its C ABI over TLS 1.3 on loopback,
+`rust/zr-net/examples/netbench.rs`, against a server process that is always the baseline build).
+Builds alternate run by run; 110 rounds per hot path and 50 per network benchmark, per build.
+
+### CPU features
+
+The release is built for the baseline CPU. std's SHA-256 picks its instructions at compile time,
+so a baseline build of it is slow; the runner's own (`src/sha256.zig`) asks the CPU at the first
+hash and is what the store, the layer path, hashFiles() and the tool trees use.
+
+| SHA-256 | x86_64 baseline | `-Dcpu=x86_64_v3` | `-Dcpu=native` | aarch64 baseline | `-Dcpu=cortex_a76` | `-Dcpu=native` |
+| --- | --- | --- | --- | --- | --- | --- |
+| std's | 306 MB/s | 315 MB/s | 1,685 MB/s | 224 MB/s | 2,211 MB/s | 2,163 MB/s |
+| the runner's | **1,778 MB/s** | 1,684 MB/s | 1,684 MB/s | **2,167 MB/s** | 2,188 MB/s | 2,155 MB/s |
+
+Every other hot path changed by under 5% either way (expressions, YAML, glob, masking: -4.9% to
++3.5%; libzstd and zlib-ng, whose arch files are fixed at SSE2 and NEON: -3.4% to +2.2%).
+**A CPU-specific build gains nothing the baseline build does not already have**: the runner's
+dispatch gives the baseline binary the SHA instructions, and nothing else is bound by what a newer
+CPU adds. rustls's crypto (ring) detects the CPU at run time too (CPUID on x86_64, `AT_HWCAP` on
+aarch64): the client decrypts at 1.5-2.4 GB/s, which only AES and carry-less multiply instructions
+reach.
+
+### The network library's build
+
+Median change from today's build (`opt-level = "s"`, musl's malloc), wall time / the client's CPU.
+A minus is faster. Today's build, x86_64 and aarch64: 400 kept-connection 1 KiB GETs in 28.7 and
+10.2 ms, 40 GETs on new connections in 23.7 and 15.1 ms, 256 MiB down in 177 and 112 ms, 128 MiB up
+in 89 and 62 ms, 16 concurrent 2 MiB GETs in 23 and 11 ms.
+
+| x86_64 | `opt-level` 2 | `opt-level` 3 | mimalloc | Zig's `smp_allocator` | PGO, `"s"` | PGO, 3 |
+| --- | --- | --- | --- | --- | --- | --- |
+| small GETs | -6.1 / -6.5% | -6.5 / -7.7% | +1.4 / +4.0% | -0.8 / +0.3% | -12.4 / -16.2% | -7.8 / -6.5% |
+| new connections | +0.2 / -0.6% | +5.4 / +4.4% | +7.4 / +10.3% | +1.2 / +0.6% | -5.3 / -11.1% | +3.4 / -0.6% |
+| download | -2.2 / -2.9% | -1.9 / -1.4% | -2.2 / -2.3% | -0.9 / -1.2% | -0.1 / -0.8% | +0.4 / +0.4% |
+| upload | +10.2 / +8.2% | -1.2 / +3.2% | -3.1 / -3.0% | +1.4 / +3.6% | +5.9 / -0.8% | +5.6 / +2.6% |
+| concurrent | -3.1 / -2.7% | +0.6 / -1.1% | -12.4 / -8.1% | -4.6 / -4.0% | -2.6 / -2.0% | +0.8 / +1.3% |
+
+| aarch64 | `opt-level` 2 | `opt-level` 3 | mimalloc | Zig's `smp_allocator` |
+| --- | --- | --- | --- | --- |
+| small GETs | -3.6 / -7.3% | -3.3 / -6.6% | +5.0 / +5.7% | +1.0 / +0.1% |
+| new connections | -1.2 / -3.0% | -2.6 / -5.2% | +2.7 / +2.9% | +2.4 / +2.4% |
+| download | -0.3 / -0.4% | +1.4 / +0.1% | -2.8 / -0.9% | -0.5 / -0.4% |
+| upload | -0.8 / 0.0% | 0.0 / -1.8% | -15.1 / -10.7% | +3.9 / +1.7% |
+| concurrent | +5.1 / +0.4% | +1.9 / -0.6% | -7.1 / -8.1% | 0.0 / -1.3% |
+
+The upload's quartiles span 15-25% on x86_64, so its changes there are noise. The runner's x86_64
+binary grows by 188 KB (+2.9%) with `opt-level` 2 and 225 KB (+3.5%) with 3.
+
+- **`opt-level` 2 or 3** saves 3-7% of the CPU of a small request, a few microseconds of one that
+  costs 26-72 µs, and nothing on bulk transfers, where ring's assembly does the work. Not worth
+  3% of the binary: it stays `"s"`.
+- **mimalloc** (MIT, built by `zig cc` with its own C) is faster with large blocks in flight
+  (uploads, concurrent downloads) and slower for small requests and handshakes. Mixed, and a C
+  dependency more: not taken. **Zig's `smp_allocator`**, through a C ABI function the runner would
+  export, changed nothing measurable; it would also fold Rust's heap into Zig's accounting
+  (`zr_net_heap_bytes`). Not taken. musl's malloc stays, with `alloc.rs`'s cache of large blocks.
+- **PGO** (below) is the one that pays on small requests.
+
+### PGO and BOLT
+
+**Rust PGO works with the pinned toolchain**: `llvm-profdata` from the `llvm-tools` component of
+the same release (LLVM 23.1.1, `channel-rust-1.99.1.toml`) and `libprofiler_builtins` in the musl
+targets' std. The one snag is `zig cc` refusing rustc's `-u __llvm_profile_runtime` for an
+executable (a wrapper passing `-Wl,-u,...` fixed it); for the runner the archive is linked by Zig,
+which would need the symbol forced undefined in `build.zig`. Trained and measured on the same
+benchmark (so the best case), PGO cut 12% off small requests and 5% off handshakes on x86_64, and
+grew the example binary by 410 KB (+21%). Taking it means a profile from a real workload kept with
+the source, regenerated when the code or Rust moves, and a stale one silently costs the gain:
+not taken for now. Zig 0.17 has no PGO for Zig code.
+
+**BOLT runs on the runner's static PIE**: Zig 0.17 links with `--emit-relocs`
+(`link_emit_relocs`), and Ubuntu's `llvm-bolt` 21 rewrites the binary, which runs. But it needs a
+profile of taken branches (LBR, or Arm's BRBE or SPE), which neither guest has; from plain
+samples (`perf2bolt -nl`) its layout made the branchy paths slower (expressions +5.9%, YAML +15%,
+glob +13%, masking +14%; the SHA and the decoders unchanged). Not feasible without an LBR-capable
+machine to profile on, and the release is built on CI's.
