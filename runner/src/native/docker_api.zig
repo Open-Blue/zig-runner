@@ -3968,10 +3968,13 @@ const FakeRun = struct {
             r.table.output(r.c, .stdout, std.fmt.bufPrint(&buf, "got signal {d}\n", .{v}) catch "");
             code = 128 + @as(i32, @intCast(v));
         }
-        // Its control is dropped by the finish: only then is what it signals gone.
+        // Its control is dropped by the finish: only then is what it signals gone. The run is
+        // counted until `runEnded`, its last call, so the test's end waits for this cleanup.
+        const table = r.table;
         r.table.finish(r.c, code, "", wallMs());
         _ = linux.close(r.efd);
         testing.allocator.destroy(r);
+        table.runEnded();
     }
 };
 
