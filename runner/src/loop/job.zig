@@ -19,6 +19,7 @@ pub const proc_stats = @import("../proc_stats.zig");
 const job_mod = @import("../job.zig");
 const trust = @import("../trust.zig");
 const Evaluator = @import("../steps/Evaluator.zig");
+const expr = @import("../expr.zig");
 const packageCacheScope = @import("../steps/set_up.zig").packageCacheScope;
 const job_steps = @import("../steps.zig");
 const native_reused_note = @import("../steps/JobLog.zig").native_reused_note;
@@ -797,7 +798,8 @@ fn runJobSteps(
 /// that would fail confusingly without them. Null when the job may run.
 pub fn unrunnable(c: Runner, job: job_mod.Job, log: *sink.LogSink) !?job_steps.Result {
     const cfg = c.cfg;
-    const refused = try trust.refusal(c.arena, cfg.trusted_refs, cfg.trusted_events, job.github);
+    const refused = try trust.refusal(c.arena, cfg.trusted_refs, cfg.trusted_events, job.github) orelse
+        if (cfg.refuse_forks) try forkRefusal(c.arena, job) else null;
     if (refused) |why| try logfmt.line(c.err, .warn, "job_refused", "job={d} why={f}", .{ job.check_run_id, logfmt.q(why) });
     const unsupported: ?[]const u8 = refused orelse job.container_error orelse job.services_error;
     const why = unsupported orelse return null;
@@ -806,6 +808,19 @@ pub fn unrunnable(c: Runner, job: job_mod.Job, log: *sink.LogSink) !?job_steps.R
     if (c.gate) |gate| gate.replayed();
     try log.append(job.check_run_id, 0, .stderr, why);
     return try failedInSetUp(c.arena, job.steps.len);
+}
+
+/// Why the job is refused as a fork's code (`RUNNER_REFUSE_FORKS`, `trust.forkRefusal`), or null:
+/// its head repository read from the event GitHub wrote into the job, which the workflow cannot
+/// change. A job whose event cannot be read has no head, and is refused if its event needs one.
+fn forkRefusal(arena: Allocator, job: job_mod.Job) Allocator.Error!?[]const u8 {
+    const path = trust.headRepositoryPath(job.github.event_name) orelse return null;
+    const head: []const u8 = head: {
+        const ev = Evaluator.init(arena, &job) catch break :head "";
+        const ctxs = [_]expr.Value.Entry{.{ .key = "github", .value = ev.github }};
+        break :head expr.evalString(arena, path, .{ .contexts = &ctxs }) catch "";
+    };
+    return trust.forkRefusal(arena, job.github, head);
 }
 
 /// The steps of a job that may run, on the backend the runner is set up for, told to `observer` as
@@ -964,6 +979,73 @@ test "the gate learns a job in its trust scope, and not at all from one the runn
     try std.testing.expect(gate.ended() == null);
     try std.testing.expectEqual(@as(usize, 0), pool.learned.len);
     try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), pool.slots[0].started_ms);
+}
+
+test "RUNNER_REFUSE_FORKS: a fork's pull request fails in Set up job, the repository's own runs" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var out_buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var stdout_log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
+    var err_buf: [1024]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    // A pre-prod's gate: every ref, pull requests and the merge queue.
+    var cfg: Config = .{
+        .gh_token = "",
+        .scope = undefined,
+        .trusted_refs = "*",
+        .trusted_events = "pull_request,merge_group",
+        .refuse_forks = true,
+    };
+    const c = testRunner(arena, &stdout_log, &err, &cfg);
+    var job: job_mod.Job = .{
+        .plan_id = "p",
+        .job_id = "j",
+        .job_token = "t",
+        .check_run_id = 7,
+        .secrets = &.{},
+        .steps = &.{},
+        .github = .{
+            .repository = "o/r",
+            .ref = "refs/pull/7/merge",
+            .event_name = "pull_request",
+            .workflow_ref = "o/r/.github/workflows/ci.yml@refs/pull/7/merge",
+        },
+    };
+    const head =
+        \\{{"github":{{"t":2,"d":[{{"k":"event","v":{{"t":2,"d":[{{"k":"pull_request","v":{{"t":2,"d":[
+        \\{{"k":"head","v":{{"t":2,"d":[{{"k":"repo","v":{{"t":2,"d":[{{"k":"full_name","v":"{s}"}}]}}}}]}}}}]}}}}]}}}}]}}}}
+    ;
+    const own = try std.fmt.allocPrint(arena, head, .{"o/r"});
+    const fork = try std.fmt.allocPrint(arena, head, .{"someone/r"});
+    var log: sink.LogSink = .{ .collect = .{ .arena = arena, .io = std.testing.io, .inner = &stdout_log } };
+
+    // The repository's own branch: nothing refuses it.
+    job.context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena, own, .{});
+    try std.testing.expectEqual(null, try unrunnable(c, job, &log));
+    // A merge group names no head: its code is the repository's.
+    var queue = job;
+    queue.github.event_name = "merge_group";
+    queue.github.ref = "refs/heads/gh-readonly-queue/main/pr-7-0123";
+    queue.context_data = .null;
+    try std.testing.expectEqual(null, try unrunnable(c, queue, &log));
+
+    // A fork's, and a pull request whose head is missing (a deleted fork): failed in set-up, the
+    // reason in the job's log.
+    job.context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena, fork, .{});
+    try std.testing.expect((try unrunnable(c, job, &log)).?.set_up_failed);
+    var orphan = job;
+    orphan.context_data = .null;
+    try std.testing.expect((try unrunnable(c, orphan, &log)).?.set_up_failed);
+    const lines = log.collect.collected(arena);
+    try std.testing.expectEqual(@as(usize, 2), lines.len);
+    try std.testing.expect(std.mem.indexOf(u8, lines[0].text, "comes from 'someone/r', not 'o/r'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines[1].text, "does not say which repository") != null);
+
+    // Off (the default), the fork's job passes this gate: the trust lists alone decide.
+    cfg.refuse_forks = false;
+    try std.testing.expectEqual(null, try unrunnable(c, job, &log));
 }
 
 test "a job failed before its steps fails in Set up job" {
