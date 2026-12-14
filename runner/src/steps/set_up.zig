@@ -108,13 +108,6 @@ pub fn zigLocalCacheEnv(as_runner: bool, max_mb: u32) []const u8 {
         "/root/.cache/zig-local/current";
 }
 
-/// CARGO_TARGET_DIR with `cargo_target_cache`: a directory of Zig's local cache's volume, so cargo's
-/// compiled output is kept in exactly the jobs that keep Zig's, is counted in its size and rolls
-/// with its generations (Zig ignores a directory it does not know).
-pub fn cargoTargetDir(arena: Allocator, as_runner: bool, max_mb: u32) ![]const u8 {
-    return std.mem.concat(arena, u8, &.{ zigLocalCacheEnv(as_runner, max_mb), "/cargo-target" });
-}
-
 /// Keeps Zig's local cache under a limit without ever removing part of one (an `h/` manifest
 /// whose `o/` outputs are gone breaks a Zig cache for good): the cache lives in `gen-<N>` and
 /// `current` links to it. Past the limit the next job starts `gen-<N+1>` and moves the link
@@ -158,21 +151,35 @@ pub const zig_local_roll_script =
     \\readlink current
 ;
 
-/// The generation the roll script printed (`gen-<N>`, `current`'s target), or null.
-pub fn generationOf(printed: []const u8) ?[]const u8 {
-    const name = std.mem.trim(u8, printed, " \t\r\n");
-    if (!std.mem.startsWith(u8, name, "gen-") or name.len == 4) return null;
-    for (name[4..]) |c| if (!std.ascii.isDigit(c)) return null;
-    return name;
+/// A cargo target directory's place in the workspace (`Backend.takeCargoTargets`) as the name of
+/// its entry in a slot of the cargo target cache, `/` written `%`; null for a path the cache does
+/// not keep. Only plain relative paths are kept: letters, digits, `.`, `-` and `_`, no part that
+/// starts with a dot (so no `.`, `..` or `.git`), at most 8 parts and 200 bytes. What a job's
+/// workspace holds is the job's choice, and the name comes back as a path the runner makes
+/// directories along (`cargoTargetPath`).
+pub fn cargoTargetName(arena: Allocator, rel: []const u8) !?[]const u8 {
+    if (rel.len == 0 or rel.len > 200) return null;
+    var parts: u32 = 0;
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |part| {
+        parts += 1;
+        if (part.len == 0 or part[0] == '.' or parts > 8) return null;
+        for (part) |c|
+            if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '-' or c == '_')) return null;
+    }
+    const out = try arena.dupe(u8, rel);
+    std.mem.replaceScalar(u8, out, '/', '%');
+    return out;
 }
 
-/// CARGO_TARGET_DIR in the generation `gen` of Zig's local cache that the job resolved at its
-/// start (`generationOf`), or through `current` when it did not resolve one. Cargo resolves its
-/// target directory on every file operation, where Zig opens its cache once, so a path through
-/// `current` would follow a roll that another job starts while this one's cargo runs.
-pub fn cargoTargetIn(arena: Allocator, as_runner: bool, max_mb: u32, gen: ?[]const u8) ![]const u8 {
-    const g = gen orelse return cargoTargetDir(arena, as_runner, max_mb);
-    return std.mem.concat(arena, u8, &.{ zigLocalCacheDir(as_runner), "/", g, "/cargo-target" });
+/// The workspace path a slot's entry `name` stands for (`cargoTargetName` undone), or null for a
+/// name `cargoTargetName` never makes: whatever is in the slot is checked again.
+pub fn cargoTargetPath(arena: Allocator, name: []const u8) !?[]const u8 {
+    const rel = try arena.dupe(u8, name);
+    std.mem.replaceScalar(u8, rel, '%', '/');
+    const again = try cargoTargetName(arena, rel) orelse return null;
+    if (!std.mem.eql(u8, again, name)) return null;
+    return rel;
 }
 
 /// Fills the `builtin.zig` volume (`zigBuiltinDir`) with what the seed has in its own `b/`, which
@@ -723,6 +730,21 @@ test "a repo-scope Zig job mounts cargo's crate caches (a Zig build may run carg
         try std.testing.expect(cachesUsedIn(testJob(&cargo), true)[i]);
         try std.testing.expect(cachesUsedIn(testJob(&cargo), false)[i]);
         try std.testing.expect(!cachesUsedIn(testJob(&plain), true)[i]);
+    }
+}
+
+test "cargoTargetName: plain relative paths only, and back" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    try std.testing.expectEqualStrings("target", (try cargoTargetName(arena, "target")).?);
+    try std.testing.expectEqualStrings("runner%rust%target", (try cargoTargetName(arena, "runner/rust/target")).?);
+    try std.testing.expectEqualStrings("runner/rust/target", (try cargoTargetPath(arena, "runner%rust%target")).?);
+    for ([_][]const u8{ "", "/target", "target/", "a//target", "../target", "a/../target", ".git/x", "a/.hidden", "a b", "a%b", "a\nb", "1/2/3/4/5/6/7/8/9" }) |bad| {
+        try std.testing.expect(try cargoTargetName(arena, bad) == null);
+    }
+    for ([_][]const u8{ "", "%target", "a%%b", "..", ".x", "a/b", "a\x00" }) |bad| {
+        try std.testing.expect(try cargoTargetPath(arena, bad) == null);
     }
 }
 

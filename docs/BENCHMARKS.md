@@ -71,6 +71,23 @@ per Zig version per global cache. CI's tests and the release builds therefore ca
 directly with `build.zig`'s module graph (`zig-test.sh`, `build-binaries.sh`): 14.5 s cold against
 118.7 s through `zig build`.
 
+## Cargo and Zig caches between jobs
+
+*2026-12-14, native.* This repository's CI job on a new commit (so the step cache replays nothing
+after the checkout), median of 5, with Zig's local cache (`RUNNER_ZIG_LOCAL_CACHE`) and cargo's
+target directories (`RUNNER_CARGO_TARGET_CACHE`) kept between jobs or not:
+
+| Machine | Both off | Zig's local cache only | Both on |
+| --- | --- | --- | --- |
+| kingfisher (Xeon E5-2697 v4, 32 threads) | 102 s | 98 s | 75 s |
+| cowbird VM (6 vCPU) | 107 s | | 87 s |
+
+The cargo target cache is the win: the job's `cargo build` of `zr-net` goes from about 26 s to
+about 1 s, as only what changed is compiled. Measured with the cargo cache's first form, which set
+`CARGO_TARGET_DIR` to a directory of Zig's local cache volume; it now keeps `target/` in the
+workspace, moved in and out of the cache by rename, and turns the step cache off for the job
+(docs/OPERATIONS.md, "Cargo's caches"). Both are on by default since.
+
 ## How many jobs a Pi can run at once
 
 *2026-10-27 to 2026-10-30, v0.14.0 to v0.18.0, Dagger.* A third pool of 6 runners on razorbill, a

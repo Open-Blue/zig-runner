@@ -173,8 +173,8 @@ built leaves the job unseeded, and "Set up job" says which happened.
 Zig's global cache is never shared between jobs: Zig runs what it finds in `o/` without checking
 it, so each job gets its own copy of the seed (or an empty cache), and what it adds is gone when it
 ends. Only the package tarballs (`p/`, which Zig hashes again when it unpacks them) stay in the
-scope's volume. Zig's local cache volume (`RUNNER_ZIG_LOCAL_CACHE`) is kept only for jobs the
-runner vouches for.
+scope's volume. Zig's local cache volume (`RUNNER_ZIG_LOCAL_CACHE`, on by default) is kept only
+for jobs the runner vouches for.
 
 ### Cargo's caches
 
@@ -190,19 +190,37 @@ caches (`repo` or `untrusted`, never across them):
   Cargo checks a `.crate` file's checksum against `Cargo.lock` only when it downloads it; the
   unpacked `src/` it finds later is used unchecked, so the registry stays inside one scope and is
   not shared more widely.
-* `RUNNER_CARGO_TARGET_CACHE=true` (needs `RUNNER_ZIG_LOCAL_CACHE`) sets `CARGO_TARGET_DIR` to
-  `cargo-target/` inside Zig's local cache volume. Cargo's compiled output and build-script binaries
-  run in later jobs without being checked, as Zig's `o/` does, so they have the same scope (only
-  jobs the runner vouches for; an untrusted job's directory is its own and goes with the job), the
-  same size limit (`RUNNER_ZIG_LOCAL_CACHE_MAX_MB`, counted with Zig's) and the same generations
-  (the cache starts over, whole, past the limit). Off by default because `target/` leaves the
-  workspace for jobs that run cargo: a workflow that reads `target/release/...` sets its own
-  `CARGO_TARGET_DIR`, which wins. Cargo locks the directory, so jobs that build at once take turns. With a size limit the
-  path is the generation `current` pointed at when the job started (`.../gen-N/cargo-target`), not
-  `current`: cargo resolves it on every file operation, so a roll another job starts does not move a
-  running job's output.
+* Cargo's target directories (`RUNNER_CARGO_TARGET_CACHE`, on by default; `false` turns it off)
+  are kept for the `repo` scope's jobs that may run cargo: those that name it and those that run
+  Zig. The workspace's `target/` stays a plain directory of the job, where cargo puts it, so a
+  workflow that reads `target/release/foo`, archives `target/`, removes it or runs `cargo clean`
+  does what it does without the cache. `CARGO_TARGET_DIR` is never set, so a workflow's own wins.
+  How: at the job's end the runner looks in the workspace for the directories cargo made (a
+  `CACHEDIR.TAG` and a `.rustc_info.json` in them, at most 6 levels down and 8 of them, so
+  `runner/rust/target` too) and moves each, as the job left it, into the repository's slot of the
+  cache (renames, no copy). The next job finds them back at the same paths, in a layer of its own
+  below the image: cargo then has nothing to compile that did not change (a zig-runner CI job: 26 s
+  of cargo to about 1 s, [BENCHMARKS.md](BENCHMARKS.md#cargo-and-zig-caches-between-jobs)). A
+  target directory first seen in a job under step caching is only noted, and the next job builds
+  it whole.
+  Each job holds a slot of its own (4 per repository, scope and step user), so no other job's
+  build changes its `target/`; a job that finds all 4 held builds in its own workspace. A slot is a
+  cache volume that no step sees, evicted with the others (`RUNNER_NATIVE_VOLUMES_MAX_MB`), and
+  a target directory past `RUNNER_CARGO_TARGET_CACHE_MAX_MB` (4096 by default; 0 for no limit) at
+  a job's end starts over, as cargo never removes what it compiled for older commits. An untrusted
+  job keeps its `target/` in its own workspace, as cargo's compiled output and build scripts run in
+  later jobs unchecked, as Zig's `o/` does. A job with target directories from the cache is not
+  stored in the step cache, as a replayed build would leave `target/` as another commit's job left
+  it; "Set up job" says so.
+  What differs from a job without the cache: `target/` holds what the slot's last job built
+  before this job builds (as after `actions/cache` or a self-hosted runner's kept workspace), so a
+  step that skips the build when `target/release/foo` exists finds an older build. Earlier
+  releases had the option off by default and set `CARGO_TARGET_DIR` to a directory of Zig's local
+  cache volume instead, which took cargo's output out of the workspace; that is gone, and the
+  option no longer needs `RUNNER_ZIG_LOCAL_CACHE`.
 
-`.github/scripts/build-zr-net.sh` (zig-runner's own Rust library) uses both: it keeps cargo's home in
+`.github/scripts/build-zr-net.sh` (zig-runner's own Rust library) uses both: its target
+directory, `runner/rust/target`, is kept as any is; it keeps cargo's home in
 the job's temp directory unless `~/.cargo/registry` is a mount of its own, and builds with
 `--frozen` first when the registry has crates, so a job whose crates.io lookup fails still builds
 from the cache; if a crate is missing it builds again with `--locked` and the network.

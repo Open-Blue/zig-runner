@@ -35,6 +35,10 @@
 //! floor), so one a job has not used for a day can be gone: what a workflow keeps in one must be
 //! something it can make again.
 //!
+//! Cargo's target directories have volumes here too, one per slot (`cargoSlot`), held exclusively
+//! for a job and never bound into a step: the runner moves their contents into the job's layers
+//! and back (`Backend.takeCargoTargets`), so the files keep a layer's canonical ids.
+//!
 //! The Zig cache seed (`Options.zig_seeds`, minisign-verified releases) is a layer, not a volume:
 //! the global cache `zig build --help` leaves, built once per release, architecture and step user
 //! in a sandbox from the release's tarball checked against its pinned sha256
@@ -68,6 +72,7 @@ pub const Options = struct {
     zig_local_cache: bool = false,
     zig_local_cache_max_mb: u32 = 0,
     cargo_target_cache: bool = false,
+    cargo_target_cache_max_mb: u32 = 0,
     zig_seeds: []const config.ZigSeed = &.{},
     zig_seeds_unverified: []const []const u8 = &.{},
     /// "Set up job" checks the tool cache's trees (`tool_trees.zig`).
@@ -83,6 +88,7 @@ pub const Options = struct {
             .zig_local_cache = opts.zig_local_cache,
             .zig_local_cache_max_mb = opts.zig_local_cache_max_mb,
             .cargo_target_cache = opts.cargo_target_cache,
+            .cargo_target_cache_max_mb = opts.cargo_target_cache_max_mb,
             .zig_seeds = opts.zig_seeds,
             .zig_seeds_unverified = opts.zig_seeds_unverified,
             .tool_trees = opts.tool_trees,
@@ -95,8 +101,10 @@ const lock_sh: i32 = 1;
 const lock_ex: i32 = 2;
 const lock_nb: i32 = 4;
 
-/// BuildKit's cache sharing modes.
-pub const Sharing = enum { shared, locked, private };
+/// BuildKit's cache sharing modes, and `lease`: taken exclusive if it is free, else
+/// `error.VolumeBusy` at once, for a volume only the runner reads and writes, never a step
+/// (`cargoSlot`).
+pub const Sharing = enum { shared, locked, private, lease };
 
 /// A volume a job holds: its directory, and the lock that holds it.
 pub const Volume = struct {
@@ -204,6 +212,8 @@ pub fn openWaiting(
             .shared => try waitShared(io, f, wait, dir),
             .locked => if (linux.errno(linux.flock(f.handle, lock_ex)) != .SUCCESS) return error.Locked,
             .private => private = linux.errno(linux.flock(f.handle, lock_ex | lock_nb)) != .SUCCESS,
+            .lease => if (linux.errno(linux.flock(f.handle, lock_ex | lock_nb)) != .SUCCESS)
+                return error.VolumeBusy,
         }
         if (private or Store.sameFile(f, lock_path)) break f;
         f.close(io);
@@ -622,6 +632,9 @@ pub const Plan = struct {
     idle_other: ?linux.fd_t = null,
     /// Zig's local cache volume, when its generations are rolled (`zig_local_cache_max_mb`).
     zig_local_roll: ?[]const u8 = null,
+    /// The job's slot of the repository's cargo target cache (`cargoSlot`), held exclusively for
+    /// the job: its directory, which no step sees.
+    cargo_slot: ?[]const u8 = null,
     /// The volume of the `builtin.zig` files the local cache's manifests name, bound once the
     /// seeds are in (`Backend.seedBuiltin`) because its mount hides the seed's own `b/`.
     zig_builtin: ?sandbox.Spec.Bind = null,
@@ -822,10 +835,6 @@ pub fn plan(
             .name = "ZIG_LOCAL_CACHE_DIR",
             .value = set_up.zigLocalCacheEnv(as_runner, opts.zig_local_cache_max_mb),
         });
-        if (opts.cargo_target_cache) try p.early_env.append(arena, .{
-            .name = "CARGO_TARGET_DIR",
-            .value = try set_up.cargoTargetDir(arena, as_runner, opts.zig_local_cache_max_mb),
-        });
         // Shared only between the jobs the runner vouches for (`set_up.zigLocalShared`): Zig
         // runs what it finds there without checking it.
         if (std.mem.eql(u8, scope, "repo")) {
@@ -866,6 +875,17 @@ pub fn plan(
             "untrusted jobs)");
     }
 
+    // Cargo's target directories, kept for the jobs the runner vouches for and that may run cargo:
+    // those that name it, and Zig jobs (`set_up.cachesUsedIn`). What cargo compiled runs in later
+    // jobs unchecked, as Zig's `o/` does, so an untrusted job's stay in its own workspace.
+    if (opts.cargo_target_cache and std.mem.eql(u8, scope, "repo") and usesCargo(used)) {
+        if (try cargoSlot(arena, io, store, repo_owner, repo_name, scope, as_runner, wait)) |v| {
+            try p.held.append(arena, v);
+            p.cargo_slot = v.dir;
+        } else try p.notes.append(arena, "Cargo target cache: every slot of this repository's " ++
+            "is in use by other jobs; this job builds in its own workspace");
+    }
+
     if (set_up.usesZig(job)) {
         const unverified = if (opts.zig_seeds_unverified.len == 0) "" else try std.fmt.allocPrint(
             arena,
@@ -882,6 +902,44 @@ pub fn plan(
         for (opts.zig_seeds) |seed| try p.seeds.append(arena, try seedFor(arena, store, seed, as_runner));
     }
     return p;
+}
+
+/// How many jobs of one repository, scope and step user keep cargo target directories at once:
+/// each holds a slot of its own (`cargoSlot`), so no job's `target/` changes under it, and a
+/// matrix's jobs each find one their kind left. A job past them builds in its own workspace.
+pub const cargo_slots = 4;
+
+fn usesCargo(used: [set_up.package_cache_dirs.len]bool) bool {
+    for (set_up.package_cache_dirs, used) |d, u|
+        if (u and std.mem.startsWith(u8, d.name, "cargo-")) return true;
+    return false;
+}
+
+/// The first free slot of the repository's cargo target cache, taken for the job (`Sharing.lease`),
+/// or null when every one is held. A slot is a volume, so the store's eviction keeps it under
+/// `RUNNER_NATIVE_VOLUMES_MAX_MB` with the others, but it is never bound into a step: the runner
+/// moves what it holds into the job's layers and back (`Backend.takeCargoTargets`), so its files
+/// keep the canonical ids a layer has, and no step can reach it.
+fn cargoSlot(
+    arena: Allocator,
+    io: std.Io,
+    store: []const u8,
+    repo_owner: []const u8,
+    repo_name: []const u8,
+    scope: []const u8,
+    as_runner: bool,
+    wait: Wait,
+) !?Volume {
+    const user = if (as_runner) job_steps.runner_user else "root";
+    for (0..cargo_slots) |n| {
+        const slot = try std.fmt.allocPrint(arena, "{s}-{d}", .{ user, n });
+        const key = [_][]const u8{ repo_owner, repo_name, scope, "cargo-target", slot };
+        return openWaiting(arena, io, store, &key, .lease, null, wait) catch |e| switch (e) {
+            error.VolumeBusy => continue,
+            else => return e,
+        };
+    }
+    return null;
 }
 
 /// Where `seed` lives in the store, and where its cache is in the layer, for the step user: the
@@ -1165,17 +1223,35 @@ test "native volumes: the job's caches, by scope and step user, as the Dagger ba
         "/home/runner/.cache/zig-local/current",
         trusted.early_env.items[0].value,
     );
-    // No cargo target directory unless asked for, and then inside Zig's local cache's volume.
+    // No cargo target slot unless asked for; then one per job, held exclusively, bound nowhere,
+    // and CARGO_TARGET_DIR never set (the workspace's `target/` stays where cargo puts it).
     try std.testing.expectEqual(@as(usize, 1), trusted.early_env.items.len);
+    try std.testing.expect(trusted.cargo_slot == null);
     var cargo_opts = opts;
     cargo_opts.cargo_target_cache = true;
-    var with_cargo = try plan(arena, io, store, cargo_opts, "repo", job, job_steps.default_image, true, false, null);
-    defer with_cargo.release(io);
-    try std.testing.expectEqualStrings("CARGO_TARGET_DIR", with_cargo.early_env.items[1].name);
-    try std.testing.expectEqualStrings(
-        "/home/runner/.cache/zig-local/current/cargo-target",
-        with_cargo.early_env.items[1].value,
-    );
+    var slots: [cargo_slots]Plan = undefined;
+    for (&slots, 0..) |*sp, n| {
+        sp.* = try plan(arena, io, store, cargo_opts, "repo", job, job_steps.default_image, true, false, null);
+        try std.testing.expectEqual(@as(usize, 1), sp.early_env.items.len);
+        const want_slot = try std.fmt.allocPrint(arena, "/volumes/o/r/repo/cargo-target/runner-{d}", .{n});
+        try std.testing.expect(std.mem.endsWith(u8, sp.cargo_slot.?, want_slot));
+        for (sp.binds.items) |b| try std.testing.expect(std.mem.indexOf(u8, b.host, "cargo-target") == null);
+    }
+    // Every slot held: the next job builds in its own workspace, and says so.
+    var past = try plan(arena, io, store, cargo_opts, "repo", job, job_steps.default_image, true, false, null);
+    try std.testing.expect(past.cargo_slot == null);
+    try std.testing.expect(std.mem.startsWith(u8, past.notes.items[past.notes.items.len - 1], "Cargo target cache: every slot"));
+    past.release(io);
+    // A slot let go is the next job's.
+    slots[2].release(io);
+    var next = try plan(arena, io, store, cargo_opts, "repo", job, job_steps.default_image, true, false, null);
+    try std.testing.expect(std.mem.endsWith(u8, next.cargo_slot.?, "/runner-2"));
+    next.release(io);
+    for (&slots, 0..) |*sp, n| if (n != 2) sp.release(io);
+    // Untrusted jobs get none.
+    var untrusted_cargo = try plan(arena, io, store, cargo_opts, "untrusted", job, job_steps.default_image, true, false, null);
+    try std.testing.expect(untrusted_cargo.cargo_slot == null);
+    untrusted_cargo.release(io);
     try std.testing.expect(trusted.zig_local_roll != null);
     try std.testing.expectEqualStrings("/home/runner/.cache/zig/b", trusted.zig_builtin.?.at);
     try std.testing.expect(std.mem.endsWith(u8, trusted.zig_builtin.?.host, "/runner"));
