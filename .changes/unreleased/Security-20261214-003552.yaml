@@ -1,0 +1,3 @@
+kind: Security
+body: With RUNNER_NATIVE_DOCKER_API=true, a job whose cache scope is `untrusted` (one the runner does not vouch for, on a runner whose RUNNER_TRUSTED_REFS or RUNNER_TRUSTED_EVENTS is `*`, or a pull request from a fork) no longer gets the job's Docker API, whose `docker build` and `docker run` build images and start containers from what the job sends. It gets no socket and no DOCKER_HOST, and "Set up job" says why. RUNNER_NATIVE_DOCKER_API_UNTRUSTED=true (`--native-docker-api-untrusted`) gives such jobs the API again, as before; their builds' layers stay keyed in their own scope.
+time: 2026-12-14T00:35:52.261618-05:00

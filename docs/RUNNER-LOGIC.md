@@ -427,7 +427,7 @@ The runner enforces `timeout-minutes` itself on Gitea (`run.JobTimeout`). A resu
 
 ## 8. Trust
 
-`trust.zig` `verdict`. Unset trusted refs trust nothing. The trust decision flows into four places.
+`trust.zig` `verdict`. Unset trusted refs trust nothing. The trust decision flows into five places.
 
 ```mermaid
 flowchart LR
@@ -453,6 +453,7 @@ flowchart LR
     V --> Cache["cache scope:<br/>repo, or untrusted<br/>for others and fork PRs"]
     V --> GateKey["gate key:<br/>sizes learned apart"]
     V --> Prio["priority env cap"]
+    V --> Api["Docker API:<br/>none for the untrusted<br/>scope, unless opted in"]
 ```
 
 A refused job fails in "Set up job" with the reason in its log.

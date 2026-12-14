@@ -182,6 +182,8 @@ api_builds: ?*api_build.Builds = null,
 docker_api_note: usize = 0,
 /// Whether the runner put `DOCKER_HOST` and `DOCKER_BUILDKIT` in the job's env (`baseEnv`).
 docker_env_put: [2]bool = .{ false, false },
+/// `Config.docker_api_untrusted`: the API stays for a job whose scope is `untrusted` (`base`).
+docker_api_untrusted: bool = false,
 service_binds: []const sandbox.Spec.Bind = &.{},
 /// `Config.images`: the tests' images directory, "" to pull (`pullImage`).
 images_dir: []const u8 = "",
@@ -397,6 +399,10 @@ pub const Config = struct {
     /// `RUNNER_NATIVE_DOCKER_API`: the job gets a Docker-compatible API on a socket in its
     /// directory, bound into its steps (`docker_api.zig`).
     docker_api: bool = false,
+    /// `RUNNER_NATIVE_DOCKER_API_UNTRUSTED`: a job whose cache scope is `untrusted` (one the
+    /// runner does not vouch for, or a fork's pull request) gets the Docker API too. Off, it gets
+    /// none, and "Set up job" says why (`untrusted_api_why`).
+    docker_api_untrusted: bool = false,
     /// Tests only: how long the job's API holds a request before it routes and counts it.
     test_docker_api_delay_ms: u32 = 0,
     /// Past this many bytes, the store's least recently used layers go
@@ -546,6 +552,7 @@ pub fn configFor(
         .host_paths_closed = closed.items,
         .host_paths_unmapped = cfg.native_host_paths_unmapped,
         .docker_api = cfg.native_docker_api,
+        .docker_api_untrusted = cfg.native_docker_api_untrusted,
         .rootfs = cfg.native_rootfs,
         .provisioned_image = cfg.provisioned_image,
         .image_tag_ttl_s = cfg.image_tag_ttl_secs,
@@ -697,7 +704,11 @@ pub fn unsupported(io: std.Io, job: job_mod.Job, opts: job_steps.Options, cfg: C
             .lit => |l| std.mem.eql(u8, job_steps.resolveImage(l), job_steps.default_image),
             .expr => true,
         };
-        if (container_options.unsupportedWith(jc, opts.provision and default_image, cfg.docker_api)) |why| return why;
+        // A job the runner does not vouch for gets no API (`base`): a volume at its socket is then
+        // one at the host's, as with the option off. A fork's pull request, vouched for, is told
+        // apart only in `base`, where its volume gives up the API first (`containerVolumes`).
+        const api = cfg.docker_api and (cfg.vouched or cfg.docker_api_untrusted);
+        if (container_options.unsupportedWith(jc, opts.provision and default_image, api)) |why| return why;
     }
     if (job.services.len > 0) if (servicesUnsupported(job, cfg)) |why| return why;
     if (job.container) |jc| if (jc.ports.len > 0 and std.os.linux.geteuid() != 0)
@@ -1141,6 +1152,7 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
             .settle_window_ms = cfg.settle_window_ms,
         },
         .vouched = cfg.vouched,
+        .docker_api_untrusted = cfg.docker_api_untrusted,
         .port_addresses = cfg.port_addresses,
         .port_range = cfg.port_range,
         .port_idle_ms = cfg.port_idle_ms,
@@ -1248,9 +1260,16 @@ fn startDockerApi(b: *Backend, id: []const u8, cfg_delay: u32) !void {
         "/info is not stored for replay.");
 }
 
+/// Why a job whose cache scope is `untrusted` gets no Docker API (`base`), for "Set up job".
+const untrusted_api_why = "the runner does not vouch for this job, or it is a pull request from " ++
+    "a fork (its cache scope is `untrusted`), and the API builds images and runs containers " ++
+    "from what the job sends. RUNNER_NATIVE_DOCKER_API_UNTRUSTED=true gives it to such jobs " ++
+    "too (docs/OPERATIONS.md)";
+
 /// Gives the job no Docker API after all, because the job binds the socket's path itself (a
-/// container volume at or around `/var/run`, `/run` or the socket): its server is stopped, its
-/// bind and mount points taken away, and the job's env gets no `DOCKER_HOST`. Said in "Set up job".
+/// container volume at or around `/var/run`, `/run` or the socket), or its scope is `untrusted`
+/// (`untrusted_api_why`): its server is stopped, its bind and mount points taken away, and the
+/// job's env gets no `DOCKER_HOST`. Said in "Set up job".
 fn dropDockerApi(b: *Backend, why: []const u8) !void {
     if (b.docker_api_server == null) return;
     b.stopDockerApi();
@@ -1943,6 +1962,10 @@ pub fn base(
     }
     b.repository = ev.job.github.repository;
     b.scope = try set_up.packageCacheScope(arena, ev, b.repository, b.vouched);
+    // The Docker API builds images and starts containers from what the job sends: like the host
+    // paths and named volumes, not for a job whose scope is `untrusted` unless the operator says
+    // so. No step has run yet, so none has reached it.
+    if (!b.docker_api_untrusted and !std.mem.eql(u8, b.scope, "repo")) try b.dropDockerApi(untrusted_api_why);
     b.check_run_id = ev.job.check_run_id;
     b.ident = .{ b.scope, b.repository, ev.job.github.workflow, ev.job.job_id, ev.job.display_name };
     const event = try ev.eventJson();
@@ -13352,6 +13375,79 @@ test "native docker api: a job container volume or --tmpfs around the socket's p
     off.docker_api = false;
     try std.testing.expect(unsupported(std.testing.io, img_job, .{ .step_user = .root }, off) != null);
     try std.testing.expect(unsupported(std.testing.io, img_job, .{ .step_user = .root }, cfg) == null);
+}
+
+test "native docker api: a fork's pull request gets no API, and says why and how an operator gives it one" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    cfg.docker_api = true;
+    const job = try asFork(arena, testJob(&.{testStep(docker_api_probe)}));
+    // Its scope is `untrusted`: no socket, no DOCKER_HOST, and "Set up job" says why.
+    const fork = try runNativeJob(arena, cfg, job, .root);
+    try std.testing.expect(fork.res.succeeded);
+    try expectAll(fork.text, &.{
+        "socket: no",
+        "env: DOCKER_HOST=unset DOCKER_BUILDKIT=unset",
+        "Docker API: not served to this job (RUNNER_NATIVE_DOCKER_API): the runner does not " ++
+            "vouch for this job, or it is a pull request from a fork",
+        "RUNNER_NATIVE_DOCKER_API_UNTRUSTED=true",
+    });
+    try std.testing.expect(std.mem.indexOf(u8, fork.text, "have a Docker-compatible API") == null);
+    // The operator's opt-in gives it the API, as any job's.
+    cfg.docker_api_untrusted = true;
+    const opted = try runNativeJob(arena, cfg, job, .root);
+    try std.testing.expect(opted.res.succeeded);
+    try expectAll(opted.text, &.{ "socket: yes", "env: DOCKER_HOST=unix:///var/run/docker.sock", "ping: OK" });
+    try std.testing.expect(std.mem.indexOf(u8, opted.text, "not served to this job") == null);
+    // The repository's own pull request keeps it, the option off.
+    cfg.docker_api_untrusted = false;
+    const own = try runNativeJob(arena, cfg, testJob(&.{testStep(docker_api_probe)}), .root);
+    try expectAll(own.text, &.{ "socket: yes", "ping: OK" });
+}
+
+test "root runner: a job the runner does not vouch for gets no Docker API unless the operator gives it one" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    if (std.os.linux.geteuid() != 0) {
+        std.debug.print("skipped: a job the runner does not vouch for runs natively only on a root runner\n", .{});
+        return error.SkipZigTest;
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    cfg.docker_api = true;
+    cfg.vouched = false;
+    const parent = try testCgroup(arena, &cfg);
+    defer parent.remove(arena);
+    cfg.job_limits = try jobLimits(arena, std.testing.io, cfg.cgroup);
+    if (!cfg.job_limits) {
+        std.debug.print("skipped: no cgroup for per-job limits\n", .{});
+        return error.SkipZigTest;
+    }
+    const job = testJob(&.{testStep(docker_api_probe)});
+    const unvouched = try runNativeJob(arena, cfg, job, .root);
+    try std.testing.expect(unvouched.res.succeeded);
+    try expectAll(unvouched.text, &.{
+        "socket: no",
+        "env: DOCKER_HOST=unset DOCKER_BUILDKIT=unset",
+        "Docker API: not served to this job",
+        "RUNNER_NATIVE_DOCKER_API_UNTRUSTED=true",
+    });
+    // A volume at the socket's path is one at the host's socket for it, refused as with the
+    // option off, not taken for the API's.
+    var with_volume = job;
+    with_volume.container = .{ .name = "", .image = .{ .lit = "x/y:1" }, .volumes = &.{.{ .lit = "/var/run/docker.sock:/var/run/docker.sock" }} };
+    try std.testing.expect(unsupported(std.testing.io, with_volume, .{ .step_user = .root }, cfg) != null);
+    cfg.docker_api_untrusted = true;
+    try std.testing.expect(unsupported(std.testing.io, with_volume, .{ .step_user = .root }, cfg) == null);
+    const opted = try runNativeJob(arena, cfg, job, .root);
+    try std.testing.expect(opted.res.succeeded);
+    try expectAll(opted.text, &.{ "socket: yes", "ping: OK" });
 }
 
 /// The image the API's container tests run: the tests' image, with the host's /usr bound in for
