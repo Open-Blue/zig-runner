@@ -12,8 +12,11 @@
 //!   <store>/oci/blobs/sha256/<hex>     a blob, written only once its digest checked
 //!   <store>/oci/refs/<hex>.<platform>  a pinned index's manifest for this platform (`image.zig`)
 //!   <store>/oci/refs/tag-<hex>.<platform>  what a tag resolved to, and when (`image.zig`)
-//!   <store>/oci/images/<hex>/          an image by its manifest's digest: `rootfs/`, `config.json`
-//!                                      (`<hex>.rootless/` for a rootless runner's, all its own)
+//!   <store>/oci/images/<hex>/          an image by its manifest's digest: `rootfs/`,
+//!                                      `config.json`, `manifest.json` (`<hex>.rootless/` for a
+//!                                      rootless runner's, all its own); `oci-blob` once a push
+//!                                      made its rootfs a blob
+//!   <store>/oci/blobs/sha256/<hex>     also a layer a push made from a directory (`push.zig`)
 //!   <store>/rootfs/<key>/              a rootfs a native step made (provisioning): `rootfs/`
 //!   <dir>.lock, <dir>.size              beside each: held by the jobs using it, its mtime its last
 //!                                      use; its bytes when last measured (`evict.zig`)

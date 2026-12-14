@@ -226,6 +226,7 @@ pub fn pull(
         .client = &c,
         .store = store,
         .doc = doc,
+        .manifest = man.bytes,
         .owners = req.owners,
         .gate = req.gate,
         .image = req.image,
@@ -530,6 +531,9 @@ const Unpack = struct {
     client: *registry.Client,
     store: Store,
     doc: Manifest,
+    /// `doc` as the registry gave it: kept beside the rootfs (`manifest.json`), so that a push of
+    /// an image built on this one can name these layers' blobs (`push.zig`).
+    manifest: []const u8,
     owners: bool,
     gate: ?*admission.Gate = null,
     image: []const u8,
@@ -599,6 +603,7 @@ const Unpack = struct {
             };
         }
         try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}/config.json", .{dir}), .data = raw });
+        try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}/manifest.json", .{dir}), .data = u.manifest });
     }
 };
 

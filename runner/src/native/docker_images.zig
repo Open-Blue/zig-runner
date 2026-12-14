@@ -10,7 +10,7 @@
 //! - **A tag** is a name pointing at one image. Many tags may point at one image; an image with no
 //!   tag stays until it is removed by ID, as Docker's dangling images do.
 //! - **The ID** is the runner's own (`sha256:` and 64 hex digits), not Docker's: what the builder
-//!   says the image is. Real OCI digests come with push (stage 3).
+//!   says the image is. A push gives the image its real OCI digests (stage 3, `oci/push.zig`).
 //!
 //! Nothing here is shared between jobs or trust scopes, and it all goes with the job's API.
 //!

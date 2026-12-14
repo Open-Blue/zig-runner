@@ -67,6 +67,7 @@ comptime {
     _ = @import("native/oci/Store.zig");
     _ = @import("native/oci/image.zig");
     _ = @import("native/oci/testregistry.zig");
+    _ = @import("native/oci/push.zig");
     _ = @import("native/key_vectors.zig");
     _ = @import("native/phases.zig");
     _ = @import("native/services.zig");

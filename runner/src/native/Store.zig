@@ -2166,7 +2166,8 @@ pub const Ids = struct {
     pub const host: Ids = .{};
     const overflow: u32 = 65534;
 
-    fn inside(m: Ids, id: u32) u32 {
+    /// `id` (a host id) as the namespace sees it; the overflow id when it is outside the range.
+    pub fn inside(m: Ids, id: u32) u32 {
         if (id < m.base or id - m.base >= m.count) return overflow;
         return id - m.base;
     }
