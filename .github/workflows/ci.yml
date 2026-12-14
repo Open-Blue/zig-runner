@@ -512,17 +512,40 @@ jobs:
           # Every test's time in the log (longest first): what tools/test_shards.zig's `heavy` table is
           # refreshed from, which shares the root tests out between the parts by time.
           ZIG_TEST_TIMES: "1"
-          # And the table held to them: a test a minute or more off its weight there (none, when it
-          # is not listed) fails the part, naming the line to write, so the parts stay even.
-          ZIG_TEST_HEAVY_CHECK: "1"
+          # And the tests whose share of the part has moved from the table's, for the step below.
+          HEAVY_DRIFT: ${{ runner.temp }}/heavy-drift
         run: |
           # Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; lift it on this throwaway VM.
           ../.github/scripts/allow-userns.sh
           # Real postgres and redis images for the native services test (native/services.zig),
           # which needs root: their entrypoints change to the images' own users.
           ../.github/scripts/native-service-images.sh "$RUNNER_TEMP/native-images"
-          ZIG_RUNNER_REQUIRE_NATIVE=1 ZIG_TEST_NATIVE_AS_ROOT=1 ZIG_TEST_PART="$PART" \
+          ZIG_RUNNER_REQUIRE_NATIVE=1 ZIG_TEST_NATIVE_AS_ROOT=1 ZIG_TEST_PART="$PART" ZIG_TEST_HEAVY_CHECK="$HEAVY_DRIFT" \
             ZIG_RUNNER_SERVICE_IMAGES="$RUNNER_TEMP/native-images" ../.github/scripts/zig-test.sh
+
+      # The tests whose time, scaled to the table's machine (so a slower runner names none for being
+      # slower), is a minute or more off test_shards.zig's `heavy` (or unlisted and that long): a
+      # warning each, with the table line to write, and the job's summary. Never a failure: a
+      # clock tells when the split is worth refreshing, not whether the code works.
+      - name: The split's table of times
+        if: ${{ !cancelled() }}
+        env:
+          HEAVY_DRIFT: ${{ runner.temp }}/heavy-drift
+        run: |
+          [ -s "$HEAVY_DRIFT" ] || exit 0
+          {
+            echo "### test_shards.zig's heavy table is out of date"
+            echo "Took (s, scaled), table (s), the line to write:"
+            echo
+            echo '~~~'
+            cat "$HEAVY_DRIFT"
+            echo '~~~'
+          } >>"$GITHUB_STEP_SUMMARY"
+          while IFS=$'\t' read -r took table line; do
+            # The workflow command's own escapes: a test name is text, never a command.
+            line=${line//%/%25}
+            echo "::warning title=heavy table out of date::took ${took} s (scaled), table ${table} s; write ${line}"
+          done <"$HEAVY_DRIFT"
 
       # Nothing may be left under the tests' temporary directory, nor a chain of directories deeper
       # than 32 levels there (tools/test_shards.zig checks each run, naming the tests).
