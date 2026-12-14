@@ -60,6 +60,17 @@ pub const Hub = struct {
     builds: std.ArrayList(*Build) = .empty,
     /// The last builds that made provenance, oldest first, owned (`gpa`).
     history: std.ArrayList(Record) = .empty,
+    /// The refs of the last builds whose Solve was refused: their gateway's calls, which wait for
+    /// the Solve to say what the build is, are answered at once.
+    refused: [16][64]u8 = undefined,
+    refused_lens: [16]usize = @splat(0),
+    refused_next: usize = 0,
+
+    /// Locked.
+    fn wasRefused(h: *const Hub, ref: []const u8) bool {
+        for (&h.refused, h.refused_lens) |*x, n| if (n > 0 and std.mem.eql(u8, x[0..n], ref)) return true;
+        return false;
+    }
 
     pub fn deinit(h: *Hub, gpa: Allocator) void {
         for (h.history.items) |r| r.free(gpa);
@@ -770,6 +781,19 @@ fn holdBuild(s: *Server, ref: []const u8) !*Build {
     return b;
 }
 
+/// A build whose Solve is refused: counted, and its gateway's waiting calls told at once.
+fn refusedBuild(s: *Server, ref: []const u8) void {
+    s.bump("unsupported");
+    const h = &s.buildkit;
+    h.lock(s.io);
+    defer h.unlock(s.io);
+    const n = @min(ref.len, 64);
+    @memcpy(h.refused[h.refused_next][0..n], ref[0..n]);
+    h.refused_lens[h.refused_next] = n;
+    h.refused_next = (h.refused_next + 1) % h.refused.len;
+    h.cond.broadcast(s.io);
+}
+
 fn release(s: *Server, b: *Build) void {
     const h = &s.buildkit;
     h.lock(s.io);
@@ -794,7 +818,7 @@ fn waitSolving(s: *Server, b: *Build, caller: *h2.Conn) error{Canceled}!bool {
     h.lock(s.io);
     defer h.unlock(s.io);
     while (!b.solving) {
-        if (caller.isClosed() or nowMs() >= deadline) return false;
+        if (caller.isClosed() or nowMs() >= deadline or h.wasRefused(b.ref)) return false;
         try h.waitUntil(s.io, deadline);
     }
     return true;
@@ -1293,14 +1317,14 @@ fn solve(c: *Call) !void {
     var parsed: Build = .{ .arena = undefined, .ref = b.ref };
     parseSolve(ba, req, &parsed, &why) catch |e| switch (e) {
         error.Refused => {
-            s.bump("unsupported");
+            refusedBuild(s, b.ref);
             return c.failWith(.unimplemented, try notServed(c.a, why));
         },
         else => return e,
     };
     const prov = provenanceOf(ba, parsed.attrs, &why) catch |e| switch (e) {
         error.Refused => {
-            s.bump("unsupported");
+            refusedBuild(s, b.ref);
             return c.failWith(.unimplemented, try notServed(c.a, why));
         },
         else => return e,
@@ -1487,7 +1511,7 @@ fn gatewayBuild(c: *Call) !?*Build {
         return e;
     })) {
         release(c.s, b);
-        try c.failWith(.not_found, "no build of this id was asked for");
+        try c.failWith(.not_found, "no build of this id was asked for, or its Solve was refused");
         return null;
     }
     return b;
@@ -2754,6 +2778,10 @@ test "buildkit: what is not served is refused by name at once, and an unknown me
         try testing.expectEqual(h2.Status.unimplemented, got.status);
         try testing.expect(std.mem.startsWith(u8, got.message, "not supported by zig-runner yet: "));
         try testing.expect(std.mem.indexOf(u8, got.message, c.want) != null);
+        // The client's gateway, which waits for its Solve, is told at once (its wait is longer
+        // than the fake's for an answer).
+        const pong = try cli.call(a, bridge ++ "Solve", &.{.{ .name = "buildkit-controlapi-buildid", .value = ref }}, "");
+        try testing.expectEqual(h2.Status.not_found, pong.status);
     }
     // A gateway option the runner does not carry out is refused, the build not run.
     const no_net = try runBuild(&cli, a, "ref-net", &.{.{ "force-network-mode", "none" }}, &.{});
