@@ -1,11 +1,11 @@
 //! Fuzz tests for the parsers that read what jobs, workflows and servers hand the runner: workflow
 //! commands, problem matchers and their regular expressions, YAML, expressions, hashFiles()
-//! patterns, HPACK, an image's layers (tar, PAX, paths), references, registry challenges and
+//! patterns, HPACK, HTTP/2's framing and gRPC's messages with protobuf (the Docker API's BuildKit
+//! connections), an image's layers (tar, PAX, paths), references, registry challenges and
 //! manifests, minisign signatures and zstd streams (the runner's decoder, held to std's), Dockerfiles
 //! (the native builder's parser and planner, and the pattern matcher of its COPY); and
 //! property tests of the text paths that guard secrets and a job's environment: masking (secret masking), file commands and their heredocs (file
-//! commands), the broker's and run service's messages (job messages) and HTTP/2's framing
-//! (HTTP2 frames). A crash in any of them takes the whole runner down, every job on it included,
+//! commands) and the broker's and run service's messages (job messages). A crash in any of them takes the whole runner down, every job on it included,
 //! so each test holds the parser to returning, with an answer or an error, whatever the input,
 //! plus what must hold of the answer; the property tests also hold the answer to what GitHub's
 //! runner gives for the same input, where its code says.
@@ -45,6 +45,9 @@ const job_mod = @import("job.zig");
 const exchange = @import("loop/exchange.zig");
 const loop_job = @import("loop/job.zig");
 const runservice = @import("github/runservice.zig");
+const hpack = @import("hpack.zig");
+const h2 = @import("h2.zig");
+const protobuf = @import("protobuf.zig");
 
 const Smith = std.testing.Smith;
 
@@ -2039,4 +2042,140 @@ fn copyPatterns(_: void, smith: *Smith) !void {
     if (std.mem.indexOfAny(u8, name, "*?[\\") == null) try std.testing.expect(dockerfile.globMatch(name, name));
     // A pattern that is a literal matches exactly what is equal to it.
     if (std.mem.indexOfAny(u8, pattern, "*?[\\") == null) try std.testing.expectEqual(std.mem.eql(u8, pattern, name), hit);
+}
+
+// --- HTTP/2 and gRPC (the Docker API's BuildKit connections, docs/docker-api.md stage 5) ---
+
+test "fuzz: HPACK" {
+    try std.testing.fuzz({}, hpackBlocks, .{
+        .corpus = comptime seeds(&.{
+            // :status 200, then a literal with incremental indexing and its dynamic-table reference.
+            &.{ "\x88\x40\x0acustom-key\x0dcustom-header\xbe", "\x8c\x82" },
+            // A Huffman-coded literal (www.example.com) and a table size update.
+            &.{ "\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff", "\x3f\xe1\x1f\x82" },
+        }),
+    });
+}
+
+fn hpackBlocks(_: void, smith: *Smith) !void {
+    var d: hpack.Decoder = .{ .gpa = std.testing.allocator };
+    defer d.deinit();
+    var buf: [2048]u8 = undefined;
+    const Sum = struct {
+        fn on(n: *usize, name: []const u8, value: []const u8) void {
+            n.* += name.len + value.len;
+        }
+    };
+    var seen: usize = 0;
+    // Blocks in turn, as one connection's: the dynamic table carries over.
+    while (!smith.eos()) {
+        d.decode(take(smith, &buf), &seen, Sum.on) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => return,
+        };
+        try std.testing.expect(d.size <= d.max_size);
+    }
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    _ = hpack.huffmanDecode(a.allocator(), take(smith, &buf)) catch {};
+}
+
+test "fuzz: HTTP2 frames" {
+    try std.testing.fuzz({}, http2Frames, .{
+        .corpus = comptime seeds(&.{
+            // SETTINGS, PING, HEADERS for a call, DATA with its END_STREAM, WINDOW_UPDATE, GOAWAY.
+            &.{"\x04\x00\x00\x06\x00\x03\x00\x00\x00\x64\x06\x00\x00\x0812345678\x01\x04\x01\x1e\x00\x05:path\x15/moby.Control/Solve\x00\x01\x01\x05\x00\x00\x00\x00\x00\x08\x00\x00\x04\x00\x00\x00\x10\x07\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00"},
+            // Padding and priority, and a header block in CONTINUATIONs.
+            &.{"\x01\x28\x01\x0a\x02\x00\x00\x00\x03\x10\x82\x84\x00\x00\x09\x00\x01\x01\x86\x09\x04\x01\x01\x87"},
+            // CONTINUATIONs that never end the block, repeated; a frame past 16 KiB.
+            &.{"\x01\x00\x01\x40\x41\x49\x00\x01\xff\x41\x80\x00\x01\xff"},
+            // RST_STREAM and SETTINGS that move every window.
+            &.{"\x01\x05\x01\x01\x80\x03\x00\x01\x04\x00\x00\x00\x08\x04\x00\x00\x06\x00\x04\x7f\xff\xff\xff"},
+        }),
+    });
+}
+
+/// A server's HTTP/2 connection (`h2.Conn.onFrame`) fed frames of any type, flags, stream, length
+/// and payload, in any order: SETTINGS, PING, WINDOW_UPDATE, GOAWAY, RST_STREAM, DATA, HEADERS
+/// with padding and priority, CONTINUATION sequences, repeated (a flood), and longer than a peer
+/// may send. It takes each or fails with an error, never panics, holds no more memory than a heap
+/// of a fixed size, and keeps no more streams open than `h2.max_streams`.
+///
+/// Input: frames, each a type (`| 0x40`: the frame repeated, as many times as its length byte
+/// says; `| 0x80`: its length times 128), its flags, its stream (0 to 3) and its length (a byte),
+/// then its payload, from what follows and zeros past it.
+fn http2Frames(_: void, smith: *Smith) !void {
+    var sbuf: [2048]u8 = undefined;
+    const spec = take(smith, &sbuf);
+    var fba: std.heap.FixedBufferAllocator = .init(capped_heap[0 .. 2 << 20]);
+    const gpa = fba.allocator();
+    const Discard = struct {
+        fn write(_: *anyopaque, _: []const []const u8) error{Gone}!void {}
+        // Each stream the peer opens is let go at once, as a handler that refuses it would.
+        fn onStream(_: *anyopaque, st: *h2.Stream) void {
+            st.release();
+        }
+    };
+    var nothing: u8 = 0;
+    var c: h2.Conn = .init(gpa, std.testing.io, .server, .{ .ptr = &nothing, .writeFn = Discard.write });
+    c.on_stream = .{ .ptr = &nothing, .onFn = Discard.onStream };
+    defer c.deinit();
+    var payload_buf: [255 * 128]u8 = undefined;
+    var i: usize = 0;
+    while (i + 4 <= spec.len) {
+        const t = spec[i];
+        const len: usize = if (t & 0x80 != 0) @as(usize, spec[i + 3]) * 128 else spec[i + 3];
+        const times: usize = if (t & 0x40 != 0) @max(1, spec[i + 3]) else 1;
+        const h: h2.Head = .{
+            .len = @intCast(len),
+            .kind = @fromBackingInt(@intCast((t & 0x3f) % 11)),
+            .flags = spec[i + 1],
+            .stream = spec[i + 2] % 4,
+        };
+        i += 4;
+        const have = @min(len, spec.len - i);
+        @memcpy(payload_buf[0..have], spec[i..][0..have]);
+        @memset(payload_buf[have..len], 0);
+        i += have;
+        for (0..times) |_| {
+            h2.checkHead(h) catch return;
+            c.onFrame(h, payload_buf[0..len]) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => return,
+            };
+            try std.testing.expect(c.streams.count() <= h2.max_streams);
+        }
+    }
+}
+
+test "fuzz: gRPC messages" {
+    try std.testing.fuzz({}, grpcMessages, .{
+        .corpus = comptime seeds(&.{
+            // A StatusRequest, then a SolveRequest's ref, exporter and a frontend attribute.
+            &.{"\x00\x00\x00\x00\x05\x0a\x03ref\x00\x00\x00\x00\x1b\x0a\x01r\x6a\x08\x0a\x04moby\x12\x00\x3a\x0c\x0a\x08filename\x12\x00"},
+            // A compressed message; a length past the most; one cut short.
+            &.{"\x01\x00\x00\x00\x00"},
+            &.{"\x00\xff\xff\xff\xff"},
+            &.{"\x00\x00\x00\x00\x09\x0a\x07abc"},
+            // A DiffCopy packet: STAT with a path and mode, nested.
+            &.{"\x00\x00\x00\x00\x0d\x12\x0b\x0a\x05a.txt\x10\xa4\x03"},
+        }),
+    });
+}
+
+/// gRPC's length-prefixed messages as they come off a stream (`h2.parseMessage`), each walked as
+/// protobuf (`protobuf.Reader`), its nested fields too: each message is taken whole or refused
+/// (compressed, too large, malformed), and never read past the bytes given.
+fn grpcMessages(_: void, smith: *Smith) !void {
+    var buf: [4096]u8 = undefined;
+    var rest = take(smith, &buf);
+    while (rest.len > 0) {
+        const m = (h2.parseMessage(rest, 1024) catch return) orelse return;
+        try std.testing.expect(m.used == m.payload.len + 5 and m.used <= rest.len);
+        _ = protobuf.walk(m.payload, 4) catch {};
+        if (protobuf.mapEntry(m.payload)) |e| {
+            try std.testing.expect(e.key.len + e.value.len <= m.payload.len);
+        } else |_| {}
+        rest = rest[m.used..];
+    }
 }
