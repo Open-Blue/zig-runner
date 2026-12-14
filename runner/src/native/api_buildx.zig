@@ -36,6 +36,15 @@ pub const Id = [64]u8;
 /// The `buildctl` commands buildx runs in its builder: the readiness check, and the API's stream.
 pub const Command = enum { workers, dial_stdio };
 
+const max_exports = 32;
+
+pub const Export = struct {
+    digest: [80]u8 = undefined,
+    digest_len: usize = 0,
+    image: [80]u8 = undefined,
+    image_len: usize = 0,
+};
+
 pub const Builder = struct {
     id: Id,
     name_buf: [max_name]u8 = undefined,
@@ -87,6 +96,10 @@ pub const Stand = struct {
     n_execs: usize = 0,
     probes: [max_probes]Id = undefined,
     n_probes: usize = 0,
+    /// The layouts this job's builds sent (BuildKit's `oci` and `docker` exporters), newest
+    /// last: what `docker load` takes (`POST /images/load`).
+    exports: [max_exports]Export = undefined,
+    n_exports: usize = 0,
 
     pub fn lock(st: *Stand, io: std.Io) void {
         st.mu.lockUncancelable(io);
@@ -179,6 +192,30 @@ pub const Stand = struct {
         if (st.n_probes == max_probes) return error.Full;
         st.probes[st.n_probes] = id;
         st.n_probes += 1;
+    }
+
+    /// Locked: the layout with the manifest `digest` was this image's, the job's own.
+    pub fn exported(st: *Stand, digest: []const u8, image_id: []const u8) void {
+        if (st.n_exports == max_exports) {
+            std.mem.copyForwards(Export, st.exports[0 .. max_exports - 1], st.exports[1..]);
+            st.n_exports -= 1;
+        }
+        const e = &st.exports[st.n_exports];
+        e.* = .{};
+        copyInto(&e.digest, &e.digest_len, digest);
+        copyInto(&e.image, &e.image_len, image_id);
+        st.n_exports += 1;
+    }
+
+    /// Locked: the image of this job's whose layout had the manifest `digest`, copied into `a`.
+    pub fn exportedImage(st: *Stand, a: Allocator, digest: []const u8) !?[]const u8 {
+        var i = st.n_exports;
+        while (i > 0) {
+            i -= 1;
+            const e = &st.exports[i];
+            if (std.mem.eql(u8, e.digest[0..e.digest_len], digest)) return try a.dupe(u8, e.image[0..e.image_len]);
+        }
+        return null;
     }
 
     /// Locked: whether `ref` names a probe (its ID, or a prefix of at least 12); taken if `take`.
@@ -402,6 +439,134 @@ fn blank(text: []const u8) bool {
     return true;
 }
 
+// --- `docker load` of a build's layout ---
+
+/// A tar as it streams by (`POST /images/load`'s body), keeping only its `index.json` and
+/// `manifest.json`: the layout's names for what it holds. Its other files (the blobs) are passed
+/// over: an image is loaded only when its manifest is one this job's build made, which the job's
+/// index has already.
+pub const TarScan = struct {
+    interface: std.Io.Writer,
+    a: Allocator,
+    head: [512]u8 = undefined,
+    head_len: usize = 0,
+    /// Of the entry under way: its bytes left, its padding after, and where they go.
+    left: u64 = 0,
+    pad: u64 = 0,
+    keep: ?*std.ArrayList(u8) = null,
+    /// A GNU long name (`L`), for the entry after it.
+    long: std.ArrayList(u8) = .empty,
+    long_next: bool = false,
+    index: std.ArrayList(u8) = .empty,
+    manifest: std.ArrayList(u8) = .empty,
+    done: bool = false,
+    /// Why the tar is not one: said instead of a load.
+    bad: ?[]const u8 = null,
+
+    const max_kept = 1 << 20;
+
+    pub fn init(a: Allocator, buf: []u8) TarScan {
+        return .{ .a = a, .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buf, .end = 0 } };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const t: *TarScan = @fieldParentPtr("interface", w);
+        t.feed(w.buffered()) catch return error.WriteFailed;
+        w.end = 0;
+        if (data.len == 0) return 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |bytes| {
+            t.feed(bytes) catch return error.WriteFailed;
+            n += bytes.len;
+        }
+        for (0..splat) |_| {
+            t.feed(data[data.len - 1]) catch return error.WriteFailed;
+            n += data[data.len - 1].len;
+        }
+        return n;
+    }
+
+    fn feed(t: *TarScan, bytes: []const u8) !void {
+        var rest = bytes;
+        while (rest.len > 0) {
+            if (t.done or t.bad != null) return;
+            if (t.left > 0) {
+                const n: usize = @intCast(@min(t.left, rest.len));
+                if (t.keep) |k| {
+                    if (k.items.len + n > max_kept) {
+                        t.bad = "a layout's index over 1 MiB";
+                        return;
+                    }
+                    try k.appendSlice(t.a, rest[0..n]);
+                }
+                t.left -= n;
+                rest = rest[n..];
+                continue;
+            }
+            if (t.pad > 0) {
+                const n: usize = @intCast(@min(t.pad, rest.len));
+                t.pad -= n;
+                rest = rest[n..];
+                continue;
+            }
+            const n = @min(512 - t.head_len, rest.len);
+            @memcpy(t.head[t.head_len..][0..n], rest[0..n]);
+            t.head_len += n;
+            rest = rest[n..];
+            if (t.head_len == 512) {
+                t.head_len = 0;
+                try t.entry();
+            }
+        }
+    }
+
+    fn entry(t: *TarScan) !void {
+        const h = &t.head;
+        if (std.mem.allEqual(u8, h, 0)) {
+            t.done = true;
+            return;
+        }
+        const size = octal(h[124..136]) orelse {
+            t.bad = "a body that is not a tar";
+            return;
+        };
+        t.left = size;
+        t.pad = std.mem.alignForward(u64, size, 512) - size;
+        const was_long = t.long_next;
+        t.long_next = false;
+        const name = std.mem.trimStart(u8, if (was_long) std.mem.sliceTo(t.long.items, 0) else std.mem.sliceTo(h[0..100], 0), "./");
+        t.keep = switch (h[156]) {
+            'L' => blk: {
+                t.long.clearRetainingCapacity();
+                t.long_next = true;
+                break :blk &t.long;
+            },
+            '0', 0 => if (std.mem.eql(u8, name, "index.json"))
+                &t.index
+            else if (std.mem.eql(u8, name, "manifest.json")) &t.manifest else null,
+            else => null,
+        };
+    }
+};
+
+/// What a load's layout names: each image's manifest digest, with its name if it has one.
+pub const Named = struct { digest: []const u8, name: []const u8 };
+
+/// The images an OCI layout's `index.json` lists, as BuildKit's exporters write it.
+pub fn indexImages(a: Allocator, index: []const u8) !?[]const Named {
+    const Desc = struct { mediaType: []const u8 = "", digest: []const u8, annotations: ?std.json.ArrayHashMap([]const u8) = null };
+    const doc = std.json.parseFromSliceLeaky(struct { manifests: []const Desc }, a, index, .{ .ignore_unknown_fields = true }) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        return null;
+    };
+    const out = try a.alloc(Named, doc.manifests.len);
+    for (doc.manifests, out) |d, *o| o.* = .{
+        .digest = d.digest,
+        .name = if (d.annotations) |an| (an.map.get("io.containerd.image.name") orelse "") else "",
+    };
+    return out;
+}
+
 /// The command of an exec in a builder, if it is one buildx runs.
 pub fn commandOf(body: []const u8, a: Allocator) !union(enum) { ok: Command, refused: []const u8 } {
     const v = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch |e| {
@@ -601,4 +766,49 @@ test "api_buildx: builders by name or ID, their volumes kept past them until rem
     st.execs[3].state = .done;
     try st.addExec(.{ .id = @splat('z'), .builder = id, .command = .workers });
     try testing.expectEqual(@as(usize, max_execs), st.n_execs);
+}
+
+test "api_buildx: a load's tar scanned as it streams: its index found, its blobs passed over, in any pieces" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tar: std.Io.Writer.Allocating = .init(a);
+    const W = struct {
+        fn file(w: *std.Io.Writer, name: []const u8, typeflag: u8, body: []const u8) !void {
+            var h: [512]u8 = @splat(0);
+            @memcpy(h[0..name.len], name);
+            _ = try std.fmt.bufPrint(h[124..136], "{o:0>11}", .{body.len});
+            h[156] = typeflag;
+            try w.writeAll(&h);
+            try w.writeAll(body);
+            try w.splatByteAll(0, std.mem.alignForward(usize, body.len, 512) - body.len);
+        }
+    };
+    const index = "{\"manifests\":[{\"digest\":\"sha256:aa\",\"annotations\":{\"io.containerd.image.name\":\"docker.io/library/app:1\"}}]}";
+    try W.file(&tar.writer, "blobs/sha256/aa", '0', &@as([700]u8, @splat('x')));
+    try W.file(&tar.writer, "././@LongLink", 'L', "index.json\x00");
+    try W.file(&tar.writer, "ignored-name", '0', index);
+    try W.file(&tar.writer, "oci-layout", '0', "{}");
+    try tar.writer.splatByteAll(0, 1024);
+    for ([_]usize{ 1, 7, 512, 4096 }) |piece| {
+        var buf: [64]u8 = undefined;
+        var scan: TarScan = .init(a, &buf);
+        var rest = tar.written();
+        while (rest.len > 0) {
+            const n = @min(piece, rest.len);
+            try scan.interface.writeAll(rest[0..n]);
+            rest = rest[n..];
+        }
+        try scan.interface.flush();
+        try testing.expect(scan.done);
+        try testing.expect(scan.bad == null);
+        const named = (try indexImages(a, scan.index.items)).?;
+        try testing.expectEqualStrings("sha256:aa", named[0].digest);
+        try testing.expectEqualStrings("docker.io/library/app:1", named[0].name);
+    }
+    var buf: [64]u8 = undefined;
+    var scan: TarScan = .init(a, &buf);
+    try scan.interface.writeAll("not a tar" ++ @as([503]u8, @splat(1)));
+    try scan.interface.flush();
+    try testing.expect(scan.bad != null);
 }

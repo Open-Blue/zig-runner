@@ -41,7 +41,7 @@ pub const Runs = struct {
     gate: *api_build.Builds,
 
     pub fn runner(x: *Runs) docker_api.Runner {
-        return .{ .ptr = x, .pullFn = pull, .startFn = start, .pushFn = push };
+        return .{ .ptr = x, .pullFn = pull, .startFn = start, .pushFn = push, .layoutFn = layout };
     }
 
     /// `docker pull`: the image fetched into the store, or found there, as a service's is
@@ -100,6 +100,25 @@ pub const Runs = struct {
             return .{ .failed = why };
         };
         return .{ .pushed = pushed };
+    }
+
+    /// BuildKit's `oci` and `docker` exporters (`docker buildx build --load` on buildx's
+    /// docker-container driver): the image as an OCI layout, its blobs the ones a push sends, made
+    /// in the image store or taken from there. Through the gate, as a push is.
+    fn layout(ptr: *anyopaque, a: Allocator, req: docker_api.LayoutRequest) anyerror!docker_api.Laid {
+        const x: *Runs = @ptrCast(@alignCast(ptr));
+        const b = x.gate.enter() orelse return .{ .failed = ended_step };
+        defer x.gate.leave();
+        var why: []const u8 = "";
+        const l = oci_push.layout(a, x.gpa, x.io, .{ .root = b.store_cfg.root }, .{
+            .lowers = req.image.lowers,
+            .config = req.image.config,
+            .created_ms = req.image.created_ms,
+        }, .{ .names = req.names, .ids = b.ids(), .docker = req.docker }, &why) catch |e| {
+            if (e == error.Canceled) return e;
+            return .{ .failed = if (why.len > 0) why else try std.fmt.allocPrint(a, "the image's layout: {t}", .{e}) };
+        };
+        return .{ .laid = l };
     }
 
     /// `docker start`: the container's sandbox set up from what the Backend has now, and run on a

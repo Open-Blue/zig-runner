@@ -13711,8 +13711,6 @@ test "native docker api: docker buildx build with the docker driver, as build-pu
         \\  --secret id=tok,env=ZR_SECRET --iidfile /tmp/iid2 --metadata-file /tmp/meta2.json --progress plain . 2>&1 ||
         \\  echo "push: failed"
         \\echo "meta2: $(tr -d '\n ' < /tmp/meta2.json 2>/dev/null)"
-        \\# What the docker-container driver's builder would be is refused, with the fix.
-        \\echo "container driver: $(docker buildx create --driver docker-container --name zr --bootstrap 2>&1 | tail -n 2 | tr '\n' ' ')"
     , .{ secret, server.port });
     const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
     if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
@@ -13737,7 +13735,6 @@ test "native docker api: docker buildx build with the docker driver, as build-pu
         "build: sha256:",
     });
     try std.testing.expect(std.mem.indexOf(u8, got.text, "Dockerfile app skip.txt") == null);
-    try expectAll(got.text, &.{"not supported by zig-runner yet: a BuildKit builder container"});
     // Never a secret in what the builds said or wrote: only the script that set it shows it.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, got.text, secret));
     if (std.os.linux.geteuid() == 0) {
@@ -13769,6 +13766,94 @@ test "native docker api: docker buildx build with the docker driver, as build-pu
     try std.testing.expectEqualStrings("https://github.com/o/r/actions/runs/1", st.predicate.builder.id);
     try std.testing.expectEqualStrings("https://mobyproject.org/buildkit@v1", st.predicate.buildType);
     try std.testing.expectEqualStrings("push", st.predicate.invocation.parameters.args.map.get("build-arg:WHO").?);
+    try std.testing.expect(std.mem.indexOf(u8, statement, secret) == null);
+}
+
+test "native docker api: docker buildx with setup-buildx-action's default docker-container driver: create --use, --load named and labelled, --push by the digest buildx reports, rm; what it cannot do refused by name" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    cfg.docker_api = true;
+    cfg.images = try @import("docker_action.zig").testImage(arena, &tmp, "zr-test/base:1",
+        \\{"config":{"Env":["PATH=/usr/bin:/bin"]}}
+    );
+    var server: testregistry.PushRegistry = .{};
+    try server.start();
+    defer server.stop();
+    const secret = "zr-secret-never-in-the-log-91c2";
+    const script = try std.fmt.allocPrint(arena,
+        \\if ! docker buildx version >/dev/null 2>&1; then echo "buildx: ""none"; exit 0; fi
+        \\mkdir -p /tmp/bxc/app && cd /tmp/bxc
+        \\printf 'FROM zr-test/base:1\nARG WHO\nLABEL org.example.from=dockerfile\nCOPY app /app\nRUN echo "built for $WHO"\n' > Dockerfile
+        \\echo hi > app/run
+        \\# setup-buildx-action's: a builder of the default driver, docker-container, used from now on.
+        \\docker buildx create --use --name zr-ci 2>&1
+        \\docker buildx inspect --bootstrap 2>&1 | grep -E '^(Driver|Status|Platforms):' | tr -s ' ' | sed 's/^/inspect: /'
+        \\docker buildx build --load -t bxc:1 --build-arg WHO=loaded --label org.example.flag=yes \
+        \\  --metadata-file /tmp/meta.json --progress plain . 2>&1
+        \\echo "image: $(docker image inspect -f '{{{{json .Config.Labels}}}}' bxc:1)"
+        \\echo "meta: $(tr -d '\n ' < /tmp/meta.json)"
+        \\export ZR_SECRET={s}
+        \\docker buildx build --push -t 127.0.0.1:{d}/test/bxc:v1 --build-arg WHO=pushed \
+        \\  --attest type=provenance,mode=min,builder-id=https://github.com/o/r/actions/runs/2 \
+        \\  --secret id=tok,env=ZR_SECRET --metadata-file /tmp/meta2.json --progress plain . 2>&1 ||
+        \\  echo "push: failed"
+        \\echo "meta2: $(tr -d '\n ' < /tmp/meta2.json 2>/dev/null)"
+        \\# What the stand-in does not do is refused by name, the build not run.
+        \\docker buildx build --output type=local,dest=/tmp/out --progress plain . 2>&1 | grep -o 'not supported by zig-runner yet: [^"]*' | head -n 1 | sed 's/^/local: /'
+        \\docker buildx rm zr-ci 2>&1 && echo "rm: done"
+    , .{ secret, server.port });
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    if (std.mem.indexOf(u8, got.text, "buildx: none") != null) return;
+    try expectAll(got.text, &.{
+        "inspect: Driver: docker-container",
+        "inspect: Status: running",
+        // --load: the image the job's, under its name, its labels both, its RUN's arg.
+        "\"org.example.flag\":\"yes\"",
+        "\"org.example.from\":\"dockerfile\"",
+        "built for loaded",
+        "local: not supported by zig-runner yet: ",
+        "rm: done",
+    });
+    // The digest buildx reports for --load is the layout's manifest's.
+    try expectAll(got.text, &.{"\"containerimage.digest\":\"sha256:"});
+    // Never a secret in what the builds said or wrote: only the script that set it shows it.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, got.text, secret));
+    if (std.os.linux.geteuid() == 0) {
+        // A root runner's job has a network of its own: the host's loopback is not its to push to.
+        try expectAll(got.text, &.{"not supported by zig-runner yet: 127.0.0.1:"});
+        try std.testing.expect((try server.manifest(arena, "test/bxc", "v1")) == null);
+        return;
+    }
+    // --push: the tag names an index of the image and its provenance, by the digest buildx says.
+    const index = (try server.manifest(arena, "test/bxc", "v1")) orelse {
+        std.debug.print("{s}\n", .{got.text});
+        return error.TestUnexpectedResult;
+    };
+    try expectAll(got.text, &.{try std.fmt.allocPrint(arena, "\"containerimage.digest\":\"{s}\"", .{try registry.digestOf(arena, index)})});
+    const Index = struct { manifests: []const struct { digest: []const u8 } };
+    const idx = try std.json.parseFromSliceLeaky(Index, arena, index, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqual(@as(usize, 2), idx.manifests.len);
+    const att = (try server.manifest(arena, "test/bxc", idx.manifests[1].digest)).?;
+    const M = struct { layers: []const struct { digest: []const u8 } };
+    const m = try std.json.parseFromSliceLeaky(M, arena, att, .{ .ignore_unknown_fields = true });
+    const statement = (try server.blob(arena, "test/bxc", m.layers[0].digest)).?;
+    const S = struct {
+        subject: []const struct { digest: struct { sha256: []const u8 } },
+        predicate: struct {
+            builder: struct { id: []const u8 },
+            invocation: struct { parameters: struct { args: std.json.ArrayHashMap([]const u8) } },
+        },
+    };
+    const st = try std.json.parseFromSliceLeaky(S, arena, statement, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqualStrings(idx.manifests[0].digest["sha256:".len..], st.subject[0].digest.sha256);
+    try std.testing.expectEqualStrings("https://github.com/o/r/actions/runs/2", st.predicate.builder.id);
+    try std.testing.expectEqualStrings("pushed", st.predicate.invocation.parameters.args.map.get("build-arg:WHO").?);
     try std.testing.expect(std.mem.indexOf(u8, statement, secret) == null);
 }
 
