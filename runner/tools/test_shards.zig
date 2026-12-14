@@ -96,12 +96,13 @@ fn slow(name: []const u8) bool {
 /// and the rest alternate as before: a deterministic split, the same in every process, needing no
 /// file at run time. CI keeps it in view (ZIG_TEST_HEAVY_CHECK, `checkHeavy`): a test whose
 /// time, scaled to this table's machine, is `drift_report_ns` or more off its weight here (none,
-/// when it is not listed) is a warning on the root part, with the line to write. Refresh: run the root part with ZIG_TEST_TIMES=1 (`time:` lines,
-/// longest first), and put the tests of 1 s and more here; a test missing or out of date only
+/// when it is not listed) is a warning on the root part, with the line to write. Refresh: run the
+/// root part with ZIG_TEST_TIMES=1 (`time:` lines, longest first), and put the tests of 1 s and more here; a test missing or out of date only
 /// makes the parts less equal, never drops or repeats a test.
 const heavy = [_]struct { u32, []const u8 }{
     .{ 1377, "root runner: a native checkout and an action's fetch resolve through the job's resolver, as root and as the runner user, with a Zig seed below" },
-    .{ 1060, "a native job cancelled at the end of any phase, by GitHub or by the runner, leaves nothing and the next job runs" },
+    .{ 530, "a native job cancelled by GitHub at the end of any phase leaves nothing and the next job runs" },
+    .{ 530, "a native job cancelled by the runner at the end of any phase leaves nothing and the next job runs" },
     .{ 231, "native nft: a job's frames to a link-local group address reach nothing of the host's" },
     .{ 210, "native nft: a job's frames carry its veth's MAC, and cannot add or move entries of the bridge's table (#616)" },
     .{ 202, "native docker api: while job A is running, job B cannot reach A's socket, finds no other socket, and has an API of its own" },
