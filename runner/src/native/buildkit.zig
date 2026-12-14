@@ -2428,3 +2428,69 @@ test "buildkit: what is not served is refused by name at once, and an unknown me
     cli.stop();
     _ = s.stop();
 }
+
+/// Whether `want` and `got` are the same JSON, objects' keys in any order; a string of `want`
+/// with `amd64` in it stands for this machine's architecture, and the build's id and times
+/// (`volatile`) only need to be strings.
+fn sameJson(want: std.json.Value, got: std.json.Value, key: []const u8) bool {
+    const volatile_keys = [_][]const u8{ "buildInvocationID", "buildStartedOn", "buildFinishedOn" };
+    for (volatile_keys) |v| if (std.mem.eql(u8, key, v)) return got == .string;
+    if (std.meta.activeTag(want) != std.meta.activeTag(got)) return false;
+    switch (want) {
+        .object => |wo| {
+            if (wo.count() != got.object.count()) return false;
+            var it = wo.iterator();
+            while (it.next()) |e| {
+                const g = got.object.get(e.key_ptr.*) orelse return false;
+                if (!sameJson(e.value_ptr.*, g, e.key_ptr.*)) return false;
+            }
+            return true;
+        },
+        .array => |wa| {
+            if (wa.items.len != got.array.items.len) return false;
+            for (wa.items, got.array.items) |w, g| if (!sameJson(w, g, key)) return false;
+            return true;
+        },
+        .string => |ws| {
+            var buf: [256]u8 = undefined;
+            const n = std.mem.replace(u8, ws[0..@min(ws.len, 128)], "amd64", archName(), &buf);
+            const len = ws[0..@min(ws.len, 128)].len - n * "amd64".len + n * archName().len;
+            return std.mem.eql(u8, buf[0..len], got.string);
+        },
+        .bool => return want.bool == got.bool,
+        else => return std.meta.eql(want, got),
+    }
+}
+
+test "buildkit: the provenance is the real daemon's, field for field, for the same build (Docker 29.1.3's min mode, captured)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The captured build's: `docker buildx build --build-arg WHO=me --build-arg SECRETISH=s3cr3t
+    // --label l1=v1 .`, FROM busybox (pulled as its index's digest).
+    var b: Build = .{ .arena = undefined, .ref = "rh921mrp8q8ugev1anqpal35z", .started_ms = 1_797_278_849_733 };
+    b.attrs = &.{
+        .{ .key = "label:l1", .value = "v1" },
+        .{ .key = "filename", .value = "Dockerfile" },
+        .{ .key = "image-resolve-mode", .value = "local" },
+        .{ .key = "attest:provenance", .value = "mode=min,inline-only=true" },
+        .{ .key = "build-arg:WHO", .value = "me" },
+        .{ .key = "build-arg:SECRETISH", .value = "s3cr3t" },
+    };
+    var why: []const u8 = "";
+    const p = (try provenanceOf(a, b.attrs, &why)).?;
+    const img: docker_images.Image = .{
+        .id = "sha256:" ++ @as([64]u8, @splat('b')),
+        .created_ms = 0,
+        .config = .{},
+        .lowers = &.{},
+        .materials = &.{.{ .ref = "busybox", .digest = "sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4" }},
+    };
+    const ours = try predicateOf(a, undefined, &b, p, img);
+    const want = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("testdata/buildkit/provenance-docker-29.1.3.json"), .{});
+    const got = try std.json.parseFromSliceLeaky(std.json.Value, a, ours, .{});
+    if (!sameJson(want, got, "")) {
+        std.debug.print("ours:\n{s}\n", .{ours});
+        return error.TestUnexpectedResult;
+    }
+}

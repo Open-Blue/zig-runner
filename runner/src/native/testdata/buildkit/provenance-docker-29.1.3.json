@@ -1,0 +1,49 @@
+{
+  "builder": {
+    "id": ""
+  },
+  "buildType": "https://mobyproject.org/buildkit@v1",
+  "materials": [
+    {
+      "uri": "pkg:docker/busybox@latest?platform=linux%2Famd64",
+      "digest": {
+        "sha256": "a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
+      }
+    }
+  ],
+  "invocation": {
+    "configSource": {
+      "entryPoint": "Dockerfile"
+    },
+    "parameters": {
+      "frontend": "dockerfile.v0",
+      "args": {
+        "build-arg:SECRETISH": "s3cr3t",
+        "build-arg:WHO": "me",
+        "label:l1": "v1"
+      },
+      "locals": [
+        {
+          "name": "context"
+        },
+        {
+          "name": "dockerfile"
+        }
+      ]
+    },
+    "environment": {
+      "platform": "linux/amd64"
+    }
+  },
+  "metadata": {
+    "buildInvocationID": "rh921mrp8q8ugev1anqpal35z",
+    "buildStartedOn": "2026-12-14T15:07:29.733592663-05:00",
+    "buildFinishedOn": "2026-12-14T15:07:31.738612999-05:00",
+    "completeness": {
+      "parameters": true,
+      "environment": true,
+      "materials": false
+    },
+    "reproducible": false
+  }
+}
