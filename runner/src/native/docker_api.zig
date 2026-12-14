@@ -11,9 +11,12 @@
 //! `Config.runner` (`api_run.zig`), whose create checks every option (`parseCreate`: carried out
 //! or refused by name, never ignored), and whose attach, wait and logs take over the connection
 //! (`serveAttach`, `serveWait`, `serveLogs`); stage 3 adds `docker push` (`oci/push.zig`, through
-//! `Runner.pushFn` and `servePush`). Everything else is 501
-//! `{"message":"not supported by zig-runner yet: <METHOD> <path>"}`, and BuildKit's `/grpc`,
-//! `/session` and `/build?version=2` get the hint that the classic builder is the one served.
+//! `Runner.pushFn` and `servePush`); stage 5 adds BuildKit's API (`buildkit.zig`), for `docker
+//! buildx build` and docker/build-push-action with the `docker` driver: `/grpc` and `/session`,
+//! each upgraded to h2c (BuildKit's Control and gateway; the CLI's session, its files and
+//! credentials). Everything else is 501 `{"message":"not supported by zig-runner yet: <METHOD>
+//! <path>"}`; `/build?version=2` and the `docker-container` driver's builder container get the
+//! hint of what is served instead.
 //!
 //! An optional `/v1.NN` prefix is stripped (1.24 to 1.52 are served; others get Docker's own 400).
 //!
@@ -39,6 +42,7 @@ const docker_containers = @import("docker_containers.zig");
 const timefmt = @import("../timefmt.zig");
 const oci_layer = @import("oci/layer.zig");
 const registry = @import("oci/registry.zig");
+const buildkit = @import("buildkit.zig");
 const Sha256 = @import("../sha256.zig").Sha256;
 
 /// The newest API version served, answered as `API-Version`.
@@ -53,8 +57,12 @@ pub const socket_at = "/var/run/docker.sock";
 /// What the job's steps get in their environment (a workflow's own `env:` wins).
 pub const env_host = "unix://" ++ socket_at;
 
-pub const buildkit_hint = "BuildKit is not supported by zig-runner yet; DOCKER_BUILDKIT=0 is set " ++
-    "for you, and docker buildx / docker/build-push-action need a later stage";
+pub const buildkit_hint = "not supported by zig-runner yet: BuildKit's builds as POST /build?version=2; " ++
+    "docker buildx build (and docker build, which runs it) is served through /grpc and /session";
+/// What a `docker-container` driver's builder gets: its container is not run (stage 5b).
+pub const builder_container_hint = "not supported by zig-runner yet: a BuildKit builder container " ++
+    "(buildx's docker-container driver, moby/buildkit); use the docker driver: driver: docker in " ++
+    "docker/setup-buildx-action, or no setup-buildx-action step (docker buildx use default)";
 pub const build_stage_1b = "not supported by zig-runner yet (stage 1b)";
 
 pub const Limits = struct {
@@ -232,6 +240,8 @@ pub const Server = struct {
     images: docker_images.Index,
     /// The job's containers (stage 2).
     containers: docker_containers.Table,
+    /// BuildKit's sessions, builds and provenance (stage 5).
+    buildkit: buildkit.Hub = .{},
     path: []const u8,
     listen_fd: linux.fd_t,
     /// Readable for good once `stop` is called.
@@ -350,6 +360,7 @@ pub const Server = struct {
         gpa.free(s.slots);
         s.containers.deinit();
         s.images.deinit();
+        s.buildkit.deinit(gpa);
         gpa.destroy(s);
         return st;
     }
@@ -423,7 +434,7 @@ pub const Server = struct {
         _ = linux.read(s.settle_fd, std.mem.asBytes(&drained).ptr, @sizeOf(u64));
     }
 
-    fn bump(s: *Server, comptime field: []const u8) void {
+    pub fn bump(s: *Server, comptime field: []const u8) void {
         _ = @field(s.counters, field).fetchAdd(1, .acq_rel);
     }
 
@@ -883,6 +894,8 @@ const Request = struct {
     upgrade: bool = false,
     /// `X-Registry-Auth`, as it came (base64 of JSON); "" for none.
     registry_auth: []const u8 = "",
+    /// The whole head, for what is read of it elsewhere (a BuildKit session's headers).
+    head: []const u8 = "",
 };
 
 const ParseError = error{ Malformed, TargetTooLong };
@@ -904,6 +917,7 @@ fn parseHead(head: []const u8, lim: Limits) ParseError!Request {
     const http11 = std.mem.eql(u8, version, "HTTP/1.1");
     if (!http11 and !std.mem.eql(u8, version, "HTTP/1.0")) return error.Malformed;
     var req: Request = .{
+        .head = head,
         .method = method,
         .target = target,
         .keep_alive = http11,
@@ -964,7 +978,7 @@ const Answer = struct {
 };
 
 const Handoff = struct {
-    kind: enum { create, pull, push, wait, attach, logs },
+    kind: enum { create, pull, push, wait, attach, logs, grpc, session },
     /// The container's name or ID, or the image's name for a push, as the path gave it.
     target: []const u8 = "",
     query: []const u8,
@@ -1074,16 +1088,15 @@ fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answ
             path = if (v.rest.len == 0) "/" else v.rest;
         },
     }
-    // `docker buildx build` looks for its builder's container (`buildx_buildkit_<name>`) first.
-    if (std.mem.eql(u8, path, "/grpc") or std.mem.eql(u8, path, "/session") or
-        std.mem.startsWith(u8, path, "/containers/buildx_buildkit"))
-        return failure(a, 501, buildkit_hint);
     const m = match(method, path) orelse return failure(a, 501, try std.fmt.allocPrint(
         a,
         "not supported by zig-runner yet: {s} {s}",
         .{ try cleanText(a, method, 16), try cleanText(a, path, 200) },
     ));
     const name = m.param;
+    // The docker-container driver's builder (`buildx_buildkit_<name>`, moby/buildkit): not run.
+    if (std.mem.startsWith(u8, path, "/containers/buildx_buildkit") or try builderContainer(a, method, path, query))
+        return failure(a, 501, builder_container_hint);
     return switch (m.endpoint.route) {
         .ping => .{ .status = 200, .body = "OK", .content_type = "text/plain; charset=utf-8", .plain = true },
         .version => .{ .status = 200, .body = s.version_body, .plain = true },
@@ -1129,12 +1142,14 @@ fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answ
         .container_logs => .{ .status = 200, .body = "", .handoff = .{ .kind = .logs, .target = name, .query = query } },
         .container_inspect => try inspectContainer(a, s, name),
         .container_remove => try removeContainer(a, s, name, query),
+        .grpc => .{ .status = 200, .body = "", .handoff = .{ .kind = .grpc, .query = query } },
+        .session => .{ .status = 200, .body = "", .handoff = .{ .kind = .session, .query = query } },
     };
 }
 
 /// Every endpoint the API serves, in the order a request is matched against them: `route`
-/// answers a request only through the entry it matches, and anything that matches none is 501
-/// (BuildKit's `/grpc` and `/session`, and buildx's builder lookup, with the hint). The "Set up
+/// answers a request only through the entry it matches, and anything that matches none is 501.
+/// The "Set up
 /// job" note lists their `serves` (`served_commands`), and docs/docker-api.md, "What is served",
 /// is this table for readers.
 pub const endpoints = [_]Endpoint{
@@ -1159,6 +1174,9 @@ pub const endpoints = [_]Endpoint{
     .{ .method = "GET", .path = "/containers/{id}/logs", .route = .container_logs, .serves = "docker logs" },
     .{ .method = "GET", .path = "/containers/{id}/json", .route = .container_inspect, .serves = "docker inspect" },
     .{ .method = "DELETE", .path = "/containers/{id}", .route = .container_remove, .serves = "docker rm" },
+    // BuildKit's API (stage 5), each an upgrade to h2c.
+    .{ .method = "POST", .path = "/grpc", .route = .grpc, .serves = "docker buildx build" },
+    .{ .method = "POST", .path = "/session", .route = .session, .serves = "" },
 };
 
 /// One endpoint of `endpoints`.
@@ -1212,6 +1230,8 @@ pub const Route = enum {
     container_logs,
     container_inspect,
     container_remove,
+    grpc,
+    session,
 };
 
 comptime {
@@ -1578,7 +1598,7 @@ fn receiveBody(src: *BodySource, req: Request, out: *std.Io.Writer, max: u64) Bo
 
 /// The context's tar (plain, gzip or zstd) unpacked into `dir`, as an image layer is: nothing in
 /// it can name a place outside `dir` (`oci/layer.zig`). Null, or why it could not be.
-fn unpackContext(s: *Server, a: Allocator, tar_path: []const u8, dir: []const u8) ?[]const u8 {
+pub fn unpackContext(s: *Server, a: Allocator, tar_path: []const u8, dir: []const u8) ?[]const u8 {
     const cwd = std.Io.Dir.cwd();
     cwd.createDirPath(s.io, dir) catch return "the build context's directory could not be made";
     const dz = a.dupeSentinel(u8, dir, 0) catch return "out of memory";
@@ -1618,7 +1638,7 @@ const BuildStream = struct {
 
     fn begin(st: *BuildStream) bool {
         st.arena = .init(st.s.gpa);
-        st.raw("HTTP/1.1 200 OK\r\nApi-Version: " ++ api_version ++ "\r\nBuilder-Version: 1\r\n" ++
+        st.raw("HTTP/1.1 200 OK\r\nApi-Version: " ++ api_version ++ "\r\nBuilder-Version: 2\r\n" ++
             "Docker-Experimental: false\r\nOstype: linux\r\nServer: zig-runner (linux)\r\n" ++
             "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
         return st.ok;
@@ -1721,7 +1741,7 @@ fn isTrue(v: []const u8) bool {
 
 /// A build's context and its tar, gone with the build; one that cannot be removed is said, as it
 /// stays in the job's directory until the job's end.
-fn removeScratch(io: std.Io, tar_path: []const u8, dir_path: []const u8) void {
+pub fn removeScratch(io: std.Io, tar_path: []const u8, dir_path: []const u8) void {
     const cwd = std.Io.Dir.cwd();
     cwd.deleteFile(io, tar_path) catch |e| if (e != error.FileNotFound)
         std.log.warn("docker api: a build's context {s} is left until the job ends: {t}", .{ tar_path, e });
@@ -2191,6 +2211,37 @@ fn serveHandoff(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Hando
         .wait => serveWait(s, fd, a, req, h),
         .attach => serveAttach(s, fd, a, req, h),
         .logs => serveLogs(s, fd, a, req, h),
+        .grpc, .session => serveUpgrade(s, fd, a, req, h, prefix),
+    }
+}
+
+/// A request of buildx's docker-container driver for its builder: its container's create
+/// (`buildx_buildkit_<name>`), or the pull of the image it runs (`moby/buildkit:buildx-stable-1`).
+fn builderContainer(a: Allocator, method: []const u8, path: []const u8, query: []const u8) !bool {
+    if (!std.mem.eql(u8, method, "POST")) return false;
+    if (std.mem.eql(u8, path, "/containers/create")) {
+        const name = (try queryParam(a, query, "name")) orelse return false;
+        return std.mem.startsWith(u8, std.mem.trimStart(u8, name, "/"), "buildx_buildkit_");
+    }
+    if (std.mem.eql(u8, path, "/images/create")) {
+        const tag = (try queryParam(a, query, "tag")) orelse "";
+        return std.mem.eql(u8, tag, "buildx-stable-1");
+    }
+    return false;
+}
+
+/// `/grpc` and `/session`: the connection upgraded to h2c (`101`), then BuildKit's
+/// (`buildkit.zig`) until the client goes or the job ends.
+fn serveUpgrade(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff, prefix: []const u8) void {
+    if (!req.upgrade) return finishWith(s, fd, a, req, failure(a, 400, "BuildKit's endpoints are an upgrade " ++
+        "to h2c (Connection: Upgrade, Upgrade: h2c)") catch Answer.oom, false);
+    const head = if (h.kind == .session) buildkit.sessionHead(a, req.head) catch return else buildkit.SessionHead{};
+    if (h.kind == .session and head.uuid.len == 0)
+        return finishWith(s, fd, a, req, failure(a, 400, "a session needs its X-Docker-Expose-Session-Uuid") catch Answer.oom, false);
+    sendAll(s, fd, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n", s.cfg.limits.write_ms) catch return;
+    switch (h.kind) {
+        .grpc => buildkit.serveGrpc(s, fd, prefix),
+        else => buildkit.serveSession(s, fd, head, prefix),
     }
 }
 
@@ -2890,7 +2941,7 @@ fn reply(s: *Server, fd: linux.fd_t, a: Allocator, status: u16, answer: Answer, 
     const code = if (answer.status == 0) status else answer.status;
     var out: std.Io.Writer.Allocating = .init(a);
     out.writer.print(
-        "HTTP/1.1 {d} {s}\r\nApi-Version: " ++ api_version ++ "\r\nBuilder-Version: 1\r\n" ++
+        "HTTP/1.1 {d} {s}\r\nApi-Version: " ++ api_version ++ "\r\nBuilder-Version: 2\r\n" ++
             "Docker-Experimental: false\r\nOstype: linux\r\nServer: zig-runner (linux)\r\n" ++
             "Content-Type: {s}\r\nContent-Length: {d}\r\nConnection: {s}\r\n\r\n",
         .{
@@ -3026,7 +3077,7 @@ test "docker api: /_ping answers OK with Docker's headers, with and without a ve
         try testing.expectEqual(@as(u16, 200), statusOf(text));
         try testing.expectEqualStrings("OK", bodyOf(text));
         try expectContains(text, "Api-Version: 1.52\r\n");
-        try expectContains(text, "Builder-Version: 1\r\n");
+        try expectContains(text, "Builder-Version: 2\r\n");
         try expectContains(text, "Ostype: linux\r\n");
         try expectContains(text, "Content-Length: 2\r\n");
     }
@@ -3509,16 +3560,18 @@ test "docker api: a build refused before it starts: bad tags, options not served
     try testing.expect(try buildParams(a, "dockerfile=ci%2F..%2F..%2FDockerfile") == .refused);
 }
 
-test "docker api: BuildKit's endpoints get the hint, the classic /build says stage 1b" {
+test "docker api: BuildKit's endpoints want an upgrade, a builder container is refused with the fix, the classic /build says stage 1b" {
     var f = try Fixture.start(test_cfg);
     defer _ = f.finish();
-    try expectMessage(&f, "POST", "/grpc", 501, buildkit_hint);
-    try expectMessage(&f, "POST", "/v1.47/session", 501, buildkit_hint);
+    try expectMessage(&f, "POST", "/grpc", 400, "BuildKit's endpoints are an upgrade to h2c (Connection: Upgrade, Upgrade: h2c)");
+    try expectMessage(&f, "POST", "/v1.47/session", 400, "BuildKit's endpoints are an upgrade to h2c (Connection: Upgrade, Upgrade: h2c)");
     try expectMessage(&f, "POST", "/build?version=2&t=x", 501, buildkit_hint);
-    try expectMessage(&f, "GET", "/v1.52/containers/buildx_buildkit_default/json", 501, buildkit_hint);
+    try expectMessage(&f, "GET", "/v1.52/containers/buildx_buildkit_default/json", 501, builder_container_hint);
+    try expectMessage(&f, "POST", "/v1.52/containers/create?name=buildx_buildkit_ci0", 501, builder_container_hint);
+    try expectMessage(&f, "POST", "/v1.52/images/create?fromImage=docker.io%2Fmoby%2Fbuildkit&tag=buildx-stable-1", 501, builder_container_hint);
     try expectMessage(&f, "POST", "/v1.41/build?t=x&dockerfile=Dockerfile", 501, build_stage_1b);
     try expectMessage(&f, "POST", "/build", 501, build_stage_1b);
-    try testing.expect(std.mem.indexOf(u8, buildkit_hint, "DOCKER_BUILDKIT=0 is set for you") != null);
+    try testing.expect(std.mem.indexOf(u8, builder_container_hint, "driver: docker") != null);
 }
 
 test "docker api: a version out of 1.24 to 1.52 is Docker's 400" {
