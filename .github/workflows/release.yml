@@ -181,7 +181,9 @@ jobs:
   binaries-check:
     name: Binaries (check)
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-    runs-on: ubuntu-26.04
+    # On the pre-prod pool for this repository's own pull requests and the merge queue, once
+    # PREPROD_POOL names x86_64; otherwise GitHub's runner (ci.yml's `test` says how jobs are routed).
+    runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
     timeout-minutes: 30
     permissions:
       contents: read # to check out the code
@@ -217,7 +219,9 @@ jobs:
   binaries-zig-build:
     name: Binaries (same as zig build)
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-    runs-on: ubuntu-26.04
+    # On the pre-prod pool for this repository's own pull requests and the merge queue, once
+    # PREPROD_POOL names x86_64; otherwise GitHub's runner (ci.yml's `test` says how jobs are routed).
+    runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
     timeout-minutes: 30
     permissions:
       contents: read # to check out the code

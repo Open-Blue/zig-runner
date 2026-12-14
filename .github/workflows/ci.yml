@@ -298,25 +298,33 @@ jobs:
       - name: A killed test's leftovers
         run: ZIG_TEST_KILL_CHECK=1 .github/scripts/zig-test.sh
 
-  # A push to main runs on prod, this project's own runner, so every merge exercises it; pull
-  # requests and the merge queue run on GitHub's runner on purpose, cold every time, the worst case
-  # for a build (docs/OPERATIONS.md, "Environments"). The repository variables PROD_RUNNER and PREPROD_RUNNER
-  # hold runs-on labels as JSON (["self-hosted","prod"]); PREPROD_RUNNER is left unset, and unset
-  # means GitHub's runner. Its image is pinned (ubuntu-26.04, not ubuntu-latest) on purpose: an
-  # image change moves what the native passes stand on (AppArmor's userns restriction, idmapped
-  # mounts, nftables), so upgrade it deliberately, here and in the other workflows together.
+  # Where a job runs (docs/CI.md, "Where jobs run"). A push to main runs on prod, this project's own
+  # runner, so every merge exercises it (the repository variable PROD_RUNNER holds its runs-on
+  # labels as JSON, ["self-hosted","prod"]; unset, GitHub's runner stands in). A pull request from
+  # one of this repository's branches, and the merge queue, run on the pre-prod pool, the project's
+  # own machines, for the jobs a native step can run (`[self-hosted, pre-prod, <arch>]`), once the
+  # repository variable PREPROD_POOL names the lane's architecture (x86_64, arm64, or both:
+  # "x86_64,arm64"). Unset, or a lane it does not name, is GitHub's runner, as before the pool.
+  # Every other event, a fork's pull request above all, keeps GitHub's runner: the condition here
+  # is the first of three defences, and a fork's pull request can change it, so the pool's runners
+  # also refuse a fork's code themselves (RUNNER_REFUSE_FORKS) and run only pull_request and
+  # merge_group jobs (RUNNER_TRUSTED_EVENTS; docs/OPERATIONS.md, "The pre-prod pool"). GitHub's
+  # image is pinned (ubuntu-26.04, not ubuntu-latest) on purpose: an image change moves what the
+  # native passes stand on (AppArmor's userns restriction, idmapped mounts, nftables), so upgrade
+  # it deliberately, here and in the other workflows together.
   test:
     name: Tests (x86_64)
-    runs-on: ${{ fromJSON(github.event_name == 'push' && (vars.PROD_RUNNER || '"ubuntu-26.04"') || (vars.PREPROD_RUNNER || '"ubuntu-26.04"')) }}
+    runs-on: ${{ fromJSON(github.event_name == 'push' && (vars.PROD_RUNNER || '"ubuntu-26.04"') || contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","pre-prod","x86_64"]' || '"ubuntu-26.04"') }}
     timeout-minutes: 30
     # The store stress test's workers for 10 s, and 10 s more with the deferred sync, where it defaults to 30 and 15:
     # analysis.yml runs it for minutes on every change to the store and nightly, and here it was 46 s
     # of a Tests job and 31 s of the longest root part.
-    env:
+    env: &test-env
       ZIG_TEST_STORE_STRESS_SECONDS: "10"
     permissions:
       contents: read # to check out the code
-    steps:
+    # The same steps as the cold lane's (`test-cold`, through this anchor).
+    steps: &test-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -360,14 +368,8 @@ jobs:
 
       # The database tests skip themselves here: the Database tests job runs them. On GitHub's
       # runners, whose cache always starts empty, without `zig build` (zig-test.sh); on the
-      # project's own, whose cache is kept, through it, as developers build. On the Pi (ARM64),
-      # -j1 compiles the tests and the runner one after the other: together they peak at about
-      # 1.7 GB, one at a time about 1 GB, so two jobs fit under the engine's 4 GB cap instead of
-      # queueing behind its memory gate. Each job takes about 25 s longer, and the pool finishes
-      # about 38% more of them. The tests' output is only text to this job, never its workflow
-      # commands: the native backend's tests write `##[error]` lines into their jobs' logs (the
-      # process and memory limits), which would otherwise become this job's annotations
-      # (zig-test.sh does the same for its own runs).
+      # project's own (prod and the pre-prod pool), through it, as developers build
+      # (self-hosted-test.sh, which says why it holds a floor on the tests that passed).
       - name: Test
         working-directory: runner
         run: |
@@ -379,35 +381,7 @@ jobs:
             ../.github/scripts/allow-userns.sh
             ZIG_RUNNER_REQUIRE_NATIVE=1 ../.github/scripts/memory-peak.sh compile-and-run -- ../.github/scripts/zig-test.sh
           else
-            stop="tests-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
-            echo "::stop-commands::$stop" >&2
-            log="$(mktemp)"
-            status=0
-            set -o pipefail
-            # The compile and the run apart, each with the memory peak it reached, as one
-            # `memory-peak:` line (memory-peak.sh): the Pi's compile has peaked within a few percent
-            # of its job's 3.1 GB limit and killed one run. `test` after `test-compile` only runs.
-            jobs=()
-            [ "$RUNNER_ARCH" = ARM64 ] && jobs=(-j1)
-            ../.github/scripts/memory-peak.sh compile -- zig build test-compile "${jobs[@]}" --summary all 2>&1 | tee "$log" >&2 || status=$?
-            if [ "$status" = 0 ]; then
-              ../.github/scripts/memory-peak.sh run -- zig build test "${jobs[@]}" --summary all 2>&1 | tee "$log" >&2 || status=$?
-            fi
-            echo "::$stop::" >&2
-            # A floor on the tests that passed (as the overlayfs step's, ZIG_TEST_MIN_PASSED): the
-            # native backend's tests skip, not fail, on a runner that cannot make their sandboxes
-            # (REQUIRE_NATIVE cannot be demanded here: the prod runner's jobs may run where the
-            # namespaces are refused), so a mistake that skips them, or most tests, would stay
-            # green on a push to main. 1086 pass with the native and database tests skipped (a
-            # machine that cannot make sandboxes, 2026-11-13; 1234 in all); 900 leaves room for
-            # tests that differ by architecture.
-            passed="$(sed -n 's/^\([0-9][0-9]*\) passed;.*/\1/p' "$log" | tail -n 1)"
-            rm -f "$log"
-            if [ "$status" = 0 ] && [ "${passed:-0}" -lt 900 ]; then
-              echo "${passed:-0} tests passed, fewer than the 900 expected: tests that should run are skipping" >&2
-              exit 1
-            fi
-            exit "$status"
+            ../.github/scripts/self-hosted-test.sh
           fi
 
       # Nothing may be left under the tests' temporary directory, nor a chain of directories deeper
@@ -465,6 +439,22 @@ jobs:
 
       - name: Every test file is compiled
         run: .github/scripts/test-files.sh
+
+  # Tests (x86_64) once more in the merge queue, on GitHub's runner, cold, while the pool runs the
+  # other: a build that works only with a warm cache, or only on the pool's machines, fails here
+  # before it reaches main, and the steps that need GitHub's runner (the rootless native tests,
+  # overlayfs, the really full disk) run on every merge. Only when the x86_64 lane is on the pool;
+  # otherwise Tests (x86_64) is this already. Skipped on pull requests, so as a required check it
+  # passes there (docs/CI.md, "Required checks").
+  test-cold:
+    name: Tests (x86_64, cold)
+    if: github.event_name == 'merge_group' && contains(vars.PREPROD_POOL, 'x86_64')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env: *test-env
+    permissions:
+      contents: read # to check out the code
+    steps: *test-steps
 
   # The native backend's tests as root, on both architectures, in two parts each. As root they run
   # one at a time (a root job takes the host's first free slot of ids and addresses,
@@ -545,7 +535,7 @@ jobs:
   binaries:
     name: Release builds
     if: github.event_name != 'push'
-    runs-on: ubuntu-26.04
+    runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
     timeout-minutes: 15
     permissions:
       contents: read # to check out the code
@@ -588,7 +578,7 @@ jobs:
     # After Release builds, whose binaries it checks and runs: a second build would take as long again
     # (about 110 s on a runner of its own) for the same bytes.
     needs: binaries
-    runs-on: ubuntu-26.04-arm
+    runs-on: ${{ contains(vars.PREPROD_POOL, 'arm64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","arm64"]') || 'ubuntu-26.04-arm' }}
     timeout-minutes: 30
     permissions:
       contents: read # to check out the code
@@ -609,11 +599,13 @@ jobs:
           "$RUNNER_TEMP/dist/zig-runner-linux-aarch64" --version
 
   # The tests on arm64, rootless; as root they are `native-root`'s. Apart from the release builds
-  # (`arm64-builds`), which used to run first in the same job and held the tests back.
+  # (`arm64-builds`), which used to run first in the same job and held the tests back. On the
+  # pre-prod pool (razorbill, a Pi, as prod), as Tests (x86_64) runs there: through `zig build`, the
+  # native backend's tests skipping in the native step, on 16 KiB pages.
   arm64-test:
     name: Tests (arm64)
     if: github.event_name != 'push'
-    runs-on: ubuntu-26.04-arm
+    runs-on: ${{ contains(vars.PREPROD_POOL, 'arm64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","arm64"]') || 'ubuntu-26.04-arm' }}
     timeout-minutes: 30
     # The store stress test's workers for 10 s, and 10 s more with the deferred sync, where it defaults to 30 and 15:
     # analysis.yml runs it for minutes on every change to the store and nightly, and here it was 46 s
@@ -630,13 +622,16 @@ jobs:
       # What this image gives the job, as facts in its log, and a failure naming a missing tool
       # (image-preflight.sh), not a test that blames itself.
       - name: Runner image preflight
+        if: runner.environment == 'github-hosted'
         run: .github/scripts/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
 
       # Razorbill (a Pi) runs 16 KiB pages; GitHub's arm64 runner has 4 KiB, which the tests here
       # are held to: a test that depends on the page size passes here on 4 KiB and is not seen at
       # 16. Printed either way, and a different size fails, so a runner image that changes it is
-      # noticed here, not by a test that starts failing for no change of ours.
+      # noticed here, not by a test that starts failing for no change of ours. On the pool the
+      # pages are razorbill's.
       - name: Page size
+        if: runner.environment == 'github-hosted'
         run: |
           size=$(getconf PAGESIZE)
           echo "page size: $size bytes (expected 4096 on GitHub's arm64 runner; razorbill has 16384), kernel $(uname -r), $(uname -m)"
@@ -649,13 +644,18 @@ jobs:
       - name: Install Zig
         run: .github/scripts/install-zig.sh
 
-      # As the hosted test job's Test step: the native backend's tests must run here, not skip.
+      # As the test job's Test step: on GitHub's runner the native backend's tests must run, not
+      # skip; on the pool, `zig build test` (self-hosted-test.sh).
       - name: Test
         working-directory: runner
         run: |
-          # Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; lift it on this throwaway VM.
-          ../.github/scripts/allow-userns.sh
-          ZIG_RUNNER_REQUIRE_NATIVE=1 ../.github/scripts/zig-test.sh
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            # Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; lift it on this throwaway VM.
+            ../.github/scripts/allow-userns.sh
+            ZIG_RUNNER_REQUIRE_NATIVE=1 ../.github/scripts/zig-test.sh
+          else
+            ../.github/scripts/self-hosted-test.sh
+          fi
 
       # Nothing may be left under the tests' temporary directory, nor a chain of directories deeper
       # than 32 levels there (tools/test_shards.zig checks each run, naming the tests).
