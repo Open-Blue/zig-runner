@@ -181,8 +181,8 @@ docker_api_path: []const u8 = "",
 api_builds: ?*api_build.Builds = null,
 /// Where in `notes` the note that the job has the API is, for `dropDockerApi` to take away.
 docker_api_note: usize = 0,
-/// Whether the runner put `DOCKER_HOST` and `DOCKER_BUILDKIT` in the job's env (`baseEnv`).
-docker_env_put: [2]bool = .{ false, false },
+/// Whether the runner put `DOCKER_HOST` in the job's env (`baseEnv`).
+docker_host_put: bool = false,
 /// `Config.docker_api_untrusted`: the API stays for a job whose scope is `untrusted` (`base`).
 docker_api_untrusted: bool = false,
 service_binds: []const sandbox.Spec.Bind = &.{},
@@ -1267,12 +1267,12 @@ fn startDockerApi(b: *Backend, id: []const u8, cfg_delay: u32) !void {
     }} });
     // What it answers is the API's own table of what it serves (`docker_api.endpoints`).
     try b.notes.append(b.arena, "Docker API: this job's steps (and a Docker action's container) have a " ++
-        "Docker-compatible API at " ++ docker_api.socket_at ++ " (DOCKER_HOST, DOCKER_BUILDKIT=0 set " ++
-        "unless the image, the container or the workflow sets them). It answers " ++
-        docker_api.served_commands ++ ", with the runner's own Dockerfile builder, and images and " ++
-        "containers of the job's own (each container a sandbox of the job's), all gone with it; " ++
-        "everything else is 501 \"not supported by zig-runner yet\". A step that uses it beyond " ++
-        "/_ping, /version and /info is not stored for replay.");
+        "Docker-compatible API at " ++ docker_api.socket_at ++ " (DOCKER_HOST set unless the image, " ++
+        "the container or the workflow sets it). It answers " ++
+        docker_api.served_commands ++ ", with the runner's own Dockerfile builder (behind BuildKit's " ++
+        "API for docker buildx), and images and containers of the job's own (each container a sandbox " ++
+        "of the job's), all gone with it; everything else is 501 \"not supported by zig-runner yet\". " ++
+        "A step that uses it beyond /_ping, /version and /info is not stored for replay.");
 }
 
 /// Why a job whose cache scope is `untrusted` gets no Docker API (`base`), for "Set up job".
@@ -1302,8 +1302,7 @@ fn dropDockerApi(b: *Backend, why: []const u8) !void {
     var i: usize = 0;
     while (i < b.env.items.len) {
         const e = b.env.items[i];
-        const ours = (b.docker_env_put[0] and std.mem.eql(u8, e.name, "DOCKER_HOST")) or
-            (b.docker_env_put[1] and std.mem.eql(u8, e.name, "DOCKER_BUILDKIT"));
+        const ours = b.docker_host_put and std.mem.eql(u8, e.name, "DOCKER_HOST");
         if (ours) _ = b.env.orderedRemove(i) else i += 1;
     }
     try b.notes.append(b.arena, try std.fmt.allocPrint(b.arena, "Docker API: not served to this " ++
@@ -2180,16 +2179,11 @@ fn baseEnv(b: *Backend, ev: *Evaluator, plan: anytype) !void {
     for (b.container_opts.env) |e| try b.put(e.name, e.value);
     for (plan.container_env) |e| try b.put(e.name, e.value);
     // The job's own Docker API (`startDockerApi`): unless the image or the job container's
-    // `env:` and `--env` set them, and under the workflow's `env:` below.
-    if (b.docker_api_server != null) {
-        if (b.envValue("DOCKER_HOST") == null) {
-            try b.put("DOCKER_HOST", docker_api.env_host);
-            b.docker_env_put[0] = true;
-        }
-        if (b.envValue("DOCKER_BUILDKIT") == null) {
-            try b.put("DOCKER_BUILDKIT", "0");
-            b.docker_env_put[1] = true;
-        }
+    // `env:` and `--env` set it, and under the workflow's `env:` below. `docker build` is
+    // BuildKit's, as with Docker's daemon (`buildkit.zig`): no DOCKER_BUILDKIT is set.
+    if (b.docker_api_server != null and b.envValue("DOCKER_HOST") == null) {
+        try b.put("DOCKER_HOST", docker_api.env_host);
+        b.docker_host_put = true;
     }
     if (ev.job.container != null) b.runtime_path = b.envValue("PATH");
     b.uid = b.image_uid;
@@ -13515,7 +13509,7 @@ const docker_api_probe =
     \\echo "writable: $(touch /run/zr-x /var/run/zr-y 2>&1 && echo run-and-var-run || echo not-writable)"
 ;
 
-test "native docker api: a step reaches its job's socket at /var/run/docker.sock, DOCKER_HOST and DOCKER_BUILDKIT=0 set, a workflow's env wins" {
+test "native docker api: a step reaches its job's socket at /var/run/docker.sock, DOCKER_HOST set (DOCKER_BUILDKIT not), a workflow's env wins" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -13533,7 +13527,7 @@ test "native docker api: a step reaches its job's socket at /var/run/docker.sock
     try std.testing.expect(first.res.succeeded);
     try expectAll(first.text, &.{
         "socket: yes",
-        "env: DOCKER_HOST=unix:///var/run/docker.sock DOCKER_BUILDKIT=0",
+        "env: DOCKER_HOST=unix:///var/run/docker.sock DOCKER_BUILDKIT=unset",
         "ping: OK",
         "\"ID\":\"",
         "images: []",
@@ -13593,7 +13587,7 @@ test "native docker api: a step's docker build is built by the runner, its RUN w
     // The docker CLI's own, when the host has one (CI's runners do): what a workflow runs.
     const cli =
         \\if ! command -v docker >/dev/null; then echo "cli: none"; exit 0; fi
-        \\cd /tmp/ctx && docker build -t cli:1 --build-arg WHO=cli . 2>&1
+        \\cd /tmp/ctx && DOCKER_BUILDKIT=0 docker build -t cli:1 --build-arg WHO=cli . 2>&1
         \\echo "listed: $(docker images --format '{{.Repository}}:{{.Tag}}' | sort | tr '\n' ' ')"
         \\docker tag cli:1 cli:2 && docker rmi cli:1 >/dev/null && echo "cmd: $(docker image inspect -f '{{json .Config.Cmd}}' cli:2)"
     ;
@@ -13680,6 +13674,102 @@ test "native docker api: a step's docker push sends the image its job built, by 
     try std.testing.expectEqual(@as(usize, 2), doc.layers.len);
     const cfg_text = (try server.blob(arena, "test/app", doc.config.digest)).?;
     try std.testing.expect(std.mem.indexOf(u8, cfg_text, "\"Cmd\":[\"cat\",\"/built\"]") != null);
+}
+
+test "native docker api: docker buildx build with the docker driver, as build-push-action runs it: --load with its labels, args and ignore file, docker build through it, --push with its provenance, by the digests buildx reports" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    cfg.docker_api = true;
+    cfg.images = try @import("docker_action.zig").testImage(arena, &tmp, "zr-test/base:1",
+        \\{"config":{"Env":["PATH=/usr/bin:/bin"]}}
+    );
+    var server: testregistry.PushRegistry = .{};
+    try server.start();
+    defer server.stop();
+    const secret = "zr-secret-never-in-provenance-7f3a";
+    const script = try std.fmt.allocPrint(arena,
+        \\if ! docker buildx version >/dev/null 2>&1; then echo "buildx: ""none"; exit 0; fi
+        \\mkdir -p /tmp/bx/app && cd /tmp/bx
+        \\printf 'FROM zr-test/base:1\nARG WHO\nLABEL org.example.from=dockerfile\nCOPY . /ctx\nRUN echo "built for $WHO" && echo "listed: $(ls -A /ctx | tr "\\n" " ")"\n' > Dockerfile
+        \\echo hi > app/run && echo left-out > skip.txt && echo skip.txt > .dockerignore
+        \\docker buildx build --load -t bx:1 --build-arg WHO=bx --label org.example.flag=yes \
+        \\  --iidfile /tmp/iid --metadata-file /tmp/meta.json --progress plain . 2>&1
+        \\echo "iid: $(cat /tmp/iid)"
+        \\echo "inspect: $(docker image inspect -f '{{{{.Id}}}} {{{{json .Config.Labels}}}}' bx:1)"
+        \\echo "meta: $(tr -d '\n ' < /tmp/meta.json)"
+        \\# docker build is buildx's now, as with Docker's daemon; the classic one is DOCKER_BUILDKIT=0's.
+        \\docker build -t bx:2 --build-arg WHO=two --progress plain . 2>&1
+        \\echo "build: $(docker image inspect -f '{{{{.Id}}}}' bx:2)"
+        \\# build-push-action's command line, a secret given to the session as its `secrets:` are.
+        \\export ZR_SECRET={s}
+        \\docker buildx build --push -t 127.0.0.1:{d}/test/bx:v1 --build-arg WHO=push \
+        \\  --attest type=provenance,mode=min,inline-only=true,builder-id=https://github.com/o/r/actions/runs/1 \
+        \\  --secret id=tok,env=ZR_SECRET --iidfile /tmp/iid2 --metadata-file /tmp/meta2.json --progress plain . 2>&1 ||
+        \\  echo "push: failed"
+        \\echo "meta2: $(tr -d '\n ' < /tmp/meta2.json 2>/dev/null)"
+        \\# What the docker-container driver's builder would be is refused, with the fix.
+        \\echo "container driver: $(docker buildx create --driver docker-container --name zr --bootstrap 2>&1 | tail -n 2 | tr '\n' ' ')"
+    , .{ secret, server.port });
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    if (std.mem.indexOf(u8, got.text, "buildx: none") != null) return;
+    // --load: the image the job's, its ID what buildx wrote, its labels both, the args its RUN's,
+    // the ignored file not sent.
+    // What the step printed, not its script's line that printed it.
+    const at = (std.mem.indexOf(u8, got.text, "iid: sha256:") orelse return error.TestUnexpectedResult) + "iid: ".len;
+    if (got.text.len < at + 71) return error.TestUnexpectedResult;
+    const id = got.text[at..][0..71];
+    try expectAll(got.text, &.{
+        try std.fmt.allocPrint(arena, "inspect: {s} ", .{id}),
+        "\"org.example.flag\":\"yes\"",
+        "\"org.example.from\":\"dockerfile\"",
+        try std.fmt.allocPrint(arena, "\"containerimage.config.digest\":\"{s}\"", .{id}),
+        "\"buildx.build.provenance\":",
+        "built for bx",
+        "listed: .dockerignore Dockerfile app ",
+        "[zig-runner] RUN",
+        "built for two",
+        "build: sha256:",
+    });
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "Dockerfile app skip.txt") == null);
+    try expectAll(got.text, &.{"not supported by zig-runner yet: a BuildKit builder container"});
+    // Never a secret in what the builds said or wrote: only the script that set it shows it.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, got.text, secret));
+    if (std.os.linux.geteuid() == 0) {
+        // A root runner's job has a network of its own: the host's loopback is not its to push to.
+        try expectAll(got.text, &.{"not supported by zig-runner yet: 127.0.0.1:"});
+        try std.testing.expect((try server.manifest(arena, "test/bx", "v1")) == null);
+        return;
+    }
+    // --push: the tag names an index of the image and its provenance, by the digest buildx says.
+    const index = (try server.manifest(arena, "test/bx", "v1")) orelse return error.TestUnexpectedResult;
+    try expectAll(got.text, &.{try std.fmt.allocPrint(arena, "\"containerimage.digest\":\"{s}\"", .{try registry.digestOf(arena, index)})});
+    const Index = struct { manifests: []const struct { digest: []const u8, annotations: ?std.json.ArrayHashMap([]const u8) = null } };
+    const idx = try std.json.parseFromSliceLeaky(Index, arena, index, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqual(@as(usize, 2), idx.manifests.len);
+    const att = (try server.manifest(arena, "test/bx", idx.manifests[1].digest)).?;
+    const M = struct { layers: []const struct { digest: []const u8 } };
+    const m = try std.json.parseFromSliceLeaky(M, arena, att, .{ .ignore_unknown_fields = true });
+    const statement = (try server.blob(arena, "test/bx", m.layers[0].digest)).?;
+    const S = struct {
+        subject: []const struct { digest: struct { sha256: []const u8 } },
+        predicate: struct {
+            builder: struct { id: []const u8 },
+            buildType: []const u8,
+            invocation: struct { parameters: struct { args: std.json.ArrayHashMap([]const u8) } },
+        },
+    };
+    const st = try std.json.parseFromSliceLeaky(S, arena, statement, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqualStrings(idx.manifests[0].digest["sha256:".len..], st.subject[0].digest.sha256);
+    try std.testing.expectEqualStrings("https://github.com/o/r/actions/runs/1", st.predicate.builder.id);
+    try std.testing.expectEqualStrings("https://mobyproject.org/buildkit@v1", st.predicate.buildType);
+    try std.testing.expectEqualStrings("push", st.predicate.invocation.parameters.args.map.get("build-arg:WHO").?);
+    try std.testing.expect(std.mem.indexOf(u8, statement, secret) == null);
 }
 
 test "native docker api: a build's RUN runs as the stage's USER: its ids, groups and home, its WORKDIR its own, root's files not" {
@@ -13843,12 +13933,12 @@ test "native docker api: a job container's own DOCKER_HOST wins, and an image wi
         .{ .name = "DOCKER_HOST", .value = .{ .lit = "tcp://docker:2375" } },
     }, &.{}, null);
     try std.testing.expect(own.ok);
-    // The container's value stays, the one it did not set is the runner's; the socket is there.
-    try expectAll(own.text, &.{ "env: DOCKER_HOST=tcp://docker:2375 DOCKER_BUILDKIT=0", "socket: yes", "ping: OK", "writable: run-and-var-run" });
-    // Nothing set: both are the runner's.
+    // The container's value stays; the socket is there.
+    try expectAll(own.text, &.{ "env: DOCKER_HOST=tcp://docker:2375 DOCKER_BUILDKIT=unset", "socket: yes", "ping: OK", "writable: run-and-var-run" });
+    // Nothing set: DOCKER_HOST is the runner's.
     const plain = try runApiContainerJob(arena, cfg, docker_api_probe, &.{}, &.{}, null);
     try std.testing.expect(plain.ok);
-    try expectAll(plain.text, &.{ "env: DOCKER_HOST=unix:///var/run/docker.sock DOCKER_BUILDKIT=0", "ping: OK", "writable: run-and-var-run" });
+    try expectAll(plain.text, &.{ "env: DOCKER_HOST=unix:///var/run/docker.sock DOCKER_BUILDKIT=unset", "ping: OK", "writable: run-and-var-run" });
 }
 
 test "native docker api: a job container volume or --tmpfs around the socket's path gives the job no API, and the job still runs" {

@@ -210,7 +210,7 @@ pub const Config = struct {
     /// (`RUNNER_NATIVE_HOST_PATHS_UNMAPPED`, `sandbox.bindHostIn`); off, such a step fails.
     native_host_paths_unmapped: bool = false,
     /// Every native job gets a Docker-compatible API on a socket of its own, at
-    /// `/var/run/docker.sock` in its steps, with `DOCKER_HOST` and `DOCKER_BUILDKIT=0` set
+    /// `/var/run/docker.sock` in its steps, with `DOCKER_HOST` set
     /// (`RUNNER_NATIVE_DOCKER_API`, `native/docker_api.zig`, #448). Off by default, and then a job is
     /// exactly as it was.
     native_docker_api: bool = false,
