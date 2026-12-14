@@ -103,6 +103,11 @@ pub const BuildRequest = struct {
     target: []const u8,
     /// `--no-cache`: every step made anew.
     no_cache: bool,
+    /// `--label`s, over the Dockerfile's.
+    labels: []const Arg = &.{},
+    /// The Dockerfile, when it came apart from the context (a BuildKit session's); `dockerfile` is
+    /// then only its name, and the context came without what its ignore files leave out.
+    dockerfile_text: ?[]const u8 = null,
 
     pub const Arg = struct { name: []const u8, value: []const u8 };
 };
@@ -1338,6 +1343,7 @@ fn streamBuild(s: *Server, a: Allocator, stream: *BuildStream, p: anytype, dir_p
         .args = p.args,
         .target = p.target,
         .no_cache = p.no_cache,
+        .labels = p.labels,
     }, stream.progress()) catch |e| Built{ .failed = try failedBy(a, "the build", e) };
     switch (built) {
         .failed => |why| stream.fail(why),
@@ -1367,6 +1373,7 @@ const BuildParams = union(enum) {
         args: []const BuildRequest.Arg,
         target: []const u8,
         no_cache: bool,
+        labels: []const BuildRequest.Arg,
     },
     refused: struct { status: u16, message: []const u8 },
 };
@@ -1378,6 +1385,7 @@ const BuildParams = union(enum) {
 fn buildParams(a: Allocator, query: []const u8) !BuildParams {
     var tags: std.ArrayList([]const u8) = .empty;
     var args: std.ArrayList(BuildRequest.Arg) = .empty;
+    var labels: std.ArrayList(BuildRequest.Arg) = .empty;
     var dockerfile: []const u8 = "Dockerfile";
     var target: []const u8 = "";
     var no_cache = false;
@@ -1409,7 +1417,17 @@ fn buildParams(a: Allocator, query: []const u8) !BuildParams {
                 .null => {},
                 else => return .{ .refused = .{ .status = 400, .message = "a build argument's value is not a string" } },
             };
-        } else if (std.mem.eql(u8, key, "labels") or std.mem.eql(u8, key, "outputs") or
+        } else if (std.mem.eql(u8, key, "labels")) {
+            if (value.len == 0) continue;
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, value, .{}) catch
+                return .{ .refused = .{ .status = 400, .message = "labels is not a JSON object" } };
+            if (parsed != .object) return .{ .refused = .{ .status = 400, .message = "labels is not a JSON object" } };
+            var e = parsed.object.iterator();
+            while (e.next()) |kv| switch (kv.value_ptr.*) {
+                .string => |v| try labels.append(a, .{ .name = kv.key_ptr.*, .value = v }),
+                else => return .{ .refused = .{ .status = 400, .message = "a label's value is not a string" } },
+            };
+        } else if (std.mem.eql(u8, key, "outputs") or
             std.mem.eql(u8, key, "squash") or std.mem.eql(u8, key, "extrahosts") or std.mem.eql(u8, key, "isolation"))
         {
             if (value.len == 0 or std.mem.eql(u8, value, "{}") or std.mem.eql(u8, value, "[]") or
@@ -1434,7 +1452,7 @@ fn buildParams(a: Allocator, query: []const u8) !BuildParams {
     } else false;
     if (climbs or std.fs.path.isAbsolutePosix(dockerfile))
         return .{ .refused = .{ .status = 400, .message = "the Dockerfile must be a path inside the build context" } };
-    return .{ .ok = .{ .tags = tags.items, .dockerfile = dockerfile, .args = args.items, .target = target, .no_cache = no_cache } };
+    return .{ .ok = .{ .tags = tags.items, .dockerfile = dockerfile, .args = args.items, .target = target, .no_cache = no_cache, .labels = labels.items } };
 }
 
 /// A request's body as it arrives: what came with the head first, then the socket, every wait
@@ -3246,6 +3264,7 @@ const FakeBuilder = struct {
     args: []const BuildRequest.Arg = &.{},
     target: []const u8 = "",
     no_cache: bool = false,
+    labels: []const BuildRequest.Arg = &.{},
 
     fn init() FakeBuilder {
         return .{ .arena = .init(testing.allocator) };
@@ -3269,6 +3288,9 @@ const FakeBuilder = struct {
         const args = try a.alloc(BuildRequest.Arg, req.args.len);
         for (req.args, args) |x, *y| y.* = .{ .name = try a.dupe(u8, x.name), .value = try a.dupe(u8, x.value) };
         fb.args = args;
+        const labels = try a.alloc(BuildRequest.Arg, req.labels.len);
+        for (req.labels, labels) |x, *y| y.* = .{ .name = try a.dupe(u8, x.name), .value = try a.dupe(u8, x.value) };
+        fb.labels = labels;
         const ctx = try std.Io.Dir.cwd().openDir(testing.io, req.context, .{});
         defer ctx.close(testing.io);
         fb.dockerfile_text = try ctx.readFileAlloc(testing.io, req.dockerfile, a, .limited(4096));
@@ -3360,7 +3382,7 @@ test "docker api: docker build -t: the context unpacked, the builder's progress 
     const a = arena.allocator();
     const tar = try contextTar(a, "FROM scratch\nCOPY app /app\n");
     const r = try postBuild(f.path, a, "/v1.52/build?t=app&t=localhost%3A5000%2Fapp%3Av1&dockerfile=Dockerfile" ++
-        "&buildargs=%7B%22V%22%3A%221%22%2C%22UNSET%22%3Anull%7D&target=final&nocache=1&rm=1&labels=%7B%7D&version=1", tar, false);
+        "&buildargs=%7B%22V%22%3A%221%22%2C%22UNSET%22%3Anull%7D&target=final&nocache=1&rm=1&labels=%7B%22org.x%22%3A%22y%22%7D&version=1", tar, false);
     try testing.expectEqual(200, r.status);
     for ([_][]const u8{
         "{\"stream\":\"Step 1/2 : FROM scratch\\n\"}\n",
@@ -3385,6 +3407,9 @@ test "docker api: docker build -t: the context unpacked, the builder's progress 
     try testing.expectEqual(1, fb.args.len);
     try testing.expectEqualStrings("V", fb.args[0].name);
     try testing.expectEqualStrings("1", fb.args[0].value);
+    try testing.expectEqual(1, fb.labels.len);
+    try testing.expectEqualStrings("org.x", fb.labels[0].name);
+    try testing.expectEqualStrings("y", fb.labels[0].value);
     try testing.expectEqualStrings("final", fb.target);
     try testing.expect(fb.no_cache);
     // The context and its tar are gone with the build.
@@ -3440,7 +3465,8 @@ test "docker api: a build refused before it starts: bad tags, options not served
     const tar = try contextTar(a, "FROM scratch\n");
     const cases = [_]struct { target: []const u8, status: u16, message: []const u8 }{
         .{ .target = "/build?t=App", .status = 400, .message = "invalid reference format: App" },
-        .{ .target = "/build?labels=%7B%22a%22%3A%22b%22%7D", .status = 501, .message = "not supported by zig-runner yet: docker build's labels" },
+        .{ .target = "/build?labels=%5B%22a%22%5D", .status = 400, .message = "labels is not a JSON object" },
+        .{ .target = "/build?labels=%7B%22a%22%3A1%7D", .status = 400, .message = "a label's value is not a string" },
         .{ .target = "/build?remote=https%3A%2F%2Fexample.com%2Fr.git", .status = 501, .message = "not supported by zig-runner yet: a build context that is a URL" },
         .{ .target = "/build?platform=linux%2Fs390x", .status = 501, .message = "not supported by zig-runner yet: building for linux/s390x on linux/" ++ comptime archName() },
         .{ .target = "/build?dockerfile=..%2FDockerfile", .status = 400, .message = "the Dockerfile must be a path inside the build context" },
@@ -3477,7 +3503,7 @@ test "docker api: a build refused before it starts: bad tags, options not served
     try testing.expectEqual(0, fb.calls);
     try testing.expectEqual(0, st.built);
     // The options not served are counted as such, not as the client's errors.
-    try testing.expectEqual(3, st.unsupported);
+    try testing.expectEqual(2, st.unsupported);
     // `..` in a name is no `..` component.
     try testing.expect(try buildParams(a, "dockerfile=ci%2FDockerfile..prod") == .ok);
     try testing.expect(try buildParams(a, "dockerfile=ci%2F..%2F..%2FDockerfile") == .refused);

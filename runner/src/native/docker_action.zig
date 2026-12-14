@@ -625,6 +625,7 @@ const max_add_bytes = 256 << 20;
 /// store, the sources' content and the images' identity keyed (a build).
 fn planBuild(b: *Backend, bd: Build, context: *layer_view.View, o: BuildOptions, why: *[]const u8) !dockerfile.Plan {
     const arena = o.arenaOf(b);
+    if (o.dockerfile_text) |text| return planText(b, text, context, o, why);
     const df = (try context.resolve(bd.dockerfile, true)) orelse return error.NoDockerfile;
     if (df.kind != .file) return error.NoDockerfile;
     const text = try df.parent().readFileAlloc(b.io, df.name, arena, .limited(max_dockerfile));
@@ -744,6 +745,12 @@ pub const BuildOptions = struct {
     /// The stage the image is (`--target`); "" for the last.
     target: []const u8 = "",
     no_cache: bool = false,
+    /// Labels set on the image over its Dockerfile's (`--label`).
+    labels: []const images.Label = &.{},
+    /// The Dockerfile itself, given apart from the context (BuildKit's session sends it from a
+    /// directory of its own); the context then arrived without what its ignore files leave out
+    /// (the client applied them), so none is read from it here.
+    dockerfile_text: ?[]const u8 = null,
     /// A build the job's Docker API asked for during a step (`api_build.zig`); null for a Docker
     /// action's, which the job thread runs between steps.
     api: ?Api = null,
@@ -812,7 +819,7 @@ pub fn buildImageWith(b: *Backend, bd: Build, o: BuildOptions) !Built {
         else
             .{ .image = .{
                 .lowers = built.lowers,
-                .config = built.config,
+                .config = try withLabels(arena, built.config, o.labels),
                 .base = try baseRef(arena, p, o),
             } },
         .failed => |f| switch (f.what) {
@@ -829,6 +836,42 @@ pub fn buildImageWith(b: *Backend, bd: Build, o: BuildOptions) !Built {
                 }) },
         },
     };
+}
+
+/// `cfg` with `labels` over its own: one of the same name replaced, others added; by name, as the
+/// planner leaves a Dockerfile's (`dockerfile.zig`), so the same labels are the same config.
+fn withLabels(arena: Allocator, cfg: images.Image, labels: []const images.Label) !images.Image {
+    if (labels.len == 0) return cfg;
+    var out: std.ArrayList(images.Label) = .empty;
+    try out.appendSlice(arena, cfg.labels);
+    next: for (labels) |l| {
+        for (out.items) |*o| if (std.mem.eql(u8, o.name, l.name)) {
+            o.value = l.value;
+            continue :next;
+        };
+        try out.append(arena, l);
+    }
+    std.mem.sort(images.Label, out.items, {}, struct {
+        fn lt(_: void, l: images.Label, r: images.Label) bool {
+            return std.mem.lessThan(u8, l.name, r.name);
+        }
+    }.lt);
+    var with = cfg;
+    with.labels = out.items;
+    return with;
+}
+
+test "withLabels: a --label replaces the Dockerfile's of its name, the others are added, all by name" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const cfg: images.Image = .{ .rootfs = "", .labels = &.{ .{ .name = "a", .value = "1" }, .{ .name = "c", .value = "2" } } };
+    const got = try withLabels(a.allocator(), cfg, &.{ .{ .name = "b", .value = "3" }, .{ .name = "a", .value = "x" } });
+    try std.testing.expectEqual(@as(usize, 3), got.labels.len);
+    try std.testing.expectEqualStrings("x", got.labels[0].value);
+    try std.testing.expectEqualStrings("b", got.labels[1].name);
+    try std.testing.expectEqualStrings("2", got.labels[2].value);
+    // The image's own are left as they were.
+    try std.testing.expectEqualStrings("1", cfg.labels[0].value);
 }
 
 /// The registry reference of the image the plan's last stage starts from, through the stages it

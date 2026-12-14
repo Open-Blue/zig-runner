@@ -123,6 +123,12 @@ pub const Builds = struct {
             .build_args = args,
             .target = req.target,
             .no_cache = req.no_cache,
+            .labels = labels: {
+                const ls = try a.alloc(images.Label, req.labels.len);
+                for (req.labels, ls) |l, *o| o.* = .{ .name = l.name, .value = l.value };
+                break :labels ls;
+            },
+            .dockerfile_text = req.dockerfile_text,
             .api = .{
                 .running = &x.running,
                 .binds = try bindsOf(a, b),
