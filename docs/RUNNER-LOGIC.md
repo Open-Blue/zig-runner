@@ -747,10 +747,23 @@ flowchart LR
     DA["Docker actions"] --> Pb{"image or<br/>Dockerfile?"}
     Pb -->|"image"| Pull["pull"]
     Pb -->|"Dockerfile"| Bld["dockerfile.build<br/>each instruction<br/>keyed and stored"]
-    Api["Docker API<br/>a socket per job"] --> Ans["ping, version, info;<br/>build, images, tag, rmi;<br/>the rest 501"]
+    Api["Docker API<br/>a socket per job"] --> Ans["ping, version, info;<br/>build, images, pull;<br/>containers; the rest 501"]
     Ans -->|"POST /build"| AB["api_build.Builds<br/>one build at a time,<br/>stopped with its step"]
     AB --> Bld
+    Ans -->|"create, start"| AR["api_run.Runs<br/>a sandbox per container,<br/>killed with the job"]
 ```
+
+A container the API starts (`docker run`, `docker create` and `start`) is a sandbox like a
+service's: a fresh overlay on its image's layers, the job's ids, capabilities and seccomp filter,
+the job's network namespace, its processes in the job's cgroup. It has no Docker socket and none of
+the job's volumes. It runs on a thread of the runner's until it ends, past the step that started it
+(`docker run -d`), and the job's end kills whatever is still running, waits for it, and only then
+takes the job's cgroup and directory (`docker_containers.Table.stopAll`, first in the teardown). Its
+stdout and stderr are kept apart (stderr through a FIFO the sandbox's helper opens) in a log in
+Docker's multiplexed format, which `docker logs` and `docker run`'s attach read back. Its options
+are each carried out or refused by name (`docker_containers.parseCreate`): privileged, the host's
+network, devices and added capabilities are never given; bind mounts, volumes, a TTY, stdin and
+other networks are answered 501 until a later stage.
 
 A Dockerfile build reads its context and `COPY` sources through `layer_view`, which merges the
 layers read-only, the way overlay does, without mounting them: a rootless runner can't mount, and
@@ -805,5 +818,5 @@ socket.
 | Native: store and eviction | `native/Store.zig`, `native/evict.zig`, `native/reaper.zig`, `native/collector.zig`, `native/volumes.zig` |
 | Native: images | `native/oci/`, `native/images.zig`, `native/dockerfile.zig`, `native/docker_action.zig` |
 | Native: network | `native/net.zig`, `native/nft.zig`, `native/forward.zig`, `native/publish.zig`, `native/dns_probe.zig` |
-| Native: services, Docker API | `native/services.zig`, `native/health.zig`, `native/docker_api.zig`, `native/api_build.zig`, `native/docker_images.zig` |
+| Native: services, Docker API | `native/services.zig`, `native/health.zig`, `native/docker_api.zig`, `native/api_build.zig`, `native/docker_images.zig`, `native/docker_containers.zig`, `native/api_run.zig` |
 | Network library | `net_client.zig`, `zr_net.zig`, `tls_stream.zig`, `runner/rust/zr-net` |

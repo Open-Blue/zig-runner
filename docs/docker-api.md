@@ -114,25 +114,74 @@ actions native can run. A cache mount is a cache volume of the repository in its
 (docs/native-backend.md). Still refused: `RUN --mount` of a `bind`, `tmpfs`, `secret` or `ssh`, and
 a cache seeded `from=` a stage.
 
-### 2. `docker run`
+### 2. `docker run` (done, partly)
 
 **Endpoints:**
 
 - `POST /containers/create`, `/containers/{id}/start`, `/containers/{id}/wait`,
-  `/containers/{id}/kill`;
+  `/containers/{id}/kill`, `/containers/{id}/stop`;
 - `POST /containers/{id}/attach`, a hijacked stream;
 - `GET /containers/{id}/logs`, `/containers/{id}/json`, `/containers/json`;
 - `DELETE /containers/{id}`;
 - `POST /images/create`, which is pull.
 
-**Served by:** the sandbox, the way `services.zig` runs a service. Each container gets:
+Together they serve `docker run` (attached or `-d`, `--rm`, `--name`, `-e`, `-w`, `-u`,
+`--entrypoint`, `-h`, `-l`, `--shm-size`, `--stop-timeout`), `docker create` and `start`, `docker
+logs` (`-f`, `--tail`), `docker wait`, `docker kill` (KILL, TERM, INT), `docker stop`, `docker ps`
+(`-a`, `-q`, and filters by name, id, status and label), `docker inspect`, `docker rm` (`-f`) and
+`docker pull`.
 
-- a long-running sandbox from its image's filesystem;
-- a fresh overlay;
+**Served by:** the sandbox, the way `services.zig` runs a service (`api_run.zig`). Each container
+gets:
+
+- a long-running sandbox from its image's layers, on a thread of the runner's;
+- a fresh overlay, kept until the container is removed, so a container started again finds what it
+  left;
 - the job's ids, capabilities and seccomp filter;
-- the job's network namespace and cgroup.
+- the job's network namespace, and the job's cgroup (with its services).
 
-Pulls go through `images.zig`, with the registry client and its tag cache.
+It has no Docker socket and none of the job's volumes. Whatever is still running when the job ends,
+cancelled or not, is killed and waited for before the job's teardown goes on; its files go with the
+job's directory.
+
+Pulls go through `images.zig` and the registry client (`Backend.pullImage`), as a service's image
+does, with the credentials of `docker login` (`X-Registry-Auth`). A pulled image joins the job's
+images under its name (decision 4), as one layer, its filesystem; `docker run` of an image the job
+does not have gets Docker's 404, and the CLI pulls it and tries again.
+
+**How it is kept:** the containers are a per-job table (`docker_containers.zig`), gone with the job.
+A container's output is a file in its directory, written as Docker's multiplexed stream: each piece
+behind an 8-byte header that says whether it is stdout or stderr and how long it is. Its stderr
+reaches the runner through a FIFO the sandbox's helper opens for it, so the two stay apart, as
+Docker keeps them. `logs` and `attach` read the file from where they start; the file is the stream.
+It is bounded (256 MiB a container): past that, output is dropped and the log says so once.
+
+**Options:** each option of a create is carried out or refused by name, never ignored. An option at
+its zero value (as the CLI sends every one it was not given) asks for nothing.
+
+- Refused (400), as no step may have them: `--privileged`, `--network host`, `--pid`, `--ipc`,
+  `--uts` or `--userns host`, `--device`, `--cap-add`, `--cgroup-parent`.
+- Not yet (501): bind mounts and volumes (`-v`, `--mount`, `--volumes-from`), a TTY (`-t`), stdin
+  (`-i`), other networks and their aliases, `-p` under another port than the container's own (a
+  container has the job's network, where its port is already reachable as itself), restart
+  policies, resource limits per container, `--security-opt`, health checks, and any option not
+  named here.
+
+**Not yet (501, each naming what is missing):** `docker exec`, `attach` to a running container's
+stdin, `top`, `stats`, `cp`, `export`, `pause`, `rename`, `update`, `restart`, a TTY's resize;
+`docker logs --timestamps`, `--since`, `--until`; a pull by digest; `docker kill -s` with a signal
+other than KILL, TERM or INT.
+
+**Differences from Docker, by design or for now:**
+
+- TERM and INT reach every process of the container, as a step's stop does (`sandbox.Running.warn`),
+  not only its PID 1. As in Docker, a PID 1 without a handler for TERM is not ended by it (a PID
+  namespace's first process ignores what it does not handle): `docker stop` then kills it after its
+  timeout.
+- A start waits for any build of the job's API to finish: starts, pulls and builds use the job's
+  runner state one at a time (`api_build.Builds`).
+- A rootless runner's containers run as root only (its jobs have one id), and share the host's
+  network, as its steps do.
 
 **What it shows:** a container is namespaces, an overlay and a cgroup, nothing more. Attach and
 logs show how Docker multiplexes stdout and stderr on one stream.
