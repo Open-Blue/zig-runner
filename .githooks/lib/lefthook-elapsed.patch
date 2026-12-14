@@ -23,7 +23,7 @@
  }
  
  func NewSpinner() *Spinner {
-@@ -38,13 +47,44 @@
+@@ -38,13 +47,53 @@
  		s.Disable()
  	}
  
@@ -46,14 +46,23 @@
 +	defer s.timesMu.Unlock()
 +
 +	shown := make([]string, len(s.timed))
++	var longest time.Duration
 +	for i, name := range s.timed {
 +		shown[i] = name
 +		if took := time.Since(s.started[name]); took >= elapsedAfter {
 +			shown[i] = name + " " + formatElapsed(took)
++			longest = max(longest, took)
 +		}
 +	}
 +
-+	return formatSpinnerSuffix(shown, s.terminalWidth)
++	suffix := formatSpinnerSuffix(shown, s.terminalWidth)
++	// Where the names do not fit, the suffix is a count ("running 1 hook") or names with "... (N
++	// more)": the longest time is said after it, so a narrow terminal still shows one.
++	if longest > 0 && !strings.Contains(suffix, formatElapsed(longest)) {
++		suffix += " · " + formatElapsed(longest)
++	}
++
++	return suffix
 +}
 +
 +// formatElapsed is 42s under a minute, 3m07s from there.
@@ -69,7 +78,7 @@
  func (s *Spinner) Start() {
  	s.spinner.Start()
  }
-@@ -68,6 +108,11 @@
+@@ -68,6 +117,11 @@
  
  	s.names = append(s.names, name)
  	s.spinner.Suffix = formatSpinnerSuffix(s.names, s.terminalWidth)
@@ -81,7 +90,7 @@
  }
  
  func (s *Spinner) RemoveName(nameToRemove string) {
-@@ -91,6 +136,11 @@
+@@ -91,6 +145,11 @@
  
  	s.names = s.names[:j]
  	s.spinner.Suffix = formatSpinnerSuffix(s.names, s.terminalWidth)
