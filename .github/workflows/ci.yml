@@ -458,8 +458,9 @@ jobs:
   # The native backend's tests as root, on both architectures, in two parts each. As root they run
   # one at a time (a root job takes the host's first free slot of ids and addresses,
   # runner/tools/test_shards.zig, `serial`): about 200 s on one runner, which held the whole run
-  # back. ZIG_TEST_PART=K/N gives each part every N-th test, so the parts run side by side and
-  # together are the suite. Each part is a required check of its own (the "main and release
+  # back. ZIG_TEST_PART=K/N gives each part its share by measured time (test_shards.zig's `heavy`,
+  # longest first to the lighter part; the rest every N-th), so the parts run side by side, end
+  # close together, and together are the suite. Each part is a required check of its own (the "main and release
   # branches" ruleset). Not on main: a push runs `zig build test` on prod (`test`).
   native-root:
     name: Native tests as root (${{ matrix.arch }}, ${{ matrix.part }}/2)
@@ -511,6 +512,9 @@ jobs:
           # Every test's time in the log (longest first): what tools/test_shards.zig's `heavy` table is
           # refreshed from, which shares the root tests out between the parts by time.
           ZIG_TEST_TIMES: "1"
+          # And the table held to them: a test a minute or more off its weight there (none, when it
+          # is not listed) fails the part, naming the line to write, so the parts stay even.
+          ZIG_TEST_HEAVY_CHECK: "1"
         run: |
           # Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; lift it on this throwaway VM.
           ../.github/scripts/allow-userns.sh
@@ -750,11 +754,31 @@ jobs:
         if: steps.go.outputs.run == 'true'
         run: .github/scripts/e2e.sh build "$RUNNER_TEMP/zig-runner"
 
-      # The native rootfs (apt in a container, about a minute), in the background while the
-      # suite's token and key are set up; the pass waits for it.
+      # The native rootfs from main's cache (`e2e-rootfs` saves it on a push to main): restored only,
+      # never saved here, as the Go and Rust caches. The key is what makes the rootfs (e2e.sh
+      # rootfs-key), and e2e.sh checks what it restores against the built runner's own recipe.
+      - name: The native rootfs's cache key
+        if: steps.go.outputs.run == 'true'
+        id: rootfs_key
+        run: echo "key=$(.github/scripts/e2e.sh rootfs-key)" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.go.outputs.run == 'true'
+        id: rootfs_cache
+        with:
+          path: ${{ runner.temp }}/e2e-rootfs-cache
+          key: ${{ steps.rootfs_key.outputs.key }}
+
+      # The native rootfs, in the background while the suite's token and key are set up; the pass
+      # waits for it (240 s at most, E2E_TIMEOUT). From the cache, seconds; otherwise apt in a
+      # container, a minute when Ubuntu's archive is quick and past the wait when it is not.
       - name: Make the native rootfs
         if: steps.go.outputs.run == 'true'
+        env:
+          E2E_ROOTFS_CACHE: ${{ runner.temp }}/e2e-rootfs-cache
+          ROOTFS_HIT: ${{ steps.rootfs_cache.outputs.cache-hit }}
+          ROOTFS_KEY: ${{ steps.rootfs_key.outputs.key }}
         run: |
+          echo "rootfs cache: $([ "$ROOTFS_HIT" = true ] && echo hit || echo "miss, built with apt"), key $ROOTFS_KEY"
           mkdir -p "$RUNNER_TEMP/e2e"
           nohup .github/scripts/e2e.sh rootfs "$RUNNER_TEMP/zig-runner" >"$RUNNER_TEMP/e2e/rootfs.log" 2>&1 &
 
@@ -820,6 +844,64 @@ jobs:
           name: e2e-timings
           path: ${{ runner.temp }}/e2e/timings.tsv
           if-no-files-found: ignore
+
+  # The End to end job's native rootfs, for main's cache: made on a push to main when the cache has
+  # none under its key (e2e.sh rootfs-key: what makes it), and saved. End to end does not run on a
+  # push, and pull requests and merge groups only restore (their entries are readable by their own
+  # ref alone, and would evict main's), so this is the one writer, with main's code only and no
+  # secrets. Its apt has the job's 30 minutes, not End to end's 240 s; a hit is a lookup and ends.
+  e2e-rootfs:
+    name: End to end rootfs cache
+    if: github.event_name == 'push'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The native rootfs's cache key
+        id: rootfs_key
+        run: echo "key=$(.github/scripts/e2e.sh rootfs-key)" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: rootfs_cache
+        with:
+          path: ${{ runner.temp }}/e2e-rootfs-cache
+          key: ${{ steps.rootfs_key.outputs.key }}
+          lookup-only: true
+
+      - name: Install Zig
+        if: steps.rootfs_cache.outputs.cache-hit != 'true'
+        run: .github/scripts/install-zig.sh
+
+      # As End to end's, and saved here (a push): its build reads the same entry.
+      - name: Rust build cache
+        if: steps.rootfs_cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
+        with:
+          name: e2e
+          tools: stable
+
+      - name: Build the runner
+        if: steps.rootfs_cache.outputs.cache-hit != 'true'
+        run: .github/scripts/e2e.sh build "$RUNNER_TEMP/zig-runner"
+
+      - name: Make the native rootfs
+        if: steps.rootfs_cache.outputs.cache-hit != 'true'
+        env:
+          E2E_ROOTFS_CACHE: ${{ runner.temp }}/e2e-rootfs-cache
+          E2E_ROOTFS_CACHE_SAVE: "1"
+        run: |
+          .github/scripts/e2e.sh rootfs "$RUNNER_TEMP/zig-runner"
+          test -s "$E2E_ROOTFS_CACHE/rootfs.tar"
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.rootfs_cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/e2e-rootfs-cache
+          key: ${{ steps.rootfs_key.outputs.key }}
 
   # Gitea and Forgejo support against a real instance of each (forge-live.sh): a throwaway
   # container of the instance, the real runner (native backend, no engine) in a privileged
