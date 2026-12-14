@@ -98,8 +98,11 @@ Dependency updates come from Dependabot (`.github/dependabot.yml`), as in action
   command and commands shorter than one 0.2 s sample (`unavailable`, as before); on TERM or INT the
   script stops the command and its sampler and removes its temp file.
 - **Native tests as root**: the native backend's root-only tests, in two parts per architecture,
-  the slow tests (`test_shards.zig`'s `slow`) shared out among the parts on their own. In ci the
-  store stress test runs for 10 s, where analysis runs it for minutes.
+  split by measured time: the tests of a second and more (`test_shards.zig`'s `heavy`, refreshed
+  from the parts' `time:` lines) go longest first to the lighter part, the rest alternate. A test a
+  minute or more off its time there (or missing from it) fails the part
+  (`ZIG_TEST_HEAVY_CHECK=1`), naming the line to write, so the parts stay even. In ci the store
+  stress test runs for 10 s, where analysis runs it for minutes.
 - **Database tests**: against TimescaleDB, every test under ThreadSanitizer but the single-threaded
   exhaustive ones, which the Tests jobs run (`test_shards.zig`).
 - **Release builds** and **Release builds (arm64)**: the release's own builds for both targets in
@@ -120,6 +123,18 @@ JavaScript action, the file commands, a masked secret, a cancelled run, and a re
 the step cache. The `analysis` run's "ThreadSanitizer, end to end" runs the same suite with a
 runner built under ThreadSanitizer. Each run leaves its queue and run times in the `e2e-timings`
 artifact.
+
+The native rootfs comes from the Actions cache when it can. Built, it is `apt-get` from Ubuntu's
+archive in a container, which has crawled at 20 MB a minute and run past the job's 240 s wait for it.
+"End to end rootfs cache" runs on a push to main: it looks the key up (`e2e.sh rootfs-key`: a hash
+of `steps.zig` and `steps/set_up.zig`, which hold the base image's digest and the provision script
+with its packages, of `e2e.sh`'s `make_rootfs` and of `apt.sh`, with the architecture), and on a
+miss builds the rootfs and saves it as a tar. Pull requests and the merge queue only restore it, as
+every cache here, so only main's code writes what they read; `e2e.sh rootfs` also checks the
+restored rootfs's recipe (the image, the architecture and the provision script's hash) against the
+runner it built, and builds instead when they differ. The job's log says `rootfs cache: hit` or
+`miss`, and `rootfs: from the cache` when it was used. A change to those files builds cold, under
+the same 240 s wait, until it is on main.
 
 Everything on runner-bench is done as the GitHub App `zig-runner-e2e`, whose key is the `e2e`
 environment's secret. A pull request from a fork doesn't get it, so the job skips its steps and

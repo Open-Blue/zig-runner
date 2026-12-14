@@ -23,7 +23,8 @@
 //! cores this process may use.
 //! ZIG_TEST_PART=K/N runs only part K of N, so N machines share a suite (CI's native tests as root,
 //! which run one at a time on each): the longest tests (`heavy`) are shared out by their measured
-//! time, the others every N-th, starting at the K-th.
+//! time, the others every N-th, starting at the K-th. ZIG_TEST_HEAVY_CHECK=1 (CI's root parts)
+//! fails a run whose times are far from that table's (`heavyDrift`), naming the lines to write.
 //! `zig build test -Dshard-tests=false` runs the tests without it.
 //! ZIG_TEST_TIMES=1 prints every test's wall time (`time: 1.234 s name`, longest first) and each
 //! shard's busy time and test count before the totals line; off by default (only the five slowest
@@ -86,77 +87,128 @@ fn slow(name: []const u8) bool {
 }
 
 /// The tests that take the longest in the root run (measured by ZIG_TEST_TIMES=1 on CI's hosted
-/// runners, 2026-11-20, x86_64 and arm64, three runs each, averaged; the weight is tenths of a second; the ones of
-/// 1 s and more, which together are 257 s of the 312 s the root tests take). As root every native
-/// test runs alone, so a part takes the sum of its tests' times, and sharing out every N-th test
-/// left one part with most of the long ones. These are shared out first, each to the part with the
-/// least weight so far (longest first), and the rest alternate as before: a deterministic split,
-/// the same in every process, needing no file at run time. Refresh: run the root part with
-/// ZIG_TEST_TIMES=1 (`time:` lines, longest first), and put the tests of 1 s and more here; a
-/// test missing or out of date only makes the parts less equal, never drops or repeats a test.
+/// runners, 2026-12-14, merge queue run 49353777549, x86_64 and arm64 averaged; the weight is
+/// tenths of a second; the ones of 1 s and more, which together are 546 s of the 620 s the root
+/// tests take). As root every native test runs alone, so a part takes the sum of its tests' times,
+/// and sharing out every N-th test left one part with most of the long ones. These are shared out
+/// first, each to the part with the least weight so far (longest first: the table stays sorted),
+/// and the rest alternate as before: a deterministic split, the same in every process, needing no
+/// file at run time. CI keeps it honest (ZIG_TEST_HEAVY_CHECK=1, `heavyDrift`): a test whose time
+/// is `drift_fail_ns` or more off its weight here (none, when it is not listed) fails the root run,
+/// naming the line to write. Refresh: run the root part with ZIG_TEST_TIMES=1 (`time:` lines,
+/// longest first), and put the tests of 1 s and more here; a test missing or out of date only
+/// makes the parts less equal, never drops or repeats a test.
 const heavy = [_]struct { u32, []const u8 }{
+    .{ 1377, "root runner: a native checkout and an action's fetch resolve through the job's resolver, as root and as the runner user, with a Zig seed below" },
+    .{ 1060, "a native job cancelled at the end of any phase, by GitHub or by the runner, leaves nothing and the next job runs" },
+    .{ 231, "native nft: a job's frames to a link-local group address reach nothing of the host's" },
+    .{ 210, "native nft: a job's frames carry its veth's MAC, and cannot add or move entries of the bridge's table (#616)" },
     .{ 202, "native docker api: while job A is running, job B cannot reach A's socket, finds no other socket, and has an API of its own" },
-    .{ 187, "root runner: a job's own network, out of reach of the host's services and other jobs" },
-    .{ 185, "root runner: a native job resolves through a nameserver only another interface reaches, and reaches nothing else there" },
-    .{ 164, "native nft: a job's packets carry its own source address, and nothing else of its use of the bridge changes" },
+    .{ 186, "root runner: a job's own network, out of reach of the host's services and other jobs" },
+    .{ 184, "root runner: a native job resolves through a nameserver only another interface reaches, and reaches nothing else there" },
+    .{ 166, "native nft: a job's packets carry its own source address, and nothing else of its use of the bridge changes" },
     .{ 143, "native nft: a job reaches an instance Docker publishes, and a job cannot use the rule for anything else" },
-    .{ 110, "native store under load: with the deferred sync, jobs miss one another's pending layers" },
-    .{ 107, "native store under load: processes share one store under a small cap" },
-    .{ 106, "a native step that forks all through the ladder leaves nothing at its end" },
-    .{ 86, "root runner: all native jobs together stay under the limit on their parent" },
-    .{ 83, "root runner: native gate accuracy, each job's own cgroup against the engine-wide reading" },
+    .{ 108, "native store under load: processes share one store under a small cap" },
+    .{ 107, "native store under load: with the deferred sync, jobs miss one another's pending layers" },
+    .{ 105, "a native step that forks all through the ladder leaves nothing at its end" },
+    .{ 105, "a container job's ports: published on the host, never another job's nor a bridge's, gone with the job; a taken port fails it; a bare one is the kernel's pick" },
     .{ 80, "a native step that takes no SIGINT hears SIGTERM 7500 ms on, and its end counts as cancelled" },
-    .{ 74, "root runner: a container job's --cpus 0.5 sets the job's cpu.max and throttles a busy loop, with no engine" },
-    .{ 71, "a container job's ports: published on the host, never another job's nor a bridge's, gone with the job; a taken port fails it; a bare one is the kernel's pick" },
+    .{ 72, "root runner: all native jobs together stay under the limit on their parent" },
     .{ 63, "root runner: a native job's runaway is OOM-killed in its own cgroup, a fork bomb stops at pids.max" },
     .{ 63, "native services: the host and other jobs cannot reach a job's services (root runner)" },
     .{ 62, "root runner: a job the runner does not vouch for does not run where no total can hold" },
-    .{ 45, "root runner: with no swap a job past what the gate reserves is not held there" },
+    .{ 58, "root runner: a container job's --cpus 0.5 sets the job's cpu.max and throttles a busy loop, with no engine" },
+    .{ 45, "fetch retry: an action fetch that never answers is stopped at the attempt's limit and tried again" },
+    .{ 44, "root runner: with no swap a job past what the gate reserves is not held there" },
     .{ 43, "root runner: a job's source address pin is on the host while it runs, and gone after (#603)" },
-    .{ 37, "each post script of a native job hears its own SIGINT at the job's limit" },
+    .{ 38, "each post script of a native job hears its own SIGINT at the job's limit" },
     .{ 35, "native cgroup: under pressure the lower job's steps are frozen and use no CPU, the higher job's go on, and the pause ends" },
+    .{ 34, "fetch retry: the job's budget ends the retries of a network that never answers" },
     .{ 34, "a native step that ignores every signal is dead at the ladder's end, whatever it started" },
-    .{ 28, "native hashFiles: calls that each hold memory and need more run in turn, none waits on another for good" },
-    .{ 26, "native tool trees: a job's first step ends the epoch of the tool cache for those that have not checked yet" },
-    .{ 25, "native eviction under a real job: a seed and a volume stay until it ends, and a seed built again is a new key" },
+    .{ 27, "native nft: a job reaches the internet but not the host's LAN, unless the operator allows it" },
+    .{ 25, "native tool trees: a job's first step ends the epoch of the tool cache for those that have not checked yet" },
+    .{ 25, "native hashFiles: calls that each hold memory and need more run in turn, none waits on another for good" },
     .{ 25, "a published port's quiet connections make way for a newcomer, and idle ones are closed" },
-    .{ 24, "a container job's named volumes: kept between jobs, filled from the image once, apart by scope and repository, :ro read-only" },
+    .{ 25, "native eviction under a real job: a seed and a volume stay until it ends, and a seed built again is a new key" },
     .{ 24, "native step cache: with the deferred sync, a job that lost a key to another's pending layer keeps caching its later steps" },
-    .{ 24, "root runner: a native step's fork bomb that ignores signals goes at the ladder's end" },
-    .{ 22, "native services: postgres and redis from real images (ZIG_RUNNER_SERVICE_IMAGES, root)" },
+    .{ 23, "root runner: a native step's fork bomb that ignores signals goes at the ladder's end" },
+    .{ 23, "a container job's named volumes: kept between jobs, filled from the image once, apart by scope and repository, :ro read-only" },
     .{ 21, "a published port with no idle timeout keeps a quiet connection" },
-    .{ 20, "native cgroup: a job's directory left frozen is thawed when it is made again" },
+    .{ 20, "native oci pull: requests per job for a cached image, by reference form (#551)" },
     .{ 20, "native cgroup: an explicit --cpu-shares weight is written after the priority's, and so wins" },
-    .{ 18, "the tests' runaway and fork bomb end by themselves, with no limit on them" },
-    .{ 16, "root runner: each native step's log says its memory peak, the next step's its own" },
-    .{ 16, "native trust: a fork's pull request on a runner that vouches for pull requests reaches nothing a trusted job reads or replays" },
-    .{ 16, "native docker api: a step that made a request beyond ping, version and info is not stored, even one it never read the answer of; the next runs uncached" },
+    .{ 20, "native cgroup: a job's directory left frozen is thawed when it is made again" },
+    .{ 20, "download: a body that stops arriving is given up at read_idle, not at the whole download's limit" },
+    .{ 19, "the tests' runaway and fork bomb end by themselves, with no limit on them" },
+    .{ 16, "native services: postgres and redis from real images (ZIG_RUNNER_SERVICE_IMAGES, root)" },
     .{ 15, "native eviction: jobs racing collects never lose a volume they hold" },
-    .{ 15, "native cargo target cache: two repo jobs share cargo's target directory, a roll does not move a running job's, an untrusted job and a job without the option do not" },
-    .{ 15, "root runner: a job the runner does not vouch for reaches nothing a trusted job reads or replays" },
-    .{ 15, "native hashFiles: many links to one long chain follow it once" },
     .{ 15, "native eviction: jobs racing collects never lose a tree they hold, and make one at a time" },
-    .{ 14, "native step cache: a checkout with submodules never replays one without, or with fewer" },
-    .{ 14, "native tool trees: an installing step replays while its tree is held, not once changed" },
-    .{ 13, "the native checkout's submodules: `true` the first level, `recursive` all, `false` none" },
-    .{ 13, "native eviction under a real job: its rootfs and image are its overlay's lowers, and stay" },
+    .{ 15, "native trust: a fork's pull request on a runner that vouches for pull requests reaches nothing a trusted job reads or replays" },
+    .{ 15, "root runner: a job the runner does not vouch for reaches nothing a trusted job reads or replays" },
+    .{ 15, "root runner: each native step's log says its memory peak, the next step's its own" },
+    .{ 14, "native docker api: a step that made a request beyond ping, version and info is not stored, even one it never read the answer of; the next runs uncached" },
+    .{ 13, "native tool trees: an installing step replays while its tree is held, not once changed" },
     .{ 13, "native nft: rules made by several makers at once are all made, none lost to the others" },
+    .{ 13, "native eviction under a real job: its rootfs and image are its overlay's lowers, and stay" },
     .{ 12, "native step cache: two jobs with one key at once run it once; the other replays it" },
-    .{ 12, "native hashFiles: a directory of thousands of entries costs its entries, not the matching of each" },
-    .{ 12, "a task's cancel that lands in a sink's write of a native step's output is not lost" },
+    .{ 12, "native hashFiles: many links to one long chain follow it once" },
+    .{ 12, "native cargo target cache: two repo jobs share cargo's target directory, a roll does not move a running job's, an untrusted job and a job without the option do not" },
+    .{ 12, "native step cache: a checkout with submodules never replays one without, or with fewer" },
+    .{ 11, "a task's cancel that lands in a sink's write of a native step's output is not lost" },
+    .{ 11, "the native checkout's submodules: `true` the first level, `recursive` all, `false` none" },
+    .{ 11, "native hashFiles: a directory of thousands of entries costs its entries, not the matching of each" },
     .{ 11, "root runner: an idmapped upper leaves the layers the shift does, and each reads the other's store" },
-    .{ 11, "native oci zstd: a stream that is wrong is refused with a reason, never read out of bounds" },
     .{ 11, "download: a 429 or 5xx is tried again (Retry-After honoured), a persistent one gives up, a 404 is not retried" },
-    .{ 11, "native docker api: a job container volume or --tmpfs around the socket's path gives the job no API, and the job still runs" },
     .{ 10, "native oci pull: with a record, a 401, a 403 and a 404 are errors; a 503, 429 and no answer fall back; an evicted image does not; a bad record is not trusted" },
-    .{ 10, "native hashFiles: steps read the files the steps before them left, replayed or run, and a changed file is not served a stale replay" },
     .{ 10, "native oci pull: a registry that answers 429 gives the last known digest; a first pull waits out Retry-After" },
+    .{ 10, "native store: a job that announced its end and never settled does not hold a batch for longer than the window, and is withdrawn" },
     .{ 10, "a published UDP port takes only so many new clients a second" },
 };
 
 fn heavyWeight(name: []const u8) ?u32 {
     for (heavy) |h| if (std.mem.endsWith(u8, name, h[1])) return h[0];
     return null;
+}
+
+/// How far a test's time may be from its weight in `heavy` (0 when it is not there) before CI's
+/// root parts fail (ZIG_TEST_HEAVY_CHECK=1): far past what a test's time varies between runs (the
+/// longest, 2 min, by 20 s between x86_64 and arm64), so the check fails on a table that is out of
+/// date, never on a slow run; and short of what unbalances the parts (a sweep of 106 s and a test
+/// of 147 s, both unlisted, made one part 446 s and its other 187 s).
+const drift_fail_ns = 60 * std.time.ns_per_s;
+
+/// The table line a test that passed in `took_ns` should have, when its weight in `heavy` is
+/// `drift_fail_ns` or more off (or, unlisted, it took that long); null when the table holds.
+fn heavyDrift(name: []const u8, took_ns: u64) ?u32 {
+    const listed_ns = @as(u64, heavyWeight(name) orelse 0) * (std.time.ns_per_s / 10);
+    const off = if (took_ns > listed_ns) took_ns - listed_ns else listed_ns - took_ns;
+    if (off < drift_fail_ns) return null;
+    return @intCast(@min((took_ns + std.time.ns_per_s / 20) / (std.time.ns_per_s / 10), std.math.maxInt(u32)));
+}
+
+/// ZIG_TEST_HEAVY_CHECK=1 (CI's root parts): each test that passed and is `heavyDrift`, named with
+/// the line `heavy` should have instead; the run fails. A skipped or failed test's time says
+/// nothing of its weight.
+fn checkHeavy(run: *Run) void {
+    var stale: usize = 0;
+    for (run.names, run.took_ns, run.ok) |name, ns, ok| {
+        if (!ok) continue;
+        const weight = heavyDrift(name, ns) orelse continue;
+        const test_name = if (std.mem.indexOf(u8, name, ".test.")) |at| name[at + ".test.".len ..] else name;
+        std.debug.print("test_shards: took {d:.1} s where `heavy` says {d:.1} s, which splits the parts unevenly; " ++
+            "refresh the table (ZIG_TEST_TIMES=1), this test's line: .{{ {d}, \"{s}\" }},\n", .{
+            @as(f64, @floatFromInt(ns)) / std.time.ns_per_s,
+            @as(f64, @floatFromInt(heavyWeight(name) orelse 0)) / 10,
+            weight,
+            test_name,
+        });
+        stale += 1;
+    }
+    _ = run.failed.fetchAdd(stale, .monotonic);
+}
+
+fn heavyCheckWanted(environ_map: *const std.process.Environ.Map) bool {
+    const v = environ_map.get("ZIG_TEST_HEAVY_CHECK") orelse return false;
+    return std.mem.eql(u8, v, "1");
 }
 
 /// Tests that are single-threaded and exhaustive (every bit of a seed flipped, every allocation
@@ -204,6 +256,8 @@ const Run = struct {
     took_ns: []u64,
     /// Which shard ran each test, by index, for ZIG_TEST_TIMES.
     shard_of: []u8,
+    /// Whether each passed, by index, for ZIG_TEST_HEAVY_CHECK.
+    ok: []bool,
     /// When each began and ended, by index, on the real clock (a directory's creation time is on it).
     began_ns: []i128,
     ended_ns: []i128,
@@ -331,6 +385,7 @@ pub fn main(init: std.process.Init) !u8 {
         .alone = alone.items,
         .took_ns = try arena.alloc(u64, names.len),
         .shard_of = try arena.alloc(u8, names.len),
+        .ok = try arena.alloc(bool, names.len),
         .began_ns = try arena.alloc(i128, names.len),
         .ended_ns = try arena.alloc(i128, names.len),
         .running_ms = try arena.alloc(std.atomic.Value(i64), names.len),
@@ -343,6 +398,7 @@ pub fn main(init: std.process.Init) !u8 {
     _ = run.skipped.fetchAdd(tsan_skipped, .monotonic);
     @memset(run.took_ns, 0);
     @memset(run.shard_of, 0);
+    @memset(run.ok, false);
     const started = Io.Clock.awake.now(io);
     const threads = try arena.alloc(std.Thread, shards);
     // Before the shards: a watcher that does not start leaves no shard unjoined.
@@ -354,6 +410,7 @@ pub fn main(init: std.process.Init) !u8 {
     watcher.join();
     leakCheck(arena, &run, tmp_path, kept, .all);
     saveTimes(arena, io, times_path, &run, last_ms);
+    if (heavyCheckWanted(init.environ_map)) checkHeavy(&run);
 
     const failed = run.failed.load(.monotonic);
     const took = started.durationTo(Io.Clock.awake.now(io));
@@ -527,6 +584,31 @@ test "every test is in exactly one part, the heavy ones shared by weight" {
         }
     }
     try std.testing.expect(@max(weight[0], weight[1]) - @min(weight[0], weight[1]) < 20);
+}
+
+test "the heavy table is longest first, and a time far off its weight is caught" {
+    // `inPart` shares the table out in its order: longest first is what makes it even.
+    for (heavy[0 .. heavy.len - 1], heavy[1..]) |a, b| try std.testing.expect(a[0] >= b[0]);
+    const s = std.time.ns_per_s;
+    const listed = "native.X.test." ++ heavy[0][1];
+    const listed_ns = @as(u64, heavy[0][0]) * (s / 10);
+    // Within the margin either way: the table holds.
+    try std.testing.expectEqual(@as(?u32, null), heavyDrift(listed, listed_ns + 59 * s));
+    try std.testing.expectEqual(@as(?u32, null), heavyDrift(listed, listed_ns - 59 * s));
+    try std.testing.expectEqual(@as(?u32, null), heavyDrift("native.Y.test.not listed", 59 * s));
+    // Past it: the line the table should have, in tenths of a second, rounded.
+    try std.testing.expectEqual(@as(?u32, heavy[0][0] + 600), heavyDrift(listed, listed_ns + 60 * s));
+    try std.testing.expectEqual(@as(?u32, 0), heavyDrift(listed, 0));
+    try std.testing.expectEqual(@as(?u32, 612), heavyDrift("native.Y.test.not listed", 61 * s + s / 5 - 1));
+    // Only the tests that passed are weighed; each stale one fails the run.
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var run = try testRun(a.allocator());
+    run.names = &.{ "native.Y.test.not listed", "native.Y.test.skipped", "native.Y.test.quick" };
+    run.took_ns = try a.allocator().dupe(u64, &.{ 70 * s, 90 * s, s });
+    run.ok = try a.allocator().dupe(bool, &.{ true, false, true });
+    checkHeavy(&run);
+    try std.testing.expectEqual(@as(usize, 1), run.failed.load(.monotonic));
 }
 
 test "every test is in exactly one part when the heavy table is stale or names repeat" {
@@ -731,7 +813,10 @@ fn runOne(run: *Run, shard: *?Shard, id: u8, index: u32) void {
                 index + 1, run.names.len, run.names[index], line,
             });
         }
-    } else _ = run.passed.fetchAdd(1, .monotonic);
+    } else {
+        _ = run.passed.fetchAdd(1, .monotonic);
+        run.ok[index] = true;
+    }
 }
 
 /// What ThreadSanitizer prints for a race, on the shard's stderr.
@@ -1129,6 +1214,7 @@ fn testRun(arena: std.mem.Allocator) !Run {
         .alone = &.{},
         .took_ns = try arena.alloc(u64, 0),
         .shard_of = try arena.alloc(u8, 0),
+        .ok = try arena.alloc(bool, 0),
         .began_ns = try arena.alloc(i128, 0),
         .ended_ns = try arena.alloc(i128, 0),
         .running_ms = try arena.alloc(std.atomic.Value(i64), 0),

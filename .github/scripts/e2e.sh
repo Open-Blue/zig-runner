@@ -20,14 +20,18 @@
 #
 #   e2e.sh build BIN [tsan]         the runner, x86_64 ReleaseSafe, compiled directly (zig-modules.sh);
 #                                   with tsan, under ThreadSanitizer (analysis.yml)
-#   e2e.sh rootfs BIN               the native backend's rootfs: ubuntu:24.04, provisioned
+#   e2e.sh rootfs BIN               the native backend's rootfs: ubuntu:24.04, provisioned; from
+#                                   E2E_ROOTFS_CACHE when that holds one made the same way
+#   e2e.sh rootfs-key               the rootfs's cache key: what makes it (`rootfs_key`)
 #   e2e.sh start BIN BACKEND LABEL  a pool of the runner, in the background, serving LABEL
 #   e2e.sh stop                     stop it, as a deployment stops it (SIGTERM)
 #   e2e.sh races BACKEND            fails on a ThreadSanitizer report in that pass's runner log or
 #                                   job logs (a tsan build's; stop the runner first)
 #
 # Settings: E2E_REPO (Open-Blue/runner-bench), E2E_REF (main: the workflows' ref, and the one ref
-# CI's runner trusts), E2E_TIMEOUT (seconds to wait for each run, or for the native rootfs, 600),
+# CI's runner trusts), E2E_ROOTFS_CACHE (a directory: the rootfs as a tar, restored by actions/cache;
+# with E2E_ROOTFS_CACHE_SAVE=1 a rootfs built here is written there, for actions/cache to save),
+# E2E_TIMEOUT (seconds to wait for each run, or for the native rootfs, 600),
 # E2E_SUITE_LIMIT (seconds `check` as a whole may wait for the runs, 300 in CI; a hang ends there
 # with a message instead of at the step's or the job's limit, so that the logs survive; the
 # reads after it get 90 s more), E2E_OUT (where the
@@ -91,14 +95,38 @@ build() {
 # (docs/native-backend.md, "The rootfs"): the image is the runner's own pin (default_image), the
 # script its own (--provision-script). Writes $rootfs.ok, or $rootfs.failed, which `start` waits on,
 # and its pid to $out/rootfs.pid, so that `start` can tell a build that is slow from one that died.
+#
+# From E2E_ROOTFS_CACHE instead, when it holds a rootfs (rootfs.tar, restored by ci.yml's
+# actions/cache under `rootfs_key`) whose recipe (rootfs.recipe: the image, the architecture and
+# the provision script's hash) is this binary's: apt from Ubuntu's archive, which has run at
+# 20 MB a minute and failed the job at its 240 s wait, then only runs when what makes the rootfs
+# changes. A recipe that differs (a key over the source files that missed a change) builds as
+# before, saying so. The tar is root's files with their owners and modes, read and written as root.
 make_rootfs() {
-	local bin image prefix script conf
+	local bin image prefix script conf cache=${E2E_ROOTFS_CACHE:-} recipe
 	mkdir -p "$out"
 	echo $$ >"$out/rootfs.pid"
 	bin=$(realpath "${1:?}")
 	image=$(tr -d '\n' <runner/src/steps.zig |
 		grep -oE '"ubuntu:[A-Za-z0-9._-]+" *\+\+ *"@sha256:[a-f0-9]{64}"' | tr -d '" +')
 	script=$("$bin" --provision-script)
+	recipe=$(printf 'image %s\narch %s\nprovision script sha256 %s\n' "$image" "$(dpkg --print-architecture)" \
+		"$(printf '%s' "$script" | sha256sum | cut -d' ' -f1)")
+	sudo rm -rf "$rootfs" "$rootfs.ok" "$rootfs.failed"
+	sudo mkdir -p "$rootfs"
+	if [[ -n $cache && -e $cache/rootfs.tar ]]; then
+		if [[ $(cat "$cache/rootfs.recipe" 2>/dev/null) == "$recipe" ]] &&
+			sudo tar -C "$rootfs" --numeric-owner -xpf "$cache/rootfs.tar"; then
+			echo "rootfs: from the cache ($(du -sh "$cache/rootfs.tar" | cut -f1) tar, $image), no apt"
+			sudo touch "$rootfs.ok"
+			return
+		fi
+		echo "rootfs: not from the cache: its recipe is not this binary's, or it did not unpack; building"
+		echo "rootfs: the cache's recipe: $(tr '\n' ';' <"$cache/rootfs.recipe" 2>/dev/null)"
+		sudo rm -rf "$rootfs" && sudo mkdir -p "$rootfs"
+	elif [[ -n $cache ]]; then
+		echo "rootfs: not in the cache (none for this key); building"
+	fi
 	echo "rootfs: building from $image for $(dpkg --print-architecture), with the runner's provision script (apt-get, quiet: its progress is the waiting job's status lines)"
 	# With Ubuntu's archive down, the container's sources point at a mirror first (apt.sh, which says
 	# on stderr, here in rootfs.log, what it probed and chose); the runner's script is otherwise the
@@ -113,19 +141,41 @@ make_rootfs() {
 	conf=/etc/apt/apt.conf.d/99zr-e2e
 	echo "rootfs: apt held to IPv4, 5 retries, 20 s timeout (the build's own drop-in $conf)"
 	script="mkdir -p /etc/apt/apt.conf.d && printf 'Acquire::ForceIPv4 \"true\";\\nAcquire::Retries \"5\";\\nAcquire::http::Timeout \"20\";\\n' >$conf && echo 'rootfs: apt held to IPv4, 5 retries, 20 s timeout' && $script && rm -f $conf"
-	sudo rm -rf "$rootfs" "$rootfs.ok" "$rootfs.failed"
-	sudo mkdir -p "$rootfs"
 	echo "rootfs: provisioning in container $rootfs_container"
 	if docker run --name "$rootfs_container" "$image" sh -c "$script" &&
 		docker export "$rootfs_container" | sudo tar -x -C "$rootfs"; then
 		# The provisioning stamp, as the recipe makes it (docs/native-backend.md, "The rootfs").
-		sudo touch "$rootfs/.zig-runner-provisioned" "$rootfs.ok"
+		sudo touch "$rootfs/.zig-runner-provisioned"
+		# For actions/cache to save (a push to main, ci.yml): written before the .ok, so a caller
+		# that waits on it finds the tar whole. The runner user's file, of root's tar.
+		if [[ -n $cache && ${E2E_ROOTFS_CACHE_SAVE:-} == 1 ]]; then
+			mkdir -p "$cache"
+			# shellcheck disable=SC2024 # the file is the runner user's on purpose: actions/cache reads it
+			sudo tar -C "$rootfs" --numeric-owner -cf - . >"$cache/rootfs.tar"
+			printf '%s' "$recipe" >"$cache/rootfs.recipe"
+			echo "rootfs: written for the cache, $(du -sh "$cache/rootfs.tar" | cut -f1) tar"
+		fi
+		sudo touch "$rootfs.ok"
 		echo "rootfs: $image, provisioned, in $rootfs"
 	else
 		sudo touch "$rootfs.failed"
 		echo "rootfs: provisioning $image failed" >&2
 	fi
 	docker rm "$rootfs_container" >/dev/null || true
+}
+
+# rootfs_key: the cache key of make_rootfs's result, from the files that make it, read without a
+# build: the default image's digest and the provision script, packages included (steps.zig and
+# steps/set_up.zig, whole, so nothing in them is missed), make_rootfs itself and apt.sh (whose
+# mirror-suffix leaves the sources), and the architecture. A key that holds more than the rootfs
+# depends on only misses more often; make_rootfs checks the restored recipe against the binary's.
+rootfs_key() {
+	local inputs
+	inputs=$({
+		sed -n '/^make_rootfs() {/,/^}/p' .github/scripts/e2e.sh
+		cat runner/src/steps.zig runner/src/steps/set_up.zig .github/scripts/apt.sh
+	} | sha256sum | cut -c1-32)
+	echo "e2e-rootfs-v1-$(uname -s)-$(dpkg --print-architecture)-$inputs"
 }
 
 # rootfs_status: one line on where the rootfs build is, for the job's log: the container's state, how
@@ -157,8 +207,8 @@ wait_rootfs() {
 	local start=$SECONDS deadline=$((SECONDS + timeout)) pid="" waited=0 next=60 status="none taken yet" said=0
 	while ((SECONDS < deadline)); do
 		# How the build's apt was set up and which mirror it took (rootfs.log's, said once in the job's log).
-		if ((! said)) && grep -aqE '^(rootfs: apt held|apt.sh: )' "$out/rootfs.log" 2>/dev/null; then
-			grep -aE '^(rootfs: apt held|apt.sh: )' "$out/rootfs.log" | head -n 8
+		if ((! said)) && grep -aqE '^(rootfs: (apt held|from the cache)|apt.sh: )' "$out/rootfs.log" 2>/dev/null; then
+			grep -aE '^(rootfs: (apt held|from the cache|not (in|from) the cache)|apt.sh: )' "$out/rootfs.log" | head -n 8
 			said=1
 		fi
 		waited=$((SECONDS - start))
@@ -183,6 +233,8 @@ wait_rootfs() {
 		fi
 		sleep 1
 	done
+	# A rootfs from the cache is there within seconds, maybe before the loop saw its line.
+	((said)) || grep -aE '^(rootfs: (apt held|from the cache|not (in|from) the cache)|apt.sh: )' "$out/rootfs.log" 2>/dev/null | head -n 8 || true
 	waited=$((SECONDS - start))
 	sudo test -e "$rootfs.ok" ||
 		{ echo "no native rootfs (e2e.sh rootfs): ${waited} s, and the build $(sudo test -e "$rootfs.failed" && echo failed || echo "is still running: $(rootfs_status)"); the last status before: $status" >&2 && exit 1; }
@@ -689,6 +741,7 @@ check() {
 case ${1:-} in
 build) build "${2:?}" "${3:-}" ;;
 rootfs) make_rootfs "${2:?}" ;;
+rootfs-key) rootfs_key ;;
 start) start "$@" ;;
 stop) stop ;;
 distinct-jobs) distinct_jobs ;;
