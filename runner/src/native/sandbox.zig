@@ -121,6 +121,17 @@ pub const Spec = struct {
     /// A job container's `options:` the sandbox carries out (`container_options.zig`), for the
     /// job's own steps: a Docker action's container has none of them, as on GitHub.
     container_opts: ContainerOpts = .{},
+    /// A container the job's Docker API runs (`api_run.zig`): `argv` is its PID 1, found as
+    /// `docker run` finds it and signalled as `docker kill` signals it, and its stderr is apart
+    /// from its stdout (`Docker.stderr`).
+    docker: ?Docker = null,
+
+    pub const Docker = struct {
+        /// A FIFO (absolute), which the runner made and holds open for reading: the container's
+        /// stderr, as Docker keeps it apart from its stdout. Opened by the helper while it is
+        /// still the host's user that may.
+        stderr: []const u8,
+    };
 
     /// `--hostname`, `--shm-size` and `--tmpfs`, as `docker create` sets them on the job container.
     pub const ContainerOpts = struct {
@@ -370,10 +381,14 @@ pub const Running = struct {
     killed: bool = false,
     /// `stop` was called: a helper not started yet is stopped as soon as it is (a service).
     stopped: bool = false,
+    /// A helper was started with this, and was given its lifeline (`begin`): from then on `warn`
+    /// reaches it.
+    begun: bool = false,
 
     fn begin(r: *Running, io: std.Io, lifeline: std.Io.File) void {
         r.mu.lockUncancelable(io);
         defer r.mu.unlock(io);
+        r.begun = true;
         if (r.stopped) {
             lifeline.close(io);
             r.killed = true;
@@ -388,6 +403,13 @@ pub const Running = struct {
         r.mu.lockUncancelable(io);
         defer r.mu.unlock(io);
         return r.stopped;
+    }
+
+    /// Whether a helper has been started with this (`begun`).
+    pub fn hasBegun(r: *Running, io: std.Io) bool {
+        r.mu.lockUncancelable(io);
+        defer r.mu.unlock(io);
+        return r.begun;
     }
 
     fn wasKilled(r: *Running, io: std.Io) bool {
@@ -673,6 +695,7 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
     // A service's state goes to a file of the job's (`health.Ready.status`), opened while the
     // helper is still the host's user that may.
     const status: linux.fd_t = if (spec.service) |s| health.openStatus(arena, s.status) else -1;
+    const stderr: linux.fd_t = if (spec.docker) |d| openStderr(arena, d.stderr) else -1;
 
     // 1. The user namespace, and the overlay mounted in a mount namespace the helper owns. The
     // mount points' layer, when there is one, lowest of all, as the image's own.
@@ -823,14 +846,16 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
             .{ .path = spec.exec }
         else
             .{ .search = .{ .name = spec.argv[0], .env = env } };
-        const in_image = spec.container != null;
-        stepInit(arena, root, shmSize(spec), workdir, spec.uid, spec.gid, spec.groups, nnp, alive[0], in_image, program, argv, envp);
+        const in_image = spec.container != null or spec.docker != null;
+        stepInit(arena, root, shmSize(spec), workdir, spec.uid, spec.gid, spec.groups, nnp, alive[0], in_image, stderr, program, argv, envp);
     }
     _ = linux.close(alive[0]);
+    // The child has its own: the FIFO's end is the container's processes' alone.
+    if (stderr >= 0) _ = linux.close(stderr);
     const st = if (spec.service) |s|
         health.supervise(arena, spec, s, @intCast(pid), root, status, env)
     else
-        superviseStep(@intCast(pid), spec.container != null, early);
+        superviseStep(@intCast(pid), spec.container != null or spec.docker != null, early);
     for (spec.files) |f| if (!f.keep) {
         // Its bind first: a mount point cannot be removed in the namespace it is mounted in.
         if (targetIn(arena, root, f.path, false)) |fd| {
@@ -842,6 +867,18 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
     if (linux.W.IFEXITED(st)) return linux.W.EXITSTATUS(st);
     if (linux.W.IFSIGNALED(st)) return @truncate(128 + @backingInt(linux.W.TERMSIG(st)));
     return 128;
+}
+
+/// The write end of an API container's stderr FIFO (`Spec.Docker`). Its reader is the runner's,
+/// open before the helper starts, so the open does not wait; the end is then made blocking, as a
+/// program expects its stderr to be.
+fn openStderr(arena: Allocator, path: []const u8) linux.fd_t {
+    const rc = linux.open(z(arena, path), .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
+    check("open the container's stderr", rc);
+    const fd: linux.fd_t = @intCast(rc);
+    // F_SETFL leaves the access mode alone: no status flag, so no O_NONBLOCK.
+    check("make the container's stderr blocking", linux.fcntl(fd, linux.F.SETFL, 0));
+    return fd;
 }
 
 /// Where the step's `/` is mounted: the container's overlay for a Docker action, else the job's.
@@ -1973,6 +2010,7 @@ fn stepInit(
     no_new_privs: bool,
     alive: linux.fd_t,
     in_image: bool,
+    stderr: linux.fd_t,
     program: Program,
     argv: [*:null]const ?[*:0]const u8,
     envp: [*:null]const ?[*:0]const u8,
@@ -2020,8 +2058,8 @@ fn stepInit(
     check("open /dev/null", devnull);
     _ = linux.dup2(@intCast(devnull), 0);
     // From here the helper's failures would be the step's output; the step's stderr is its
-    // stdout, as the script's `exec 2>&1` would make it anyway.
-    _ = linux.dup2(1, 2);
+    // stdout, as the script's `exec 2>&1` would make it anyway. An API container's is its own.
+    _ = linux.dup2(if (stderr >= 0) stderr else 1, 2);
     // Nothing but those three reaches the step's program. Every descriptor the runner opens is
     // close-on-exec, but one it inherited without (a service manager's, a wrapper script's) would
     // otherwise pass through to the step: inside the sandbox, past `pivot_root`, where a
@@ -2159,7 +2197,8 @@ fn execCommand(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]con
         name,
         if (denied) "permission denied" else "executable file not found in $PATH",
     }) catch "exec failed\n";
-    _ = linux.write(1, text.ptr, text.len);
+    // Its stderr: the same as its stdout but for an API container's, which keeps them apart.
+    _ = linux.write(2, text.ptr, text.len);
     linux.exit_group(if (denied) 126 else 127);
 }
 
