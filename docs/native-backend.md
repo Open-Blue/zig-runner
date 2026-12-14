@@ -713,7 +713,9 @@ tags, submodules or LFS content, as with actions/checkout without git.
 
 - **The socket** is `<job directory>/docker.sock`, bound into every step and Docker action at
   `/var/run/docker.sock`, never the host's. `DOCKER_HOST` and `DOCKER_BUILDKIT=0` are set unless the
-  image, container or workflow sets them. A job whose volumes cover the path gets no API.
+  image, container or workflow sets them. A job whose volumes cover the path gets no API, nor does
+  a job whose cache scope is `untrusted` (one the runner does not vouch for, or a fork's pull
+  request) unless `RUNNER_NATIVE_DOCKER_API_UNTRUSTED=true`.
 - **Stage 1a answers** `/_ping`, `/version` and `/info`; everything else is 501 "not supported by
   zig-runner yet", BuildKit's endpoints with a hint.
 - **Stage 1b** adds the job's own images (`native/docker_images.zig`): `docker images`,

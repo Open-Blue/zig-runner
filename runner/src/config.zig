@@ -209,6 +209,10 @@ pub const Config = struct {
     /// (`RUNNER_NATIVE_DOCKER_API`, `native/docker_api.zig`, #448). Off by default, and then a job is
     /// exactly as it was.
     native_docker_api: bool = false,
+    /// The Docker API goes to jobs the runner does not vouch for, and to forks' pull requests, too
+    /// (`RUNNER_NATIVE_DOCKER_API_UNTRUSTED`): off by default, such a job gets none and "Set up
+    /// job" says why (`Backend.untrusted_api_why`).
+    native_docker_api_untrusted: bool = false,
     /// Past this many MiB, the native step store's least recently used layers go
     /// (`RUNNER_NATIVE_STORE_MAX_MB`, `native/Store.zig`).
     native_store_max_mb: u64 = NativeStore.default_max_bytes / (1024 * 1024),
@@ -578,6 +582,7 @@ pub const Config = struct {
         if (environ.get("RUNNER_NATIVE_HOST_PATHS")) |v| c.native_host_paths = v;
         if (environ.get("RUNNER_NATIVE_HOST_PATHS_UNMAPPED")) |v| c.native_host_paths_unmapped = try boolean(v);
         if (environ.get("RUNNER_NATIVE_DOCKER_API")) |v| c.native_docker_api = try boolean(v);
+        if (environ.get("RUNNER_NATIVE_DOCKER_API_UNTRUSTED")) |v| c.native_docker_api_untrusted = try boolean(v);
         if (environ.get("RUNNER_NATIVE_STORE_MAX_MB")) |v| c.native_store_max_mb = try num(u64, v);
         if (environ.get("RUNNER_NATIVE_VOLUMES_MAX_MB")) |v| c.native_volumes_max_mb = try num(u64, v);
         if (environ.get("RUNNER_NATIVE_IMAGES_MAX_MB")) |v| c.native_images_max_mb = try num(u64, v);
@@ -703,6 +708,7 @@ pub const Config = struct {
         else if (eq(key, "native-host-paths")) c.native_host_paths = val //
         else if (eq(key, "native-host-paths-unmapped")) c.native_host_paths_unmapped = try boolean(val) //
         else if (eq(key, "native-docker-api")) c.native_docker_api = try boolean(val) //
+        else if (eq(key, "native-docker-api-untrusted")) c.native_docker_api_untrusted = try boolean(val) //
         else if (eq(key, "native-store-max-mb")) c.native_store_max_mb = try num(u64, val) //
         else if (eq(key, "native-volumes-max-mb")) c.native_volumes_max_mb = try num(u64, val) //
         else if (eq(key, "native-images-max-mb")) c.native_images_max_mb = try num(u64, val) //
@@ -1251,6 +1257,12 @@ test "the native subnet and ids: defaults, and values that are refused" {
     try env.put("RUNNER_NATIVE_ADD_ALLOW_PRIVATE", "1");
     try std.testing.expect((try Config.load(&env, &.{"runner"})).native_add_allow_private);
     _ = env.swapRemove("RUNNER_NATIVE_ADD_ALLOW_PRIVATE");
+    // The Docker API for untrusted jobs: off unless the operator says so, by either way.
+    try std.testing.expect(!(try Config.load(&env, &.{"runner"})).native_docker_api_untrusted);
+    try std.testing.expect((try Config.load(&env, &.{ "runner", "--native-docker-api-untrusted=true" })).native_docker_api_untrusted);
+    try env.put("RUNNER_NATIVE_DOCKER_API_UNTRUSTED", "true");
+    try std.testing.expect((try Config.load(&env, &.{"runner"})).native_docker_api_untrusted);
+    _ = env.swapRemove("RUNNER_NATIVE_DOCKER_API_UNTRUSTED");
     try std.testing.expect(!(try Config.load(&env, &.{"runner"})).native_add_via_proxy);
     try env.put("RUNNER_NATIVE_ADD_VIA_PROXY", "true");
     try std.testing.expect((try Config.load(&env, &.{"runner"})).native_add_via_proxy);

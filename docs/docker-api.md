@@ -327,8 +327,11 @@ Every endpoint that builds or starts a container gives a step more reach. The ru
 - **No new privilege.** A container the API starts is a sandbox like any step's, with the same ids,
   capabilities, seccomp filter, cgroup limits and network rules. The API never hands a step
   anything a step could not already have.
-- **Untrusted jobs.** Whether jobs the runner does not vouch for get the API is decided per stage,
-  as that stage's reach is known. Build (1b) is the first candidate.
+- **Untrusted jobs.** A job whose cache scope is `untrusted` (one the runner does not vouch for,
+  or a fork's pull request) gets no API unless the operator sets
+  `RUNNER_NATIVE_DOCKER_API_UNTRUSTED=true`; "Set up job" says which (`Backend.base`). One switch
+  for every stage: whether a stage should go to such jobs by default, once its reach is known, is
+  still open.
 - **Secrets.** Build arguments and registry credentials never reach a log.
 
 ## Tests

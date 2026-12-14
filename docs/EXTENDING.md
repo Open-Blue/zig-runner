@@ -118,11 +118,10 @@ works through a fixed order:
 - **Per job, never shared.** What a job makes through the API (tags, images) lives in its own
   `docker_images.Index` and goes with the job. Layers are shared through the store, keyed with
   the trust scope, as every layer is.
-- **Trust.** The API is opt-in per pool (`RUNNER_NATIVE_DOCKER_API`). On origin/main there is no
-  separate gate for jobs the runner does not vouch for: such a job runs natively only on a root
-  runner with per-job limits (`Backend.untrustedRefusal`), and gets the API if the pool has it.
-  docker-api.md says the question is decided per stage. A stage that adds reach (`docker run`)
-  should decide it and say so in its pull request.
+- **Trust.** The API is opt-in per pool (`RUNNER_NATIVE_DOCKER_API`), and a job whose cache scope
+  is `untrusted` (one the runner does not vouch for, or a fork's pull request) gets it only with
+  `RUNNER_NATIVE_DOCKER_API_UNTRUSTED=true` (`Backend.base`, `untrusted_api_why`). A stage that
+  adds reach should say in its pull request whether that switch is still enough.
 - **Threads.** A request runs on a connection thread. The `Backend` belongs to the job thread. A
   build may use it only while the job thread waits on the step's sandbox, which
   `api_build.Builds` brackets with `open` and `close`. A new endpoint that needs the `Backend`

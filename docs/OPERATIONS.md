@@ -130,6 +130,14 @@ the step's environment (a workflow's own `env:` wins). It is the runner's thread
 the host's Docker daemon, and only that job's steps have the socket; it is removed with the job.
 Nothing changes for a job while the option is off.
 
+A job whose cache scope is `untrusted` (one the runner does not vouch for, on a runner whose
+RUNNER_TRUSTED_REFS or RUNNER_TRUSTED_EVENTS is `*`, or a pull request from a fork) gets no API:
+no socket and no `DOCKER_HOST`, and "Set up job" says so. The API builds images and runs
+containers from what the job sends; each is a sandbox like a step, but it is more reach than such
+a job has otherwise, as host paths and named volumes are. `RUNNER_NATIVE_DOCKER_API_UNTRUSTED=true`
+(`--native-docker-api-untrusted`) gives it to those jobs too; their builds' layers are still keyed
+in their own scope, apart from the trusted jobs'.
+
 This first stage answers `/_ping`, `/version` and `/info`, so a `docker` CLI in the step (an image
 that has one, or a setup action; the runner does not provide it) finds a server and says what it
 is. Every other endpoint, `docker build` included for now, gets HTTP 501 with
