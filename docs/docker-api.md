@@ -186,9 +186,9 @@ other than KILL, TERM or INT.
 **What it shows:** a container is namespaces, an overlay and a cgroup, nothing more. Attach and
 logs show how Docker multiplexes stdout and stderr on one stream.
 
-### 3. `docker push`
+### 3. `docker push` (done)
 
-**Endpoint:** `POST /images/{name}/push`, with `X-Registry-Auth`.
+**Endpoint:** `POST /images/{name}/push?tag=`, with `X-Registry-Auth`.
 
 **Served by:** `oci/push.zig`, which makes an image the job holds into blobs and a manifest, and the
 push half of `oci/registry.zig`, which speaks the distribution protocol both ways now.
@@ -216,16 +216,56 @@ when known. Then:
   then the manifest `PUT` under the tag. Its digest is the manifest's bytes' own.
 - **Auth.** The pull's challenge flow, with the scope `repository:<name>:pull,push`, and `pull` on
   the repository a mount comes from. An identity token goes to the token realm by OAuth2's refresh
-  grant, never to the registry. Credentials go to the token service alone, and never into a log, a
-  message or the progress.
+  grant, never to the registry. A registry token (`registrytoken`) is the bearer token itself,
+  sent to the registry where it asks for one, and the token service is not asked. Credentials go
+  to the registry and its token service alone, and never into a log, a message or the progress.
 - **Errors.** A registry's refusal is reported with the code and message of its error format
   (`DENIED: requested access to the resource is denied`). A cancel is returned as the cancel, with
   nothing said of a failure.
 
-**Still to do: the endpoint.** `POST /images/{name}/push` in `docker_api.zig`: find the image in
-the job's index, decode `X-Registry-Auth`, call `push.push`, and stream Docker's JSON progress
-(`registry.Progress`: `Preparing`, `Layer already exists`, `Mounted from`, `Pushing`, `Pushed`,
-then the digest line).
+**Done: the endpoint** (`docker_api.servePush`, `api_run.Runs.push`). `docker push
+<name>:<tag>` finds the tag in the job's index, decodes `X-Registry-Auth`
+(`registry.parseRegistryAuth`), and has the runner call `push.push` with the image's layers and
+config, the runner's ids (`Backend.ids`) and the base's reference: a build records its `FROM`
+(`docker_images.Image.base`), and a pulled image its own name. Without a tag (`docker push
+--all-tags`) it pushes every tag of the repository, one after another, and stops at the first
+that fails. The answer is Docker's stream, which the CLI shows as it does a daemon's:
+
+- `The push refers to repository [<registry>/<repository>]`;
+- for each layer, `Preparing`, then `Layer already exists`, `Mounted from <repository>`, or
+  `Pushing` (with `progressDetail`'s bytes) and `Pushed`, under its short digest. The config is
+  sent too but not shown, as Docker does not show it;
+- for each tag, `<tag>: digest: <digest> size: <size>` and an `aux` with `Tag`, `Digest` and
+  `Size`, or an `errorDetail` with the registry's words (`DENIED: ...`).
+
+The push runs while the step that asked does, through the builds' gate, so the job's locks on
+the image's layers are held throughout; it does not wait for builds and starts, since it only
+reads published layers.
+
+**Refused, before anything is sent:**
+
+- an image the job does not have, by that tag or any (404, Docker's `An image does not exist
+  locally with the tag: <name>`);
+- an `X-Registry-Auth` that is not base64 of Docker's JSON (400, which never echoes it);
+- a tag in the name and another in the query, or a digest (400);
+- a `platform` other than this machine's linux, or one with fields not known here (501).
+
+**Trust.** The push is made from the runner's network. A rootless runner's jobs share it. A root
+runner's jobs have their own, where `localhost` is the job's (a registry in its `services:`) and
+link-local is closed to them, so a push from such a job is never to a loopback, link-local or
+unspecified address, whatever name or redirect leads there (`registry.Client.deny`). It says so,
+as `not supported by zig-runner yet`. A private address the job may not reach is not refused yet;
+neither is it for a pull.
+
+**Still to do:**
+
+- Upload layers in parallel, as Docker does up to five; a push sends one blob at a time.
+- Stop a push when its client goes, or when its step ends: until then the step's end waits for
+  it, as it does for a pull, bounded by each request's own deadline.
+- A registry on the job's own `localhost` (a `services:` registry) from a root runner, which
+  needs the push made from the job's network.
+- Refuse the private ranges a root runner's job may not reach (`net.lan_blocked`, less
+  `RUNNER_NATIVE_EGRESS_ALLOW`), for pushes and pulls both.
 
 **What it shows:** the OCI distribution protocol in both directions, and why a layer's digest, not
 its name, is what moves.
