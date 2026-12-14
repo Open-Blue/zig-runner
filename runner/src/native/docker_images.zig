@@ -73,7 +73,17 @@ pub const Image = struct {
     /// "" when unknown (`FROM scratch`): a push mounts the base's blobs from there
     /// (`push.Request.base`).
     base: []const u8 = "",
+    /// The images its build started from, as they were resolved: the provenance's materials.
+    materials: []const Material = &.{},
+    /// Its SLSA provenance predicate (JSON), when its build was asked for one (BuildKit's
+    /// `attest:provenance`, `buildkit.zig`): a push sends it as an attestation manifest in an
+    /// image index, as Docker's containerd store does.
+    provenance: ?[]const u8 = null,
 };
+
+/// An image a build started from: the reference it was asked by, and the digest it was pulled as
+/// ("" for one that has none: an image of the job's own, or a rootfs).
+pub const Material = struct { ref: []const u8, digest: []const u8 };
 
 /// An image and the tags that point at it, copied out for one answer.
 pub const Named = struct {
@@ -146,6 +156,12 @@ pub const Index = struct {
                 },
                 .lowers = try dupeAll(a, img.lowers),
                 .base = try a.dupe(u8, img.base),
+                .materials = materials: {
+                    const out = try a.alloc(Material, img.materials.len);
+                    for (img.materials, out) |m, *o| o.* = .{ .ref = try a.dupe(u8, m.ref), .digest = try a.dupe(u8, m.digest) };
+                    break :materials out;
+                },
+                .provenance = if (img.provenance) |p| try a.dupe(u8, p) else null,
             };
             try x.images.append(a, copy);
             break :blk copy;
