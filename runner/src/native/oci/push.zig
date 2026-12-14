@@ -112,6 +112,38 @@ pub fn push(arena: Allocator, gpa: Allocator, io: std.Io, store: Store, img: Ima
         .deny = req.deny,
     };
 
+    const made = try assemble(arena, gpa, io, store, img, req.ids, platform, &c, mount_from, why);
+    const o: registry.PushOptions = .{ .chunk_bytes = req.chunk_bytes, .progress = req.progress };
+    const pushed = if (img.provenance) |predicate|
+        pushAttested(arena, &c, made.layers, made.config, platform, predicate, o)
+    else
+        c.pushImage(made.layers, made.config, o);
+    return pushed catch |e| {
+        // A cancel is the job's stop, not a push that failed: nothing is said of it.
+        if (e == error.Canceled) return e;
+        // What the registry said, else what failed.
+        why.* = if (c.why.len > 0) c.why else try std.fmt.allocPrint(arena, "{f}: {s}", .{ ref, @errorName(e) });
+        return e;
+    };
+}
+
+const Assembled = struct { layers: []const registry.Blob, config: registry.Blob };
+
+/// The image's layers as blobs (bottom first) and its config: the base as it was pulled when its
+/// blobs can be had (from the store, or from `c`'s registry), else flattened; the build's layers
+/// made blobs in the store.
+fn assemble(
+    arena: Allocator,
+    gpa: Allocator,
+    io: std.Io,
+    store: Store,
+    img: Image,
+    ids: LayerStore.Ids,
+    platform: image.Platform,
+    c: ?*registry.Client,
+    mount_from: ?[]const u8,
+    why: *[]const u8,
+) !Assembled {
     var layers: std.ArrayList(registry.Blob) = .empty;
     var diff_ids: std.ArrayList([]const u8) = .empty;
     var history: std.ArrayList(std.json.Value) = .empty;
@@ -119,12 +151,12 @@ pub fn push(arena: Allocator, gpa: Allocator, io: std.Io, store: Store, img: Ima
 
     // The base: as it was pulled, or flattened.
     const base_dir = img.lowers[img.lowers.len - 1];
-    if (try pulledBase(arena, io, &c, store, base_dir, mount_from)) |b| {
+    if (try pulledBase(arena, io, c, store, base_dir, mount_from)) |b| {
         try layers.appendSlice(arena, b.layers);
         try diff_ids.appendSlice(arena, b.diff_ids);
         try history.appendSlice(arena, b.history);
     } else {
-        const l = try layerBlob(arena, gpa, io, store, base_dir, req.ids, why);
+        const l = try layerBlob(arena, gpa, io, store, base_dir, ids, why);
         try layers.append(arena, l.blob);
         try diff_ids.append(arena, l.diff_id);
         try history.append(arena, try historyEntry(arena, created, "the base image's rootfs, flattened by zig-runner"));
@@ -133,31 +165,255 @@ pub fn push(arena: Allocator, gpa: Allocator, io: std.Io, store: Store, img: Ima
     var i = img.lowers.len - 1;
     while (i > 0) {
         i -= 1;
-        const l = try layerBlob(arena, gpa, io, store, img.lowers[i], req.ids, why);
+        const l = try layerBlob(arena, gpa, io, store, img.lowers[i], ids, why);
         try layers.append(arena, l.blob);
         try diff_ids.append(arena, l.diff_id);
         try history.append(arena, try historyEntry(arena, created, "zig-runner build"));
     }
 
     const config = try configOf(arena, img.config, created, platform, diff_ids.items, history.items);
-    const config_blob: registry.Blob = .{
+    return .{ .layers = layers.items, .config = .{
         .digest = try registry.digestOf(arena, config),
         .size = config.len,
         .media_type = registry.oci_config,
         .bytes = config,
+    } };
+}
+
+// --- an OCI layout: BuildKit's `oci` and `docker` exporters ---
+
+/// What `layout` makes of an image.
+pub const LayoutRequest = struct {
+    /// The image's names, `registry/repository:tag`, each an entry of the index (and in
+    /// `manifest.json`'s `RepoTags`); none for an index of one entry with no name.
+    names: []const []const u8 = &.{},
+    ids: LayerStore.Ids,
+    platform: ?image.Platform = null,
+    /// Docker's `manifest.json` too, as BuildKit's `docker` exporter writes it beside the layout.
+    docker: bool = false,
+};
+
+/// An image as an OCI image layout (`blobs/sha256/*`, `index.json`, `oci-layout`), ready to be
+/// written as a tar (`write`): the tar BuildKit's `oci` exporter sends the client, which
+/// `docker buildx build --load` hands to `docker load`. Its blobs are the ones a push sends, so its
+/// manifest's digest is the one a push of the image without provenance makes.
+pub const Layout = struct {
+    io: std.Io,
+    /// The store's blobs held against an eviction until `deinit`; null for blobs all in memory.
+    lock: ?std.Io.File = null,
+    /// The layers, the config, the manifest.
+    blobs: []const registry.Blob,
+    manifest: registry.Blob,
+    config: registry.Blob,
+    index: []const u8,
+    docker_manifest: ?[]const u8 = null,
+
+    pub fn deinit(l: *Layout) void {
+        if (l.lock) |f| f.close(l.io);
+        l.lock = null;
+    }
+
+    /// The layout as a tar: BuildKit's order (its directories, the blobs by digest, `index.json`,
+    /// `oci-layout`), each file read-only, owned by root, of time 0.
+    pub fn write(l: *const Layout, w: *std.Io.Writer) !void {
+        try ustarHead(w, "blobs/", '5', 0o755, 0);
+        try ustarHead(w, "blobs/sha256/", '5', 0o755, 0);
+        for (l.blobs, 0..) |b, i| {
+            const hex = std.mem.cutPrefix(u8, b.digest, "sha256:") orelse return error.BadDigest;
+            // A blob twice (two layers alike) is one file.
+            if (for (l.blobs[0..i]) |o| {
+                if (std.mem.eql(u8, o.digest, b.digest)) break true;
+            } else false) continue;
+            var name: [13 + 64]u8 = undefined;
+            const path = std.fmt.bufPrint(&name, "blobs/sha256/{s}", .{hex}) catch return error.BadDigest;
+            try ustarHead(w, path, '0', 0o444, b.size);
+            if (b.bytes) |bytes| {
+                if (bytes.len != b.size) return error.BlobChanged;
+                try w.writeAll(bytes);
+            } else {
+                const p = b.path orelse return error.BlobMissing;
+                const f = try std.Io.Dir.cwd().openFile(l.io, p, .{});
+                defer f.close(l.io);
+                var rbuf: [64 * 1024]u8 = undefined;
+                var r = f.reader(l.io, &rbuf);
+                const n = r.interface.streamRemaining(w) catch |e| switch (e) {
+                    error.ReadFailed => return r.err orelse error.ReadFailed,
+                    error.WriteFailed => return error.WriteFailed,
+                };
+                if (n != b.size) return error.BlobChanged;
+            }
+            try ustarPad(w, b.size);
+        }
+        try ustarFile(w, "index.json", l.index);
+        try ustarFile(w, "oci-layout", "{\"imageLayoutVersion\":\"1.0.0\"}");
+        if (l.docker_manifest) |m| try ustarFile(w, "manifest.json", m);
+        try w.splatByteAll(0, 1024);
+    }
+};
+
+/// `img` as an OCI layout: its blobs made, or taken, in the store, and held there until the
+/// layout's `deinit`. The base goes as it was pulled when the store has its blobs, else flattened.
+pub fn layout(arena: Allocator, gpa: Allocator, io: std.Io, store: Store, img: Image, req: LayoutRequest, why: *[]const u8) !Layout {
+    std.debug.assert(img.lowers.len > 0);
+    const platform = req.platform orelse image.hostPlatform() orelse {
+        why.* = "this machine's architecture has no images";
+        return error.UnsupportedPlatform;
     };
-    const o: registry.PushOptions = .{ .chunk_bytes = req.chunk_bytes, .progress = req.progress };
-    const pushed = if (img.provenance) |predicate|
-        pushAttested(arena, &c, layers.items, config_blob, platform, predicate, o)
-    else
-        c.pushImage(layers.items, config_blob, o);
-    return pushed catch |e| {
-        // A cancel is the job's stop, not a push that failed: nothing is said of it.
-        if (e == error.Canceled) return e;
-        // What the registry said, else what failed.
-        why.* = if (c.why.len > 0) c.why else try std.fmt.allocPrint(arena, "{f}: {s}", .{ ref, @errorName(e) });
-        return e;
+    try store.prepare(arena, io);
+    const lock = try std.Io.Dir.cwd().createFile(io, try store.blobsLock(arena), .{ .truncate = false });
+    errdefer lock.close(io);
+    if (linux.errno(linux.flock(lock.handle, 1)) != .SUCCESS) return error.Locked;
+    const made = try assemble(arena, gpa, io, store, img, req.ids, platform, null, null, why);
+    var l = try layoutOf(arena, made.layers, made.config, platform, req.names, img.created_ms, req.docker);
+    l.io = io;
+    l.lock = lock;
+    return l;
+}
+
+/// The layout of these blobs: the manifest made of them, and the index naming it.
+pub fn layoutOf(
+    arena: Allocator,
+    layers: []const registry.Blob,
+    config: registry.Blob,
+    platform: image.Platform,
+    names: []const []const u8,
+    created_ms: i64,
+    docker: bool,
+) !Layout {
+    const manifest_bytes = try registry.manifestOf(arena, config, layers);
+    const manifest: registry.Blob = .{
+        .digest = try registry.digestOf(arena, manifest_bytes),
+        .size = manifest_bytes.len,
+        .media_type = registry.oci_manifest,
+        .bytes = manifest_bytes,
     };
+    const blobs = try arena.alloc(registry.Blob, layers.len + 2);
+    @memcpy(blobs[0..layers.len], layers);
+    blobs[layers.len] = config;
+    blobs[layers.len + 1] = manifest;
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var js: std.json.Stringify = .{ .writer = &out.writer };
+    const created = try rfc3339(arena, created_ms);
+    js.beginObject() catch return error.OutOfMemory;
+    js.objectField("schemaVersion") catch return error.OutOfMemory;
+    js.write(2) catch return error.OutOfMemory;
+    js.objectField("mediaType") catch return error.OutOfMemory;
+    js.write(oci_index) catch return error.OutOfMemory;
+    js.objectField("manifests") catch return error.OutOfMemory;
+    js.beginArray() catch return error.OutOfMemory;
+    for (if (names.len == 0) &[_][]const u8{""} else names) |name| {
+        const tag: ?[]const u8 = if (name.len == 0) null else if (registry.parseRef(arena, name)) |ref| ref.tag else |e| switch (e) {
+            error.OutOfMemory => return e,
+            error.InvalidImageReference => null,
+        };
+        writeEntry(&js, manifest, platform, name, tag, created) catch return error.OutOfMemory;
+    }
+    js.endArray() catch return error.OutOfMemory;
+    js.endObject() catch return error.OutOfMemory;
+    var docker_manifest: ?[]const u8 = null;
+    if (docker) {
+        var m: std.Io.Writer.Allocating = .init(arena);
+        var mj: std.json.Stringify = .{ .writer = &m.writer };
+        writeDockerManifest(&mj, arena, layers, config, names) catch return error.OutOfMemory;
+        docker_manifest = m.written();
+    }
+    return .{
+        .io = undefined,
+        .blobs = blobs,
+        .manifest = manifest,
+        .config = config,
+        .index = out.written(),
+        .docker_manifest = docker_manifest,
+    };
+}
+
+/// The index's entry of the manifest under `name`, as BuildKit's annotations say it.
+fn writeEntry(js: *std.json.Stringify, manifest: registry.Blob, platform: image.Platform, name: []const u8, tag: ?[]const u8, created: []const u8) !void {
+    try js.beginObject();
+    try js.objectField("mediaType");
+    try js.write(manifest.media_type);
+    try js.objectField("digest");
+    try js.write(manifest.digest);
+    try js.objectField("size");
+    try js.write(manifest.size);
+    try js.objectField("annotations");
+    try js.beginObject();
+    if (name.len > 0) {
+        try js.objectField("io.containerd.image.name");
+        try js.write(name);
+    }
+    try js.objectField("org.opencontainers.image.created");
+    try js.write(created);
+    if (tag) |t| {
+        try js.objectField("org.opencontainers.image.ref.name");
+        try js.write(t);
+    }
+    try js.endObject();
+    try js.objectField("platform");
+    try js.beginObject();
+    try js.objectField("architecture");
+    try js.write(platform.architecture);
+    try js.objectField("os");
+    try js.write("linux");
+    if (platform.variant) |v| {
+        try js.objectField("variant");
+        try js.write(v);
+    }
+    try js.endObject();
+    try js.endObject();
+}
+
+/// Docker's `manifest.json`: the config and the layers by their paths in the tar.
+fn writeDockerManifest(js: *std.json.Stringify, arena: Allocator, layers: []const registry.Blob, config: registry.Blob, names: []const []const u8) !void {
+    const path = struct {
+        fn f(a: Allocator, digest: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(a, "blobs/sha256/{s}", .{std.mem.cutPrefix(u8, digest, "sha256:") orelse digest});
+        }
+    }.f;
+    try js.beginArray();
+    try js.beginObject();
+    try js.objectField("Config");
+    try js.write(try path(arena, config.digest));
+    try js.objectField("RepoTags");
+    try js.beginArray();
+    for (names) |n| try js.write(n);
+    try js.endArray();
+    try js.objectField("Layers");
+    try js.beginArray();
+    for (layers) |l| try js.write(try path(arena, l.digest));
+    try js.endArray();
+    try js.endObject();
+    try js.endArray();
+}
+
+fn ustarFile(w: *std.Io.Writer, name: []const u8, bytes: []const u8) !void {
+    try ustarHead(w, name, '0', 0o444, bytes.len);
+    try w.writeAll(bytes);
+    try ustarPad(w, bytes.len);
+}
+
+fn ustarHead(w: *std.Io.Writer, name: []const u8, typeflag: u8, mode: u32, size: u64) !void {
+    std.debug.assert(name.len <= 100);
+    var b: [512]u8 = @splat(0);
+    @memcpy(b[0..name.len], name);
+    octal(b[100..108], mode);
+    octal(b[108..116], 0);
+    octal(b[116..124], 0);
+    octal(b[124..136], size);
+    octal(b[136..148], 0);
+    b[156] = typeflag;
+    @memcpy(b[257..265], "ustar\x0000");
+    @memset(b[148..156], ' ');
+    var sum: u32 = 0;
+    for (b) |c| sum += c;
+    octal(b[148..155], sum);
+    try w.writeAll(&b);
+}
+
+fn ustarPad(w: *std.Io.Writer, size: u64) !void {
+    const rest: usize = @intCast(size % 512);
+    if (rest > 0) try w.splatByteAll(0, 512 - rest);
 }
 
 pub const in_toto = "application/vnd.in-toto+json";
@@ -356,7 +612,7 @@ const Base = struct {
 /// The base `dir` as the layers it was pulled as, when it is a pulled image's rootfs whose manifest
 /// the store kept and each of whose blobs can be had: from the store, by a mount from `mount_from`,
 /// or at the registry already (a `HEAD`). Null otherwise: the base then goes flattened.
-fn pulledBase(arena: Allocator, io: std.Io, c: *registry.Client, store: Store, dir: []const u8, mount_from: ?[]const u8) !?Base {
+fn pulledBase(arena: Allocator, io: std.Io, client: ?*registry.Client, store: Store, dir: []const u8, mount_from: ?[]const u8) !?Base {
     const images_dir = try std.fmt.allocPrint(arena, "{s}/oci/images/", .{store.root});
     const name = std.mem.cutPrefix(u8, dir, images_dir) orelse return null;
     const key = std.mem.cutSuffix(u8, name, "/rootfs") orelse return null;
@@ -404,6 +660,8 @@ fn pulledBase(arena: Allocator, io: std.Io, c: *registry.Client, store: Store, d
         // it was pulled. A mount that the registry turns down is found only in the push, which
         // then says the blob is missing.
         if (!local and mount_from == null) {
+            // No registry to ask (a layout): only the store's blobs will do.
+            const c = client orelse return null;
             const there = c.blobExists(d.digest) catch |e| {
                 if (e == error.Canceled or e == error.OutOfMemory) return e;
                 // Its failure is the push's to meet and say, with the first blob it asks about.
@@ -1210,4 +1468,69 @@ test "native oci push: a pulled base goes as the blobs it was pulled as, mounted
     try testing.expectEqual(@as(usize, 2), flat.layers.len);
     const third: Store = .{ .root = try std.fmt.allocPrint(arena, "{s}/third", .{base}) };
     try testing.expectEqualStrings("from the base\n", try pulledFile(arena, third, try elsewhere.image(arena, "test/app:v1"), "etc/base"));
+}
+
+test "native oci push: an image as an OCI layout is the tar BuildKit's oci exporter sends, its manifest the one a push makes" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store: Store = .{ .root = try std.fmt.allocPrint(arena, "{s}/store", .{base}) };
+    const b = try layerDir(arena, base, "base");
+    try b.dir("etc");
+    try b.file("etc/os-release", "ID=test\n");
+    const l1 = try layerDir(arena, base, "l1");
+    try l1.file("hello", "loaded\n");
+    const img: Image = .{
+        .lowers = &.{ l1.root, b.root },
+        .config = .{ .cmd = &.{"/hello"}, .labels = &.{.{ .name = "who", .value = "layout" }} },
+        .created_ms = 1_700_000_000_000,
+    };
+    var why: []const u8 = "";
+    var l = try layout(arena, testing.allocator, io, store, img, .{ .names = &.{"docker.io/library/app:v1"}, .ids = ownIds(), .docker = true }, &why);
+    defer l.deinit();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try l.write(&out.writer);
+
+    // Read back: BuildKit's entries in its order, each blob what its name says.
+    var names: std.ArrayList([]const u8) = .empty;
+    var files: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var in: std.Io.Reader = .fixed(out.written());
+    var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var it: std.tar.Iterator = .init(&in, .{ .file_name_buffer = &name_buf, .link_name_buffer = &link_buf });
+    while (try it.next()) |f| {
+        const n = try arena.dupe(u8, f.name);
+        try names.append(arena, n);
+        if (f.kind != .file) continue;
+        var body: std.Io.Writer.Allocating = .init(arena);
+        try it.streamRemaining(f, &body.writer);
+        try files.put(arena, n, body.written());
+        if (std.mem.cutPrefix(u8, n, "blobs/sha256/")) |hex|
+            try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "sha256:{s}", .{hex}), try registry.digestOf(arena, body.written()));
+    }
+    try testing.expectEqualStrings("blobs/", names.items[0]);
+    try testing.expectEqual(@as(usize, 2 + 4 + 3), names.items.len);
+    try testing.expectEqualStrings("index.json", names.items[6]);
+    try testing.expectEqualStrings("{\"imageLayoutVersion\":\"1.0.0\"}", files.get("oci-layout").?);
+    const Index = struct { manifests: []const struct { digest: []const u8, annotations: std.json.ArrayHashMap([]const u8) } };
+    const index = try std.json.parseFromSliceLeaky(Index, arena, files.get("index.json").?, .{ .ignore_unknown_fields = true });
+    try testing.expectEqualStrings(l.manifest.digest, index.manifests[0].digest);
+    try testing.expectEqualStrings("docker.io/library/app:v1", index.manifests[0].annotations.map.get("io.containerd.image.name").?);
+    try testing.expectEqualStrings("v1", index.manifests[0].annotations.map.get("org.opencontainers.image.ref.name").?);
+    const Docker = []const struct { Config: []const u8, RepoTags: []const []const u8, Layers: []const []const u8 };
+    const docker = try std.json.parseFromSliceLeaky(Docker, arena, files.get("manifest.json").?, .{});
+    try testing.expectEqual(@as(usize, 2), docker[0].Layers.len);
+    try testing.expect(files.get(docker[0].Config) != null);
+
+    // The same image pushed: the same manifest, so the digest the build says is the registry's.
+    var server: testregistry.PushRegistry = .{};
+    try server.start();
+    defer server.stop();
+    l.deinit();
+    const pushed = try push(arena, testing.allocator, io, store, img, .{ .target = try server.image(arena, "test/app:v1"), .ids = ownIds() }, &why);
+    try testing.expectEqualStrings(l.manifest.digest, pushed.digest);
 }
