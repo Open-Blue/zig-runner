@@ -5888,8 +5888,8 @@ const SweepHook = struct {
     cancel: *job_steps.Cancel,
     reached: std.atomic.Value(bool) = .init(false),
     /// `.task`: the test's cancel of the job's task was taken by the hook's wait, so the job's next
-    /// cancelation point has it. Not when the phase was timed off the job's task, or with its
-    /// cancels blocked: the cancel then lands wherever the job next takes one.
+    /// cancelation point has it. Not when the phase was timed off the job's task (the store's
+    /// collect): the cancel then lands wherever the job next takes one.
     landed: std.atomic.Value(bool) = .init(false),
 
     const How = enum {
@@ -5906,10 +5906,17 @@ const SweepHook = struct {
         switch (h.how) {
             .github => h.cancel.requestBecause(job_steps.deadlineNow(h.io) + 60_000, .github),
             // Until the test cancels the job's task, which this wait then takes and leaves for the
-            // job's next cancelation point.
-            .task => h.io.sleep(.fromSeconds(5), .awake) catch {
-                h.landed.store(true, .release);
-                h.io.recancel();
+            // job's next cancelation point. Where the job blocks cancels (its teardown), they are
+            // let in for the wait alone, and the cancel taken stays pending until the job lets
+            // them in itself: a wait that could not be cut short lasted its whole 5 s, in each
+            // of the teardown's phases (35 s of the sweep's 80, on 4 cores).
+            .task => {
+                const was = h.io.swapCancelProtection(.unblocked);
+                defer _ = h.io.swapCancelProtection(was);
+                h.io.sleep(.fromSeconds(5), .awake) catch {
+                    h.landed.store(true, .release);
+                    h.io.recancel();
+                };
             },
         }
     }
@@ -5984,7 +5991,18 @@ const Leftovers = struct {
     }
 };
 
-test "a native job cancelled at the end of any phase, by GitHub or by the runner, leaves nothing and the next job runs" {
+test "a native job cancelled by GitHub at the end of any phase leaves nothing and the next job runs" {
+    try cancelSweep(.github);
+}
+
+test "a native job cancelled by the runner at the end of any phase leaves nothing and the next job runs" {
+    try cancelSweep(.task);
+}
+
+/// The cancel-point sweep: a job cancelled at the end of each phase in turn, by GitHub (`.github`)
+/// or by the runner's task (`.task`). One test for each, so that the two halves, about a minute
+/// each where the native tests run beside each other, are not one test of two.
+fn cancelSweep(how: SweepHook.How) !void {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -6056,11 +6074,15 @@ test "a native job cancelled at the end of any phase, by GitHub or by the runner
     if (std.os.linux.geteuid() != 0) for ([_]phases.Phase{ .slot, .nat, .netns }) |p| unreached.insert(p);
 
     // ZIG_TEST_CANCEL_SWEEP=one (zig-race-tests.sh's, for the stress rounds and Valgrind, which
-    // run this test again and again and whose rounds have a time limit): one phase for each
-    // cancel, picked from ZIG_TEST_CANCEL_SWEEP_SEED (random, printed), not every one.
+    // run this test again and again and whose rounds have a time limit): one phase, picked from
+    // ZIG_TEST_CANCEL_SWEEP_SEED (random, printed), not every one.
     var env = try std.testing.environ.createMap(arena);
     const just_one = if (env.get("ZIG_TEST_CANCEL_SWEEP")) |v| std.mem.eql(u8, v, "one") else false;
-    var picked: [2]phases.Phase = @splat(std.enums.values(phases.Phase)[0]);
+    const who = switch (how) {
+        .github => "GitHub's",
+        .task => "the runner's",
+    };
+    var pick: phases.Phase = std.enums.values(phases.Phase)[0];
     if (just_one) {
         const sweep_seed = if (env.get("ZIG_TEST_CANCEL_SWEEP_SEED")) |v| try std.fmt.parseInt(u64, v, 10) else seed: {
             var raw: [8]u8 = undefined;
@@ -6070,12 +6092,12 @@ test "a native job cancelled at the end of any phase, by GitHub or by the runner
         var prng: std.Random.DefaultPrng = .init(sweep_seed);
         var sweepable: std.ArrayList(phases.Phase) = .empty;
         for (std.enums.values(phases.Phase)) |p| if (!unreached.contains(p)) try sweepable.append(arena, p);
-        for (&picked) |*p| p.* = sweepable.items[prng.random().uintLessThan(usize, sweepable.items.len)];
-        std.debug.print("cancel-point sweep: ZIG_TEST_CANCEL_SWEEP_SEED={d}: GitHub's cancel at the end of {t}, the runner's at {t}\n", .{ sweep_seed, picked[0], picked[1] });
+        pick = sweepable.items[prng.random().uintLessThan(usize, sweepable.items.len)];
+        std.debug.print("cancel-point sweep: ZIG_TEST_CANCEL_SWEEP_SEED={d}: {s} cancel at the end of {t}\n", .{ sweep_seed, who, pick });
     }
 
-    var reached: [2]std.EnumSet(phases.Phase) = .{ .empty, .empty };
-    for ([_]SweepHook.How{ .github, .task }, &reached, picked) |how, *seen, pick| for (std.enums.values(phases.Phase)) |at| {
+    var seen: std.EnumSet(phases.Phase) = .empty;
+    for (std.enums.values(phases.Phase)) |at| {
         if (just_one and at != pick) continue;
         var cancel: job_steps.Cancel = .{};
         var hook: SweepHook = .{ .io = io, .at = at, .how = how, .cancel = &cancel };
@@ -6139,21 +6161,19 @@ test "a native job cancelled at the end of any phase, by GitHub or by the runner
         errdefer std.debug.print("the job after it:\n{s}\n", .{next.text});
         try std.testing.expect(res.succeeded);
         try std.testing.expectEqualDeep(before, try Leftovers.take(arena, cfg, root));
-    };
+    }
     if (just_one) {
-        // The picked phases are reached: each is one every job of this kind has.
-        for (reached, picked) |seen, p| try std.testing.expect(seen.contains(p));
+        // The picked phase is reached: it is one every job of this kind has.
+        try std.testing.expect(seen.contains(pick));
         return;
     }
-    for (reached, [_][]const u8{ "GitHub's", "the runner's" }) |seen, who| {
-        errdefer {
-            var missing: std.ArrayList(u8) = .empty;
-            for (std.enums.values(phases.Phase)) |p| if (!seen.contains(p) and !unreached.contains(p))
-                missing.print(arena, " {t}", .{p}) catch {};
-            std.debug.print("cancel-point sweep, {s} cancel: phases not reached:{s}\n", .{ who, missing.items });
-        }
-        for (std.enums.values(phases.Phase)) |p| if (!unreached.contains(p)) try std.testing.expect(seen.contains(p));
+    errdefer {
+        var missing: std.ArrayList(u8) = .empty;
+        for (std.enums.values(phases.Phase)) |p| if (!seen.contains(p) and !unreached.contains(p))
+            missing.print(arena, " {t}", .{p}) catch {};
+        std.debug.print("cancel-point sweep, {s} cancel: phases not reached:{s}\n", .{ who, missing.items });
     }
+    for (std.enums.values(phases.Phase)) |p| if (!unreached.contains(p)) try std.testing.expect(seen.contains(p));
 }
 
 test "a task's cancel stops a native step at once, and the job's own end still runs" {
