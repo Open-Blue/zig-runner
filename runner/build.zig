@@ -39,6 +39,8 @@ pub fn build(b: *std.Build) void {
     addZrNet(exe.root_module, target.result.cpu.arch, target.result.abi, sanitize_thread == true);
     exe.pie = pie;
     b.installArtifact(exe);
+    const hooks_note = hooksNote(b);
+    b.getInstallStep().dependOn(hooks_note);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -54,6 +56,7 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = exe.root_module, .filters = test_filters, .use_llvm = use_llvm });
     tests.pie = pie;
     const test_step = b.step("test", "Run tests");
+    test_step.dependOn(hooks_note);
     // The tests run in as many processes as the machine has cores (`tools/test_shards.zig`), which
     // the build system's runner, one test at a time, does not. `--fuzz` needs that runner, and so
     // `-Dllvm`, which it needs too, turns this off.
@@ -105,6 +108,18 @@ pub fn build(b: *std.Build) void {
     // runner's main loop (`loop.cycle`): a type error there passed `zig build test`, and CI with
     // it, and turned up only when the release image was built.
     test_step.dependOn(&exe.step);
+}
+
+/// One line on stderr when this clone's git hooks are off (`.githooks/lib/hooks-note.sh`, silent in
+/// CI and outside a checkout): turning them on is a step of its own in every clone, and a build is
+/// where a new contributor first looks. It runs every build, a few milliseconds, and nothing is
+/// compiled from it, so it costs no cache hit. Where the script is not there (a copy of `runner/`
+/// alone), nothing runs.
+fn hooksNote(b: *std.Build) *std.Build.Step {
+    const note = b.addSystemCommand(&.{ "sh", "-c", "[ ! -f ../.githooks/lib/hooks-note.sh ] || exec bash ../.githooks/lib/hooks-note.sh" });
+    note.stdio = .inherit;
+    note.has_side_effects = true;
+    return &note.step;
 }
 
 /// A file holding the version, for `src/version.zig` to `@embedFile`: `v0.2.0-118-g5063ae36`, with

@@ -64,6 +64,8 @@ clone:
 git config core.hooksPath .githooks
 ```
 
+Until you do, `zig build` and `zig build test` print a one-line note saying so (silent in CI).
+
 - **pre-commit** refuses a commit on `main`, checks that what is staged holds no secret (gitleaks,
   with CI's `.gitleaks.toml`; skipped with a note when gitleaks is not installed), and formats what
   is staged (`zig fmt`, `gofmt`, `shfmt`), staging the fix, and runs actionlint on staged workflows.
