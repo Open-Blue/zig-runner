@@ -77,6 +77,9 @@ sandbox, the error names it.
 | [docs/OPERATIONS.md](docs/OPERATIONS.md) | Running it: trust and environments, caches, deploying releases, rebooting, memory |
 | [docs/GITEA.md](docs/GITEA.md) | Serving a Gitea or Forgejo instance: setup, labels, trust, actions, variables, services |
 | [docs/native-backend.md](docs/native-backend.md) | The native backend's design as it stands |
+| [docs/RUNNER-LOGIC.md](docs/RUNNER-LOGIC.md) | How it works: the runner's logic, section by section |
+| [docs/TRACE-A-JOB.md](docs/TRACE-A-JOB.md) | One job followed through the code, a rerun from the cache, and a cancel |
+| [docs/EXTENDING.md](docs/EXTENDING.md) | Adding to it: worked examples at each extension point |
 | [docs/docker-api.md](docs/docker-api.md) | The plan for `docker build`, `run` and `push` in steps, with no daemon |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Measurements on the reference machine, a Raspberry Pi 5 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Changing it: set-up, hooks, branches and versions, tests, the changelog |

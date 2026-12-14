@@ -7,6 +7,10 @@ and the last box of the first says where.
 Paths are under `runner/src/` unless they say otherwise. Line numbers drift; the function names
 are what to search for.
 
+Two companions: [TRACE-A-JOB.md](TRACE-A-JOB.md) follows one job across this map, from its message
+arriving to its completion, including a rerun from the cache and a cancel; and
+[EXTENDING.md](EXTENDING.md) shows how to add to the runner at its seams.
+
 ## Contents
 
 1. [The big picture](#1-the-big-picture)
@@ -456,8 +460,9 @@ A refused job fails in "Set up job" with the reason in its log.
 ## 9. Running a job's steps
 
 `steps.zig` `run`. Whether the native backend can run the job is decided once, before any step:
-`Backend.unsupported` checks the job, and `docker_action.unsupported` its Docker actions'
-Dockerfiles.
+`Backend.unsupported` checks the job, and `docker_action.unsupported` pulls its `docker://` steps'
+images. A fetched Docker action's Dockerfile is judged when the base fetches the job's actions
+(`native/actions.zig`).
 
 ```mermaid
 flowchart LR
