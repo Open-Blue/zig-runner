@@ -717,6 +717,13 @@ tags, submodules or LFS content, as with actions/checkout without git.
   progress; layers go to the native store, keyed as a Dockerfile action's are, so a second build
   reuses them. `FROM` and `COPY --from` take the job's own images first (an image an earlier
   build made, as its layers), then the native store's.
+- **`docker push`** (stage 3) sends one of the job's images to a registry (`native/api_run.zig`
+  over `native/oci/push.zig`), with `docker login`'s credentials (`X-Registry-Auth`: a password,
+  an identity token or a registry token), which reach only the registry and its token service.
+  Its layers become gzip OCI blobs once, kept in the image store, and its manifest gets real OCI
+  digests; `docker push --all-tags` pushes each tag. The push is made from the runner's network:
+  on a root runner it is never to a loopback, link-local or unspecified address, which are not
+  the job's there.
 - **A build runs during the step that asked for it**, on the API's thread, while the job thread
   waits on the step. It uses none of what the step does: its own stop handle, its own overlay
   directories, and no Docker socket in its RUNs. Builds run one at a time. When the step ends, what

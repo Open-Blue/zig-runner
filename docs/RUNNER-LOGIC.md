@@ -752,7 +752,7 @@ flowchart LR
     DA["Docker actions"] --> Pb{"image or<br/>Dockerfile?"}
     Pb -->|"image"| Pull["pull"]
     Pb -->|"Dockerfile"| Bld["dockerfile.build<br/>each instruction<br/>keyed and stored"]
-    Api["Docker API<br/>a socket per job"] --> Ans["ping, version, info;<br/>build, images, pull;<br/>containers; the rest 501"]
+    Api["Docker API<br/>a socket per job"] --> Ans["ping, version, info;<br/>build, images, pull,<br/>push; containers;<br/>the rest 501"]
     Ans -->|"POST /build"| AB["api_build.Builds<br/>one build at a time,<br/>stopped with its step"]
     AB --> Bld
     Ans -->|"create, start"| AR["api_run.Runs<br/>a sandbox per container,<br/>killed with the job"]
