@@ -303,11 +303,16 @@ seed_layers: std.ArrayList([]const u8) = .empty,
 /// layer of the job's directory below the rootfs, and where in the workspace they are.
 cargo_layer: ?[]const u8 = null,
 cargo_targets: []const []const u8 = &.{},
-/// That layer before the base has run: stacked only after it, as the base's `chown -R` of the work
-/// root would otherwise copy every file of it up into the base's layer.
-cargo_taken: ?[]const u8 = null,
 /// The workspace, once the job has one: where `keepCargoTargets` looks at its end.
 cargo_ws: []const u8 = "",
+/// A step of the job ran rather than replayed, so the job looked in its slot
+/// (`takeCargoTargets`), and its target directories go back at its end. A job whose every step
+/// replayed leaves its slot as it found it.
+cargo_ran: bool = false,
+/// How many layers the job had when it looked: those after are the steps that ran.
+cargo_from: usize = 0,
+/// The next step published is filled with the cargo layer's directories (`fillCargoTargets`).
+cargo_fill: bool = false,
 /// What the keys know each seed by (`volumes.seedId`): its path, and which build it is.
 seed_ids: std.ArrayList([]const u8) = .empty,
 /// Tests: the Zig cache seed's build, in place of downloading and running a Zig release.
@@ -1962,19 +1967,14 @@ pub fn base(
     try b.containerVolumes(ev, err_msg);
     t = b.timings.since(arena, .caches, t);
     try b.baseEnv(ev, plan);
-    try b.takeCargoTargets(ev.workspace);
+    if (b.cache_plan.cargo_slot != null) b.cargo_ws = ev.workspace;
     // Not with services (P6): what a step got from a service (its image, its env, its data) is
     // in no key, so a replay could stand for a run against another service. Nor with a named
     // volume or a host path: what a step read from it or wrote to it is in no key and no layer,
     // so a replay would stand for a run against other contents and leave the volume as it was.
-    // Nor with cargo target directories from the cache: a replayed build would leave `target/`
-    // as another commit's job left it.
     if (plan.step_cache and ev.job.services.len == 0) {
         const has_host = hasHostVolume(arena, ev.job.*);
-        if (b.cargo_taken != null) {
-            try b.notes.append(arena, "Step cache: off for this job, as its cargo target " ++
-                "directories come from the cargo target cache, whose contents no key holds");
-        } else if (b.named_volumes == 0 and !has_host) b.store = b.store_cfg else try b.notes.append(arena, "Step " ++
+        if (b.named_volumes == 0 and !has_host) b.store = b.store_cfg else try b.notes.append(arena, "Step " ++
             "cache: off for this job, as it mounts named volumes or binds host paths, whose " ++
             "contents no key holds");
     }
@@ -2078,7 +2078,6 @@ pub fn base(
     const ended = try b.exec(mk, try b.envStrings(&.{}), files, mk_uid, mk_gid, out.output());
     if (ended.failure.len == 0 and ended.code == 0) {
         if (claim.key) |k| try b.publishTop(k, .base, .{ .log = "", .fc = "" });
-        b.cargo_layer = b.cargo_taken;
     } else {
         err_msg.* = try std.fmt.allocPrint(arena, "could not set up the job's base: {s}{s}", .{
             ended.failure,
@@ -2257,6 +2256,14 @@ pub fn execScript(
             const out = try x.collect(num, data);
             x.loadPendingMatchers(num);
             return out;
+        }
+        // The first step that runs rather than replays: the build has to run, so the job takes
+        // its cargo target directories (a job whose steps all replay leaves its slot alone).
+        if (!b.cargo_ran and b.cargo_ws.len > 0) {
+            b.cargo_ran = true;
+            b.cargo_from = b.layers.items.len;
+            if (try b.takeCargoTargets()) |line| x.sh.append(num, line);
+            b.cargo_fill = b.cargo_layer != null;
         }
 
         var demux: SpanDemux = .{ .sh = x.sh, .gpa = b.gpa };
@@ -2614,27 +2621,29 @@ fn rollZigLocal(b: *Backend, as_runner: bool) void {
 
 /// The cargo target directories the job's slot of the cache holds (`volumes.cargoSlot`), moved
 /// (renamed: no byte is copied) into a layer of the job's own at the workspace paths the earlier
-/// jobs had them at, below the rootfs (`fillStack`), stacked once the base has run: the
-/// workspace's `target/` is then a plain directory of the job's overlay, which cargo builds in
-/// where it always does and anything else reads, copies, archives or removes as it would without
-/// the cache. What the steps change goes
-/// in their layers as any write does; `keepCargoTargets` moves the result back at the job's end.
-/// Nothing of it fails the job: a slot that cannot be read leaves the job without the cache.
-fn takeCargoTargets(b: *Backend, ws: []const u8) !void {
-    const slot = b.cache_plan.cargo_slot orelse return;
-    b.cargo_ws = ws;
+/// jobs had them at, below the rootfs (`fillStack`): the workspace's `target/` is then a plain
+/// directory of the job's overlay, which cargo builds in where it always does and anything else
+/// reads, copies, archives or removes as it would without the cache. Taken when the first step
+/// runs rather than replays, so a job whose steps all replay never touches its slot. A directory
+/// the job's layers have already (a replayed step's, stored whole by `fillCargoTargets`) stays in
+/// the slot: the replay is the state the steps after it were stored on. What the steps change
+/// goes in their layers as any write does; `keepCargoTargets` puts the result back at the job's
+/// end. The line for the step's log, when it took any. Nothing of it fails the job: a slot that
+/// cannot be read leaves the job without the cache.
+fn takeCargoTargets(b: *Backend) !?[]const u8 {
+    const slot = b.cache_plan.cargo_slot orelse return null;
     const arena = b.arena;
     const io = b.io;
     const cwd = std.Io.Dir.cwd();
     // What a save that was cut short left (`keepCargoTargets`): the slot is this job's alone.
     cwd.deleteTree(io, try std.fmt.allocPrint(arena, "{s}/.new", .{slot})) catch {};
     const targets = try std.fmt.allocPrint(arena, "{s}/targets", .{slot});
-    var dir = cwd.openDir(io, targets, .{ .iterate = true, .follow_symlinks = false }) catch return;
+    var dir = cwd.openDir(io, targets, .{ .iterate = true, .follow_symlinks = false }) catch return null;
     defer dir.close(io);
     var names: std.ArrayList([]const u8) = .empty;
     var it = dir.iterate();
     while (it.next(io) catch null) |e| try names.append(arena, try arena.dupe(u8, e.name));
-    if (names.items.len == 0) return;
+    if (names.items.len == 0) return null;
     std.mem.sortUnstable([]const u8, names.items, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.order(u8, x, y) == .lt;
@@ -2642,16 +2651,22 @@ fn takeCargoTargets(b: *Backend, ws: []const u8) !void {
     }.lt);
     const layer = try std.fmt.allocPrint(arena, "{s}/cargo-targets", .{b.dir});
     try cwd.createDirPath(io, layer);
-    const ws_rel = std.mem.trim(u8, ws, "/");
+    const ws_rel = std.mem.trim(u8, b.cargo_ws, "/");
+    const stack = try b.jobLayers(arena);
     var moved: std.ArrayList([]const u8) = .empty;
-    for (names.items) |name| {
+    next: for (names.items) |name| {
         const rel = try set_up.cargoTargetPath(arena, name) orelse {
             dir.deleteTree(io, name) catch {};
             continue;
         };
+        for (stack) |l| {
+            const there = try std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{ l, ws_rel, rel });
+            cwd.access(io, there, .{ .follow_symlinks = false }) catch continue;
+            continue :next;
+        }
         // Its parents, in the layer: the workspace's own and those inside it the step user's (a
-        // checkout writes there), those above it root's. The rootfs is above this layer, so a
-        // directory the image has keeps the image's owner and mode.
+        // checkout writes there), those above it root's. The rootfs and the job's layers are
+        // above this one, so a directory they have keeps their owner and mode.
         const parent = std.fs.path.dirname(rel) orelse "";
         const inside = try std.fs.path.join(arena, &.{ ws_rel, parent });
         var at: std.ArrayList(u8) = .empty;
@@ -2683,14 +2698,69 @@ fn takeCargoTargets(b: *Backend, ws: []const u8) !void {
             },
         }
     }
-    if (moved.items.len == 0) return;
-    b.cargo_taken = layer;
+    if (moved.items.len == 0) return null;
+    b.cargo_layer = layer;
     b.cargo_targets = moved.items;
-    try b.notes.append(arena, try std.fmt.allocPrint(arena, "Cargo target cache: {s} as this " ++
-        "repository's earlier jobs left {s}", .{
+    return try std.fmt.allocPrint(arena, "Cargo target cache: {s} as this repository's " ++
+        "earlier jobs left {s}", .{
         try std.mem.join(arena, ", ", moved.items),
         if (moved.items.len == 1) "it" else "them",
-    }));
+    });
+}
+
+/// The cargo layer's directories linked into the layer `top` about to be stored, under what the
+/// step itself wrote (`Store.fillUnder`): a step stored over the cargo layer then replays with
+/// `target/` whole, as it ran, though a later job does not take the slot. On a root runner
+/// `top` has the canonical ids already (`canonicalize`), as the cargo layer's files have.
+fn fillCargoTargets(b: *Backend, top: []const u8) !void {
+    const layer = b.cargo_layer orelse return;
+    const arena = b.arena;
+    const io = b.io;
+    const ws_rel = std.mem.trim(u8, b.cargo_ws, "/");
+    const lower_view = (try layer_view.View.open(arena, io, (try b.jobLayers(arena))[1..], "", b.opaqueXattr())) orelse return error.NoStack;
+    defer lower_view.close();
+    for (b.cargo_targets) |rel| {
+        const path = try std.fs.path.join(arena, &.{ ws_rel, rel });
+        // Down to its directory in `top`: made where `top` has none, with the owner and mode the
+        // layers below show; nothing to fill where `top` deletes it or hides what is below.
+        var upper = try Store.openRoot(arena, top);
+        defer _ = std.os.linux.close(upper);
+        var walked: std.ArrayList(u8) = .empty;
+        var parts = std.mem.tokenizeScalar(u8, path, '/');
+        const reached = while (parts.next()) |part| {
+            if (walked.items.len > 0) try walked.append(arena, '/');
+            try walked.appendSlice(arena, part);
+            const z = try arena.dupeSentinel(u8, part, 0);
+            var st: std.os.linux.Statx = undefined;
+            const rc = std.os.linux.statx(upper, z, std.os.linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &st);
+            if (std.os.linux.errno(rc) == .SUCCESS) {
+                if (st.mode & std.os.linux.S.IFMT != std.os.linux.S.IFDIR) break false;
+                if (try opaqueIn(arena, upper, part, b.opaqueXattr())) break false;
+            } else {
+                const e = (try lower_view.resolve(walked.items, false)) orelse break false;
+                if (e.kind != .dir) break false;
+                if (std.os.linux.errno(std.os.linux.mkdirat(upper, z, 0o755)) != .SUCCESS) return error.MakeDir;
+                _ = std.os.linux.fchmodat(upper, z, e.mode & 0o7777);
+                _ = std.os.linux.fchownat(upper, z, e.uid, e.gid, std.os.linux.AT.SYMLINK_NOFOLLOW);
+            }
+            const sub = try Store.openDirAt(upper, z);
+            _ = std.os.linux.close(upper);
+            upper = sub;
+        } else true;
+        if (!reached) continue;
+        const lower_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ layer, path });
+        const lower = try Store.openRoot(arena, lower_path);
+        defer _ = std.os.linux.close(lower);
+        try Store.fillUnder(arena, io, lower, upper, b.opaqueXattr(), 0);
+    }
+}
+
+/// Whether the directory `name` of `dir` is marked opaque (`opaque_xattr`).
+fn opaqueIn(arena: Allocator, dir: std.os.linux.fd_t, name: []const u8, opaque_xattr: [:0]const u8) !bool {
+    const p = try std.fmt.allocPrintSentinel(arena, "/proc/self/fd/{d}/{s}", .{ dir, name }, 0);
+    var value: [4]u8 = undefined;
+    const got = std.os.linux.lgetxattr(p, opaque_xattr, &value, value.len);
+    return std.os.linux.errno(got) == .SUCCESS and got == 1 and value[0] == 'y';
 }
 
 /// How many cargo target directories a slot keeps, how deep in the workspace they are looked for
@@ -2700,18 +2770,15 @@ const cargo_targets_max = 8;
 const cargo_targets_depth = 6;
 const cargo_targets_budget = 200_000;
 
-/// At the job's end, the cargo target directories its workspace has (`cargoTargetsFound`), each
-/// moved from the job's layers into its slot as the job's overlay shows it (`Store.moveMerge`),
-/// for the next job to take (`takeCargoTargets`). One that is over the limit
-/// (`RUNNER_CARGO_TARGET_CACHE_MAX_MB`) starts over: it is kept empty, and the next job builds it
-/// whole. A job whose layers are not all its own to move from (its steps were stored for replay,
-/// so some are the store's) only notes where its directories are, kept empty likewise. A failure
-/// costs the next job its build, never this one anything.
+/// At the end of a job that ran a step (`cargo_ran`), the cargo target directories its workspace
+/// has (`cargoTargetsFound`), each linked from the job's layers into its slot as the job's overlay
+/// shows it (`Store.linkMerge`), for the next job to take (`takeCargoTargets`). Only those the job
+/// took or changed, or the slot does not have: one the job only replayed stays as the slot has it.
+/// One over the limit (`RUNNER_CARGO_TARGET_CACHE_MAX_MB`) starts over: it is kept empty, and the
+/// next job builds it whole. A failure costs the next job its build, never this one anything.
 fn keepCargoTargets(b: *Backend) void {
     const slot = b.cache_plan.cargo_slot orelse return;
-    if (b.cargo_ws.len == 0) return;
-    // A job that ended before its base had them in its stack: they go back all the same.
-    b.cargo_layer = b.cargo_taken;
+    if (!b.cargo_ran) return;
     b.keepCargoTargetsIn(slot) catch |e| {
         if (e == error.Canceled) return b.io.recancel();
         logfmt.warn("cargo_targets_not_kept", "backend=native why={t}", .{e});
@@ -2730,45 +2797,49 @@ fn keepCargoTargetsIn(b: *Backend, slot: []const u8) !void {
     const targets = try std.fmt.allocPrint(arena, "{s}/targets", .{slot});
     try cwd.createDirPath(io, targets);
     const new = try std.fmt.allocPrint(arena, "{s}/.new", .{slot});
-    const own_prefix = try std.fmt.allocPrint(arena, "{s}/", .{b.dir});
     var kept: u32 = 0;
     var empty: u32 = 0;
     for (found) |rel| {
         const name = (try set_up.cargoTargetName(arena, rel)).?;
         const dest = try std.fmt.allocPrint(arena, "{s}/{s}", .{ targets, name });
-        cwd.deleteTree(io, dest) catch {};
         const e = (try view.resolve(rel, false)) orelse continue;
-        // Only the job's own layers are moved from: a stored one is other jobs' to replay.
-        const movable = for (layers) |l| {
-            if (std.mem.startsWith(u8, l, own_prefix)) continue;
-            const there = try std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{ l, ws_rel, rel });
+        // Taken or changed by this job: the cargo layer has it, or a layer of a step that ran.
+        var changed = false;
+        for (b.layers.items[@min(b.cargo_from, b.layers.items.len)..]) |l| {
+            const there = try std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{ l.path, ws_rel, rel });
             cwd.access(io, there, .{ .follow_symlinks = false }) catch continue;
-            break false;
-        } else true;
-        if (movable) {
-            // On a root runner, what the steps wrote has the slot's host ids: given the canonical
-            // ids the cache's layer has (`Store.unshift`) before it goes in.
-            if (b.how.userns == .mapped) for (b.layers.items) |l| {
-                if (l.canonical) continue;
-                const there = try std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{ l.path, ws_rel, rel });
-                cwd.access(io, there, .{}) catch continue;
-                try Store.unshift(arena, io, there, b.slotIds());
-            };
-            const bottom_first = try arena.dupe(std.os.linux.fd_t, e.dirs);
-            std.mem.reverse(std.os.linux.fd_t, bottom_first);
-            cwd.deleteTree(io, new) catch {};
-            Store.moveMerge(arena, io, bottom_first, new, b.opaqueXattr()) catch |err| {
-                cwd.deleteTree(io, new) catch {};
-                return err;
-            };
-            const max = @as(u64, b.caches.cargo_target_cache_max_mb) << 20;
-            if (max == 0 or try Store.treeBytes(arena, io, new) <= max) {
-                try cwd.rename(new, cwd, dest, io);
-                kept += 1;
-                continue;
-            }
-            cwd.deleteTree(io, new) catch {};
+            changed = true;
         }
+        if (b.cargo_layer) |l| {
+            const there = try std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{ l, ws_rel, rel });
+            if (cwd.access(io, there, .{ .follow_symlinks = false })) |_| changed = true else |_| {}
+        }
+        if (!changed) {
+            if (cwd.access(io, dest, .{ .follow_symlinks = false })) |_| continue else |_| {}
+        }
+        // On a root runner, what the steps wrote and no store holds has the slot's host ids:
+        // given the canonical ids a layer has (`Store.unshift`) before it is linked in.
+        if (b.how.userns == .mapped) for (b.layers.items) |l| {
+            if (l.canonical) continue;
+            const there = try std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{ l.path, ws_rel, rel });
+            cwd.access(io, there, .{}) catch continue;
+            try Store.unshift(arena, io, there, b.slotIds());
+        };
+        const bottom_first = try arena.dupe(std.os.linux.fd_t, e.dirs);
+        std.mem.reverse(std.os.linux.fd_t, bottom_first);
+        cwd.deleteTree(io, new) catch {};
+        Store.linkMerge(arena, io, bottom_first, new, b.opaqueXattr()) catch |err| {
+            cwd.deleteTree(io, new) catch {};
+            return err;
+        };
+        cwd.deleteTree(io, dest) catch {};
+        const max = @as(u64, b.caches.cargo_target_cache_max_mb) << 20;
+        if (max == 0 or try Store.treeBytes(arena, io, new) <= max) {
+            try cwd.rename(new, cwd, dest, io);
+            kept += 1;
+            continue;
+        }
+        cwd.deleteTree(io, new) catch {};
         // Where it is, for the next job to build in from nothing.
         try cwd.createDirPath(io, dest);
         empty += 1;
@@ -4326,6 +4397,16 @@ fn publishTop(b: *Backend, key: Store.Key, kind: Store.Kind, rec_in: Store.Recor
     const t = phases.now();
     try b.canonicalize(top);
     _ = b.timings.since(arena, .unshift, t);
+    // The first layer stored over the cargo layer holds its directories whole, so a replay of it
+    // needs nothing of the slot; a layer that could not be filled is not stored.
+    if (b.cargo_fill) {
+        b.cargo_fill = false;
+        b.fillCargoTargets(top.path) catch |e| {
+            if (e == error.Canceled) return e;
+            logfmt.warn("cargo_targets_not_filled", "backend=native why={t}", .{e});
+            return;
+        };
+    }
     const name = b.layerName('l') catch return;
     const link = std.fmt.allocPrint(arena, "{s}/{s}", .{ b.dir, name }) catch return;
     const layer_fs = std.fmt.allocPrint(arena, "{s}/layers/{s}/fs", .{
@@ -11518,14 +11599,11 @@ test "native cargo target cache: a repo job finds the target directories the las
     const fifth = try runCachedJob(arena, cfg, testJob(&.{own}), caches, .{});
     try expectLines(fifth.text, &.{ "cargo: compiled", "v5", "v3" });
 
-    // Under step caching, a job with target directories from the cache stores no step: a replay
-    // would leave `target/` as another commit's job left it.
+    // Under step caching too, a step that runs finds them (`cargo target cache under step
+    // caching` has the rest).
     const cached = try runCachedJob(arena, cfg, testJob(&.{testStep(fake_cargo ++ "cargo v6")}), caches, .{ .ran = "r6" });
-    try expectLines(cached.text, &.{
-        "Step cache: off for this job, as its cargo target directories come from the cargo " ++
-            "target cache, whose contents no key holds",
-        "cargo: fresh v3",
-    });
+    try expectLines(cached.text, &.{ "Cargo target cache: sub/ws/target, target as", "cargo: fresh v3" });
+    try std.testing.expect(std.mem.indexOf(u8, cached.text, "Step cache: off") == null);
 
     // A job the runner does not trust with the repository's caches builds in its own workspace,
     // and leaves nothing for the trusted jobs.
@@ -11565,6 +11643,47 @@ test "native cargo target cache: a repo job finds the target directories the las
         const r2 = try runCachedJob(arena, cfg, testJob(&.{as_runner}), caches, .{ .user = .runner });
         try expectLines(r2.text, &.{ "cargo: fresh r1", "sub runner" });
     }
+}
+
+test "native cargo target cache under step caching: a re-run replays every step and leaves the slot alone, a new commit's build finds the last target, a replayed build holds it whole" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = try cachedConfig(arena, &tmp);
+    const caches: volumes.Options = .{ .package_caches = true, .trusted = true, .cargo_target_cache = true };
+    const slot = try std.fmt.allocPrint(arena, "{s}/volumes/o/r/repo/cargo-target/root-0", .{c.cfg.store});
+    // Each step that runs (a replay does not) says so in /shared.
+    const build_v1 = testStep(fake_cargo ++ "echo b >> /shared/build\ncargo v1");
+    const read = testStep("echo r >> /shared/read\ncat target/release/app # cargo");
+
+    const first = try runCachedJob(arena, c.cfg, testJob(&.{ build_v1, read }), caches, .{ .ran = "a" });
+    try expectLines(first.text, &.{ "cargo: compiled", "v1" });
+    try std.testing.expectEqualStrings("v1", try readTrimmed(arena, try std.fmt.allocPrint(arena, "{s}/targets/target/release/app", .{slot})));
+    const slot_before = try TreeSum.of(arena, slot);
+
+    // The same commit again: every step replays, and the slot is neither taken nor written.
+    const again = try runCachedJob(arena, c.cfg, testJob(&.{ build_v1, read }), caches, .{ .ran = "b" });
+    try std.testing.expectEqual(@as(usize, 1), runs(arena, c.shared, "build"));
+    try std.testing.expectEqual(@as(usize, 1), runs(arena, c.shared, "read"));
+    try std.testing.expect(std.mem.indexOf(u8, again.text, "Cargo target cache") == null);
+    try std.testing.expect(std.mem.indexOf(u8, again.text, "Step cache: off") == null);
+    try slot_before.expectSame(arena);
+
+    // A new commit, whose build step changed: it runs, on the target the last job left.
+    const build_v2 = testStep(fake_cargo ++ "echo b >> /shared/build\ncargo v2");
+    const next = try runCachedJob(arena, c.cfg, testJob(&.{ build_v2, read }), caches, .{ .ran = "c" });
+    try expectLines(next.text, &.{ "Cargo target cache: target as", "cargo: fresh v1", "v1" });
+    try std.testing.expectEqual(@as(usize, 2), runs(arena, c.shared, "build"));
+
+    // That build replayed under a later step that changed: the stored layer has `target/` whole
+    // (what it found in the slot as well as what it wrote), so the step reads the build's output.
+    const read2 = testStep("echo r2 >> /shared/read2\ncat target/release/app # cargo");
+    const later = try runCachedJob(arena, c.cfg, testJob(&.{ build_v2, read2 }), caches, .{ .ran = "d" });
+    try std.testing.expectEqual(@as(usize, 2), runs(arena, c.shared, "build"));
+    try std.testing.expectEqual(@as(usize, 1), runs(arena, c.shared, "read2"));
+    try expectLines(later.text, &.{"v1"});
 }
 
 /// A fork's pull request for `job`: its head repository is another's, so its cache scope is

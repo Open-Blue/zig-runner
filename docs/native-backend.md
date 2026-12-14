@@ -380,14 +380,21 @@ are not a volume a step sees: a volume bound at `target/` cannot be removed (`rm
 `cargo clean` and `git clean -fdx` fail with EBUSY), and a symlink to one is archived, copied and
 sent to a Docker build as a link. So the workspace keeps real directories, and the runner moves
 them. A job of the `repo` scope that may run cargo holds a slot of the repository's cache
-exclusively (`volumes.cargoSlot`, a volume no step mounts). At its start the slot's directories
-are renamed into a layer of the job's own at the workspace paths they had
-(`Backend.takeCargoTargets`), below the rootfs so that a directory the image has keeps the
-image's owner and mode; at its end the runner finds the directories cargo made in the workspace
-(`CACHEDIR.TAG` and `.rustc_info.json`), and moves each, merged from the job's layers as the
-overlay shows it, back into the slot (`Store.moveMerge`: renames, whiteouts applied, the steps'
-files given the canonical ids first on a root runner). The layer's files keep the canonical ids a
-stored layer has. Such a job is not step-cached: what the layer holds is in no key.
+exclusively (`volumes.cargoSlot`, a volume no step mounts). When the job's first step runs rather
+than replays, the slot's directories are renamed into a layer of the job's own at the workspace
+paths they had (`Backend.takeCargoTargets`), below the rootfs so that a directory the image has
+keeps the image's owner and mode; each step's overlay is mounted from the stack as it is then, so
+the layer joins the stack mid-job without changing the replayed layers above it. A directory a
+replayed layer already has stays in the slot, so the cache never shows through a replay. The step
+cache stays on, and keys do not change: the layer is below every keyed one. The first layer stored
+after the take is filled with the layer's directories under what the step wrote
+(`Backend.fillCargoTargets`, `Store.fillUnder`: hard links), so a replay of it holds the build's
+output without the slot. At the job's end, if a step ran, the runner finds the directories cargo
+made in the workspace (`CACHEDIR.TAG` and `.rustc_info.json`), and links each that the job took or
+changed, merged from the job's layers as the overlay shows it, back into the slot
+(`Store.linkMerge`: hard links, whiteouts applied, the steps' files given the canonical ids first on
+a root runner). A job whose steps all replay leaves the slot as it was. The layer's files keep the
+canonical ids a stored layer has.
 
 #### The tool cache's trees
 

@@ -2750,15 +2750,14 @@ fn merge(
     }
 }
 
-/// Moves what the directories `layers` hold (each open, bottom first) into the new directory `out`
-/// as overlay shows them merged: `flatten`'s merge, by rename instead of link, so it costs a
-/// rename for each entry a layer added and nothing for its bytes. Unlike `flatten`'s, `out` keeps
-/// no whiteout: what one deletes is simply not there, as `out` is a tree of its own, not a layer
-/// over a rootfs. A directory that nothing below has goes whole, in one rename. The layers lose
-/// what was moved and are not used again (a job's own, at its end: `Backend.keepCargoTargets`),
-/// and must be on `out`'s filesystem (`error.CrossDevice`). Overlay's redirects and metacopy, which
-/// the runner never turns on, are refused.
-pub fn moveMerge(
+/// Links what the directories `layers` hold (each open, bottom first) into the new directory `out`
+/// as overlay shows them merged: `flatten`'s merge, except that `out` keeps no whiteout, as it is
+/// a tree of its own and not a layer over a rootfs (what one deletes is simply not there). Files
+/// are hard links, so it costs a link for each entry and nothing for its bytes; layers are never
+/// written in place, so the files are as safely shared as `flatten`'s are. The layers must be on
+/// `out`'s filesystem (`error.CrossDevice`). Overlay's redirects and metacopy, which the runner
+/// never turns on, are refused.
+pub fn linkMerge(
     arena: Allocator,
     io: std.Io,
     layers: []const linux.fd_t,
@@ -2769,12 +2768,12 @@ pub fn moveMerge(
     if (linux.errno(linux.mkdir(out_z, 0o700)) != .SUCCESS) return error.MakeDir;
     const out_fd = try openRoot(arena, out);
     defer _ = linux.close(out_fd);
-    for (layers) |l| try moveInto(arena, io, l, out_fd, opaque_xattr, 0);
+    for (layers) |l| try linkInto(arena, io, l, out_fd, opaque_xattr, 0);
     // The root's own owner, mode and xattrs: the top layer's, as overlay shows them.
     if (layers.len > 0) try copyDirMeta(arena, layers[layers.len - 1], out_fd);
 }
 
-fn moveInto(
+fn linkInto(
     arena: Allocator,
     io: std.Io,
     src: linux.fd_t,
@@ -2789,45 +2788,88 @@ fn moveInto(
         const exists = linux.errno(rc) == .SUCCESS;
         if (n.kind() != linux.S.IFDIR) {
             if (exists) try removeAt(arena, io, out, n.name, 0);
-            const whiteout = n.kind() == linux.S.IFCHR and
-                n.st.rdev_major == 0 and n.st.rdev_minor == 0;
-            if (!whiteout) try renameEntry(src, n.name, out);
+            if (!isWhiteout(n)) try linkEntry(src, n.name, out);
             continue;
         }
-        const p = try procPath(arena, src, n.name);
-        for ([_][]const u8{ "redirect", "metacopy" }) |what| {
-            const name = try std.fmt.allocPrint(arena, "{s}{s}", .{
-                opaque_xattr[0 .. opaque_xattr.len - "opaque".len],
-                what,
-            });
-            if (try xattrValue(arena, p, name) != null) return error.OverlayRedirectOrMetacopy;
-        }
-        const opaque_dir = if (try xattrValue(arena, p, opaque_xattr)) |v|
-            std.mem.eql(u8, v, "y")
-        else
-            false;
+        const opaque_dir = try overlayDir(arena, src, n.name, opaque_xattr);
         const merges = exists and (ost.mode & linux.S.IFMT) == linux.S.IFDIR and !opaque_dir;
+        if (exists and !merges) try removeAt(arena, io, out, n.name, 0);
         if (!merges) {
-            // Nothing below it is shown: overlay made it opaque, or no lower layer has it, and so
-            // it holds no whiteout either.
-            if (exists) try removeAt(arena, io, out, n.name, 0);
-            try renameEntry(src, n.name, out);
-            continue;
+            if (linux.errno(linux.mkdirat(out, n.name, 0o700)) != .SUCCESS) return error.MakeDir;
         }
         const s = try openDirAt(src, n.name);
         defer _ = linux.close(s);
         const o = try openDirAt(out, n.name);
         defer _ = linux.close(o);
-        try moveInto(arena, io, s, o, opaque_xattr, depth + 1);
+        try linkInto(arena, io, s, o, opaque_xattr, depth + 1);
         try copyDirMeta(arena, s, o);
     }
 }
 
-fn renameEntry(src: linux.fd_t, name: [*:0]const u8, out: linux.fd_t) !void {
-    return switch (linux.errno(linux.renameat(src, name, out, name))) {
+/// Fills the layer directory `upper` with what the directory `lower` (a layer below it) shows
+/// that `upper` does not hide, as hard links: so `upper`, stored, holds the whole tree as the
+/// merge showed it, and a replay of it needs nothing below (`Backend.fillCargoTargets`). What
+/// `upper` has already, deletes (a whiteout, a file in a directory's place) or makes opaque
+/// stays as it is. Directories it lacks are made with `lower`'s owner, mode and xattrs. The two
+/// must be on one filesystem.
+pub fn fillUnder(
+    arena: Allocator,
+    io: std.Io,
+    lower: linux.fd_t,
+    upper: linux.fd_t,
+    opaque_xattr: [:0]const u8,
+    depth: u32,
+) !void {
+    if (depth > max_depth) return error.TooDeep;
+    for (try listDir(arena, io, lower)) |n| {
+        if (isWhiteout(n)) continue;
+        var ust: linux.Statx = undefined;
+        const rc = linux.statx(upper, n.name, linux.AT.SYMLINK_NOFOLLOW, stat_mask, &ust);
+        const exists = linux.errno(rc) == .SUCCESS;
+        if (!exists) {
+            if (n.kind() != linux.S.IFDIR) {
+                try linkEntry(lower, n.name, upper);
+                continue;
+            }
+            if (linux.errno(linux.mkdirat(upper, n.name, 0o700)) != .SUCCESS) return error.MakeDir;
+        } else {
+            // Upper's own entry, a deletion, or a directory below which nothing shows.
+            if (n.kind() != linux.S.IFDIR or (ust.mode & linux.S.IFMT) != linux.S.IFDIR) continue;
+            if (try overlayDir(arena, upper, n.name, opaque_xattr)) continue;
+        }
+        const l = try openDirAt(lower, n.name);
+        defer _ = linux.close(l);
+        const u = try openDirAt(upper, n.name);
+        defer _ = linux.close(u);
+        try fillUnder(arena, io, l, u, opaque_xattr, depth + 1);
+        if (!exists) try copyDirMeta(arena, l, u);
+    }
+}
+
+fn isWhiteout(n: Node) bool {
+    return n.kind() == linux.S.IFCHR and n.st.rdev_major == 0 and n.st.rdev_minor == 0;
+}
+
+/// Whether the directory `name` of `dir` is opaque; overlay's redirects and metacopy, which the
+/// runner never turns on, are refused.
+fn overlayDir(arena: Allocator, dir: linux.fd_t, name: []const u8, opaque_xattr: [:0]const u8) !bool {
+    const p = try procPath(arena, dir, name);
+    for ([_][]const u8{ "redirect", "metacopy" }) |what| {
+        const x = try std.fmt.allocPrint(arena, "{s}{s}", .{
+            opaque_xattr[0 .. opaque_xattr.len - "opaque".len],
+            what,
+        });
+        if (try xattrValue(arena, p, x) != null) return error.OverlayRedirectOrMetacopy;
+    }
+    const v = try xattrValue(arena, p, opaque_xattr) orelse return false;
+    return std.mem.eql(u8, v, "y");
+}
+
+fn linkEntry(src: linux.fd_t, name: [*:0]const u8, out: linux.fd_t) !void {
+    return switch (linux.errno(linux.linkat(src, name, out, name, 0))) {
         .SUCCESS => {},
         .XDEV => error.CrossDevice,
-        else => error.Rename,
+        else => error.Link,
     };
 }
 

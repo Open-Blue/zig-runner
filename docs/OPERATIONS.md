@@ -197,21 +197,23 @@ caches (`repo` or `untrusted`, never across them):
   does what it does without the cache. `CARGO_TARGET_DIR` is never set, so a workflow's own wins.
   How: at the job's end the runner looks in the workspace for the directories cargo made (a
   `CACHEDIR.TAG` and a `.rustc_info.json` in them, at most 6 levels down and 8 of them, so
-  `runner/rust/target` too) and moves each, as the job left it, into the repository's slot of the
-  cache (renames, no copy). The next job finds them back at the same paths, in a layer of its own
-  below the image: cargo then has nothing to compile that did not change (a zig-runner CI job: 26 s
-  of cargo to about 1 s, [BENCHMARKS.md](BENCHMARKS.md#cargo-and-zig-caches-between-jobs)). A
-  target directory first seen in a job under step caching is only noted, and the next job builds
-  it whole.
+  `runner/rust/target` too) and puts each, as the job left it, into the repository's slot of the
+  cache (hard links, no copy). The next job takes them when its first step runs, back at the same
+  paths, in a layer of its own below the image (renames): cargo then has nothing to compile that
+  did not change (a zig-runner CI job: 26 s of cargo to about 1 s,
+  [BENCHMARKS.md](BENCHMARKS.md#cargo-and-zig-caches-between-jobs)).
   Each job holds a slot of its own (4 per repository, scope and step user), so no other job's
   build changes its `target/`; a job that finds all 4 held builds in its own workspace. A slot is a
   cache volume that no step sees, evicted with the others (`RUNNER_NATIVE_VOLUMES_MAX_MB`), and
   a target directory past `RUNNER_CARGO_TARGET_CACHE_MAX_MB` (4096 by default; 0 for no limit) at
   a job's end starts over, as cargo never removes what it compiled for older commits. An untrusted
   job keeps its `target/` in its own workspace, as cargo's compiled output and build scripts run in
-  later jobs unchecked, as Zig's `o/` does. A job with target directories from the cache is not
-  stored in the step cache, as a replayed build would leave `target/` as another commit's job left
-  it; "Set up job" says so.
+  later jobs unchecked, as Zig's `o/` does.
+  The step cache stays on. A job whose steps all replay (a re-run of the same commit) never takes
+  the slot and leaves it as it was; the first step that runs rather than replays takes it, and its
+  log says so. The first step stored after that holds the target directories whole (what the slot
+  gave it as well as what it wrote, as hard links), so a later replay of it has the build's output
+  without the cache. A target directory a replayed step already has stays in the slot.
   What differs from a job without the cache: `target/` holds what the slot's last job built
   before this job builds (as after `actions/cache` or a self-hosted runner's kept workspace), so a
   step that skips the build when `target/release/foo` exists finds an older build. Earlier

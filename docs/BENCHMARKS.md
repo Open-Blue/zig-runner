@@ -85,8 +85,9 @@ target directories (`RUNNER_CARGO_TARGET_CACHE`) kept between jobs or not:
 The cargo target cache is the win: the job's `cargo build` of `zr-net` goes from about 26 s to
 about 1 s, as only what changed is compiled. Measured with the cargo cache's first form, which set
 `CARGO_TARGET_DIR` to a directory of Zig's local cache volume; it now keeps `target/` in the
-workspace, moved in and out of the cache by rename, and turns the step cache off for the job
-(docs/OPERATIONS.md, "Cargo's caches"). Both are on by default since.
+workspace, taken from the cache when the job's first step runs and put back at its end, with the
+step cache on (docs/OPERATIONS.md, "Cargo's caches"). A re-run of the same commit replays every
+step from the step cache as before, without the cargo cache. Both are on by default since.
 
 ## How many jobs a Pi can run at once
 
