@@ -47,7 +47,7 @@ why its default is what it is. The ones most setups touch:
   and refreshes them before they expire.
 - **Trust.** `RUNNER_TRUSTED_REFS` and `RUNNER_TRUSTED_EVENTS` say which jobs a runner runs, and
   which of them share the repository's trusted caches. An unset `RUNNER_TRUSTED_REFS` trusts
-  nothing. See [docs/OPERATIONS.md](docs/OPERATIONS.md), "Environments".
+  nothing. `RUNNER_REFUSE_FORKS=true` also refuses every fork's pull request. See [docs/OPERATIONS.md](docs/OPERATIONS.md), "Environments".
 - **Gitea and Forgejo.** `RUNNER_PLATFORM=gitea` (or `forgejo`) with `RUNNER_GITEA_URL` and a
   registration token serves an instance instead of GitHub, with no GitHub credentials. See
   [docs/GITEA.md](docs/GITEA.md): install, registration, labels, trust, where actions come from.

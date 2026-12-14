@@ -7,6 +7,11 @@
 //! It fails closed (#105): no trusted refs trusts no job, and trusting every ref takes an explicit
 //! `*`. An unset value used to trust every job, so a lost `EnvironmentFile` line or a typo turned
 //! prod, still carrying the `prod` label, into a runner that took pull requests.
+//!
+//! Refs and events cannot tell a fork's pull request from a branch's: both run on
+//! `refs/pull/N/merge`. A runner that takes pull requests only from its repository's own branches
+//! (a self-hosted pre-prod on a public repository) also refuses every job whose event names
+//! another repository as the code's head (`RUNNER_REFUSE_FORKS`, `forkRefusal`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -41,6 +46,42 @@ pub fn refusal(
             .{ workflowRef(g.workflow_ref), refs },
         ),
     };
+}
+
+/// Where the repository a job's code comes from is in its event, for an event that can bring in
+/// another repository's code: a pull request's head (every `pull_request*` event, the
+/// `pull_request_target` and review events included), or the head of the run a `workflow_run`
+/// follows. Null for every other event, whose code is the repository's own branch, tag or queue.
+pub fn headRepositoryPath(event_name: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, event_name, "pull_request"))
+        return "github.event.pull_request.head.repo.full_name";
+    if (std.mem.eql(u8, event_name, "workflow_run"))
+        return "github.event.workflow_run.head_repository.full_name";
+    return null;
+}
+
+/// Why a job is refused on a runner that runs no fork's code (`RUNNER_REFUSE_FORKS`), or null when
+/// it may run. `head` is the repository at `headRepositoryPath`, as GitHub wrote it into the job's
+/// event (empty when missing). A job whose event names no head (`push`, `merge_group`) passes; one
+/// whose event can name a head must name the job's own repository (ignoring case, as GitHub does).
+/// It fails closed: a pull request whose head repository is missing (a fork deleted since) is
+/// refused, as is any head when the job's repository is not known.
+pub fn forkRefusal(arena: Allocator, g: Github, head: []const u8) Allocator.Error!?[]const u8 {
+    if (headRepositoryPath(g.event_name) == null) return null;
+    if (head.len > 0 and g.repository.len > 0 and std.ascii.eqlIgnoreCase(head, g.repository))
+        return null;
+    if (head.len == 0) return try std.fmt.allocPrint(
+        arena,
+        "This runner runs no fork's code (RUNNER_REFUSE_FORKS), and this '{s}' job does not " ++
+            "say which repository its code comes from.",
+        .{g.event_name},
+    );
+    return try std.fmt.allocPrint(
+        arena,
+        "This runner runs no fork's code (RUNNER_REFUSE_FORKS): this '{s}' job's code comes " ++
+            "from '{s}', not '{s}'.",
+        .{ g.event_name, head, g.repository },
+    );
 }
 
 /// Whether the runner vouches for the job: it passes the gate (`refusal`) on lists that name what
@@ -239,6 +280,66 @@ test "pull requests, other branches and workflows from elsewhere are refused" {
     for (refused) |g| try testing.expect(try refusal(a, prod_refs, prod_events, g) != null);
     const why = (try refusal(a, prod_refs, prod_events, refused[0])).?;
     try testing.expect(std.mem.indexOf(u8, why, "'pull_request' events") != null);
+}
+
+test "the events whose code can be a fork's, and where their head repository is" {
+    for ([_][]const u8{
+        "pull_request",
+        "pull_request_target",
+        "pull_request_review",
+        "pull_request_review_comment",
+    }) |event| try testing.expectEqualStrings(
+        "github.event.pull_request.head.repo.full_name",
+        headRepositoryPath(event).?,
+    );
+    try testing.expectEqualStrings(
+        "github.event.workflow_run.head_repository.full_name",
+        headRepositoryPath("workflow_run").?,
+    );
+    for ([_][]const u8{ "push", "merge_group", "workflow_dispatch", "schedule", "" }) |event| {
+        try testing.expectEqual(null, headRepositoryPath(event));
+    }
+}
+
+test "no fork's code: a same-repository pull request and the merge queue run, a fork's does not" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const wf = "o/r/.github/workflows/ci.yml@";
+    const pr = Github{
+        .repository = "o/r",
+        .event_name = "pull_request",
+        .ref = "refs/pull/7/merge",
+        .workflow_ref = wf ++ "refs/pull/7/merge",
+    };
+    // The repository's own branch, named in any case.
+    try testing.expectEqual(null, try forkRefusal(a, pr, "o/r"));
+    try testing.expectEqual(null, try forkRefusal(a, pr, "O/R"));
+    // The merge queue and a push name no head: their code is the repository's.
+    var queue = pr;
+    queue.event_name = "merge_group";
+    queue.ref = "refs/heads/gh-readonly-queue/main/pr-7-0123";
+    try testing.expectEqual(null, try forkRefusal(a, queue, ""));
+    var push = pr;
+    push.event_name = "push";
+    try testing.expectEqual(null, try forkRefusal(a, push, "someone/r"));
+
+    // A fork's pull request, from any of the events that carry one, and a workflow_run a fork set off.
+    for ([_][]const u8{ "pull_request", "pull_request_target", "pull_request_review", "workflow_run" }) |event| {
+        var g = pr;
+        g.event_name = event;
+        const why = (try forkRefusal(a, g, "someone/r")).?;
+        try testing.expect(std.mem.indexOf(u8, why, "'someone/r', not 'o/r'") != null);
+        try testing.expect(std.mem.indexOf(u8, why, "RUNNER_REFUSE_FORKS") != null);
+    }
+    // A name that only starts like the repository's is another repository.
+    try testing.expect(try forkRefusal(a, pr, "o/r-fork") != null);
+    // Fails closed: no head (a deleted fork), or no repository to compare it with.
+    const missing = (try forkRefusal(a, pr, "")).?;
+    try testing.expect(std.mem.indexOf(u8, missing, "does not say which repository") != null);
+    var unnamed = pr;
+    unnamed.repository = "";
+    try testing.expect(try forkRefusal(a, unnamed, "o/r") != null);
 }
 
 test "vouched for (the caches' repo scope): what the gate trusts by name, never by *" {

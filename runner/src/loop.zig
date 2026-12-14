@@ -110,6 +110,7 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
     // trusts every ref runs pull requests, so neither may go unnoticed (#105).
     const refs = c.cfg.trusted_refs;
     try c.log.say(try trust.mode(c.arena, refs, c.cfg.trusted_events));
+    if (c.cfg.refuse_forks) try c.log.say("refusing every fork's pull request and workflow_run (RUNNER_REFUSE_FORKS)");
     if (trust.everything(refs) and trust.prodLabel(c.cfg.labels))
         sayLine(c, .warn, "prod_trusts_every_ref", "label=prod trusted_refs=*", .{});
     // Made once here and shared: each job's spool file is created in it (`SpoolDir`). One that is

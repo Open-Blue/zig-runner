@@ -307,6 +307,11 @@ pub const Config = struct {
     trusted_refs: []const u8 = "",
     /// The events a job may come from, as `trusted_refs`: `*` trusts every event, empty none.
     trusted_events: []const u8 = "push,workflow_dispatch",
+    /// `RUNNER_REFUSE_FORKS`: refuse every job whose event names another repository as its code's
+    /// head (a fork's pull request, or a `workflow_run` one set off), whatever the lists above
+    /// trust (`trust.forkRefusal`). For a self-hosted pre-prod that takes only the repository's own
+    /// branches' pull requests; off by default.
+    refuse_forks: bool = false,
     dry_run: bool = false,
     /// Stop after one job (or one failed attempt), as an ephemeral runner process. Off by default:
     /// the runner registers again after each job.
@@ -633,6 +638,7 @@ pub const Config = struct {
         if (environ.get("RUNNER_STOP_GRACE_SECS")) |v| c.stop_grace_secs = try secs(v);
         if (environ.get("RUNNER_TRUSTED_REFS")) |v| c.trusted_refs = v;
         if (environ.get("RUNNER_TRUSTED_EVENTS")) |v| c.trusted_events = v;
+        if (environ.get("RUNNER_REFUSE_FORKS")) |v| c.refuse_forks = try boolean(v);
     }
 
     /// The flags that take no value and choose what the process does. True when `arg` was one.
@@ -748,6 +754,7 @@ pub const Config = struct {
         else if (eq(key, "stop-grace-secs")) c.stop_grace_secs = try secs(val) //
         else if (eq(key, "trusted-refs")) c.trusted_refs = val //
         else if (eq(key, "trusted-events")) c.trusted_events = val //
+        else if (eq(key, "refuse-forks")) c.refuse_forks = try boolean(val) //
         else return error.UnknownFlag;
     }
 
@@ -1418,6 +1425,21 @@ test "RUNNER_TRUSTED_REFS and RUNNER_TRUSTED_EVENTS" {
     const all = try Config.load(&env, &.{"runner"});
     try std.testing.expectEqualStrings("*", all.trusted_refs);
     try std.testing.expectEqualStrings("*", all.trusted_events);
+}
+
+test "RUNNER_REFUSE_FORKS: off unless set, and a value that is not a boolean is refused" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("GH_TOKEN", "t");
+    try env.put("GH_SCOPE", "o/r");
+    try std.testing.expect(!(try Config.load(&env, &.{"runner"})).refuse_forks);
+    try std.testing.expect((try Config.load(&env, &.{ "runner", "--refuse-forks=true" })).refuse_forks);
+    try env.put("RUNNER_REFUSE_FORKS", "true");
+    try std.testing.expect((try Config.load(&env, &.{"runner"})).refuse_forks);
+    try env.put("RUNNER_REFUSE_FORKS", "0");
+    try std.testing.expect(!(try Config.load(&env, &.{"runner"})).refuse_forks);
+    try env.put("RUNNER_REFUSE_FORKS", "same-repo");
+    try std.testing.expectError(error.InvalidBool, Config.load(&env, &.{"runner"}));
 }
 
 test "a prod runner with no trusted refs refuses to start; with * or a list it starts" {
