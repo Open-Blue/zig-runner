@@ -1187,13 +1187,17 @@ fn streamStatus(c: *Call) !void {
             return e;
         };
         const upto = b.events.items.len;
-        const events = b.events.items[sent..upto];
+        // The list itself is copied: an append after the unlock may move it (the messages stay
+        // in the build's arena while it is held).
+        const events = c.a.dupe([]const u8, b.events.items[sent..upto]) catch |e| {
+            h.unlock(s.io);
+            return e;
+        };
         const done = b.done and sent == upto;
         const gone = c.st.conn.isClosed();
         h.unlock(s.io);
         if (gone) return;
         if (done) break;
-        // The messages stay in the build's arena while it is held.
         for (events) |m| try c.reply.send(m);
         sent = upto;
     }
