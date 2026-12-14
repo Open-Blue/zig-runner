@@ -28,8 +28,12 @@
 //!   - once all stopped and a last collect ran: no `.tmp-` or `.dead-` entry, no key lock, no
 //!     job's directory, the store within its cap and its volumes and trees within theirs.
 //!
-//! ZIG_TEST_STORE_STRESS_SECONDS (30), ZIG_TEST_STORE_STRESS_PROCS (6) and
-//! ZIG_TEST_STORE_STRESS_SEED (random, printed) set the run; the nightly analysis workflow runs it
+//! And that it did what it is for (`missing`): steps replayed, keys run again after eviction,
+//! volumes and trees evicted between jobs. The workers run until each of those was seen and
+//! ZIG_TEST_STORE_STRESS_SECONDS (30) passed, however long a slow machine takes to see them (a
+//! fixed time once let a slow arm64 runner see too few jobs); only a store that never does one
+//! reaches `ceiling_s`, which fails naming it. ZIG_TEST_STORE_STRESS_PROCS (6) and
+//! ZIG_TEST_STORE_STRESS_SEED (random, printed) set the rest; the nightly analysis workflow runs it
 //! for longer; 0 seconds skips it, for a machine already loaded (a laptop's pre-push hook).
 //! A seed fixes each worker's jobs, builds and pauses; the processes' interleaving
 //! and the steps' own nonces and sleeps are the machine's.
@@ -56,7 +60,8 @@ const testStep = @import("../steps/testing.zig").testStep;
 const testJob = @import("../steps/testing.zig").testJob;
 const print = std.fmt.allocPrint;
 
-/// Set in a worker's environment: `root|index|seed|deadline_ms|cap`.
+/// Set in a worker's environment: `root|index|seed|cap`. A worker runs until `<root>/stop` is
+/// there, and leaves what it did so far in `<root>/w<index>.stats` after each job.
 const worker_env = "ZIG_TEST_STORE_STRESS_WORKER";
 /// Set in a worker's environment by the deferred variant.
 const defer_env = "ZIG_TEST_STORE_STRESS_DEFER";
@@ -67,6 +72,10 @@ const worker_test = "native store under load: one worker (run only by the test a
 /// one before it, from this alphabet, so jobs share prefixes and keys (39 chains).
 const alphabet = "abc";
 const max_depth = 3;
+/// How long past ZIG_TEST_STORE_STRESS_SECONDS the workers may take to cover `missing`: far past
+/// what a slow machine needs (each worker's first four jobs are one of each kind), so that only a
+/// store that never replays or evicts reaches it.
+const ceiling_s = 300;
 /// Dockerfile build layers, by index.
 const builds = 6;
 /// A step's layer takes 8-12 KiB, a build's about 60 KiB: the keys' layers together are about
@@ -107,8 +116,8 @@ fn stress(deferred: bool) !void {
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     var env = try std.testing.environ.createMap(arena);
     // The deferred sync's run gets half the time, but no less than 10 s (or all of it, when that
-    // is less): in 5 s it ran 7 volume jobs, of which only each repository's first found one empty,
-    // so no eviction was seen and the checks below failed (ci's 10 s, #515).
+    // is less). The workers go on past it until `missing` has nothing to say (#515: 7 volume jobs
+    // in 5 s, none of which saw an eviction).
     const budget = try envInt(&env, "ZIG_TEST_STORE_STRESS_SECONDS", 30);
     const seconds = if (deferred) @max((budget + 1) / 2, @min(budget, 10)) else budget;
     if (seconds == 0) {
@@ -151,13 +160,15 @@ fn stress(deferred: bool) !void {
         std.mem.writeInt(u32, msgs[4 * i ..][0..4], v, .little);
     try tmp.dir.writeFile(io, .{ .sub_path = "worker.in", .data = &msgs });
     const self = try std.Io.Dir.cwd().realPathFileAlloc(io, "/proc/self/exe", arena);
-    const deadline = std.Io.Clock.real.now(io).toMilliseconds() + @as(i64, seconds) * 1000;
+    const start = std.Io.Clock.real.now(io).toMilliseconds();
+    const soak_end = start + @as(i64, seconds) * 1000;
+    const ceiling = soak_end + ceiling_s * 1000;
     const children = try arena.alloc(std.process.Child, procs);
     for (children, 0..) |*child, i| {
         var wenv = try env.clone(arena);
         if (deferred) try wenv.put(defer_env, "1");
         const wseed = @as(u64, seed) +% @as(u64, i) *% 0x9e3779b97f4a7c15;
-        try wenv.put(worker_env, try print(arena, "{s}|{d}|{d}|{d}|{d}", .{ root, i, wseed, deadline, cap }));
+        try wenv.put(worker_env, try print(arena, "{s}|{d}|{d}|{d}", .{ root, i, wseed, cap }));
         const in = try tmp.dir.openFile(io, "worker.in", .{});
         defer in.close(io);
         const err = try tmp.dir.createFile(io, try print(arena, "w{d}.err", .{i}), .{});
@@ -171,16 +182,28 @@ fn stress(deferred: bool) !void {
         });
     }
 
-    // Every published entry checked whole, again and again, while the workers run.
+    // Every published entry checked whole, again and again, while the workers run: until the
+    // time asked for passed and they did all the test is for (their `.stats` and `shared/live`,
+    // looked at every half second until then), or the ceiling, or a worker ended unasked.
     const s: Store = .{ .root = cfg.store, .max_bytes = cap, .limits = limits };
     var faults: Faults = .{ .arena = arena };
     var peak: u64 = 0;
-    while (std.Io.Clock.real.now(io).toMilliseconds() < deadline) {
+    var covered = false;
+    var looked: i64 = 0;
+    while (true) {
         var pass: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer pass.deinit();
+        const now = std.Io.Clock.real.now(io).toMilliseconds();
+        if (now - looked >= 500) {
+            looked = now;
+            if (try workerEnded(pass.allocator(), io, children)) break;
+            if (!covered) covered = try progress(pass.allocator(), io, root, procs) == null;
+        }
+        if ((covered and now >= soak_end) or now >= ceiling) break;
         peak = @max(peak, (try checkEntries(pass.allocator(), io, s, &faults)).bytes);
         try io.sleep(.fromMilliseconds(20), .awake);
     }
+    try tmp.dir.writeFile(io, .{ .sub_path = "stop", .data = "" });
     for (children, 0..) |*child, i| {
         const term = try child.wait(io);
         if (term != .exited or term.exited != 0) try faults.add("worker {d} ended {any}", .{ i, term });
@@ -233,12 +256,24 @@ fn stress(deferred: bool) !void {
         while (try it.next(io)) |e| try faults.add("left in {s}/: {s}", .{ d, e.name });
     }
 
-    std.debug.print("native store under load: {d} jobs ({d} steps run, {d} replayed, {d} keys " ++
-        "run again after eviction), {d} builds ({d} found stored), {d} volume jobs ({d} found the " ++
-        "volume empty), {d} tree jobs ({d} made one), {d} entry checks, at most {d} KiB stored\n", .{
-        totals.jobs,      totals.live,       totals.replayed,    again,
-        totals.builds,    totals.build_hits, totals.volume_jobs, totals.volume_new,
-        totals.tree_jobs, totals.tree_made,  faults.checked,     peak / 1024,
+    const ran_s = @divTrunc(std.Io.Clock.real.now(io).toMilliseconds() - start, 1000);
+    std.debug.print("native store under load: {d} s, {d} jobs ({d} steps run, {d} replayed, " ++
+        "{d} keys run again after eviction), {d} builds ({d} found stored), {d} volume jobs " ++
+        "({d} found the volume empty), {d} tree jobs ({d} made one), {d} entry checks, " ++
+        "at most {d} KiB stored\n", .{
+        ran_s,
+        totals.jobs,
+        totals.live,
+        totals.replayed,
+        again,
+        totals.builds,
+        totals.build_hits,
+        totals.volume_jobs,
+        totals.volume_new,
+        totals.tree_jobs,
+        totals.tree_made,
+        faults.checked,
+        peak / 1024,
     });
     if (faults.list.items.len > 0) {
         if (told) |text| std.debug.print("the first worker that found something, on stderr:\n{s}\n", .{text});
@@ -249,13 +284,68 @@ fn stress(deferred: bool) !void {
             "the same workers again\n", .{seed});
         return error.TestUnexpectedResult;
     }
-    // It did what it is for: jobs replayed one another's steps, and evicted ones ran again.
-    try std.testing.expect(totals.jobs > 0 and totals.replayed > 0 and again > 0);
-    // And volumes were evicted between jobs: each of the three repositories' first job found one
-    // empty with nothing evicted. Not how often: a short run under load may evict every time.
-    try std.testing.expect(totals.volume_new > 3);
-    // Likewise a tree made again after it was evicted.
-    try std.testing.expect(totals.tree_made > 3);
+    if (missing(totals, again)) |what| {
+        std.debug.print("native store under load: failed: in {d} s, {s}; " ++
+            "ZIG_TEST_STORE_STRESS_SEED={d} runs the same workers again\n", .{ ran_s, what, seed });
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// What the run is for that has not happened yet, or null once all of it has: jobs replayed one
+/// another's steps, and evicted ones ran again; volumes were evicted between jobs (each of the
+/// three repositories' first job finds one empty with nothing evicted); likewise a tree made again
+/// after it was evicted; a build ran. Not how often: a short run under load may evict every time.
+fn missing(t: Stats, again: usize) ?[]const u8 {
+    if (t.jobs == 0) return "no job ran";
+    if (t.builds == 0) return "no build ran";
+    if (t.replayed == 0) return "no step was replayed";
+    if (again == 0) return "no key ran again after its layer was evicted";
+    if (t.volume_new <= 3) return "no volume was evicted between jobs (at most 3 found one empty)";
+    if (t.tree_made <= 3) return "no tree was made again after an eviction (at most 3 made)";
+    return null;
+}
+
+/// `missing` while the workers run: their `.stats` so far, and the chains that more than one
+/// step ran live (`shared/live/<nonce>` holds its chain, as `checkReplays` counts them after).
+fn progress(arena: Allocator, io: std.Io, root: []const u8, procs: usize) !?[]const u8 {
+    const cwd = std.Io.Dir.cwd();
+    var totals: Stats = .{};
+    for (0..procs) |i| {
+        const at = try print(arena, "{s}/w{d}.stats", .{ root, i });
+        const text = cwd.readFileAlloc(io, at, arena, .limited(1024)) catch continue;
+        totals.add(Stats.parse(text) catch continue);
+    }
+    const live_dir = try print(arena, "{s}/shared/live", .{root});
+    var live = try cwd.openDir(io, live_dir, .{ .iterate = true });
+    defer live.close(io);
+    var runs: std.StringHashMapUnmanaged(usize) = .empty;
+    var again: usize = 0;
+    var it = live.iterate();
+    while (try it.next(io)) |e| {
+        // A step still writing its chain is counted on the next look.
+        const text = live.readFileAlloc(io, e.name, arena, .limited(64)) catch continue;
+        const chain = std.mem.trimEnd(u8, text, "\n");
+        if (chain.len == 0) continue;
+        const n = try runs.getOrPut(arena, chain);
+        n.value_ptr.* = if (n.found_existing) n.value_ptr.* + 1 else 1;
+        again += @intFromBool(n.value_ptr.* == 2);
+    }
+    return missing(totals, again);
+}
+
+/// Whether a worker ended before it was told to stop (a crash, a failed `try`): its process a
+/// zombie, not yet waited for. Its fault is its exit, found once the others stop, not the ceiling.
+fn workerEnded(arena: Allocator, io: std.Io, children: []const std.process.Child) !bool {
+    const buf = try arena.alloc(u8, 4096);
+    for (children) |c| {
+        // `readFile` into a buffer: /proc's files have size 0 (`countLocks`).
+        const at = try print(arena, "/proc/{d}/stat", .{c.id.?});
+        const stat = std.Io.Dir.cwd().readFile(io, at, buf) catch return true;
+        // `pid (comm) S ...`: the state follows the last ')'.
+        const end = std.mem.lastIndexOfScalar(u8, stat, ')') orelse continue;
+        if (stat.len > end + 2 and stat[end + 2] == 'Z') return true;
+    }
+    return false;
 }
 
 /// After the last collect: no volume half gone, none but what the cap allows, nothing dead.
@@ -443,7 +533,7 @@ test "native store under load: one worker (run only by the test above, in a proc
     const root = f.first();
     const index = try std.fmt.parseInt(usize, f.next().?, 10);
     var prng: std.Random.DefaultPrng = .init(try std.fmt.parseInt(u64, f.next().?, 10));
-    const deadline = try std.fmt.parseInt(i64, f.next().?, 10);
+    const stop = try print(arena, "{s}/stop", .{root});
     // The test's backend, keyed as its other workers' are, and its /shared.
     const exe = try std.Io.Dir.cwd().realPathFileAlloc(io, env.get("ZIG_RUNNER_TEST_EXE").?, arena);
     var cfg = try Backend.testConfigAt(arena, root, exe);
@@ -470,11 +560,16 @@ test "native store under load: one worker (run only by the test above, in a proc
     const build_dir = try print(arena, "{s}/build-{d}", .{ root, index });
     try std.Io.Dir.cwd().createDirPath(io, build_dir);
 
-    // A job, then a build, then either at random, each with a pause after. What stays open is
-    // counted from after the first of each, which open what the process keeps.
+    const cwd = std.Io.Dir.cwd();
+    // A job, a build, a volume job and a tree job, then any at random, each with a pause after.
+    // What stays open is counted from after the first of each, which open what the process keeps.
     var fds_kept: usize = 0;
     var n: usize = 0;
-    while (std.Io.Clock.real.now(io).toMilliseconds() < deadline) : (n += 1) {
+    while (true) : (n += 1) {
+        if (std.Io.Dir.cwd().access(io, stop, .{})) |_| break else |e| switch (e) {
+            error.FileNotFound => {},
+            else => return e,
+        }
         var job_arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer job_arena.deinit();
         const kind = if (n < 4) n else 1 + w.rand.uintLessThan(u32, 5);
@@ -498,6 +593,12 @@ test "native store under load: one worker (run only by the test above, in a proc
             const locks = try countLocks(job_arena.allocator(), io);
             if (locks > 0) w.fault("{d} flocks held after {s} {d}", .{ locks, what, n });
         }
+        // What it did so far, for the test to tell when the workers did all it is for: written
+        // whole and renamed in, so that it is never read half written.
+        const ja = job_arena.allocator();
+        const stats_tmp = try print(ja, "{s}/w{d}.stats.tmp", .{ root, index });
+        try cwd.writeFile(io, .{ .sub_path = stats_tmp, .data = try print(ja, "{f}", .{w.stats}) });
+        try cwd.rename(stats_tmp, cwd, try print(ja, "{s}/w{d}.stats", .{ root, index }), io);
         try io.sleep(.fromMilliseconds(w.rand.uintLessThan(u32, 30)), .awake);
     }
     // The last jobs' upkeep, before the process ends, as a stopping runner lets it finish: the
@@ -509,7 +610,6 @@ test "native store under load: one worker (run only by the test above, in a proc
 
     var out: std.Io.Writer.Allocating = .init(arena);
     try out.writer.print("{f}\n{s}", .{ w.stats, w.faults.items });
-    const cwd = std.Io.Dir.cwd();
     try cwd.writeFile(io, .{ .sub_path = try print(arena, "{s}/w{d}.obs", .{ root, index }), .data = w.obs.items });
     try cwd.writeFile(io, .{ .sub_path = try print(arena, "{s}/w{d}.result", .{ root, index }), .data = out.written() });
 }
