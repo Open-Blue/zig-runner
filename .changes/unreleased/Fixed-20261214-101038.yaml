@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'GitHub''s API rate limit no longer stops the runner. A runner whose GH_TOKEN shares its user''s 5000 requests an hour with other tools, and found them spent when it registered again after a job, took GitHub''s 403 for a refused token: it printed the permissions hint and exited 2, which systemd does not restart, so the pool stayed down for hours after the limit had reset. Registration, a runner''s removal and the GitHub App''s token now wait for the limit to reset (an hour at most; a stop ends the wait), saying so once in a `kind=github_rate_limited` warning, and then ask again. A 403 that is not the rate limit still stops the runner with the hint.'
+time: 2026-12-14T10:10:38.704276-05:00

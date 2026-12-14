@@ -25,6 +25,7 @@ const zig_release = @import("zig_release.zig");
 const broker = @import("github/broker.zig");
 const results = @import("github/results.zig");
 const jitconfig = @import("github/jitconfig.zig");
+const timefmt = @import("timefmt.zig");
 const gitea_poller = @import("gitea/poller.zig");
 const app = @import("github/app.zig");
 const build_version = @import("version.zig");
@@ -241,6 +242,8 @@ pub fn main(process_init: std.process.Init) !u8 {
     if (cfg.gh_app) |settings| {
         app_auth = startApp(arena, io, settings, cfg.scope, log, err) catch |e| return switch (e) {
             error.AppConfig => @backingInt(Exit.config),
+            // Stopped while waiting for GitHub's rate limit to reset (`firstToken`).
+            error.AppStopped => @backingInt(Exit.done),
             error.AppRejected => @backingInt(Exit.github),
             else => e,
         };
@@ -443,14 +446,15 @@ fn startApp(
         }
         return error.AppConfig;
     };
-    var status: std.http.Status = .ok;
-    var message: []const u8 = "";
-    _ = firstToken(&a, arena, io, &status, &message, &app_start_delays_ms) catch |e| {
+    var refusal: jitconfig.Refusal = .{};
+    _ = firstToken(&a, arena, io, &refusal, &app_start_delays_ms, std.math.maxInt(i64)) catch |e| {
+        // Stopped while GitHub's rate limit was waited out: nothing to fix, nothing to say.
+        if (e == error.RateLimited) return error.AppStopped;
         try logfmt.line(err, .err, "github_app", "app={f} err={t} http={d} message={f}", .{
-            logfmt.q(settings.id), e, @backingInt(status), logfmt.q(message),
+            logfmt.q(settings.id), e, @backingInt(refusal.status), logfmt.q(refusal.message),
         });
         try logfmt.line(err, .err, "github_app_hint", "hint={f}", .{logfmt.q(
-            if (appTransient(e, status))
+            if (appTransient(e, refusal.status))
                 "GitHub could not be reached, or did not answer, through every retry: " ++
                     "check the machine's DNS and network; the App's settings were not tried."
             else
@@ -481,26 +485,44 @@ fn appTransient(e: anyerror, status: std.http.Status) bool {
 }
 
 /// `auth.token`, tried again after each of `delays_ms` while it fails transiently and no stop
-/// signal came; each retry is a `github_app_retry` warning.
+/// signal came; each retry is a `github_app_retry` warning. GitHub's rate limit, spent, is waited
+/// out (at most `limit_max_ms` a time) and asked again until a stop, without using up a delay:
+/// the App's settings are not at fault. A stop during that wait is `error.RateLimited`.
 fn firstToken(
     auth: anytype,
     arena: std.mem.Allocator,
     io: std.Io,
-    status: *std.http.Status,
-    message: *[]const u8,
+    refusal: *jitconfig.Refusal,
     delays_ms: []const u32,
+    limit_max_ms: i64,
 ) ![]const u8 {
     var attempt: usize = 0;
-    while (true) : (attempt += 1) {
-        status.* = .ok;
-        message.* = "";
-        if (auth.token(arena, io, status, message)) |t| return t else |e| {
-            if (!appTransient(e, status.*) or attempt == delays_ms.len or loop.stopRequested())
+    while (true) {
+        refusal.* = .{};
+        if (auth.token(arena, io, refusal)) |t| return t else |e| {
+            if (e == error.RateLimited) {
+                const ms = @min(refusal.limit_ms.?, limit_max_ms);
+                const until_ms = std.Io.Clock.real.now(io).toMilliseconds() +| ms;
+                logfmt.warn("github_rate_limited", "what=app_token http={d} until={f} wait_s={d} " ++
+                    "message={f} action={f}", .{
+                    @backingInt(refusal.status),
+                    logfmt.q(timefmt.isoTime(arena, until_ms) catch "?"),
+                    @divTrunc(ms + std.time.ms_per_s - 1, std.time.ms_per_s),
+                    logfmt.q(refusal.message),
+                    logfmt.q("GitHub's API rate limit is spent: the runner waits for it to reset, " ++
+                        "then asks again"),
+                });
+                loop.sleepOrStop(io, std.math.lossyCast(u32, ms)) catch return e;
+                if (loop.stopRequested()) return e;
+                continue;
+            }
+            if (!appTransient(e, refusal.status) or attempt == delays_ms.len or loop.stopRequested())
                 return e;
             logfmt.warn("github_app_retry", "err={t} http={d} try={d} retry_ms={d}", .{
-                e, @backingInt(status.*), attempt + 1, delays_ms[attempt],
+                e, @backingInt(refusal.status), attempt + 1, delays_ms[attempt],
             });
             io.sleep(.fromMilliseconds(delays_ms[attempt]), .awake) catch return e;
+            attempt += 1;
         }
     }
 }
@@ -511,38 +533,53 @@ test "the first App token is tried again on a network failure, not on a refusal"
         fail_first: u32,
         fail_with: anyerror,
         fail_status: std.http.Status = .ok,
-        fn token(s: *@This(), _: std.mem.Allocator, _: std.Io, st: *std.http.Status, _: *[]const u8) ![]const u8 {
+        fn token(s: *@This(), _: std.mem.Allocator, _: std.Io, refusal: *jitconfig.Refusal) ![]const u8 {
             s.calls += 1;
             if (s.calls > s.fail_first) return "tok";
-            st.* = s.fail_status;
+            refusal.status = s.fail_status;
+            if (s.fail_with == error.RateLimited) refusal.limit_ms = 3_600_000;
             return s.fail_with;
         }
     };
-    const arena = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     const io = std.testing.io;
     const delays = [_]u32{ 0, 0, 0 };
-    var status: std.http.Status = .ok;
-    var message: []const u8 = "";
+    var refusal: jitconfig.Refusal = .{};
 
     // A lookup that fails twice, then passes: the runner starts.
     var dns: Stub = .{ .fail_first = 2, .fail_with = error.DnsFailed };
-    try std.testing.expectEqualStrings("tok", try firstToken(&dns, arena, io, &status, &message, &delays));
+    try std.testing.expectEqualStrings("tok", try firstToken(&dns, arena, io, &refusal, &delays, 0));
     try std.testing.expectEqual(@as(u32, 3), dns.calls);
 
     // GitHub busy (503) past every retry: one try and one per delay, then the error.
     var busy: Stub = .{ .fail_first = 100, .fail_with = error.AppRejected, .fail_status = .service_unavailable };
-    try std.testing.expectError(error.AppRejected, firstToken(&busy, arena, io, &status, &message, &delays));
+    try std.testing.expectError(error.AppRejected, firstToken(&busy, arena, io, &refusal, &delays, 0));
     try std.testing.expectEqual(@as(u32, 4), busy.calls);
-    try std.testing.expect(appTransient(error.AppRejected, status));
+    try std.testing.expect(appTransient(error.AppRejected, refusal.status));
 
     // Not installed (404): said at once, and the installation hint is the one given.
     var refused: Stub = .{ .fail_first = 100, .fail_with = error.AppRejected, .fail_status = .not_found };
-    try std.testing.expectError(error.AppRejected, firstToken(&refused, arena, io, &status, &message, &delays));
+    try std.testing.expectError(error.AppRejected, firstToken(&refused, arena, io, &refusal, &delays, 0));
     try std.testing.expectEqual(@as(u32, 1), refused.calls);
-    try std.testing.expect(!appTransient(error.AppRejected, status));
+    try std.testing.expect(!appTransient(error.AppRejected, refusal.status));
 
     // A bad key is not the network's.
     try std.testing.expect(!appTransient(error.BadKey, .ok));
+
+    // GitHub's rate limit, more times than there are delays: waited out (shortened here), not a
+    // reason to stop the runner, and no hint about the App's installation.
+    var limited: Stub = .{ .fail_first = 5, .fail_with = error.RateLimited, .fail_status = .forbidden };
+    try std.testing.expectEqualStrings("tok", try firstToken(&limited, arena, io, &refusal, &delays, 0));
+    try std.testing.expectEqual(@as(u32, 6), limited.calls);
+
+    // A stop during that wait, a full hour of it: ends it, with the rate limit as the error.
+    loop.stop_signals.store(1, .release);
+    defer loop.stop_signals.store(0, .release);
+    var stopped: Stub = .{ .fail_first = 100, .fail_with = error.RateLimited, .fail_status = .forbidden };
+    try std.testing.expectError(error.RateLimited, firstToken(&stopped, arena, io, &refusal, &delays, std.math.maxInt(i64)));
+    try std.testing.expectEqual(@as(u32, 1), stopped.calls);
 }
 
 /// The runners, until a stop signal: `cfg.runners` of them in one process (see `loop.pool`).

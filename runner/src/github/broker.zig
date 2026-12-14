@@ -42,6 +42,9 @@ pub const Response = struct {
     /// How long GitHub asked to wait before asking again, in milliseconds (`ratelimit.parse`: a
     /// 429, a 503, or a secondary rate limit's 403); 0 for no request.
     wait_ms: i64 = 0,
+    /// When the answer is GitHub's API rate limit, spent (`ratelimit.limit`): how long until it
+    /// takes the token's requests again, in milliseconds.
+    limit_ms: ?i64 = null,
 };
 
 /// What may be done when a request may have reached the server and no answer came (the deadline
@@ -144,14 +147,16 @@ pub fn request(
             return if (err == error.BodyTooLarge) error.ResponseTooLarge else err;
         };
         // What GitHub asked to wait (a 429's `Retry-After`, a rate limit's reset).
-        const wait_ms = ratelimit.parse(
-            r.status,
-            r.header("retry-after"),
-            r.header("x-ratelimit-remaining"),
-            r.header("x-ratelimit-reset"),
-            std.Io.Clock.real.now(io).toMilliseconds(),
-        );
-        return .{ .status = r.status, .body = r.body, .wait_ms = wait_ms };
+        const now_ms = std.Io.Clock.real.now(io).toMilliseconds();
+        const retry_after = r.header("retry-after");
+        const remaining = r.header("x-ratelimit-remaining");
+        const reset = r.header("x-ratelimit-reset");
+        return .{
+            .status = r.status,
+            .body = r.body,
+            .wait_ms = ratelimit.parse(r.status, retry_after, remaining, reset, now_ms),
+            .limit_ms = ratelimit.limit(r.status, retry_after, remaining, reset, r.body, now_ms),
+        };
     }
 }
 

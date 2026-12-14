@@ -11,6 +11,7 @@ const GhApp = @import("../config.zig").GhApp;
 const auth = @import("auth.zig");
 const net_client = @import("../net_client.zig");
 const jitconfig = @import("jitconfig.zig");
+const ratelimit = @import("ratelimit.zig");
 const rsa_sign = @import("rsa_sign.zig");
 
 const Allocator = std.mem.Allocator;
@@ -18,9 +19,11 @@ const Allocator = std.mem.Allocator;
 pub const Error = error{
     /// The private key is not an RSA key in PKCS#1 or PKCS#8 PEM.
     BadKey,
-    /// GitHub refused the App's JWT or found no installation: non-2xx, its reason in
-    /// `message_out`.
+    /// GitHub refused the App's JWT or found no installation: non-2xx, its reason in the
+    /// `jitconfig.Refusal`.
     AppRejected,
+    /// GitHub's rate limit, spent: not a refusal; the `jitconfig.Refusal` says when it resets.
+    RateLimited,
     BadResponse,
 } || Allocator.Error || net_client.Error || std.Io.Writer.Error || rsa_sign.Error || std.Io.Cancelable;
 
@@ -63,17 +66,16 @@ pub const Auth = struct {
     }
 
     /// An installation token valid for at least `refresh_margin_secs` more, copied to `arena` (the
-    /// cache may be replaced by another runner meanwhile). When GitHub refuses, its status and
-    /// reason go to `status_out` and `message_out`.
+    /// cache may be replaced by another runner meanwhile). When GitHub refuses, why goes to
+    /// `refusal`.
     pub fn token(
         a: *Auth,
         arena: Allocator,
         io: std.Io,
-        status_out: *std.http.Status,
-        message_out: *[]const u8,
+        refusal: *jitconfig.Refusal,
     ) Error![]const u8 {
         const now = std.Io.Clock.real.now(io).toSeconds();
-        return a.tokenAt(arena, io, now, status_out, message_out);
+        return a.tokenAt(arena, io, now, refusal);
     }
 
     fn tokenAt(
@@ -81,8 +83,7 @@ pub const Auth = struct {
         arena: Allocator,
         io: std.Io,
         now: i64,
-        status_out: *std.http.Status,
-        message_out: *[]const u8,
+        refusal: *jitconfig.Refusal,
     ) Error![]const u8 {
         // Held across the requests, so runners asking at once wait for one token, not mint one
         // each.
@@ -105,7 +106,7 @@ pub const Auth = struct {
                     .{ a.api, o },
                 ),
             };
-            const body = try call(arena, io, .GET, url, jwt, status_out, message_out);
+            const body = try call(arena, io, .GET, url, jwt, refusal);
             const Installation = struct { id: u64 };
             const i = std.json.parseFromSliceLeaky(Installation, arena, body, .{
                 .ignore_unknown_fields = true,
@@ -119,7 +120,7 @@ pub const Auth = struct {
             "{s}/app/installations/{d}/access_tokens",
             .{ a.api, id },
         );
-        const body = try call(arena, io, .POST, url, jwt, status_out, message_out);
+        const body = try call(arena, io, .POST, url, jwt, refusal);
         const Minted = struct { token: []const u8, expires_at: []const u8 };
         const m = std.json.parseFromSliceLeaky(Minted, arena, body, .{
             .ignore_unknown_fields = true,
@@ -165,15 +166,15 @@ pub fn buildJwt(arena: Allocator, app_id: []const u8, key: Key, now: i64) Error!
     return auth.signJwt(arena, claims, key.modulus, key.private_exponent);
 }
 
-/// One request to the App API with the App's JWT; the body of a 2xx answer.
+/// One request to the App API with the App's JWT; the body of a 2xx answer. Any other is why in
+/// `refusal`, and `error.RateLimited` when it is GitHub's rate limit (`ratelimit.limit`).
 fn call(
     arena: Allocator,
     io: std.Io,
     method: std.http.Method,
     url: []const u8,
     jwt: []const u8,
-    status_out: *std.http.Status,
-    message_out: *[]const u8,
+    refusal: *jitconfig.Refusal,
 ) Error![]const u8 {
     const result = try net_client.fetch(arena, io, .{
         .url = url,
@@ -185,10 +186,18 @@ fn call(
             .{ .name = "X-GitHub-Api-Version", .value = "2022-11-28" },
         },
     });
-    status_out.* = result.status;
+    refusal.status = result.status;
     if (result.status.class() != .success) {
-        message_out.* = jitconfig.errorMessage(arena, result.body);
-        return error.AppRejected;
+        refusal.message = jitconfig.errorMessage(arena, result.body);
+        refusal.limit_ms = ratelimit.limit(
+            result.status,
+            result.header("retry-after"),
+            result.header("x-ratelimit-remaining"),
+            result.header("x-ratelimit-reset"),
+            result.body,
+            std.Io.Clock.real.now(io).toMilliseconds(),
+        );
+        return if (refusal.limit_ms != null) error.RateLimited else error.AppRejected;
     }
     return result.body;
 }
@@ -412,24 +421,23 @@ test "installation tokens are cached, refreshed 5 minutes before expiry, and aft
     defer server.stop();
     const io = std.testing.io;
     var a = try testAuth(arena, server.port);
-    var status: std.http.Status = .ok;
-    var message: []const u8 = "";
+    var refusal: jitconfig.Refusal = .{};
 
     // The test server's tokens expire at 2030-01-01T00:00:00Z (1893456000).
-    const t1 = try a.tokenAt(arena, io, 1_800_000_000, &status, &message);
+    const t1 = try a.tokenAt(arena, io, 1_800_000_000, &refusal);
     try std.testing.expectEqualStrings("ghs_1", t1);
-    const still = try a.tokenAt(arena, io, 1_893_455_699, &status, &message);
+    const still = try a.tokenAt(arena, io, 1_893_455_699, &refusal);
     try std.testing.expectEqualStrings("ghs_1", still);
     try std.testing.expectEqual(@as(u32, 1), server.app_tokens.load(.acquire));
-    const t2 = try a.tokenAt(arena, io, 1_893_455_700, &status, &message);
+    const t2 = try a.tokenAt(arena, io, 1_893_455_700, &refusal);
     try std.testing.expectEqualStrings("ghs_2", t2);
 
     // A 401 for a token another runner already replaced keeps the new one.
     a.invalidate(io, t1);
-    const kept = try a.tokenAt(arena, io, 1_800_000_000, &status, &message);
+    const kept = try a.tokenAt(arena, io, 1_800_000_000, &refusal);
     try std.testing.expectEqualStrings("ghs_2", kept);
     a.invalidate(io, t2);
-    const t3 = try a.tokenAt(arena, io, 1_800_000_000, &status, &message);
+    const t3 = try a.tokenAt(arena, io, 1_800_000_000, &refusal);
     try std.testing.expectEqualStrings("ghs_3", t3);
     try std.testing.expectEqual(@as(u32, 3), server.app_tokens.load(.acquire));
 }
@@ -442,18 +450,17 @@ test "the installation is found from the scope when not configured" {
     try server.start();
     defer server.stop();
     const io = std.testing.io;
-    var status: std.http.Status = .ok;
-    var message: []const u8 = "";
+    var refusal: jitconfig.Refusal = .{};
 
     var repo = try testAuth(arena, server.port);
     repo.installation_id = null;
-    _ = try repo.tokenAt(arena, io, 1_800_000_000, &status, &message);
+    _ = try repo.tokenAt(arena, io, 1_800_000_000, &refusal);
     try std.testing.expectEqual(@as(?u64, 42), repo.installation_id);
 
     var org = try testAuth(arena, server.port);
     org.installation_id = null;
     org.scope = .{ .org = "acme" };
-    _ = try org.tokenAt(arena, io, 1_800_000_000, &status, &message);
+    _ = try org.tokenAt(arena, io, 1_800_000_000, &refusal);
     try std.testing.expectEqual(@as(?u64, 43), org.installation_id);
 
     // Not installed there: GitHub's 404 and reason come back.
@@ -462,10 +469,10 @@ test "the installation is found from the scope when not configured" {
     other.scope = .{ .org = "elsewhere" };
     try std.testing.expectError(
         error.AppRejected,
-        other.tokenAt(arena, io, 1_800_000_000, &status, &message),
+        other.tokenAt(arena, io, 1_800_000_000, &refusal),
     );
-    try std.testing.expectEqual(std.http.Status.not_found, status);
-    try std.testing.expectEqualStrings("Not Found", message);
+    try std.testing.expectEqual(std.http.Status.not_found, refusal.status);
+    try std.testing.expectEqualStrings("Not Found", refusal.message);
 }
 
 test "Auth.init reads the key from a file or inline" {

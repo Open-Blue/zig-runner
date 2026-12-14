@@ -4,6 +4,7 @@
 const std = @import("std");
 const Config = @import("config.zig").Config;
 const jitconfig = @import("github/jitconfig.zig");
+const timefmt = @import("timefmt.zig");
 const auth = @import("github/auth.zig");
 const broker = @import("github/broker.zig");
 const job_steps = @import("steps.zig");
@@ -39,6 +40,17 @@ pub var stop_signals: std.atomic.Value(u32) = .init(0);
 /// Whether a stop signal arrived (`stop_signals`).
 pub fn stopRequested() bool {
     return stop_signals.load(.acquire) > 0;
+}
+
+/// Sleeps `ms`, in steps, so that a stop signal ends the sleep within one. Cancellation is an
+/// error, not a stop: the caller ends rather than go on.
+pub fn sleepOrStop(io: std.Io, ms: u32) error{Canceled}!void {
+    var left: u32 = ms;
+    while (left > 0 and !stopRequested()) {
+        const step = @min(left, 200);
+        try io.sleep(.fromMilliseconds(step), .awake);
+        left -= step;
+    }
 }
 
 /// What one cycle of a runner works with: its allocators, io, config, log, error output and the
@@ -752,7 +764,7 @@ pub const Registering = struct {
     result: union(enum) {
         pending,
         ok: jitconfig.Jit,
-        failed: struct { err: anyerror, status: std.http.Status, message: []const u8 },
+        failed: struct { err: anyerror, refusal: jitconfig.Refusal },
     } = .pending,
     /// The registered runner's broker session, when it could be opened.
     session: ?Session = null,
@@ -787,12 +799,11 @@ pub const Registering = struct {
     }
 
     fn run(r: *Registering) void {
-        var status: std.http.Status = .ok;
-        var message: []const u8 = "";
-        r.result = if (r.calls.generate(r.c.arena, r.c.io, r.c.cfg, r.name, &status, &message)) |jit|
+        var refusal: jitconfig.Refusal = .{};
+        r.result = if (registerOrWait(r.c, r.calls.generate, &refusal)) |jit|
             .{ .ok = jit }
         else |e|
-            .{ .failed = .{ .err = e, .status = status, .message = message } };
+            .{ .failed = .{ .err = e, .refusal = refusal } };
         // A runner that is stopping takes nothing over: no session to open, only to delete.
         if (r.result == .ok and !stopRequested()) r.session = r.calls.open(r.c, r.result.ok);
     }
@@ -809,8 +820,11 @@ pub const Registering = struct {
                 .ok => |jit| .{ .ok = try copyJit(arena, jit) },
                 .failed => |f| .{ .failed = .{
                     .err = f.err,
-                    .status = f.status,
-                    .message = try arena.dupe(u8, f.message),
+                    .refusal = .{
+                        .status = f.refusal.status,
+                        .message = try arena.dupe(u8, f.refusal.message),
+                        .limit_ms = f.refusal.limit_ms,
+                    },
                 } },
             },
             .session = if (r.session) |s| try s.copy(arena) else null,
@@ -944,16 +958,26 @@ fn waitForStop(c: Runner) void {
 
 /// Deletes the cycle's runner registration, trying again (after 1 s, then 2 s) when GitHub refuses
 /// for now (422 right after a job, 5xx) or the request fails; a registration still left is reported
-/// instead of being dropped silently. 404: already gone.
+/// instead of being dropped silently. 404: already gone. GitHub's rate limit, spent, is waited out
+/// (`waitOutLimit`) and is not one of the tries; a stop during that wait leaves the registration
+/// to the next start's sweep (`jitconfig.staleRegistrations`).
 fn removeRegistration(c: Runner, id: u64, name: []const u8) void {
     var last: []const u8 = "";
-    for (0..3) |attempt| {
+    var attempt: u32 = 0;
+    while (attempt < 3) : (attempt += 1) {
         // Cancelled (the pool is going away): no more tries and nothing to report, and the cancel
         // is asked for again so the caller's next cancelation point sees it.
         if (attempt > 0)
-            c.io.sleep(.fromMilliseconds(@as(i64, @intCast(attempt)) * 1000), .awake) catch
+            c.io.sleep(.fromMilliseconds(@as(i64, attempt) * 1000), .awake) catch
                 return c.io.recancel();
-        if (jitconfig.deleteRunner(c.arena, c.io, c.cfg, id)) |status| {
+        var refusal: jitconfig.Refusal = .{};
+        const deleted = while (true) {
+            const d = jitconfig.deleteRunner(c.arena, c.io, c.cfg, id, &refusal);
+            if (d) |_| break d else |e| if (e != error.RateLimited) break d;
+            const again = waitOutLimit(c, "runner_removal", refusal) catch return c.io.recancel();
+            if (!again) break d;
+        };
+        if (deleted) |status| {
             const code = @backingInt(status);
             if (status.class() == .success or code == 404) return;
             last = std.fmt.allocPrint(c.arena, "HTTP {d}", .{code}) catch "HTTP error";
@@ -961,6 +985,7 @@ fn removeRegistration(c: Runner, id: u64, name: []const u8) void {
         } else |e| {
             if (e == error.Canceled) return c.io.recancel();
             last = @errorName(e);
+            if (e == error.RateLimited) break;
         }
     }
     // Through the log, not `c.err`: this can run in the background while the runner's next cycle
@@ -1034,7 +1059,7 @@ const EndingTask = struct {
 /// One registration and at most one job.
 pub fn cycle(c: Runner) !Cycle {
     var status: std.http.Status = .ok;
-    var message: []const u8 = "";
+    var refusal: jitconfig.Refusal = .{};
     // Made while the previous job finished, when there was one (`Registering`).
     const early: ?*Registering = if (c.next) |slot| slot.* else null;
     if (c.next) |slot| slot.* = null;
@@ -1046,10 +1071,10 @@ pub fn cycle(c: Runner) !Cycle {
         break :taken switch (t.result) {
             .pending => unreachable,
             .ok => |j| j,
-            .failed => |f| return registrationFailed(c, f.err, f.status, f.message),
+            .failed => |f| return registrationFailed(c, f.err, f.refusal),
         };
-    } else jitconfig.generate(c.arena, c.io, c.cfg, c.name, &status, &message) catch |e|
-        return registrationFailed(c, e, status, message);
+    } else registerOrWait(c, jitconfig.generate, &refusal) catch |e|
+        return registrationFailed(c, e, refusal);
     // Read when the cycle ends: the session once there is one, and the latest token. A session
     // taken over is the cycle's from here on, whatever happens next.
     var token: []const u8 = if (opened) |o| o.token else "";
@@ -1153,22 +1178,66 @@ fn listen(
     }
 }
 
+/// `generate`, for the runner `c.name`, asked again each time GitHub answers that the token's rate
+/// limit is spent, once it has reset (`waitOutLimit`): a limit shared with other tools runs out
+/// for an hour at most, and a runner that stopped for it stayed stopped (2026-12-14: a pool down
+/// for 8 hours, as systemd does not restart exit 2). A stop during the wait is
+/// `error.RateLimited`, which `registrationFailed` takes for a stop.
+fn registerOrWait(
+    c: Runner,
+    generate: *const @TypeOf(jitconfig.generate),
+    refusal: *jitconfig.Refusal,
+) !jitconfig.Jit {
+    while (true) {
+        refusal.* = .{};
+        if (generate(c.arena, c.io, c.cfg, c.name, refusal)) |jit| return jit else |e| {
+            if (e != error.RateLimited) return e;
+            if (!try waitOutLimit(c, "registration", refusal.*)) return e;
+        }
+    }
+}
+
+/// Says that GitHub's API rate limit for the runner's token is spent, why `what` waits, and until
+/// when; then waits that long (`refusal.limit_ms`, at most `Config.rate_limit_wait_max_ms`). True
+/// when the wait is over, false when a stop ended it first. Through the log, as `removeRegistration`
+/// is: this can run in the background. Never the permissions hint (`registrationFailed`): the
+/// token may do what it asked, only not yet again.
+fn waitOutLimit(c: Runner, comptime what: []const u8, refusal: jitconfig.Refusal) error{Canceled}!bool {
+    const ms = @min(refusal.limit_ms.?, c.cfg.rate_limit_wait_max_ms);
+    const until_ms = std.Io.Clock.real.now(c.io).toMilliseconds() +| ms;
+    var msg_buf: [256]u8 = undefined;
+    sayLine(c, .warn, "github_rate_limited", "what=" ++ what ++
+        " http={d} until={f} wait_s={d} message={f} action={f}", .{
+        @backingInt(refusal.status),
+        logfmt.q(timefmt.isoTime(c.arena, until_ms) catch "?"),
+        @divTrunc(ms + std.time.ms_per_s - 1, std.time.ms_per_s),
+        logfmt.q(masked(c, &msg_buf, refusal.message)),
+        logfmt.q("GitHub's API rate limit for the token is spent (other tools using it count " ++
+            "too): the runner waits for it to reset, then asks again"),
+    });
+    try sleepOrStop(c.io, std.math.lossyCast(u32, ms));
+    return !stopRequested();
+}
+
 /// Why the runner could not be registered, with what the token must allow when GitHub refused it.
-/// Rejected credentials or scope will be rejected again; anything else may be transient.
+/// Rejected credentials or scope will be rejected again; anything else may be transient. GitHub's
+/// rate limit is neither: `registerOrWait` waits it out, and only a stop ends that wait.
 fn registrationFailed(
     c: Runner,
     e: anyerror,
-    status: std.http.Status,
-    message: []const u8,
+    refusal: jitconfig.Refusal,
 ) !Cycle {
     // The slot was cancelled (`serve`'s pool): not a failure to retry.
     if (e == error.Canceled) return error.Canceled;
+    // Stopped while waiting for the rate limit to reset: a stop, not a refusal.
+    if (e == error.RateLimited) return .stopped;
+    const status = refusal.status;
     var err_buf: [128]u8 = undefined;
     var msg_buf: [1024]u8 = undefined;
     try logfmt.line(c.err, .err, "github_registration", "err={f} http={d} message={f}", .{
         logfmt.q(masked(c, &err_buf, @errorName(e))),
         @backingInt(status),
-        logfmt.q(masked(c, &msg_buf, message)),
+        logfmt.q(masked(c, &msg_buf, refusal.message)),
     });
     if (@backingInt(status) == 403 or @backingInt(status) == 404)
         try logfmt.line(c.err, .err, "github_registration_hint", "hint={f}", .{logfmt.q(
@@ -1249,15 +1318,14 @@ pub fn testRunner(arena: Allocator, log: *sink.LogSink, err: *std.Io.Writer, cfg
 const FakeGitHub = struct {
     var removed: ?u64 = null;
 
-    fn generate(arena: Allocator, _: std.Io, _: *const Config, name: []const u8, _: *std.http.Status, _: *[]const u8) jitconfig.Error!jitconfig.Jit {
+    fn generate(arena: Allocator, _: std.Io, _: *const Config, name: []const u8, _: *jitconfig.Refusal) jitconfig.Error!jitconfig.Jit {
         const files = try arena.alloc(jitconfig.File, 1);
         files[0] = .{ .name = ".runner", .content = try arena.dupe(u8, "{\"agentId\": 7}") };
         return .{ .runner_id = 7, .runner_name = try arena.dupe(u8, name), .files = files };
     }
 
-    fn refuse(_: Allocator, _: std.Io, _: *const Config, _: []const u8, status: *std.http.Status, message: *[]const u8) jitconfig.Error!jitconfig.Jit {
-        status.* = .forbidden;
-        message.* = "no";
+    fn refuse(_: Allocator, _: std.Io, _: *const Config, _: []const u8, refusal: *jitconfig.Refusal) jitconfig.Error!jitconfig.Jit {
+        refusal.* = .{ .status = .forbidden, .message = "no" };
         return error.GithubRejected;
     }
 
@@ -1348,8 +1416,8 @@ test "the next registration, made while a job finishes, is taken over, or remove
     const refused = try Registering.startWith(c, refusing);
     const f = (try refused.take(a.allocator())).result.failed;
     try std.testing.expectEqual(error.GithubRejected, f.err);
-    try std.testing.expectEqual(std.http.Status.forbidden, f.status);
-    try std.testing.expectEqualStrings("no", f.message);
+    try std.testing.expectEqual(std.http.Status.forbidden, f.refusal.status);
+    try std.testing.expectEqualStrings("no", f.refusal.message);
     try std.testing.expectEqual(@as(u32, 0), FakeGitHub.opens);
     try std.testing.expectEqual(@as(u32, 0), FakeGitHub.deletes + FakeGitHub.removes);
 }
@@ -1379,6 +1447,130 @@ test "a session the next registration could not open is left to the cycle, and n
     unused.discard(c);
     try std.testing.expectEqual(@as(u32, 0), FakeGitHub.deletes);
     try std.testing.expectEqual(@as(u32, 1), FakeGitHub.removes);
+}
+
+/// A runner whose runner-management calls go to `server` (GitHub's REST API for the repository
+/// o/r), its log and errors to `w`.
+const RateTest = struct {
+    cfg: Config,
+    log: sink.LogSink,
+
+    fn init(t: *RateTest, arena: Allocator, server: *const @import("github/testserver.zig").Server, w: *std.Io.Writer) !Runner {
+        var url_buf: [64]u8 = undefined;
+        t.cfg = .{
+            .gh_token = "t",
+            .scope = .{ .repo = .{ .owner = "o", .name = "r" } },
+            .name_prefix = "r",
+            .github_api = try arena.dupe(u8, server.url(&url_buf, "127.0.0.1", "")),
+        };
+        t.log = .{ .stdout = .{ .writer = w } };
+        return testRunner(arena, &t.log, w, &t.cfg);
+    }
+};
+
+test "GitHub's rate limit, spent, is waited out: the runner registers, warned, without the hint" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var t: RateTest = undefined;
+    const c = try t.init(a.allocator(), &server, &w);
+    // The first answer is the spent limit (2026-12-14: 403, "API rate limit exceeded for user
+    // ID ..."), resetting in an hour or more; the wait is cut to nothing here.
+    server.runners_limited = 1;
+    t.cfg.rate_limit_wait_max_ms = 0;
+
+    const r = try cycle(c);
+    const text = w.buffered();
+    // Registered on the second try. The fake's registration has no credentials, so the cycle
+    // fails after it, as a failure to try again: the runner does not stop.
+    try std.testing.expect(std.mem.indexOf(u8, text, "registered runner 'zig-t' (id 7)") != null);
+    try std.testing.expect(r == .failed and r.failed.retry);
+    try std.testing.expect(std.mem.indexOf(u8, text, "warn: kind=github_rate_limited " ++
+        "what=registration http=403 until=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "message=\"API rate limit exceeded") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "github_registration") == null);
+    // Two registrations asked for, and the one made removed at the cycle's end.
+    try std.testing.expectEqual(@as(u32, 3), server.runners.load(.acquire));
+}
+
+test "a registration refused without a rate limit's signs stops the runner, with the hint" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var t: RateTest = undefined;
+    const c = try t.init(a.allocator(), &server, &w);
+    server.runners_refuse = true;
+
+    const r = try cycle(c);
+    const text = w.buffered();
+    try std.testing.expect(r == .failed and !r.failed.retry and r.failed.exit == .github);
+    try std.testing.expect(std.mem.indexOf(u8, text, "error: kind=github_registration " ++
+        "err=GithubRejected http=403") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "kind=github_registration_hint") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "github_rate_limited") == null);
+    try std.testing.expectEqual(@as(u32, 1), server.runners.load(.acquire));
+}
+
+test "a stop ends the wait for GitHub's rate limit: the runner stops, nothing refused" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const io = std.testing.io;
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var t: RateTest = undefined;
+    const c = try t.init(a.allocator(), &server, &w);
+    // Limited for good, and the wait not shortened: an hour, unless the stop ends it.
+    server.runners_limited = 100;
+
+    const Stopper = struct {
+        fn run(i: std.Io, s: *const @import("github/testserver.zig").Server) void {
+            while (s.runners.load(.acquire) == 0) i.sleep(.fromMilliseconds(1), .awake) catch return;
+            stop_signals.store(1, .release);
+        }
+    };
+    stop_signals.store(0, .release);
+    defer stop_signals.store(0, .release);
+    var stopper = try io.concurrent(Stopper.run, .{ io, &server });
+    defer stopper.cancel(io);
+
+    const r = try cycle(c);
+    const text = w.buffered();
+    try std.testing.expect(r == .stopped);
+    try std.testing.expect(std.mem.indexOf(u8, text, "kind=github_rate_limited what=registration") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "github_registration") == null);
+    try std.testing.expectEqual(@as(u32, 1), server.runners.load(.acquire));
+}
+
+test "a removal that meets GitHub's rate limit waits it out, and is not reported left behind" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var t: RateTest = undefined;
+    const c = try t.init(a.allocator(), &server, &w);
+    // More times than a removal tries: the waits are not tries.
+    server.runners_limited = 4;
+    t.cfg.rate_limit_wait_max_ms = 0;
+
+    removeRegistration(c, 7, "zig-t");
+    const text = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, text, "kind=github_rate_limited what=runner_removal") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "registration_not_removed") == null);
+    try std.testing.expectEqual(@as(u32, 5), server.runners.load(.acquire));
 }
 
 test "a registration made as the runner stops opens no session, and is removed once" {
