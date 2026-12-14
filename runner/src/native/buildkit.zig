@@ -1,0 +1,2430 @@
+//! BuildKit's API for the job's Docker API (stage 5): what `docker buildx build` and
+//! docker/build-push-action ask of Docker's own `docker` driver, answered by the runner's native
+//! Dockerfile builder. No BuildKit runs, and no LLB is evaluated.
+//!
+//! Two connections come from the CLI, each an HTTP/1.1 upgrade to h2c (`docker_api` answers 101
+//! and hands the socket here):
+//!
+//!   /grpc     the CLI is the gRPC client, the runner serves (`serveGrpc`): BuildKit's Control
+//!             (ListWorkers, Info, Status, Solve, ListenBuildHistory), the gateway's LLBBridge
+//!             (Ping, Solve, Return), containerd's Content (Info, Read: the provenance buildx
+//!             reads back) and OpenTelemetry's trace export (taken and dropped). Anything else is
+//!             answered UNIMPLEMENTED at once.
+//!   /session  the runner is the gRPC client, the CLI serves (`serveSession`): FileSync's
+//!             DiffCopy (the Dockerfile and the context, as fsutil sends them) and Auth's
+//!             Credentials (for a push).
+//!
+//! A build, as buildx's docker driver makes one: `Control/Solve` names the build's `ref`, its
+//! session, its exporter (`moby`: tags, and `push=true`) and its frontend attributes (build args,
+//! labels, target, `attest:provenance`), with no frontend of its own: the client runs the
+//! "frontend" over LLBBridge, asking `LLBBridge/Solve` for `dockerfile.v0`, and returns what it got
+//! with `LLBBridge/Return`. The runner's `LLBBridge/Solve` fetches the Dockerfile and the context
+//! through the session, builds them with `docker_api.Config.builder` (`api_build.zig`), and answers
+//! with a reference to the image; `Control/Solve` then exports it (tags it in the job's index,
+//! pushes it through `docker_api.Config.runner`) and answers with the exporter's response.
+//! `Control/Status` streams the build's steps and output as BuildKit's vertexes and logs.
+//!
+//! Every option is carried out or refused by name, never ignored: an LLB definition, cache import
+//! or export, entitlements, an exporter but `moby`, a frontend attribute not known here, SBOMs and
+//! `mode=max` provenance get a gRPC error the CLI shows, naming what is not served.
+//!
+//! Provenance (`attest:provenance=mode=min`, which buildx asks for by default) is SLSA v0.2's, as
+//! BuildKit's min mode writes it (`provenanceOf`): kept with the image (`docker_images.Image`),
+//! pushed as an attestation manifest in an image index (`oci/push.zig`), and served to buildx's
+//! `--metadata-file` through the build history and the content store, as Docker's daemon does.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
+const Allocator = std.mem.Allocator;
+
+const h2 = @import("../h2.zig");
+const pb = @import("../protobuf.zig");
+const timefmt = @import("../timefmt.zig");
+const Sha256 = @import("../sha256.zig").Sha256;
+const docker_api = @import("docker_api.zig");
+const docker_images = @import("docker_images.zig");
+const images = @import("images.zig");
+const registry = @import("oci/registry.zig");
+const oci_push = @import("oci/push.zig");
+
+const Server = docker_api.Server;
+
+/// What a job's API holds of BuildKit's: the sessions the CLI serves, the builds under way, and
+/// the last builds' provenance (for `ListenBuildHistory` and `Content`). Behind `mu`; `cond` is
+/// broadcast on every change, and when a connection ends.
+pub const Hub = struct {
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    sessions: std.ArrayList(*Session) = .empty,
+    builds: std.ArrayList(*Build) = .empty,
+    /// The last builds that made provenance, oldest first, owned (`gpa`).
+    history: std.ArrayList(Record) = .empty,
+
+    pub fn deinit(h: *Hub, gpa: Allocator) void {
+        for (h.history.items) |r| r.free(gpa);
+        h.history.deinit(gpa);
+        h.sessions.deinit(gpa);
+        h.builds.deinit(gpa);
+    }
+
+    fn lock(h: *Hub, io: std.Io) void {
+        h.mu.lockUncancelable(io);
+    }
+
+    fn unlock(h: *Hub, io: std.Io) void {
+        h.mu.unlock(io);
+    }
+
+    fn broadcast(h: *Hub, io: std.Io) void {
+        h.lock(io);
+        defer h.unlock(io);
+        h.cond.broadcast(io);
+    }
+
+    /// Waits on `cond` (with `mu` held) until `deadline` (`nowMs`).
+    fn waitUntil(h: *Hub, io: std.Io, deadline: u64) void {
+        const now = nowMs();
+        if (now >= deadline) return;
+        h.cond.waitTimeout(io, &h.mu, .{ .duration = .{
+            .raw = .fromMilliseconds(@intCast(@min(deadline - now, 60_000))),
+            .clock = .awake,
+        } }) catch {};
+    }
+};
+
+/// The provenance of a build, kept for buildx to read back: its predicate and the descriptors a
+/// history record gives.
+const Record = struct {
+    ref: []const u8,
+    /// The image's descriptor (`ResultDeprecated`): what was exported.
+    image_digest: []const u8,
+    predicate: []const u8,
+    predicate_digest: []const u8,
+    created_ms: i64,
+
+    fn free(r: Record, gpa: Allocator) void {
+        gpa.free(r.ref);
+        gpa.free(r.image_digest);
+        gpa.free(r.predicate);
+        gpa.free(r.predicate_digest);
+    }
+};
+
+/// The most builds whose provenance is kept to be read back.
+const max_history = 16;
+/// How long a build's gateway call waits for its `Control/Solve`, or for its session to come.
+const join_ms = 30_000;
+/// The most of a build's status kept for its `Control/Status` (its output beyond is cut).
+const max_status_bytes = 16 << 20;
+/// The most bytes of the Dockerfile and its ignore files.
+const max_small_file = 1 << 20;
+
+// --- the session: the CLI's own gRPC server ---
+
+const Session = struct {
+    uuid: []const u8,
+    /// The methods the CLI said it serves (`X-Docker-Expose-Session-Grpc-Method`).
+    methods: []const []const u8,
+    conn: *h2.Conn,
+
+    fn serves(sess: *const Session, path: []const u8) bool {
+        for (sess.methods) |m| if (std.mem.eql(u8, m, path)) return true;
+        return false;
+    }
+};
+
+/// The session headers of a `/session` request: its uuid and the methods the CLI serves.
+pub const SessionHead = struct {
+    uuid: []const u8 = "",
+    methods: std.ArrayList([]const u8) = .empty,
+};
+
+/// `X-Docker-Expose-Session-Uuid` and every `X-Docker-Expose-Session-Grpc-Method` of `head` (an
+/// HTTP/1.1 request head, as `docker_api` read it), in `a`.
+pub fn sessionHead(a: Allocator, head: []const u8) !SessionHead {
+    var out: SessionHead = .{};
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = line[0..colon];
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "x-docker-expose-session-uuid")) {
+            out.uuid = value;
+        } else if (std.ascii.eqlIgnoreCase(name, "x-docker-expose-session-grpc-method")) {
+            try out.methods.append(a, value);
+        }
+    }
+    return out;
+}
+
+/// `/session`, upgraded: the runner is the client of the CLI's gRPC server on `fd` until either
+/// goes. The session is the build's to use (by its uuid) meanwhile.
+pub fn serveSession(s: *Server, fd: linux.fd_t, head: SessionHead, initial: []const u8) void {
+    const gpa = s.gpa;
+    const io = s.io;
+    var end: h2.Fd = .{ .fd = fd, .wake_fd = s.wake_fd, .write_ms = s.cfg.limits.write_ms };
+    var conn: h2.Conn = .init(gpa, io, .client, end.sink());
+    defer conn.deinit();
+    conn.start() catch return;
+    const sess = registerSession(s, &conn, head) catch {
+        conn.close();
+        return;
+    };
+    conn.run(&end, initial);
+    // Gone: no new user finds it, and those it has are done before it is freed.
+    const h = &s.buildkit;
+    h.lock(io);
+    for (h.sessions.items, 0..) |x, i| if (x == sess) {
+        _ = h.sessions.swapRemove(i);
+        break;
+    };
+    h.cond.broadcast(io);
+    h.unlock(io);
+    conn.waitUnused();
+    for (sess.methods) |m| gpa.free(m);
+    gpa.free(sess.methods);
+    gpa.free(sess.uuid);
+    gpa.destroy(sess);
+}
+
+fn registerSession(s: *Server, conn: *h2.Conn, head: SessionHead) !*Session {
+    const gpa = s.gpa;
+    if (head.uuid.len == 0 or head.uuid.len > 128) return error.NoSession;
+    const sess = try gpa.create(Session);
+    errdefer gpa.destroy(sess);
+    const uuid = try gpa.dupe(u8, head.uuid);
+    errdefer gpa.free(uuid);
+    const methods = try gpa.alloc([]const u8, head.methods.items.len);
+    var n: usize = 0;
+    errdefer {
+        for (methods[0..n]) |m| gpa.free(m);
+        gpa.free(methods);
+    }
+    for (head.methods.items) |m| {
+        methods[n] = try gpa.dupe(u8, m);
+        n += 1;
+    }
+    sess.* = .{ .uuid = uuid, .methods = methods, .conn = conn };
+    const h = &s.buildkit;
+    h.lock(s.io);
+    defer h.unlock(s.io);
+    try h.sessions.append(gpa, sess);
+    h.cond.broadcast(s.io);
+    return sess;
+}
+
+/// The session `uuid`, its connection held (`acquireUser`) for the caller to release, once it has
+/// come; null if it has not within `join_ms` or `caller` has gone.
+fn sessionFor(s: *Server, caller: *h2.Conn, uuid: []const u8) ?*Session {
+    const h = &s.buildkit;
+    const deadline = nowMs() + join_ms;
+    h.lock(s.io);
+    defer h.unlock(s.io);
+    while (true) {
+        for (h.sessions.items) |x| if (std.mem.eql(u8, x.uuid, uuid)) {
+            if (x.conn.isClosed()) break;
+            x.conn.acquireUser();
+            return x;
+        };
+        if (caller.isClosed() or nowMs() >= deadline) return null;
+        h.waitUntil(s.io, deadline);
+    }
+}
+
+// --- fsutil's DiffCopy, received ---
+
+/// fsutil's packet types (`types.Packet`).
+const Packet = struct {
+    const stat: u64 = 0;
+    const req: u64 = 1;
+    const data: u64 = 2;
+    const fin: u64 = 3;
+    const err: u64 = 4;
+};
+
+/// Go's `os.FileMode` bits, as fsutil's `Stat.mode` carries them.
+const go_mode = struct {
+    const dir: u32 = 1 << 31;
+    const symlink: u32 = 1 << 27;
+    const device: u32 = 1 << 26;
+    const pipe: u32 = 1 << 25;
+    const socket: u32 = 1 << 24;
+    const setuid: u32 = 1 << 23;
+    const setgid: u32 = 1 << 22;
+    const char_device: u32 = 1 << 21;
+    const sticky: u32 = 1 << 20;
+    const irregular: u32 = 1 << 19;
+};
+
+const Stat = struct {
+    path: []const u8 = "",
+    mode: u32 = 0,
+    size: u64 = 0,
+    mod_ns: i64 = 0,
+    linkname: []const u8 = "",
+
+    fn parse(data: []const u8) !Stat {
+        var st: Stat = .{};
+        var r: pb.Reader = .init(data);
+        while (try r.next()) |f| switch (f.num) {
+            1 => st.path = try f.bytes(),
+            2 => st.mode = @truncate(try f.uint()),
+            5 => st.size = try f.uint(),
+            6 => st.mod_ns = @bitCast(try f.uint()),
+            7 => st.linkname = try f.bytes(),
+            else => {},
+        };
+        return st;
+    }
+
+    fn kind(st: Stat) enum { dir, file, hardlink, symlink, skip, refused } {
+        const m = st.mode;
+        if (m & go_mode.dir != 0) return .dir;
+        if (m & go_mode.symlink != 0) return .symlink;
+        if (m & go_mode.socket != 0) return .skip;
+        if (m & (go_mode.device | go_mode.pipe | go_mode.char_device | go_mode.irregular) != 0) return .refused;
+        return if (st.linkname.len > 0) .hardlink else .file;
+    }
+
+    /// Its permissions as a tar's mode: rwx, and setuid, setgid and sticky.
+    fn perm(st: Stat) u32 {
+        var p = st.mode & 0o777;
+        if (st.mode & go_mode.setuid != 0) p |= 0o4000;
+        if (st.mode & go_mode.setgid != 0) p |= 0o2000;
+        if (st.mode & go_mode.sticky != 0) p |= 0o1000;
+        return p;
+    }
+};
+
+/// A path as fsutil sends one: relative, `/`-separated, with no empty, `.` or `..` component.
+fn validPath(p: []const u8) bool {
+    if (p.len == 0 or p.len > 4096 or p[0] == '/') return false;
+    var it = std.mem.splitScalar(u8, p, '/');
+    while (it.next()) |c| if (c.len == 0 or std.mem.eql(u8, c, ".") or std.mem.eql(u8, c, "..")) return false;
+    return std.mem.indexOfScalar(u8, p, 0) == null;
+}
+
+/// Where a DiffCopy's files go: a tar (the context, unpacked after by `docker_api`), or memory
+/// (the Dockerfile and its ignore files, small and few).
+const Into = union(enum) {
+    tar: *TarWriter,
+    /// The names wanted, each null until it came.
+    memory: *std.StringArrayHashMapUnmanaged(?[]const u8),
+};
+
+const Copied = struct { entries: u64 = 0, bytes: u64 = 0 };
+
+pub const FetchError = error{ Transfer, TooLarge } || h2.Error;
+
+/// The directory `dir_name` of the session's, as the CLI sends it (fsutil's DiffCopy, the runner
+/// receiving): every entry's stat first, then each regular file's content asked for by its index,
+/// one at a time, then FIN both ways. `follow` and `excludes` are sent as fsutil's headers, the
+/// client applying them. On `error.Transfer`, `why` says what went wrong.
+fn diffCopy(
+    a: Allocator,
+    sess: *Session,
+    dir_name: []const u8,
+    follow: []const []const u8,
+    excludes: []const []const u8,
+    into: Into,
+    lim: docker_api.Limits,
+    why: *[]const u8,
+) FetchError!Copied {
+    var extra: std.ArrayList(h2.Header) = .empty;
+    try extra.append(a, .{ .name = "dir-name", .value = dir_name });
+    for (follow) |p| try extra.append(a, .{ .name = "followpaths", .value = p });
+    for (excludes) |p| try extra.append(a, .{ .name = "exclude-patterns", .value = p });
+    const st = try h2.call(sess.conn, "/moby.filesync.v1.FileSync/DiffCopy", extra.items);
+    defer st.release();
+    var stats: std.ArrayList(Stat) = .empty;
+    var copied: Copied = .{};
+    // The listing, to its empty STAT.
+    while (true) {
+        const m = try nextPacket(a, st, why);
+        switch (m.kind) {
+            Packet.stat => {},
+            Packet.err => return fail(a, why, "the client failed to send {s}: {s}", .{ dir_name, m.data }),
+            else => return fail(a, why, "the client sent {s} out of order (a packet of type {d} among the stats)", .{ dir_name, m.kind }),
+        }
+        if (m.stat.len == 0) break;
+        const s = Stat.parse(m.stat) catch return fail(a, why, "the client sent {s} malformed", .{dir_name});
+        if (!validPath(s.path)) return fail(a, why, "the client sent a path that is not one in {s}", .{dir_name});
+        copied.entries += 1;
+        if (copied.entries > lim.context_entries)
+            return failTooLarge(a, why, "{s} has more than {d} entries", .{ dir_name, lim.context_entries });
+        try stats.append(a, s);
+    }
+    // Each entry in order; a regular file's content asked for as it comes.
+    for (stats.items, 0..) |s, i| {
+        switch (s.kind()) {
+            .refused => return fail(a, why, "not supported by zig-runner yet: {s} in the build context, a device or a pipe", .{s.path}),
+            .skip => continue,
+            .dir, .symlink, .hardlink => switch (into) {
+                .tar => |t| try t.entry(s),
+                .memory => {},
+            },
+            .file => {},
+        }
+        if (s.kind() != .file) continue;
+        const wanted = switch (into) {
+            .tar => true,
+            .memory => |m| m.contains(s.path),
+        };
+        if (!wanted) continue;
+        if (s.size > lim.context_bytes -| copied.bytes)
+            return failTooLarge(a, why, "{s} is over this job's limit of {d} MiB", .{ dir_name, lim.context_bytes >> 20 });
+        if (into == .memory and s.size > max_small_file)
+            return failTooLarge(a, why, "{s} in {s} is over {d} KiB", .{ s.path, dir_name, max_small_file >> 10 });
+        var req: pb.Writer = .init(a);
+        try req.uint(1, Packet.req);
+        try req.uint(3, i);
+        try h2.writeMessage(st, req.bytesWritten(), false);
+        var body: std.ArrayList(u8) = .empty;
+        if (into == .tar) try into.tar.entry(s);
+        var got: u64 = 0;
+        while (true) {
+            const m = try nextPacket(a, st, why);
+            if (m.kind == Packet.err) return fail(a, why, "the client failed to send {s}: {s}", .{ s.path, m.data });
+            if (m.kind != Packet.data or m.id != i) return fail(a, why, "the client sent {s} out of order", .{dir_name});
+            if (m.data.len == 0) break;
+            got += m.data.len;
+            if (got > s.size) return fail(a, why, "{s} changed while it was sent", .{s.path});
+            switch (into) {
+                .tar => |t| t.w.writeAll(m.data) catch return fail(a, why, "the build context could not be written", .{}),
+                .memory => try body.appendSlice(a, m.data),
+            }
+        }
+        if (got != s.size) return fail(a, why, "{s} changed while it was sent", .{s.path});
+        copied.bytes += got;
+        switch (into) {
+            .tar => |t| t.pad(got) catch return fail(a, why, "the build context could not be written", .{}),
+            .memory => |m| m.getPtr(s.path).?.* = body.items,
+        }
+    }
+    // Done: FIN, the client's FIN, and the call's end.
+    var fin: pb.Writer = .init(a);
+    try fin.uint(1, Packet.fin);
+    try h2.writeMessage(st, fin.bytesWritten(), true);
+    while (true) {
+        const raw = h2.readMessage(st, a, h2.max_message) catch |e| switch (e) {
+            error.Closed, error.Reset, error.Timeout, error.OutOfMemory => |x| return x,
+            else => return fail(a, why, "the client's answer to {s} is malformed", .{dir_name}),
+        };
+        if (raw == null) break;
+    }
+    const ended = try h2.ended(st, a);
+    if (ended.status != .ok) return fail(a, why, "the client failed to send {s}: {s}", .{ dir_name, ended.message });
+    return copied;
+}
+
+const Received = struct {
+    kind: u64 = 0,
+    stat: []const u8 = "",
+    id: u64 = 0,
+    data: []const u8 = "",
+
+    fn parse(raw: []const u8) pb.Error!Received {
+        var p: Received = .{};
+        var r: pb.Reader = .init(raw);
+        while (try r.next()) |f| switch (f.num) {
+            1 => p.kind = try f.uint(),
+            2 => p.stat = try f.bytes(),
+            3 => p.id = try f.uint(),
+            4 => p.data = try f.bytes(),
+            else => {},
+        };
+        return p;
+    }
+};
+
+fn nextPacket(a: Allocator, st: *h2.Stream, why: *[]const u8) FetchError!Received {
+    const maybe = h2.readMessage(st, a, h2.max_message) catch |e| switch (e) {
+        error.Closed, error.Reset, error.Timeout, error.OutOfMemory => |x| return x,
+        else => return fail(a, why, "the client's files came malformed", .{}),
+    };
+    const raw = maybe orelse {
+        const ended = try h2.ended(st, a);
+        return fail(a, why, "the client ended the transfer early{s}{s}", .{
+            if (ended.message.len > 0) ": " else "", ended.message,
+        });
+    };
+    return Received.parse(raw) catch fail(a, why, "the client's files came malformed", .{});
+}
+
+fn fail(a: Allocator, why: *[]const u8, comptime fmt: []const u8, args: anytype) FetchError {
+    why.* = std.fmt.allocPrint(a, fmt, args) catch "the transfer failed";
+    return error.Transfer;
+}
+
+fn failTooLarge(a: Allocator, why: *[]const u8, comptime fmt: []const u8, args: anytype) FetchError {
+    why.* = std.fmt.allocPrint(a, fmt, args) catch "the transfer is too large";
+    return error.TooLarge;
+}
+
+/// A tar of what a DiffCopy received: ustar headers, PAX records for what does not fit, every
+/// entry the runner's (the context's owners are not kept, as `docker build` does not keep them).
+const TarWriter = struct {
+    a: Allocator,
+    w: *std.Io.Writer,
+
+    const block = 512;
+
+    fn entry(t: *TarWriter, s: Stat) FetchError!void {
+        const typeflag: u8, const link: []const u8, const size: u64 = switch (s.kind()) {
+            .dir => .{ '5', "", 0 },
+            .symlink => .{ '2', s.linkname, 0 },
+            .hardlink => blk: {
+                if (!validPath(s.linkname)) return error.Transfer;
+                break :blk .{ '1', s.linkname, 0 };
+            },
+            .file => .{ '0', "", s.size },
+            .skip, .refused => return,
+        };
+        const path = if (typeflag == '5') try std.fmt.allocPrint(t.a, "{s}/", .{s.path}) else s.path;
+        const mtime: u64 = if (s.mod_ns > 0) @intCast(@divTrunc(s.mod_ns, std.time.ns_per_s)) else 0;
+        t.header(path, link, typeflag, s.perm(), size, mtime) catch return error.Transfer;
+    }
+
+    fn header(t: *TarWriter, path: []const u8, link: []const u8, typeflag: u8, mode: u32, size: u64, mtime: u64) !void {
+        var pax: std.Io.Writer.Allocating = .init(t.a);
+        if (path.len > 100) try oci_push.paxRecord(&pax.writer, "path", path);
+        if (link.len > 100) try oci_push.paxRecord(&pax.writer, "linkpath", link);
+        if (size > 0o77777777777) try oci_push.paxRecord(&pax.writer, "size", try std.fmt.allocPrint(t.a, "{d}", .{size}));
+        const records = pax.written();
+        if (records.len > 0) {
+            try t.ustar("PaxHeader", "", 'x', 0o644, records.len, 0);
+            try t.w.writeAll(records);
+            try t.pad(records.len);
+        }
+        try t.ustar(path, link, typeflag, mode, size, mtime);
+    }
+
+    fn ustar(t: *TarWriter, path: []const u8, link: []const u8, typeflag: u8, mode: u32, size: u64, mtime: u64) !void {
+        var b: [block]u8 = @splat(0);
+        const name = path[0..@min(path.len, 100)];
+        @memcpy(b[0..name.len], name);
+        oci_push.octal(b[100..108], mode);
+        oci_push.octal(b[108..116], 0);
+        oci_push.octal(b[116..124], 0);
+        oci_push.octal(b[124..136], @min(size, 0o77777777777));
+        oci_push.octal(b[136..148], @min(mtime, 0o77777777777));
+        b[156] = typeflag;
+        const l = link[0..@min(link.len, 100)];
+        @memcpy(b[157..][0..l.len], l);
+        @memcpy(b[257..265], "ustar\x0000");
+        @memset(b[148..156], ' ');
+        var sum: u32 = 0;
+        for (b) |c| sum += c;
+        oci_push.octal(b[148..155], sum);
+        try t.w.writeAll(&b);
+    }
+
+    fn pad(t: *TarWriter, size: u64) !void {
+        const rest = std.math.lossyCast(usize, size % block);
+        if (rest > 0) try t.w.splatByteAll(0, block - rest);
+    }
+
+    fn finish(t: *TarWriter) !void {
+        try t.w.splatByteAll(0, 2 * block);
+    }
+};
+
+/// `.dockerignore`'s patterns as BuildKit's `dockerignore.ReadAll` gives them to fsutil: comment
+/// lines dropped, each pattern trimmed and cleaned, a leading `/` dropped, `!` kept.
+pub fn ignorePatterns(a: Allocator, text: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len > 0 and line[0] == '#') continue;
+        var p = std.mem.trim(u8, line, " \t\r\n\x0b\x0c");
+        if (p.len == 0) continue;
+        const invert = p[0] == '!';
+        if (invert) p = std.mem.trim(u8, p[1..], " \t\r\n\x0b\x0c");
+        if (p.len > 0) {
+            p = try cleanPath(a, p);
+            if (p.len > 1 and p[0] == '/') p = p[1..];
+        }
+        try out.append(a, if (invert) try std.fmt.allocPrint(a, "!{s}", .{p}) else p);
+    }
+    return out.items;
+}
+
+/// Go's `path.Clean`.
+fn cleanPath(a: Allocator, p: []const u8) ![]const u8 {
+    const rooted = p[0] == '/';
+    var parts: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, p, '/');
+    while (it.next()) |c| {
+        if (c.len == 0 or std.mem.eql(u8, c, ".")) continue;
+        if (std.mem.eql(u8, c, "..")) {
+            if (parts.items.len > 0 and !std.mem.eql(u8, parts.items[parts.items.len - 1], "..")) {
+                _ = parts.pop();
+                continue;
+            }
+            if (rooted) continue;
+        }
+        try parts.append(a, c);
+    }
+    const joined = try std.mem.join(a, "/", parts.items);
+    if (rooted) return std.fmt.allocPrint(a, "/{s}", .{joined});
+    return if (joined.len == 0) "." else joined;
+}
+
+// --- builds ---
+
+const Attr = struct { key: []const u8, value: []const u8 };
+
+/// One build by its `ref`: what `Control/Solve` asked, what the gateway made, and its status.
+/// Made by whichever of its calls comes first, freed when the last lets go (`refs`). Behind the
+/// hub's `mu`, but `arena`'s use by the one thread that builds (`LLBBridge/Solve`) before it
+/// publishes.
+const Build = struct {
+    arena: std.heap.ArenaAllocator,
+    ref: []const u8,
+    refs: u32 = 0,
+    /// `Control/Solve` has said what the build is.
+    solving: bool = false,
+    session: []const u8 = "",
+    attrs: []const Attr = &.{},
+    export_names: []const []const u8 = &.{},
+    push: bool = false,
+    /// No exporter: buildx's probe, or a build only checked.
+    exports: bool = false,
+    provenance: ?Provenance = null,
+    started_ms: i64 = 0,
+    /// What the gateway built, by the id its reference was given.
+    image: ?docker_images.Image = null,
+    result_id: []const u8 = "",
+    /// `LLBBridge/Return` came: the reference it returned, or the error.
+    returned: bool = false,
+    return_ref: []const u8 = "",
+    return_error: ?[]const u8 = null,
+    /// Its status, each a `StatusResponse` message; `done` once no more come.
+    events: std.ArrayList([]const u8) = .empty,
+    status_bytes: usize = 0,
+    cut: bool = false,
+    done: bool = false,
+    vertexes: u32 = 0,
+};
+
+/// The build `ref`, made if it is not there yet, held (`release`).
+fn holdBuild(s: *Server, ref: []const u8) !*Build {
+    const h = &s.buildkit;
+    h.lock(s.io);
+    defer h.unlock(s.io);
+    for (h.builds.items) |b| if (std.mem.eql(u8, b.ref, ref)) {
+        b.refs += 1;
+        return b;
+    };
+    const b = try s.gpa.create(Build);
+    errdefer s.gpa.destroy(b);
+    b.* = .{ .arena = .init(s.gpa), .ref = "" };
+    errdefer b.arena.deinit();
+    b.ref = try b.arena.allocator().dupe(u8, ref);
+    try h.builds.append(s.gpa, b);
+    b.refs = 1;
+    return b;
+}
+
+fn release(s: *Server, b: *Build) void {
+    const h = &s.buildkit;
+    h.lock(s.io);
+    b.refs -= 1;
+    const last = b.refs == 0;
+    if (last) for (h.builds.items, 0..) |x, i| if (x == b) {
+        _ = h.builds.swapRemove(i);
+        break;
+    };
+    h.unlock(s.io);
+    if (last) {
+        b.arena.deinit();
+        s.gpa.destroy(b);
+    }
+}
+
+/// Waits until `Control/Solve` has said what `b` is; false if it has not in `join_ms`, or `caller`
+/// went.
+fn waitSolving(s: *Server, b: *Build, caller: *h2.Conn) bool {
+    const h = &s.buildkit;
+    const deadline = nowMs() + join_ms;
+    h.lock(s.io);
+    defer h.unlock(s.io);
+    while (!b.solving) {
+        if (caller.isClosed() or nowMs() >= deadline) return false;
+        h.waitUntil(s.io, deadline);
+    }
+    return true;
+}
+
+// --- status: BuildKit's vertexes and logs ---
+
+/// What a build says, as `Control/Status` streams it: a vertex per phase (named as BuildKit names
+/// its own) and per RUN, each started and completed, and the output as the current one's logs.
+const Said = struct {
+    s: *Server,
+    b: *Build,
+    current: ?[]const u8 = null,
+    current_name: []const u8 = "",
+    current_started: i128 = 0,
+
+    fn progress(said: *Said) docker_api.Progress {
+        return .{ .ptr = said, .sayFn = say };
+    }
+
+    /// A vertex `name`, started now: the one before it completed.
+    fn begin(said: *Said, name: []const u8) void {
+        said.end(null);
+        const h = &said.s.buildkit;
+        h.lock(said.s.io);
+        defer h.unlock(said.s.io);
+        const a = said.b.arena.allocator();
+        said.b.vertexes += 1;
+        var sum: [32]u8 = undefined;
+        Sha256.hash(std.fmt.allocPrint(a, "zig-runner {s} {d}", .{ said.b.ref, said.b.vertexes }) catch return, &sum, .{});
+        said.current = std.fmt.allocPrint(a, "sha256:{s}", .{&std.fmt.bytesToHex(sum, .lower)}) catch return;
+        said.current_name = a.dupe(u8, name) catch return;
+        said.current_started = nowNs();
+        said.emitLocked(vertexMessage(a, said.current.?, said.current_name, said.current_started, null, null) catch return);
+    }
+
+    /// The current vertex completed, with `err` when it failed.
+    fn end(said: *Said, err: ?[]const u8) void {
+        const v = said.current orelse return;
+        const h = &said.s.buildkit;
+        h.lock(said.s.io);
+        defer h.unlock(said.s.io);
+        const a = said.b.arena.allocator();
+        said.emitLocked(vertexMessage(a, v, said.current_name, said.current_started, nowNs(), err) catch return);
+        said.current = null;
+    }
+
+    fn log(said: *Said, text: []const u8) void {
+        if (said.current == null) said.begin("[zig-runner] build");
+        const h = &said.s.buildkit;
+        h.lock(said.s.io);
+        defer h.unlock(said.s.io);
+        const a = said.b.arena.allocator();
+        var vl: pb.Writer = .init(a);
+        vl.bytes(1, said.current.?) catch return;
+        vl.bytes(2, timestamp(a, nowNs()) catch return) catch return;
+        vl.uint(3, 1) catch return;
+        vl.bytes(4, text) catch return;
+        var msg: pb.Writer = .init(a);
+        msg.bytesAlways(3, vl.bytesWritten()) catch return;
+        said.emitLocked(msg.bytesWritten());
+    }
+
+    fn emitLocked(said: *Said, msg: []const u8) void {
+        const b = said.b;
+        if (b.status_bytes + msg.len > max_status_bytes) {
+            b.cut = true;
+            return;
+        }
+        b.status_bytes += msg.len;
+        b.events.append(b.arena.allocator(), msg) catch return;
+        said.s.buildkit.cond.broadcast(said.s.io);
+    }
+
+    /// The builder's text: `RUN <script>` begins a step of its own, anything else is the step's
+    /// output.
+    fn say(ptr: *anyopaque, text: []const u8) void {
+        const said: *Said = @ptrCast(@alignCast(ptr));
+        if (std.mem.startsWith(u8, text, "RUN ")) {
+            const line = std.mem.trimEnd(u8, text, "\n");
+            var buf: [300]u8 = undefined;
+            said.begin(std.fmt.bufPrint(&buf, "[zig-runner] {s}", .{line[0..@min(line.len, 280)]}) catch "[zig-runner] RUN");
+            return;
+        }
+        said.log(text);
+    }
+
+    /// The build's status is all said: `Control/Status` ends.
+    fn finish(said: *Said) void {
+        const h = &said.s.buildkit;
+        h.lock(said.s.io);
+        defer h.unlock(said.s.io);
+        said.b.done = true;
+        h.cond.broadcast(said.s.io);
+    }
+};
+
+fn vertexMessage(a: Allocator, digest: []const u8, name: []const u8, started: i128, completed: ?i128, err: ?[]const u8) ![]const u8 {
+    var v: pb.Writer = .init(a);
+    try v.bytes(1, digest);
+    try v.bytes(3, name);
+    try v.bytes(5, try timestamp(a, started));
+    if (completed) |c| try v.bytes(6, try timestamp(a, c));
+    if (err) |e| try v.bytes(7, e);
+    var msg: pb.Writer = .init(a);
+    try msg.bytesAlways(1, v.bytesWritten());
+    return msg.bytesWritten();
+}
+
+/// `google.protobuf.Timestamp`.
+fn timestamp(a: Allocator, ns: i128) ![]const u8 {
+    var t: pb.Writer = .init(a);
+    try t.int(1, @intCast(@divFloor(ns, std.time.ns_per_s)));
+    try t.int(2, @intCast(@mod(ns, std.time.ns_per_s)));
+    return t.bytesWritten();
+}
+
+// --- /grpc: the runner's gRPC server ---
+
+/// One `/grpc` connection: its calls, each on a thread of its own.
+const Calls = struct {
+    s: *Server,
+    mu: std.Io.Mutex = .init,
+    threads: std.ArrayList(std.Thread) = .empty,
+
+    fn onStream(ptr: *anyopaque, st: *h2.Stream) void {
+        const calls: *Calls = @ptrCast(@alignCast(ptr));
+        st.conn.acquireUser();
+        const t = std.Thread.spawn(.{}, serveCall, .{ calls.s, st }) catch {
+            st.release();
+            st.conn.releaseUser();
+            return;
+        };
+        calls.mu.lockUncancelable(calls.s.io);
+        defer calls.mu.unlock(calls.s.io);
+        calls.threads.append(calls.s.gpa, t) catch t.detach();
+    }
+};
+
+/// `/grpc`, upgraded: BuildKit's services served on `fd` until the CLI goes or the job ends.
+pub fn serveGrpc(s: *Server, fd: linux.fd_t, initial: []const u8) void {
+    var end: h2.Fd = .{ .fd = fd, .wake_fd = s.wake_fd, .write_ms = s.cfg.limits.write_ms };
+    var calls: Calls = .{ .s = s };
+    var conn: h2.Conn = .init(s.gpa, s.io, .server, end.sink());
+    conn.on_stream = .{ .ptr = &calls, .onFn = Calls.onStream };
+    conn.start() catch return;
+    conn.run(&end, initial);
+    // Every call waiting on the hub sees its connection gone.
+    s.buildkit.broadcast(s.io);
+    conn.waitUnused();
+    for (calls.threads.items) |t| t.join();
+    calls.threads.deinit(s.gpa);
+    conn.deinit();
+}
+
+const Call = struct {
+    s: *Server,
+    st: *h2.Stream,
+    a: Allocator,
+    reply: h2.Reply,
+
+    fn header(c: *Call, name: []const u8) []const u8 {
+        return h2.field(c.st.headers orelse &.{}, name) orelse "";
+    }
+
+    /// The call's one request message (an empty one when none came).
+    fn request(c: *Call) ![]const u8 {
+        const m = h2.readMessage(c.st, c.a, h2.max_message) catch |e| switch (e) {
+            error.Closed, error.Reset, error.Timeout, error.OutOfMemory => |x| return x,
+            else => return error.BadRequest,
+        };
+        return m orelse "";
+    }
+
+    fn ok(c: *Call, payload: ?[]const u8) !void {
+        if (payload) |p| try c.reply.send(p);
+        try c.reply.finish(c.a, .ok, "");
+    }
+
+    fn failWith(c: *Call, status: h2.Status, message: []const u8) !void {
+        try c.reply.finish(c.a, status, message);
+    }
+};
+
+fn serveCall(s: *Server, st: *h2.Stream) void {
+    // Read before `release`, which may free the stream.
+    const conn = st.conn;
+    defer conn.releaseUser();
+    defer st.release();
+    var arena: std.heap.ArenaAllocator = .init(s.gpa);
+    defer arena.deinit();
+    var c: Call = .{ .s = s, .st = st, .a = arena.allocator(), .reply = .{ .s = st } };
+    const path = c.header(":path");
+    dispatch(&c, path) catch |e| switch (e) {
+        error.Closed, error.Reset, error.Timeout => {},
+        error.BadRequest => c.failWith(.invalid_argument, "the request is not one this method takes") catch {},
+        error.OutOfMemory => c.failWith(.resource_exhausted, "the runner ran out of memory for this call") catch {},
+        else => c.failWith(.internal, @errorName(e)) catch {},
+    };
+}
+
+const control = "/moby.buildkit.v1.Control/";
+const bridge = "/moby.buildkit.v1.frontend.LLBBridge/";
+
+fn dispatch(c: *Call, path: []const u8) !void {
+    if (std.mem.eql(u8, path, control ++ "ListWorkers")) return listWorkers(c);
+    if (std.mem.eql(u8, path, control ++ "Info")) return info(c);
+    if (std.mem.eql(u8, path, control ++ "Status")) return streamStatus(c);
+    if (std.mem.eql(u8, path, control ++ "Solve")) return solve(c);
+    if (std.mem.eql(u8, path, control ++ "ListenBuildHistory")) return history(c);
+    if (std.mem.eql(u8, path, bridge ++ "Ping")) return ping(c);
+    if (std.mem.eql(u8, path, bridge ++ "Solve")) return gatewaySolve(c);
+    if (std.mem.eql(u8, path, bridge ++ "Return")) return gatewayReturn(c);
+    if (std.mem.eql(u8, path, "/containerd.services.content.v1.Content/Info")) return contentInfo(c);
+    if (std.mem.eql(u8, path, "/containerd.services.content.v1.Content/Read")) return contentRead(c);
+    if (std.mem.eql(u8, path, "/opentelemetry.proto.collector.trace.v1.TraceService/Export")) {
+        // buildx's traces: taken, and dropped.
+        _ = try c.request();
+        return c.ok("");
+    }
+    // Answered at once, before anything of the request is read: never a hang.
+    c.s.bump("unsupported");
+    var buf: [300]u8 = undefined;
+    const shown = path[0..@min(path.len, 200)];
+    for (shown) |ch| if (ch < 0x20 or ch >= 0x7f) return c.failWith(.unimplemented, "not supported by zig-runner yet: this BuildKit method");
+    return c.failWith(.unimplemented, std.fmt.bufPrint(&buf, "not supported by zig-runner yet: BuildKit's {s}", .{shown}) catch "not supported");
+}
+
+fn archName() []const u8 {
+    return switch (builtin.cpu.arch) {
+        .x86_64 => "amd64",
+        .aarch64 => "arm64",
+        else => @tagName(builtin.cpu.arch),
+    };
+}
+
+/// The one worker: this machine's linux. The snapshotter label is what tells buildx the daemon
+/// stores images the containerd way, which its attestations need.
+fn workerRecord(c: *Call) ![]const u8 {
+    const a = c.a;
+    var w: pb.Writer = .init(a);
+    try w.bytes(1, "zig-runner");
+    const host = if (c.s.cfg.hostname.len > 0) c.s.cfg.hostname else "zig-runner";
+    try w.mapEntry(2, "org.mobyproject.buildkit.worker.executor", "zig-runner-native");
+    try w.mapEntry(2, "org.mobyproject.buildkit.worker.hostname", host);
+    try w.mapEntry(2, "org.mobyproject.buildkit.worker.network", "host");
+    try w.mapEntry(2, "org.mobyproject.buildkit.worker.snapshotter", "zig-runner");
+    var p: pb.Writer = .init(a);
+    try p.bytes(1, archName());
+    try p.bytes(2, "linux");
+    try w.bytesAlways(3, p.bytesWritten());
+    return w.bytesWritten();
+}
+
+fn listWorkers(c: *Call) !void {
+    _ = try c.request();
+    var out: pb.Writer = .init(c.a);
+    try out.bytesAlways(1, try workerRecord(c));
+    return c.ok(out.bytesWritten());
+}
+
+/// The BuildKit version the CLI is told: the one whose API buildx's docker driver was captured
+/// against (docs/docker-api.md), what the gates on it (build-push-action's) are about.
+pub const buildkit_version = "v0.26.2";
+
+fn info(c: *Call) !void {
+    _ = try c.request();
+    var v: pb.Writer = .init(c.a);
+    try v.bytes(1, "github.com/moby/buildkit");
+    try v.bytes(2, buildkit_version);
+    try v.bytes(3, "zig-runner");
+    var out: pb.Writer = .init(c.a);
+    try out.bytesAlways(1, v.bytesWritten());
+    return c.ok(out.bytesWritten());
+}
+
+/// The gateway's capabilities: what lets buildx's gateway client return a result (and the probe
+/// tell it attestations are served). The LLB capabilities are those the client checks before it
+/// sends what needs them; `cache.gha` and `cache.s3` are not among them, so buildx leaves those
+/// caches out itself (docs/docker-api.md).
+const frontend_caps = [_][]const u8{
+    "frontend.caps", "gateway.solve.metadata", "proto.refarray",     "return",
+    "returnmap",     "solve.base",             "solve.inlinereturn",
+};
+const llb_caps = [_][]const u8{ "exporter.image.attestations", "source.local", "source.image" };
+
+fn ping(c: *Call) !void {
+    _ = try c.request();
+    var out: pb.Writer = .init(c.a);
+    for (frontend_caps) |id| try out.bytesAlways(1, try capOf(c.a, id));
+    for (llb_caps) |id| try out.bytesAlways(2, try capOf(c.a, id));
+    try out.bytesAlways(3, try workerRecord(c));
+    return c.ok(out.bytesWritten());
+}
+
+fn capOf(a: Allocator, id: []const u8) ![]const u8 {
+    var w: pb.Writer = .init(a);
+    try w.bytes(1, id);
+    try w.boolean(2, true);
+    return w.bytesWritten();
+}
+
+/// `Control/Status`: the build's status as it comes, to its end. A build not there yet is made:
+/// buildx asks for its status before it asks for it.
+fn streamStatus(c: *Call) !void {
+    const req = try c.request();
+    var ref: []const u8 = "";
+    var r: pb.Reader = .init(req);
+    while (r.next() catch return error.BadRequest) |f| if (f.num == 1) {
+        ref = f.bytes() catch return error.BadRequest;
+    };
+    if (ref.len == 0) return c.failWith(.invalid_argument, "a status needs a build's ref");
+    const s = c.s;
+    const b = try holdBuild(s, ref);
+    defer release(s, b);
+    const h = &s.buildkit;
+    var sent: usize = 0;
+    while (true) {
+        h.lock(s.io);
+        while (sent == b.events.items.len and !b.done and !c.st.conn.isClosed()) h.waitUntil(s.io, nowMs() + 60_000);
+        const upto = b.events.items.len;
+        const events = b.events.items[sent..upto];
+        const done = b.done and sent == upto;
+        const gone = c.st.conn.isClosed();
+        h.unlock(s.io);
+        if (gone) return;
+        if (done) break;
+        // The messages stay in the build's arena while it is held.
+        for (events) |m| try c.reply.send(m);
+        sent = upto;
+    }
+    return c.ok(null);
+}
+
+// --- Control/Solve ---
+
+const Refusal = error{Refused};
+
+/// What a build's `Control/Solve` asks, or what of it is not served (`why`).
+fn parseSolve(a: Allocator, req: []const u8, b: *Build, why: *[]const u8) !void {
+    var r: pb.Reader = .init(req);
+    var attrs: std.ArrayList(Attr) = .empty;
+    var old_exporter: []const u8 = "";
+    var old_attrs: std.ArrayList(Attr) = .empty;
+    var exporters: std.ArrayList(struct { kind: []const u8, attrs: []const Attr }) = .empty;
+    while (r.next() catch return error.BadRequest) |f| switch (f.num) {
+        1 => b.ref = try a.dupe(u8, f.bytes() catch return error.BadRequest),
+        2 => if ((f.bytes() catch return error.BadRequest).len > 0) return refuse(why, "an LLB definition (only a Dockerfile is built, by the runner)"),
+        3 => old_exporter = f.bytes() catch return error.BadRequest,
+        4 => try old_attrs.append(a, try attrOf(a, f)),
+        5 => b.session = try a.dupe(u8, f.bytes() catch return error.BadRequest),
+        6 => if ((f.bytes() catch return error.BadRequest).len > 0) return refuse(why, "a frontend of the daemon's (BuildKit's gateway is the client's here)"),
+        7 => try attrs.append(a, try attrOf(a, f)),
+        8 => if ((f.bytes() catch return error.BadRequest).len > 0) return refuse(why, "importing or exporting a build cache (--cache-from, --cache-to)"),
+        9 => return refuse(why, "entitlements (--allow)"),
+        10 => return refuse(why, "a frontend's inputs (--build-context)"),
+        11 => {},
+        12 => return refuse(why, "a source policy"),
+        13 => {
+            var er: pb.Reader = .init(f.bytes() catch return error.BadRequest);
+            var kind: []const u8 = "";
+            var eattrs: std.ArrayList(Attr) = .empty;
+            while (er.next() catch return error.BadRequest) |g| switch (g.num) {
+                1 => kind = g.bytes() catch return error.BadRequest,
+                2 => try eattrs.append(a, try attrOf(a, g)),
+                else => return refuse(why, "an exporter's option not known here"),
+            };
+            try exporters.append(a, .{ .kind = kind, .attrs = eattrs.items });
+        },
+        14 => if ((f.uint() catch return error.BadRequest) != 0) return refuse(why, "an exporter on the client's side (--output type=local or tar)"),
+        15 => return refuse(why, "a source policy"),
+        else => return refuse(why, try std.fmt.allocPrint(a, "BuildKit's Solve field {d}", .{f.num})),
+    };
+    b.attrs = attrs.items;
+    if (exporters.items.len == 0 and old_exporter.len > 0)
+        try exporters.append(a, .{ .kind = old_exporter, .attrs = old_attrs.items });
+    if (exporters.items.len > 1) return refuse(why, "more than one output");
+    if (exporters.items.len == 1) {
+        const e = exporters.items[0];
+        if (!std.mem.eql(u8, e.kind, "moby")) return refuse(why, try std.fmt.allocPrint(a, "the {s} exporter " ++
+            "(--output type={s}); the job's images are its Docker API's, --load and --push", .{ e.kind, e.kind }));
+        b.exports = true;
+        var names: std.ArrayList([]const u8) = .empty;
+        for (e.attrs) |at| {
+            if (std.mem.eql(u8, at.key, "name")) {
+                var it = std.mem.splitScalar(u8, at.value, ',');
+                while (it.next()) |n| if (std.mem.trim(u8, n, " ").len > 0) try names.append(a, std.mem.trim(u8, n, " "));
+            } else if (std.mem.eql(u8, at.key, "push")) {
+                b.push = std.mem.eql(u8, at.value, "true") or std.mem.eql(u8, at.value, "1");
+                if (!b.push and !std.mem.eql(u8, at.value, "false") and !std.mem.eql(u8, at.value, "0"))
+                    return refuse(why, "an output's push that is neither true nor false");
+            } else if (std.mem.eql(u8, at.key, "unpack") and std.mem.eql(u8, at.value, "true")) {
+                // The job's images are unpacked: what `unpack` asks.
+            } else {
+                return refuse(why, try std.fmt.allocPrint(a, "the output's option {s}", .{try clean(a, at.key)}));
+            }
+        }
+        b.export_names = names.items;
+        if (b.push and names.items.len == 0) return refuse(why, "a push with no tag (-t)");
+    }
+}
+
+fn attrOf(a: Allocator, f: pb.Field) !Attr {
+    const e = pb.mapEntry(f.bytes() catch return error.BadRequest) catch return error.BadRequest;
+    return .{ .key = try a.dupe(u8, e.key), .value = try a.dupe(u8, e.value) };
+}
+
+fn refuse(why: *[]const u8, what: []const u8) Refusal {
+    why.* = what;
+    return error.Refused;
+}
+
+/// A name of the client's, printable and short, for a message.
+fn clean(a: Allocator, text: []const u8) ![]const u8 {
+    const out = try a.dupe(u8, text[0..@min(text.len, 120)]);
+    for (out) |*ch| if (ch.* < 0x20 or ch.* >= 0x7f) {
+        ch.* = '?';
+    };
+    return out;
+}
+
+fn notServed(a: Allocator, what: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "not supported by zig-runner yet: {s}", .{what});
+}
+
+/// `Control/Solve`: the build said, waited for until the client's gateway returns its result,
+/// then exported.
+fn solve(c: *Call) !void {
+    const s = c.s;
+    const req = try c.request();
+    // The ref first, to find the build its other calls hold.
+    var ref: []const u8 = "";
+    var pr: pb.Reader = .init(req);
+    while (pr.next() catch return error.BadRequest) |f| if (f.num == 1) {
+        ref = f.bytes() catch return error.BadRequest;
+    };
+    if (ref.len == 0) return c.failWith(.invalid_argument, "a solve needs a build's ref");
+    const b = try holdBuild(s, ref);
+    defer release(s, b);
+    var said: Said = .{ .s = s, .b = b };
+    // Its status ends with it, however it ends.
+    defer said.finish();
+    const h = &s.buildkit;
+    {
+        h.lock(s.io);
+        defer h.unlock(s.io);
+        if (b.solving) return c.failWith(.already_exists, "a build of this ref is under way");
+    }
+    var why: []const u8 = "";
+    // Into the build's own arena, which its gateway calls read.
+    const ba = b.arena.allocator();
+    var parsed: Build = .{ .arena = undefined, .ref = b.ref };
+    parseSolve(ba, req, &parsed, &why) catch |e| switch (e) {
+        error.Refused => {
+            s.bump("unsupported");
+            return c.failWith(.unimplemented, try notServed(c.a, why));
+        },
+        else => return e,
+    };
+    const prov = provenanceOf(ba, parsed.attrs, &why) catch |e| switch (e) {
+        error.Refused => {
+            s.bump("unsupported");
+            return c.failWith(.unimplemented, try notServed(c.a, why));
+        },
+        else => return e,
+    };
+    {
+        h.lock(s.io);
+        defer h.unlock(s.io);
+        b.session = parsed.session;
+        b.attrs = parsed.attrs;
+        b.export_names = parsed.export_names;
+        b.push = parsed.push;
+        b.exports = parsed.exports;
+        b.provenance = prov;
+        b.started_ms = realMs();
+        b.solving = true;
+        h.cond.broadcast(s.io);
+    }
+    // The client's gateway runs: wait for its Return, or for the client to go.
+    {
+        h.lock(s.io);
+        defer h.unlock(s.io);
+        while (!b.returned and !c.st.conn.isClosed()) h.waitUntil(s.io, nowMs() + 60_000);
+        if (!b.returned) return;
+    }
+    if (b.return_error) |e| return c.failWith(.unknown, e);
+    // The probe returns no reference; so does a client that built nothing.
+    const img = if (b.image != null and std.mem.eql(u8, b.return_ref, b.result_id)) b.image.? else {
+        if (b.return_ref.len > 0) return c.failWith(.not_found, "the result returned is not one this build made");
+        return c.ok("");
+    };
+    if (!b.exports) return c.ok("");
+    return exportImage(c, b, &said, img);
+}
+
+/// The `moby` exporter: the image recorded under each name in the job's index (or under none), then
+/// pushed when asked. Answers with BuildKit's exporter response.
+fn exportImage(c: *Call, b: *Build, said: *Said, built: docker_images.Image) !void {
+    const s = c.s;
+    const a = c.a;
+    var img = built;
+    if (b.provenance) |p| {
+        const predicate = try predicateOf(a, s, b, p, img);
+        img.provenance = predicate;
+        // The same layers and config with another provenance is another image, as Docker's
+        // index digest says.
+        var h: Sha256 = .init(.{});
+        h.update(img.id);
+        h.update("\x00");
+        h.update(predicate);
+        img.id = try std.fmt.allocPrint(a, "sha256:{s}", .{&std.fmt.bytesToHex(h.finalResult(), .lower)});
+    }
+    said.begin("exporting to image");
+    var kept: *const docker_images.Image = undefined;
+    if (b.export_names.len == 0) {
+        kept = s.images.put(img, null) catch |e| return exportFailed(c, said, e);
+    } else for (b.export_names) |name| {
+        kept = s.images.put(img, name) catch |e| return exportFailed(c, said, e);
+    }
+    said.log(try std.fmt.allocPrint(a, "writing image {s} done\n", .{img.id}));
+    for (b.export_names) |name| said.log(try std.fmt.allocPrint(a, "naming to {s} done\n", .{name}));
+    said.end(null);
+    var digest = img.id;
+    var descriptor: ?[]const u8 = null;
+    if (b.push) {
+        const runner = s.cfg.runner orelse {
+            said.end("not supported");
+            return c.failWith(.unimplemented, "not supported by zig-runner yet: a push (this job's API has no runner)");
+        };
+        for (b.export_names, 0..) |name, i| {
+            var buf: [400]u8 = undefined;
+            const normal = docker_images.normalize(&buf, name) catch return c.failWith(.invalid_argument, "invalid reference format");
+            said.begin(try std.fmt.allocPrint(a, "pushing {s} with docker", .{normal}));
+            const creds = credentialsFor(c, b, normal) catch null;
+            var pushed_said: PushSaid = .{ .said = said };
+            _ = s.counters.pushes.fetchAdd(1, .acq_rel);
+            const pushed = runner.pushFn(runner.ptr, a, .{
+                .image = kept,
+                .target = try a.dupe(u8, normal),
+                .creds = creds,
+                .progress = pushed_said.progress(),
+            }) catch |e| docker_api.Pushed{ .failed = try std.fmt.allocPrint(a, "pushing {s}: {t}", .{ normal, e }) };
+            switch (pushed) {
+                .failed => |why| {
+                    said.end(why);
+                    return c.failWith(.unknown, why);
+                },
+                .pushed => |p| {
+                    said.end(null);
+                    if (i == 0) {
+                        digest = p.digest;
+                        const media = if (img.provenance != null) oci_push.oci_index else registry.oci_manifest;
+                        const json = try std.fmt.allocPrint(a, "{{\"mediaType\":\"{s}\",\"digest\":\"{s}\",\"size\":{d}}}", .{ media, p.digest, p.size });
+                        const enc = std.base64.standard.Encoder;
+                        const out = try a.alloc(u8, enc.calcSize(json.len));
+                        descriptor = enc.encode(out, json);
+                    }
+                },
+            }
+        }
+    }
+    if (img.provenance) |p| try remember(s, b.ref, digest, p);
+    var out: pb.Writer = .init(a);
+    try out.mapEntry(1, "containerimage.digest", digest);
+    try out.mapEntry(1, "containerimage.config.digest", img.id);
+    if (descriptor) |d| try out.mapEntry(1, "containerimage.descriptor", d);
+    if (b.export_names.len > 0) try out.mapEntry(1, "image.name", try std.mem.join(a, ",", b.export_names));
+    return c.ok(out.bytesWritten());
+}
+
+fn exportFailed(c: *Call, said: *Said, e: anyerror) !void {
+    const why = switch (e) {
+        error.InvalidReference => "invalid reference format",
+        error.Full => "the job has as many images as it may keep",
+        error.OutOfMemory => return e,
+        else => @errorName(e),
+    };
+    said.end(why);
+    return c.failWith(.invalid_argument, why);
+}
+
+/// A push's blobs, said as the vertex's logs.
+const PushSaid = struct {
+    said: *Said,
+
+    fn progress(p: *PushSaid) registry.Progress {
+        return .{ .ptr = p, .eventFn = event };
+    }
+
+    fn event(ptr: *anyopaque, e: registry.Progress.Event) void {
+        const p: *PushSaid = @ptrCast(@alignCast(ptr));
+        var buf: [400]u8 = undefined;
+        const text = switch (e.what) {
+            .preparing, .pushing => return,
+            .exists => std.fmt.bufPrint(&buf, "{s}: layer already exists\n", .{e.digest}),
+            .mounted => std.fmt.bufPrint(&buf, "{s}: mounted from {s}\n", .{ e.digest, e.from }),
+            .pushed => std.fmt.bufPrint(&buf, "{s}: pushed\n", .{e.digest}),
+        } catch return;
+        p.said.log(text);
+    }
+};
+
+/// The registry credentials the CLI has for `target`'s host (its `docker login`'s), through the
+/// session's Auth service; null when it has none or serves none. Never logged.
+fn credentialsFor(c: *Call, b: *Build, target: []const u8) !?registry.Credentials {
+    const a = c.a;
+    const ref = try registry.parseRef(a, target);
+    const sess = sessionFor(c.s, c.st.conn, b.session) orelse return null;
+    defer sess.conn.releaseUser();
+    const method = "/moby.filesync.v1.Auth/Credentials";
+    if (!sess.serves(method)) return null;
+    const st = try h2.call(sess.conn, method, &.{});
+    defer st.release();
+    var req: pb.Writer = .init(a);
+    try req.bytes(1, ref.host);
+    try h2.writeMessage(st, req.bytesWritten(), true);
+    const m = (h2.readMessage(st, a, 1 << 20) catch return null) orelse return null;
+    var user: []const u8 = "";
+    var secret: []const u8 = "";
+    var r: pb.Reader = .init(m);
+    while (r.next() catch return null) |f| switch (f.num) {
+        1 => user = f.bytes() catch return null,
+        2 => secret = f.bytes() catch return null,
+        else => {},
+    };
+    if (secret.len == 0) return null;
+    // BuildKit's: a secret with no user is an identity token.
+    if (user.len == 0) return .{ .username = "", .password = "", .identity_token = secret };
+    return .{ .username = user, .password = secret };
+}
+
+// --- the gateway: LLBBridge ---
+
+/// The build `buildkit-controlapi-buildid` names, held once its `Control/Solve` has said what it
+/// is; null (the call answered) if it never does.
+fn gatewayBuild(c: *Call) !?*Build {
+    const id = c.header("buildkit-controlapi-buildid");
+    if (id.len == 0) {
+        try c.failWith(.invalid_argument, "a gateway call needs its build's id (buildkit-controlapi-buildid)");
+        return null;
+    }
+    const b = try holdBuild(c.s, id);
+    if (!waitSolving(c.s, b, c.st.conn)) {
+        release(c.s, b);
+        try c.failWith(.not_found, "no build of this id was asked for");
+        return null;
+    }
+    return b;
+}
+
+/// What a Dockerfile build is asked, from its frontend's options.
+const Frontend = struct {
+    filename: []const u8 = "Dockerfile",
+    target: []const u8 = "",
+    no_cache: bool = false,
+    args: std.ArrayList(docker_api.BuildRequest.Arg) = .empty,
+    labels: std.ArrayList(docker_api.BuildRequest.Arg) = .empty,
+};
+
+/// The `dockerfile.v0` frontend's options, or what of them is not served (`why`).
+fn frontendOf(a: Allocator, opts: []const Attr, why: *[]const u8) !Frontend {
+    var f: Frontend = .{};
+    for (opts) |o| {
+        const k = o.key;
+        const v = o.value;
+        if (std.mem.eql(u8, k, "filename")) {
+            if (v.len == 0 or !validPath(v)) return refuse(why, "a Dockerfile's name that is not a path inside its directory");
+            f.filename = v;
+        } else if (std.mem.eql(u8, k, "target")) {
+            f.target = v;
+        } else if (std.mem.startsWith(u8, k, "build-arg:")) {
+            try f.args.append(a, .{ .name = k["build-arg:".len..], .value = v });
+        } else if (std.mem.startsWith(u8, k, "label:")) {
+            try f.labels.append(a, .{ .name = k["label:".len..], .value = v });
+        } else if (std.mem.eql(u8, k, "no-cache")) {
+            if (v.len > 0) return refuse(why, "--no-cache-filter (only every stage is built anew, --no-cache)");
+            f.no_cache = true;
+        } else if (std.mem.eql(u8, k, "image-resolve-mode")) {
+            if (!std.mem.eql(u8, v, "default") and !std.mem.eql(u8, v, "local"))
+                return refuse(why, "--pull (the runner's image store pulls an image it has not, and keeps it)");
+        } else if (std.mem.eql(u8, k, "platform")) {
+            const own = try std.fmt.allocPrint(a, "linux/{s}", .{archName()});
+            if (v.len > 0 and !std.mem.eql(u8, v, own))
+                return refuse(why, try std.fmt.allocPrint(a, "building for {s} on {s}", .{ try clean(a, v), own }));
+        } else if (std.mem.startsWith(u8, k, "attest:")) {
+            // Read by `Control/Solve` (`provenanceOf`), which refused what it does not make.
+        } else if (std.mem.eql(u8, k, "force-network-mode")) {
+            if (v.len > 0 and !std.mem.eql(u8, v, "default")) return refuse(why, try std.fmt.allocPrint(a, "--network={s}", .{try clean(a, v)}));
+        } else if (std.mem.eql(u8, k, "add-hosts") or std.mem.eql(u8, k, "ulimit") or
+            std.mem.eql(u8, k, "cgroup-parent") or std.mem.eql(u8, k, "hostname"))
+        {
+            if (v.len > 0) return refuse(why, try std.fmt.allocPrint(a, "the build option {s}", .{k}));
+        } else if (std.mem.eql(u8, k, "shm-size")) {
+            if (v.len > 0 and !std.mem.eql(u8, v, "0")) return refuse(why, "--shm-size");
+        } else if (std.mem.eql(u8, k, "multi-platform")) {
+            if (!std.mem.eql(u8, v, "false")) return refuse(why, "a build for more than one platform");
+        } else if (std.mem.startsWith(u8, k, "context:")) {
+            return refuse(why, "a named build context (--build-context)");
+        } else {
+            return refuse(why, try std.fmt.allocPrint(a, "the build option {s}", .{try clean(a, k)}));
+        }
+    }
+    return f;
+}
+
+/// `LLBBridge/Solve` for `dockerfile.v0`: the Dockerfile and the context fetched through the
+/// build's session, built by the runner's builder, and answered with a reference to the image.
+fn gatewaySolve(c: *Call) !void {
+    const s = c.s;
+    const a = c.a;
+    const req = try c.request();
+    const b = (try gatewayBuild(c)) orelse return;
+    defer release(s, b);
+    var frontend: []const u8 = "";
+    var opts: std.ArrayList(Attr) = .empty;
+    var r: pb.Reader = .init(req);
+    var why: []const u8 = "";
+    while (r.next() catch return error.BadRequest) |f| switch (f.num) {
+        1 => if ((f.bytes() catch return error.BadRequest).len > 0) return refused(c, "an LLB definition (only a Dockerfile is built, by the runner)"),
+        2 => frontend = f.bytes() catch return error.BadRequest,
+        3 => try opts.append(a, try attrOf(a, f)),
+        4, 12 => return refused(c, "importing a build cache (--cache-from)"),
+        5, 6, 10, 14 => {},
+        11 => {},
+        13 => return refused(c, "a frontend's inputs (--build-context)"),
+        else => return refused(c, try std.fmt.allocPrint(a, "BuildKit's gateway Solve field {d}", .{f.num})),
+    };
+    if (!std.mem.eql(u8, frontend, "dockerfile.v0"))
+        return refused(c, try std.fmt.allocPrint(a, "the frontend {s} (only dockerfile.v0, by the runner)", .{try clean(a, frontend)}));
+    const fe = frontendOf(a, opts.items, &why) catch |e| switch (e) {
+        error.Refused => return refused(c, why),
+        else => return e,
+    };
+    const builder = s.cfg.builder orelse return refused(c, "a build (this job's API has no builder)");
+    if (s.cfg.scratch.len == 0) return c.failWith(.failed_precondition, "this job has no directory for a build's context");
+
+    var said: Said = .{ .s = s, .b = b };
+    const sess = sessionFor(s, c.st.conn, b.session) orelse
+        return c.failWith(.failed_precondition, "the build's session (the CLI's files) never came");
+    defer sess.conn.releaseUser();
+    const lim = s.cfg.limits;
+
+    // The Dockerfile, and the ignore file beside it.
+    said.begin(try std.fmt.allocPrint(a, "[internal] load build definition from {s}", .{fe.filename}));
+    const specific = try std.fmt.allocPrint(a, "{s}.dockerignore", .{fe.filename});
+    var small: std.StringArrayHashMapUnmanaged(?[]const u8) = .empty;
+    try small.put(a, fe.filename, null);
+    try small.put(a, specific, null);
+    _ = diffCopy(a, sess, "dockerfile", &.{ fe.filename, specific }, &.{}, .{ .memory = &small }, lim, &why) catch |e|
+        return transferFailed(c, &said, e, why);
+    const dockerfile_text = small.get(fe.filename).? orelse {
+        said.end("no Dockerfile");
+        return c.failWith(.not_found, try std.fmt.allocPrint(a, "failed to read dockerfile: open {s}: no such file or directory", .{fe.filename}));
+    };
+    said.end(null);
+    said.begin("[internal] load .dockerignore");
+    const ignore_text: []const u8 = small.get(specific).? orelse blk: {
+        var ign: std.StringArrayHashMapUnmanaged(?[]const u8) = .empty;
+        try ign.put(a, ".dockerignore", null);
+        _ = diffCopy(a, sess, "context", &.{".dockerignore"}, &.{}, .{ .memory = &ign }, lim, &why) catch |e|
+            return transferFailed(c, &said, e, why);
+        break :blk ign.get(".dockerignore").? orelse "";
+    };
+    said.end(null);
+    const excludes = try ignorePatterns(a, ignore_text);
+
+    // The context, as a tar into the job's directory, unpacked there.
+    said.begin("[internal] load build context");
+    const n = s.counters.builds.fetchAdd(1, .acq_rel) + 1;
+    const tar_path = try std.fmt.allocPrint(a, "{s}/buildkit-{d}.tar", .{ s.cfg.scratch, n });
+    const dir_path = try std.fmt.allocPrint(a, "{s}/buildkit-{d}", .{ s.cfg.scratch, n });
+    defer docker_api.removeScratch(s.io, tar_path, dir_path);
+    {
+        const file = std.Io.Dir.cwd().createFile(s.io, tar_path, .{ .exclusive = true }) catch
+            return c.failWith(.internal, "the build context could not be written");
+        defer file.close(s.io);
+        var wbuf: [64 * 1024]u8 = undefined;
+        var fw = file.writer(s.io, &wbuf);
+        var tw: TarWriter = .{ .a = a, .w = &fw.interface };
+        const copied = diffCopy(a, sess, "context", &.{}, excludes, .{ .tar = &tw }, lim, &why) catch |e| return transferFailed(c, &said, e, why);
+        tw.finish() catch return c.failWith(.internal, "the build context could not be written");
+        fw.interface.flush() catch return c.failWith(.internal, "the build context could not be written");
+        said.log(try std.fmt.allocPrint(a, "transferring context: {d} files, {d} bytes done\n", .{ copied.entries, copied.bytes }));
+    }
+    if (docker_api.unpackContext(s, a, tar_path, dir_path)) |w| {
+        said.end(w);
+        return c.failWith(.invalid_argument, w);
+    }
+    said.end(null);
+
+    // The build, said as it goes.
+    const built = builder.buildFn(builder.ptr, a, .{
+        .context = dir_path,
+        .dockerfile = fe.filename,
+        .dockerfile_text = dockerfile_text,
+        .args = fe.args.items,
+        .target = fe.target,
+        .no_cache = fe.no_cache,
+        .labels = fe.labels.items,
+    }, said.progress()) catch |e| docker_api.Built{ .failed = try std.fmt.allocPrint(a, "the build: {t}", .{e}) };
+    switch (built) {
+        .failed => |w| {
+            said.end(w);
+            return c.failWith(.unknown, w);
+        },
+        .image => |img| {
+            said.end(null);
+            _ = s.counters.built.fetchAdd(1, .acq_rel);
+            const id = try std.fmt.allocPrint(a, "zig-runner-{d}", .{n});
+            {
+                const h = &s.buildkit;
+                h.lock(s.io);
+                defer h.unlock(s.io);
+                const ba = b.arena.allocator();
+                b.image = try copyImage(ba, img);
+                b.result_id = try ba.dupe(u8, id);
+            }
+            var ref: pb.Writer = .init(a);
+            try ref.bytes(1, id);
+            var result: pb.Writer = .init(a);
+            try result.bytesAlways(3, ref.bytesWritten());
+            var out: pb.Writer = .init(a);
+            try out.bytesAlways(3, result.bytesWritten());
+            return c.ok(out.bytesWritten());
+        },
+    }
+}
+
+fn refused(c: *Call, what: []const u8) !void {
+    c.s.bump("unsupported");
+    return c.failWith(.unimplemented, try notServed(c.a, what));
+}
+
+fn transferFailed(c: *Call, said: *Said, e: FetchError, why: []const u8) !void {
+    switch (e) {
+        error.Transfer => {
+            said.end(why);
+            return c.failWith(.unknown, why);
+        },
+        error.TooLarge => {
+            said.end(why);
+            return c.failWith(.resource_exhausted, why);
+        },
+        error.Closed, error.Reset, error.Timeout => {
+            said.end("the client's session ended");
+            return c.failWith(.unavailable, "the build's session (the CLI's files) ended before its files came");
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    }
+}
+
+/// `img`, copied into `a` (the build's arena): what the builder made is in the call's.
+fn copyImage(a: Allocator, img: docker_images.Image) !docker_images.Image {
+    var out = img;
+    out.id = try a.dupe(u8, img.id);
+    out.config.entrypoint = try dupeAll(a, img.config.entrypoint);
+    out.config.cmd = try dupeAll(a, img.config.cmd);
+    out.config.env = try dupeAll(a, img.config.env);
+    out.config.workdir = try a.dupe(u8, img.config.workdir);
+    out.config.user = try a.dupe(u8, img.config.user);
+    out.config.labels = try docker_images.dupeLabels(a, img.config.labels);
+    out.lowers = try dupeAll(a, img.lowers);
+    out.base = try a.dupe(u8, img.base);
+    const ms = try a.alloc(docker_images.Material, img.materials.len);
+    for (img.materials, ms) |m, *o| o.* = .{ .ref = try a.dupe(u8, m.ref), .digest = try a.dupe(u8, m.digest) };
+    out.materials = ms;
+    out.provenance = if (img.provenance) |p| try a.dupe(u8, p) else null;
+    return out;
+}
+
+fn dupeAll(a: Allocator, items: []const []const u8) ![]const []const u8 {
+    const out = try a.alloc([]const u8, items.len);
+    for (items, out) |i, *o| o.* = try a.dupe(u8, i);
+    return out;
+}
+
+/// `LLBBridge/Return`: the client's gateway is done, with the result it was given, or an error.
+fn gatewayReturn(c: *Call) !void {
+    const s = c.s;
+    const req = try c.request();
+    const b = (try gatewayBuild(c)) orelse return;
+    defer release(s, b);
+    var ref_id: []const u8 = "";
+    var err: ?[]const u8 = null;
+    var r: pb.Reader = .init(req);
+    while (r.next() catch return error.BadRequest) |f| switch (f.num) {
+        1 => {
+            var rr: pb.Reader = .init(f.bytes() catch return error.BadRequest);
+            while (rr.next() catch return error.BadRequest) |g| switch (g.num) {
+                3 => {
+                    var refr: pb.Reader = .init(g.bytes() catch return error.BadRequest);
+                    while (refr.next() catch return error.BadRequest) |x| if (x.num == 1) {
+                        ref_id = x.bytes() catch return error.BadRequest;
+                    };
+                },
+                1 => ref_id = g.bytes() catch return error.BadRequest,
+                else => {},
+            };
+        },
+        2 => {
+            var er: pb.Reader = .init(f.bytes() catch return error.BadRequest);
+            var message: []const u8 = "";
+            var code: u64 = 0;
+            while (er.next() catch return error.BadRequest) |g| switch (g.num) {
+                1 => code = g.uint() catch 0,
+                2 => message = g.bytes() catch "",
+                else => {},
+            };
+            if (code != 0 or message.len > 0) err = if (message.len > 0) message else "the build failed";
+        },
+        else => {},
+    };
+    const h = &s.buildkit;
+    {
+        h.lock(s.io);
+        defer h.unlock(s.io);
+        const ba = b.arena.allocator();
+        b.return_ref = try ba.dupe(u8, ref_id);
+        b.return_error = if (err) |e| try ba.dupe(u8, e) else null;
+        b.returned = true;
+        h.cond.broadcast(s.io);
+    }
+    return c.ok("");
+}
+
+// --- provenance ---
+
+/// `attest:provenance`, as the runner makes it: SLSA v0.2, mode=min.
+const Provenance = struct {
+    builder_id: []const u8 = "",
+};
+
+/// The build's `attest:provenance` (null when it asks for none), or what of it is not served.
+fn provenanceOf(a: Allocator, attrs: []const Attr, why: *[]const u8) !?Provenance {
+    var p: ?Provenance = null;
+    for (attrs) |at| {
+        if (std.mem.eql(u8, at.key, "attest:provenance")) {
+            var prov: Provenance = .{};
+            var disabled = false;
+            var it = std.mem.splitScalar(u8, at.value, ',');
+            while (it.next()) |kv| {
+                if (kv.len == 0) continue;
+                const eq = std.mem.indexOfScalar(u8, kv, '=') orelse kv.len;
+                const k = kv[0..eq];
+                const v = if (eq < kv.len) kv[eq + 1 ..] else "";
+                if (std.mem.eql(u8, k, "mode")) {
+                    if (std.mem.eql(u8, v, "max")) return refuse(why, "mode=max provenance (the runner writes mode=min's: " ++
+                        "set provenance: mode=min, or false)");
+                    if (!std.mem.eql(u8, v, "min")) return refuse(why, try std.fmt.allocPrint(a, "provenance mode={s}", .{try clean(a, v)}));
+                } else if (std.mem.eql(u8, k, "builder-id")) {
+                    prov.builder_id = v;
+                } else if (std.mem.eql(u8, k, "inline-only") or std.mem.eql(u8, k, "type")) {
+                    // Only on the image, as the runner's always is; `type=provenance` is this.
+                } else if (std.mem.eql(u8, k, "version")) {
+                    if (!std.mem.eql(u8, v, "v0.2")) return refuse(why, try std.fmt.allocPrint(a, "SLSA provenance version {s} " ++
+                        "(the runner writes v0.2's)", .{try clean(a, v)}));
+                } else if (std.mem.eql(u8, k, "disabled")) {
+                    disabled = std.mem.eql(u8, v, "true");
+                } else {
+                    return refuse(why, try std.fmt.allocPrint(a, "the provenance option {s}", .{try clean(a, k)}));
+                }
+            }
+            p = if (disabled) null else prov;
+        } else if (std.mem.startsWith(u8, at.key, "attest:")) {
+            const kind = at.key["attest:".len..];
+            if (std.mem.eql(u8, kind, "sbom")) {
+                if (std.mem.indexOf(u8, at.value, "disabled=true") != null) continue;
+                return refuse(why, "an SBOM attestation (--sbom)");
+            }
+            return refuse(why, try std.fmt.allocPrint(a, "the attestation {s}", .{try clean(a, kind)}));
+        }
+    }
+    return p;
+}
+
+/// The SLSA v0.2 provenance predicate of `img`, as BuildKit's mode=min writes it: who built it,
+/// what from (the base images by the digests they were pulled as), how (the Dockerfile, the
+/// frontend's arguments: build args and labels, as Docker's do; never a secret, which the frontend
+/// options do not hold), and when.
+fn predicateOf(a: Allocator, s: *Server, b: *Build, p: Provenance, img: docker_images.Image) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    var js: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .whitespace = .indent_2 } };
+    try js.beginObject();
+    try js.objectField("builder");
+    try js.beginObject();
+    try js.objectField("id");
+    try js.write(p.builder_id);
+    try js.endObject();
+    try js.objectField("buildType");
+    try js.write("https://mobyproject.org/buildkit@v1");
+    try js.objectField("materials");
+    try js.beginArray();
+    for (img.materials) |m| {
+        try js.beginObject();
+        try js.objectField("uri");
+        try js.write(try purl(a, m.ref));
+        try js.objectField("digest");
+        try js.beginObject();
+        if (std.mem.cutPrefix(u8, m.digest, "sha256:")) |hex| {
+            try js.objectField("sha256");
+            try js.write(hex);
+        }
+        try js.endObject();
+        try js.endObject();
+    }
+    try js.endArray();
+    try js.objectField("invocation");
+    try js.beginObject();
+    try js.objectField("configSource");
+    try js.beginObject();
+    try js.objectField("entryPoint");
+    var filename: []const u8 = "Dockerfile";
+    for (b.attrs) |at| if (std.mem.eql(u8, at.key, "filename")) {
+        filename = at.value;
+    };
+    try js.write(filename);
+    try js.endObject();
+    try js.objectField("parameters");
+    try js.beginObject();
+    try js.objectField("frontend");
+    try js.write("dockerfile.v0");
+    try js.objectField("args");
+    try js.beginObject();
+    for (b.attrs) |at| {
+        const shown = std.mem.startsWith(u8, at.key, "build-arg:") or std.mem.startsWith(u8, at.key, "label:") or
+            std.mem.eql(u8, at.key, "target");
+        if (!shown) continue;
+        try js.objectField(at.key);
+        try js.write(at.value);
+    }
+    try js.endObject();
+    try js.objectField("locals");
+    try js.beginArray();
+    for ([_][]const u8{ "context", "dockerfile" }) |n| {
+        try js.beginObject();
+        try js.objectField("name");
+        try js.write(n);
+        try js.endObject();
+    }
+    try js.endArray();
+    try js.endObject();
+    try js.objectField("environment");
+    try js.beginObject();
+    try js.objectField("platform");
+    try js.write(try std.fmt.allocPrint(a, "linux/{s}", .{archName()}));
+    try js.endObject();
+    try js.endObject();
+    try js.objectField("metadata");
+    try js.beginObject();
+    try js.objectField("buildInvocationID");
+    try js.write(b.ref);
+    try js.objectField("buildStartedOn");
+    try js.write(try timefmt.isoTime(a, b.started_ms));
+    try js.objectField("buildFinishedOn");
+    try js.write(try timefmt.isoTime(a, realMs()));
+    try js.objectField("completeness");
+    try js.beginObject();
+    try js.objectField("parameters");
+    try js.write(true);
+    try js.objectField("environment");
+    try js.write(true);
+    try js.objectField("materials");
+    try js.write(false);
+    try js.endObject();
+    try js.objectField("reproducible");
+    try js.write(false);
+    try js.endObject();
+    try js.endObject();
+    _ = s;
+    return out.written();
+}
+
+/// A base image's package URL, as BuildKit writes a material's: `pkg:docker/<name>@<tag>` with
+/// Docker Hub's names short, and the platform.
+fn purl(a: Allocator, ref: []const u8) ![]const u8 {
+    var buf: [400]u8 = undefined;
+    const normal = docker_images.normalize(&buf, ref) catch ref;
+    const at = std.mem.indexOfScalar(u8, normal, '@');
+    const name_tag = if (at) |i| normal[0..i] else normal;
+    const colon = std.mem.lastIndexOfScalar(u8, name_tag, ':');
+    const slash = std.mem.lastIndexOfScalar(u8, name_tag, '/') orelse 0;
+    const has_tag = colon != null and colon.? > slash;
+    const name = if (has_tag) name_tag[0..colon.?] else name_tag;
+    const version = if (at) |i| normal[i + 1 ..] else if (has_tag) name_tag[colon.? + 1 ..] else "latest";
+    return std.fmt.allocPrint(a, "pkg:docker/{s}@{s}?platform=linux%2F{s}", .{ name, version, archName() });
+}
+
+/// `predicate` kept for buildx to read back (`ListenBuildHistory`, `Content`).
+fn remember(s: *Server, ref: []const u8, image_digest: []const u8, predicate: []const u8) !void {
+    const gpa = s.gpa;
+    var rec: Record = .{
+        .ref = try gpa.dupe(u8, ref),
+        .image_digest = undefined,
+        .predicate = undefined,
+        .predicate_digest = undefined,
+        .created_ms = realMs(),
+    };
+    errdefer gpa.free(rec.ref);
+    rec.image_digest = try gpa.dupe(u8, image_digest);
+    errdefer gpa.free(rec.image_digest);
+    rec.predicate = try gpa.dupe(u8, predicate);
+    errdefer gpa.free(rec.predicate);
+    var sum: [32]u8 = undefined;
+    Sha256.hash(predicate, &sum, .{});
+    rec.predicate_digest = try std.fmt.allocPrint(gpa, "sha256:{s}", .{&std.fmt.bytesToHex(sum, .lower)});
+    errdefer gpa.free(rec.predicate_digest);
+    const h = &s.buildkit;
+    h.lock(s.io);
+    defer h.unlock(s.io);
+    if (h.history.items.len >= max_history) h.history.orderedRemove(0).free(gpa);
+    try h.history.append(gpa, rec);
+}
+
+/// `Control/ListenBuildHistory`, as buildx asks it after a build (`EarlyExit`): the finished
+/// build's record, with its provenance's descriptor, or none; then the end.
+fn history(c: *Call) !void {
+    const s = c.s;
+    const a = c.a;
+    const req = try c.request();
+    var ref: []const u8 = "";
+    var early = false;
+    var r: pb.Reader = .init(req);
+    while (r.next() catch return error.BadRequest) |f| switch (f.num) {
+        1 => {},
+        2 => ref = f.bytes() catch return error.BadRequest,
+        3 => early = f.boolean() catch return error.BadRequest,
+        else => {},
+    };
+    if (!early) return refused(c, "following the build history (docker buildx history)");
+    const h = &s.buildkit;
+    var event: ?[]const u8 = null;
+    {
+        h.lock(s.io);
+        defer h.unlock(s.io);
+        for (h.history.items) |rec| if (ref.len > 0 and std.mem.eql(u8, rec.ref, ref)) {
+            event = try historyEvent(a, rec);
+        };
+    }
+    if (event) |e| try c.reply.send(e);
+    return c.ok(null);
+}
+
+fn historyEvent(a: Allocator, rec: Record) ![]const u8 {
+    var image: pb.Writer = .init(a);
+    try image.bytes(1, oci_push.oci_index);
+    try image.bytes(2, rec.image_digest);
+    var att: pb.Writer = .init(a);
+    try att.bytes(1, oci_push.in_toto);
+    try att.bytes(2, rec.predicate_digest);
+    try att.int(3, @intCast(rec.predicate.len));
+    try att.mapEntry(5, "in-toto.io/predicate-type", oci_push.slsa_v02);
+    var result: pb.Writer = .init(a);
+    try result.bytesAlways(1, image.bytesWritten());
+    try result.bytesAlways(2, att.bytesWritten());
+    var record: pb.Writer = .init(a);
+    try record.bytes(1, rec.ref);
+    try record.bytes(6, try timestamp(a, @as(i128, rec.created_ms) * std.time.ns_per_ms));
+    try record.bytes(7, try timestamp(a, @as(i128, rec.created_ms) * std.time.ns_per_ms));
+    try record.bytesAlways(10, result.bytesWritten());
+    var ev: pb.Writer = .init(a);
+    try ev.uint(1, 1); // COMPLETE
+    try ev.bytesAlways(2, record.bytesWritten());
+    return ev.bytesWritten();
+}
+
+/// The predicate `digest` names, copied into `a`; null for none kept.
+fn blobOf(s: *Server, a: Allocator, digest: []const u8) !?[]const u8 {
+    const h = &s.buildkit;
+    h.lock(s.io);
+    defer h.unlock(s.io);
+    for (h.history.items) |rec| if (std.mem.eql(u8, rec.predicate_digest, digest)) return try a.dupe(u8, rec.predicate);
+    return null;
+}
+
+fn digestField(req: []const u8) ![]const u8 {
+    var r: pb.Reader = .init(req);
+    while (r.next() catch return error.BadRequest) |f| if (f.num == 1) return f.bytes() catch error.BadRequest;
+    return "";
+}
+
+fn contentInfo(c: *Call) !void {
+    const req = try c.request();
+    const digest = try digestField(req);
+    const blob = (try blobOf(c.s, c.a, digest)) orelse return c.failWith(.not_found, "content digest not found");
+    var i: pb.Writer = .init(c.a);
+    try i.bytes(1, digest);
+    try i.int(2, @intCast(blob.len));
+    var out: pb.Writer = .init(c.a);
+    try out.bytesAlways(1, i.bytesWritten());
+    return c.ok(out.bytesWritten());
+}
+
+fn contentRead(c: *Call) !void {
+    const req = try c.request();
+    var digest: []const u8 = "";
+    var offset: u64 = 0;
+    var size: u64 = 0;
+    var r: pb.Reader = .init(req);
+    while (r.next() catch return error.BadRequest) |f| switch (f.num) {
+        1 => digest = f.bytes() catch return error.BadRequest,
+        2 => offset = f.uint() catch return error.BadRequest,
+        3 => size = f.uint() catch return error.BadRequest,
+        else => {},
+    };
+    const blob = (try blobOf(c.s, c.a, digest)) orelse return c.failWith(.not_found, "content digest not found");
+    if (offset > blob.len) return c.failWith(.invalid_argument, "the offset is past the content's end");
+    const end = if (size == 0) blob.len else @min(blob.len, offset + size);
+    var out: pb.Writer = .init(c.a);
+    try out.int(1, @intCast(offset));
+    try out.bytes(2, blob[@intCast(offset)..end]);
+    return c.ok(out.bytesWritten());
+}
+
+// --- clocks ---
+
+fn nowMs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return std.math.lossyCast(u64, ts.sec) * 1000 + std.math.lossyCast(u64, ts.nsec) / 1_000_000;
+}
+
+fn nowNs() i128 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME, &ts);
+    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+}
+
+fn realMs() i64 {
+    return @intCast(@divFloor(nowNs(), std.time.ns_per_ms));
+}
+
+// --- tests ---
+
+const testing = std.testing;
+
+test "ignorePatterns: .dockerignore's lines as BuildKit gives them to fsutil" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const got = try ignorePatterns(arena.allocator(), "# a comment\n  skip.txt  \r\n\n/abs/x\n!keep/../keep.txt\n./a//b/\n *.log\n");
+    const want = [_][]const u8{ "skip.txt", "abs/x", "!keep.txt", "a/b", "*.log" };
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try testing.expectEqualStrings(w, g);
+}
+
+test "validPath: fsutil's relative paths, nothing that climbs or is absolute" {
+    for ([_][]const u8{ "a", "a/b", ".dockerignore", "a/.b/c..d" }) |p| try testing.expect(validPath(p));
+    for ([_][]const u8{ "", "/a", "a/../b", "..", "a//b", "./a", "a/", "a\x00b" }) |p| try testing.expect(!validPath(p));
+}
+
+/// The CLI's side of a test: its `/grpc` client and its `/session` server, over the job's API's
+/// socket, upgraded as the docker CLI upgrades them.
+const FakeCli = struct {
+    grpc_fd: linux.fd_t = -1,
+    session_fd: linux.fd_t = -1,
+    grpc_end: h2.Fd = undefined,
+    session_end: h2.Fd = undefined,
+    grpc: h2.Conn = undefined,
+    session: h2.Conn = undefined,
+    threads: [2]std.Thread = undefined,
+    files: *Files,
+    served: std.ArrayList(std.Thread) = .empty,
+    mu: std.Io.Mutex = .init,
+
+    /// What the session serves: the directories by their `dir-name`, and the credentials.
+    const Files = struct {
+        dockerfile: []const u8,
+        context: []const struct { path: []const u8, body: ?[]const u8 },
+        /// The exclude patterns the runner sent for the context, as the client saw them.
+        excludes: std.ArrayList([]const u8) = .empty,
+        credentials_asked: std.atomic.Value(u32) = .init(0),
+        mu: std.Io.Mutex = .init,
+    };
+
+    fn upgrade(path: []const u8, head: []const u8) !struct { fd: linux.fd_t, rest: []const u8 } {
+        const fd = try docker_api.connect(path);
+        errdefer _ = linux.close(fd);
+        _ = linux.sendto(fd, head.ptr, head.len, linux.MSG.NOSIGNAL, null, 0);
+        var got: [512]u8 = undefined;
+        var n: usize = 0;
+        // Byte by byte: what follows the head is the server's first h2 frames.
+        while (std.mem.indexOf(u8, got[0..n], "\r\n\r\n") == null) {
+            if (n == got.len) return error.TestUnexpectedResult;
+            var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+            if (linux.poll(&fds, 1, 5000) != 1) return error.TestUnexpectedResult;
+            const rc = linux.read(fd, got[n..].ptr, 1);
+            if (linux.errno(rc) != .SUCCESS or rc == 0) return error.TestUnexpectedResult;
+            n += 1;
+        }
+        if (!std.mem.startsWith(u8, &got, "HTTP/1.1 101 ")) return error.TestUnexpectedResult;
+        return .{ .fd = fd, .rest = "" };
+    }
+
+    fn start(cli: *FakeCli, path: []const u8, methods: []const []const u8) !void {
+        var head: std.ArrayList(u8) = .empty;
+        defer head.deinit(testing.allocator);
+        try head.appendSlice(testing.allocator, "POST /session HTTP/1.1\r\nHost: \r\nConnection: Upgrade\r\nUpgrade: h2c\r\n" ++
+            "X-Docker-Expose-Session-Uuid: sess-1\r\nX-Docker-Expose-Session-Sharedkey: k\r\n");
+        for (methods) |m| try head.print(testing.allocator, "X-Docker-Expose-Session-Grpc-Method: {s}\r\n", .{m});
+        try head.appendSlice(testing.allocator, "\r\n");
+        const sess = try upgrade(path, head.items);
+        cli.session_fd = sess.fd;
+        cli.session_end = .{ .fd = sess.fd };
+        cli.session = .init(testing.allocator, testing.io, .server, cli.session_end.sink());
+        cli.session.limits.wait_ms = 5000;
+        cli.session.on_stream = .{ .ptr = cli, .onFn = onSessionStream };
+        try cli.session.start();
+        cli.threads[1] = try std.Thread.spawn(.{}, h2.Conn.run, .{ &cli.session, &cli.session_end, @as([]const u8, "") });
+
+        const grpc = try upgrade(path, "POST /grpc HTTP/1.1\r\nHost: \r\nContent-Length: 0\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n");
+        cli.grpc_fd = grpc.fd;
+        cli.grpc_end = .{ .fd = grpc.fd };
+        cli.grpc = .init(testing.allocator, testing.io, .client, cli.grpc_end.sink());
+        // A call that does not answer in a second fails the test: no answer may hang.
+        cli.grpc.limits.wait_ms = 1000;
+        try cli.grpc.start();
+        cli.threads[0] = try std.Thread.spawn(.{}, h2.Conn.run, .{ &cli.grpc, &cli.grpc_end, @as([]const u8, "") });
+    }
+
+    fn stop(cli: *FakeCli) void {
+        _ = linux.shutdown(cli.grpc_fd, linux.SHUT.RDWR);
+        _ = linux.shutdown(cli.session_fd, linux.SHUT.RDWR);
+        for (cli.threads) |t| t.join();
+        cli.grpc.waitUnused();
+        cli.session.waitUnused();
+        for (cli.served.items) |t| t.join();
+        cli.served.deinit(testing.allocator);
+        cli.grpc.deinit();
+        cli.session.deinit();
+        _ = linux.close(cli.grpc_fd);
+        _ = linux.close(cli.session_fd);
+    }
+
+    const Answer = struct { messages: []const []const u8, status: h2.Status, message: []const u8 };
+
+    /// A call of the CLI's: `payload` sent, every message and the status read.
+    fn call(cli: *FakeCli, a: Allocator, path: []const u8, extra: []const h2.Header, payload: []const u8) !Answer {
+        const st = try h2.call(&cli.grpc, path, extra);
+        defer st.release();
+        try h2.writeMessage(st, payload, true);
+        var msgs: std.ArrayList([]const u8) = .empty;
+        while (try h2.readMessage(st, a, h2.max_message)) |m| try msgs.append(a, m);
+        const e = try h2.ended(st, a);
+        return .{ .messages = msgs.items, .status = e.status, .message = e.message };
+    }
+
+    fn onSessionStream(ptr: *anyopaque, st: *h2.Stream) void {
+        const cli: *FakeCli = @ptrCast(@alignCast(ptr));
+        st.conn.acquireUser();
+        const t = std.Thread.spawn(.{}, serveSession_, .{ cli, st }) catch {
+            st.release();
+            st.conn.releaseUser();
+            return;
+        };
+        cli.mu.lockUncancelable(testing.io);
+        defer cli.mu.unlock(testing.io);
+        cli.served.append(testing.allocator, t) catch t.detach();
+    }
+
+    fn serveSession_(cli: *FakeCli, st: *h2.Stream) void {
+        const c = st.conn;
+        defer c.releaseUser();
+        defer st.release();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var r: h2.Reply = .{ .s = st };
+        const headers = st.headers orelse return;
+        const path = h2.field(headers, ":path") orelse "";
+        if (std.mem.eql(u8, path, "/moby.filesync.v1.Auth/Credentials")) {
+            _ = cli.files.credentials_asked.fetchAdd(1, .acq_rel);
+            _ = h2.readMessage(st, a, 1 << 20) catch return;
+            var w: pb.Writer = .init(a);
+            w.bytes(1, "ci-user") catch return;
+            w.bytes(2, "ci-password") catch return;
+            r.send(w.bytesWritten()) catch return;
+            return r.finish(a, .ok, "") catch {};
+        }
+        if (!std.mem.eql(u8, path, "/moby.filesync.v1.FileSync/DiffCopy")) return r.finish(a, .unimplemented, "no") catch {};
+        cli.sendDir(a, st, &r, headers) catch {};
+    }
+
+    /// fsutil's sender: the stats, the empty one, each file asked for, FIN for FIN.
+    fn sendDir(cli: *FakeCli, a: Allocator, st: *h2.Stream, r: *h2.Reply, headers: []const h2.Header) !void {
+        const dir = h2.field(headers, "dir-name") orelse "";
+        var follow: std.ArrayList([]const u8) = .empty;
+        var excludes: std.ArrayList([]const u8) = .empty;
+        for (headers) |hd| {
+            if (std.mem.eql(u8, hd.name, "followpaths")) try follow.append(a, hd.value);
+            if (std.mem.eql(u8, hd.name, "exclude-patterns")) try excludes.append(a, hd.value);
+        }
+        const Entry = struct { path: []const u8, body: ?[]const u8 };
+        var entries: std.ArrayList(Entry) = .empty;
+        if (std.mem.eql(u8, dir, "dockerfile")) {
+            try entries.append(a, .{ .path = "Dockerfile", .body = cli.files.dockerfile });
+        } else for (cli.files.context) |e| try entries.append(a, .{ .path = e.path, .body = e.body });
+        if (std.mem.eql(u8, dir, "context") and follow.items.len == 0) {
+            cli.files.mu.lockUncancelable(testing.io);
+            defer cli.files.mu.unlock(testing.io);
+            for (excludes.items) |x| try cli.files.excludes.append(testing.allocator, try testing.allocator.dupe(u8, x));
+        }
+        var sent: std.ArrayList(Entry) = .empty;
+        for (entries.items) |e| {
+            if (follow.items.len > 0) {
+                const top = e.path[0 .. std.mem.indexOfScalar(u8, e.path, '/') orelse e.path.len];
+                const followed = for (follow.items) |f| (if (std.mem.eql(u8, f, top)) break true) else false;
+                if (!followed) continue;
+            }
+            const excluded = for (excludes.items) |x| (if (std.mem.eql(u8, x, e.path)) break true) else false;
+            if (excluded) continue;
+            var stat: pb.Writer = .init(a);
+            try stat.bytes(1, e.path);
+            try stat.uint(2, if (e.body == null) go_mode.dir | 0o755 else 0o644);
+            try stat.uint(5, if (e.body) |b| b.len else 0);
+            var p: pb.Writer = .init(a);
+            try p.bytesAlways(2, stat.bytesWritten());
+            try r.send(p.bytesWritten());
+            try sent.append(a, e);
+        }
+        try r.send("");
+        while (try h2.readMessage(st, a, h2.max_message)) |m| {
+            const got = try Received.parse(m);
+            if (got.kind == Packet.fin) {
+                var fin: pb.Writer = .init(a);
+                try fin.uint(1, Packet.fin);
+                try r.send(fin.bytesWritten());
+                continue;
+            }
+            if (got.kind != Packet.req) return error.TestUnexpectedResult;
+            const body = sent.items[@intCast(got.id)].body orelse return error.TestUnexpectedResult;
+            var d: pb.Writer = .init(a);
+            try d.uint(1, Packet.data);
+            try d.uint(3, got.id);
+            try d.bytes(4, body);
+            try r.send(d.bytesWritten());
+            var end: pb.Writer = .init(a);
+            try end.uint(1, Packet.data);
+            try end.uint(3, got.id);
+            try r.send(end.bytesWritten());
+        }
+        try r.finish(a, .ok, "");
+    }
+};
+
+/// What the build was asked, and the image it makes: built on `alpine:3.22` (pulled as
+/// `sha256:ccc...`), with its labels.
+const FakeBuilder = struct {
+    mu: std.Io.Mutex = .init,
+    arena: std.heap.ArenaAllocator = .init(testing.allocator),
+    calls: u32 = 0,
+    dockerfile_text: []const u8 = "",
+    hello: []const u8 = "",
+    skipped: bool = false,
+    args: []const docker_api.BuildRequest.Arg = &.{},
+
+    fn builder(fb: *FakeBuilder) docker_api.Builder {
+        return .{ .ptr = fb, .buildFn = build };
+    }
+
+    fn build(ptr: *anyopaque, a: Allocator, req: docker_api.BuildRequest, progress: docker_api.Progress) anyerror!docker_api.Built {
+        const fb: *FakeBuilder = @ptrCast(@alignCast(ptr));
+        fb.mu.lockUncancelable(testing.io);
+        defer fb.mu.unlock(testing.io);
+        const fa = fb.arena.allocator();
+        fb.calls += 1;
+        fb.dockerfile_text = try fa.dupe(u8, req.dockerfile_text orelse "");
+        const ctx = try std.Io.Dir.cwd().openDir(testing.io, req.context, .{});
+        defer ctx.close(testing.io);
+        fb.hello = try ctx.readFileAlloc(testing.io, "app/hello.txt", fa, .limited(100));
+        fb.skipped = if (ctx.access(testing.io, "skip.txt", .{})) false else |_| true;
+        const args = try fa.alloc(docker_api.BuildRequest.Arg, req.args.len);
+        for (req.args, args) |x, *y| y.* = .{ .name = try fa.dupe(u8, x.name), .value = try fa.dupe(u8, x.value) };
+        fb.args = args;
+        progress.say("RUN echo hi\n");
+        progress.say("hi\n");
+        const labels = try a.alloc(images.Label, req.labels.len);
+        for (req.labels, labels) |x, *y| y.* = .{ .name = x.name, .value = x.value };
+        return .{ .image = .{
+            .id = "sha256:" ++ @as([64]u8, @splat('b')),
+            .created_ms = 1_765_000_000_000,
+            .config = .{ .cmd = &.{"/app"}, .labels = labels },
+            .lowers = &.{"/layers/k1"},
+            .materials = &.{.{ .ref = "alpine:3.22", .digest = "sha256:" ++ @as([64]u8, @splat('c')) }},
+        } };
+    }
+};
+
+const FakeRunner = struct {
+    mu: std.Io.Mutex = .init,
+    arena: std.heap.ArenaAllocator = .init(testing.allocator),
+    target: []const u8 = "",
+    user: []const u8 = "",
+    had_provenance: bool = false,
+
+    fn runner(fr: *FakeRunner) docker_api.Runner {
+        return .{ .ptr = fr, .pullFn = pull, .startFn = start, .pushFn = push };
+    }
+
+    fn pull(_: *anyopaque, _: Allocator, _: []const u8, _: ?docker_api.Auth, _: docker_api.Progress) anyerror!docker_api.Built {
+        return .{ .failed = "no pulls here" };
+    }
+
+    fn start(_: *anyopaque, _: Allocator, _: *@import("docker_containers.zig").Table, _: *@import("docker_containers.zig").Container) anyerror!?[]const u8 {
+        return "no starts here";
+    }
+
+    fn push(ptr: *anyopaque, _: Allocator, req: docker_api.PushRequest) anyerror!docker_api.Pushed {
+        const fr: *FakeRunner = @ptrCast(@alignCast(ptr));
+        fr.mu.lockUncancelable(testing.io);
+        defer fr.mu.unlock(testing.io);
+        const fa = fr.arena.allocator();
+        fr.target = try fa.dupe(u8, req.target);
+        fr.user = if (req.creds) |c| try fa.dupe(u8, c.username) else "";
+        fr.had_provenance = req.image.provenance != null;
+        return .{ .pushed = .{ .digest = "sha256:" ++ @as([64]u8, @splat('d')), .size = 600 } };
+    }
+};
+
+fn testServer(fb: *FakeBuilder, fr: *FakeRunner, tmp: *std.testing.TmpDir) !*Server {
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/docker.sock", .{dir});
+    defer testing.allocator.free(path);
+    return Server.start(testing.allocator, testing.io, path, .{
+        .job = "0123456789abcdef",
+        .version = "v9.9.9-test",
+        .scratch = dir,
+        .builder = fb.builder(),
+        .runner = fr.runner(),
+    });
+}
+
+/// `Control/Solve`'s request: `ref`, the session, the frontend's attributes, a `moby` exporter.
+fn solveRequest(a: Allocator, ref: []const u8, attrs: []const [2][]const u8, exporter: []const [2][]const u8, extra: []const u8) ![]const u8 {
+    var w: pb.Writer = .init(a);
+    try w.bytes(1, ref);
+    try w.bytes(5, "sess-1");
+    for (attrs) |kv| try w.mapEntry(7, kv[0], kv[1]);
+    var e: pb.Writer = .init(a);
+    try e.bytes(1, "moby");
+    for (exporter) |kv| try e.mapEntry(2, kv[0], kv[1]);
+    try w.bytesAlways(13, e.bytesWritten());
+    try w.out.appendSlice(a, extra);
+    return w.bytesWritten();
+}
+
+fn mapGet(a: Allocator, msg: []const u8, num: u29, key: []const u8) !?[]const u8 {
+    _ = a;
+    var r: pb.Reader = .init(msg);
+    while (try r.next()) |f| if (f.num == num) {
+        const e = try pb.mapEntry(try f.bytes());
+        if (std.mem.eql(u8, e.key, key)) return e.value;
+    };
+    return null;
+}
+
+/// A build as buildx's docker driver runs one, through the gateway: Status, Solve, Ping, the
+/// gateway's Solve and Return, then the history and the content of its provenance.
+fn runBuild(cli: *FakeCli, a: Allocator, ref: []const u8, attrs: []const [2][]const u8, exporter: []const [2][]const u8) !struct { solved: FakeCli.Answer, status: []const []const u8 } {
+    const id: []const h2.Header = &.{.{ .name = "buildkit-controlapi-buildid", .value = ref }};
+    var status_req: pb.Writer = .init(a);
+    try status_req.bytes(1, ref);
+    const status_st = try h2.call(&cli.grpc, control ++ "Status", &.{});
+    defer status_st.release();
+    try h2.writeMessage(status_st, status_req.bytesWritten(), true);
+    const solve_st = try h2.call(&cli.grpc, control ++ "Solve", &.{});
+    defer solve_st.release();
+    try h2.writeMessage(solve_st, try solveRequest(a, ref, attrs, exporter, ""), true);
+
+    const pong = try cli.call(a, bridge ++ "Ping", id, "");
+    try testing.expectEqual(h2.Status.ok, pong.status);
+    var g: pb.Writer = .init(a);
+    try g.bytes(2, "dockerfile.v0");
+    for (attrs) |kv| try g.mapEntry(3, kv[0], kv[1]);
+    try g.boolean(5, true);
+    try g.boolean(6, true);
+    const solved = try cli.call(a, bridge ++ "Solve", id, g.bytesWritten());
+    var ret: pb.Writer = .init(a);
+    if (solved.status == .ok) {
+        // The result's reference, returned as it came.
+        var rr: pb.Reader = .init(solved.messages[0]);
+        const result = (try rr.next()).?;
+        try ret.bytesAlways(1, try result.bytes());
+    } else {
+        var e: pb.Writer = .init(a);
+        try e.int(1, 2);
+        try e.bytes(2, solved.message);
+        try ret.bytesAlways(2, e.bytesWritten());
+    }
+    const returned = try cli.call(a, bridge ++ "Return", id, ret.bytesWritten());
+    try testing.expectEqual(h2.Status.ok, returned.status);
+
+    var msgs: std.ArrayList([]const u8) = .empty;
+    while (try h2.readMessage(solve_st, a, h2.max_message)) |m| try msgs.append(a, m);
+    const e = try h2.ended(solve_st, a);
+    var status: std.ArrayList([]const u8) = .empty;
+    while (try h2.readMessage(status_st, a, h2.max_message)) |m| try status.append(a, m);
+    return .{ .solved = .{ .messages = msgs.items, .status = e.status, .message = e.message }, .status = status.items };
+}
+
+test "buildkit: buildx's build through the gateway: the session's files, the image with its labels, its status, its provenance read back" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fb: FakeBuilder = .{};
+    defer fb.arena.deinit();
+    var fr: FakeRunner = .{};
+    defer fr.arena.deinit();
+    const s = try testServer(&fb, &fr, &tmp);
+    var stopped = false;
+    defer if (!stopped) {
+        _ = s.stop();
+    };
+    var files: FakeCli.Files = .{
+        .dockerfile = "FROM alpine:3.22\nCOPY app /app\n",
+        .context = &.{
+            .{ .path = ".dockerignore", .body = "# not this\nskip.txt\n" },
+            .{ .path = "app", .body = null },
+            .{ .path = "app/hello.txt", .body = "hello from the session" },
+            .{ .path = "skip.txt", .body = "left out" },
+        },
+    };
+    defer {
+        for (files.excludes.items) |x| testing.allocator.free(x);
+        files.excludes.deinit(testing.allocator);
+    }
+    var cli: FakeCli = .{ .files = &files };
+    try cli.start(s.path, &.{ "/moby.filesync.v1.FileSync/DiffCopy", "/moby.filesync.v1.Auth/Credentials", "/moby.filesync.v1.Secrets/GetSecret" });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The worker buildx sizes its features by: containerd-like (a snapshotter), this platform.
+    const workers = try cli.call(a, control ++ "ListWorkers", &.{}, "");
+    try testing.expectEqual(h2.Status.ok, workers.status);
+    try testing.expect(std.mem.indexOf(u8, workers.messages[0], "org.mobyproject.buildkit.worker.snapshotter") != null);
+
+    const attrs = [_][2][]const u8{
+        .{ "filename", "Dockerfile" },
+        .{ "build-arg:WHO", "me" },
+        .{ "label:org.example.from", "label-flag" },
+        .{ "image-resolve-mode", "local" },
+        .{ "attest:provenance", "mode=min,inline-only=true,builder-id=https://example.com/run/1" },
+    };
+    const built = try runBuild(&cli, a, "ref-load", &attrs, &.{.{ "name", "app:v1" }});
+    try testing.expectEqual(h2.Status.ok, built.solved.status);
+    // The context came through the session, its .dockerignore applied by the client.
+    try testing.expectEqualStrings("FROM alpine:3.22\nCOPY app /app\n", fb.dockerfile_text);
+    try testing.expectEqualStrings("hello from the session", fb.hello);
+    try testing.expect(fb.skipped);
+    try testing.expectEqual(@as(usize, 1), files.excludes.items.len);
+    try testing.expectEqualStrings("skip.txt", files.excludes.items[0]);
+    try testing.expectEqualStrings("WHO", fb.args[0].name);
+
+    // The exporter's answer names the image the job's index has, with its label.
+    const response = built.solved.messages[0];
+    const digest = (try mapGet(a, response, 1, "containerimage.digest")).?;
+    try testing.expectEqualStrings("app:v1", (try mapGet(a, response, 1, "image.name")).?);
+    const named = try s.images.inspect(a, "app:v1");
+    try testing.expectEqualStrings(digest, named.image.id);
+    try testing.expectEqualStrings("label-flag", named.image.config.labels[0].value);
+    try testing.expect(named.image.provenance != null);
+
+    // Its status: each phase and the RUN as vertexes, the RUN's output as its log.
+    var all: std.ArrayList(u8) = .empty;
+    for (built.status) |m| try all.appendSlice(a, m);
+    for ([_][]const u8{ "[internal] load build definition from Dockerfile", "[internal] load build context", "[zig-runner] RUN echo hi", "exporting to image", "hi\n" }) |want|
+        try testing.expect(std.mem.indexOf(u8, all.items, want) != null);
+
+    // The provenance, as buildx's --metadata-file reads it: the history's record, then the blob.
+    var hist: pb.Writer = .init(a);
+    try hist.bytes(2, "ref-load");
+    try hist.boolean(3, true);
+    const events = try cli.call(a, control ++ "ListenBuildHistory", &.{}, hist.bytesWritten());
+    try testing.expectEqual(h2.Status.ok, events.status);
+    try testing.expectEqual(@as(usize, 1), events.messages.len);
+    const at = std.mem.indexOf(u8, events.messages[0], "sha256:").?;
+    var pd: [71]u8 = undefined;
+    // The predicate's digest is the second one in the record (after the image's).
+    const second = std.mem.indexOfPos(u8, events.messages[0], at + 1, "sha256:").?;
+    @memcpy(&pd, events.messages[0][second..][0..71]);
+    var read: pb.Writer = .init(a);
+    try read.bytes(1, &pd);
+    const blob = try cli.call(a, "/containerd.services.content.v1.Content/Read", &.{}, read.bytesWritten());
+    try testing.expectEqual(h2.Status.ok, blob.status);
+    var br: pb.Reader = .init(blob.messages[0]);
+    var predicate: []const u8 = "";
+    while (try br.next()) |f| if (f.num == 2) {
+        predicate = try f.bytes();
+    };
+    const P = struct {
+        builder: struct { id: []const u8 },
+        buildType: []const u8,
+        materials: []const struct { uri: []const u8, digest: struct { sha256: []const u8 } },
+        invocation: struct {
+            configSource: struct { entryPoint: []const u8 },
+            parameters: struct { frontend: []const u8, args: std.json.ArrayHashMap([]const u8) },
+            environment: struct { platform: []const u8 },
+        },
+    };
+    const p = try std.json.parseFromSliceLeaky(P, a, predicate, .{ .ignore_unknown_fields = true });
+    try testing.expectEqualStrings("https://example.com/run/1", p.builder.id);
+    try testing.expectEqualStrings("https://mobyproject.org/buildkit@v1", p.buildType);
+    try testing.expectEqualStrings("pkg:docker/alpine@3.22?platform=linux%2F" ++ comptime archName(), p.materials[0].uri);
+    try testing.expectEqualStrings(&@as([64]u8, @splat('c')), p.materials[0].digest.sha256);
+    try testing.expectEqualStrings("Dockerfile", p.invocation.configSource.entryPoint);
+    try testing.expectEqualStrings("me", p.invocation.parameters.args.map.get("build-arg:WHO").?);
+    try testing.expectEqualStrings("label-flag", p.invocation.parameters.args.map.get("label:org.example.from").?);
+    // What the session could serve but the build never asked: no secret is read, none is written.
+    try testing.expect(std.mem.indexOf(u8, predicate, "secret") == null);
+
+    // A push: the image pushed with its provenance, as the CLI's credentials allow.
+    const pushed = try runBuild(&cli, a, "ref-push", &attrs, &.{ .{ "name", "registry.example.com/team/app:v2" }, .{ "push", "true" } });
+    try testing.expectEqual(h2.Status.ok, pushed.solved.status);
+    try testing.expectEqualStrings("sha256:" ++ @as([64]u8, @splat('d')), (try mapGet(a, pushed.solved.messages[0], 1, "containerimage.digest")).?);
+    try testing.expectEqualStrings("registry.example.com/team/app:v2", fr.target);
+    try testing.expectEqualStrings("ci-user", fr.user);
+    try testing.expect(fr.had_provenance);
+    try testing.expectEqual(@as(u32, 1), files.credentials_asked.load(.acquire));
+
+    cli.stop();
+    _ = s.stop();
+    stopped = true;
+}
+
+test "buildkit: what is not served is refused by name at once, and an unknown method never hangs" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fb: FakeBuilder = .{};
+    defer fb.arena.deinit();
+    var fr: FakeRunner = .{};
+    defer fr.arena.deinit();
+    const s = try testServer(&fb, &fr, &tmp);
+    var files: FakeCli.Files = .{ .dockerfile = "FROM scratch\n", .context = &.{} };
+    var cli: FakeCli = .{ .files = &files };
+    try cli.start(s.path, &.{"/moby.filesync.v1.FileSync/DiffCopy"});
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A method the runner has not: UNIMPLEMENTED, within the client's one second.
+    const unknown = try cli.call(a, control ++ "Prune", &.{}, "");
+    try testing.expectEqual(h2.Status.unimplemented, unknown.status);
+    try testing.expectEqualStrings("not supported by zig-runner yet: BuildKit's /moby.buildkit.v1.Control/Prune", unknown.message);
+
+    const Case = struct { attrs: []const [2][]const u8, exporter: []const [2][]const u8 = &.{}, extra: []const u8 = "", want: []const u8 };
+    var cache: pb.Writer = .init(a);
+    var cache_entry: pb.Writer = .init(a);
+    try cache_entry.bytes(1, "gha");
+    try cache.bytesAlways(4, cache_entry.bytesWritten());
+    var with_cache: pb.Writer = .init(a);
+    try with_cache.bytesAlways(8, cache.bytesWritten());
+    const cases = [_]Case{
+        .{ .attrs = &.{.{ "attest:provenance", "mode=max" }}, .want = "mode=max provenance" },
+        .{ .attrs = &.{.{ "attest:sbom", "" }}, .want = "an SBOM attestation (--sbom)" },
+        .{ .attrs = &.{}, .extra = with_cache.bytesWritten(), .want = "importing or exporting a build cache" },
+        .{ .attrs = &.{}, .exporter = &.{.{ "compression", "zstd" }}, .want = "the output's option compression" },
+    };
+    for (cases, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const ref = try std.fmt.allocPrint(a, "ref-{d}", .{i});
+        const got = try cli.call(a, control ++ "Solve", &.{}, try solveRequest(a, ref, c.attrs, c.exporter, c.extra));
+        try testing.expectEqual(h2.Status.unimplemented, got.status);
+        try testing.expect(std.mem.startsWith(u8, got.message, "not supported by zig-runner yet: "));
+        try testing.expect(std.mem.indexOf(u8, got.message, c.want) != null);
+    }
+    // A gateway option the runner does not carry out is refused, the build not run.
+    const no_net = try runBuild(&cli, a, "ref-net", &.{.{ "force-network-mode", "none" }}, &.{});
+    try testing.expectEqual(h2.Status.unknown, no_net.solved.status);
+    try testing.expect(std.mem.indexOf(u8, no_net.solved.message, "--network=none") != null);
+    try testing.expectEqual(@as(u32, 0), fb.calls);
+
+    cli.stop();
+    _ = s.stop();
+}

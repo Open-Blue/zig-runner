@@ -1,6 +1,6 @@
 HTTP/1.1 200 OK
 Api-Version: 1.52
-Builder-Version: 1
+Builder-Version: 2
 Docker-Experimental: false
 Ostype: linux
 Server: zig-runner/0.0.0-recorded (linux)
@@ -10,12 +10,12 @@ Connection: keep-alive
 
 HTTP/1.1 501 Not Implemented
 Api-Version: 1.52
-Builder-Version: 1
+Builder-Version: 2
 Docker-Experimental: false
 Ostype: linux
 Server: zig-runner/0.0.0-recorded (linux)
 Content-Type: application/json
-Content-Length: 157
+Content-Length: 255
 Connection: keep-alive
 
-{"message":"BuildKit is not supported by zig-runner yet; DOCKER_BUILDKIT=0 is set for you, and docker buildx / docker/build-push-action need a later stage"}
+{"message":"not supported by zig-runner yet: a BuildKit builder container (buildx's docker-container driver, moby/buildkit); use the docker driver: driver: docker in docker/setup-buildx-action, or no setup-buildx-action step (docker buildx use default)"}
