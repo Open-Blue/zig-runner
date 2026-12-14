@@ -294,10 +294,13 @@ const TagRecord = struct { manifest: []const u8, top: []const u8, at: i64 };
 /// Null when the store has no secret and cannot be given one: its tags are then not remembered.
 pub fn tagPath(arena: Allocator, io: std.Io, store: Store, ref: registry.Ref, creds: ?registry.Credentials, platform: Platform) !?[]const u8 {
     const secret = (try storeSecret(arena, io, store)) orelse return null;
-    const name = if (creds) |cr|
-        try std.fmt.allocPrint(arena, "{f}\x00{d}:{s}\x00{s}", .{ ref, cr.username.len, cr.username, cr.password })
+    // An identity token is a credential of its own; without one the name is what it always was.
+    const name = if (creds == null)
+        try std.fmt.allocPrint(arena, "{f}\x00anonymous", .{ref})
+    else if (creds.?.identity_token.len > 0)
+        try std.fmt.allocPrint(arena, "{f}\x00{d}:{s}\x00\x00identity:{s}", .{ ref, creds.?.username.len, creds.?.username, creds.?.identity_token })
     else
-        try std.fmt.allocPrint(arena, "{f}\x00anonymous", .{ref});
+        try std.fmt.allocPrint(arena, "{f}\x00{d}:{s}\x00{s}", .{ ref, creds.?.username.len, creds.?.username, creds.?.password });
     var mac: [32]u8 = undefined;
     std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, name, &secret);
     return try std.fmt.allocPrint(arena, "{s}/oci/refs/tag-{s}.{s}", .{ store.root, &std.fmt.bytesToHex(mac, .lower), platform.name() });
