@@ -276,7 +276,7 @@ pub fn main(init: std.process.Init) !u8 {
     const wanted = try shardCount(init.environ_map);
     const part = try partOf(init.environ_map);
     const age_s = ageOf(init.environ_map);
-    sweepStale(arena, io, tmp_path, age_s);
+    sweepStale(arena, io, tmp_path, age_s, .all);
     const kept = tmpNames(arena, io, tmp_path);
     const listening = try std.mem.concat(arena, []const u8, &.{
         args[1..2], &.{"--listen=-"}, args[2..],
@@ -338,7 +338,7 @@ pub fn main(init: std.process.Init) !u8 {
     for (threads) |t| t.join();
     run.done.store(true, .release);
     watcher.join();
-    leakCheck(arena, &run, tmp_path, kept);
+    leakCheck(arena, &run, tmp_path, kept, .all);
 
     const failed = run.failed.load(.monotonic);
     const took = started.durationTo(Io.Clock.awake.now(io));
@@ -859,14 +859,14 @@ fn openDirAt(parent: linux.fd_t, name: [*:0]const u8) ?linux.fd_t {
 /// Directories an earlier run left, older than `age_s`, removed: a run killed in the middle (a
 /// timeout, the OOM killer) could not remove its own. Not one a process holds open (or may: see
 /// `heldOpen`): a long test of another run is no leftover.
-fn sweepStale(arena: std.mem.Allocator, io: Io, tmp_dir: []const u8, age_s: i64) void {
+fn sweepStale(arena: std.mem.Allocator, io: Io, tmp_dir: []const u8, age_s: i64, procs: Procs) void {
     var tmp = Io.Dir.cwd().openDir(io, tmp_dir, .{ .iterate = true }) catch return;
     defer tmp.close(io);
     const now_s = Io.Clock.real.now(io).toSeconds();
     for (tmpNames(arena, io, tmp_dir)) |name| {
         const st = tmp.statFile(io, name, .{ .follow_symlinks = false }) catch continue;
         if (now_s - st.mtime.toSeconds() < age_s) continue;
-        if (heldOpen(arena, io, tmp_dir, name) != .no) continue;
+        if (heldOpen(arena, io, tmp_dir, name, procs) != .no) continue;
         var found: Found = .{};
         const z = arena.dupeSentinel(u8, name, 0) catch continue;
         wipe(arena, io, tmp.handle, z, &found);
@@ -876,7 +876,7 @@ fn sweepStale(arena: std.mem.Allocator, io: Io, tmp_dir: []const u8, age_s: i64)
 
 /// What the run left in `.zig-cache/tmp` beyond what was there at its start (`kept`): reported, its
 /// owner among the tests that ran then named, and removed. The run fails.
-fn leakCheck(arena: std.mem.Allocator, run: *Run, tmp_dir: []const u8, kept: []const []const u8) void {
+fn leakCheck(arena: std.mem.Allocator, run: *Run, tmp_dir: []const u8, kept: []const []const u8, procs: Procs) void {
     const io = run.io;
     var tmp = Io.Dir.cwd().openDir(io, tmp_dir, .{ .iterate = true }) catch return;
     defer tmp.close(io);
@@ -886,7 +886,7 @@ fn leakCheck(arena: std.mem.Allocator, run: *Run, tmp_dir: []const u8, kept: []c
         // that may have (`heldOpen`: a test of another user, which /proc hides) is not this run's
         // to report either: whatever is new here was made after this run began, so nothing tells
         // whose it is. The check is then blind to that directory, which is said, not failed.
-        switch (heldOpen(arena, io, tmp_dir, name)) {
+        switch (heldOpen(arena, io, tmp_dir, name, procs)) {
             .yes => continue,
             .maybe => {
                 std.debug.print("test_shards: {s}/{s} is new, and a test of another user may hold it: not checked\n", .{ tmp_dir, name });
@@ -936,37 +936,58 @@ fn leakCheck(arena: std.mem.Allocator, run: *Run, tmp_dir: []const u8, kept: []c
 
 const Held = enum { no, yes, maybe };
 
+/// Whose open directories `heldOpen` looks at: every process's (a run), or only this one's (the
+/// tests here, whose answers must not depend on what else runs on the machine: a root job's tests
+/// beside them, which /proc hides, made every new directory `maybe`, and the leak and sweep tests
+/// failed on CI's Pi).
+const Procs = enum { all, this };
+
 /// Whether a process has `<tmp_dir>/<name>` open (or a directory in it): a test running, in
 /// another run that shares this directory. `maybe` when a process whose fds /proc hides from this
 /// one (another user's: a root container's tests) looks like a test run (`looksLikeTests`) and none
 /// that can be read holds it.
-fn heldOpen(arena: std.mem.Allocator, io: Io, tmp_dir: []const u8, name: []const u8) Held {
+fn heldOpen(arena: std.mem.Allocator, io: Io, tmp_dir: []const u8, name: []const u8, procs: Procs) Held {
     const needle = std.fmt.allocPrint(arena, "{s}/{s}", .{ tmp_dir, name }) catch return .yes;
+    if (procs == .this) return switch (holds(arena, io, "self", needle)) {
+        .yes => .yes,
+        .no, .hidden => .no,
+    };
     var proc = Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return .no;
     defer proc.close(io);
     var hidden = false;
     var pids = proc.iterate();
     while (pids.next(io) catch null) |p| {
         _ = std.fmt.parseInt(u32, p.name, 10) catch continue;
-        const fd_path = std.fmt.allocPrint(arena, "/proc/{s}/fd", .{p.name}) catch return .yes;
-        var fds = Io.Dir.cwd().openDir(io, fd_path, .{ .iterate = true }) catch |e| {
-            if (e == error.AccessDenied or e == error.PermissionDenied) {
-                const cmd_path = std.fmt.allocPrint(arena, "/proc/{s}/cmdline", .{p.name}) catch return .yes;
-                var buf: [4096]u8 = undefined;
-                const cmd = Io.Dir.cwd().readFile(io, cmd_path, &buf) catch continue;
-                if (looksLikeTests(cmd)) hidden = true;
-            }
-            continue;
-        };
-        defer fds.close(io);
-        var it = fds.iterate();
-        while (it.next(io) catch null) |e| {
-            var buf: [std.fs.max_path_bytes]u8 = undefined;
-            const n = fds.readLink(io, e.name, &buf) catch continue;
-            if (std.mem.indexOf(u8, buf[0..n], needle) != null) return .yes;
+        switch (holds(arena, io, p.name, needle)) {
+            .yes => return .yes,
+            .no => {},
+            .hidden => hidden = true,
         }
     }
     return if (hidden) .maybe else .no;
+}
+
+/// Whether the process `pid` (a directory of /proc) has a descriptor whose path holds `needle`;
+/// `hidden` when its descriptors cannot be read and it looks like a test run.
+fn holds(arena: std.mem.Allocator, io: Io, pid: []const u8, needle: []const u8) enum { yes, no, hidden } {
+    const fd_path = std.fmt.allocPrint(arena, "/proc/{s}/fd", .{pid}) catch return .yes;
+    var fds = Io.Dir.cwd().openDir(io, fd_path, .{ .iterate = true }) catch |e| {
+        if (e == error.AccessDenied or e == error.PermissionDenied) {
+            const cmd_path = std.fmt.allocPrint(arena, "/proc/{s}/cmdline", .{pid}) catch return .yes;
+            var buf: [4096]u8 = undefined;
+            const cmd = Io.Dir.cwd().readFile(io, cmd_path, &buf) catch return .no;
+            if (looksLikeTests(cmd)) return .hidden;
+        }
+        return .no;
+    };
+    defer fds.close(io);
+    var it = fds.iterate();
+    while (it.next(io) catch null) |e| {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = fds.readLink(io, e.name, &buf) catch continue;
+        if (std.mem.indexOf(u8, buf[0..n], needle) != null) return .yes;
+    }
+    return .no;
 }
 
 /// Whether a command line (NUL-separated arguments) is a test run: the shard runner, or a test
@@ -1035,14 +1056,14 @@ test "leakCheck flags a directory the tests left, names it, removes it, and fail
     try tmp.dir.createDir(std.testing.io, "leaked", .default_dir);
     try makeChain(tmp.dir.handle, "leaked-deep", 300);
     var run = try testRun(arena);
-    leakCheck(arena, &run, where, kept);
+    leakCheck(arena, &run, where, kept, .this);
     // The two new ones are leaks (with no test running when they were made); `kept` is not.
     try std.testing.expectEqual(@as(usize, 2), run.failed.load(.monotonic));
     try tmp.dir.access(std.testing.io, "kept", .{});
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "leaked", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "leaked-deep", .{}));
     // Nothing new, nothing reported.
-    leakCheck(arena, &run, where, tmpNames(arena, std.testing.io, where));
+    leakCheck(arena, &run, where, tmpNames(arena, std.testing.io, where), .this);
     try std.testing.expectEqual(@as(usize, 2), run.failed.load(.monotonic));
 }
 
@@ -1057,21 +1078,23 @@ test "heldOpen sees a directory a process has open, and sweepStale and leakCheck
     const kept = tmpNames(arena, io, where);
     try tmp.dir.createDir(io, "busy", .default_dir);
     try tmp.dir.createDir(io, "idle", .default_dir);
-    // This process holds `busy`; the answer for `idle` is no (or maybe, where a process hidden
-    // from this one looks like a test run: never yes).
+    // This process holds `busy`, found among all of them too; the answer for `idle` is no (among
+    // all, maybe where a process hidden from this one looks like a test run: never yes).
     var busy = try tmp.dir.openDir(io, "busy", .{});
-    try std.testing.expectEqual(Held.yes, heldOpen(arena, io, where, "busy"));
-    try std.testing.expect(heldOpen(arena, io, where, "idle") != .yes);
+    try std.testing.expectEqual(Held.yes, heldOpen(arena, io, where, "busy", .this));
+    try std.testing.expectEqual(Held.yes, heldOpen(arena, io, where, "busy", .all));
+    try std.testing.expectEqual(Held.no, heldOpen(arena, io, where, "idle", .this));
+    try std.testing.expect(heldOpen(arena, io, where, "idle", .all) != .yes);
     // Both are "old" at age 0, but the one held is left alone.
-    sweepStale(arena, io, where, 0);
+    sweepStale(arena, io, where, 0, .this);
     try tmp.dir.access(io, "busy", .{});
     var run = try testRun(arena);
-    leakCheck(arena, &run, where, kept);
+    leakCheck(arena, &run, where, kept, .this);
     try tmp.dir.access(io, "busy", .{});
     try std.testing.expectEqual(@as(usize, 0), run.failed.load(.monotonic));
     busy.close(io);
     // Closed, it is a leftover as any other.
-    sweepStale(arena, io, where, 0);
+    sweepStale(arena, io, where, 0, .this);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "busy", .{}));
 }
 
