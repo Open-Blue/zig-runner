@@ -220,6 +220,12 @@ kind (`unknown_issuer`, `name_mismatch`, `expired`, `certificate`, `alert`, `pro
   so `zig build` and the release give byte-identical binaries (CI's "Binaries (same as zig
   build)" compares them). Both arches, cross-built on either host. The only C compiler cargo needs
   (for ring) is `zig cc` (`zig-cc.sh`).
+- **Run by `zig build` only when its inputs change.** The script writes a dependency file for
+  `addZrNet` (the crate's sources from cargo's dep-info, `Cargo.toml`, `Cargo.lock`, the build
+  scripts), and Zig caches the step on those files' contents. Running it on every build, as before,
+  rewrote the archive with the same bytes but a new mtime, which Zig takes as a changed link input:
+  every `zig build` relinked the runner and recompiled the tests. The environment (`RUSTFLAGS`,
+  `CARGO_TARGET_DIR`) is not an input.
 - **`Cargo.lock` committed, `--locked` always.** No `cargo vendor`: cargo checks every crate
   against the lock's checksums. Dependabot proposes updates weekly.
 - **Toolchain without rustup.** `install-rust.sh` unpacks cargo, rustc and rust-std (the host and

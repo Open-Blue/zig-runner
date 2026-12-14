@@ -3,7 +3,7 @@
 # architecture, built with cargo and `zig cc` (zig-cc.sh) for the musl targets. runner/build.zig's
 # `addZrNet` runs this same script, and the release (build-binaries.sh) too, so the three agree.
 #
-#   build-zr-net.sh x86_64|aarch64 OUT.a [musl|gnu|tsan]
+#   build-zr-net.sh x86_64|aarch64 OUT.a [musl|gnu|tsan [DEPS]]
 #
 # musl, except for the ThreadSanitizer builds, whose runtime needs glibc (zig-test.sh): those take
 # `tsan`, the gnu target built with `-Zsanitizer=thread -Zbuild-std` by a pinned nightly
@@ -14,11 +14,17 @@
 # runner/rust/target (gitignored), so cargo's own cache serves every build on the machine; the
 # runner sets it for jobs of a trusted scope (RUNNER_CARGO_TARGET_CACHE), so a fresh checkout's
 # build does not start from nothing.
+#
+# DEPS, if given, is written as a Makefile dependency file naming every file the archive is built
+# from: the crate's sources as cargo's own dep-info lists them, Cargo.toml and Cargo.lock, and these
+# scripts. runner/build.zig passes one, so `zig build` runs this again only when one of them changes
+# (addZrNet).
 set -euo pipefail
 arch=${1:?usage: build-zr-net.sh ARCH OUT.a}
 out=$(realpath -m "${2:?usage: build-zr-net.sh ARCH OUT.a}")
 here=$(cd "$(dirname "$0")" && pwd)
 libc=${3:-musl}
+deps=${4:+$(realpath -m "$4")}
 case $libc in
 musl | gnu | tsan) ;;
 *)
@@ -28,7 +34,7 @@ musl | gnu | tsan) ;;
 esac
 # What this build was asked for cannot change under it: a script sourced below that assigns one of
 # these fails at once, naming it (install-rust.sh's own `arch` once replaced this one silently).
-readonly arch out libc
+readonly arch out libc deps
 # Said before anything is sourced, so the log has the request as it came, whatever follows.
 echo "build-zr-net.sh: asked for $arch ($libc), out $out" >&2
 # The pinned Rust, always: `tsan` the pinned nightly (install-rust-nightly.sh), the others
@@ -116,6 +122,20 @@ else
 fi
 mkdir -p "$(dirname "$out")"
 cp "$CARGO_TARGET_DIR/$triple/release/libzr_net.a" "$out"
+# Cargo's dep-info (libzr_net.d) has the crate's own sources, absolute, and not the registry's
+# crates, which Cargo.lock pins by checksum; the manifest, the lock and the scripts are added here.
+if [[ -n $deps ]]; then
+	{
+		cat "$CARGO_TARGET_DIR/$triple/release/libzr_net.d"
+		printf '\n%s:' "${out// /\\ }"
+		for input in "$PWD/zr-net/Cargo.toml" "$PWD/zr-net/Cargo.lock" \
+			"$here"/{build-zr-net,install-rust,install-rust-nightly,zig-cc-env,zig-cc,zig-cc-host,zig-ar}.sh; do
+			input=$(realpath "$input")
+			printf ' %s' "${input// /\\ }"
+		done
+		echo
+	} >"$deps"
+fi
 # The archive is for $arch, checked by the ELF machine of its first object (e_machine, at offset 18:
 # 62 x86_64, 183 aarch64): built for another, it fails here, by name, not as the link's hundreds of
 # "incompatible with" lines.
