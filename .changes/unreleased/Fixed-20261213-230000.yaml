@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A native image pull the registry refuses says the registry''s own error code and message (for example `HTTP 403 DENIED: requested access to the resource is denied`), not only the HTTP status. Under the hood, the image store gains a client that pushes a job''s built images to a registry, with real OCI digests; the Docker API''s `docker push` endpoint that will use it comes in a later release.'
+time: 2026-12-13T23:00:00.000000000-05:00
