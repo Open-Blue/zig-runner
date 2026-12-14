@@ -47,6 +47,25 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     b.step("run", "Run the runner").dependOn(&run_cmd.step);
 
+    // `zig build hotbench -Doptimize=ReleaseSafe -Dstrip`: the hot-path microbenchmarks
+    // (tools/hotbench.zig, tools/hotbench.sh), with the vendored C as the runner builds it.
+    const hotbench = b.addExecutable(.{
+        .name = "hotbench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/hotbench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .link_libc = false,
+        }),
+    });
+    inline for (.{ "expr", "yaml", "glob", "redact", "sha256", "c_alloc" }) |name|
+        hotbench.root_module.addAnonymousImport(name, .{ .root_source_file = b.path("src/" ++ name ++ ".zig") });
+    addLibzstd(hotbench.root_module);
+    addLibzlibng(hotbench.root_module, target.result.cpu.arch);
+    hotbench.pie = pie;
+    b.step("hotbench", "Build the hot-path microbenchmarks (tools/hotbench.zig)").dependOn(&b.addInstallArtifact(hotbench, .{}).step);
+
     // `zig build test -Dtest-filter='fuzz: YAML' --fuzz=100K`: one fuzz target at a time, as the
     // fuzz workflow runs them (.github/scripts/zig-fuzz.sh).
     const test_filters = b.option([]const []const u8, "test-filter", "Only the tests whose names contain this") orelse &.{};
