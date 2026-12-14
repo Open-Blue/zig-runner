@@ -83,10 +83,13 @@ here rather than repeat it. An optional `/v1.NN` prefix (1.24 to 1.52) comes bef
 | `GET` | `/containers/{id}/logs` | `docker logs` | 2 |
 | `GET` | `/containers/{id}/json` | `docker inspect` | 2 |
 | `DELETE` | `/containers/{id}` | `docker rm` | 2 |
+| `POST` | `/grpc` | `docker buildx build` (BuildKit's API, upgraded to h2c) | 5 |
+| `POST` | `/session` | the CLI's session for a build (upgraded to h2c) | 5 |
 
-Anything else gets HTTP 501 with `not supported by zig-runner yet: <METHOD> <path>`; BuildKit's
-`/grpc` and `/session`, `/build?version=2` and buildx's lookup of its builder's container get a
-hint to use the classic builder instead. Each stage below says what its endpoints do.
+Anything else gets HTTP 501 with `not supported by zig-runner yet: <METHOD> <path>`;
+`/build?version=2` gets a hint that BuildKit's builds come through `/grpc`, and buildx's
+`docker-container` builder (its container, its create and its `moby/buildkit` pull) one to use the
+`docker` driver. Each stage below says what its endpoints do.
 
 ## The stages
 
@@ -100,8 +103,10 @@ done, the endpoints are those of [What is served](#what-is-served).
 **What it does:**
 
 - Each job gets a socket in its own directory, bound into every step at `/var/run/docker.sock`.
-- `DOCKER_HOST` and `DOCKER_BUILDKIT=0` are set in each step; a workflow's own `env:` wins.
-- Anything not [served](#what-is-served) gets HTTP 501, BuildKit's endpoints with a hint.
+- `DOCKER_HOST` is set in each step (and `DOCKER_BUILDKIT=0`, until stage 5); a workflow's own
+  `env:` wins.
+- Anything not [served](#what-is-served) gets HTTP 501 with `not supported by zig-runner yet:
+  <METHOD> <path>`.
 
 **The server never hangs on a client:**
 
@@ -307,7 +312,7 @@ later choice.
 
 **What it shows:** multi-container wiring: names, networks and start order.
 
-### 5. BuildKit and buildx
+### 5. BuildKit and buildx (done for buildx's `docker` driver)
 
 **Endpoints:** `/session` and `/grpc`, which hijack the connection for HTTP/2 (h2c) and BuildKit's
 gRPC APIs. `docker/build-push-action` always uses buildx, so this is the stage that serves the
@@ -384,8 +389,9 @@ default builder uses buildx's `docker` driver: it talks to the daemon's socket, 
 | `LLBBridge/Ping` | the capabilities buildx checks |
 | `LLBBridge/Solve` (`dockerfile.v0`) | pulls the Dockerfile and context through the session's `DiffCopy`, builds with `dockerfile.zig`; answers a ref of its own, with the image config |
 | `LLBBridge/Return` | the result to export |
-| `Control/ListenBuildHistory` | `Unimplemented`: buildx probes for it, and skips provenance without it |
-| anything else (`Content/*`, `TraceService/Export`, ...) | `Unimplemented`, at once |
+| `Control/ListenBuildHistory` | the build's record (`EarlyExit` only): its image and its provenance blob |
+| `Content/Info`, `Content/Read` | the provenance blob, for `--metadata-file`'s `buildx.build.provenance` |
+| anything else (`TraceService/Export`, `Control/Prune`, ...) | `Unimplemented`, naming the method, at once |
 
 On `/session` the runner is the HTTP/2 and gRPC **client**: `DiffCopy` for the Dockerfile and the
 context, and `Auth/Credentials` for a push's or pull's credentials.
@@ -411,6 +417,66 @@ Stage 2 cannot run this, and should not: a privileged container, volumes, `exec`
 `buildkitd`, which needs nested user namespaces or privileges a step never has. The options are a
 decision for the user (recorded under the open questions).
 
+#### As built
+
+The code is `native/h2.zig` (HTTP/2 with HPACK, flow control and concurrent streams, server and
+client; gRPC's framing and statuses), `native/protobuf.zig` (a hand-written wire-format reader and
+writer: no generator, no `.proto` files), and `native/buildkit.zig` (the RPCs). `docker_api.zig`
+answers `POST /grpc` and `POST /session` with `101 Switching Protocols` and hands the connection
+to `buildkit.serveGrpc` or `buildkit.serveSession`. A request without `Upgrade: h2c` gets a 400; a
+session without its uuid header gets a 400.
+
+- **Sessions.** Each `/session` connection is registered under its uuid while it lasts. A
+  `Control/Solve` names its session; the gateway waits for it (30 s at most), then calls it as a
+  gRPC client.
+- **The files.** `FileSync/DiffCopy` fetches the Dockerfile (and `<Dockerfile>.dockerignore`,
+  else the context's `.dockerignore`), then the context, with the ignore patterns sent as
+  `exclude-patterns` so the client never sends what is excluded. The context is written to a tar in
+  the job's scratch directory and unpacked as the classic `/build`'s is, then built by
+  `dockerfile.zig` through the same `Builder` as `POST /build`. Each `RUN` becomes a vertex in
+  `Control/Status`, its output that vertex's logs.
+- **The export.** The `moby` exporter's `name` (the tags, per job as always), `push=true` and
+  `unpack=true`. A push goes through stage 3's client with the session's `Auth/Credentials`.
+  The answer has `containerimage.digest`, `containerimage.config.digest`, `image.name` and, for a
+  push, `containerimage.descriptor`: what buildx writes to `--iidfile` and `--metadata-file`.
+- **Provenance**, as BuildKit's `mode=min` makes it (buildx's default, `mode=min,inline-only=true`):
+  an SLSA v0.2 predicate with the builder id, `buildType` `https://mobyproject.org/buildkit@v1`,
+  the materials (each base image's `pkg:docker/...` purl and its digest), the invocation (the
+  Dockerfile's name, the frontend, `build-arg:*`, `label:*`, `target`, the platform) and the
+  build's id and times. Build args appear in it, as they do in Docker's; secrets never do (none
+  reach the runner). A test compares it, field for field, with the real daemon's for the same
+  build (`testdata/buildkit/provenance-docker-29.1.3.json`).
+  - On a push, the tag names an OCI image index: the image's manifest and an attestation manifest
+    (platform `unknown/unknown`, one in-toto statement layer, the annotations
+    `vnd.docker.reference.digest` and `vnd.docker.reference.type: attestation-manifest`), as
+    Docker pushes it. buildx reports the index's digest.
+  - On `--load`, the job's image holds the predicate, and `ListenBuildHistory` and `Content/Read`
+    serve it for `--metadata-file`. The image's ID is the runner's own, with the predicate in its
+    hash: a containerd-store Docker reports its index's digest instead.
+- **docker build** now runs buildx too: `DOCKER_BUILDKIT=0` is no longer set in a step.
+  `DOCKER_BUILDKIT=0 docker build` still reaches the classic `POST /build`.
+
+**Carried out or refused.** What the runner cannot honour fails the build with a gRPC error
+naming it, at once, never silently does less:
+
+- provenance `mode=max` (`build-push-action` asks for it for public repositories: set
+  `provenance: mode=min` or `false`), provenance versions other than v0.2, SBOMs and other
+  attestations;
+- `--cache-from` and `--cache-to` (buildx itself drops `type=gha` and `type=s3` entries, since the
+  runner does not advertise them), and `--no-cache-filter`;
+- `--pull`, a platform other than the machine's, several platforms, `--network` other than the
+  default, `--add-host`, `--ulimit`, `--cgroup-parent`, `--shm-size`, named contexts
+  (`--build-context`), and frontend options it does not know;
+- exporters other than `moby` (`--output type=local`, `type=tar`, `type=oci`, ...), more than one,
+  and `moby` options other than `name`, `push` and `unpack`;
+- an LLB definition sent by the client (`Control/Solve` with a definition, `docker buildx bake`
+  with non-Dockerfile targets) and frontends other than `dockerfile.v0`.
+
+**Not covered yet:** credentials for a private base image in a buildx build (the session's
+`Auth/FetchToken` is not called), `--secret` and `--ssh` mounts, the history API without
+`EarlyExit` (`docker buildx history`), and `followpaths` (the whole context, less what is
+excluded, is sent).
+
 **Served by:** the same builder, behind BuildKit's protocol. The head start is in git history:
 `engine.zig`'s `h2` part (a server that answered the Dagger engine's health checks) and
 `hpack.zig`, an HPACK decoder (RFC 7541) with a fuzz target and a differential test, removed in
@@ -424,7 +490,9 @@ than run by the client; and a build's progress as a stream of vertexes.
 
 ## Decisions carried from #448, updated for native-only
 
-1. **The classic `/build` comes first.** buildx gets a clear 501 with a hint until stage 5.
+1. **The classic `/build` came first.** buildx got a clear 501 with a hint until stage 5; now
+   `docker build` runs buildx, as with Docker's own daemon, and the classic builder is
+   `DOCKER_BUILDKIT=0`'s.
 2. **No fallback.** Before #727, a job whose steps needed more Docker than native had went to
    Dagger. There is no Dagger now. With the API off, a step's `docker` fails as it would on a
    machine with no daemon. With it on, an endpoint not built yet answers 501, naming what is
@@ -460,7 +528,8 @@ Every endpoint that builds or starts a container gives a step more reach. The ru
 - **A real `docker` on a native job in CI**, including the overlayfs and arm64 jobs.
 - **Negative tests:**
   - an endpoint not built yet answers within a second;
-  - BuildKit gets its hint;
+  - an RPC not served answers a gRPC `Unimplemented` naming it within a second;
+  - buildx's `docker-container` builder gets its hint;
   - a build argument never reaches the log;
   - an untrusted job never sees a trusted job's tag.
 - **The Dockerfile oracle** (`runner/tools/dockerfile_oracle`), run through the API path as well as
@@ -468,8 +537,8 @@ Every endpoint that builds or starts a container gives a step more reach. The ru
 
 ## Open questions
 
-- **buildx's `docker-container` driver** (stage 5). `setup-buildx-action` uses it by default.
-  Either workflows set `driver: docker` (a clear error at `buildx create` says so), or the API
+- **buildx's `docker-container` driver** (stage 5b). `setup-buildx-action` uses it by default.
+  For now its builder container is refused with a hint naming `driver: docker`. Next, the API
   stands in for the builder's container: it recognises `moby/buildkit` containers named
   `buildx_buildkit_*`, runs none, answers `buildctl debug workers`, connects `buildctl dial-stdio`
   to its own BuildKit server, and serves `Control/Session`'s tunnel and `/images/load`.

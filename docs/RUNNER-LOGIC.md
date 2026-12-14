@@ -791,7 +791,7 @@ flowchart LR
     DA["Docker actions"] --> Pb{"image or<br/>Dockerfile?"}
     Pb -->|"image"| Pull["pull"]
     Pb -->|"Dockerfile"| Bld["dockerfile.build<br/>each instruction<br/>keyed and stored"]
-    Api["Docker API<br/>a socket per job"] --> Ans["docker_api.endpoints<br/>(docker-api.md,<br/>What is served);<br/>the rest 501"]
+    Api["Docker API<br/>a socket per job"] --> Ans["docker_api.endpoints<br/>(docker-api.md,<br/>What is served);<br/>BuildKit over h2c;<br/>the rest 501"]
     Ans -->|"POST /build"| AB["api_build.Builds<br/>one build at a time,<br/>stopped with its step"]
     AB --> Bld
     Ans -->|"create, start"| AR["api_run.Runs<br/>a sandbox per container,<br/>killed with the job"]
@@ -863,5 +863,5 @@ socket.
 | Native: store and eviction | `native/Store.zig`, `native/evict.zig`, `native/reaper.zig`, `native/collector.zig`, `native/volumes.zig` |
 | Native: images | `native/oci/`, `native/images.zig`, `native/dockerfile.zig`, `native/docker_action.zig` |
 | Native: network | `native/net.zig`, `native/nft.zig`, `native/forward.zig`, `native/publish.zig`, `native/dns_probe.zig` |
-| Native: services, Docker API | `native/services.zig`, `native/health.zig`, `native/docker_api.zig`, `native/api_build.zig`, `native/docker_images.zig`, `native/docker_containers.zig`, `native/api_run.zig` |
+| Native: services, Docker API | `native/services.zig`, `native/health.zig`, `native/docker_api.zig`, `native/api_build.zig`, `native/docker_images.zig`, `native/docker_containers.zig`, `native/api_run.zig`, `native/buildkit.zig`, `native/h2.zig`, `native/protobuf.zig` |
 | Network library | `net_client.zig`, `zr_net.zig`, `tls_stream.zig`, `runner/rust/zr-net` |
