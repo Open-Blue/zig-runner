@@ -86,7 +86,10 @@ skipped, and the fix for one that failed. A check's own output is hidden unless 
 Two runners show this, both from `checks.sh`:
 
 - **[lefthook](https://github.com/evilmartians/lefthook)**, when Go is installed: built once, pinned
-  (v2.3.2), into `~/.cache/zig-runner-hooks`. Its config, [`.githooks/lefthook.yml`](.githooks/lefthook.yml),
+  (v2.3.2), into `~/.cache/zig-runner-hooks`, with one patch of ours
+  ([`.githooks/lib/lefthook-elapsed.patch`](.githooks/lib/lefthook-elapsed.patch)): its spinner
+  shows how long each running check has taken, once it has taken 5 s. Bumping lefthook means
+  checking that the patch still applies. Its config, [`.githooks/lefthook.yml`](.githooks/lefthook.yml),
   is written from `checks.sh` by `.githooks/lib/gen-lefthook.sh` (pre-push fails when it is stale).
   The hooks hand their checks to lefthook; don't `lefthook install`. A `lefthook-local.yml` at the
   repository's root (git ignores it) changes things for you alone, such as leaving the slow checks
