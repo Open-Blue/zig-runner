@@ -573,15 +573,22 @@ pub const PushRegistry = struct {
             const reference = path[at + "/manifests/".len ..];
             if (std.mem.eql(u8, method, "PUT")) {
                 _ = s.manifests_put.fetchAdd(1, .acq_rel);
-                // Every blob it names must be in the repository.
+                // Every blob it names must be in the repository; every manifest an index names, too.
                 const Desc = struct { digest: []const u8 };
-                const Doc = struct { config: Desc, layers: []const Desc };
-                const doc = std.json.parseFromSliceLeaky(Doc, a, body, .{ .ignore_unknown_fields = true }) catch
-                    return respondPush(out, "400 Bad Request", "", "application/json", "{\"errors\":[{\"code\":\"MANIFEST_INVALID\",\"message\":\"manifest invalid\"}]}", false);
-                for ([_][]const Desc{ &.{doc.config}, doc.layers }) |list| for (list) |d| {
-                    if (s.blobs.get(try std.fmt.allocPrint(a, "{s} {s}", .{ repo, d.digest })) == null)
-                        return respondPush(out, "400 Bad Request", "", "application/json", "{\"errors\":[{\"code\":\"MANIFEST_BLOB_UNKNOWN\",\"message\":\"blob unknown to registry\"}]}", false);
-                };
+                const invalid = "{\"errors\":[{\"code\":\"MANIFEST_INVALID\",\"message\":\"manifest invalid\"}]}";
+                const Index = struct { manifests: []const Desc };
+                if (std.json.parseFromSliceLeaky(Index, a, body, .{ .ignore_unknown_fields = true })) |index| {
+                    for (index.manifests) |d| if (s.manifests.get(try std.fmt.allocPrint(a, "{s} {s}", .{ repo, d.digest })) == null)
+                        return respondPush(out, "400 Bad Request", "", "application/json", "{\"errors\":[{\"code\":\"MANIFEST_UNKNOWN\",\"message\":\"manifest unknown\"}]}", false);
+                } else |_| {
+                    const Doc = struct { config: Desc, layers: []const Desc };
+                    const doc = std.json.parseFromSliceLeaky(Doc, a, body, .{ .ignore_unknown_fields = true }) catch
+                        return respondPush(out, "400 Bad Request", "", "application/json", invalid, false);
+                    for ([_][]const Desc{ &.{doc.config}, doc.layers }) |list| for (list) |d| {
+                        if (s.blobs.get(try std.fmt.allocPrint(a, "{s} {s}", .{ repo, d.digest })) == null)
+                            return respondPush(out, "400 Bad Request", "", "application/json", "{\"errors\":[{\"code\":\"MANIFEST_BLOB_UNKNOWN\",\"message\":\"blob unknown to registry\"}]}", false);
+                    };
+                }
                 const digest = try digestOf(m, body);
                 const kept = try m.dupe(u8, body);
                 try s.manifests.put(m, try std.fmt.allocPrint(m, "{s} {s}", .{ repo, reference }), kept);

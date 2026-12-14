@@ -47,6 +47,10 @@ pub const Image = struct {
     config: docker_images.Config,
     /// When it was built, in milliseconds since the epoch.
     created_ms: i64,
+    /// Its SLSA provenance predicate (`docker_images.Image.provenance`): with one, the tag names an
+    /// image index of the image's manifest and an attestation manifest holding the predicate in an
+    /// in-toto statement, as BuildKit's image exporter pushes it; without, the image's manifest.
+    provenance: ?[]const u8 = null,
 };
 
 pub const Request = struct {
@@ -142,13 +146,108 @@ pub fn push(arena: Allocator, gpa: Allocator, io: std.Io, store: Store, img: Ima
         .media_type = registry.oci_config,
         .bytes = config,
     };
-    return c.pushImage(layers.items, config_blob, .{ .chunk_bytes = req.chunk_bytes, .progress = req.progress }) catch |e| {
+    const o: registry.PushOptions = .{ .chunk_bytes = req.chunk_bytes, .progress = req.progress };
+    const pushed = if (img.provenance) |predicate|
+        pushAttested(arena, &c, layers.items, config_blob, platform, predicate, o)
+    else
+        c.pushImage(layers.items, config_blob, o);
+    return pushed catch |e| {
         // A cancel is the job's stop, not a push that failed: nothing is said of it.
         if (e == error.Canceled) return e;
         // What the registry said, else what failed.
         why.* = if (c.why.len > 0) c.why else try std.fmt.allocPrint(arena, "{f}: {s}", .{ ref, @errorName(e) });
         return e;
     };
+}
+
+pub const in_toto = "application/vnd.in-toto+json";
+pub const oci_index = "application/vnd.oci.image.index.v1+json";
+pub const slsa_v02 = "https://slsa.dev/provenance/v0.2";
+
+/// The image, then its provenance, as BuildKit's image exporter pushes them with
+/// `attest:provenance`: the image's manifest and an attestation manifest by their digests, and an
+/// image index of both at the tag. The attestation manifest (platform `unknown/unknown`, as
+/// Docker's) has one layer, an in-toto statement whose subject is the image's manifest.
+fn pushAttested(
+    arena: Allocator,
+    c: *registry.Client,
+    layers: []const registry.Blob,
+    config: registry.Blob,
+    platform: image.Platform,
+    predicate: []const u8,
+    o: registry.PushOptions,
+) !registry.Pushed {
+    if (c.ref.digest != null) {
+        c.why = try std.fmt.allocPrint(arena, "{f}: a push names a tag, not a digest", .{c.ref});
+        return error.InvalidImageReference;
+    }
+    for (layers) |l| try c.pushBlob(l, o);
+    try c.pushBlob(config, .{ .chunk_bytes = o.chunk_bytes });
+    const manifest = try registry.manifestOf(arena, config, layers);
+    const image_digest = try registry.digestOf(arena, manifest);
+    try c.putManifest(image_digest, registry.oci_manifest, manifest, image_digest);
+
+    const statement = try statementOf(arena, c.ref, platform, image_digest, predicate);
+    const statement_blob: registry.Blob = .{
+        .digest = try registry.digestOf(arena, statement),
+        .size = statement.len,
+        .media_type = in_toto,
+        .bytes = statement,
+    };
+    const att_config_bytes = try std.fmt.allocPrint(arena, "{{\"architecture\":\"unknown\",\"os\":\"unknown\"," ++
+        "\"config\":{{}},\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"{s}\"]}}}}", .{statement_blob.digest});
+    const att_config: registry.Blob = .{
+        .digest = try registry.digestOf(arena, att_config_bytes),
+        .size = att_config_bytes.len,
+        .media_type = registry.oci_config,
+        .bytes = att_config_bytes,
+    };
+    try c.pushBlob(statement_blob, .{ .chunk_bytes = o.chunk_bytes });
+    try c.pushBlob(att_config, .{ .chunk_bytes = o.chunk_bytes });
+    const att = try std.fmt.allocPrint(arena, "{{\"schemaVersion\":2,\"mediaType\":\"{s}\"," ++
+        "\"config\":{{\"mediaType\":\"{s}\",\"digest\":\"{s}\",\"size\":{d}}}," ++
+        "\"layers\":[{{\"mediaType\":\"{s}\",\"digest\":\"{s}\",\"size\":{d}," ++
+        "\"annotations\":{{\"in-toto.io/predicate-type\":\"{s}\"}}}}]}}", .{
+        registry.oci_manifest, registry.oci_config,   att_config.digest,   att_config.size,
+        in_toto,               statement_blob.digest, statement_blob.size, slsa_v02,
+    });
+    const att_digest = try registry.digestOf(arena, att);
+    try c.putManifest(att_digest, registry.oci_manifest, att, att_digest);
+
+    const variant = if (platform.variant) |v| try std.fmt.allocPrint(arena, ",\"variant\":\"{s}\"", .{v}) else "";
+    const index = try std.fmt.allocPrint(arena, "{{\"schemaVersion\":2,\"mediaType\":\"{s}\",\"manifests\":[" ++
+        "{{\"mediaType\":\"{s}\",\"digest\":\"{s}\",\"size\":{d}," ++
+        "\"platform\":{{\"architecture\":\"{s}\",\"os\":\"linux\"{s}}}}}," ++
+        "{{\"mediaType\":\"{s}\",\"digest\":\"{s}\",\"size\":{d}," ++
+        "\"annotations\":{{\"vnd.docker.reference.digest\":\"{s}\",\"vnd.docker.reference.type\":\"attestation-manifest\"}}," ++
+        "\"platform\":{{\"architecture\":\"unknown\",\"os\":\"unknown\"}}}}]}}", .{
+        oci_index,
+        registry.oci_manifest,
+        image_digest,
+        manifest.len,
+        platform.architecture,
+        variant,
+        registry.oci_manifest,
+        att_digest,
+        att.len,
+        image_digest,
+    });
+    const index_digest = try registry.digestOf(arena, index);
+    try c.putManifest(c.ref.tag, oci_index, index, index_digest);
+    return .{ .digest = index_digest, .size = index.len };
+}
+
+/// The in-toto statement of `predicate` (SLSA v0.2 provenance) about the image manifest
+/// `subject`: named as BuildKit names it, `pkg:docker/<repository>@<tag>?platform=...`.
+pub fn statementOf(arena: Allocator, ref: registry.Ref, platform: image.Platform, subject: []const u8, predicate: []const u8) ![]const u8 {
+    const name = try std.fmt.allocPrint(arena, "pkg:docker/{s}/{s}@{s}?platform=linux%2F{s}", .{
+        ref.registry, ref.repository, ref.tag, platform.architecture,
+    });
+    const hex = std.mem.cutPrefix(u8, subject, "sha256:") orelse subject;
+    return std.fmt.allocPrint(arena, "{{\"_type\":\"https://in-toto.io/Statement/v0.1\",\"predicateType\":\"{s}\"," ++
+        "\"subject\":[{{\"name\":{f},\"digest\":{{\"sha256\":\"{s}\"}}}}],\"predicate\":{s}}}", .{
+        slsa_v02, std.json.fmt(name, .{}), hex, predicate,
+    });
 }
 
 /// A layer as a blob: its descriptor, and the digest of its tar (the config's diff id).
@@ -669,7 +768,7 @@ const Tar = struct {
 
 /// `value` in octal, zero-padded to fill `field` but its last byte, a NUL. The callers keep it
 /// within the field.
-fn octal(field: []u8, value: u64) void {
+pub fn octal(field: []u8, value: u64) void {
     var buf: [24]u8 = undefined;
     const digits = std.fmt.bufPrint(&buf, "{o}", .{value}) catch return;
     const width = field.len - 1;
@@ -680,7 +779,7 @@ fn octal(field: []u8, value: u64) void {
 }
 
 /// `<length> <key>=<value>\n`, the length counting itself.
-fn paxRecord(w: *std.Io.Writer, key: []const u8, value: []const u8) !void {
+pub fn paxRecord(w: *std.Io.Writer, key: []const u8, value: []const u8) !void {
     const rest = 1 + key.len + 1 + value.len + 1;
     var len = rest + 1;
     while (std.math.log10_int(len) + 1 + rest != len) len = std.math.log10_int(len) + 1 + rest;
@@ -959,6 +1058,68 @@ test "native oci push: a built image on a flattened base goes up and comes back 
         .created_ms = 1_700_000_000_000,
     }, .{ .target = target, .ids = ownIds() }, &why);
     try testing.expectEqual(sessions, server.sessions.load(.acquire));
+}
+
+test "native oci push: with a provenance, the tag names an index of the image and its attestation, as BuildKit pushes them" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store: Store = .{ .root = try std.fmt.allocPrint(arena, "{s}/store", .{base}) };
+    const b = try layerDir(arena, base, "base");
+    try b.file("hello", "hi\n");
+
+    var server: testregistry.PushRegistry = .{};
+    try server.start();
+    defer server.stop();
+    const target = try server.image(arena, "test/app:v1");
+    const predicate = "{\"builder\":{\"id\":\"\"},\"buildType\":\"https://mobyproject.org/buildkit@v1\"}";
+    var why: []const u8 = "";
+    const pushed = try push(arena, testing.allocator, io, store, .{
+        .lowers = &.{b.root},
+        .config = .{ .cmd = &.{"/hello"} },
+        .created_ms = 1_700_000_000_000,
+        .provenance = predicate,
+    }, .{ .target = target, .ids = ownIds() }, &why);
+    const index = (try server.manifest(arena, "test/app", "v1")).?;
+    try testing.expectEqualStrings(try registry.digestOf(arena, index), pushed.digest);
+    const Desc = struct {
+        mediaType: []const u8,
+        digest: []const u8,
+        annotations: ?std.json.ArrayHashMap([]const u8) = null,
+        platform: struct { architecture: []const u8, os: []const u8 },
+    };
+    const doc = try std.json.parseFromSliceLeaky(struct { mediaType: []const u8, manifests: []const Desc }, arena, index, .{ .ignore_unknown_fields = true });
+    try testing.expectEqualStrings(oci_index, doc.mediaType);
+    try testing.expectEqual(@as(usize, 2), doc.manifests.len);
+    const img = doc.manifests[0];
+    const att = doc.manifests[1];
+    try testing.expectEqualStrings("linux", img.platform.os);
+    try testing.expectEqualStrings("unknown", att.platform.os);
+    try testing.expectEqualStrings("attestation-manifest", att.annotations.?.map.get("vnd.docker.reference.type").?);
+    try testing.expectEqualStrings(img.digest, att.annotations.?.map.get("vnd.docker.reference.digest").?);
+    // The attestation's one layer: the statement, about the image's manifest, holding the predicate.
+    const att_manifest = (try server.manifest(arena, "test/app", att.digest)).?;
+    const M = struct { layers: []const struct { mediaType: []const u8, digest: []const u8, annotations: std.json.ArrayHashMap([]const u8) } };
+    const m = try std.json.parseFromSliceLeaky(M, arena, att_manifest, .{ .ignore_unknown_fields = true });
+    try testing.expectEqualStrings(in_toto, m.layers[0].mediaType);
+    try testing.expectEqualStrings(slsa_v02, m.layers[0].annotations.map.get("in-toto.io/predicate-type").?);
+    const statement = (try server.blob(arena, "test/app", m.layers[0].digest)).?;
+    const S = struct {
+        predicateType: []const u8,
+        subject: []const struct { name: []const u8, digest: struct { sha256: []const u8 } },
+        predicate: struct { buildType: []const u8 },
+    };
+    const st = try std.json.parseFromSliceLeaky(S, arena, statement, .{ .ignore_unknown_fields = true });
+    try testing.expectEqualStrings(slsa_v02, st.predicateType);
+    try testing.expectEqualStrings(img.digest["sha256:".len..], st.subject[0].digest.sha256);
+    try testing.expect(std.mem.startsWith(u8, st.subject[0].name, "pkg:docker/"));
+    try testing.expectEqualStrings("https://mobyproject.org/buildkit@v1", st.predicate.buildType);
+    // The image's own manifest, by its digest, is the one a pull of linux takes.
+    try testing.expect((try server.manifest(arena, "test/app", img.digest)) != null);
 }
 
 test "native oci push: a pulled base goes as the blobs it was pulled as, mounted from its repository when the store has lost them" {

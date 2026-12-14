@@ -83,6 +83,7 @@ pub const Runs = struct {
             .lowers = req.image.lowers,
             .config = req.image.config,
             .created_ms = req.image.created_ms,
+            .provenance = req.image.provenance,
         }, .{
             .target = req.target,
             .creds = req.creds,

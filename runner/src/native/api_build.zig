@@ -115,6 +115,7 @@ pub const Builds = struct {
         const args = try a.alloc(dockerfile.Var, req.args.len);
         for (req.args, args) |from, *to| to.* = .{ .name = from.name, .value = from.value };
         var out: Said = .{ .progress = progress };
+        var materials: std.ArrayList(docker_images.Material) = .empty;
         const built = try docker_action.buildImageWith(b, .{
             .dir = req.context,
             .context = "",
@@ -129,6 +130,7 @@ pub const Builds = struct {
                 break :labels ls;
             },
             .dockerfile_text = req.dockerfile_text,
+            .materials = &materials,
             .api = .{
                 .running = &x.running,
                 .binds = try bindsOf(a, b),
@@ -142,9 +144,13 @@ pub const Builds = struct {
         // Into the request's arena before the build's goes: the server keeps what it needs.
         return switch (built) {
             .failed => |why| .{ .failed = if (x.running.wasStopped(x.io)) ended else try a.dupe(u8, why) },
-            .image => |img| .{
-                .image = try imageOf(a, img.lowers, img.config, img.base, realMs()),
-            },
+            .image => |img| .{ .image = blk: {
+                var image = try imageOf(a, img.lowers, img.config, img.base, realMs());
+                const ms = try a.alloc(docker_images.Material, materials.items.len);
+                for (materials.items, ms) |m, *o| o.* = .{ .ref = try a.dupe(u8, m.ref), .digest = try a.dupe(u8, m.digest) };
+                image.materials = ms;
+                break :blk image;
+            } },
         };
     }
 };

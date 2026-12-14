@@ -429,6 +429,9 @@ const Planning = struct {
     /// The context to read the sources' content from; null when `digests` is not wanted.
     context: ?*layer_view.View,
     digests: bool,
+    /// Where the images the build starts from are recorded (`BuildOptions.materials`).
+    materials: ?*std.ArrayList(docker_images.Material) = null,
+    materials_arena: Allocator = undefined,
     bases_iface: dockerfile.Bases = .{ .resolveFn = resolve },
     context_iface: dockerfile.Context = .{ .digestFn = digest, .fetchFn = fetch },
 
@@ -448,15 +451,28 @@ const Planning = struct {
             why.* = stopped_why;
             return null;
         }
-        if (p.index) |x| if (try jobImage(arena, x, ref)) |i| return i;
+        if (p.index) |x| if (try jobImage(arena, x, ref)) |i| {
+            try p.material(ref, i.id);
+            return i;
+        };
         // In the job's arena: a pull's lock is the job's (`Backend.held`), and so is the store's state.
         switch (try find(b.arena, b.gpa, b.io, b.images_dir, b.store_cfg.root, ref, b.image_tag_ttl_s, &b.held)) {
-            .image => |i| return .{ .config = i, .id = if (p.digests) try baseId(arena, b.io, i) else "" },
+            .image => |i| {
+                try p.material(ref, i.digest orelse "");
+                return .{ .config = i, .id = if (p.digests) try baseId(arena, b.io, i) else "" };
+            },
             .missing => |w| {
                 why.* = w;
                 return null;
             },
         }
+    }
+
+    /// `ref` recorded as one of the build's materials, once, when they are asked for.
+    fn material(p: *Planning, ref: []const u8, pulled_as: []const u8) !void {
+        const list = p.materials orelse return;
+        for (list.items) |m| if (std.mem.eql(u8, m.ref, ref)) return;
+        try list.append(p.materials_arena, .{ .ref = try p.materials_arena.dupe(u8, ref), .digest = try p.materials_arena.dupe(u8, pulled_as) });
     }
 
     fn ctx(p: *Planning) *dockerfile.Context {
@@ -675,6 +691,8 @@ fn planText(b: *Backend, text: []const u8, context: ?*layer_view.View, o: BuildO
         .digests = digests,
         .index = if (o.api) |api| api.images else null,
         .stop = if (o.api) |api| api.stop else null,
+        .materials = if (digests) o.materials else null,
+        .materials_arena = arena,
     };
     const p = switch (try dockerfile.planTarget(arena, ins, planning.bases(), o.build_args, planning.ctx(), o.target)) {
         .ok => |p| p,
@@ -751,6 +769,9 @@ pub const BuildOptions = struct {
     /// directory of its own); the context then arrived without what its ignore files leave out
     /// (the client applied them), so none is read from it here.
     dockerfile_text: ?[]const u8 = null,
+    /// Where the images the build starts from are recorded, as they are resolved (a provenance's
+    /// materials), in the build's arena; null for none.
+    materials: ?*std.ArrayList(docker_images.Material) = null,
     /// A build the job's Docker API asked for during a step (`api_build.zig`); null for a Docker
     /// action's, which the job thread runs between steps.
     api: ?Api = null,
