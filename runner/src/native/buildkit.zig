@@ -82,14 +82,18 @@ pub const Hub = struct {
         h.cond.broadcast(io);
     }
 
-    /// Waits on `cond` (with `mu` held) until `deadline` (`nowMs`).
-    fn waitUntil(h: *Hub, io: std.Io, deadline: u64) void {
+    /// Waits on `cond` (with `mu` held) until `deadline` (`nowMs`), or a cancel of the waiting
+    /// task's.
+    fn waitUntil(h: *Hub, io: std.Io, deadline: u64) error{Canceled}!void {
         const now = nowMs();
         if (now >= deadline) return;
         h.cond.waitTimeout(io, &h.mu, .{ .duration = .{
             .raw = .fromMilliseconds(@intCast(@min(deadline - now, 60_000))),
             .clock = .awake,
-        } }) catch {};
+        } }) catch |e| switch (e) {
+            error.Timeout => {},
+            error.Canceled => return error.Canceled,
+        };
     }
 };
 
@@ -217,7 +221,7 @@ fn registerSession(s: *Server, conn: *h2.Conn, head: SessionHead) !*Session {
 
 /// The session `uuid`, its connection held (`acquireUser`) for the caller to release, once it has
 /// come; null if it has not within `join_ms` or `caller` has gone.
-fn sessionFor(s: *Server, caller: *h2.Conn, uuid: []const u8) ?*Session {
+fn sessionFor(s: *Server, caller: *h2.Conn, uuid: []const u8) error{Canceled}!?*Session {
     const h = &s.buildkit;
     const deadline = nowMs() + join_ms;
     h.lock(s.io);
@@ -229,7 +233,7 @@ fn sessionFor(s: *Server, caller: *h2.Conn, uuid: []const u8) ?*Session {
             return x;
         };
         if (caller.isClosed() or nowMs() >= deadline) return null;
-        h.waitUntil(s.io, deadline);
+        try h.waitUntil(s.io, deadline);
     }
 }
 
@@ -409,7 +413,7 @@ fn diffCopy(
     try h2.writeMessage(st, fin.bytesWritten(), true);
     while (true) {
         const raw = h2.readMessage(st, a, h2.max_message) catch |e| switch (e) {
-            error.Closed, error.Reset, error.Timeout, error.OutOfMemory => |x| return x,
+            error.Closed, error.Reset, error.Timeout, error.Canceled, error.OutOfMemory => |x| return x,
             else => return fail(a, why, "the client's answer to {s} is malformed", .{dir_name}),
         };
         if (raw == null) break;
@@ -441,7 +445,7 @@ const Received = struct {
 
 fn nextPacket(a: Allocator, st: *h2.Stream, why: *[]const u8) FetchError!Received {
     const maybe = h2.readMessage(st, a, h2.max_message) catch |e| switch (e) {
-        error.Closed, error.Reset, error.Timeout, error.OutOfMemory => |x| return x,
+        error.Closed, error.Reset, error.Timeout, error.Canceled, error.OutOfMemory => |x| return x,
         else => return fail(a, why, "the client's files came malformed", .{}),
     };
     const raw = maybe orelse {
@@ -647,14 +651,14 @@ fn release(s: *Server, b: *Build) void {
 
 /// Waits until `Control/Solve` has said what `b` is; false if it has not in `join_ms`, or `caller`
 /// went.
-fn waitSolving(s: *Server, b: *Build, caller: *h2.Conn) bool {
+fn waitSolving(s: *Server, b: *Build, caller: *h2.Conn) error{Canceled}!bool {
     const h = &s.buildkit;
     const deadline = nowMs() + join_ms;
     h.lock(s.io);
     defer h.unlock(s.io);
     while (!b.solving) {
         if (caller.isClosed() or nowMs() >= deadline) return false;
-        h.waitUntil(s.io, deadline);
+        try h.waitUntil(s.io, deadline);
     }
     return true;
 }
@@ -822,7 +826,7 @@ const Call = struct {
     /// The call's one request message (an empty one when none came).
     fn request(c: *Call) ![]const u8 {
         const m = h2.readMessage(c.st, c.a, h2.max_message) catch |e| switch (e) {
-            error.Closed, error.Reset, error.Timeout, error.OutOfMemory => |x| return x,
+            error.Closed, error.Reset, error.Timeout, error.Canceled, error.OutOfMemory => |x| return x,
             else => return error.BadRequest,
         };
         return m orelse "";
@@ -836,6 +840,11 @@ const Call = struct {
     fn failWith(c: *Call, status: h2.Status, message: []const u8) !void {
         try c.reply.finish(c.a, status, message);
     }
+
+    /// The call's failure, said if the client is still there to hear it.
+    fn tell(c: *Call, status: h2.Status, message: []const u8) void {
+        c.failWith(status, message) catch |e| std.log.debug("buildkit: a call's failure ({s}) not said: {t}", .{ message, e });
+    }
 };
 
 fn serveCall(s: *Server, st: *h2.Stream) void {
@@ -848,10 +857,11 @@ fn serveCall(s: *Server, st: *h2.Stream) void {
     var c: Call = .{ .s = s, .st = st, .a = arena.allocator(), .reply = .{ .s = st } };
     const path = c.header(":path");
     dispatch(&c, path) catch |e| switch (e) {
-        error.Closed, error.Reset, error.Timeout => {},
-        error.BadRequest => c.failWith(.invalid_argument, "the request is not one this method takes") catch {},
-        error.OutOfMemory => c.failWith(.resource_exhausted, "the runner ran out of memory for this call") catch {},
-        else => c.failWith(.internal, @errorName(e)) catch {},
+        // The client went, or the job's end canceled it: no one to tell.
+        error.Closed, error.Reset, error.Timeout, error.Canceled => {},
+        error.BadRequest => c.tell(.invalid_argument, "the request is not one this method takes"),
+        error.OutOfMemory => c.tell(.resource_exhausted, "the runner ran out of memory for this call"),
+        else => c.tell(.internal, @errorName(e)),
     };
 }
 
@@ -973,7 +983,10 @@ fn streamStatus(c: *Call) !void {
     var sent: usize = 0;
     while (true) {
         h.lock(s.io);
-        while (sent == b.events.items.len and !b.done and !c.st.conn.isClosed()) h.waitUntil(s.io, nowMs() + 60_000);
+        while (sent == b.events.items.len and !b.done and !c.st.conn.isClosed()) h.waitUntil(s.io, nowMs() + 60_000) catch |e| {
+            h.unlock(s.io);
+            return e;
+        };
         const upto = b.events.items.len;
         const events = b.events.items[sent..upto];
         const done = b.done and sent == upto;
@@ -1137,7 +1150,7 @@ fn solve(c: *Call) !void {
     {
         h.lock(s.io);
         defer h.unlock(s.io);
-        while (!b.returned and !c.st.conn.isClosed()) h.waitUntil(s.io, nowMs() + 60_000);
+        while (!b.returned and !c.st.conn.isClosed()) try h.waitUntil(s.io, nowMs() + 60_000);
         if (!b.returned) return;
     }
     if (b.return_error) |e| return c.failWith(.unknown, e);
@@ -1262,7 +1275,7 @@ const PushSaid = struct {
 fn credentialsFor(c: *Call, b: *Build, target: []const u8) !?registry.Credentials {
     const a = c.a;
     const ref = try registry.parseRef(a, target);
-    const sess = sessionFor(c.s, c.st.conn, b.session) orelse return null;
+    const sess = (try sessionFor(c.s, c.st.conn, b.session)) orelse return null;
     defer sess.conn.releaseUser();
     const method = "/moby.filesync.v1.Auth/Credentials";
     if (!sess.serves(method)) return null;
@@ -1297,7 +1310,10 @@ fn gatewayBuild(c: *Call) !?*Build {
         return null;
     }
     const b = try holdBuild(c.s, id);
-    if (!waitSolving(c.s, b, c.st.conn)) {
+    if (!(waitSolving(c.s, b, c.st.conn) catch |e| {
+        release(c.s, b);
+        return e;
+    })) {
         release(c.s, b);
         try c.failWith(.not_found, "no build of this id was asked for");
         return null;
@@ -1392,7 +1408,7 @@ fn gatewaySolve(c: *Call) !void {
     if (s.cfg.scratch.len == 0) return c.failWith(.failed_precondition, "this job has no directory for a build's context");
 
     var said: Said = .{ .s = s, .b = b };
-    const sess = sessionFor(s, c.st.conn, b.session) orelse
+    const sess = (try sessionFor(s, c.st.conn, b.session)) orelse
         return c.failWith(.failed_precondition, "the build's session (the CLI's files) never came");
     defer sess.conn.releaseUser();
     const lim = s.cfg.limits;
@@ -1502,7 +1518,7 @@ fn transferFailed(c: *Call, said: *Said, e: FetchError, why: []const u8) !void {
             said.end("the client's session ended");
             return c.failWith(.unavailable, "the build's session (the CLI's files) ended before its files came");
         },
-        error.OutOfMemory => return error.OutOfMemory,
+        error.OutOfMemory, error.Canceled => |x| return x,
     }
 }
 
@@ -2030,10 +2046,11 @@ const FakeCli = struct {
             w.bytes(1, "ci-user") catch return;
             w.bytes(2, "ci-password") catch return;
             r.send(w.bytesWritten()) catch return;
-            return r.finish(a, .ok, "") catch {};
+            // The test's runner fails on what it does not get.
+            return r.finish(a, .ok, "") catch return;
         }
-        if (!std.mem.eql(u8, path, "/moby.filesync.v1.FileSync/DiffCopy")) return r.finish(a, .unimplemented, "no") catch {};
-        cli.sendDir(a, st, &r, headers) catch {};
+        if (!std.mem.eql(u8, path, "/moby.filesync.v1.FileSync/DiffCopy")) return r.finish(a, .unimplemented, "no") catch return;
+        cli.sendDir(a, st, &r, headers) catch |e| std.debug.print("the fake CLI's DiffCopy: {t}\n", .{e});
     }
 
     /// fsutil's sender: the stats, the empty one, each file asked for, FIN for FIN.

@@ -281,6 +281,8 @@ pub const Error = error{
     Reset,
     /// The peer did not answer in `Limits.wait_ms`.
     Timeout,
+    /// The task waiting was canceled (std.Io's cancel, which is delivered once: here).
+    Canceled,
 } || Allocator.Error;
 
 pub const Conn = struct {
@@ -437,7 +439,10 @@ pub const Conn = struct {
         (Head{ .len = 8, .kind = .goaway, .flags = 0, .stream = 0 }).write(buf[0..9]);
         std.mem.writeInt(u32, buf[9..13], c.last_peer, .big);
         std.mem.writeInt(u32, buf[13..17], @backingInt(code), .big);
-        c.writeRaw(&.{&buf}) catch {};
+        // A peer that is gone is told nothing.
+        c.writeRaw(&.{&buf}) catch |e| switch (e) {
+            error.Gone => {},
+        };
     }
 
     /// Marks the connection ended and wakes every waiter. What a stream's user does next fails
@@ -881,7 +886,10 @@ pub const Stream = struct {
             c.forgetIfDone(s);
             s.unref();
         }
-        if (cancel) c.rst(s.id, .cancel) catch {};
+        // A connection that is gone has no stream to reset.
+        if (cancel) c.rst(s.id, .cancel) catch |e| switch (e) {
+            error.Gone => {},
+        };
     }
 
     /// Waits for the peer's headers (a response's, or a request's own, which a server has).
@@ -907,7 +915,10 @@ pub const Stream = struct {
         c.cond.waitTimeout(c.io, &c.mu, .{ .duration = .{
             .raw = .fromMilliseconds(@intCast(deadline - now)),
             .clock = .awake,
-        } }) catch {};
+        } }) catch |e| switch (e) {
+            error.Timeout => {},
+            error.Canceled => return error.Canceled,
+        };
     }
 
     /// At most `max` bytes of what the peer sent, waiting for some: "" at the stream's end.
@@ -928,7 +939,10 @@ pub const Stream = struct {
                 }
                 s.recv_pending += @intCast(n);
                 c.recv_pending += @intCast(n);
-                c.giveBack(s) catch {};
+                // The window is given back on the next read; a connection that is gone has none.
+                c.giveBack(s) catch |e| switch (e) {
+                    error.Gone, error.BadFrame, error.FlowControl, error.Compression, error.OutOfMemory => {},
+                };
                 return n;
             }
             if (s.remote_ended) return if (s.reset != null) error.Reset else 0;
@@ -939,7 +953,10 @@ pub const Stream = struct {
             c.cond.waitTimeout(c.io, &c.mu, .{ .duration = .{
                 .raw = .fromMilliseconds(@intCast(deadline - now)),
                 .clock = .awake,
-            } }) catch {};
+            } }) catch |e| switch (e) {
+                error.Timeout => {},
+                error.Canceled => return error.Canceled,
+            };
         }
     }
 
@@ -1000,7 +1017,10 @@ pub const Stream = struct {
                     c.cond.waitTimeout(c.io, &c.mu, .{ .duration = .{
                         .raw = .fromMilliseconds(@intCast(deadline - now)),
                         .clock = .awake,
-                    } }) catch {};
+                    } }) catch |e| switch (e) {
+                        error.Timeout => {},
+                        error.Canceled => return error.Canceled,
+                    };
                 }
                 s.send_window -= @intCast(n);
                 c.send_window -= @intCast(n);
@@ -1116,7 +1136,7 @@ pub const Reply = struct {
     /// The call's end: its status, and `message` when not OK (percent-encoded as gRPC says).
     pub fn finish(r: *Reply, a: Allocator, status: Status, message: []const u8) Error!void {
         var code: [3]u8 = undefined;
-        const digits = std.fmt.bufPrint(&code, "{d}", .{@backingInt(status)}) catch unreachable;
+        const digits = code[0..std.fmt.printInt(&code, @backingInt(status), 10, .lower, .{})];
         var fields: [4]Header = undefined;
         var n: usize = 0;
         if (!r.started) {
@@ -1268,9 +1288,10 @@ const Echo = struct {
         const a = arena.allocator();
         var r: Reply = .{ .s = s };
         const path = field(s.headers.?, ":path") orelse "";
-        if (std.mem.eql(u8, path, "/fail")) return r.finish(a, .unimplemented, "not here: 100%") catch {};
+        // The test's client fails on what it does not get.
+        if (std.mem.eql(u8, path, "/fail")) return r.finish(a, .unimplemented, "not here: 100%") catch return;
         while (readMessage(s, a, 1 << 24) catch return) |m| r.send(m) catch return;
-        r.finish(a, .ok, "") catch {};
+        r.finish(a, .ok, "") catch return;
     }
 
     fn join(e: *Echo) void {
