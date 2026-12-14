@@ -19,13 +19,101 @@ trust, and the runner itself enforces the split.
   `*` trusts every event. The runner logs what it trusts when it starts. The `prod` GitHub
   environment holds the release's deploy key, deploys only from `main`, and waits for the
   maintainer's approval.
-- **pre-prod**, where pull requests and the merge queue run, is GitHub's hosted `ubuntu-26.04`.
-  Nothing there is trusted or holds a secret. A self-hosted pre-prod is possible (`PREPROD_RUNNER`,
-  and `deploy/runner.preprod.env.example` for a runner that trusts every ref and event, with no
-  secrets), but the project leaves it unset.
+- **pre-prod** is where pull requests and the merge queue run. For a pull request from one of this
+  repository's own branches, and for the merge queue, it is the project's own machines (the
+  pre-prod pool, below; `runs-on: [self-hosted, pre-prod, x86_64]` or `arm64`), for the jobs a
+  native step can run, once the repository variable `PREPROD_POOL` turns them on. Everything else,
+  a fork's pull request above all, runs on GitHub's hosted `ubuntu-26.04`. Nothing in pre-prod is
+  trusted or holds a secret. The later rings, a QA ring for `main`'s commits, then release
+  candidates and a staged rollout, are #550.
 
-Workflows name `prod` (or `pre-prod`, should one exist), never just `zig`, which every one of this
-project's runners carries.
+Workflows name `prod` or `pre-prod`, never just `zig`, which every one of this project's runners
+carries.
+
+### The pre-prod pool
+
+Pull requests and merge groups used to wait 5 to 24 minutes (at most about 40) for one of the 20
+hosted runners a free plan has at once, for jobs that take 5 to 10; one `ci` run is 13 jobs. The
+pool takes the jobs it can run off that queue:
+
+| Job | Where |
+| --- | --- |
+| `ci`'s Tests (x86_64), Release builds; `release`'s Binaries (check), Binaries (same as zig build) | the pool, x86_64 |
+| `ci`'s Tests (arm64), Release builds (arm64) | the pool, arm64 |
+| `ci`'s Tests (x86_64, cold), the merge queue only | GitHub's runner, cold, so a build that works only warm, or only on the pool, still fails before `main` |
+| Native tests as root, End to end, Live gitea and forgejo, Database tests, Workflows, `release`'s Image | GitHub's runner (docs/CI.md, "Where jobs run", says why each) |
+
+On the pool, a Tests job runs `zig build test` (`.github/scripts/self-hosted-test.sh`), as prod
+does. The native backend's own tests skip there, since a native step cannot make sandboxes of its
+own; Native tests as root and the cold lane run them on GitHub's runners.
+
+**On and off.** The repository variable `PREPROD_POOL` names the lanes that use the pool:
+`x86_64`, `arm64`, or both. Unset (the default), every job runs where it did before the pool. With
+machines down, delete it (or drop a lane), and cancel and re-run what was queued for them:
+
+```sh
+gh variable set PREPROD_POOL --body x86_64,arm64
+gh variable delete PREPROD_POOL
+```
+
+**Machines.**
+
+| Machine | Runner | `RUNNER_LABELS` | `RUNNER_COUNT` | `RUNNER_TRUSTED_REFS` |
+| --- | --- | --- | --- | --- |
+| kingfisher (x86_64, 32 threads, 60 GB) | root | `self-hosted,linux,zig,pre-prod,x86_64,root` | 6 | `*` |
+| zr-test (x86_64, 6 vCPU) | root | the same | 2 | `*` |
+| zr-test2 (x86_64, 4 vCPU) | root | the same | 1 | `*` |
+| razorbill (arm64, a Pi, beside prod) | rootless, an unprivileged user without sudo | `self-hosted,linux,zig,pre-prod,arm64` | 1 | `refs/pull/*,refs/heads/gh-readonly-queue/*` |
+
+Every one sets `RUNNER_TRUSTED_EVENTS=pull_request,merge_group` and `RUNNER_REFUSE_FORKS=true`
+(`deploy/runner.preprod.env.example`). `root` is for jobs that need a root runner (`services:`,
+`ports:`); none of the jobs above asks for it yet. To set one up:
+
+1. Install the binary as in "Updating".
+2. Write its env file from `deploy/runner.preprod.env.example`: the labels, count and trusted refs
+   above, `RUNNER_NAME_PREFIX=zig-preprod-<machine>`, and a token or App that may register runners
+   on the repository. Nothing else secret goes on the machine.
+3. A root runner runs under its own unit, `deploy/zig-runner.service` with that env file. On
+   kingfisher, check first whether its gitea-runner is a zig-runner: runners of one host share the
+   nftables table and slots, and one serving another instance must be in the same pool
+   (docs/native-backend.md, "What the runner needs"). If it is, the pre-prod runner goes in a VM
+   there instead. Leave the gitea-runner itself alone.
+4. razorbill runs rootless as its unprivileged user, as its prod runner does, with no sudo:
+   `RUNNER_NATIVE_ROOTLESS=1`, `RUNNER_NATIVE_CGROUP=self` under a user unit with `Delegate=yes`
+   (or `systemd-run --user --scope -p Delegate=yes`), and a store of its own
+   (`RUNNER_NATIVE_STORE`), not prod's. A rootless runner runs only the jobs it vouches for, so its
+   trusted refs are named rather than `*`, and its jobs share the `repo` volumes of that store.
+5. Check its first log lines: `trusting every ref (RUNNER_TRUSTED_REFS=*) and events
+   pull_request,merge_group` (razorbill: its refs) and `refusing every fork's pull request and
+   workflow_run (RUNNER_REFUSE_FORKS)`.
+
+**A fork's code never runs on the pool.** Three defences, each enough on its own for a fork's pull
+request:
+
+- **The workflows.** Each job's `runs-on` picks the pool only for `merge_group`, or a
+  `pull_request` whose head repository is this one
+  (`github.event.pull_request.head.repo.full_name == github.repository`). A fork's pull request
+  keeps today's hosted labels. A fork can edit this condition in its own pull request, so it is
+  not the defence that counts.
+- **The runner.** `RUNNER_REFUSE_FORKS=true` fails, before any step, every job whose event names
+  another repository as the code's head: a `pull_request*` event's
+  `pull_request.head.repo.full_name`, or a `workflow_run`'s `head_repository`, as GitHub wrote
+  them into the job, which no workflow can change. A head that is missing (a fork deleted since) is
+  refused too. `RUNNER_TRUSTED_EVENTS=pull_request,merge_group` fails every other event, so
+  `pull_request_target`, `workflow_run` and `issue_comment` (which run `main`'s workflow and can
+  check out a fork's code), a push and a dispatch run nothing there.
+- **Nothing to take.** No job routed to the pool reads a secret or an environment (End to end,
+  which does, stays hosted), and the machine holds only the runner's own registration credentials,
+  which no step can read. On a root runner `RUNNER_TRUSTED_REFS=*` makes every job untrusted: the
+  `untrusted` cache volumes, the per-job memory and process limits, and a network that reaches the
+  internet but neither the host nor the LAN (docs/native-backend.md, "Isolation"). razorbill's
+  rootless jobs share the Pi's network, as prod's there do, so they reach its LAN: the reason it
+  names its refs and takes only this repository's pull requests and merge groups.
+
+A merge group can hold a fork's pull request, once it was reviewed and a maintainer queued it.
+That code is what `main` runs on prod a few minutes later, so the merge queue is no less trusted
+than `main`. Beside the runners, the repository's Actions setting "Require approval for all
+external contributors" makes a maintainer approve every fork's run first, wherever it runs.
 
 ### Cache volumes and trust
 

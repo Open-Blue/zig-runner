@@ -5,16 +5,34 @@ What each workflow checks, and how the workflows are hardened. For making a chan
 
 ## Where jobs run
 
-Pull requests and the merge queue run on GitHub's hosted `ubuntu-26.04` runners, which hold no
-secrets and are trusted with nothing. Pushes to `main` run `ci` on the project's own runner, prod
-(the repository variable `PROD_RUNNER` holds its `runs-on` labels as JSON; unset, a hosted runner
-stands in), so every merge exercises the runner itself. Prod is arm64 with 16 KiB pages and
-overlayfs, which hosted runners don't cover: check `main`'s CI after a merge. There the tests
-compile on prod itself.
+Pushes to `main` run `ci` on the project's own runner, prod (the repository variable `PROD_RUNNER`
+holds its `runs-on` labels as JSON; unset, a hosted runner stands in), so every merge exercises the
+runner itself. Prod is arm64 with 16 KiB pages and overlayfs, which hosted runners don't cover:
+check `main`'s CI after a merge. There the tests compile on prod itself.
 
 ```sh
 gh variable set PROD_RUNNER --body '["self-hosted","prod"]'
 ```
+
+Pull requests from this repository's own branches, and the merge queue, run the jobs a native step
+can run on the pre-prod pool, the project's own machines (`[self-hosted, pre-prod, x86_64]` and
+`[self-hosted, pre-prod, arm64]`), once the repository variable `PREPROD_POOL` names the lane
+(`x86_64`, `arm64`, or both). Unset, they run on GitHub's hosted runners, as before. A fork's pull
+request always runs on GitHub's hosted `ubuntu-26.04` runners, which hold no secrets and are
+trusted with nothing. [docs/OPERATIONS.md](OPERATIONS.md), "The pre-prod pool", has the machines,
+their setup and why a fork's code never reaches them.
+
+| Job | Pool | Why |
+| --- | --- | --- |
+| Tests (x86_64), Tests (arm64) | yes | `zig build test` in a native step, as on prod; the native backend's own tests skip there (a step cannot make sandboxes), and run in Native tests as root and the cold lane. Tests (arm64) runs on 16 KiB pages there, as prod. |
+| Release builds, Release builds (arm64), Binaries (check), Binaries (same as zig build) | yes | Zig cross-compiles, checksec and an artifact: nothing a native step lacks. |
+| Tests (x86_64, cold) | no | the merge queue's second Tests (x86_64), on purpose cold and hosted: a build that works only with a warm cache, or only on the pool, fails here, and the rootless native tests, the overlayfs pass and the full-disk test run on every merge. |
+| Native tests as root (×4) | no | they make sandboxes (namespaces, mounts, nftables, cgroups) as root; a native step has Docker's seccomp and no host root. |
+| End to end | no | it runs the runner as root with sudo and needs Docker (`docker export`) and the `e2e` environment's secret, which no pool job gets. |
+| Live gitea, Live forgejo | no | the runner in a `docker run --privileged` container, which a job's Docker API refuses. |
+| Database tests | no | `ci-database.sh` runs TimescaleDB with `docker run -v` and `docker exec`, which the Docker API does not serve yet; ThreadSanitizer also re-executes itself with ASLR off, a `personality` the step's seccomp filter does not allow. A `services:` database on a root runner (`root`) would move it. |
+| Workflows | no | light, and its tools (Go, Docker for some linters) are the hosted image's. |
+| `release`'s Image | no | buildx with a BuildKit container and Trivy with the Docker socket (the Docker API's stage 5, BuildKit, is not done). |
 
 CI may cache and parallelise for speed. The cost of a cold build is measured on the bench
 ([docs/BENCHMARKS.md](BENCHMARKS.md)), not kept in CI. See
@@ -23,13 +41,17 @@ CI may cache and parallelise for speed. The cost of a cold build is measured on 
 ## Required checks
 
 The ruleset for `main` requires these, and each reports on every pull request and in the merge
-queue: "Workflows", "Tests (x86_64)", "Tests (arm64)", "Native tests as root (…)" in two parts
+queue: "Workflows", "Tests (x86_64)", "Tests (x86_64, cold)", "Tests (arm64)", "Native tests as root (…)" in two parts
 per architecture, "Database tests", "Release builds", "Release builds (arm64)", "End
 to end", `release`'s "Binaries (check)", "Binaries (same as zig build)" and "Image", and
 `security`'s "Secrets".
 
 Every required check runs in full on every pull request and in the merge queue: there is no
 path-based skipping and no reuse of a pull request's run.
+
+"Tests (x86_64, cold)" runs only in the merge queue, and only while the x86_64 lane is on the pool
+(`PREPROD_POOL`); everywhere else it is skipped, which a required check counts as passing, so it
+holds no pull request.
 
 ## Workflows
 
@@ -63,7 +85,10 @@ Dependency updates come from Dependabot (`.github/dependabot.yml`), as in action
   as on prod; on x86_64 also the tests on overlayfs, in Docker ("Test, on overlayfs"), and GitHub's
   own expression test cases. On hosted runners CI calls the compiler directly
   (`.github/scripts/zig-test.sh`) rather than `zig build`, which first spends about 100 s compiling
-  Zig's build system.
+  Zig's build system. On the pre-prod pool and prod, `self-hosted-test.sh` runs `zig build test`
+  instead, holding a floor of 900 passed tests. In the merge queue, with the x86_64 lane on the
+  pool, **Tests (x86_64, cold)** runs the same steps on GitHub's runner (the same job's steps, by a
+  YAML anchor).
 
   On a runner with no readable cgroup and no GNU time (the Pi's native steps), the `memory-peak:`
   line is sampled from `/proc` (`source=proc`: the largest sum of resident sets of the command and
