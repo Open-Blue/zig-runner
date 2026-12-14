@@ -27,6 +27,7 @@ their setup and why a fork's code never reaches them.
 | Tests (x86_64), Tests (arm64) | yes | `zig build test` in a native step, as on prod; the native backend's own tests skip there (a step cannot make sandboxes), and run in Native tests as root and the cold lane. Tests (arm64) runs on 16 KiB pages there, as prod. |
 | Release builds, Release builds (arm64), Binaries (check), Binaries (same as zig build) | yes | Zig cross-compiles, checksec and an artifact: nothing a native step lacks. |
 | Tests (x86_64, cold) | no | the merge queue's second Tests (x86_64), on purpose cold and hosted: a build that works only with a warm cache, or only on the pool, fails here, and the rootless native tests, the overlayfs pass and the full-disk test run on every merge. |
+| Tests (arm64, cold) | no | the same for Tests (arm64), on GitHub's arm64 runner: the rootless native tests, the image preflight and the 4 KiB page check, as before the pool. |
 | Native tests as root (×4) | no | they make sandboxes (namespaces, mounts, nftables, cgroups) as root; a native step has Docker's seccomp and no host root. |
 | End to end | no | it runs the runner as root with sudo and needs Docker (`docker export`) and the `e2e` environment's secret, which no pool job gets. |
 | Live gitea, Live forgejo | no | the runner in a `docker run --privileged` container, which a job's Docker API refuses. |
@@ -41,7 +42,7 @@ CI may cache and parallelise for speed. The cost of a cold build is measured on 
 ## Required checks
 
 The ruleset for `main` requires these, and each reports on every pull request and in the merge
-queue: "Workflows", "Tests (x86_64)", "Tests (x86_64, cold)", "Tests (arm64)", "Native tests as root (…)" in two parts
+queue: "Workflows", "Tests (x86_64)", "Tests (x86_64, cold)", "Tests (arm64)", "Tests (arm64, cold)", "Native tests as root (…)" in two parts
 per architecture, "Database tests", "Release builds", "Release builds (arm64)", "End
 to end", `release`'s "Binaries (check)", "Binaries (same as zig build)" and "Image", and
 `security`'s "Secrets".
@@ -49,8 +50,8 @@ to end", `release`'s "Binaries (check)", "Binaries (same as zig build)" and "Ima
 Every required check runs in full on every pull request and in the merge queue: there is no
 path-based skipping and no reuse of a pull request's run.
 
-"Tests (x86_64, cold)" runs only in the merge queue, and only while the x86_64 lane is on the pool
-(`PREPROD_POOL`); everywhere else it is skipped, which a required check counts as passing, so it
+"Tests (x86_64, cold)" and "Tests (arm64, cold)" run only in the merge queue, and only while their
+lane is on the pool (`PREPROD_POOL`); everywhere else they are skipped, which a required check counts as passing, so it
 holds no pull request.
 
 ## Workflows
@@ -88,7 +89,7 @@ Dependency updates come from Dependabot (`.github/dependabot.yml`), as in action
   Zig's build system. On the pre-prod pool and prod, `self-hosted-test.sh` runs `zig build test`
   instead, holding a floor of 900 passed tests. In the merge queue, with the x86_64 lane on the
   pool, **Tests (x86_64, cold)** runs the same steps on GitHub's runner (the same job's steps, by a
-  YAML anchor).
+  YAML anchor); with the arm64 lane on it, **Tests (arm64, cold)** does the same for Tests (arm64).
 
   On a runner with no readable cgroup and no GNU time (the Pi's native steps), the `memory-peak:`
   line is sampled from `/proc` (`source=proc`: the largest sum of resident sets of the command and

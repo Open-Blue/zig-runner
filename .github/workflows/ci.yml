@@ -609,11 +609,12 @@ jobs:
     # The store stress test's workers for 10 s, and 10 s more with the deferred sync, where it defaults to 30 and 15:
     # analysis.yml runs it for minutes on every change to the store and nightly, and here it was 46 s
     # of a Tests job and 31 s of the longest root part.
-    env:
+    env: &arm64-test-env
       ZIG_TEST_STORE_STRESS_SECONDS: "10"
     permissions:
       contents: read # to check out the code
-    steps:
+    # The same steps as the hosted arm64 lane's (`test-arm64-cold`, through this anchor).
+    steps: &arm64-test-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -660,6 +661,21 @@ jobs:
       # than 32 levels there (tools/test_shards.zig checks each run, naming the tests).
       - name: Test leftovers
         run: .github/scripts/tmp-leaks.sh
+
+  # Tests (arm64) once more in the merge queue, on GitHub's arm64 runner, while the pool runs the
+  # other on razorbill: the rootless native tests, the image preflight and the 4 KiB page check run
+  # there as before the pool, and a build that works only on razorbill fails before main. Only when
+  # the arm64 lane is on the pool; otherwise Tests (arm64) is this already. Skipped on pull
+  # requests, so as a required check it passes there (docs/CI.md, "Required checks").
+  test-arm64-cold:
+    name: Tests (arm64, cold)
+    if: github.event_name == 'merge_group' && contains(vars.PREPROD_POOL, 'arm64')
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
+    env: *arm64-test-env
+    permissions:
+      contents: read # to check out the code
+    steps: *arm64-test-steps
 
   # The end-to-end suite (.github/scripts/e2e.sh): the runner built from this change serves
   # runner-bench's e2e workflows (Open-Blue/runner-bench, e2e.yml and e2e-cancel.yml) on GitHub's

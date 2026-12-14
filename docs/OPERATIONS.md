@@ -40,12 +40,12 @@ pool takes the jobs it can run off that queue:
 | --- | --- |
 | `ci`'s Tests (x86_64), Release builds; `release`'s Binaries (check), Binaries (same as zig build) | the pool, x86_64 |
 | `ci`'s Tests (arm64), Release builds (arm64) | the pool, arm64 |
-| `ci`'s Tests (x86_64, cold), the merge queue only | GitHub's runner, cold, so a build that works only warm, or only on the pool, still fails before `main` |
+| `ci`'s Tests (x86_64, cold) and Tests (arm64, cold), the merge queue only | GitHub's runners, cold, so a build that works only warm, or only on the pool, still fails before `main`, and the rootless native tests run on every merge |
 | Native tests as root, End to end, Live gitea and forgejo, Database tests, Workflows, `release`'s Image | GitHub's runner (docs/CI.md, "Where jobs run", says why each) |
 
 On the pool, a Tests job runs `zig build test` (`.github/scripts/self-hosted-test.sh`), as prod
 does. The native backend's own tests skip there, since a native step cannot make sandboxes of its
-own; Native tests as root and the cold lane run them on GitHub's runners.
+own; Native tests as root and the cold lanes run them on GitHub's runners.
 
 **On and off.** The repository variable `PREPROD_POOL` names the lanes that use the pool:
 `x86_64`, `arm64`, or both. Unset (the default), every job runs where it did before the pool. With
@@ -71,14 +71,29 @@ Every one sets `RUNNER_TRUSTED_EVENTS=pull_request,merge_group` and `RUNNER_REFU
 
 1. Install the binary as in "Updating".
 2. Write its env file from `deploy/runner.preprod.env.example`: the labels, count and trusted refs
-   above, `RUNNER_NAME_PREFIX=zig-preprod-<machine>`, and a token or App that may register runners
-   on the repository. Nothing else secret goes on the machine.
-3. A root runner runs under its own unit, `deploy/zig-runner.service` with that env file. On
+   above, `RUNNER_NAME_PREFIX=zig-preprod-<machine>`, `GH_SCOPE=Open-Blue/zig-runner`, and
+   `GH_TOKEN`, the pool's own fine-grained token: repository access to Open-Blue/zig-runner only,
+   and the one repository permission "Administration: Read and write" (GitHub adds "Metadata:
+   Read"), which registering and removing runners takes. Nothing broader, not prod's token, and an
+   expiry. Nothing else secret goes on the machine.
+3. The env file is readable by the runner's user alone, and systemd reads it. A root runner:
+   `sudo install -o root -g root -m 0600 /dev/null /etc/zig-runner-preprod.env`, filled in, and a
+   unit of its own, `zig-runner-preprod.service` from `deploy/zig-runner.service`, whose drop-in
+   (`sudo systemctl edit zig-runner-preprod.service`) names it:
+
+   ```ini
+   [Service]
+   EnvironmentFile=
+   EnvironmentFile=/etc/zig-runner-preprod.env
+   ```
+
+   The empty `EnvironmentFile=` clears the unit's `/etc/zig-runner.env`, prod's. On
    kingfisher, check first whether its gitea-runner is a zig-runner: runners of one host share the
    nftables table and slots, and one serving another instance must be in the same pool
    (docs/native-backend.md, "What the runner needs"). If it is, the pre-prod runner goes in a VM
    there instead. Leave the gitea-runner itself alone.
-4. razorbill runs rootless as its unprivileged user, as its prod runner does, with no sudo:
+4. razorbill runs rootless as its unprivileged user, as its prod runner does, with no sudo, its env
+   file that user's own (mode 0600) and named by its user unit's `EnvironmentFile=`. It sets
    `RUNNER_NATIVE_ROOTLESS=1`, `RUNNER_NATIVE_CGROUP=self` under a user unit with `Delegate=yes`
    (or `systemd-run --user --scope -p Delegate=yes`), and a store of its own
    (`RUNNER_NATIVE_STORE`), not prod's. A rootless runner runs only the jobs it vouches for, so its
