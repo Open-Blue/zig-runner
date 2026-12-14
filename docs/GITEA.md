@@ -124,8 +124,8 @@ Gitea's model reads it: a service is an image, or a mapping with `image`, `env`,
 
 - `cmd: [a, b]` starts the image's entrypoint with these arguments in place of the image's default
   command (Docker's `create IMAGE COMMAND`). Each element may be an expression.
-- `volumes` and the options the native backend does not carry out are logged and ignored, as for a
-  GitHub job.
+- `volumes` and `options` are carried out or refused, as for a GitHub job
+  ([native-backend.md](native-backend.md), "P6: services").
 - A `container:` job with `services:` is the same job as on GitHub.
 
 Tested end to end on the native backend (`native/services.zig`, "native services from a Gitea

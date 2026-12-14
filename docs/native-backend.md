@@ -526,8 +526,20 @@ Not done: rootless untrusted jobs (a userspace network stack and subordinate ids
 - **Stopped** in "Stop containers", all at once, then each one's output printed. However the job
   ends, `Backend.deinit` stops them first.
 - **Images** come from P3's pull with the service's `credentials:`. An image given by an expression
-  fails the job. Service `options:` the native path does not carry out are logged and ignored;
-  service `volumes:` too.
+  fails the job.
+- **Options** are read by the job container's parser (`container_options.parseFor`) and carried
+  out or refused by name, never ignored: `--health-*` and `--no-healthcheck` (above), `-e`/`--env`
+  (under the service's `env:`), `-u`/`--user`, `-w`/`--workdir`, `--entrypoint` (the image's
+  command goes with it, as in Docker), `-h`/`--hostname`, `--shm-size` and `--tmpfs` are carried
+  out in the service's own sandbox; `--init`, `--name` and `-l`/`--label` change nothing about how
+  it runs and are accepted. Refused: `--add-host` (the job's services share its hosts file), the
+  resource limits (`--memory`, `--cpus` and the rest: the services share one cgroup, under the
+  job's limits), and every flag a job container's options refuse (`--privileged`, `--cap-add`,
+  `--network`, `--network-alias`, `--restart`, `--ulimit`, `--mount`, ...). Literal options are
+  checked before the job runs, so it fails in "Set up job"; options with an expression when the
+  service starts, failing "Initialize containers".
+- **Volumes**: an anonymous one (`- /var/lib/postgresql/data`) is a directory of the service's own
+  overlay, gone with the job as the service is. A named volume or a path of the host is refused.
 - **One port space per job**: services and steps share the job's loopback, so two services on one
   port cannot both run. On GitHub each container has its own.
 

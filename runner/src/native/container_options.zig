@@ -22,6 +22,10 @@
 //!
 //! Only literal text is read here. An `options:` with an expression in it is decided when the job
 //! is, before any expression can be evaluated, so that job fails the same way.
+//!
+//! A service's `options:` and `volumes:` are read by the same rules (`parseFor`, `Subject`,
+//! `serviceVolume`), each carried out in the service's own sandbox or refused, never ignored;
+//! one with an expression in it is read when the service starts.
 
 const std = @import("std");
 const job_mod = @import("../job.zig");
@@ -65,8 +69,14 @@ pub const Options = struct {
     pids_limit: ?u64 = null,
     /// `--memory-swap`, in bytes (memory plus swap); -1 for unlimited.
     memory_swap: ?i64 = null,
+    /// `--workdir`/`-w`: a service's working directory (absolute). A job container's has no
+    /// effect: GitHub's runner runs each step with `docker exec -w`.
+    workdir: ?[]const u8 = null,
+    /// `--entrypoint`: a service's entrypoint, one word, in place of its image's (and its image's
+    /// `CMD` with it, as `docker create` drops it). Refused for a job container.
+    entrypoint: ?[]const u8 = null,
     /// How many flags were understood and have no effect natively (`--workdir`, `--health-*`,
-    /// `--init`), for "Set up job" to say so.
+    /// `--init`; for a service `--name` and `--label`), for "Set up job" to say so.
     no_effect: u32 = 0,
 
     /// The job's own `memory.swap.max` for `--memory-swap`, as Docker reads it: the flag is memory
@@ -128,6 +138,24 @@ pub const Tmpfs = struct {
 
 pub const Error = error{ Refused, OutOfMemory };
 
+/// Whose `options:` or `volumes:` are read, for what a flag does and for the refusal's words.
+/// A service is a sandbox of its own, started with the job's: what its own sandbox can carry out
+/// for it alone is (`--env`, `--user`, `--workdir`, `--entrypoint`, `--hostname`, `--shm-size`,
+/// `--tmpfs` and the health checks, `services.zig`); what would be the job's (`--add-host`, the
+/// job's hosts file; the resource limits, of the cgroup its services share) is refused.
+pub const Subject = union(enum) {
+    job_container,
+    /// The service's name in `services:`.
+    service: []const u8,
+
+    fn prefix(who: Subject, arena: Allocator, why: []const u8) Allocator.Error![]const u8 {
+        return switch (who) {
+            .job_container => std.fmt.allocPrint(arena, "the job container's {s}", .{why}),
+            .service => |name| std.fmt.allocPrint(arena, "the service `{s}`'s {s}", .{ name, why }),
+        };
+    }
+};
+
 /// The flags that take a value: `--name value`, `--name=value`, and for the short ones `-n value`,
 /// `-nvalue` and `-n=value`.
 const Flag = struct { long: []const u8, short: u8 = 0 };
@@ -154,10 +182,29 @@ const valued = [_]Flag{
     .{ .long = "--health-start-period" },
     .{ .long = "--health-start-interval" },
     .{ .long = "--health-retries" },
+    // A service's only: a job container's are refused (`parseIn`).
+    .{ .long = "--entrypoint" },
+    .{ .long = "--name" },
+    .{ .long = "--label", .short = 'l' },
 };
 
-/// `text` read as `docker create` options. On `error.Refused`, `why` says which flag, and why.
+/// `text` read as a job container's `docker create` options. On `error.Refused`, `why` says which
+/// flag, and why.
 pub fn parse(arena: Allocator, text: []const u8, why: *[]const u8) Error!Options {
+    return parseFor(arena, text, why, .job_container);
+}
+
+/// `text` read as `who`'s `docker create` options: a job container's (`parse`) or a service's.
+pub fn parseFor(arena: Allocator, text: []const u8, why: *[]const u8, who: Subject) Error!Options {
+    return parseIn(arena, text, why, who) catch |e| {
+        if (e == error.Refused) why.* = try who.prefix(arena, why.*);
+        return e;
+    };
+}
+
+/// `parseFor`, its refusals without whose options they are.
+fn parseIn(arena: Allocator, text: []const u8, why: *[]const u8, who: Subject) Error!Options {
+    const service = who == .service;
     const words = try health.splitOptions(arena, text);
     var env: std.ArrayList(job_mod.EnvVar) = .empty;
     var add_hosts: std.ArrayList(AddHost) = .empty;
@@ -180,13 +227,19 @@ pub fn parse(arena: Allocator, text: []const u8, why: *[]const u8) Error!Options
         } else return refuse(arena, why, w, "has no value");
         const name = found.def.long;
         if (value.len == 0) return refuse(arena, why, w, "has an empty value");
+        if (!service) for ([_][]const u8{ "--entrypoint", "--name", "--label" }) |only|
+            if (std.mem.eql(u8, name, only)) return refuse(arena, why, w, "is not carried out natively");
+        if (service) for (job_limits) |limit| if (std.mem.eql(u8, name, limit))
+            return refuse(arena, why, w, "is not carried out for a service natively: a job's " ++
+                "services share one cgroup, under the job's limits");
         if (std.mem.eql(u8, name, "--env")) {
             // A bare `-e NAME` copies the runner's own variable, which a job must never get.
             const eq = std.mem.indexOfScalar(u8, value, '=') orelse
                 return refuse(arena, why, w, "copies a variable from the runner's environment");
             if (eq == 0) return refuse(arena, why, w, "has no variable name");
-            // GitHub sets `HOME=/github/home` after the options, so the flag never wins there.
-            if (std.mem.eql(u8, value[0..eq], "HOME")) {
+            // GitHub sets `HOME=/github/home` after a job container's options, so the flag never
+            // wins there; a service's HOME is its own.
+            if (!service and std.mem.eql(u8, value[0..eq], "HOME")) {
                 out.no_effect += 1;
                 continue;
             }
@@ -200,6 +253,8 @@ pub fn parse(arena: Allocator, text: []const u8, why: *[]const u8) Error!Options
                 "(letters, digits, `-` and `.`, at most 64 characters)");
             out.hostname = value;
         } else if (std.mem.eql(u8, name, "--add-host")) {
+            if (service) return refuse(arena, why, w, "is not carried out for a service " ++
+                "natively: a job's services share its hosts file");
             try add_hosts.append(arena, try parseAddHost(arena, w, value, why));
         } else if (std.mem.eql(u8, name, "--shm-size")) {
             const n = parseSize(value) orelse return refuse(arena, why, w, "is not a size " ++
@@ -258,7 +313,18 @@ pub fn parse(arena: Allocator, text: []const u8, why: *[]const u8) Error!Options
             }
         } else if (std.mem.eql(u8, name, "--tmpfs")) {
             try tmpfs_list.append(arena, try parseTmpfs(arena, w, value, why));
-        } else if (std.mem.eql(u8, name, "--workdir") or std.mem.eql(u8, name, "--health-cmd")) {
+        } else if (std.mem.eql(u8, name, "--workdir")) {
+            if (service) {
+                if (value[0] != '/') return refuse(arena, why, w, "is not an absolute path");
+                out.workdir = value;
+            } else out.no_effect += 1;
+        } else if (std.mem.eql(u8, name, "--entrypoint")) {
+            out.entrypoint = value;
+        } else if (std.mem.eql(u8, name, "--name") or std.mem.eql(u8, name, "--label")) {
+            // How a service is known (`services:` names it) and what `docker ps` would show:
+            // nothing about how it runs.
+            out.no_effect += 1;
+        } else if (std.mem.eql(u8, name, "--health-cmd")) {
             out.no_effect += 1;
         } else {
             // A `--health-*` flag: read as Docker reads it, so what Docker refuses is refused.
@@ -296,6 +362,12 @@ pub fn parse(arena: Allocator, text: []const u8, why: *[]const u8) Error!Options
         return refuse(arena, why, "--tmpfs", "mounts a path an earlier `--tmpfs` mounts");
     return out;
 }
+
+/// The flags that are limits of the job's cgroup: a job container's, never a service's.
+const job_limits = [_][]const u8{
+    "--memory",      "--cpus",        "--cpu-quota",  "--cpu-period",  "--cpu-shares",
+    "--cpuset-cpus", "--cpuset-mems", "--pids-limit", "--memory-swap",
+};
 
 /// The kernel's and Docker's bounds (moby `daemon/daemon_unix.go`, `verifyPlatformContainerResources`:
 /// "CPU cfs period can not be less than 1ms (i.e. 1000) or larger than 1s (i.e. 1000000)", "CPU cfs
@@ -491,7 +563,7 @@ fn userIsPlain(user: []const u8) bool {
 }
 
 fn refuse(arena: Allocator, why: *[]const u8, word: []const u8, reason: []const u8) Error {
-    const fmt = "the job container's option `{s}` {s}";
+    const fmt = "option `{s}` {s}";
     why.* = std.fmt.allocPrint(arena, fmt, .{ word, reason }) catch return error.OutOfMemory;
     return error.Refused;
 }
@@ -631,7 +703,7 @@ pub const Volumes = struct {
 };
 
 fn refuseVolume(arena: Allocator, why: *[]const u8, raw: []const u8, reason: []const u8) Error {
-    why.* = std.fmt.allocPrint(arena, "a job container's volume `{s}` {s}", .{
+    why.* = std.fmt.allocPrint(arena, "volume `{s}` {s}", .{
         raw,
         reason,
     }) catch return error.OutOfMemory;
@@ -704,6 +776,57 @@ pub fn parseVolume(arena: Allocator, raw: []const u8, why: *[]const u8) Error!Vo
 /// refused: the job has the option for a Docker API of its own on, and gives up the API where
 /// its own volume is (`Backend.dropDockerApi`) instead of going to another backend.
 pub fn parseVolumeWith(arena: Allocator, raw: []const u8, why: *[]const u8, socket_ok: bool) Error!Volume {
+    return volumeIn(arena, raw, why, socket_ok) catch |e| {
+        if (e == error.Refused) why.* = try std.fmt.allocPrint(arena, "a job container's {s}", .{why.*});
+        return e;
+    };
+}
+
+/// A service's `volumes:` entry, read as a job container's is (`parseVolume`). Carried out: an
+/// anonymous volume, which for a service is a directory of its own filesystem (its overlay over
+/// its image, holding what the image has there), gone with the job as the service is. Refused:
+/// a named volume and a path of the host, which a native service does not mount.
+pub fn serviceVolume(arena: Allocator, name: []const u8, raw: []const u8, why: *[]const u8) Error!void {
+    const v = volumeIn(arena, raw, why, false) catch |e| {
+        if (e == error.Refused) why.* = try std.fmt.allocPrint(arena, "the service `{s}`'s {s}", .{ name, why.* });
+        return e;
+    };
+    const reason: []const u8 = if (v.name != null)
+        "is a named volume, which a native service does not mount yet (a job container's can)"
+    else if (v.host != null)
+        "is a path of the host, which a native service does not mount (a job container's can, " ++
+            "where the operator allows it: RUNNER_NATIVE_HOST_PATHS)"
+    else
+        return;
+    why.* = try std.fmt.allocPrint(arena, "the service `{s}`'s volume `{s}` {s}", .{ name, raw, reason });
+    return error.Refused;
+}
+
+/// What a service's literal `options:` and `volumes:` ask for that it cannot have natively, for
+/// `Backend.unsupported`, or null. Ones with an expression are read when the service starts
+/// (`steps/services.zig`, `serviceSpec`), with the same rules.
+pub fn serviceUnsupported(svc: job_mod.Service) ?[]const u8 {
+    var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+    var why: []const u8 = "";
+    if (svc.options) |t| switch (t) {
+        .lit => |text| _ = parseFor(fba.allocator(), text, &why, .{ .service = svc.name }) catch |e| return switch (e) {
+            error.Refused => why,
+            error.OutOfMemory => "a service's `options:` are too long to read natively",
+        },
+        .expr => {},
+    };
+    for (svc.volumes) |t| switch (t) {
+        .lit => |raw| serviceVolume(fba.allocator(), svc.name, raw, &why) catch |e| return switch (e) {
+            error.Refused => why,
+            error.OutOfMemory => "a service's `volumes:` are too long to read natively",
+        },
+        .expr => {},
+    };
+    return null;
+}
+
+/// `parseVolumeWith`, its refusals without whose volume they are.
+fn volumeIn(arena: Allocator, raw: []const u8, why: *[]const u8, socket_ok: bool) Error!Volume {
     var parts: [3][]const u8 = undefined;
     var n: usize = 0;
     var it = std.mem.splitScalar(u8, raw, ':');
@@ -815,15 +938,14 @@ pub fn volumesWith(arena: Allocator, list: []const job_mod.Template, why: *[]con
 /// `volumes` does not carry out, and any of its `options:` that `parse` does not carry out
 /// (docs/native-backend.md, "Job container options"). `provisioned` is whether its image is the
 /// one the runner provisions, whose step user is `RUNNER_STEP_USER`'s choice, not the
-/// container's. `services` are the job's: a native service mounts no volume, so a named volume
-/// of the job container could not be shared with one.
-pub fn unsupported(jc: job_mod.Service, provisioned: bool, services: []const job_mod.Service) ?[]const u8 {
-    return unsupportedWith(jc, provisioned, services, false);
+/// container's.
+pub fn unsupported(jc: job_mod.Service, provisioned: bool) ?[]const u8 {
+    return unsupportedWith(jc, provisioned, false);
 }
 
 /// `unsupported`, where `socket_ok` is whether a volume at `/var/run/docker.sock` is carried out
 /// (the job has a Docker API of its own, which it then gives up).
-pub fn unsupportedWith(jc: job_mod.Service, provisioned: bool, services: []const job_mod.Service, socket_ok: bool) ?[]const u8 {
+pub fn unsupportedWith(jc: job_mod.Service, provisioned: bool, socket_ok: bool) ?[]const u8 {
     if (jc.ports.len > 0) {
         var fba: std.heap.FixedBufferAllocator = .init(&scratch);
         var why: []const u8 = "";
@@ -835,13 +957,12 @@ pub fn unsupportedWith(jc: job_mod.Service, provisioned: bool, services: []const
     if (jc.volumes.len > 0) {
         var fba: std.heap.FixedBufferAllocator = .init(&scratch);
         var why: []const u8 = "";
-        const found = volumesWith(fba.allocator(), jc.volumes, &why, socket_ok) catch |e| return switch (e) {
+        // A named one is the job's alone: a service's named volume, which would share it, is
+        // refused (`serviceVolume`).
+        _ = volumesWith(fba.allocator(), jc.volumes, &why, socket_ok) catch |e| return switch (e) {
             error.Refused => why,
             error.OutOfMemory => "a job container's `volumes:` are too long to read natively",
         };
-        if (found.named > 0) for (services) |svc| if (svc.volumes.len > 0) return "a job " ++
-            "container's named volume could be one a service mounts too, and native services " ++
-            "mount no volume";
     }
     const t = jc.options orelse return null;
     const text = switch (t) {
@@ -1171,25 +1292,130 @@ test "options refused, never ignored: what the sandbox does not carry out" {
     try expectRefused(arena, "--health-retries many", "--health-retries");
 }
 
+test "a service's options: what its own sandbox carries out, read by the job container's parser" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var why: []const u8 = "";
+    const svc: Subject = .{ .service = "db" };
+    // The health checks of nearly every Postgres and Redis service, and the rest carried out.
+    const o = try parseFor(arena, "--health-cmd \"pg_isready -U postgres\" --health-interval 10s " ++
+        "--health-timeout 5s --health-retries 5 --health-start-period=2s -e A=1 --env HOME=/srv " ++
+        "-u 999:999 -w /var/lib/postgresql --entrypoint docker-entrypoint.sh -h db-host " ++
+        "--shm-size 256m --tmpfs /var/lib/postgresql/data:size=64m --init --name pg -l team=ci", &why, svc);
+    try std.testing.expectEqual(@as(usize, 2), o.env.len);
+    // A service's HOME is its own: GitHub's runner sets none over it.
+    try std.testing.expectEqualStrings("HOME", o.env[1].name);
+    try std.testing.expectEqualStrings("999:999", o.user.?);
+    try std.testing.expectEqualStrings("/var/lib/postgresql", o.workdir.?);
+    try std.testing.expectEqualStrings("docker-entrypoint.sh", o.entrypoint.?);
+    try std.testing.expectEqualStrings("db-host", o.hostname.?);
+    try std.testing.expectEqual(@as(?u64, 256 << 20), o.shm_size);
+    try std.testing.expectEqualStrings("/var/lib/postgresql/data", o.tmpfs[0].target);
+    // `--health-*` (5), `--init`, `--name` and `--label`: understood, nothing more to carry out here.
+    try std.testing.expectEqual(@as(u32, 8), o.no_effect);
+
+    // What would be the job's, refused by name, in a service's words.
+    for ([_][]const u8{
+        "--add-host db:10.0.0.1",
+        "--memory 1g",
+        "-m 1g",
+        "--cpus 1",
+        "--cpu-quota 50000",
+        "--cpu-shares 2",
+        "--cpuset-cpus 0",
+        "--pids-limit 100",
+        "--memory-swap -1",
+        "--privileged",
+        "--network host",
+        "--network-alias db",
+        "--restart always",
+        "--ulimit nofile=1024",
+        "--mount type=tmpfs,dst=/x",
+        "-p 5432:5432",
+        "-w relative",
+        "--health-interval soon",
+    }) |text| {
+        try std.testing.expectError(error.Refused, parseFor(arena, text, &why, svc));
+        if (!std.mem.startsWith(u8, why, "the service `db`'s option `")) {
+            std.debug.print("{s}: {s}\n", .{ text, why });
+            return error.TestUnexpectedResult;
+        }
+    }
+    _ = parseFor(arena, "--cpus 1", &why, svc) catch {};
+    try std.testing.expectEqualStrings("the service `db`'s option `--cpus` is not carried out for a " ++
+        "service natively: a job's services share one cgroup, under the job's limits", why);
+    // A job container's words, and what only a service has, as before.
+    for ([_][]const u8{ "--entrypoint sh", "--name x", "--label a=b", "-l a=b" }) |text| {
+        try std.testing.expectError(error.Refused, parse(arena, text, &why));
+        try std.testing.expect(std.mem.startsWith(u8, why, "the job container's option `"));
+        try std.testing.expect(std.mem.endsWith(u8, why, "is not carried out natively"));
+    }
+    const job_o = try parse(arena, "-w relative -e HOME=/x", &why);
+    try std.testing.expectEqual(null, job_o.workdir);
+    try std.testing.expectEqual(@as(usize, 0), job_o.env.len);
+}
+
+test "a service's volumes: an anonymous one is its own directory, a named one or the host's refused" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var why: []const u8 = "";
+    try serviceVolume(arena, "db", "/var/lib/postgresql/data", &why);
+    const cases = [_]struct { raw: []const u8, says: []const u8 }{
+        .{ .raw = "pgdata:/var/lib/postgresql/data", .says = "is a named volume" },
+        .{ .raw = "/srv/data:/data:ro", .says = "is a path of the host" },
+        .{ .raw = "/data:ro", .says = "read-only" },
+        .{ .raw = "vol:/proc", .says = "mounts" },
+        .{ .raw = "data", .says = "absolute" },
+    };
+    for (cases) |c| {
+        try std.testing.expectError(error.Refused, serviceVolume(arena, "db", c.raw, &why));
+        const head = try std.fmt.allocPrint(arena, "the service `db`'s volume `{s}` ", .{c.raw});
+        if (!std.mem.startsWith(u8, why, head) or std.mem.indexOf(u8, why, c.says) == null) {
+            std.debug.print("{s}: {s}\n", .{ c.raw, why });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // A job container's are worded as before.
+    try std.testing.expectError(error.Refused, parseVolume(arena, "/data:ro", &why));
+    try std.testing.expect(std.mem.startsWith(u8, why, "a job container's volume `/data:ro` "));
+}
+
+test "serviceUnsupported: literal options and volumes decided before the job, expressions when it starts" {
+    var svc: job_mod.Service = .{ .name = "redis", .image = .{ .lit = "redis:7" } };
+    svc.options = .{ .lit = "--health-cmd \"redis-cli ping\" --health-interval 10s" };
+    svc.volumes = &.{.{ .lit = "/data" }};
+    try std.testing.expect(serviceUnsupported(svc) == null);
+    svc.options = .{ .lit = "--health-cmd \"redis-cli ping\" --memory 1g" };
+    try std.testing.expect(std.mem.indexOf(u8, serviceUnsupported(svc).?, "the service `redis`'s option `--memory`") != null);
+    svc.options = .{ .expr = "format('--memory {0}', matrix.mem)" };
+    try std.testing.expect(serviceUnsupported(svc) == null);
+    svc.volumes = &.{.{ .lit = "cache:/data" }};
+    try std.testing.expect(std.mem.indexOf(u8, serviceUnsupported(svc).?, "the service `redis`'s volume `cache:/data` is a named volume") != null);
+    svc.volumes = &.{.{ .expr = "matrix.volume" }};
+    try std.testing.expect(serviceUnsupported(svc) == null);
+}
+
 test "unsupported: ports and volumes fall back, options by what they hold" {
     const base: job_mod.Service = .{ .name = "", .image = .{ .lit = "node:22" } };
-    try std.testing.expect(unsupported(base, false, &.{}) == null);
+    try std.testing.expect(unsupported(base, false) == null);
 
     var jc = base;
     jc.options = .{ .lit = "--user 1001 -e A=1 --workdir /x --health-cmd true" };
-    try std.testing.expect(unsupported(jc, false, &.{}) == null);
+    try std.testing.expect(unsupported(jc, false) == null);
     // The default image's user is the runner's choice, not the container's.
-    try std.testing.expect(unsupported(jc, true, &.{}) != null);
+    try std.testing.expect(unsupported(jc, true) != null);
     jc.options = .{ .lit = "-e A=1" };
-    try std.testing.expect(unsupported(jc, true, &.{}) == null);
+    try std.testing.expect(unsupported(jc, true) == null);
 
     jc.options = .{ .lit = "--hostname h --add-host a:10.0.0.1 --shm-size 1g --tmpfs /x --init" };
-    try std.testing.expect(unsupported(jc, false, &.{}) == null);
+    try std.testing.expect(unsupported(jc, false) == null);
     // A tmpfs over, or under, a volume would hide it: not native.
     jc.volumes = &.{.{ .lit = "/x/data" }};
-    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false, &.{}).?, "--tmpfs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false).?, "--tmpfs") != null);
     jc.volumes = &.{.{ .lit = "/y" }};
-    try std.testing.expect(unsupported(jc, false, &.{}) == null);
+    try std.testing.expect(unsupported(jc, false) == null);
     jc.volumes = &.{};
 
     // The sandbox's own powers are not for a workflow to ask for: each is refused by name.
@@ -1199,29 +1425,29 @@ test "unsupported: ports and volumes fall back, options by what they hold" {
         "--userns host",  "--blkio-weight 2",
     }) |flag| {
         jc.options = .{ .lit = flag };
-        const why = unsupported(jc, false, &.{}).?;
+        const why = unsupported(jc, false).?;
         const name = flag[0 .. std.mem.indexOfAny(u8, flag, " =") orelse flag.len];
         try std.testing.expect(std.mem.indexOf(u8, why, name) != null);
     }
     jc.options = .{ .lit = "--privileged" };
-    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false, &.{}).?, "--privileged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false).?, "--privileged") != null);
     jc.options = .{ .expr = "matrix.options" };
-    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false, &.{}).?, "expression") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false).?, "expression") != null);
 
     // Ports Docker publishes are native (`publish.zig` decides at the job's start what the
     // operator allows); the forms that are not are refused, and the reason names the entry.
     jc = base;
     for ([_][]const u8{ "8080:80", "80", "127.0.0.1:8080:80/tcp", "0.0.0.0::53/udp" }) |p| {
         jc.ports = &.{.{ .lit = p }};
-        try std.testing.expect(unsupported(jc, false, &.{}) == null);
+        try std.testing.expect(unsupported(jc, false) == null);
     }
     for ([_][]const u8{ "8000-8010:8000-8010", "[::1]:8080:80", "80/sctp" }) |p| {
         jc.ports = &.{.{ .lit = p }};
-        const why = unsupported(jc, false, &.{}).?;
+        const why = unsupported(jc, false).?;
         try std.testing.expect(std.mem.indexOf(u8, why, p) != null);
     }
     jc.ports = &.{.{ .expr = "matrix.ports" }};
-    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false, &.{}).?, "expression") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false).?, "expression") != null);
 }
 
 test "ports read as docker create -p reads them" {
@@ -1362,7 +1588,7 @@ test "unsupported: a list of volumes is carried out whole, or the job falls back
     const base: job_mod.Service = .{ .name = "", .image = .{ .lit = "node:22" } };
     var jc = base;
     jc.volumes = &.{ .{ .lit = "/data" }, .{ .lit = "cache:/cache" }, .{ .lit = "other:/other:ro" } };
-    try std.testing.expect(unsupported(jc, false, &.{}) == null);
+    try std.testing.expect(unsupported(jc, false) == null);
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     var why: []const u8 = "";
@@ -1377,35 +1603,28 @@ test "unsupported: a list of volumes is carried out whole, or the job falls back
 
     // A host path stays native: the job decides it, and fails if the operator does not allow it.
     jc.volumes = &.{ .{ .lit = "/data" }, .{ .lit = "/srv:/srv:ro" } };
-    try std.testing.expect(unsupported(jc, false, &.{}) == null);
+    try std.testing.expect(unsupported(jc, false) == null);
     const hv = try volumes(a.allocator(), jc.volumes, &why);
     try std.testing.expectEqualStrings("/srv", hv.list[1].host.?);
     // One that is not carried out refuses the whole list, and the reason names it.
     jc.volumes = &.{ .{ .lit = "/data" }, .{ .lit = "/other:ro" } };
-    const ro = unsupported(jc, false, &.{}).?;
+    const ro = unsupported(jc, false).?;
     try std.testing.expect(std.mem.indexOf(u8, ro, "`/other:ro`") != null);
     // An expression is read after this is decided.
     jc.volumes = &.{.{ .expr = "matrix.volume" }};
-    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false, &.{}).?, "expression") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false).?, "expression") != null);
     // Two volumes at one path, and one name at two paths.
     jc.volumes = &.{ .{ .lit = "a1:/x" }, .{ .lit = "b1:/x" } };
-    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false, &.{}).?, "earlier volume") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false).?, "earlier volume") != null);
     jc.volumes = &.{ .{ .lit = "/x/" }, .{ .lit = "/x" } };
-    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false, &.{}).?, "earlier volume") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false).?, "earlier volume") != null);
     jc.volumes = &.{ .{ .lit = "a1:/x" }, .{ .lit = "a1:/y" } };
-    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false, &.{}).?, "two paths") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false).?, "two paths") != null);
 
-    // A native service mounts no volume, so a named volume the service lists could not be shared;
-    // an anonymous one is the job container's alone.
-    var svc: job_mod.Service = .{ .name = "db", .image = .{ .lit = "postgres:17" } };
-    svc.volumes = &.{.{ .lit = "cache:/var/lib/postgresql" }};
+    // A named volume a service lists too is the service's refusal (`serviceVolume`), not the
+    // job container's.
     jc.volumes = &.{.{ .lit = "cache:/cache" }};
-    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false, &.{svc}).?, "service") != null);
-    jc.volumes = &.{.{ .lit = "/cache" }};
-    try std.testing.expect(unsupported(jc, false, &.{svc}) == null);
-    svc.volumes = &.{};
-    jc.volumes = &.{.{ .lit = "cache:/cache" }};
-    try std.testing.expect(unsupported(jc, false, &.{svc}) == null);
+    try std.testing.expect(unsupported(jc, false) == null);
 }
 
 test "tmpfs refused where it would hide what the runner mounts or puts in place, above or below" {
@@ -1447,7 +1666,7 @@ test "unsupported: a tmpfs that cannot be checked against the volumes is not nat
         var jc: job_mod.Service = .{ .name = "", .image = .{ .lit = "node:22" } };
         jc.options = .{ .lit = text.items };
         jc.volumes = &.{.{ .lit = "/data" }};
-        const why = unsupported(jc, false, &.{}) orelse continue;
+        const why = unsupported(jc, false) orelse continue;
         if (std.mem.indexOf(u8, why, "could not be checked") != null) found = true;
     }
     try std.testing.expect(found);

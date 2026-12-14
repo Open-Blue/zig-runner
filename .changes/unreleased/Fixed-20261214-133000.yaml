@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A service''s options and volumes are carried out or refused, never warned about and ignored. -e, -u, -w, --entrypoint, --hostname, --shm-size, --tmpfs and the health flags now take effect in the service''s sandbox, and a service''s anonymous volume is its own directory; --init, --name and --label are accepted with no effect. Anything else (resource limits such as --memory or --cpus, --add-host, --network-alias, --privileged, named volumes and host paths, ...) fails the job in Set up job, naming the service and the option, where it used to run without it.'
+time: 2026-12-14T13:30:00.000000000+00:00

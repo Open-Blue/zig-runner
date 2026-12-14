@@ -697,7 +697,7 @@ pub fn unsupported(io: std.Io, job: job_mod.Job, opts: job_steps.Options, cfg: C
             .lit => |l| std.mem.eql(u8, job_steps.resolveImage(l), job_steps.default_image),
             .expr => true,
         };
-        if (container_options.unsupportedWith(jc, opts.provision and default_image, job.services, cfg.docker_api)) |why| return why;
+        if (container_options.unsupportedWith(jc, opts.provision and default_image, cfg.docker_api)) |why| return why;
     }
     if (job.services.len > 0) if (servicesUnsupported(job, cfg)) |why| return why;
     if (job.container) |jc| if (jc.ports.len > 0 and std.os.linux.geteuid() != 0)
@@ -737,8 +737,9 @@ pub fn untrustedRefusal(cfg: Config) ?[]const u8 {
     return null;
 }
 
-/// Why the job's services cannot be native: they need the job's own network (a root runner), and
-/// each its image named literally (pulled natively, `pullImage`). Null when they can.
+/// Why the job's services cannot be native: they need the job's own network (a root runner),
+/// each its image named literally (pulled natively, `pullImage`), and literal `options:` and
+/// `volumes:` it can carry out (`container_options.serviceUnsupported`). Null when they can.
 fn servicesUnsupported(job: job_mod.Job, cfg: Config) ?[]const u8 {
     if (std.os.linux.geteuid() != 0 and !cfg.test_rootless_services) return "native `services:` " ++
         "need the job's own network, which a rootless runner does not give (phase 5)";
@@ -746,6 +747,8 @@ fn servicesUnsupported(job: job_mod.Job, cfg: Config) ?[]const u8 {
         .lit => {},
         .expr => return "a service's image given by an expression is not native yet",
     };
+    // Its options and volumes carried out or refused by name, never ignored, as a job container's.
+    for (job.services) |svc| if (container_options.serviceUnsupported(svc)) |why| return why;
     return null;
 }
 
