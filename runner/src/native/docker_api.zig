@@ -18,7 +18,8 @@
 //! (`api_buildx.zig`), so that docker/setup-buildx-action's default builder works with no
 //! container run: the entries it shares with the job's own images and containers answer for its
 //! pull of moby/buildkit, its GPU probe and its `buildx_buildkit_*` container first
-//! (`standIn`), and its execs and state volume have entries of their own. Everything else is 501
+//! (`standIn`), and its execs and state volume have entries of their own, as has `docker load` of
+//! what its `--load` sends (`serveLoad`: an image of this job's builds, named). Everything else is 501
 //! `{"message":"not supported by zig-runner yet: <METHOD> <path>"}`; `/build?version=2` gets the
 //! hint of what is served instead.
 //!
@@ -48,6 +49,7 @@ const oci_layer = @import("oci/layer.zig");
 const registry = @import("oci/registry.zig");
 const buildkit = @import("buildkit.zig");
 const api_buildx = @import("api_buildx.zig");
+const oci_push = @import("oci/push.zig");
 const h2 = @import("../h2.zig");
 const Sha256 = @import("../sha256.zig").Sha256;
 
@@ -172,6 +174,22 @@ pub const Pushed = union(enum) {
     failed: []const u8,
 };
 
+/// What BuildKit's `oci` and `docker` exporters hand the runner (`Runner.layoutFn`): the image
+/// the build made, as the tar `docker buildx build --load` hands `docker load`.
+pub const LayoutRequest = struct {
+    image: *const docker_images.Image,
+    /// Its names, `registry/repository:tag`, said in the layout.
+    names: []const []const u8,
+    /// Docker's `manifest.json` too (the `docker` exporter's).
+    docker: bool,
+};
+
+pub const Laid = union(enum) {
+    /// Its blobs held in the image store until its `deinit`.
+    laid: oci_push.Layout,
+    failed: []const u8,
+};
+
 /// What starts the job's containers, pulls their images and pushes the job's images
 /// (`POST /containers/{id}/start`, `POST /images/create`, `POST /images/{name}/push`), on the
 /// connection's thread: `Backend`'s, over the job's sandboxes and the image store
@@ -188,6 +206,8 @@ pub const Runner = struct {
     /// Pushes `req.image` to `req.target` (`oci/push.zig`): its manifest's digest and size, or why
     /// not. A cancel is returned as the error it is.
     pushFn: *const fn (ptr: *anyopaque, a: Allocator, req: PushRequest) anyerror!Pushed,
+    /// `req.image` as an OCI image layout (`oci/push.zig`), or why not.
+    layoutFn: *const fn (ptr: *anyopaque, a: Allocator, req: LayoutRequest) anyerror!Laid,
 };
 
 pub const Config = struct {
@@ -985,7 +1005,7 @@ const Answer = struct {
 };
 
 const Handoff = struct {
-    kind: enum { create, pull, push, wait, attach, logs, grpc, session, exec_create, exec_start, archive },
+    kind: enum { create, pull, push, wait, attach, logs, grpc, session, exec_create, exec_start, archive, load },
     /// The container's name or ID, or the image's name for a push, as the path gave it.
     target: []const u8 = "",
     query: []const u8,
@@ -1122,6 +1142,7 @@ fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answ
             return .{ .status = 200, .body = try imageListJson(a, try s.images.list(a)) };
         },
         .pull => .{ .status = 200, .body = "", .handoff = .{ .kind = .pull, .query = query } },
+        .image_load => .{ .status = 200, .body = "", .handoff = .{ .kind = .load, .query = query } },
         .image_inspect => {
             const named = s.images.inspect(a, name) catch |e| return try imageFailure(a, e, name);
             return .{ .status = 200, .body = try imageInspectJson(a, named) };
@@ -1184,6 +1205,7 @@ pub const endpoints = [_]Endpoint{
     .{ .method = "POST", .path = "/build", .route = .build, .serves = "docker build" },
     .{ .method = "GET", .path = "/images/json", .route = .images, .serves = "docker images" },
     .{ .method = "POST", .path = "/images/create", .route = .pull, .serves = "docker pull" },
+    .{ .method = "POST", .path = "/images/load", .route = .image_load, .serves = "docker load" },
     .{ .method = "GET", .path = "/images/{name}/json", .route = .image_inspect, .serves = "docker image inspect" },
     .{ .method = "POST", .path = "/images/{name}/tag", .route = .image_tag, .serves = "docker tag" },
     .{ .method = "POST", .path = "/images/{name}/push", .route = .image_push, .serves = "docker push" },
@@ -1246,6 +1268,7 @@ pub const Route = enum {
     build,
     images,
     pull,
+    image_load,
     image_inspect,
     image_tag,
     image_push,
@@ -2250,6 +2273,7 @@ fn serveHandoff(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Hando
         .exec_create => serveExecCreate(s, fd, a, req, h, prefix),
         .exec_start => serveExecStart(s, fd, a, req, h, prefix),
         .archive => serveArchive(s, fd, a, req, h, prefix),
+        .load => serveLoad(s, fd, a, req, prefix),
     }
 }
 
@@ -2546,6 +2570,61 @@ fn serveArchive(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Hando
         .body => |b| b,
     };
     finishWith(s, fd, a, req, answerOrOom(a, archiveTo(a, s, h.target, body)), true);
+}
+
+/// `POST /images/load`: `docker load`, as `docker buildx build --load` on the docker-container
+/// driver sends it: the tar BuildKit's `oci` or `docker` exporter made of a build of this job's
+/// (`buildkit.exportLayout`). Its `index.json` is read as the tar streams by; each image it lists
+/// is one of this job's builds by its manifest's digest, and is named as the layout names it.
+/// Its blobs are passed over: the image is in the job's index already. A tar of any other
+/// image is refused: the job's images are its builds and its pulls.
+fn serveLoad(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, prefix: []const u8) void {
+    var src: BodySource = .{ .s = s, .fd = fd, .idle_ms = s.cfg.limits.body_idle_ms };
+    src.start(prefix);
+    var buf: [64 * 1024]u8 = undefined;
+    var scan: api_buildx.TarScan = .init(a, &buf);
+    const got: BodyError!void = if (receiveBody(&src, req, &scan.interface, s.cfg.limits.context_bytes)) |_|
+        scan.interface.flush()
+    else |e|
+        e;
+    got catch |e| return finishWith(s, fd, a, req, switch (e) {
+        error.TooLarge => failure(a, 413, "the image's tar is over this job's limit") catch Answer.oom,
+        error.Timeout => blk: {
+            s.bump("timeouts");
+            break :blk failure(a, 408, "the request's body stopped arriving") catch Answer.oom;
+        },
+        error.Malformed => failure(a, 400, "malformed chunked body") catch Answer.oom,
+        error.WriteFailed => if (scan.bad) |why| failure(a, 400, why) catch Answer.oom else Answer.oom,
+        error.Gone => return,
+    }, false);
+    finishWith(s, fd, a, req, answerOrOom(a, loadOf(s, a, &scan)), true);
+}
+
+fn loadOf(s: *Server, a: Allocator, scan: *const api_buildx.TarScan) !Answer {
+    if (scan.bad) |why| return failure(a, 400, why);
+    const not_built = "not supported by zig-runner yet: docker load of an image this job's buildx did not build " ++
+        "(only --load on the docker-container driver loads, its build's own image)";
+    if (scan.index.items.len == 0) return failure(a, 501, not_built);
+    const named = (try api_buildx.indexImages(a, scan.index.items)) orelse return failure(a, 400, "the tar's index.json is not an OCI index");
+    if (named.len == 0) return failure(a, 400, "the tar's index.json lists no image");
+    var out: std.ArrayList(u8) = .empty;
+    for (named) |n| {
+        const id = id: {
+            const st = &s.builders;
+            st.lock(s.io);
+            defer st.unlock(s.io);
+            break :id try st.exportedImage(a, n.digest);
+        } orelse return failure(a, 501, not_built);
+        if (n.name.len == 0) {
+            try out.appendSlice(a, try jsonLine(a, .{ .stream = try std.fmt.allocPrint(a, "Loaded image ID: {s}\n", .{id}) }));
+            continue;
+        }
+        var nb: [400]u8 = undefined;
+        const short = docker_images.normalize(&nb, n.name) catch return failure(a, 400, "invalid reference format");
+        s.images.tag(id, short, "") catch |e| return imageFailure(a, e, short);
+        try out.appendSlice(a, try jsonLine(a, .{ .stream = try std.fmt.allocPrint(a, "Loaded image: {s}\n", .{short}) }));
+    }
+    return .{ .status = 200, .body = out.items };
 }
 
 fn archiveTo(a: Allocator, s: *Server, name: []const u8, tar: []const u8) !Answer {
@@ -4858,7 +4937,22 @@ const FakeRunner = struct {
     }
 
     fn runner(fr: *FakeRunner) Runner {
-        return .{ .ptr = fr, .pullFn = pull, .startFn = start, .pushFn = push };
+        return .{ .ptr = fr, .pullFn = pull, .startFn = start, .pushFn = push, .layoutFn = layout };
+    }
+
+    /// The image's layout: with a `store`, the real one; else of blobs made up in memory.
+    fn layout(ptr: *anyopaque, a: Allocator, req: LayoutRequest) anyerror!Laid {
+        const fr: *FakeRunner = @ptrCast(@alignCast(ptr));
+        if (fr.store.len > 0) {
+            var why: []const u8 = "";
+            return .{ .laid = oci_push.layout(a, testing.allocator, testing.io, .{ .root = fr.store }, .{
+                .lowers = req.image.lowers,
+                .config = req.image.config,
+                .created_ms = req.image.created_ms,
+            }, .{ .names = req.names, .ids = .{ .base = linux.getuid(), .count = 1 }, .docker = req.docker }, &why) catch |e|
+                return .{ .failed = if (why.len > 0) why else @errorName(e) } };
+        }
+        return .{ .laid = try fakeLayout(a, req) };
     }
 
     /// Says each kind of progress once, as `push.push` would, and fails a target in `denied/`
@@ -5232,8 +5326,26 @@ test "docker api: a container option not served is refused by name before anythi
 
 // --- push (stage 3) ---
 
-const oci_push = @import("oci/push.zig");
 const testregistry = @import("oci/testregistry.zig");
+
+/// A layout of blobs made up from the image's ID: a layer, and a config naming it.
+pub fn fakeLayout(a: Allocator, req: LayoutRequest) !oci_push.Layout {
+    const layer_bytes = try std.fmt.allocPrint(a, "a layer of {s}", .{req.image.id});
+    const config_bytes = try std.fmt.allocPrint(a, "{{\"id\":\"{s}\"}}", .{req.image.id});
+    var l = try oci_push.layoutOf(a, &.{.{
+        .digest = try registry.digestOf(a, layer_bytes),
+        .size = layer_bytes.len,
+        .media_type = registry.oci_layer_gzip,
+        .bytes = layer_bytes,
+    }}, .{
+        .digest = try registry.digestOf(a, config_bytes),
+        .size = config_bytes.len,
+        .media_type = registry.oci_config,
+        .bytes = config_bytes,
+    }, .{ .architecture = "amd64" }, req.names, req.image.created_ms, req.docker);
+    l.io = testing.io;
+    return l;
+}
 
 /// `X-Registry-Auth` for `login` (Docker's JSON), as the CLI writes it: URL-safe base64. Encoded
 /// at run time: an encoded login in the source is what a secret scan flags.

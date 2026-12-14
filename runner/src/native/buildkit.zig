@@ -745,6 +745,9 @@ const Build = struct {
     push: bool = false,
     /// No exporter: buildx's probe, or a build only checked.
     exports: bool = false,
+    /// Which: `moby` and `image` keep it in the job's index (and push it); `oci` and `docker`
+    /// send it to the client as a layout's tar (`exportLayout`).
+    exporter: Exporter = .moby,
     provenance: ?Provenance = null,
     started_ms: i64 = 0,
     /// What the gateway built, by the id its reference was given.
@@ -1201,6 +1204,18 @@ fn streamStatus(c: *Call) !void {
 
 const Refusal = error{Refused};
 
+const Exporter = enum {
+    /// Docker's own (the `docker` driver's): the image in the job's index, pushed when asked.
+    moby,
+    /// BuildKit's registry exporter, as the docker-container driver's `--push` asks it.
+    image,
+    /// An OCI layout's tar, sent to the client: `--load` on the docker-container driver, or
+    /// `--output type=oci`.
+    oci,
+    /// The same with Docker's `manifest.json` (`--output type=docker`).
+    docker,
+};
+
 /// What a build's `Control/Solve` asks, or what of it is not served (`why`).
 fn parseSolve(a: Allocator, req: []const u8, b: *Build, why: *[]const u8) !void {
     var r: pb.Reader = .init(req);
@@ -1242,26 +1257,32 @@ fn parseSolve(a: Allocator, req: []const u8, b: *Build, why: *[]const u8) !void 
     if (exporters.items.len > 1) return refuse(why, "more than one output");
     if (exporters.items.len == 1) {
         const e = exporters.items[0];
-        if (!std.mem.eql(u8, e.kind, "moby")) return refuse(why, try std.fmt.allocPrint(a, "the {s} exporter " ++
-            "(--output type={s}); the job's images are its Docker API's, --load and --push", .{ e.kind, e.kind }));
+        b.exporter = std.meta.stringToEnum(Exporter, e.kind) orelse return refuse(why, try std.fmt.allocPrint(a, "the {s} exporter " ++
+            "(--output type={s}); the job's images are its Docker API's, --load and --push", .{ try clean(a, e.kind), try clean(a, e.kind) }));
         b.exports = true;
+        const layout = b.exporter == .oci or b.exporter == .docker;
         var names: std.ArrayList([]const u8) = .empty;
         for (e.attrs) |at| {
             if (std.mem.eql(u8, at.key, "name")) {
                 var it = std.mem.splitScalar(u8, at.value, ',');
                 while (it.next()) |n| if (std.mem.trim(u8, n, " ").len > 0) try names.append(a, std.mem.trim(u8, n, " "));
-            } else if (std.mem.eql(u8, at.key, "push")) {
+            } else if (std.mem.eql(u8, at.key, "push") and !layout) {
                 b.push = std.mem.eql(u8, at.value, "true") or std.mem.eql(u8, at.value, "1");
                 if (!b.push and !std.mem.eql(u8, at.value, "false") and !std.mem.eql(u8, at.value, "0"))
                     return refuse(why, "an output's push that is neither true nor false");
-            } else if (std.mem.eql(u8, at.key, "unpack") and std.mem.eql(u8, at.value, "true")) {
+            } else if (std.mem.eql(u8, at.key, "unpack") and std.mem.eql(u8, at.value, "true") and !layout) {
                 // The job's images are unpacked: what `unpack` asks.
+            } else if (std.mem.eql(u8, at.key, "prefer-image-digest") and layout) {
+                // The layout's digest is its manifest's, as this asks.
             } else {
                 return refuse(why, try std.fmt.allocPrint(a, "the output's option {s}", .{try clean(a, at.key)}));
             }
         }
         b.export_names = names.items;
         if (b.push and names.items.len == 0) return refuse(why, "a push with no tag (-t)");
+        // BuildKit's image exporter keeps an image only in its own store: here, only a push of it.
+        if (b.exporter == .image and !b.push) return refuse(why, "the image exporter without a push " ++
+            "(--output type=image): the job's images are its Docker API's, --load and --push");
     }
 }
 
@@ -1322,13 +1343,22 @@ fn solve(c: *Call) !void {
         },
         else => return e,
     };
-    const prov = provenanceOf(ba, parsed.attrs, &why) catch |e| switch (e) {
+    var prov = provenanceOf(ba, parsed.attrs, &why) catch |e| switch (e) {
         error.Refused => {
             refusedBuild(s, b.ref);
             return c.failWith(.unimplemented, try notServed(c.a, why));
         },
         else => return e,
     };
+    if (prov != null and (parsed.exporter == .oci or parsed.exporter == .docker)) {
+        if (!prov.?.inline_only) {
+            refusedBuild(s, b.ref);
+            return c.failWith(.unimplemented, try notServed(c.a, "a provenance attestation in an OCI layout " ++
+                "(--output type=oci or docker with --provenance): set provenance: false, or push the image"));
+        }
+        // Asked only of an image kept or pushed: a layout goes without it, as BuildKit's does.
+        prov = null;
+    }
     {
         h.lock(s.io);
         defer h.unlock(s.io);
@@ -1337,6 +1367,7 @@ fn solve(c: *Call) !void {
         b.export_names = parsed.export_names;
         b.push = parsed.push;
         b.exports = parsed.exports;
+        b.exporter = parsed.exporter;
         b.provenance = prov;
         b.started_ms = realMs();
         b.solving = true;
@@ -1356,6 +1387,7 @@ fn solve(c: *Call) !void {
         return c.ok("");
     };
     if (!b.exports) return c.ok("");
+    if (b.exporter == .oci or b.exporter == .docker) return exportLayout(c, b, &said, img);
     return exportImage(c, b, &said, img);
 }
 
@@ -1433,6 +1465,147 @@ fn exportImage(c: *Call, b: *Build, said: *Said, built: docker_images.Image) !vo
     if (b.export_names.len > 0) try out.mapEntry(1, "image.name", try std.mem.join(a, ",", b.export_names));
     return c.ok(out.bytesWritten());
 }
+
+/// The `oci` and `docker` exporters: the image kept in the job's index under no name, made a
+/// layout (`Runner.layoutFn`), and sent as its tar through the client's session
+/// (`FileSend/DiffCopy`, which buildx hands `docker load`, or writes to `dest`). The load finds
+/// it by its manifest's digest (`api_buildx.Stand.exported`): only what this job built is loaded.
+fn exportLayout(c: *Call, b: *Build, said: *Said, built: docker_images.Image) !void {
+    const s = c.s;
+    const a = c.a;
+    const runner = s.cfg.runner orelse
+        return c.failWith(.unimplemented, "not supported by zig-runner yet: an image's layout (this job's API has no runner)");
+    said.begin(if (b.exporter == .docker) "exporting to docker image format" else "exporting to oci image format");
+    const kept = s.images.put(built, null) catch |e| return exportFailed(c, said, e);
+    var names: std.ArrayList([]const u8) = .empty;
+    for (b.export_names) |name| {
+        const ref = registry.parseRef(a, name) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            error.InvalidImageReference => return exportFailed(c, said, error.InvalidReference),
+        };
+        try names.append(a, try std.fmt.allocPrint(a, "{s}/{s}:{s}", .{ ref.registry, ref.repository, ref.tag }));
+    }
+    const laid = runner.layoutFn(runner.ptr, a, .{ .image = kept, .names = names.items, .docker = b.exporter == .docker }) catch |e| {
+        if (e == error.Canceled or e == error.OutOfMemory) return e;
+        return exportFailed(c, said, e);
+    };
+    var l = switch (laid) {
+        .failed => |why| {
+            said.end(why);
+            return c.failWith(.unknown, why);
+        },
+        .laid => |l| l,
+    };
+    defer l.deinit();
+    for (l.blobs) |blob| said.log(try std.fmt.allocPrint(a, "exporting {s} done\n", .{blob.digest}));
+    {
+        const st = &s.builders;
+        st.lock(s.io);
+        defer st.unlock(s.io);
+        st.exported(l.manifest.digest, kept.id);
+    }
+    const enc = std.base64.standard.Encoder;
+    const desc_json = try std.fmt.allocPrint(a, "{{\"mediaType\":\"{s}\",\"digest\":\"{s}\",\"size\":{d}}}", .{ l.manifest.media_type, l.manifest.digest, l.manifest.size });
+    const descriptor = enc.encode(try a.alloc(u8, enc.calcSize(desc_json.len)), desc_json);
+    const joined = try std.mem.join(a, ",", names.items);
+    said.log("sending tarball\n");
+    sendLayout(c, b, &l, descriptor, joined) catch |e| switch (e) {
+        error.OutOfMemory, error.Canceled => |x| return x,
+        else => {
+            const why = try std.fmt.allocPrint(a, "sending the image's tar to the client: {t}", .{e});
+            said.end(why);
+            return c.failWith(.unknown, why);
+        },
+    };
+    said.end(null);
+    var out: pb.Writer = .init(a);
+    try out.mapEntry(1, "containerimage.digest", l.manifest.digest);
+    try out.mapEntry(1, "containerimage.config.digest", l.config.digest);
+    try out.mapEntry(1, "containerimage.descriptor", descriptor);
+    if (joined.len > 0) try out.mapEntry(1, "image.name", joined);
+    return c.ok(out.bytesWritten());
+}
+
+/// The layout's tar, to the client's session's `FileSend/DiffCopy` as BuildKit sends it: the
+/// exporter's response in the headers, the tar in `BytesMessage`s of 32 KiB, then the end; the
+/// client's end says it has it all.
+fn sendLayout(c: *Call, b: *Build, l: *const oci_push.Layout, descriptor: []const u8, names: []const u8) !void {
+    const a = c.a;
+    const method = "/moby.filesync.v1.FileSend/DiffCopy";
+    const sess = (try sessionFor(c.s, c.st.conn, b.session)) orelse return error.NoSession;
+    defer sess.conn.releaseUser();
+    if (!sess.serves(method)) return error.ClientTakesNoTar;
+    var extra: std.ArrayList(h2.Header) = .empty;
+    try extra.append(a, .{ .name = "exporter-md-containerimage.digest", .value = l.manifest.digest });
+    try extra.append(a, .{ .name = "exporter-md-containerimage.config.digest", .value = l.config.digest });
+    try extra.append(a, .{ .name = "exporter-md-containerimage.descriptor", .value = descriptor });
+    if (names.len > 0) try extra.append(a, .{ .name = "exporter-md-image.name", .value = names });
+    try extra.append(a, .{ .name = "buildkit-attachable-exporter-id", .value = "0" });
+    const st = try h2.call(sess.conn, method, extra.items);
+    defer st.release();
+    var buf: [32 * 1024]u8 = undefined;
+    var mw: MessageWriter = .{ .st = st, .interface = .{ .vtable = &.{ .drain = MessageWriter.drain }, .buffer = &buf, .end = 0 } };
+    l.write(&mw.interface) catch |e| return mw.err orelse e;
+    mw.interface.flush() catch return mw.err orelse error.WriteFailed;
+    try st.write("", true);
+    // The client's end: its trailers, once the tar is all where it goes (`docker load` has
+    // read it). A slow load is waited for as long as the session lasts.
+    while (true) {
+        const m = h2.readMessage(st, a, 1 << 20) catch |e| switch (e) {
+            error.Timeout => if (sess.conn.isClosed()) return error.Closed else continue,
+            else => |x| return x,
+        };
+        if (m == null) break;
+    }
+    if ((try h2.ended(st, a)).status != .ok) return error.ClientRefusedTar;
+}
+
+/// Bytes written as `BytesMessage`s (field 1) on a stream, one per buffer's worth.
+const MessageWriter = struct {
+    st: *h2.Stream,
+    interface: std.Io.Writer,
+    scratch: [32 * 1024 + 8]u8 = undefined,
+    err: ?anyerror = null,
+
+    fn send(m: *MessageWriter, bytes: []const u8) std.Io.Writer.Error!void {
+        var rest = bytes;
+        while (rest.len > 0) {
+            const n = @min(rest.len, 32 * 1024);
+            m.scratch[0] = 0x0a;
+            var len: usize = 1;
+            var v: usize = n;
+            while (v >= 0x80) : (v >>= 7) {
+                m.scratch[len] = @as(u8, @truncate(v)) | 0x80;
+                len += 1;
+            }
+            m.scratch[len] = @truncate(v);
+            len += 1;
+            @memcpy(m.scratch[len..][0..n], rest[0..n]);
+            h2.writeMessage(m.st, m.scratch[0 .. len + n], false) catch |e| {
+                m.err = e;
+                return error.WriteFailed;
+            };
+            rest = rest[n..];
+        }
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const m: *MessageWriter = @fieldParentPtr("interface", w);
+        try m.send(w.buffered());
+        w.end = 0;
+        if (data.len == 0) return 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |bytes| {
+            try m.send(bytes);
+            n += bytes.len;
+        }
+        for (0..splat) |_| {
+            try m.send(data[data.len - 1]);
+            n += data[data.len - 1].len;
+        }
+        return n;
+    }
+};
 
 fn exportFailed(c: *Call, said: *Said, e: anyerror) !void {
     const why = switch (e) {
@@ -1797,6 +1970,9 @@ fn gatewayReturn(c: *Call) !void {
 /// `attest:provenance`, as the runner makes it: SLSA v0.2, mode=min.
 const Provenance = struct {
     builder_id: []const u8 = "",
+    /// Only on an image pushed or kept (`inline-only=true`, buildx's with `--load`): a layout
+    /// goes without it.
+    inline_only: bool = false,
 };
 
 /// The build's `attest:provenance` (null when it asks for none), or what of it is not served.
@@ -1818,8 +1994,10 @@ fn provenanceOf(a: Allocator, attrs: []const Attr, why: *[]const u8) !?Provenanc
                     if (!std.mem.eql(u8, v, "min")) return refuse(why, try std.fmt.allocPrint(a, "provenance mode={s}", .{try clean(a, v)}));
                 } else if (std.mem.eql(u8, k, "builder-id")) {
                     prov.builder_id = v;
-                } else if (std.mem.eql(u8, k, "inline-only") or std.mem.eql(u8, k, "type")) {
-                    // Only on the image, as the runner's always is; `type=provenance` is this.
+                } else if (std.mem.eql(u8, k, "inline-only")) {
+                    prov.inline_only = std.mem.eql(u8, v, "true");
+                } else if (std.mem.eql(u8, k, "type")) {
+                    // `type=provenance` is this.
                 } else if (std.mem.eql(u8, k, "version")) {
                     if (!std.mem.eql(u8, v, "v0.2")) return refuse(why, try std.fmt.allocPrint(a, "SLSA provenance version {s} " ++
                         "(the runner writes v0.2's)", .{try clean(a, v)}));
@@ -2142,7 +2320,17 @@ const FakeCli = struct {
         /// The exclude patterns the runner sent for the context, as the client saw them.
         excludes: std.ArrayList([]const u8) = .empty,
         credentials_asked: std.atomic.Value(u32) = .init(0),
+        /// What `FileSend/DiffCopy` brought (an exporter's tar), and its `exporter-md-*` digest.
+        received: std.ArrayList(u8) = .empty,
+        received_digest: std.ArrayList(u8) = .empty,
         mu: std.Io.Mutex = .init,
+
+        fn deinit(f: *Files) void {
+            for (f.excludes.items) |x| testing.allocator.free(x);
+            f.excludes.deinit(testing.allocator);
+            f.received.deinit(testing.allocator);
+            f.received_digest.deinit(testing.allocator);
+        }
     };
 
     fn upgrade(path: []const u8, head: []const u8) !struct { fd: linux.fd_t, rest: []const u8 } {
@@ -2320,6 +2508,22 @@ const FakeCli = struct {
             // The test's runner fails on what it does not get.
             return r.finish(a, .ok, "") catch return;
         }
+        if (std.mem.eql(u8, path, "/moby.filesync.v1.FileSend/DiffCopy")) {
+            // buildx's: the bytes, written where they go (here, kept), then the end.
+            const f = cli.files;
+            f.mu.lockUncancelable(testing.io);
+            f.received_digest.appendSlice(testing.allocator, h2.field(headers, "exporter-md-containerimage.digest") orelse "") catch return;
+            f.mu.unlock(testing.io);
+            while (h2.readMessage(st, a, h2.max_message) catch return) |m| {
+                var mr: pb.Reader = .init(m);
+                while (mr.next() catch return) |fld| if (fld.num == 1) {
+                    f.mu.lockUncancelable(testing.io);
+                    defer f.mu.unlock(testing.io);
+                    f.received.appendSlice(testing.allocator, fld.bytes() catch return) catch return;
+                };
+            }
+            return r.finish(a, .ok, "") catch return;
+        }
         if (!std.mem.eql(u8, path, "/moby.filesync.v1.FileSync/DiffCopy")) return r.finish(a, .unimplemented, "no") catch return;
         cli.sendDir(a, st, &r, headers) catch |e| std.debug.print("the fake CLI's DiffCopy: {t}\n", .{e});
     }
@@ -2437,7 +2641,11 @@ const FakeRunner = struct {
     had_provenance: bool = false,
 
     fn runner(fr: *FakeRunner) docker_api.Runner {
-        return .{ .ptr = fr, .pullFn = pull, .startFn = start, .pushFn = push };
+        return .{ .ptr = fr, .pullFn = pull, .startFn = start, .pushFn = push, .layoutFn = layout };
+    }
+
+    fn layout(_: *anyopaque, a: Allocator, req: docker_api.LayoutRequest) anyerror!docker_api.Laid {
+        return .{ .laid = try docker_api.fakeLayout(a, req) };
     }
 
     fn pull(_: *anyopaque, _: Allocator, _: []const u8, _: ?docker_api.Auth, _: docker_api.Progress) anyerror!docker_api.Built {
@@ -2481,8 +2689,10 @@ fn solveRequest(a: Allocator, ref: []const u8, attrs: []const [2][]const u8, exp
     try w.bytes(5, "sess-1");
     for (attrs) |kv| try w.mapEntry(7, kv[0], kv[1]);
     var e: pb.Writer = .init(a);
-    try e.bytes(1, "moby");
-    for (exporter) |kv| try e.mapEntry(2, kv[0], kv[1]);
+    // `@type` names another exporter than `moby`.
+    const kind = if (exporter.len > 0 and std.mem.eql(u8, exporter[0][0], "@type")) exporter[0][1] else "moby";
+    try e.bytes(1, kind);
+    for (exporter) |kv| if (!std.mem.eql(u8, kv[0], "@type")) try e.mapEntry(2, kv[0], kv[1]);
     try w.bytesAlways(13, e.bytesWritten());
     try w.out.appendSlice(a, extra);
     return w.bytesWritten();
@@ -2713,6 +2923,89 @@ test "buildkit: the docker-container driver's session, tunnelled in Control/Sess
     stopped = true;
 }
 
+/// A request to the API on a connection of its own, its whole answer once the server closes it.
+fn rawCall(a: Allocator, path: []const u8, head: []const u8, body: []const u8) ![]const u8 {
+    const fd = try docker_api.connect(path);
+    defer _ = linux.close(fd);
+    const req = try std.fmt.allocPrint(a, "{s}Content-Length: {d}\r\n\r\n", .{ head, body.len });
+    for ([_][]const u8{ req, body }) |part| {
+        var off: usize = 0;
+        while (off < part.len) {
+            const rc = linux.sendto(fd, part[off..].ptr, part.len - off, linux.MSG.NOSIGNAL, null, 0);
+            if (linux.errno(rc) != .SUCCESS) return error.TestUnexpectedResult;
+            off += rc;
+        }
+    }
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const rc = linux.read(fd, &buf, buf.len);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+        try out.appendSlice(a, buf[0..rc]);
+    }
+    return out.items;
+}
+
+test "buildkit: --load on the docker-container driver: the oci exporter's tar sent through the session, and docker load of it names the job's image" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fb: FakeBuilder = .{};
+    defer fb.arena.deinit();
+    var fr: FakeRunner = .{};
+    defer fr.arena.deinit();
+    const s = try testServer(&fb, &fr, &tmp);
+    var stopped = false;
+    defer if (!stopped) {
+        _ = s.stop();
+    };
+    var files: FakeCli.Files = .{
+        .dockerfile = "FROM alpine:3.22\nCOPY app /app\n",
+        .context = &.{ .{ .path = "app", .body = null }, .{ .path = "app/hello.txt", .body = "loaded" } },
+    };
+    defer files.deinit();
+    var cli: FakeCli = .{ .files = &files };
+    defer if (!stopped) cli.stop();
+    try cli.startTunnelled(s.path, &.{ "/moby.filesync.v1.FileSync/DiffCopy", "/moby.filesync.v1.FileSend/DiffCopy" });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // As buildx 0.30 asks it (captured): the provenance only for an image kept or pushed.
+    const attrs = [_][2][]const u8{ .{ "filename", "Dockerfile" }, .{ "attest:provenance", "mode=min,inline-only=true" } };
+    const built = try runBuild(&cli, a, "ref-load", &attrs, &.{ .{ "@type", "oci" }, .{ "prefer-image-digest", "true" }, .{ "name", "capd:1" } });
+    try testing.expectEqual(h2.Status.ok, built.solved.status);
+    const digest = (try mapGet(a, built.solved.messages[0], 1, "containerimage.digest")).?;
+    try testing.expectEqualStrings("docker.io/library/capd:1", (try mapGet(a, built.solved.messages[0], 1, "image.name")).?);
+    try testing.expectEqualStrings(digest, files.received_digest.items);
+    // Not yet named: the load names it.
+    try testing.expectError(error.NoSuchImage, s.images.inspect(a, "capd:1"));
+
+    const loaded = try rawCall(a, s.path, "POST /v1.52/images/load?quiet=0 HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-tar\r\n", files.received.items);
+    try testing.expect(std.mem.startsWith(u8, loaded, "HTTP/1.1 200 "));
+    try testing.expect(std.mem.indexOf(u8, loaded, "{\"stream\":\"Loaded image: capd:1\\n\"}") != null);
+    const named = try s.images.inspect(a, "capd:1");
+    try testing.expectEqualStrings("sha256:" ++ @as([64]u8, @splat('b')), named.image.id);
+    try testing.expect(named.image.provenance == null);
+
+    // A tar of an image this job did not build is not loaded.
+    const index = "{\"manifests\":[{\"digest\":\"sha256:" ++ @as([64]u8, @splat('e')) ++ "\",\"annotations\":{\"io.containerd.image.name\":\"other:1\"}}]}";
+    var tar: std.Io.Writer.Allocating = .init(a);
+    var h: [512]u8 = @splat(0);
+    @memcpy(h[0.."index.json".len], "index.json");
+    _ = try std.fmt.bufPrint(h[124..136], "{o:0>11}", .{index.len});
+    h[156] = '0';
+    try tar.writer.writeAll(&h);
+    try tar.writer.writeAll(index);
+    try tar.writer.splatByteAll(0, 512 - index.len % 512 + 1024);
+    const other = try rawCall(a, s.path, "POST /images/load HTTP/1.1\r\nHost: x\r\n", tar.written());
+    try testing.expect(std.mem.startsWith(u8, other, "HTTP/1.1 501 "));
+    try testing.expect(std.mem.indexOf(u8, other, "did not build") != null);
+    try testing.expectError(error.NoSuchImage, s.images.inspect(a, "other:1"));
+
+    cli.stop();
+    _ = s.stop();
+    stopped = true;
+}
+
 test "buildkit: a tunnelled session without its uuid is refused at once" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2770,6 +3063,10 @@ test "buildkit: what is not served is refused by name at once, and an unknown me
         .{ .attrs = &.{.{ "attest:sbom", "" }}, .want = "an SBOM attestation (--sbom)" },
         .{ .attrs = &.{}, .extra = with_cache.bytesWritten(), .want = "importing or exporting a build cache" },
         .{ .attrs = &.{}, .exporter = &.{.{ "compression", "zstd" }}, .want = "the output's option compression" },
+        .{ .attrs = &.{}, .exporter = &.{ .{ "@type", "local" }, .{ "dest", "out" } }, .want = "the local exporter" },
+        .{ .attrs = &.{}, .exporter = &.{ .{ "@type", "image" }, .{ "name", "app:1" } }, .want = "the image exporter without a push" },
+        .{ .attrs = &.{}, .exporter = &.{ .{ "@type", "oci" }, .{ "push", "true" } }, .want = "the output's option push" },
+        .{ .attrs = &.{.{ "attest:provenance", "mode=min" }}, .exporter = &.{.{ "@type", "oci" }}, .want = "a provenance attestation in an OCI layout" },
     };
     for (cases, 0..) |c, i| {
         errdefer std.debug.print("case {d}\n", .{i});
