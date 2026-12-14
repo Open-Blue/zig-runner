@@ -733,17 +733,17 @@ tags, submodules or LFS content, as with actions/checkout without git.
 (`native/docker_api.zig`), so the `docker` CLI in a step talks to the runner, not to a daemon.
 
 - **The socket** is `<job directory>/docker.sock`, bound into every step and Docker action at
-  `/var/run/docker.sock`, never the host's. `DOCKER_HOST` and `DOCKER_BUILDKIT=0` are set unless the
-  image, container or workflow sets them. A job whose volumes cover the path gets no API, nor does
-  a job whose cache scope is `untrusted` (one the runner does not vouch for, or a fork's pull
-  request) unless `RUNNER_NATIVE_DOCKER_API_UNTRUSTED=true`.
+  `/var/run/docker.sock`, never the host's. `DOCKER_HOST` is set unless the image, container or
+  workflow sets it. A job whose volumes cover the path gets no API, nor does a job whose cache
+  scope is `untrusted` (one the runner does not vouch for, or a fork's pull request) unless
+  `RUNNER_NATIVE_DOCKER_API_UNTRUSTED=true`.
 - **What it answers** is listed once, in [docker-api.md, "What is served"](docker-api.md#what-is-served)
   (`docker_api.endpoints`); everything else is 501 "not supported by zig-runner yet", BuildKit's
-  endpoints with a hint. The stages still to come (`push`, compose, BuildKit) are in the same
+  classic `/build?version=2` with a hint. The stages still to come (compose, ...) are in the same
   document.
 - **The job's own images** (`native/docker_images.zig`): tags are the job's alone and go with it;
   an image's ID is the runner's own, not Docker's.
-- **`docker build`** (classic, `DOCKER_BUILDKIT=0`) is built by the runner's own Dockerfile builder,
+- **`docker build`** (classic, `DOCKER_BUILDKIT=0`; plain `docker build` runs buildx, below) is built by the runner's own Dockerfile builder,
   the one Dockerfile actions use (`native/api_build.zig`). The context is received into the job's
   directory (at most 2 GiB and 500,000 entries), unpacked by the image layers' extractor, and
   removed after. `-t`, `-f`, `--build-arg`, `--target` and `--no-cache` work, and a Dockerfile's
@@ -760,6 +760,16 @@ tags, submodules or LFS content, as with actions/checkout without git.
   digests; `docker push --all-tags` pushes each tag. The push is made from the runner's network:
   on a root runner it is never to a loopback, link-local or unspecified address, which are not
   the job's there.
+- **`docker buildx build`** (stage 5; `docker build` too, and `docker/build-push-action` with
+  buildx's `docker` driver) is served by BuildKit's API: `POST /grpc` and `POST /session`, upgraded
+  to HTTP/2 (`native/h2.zig`, `native/protobuf.zig`, `native/buildkit.zig`). The runner answers
+  `Control` and the gateway's `LLBBridge` calls, fetches the Dockerfile and the context through the
+  CLI's session (`FileSync/DiffCopy`, the `.dockerignore` applied by the client), and builds with
+  the same builder. `--load`, `--push` (the session's credentials), `--iidfile` and
+  `--metadata-file` work, with a `mode=min` SLSA provenance: pushed as an attestation manifest in an
+  image index, as Docker does. What it cannot honour (`mode=max`, cache import and export, `--pull`,
+  other exporters and platforms, ...) fails the build naming it; a `docker-container` builder is
+  refused with a hint to use `driver: docker`. See [docs/docker-api.md](docker-api.md), stage 5.
 - **A build runs during the step that asked for it**, on the API's thread, while the job thread
   waits on the step. It uses none of what the step does: its own stop handle, its own overlay
   directories, and no Docker socket in its RUNs. Builds run one at a time. When the step ends, what

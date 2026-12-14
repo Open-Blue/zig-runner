@@ -350,8 +350,8 @@ for it is told so rather than run differently unasked:
 
 `RUNNER_NATIVE_DOCKER_API=true` (`--native-docker-api`; off by default) gives every native job a
 Docker-compatible API of its own: a unix socket in the job's directory, bound into each step at
-`/var/run/docker.sock`, with `DOCKER_HOST=unix:///var/run/docker.sock` and `DOCKER_BUILDKIT=0` in
-the step's environment (a workflow's own `env:` wins). It is the runner's thread that answers, not
+`/var/run/docker.sock`, with `DOCKER_HOST=unix:///var/run/docker.sock` in the
+step's environment (a workflow's own `env:` wins). It is the runner's thread that answers, not
 the host's Docker daemon, and only that job's steps have the socket; it is removed with the job.
 Nothing changes for a job while the option is off.
 
@@ -363,12 +363,14 @@ a job has otherwise, as host paths and named volumes are. `RUNNER_NATIVE_DOCKER_
 (`--native-docker-api-untrusted`) gives it to those jobs too; their builds' layers are still keyed
 in their own scope, apart from the trusted jobs'.
 
-What it answers (`docker build`, `docker run` and the job's own images and containers, so far) is
-listed in [docs/docker-api.md, "What is served"](docker-api.md#what-is-served); a `docker` CLI in
-the step (an image that has one, or a setup action; the runner does not provide it) finds a server
-and says what it is. Every other endpoint gets HTTP 501 with
-`{"message":"not supported by zig-runner yet: <METHOD> <path>"}`, and BuildKit's (`docker buildx`,
-`docker/build-push-action`) a hint that they need a later stage. A job that uses the API logs one
+What it answers (`docker build`, `docker buildx build`, `docker run` and the job's own images and
+containers, so far) is listed in [docs/docker-api.md, "What is served"](docker-api.md#what-is-served);
+a `docker` CLI in the step (an image that has one, or a setup action; the runner does not provide
+it) finds a server and says what it is. Every other endpoint gets HTTP 501 with
+`{"message":"not supported by zig-runner yet: <METHOD> <path>"}`. Stage 5 serves BuildKit's API
+(`/grpc`, `/session`), so `docker buildx build`, `docker build` and `docker/build-push-action` work
+with buildx's `docker` driver; a `docker-container` builder (`setup-buildx-action`'s default) is
+refused with a hint to set `driver: docker`. A job that uses the API logs one
 `info: kind=native_docker_api job=.. connections=.. requests=.. unsupported=.. refused=..
 timeouts=.. busy=..` line when it ends. Each job's API answers at most 100 requests a second (429 past that), and a step that makes any
 request beyond `/_ping`, `/version` and `/info` is not stored for replay in the step cache. A job container whose

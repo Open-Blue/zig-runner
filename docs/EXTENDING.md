@@ -97,13 +97,18 @@ commands it serves. It works through a fixed order:
 
 1. Strip and check an optional `/v1.NN` prefix (`versionPrefix`). A version outside 1.24 to 1.52
    gets Docker's own 400 wording.
-2. BuildKit's `/grpc`, `/session` and buildx's builder lookup get a 501 with `buildkit_hint`.
-3. `match` finds the first entry of `endpoints` with the request's method and path, and a `switch`
+2. `match` finds the first entry of `endpoints` with the request's method and path, and a `switch`
    on its `Route` answers it. `/_ping`, `/version` and `/info` are the only answers with
    `plain = true`. `POST /build` returns `.build`, and `serve` hands the connection to
    `serveBuild`, which reads the body and streams Docker's JSON progress; attach, wait, logs,
-   create and pull return a `handoff` the same way.
-4. Everything else: `501 {"message":"not supported by zig-runner yet: <METHOD> <path>"}`. The
+   create and pull return a `handoff` the same way. BuildKit's `POST /grpc` and `POST /session`
+   return a handoff too, and `serveUpgrade` answers `101 Switching Protocols` and hands the
+   connection to `buildkit.serveGrpc` or `buildkit.serveSession` (HTTP/2 and gRPC). An RPC
+   `buildkit.dispatch` does not know gets gRPC `Unimplemented`, naming it. `POST /build?version=2`
+   gets a 501 with `buildkit_hint`, and buildx's `docker-container` builder (its
+   `buildx_buildkit_*` container, its create and its `moby/buildkit` pull) one with
+   `builder_container_hint`.
+3. Everything else: `501 {"message":"not supported by zig-runner yet: <METHOD> <path>"}`. The
    method and path pass through `cleanText` first, so a client cannot put arbitrary bytes into
    the JSON or the log. `serve` counts the answer as `Stats.unsupported`.
 
