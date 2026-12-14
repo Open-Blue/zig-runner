@@ -1,0 +1,308 @@
+//! `docker run` through the job's Docker API (`docker_api.zig`, stage 2 of #448): the API's
+//! `Runner`, which starts the job's containers and pulls their images.
+//!
+//! A container is a sandbox of the job's, as a service is (`services.zig`): a fresh overlay on its
+//! image's layers (`C<n>/U` in the job's directory, kept until it is removed, so a container
+//! started again finds what it left), the job's ids, Docker's capabilities and the seccomp filter,
+//! the job's network namespace, its processes in the job's cgroup (with the services, held to the
+//! job's limits), its first process PID 1 of its own namespace. It has no Docker socket, as a
+//! build's RUN has none, and none of the job's volumes. Nothing in it is more than a step could
+//! have.
+//!
+//! It runs on a thread of its own (`Run.main`), for as long as it runs: past the step that started
+//! it (`docker run -d`), to the job's end at most, when the API's stop kills it
+//! (`docker_containers.Table.stopAll`). Its stdout is the helper's (`sandbox.run`), its stderr a
+//! FIFO the helper opens for it (`sandbox.Spec.Docker`), read by a second thread (`Run.readStderr`),
+//! so `docker logs` and `docker run` give them apart, as Docker does.
+//!
+//! What a start or a pull needs of the Backend it takes through the builds' gate
+//! (`api_build.Builds`): only while the job thread waits on a step's sandbox, which is when a client
+//! can ask, and one at a time with builds. The container's run then uses nothing of the Backend's
+//! but what it was given at its start.
+const std = @import("std");
+const linux = std.os.linux;
+const Allocator = std.mem.Allocator;
+const Backend = @import("Backend.zig");
+const sandbox = @import("sandbox.zig");
+const images = @import("images.zig");
+const registry = @import("oci/registry.zig");
+const docker_api = @import("docker_api.zig");
+const docker_containers = @import("docker_containers.zig");
+const api_build = @import("api_build.zig");
+
+const ended_step = "the step that asked for this has ended";
+
+pub const Runs = struct {
+    gpa: Allocator,
+    io: std.Io,
+    /// The gate onto the Backend (`api_build.Builds`), shared with the builds.
+    gate: *api_build.Builds,
+
+    pub fn runner(x: *Runs) docker_api.Runner {
+        return .{ .ptr = x, .pullFn = pull, .startFn = start };
+    }
+
+    /// `docker pull`: the image fetched into the store, or found there, as a service's is
+    /// (`Backend.pullImage`), and indexed as one image of one layer, its filesystem.
+    fn pull(ptr: *anyopaque, a: Allocator, ref: []const u8, auth: ?docker_api.Auth, progress: docker_api.Progress) anyerror!docker_api.Built {
+        const x: *Runs = @ptrCast(@alignCast(ptr));
+        const b = x.gate.enter() orelse return .{ .failed = ended_step };
+        defer x.gate.leave();
+        x.gate.one.lockUncancelable(x.io);
+        defer x.gate.one.unlock(x.io);
+        if (!x.gate.isOpen()) return .{ .failed = ended_step };
+        const creds: ?registry.Credentials = if (auth) |au| .{ .username = au.username, .password = au.password } else null;
+        var why: []const u8 = "";
+        const img = b.pullImage(ref, creds, &why) catch |e| {
+            if (e == error.Canceled) return e;
+            return .{ .failed = try std.fmt.allocPrint(a, "pulling {s}: {s}", .{ ref, if (why.len > 0) why else @errorName(e) }) };
+        };
+        if (img.digest) |d| progress.say(try std.fmt.allocPrint(a, "Digest: {s}\n", .{d}));
+        return .{ .image = try api_build.imageOf(a, &.{img.rootfs}, img, realMs()) };
+    }
+
+    /// `docker start`: the container's sandbox set up from what the Backend has now, and run on a
+    /// thread of its own. Returns once its helper has its lifeline, so a `docker kill` from then on
+    /// reaches it.
+    fn start(ptr: *anyopaque, a: Allocator, table: *docker_containers.Table, c: *docker_containers.Container) anyerror!?[]const u8 {
+        const x: *Runs = @ptrCast(@alignCast(ptr));
+        const b = x.gate.enter() orelse return ended_step;
+        defer x.gate.leave();
+        x.gate.one.lockUncancelable(x.io);
+        defer x.gate.one.unlock(x.io);
+        if (!x.gate.isOpen()) return ended_step;
+        return x.startIn(b, a, table, c);
+    }
+
+    fn startIn(x: *Runs, b: *Backend, a: Allocator, table: *docker_containers.Table, c: *docker_containers.Container) !?[]const u8 {
+        const cfg = c.config;
+        if (cfg.argv.len == 0) return "no command specified";
+        const passwd = textInLayers(a, cfg.lowers, "/etc/passwd");
+        const group = textInLayers(a, cfg.lowers, "/etc/group");
+        const ids = images.userIds(cfg.user, passwd, group) orelse
+            return try std.fmt.allocPrint(a, "unable to find user {s}: no matching entries in passwd file", .{cfg.user});
+        if (b.how.userns != .mapped and (ids.uid != 0 or ids.gid != 0))
+            return try std.fmt.allocPrint(a, "not supported by zig-runner yet: a container as the user {s} on a " ++
+                "rootless runner, whose jobs have one id (root)", .{cfg.user});
+        const netns = b.networkPath() catch return b.net_why orelse "the job's network could not be made";
+
+        const run = try x.gpa.create(Run);
+        run.* = .{ .runs = x, .table = table, .c = c, .arena = .init(x.gpa) };
+        // Freed here unless the table was given it (`table.started`), however this returns.
+        var given = false;
+        defer if (!given) run.free();
+        const ra = run.arena.allocator();
+        const cwd = std.Io.Dir.cwd();
+        const rel = try std.fmt.allocPrint(ra, "C{d}", .{c.n});
+        for ([_][]const u8{ "U", "W", "M" }) |d|
+            try cwd.createDirPath(x.io, try std.fmt.allocPrint(ra, "{s}/{s}/{s}", .{ b.dir, rel, d }));
+        // Each layer through a link of the container's own, so its path (which may hold a `:`,
+        // overlay's separator) never reaches overlay's options.
+        const lowers = try ra.alloc([]const u8, cfg.lowers.len);
+        for (cfg.lowers, lowers, 0..) |l, *o, k| {
+            o.* = try std.fmt.allocPrint(ra, "{s}/I{d}", .{ rel, k });
+            const link = try std.fmt.allocPrint(ra, "{s}/{s}", .{ b.dir, o.* });
+            cwd.deleteFile(x.io, link) catch |e| if (e != error.FileNotFound) return e;
+            try cwd.symLink(x.io, l, link, .{ .is_directory = true });
+        }
+        // The layer's root is the overlay's `/`: the job's root's, as for a step's.
+        if (b.how.userns == .mapped) {
+            const p = try ra.dupeSentinel(u8, try std.fmt.allocPrint(ra, "{s}/{s}/U", .{ b.dir, rel }), 0);
+            _ = linux.chown(p, b.idBase(), b.idBase());
+            _ = linux.chmod(p, 0o755);
+        }
+        const fifo = try std.fmt.allocPrintSentinel(ra, "{s}/{s}/err", .{ b.dir, rel }, 0);
+        _ = linux.unlink(fifo);
+        if (linux.errno(linux.mknodat(linux.AT.FDCWD, fifo, linux.S.IFIFO | 0o600, 0)) != .SUCCESS)
+            return "the container's stderr could not be made";
+        const rfd = linux.open(fifo, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
+        if (linux.errno(rfd) != .SUCCESS) return "the container's stderr could not be opened";
+        run.stderr_fd = std.math.cast(linux.fd_t, rfd) orelse return "the container's stderr could not be opened";
+        const stop_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (linux.errno(stop_rc) != .SUCCESS) return "no eventfd for the container";
+        run.stop_fd = std.math.cast(linux.fd_t, stop_rc) orelse return "no eventfd for the container";
+        run.argv_prefix = b.how.argv_prefix;
+        run.spec = .{
+            .root = b.dir,
+            .lowers = lowers,
+            .upper = try std.fmt.allocPrint(ra, "{s}/U", .{rel}),
+            .work = try std.fmt.allocPrint(ra, "{s}/W", .{rel}),
+            .merged = try std.fmt.allocPrint(ra, "{s}/M", .{rel}),
+            .workdir = cfg.workdir,
+            .uid = ids.uid,
+            .gid = ids.gid,
+            .argv = cfg.argv,
+            // Its command is found as `docker run` finds it, in its own PATH.
+            .exec = "",
+            .env = cfg.env,
+            // The job's resolver and hosts file, as a service has them; no socket, no volume.
+            .binds = b.serviceBinds(),
+            .userns = b.how.userns,
+            .id_base = b.idBase(),
+            .id_count = Backend.ids_per_slot,
+            .netns = netns,
+            .mount_points = Backend.mount_points,
+            .cgroup = if (b.job_cgroup) |j| j.servicesDir() else null,
+            .image_layers = @intCast(lowers.len),
+            .container_opts = .{ .hostname = cfg.hostname, .shm_size = cfg.shm_size },
+            .docker = .{ .stderr = fifo },
+        };
+        // From here the run is the table's to know of: it runs, or it ends with why not.
+        given = true;
+        table.started(c, .{ .ptr = run, .signalFn = Run.signal }, null, realMs());
+        const thread = std.Thread.spawn(.{ .stack_size = run_stack }, Run.main, .{run}) catch |e| {
+            table.finish(c, 125, switch (e) {
+                error.OutOfMemory => "the container's thread could not start: out of memory",
+                else => "the container's thread could not start",
+            }, realMs());
+            run.drop();
+            run.drop();
+            return null;
+        };
+        thread.detach();
+        // Until its helper has its lifeline (or it has ended already): a TERM sent before would
+        // reach nothing.
+        while (!run.running.hasBegun(x.io) and !run.done.load(.acquire))
+            _ = linux.nanosleep(&.{ .sec = 0, .nsec = 1_000_000 }, null);
+        run.drop();
+        return null;
+    }
+};
+
+/// A container's run thread's stack: `sandbox.run` and the JSON of its spec, as a step's task.
+const run_stack = 4 << 20;
+
+/// One run of a container: its sandbox's spec, what stops it, and its stderr. Held by its thread
+/// and by `start` until the helper has begun (`refs`); the last to let go frees it.
+const Run = struct {
+    runs: *Runs,
+    table: *docker_containers.Table,
+    c: *docker_containers.Container,
+    arena: std.heap.ArenaAllocator,
+    spec: sandbox.Spec = undefined,
+    argv_prefix: []const []const u8 = &.{},
+    running: sandbox.Running = .{},
+    stderr_fd: linux.fd_t = -1,
+    /// Readable once the helper is gone: the stderr reader takes what is left and ends.
+    stop_fd: linux.fd_t = -1,
+    done: std.atomic.Value(bool) = .init(false),
+    refs: std.atomic.Value(u32) = .init(2),
+
+    fn drop(r: *Run) void {
+        if (r.refs.fetchSub(1, .acq_rel) == 1) r.free();
+    }
+
+    fn free(r: *Run) void {
+        if (r.stderr_fd >= 0) _ = linux.close(r.stderr_fd);
+        if (r.stop_fd >= 0) _ = linux.close(r.stop_fd);
+        const gpa = r.runs.gpa;
+        r.arena.deinit();
+        gpa.destroy(r);
+    }
+
+    /// The table's `Control`: KILL stops it for good (a helper still starting too), TERM and INT
+    /// warn it (`sandbox.Running.warn`).
+    fn signal(ptr: *anyopaque, sig: linux.SIG) bool {
+        const r: *Run = @ptrCast(@alignCast(ptr));
+        const io = r.runs.io;
+        if (sig == .KILL) {
+            r.running.stop(io);
+            return true;
+        }
+        return r.running.warn(io, sig);
+    }
+
+    fn main(r: *Run) void {
+        const io = r.runs.io;
+        const t = r.table;
+        const c = r.c;
+        const reader: ?std.Thread = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, readStderr, .{r}) catch null;
+        const ended = sandbox.run(r.arena.allocator(), io, r.argv_prefix, r.spec, &r.running, r.output()) catch |e|
+            sandbox.Ended{ .code = 125, .failure = @errorName(e) };
+        // The helper is gone, and with it every process of the container: no writer is left.
+        const one: u64 = 1;
+        _ = linux.write(r.stop_fd, std.mem.asBytes(&one).ptr, @sizeOf(u64));
+        if (reader) |th| th.join() else r.drainStderr();
+        r.done.store(true, .release);
+        const failure = ended.failure;
+        if (failure.len > 0 and !ended.killed) {
+            const line = std.fmt.allocPrint(r.arena.allocator(), "zig-runner: the container's sandbox failed: {s}\n", .{failure}) catch
+                "zig-runner: the container's sandbox failed\n";
+            t.output(c, .stderr, line);
+        }
+        // A sandbox that failed is Docker's 125, as a daemon's own failure to run one is.
+        const code: i32 = if (failure.len > 0 and !ended.killed) 125 else ended.code;
+        t.finish(c, code, if (ended.killed) "" else failure, realMs());
+        r.drop();
+    }
+
+    fn output(r: *Run) sandbox.Output {
+        return .{ .ptr = r, .chunkFn = chunk };
+    }
+
+    fn chunk(ptr: *anyopaque, bytes: []const u8) void {
+        const r: *Run = @ptrCast(@alignCast(ptr));
+        r.table.output(r.c, .stdout, bytes);
+    }
+
+    /// The container's stderr, from its FIFO, into its log, until every writer has closed it, or
+    /// the helper is gone (`stop_fd`), when what is left in it is taken.
+    fn readStderr(r: *Run) void {
+        var buf: [64 * 1024]u8 = undefined;
+        while (true) {
+            var fds = [_]linux.pollfd{
+                .{ .fd = r.stderr_fd, .events = linux.POLL.IN, .revents = 0 },
+                .{ .fd = r.stop_fd, .events = linux.POLL.IN, .revents = 0 },
+            };
+            const rc = linux.poll(&fds, fds.len, -1);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => return r.drainStderr(),
+            }
+            if (fds[1].revents != 0) return r.drainStderr();
+            if (fds[0].revents == 0) continue;
+            const n = linux.read(r.stderr_fd, &buf, buf.len);
+            switch (linux.errno(n)) {
+                .SUCCESS => {},
+                .INTR, .AGAIN => continue,
+                else => return,
+            }
+            // Its end: a writer opened it, and every one has closed it.
+            if (n == 0) return;
+            r.table.output(r.c, .stderr, buf[0..n]);
+        }
+    }
+
+    /// What is left in the FIFO, read without waiting.
+    fn drainStderr(r: *Run) void {
+        var buf: [64 * 1024]u8 = undefined;
+        while (true) {
+            const n = linux.read(r.stderr_fd, &buf, buf.len);
+            switch (linux.errno(n)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => return,
+            }
+            if (n == 0) return;
+            r.table.output(r.c, .stderr, buf[0..n]);
+        }
+    }
+};
+
+/// A file of an image of several layers, top first, as the overlay would show it: the first layer
+/// that has it, or "" when one hides it or none has it.
+fn textInLayers(a: Allocator, lowers: []const []const u8, path: []const u8) []const u8 {
+    for (lowers) |l| switch (sandbox.readIn(a, l, path, 4 << 20) catch return "") {
+        .text => |t| return t,
+        .whiteout => return "",
+        .missing => {},
+    };
+    return "";
+}
+
+fn realMs() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}

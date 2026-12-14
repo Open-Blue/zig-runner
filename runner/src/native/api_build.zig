@@ -35,7 +35,8 @@ pub const Builds = struct {
     backend: ?*Backend = null,
     /// The builds between `enter` and `leave`, which `close` waits for.
     inside: u32 = 0,
-    /// Held by the build running: one at a time, as they share their directories.
+    /// Held by the build running: one at a time, as they share their directories. A container's
+    /// start or pull holds it too, as they use the Backend (`api_run.zig`).
     one: std.Io.Mutex = .init,
     /// What the build running runs now; stopped for good by `close`.
     running: sandbox.Running = .{},
@@ -76,7 +77,9 @@ pub const Builds = struct {
         }
     }
 
-    fn enter(x: *Builds) ?*Backend {
+    /// The Backend, while a step's sandbox runs, counted in `inside` until `leave`: what a build,
+    /// or a container's start or pull (`api_run.zig`), may use of it. Null when no step runs.
+    pub fn enter(x: *Builds) ?*Backend {
         x.mu.lockUncancelable(x.io);
         defer x.mu.unlock(x.io);
         const b = x.backend orelse return null;
@@ -84,13 +87,13 @@ pub const Builds = struct {
         return b;
     }
 
-    fn leave(x: *Builds) void {
+    pub fn leave(x: *Builds) void {
         x.mu.lockUncancelable(x.io);
         defer x.mu.unlock(x.io);
         x.inside -= 1;
     }
 
-    fn isOpen(x: *Builds) bool {
+    pub fn isOpen(x: *Builds) bool {
         x.mu.lockUncancelable(x.io);
         defer x.mu.unlock(x.io);
         return x.backend != null;
@@ -166,7 +169,7 @@ fn bindsOf(a: Allocator, b: *const Backend) ![]const sandbox.Spec.Bind {
 
 /// The built image as the job's index keeps it. Its ID is a digest of what it is, its layers
 /// (top first) and its config, so the same build is the same image, as Docker's is.
-fn imageOf(a: Allocator, lowers: []const []const u8, config: images.Image, created_ms: i64) !docker_images.Image {
+pub fn imageOf(a: Allocator, lowers: []const []const u8, config: images.Image, created_ms: i64) !docker_images.Image {
     var h: Sha256 = .init(.{});
     for (lowers) |l| field(&h, l);
     h.update("\x01");

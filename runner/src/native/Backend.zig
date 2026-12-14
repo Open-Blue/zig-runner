@@ -57,6 +57,7 @@ const provisioned = @import("../steps/provisioned.zig");
 const phases = @import("phases.zig");
 const docker_api = @import("docker_api.zig");
 const api_build = @import("api_build.zig");
+const api_run = @import("api_run.zig");
 const build_version = @import("../version.zig");
 const hash_files = @import("hash_files.zig");
 const key_diff = @import("key_diff.zig");
@@ -1195,6 +1196,9 @@ fn startDockerApi(b: *Backend, id: []const u8, cfg_delay: u32) !void {
     const path = try std.fmt.allocPrint(b.arena, "{s}/docker.sock", .{b.dir});
     const builds = try b.arena.create(api_build.Builds);
     builds.* = .{ .io = b.io };
+    // Containers start and images are pulled through the builds' gate.
+    const api_runs = try b.arena.create(api_run.Runs);
+    api_runs.* = .{ .gpa = b.gpa, .io = b.io, .gate = builds };
     const server = docker_api.Server.start(b.gpa, b.io, path, .{
         .job = id,
         .version = build_version.string,
@@ -1202,6 +1206,7 @@ fn startDockerApi(b: *Backend, id: []const u8, cfg_delay: u32) !void {
         // A build's context is received and unpacked in the job's directory, and gone with it.
         .scratch = b.dir,
         .builder = builds.builder(),
+        .runner = api_runs.runner(),
     }) catch |e| {
         if (e == error.Canceled) return e;
         try b.notes.append(b.arena, try std.fmt.allocPrint(b.arena, "Docker API: not served to " ++
@@ -1233,8 +1238,9 @@ fn startDockerApi(b: *Backend, id: []const u8, cfg_delay: u32) !void {
     try b.notes.append(b.arena, "Docker API: this job's steps (and a Docker action's container) have a " ++
         "Docker-compatible API at " ++ docker_api.socket_at ++ " (DOCKER_HOST, DOCKER_BUILDKIT=0 set " ++
         "unless the image, the container or the workflow sets them): /_ping, /version, /info, " ++
-        "docker build (the runner's own Dockerfile builder) and the job's own images (docker images, " ++
-        "image inspect, tag, rmi) are answered, everything else is " ++
+        "docker build (the runner's own Dockerfile builder), the job's own images (docker images, " ++
+        "image inspect, tag, rmi, pull) and containers (docker run, create, start, wait, logs, kill, " ++
+        "stop, ps, inspect, rm: each a sandbox of the job's, all gone with it) are answered, everything else is " ++
         "501 \"not supported by zig-runner yet\". A step that uses it beyond /_ping, /version and " ++
         "/info is not stored for replay.");
 }
@@ -1281,7 +1287,7 @@ fn stopDockerApi(b: *Backend) void {
     b.docker_api_server = null;
     const st = s.stop();
     if (st.connections > 0) logfmt.info("native_docker_api", "job={s} connections={d} " ++
-        "requests={d} unsupported={d} refused={d} timeouts={d} busy={d} limited={d}", .{
+        "requests={d} unsupported={d} refused={d} timeouts={d} busy={d} limited={d} containers={d} pulls={d}", .{
         std.fs.path.basename(b.dir),
         st.connections,
         st.requests,
@@ -1290,6 +1296,8 @@ fn stopDockerApi(b: *Backend) void {
         st.timeouts,
         st.busy,
         st.limited,
+        st.containers,
+        st.pulls,
     });
 }
 
@@ -13259,6 +13267,183 @@ test "native docker api: a job container volume or --tmpfs around the socket's p
     off.docker_api = false;
     try std.testing.expect(unsupported(std.testing.io, img_job, .{ .step_user = .root }, off) != null);
     try std.testing.expect(unsupported(std.testing.io, img_job, .{ .step_user = .root }, cfg) == null);
+}
+
+/// The image the API's container tests run: the tests' image, with the host's /usr bound in for
+/// containers as for services (`Config.service_binds`), and a command of its own.
+fn apiRunConfig(arena: Allocator, tmp: *std.testing.TmpDir) !Config {
+    var cfg = try testConfig(arena, tmp);
+    cfg.docker_api = true;
+    cfg.service_binds = cfg.binds;
+    cfg.images = try @import("docker_action.zig").testImage(arena, tmp, "zr-test/run:1",
+        \\{"config":{"Env":["PATH=/usr/bin:/bin"],"Cmd":["sh","-c","echo from-the-image-cmd"]}}
+    );
+    // Made under a Docker action's name for it; a pull (`pullImage`) finds it under a service's.
+    try tmp.dir.symLink(std.testing.io, try images.key(arena, "zr-test/run:1"), "images/zr-test+run:1", .{});
+    return cfg;
+}
+
+/// A step's tools for the API, by curl and python3 (the host's): `c` is curl on the socket, and
+/// `frames PATH` prints a logs answer's frames as `<stream>: <line>`.
+const api_tools =
+    \\c() { curl -sS --max-time 120 --unix-socket /var/run/docker.sock "$@"; }
+    \\frames() {
+    \\python3 - "$1" <<'EOF'
+    \\import socket, struct, sys
+    \\s = socket.socket(socket.AF_UNIX); s.connect("/var/run/docker.sock")
+    \\s.sendall(("GET %s HTTP/1.1\r\nHost: d\r\n\r\n" % sys.argv[1]).encode())
+    \\data = b""
+    \\while True:
+    \\    got = s.recv(65536)
+    \\    if not got: break
+    \\    data += got
+    \\body = data.split(b"\r\n\r\n", 1)[1]
+    \\out = {1: b"", 2: b""}
+    \\while len(body) >= 8:
+    \\    stream, n = body[0], struct.unpack(">I", body[4:8])[0]
+    \\    out[stream] += body[8:8 + n]; body = body[8 + n:]
+    \\for k, name in ((1, "stdout"), (2, "stderr")):
+    \\    for line in out[k].decode().splitlines(): print("%s: %s" % (name, line))
+    \\EOF
+    \\}
+    \\
+;
+
+test "native docker api: docker run's requests make a sandbox of the job's: its image, stdout and stderr apart, its exit code, no socket; one started in a step runs into the next, and goes with the job" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try apiRunConfig(arena, &tmp);
+    const first = api_tools ++
+        \\p=$(c -X POST 'http://localhost/v1.52/images/create?fromImage=zr-test/run&tag=1')
+        \\echo "pull: $(echo "$p" | grep -o 'Status: [^"]*' || echo "$p")"
+        \\c -X POST -H 'Content-Type: application/json' -d '{"Image":"zr-test/run:1","Env":["GREETING=hello-env"],"Cmd":["sh","-c","echo out-line; echo err-line >&2; h=$(hostname); echo uid=$(id -u) host-len=${#h} $GREETING; cat /image-marker; test -S /var/run/docker.sock && echo has-socket || echo no-socket; exit 7"]}' \
+        \\  'http://localhost/v1.52/containers/create?name=one' >/dev/null
+        \\echo "start: $(c -X POST -o /dev/null -w '%{http_code}' http://localhost/v1.52/containers/one/start)"
+        \\echo "wait: $(c -X POST http://localhost/v1.52/containers/one/wait)"
+        \\frames '/v1.52/containers/one/logs?stdout=1&stderr=1'
+        \\echo "only stderr: $(frames '/v1.52/containers/one/logs?stderr=1' | tr '\n' ' ')"
+        \\echo "inspect: $(c http://localhost/v1.52/containers/one/json | grep -o '"ExitCode":[0-9]*')"
+        \\echo "rm: $(c -X DELETE -o /dev/null -w '%{http_code}' http://localhost/v1.52/containers/one)"
+        \\c -X POST -H 'Content-Type: application/json' -d '{"Image":"zr-test/run:1","Cmd":["sh","-c","trap \"exit 143\" TERM; echo bg-started; sleep 600 & wait"]}' \
+        \\  'http://localhost/v1.52/containers/create?name=bg' >/dev/null
+        \\c -X POST http://localhost/v1.52/containers/bg/start
+        \\c -X POST -H 'Content-Type: application/json' -d '{"Image":"zr-test/run:1"}' 'http://localhost/v1.52/containers/create?name=dflt' >/dev/null
+        \\c -X POST http://localhost/v1.52/containers/dflt/start
+        \\c -X POST http://localhost/v1.52/containers/dflt/wait >/dev/null
+        \\frames '/v1.52/containers/dflt/logs?stdout=1'
+        \\echo "privileged: $(c -X POST -H 'Content-Type: application/json' -d '{"Image":"zr-test/run:1","HostConfig":{"Privileged":true}}' http://localhost/v1.52/containers/create)"
+    ;
+    const second = api_tools ++
+        \\echo "ps: $(c http://localhost/v1.52/containers/json | grep -o '"Names":\["/[a-z]*"\]')"
+        \\frames '/v1.52/containers/bg/logs?stdout=1' | sed 's/^/later /'
+        \\echo "kill: $(c -X POST -o /dev/null -w '%{http_code}' 'http://localhost/v1.52/containers/bg/kill?signal=TERM')"
+        \\echo "waited: $(c -X POST http://localhost/v1.52/containers/bg/wait)"
+        \\c -X POST -H 'Content-Type: application/json' -d '{"Image":"zr-test/run:1","Cmd":["sleep","611.37"]}' 'http://localhost/v1.52/containers/create?name=left' >/dev/null
+        \\c -X POST http://localhost/v1.52/containers/left/start
+        \\echo "left running: $(c http://localhost/v1.52/containers/left/json | grep -o '"Running":[a-z]*')"
+    ;
+    const got = try runNativeJob(arena, cfg, testJob(&.{ testStep(first), testStep(second) }), .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    try expectAll(got.text, &.{
+        "pull: Status: Downloaded newer image for zr-test/run:1",
+        "start: 204",
+        "wait: {\"StatusCode\":7}",
+        "stdout: out-line",
+        "stderr: err-line",
+        "stdout: uid=0 host-len=12 hello-env",
+        "stdout: in the image",
+        "stdout: no-socket",
+        "only stderr: stderr: err-line ",
+        "inspect: \"ExitCode\":7",
+        "rm: 204",
+        "stdout: from-the-image-cmd",
+        "privileged containers are not allowed",
+        "ps: \"Names\":[\"/bg\"]",
+        "later stdout: bg-started",
+        "kill: 204",
+        "waited: {\"StatusCode\":143}",
+        "left running: \"Running\":true",
+    });
+    // The one left running went with the job, and so did every file of it.
+    try std.testing.expect(!processRuns("611.37"));
+    var jobs = std.Io.Dir.cwd().openDir(std.testing.io, try std.fmt.allocPrint(arena, "{s}/jobs", .{cfg.store}), .{ .iterate = true }) catch return;
+    defer jobs.close(std.testing.io);
+    var it = jobs.iterate();
+    while (try it.next(std.testing.io)) |e| {
+        std.debug.print("ERROR a job's directory is left: {s}\n", .{e.name});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "native docker api: the docker CLI's docker run, -d, logs, ps, inspect, wait, kill, rm and pull, when the host has one" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try apiRunConfig(arena, &tmp);
+    const cli =
+        \\if ! command -v docker >/dev/null; then echo "cli: none"; exit 0; fi
+        \\echo "cli default: $(docker run --rm zr-test/run:1)"
+        \\rc=0; docker run --rm zr-test/run:1 sh -c 'echo cli-out; echo cli-err >&2; exit 3' 2>/dev/null || rc=$?; echo "cli exit: $rc"
+        \\echo "cli stderr: $(docker run --rm zr-test/run:1 sh -c 'echo cli-out; echo cli-err >&2' 2>&1 >/dev/null)"
+        \\echo "cli env: $(docker run --rm -e WHO=cli -w /tmp zr-test/run:1 sh -c 'echo $WHO in $(pwd)')"
+        \\id=$(docker run -d --name bg zr-test/run:1 sh -c 'echo bg-started; exec sleep 600')
+        \\echo "cli id: ${#id}"
+        \\echo "cli ps: $(docker ps --format '{{.Names}} {{.Image}} {{.State}}')"
+        \\echo "cli inspect: $(docker inspect -f '{{.State.Running}} {{.Config.Image}}' bg)"
+        \\docker kill bg >/dev/null
+        \\echo "cli wait: $(docker wait bg)"
+        \\echo "cli logs: $(docker logs bg)"
+        \\echo "cli ps -a: $(docker ps -a --filter name=bg --format '{{.Names}} {{.State}}')"
+        \\docker rm bg >/dev/null && echo "cli rm: done"
+        \\echo "cli pull: $(docker pull zr-test/run:1 | grep -c 'Downloaded newer image for zr-test/run:1')"
+        \\docker run --rm --privileged zr-test/run:1 true 2>&1 | sed 's/^/cli refused: /'
+        \\echo "cli gone: $(docker ps -aq | wc -l)"
+    ;
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(cli)}), .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    if (std.mem.indexOf(u8, got.text, "cli: none") != null) return;
+    try expectAll(got.text, &.{
+        "Unable to find image 'zr-test/run:1' locally",
+        "cli exit: 3",
+        "cli stderr: cli-err",
+        "cli default: from-the-image-cmd",
+        "cli env: cli in /tmp",
+        "cli id: 64",
+        "cli logs: bg-started",
+        "cli ps: bg zr-test/run:1 running",
+        "cli inspect: true zr-test/run:1",
+        "cli wait: 137",
+        "cli ps -a: bg exited",
+        "cli rm: done",
+        "cli pull: 1",
+        "cli refused: docker: Error response from daemon: privileged containers are not allowed",
+        "cli gone: 0",
+    });
+}
+
+test "native docker api: a job cancelled while its container runs takes the container with it, and says nothing of a failure" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try apiRunConfig(arena, &tmp);
+    const script = api_tools ++
+        \\c -X POST -H 'Content-Type: application/json' -d '{"Image":"zr-test/run:1","Cmd":["sleep","612.73"]}' 'http://localhost/v1.52/containers/create?name=held' >/dev/null
+        \\c -X POST http://localhost/v1.52/containers/held/start
+        \\sleep 613.19
+    ;
+    const r = try runCancelled(arena, cfg, testJob(&.{testStep(script)}), .{ .when = "613.19" });
+    try std.testing.expect(!r.res.succeeded);
+    try std.testing.expect(!processRuns("612.73"));
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "Canceled") == null);
 }
 
 /// The job's socket under `store`'s jobs, once there is one: waited for through inotify on the
