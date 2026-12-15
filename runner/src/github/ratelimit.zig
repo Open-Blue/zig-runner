@@ -80,9 +80,9 @@ fn retryAfter(value: []const u8, now_ms: i64) ?i64 {
 fn retryAfterUpTo(value: []const u8, now_ms: i64, max_ms: i64) ?i64 {
     const v = std.mem.trim(u8, value, " ");
     if (v.len > 0 and std.mem.indexOfNone(u8, v, "0123456789") == null) {
-        const s = std.fmt.parseInt(u64, v, 10) catch return max_ms;
-        const secs: i64 = @intCast(@min(s, @as(u64, @intCast(@divTrunc(max_ms, std.time.ms_per_s)))));
-        return secs * std.time.ms_per_s;
+        // Digits only, so never negative; too many for an i64 is the longest wait.
+        const s = std.fmt.parseInt(i64, v, 10) catch return max_ms;
+        return @min(s, @divTrunc(max_ms, std.time.ms_per_s)) * std.time.ms_per_s;
     }
     const at = httpDate(v) orelse return null;
     return std.math.clamp(at *| std.time.ms_per_s -| now_ms, 0, max_ms);
