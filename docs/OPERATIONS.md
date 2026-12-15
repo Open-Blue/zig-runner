@@ -344,6 +344,157 @@ The native store is on disk and survives the reboot; a layer not yet made durabl
 went down is evicted as a clean miss ([docs/native-backend.md](native-backend.md), P2).
 `/run/zig-runner` (the slots' locks and the shared memory budget) starts empty, as it should.
 
+## Machines that run only when there is work
+
+A runner machine that waits for jobs costs its host the memory it holds, whether a job runs or not.
+A Multipass VM is the sharpest case: its QEMU has no balloon device, so guest memory the VM touched
+once stays with it until it stops, and a laptop that hosts two runner VMs gives them their memory
+for good. Two pieces let such a machine run only while there is work for it:
+
+- the runner's **idle exit**: with `RUNNER_IDLE_EXIT=15m`, a pool that has had no job for 15
+  minutes stops, and a systemd drop-in powers the machine off;
+- **`zig-runner scale`** on the host: it watches the repository's queue and starts the machine when
+  a job is queued for it.
+
+### The idle exit
+
+`RUNNER_IDLE_EXIT` takes a duration (`15m`, `1h`, `900`; at most a day); unset or `0` turns it
+off, the default. Once none of the process's runners has had a job for that long, the pool stops as
+on a SIGTERM: each waiting runner ends its long poll, its broker session and its registration, so
+nothing is left behind on GitHub. The runner logs
+`idle: no job for 900 s (RUNNER_IDLE_EXIT): the runners stop and remove their registrations, and
+the runner exits 6` and exits with **6**, a code of its own (`loop.Exit.idle`; 1 is configuration,
+2 GitHub refusing the token, 4 a machine that cannot run native steps, 5 is kept for internal
+errors).
+
+The count starts when the runners start listening and starts again at the end of each job; a job
+that runs for hours holds the exit off however long it runs. A job that comes just as the pool
+decides to stop is never accepted: the runner does not acquire it, and GitHub hands it to another
+runner, as it does a job that comes as systemd stops the runner (about a minute later; with no
+other runner, the scaler starts this machine again for it). A Gitea or Forgejo pool stops the same
+way: it does not decide while a `FetchTask` is in flight, so a task the instance hands out is
+always run.
+
+The power-off is a drop-in for the runner's unit, `deploy/zig-runner-idle-poweroff.conf`:
+
+```ini
+[Service]
+SuccessExitStatus=6
+RestartPreventExitStatus=6
+ExecStopPost=-/bin/sh -c '[ "$$EXIT_CODE" = exited ] && [ "$$EXIT_STATUS" = 6 ] && exec systemctl poweroff'
+```
+
+systemd sets `EXIT_CODE` and `EXIT_STATUS` for `ExecStopPost=`, so the machine powers off after
+exit 6 and after nothing else: not after a crash (another code or a signal), a `systemctl stop`, a
+deploy's restart or a reboot. A stop signal that comes during the idle stop makes the runner exit 0,
+so a `systemctl stop` that meets an idle exit leaves the machine up too. Exit 6 counts as success, so
+`Restart=on-failure` does not start the runner again while the machine goes down. Without the
+drop-in, systemd restarts the runner after an idle exit, which then registers again: harmless, but
+pointless. The drop-in is for a root runner's system unit (a user unit cannot power the machine
+off):
+
+```sh
+sudo install -D -m 0644 deploy/zig-runner-idle-poweroff.conf \
+  /etc/systemd/system/zig-runner.service.d/idle-poweroff.conf
+sudo systemctl daemon-reload
+```
+
+### The scaler
+
+`zig-runner scale` runs on the host the runner machines live on. Its settings are in the
+environment (`deploy/scale.env.example`): `GH_TOKEN`, `GH_SCOPE` (one repository, `owner/repo`:
+GitHub has no list of an organization's queued jobs), `SCALE_RULES_FILE`, and optionally
+`SCALE_INTERVAL` (30 s), `SCALE_COOLDOWN` (5 minutes) and `SCALE_COMMAND_TIMEOUT` (10 minutes). The
+rules file has one rule a line, `labels = command`, and `#` for a comment
+(`deploy/scale.rules.example`):
+
+```text
+pre-prod, x86_64 = sudo multipass start zr-test
+qa, x86_64       = sudo multipass start zr-qa
+```
+
+A queued job whose `runs-on` includes every label of a rule, and perhaps more, is a job for that
+rule's machine; labels match without regard to case, as GitHub matches them. A rule that does not
+parse (no `=`, no labels or no command, an empty label, a label twice, two rules with the same
+labels) stops the scaler at startup with exit 1, naming the line and what is wrong.
+
+Each poll asks GitHub for the repository's `queued` and `in_progress` workflow runs (2 calls: a run
+in progress can have jobs still queued behind it) and then for the jobs of each, up to 20 runs (a
+call each). With an empty queue that is 240 calls an hour at the default interval, and one more a
+poll for each run listed, of the 5000 an hour a token gets. A spent rate limit is waited out, a network failure or a 5xx is said and the next
+poll asks again, and a token GitHub refuses (401, 403, 404) stops the scaler with exit 2 and the
+permission it needs.
+
+For each rule with a queued job, the rule's command runs, with `/bin/sh -c`, as the scaler's user,
+in a process group of its own, with the scaler's environment less `GH_TOKEN`. The scaler does not ask
+GitHub whether a runner with those labels is already online: listing a repository's self-hosted
+runners takes "Administration: read", which reads every runner's name and labels, where the queue
+needs only "Actions: read". The command must therefore do nothing when the machine is already up,
+as `multipass start` does, and three rules keep it from running more than it needs:
+
+- a command is never run twice at once: while it runs (a `multipass start` returns once the VM has
+  booted, 30 to 60 s), the jobs it was started for wait for it, and so does any other rule with the
+  same command;
+- after it worked, it is not run again for `SCALE_COOLDOWN`, though jobs are still queued: the
+  machine is up, its runner registering or busy with other jobs. Keep the cooldown under
+  `RUNNER_IDLE_EXIT`, so a job queued after the machine powered off is not kept waiting for it;
+- after it failed (a code other than 0, a signal, or `SCALE_COMMAND_TIMEOUT` passed, which kills it
+  and what it started), it is said (`warn: kind=scale_command_failed`) and tried again at a later
+  poll, 30 s after the first failure, then 60 s, doubling up to 10 minutes. Nothing a command does
+  stops the scaler.
+
+Its log is in the runner's format: `info: kind=scale_start rule=2 labels=pre-prod,x86_64 jobs=1
+job=123 job_name=Tests command="sudo multipass start zr-test"`, then `kind=scale_started ... took_ms=`
+or `warn: kind=scale_command_failed ... exit=1 failures=1 retry_s=30`. `zig-runner scale --once
+--dry-run` looks at the queue once and says what it would start, starting nothing.
+
+### On cowbird (Multipass)
+
+cowbird hosts zr-test (`[self-hosted, pre-prod, x86_64]`) and zr-qa (`[self-hosted, qa, x86_64]`).
+In each VM, the runner's env file gets `RUNNER_IDLE_EXIT=15m`, and its unit the drop-in (here the
+names of `deploy/runner.preprod.env.example`'s pre-prod instance; use the VM's own):
+
+```sh
+# in zr-test and in zr-qa
+echo RUNNER_IDLE_EXIT=15m | sudo tee -a /etc/zig-runner-preprod.env   # the instance's env file
+sudo install -D -m 0644 zig-runner-idle-poweroff.conf \
+  /etc/systemd/system/zig-runner-preprod.service.d/idle-poweroff.conf
+sudo systemctl daemon-reload && sudo systemctl restart zig-runner-preprod
+```
+
+On cowbird itself, the scaler, as a user whose sudo may start the two VMs and nothing else:
+
+```sh
+sudo install -m 0755 zig-runner /usr/local/bin/zig-runner
+sudo install -m 0600 deploy/scale.env.example /etc/zig-runner-scale.env      # GH_TOKEN, GH_SCOPE
+sudo install -m 0644 deploy/scale.rules.example /etc/zig-runner-scale.rules  # the two rules above
+sudo install -m 0644 deploy/zig-runner-scale.service /etc/systemd/system/    # set User=
+echo '<user> ALL=(root) NOPASSWD: /snap/bin/multipass start zr-test, /snap/bin/multipass start zr-qa' |
+  sudo tee /etc/sudoers.d/zig-runner-scale && sudo chmod 0440 /etc/sudoers.d/zig-runner-scale
+sudo systemctl daemon-reload && sudo systemctl enable --now zig-runner-scale
+journalctl -u zig-runner-scale -f
+```
+
+### What it costs
+
+The first job after the machine powered off waits for it: the scaler's next poll (up to
+`SCALE_INTERVAL`), the boot (30 to 60 s for a Multipass VM), and the runner's start and registration
+(a few seconds), about a minute or two in all, where a machine that was up starts the job at once.
+The jobs after it, while the machine is up, start at once. What makes a job fast stays: the native
+store (images, layers, cache volumes, the step cache) is on the VM's disk, which a power-off keeps,
+so the first job after a boot is as warm as any other; the pre-warm finds it all there. A job queued
+just as the machine powers off waits for the next start, a cooldown or a failed start's backoff at
+the most (a `multipass start` of a VM still shutting down fails, and is tried again 30 s later).
+
+### Security
+
+The scaler's token reads the repository's Actions and nothing else ("Actions: read"): it cannot
+register a runner, read a secret or change anything. The rules' commands run as whoever runs the
+scaler, so the rules file is root's (mode 0644) and the scaler's user may run, through sudo, only
+the commands the rules name. The commands do not see the token. A job cannot choose the command: a
+pull request can name any labels in `runs-on`, which at most starts a machine a rule names, and
+what runs there is the runner's trust gate's to decide ("Environments", above).
+
 ## Memory
 
 Four heavy jobs taken at once on razorbill (then on the Dagger engine, capped at 4 GB) filled it,

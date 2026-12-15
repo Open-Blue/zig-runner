@@ -53,6 +53,10 @@ why its default is what it is. The ones most setups touch:
   [docs/GITEA.md](docs/GITEA.md): install, registration, labels, trust, where actions come from.
 - **Memory.** The memory gate is on by default: a runner asks GitHub for a job only while the
   machine has room for it. See [docs/OPERATIONS.md](docs/OPERATIONS.md), "Memory".
+- **Machines that run only when there is work.** `RUNNER_IDLE_EXIT=15m` stops a runner that has
+  had no job for 15 minutes, with exit 6, which a systemd drop-in turns into a power-off; on the
+  host, `zig-runner scale` starts the machine again when a job is queued for it. See
+  [docs/OPERATIONS.md](docs/OPERATIONS.md), "Machines that run only when there is work".
 
 ### Rootless native runners on Ubuntu
 
@@ -74,7 +78,7 @@ sandbox, the error names it.
 
 | Document | For |
 | --- | --- |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Running it: trust and environments, caches, deploying releases, rebooting, memory |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Running it: trust and environments, caches, deploying releases, rebooting, machines that run only when there is work, memory |
 | [docs/GITEA.md](docs/GITEA.md) | Serving a Gitea or Forgejo instance: setup, labels, trust, actions, variables, services |
 | [docs/native-backend.md](docs/native-backend.md) | The native backend's design as it stands |
 | [docs/RUNNER-LOGIC.md](docs/RUNNER-LOGIC.md) | How it works: the runner's logic, section by section |
@@ -92,7 +96,8 @@ sandbox, the error names it.
 ## Repository layout
 
 - `runner/`: the source, `build.zig`, and the `Dockerfile` for the runner image
-- `deploy/`: the systemd unit, the Compose file, example env files, the AppArmor profile
+- `deploy/`: the systemd units (the runner, its idle power-off drop-in, the scaler), the Compose
+  file, example env files, the AppArmor profile
 - `db/migrations/`: the schema for the optional Postgres mode (run state and logs)
 - `proofs/`: SPIN models of the native store
 
