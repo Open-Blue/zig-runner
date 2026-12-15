@@ -132,18 +132,21 @@ pub fn encodeLiteral(a: Allocator, out: *std.ArrayList(u8), name: []const u8, va
 /// `v` with an N-bit prefix (RFC 7541 §5.1), the prefix's other bits `high`.
 fn encodeInt(a: Allocator, out: *std.ArrayList(u8), high: u8, comptime prefix: u3, v: usize) Allocator.Error!void {
     const mask: u8 = (@as(u8, 1) << prefix) - 1;
-    if (v < mask) return out.append(a, high | @as(u8, @intCast(v)));
+    if (std.math.cast(u8, v)) |small| if (small < mask) return out.append(a, high | small);
     try out.append(a, high | mask);
+    // Seven bits a byte, low first; each byte but the last with its top bit set.
     var rest = v - mask;
-    while (rest >= 0x80) : (rest >>= 7) try out.append(a, @as(u8, @intCast(rest & 0x7f)) | 0x80);
-    try out.append(a, @intCast(rest));
+    while (rest >= 0x80) : (rest >>= 7) try out.append(a, @as(u8, @truncate(rest)) | 0x80);
+    try out.append(a, @truncate(rest));
 }
 
 /// An integer with an N-bit prefix (RFC 7541 §5.1), starting at `block[i.*]`.
+/// Past five bytes after the prefix (35 bits) it is `error.BadHpack`: no length or index here
+/// comes near that.
 fn int(block: []const u8, i: *usize, comptime prefix: u3) Error!usize {
     if (i.* >= block.len) return error.BadHpack;
     const mask: u8 = (@as(u8, 1) << prefix) - 1;
-    var v: usize = block[i.*] & mask;
+    var v: u64 = block[i.*] & mask;
     i.* += 1;
     if (v < mask) return v;
     var shift: u6 = 0;
@@ -151,8 +154,8 @@ fn int(block: []const u8, i: *usize, comptime prefix: u3) Error!usize {
         if (i.* >= block.len or shift > 28) return error.BadHpack;
         const b = block[i.*];
         i.* += 1;
-        v += @as(usize, b & 0x7f) << shift;
-        if (b & 0x80 == 0) return v;
+        v += @as(u64, b & 0x7f) << shift;
+        if (b & 0x80 == 0) return std.math.cast(usize, v) orelse error.BadHpack;
         shift += 7;
     }
 }
@@ -174,7 +177,7 @@ const by_len = blk: {
     for (0..31) |l| {
         var syms: []const u8 = &.{};
         for (0..256) |s| {
-            if (tables.huffman_lens[s] == l) syms = syms ++ [_]u8{@intCast(s)};
+            if (tables.huffman_lens[s] == l) syms = syms ++ [_]u8{s};
         }
         out[l] = syms;
     }
@@ -186,10 +189,10 @@ pub fn huffmanDecode(arena: Allocator, raw: []const u8) Error![]const u8 {
     var code: u32 = 0;
     var len: u5 = 0;
     for (raw) |byte| {
-        var bit: u4 = 8;
-        while (bit > 0) {
-            bit -= 1;
-            code = (code << 1) | ((byte >> @intCast(bit)) & 1);
+        // The byte's bits, high first.
+        var bit: u8 = 0x80;
+        while (bit != 0) : (bit >>= 1) {
+            code = (code << 1) | @intFromBool(byte & bit != 0);
             len += 1;
             if (len >= 5) {
                 for (by_len[len]) |s| if (tables.huffman_codes[s] == code) {
@@ -298,4 +301,20 @@ test "literals encoded are decoded as they were, long ones too" {
     try std.testing.expectEqualStrings(":path=/moby.buildkit.v1.Control/Solve;x-long=" ++ long ++ ";e=;", g.buf[0..g.len]);
     // Nothing went into the table.
     try std.testing.expectEqual(@as(usize, 0), d.size);
+}
+
+test "an integer past five bytes, an index past the tables, a length past the block: errors" {
+    var d: Decoder = .{ .gpa = std.testing.allocator };
+    defer d.deinit();
+    const Ignore = struct {
+        fn on(_: void, _: []const u8, _: []const u8) void {}
+    };
+    // An indexed field whose index goes on for six bytes past its prefix.
+    try std.testing.expectError(error.BadHpack, d.decode(&[_]u8{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01 }, {}, Ignore.on));
+    // An index of about 2^32, read whole.
+    try std.testing.expectError(error.BadHpack, d.decode(&[_]u8{ 0xff, 0xff, 0xff, 0xff, 0xff, 0x0f }, {}, Ignore.on));
+    // A literal's name of about 2^32 bytes, in a block of seven.
+    try std.testing.expectError(error.BadHpack, d.decode(&[_]u8{ 0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0x0f }, {}, Ignore.on));
+    // A table size update past the most this side allows.
+    try std.testing.expectError(error.BadHpack, d.decode(&[_]u8{ 0x3f, 0xff, 0xff, 0xff, 0xff, 0x0f }, {}, Ignore.on));
 }

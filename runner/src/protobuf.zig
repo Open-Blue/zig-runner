@@ -45,7 +45,7 @@ pub const Writer = struct {
     }
 
     pub fn int(w: *Writer, num: u29, v: i64) Allocator.Error!void {
-        try w.uint(num, @bitCast(v));
+        try w.uint(num, std.mem.bytesToValue(u64, std.mem.asBytes(&v)));
     }
 
     pub fn boolean(w: *Writer, num: u29, v: bool) Allocator.Error!void {
@@ -88,6 +88,12 @@ pub const Field = struct {
         return f.int;
     }
 
+    /// An `int64`: its varint is its two's complement, the bits read as signed.
+    pub fn int64(f: Field) Error!i64 {
+        const v = try f.uint();
+        return std.mem.bytesToValue(i64, std.mem.asBytes(&v));
+    }
+
     pub fn boolean(f: Field) Error!bool {
         return (try f.uint()) != 0;
     }
@@ -108,14 +114,15 @@ pub const Reader = struct {
 
     fn varint(r: *Reader) Error!u64 {
         var v: u64 = 0;
-        var shift: u7 = 0;
+        var shift: u6 = 0;
         while (true) {
-            if (r.pos >= r.buf.len or shift >= 64) return error.BadProtobuf;
+            if (r.pos >= r.buf.len) return error.BadProtobuf;
             const b = r.buf[r.pos];
             r.pos += 1;
-            v |= @as(u64, b & 0x7f) << @intCast(shift);
+            v |= @as(u64, b & 0x7f) << shift;
             if (b & 0x80 == 0) return v;
-            shift += 7;
+            // Past the tenth byte (shift 63) is past 64 bits.
+            shift = std.math.add(u6, shift, 7) catch return error.BadProtobuf;
         }
     }
 
@@ -125,16 +132,15 @@ pub const Reader = struct {
         const key = try r.varint();
         const num = std.math.cast(u29, key >> 3) orelse return error.BadProtobuf;
         if (num == 0) return error.BadProtobuf;
-        const wire: Wire = @fromBackingInt(@intCast(@as(u3, @truncate(key))));
+        const wire: Wire = @fromBackingInt(@as(u3, @truncate(key)));
         var f: Field = .{ .num = num, .wire = wire };
         switch (wire) {
             .varint => f.int = try r.varint(),
             .fixed64 => f.int = std.mem.readInt(u64, (try r.take(8))[0..8], .little),
             .fixed32 => f.int = std.mem.readInt(u32, (try r.take(4))[0..4], .little),
             .bytes => {
-                const n = try r.varint();
-                if (n > r.buf.len - r.pos) return error.BadProtobuf;
-                f.data = try r.take(@intCast(n));
+                // A length past the message (or past a usize) is `take`'s error.
+                f.data = try r.take(std.math.cast(usize, try r.varint()) orelse return error.BadProtobuf);
             },
             // Groups are proto2's, and in none of the messages read here.
             else => return error.BadProtobuf,
@@ -188,6 +194,7 @@ test "protobuf: what Writer writes, Reader reads back, unknown fields skipped" {
     try w.uint(11, 1);
     try w.uint(2, 0); // not written
     try w.int(5, -1);
+    try w.int(6, std.math.minInt(i64));
     try w.bytes(3, inner.bytesWritten());
     try w.mapEntry(7, "build-arg:A", "b");
     try w.bytesAlways(9, "");
@@ -200,7 +207,8 @@ test "protobuf: what Writer writes, Reader reads back, unknown fields skipped" {
         switch (f.num) {
             1 => try testing.expectEqualStrings("ref", try f.bytes()),
             11 => try testing.expect(try f.boolean()),
-            5 => try testing.expectEqual(@as(i64, -1), @as(i64, @bitCast(try f.uint()))),
+            5 => try testing.expectEqual(@as(i64, -1), try f.int64()),
+            6 => try testing.expectEqual(std.math.minInt(i64), try f.int64()),
             3 => {
                 var ir: Reader = .init(try f.bytes());
                 try testing.expectEqualStrings("amd64", try (try ir.next()).?.bytes());
@@ -214,7 +222,7 @@ test "protobuf: what Writer writes, Reader reads back, unknown fields skipped" {
             else => return error.TestUnexpectedResult,
         }
     }
-    try testing.expectEqualSlices(u29, &.{ 1, 11, 5, 3, 7, 9 }, seen[0..n]);
+    try testing.expectEqualSlices(u29, &.{ 1, 11, 5, 6, 3, 7, 9 }, seen[0..n]);
 }
 
 test "protobuf: malformed messages are errors" {
@@ -226,6 +234,7 @@ test "protobuf: malformed messages are errors" {
         "\x0b", // a group
         "\x0e", // wire type 6
         "\x0d\x01\x02", // a fixed32 cut short
+        "\x0a\xff\xff\xff\xff\xff\xff\xff\xff\x7f", // a length of 2^63-1, far past the end
     };
     for (bad) |b| try testing.expectError(error.BadProtobuf, walk(b, 0));
 }

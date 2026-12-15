@@ -412,8 +412,8 @@ fn ustarHead(w: *std.Io.Writer, name: []const u8, typeflag: u8, mode: u32, size:
 }
 
 fn ustarPad(w: *std.Io.Writer, size: u64) !void {
-    const rest: usize = @intCast(size % 512);
-    if (rest > 0) try w.splatByteAll(0, 512 - rest);
+    const rest = std.math.comptimeMod(size, 512);
+    if (rest > 0) try w.splatByteAll(0, @as(usize, 512) - rest);
 }
 
 pub const in_toto = "application/vnd.in-toto+json";

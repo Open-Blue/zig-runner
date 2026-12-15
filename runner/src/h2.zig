@@ -89,7 +89,7 @@ pub const max_opened = 100_000;
 const max_fields = 64;
 
 pub const Head = struct {
-    len: u32,
+    len: u24,
     kind: Kind,
     flags: u8,
     stream: u31,
@@ -97,14 +97,15 @@ pub const Head = struct {
     pub fn parse(b: *const [9]u8) Head {
         return .{
             .len = std.mem.readInt(u24, b[0..3], .big),
-            .kind = @fromBackingInt(@intCast(b[3])),
+            .kind = @fromBackingInt(b[3]),
             .flags = b[4],
-            .stream = @intCast(std.mem.readInt(u32, b[5..9], .big) & 0x7fff_ffff),
+            // The top bit is reserved, and ignored (RFC 9113 §4.1).
+            .stream = @truncate(std.mem.readInt(u32, b[5..9], .big)),
         };
     }
 
     pub fn write(h: Head, out: *[9]u8) void {
-        std.mem.writeInt(u24, out[0..3], @intCast(h.len), .big);
+        std.mem.writeInt(u24, out[0..3], h.len, .big);
         out[3] = @backingInt(h.kind);
         out[4] = h.flags;
         std.mem.writeInt(u32, out[5..9], h.stream, .big);
@@ -160,9 +161,10 @@ pub fn settingsOf(payload: []const u8, out: *[16]Setting) FrameError![]const Set
 /// A WINDOW_UPDATE's increment: 1 to 2^31-1.
 pub fn windowIncrement(payload: []const u8) FrameError!u31 {
     if (payload.len != 4) return error.BadFrame;
-    const v = std.mem.readInt(u32, payload[0..4], .big) & 0x7fff_ffff;
+    // The top bit is reserved, and ignored (§6.9).
+    const v: u31 = @truncate(std.mem.readInt(u32, payload[0..4], .big));
     if (v == 0) return error.BadFrame;
-    return @intCast(v);
+    return v;
 }
 
 /// Checks what a frame of `h` must be before its payload is read: its length, and the stream it
@@ -203,10 +205,14 @@ pub fn field(list: []const Header, name: []const u8) ?[]const u8 {
 }
 
 /// Where a connection's bytes go. `Fd` is a socket's; the tests and fuzz targets take them in
-/// memory.
+/// memory. An interface an implementation embeds as a field and recovers itself from with
+/// `@fieldParentPtr`.
 pub const Sink = struct {
-    ptr: *anyopaque,
-    writeFn: *const fn (ptr: *anyopaque, bytes: []const []const u8) error{Gone}!void,
+    writeFn: *const fn (sink: *Sink, bytes: []const []const u8) error{Gone}!void,
+
+    pub fn write(sink: *Sink, bytes: []const []const u8) error{Gone}!void {
+        return sink.writeFn(sink, bytes);
+    }
 };
 
 /// A socket, written with a deadline for each write and given up on when `wake_fd` (the server's
@@ -215,13 +221,15 @@ pub const Fd = struct {
     fd: linux.fd_t,
     wake_fd: linux.fd_t = -1,
     write_ms: u32 = 10_000,
+    iface: Sink = .{ .writeFn = writeAll },
 
-    pub fn sink(f: *Fd) Sink {
-        return .{ .ptr = f, .writeFn = writeAll };
+    /// `f`'s sink, which points into `f`: `f` is not to move while it is in use.
+    pub fn sink(f: *Fd) *Sink {
+        return &f.iface;
     }
 
-    fn writeAll(ptr: *anyopaque, parts: []const []const u8) error{Gone}!void {
-        const f: *Fd = @ptrCast(@alignCast(ptr));
+    fn writeAll(sink_: *Sink, parts: []const []const u8) error{Gone}!void {
+        const f: *Fd = @fieldParentPtr("iface", sink_);
         const deadline = nowMs() + f.write_ms;
         for (parts) |bytes| {
             var off: usize = 0;
@@ -289,11 +297,11 @@ pub const Conn = struct {
     gpa: Allocator,
     io: std.Io,
     role: Role,
-    sink: Sink,
+    sink: *Sink,
     limits: Limits = .{},
     /// Server: called on the reading thread for each stream the peer opens, once its headers are
     /// in; it must hand the stream to a thread of its own (and `release` it there) or release it.
-    on_stream: ?OnStream = null,
+    on_stream: ?*OnStream = null,
 
     /// The state below; `cond` is broadcast on every change to it.
     mu: std.Io.Mutex = .init,
@@ -315,7 +323,7 @@ pub const Conn = struct {
     send_window: i64 = 65_535,
     recv_window: i64 = 65_535,
     /// Read but not given back to the peer's connection window yet.
-    recv_pending: u32 = 0,
+    recv_pending: usize = 0,
     closed: bool = false,
     /// Users of the connection outside the reading thread (`acquire`): the connection is freed
     /// only once there are none.
@@ -328,12 +336,13 @@ pub const Conn = struct {
     continuing: ?u31 = null,
     block_flags: u8 = 0,
 
+    /// An interface an implementation embeds as a field and recovers itself from with
+    /// `@fieldParentPtr`.
     pub const OnStream = struct {
-        ptr: *anyopaque,
-        onFn: *const fn (ptr: *anyopaque, s: *Stream) void,
+        onFn: *const fn (on: *OnStream, s: *Stream) void,
     };
 
-    pub fn init(gpa: Allocator, io: std.Io, role: Role, sink: Sink) Conn {
+    pub fn init(gpa: Allocator, io: std.Io, role: Role, sink: *Sink) Conn {
         return .{ .gpa = gpa, .io = io, .role = role, .sink = sink, .dec = .{ .gpa = gpa } };
     }
 
@@ -375,7 +384,7 @@ pub const Conn = struct {
         c.mu.unlock(c.io);
         c.wmu.lockUncancelable(c.io);
         defer c.wmu.unlock(c.io);
-        try c.sink.writeFn(c.sink.ptr, &.{buf[0..n]});
+        try c.sink.write(&.{buf[0..n]});
     }
 
     /// Reads `fd` until the peer goes, breaks its framing, or `fd.wake_fd` is readable; `initial`
@@ -511,9 +520,10 @@ pub const Conn = struct {
                     };
                     c.cond.broadcast(c.io);
                 }
-                try c.control(.settings, flag.ack, 0, &.{});
+                try c.control(.settings, flag.ack, 0, "");
             },
-            .ping => if (h.flags & flag.ack == 0) try c.control(.ping, flag.ack, 0, payload),
+            // `checkHead` saw that a PING is 8 bytes.
+            .ping => if (h.flags & flag.ack == 0) try c.control(.ping, flag.ack, 0, payload[0..8]),
             .goaway => {
                 // No new streams; those it will not process end now, the rest finish.
                 const last = std.mem.readInt(u32, payload[0..4], .big) & 0x7fff_ffff;
@@ -584,19 +594,19 @@ pub const Conn = struct {
         if (h.len > c.recv_window) return error.FlowControl;
         c.recv_window -= h.len;
         // Padding is given back at once.
-        c.recv_pending += h.len - @as(u32, @intCast(body.len));
+        c.recv_pending += payload.len - body.len;
         const st = c.streams.get(h.stream) orelse {
             // A stream that has ended here (its user released it): dropped, and its bytes given
             // back. One the peer never opened breaks the connection.
             if (!c.known(h.stream)) return error.BadFrame;
-            c.recv_pending += @intCast(body.len);
+            c.recv_pending += body.len;
             return c.giveBack(null);
         };
         if (st.remote_ended) return error.BadFrame;
         if (h.len > st.recv_window) return error.FlowControl;
         st.recv_window -= h.len;
         if (st.released) {
-            c.recv_pending += @intCast(body.len);
+            c.recv_pending += body.len;
         } else {
             try st.inbox.appendSlice(c.gpa, body);
         }
@@ -684,7 +694,7 @@ pub const Conn = struct {
             st.refs = 2;
             new = st;
         }
-        if (new) |st| c.on_stream.?.onFn(c.on_stream.?.ptr, st);
+        if (new) |st| c.on_stream.?.onFn(c.on_stream.?, st);
     }
 
     fn newStream(c: *Conn, id: u31) Allocator.Error!*Stream {
@@ -711,20 +721,21 @@ pub const Conn = struct {
         st.unref();
     }
 
-    /// The connection's window given back once enough has been read; and `st`'s.
+    /// The connection's window given back once enough has been read; and `st`'s. A
+    /// WINDOW_UPDATE's increment is at most 2^31-1 (§6.9): what is past it waits for the next.
     fn giveBack(c: *Conn, st: ?*Stream) FrameFailure!void {
-        var conn_inc: u32 = 0;
+        var conn_inc: u31 = 0;
         if (c.recv_pending >= max_frame or (st == null and c.recv_pending > 0 and c.recv_window < conn_window / 2)) {
-            conn_inc = c.recv_pending;
+            conn_inc = @min(c.recv_pending, std.math.maxInt(u31));
             c.recv_window += conn_inc;
-            c.recv_pending = 0;
+            c.recv_pending -= conn_inc;
         }
-        var stream_inc: u32 = 0;
+        var stream_inc: u31 = 0;
         var id: u31 = 0;
         if (st) |s| if (s.recv_pending >= max_frame or (s.inbox.items.len == s.taken and s.recv_pending > 0)) {
-            stream_inc = s.recv_pending;
+            stream_inc = @min(s.recv_pending, std.math.maxInt(u31));
             s.recv_window += stream_inc;
-            s.recv_pending = 0;
+            s.recv_pending -= stream_inc;
             id = s.id;
         };
         if (conn_inc == 0 and stream_inc == 0) return;
@@ -746,9 +757,11 @@ pub const Conn = struct {
         try c.writeRaw(&.{buf[0..n]});
     }
 
-    fn control(c: *Conn, kind: Kind, flags: u8, stream: u31, payload: []const u8) error{Gone}!void {
+    /// A frame of `payload`, a pointer to an array: a control frame's length is known when it is
+    /// compiled.
+    fn control(c: *Conn, kind: Kind, flags: u8, stream: u31, payload: anytype) error{Gone}!void {
         var head: [9]u8 = undefined;
-        (Head{ .len = @intCast(payload.len), .kind = kind, .flags = flags, .stream = stream }).write(&head);
+        (Head{ .len = payload.len, .kind = kind, .flags = flags, .stream = stream }).write(&head);
         try c.writeRaw(&.{ &head, payload });
     }
 
@@ -761,7 +774,7 @@ pub const Conn = struct {
     fn writeRaw(c: *Conn, parts: []const []const u8) error{Gone}!void {
         c.wmu.lockUncancelable(c.io);
         defer c.wmu.unlock(c.io);
-        try c.sink.writeFn(c.sink.ptr, parts);
+        try c.sink.write(parts);
     }
 
     /// A header block as HEADERS and CONTINUATIONs, together. Under `wmu`.
@@ -769,13 +782,14 @@ pub const Conn = struct {
         var off: usize = 0;
         var first = true;
         while (true) {
+            // At most `max_frame`, which the type of `n` carries.
             const n = @min(block.len - off, max_frame);
             const last = off + n == block.len;
             var flags: u8 = if (last) flag.end_headers else 0;
             if (first and end) flags |= flag.end_stream;
             var head: [9]u8 = undefined;
-            (Head{ .len = @intCast(n), .kind = if (first) .headers else .continuation, .flags = flags, .stream = id }).write(&head);
-            try c.sink.writeFn(c.sink.ptr, &.{ &head, block[off..][0..n] });
+            (Head{ .len = n, .kind = if (first) .headers else .continuation, .flags = flags, .stream = id }).write(&head);
+            try c.sink.write(&.{ &head, block[off..][0..n] });
             off += n;
             first = false;
             if (last) return;
@@ -845,7 +859,7 @@ pub const Stream = struct {
     inbox: std.ArrayList(u8) = .empty,
     taken: usize = 0,
     recv_window: i64 = stream_window,
-    recv_pending: u32 = 0,
+    recv_pending: usize = 0,
     send_window: i64,
     remote_ended: bool = false,
     local_ended: bool = false,
@@ -881,7 +895,7 @@ pub const Stream = struct {
             if (!s.local_ended and !c.closed and s.reset == null) cancel = true;
             s.local_ended = true;
             // Unread data is the connection's to give back.
-            c.recv_pending += @intCast(s.inbox.items.len - s.taken);
+            c.recv_pending += s.inbox.items.len - s.taken;
             if (cancel) s.remote_ended = true;
             c.forgetIfDone(s);
             s.unref();
@@ -913,7 +927,7 @@ pub const Stream = struct {
         const now = nowMs();
         if (now >= deadline) return error.Timeout;
         c.cond.waitTimeout(c.io, &c.mu, .{ .duration = .{
-            .raw = .fromMilliseconds(@intCast(deadline - now)),
+            .raw = .fromMilliseconds(@min(deadline - now, std.math.maxInt(u32))),
             .clock = .awake,
         } }) catch |e| switch (e) {
             error.Timeout => {},
@@ -937,8 +951,8 @@ pub const Stream = struct {
                     s.inbox.clearRetainingCapacity();
                     s.taken = 0;
                 }
-                s.recv_pending += @intCast(n);
-                c.recv_pending += @intCast(n);
+                s.recv_pending += n;
+                c.recv_pending += n;
                 // The window is given back on the next read; a connection that is gone has none.
                 c.giveBack(s) catch |e| switch (e) {
                     error.Gone, error.BadFrame, error.FlowControl, error.Compression, error.OutOfMemory => {},
@@ -951,7 +965,7 @@ pub const Stream = struct {
             const now = nowMs();
             if (now >= deadline) return error.Timeout;
             c.cond.waitTimeout(c.io, &c.mu, .{ .duration = .{
-                .raw = .fromMilliseconds(@intCast(deadline - now)),
+                .raw = .fromMilliseconds(@min(deadline - now, std.math.maxInt(u32))),
                 .clock = .awake,
             } }) catch |e| switch (e) {
                 error.Timeout => {},
@@ -996,7 +1010,7 @@ pub const Stream = struct {
         const c = s.conn;
         var off: usize = 0;
         while (true) {
-            var n: usize = 0;
+            var n: u24 = 0;
             var last = false;
             {
                 c.mu.lockUncancelable(c.io);
@@ -1009,21 +1023,23 @@ pub const Stream = struct {
                     const want = bytes.len - off;
                     const room = @min(s.send_window, c.send_window, @as(i64, c.peer_frame));
                     if (want == 0 or room > 0) {
-                        n = @min(want, @as(usize, @intCast(@max(room, 0))));
+                        // A room of 0 or less (with nothing to send) clamps to 0. A frame's most
+                        // (the peer's, at most `max_frame`) bounds `n` again, in its type.
+                        n = @min(want, std.math.lossyCast(usize, room), max_frame);
                         break;
                     }
                     const now = nowMs();
                     if (now >= deadline) return error.Timeout;
                     c.cond.waitTimeout(c.io, &c.mu, .{ .duration = .{
-                        .raw = .fromMilliseconds(@intCast(deadline - now)),
+                        .raw = .fromMilliseconds(@min(deadline - now, std.math.maxInt(u32))),
                         .clock = .awake,
                     } }) catch |e| switch (e) {
                         error.Timeout => {},
                         error.Canceled => return error.Canceled,
                     };
                 }
-                s.send_window -= @intCast(n);
-                c.send_window -= @intCast(n);
+                s.send_window -= n;
+                c.send_window -= n;
                 last = off + n == bytes.len;
                 if (last and end) {
                     s.local_ended = true;
@@ -1031,7 +1047,7 @@ pub const Stream = struct {
                 }
             }
             var head: [9]u8 = undefined;
-            (Head{ .len = @intCast(n), .kind = .data, .flags = if (last and end) flag.end_stream else 0, .stream = s.id }).write(&head);
+            (Head{ .len = n, .kind = .data, .flags = if (last and end) flag.end_stream else 0, .stream = s.id }).write(&head);
             c.writeRaw(&.{ &head, bytes[off..][0..n] }) catch {
                 c.close();
                 return error.Closed;
@@ -1102,10 +1118,10 @@ pub fn readMessage(s: *Stream, a: Allocator, max: usize) (Error || MessageError 
     return out;
 }
 
-/// `payload` as one message.
-pub fn writeMessage(s: *Stream, payload: []const u8, end: bool) Error!void {
+/// `payload` as one message; one past a 32-bit length is `error.TooLarge`, and nothing is sent.
+pub fn writeMessage(s: *Stream, payload: []const u8, end: bool) (Error || error{TooLarge})!void {
     var prefix: [5]u8 = .{ 0, 0, 0, 0, 0 };
-    std.mem.writeInt(u32, prefix[1..5], @intCast(payload.len), .big);
+    std.mem.writeInt(u32, prefix[1..5], std.math.cast(u32, payload.len) orelse return error.TooLarge, .big);
     // One write of both when small: a frame each would double the frames of small replies.
     if (payload.len <= 4096) {
         var buf: [5 + 4096]u8 = undefined;
@@ -1127,7 +1143,7 @@ pub const Reply = struct {
         .{ .name = "content-type", .value = "application/grpc" },
     };
 
-    pub fn send(r: *Reply, payload: []const u8) Error!void {
+    pub fn send(r: *Reply, payload: []const u8) (Error || error{TooLarge})!void {
         if (!r.started) try r.s.sendHeaders(&response, false);
         r.started = true;
         try writeMessage(r.s, payload, false);
@@ -1209,7 +1225,7 @@ pub fn ended(s: *Stream, a: Allocator) Error!Ended {
     const fields = s.trailers orelse s.headers orelse &.{};
     const status = field(fields, "grpc-status");
     const message = field(fields, "grpc-message") orelse "";
-    const code: Status = if (status) |t| @fromBackingInt(@intCast(std.fmt.parseInt(u8, t, 10) catch 2)) else .unknown;
+    const code: Status = if (status) |t| @fromBackingInt(std.fmt.parseInt(u8, t, 10) catch 2) else .unknown;
     const text = a.dupe(u8, message) catch |e| {
         c.mu.unlock(c.io);
         return e;
@@ -1229,7 +1245,7 @@ const Pair = struct {
     conns: [2]Conn,
     threads: [2]std.Thread = undefined,
 
-    fn init(p: *Pair, on_stream: ?Conn.OnStream) !void {
+    fn init(p: *Pair, on_stream: ?*Conn.OnStream) !void {
         var fds: [2]i32 = undefined;
         if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &fds)) != .SUCCESS)
             return error.SkipZigTest;
@@ -1264,9 +1280,10 @@ const Pair = struct {
 const Echo = struct {
     threads: std.ArrayList(std.Thread) = .empty,
     mu: std.Io.Mutex = .init,
+    iface: Conn.OnStream = .{ .onFn = onStream },
 
-    fn onStream(ptr: *anyopaque, s: *Stream) void {
-        const e: *Echo = @ptrCast(@alignCast(ptr));
+    fn onStream(on: *Conn.OnStream, s: *Stream) void {
+        const e: *Echo = @fieldParentPtr("iface", on);
         s.conn.acquireUser();
         const t = std.Thread.spawn(.{}, serveOne, .{s}) catch {
             s.release();
@@ -1303,7 +1320,7 @@ const Echo = struct {
 test "h2: a call's messages go both ways, larger than every window, and end with its status" {
     var echo: Echo = .{};
     var p: Pair = undefined;
-    try p.init(.{ .ptr = &echo, .onFn = Echo.onStream });
+    try p.init(&echo.iface);
     defer p.deinit();
     defer echo.join();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1338,7 +1355,7 @@ test "h2: a call's messages go both ways, larger than every window, and end with
 test "h2: an unsupported call is answered at once with its status and message" {
     var echo: Echo = .{};
     var p: Pair = undefined;
-    try p.init(.{ .ptr = &echo, .onFn = Echo.onStream });
+    try p.init(&echo.iface);
     defer p.deinit();
     defer echo.join();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1356,7 +1373,7 @@ test "h2: an unsupported call is answered at once with its status and message" {
 test "h2: many calls at once, each its own stream; a peer that goes wakes every waiter" {
     var echo: Echo = .{};
     var p: Pair = undefined;
-    try p.init(.{ .ptr = &echo, .onFn = Echo.onStream });
+    try p.init(&echo.iface);
     defer echo.join();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1385,11 +1402,9 @@ test "h2: many calls at once, each its own stream; a peer that goes wakes every 
 test "h2: frames that break the protocol end the connection with a GOAWAY" {
     const Capture = struct {
         out: std.ArrayList(u8) = .empty,
-        fn sink(c: *@This()) Sink {
-            return .{ .ptr = c, .writeFn = write };
-        }
-        fn write(ptr: *anyopaque, parts: []const []const u8) error{Gone}!void {
-            const c: *@This() = @ptrCast(@alignCast(ptr));
+        iface: Sink = .{ .writeFn = write },
+        fn write(sink: *Sink, parts: []const []const u8) error{Gone}!void {
+            const c: *@This() = @fieldParentPtr("iface", sink);
             for (parts) |b| c.out.appendSlice(testing.allocator, b) catch return error.Gone;
         }
     };
@@ -1404,11 +1419,13 @@ test "h2: frames that break the protocol end the connection with a GOAWAY" {
         "\x00\x00\x01\x01\x05\x00\x00\x00\x01\x80",
         // A window that grows past 2^31-1.
         "\x00\x00\x04\x08\x00\x00\x00\x00\x00\x7f\xff\xff\xff",
+        // A frame of 2^24-1 bytes, past `max_frame`.
+        "\xff\xff\xff\x00\x00\x00\x00\x00\x01",
     };
     for (cases) |frames| {
         var cap: Capture = .{};
         defer cap.out.deinit(testing.allocator);
-        var c: Conn = .init(testing.allocator, testing.io, .server, cap.sink());
+        var c: Conn = .init(testing.allocator, testing.io, .server, &cap.iface);
         defer c.deinit();
         var fds: [2]i32 = undefined;
         try testing.expectEqual(.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &fds)));
@@ -1427,12 +1444,47 @@ test "h2: frames that break the protocol end the connection with a GOAWAY" {
     }
 }
 
+test "h2: a frame's head as the wire has it: any length, the reserved bit dropped, checked" {
+    const h = Head.parse("\xff\xff\xff\x0a\x00\xff\xff\xff\xff");
+    try testing.expectEqual(@as(u24, 0xff_ffff), h.len);
+    try testing.expectEqual(@as(u8, 10), @backingInt(h.kind));
+    try testing.expectEqual(@as(u31, 0x7fff_ffff), h.stream);
+    try testing.expectError(error.BadFrame, checkHead(h));
+    var out: [9]u8 = undefined;
+    h.write(&out);
+    try testing.expectEqualSlices(u8, "\xff\xff\xff\x0a\x00\x7f\xff\xff\xff", &out);
+    // A WINDOW_UPDATE's reserved bit is not part of its increment, which is never 0.
+    try testing.expectEqual(@as(u31, 0x7fff_ffff), try windowIncrement("\xff\xff\xff\xff"));
+    try testing.expectError(error.BadFrame, windowIncrement("\x80\x00\x00\x00"));
+}
+
+test "grpc: a message past a 32-bit length is refused before a byte is sent" {
+    var echo: Echo = .{};
+    var p: Pair = undefined;
+    try p.init(&echo.iface);
+    defer p.deinit();
+    defer echo.join();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try call(&p.conns[1], "/echo", &.{});
+    defer s.release();
+    // Its length is all that is looked at: its bytes are never read.
+    const many: [*]const u8 = "x";
+    try testing.expectError(error.TooLarge, writeMessage(s, many[0 .. 1 << 32], false));
+    // The stream is as it was: the next message is the first the server sees.
+    try writeMessage(s, "after", true);
+    try testing.expectEqualStrings("after", (try readMessage(s, a, 100)).?);
+    try testing.expectEqual(null, try readMessage(s, a, 100));
+}
+
 test "grpc: a message's prefix is checked: compressed, too large, or cut short" {
     try testing.expectEqual(null, try parseMessage("\x00\x00\x00", 10));
     try testing.expectEqual(null, try parseMessage("\x00\x00\x00\x00\x05abc", 10));
     try testing.expectError(error.Compressed, parseMessage("\x01\x00\x00\x00\x00", 10));
     try testing.expectError(error.BadMessage, parseMessage("\x07\x00\x00\x00\x00", 10));
     try testing.expectError(error.TooLarge, parseMessage("\x00\x00\x00\x00\x0b", 10));
+    try testing.expectError(error.TooLarge, parseMessage("\x00\xff\xff\xff\xff", max_message));
     const m = (try parseMessage("\x00\x00\x00\x00\x02hi!", 10)).?;
     try testing.expectEqualStrings("hi", m.payload);
     try testing.expectEqual(@as(usize, 7), m.used);
