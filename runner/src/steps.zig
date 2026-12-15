@@ -1516,7 +1516,7 @@ fn runActionStep(
     // However it ended, a step stopped was stopped, as on GitHub (`ThrowIfCancellationRequested`):
     // an exec's failure here, a Dockerfile's `RUN` for one, is the stop's doing.
     if (intr != .none) {
-        _ = ran catch |e| if (e != error.EngineFailed) return e;
+        _ = ran catch |e| if (e == error.Canceled) return e;
         try stepInterrupted(
             x.ev,
             x.sh,
@@ -1530,9 +1530,9 @@ fn runActionStep(
         );
         return null;
     }
-    const out = ran catch |e| switch (e) {
-        error.EngineFailed => return try engineFailed(x, x.observer, res, num, how.coe, results),
-        else => return e,
+    const out = ran catch |e| {
+        try runnerFailed(x, e);
+        return try engineFailed(x, x.observer, res, num, how.coe, results);
     };
     try recordOutcome(
         x,
@@ -1572,7 +1572,7 @@ fn runResolvedStep(
     // However it ended, a step stopped was stopped, as on GitHub (`ThrowIfCancellationRequested`):
     // an exec's failure here, a Dockerfile's `RUN` for one, is the stop's doing.
     if (intr != .none) {
-        _ = ran catch |e| if (e != error.EngineFailed) return e;
+        _ = ran catch |e| if (e == error.Canceled) return e;
         try stepInterrupted(
             x.ev,
             x.sh,
@@ -1586,9 +1586,9 @@ fn runResolvedStep(
         );
         return null;
     }
-    const out = ran catch |e| switch (e) {
-        error.EngineFailed => return try engineFailed(x, x.observer, res, num, how.coe, results),
-        else => return e,
+    const out = ran catch |e| {
+        try runnerFailed(x, e);
+        return try engineFailed(x, x.observer, res, num, how.coe, results);
     };
     if (resolved == .run and out.code != 0) logExitCode(x.sh, num, out);
     // As actions/checkout, a post step once the checkout ran (see `Post.checkout`).
@@ -1799,9 +1799,9 @@ fn runPres(
         defer if (x.watch) |w| {
             _ = w.end();
         };
-        x.runPre(@intCast(n), step) catch |e| switch (e) {
-            error.EngineFailed => return try finish(arena, sh, results, x.err_msg),
-            else => return e,
+        x.runPre(@intCast(n), step) catch |e| {
+            try runnerFailed(x, e);
+            return try finish(arena, sh, results, x.err_msg);
         };
     };
     return null;
@@ -1815,9 +1815,9 @@ fn finishJob(x: *Exec, opts: Options, results: []StepResult) !Result {
     const stopping = job.services.len > 0 or job.container != null;
     if (x.posts.items.len > 0 or stopping)
         if (opts.observer) |o| if (o.postsFn) |f| f(o.ptr, @intCast(x.posts.items.len), stopping);
-    x.runPosts() catch |e| switch (e) {
-        error.EngineFailed => return finish(arena, x.sh, results, x.err_msg),
-        else => return e,
+    x.runPosts() catch |e| {
+        try runnerFailed(x, e);
+        return finish(arena, x.sh, results, x.err_msg);
     };
     try x.stopServices();
     var result = try finish(arena, x.sh, results, "");
@@ -2109,8 +2109,22 @@ fn stepInterrupted(
     if (observer) |o| o.finished(num, res.*);
 }
 
+/// A step's run (or a `pre` or `post` script's) that returned `e`: `error.EngineFailed` has its
+/// reason in `x.err_msg` already; any other error but the task's cancel, which goes on up, is the
+/// runner's own failure in the step, and gets its name as the reason. Either fails the step and
+/// the job (`engineFailed`), never the runner: an error let through here once stopped the whole
+/// runner, and with `RestartPreventExitStatus` its pool stayed down.
+fn runnerFailed(x: *Exec, e: anyerror) error{Canceled}!void {
+    if (e == error.Canceled) return error.Canceled;
+    if (e == error.EngineFailed) return;
+    // A wait that took the task's cancel re-arms it (`stoppedSetUp`): the cancel goes on up.
+    if (e == error.Stopped) try x.io.checkCancel();
+    x.err_msg = std.fmt.allocPrint(x.arena, "the runner failed in this step: {t}", .{e}) catch
+        @errorName(e);
+}
+
 /// The runner itself failed during a step (`error.EngineFailed`: the sandbox, an image, a
-/// secret): the step and the job fail with what went wrong.
+/// secret; or any other error, `runnerFailed`): the step and the job fail with what went wrong.
 fn engineFailed(
     x: *Exec,
     observer: ?Observer,

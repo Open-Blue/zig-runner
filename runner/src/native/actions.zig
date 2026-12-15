@@ -1314,6 +1314,63 @@ test "JavaScript actions natively: pre, main and post with their inputs, state, 
     try std.testing.expect(std.mem.indexOf(u8, text, "never") == null);
 }
 
+test "a JavaScript action Bun refuses runs again with Node natively, and the steps after it run" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testActions(arena, &tmp);
+    // Both runtimes' images, as `js.runtimes` names them: a stand-in for Bun that refuses the
+    // action's code as Bun does an ESM and CommonJS mix, and one for Node that runs it as a shell
+    // script.
+    const bun = js.runtimes.get(.bun);
+    const node = js.runtimes.get(.node);
+    for ([_][3][]const u8{
+        .{ bun.image, bun.binary, "#!/bin/sh\n" ++
+            "echo 'error: Cannot use import statement with CommonJS-only features'\nexit 1\n" },
+        .{ node.image, node.binary, "#!/bin/sh\nRAN_BY=node exec /bin/sh \"$@\"\n" },
+    }) |r| {
+        cfg.images = try docker_action.testImage(arena, &tmp, r[0], "{}");
+        const bin = try std.fmt.allocPrint(arena, "images/{s}/rootfs{s}", .{ try images.key(arena, r[0]), r[1] });
+        try tmp.dir.createDirPath(io, std.fs.path.dirnamePosix(bin).?);
+        try tmp.dir.writeFile(io, .{
+            .sub_path = bin,
+            .data = r[2],
+            .flags = .{ .permissions = .fromMode(0o755) },
+        });
+    }
+    try testRepo(arena, &tmp, "esm", &.{
+        .{ "action.yml", "runs:\n  using: node24\n  main: main.js\n" },
+        .{ "main.js", "echo \"ran by $RAN_BY\"; echo out=from-node >> \"$GITHUB_OUTPUT\"\n" },
+    });
+    var after = testStep("echo after OUT=$OUT");
+    after.env = &.{.{ .name = "OUT", .value = .{ .expr = "steps.esm.outputs.out" } }};
+    // A second action Bun refuses: the runtimes are bound already, and Node's mount point made.
+    var job = testJob(&.{ usesStep("esm", "o", "esm", "v1", &.{}), after, usesStep("again", "o", "esm", "v1", &.{}) });
+    job.github.server_url = "file:///srv/git";
+
+    var w: std.Io.Writer.Allocating = .init(arena);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+    const res = try job_steps.run(arena, io, .{
+        .native = cfg,
+        .step_user = .root,
+        .gpa = std.testing.allocator,
+    }, job, &log);
+    const text = w.written();
+    errdefer std.debug.print("{s}\n", .{text});
+    try std.testing.expect(res.succeeded);
+    try Backend.expectLines(text, &.{
+        "Bun could not load this action's code; running it with Node instead.",
+        "ran by node",
+        "after OUT=from-node",
+    });
+    // Both actions ran with Node, each after Bun refused it.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "ran by node"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "running it with Node instead"));
+}
+
 /// The job's own repository `o/r` with `files`, served so a job can fetch its commit by sha with
 /// no blobs (a checkout, `readOwn`); its commit.
 fn ownRepo(arena: Allocator, tmp: *std.testing.TmpDir, files: []const [2][]const u8) ![]const u8 {
