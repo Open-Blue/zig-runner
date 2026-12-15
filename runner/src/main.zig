@@ -122,6 +122,7 @@ comptime {
     _ = @import("loop/job.zig");
     _ = @import("loop/exchange.zig");
     _ = @import("loop/upload.zig");
+    _ = @import("loop/idle.zig");
     _ = @import("logfmt.zig");
     _ = @import("timefmt.zig");
     _ = @import("expr.zig");

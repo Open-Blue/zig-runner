@@ -74,9 +74,17 @@ const Shared = struct {
             };
             _ = arena_state.reset(.retain_capacity);
             const arena = arena_state.allocator();
+            // The idle exit (`loop/idle.zig`): a fetch may bring a task the instance then counts
+            // as this runner's, so the pool does not decide to stop while one is in flight, and
+            // once it has decided, no fetch goes out. A fetch that brought nothing does not reset
+            // the idle time; a task's end does.
+            if (c.idle) |i| if (!i.begin()) return .done;
             var failure: Failure = .{};
             const sent = sh.tasks_version.load(.acquire);
-            if (sh.client.fetchTask(arena, c.io, sent, &failure)) |f| {
+            const fetched = sh.client.fetchTask(arena, c.io, sent, &failure);
+            const brought = if (fetched) |f| f.task != null else |_| false;
+            if (c.idle) |i| if (!brought) i.cancel();
+            if (fetched) |f| {
                 // A fetch that took a task does not say the instance has no other: it answers a
                 // version equal to the sender's with no assignment at all, so a version learned
                 // from a task would leave the next task of the same burst (a matrix's second
@@ -87,6 +95,7 @@ const Shared = struct {
                     "additional task(s), which are not used (one task is asked for)", .{ index, f.additional });
                 if (f.task) |t| {
                     slot.runTask(arena, t);
+                    if (c.idle) |i| i.end(i.now());
                     streak = 0;
                     continue;
                 }
@@ -393,6 +402,7 @@ const Rig = struct {
 };
 
 const testserver = @import("testserver.zig");
+const Idle = @import("../loop/idle.zig").Idle;
 
 test "a pool registers once, keeps the registration, fetches, runs the task and reports it" {
     var r: Rig = undefined;
@@ -454,6 +464,43 @@ test "a runner the instance has forgotten stops the pool with the instance's rea
     try std.testing.expect(std.mem.indexOf(u8, r.out.written(), "kind=gitea_runner_unknown") != null);
     // Forgejo is sent no capabilities.
     try std.testing.expect(std.mem.indexOf(u8, s.nth("Register", 0).body, "capabilities") == null);
+}
+
+/// The idle test's clock (`Idle.clock`): moved by the test.
+var idle_now: std.atomic.Value(i64) = .init(0);
+
+fn idleClock(_: std.Io) i64 {
+    return idle_now.load(.acquire);
+}
+
+test "a Gitea pool with no task stops after RUNNER_IDLE_EXIT and exits with the idle code" {
+    var r: Rig = undefined;
+    try r.init("gitea");
+    defer r.deinit();
+    const s = &r.server;
+    try s.reply("Register", "200 OK", "{\"runner\":{\"id\":\"7\",\"uuid\":\"uuid-7\",\"token\":\"runner-token-7\",\"name\":\"zig-ab\"}}");
+    try s.replyAlways("FetchTask", "200 OK", "{\"tasksVersion\":\"1\"}");
+    const io = std.testing.io;
+    var idle: Idle = .init(io, 15 * std.time.ms_per_min, 0);
+    idle.clock = idleClock;
+    idle.step_ms = 10;
+    idle_now.store(0, .release);
+    var c = r.runner();
+    c.idle = &idle;
+    defer loop.idle_stop.store(false, .release);
+    const T = struct {
+        fn go(cc: loop.Runner, out: *loop.Exit) void {
+            out.* = pool(cc, 1) catch .config;
+        }
+    };
+    var code: loop.Exit = .done;
+    const t = try std.Thread.spawn(.{}, T.go, .{ c, &code });
+    // Fetches that find nothing do not hold the pool up, and do not reset its idle time.
+    while (s.count("FetchTask") < 2) try io.sleep(.fromMilliseconds(5), .awake);
+    idle_now.store(15 * std.time.ms_per_min, .release);
+    t.join();
+    try std.testing.expectEqual(loop.Exit.idle, code);
+    try std.testing.expect(std.mem.indexOf(u8, r.out.written(), "idle: no job for 900 s") != null);
 }
 
 test "a refused registration token stops the pool and says so, with no token" {

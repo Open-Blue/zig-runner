@@ -22,6 +22,7 @@ const failBody = @import("loop/exchange.zig").failBody;
 const mintToken = @import("loop/exchange.zig").mintToken;
 const jsonString = @import("loop/exchange.zig").jsonString;
 const trust = @import("trust.zig");
+const Idle = @import("loop/idle.zig").Idle;
 const logfmt = @import("logfmt.zig");
 
 const Allocator = std.mem.Allocator;
@@ -30,16 +31,29 @@ const Allocator = std.mem.Allocator;
 /// `native` is a runner whose machine could not run native steps just now, which
 /// may pass (nftables busy, no network yet): unlike `config` and `github`, systemd restarts it
 /// (`RestartPreventExitStatus=1 2`).
-pub const Exit = enum(u8) { done = 0, config = 1, github = 2, db = 3, native = 4 };
+/// `idle` is a pool that had no job for `RUNNER_IDLE_EXIT` and stopped (`loop/idle.zig`): its own
+/// code, so that a unit can power the machine off after it and after nothing else
+/// (deploy/zig-runner-idle-poweroff.conf). 5 is kept for internal errors (an open change).
+pub const Exit = enum(u8) { done = 0, config = 1, github = 2, db = 3, native = 4, idle = 6 };
+
+/// The pool decided to stop for want of jobs (`RUNNER_IDLE_EXIT`, `watchIdle`): a stop as a signal's,
+/// but the process then exits with `Exit.idle`, unless a signal came too.
+pub var idle_stop: std.atomic.Value(bool) = .init(false);
 
 /// SIGTERM / SIGINT received so far (`main` installs the handlers). The first asks the runners to
 /// stop: waiting ones stop at once, running jobs get `Config.stop_grace_secs` to finish and are
 /// then cancelled (`StopDeadline`). The second exits immediately.
 pub var stop_signals: std.atomic.Value(u32) = .init(0);
 
-/// Whether a stop signal arrived (`stop_signals`).
+/// Whether a stop signal arrived (`stop_signals`), or the pool stops for want of jobs (`idle_stop`).
 pub fn stopRequested() bool {
-    return stop_signals.load(.acquire) > 0;
+    return stop_signals.load(.acquire) > 0 or idle_stop.load(.acquire);
+}
+
+/// The pool stopped for want of jobs and for nothing else: a stop signal (systemctl stop, a
+/// deploy's restart) during the idle stop makes it an ordinary stop, so the machine stays up.
+pub fn idleExit() bool {
+    return idle_stop.load(.acquire) and stop_signals.load(.acquire) == 0;
 }
 
 /// Sleeps `ms`, in steps, so that a stop signal ends the sleep within one. Cancellation is an
@@ -83,6 +97,9 @@ pub const Runner = struct {
     /// Where each job's log is spooled (`SpoolDir`), shared by the pool; null keeps job logs in
     /// memory, as tests and an empty `Config.log_spool_dir` do.
     spool_dir: ?*const SpoolDir = null,
+    /// The pool's idle exit (`RUNNER_IDLE_EXIT`, `loop/idle.zig`): every job is taken through it.
+    /// Null when the idle exit is off. A test may set one before `poolWith`, which then uses it.
+    idle: ?*Idle = null,
 };
 
 /// Poll responses are 202 when idle. A fresh token is minted before the old one can expire.
@@ -214,9 +231,25 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
         if (stopRequested()) return .done;
     };
     if (warmer) |w| w.start();
+    // The idle time counts from here, once the runners are about to listen.
+    var idle_state: Idle = undefined;
+    const idle: ?*Idle = c.idle orelse if (c.cfg.idle_exit_secs > 0) i: {
+        idle_state = .init(c.io, @as(i64, c.cfg.idle_exit_secs) * std.time.ms_per_s, 0);
+        idle_state.since_ms = idle_state.now();
+        try say(c, "idle exit: the runner stops, exit {d}, once it has had no job for {d} s " ++
+            "(RUNNER_IDLE_EXIT)", .{ @backingInt(Exit.idle), c.cfg.idle_exit_secs });
+        break :i &idle_state;
+    } else null;
+    var idling: ?std.Io.Future(void) = if (idle) |i| c.io.concurrent(watchIdle, .{ c, i }) catch |e| no: {
+        // Without its watcher the pool would never stop for idleness: said, and it runs on.
+        try logfmt.line(c.err, .warn, "idle_exit_off", "err={t}", .{e});
+        break :no null;
+    } else null;
+    defer if (idling) |*f| f.cancel(c.io);
     var group: std.Io.Group = .init;
     for (slots, 0..) |*s, i| {
         s.* = .{ .c = c, .index = i, .serving = serving };
+        s.c.idle = if (idling != null) idle else null;
         if (spool_dir) |*sd| s.c.spool_dir = sd;
         if (memory) |m| {
             s.gate = .{ .pool = m, .slot = i };
@@ -234,7 +267,28 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
     for (slots) |s| if (@backingInt(s.exit) > @backingInt(worst)) {
         worst = s.exit;
     };
+    if (worst == .done and idle != null and idleExit()) return .idle;
     return worst;
+}
+
+/// Looks every `Idle.step_ms` whether the pool has gone `RUNNER_IDLE_EXIT` without a job
+/// (`Idle.due`), and then stops it as a stop signal does: every runner sees `stopRequested`, a
+/// waiting one ends its poll, its session and its registration. Ends with the pool, or at a stop.
+fn watchIdle(c: Runner, idle: *Idle) void {
+    while (!stopRequested()) {
+        c.io.sleep(.fromMilliseconds(idle.step_ms), .awake) catch return;
+        const now = idle.now();
+        const idle_ms = idle.idleFor(now);
+        if (!idle.due(now)) continue;
+        // Said here rather than as a signal's stop (`waitForStop`): no job runs, by definition.
+        _ = stop_announced.swap(true, .acq_rel);
+        sayUnallocated(c, "idle: no job for {d} s (RUNNER_IDLE_EXIT): the runners stop and " ++
+            "remove their registrations, and the runner exits {d}", .{
+            @divTrunc(idle_ms, std.time.ms_per_s), @backingInt(Exit.idle),
+        });
+        idle_stop.store(true, .release);
+        return;
+    }
 }
 
 /// One runner of a pool. Its error messages go through its own buffer, flushed a cycle at a time,
@@ -1168,6 +1222,14 @@ fn listen(
         }
         const inner = (try jsonString(c.arena, m.body, "body")) orelse
             return fail(c, "job request", error.BadResponse);
+        // The pool stopping for want of jobs as this one came: not acquired, so GitHub hands it to
+        // another runner, as it does a job that comes as systemd stops the runner (`loop/idle.zig`).
+        if (c.idle) |i| if (!i.begin()) {
+            try say(c, "'{s}': a job came as the runner stops for idleness; leaving it to " ++
+                "another runner", .{c.name});
+            return .stopped;
+        };
+        defer if (c.idle) |i| i.end(i.now());
         // Its memory is reserved in the other runners' checks while it ramps up.
         if (c.gate) |g| g.leave(true);
         return handleJob(c, .{
@@ -2127,4 +2189,135 @@ test "before-listen: the pool waits for the native warm, and a failure, a stop o
         w.beforeListen();
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), register) == null);
     }
+}
+
+/// The idle tests' clock (`Idle.clock`): moved by the test, never by waiting.
+var idle_test_now: std.atomic.Value(i64) = .init(0);
+
+fn idleTestClock(_: std.Io) i64 {
+    return idle_test_now.load(.acquire);
+}
+
+test "a job request that comes as the pool stops for idleness is not acquired; one before it resets the idle time" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    // The broker: every poll is handed a job, whose acquirejob then answers 404.
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    var url_buf: [64]u8 = undefined;
+    const base = try arena.dupe(u8, server.url(&url_buf, "127.0.0.1", "/broker/"));
+
+    var out_buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
+    var err_buf: [2048]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    var cfg: Config = .{ .gh_token = "", .scope = undefined };
+    var c = testRunner(arena, &log, &err, &cfg);
+    var idle: Idle = .init(io, 15 * std.time.ms_per_min, 0);
+    idle.clock = idleTestClock;
+    c.idle = &idle;
+    const creds: auth.Credentials = undefined;
+    var token: []const u8 = "tok";
+    var token_at = std.Io.Clock.awake.now(io).toSeconds();
+
+    // A job 10 minutes in: taken (its acquire fails here, which ends it), and the idle time counts
+    // from its end, not from the start.
+    idle_test_now.store(10 * std.time.ms_per_min, .release);
+    const r = try listen(c, creds, base, "s", &token, &token_at);
+    try std.testing.expect(r == .failed);
+    try std.testing.expect(std.mem.indexOf(u8, err.buffered(), "acquirejob") != null);
+    try std.testing.expectEqual(@as(u32, 0), idle.running);
+    try std.testing.expect(!idle.due(24 * std.time.ms_per_min));
+    try std.testing.expect(idle.due(25 * std.time.ms_per_min));
+
+    // Decided: the next job request is left alone, never acquired, and the runner stops.
+    err.end = 0;
+    const polls = server.polls.load(.acquire);
+    try std.testing.expectEqual(Cycle.stopped, try listen(c, creds, base, "s", &token, &token_at));
+    try std.testing.expectEqual(polls + 1, server.polls.load(.acquire));
+    try std.testing.expect(std.mem.indexOf(u8, err.buffered(), "acquirejob") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "leaving it to another runner") != null);
+}
+
+test "an idle pool stops after RUNNER_IDLE_EXIT, removes its registration, and exits with the idle code" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var lock: sink.StdoutSink.Lock = .{ .io = io };
+    var t: RateTest = undefined;
+    var c = try t.init(arena, &server, &out.writer);
+    t.log.stdout.lock = &lock;
+    t.cfg.admission = false;
+    t.cfg.prewarm = false;
+    t.cfg.log_spool_dir = "";
+    var idle: Idle = .init(io, 15 * std.time.ms_per_min, 0);
+    idle.clock = idleTestClock;
+    idle.step_ms = 10;
+    idle_test_now.store(0, .release);
+    c.idle = &idle;
+    stop_signals.store(0, .release);
+    idle_stop.store(false, .release);
+    defer idle_stop.store(false, .release);
+
+    const Pool = struct {
+        fn run(cc: Runner, code: *Exit) void {
+            code.* = pool(cc, 1) catch .config;
+        }
+    };
+    var code: Exit = .done;
+    var running = try io.concurrent(Pool.run, .{ c, &code });
+    defer running.cancel(io);
+    // The runner registers; the fake's registration has no credentials, so its cycle fails and the
+    // registration is removed, and the runner waits to try again: 2 calls.
+    while (server.runners.load(.acquire) < 2) try io.sleep(.fromMilliseconds(5), .awake);
+    // Not yet idle long enough: the pool runs on.
+    idle_test_now.store(15 * std.time.ms_per_min - 1, .release);
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try std.testing.expect(!stopRequested());
+    // Past it: the pool stops, with no signal, and exits with the idle code.
+    idle_test_now.store(15 * std.time.ms_per_min, .release);
+    running.await(io);
+    try std.testing.expectEqual(Exit.idle, code);
+    try std.testing.expectEqual(@as(u8, 6), @backingInt(code));
+    // Nothing more was registered, and nothing left registered.
+    try std.testing.expectEqual(@as(u32, 2), server.runners.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), server.runner_deletes.load(.acquire));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "idle: no job for 900 s (RUNNER_IDLE_EXIT)") != null);
+}
+
+test "a stop signal during an idle stop makes it an ordinary stop, so the machine stays up" {
+    idle_stop.store(true, .release);
+    defer idle_stop.store(false, .release);
+    try std.testing.expect(stopRequested() and idleExit());
+    stop_signals.store(1, .release);
+    defer stop_signals.store(0, .release);
+    try std.testing.expect(stopRequested() and !idleExit());
+}
+
+test "a registration made as the pool stops for idleness opens no session, and is removed once" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
+    var cfg: Config = .{ .gh_token = "", .scope = undefined, .name_prefix = "r" };
+    const c = testRunner(a.allocator(), &log, &w, &cfg);
+
+    FakeGitHub.reset();
+    idle_stop.store(true, .release);
+    defer idle_stop.store(false, .release);
+    const r = try Registering.startWith(c, FakeGitHub.calls);
+    r.discard(c);
+    try std.testing.expectEqual(@as(u32, 0), FakeGitHub.opens);
+    try std.testing.expectEqual(@as(u32, 1), FakeGitHub.removes);
 }
