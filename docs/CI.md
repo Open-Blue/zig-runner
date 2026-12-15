@@ -185,7 +185,8 @@ and exits 0 only when its "QA verdict" passed, and "QA (<lane>)" for each lane n
 
 A run again (a re-run, or `gh workflow run qa.yml --ref main` for `main`'s head) replaces the
 commit's verdict with its own. QA is not a required check: it runs after the merge, so it holds
-nothing; a release candidate is what will wait on it.
+no merge. A release does wait on it: `release` publishes a tag only from a commit QA passed
+("Releasing", below).
 
 ### release
 
@@ -208,8 +209,11 @@ Releases are cut by hand, as in actions/runner:
    `${RUNNER_TEMP:-/tmp}/changie-<version>`. `release/*` branches are ordinary pull request
    branches: the rules that protect `main` do not cover them.
 2. Smoke-test `main` on a pool of your own (CONTRIBUTING.md, "Before a release"). With the QA ring
-   on, check the commit's verdict too: `.github/scripts/qa-verdict.sh query <commit>` ("The QA
-   ring"); nothing enforces it yet.
+   on, the commit must have passed it: `release`'s first job, "QA passed", asks
+   (`.github/scripts/qa-verdict.sh query <commit> <QA_POOL's lanes>`) and publishes nothing when
+   the verdict failed or is missing. Check it before tagging; a failed one is run again with
+   `gh workflow run qa.yml --ref main` on `main`'s head, or fixed and the next commit tagged.
+   With `QA_POOL` unset the release goes ahead, with a warning that it was not checked.
 3. Tag the merged commit and push the tag:
    `git tag -a vX.Y.Z -m vX.Y.Z <commit> && git push origin vX.Y.Z`. `release` does the rest. It
    publishes nothing unless the tagged commit is on `main` (so the merge queue tested it) and
