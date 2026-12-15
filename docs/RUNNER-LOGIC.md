@@ -63,6 +63,7 @@ flowchart LR
     Start(["zig-runner"]) --> Sub{"helper<br/>subcommand?"}
     Sub -->|"native-step, forward,<br/>net up, userns, nft,<br/>key-diff"| Helper["run it and exit<br/>sandbox.main, net.upMain, ..."]
     Sub -->|"--version,<br/>--provision-script"| Print["print and exit"]
+    Sub -->|"scale"| Scale["scale.main<br/>the scaler,<br/>section 3"]
     Sub -->|"no"| Load["Config.load<br/>env, then flags"]
     Load -->|"invalid"| Exit1(["exit 1 config"])
     Load -->|"valid"| Cont(["checks and mode,<br/>below"])
@@ -104,8 +105,12 @@ per job; systemd and Compose restart on exit 4, and the runner probes again.
 `settleRegistrations` follows a renamed repository and finds stale runners from earlier runs, which
 `StaleSweep` removes later. Gitea's pool ends the same way, through `loop.poolWith`.
 
-Exit codes (`loop.Exit`): 0 done, 1 config, 2 github, 3 db, 4 native. A first SIGTERM or SIGINT
-asks every loop to stop (`loop.stopRequested`). A second one exits with 130.
+Exit codes (`loop.Exit`): 0 done, 1 config, 2 github, 3 db, 4 native, 6 idle (5 is kept for
+internal errors). A first SIGTERM or SIGINT asks every loop to stop (`loop.stopRequested`). A
+second one exits with 130. Exit 6 is the idle exit (`RUNNER_IDLE_EXIT`, below): the pool had no
+job for the set time and stopped as on a SIGTERM, and a systemd drop-in powers the machine off
+after it (deploy/zig-runner-idle-poweroff.conf). A signal during the idle stop makes it exit 0,
+so a `systemctl stop` or a deploy's restart never powers the machine off.
 
 ## 3. The pool and each runner's loop
 
@@ -121,6 +126,35 @@ flowchart LR
     Sample --> Warm["Warmer<br/>pre-warm the<br/>native store"]
     Warm --> Slots(["one Slot.main<br/>per runner,<br/>each runs serve"])
 ```
+
+With `RUNNER_IDLE_EXIT` set, the pool also runs `watchIdle`, which looks every second whether the
+pool has gone that long without a job (`loop/idle.zig`, `Idle.due`). Each job goes through
+`Idle.begin` before it is taken and `Idle.end` after it, under one lock with the decision, so a
+running job holds the exit off and a job's end restarts the count. Once the pool has decided,
+`Idle.begin` says no: a GitHub job request that comes then is not acquired, and GitHub hands it to
+another runner, as it does one that comes as systemd stops the runner. The decision sets
+`loop.idle_stop`, which `stopRequested` reads with the signals, so every slot stops as on a SIGTERM:
+a waiting runner ends its poll, session and registration. `poolWith` then answers `idle`.
+
+```mermaid
+flowchart LR
+    W(["watchIdle<br/>every 1 s"]) --> D{"Idle.due<br/>no job running,<br/>none for the limit?"}
+    D -->|"no"| W
+    D -->|"yes"| S["idle_stop:<br/>stopRequested<br/>is true"]
+    S --> Slots["slots stop:<br/>sessions and<br/>registrations removed"]
+    Slots --> E(["exit 6 idle,<br/>or 0 if a signal<br/>came too"])
+```
+
+In a Gitea pool a fetch may bring a task the instance then counts as the runner's, so each fetch
+goes through `Idle.begin` too, and one that brought nothing gives it back (`Idle.cancel`) without
+resetting the count: the pool never decides while a fetch is in flight, and no fetch goes out
+after.
+
+`zig-runner scale` (`scale.zig`) is the other half, for the machine the runners' machines live
+on: every 30 s it lists the repository's queued and in-progress workflow runs and their queued
+jobs (2 calls, and one a run), and for a job whose labels include all of a rule's, runs the rule's
+start command, never twice at once, not again within its cooldown after it worked, and backing off
+after it failed (docs/OPERATIONS.md, "Machines that run only when there is work").
 
 `serve` is the loop of one slot. Each pass is a *cycle*: one registration and at most one job.
 
@@ -162,7 +196,8 @@ flowchart LR
     Q -->|"neither"| Poll["refresh token<br/>past 10 min;<br/>long-poll, 90 s"]
     Poll -->|"nothing yet"| L
     Poll -->|"error"| Failed(["failed, retry"])
-    Poll -->|"a job"| Handle(["reserve memory;<br/>handleJob"])
+    Poll -->|"a job, idle stop<br/>decided"| Stopped
+    Poll -->|"a job"| Handle(["Idle.begin;<br/>reserve memory;<br/>handleJob"])
 ```
 
 A held cycle deletes its registration, so GitHub gives the job to another runner. "Nothing yet"
