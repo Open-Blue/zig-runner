@@ -2240,7 +2240,10 @@ pub fn execScript(
     // The step's mounts (a JavaScript action's runtime and shims, `js.zig`): bound for every
     // step after, their mount points made once.
     var mount_files: std.ArrayList(sandbox.Spec.File) = .empty;
-    try b.applyMounts(mounts, &mount_files);
+    if (try b.applyMounts(mounts, &mount_files)) |why| {
+        x.err_msg = why;
+        return error.EngineFailed;
+    }
     // Why the step runs again rather than replay its record (`Exec.execScript`'s, #229).
     var rerun: ?[]const u8 = null;
     while (true) {
@@ -3159,7 +3162,11 @@ fn dropLastLayer(b: *Backend) void {
 /// bound read-only from then on, into this step and every later one, as a copy would stay in a
 /// container; its mount point is made first, by a step of its own. Other ids are trees the
 /// native backend has in the job's layers already (a fetched action, a checkout): nothing to do.
-fn applyMounts(b: *Backend, mounts: []const job_steps.Mount, files: *std.ArrayList(sandbox.Spec.File)) !void {
+/// A path bound already is left as it is: Node's second try at an action Bun refused
+/// (`js.runJsScript`) hands on the first try's mounts with its own, and the mount point of a
+/// file, written again into the bound runtime, failed the step. Null when the mounts are in
+/// place, else why not, with the mount-point step's own output.
+fn applyMounts(b: *Backend, mounts: []const job_steps.Mount, files: *std.ArrayList(sandbox.Spec.File)) !?[]const u8 {
     const arena = b.arena;
     var binds: std.ArrayList(sandbox.Spec.Bind) = .empty;
     var points: std.ArrayList(sandbox.Spec.File) = .empty;
@@ -3171,22 +3178,45 @@ fn applyMounts(b: *Backend, mounts: []const job_steps.Mount, files: *std.ArrayLi
             .mode = f.permissions,
             .keep = true,
         }),
-        .file => |f| if (std.mem.startsWith(u8, f.id, host_id)) {
+        .file => |f| if (std.mem.startsWith(u8, f.id, host_id) and !b.boundAt(f.path, binds.items)) {
             try points.append(arena, .{ .path = f.path, .contents = "", .mode = 0o755, .keep = true });
             try binds.append(arena, .{ .host = f.id[host_id.len..], .at = f.path, .nosuid = true });
         },
-        .dir => |d| if (std.mem.startsWith(u8, d.id, host_id)) {
+        .dir => |d| if (std.mem.startsWith(u8, d.id, host_id) and !b.boundAt(d.path, binds.items)) {
             try dirs.writer.writeAll(" ");
             try job_steps.shellQuote(&dirs.writer, d.path);
             try binds.append(arena, .{ .host = d.id[host_id.len..], .at = d.path, .nosuid = true });
         },
     };
-    if (binds.items.len == 0) return;
+    if (binds.items.len == 0) return null;
     var out: Captured = .{ .arena = arena };
     const script = try std.fmt.allocPrint(arena, "mkdir -p /{s}", .{dirs.written()});
-    const ended = try b.exec(script, &.{"PATH=" ++ image_path}, points.items, 0, 0, out.output());
-    if (ended.failure.len > 0 or ended.code != 0) return error.MountPointsFailed;
+    const ended = b.exec(script, &.{"PATH=" ++ image_path}, points.items, 0, 0, out.output()) catch |e|
+        return try mountPointsWhy(arena, try whyOf(e), "");
+    if (ended.failure.len > 0) return try mountPointsWhy(arena, ended.failure, out.tail());
+    if (ended.code != 0) return try mountPointsWhy(
+        arena,
+        try std.fmt.allocPrint(arena, "`{s}` exited {d}", .{ script, ended.code }),
+        out.tail(),
+    );
     b.binds = try std.mem.concat(arena, sandbox.Spec.Bind, &.{ b.binds, binds.items });
+    return null;
+}
+
+/// Whether a bind of the job's, or one of `more`, is at `path` (`applyMounts`).
+fn boundAt(b: *const Backend, path: []const u8, more: []const sandbox.Spec.Bind) bool {
+    for ([_][]const sandbox.Spec.Bind{ b.binds, more }) |list| for (list) |bd|
+        if (std.mem.eql(u8, bd.at, path)) return true;
+    return false;
+}
+
+/// `applyMounts`' reason: what failed, and what the mount-point step said, when it said anything.
+fn mountPointsWhy(arena: Allocator, what: []const u8, said: []const u8) Allocator.Error![]const u8 {
+    const tail = std.mem.trim(u8, said, " \t\r\n");
+    if (tail.len == 0) return std.fmt.allocPrint(arena, "the mount points of the step's runtime " ++
+        "files could not be made: {s}", .{what});
+    return std.fmt.allocPrint(arena, "the mount points of the step's runtime files could not be " ++
+        "made: {s}; it said: {s}", .{ what, tail });
 }
 
 /// A mount's id that names a host path (`applyMounts`): `host:<absolute path>`.

@@ -16,6 +16,7 @@ const inputEnv = @import("../steps.zig").inputEnv;
 const shownInputs = @import("../steps.zig").shownInputs;
 const splitEnv = @import("../steps.zig").splitEnv;
 const scriptRun = @import("../steps.zig").scriptRun;
+const Outcome = @import("../steps.zig").Outcome;
 const ActionOut = @import("Exec.zig").ActionOut;
 const Loaded = @import("Exec.zig").Loaded;
 const Phase = @import("Exec.zig").Phase;
@@ -529,6 +530,69 @@ test "a JavaScript action that fails for another reason does not run again" {
     try std.testing.expect(!ran.res.succeeded);
     try std.testing.expectEqual(@as(usize, 1), fake.next);
     try std.testing.expect(std.mem.indexOf(u8, ran.text, "running it with Node") == null);
+}
+
+test "mount points that cannot be made fail the step and the job with what their step said, and the next job runs" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const action_yml = "runs:\n  using: node24\n  main: dist/index.js\n";
+    const repos = [_]FakeExec.Repo{.{ .url = "https://github.com/o/act.git", .files = &.{ .{ "action.yml", action_yml }, .{ "dist/index.js", "" } } }};
+    var later = testStep("echo later");
+    later.condition = "always()";
+    const steps = [_]job_mod.Step{ usesStep("x", "o", "act", "v1", &.{}), later };
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{},
+        .repos = &repos,
+        .mount_points = .{ .code = 1, .out = "mkdir: cannot create directory '/github/_runtime': Read-only file system\n" },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A result, not an error: an error here once went up to the runner's loop and stopped it.
+    const ran = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    errdefer std.debug.print("{s}\n", .{ran.text});
+    try std.testing.expect(!ran.res.succeeded);
+    try std.testing.expectEqual(Outcome.failure, ran.res.steps[0].outcome);
+    // Nothing of the action ran, and the job ended with the runner's error.
+    try std.testing.expectEqual(@as(usize, 0), fake.next);
+    for ([_][]const u8{
+        "Runner error: the mount points of the step's runtime files could not be made",
+        "exited 1; it said: mkdir: cannot create directory '/github/_runtime': Read-only file system",
+    }) |want| try std.testing.expect(std.mem.indexOf(u8, ran.text, want) != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.res.engine_error orelse "", "mount points") != null);
+
+    // The next job runs.
+    var next: FakeExec = .{ .arena = arena, .answers = &.{ .{ .out = "action ran\n" }, .{ .out = "later\n" } }, .repos = &repos };
+    var tmp_next = std.testing.tmpDir(.{});
+    defer tmp_next.cleanup();
+    const again = try runFaked(arena, &tmp_next, &next, .{}, testJob(&steps));
+    errdefer std.debug.print("{s}\n", .{again.text});
+    try std.testing.expect(again.res.succeeded);
+    try std.testing.expectEqual(@as(usize, 2), next.next);
+}
+
+test "a step whose run fails with an error of the runner's own fails, with the error's name, and the job with it" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const action_yml = "runs:\n  using: node24\n  main: dist/index.js\n";
+    const steps = [_]job_mod.Step{ testStep("echo first"), usesStep("x", "o", "act", "v1", &.{}) };
+    // No answer for the action's exec: the fake fails it with `error.NoMoreAnswers`, an error that
+    // is not `error.EngineFailed`, as an unforeseen one of the backend's would be.
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{.{ .out = "first\n" }},
+        .repos = &.{.{ .url = "https://github.com/o/act.git", .files = &.{ .{ "action.yml", action_yml }, .{ "dist/index.js", "" } } }},
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ran = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    errdefer std.debug.print("{s}\n", .{ran.text});
+    try std.testing.expect(!ran.res.succeeded);
+    try std.testing.expectEqual(Outcome.success, ran.res.steps[0].outcome);
+    try std.testing.expectEqual(Outcome.failure, ran.res.steps[1].outcome);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "Runner error: the runner failed in this step: NoMoreAnswers") != null);
 }
 
 test "a JavaScript action runs its main with the runtime, inputs as INPUT_*, the runtime services, and the event" {

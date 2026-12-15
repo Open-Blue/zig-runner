@@ -437,7 +437,8 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
     var step_ends: std.Io.Writer.Allocating = .init(c.arena);
     var step_ends_said = false;
     defer if (!step_ends_said) sayStepEnds(c, &step_ends);
-    const result = try runJobSteps(c, job, log, &cancel, &live, &step_logs, if (reporter) |*r| r else null, &step_ends);
+    const result = runJobSteps(c, job, log, &cancel, &live, &step_logs, if (reporter) |*r| r else null, &step_ends) catch |e|
+        try runnerFailedJob(c, job, log, e);
     // A native job's teardown (its eviction of the store, its network, its cgroup) comes after its
     // result is reported to GitHub, not before: the result does not depend on it. It runs on every
     // path out of here, and before the gate lets go of the job (`gate.ended`, deferred above), so
@@ -791,6 +792,22 @@ fn runJobSteps(
         live.next = if (reporter) |r| r.observer() else null;
         break :observer step_logs.observer();
     }, step_ends);
+}
+
+/// A job whose steps ended in an error of the runner's own rather than a result: failed in "Set up
+/// job" with the error's name, and reported to GitHub as any failed job is. A step's run already
+/// fails the step with it (`steps.runnerFailed`); this is for the rest (the job's native set-up,
+/// what comes between steps). Only the task's cancel goes on up: any error let through here once
+/// stopped the whole runner (`runner_stopped`), its job never completed.
+fn runnerFailedJob(c: Runner, job: job_mod.Job, log: *sink.LogSink, e: anyerror) !job_steps.Result {
+    if (e == error.Canceled) return error.Canceled;
+    try logfmt.line(c.err, .err, "job_runner_error", "job={d} err={t}", .{ job.check_run_id, e });
+    try log.append(job.check_run_id, 0, .stderr, try std.fmt.allocPrint(
+        c.arena,
+        "Runner error: the runner failed while running the job: {t}",
+        .{e},
+    ));
+    return try failedInSetUp(c.arena, job.steps.len);
 }
 
 /// The result of a job this runner does not run: one it does not trust (`trust.zig`), or whose

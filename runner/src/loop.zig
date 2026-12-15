@@ -30,11 +30,13 @@ const Allocator = std.mem.Allocator;
 /// SPEC §2 exit codes.
 /// `native` is a runner whose machine could not run native steps just now, which
 /// may pass (nftables busy, no network yet): unlike `config` and `github`, systemd restarts it
-/// (`RestartPreventExitStatus=1 2`).
+/// (`RestartPreventExitStatus=1 2`). `internal` is a runner stopped by an error of its own that is
+/// neither (`runner_stopped`): restarted too, as a fix of the configuration or the token would not
+/// change it.
 /// `idle` is a pool that had no job for `RUNNER_IDLE_EXIT` and stopped (`loop/idle.zig`): its own
 /// code, so that a unit can power the machine off after it and after nothing else
-/// (deploy/zig-runner-idle-poweroff.conf). 5 is kept for internal errors (an open change).
-pub const Exit = enum(u8) { done = 0, config = 1, github = 2, db = 3, native = 4, idle = 6 };
+/// (deploy/zig-runner-idle-poweroff.conf).
+pub const Exit = enum(u8) { done = 0, config = 1, github = 2, db = 3, native = 4, internal = 5, idle = 6 };
 
 /// The pool decided to stop for want of jobs (`RUNNER_IDLE_EXIT`, `watchIdle`): a stop as a signal's,
 /// but the process then exits with `Exit.idle`, unless a signal came too.
@@ -311,7 +313,8 @@ fn SlotOf(comptime Serving: type) type {
                 // The task ends here, the cancel with it.
                 if (e == error.Canceled) break :blk .done;
                 logfmt.line(c.err, .err, "runner_stopped", "err={t}", .{e}) catch |we| std.log.debug("log: {t}", .{we});
-                break :blk .github;
+                // Not GitHub's refusal, which `serve` returns as `.github`, not as an error.
+                break :blk .internal;
             } else s.serving.run(c, s.index);
             err_w.interface.flush() catch {};
         }

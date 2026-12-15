@@ -32,6 +32,8 @@ Restart=on-failure
 RestartSec=10
 # Exit 1 (configuration) and 2 (GitHub refused the token or scope) need a fix, not a restart.
 # GitHub's rate limit is not a refusal: the runner waits for it to reset, and does not exit.
+# Others are restarted: 4 (the machine cannot run native steps yet) and 5 (an error of the
+# runner's own). 6 (idle) is restarted too unless the idle drop-in turns it into a power-off.
 RestartPreventExitStatus=1 2
 # A runner that runs away takes this unit down, and systemd restarts it, instead of the kernel
 # choosing what to kill on the host. Over what native jobs may hold together, as jobs count here

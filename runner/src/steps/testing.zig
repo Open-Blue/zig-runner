@@ -88,6 +88,9 @@ pub const FakeExec = struct {
     /// Images in the job's image store (`docker://` steps and image actions), each with a shell
     /// entrypoint: references as a workflow writes them.
     images: []const []const u8 = &.{},
+    /// How the exec that makes a step's mount points ends (`Backend.applyMounts`), and what it
+    /// says: 0 and nothing, as it does in a sandbox, unless a test says otherwise.
+    mount_points: struct { code: i32 = 0, out: []const u8 = "" } = .{},
 
     pub const Repo = struct {
         url: []const u8,
@@ -132,6 +135,11 @@ pub const FakeExec = struct {
         // A look at the job's commit for a local action (`native/actions.zig`'s `readOwn`): the
         // commit holds none, so the step reads it from the workspace.
         if (std.mem.indexOf(u8, script, "zig-runner-preflight-") != null) return .{ .code = 3, .failure = "" };
+        // `mkdir -p /` and the directories, each after a space; not another exec's `mkdir -p /x`.
+        if (std.mem.eql(u8, script, "mkdir -p /") or std.mem.startsWith(u8, script, "mkdir -p / ")) {
+            if (f.mount_points.out.len > 0) out.chunkFn(out.ptr, f.mount_points.out);
+            return .{ .code = f.mount_points.code, .failure = "" };
+        }
         const all = combinedPath(script) orelse return .{ .code = 0, .failure = "" };
         if (f.next >= f.answers.len) return error.NoMoreAnswers;
         const a = f.answers[f.next];

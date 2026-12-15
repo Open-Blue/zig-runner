@@ -105,12 +105,14 @@ per job; systemd and Compose restart on exit 4, and the runner probes again.
 `settleRegistrations` follows a renamed repository and finds stale runners from earlier runs, which
 `StaleSweep` removes later. Gitea's pool ends the same way, through `loop.poolWith`.
 
-Exit codes (`loop.Exit`): 0 done, 1 config, 2 github, 3 db, 4 native, 6 idle (5 is kept for
-internal errors). A first SIGTERM or SIGINT asks every loop to stop (`loop.stopRequested`). A
-second one exits with 130. Exit 6 is the idle exit (`RUNNER_IDLE_EXIT`, below): the pool had no
-job for the set time and stopped as on a SIGTERM, and a systemd drop-in powers the machine off
-after it (deploy/zig-runner-idle-poweroff.conf). A signal during the idle stop makes it exit 0,
-so a `systemctl stop` or a deploy's restart never powers the machine off.
+Exit codes (`loop.Exit`): 0 done, 1 config, 2 github, 3 db, 4 native, 5 internal, 6 idle. Exit 5
+is a runner stopped by an error of its own (`runner_stopped`), which systemd restarts. A job's
+error never stops the runner: a step's fails the step (`steps.runnerFailed`), any other fails the
+job (`loop/job.zig` `runnerFailedJob`). A first SIGTERM or SIGINT asks every loop to stop
+(`loop.stopRequested`). A second one exits with 130. Exit 6 is the idle exit (`RUNNER_IDLE_EXIT`,
+below): the pool had no job for the set time and stopped as on a SIGTERM, and a systemd drop-in
+powers the machine off after it (deploy/zig-runner-idle-poweroff.conf). A signal during the idle
+stop makes it exit 0, so a `systemctl stop` or a deploy's restart never powers the machine off.
 
 ## 3. The pool and each runner's loop
 
