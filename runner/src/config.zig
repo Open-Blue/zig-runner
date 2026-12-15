@@ -349,6 +349,11 @@ pub const Config = struct {
     /// to finish, but a stop must not wait on a stuck one (#127). 0 cancels at once. The service's
     /// `TimeoutStopSec` leaves room for this and the cancel (`stop_cancel_ms` in loop/job.zig).
     stop_grace_secs: u32 = 600,
+    /// Seconds with no job in any of the process's runners after which the runner stops as on a
+    /// stop signal and exits with `loop.Exit.idle` (`RUNNER_IDLE_EXIT`, `loop/idle.zig`), so that
+    /// the machine it runs on can be powered off until there is work again (docs/OPERATIONS.md,
+    /// "Machines that run only when there is work"). 0, the default, never.
+    idle_exit_secs: u32 = 0,
     /// Connect to the configured database, report what is there, and exit (no GitHub credentials
     /// needed).
     db_check: bool = false,
@@ -652,6 +657,7 @@ pub const Config = struct {
         if (environ.get("RUNNER_PRIORITY_FREEZE_MAX_SECS")) |v| pr.freeze_max_ms = try secs(v) *| std.time.ms_per_s;
         if (environ.get("RUNNER_ENGINE_CGROUP")) |v| daggerIgnored("RUNNER_ENGINE_CGROUP", v);
         if (environ.get("RUNNER_STOP_GRACE_SECS")) |v| c.stop_grace_secs = try secs(v);
+        if (environ.get("RUNNER_IDLE_EXIT")) |v| c.idle_exit_secs = try duration(v);
         if (environ.get("RUNNER_TRUSTED_REFS")) |v| c.trusted_refs = v;
         if (environ.get("RUNNER_TRUSTED_EVENTS")) |v| c.trusted_events = v;
         if (environ.get("RUNNER_REFUSE_FORKS")) |v| c.refuse_forks = try boolean(v);
@@ -770,6 +776,7 @@ pub const Config = struct {
         else if (eq(key, "priority-freeze-max-secs")) l.priority.freeze_max_ms = try secs(val) *| std.time.ms_per_s //
         else if (eq(key, "engine-cgroup")) daggerIgnored("--engine-cgroup", val) //
         else if (eq(key, "stop-grace-secs")) c.stop_grace_secs = try secs(val) //
+        else if (eq(key, "idle-exit")) c.idle_exit_secs = try duration(val) //
         else if (eq(key, "trusted-refs")) c.trusted_refs = val //
         else if (eq(key, "trusted-events")) c.trusted_events = val //
         else if (eq(key, "refuse-forks")) c.refuse_forks = try boolean(val) //
@@ -920,6 +927,22 @@ pub const Config = struct {
         const n = try num(u32, s);
         if (n > std.time.s_per_day) return error.InvalidNumber;
         return n;
+    }
+
+    /// A duration in seconds, up to a day: a number with an optional unit, `s`, `m` or `h`
+    /// (`90`, `90s`, `15m`, `1h`). `0` is none.
+    pub fn duration(s: []const u8) error{InvalidNumber}!u32 {
+        if (s.len == 0) return error.InvalidNumber;
+        const unit: u32 = switch (s[s.len - 1]) {
+            's' => 1,
+            'm' => std.time.s_per_min,
+            'h' => std.time.s_per_hour,
+            else => return secs(s),
+        };
+        const n = try num(u32, s[0 .. s.len - 1]);
+        const total = std.math.mul(u32, n, unit) catch return error.InvalidNumber;
+        if (total > std.time.s_per_day) return error.InvalidNumber;
+        return total;
     }
 
     /// A priority level: `low`, `normal`, `high` or a digit 0 to 9 (`priority.parseLevel`).
@@ -1103,6 +1126,25 @@ test "the stop grace: ten minutes by default, in seconds, 0 for none, at most a 
     try std.testing.expectEqual(@as(u32, 90), (try Config.load(&env, &.{ "runner", "--stop-grace-secs=90" })).stop_grace_secs);
     try env.put("RUNNER_STOP_GRACE_SECS", "86401");
     try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{"runner"}));
+}
+
+test "the idle exit: off by default, a duration with s, m or h, at most a day" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("GH_TOKEN", "t");
+    try env.put("GH_SCOPE", "o/r");
+    try std.testing.expectEqual(@as(u32, 0), (try Config.load(&env, &.{"runner"})).idle_exit_secs);
+    for ([_]struct { []const u8, u32 }{
+        .{ "15m", 900 }, .{ "90", 90 }, .{ "90s", 90 }, .{ "1h", 3600 }, .{ "0", 0 }, .{ "24h", 86400 },
+    }) |case| {
+        try env.put("RUNNER_IDLE_EXIT", case[0]);
+        try std.testing.expectEqual(case[1], (try Config.load(&env, &.{"runner"})).idle_exit_secs);
+    }
+    try std.testing.expectEqual(@as(u32, 120), (try Config.load(&env, &.{ "runner", "--idle-exit=2m" })).idle_exit_secs);
+    for ([_][]const u8{ "", "m", "15x", "-1m", "25h", "1.5h", "99999999999h" }) |bad| {
+        try env.put("RUNNER_IDLE_EXIT", bad);
+        try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{"runner"}));
+    }
 }
 
 test "the health interval: a minute by default, in seconds, 0 turns it off" {

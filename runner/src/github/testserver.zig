@@ -31,6 +31,7 @@
 //!                limit (`X-RateLimit-Remaining: 0`, a reset in 2100, GitHub's message); with
 //!                `runners_refuse`, every one a plain 403 (a token without the permission). Else
 //!                POST .../generate-jitconfig 201, runner 7 `zig-t`; DELETE .../<id> 204
+//!                Each DELETE is counted in `Server.runner_deletes` too.
 //!   /results/twirp/results.services.receiver.Receiver/<Method>  200, a `logs_url` naming
 //!                /results-blob for the Get...SignedBlobURL methods, "{}" for the rest; /results-blob
 //!                (PUT) 201. Each kind counted in `Server.results`. The first `results_fail`
@@ -78,6 +79,8 @@ pub const Server = struct {
     runners_limited: u32,
     /// Whether they are refused (set before the requests).
     runners_refuse: bool,
+    /// Of those, the DELETEs: registrations removed.
+    runner_deletes: std.atomic.Value(u32),
     /// Connections left unanswered (/silent, /keep), closed by `stop`; used by the thread only.
     held: [16]Io.net.Stream,
     held_len: usize,
@@ -95,6 +98,7 @@ pub const Server = struct {
         s.runners = .init(0);
         s.runners_limited = 0;
         s.runners_refuse = false;
+        s.runner_deletes = .init(0);
         s.results = .{};
         s.results_fail = 0;
         s.results_drop = 0;
@@ -392,6 +396,7 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
             respond(out, "403 Forbidden", null, "{\"message\":\"Resource not accessible by " ++
                 "personal access token\"}");
         } else if (std.mem.eql(u8, method, "DELETE")) {
+            _ = s.runner_deletes.fetchAdd(1, .acq_rel);
             out.writeAll("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n") catch return .close;
         } else {
             // {".runner":"e30="}: settings of `{}`, and no credentials.
