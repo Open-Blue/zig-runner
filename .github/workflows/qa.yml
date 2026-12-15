@@ -1,0 +1,180 @@
+# The QA ring (#550, ring 3; docs/CI.md, "The QA ring"; docs/OPERATIONS.md, "The QA ring"): each
+# commit on main gets its own runner build, run on the project's QA machines, and a verdict a
+# later ring (a release candidate) can ask for by commit (.github/scripts/qa-verdict.sh query).
+# Prod still runs main's ci as before; this is beside it, and a workflow of its own so that it has
+# its own runs per commit (what `query` looks up), its own concurrency and permissions, and turning
+# it on or off never touches ci's required checks.
+#
+# - QA build: the commit's release binaries, both targets, as release.yml builds them
+#   (build-binaries.sh), checked for their hardening (checksec.sh), and kept as the run's artifact
+#   `qa-binaries-<sha>`: the candidate binaries a later ring can take.
+# - QA (x86_64), QA (arm64): one per lane, each on a QA machine of its architecture: the build's
+#   own binary for that architecture, checked against its SHA256SUMS and run, then the commit's
+#   tests (`zig build test`, self-hosted-test.sh) with the QA runner's trusted (`repo`) caches.
+# - QA verdict: pass when the build and every lane passed, and the merge queue's End to end ran
+#   this same commit's runner against real jobs (qa-verdict.sh decide). Its JSON is the artifact
+#   `qa-verdict-<sha>`.
+#
+# The jobs run the commit's binary inside a job, as End to end does; the QA runner's own binary
+# stays what the machine's operator installed. A step is a sandbox that cannot make sandboxes of
+# its own (Docker's seccomp refuses unshare and mount), so the commit's runner cannot serve real
+# jobs from inside one: End to end, on GitHub's runner as root, is where it does, and the verdict
+# requires it. A QA runner that runs each commit's binary itself is a deploy channel (#550's
+# building blocks 1 and 2), the next step.
+#
+# The repository variable QA_POOL names the lanes (x86_64, arm64, or "x86_64,arm64"), as
+# PREPROD_POOL does for pre-prod. Unset, nothing here runs, and a commit has no verdict, which a
+# release asking for one takes as no pass. The QA runners (labels [self-hosted, qa, <arch>]) run
+# only pushes to main and dispatches from it (RUNNER_TRUSTED_EVENTS, RUNNER_TRUSTED_REFS), so no
+# pull request's code reaches them whatever its workflows say.
+name: qa
+
+on:
+  push:
+    branches: [main]
+  # From main, to run QA again on main's head (a machine was down, QA_POOL was just set).
+  workflow_dispatch:
+
+# Nothing by default; each job asks for what it needs.
+permissions: {}
+
+# Every commit gets its verdict: no run cancels another, and a commit's runs (a dispatch on the same
+# head) wait for each other.
+concurrency:
+  group: qa-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: QA build
+    if: github.ref == 'refs/heads/main' && (contains(vars.QA_POOL, 'x86_64') || contains(vars.QA_POOL, 'arm64'))
+    # On the x86_64 lane while it is on (the bytes are the same whichever host builds them), else
+    # on the arm64 one.
+    runs-on: ${{ fromJSON(contains(vars.QA_POOL, 'x86_64') && '["self-hosted","qa","x86_64"]' || '["self-hosted","qa","arm64"]') }}
+    timeout-minutes: 20
+    permissions:
+      contents: read # to check out the code
+    outputs:
+      lanes: ${{ steps.lanes.outputs.lanes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # QA_POOL as a JSON array for the lanes' matrix, and nothing but the two lanes there are: a
+      # typo fails here, saying so, rather than queueing a job for labels no runner has.
+      - name: Lanes
+        id: lanes
+        env:
+          QA_POOL: ${{ vars.QA_POOL }}
+        run: |
+          lanes=$(tr -s ', ' '\n' <<<"$QA_POOL" | sed '/^$/d' | sort -u)
+          for lane in $lanes; do
+            case $lane in
+            x86_64 | arm64) ;;
+            *) echo "::error title=QA_POOL::'$lane' is not a lane (x86_64, arm64): QA_POOL is '$QA_POOL'" && exit 1 ;;
+            esac
+          done
+          json=$(jq -Rnc '[inputs]' <<<"$lanes")
+          echo "QA lanes: $json"
+          echo "lanes=$json" >>"$GITHUB_OUTPUT"
+
+      - name: Install Zig
+        run: .github/scripts/install-zig.sh
+
+      - name: Build for x86_64 and aarch64
+        run: .github/scripts/build-binaries.sh "qa-${GITHUB_SHA::12}" "$RUNNER_TEMP/dist"
+
+      # The hardening the release gates on (checksec.sh: static PIE, full RELRO, NX, W^X).
+      - name: Hardening
+        run: .github/scripts/checksec.sh "$RUNNER_TEMP/dist/zig-runner-linux-x86_64" "$RUNNER_TEMP/dist/zig-runner-linux-aarch64"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-binaries-${{ github.sha }}
+          path: ${{ runner.temp }}/dist/
+          retention-days: 14
+
+  lane:
+    name: QA (${{ matrix.lane }})
+    needs: build
+    runs-on: ${{ fromJSON(format('["self-hosted","qa","{0}"]', matrix.lane)) }}
+    # A Tests job takes 5 to 10 minutes on the pre-prod pool; the QA machines also run pre-prod's.
+    timeout-minutes: 45
+    permissions:
+      contents: read # to check out the code
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(needs.build.outputs.lanes) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qa-binaries-${{ github.sha }}
+          path: ${{ runner.temp }}/dist
+
+      # The build's bytes, as a release would ship them, run on this architecture: it starts (a
+      # static PIE relocates itself first), says it is this commit's, and answers what needs no
+      # token or sandbox.
+      - name: The commit's binary, on this machine
+        working-directory: ${{ runner.temp }}/dist
+        run: |
+          sha256sum --check SHA256SUMS
+          bin=./zig-runner-linux-$(uname -m)
+          chmod +x "$bin"
+          version=$("$bin" --version)
+          echo "$version"
+          case $version in
+          "zig-runner qa-${GITHUB_SHA::12} "*) ;;
+          *) echo "::error::$bin says '$version', not qa-${GITHUB_SHA::12}" && exit 1 ;;
+          esac
+          grep -q 'apt-get install' <<<"$("$bin" --provision-script)" ||
+            { echo "::error::$bin --provision-script has no apt-get install" && exit 1; }
+
+      - name: Install Zig
+        run: .github/scripts/install-zig.sh
+
+      # The commit's tests through `zig build`, as prod and the pre-prod pool run them
+      # (self-hosted-test.sh), with this runner's trusted caches.
+      - name: Test
+        working-directory: runner
+        run: ../.github/scripts/self-hosted-test.sh
+
+      # Nothing may be left under the tests' temporary directory (tmp-leaks.sh).
+      - name: Test leftovers
+        run: .github/scripts/tmp-leaks.sh
+
+  # The commit's verdict: the check a release asks for (qa-verdict.sh query). Not when the build was
+  # skipped (QA off), so a commit QA never ran has no verdict rather than a passing one.
+  verdict:
+    name: QA verdict
+    needs: [build, lane]
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    runs-on: ${{ fromJSON(contains(vars.QA_POOL, 'x86_64') && '["self-hosted","qa","x86_64"]' || '["self-hosted","qa","arm64"]') }}
+    timeout-minutes: 10
+    permissions:
+      contents: read # to check out the script
+      actions: read # to read the merge queue's End to end on this commit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QA_LANES: ${{ needs.build.outputs.lanes || '[]' }}
+          QA_BUILD: ${{ needs.build.result }}
+          QA_TESTS: ${{ needs.lane.result }}
+        run: .github/scripts/qa-verdict.sh decide "$RUNNER_TEMP/qa-verdict.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: qa-verdict-${{ github.sha }}
+          path: ${{ runner.temp }}/qa-verdict.json
+          if-no-files-found: ignore

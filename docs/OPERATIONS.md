@@ -24,11 +24,15 @@ trust, and the runner itself enforces the split.
   pre-prod pool, below; `runs-on: [self-hosted, pre-prod, x86_64]` or `arm64`), for the jobs a
   native step can run, once the repository variable `PREPROD_POOL` turns them on. Everything else,
   a fork's pull request above all, runs on GitHub's hosted `ubuntu-26.04`. Nothing in pre-prod is
-  trusted or holds a secret. The later rings, a QA ring for `main`'s commits, then release
+  trusted or holds a secret.
+- **qa** is the QA ring: each commit of `main` gets its own runner build, run on the project's own
+  machines (`runs-on: [self-hosted, qa, x86_64]` or `arm64`, `.github/workflows/qa.yml`), and a
+  verdict a release can ask for, once the repository variable `QA_POOL` turns it on (the QA ring,
+  below). Its runners run only pushes to `main` and dispatches from it. The later rings, release
   candidates and a staged rollout, are #550.
 
-Workflows name `prod` or `pre-prod`, never just `zig`, which every one of this project's runners
-carries.
+Workflows name `prod`, `pre-prod` or `qa`, never just `zig`, which every one of this project's
+runners carries.
 
 ### The pre-prod pool
 
@@ -129,6 +133,104 @@ A merge group can hold a fork's pull request, once it was reviewed and a maintai
 That code is what `main` runs on prod a few minutes later, so the merge queue is no less trusted
 than `main`. Beside the runners, the repository's Actions setting "Require approval for all
 external contributors" makes a maintainer approve every fork's run first, wherever it runs.
+
+### The QA ring
+
+Ring 3 of #550: each commit of `main` gets its own runner build, run on the project's own
+machines, and a pass or fail a later ring (a release candidate) can ask for by commit.
+`.github/workflows/qa.yml` runs on every push to `main`; prod still runs `main`'s `ci` as before.
+docs/CI.md, "The QA ring", has its jobs and what a pass means.
+
+The QA runners are the pre-prod machines, each with a second unit beside its pre-prod one,
+`zig-runner-qa.service`, with an env file, store and name of its own, and the label `qa`:
+
+| Machine | Runner | `RUNNER_LABELS` | `RUNNER_COUNT` |
+| --- | --- | --- | --- |
+| zr-test (x86_64, 6 vCPU) | root | `self-hosted,linux,zig,qa,x86_64,root` | 1 |
+| zr-test2 (x86_64, 4 vCPU) | root | the same | 1 |
+| kingfisher (x86_64), later | root | the same | 1 or 2 |
+| razorbill (arm64, a Pi), later | rootless, as its pre-prod runner | `self-hosted,linux,zig,qa,arm64` | 1 |
+
+Every one sets `RUNNER_TRUSTED_EVENTS=push,workflow_dispatch`,
+`RUNNER_TRUSTED_REFS=refs/heads/main`, `RUNNER_REFUSE_FORKS=true` and its own `RUNNER_NATIVE_STORE`
+(`deploy/runner.qa.env.example`).
+
+**Nothing from a pull request reaches it.** The runner fails, before any step, every job that is not
+a push to `main` or a dispatch from `main` with the workflow read from `main` (src/trust.zig), so a
+pull request (a fork's or a branch's) or a merge group that names `qa` in `runs-on` runs nothing
+there, whatever its workflows say. Because the lists name what they trust, the runner vouches for
+its jobs and they get the store's `repo` cache volumes ("Cache volumes and trust", below), which is
+why the store must be the QA runner's own: pre-prod's jobs are untrusted and prod's store is prod's.
+The QA jobs hold no secret; the verdict job's `GITHUB_TOKEN` reads Actions and nothing else.
+
+**Set one up** (a root runner, beside pre-prod):
+
+1. The binary, checked as in "Updating", at a path of its own, so the QA runner is updated when
+   its operator chooses (the last release, as pre-prod's):
+   `sudo install -m 0755 zig-runner-linux-x86_64 /usr/local/bin/zig-runner-qa`. "Updating"'s
+   restart of `zig-runner*.service` restarts it too, on the binary at that path.
+2. The env file from `deploy/runner.qa.env.example`, with `RUNNER_NAME_PREFIX=zig-qa-<machine>` and
+   `GH_TOKEN`: the pre-prod pool's fine-grained token may be used again (Open-Blue/zig-runner only,
+   "Administration: Read and write" only); not prod's.
+   `sudo install -o root -g root -m 0600 /dev/null /etc/zig-runner-qa.env`, then fill it in.
+3. The unit, from `deploy/zig-runner.service`, and a drop-in that makes everything it writes or
+   reads its own:
+
+   ```sh
+   sudo cp deploy/zig-runner.service /etc/systemd/system/zig-runner-qa.service
+   sudo systemctl edit zig-runner-qa.service
+   ```
+
+   ```ini
+   [Service]
+   EnvironmentFile=
+   EnvironmentFile=/etc/zig-runner-qa.env
+   Environment=RUNNER_NATIVE_STORE=/var/lib/zig-runner-qa/native
+   StateDirectory=
+   StateDirectory=zig-runner-qa
+   ExecStart=
+   ExecStart=/usr/local/bin/zig-runner-qa
+   ```
+
+   The empty lines clear the unit's own: prod's `/etc/zig-runner.env`, its store
+   `/var/lib/zig-runner/native` and its `StateDirectory=zig-runner` (under `ProtectSystem=strict`
+   the state directories are the only places the unit may write, so the QA store must be under
+   `zig-runner-qa`). `RuntimeDirectory=zig-runner` stays shared on purpose: the slots' locks and
+   the memory gate there are how the machine's runners (prod, pre-prod and QA) keep out of each
+   other's way. `PrivateTmp=yes` keeps the log spool apart.
+4. `sudo systemctl daemon-reload && sudo systemctl enable --now zig-runner-qa.service`, then check
+   its first log lines (`journalctl -u zig-runner-qa.service`): `trusting refs refs/heads/main and
+   events push,workflow_dispatch`, `refusing every fork's pull request and workflow_run
+   (RUNNER_REFUSE_FORKS)`, and the store under `/var/lib/zig-runner-qa`.
+
+razorbill's QA runner is rootless, as its pre-prod one: a user unit
+(`~/.config/systemd/user/zig-runner-qa.service`) with `Delegate=yes`, `RUNNER_NATIVE_ROOTLESS=1`,
+`RUNNER_NATIVE_CGROUP=self`, its env file that user's own (mode 0600), and a store under its home
+apart from prod's and pre-prod's. Its trusted refs are already named, so its rootless jobs run.
+
+**On and off.** The repository variable `QA_POOL` names the lanes (`x86_64`, `arm64`, or both), as
+`PREPROD_POOL` does. Unset, `qa.yml` runs nothing and a commit has no verdict, which a release
+asking for one counts as no pass. With the machines down, delete it (or drop a lane), and cancel
+what was queued; after they are back, run `qa` by hand on `main` for its head:
+
+```sh
+gh variable set QA_POOL --body x86_64        # later x86_64,arm64
+gh variable delete QA_POOL
+gh workflow run qa.yml --ref main
+```
+
+To take one machine out, stop its unit (`sudo systemctl disable --now zig-runner-qa.service`; its
+runners remove their registrations); the others keep the lane. To remove it, also:
+
+```sh
+sudo rm -rf /var/lib/zig-runner-qa /etc/zig-runner-qa.env /etc/systemd/system/zig-runner-qa.service*
+sudo systemctl daemon-reload
+```
+
+**What it does not do yet.** The QA runner's own binary stays what its operator installed: the
+commit's binary runs inside the QA jobs, which cannot make sandboxes, so it cannot serve real jobs
+there (docs/CI.md, "The QA ring", says where it does). A QA runner that runs each commit's binary
+itself is a deploy channel (#550's building blocks 1 and 2), with the release candidates.
 
 ### Cache volumes and trust
 

@@ -22,6 +22,10 @@ request always runs on GitHub's hosted `ubuntu-26.04` runners, which hold no sec
 trusted with nothing. [docs/OPERATIONS.md](OPERATIONS.md), "The pre-prod pool", has the machines,
 their setup and why a fork's code never reaches them.
 
+Each push to `main` also runs `qa` on the QA machines (`[self-hosted, qa, <arch>]`), once the
+repository variable `QA_POOL` names the lane: the commit's own runner build and its verdict ("The
+QA ring", below).
+
 | Job | Pool | Why |
 | --- | --- | --- |
 | Tests (x86_64), Tests (arm64) | yes | `zig build test` in a native step, as on prod; the native backend's own tests skip there (a step cannot make sandboxes), and run in Native tests as root and the cold lane. Tests (arm64) runs on 16 KiB pages there, as prod. |
@@ -60,6 +64,7 @@ holds no pull request.
 | --- | --- | --- |
 | `ci` | pull requests, merge queue, `main` | workflows, format, build, tests, release builds, end to end |
 | `release` | version tags; pull requests and the merge queue (build only) | binaries, image, provenance |
+| `qa` | `main`, by hand on `main`; once `QA_POOL` is set | the commit's own release binaries on the QA machines, its tests there, and a verdict per commit (the QA ring) |
 | `store model` | changes to the store or its models, weekly | the store's models, with SPIN |
 | `provisioned image` | pull requests (build only), `main`, by hand | the default job image with the runner's packages installed, both architectures |
 | `security` | pull requests, weekly | gitleaks, cargo-deny and dependency review |
@@ -142,6 +147,46 @@ required. Locally, `forge-live.sh --forge forgejo --setup-only` starts the
 instance and makes the repositories, workflows and token without the runner (nothing privileged), and
 removes them.
 
+### The QA ring
+
+`qa` (`.github/workflows/qa.yml`, ring 3 of #550) runs on every push to `main`, beside `ci`, on the
+QA machines (`[self-hosted, qa, x86_64]` and `[self-hosted, qa, arm64]`), once the repository
+variable `QA_POOL` names the lane (`x86_64`, `arm64`, or both). Unset, it runs nothing.
+[docs/OPERATIONS.md](OPERATIONS.md), "The QA ring", has the machines and their setup; their runners
+run only pushes to `main` and dispatches from it, so no pull request's code reaches them.
+
+- **QA build**: the commit's release binaries, both targets, as `release` builds them
+  (`build-binaries.sh`, version `qa-<the commit's first 12 hex digits>`), checked by `checksec.sh`.
+  They are the run's artifact `qa-binaries-<sha>` (kept 14 days), with their `SHA256SUMS`.
+- **QA (x86_64)** and **QA (arm64)**, one per lane: on a QA machine of that architecture, the
+  build's binary for it, checked against `SHA256SUMS` and run (`--version` must name this commit),
+  then the commit's tests through `zig build test` (`self-hosted-test.sh`) with the QA runner's
+  trusted caches, and the test leftovers check.
+- **QA verdict**: the commit's pass or fail (`.github/scripts/qa-verdict.sh decide`), also written
+  as JSON to the artifact `qa-verdict-<sha>` and the run's summary. It passes when the build and
+  every lane passed and the merge queue's "End to end" passed on this same commit. The queue
+  fast-forwards `main` to the commit it tested, so every commit that reached `main` through it has
+  one; that is where this commit's own runner served real jobs (a QA job cannot: a step cannot
+  make sandboxes, so the binary runs there only as far as `--version`). A commit pushed past the
+  queue fails here. When QA is off (no build), there is no verdict at all, not a passing one.
+
+The commit's binary runs inside the jobs; the QA runner's own binary stays the release its operator
+installed, so a bad commit cannot take the QA pool down with it. Running each commit's binary as
+the QA runner itself is a deploy channel, with the release candidates (#550, rings 4 and 5).
+
+A later ring asks for a commit's verdict with `qa-verdict.sh query <sha> [lane...]` (`GH_TOKEN`
+that reads Actions): it finds the commit's latest `qa` run from a push to (or dispatch on) `main`,
+by workflow file, event and branch rather than by a check's name, which any workflow could reuse,
+and exits 0 only when its "QA verdict" passed, and "QA (<lane>)" for each lane named:
+
+```sh
+.github/scripts/qa-verdict.sh query "$(git rev-parse origin/main)" x86_64 arm64
+```
+
+A run again (a re-run, or `gh workflow run qa.yml --ref main` for `main`'s head) replaces the
+commit's verdict with its own. QA is not a required check: it runs after the merge, so it holds
+nothing; a release candidate is what will wait on it.
+
 ### release
 
 A version tag (`vX.Y.Z`) runs `release`: the binaries (compiled directly,
@@ -162,7 +207,9 @@ Releases are cut by hand, as in actions/runner:
    `.github/scripts/install-changie.sh` fetches the pinned changie into
    `${RUNNER_TEMP:-/tmp}/changie-<version>`. `release/*` branches are ordinary pull request
    branches: the rules that protect `main` do not cover them.
-2. Smoke-test `main` on a pool of your own (CONTRIBUTING.md, "Before a release").
+2. Smoke-test `main` on a pool of your own (CONTRIBUTING.md, "Before a release"). With the QA ring
+   on, check the commit's verdict too: `.github/scripts/qa-verdict.sh query <commit>` ("The QA
+   ring"); nothing enforces it yet.
 3. Tag the merged commit and push the tag:
    `git tag -a vX.Y.Z -m vX.Y.Z <commit> && git push origin vX.Y.Z`. `release` does the rest. It
    publishes nothing unless the tagged commit is on `main` (so the merge queue tested it) and
