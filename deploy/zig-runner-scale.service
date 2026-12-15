@@ -1,0 +1,42 @@
+# `zig-runner scale`: starts a runner machine when a job is queued for it (docs/OPERATIONS.md,
+# "Machines that run only when there is work"). It runs on the host the machines live on (a laptop
+# with Multipass VMs), not on a runner machine, and runs each rule's command as the unit's user.
+# Install, as root:
+#
+#   sudo install -m 0755 runner /usr/local/bin/zig-runner
+#   sudo install -m 0600 scale.env.example /etc/zig-runner-scale.env      # then set GH_TOKEN
+#   sudo install -m 0644 scale.rules.example /etc/zig-runner-scale.rules  # then the rules
+#   sudo install -m 0644 zig-runner-scale.service /etc/systemd/system/    # then User= below
+#   sudo systemctl daemon-reload && sudo systemctl enable --now zig-runner-scale
+#
+# Check the rules and the token first, starting nothing (one look at the queue, and what it would
+# start):
+#   sudo systemd-run --pipe --wait --uid=<user> -p EnvironmentFile=/etc/zig-runner-scale.env \
+#     /usr/local/bin/zig-runner scale --once --dry-run
+[Unit]
+Description=Start zig-runner machines when jobs are queued for them
+After=network-online.target snap.multipass.multipassd.service
+Wants=network-online.target
+
+[Service]
+# Who runs the rules' commands. `sudo multipass start <vm>` needs sudo for that command (a sudoers
+# line naming it, below); a user in Multipass's socket group can drop the `sudo` from the rules.
+#   <user> ALL=(root) NOPASSWD: /snap/bin/multipass start zr-test, /snap/bin/multipass start zr-qa
+User=zr-scale
+EnvironmentFile=/etc/zig-runner-scale.env
+ExecStart=/usr/local/bin/zig-runner scale
+Restart=on-failure
+RestartSec=30
+# Exit 1 (configuration: the rules or a setting) and 2 (GitHub refused the token or the
+# repository) need a fix, not a restart. A command that fails, GitHub's rate limit and a network
+# that is down do not stop the scaler: it says so and tries again.
+RestartPreventExitStatus=1 2
+# A start command still running when the scaler stops is killed with it; a `multipass start` cut
+# short leaves the VM booting, which its daemon does.
+TimeoutStopSec=30
+# No NoNewPrivileges=: the rules' `sudo` needs it off. Nothing here is written but the journal.
+ProtectSystem=full
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

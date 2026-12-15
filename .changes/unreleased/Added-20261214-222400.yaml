@@ -1,0 +1,3 @@
+kind: Added
+body: '`zig-runner scale`, for the host the runner machines live on: every 30 s it reads a repository''s queued jobs (a token with "Actions: read" alone) and, for a job whose runs-on includes all of a rule''s labels, runs the rule''s start command (`pre-prod, x86_64 = sudo multipass start zr-test`, from SCALE_RULES_FILE). A command is never run twice at once, not again within SCALE_COOLDOWN after it worked, and after a failure it is tried again with a backoff of 30 s doubling to 10 minutes; GitHub''s rate limit is waited out. deploy/zig-runner-scale.service, scale.env.example and scale.rules.example set it up (docs/OPERATIONS.md, "Machines that run only when there is work").'
+time: 2026-12-14T22:24:00.000000000-05:00

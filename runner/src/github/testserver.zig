@@ -32,6 +32,11 @@
 //!                `runners_refuse`, every one a plain 403 (a token without the permission). Else
 //!                POST .../generate-jitconfig 201, runner 7 `zig-t`; DELETE .../<id> 204
 //!                Each DELETE is counted in `Server.runner_deletes` too.
+//!   /repos/o/r/actions/runs?status=queued|in_progress...  200, `Server.actions.queued` or
+//!                `.in_progress`; /repos/o/r/actions/runs/<id>/jobs?...  200, the `actions.jobs`
+//!                body for run <id>, else 404. Each counted in `Server.actions_calls`; the first
+//!                `actions.limited` answer 403 for a spent rate limit, and with `actions.refuse`
+//!                every one is a plain 403 (`zig-runner scale`'s reads of the queue).
 //!   /results/twirp/results.services.receiver.Receiver/<Method>  200, a `logs_url` naming
 //!                /results-blob for the Get...SignedBlobURL methods, "{}" for the rest; /results-blob
 //!                (PUT) 201. Each kind counted in `Server.results`. The first `results_fail`
@@ -49,6 +54,19 @@
 const std = @import("std");
 const Io = std.Io;
 const net_client = @import("../net_client.zig");
+
+/// A repository's workflow runs and their jobs, as GitHub's REST API lists them.
+pub const Actions = struct {
+    queued: []const u8 = "{\"workflow_runs\":[]}",
+    in_progress: []const u8 = "{\"workflow_runs\":[]}",
+    jobs: []const RunJobs = &.{},
+    /// How many requests answer for a spent rate limit, the first ones.
+    limited: u32 = 0,
+    /// Every request refused, as for a token without the permission.
+    refuse: bool = false,
+
+    pub const RunJobs = struct { run: u64, body: []const u8 };
+};
 
 pub const Server = struct {
     listener: Io.net.Server,
@@ -81,6 +99,10 @@ pub const Server = struct {
     runners_refuse: bool,
     /// Of those, the DELETEs: registrations removed.
     runner_deletes: std.atomic.Value(u32),
+    /// The Actions queue the /repos/o/r/actions/runs paths answer with (set before the requests).
+    actions: Actions,
+    /// Requests to those paths so far.
+    actions_calls: std.atomic.Value(u32),
     /// Connections left unanswered (/silent, /keep), closed by `stop`; used by the thread only.
     held: [16]Io.net.Stream,
     held_len: usize,
@@ -99,6 +121,8 @@ pub const Server = struct {
         s.runners_limited = 0;
         s.runners_refuse = false;
         s.runner_deletes = .init(0);
+        s.actions = .{};
+        s.actions_calls = .init(0);
         s.results = .{};
         s.results_fail = 0;
         s.results_drop = 0;
@@ -381,6 +405,31 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
                 .{n},
             ) catch return .close;
             respond(out, "201 Created", null, body);
+        }
+    } else if (std.mem.startsWith(u8, path, "/repos/o/r/actions/runs?") or
+        std.mem.startsWith(u8, path, "/repos/o/r/actions/runs/"))
+    {
+        const n = s.actions_calls.fetchAdd(1, .acq_rel);
+        if (n < s.actions.limited) {
+            const body = "{\"message\":\"API rate limit exceeded for user ID 1.\"}";
+            out.print("HTTP/1.1 403 Forbidden\r\nContent-Length: {d}\r\nConnection: close\r\n" ++
+                "X-RateLimit-Remaining: 0\r\nX-RateLimit-Limit: 5000\r\n" ++
+                "X-RateLimit-Reset: 4102444800\r\nX-RateLimit-Resource: core\r\n\r\n{s}", .{
+                body.len, body,
+            }) catch return .close;
+        } else if (s.actions.refuse) {
+            respond(out, "403 Forbidden", null, "{\"message\":\"Resource not accessible by " ++
+                "personal access token\"}");
+        } else if (std.mem.startsWith(u8, path, "/repos/o/r/actions/runs?")) {
+            const queued = std.mem.indexOf(u8, path, "status=queued") != null;
+            respond(out, "200 OK", null, if (queued) s.actions.queued else s.actions.in_progress);
+        } else {
+            const tail = path["/repos/o/r/actions/runs/".len..];
+            const id = std.fmt.parseInt(u64, tail[0 .. std.mem.indexOfScalar(u8, tail, '/') orelse tail.len], 10) catch 0;
+            const body = for (s.actions.jobs) |j| {
+                if (j.run == id) break j.body;
+            } else null;
+            if (body) |b| respond(out, "200 OK", null, b) else respond(out, "404 Not Found", null, "{\"message\":\"Not Found\"}");
         }
     } else if (std.mem.startsWith(u8, path, "/repos/o/r/actions/runners")) {
         const n = s.runners.fetchAdd(1, .acq_rel);

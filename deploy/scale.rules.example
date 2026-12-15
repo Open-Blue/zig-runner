@@ -1,0 +1,11 @@
+# `zig-runner scale`'s rules (SCALE_RULES_FILE): one a line, `labels = command`.
+#
+# A queued job whose `runs-on` includes every label of a rule (and perhaps more) runs the rule's
+# command, with /bin/sh -c, as the scaler's user. Labels are separated by commas and matched without
+# regard to case, as GitHub matches them. The command must do nothing when the machine is already
+# up, as `multipass start` does: the scaler does not ask GitHub whether a runner is online. A
+# command is never run twice at once, even for two rules that share it.
+#
+# cowbird's VMs: zr-test serves [self-hosted, pre-prod, x86_64], zr-qa [self-hosted, qa, x86_64].
+pre-prod, x86_64 = sudo multipass start zr-test
+qa, x86_64       = sudo multipass start zr-qa
