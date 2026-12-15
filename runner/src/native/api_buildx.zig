@@ -491,7 +491,7 @@ pub const TarScan = struct {
         while (rest.len > 0) {
             if (t.done or t.bad != null) return;
             if (t.left > 0) {
-                const n: usize = @intCast(@min(t.left, rest.len));
+                const n: usize = @min(t.left, rest.len);
                 if (t.keep) |k| {
                     if (k.items.len + n > max_kept) {
                         t.bad = "a layout's index over 1 MiB";
@@ -504,7 +504,7 @@ pub const TarScan = struct {
                 continue;
             }
             if (t.pad > 0) {
-                const n: usize = @intCast(@min(t.pad, rest.len));
+                const n: usize = @min(t.pad, rest.len);
                 t.pad -= n;
                 rest = rest[n..];
                 continue;
@@ -758,8 +758,9 @@ test "api_buildx: builders by name or ID, their volumes kept past them until rem
     _ = try st.add(id, .{ .name = "buildx_buildkit_x0", .image = "moby/buildkit:1" }, 3);
     for (0..max_execs) |i| {
         var eid: Id = @splat('0');
-        eid[0] = @intCast('a' + i % 26);
-        eid[1] = @intCast('a' + i / 26);
+        const letters = "abcdefghijklmnopqrstuvwxyz";
+        eid[0] = letters[i % 26];
+        eid[1] = letters[i / 26];
         try st.addExec(.{ .id = eid, .builder = id, .command = .dial_stdio, .state = .running });
     }
     try testing.expectError(error.Full, st.addExec(.{ .id = @splat('z'), .builder = id, .command = .workers }));

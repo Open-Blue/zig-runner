@@ -99,7 +99,7 @@ pub const Hub = struct {
         const now = nowMs();
         if (now >= deadline) return;
         h.cond.waitTimeout(io, &h.mu, .{ .duration = .{
-            .raw = .fromMilliseconds(@intCast(@min(deadline - now, 60_000))),
+            .raw = .fromMilliseconds(@min(deadline - now, 60_000)),
             .clock = .awake,
         } }) catch |e| switch (e) {
             error.Timeout => {},
@@ -297,7 +297,7 @@ fn tunnel(c: *Call) !void {
         var r: pb.Reader = .init(m);
         while (r.next() catch break) |f| if (f.num == 1) {
             const bytes = f.bytes() catch break;
-            into.writeFn(into.ptr, &.{bytes}) catch break;
+            into.write(&.{bytes}) catch break;
         };
     }
     // The client is done: the session sees its end, and what it still says goes out.
@@ -368,9 +368,9 @@ const TunnelOut = struct {
             var n: usize = 0;
             var v: usize = rc;
             while (true) {
-                const byte: u8 = @intCast(v & 0x7f);
+                const byte: u7 = @truncate(v);
                 v >>= 7;
-                lenbuf[n] = if (v > 0) byte | 0x80 else byte;
+                lenbuf[n] = if (v > 0) @as(u8, byte) | 0x80 else byte;
                 n += 1;
                 if (v == 0) break;
             }
@@ -424,7 +424,7 @@ const Stat = struct {
             1 => st.path = try f.bytes(),
             2 => st.mode = @truncate(try f.uint()),
             5 => st.size = try f.uint(),
-            6 => st.mod_ns = @bitCast(try f.uint()),
+            6 => st.mod_ns = try f.int64(),
             7 => st.linkname = try f.bytes(),
             else => {},
         };
@@ -635,7 +635,8 @@ const TarWriter = struct {
             .skip, .refused => return,
         };
         const path = if (typeflag == '5') try std.fmt.allocPrint(t.a, "{s}/", .{s.path}) else s.path;
-        const mtime: u64 = if (s.mod_ns > 0) @intCast(@divTrunc(s.mod_ns, std.time.ns_per_s)) else 0;
+        // Before 1970 is 0.
+        const mtime = std.math.cast(u64, @divTrunc(s.mod_ns, std.time.ns_per_s)) orelse 0;
         t.header(path, link, typeflag, s.perm(), size, mtime) catch return error.Transfer;
     }
 
@@ -934,8 +935,8 @@ fn vertexMessage(a: Allocator, digest: []const u8, name: []const u8, started: i1
 /// `google.protobuf.Timestamp`.
 fn timestamp(a: Allocator, ns: i128) ![]const u8 {
     var t: pb.Writer = .init(a);
-    try t.int(1, @intCast(@divFloor(ns, std.time.ns_per_s)));
-    try t.int(2, @intCast(@mod(ns, std.time.ns_per_s)));
+    try t.int(1, std.math.cast(i64, @divFloor(ns, std.time.ns_per_s)) orelse return error.TimeOutOfRange);
+    try t.uint(2, std.math.comptimeMod(ns, std.time.ns_per_s));
     return t.bytesWritten();
 }
 
@@ -946,9 +947,10 @@ const Calls = struct {
     s: *Server,
     mu: std.Io.Mutex = .init,
     threads: std.ArrayList(std.Thread) = .empty,
+    iface: h2.Conn.OnStream = .{ .onFn = onStream },
 
-    fn onStream(ptr: *anyopaque, st: *h2.Stream) void {
-        const calls: *Calls = @ptrCast(@alignCast(ptr));
+    fn onStream(on: *h2.Conn.OnStream, st: *h2.Stream) void {
+        const calls: *Calls = @fieldParentPtr("iface", on);
         st.conn.acquireUser();
         const t = std.Thread.spawn(.{}, serveCall, .{ calls.s, st }) catch {
             st.release();
@@ -978,20 +980,17 @@ pub fn serveExecStream(s: *Server, fd: linux.fd_t, initial: []const u8) void {
 /// writes under its lock), so frames never interleave.
 const Framed = struct {
     end: *h2.Fd,
+    iface: h2.Sink = .{ .writeFn = write },
 
-    fn sink(f: *Framed) h2.Sink {
-        return .{ .ptr = f, .writeFn = write };
-    }
-
-    fn write(ptr: *anyopaque, parts: []const []const u8) error{Gone}!void {
-        const f: *Framed = @ptrCast(@alignCast(ptr));
+    fn write(sink: *h2.Sink, parts: []const []const u8) error{Gone}!void {
+        const f: *Framed = @fieldParentPtr("iface", sink);
         var total: usize = 0;
         for (parts) |p| total += p.len;
         var head: [8]u8 = .{ 1, 0, 0, 0, 0, 0, 0, 0 };
         std.mem.writeInt(u32, head[4..8], std.math.cast(u32, total) orelse return error.Gone, .big);
         const inner = f.end.sink();
-        try inner.writeFn(inner.ptr, &.{&head});
-        try inner.writeFn(inner.ptr, parts);
+        try inner.write(&.{&head});
+        try inner.write(parts);
     }
 };
 
@@ -999,8 +998,8 @@ fn serveOn(s: *Server, fd: linux.fd_t, initial: []const u8, framed: bool) void {
     var end: h2.Fd = .{ .fd = fd, .wake_fd = s.wake_fd, .write_ms = s.cfg.limits.write_ms };
     var frames: Framed = .{ .end = &end };
     var calls: Calls = .{ .s = s };
-    var conn: h2.Conn = .init(s.gpa, s.io, .server, if (framed) frames.sink() else end.sink());
-    conn.on_stream = .{ .ptr = &calls, .onFn = Calls.onStream };
+    var conn: h2.Conn = .init(s.gpa, s.io, .server, if (framed) &frames.iface else end.sink());
+    conn.on_stream = &calls.iface;
     conn.start() catch return;
     conn.run(&end, initial);
     // Every call waiting on the hub sees its connection gone.
@@ -2198,7 +2197,7 @@ fn historyEvent(a: Allocator, rec: Record) ![]const u8 {
     var att: pb.Writer = .init(a);
     try att.bytes(1, oci_push.in_toto);
     try att.bytes(2, rec.predicate_digest);
-    try att.int(3, @intCast(rec.predicate.len));
+    try att.uint(3, rec.predicate.len);
     try att.mapEntry(5, "in-toto.io/predicate-type", oci_push.slsa_v02);
     var result: pb.Writer = .init(a);
     try result.bytesAlways(1, image.bytesWritten());
@@ -2235,7 +2234,7 @@ fn contentInfo(c: *Call) !void {
     const blob = (try blobOf(c.s, c.a, digest)) orelse return c.failWith(.not_found, "content digest not found");
     var i: pb.Writer = .init(c.a);
     try i.bytes(1, digest);
-    try i.int(2, @intCast(blob.len));
+    try i.uint(2, blob.len);
     var out: pb.Writer = .init(c.a);
     try out.bytesAlways(1, i.bytesWritten());
     return c.ok(out.bytesWritten());
@@ -2255,10 +2254,13 @@ fn contentRead(c: *Call) !void {
     };
     const blob = (try blobOf(c.s, c.a, digest)) orelse return c.failWith(.not_found, "content digest not found");
     if (offset > blob.len) return c.failWith(.invalid_argument, "the offset is past the content's end");
-    const end = if (size == 0) blob.len else @min(blob.len, offset + size);
+    // At most `blob.len`, so its type is a usize.
+    const from = @min(offset, blob.len);
+    // A size past the end (2^64-1 too) reads to the end.
+    const end = if (size == 0) blob.len else @min(blob.len, offset +| size);
     var out: pb.Writer = .init(c.a);
-    try out.int(1, @intCast(offset));
-    try out.bytes(2, blob[@intCast(offset)..end]);
+    try out.uint(1, offset);
+    try out.bytes(2, blob[from..end]);
     return c.ok(out.bytesWritten());
 }
 
@@ -2277,7 +2279,9 @@ fn nowNs() i128 {
 }
 
 fn realMs() i64 {
-    return @intCast(@divFloor(nowNs(), std.time.ns_per_ms));
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME, &ts);
+    return ts.sec *| std.time.ms_per_s +| @divFloor(ts.nsec, std.time.ns_per_ms);
 }
 
 // --- tests ---
@@ -2316,6 +2320,7 @@ const FakeCli = struct {
     files: *Files,
     served: std.ArrayList(std.Thread) = .empty,
     mu: std.Io.Mutex = .init,
+    on_session: h2.Conn.OnStream = .{ .onFn = onSessionStream },
 
     /// What the session serves: the directories by their `dir-name`, and the credentials.
     const Files = struct {
@@ -2375,7 +2380,7 @@ const FakeCli = struct {
         cli.session_end = .{ .fd = pair[0] };
         cli.session = .init(testing.allocator, testing.io, .server, cli.session_end.sink());
         cli.session.limits.wait_ms = 5000;
-        cli.session.on_stream = .{ .ptr = cli, .onFn = onSessionStream };
+        cli.session.on_stream = &cli.on_session;
         try cli.session.start();
         cli.threads[1] = try std.Thread.spawn(.{}, h2.Conn.run, .{ &cli.session, &cli.session_end, @as([]const u8, "") });
         cli.pumps[0] = try std.Thread.spawn(.{}, toTunnel, .{cli});
@@ -2428,7 +2433,7 @@ const FakeCli = struct {
         cli.session_end = .{ .fd = sess.fd };
         cli.session = .init(testing.allocator, testing.io, .server, cli.session_end.sink());
         cli.session.limits.wait_ms = 5000;
-        cli.session.on_stream = .{ .ptr = cli, .onFn = onSessionStream };
+        cli.session.on_stream = &cli.on_session;
         try cli.session.start();
         cli.threads[1] = try std.Thread.spawn(.{}, h2.Conn.run, .{ &cli.session, &cli.session_end, @as([]const u8, "") });
         try cli.startGrpc(path);
@@ -2479,8 +2484,8 @@ const FakeCli = struct {
         return .{ .messages = msgs.items, .status = e.status, .message = e.message };
     }
 
-    fn onSessionStream(ptr: *anyopaque, st: *h2.Stream) void {
-        const cli: *FakeCli = @ptrCast(@alignCast(ptr));
+    fn onSessionStream(on: *h2.Conn.OnStream, st: *h2.Stream) void {
+        const cli: *FakeCli = @fieldParentPtr("on_session", on);
         st.conn.acquireUser();
         const t = std.Thread.spawn(.{}, serveSession_, .{ cli, st }) catch {
             st.release();
@@ -2579,7 +2584,9 @@ const FakeCli = struct {
                 continue;
             }
             if (got.kind != Packet.req) return error.TestUnexpectedResult;
-            const body = sent.items[@intCast(got.id)].body orelse return error.TestUnexpectedResult;
+            const at = std.math.cast(usize, got.id) orelse return error.TestUnexpectedResult;
+            if (at >= sent.items.len) return error.TestUnexpectedResult;
+            const body = sent.items[at].body orelse return error.TestUnexpectedResult;
             var d: pb.Writer = .init(a);
             try d.uint(1, Packet.data);
             try d.uint(3, got.id);
@@ -2845,6 +2852,25 @@ test "buildkit: buildx's build through the gateway: the session's files, the ima
     while (try br.next()) |f| if (f.num == 2) {
         predicate = try f.bytes();
     };
+    // From an offset, a size of 2^64-1 reads to the end; an offset of 2^64-1 is refused. The
+    // client's numbers are not trusted to add up.
+    var tail: pb.Writer = .init(a);
+    try tail.bytes(1, &pd);
+    try tail.uint(2, 1);
+    try tail.uint(3, std.math.maxInt(u64));
+    const rest = try cli.call(a, "/containerd.services.content.v1.Content/Read", &.{}, tail.bytesWritten());
+    try testing.expectEqual(h2.Status.ok, rest.status);
+    var rr: pb.Reader = .init(rest.messages[0]);
+    var rest_bytes: []const u8 = "";
+    while (try rr.next()) |f| if (f.num == 2) {
+        rest_bytes = try f.bytes();
+    };
+    try testing.expectEqualStrings(predicate[1..], rest_bytes);
+    var past: pb.Writer = .init(a);
+    try past.bytes(1, &pd);
+    try past.uint(2, std.math.maxInt(u64));
+    const past_end = try cli.call(a, "/containerd.services.content.v1.Content/Read", &.{}, past.bytesWritten());
+    try testing.expectEqual(h2.Status.invalid_argument, past_end.status);
     const P = struct {
         builder: struct { id: []const u8 },
         buildType: []const u8,

@@ -2114,25 +2114,26 @@ fn http2Frames(_: void, smith: *Smith) !void {
     var fba: std.heap.FixedBufferAllocator = .init(capped_heap[0 .. 2 << 20]);
     const gpa = fba.allocator();
     const Discard = struct {
-        fn write(_: *anyopaque, _: []const []const u8) error{Gone}!void {}
+        fn write(_: *h2.Sink, _: []const []const u8) error{Gone}!void {}
         // Each stream the peer opens is let go at once, as a handler that refuses it would.
-        fn onStream(_: *anyopaque, st: *h2.Stream) void {
+        fn onStream(_: *h2.Conn.OnStream, st: *h2.Stream) void {
             st.release();
         }
     };
-    var nothing: u8 = 0;
-    var c: h2.Conn = .init(gpa, std.testing.io, .server, .{ .ptr = &nothing, .writeFn = Discard.write });
-    c.on_stream = .{ .ptr = &nothing, .onFn = Discard.onStream };
+    var discard: h2.Sink = .{ .writeFn = Discard.write };
+    var refuse: h2.Conn.OnStream = .{ .onFn = Discard.onStream };
+    var c: h2.Conn = .init(gpa, std.testing.io, .server, &discard);
+    c.on_stream = &refuse;
     defer c.deinit();
     var payload_buf: [255 * 128]u8 = undefined;
     var i: usize = 0;
     while (i + 4 <= spec.len) {
         const t = spec[i];
-        const len: usize = if (t & 0x80 != 0) @as(usize, spec[i + 3]) * 128 else spec[i + 3];
+        const len: u24 = if (t & 0x80 != 0) @as(u24, spec[i + 3]) * 128 else spec[i + 3];
         const times: usize = if (t & 0x40 != 0) @max(1, spec[i + 3]) else 1;
         const h: h2.Head = .{
-            .len = @intCast(len),
-            .kind = @fromBackingInt(@intCast((t & 0x3f) % 11)),
+            .len = len,
+            .kind = @fromBackingInt((t & 0x3f) % 11),
             .flags = spec[i + 1],
             .stream = spec[i + 2] % 4,
         };

@@ -2543,7 +2543,7 @@ fn serveExecStart(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Han
         .workers => {
             const text = api_buildx.workersText(a, archName()) catch return;
             var head: [8]u8 = .{ 1, 0, 0, 0, 0, 0, 0, 0 };
-            std.mem.writeInt(u32, head[4..8], @intCast(text.len), .big);
+            std.mem.writeInt(u32, head[4..8], std.math.cast(u32, text.len) orelse return, .big);
             // Done before the client sees the end of its output, and inspects it.
             st.lock(s.io);
             if (st.findExec(&id)) |x| x.state = .done;
