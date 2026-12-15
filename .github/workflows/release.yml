@@ -52,8 +52,39 @@ env:
   TRIVY_DB: mirror.gcr.io/aquasec/trivy-db:2,ghcr.io/aquasec/trivy-db:2
 
 jobs:
+  # A tag is released only from a commit the QA ring passed (docs/CI.md, "The QA ring"): its build,
+  # every lane QA_POOL names, and the merge queue's End to end on the same commit. A failed or
+  # missing verdict stops the release before anything is published; run qa.yml again on the commit
+  # (or fix it and tag the next one). With QA off (QA_POOL unset) there is nothing to ask: the
+  # release goes ahead with a warning saying it was not checked.
+  qa:
+    name: QA passed
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # to read the QA ring's runs on the tagged commit
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tagged commit passed QA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QA_POOL: ${{ vars.QA_POOL }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ -z "${QA_POOL//[ ,]/}" ]; then
+            echo "::warning title=QA off::QA_POOL is unset: $TAG is released without the QA ring's verdict"
+            exit 0
+          fi
+          IFS=', ' read -ra lanes <<<"$QA_POOL"
+          .github/scripts/qa-verdict.sh query "$SHA" "${lanes[@]}"
+
   binaries:
     name: Binaries
+    needs: qa
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -273,7 +304,7 @@ jobs:
   # image-publish's, after this, on a tag or by hand.
   image:
     name: Image
-    needs: [binaries, binaries-check, rebuild]
+    needs: [qa, binaries, binaries-check, rebuild]
     if: >-
       ${{ !cancelled() && !contains(needs.*.result, 'failure')
       && (github.event_name != 'workflow_dispatch' || needs.rebuild.result == 'success') }}
