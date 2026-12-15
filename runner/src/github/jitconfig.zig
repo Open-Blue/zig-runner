@@ -58,11 +58,12 @@ fn token(
     return a.token(arena, io, refusal);
 }
 
-/// A runner-management request with no body, with the configured credentials. With a GitHub App,
+/// A request to GitHub's REST API with no body (runner management here; `zig-runner scale`'s
+/// reads of the queue too), with the configured credentials. With a GitHub App,
 /// a 401 drops the cached installation token (revoked, or the App's permissions changed) and the
 /// request goes once more with a new one: GitHub processed nothing it answered 401. A spent rate
 /// limit is `error.RateLimited`, with why in `refusal`; any other answer is returned.
-fn manage(
+pub fn manage(
     arena: Allocator,
     io: std.Io,
     cfg: *const Config,

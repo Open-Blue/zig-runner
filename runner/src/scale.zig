@@ -1,0 +1,1068 @@
+//! `zig-runner scale`: starts a machine when a job is queued for it (docs/OPERATIONS.md, "Machines
+//! that run only when there is work"). It runs on the host the machines live on (a laptop with
+//! Multipass VMs), and with the runner's idle exit (`RUNNER_IDLE_EXIT`, `loop/idle.zig`) a runner
+//! machine is up only while there is work for it.
+//!
+//! Every `SCALE_INTERVAL` (30 s) it asks GitHub for the repository's jobs waiting for a runner:
+//! the workflow runs `queued` and `in_progress` (a run in progress can have jobs still queued
+//! behind it), then each such run's jobs. A queued job whose `runs-on` labels include all of a
+//! rule's labels is a job for that rule's machine, and the rule's command is run, as the scaler's
+//! user, with `/bin/sh -c`: `sudo multipass start zr-test`.
+//!
+//! It does not ask whether a runner with those labels is already online: that needs the token to
+//! read the repository's self-hosted runners ("Administration: read", which lists and can name
+//! every runner), where reading the queue needs only "Actions: read". The command is run instead,
+//! and must do nothing when the machine is already up, as `multipass start` does. A command is
+//! never run twice at once (a second job while the first start is booting the machine waits for
+//! it), and after one that worked, not again for `SCALE_COOLDOWN` (5 minutes): a machine that is
+//! up and busy with other jobs is not asked again every poll. A command that fails is said and
+//! tried again at a later poll, waiting longer after each failure in a row (`backoffMs`), up to
+//! 10 minutes. GitHub's rate limit, spent, is waited out; a network failure is said and the next
+//! poll asks again. Nothing a command does stops the scaler.
+//!
+//! The rules (`SCALE_RULES_FILE`), one a line, `#` for a comment:
+//!
+//!     # labels = command
+//!     pre-prod, x86_64 = sudo multipass start zr-test
+//!     qa, x86_64       = sudo multipass start zr-qa
+//!
+//! Labels are matched as GitHub matches them, without regard to case.
+const std = @import("std");
+const Config = @import("config.zig").Config;
+const jitconfig = @import("github/jitconfig.zig");
+const loop = @import("loop.zig");
+const logfmt = @import("logfmt.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// The scaler's settings, from the environment.
+pub const Settings = struct {
+    /// GitHub's REST API, as the runner's (`Config.github_api`).
+    api: []const u8 = "https://api.github.com",
+    /// A token that can read the repository's Actions: a fine-grained one with "Actions: read".
+    token: []const u8,
+    owner: []const u8,
+    repo: []const u8,
+    rules_file: []const u8,
+    /// Between two polls.
+    interval_ms: i64 = 30 * std.time.ms_per_s,
+    /// After a command that worked, before it is run again.
+    cooldown_ms: i64 = 5 * std.time.ms_per_min,
+    /// The longest a command may run before it is killed and counted as failed.
+    command_timeout_ms: i64 = 10 * std.time.ms_per_min,
+    /// The most runs whose jobs one poll lists, the queued ones first: a poll is at most two calls
+    /// and this many more.
+    max_runs: u32 = 20,
+
+    pub const Error = error{
+        MissingGhToken,
+        MissingGhScope,
+        InvalidScope,
+        OrgScope,
+        MissingRulesFile,
+        InvalidNumber,
+        IntervalTooShort,
+    };
+
+    /// `GH_TOKEN`, `GH_SCOPE` (owner/repo), `SCALE_RULES_FILE`, and optionally `SCALE_INTERVAL`,
+    /// `SCALE_COOLDOWN` and `SCALE_COMMAND_TIMEOUT` (durations: `30s`, `5m`, `1h`, or seconds).
+    /// Values are borrowed from `environ`.
+    pub fn load(environ: *const std.process.Environ.Map) Error!Settings {
+        const token = nonEmpty(environ.get("GH_TOKEN")) orelse return error.MissingGhToken;
+        const scope_text = nonEmpty(environ.get("GH_SCOPE")) orelse return error.MissingGhScope;
+        const scope = @import("config.zig").Scope.parse(scope_text) catch return error.InvalidScope;
+        const repo = switch (scope) {
+            .repo => |r| r,
+            // GitHub has no list of an organization's queued runs: every repository's would be
+            // asked, each poll.
+            .org => return error.OrgScope,
+        };
+        var s: Settings = .{
+            .token = token,
+            .owner = repo.owner,
+            .repo = repo.name,
+            .rules_file = nonEmpty(environ.get("SCALE_RULES_FILE")) orelse return error.MissingRulesFile,
+        };
+        if (environ.get("SCALE_INTERVAL")) |v| s.interval_ms = try ms(v);
+        if (environ.get("SCALE_COOLDOWN")) |v| s.cooldown_ms = try ms(v);
+        if (environ.get("SCALE_COMMAND_TIMEOUT")) |v| s.command_timeout_ms = try ms(v);
+        // Twice a minute is GitHub's budget for a token's 5000 requests an hour with a few runs a
+        // poll; faster spends it on nothing a machine's 30 s boot would notice.
+        if (s.interval_ms < 5 * std.time.ms_per_s or s.command_timeout_ms == 0) return error.IntervalTooShort;
+        return s;
+    }
+
+    fn ms(v: []const u8) error{InvalidNumber}!i64 {
+        return @as(i64, try Config.duration(v)) * std.time.ms_per_s;
+    }
+
+    fn nonEmpty(v: ?[]const u8) ?[]const u8 {
+        const s = v orelse return null;
+        return if (s.len == 0) null else s;
+    }
+
+    pub fn explain(e: Error) []const u8 {
+        return switch (e) {
+            error.MissingGhToken => "GH_TOKEN is not set: a fine-grained token for GH_SCOPE's " ++
+                "repository with \"Actions: read\" (GitHub adds \"Metadata: read\"), nothing more.",
+            error.MissingGhScope => "GH_SCOPE is not set: the repository whose queue to watch, owner/repo.",
+            error.InvalidScope => "GH_SCOPE is a repository, owner/repo.",
+            error.OrgScope => "GH_SCOPE is a repository, owner/repo: GitHub cannot list an " ++
+                "organization's queued jobs in one call. Run one scaler per repository.",
+            error.MissingRulesFile => "SCALE_RULES_FILE is not set: the file of rules, one a line, " ++
+                "`labels = command` (deploy/zig-runner-scale.rules.example).",
+            error.InvalidNumber => "SCALE_INTERVAL, SCALE_COOLDOWN and SCALE_COMMAND_TIMEOUT are " ++
+                "durations up to a day: 30s, 5m, 1h, or a number of seconds.",
+            error.IntervalTooShort => "SCALE_INTERVAL is at least 5s, and SCALE_COMMAND_TIMEOUT above 0.",
+        };
+    }
+};
+
+/// One rule: a job that asks for all of `labels` (lowercase) starts its machine with
+/// `Rules.commands[command]`.
+pub const Rule = struct {
+    labels: []const []const u8,
+    command: usize,
+    /// Its line in the file, for the log.
+    line: usize,
+};
+
+pub const Rules = struct {
+    rules: []const Rule,
+    /// Each command once: rules with the same command share its state, so it is never run twice
+    /// at once whichever rule asks.
+    commands: []const []const u8,
+};
+
+/// Why the rules did not parse: the line, and what is wrong with it.
+pub const RuleError = struct { line: usize = 0, why: []const u8 = "" };
+
+/// The rules in `text` (see the file's comment), or `error.InvalidRules` with the first fault in
+/// `why`: a scaler that would silently drop a rule would leave its machine off.
+pub fn parseRules(arena: Allocator, text: []const u8, why: *RuleError) error{ InvalidRules, OutOfMemory }!Rules {
+    var rules: std.ArrayList(Rule) = .empty;
+    var commands: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var n: usize = 0;
+    while (lines.next()) |raw| {
+        n += 1;
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const fault: ?[]const u8 = fault: {
+            const eq = std.mem.indexOfScalar(u8, line, '=') orelse
+                break :fault "no '=' between the labels and the command";
+            const command = std.mem.trim(u8, line[eq + 1 ..], " \t");
+            if (command.len == 0) break :fault "no command after '='";
+            const label_text = std.mem.trim(u8, line[0..eq], " \t");
+            if (label_text.len == 0) break :fault "no labels before '='";
+            var labels: std.ArrayList([]const u8) = .empty;
+            var it = std.mem.splitScalar(u8, label_text, ',');
+            while (it.next()) |l| {
+                const label = std.mem.trim(u8, l, " \t");
+                if (label.len == 0) break :fault "an empty label (two commas, or one at an end)";
+                if (std.mem.indexOfAny(u8, label, " \t") != null)
+                    break :fault "a label with a space in it: labels are separated by commas";
+                const lower = try std.ascii.allocLowerString(arena, label);
+                for (labels.items) |seen| if (std.mem.eql(u8, seen, lower)) break :fault "a label twice";
+                try labels.append(arena, lower);
+            }
+            for (rules.items) |r| if (sameSet(r.labels, labels.items)) {
+                break :fault try std.fmt.allocPrint(arena, "the same labels as line {d}", .{r.line});
+            };
+            const index = for (commands.items, 0..) |c, i| {
+                if (std.mem.eql(u8, c, command)) break i;
+            } else i: {
+                try commands.append(arena, command);
+                break :i commands.items.len - 1;
+            };
+            try rules.append(arena, .{ .labels = labels.items, .command = index, .line = n });
+            break :fault null;
+        };
+        if (fault) |f| {
+            why.* = .{ .line = n, .why = f };
+            return error.InvalidRules;
+        }
+    }
+    if (rules.items.len == 0) {
+        why.* = .{ .line = 0, .why = "no rules: each line is `labels = command`" };
+        return error.InvalidRules;
+    }
+    return .{ .rules = rules.items, .commands = commands.items };
+}
+
+fn sameSet(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a) |x| {
+        for (b) |y| {
+            if (std.mem.eql(u8, x, y)) break;
+        } else return false;
+    }
+    return true;
+}
+
+/// Whether a job asking for `job_labels` (its `runs-on`) is one for `rule_labels`'s machine: it
+/// asks for every one of them, and perhaps more. Without regard to case, as GitHub matches labels.
+pub fn matches(rule_labels: []const []const u8, job_labels: []const []const u8) bool {
+    for (rule_labels) |want| {
+        for (job_labels) |have| {
+            if (std.ascii.eqlIgnoreCase(want, have)) break;
+        } else return false;
+    }
+    return true;
+}
+
+/// A job waiting for a runner.
+pub const Job = struct {
+    id: u64,
+    run_id: u64,
+    name: []const u8,
+    labels: []const []const u8,
+};
+
+/// What one poll found, and how many calls it made.
+pub const Queue = struct { jobs: []const Job, calls: u32 };
+
+/// The repository's queued jobs: its `queued` runs and then its `in_progress` ones (2 calls), and
+/// the jobs of up to `max_runs` of them (a call each). A spent rate limit is `error.RateLimited`, a
+/// refusal `error.GithubRejected`, both with GitHub's answer in `refusal`.
+pub fn queuedJobs(
+    arena: Allocator,
+    io: std.Io,
+    cfg: *const Config,
+    s: *const Settings,
+    refusal: *jitconfig.Refusal,
+) !Queue {
+    var calls: u32 = 0;
+    var run_ids: std.ArrayList(u64) = .empty;
+    for ([_][]const u8{ "queued", "in_progress" }) |status| {
+        const url = try std.fmt.allocPrint(arena, "{s}/repos/{s}/{s}/actions/runs?status={s}&per_page=50", .{
+            s.api, s.owner, s.repo, status,
+        });
+        calls += 1;
+        const body = try get(arena, io, cfg, url, refusal);
+        const RunList = struct { workflow_runs: []const struct { id: u64 } = &.{} };
+        const list = std.json.parseFromSliceLeaky(RunList, arena, body, .{ .ignore_unknown_fields = true }) catch
+            return error.BadResponse;
+        for (list.workflow_runs) |r| {
+            if (std.mem.indexOfScalar(u64, run_ids.items, r.id) == null) try run_ids.append(arena, r.id);
+        }
+    }
+    var jobs: std.ArrayList(Job) = .empty;
+    for (run_ids.items[0..@min(run_ids.items.len, s.max_runs)]) |run_id| {
+        const url = try std.fmt.allocPrint(arena, "{s}/repos/{s}/{s}/actions/runs/{d}/jobs?filter=latest&per_page=100", .{
+            s.api, s.owner, s.repo, run_id,
+        });
+        calls += 1;
+        const body = get(arena, io, cfg, url, refusal) catch |e| switch (e) {
+            // The run was deleted between the two calls: nothing of it waits.
+            error.GithubRejected => if (refusal.status == .not_found) continue else return e,
+            else => return e,
+        };
+        const JobList = struct {
+            jobs: []const struct {
+                id: u64,
+                name: []const u8 = "",
+                status: []const u8 = "",
+                labels: []const []const u8 = &.{},
+            } = &.{},
+        };
+        const list = std.json.parseFromSliceLeaky(JobList, arena, body, .{ .ignore_unknown_fields = true }) catch
+            return error.BadResponse;
+        for (list.jobs) |j| if (std.mem.eql(u8, j.status, "queued")) try jobs.append(arena, .{
+            .id = j.id,
+            .run_id = run_id,
+            .name = j.name,
+            .labels = j.labels,
+        });
+    }
+    return .{ .jobs = jobs.items, .calls = calls };
+}
+
+/// The body of a GET that GitHub answered 2xx.
+fn get(arena: Allocator, io: std.Io, cfg: *const Config, url: []const u8, refusal: *jitconfig.Refusal) ![]const u8 {
+    refusal.* = .{};
+    const r = try jitconfig.manage(arena, io, cfg, .GET, url, refusal);
+    if (r.status.class() == .success) return r.body;
+    refusal.* = .{ .status = r.status, .message = jitconfig.errorMessage(arena, r.body) };
+    return error.GithubRejected;
+}
+
+/// How a command ended.
+pub const Outcome = union(enum) {
+    exited: u8,
+    signalled: u32,
+    /// Ran past `Settings.command_timeout_ms` and was killed.
+    timed_out,
+    /// Could not be run at all.
+    failed: anyerror,
+
+    fn ok(o: Outcome) bool {
+        return o == .exited and o.exited == 0;
+    }
+
+    pub fn format(o: Outcome, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (o) {
+            .exited => |code| try w.print("exit={d}", .{code}),
+            .signalled => |sig| try w.print("signal={d}", .{sig}),
+            .timed_out => try w.writeAll("timed_out=true"),
+            .failed => |e| try w.print("err={t}", .{e}),
+        }
+    }
+};
+
+/// A rule's command, and what became of it.
+pub const Command = struct {
+    text: []const u8,
+    /// Launched and not yet seen to end (`Scaler.collect`): never launched again meanwhile. Read
+    /// and written by the scaler's loop only.
+    running: bool = false,
+    /// Set by whoever runs it, once `outcome` is written.
+    done: std.atomic.Value(bool) = .init(false),
+    outcome: Outcome = .{ .exited = 0 },
+    started_ms: i64 = 0,
+    /// Failures in a row.
+    failures: u32 = 0,
+    /// Not run again before this: the cooldown after a success, the backoff after a failure.
+    not_before_ms: i64 = 0,
+    /// The task it runs in, when it runs in one (`Shell`).
+    future: ?std.Io.Future(void) = null,
+};
+
+/// The waits after failures in a row: 30 s, then doubling, up to 10 minutes.
+pub fn backoffMs(failures: u32) i64 {
+    if (failures == 0) return 0;
+    const shift: u6 = std.math.cast(u6, @min(failures - 1, 10)) orelse 10;
+    return @min(@as(i64, 30 * std.time.ms_per_s) << shift, 10 * std.time.ms_per_min);
+}
+
+/// The decisions: given the queued jobs and the time, which commands to run, with `Launcher`
+/// (`Shell`, `DryRun` or a test's): a type with `launch(*Launcher, *Command) void`, which returns at
+/// once and says the command's end by `Command.outcome`, then `Command.done`.
+pub fn Scaler(comptime Launcher: type) type {
+    return struct {
+        const Self = @This();
+        io: std.Io,
+        rules: []const Rule,
+        commands: []Command,
+        settings: *const Settings,
+        launcher: *Launcher,
+        out: *std.Io.Writer,
+        dry_run: bool = false,
+
+        /// The first job and rule that want a command, and how many jobs do: for the log.
+        const Want = struct { rule: *const Rule, job: *const Job, count: usize };
+
+        pub fn init(
+            arena: Allocator,
+            io: std.Io,
+            rules: Rules,
+            settings: *const Settings,
+            launcher: *Launcher,
+            out: *std.Io.Writer,
+        ) !Self {
+            const commands = try arena.alloc(Command, rules.commands.len);
+            for (commands, rules.commands) |*c, text| c.* = .{ .text = text };
+            return .{
+                .io = io,
+                .rules = rules.rules,
+                .commands = commands,
+                .settings = settings,
+                .launcher = launcher,
+                .out = out,
+            };
+        }
+
+        /// One poll's decisions at `now_ms`: first what the commands launched earlier did, then for
+        /// each queued job the rules it matches, and each of their commands run unless it is running,
+        /// cooling down or backing off. Returns how many were launched.
+        pub fn act(s: *Self, now_ms: i64, jobs: []const Job) u32 {
+            s.collect(now_ms);
+            var launched: u32 = 0;
+            for (s.commands, 0..) |*cmd, ci| {
+                var wanted: ?Want = null;
+                for (jobs) |*j| for (s.rules) |*rule| {
+                    if (rule.command != ci or !matches(rule.labels, j.labels)) continue;
+                    if (wanted) |*w| w.count += 1 else wanted = .{ .rule = rule, .job = j, .count = 1 };
+                    // Each job counted once, whichever of the command's rules it matches.
+                    break;
+                };
+                const want = wanted orelse continue;
+                if (cmd.running or now_ms < cmd.not_before_ms) continue;
+                cmd.running = true;
+                cmd.started_ms = now_ms;
+                cmd.done.store(false, .release);
+                launched += 1;
+                s.info("scale_start", "rule={d} labels={f} jobs={d} job={d} job_name={f} command={f}{s}", .{
+                    want.rule.line,
+                    Labels{ .items = want.rule.labels },
+                    want.count,
+                    want.job.id,
+                    logfmt.q(want.job.name),
+                    logfmt.q(cmd.text),
+                    if (s.dry_run) " dry_run=true" else "",
+                });
+                s.launcher.launch(cmd);
+            }
+            s.flush();
+            return launched;
+        }
+
+        /// The ends of the commands that ended: a success starts the cooldown and clears the failures,
+        /// a failure is said and backs off.
+        pub fn collect(s: *Self, now_ms: i64) void {
+            for (s.commands) |*cmd| {
+                if (!cmd.running or !cmd.done.load(.acquire)) continue;
+                if (cmd.future) |*f| f.await(s.io);
+                cmd.future = null;
+                cmd.running = false;
+                const took_ms = now_ms - cmd.started_ms;
+                if (cmd.outcome.ok()) {
+                    cmd.failures = 0;
+                    cmd.not_before_ms = now_ms + s.settings.cooldown_ms;
+                    s.info("scale_started", "command={f} took_ms={d} again_after_s={d}", .{
+                        logfmt.q(cmd.text), took_ms, @divTrunc(s.settings.cooldown_ms, std.time.ms_per_s),
+                    });
+                } else {
+                    cmd.failures +|= 1;
+                    const wait = backoffMs(cmd.failures);
+                    cmd.not_before_ms = now_ms + wait;
+                    logfmt.line(s.out, .warn, "scale_command_failed", "command={f} {f} took_ms={d} failures={d} retry_s={d}", .{
+                        logfmt.q(cmd.text), cmd.outcome, took_ms, cmd.failures, @divTrunc(wait, std.time.ms_per_s),
+                    }) catch |e| std.log.debug("scale: log: {t}", .{e});
+                }
+            }
+        }
+
+        /// Waits for the commands still running (`--once`), or ends them (a stop): a `multipass
+        /// start` cut short leaves the VM booting; its daemon does that, not the command.
+        pub fn finish(s: *Self, now_ms: i64, wait: bool) void {
+            for (s.commands) |*cmd| if (cmd.future) |*f| {
+                if (wait) f.await(s.io) else f.cancel(s.io);
+            };
+            s.collect(now_ms);
+            s.flush();
+        }
+
+        /// A line in the log: `info: kind=<kind> <pairs>`, as `logfmt.info` writes one. One that cannot
+        /// be written is no reason to stop starting machines.
+        fn info(s: *Self, comptime kind: []const u8, comptime fmt: []const u8, args: anytype) void {
+            s.out.print("info: kind=" ++ kind ++ " " ++ fmt ++ "\n", args) catch |e|
+                std.log.debug("scale: log: {t}", .{e});
+        }
+
+        fn flush(s: *Self) void {
+            s.out.flush() catch |e| std.log.debug("scale: log: {t}", .{e});
+        }
+    };
+}
+
+/// Labels as one logfmt value: `pre-prod,x86_64`.
+const Labels = struct {
+    items: []const []const u8,
+
+    pub fn format(l: Labels, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var buf: [256]u8 = undefined;
+        var b: std.Io.Writer = .fixed(&buf);
+        for (l.items, 0..) |label, i| {
+            if (i > 0) b.writeByte(',') catch break;
+            b.writeAll(label) catch break;
+        }
+        try w.print("{f}", .{logfmt.q(b.buffered())});
+    }
+};
+
+/// Runs a command with `/bin/sh -c` in a task of its own, in a process group of its own (so a
+/// timeout kills what it started too), with the scaler's environment less its token.
+pub const Shell = struct {
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    timeout_ms: i64,
+
+    pub fn launch(sh: *Shell, cmd: *Command) void {
+        cmd.future = sh.io.concurrent(run, .{ sh, cmd }) catch |e| {
+            cmd.outcome = .{ .failed = e };
+            cmd.done.store(true, .release);
+            return;
+        };
+    }
+
+    fn run(sh: *Shell, cmd: *Command) void {
+        cmd.outcome = sh.exec(cmd.text);
+        cmd.done.store(true, .release);
+    }
+
+    fn exec(sh: *Shell, text: []const u8) Outcome {
+        const io = sh.io;
+        var child = std.process.spawn(io, .{
+            .argv = &.{ "/bin/sh", "-c", text },
+            .environ_map = sh.environ,
+            .stdin = .ignore,
+            .pgid = 0,
+        }) catch |e| return .{ .failed = e };
+        const pid = child.id.?;
+        const Ended = union(enum) { exited: std.process.Child.WaitError!std.process.Child.Term, timeout: void };
+        var buf: [2]Ended = undefined;
+        var sel: std.Io.Select(Ended) = .init(io, &buf);
+        sel.concurrent(.exited, std.process.Child.wait, .{ &child, io }) catch |e| {
+            child.kill(io);
+            return .{ .failed = e };
+        };
+        sel.concurrent(.timeout, sleepMs, .{ io, sh.timeout_ms }) catch |e|
+            logfmt.warn("scale_command_unbounded", "command={f} err={t}", .{ logfmt.q(text), e });
+        var timed_out = false;
+        const term = while (true) {
+            const first = sel.await() catch {
+                // The scaler is stopping: the command's group is ended with it.
+                killGroup(pid);
+                while (sel.cancel()) |_| {}
+                if (child.id != null) child.kill(io);
+                return .{ .failed = error.Canceled };
+            };
+            switch (first) {
+                .exited => |r| break r,
+                .timeout => {
+                    timed_out = true;
+                    killGroup(pid);
+                },
+            }
+        };
+        while (sel.cancel()) |_| {}
+        if (timed_out) return .timed_out;
+        const t = term catch |e| return .{ .failed = e };
+        return switch (t) {
+            .exited => |code| .{ .exited = code },
+            .signal => |sig| .{ .signalled = @backingInt(sig) },
+            .stopped => |sig| .{ .signalled = @backingInt(sig) },
+            .unknown => |v| .{ .signalled = v },
+        };
+    }
+
+    fn sleepMs(io: std.Io, ms: i64) void {
+        io.sleep(.fromMilliseconds(ms), .awake) catch return;
+    }
+
+    fn killGroup(pid: std.posix.pid_t) void {
+        std.posix.kill(-pid, .KILL) catch |e| std.log.debug("scale: kill: {t}", .{e});
+    }
+};
+
+/// A launcher that runs nothing and says the command worked (`--dry-run`).
+const DryRun = struct {
+    fn launch(_: *DryRun, cmd: *Command) void {
+        cmd.outcome = .{ .exited = 0 };
+        cmd.done.store(true, .release);
+    }
+};
+
+/// `zig-runner scale [--once] [--dry-run]`: the scaler, until a stop signal (`--once`: one poll,
+/// and its commands waited for). `--dry-run` says what it would start and starts nothing.
+pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) !u8 {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    var once = false;
+    var dry_run = false;
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--once")) once = true //
+        else if (std.mem.eql(u8, arg, "--dry-run")) dry_run = true //
+        else {
+            try logfmt.line(out, .err, "config", "arg={f} detail={f}", .{
+                logfmt.q(arg), logfmt.q("zig-runner scale takes --once and --dry-run; the rest is in the environment"),
+            });
+            return @backingInt(loop.Exit.config);
+        }
+    }
+    const settings = Settings.load(init.environ_map) catch |e| {
+        try logfmt.line(out, .err, "config", "err={t} detail={f}", .{ e, logfmt.q(Settings.explain(e)) });
+        return @backingInt(loop.Exit.config);
+    };
+    const text = std.Io.Dir.cwd().readFileAlloc(io, settings.rules_file, arena, .limited(1 << 20)) catch |e| {
+        try logfmt.line(out, .err, "config", "setting=SCALE_RULES_FILE file={f} err={t}", .{ logfmt.q(settings.rules_file), e });
+        return @backingInt(loop.Exit.config);
+    };
+    var why: RuleError = .{};
+    const rules = parseRules(arena, text, &why) catch |e| switch (e) {
+        error.InvalidRules => {
+            try logfmt.line(out, .err, "config", "setting=SCALE_RULES_FILE file={f} line={d} why={f}", .{
+                logfmt.q(settings.rules_file), why.line, logfmt.q(why.why),
+            });
+            return @backingInt(loop.Exit.config);
+        },
+        else => return e,
+    };
+    // The commands get the scaler's environment, less its token: a start command has no use for it.
+    var child_env = try init.environ_map.clone(arena);
+    _ = child_env.swapRemove("GH_TOKEN");
+    var shell: Shell = .{ .io = io, .environ = &child_env, .timeout_ms = settings.command_timeout_ms };
+    var dry: DryRun = .{};
+    var cfg: Config = .{
+        .gh_token = settings.token,
+        .scope = .{ .repo = .{ .owner = settings.owner, .name = settings.repo } },
+        .github_api = settings.api,
+    };
+    for (rules.rules) |r| try out.print("info: kind=scale_rule line={d} labels={f} command={f}\n", .{
+        r.line, Labels{ .items = r.labels }, logfmt.q(rules.commands[r.command]),
+    });
+    try out.print("info: kind=scale_watching repo={s}/{s} interval_s={d} cooldown_s={d}\n", .{
+        settings.owner,                                     settings.repo, @divTrunc(settings.interval_ms, std.time.ms_per_s),
+        @divTrunc(settings.cooldown_ms, std.time.ms_per_s),
+    });
+    try out.flush();
+    const code = if (dry_run)
+        try watchWith(DryRun, &dry, init.gpa, io, &cfg, rules, &settings, out, once)
+    else
+        try watchWith(Shell, &shell, init.gpa, io, &cfg, rules, &settings, out, once);
+    try out.flush();
+    return @backingInt(code);
+}
+
+/// `watch` with a scaler that launches with `launcher`.
+fn watchWith(
+    comptime L: type,
+    launcher: *L,
+    gpa: Allocator,
+    io: std.Io,
+    cfg: *const Config,
+    rules: Rules,
+    settings: *const Settings,
+    out: *std.Io.Writer,
+    once: bool,
+) !loop.Exit {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var scaler = try Scaler(L).init(arena.allocator(), io, rules, settings, launcher, out);
+    scaler.dry_run = L == DryRun;
+    return watch(gpa, io, cfg, &scaler, once);
+}
+
+/// The scaler's loop: a poll, its decisions, and a wait, until a stop (or after one poll with
+/// `once`). Exits `github` when GitHub refuses the token or the repository, which waiting does not
+/// fix; anything else is said, and the next poll tries again.
+pub fn watch(gpa: Allocator, io: std.Io, cfg: *const Config, scaler: anytype, once: bool) !loop.Exit {
+    const s = scaler.settings;
+    const out = scaler.out;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    defer scaler.finish(now(io), once);
+    while (!loop.stopRequested()) {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        var refusal: jitconfig.Refusal = .{};
+        var wait_ms = s.interval_ms;
+        if (queuedJobs(arena, io, cfg, s, &refusal)) |q| {
+            _ = scaler.act(now(io), q.jobs);
+        } else |e| switch (e) {
+            error.Canceled => return .done,
+            error.RateLimited => {
+                const limit = refusal.limit_ms orelse s.interval_ms;
+                try logfmt.line(out, .warn, "github_rate_limited", "what=scale http={d} wait_s={d} message={f}", .{
+                    @backingInt(refusal.status), @divTrunc(limit + std.time.ms_per_s - 1, std.time.ms_per_s), logfmt.q(refusal.message),
+                });
+                wait_ms = @max(wait_ms, limit);
+            },
+            error.GithubRejected => switch (@backingInt(refusal.status)) {
+                401, 403, 404 => {
+                    try logfmt.line(out, .err, "github_refused", "http={d} message={f} hint={f}", .{
+                        @backingInt(refusal.status), logfmt.q(refusal.message),
+                        logfmt.q(
+                            "GH_TOKEN must read GH_SCOPE's Actions: a fine-grained token with " ++
+                                "\"Actions: read\" on the repository, or a classic one with repo",
+                        ),
+                    });
+                    try out.flush();
+                    return .github;
+                },
+                else => try logfmt.line(out, .warn, "scale_poll_failed", "http={d} message={f} retry_s={d}", .{
+                    @backingInt(refusal.status), logfmt.q(refusal.message), @divTrunc(wait_ms, std.time.ms_per_s),
+                }),
+            },
+            else => try logfmt.line(out, .warn, "scale_poll_failed", "err={t} retry_s={d}", .{
+                e, @divTrunc(wait_ms, std.time.ms_per_s),
+            }),
+        }
+        try out.flush();
+        if (once) return .done;
+        loop.sleepOrStop(io, std.math.lossyCast(u32, wait_ms)) catch return .done;
+        // What ended during the wait is said now, not at the next poll's end.
+        scaler.collect(now(io));
+        try out.flush();
+    }
+    return .done;
+}
+
+fn now(io: std.Io) i64 {
+    return std.Io.Clock.awake.now(io).toMilliseconds();
+}
+
+// Tests.
+
+const testing = std.testing;
+
+/// Runs nothing: records each command launched, and ends it as the test says.
+const FakeLaunch = struct {
+    launched: std.ArrayList([]const u8) = .empty,
+    /// Ends each command at once with this; null leaves it running until `end`.
+    outcome: ?Outcome = .{ .exited = 0 },
+    pending: std.ArrayList(*Command) = .empty,
+
+    fn launch(f: *FakeLaunch, cmd: *Command) void {
+        f.launched.append(testing.allocator, cmd.text) catch @panic("oom");
+        if (f.outcome) |o| {
+            cmd.outcome = o;
+            cmd.done.store(true, .release);
+        } else f.pending.append(testing.allocator, cmd) catch @panic("oom");
+    }
+
+    fn end(f: *FakeLaunch, o: Outcome) void {
+        for (f.pending.items) |cmd| {
+            cmd.outcome = o;
+            cmd.done.store(true, .release);
+        }
+        f.pending.clearRetainingCapacity();
+    }
+
+    fn deinit(f: *FakeLaunch) void {
+        f.launched.deinit(testing.allocator);
+        f.pending.deinit(testing.allocator);
+    }
+};
+
+const cowbird_rules =
+    \\# The Multipass VMs on cowbird.
+    \\pre-prod, x86_64 = sudo multipass start zr-test
+    \\
+    \\QA,x86_64 = sudo multipass start zr-qa
+;
+
+fn queuedJob(id: u64, labels: []const []const u8) Job {
+    return .{ .id = id, .run_id = 1, .name = "Tests", .labels = labels };
+}
+
+test "rules: labels and a command a line, comments and blank lines skipped, labels without case" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var why: RuleError = .{};
+    const r = try parseRules(a.allocator(), cowbird_rules, &why);
+    try testing.expectEqual(@as(usize, 2), r.rules.len);
+    try testing.expectEqual(@as(usize, 2), r.rules[0].line);
+    try testing.expectEqualStrings("pre-prod", r.rules[0].labels[0]);
+    try testing.expectEqualStrings("x86_64", r.rules[0].labels[1]);
+    try testing.expectEqualStrings("sudo multipass start zr-test", r.commands[r.rules[0].command]);
+    try testing.expectEqualStrings("qa", r.rules[1].labels[0]);
+    try testing.expectEqual(@as(usize, 4), r.rules[1].line);
+    // Two rules with one command share it.
+    const shared = try parseRules(a.allocator(), "a = start x\nb = start x\nc = start y\n", &why);
+    try testing.expectEqual(@as(usize, 2), shared.commands.len);
+    try testing.expectEqual(shared.rules[0].command, shared.rules[1].command);
+    // A command may have an `=` of its own.
+    const eq = try parseRules(a.allocator(), "qa = FOO=1 start\n", &why);
+    try testing.expectEqualStrings("FOO=1 start", eq.commands[0]);
+}
+
+test "rules that do not parse are refused at startup, saying the line and why" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const cases = [_]struct { text: []const u8, line: usize, why: []const u8 }{
+        .{ .text = "pre-prod start zr-test", .line = 1, .why = "no '='" },
+        .{ .text = "# only\n\npre-prod =", .line = 3, .why = "no command" },
+        .{ .text = " = start", .line = 1, .why = "no labels" },
+        .{ .text = "pre-prod,,x86_64 = start", .line = 1, .why = "an empty label" },
+        .{ .text = "pre-prod, = start", .line = 1, .why = "an empty label" },
+        .{ .text = "pre-prod x86_64 = start", .line = 1, .why = "a space" },
+        .{ .text = "qa,QA = start", .line = 1, .why = "a label twice" },
+        .{ .text = "a,b = start x\nB, A = start y", .line = 2, .why = "the same labels as line 1" },
+        .{ .text = "# nothing\n\n", .line = 0, .why = "no rules" },
+    };
+    for (cases) |c| {
+        var why: RuleError = .{};
+        try testing.expectError(error.InvalidRules, parseRules(a.allocator(), c.text, &why));
+        try testing.expectEqual(c.line, why.line);
+        try testing.expect(std.mem.indexOf(u8, why.why, c.why) != null);
+    }
+}
+
+test "a job matches a rule when it asks for every label of it, and perhaps more, in any case" {
+    const rule = [_][]const u8{ "pre-prod", "x86_64" };
+    try testing.expect(matches(&rule, &.{ "self-hosted", "pre-prod", "x86_64" }));
+    try testing.expect(matches(&rule, &.{ "self-hosted", "Pre-Prod", "X86_64", "root" }));
+    try testing.expect(!matches(&rule, &.{ "self-hosted", "pre-prod", "arm64" }));
+    try testing.expect(!matches(&rule, &.{"ubuntu-latest"}));
+    try testing.expect(!matches(&rule, &.{}));
+}
+
+test "settings: a repository, a token and a rules file; durations; refusals said" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try testing.expectError(error.MissingGhToken, Settings.load(&env));
+    try env.put("GH_TOKEN", "t");
+    try testing.expectError(error.MissingGhScope, Settings.load(&env));
+    try env.put("GH_SCOPE", "org:acme");
+    try testing.expectError(error.OrgScope, Settings.load(&env));
+    try env.put("GH_SCOPE", "Open-Blue/zig-runner");
+    try testing.expectError(error.MissingRulesFile, Settings.load(&env));
+    try env.put("SCALE_RULES_FILE", "/etc/zig-runner-scale.rules");
+    const s = try Settings.load(&env);
+    try testing.expectEqual(@as(i64, 30_000), s.interval_ms);
+    try testing.expectEqual(@as(i64, 300_000), s.cooldown_ms);
+    try testing.expectEqualStrings("zig-runner", s.repo);
+    try env.put("SCALE_INTERVAL", "1m");
+    try env.put("SCALE_COOLDOWN", "90");
+    const t = try Settings.load(&env);
+    try testing.expectEqual(@as(i64, 60_000), t.interval_ms);
+    try testing.expectEqual(@as(i64, 90_000), t.cooldown_ms);
+    try env.put("SCALE_INTERVAL", "1s");
+    try testing.expectError(error.IntervalTooShort, Settings.load(&env));
+    try env.put("SCALE_INTERVAL", "soon");
+    try testing.expectError(error.InvalidNumber, Settings.load(&env));
+}
+
+/// A scaler over the cowbird rules, its log in `out`.
+const Rig = struct {
+    arena: std.heap.ArenaAllocator,
+    out: std.Io.Writer.Allocating,
+    fake: FakeLaunch = .{},
+    settings: Settings = .{ .token = "t", .owner = "o", .repo = "r", .rules_file = "" },
+    scaler: Scaler(FakeLaunch) = undefined,
+
+    fn init(r: *Rig, text: []const u8) !void {
+        r.* = .{ .arena = .init(testing.allocator), .out = .init(testing.allocator) };
+        var why: RuleError = .{};
+        const rules = try parseRules(r.arena.allocator(), text, &why);
+        r.scaler = try Scaler(FakeLaunch).init(r.arena.allocator(), testing.io, rules, &r.settings, &r.fake, &r.out.writer);
+    }
+
+    fn deinit(r: *Rig) void {
+        r.fake.deinit();
+        r.out.deinit();
+        r.arena.deinit();
+    }
+
+    fn launched(r: *Rig) []const []const u8 {
+        return r.fake.launched.items;
+    }
+};
+
+test "a queued job starts its rule's machine; one that matches no rule starts nothing" {
+    var r: Rig = undefined;
+    try r.init(cowbird_rules);
+    defer r.deinit();
+    const jobs = [_]Job{
+        queuedJob(1, &.{ "self-hosted", "pre-prod", "x86_64" }),
+        queuedJob(2, &.{ "self-hosted", "pre-prod", "arm64" }),
+        queuedJob(3, &.{"ubuntu-latest"}),
+    };
+    try testing.expectEqual(@as(u32, 1), r.scaler.act(0, &jobs));
+    try testing.expectEqual(@as(usize, 1), r.launched().len);
+    try testing.expectEqualStrings("sudo multipass start zr-test", r.launched()[0]);
+    const log = r.out.written();
+    try testing.expect(std.mem.indexOf(u8, log, "info: kind=scale_start rule=2 labels=pre-prod,x86_64 jobs=1 job=1 " ++
+        "job_name=Tests command=\"sudo multipass start zr-test\"") != null);
+    // A superset, in another case: the QA machine.
+    try testing.expectEqual(@as(u32, 1), r.scaler.act(1, &.{queuedJob(4, &.{ "self-hosted", "QA", "X86_64", "root" })}));
+    try testing.expectEqualStrings("sudo multipass start zr-qa", r.launched()[1]);
+    // Nothing queued: nothing run.
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(2, &.{}));
+}
+
+test "a command is never run twice at once, and not again during its cooldown" {
+    var r: Rig = undefined;
+    try r.init(cowbird_rules);
+    defer r.deinit();
+    r.fake.outcome = null;
+    const queued = [_]Job{
+        queuedJob(1, &.{ "self-hosted", "pre-prod", "x86_64" }),
+        queuedJob(2, &.{ "self-hosted", "pre-prod", "x86_64", "root" }),
+    };
+    // Two jobs for one machine: one start.
+    try testing.expectEqual(@as(u32, 1), r.scaler.act(0, &queued));
+    try testing.expect(std.mem.indexOf(u8, r.out.written(), "jobs=2") != null);
+    // Still booting at the next polls: not run again, however long it takes.
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(30_000, &queued));
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(20 * std.time.ms_per_min, &queued));
+    try testing.expectEqual(@as(usize, 1), r.launched().len);
+    // It ends well: the jobs are still queued (the runner registering), but the machine is not
+    // asked again until the cooldown has passed.
+    r.fake.end(.{ .exited = 0 });
+    const t = 21 * std.time.ms_per_min;
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(t, &queued));
+    try testing.expect(std.mem.indexOf(u8, r.out.written(), "kind=scale_started command=\"sudo multipass start zr-test\"") != null);
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(t + r.settings.cooldown_ms - 1, &queued));
+    try testing.expectEqual(@as(u32, 1), r.scaler.act(t + r.settings.cooldown_ms, &queued));
+    try testing.expectEqual(@as(usize, 2), r.launched().len);
+}
+
+test "two rules with one command run it once" {
+    var r: Rig = undefined;
+    try r.init("pre-prod = start zr-test\nroot,x86_64 = start zr-test\n");
+    defer r.deinit();
+    r.fake.outcome = null;
+    try testing.expectEqual(@as(u32, 1), r.scaler.act(0, &.{
+        queuedJob(1, &.{"pre-prod"}),
+        queuedJob(2, &.{ "root", "x86_64" }),
+    }));
+    try testing.expectEqual(@as(usize, 1), r.launched().len);
+}
+
+test "a failing command is said and tried again later, waiting longer after each failure" {
+    var r: Rig = undefined;
+    try r.init(cowbird_rules);
+    defer r.deinit();
+    r.fake.outcome = .{ .exited = 2 };
+    const queued = [_]Job{queuedJob(1, &.{ "self-hosted", "pre-prod", "x86_64" })};
+    try testing.expectEqual(@as(u32, 1), r.scaler.act(0, &queued));
+    // Seen to fail at the next poll: 30 s before the next try.
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(1000, &queued));
+    try testing.expect(std.mem.indexOf(u8, r.out.written(), "warn: kind=scale_command_failed " ++
+        "command=\"sudo multipass start zr-test\" exit=2 took_ms=1000 failures=1 retry_s=30") != null);
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(30_999, &queued));
+    try testing.expectEqual(@as(u32, 1), r.scaler.act(31_000, &queued));
+    // The second failure: 60 s.
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(32_000, &queued));
+    try testing.expect(std.mem.indexOf(u8, r.out.written(), "failures=2 retry_s=60") != null);
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(91_999, &queued));
+    try testing.expectEqual(@as(u32, 1), r.scaler.act(92_000, &queued));
+    // A command that cannot even be run counts the same; one that then works clears the count.
+    r.fake.outcome = .{ .failed = error.FileNotFound };
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(93_000, &queued));
+    try testing.expect(std.mem.indexOf(u8, r.out.written(), "err=FileNotFound") == null);
+    try testing.expect(std.mem.indexOf(u8, r.out.written(), "failures=3 retry_s=120") != null);
+    try testing.expectEqual(@as(u32, 1), r.scaler.act(213_000, &queued));
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(214_000, &queued));
+    try testing.expect(std.mem.indexOf(u8, r.out.written(), "err=FileNotFound") != null);
+    r.fake.outcome = .{ .exited = 0 };
+    try testing.expectEqual(@as(u32, 1), r.scaler.act(214_000 + backoffMs(4), &queued));
+    r.scaler.collect(214_000 + backoffMs(4) + 1);
+    try testing.expectEqual(@as(u32, 0), r.scaler.commands[0].failures);
+}
+
+test "backoffMs: 30 s doubling up to 10 minutes" {
+    try testing.expectEqual(@as(i64, 0), backoffMs(0));
+    try testing.expectEqual(@as(i64, 30_000), backoffMs(1));
+    try testing.expectEqual(@as(i64, 60_000), backoffMs(2));
+    try testing.expectEqual(@as(i64, 480_000), backoffMs(5));
+    try testing.expectEqual(@as(i64, 600_000), backoffMs(6));
+    try testing.expectEqual(@as(i64, 600_000), backoffMs(std.math.maxInt(u32)));
+}
+
+const testserver = @import("github/testserver.zig");
+
+/// A GitHub with run 11 queued and run 12 in progress: 11's one job for pre-prod x86_64 (queued),
+/// 12's for QA (one done, one queued) and for an arm64 pre-prod machine no rule names.
+fn fakeActions(server: *testserver.Server) void {
+    server.actions = .{
+        .queued = "{\"total_count\":1,\"workflow_runs\":[{\"id\":11,\"status\":\"queued\"}]}",
+        .in_progress = "{\"total_count\":2,\"workflow_runs\":[{\"id\":12,\"status\":\"in_progress\"},{\"id\":11}]}",
+        .jobs = &.{
+            .{ .run = 11, .body =
+            \\{"total_count":1,"jobs":[{"id":101,"name":"Tests (x86_64)","status":"queued",
+            \\  "labels":["self-hosted","pre-prod","x86_64"]}]}
+            },
+            .{ .run = 12, .body =
+            \\{"total_count":3,"jobs":[
+            \\  {"id":121,"name":"QA","status":"completed","labels":["self-hosted","qa","x86_64"]},
+            \\  {"id":122,"name":"QA again","status":"queued","labels":["self-hosted","QA","x86_64","root"]},
+            \\  {"id":123,"name":"Tests (arm64)","status":"queued","labels":["self-hosted","pre-prod","arm64"]}]}
+            },
+        },
+    };
+}
+
+fn testConfig(arena: Allocator, server: *const testserver.Server, s: *Settings) !Config {
+    var url_buf: [64]u8 = undefined;
+    s.api = try arena.dupe(u8, server.url(&url_buf, "127.0.0.1", ""));
+    return .{ .gh_token = "t", .scope = .{ .repo = .{ .owner = "o", .name = "r" } }, .github_api = s.api };
+}
+
+test "the queue from GitHub: queued and in-progress runs, each run once, their queued jobs" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var server: testserver.Server = undefined;
+    try server.start();
+    defer server.stop();
+    fakeActions(&server);
+    var s: Settings = .{ .token = "t", .owner = "o", .repo = "r", .rules_file = "" };
+    const cfg = try testConfig(a.allocator(), &server, &s);
+    var refusal: jitconfig.Refusal = .{};
+    const q = try queuedJobs(a.allocator(), testing.io, &cfg, &s, &refusal);
+    // Two lists of runs and the jobs of runs 11 and 12: 4 calls, run 11 not asked twice.
+    try testing.expectEqual(@as(u32, 4), q.calls);
+    try testing.expectEqual(@as(u32, 4), server.actions_calls.load(.acquire));
+    try testing.expectEqual(@as(usize, 3), q.jobs.len);
+    try testing.expectEqual(@as(u64, 101), q.jobs[0].id);
+    try testing.expectEqual(@as(u64, 122), q.jobs[1].id);
+    try testing.expectEqualStrings("QA again", q.jobs[1].name);
+    try testing.expectEqual(@as(u64, 12), q.jobs[1].run_id);
+    // Runs past `max_runs` are left for later.
+    s.max_runs = 1;
+    const one = try queuedJobs(a.allocator(), testing.io, &cfg, &s, &refusal);
+    try testing.expectEqual(@as(u32, 3), one.calls);
+    try testing.expectEqual(@as(usize, 1), one.jobs.len);
+}
+
+test "a poll against GitHub starts the machines its queued jobs ask for, once each" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var server: testserver.Server = undefined;
+    try server.start();
+    defer server.stop();
+    fakeActions(&server);
+    var r: Rig = undefined;
+    try r.init(cowbird_rules);
+    defer r.deinit();
+    const cfg = try testConfig(a.allocator(), &server, &r.settings);
+    try testing.expectEqual(loop.Exit.done, try watch(testing.allocator, testing.io, &cfg, &r.scaler, true));
+    try testing.expectEqual(@as(usize, 2), r.launched().len);
+    try testing.expectEqualStrings("sudo multipass start zr-test", r.launched()[0]);
+    try testing.expectEqualStrings("sudo multipass start zr-qa", r.launched()[1]);
+    try testing.expect(std.mem.indexOf(u8, r.out.written(), "job=122 job_name=\"QA again\"") != null);
+}
+
+test "GitHub's rate limit is waited out, and a refused token stops the scaler with the hint" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var server: testserver.Server = undefined;
+    try server.start();
+    defer server.stop();
+    fakeActions(&server);
+    var r: Rig = undefined;
+    try r.init(cowbird_rules);
+    defer r.deinit();
+    const cfg = try testConfig(a.allocator(), &server, &r.settings);
+
+    // Spent: said, with the wait, and nothing started on a poll that saw nothing.
+    server.actions.limited = 1;
+    try testing.expectEqual(loop.Exit.done, try watch(testing.allocator, testing.io, &cfg, &r.scaler, true));
+    try testing.expect(std.mem.indexOf(u8, r.out.written(), "warn: kind=github_rate_limited what=scale http=403") != null);
+    try testing.expectEqual(@as(usize, 0), r.launched().len);
+
+    // Refused: the scaler stops with exit 2, which systemd does not restart, saying what the
+    // token needs.
+    server.actions.refuse = true;
+    try testing.expectEqual(loop.Exit.github, try watch(testing.allocator, testing.io, &cfg, &r.scaler, true));
+    try testing.expect(std.mem.indexOf(u8, r.out.written(), "error: kind=github_refused http=403") != null);
+    try testing.expect(std.mem.indexOf(u8, r.out.written(), "Actions: read") != null);
+    try testing.expectEqual(@as(usize, 0), r.launched().len);
+}
+
+test "the shell launcher runs the command, says how it ended, and kills one past its timeout" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var sh: Shell = .{ .io = testing.io, .environ = &env, .timeout_ms = 60_000 };
+    var ok: Command = .{ .text = "true" };
+    var bad: Command = .{ .text = "exit 3" };
+    var missing: Command = .{ .text = "/nonexistent/zr-scale-command" };
+    for ([_]*Command{ &ok, &bad, &missing }) |c| {
+        sh.launch(c);
+        c.future.?.await(testing.io);
+        try testing.expect(c.done.load(.acquire));
+    }
+    try testing.expect(ok.outcome.ok());
+    try testing.expectEqual(Outcome{ .exited = 3 }, bad.outcome);
+    try testing.expectEqual(Outcome{ .exited = 127 }, missing.outcome);
+    // A command that would run for a minute, and what it started, killed at the timeout.
+    sh.timeout_ms = 100;
+    var slow: Command = .{ .text = "sleep 60 & sleep 60" };
+    sh.launch(&slow);
+    slow.future.?.await(testing.io);
+    try testing.expectEqual(Outcome.timed_out, slow.outcome);
+}

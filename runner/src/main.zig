@@ -30,6 +30,7 @@ const gitea_poller = @import("gitea/poller.zig");
 const app = @import("github/app.zig");
 const build_version = @import("version.zig");
 const logfmt = @import("logfmt.zig");
+const scale = @import("scale.zig");
 
 /// Warnings and errors in one format (`logfmt`).
 pub const std_options: std.Options = .{ .logFn = logfmt.logFn };
@@ -123,6 +124,7 @@ comptime {
     _ = @import("loop/exchange.zig");
     _ = @import("loop/upload.zig");
     _ = @import("loop/idle.zig");
+    _ = @import("scale.zig");
     _ = @import("logfmt.zig");
     _ = @import("timefmt.zig");
     _ = @import("expr.zig");
@@ -168,6 +170,16 @@ pub fn main(process_init: std.process.Init) !u8 {
     if (args.len >= 3 and std.mem.eql(u8, args[1], nft.command)) return nft.main(args[2..]);
     if (args.len >= 2 and std.mem.eql(u8, args[1], key_diff.command)) return keyDiff(arena, init, args[2..]);
     if (try printVersionIfAsked(io, args)) return @backingInt(Exit.done);
+    // `zig-runner scale`: the poller that starts runner machines when jobs wait for them
+    // (`scale.zig`), on the host the machines live on. None of the runner's settings apply.
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "scale")) {
+        installStopSignals();
+        defer net_client.deinit();
+        var out_buf: [4096]u8 = undefined;
+        var out_w: std.Io.File.Writer = .initStreaming(.stdout(), io, &out_buf);
+        defer out_w.interface.flush() catch |e| std.log.debug("scale: stdout: {t}", .{e});
+        return scale.main(init, args[2..], &out_w.interface);
+    }
     if (try printProvisionIfAsked(io, args)) return @backingInt(Exit.done);
 
     var cfg = Config.load(init.environ_map, args) catch |e| {
