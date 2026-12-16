@@ -449,10 +449,14 @@ session without its uuid header gets a 400.
   the job's scratch directory and unpacked as the classic `/build`'s is, then built by
   `dockerfile.zig` through the same `Builder` as `POST /build`. Each `RUN` becomes a vertex in
   `Control/Status`, its output that vertex's logs.
-- **The export.** The `moby` exporter's `name` (the tags, per job as always), `push=true` and
-  `unpack=true`. A push goes through stage 3's client with the session's `Auth/Credentials`.
-  The answer has `containerimage.digest`, `containerimage.config.digest`, `image.name` and, for a
-  push, `containerimage.descriptor`: what buildx writes to `--iidfile` and `--metadata-file`.
+- **The export.** The `moby` exporter's `name` (the tags, per job as always), `push=true`,
+  `unpack` (`false`, which buildx 0.31 and later ask of a push, saves nothing here: the image is
+  the job's either way) and `prefer-image-digest` (buildx's own, from 0.36 for this exporter: it
+  then drops `containerimage.config.digest` from what it writes, and names the image by
+  `containerimage.digest`, which is its ID here, or what a push sent). A push goes through stage
+  3's client with the session's `Auth/Credentials`. The answer has `containerimage.digest`,
+  `containerimage.config.digest`, `image.name` and, for a push, `containerimage.descriptor`: what
+  buildx writes to `--iidfile` and `--metadata-file`.
 - **Provenance**, as BuildKit's `mode=min` makes it (buildx's default, `mode=min,inline-only=true`):
   an SLSA v0.2 predicate with the builder id, `buildType` `https://mobyproject.org/buildkit@v1`,
   the materials (each base image's `pkg:docker/...` purl and its digest), the invocation (the
@@ -498,6 +502,7 @@ containers.
 | Request | The runner's answer |
 |---|---|
 | `POST /images/create` of `moby/buildkit` | a pull stream saying it is not pulled: nothing runs it |
+| `GET /images/moby/buildkit:<tag>/json` after that pull | an image of no layers, labelled as the builder is, with an ID of its name's and no `Descriptor` (as Docker's classic store has none, so buildx 0.36 and later, which inspect it before they make the builder, verify nothing); before the pull, `404` |
 | the GPU probe's create and start | `201`, then Docker's own `500 could not select device driver "" with capabilities: [[gpu]]`, as on a machine with no GPU |
 | `POST /containers/create?name=buildx_buildkit_*` | `201`, recorded, if it is what buildx sends: image `moby/buildkit`, its own state volume at `/var/lib/buildkit`, a privileged bridge or host network, the restart policy, buildkitd flags that only allow entitlements or ask for debug; anything else (binds, devices, env, limits, other mounts or flags) `501` naming it |
 | `PUT /containers/<builder>/archive?path=/etc` | `200` for a config that sets nothing (directories, blank or comment-only files, as buildx copies with no config given); a setting is `501` naming its file (`buildkitd-config`, `buildkitd-config-inline`) |
@@ -522,8 +527,10 @@ containers.
 `prune`, `--output type=oci,dest=...` and `type=docker,dest=...` were not tried against real buildx
 (they go the same way as `--load`, the tar written by the CLI), `docker load` of any tar but a
 build's own, and the `image` exporter without a push (`--output type=image`). The pulled
-`moby/buildkit` is no image of the job's: `docker image inspect moby/buildkit` finds nothing. The
-loaded image's ID is the runner's own; buildx reports the layout's manifest digest.
+`moby/buildkit` is no image of the job's: only its inspect answers, after the pull; `docker
+images` does not list it and nothing runs it. The loaded image's ID is the runner's own; buildx
+reports the layout's manifest digest. Tried against buildx 0.30.1 (Docker 29.1.3) and 0.39.1
+(GitHub's hosted images of 2026-12).
 
 **Not covered yet:** credentials for a private base image in a buildx build (the session's
 `Auth/FetchToken` is not called), `--secret` and `--ssh` mounts, the history API without

@@ -2280,9 +2280,10 @@ fn serveHandoff(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Hando
 // --- buildx's docker-container builder, stood in for (stage 5b, `api_buildx.zig`) ---
 
 /// What buildx's docker-container builder gets of an entry the job's own images and containers
-/// have too: its pull of moby/buildkit (answered, nothing pulled), its GPU probe (whose start is
-/// Docker's "no GPU"), and its `buildx_buildkit_*` container (inspect, start, stop, removal, its
-/// execs and its config's copy). Null for a request that is not the builder's.
+/// have too: its pull of moby/buildkit (answered, nothing pulled, the pull remembered) and that
+/// image's inspect after it, its GPU probe (whose start is Docker's "no GPU"), and its
+/// `buildx_buildkit_*` container (inspect, start, stop, removal, its execs and its config's copy).
+/// Null for a request that is not the builder's.
 fn standIn(a: Allocator, s: *Server, r: Route, method: []const u8, path: []const u8, name: []const u8, query: []const u8) !?Answer {
     const st = &s.builders;
     switch (r) {
@@ -2291,11 +2292,26 @@ fn standIn(a: Allocator, s: *Server, r: Route, method: []const u8, path: []const
             const tag = (try queryParam(a, query, "tag")) orelse "";
             const sep: []const u8 = if (tag.len == 0) "" else if (std.mem.startsWith(u8, tag, "sha256:")) "@" else ":";
             const ref = try std.mem.concat(a, u8, &.{ from, sep, tag });
-            if (!api_buildx.isBuildkitImage(ref)) return null;
+            var buf: [400]u8 = undefined;
+            const key = api_buildx.pullKey(&buf, ref) orelse return null;
+            st.lock(s.io);
+            st.pull(key);
+            st.unlock(s.io);
             return .{ .status = 200, .body = try std.mem.concat(a, u8, &.{
                 try jsonLine(a, .{ .status = "Pulling from moby/buildkit", .id = if (tag.len > 0) tag else "latest" }),
                 try jsonLine(a, .{ .status = "Not pulled: zig-runner stands in for moby/buildkit, buildx's builder, and runs none" }),
             }) };
+        },
+        // Its inspect after that pull: buildx 0.36 and later read it before they make the builder.
+        // (`GET /images/json`, the list, is an entry of its own, matched first.)
+        .image_inspect => {
+            var buf: [400]u8 = undefined;
+            const key = api_buildx.pullKey(&buf, name) orelse return null;
+            st.lock(s.io);
+            const pulled = st.pulled(key);
+            st.unlock(s.io);
+            if (!pulled) return null;
+            return .{ .status = 200, .body = try standInImageJson(a, key) };
         },
         .container_start, .container_attach, .container_wait, .container_kill, .container_stop, .container_logs, .container_inspect, .container_remove, .container_exec, .container_archive => {},
         else => return null,
@@ -2325,6 +2341,33 @@ fn standIn(a: Allocator, s: *Server, r: Route, method: []const u8, path: []const
             try cleanText(a, method, 16), try cleanText(a, path, 200),
         })),
     };
+}
+
+/// What `docker image inspect` shows of `moby/buildkit` once this job pulled it (`key`, as
+/// `api_buildx.pullKey` makes it): an image of no layers, labelled as the builder's inspect is,
+/// with an ID of its name's (no image was fetched to have one of its own). It has no `Descriptor`,
+/// as no image of Docker's classic store has: buildx verifies the builder's image by that
+/// descriptor only on the containerd store, and nothing of BuildKit's runs here to verify.
+fn standInImageJson(a: Allocator, key: []const u8) ![]const u8 {
+    var sum: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(try std.mem.concat(a, u8, &.{ "zig-runner stands in for ", key }), &sum, .{});
+    var labels: std.json.ArrayHashMap([]const u8) = .{};
+    try labels.map.put(a, api_buildx.stand_in_label, api_buildx.stand_in_text);
+    const digest = std.mem.indexOfScalar(u8, key, '@') != null;
+    return jsonLine(a, .{
+        .Id = try std.fmt.allocPrint(a, "sha256:{s}", .{&std.fmt.bytesToHex(sum, .lower)}),
+        .RepoTags = if (digest) &[_][]const u8{} else &[_][]const u8{key},
+        .RepoDigests = if (digest) &[_][]const u8{key} else &[_][]const u8{},
+        .Parent = "",
+        .Comment = "",
+        .Created = "0001-01-01T00:00:00Z",
+        .Config = .{ .Labels = labels },
+        .Architecture = archName(),
+        .Os = "linux",
+        .Size = @as(u64, 0),
+        .RootFS = .{ .Type = "layers", .Layers = &[_][]const u8{} },
+        .Metadata = .{ .LastTagTime = "0001-01-01T00:00:00Z" },
+    });
 }
 
 /// `GET /containers/{builder}/json`: what `docker inspect` of the builder's container shows, with
@@ -4117,9 +4160,26 @@ test "docker api: buildx's docker-container builder, as buildx 0.30 made it: pro
     const b = "/v1.51/containers/buildx_buildkit_zrcap0";
     // `docker buildx create --bootstrap`, in the captured order.
     try testing.expectEqual(@as(u16, 404), (try call(f.path, a, "GET", b ++ "/json")).status);
+    const image = "/v1.51/images/moby/buildkit:buildx-stable-1/json";
+    try testing.expectEqual(@as(u16, 404), (try call(f.path, a, "GET", image)).status);
     const pulled = try call(f.path, a, "POST", "/v1.51/images/create?fromImage=docker.io%2Fmoby%2Fbuildkit&tag=buildx-stable-1");
     try testing.expectEqual(@as(u16, 200), pulled.status);
     try expectContains(pulled.body, "Not pulled: zig-runner stands in for moby/buildkit");
+    // buildx 0.36 and later inspect the image after its pull, as Docker has it then: by the name
+    // it pulled, in Docker Hub's long form too, and with no descriptor, which would have buildx
+    // verify the image (the containerd store's). Another tag was not pulled.
+    for ([_][]const u8{ image, "/v1.51/images/docker.io/moby/buildkit:buildx-stable-1/json" }) |path| {
+        const got = try call(f.path, a, "GET", path);
+        try testing.expectEqual(@as(u16, 200), got.status);
+        const iv = try std.json.parseFromSliceLeaky(std.json.Value, a, got.body, .{});
+        try testing.expectEqualStrings("moby/buildkit:buildx-stable-1", iv.object.get("RepoTags").?.array.items[0].string);
+        try testing.expect(std.mem.startsWith(u8, iv.object.get("Id").?.string, "sha256:"));
+        try testing.expect(iv.object.get("Descriptor") == null);
+        try testing.expectEqualStrings(api_buildx.stand_in_text, iv.object.get("Config").?.object.get("Labels").?.object.get(api_buildx.stand_in_label).?.string);
+    }
+    try testing.expectEqual(@as(u16, 404), (try call(f.path, a, "GET", "/v1.51/images/moby/buildkit:latest/json")).status);
+    // The list is the index's, as before: its `json` is no image's name.
+    try testing.expectEqual(@as(u16, 200), (try call(f.path, a, "GET", "/v1.51/images/json")).status);
     // The GPU probe: made, and its start is Docker's answer on a machine with none.
     const probe = try createWith(f.path, a, "", api_buildx.captured_probe);
     try testing.expectEqual(@as(u16, 201), probe.status);

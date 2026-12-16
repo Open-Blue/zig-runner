@@ -13726,7 +13726,9 @@ test "native docker api: docker buildx build with the docker driver, as build-pu
         try std.fmt.allocPrint(arena, "inspect: {s} ", .{id}),
         "\"org.example.flag\":\"yes\"",
         "\"org.example.from\":\"dockerfile\"",
-        try std.fmt.allocPrint(arena, "\"containerimage.config.digest\":\"{s}\"", .{id}),
+        // The image's digest is its ID: buildx 0.36 and later name it by that alone (their
+        // prefer-image-digest drops containerimage.config.digest, the same ID here).
+        try std.fmt.allocPrint(arena, "\"containerimage.digest\":\"{s}\"", .{id}),
         "\"buildx.build.provenance\":",
         "built for bx",
         "listed: .dockerignore Dockerfile app ",
