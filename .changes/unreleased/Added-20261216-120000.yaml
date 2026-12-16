@@ -1,0 +1,3 @@
+kind: Added
+body: 'A docs-only pull request or merge group (every file Markdown under docs/, a top-level *.md, or under .changes/) skips the heavy CI jobs: a first "Changes" job in ci and release says so, the jobs are skipped by their if: (which a required check counts as passing), and the native root tests run with their steps skipped, so their four required checks still report. Workflows and Secrets, which read those files, always run (docs/CI.md, "Docs-only changes").'
+time: 2026-12-16T12:00:00.000000000-05:00

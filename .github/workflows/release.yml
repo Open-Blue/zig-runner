@@ -52,6 +52,30 @@ env:
   TRIVY_DB: mirror.gcr.io/aquasec/trivy-db:2,ghcr.io/aquasec/trivy-db:2
 
 jobs:
+  # Whether this change touches anything but docs, as ci.yml's Changes (changes.sh; docs/CI.md,
+  # "Docs-only changes"): `code` false only for a docs-only pull request or merge group, when the
+  # build checks below are skipped (a skipped job counts as passing for a required check). Empty
+  # when this job failed, and then they run. Not needed on a tag or by hand, whose jobs do not read it.
+  changes:
+    name: Changes
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # to check out the code and fetch the base
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Docs only, or code
+        id: changes
+        env:
+          # The merge group's main; the pull request's base.
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+        run: .github/scripts/changes.sh "$BASE"
+
   # A tag is released only from a commit the QA ring passed (docs/CI.md, "The QA ring"): its build,
   # every lane QA_POOL names, and the merge queue's End to end on the same commit. A failed or
   # missing verdict stops the release before anything is published; run qa.yml again on the commit
@@ -211,7 +235,10 @@ jobs:
   # `zig build`.
   binaries-check:
     name: Binaries (check)
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    needs: changes
+    if: >-
+      ${{ !cancelled() && needs.changes.outputs.code != 'false'
+      && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
     # On the pre-prod pool for this repository's own pull requests and the merge queue, once
     # PREPROD_POOL names x86_64; otherwise GitHub's runner (ci.yml's `test` says how jobs are routed).
     runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
@@ -249,7 +276,10 @@ jobs:
   # 100 s on an empty cache), and the image check need not wait for that. Both builds here at once.
   binaries-zig-build:
     name: Binaries (same as zig build)
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    needs: changes
+    if: >-
+      ${{ !cancelled() && needs.changes.outputs.code != 'false'
+      && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
     # On the pre-prod pool for this repository's own pull requests and the merge queue, once
     # PREPROD_POOL names x86_64; otherwise GitHub's runner (ci.yml's `test` says how jobs are routed).
     runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
@@ -300,14 +330,18 @@ jobs:
   # them (checked against SHA256SUMS and their provenance); a pull request's or merge group's from
   # its check; by hand, the tag's release, once the rebuild is approved. Each needed job is either
   # skipped (binaries but on a tag, binaries-check on one, rebuild but by hand) or must not have
-  # failed; by hand, the rebuild must have been approved. It only reads: pushing is
+  # failed; by hand, the rebuild must have been approved. On a pull request or merge group it needs
+  # binaries-check's binaries, so it runs only once that passed, and is skipped with it for a
+  # docs-only change (Changes), never run without them. It only reads: pushing is
   # image-publish's, after this, on a tag or by hand.
   image:
     name: Image
     needs: [qa, binaries, binaries-check, rebuild]
     if: >-
       ${{ !cancelled() && !contains(needs.*.result, 'failure')
-      && (github.event_name != 'workflow_dispatch' || needs.rebuild.result == 'success') }}
+      && (github.event_name != 'workflow_dispatch' || needs.rebuild.result == 'success')
+      && (github.event_name != 'pull_request' && github.event_name != 'merge_group'
+      || needs.binaries-check.result == 'success') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions:

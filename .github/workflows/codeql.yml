@@ -18,7 +18,15 @@ on:
   # Not in the merge queue: it is not a required check, and each pull request and each push to main
   # is analysed already, so a queue group's run took three runners the queue's required jobs were
   # waiting for. Making it required would mean adding `merge_group:` back.
+  # Not for a docs-only pull request (docs/CI.md, "Docs-only changes"): CodeQL reads none of
+  # those files, and as no check here is required, a workflow-level filter leaves nothing waiting.
+  # GitHub skips the run only when every changed file matches one of these (`*` stops at `/`), the
+  # rule changes.sh holds ci and release to.
   pull_request:
+    paths-ignore:
+      - "docs/**/*.md"
+      - "*.md"
+      - ".changes/**"
   # Weekly, as default setup did: new queries find old code.
   schedule:
     - cron: "41 6 * * 1"

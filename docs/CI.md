@@ -51,8 +51,29 @@ per architecture, "Database tests", "Release builds", "Release builds (arm64)", 
 to end", `release`'s "Binaries (check)", "Binaries (same as zig build)" and "Image", and
 `security`'s "Secrets".
 
-Every required check runs in full on every pull request and in the merge queue: there is no
-path-based skipping and no reuse of a pull request's run.
+Every required check runs in full on every pull request and in the merge queue, but for a
+docs-only change (below), and no pull request's run is reused.
+
+### Docs-only changes
+
+A pull request or merge group whose every changed file is Markdown under `docs/`
+(`docs/**/*.md`), a top-level `*.md` (README.md, CONTRIBUTING.md...) or under `.changes/` skips
+the heavy jobs. The first job of `ci` and `release`, **Changes**
+(`.github/scripts/changes.sh`), diffs the change against its base (a pull request's base, a merge
+group's `base_sha`; a rename counts both paths) and says `code=false` for docs only. The heavy
+jobs (Tests, Database tests, Release builds, End to end, Live Gitea and Forgejo, Binaries and
+Image) are then skipped by their `if:`, which a required check counts as passing. Anything else is
+code: another file, no file at all, a push to `main`, or a Changes job that failed, which leaves
+the heavy jobs running, never skipped. `codeql` skips the same files with `paths-ignore`, as
+none of its checks is required.
+
+"Native tests as root" is the exception: a matrix job skipped as a whole reports one check under
+its unexpanded name, so the four required checks named for its parts would never report and would
+hold the merge. It always runs, and its parts skip their own steps.
+
+What reads these files still runs: Workflows (changie's entries in `.changes/`) and `security`'s
+Secrets (every file) are never skipped. A check that starts reading docs must run on a docs-only
+change too: keep its job unconditional, or take its files out of the rule in `changes.sh`.
 
 "Tests (x86_64, cold)" and "Tests (arm64, cold)" run only in the merge queue, and only while their
 lane is on the pool (`PREPROD_POOL`); everywhere else they are skipped, which a required check counts as passing, so it
@@ -68,7 +89,7 @@ holds no pull request.
 | `store model` | changes to the store or its models, weekly | the store's models, with SPIN |
 | `provisioned image` | pull requests (build only), `main`, by hand | the default job image with the runner's packages installed, both architectures |
 | `security` | pull requests, weekly | gitleaks, cargo-deny and dependency review |
-| `codeql` | pull requests, `main`, weekly (not the merge queue) | CodeQL `security-extended` |
+| `codeql` | pull requests (not docs-only), `main`, weekly (not the merge queue) | CodeQL `security-extended` |
 | `analysis` | nightly; pull requests once ready, lighter | fuzzing, Valgrind, ThreadSanitizer, stress, every test with its sweeps in full (nightly) |
 | `compare` | weekly | the comparison tools against the implementations they follow |
 | `scorecard` | weekly | [OpenSSF Scorecard](https://scorecard.dev) |
