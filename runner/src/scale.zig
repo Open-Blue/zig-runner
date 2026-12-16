@@ -20,13 +20,25 @@
 //! 10 minutes. GitHub's rate limit, spent, is waited out; a network failure is said and the next
 //! poll asks again. Nothing a command does stops the scaler.
 //!
-//! The rules (`SCALE_RULES_FILE`), one a line, `#` for a comment:
+//! The rules (`SCALE_RULES_FILE`), one a line, `#` for a comment, each with a name if it is to be
+//! paused by one:
 //!
-//!     # labels = command
-//!     pre-prod, x86_64 = sudo multipass start zr-test
-//!     qa, x86_64       = sudo multipass start zr-qa
+//!     # [name:] labels = command
+//!     zr-test: pre-prod, x86_64 = sudo multipass start zr-test
+//!     zr-qa:   qa, x86_64       = sudo multipass start zr-qa
 //!
 //! Labels are matched as GitHub matches them, without regard to case.
+//!
+//! A pause, for a machine's maintenance: while a file named after a rule's name is in
+//! `SCALE_PAUSE_DIR` (`/run/zig-runner-scale`), the rule's command is not run, however many jobs
+//! wait; a file `all` pauses every rule. It is said once (`kind=scale_paused`), and once more when
+//! the file is gone (`kind=scale_resumed`). A command already running when the file comes is not
+//! stopped.
+//!
+//! A stop (SIGTERM, SIGINT) ends the commands still running before the scaler exits: their process
+//! groups get SIGTERM, and SIGKILL `Shell.grace_ms` later. SIGTERM first because a `sudo` can relay
+//! it to the command it runs as root, where a SIGKILL ends the `sudo` alone and leaves its command
+//! running.
 const std = @import("std");
 const Config = @import("config.zig").Config;
 const jitconfig = @import("github/jitconfig.zig");
@@ -53,6 +65,9 @@ pub const Settings = struct {
     /// The most runs whose jobs one poll lists, the queued ones first: a poll is at most two calls
     /// and this many more.
     max_runs: u32 = 20,
+    /// Where a file named after a rule's name pauses it, and a file `all` every rule. Only root and
+    /// the scaler's user can write there (the unit's `RuntimeDirectory=`).
+    pause_dir: []const u8 = "/run/zig-runner-scale",
 
     pub const Error = error{
         MissingGhToken,
@@ -65,8 +80,8 @@ pub const Settings = struct {
     };
 
     /// `GH_TOKEN`, `GH_SCOPE` (owner/repo), `SCALE_RULES_FILE`, and optionally `SCALE_INTERVAL`,
-    /// `SCALE_COOLDOWN` and `SCALE_COMMAND_TIMEOUT` (durations: `30s`, `5m`, `1h`, or seconds).
-    /// Values are borrowed from `environ`.
+    /// `SCALE_COOLDOWN` and `SCALE_COMMAND_TIMEOUT` (durations: `30s`, `5m`, `1h`, or seconds) and
+    /// `SCALE_PAUSE_DIR`. Values are borrowed from `environ`.
     pub fn load(environ: *const std.process.Environ.Map) Error!Settings {
         const token = nonEmpty(environ.get("GH_TOKEN")) orelse return error.MissingGhToken;
         const scope_text = nonEmpty(environ.get("GH_SCOPE")) orelse return error.MissingGhScope;
@@ -86,6 +101,7 @@ pub const Settings = struct {
         if (environ.get("SCALE_INTERVAL")) |v| s.interval_ms = try ms(v);
         if (environ.get("SCALE_COOLDOWN")) |v| s.cooldown_ms = try ms(v);
         if (environ.get("SCALE_COMMAND_TIMEOUT")) |v| s.command_timeout_ms = try ms(v);
+        if (nonEmpty(environ.get("SCALE_PAUSE_DIR"))) |v| s.pause_dir = v;
         // Twice a minute is GitHub's budget for a token's 5000 requests an hour with a few runs a
         // poll; faster spends it on nothing a machine's 30 s boot would notice.
         if (s.interval_ms < 5 * std.time.ms_per_s or s.command_timeout_ms == 0) return error.IntervalTooShort;
@@ -110,7 +126,7 @@ pub const Settings = struct {
             error.OrgScope => "GH_SCOPE is a repository, owner/repo: GitHub cannot list an " ++
                 "organization's queued jobs in one call. Run one scaler per repository.",
             error.MissingRulesFile => "SCALE_RULES_FILE is not set: the file of rules, one a line, " ++
-                "`labels = command` (deploy/zig-runner-scale.rules.example).",
+                "`[name:] labels = command` (deploy/scale.rules.example).",
             error.InvalidNumber => "SCALE_INTERVAL, SCALE_COOLDOWN and SCALE_COMMAND_TIMEOUT are " ++
                 "durations up to a day: 30s, 5m, 1h, or a number of seconds.",
             error.IntervalTooShort => "SCALE_INTERVAL is at least 5s, and SCALE_COMMAND_TIMEOUT above 0.",
@@ -125,6 +141,9 @@ pub const Rule = struct {
     command: usize,
     /// Its line in the file, for the log.
     line: usize,
+    /// What pauses it: a file of that name in `Settings.pause_dir`. Optional; `all` pauses every
+    /// rule, named or not.
+    name: ?[]const u8 = null,
 };
 
 pub const Rules = struct {
@@ -132,7 +151,24 @@ pub const Rules = struct {
     /// Each command once: rules with the same command share its state, so it is never run twice
     /// at once whichever rule asks.
     commands: []const []const u8,
+    /// Each command's name (its rules all have the same one), as `commands`.
+    names: []const ?[]const u8,
 };
+
+/// The name that pauses every rule.
+pub const pause_all = "all";
+
+/// Why `name` cannot be a rule's name (a file's name in the pause directory), or null.
+fn badName(name: []const u8) ?[]const u8 {
+    if (name.len == 0) return "an empty name before ':'";
+    if (std.mem.eql(u8, name, pause_all)) return "the name `all`, which pauses every rule";
+    if (name[0] == '.') return "a name that starts with '.'";
+    for (name) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '.' => {},
+        else => return "a name with other than letters, digits, '-', '_' and '.'",
+    };
+    return null;
+}
 
 /// Why the rules did not parse: the line, and what is wrong with it.
 pub const RuleError = struct { line: usize = 0, why: []const u8 = "" };
@@ -142,6 +178,7 @@ pub const RuleError = struct { line: usize = 0, why: []const u8 = "" };
 pub fn parseRules(arena: Allocator, text: []const u8, why: *RuleError) error{ InvalidRules, OutOfMemory }!Rules {
     var rules: std.ArrayList(Rule) = .empty;
     var commands: std.ArrayList([]const u8) = .empty;
+    var names: std.ArrayList(?[]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, text, '\n');
     var n: usize = 0;
     while (lines.next()) |raw| {
@@ -153,7 +190,16 @@ pub fn parseRules(arena: Allocator, text: []const u8, why: *RuleError) error{ In
                 break :fault "no '=' between the labels and the command";
             const command = std.mem.trim(u8, line[eq + 1 ..], " \t");
             if (command.len == 0) break :fault "no command after '='";
-            const label_text = std.mem.trim(u8, line[0..eq], " \t");
+            // `name: labels`, or `labels` alone, as before names.
+            var head = line[0..eq];
+            var name: ?[]const u8 = null;
+            if (std.mem.indexOfScalar(u8, head, ':')) |colon| {
+                const n_text = std.mem.trim(u8, head[0..colon], " \t");
+                if (badName(n_text)) |why_name| break :fault why_name;
+                name = n_text;
+                head = head[colon + 1 ..];
+            }
+            const label_text = std.mem.trim(u8, head, " \t");
             if (label_text.len == 0) break :fault "no labels before '='";
             var labels: std.ArrayList([]const u8) = .empty;
             var it = std.mem.splitScalar(u8, label_text, ',');
@@ -173,9 +219,16 @@ pub fn parseRules(arena: Allocator, text: []const u8, why: *RuleError) error{ In
                 if (std.mem.eql(u8, c, command)) break i;
             } else i: {
                 try commands.append(arena, command);
+                try names.append(arena, name);
                 break :i commands.items.len - 1;
             };
-            try rules.append(arena, .{ .labels = labels.items, .command = index, .line = n });
+            // A command's rules have one name, so the name's file pauses the command whichever of
+            // them a job matches.
+            if (!sameName(names.items[index], name)) for (rules.items) |r| if (r.command == index) {
+                break :fault try std.fmt.allocPrint(arena, "the command of line {d} under another name: " ++
+                    "the rules of a command have one name", .{r.line});
+            };
+            try rules.append(arena, .{ .labels = labels.items, .command = index, .line = n, .name = name });
             break :fault null;
         };
         if (fault) |f| {
@@ -184,10 +237,15 @@ pub fn parseRules(arena: Allocator, text: []const u8, why: *RuleError) error{ In
         }
     }
     if (rules.items.len == 0) {
-        why.* = .{ .line = 0, .why = "no rules: each line is `labels = command`" };
+        why.* = .{ .line = 0, .why = "no rules: each line is `[name:] labels = command`" };
         return error.InvalidRules;
     }
-    return .{ .rules = rules.items, .commands = commands.items };
+    return .{ .rules = rules.items, .commands = commands.items, .names = names.items };
+}
+
+fn sameName(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
 }
 
 fn sameSet(a: []const []const u8, b: []const []const u8) bool {
@@ -313,6 +371,13 @@ pub const Outcome = union(enum) {
 /// A rule's command, and what became of it.
 pub const Command = struct {
     text: []const u8,
+    /// Its rules' name: a file of this name in the pause directory pauses it.
+    name: ?[]const u8 = null,
+    /// A pause was said (`scale_paused`) and its end not yet (`scale_resumed`).
+    paused_said: bool = false,
+    /// Its process group while it runs (`Shell`), for a stop to end. Read and written by the
+    /// scaler's loop only.
+    pgid: std.posix.pid_t = 0,
     /// Launched and not yet seen to end (`Scaler.collect`): never launched again meanwhile. Read
     /// and written by the scaler's loop only.
     running: bool = false,
@@ -337,7 +402,8 @@ pub fn backoffMs(failures: u32) i64 {
 
 /// The decisions: given the queued jobs and the time, which commands to run, with `Launcher`
 /// (`Shell`, `DryRun` or a test's): a type with `launch(*Launcher, *Command) void`, which returns at
-/// once and says the command's end by `Command.outcome`, then `Command.done`.
+/// once and says the command's end by `Command.outcome`, then `Command.done`, and perhaps
+/// `stop(*Launcher, []Command) void`, which ends the commands still running when the scaler stops.
 pub fn Scaler(comptime Launcher: type) type {
     return struct {
         const Self = @This();
@@ -348,6 +414,8 @@ pub fn Scaler(comptime Launcher: type) type {
         launcher: *Launcher,
         out: *std.Io.Writer,
         dry_run: bool = false,
+        /// `pauseFile`'s path, valid until its next call.
+        pause_path: [4096]u8 = undefined,
 
         /// The first job and rule that want a command, and how many jobs do: for the log.
         const Want = struct { rule: *const Rule, job: *const Job, count: usize };
@@ -361,7 +429,7 @@ pub fn Scaler(comptime Launcher: type) type {
             out: *std.Io.Writer,
         ) !Self {
             const commands = try arena.alloc(Command, rules.commands.len);
-            for (commands, rules.commands) |*c, text| c.* = .{ .text = text };
+            for (commands, rules.commands, rules.names) |*c, text, name| c.* = .{ .text = text, .name = name };
             return .{
                 .io = io,
                 .rules = rules.rules,
@@ -374,7 +442,7 @@ pub fn Scaler(comptime Launcher: type) type {
 
         /// One poll's decisions at `now_ms`: first what the commands launched earlier did, then for
         /// each queued job the rules it matches, and each of their commands run unless it is running,
-        /// cooling down or backing off. Returns how many were launched.
+        /// cooling down, backing off or paused. Returns how many were launched.
         pub fn act(s: *Self, now_ms: i64, jobs: []const Job) u32 {
             s.collect(now_ms);
             var launched: u32 = 0;
@@ -386,8 +454,22 @@ pub fn Scaler(comptime Launcher: type) type {
                     // Each job counted once, whichever of the command's rules it matches.
                     break;
                 };
-                const want = wanted orelse continue;
+                const want = wanted orelse {
+                    // A pause said and since lifted is said too, jobs or not.
+                    if (cmd.paused_said and s.pausedBy(cmd) == null) s.resumed(cmd);
+                    continue;
+                };
                 if (cmd.running or now_ms < cmd.not_before_ms) continue;
+                if (s.pausedBy(cmd)) |file| {
+                    // Said once, not at every poll: the operator paused it and knows.
+                    if (!cmd.paused_said) s.info("scale_paused", "rule={d} name={f} jobs={d} job={d} command={f} pause_file={f}", .{
+                        want.rule.line, logfmt.q(cmd.name orelse ""), want.count, want.job.id, logfmt.q(cmd.text),
+                        logfmt.q(file),
+                    });
+                    cmd.paused_said = true;
+                    continue;
+                }
+                if (cmd.paused_said) s.resumed(cmd);
                 cmd.running = true;
                 cmd.started_ms = now_ms;
                 cmd.done.store(false, .release);
@@ -415,6 +497,7 @@ pub fn Scaler(comptime Launcher: type) type {
                 if (cmd.future) |*f| f.await(s.io);
                 cmd.future = null;
                 cmd.running = false;
+                cmd.pgid = 0;
                 const took_ms = now_ms - cmd.started_ms;
                 if (cmd.outcome.ok()) {
                     cmd.failures = 0;
@@ -433,14 +516,46 @@ pub fn Scaler(comptime Launcher: type) type {
             }
         }
 
-        /// Waits for the commands still running (`--once`), or ends them (a stop): a `multipass
+        /// Waits for the commands still running (`--once`), or ends them (a stop) with the
+        /// launcher's `stop`, before the scaler exits: a command left running would go on after
+        /// it, as a `sudo multipass start` did, racing an operator's `multipass stop`. A `multipass
         /// start` cut short leaves the VM booting; its daemon does that, not the command.
         pub fn finish(s: *Self, now_ms: i64, wait: bool) void {
+            if (!wait) {
+                var running: u32 = 0;
+                for (s.commands) |*cmd| if (cmd.running and !cmd.done.load(.acquire)) {
+                    running += 1;
+                    s.info("scale_stopping_command", "command={f}", .{logfmt.q(cmd.text)});
+                };
+                s.flush();
+                if (running > 0 and @hasDecl(Launcher, "stop")) s.launcher.stop(s.commands);
+            }
             for (s.commands) |*cmd| if (cmd.future) |*f| {
-                if (wait) f.await(s.io) else f.cancel(s.io);
+                // One the stop could not end (nothing should be left) is cancelled: killed.
+                if (wait or cmd.done.load(.acquire)) f.await(s.io) else f.cancel(s.io);
             };
             s.collect(now_ms);
             s.flush();
+        }
+
+        /// The file in the pause directory that pauses `cmd` (`all`, or its name), or null.
+        pub fn pausedBy(s: *Self, cmd: *const Command) ?[]const u8 {
+            if (s.pauseFile(pause_all)) |f| return f;
+            if (cmd.name) |n| if (s.pauseFile(n)) |f| return f;
+            return null;
+        }
+
+        /// `pause_dir/name` when it exists. Anything but a file there (none, or a directory that
+        /// cannot be read) pauses nothing: a pause is a file an operator made.
+        fn pauseFile(s: *Self, name: []const u8) ?[]const u8 {
+            const path = std.fmt.bufPrint(&s.pause_path, "{s}/{s}", .{ s.settings.pause_dir, name }) catch return null;
+            std.Io.Dir.cwd().access(s.io, path, .{}) catch return null;
+            return path;
+        }
+
+        fn resumed(s: *Self, cmd: *Command) void {
+            cmd.paused_said = false;
+            s.info("scale_resumed", "name={f} command={f}", .{ logfmt.q(cmd.name orelse ""), logfmt.q(cmd.text) });
         }
 
         /// A line in the log: `info: kind=<kind> <pairs>`, as `logfmt.info` writes one. One that cannot
@@ -472,38 +587,53 @@ const Labels = struct {
 };
 
 /// Runs a command with `/bin/sh -c` in a task of its own, in a process group of its own (so a
-/// timeout kills what it started too), with the scaler's environment less its token.
+/// timeout or a stop ends what it started too), with the scaler's environment less its token.
 pub const Shell = struct {
     io: std.Io,
     environ: *const std.process.Environ.Map,
     timeout_ms: i64,
+    /// Between the SIGTERM that asks a command's group to end (past its timeout, or at a stop) and
+    /// the SIGKILL. Under the unit's `TimeoutStopSec=`.
+    grace_ms: i64 = 10 * std.time.ms_per_s,
 
+    /// Spawns the command now, so that its process group is known (`Command.pgid`) as soon as
+    /// this returns, and waits for it in a task.
     pub fn launch(sh: *Shell, cmd: *Command) void {
-        cmd.future = sh.io.concurrent(run, .{ sh, cmd }) catch |e| {
+        const child = std.process.spawn(sh.io, .{
+            .argv = &.{ "/bin/sh", "-c", cmd.text },
+            .environ_map = sh.environ,
+            .stdin = .ignore,
+            .pgid = 0,
+        }) catch |e| {
+            cmd.outcome = .{ .failed = e };
+            cmd.done.store(true, .release);
+            return;
+        };
+        cmd.pgid = child.id.?;
+        cmd.future = sh.io.concurrent(run, .{ sh, cmd, child }) catch |e| {
+            var c = child;
+            signalGroup(cmd.pgid, .KILL);
+            c.kill(sh.io);
             cmd.outcome = .{ .failed = e };
             cmd.done.store(true, .release);
             return;
         };
     }
 
-    fn run(sh: *Shell, cmd: *Command) void {
-        cmd.outcome = sh.exec(cmd.text);
+    fn run(sh: *Shell, cmd: *Command, spawned: std.process.Child) void {
+        var child = spawned;
+        cmd.outcome = sh.wait(&child, cmd.text);
         cmd.done.store(true, .release);
     }
 
-    fn exec(sh: *Shell, text: []const u8) Outcome {
+    fn wait(sh: *Shell, child: *std.process.Child, text: []const u8) Outcome {
         const io = sh.io;
-        var child = std.process.spawn(io, .{
-            .argv = &.{ "/bin/sh", "-c", text },
-            .environ_map = sh.environ,
-            .stdin = .ignore,
-            .pgid = 0,
-        }) catch |e| return .{ .failed = e };
         const pid = child.id.?;
         const Ended = union(enum) { exited: std.process.Child.WaitError!std.process.Child.Term, timeout: void };
         var buf: [2]Ended = undefined;
         var sel: std.Io.Select(Ended) = .init(io, &buf);
-        sel.concurrent(.exited, std.process.Child.wait, .{ &child, io }) catch |e| {
+        sel.concurrent(.exited, std.process.Child.wait, .{ child, io }) catch |e| {
+            signalGroup(pid, .KILL);
             child.kill(io);
             return .{ .failed = e };
         };
@@ -512,18 +642,20 @@ pub const Shell = struct {
         var timed_out = false;
         const term = while (true) {
             const first = sel.await() catch {
-                // The scaler is stopping: the command's group is ended with it.
-                killGroup(pid);
+                // Cancelled (a stop the launcher's `stop` did not end): killed.
+                signalGroup(pid, .KILL);
                 while (sel.cancel()) |_| {}
                 if (child.id != null) child.kill(io);
                 return .{ .failed = error.Canceled };
             };
             switch (first) {
                 .exited => |r| break r,
-                .timeout => {
+                .timeout => if (!timed_out) {
+                    // Past its time: asked to end, then killed after the grace.
                     timed_out = true;
-                    killGroup(pid);
-                },
+                    signalGroup(pid, .TERM);
+                    sel.concurrent(.timeout, sleepMs, .{ io, sh.grace_ms }) catch signalGroup(pid, .KILL);
+                } else signalGroup(pid, .KILL),
             }
         };
         while (sel.cancel()) |_| {}
@@ -537,14 +669,59 @@ pub const Shell = struct {
         };
     }
 
+    /// Ends the commands still running, the scaler stopping: SIGTERM to each one's process group,
+    /// then, for a group not gone within `grace_ms`, SIGKILL, and returns once every group is gone
+    /// (or a short while after the SIGKILL: a process of the group that runs as root, which the
+    /// scaler's user cannot signal, stays).
+    ///
+    /// SIGTERM first, and to the group, because a rule's `sudo` runs its command as root, perhaps
+    /// in a session of its own (sudo's `use_pty`): the scaler's user can signal the `sudo`, which
+    /// relays a SIGTERM to the command, but a SIGKILL ends the `sudo` alone and leaves the command
+    /// running.
+    pub fn stop(sh: *Shell, commands: []Command) void {
+        var any = false;
+        for (commands) |*c| if (alive(c)) {
+            signalGroup(c.pgid, .TERM);
+            any = true;
+        };
+        if (!any or sh.waitGone(commands, sh.grace_ms)) return;
+        for (commands) |*c| if (alive(c)) signalGroup(c.pgid, .KILL);
+        _ = sh.waitGone(commands, 2 * std.time.ms_per_s);
+    }
+
+    /// Whether `c` runs, or has left something of its group running.
+    fn alive(c: *const Command) bool {
+        return c.running and c.pgid > 0 and (!c.done.load(.acquire) or groupAlive(c.pgid));
+    }
+
+    /// Waits up to `ms` for every command's group to be gone: whether they are.
+    fn waitGone(sh: *Shell, commands: []Command, ms: i64) bool {
+        const step = 20;
+        var waited: i64 = 0;
+        while (true) : (waited += step) {
+            const gone = for (commands) |*c| {
+                if (alive(c)) break false;
+            } else true;
+            if (gone or waited >= ms) return gone;
+            sh.io.sleep(.fromMilliseconds(step), .awake) catch return false;
+        }
+    }
+
     fn sleepMs(io: std.Io, ms: i64) void {
         io.sleep(.fromMilliseconds(ms), .awake) catch return;
     }
-
-    fn killGroup(pid: std.posix.pid_t) void {
-        std.posix.kill(-pid, .KILL) catch |e| std.log.debug("scale: kill: {t}", .{e});
-    }
 };
+
+fn signalGroup(pgid: std.posix.pid_t, sig: std.posix.SIG) void {
+    std.posix.kill(-pgid, sig) catch |e| std.log.debug("scale: kill {t}: {t}", .{ sig, e });
+}
+
+/// Whether any process of the group is left: one the scaler's user cannot signal (root's)
+/// counts.
+fn groupAlive(pgid: std.posix.pid_t) bool {
+    std.posix.kill(-pgid, @fromBackingInt(@intCast(0))) catch |e| return e != error.ProcessNotFound;
+    return true;
+}
 
 /// A launcher that runs nothing and says the command worked (`--dry-run`).
 const DryRun = struct {
@@ -554,8 +731,9 @@ const DryRun = struct {
     }
 };
 
-/// `zig-runner scale [--once] [--dry-run]`: the scaler, until a stop signal (`--once`: one poll,
-/// and its commands waited for). `--dry-run` says what it would start and starts nothing.
+/// `zig-runner scale [--once] [--dry-run]`: the scaler, until a stop signal, which ends the
+/// commands still running (`Shell.stop`) before it exits (`--once`: one poll, and its commands
+/// waited for). `--dry-run` says what it would start and starts nothing.
 pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) !u8 {
     const arena = init.arena.allocator();
     const io = init.io;
@@ -599,12 +777,12 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Wri
         .scope = .{ .repo = .{ .owner = settings.owner, .name = settings.repo } },
         .github_api = settings.api,
     };
-    for (rules.rules) |r| try out.print("info: kind=scale_rule line={d} labels={f} command={f}\n", .{
-        r.line, Labels{ .items = r.labels }, logfmt.q(rules.commands[r.command]),
+    for (rules.rules) |r| try out.print("info: kind=scale_rule line={d} name={f} labels={f} command={f}\n", .{
+        r.line, logfmt.q(r.name orelse ""), Labels{ .items = r.labels }, logfmt.q(rules.commands[r.command]),
     });
-    try out.print("info: kind=scale_watching repo={s}/{s} interval_s={d} cooldown_s={d}\n", .{
-        settings.owner,                                     settings.repo, @divTrunc(settings.interval_ms, std.time.ms_per_s),
-        @divTrunc(settings.cooldown_ms, std.time.ms_per_s),
+    try out.print("info: kind=scale_watching repo={s}/{s} interval_s={d} cooldown_s={d} pause_dir={f}\n", .{
+        settings.owner,                                     settings.repo,                @divTrunc(settings.interval_ms, std.time.ms_per_s),
+        @divTrunc(settings.cooldown_ms, std.time.ms_per_s), logfmt.q(settings.pause_dir),
     });
     try out.flush();
     const code = if (dry_run)
@@ -703,6 +881,8 @@ const FakeLaunch = struct {
     /// Ends each command at once with this; null leaves it running until `end`.
     outcome: ?Outcome = .{ .exited = 0 },
     pending: std.ArrayList(*Command) = .empty,
+    /// How many times the scaler asked it to end its running commands.
+    stops: u32 = 0,
 
     fn launch(f: *FakeLaunch, cmd: *Command) void {
         f.launched.append(testing.allocator, cmd.text) catch @panic("oom");
@@ -718,6 +898,12 @@ const FakeLaunch = struct {
             cmd.done.store(true, .release);
         }
         f.pending.clearRetainingCapacity();
+    }
+
+    /// A stop ends what still runs, as a SIGTERM would.
+    pub fn stop(f: *FakeLaunch, _: []Command) void {
+        f.stops += 1;
+        f.end(.{ .signalled = 15 });
     }
 
     fn deinit(f: *FakeLaunch) void {
@@ -758,6 +944,33 @@ test "rules: labels and a command a line, comments and blank lines skipped, labe
     try testing.expectEqualStrings("FOO=1 start", eq.commands[0]);
 }
 
+test "rules: a name before the labels, optional; the old lines still parse" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var why: RuleError = .{};
+    const r = try parseRules(a.allocator(),
+        \\zr-test: pre-prod, x86_64 = sudo multipass start zr-test
+        \\zr-test : root,x86_64 = sudo multipass start zr-test
+        \\qa, x86_64 = sudo multipass start zr-qa
+        \\vm.2_b: arm64 = FOO=a:b start
+    , &why);
+    try testing.expectEqual(@as(usize, 4), r.rules.len);
+    try testing.expectEqualStrings("zr-test", r.rules[0].name.?);
+    try testing.expectEqualStrings("pre-prod", r.rules[0].labels[0]);
+    try testing.expectEqualStrings("x86_64", r.rules[0].labels[1]);
+    try testing.expectEqualStrings("sudo multipass start zr-test", r.commands[r.rules[0].command]);
+    try testing.expectEqualStrings("zr-test", r.rules[1].name.?);
+    try testing.expectEqual(r.rules[0].command, r.rules[1].command);
+    // No name: as before names.
+    try testing.expectEqual(@as(?[]const u8, null), r.rules[2].name);
+    try testing.expectEqualStrings("qa", r.rules[2].labels[0]);
+    try testing.expectEqualStrings("vm.2_b", r.rules[3].name.?);
+    try testing.expectEqualStrings("FOO=a:b start", r.commands[r.rules[3].command]);
+    try testing.expectEqual(@as(usize, 3), r.commands.len);
+    try testing.expectEqualStrings("zr-test", r.names[0].?);
+    try testing.expectEqual(@as(?[]const u8, null), r.names[1]);
+}
+
 test "rules that do not parse are refused at startup, saying the line and why" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
@@ -771,6 +984,13 @@ test "rules that do not parse are refused at startup, saying the line and why" {
         .{ .text = "qa,QA = start", .line = 1, .why = "a label twice" },
         .{ .text = "a,b = start x\nB, A = start y", .line = 2, .why = "the same labels as line 1" },
         .{ .text = "# nothing\n\n", .line = 0, .why = "no rules" },
+        .{ .text = ": qa = start", .line = 1, .why = "an empty name" },
+        .{ .text = "all: qa = start", .line = 1, .why = "the name `all`" },
+        .{ .text = ".hidden: qa = start", .line = 1, .why = "starts with '.'" },
+        .{ .text = "zr/test: qa = start", .line = 1, .why = "a name with other than" },
+        .{ .text = "zr-test: = start", .line = 1, .why = "no labels" },
+        .{ .text = "a: qa = start x\nb: root = start x", .line = 2, .why = "the command of line 1 under another name" },
+        .{ .text = "a: qa = start x\nroot = start x", .line = 2, .why = "the command of line 1 under another name" },
     };
     for (cases) |c| {
         var why: RuleError = .{};
@@ -820,8 +1040,10 @@ const Rig = struct {
     arena: std.heap.ArenaAllocator,
     out: std.Io.Writer.Allocating,
     fake: FakeLaunch = .{},
-    settings: Settings = .{ .token = "t", .owner = "o", .repo = "r", .rules_file = "" },
+    /// No pause directory unless a test makes one (`pauseDir`).
+    settings: Settings = .{ .token = "t", .owner = "o", .repo = "r", .rules_file = "", .pause_dir = "/nonexistent/zr-scale-pause" },
     scaler: Scaler(FakeLaunch) = undefined,
+    tmp: ?std.testing.TmpDir = null,
 
     fn init(r: *Rig, text: []const u8) !void {
         r.* = .{ .arena = .init(testing.allocator), .out = .init(testing.allocator) };
@@ -830,7 +1052,26 @@ const Rig = struct {
         r.scaler = try Scaler(FakeLaunch).init(r.arena.allocator(), testing.io, rules, &r.settings, &r.fake, &r.out.writer);
     }
 
+    /// A pause directory of the test's own.
+    fn pauseDir(r: *Rig) !void {
+        r.tmp = std.testing.tmpDir(.{});
+        r.settings.pause_dir = try r.tmp.?.dir.realPathFileAlloc(testing.io, ".", r.arena.allocator());
+    }
+
+    fn pause(r: *Rig, name: []const u8) !void {
+        try r.tmp.?.dir.writeFile(testing.io, .{ .sub_path = name, .data = "" });
+    }
+
+    fn unpause(r: *Rig, name: []const u8) !void {
+        try r.tmp.?.dir.deleteFile(testing.io, name);
+    }
+
+    fn count(r: *Rig, needle: []const u8) usize {
+        return std.mem.count(u8, r.out.written(), needle);
+    }
+
     fn deinit(r: *Rig) void {
+        if (r.tmp) |*t| t.cleanup();
         r.fake.deinit();
         r.out.deinit();
         r.arena.deinit();
@@ -932,6 +1173,94 @@ test "a failing command is said and tried again later, waiting longer after each
     try testing.expectEqual(@as(u32, 1), r.scaler.act(214_000 + backoffMs(4), &queued));
     r.scaler.collect(214_000 + backoffMs(4) + 1);
     try testing.expectEqual(@as(u32, 0), r.scaler.commands[0].failures);
+}
+
+const named_rules =
+    \\zr-test: pre-prod, x86_64 = sudo multipass start zr-test
+    \\zr-qa:   qa, x86_64       = sudo multipass start zr-qa
+    \\root, x86_64              = start-root-vm
+;
+
+test "a paused rule runs nothing however many jobs wait, said once; unpaused, it runs again" {
+    var r: Rig = undefined;
+    try r.init(named_rules);
+    defer r.deinit();
+    try r.pauseDir();
+    const preprod = [_]Job{queuedJob(1, &.{ "self-hosted", "pre-prod", "x86_64" })};
+    const both = [_]Job{ preprod[0], queuedJob(2, &.{ "self-hosted", "qa", "x86_64" }) };
+
+    try r.pause("zr-test");
+    // Poll after poll: zr-test's start is not run, and the pause is said at the first only; zr-qa,
+    // not paused, starts.
+    try testing.expectEqual(@as(u32, 1), r.scaler.act(0, &both));
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(30_000, &preprod));
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(60_000, &preprod));
+    try testing.expectEqual(@as(usize, 1), r.launched().len);
+    try testing.expectEqualStrings("sudo multipass start zr-qa", r.launched()[0]);
+    try testing.expectEqual(@as(usize, 1), r.count("kind=scale_paused"));
+    var file_buf: [4200]u8 = undefined;
+    const said = try std.fmt.bufPrint(&file_buf, "info: kind=scale_paused rule=1 name=zr-test jobs=1 job=1 " ++
+        "command=\"sudo multipass start zr-test\" pause_file={s}/zr-test", .{r.settings.pause_dir});
+    try testing.expect(std.mem.indexOf(u8, r.out.written(), said) != null);
+    // No jobs while paused: nothing said.
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(90_000, &.{}));
+    try testing.expectEqual(@as(usize, 1), r.count("kind=scale_paused"));
+
+    // Unpaused: the next poll with a job starts the machine, and says the pause ended.
+    try r.unpause("zr-test");
+    try testing.expectEqual(@as(u32, 1), r.scaler.act(120_000, &preprod));
+    try testing.expectEqualStrings("sudo multipass start zr-test", r.launched()[1]);
+    try testing.expectEqual(@as(usize, 1), r.count("kind=scale_resumed name=zr-test"));
+
+    // Paused again: said again, once.
+    try r.pause("zr-test");
+    r.scaler.collect(121_000);
+    r.scaler.commands[0].not_before_ms = 0;
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(150_000, &preprod));
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(180_000, &preprod));
+    try testing.expectEqual(@as(usize, 2), r.count("kind=scale_paused"));
+    // A pause lifted while no job waits is said at the next poll, jobs or not.
+    try r.unpause("zr-test");
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(210_000, &.{}));
+    try testing.expectEqual(@as(usize, 2), r.count("kind=scale_resumed"));
+}
+
+test "a file `all` pauses every rule, named or not" {
+    var r: Rig = undefined;
+    try r.init(named_rules);
+    defer r.deinit();
+    try r.pauseDir();
+    const jobs = [_]Job{
+        queuedJob(1, &.{ "self-hosted", "pre-prod", "x86_64" }),
+        queuedJob(2, &.{ "self-hosted", "qa", "x86_64" }),
+        queuedJob(3, &.{ "self-hosted", "root", "x86_64" }),
+    };
+    try r.pause("all");
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(0, &jobs));
+    try testing.expectEqual(@as(u32, 0), r.scaler.act(30_000, &jobs));
+    try testing.expectEqual(@as(usize, 0), r.launched().len);
+    // Said once for each, the file `all` named.
+    try testing.expectEqual(@as(usize, 3), r.count("kind=scale_paused"));
+    try testing.expectEqual(@as(usize, 3), r.count("/all\n"));
+    try r.unpause("all");
+    try testing.expectEqual(@as(u32, 3), r.scaler.act(60_000, &jobs));
+    try testing.expectEqual(@as(usize, 3), r.count("kind=scale_resumed"));
+}
+
+test "a stop ends the commands still running before the scaler exits" {
+    var r: Rig = undefined;
+    try r.init(cowbird_rules);
+    defer r.deinit();
+    r.fake.outcome = null;
+    try testing.expectEqual(@as(u32, 1), r.scaler.act(0, &.{queuedJob(1, &.{ "pre-prod", "x86_64" })}));
+    // `--once` waits for them (its test ends them first); a stop asks the launcher to end them.
+    r.scaler.finish(1000, false);
+    try testing.expectEqual(@as(u32, 1), r.fake.stops);
+    try testing.expect(!r.scaler.commands[0].running);
+    try testing.expect(std.mem.indexOf(u8, r.out.written(), "kind=scale_stopping_command command=\"sudo multipass start zr-test\"") != null);
+    // Nothing running: the launcher is not asked.
+    r.scaler.finish(2000, false);
+    try testing.expectEqual(@as(u32, 1), r.fake.stops);
 }
 
 test "backoffMs: 30 s doubling up to 10 minutes" {
@@ -1065,4 +1394,61 @@ test "the shell launcher runs the command, says how it ended, and kills one past
     sh.launch(&slow);
     slow.future.?.await(testing.io);
     try testing.expectEqual(Outcome.timed_out, slow.outcome);
+}
+
+/// A scaler that runs `command` with the real shell launcher for a queued pre-prod job, and stops
+/// as `watch` does when a stop signal comes, once the command has said it is ready (`touch $1`,
+/// the path in `{s}`): whether the command's process group is gone after, and which signal ended
+/// it.
+fn stopRealCommand(comptime command: []const u8, grace_ms: i64, ended_by: []const u8) !void {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a.allocator());
+    const ready = try std.fmt.allocPrint(a.allocator(), "{s}/ready", .{dir});
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    var sh: Shell = .{ .io = testing.io, .environ = &env, .timeout_ms = 10 * std.time.ms_per_min, .grace_ms = grace_ms };
+    const settings: Settings = .{ .token = "t", .owner = "o", .repo = "r", .rules_file = "", .pause_dir = "/nonexistent/zr-scale-pause" };
+    var why: RuleError = .{};
+    const rules = try parseRules(a.allocator(), try std.fmt.allocPrint(a.allocator(), "vm: pre-prod = " ++ command, .{ready}), &why);
+    var scaler = try Scaler(Shell).init(a.allocator(), testing.io, rules, &settings, &sh, &out.writer);
+    try testing.expectEqual(@as(u32, 1), scaler.act(0, &.{queuedJob(1, &.{"pre-prod"})}));
+    const pgid = scaler.commands[0].pgid;
+    try testing.expect(pgid > 0);
+    // Waits for the command to be ready, at most 10 s.
+    var waited: u32 = 0;
+    while (true) : (waited += 1) {
+        if (tmp.dir.access(testing.io, "ready", .{})) |_| break else |_| {}
+        try testing.expect(waited < 1000);
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expect(groupAlive(pgid));
+    scaler.finish(1000, false);
+    // The group is gone, every process of it, and the command counted as ended by a signal.
+    try testing.expect(!groupAlive(pgid));
+    try testing.expect(!scaler.commands[0].running);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "kind=scale_command_failed"));
+    testing.expect(std.mem.indexOf(u8, out.written(), ended_by) != null) catch |e| {
+        std.debug.print("{s}\n", .{out.written()});
+        return e;
+    };
+}
+
+test "a stop ends a running command's process group: SIGTERM, which a sudo relays" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    // Two processes in the group, for a minute: the shell and its sleep. A grace of a minute:
+    // SIGTERM ends them, not the SIGKILL after it.
+    try stopRealCommand("sleep 60 & touch {s}; wait", std.time.ms_per_min, " signal=15 ");
+}
+
+test "a stop ends a running command's process group: SIGKILL after the grace, for one deaf to SIGTERM" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    // SIGTERM ignored by the shell and the sleeps it starts (an ignored signal stays ignored
+    // across exec).
+    try stopRealCommand("trap '' TERM; sleep 60 & touch {s}; wait", 200, " signal=9 ");
 }

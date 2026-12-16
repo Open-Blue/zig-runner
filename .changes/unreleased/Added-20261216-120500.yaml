@@ -1,0 +1,3 @@
+kind: Added
+body: 'zig-runner scale can pause a rule for a machine''s maintenance without stopping the scaler. A rule may have a name, `zr-test: pre-prod, x86_64 = sudo multipass start zr-test` (a line without one parses as before), and while a file of that name is in SCALE_PAUSE_DIR (/run/zig-runner-scale, the unit''s RuntimeDirectory, writable by root and the scaler''s user) the rule''s command is not run, however many jobs wait; a file `all` pauses every rule. The pause is logged once (kind=scale_paused) and its end once (kind=scale_resumed). docs/OPERATIONS.md, "Pausing a machine for maintenance", has the steps: pause, stop and resize the VM, start it, unpause.'
+time: 2026-12-16T12:00:00.000000000-05:00
