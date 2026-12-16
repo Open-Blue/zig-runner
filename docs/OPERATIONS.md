@@ -423,7 +423,16 @@ sudo .github/scripts/fresh-install.sh
 sandboxes with cgroups and nftables and can take down the machine they run on, which is why this is
 a machine to lose. On Ubuntu, AppArmor stops unprivileged user namespaces; `FRESH_INSTALL_LIFT_APPARMOR=1`
 lifts the sysctl for the run, as CI does, and restores it after (never do that in a container: the
-sysctl is the host's).
+sysctl is the host's). The script's tests and job run as root, which the restriction does not stop.
+
+It passed on a Multipass VM with Ubuntu 26.04.1, 4 vCPU, 5.9 GB of memory, no swap and a 38 GB disk,
+with the restriction on: packages 19 s, Zig 10 s, the build 705 s (it also fetches a Rust
+toolchain), the native tests as root 919 s (two parts, 397 and 403 passed, none failed) and the job
+57 s. The memory was enough: the only OOM kills were inside the tests' own job cgroups, as the
+memory-limit tests mean them to be. The script builds as root in the checkout, so `runner/zig-out`,
+`runner/.zig-cache` and `runner/rust/target` are root's afterwards; `sudo chown -R` them back before
+building there as yourself, or `zig build test` fails, after minutes, with only `error: configuration
+failed: AccessDenied`.
 
 To also try a runner registered with GitHub, set `FRESH_INSTALL_REGISTER=1`, `GH_SCOPE`, and either
 `GH_TOKEN` or `GH_APP_ID` with `GH_APP_PRIVATE_KEY_FILE`. The script starts one runner with a label

@@ -3,7 +3,7 @@
 # throwaway cloud VM runs. It is what the README says, in order, and finds where the README alone
 # was not enough:
 #
-#   1. the packages the build and the sandbox need (apt or dnf; the README lists none)
+#   1. the packages the build and the sandbox need (apt or dnf), and a few more for the tests
 #   2. Zig, from install-zig.sh: pinned, checked against ziglang.org's published checksum
 #   3. `zig build -Doptimize=ReleaseSafe` in runner/, the README's own command
 #   4. the native tests as root, ZIG_RUNNER_REQUIRE_NATIVE=1 (CI's "Native tests as root", both parts)
@@ -147,7 +147,7 @@ do_job() {
 }
 
 do_register() {
-	: "${GH_SCOPE:?FRESH_INSTALL_REGISTER=1 needs GH_SCOPE (owner/repo or an org)}"
+	: "${GH_SCOPE:?FRESH_INSTALL_REGISTER=1 needs GH_SCOPE (owner/repo, or org:NAME)}"
 	if [[ -z ${GH_TOKEN:-} && -z ${GH_APP_ID:-} ]]; then
 		echo "FRESH_INSTALL_REGISTER=1 needs GH_TOKEN, or GH_APP_ID with GH_APP_PRIVATE_KEY_FILE" >&2
 		exit 1

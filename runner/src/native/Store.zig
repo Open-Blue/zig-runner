@@ -182,8 +182,13 @@ pub fn secure(arena: Allocator, io: std.Io, root: []const u8, how: Prepare) !?[]
     const cwd = std.Io.Dir.cwd();
     if (!std.fs.path.isAbsolute(root))
         return try std.fmt.allocPrint(arena, "the native store {s} is not an absolute path", .{root});
-    for ([_][]const u8{ "layers", "keys", "jobs", "steps" }) |d|
-        try cwd.createDirPath(io, try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, d }));
+    // 0755, not the default 0777: under a umask of 002 (Ubuntu's for a user) the directories made
+    // above the store would be writable by the user's group, and `unsafeParents` then refuses the
+    // store the runner has just made (a rootless runner's default, ~/.cache/zig-runner).
+    for ([_][]const u8{ "layers", "keys", "jobs", "steps" }) |d| {
+        const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, d });
+        _ = try cwd.createDirPathStatus(io, path, .fromMode(0o755));
+    }
     const owner = linux.geteuid();
     if (how.check_parents) if (try unsafeParents(arena, io, root, owner)) |why| return why;
     const flags: linux.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
@@ -4148,6 +4153,37 @@ test "native store: made the runner's alone, refused under a directory another u
         _ = linux.chown(a_dir, 1234, 1234);
         const other = (try unsafeParents(arena, io, store, me)).?;
         try std.testing.expect(std.mem.indexOf(u8, other, "owned by uid 1234") != null);
+    }
+}
+
+test "native store: the directories made above it are not group-writable under a umask of 002" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var raw: [8]u8 = undefined;
+    io.random(&raw);
+    const t = try std.fmt.allocPrint(arena, "/tmp/zig-runner-store-umask-{s}", .{
+        &std.fmt.bytesToHex(raw, .lower),
+    });
+    try cwd.createDirPath(io, t);
+    defer cwd.deleteTree(io, t) catch {};
+    _ = linux.chmod(try arena.dupeSentinel(u8, t, 0), 0o755);
+    // Ubuntu's umask for a user: what a rootless runner's first start made ~/.cache/zig-runner
+    // with (mode 775), and then refused as a parent another user could write.
+    const old = linux.syscall1(.umask, 0o002);
+    defer _ = linux.syscall1(.umask, old);
+    const store = try std.fmt.allocPrint(arena, "{s}/made/by/runner/native", .{t});
+    if (try secure(arena, io, store, .{})) |why| {
+        std.debug.print("{s}\n", .{why});
+        return error.TestUnexpectedResult;
+    }
+    for ([_][]const u8{ "made", "made/by", "made/by/runner", "made/by/runner/native/layers" }) |d| {
+        var st: linux.Statx = undefined;
+        const path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ t, d }, 0);
+        _ = linux.statx(linux.AT.FDCWD, path, 0, .{ .MODE = true }, &st);
+        try std.testing.expectEqual(@as(u32, 0o755), st.mode & 0o7777);
     }
 }
 

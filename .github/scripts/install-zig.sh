@@ -121,4 +121,10 @@ fi
 # once no job can still be running them: a day is longer than any job's limit.
 find "$cache" -mindepth 1 -maxdepth 1 \( -name '.stale.*' -o -name ".$dir.*" \) -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
 
-echo "$tree" >>"$GITHUB_PATH"
+# In a workflow step, the next steps' PATH. Run by hand (the README's quick start), there is no
+# GITHUB_PATH: say where Zig is instead of failing on the unset variable after installing it.
+if [[ -n ${GITHUB_PATH:-} ]]; then
+	echo "$tree" >>"$GITHUB_PATH"
+else
+	echo "Zig $version is in $tree; put it on your PATH: export PATH=\"$tree:\$PATH\""
+fi

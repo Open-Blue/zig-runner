@@ -15,25 +15,75 @@ away from trusted caches, and takes a job only when the machine has the memory f
 
 ## Quick start
 
-You need Zig 0.17 and, on a bare machine, `git curl xz-utils sudo nftables iproute2 util-linux procps`
-(the native backend needs the last four). To get Zig, run `.github/scripts/install-zig.sh`, which
-installs the pinned version after checking ziglang.org's published checksum (it appends the
-directory to the file `GITHUB_PATH` names), or download it from
-[ziglang.org](https://ziglang.org/download/) and check the checksum yourself. The runner needs no
-Docker (only the Compose deployment below uses it). A cold build takes about five minutes. [.github/scripts/fresh-install.sh](.github/scripts/fresh-install.sh) does all of this on a
-throwaway machine ([docs/OPERATIONS.md](docs/OPERATIONS.md), "A fresh install").
+The runner runs as root, as a systemd service, on Linux 5.19 or later with cgroup v2. It needs no
+Docker (only the Compose deployment below uses it). Get the binary one of two ways:
+
+- **A release.** Binaries and images are on the
+  [releases page](https://github.com/Open-Blue/zig-runner/releases), each with signed build
+  provenance. [docs/OPERATIONS.md](docs/OPERATIONS.md), "Updating", downloads one, checks it and
+  installs it as `/usr/local/bin/zig-runner`, with the GitHub CLI (`gh`, signed in); the same
+  commands make a first install. You still need a checkout (or the `deploy/` files) for the
+  settings and the service below.
+- **A build.** You need Zig 0.17 and, on a bare machine, `git curl xz-utils sudo nftables iproute2
+  util-linux procps` (the native backend needs the last four). `.github/scripts/install-zig.sh`
+  installs the pinned Zig after checking ziglang.org's published checksum and prints where it put
+  it (under `/tmp` unless `RUNNER_TOOL_CACHE` names a directory); or download it from
+  [ziglang.org](https://ziglang.org/download/) and check the checksum yourself. The build also
+  downloads a pinned Rust toolchain for the network library, about 1 GB in
+  `~/.cache/zig-runner-rust` ([docs/rust-net.md](docs/rust-net.md)). A cold build takes about five
+  minutes on a fast machine, and took 12 on a 4-vCPU VM.
+
+  ```sh
+  cd runner
+  zig build -Doptimize=ReleaseSafe
+  sudo install -m 0755 zig-out/bin/runner /usr/local/bin/zig-runner
+  ```
+
+Then, from the repository's root, install the settings and the service, and start it:
 
 ```sh
-cd runner
-zig build -Doptimize=ReleaseSafe
-cp ../deploy/runner.env.example /etc/zig-runner.env   # then set GH_TOKEN (or a GitHub App) and GH_SCOPE
-zig-out/bin/runner
+sudo install -m 0600 deploy/runner.env.example /etc/zig-runner.env   # set GH_TOKEN (or a GitHub App) and GH_SCOPE in it
+sudo install -m 0644 deploy/zig-runner.service /etc/systemd/system/
+sudo systemctl enable --now zig-runner
+journalctl -u zig-runner -f
 ```
 
-To run it as a service, install `deploy/zig-runner.service` under systemd, or run
-`docker compose -f deploy/compose.yaml up`. Release binaries and images are on the
-[releases page](https://github.com/Open-Blue/zig-runner/releases), each with signed build
-provenance ([docs/CI.md](docs/CI.md), "Hardening", shows how to check one).
+`GH_SCOPE` is `owner/repo`, or `org:NAME` for an organization. Until the token is set, the journal
+says `error: kind=config detail="No GitHub credentials: ..."` and the service stays stopped (exit 1
+is not restarted); set it and `sudo systemctl restart zig-runner`. Before it registers, the runner
+checks that the machine can run native steps, and exits 4 with the reason if it cannot (see
+"What the machine needs", below). `zig-runner --dry-run` checks the settings alone: not the token,
+and not the machine. To run it under Docker instead, `docker compose -f deploy/compose.yaml up`.
+
+[.github/scripts/fresh-install.sh](.github/scripts/fresh-install.sh) builds it, runs the native
+tests as root and runs a job, with no token, on a throwaway machine
+([docs/OPERATIONS.md](docs/OPERATIONS.md), "A fresh install").
+
+### What the machine needs
+
+A root runner makes each job's sandbox itself ([docs/native-backend.md](docs/native-backend.md),
+"What the runner needs"). On a stock Debian or Ubuntu machine nothing needs installing beyond the
+packages above, but the runner changes the host in two ways you should know of:
+
+- It turns on IPv4 forwarding (`net.ipv4.ip_forward=1`) for the jobs' NAT, host-wide, and leaves it
+  on.
+- With forwarding on, a host whose FORWARD policy is ACCEPT (a bare machine has no filter at all)
+  routes for its neighbours, and the runner warns at every start: `the host's FORWARD policy is
+  ACCEPT (or it has no filter) ...`. The jobs' traffic has rules of its own, so drop the rest:
+
+  ```sh
+  sudo nft add table ip filter
+  sudo nft add chain ip filter FORWARD '{ type filter hook forward priority 0; policy drop; }'
+  ```
+
+  That lasts until a reboot; to keep it, put it in your firewall's configuration
+  (`/etc/nftables.conf` on Debian and Ubuntu, with `nftables.service` enabled). A machine with
+  Docker or ufw has a DROP policy already.
+
+The native store, `/var/lib/zig-runner/native`, holds images, layers and cache volumes. By default
+it may grow to about 34 GB (10 GB of layers, 16 GB of volumes, 8 GB of images), and on a smaller
+disk it keeps 10% of the disk free by evicting ([docs/native-backend.md](docs/native-backend.md),
+"Running it" and "Eviction", name the settings).
 
 ## Configuration
 
@@ -73,6 +123,20 @@ sudo apparmor_parser -r /etc/apparmor.d/usr.local.bin.zig-runner
 The profile attaches by path, so edit it if the runner is installed elsewhere. Root runners don't
 need it. The runner never installs it, but when the restriction stops its
 sandbox, the error names it.
+
+The profile is not all a rootless runner needs. A rootless runner is for tests and the laptop
+([docs/native-backend.md](docs/native-backend.md), "Rootless"): it maps only your own user, so it
+cannot provision the default image, and it needs a cgroup delegated to it. A saved job ran rootless
+on a fresh Ubuntu 26.04 with:
+
+```sh
+RUNNER_NATIVE_ROOTLESS=1 RUNNER_NATIVE_CGROUP=self \
+  RUNNER_NATIVE_ROOTFS=$HOME/rootfs RUNNER_STEP_USER=root \
+  systemd-run --user --scope -p Delegate=yes zig-runner ...
+```
+
+where `$HOME/rootfs` is an unpacked image such as Ubuntu Base's tarball. Each one left out fails
+the job in "Set up job", saying which.
 
 ## Documentation
 

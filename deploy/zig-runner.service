@@ -1,10 +1,11 @@
 # The runner as a systemd service, running every job's steps natively (docs/native-backend.md,
 # "Under deploy/zig-runner.service"). It runs as root: its sandboxes need CAP_SYS_ADMIN and
-# CAP_NET_ADMIN. Install:
+# CAP_NET_ADMIN. Install, from the repository's root (README.md, "Quick start"):
 #
-#   sudo install -m 0755 runner /usr/local/bin/zig-runner
-#   sudo install -m 0600 runner.env /etc/zig-runner.env
-#   sudo cp zig-runner.service /etc/systemd/system/ && sudo systemctl enable --now zig-runner
+#   sudo install -m 0755 runner /usr/local/bin/zig-runner      # the release binary or zig-out/bin/runner
+#   sudo install -m 0600 deploy/runner.env.example /etc/zig-runner.env   # then set GH_TOKEN and GH_SCOPE
+#   sudo install -m 0644 deploy/zig-runner.service /etc/systemd/system/
+#   sudo systemctl enable --now zig-runner && journalctl -u zig-runner -f
 [Unit]
 Description=Zig GitHub Actions runner pool
 After=network-online.target
