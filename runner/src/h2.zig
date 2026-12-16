@@ -1375,6 +1375,10 @@ test "h2: many calls at once, each its own stream; a peer that goes wakes every 
     var p: Pair = undefined;
     try p.init(&echo.iface);
     defer echo.join();
+    // Ended below, after the client goes; a failure before that ends it here, before the join,
+    // so that no reading thread outlives the test (`p` is on its stack) and no server waits on.
+    var ended_pair = false;
+    defer if (!ended_pair) p.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1396,6 +1400,7 @@ test "h2: many calls at once, each its own stream; a peer that goes wakes every 
     _ = linux.shutdown(p.fds[1], linux.SHUT.RDWR);
     try testing.expectError(error.Closed, readMessage(open, a, 100));
     open.release();
+    ended_pair = true;
     p.deinit();
 }
 
