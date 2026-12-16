@@ -1273,10 +1273,20 @@ fn parseSolve(a: Allocator, req: []const u8, b: *Build, why: *[]const u8) !void 
                 b.push = std.mem.eql(u8, at.value, "true") or std.mem.eql(u8, at.value, "1");
                 if (!b.push and !std.mem.eql(u8, at.value, "false") and !std.mem.eql(u8, at.value, "0"))
                     return refuse(why, "an output's push that is neither true nor false");
-            } else if (std.mem.eql(u8, at.key, "unpack") and std.mem.eql(u8, at.value, "true") and !layout) {
-                // The job's images are unpacked: what `unpack` asks.
-            } else if (std.mem.eql(u8, at.key, "prefer-image-digest") and layout) {
-                // The layout's digest is its manifest's, as this asks.
+            } else if (std.mem.eql(u8, at.key, "unpack") and !layout and
+                (std.mem.eql(u8, at.value, "true") or std.mem.eql(u8, at.value, "false")))
+            {
+                // The job's images are unpacked: what `unpack` asks. buildx 0.31 and later ask
+                // `false` of a push (with --push or type=registry), to save the unpacking: the
+                // docker driver's image is still the job's, as the daemon's image store keeps
+                // it, and the image exporter's is kept nowhere but the registry here.
+            } else if (std.mem.eql(u8, at.key, "prefer-image-digest")) {
+                // buildx's own, which BuildKit's exporters never read: buildx sets it when the
+                // daemon stores images the containerd way (`docker load` of a layout, from 0.30;
+                // the docker driver's image, from 0.36, by the worker's snapshotter label), and
+                // then drops containerimage.config.digest from the answer, so --iidfile and the
+                // metadata name the image by containerimage.digest. That is already the image's
+                // ID here, or what a push sent: nothing for the runner to do.
             } else {
                 return refuse(why, try std.fmt.allocPrint(a, "the output's option {s}", .{try clean(a, at.key)}));
             }
@@ -2806,7 +2816,8 @@ test "buildkit: buildx's build through the gateway: the session's files, the ima
         .{ "image-resolve-mode", "local" },
         .{ "attest:provenance", "mode=min,inline-only=true,builder-id=https://example.com/run/1" },
     };
-    const built = try runBuild(&cli, a, "ref-load", &attrs, &.{.{ "name", "app:v1" }});
+    // buildx 0.36 and later ask for the image's digest over its config's, for that label.
+    const built = try runBuild(&cli, a, "ref-load", &attrs, &.{ .{ "name", "app:v1" }, .{ "prefer-image-digest", "true" } });
     try testing.expectEqual(h2.Status.ok, built.solved.status);
     // The context came through the session, its .dockerignore applied by the client.
     try testing.expectEqualStrings("FROM alpine:3.22\nCOPY app /app\n", fb.dockerfile_text);
@@ -2892,8 +2903,9 @@ test "buildkit: buildx's build through the gateway: the session's files, the ima
     // What the session could serve but the build never asked: no secret is read, none is written.
     try testing.expect(std.mem.indexOf(u8, predicate, "secret") == null);
 
-    // A push: the image pushed with its provenance, as the CLI's credentials allow.
-    const pushed = try runBuild(&cli, a, "ref-push", &attrs, &.{ .{ "name", "registry.example.com/team/app:v2" }, .{ "push", "true" } });
+    // A push: the image pushed with its provenance, as the CLI's credentials allow; buildx 0.31
+    // and later ask that it not be unpacked.
+    const pushed = try runBuild(&cli, a, "ref-push", &attrs, &.{ .{ "name", "registry.example.com/team/app:v2" }, .{ "push", "true" }, .{ "unpack", "false" }, .{ "prefer-image-digest", "true" } });
     try testing.expectEqual(h2.Status.ok, pushed.solved.status);
     try testing.expectEqualStrings("sha256:" ++ @as([64]u8, @splat('d')), (try mapGet(a, pushed.solved.messages[0], 1, "containerimage.digest")).?);
     try testing.expectEqualStrings("registry.example.com/team/app:v2", fr.target);
@@ -2945,7 +2957,7 @@ test "buildkit: the docker-container driver's session, tunnelled in Control/Sess
     try testing.expectEqualStrings("tunnel", fb.args[0].value);
     _ = try s.images.inspect(a, "app:tunnel");
     // A push asks the tunnelled session for the CLI's credentials.
-    const pushed = try runBuild(&cli, a, "ref-tunnel-push", &attrs, &.{ .{ "name", "registry.example.com/t/app:1" }, .{ "push", "true" } });
+    const pushed = try runBuild(&cli, a, "ref-tunnel-push", &attrs, &.{ .{ "name", "registry.example.com/t/app:1" }, .{ "push", "true" }, .{ "unpack", "false" } });
     try testing.expectEqual(h2.Status.ok, pushed.solved.status);
     try testing.expectEqualStrings("ci-user", fr.user);
     cli.stop();
@@ -3096,6 +3108,7 @@ test "buildkit: what is not served is refused by name at once, and an unknown me
         .{ .attrs = &.{}, .exporter = &.{ .{ "@type", "local" }, .{ "dest", "out" } }, .want = "the local exporter" },
         .{ .attrs = &.{}, .exporter = &.{ .{ "@type", "image" }, .{ "name", "app:1" } }, .want = "the image exporter without a push" },
         .{ .attrs = &.{}, .exporter = &.{ .{ "@type", "oci" }, .{ "push", "true" } }, .want = "the output's option push" },
+        .{ .attrs = &.{}, .exporter = &.{ .{ "name", "app:1" }, .{ "unpack", "maybe" } }, .want = "the output's option unpack" },
         .{ .attrs = &.{.{ "attest:provenance", "mode=min" }}, .exporter = &.{.{ "@type", "oci" }}, .want = "a provenance attestation in an OCI layout" },
     };
     for (cases, 0..) |c, i| {

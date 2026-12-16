@@ -29,6 +29,7 @@ const docker_images = @import("docker_images.zig");
 pub const max_builders = 8;
 pub const max_execs = 64;
 const max_probes = 8;
+const max_pulls = 8;
 const max_name = 128;
 
 pub const Id = [64]u8;
@@ -100,6 +101,10 @@ pub const Stand = struct {
     /// last: what `docker load` takes (`POST /images/load`).
     exports: [max_exports]Export = undefined,
     n_exports: usize = 0,
+    /// The `moby/buildkit` references this job pulled (`pullKey`'s form), oldest first: what an
+    /// image inspect finds after the pull, as Docker's would (`pulled`).
+    pulls: [max_pulls][max_name]u8 = undefined,
+    pull_lens: [max_pulls]usize = @splat(0),
 
     pub fn lock(st: *Stand, io: std.Io) void {
         st.mu.lockUncancelable(io);
@@ -218,6 +223,23 @@ pub const Stand = struct {
         return null;
     }
 
+    /// Locked: the pull of `key` (`pullKey`) said done. The oldest makes room for a new one.
+    pub fn pull(st: *Stand, key: []const u8) void {
+        if (st.pulled(key)) return;
+        const free = for (st.pull_lens, 0..) |len, i| (if (len == 0) break i) else blk: {
+            std.mem.copyForwards([max_name]u8, st.pulls[0 .. max_pulls - 1], st.pulls[1..]);
+            std.mem.copyForwards(usize, st.pull_lens[0 .. max_pulls - 1], st.pull_lens[1..]);
+            break :blk max_pulls - 1;
+        };
+        copyInto(&st.pulls[free], &st.pull_lens[free], key);
+    }
+
+    /// Locked: whether this job pulled `key` (`pullKey`).
+    pub fn pulled(st: *const Stand, key: []const u8) bool {
+        for (&st.pulls, st.pull_lens) |*p, len| if (len > 0 and std.mem.eql(u8, p[0..len], key)) return true;
+        return false;
+    }
+
     /// Locked: whether `ref` names a probe (its ID, or a prefix of at least 12); taken if `take`.
     pub fn probe(st: *Stand, ref: []const u8, take: bool) bool {
         for (st.probes[0..st.n_probes], 0..) |p, i| if (ref.len >= 12 and ref.len <= 64 and std.mem.startsWith(u8, &p, ref)) {
@@ -258,6 +280,22 @@ pub const Create = union(enum) {
     /// Not served: why, for a 501.
     refused: []const u8,
 };
+
+/// `ref` (BuildKit's image, `isBuildkitImage`) as `Stand.pull` keeps it, in `buf`:
+/// `moby/buildkit:<tag>`, or `moby/buildkit@<digest>`. Null for any other reference.
+pub fn pullKey(buf: []u8, ref: []const u8) ?[]const u8 {
+    if (!isBuildkitImage(ref)) return null;
+    const at = std.mem.indexOfScalar(u8, ref, '@') orelse {
+        var nb: [400]u8 = undefined;
+        const n = docker_images.normalize(&nb, ref) catch return null;
+        return if (n.len <= buf.len and n.len <= max_name) blk: {
+            @memcpy(buf[0..n.len], n);
+            break :blk buf[0..n.len];
+        } else null;
+    };
+    const key = std.fmt.bufPrint(buf, "moby/buildkit{s}", .{ref[at..]}) catch return null;
+    return if (key.len <= max_name) key else null;
+}
 
 /// Whether `ref` is BuildKit's image, `moby/buildkit` on Docker Hub (any tag or digest).
 pub fn isBuildkitImage(ref: []const u8) bool {
@@ -661,6 +699,20 @@ test "api_buildx: buildx's builder and GPU probe, as captured, are recognised; w
     for ([_][]const u8{ "moby/buildkit", "docker.io/moby/buildkit:v0.26.2", "index.docker.io/moby/buildkit@sha256:" ++ @as([64]u8, @splat('a')) }) |ref|
         try testing.expect(isBuildkitImage(ref));
     for ([_][]const u8{ "ghcr.io/moby/buildkit:1", "moby/buildkitd:1", "moby/buildkit-x" }) |ref| try testing.expect(!isBuildkitImage(ref));
+    // A pull is kept by one key for each way of writing it; the newest eight are.
+    var kb: [400]u8 = undefined;
+    try testing.expectEqualStrings("moby/buildkit:latest", pullKey(&kb, "docker.io/moby/buildkit").?);
+    try testing.expectEqualStrings("moby/buildkit:buildx-stable-1", pullKey(&kb, "index.docker.io/moby/buildkit:buildx-stable-1").?);
+    const pinned = "moby/buildkit@sha256:" ++ @as([64]u8, @splat('a'));
+    try testing.expectEqualStrings(pinned, pullKey(&kb, "docker.io/" ++ pinned).?);
+    try testing.expect(pullKey(&kb, "alpine:3") == null);
+    var st: Stand = .{};
+    st.pull("moby/buildkit:buildx-stable-1");
+    try testing.expect(st.pulled("moby/buildkit:buildx-stable-1"));
+    try testing.expect(!st.pulled("moby/buildkit:latest"));
+    for (0..max_pulls) |i| st.pull(try std.fmt.allocPrint(a, "moby/buildkit:v{d}", .{i}));
+    try testing.expect(!st.pulled("moby/buildkit:buildx-stable-1"));
+    try testing.expect(st.pulled("moby/buildkit:v0") and st.pulled("moby/buildkit:v7"));
     // setup-buildx-action's default flags, split as its shell does.
     const flags = "{\"Image\":\"moby/buildkit:buildx-stable-1\",\"Cmd\":[\"--allow-insecure-entitlement\",\"security.insecure\"," ++
         "\"--allow-insecure-entitlement\",\"network.host\",\"--debug\"],\"HostConfig\":{\"Privileged\":true,\"NetworkMode\":\"host\"}}";
