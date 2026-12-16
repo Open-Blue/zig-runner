@@ -1,6 +1,7 @@
 # gitleaks' configuration (security.yml, .github/scripts/install-gitleaks.sh): its default rules,
 # and the findings in this repository's history that are not secrets, each allowed as narrowly as
-# it can be (one rule, one file, the line's shape) with why. A new finding fails the job; if it is
+# it can be (one rule, one file, the line's shape, all three: condition = "AND", as gitleaks'
+# default is any one of the file and the line) with why. A new finding fails the job; if it is
 # not a secret, add it here the same way, in the pull request that brings it.
 title = "zig-runner"
 
@@ -12,6 +13,7 @@ useDefault = true
 # `key` as one.
 [[allowlists]]
 description = "Test layer key in runner/src/native/layers.zig"
+condition = "AND"
 targetRules = ["generic-api-key"]
 paths = ['''^runner/src/native/layers\.zig$''']
 regexTarget = "line"
@@ -21,7 +23,19 @@ regexes = ['''^\s*const key = "[0-9a-f]{64}";$''']
 # `data_key_hi`, which generic-api-key reads as a key assigned a long value.
 [[allowlists]]
 description = "AVX-512 variable names in the vendored runner/src/vendor/zstd/common/xxhash.h"
+condition = "AND"
 targetRules = ["generic-api-key"]
 paths = ['''^runner/src/vendor/zstd/common/xxhash\.h$''']
 regexTarget = "line"
 regexes = ['''^\s*__m512i const data_key_(lo|hi) = _mm512_srli_epi64 \(data_key, 32\);$''']
+
+# The buildx tests' made-up secret in the native backend (first in 0d4b622): a fixed marker that
+# the tests give a build as a `--secret` and then look for, to show it is in neither the job's log
+# nor the image's provenance. generic-api-key reads the string assigned to `secret` as one.
+[[allowlists]]
+description = "Test secret markers in runner/src/native/Backend.zig's buildx tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^runner/src/native/Backend\.zig$''']
+regexTarget = "line"
+regexes = ['''^\s*const secret = "zr-secret-never-in-[a-z-]+-[0-9a-f]{4}";$''']
