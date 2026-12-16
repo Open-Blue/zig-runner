@@ -1,4 +1,4 @@
-# `zig-runner scale`'s rules (SCALE_RULES_FILE): one a line, `labels = command`.
+# `zig-runner scale`'s rules (SCALE_RULES_FILE): one a line, `[name:] labels = command`.
 #
 # A queued job whose `runs-on` includes every label of a rule (and perhaps more) runs the rule's
 # command, with /bin/sh -c, as the scaler's user. Labels are separated by commas and matched without
@@ -6,6 +6,13 @@
 # up, as `multipass start` does: the scaler does not ask GitHub whether a runner is online. A
 # command is never run twice at once, even for two rules that share it.
 #
+# The name, optional (letters, digits, '-', '_', '.'; not `all`), is what pauses the rule: while a
+# file of that name is in SCALE_PAUSE_DIR (/run/zig-runner-scale), the command is not run, however
+# many jobs wait. A file `all` pauses every rule. Rules that share a command share its name.
+#   sudo touch /run/zig-runner-scale/zr-test   # before `multipass stop zr-test`
+#   sudo rm /run/zig-runner-scale/zr-test      # once it is back
+# A line without a name (`labels = command`) is a rule only `all` pauses.
+#
 # cowbird's VMs: zr-test serves [self-hosted, pre-prod, x86_64], zr-qa [self-hosted, qa, x86_64].
-pre-prod, x86_64 = sudo multipass start zr-test
-qa, x86_64       = sudo multipass start zr-qa
+zr-test: pre-prod, x86_64 = sudo multipass start zr-test
+zr-qa:   qa, x86_64       = sudo multipass start zr-qa

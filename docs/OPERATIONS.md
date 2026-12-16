@@ -506,19 +506,22 @@ sudo systemctl daemon-reload
 `zig-runner scale` runs on the host the runner machines live on. Its settings are in the
 environment (`deploy/scale.env.example`): `GH_TOKEN`, `GH_SCOPE` (one repository, `owner/repo`:
 GitHub has no list of an organization's queued jobs), `SCALE_RULES_FILE`, and optionally
-`SCALE_INTERVAL` (30 s), `SCALE_COOLDOWN` (5 minutes) and `SCALE_COMMAND_TIMEOUT` (10 minutes). The
-rules file has one rule a line, `labels = command`, and `#` for a comment
-(`deploy/scale.rules.example`):
+`SCALE_INTERVAL` (30 s), `SCALE_COOLDOWN` (5 minutes), `SCALE_COMMAND_TIMEOUT` (10 minutes) and
+`SCALE_PAUSE_DIR` (`/run/zig-runner-scale`). The rules file has one rule a line,
+`[name:] labels = command`, and `#` for a comment (`deploy/scale.rules.example`):
 
 ```text
-pre-prod, x86_64 = sudo multipass start zr-test
-qa, x86_64       = sudo multipass start zr-qa
+zr-test: pre-prod, x86_64 = sudo multipass start zr-test
+zr-qa:   qa, x86_64       = sudo multipass start zr-qa
 ```
 
 A queued job whose `runs-on` includes every label of a rule, and perhaps more, is a job for that
-rule's machine; labels match without regard to case, as GitHub matches them. A rule that does not
-parse (no `=`, no labels or no command, an empty label, a label twice, two rules with the same
-labels) stops the scaler at startup with exit 1, naming the line and what is wrong.
+rule's machine; labels match without regard to case, as GitHub matches them. The name before the
+`:` is optional, and is what pauses the rule (below); a line without one, `labels = command`, is
+a rule as before names. A rule that does not parse (no `=`, no labels or no command, an empty
+label, a label twice, two rules with the same labels, a name other than letters, digits, `-`, `_`
+and `.`, the name `all`, two rules with one command and different names) stops the scaler at
+startup with exit 1, naming the line and what is wrong.
 
 Each poll asks GitHub for the repository's `queued` and `in_progress` workflow runs (2 calls: a run
 in progress can have jobs still queued behind it) and then for the jobs of each, up to 20 runs (a
@@ -543,12 +546,67 @@ as `multipass start` does, and three rules keep it from running more than it nee
 - after it failed (a code other than 0, a signal, or `SCALE_COMMAND_TIMEOUT` passed, which kills it
   and what it started), it is said (`warn: kind=scale_command_failed`) and tried again at a later
   poll, 30 s after the first failure, then 60 s, doubling up to 10 minutes. Nothing a command does
-  stops the scaler.
+  stops the scaler. Past `SCALE_COMMAND_TIMEOUT`, its process group gets SIGTERM, and SIGKILL 10 s
+  later.
+
+A stop (`systemctl stop`, SIGTERM, or Ctrl-C) ends the commands still running before the scaler
+exits, the same way: SIGTERM to each one's process group, SIGKILL to a group still there 10 s
+later, and the scaler exits once they are gone (`kind=scale_stopping_command` names each). SIGTERM
+first matters for a `sudo` rule: the scaler's user may signal its own `sudo`, which relays a
+SIGTERM to the command it runs as root, but a SIGKILL ends the `sudo` alone and leaves its command
+running, out of the scaler's reach. The scaler does this itself rather than leave it to systemd:
+it may run outside systemd, and a snap's command (`/snap/bin/multipass`) moves itself into a scope
+of its own (`snap.multipass.multipass-*.scope`), out of the unit's cgroup, where systemd's
+`KillMode=control-group` does not reach it. That is how a `sudo multipass start zr-test` outlived
+`systemctl stop zig-runner-scale` before the scaler did this (it ended the group with SIGKILL
+alone). A second Ctrl-C exits at once, without waiting.
 
 Its log is in the runner's format: `info: kind=scale_start rule=2 labels=pre-prod,x86_64 jobs=1
 job=123 job_name=Tests command="sudo multipass start zr-test"`, then `kind=scale_started ... took_ms=`
 or `warn: kind=scale_command_failed ... exit=1 failures=1 retry_s=30`. `zig-runner scale --once
 --dry-run` looks at the queue once and says what it would start, starting nothing.
+
+### Pausing a machine for maintenance
+
+A machine being stopped, resized or upgraded must not be started under the operator's hands: with
+its runner offline, its jobs wait in the queue, and the scaler would run `multipass start` in the
+middle of a `multipass stop`, which hangs Multipass with the two racing. A pause keeps the scaler
+off one machine while it watches the rest:
+
+- while a file named after a rule's name is in `SCALE_PAUSE_DIR` (`/run/zig-runner-scale`), the
+  rule's command is not run, however many jobs wait for it; a file `all` pauses every rule, named
+  or not;
+- the first poll that would have started it says so once, `info: kind=scale_paused rule=1
+  name=zr-test jobs=1 job=123 command="sudo multipass start zr-test"
+  pause_file=/run/zig-runner-scale/zr-test`, not at every poll, and the poll after the file is gone
+  says `kind=scale_resumed`;
+- the file is looked for at each poll: nothing needs restarting, and its content does not matter;
+- a command already running when the file comes is not stopped: wait for it to end (below).
+
+The directory is the unit's `RuntimeDirectory=`, owned by the scaler's user, mode 0755: only root
+and that user can pause or unpause. It is kept when the scaler stops or restarts
+(`RuntimeDirectoryPreserve=yes`), and emptied at boot, which lifts every pause. Run outside
+systemd, the scaler pauses nothing until the directory exists.
+
+To resize zr-test on cowbird:
+
+```sh
+# 1. Pause: the scaler no longer starts zr-test, whatever waits for it.
+sudo touch /run/zig-runner-scale/zr-test
+#    and check no start it launched before is still running (no output: none is)
+pgrep -af 'multipass start zr-test'
+# 2. Stop and resize the VM.
+sudo multipass stop zr-test
+sudo multipass set local.zr-test.memory=8G     # or .cpus, .disk
+# 3. Start it, by hand.
+sudo multipass start zr-test
+# 4. Unpause: the scaler starts zr-test again when jobs wait for it.
+sudo rm /run/zig-runner-scale/zr-test
+```
+
+`sudo touch /run/zig-runner-scale/all` pauses every machine at once (`sudo rm` it after), and
+`journalctl -u zig-runner-scale -g scale_paused` shows what waited meanwhile. A rule without a name
+is paused by `all` alone: name the rule (`zr-test: pre-prod, x86_64 = ...`) to pause it by itself.
 
 ### On cowbird (Multipass)
 
@@ -569,7 +627,7 @@ On cowbird itself, the scaler, as a user whose sudo may start the two VMs and no
 ```sh
 sudo install -m 0755 zig-runner /usr/local/bin/zig-runner
 sudo install -m 0600 deploy/scale.env.example /etc/zig-runner-scale.env      # GH_TOKEN, GH_SCOPE
-sudo install -m 0644 deploy/scale.rules.example /etc/zig-runner-scale.rules  # the two rules above
+sudo install -m 0644 deploy/scale.rules.example /etc/zig-runner-scale.rules  # the two rules above, named
 sudo install -m 0644 deploy/zig-runner-scale.service /etc/systemd/system/    # set User=
 echo '<user> ALL=(root) NOPASSWD: /snap/bin/multipass start zr-test, /snap/bin/multipass start zr-qa' |
   sudo tee /etc/sudoers.d/zig-runner-scale && sudo chmod 0440 /etc/sudoers.d/zig-runner-scale
