@@ -424,6 +424,14 @@ pub const Config = struct {
             error.MissingGhToken => "No GitHub credentials: set GH_TOKEN, or a GitHub App with " ++
                 "GH_APP_ID and GH_APP_PRIVATE_KEY_FILE (or GH_APP_PRIVATE_KEY) " ++
                 "(deploy/runner.env.example).",
+            error.MissingGhScope => "GH_SCOPE is not set: owner/repo for a repository, or " ++
+                "org:NAME for an organization (deploy/runner.env.example).",
+            error.InvalidScope => "GH_SCOPE is owner/repo for a repository, or org:NAME for an " ++
+                "organization (a bare name is neither).",
+            error.UnknownFlag, error.MissingFlagValue => "A flag is --name=value or --name " ++
+                "value; the ones with no value are --version, --dry-run, --once and --db-check. " ++
+                "There is no --help: the settings are environment variables, each described in " ++
+                "deploy/runner.env.example.",
             error.InvalidPlatform => "RUNNER_PLATFORM is github, gitea or forgejo.",
             error.MissingGiteaUrl => "RUNNER_PLATFORM=gitea or forgejo needs RUNNER_GITEA_URL, the " ++
                 "instance's address (https://gitea.example.com).",
@@ -1671,4 +1679,25 @@ test "priority settings from the environment and flags" {
     try std.testing.expectEqual(@as(u32, 45_000), c.admission_limits.priority.freeze_max_ms);
     try env.put("RUNNER_PRIORITY_DEFAULT", "urgent");
     try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{"runner"}));
+}
+
+test "a missing or malformed GH_SCOPE, or a bad flag, says what is wanted" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("GH_TOKEN", "t");
+    try std.testing.expectError(error.MissingGhScope, Config.load(&env, &.{"runner"}));
+    // A bare name is not an organization (deploy/runner.env.example once said it was).
+    for ([_][]const u8{ "", "my-org" }) |scope| {
+        try env.put("GH_SCOPE", scope);
+        try std.testing.expectError(error.InvalidScope, Config.load(&env, &.{"runner"}));
+    }
+    try env.put("GH_SCOPE", "org:my-org");
+    _ = try Config.load(&env, &.{"runner"});
+    for ([_]Config.Error{ error.MissingGhScope, error.InvalidScope }) |e|
+        try std.testing.expect(std.mem.indexOf(u8, Config.explain(e).?, "org:NAME") != null);
+    // `--help` is taken as a flag missing its value: say there is none.
+    const help = [_][:0]const u8{ "runner", "--help" };
+    try std.testing.expectError(error.MissingFlagValue, Config.load(&env, &help));
+    const why = Config.explain(error.MissingFlagValue).?;
+    try std.testing.expect(std.mem.indexOf(u8, why, "no --help") != null);
 }

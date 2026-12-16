@@ -1,0 +1,3 @@
+kind: Added
+body: The README's quick start installs the runner as a root systemd service, from a release or a build, and says what the journal shows before a token is set, what `--dry-run` checks, what the build downloads (a Rust toolchain), and what the runner needs of and changes on the machine (IPv4 forwarding, the FORWARD policy and how to set it to drop, the native store's size). Its rootless section lists everything a rootless runner needs beyond the AppArmor profile. CONTRIBUTING.md says how to run the native tests on Ubuntu, where AppArmor makes 158 of them skip, and the root tests without Docker; docs/OPERATIONS.md, "A fresh install", gives a run on a 4-vCPU, 5.9 GB Ubuntu 26.04 VM. Found by a fresh install (#377).
+time: 2026-12-16T02:02:00.000000-05:00

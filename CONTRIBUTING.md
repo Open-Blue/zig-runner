@@ -12,7 +12,8 @@ job did, and the runner's log around it, with secrets removed.
 You need:
 
 - The project's Zig (`minimum_zig_version` in `runner/build.zig.zon`) first on `PATH`, or
-  `ZIG=/path/to/zig`.
+  `ZIG=/path/to/zig`. `.github/scripts/install-zig.sh` installs it, checked, and prints where. The
+  build fetches its own Rust toolchain ([docs/rust-net.md](docs/rust-net.md)).
 - Docker, for the overlayfs test run (the pre-push hook's "tests on overlayfs").
 - Optional, for the hooks when the matching files change: Go (actionlint and the Go tools), python3
   with venv (zizmor), and `spin` (the store's and the release pipeline's models).
@@ -50,9 +51,26 @@ one for the answered), never by a wall-clock allowance: a machine at load 30 run
 
 Tests that need something extra skip without it and say why:
 
-- **Native backend tests** need user namespaces. Some need root (`ZIG_TEST_NATIVE_AS_ROOT=1`); run
+- **Native backend tests** need user namespaces. On Ubuntu 23.10 and later, AppArmor's
+  `kernel.apparmor_restrict_unprivileged_userns=1` stops them, and they skip with `this machine
+  cannot make a native step's sandbox (native step: open a user namespace map failed ...)`: 158 of
+  them on Ubuntu 26.04. The README's AppArmor profile covers only `/usr/local/bin/zig-runner`, not
+  the test binary, so lift the restriction for the run, as CI does, and set it back after:
+  `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, then `=1`. A few more need a
+  delegated cgroup: `ZIG_RUNNER_TEST_CGROUP=self systemd-run --user --scope -p Delegate=yes zig
+  build test`. Ubuntu's user manager delegates only `cpu memory pids`, not `cpuset`, and there the
+  `--cpuset-cpus` test fails instead of skipping. Some need root (`ZIG_TEST_NATIVE_AS_ROOT=1`); run
   those in a privileged container with a memory cap (`docker run --privileged --memory=6g
-  --memory-swap=6g`), one at a time, as CI's "Native tests as root" job does.
+  --memory-swap=6g`), one at a time, as CI's "Native tests as root" job does, or on a machine you
+  can lose, as `.github/scripts/fresh-install.sh` does, from `runner/`:
+
+  ```sh
+  ZIG_RUNNER_REQUIRE_NATIVE=1 ZIG_TEST_NATIVE_AS_ROOT=1 ZIG_TEST_PART=1/2 ../.github/scripts/zig-test.sh
+  ZIG_RUNNER_REQUIRE_NATIVE=1 ZIG_TEST_NATIVE_AS_ROOT=1 ZIG_TEST_PART=2/2 ../.github/scripts/zig-test.sh
+  ```
+
+  The script runs the tests under `sudo` itself. On a 4-vCPU, 5.9 GB VM the two parts took 15
+  minutes together ([docs/OPERATIONS.md](docs/OPERATIONS.md), "A fresh install").
 - **Database tests** run when `PG*` or `ZIG_TEST_PG_URL` point at a Postgres.
 
 ## Git hooks
