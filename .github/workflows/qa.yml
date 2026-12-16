@@ -51,7 +51,9 @@ jobs:
     # On the x86_64 lane while it is on (the bytes are the same whichever host builds them), else
     # on the arm64 one.
     runs-on: ${{ fromJSON(contains(vars.QA_POOL, 'x86_64') && '["self-hosted","qa","x86_64"]' || '["self-hosted","qa","arm64"]') }}
-    timeout-minutes: 20
+    # Both architectures' release builds, from a cold cache on a small QA machine (3 CPUs), took
+    # over 20 minutes on the first run; later runs reuse the Zig and cargo caches.
+    timeout-minutes: 45
     permissions:
       contents: read # to check out the code
     outputs:
