@@ -89,6 +89,33 @@ workspace, taken from the cache when the job's first step runs and put back at i
 step cache on (docs/OPERATIONS.md, "Cargo's caches"). A re-run of the same commit replays every
 step from the step cache as before, without the cargo cache. Both are on by default since.
 
+### The cache's final form, against GitHub's hosted runner
+
+*Measured for #772 (merged 2026-12-15), 1.0.0-cargo.9135e897, native.* The same CI job, both
+caches on in their final form (`target/` in the workspace), 5 rounds each with `vs-hosted.sh`
+against GitHub's `ubuntu-latest`; every job passed on every machine. The lowest and highest of the
+rounds:
+
+| | kingfisher | cowbird VM | hosted |
+| --- | --- | --- | --- |
+| A push | 75-104 s | 66-98 s | 189-284 s |
+| A re-run, its first run | 82 s | 75 s | 202-340 s |
+| A re-run, later runs | 1-2 s | 1-2 s | 192-278 s |
+
+- **Re-runs are nearly free once the cache is warm**: every step replays from the step cache, and
+  a job whose steps all replay never takes the cargo cache, so it stays a 1-2 s replay. A hosted
+  runner starts from nothing each time: its re-runs take as long as its pushes.
+- **The run that takes the cache is no slower**: a re-run's first run (82 s, 75 s) is inside the
+  push's range on the same machine. On a push, zig-runner's slowest round (104 s) is faster than
+  hosted's fastest (189 s).
+- The cache is kept only for a repository's trusted jobs; an untrusted job builds in its own
+  workspace. A `target/` over `RUNNER_CARGO_TARGET_CACHE_MAX_MB` (4096 by default) at a job's end
+  is emptied, and the next job rebuilds it. Each repository has 4 slots, so a job that finds all
+  of them held by jobs running at the same time builds without the cache.
+
+What was timed (the whole job, or from the push to its end) and the rounds' medians are not
+recorded.
+
 ## How many jobs a Pi can run at once
 
 *2026-10-27 to 2026-10-30, v0.14.0 to v0.18.0, Dagger.* A third pool of 6 runners on razorbill, a
