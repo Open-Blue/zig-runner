@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'An unchanged `zig build` or `zig build test-compile` is a cache hit again (milliseconds, not the 34 s test compile and 12 s link): the Rust library''s build step reran on every build and its archive, copied again with the same bytes, looked new to the compilations after it. It is now cached on the files it is built from (the crate''s sources as cargo lists them, Cargo.toml, Cargo.lock and the build scripts), so a Rust change still rebuilds and relinks.'
-time: 2026-12-14T13:52:27.000000000-05:00

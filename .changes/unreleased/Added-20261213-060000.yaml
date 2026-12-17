@@ -1,3 +1,0 @@
-kind: Added
-body: 'A cancel-point sweep among the native tests: a job is cancelled at the end of each phase of its life (set-up, each step''s sandbox, the layers it stores, its teardown), once as GitHub cancels it and once as the runner ends its task, and every time it must end promptly, leave no job directory, lock, cgroup, mount, descriptor or process behind, and leave the store so that the next job, with the same steps, runs. A GitHub cancel that lands while steps remain is reported cancelled, with the always() steps run. Every phase a plain job has is swept, as root and rootless; a phase added later fails the test until it is swept or listed.'
-time: 2026-12-13T06:00:00.000000000-05:00

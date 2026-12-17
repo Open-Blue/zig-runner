@@ -1,3 +1,0 @@
-kind: Added
-body: 'The nightly Stress job runs on arm64 as well as x86_64 ("Stress (arm64, K/4)"): the concurrency-sensitive tests, 100 rounds under load, where weakly ordered memory can show a race that x86_64 hides. ThreadSanitizer and the store stress already ran on both.'
-time: 2026-12-13T04:15:00.000000000-05:00

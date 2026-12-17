@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'For contributors: `zig build test` waits less on its longest tests. It starts them first, by the times the last run on the machine measured (kept in `.zig-cache/test-times`; a short list of known slow tests stands in when there are none), and the tests that held a run back are shorter or split: the database test that waited out a 30 s connect, and the native cancel-point sweep. On 4 CPUs with the native tests the run took 145 s, and now about 90 s; on 9 cores without them, 31 s and now 13 s.'
-time: 2026-12-14T11:49:46.000000000-05:00

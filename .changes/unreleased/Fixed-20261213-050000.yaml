@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'Setting the host''s clock no longer moves the runner''s timers. Step and job timeouts, the cancel grace, the hashFiles bound, the token''s age, the live feed''s keepalive, the database backoff and flush interval, the admission budget''s peer lines and the tool trees'' verdict age are all measured on a clock that does not jump: the awake clock, or the boot clock for the verdict. A clock set back no longer stretches a timeout, and one set forward no longer ends it early. Rows and logs keep wall-clock timestamps. While runners of this version and an older one share a host, each ignores the other''s admission budget lines until the older one is upgraded.'
-time: 2026-12-13T05:00:00.000000000-05:00

@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'Under the hood, no change in what is served: the job''s Docker API lists its endpoints once, in `docker_api.endpoints`, the table the router answers from and the "Set up job" note lists its docker commands from; a test fails if the router serves anything the table does not name. The docs list them once too, in docs/docker-api.md, "What is served", which docs/native-backend.md, docs/OPERATIONS.md and docs/RUNNER-LOGIC.md now link to instead of each keeping its own list (two of which still said only `/_ping`, `/version` and `/info` were answered, and one that `docker build` took `labels`, which it refuses).'
-time: 2026-12-14T00:30:35.178235-05:00

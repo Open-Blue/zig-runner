@@ -1,3 +1,0 @@
-kind: Added
-body: 'The git hooks show how long each running check has taken, once it has taken 5 s, beside its name in the spinner: `running build and tests 1m12s`. lefthook has no such option, so the hooks build their pinned lefthook from its own source with a small patch to its spinner (.githooks/lib/lefthook-elapsed.patch); the first push after this builds it again, once.'
-time: 2026-12-14T00:15:00.000000000-05:00

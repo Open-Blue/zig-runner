@@ -1,3 +1,0 @@
-kind: Added
-body: 'RUNNER_IDLE_EXIT=15m (a duration; unset or 0, the default, is off): a pool none of whose runners has had a job for that long stops as on a SIGTERM, its waiting runners removing their registrations, and exits 6, a code of its own. A job that comes as it stops is never acquired, and GitHub hands it to another runner; a Gitea or Forgejo pool stops the same way. deploy/zig-runner-idle-poweroff.conf, a drop-in for the runner''s unit, powers the machine off after exit 6 and after nothing else (not a crash, a systemctl stop or a deploy''s restart), for a VM that holds its memory while it runs (docs/OPERATIONS.md, "Machines that run only when there is work").'
-time: 2026-12-14T22:23:00.000000000-05:00

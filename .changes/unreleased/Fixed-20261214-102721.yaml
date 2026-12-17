@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'The layer store''s stress test no longer fails on a slow machine for doing too little in its time: its workers run until they have replayed steps, run evicted keys again and seen volumes and trees evicted, and for at least ZIG_TEST_STORE_STRESS_SECONDS, and a store that never does one of those fails after five more minutes naming it.'
-time: 2026-12-14T10:27:21.087755-05:00

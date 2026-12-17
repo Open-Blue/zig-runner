@@ -1,3 +1,0 @@
-kind: Added
-body: 'Native jobs'' Docker API (RUNNER_NATIVE_DOCKER_API=true) serves BuildKit''s API (#448, stage 5): docker buildx build, docker build (no longer DOCKER_BUILDKIT=0) and docker/build-push-action with buildx''s docker driver build with the runner''s own builder. --load, --push, --iidfile and --metadata-file work, with a mode=min SLSA provenance, pushed as an attestation in an image index as Docker does. What it cannot honour (provenance mode=max, SBOMs, cache import and export, --pull, other exporters and platforms, ...) fails the build naming it. DOCKER_BUILDKIT=0 docker build still uses the classic builder. See docs/docker-api.md.'
-time: 2026-12-14T21:15:05.000000000+00:00

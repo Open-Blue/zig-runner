@@ -1,3 +1,0 @@
-kind: Added
-body: 'Benchmarks for comparing release builds: runner/tools/hotbench.sh (the hot paths, SHA-256 and layer decoding) and runner/tools/netbench.sh (the HTTP client over TLS); docs/BENCHMARKS.md has what they measured for CPU-specific builds, the network library''s opt-level and allocator, PGO and BOLT'
-time: 2026-12-14T12:17:26.338035-05:00
