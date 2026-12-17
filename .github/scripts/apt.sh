@@ -4,10 +4,11 @@
 # hours on 2026-11-11, and every job that used apt failed with them).
 #
 #   sudo .github/scripts/apt.sh install [apt-get options] PACKAGE[=VERSION]...
-#       apt-get update and install against the sources the machine has. If either fails, the
-#       sources are pointed at the first fallback mirror for the machine's architecture, main
-#       archive and -security alike, and both are run again; then at the next one. When none
-#       works the sources are put back as they were and the script fails.
+#       apt-get update and install against the sources the machine has. On Ubuntu, if either
+#       fails, the sources are pointed at the first fallback mirror for the machine's architecture,
+#       main archive and -security alike, and both are run again; then at the next one. When none
+#       works the sources are put back as they were and the script fails. Elsewhere (Debian, say)
+#       there is no fallback: the configured sources alone, bounded as on Ubuntu.
 #   apt.sh mirror-prefix ARCH CODENAME
 #       For a container build, which has no apt.sh: prints a shell command, ending in "&& ", that
 #       repoints the container's sources at a fallback mirror, or prints nothing when the primary
@@ -156,6 +157,15 @@ apt_install() {
 	}
 
 	codename=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release)
+
+	# The fallback mirrors are Ubuntu's, and so is the probe: on Debian, or anything else, there is
+	# no archive of ours to check or replace, so the machine's own sources are used, bounded as
+	# always. Probing Ubuntu's archive for trixie answered 404, and every mirror after it.
+	if [[ $(sed -n 's/^ID=//p' /etc/os-release | tr -d '"') != ubuntu ]]; then
+		echo "apt.sh: not Ubuntu; installing from the configured sources, with no fallback mirror" >&2
+		attempt "$@"
+		return
+	fi
 
 	# The sources as configured, when their archive answers.
 	if answers "$(primary_probe "$arch" "$codename")"; then
