@@ -21,8 +21,8 @@ Docker (only the Compose deployment below uses it). Get the binary one of two wa
 - **A release.** Binaries and images are on the
   [releases page](https://github.com/Open-Blue/zig-runner/releases), each with signed build
   provenance. [docs/OPERATIONS.md](docs/OPERATIONS.md), "Updating", downloads one, checks it and
-  installs it as `/usr/local/bin/zig-runner`, with the GitHub CLI (`gh`, signed in); the same
-  commands make a first install. You still need a checkout (or the `deploy/` files) for the
+  installs it as `/usr/local/bin/zig-runner`, with the GitHub CLI (`gh`, signed in, or with no
+  login from the release's own provenance bundle); the same commands make a first install. You still need a checkout (or the `deploy/` files) for the
   settings and the service below.
 - **A build.** You need Zig 0.17 and, on a bare machine, `git curl xz-utils sudo nftables iproute2
   util-linux procps` (the native backend needs the last four). `.github/scripts/install-zig.sh`

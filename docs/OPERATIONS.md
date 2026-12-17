@@ -395,6 +395,25 @@ sudo mv -f /usr/local/bin/zig-runner.new /usr/local/bin/zig-runner
 sudo systemctl restart 'zig-runner*.service'
 ```
 
+Without a GitHub login (a fresh machine, say), the same check works offline from the release's
+own files: `curl` instead of `gh release download`, and the provenance bundle the release carries
+instead of GitHub's attestation API. It needs `gh` 2.49 or later, signed in or not; Ubuntu 26.04's
+own `gh` package (2.46) has no `gh attestation`, so take one from
+[GitHub CLI's releases](https://github.com/cli/cli/releases):
+
+```sh
+tag=v1.2.3 arch=$(uname -m)
+base=https://github.com/Open-Blue/zig-runner/releases/download/$tag
+curl -fsSLO "$base/zig-runner-linux-$arch" -O "$base/SHA256SUMS" -O "$base/zig-runner.provenance.intoto.jsonl"
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify "zig-runner-linux-$arch" --bundle zig-runner.provenance.intoto.jsonl \
+  --repo Open-Blue/zig-runner \
+  --signer-workflow Open-Blue/zig-runner/.github/workflows/release.yml \
+  --source-ref "refs/tags/$tag" --deny-self-hosted-runners
+```
+
+then install it as above. A binary changed by one byte fails the check.
+
 `install` then `mv` replaces the binary in one rename, so a runner starting at that moment runs
 either the old binary or the new one, never a partial file. A running runner finishes its jobs on
 the old binary until it restarts.
