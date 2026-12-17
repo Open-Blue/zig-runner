@@ -1238,6 +1238,30 @@ pub fn ended(s: *Stream, a: Allocator) Error!Ended {
 
 const testing = std.testing;
 
+/// `testing.allocator` with `remap` refused. The tests' connections grow MiB-sized inboxes on
+/// threads of their own, which the page allocator does with `mremap`; ThreadSanitizer does not
+/// intercept it, and a grow landing where another thread's buffer was is reported as a race in
+/// `SafeAllocator`'s footer (as `proc_stats.Heap` explains). Refused, a grow allocates, copies and
+/// frees, through the mmap and munmap it does intercept.
+const test_gpa: Allocator = .{ .ptr = undefined, .vtable = &.{
+    .alloc = struct {
+        fn f(_: *anyopaque, len: usize, al: std.mem.Alignment, ret: usize) ?[*]u8 {
+            return testing.allocator.rawAlloc(len, al, ret);
+        }
+    }.f,
+    .resize = struct {
+        fn f(_: *anyopaque, m: []u8, al: std.mem.Alignment, len: usize, ret: usize) bool {
+            return testing.allocator.rawResize(m, al, len, ret);
+        }
+    }.f,
+    .remap = Allocator.noRemap,
+    .free = struct {
+        fn f(_: *anyopaque, m: []u8, al: std.mem.Alignment, ret: usize) void {
+            testing.allocator.rawFree(m, al, ret);
+        }
+    }.f,
+} };
+
 /// Two connections over a socketpair, each read by a thread of its own.
 const Pair = struct {
     fds: [2]linux.fd_t,
@@ -1252,8 +1276,8 @@ const Pair = struct {
         p.fds = fds;
         p.ends = .{ .{ .fd = fds[0] }, .{ .fd = fds[1] } };
         p.conns = .{
-            .init(testing.allocator, testing.io, .server, p.ends[0].sink()),
-            .init(testing.allocator, testing.io, .client, p.ends[1].sink()),
+            .init(test_gpa, testing.io, .server, p.ends[0].sink()),
+            .init(test_gpa, testing.io, .client, p.ends[1].sink()),
         };
         p.conns[0].on_stream = on_stream;
         p.conns[0].limits.wait_ms = 5000;
@@ -1292,7 +1316,7 @@ const Echo = struct {
         };
         e.mu.lockUncancelable(testing.io);
         defer e.mu.unlock(testing.io);
-        e.threads.append(testing.allocator, t) catch t.detach();
+        e.threads.append(test_gpa, t) catch t.detach();
     }
 
     fn serveOne(s: *Stream) void {
@@ -1300,7 +1324,7 @@ const Echo = struct {
         const c = s.conn;
         defer c.releaseUser();
         defer s.release();
-        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        var arena: std.heap.ArenaAllocator = .init(test_gpa);
         defer arena.deinit();
         const a = arena.allocator();
         var r: Reply = .{ .s = s };
@@ -1313,7 +1337,7 @@ const Echo = struct {
 
     fn join(e: *Echo) void {
         for (e.threads.items) |t| t.join();
-        e.threads.deinit(testing.allocator);
+        e.threads.deinit(test_gpa);
     }
 };
 
@@ -1323,7 +1347,7 @@ test "h2: a call's messages go both ways, larger than every window, and end with
     try p.init(&echo.iface);
     defer p.deinit();
     defer echo.join();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(test_gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const client = &p.conns[1];
@@ -1358,7 +1382,7 @@ test "h2: an unsupported call is answered at once with its status and message" {
     try p.init(&echo.iface);
     defer p.deinit();
     defer echo.join();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(test_gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const s = try call(&p.conns[1], "/fail", &.{});
@@ -1379,7 +1403,7 @@ test "h2: many calls at once, each its own stream; a peer that goes wakes every 
     // so that no reading thread outlives the test (`p` is on its stack) and no server waits on.
     var ended_pair = false;
     defer if (!ended_pair) p.deinit();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(test_gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var streams: [20]*Stream = undefined;
@@ -1410,7 +1434,7 @@ test "h2: frames that break the protocol end the connection with a GOAWAY" {
         iface: Sink = .{ .writeFn = write },
         fn write(sink: *Sink, parts: []const []const u8) error{Gone}!void {
             const c: *@This() = @fieldParentPtr("iface", sink);
-            for (parts) |b| c.out.appendSlice(testing.allocator, b) catch return error.Gone;
+            for (parts) |b| c.out.appendSlice(test_gpa, b) catch return error.Gone;
         }
     };
     const cases = [_][]const u8{
@@ -1429,15 +1453,15 @@ test "h2: frames that break the protocol end the connection with a GOAWAY" {
     };
     for (cases) |frames| {
         var cap: Capture = .{};
-        defer cap.out.deinit(testing.allocator);
-        var c: Conn = .init(testing.allocator, testing.io, .server, &cap.iface);
+        defer cap.out.deinit(test_gpa);
+        var c: Conn = .init(test_gpa, testing.io, .server, &cap.iface);
         defer c.deinit();
         var fds: [2]i32 = undefined;
         try testing.expectEqual(.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &fds)));
         defer _ = linux.close(fds[0]);
         defer _ = linux.close(fds[1]);
-        const all = try std.mem.concat(testing.allocator, u8, &.{ preface, "\x00\x00\x00\x04\x00\x00\x00\x00\x00", frames });
-        defer testing.allocator.free(all);
+        const all = try std.mem.concat(test_gpa, u8, &.{ preface, "\x00\x00\x00\x04\x00\x00\x00\x00\x00", frames });
+        defer test_gpa.free(all);
         _ = linux.write(fds[1], all.ptr, all.len);
         _ = linux.shutdown(fds[1], linux.SHUT.WR);
         const end: Fd = .{ .fd = fds[0] };
@@ -1469,7 +1493,7 @@ test "grpc: a message past a 32-bit length is refused before a byte is sent" {
     try p.init(&echo.iface);
     defer p.deinit();
     defer echo.join();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(test_gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const s = try call(&p.conns[1], "/echo", &.{});
@@ -1496,7 +1520,7 @@ test "grpc: a message's prefix is checked: compressed, too large, or cut short" 
 }
 
 test "grpc: grpc-message is percent-encoded both ways" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(test_gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const enc = try percentEncode(a, "a 100% caf\xc3\xa9\n");
