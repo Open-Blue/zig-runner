@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'The QA ring''s "QA build" job has 45 minutes, not 20: both architectures'' release builds from a cold cache on a 3-CPU QA machine took longer than 20, so the first QA run on main was cancelled and its verdict failed.'
-time: 2026-12-16T01:30:00.000000000-05:00

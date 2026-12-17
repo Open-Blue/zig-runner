@@ -1,3 +1,0 @@
-kind: Added
-body: 'The job''s Docker API serves `docker push` (RUNNER_NATIVE_DOCKER_API, stage 3 of #448): an image the job built or pulled goes to a registry with real OCI digests, its layers made gzip blobs once and kept in the image store, a base image''s blobs mounted from its repository, with docker login''s credentials (a password, an identity token or a registry token), which reach only the registry and its token service. `--all-tags` pushes each tag. Docker''s progress is streamed to the CLI. A root runner''s job does not push to a loopback, link-local or unspecified address, which is not the job''s there.'
-time: 2026-12-14T00:31:20.171014-05:00

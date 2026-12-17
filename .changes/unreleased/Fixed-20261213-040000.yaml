@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'docs/CI.md, "Releasing", says what a release by hand needs: where changie comes from, that release/* branches are ordinary pull request branches, that only repository admins can create a v* tag, and how a fix for a privately reported vulnerability is released with its advisory.'
-time: 2026-12-13T04:00:00.000000000-05:00

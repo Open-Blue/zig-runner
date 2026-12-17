@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'A native step, and a service''s health check, start with the stack limit the runner was started with (`ulimit -s` 8192 on most hosts, as on GitHub''s runners and under Docker), not 16384. Zig''s start code raises a program''s soft stack limit to its binary''s 16 MiB, in the runner and in the step''s helper, and an exec kept it, so a step''s threads each reserved 16 MiB of address space instead of 8. A limit the runner was started with that the raise left alone (unlimited, or 32 MiB, say) is kept; one below 8 MiB cannot be told from the raise and becomes 8 MiB.'
-time: 2026-12-13T05:30:00.000000000-05:00

@@ -1,3 +1,0 @@
-kind: Added
-body: 'CI: the secret scan (gitleaks, the "Secrets" check) now runs in the merge queue too, so that it can be a required check: a pull request whose commits hold a secret no longer reaches main because the check was not required.'
-time: 2026-12-14T05:00:00.000000000-05:00

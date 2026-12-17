@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'For contributors: the test runner''s own leak and sweep tests no longer fail when another user''s tests run on the same machine (a root job''s, which /proc hides): they look only at their own process''s open directories. They failed on CI''s Pi, where jobs share the machine.'
-time: 2026-12-14T13:07:22.387728-05:00

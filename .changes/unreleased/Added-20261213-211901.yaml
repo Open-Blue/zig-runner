@@ -1,3 +1,0 @@
-kind: Added
-body: 'docs/TRACE-A-JOB.md follows one small job through the runner, from GitHub''s job message to its completion, naming the function at each stage, what it writes to disk and what the log shows, then what a rerun replays from the step cache and what a cancel mid-step does. docs/EXTENDING.md gives worked examples for adding a Docker API endpoint, a container option, a Dockerfile instruction or flag, and a workflow command or expression function: the files to change, the tests to add, and the rules each change follows.'
-time: 2026-12-13T21:19:01.539986-05:00

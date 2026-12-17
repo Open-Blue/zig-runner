@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'Under the hood, no change in behaviour: the expression evaluator names its status functions (success, always, cancelled, failure) once, in expr.zig''s `Status`, which the parser''s function table, their evaluation, the implicit success() of an if: and the check for a condition that is never true all read, instead of four lists that had to agree.'
-time: 2026-12-14T00:04:47.687243-05:00

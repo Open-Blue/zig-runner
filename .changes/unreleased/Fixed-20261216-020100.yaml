@@ -1,3 +1,0 @@
-kind: Fixed
-body: A missing or malformed GH_SCOPE, and a bad flag, say what is wanted instead of `MissingGhScope`, `InvalidScope` or `MissingFlagValue`. An organization is `org:NAME`, which deploy/runner.env.example now says (it said a bare organization name, which the runner refuses), and `--help` says there is none. `.github/scripts/install-zig.sh`, run by hand as the README says, no longer fails on an unset GITHUB_PATH after installing Zig, and prints where Zig is.
-time: 2026-12-16T02:01:00.000000-05:00
