@@ -4284,6 +4284,30 @@ test "native store: a layer shifted to canonical ids: owners, set-id bits, links
     try std.testing.expectEqualSlices(u8, &before, &after);
 }
 
+/// For tests: `path`'s ctime.
+pub fn testCtime(path: [:0]const u8) !linux.timespec {
+    var st: linux.Statx = undefined;
+    const mask: linux.STATX = .{ .CTIME = true };
+    if (linux.errno(linux.statx(linux.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW, mask, &st)) != .SUCCESS)
+        return error.Unexpected;
+    return .{ .sec = st.ctime.sec, .nsec = st.ctime.nsec };
+}
+
+/// For tests that change a file and need its ctime to show it: does `change` to `path`, and again
+/// (1 ms apart, at most 5000 times) until the ctime is no longer `was`. Before Linux 6.13 a ctime
+/// moves only with the clock tick, a few ms, so a change right after another may leave it as it
+/// was (Debian 13's 6.12 did); the runner compares ctimes jobs apart, never that close.
+pub fn testChangeUntilCtimeMoves(path: [:0]const u8, was: linux.timespec, change: *const fn ([:0]const u8) anyerror!void) !void {
+    var tries: u32 = 0;
+    while (true) : (tries += 1) {
+        try change(path);
+        const now = try testCtime(path);
+        if (now.sec != was.sec or now.nsec != was.nsec) return;
+        if (tries == 5000) return error.CtimeNeverMoved;
+        _ = linux.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+    }
+}
+
 test "native store: the rootfs's fingerprint changes when the rootfs is changed in place" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -4306,27 +4330,14 @@ test "native store: the rootfs's fingerprint changes when the rootfs is changed 
     const second = try rootfsFingerprint(arena, io, rootfs, "");
     try std.testing.expect(!std.mem.eql(u8, &first, &second));
     // A walk sees an in-place change by its ctime even with the stamp untouched, as at a
-    // restart, when nothing is kept. Before Linux 6.13 a ctime moves in clock ticks of a few ms,
-    // so a change this soon after the last may leave it as it was (Debian 13's 6.12 did): the
-    // change is made again until the ctime has moved, which is the change this test is about.
-    const ctimeOf = struct {
-        fn f(path: [*:0]const u8) !linux.timespec {
-            var st: linux.Statx = undefined;
-            const mask: linux.STATX = .{ .CTIME = true };
-            if (linux.errno(linux.statx(linux.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW, mask, &st)) != .SUCCESS)
-                return error.Unexpected;
-            return .{ .sec = st.ctime.sec, .nsec = st.ctime.nsec };
+    // restart, when nothing is kept.
+    const again = struct {
+        fn f(path: [:0]const u8) anyerror!void {
+            const t1 = [2]linux.timespec{ .{ .sec = 1, .nsec = 0 }, .{ .sec = 1, .nsec = 0 } };
+            _ = linux.utimensat(linux.AT.FDCWD, path, &t1, 0);
         }
     }.f;
-    const was = try ctimeOf(tool);
-    var tries: u32 = 0;
-    while (true) : (tries += 1) {
-        _ = linux.utimensat(linux.AT.FDCWD, tool, &t, 0);
-        const now = try ctimeOf(tool);
-        if (now.sec != was.sec or now.nsec != was.nsec) break;
-        if (tries == 5000) return error.CtimeNeverMoved;
-        _ = linux.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
-    }
+    try testChangeUntilCtimeMoves(tool, try testCtime(tool), again);
     fp_len = 0;
     const third = try rootfsFingerprint(arena, io, rootfs, "");
     try std.testing.expect(!std.mem.eql(u8, &second, &third));

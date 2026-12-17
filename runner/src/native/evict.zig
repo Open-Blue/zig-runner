@@ -2611,11 +2611,18 @@ test "native eviction: a rootfs an operator keeps under the store is fingerprint
     try std.Io.Dir.cwd().createDirPath(testing.io, Hostile.p(f, "{s}/usr/bin", .{op}));
     const deep = Hostile.p(f, "{s}/usr/bin/tool", .{op});
     try Hostile.write(deep, "v1");
-    const stamp = Hostile.p(f, "{s}/{s}", .{ op, Store.rootfs_stamp });
+    const stamp = try arena.dupeSentinel(u8, Hostile.p(f, "{s}/{s}", .{ op, Store.rootfs_stamp }), 0);
     try Hostile.write(stamp, "");
+    const was = try Store.testCtime(stamp);
     const before = try Store.rootfsFingerprint(arena, testing.io, op, f.s.root);
     try Hostile.write(deep, "v2");
-    try Hostile.write(stamp, "");
+    // Touched as the recipe does, until its ctime shows it (`Store.testChangeUntilCtimeMoves`).
+    const touch = struct {
+        fn touch(path: [:0]const u8) anyerror!void {
+            try Hostile.write(path, "");
+        }
+    }.touch;
+    try Store.testChangeUntilCtimeMoves(stamp, was, touch);
     try testing.expect(!std.mem.eql(u8, &before, &try Store.rootfsFingerprint(arena, testing.io, op, f.s.root)));
 }
 
