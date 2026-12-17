@@ -1335,6 +1335,8 @@ const Echo = struct {
         r.finish(a, .ok, "") catch return;
     }
 
+    /// After the pair's `deinit`: a connection's thread adds to `threads` in `onStream`, so a
+    /// join while one still runs reads the list as it grows, and can miss a thread.
     fn join(e: *Echo) void {
         for (e.threads.items) |t| t.join();
         e.threads.deinit(test_gpa);
@@ -1345,8 +1347,10 @@ test "h2: a call's messages go both ways, larger than every window, and end with
     var echo: Echo = .{};
     var p: Pair = undefined;
     try p.init(&echo.iface);
-    defer p.deinit();
+    // Joined after the connections end (defers run last first): until then a connection's thread
+    // may still be adding a server thread to the list.
     defer echo.join();
+    defer p.deinit();
     var arena: std.heap.ArenaAllocator = .init(test_gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1380,8 +1384,10 @@ test "h2: an unsupported call is answered at once with its status and message" {
     var echo: Echo = .{};
     var p: Pair = undefined;
     try p.init(&echo.iface);
-    defer p.deinit();
+    // Joined after the connections end (defers run last first): until then a connection's thread
+    // may still be adding a server thread to the list.
     defer echo.join();
+    defer p.deinit();
     var arena: std.heap.ArenaAllocator = .init(test_gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1491,8 +1497,10 @@ test "grpc: a message past a 32-bit length is refused before a byte is sent" {
     var echo: Echo = .{};
     var p: Pair = undefined;
     try p.init(&echo.iface);
-    defer p.deinit();
+    // Joined after the connections end (defers run last first): until then a connection's thread
+    // may still be adding a server thread to the list.
     defer echo.join();
+    defer p.deinit();
     var arena: std.heap.ArenaAllocator = .init(test_gpa);
     defer arena.deinit();
     const a = arena.allocator();
