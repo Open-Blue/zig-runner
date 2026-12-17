@@ -4306,8 +4306,27 @@ test "native store: the rootfs's fingerprint changes when the rootfs is changed 
     const second = try rootfsFingerprint(arena, io, rootfs, "");
     try std.testing.expect(!std.mem.eql(u8, &first, &second));
     // A walk sees an in-place change by its ctime even with the stamp untouched, as at a
-    // restart, when nothing is kept.
-    _ = linux.utimensat(linux.AT.FDCWD, tool, &t, 0);
+    // restart, when nothing is kept. Before Linux 6.13 a ctime moves in clock ticks of a few ms,
+    // so a change this soon after the last may leave it as it was (Debian 13's 6.12 did): the
+    // change is made again until the ctime has moved, which is the change this test is about.
+    const ctimeOf = struct {
+        fn f(path: [*:0]const u8) !linux.timespec {
+            var st: linux.Statx = undefined;
+            const mask: linux.STATX = .{ .CTIME = true };
+            if (linux.errno(linux.statx(linux.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW, mask, &st)) != .SUCCESS)
+                return error.Unexpected;
+            return .{ .sec = st.ctime.sec, .nsec = st.ctime.nsec };
+        }
+    }.f;
+    const was = try ctimeOf(tool);
+    var tries: u32 = 0;
+    while (true) : (tries += 1) {
+        _ = linux.utimensat(linux.AT.FDCWD, tool, &t, 0);
+        const now = try ctimeOf(tool);
+        if (now.sec != was.sec or now.nsec != was.nsec) break;
+        if (tries == 5000) return error.CtimeNeverMoved;
+        _ = linux.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+    }
     fp_len = 0;
     const third = try rootfsFingerprint(arena, io, rootfs, "");
     try std.testing.expect(!std.mem.eql(u8, &second, &third));
