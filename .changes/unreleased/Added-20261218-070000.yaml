@@ -1,0 +1,3 @@
+kind: Added
+body: 'CI''s merge queue fails fast: a merge group''s first failed required check cancels every run of its commit still going (the "Queue fail-fast" job, .github/scripts/queue-fail-fast.sh, on the pre-prod pool). GitHub keeps a failed entry in the queue until the entries ahead of it are decided, and its other jobs went on holding the free plan''s few hosted runners ahead of groups that could still merge. See docs/CI.md.'
+time: 2026-12-18T07:00:00.000000-05:00
