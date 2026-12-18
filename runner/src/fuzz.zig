@@ -719,6 +719,56 @@ fn ociManifests(_: void, smith: *Smith) !void {
     _ = std.json.parseFromSliceLeaky(image.Config, arena, json, .{ .ignore_unknown_fields = true }) catch {};
 }
 
+// --- a heap of a fixed size ---
+
+/// The heap a fuzz target gets from `budgeted`: an allocator over the testing allocator that fails
+/// past `limit` live bytes, so a target that holds more than it should fails with OutOfMemory
+/// rather than going unseen, and one that leaks fails the test. Unlike a FixedBufferAllocator, it
+/// counts a free wherever it comes from, so memory taken and given back over and over (an arena
+/// per message, on a connection that lives across many) is not mistaken for memory held. One run
+/// at a time (the fuzzer is one thread), so it is a global, which needs no cast from the
+/// allocator's pointer.
+var budget: struct { limit: usize = 0, live: usize = 0 } = .{};
+
+/// A heap of at most `limit` live bytes, for one run of a target.
+fn budgeted(limit: usize) std.mem.Allocator {
+    budget = .{ .limit = limit };
+    return .{ .ptr = &budget, .vtable = &budget_vtable };
+}
+
+const budget_vtable: std.mem.Allocator.VTable = .{
+    .alloc = struct {
+        fn f(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+            if (len > budget.limit - budget.live) return null;
+            const p = std.testing.allocator.rawAlloc(len, alignment, ret) orelse return null;
+            budget.live += len;
+            return p;
+        }
+    }.f,
+    .resize = struct {
+        fn f(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
+            if (new_len > memory.len and new_len - memory.len > budget.limit - budget.live) return false;
+            if (!std.testing.allocator.rawResize(memory, alignment, new_len, ret)) return false;
+            budget.live = budget.live - memory.len + new_len;
+            return true;
+        }
+    }.f,
+    .remap = struct {
+        fn f(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
+            if (new_len > memory.len and new_len - memory.len > budget.limit - budget.live) return null;
+            const p = std.testing.allocator.rawRemap(memory, alignment, new_len, ret) orelse return null;
+            budget.live = budget.live - memory.len + new_len;
+            return p;
+        }
+    }.f,
+    .free = struct {
+        fn f(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+            std.testing.allocator.rawFree(memory, alignment, ret);
+            budget.live -= memory.len;
+        }
+    }.f,
+};
+
 // --- zstd ---
 
 /// "fuzz: zstd" holds the runner's decoder (`oci/zstd.zig`, which reads every zstd layer a
@@ -745,44 +795,6 @@ const zstd_seconds = 10;
 var zstd_oracle_window: [zstd_window + std.compress.zstd.block_size_max]u8 = undefined;
 var zstd_ours_out: [zstd_output]u8 = undefined;
 var zstd_oracle_out: [zstd_output]u8 = undefined;
-
-/// The heap a run of "fuzz: zstd" gets: an allocator that fails past `limit` live bytes. One run at
-/// a time (the fuzzer is one thread), so it is a global, which needs no cast from the allocator's
-/// pointer.
-var zstd_budget: struct { limit: usize = zstd_heap, live: usize = 0 } = .{};
-
-const zstd_budget_vtable: std.mem.Allocator.VTable = .{
-    .alloc = struct {
-        fn f(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
-            if (len > zstd_budget.limit - zstd_budget.live) return null;
-            const p = std.testing.allocator.rawAlloc(len, alignment, ret) orelse return null;
-            zstd_budget.live += len;
-            return p;
-        }
-    }.f,
-    .resize = struct {
-        fn f(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
-            if (new_len > memory.len and new_len - memory.len > zstd_budget.limit - zstd_budget.live) return false;
-            if (!std.testing.allocator.rawResize(memory, alignment, new_len, ret)) return false;
-            zstd_budget.live = zstd_budget.live - memory.len + new_len;
-            return true;
-        }
-    }.f,
-    .remap = struct {
-        fn f(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
-            if (new_len > memory.len and new_len - memory.len > zstd_budget.limit - zstd_budget.live) return null;
-            const p = std.testing.allocator.rawRemap(memory, alignment, new_len, ret) orelse return null;
-            zstd_budget.live = zstd_budget.live - memory.len + new_len;
-            return p;
-        }
-    }.f,
-    .free = struct {
-        fn f(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
-            std.testing.allocator.rawFree(memory, alignment, ret);
-            zstd_budget.live -= memory.len;
-        }
-    }.f,
-};
 
 const zstd_files = [_][]const u8{
     "bin6k-l19",            "bin6k",                      "empty",                  "hand-dictid0",           "hand-raw",
@@ -897,8 +909,7 @@ fn zstdAgrees(input: []const u8) !void {
     const io = std.testing.io;
     const started = std.Io.Timestamp.now(io, .awake);
 
-    zstd_budget.live = 0;
-    const heap: std.mem.Allocator = .{ .ptr = &zstd_budget, .vtable = &zstd_budget_vtable };
+    const heap = budgeted(zstd_heap);
     var in: std.Io.Reader = .fixed(input);
     const d = try zstd.Decompress.create(heap, &in);
     defer d.destroy();
@@ -991,8 +1002,7 @@ fn libzstdAgrees(input: []const u8) !void {
     c.limitWindow(20);
     const theirs, const theirs_len = zstdRead(&c.reader, &zstd_oracle_out);
 
-    zstd_budget.live = 0;
-    const heap: std.mem.Allocator = .{ .ptr = &zstd_budget, .vtable = &zstd_budget_vtable };
+    const heap = budgeted(zstd_heap);
     var zin: std.Io.Reader = .fixed(input);
     const z = try zstd.Decompress.create(heap, &zin);
     defer z.destroy();
@@ -2095,6 +2105,10 @@ test "fuzz: HTTP2 frames" {
             &.{"\x01\x00\x01\x40\x41\x49\x00\x01\xff\x41\x80\x00\x01\xff"},
             // RST_STREAM and SETTINGS that move every window.
             &.{"\x01\x05\x01\x01\x80\x03\x00\x01\x04\x00\x00\x00\x08\x04\x00\x00\x06\x00\x04\x7f\xff\xff\xff"},
+            // A HEADERS frame of 16 KiB, repeated 127 times, whose one field's value is 16,005 bytes
+            // of Huffman-coded zeros (the payload's zero fill): each block decodes 25 KiB into an
+            // arena that is freed before the next, so the heap must take frees back.
+            &.{"\xc1\x04\x01\x7f\x00\x00\xff\x86\x7c"},
         }),
     });
 }
@@ -2111,8 +2125,10 @@ test "fuzz: HTTP2 frames" {
 fn http2Frames(_: void, smith: *Smith) !void {
     var sbuf: [2048]u8 = undefined;
     const spec = take(smith, &sbuf);
-    var fba: std.heap.FixedBufferAllocator = .init(capped_heap[0 .. 2 << 20]);
-    const gpa = fba.allocator();
+    // Not `capped_heap`: a FixedBufferAllocator takes back only its latest allocation, and the
+    // connection decodes each header block in an arena of its own that it frees, so a HEADERS
+    // frame repeated a hundred times ran 2 MiB out with 53 KiB live.
+    const gpa = budgeted(2 << 20);
     const Discard = struct {
         fn write(_: *h2.Sink, _: []const []const u8) error{Gone}!void {}
         // Each stream the peer opens is let go at once, as a handler that refuses it would.
