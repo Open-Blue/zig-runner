@@ -59,7 +59,8 @@ jobs:
   changes:
     name: Changes
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-    runs-on: ubuntu-26.04
+    # On the pre-prod pool, as ci.yml's Changes (docs/CI.md, "Where jobs run").
+    runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
     timeout-minutes: 5
     permissions:
       contents: read # to check out the code and fetch the base
