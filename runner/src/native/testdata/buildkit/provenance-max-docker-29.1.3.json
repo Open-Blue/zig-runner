@@ -1,0 +1,309 @@
+{
+  "builder": {
+    "id": ""
+  },
+  "buildType": "https://mobyproject.org/buildkit@v1",
+  "materials": [
+    {
+      "uri": "pkg:docker/busybox@latest?platform=linux%2Famd64",
+      "digest": {
+        "sha256": "850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5"
+      }
+    }
+  ],
+  "invocation": {
+    "configSource": {
+      "entryPoint": "Dockerfile"
+    },
+    "parameters": {
+      "frontend": "dockerfile.v0",
+      "args": {
+        "build-arg:SECRETISH": "s3cr3t",
+        "build-arg:WHO": "me",
+        "label:l1": "v1"
+      },
+      "locals": [
+        {
+          "name": "context"
+        },
+        {
+          "name": "dockerfile"
+        }
+      ]
+    },
+    "environment": {
+      "platform": "linux/amd64"
+    }
+  },
+  "buildConfig": {
+    "llbDefinition": [
+      {
+        "id": "step0",
+        "op": {
+          "Op": {
+            "source": {
+              "identifier": "docker-image://docker.io/library/busybox:latest@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5",
+              "attrs": {
+                "image.resolvemode": "local"
+              }
+            }
+          },
+          "platform": {
+            "Architecture": "amd64",
+            "OS": "linux"
+          },
+          "constraints": {}
+        }
+      },
+      {
+        "id": "step1",
+        "op": {
+          "Op": {
+            "source": {
+              "identifier": "local://context",
+              "attrs": {
+                "local.followpaths": "[\"hello.txt\"]",
+                "local.sharedkeyhint": "context"
+              }
+            }
+          },
+          "constraints": {}
+        }
+      },
+      {
+        "id": "step2",
+        "op": {
+          "Op": {
+            "file": {
+              "actions": [
+                {
+                  "input": 0,
+                  "secondaryInput": 1,
+                  "output": 0,
+                  "Action": {
+                    "copy": {
+                      "src": "/hello.txt",
+                      "dest": "/hello.txt",
+                      "mode": -1,
+                      "followSymlink": true,
+                      "dirCopyContents": true,
+                      "createDestPath": true,
+                      "allowWildcard": true,
+                      "allowEmptyWildcard": true,
+                      "timestamp": -1
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "constraints": {}
+        },
+        "inputs": [
+          "step0:0",
+          "step1:0"
+        ]
+      },
+      {
+        "id": "step3",
+        "op": {
+          "Op": {
+            "exec": {
+              "meta": {
+                "args": [
+                  "/bin/sh",
+                  "-c",
+                  "echo hi $WHO > /who.txt"
+                ],
+                "env": [
+                  "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                  "WHO=me",
+                  "SECRETISH=s3cr3t"
+                ],
+                "cwd": "/",
+                "removeMountStubsRecursive": true
+              },
+              "mounts": [
+                {
+                  "dest": "/"
+                }
+              ]
+            }
+          },
+          "platform": {
+            "Architecture": "amd64",
+            "OS": "linux"
+          },
+          "constraints": {}
+        },
+        "inputs": [
+          "step2:0"
+        ]
+      },
+      {
+        "id": "step4",
+        "op": {
+          "Op": {}
+        },
+        "inputs": [
+          "step3:0"
+        ]
+      }
+    ],
+    "digestMapping": {
+      "sha256:40089eb4294282c7d438c7c0837a8f134fe7576479c071f186be4c6928dc0345": "step3",
+      "sha256:4f1b1f759a2b0e2671a27cec4f9ba6b3262d5d7c6495be187328fbaca9ff4a98": "step4",
+      "sha256:5ba289214c33a32e3b04e11a66aa982af0091ca532b4be0efdfcc156774c5e14": "step1",
+      "sha256:99a89815500b512f31f86d9aa4aff88c0b37a42ed2e88a6d5779b78be69282ec": "step2",
+      "sha256:a0cc0a90bea07ca7e629eb96ebfe41ea6acf4136626045260f257b15b1d7b122": "step0"
+    }
+  },
+  "metadata": {
+    "buildInvocationID": "ikuod93q1lbc5fxr0aqg39jbx",
+    "buildStartedOn": "2026-12-17T19:23:03.525185175-05:00",
+    "buildFinishedOn": "2026-12-17T19:23:03.768767912-05:00",
+    "completeness": {
+      "parameters": true,
+      "environment": true,
+      "materials": false
+    },
+    "reproducible": false,
+    "https://mobyproject.org/buildkit@v1#metadata": {
+      "source": {
+        "locations": {
+          "step0": {
+            "locations": [
+              {
+                "ranges": [
+                  {
+                    "start": {
+                      "line": 1
+                    },
+                    "end": {
+                      "line": 1
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "step1": {},
+          "step2": {
+            "locations": [
+              {
+                "ranges": [
+                  {
+                    "start": {
+                      "line": 4
+                    },
+                    "end": {
+                      "line": 4
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "step3": {
+            "locations": [
+              {
+                "ranges": [
+                  {
+                    "start": {
+                      "line": 5
+                    },
+                    "end": {
+                      "line": 5
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "infos": [
+          {
+            "filename": "Dockerfile",
+            "language": "Dockerfile",
+            "data": "RlJPTSBidXN5Ym94CkFSRyBXSE8KQVJHIFNFQ1JFVElTSApDT1BZIGhlbGxvLnR4dCAvaGVsbG8udHh0ClJVTiBlY2hvIGhpICRXSE8gPiAvd2hvLnR4dAo=",
+            "llbDefinition": [
+              {
+                "id": "step0",
+                "op": {
+                  "Op": {
+                    "source": {
+                      "identifier": "local://dockerfile",
+                      "attrs": {
+                        "local.differ": "none",
+                        "local.followpaths": "[\"Dockerfile\",\"Dockerfile.dockerignore\",\"dockerfile\"]",
+                        "local.sharedkeyhint": "dockerfile"
+                      }
+                    }
+                  },
+                  "constraints": {}
+                }
+              },
+              {
+                "id": "step1",
+                "op": {
+                  "Op": {}
+                },
+                "inputs": [
+                  "step0:0"
+                ]
+              }
+            ],
+            "digestMapping": {
+              "sha256:a6bd79464e32f61d63e1ed53a6bf090045f3f8434d5a5a51fd15a11891344bc4": "step0",
+              "sha256:e358f6194cd2e1e0c42d2cb3002bafed33f62d2b31441225d7096b4750e3142a": "step1"
+            }
+          }
+        ]
+      },
+      "layers": {
+        "step0:0": [
+          [
+            {
+              "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+              "digest": "sha256:0fbb91084aa0b4193020582db25b9cd84a56fb1cb6eb0cadd5b365d2da7004c4",
+              "size": 2225642
+            }
+          ]
+        ],
+        "step2:0": [
+          [
+            {
+              "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+              "digest": "sha256:0fbb91084aa0b4193020582db25b9cd84a56fb1cb6eb0cadd5b365d2da7004c4",
+              "size": 2225642
+            },
+            {
+              "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+              "digest": "sha256:4bc8f9504c5defc5db9afe004dd9d569ccc2479c4dbef35b9868fddb4b46e4e5",
+              "size": 108
+            }
+          ]
+        ],
+        "step3:0": [
+          [
+            {
+              "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+              "digest": "sha256:0fbb91084aa0b4193020582db25b9cd84a56fb1cb6eb0cadd5b365d2da7004c4",
+              "size": 2225642
+            },
+            {
+              "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+              "digest": "sha256:4bc8f9504c5defc5db9afe004dd9d569ccc2479c4dbef35b9868fddb4b46e4e5",
+              "size": 108
+            },
+            {
+              "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+              "digest": "sha256:32078295bd1bae61c882adbf043418414807c65ceb8985255ba751fb9792686d",
+              "size": 155
+            }
+          ]
+        ]
+      }
+    }
+  }
+}

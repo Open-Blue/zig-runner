@@ -123,8 +123,74 @@ pub const BuildRequest = struct {
     /// The Dockerfile, when it came apart from the context (a BuildKit session's); `dockerfile` is
     /// then only its name, and the context came without what its ignore files leave out.
     dockerfile_text: ?[]const u8 = null,
+    /// Set to what the builder planned, in the request's allocator, when the build gets as far
+    /// as a plan: for a provenance's `mode=max` (`buildkit.zig`). Null for none wanted.
+    plan: ?*[]const BuildStage = null,
 
     pub const Arg = struct { name: []const u8, value: []const u8 };
+};
+
+/// A stage of a build the image needs, as the native builder planned it (`dockerfile.Plan`): what
+/// it starts from and its steps that make a layer. The runner's own terms: no BuildKit LLB.
+pub const BuildStage = struct {
+    /// Its place among the Dockerfile's stages, from 0, and its name after `AS` ("" for none).
+    index: usize,
+    name: []const u8,
+    base: Base,
+    steps: []const BuildStep,
+
+    pub const Base = union(enum) {
+        /// An image, by the reference the `FROM` gave (its digest is in the materials).
+        image: []const u8,
+        /// An earlier stage's result, by its index.
+        stage: u32,
+        scratch,
+    };
+};
+
+/// A step that makes a layer: a `RUN`, a `COPY` or `ADD`, or a `WORKDIR`'s directory. A step that
+/// only changes the config (`ENV`, `LABEL`, `CMD`, ...) has no layer and is not one.
+pub const BuildStep = struct {
+    /// Its line in the Dockerfile.
+    line: u32,
+    /// The key its layer is stored under (`dockerfile.stepKey`): a digest of the key before it,
+    /// the instruction as evaluated and what it reads (the files a `COPY` takes, the env a `RUN`
+    /// sees). The same key is the same layer.
+    key: []const u8,
+    op: Op,
+
+    pub const Op = union(enum) {
+        run: struct {
+            args: []const []const u8,
+            /// `NAME=value`: the image's env, then the build arguments in effect.
+            env: []const []const u8,
+            workdir: []const u8,
+            user: []const u8,
+            /// Where `--mount=type=cache` caches were bound: never part of the layer.
+            cache_targets: []const []const u8,
+        },
+        copy: struct {
+            from: From,
+            sources: []const Source,
+            dest: []const u8,
+            chown: []const u8,
+            chmod: ?u32,
+            /// An `ADD` that unpacks a tar.
+            unpack: bool,
+        },
+        workdir: struct { path: []const u8, user: []const u8 },
+    };
+
+    /// Where a `COPY` takes its files from: the context, an earlier stage by its index, or an
+    /// image (`COPY --from=<image>`, which is among the materials).
+    pub const From = union(enum) { context, stage: u32, image };
+
+    pub const Source = union(enum) {
+        path: []const u8,
+        /// A heredoc's file, by its name.
+        heredoc: []const u8,
+        url: []const u8,
+    };
 };
 
 /// Where a build says how it goes: each text is one of Docker's `{"stream": ...}` messages (the

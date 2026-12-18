@@ -13704,10 +13704,11 @@ test "native docker api: docker buildx build with the docker driver, as build-pu
         \\# docker build is buildx's now, as with Docker's daemon; the classic one is DOCKER_BUILDKIT=0's.
         \\docker build -t bx:2 --build-arg WHO=two --progress plain . 2>&1
         \\echo "build: $(docker image inspect -f '{{{{.Id}}}}' bx:2)"
-        \\# build-push-action's command line, a secret given to the session as its `secrets:` are.
-        \\export ZR_SECRET={s}
+        \\# build-push-action's command line on a public repository (mode=max), a secret given to
+        \\# the session as its `secrets:` are; the metadata file with all of the provenance.
+        \\export ZR_SECRET={s} BUILDX_METADATA_PROVENANCE=max
         \\docker buildx build --push -t 127.0.0.1:{d}/test/bx:v1 --build-arg WHO=push \
-        \\  --attest type=provenance,mode=min,inline-only=true,builder-id=https://github.com/o/r/actions/runs/1 \
+        \\  --attest type=provenance,mode=max,builder-id=https://github.com/o/r/actions/runs/1 \
         \\  --secret id=tok,env=ZR_SECRET --iidfile /tmp/iid2 --metadata-file /tmp/meta2.json --progress plain . 2>&1 ||
         \\  echo "push: failed"
         \\echo "meta2: $(tr -d '\n ' < /tmp/meta2.json 2>/dev/null)"
@@ -13761,6 +13762,8 @@ test "native docker api: docker buildx build with the docker driver, as build-pu
             builder: struct { id: []const u8 },
             buildType: []const u8,
             invocation: struct { parameters: struct { args: std.json.ArrayHashMap([]const u8) } },
+            buildConfig: ?std.json.Value = null,
+            metadata: std.json.ArrayHashMap(std.json.Value),
         },
     };
     const st = try std.json.parseFromSliceLeaky(S, arena, statement, .{ .ignore_unknown_fields = true });
@@ -13769,6 +13772,20 @@ test "native docker api: docker buildx build with the docker driver, as build-pu
     try std.testing.expectEqualStrings("https://mobyproject.org/buildkit@v1", st.predicate.buildType);
     try std.testing.expectEqualStrings("push", st.predicate.invocation.parameters.args.map.get("build-arg:WHO").?);
     try std.testing.expect(std.mem.indexOf(u8, statement, secret) == null);
+    // mode=max: the Dockerfile and the builder's plan, its RUN among the steps; no LLB.
+    try std.testing.expect(st.predicate.buildConfig == null);
+    try std.testing.expect(std.mem.indexOf(u8, statement, "llbDefinition") == null);
+    const meta = st.predicate.metadata.map;
+    try std.testing.expect(meta.get("https://mobyproject.org/buildkit@v1#metadata") != null);
+    const plan = meta.get("https://github.com/Open-Blue/zig-runner#metadata").?;
+    const steps = plan.object.get("stages").?.array.items[0].object.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), steps.len);
+    try std.testing.expect(steps[1].object.get("run") != null);
+    // buildx writes to the metadata file what its own types hold: the Dockerfile, under
+    // BuildKit's key, and not the runner's plan, whose key it does not know.
+    try expectAll(got.text, &.{"\"infos\":[{\"filename\":\"Dockerfile\",\"language\":\"Dockerfile\",\"data\":"});
+    const meta2 = got.text[std.mem.indexOf(u8, got.text, "meta2: {").?..];
+    try std.testing.expect(std.mem.indexOf(u8, meta2, "zig-runner#metadata") == null);
 }
 
 test "native docker api: docker buildx with setup-buildx-action's default docker-container driver: create --use, --load named and labelled, --push by the digest buildx reports, rm; what it cannot do refused by name" {

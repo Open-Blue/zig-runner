@@ -26,12 +26,14 @@
 //!
 //! Every option is carried out or refused by name, never ignored: an LLB definition, cache import
 //! or export, entitlements, an exporter but `moby`, a frontend attribute not known here, SBOMs and
-//! `mode=max` provenance get a gRPC error the CLI shows, naming what is not served.
+//! provenance other than SLSA v0.2's get a gRPC error the CLI shows, naming what is not served.
 //!
-//! Provenance (`attest:provenance=mode=min`, which buildx asks for by default) is SLSA v0.2's, as
-//! BuildKit's min mode writes it (`provenanceOf`): kept with the image (`docker_images.Image`),
-//! pushed as an attestation manifest in an image index (`oci/push.zig`), and served to buildx's
-//! `--metadata-file` through the build history and the content store, as Docker's daemon does.
+//! Provenance (`attest:provenance=mode=min`, which buildx asks for by default, or `mode=max`,
+//! which build-push-action asks for on a public repository) is SLSA v0.2's, as BuildKit's writes
+//! it (`provenanceOf`, `predicateOf`), less the LLB the runner never makes: kept with the image
+//! (`docker_images.Image`), pushed as an attestation manifest in an image index (`oci/push.zig`),
+//! and served to buildx's `--metadata-file` through the build history and the content store, as
+//! Docker's daemon does.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -753,6 +755,9 @@ const Build = struct {
     started_ms: i64 = 0,
     /// What the gateway built, by the id its reference was given.
     image: ?docker_images.Image = null,
+    /// What a `mode=max` provenance says of how: the Dockerfile and the builder's plan.
+    dockerfile_text: []const u8 = "",
+    plan: []const docker_api.BuildStage = &.{},
     result_id: []const u8 = "",
     /// `LLBBridge/Return` came: the reference it returned, or the error.
     returned: bool = false,
@@ -1843,7 +1848,14 @@ fn gatewaySolve(c: *Call) !void {
     }
     said.end(null);
 
-    // The build, said as it goes.
+    // The build, said as it goes. Its plan only for a mode=max provenance, which says it.
+    const max = blk: {
+        const h = &s.buildkit;
+        h.lock(s.io);
+        defer h.unlock(s.io);
+        break :blk if (b.provenance) |p| p.max else false;
+    };
+    var plan: []const docker_api.BuildStage = &.{};
     const built = builder.buildFn(builder.ptr, a, .{
         .context = dir_path,
         .dockerfile = fe.filename,
@@ -1852,6 +1864,7 @@ fn gatewaySolve(c: *Call) !void {
         .target = fe.target,
         .no_cache = fe.no_cache,
         .labels = fe.labels.items,
+        .plan = if (max) &plan else null,
     }, said.progress()) catch |e| docker_api.Built{ .failed = try std.fmt.allocPrint(a, "the build: {t}", .{e}) };
     switch (built) {
         .failed => |w| {
@@ -1869,6 +1882,10 @@ fn gatewaySolve(c: *Call) !void {
                 const ba = b.arena.allocator();
                 b.image = try copyImage(ba, img);
                 b.result_id = try ba.dupe(u8, id);
+                if (max) {
+                    b.dockerfile_text = try ba.dupe(u8, dockerfile_text);
+                    b.plan = try copyPlan(ba, plan);
+                }
             }
             var ref: pb.Writer = .init(a);
             try ref.bytes(1, id);
@@ -1920,6 +1937,56 @@ fn copyImage(a: Allocator, img: docker_images.Image) !docker_images.Image {
     for (img.materials, ms) |m, *o| o.* = .{ .ref = try a.dupe(u8, m.ref), .digest = try a.dupe(u8, m.digest) };
     out.materials = ms;
     out.provenance = if (img.provenance) |p| try a.dupe(u8, p) else null;
+    return out;
+}
+
+/// `plan`, copied into `a` (the build's arena).
+fn copyPlan(a: Allocator, plan: []const docker_api.BuildStage) ![]const docker_api.BuildStage {
+    const out = try a.alloc(docker_api.BuildStage, plan.len);
+    for (plan, out) |st, *o| {
+        o.* = .{
+            .index = st.index,
+            .name = try a.dupe(u8, st.name),
+            .base = switch (st.base) {
+                .image => |ref| .{ .image = try a.dupe(u8, ref) },
+                else => st.base,
+            },
+            .steps = undefined,
+        };
+        const steps = try a.alloc(docker_api.BuildStep, st.steps.len);
+        for (st.steps, steps) |step, *so| {
+            so.* = .{ .line = step.line, .key = try a.dupe(u8, step.key), .op = switch (step.op) {
+                .run => |r| .{ .run = .{
+                    .args = try dupeAll(a, r.args),
+                    .env = try dupeAll(a, r.env),
+                    .workdir = try a.dupe(u8, r.workdir),
+                    .user = try a.dupe(u8, r.user),
+                    .cache_targets = try dupeAll(a, r.cache_targets),
+                } },
+                .copy => |c| .{ .copy = .{
+                    .from = c.from,
+                    .sources = sources: {
+                        const ss = try a.alloc(docker_api.BuildStep.Source, c.sources.len);
+                        for (c.sources, ss) |src, *so2| so2.* = switch (src) {
+                            .path => |v| .{ .path = try a.dupe(u8, v) },
+                            .heredoc => |v| .{ .heredoc = try a.dupe(u8, v) },
+                            .url => |v| .{ .url = try a.dupe(u8, v) },
+                        };
+                        break :sources ss;
+                    },
+                    .dest = try a.dupe(u8, c.dest),
+                    .chown = try a.dupe(u8, c.chown),
+                    .chmod = c.chmod,
+                    .unpack = c.unpack,
+                } },
+                .workdir => |w| .{ .workdir = .{
+                    .path = try a.dupe(u8, w.path),
+                    .user = try a.dupe(u8, w.user),
+                } },
+            } };
+        }
+        o.steps = steps;
+    }
     return out;
 }
 
@@ -1980,9 +2047,11 @@ fn gatewayReturn(c: *Call) !void {
 
 // --- provenance ---
 
-/// `attest:provenance`, as the runner makes it: SLSA v0.2, mode=min.
+/// `attest:provenance`, as the runner makes it: SLSA v0.2, mode=min or mode=max.
 const Provenance = struct {
     builder_id: []const u8 = "",
+    /// `mode=max`: also the Dockerfile and what the builder planned from it (`predicateOf`).
+    max: bool = false,
     /// Only on an image pushed or kept (`inline-only=true`, buildx's with `--load`): a layout
     /// goes without it.
     inline_only: bool = false,
@@ -2002,9 +2071,13 @@ fn provenanceOf(a: Allocator, attrs: []const Attr, why: *[]const u8) !?Provenanc
                 const k = kv[0..eq];
                 const v = if (eq < kv.len) kv[eq + 1 ..] else "";
                 if (std.mem.eql(u8, k, "mode")) {
-                    if (std.mem.eql(u8, v, "max")) return refuse(why, "mode=max provenance (the runner writes mode=min's: " ++
-                        "set provenance: mode=min, or false)");
-                    if (!std.mem.eql(u8, v, "min")) return refuse(why, try std.fmt.allocPrint(a, "provenance mode={s}", .{try clean(a, v)}));
+                    if (std.mem.eql(u8, v, "max")) {
+                        prov.max = true;
+                    } else if (std.mem.eql(u8, v, "min")) {
+                        prov.max = false;
+                    } else {
+                        return refuse(why, try std.fmt.allocPrint(a, "provenance mode={s}", .{try clean(a, v)}));
+                    }
                 } else if (std.mem.eql(u8, k, "builder-id")) {
                     prov.builder_id = v;
                 } else if (std.mem.eql(u8, k, "inline-only")) {
@@ -2037,6 +2110,14 @@ fn provenanceOf(a: Allocator, attrs: []const Attr, why: *[]const u8) !?Provenanc
 /// what from (the base images by the digests they were pulled as), how (the Dockerfile, the
 /// frontend's arguments: build args and labels, as Docker's do; never a secret, which the frontend
 /// options do not hold), and when.
+///
+/// `mode=max` adds what the runner did that BuildKit's max records, where the runner has it: the
+/// Dockerfile itself, under BuildKit's own metadata key and fields (`source.infos`), and the
+/// builder's plan, its stages and their steps that make a layer, under the runner's own key
+/// (`runner_metadata`). BuildKit's `buildConfig` is its LLB, which the runner never makes: it is
+/// left out, as are the parts of BuildKit's metadata that name LLB steps (`source.locations`,
+/// `layers`). Every field BuildKit's max has is optional in its own types, so what is written
+/// under BuildKit's names means what it means there.
 fn predicateOf(a: Allocator, s: *Server, b: *Build, p: Provenance, img: docker_images.Image) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     var js: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .whitespace = .indent_2 } };
@@ -2124,10 +2205,153 @@ fn predicateOf(a: Allocator, s: *Server, b: *Build, p: Provenance, img: docker_i
     try js.endObject();
     try js.objectField("reproducible");
     try js.write(false);
+    if (p.max) {
+        try js.objectField("https://mobyproject.org/buildkit@v1#metadata");
+        try js.beginObject();
+        try js.objectField("source");
+        try js.beginObject();
+        try js.objectField("infos");
+        try js.beginArray();
+        try js.beginObject();
+        try js.objectField("filename");
+        try js.write(filename);
+        try js.objectField("language");
+        try js.write("Dockerfile");
+        try js.objectField("data");
+        const enc = std.base64.standard.Encoder;
+        const data = try a.alloc(u8, enc.calcSize(b.dockerfile_text.len));
+        try js.write(enc.encode(data, b.dockerfile_text));
+        try js.endObject();
+        try js.endArray();
+        try js.endObject();
+        try js.endObject();
+        try js.objectField(runner_metadata);
+        try js.beginObject();
+        try js.objectField("stages");
+        try writePlan(&js, b.plan);
+        try js.endObject();
+    }
     try js.endObject();
     try js.endObject();
     _ = s;
     return out.written();
+}
+
+/// The key of the runner's own part of a `mode=max` predicate's metadata: named as BuildKit
+/// names its own (`https://mobyproject.org/buildkit@v1#metadata`), and not to be taken for it.
+const runner_metadata = "https://github.com/Open-Blue/zig-runner#metadata";
+
+/// The builder's plan, as a `mode=max` predicate says it: each stage the image needs, what it
+/// starts from, and its steps that make a layer, by their line, their layer's key and what they
+/// do. A kind is an object's one key (`{"image": "alpine:3.22"}`, `{"stage": 0}`).
+fn writePlan(js: *std.json.Stringify, plan: []const docker_api.BuildStage) !void {
+    try js.beginArray();
+    for (plan) |st| {
+        try js.beginObject();
+        try js.objectField("index");
+        try js.write(st.index);
+        try js.objectField("name");
+        try js.write(st.name);
+        try js.objectField("base");
+        try js.beginObject();
+        switch (st.base) {
+            .image => |ref| {
+                try js.objectField("image");
+                try js.write(ref);
+            },
+            .stage => |n| {
+                try js.objectField("stage");
+                try js.write(n);
+            },
+            .scratch => {
+                try js.objectField("scratch");
+                try js.write(true);
+            },
+        }
+        try js.endObject();
+        try js.objectField("steps");
+        try js.beginArray();
+        for (st.steps) |step| {
+            try js.beginObject();
+            try js.objectField("line");
+            try js.write(step.line);
+            try js.objectField("key");
+            try js.write(step.key);
+            switch (step.op) {
+                .run => |r| {
+                    try js.objectField("run");
+                    try js.beginObject();
+                    try js.objectField("args");
+                    try js.write(r.args);
+                    try js.objectField("env");
+                    try js.write(r.env);
+                    try js.objectField("workdir");
+                    try js.write(r.workdir);
+                    try js.objectField("user");
+                    try js.write(r.user);
+                    try js.objectField("cacheTargets");
+                    try js.write(r.cache_targets);
+                    try js.endObject();
+                },
+                .copy => |c| {
+                    try js.objectField("copy");
+                    try js.beginObject();
+                    try js.objectField("from");
+                    try js.beginObject();
+                    switch (c.from) {
+                        .context => {
+                            try js.objectField("context");
+                            try js.write(true);
+                        },
+                        .stage => |n| {
+                            try js.objectField("stage");
+                            try js.write(n);
+                        },
+                        .image => {
+                            try js.objectField("image");
+                            try js.write(true);
+                        },
+                    }
+                    try js.endObject();
+                    try js.objectField("sources");
+                    try js.beginArray();
+                    for (c.sources) |src| {
+                        try js.beginObject();
+                        try js.objectField(@tagName(src));
+                        try js.write(switch (src) {
+                            inline else => |v| v,
+                        });
+                        try js.endObject();
+                    }
+                    try js.endArray();
+                    try js.objectField("dest");
+                    try js.write(c.dest);
+                    try js.objectField("chown");
+                    try js.write(c.chown);
+                    if (c.chmod) |m| {
+                        try js.objectField("chmod");
+                        try js.print("\"{o}\"", .{m});
+                    }
+                    try js.objectField("unpack");
+                    try js.write(c.unpack);
+                    try js.endObject();
+                },
+                .workdir => |w| {
+                    try js.objectField("workdir");
+                    try js.beginObject();
+                    try js.objectField("path");
+                    try js.write(w.path);
+                    try js.objectField("user");
+                    try js.write(w.user);
+                    try js.endObject();
+                },
+            }
+            try js.endObject();
+        }
+        try js.endArray();
+        try js.endObject();
+    }
+    try js.endArray();
 }
 
 /// A base image's package URL, as BuildKit writes a material's: `pkg:docker/<name>@<tag>` with
@@ -2621,6 +2845,8 @@ const FakeBuilder = struct {
     hello: []const u8 = "",
     skipped: bool = false,
     args: []const docker_api.BuildRequest.Arg = &.{},
+    /// The last build was asked for its plan (a mode=max provenance's).
+    plan_asked: bool = false,
 
     fn builder(fb: *FakeBuilder) docker_api.Builder {
         return .{ .ptr = fb, .buildFn = build };
@@ -2644,6 +2870,21 @@ const FakeBuilder = struct {
         progress.say("hi\n");
         const labels = try a.alloc(images.Label, req.labels.len);
         for (req.labels, labels) |x, *y| y.* = .{ .name = x.name, .value = x.value };
+        fb.plan_asked = req.plan != null;
+        // The plan of `FROM alpine:3.22`, `COPY app /app`, in the request's allocator.
+        if (req.plan) |dest| dest.* = try a.dupe(docker_api.BuildStage, &.{.{
+            .index = 0,
+            .name = "",
+            .base = .{ .image = "alpine:3.22" },
+            .steps = &.{.{ .line = 2, .key = "k1", .op = .{ .copy = .{
+                .from = .context,
+                .sources = &.{.{ .path = "app" }},
+                .dest = "/app",
+                .chown = "",
+                .chmod = null,
+                .unpack = false,
+            } } }},
+        }});
         return .{ .image = .{
             .id = "sha256:" ++ @as([64]u8, @splat('b')),
             .created_ms = 1_765_000_000_000,
@@ -2660,6 +2901,7 @@ const FakeRunner = struct {
     target: []const u8 = "",
     user: []const u8 = "",
     had_provenance: bool = false,
+    provenance: []const u8 = "",
 
     fn runner(fr: *FakeRunner) docker_api.Runner {
         return .{ .ptr = fr, .pullFn = pull, .startFn = start, .pushFn = push, .layoutFn = layout };
@@ -2685,6 +2927,7 @@ const FakeRunner = struct {
         fr.target = try fa.dupe(u8, req.target);
         fr.user = if (req.creds) |c| try fa.dupe(u8, c.username) else "";
         fr.had_provenance = req.image.provenance != null;
+        fr.provenance = try fa.dupe(u8, req.image.provenance orelse "");
         return .{ .pushed = .{ .digest = "sha256:" ++ @as([64]u8, @splat('d')), .size = 600 } };
     }
 };
@@ -2826,6 +3069,8 @@ test "buildkit: buildx's build through the gateway: the session's files, the ima
     try testing.expectEqual(@as(usize, 1), files.excludes.items.len);
     try testing.expectEqualStrings("skip.txt", files.excludes.items[0]);
     try testing.expectEqualStrings("WHO", fb.args[0].name);
+    // A mode=min provenance says nothing of the builder's plan: it is not asked for.
+    try testing.expect(!fb.plan_asked);
 
     // The exporter's answer names the image the job's index has, with its label.
     const response = built.solved.messages[0];
@@ -2912,6 +3157,33 @@ test "buildkit: buildx's build through the gateway: the session's files, the ima
     try testing.expectEqualStrings("ci-user", fr.user);
     try testing.expect(fr.had_provenance);
     try testing.expectEqual(@as(u32, 1), files.credentials_asked.load(.acquire));
+    try testing.expect(std.mem.indexOf(u8, fr.provenance, runner_metadata) == null);
+
+    // build-push-action's on a public repository, mode=max: the push's provenance has the
+    // Dockerfile the session sent and the builder's plan, and no LLB.
+    var max_attrs = attrs;
+    max_attrs[4] = .{ "attest:provenance", "mode=max,builder-id=https://example.com/run/1" };
+    const maxed = try runBuild(&cli, a, "ref-max", &max_attrs, &.{ .{ "name", "registry.example.com/team/app:v3" }, .{ "push", "true" } });
+    try testing.expectEqual(h2.Status.ok, maxed.solved.status);
+    try testing.expect(fb.plan_asked);
+    try testing.expectEqualStrings("registry.example.com/team/app:v3", fr.target);
+    const M = struct {
+        builder: struct { id: []const u8 },
+        buildConfig: ?std.json.Value = null,
+        metadata: std.json.ArrayHashMap(std.json.Value),
+    };
+    const m = try std.json.parseFromSliceLeaky(M, a, fr.provenance, .{ .ignore_unknown_fields = true });
+    try testing.expectEqualStrings("https://example.com/run/1", m.builder.id);
+    try testing.expect(m.buildConfig == null);
+    const moby = m.metadata.map.get("https://mobyproject.org/buildkit@v1#metadata").?;
+    const dockerfile_info = moby.object.get("source").?.object.get("infos").?.array.items[0];
+    const enc = std.base64.standard.Encoder;
+    var data: [64]u8 = undefined;
+    try testing.expectEqualStrings(enc.encode(&data, "FROM alpine:3.22\nCOPY app /app\n"), dockerfile_info.object.get("data").?.string);
+    const stages = m.metadata.map.get(runner_metadata).?.object.get("stages").?.array.items;
+    const step = stages[0].object.get("steps").?.array.items[0];
+    try testing.expectEqual(@as(i64, 2), step.object.get("line").?.integer);
+    try testing.expectEqualStrings("/app", step.object.get("copy").?.object.get("dest").?.string);
 
     cli.stop();
     _ = s.stop();
@@ -3101,7 +3373,8 @@ test "buildkit: what is not served is refused by name at once, and an unknown me
     var with_cache: pb.Writer = .init(a);
     try with_cache.bytesAlways(8, cache.bytesWritten());
     const cases = [_]Case{
-        .{ .attrs = &.{.{ "attest:provenance", "mode=max" }}, .want = "mode=max provenance" },
+        .{ .attrs = &.{.{ "attest:provenance", "mode=most" }}, .want = "provenance mode=most" },
+        .{ .attrs = &.{.{ "attest:provenance", "mode=max,version=v1" }}, .want = "SLSA provenance version v1" },
         .{ .attrs = &.{.{ "attest:sbom", "" }}, .want = "an SBOM attestation (--sbom)" },
         .{ .attrs = &.{}, .extra = with_cache.bytesWritten(), .want = "importing or exporting a build cache" },
         .{ .attrs = &.{}, .exporter = &.{.{ "compression", "zstd" }}, .want = "the output's option compression" },
@@ -3197,4 +3470,114 @@ test "buildkit: the provenance is the real daemon's, field for field, for the sa
         std.debug.print("ours:\n{s}\n", .{ours});
         return error.TestUnexpectedResult;
     }
+}
+
+test "buildkit: a mode=max provenance is the real daemon's, field for field, where the runner did the same; no LLB, its own plan under its own key (Docker 29.1.3's max mode, captured)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The captured build's, pushed and its attestation read from the registry (BuildKit v0.26.2):
+    // `docker buildx build --provenance=mode=max --build-arg WHO=me --build-arg SECRETISH=s3cr3t
+    // --label l1=v1 --push .`, FROM busybox (pulled as its index's digest).
+    const dockerfile_text = "FROM busybox\nARG WHO\nARG SECRETISH\nCOPY hello.txt /hello.txt\nRUN echo hi $WHO > /who.txt\n";
+    var b: Build = .{ .arena = undefined, .ref = "ikuod93q1lbc5fxr0aqg39jbx", .started_ms = 1_797_294_183_525 };
+    b.attrs = &.{
+        .{ .key = "label:l1", .value = "v1" },
+        .{ .key = "filename", .value = "Dockerfile" },
+        .{ .key = "image-resolve-mode", .value = "local" },
+        .{ .key = "attest:provenance", .value = "mode=max" },
+        .{ .key = "build-arg:WHO", .value = "me" },
+        .{ .key = "build-arg:SECRETISH", .value = "s3cr3t" },
+    };
+    b.dockerfile_text = dockerfile_text;
+    // What the builder plans of it (`api_build.stagesOf`): the COPY and the RUN make layers, the
+    // ARGs do not.
+    const key_copy: []const u8 = &@as([64]u8, @splat('1'));
+    const key_run: []const u8 = &@as([64]u8, @splat('2'));
+    b.plan = &.{.{ .index = 0, .name = "", .base = .{ .image = "busybox" }, .steps = &.{
+        .{ .line = 4, .key = key_copy, .op = .{ .copy = .{
+            .from = .context,
+            .sources = &.{.{ .path = "hello.txt" }},
+            .dest = "/hello.txt",
+            .chown = "",
+            .chmod = null,
+            .unpack = false,
+        } } },
+        .{ .line = 5, .key = key_run, .op = .{ .run = .{
+            .args = &.{ "/bin/sh", "-c", "echo hi $WHO > /who.txt" },
+            .env = &.{ "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "WHO=me", "SECRETISH=s3cr3t" },
+            .workdir = "/",
+            .user = "",
+            .cache_targets = &.{},
+        } } },
+    } }};
+    var why: []const u8 = "";
+    const p = (try provenanceOf(a, b.attrs, &why)).?;
+    try testing.expect(p.max);
+    const img: docker_images.Image = .{
+        .id = "sha256:" ++ @as([64]u8, @splat('b')),
+        .created_ms = 0,
+        .config = .{},
+        .lowers = &.{},
+        .materials = &.{.{ .ref = "busybox", .digest = "sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5" }},
+    };
+    const ours = try predicateOf(a, undefined, &b, p, img);
+    var want = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("testdata/buildkit/provenance-max-docker-29.1.3.json"), .{});
+    var got = try std.json.parseFromSliceLeaky(std.json.Value, a, ours, .{});
+
+    // Where the runner differs, on purpose. BuildKit's LLB, which the runner never makes: its
+    // `buildConfig`, and in its metadata what names LLB steps (each step's Dockerfile lines, the
+    // layers each step's result is, how the Dockerfile itself was loaded). None of it is ours.
+    try testing.expect(want.object.swapRemove("buildConfig"));
+    try testing.expect(got.object.get("buildConfig") == null);
+    try testing.expect(std.mem.indexOf(u8, ours, "llbDefinition") == null);
+    try testing.expect(std.mem.indexOf(u8, ours, "digestMapping") == null);
+    const want_moby = want.object.getPtr("metadata").?.object.getPtr("https://mobyproject.org/buildkit@v1#metadata").?;
+    try testing.expect(want_moby.object.swapRemove("layers"));
+    const want_source = want_moby.object.getPtr("source").?;
+    try testing.expect(want_source.object.swapRemove("locations"));
+    const want_info = &want_source.object.getPtr("infos").?.array.items[0];
+    try testing.expect(want_info.object.swapRemove("llbDefinition"));
+    try testing.expect(want_info.object.swapRemove("digestMapping"));
+    // The runner's own plan, under a key of its own, which BuildKit's has not.
+    const got_meta = got.object.getPtr("metadata").?;
+    const plan = got_meta.object.get(runner_metadata).?;
+    try testing.expect(got_meta.object.swapRemove(runner_metadata));
+
+    // The rest is the real daemon's, field for field: the materials, the invocation, the
+    // completeness, and the Dockerfile itself (`source.infos`: its name, language and bytes).
+    if (!sameJson(want, got, "")) {
+        std.debug.print("ours:\n{s}\n", .{ours});
+        return error.TestUnexpectedResult;
+    }
+
+    // The plan says what was built, in the runner's terms: the stage's base and each step that
+    // made a layer, by its line and its layer's key.
+    const Plan = []const struct {
+        index: u32,
+        name: []const u8,
+        base: struct { image: []const u8 },
+        steps: []const struct {
+            line: u32,
+            key: []const u8,
+            copy: ?struct { from: struct { context: bool }, sources: []const struct { path: []const u8 }, dest: []const u8 } = null,
+            run: ?struct { args: []const []const u8, env: []const []const u8, workdir: []const u8 } = null,
+        },
+    };
+    const stages = try std.json.parseFromValueLeaky(Plan, a, plan.object.get("stages").?, .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(@as(usize, 1), stages.len);
+    try testing.expectEqualStrings("busybox", stages[0].base.image);
+    try testing.expectEqual(@as(usize, 2), stages[0].steps.len);
+    try testing.expectEqual(@as(u32, 4), stages[0].steps[0].line);
+    try testing.expectEqualStrings(key_copy, stages[0].steps[0].key);
+    try testing.expectEqualStrings("hello.txt", stages[0].steps[0].copy.?.sources[0].path);
+    try testing.expectEqualStrings("/hello.txt", stages[0].steps[0].copy.?.dest);
+    try testing.expectEqual(@as(u32, 5), stages[0].steps[1].line);
+    try testing.expectEqualStrings("echo hi $WHO > /who.txt", stages[0].steps[1].run.?.args[2]);
+    try testing.expectEqualStrings("WHO=me", stages[0].steps[1].run.?.env[1]);
+
+    // mode=min, for the same build, has none of what max adds.
+    b.attrs = &.{.{ .key = "attest:provenance", .value = "mode=min" }};
+    const min = try predicateOf(a, undefined, &b, (try provenanceOf(a, b.attrs, &why)).?, img);
+    try testing.expect(std.mem.indexOf(u8, min, "#metadata") == null);
 }
