@@ -448,6 +448,10 @@ pub const Config = struct {
     test_rootless_services: bool = false,
     /// Tests: `init` fails once the job's lock is the Backend's, as a failed network does.
     test_fail_after_lock: bool = false,
+    /// A root runner's job gets a slot and a network of its own (`jobNetwork`). Off only for
+    /// `zig-runner --check`'s sandbox (`check.zig`), which must take no slot, make no NAT rules
+    /// and turn on no forwarding: its one step runs `true`, in the host's network.
+    network: bool = true,
     /// Where the jobs' cgroups go, their limits and all jobs' (`RUNNER_NATIVE_CGROUP`,
     /// `RUNNER_NATIVE_MEMORY_MAX_MB`, `RUNNER_NATIVE_PIDS_MAX`).
     cgroup: cgroup.Config = .{},
@@ -531,6 +535,20 @@ pub fn configFor(
     cfg: *const config.Config,
     vouched: bool,
 ) !?Config {
+    var c = try settingsFor(arena, io, environ, cfg, vouched);
+    c.job_limits = try jobLimits(arena, io, c.cgroup);
+    return c;
+}
+
+/// `configFor` but for `Config.job_limits`, whose look for the jobs' cgroup parent makes it
+/// (`cgroup.parent`): what `zig-runner --check` reads the settings with, which changes nothing.
+pub fn settingsFor(
+    arena: Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    cfg: *const config.Config,
+    vouched: bool,
+) !Config {
     const cg: cgroup.Config = .{
         .parent = cfg.native_cgroup,
         .memory_max_mb = cfg.native_memory_max_mb,
@@ -597,7 +615,6 @@ pub fn configFor(
             .memory_mb = cfg.native_hashfiles_memory_mb,
             .timeout_s = cfg.native_hashfiles_timeout_s,
         },
-        .job_limits = try jobLimits(arena, io, cg),
     };
 }
 
@@ -883,10 +900,17 @@ fn probe(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config) !?[]const u8
     // for that job, saying why, not the probe's for every job. The probe's `true` needs none.
     probing.vouched = true;
     probing.cgroup.parent = "none";
-    var b = try init(arena, io, gpa, probing);
+    var why: []const u8 = "";
+    return sandboxOnce(arena, io, gpa, probing, &why);
+}
+
+/// One sandbox, made as a job's is (`init`) and running `true`: null when it ran, else why not.
+/// Without the operator's rootfs, the default image is pulled first, so this also says whether
+/// this machine can pull. An error is `init`'s, which says in `init_why` what failed.
+/// `probe`'s, and `zig-runner --check`'s with a throwaway store and no network (`check.zig`).
+pub fn sandboxOnce(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, init_why: *[]const u8) !?[]const u8 {
+    var b = try initWhy(arena, io, gpa, cfg, init_why);
     defer b.deinit();
-    // Without the operator's rootfs, the default image as pulled: the probe then also says
-    // whether this machine can pull.
     if (b.rootfs.len == 0) {
         var why: []const u8 = "";
         b.rootfs = (b.pull(job_steps.default_image, null, &why) catch |e| {
@@ -922,12 +946,12 @@ fn usernsHint(arena: Allocator, sysctl: []const u8, root: bool, exe: []const u8)
         "`apparmor_parser -r`, or run the runner as root", .{exe});
 }
 
-fn restrictSysctl(io: std.Io) []const u8 {
+pub fn restrictSysctl(io: std.Io) []const u8 {
     var buf: [8]u8 = undefined;
     return std.Io.Dir.cwd().readFile(io, restrict_userns_path, &buf) catch "0";
 }
 
-const restrict_userns_path = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+pub const restrict_userns_path = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 
 /// The NAT rules for the host's uplinks and the jobs' nameservers (`dns`) now, remembered so a
 /// job finds out cheaply whether either changed since (a laptop moving from cable to Wi-Fi,
@@ -1203,7 +1227,7 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
     // The network's helper first of what is left, so that it runs beside the cgroup's set-up and
     // the image's and caches': it needs the resolver's nameservers (the NAT rules) and nothing of
     // the cgroup. A job refused for want of limits is refused before (`jobLimitsOrRefuse`).
-    if (b.how.userns == .mapped) try b.jobNetwork(cfg, why);
+    if (b.how.userns == .mapped and cfg.network) try b.jobNetwork(cfg, why);
     t = phases.now();
     try b.jobCgroup(cfg, cg_parent, &id, why);
     _ = b.timings.since(arena, .cgroup, t);
@@ -5856,7 +5880,30 @@ pub fn testConfig(arena: Allocator, tmp: *std.testing.TmpDir) !Config {
         return skip(required, "ZIG_RUNNER_TEST_EXE is not set (`zig build test` sets it)");
     const exe = std.Io.Dir.cwd().realPathFileAlloc(io, exe_rel, arena) catch
         return skip(required, "the runner binary for native steps is not built");
-    const d = tmp.dir;
+    var cfg = try hostRootfs(arena, io, tmp.dir, exe);
+    // As root, the root runner's path where this machine has it: under limits, in a tree of the
+    // tests' own. They do not depend on it: nothing here takes more than it asks for by itself,
+    // and the tests that reach limits have parents of their own (`testCgroup`).
+    if (std.os.linux.geteuid() == 0 and try cgroup.parent(arena, io, test_parent) == .dir)
+        cfg.cgroup.parent = test_parent;
+    // One sandbox, to see whether this machine lets us make them at all.
+    var b = try init(arena, io, std.testing.allocator, cfg);
+    defer b.deinit();
+    var out: Captured = .{ .arena = arena };
+    const ended = try b.exec("true", &.{"PATH=/usr/bin"}, &.{}, 0, 0, out.output());
+    if (ended.failure.len > 0 or ended.code != 0)
+        return skip(required, try std.fmt.allocPrint(arena, "this machine cannot make a " ++
+            "native step's sandbox ({s}, exit {d})", .{ ended.failure, ended.code }));
+    // What `job_steps.run` asks before a job goes native: a refusal here would fail the tests'
+    // jobs in "Set up job".
+    if (try usable(arena, io, std.testing.allocator, cfg)) |why| return skip(required, why);
+    return cfg;
+}
+
+/// A rootfs of a few directories in `d` with the host's /usr bound into it, and a store beside it
+/// (`testConfigAt`): a sandbox with no image to pull, for the tests and for
+/// `zig-runner --check`'s throwaway store (`check.zig`). `exe` is the runner binary.
+pub fn hostRootfs(arena: Allocator, io: std.Io, d: std.Io.Dir, exe: []const u8) !Config {
     const dirs = [_][]const u8{
         "rootfs/etc/ssl", "rootfs/usr",  "rootfs/tmp",  "rootfs/dev", "rootfs/proc",
         "rootfs/sys",     "rootfs/root", "rootfs/home", "store",
@@ -5877,24 +5924,7 @@ pub fn testConfig(arena: Allocator, tmp: *std.testing.TmpDir) !Config {
         .sub_path = try std.fmt.allocPrint(arena, "rootfs/etc/{s}", .{f}),
         .data = "",
     });
-    var cfg = try testConfigAt(arena, try d.realPathFileAlloc(io, ".", arena), exe);
-    // As root, the root runner's path where this machine has it: under limits, in a tree of the
-    // tests' own. They do not depend on it: nothing here takes more than it asks for by itself,
-    // and the tests that reach limits have parents of their own (`testCgroup`).
-    if (std.os.linux.geteuid() == 0 and try cgroup.parent(arena, io, test_parent) == .dir)
-        cfg.cgroup.parent = test_parent;
-    // One sandbox, to see whether this machine lets us make them at all.
-    var b = try init(arena, io, std.testing.allocator, cfg);
-    defer b.deinit();
-    var out: Captured = .{ .arena = arena };
-    const ended = try b.exec("true", &.{"PATH=/usr/bin"}, &.{}, 0, 0, out.output());
-    if (ended.failure.len > 0 or ended.code != 0)
-        return skip(required, try std.fmt.allocPrint(arena, "this machine cannot make a " ++
-            "native step's sandbox ({s}, exit {d})", .{ ended.failure, ended.code }));
-    // What `job_steps.run` asks before a job goes native: a refusal here would fail the tests'
-    // jobs in "Set up job".
-    if (try usable(arena, io, std.testing.allocator, cfg)) |why| return skip(required, why);
-    return cfg;
+    return testConfigAt(arena, try d.realPathFileAlloc(io, ".", arena), exe);
 }
 
 /// `testConfig`'s backend over the directory `root` it made, with the runner binary `exe`: for a
@@ -5916,6 +5946,27 @@ pub fn testConfigAt(arena: Allocator, root: []const u8, exe: []const u8) !Config
             .{ .host = "/etc/ssl", .at = "/etc/ssl" },
         },
     };
+}
+
+test "native: a job with no network of its own takes no slot, starts no network helper and still runs" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    // `zig-runner --check`'s sandbox (`check.zig`): on a root runner, no slot's lock under
+    // /run/zig-runner, so no NAT rules and no forwarding turned on (`jobNetwork`).
+    cfg.network = false;
+    var b = try init(arena, std.testing.io, std.testing.allocator, cfg);
+    defer b.deinit();
+    try std.testing.expect(b.slot == null);
+    try std.testing.expect(b.net_helper == null);
+    try std.testing.expect(try b.networkPath() == null);
+    var out: Captured = .{ .arena = arena };
+    const ended = try b.exec("true", &.{"PATH=/usr/bin"}, &.{}, 0, 0, out.output());
+    try std.testing.expectEqualStrings("", ended.failure);
+    try std.testing.expect(ended.code == 0);
 }
 
 pub fn skip(required: bool, why: []const u8) error{ SkipZigTest, NativeTestsRequired } {

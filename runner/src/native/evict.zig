@@ -315,6 +315,97 @@ fn shortBy(arena: Allocator, root: []const u8, pct: u8) ?u64 {
     return (want - st.bavail) *| (std.math.cast(u64, st.frsize) orelse return null);
 }
 
+/// The filesystem at a path, in bytes, as `shortBy` sees it: for `zig-runner --check`'s look at
+/// whether the store's caps and floor fit it (`capsFit`).
+pub const Space = struct {
+    total: u64,
+    /// Free to a process that is not root: what `shortBy` holds against the floor.
+    available: u64,
+    /// `f_type`: overlayfs is `overlayfs_magic`.
+    fs_type: u64,
+};
+
+pub const overlayfs_magic: u64 = 0x794c7630;
+
+/// `path`'s filesystem, or null when it cannot be read.
+pub fn space(arena: Allocator, path: []const u8) ?Space {
+    const z = arena.dupeSentinel(u8, path, 0) catch return null;
+    var st: Statfs = undefined;
+    if (linux.errno(linux.syscall2(.statfs, @intFromPtr(z.ptr), @intFromPtr(&st))) != .SUCCESS)
+        return null;
+    const block = std.math.cast(u64, st.frsize) orelse return null;
+    return .{
+        .total = st.blocks *| block,
+        .available = st.bavail *| block,
+        .fs_type = std.math.cast(u64, st.type) orelse 0,
+    };
+}
+
+/// Whether the store's caps (`RUNNER_NATIVE_STORE_MAX_MB`, `_VOLUMES_MAX_MB`, `_IMAGES_MAX_MB`)
+/// and the disk's floor (`RUNNER_NATIVE_MIN_FREE_PCT`) fit the filesystem the store is on, and
+/// if not, by how much: what `zig-runner --check` refuses as overallocation. The caps together
+/// with the floor must fit the whole filesystem; and where the store is not made yet, what is
+/// free now (the rest is someone else's). A cap of volumes or images of 0 is none: then only
+/// the floor bounds them, and with no floor nothing does.
+pub const Fit = union(enum) {
+    fits,
+    /// The caps and the floor are more than the filesystem: `need` bytes against `room`.
+    over_total: struct { need: u64, room: u64 },
+    /// The caps and the floor are more than is free now, on a filesystem whose store is not made
+    /// yet: what is there is someone else's.
+    over_free: struct { need: u64, room: u64 },
+    /// Less than the floor is free already: every job's end would evict to get back to it.
+    under_floor: struct { free: u64, floor: u64 },
+    /// A cap of 0 and no floor: nothing bounds what the store may take.
+    unbounded,
+    /// A cap of 0 with a floor: only the floor bounds the uncapped part. The rest fits.
+    floor_only,
+};
+
+pub fn capsFit(store_max: u64, lim: Limits, fs: Space, store_made: bool) Fit {
+    const floor_bytes = fs.total / 100 * lim.min_free_pct;
+    if (fs.available < floor_bytes) return .{ .under_floor = .{ .free = fs.available, .floor = floor_bytes } };
+    const uncapped = lim.volumes_max_bytes == 0 or lim.images_max_bytes == 0;
+    if (uncapped and lim.min_free_pct == 0) return .unbounded;
+    const need = store_max +| lim.volumes_max_bytes +| lim.images_max_bytes +| floor_bytes;
+    if (need > fs.total) return .{ .over_total = .{ .need = need, .room = fs.total } };
+    // The floor is counted against all the filesystem holds; what is free now must take the
+    // caps on top of it.
+    if (!store_made and need -| floor_bytes > fs.available -| floor_bytes)
+        return .{ .over_free = .{ .need = need -| floor_bytes, .room = fs.available -| floor_bytes } };
+    return if (uncapped) .floor_only else .fits;
+}
+
+test "the store's caps and floor fit its filesystem, or how they do not" {
+    const gb: u64 = 1 << 30;
+    const defaults: Limits = .{};
+    const store_max = Store.default_max_bytes;
+    // The defaults (10 + 16 + 8 GiB, and 10%) on a 100 GiB disk, half free.
+    const big: Space = .{ .total = 100 * gb, .available = 50 * gb, .fs_type = 0 };
+    try std.testing.expectEqual(Fit.fits, capsFit(store_max, defaults, big, false));
+    // On a 32 GiB one they are overallocated: 34 GiB of caps and 3.2 of floor.
+    const small: Space = .{ .total = 32 * gb, .available = 30 * gb, .fs_type = 0 };
+    const over = capsFit(store_max, defaults, small, true);
+    try std.testing.expectEqual(34 * gb + small.total / 100 * 10, over.over_total.need);
+    try std.testing.expectEqual(small.total, over.over_total.room);
+    // Lowered to fit, they do.
+    const lowered: Limits = .{ .volumes_max_bytes = 8 * gb, .images_max_bytes = 4 * gb };
+    try std.testing.expectEqual(Fit.fits, capsFit(4 * gb, lowered, small, true));
+    // A disk whose other files leave the caps no room: refused before the store is made...
+    const full: Space = .{ .total = 100 * gb, .available = 20 * gb, .fs_type = 0 };
+    const no_room = capsFit(store_max, defaults, full, false);
+    try std.testing.expectEqual(34 * gb, no_room.over_free.need);
+    try std.testing.expectEqual(10 * gb, no_room.over_free.room);
+    // ...and not once it is, whose own files are in what is used.
+    try std.testing.expectEqual(Fit.fits, capsFit(store_max, defaults, full, true));
+    // Under the floor already.
+    const short: Space = .{ .total = 100 * gb, .available = 5 * gb, .fs_type = 0 };
+    try std.testing.expectEqual(5 * gb, capsFit(store_max, defaults, short, true).under_floor.free);
+    // No cap on volumes: the floor alone bounds them, and without it nothing does.
+    try std.testing.expectEqual(Fit.floor_only, capsFit(store_max, .{ .volumes_max_bytes = 0 }, big, true));
+    try std.testing.expectEqual(Fit.unbounded, capsFit(store_max, .{ .volumes_max_bytes = 0, .min_free_pct = 0 }, big, true));
+}
+
 /// `struct statfs`, on the 64-bit machines the runner has.
 const Statfs = extern struct {
     type: i64,
