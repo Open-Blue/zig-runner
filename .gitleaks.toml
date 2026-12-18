@@ -50,3 +50,18 @@ targetRules = ["generic-api-key"]
 paths = ['''^runner/src/native/oci/testregistry\.zig$''']
 regexTarget = "line"
 regexes = ['''"not-the-password", "dXNlcjpub3QtdGhlLXBhc3N3b3Jk" \}\);$''']
+
+# The buildx secret tests' env-given markers (first in feature/buildkit-secrets): made-up values
+# the tests give a build through the client's environment (`--secret id=..,env=ZR_SECRET`) and
+# then look for in the job's log, the store and the provenance. generic-api-key reads the
+# assignment to `env_secret` and the shell's `ZR_SECRET=` as keys.
+[[allowlists]]
+description = "Env-given test secret markers in runner/src/native/Backend.zig's buildx tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^runner/src/native/Backend\.zig$''']
+regexTarget = "line"
+regexes = [
+  '''^\s*const env_secret2? = "zr-env-secret-(other-)?[0-9a-f]{4,6}";$''',
+  '''^\s*\\\\export ZR_SECRET=zr-env-secret-(other-)?[0-9a-f]{4,6}$''',
+]
