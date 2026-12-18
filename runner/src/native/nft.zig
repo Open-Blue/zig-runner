@@ -290,11 +290,24 @@ fn explain(e: linux.E) []const u8 {
 pub const Policy = enum { none, accept, drop };
 
 pub fn forwardPolicy() Policy {
-    var sock = Socket.open() catch return .none;
+    return read().policy;
+}
+
+/// `forwardPolicy`, and whether nftables answered the read at all: what `zig-runner --check`
+/// says of the host's nftables, which the jobs' rules need (`apply`). Only a read: nothing is
+/// made or changed. `why` is null when nftables answered.
+pub const Reading = struct { why: ?[]const u8 = null, policy: Policy = .none };
+
+pub fn read() Reading {
+    var sock = Socket.open() catch return .{ .why = "an nftables netlink socket cannot be " ++
+        "opened: the kernel has no nf_tables, or this process may not use it" };
     defer sock.close();
-    const info = sock.chain("filter", "FORWARD") catch return .none;
-    const c = info orelse return .none;
-    return if (c.policy == nf_accept) .accept else if (c.policy == nf_drop) .drop else .none;
+    const info = sock.chain("filter", "FORWARD") catch |e| return .{ .why = switch (e) {
+        error.NetlinkSend, error.NoAnswer => "nftables did not answer a read of the host's chains",
+        else => "nftables refused a read of the host's chains (it needs root's CAP_NET_ADMIN)",
+    } };
+    const c = info orelse return .{};
+    return .{ .policy = if (c.policy == nf_accept) .accept else if (c.policy == nf_drop) .drop else .none };
 }
 
 // --- a job's source address ---

@@ -858,12 +858,12 @@ pub fn natRules(
     reach: []const Reach,
     egress_allow: []const Prefix,
 ) !?[]const u8 {
-    if (ups.len == 0) return "the host has no default route for the jobs' traffic to leave by";
-    const cwd = std.Io.Dir.cwd();
-    const fwd_path = "/proc/sys/net/ipv4/ip_forward";
-    const fwd = (try readProcCancelable(arena, io, fwd_path)) orelse "0";
-    if (!std.mem.startsWith(u8, fwd, "1")) {
-        cwd.writeFile(io, .{ .sub_path = fwd_path, .data = "1" }) catch |e| {
+    if (ups.len == 0) return no_uplink_why;
+    const fwd = (try readProcCancelable(arena, io, ip_forward_path)) orelse "0";
+    const legacy = (try readProcCancelable(arena, io, ip_tables_names_path)) orelse "";
+    const found = forwardFindings(fwd, nft.forwardPolicy(), legacy);
+    if (found.forwarding_off) {
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ip_forward_path, .data = "1" }) catch |e| {
             // A cancel is the job's stop, not the host refusing: it is returned, never the reason.
             if (e == error.Canceled) return error.Canceled;
             return try std.fmt.allocPrint(arena, "cannot turn on IPv4 forwarding: {s}", .{
@@ -873,18 +873,52 @@ pub fn natRules(
         std.log.warn("native: turned on IPv4 forwarding (net.ipv4.ip_forward=1, host-wide) for " ++
             "the jobs' NAT; it stays on (docs/native-backend.md)", .{});
     }
-    if (nft.forwardPolicy() != .drop)
-        std.log.warn("native: the host's FORWARD policy is ACCEPT (or it has no filter), so " ++
-            "with IPv4 forwarding on it routes for its neighbours; set it to DROP (the jobs' " ++
-            "traffic has rules of its own)", .{});
-    // Rules made with iptables-legacy are not nftables': a legacy FORWARD policy of DROP would
-    // drop the jobs' traffic past the runner's accepts.
-    const legacy = (try readProcCancelable(arena, io, "/proc/net/ip_tables_names")) orelse "";
-    if (std.mem.indexOf(u8, legacy, "filter") != null)
-        std.log.warn("native: this host has iptables-legacy tables (/proc/net/ip_tables_names), " ++
-            "which the jobs' nftables rules do not reach; a legacy FORWARD policy of DROP " ++
-            "would cut the jobs' traffic", .{});
+    if (found.policy_accepts) std.log.warn("native: " ++ policy_accepts_why, .{});
+    if (found.legacy_tables) std.log.warn("native: " ++ legacy_tables_why, .{});
     return nft.apply(subnet, ups, dns, reach, egress_allow);
+}
+
+pub const ip_forward_path = "/proc/sys/net/ipv4/ip_forward";
+pub const ip_tables_names_path = "/proc/net/ip_tables_names";
+pub const no_uplink_why = "the host has no default route for the jobs' traffic to leave by";
+pub const policy_accepts_why = "the host's FORWARD policy is ACCEPT (or it has no filter), so " ++
+    "with IPv4 forwarding on it routes for its neighbours; set it to DROP (the jobs' traffic has " ++
+    "rules of its own)";
+pub const legacy_tables_why = "this host has iptables-legacy tables (" ++ ip_tables_names_path ++
+    "), which the jobs' nftables rules do not reach; a legacy FORWARD policy of DROP would cut " ++
+    "the jobs' traffic";
+
+/// What the host's forwarding set-up means for the jobs' network, found from what was read and
+/// changing nothing: `natRules` warns of it and then acts, and `zig-runner --check` reports it
+/// (`check.zig`). `ip_forward` is `ip_forward_path`'s text, `ip_tables_names` the legacy tables'
+/// list (`ip_tables_names_path`, empty where the kernel has none).
+pub const ForwardFindings = struct {
+    /// IPv4 forwarding is off: `natRules` turns it on, host-wide, and it stays on.
+    forwarding_off: bool,
+    /// `policy_accepts_why`.
+    policy_accepts: bool,
+    /// `legacy_tables_why`: rules made with iptables-legacy are not nftables', so a legacy
+    /// FORWARD policy of DROP would drop the jobs' traffic past the runner's accepts.
+    legacy_tables: bool,
+};
+
+pub fn forwardFindings(ip_forward: []const u8, policy: nft.Policy, ip_tables_names: []const u8) ForwardFindings {
+    return .{
+        .forwarding_off = !std.mem.startsWith(u8, ip_forward, "1"),
+        .policy_accepts = policy != .drop,
+        .legacy_tables = std.mem.indexOf(u8, ip_tables_names, "filter") != null,
+    };
+}
+
+test "the host's forwarding set-up is found from what was read" {
+    const bare = forwardFindings("0\n", .none, "");
+    try std.testing.expect(bare.forwarding_off and bare.policy_accepts and !bare.legacy_tables);
+    const firewalled = forwardFindings("1\n", .drop, "");
+    try std.testing.expect(!firewalled.forwarding_off and !firewalled.policy_accepts);
+    try std.testing.expect(forwardFindings("1\n", .accept, "").policy_accepts);
+    // Legacy tables matter when one is the filter table: nat alone leaves the jobs' traffic alone.
+    try std.testing.expect(forwardFindings("1\n", .drop, "nat\nfilter\n").legacy_tables);
+    try std.testing.expect(!forwardFindings("1\n", .drop, "nat\n").legacy_tables);
 }
 
 /// The host's uplinks: the interfaces of its IPv4 default routes (`/proc/net/route`), the bridge

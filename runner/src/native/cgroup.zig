@@ -301,6 +301,117 @@ fn resolve(arena: Allocator, io: std.Io, want: []const u8) error{Canceled}!Paren
     return .{ .dir = dir };
 }
 
+/// What `parent` would find for `want`, found by reading only: no cgroup is made, no controller
+/// given and no process moved (`resolve` does all three). For `zig-runner --check` (`check.zig`).
+pub const Inspection = struct {
+    /// The jobs' parent, or why there would be none, in `resolve`'s words.
+    found: Parent,
+    /// The parent is not there yet: the runner makes it at its first job.
+    made_later: bool = false,
+    /// There is no cgroup v2 hierarchy at all.
+    no_v2: bool = false,
+};
+
+pub fn inspect(arena: Allocator, io: std.Io, want: []const u8) error{ Canceled, OutOfMemory }!Inspection {
+    if (std.mem.eql(u8, want, "none")) return .{ .found = .{ .none = "RUNNER_NATIVE_CGROUP=none" } };
+    if (!isCgroup2(arena, mount_point))
+        return .{ .found = .{ .none = "there is no cgroup v2 hierarchy at " ++ mount_point }, .no_v2 = true };
+    var self = std.mem.eql(u8, want, "self");
+    if (want.len == 0) {
+        if (linux.geteuid() != 0) return .{ .found = .{ .none = not_delegated } };
+        // As `resolve`: a root cgroup that holds processes is a cgroup namespace's, which takes
+        // `self`.
+        if (couldHold(arena, default_parent)) |e| {
+            if (e != error.HasProcesses or !atNamespaceRoot(io))
+                return .{ .found = cannotHold(arena, default_parent, e) };
+            self = true;
+        }
+        if (!self) return .{ .found = .{ .dir = default_parent }, .made_later = !exists(arena, default_parent) };
+    }
+    const dir: []const u8 = if (self) dir: {
+        var buf: [4096]u8 = undefined;
+        const text = std.Io.Dir.cwd().readFile(io, "/proc/self/cgroup", &buf) catch |e| {
+            if (e == error.Canceled) return error.Canceled;
+            return .{ .found = .{ .none = "the runner's own cgroup cannot be read" } };
+        };
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        const rel = while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, "0::")) break std.mem.trimEnd(u8, line[3..], "\n");
+        } else return .{ .found = .{ .none = "the runner is in no cgroup v2 cgroup" } };
+        const own = if (std.mem.eql(u8, rel, "/"))
+            mount_point
+        else
+            try std.fmt.allocPrint(arena, "{s}{s}", .{ mount_point, rel });
+        // `selfParent` moves the runner's processes into a leaf and gives `own`'s children the
+        // controllers: both writes to `own`.
+        if (!(hasControllers(arena, own, "cgroup.controllers") catch false) or !writable(arena, own))
+            return .{ .found = .{ .none = "the runner's own cgroup cannot hold its jobs': is it " ++
+                "delegated to the runner?" } };
+        break :dir try std.fmt.allocPrint(arena, "{s}/jobs", .{own});
+    } else dir: {
+        if (!within(want)) return .{ .found = .{ .none = "RUNNER_NATIVE_CGROUP is not a cgroup's " ++
+            "path under " ++ mount_point } };
+        if (couldHold(arena, want)) |e| return .{ .found = cannotHold(arena, want, e) };
+        break :dir try std.fmt.allocPrint(arena, "{s}/jobs", .{want});
+    };
+    return .{ .found = .{ .dir = dir }, .made_later = !exists(arena, dir) };
+}
+
+/// Why `ensure` would fail on `dir`, found without writing: null when it would not.
+fn couldHold(arena: Allocator, dir: []const u8) ?anyerror {
+    if (!exists(arena, dir)) {
+        // Made under its parent, which must give it the controllers, or have them to give.
+        const up = std.fs.path.dirname(dir) orelse return error.NotACgroup;
+        if (!exists(arena, up)) return error.NotACgroup;
+        if (!writable(arena, up)) return error.AccessDenied;
+        return if (hasControllers(arena, up, "cgroup.controllers") catch false) null else error.ControllersUnavailable;
+    }
+    if (!(hasControllers(arena, dir, "cgroup.controllers") catch false)) {
+        const up = std.fs.path.dirname(dir) orelse return error.ControllersUnavailable;
+        if (!(hasControllers(arena, up, "cgroup.controllers") catch false)) return error.ControllersUnavailable;
+    }
+    if (hasControllers(arena, dir, "cgroup.subtree_control") catch false) return null;
+    if (!writable(arena, dir)) return error.AccessDenied;
+    // Controllers are given to a cgroup's children only while it holds no process.
+    var buf: [64]u8 = undefined;
+    const procs = readRaw(arena, dir, "cgroup.procs", &buf) orelse return null;
+    return if (std.mem.trim(u8, procs, " \n").len > 0) error.HasProcesses else null;
+}
+
+fn exists(arena: Allocator, dir: []const u8) bool {
+    const p = arena.dupeSentinel(u8, dir, 0) catch return false;
+    return linux.errno(linux.access(p, linux.F_OK)) == .SUCCESS;
+}
+
+/// Whether this process may make cgroups in `dir` and write its files (a read-only mount, or
+/// one another user owns, says no).
+fn writable(arena: Allocator, dir: []const u8) bool {
+    const p = std.fmt.allocPrintSentinel(arena, "{s}/cgroup.subtree_control", .{dir}, 0) catch return false;
+    return linux.errno(linux.access(p, linux.W_OK)) == .SUCCESS;
+}
+
+test "native cgroup: inspecting where the jobs' cgroups would go makes nothing" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var raw: [4]u8 = undefined;
+    std.testing.io.random(&raw);
+    const want = try std.fmt.allocPrint(arena, mount_point ++ "/zr-inspect-{x}", .{raw});
+    const seen = try inspect(arena, std.testing.io, want);
+    // Whatever the machine (no cgroup v2, a user who may not make one there, or root who may),
+    // the cgroup it named is still not there.
+    try std.testing.expect(!exists(arena, want));
+    switch (seen.found) {
+        .dir => |d| {
+            try std.testing.expect(seen.made_later);
+            try std.testing.expect(std.mem.startsWith(u8, d, want));
+        },
+        .none => {},
+    }
+    const none = try inspect(arena, std.testing.io, "none");
+    try std.testing.expectEqualStrings("RUNNER_NATIVE_CGROUP=none", none.found.none);
+}
+
 fn cannotHold(arena: Allocator, dir: []const u8, e: anyerror) Parent {
     return .{ .none = std.fmt.allocPrint(
         arena,

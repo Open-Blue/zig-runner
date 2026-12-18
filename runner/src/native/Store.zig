@@ -219,30 +219,118 @@ pub fn secure(arena: Allocator, io: std.Io, root: []const u8, how: Prepare) !?[]
 /// when none.
 pub fn unsafeParents(arena: Allocator, io: std.Io, root: []const u8, owner: u32) !?[]const u8 {
     const real = try std.Io.Dir.cwd().realPathFileAlloc(io, root, arena);
-    for ([_][]const u8{ root, real }) |path| {
-        var dir: []const u8 = path;
-        while (std.fs.path.dirname(dir)) |up| : (dir = up) {
-            const z = try arena.dupeSentinel(u8, up, 0);
-            var st: linux.Statx = undefined;
-            if (linux.errno(linux.statx(linux.AT.FDCWD, z, 0, .{ .UID = true, .GID = true, .MODE = true }, &st)) != .SUCCESS)
-                return try std.fmt.allocPrint(arena, "{s}, above the native store, cannot be read", .{up});
-            if (st.uid != 0 and st.uid != owner) return try std.fmt.allocPrint(
-                arena,
-                "{s}, above the native store {s}, is owned by uid {d}, who could replace the " ++
-                    "store; its directories must be root's (or the rootless runner's own)",
-                .{ up, root, st.uid },
-            );
-            // Group root's write is root's (a umask of 002 gives it to what root makes).
-            const writable: u32 = if (st.gid == 0) 0o002 else 0o022;
-            if (st.mode & writable != 0 and st.mode & linux.S.ISVTX == 0) return try std.fmt.allocPrint(
-                arena,
-                "{s}, above the native store {s}, is writable by its group or others (mode {o}) " ++
-                    "without the sticky bit, so another user could replace the store",
-                .{ up, root, st.mode & 0o7777 },
-            );
-        }
+    for ([_][]const u8{ root, real }) |path|
+        if (try unsafeFrom(arena, std.fs.path.dirname(path), root, owner)) |why| return why;
+    return null;
+}
+
+/// `unsafeParents`' test of `first` and every directory above it, for the store at `root`.
+fn unsafeFrom(arena: Allocator, first: ?[]const u8, root: []const u8, owner: u32) !?[]const u8 {
+    var next = first;
+    while (next) |up| : (next = std.fs.path.dirname(up)) {
+        const z = try arena.dupeSentinel(u8, up, 0);
+        var st: linux.Statx = undefined;
+        if (linux.errno(linux.statx(linux.AT.FDCWD, z, 0, .{ .UID = true, .GID = true, .MODE = true }, &st)) != .SUCCESS)
+            return try std.fmt.allocPrint(arena, "{s}, above the native store, cannot be read", .{up});
+        if (st.uid != 0 and st.uid != owner) return try std.fmt.allocPrint(
+            arena,
+            "{s}, above the native store {s}, is owned by uid {d}, who could replace the " ++
+                "store; its directories must be root's (or the rootless runner's own)",
+            .{ up, root, st.uid },
+        );
+        // Group root's write is root's (a umask of 002 gives it to what root makes).
+        const writable: u32 = if (st.gid == 0) 0o002 else 0o022;
+        if (st.mode & writable != 0 and st.mode & linux.S.ISVTX == 0) return try std.fmt.allocPrint(
+            arena,
+            "{s}, above the native store {s}, is writable by its group or others (mode {o}) " ++
+                "without the sticky bit, so another user could replace the store",
+            .{ up, root, st.mode & 0o7777 },
+        );
     }
     return null;
+}
+
+/// What `secure` would find of the store at `root`, found by reading only: no directory is made
+/// and no owner or mode changed. For `zig-runner --check` (`check.zig`).
+pub const Inspection = struct {
+    /// Why the runner would refuse the store, as `secure` says it; null when it would not.
+    unsafe: ?[]const u8 = null,
+    /// The store is not there yet: the runner makes it, and the directories up to it, at its
+    /// first job.
+    missing: bool = false,
+    /// The store's owner and mode when they are not the runner's and 0700, which `secure` makes
+    /// them (a root runner may change the owner; a rootless one only the mode of its own).
+    owner: ?u32 = null,
+    mode: ?u32 = null,
+    /// The store, or the nearest directory above it that exists: where its filesystem is seen.
+    existing: []const u8 = "",
+};
+
+pub fn inspect(arena: Allocator, io: std.Io, root: []const u8, how: Prepare) !Inspection {
+    if (!std.fs.path.isAbsolute(root)) return .{
+        .unsafe = try std.fmt.allocPrint(arena, "the native store {s} is not an absolute path", .{root}),
+    };
+    const owner = linux.geteuid();
+    var existing: []const u8 = root;
+    while (!present(arena, existing)) existing = std.fs.path.dirname(existing) orelse "/";
+    if (existing.len != root.len) {
+        var found: Inspection = .{ .missing = true, .existing = existing };
+        var st: linux.Statx = undefined;
+        const z = try arena.dupeSentinel(u8, existing, 0);
+        if (linux.errno(linux.statx(linux.AT.FDCWD, z, 0, .{ .TYPE = true }, &st)) != .SUCCESS or
+            !linux.S.ISDIR(st.mode))
+        {
+            found.unsafe = try std.fmt.allocPrint(arena, "{s}, on the way to the native store {s}, " ++
+                "is not a directory", .{ existing, root });
+            return found;
+        }
+        if (how.check_parents) {
+            // What the runner makes on the way is its own, mode 0755: only what is there counts.
+            const real = try std.Io.Dir.cwd().realPathFileAlloc(io, existing, arena);
+            for ([_][]const u8{ existing, real }) |path|
+                if (try unsafeFrom(arena, path, root, owner)) |why| {
+                    found.unsafe = why;
+                    return found;
+                };
+        }
+        if (linux.errno(linux.access(z, linux.W_OK)) != .SUCCESS)
+            found.unsafe = try std.fmt.allocPrint(arena, "the native store {s} cannot be made: " ++
+                "{s} is not writable by the runner (uid {d})", .{ root, existing, owner });
+        return found;
+    }
+    var found: Inspection = .{ .existing = root };
+    if (how.check_parents) if (try unsafeParents(arena, io, root, owner)) |why| {
+        found.unsafe = why;
+        return found;
+    };
+    const flags: linux.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+    const rc = linux.open(try arena.dupeSentinel(u8, root, 0), flags, 0);
+    const fd = std.math.cast(linux.fd_t, rc) orelse -1;
+    if (linux.errno(rc) != .SUCCESS or fd < 0) {
+        found.unsafe = try std.fmt.allocPrint(arena, "the native store {s} cannot be opened as a " ++
+            "directory through no symlink", .{root});
+        return found;
+    }
+    defer _ = linux.close(fd);
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .UID = true, .MODE = true }, &st)) != .SUCCESS)
+        return error.Stat;
+    if (st.uid != owner) {
+        found.owner = st.uid;
+        // Only root may give the store to itself (`secure`'s `fchown`).
+        if (owner != 0) found.unsafe = try std.fmt.allocPrint(arena, "the native store {s} is " ++
+            "owned by uid {d}, not the runner's (uid {d}), and the runner cannot make it its own", .{
+            root, st.uid, owner,
+        });
+    }
+    if (st.mode & 0o7777 != 0o700) found.mode = st.mode & 0o7777;
+    return found;
+}
+
+/// Whether `path` names anything (a dangling symlink is nothing).
+fn present(arena: Allocator, path: []const u8) bool {
+    const z = arena.dupeSentinel(u8, path, 0) catch return false;
+    return linux.errno(linux.access(z, linux.F_OK)) == .SUCCESS;
 }
 
 fn layerDir(s: Store, arena: Allocator, key: Key) ![]const u8 {
@@ -2923,6 +3011,45 @@ fn removeAt(arena: Allocator, io: std.Io, dir: linux.fd_t, name: [*:0]const u8, 
 }
 
 // --- tests ---
+
+test "native store: inspecting the store makes nothing, and finds what the runner would refuse" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "open/shut");
+    const open_dir = try std.fmt.allocPrintSentinel(arena, "{s}/open", .{base}, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.chmod(open_dir, 0o777)));
+    const shut = try std.fmt.allocPrintSentinel(arena, "{s}/open/shut", .{base}, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.chmod(shut, 0o755)));
+
+    // A store not made yet is left so, and seen from the directory it would be made in.
+    const missing = try std.fmt.allocPrint(arena, "{s}/open/shut/a/store", .{base});
+    const found = try inspect(arena, io, missing, .{ .check_parents = false });
+    try std.testing.expect(found.missing and found.unsafe == null);
+    try std.testing.expectEqualStrings(shut, found.existing);
+    try std.testing.expect(!present(arena, try std.fmt.allocPrint(arena, "{s}/open/shut/a", .{base})));
+    // A directory on the way that anyone may write, with no sticky bit, would let anyone replace
+    // the store: refused, as `secure` refuses it.
+    const refused = try inspect(arena, io, missing, .{});
+    try std.testing.expect(std.mem.indexOf(u8, refused.unsafe.?, "writable by its group or others") != null);
+    try std.testing.expect(!present(arena, try std.fmt.allocPrint(arena, "{s}/open/shut/a", .{base})));
+    // A store there with another mode than 700 is said, and left as it is: the runner makes it so.
+    const made = try std.fmt.allocPrintSentinel(arena, "{s}/open/shut/made", .{base}, 0);
+    try tmp.dir.createDirPath(io, "open/shut/made");
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.chmod(made, 0o755)));
+    const existing = try inspect(arena, io, made, .{ .check_parents = false });
+    try std.testing.expect(!existing.missing and existing.unsafe == null);
+    try std.testing.expectEqual(@as(?u32, 0o755), existing.mode);
+    var st: linux.Statx = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.statx(linux.AT.FDCWD, made, 0, .{ .MODE = true }, &st)));
+    try std.testing.expectEqual(@as(u32, 0o755), st.mode & 0o7777);
+    // A relative path is no store's.
+    try std.testing.expect((try inspect(arena, io, "relative/store", .{})).unsafe != null);
+}
 
 test "native store: a tree's digest: the same tree anywhere digests alike; content, mode and xattrs count" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
