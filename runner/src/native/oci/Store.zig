@@ -10,8 +10,10 @@
 //! the lock beside it (`hold`, `ensure`) until it ends, and `evict.zig` takes what no job holds.
 //!
 //!   <store>/oci/blobs/sha256/<hex>     a blob, written only once its digest checked
-//!   <store>/oci/refs/<hex>.<platform>  a pinned index's manifest for this platform (`image.zig`)
-//!   <store>/oci/refs/tag-<hex>.<platform>  what a tag resolved to, and when (`image.zig`)
+//!   <store>/oci/refs/pinned-<hex>.<platform>  a pinned index's manifest for this platform, as
+//!                                      a pull without credentials found it (`image.zig`)
+//!   <store>/oci/refs/tag-<hex>.<platform>  what a tag resolved to, and when; a pinned index's,
+//!                                      as a pull with credentials found it (`image.zig`)
 //!   <store>/oci/images/<hex>/          an image by its manifest's digest: `rootfs/`,
 //!                                      `config.json`, `manifest.json` (`<hex>.rootless/` for a
 //!                                      rootless runner's, all its own); `oci-blob` once a push
@@ -51,8 +53,11 @@ pub fn blobsLock(s: Store, arena: Allocator) ![]const u8 {
     return std.fmt.allocPrint(arena, "{s}/oci/blobs.lock", .{s.root});
 }
 
+/// A pinned index's record, for pulls without credentials. Named apart from the `<hex>.<platform>`
+/// records before it, which pulls with credentials wrote too: those are never read, and go with
+/// their image (`evict.zig`).
 pub fn refPath(s: Store, arena: Allocator, digest: []const u8, platform: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}/oci/refs/{s}.{s}", .{ s.root, digest["sha256:".len..], platform });
+    return std.fmt.allocPrint(arena, "{s}/oci/refs/pinned-{s}.{s}", .{ s.root, digest["sha256:".len..], platform });
 }
 
 /// The store's directories, only the runner's: a pulled rootfs holds the image's set-uid files

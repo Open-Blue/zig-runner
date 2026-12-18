@@ -5468,7 +5468,7 @@ fn pullBefore(
     deadline: std.Io.Duration,
     why: *[]const u8,
 ) !oci.Image {
-    const img = try pullWithin(b.arena, b.gpa, b.io, b.store_cfg.root, b.how.userns == .mapped, image, creds, deadline, b.gate, b.image_tag_ttl_s, why);
+    const img = try pullWithin(b.arena, b.gpa, b.io, b.store_cfg.root, b.how.userns == .mapped, image, creds, null, deadline, b.gate, b.image_tag_ttl_s, why);
     errdefer img.lock.close(b.io);
     // Held to the job's end, as its layers are: eviction leaves it alone (`evict.zig`).
     try b.held.append(b.arena, img.lock);
@@ -5477,7 +5477,8 @@ fn pullBefore(
 
 /// `pull` without a job (`docker_action.unsupported`, which decides the backend before the job
 /// starts): into the store at `root`, with the image's owners when `owners` (a root runner). The
-/// caller closes the image's lock (`oci.Image.lock`).
+/// caller closes the image's lock (`oci.Image.lock`). `tokens` answer a token challenge before the
+/// token service is asked with `creds` (`oci.Request.tokens`).
 pub fn pullAt(
     arena: Allocator,
     gpa: Allocator,
@@ -5486,10 +5487,11 @@ pub fn pullAt(
     owners: bool,
     image: []const u8,
     creds: ?registry.Credentials,
+    tokens: ?*registry.TokenSource,
     tag_ttl_s: u32,
     why: *[]const u8,
 ) !oci.Image {
-    return pullWithin(arena, gpa, io, root, owners, image, creds, pull_deadline, null, tag_ttl_s, why);
+    return pullWithin(arena, gpa, io, root, owners, image, creds, tokens, pull_deadline, null, tag_ttl_s, why);
 }
 
 fn pullWithin(
@@ -5500,13 +5502,14 @@ fn pullWithin(
     owners: bool,
     image: []const u8,
     creds: ?registry.Credentials,
+    tokens: ?*registry.TokenSource,
     deadline: std.Io.Duration,
     gate: ?*admission.Gate,
     tag_ttl_s: u32,
     why: *[]const u8,
 ) !oci.Image {
     const store: ImageStore = .{ .root = root };
-    const req: oci.Request = .{ .image = image, .creds = creds, .owners = owners, .gate = gate, .tag_ttl_s = tag_ttl_s };
+    const req: oci.Request = .{ .image = image, .creds = creds, .tokens = tokens, .owners = owners, .gate = gate, .tag_ttl_s = tag_ttl_s };
     const r = try http.within(io, deadline, pullInto, .{
         arena, gpa, io, store, req, why,
     });
@@ -13674,6 +13677,68 @@ test "native docker api: a step's docker push sends the image its job built, by 
     try std.testing.expectEqual(@as(usize, 2), doc.layers.len);
     const cfg_text = (try server.blob(arena, "test/app", doc.config.digest)).?;
     try std.testing.expect(std.mem.indexOf(u8, cfg_text, "\"Cmd\":[\"cat\",\"/built\"]") != null);
+}
+
+test "native docker api: a buildx build FROM a private image has the client's docker login, through its session; the credentials reach the token service alone and stay nowhere, and a job without them is refused the image" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    cfg.docker_api = true;
+    const secret = "zr-pull-secret-5d1c";
+    const basic = "dXNlcjp6ci1wdWxsLXNlY3JldC01ZDFj"; // base64 of user:<secret>
+    const img = try testregistry.testImage(arena, "test/img", "1", try testImageLayers(arena), "\"PATH=/usr/bin:/bin\"", true);
+    var server: testregistry.Server = .{ .routes = img.routes, .private = true, .basic = "Basic " ++ basic };
+    try server.start();
+    defer server.stop();
+    const ref = try server.image(arena, "test/img:1");
+    // A root runner's job has a network of its own, where the host's loopback (this registry's
+    // token service) is not: its buildx is told to fetch no tokens (BUILDKIT_NO_CLIENT_TOKEN), and
+    // the runner asks the token service with the session's credentials, as BuildKit then does.
+    // A rootless runner's job shares the host's network: its buildx fetches the token itself.
+    const root = std.os.linux.geteuid() == 0;
+    const script = try std.fmt.allocPrint(arena,
+        \\if ! docker buildx version >/dev/null 2>&1; then echo "buildx: ""none"; exit 0; fi
+        \\{s}
+        \\mkdir -p /tmp/pb/dcfg && cd /tmp/pb
+        \\printf 'FROM {s}\nRUN cat /etc/marker\nCOPY --from={s} /etc/marker /copied\n' > Dockerfile
+        \\# What docker login writes.
+        \\printf '{{"auths":{{"127.0.0.1:{d}":{{"auth":"%s"}}}}}}' "$(printf 'user:{s}' | base64)" > dcfg/config.json
+        \\DOCKER_CONFIG=/tmp/pb/dcfg docker buildx build --load -t pb:1 --progress plain . 2>&1 || echo "build: ""failed"
+        \\echo "loaded: $(docker image inspect -f '{{{{.Id}}}}' pb:1)"
+    , .{ if (root) "export BUILDKIT_NO_CLIENT_TOKEN=1" else "", ref, ref, server.port, secret });
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    if (std.mem.indexOf(u8, got.text, "buildx: none") != null) return;
+    errdefer std.debug.print("{s}\n", .{got.text});
+    try expectAll(got.text, &.{ "from the image", "loaded: sha256:" });
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "build: failed") == null);
+    // The password in the script that wrote it, and nowhere else; its Basic form nowhere at all.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, got.text, secret));
+    try std.testing.expect(std.mem.indexOf(u8, got.text, basic) == null);
+    // Never at the registry's API or its blobs' CDN: only at its token service.
+    try std.testing.expectEqual(@as(u32, 0), server.basic_elsewhere.load(.acquire));
+    // Nothing of the image store's holds them, in a name or in bytes.
+    try testregistry.expectNoTrace(arena, try std.fmt.allocPrint(arena, "{s}/oci", .{cfg.store}), &.{ secret, basic });
+
+    // Another job, with no login, on the same store, where the private image now is: the registry
+    // is asked, as for any pull with other credentials, and refuses.
+    const anon = try std.fmt.allocPrint(arena,
+        \\if ! docker buildx version >/dev/null 2>&1; then echo "buildx: ""none"; exit 0; fi
+        \\mkdir -p /tmp/pa/dcfg && cd /tmp/pa && echo '{{}}' > dcfg/config.json
+        \\printf 'FROM {s}\nRUN cat /etc/marker\n' > Dockerfile
+        \\DOCKER_CONFIG=/tmp/pa/dcfg docker buildx build --load -t pa:1 --progress plain . 2>&1 || echo "build: ""refused"
+    , .{ref});
+    const before = server.requests.load(.acquire);
+    const refused = try runNativeJob(arena, cfg, testJob(&.{testStep(anon)}), .root);
+    try std.testing.expect(refused.res.succeeded);
+    errdefer std.debug.print("{s}\n", .{refused.text});
+    try expectAll(refused.text, &.{ "build: refused", "could not be pulled natively", "token service answered HTTP 401" });
+    try std.testing.expect(std.mem.indexOf(u8, refused.text, "from the image") == null);
+    try std.testing.expect(server.requests.load(.acquire) > before);
 }
 
 test "native docker api: docker buildx build with the docker driver, as build-push-action runs it: --load with its labels, args and ignore file, docker build through it, --push with its provenance, by the digests buildx reports" {

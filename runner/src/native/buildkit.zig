@@ -1664,12 +1664,18 @@ fn credentialsFor(c: *Call, b: *Build, target: []const u8) !?registry.Credential
     const ref = try registry.parseRef(a, target);
     const sess = (try sessionFor(c.s, c.st.conn, b.session)) orelse return null;
     defer sess.conn.releaseUser();
+    return askCredentials(a, sess, ref.host);
+}
+
+/// `Auth/Credentials` for `host`, asked of the session's client; null when it has none or serves
+/// none.
+fn askCredentials(a: Allocator, sess: *Session, host: []const u8) !?registry.Credentials {
     const method = "/moby.filesync.v1.Auth/Credentials";
     if (!sess.serves(method)) return null;
     const st = try h2.call(sess.conn, method, &.{});
     defer st.release();
     var req: pb.Writer = .init(a);
-    try req.bytes(1, ref.host);
+    try req.bytes(1, host);
     try h2.writeMessage(st, req.bytesWritten(), true);
     const m = (h2.readMessage(st, a, 1 << 20) catch return null) orelse return null;
     var user: []const u8 = "";
@@ -1685,6 +1691,132 @@ fn credentialsFor(c: *Call, b: *Build, target: []const u8) !?registry.Credential
     if (user.len == 0) return .{ .username = "", .password = "", .identity_token = secret };
     return .{ .username = user, .password = secret };
 }
+
+/// The client's `docker login` for a build's pulls (`FROM`, `COPY --from`), through its session's
+/// Auth service, as BuildKit's puller asks for it (`registry.CredentialSource`). BuildKit asks on a
+/// registry's challenge: `Auth/Credentials` for a `Basic` one; for a `Bearer` one
+/// `Auth/GetTokenAuthority`, then `Auth/FetchToken`, the client asking the token service itself
+/// (or, when the client gives no authority, `Credentials`, and the token service is asked with
+/// them). The runner asks `Credentials` before it pulls, since its store records a tag's resolution
+/// under the credentials that made it (`oci/image.zig`), and with none the pull is anonymous, as
+/// without a session; with some, a `Bearer` challenge is answered as BuildKit answers it. What the
+/// client says is never logged; each host is asked once per build.
+const SessionAuth = struct {
+    iface: registry.CredentialSource = .{ .credentialsFn = credentials, .tokens = .{ .fetchFn = token } },
+    sess: *Session,
+    io: std.Io,
+    /// The answers so far, by host: a challenge may come on a pull's fetching threads.
+    mu: std.Io.Mutex = .init,
+    hosts: [max_hosts]Host = undefined,
+    n: usize = 0,
+    /// Sent with `GetTokenAuthority`, as BuildKit's: what the client's key is made for.
+    salt: [32]u8,
+
+    const max_hosts = 8;
+    const Host = struct {
+        name: [256]u8,
+        len: usize,
+        creds: ?registry.Credentials,
+        /// Whether the client fetches tokens for it (`GetTokenAuthority` gave a key); null until asked.
+        authority: ?bool = null,
+    };
+
+    fn init(sess: *Session, io: std.Io) SessionAuth {
+        var x: SessionAuth = .{ .sess = sess, .io = io, .salt = undefined };
+        io.random(&x.salt);
+        return x;
+    }
+
+    /// Locked.
+    fn find(x: *SessionAuth, host: []const u8) ?*Host {
+        for (x.hosts[0..x.n]) |*h| if (std.mem.eql(u8, h.name[0..h.len], host)) return h;
+        return null;
+    }
+
+    /// The client's credentials for `host`, in `arena` (the build's own), once per build.
+    fn credentials(iface: *registry.CredentialSource, arena: Allocator, host: []const u8) anyerror!?registry.Credentials {
+        const x: *SessionAuth = @fieldParentPtr("iface", iface);
+        x.mu.lockUncancelable(x.io);
+        defer x.mu.unlock(x.io);
+        if (x.find(host)) |h| return h.creds;
+        const creds = try askCredentials(arena, x.sess, host);
+        if (x.n < max_hosts and host.len <= 256) {
+            const h = &x.hosts[x.n];
+            h.* = .{ .name = undefined, .len = host.len, .creds = creds };
+            @memcpy(h.name[0..host.len], host);
+            x.n += 1;
+        }
+        return creds;
+    }
+
+    /// A token the client fetched for `req`, or null when it fetches none (no authority).
+    fn token(src: *registry.TokenSource, arena: Allocator, req: registry.TokenRequest, why: *[]const u8) anyerror!?[]const u8 {
+        const iface: *registry.CredentialSource = @fieldParentPtr("tokens", src);
+        const x: *SessionAuth = @fieldParentPtr("iface", iface);
+        const known: ?bool = blk: {
+            x.mu.lockUncancelable(x.io);
+            defer x.mu.unlock(x.io);
+            break :blk if (x.find(req.host)) |h| h.authority else null;
+        };
+        const has = known orelse has: {
+            const got = try x.authority(arena, req.host);
+            x.mu.lockUncancelable(x.io);
+            defer x.mu.unlock(x.io);
+            if (x.find(req.host)) |h| h.authority = got;
+            break :has got;
+        };
+        if (!has) return null;
+        return x.fetchToken(arena, req, why);
+    }
+
+    /// Whether the client fetches tokens for `host`: `GetTokenAuthority` answered with a key.
+    /// `Unavailable` (buildx with `BUILDKIT_NO_CLIENT_TOKEN`), `Unimplemented` or no key is no.
+    fn authority(x: *SessionAuth, a: Allocator, host: []const u8) !bool {
+        const method = "/moby.filesync.v1.Auth/GetTokenAuthority";
+        if (!x.sess.serves(method) or !x.sess.serves("/moby.filesync.v1.Auth/FetchToken")) return false;
+        const st = try h2.call(x.sess.conn, method, &.{});
+        defer st.release();
+        var req: pb.Writer = .init(a);
+        try req.bytes(1, host);
+        try req.bytes(2, &x.salt);
+        try h2.writeMessage(st, req.bytesWritten(), true);
+        const m = (h2.readMessage(st, a, 1 << 20) catch return false) orelse return false;
+        var r: pb.Reader = .init(m);
+        var key: []const u8 = "";
+        while (r.next() catch return false) |f| if (f.num == 1) {
+            key = f.bytes() catch return false;
+        };
+        return key.len > 0;
+    }
+
+    /// `FetchToken`: the client asks the token service with its login and answers the token.
+    fn fetchToken(x: *SessionAuth, a: Allocator, tr: registry.TokenRequest, why: *[]const u8) !?[]const u8 {
+        const st = try h2.call(x.sess.conn, "/moby.filesync.v1.Auth/FetchToken", &.{});
+        defer st.release();
+        var req: pb.Writer = .init(a);
+        try req.bytes(1, "buildkit-client");
+        try req.bytes(2, tr.host);
+        try req.bytes(3, tr.realm);
+        try req.bytes(4, tr.service);
+        for (tr.scopes) |scope| try req.bytes(5, scope);
+        try h2.writeMessage(st, req.bytesWritten(), true);
+        const m = h2.readMessage(st, a, 1 << 20) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => return error.NoToken,
+        };
+        if (m == null) {
+            const end = h2.ended(st, a) catch return error.NoToken;
+            why.* = end.message;
+            return error.NoToken;
+        }
+        var r: pb.Reader = .init(m.?);
+        while (r.next() catch return error.NoToken) |f| if (f.num == 1) {
+            const t = f.bytes() catch return error.NoToken;
+            if (t.len > 0) return t;
+        };
+        return error.NoToken;
+    }
+};
 
 // --- the gateway: LLBBridge ---
 
@@ -1856,6 +1988,7 @@ fn gatewaySolve(c: *Call) !void {
         break :blk if (b.provenance) |p| p.max else false;
     };
     var plan: []const docker_api.BuildStage = &.{};
+    var auth: SessionAuth = .init(sess, s.io);
     const built = builder.buildFn(builder.ptr, a, .{
         .context = dir_path,
         .dockerfile = fe.filename,
@@ -1865,6 +1998,7 @@ fn gatewaySolve(c: *Call) !void {
         .no_cache = fe.no_cache,
         .labels = fe.labels.items,
         .plan = if (max) &plan else null,
+        .auth = &auth.iface,
     }, said.progress()) catch |e| docker_api.Built{ .failed = try std.fmt.allocPrint(a, "the build: {t}", .{e}) };
     switch (built) {
         .failed => |w| {
@@ -2556,6 +2690,23 @@ const FakeCli = struct {
     mu: std.Io.Mutex = .init,
     on_session: h2.Conn.OnStream = .{ .onFn = onSessionStream },
 
+    /// Words, each followed by a space, as long as they fit.
+    const Text = struct {
+        buf: [512]u8 = undefined,
+        len: usize = 0,
+
+        fn add(t: *Text, word: []const u8) void {
+            if (t.len + word.len + 1 > t.buf.len) return;
+            @memcpy(t.buf[t.len..][0..word.len], word);
+            t.buf[t.len + word.len] = ' ';
+            t.len += word.len + 1;
+        }
+
+        fn text(t: *const Text) []const u8 {
+            return t.buf[0..t.len];
+        }
+    };
+
     /// What the session serves: the directories by their `dir-name`, and the credentials.
     const Files = struct {
         dockerfile: []const u8,
@@ -2563,6 +2714,13 @@ const FakeCli = struct {
         /// The exclude patterns the runner sent for the context, as the client saw them.
         excludes: std.ArrayList([]const u8) = .empty,
         credentials_asked: std.atomic.Value(u32) = .init(0),
+        /// The `Auth` methods called, by their names, each followed by a space; behind `mu`.
+        auth_calls: Text = .{},
+        /// Whether `GetTokenAuthority` gives a key (buildx's default), or says `Unavailable` (as
+        /// with `BUILDKIT_NO_CLIENT_TOKEN`).
+        authority: bool = true,
+        /// The last `FetchToken`'s fields, space-separated; behind `mu`.
+        fetched: Text = .{},
         /// What `FileSend/DiffCopy` brought (an exporter's tar), and its `exporter-md-*` digest.
         received: std.ArrayList(u8) = .empty,
         received_digest: std.ArrayList(u8) = .empty,
@@ -2741,6 +2899,40 @@ const FakeCli = struct {
         var r: h2.Reply = .{ .s = st };
         const headers = st.headers orelse return;
         const path = h2.field(headers, ":path") orelse "";
+        if (std.mem.startsWith(u8, path, "/moby.filesync.v1.Auth/")) {
+            const f = cli.files;
+            f.mu.lockUncancelable(testing.io);
+            f.auth_calls.add(path["/moby.filesync.v1.Auth/".len..]);
+            f.mu.unlock(testing.io);
+        }
+        if (std.mem.eql(u8, path, "/moby.filesync.v1.Auth/GetTokenAuthority")) {
+            const m = (h2.readMessage(st, a, 1 << 20) catch return) orelse return;
+            var mr: pb.Reader = .init(m);
+            var salt: usize = 0;
+            while (mr.next() catch return) |fld| if (fld.num == 2) {
+                salt = (fld.bytes() catch return).len;
+            };
+            // buildx's: a key made for the salt, or no client tokens at all.
+            if (!cli.files.authority or salt == 0) return r.finish(a, .unavailable, "client side tokens disabled") catch return;
+            var w: pb.Writer = .init(a);
+            w.bytes(1, &@as([32]u8, @splat(7))) catch return;
+            r.send(w.bytesWritten()) catch return;
+            return r.finish(a, .ok, "") catch return;
+        }
+        if (std.mem.eql(u8, path, "/moby.filesync.v1.Auth/FetchToken")) {
+            const m = (h2.readMessage(st, a, 1 << 20) catch return) orelse return;
+            const f = cli.files;
+            f.mu.lockUncancelable(testing.io);
+            f.fetched = .{};
+            var mr: pb.Reader = .init(m);
+            while (mr.next() catch null) |fld| f.fetched.add(fld.bytes() catch "");
+            f.mu.unlock(testing.io);
+            var w: pb.Writer = .init(a);
+            w.bytes(1, "client-token") catch return;
+            w.uint(2, 300) catch return;
+            r.send(w.bytesWritten()) catch return;
+            return r.finish(a, .ok, "") catch return;
+        }
         if (std.mem.eql(u8, path, "/moby.filesync.v1.Auth/Credentials")) {
             _ = cli.files.credentials_asked.fetchAdd(1, .acq_rel);
             _ = h2.readMessage(st, a, 1 << 20) catch return;
@@ -2847,6 +3039,11 @@ const FakeBuilder = struct {
     args: []const docker_api.BuildRequest.Arg = &.{},
     /// The last build was asked for its plan (a mode=max provenance's).
     plan_asked: bool = false,
+    /// A registry the build pulls from, asking `req.auth` as a pull does: its credentials (twice,
+    /// as two `FROM`s of one registry would), then a token for a `Bearer` challenge. What it got,
+    /// in `pulled`: the user and the token, or `-` for none.
+    pull_from: []const u8 = "",
+    pulled: []const u8 = "",
 
     fn builder(fb: *FakeBuilder) docker_api.Builder {
         return .{ .ptr = fb, .buildFn = build };
@@ -2871,6 +3068,18 @@ const FakeBuilder = struct {
         const labels = try a.alloc(images.Label, req.labels.len);
         for (req.labels, labels) |x, *y| y.* = .{ .name = x.name, .value = x.value };
         fb.plan_asked = req.plan != null;
+        if (fb.pull_from.len > 0) if (req.auth) |au| {
+            _ = try au.credentialsFn(au, a, fb.pull_from);
+            const creds = try au.credentialsFn(au, a, fb.pull_from);
+            var why: []const u8 = "";
+            const token = try au.tokens.fetchFn(&au.tokens, a, .{
+                .host = fb.pull_from,
+                .realm = "https://auth.example.com/token",
+                .service = "registry.example.com",
+                .scopes = &.{"repository:team/base:pull"},
+            }, &why);
+            fb.pulled = try std.fmt.allocPrint(fa, "{s} {s}", .{ if (creds) |c| c.username else "-", token orelse "-" });
+        };
         // The plan of `FROM alpine:3.22`, `COPY app /app`, in the request's allocator.
         if (req.plan) |dest| dest.* = try a.dupe(docker_api.BuildStage, &.{.{
             .index = 0,
@@ -3184,6 +3393,59 @@ test "buildkit: buildx's build through the gateway: the session's files, the ima
     const step = stages[0].object.get("steps").?.array.items[0];
     try testing.expectEqual(@as(i64, 2), step.object.get("line").?.integer);
     try testing.expectEqualStrings("/app", step.object.get("copy").?.object.get("dest").?.string);
+
+    cli.stop();
+    _ = s.stop();
+    stopped = true;
+}
+
+test "buildkit: a build's pulls have the client's docker login through its session, asked as BuildKit asks: Credentials for the registry, then a token the client fetched" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fb: FakeBuilder = .{ .pull_from = "registry.example.com" };
+    defer fb.arena.deinit();
+    var fr: FakeRunner = .{};
+    defer fr.arena.deinit();
+    const s = try testServer(&fb, &fr, &tmp);
+    var stopped = false;
+    defer if (!stopped) {
+        _ = s.stop();
+    };
+    var files: FakeCli.Files = .{
+        .dockerfile = "FROM registry.example.com/team/base:1\nCOPY app /app\n",
+        .context = &.{ .{ .path = "app", .body = null }, .{ .path = "app/hello.txt", .body = "hi" } },
+    };
+    defer files.deinit();
+    var cli: FakeCli = .{ .files = &files };
+    try cli.start(s.path, &.{
+        "/moby.filesync.v1.FileSync/DiffCopy",         "/moby.filesync.v1.Auth/Credentials",
+        "/moby.filesync.v1.Auth/GetTokenAuthority",    "/moby.filesync.v1.Auth/FetchToken",
+        "/moby.filesync.v1.Auth/VerifyTokenAuthority",
+    });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // buildx's default: the client has a key for the registry, and fetches the token itself with
+    // its login; the runner has the token. The host is asked once a build, whatever asks again.
+    const built = try runBuild(&cli, a, "ref-auth", &.{.{ "filename", "Dockerfile" }}, &.{.{ "name", "app:v1" }});
+    try testing.expectEqual(h2.Status.ok, built.solved.status);
+    try testing.expectEqualStrings("ci-user client-token", fb.pulled);
+    try testing.expectEqualStrings("Credentials GetTokenAuthority FetchToken ", files.auth_calls.text());
+    try testing.expectEqualStrings("buildkit-client registry.example.com https://auth.example.com/token " ++
+        "registry.example.com repository:team/base:pull ", files.fetched.text());
+    // Neither the password nor the token is in what the build said.
+    for (built.status) |m| for ([_][]const u8{ "ci-password", "client-token" }) |secret|
+        try testing.expect(std.mem.indexOf(u8, m, secret) == null);
+
+    // A client that fetches no tokens (BUILDKIT_NO_CLIENT_TOKEN): no token from it, and the pull
+    // asks the token service with the credentials, as BuildKit then does.
+    files.authority = false;
+    files.auth_calls = .{};
+    const again = try runBuild(&cli, a, "ref-auth-2", &.{.{ "filename", "Dockerfile" }}, &.{.{ "name", "app:v2" }});
+    try testing.expectEqual(h2.Status.ok, again.solved.status);
+    try testing.expectEqualStrings("ci-user -", fb.pulled);
+    try testing.expectEqualStrings("Credentials GetTokenAuthority ", files.auth_calls.text());
 
     cli.stop();
     _ = s.stop();

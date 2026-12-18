@@ -140,6 +140,7 @@ pub const Builds = struct {
                 // The server is the job's while a build runs: it stops after the job's last step.
                 .images = &b.docker_api_server.?.images,
                 .stop = &x.stopping,
+                .auth = req.auth,
                 .arena = own.allocator(),
             },
         });

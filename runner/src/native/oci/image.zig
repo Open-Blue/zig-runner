@@ -40,6 +40,9 @@ pub fn hostPlatform() ?Platform {
 pub const Request = struct {
     image: []const u8,
     creds: ?registry.Credentials = null,
+    /// Where a `Bearer` challenge's token comes from first (`registry.TokenSource`): a BuildKit
+    /// session's client. Only with `creds`, which say whose the pull is (the tag's record).
+    tokens: ?*registry.TokenSource = null,
     /// Give files the image's owners (a root runner; `layer.Options.owners`).
     owners: bool,
     platform: ?Platform = null,
@@ -117,8 +120,11 @@ pub fn pull(
     try store.prepare(arena, io);
     const cwd = std.Io.Dir.cwd();
 
-    // A pinned reference seen before: its platform's manifest is known, and its rootfs is here.
-    if (ref.digest) |d| {
+    // A pinned reference seen before, by a pull without credentials: its platform's manifest is
+    // known, and its rootfs is here. One pulled with credentials is recorded as a tag is, under
+    // them (`tagPath`): a digest is no secret (a provenance's materials name it), so what a login
+    // was let pull is not served to a pull without it, or with another.
+    if (ref.digest) |d| if (req.creds == null) {
         const known = cwd.readFileAlloc(io, try store.refPath(arena, d, platform.name()), arena, .limited(128)) catch |e| switch (e) {
             error.OutOfMemory, error.Canceled => |x| return x,
             else => null,
@@ -126,10 +132,10 @@ pub fn pull(
         if (known) |m| if (registry.validDigest(m)) {
             if (try fromKnown(arena, io, store, d, m, req.owners)) |img| return img;
         };
-    }
+    };
 
     // A tag resolved lately, or whose last resolution the registry may fail to repeat.
-    const tag_path: ?[]const u8 = if (ref.digest == null) try tagPath(arena, io, store, ref, req.creds, platform) else null;
+    const tag_path: ?[]const u8 = if (ref.digest == null or req.creds != null) try tagPath(arena, io, store, ref, req.creds, platform) else null;
     const known_tag: ?TagRecord = if (tag_path) |p| try readTag(arena, io, p) else null;
     if (known_tag) |k| {
         const age = std.Io.Clock.real.now(io).toSeconds() - k.at;
@@ -146,7 +152,7 @@ pub fn pull(
     const covered = max_stale > 0 and age_s >= 0 and age_s <= max_stale;
     var fallback: ?Image = if (known_tag != null and covered) try fromKnown(arena, io, store, known_tag.?.top, known_tag.?.manifest, req.owners) else null;
     errdefer if (fallback) |f| f.lock.close(io);
-    var c: registry.Client = .{ .arena = arena, .io = io, .ref = ref, .creds = req.creds, .wait_on_limit = fallback == null };
+    var c: registry.Client = .{ .arena = arena, .io = io, .ref = ref, .creds = req.creds, .tokens = if (req.creds != null) req.tokens else null, .wait_on_limit = fallback == null };
     errdefer if (c.why.len > 0 and why.len == 0) {
         why.* = c.why;
     };
@@ -215,7 +221,7 @@ pub fn pull(
         why.* = try std.fmt.allocPrint(arena, "{s}: the manifest is not an image's", .{req.image});
         return error.BadManifest;
     }
-    if (ref.digest) |d| try writeRef(arena, io, try store.refPath(arena, d, platform.name()), man.digest);
+    if (ref.digest) |d| if (req.creds == null) try writeRef(arena, io, try store.refPath(arena, d, platform.name()), man.digest);
     if (tag_path) |p| try writeTag(arena, io, p, top.digest, man.digest);
 
     const started = std.Io.Clock.awake.now(io).toMilliseconds();

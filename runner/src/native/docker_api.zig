@@ -126,6 +126,10 @@ pub const BuildRequest = struct {
     /// Set to what the builder planned, in the request's allocator, when the build gets as far
     /// as a plan: for a provenance's `mode=max` (`buildkit.zig`). Null for none wanted.
     plan: ?*[]const BuildStage = null,
+    /// The client's registry credentials for the images the build pulls (a BuildKit session's
+    /// `Auth`); null, and they are pulled anonymously. Never logged, and never in a key, an image
+    /// or its provenance.
+    auth: ?*registry.CredentialSource = null,
 
     pub const Arg = struct { name: []const u8, value: []const u8 };
 };

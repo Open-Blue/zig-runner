@@ -330,7 +330,9 @@ symlink). Both kinds mix freely.
   as many as the gate's `fetchConcurrency` allows for the layers and cores (3 with no gate).
 - **Tags**: a tag's resolution is reused for `RUNNER_IMAGE_TAG_TTL` seconds (300), then checked with
   one `HEAD` of the manifest (Docker Hub does not count it). A digest-pinned image in the store
-  needs no request. When the registry cannot answer (network, 429, 5xx) and the store holds the
+  needs no request when an anonymous pull resolved it; one pulled with credentials is recorded as
+  a tag is, under them, so a digest (which a provenance names) never lets a pull without them, or
+  with others, have a private image from the store. When the registry cannot answer (network, 429, 5xx) and the store holds the
   tag's last resolution, that image runs for up to `RUNNER_IMAGE_TAG_MAX_STALE` (a day), logged as
   `kind=image_tag_reused`. A 401, 403 or 404 is an error. A resolution belongs to the credentials
   that made it (an HMAC keyed by a per-store secret).
@@ -765,7 +767,9 @@ tags, submodules or LFS content, as with actions/checkout without git.
   to HTTP/2 (`native/h2.zig`, `native/protobuf.zig`, `native/buildkit.zig`). The runner answers
   `Control` and the gateway's `LLBBridge` calls, fetches the Dockerfile and the context through the
   CLI's session (`FileSync/DiffCopy`, the `.dockerignore` applied by the client), and builds with
-  the same builder. `--load`, `--push` (the session's credentials), `--iidfile` and
+  the same builder. A private base image is pulled with the client's `docker login`, through the
+  session (`Auth/Credentials`, and tokens the client fetches by `Auth/FetchToken`). `--load`,
+  `--push` (the session's credentials), `--iidfile` and
   `--metadata-file` work, with a `mode=min` or `mode=max` SLSA provenance (max with the Dockerfile
   and the builder's plan, never an LLB the runner did not make): pushed as an attestation manifest
   in an image index, as Docker does. What it cannot honour (SBOMs, cache import and export,
