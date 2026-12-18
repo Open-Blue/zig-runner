@@ -40,6 +40,10 @@ pub const Server = struct {
     routes: []const Route = &.{},
     /// Token auth on the API, with these Basic credentials for the token.
     private: bool = false,
+    /// The `Authorization` the token service takes: `user:pass` unless set.
+    basic: []const u8 = "Basic dXNlcjpwYXNz",
+    /// Requests that came with `Basic` credentials anywhere but the token service.
+    basic_elsewhere: std.atomic.Value(u32) = .init(0),
     /// Answers as if the connection were kept, then closes it.
     stale: bool = false,
     /// Closes every connection once its request is read, without answering it.
@@ -149,6 +153,8 @@ fn answer(s: *Server, conn: Io.net.Stream) bool {
     }
     if (std.mem.eql(u8, path, "/quit")) return true;
     _ = s.requests.fetchAdd(1, .acq_rel);
+    if (std.mem.startsWith(u8, auth, "Basic ") and !std.mem.startsWith(u8, path, "/token"))
+        _ = s.basic_elsewhere.fetchAdd(1, .acq_rel);
     if (head_request) _ = s.heads.fetchAdd(1, .acq_rel);
     if (s.mute.load(.acquire)) return false;
     if (std.mem.startsWith(u8, path, "/token?") and s.resets.load(.acquire) > 0) {
@@ -164,7 +170,7 @@ fn answer(s: *Server, conn: Io.net.Stream) bool {
     var hb: [256]u8 = undefined;
 
     if (std.mem.startsWith(u8, path, "/token?")) {
-        if (s.private and !std.mem.eql(u8, auth, "Basic dXNlcjpwYXNz"))
+        if (s.private and !std.mem.eql(u8, auth, s.basic))
             return respond(s, out, "401 Unauthorized", "", "text/plain", "bad credentials");
         return respond(s, out, "200 OK", "", "application/json", "{\"token\":\"tok\"}");
     }
@@ -704,13 +710,117 @@ test "native oci pull: token auth with credentials, an index, gzip and zstd laye
     try testing.expect(again.pulled == null);
     try testing.expectEqualStrings(got.rootfs, again.rootfs);
     try testing.expect(server.requests.load(.acquire) - before <= 4);
-    // Pinned by the index's digest, once seen: no request at all.
+    // Pinned by the index's digest, once seen with the same login: no request at all.
     const pinned = try std.fmt.allocPrint(arena, "{s}@{s}", .{ try server.image(arena, "test/img:1"), img.index });
-    _ = try image.pull(arena, testing.allocator, io, store, .{ .image = pinned, .creds = .{ .username = "user", .password = "pass" }, .owners = false }, &why);
+    const login: registry_api.Credentials = .{ .username = "user", .password = "pass" };
+    _ = try image.pull(arena, testing.allocator, io, store, .{ .image = pinned, .creds = login, .owners = false, .tag_ttl_s = 300 }, &why);
     const seen = server.requests.load(.acquire);
-    const cached = try image.pull(arena, testing.allocator, io, store, .{ .image = pinned, .owners = false }, &why);
+    const cached = try image.pull(arena, testing.allocator, io, store, .{ .image = pinned, .creds = login, .owners = false, .tag_ttl_s = 300 }, &why);
     try testing.expectEqual(seen, server.requests.load(.acquire));
     try testing.expectEqualStrings(got.rootfs, cached.rootfs);
+    // Without it, the digest is no key to the store's copy: the registry is asked, and refuses.
+    try testing.expectError(error.Unauthorized, image.pull(arena, testing.allocator, io, store, .{ .image = pinned, .owners = false, .tag_ttl_s = 300 }, &why));
+    try testing.expect(server.requests.load(.acquire) > seen);
+}
+
+/// No file under `root` has any of `secrets` in its name or its bytes.
+pub fn expectNoTrace(arena: Allocator, root: []const u8, secrets: []const []const u8) !void {
+    var dir = try std.Io.Dir.cwd().openDir(testing.io, root, .{ .iterate = true });
+    defer dir.close(testing.io);
+    var walker = try dir.walk(arena);
+    defer walker.deinit();
+    var files: usize = 0;
+    while (try walker.next(testing.io)) |e| {
+        for (secrets) |x| if (std.mem.indexOf(u8, e.path, x) != null) {
+            std.debug.print("{s}/{s} is named with a secret\n", .{ root, e.path });
+            return error.TestUnexpectedResult;
+        };
+        if (e.kind != .file) continue;
+        const bytes = e.dir.readFileAlloc(testing.io, e.basename, arena, .limited(64 << 20)) catch continue;
+        files += 1;
+        for (secrets) |x| if (std.mem.indexOf(u8, bytes, x) != null) {
+            std.debug.print("{s}/{s} holds a secret\n", .{ root, e.path });
+            return error.TestUnexpectedResult;
+        };
+    }
+    // Something was looked at: a store with nothing in it proves nothing.
+    try testing.expect(files > 0);
+}
+
+/// A token source as a BuildKit session's client is one: it asks the token service with its own
+/// login (here, the test's Basic credentials) and hands back the token; `give` false, it fetches
+/// none. What it was asked is kept.
+const ClientTokens = struct {
+    iface: registry_api.TokenSource = .{ .fetchFn = fetch },
+    give: bool = true,
+    /// Fails as buildx's does when the token service refuses its login.
+    fail: bool = false,
+    asked: u32 = 0,
+    scopes: []const u8 = "",
+
+    fn fetch(src: *registry_api.TokenSource, arena: Allocator, req: registry_api.TokenRequest, why: *[]const u8) anyerror!?[]const u8 {
+        const x: *ClientTokens = @fieldParentPtr("iface", src);
+        x.asked += 1;
+        x.scopes = try std.mem.join(arena, " ", req.scopes);
+        if (x.fail) {
+            why.* = "failed to fetch oauth token: unexpected status: 401 Unauthorized";
+            return error.NoToken;
+        }
+        if (!x.give) return null;
+        return "tok";
+    }
+};
+
+test "native oci pull: a token from the client's session answers a token challenge, and the credentials go nowhere" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store: Store = .{ .root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena) };
+    const one = try tinyImage(arena, "test/img", "t", "one");
+    var server: Server = .{ .routes = one.routes, .private = true };
+    try server.start();
+    defer server.stop();
+    const ref = try server.image(arena, "test/img:t");
+    // Credentials the token service would refuse: only the client's token can let the pull in.
+    const login: registry_api.Credentials = .{ .username = "user", .password = "not-the-password" };
+    var tokens: ClientTokens = .{};
+    var why: []const u8 = "";
+    const got = try image.pull(arena, testing.allocator, testing.io, store, .{ .image = ref, .creds = login, .tokens = &tokens.iface, .owners = false }, &why);
+    got.lock.close(testing.io);
+    try testing.expectEqualStrings(one.index, got.digest);
+    try testing.expect(tokens.asked >= 1);
+    try testing.expectEqualStrings("repository:test/img:pull", tokens.scopes);
+    // The runner sent the credentials nowhere: no Basic at all, at the token service or elsewhere.
+    try testing.expectEqual(@as(u32, 0), server.basic_elsewhere.load(.acquire));
+
+    // A source with no token: the token service is asked with the credentials, and refuses them.
+    tokens.give = false;
+    why = "";
+    var fresh = testing.tmpDir(.{});
+    defer fresh.cleanup();
+    const other: Store = .{ .root = try fresh.dir.realPathFileAlloc(testing.io, ".", arena) };
+    try testing.expectError(error.Unauthorized, image.pull(arena, testing.allocator, testing.io, other, .{ .image = ref, .creds = login, .tokens = &tokens.iface, .owners = false }, &why));
+    try testing.expect(std.mem.indexOf(u8, why, "token service answered HTTP 401") != null);
+    try testing.expect(std.mem.indexOf(u8, why, "not-the-password") == null);
+    // Asked of the token service alone, never of the registry's API or its blobs' CDN.
+    try testing.expectEqual(@as(u32, 0), server.basic_elsewhere.load(.acquire));
+    // Nothing in either store holds them, in any file's name or bytes.
+    for ([_]Store{ store, other }) |st| try expectNoTrace(arena, st.root, &.{ "not-the-password", "dXNlcjpub3QtdGhlLXBhc3N3b3Jk" });
+
+    // Without credentials, no source is asked: the pull is anonymous, and refused.
+    tokens.give = true;
+    why = "";
+    const asked = tokens.asked;
+    try testing.expectError(error.Unauthorized, image.pull(arena, testing.allocator, testing.io, other, .{ .image = ref, .tokens = &tokens.iface, .owners = false }, &why));
+    try testing.expectEqual(asked, tokens.asked);
+
+    // What a source says when it fails is the pull's reason.
+    tokens.fail = true;
+    why = "";
+    try testing.expectError(error.Unauthorized, image.pull(arena, testing.allocator, testing.io, other, .{ .image = ref, .creds = login, .tokens = &tokens.iface, .owners = false }, &why));
+    try testing.expect(std.mem.indexOf(u8, why, "the client's token: failed to fetch oauth token") != null);
 }
 
 /// An image with one layer at `repo:tag`, on a server whose routes are `routes` (a second image

@@ -149,6 +149,39 @@ pub const Credentials = struct {
     registry_token: []const u8 = "",
 };
 
+/// Where a token for a registry's `Bearer` challenge comes from when not from the token service:
+/// a BuildKit session's client, which asks the token service itself with its `docker login`
+/// (`Auth/FetchToken`, `buildkit.zig`), so the runner's requests never carry the credentials. Null
+/// when it gives none (the client fetches no tokens): the token service is then asked with
+/// `Client.creds`, as without a source.
+///
+/// An interface its implementation embeds and recovers itself from (`@fieldParentPtr`).
+pub const TokenSource = struct {
+    /// The token, or null; on an error, `why` says what the source said, when it said anything.
+    fetchFn: *const fn (self: *TokenSource, arena: Allocator, req: TokenRequest, why: *[]const u8) anyerror!?[]const u8,
+};
+
+/// Where a pull gets the credentials of whoever asked for it, as it reaches each registry: a
+/// BuildKit session's client, which serves its `docker login` (`Auth/Credentials`, and tokens by
+/// `Auth/FetchToken`; `buildkit.zig`), for a build's `FROM` and `COPY --from`.
+///
+/// An interface its implementation embeds and recovers itself from (`@fieldParentPtr`).
+pub const CredentialSource = struct {
+    /// The credentials for `host` (`Ref.host`), or null for none: the pull is then anonymous.
+    credentialsFn: *const fn (self: *CredentialSource, arena: Allocator, host: []const u8) anyerror!?Credentials,
+    /// Tokens for a `Bearer` challenge, when there are credentials.
+    tokens: TokenSource,
+};
+
+/// What a `TokenSource` is asked: BuildKit's `FetchTokenRequest`, less its client id.
+pub const TokenRequest = struct {
+    /// The registry's host, as `Ref.host` (`registry-1.docker.io` for Docker Hub).
+    host: []const u8,
+    realm: []const u8,
+    service: []const u8,
+    scopes: []const []const u8,
+};
+
 /// Every manifest type a pull takes, the platform-independent lists first.
 pub const manifest_accept = "application/vnd.oci.image.index.v1+json, " ++
     "application/vnd.docker.distribution.manifest.list.v2+json, " ++
@@ -170,6 +203,8 @@ pub const Client = struct {
     /// Repositories of the same registry a push mounts blobs from (`Blob.from`): its token is asked
     /// to pull them too, or the registry would not let it mount from them.
     mount_from: []const []const u8 = &.{},
+    /// Where a `Bearer` challenge's token comes from before the token service is asked itself.
+    tokens: ?*TokenSource = null,
     /// `Bearer <token>` or `Basic <base64>`, once the registry asked for it.
     authorization: ?[]const u8 = null,
     /// Why the last request failed, for the job's log.
@@ -644,10 +679,33 @@ pub const Client = struct {
             },
             .bearer => {
                 const given: []const u8 = if (c.creds) |cr| cr.registry_token else "";
-                const t = if (given.len > 0) given else try c.token(ch);
+                const t = if (given.len > 0) given else if (try c.sourced(ch)) |t| t else try c.token(ch);
                 c.authorization = try std.fmt.allocPrint(c.arena, "Bearer {s}", .{t});
             },
         }
+    }
+
+    /// A token from `tokens`, for the scopes `token` would ask for; null when there is no source
+    /// or it gives none.
+    fn sourced(c: *Client, ch: Challenge) !?[]const u8 {
+        const src = c.tokens orelse return null;
+        var why: []const u8 = "";
+        const got = src.fetchFn(src, c.arena, .{
+            .host = c.ref.host,
+            .realm = ch.realm,
+            .service = ch.service orelse "",
+            .scopes = try c.tokenScopes(),
+        }, &why) catch |e| {
+            if (e == error.OutOfMemory or e == error.Canceled) return e;
+            c.why = if (why.len > 0)
+                try std.fmt.allocPrint(c.arena, "{f}: the client's token: {s}", .{ c.ref, why })
+            else
+                try std.fmt.allocPrint(c.arena, "{f}: the client's token: {t}", .{ c.ref, e });
+            return error.Unauthorized;
+        };
+        const t = got orelse return null;
+        if (t.len == 0) return null;
+        return t;
     }
 
     /// A token from the realm the challenge names, for this repository's `access` (and pulling

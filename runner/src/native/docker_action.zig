@@ -27,6 +27,7 @@ const Store = @import("Store.zig");
 const layers = @import("layers.zig");
 const layer_view = @import("layer_view.zig");
 const net_client = @import("../net_client.zig");
+const registry = @import("oci/registry.zig");
 const Sha256 = @import("../sha256.zig").Sha256;
 const volumes = @import("volumes.zig");
 const container_options = @import("container_options.zig");
@@ -168,10 +169,27 @@ pub fn find(
     tag_ttl_s: u32,
     held: ?*std.ArrayList(std.Io.File),
 ) !images.Found {
+    return findWith(arena, gpa, io, dir, store, ref, tag_ttl_s, held, null, null);
+}
+
+/// `find` with the credentials of whoever asked (`creds`, and `tokens` for a token challenge;
+/// `oci.Request`), which go to the registry and its token service alone.
+pub fn findWith(
+    arena: Allocator,
+    gpa: Allocator,
+    io: std.Io,
+    dir: []const u8,
+    store: []const u8,
+    ref: []const u8,
+    tag_ttl_s: u32,
+    held: ?*std.ArrayList(std.Io.File),
+    creds: ?registry.Credentials,
+    tokens: ?*registry.TokenSource,
+) !images.Found {
     if (dir.len > 0) return images.lookup(arena, io, dir, ref);
     var why: []const u8 = "";
     const owners = std.os.linux.geteuid() == 0;
-    const img = Backend.pullAt(arena, gpa, io, store, owners, ref, null, tag_ttl_s, &why) catch |e| {
+    const img = Backend.pullAt(arena, gpa, io, store, owners, ref, creds, tokens, tag_ttl_s, &why) catch |e| {
         if (e == error.Canceled) return e;
         return .{ .missing = try std.fmt.allocPrint(arena, "the image {s} could not be pulled " ++
             "natively: {s}", .{ ref, if (why.len > 0) why else @errorName(e) }) };
@@ -425,6 +443,8 @@ const Planning = struct {
     index: ?*docker_images.Index = null,
     /// An API build's `BuildOptions.Api.stop`: no image is pulled and no URL fetched once it is set.
     stop: ?*const std.atomic.Value(bool) = null,
+    /// An API build's `BuildOptions.Api.auth`: the client's credentials for the images it pulls.
+    auth: ?*registry.CredentialSource = null,
 
     /// The context to read the sources' content from; null when `digests` is not wanted.
     context: ?*layer_view.View,
@@ -455,8 +475,18 @@ const Planning = struct {
             try p.material(ref, i.id);
             return i;
         };
+        // The client's credentials for the image's registry, when it has any: asked for before
+        // the pull, since its record of the tag is theirs (`oci/image.zig`). In the build's arena,
+        // which goes when it returns.
+        var creds: ?registry.Credentials = null;
+        if (p.auth) |au| if (registry.parseRef(arena, ref)) |r| {
+            creds = au.credentialsFn(au, arena, r.host) catch |e| switch (e) {
+                error.OutOfMemory, error.Canceled => |x| return x,
+                else => null,
+            };
+        } else |_| {};
         // In the job's arena: a pull's lock is the job's (`Backend.held`), and so is the store's state.
-        switch (try find(b.arena, b.gpa, b.io, b.images_dir, b.store_cfg.root, ref, b.image_tag_ttl_s, &b.held)) {
+        switch (try findWith(b.arena, b.gpa, b.io, b.images_dir, b.store_cfg.root, ref, b.image_tag_ttl_s, &b.held, creds, if (p.auth) |au| &au.tokens else null)) {
             .image => |i| {
                 try p.material(ref, i.digest orelse "");
                 return .{ .config = i, .id = if (p.digests) try baseId(arena, b.io, i) else "" };
@@ -691,6 +721,7 @@ fn planText(b: *Backend, text: []const u8, context: ?*layer_view.View, o: BuildO
         .digests = digests,
         .index = if (o.api) |api| api.images else null,
         .stop = if (o.api) |api| api.stop else null,
+        .auth = if (o.api) |api| api.auth else null,
         .materials = if (digests) o.materials else null,
         .materials_arena = arena,
     };
@@ -791,6 +822,9 @@ pub const BuildOptions = struct {
         images: *docker_images.Index,
         /// Set when the step that asked has ended: nothing more is pulled, downloaded or built.
         stop: *const std.atomic.Value(bool),
+        /// The client's registry credentials for the images its `FROM` and `COPY --from` pull (a
+        /// BuildKit session's); null, and they are pulled anonymously.
+        auth: ?*registry.CredentialSource = null,
         /// The build's own arena, freed when it returns: what it reads, plans, downloads and
         /// copies is not the job's to keep (a job builds as often as it likes). The store's state,
         /// the locks it holds for the job and a pulled image's are the job's (`layers.Store.job_arena`).

@@ -378,8 +378,27 @@ default builder uses buildx's `docker` driver: it talks to the daemon's socket, 
      the Dockerfile's `COPY`s name). DiffCopy is fsutil's packet stream: the client sends a
      `STAT` per file and an empty one; the server sends `REQ` for the files it wants by index;
      the client sends each as `DATA` packets and an empty one; then `FIN` both ways.
-   - `Auth/GetTokenAuthority` and `Auth/FetchToken` for a pull of the base image (the client's
-     `docker login`); `Auth/Credentials` for a push.
+   - `Auth` calls for a pull of the base image (the client's `docker login`), when the registry
+     challenges the pull, and `Auth/Credentials` for a push. Captured against two local
+     registries (registry:2 with htpasswd, and registry:2 with token auth and a token service of
+     the capture's own that logs who asks it), Docker 29.1.3 (BuildKit v0.26.2), buildx 0.30.1
+     and 0.39.1:
+     - `Basic` (htpasswd): `Auth/Credentials` with the registry's host (`127.0.0.1:5060`); the
+       answer is the user and the password, which BuildKit sends to the registry.
+     - `Bearer` (a token service): `Auth/GetTokenAuthority` (the host and a 32-byte salt; the
+       answer is a public key the client makes from the salt and a seed of its own), then
+       `Auth/FetchToken` (client id `buildkit-client`, the host, the challenge's realm and
+       service, the scope `repository:team/base:pull`). The **client** asks the token service,
+       with its login (an OAuth2 password grant, then a GET with Basic where the POST is not
+       served), and answers the token: the daemon never has the password.
+     - The same with `BUILDKIT_NO_CLIENT_TOKEN=1` in the client's environment:
+       `GetTokenAuthority` is answered `Unavailable` ("client side tokens disabled"), and
+       BuildKit asks `Auth/Credentials` and the token service itself.
+     - With no login: `Auth/Credentials` answers nothing, and the token is asked for
+       anonymously.
+     - BuildKit keeps a registry's token across sessions: a later build asks
+       `Auth/VerifyTokenAuthority` (the client signs BuildKit's nonce with the key it gave), or
+       `Credentials` to compare, before it uses a token an earlier session got.
 6. After the build, for `--metadata-file`'s provenance: `Control/ListenBuildHistory`, first with
    ref `buildx-test-history-api-feature` to learn whether the history API exists, then
    containerd's `Content/Info` and `Content/Read` for the provenance blob. Last,
@@ -403,7 +422,8 @@ default builder uses buildx's `docker` driver: it talks to the daemon's socket, 
 | anything else (`TraceService/Export`, `Control/Prune`, ...) | `Unimplemented`, naming the method, at once |
 
 On `/session` the runner is the HTTP/2 and gRPC **client**: `DiffCopy` for the Dockerfile and the
-context, and `Auth/Credentials` for a push's or pull's credentials.
+context, `Auth/Credentials` for a push's credentials, and `Auth/Credentials`,
+`GetTokenAuthority` and `FetchToken` for a pull's.
 
 #### The `docker-container` driver
 
@@ -509,6 +529,38 @@ session without its uuid header gets a 400.
   - On `--load`, the job's image holds the predicate, and `ListenBuildHistory` and `Content/Read`
     serve it for `--metadata-file`. The image's ID is the runner's own, with the predicate in its
     hash: a containerd-store Docker reports its index's digest instead.
+- **Private base images.** A `FROM` or `COPY --from` of an image in a registry that needs the
+  client's `docker login` (`docker/login-action` before `docker/build-push-action`) is pulled with
+  it, through the session (`buildkit.SessionAuth`):
+  - Before it pulls from a registry, the runner asks `Auth/Credentials` for the registry's host,
+    once a build. With none, the pull is anonymous, as it was before: a public image is pulled,
+    cached and resolved as any other.
+  - With some, a `Basic` challenge is answered with them, and a `Bearer` challenge as BuildKit
+    answers it: `Auth/GetTokenAuthority`, then `Auth/FetchToken`, and the client fetches the
+    token with its login; the runner sends the registry the token alone. A client that fetches
+    no tokens (`BUILDKIT_NO_CLIENT_TOKEN`) gets BuildKit's answer then: the runner asks the token
+    service with the credentials, as for `docker pull`. Where BuildKit differs: it asks only once
+    challenged, and the runner asks `Credentials` first, because the image store records what a
+    tag resolved to under the credentials that resolved it (an HMAC with the store's own secret,
+    docs/native-backend.md, P3), and must know whose the pull is before it looks. BuildKit's
+    keeping of tokens across sessions (`VerifyTokenAuthority`) is not done: each build asks.
+  - The credentials and tokens go to the registry and its token service alone, as for a push
+    (never through a redirect to a blob's CDN), are never logged, never written to the store, a
+    key or the image, and are not in the provenance: its materials name the image and its digest.
+  - **A private image in the store.** Its rootfs is kept by its manifest's digest, as any pulled
+    image is, and shared by every pull that the registry lets have that manifest. What a tag or a
+    digest resolved to is recorded under the credentials that resolved it: a job with the same
+    login reuses it within `RUNNER_IMAGE_TAG_TTL`; a job with none, or another, asks the registry,
+    and is refused if the registry refuses it. A digest is no key: a pinned reference is served
+    from the store without the registry only to a pull with the same credentials, or to an
+    anonymous one when an anonymous pull resolved it (a digest is no secret: a pushed image's
+    provenance names its base's). This holds for `docker pull` with `X-Registry-Auth` and for a
+    `container:`'s `credentials:` as well, which share the store's records. A build's layers on
+    the image are keyed with the job's trust scope, as always.
+  - Tried end to end on zr-test2 (Docker 29.1.3's CLI, buildx 0.30.1) against a registry with
+    token auth served by the tests (`Backend.zig`), as a rootless runner (the client fetches
+    the token) and as a root runner (whose job's network has not the host's loopback: there
+    buildx is given `BUILDKIT_NO_CLIENT_TOKEN`, and the runner fetches the token).
 - **docker build** now runs buildx too: `DOCKER_BUILDKIT=0` is no longer set in a step.
   `DOCKER_BUILDKIT=0 docker build` still reaches the classic `POST /build`.
 
@@ -569,10 +621,11 @@ images` does not list it and nothing runs it. The loaded image's ID is the runne
 reports the layout's manifest digest. Tried against buildx 0.30.1 (Docker 29.1.3) and 0.39.1
 (GitHub's hosted images of 2026-12).
 
-**Not covered yet:** credentials for a private base image in a buildx build (the session's
-`Auth/FetchToken` is not called), `--secret` and `--ssh` mounts, the history API without
+**Not covered yet:** `--secret` and `--ssh` mounts, the history API without
 `EarlyExit` (`docker buildx history`), and `followpaths` (the whole context, less what is
-excluded, is sent).
+excluded, is sent). For private base images: a token kept across builds
+(`VerifyTokenAuthority`; each build asks again), and the classic `/build`'s `X-Registry-Config`
+(a `DOCKER_BUILDKIT=0` build pulls its bases anonymously).
 
 **Served by:** the same builder, behind BuildKit's protocol. The head start is in git history:
 `engine.zig`'s `h2` part (a server that answered the Dagger engine's health checks) and
