@@ -1297,6 +1297,18 @@ fn registrationFailed(
     if (e == error.Canceled) return error.Canceled;
     // Stopped while waiting for the rate limit to reset: a stop, not a refusal.
     if (e == error.RateLimited) return .stopped;
+    try sayRefused(c, e, refusal);
+    const fatal = switch (@backingInt(refusal.status)) {
+        401, 403, 404, 422 => true,
+        else => false,
+    };
+    return .{ .failed = .{ .exit = .github, .retry = !fatal } };
+}
+
+/// GitHub's refusal to register a runner, said on `c.err`, with what the token must allow when
+/// that is the reason. Also said when the start's list of registrations is refused for the
+/// credentials (`main.checkThenWarm`): the runner then stops before registering, as it would on it.
+pub fn sayRefused(c: Runner, e: anyerror, refusal: jitconfig.Refusal) !void {
     const status = refusal.status;
     var err_buf: [128]u8 = undefined;
     var msg_buf: [1024]u8 = undefined;
@@ -1312,11 +1324,6 @@ fn registrationFailed(
                 "repository (\"Self-hosted runners: read and write\" for an organization), " ++
                 "or a classic token with repo (admin:org)",
         )});
-    const fatal = switch (@backingInt(status)) {
-        401, 403, 404, 422 => true,
-        else => false,
-    };
-    return .{ .failed = .{ .exit = .github, .retry = !fatal } };
 }
 
 /// `url` with one trailing slash, so paths can be appended to it.

@@ -172,7 +172,10 @@ const Slot = struct {
 };
 
 /// The pool: `n` runners fetching until a stop signal. The exit code is the most severe of theirs.
-pub fn pool(c: loop.Runner, n: u32) !loop.Exit {
+/// `warm.run()` (`main.WarmUp`: the native probe's image and the Zig seeds, downloads) is made once
+/// the instance took the runner's registration, so a refused one stops the runner before any
+/// download (#799); it answers an exit code to stop with, or null. `{}` makes none.
+pub fn pool(c: loop.Runner, n: u32, warm: anytype) !loop.Exit {
     const cfg = c.cfg;
     try c.log.say(try std.fmt.allocPrint(
         c.arena,
@@ -183,6 +186,7 @@ pub fn pool(c: loop.Runner, n: u32) !loop.Exit {
         .ok => |st| st,
         .exit => |code| return code,
     };
+    if (@TypeOf(warm) != void) if (try warm.run()) |code| return code;
     // A native job's network reaches nothing of the host's: the instance's address is opened to it.
     {
         const subnet = net.Subnet.parse(cfg.native_subnet) catch net.Subnet.default;
@@ -385,7 +389,7 @@ const Rig = struct {
     fn runUntil(r: *Rig, fetches: usize) !loop.Exit {
         const T = struct {
             fn go(c: loop.Runner, out: *loop.Exit) void {
-                out.* = pool(c, 1) catch .config;
+                out.* = pool(c, 1, {}) catch .config;
             }
         };
         var code: loop.Exit = .done;
@@ -490,7 +494,7 @@ test "a Gitea pool with no task stops after RUNNER_IDLE_EXIT and exits with the 
     defer loop.idle_stop.store(false, .release);
     const T = struct {
         fn go(cc: loop.Runner, out: *loop.Exit) void {
-            out.* = pool(cc, 1) catch .config;
+            out.* = pool(cc, 1, {}) catch .config;
         }
     };
     var code: loop.Exit = .done;
@@ -508,10 +512,46 @@ test "a refused registration token stops the pool and says so, with no token" {
     try r.init("gitea");
     defer r.deinit();
     try r.server.reply("Register", "400 Bad Request", "{\"code\":\"invalid_argument\",\"message\":\"runner registration token not found\"}");
-    try std.testing.expectEqual(loop.Exit.github, try pool(r.runner(), 1));
+    var warm: FakeWarm = .{};
+    try std.testing.expectEqual(loop.Exit.github, try pool(r.runner(), 1, &warm));
     try std.testing.expect(std.mem.indexOf(u8, r.err_out.written(), "runner registration token not found") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.err_out.written(), "registration-secret") == null);
     try std.testing.expectEqual(@as(usize, 0), r.server.count("FetchTask"));
+    // Nothing is downloaded for a runner the instance would not take (#799).
+    try std.testing.expectEqual(@as(u32, 0), warm.runs);
+}
+
+/// The start's downloads (`main.WarmUp`), counted: whether the pool made them, and with what answer.
+const FakeWarm = struct {
+    runs: u32 = 0,
+    exit: ?loop.Exit = null,
+
+    fn run(w: *FakeWarm) !?loop.Exit {
+        w.runs += 1;
+        return w.exit;
+    }
+};
+
+test "the start's downloads are made once the instance took the registration, and can stop the pool" {
+    var r: Rig = undefined;
+    try r.init("gitea");
+    defer r.deinit();
+    const reg = "{\"runner\":{\"id\":\"7\",\"uuid\":\"uuid-x\",\"token\":\"runner-token-x\",\"name\":\"zig-ab\"}}";
+    try r.server.reply("Register", "200 OK", reg);
+    // A machine that cannot run native steps: the pool stops with the warm's code, asking for no task.
+    var refused: FakeWarm = .{ .exit = .native };
+    try std.testing.expectEqual(loop.Exit.native, try pool(r.runner(), 1, &refused));
+    try std.testing.expectEqual(@as(u32, 1), refused.runs);
+    try std.testing.expectEqual(@as(usize, 0), r.server.count("FetchTask"));
+
+    // A usable one: warmed once, then the runners ask (here a stop comes first: they ask nothing).
+    try r.server.reply("Declare", "200 OK", reg);
+    var warm: FakeWarm = .{};
+    _ = loop.stop_signals.fetchAdd(1, .acq_rel);
+    defer loop.stop_signals.store(0, .release);
+    try std.testing.expectEqual(loop.Exit.done, try pool(r.runner(), 1, &warm));
+    try std.testing.expectEqual(@as(u32, 1), warm.runs);
+    try std.testing.expectEqual(@as(usize, 1), r.server.count("Declare"));
 }
 
 test "with no saved registration and no token the pool asks for one" {
@@ -519,7 +559,7 @@ test "with no saved registration and no token the pool asks for one" {
     try r.init("gitea");
     defer r.deinit();
     r.cfg.gitea_registration_token = "";
-    try std.testing.expectEqual(loop.Exit.config, try pool(r.runner(), 1));
+    try std.testing.expectEqual(loop.Exit.config, try pool(r.runner(), 1, {}));
     try std.testing.expect(std.mem.indexOf(u8, r.err_out.written(), "RUNNER_GITEA_REGISTRATION_TOKEN") != null);
     try std.testing.expectEqual(@as(usize, 0), r.server.count("Register"));
 }
@@ -531,6 +571,6 @@ test "a stop before the first ask fetches nothing" {
     try r.server.reply("Register", "200 OK", "{\"runner\":{\"id\":\"7\",\"uuid\":\"uuid-x\",\"token\":\"runner-token-x\",\"name\":\"zig-ab\"}}");
     _ = loop.stop_signals.fetchAdd(1, .acq_rel);
     defer loop.stop_signals.store(0, .release);
-    try std.testing.expectEqual(loop.Exit.done, try pool(r.runner(), 2));
+    try std.testing.expectEqual(loop.Exit.done, try pool(r.runner(), 2, {}));
     try std.testing.expectEqual(@as(usize, 0), r.server.count("FetchTask"));
 }
