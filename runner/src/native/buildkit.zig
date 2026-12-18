@@ -11,8 +11,8 @@
 //!             reads back) and OpenTelemetry's trace export (taken and dropped). Anything else is
 //!             answered UNIMPLEMENTED at once.
 //!   /session  the runner is the gRPC client, the CLI serves (`serveSession`): FileSync's
-//!             DiffCopy (the Dockerfile and the context, as fsutil sends them) and Auth's
-//!             Credentials (for a push).
+//!             DiffCopy (the Dockerfile and the context, as fsutil sends them), Auth's
+//!             Credentials (for a push) and Secrets' GetSecret (a RUN's `--mount=type=secret`).
 //!
 //! A build, as buildx's docker driver makes one: `Control/Solve` names the build's `ref`, its
 //! session, its exporter (`moby`: tags, and `push=true`) and its frontend attributes (build args,
@@ -46,6 +46,7 @@ const timefmt = @import("../timefmt.zig");
 const Sha256 = @import("../sha256.zig").Sha256;
 const docker_api = @import("docker_api.zig");
 const docker_images = @import("docker_images.zig");
+const dockerfile = @import("dockerfile.zig");
 const images = @import("images.zig");
 const registry = @import("oci/registry.zig");
 const oci_push = @import("oci/push.zig");
@@ -758,6 +759,8 @@ const Build = struct {
     /// What a `mode=max` provenance says of how: the Dockerfile and the builder's plan.
     dockerfile_text: []const u8 = "",
     plan: []const docker_api.BuildStage = &.{},
+    /// The secrets its RUNs mount, by id (never a value), as its provenance lists them.
+    secrets: []const dockerfile.SecretUse = &.{},
     result_id: []const u8 = "",
     /// `LLBBridge/Return` came: the reference it returned, or the error.
     returned: bool = false,
@@ -1818,6 +1821,48 @@ const SessionAuth = struct {
     }
 };
 
+/// A build's secrets, from the client's session (`Secrets/GetSecret`), as BuildKit fetches each
+/// when a RUN that mounts it runs. A client that serves no secrets, or answers `NotFound` or
+/// `Unimplemented`, has none of that id (BuildKit's `secrets.GetSecret`); any other failure is
+/// the RUN's. The value is never logged.
+const SessionSecrets = struct {
+    sess: *Session,
+    iface: dockerfile.Secrets = .{ .getFn = get },
+
+    fn get(self: *dockerfile.Secrets, a: Allocator, id: []const u8) anyerror!?[]u8 {
+        const ss: *SessionSecrets = @fieldParentPtr("iface", self);
+        const method = "/moby.buildkit.secrets.v1.Secrets/GetSecret";
+        if (!ss.sess.serves(method)) return null;
+        const st = try h2.call(ss.sess.conn, method, &.{});
+        defer st.release();
+        var req: pb.Writer = .init(a);
+        try req.bytes(1, id);
+        try h2.writeMessage(st, req.bytesWritten(), true);
+        const m = try h2.readMessage(st, a, max_secret_message);
+        // To the stream's end, where its status is.
+        while (try h2.readMessage(st, a, max_secret_message)) |more|
+            std.crypto.secureZero(u8, more);
+        const end = try h2.ended(st, a);
+        switch (end.status) {
+            .ok => {},
+            .not_found, .unimplemented => return null,
+            else => return error.SecretRefused,
+        }
+        const msg = m orelse return try a.alloc(u8, 0);
+        defer std.crypto.secureZero(u8, msg);
+        var r: pb.Reader = .init(msg);
+        var value: []const u8 = "";
+        while (try r.next()) |f| if (f.num == 1) {
+            value = try f.bytes();
+        };
+        return try a.dupe(u8, value);
+    }
+};
+
+/// The largest secret message taken: buildx's own limit on a secret (`MaxSecretSize`, 500 KiB),
+/// and room for its framing.
+const max_secret_message = 500 * 1024 + 64;
+
 // --- the gateway: LLBBridge ---
 
 /// The build `buildkit-controlapi-buildid` names, held once its `Control/Solve` has said what it
@@ -1989,6 +2034,8 @@ fn gatewaySolve(c: *Call) !void {
     };
     var plan: []const docker_api.BuildStage = &.{};
     var auth: SessionAuth = .init(sess, s.io);
+    var secret_uses: []const dockerfile.SecretUse = &.{};
+    var session_secrets: SessionSecrets = .{ .sess = sess };
     const built = builder.buildFn(builder.ptr, a, .{
         .context = dir_path,
         .dockerfile = fe.filename,
@@ -1999,6 +2046,8 @@ fn gatewaySolve(c: *Call) !void {
         .labels = fe.labels.items,
         .plan = if (max) &plan else null,
         .auth = &auth.iface,
+        .secrets = &session_secrets.iface,
+        .secret_uses = &secret_uses,
     }, said.progress()) catch |e| docker_api.Built{ .failed = try std.fmt.allocPrint(a, "the build: {t}", .{e}) };
     switch (built) {
         .failed => |w| {
@@ -2016,6 +2065,10 @@ fn gatewaySolve(c: *Call) !void {
                 const ba = b.arena.allocator();
                 b.image = try copyImage(ba, img);
                 b.result_id = try ba.dupe(u8, id);
+                const uses = try ba.alloc(dockerfile.SecretUse, secret_uses.len);
+                for (secret_uses, uses) |u, *o|
+                    o.* = .{ .id = try ba.dupe(u8, u.id), .optional = u.optional };
+                b.secrets = uses;
                 if (max) {
                     b.dockerfile_text = try ba.dupe(u8, dockerfile_text);
                     b.plan = try copyPlan(ba, plan);
@@ -2304,6 +2357,23 @@ fn predicateOf(a: Allocator, s: *Server, b: *Build, p: Provenance, img: docker_i
         try js.write(at.value);
     }
     try js.endObject();
+    // Each secret's id, and whether it is optional, as BuildKit lists them in a mode=max
+    // predicate (Docker 29.1.3's mode=min has none); never a value.
+    if (p.max and b.secrets.len > 0) {
+        try js.objectField("secrets");
+        try js.beginArray();
+        for (b.secrets) |sec| {
+            try js.beginObject();
+            try js.objectField("id");
+            try js.write(sec.id);
+            if (sec.optional) {
+                try js.objectField("optional");
+                try js.write(true);
+            }
+            try js.endObject();
+        }
+        try js.endArray();
+    }
     try js.objectField("locals");
     try js.beginArray();
     for ([_][]const u8{ "context", "dockerfile" }) |n| {
@@ -2721,6 +2791,10 @@ const FakeCli = struct {
         authority: bool = true,
         /// The last `FetchToken`'s fields, space-separated; behind `mu`.
         fetched: Text = .{},
+        /// The one secret the session has (its id and value), as `--secret` gives one, and how
+        /// often one was asked for.
+        secret: ?[2][]const u8 = null,
+        secrets_asked: std.atomic.Value(u32) = .init(0),
         /// What `FileSend/DiffCopy` brought (an exporter's tar), and its `exporter-md-*` digest.
         received: std.ArrayList(u8) = .empty,
         received_digest: std.ArrayList(u8) = .empty,
@@ -2943,6 +3017,22 @@ const FakeCli = struct {
             // The test's runner fails on what it does not get.
             return r.finish(a, .ok, "") catch return;
         }
+        if (std.mem.eql(u8, path, "/moby.buildkit.secrets.v1.Secrets/GetSecret")) {
+            // buildx's: the value by its id, or NotFound.
+            _ = cli.files.secrets_asked.fetchAdd(1, .acq_rel);
+            const m = (h2.readMessage(st, a, 1 << 20) catch return) orelse return;
+            var mr: pb.Reader = .init(m);
+            var id: []const u8 = "";
+            while (mr.next() catch return) |fld| if (fld.num == 1) {
+                id = fld.bytes() catch return;
+            };
+            const have = cli.files.secret orelse return r.finish(a, .not_found, "not found") catch return;
+            if (!std.mem.eql(u8, have[0], id)) return r.finish(a, .not_found, "not found") catch return;
+            var w: pb.Writer = .init(a);
+            w.bytes(1, have[1]) catch return;
+            r.send(w.bytesWritten()) catch return;
+            return r.finish(a, .ok, "") catch return;
+        }
         if (std.mem.eql(u8, path, "/moby.filesync.v1.FileSend/DiffCopy")) {
             // buildx's: the bytes, written where they go (here, kept), then the end.
             const f = cli.files;
@@ -3044,6 +3134,10 @@ const FakeBuilder = struct {
     /// in `pulled`: the user and the token, or `-` for none.
     pull_from: []const u8 = "",
     pulled: []const u8 = "",
+    /// The secrets its RUNs mount, asked of the request's `secrets` as a RUN would ask, and
+    /// what came: a value, or null for none.
+    secret_ids: []const []const u8 = &.{},
+    secrets_got: std.ArrayList(?[]const u8) = .empty,
 
     fn builder(fb: *FakeBuilder) docker_api.Builder {
         return .{ .ptr = fb, .buildFn = build };
@@ -3080,6 +3174,16 @@ const FakeBuilder = struct {
             }, &why);
             fb.pulled = try std.fmt.allocPrint(fa, "{s} {s}", .{ if (creds) |c| c.username else "-", token orelse "-" });
         };
+        for (fb.secret_ids) |id| {
+            const from = req.secrets orelse return .{ .failed = "no secrets" };
+            const got = try from.getFn(from, a, id);
+            try fb.secrets_got.append(fa, if (got) |v| try fa.dupe(u8, v) else null);
+        }
+        if (req.secret_uses) |dest| {
+            const uses = try a.alloc(dockerfile.SecretUse, fb.secret_ids.len);
+            for (fb.secret_ids, uses, 0..) |id, *u, i| u.* = .{ .id = id, .optional = i > 0 };
+            dest.* = uses;
+        }
         // The plan of `FROM alpine:3.22`, `COPY app /app`, in the request's allocator.
         if (req.plan) |dest| dest.* = try a.dupe(docker_api.BuildStage, &.{.{
             .index = 0,
@@ -3452,10 +3556,77 @@ test "buildkit: a build's pulls have the client's docker login through its sessi
     stopped = true;
 }
 
+test "buildkit: a RUN's secret comes from the session by its id when the build asks; a max provenance names it, never its value, a min one not at all" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fb: FakeBuilder = .{ .secret_ids = &.{ "tok", "gone" } };
+    defer fb.arena.deinit();
+    var fr: FakeRunner = .{};
+    defer fr.arena.deinit();
+    const s = try testServer(&fb, &fr, &tmp);
+    var stopped = false;
+    defer if (!stopped) {
+        _ = s.stop();
+    };
+    const value = "zr-secret-value-9c1e";
+    var files: FakeCli.Files = .{
+        .dockerfile = "FROM alpine:3.22\nRUN --mount=type=secret,id=tok,required --mount=type=secret,id=gone true\n",
+        .context = &.{
+            .{ .path = "app", .body = null },
+            .{ .path = "app/hello.txt", .body = "hello" },
+        },
+        .secret = .{ "tok", value },
+    };
+    defer files.deinit();
+    var cli: FakeCli = .{ .files = &files };
+    try cli.start(s.path, &.{ "/moby.filesync.v1.FileSync/DiffCopy", "/moby.buildkit.secrets.v1.Secrets/GetSecret" });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var attrs = [_][2][]const u8{
+        .{ "filename", "Dockerfile" },
+        .{ "attest:provenance", "mode=max,builder-id=https://example.com/run/1" },
+    };
+    const built = try runBuild(&cli, a, "ref-secret-max", &attrs, &.{.{ "name", "sec:max" }});
+    try testing.expectEqual(h2.Status.ok, built.solved.status);
+    // Each asked of the session as a RUN asks: the one it has by its value, the other none.
+    try testing.expectEqual(@as(u32, 2), files.secrets_asked.load(.acquire));
+    try testing.expectEqualStrings(value, fb.secrets_got.items[0].?);
+    try testing.expect(fb.secrets_got.items[1] == null);
+    // The predicate lists them as Docker 29.1.3's does in mode=max (captured from a push:
+    // `[{"id": "f"}, {"id": "gone", "optional": true}, {"id": "tok"}]`), by id, required ones with
+    // no `optional`; never the value, nor does the build's status say it.
+    const max = (try s.images.inspect(a, "sec:max")).image.provenance.?;
+    const P = struct { invocation: struct { parameters: struct {
+        secrets: []const struct { id: []const u8, optional: ?bool = null },
+    } } };
+    const p = try std.json.parseFromSliceLeaky(P, a, max, .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(@as(usize, 2), p.invocation.parameters.secrets.len);
+    try testing.expectEqualStrings("tok", p.invocation.parameters.secrets[0].id);
+    try testing.expect(p.invocation.parameters.secrets[0].optional == null);
+    try testing.expectEqualStrings("gone", p.invocation.parameters.secrets[1].id);
+    try testing.expectEqual(true, p.invocation.parameters.secrets[1].optional.?);
+    try testing.expect(std.mem.indexOf(u8, max, value) == null);
+    for (built.status) |m| try testing.expect(std.mem.indexOf(u8, m, value) == null);
+
+    // mode=min: none, as Docker 29.1.3 pushes it.
+    attrs[1] = .{ "attest:provenance", "mode=min" };
+    const min_built = try runBuild(&cli, a, "ref-secret-min", &attrs, &.{.{ "name", "sec:min" }});
+    try testing.expectEqual(h2.Status.ok, min_built.solved.status);
+    const min = (try s.images.inspect(a, "sec:min")).image.provenance.?;
+    try testing.expect(std.mem.indexOf(u8, min, "secrets") == null);
+    try testing.expect(std.mem.indexOf(u8, min, value) == null);
+
+    cli.stop();
+    _ = s.stop();
+    stopped = true;
+}
+
 test "buildkit: the docker-container driver's session, tunnelled in Control/Session, serves its build as /session does" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var fb: FakeBuilder = .{};
+    var fb: FakeBuilder = .{ .secret_ids = &.{"tok"} };
     defer fb.arena.deinit();
     var fr: FakeRunner = .{};
     defer fr.arena.deinit();
@@ -3472,13 +3643,18 @@ test "buildkit: the docker-container driver's session, tunnelled in Control/Sess
             .{ .path = "app/hello.txt", .body = "hello through the tunnel" },
             .{ .path = "skip.txt", .body = "left out" },
         },
+        .secret = .{ "tok", "tunnelled-secret" },
     };
     defer {
         for (files.excludes.items) |x| testing.allocator.free(x);
         files.excludes.deinit(testing.allocator);
     }
     var cli: FakeCli = .{ .files = &files };
-    try cli.startTunnelled(s.path, &.{ "/moby.filesync.v1.FileSync/DiffCopy", "/moby.filesync.v1.Auth/Credentials" });
+    try cli.startTunnelled(s.path, &.{
+        "/moby.filesync.v1.FileSync/DiffCopy",
+        "/moby.filesync.v1.Auth/Credentials",
+        "/moby.buildkit.secrets.v1.Secrets/GetSecret",
+    });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -3489,6 +3665,8 @@ test "buildkit: the docker-container driver's session, tunnelled in Control/Sess
     try testing.expectEqualStrings("hello through the tunnel", fb.hello);
     try testing.expect(fb.skipped);
     try testing.expectEqualStrings("tunnel", fb.args[0].value);
+    // A RUN's secret, through the tunnel as through /session.
+    try testing.expectEqualStrings("tunnelled-secret", fb.secrets_got.items[0].?);
     _ = try s.images.inspect(a, "app:tunnel");
     // A push asks the tunnelled session for the CLI's credentials.
     const pushed = try runBuild(&cli, a, "ref-tunnel-push", &attrs, &.{ .{ "name", "registry.example.com/t/app:1" }, .{ "push", "true" }, .{ "unpack", "false" } });

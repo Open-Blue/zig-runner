@@ -132,7 +132,8 @@ pub const Builds = struct {
             },
             .dockerfile_text = req.dockerfile_text,
             .materials = &materials,
-            .plan = if (req.plan != null) &plan else null,
+            .plan = if (req.plan != null or req.secret_uses != null) &plan else null,
+            .secrets = req.secrets,
             .api = .{
                 .running = &x.running,
                 .binds = try bindsOf(a, b),
@@ -154,6 +155,11 @@ pub const Builds = struct {
                 image.materials = ms;
                 if (req.plan) |dest| if (plan) |p| {
                     dest.* = try stagesOf(a, p);
+                };
+                if (req.secret_uses) |dest| if (plan) |p| {
+                    const uses = try dockerfile.secretsOf(a, p);
+                    for (uses) |*u| u.id = try a.dupe(u8, u.id);
+                    dest.* = uses;
                 };
                 break :blk image;
             } },

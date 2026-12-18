@@ -236,6 +236,15 @@ pub const Spec = struct {
         keep: bool = false,
         /// A container's file (`Container.owner`) owned by the step's user rather than root.
         own: bool = false,
+        /// A build's `RUN --mount=type=secret` (`docker_action.GivenSecrets`): `contents` is the
+        /// value in base64 (a secret is any bytes, the spec JSON), written to the step's tmpfs
+        /// owned by `uid`:`gid` with `mode`, and bound read-only, nosuid, nodev and noexec in the
+        /// container's root, not the job's overlay. Its mount point, and the directories made
+        /// for it, are removed once the step ends (`bindBuildSecretIn`); a file the image has
+        /// there is left as it was.
+        build_secret: bool = false,
+        uid: u32 = 0,
+        gid: u32 = 0,
     };
 };
 
@@ -295,6 +304,8 @@ pub fn run(
         defer _ = io.swapCancelProtection(protection);
         child.stdin.?.writeStreamingAll(io, json.written()) catch {};
     }
+    // Sent: no copy of a secret is left in the runner's memory for longer than it must be.
+    std.crypto.secureZero(u8, json.written());
     running.begin(io, child.stdin.?);
     child.stdin = null;
     defer running.end(io);
@@ -832,8 +843,16 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
     // A container's files go into the job's overlay, under the directories it shares.
     const files_root = if (spec.container) |c| shareJobDirs(arena, spec, c, root) else root;
     const owner: ?Spec.Container.Owner = if (spec.container) |c| c.owner else null;
+    // What a build's secrets made in the container's root, removed after the step. (A build's
+    // secret is a file the step does not keep, so `own_fds` above is open for its bind.)
+    var stubs: std.ArrayList([]const u8) = .empty;
     for (spec.files, 0..) |f, i| {
-        if (f.keep) writeFileIn(arena, files_root, f, if (f.own) owner else null) else bindSecretIn(arena, files_root, f, i);
+        if (f.build_secret)
+            bindBuildSecretIn(arena, root, f, i, spec.userns == .mapped, &stubs)
+        else if (f.keep)
+            writeFileIn(arena, files_root, f, if (f.own) owner else null)
+        else
+            bindSecretIn(arena, files_root, f, i);
     }
     if (files_root != root) _ = linux.close(files_root);
 
@@ -868,10 +887,18 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
     else
         superviseStep(@intCast(pid), spec.container != null or spec.docker != null, early);
     for (spec.files) |f| if (!f.keep) {
-        // Its bind first: a mount point cannot be removed in the namespace it is mounted in.
+        // Its bind first: a mount point cannot be removed in the namespace it is mounted in. A
+        // build's secret's target is removed with its stubs below, and only if made for it.
         unbindIn(arena, root, own_fds, f.path);
+        if (f.build_secret) continue;
         unlinkAt(arena, root, f.path);
     };
+    // Deepest first: a build secret's file, then the directories made for it, each if still empty.
+    var k = stubs.items.len;
+    while (k > 0) {
+        k -= 1;
+        removeIn(arena, root, stubs.items[k]);
+    }
     if (linux.W.IFEXITED(st)) return linux.W.EXITSTATUS(st);
     if (linux.W.IFSIGNALED(st)) return @truncate(128 + @backingInt(linux.W.TERMSIG(st)));
     return 128;
@@ -2540,6 +2567,65 @@ fn bindSecretIn(arena: Allocator, root: linux.fd_t, f: Spec.File, i: usize) void
     check("bind a secret file for the step", rc);
 }
 
+/// A build's secret (`Spec.File.build_secret`): its value written to the step's tmpfs
+/// (`secrets_dir`) as the RUN asked (its owner only on a root runner, `owned`: a rootless job has
+/// one id), and bound read-only, nosuid, nodev and noexec at `f.path` in the container's root,
+/// resolved inside it: over the image's file there, or over an empty one made for it with the
+/// directories missing on the way. What was made goes in `stubs`, deepest last, removed when
+/// the step ends, as BuildKit removes its mount stubs, so the RUN's layer has none of it.
+fn bindBuildSecretIn(
+    arena: Allocator,
+    root: linux.fd_t,
+    f: Spec.File,
+    i: usize,
+    owned: bool,
+    stubs: *std.ArrayList([]const u8),
+) void {
+    const dec = std.base64.standard.Decoder;
+    const einval: u32 = 22;
+    const size = dec.calcSizeForSlice(f.contents) catch fatal("read a secret for the step", einval);
+    const value = arena.alloc(u8, size) catch oom();
+    defer std.crypto.secureZero(u8, value);
+    dec.decode(value, f.contents) catch fatal("read a secret for the step", einval);
+    const held = z(arena, std.fmt.allocPrint(arena, secrets_dir ++ "/{d}", .{i}) catch oom());
+    const new: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true };
+    const rc = linux.open(held, new, 0o400);
+    check("write a secret file for the step", rc);
+    const ebadf: u32 = 9;
+    const fd = std.math.cast(linux.fd_t, rc) orelse fatal("write a secret file for the step", ebadf);
+    writeAll(fd, value);
+    const chown_rc = linux.fchown(fd, f.uid, f.gid);
+    if (owned) check(about(arena, "give its owner to the secret at", f.path), chown_rc);
+    check(about(arena, "give its mode to the secret at", f.path), linux.fchmod(fd, f.mode));
+    _ = linux.close(fd);
+
+    const rel = std.mem.trim(u8, f.path, "/");
+    var start: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, rel, start, '/')) |slash| : (start = slash + 1) {
+        const parent = dirIn(arena, root, rel[0..start]) orelse continue;
+        defer _ = linux.close(parent);
+        if (linux.errno(linux.mkdirat(parent, z(arena, rel[start..slash]), 0o755)) == .SUCCESS)
+            stubs.append(arena, rel[0..slash]) catch oom();
+    }
+    const stub: linux.O = .{ .ACCMODE = .RDONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true };
+    const at = switch (openIn(root, z(arena, rel), stub, 0o400, 0)) {
+        .fd => |made| blk: {
+            stubs.append(arena, rel) catch oom();
+            break :blk made;
+        },
+        .err => |e| if (e == .EXIST)
+            targetIn(arena, root, rel, false) orelse
+                fatal(about(arena, "find the secret's target", f.path), @as(u32, 2))
+        else
+            fatal(about(arena, "make the secret's target", f.path), @backingInt(e)),
+    };
+    defer _ = linux.close(at);
+    const bound = linux.mount(held, procFd(arena, at), null, linux.MS.BIND, 0);
+    check(about(arena, "bind the secret at", f.path), bound);
+    const ms = linux.MS;
+    remountWith(arena, root, f.path, ms.RDONLY | ms.NOSUID | ms.NODEV | ms.NOEXEC);
+}
+
 /// The bind at `path` under `root` (a secret file's) unmounted, reached through `own_fds` (this
 /// process's /proc/self/fd, opened before the step's `pivot_root` made `/proc` the step's):
 /// umount2 has no `*at` form, so the fd's magic link is named relative to that directory, and
@@ -2555,6 +2641,16 @@ fn unbindIn(arena: Allocator, root: linux.fd_t, own_fds: linux.fd_t, path: []con
     const name = std.fmt.allocPrint(arena, "{d}", .{fd}) catch oom();
     _ = linux.umount2(z(arena, name), linux.MNT.DETACH);
     check("return to the helper's working directory", linux.fchdir(here));
+}
+
+/// `path` under `root` removed, a file or an empty directory; left as it is otherwise.
+fn removeIn(arena: Allocator, root: linux.fd_t, path: []const u8) void {
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+    const parent = dirIn(arena, root, if (slash) |s| path[0..s] else "") orelse return;
+    defer _ = linux.close(parent);
+    const name = z(arena, if (slash) |s| path[s + 1 ..] else path);
+    if (linux.errno(linux.unlinkat(parent, name, linux.AT.REMOVEDIR)) == .NOTDIR)
+        _ = linux.unlinkat(parent, name, 0);
 }
 
 /// Opens `path` in the overlay for writing, made if missing (emptied when `truncate`), its

@@ -43,6 +43,7 @@ const linux = std.os.linux;
 
 const Allocator = std.mem.Allocator;
 const docker_images = @import("docker_images.zig");
+const dockerfile_mod = @import("dockerfile.zig");
 const docker_containers = @import("docker_containers.zig");
 const timefmt = @import("../timefmt.zig");
 const oci_layer = @import("oci/layer.zig");
@@ -130,6 +131,13 @@ pub const BuildRequest = struct {
     /// `Auth`); null, and they are pulled anonymously. Never logged, and never in a key, an image
     /// or its provenance.
     auth: ?*registry.CredentialSource = null,
+    /// Where its RUNs' secrets come from (`RUN --mount=type=secret`): a BuildKit session's
+    /// client (`buildkit.zig`). Null for the classic `POST /build`, which has none to give.
+    secrets: ?*dockerfile_mod.Secrets = null,
+    /// Set to the secrets its RUNs mount, by id, in the request's allocator, when the build gets
+    /// as far as a plan: what a provenance lists of them (`dockerfile.secretsOf`). Null for none
+    /// wanted.
+    secret_uses: ?*[]const dockerfile_mod.SecretUse = null,
 
     pub const Arg = struct { name: []const u8, value: []const u8 };
 };

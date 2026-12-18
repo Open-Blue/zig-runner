@@ -3804,7 +3804,7 @@ pub fn execBuild(
     container: sandbox.Spec.Container,
     at: BuildAt,
 ) !sandbox.Ended {
-    return b.execIn(argv, env, &.{}, uid, gid, out, container, false, at);
+    return b.execIn(argv, env, at.files, uid, gid, out, container, false, at);
 }
 
 /// Where a build's RUN runs in the job (`execBuild`): a Docker action's, on the job thread
@@ -3821,6 +3821,8 @@ pub const BuildAt = struct {
     /// The RUN's user's supplementary groups, as the job's ids (`docker_action.resolveUser`).
     groups: []const u32 = &.{},
     binds: []const sandbox.Spec.Bind,
+    /// Its secrets' files (`docker_action.GivenSecrets`).
+    files: []const sandbox.Spec.File = &.{},
     api: bool,
 };
 
@@ -14130,6 +14132,140 @@ test "native docker api: a build's RUN --mount=type=cache: kept between builds b
         }
     }
     try std.testing.expect(found);
+}
+
+test "native docker api: docker buildx build --secret: a RUN's secret mounts as BuildKit gives it, never in a layer, the store or the provenance; another value is the same layer" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    cfg.docker_api = true;
+    cfg.images = try @import("docker_action.zig").testImage(arena, &tmp, "zr-test/base:1",
+        \\{"config":{"Env":["PATH=/usr/bin:/bin"]}}
+    );
+    var server: testregistry.PushRegistry = .{};
+    try server.start();
+    defer server.stop();
+    const env_secret = "zr-env-secret-5d1f0a";
+    const env_secret2 = "zr-env-secret-other-77b2";
+    const file_secret = "zr-file-secret-c4e8";
+    const script = try std.mem.concat(arena, u8, &.{
+        \\if ! docker buildx version >/dev/null 2>&1; then echo "buildx: ""none"; exit 0; fi
+        \\mkdir -p /tmp/sx && cd /tmp/sx
+        \\cat > Dockerfile <<'EOF'
+        \\FROM zr-test/base:1
+        \\RUN --mount=type=secret,id=tok --mount=type=secret,id=f,target=/z/y \
+        \\  echo tok= $(stat -c %a:%u:%g /run/secrets/tok) \
+        \\  $(wc -c < /run/secrets/tok) $(ls -A /run/secrets) $(wc -c < /z/y)
+        \\RUN --mount=type=secret,id=tok,env=TOK,required \
+        \\  --mount=type=secret,id=f,target=/etc/passwd,mode=0440,uid=5,gid=6 \
+        \\  echo env= ${#TOK} file= $(stat -c %a:%u:%g /etc/passwd) $(wc -c < /etc/passwd) \
+        \\  $(touch /etc/passwd 2>/dev/null && echo rw || echo ro)
+        \\RUN --mount=type=secret,id=missing,env=M \
+        \\  echo missing= $(ls /run/secrets 2>/dev/null | wc -l) [${M-unset}]
+        \\RUN echo after= $(ls -A /run | grep -c secrets) $(test -e /z && echo z || echo no-z) \
+        \\  $(cat /etc/passwd)
+        \\EOF
+        \\printf %s zr-file-secret-c4e8 > /tmp/fsec
+        \\export ZR_SECRET=zr-env-secret-5d1f0a
+        \\s="--secret id=tok,env=ZR_SECRET --secret id=f,src=/tmp/fsec"
+        \\docker buildx build --load -t sx:1 $s --metadata-file /tmp/sxmeta.json --progress plain . 2>&1
+        \\echo "meta: $(tr -d '\n ' < /tmp/sxmeta.json)"
+        \\# Another value: the same keys, every RUN taken from the store.
+        \\export ZR_SECRET=zr-env-secret-other-77b2
+        \\docker buildx build --load -t sx:2 $s --progress plain . 2>&1
+        \\# No secrets, every RUN made anew: the required one fails the build, naming it.
+        \\docker buildx build --no-cache --load -t sx:3 --progress plain . 2>&1 || echo "required: failed"
+        \\# The classic builder has no secrets to give.
+        \\DOCKER_BUILDKIT=0 docker build -t sx:4 . 2>&1 || echo "classic: failed"
+        \\# build-push-action's on a public repository: mode=max, which names the secrets.
+        \\docker buildx build --push --attest type=provenance,mode=max $s --progress plain \
+        \\
+        ,
+        try std.fmt.allocPrint(arena, "  -t 127.0.0.1:{d}/test/sx:v1 . 2>&1 || echo \"push: failed\"\n", .{server.port}),
+    });
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    if (std.mem.indexOf(u8, got.text, "buildx: none") != null) return;
+    const root = std.os.linux.geteuid() == 0;
+    try expectAll(got.text, &.{
+        // At /run/secrets/<id>, 0400 and root's, the value's length; nothing else there.
+        try std.fmt.allocPrint(arena, "tok= 400:0:0 {d} tok {d}", .{ env_secret.len, file_secret.len }),
+        // As a variable; over the image's own file, as asked (owned so only on a root runner,
+        // whose job has the ids), and read-only.
+        try std.fmt.allocPrint(arena, "env= {d} file= {s} {d} ro", .{
+            env_secret.len,
+            if (root) "440:5:6" else "440:0:0",
+            file_secret.len,
+        }),
+        // One the client has not: no file, the variable empty.
+        "missing= 0 []",
+        // Gone after: neither the files nor the directories made for them are in the layer, and
+        // the image's file is as it was.
+        "after= 0 no-z root:x:0:0:root:/root:/bin/sh",
+        "\"buildx.build.provenance\":",
+        "secret tok: not found",
+        "required: failed",
+        "is given only to a BuildKit build",
+        "classic: failed",
+    });
+    // The second build, with another value, ran no RUN: each layer was the store's.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, got.text, "tok= 400"));
+    // Never a value in what the builds said or wrote: only the script that set it shows it.
+    for ([_][]const u8{ env_secret, env_secret2, file_secret }) |v|
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, got.text, v));
+    // Nor anywhere in the store: its layers, their keys, the images' records and provenance.
+    var found: std.ArrayList(u8) = .empty;
+    try findIn(arena, cfg.store, &.{ env_secret, env_secret2, file_secret }, &found);
+    if (found.items.len > 0) std.debug.print("in the store: {s}\n", .{found.items});
+    try std.testing.expectEqual(@as(usize, 0), found.items.len);
+    // A root runner's job has a network of its own: the host's loopback is not its to push to.
+    if (root) return;
+    // The pushed provenance names each secret by id, as Docker 29.1.3's mode=max does; no value.
+    const index = (try server.manifest(arena, "test/sx", "v1")) orelse return error.TestUnexpectedResult;
+    const Index = struct { manifests: []const struct { digest: []const u8 } };
+    const idx = try std.json.parseFromSliceLeaky(Index, arena, index, .{ .ignore_unknown_fields = true });
+    const att = (try server.manifest(arena, "test/sx", idx.manifests[1].digest)).?;
+    const M = struct { layers: []const struct { digest: []const u8 } };
+    const m = try std.json.parseFromSliceLeaky(M, arena, att, .{ .ignore_unknown_fields = true });
+    const statement = (try server.blob(arena, "test/sx", m.layers[0].digest)).?;
+    for ([_][]const u8{ env_secret, env_secret2, file_secret }) |v|
+        try std.testing.expect(std.mem.indexOf(u8, statement, v) == null);
+    const S = struct { predicate: struct { invocation: struct { parameters: struct {
+        secrets: []const struct { id: []const u8, optional: ?bool = null },
+    } } } };
+    const st = try std.json.parseFromSliceLeaky(S, arena, statement, .{ .ignore_unknown_fields = true });
+    const secrets = st.predicate.invocation.parameters.secrets;
+    try std.testing.expectEqual(@as(usize, 3), secrets.len);
+    try std.testing.expectEqualStrings("f", secrets[0].id);
+    try std.testing.expectEqual(true, secrets[0].optional.?);
+    try std.testing.expectEqualStrings("missing", secrets[1].id);
+    try std.testing.expectEqualStrings("tok", secrets[2].id);
+    try std.testing.expect(secrets[2].optional == null);
+}
+
+/// Every regular file under `dir`, and every name, searched for each of `needles`; what has one
+/// is added to `found`.
+fn findIn(arena: Allocator, dir: []const u8, needles: []const []const u8, found: *std.ArrayList(u8)) !void {
+    const io = std.testing.io;
+    var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
+    defer d.close(io);
+    var walker = try d.walk(arena);
+    defer walker.deinit();
+    while (try walker.next(io)) |e| {
+        for (needles) |n| if (std.mem.indexOf(u8, e.path, n) != null)
+            try found.print(arena, "{s} (name)\n", .{e.path});
+        if (e.kind != .file) continue;
+        const bytes = d.readFileAlloc(io, e.path, arena, .limited(256 << 20)) catch |err| {
+            try found.print(arena, "{s}: unread ({t})\n", .{ e.path, err });
+            continue;
+        };
+        for (needles) |n| if (std.mem.indexOf(u8, bytes, n) != null)
+            try found.print(arena, "{s}\n", .{e.path});
+    }
 }
 
 test "native docker api: a job can neither reach another job's socket nor the host's" {
