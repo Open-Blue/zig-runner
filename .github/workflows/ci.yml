@@ -267,6 +267,10 @@ jobs:
         env:
           POSTGRES_PASSWORD: ci-only
           POSTGRES_DB: tsdb
+          # Passwords on 127.0.0.1 too: initdb leaves localhost on trust, and the job shares the
+          # service's network, so its tests connect from there (a wrong password got in; the
+          # docker run before reached it through a published port, from Docker's bridge).
+          POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
           # The image's timescaledb-tune reads the cgroup's memory.max, which a native service's
           # /sys/fs/cgroup does not show, and panics (exit 2) before the database is up. Tuning
           # changes nothing the tests check.
