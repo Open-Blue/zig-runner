@@ -455,6 +455,10 @@ memory-limit tests mean them to be. The script builds as root in the checkout, s
 building there as yourself, or `zig build test` fails, after minutes, with only `error: configuration
 failed: AccessDenied`.
 
+On cowbird the machine to lose is an Incus VM from the official Ubuntu image, made with
+`--ephemeral` so that stopping it deletes it ("On cowbird (Incus)", below). The script passed so on
+Ubuntu 26.04 (kernel 7.0) and 24.04 (kernel 6.8, 4 vCPU, 6 GiB), with the restriction on (#377).
+
 To also try a runner registered with GitHub, set `FRESH_INSTALL_REGISTER=1`, `GH_SCOPE`, and either
 `GH_TOKEN` or `GH_APP_ID` with `GH_APP_PRIVATE_KEY_FILE`. The script starts one runner with a label
 of its own for `FRESH_INSTALL_REGISTER_SECONDS` (90), checks that it was accepted and listens, and
@@ -541,9 +545,12 @@ GitHub has no list of an organization's queued jobs), `SCALE_RULES_FILE`, and op
 `[name:] labels = command`, and `#` for a comment (`deploy/scale.rules.example`):
 
 ```text
-zr-test: pre-prod, x86_64 = sudo multipass start zr-test
-zr-qa:   qa, x86_64       = sudo multipass start zr-qa
+zr-test: pre-prod, x86_64 = sudo incus --project ci start zr-test 2>/dev/null || sudo incus --project ci list -f csv -c s zr-test | grep -qx RUNNING
+zr-qa:   qa, x86_64       = sudo incus --project ci start zr-qa 2>/dev/null || sudo incus --project ci list -f csv -c s zr-qa | grep -qx RUNNING
 ```
+
+(cowbird's VMs are Incus VMs: "On cowbird (Incus)", below. `incus start` fails on a VM that is
+already running, hence the second half; `sudo multipass start <vm>` needs none.)
 
 A queued job whose `runs-on` includes every label of a rule, and perhaps more, is a job for that
 rule's machine; labels match without regard to case, as GitHub matches them. The name before the
@@ -565,10 +572,10 @@ in a process group of its own, with the scaler's environment less `GH_TOKEN`. Th
 GitHub whether a runner with those labels is already online: listing a repository's self-hosted
 runners takes "Administration: read", which reads every runner's name and labels, where the queue
 needs only "Actions: read". The command must therefore do nothing when the machine is already up,
-as `multipass start` does, and three rules keep it from running more than it needs:
+as `multipass start` does and the Incus rules above do, and three rules keep it from running more than it needs:
 
 - a command is never run twice at once: while it runs (a `multipass start` returns once the VM has
-  booted, 30 to 60 s), the jobs it was started for wait for it, and so does any other rule with the
+  booted, 30 to 60 s; an `incus start` as soon as it is started, a second or two), the jobs it was started for wait for it, and so does any other rule with the
   same command;
 - after it worked, it is not run again for `SCALE_COOLDOWN`, though jobs are still queued: the
   machine is up, its runner registering or busy with other jobs. Keep the cooldown under
@@ -618,31 +625,133 @@ and that user can pause or unpause. It is kept when the scaler stops or restarts
 (`RuntimeDirectoryPreserve=yes`), and emptied at boot, which lifts every pause. Run outside
 systemd, the scaler pauses nothing until the directory exists.
 
-To resize zr-test on cowbird:
+To stop zr-test on cowbird, to change its CPUs or disk or to upgrade it:
 
 ```sh
 # 1. Pause: the scaler no longer starts zr-test, whatever waits for it.
 sudo touch /run/zig-runner-scale/zr-test
 #    and check no start it launched before is still running (no output: none is)
-pgrep -af 'multipass start zr-test'
-# 2. Stop and resize the VM.
-sudo multipass stop zr-test
-sudo multipass set local.zr-test.memory=8G     # or .cpus, .disk
+pgrep -af 'incus --project ci start zr-test'
+# 2. Stop the VM and change it.
+sudo incus --project ci stop zr-test
+sudo incus --project ci config set zr-test limits.cpu=8         # or a disk: config device set
 # 3. Start it, by hand.
-sudo multipass start zr-test
+sudo incus --project ci start zr-test
 # 4. Unpause: the scaler starts zr-test again when jobs wait for it.
 sudo rm /run/zig-runner-scale/zr-test
 ```
+
+More memory needs none of this: an Incus VM takes it while it runs (below).
 
 `sudo touch /run/zig-runner-scale/all` pauses every machine at once (`sudo rm` it after), and
 `journalctl -u zig-runner-scale -g scale_paused` shows what waited meanwhile. A rule without a name
 is paused by `all` alone: name the rule (`zr-test: pre-prod, x86_64 = ...`) to pause it by itself.
 
-### On cowbird (Multipass)
+### On cowbird (Incus)
 
-cowbird hosts zr-test (`[self-hosted, pre-prod, x86_64]`) and zr-qa (`[self-hosted, qa, x86_64]`).
-In each VM, the runner's env file gets `RUNNER_IDLE_EXIT=15m`, and its unit the drop-in (here the
-names of `deploy/runner.preprod.env.example`'s pre-prod instance; use the VM's own):
+cowbird (Ubuntu 26.10, 30 GB) hosts zr-test (`[self-hosted, pre-prod, x86_64]`) and zr-qa
+(`[self-hosted, qa, x86_64]`) as Incus VMs in a project of their own, `ci`. Its two other VMs,
+zr-svc and zr-test2 (the test VM), are still Multipass VMs; neither runs a runner the scaler
+starts.
+
+Incus replaced Multipass for the runner VMs because it does what Multipass could not:
+
+- **memory while the VM runs**: `incus config set zr-test limits.memory=10GiB` adds it to the
+  running guest (as memory hotplug; taking it back is slow, so raise it, don't lower it). Multipass
+  stops a VM to resize it, which is how a resize hung the scaler's `multipass start`;
+- **a plain systemd service**: no snap moving its command out of the scaler's cgroup;
+- **instant copies and snapshots** on a Btrfs pool, and `--ephemeral` VMs deleted when they stop,
+  for test machines ("A fresh install", above);
+- **the official Ubuntu cloud images**, the closest thing to a machine a user installs on.
+
+**Install and set up**, once. The pool is a Btrfs file on the ext4 disk (200 GiB, grown on use),
+so copies and snapshots work without repartitioning; the bridge, `incusbr0`, is apart from
+Multipass's; the API listens on loopback only:
+
+```sh
+sudo apt install -y incus qemu-system-x86 ovmf btrfs-progs genisoimage
+cat <<'EOF' | sudo incus admin init --preseed
+config:
+  core.https_address: 127.0.0.1:8443
+networks:
+- name: incusbr0
+  type: bridge
+  config:
+    ipv4.address: 10.98.0.1/24
+    ipv4.nat: "true"
+    ipv6.address: none
+storage_pools:
+- name: default
+  driver: btrfs
+  config:
+    size: 200GiB
+profiles:
+- name: default
+  devices:
+    root: {path: /, pool: default, type: disk, size: 60GiB}
+    eth0: {name: eth0, network: incusbr0, type: nic}
+EOF
+# ufw denies incoming by default, which drops the VMs' DHCP and DNS to Incus and their way out
+sudo ufw allow in on incusbr0
+sudo ufw route allow in on incusbr0
+sudo ufw route allow out on incusbr0
+# the runner VMs' project: images and profiles shared with the default project
+sudo incus project create ci -c features.images=false -c features.profiles=false
+```
+
+Docker on the host does not get in the way once ufw lets the bridge through. A VM that gets no
+address (`incus list` shows no IPv4) or cannot reach GitHub is ufw's rules missing.
+
+**The image.** Canonical's image server has no Incus VM images, and linuxcontainers' `images:`
+Ubuntu differs from what a user installs (no sshd, AppArmor's user-namespace restriction off).
+Import the official cloud image instead, checked against Canonical's `SHA256SUMS`:
+
+```sh
+v=26.04    # or 24.04
+base=https://cloud-images.ubuntu.com/releases/$v/release
+curl -fL --remote-name-all $base/ubuntu-$v-server-cloudimg-amd64-lxd.tar.xz \
+  $base/ubuntu-$v-server-cloudimg-amd64.img $base/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+sudo incus image import ubuntu-$v-server-cloudimg-amd64-lxd.tar.xz ubuntu-$v-server-cloudimg-amd64.img --alias ubuntu-$v-official
+```
+
+The official image has no Incus agent, so `incus exec` does not work in it and cloud-init is handed
+over on a disk (a `cidata` device, made with `genisoimage`'s `mkisofs`). The VMs' cloud-init makes
+the user you ssh in as, and, for zr-test and zr-qa, lifts Ubuntu's user-namespace restriction as
+the Multipass VMs did:
+
+```yaml
+#cloud-config
+users:
+  - name: zrtest
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAA... zr-test
+packages:
+  - openssh-server
+write_files:
+  - path: /etc/sysctl.d/60-zr-userns.conf
+    content: |
+      kernel.apparmor_restrict_unprivileged_userns=0
+runcmd:
+  - sysctl --system
+```
+
+**A runner VM.** `boot.autostart=false` keeps it off after the host reboots: the scaler starts it
+when a job needs it.
+
+```sh
+sudo incus init ubuntu-26.04-official zr-test --project ci --vm \
+  -c limits.cpu=6 -c limits.memory=10GiB -c boot.autostart=false \
+  -c cloud-init.user-data="$(cat zr-vm-cloud-init.yaml)"
+sudo incus --project ci config device add zr-test cidata disk source=cloud-init:config
+sudo incus --project ci start zr-test
+sudo incus --project ci list -c n4s      # its address on 10.98.0.0/24
+```
+
+Then install the runner in it as on any machine, and, for the pool, the idle exit and its drop-in
+(here the names of `deploy/runner.preprod.env.example`'s pre-prod instance; use the VM's own):
 
 ```sh
 # in zr-test and in zr-qa
@@ -652,29 +761,57 @@ sudo install -D -m 0644 zig-runner-idle-poweroff.conf \
 sudo systemctl daemon-reload && sudo systemctl restart zig-runner-preprod
 ```
 
-On cowbird itself, the scaler, as a user whose sudo may start the two VMs and nothing else:
+A VM without Docker has nothing that sets the FORWARD policy to drop, and the runner warns that it
+is ACCEPT (the README's "What the machine needs"). zr-test sets it before the runner starts, with a
+unit of its own, the README's two `nft` lines as a file:
+
+```sh
+# in the VM
+printf 'table ip filter {\n\tchain FORWARD {\n\t\ttype filter hook forward priority filter; policy drop;\n\t}\n}\n' |
+  sudo tee /etc/zr-forward-drop.nft
+printf '[Unit]\nBefore=zig-runner-preprod.service\n[Service]\nType=oneshot\nExecStart=/usr/sbin/nft -f /etc/zr-forward-drop.nft\n[Install]\nWantedBy=multi-user.target\n' |
+  sudo tee /etc/systemd/system/zr-forward-drop.service
+sudo systemctl daemon-reload && sudo systemctl enable --now zr-forward-drop
+```
+
+**The scaler**, on cowbird itself, as a user whose sudo may start and look at the two VMs and
+nothing else (the rules are the two at the top of "The scaler"):
 
 ```sh
 sudo install -m 0755 zig-runner /usr/local/bin/zig-runner
 sudo install -m 0600 deploy/scale.env.example /etc/zig-runner-scale.env      # GH_TOKEN, GH_SCOPE
-sudo install -m 0644 deploy/scale.rules.example /etc/zig-runner-scale.rules  # the two rules above, named
+sudo install -m 0644 deploy/scale.rules.example /etc/zig-runner-scale.rules  # the two rules, named
 sudo install -m 0644 deploy/zig-runner-scale.service /etc/systemd/system/    # set User=
-echo '<user> ALL=(root) NOPASSWD: /snap/bin/multipass start zr-test, /snap/bin/multipass start zr-qa' |
-  sudo tee /etc/sudoers.d/zig-runner-scale && sudo chmod 0440 /etc/sudoers.d/zig-runner-scale
+echo '<user> ALL=(root) NOPASSWD: /usr/bin/incus --project ci start zr-test, /usr/bin/incus --project ci list -f csv -c s zr-test, /usr/bin/incus --project ci start zr-qa, /usr/bin/incus --project ci list -f csv -c s zr-qa' |
+  sudo tee /etc/sudoers.d/zig-runner-scale.new && sudo chmod 0440 /etc/sudoers.d/zig-runner-scale.new &&
+  sudo visudo -cf /etc/sudoers.d/zig-runner-scale.new && sudo mv -f /etc/sudoers.d/zig-runner-scale.new /etc/sudoers.d/zig-runner-scale
 sudo systemctl daemon-reload && sudo systemctl enable --now zig-runner-scale
 journalctl -u zig-runner-scale -f
 ```
 
+`visudo -c` before the `mv` keeps a typo out of sudo's configuration; `mv -f`, because `mv` asks
+before it replaces a file of mode 0440.
+
+**Day to day:**
+
+- `sudo incus --project ci list` shows the VMs, their state and addresses;
+- `sudo incus --project ci config set zr-test limits.memory=12GiB` gives a running VM more memory,
+  with no pause (`free -g` in the guest shows it); CPUs and disks need a stop, under a pause
+  ("Pausing a machine for maintenance");
+- a throwaway Ubuntu machine: `incus init ubuntu-26.04-official fresh-2604 --vm --ephemeral ...`
+  with the `cidata` device as above, deleted by `incus stop fresh-2604`. Names take letters, digits
+  and `-`, not `.`.
+
 ### What it costs
 
 The first job after the machine powered off waits for it: the scaler's next poll (up to
-`SCALE_INTERVAL`), the boot (30 to 60 s for a Multipass VM), and the runner's start and registration
+`SCALE_INTERVAL`), the boot (30 to 60 s for a Multipass or an Incus VM), and the runner's start and registration
 (a few seconds), about a minute or two in all, where a machine that was up starts the job at once.
 The jobs after it, while the machine is up, start at once. What makes a job fast stays: the native
 store (images, layers, cache volumes, the step cache) is on the VM's disk, which a power-off keeps,
 so the first job after a boot is as warm as any other; the pre-warm finds it all there. A job queued
 just as the machine powers off waits for the next start, a cooldown or a failed start's backoff at
-the most (a `multipass start` of a VM still shutting down fails, and is tried again 30 s later).
+the most (a start of a VM still shutting down fails, and is tried again 30 s later).
 
 ### Security
 
