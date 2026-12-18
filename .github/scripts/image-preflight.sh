@@ -16,6 +16,7 @@ set -uo pipefail
 tool_version() {
 	case $1 in
 	ip) ip -V 2>&1 ;;
+	openssl) openssl version 2>&1 ;;
 	docker) docker version --format 'client {{.Client.Version}}, server {{.Server.Version}}' 2>&1 ||
 		docker --version 2>&1 ;;
 	*) "$1" --version 2>&1 ;;

@@ -106,8 +106,10 @@ a rootless runner refuses: it is x86_64 only, and every x86_64 machine above is 
 5. On x86_64, `vm.mmap_rnd_bits=28`, for Database tests' ThreadSanitizer. Ubuntu's 32 bits of
    address-space randomness leave its runtime no room for its shadow memory, so it turns ASLR off
    with `personality(ADDR_NO_RANDOMIZE)` and executes itself again; the step's seccomp filter
-   refuses that `personality`, as Docker's does, and the tests die at start with "FATAL:
-   ThreadSanitizer: encountered an incompatible memory layout but was unable to disable ASLR".
+   refuses that `personality`, as Docker's does, and a run whose layout came out wrong dies at
+   start with "FATAL: ThreadSanitizer: encountered an incompatible memory layout but was unable
+   to disable ASLR" (7 of 10 runs of a TSan binary in a native step on zr-test2 at 32 bits; 10 of
+   10 passed at 28).
    28 is the upstream kernel's default for x86_64 and what GitHub's analysis jobs set
    (`mmap-rnd-bits.sh`); the sysctl is the whole machine's, so it lowers every process's
    randomness there, which is why it is a setting made by hand on the pool's own machines and not

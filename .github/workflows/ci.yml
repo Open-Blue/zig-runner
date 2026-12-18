@@ -249,7 +249,7 @@ jobs:
   # is an expression, so it cannot be there on one runner only). Its TLS is set up over SQL once it
   # is healthy (ci-database.sh tls). ThreadSanitizer needs the pool's hosts at vm.mmap_rnd_bits=28
   # (docs/OPERATIONS.md, "The pre-prod pool"): with more, its runtime turns ASLR off to place its
-  # shadow memory, a `personality` the step's seccomp filter refuses, and the tests die at start.
+  # shadow memory, a `personality` the step's seccomp filter refuses, and most runs die at start.
   database:
     name: Database tests
     needs: changes
@@ -267,6 +267,10 @@ jobs:
         env:
           POSTGRES_PASSWORD: ci-only
           POSTGRES_DB: tsdb
+          # The image's timescaledb-tune reads the cgroup's memory.max, which a native service's
+          # /sys/fs/cgroup does not show, and panics (exit 2) before the database is up. Tuning
+          # changes nothing the tests check.
+          NO_TS_TUNE: "true"
         ports:
           - 5432:5432
         options: >-
