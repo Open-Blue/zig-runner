@@ -923,7 +923,7 @@ pub fn sandboxOnce(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, in
     const ended = try b.exec("true", &.{"PATH=/usr/bin:/bin"}, &.{}, 0, 0, out.output());
     if (ended.failure.len > 0 or ended.code != 0) {
         const root = std.os.linux.geteuid() == 0;
-        const hint = try usernsHint(arena, restrictSysctl(io), root, cfg.self_exe);
+        const hint = try usernsHint(arena, restrictsUserns(io), root, cfg.self_exe);
         return try std.fmt.allocPrint(
             arena,
             "this machine cannot make a native step's sandbox ({s}, exit {d}){s}",
@@ -936,9 +936,9 @@ pub fn sandboxOnce(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, in
 /// The profile that lets this runner make user namespaces where Ubuntu restricts them
 /// (`deploy/apparmor/`), named in the refusal when the restriction is what stops the sandbox: a
 /// bare errno does not say so. "" for a root runner or a machine without the restriction.
-/// `sysctl` is `restrict_userns_path`'s text.
-fn usernsHint(arena: Allocator, sysctl: []const u8, root: bool, exe: []const u8) ![]const u8 {
-    if (root or !std.mem.startsWith(u8, sysctl, "1")) return "";
+/// `restricted` is whether the restriction is on (`restrictsUserns`).
+fn usernsHint(arena: Allocator, restricted: bool, root: bool, exe: []const u8) ![]const u8 {
+    if (root or !restricted) return "";
     return try std.fmt.allocPrint(arena, "; Ubuntu restricts user namespaces " ++
         "(kernel.apparmor_restrict_unprivileged_userns=1) and this runner may have no AppArmor " ++
         "profile allowing them: as root, install deploy/apparmor/usr.local.bin.zig-runner into " ++
@@ -946,9 +946,17 @@ fn usernsHint(arena: Allocator, sysctl: []const u8, root: bool, exe: []const u8)
         "`apparmor_parser -r`, or run the runner as root", .{exe});
 }
 
-pub fn restrictSysctl(io: std.Io) []const u8 {
+/// Whether Ubuntu restricts unprivileged user namespaces here; not if the sysctl is unreadable
+/// (not Ubuntu). Decided in here: the text read lives in this function's buffer, so a slice of
+/// it must not be returned.
+pub fn restrictsUserns(io: std.Io) bool {
     var buf: [8]u8 = undefined;
-    return std.Io.Dir.cwd().readFile(io, restrict_userns_path, &buf) catch "0";
+    return restrictedBy(std.Io.Dir.cwd().readFile(io, restrict_userns_path, &buf) catch return false);
+}
+
+/// `restrict_userns_path`'s text says the restriction is on.
+fn restrictedBy(sysctl: []const u8) bool {
+    return std.mem.startsWith(u8, sysctl, "1");
 }
 
 pub const restrict_userns_path = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
@@ -1083,7 +1091,7 @@ pub fn launch(arena: Allocator, io: std.Io, cfg: Config) !Launch {
 
 fn usernsHere(io: std.Io) sandbox.Userns {
     if (std.os.linux.geteuid() == 0) return .mapped;
-    return if (std.mem.startsWith(u8, restrictSysctl(io), "1")) .inherited else .self;
+    return if (restrictsUserns(io)) .inherited else .self;
 }
 
 /// A job's directory in the store, locked, and on a root runner its slot and network. Stale
@@ -13405,15 +13413,15 @@ test "a refused sandbox names the AppArmor profile when Ubuntu's restriction is 
     defer a.deinit();
     const arena = a.allocator();
     const exe = "/usr/local/bin/zig-runner";
-    const hint = try usernsHint(arena, "1\n", false, exe);
+    const hint = try usernsHint(arena, restrictedBy("1\n"), false, exe);
     try std.testing.expect(std.mem.indexOf(u8, hint, "apparmor_restrict_unprivileged_userns") != null);
     try std.testing.expect(std.mem.indexOf(u8, hint, "deploy/apparmor/usr.local.bin.zig-runner") != null);
     try std.testing.expect(std.mem.indexOf(u8, hint, "apparmor_parser -r") != null);
     try std.testing.expect(std.mem.indexOf(u8, hint, exe) != null);
     // Not the cause: sysctl off, unreadable (not Ubuntu), or a root runner, which needs no profile.
-    try std.testing.expectEqualStrings("", try usernsHint(arena, "0\n", false, exe));
-    try std.testing.expectEqualStrings("", try usernsHint(arena, "", false, exe));
-    try std.testing.expectEqualStrings("", try usernsHint(arena, "1\n", true, exe));
+    try std.testing.expectEqualStrings("", try usernsHint(arena, restrictedBy("0\n"), false, exe));
+    try std.testing.expectEqualStrings("", try usernsHint(arena, restrictedBy(""), false, exe));
+    try std.testing.expectEqualStrings("", try usernsHint(arena, restrictedBy("1\n"), true, exe));
 }
 
 test "host paths: the runner's own files refused, and each job held to the list checked at the start" {

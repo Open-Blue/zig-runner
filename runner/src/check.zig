@@ -388,7 +388,7 @@ pub fn sandboxLine(
 fn apparmorLine(arena: Allocator, io: std.Io, root: bool, sandbox: Verdict, exe: []const u8) !Line {
     const name = "apparmor";
     if (root) return .{ .verdict = .skip, .name = name, .detail = "a root runner makes its user namespaces unrestricted" };
-    if (!std.mem.startsWith(u8, Backend.restrictSysctl(io), "1"))
+    if (!Backend.restrictsUserns(io))
         return .{ .verdict = .ok, .name = name, .detail = "unprivileged user namespaces are not restricted" };
     if (sandbox == .ok) return .{ .verdict = .ok, .name = name, .detail = "Ubuntu restricts unprivileged " ++
         "user namespaces, and this runner's sandbox is made anyway" };
