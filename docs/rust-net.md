@@ -237,8 +237,8 @@ kind (`unknown_issuer`, `name_mismatch`, `expired`, `certificate`, `alert`, `pro
 
 ### The build cache
 
-The Database tests, Tests (x86_64), End to end and Native tests as root jobs restore the unpacked
-toolchain and `runner/rust/target` with `.github/actions/rust-cache` (actions/cache), under exact
+On GitHub's runners, the Database tests, Tests (x86_64), End to end and Native tests as root jobs
+restore the unpacked toolchain and `runner/rust/target` with `.github/actions/rust-cache` (actions/cache), under exact
 keys of the OS, architecture, the action, the install and build scripts, `runner/rust/**`,
 `install-zig.sh` and the job. A miss is a full build, never a restore from older inputs. Only a
 push to main saves; pull requests restore main's entries and save none (their own filled the 10 GB
