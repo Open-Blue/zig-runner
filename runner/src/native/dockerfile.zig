@@ -1042,6 +1042,8 @@ const Planner = struct {
                     for (st.args.items) |v| if (lookup(st.env.items, v.name) == null)
                         try run_env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ v.name, v.value }));
                     const argv = try p.command(&st, run_ins);
+                    // `RUN []` runs nothing: refused, as it leaves no command (and a heredoc none to be).
+                    if (argv.len == 0) return p.refuse(x.line, "`RUN` with no command");
                     op = .{ .run = .{
                         .argv = argv,
                         .env = run_env.items,
@@ -2438,6 +2440,8 @@ test "plan: what a Dockerfile does not do natively is refused, with the line's r
         .{ "FROM a\nRUN --mount=type=cache,target=$D make", "variable" },
         .{ "FROM a\nRUN --mount=type=cache,target=/c --mount=type=cache,target=/c/ make", "two" },
         .{ "FROM a\nRUN --network=none make", "RUN --network" },
+        .{ "FROM a\nRUN []", "no command" },
+        .{ "FROM a\nRUN --mount=type=secret,id=a []", "no command" },
         .{ "FROM a\nCOPY --parents a /b", "--parents" },
         .{ "FROM a\nRUN <<EOF\n#!/usr/bin/env python3\nprint(1)\nEOF", "#!" },
         .{ "FROM a\nSHELL powershell", "JSON array" },
