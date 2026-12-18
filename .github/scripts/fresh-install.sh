@@ -7,7 +7,7 @@
 #   2. Zig, from install-zig.sh: pinned, checked against ziglang.org's published checksum
 #   3. `zig build -Doptimize=ReleaseSafe` in runner/, the README's own command
 #   4. `--check` with no token, as the README checks a machine before its token: it must say the
-#      machine is ready and change nothing (IPv4 forwarding, the store)
+#      machine is ready, accepting nothing unsafe, and change nothing (IPv4 forwarding, the store)
 #   5. the native tests as root, ZIG_RUNNER_REQUIRE_NATIVE=1 (CI's "Native tests as root", both parts)
 #   6. a real job through the built binary: `--exec-job` on a saved job, run natively, so it needs
 #      no credentials, no Docker and no GitHub (it pulls ubuntu:24.04 itself)
@@ -178,11 +178,17 @@ do_check() {
 		RUNNER_NATIVE_VOLUMES_MAX_MB="$cap_mb" RUNNER_NATIVE_IMAGES_MAX_MB="$cap_mb" \
 		"$root/runner/zig-out/bin/runner" --check >"$work/check.out" 2>&1 || rc=$?
 	cat "$work/check.out"
+	# Nothing unsafe is accepted: a root runner on a fresh machine needs none of it, and a finding
+	# that only `--accept-unsafe` would pass is this machine's to fix (the README says how).
+	if grep -q -- '--accept-unsafe=[a-z-]* accepts it' "$work/check.out"; then
+		echo "--check found something unsafe on this machine, which fresh-install.sh does not accept:" >&2
+		grep -- '--accept-unsafe=[a-z-]* accepts it' "$work/check.out" >&2
+	fi
 	if ((rc != 0)); then
 		echo "--check exited $rc" >&2
 		return 1
 	fi
-	grep -q '^check: ready' "$work/check.out"
+	grep -qx 'check: ready' "$work/check.out"
 	if [[ $(cat /proc/sys/net/ipv4/ip_forward) != "$fwd_before" ]]; then
 		echo "--check changed net.ipv4.ip_forward" >&2
 		return 1

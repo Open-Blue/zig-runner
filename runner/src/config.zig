@@ -365,11 +365,40 @@ pub const Config = struct {
     /// `--check=pull`: the check also pulls the default image into its throwaway store and runs a
     /// step in it. Off, it needs no network.
     check_pull: bool = false,
+    /// `--accept-unsafe=NAME[,NAME...]`: the unsafe findings the operator accepts, by name
+    /// (`Unsafe`). Accepted, `--check` says them as warnings; not, each fails the check.
+    accept_unsafe: std.EnumSet(Unsafe) = .empty,
     /// `--env-file=PATH`: the env file `main` read into the environment before loading (`env_file.zig`).
     env_file: ?[]const u8 = null,
 
     /// The flags that take no value (`modeFlag`), for the scan for `--env-file` before loading.
     pub const value_less_flags = [_][]const u8{ "--db-check", "--dry-run", "--once", "--check" };
+
+    /// What `--check` finds that leaves the host or the jobs less protected or less bounded than
+    /// the safe default (`check.zig`): each fails the check unless `--accept-unsafe` names it.
+    /// The names are the flag's, and stable: operators write them into scripts.
+    pub const Unsafe = enum {
+        /// A rootless runner (`RUNNER_NATIVE_ROOTLESS=1`): steps share the host's network and have
+        /// one id mapped. The setting says what the runner does; the flag acknowledges it.
+        rootless,
+        /// The host's FORWARD policy is ACCEPT, or it has none: with forwarding on, it routes for
+        /// its neighbours.
+        @"forward-policy",
+        /// An iptables-legacy filter table, whose policy the check cannot read.
+        @"iptables-legacy",
+        /// Jobs without memory and process limits: `RUNNER_NATIVE_CGROUP=none`, a rootless
+        /// runner with no cgroup delegated, or a limit set to 0.
+        cgroups,
+        /// A volumes or images cap of 0: only the disk's floor bounds them.
+        @"disk-uncapped",
+    };
+
+    /// `Unsafe`'s names, for the error that lists them.
+    pub const unsafe_names = names: {
+        var text: []const u8 = "";
+        for (std.meta.fieldNames(Unsafe), 0..) |n, i| text = text ++ (if (i > 0) ", " else "") ++ n;
+        break :names text;
+    };
 
     pub const Error = error{
         MissingGhToken,
@@ -402,6 +431,8 @@ pub const Config = struct {
         ProdTrustsNoRef,
         InvalidCheck,
         CheckWithOtherMode,
+        UnknownUnsafe,
+        AcceptUnsafeWithoutCheck,
     };
 
     /// What to tell the operator for an error whose name does not say how to fix it.
@@ -444,12 +475,17 @@ pub const Config = struct {
                 "organization (a bare name is neither).",
             error.UnknownFlag, error.MissingFlagValue => "A flag is --name=value or --name " ++
                 "value; the ones with no value are --version, --dry-run, --once, --db-check and " ++
-                "--check (or --check=pull). --env-file=PATH reads settings from an env file. " ++
+                "--check (or --check=pull). --env-file=PATH reads settings from an env file, and " ++
+                "--accept-unsafe=NAME accepts an unsafe finding of --check. " ++
                 "There is no --help: the settings are environment variables, each described in " ++
                 "deploy/runner.env.example.",
             error.InvalidPlatform => "RUNNER_PLATFORM is github, gitea or forgejo.",
             error.InvalidCheck => "--check takes no value, or =pull to pull the default image " ++
                 "and run a step in it too.",
+            error.UnknownUnsafe => "--accept-unsafe takes the names of --check's unsafe findings, " ++
+                "separated by commas: " ++ unsafe_names ++ " (docs/OPERATIONS.md, \"Checking a machine\").",
+            error.AcceptUnsafeWithoutCheck => "--accept-unsafe only goes with --check: the runner " ++
+                "itself refuses nothing it names.",
             error.CheckWithOtherMode => "--check is a mode of its own: drop --dry-run, " ++
                 "--exec-job and --db-check.",
             error.MissingGiteaUrl => "RUNNER_PLATFORM=gitea or forgejo needs RUNNER_GITEA_URL, the " ++
@@ -506,6 +542,7 @@ pub const Config = struct {
         if (!native_publish.validAddresses(c.native_port_addresses)) return error.InvalidNativePortAddresses;
         if (native_publish.parseRange(c.native_port_range) == null) return error.InvalidNativePortRange;
         if (c.check and (c.dry_run or c.exec_job != null or c.db_check)) return error.CheckWithOtherMode;
+        if (!c.check and c.accept_unsafe.count() > 0) return error.AcceptUnsafeWithoutCheck;
         if (c.native_subid_base < NativeBackend.min_subid_base) return error.InvalidNativeSubidBase;
         // A window is a pause in every job's end, while it waits for jobs that may not come: a day's
         // worth of it is a typo, not a setting.
@@ -724,6 +761,13 @@ pub const Config = struct {
             if (!eq(val, "pull")) return error.InvalidCheck;
             c.check = true;
             c.check_pull = true;
+        } else if (eq(key, "accept-unsafe")) {
+            var names = std.mem.splitScalar(u8, val, ',');
+            while (names.next()) |raw| {
+                const n = std.mem.trim(u8, raw, " ");
+                if (n.len == 0) continue;
+                c.accept_unsafe.insert(std.meta.stringToEnum(Unsafe, n) orelse return error.UnknownUnsafe);
+            }
         } else if (eq(key, "env-file")) c.env_file = val //
         else if (eq(key, "labels")) c.labels = val //
         else if (eq(key, "platform")) c.platform = try parsePlatform(val) //
@@ -1136,6 +1180,14 @@ test "--check needs no credentials, and still stops on a bad setting" {
     try std.testing.expectError(error.GhTokenAndApp, Config.load(&env, &.{ "runner", "--check" }));
     try env.put("GH_TOKEN", "");
     _ = try Config.load(&env, &.{ "runner", "--check" });
+    // Unsafe findings are accepted by name, comma-separated or flag by flag; an unknown name is
+    // refused, and so is the flag without --check.
+    const accepted = (try Config.load(&env, &.{ "runner", "--check", "--accept-unsafe=rootless,cgroups", "--accept-unsafe", "forward-policy" })).accept_unsafe;
+    try std.testing.expectEqual(@as(usize, 3), accepted.count());
+    try std.testing.expect(accepted.contains(.rootless) and accepted.contains(.cgroups) and accepted.contains(.@"forward-policy"));
+    try std.testing.expectError(error.UnknownUnsafe, Config.load(&env, &.{ "runner", "--check", "--accept-unsafe=rootles" }));
+    try std.testing.expect(std.mem.indexOf(u8, Config.explain(error.UnknownUnsafe).?, "rootless, forward-policy, iptables-legacy, cgroups, disk-uncapped") != null);
+    try std.testing.expectError(error.AcceptUnsafeWithoutCheck, Config.load(&env, &.{ "runner", "--dry-run", "--accept-unsafe=rootless" }));
     // It is a mode of its own.
     for ([_][:0]const u8{ "--dry-run", "--db-check", "--exec-job=job.json" }) |other|
         try std.testing.expectError(error.CheckWithOtherMode, Config.load(&env, &.{ "runner", "--check", other }));
