@@ -16,6 +16,13 @@
 #
 #   sudo .github/scripts/fresh-install.sh
 #
+# Under sudo, from a checkout of the user's own, the build (step 3) runs as that user (SUDO_UID), as
+# the README's build does, in their checkout and with their caches in their home. Root's own steps
+# then run with root's HOME. Steps 4 to 6 still write in the checkout as root (zig-test.sh compiles
+# in runner/, build-zr-net.sh in runner/rust/target), so whatever in the checkout is not the user's
+# when the script ends, passed or failed, is handed back to them (#800): a later `zig build` of
+# theirs would otherwise fail on root's files with only "configuration failed: AccessDenied".
+#
 # Settings:
 #   FRESH_INSTALL_WORK        where the Zig tarball and the job's files go (default /var/tmp/zig-runner-fresh)
 #   FRESH_INSTALL_STORE       the native store (default /var/lib/zig-runner-fresh/store). Keep it under
@@ -52,6 +59,44 @@ if [[ $(id -u) != 0 ]]; then
 	exit 1
 fi
 mkdir -p "$work" "$log"
+
+# The user who ran sudo, when the checkout is theirs: the build runs as them, and the checkout is
+# theirs again at the end. None (a root login, sudo from root, or a checkout that is not theirs):
+# every step runs as root, as before, and nothing is handed back.
+owner_uid='' owner_gid='' owner_home=''
+if [[ ${SUDO_UID:-0} =~ ^[0-9]+$ && ${SUDO_UID:-0} != 0 && $(stat -c %u "$root") == "$SUDO_UID" ]] &&
+	getent passwd "$SUDO_UID" >/dev/null; then
+	owner_uid=$SUDO_UID
+	owner_gid=${SUDO_GID:-$(id -g "$SUDO_UID")}
+	owner_home=$(getent passwd "$owner_uid" | cut -d: -f6)
+	# `sudo -E` keeps the user's HOME: root's caches (Zig's, Rust's, cargo's) go in root's home,
+	# not in theirs, where they would be root's files.
+	HOME=$(getent passwd 0 | cut -d: -f6)
+	export HOME
+fi
+
+# as_owner CMD...: CMD as the user who ran sudo, with their HOME, or as root when there is none.
+as_owner() {
+	if [[ -z $owner_uid ]]; then
+		"$@"
+		return
+	fi
+	HOME=$owner_home USER=$(id -un "$owner_uid") LOGNAME=$(id -un "$owner_uid") \
+		setpriv --reuid="$owner_uid" --regid="$owner_gid" --init-groups -- "$@"
+}
+
+lifted_apparmor=0
+restrict=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+# On every exit, passed or failed: the AppArmor sysctl as it was, and the checkout the user's again.
+finish() {
+	if ((lifted_apparmor)); then
+		echo 1 >"$restrict" || true
+	fi
+	if [[ -n $owner_uid ]]; then
+		find "$root" -xdev ! -uid "$owner_uid" -exec chown -h "$owner_uid:$owner_gid" {} + || true
+	fi
+}
+trap finish EXIT
 
 # stage NAME CMD...: runs CMD with its output in $log/NAME.log, echoing the tail on failure.
 stage() {
@@ -100,7 +145,7 @@ do_zig() {
 }
 
 do_build() {
-	(cd "$root/runner" && zig build -Doptimize=ReleaseSafe)
+	(cd "$root/runner" && as_owner zig build -Doptimize=ReleaseSafe)
 	test -x "$root/runner/zig-out/bin/runner"
 }
 
@@ -175,10 +220,9 @@ PATH=$(tail -n 1 "$work/github-path"):$PATH
 export PATH
 stage build do_build
 
-restrict=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
 if [[ -r $restrict && $(cat "$restrict") == 1 ]]; then
 	if [[ ${FRESH_INSTALL_LIFT_APPARMOR:-} == 1 ]]; then
-		trap 'echo 1 >"$restrict"' EXIT
+		lifted_apparmor=1
 		echo 0 >"$restrict"
 	else
 		echo "note: AppArmor restricts unprivileged user namespaces here; rootless native tests may fail" \

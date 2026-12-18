@@ -450,10 +450,16 @@ It passed on a Multipass VM with Ubuntu 26.04.1, 4 vCPU, 5.9 GB of memory, no sw
 with the restriction on: packages 19 s, Zig 10 s, the build 705 s (it also fetches a Rust
 toolchain), the native tests as root 919 s (two parts, 397 and 403 passed, none failed) and the job
 57 s. The memory was enough: the only OOM kills were inside the tests' own job cgroups, as the
-memory-limit tests mean them to be. The script builds as root in the checkout, so `runner/zig-out`,
-`runner/.zig-cache` and `runner/rust/target` are root's afterwards; `sudo chown -R` them back before
-building there as yourself, or `zig build test` fails, after minutes, with only `error: configuration
-failed: AccessDenied`.
+memory-limit tests mean them to be.
+
+Under `sudo`, in a checkout of your own, the build runs as you (`SUDO_UID`), as the README's does,
+with its caches in your home; the other stages run as root, with root's home (#800). The tests
+still compile in `runner/` as root, so whatever in the checkout is not yours when the script ends,
+passed or failed, it hands back to you, and `zig build test` works there as yourself afterwards.
+Without that, Zig's build runner fails after minutes with only `error: configuration failed:
+AccessDenied`, which names no path: it is the build runner's own message, not build.zig's. From a
+root login, or a checkout that is not the user's, every stage runs as root and nothing is handed
+back.
 
 On cowbird the machine to lose is an Incus VM from the official Ubuntu image, made with
 `--ephemeral` so that stopping it deletes it ("On cowbird (Incus)", below). The script passed so on
