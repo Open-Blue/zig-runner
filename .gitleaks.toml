@@ -39,3 +39,14 @@ targetRules = ["generic-api-key"]
 paths = ['''^runner/src/native/Backend\.zig$''']
 regexTarget = "line"
 regexes = ['''^\s*const secret = "zr-secret-never-in-[a-z-]+-[0-9a-f]{4}";$''']
+
+# The private-base pull tests' made-up login in the test registry (first in 453dd40): the test
+# looks for "user:not-the-password" in its Basic form, base64, to show it is in no file of the
+# store. generic-api-key reads that base64 as a key.
+[[allowlists]]
+description = "Test login's Basic form in runner/src/native/oci/testregistry.zig"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^runner/src/native/oci/testregistry\.zig$''']
+regexTarget = "line"
+regexes = ['''"not-the-password", "dXNlcjpub3QtdGhlLXBhc3N3b3Jk" \}\);$''']
