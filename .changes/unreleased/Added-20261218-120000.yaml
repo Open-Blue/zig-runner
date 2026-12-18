@@ -1,0 +1,3 @@
+kind: Added
+body: 'The built-in checkout carries out actions/checkout''s sparse-checkout and sparse-checkout-cone-mode, where a sparse-checkout used to fail the step as unsupported. The patterns (one a line, trimmed, blank lines dropped) are set after the fetch and before the checkout, in cone mode unless it is false, and the fetch takes --filter=blob:none, as actions/checkout v4+ does. The step cache keeps a sparse checkout and a full one apart, and hashFiles() hashes only the files the checkout left. An image with no git still gets the whole tree from the tarball, and the log says the patterns were not applied. See docs/native-backend.md.'
+time: 2026-12-18T12:00:00.000000-05:00

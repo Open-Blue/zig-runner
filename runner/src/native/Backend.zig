@@ -3284,11 +3284,17 @@ pub fn fetchCheckout(b: *Backend, x: *Exec, co: job_mod.Checkout, num: u32) !job
     // git's `transport_set_verbosity`). The tags' and the submodules' fetches below stay quiet:
     // a connection of theirs that never comes up is not caught by the quiet limit.
     try w.writeAll("\ngit -c protocol.version=2 fetch -q --progress --no-tags");
+    // A sparse checkout fetches no file's content up front, as actions/checkout's (unless its
+    // `filter:`, which the built-in checkout does not take): the checkout fetches what the
+    // patterns cover. A later git command that needs another file's fetches it from origin.
+    if (co.sparse.len > 0) try w.writeAll(" --filter=blob:none");
     if (f.depth > 0) try w.print(" --depth={d}", .{f.depth});
     try w.writeAll(" origin ");
     try job_steps.shellQuote(w, f.want);
     if (f.tags) try w.writeAll("\ngit fetch -q --tags origin");
-    try w.writeAll("\ngit checkout -q --detach FETCH_HEAD\nrm -f .git/FETCH_HEAD\n");
+    try w.writeByte('\n');
+    try checkout.sparseCommands(w, co.sparse, co.sparse_cone);
+    try w.writeAll("git checkout -q --detach FETCH_HEAD\nrm -f .git/FETCH_HEAD\n");
     // Submodules as actions/checkout fetches them: `true` the first level, `recursive` all, each
     // to the commit the tree records and as shallow as the checkout (`fetch-depth`), with
     // `git@<host>:` rewritten to HTTPS, where the token's header applies. The script is the
@@ -3477,6 +3483,9 @@ fn fetchCheckoutTarball(b: *Backend, x: *Exec, co: job_mod.Checkout, f_in: job_s
     f.fetched_with = "the repository's tarball (the job's image has no git)";
     f.depth = 1;
     f.tags = false;
+    // The tarball is the whole tree: the patterns are not applied, as actions/checkout's download
+    // without git does not apply them, and the log says so.
+    f.sparse_unapplied = f.sparse.len > 0;
     if (co.submodules) {
         f.result = .{ .failed = "this job's image has no git, so a checkout with `submodules:` " ++
             "cannot fetch them (a tarball has none); use an image with git" };
@@ -7373,6 +7382,158 @@ test "native step cache: a checkout of a commit with fetch-tags sees the tags as
     const third = try runCached(arena, c.cfg, job, "j3");
     try expectSucceeded(third);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, third.text, native_reused_note));
+}
+
+/// A repository for sparse checkouts at `o/r.git` under the returned root (seen by the job's
+/// sandbox at the same path): `top`, `a/x`, `a/b/y`, `c/z` and `c/w.md`, its server letting a fetch
+/// leave out the files' content (`uploadpack.allowFilter`), as GitHub's does. Null when git is
+/// missing.
+fn sparseRepo(arena: Allocator, cfg: *Config, tmp: *std.testing.TmpDir) !?struct {
+    root: []const u8,
+    sha: []const u8,
+} {
+    const io = std.testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const make = try std.fmt.allocPrint(arena, "set -e; cd '{s}'; git init -q -b main --bare o/r.git; " ++
+        "git -C o/r.git config uploadpack.allowFilter true; git init -q -b main src; cd src; " ++
+        "mkdir -p a/b c; echo top > top; echo x > a/x; echo y > a/b/y; echo z > c/z; echo w > c/w.md; " ++
+        "git add .; git -c user.name=t -c user.email=t@t commit -q -m one; " ++
+        "git push -q ../o/r.git HEAD:refs/heads/main", .{root});
+    const made = std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", make } }) catch return null;
+    if (made.term != .exited or made.term.exited != 0) {
+        std.debug.print("git could not make the repository: {s}\n", .{made.stderr});
+        return null;
+    }
+    const sha = std.mem.trim(u8, (try std.process.run(arena, io, .{
+        .argv = &.{ "git", "-C", try std.fmt.allocPrint(arena, "{s}/src", .{root}), "rev-parse", "HEAD" },
+    })).stdout, "\n");
+    try tmp.dir.createDirPath(io, try std.fmt.allocPrint(arena, "rootfs/{s}", .{root}));
+    cfg.binds = try std.mem.concat(arena, sandbox.Spec.Bind, &.{
+        cfg.binds,
+        &.{.{ .host = root, .at = root }},
+    });
+    return .{ .root = root, .sha = sha };
+}
+
+/// A step that prints which of `sparseRepo`'s files the checkout left.
+const sparse_files_check = "echo files: top=$(test -f top && echo y || echo n) " ++
+    "ax=$(test -f a/x && echo y || echo n) aby=$(test -f a/b/y && echo y || echo n) " ++
+    "cz=$(test -f c/z && echo y || echo n) cmd=$(test -f c/w.md && echo y || echo n)";
+
+test "a sparse checkout leaves only what its patterns cover, and hashFiles hashes only those" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    const repo = (try sparseRepo(arena, &cfg, &tmp)) orelse
+        return skip(false, "git is not installed");
+
+    // Cone mode (the default) takes directories: `a/b` brings it, the files at the top and those
+    // of its parents (git's cone), and nothing of `c`. Without it a pattern is gitignore-style, so
+    // `*.md` is one file. The patterns come from an expression, with the blank lines and
+    // indentation a block scalar has.
+    const cases = [_]struct { inputs: []const job_mod.Input, files: []const u8, hc: []const u8 }{
+        .{
+            .inputs = &.{.{ .name = "sparse-checkout", .value = .{ .expr = "env.SPARSE" } }},
+            .files = "files: top=y ax=y aby=y cz=n cmd=n",
+            .hc = "hc=[]",
+        },
+        .{
+            .inputs = &.{
+                .{ .name = "sparse-checkout", .value = .{ .lit = "*.md" } },
+                .{ .name = "sparse-checkout-cone-mode", .value = .{ .lit = "false" } },
+            },
+            .files = "files: top=n ax=n aby=n cz=n cmd=y",
+            .hc = "hc=[set]",
+        },
+    };
+    for (cases) |c| {
+        var co = testStep("");
+        co.name = "checkout";
+        co.action = .{ .checkout = c.inputs };
+        // hashFiles over `c/` sees only what is there, as GitHub's does: nothing in cone mode.
+        var check = testStep(sparse_files_check ++ "; echo hc=[${H_C:+set}] hab=[${H_AB:+set}]; " ++
+            "echo filtered=$(git rev-list --objects --missing=print HEAD | grep -q '^?' && echo y || echo n)");
+        check.env = &.{
+            .{ .name = "H_C", .value = .{ .expr = "hashFiles('c/**')" } },
+            .{ .name = "H_AB", .value = .{ .expr = "hashFiles('a/b/**')" } },
+        };
+        var job = testJob(&.{ co, check });
+        job.github.server_url = try std.fmt.allocPrint(arena, "file://{s}", .{repo.root});
+        job.github.sha = repo.sha;
+        job.env = &.{
+            .{ .name = "GIT_CONFIG_PARAMETERS", .value = .{ .lit = "'safe.directory=*'" } },
+            .{ .name = "SPARSE", .value = .{ .lit = "\n  a/b  \n\n" } },
+        };
+        var w: std.Io.Writer.Allocating = .init(arena);
+        var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+        const res = try job_steps.run(arena, std.testing.io, .{
+            .native = cfg,
+            .step_user = .root,
+            .gpa = std.testing.allocator,
+        }, job, &log);
+        const text = w.written();
+        // The content of what the patterns leave out was never fetched (`--filter=blob:none`).
+        const wants = [_][]const u8{ c.files, c.hc, if (std.mem.eql(u8, c.hc, "hc=[]")) "hab=[set]" else "hab=[]", "filtered=y", "##[group]Setting up sparse checkout" };
+        for (wants) |want| if (res.steps[0].outcome != .success or res.steps[1].outcome != .success or
+            std.mem.indexOf(u8, text, want) == null)
+        {
+            std.debug.print("wanted {s}; engine {s}\n{s}\n", .{ want, res.engine_error orelse "-", text });
+            return error.TestUnexpectedResult;
+        };
+    }
+}
+
+test "native step cache: a sparse checkout never replays a full one, nor the reverse" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var c = try cachedConfig(arena, &tmp);
+    const repo = (try sparseRepo(arena, &c.cfg, &tmp)) orelse
+        return skip(false, "git is not installed");
+
+    // The same commit three ways, a full one between the sparse ones: each runs its checkout once
+    // and is replayed after that, never from another's layer.
+    const ways = [_]struct { inputs: []const job_mod.Input, files: []const u8 }{
+        .{
+            .inputs = &.{.{ .name = "sparse-checkout", .value = .{ .lit = "a/b" } }},
+            .files = "files: top=y ax=y aby=y cz=n cmd=n",
+        },
+        .{ .inputs = &.{}, .files = "files: top=y ax=y aby=y cz=y cmd=y" },
+        .{
+            .inputs = &.{
+                .{ .name = "sparse-checkout", .value = .{ .lit = "a/b" } },
+                .{ .name = "sparse-checkout-cone-mode", .value = .{ .lit = "false" } },
+            },
+            .files = "files: top=n ax=n aby=y cz=n cmd=n",
+        },
+    };
+    for (ways, 0..) |way, i| {
+        var co = testStep("");
+        co.name = "checkout";
+        co.action = .{ .checkout = try std.mem.concat(arena, job_mod.Input, &.{
+            &.{.{ .name = "ref", .value = .{ .lit = repo.sha } }},
+            way.inputs,
+        }) };
+        var job = testJob(&.{ co, testStep(sparse_files_check) });
+        job.github.server_url = try std.fmt.allocPrint(arena, "file://{s}", .{repo.root});
+        job.env = &.{.{ .name = "GIT_CONFIG_PARAMETERS", .value = .{ .lit = "'safe.directory=*'" } }};
+        const first = try runCached(arena, c.cfg, job, try std.fmt.allocPrint(arena, "a{d}", .{i}));
+        try expectSucceeded(first);
+        if (std.mem.indexOf(u8, first.text, way.files) == null) {
+            std.debug.print("wanted {s} on the first run:\n{s}\n", .{ way.files, first.text });
+            return error.TestUnexpectedResult;
+        }
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, first.text, native_reused_note));
+        const again = try runCached(arena, c.cfg, job, try std.fmt.allocPrint(arena, "b{d}", .{i}));
+        try expectSucceeded(again);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, again.text, native_reused_note));
+        try std.testing.expect(std.mem.indexOf(u8, again.text, way.files) != null);
+    }
 }
 
 /// The lines logged under the job's steps (not "Set up job"), as the console sink writes them.

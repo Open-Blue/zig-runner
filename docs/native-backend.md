@@ -729,7 +729,20 @@ from a view of the job's layers.
 **Images with no git** (`native/tarball.zig`): when git is missing in the job's image, the checkout
 and action fetches use the repository's tarball, downloaded by the runner (the token to the first
 host only) and extracted with the image's `tar`, modes normalised as git's. No `.git`, history,
-tags, submodules or LFS content, as with actions/checkout without git.
+tags, submodules or LFS content, as with actions/checkout without git. `sparse-checkout` is not
+applied there either (the tarball is the whole tree, as actions/checkout's download is), and the
+log says so.
+
+**Sparse checkouts** (`sparse-checkout`, `sparse-checkout-cone-mode`): as actions/checkout v4+
+does, the patterns (one a line, trimmed, blank lines dropped) are set after the fetch and before
+the checkout, `git sparse-checkout set --cone` by default and `--no-cone` (gitignore-style
+patterns) when cone mode is `false`. The fetch takes `--filter=blob:none`, whatever
+`fetch-depth` is, so only the content of the files the patterns cover is fetched. A later git
+command that needs another file's content fetches it from origin; for a private repository that
+needs credentials, which the built-in checkout does not leave behind (`persist-credentials` is
+ignored). The flags and patterns are in the fetch's script, which is its step key, so a sparse
+checkout and a full one (or two with other patterns or another mode) never replay one another's
+layer. `hashFiles()` reads the job's layers, so it hashes only the files the checkout left.
 
 ### The job's Docker API (#448, stages 1a and 1b)
 
