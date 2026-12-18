@@ -475,7 +475,7 @@ fn readEnvFile(
 fn machineCheck(init: std.process.Init, cfg: *const Config, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const arena = init.arena.allocator();
     return check.run(arena, init.io, init.gpa, init.environ_map, cfg, out) catch |e| {
-        out.flush() catch {};
+        out.flush() catch |fe| std.log.debug("check: stdout: {t}", .{fe});
         try logfmt.line(err, .err, "check_failed", "err={t}", .{e});
         return @backingInt(Exit.internal);
     };
