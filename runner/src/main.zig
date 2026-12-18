@@ -31,6 +31,8 @@ const app = @import("github/app.zig");
 const build_version = @import("version.zig");
 const logfmt = @import("logfmt.zig");
 const scale = @import("scale.zig");
+const check = @import("check.zig");
+const env_file = @import("env_file.zig");
 
 /// Warnings and errors in one format (`logfmt`).
 pub const std_options: std.Options = .{ .logFn = logfmt.logFn };
@@ -101,6 +103,8 @@ comptime {
     _ = @import("yaml.zig");
     _ = @import("action.zig");
     _ = @import("config.zig");
+    _ = @import("check.zig");
+    _ = @import("env_file.zig");
     _ = @import("admission.zig");
     _ = @import("github/http.zig");
     _ = @import("gitea/state.zig");
@@ -187,6 +191,7 @@ pub fn main(process_init: std.process.Init) !u8 {
     }
     if (try printProvisionIfAsked(io, args)) return @backingInt(Exit.done);
 
+    if (try readEnvFile(arena, io, init.environ_map, args, err)) |code| return code;
     var cfg = Config.load(init.environ_map, args) catch |e| {
         try logfmt.line(err, .err, "config", "detail={f}", .{logfmt.q(Config.explain(e) orelse @errorName(e))});
         return @backingInt(Exit.config);
@@ -238,7 +243,7 @@ pub fn main(process_init: std.process.Init) !u8 {
     var db_sink: sink.LogSink = undefined;
     var log: *sink.LogSink = &console;
     var store: ?db.Store = null;
-    const live = !cfg.dry_run and cfg.exec_job == null and !cfg.db_check;
+    const live = !cfg.dry_run and cfg.exec_job == null and !cfg.db_check and !cfg.check;
     if (pg_cfg) |dbcfg| if (live and cfg.platform == .github) {
         try openDatabase(init, dbcfg, &cfg, &console, secrets, err, &db_sink, &store);
         log = &db_sink;
@@ -253,6 +258,7 @@ pub fn main(process_init: std.process.Init) !u8 {
 
     const name = try runnerName(arena, io, cfg.name_prefix);
 
+    if (cfg.check) return machineCheck(init, &cfg, &stdout.interface, err);
     if (cfg.db_check) return dbCheck(init, pg_cfg, secrets, &stdout.interface, err);
     if (cfg.exec_job) |path| return execJobFile(init, &cfg, path, log, err);
     if (cfg.dry_run) return dryRun(arena, log, name, cfg.labels);
@@ -428,6 +434,50 @@ fn runnerOf(
         .err = err,
         .secrets = secrets,
         .name = name,
+    };
+}
+
+/// `--env-file=PATH`: the file's settings put into the environment, over what it had, as systemd
+/// gives the service its `EnvironmentFile=` (`env_file.zig`), so that `--check` sees what the
+/// service sees. Its values are never written out. The exit code to stop with, or null.
+fn readEnvFile(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    environ: *std.process.Environ.Map,
+    args: []const [:0]const u8,
+    err: *std.Io.Writer,
+) !?u8 {
+    const path = env_file.path(args, &Config.value_less_flags) catch |e| {
+        try logfmt.line(err, .err, "config", "detail={f}", .{logfmt.q(Config.explain(e).?)});
+        return @backingInt(Exit.config);
+    } orelse return null;
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch |e| {
+        try logfmt.line(err, .err, "config", "setting=--env-file path={f} err={t} detail={f}", .{
+            logfmt.q(path),
+            e,
+            logfmt.q("the env file cannot be read (it holds the service's credentials, so it is " ++
+                "usually root's alone: run the check as root)"),
+        });
+        return @backingInt(Exit.config);
+    };
+    const parsed = try env_file.parse(arena, text);
+    if (parsed.ignored > 0) logfmt.warn("config", "setting=--env-file path={f} ignored={d} detail={f}", .{
+        logfmt.q(path),
+        parsed.ignored,
+        logfmt.q("assignments to names that are not variables' are ignored, as systemd ignores them"),
+    });
+    try env_file.apply(environ, parsed);
+    return null;
+}
+
+/// `--check` (`check.zig`): its lines on stdout; an error of the check's own exits
+/// `Exit.internal`, apart from a machine that is not ready (`Exit.native`).
+fn machineCheck(init: std.process.Init, cfg: *const Config, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    const arena = init.arena.allocator();
+    return check.run(arena, init.io, init.gpa, init.environ_map, cfg, out) catch |e| {
+        out.flush() catch {};
+        try logfmt.line(err, .err, "check_failed", "err={t}", .{e});
+        return @backingInt(Exit.internal);
     };
 }
 

@@ -359,6 +359,17 @@ pub const Config = struct {
     db_check: bool = false,
     /// Dev: run a saved acquirejob response through the executor without contacting GitHub.
     exec_job: ?[]const u8 = null,
+    /// `--check`: check this machine for native jobs and exit (`check.zig`), with no credentials
+    /// and changing nothing on the host.
+    check: bool = false,
+    /// `--check=pull`: the check also pulls the default image into its throwaway store and runs a
+    /// step in it. Off, it needs no network.
+    check_pull: bool = false,
+    /// `--env-file=PATH`: the env file `main` read into the environment before loading (`env_file.zig`).
+    env_file: ?[]const u8 = null,
+
+    /// The flags that take no value (`modeFlag`), for the scan for `--env-file` before loading.
+    pub const value_less_flags = [_][]const u8{ "--db-check", "--dry-run", "--once", "--check" };
 
     pub const Error = error{
         MissingGhToken,
@@ -389,6 +400,8 @@ pub const Config = struct {
         UnknownFlag,
         MissingFlagValue,
         ProdTrustsNoRef,
+        InvalidCheck,
+        CheckWithOtherMode,
     };
 
     /// What to tell the operator for an error whose name does not say how to fix it.
@@ -423,16 +436,22 @@ pub const Config = struct {
                 "cgroup, delegated to it), `none`, or a cgroup's path under /sys/fs/cgroup.",
             error.MissingGhToken => "No GitHub credentials: set GH_TOKEN, or a GitHub App with " ++
                 "GH_APP_ID and GH_APP_PRIVATE_KEY_FILE (or GH_APP_PRIVATE_KEY) " ++
-                "(deploy/runner.env.example).",
+                "(deploy/runner.env.example). `zig-runner --check` checks this machine without " ++
+                "them.",
             error.MissingGhScope => "GH_SCOPE is not set: owner/repo for a repository, or " ++
                 "org:NAME for an organization (deploy/runner.env.example).",
             error.InvalidScope => "GH_SCOPE is owner/repo for a repository, or org:NAME for an " ++
                 "organization (a bare name is neither).",
             error.UnknownFlag, error.MissingFlagValue => "A flag is --name=value or --name " ++
-                "value; the ones with no value are --version, --dry-run, --once and --db-check. " ++
+                "value; the ones with no value are --version, --dry-run, --once, --db-check and " ++
+                "--check (or --check=pull). --env-file=PATH reads settings from an env file. " ++
                 "There is no --help: the settings are environment variables, each described in " ++
                 "deploy/runner.env.example.",
             error.InvalidPlatform => "RUNNER_PLATFORM is github, gitea or forgejo.",
+            error.InvalidCheck => "--check takes no value, or =pull to pull the default image " ++
+                "and run a step in it too.",
+            error.CheckWithOtherMode => "--check is a mode of its own: drop --dry-run, " ++
+                "--exec-job and --db-check.",
             error.MissingGiteaUrl => "RUNNER_PLATFORM=gitea or forgejo needs RUNNER_GITEA_URL, the " ++
                 "instance's address (https://gitea.example.com).",
             error.InvalidGiteaUrl => "RUNNER_GITEA_URL is the instance's address, http:// or " ++
@@ -486,6 +505,7 @@ pub const Config = struct {
         try native_net.Prefix.checkList(c.native_egress_allow);
         if (!native_publish.validAddresses(c.native_port_addresses)) return error.InvalidNativePortAddresses;
         if (native_publish.parseRange(c.native_port_range) == null) return error.InvalidNativePortRange;
+        if (c.check and (c.dry_run or c.exec_job != null or c.db_check)) return error.CheckWithOtherMode;
         if (c.native_subid_base < NativeBackend.min_subid_base) return error.InvalidNativeSubidBase;
         // A window is a pause in every job's end, while it waits for jobs that may not come: a day's
         // worth of it is a typo, not a setting.
@@ -517,6 +537,14 @@ pub const Config = struct {
         // A runner that says it is prod and trusts nothing is a configuration slip (a lost
         // `EnvironmentFile` line, a typo), not a choice: say so now, not in every job's log (#105).
         if (trust.prodLabel(c.labels) and trust.none(c.trusted_refs)) return error.ProdTrustsNoRef;
+        if (c.check) {
+            // A machine is checked before it has credentials: none is needed, and a token given is
+            // never used. The App's and the scope's settings, where given, must still be right.
+            if (try ghApp(environ) != null and creds.token != null) return error.GhTokenAndApp;
+            if (creds.scope) |s| _ = try Scope.parse(s);
+            c.scope = .{ .org = "offline" };
+            return c;
+        }
         c.gh_app = try ghApp(environ);
         if (c.gh_app != null and creds.token != null) return error.GhTokenAndApp;
         if (c.gh_app == null) c.gh_token = creds.token orelse return error.MissingGhToken;
@@ -676,6 +704,7 @@ pub const Config = struct {
         if (std.mem.eql(u8, arg, "--db-check")) c.db_check = true //
         else if (std.mem.eql(u8, arg, "--dry-run")) c.dry_run = true //
         else if (std.mem.eql(u8, arg, "--once")) c.once = true //
+        else if (std.mem.eql(u8, arg, "--check")) c.check = true //
         else return false;
         return true;
     }
@@ -691,6 +720,11 @@ pub const Config = struct {
         if (eq(key, "token")) creds.token = val //
         else if (eq(key, "scope")) creds.scope = val //
         else if (eq(key, "exec-job")) c.exec_job = val //
+        else if (eq(key, "check")) {
+            if (!eq(val, "pull")) return error.InvalidCheck;
+            c.check = true;
+            c.check_pull = true;
+        } else if (eq(key, "env-file")) c.env_file = val //
         else if (eq(key, "labels")) c.labels = val //
         else if (eq(key, "platform")) c.platform = try parsePlatform(val) //
         else if (eq(key, "gitea-url")) c.gitea_url = val //
@@ -1075,6 +1109,50 @@ test "--db-check needs no GitHub credentials" {
     defer env.deinit();
     const c = try Config.load(&env, &.{ "runner", "--db-check" });
     try std.testing.expect(c.db_check);
+}
+
+test "--check needs no credentials, and still stops on a bad setting" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    const c = try Config.load(&env, &.{ "runner", "--check" });
+    try std.testing.expect(c.check and !c.check_pull);
+    // A token given is never used.
+    try env.put("GH_TOKEN", "a-token");
+    try std.testing.expectEqualStrings("", (try Config.load(&env, &.{ "runner", "--check" })).gh_token);
+    try std.testing.expect((try Config.load(&env, &.{ "runner", "--check=pull" })).check_pull);
+    try std.testing.expectError(error.InvalidCheck, Config.load(&env, &.{ "runner", "--check=online" }));
+    // A setting the runner would refuse at start, the check refuses too.
+    try env.put("RUNNER_NATIVE_SUBNET", "10.0.0.1/8");
+    try std.testing.expectError(error.InvalidNativeSubnet, Config.load(&env, &.{ "runner", "--check" }));
+    _ = env.swapRemove("RUNNER_NATIVE_SUBNET");
+    try env.put("RUNNER_LABELS", "self-hosted,prod");
+    try std.testing.expectError(error.ProdTrustsNoRef, Config.load(&env, &.{ "runner", "--check" }));
+    _ = env.swapRemove("RUNNER_LABELS");
+    // The App's and the scope's settings, where given, are checked as at start.
+    try std.testing.expectError(error.InvalidScope, Config.load(&env, &.{ "runner", "--check", "--scope=nope" }));
+    try env.put("GH_APP_ID", "123");
+    try std.testing.expectError(error.MissingGhAppKey, Config.load(&env, &.{ "runner", "--check" }));
+    try env.put("GH_APP_PRIVATE_KEY_FILE", "/etc/zig-runner/app.pem");
+    try std.testing.expectError(error.GhTokenAndApp, Config.load(&env, &.{ "runner", "--check" }));
+    try env.put("GH_TOKEN", "");
+    _ = try Config.load(&env, &.{ "runner", "--check" });
+    // It is a mode of its own.
+    for ([_][:0]const u8{ "--dry-run", "--db-check", "--exec-job=job.json" }) |other|
+        try std.testing.expectError(error.CheckWithOtherMode, Config.load(&env, &.{ "runner", "--check", other }));
+    // Gitea and Forgejo runners have no token to check either, and their settings are checked.
+    try env.put("RUNNER_PLATFORM", "forgejo");
+    try std.testing.expectError(error.MissingGiteaUrl, Config.load(&env, &.{ "runner", "--check" }));
+    try env.put("RUNNER_GITEA_URL", "https://forgejo.example.com");
+    try std.testing.expect((try Config.load(&env, &.{ "runner", "--check" })).check);
+}
+
+test "--env-file is taken as a flag, and found before loading" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    const args = [_][:0]const u8{ "runner", "--check", "--env-file", "/etc/zig-runner.env" };
+    try std.testing.expectEqualStrings("/etc/zig-runner.env", (try Config.load(&env, &args)).env_file.?);
+    const found = try @import("env_file.zig").path(&args, &Config.value_less_flags);
+    try std.testing.expectEqualStrings("/etc/zig-runner.env", found.?);
 }
 
 test "JavaScript actions run on Bun unless Node is asked for" {

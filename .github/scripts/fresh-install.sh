@@ -6,10 +6,12 @@
 #   1. the packages the build and the sandbox need (apt or dnf), and a few more for the tests
 #   2. Zig, from install-zig.sh: pinned, checked against ziglang.org's published checksum
 #   3. `zig build -Doptimize=ReleaseSafe` in runner/, the README's own command
-#   4. the native tests as root, ZIG_RUNNER_REQUIRE_NATIVE=1 (CI's "Native tests as root", both parts)
-#   5. a real job through the built binary: `--exec-job` on a saved job, run natively, so it needs
+#   4. `--check` with no token, as the README checks a machine before its token: it must say the
+#      machine is ready and change nothing (IPv4 forwarding, the store)
+#   5. the native tests as root, ZIG_RUNNER_REQUIRE_NATIVE=1 (CI's "Native tests as root", both parts)
+#   6. a real job through the built binary: `--exec-job` on a saved job, run natively, so it needs
 #      no credentials, no Docker and no GitHub (it pulls ubuntu:24.04 itself)
-#   6. optionally, a runner registered with GitHub (below)
+#   7. optionally, a runner registered with GitHub (below)
 #
 # Run it as root, from a checkout of the commit to test (`git clone` it first, so it is the clean
 # tree a new user has):
@@ -27,12 +29,12 @@
 #   FRESH_INSTALL_WORK        where the Zig tarball and the job's files go (default /var/tmp/zig-runner-fresh)
 #   FRESH_INSTALL_STORE       the native store (default /var/lib/zig-runner-fresh/store). Keep it under
 #                             root-owned directories, or the job fails in "Set up job".
-#   FRESH_INSTALL_SKIP_TESTS  1: skip step 4 (the build and the job still run)
+#   FRESH_INSTALL_SKIP_TESTS  1: skip step 5 (the build, the check and the job still run)
 #   FRESH_INSTALL_LIFT_APPARMOR
 #                             1: set kernel.apparmor_restrict_unprivileged_userns=0 for the run and
 #                             restore it after, as CI does on Ubuntu. Never in a container: the
 #                             sysctl is the host's.
-#   FRESH_INSTALL_REGISTER    1: step 6. Needs GH_SCOPE and either GH_TOKEN or GH_APP_ID with
+#   FRESH_INSTALL_REGISTER    1: step 7. Needs GH_SCOPE and either GH_TOKEN or GH_APP_ID with
 #                             GH_APP_PRIVATE_KEY_FILE (deploy/runner.env.example). It starts the
 #                             runner for FRESH_INSTALL_REGISTER_SECONDS (default 90) with a label of
 #                             its own, checks that GitHub accepted it, and stops it, which removes
@@ -160,6 +162,37 @@ do_tests() {
 	return $rc
 }
 
+# The machine checked as the README checks it before the token: no credentials, and the host left as
+# it was. The store's caps are sized to this disk, as an operator of a small VM sizes them: by
+# default they come to 34 GB, which `--check` refuses on a disk that cannot hold them.
+do_check() {
+	local fwd_before existed=0 dir free_mb cap_mb rc=0
+	fwd_before=$(cat /proc/sys/net/ipv4/ip_forward)
+	[[ -e $store ]] && existed=1
+	dir=$store
+	while [[ ! -e $dir ]]; do dir=$(dirname "$dir"); done
+	free_mb=$(df -Pm "$dir" | awk 'NR == 2 { print $4 }')
+	cap_mb=$((free_mb / 8))
+	env -u GH_TOKEN -u GH_APP_ID -u GH_APP_PRIVATE_KEY_FILE -u GH_APP_PRIVATE_KEY \
+		RUNNER_NATIVE_STORE="$store" RUNNER_NATIVE_STORE_MAX_MB="$cap_mb" \
+		RUNNER_NATIVE_VOLUMES_MAX_MB="$cap_mb" RUNNER_NATIVE_IMAGES_MAX_MB="$cap_mb" \
+		"$root/runner/zig-out/bin/runner" --check >"$work/check.out" 2>&1 || rc=$?
+	cat "$work/check.out"
+	if ((rc != 0)); then
+		echo "--check exited $rc" >&2
+		return 1
+	fi
+	grep -q '^check: ready' "$work/check.out"
+	if [[ $(cat /proc/sys/net/ipv4/ip_forward) != "$fwd_before" ]]; then
+		echo "--check changed net.ipv4.ip_forward" >&2
+		return 1
+	fi
+	if ((existed == 0)) && [[ -e $store ]]; then
+		echo "--check made the store $store" >&2
+		return 1
+	fi
+}
+
 # The job a runner is handed (an `acquirejob` response), as small as one can be: two script steps.
 # The github context is a push to main, which the trust settings below vouch for, so the job is a
 # trusted one.
@@ -240,6 +273,7 @@ if ! nft list chain ip filter FORWARD >/dev/null 2>&1; then
 	echo "note: added an nftables FORWARD chain with policy drop (ip filter), as the runner asks"
 fi
 
+stage check do_check
 if [[ ${FRESH_INSTALL_SKIP_TESTS:-} != 1 ]]; then
 	stage native-tests-as-root do_tests
 	grep -E 'tests? passed|passed;|skipped|failed' "$log/native-tests-as-root.log" | tail -n 5 || true
