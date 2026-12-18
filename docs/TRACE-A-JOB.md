@@ -208,7 +208,8 @@ For the checkout, `prepareCheckout` logs the inputs the way actions/checkout log
 (`logCheckoutHeader`), then calls `Backend.fetchCheckout`. The fetch is git in the job's image,
 with the job's token in git's environment, never on a command line. On a `push` the checkout
 wants `github.sha` (`checkout.describe`). A commit is the same tree every time, so the fetch is
-keyed on its script: the URL and the commit, never the token. If the store has that key, the
+keyed on its script: the URL, the commit and any `sparse-checkout` patterns and mode, never the
+token. If the store has that key, the
 stored tree is linked in and nothing is fetched. A branch or tag name moves, so a fetch by name
 always runs.
 

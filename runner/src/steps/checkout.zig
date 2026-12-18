@@ -44,7 +44,26 @@ pub fn log(arena: Allocator, f: Fetched) ![]const []const u8 {
         arena,
         try std.fmt.allocPrint(arena, "Tags: {s}", .{if (f.tags) "fetched" else "not fetched"}),
     );
+    const sparse = f.sparse.len > 0;
+    if (sparse and !f.sparse_unapplied)
+        try out.append(arena, "Filter: blob:none (a file's content is fetched only if the " ++
+            "sparse checkout has it)");
     try out.append(arena, "##[endgroup]");
+    if (sparse) {
+        try out.append(arena, "##[group]Setting up sparse checkout");
+        if (f.sparse_unapplied) {
+            try out.append(arena, "Not applied: the repository's tarball has the whole tree, " ++
+                "as actions/checkout's download without git has");
+        } else {
+            try out.append(arena, if (f.sparse_cone)
+                "Cone mode: the patterns are directories"
+            else
+                "Non-cone mode: the patterns are gitignore-style");
+        }
+        for (f.sparse) |p|
+            try out.append(arena, try std.fmt.allocPrint(arena, "Pattern: {s}", .{p}));
+        try out.append(arena, "##[endgroup]");
+    }
     try out.append(arena, "##[group]Checking out the ref");
     try out.append(arena, try std.fmt.allocPrint(arena, "Into {s}", .{f.mount}));
     const ref = f.git_ref orelse {
@@ -128,6 +147,22 @@ pub fn refCommands(arena: Allocator, mount: []const u8, ref: []const u8) ![]cons
     return aw.written();
 }
 
+/// The fetch's lines for a sparse checkout, between the fetch and the checkout, as
+/// actions/checkout orders them: the patterns set (`git sparse-checkout set`, cone or not), so
+/// the checkout writes only what they cover. The patterns go in on stdin, so one that starts with
+/// `-` is never read as an option. Nothing for the whole tree. The fetch's script is its step's
+/// key (`Backend.fetchCheckout`), so a sparse checkout and a full one, or two with other patterns
+/// or another mode, never replay one another.
+pub fn sparseCommands(w: *std.Io.Writer, patterns: []const []const u8, cone: bool) !void {
+    if (patterns.len == 0) return;
+    try w.writeAll("printf '%s\\n'");
+    for (patterns) |p| {
+        try w.writeByte(' ');
+        try shellQuote(w, p);
+    }
+    try w.print(" | git sparse-checkout set --{s} --stdin\n", .{if (cone) "cone" else "no-cone"});
+}
+
 /// Whether git's message reads like a refused or missing credential, which the checkout then
 /// explains.
 pub fn looksLikeAuthFailure(text: []const u8) bool {
@@ -170,6 +205,8 @@ pub fn describe(arena: Allocator, job: job_mod.Job, co: job_mod.Checkout) !Fetch
         .want = want,
         .depth = co.fetch_depth,
         .tags = co.fetch_tags,
+        .sparse = co.sparse,
+        .sparse_cone = co.sparse_cone,
     };
 }
 
@@ -215,4 +252,43 @@ test "a checkout gets the refs actions/checkout leaves" {
     // Never fails the step, and only runs where git exists.
     try std.testing.expect(std.mem.startsWith(u8, branch, "if command -v git >/dev/null 2>&1; then ( cd '/github/workspace' && "));
     try std.testing.expect(std.mem.endsWith(u8, branch, ") >/dev/null 2>&1 || true; fi\n"));
+}
+
+test "a sparse checkout's patterns are set before the checkout, and change the fetch's script" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const cases = [_]struct { patterns: []const []const u8, cone: bool, want: []const u8 }{
+        .{ .patterns = &.{}, .cone = true, .want = "" },
+        .{ .patterns = &.{ "src", "it's" }, .cone = true, .want = "printf '%s\\n' 'src' 'it'\\''s' | git sparse-checkout set --cone --stdin\n" },
+        .{ .patterns = &.{"-x.md"}, .cone = false, .want = "printf '%s\\n' '-x.md' | git sparse-checkout set --no-cone --stdin\n" },
+    };
+    for (cases) |c| {
+        var aw: std.Io.Writer.Allocating = .init(ar);
+        try sparseCommands(&aw.writer, c.patterns, c.cone);
+        try std.testing.expectEqualStrings(c.want, aw.written());
+    }
+}
+
+test "the checkout log folds the sparse patterns between the fetch and the checkout" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var f: Fetched = .{ .result = .{ .dir = "D" }, .repo = "o/r", .ref_label = "main", .mount = "/w", .url = "u", .want = "main", .sparse = &.{ "src", "docs" } };
+    const lines = try log(arena, f);
+    const at = for (lines, 0..) |l, i| (if (std.mem.eql(u8, l, "##[group]Setting up sparse checkout")) break i) else return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("Filter: blob:none (a file's content is fetched only if the sparse checkout has it)", lines[at - 2]);
+    try std.testing.expectEqualStrings("Cone mode: the patterns are directories", lines[at + 1]);
+    try std.testing.expectEqualStrings("Pattern: docs", lines[at + 3]);
+    try std.testing.expectEqualStrings("##[group]Checking out the ref", lines[at + 5]);
+    f.sparse_cone = false;
+    try std.testing.expectEqualStrings("Non-cone mode: the patterns are gitignore-style", (try log(arena, f))[at + 1]);
+    // The tarball's tree is whole, and the log says so; nothing was filtered.
+    f.sparse_unapplied = true;
+    const whole = try log(arena, f);
+    try std.testing.expect(std.mem.startsWith(u8, whole[at], "Not applied: the repository's tarball"));
+    for (whole) |l| try std.testing.expect(!std.mem.startsWith(u8, l, "Filter:"));
+    // A checkout of the whole tree has neither.
+    f.sparse = &.{};
+    for (try log(arena, f)) |l| try std.testing.expect(std.mem.indexOf(u8, l, "sparse") == null and !std.mem.startsWith(u8, l, "Filter:"));
 }

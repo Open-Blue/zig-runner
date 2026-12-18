@@ -191,6 +191,12 @@ pub const Checkout = struct {
     /// `submodules: recursive`: the native backend fetches nested submodules too, as GitHub's
     /// checkout does for `recursive` and not for `true`.
     submodules_recursive: bool = false,
+    /// `sparse-checkout`: the patterns, one a line, each trimmed and blank lines dropped (as the
+    /// action reads them, `core.getMultilineInput`). Empty checks out the whole tree.
+    sparse: []const []const u8 = &.{},
+    /// `sparse-checkout-cone-mode` (default true): the patterns are directories (`git
+    /// sparse-checkout set --cone`); false makes them gitignore-style patterns (`--no-cone`).
+    sparse_cone: bool = true,
 };
 
 pub const Step = struct {
@@ -804,14 +810,12 @@ const ignored_checkout_inputs = [_][]const u8{
     "show-progress",
     "set-safe-directory",
     "filter",
-    "sparse-checkout-cone-mode",
     "ssh-strict",
     "ssh-user",
 };
 /// Inputs that are only acceptable when they ask for the default (off) behaviour.
 const off_only_checkout_inputs = [_][]const u8{
     "lfs",
-    "sparse-checkout",
     "ssh-key",
     "ssh-known-hosts",
     "github-server-url",
@@ -861,6 +865,16 @@ pub fn checkoutFromInputs(arena: Allocator, kv: []const EnvVar) Allocator.Error!
                         "actions/checkout submodules '{s}' is not true, false or recursive",
                         .{e.value},
                     ) };
+        } else if (std.mem.eql(u8, e.name, "sparse-checkout")) {
+            co.sparse = try sparsePatterns(arena, e.value);
+        } else if (std.mem.eql(u8, e.name, "sparse-checkout-cone-mode")) {
+            // Unset or empty is the action's default, true.
+            co.sparse_cone = e.value.len == 0 or (parseBool(e.value) orelse
+                return .{ .unsupported = try std.fmt.allocPrint(
+                    arena,
+                    "actions/checkout sparse-checkout-cone-mode '{s}' is not true or false",
+                    .{e.value},
+                ) });
         } else if (inList(&ignored_checkout_inputs, e.name)) {
             continue;
         } else if (inList(&off_only_checkout_inputs, e.name)) {
@@ -879,6 +893,17 @@ pub fn checkoutFromInputs(arena: Allocator, kv: []const EnvVar) Allocator.Error!
         }
     }
     return .{ .ok = co };
+}
+
+/// `sparse-checkout`'s patterns: a line each, trimmed, blank lines dropped.
+fn sparsePatterns(arena: Allocator, value: []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, value, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (line.len > 0) try out.append(arena, line);
+    }
+    return out.items;
 }
 
 fn isDefaultServer(e: EnvVar) bool {
@@ -1427,6 +1452,53 @@ test "parse job fixture" {
     try std.testing.expect((try checkoutFromInputs(a.allocator(), &.{.{ .name = "fetch-tags", .value = "maybe" }})) == .unsupported);
     const escape = try checkoutFromInputs(a.allocator(), try litEnv(a.allocator(), job.steps[6].action.checkout));
     try std.testing.expect(std.mem.indexOf(u8, escape.unsupported, "inside the workspace") != null);
+}
+
+test "sparse-checkout reads a pattern a line, trimmed, with blank lines dropped, in cone mode unless turned off" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    // A block scalar's lines, with the indentation, blank lines and CRLF a workflow may have.
+    const co = (try checkoutFromInputs(ar, &.{.{ .name = "sparse-checkout", .value = "  src/app  \r\n\n   \n*.md\n" }})).ok;
+    try std.testing.expectEqual(@as(usize, 2), co.sparse.len);
+    try std.testing.expectEqualStrings("src/app", co.sparse[0]);
+    try std.testing.expectEqualStrings("*.md", co.sparse[1]);
+    try std.testing.expect(co.sparse_cone);
+    // Unset, or only blank lines, is the whole tree.
+    try std.testing.expectEqual(@as(usize, 0), (try checkoutFromInputs(ar, &.{})).ok.sparse.len);
+    try std.testing.expectEqual(@as(usize, 0), (try checkoutFromInputs(ar, &.{.{ .name = "sparse-checkout", .value = " \n\n" }})).ok.sparse.len);
+    for ([_]struct { []const u8, bool }{ .{ "true", true }, .{ "TRUE", true }, .{ "", true }, .{ "false", false }, .{ "False", false } }) |c| {
+        const got = (try checkoutFromInputs(ar, &.{
+            .{ .name = "sparse-checkout", .value = "docs" },
+            .{ .name = "sparse-checkout-cone-mode", .value = c[0] },
+        })).ok;
+        try std.testing.expectEqual(c[1], got.sparse_cone);
+        try std.testing.expectEqualStrings("docs", got.sparse[0]);
+    }
+    const bad = try checkoutFromInputs(ar, &.{.{ .name = "sparse-checkout-cone-mode", .value = "maybe" }});
+    try std.testing.expect(std.mem.indexOf(u8, bad.unsupported, "sparse-checkout-cone-mode 'maybe' is not true or false") != null);
+}
+
+test "a sparse-checkout given by an expression is kept as one, to be read once it is evaluated" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const json =
+        \\{"plan":{"planId":"p"},"jobId":"j","resources":{"endpoints":[{"authorization":{"parameters":{"AccessToken":"t"}}}]},
+        \\ "steps":[{"type":"action","reference":{"type":"repository","name":"actions/checkout","ref":"v4"},"id":"s1","name":"co","condition":"success()",
+        \\   "inputs":{"type":2,"map":[{"Key":{"lit":"sparse-checkout"},"Value":{"type":3,"expr":"inputs.dirs"}},{"Key":{"lit":"sparse-checkout-cone-mode"},"Value":{"type":3,"expr":"inputs.cone"}}]}}]}
+    ;
+    const job = try parse(a.allocator(), json);
+    const inputs = job.steps[0].action.checkout;
+    try std.testing.expectEqualStrings("inputs.dirs", inputs[0].value.expr);
+    try std.testing.expectEqualStrings("inputs.cone", inputs[1].value.expr);
+    // What it evaluates to is read as a literal would be (the run itself: `Backend.zig`'s sparse
+    // checkout test, whose patterns come from `env`).
+    const co = (try checkoutFromInputs(a.allocator(), &.{
+        .{ .name = "sparse-checkout", .value = "a\nb" },
+        .{ .name = "sparse-checkout-cone-mode", .value = "false" },
+    })).ok;
+    try std.testing.expectEqual(@as(usize, 2), co.sparse.len);
+    try std.testing.expect(!co.sparse_cone);
 }
 
 fn litEnv(arena: Allocator, inputs: []const Input) ![]const EnvVar {

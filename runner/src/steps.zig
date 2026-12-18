@@ -143,6 +143,13 @@ pub const Fetched = struct {
     /// What fetched it, for the step's log: git in the job's image, or the repository's tarball
     /// (`Backend.fetchCheckout` sets it).
     fetched_with: []const u8 = "git",
+    /// `sparse-checkout`'s patterns, empty for the whole tree, and whether they are directories
+    /// (cone mode) or gitignore-style patterns.
+    sparse: []const []const u8 = &.{},
+    sparse_cone: bool = true,
+    /// Set when the patterns were not applied: the repository's tarball has the whole tree, as
+    /// actions/checkout's download without git has.
+    sparse_unapplied: bool = false,
 };
 
 /// A step with its expressions evaluated, ready to become a script.
