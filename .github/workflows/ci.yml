@@ -51,6 +51,30 @@ jobs:
             echo "code=true" | tee -a "$GITHUB_OUTPUT"
           fi
 
+  # The merge queue's fail-fast (queue-fail-fast.sh): a merge group's first failed required check
+  # cancels every run of its commit still going, so a group that cannot merge stops holding runners,
+  # hosted ones above all, while the queue waits on the entries ahead of it to decide whom to take
+  # out. Only in the merge queue and only on the pre-prod pool, where it starts at once and costs
+  # no hosted runner: with the pool off it does not run. Not a required check.
+  queue-fail-fast:
+    name: Queue fail-fast
+    if: github.event_name == 'merge_group' && contains(vars.PREPROD_POOL, 'x86_64')
+    runs-on: ${{ fromJSON('["self-hosted","pre-prod","x86_64"]') }}
+    timeout-minutes: 90
+    permissions:
+      actions: write # to cancel the merge group's runs
+      checks: read # to read the merge group's checks
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Watch the required checks
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BASE_BRANCH: ${{ github.event.merge_group.base_ref }}
+        run: .github/scripts/queue-fail-fast.sh
+
+
   # The workflows themselves: actionlint for mistakes, zizmor for security; the shell scripts
   # they and the deployment run, with shellcheck and shfmt; and the Dockerfile, with hadolint
   # (docs/CI.md). Also ZLint and the Go tools, which would each take a runner of their own for

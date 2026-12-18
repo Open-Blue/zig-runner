@@ -135,6 +135,14 @@ Dependency updates come from Dependabot (`.github/dependabot.yml`), as in action
 - **Release builds** and **Release builds (arm64)**: the release's own builds for both targets in
   ReleaseSafe, so code that doesn't compile for aarch64 fails here rather than after the tag; on
   arm64 the aarch64 binary is run.
+- **Queue fail-fast**: in the merge queue only, on the pre-prod pool (not with the pool off), and
+  not a required check. It watches the merge group's commit (`queue-fail-fast.sh`), and at the
+  first required check that fails it cancels every run of that commit still going. The queue does
+  not take an entry out at its first failure: the group holds the entries ahead of it, and GitHub
+  waits for those to decide which one broke it, while the failed group's other jobs held hosted
+  runners, a dozen of them, ahead of groups that could still merge. Cancelling is right either way:
+  if the entries ahead pass, this one is taken out; if one of them fails, this one is built again
+  without it, with new runs.
 
 The GitHub client's tests run over real connections to a local server
 (`src/github/testserver.zig`), so how it handles redirects and tokens is tested, not described.
