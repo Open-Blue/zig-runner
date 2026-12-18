@@ -29,7 +29,9 @@ jobs:
   # reads .changes/ (changie's entries), runs on every change.
   changes:
     name: Changes
-    runs-on: ubuntu-26.04
+    # A git diff that gates every job: on the pre-prod pool, as the Tests job below says ("Where a
+    # job runs"; docs/CI.md), so the pool's jobs do not wait for a hosted runner to start.
+    runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
     timeout-minutes: 5
     permissions:
       contents: read # to check out the code and fetch the base
