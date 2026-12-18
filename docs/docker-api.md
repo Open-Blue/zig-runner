@@ -407,7 +407,27 @@ default builder uses buildx's `docker` driver: it talks to the daemon's socket, 
    `moby.buildkit.secrets.v1.Secrets/GetSecret` with the id alone (field 1, no annotations), once
    per mount; the client answers the value (field 1), or `NotFound` with no message for an id it
    was not given. buildx serves the method whether or not `--secret` was given.
-7. After the build, for `--metadata-file`'s provenance: `Control/ListenBuildHistory`, first with
+7. `--cache-from` and `--cache-to` (build-push-action's `cache-from:` and `cache-to:`), captured
+   from buildx 0.30.1 and 0.39.1 against Docker 29.1.3 (BuildKit v0.26.2) for `type=gha`,
+   `registry`, `inline` (the build argument `BUILDKIT_INLINE_CACHE=1` adds it), `local` and `s3`:
+   - The `Control/Solve` carries them in its field 8 (`CacheOptions`): `Exports` (4) and
+     `Imports` (5), each a type and its attributes as a map; the probe's Solve has the field,
+     empty. The imports come again as the frontend option `cache-imports`, a JSON list of
+     `{"Type", "Attrs"}`, in the Solve's and the gateway's `LLBBridge/Solve` options; the
+     gateway's own cache fields (4 and 12) are not used.
+   - `type=gha`: buildx adds `token` (`ACTIONS_RUNTIME_TOKEN`), `url` (`ACTIONS_CACHE_URL`, else
+     `ACTIONS_RESULTS_URL`) and, when `ACTIONS_CACHE_SERVICE_V2` is true, `url_v2`
+     (`ACTIONS_RESULTS_URL`) to each entry, beside the user's (`scope`, `mode`, `ignore-error`).
+     It sends a gha entry only when the server's LLB capabilities include `cache.gha` (and an s3
+     one only with `cache.s3`), and only with a token and an address: otherwise it drops it,
+     saying nothing. Docker's daemon has both capabilities (its BuildKit refuses s3, `unknown
+     cache exporter: "s3"`).
+   - `type=local`: buildx makes `dest` itself and, for an import, reads `src`'s `index.json` and
+     sends its `digest` (a missing one is a warning of the client's, and no import).
+   - A registry import of a ref that does not exist is BuildKit's vertex `importing cache manifest
+     from <ref>` with `ERROR: failed to configure registry cache importer: <ref>: not found`, and the
+     build goes on and succeeds: a cache that is not there is no error.
+8. After the build, for `--metadata-file`'s provenance: `Control/ListenBuildHistory`, first with
    ref `buildx-test-history-api-feature` to learn whether the history API exists, then
    containerd's `Content/Info` and `Content/Read` for the provenance blob. Last,
    `opentelemetry.proto.collector.trace.v1.TraceService/Export`, buildx's own traces.
@@ -599,6 +619,38 @@ session without its uuid header gets a 400.
   and on a rootless one (one id) only the mode is given, as with a cache mount. The provenance lists
   the ids in `mode=max`, as Docker's does. Secrets are not part of the classic `POST /build` nor a
   Docker action's build: a RUN that mounts one is refused there, naming it.
+- **Build caches** (`--cache-from`, `--cache-to`; `buildkit.checkCache`). `type=gha`, which
+  build-push-action's workflows use most, is carried out by the runner's layer store, not by
+  GitHub's cache service:
+  - The store already does what a gha cache is for: each step's layer is kept under its key (a
+    digest of the step and all it reads), in the job's repository and trust scope, and every later
+    build in that scope on the machine takes it from there. BuildKit needs the gha cache because
+    its state is gone with a hosted runner's machine; the runner's is not.
+  - So nothing is fetched or sent. The import is a vertex saying where the layers come from
+    (`importing cache from the runner's layer store (type=gha)`), and the export one saying they
+    are kept; every stage's layers are kept, whatever `mode` says (`min` or `max`; anything else is
+    refused). `scope`, `url`, `url_v2`, `token`, `ghtoken`, `repository`, `version`, `timeout` and
+    `ignore-error` (`true` or `false`) say where in GitHub's service the cache lives and how to
+    reach it, and are not used; any other attribute is refused by name. The token is never logged
+    and never kept, and `cache-imports` is not in the provenance, as in BuildKit's.
+  - **Trust.** The store's rules are the runner's everywhere: a key holds the trust scope, so a
+    fork's pull request (`untrusted`) never gives a layer to the repository's own builds, nor takes
+    one from them, whatever cache either names. GitHub's service also keeps one branch's cache from
+    another's; the store does not (it is keyed by content, and a branch's build cannot put a layer
+    under a key it did not make by running the step), as for every native step's layers.
+  - The cache is the machine's: a pool's other machines, or a hosted runner, do not see it.
+  - `--no-cache` with a gha export is refused: a build without the cache keeps its layers under
+    keys of its own, so later builds would not get them, and the store keeps a key's first layer.
+    `--no-cache` with an import alone is a build without the cache, as BuildKit's.
+  - Every other type (`registry`, `inline` and `BUILDKIT_INLINE_CACHE`, `local`, `s3`, `azblob`),
+    either way, and the deprecated registry fields, are refused by name: BuildKit's caches are
+    keyed by the LLB the runner never makes, so it could neither use one nor write one that
+    BuildKit could. The runner says it has `cache.gha` and `cache.s3`, so that buildx sends gha
+    to be carried out and s3 to be refused, rather than dropping them unseen.
+  - Tried end to end on zr-test2 (buildx 0.30.1): as a root runner, a fork's build exports a gha
+    cache, the repository's build with the same cache runs its RUN again, and the next one takes it
+    from the store; the other types and `--no-cache` with a gha export fail naming them. A rootless
+    runner (which runs no fork's job natively) the same, less the fork's build.
 - **docker build** now runs buildx too: `DOCKER_BUILDKIT=0` is no longer set in a step.
   `DOCKER_BUILDKIT=0 docker build` still reaches the classic `POST /build`.
 
@@ -607,8 +659,8 @@ naming it, at once, never silently does less:
 
 - provenance modes other than `min` and `max`, provenance versions other than v0.2, SBOMs and
   other attestations;
-- `--cache-from` and `--cache-to` (buildx itself drops `type=gha` and `type=s3` entries, since the
-  runner does not advertise them), and `--no-cache-filter`;
+- `--cache-from` and `--cache-to` of every type but `gha` (above, "Build caches"), a gha cache's
+  attributes not listed there, `--no-cache` with a gha export, and `--no-cache-filter`;
 - `--pull`, a platform other than the machine's, several platforms, `--network` other than the
   default, `--add-host`, `--ulimit`, `--cgroup-parent`, `--shm-size`, named contexts
   (`--build-context`), and frontend options it does not know;
@@ -661,7 +713,10 @@ images` does not list it and nothing runs it. The loaded image's ID is the runne
 reports the layout's manifest digest. Tried against buildx 0.30.1 (Docker 29.1.3) and 0.39.1
 (GitHub's hosted images of 2026-12).
 
-**Not covered yet:** `--ssh` mounts (`RUN --mount=type=ssh`), the secrets in buildx's
+**Not covered yet:** a build cache shared between machines: a gha cache in GitHub's service, or a
+registry cache, would need a format of the runner's own (its keys, its layers as blobs), and an
+import kept apart from the store's own layers (keyed with where it came from), so that a cache a
+build names reaches only the builds that name it. `--ssh` mounts (`RUN --mount=type=ssh`), the secrets in buildx's
 `--metadata-file` for a `mode=min` build (Docker's build history keeps them, so its metadata file
 has them; the runner's history serves the image's own `mode=min` predicate, which has none, as the
 pushed one has none), the history API without

@@ -24,9 +24,10 @@
 //! pushes it through `docker_api.Config.runner`) and answers with the exporter's response.
 //! `Control/Status` streams the build's steps and output as BuildKit's vertexes and logs.
 //!
-//! Every option is carried out or refused by name, never ignored: an LLB definition, cache import
-//! or export, entitlements, an exporter but `moby`, a frontend attribute not known here, SBOMs and
-//! provenance other than SLSA v0.2's get a gRPC error the CLI shows, naming what is not served.
+//! Every option is carried out or refused by name, never ignored: an LLB definition, a cache import
+//! or export but `type=gha` (which the layer store carries out, `checkCache`), entitlements, an
+//! exporter but `moby`, a frontend attribute not known here, SBOMs and provenance other than SLSA
+//! v0.2's get a gRPC error the CLI shows, naming what is not served.
 //!
 //! Provenance (`attest:provenance=mode=min`, which buildx asks for by default, or `mode=max`,
 //! which build-push-action asks for on a public repository) is SLSA v0.2's, as BuildKit's writes
@@ -753,6 +754,8 @@ const Build = struct {
     /// send it to the client as a layout's tar (`exportLayout`).
     exporter: Exporter = .moby,
     provenance: ?Provenance = null,
+    /// What `--cache-from` and `--cache-to` asked (`type=gha`, the one served: by the store).
+    cache: CacheUse = .{},
     started_ms: i64 = 0,
     /// What the gateway built, by the id its reference was given.
     image: ?docker_images.Image = null,
@@ -1148,13 +1151,16 @@ fn info(c: *Call) !void {
 
 /// The gateway's capabilities: what lets buildx's gateway client return a result (and the probe
 /// tell it attestations are served). The LLB capabilities are those the client checks before it
-/// sends what needs them; `cache.gha` and `cache.s3` are not among them, so buildx leaves those
-/// caches out itself (docs/docker-api.md).
+/// sends what needs them. buildx leaves a `type=gha` or `type=s3` cache out of the Solve, saying
+/// nothing, unless `cache.gha` or `cache.s3` is here: both are, so that gha is carried out (by
+/// the store, `checkCache`) and s3 refused by name, not dropped unseen.
 const frontend_caps = [_][]const u8{
     "frontend.caps", "gateway.solve.metadata", "proto.refarray",     "return",
     "returnmap",     "solve.base",             "solve.inlinereturn",
 };
-const llb_caps = [_][]const u8{ "exporter.image.attestations", "source.local", "source.image" };
+const llb_caps = [_][]const u8{
+    "exporter.image.attestations", "source.local", "source.image", "cache.gha", "cache.s3",
+};
 
 fn ping(c: *Call) !void {
     _ = try c.request();
@@ -1242,7 +1248,7 @@ fn parseSolve(a: Allocator, req: []const u8, b: *Build, why: *[]const u8) !void 
         5 => b.session = try a.dupe(u8, f.bytes() catch return error.BadRequest),
         6 => if ((f.bytes() catch return error.BadRequest).len > 0) return refuse(why, "a frontend of the daemon's (BuildKit's gateway is the client's here)"),
         7 => try attrs.append(a, try attrOf(a, f)),
-        8 => if ((f.bytes() catch return error.BadRequest).len > 0) return refuse(why, "importing or exporting a build cache (--cache-from, --cache-to)"),
+        8 => try cacheOptionsOf(a, f.bytes() catch return error.BadRequest, &b.cache, why),
         9 => return refuse(why, "entitlements (--allow)"),
         10 => return refuse(why, "a frontend's inputs (--build-context)"),
         11 => {},
@@ -1263,6 +1269,10 @@ fn parseSolve(a: Allocator, req: []const u8, b: *Build, why: *[]const u8) !void 
         else => return refuse(why, try std.fmt.allocPrint(a, "BuildKit's Solve field {d}", .{f.num})),
     };
     b.attrs = attrs.items;
+    if (b.cache.exports) for (attrs.items) |at| if (std.mem.eql(u8, at.key, "no-cache"))
+        return refuse(why, "--no-cache with a cache export (--cache-to type=gha): the store keeps " ++
+            "a step's layer once, under its key, and a build without the cache keeps its layers to " ++
+            "itself, so later builds would not get this one's");
     if (exporters.items.len == 0 and old_exporter.len > 0)
         try exporters.append(a, .{ .kind = old_exporter, .attrs = old_attrs.items });
     if (exporters.items.len > 1) return refuse(why, "more than one output");
@@ -1310,6 +1320,138 @@ fn parseSolve(a: Allocator, req: []const u8, b: *Build, why: *[]const u8) !void 
 fn attrOf(a: Allocator, f: pb.Field) !Attr {
     const e = pb.mapEntry(f.bytes() catch return error.BadRequest) catch return error.BadRequest;
     return .{ .key = try a.dupe(u8, e.key), .value = try a.dupe(u8, e.value) };
+}
+
+/// What a build's `--cache-from` and `--cache-to` asked, once checked (`checkCache`): only
+/// `type=gha`, which the runner's layer store carries out.
+const CacheUse = struct {
+    imports: bool = false,
+    exports: bool = false,
+};
+
+/// BuildKit's `CacheOptions` (the Solve's field 8): each import and export checked. The
+/// deprecated fields (before BuildKit v0.4) name a registry cache.
+fn cacheOptionsOf(a: Allocator, msg: []const u8, use: *CacheUse, why: *[]const u8) !void {
+    var r: pb.Reader = .init(msg);
+    while (r.next() catch return error.BadRequest) |f| switch (f.num) {
+        1, 2 => if ((f.bytes() catch return error.BadRequest).len > 0)
+            return refuse(why, try cacheRefusal(a, "registry")),
+        3 => return refuse(why, try cacheRefusal(a, "registry")),
+        4 => {
+            try cacheEntryOf(a, f.bytes() catch return error.BadRequest, true, why);
+            use.exports = true;
+        },
+        5 => {
+            try cacheEntryOf(a, f.bytes() catch return error.BadRequest, false, why);
+            use.imports = true;
+        },
+        else => return refuse(why, try std.fmt.allocPrint(a, "BuildKit's cache options field {d}", .{
+            f.num,
+        })),
+    };
+}
+
+/// A `CacheOptionsEntry` (its type, and its attributes as a map), checked.
+fn cacheEntryOf(a: Allocator, msg: []const u8, exporting: bool, why: *[]const u8) !void {
+    var r: pb.Reader = .init(msg);
+    var kind: []const u8 = "";
+    var attrs: std.ArrayList(Attr) = .empty;
+    while (r.next() catch return error.BadRequest) |f| switch (f.num) {
+        1 => kind = f.bytes() catch return error.BadRequest,
+        2 => try attrs.append(a, try attrOf(a, f)),
+        else => return refuse(why, try std.fmt.allocPrint(a, "BuildKit's cache entry field {d}", .{
+            f.num,
+        })),
+    };
+    return checkCache(a, kind, attrs.items, exporting, why);
+}
+
+/// The `cache-imports` frontend option: `--cache-from` again, as BuildKit's client hands it to the
+/// frontend (a JSON list of `{"Type", "Attrs"}`), checked as the Solve's imports are.
+fn cacheImportsOf(a: Allocator, json: []const u8, why: *[]const u8) !void {
+    if (json.len == 0) return;
+    const Entry = struct {
+        Type: []const u8 = "",
+        Attrs: ?std.json.ArrayHashMap([]const u8) = null,
+    };
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const entries = std.json.parseFromSliceLeaky([]const Entry, a, json, opts) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return refuse(why, "a cache-imports option that is not BuildKit's JSON"),
+    };
+    for (entries) |e| {
+        var attrs: std.ArrayList(Attr) = .empty;
+        if (e.Attrs) |m| {
+            var it = m.map.iterator();
+            while (it.next()) |kv|
+                try attrs.append(a, .{ .key = kv.key_ptr.*, .value = kv.value_ptr.* });
+        }
+        try checkCache(a, e.Type, attrs.items, false, why);
+    }
+}
+
+/// A cache import or export, or why it is not served.
+///
+/// `type=gha` is carried out by the runner's layer store, not GitHub's cache service: the store
+/// already keeps each step's layer under its key, a digest of the step and all it reads, in the
+/// job's repository and trust scope, and every later build of that scope reuses it (on this
+/// machine). That is what a gha cache is for, and the store's trust rules are the runner's
+/// everywhere else: a fork's pull request (`untrusted`) never reads or writes what the
+/// repository's own builds use. So nothing is fetched or sent, and the attributes that say where
+/// in GitHub's service the cache lives, and with which token, are not used: `scope`, `url`,
+/// `url_v2`, `token`, `ghtoken`, `repository`, `version` and `timeout`. Every stage's layers are
+/// kept, whatever `mode` says. A value is never logged.
+///
+/// Every other type is a BuildKit cache, whose records are keyed by LLB: the runner's builder
+/// makes none, so it could neither use one nor write one that BuildKit could.
+fn checkCache(
+    a: Allocator,
+    kind: []const u8,
+    attrs: []const Attr,
+    exporting: bool,
+    why: *[]const u8,
+) !void {
+    if (!std.mem.eql(u8, kind, "gha")) return refuse(why, try cacheRefusal(a, kind));
+    const unused = [_][]const u8{
+        "scope", "url", "url_v2", "token", "ghtoken", "repository", "version", "timeout",
+    };
+    next: for (attrs) |at| {
+        for (unused) |u| if (std.mem.eql(u8, at.key, u)) continue :next;
+        if (std.mem.eql(u8, at.key, "mode")) {
+            // An import's is not read, by BuildKit either.
+            const known = std.mem.eql(u8, at.value, "min") or std.mem.eql(u8, at.value, "max");
+            if (exporting and !known) return refuse(why, try std.fmt.allocPrint(a, "a gha cache's " ++
+                "mode={s} (min or max)", .{try clean(a, at.value)}));
+        } else if (std.mem.eql(u8, at.key, "ignore-error")) {
+            // The store's keeping of a layer is the build's: it has no error of its own to ignore.
+            if (exporting and goBool(at.value) == null) return refuse(why, try std.fmt.allocPrint(a, "a " ++
+                "gha cache's ignore-error={s} (true or false)", .{try clean(a, at.value)}));
+        } else {
+            const what = try std.fmt.allocPrint(a, "the gha cache's option {s}", .{try clean(a, at.key)});
+            return refuse(why, what);
+        }
+    }
+}
+
+fn cacheRefusal(a: Allocator, kind: []const u8) ![]const u8 {
+    const reason = "BuildKit's caches are keyed by the LLB the runner's builder never makes, so it " ++
+        "can neither use one nor write one BuildKit could; its layer store is the build cache, " ++
+        "which type=gha uses";
+    if (kind.len == 0) return "a build cache with no type";
+    if (std.mem.eql(u8, kind, "inline"))
+        return "the inline cache (type=inline, or the build argument BUILDKIT_INLINE_CACHE): " ++
+            reason;
+    const k = try clean(a, kind);
+    return std.fmt.allocPrint(a, "the {s} cache (type={s}): {s}", .{ k, k, reason });
+}
+
+/// Go's `strconv.ParseBool`, which BuildKit reads a cache's `ignore-error` with.
+fn goBool(v: []const u8) ?bool {
+    const yes = [_][]const u8{ "1", "t", "T", "TRUE", "true", "True" };
+    const no = [_][]const u8{ "0", "f", "F", "FALSE", "false", "False" };
+    for (yes) |y| if (std.mem.eql(u8, v, y)) return true;
+    for (no) |n| if (std.mem.eql(u8, v, n)) return false;
+    return null;
 }
 
 fn refuse(why: *[]const u8, what: []const u8) Refusal {
@@ -1390,6 +1532,7 @@ fn solve(c: *Call) !void {
         b.exports = parsed.exports;
         b.exporter = parsed.exporter;
         b.provenance = prov;
+        b.cache = parsed.cache;
         b.started_ms = realMs();
         b.solving = true;
         h.cond.broadcast(s.io);
@@ -1407,6 +1550,14 @@ fn solve(c: *Call) !void {
         if (b.return_ref.len > 0) return c.failWith(.not_found, "the result returned is not one this build made");
         return c.ok("");
     };
+    if (b.cache.exports) {
+        // Kept already: the build published each step's layer to the store as it made it.
+        said.begin("exporting cache to the runner's layer store (type=gha)");
+        said.log("each step's layer is kept under its key, for later builds in this job's " ++
+            "repository and trust scope (every stage's, whatever the mode); nothing is sent to " ++
+            "GitHub's cache service\n");
+        said.end(null);
+    }
     if (!b.exports) return c.ok("");
     if (b.exporter == .oci or b.exporter == .docker) return exportLayout(c, b, &said, img);
     return exportImage(c, b, &said, img);
@@ -1933,6 +2084,8 @@ fn frontendOf(a: Allocator, opts: []const Attr, why: *[]const u8) !Frontend {
             if (!std.mem.eql(u8, v, "false")) return refuse(why, "a build for more than one platform");
         } else if (std.mem.startsWith(u8, k, "context:")) {
             return refuse(why, "a named build context (--build-context)");
+        } else if (std.mem.eql(u8, k, "cache-imports")) {
+            try cacheImportsOf(a, v, why);
         } else {
             return refuse(why, try std.fmt.allocPrint(a, "the build option {s}", .{try clean(a, k)}));
         }
@@ -1956,7 +2109,13 @@ fn gatewaySolve(c: *Call) !void {
         1 => if ((f.bytes() catch return error.BadRequest).len > 0) return refused(c, "an LLB definition (only a Dockerfile is built, by the runner)"),
         2 => frontend = f.bytes() catch return error.BadRequest,
         3 => try opts.append(a, try attrOf(a, f)),
-        4, 12 => return refused(c, "importing a build cache (--cache-from)"),
+        4 => if ((f.bytes() catch return error.BadRequest).len > 0)
+            return refused(c, try cacheRefusal(a, "registry")),
+        12 => cacheEntryOf(a, f.bytes() catch return error.BadRequest, false, &why) catch |e|
+            switch (e) {
+                error.Refused => return refused(c, why),
+                else => return e,
+            },
         5, 6, 10, 14 => {},
         11 => {},
         13 => return refused(c, "a frontend's inputs (--build-context)"),
@@ -2026,12 +2185,19 @@ fn gatewaySolve(c: *Call) !void {
     said.end(null);
 
     // The build, said as it goes. Its plan only for a mode=max provenance, which says it.
-    const max = blk: {
+    const max, const cache = blk: {
         const h = &s.buildkit;
         h.lock(s.io);
         defer h.unlock(s.io);
-        break :blk if (b.provenance) |p| p.max else false;
+        break :blk .{ if (b.provenance) |p| p.max else false, b.cache };
     };
+    if (cache.imports and !fe.no_cache) {
+        // Nothing to fetch: the build takes each step's layer from the store by its key.
+        said.begin("importing cache from the runner's layer store (type=gha)");
+        said.log("the layers kept by earlier builds in this job's repository and trust scope " ++
+            "are used; nothing is fetched from GitHub's cache service\n");
+        said.end(null);
+    }
     var plan: []const docker_api.BuildStage = &.{};
     var auth: SessionAuth = .init(sess, s.io);
     var secret_uses: []const dockerfile.SecretUse = &.{};
@@ -3287,7 +3453,14 @@ fn mapGet(a: Allocator, msg: []const u8, num: u29, key: []const u8) !?[]const u8
 
 /// A build as buildx's docker driver runs one, through the gateway: Status, Solve, Ping, the
 /// gateway's Solve and Return, then the history and the content of its provenance.
-fn runBuild(cli: *FakeCli, a: Allocator, ref: []const u8, attrs: []const [2][]const u8, exporter: []const [2][]const u8) !struct { solved: FakeCli.Answer, status: []const []const u8 } {
+fn runBuild(cli: *FakeCli, a: Allocator, ref: []const u8, attrs: []const [2][]const u8, exporter: []const [2][]const u8) !Ran {
+    return runBuildWith(cli, a, ref, attrs, exporter, "");
+}
+
+const Ran = struct { solved: FakeCli.Answer, status: []const []const u8 };
+
+/// `runBuild`, with `extra` (fields of its own) in the Solve.
+fn runBuildWith(cli: *FakeCli, a: Allocator, ref: []const u8, attrs: []const [2][]const u8, exporter: []const [2][]const u8, extra: []const u8) !Ran {
     const id: []const h2.Header = &.{.{ .name = "buildkit-controlapi-buildid", .value = ref }};
     var status_req: pb.Writer = .init(a);
     try status_req.bytes(1, ref);
@@ -3296,7 +3469,7 @@ fn runBuild(cli: *FakeCli, a: Allocator, ref: []const u8, attrs: []const [2][]co
     try h2.writeMessage(status_st, status_req.bytesWritten(), true);
     const solve_st = try h2.call(&cli.grpc, control ++ "Solve", &.{});
     defer solve_st.release();
-    try h2.writeMessage(solve_st, try solveRequest(a, ref, attrs, exporter, ""), true);
+    try h2.writeMessage(solve_st, try solveRequest(a, ref, attrs, exporter, extra), true);
 
     const pong = try cli.call(a, bridge ++ "Ping", id, "");
     try testing.expectEqual(h2.Status.ok, pong.status);
@@ -3623,6 +3796,98 @@ test "buildkit: a RUN's secret comes from the session by its id when the build a
     stopped = true;
 }
 
+/// A Solve's field 8 (`CacheOptions`) with these exports and imports, each a type then its
+/// attributes' keys and values.
+fn cacheOptions(a: Allocator, exports: []const []const []const u8, imports: []const []const []const u8) ![]const u8 {
+    var opts: pb.Writer = .init(a);
+    for ([_][]const []const []const u8{ exports, imports }, [_]u29{ 4, 5 }) |list, num| for (list) |e| {
+        var w: pb.Writer = .init(a);
+        try w.bytes(1, e[0]);
+        var i: usize = 1;
+        while (i + 1 < e.len) : (i += 2) try w.mapEntry(2, e[i], e[i + 1]);
+        try opts.bytesAlways(num, w.bytesWritten());
+    };
+    var out: pb.Writer = .init(a);
+    try out.bytesAlways(8, opts.bytesWritten());
+    return out.bytesWritten();
+}
+
+test "buildkit: a gha cache (--cache-from, --cache-to type=gha) is the layer store's: said in the status, nothing fetched or sent, its token nowhere" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fb: FakeBuilder = .{};
+    defer fb.arena.deinit();
+    var fr: FakeRunner = .{};
+    defer fr.arena.deinit();
+    const s = try testServer(&fb, &fr, &tmp);
+    var stopped = false;
+    defer if (!stopped) {
+        _ = s.stop();
+    };
+    var files: FakeCli.Files = .{
+        .dockerfile = "FROM alpine:3.22\nCOPY app /app\n",
+        .context = &.{
+            .{ .path = "app", .body = null },
+            .{ .path = "app/hello.txt", .body = "hello" },
+        },
+    };
+    defer files.deinit();
+    var cli: FakeCli = .{ .files = &files };
+    try cli.start(s.path, &.{"/moby.filesync.v1.FileSync/DiffCopy"});
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // buildx sends a gha or s3 cache only to a server that says it has them.
+    const pong = try cli.call(a, bridge ++ "Ping", &.{}, "");
+    try testing.expectEqual(h2.Status.ok, pong.status);
+    for ([_][]const u8{ "cache.gha", "cache.s3" }) |cap| try testing.expect(std.mem.indexOf(u8, pong.messages[0], cap) != null);
+
+    // As buildx 0.30.1 and 0.39.1 sent them (captured, docs/docker-api.md): the token and the
+    // service's address in each entry, the imports again as the frontend's cache-imports.
+    const token = "zr-gha-runtime-token-5d2b";
+    const imports_json = "[{\"Type\":\"gha\",\"Attrs\":{\"scope\":\"s1\",\"token\":\"" ++ token ++
+        "\",\"url\":\"https://results.example/\",\"url_v2\":\"https://results.example/\"}}]";
+    const attrs = [_][2][]const u8{
+        .{ "filename", "Dockerfile" },
+        .{ "cache-imports", imports_json },
+        .{ "attest:provenance", "mode=max,builder-id=https://example.com/run/1" },
+    };
+    const extra = try cacheOptions(a, &.{&.{
+        "gha",          "mode", "max",   "scope", "s1", "url", "https://results.example/", "url_v2", "https://results.example/",
+        "ignore-error", "true", "token", token,
+    }}, &.{&.{ "gha", "scope", "s1", "token", token, "url", "https://results.example/", "url_v2", "https://results.example/" }});
+    const built = try runBuildWith(&cli, a, "ref-gha", &attrs, &.{.{ "name", "app:gha" }}, extra);
+    try testing.expectEqual(h2.Status.ok, built.solved.status);
+    try testing.expectEqual(@as(u32, 1), fb.calls);
+
+    // Said: the import before the build's steps, the export with the image's.
+    var all: std.ArrayList(u8) = .empty;
+    for (built.status) |m| try all.appendSlice(a, m);
+    const imported = std.mem.indexOf(u8, all.items, "importing cache from the runner's layer store (type=gha)").?;
+    const ran = std.mem.indexOf(u8, all.items, "[zig-runner] RUN echo hi").?;
+    try testing.expect(imported < ran);
+    try testing.expect(std.mem.indexOf(u8, all.items, "exporting cache to the runner's layer store (type=gha)") != null);
+    try testing.expect(std.mem.indexOf(u8, all.items, "nothing is sent to GitHub's cache service") != null);
+    // The token reached nothing: not the status, the image's provenance (whose parameters are
+    // the build's arguments, never cache-imports, as BuildKit's), the image's config.
+    try testing.expect(std.mem.indexOf(u8, all.items, token) == null);
+    const img = (try s.images.inspect(a, "app:gha")).image;
+    try testing.expect(std.mem.indexOf(u8, img.provenance.?, token) == null);
+    try testing.expect(std.mem.indexOf(u8, img.provenance.?, "cache-imports") == null);
+    try testing.expect(std.mem.indexOf(u8, img.provenance.?, "results.example") == null);
+    // An unknown setting of the build cache, given to the gateway alone, is refused there.
+    const odd = [_][2][]const u8{ .{ "filename", "Dockerfile" }, .{ "cache-imports", "[{\"Type\":\"registry\",\"Attrs\":{\"ref\":\"r.example/c:cache\"}}]" } };
+    const reg = try runBuild(&cli, a, "ref-gha-reg", &odd, &.{.{ "name", "app:reg" }});
+    try testing.expectEqual(h2.Status.unknown, reg.solved.status);
+    try testing.expect(std.mem.indexOf(u8, reg.solved.message, "the registry cache (type=registry)") != null);
+    try testing.expectEqual(@as(u32, 1), fb.calls);
+
+    cli.stop();
+    _ = s.stop();
+    stopped = true;
+}
+
 test "buildkit: the docker-container driver's session, tunnelled in Control/Session, serves its build as /session does" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3806,17 +4071,28 @@ test "buildkit: what is not served is refused by name at once, and an unknown me
     try testing.expectEqualStrings("not supported by zig-runner yet: BuildKit's /moby.buildkit.v1.Control/Prune", unknown.message);
 
     const Case = struct { attrs: []const [2][]const u8, exporter: []const [2][]const u8 = &.{}, extra: []const u8 = "", want: []const u8 };
-    var cache: pb.Writer = .init(a);
-    var cache_entry: pb.Writer = .init(a);
-    try cache_entry.bytes(1, "gha");
-    try cache.bytesAlways(4, cache_entry.bytesWritten());
-    var with_cache: pb.Writer = .init(a);
-    try with_cache.bytesAlways(8, cache.bytesWritten());
+    // Every cache but gha, either way, by its type; the deprecated registry fields too.
+    var deprecated: pb.Writer = .init(a);
+    try deprecated.bytes(1, "r.example/c:cache");
+    var old_cache: pb.Writer = .init(a);
+    try old_cache.bytesAlways(8, deprecated.bytesWritten());
+    const gha_max = try cacheOptions(a, &.{&.{ "gha", "mode", "max", "token", "t" }}, &.{});
     const cases = [_]Case{
         .{ .attrs = &.{.{ "attest:provenance", "mode=most" }}, .want = "provenance mode=most" },
         .{ .attrs = &.{.{ "attest:provenance", "mode=max,version=v1" }}, .want = "SLSA provenance version v1" },
         .{ .attrs = &.{.{ "attest:sbom", "" }}, .want = "an SBOM attestation (--sbom)" },
-        .{ .attrs = &.{}, .extra = with_cache.bytesWritten(), .want = "importing or exporting a build cache" },
+        .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{&.{ "registry", "ref", "r.example/c:cache", "mode", "max" }}, &.{}), .want = "the registry cache (type=registry): BuildKit's caches are keyed by the LLB" },
+        .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{}, &.{&.{ "registry", "ref", "r.example/c:cache" }}), .want = "the registry cache (type=registry)" },
+        .{ .attrs = &.{.{ "build-arg:BUILDKIT_INLINE_CACHE", "1" }}, .extra = try cacheOptions(a, &.{&.{"inline"}}, &.{}), .want = "the inline cache (type=inline, or the build argument BUILDKIT_INLINE_CACHE)" },
+        .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{&.{ "local", "dest", "/tmp/c" }}, &.{}), .want = "the local cache (type=local)" },
+        .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{}, &.{&.{ "local", "src", "/tmp/c", "digest", "sha256:00" }}), .want = "the local cache (type=local)" },
+        .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{&.{ "s3", "bucket", "b", "secret_access_key", "SK" }}, &.{}), .want = "the s3 cache (type=s3)" },
+        .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{&.{ "azblob", "name", "n" }}, &.{}), .want = "the azblob cache (type=azblob)" },
+        .{ .attrs = &.{}, .extra = old_cache.bytesWritten(), .want = "the registry cache (type=registry)" },
+        .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{&.{ "gha", "mode", "most" }}, &.{}), .want = "a gha cache's mode=most (min or max)" },
+        .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{&.{ "gha", "ignore-error", "maybe" }}, &.{}), .want = "a gha cache's ignore-error=maybe" },
+        .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{&.{ "gha", "compression", "zstd" }}, &.{}), .want = "the gha cache's option compression" },
+        .{ .attrs = &.{.{ "no-cache", "" }}, .extra = gha_max, .want = "--no-cache with a cache export (--cache-to type=gha)" },
         .{ .attrs = &.{}, .exporter = &.{.{ "compression", "zstd" }}, .want = "the output's option compression" },
         .{ .attrs = &.{}, .exporter = &.{ .{ "@type", "local" }, .{ "dest", "out" } }, .want = "the local exporter" },
         .{ .attrs = &.{}, .exporter = &.{ .{ "@type", "image" }, .{ "name", "app:1" } }, .want = "the image exporter without a push" },
@@ -3831,6 +4107,8 @@ test "buildkit: what is not served is refused by name at once, and an unknown me
         try testing.expectEqual(h2.Status.unimplemented, got.status);
         try testing.expect(std.mem.startsWith(u8, got.message, "not supported by zig-runner yet: "));
         try testing.expect(std.mem.indexOf(u8, got.message, c.want) != null);
+        // A value is never said: a secret key, a token.
+        try testing.expect(std.mem.indexOf(u8, got.message, "SK") == null);
         // The client's gateway, which waits for its Solve, is told at once (its wait is longer
         // than the fake's for an answer).
         const pong = try cli.call(a, bridge ++ "Solve", &.{.{ .name = "buildkit-controlapi-buildid", .value = ref }}, "");

@@ -14178,6 +14178,104 @@ test "native docker api: a build's RUN --mount=type=cache: kept between builds b
     try std.testing.expect(found);
 }
 
+test "native docker api: docker buildx build --cache-from and --cache-to type=gha are the layer store's, in the job's trust scope: a fork's build never gives a layer to the repository's; other caches refused by name" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    cfg.docker_api = true;
+    cfg.images = try @import("docker_action.zig").testImage(arena, &tmp, "zr-test/base:1",
+        \\{"config":{"Env":["PATH=/usr/bin:/bin"]}}
+    );
+    // build-push-action's `cache-from: type=gha` and `cache-to: type=gha,mode=max`, with what
+    // GitHub gives an action (buildx puts the token and the address in each entry, and leaves a
+    // gha cache out unless they are there). The RUN says it ran with a sum its line does not hold.
+    const token = "zr-gha-token-e2e-8a1c";
+    const build =
+        \\if ! docker buildx version >/dev/null 2>&1; then echo "buildx: ""none"; exit 0; fi
+        \\mkdir -p /tmp/gx && cd /tmp/gx
+        \\printf 'FROM zr-test/base:1\nRUN echo "made: $((40+2))" > /made && cat /made\n' > Dockerfile
+        \\export ACTIONS_RUNTIME_TOKEN=zr-gha-token-e2e-8a1c ACTIONS_CACHE_SERVICE_V2=True \
+        \\  ACTIONS_RESULTS_URL=https://results.invalid/
+        \\docker buildx build --cache-from type=gha,scope=app \
+        \\  --cache-to type=gha,scope=app,mode=max --load -t gx:1 --progress plain . 2>&1
+        \\
+    ;
+    const job = testJob(&.{testStep(build)});
+    const root = std.os.linux.geteuid() == 0;
+    // A fork's pull request first (`untrusted`, which runs natively only on a root runner with
+    // job limits, its API only when allowed): its build runs, and its layer is kept, in its scope.
+    if (root) {
+        var fork = cfg;
+        fork.vouched = false;
+        fork.docker_api_untrusted = true;
+        const parent = try testCgroup(arena, &fork);
+        defer parent.remove(arena);
+        fork.job_limits = try jobLimits(arena, std.testing.io, fork.cgroup);
+        if (fork.job_limits) {
+            const got = try runNativeJob(arena, fork, job, .root);
+            if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+            try std.testing.expect(got.res.succeeded);
+            if (std.mem.indexOf(u8, got.text, "buildx: none") != null) return;
+            try expectAll(got.text, &.{
+                "made: 42",
+                "exporting cache to the runner's layer store (type=gha)",
+            });
+        } else std.debug.print("skipped the fork's build: no cgroup for per-job limits\n", .{});
+    }
+    // The repository's own build, given the same cache: the fork's layer is not imported into
+    // it, so its RUN runs.
+    const first = try runNativeJob(arena, cfg, job, .root);
+    if (!first.res.succeeded) std.debug.print("{s}\n", .{first.text});
+    try std.testing.expect(first.res.succeeded);
+    if (std.mem.indexOf(u8, first.text, "buildx: none") != null) return;
+    try expectAll(first.text, &.{
+        "importing cache from the runner's layer store (type=gha)",
+        "nothing is fetched from GitHub's cache service",
+        "made: 42",
+        "exporting cache to the runner's layer store (type=gha)",
+    });
+    // Its next build imports what it exported: the RUN is taken from the store, not run.
+    const second = try runNativeJob(arena, cfg, testJob(&.{testStep(try std.mem.concat(arena, u8, &.{
+        build,
+        \\# The caches BuildKit keys by LLB, refused by name, the build not run.
+        \\c=registry.invalid/gx:cache
+        \\docker buildx build --cache-to type=registry,ref=$c,mode=max --load -t gx:2 . 2>&1 ||
+        \\  echo "registry: refused"
+        \\docker buildx build --cache-from type=registry,ref=$c --load -t gx:3 . 2>&1 ||
+        \\  echo "registry import: refused"
+        \\docker buildx build --build-arg BUILDKIT_INLINE_CACHE=1 --load -t gx:4 . 2>&1 ||
+        \\  echo "inline: refused"
+        \\docker buildx build --cache-to type=local,dest=/tmp/gx-cache --load -t gx:5 . 2>&1 ||
+        \\  echo "local: refused"
+        \\docker buildx build --no-cache --cache-to type=gha,scope=app --load -t gx:6 . 2>&1 ||
+        \\  echo "no-cache: refused"
+        \\echo "kept: $(ls /tmp/gx-cache 2>/dev/null | wc -l)"
+        \\
+    }))}), .root);
+    if (!second.res.succeeded) std.debug.print("{s}\n", .{second.text});
+    try std.testing.expect(second.res.succeeded);
+    try expectAll(second.text, &.{
+        "importing cache from the runner's layer store (type=gha)",
+        "the registry cache (type=registry): BuildKit's caches are keyed by the LLB",
+        "registry: refused",
+        "registry import: refused",
+        "the inline cache (type=inline, or the build argument BUILDKIT_INLINE_CACHE)",
+        "inline: refused",
+        "the local cache (type=local)",
+        "local: refused",
+        "--no-cache with a cache export (--cache-to type=gha)",
+        "no-cache: refused",
+        "kept: 0",
+    });
+    try std.testing.expect(std.mem.indexOf(u8, second.text, "made: 42") == null);
+    // The token is in the step's script alone: never in what the builds said.
+    for ([_][]const u8{ first.text, second.text }) |text|
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, token));
+}
+
 test "native docker api: docker buildx build --secret: a RUN's secret mounts as BuildKit gives it, never in a layer, the store or the provenance; another value is the same layer" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
