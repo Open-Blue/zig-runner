@@ -91,13 +91,29 @@ impl ServerCertVerifier for AcceptAny {
     }
 }
 
+/// The crypto provider of every TLS connection zr-net makes (the database's here, the HTTP client's
+/// and so the WebSocket's in `client.rs`): rustls's *ring* provider with its defaults.
+///
+/// rustls 0.23.48 deprecated `ring::default_provider` because *ring* has no post-quantum key
+/// exchange (no ML-KEM, so no `X25519MLKEM768`). It still works (removing it would be a breaking
+/// release), and the provider cannot be put together any other way: its random source and key
+/// loader are private to rustls. The one provider rustls has with post-quantum groups is aws-lc-rs:
+/// a second, much larger C and assembly library for `zig cc` to cross-build on both arches into
+/// byte-identical archives (docs/rust-net.md, "Build"), and the crypto of every connection
+/// swapped, for one key exchange group. `expect`, not `allow`: if this stops being deprecated, or
+/// goes, the build says so here.
+#[expect(deprecated, reason = "ring has no post-quantum key exchange; see above")]
+pub fn provider() -> Arc<CryptoProvider> {
+    Arc::new(ring::default_provider())
+}
+
 /// Builds the connection state; `Err` is (kind, text).
 ///
 /// # Safety
 /// The pointers in `cfg` are valid for their lengths for the call.
 pub unsafe fn new(cfg: &Config) -> Result<Tls, (Kind, String)> {
     let bad = |m: String| (Kind::Config, m);
-    let provider = Arc::new(ring::default_provider());
+    let provider = provider();
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| bad(e.to_string()))?;
@@ -291,13 +307,12 @@ mod tests {
 
     /// A server that wants a client certificate from `client_ca` when given one.
     fn server(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>, client_ca: Option<&Ca>) -> ServerConnection {
-        let provider = Arc::new(ring::default_provider());
-        let b = ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap();
+        let b = ServerConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().unwrap();
         let cfg = match client_ca {
             Some(c) => {
                 let mut roots = RootCertStore::empty();
                 roots.add(c.cert.der().clone()).unwrap();
-                b.with_client_cert_verifier(WebPkiClientVerifier::builder(Arc::new(roots)).build().unwrap())
+                b.with_client_cert_verifier(WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider()).build().unwrap())
                     .with_single_cert(vec![cert], key)
                     .unwrap()
             }
@@ -515,13 +530,12 @@ mod tests {
         let ca = ca("test CA");
         let (cert, key, _, _) = leaf(&ca, &["db.example"], false);
         for (name, versions) in [("flight13", &rustls::version::TLS13), ("flight12", &rustls::version::TLS12)] {
-            let provider = Arc::new(ring::default_provider());
             let mut roots = RootCertStore::empty();
             roots.add(ca.cert.der().clone()).unwrap();
-            let cfg = ServerConfig::builder_with_provider(provider)
+            let cfg = ServerConfig::builder_with_provider(provider())
                 .with_protocol_versions(&[versions])
                 .unwrap()
-                .with_client_cert_verifier(WebPkiClientVerifier::builder(Arc::new(roots)).build().unwrap())
+                .with_client_cert_verifier(WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider()).build().unwrap())
                 .with_single_cert(vec![cert.clone()], key.clone_key())
                 .unwrap();
             let mut s = ServerConnection::new(Arc::new(cfg)).unwrap();

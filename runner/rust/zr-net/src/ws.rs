@@ -1360,7 +1360,7 @@ mod tests {
             lp.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
             let k = KeyPair::generate().expect("key");
             let cert = lp.signed_by(&k, &issuer).expect("cert");
-            let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            let cfg = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
                 .with_safe_default_protocol_versions()
                 .expect("versions")
                 .with_no_client_auth()
