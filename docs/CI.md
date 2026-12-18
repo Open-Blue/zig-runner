@@ -51,8 +51,29 @@ per architecture, "Database tests", "Release builds", "Release builds (arm64)", 
 to end", `release`'s "Binaries (check)", "Binaries (same as zig build)" and "Image", and
 `security`'s "Secrets".
 
-Every required check runs in full on every pull request and in the merge queue, but for a
-docs-only change (below), and no pull request's run is reused.
+Every required check runs in the merge queue, in full but for a docs-only change (below), and no
+pull request's run is reused. On a pull request the heavy hosted ones do not run (next section).
+
+### Heavy jobs run in the merge queue
+
+On the free plan GitHub's hosted runners are few, and a job on one waits for one to be free: in
+one merge-queue run, 3 to 12 minutes and more, where the pool's jobs started within seconds. A pull
+request and then the merge queue asked for every hosted job twice. So the jobs that need root on a
+fresh machine, and so a hosted runner, run only in the merge queue, which checks each change on
+top of `main` anyway:
+
+- End to end and Live Gitea and Forgejo are skipped on a pull request by their `if:`, which a
+  required check counts as passing.
+- Native tests as root runs its parts' steps only in a merge group (its `PARTS`). On a pull request
+  the parts still report under their names (below), on the pool's runner for this repository's
+  pull requests, where they wait for nothing, and on a hosted one for a fork's.
+- The cold lanes were already merge-queue only (below).
+
+A failure these find is found in the queue, not on the pull request: the queue takes the pull
+request out and builds the ones behind it without it. For a risky change, run them before queueing
+it: the root parts as CONTRIBUTING.md says (on a machine you can lose, or in a privileged
+container), `.github/scripts/forge-live.sh`, and `e2e.sh check` against a runner of runner-bench.
+
 
 ### Docs-only changes
 
@@ -69,7 +90,7 @@ none of its checks is required.
 
 "Native tests as root" is the exception: a matrix job skipped as a whole reports one check under
 its unexpanded name, so the four required checks named for its parts would never report and would
-hold the merge. It always runs, and its parts skip their own steps.
+hold the merge. It always runs, and its parts skip their own steps (on a pull request too: above).
 
 What reads these files still runs: Workflows (changie's entries in `.changes/`) and `security`'s
 Secrets (every file) are never skipped. A check that starts reading docs must run on a docs-only
@@ -141,9 +162,10 @@ The GitHub client's tests run over real connections to a local server
 
 ### End to end
 
-"End to end" (`.github/scripts/e2e.sh`) runs the runner built from the pull request for real, on a
-hosted runner, with a provisioned rootfs. It registers just-in-time runners on the private
-`Open-Blue/runner-bench` under a label of the run's own,
+"End to end" (`.github/scripts/e2e.sh`) runs the runner built from the change for real, in the
+merge queue only ("Heavy jobs run in the merge queue"), on a hosted runner, with a provisioned
+rootfs. It registers just-in-time runners on the private `Open-Blue/runner-bench` under a label
+of the run's own,
 dispatches that repository's `e2e.yml` and `e2e-cancel.yml`, and checks the jobs, steps and logs
 through GitHub's API: a script installing into the tool cache, a service, a `docker://` step, a
 JavaScript action, the file commands, a masked secret, a cancelled run, and a rerun replayed from
@@ -428,5 +450,5 @@ The workflows are written to be hard to turn against the repository.
   ThreadSanitizer, and stressed. Vulnerabilities are reported privately
   ([docs/SECURITY.md](SECURITY.md)).
 - **No pull request code with secrets.** No workflow runs on `pull_request_target`. The one
-  secret a pull request's job uses, the e2e App key, is the `e2e` environment's, which forks do not
-  get. Releases start from a tag the maintainer pushes.
+  secret a pull request's code is run with, the e2e App key (in the merge queue), is the `e2e`
+  environment's, which forks do not get. Releases start from a tag the maintainer pushes.
