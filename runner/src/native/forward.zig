@@ -1362,6 +1362,64 @@ fn testStillOpen(fd: linux.fd_t, ms: i32) bool {
     return linux.errno(n) == .SUCCESS and n > 0;
 }
 
+/// How long a test waits for what it waits on (a connection accepted, a byte, an end of file)
+/// before it fails. Only a relay that never does it takes this long, so a slow machine is not one.
+const test_wait_ms = 30_000;
+
+/// A connection to `server`, accepted within `ms`, or null.
+fn testAccept(server: linux.fd_t, ms: i32) ?linux.fd_t {
+    var p = [_]linux.pollfd{.{ .fd = server, .events = linux.POLL.IN, .revents = 0 }};
+    if (linux.poll(&p, 1, ms) != 1) return null;
+    return std.math.cast(linux.fd_t, linux.accept4(server, null, null, linux.SOCK.CLOEXEC));
+}
+
+/// `client`'s byte, read on the connection `server` accepted for it: the job's end of it, once
+/// the relay has relayed it (its connect to the job done), or null.
+fn testRelayed(client: linux.fd_t, server: linux.fd_t) ?linux.fd_t {
+    if (linux.write(client, "x", 1) != 1) return null;
+    const served = testAccept(server, test_wait_ms) orelse return null;
+    var b: [1]u8 = undefined;
+    var p = [_]linux.pollfd{.{ .fd = served, .events = linux.POLL.IN, .revents = 0 }};
+    if (linux.poll(&p, 1, test_wait_ms) == 1 and linux.read(served, &b, 1) == 1) return served;
+    _ = linux.close(served);
+    return null;
+}
+
+/// Every place of the relay's on `port` taken, in turn, by a connection whose byte `server` read:
+/// each relayed and quiet since, each quiet longer than the next. The test's ends in `held`, the
+/// job's in `served` (both -1 where none came).
+fn testFill(
+    port: u16,
+    server: linux.fd_t,
+    held: *[max_conns]linux.fd_t,
+    served: *[max_conns]linux.fd_t,
+) bool {
+    for (held, served) |*h, *s| {
+        h.* = testConnect(port, false) orelse return false;
+        s.* = testRelayed(h.*, server) orelse return false;
+    }
+    return true;
+}
+
+fn testCloseAll(fds: []const linux.fd_t) void {
+    for (fds) |fd| if (fd >= 0) {
+        _ = linux.close(fd);
+    };
+}
+
+/// The job's port for the tests of the relay's limits: its connections complete in a backlog of
+/// more than the relay's places, accepted when the test says.
+fn testBacklogged() !linux.fd_t {
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    const server = std.math.cast(linux.fd_t, rc) orelse return error.TestUnexpectedResult;
+    errdefer _ = linux.close(server);
+    var sa = loopback4(0);
+    const bound = linux.bind(server, asSockaddr(&sa), @sizeOf(linux.sockaddr.in));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(bound));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.listen(server, 512)));
+    return server;
+}
+
 test "a published port's connect to the job is not waited on: a job port whose backlog is full stalls no other" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -1406,42 +1464,87 @@ test "a published port's connect to the job is not waited on: a job port whose b
     try std.testing.expectEqualStrings("pong", readAll(client, &got));
 }
 
-test "a published port's quiet connections make way for a newcomer, and idle ones are closed" {
+// The limits' tests wait on what the relay does (a byte relayed, a connection accepted or closed),
+// never on a time: each sets the limit it does not test out of reach (no idle timeout; quiet "long
+// enough" at once, or not within the hour), so a slow machine cannot turn one outcome into another.
+
+test "a published port's connection quiet longest makes way for a newcomer when every place is taken" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
     const io = std.testing.io;
     const exe = try testExe(arena);
-    // The job's port: its connections complete in its backlog, never read.
-    const server = std.math.cast(linux.fd_t, linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0)).?;
+    const server = try testBacklogged();
     defer _ = linux.close(server);
-    var sa = loopback4(0);
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.bind(server, asSockaddr(&sa), @sizeOf(linux.sockaddr.in))));
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.listen(server, 512)));
     var why: []const u8 = "";
     var r = try start(arena, io, exe, .{
         .ports = &.{.{ .host = 0, .container = boundPort(server) }},
         .publish = true,
-        .limits = .{ .evict_idle_ms = 200, .idle_ms = 1500 },
+        .limits = .{ .evict_idle_ms = 0, .idle_ms = 0 },
     }, &why);
     defer r.stop(io);
-    // Every place taken by a connection that says nothing.
-    var held: [max_conns]linux.fd_t = undefined;
-    for (&held) |*h| h.* = testConnect(r.ports[0], false) orelse return error.TestUnexpectedResult;
-    defer for (held) |h| {
-        _ = linux.close(h);
-    };
-    io.sleep(.fromMilliseconds(400), .awake) catch {};
-    // A newcomer is relayed, in the place of the one quiet longest, which is closed.
+    var held: [max_conns]linux.fd_t = @splat(-1);
+    var served: [max_conns]linux.fd_t = @splat(-1);
+    defer testCloseAll(&held);
+    defer testCloseAll(&served);
+    try std.testing.expect(testFill(r.ports[0], server, &held, &served));
+    // The newcomer is relayed, in the place of the first, quiet longest: both its ends closed.
     const newcomer = testConnect(r.ports[0], false) orelse return error.TestUnexpectedResult;
     defer _ = linux.close(newcomer);
-    try std.testing.expect(testStillOpen(newcomer, 300));
-    var closed: usize = 0;
-    for (held) |h| closed += @intFromBool(!testStillOpen(h, 0));
-    try std.testing.expectEqual(@as(usize, 1), closed);
-    // Past the idle timeout, every connection that said nothing is closed.
-    io.sleep(.fromMilliseconds(1800), .awake) catch {};
-    try std.testing.expect(!testStillOpen(newcomer, 500));
+    const fresh = testRelayed(newcomer, server) orelse return error.TestUnexpectedResult;
+    defer _ = linux.close(fresh);
+    try std.testing.expect(!testStillOpen(held[0], test_wait_ms));
+    try std.testing.expect(!testStillOpen(served[0], test_wait_ms));
+    // That one alone: the relay closes nothing else when it takes a newcomer.
+    for (held[1..]) |h| try std.testing.expect(testStillOpen(h, 0));
+}
+
+test "a published port's newcomer is closed when every place is taken by a connection not quiet long enough" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    const exe = try testExe(arena);
+    const server = try testBacklogged();
+    defer _ = linux.close(server);
+    var why: []const u8 = "";
+    var r = try start(arena, io, exe, .{
+        .ports = &.{.{ .host = 0, .container = boundPort(server) }},
+        .publish = true,
+        .limits = .{ .evict_idle_ms = 3_600_000, .idle_ms = 0 },
+    }, &why);
+    defer r.stop(io);
+    var held: [max_conns]linux.fd_t = @splat(-1);
+    var served: [max_conns]linux.fd_t = @splat(-1);
+    defer testCloseAll(&held);
+    defer testCloseAll(&served);
+    try std.testing.expect(testFill(r.ports[0], server, &held, &served));
+    // Closed before it reaches the job's port, and no connection that holds a place makes way.
+    const newcomer = testConnect(r.ports[0], false) orelse return error.TestUnexpectedResult;
+    defer _ = linux.close(newcomer);
+    try std.testing.expect(!testStillOpen(newcomer, test_wait_ms));
+    try std.testing.expectEqual(@as(?linux.fd_t, null), testAccept(server, 0));
+    for (held) |h| try std.testing.expect(testStillOpen(h, 0));
+}
+
+test "a published port closes a connection that is quiet past its idle timeout" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    const exe = try testExe(arena);
+    const server = try testBacklogged();
+    defer _ = linux.close(server);
+    var why: []const u8 = "";
+    var r = try start(arena, io, exe, .{
+        .ports = &.{.{ .host = 0, .container = boundPort(server) }},
+        .publish = true,
+        .limits = .{ .idle_ms = 1 },
+    }, &why);
+    defer r.stop(io);
+    const quiet = testConnect(r.ports[0], false) orelse return error.TestUnexpectedResult;
+    defer _ = linux.close(quiet);
+    try std.testing.expect(!testStillOpen(quiet, test_wait_ms));
 }
 
 test "a published port with no idle timeout keeps a quiet connection" {
@@ -1450,11 +1553,8 @@ test "a published port with no idle timeout keeps a quiet connection" {
     const arena = a.allocator();
     const io = std.testing.io;
     const exe = try testExe(arena);
-    const server = std.math.cast(linux.fd_t, linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0)).?;
+    const server = try testBacklogged();
     defer _ = linux.close(server);
-    var sa = loopback4(0);
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.bind(server, asSockaddr(&sa), @sizeOf(linux.sockaddr.in))));
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.listen(server, 512)));
     var why: []const u8 = "";
     var r = try start(arena, io, exe, .{
         .ports = &.{.{ .host = 0, .container = boundPort(server) }},
@@ -1469,38 +1569,30 @@ test "a published port with no idle timeout keeps a quiet connection" {
 }
 
 test "a published UDP port takes only so many new clients a second" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const io = std.testing.io;
-    const exe = try testExe(arena);
+    // The relay's rule, at the times the test gives it: the relay's own clock would make a slow
+    // machine's burst straddle seconds.
     const server = listenOn(.{ 127, 0, 0, 1 }, 0, true) orelse return error.SkipZigTest;
     defer _ = linux.close(server);
-    var why: []const u8 = "";
-    var r = try start(arena, io, exe, .{
-        .ports = &.{.{ .host = 0, .container = boundPort(server), .udp = true }},
-        .publish = true,
-    }, &why);
-    defer r.stop(io);
-    // A hundred sources at once: past the cap their datagrams are dropped, not given sockets.
-    var clients: [100]linux.fd_t = undefined;
-    for (&clients) |*c| {
-        c.* = listenOn(.{ 127, 0, 0, 1 }, 0, true) orelse return error.TestUnexpectedResult;
-        var dest = loopback4(r.ports[0]);
-        _ = linux.sendto(c.*, "x", 1, 0, asSockaddr(&dest), @sizeOf(linux.sockaddr.in));
-    }
-    defer for (clients) |c| {
-        _ = linux.close(c);
+    const to = boundPort(server);
+    var assocs: [max_assocs]Assoc = @splat(.{});
+    var u: Udp = .{ .assocs = &assocs };
+    defer for (assocs) |s| if (s.used) {
+        _ = linux.close(s.fd);
     };
-    var got: usize = 0;
-    var buf: [16]u8 = undefined;
-    while (true) {
-        var p = [_]linux.pollfd{.{ .fd = server, .events = linux.POLL.IN, .revents = 0 }};
-        if (linux.poll(&p, 1, 1000) != 1) break;
-        if (linux.errno(linux.recvfrom(server, &buf, buf.len, 0, null, null)) == .SUCCESS) got += 1;
+    const t0: u64 = 50_000;
+    // A hundred sources within a second: so many given sockets, the rest's datagrams dropped.
+    var taken: usize = 0;
+    for (0..100) |i| {
+        const client: Udp.Client = .{ .v4 = loopback4(std.math.cast(u16, 10_000 + i).?) };
+        taken += @intFromBool(u.assocOf(0, client, to, t0 + i) != null);
     }
-    // At most two seconds' worth, should the hundred straddle one.
-    try std.testing.expect(got > 0 and got <= 2 * max_new_assocs_per_s);
+    try std.testing.expectEqual(@as(usize, max_new_assocs_per_s), taken);
+    // One given a socket is relayed still; a new one waits for the next second.
+    const first: Udp.Client = .{ .v4 = loopback4(10_000) };
+    try std.testing.expectEqual(&assocs[0], u.assocOf(0, first, to, t0 + 999).?);
+    const late: Udp.Client = .{ .v4 = loopback4(20_000) };
+    try std.testing.expect(u.assocOf(0, late, to, t0 + 999) == null);
+    try std.testing.expect(u.assocOf(0, late, to, t0 + 1000) != null);
 }
 
 test "a port published on 127.0.0.1 is on ::1 too, where the host has IPv6" {
