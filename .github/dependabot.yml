@@ -21,3 +21,13 @@ updates:
       - /runner/rust/zr-net/fuzz
     schedule:
       interval: weekly
+    # One pull request a week per directory, not one per crate: each runs the whole of CI twice
+    # (its own checks, then the merge queue), and four of them (#783-#786) queued behind one another for an hour.
+    # A major version stays a pull request of its own, as its changes need reading.
+    groups:
+      cargo:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
