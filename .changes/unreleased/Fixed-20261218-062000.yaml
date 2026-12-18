@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'Dependabot''s Rust updates come as one pull request a week per directory (runner/rust/zr-net and its fuzz crate), not one per crate, as CodeQL''s actions do: each pull request runs the whole of CI twice, its own checks and then the merge queue, and four separate ones queued behind one another for an hour. A major version still comes on its own.'
+time: 2026-12-18T06:20:00.000000-05:00
