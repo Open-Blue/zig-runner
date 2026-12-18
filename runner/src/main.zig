@@ -269,15 +269,16 @@ pub fn main(process_init: std.process.Init) !u8 {
     }
     if (cfg.platform != .github) return giteaMain(init, &cfg, log, err, secrets, name);
 
-    if (try refuseNativeWithoutEngine(arena, io, init, &cfg, err)) |code| return code;
-
     // The network library's client, which every call uses (the live feed included), is made on first
     // use and freed here, once the runners are done (`net_client.zig`).
     defer net_client.deinit();
-    var zig_seeds: zig_release.Registry = undefined;
-    try resolveZigSeeds(arena, init, &cfg, &zig_seeds);
+    var zig_seeds: zig_release.Registry = .{ .io = io, .gpa = init.gpa, .online = true };
     defer zig_seeds.deinit();
-    const stale = try settleRegistrations(arena, io, &cfg, log);
+    const warm: WarmUp = .{ .arena = arena, .init = init, .cfg = &cfg, .err = err, .zig_seeds = &zig_seeds };
+    const stale = switch (try checkThenWarm(runnerOf(init, &cfg, log, err, secrets, name), &cfg, warm)) {
+        .exit => |code| return @backingInt(code),
+        .stale => |ids| ids,
+    };
     installStopSignals();
     // Removed while the runners start, not before: that wait was 60 s every restart that found any.
     var sweep: StaleSweep = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .log = log };
@@ -298,6 +299,138 @@ pub fn main(process_init: std.process.Init) !u8 {
     return result;
 }
 
+/// What the start downloads before any runner listens, once the platform has taken the
+/// credentials (`checkThenWarm`, `gitea_poller.pool`): the native probe, which pulls the default
+/// image into an empty store, and the Zig seeds' tarballs, about 87 MB together on a new machine.
+/// A token the platform refuses then stops the runner before any of it (#799). The pool's own
+/// pre-warm (`loop.Warmer`) comes after, as before.
+const WarmUp = struct {
+    arena: std.mem.Allocator,
+    init: std.process.Init,
+    cfg: *Config,
+    err: *std.Io.Writer,
+    /// The caller's, and must outlive the pool.
+    zig_seeds: *zig_release.Registry,
+
+    /// The exit code to stop with, or null when the runners may start.
+    pub fn run(w: WarmUp) !?Exit {
+        if (try refuseNativeWithoutEngine(w.arena, w.init.io, w.init, w.cfg, w.err)) |code| return code;
+        try resolveZigSeeds(w.arena, w.init, w.cfg, w.zig_seeds);
+        return null;
+    }
+};
+
+/// What a GitHub start does before its pool, or the exit code to stop with instead.
+const Started = union(enum) { exit: Exit, stale: []const u64 };
+
+/// A GitHub start, in its order: the credentials first, by the start's own calls to GitHub
+/// (`settleRegistrations`), then `warm.run`'s downloads. A list of registrations that GitHub
+/// refuses for the credentials stops the runner as a refused registration does, with its message
+/// and exit 2, before anything is downloaded (#799). Any other failure to list (the network, the
+/// rate limit) does not say the credentials are bad: the start goes on, and the registration
+/// meets it again, as before.
+fn checkThenWarm(c: loop.Runner, cfg: *Config, warm: anytype) !Started {
+    var refusal: jitconfig.Refusal = .{};
+    const stale = settleRegistrations(c.arena, c.io, cfg, c.log, &refusal) catch |e| switch (e) {
+        error.GithubRejected => {
+            try loop.sayRefused(c, e, refusal);
+            try c.err.flush();
+            return .{ .exit = .github };
+        },
+        else => return e,
+    };
+    if (try warm.run()) |code| return .{ .exit = code };
+    return .{ .stale = stale };
+}
+
+/// The start's downloads (`WarmUp`), counted.
+const FakeWarm = struct {
+    runs: u32 = 0,
+
+    fn run(w: *FakeWarm) !?Exit {
+        w.runs += 1;
+        return null;
+    }
+};
+
+test "a token GitHub refuses stops the start before its downloads, as a refused registration does" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    var url_buf: [64]u8 = undefined;
+    var cfg: Config = .{
+        .gh_token = "placeholder-token",
+        .scope = .{ .repo = .{ .owner = "o", .name = "r" } },
+        .name_prefix = "r",
+        .github_api = try arena.dupe(u8, server.url(&url_buf, "127.0.0.1", "")),
+    };
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
+    var c = loop.testRunner(arena, &log, &w, &cfg);
+    c.secrets = &.{"placeholder-token"};
+
+    // 401: exit 2 with the registration's message, and nothing downloaded (#799).
+    server.runners_unknown_token = true;
+    var warm: FakeWarm = .{};
+    const refused = try checkThenWarm(c, &cfg, &warm);
+    try std.testing.expect(refused == .exit and refused.exit == .github);
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(refused.exit));
+    try std.testing.expectEqual(@as(u32, 0), warm.runs);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "error: kind=github_registration " ++
+        "err=GithubRejected http=401 message=\"Bad credentials\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "placeholder-token") == null);
+
+    // 403, a token without the permission: the same, with the hint.
+    server.runners_unknown_token = false;
+    server.runners_refuse = true;
+    w.end = 0;
+    const forbidden = try checkThenWarm(c, &cfg, &warm);
+    try std.testing.expect(forbidden == .exit and forbidden.exit == .github);
+    try std.testing.expectEqual(@as(u32, 0), warm.runs);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "kind=github_registration_hint") != null);
+
+    // Credentials GitHub takes: the downloads are made, once, and the runners may start.
+    server.runners_refuse = false;
+    w.end = 0;
+    const ok = try checkThenWarm(c, &cfg, &warm);
+    try std.testing.expect(ok == .stale and ok.stale.len == 0);
+    try std.testing.expectEqual(@as(u32, 1), warm.runs);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "github_registration") == null);
+
+    // GitHub not answering says nothing of the credentials: the start goes on, as before.
+    cfg.github_api = try arena.dupe(u8, server.url(&url_buf, "127.0.0.1", "/unavailable"));
+    const unsure = try checkThenWarm(c, &cfg, &warm);
+    try std.testing.expect(unsure == .stale);
+    try std.testing.expectEqual(@as(u32, 2), warm.runs);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "github_registration") == null);
+}
+
+/// The runner every task of the pool starts from.
+fn runnerOf(
+    init: std.process.Init,
+    cfg: *const Config,
+    log: *sink.LogSink,
+    err: *std.Io.Writer,
+    secrets: []const []const u8,
+    name: []const u8,
+) loop.Runner {
+    return .{
+        .arena = init.arena.allocator(),
+        .gpa = init.gpa,
+        .io = init.io,
+        .environ = init.environ_map,
+        .cfg = cfg,
+        .log = log,
+        .err = err,
+        .secrets = secrets,
+        .name = name,
+    };
+}
+
 /// A job native cannot run fails, so a machine that cannot run native steps would fail every job: found now, before
 /// registering, not per job. The exit code to stop with, or null.
 fn refuseNativeWithoutEngine(
@@ -306,10 +439,10 @@ fn refuseNativeWithoutEngine(
     init: std.process.Init,
     cfg: *const Config,
     err: *std.Io.Writer,
-) !?u8 {
+) !?Exit {
     const native = job_steps.Backend.configFor(arena, io, init.environ_map, cfg, true) catch |e| {
         try logfmt.line(err, .err, "config", "detail=\"the native backend is not configured\" err={t}", .{e});
-        return @backingInt(Exit.config);
+        return .config;
     };
     if (try nativeRefusal(arena, io, init.gpa, native, job_steps.Backend.reprobe, .{})) |why| {
         // May pass later (nftables busy, no network yet for the image): a code systemd and
@@ -318,21 +451,20 @@ fn refuseNativeWithoutEngine(
             "effect=\"systemd restarts the runner, which refuses again until the machine can\"", .{
             logfmt.q(why), @backingInt(Exit.native),
         });
-        return @backingInt(Exit.native);
+        return .native;
     }
     return null;
 }
 
 /// The Zig seeds' tarballs are checked once, outside any job (`zig_release.zig`); the tool caches'
-/// Zig versions join them as `repo` jobs find them. `zig_seeds` is the caller's, and must outlive
-/// the pool.
+/// Zig versions join them as `repo` jobs find them. `zig_seeds` is the caller's, made for this
+/// process, and must outlive the pool.
 fn resolveZigSeeds(
     arena: std.mem.Allocator,
     init: std.process.Init,
     cfg: *Config,
     zig_seeds: *zig_release.Registry,
 ) !void {
-    zig_seeds.* = .{ .io = init.io, .gpa = init.gpa, .online = true };
     if (cfg.zig_seed) |*s| {
         cfg.zig_seeds = s[0..1];
     } else if (cfg.package_caches) {
@@ -345,8 +477,9 @@ fn resolveZigSeeds(
 }
 
 /// A Gitea or Forgejo pool (`gitea/poller.zig`): none of the GitHub set-up above applies (App,
-/// registrations to settle, stale sweep, database). The engine and Zig seed checks, the HTTP
-/// client and the end's wait for the native store's upkeep are the jobs' own, as GitHub's.
+/// registrations to settle, stale sweep, database). The engine and Zig seed checks (`WarmUp`, run
+/// by the pool once the instance took the runner's registration), the HTTP client and the end's
+/// wait for the native store's upkeep are the jobs' own, as GitHub's.
 fn giteaMain(
     init: std.process.Init,
     cfg: *Config,
@@ -356,29 +489,18 @@ fn giteaMain(
     name: []const u8,
 ) !u8 {
     const arena = init.arena.allocator();
-    if (try refuseNativeWithoutEngine(arena, init.io, init, cfg, err)) |code| return code;
     // The network library's process-wide client (the instance's calls go through it), freed once
     // the runners are done.
     defer net_client.deinit();
-    var zig_seeds: zig_release.Registry = undefined;
-    try resolveZigSeeds(arena, init, cfg, &zig_seeds);
+    var zig_seeds: zig_release.Registry = .{ .io = init.io, .gpa = init.gpa, .online = true };
     defer zig_seeds.deinit();
+    const warm: WarmUp = .{ .arena = arena, .init = init, .cfg = cfg, .err = err, .zig_seeds = &zig_seeds };
     // The instances this process let its jobs reach are forgotten by the others' rules.
     defer net.forget();
     installStopSignals();
     // The last job out's tool-cache walks, on threads of their own, end before the process does.
     defer tool_trees.process_idle_walks.stopAll(init.io);
-    const result = gitea_poller.pool(.{
-        .arena = arena,
-        .gpa = init.gpa,
-        .io = init.io,
-        .environ = init.environ_map,
-        .cfg = cfg,
-        .log = log,
-        .err = err,
-        .secrets = secrets,
-        .name = name,
-    }, cfg.runners);
+    const result = gitea_poller.pool(runnerOf(init, cfg, log, err, secrets, name), cfg.runners, warm);
     // As after a GitHub pool: a job's upkeep of the store that its end handed to a thread is let
     // finish before the process ends.
     collector.drainSync(init.io);
@@ -612,18 +734,9 @@ fn runPool(
 ) !u8 {
     // The last job out's tool-cache walks, on threads of their own, end before the process does.
     defer tool_trees.process_idle_walks.stopAll(init.io);
-    return @backingInt(try loop.pool(.{
-        .arena = init.arena.allocator(),
-        .gpa = init.gpa,
-        .io = init.io,
-        .environ = init.environ_map,
-        .cfg = cfg,
-        .log = log,
-        .err = err,
-        .secrets = secrets,
-        .name = name,
-        .store = store,
-    }, cfg.runners));
+    var c = runnerOf(init, cfg, log, err, secrets, name);
+    c.store = store;
+    return @backingInt(try loop.pool(c, cfg.runners));
 }
 
 /// `--version`, answered before the configuration is read, so that asking which binary this is
@@ -757,11 +870,14 @@ fn runnerName(arena: std.mem.Allocator, io: std.Io, prefix: []const u8) ![]const
 /// Before registering: the repository's current name if it moved (GitHub's redirects for the old
 /// name cannot carry a registration). Returns the registrations a stopped runner could not remove
 /// (see `jitconfig.staleRegistrations`), for `StaleSweep` to remove while the runners start.
+/// GitHub refusing the list for the credentials (`jitconfig.refusesCredentials`) is
+/// `error.GithubRejected`, with why in `refusal`.
 fn settleRegistrations(
     arena: std.mem.Allocator,
     io: std.Io,
     cfg: *Config,
     log: *sink.LogSink,
+    refusal: *jitconfig.Refusal,
 ) ![]const u64 {
     if (jitconfig.movedRepo(arena, io, cfg)) |now| {
         const was = cfg.scope.repo;
@@ -772,7 +888,10 @@ fn settleRegistrations(
         ));
         cfg.scope = now;
     }
-    const candidates = jitconfig.staleRegistrations(arena, io, cfg) catch &.{};
+    const candidates = jitconfig.staleRegistrations(arena, io, cfg, refusal) catch |e| {
+        if (e == error.GithubRejected and jitconfig.refusesCredentials(refusal.status)) return e;
+        return &.{};
+    };
     if (candidates.len > 0) try log.say(try std.fmt.allocPrint(
         arena,
         "{d} offline registration(s) named {s}-* look left behind; removing those still offline " ++

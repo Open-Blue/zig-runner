@@ -324,12 +324,20 @@ fn currentName(arena: Allocator, scope: Scope, body: []const u8) ?Scope {
 /// was registered for one just-in-time session, which cannot be resumed. A registration another
 /// process with the same prefix has just made looks the same until its runner connects (seconds),
 /// so these are only candidates: `removeStillStale` removes those still offline a while later.
-pub fn staleRegistrations(arena: Allocator, io: std.Io, cfg: *const Config) ![]const u64 {
+/// When GitHub does not list them, why goes to `refusal`: `error.RateLimited` for its spent rate
+/// limit, `error.GithubRejected` for any other answer.
+pub fn staleRegistrations(
+    arena: Allocator,
+    io: std.Io,
+    cfg: *const Config,
+    refusal: *Refusal,
+) ![]const u64 {
     const GitHub = struct {
         arena: Allocator,
         io: std.Io,
         cfg: *const Config,
         base: []const u8,
+        refusal: *Refusal,
 
         fn page(g: @This(), n: u32) ![]const u8 {
             const url = try std.fmt.allocPrint(
@@ -337,9 +345,11 @@ pub fn staleRegistrations(arena: Allocator, io: std.Io, cfg: *const Config) ![]c
                 "{s}?per_page={d}&page={d}",
                 .{ g.base, per_page, n },
             );
-            var refusal: Refusal = .{};
-            const resp = try manage(g.arena, g.io, g.cfg, .GET, url, &refusal);
-            if (resp.status.class() != .success) return error.GithubRejected;
+            const resp = try manage(g.arena, g.io, g.cfg, .GET, url, g.refusal);
+            if (resp.status.class() != .success) {
+                g.refusal.* = .{ .status = resp.status, .message = errorMessage(g.arena, resp.body) };
+                return error.GithubRejected;
+            }
             return resp.body;
         }
     };
@@ -348,7 +358,18 @@ pub fn staleRegistrations(arena: Allocator, io: std.Io, cfg: *const Config) ![]c
         .io = io,
         .cfg = cfg,
         .base = try runnersUrl(arena, cfg),
+        .refusal = refusal,
     });
+}
+
+/// Whether GitHub's refusal of a runner-management call is one of the credentials (401: a token it
+/// does not know; 403 and 404: one that may not manage GH_SCOPE's runners). Listing them needs no
+/// permission that registering does not, so a list refused so is a registration refused too.
+pub fn refusesCredentials(status: std.http.Status) bool {
+    return switch (@backingInt(status)) {
+        401, 403, 404 => true,
+        else => false,
+    };
 }
 
 /// The stale-looking registrations from `pages.page(1)`, `pages.page(2)`, ... up to the first page
@@ -380,7 +401,8 @@ pub fn removeStillStale(
     cfg: *const Config,
     earlier: []const u64,
 ) u32 {
-    const now = staleRegistrations(arena, io, cfg) catch return 0;
+    var listed: Refusal = .{};
+    const now = staleRegistrations(arena, io, cfg, &listed) catch return 0;
     var removed: u32 = 0;
     for (stillStale(earlier, now)) |id| {
         var refusal: Refusal = .{};

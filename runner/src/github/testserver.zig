@@ -29,8 +29,10 @@
 //!   /repos/o/r/actions/runners/...  runner management, each request counted in
 //!                `Server.runners`: the first `runners_limited` answer 403 for GitHub's spent rate
 //!                limit (`X-RateLimit-Remaining: 0`, a reset in 2100, GitHub's message); with
-//!                `runners_refuse`, every one a plain 403 (a token without the permission). Else
-//!                POST .../generate-jitconfig 201, runner 7 `zig-t`; DELETE .../<id> 204
+//!                `runners_refuse`, every one a plain 403 (a token without the permission); with
+//!                `runners_unknown_token`, every one 401 "Bad credentials" (a token GitHub does not
+//!                know). Else GET .../runners?... 200, an empty list; POST
+//!                .../generate-jitconfig 201, runner 7 `zig-t`; DELETE .../<id> 204
 //!                Each DELETE is counted in `Server.runner_deletes` too.
 //!   /repos/o/r/actions/runs?status=queued|in_progress...  200, `Server.actions.queued` or
 //!                `.in_progress`; /repos/o/r/actions/runs/<id>/jobs?...  200, the `actions.jobs`
@@ -97,6 +99,8 @@ pub const Server = struct {
     runners_limited: u32,
     /// Whether they are refused (set before the requests).
     runners_refuse: bool,
+    /// Whether they are answered 401, the token unknown (set before the requests).
+    runners_unknown_token: bool,
     /// Of those, the DELETEs: registrations removed.
     runner_deletes: std.atomic.Value(u32),
     /// The Actions queue the /repos/o/r/actions/runs paths answer with (set before the requests).
@@ -120,6 +124,7 @@ pub const Server = struct {
         s.runners = .init(0);
         s.runners_limited = 0;
         s.runners_refuse = false;
+        s.runners_unknown_token = false;
         s.runner_deletes = .init(0);
         s.actions = .{};
         s.actions_calls = .init(0);
@@ -444,6 +449,11 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
         } else if (s.runners_refuse) {
             respond(out, "403 Forbidden", null, "{\"message\":\"Resource not accessible by " ++
                 "personal access token\"}");
+        } else if (s.runners_unknown_token) {
+            respond(out, "401 Unauthorized", null, "{\"message\":\"Bad credentials\"," ++
+                "\"documentation_url\":\"https://docs.github.com/rest\",\"status\":\"401\"}");
+        } else if (std.mem.eql(u8, method, "GET")) {
+            respond(out, "200 OK", null, "{\"total_count\":0,\"runners\":[]}");
         } else if (std.mem.eql(u8, method, "DELETE")) {
             _ = s.runner_deletes.fetchAdd(1, .acq_rel);
             out.writeAll("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n") catch return .close;
