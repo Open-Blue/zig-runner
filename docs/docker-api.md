@@ -154,8 +154,9 @@ Each is a change under the builder:
 
 `dockerfile.zig` refused each of these, with the reason, until #736. The same fixes widen the Docker
 actions native can run. A cache mount is a cache volume of the repository in its trust scope
-(docs/native-backend.md). Still refused: `RUN --mount` of a `bind`, `tmpfs`, `secret` or `ssh`, and
-a cache seeded `from=` a stage.
+(docs/native-backend.md). Still refused: `RUN --mount` of a `bind`, `tmpfs` or `ssh`, and a cache
+seeded `from=` a stage. A `secret` mount is served to buildx builds only (stage 5, "As built"): the
+classic builder and a Docker action have no client to fetch one from, and refuse it by name.
 
 ### 2. `docker run` (done, partly)
 
@@ -399,7 +400,14 @@ default builder uses buildx's `docker` driver: it talks to the daemon's socket, 
      - BuildKit keeps a registry's token across sessions: a later build asks
        `Auth/VerifyTokenAuthority` (the client signs BuildKit's nonce with the key it gave), or
        `Credentials` to compare, before it uses a token an earlier session got.
-6. After the build, for `--metadata-file`'s provenance: `Control/ListenBuildHistory`, first with
+6. A `RUN --mount=type=secret` (`docker buildx build --secret id=tok,env=VAR` or `src=file`,
+   build-push-action's `secrets:`, `secret-files:` and `secret-envs:`): the Solve says nothing of
+   secrets, and the Dockerfile frontend finds them in the Dockerfile. When a RUN that mounts one
+   runs (not when it is taken from the cache), the daemon calls the session's
+   `moby.buildkit.secrets.v1.Secrets/GetSecret` with the id alone (field 1, no annotations), once
+   per mount; the client answers the value (field 1), or `NotFound` with no message for an id it
+   was not given. buildx serves the method whether or not `--secret` was given.
+7. After the build, for `--metadata-file`'s provenance: `Control/ListenBuildHistory`, first with
    ref `buildx-test-history-api-feature` to learn whether the history API exists, then
    containerd's `Content/Info` and `Content/Read` for the provenance blob. Last,
    `opentelemetry.proto.collector.trace.v1.TraceService/Export`, buildx's own traces.
@@ -422,8 +430,20 @@ default builder uses buildx's `docker` driver: it talks to the daemon's socket, 
 | anything else (`TraceService/Export`, `Control/Prune`, ...) | `Unimplemented`, naming the method, at once |
 
 On `/session` the runner is the HTTP/2 and gRPC **client**: `DiffCopy` for the Dockerfile and the
-context, `Auth/Credentials` for a push's credentials, and `Auth/Credentials`,
-`GetTokenAuthority` and `FetchToken` for a pull's.
+context, `Auth/Credentials` for a push's credentials, `Auth/Credentials`,
+`GetTokenAuthority` and `FetchToken` for a pull's, and `Secrets/GetSecret` for a RUN's secret.
+
+What Docker 29.1.3 (BuildKit v0.26.2) does with a secret, tried on its own: the file is at
+`/run/secrets/<id>` (or `target=`, relative to the WORKDIR), mode 0400 and root's unless `mode`,
+`uid`, `gid` say otherwise, read-only, nosuid, nodev and noexec whatever `rw` says; `env=VAR` gives
+the value in a variable and, with no `target`, no file; an id the client has not is skipped (no
+file, the variable set and empty) unless `required`, which fails the build with `secret <id>: not
+found`; the directories made for the file, and the file itself, are gone from the layer after the
+RUN, and a file the image has at the target is left as it was. A RUN given another value is
+`CACHED`: the value is not in the cache key, which holds the mount's id and options. A cached RUN
+asks for nothing, so a required secret missing then fails nothing. The pushed provenance lists the
+build's secrets, by id, under `invocation.parameters.secrets` (`{"id": "tok"}`, or with
+`"optional": true` when no RUN requires it) in `mode=max` and not in `mode=min`; never a value.
 
 #### The `docker-container` driver
 
@@ -481,9 +501,10 @@ session without its uuid header gets a 400.
   an SLSA v0.2 predicate with the builder id, `buildType` `https://mobyproject.org/buildkit@v1`,
   the materials (each base image's `pkg:docker/...` purl and its digest), the invocation (the
   Dockerfile's name, the frontend, `build-arg:*`, `label:*`, `target`, the platform) and the
-  build's id and times. Build args appear in it, as they do in Docker's; secrets never do (none
-  reach the runner). A test compares it, field for field, with the real daemon's for the same
-  build (`testdata/buildkit/provenance-docker-29.1.3.json`).
+  build's id and times. Build args appear in it, as they do in Docker's; a secret's value never
+  does (`mode=max` lists the secrets' ids, as Docker's does). A test compares it, field for
+  field, with the real daemon's for the same build
+  (`testdata/buildkit/provenance-docker-29.1.3.json`).
   - **`mode=max`**, which build-push-action asks for on a public repository. Docker 29.1.3's
     BuildKit (v0.26.2) adds to min's a `buildConfig` (the build's LLB: each op, its inputs, and a
     digest mapping) and, under `metadata`'s `https://mobyproject.org/buildkit@v1#metadata`, the
@@ -561,6 +582,23 @@ session without its uuid header gets a 400.
     token auth served by the tests (`Backend.zig`), as a rootless runner (the client fetches
     the token) and as a root runner (whose job's network has not the host's loopback: there
     buildx is given `BUILDKIT_NO_CLIENT_TOKEN`, and the runner fetches the token).
+- **Secrets** (`RUN --mount=type=secret`), as BuildKit's (above): `dockerfile.zig` reads the
+  mount's options as BuildKit's frontend does and refuses, in its words, what it refuses
+  (`sharing`, `from`, `size`, both `id` and `src`, neither an id nor a target). The RUN's key is
+  its instruction as written, so it holds the id and the options and never the value: a build
+  given another value takes the same layer from the store, as BuildKit's cache does. When the RUN
+  runs, each secret is fetched through the session's `Secrets/GetSecret` (an id the client has
+  not, `NotFound` or `Unimplemented`, is none), handed to the sandbox in the step's spec over its
+  stdin, written to a tmpfs in the step's own mount namespace and bound read-only, nosuid, nodev
+  and noexec at its target in the build's container; what was made for it (the file, the
+  directories on the way) is removed when the RUN ends, so the layer has none of it, and a file
+  the image has there is left as it was. Its variable goes in the RUN's env for that run only: not
+  in the plan, its key or a provenance. The runner wipes each copy of a
+  value it made once the RUN ends, and the spec once it is sent. A `required` one the client has
+  not fails the build with BuildKit's message; on a root runner `uid` and `gid` are the job's ids,
+  and on a rootless one (one id) only the mode is given, as with a cache mount. The provenance lists
+  the ids in `mode=max`, as Docker's does. Secrets are not part of the classic `POST /build` nor a
+  Docker action's build: a RUN that mounts one is refused there, naming it.
 - **docker build** now runs buildx too: `DOCKER_BUILDKIT=0` is no longer set in a step.
   `DOCKER_BUILDKIT=0 docker build` still reaches the classic `POST /build`.
 
@@ -578,7 +616,9 @@ naming it, at once, never silently does less:
   `type=tar`, ...), more than one, and their options other than `name`, `push`, `unpack` and
   `prefer-image-digest`;
 - an LLB definition sent by the client (`Control/Solve` with a definition, `docker buildx bake`
-  with non-Dockerfile targets) and frontends other than `dockerfile.v0`.
+  with non-Dockerfile targets) and frontends other than `dockerfile.v0`;
+- a RUN's `--mount` of type `ssh`, `bind` or `tmpfs` (the build fails naming it, as stage 1c's
+  builder refuses it).
 
 #### 5b. The `docker-container` driver, stood in for
 
@@ -621,7 +661,10 @@ images` does not list it and nothing runs it. The loaded image's ID is the runne
 reports the layout's manifest digest. Tried against buildx 0.30.1 (Docker 29.1.3) and 0.39.1
 (GitHub's hosted images of 2026-12).
 
-**Not covered yet:** `--secret` and `--ssh` mounts, the history API without
+**Not covered yet:** `--ssh` mounts (`RUN --mount=type=ssh`), the secrets in buildx's
+`--metadata-file` for a `mode=min` build (Docker's build history keeps them, so its metadata file
+has them; the runner's history serves the image's own `mode=min` predicate, which has none, as the
+pushed one has none), the history API without
 `EarlyExit` (`docker buildx history`), and `followpaths` (the whole context, less what is
 excluded, is sent). For private base images: a token kept across builds
 (`VerifyTokenAuthority`; each build asks again), and the classic `/build`'s `X-Registry-Config`
@@ -669,7 +712,11 @@ Every endpoint that builds or starts a container gives a step more reach. The ru
   `RUNNER_NATIVE_DOCKER_API_UNTRUSTED=true`; "Set up job" says which (`Backend.base`). One switch
   for every stage: whether a stage should go to such jobs by default, once its reach is known, is
   still open.
-- **Secrets.** Build arguments and registry credentials never reach a log.
+- **Secrets.** Build arguments and registry credentials never reach a log. A build's secret
+  (`RUN --mount=type=secret`) never reaches a log, a layer, the store's keys or a provenance: it
+  lives in the runner's memory while its RUN runs and in a tmpfs of the RUN's own mount namespace.
+  A layer a RUN made with a secret is shared as any layer is, in its trust scope, as BuildKit's
+  cache shares it: what the RUN wrote with the secret's help is in it.
 
 ## Tests
 

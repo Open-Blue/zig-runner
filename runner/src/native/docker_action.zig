@@ -740,6 +740,14 @@ fn planText(b: *Backend, text: []const u8, context: ?*layer_view.View, o: BuildO
             "rootless runner's Docker actions run as root only", .{user});
         return error.Refused;
     }
+    // A secret comes from a BuildKit session's client; nothing else has one to give.
+    if (o.secrets == null) for (p.stages) |stage| if (stage.needed) for (stage.steps) |st| {
+        if (st.op != .run or st.op.run.secrets.len == 0) continue;
+        why.* = try std.fmt.allocPrint(arena, "line {d}: a RUN's secret (`--mount=type=secret," ++
+            "id={s}`) is given only to a BuildKit build, from its client (`docker buildx build " ++
+            "--secret`); this build has none", .{ st.line, st.op.run.secrets[0].id });
+        return error.Refused;
+    };
     // A RUN as another USER runs as its ids, which a rootless runner has not: its job has one id.
     // Whether the image has the user is known when the RUN's layers are there (`BuildRunner`).
     if (b.how.userns != .mapped) for (p.stages) |stage| for (stage.steps) |st| if (st.op == .run and !images.runsAsRoot(st.op.run.user)) {
@@ -809,6 +817,9 @@ pub const BuildOptions = struct {
     /// A build the job's Docker API asked for during a step (`api_build.zig`); null for a Docker
     /// action's, which the job thread runs between steps.
     api: ?Api = null,
+    /// Where its RUNs' secrets come from (a BuildKit session's client); null for none, and a RUN
+    /// that mounts one is refused.
+    secrets: ?*dockerfile.Secrets = null,
 
     pub const Api = struct {
         /// Its RUNs' own, apart from the step's (`Backend.running`).
@@ -866,7 +877,7 @@ pub fn buildImageWith(b: *Backend, bd: Build, o: BuildOptions) !Built {
         .scope = b.scope,
         .userns = @tagName(b.how.userns),
     };
-    var runner: BuildRunner = .{ .b = b, .api = o.api };
+    var runner: BuildRunner = .{ .b = b, .api = o.api, .secrets = o.secrets };
     return switch (try dockerfile.build(arena, b.io, p, store, runner.runner(), .{
         .context = ctx,
         .opaque_xattr = b.opaqueXattr(),
@@ -962,6 +973,7 @@ const BuildRunner = struct {
     b: *Backend,
     /// An API build's (`BuildOptions.api`): its RUNs apart from the step's.
     api: ?BuildOptions.Api = null,
+    secrets: ?*dockerfile.Secrets = null,
     last: Backend.Captured = undefined,
     failure: []const u8 = "",
     /// The output both to `last` and to the API's client.
@@ -1029,6 +1041,16 @@ const BuildRunner = struct {
                 return 125;
             },
         };
+        // The RUN's secrets, fetched now and wiped from memory once it ends.
+        var given: GivenSecrets = .{ .arena = .init(b.gpa) };
+        defer given.wipe();
+        const env = switch (try given.fetch(r, op)) {
+            .ok => |env| env,
+            .refused => |why| {
+                r.failure = why;
+                return 125;
+            },
+        };
         r.last = .{ .arena = arena };
         var out = r.last.output();
         if (r.api) |api| {
@@ -1037,7 +1059,7 @@ const BuildRunner = struct {
             r.tee = .{ .a = out, .b = api.out };
             out = r.tee.output();
         }
-        const ended = try b.execBuild(op.argv, op.env, as.uid, as.gid, out, .{
+        const ended = try b.execBuild(op.argv, env, as.uid, as.gid, out, .{
             .lowers = lowers,
             .upper = upper,
             .work = dirs[3],
@@ -1050,6 +1072,7 @@ const BuildRunner = struct {
             .workdir = op.workdir,
             .groups = as.groups,
             .binds = binds,
+            .files = given.files.items,
             .api = r.api != null,
         });
         // The sandbox's own failure is the build's, with why.
@@ -1068,6 +1091,78 @@ const BuildRunner = struct {
             return 125;
         };
         return ended.code;
+    }
+};
+
+/// A RUN's secrets (`dockerfile.SecretMount`), fetched from the build's client when it runs, as
+/// BuildKit fetches them: each a read-only file the sandbox binds from a tmpfs of the step's own
+/// (`sandbox.Spec.File.build_secret`), never on disk and gone from the RUN's layer, and the
+/// variables asked for. One the client has not is skipped, its variable empty, unless it is
+/// `required`, which fails the RUN naming it, in BuildKit's words. Every copy of a value made here
+/// is wiped (`wipe`); the spec that carries it to the sandbox is too (`sandbox.run`).
+const GivenSecrets = struct {
+    arena: std.heap.ArenaAllocator,
+    files: std.ArrayList(sandbox.Spec.File) = .empty,
+    /// What holds a value, to be wiped.
+    held: std.ArrayList([]u8) = .empty,
+
+    fn fetch(
+        g: *GivenSecrets,
+        r: *BuildRunner,
+        op: @FieldType(dockerfile.Step.Op, "run"),
+    ) !union(enum) { ok: []const []const u8, refused: []const u8 } {
+        if (op.secrets.len == 0) return .{ .ok = op.env };
+        const b = r.b;
+        const a = g.arena.allocator();
+        // Refused when planned (`planText`): a build without secrets mounts none.
+        const from = r.secrets orelse return .{ .refused = "this build has no secrets to give" };
+        var env: std.ArrayList([]const u8) = .empty;
+        try env.appendSlice(a, op.env);
+        for (op.secrets) |m| {
+            const ids = Backend.ids_per_slot;
+            if (b.how.userns == .mapped and (m.uid >= ids or m.gid >= ids))
+                return .{ .refused = try std.fmt.allocPrint(b.arena, "the RUN's secret {s} is owned " ++
+                    "by {d}:{d}, past the {d} ids a job has", .{ m.id, m.uid, m.gid, ids }) };
+            const got = from.getFn(from, a, m.id) catch |e| {
+                if (e == error.Canceled) return e;
+                return .{ .refused = try std.fmt.allocPrint(b.arena, "could not fetch the secret " ++
+                    "{s} from the client: {s}", .{ m.id, @errorName(e) }) };
+            };
+            if (got) |v| try g.held.append(a, v);
+            const value = got orelse if (m.required)
+                return .{ .refused = try std.fmt.allocPrint(b.arena, "secret {s}: not found", .{m.id}) }
+            else
+                "";
+            if (got != null and m.target.len > 0) {
+                // The spec is JSON, and a secret any bytes.
+                const enc = std.base64.standard.Encoder;
+                const text = try a.alloc(u8, enc.calcSize(value.len));
+                try g.held.append(a, text);
+                try g.files.append(a, .{
+                    .path = m.target,
+                    .contents = enc.encode(text, value),
+                    .mode = m.mode,
+                    .uid = m.uid,
+                    .gid = m.gid,
+                    .build_secret = true,
+                });
+            }
+            if (m.env.len > 0) {
+                const line = try std.fmt.allocPrint(a, "{s}={s}", .{ m.env, value });
+                try g.held.append(a, line);
+                const at = for (env.items, 0..) |e, i| {
+                    const name = std.mem.cutPrefix(u8, e, m.env) orelse continue;
+                    if (std.mem.startsWith(u8, name, "=")) break i;
+                } else null;
+                if (at) |i| env.items[i] = line else try env.append(a, line);
+            }
+        }
+        return .{ .ok = env.items };
+    }
+
+    fn wipe(g: *GivenSecrets) void {
+        for (g.held.items) |h| std.crypto.secureZero(u8, h);
+        g.arena.deinit();
     }
 };
 

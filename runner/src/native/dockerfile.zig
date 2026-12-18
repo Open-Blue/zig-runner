@@ -29,7 +29,8 @@
 //!
 //! What it refuses, with the reason, so the action fails as a build that cannot run would:
 //! `ADD` of an xz or bzip2 archive or of a git repository, `ONBUILD`, `FROM` for another
-//! platform, `RUN` with a `--mount` other than a cache, `--network` or `--security`, `COPY` with `--parents` or
+//! platform, `RUN` with a `--mount` other than a cache or a secret, `--network` or `--security`,
+//! `COPY` with `--parents` or
 //! `--exclude`, a heredoc script with a `#!` line, and an escape directive other than `\`.
 //! Metadata Docker records but a Docker action never uses (`EXPOSE`, `VOLUME`, `STOPSIGNAL`, `HEALTHCHECK`, `MAINTAINER`) is accepted and ignored.
 
@@ -180,9 +181,107 @@ fn kindOf(word: []const u8) ?Kind {
 /// The words of a JSON array of strings; null for anything else, which is the shell form. Out of
 /// memory is an error, not null: `ENTRYPOINT ["/run.sh"]` read as shell text runs `["/run.sh"]`
 /// through `sh -c`, which is no entrypoint at all.
+/// A `--mount=` flag's type (`type=`), `bind` when it names none, as BuildKit's default is.
+fn mountKind(value: []const u8) []const u8 {
+    var kind: []const u8 = "bind";
+    var fields = std.mem.splitScalar(u8, value, ',');
+    while (fields.next()) |field| {
+        const eq = std.mem.indexOfScalar(u8, field, '=') orelse continue;
+        if (std.ascii.eqlIgnoreCase(field[0..eq], "type")) kind = field[eq + 1 ..];
+    }
+    return kind;
+}
+
+/// A `--mount=type=secret` flag's value (`id=npmrc,target=/root/.npmrc,required`), as BuildKit's
+/// Dockerfile frontend reads one: the secret's id is `id=` or `src=`, else the target's base name;
+/// its file is at the target (relative to the WORKDIR), else at `/run/secrets/<id's base name>`
+/// unless only `env=` is asked; `mode` is 0400 and the owner root unless said. A secret is always
+/// read-only, whatever `rw` says, as BuildKit mounts it. What BuildKit refuses is refused with its
+/// words; a value with quotes or a variable in it is refused as a cache's is.
+fn secretMount(
+    arena: Allocator,
+    value: []const u8,
+    workdir: []const u8,
+) Allocator.Error!union(enum) {
+    ok: SecretMount,
+    refused: []const u8,
+} {
+    if (std.mem.indexOfAny(u8, value, "\"'$") != null)
+        return .{ .refused = "a `RUN --mount` with quotes or a variable in it is not native yet" };
+    var id: ?[]const u8 = null;
+    var source: ?[]const u8 = null;
+    var target: ?[]const u8 = null;
+    var m: SecretMount = .{ .id = "", .target = "" };
+    var fields = std.mem.splitScalar(u8, value, ',');
+    while (fields.next()) |field| {
+        if (field.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, field, '=');
+        const key = std.ascii.lowerString(try arena.alloc(u8, (eq orelse field.len)), field[0 .. eq orelse field.len]);
+        const v: ?[]const u8 = if (eq) |i| field[i + 1 ..] else null;
+        if (std.mem.eql(u8, key, "type")) {
+            continue;
+        } else if (std.mem.eql(u8, key, "target") or std.mem.eql(u8, key, "dst") or
+            std.mem.eql(u8, key, "destination"))
+        {
+            target = v orelse "";
+        } else if (std.mem.eql(u8, key, "id")) {
+            id = v orelse "";
+        } else if (std.mem.eql(u8, key, "source") or std.mem.eql(u8, key, "src")) {
+            source = v orelse "";
+        } else if (std.mem.eql(u8, key, "env")) {
+            m.env = v orelse "";
+            if (m.env.len == 0)
+                return .{ .refused = "a `RUN --mount=type=secret` has `env` with no variable's name" };
+        } else if (std.mem.eql(u8, key, "required") or std.mem.eql(u8, key, "ro") or
+            std.mem.eql(u8, key, "readonly") or std.mem.eql(u8, key, "rw") or
+            std.mem.eql(u8, key, "readwrite"))
+        {
+            const on = if (v) |s| (std.ascii.eqlIgnoreCase(s, "true") or std.mem.eql(u8, s, "1")) else true;
+            if (v) |s| if (!on and !std.ascii.eqlIgnoreCase(s, "false") and !std.mem.eql(u8, s, "0"))
+                return .{ .refused = try std.fmt.allocPrint(arena, "`RUN --mount` has {s}={s}: it is true or false", .{ key, s }) };
+            if (std.mem.eql(u8, key, "required")) m.required = on;
+        } else if (std.mem.eql(u8, key, "uid") or std.mem.eql(u8, key, "gid") or std.mem.eql(u8, key, "mode")) {
+            const n = std.fmt.parseInt(u32, v orelse "", if (key[0] == 'm') 8 else 10) catch
+                return .{ .refused = try std.fmt.allocPrint(arena, "`RUN --mount` has {s}={s}: not a number", .{ key, v orelse "" }) };
+            switch (key[0]) {
+                'u' => m.uid = n,
+                'g' => m.gid = n,
+                else => m.mode = n & 0o7777,
+            }
+        } else if (std.mem.eql(u8, key, "sharing")) {
+            return .{ .refused = "secret mount should not define sharing" };
+        } else if (std.mem.eql(u8, key, "from")) {
+            return .{ .refused = "secret mount should not have a from" };
+        } else {
+            return .{ .refused = try std.fmt.allocPrint(
+                arena,
+                "unexpected key '{s}' for mount type 'secret'",
+                .{key},
+            ) };
+        }
+    }
+    if (source != null and id != null) return .{ .refused = "both source and id can't be set" };
+    m.id = source orelse id orelse "";
+    const t = target orelse "";
+    if (m.id.len == 0) {
+        if (t.len == 0) return .{ .refused = "invalid secret mount. one of source, target required" };
+        m.id = std.fs.path.basenamePosix(t);
+    }
+    if (t.len > 0) {
+        m.target = try std.fs.path.resolvePosix(arena, &.{ "/", workdir, t });
+        if (std.mem.eql(u8, m.target, "/"))
+            return .{ .refused = "a `RUN --mount` secret cannot be at /" };
+    } else if (m.env.len == 0) {
+        const name = std.fs.path.basenamePosix(m.id);
+        m.target = try std.fmt.allocPrint(arena, "/run/secrets/{s}", .{name});
+    }
+    return .{ .ok = m };
+}
+
 /// A `--mount=` flag's value (`type=cache,target=/root/.cache,sharing=locked`), as BuildKit
-/// reads one. Only a cache is native; a `bind`, `tmpfs`, `secret` or `ssh` mount, a cache from
-/// a stage (`from=`), and a value with quotes or a variable in it are refused with the reason.
+/// reads one. A cache is native here, and a secret (`secretMount`); a `bind`, `tmpfs` or `ssh`
+/// mount, a cache from a stage (`from=`), and a value with quotes or a variable in it are refused
+/// with the reason.
 fn cacheMount(arena: Allocator, value: []const u8, workdir: []const u8) Allocator.Error!union(enum) {
     ok: CacheMount,
     refused: []const u8,
@@ -233,7 +332,11 @@ fn cacheMount(arena: Allocator, value: []const u8, workdir: []const u8) Allocato
         }
     }
     if (!std.ascii.eqlIgnoreCase(kind, "cache"))
-        return .{ .refused = try std.fmt.allocPrint(arena, "`RUN --mount=type={s}` is not native yet: only a cache is", .{kind}) };
+        return .{ .refused = try std.fmt.allocPrint(
+            arena,
+            "`RUN --mount=type={s}` is not native yet: only a cache or a secret is",
+            .{kind},
+        ) };
     const t = target orelse return .{ .refused = "a `RUN --mount` names no target" };
     if (t.len == 0) return .{ .refused = "a `RUN --mount` names no target" };
     m.target = try std.fs.path.resolvePosix(arena, &.{ "/", workdir, t });
@@ -425,6 +528,8 @@ pub const Step = struct {
             user: []const u8,
             /// `--mount=type=cache` caches bound in for the RUN, never part of its layer.
             mounts: []const CacheMount = &.{},
+            /// `--mount=type=secret` secrets given to the RUN, never part of its layer or key.
+            secrets: []const SecretMount = &.{},
         },
         copy: Copy,
         /// `WORKDIR`'s directory, made in a layer unless the image has it (as Docker makes it),
@@ -453,6 +558,62 @@ pub const CacheMount = struct {
     /// one gets a fresh cache of its own when another has it.
     pub const Sharing = enum { shared, private, locked };
 };
+
+/// A RUN's `--mount=type=secret`: a secret the client holds, fetched when the RUN runs and given
+/// to it as a read-only file at `target`, or as the variable `env`, or both, as BuildKit gives
+/// one. Its id and options are in the RUN's key, as written in the instruction; its value never
+/// is, nor in the RUN's layer, so a RUN given another value is the same layer, as in BuildKit's
+/// cache. Who fetches it, and how, is the runner's (`Secrets`, `docker_action.BuildRunner`).
+pub const SecretMount = struct {
+    id: []const u8,
+    /// Absolute; "" for a secret given only as `env`.
+    target: []const u8,
+    /// The variable it is given in too; "" for none.
+    env: []const u8 = "",
+    /// A client without the secret fails the RUN (`required`), or the RUN runs without it: no
+    /// file, and the variable empty.
+    required: bool = false,
+    mode: u32 = 0o400,
+    uid: u32 = 0,
+    gid: u32 = 0,
+};
+
+/// Where a build's secrets come from (a BuildKit session's `Secrets/GetSecret`, `buildkit.zig`):
+/// `getFn` gives the value of the secret `id`, in `a`, or null when the client has none of it.
+/// A build without one (a Docker action's, or the classic `POST /build`'s) has no secrets, and
+/// a RUN that mounts one is refused. An implementation embeds it as a field and recovers itself
+/// from it with `@fieldParentPtr`, as `Bases`.
+pub const Secrets = struct {
+    getFn: *const fn (self: *Secrets, a: Allocator, id: []const u8) anyerror!?[]u8,
+};
+
+/// The secrets the RUNs of `p`'s needed stages mount, each id once, sorted by id, and whether it
+/// is optional in every one of them: what BuildKit's provenance lists of a build's secrets
+/// (`invocation.parameters.secrets`). Never a value.
+pub fn secretsOf(arena: Allocator, p: Plan) Allocator.Error![]SecretUse {
+    var out: std.ArrayList(SecretUse) = .empty;
+    for (p.stages) |stage| {
+        if (!stage.needed) continue;
+        next: for (stage.steps) |st| {
+            if (st.op != .run) continue :next;
+            mounts: for (st.op.run.secrets) |m| {
+                for (out.items) |*u| if (std.mem.eql(u8, u.id, m.id)) {
+                    u.optional = u.optional and !m.required;
+                    continue :mounts;
+                };
+                try out.append(arena, .{ .id = m.id, .optional = !m.required });
+            }
+        }
+    }
+    std.mem.sort(SecretUse, out.items, {}, struct {
+        fn lt(_: void, l: SecretUse, r: SecretUse) bool {
+            return std.mem.lessThan(u8, l.id, r.id);
+        }
+    }.lt);
+    return out.items;
+}
+
+pub const SecretUse = struct { id: []const u8, optional: bool };
 
 /// A `COPY` or `ADD`: what it takes, from where, and where it puts it.
 pub const Copy = struct {
@@ -833,8 +994,10 @@ const Planner = struct {
                     st.cmd_set = true;
                 },
                 .run => {
-                    // `--mount=type=cache` flags taken off the front; any other flag refused.
+                    // `--mount=type=cache` and `type=secret` flags taken off the front; any other
+                    // flag refused.
                     var mounts: std.ArrayList(CacheMount) = .empty;
+                    var secrets: std.ArrayList(SecretMount) = .empty;
                     var rest = x.text;
                     while (std.mem.startsWith(u8, rest, "--")) {
                         const end = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
@@ -843,17 +1006,34 @@ const Planner = struct {
                             const name_end = std.mem.indexOfAny(u8, flag, "=") orelse flag.len;
                             return p.refuseFmt(x.line, "`RUN {s}` is not native yet", .{flag[0..name_end]});
                         }
-                        const m = switch (try cacheMount(arena, flag["--mount=".len..], st.workdir)) {
-                            .ok => |m| m,
-                            .refused => |why| return p.refuse(x.line, why),
+                        const value = flag["--mount=".len..];
+                        const is_secret = std.ascii.eqlIgnoreCase(mountKind(value), "secret");
+                        const target = if (is_secret) secret: {
+                            const m = switch (try secretMount(arena, value, st.workdir)) {
+                                .ok => |m| m,
+                                .refused => |why| return p.refuse(x.line, why),
+                            };
+                            try secrets.append(arena, m);
+                            break :secret m.target;
+                        } else cache: {
+                            const m = switch (try cacheMount(arena, value, st.workdir)) {
+                                .ok => |m| m,
+                                .refused => |why| return p.refuse(x.line, why),
+                            };
+                            try mounts.append(arena, m);
+                            break :cache m.target;
                         };
-                        for (mounts.items) |o| if (std.mem.eql(u8, o.target, m.target))
-                            return p.refuseFmt(x.line, "two `RUN --mount`s at {s}", .{m.target});
-                        try mounts.append(arena, m);
+                        var at_target: usize = 0;
+                        for (mounts.items) |o|
+                            at_target += @intFromBool(std.mem.eql(u8, o.target, target));
+                        for (secrets.items) |o|
+                            at_target += @intFromBool(std.mem.eql(u8, o.target, target));
+                        if (target.len > 0 and at_target > 1)
+                            return p.refuseFmt(x.line, "two `RUN --mount`s at {s}", .{target});
                         rest = std.mem.trimStart(u8, rest[end..], " \t");
                     }
                     var run_ins = x;
-                    if (mounts.items.len > 0) {
+                    if (mounts.items.len > 0 or secrets.items.len > 0) {
                         run_ins.text = rest;
                         run_ins.json = try jsonForm(arena, rest);
                     }
@@ -868,6 +1048,7 @@ const Planner = struct {
                         .workdir = st.workdir,
                         .user = st.cfg.user,
                         .mounts = mounts.items,
+                        .secrets = secrets.items,
                     } };
                     // A heredoc's lines are part of what runs, though not of the instruction's text.
                     if (x.heredocs.len > 0) evaluated = try std.mem.concat(arena, u8, &.{
@@ -2236,7 +2417,18 @@ test "plan: what a Dockerfile does not do natively is refused, with the line's r
         .{ "FROM a\nCOPY ../secret /x", "outside the build context" },
         .{ "FROM a\nCOPY a b /dir", "ends with /" },
         .{ "FROM a\nRUN --mount=target=/c make", "type=bind" },
-        .{ "FROM a\nRUN --mount=type=secret,id=t make", "type=secret" },
+        .{ "FROM a\nRUN --mount=type=ssh make", "type=ssh" },
+        .{ "FROM a\nRUN --mount=type=tmpfs,target=/t make", "type=tmpfs" },
+        .{ "FROM a\nRUN --mount=type=secret make", "one of source, target required" },
+        .{ "FROM a\nRUN --mount=type=secret,id=a,src=b make", "both source and id" },
+        .{ "FROM a\nRUN --mount=type=secret,id=a,sharing=locked make", "should not define sharing" },
+        .{ "FROM a\nRUN --mount=type=secret,id=a,from=b make", "should not have a from" },
+        .{ "FROM a\nRUN --mount=type=secret,id=a,size=1 make", "unexpected key 'size'" },
+        .{ "FROM a\nRUN --mount=type=secret,id=a,required=maybe make", "true or false" },
+        .{ "FROM a\nRUN --mount=type=secret,id=a,mode=9 make", "not a number" },
+        .{ "FROM a\nRUN --mount=type=secret,id=a,env= make", "no variable" },
+        .{ "FROM a\nRUN --mount=type=secret,id=$S make", "variable" },
+        .{ "FROM a\nRUN --mount=type=secret,id=a --mount=type=cache,target=/run/secrets/a make", "two" },
         .{ "FROM a\nRUN --mount=type=cache make", "no target" },
         .{ "FROM a\nRUN --mount=type=cache,target=/ make", "at /" },
         .{ "FROM a\nRUN --mount=type=cache,target=/c,from=b make", "from=" },
@@ -2307,6 +2499,68 @@ test "plan: a RUN's cache mounts, taken off its command, in its key but never it
     // The same command without the mount is another layer: what is bound in is part of the key.
     try std.testing.expectEqual(0, steps[4].op.run.mounts.len);
     try std.testing.expect(!std.mem.eql(u8, &steps[1].key, &steps[4].key));
+}
+
+test "plan: a RUN's secret mounts, as BuildKit's frontend reads them, keyed on what is written and never a value" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var f: FixedBases = .{ .arena = arena };
+    var c: Fixed = .{};
+    const p = try planOf(arena,
+        \\FROM a AS unused
+        \\RUN --mount=type=secret,id=never true
+        \\FROM a
+        \\WORKDIR /w
+        \\RUN --mount=type=secret,id=tok --mount=type=cache,target=/c make
+        \\RUN --mount=type=secret,id=tok,env=TOK,required --mount=type=secret,src=a/npmrc,target=rel/x,mode=0440,uid=5,gid=6,rw ["make"]
+        \\RUN --mount=type=secret,target=/z/named --mount=type=secret,id=e,env=E true
+        \\RUN make
+    , &f, &c);
+    const steps = p.stages[p.final].steps;
+    const one = steps[1].op.run;
+    try std.testing.expectEqualStrings("make", one.argv[one.argv.len - 1]);
+    try std.testing.expectEqual(1, one.mounts.len);
+    try std.testing.expectEqual(1, one.secrets.len);
+    // At /run/secrets/<id>, 0400 and root's, optional.
+    try std.testing.expectEqualStrings("tok", one.secrets[0].id);
+    try std.testing.expectEqualStrings("/run/secrets/tok", one.secrets[0].target);
+    try std.testing.expectEqual(0o400, one.secrets[0].mode);
+    try std.testing.expect(!one.secrets[0].required);
+    const two = steps[2].op.run;
+    try std.testing.expectEqualStrings("make", two.argv[0]);
+    try std.testing.expectEqual(1, two.argv.len);
+    // Only as a variable when `env` is asked and no target.
+    try std.testing.expectEqualStrings("", two.secrets[0].target);
+    try std.testing.expectEqualStrings("TOK", two.secrets[0].env);
+    try std.testing.expect(two.secrets[0].required);
+    // `src` is the id; a target relative to the WORKDIR, its mode and owner as said.
+    try std.testing.expectEqualStrings("a/npmrc", two.secrets[1].id);
+    try std.testing.expectEqualStrings("/w/rel/x", two.secrets[1].target);
+    try std.testing.expectEqual(0o440, two.secrets[1].mode);
+    try std.testing.expectEqual(5, two.secrets[1].uid);
+    try std.testing.expectEqual(6, two.secrets[1].gid);
+    // No id: the target's base name.
+    try std.testing.expectEqualStrings("named", steps[3].op.run.secrets[0].id);
+    try std.testing.expectEqualStrings("/z/named", steps[3].op.run.secrets[0].target);
+    // Neither in the RUN's env, which is in its key and in a provenance's plan.
+    for (two.env) |e| try std.testing.expect(!std.mem.startsWith(u8, e, "TOK="));
+    // The same command without the mount is another layer.
+    try std.testing.expect(!std.mem.eql(u8, &steps[1].key, &steps[4].key));
+    // What a provenance lists: each id once, by id, optional only where every RUN has it so, and
+    // nothing of a stage the image does not need.
+    const uses = try secretsOf(arena, p);
+    try std.testing.expectEqual(4, uses.len);
+    const want = [_]SecretUse{
+        .{ .id = "a/npmrc", .optional = true },
+        .{ .id = "e", .optional = true },
+        .{ .id = "named", .optional = true },
+        .{ .id = "tok", .optional = false },
+    };
+    for (want, uses) |w, u| {
+        try std.testing.expectEqualStrings(w.id, u.id);
+        try std.testing.expectEqual(w.optional, u.optional);
+    }
 }
 
 test "plan: multi-stage builds, keyed stage by stage, and only the stages the last one needs" {
