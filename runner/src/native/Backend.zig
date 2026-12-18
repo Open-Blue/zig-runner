@@ -8114,6 +8114,40 @@ fn withoutEtcFiles(arena: Allocator, tmp: *std.testing.TmpDir) ![]const u8 {
     return std.fmt.allocPrint(arena, "{s}/images", .{root});
 }
 
+test "a secret file bound for one step leaves no file in its layer, and its value is nowhere there" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    var b = try init(arena, io, std.testing.allocator, cfg);
+    defer b.deinit();
+    // As the runner's git config for a checkout (`actions.git_config_file`): a file of no step's
+    // own, which only the helper removes.
+    const value = "s3cr3t-file-value";
+    const files = [_]sandbox.Spec.File{.{ .path = "/etc/zr-secret-file", .contents = value }};
+    var out: Captured = .{ .arena = arena };
+    const ended = try b.exec("wc -c < /etc/zr-secret-file | sed 's/^/secret-bytes=/'; echo x > /etc/written", &.{"PATH=/usr/bin:/bin"}, &files, 0, 0, out.output());
+    try std.testing.expectEqual(@as(i32, 0), ended.code);
+    try expectLines(out.tailLines(20), &.{"secret-bytes=17"});
+    // The layer, looked at directly: what the step wrote, and neither the file nor its empty stub.
+    const upper = b.layers.items[b.layers.items.len - 1].path;
+    var layer = try std.Io.Dir.cwd().openDir(io, upper, .{});
+    defer layer.close(io);
+    try layer.access(io, "etc/written", .{});
+    try std.testing.expectError(error.FileNotFound, layer.access(io, "etc/zr-secret-file", .{}));
+    const grep = try std.process.run(arena, io, .{ .argv = &.{ "grep", "-r", "-l", "-F", value, upper } });
+    try std.testing.expectEqualStrings("", grep.stdout);
+    try std.testing.expect(grep.term == .exited and grep.term.exited == 1);
+    // Nor does the next step find it.
+    var out2: Captured = .{ .arena = arena };
+    const next = try b.exec("test -e /etc/zr-secret-file && echo stub-left || echo stub-gone", &.{"PATH=/usr/bin:/bin"}, &.{}, 0, 0, out2.output());
+    try std.testing.expectEqual(@as(i32, 0), next.code);
+    try expectLines(out2.tailLines(20), &.{"stub-gone"});
+}
+
 test "an image without /etc/resolv.conf or /etc/hosts gets the job's, in a step and a Docker action, and no layer keeps them" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
