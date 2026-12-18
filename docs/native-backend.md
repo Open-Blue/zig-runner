@@ -178,6 +178,8 @@ As root (the supported mode): `CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, `CAP_SETUID`/`CA
 5.19 or later, nftables in the kernel (`nf_tables`, `nft_ct`, `nft_masq`, `nft_chain_nat`, and
 `nf_tables_bridge` for the per-job pin; `nf_tables_netdev` is best-effort), a default route, a free
 `RUNNER_NATIVE_SUBNET` and a writable `/run/zig-runner`. No `nft` or `iptables` binary.
+`zig-runner --check` checks these, and the rest below, without a token and changing nothing
+([OPERATIONS.md](OPERATIONS.md), "Checking a machine").
 
 What it changes on the host, shared by every runner on it:
 

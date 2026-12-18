@@ -39,21 +39,32 @@ Docker (only the Compose deployment below uses it). Get the binary one of two wa
   sudo install -m 0755 zig-out/bin/runner /usr/local/bin/zig-runner
   ```
 
-Then, from the repository's root, install the settings and the service, and start it:
+Then, from the repository's root, install the settings, check the machine, and install the
+service and start it:
 
 ```sh
 sudo install -m 0600 deploy/runner.env.example /etc/zig-runner.env   # set GH_TOKEN (or a GitHub App) and GH_SCOPE in it
+sudo zig-runner --check --env-file=/etc/zig-runner.env               # needs no token yet; changes nothing
 sudo install -m 0644 deploy/zig-runner.service /etc/systemd/system/
 sudo systemctl enable --now zig-runner
 journalctl -u zig-runner -f
 ```
 
+`zig-runner --check` says, a line per check, whether this machine can run native jobs with these
+settings: the kernel, the user, the jobs' ids and network, the host's forwarding and FORWARD policy,
+nftables, cgroups, the store's place and whether its caps fit the disk, and one sandbox run in a
+throwaway store. It ends `check: ready` (exit 0) or `check: not ready, N failures` (exit 4). It
+needs no token, contacts no one, and changes nothing on the host: it does not turn on forwarding,
+make the store or the jobs' cgroups, or pull an image (`--check=pull` pulls the default image into
+its throwaway store too). `--env-file` reads the service's env file as systemd does, so it sees
+what the service will ([docs/OPERATIONS.md](docs/OPERATIONS.md), "Checking a machine").
+
 `GH_SCOPE` is `owner/repo`, or `org:NAME` for an organization. Until the token is set, the journal
 says `error: kind=config detail="No GitHub credentials: ..."` and the service stays stopped (exit 1
 is not restarted); set it and `sudo systemctl restart zig-runner`. Before it registers, the runner
 checks that the machine can run native steps, and exits 4 with the reason if it cannot (see
-"What the machine needs", below). `zig-runner --dry-run` checks the settings alone: not the token,
-and not the machine. To run it under Docker instead, `docker compose -f deploy/compose.yaml up`.
+"What the machine needs", below). To run it under Docker instead,
+`docker compose -f deploy/compose.yaml up`.
 
 [.github/scripts/fresh-install.sh](.github/scripts/fresh-install.sh) builds it, runs the native
 tests as root and runs a job, with no token, on a throwaway machine
@@ -62,14 +73,16 @@ tests as root and runs a job, with no token, on a throwaway machine
 ### What the machine needs
 
 A root runner makes each job's sandbox itself ([docs/native-backend.md](docs/native-backend.md),
-"What the runner needs"). On a stock Debian or Ubuntu machine nothing needs installing beyond the
-packages above, but the runner changes the host in two ways you should know of:
+"What the runner needs"); `zig-runner --check` says what of it this machine lacks. On a stock
+Debian or Ubuntu machine nothing needs installing beyond the packages above, but the runner changes
+the host in two ways you should know of:
 
 - It turns on IPv4 forwarding (`net.ipv4.ip_forward=1`) for the jobs' NAT, host-wide, and leaves it
   on.
 - With forwarding on, a host whose FORWARD policy is ACCEPT (a bare machine has no filter at all)
   routes for its neighbours, and the runner warns at every start: `the host's FORWARD policy is
-  ACCEPT (or it has no filter) ...`. The jobs' traffic has rules of its own, so drop the rest:
+  ACCEPT (or it has no filter) ...` (`zig-runner --check` fails on it). The jobs' traffic has
+  rules of its own, so drop the rest:
 
   ```sh
   sudo nft add table ip filter
@@ -81,9 +94,10 @@ packages above, but the runner changes the host in two ways you should know of:
   Docker or ufw has a DROP policy already.
 
 The native store, `/var/lib/zig-runner/native`, holds images, layers and cache volumes. By default
-it may grow to about 34 GB (10 GB of layers, 16 GB of volumes, 8 GB of images), and on a smaller
-disk it keeps 10% of the disk free by evicting ([docs/native-backend.md](docs/native-backend.md),
-"Running it" and "Eviction", name the settings).
+it may grow to about 34 GB (10 GB of layers, 16 GB of volumes, 8 GB of images), and it keeps 10% of
+the disk free by evicting ([docs/native-backend.md](docs/native-backend.md), "Running it" and
+"Eviction", name the settings). `zig-runner --check` fails when those caps and that floor are more
+than the disk can hold, saying by how much to lower them.
 
 ## Configuration
 

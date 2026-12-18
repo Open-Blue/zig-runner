@@ -377,6 +377,68 @@ request beyond `/_ping`, `/version` and `/info` is not stored for replay in the 
 `volumes:` are at or around `/var/run/docker.sock` gets no API, and says so in "Set up job". The
 later stages (`push`, compose and BuildKit) are planned in the same document.
 
+## Checking a machine
+
+`zig-runner --check` says whether this machine can run native jobs with the runner's settings,
+before it has a token (#798). It needs no credentials (a `GH_TOKEN` given is not used), contacts
+neither GitHub, Gitea nor a database, and changes nothing on the host. Run it as the user the
+service runs as, with the service's settings:
+
+```sh
+sudo zig-runner --check --env-file=/etc/zig-runner.env
+```
+
+`--env-file=PATH` reads an env file as systemd's `EnvironmentFile=` does (comments, quotes,
+backslashes, no expansion). Its values win over the shell's environment, since the service sees
+only the file and a variable left in a shell must not hide what the file says; flags still win
+over both. Its values are never printed. The file is usually root's alone, mode 0600.
+
+It writes one line per check, `ok`, `warn`, `fail` or `skip`, its name and what it found, and runs
+every check whatever came before:
+
+| check | fails when |
+|---|---|
+| `settings` | (a bad setting stops the check before the rest, with exit 1, as it stops the runner) |
+| `kernel` | Linux is older than 5.19 |
+| `user` | the runner is not root and `RUNNER_NATIVE_ROOTLESS=1` is not set; rootless is a `warn` |
+| `job-ids` | the jobs' ids (`RUNNER_NATIVE_SUBID_BASE`) overlap a user, a group or a subordinate range |
+| `subnet` | `RUNNER_NATIVE_SUBNET` overlaps one of the host's networks |
+| `route` | the host has no default route for the jobs' traffic |
+| `forwarding` | never: off, the runner turns IPv4 forwarding on when it starts, host-wide |
+| `forward-policy` | the host's FORWARD policy is ACCEPT, or it has none: with forwarding on it routes for its neighbours |
+| `iptables-legacy` | never: legacy filter tables are a `warn`, since their policy is not read |
+| `nftables` | nftables does not answer a read |
+| `cgroups` | there is no cgroup v2, or a root runner's jobs' cgroup parent cannot be made; `RUNNER_NATIVE_CGROUP=none`, a rootless runner with no cgroup delegated, or a limit set to 0 is a `warn` |
+| `store` | the store's place is unsafe (a directory above it another user can replace), it cannot be made, it is on overlayfs, or a rootless runner cannot make it its own |
+| `disk` | the store's caps and the floor (`RUNNER_NATIVE_STORE_MAX_MB`, `_VOLUMES_MAX_MB`, `_IMAGES_MAX_MB`, `RUNNER_NATIVE_MIN_FREE_PCT`) come to more than the filesystem, or, for a store not made yet, than is free on it; less than the floor is free already; or a cap of 0 with no floor leaves nothing bounding it. A cap of 0 with a floor is a `warn` |
+| `sandbox` | one step's sandbox, running `true`, cannot be made |
+| `apparmor` | a rootless runner's sandbox failed and Ubuntu restricts user namespaces (the line says how to install the runner's profile) |
+| `rootfs` | `RUNNER_NATIVE_ROOTFS` is set and cannot be read |
+| `image` | (`--check=pull` only) the default image cannot be pulled, or a step cannot run in it |
+
+A `fail` is something that would fail every job or harm the host; a `warn` is a choice or a limit
+worth knowing that harms neither. The last line is `check: ready` (exit 0), `check: ready, N notes`
+(exit 0, warnings only), or `check: not ready, N failures` (exit 4, as the runner's own refusal to
+start). A bad setting exits 1, and an error of the check's own 5.
+
+What it does instead of what the runner does when it starts:
+
+- It reads IPv4 forwarding, the FORWARD policy and iptables-legacy's tables, and asks nftables for
+  the FORWARD chain, where the runner turns forwarding on and makes the jobs' rules.
+- It reads where the jobs' cgroups would go and whether they could be made, where the runner makes
+  them (and with `RUNNER_NATIVE_CGROUP=self` moves its own processes).
+- It looks at the store's place and its filesystem, where the runner makes the store, makes it its
+  own with mode 700, and sweeps it.
+- Its sandbox runs in a throwaway store under `$TMPDIR` (else `/tmp`), removed after, over the
+  host's `/usr`, with no network of its own: no slot under `/run/zig-runner`, no NAT rules. So it
+  needs no network either. `--check=pull` also pulls the default image into that store and runs
+  `true` in it, which needs the registry.
+
+What it does not test: a real job (the token, the registry's credentials, the actions' downloads,
+the jobs' network and DNS, a job's cgroup and limits), and the operator's rootfs beyond that it is
+there. A root runner's check shows the root runner's view; a rootless one's the rootless view, with
+the root-only checks skipped.
+
 ## Updating
 
 Releases are published on GitHub ([docs/CI.md](CI.md), "Releasing"); a machine is updated by hand.
@@ -426,7 +488,9 @@ waits for approval in `prod`, and moves `latest` only for the newest version tag
 `.github/scripts/fresh-install.sh` tests what the README says on a machine with nothing of ours on
 it (#377). As root, from a fresh `git clone`, it installs the packages the build and the sandbox
 need, installs Zig with `install-zig.sh` (pinned, checked against ziglang.org's checksum), builds
-with `zig build -Doptimize=ReleaseSafe`, runs the native tests as root with
+with `zig build -Doptimize=ReleaseSafe`, checks the machine with `--check` and no token (it must
+say `check: ready`, and leave IPv4 forwarding and the store as they were; the store's caps are sized
+to the VM's disk, as an operator of a small VM sizes them), runs the native tests as root with
 `ZIG_RUNNER_REQUIRE_NATIVE=1`, and runs a real job through the built binary: `--exec-job` on a saved
 job. That job needs no credentials, no Docker and no GitHub, only
 a registry to pull `ubuntu:24.04` from. Each stage's output is in `$FRESH_INSTALL_WORK/log`
