@@ -9,6 +9,12 @@ updates:
       - /.github/actions/rust-cache
     schedule:
       interval: weekly
+    # CodeQL's init, analyze and upload-sarif must be the same version: one bumped alone fails
+    # CodeQL's analysis (#776, #780), so they come in one pull request.
+    groups:
+      codeql-action:
+        patterns:
+          - github/codeql-action*
 
   - package-ecosystem: docker
     directory: /runner
