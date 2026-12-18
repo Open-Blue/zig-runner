@@ -91,16 +91,21 @@ step from the step cache as before, without the cargo cache. Both are on by defa
 
 ### The cache's final form, against GitHub's hosted runner
 
-*Measured for #772 (merged 2026-12-15), 1.0.0-cargo.9135e897, native.* The same CI job, both
-caches on in their final form (`target/` in the workspace), 5 rounds each with `vs-hosted.sh`
-against GitHub's `ubuntu-latest`; every job passed on every machine. The lowest and highest of the
-rounds:
+*2026-12-14 and 15, measured for #772 (merged 2026-12-15), 1.0.0-cargo.9135e897, native.* The
+same job and harness as "Against GitHub's hosted runner" below, both caches on in their final form
+(`target/` in the workspace), 5 rounds each of a new commit (a push) and of the same commit again
+(a re-run) against GitHub's `ubuntu-latest`; every job passed on every machine. The job's time from
+GitHub's API, started to completed, so the hosted queue is left out. Medians, with the lowest and
+highest round; the hosted column is each machine's own session:
 
-| | kingfisher | cowbird VM | hosted |
-| --- | --- | --- | --- |
-| A push | 75-104 s | 66-98 s | 189-284 s |
-| A re-run, its first run | 82 s | 75 s | 202-340 s |
-| A re-run, later runs | 1-2 s | 1-2 s | 192-278 s |
+| | kingfisher | cowbird VM | hosted, kingfisher's session | hosted, cowbird's session |
+| --- | --- | --- | --- | --- |
+| A push | 76 s (75-104) | 74 s (66-98) | 244 s (228-284) | 221 s (189-244) |
+| A re-run, its first run | 82 s | 75 s | | |
+| A re-run, later runs | 1 s (1-2) | 2 s (1-2) | 224 s (192-278) | 250 s (221-340) |
+
+A re-run's first run is one run, made on the self-hosted side only: the run of that commit that the
+later rounds can replay.
 
 - **Re-runs are nearly free once the cache is warm**: every step replays from the step cache, and
   a job whose steps all replay never takes the cargo cache, so it stays a 1-2 s replay. A hosted
@@ -112,9 +117,6 @@ rounds:
   workspace. A `target/` over `RUNNER_CARGO_TARGET_CACHE_MAX_MB` (4096 by default) at a job's end
   is emptied, and the next job rebuilds it. Each repository has 4 slots, so a job that finds all
   of them held by jobs running at the same time builds without the cache.
-
-What was timed (the whole job, or from the push to its end) and the rounds' medians are not
-recorded.
 
 ## How many jobs a Pi can run at once
 
@@ -133,6 +135,65 @@ mix of `zig build test` and `uv sync`, stopped when the Pi fell under 1.5 GB ava
   (#361; docs/native-backend.md, P4).
 
 ## Against GitHub's hosted runner
+
+*2026-12-14, zig-runner v1.0.0, native.* This repository's CI test steps (checkout, Install Zig,
+`zig fmt --check`, the tests) with runner-bench's `vs-hosted.sh`, on three machines, each against
+GitHub's hosted runner of its architecture: kingfisher (Xeon E5-2697 v4, 32 threads) and the
+cowbird VM (6 vCPU) against `ubuntu-latest`, razorbill (4 cores) against `ubuntu-24.04-arm`. Both
+hosted runners reported 2 CPUs, and `ubuntu-latest` was Ubuntu 26.04. Each scenario is 5 rounds,
+the two sides alternating, one job at a time on each. Medians of the job's time from GitHub's API,
+started to completed; every job passed.
+
+- **Cold:** `zig build test` on both sides with Zig's caches empty (throwaway directories), at one
+  commit of main.
+- **A new commit:** a different commit of main each round, each side as its CI runs it: the hosted
+  runner calls the compiler directly (`zig-test.sh`), zig-runner runs `zig build test` with the
+  caches earlier jobs left. So it is not the same command on both sides.
+- **The same commit again:** the cold scenario's commit, after one unmeasured run of it on the
+  self-hosted side; zig-runner may replay its steps from the step cache.
+
+| | kingfisher | `ubuntu-latest` | cowbird VM | `ubuntu-latest` | razorbill | `ubuntu-24.04-arm` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Cold | 233 s | 275 s | 210 s | 325 s | 425 s | 353 s |
+| A new commit | 102 s | 229 s | 107 s | 257 s | 264 s | 255 s |
+| The same commit again | 1 s | 214 s | 1 s | 231 s | 2 s | 242 s |
+
+- **On the x86 machines zig-runner is faster in every scenario:** cold by 15% on kingfisher and
+  35% on the VM, a new commit 2.2 and 2.4 times, and the same commit again in 1 s, every step
+  replayed, against 214-231 s. kingfisher leads by less cold: a cold build leans on one core
+  (Zig's build runner, above), and kingfisher's cores are a 2016 Xeon's.
+- **On razorbill the Pi loses cold** (425 s against 353 s) **and is about even on a new commit**
+  (264 s against 255 s). The same commit again takes 2 s against 242 s.
+- **Not in the times:** the hosted queue. Its median was 2-5 s a session, except in kingfisher's
+  new-commit and same-commit sessions (86 s and 28 s) and cowbird's same-commit session (73 s);
+  one wait reached 322 s.
+
+The three machines' sessions ran at the same time, each with its own hosted runs. The cold rows of
+kingfisher and razorbill are from 05:17-06:23 UTC; the rest from 13:32-15:58 UTC. Razorbill's fifth
+cold round is missing from the harness's results file, as the session was stopped while it ran; its
+time (419 s) is from GitHub's API. The raw results are not committed.
+
+### On the same Pi, against actions/runner
+
+*2026-12-14, actions/runner 2.338.2.* The same scenarios on razorbill with six actions/runner
+services in place of zig-runner's bench pool, again against `ubuntu-24.04-arm`, in a session after
+zig-runner's (14:47-17:50 UTC). Medians of 5 rounds; one same-commit job of actions/runner failed in
+one of the suite's own tests (`test_shards`, whose leak check another test process on the machine
+can upset; other runs of the commit passed), so that median is of 4.
+
+| | zig-runner v1.0.0 | actions/runner 2.338.2 | `ubuntu-24.04-arm`, in each session |
+| --- | --- | --- | --- |
+| Cold | 425 s | 476 s | 353 s, 365 s |
+| A new commit | 264 s | 284 s | 255 s, 243 s |
+| The same commit again | 2 s | 244 s | 242 s, 290 s |
+
+On the same hardware zig-runner is 11% faster cold and 7% faster on a new commit, and replays the
+same commit in 2 s where actions/runner runs every step again. Both runners on the Pi trail the
+hosted runner cold, so that gap is the hardware's. actions/runner's new-commit rounds ranged from
+240 s to 496 s (its first). The two sessions ran hours apart, and the hosted
+runner's medians moved between them (353 s and 365 s cold).
+
+### Earlier: a laptop, on Dagger
 
 *2026-10-31, main after v0.19.0, Dagger.* This repository's CI test steps, alternately on GitHub's
 `ubuntu-latest` (4 vCPUs) and on zig-runner on a laptop (Ryzen 5 PRO 4650U, 12 threads, 30 GB,
