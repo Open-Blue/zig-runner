@@ -42,10 +42,10 @@ pool takes the jobs it can run off that queue:
 
 | Job | Where |
 | --- | --- |
-| `ci`'s Tests (x86_64), Release builds; `release`'s Binaries (check), Binaries (same as zig build) | the pool, x86_64 |
+| `ci`'s Tests (x86_64), Release builds, Database tests; `release`'s Binaries (check), Binaries (same as zig build) | the pool, x86_64 |
 | `ci`'s Tests (arm64), Release builds (arm64) | the pool, arm64 |
 | `ci`'s Tests (x86_64, cold) and Tests (arm64, cold), the merge queue only | GitHub's runners, cold, so a build that works only warm, or only on the pool, still fails before `main`, and the rootless native tests run on every merge |
-| Native tests as root, End to end, Live gitea and forgejo, Database tests, Workflows, `release`'s Image | GitHub's runner (docs/CI.md, "Where jobs run", says why each) |
+| Native tests as root, End to end, Live gitea and forgejo, Workflows, `release`'s Image | GitHub's runner (docs/CI.md, "Where jobs run", says why each) |
 
 On the pool, a Tests job runs `zig build test` (`.github/scripts/self-hosted-test.sh`), as prod
 does. The native backend's own tests skip there, since a native step cannot make sandboxes of its
@@ -71,7 +71,8 @@ gh variable delete PREPROD_POOL
 
 Every one sets `RUNNER_TRUSTED_EVENTS=pull_request,merge_group` and `RUNNER_REFUSE_FORKS=true`
 (`deploy/runner.preprod.env.example`). `root` is for jobs that need a root runner (`services:`,
-`ports:`); none of the jobs above asks for it yet. To set one up:
+`ports:`); none of the jobs above asks for it yet. Database tests has a `services:` database, which
+a rootless runner refuses: it is x86_64 only, and every x86_64 machine above is root. To set one up:
 
 1. Install the binary as in "Updating".
 2. Write its env file from `deploy/runner.preprod.env.example`: the labels, count and trusted refs
@@ -102,7 +103,23 @@ Every one sets `RUNNER_TRUSTED_EVENTS=pull_request,merge_group` and `RUNNER_REFU
    (or `systemd-run --user --scope -p Delegate=yes`), and a store of its own
    (`RUNNER_NATIVE_STORE`), not prod's. A rootless runner runs only the jobs it vouches for, so its
    trusted refs are named rather than `*`, and its jobs share the `repo` volumes of that store.
-5. Check its first log lines: `trusting every ref (RUNNER_TRUSTED_REFS=*) and events
+5. On x86_64, `vm.mmap_rnd_bits=28`, for Database tests' ThreadSanitizer. Ubuntu's 32 bits of
+   address-space randomness leave its runtime no room for its shadow memory, so it turns ASLR off
+   with `personality(ADDR_NO_RANDOMIZE)` and executes itself again; the step's seccomp filter
+   refuses that `personality`, as Docker's does, and the tests die at start with "FATAL:
+   ThreadSanitizer: encountered an incompatible memory layout but was unable to disable ASLR".
+   28 is the upstream kernel's default for x86_64 and what GitHub's analysis jobs set
+   (`mmap-rnd-bits.sh`); the sysctl is the whole machine's, so it lowers every process's
+   randomness there, which is why it is a setting made by hand on the pool's own machines and not
+   by a job. Never loosen the seccomp filter instead.
+
+   ```sh
+   echo 'vm.mmap_rnd_bits = 28' | sudo tee /etc/sysctl.d/60-zig-runner-tsan.conf
+   sudo sysctl --system && sudo cat /proc/sys/vm/mmap_rnd_bits   # 28
+   ```
+
+   On the pool's machines only, kingfisher, zr-test and zr-test2 today: not zr-qa, nor prod.
+6. Check its first log lines: `trusting every ref (RUNNER_TRUSTED_REFS=*) and events
    pull_request,merge_group` (razorbill: its refs) and `refusing every fork's pull request and
    workflow_run (RUNNER_REFUSE_FORKS)`.
 

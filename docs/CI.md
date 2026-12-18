@@ -31,12 +31,12 @@ QA ring", below).
 | Tests (x86_64), Tests (arm64) | yes | `zig build test` in a native step, as on prod; the native backend's own tests skip there (a step cannot make sandboxes), and run in Native tests as root and the cold lane. Tests (arm64) runs on 16 KiB pages there, as prod. |
 | Release builds, Release builds (arm64), Binaries (check), Binaries (same as zig build) | yes | Zig cross-compiles, checksec and an artifact: nothing a native step lacks. |
 | Changes (`ci` and `release`) | yes | a git diff (`changes.sh`) that every other job waits for: on the pool it starts at once, where a hosted runner kept the whole run waiting for minutes. A fetch or diff that fails there runs everything, so the move can only cost time. |
+| Database tests | yes | TimescaleDB is the job's service container (`services:` are native on the pool's root runners), its TLS set up over SQL once it is healthy (`ci-database.sh tls`), so no step needs Docker; on GitHub's runner too, about 25 s before the first step there. ThreadSanitizer needs the pool's hosts at `vm.mmap_rnd_bits=28` ([OPERATIONS.md](OPERATIONS.md), "The pre-prod pool"): with Ubuntu's 32 its runtime turns ASLR off with `personality`, which the step's seccomp filter refuses. |
 | Tests (x86_64, cold) | no | the merge queue's second Tests (x86_64), on purpose cold and hosted: a build that works only with a warm cache, or only on the pool, fails here, and the rootless native tests, the overlayfs pass and the full-disk test run on every merge. |
 | Tests (arm64, cold) | no | the same for Tests (arm64), on GitHub's arm64 runner: the rootless native tests, the image preflight and the 4 KiB page check, as before the pool. |
 | Native tests as root (×4) | no | they make sandboxes (namespaces, mounts, nftables, cgroups) as root; a native step has Docker's seccomp and no host root. |
 | End to end | no | it runs the runner as root with sudo and needs Docker (`docker export`) and the `e2e` environment's secret, which no pool job gets. |
 | Live gitea, Live forgejo | no | the runner in a `docker run --privileged` container, which a job's Docker API refuses. |
-| Database tests | no | `ci-database.sh` runs TimescaleDB with `docker run -v` and `docker exec`, which the Docker API does not serve yet; ThreadSanitizer also re-executes itself with ASLR off, a `personality` the step's seccomp filter does not allow. A `services:` database on a root runner (`root`) would move it. |
 | Workflows | no | light, and its tools (Go, Docker for some linters) are the hosted image's. |
 | `release`'s Image | no | buildx with a BuildKit container and Trivy with the Docker socket (the Docker API's stage 5, BuildKit, is not done). |
 

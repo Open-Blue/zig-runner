@@ -9,8 +9,10 @@
 #
 #   pg-tls-fixture.sh DIR
 #
-# Mounted by ci-database.sh at /docker-entrypoint-initdb.d for the Database tests job; used the
-# same way by hand.
+# ci-database.sh starts a container with the directory at /pg-tls and init.sh at
+# /docker-entrypoint-initdb.d (`start`), or, for a database it cannot mount files into (CI's
+# service container), copies them in over SQL and runs init.sh there (`tls`). Used the same way by
+# hand.
 set -euo pipefail
 dir=$(realpath -m "${1:?usage: pg-tls-fixture.sh DIR}")
 mkdir -p "$dir"
@@ -57,13 +59,13 @@ openssl x509 -req -in ca-leaf.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial -
 rm -f ca-leaf.csr ca-leaf.ext
 chmod 644 ./*.pem
 
-# For the container: the files go into PGDATA (the key must be the server's own, mode 0600), the
+# For the container: the files (in /pg-tls, or PG_TLS_SRC) go into PGDATA (the key must be the server's own, mode 0600), the
 # server turns TLS on and asks every client for a certificate it checks against the CA, and the two
 # users may only come in by their certificates. The others keep their passwords, over TLS or not.
 cat >init.sh <<'INIT'
 #!/usr/bin/env bash
 set -euo pipefail
-src=/pg-tls
+src=${PG_TLS_SRC:-/pg-tls}
 cp "$src/ca.pem" "$src/server.pem" "$src/server-key.pem" "$PGDATA/"
 chmod 600 "$PGDATA/server-key.pem"
 cat >>"$PGDATA/postgresql.conf" <<CONF

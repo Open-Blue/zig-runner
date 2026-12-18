@@ -237,22 +237,41 @@ jobs:
 
   # The database tests, which skip themselves without a database: here against TimescaleDB, as
   # deployments use, and required to run (ZIG_TEST_REQUIRE_DB), so this job cannot pass by skipping
-  # them. On GitHub's runner. Every test runs here, so here they run under ThreadSanitizer, which
-  # fails them on a data race. The database is started by a step, not as a service container, which
-  # GitHub would start (about 25 s) before the first step: so it comes up while the tests compile,
-  # and is waited for just before they run (ci-database.sh). One job: its tests take about 45 s under
-  # ThreadSanitizer since the single-threaded exhaustive ones are left to the Tests jobs
-  # (test_shards.zig), and compiling them about 115 s, which parts each paid again (three parts
-  # took three runners and about 345 runner-seconds for what one does in about 160, still shorter
-  # than the longest root part).
+  # them. Every test runs here, so here they run under ThreadSanitizer, which fails them on a data
+  # race. One job: its tests take about 45 s under ThreadSanitizer since the single-threaded
+  # exhaustive ones are left to the Tests jobs (test_shards.zig), and compiling them about 115 s,
+  # which parts each paid again (three parts took three runners and about 345 runner-seconds for
+  # what one does in about 160, still shorter than the longest root part).
+  #
+  # On the pre-prod pool, as Release builds (docs/CI.md, "Where jobs run"): a native step has no
+  # Docker, so the database is a service container, on GitHub's runner too, where it costs about
+  # 25 s before the first step (GitHub starts services first; native refuses a service whose image
+  # is an expression, so it cannot be there on one runner only). Its TLS is set up over SQL once it
+  # is healthy (ci-database.sh tls). ThreadSanitizer needs the pool's hosts at vm.mmap_rnd_bits=28
+  # (docs/OPERATIONS.md, "The pre-prod pool"): with more, its runtime turns ASLR off to place its
+  # shadow memory, a `personality` the step's seccomp filter refuses, and the tests die at start.
   database:
     name: Database tests
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
-    runs-on: ubuntu-26.04
+    runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
     timeout-minutes: 20
     permissions:
       contents: read # to check out the code
+    # The image is ci-database.sh's, pinned by digest (change both together). Healthy, so ready for
+    # the first step, once it answers over TCP: during its first start the image runs a temporary
+    # server for its init scripts that listens on the socket only, and is not yet the database.
+    services:
+      tsdb:
+        image: timescale/timescaledb:latest-pg17@sha256:b56a3f51991df1f79d0c1a0841cad5c5fa8058fdd6a3ee6886394a6d4c174538
+        env:
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: tsdb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -q -h 127.0.0.1 -U postgres"
+          --health-interval 2s --health-timeout 5s --health-retries 90
     env:
       PGHOST: 127.0.0.1
       PGPORT: "5432"
@@ -262,19 +281,19 @@ jobs:
       PGSSLMODE: disable
       ZIG_TEST_REQUIRE_DB: "1"
       ZIG_TEST_SANITIZE_THREAD: "1"
-      ZIG_TEST_WAIT_FOR_DB: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       # What this image gives the job, as facts in its log, and a failure naming a missing tool
-      # (image-preflight.sh), not a test that blames itself.
+      # (image-preflight.sh), not a test that blames itself: the database's set-up needs these, on
+      # GitHub's image and on the default job image the pool's steps run in.
       - name: Runner image preflight
-        run: .github/scripts/image-preflight.sh docker
+        run: .github/scripts/image-preflight.sh psql pg_isready openssl
 
-      - name: Start the database
-        run: .github/scripts/ci-database.sh start
+      - name: The database's TLS
+        run: .github/scripts/ci-database.sh tls
 
       - name: Install Zig
         run: .github/scripts/install-zig.sh
@@ -282,6 +301,7 @@ jobs:
       # The Rust toolchain and the network library's build outputs, restored from the last run
       # with the same inputs and saved after this one (.github/actions/rust-cache); a miss builds as before.
       - name: Rust build cache
+        if: runner.environment == 'github-hosted'
         uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
         with:
           name: database
@@ -291,7 +311,10 @@ jobs:
       # with failing cc, ld and ar on PATH (a pull request only: it is a cold build, about a minute
       # and a half with the stable Rust's install, and the cache above holds what the next step needs).
       # Only when the Rust build's own inputs change: those alone could bring the image's C
-      # toolchain back, and the check is a cold build (about a minute of runner time).
+      # toolchain back, and the check is a cold build (about a minute of runner time). On the pool
+      # too, which takes this repository's own pull requests (only a fork's stay on GitHub's
+      # runner): the check needs nothing of GitHub's image, and the default job image there has a
+      # C toolchain (build-essential) for the shims to stand in front of.
       - name: Rust builds without the image's C toolchain
         if: github.event_name == 'pull_request'
         env:
@@ -318,7 +341,8 @@ jobs:
         run: .github/scripts/cargo-test.sh tsan
 
       # Without `zig build`, whose first step here would be compiling Zig's build system (about
-      # 100 s): this job's cache always starts empty (zig-test.sh).
+      # 100 s): on GitHub's runner this job's cache always starts empty (zig-test.sh). The pool keeps
+      # Zig's cache in a volume, so there it is only the shorter way.
       - name: Test, with the database
         run: .github/scripts/zig-test.sh
 
