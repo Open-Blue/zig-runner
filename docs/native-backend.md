@@ -774,8 +774,9 @@ tags, submodules or LFS content, as with actions/checkout without git.
   `--push` (the session's credentials), `--iidfile` and
   `--metadata-file` work, with a `mode=min` or `mode=max` SLSA provenance (max with the Dockerfile
   and the builder's plan, never an LLB the runner did not make): pushed as an attestation manifest
-  in an image index, as Docker does. What it cannot honour (SBOMs, cache import and export,
-  `--pull`, other exporters and platforms, ...) fails the build naming it. A `docker-container` builder
+  in an image index, as Docker does. A `type=gha` cache (`--cache-from`, `--cache-to`) is the
+  layer store, in the job's trust scope. What it cannot honour (SBOMs, other caches, `--pull`,
+  other exporters and platforms, ...) fails the build naming it. A `docker-container` builder
   (`setup-buildx-action`'s default) is stood in for: no container runs, and its builds are the
   runner's, as on the `docker` driver. See [docs/docker-api.md](docker-api.md), stages 5 and 5b.
 - **A build runs during the step that asked for it**, on the API's thread, while the job thread
