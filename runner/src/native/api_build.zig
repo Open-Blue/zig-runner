@@ -116,6 +116,7 @@ pub const Builds = struct {
         for (req.args, args) |from, *to| to.* = .{ .name = from.name, .value = from.value };
         var out: Said = .{ .progress = progress };
         var materials: std.ArrayList(docker_images.Material) = .empty;
+        var plan: ?dockerfile.Plan = null;
         const built = try docker_action.buildImageWith(b, .{
             .dir = req.context,
             .context = "",
@@ -131,6 +132,7 @@ pub const Builds = struct {
             },
             .dockerfile_text = req.dockerfile_text,
             .materials = &materials,
+            .plan = if (req.plan != null) &plan else null,
             .api = .{
                 .running = &x.running,
                 .binds = try bindsOf(a, b),
@@ -149,11 +151,76 @@ pub const Builds = struct {
                 const ms = try a.alloc(docker_images.Material, materials.items.len);
                 for (materials.items, ms) |m, *o| o.* = .{ .ref = try a.dupe(u8, m.ref), .digest = try a.dupe(u8, m.digest) };
                 image.materials = ms;
+                if (req.plan) |dest| if (plan) |p| {
+                    dest.* = try stagesOf(a, p);
+                };
                 break :blk image;
             } },
         };
     }
 };
+
+/// The stages the image needs and their steps that make a layer, copied out of the build's arena
+/// in the builder's terms (`docker_api.BuildStage`).
+fn stagesOf(a: Allocator, p: dockerfile.Plan) ![]const docker_api.BuildStage {
+    var out: std.ArrayList(docker_api.BuildStage) = .empty;
+    for (p.stages, 0..) |st, i| {
+        if (!st.needed) continue;
+        var steps: std.ArrayList(docker_api.BuildStep) = .empty;
+        for (st.steps) |step| {
+            const op: docker_api.BuildStep.Op = switch (step.op) {
+                .none => continue,
+                .run => |r| .{ .run = .{
+                    .args = try dupeAll(a, r.argv),
+                    .env = try dupeAll(a, r.env),
+                    .workdir = try a.dupe(u8, r.workdir),
+                    .user = try a.dupe(u8, r.user),
+                    .cache_targets = targets: {
+                        const ts = try a.alloc([]const u8, r.mounts.len);
+                        for (r.mounts, ts) |m, *t| t.* = try a.dupe(u8, m.target);
+                        break :targets ts;
+                    },
+                } },
+                .copy => |c| .{ .copy = .{
+                    .from = switch (c.from) {
+                        .context => .context,
+                        .stage => |n| .{ .stage = n },
+                        .rootfs => .image,
+                    },
+                    .sources = sources: {
+                        const ss = try a.alloc(docker_api.BuildStep.Source, c.sources.len);
+                        for (c.sources, ss) |src, *o| o.* = switch (src) {
+                            .path => |path| .{ .path = try a.dupe(u8, path) },
+                            .inline_file => |f| .{ .heredoc = try a.dupe(u8, f.name) },
+                            .url => |u| .{ .url = try a.dupe(u8, u.url) },
+                        };
+                        break :sources ss;
+                    },
+                    .dest = try a.dupe(u8, c.dest),
+                    .chown = try a.dupe(u8, c.chown),
+                    .chmod = c.chmod,
+                    .unpack = c.unpack,
+                } },
+                .mkdir => |m| .{ .workdir = .{
+                    .path = try a.dupe(u8, m.path),
+                    .user = try a.dupe(u8, m.user),
+                } },
+            };
+            try steps.append(a, .{ .line = step.line, .key = try a.dupe(u8, &step.key), .op = op });
+        }
+        try out.append(a, .{
+            .index = i,
+            .name = try a.dupe(u8, st.name),
+            .base = switch (st.base) {
+                .image => |im| .{ .image = try a.dupe(u8, im.ref) },
+                .stage => |n| .{ .stage = n },
+                .scratch => .scratch,
+            },
+            .steps = steps.items,
+        });
+    }
+    return out.items;
+}
 
 /// A RUN's output, and its announcement, as the build's progress.
 const Said = struct {
@@ -286,4 +353,70 @@ test "a build asked for while no sandbox runs is refused, and close waits for th
     t.join();
     try std.testing.expectEqual(null, x.enter());
     try std.testing.expect(x.running.wasStopped(x.io));
+}
+
+test "an API build's plan, for a mode=max provenance: the stages the image needs, their base and the steps that make a layer" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const k: [64]u8 = @splat('7');
+    const p: dockerfile.Plan = .{ .final = 2, .stages = &.{
+        .{ .name = "build", .base = .{ .image = .{ .ref = "golang:1.25", .layers = &.{"/store/l1"} } }, .steps = &.{
+            .{ .key = k, .line = 3, .op = .{ .mkdir = .{ .path = "/src", .user = "" } } },
+            .{ .key = k, .line = 4, .op = .none },
+            .{ .key = k, .line = 5, .op = .{ .run = .{
+                .argv = &.{ "/bin/sh", "-c", "go build" },
+                .env = &.{"GO=1"},
+                .workdir = "/src",
+                .user = "",
+                .mounts = &.{.{ .id = "go", .target = "/root/.cache" }},
+            } } },
+        }, .config = .{ .rootfs = "" }, .key = k, .shell = &.{}, .needed = true },
+        .{
+            .name = "test",
+            .base = .{ .stage = 0 },
+            .steps = &.{},
+            .config = .{ .rootfs = "" },
+            .key = k,
+            .shell = &.{},
+            .needed = false,
+        },
+        .{ .name = "", .base = .scratch, .steps = &.{
+            .{ .key = k, .line = 9, .op = .{ .copy = .{
+                .from = .{ .stage = 0 },
+                .sources = &.{ .{ .path = "/out/app" }, .{ .inline_file = .{ .name = "conf", .content = "x" } } },
+                .dest = "/usr/bin/",
+                .chown = "1000",
+                .chmod = 0o755,
+            } } },
+            .{ .key = k, .line = 10, .op = .{ .copy = .{
+                .from = .{ .rootfs = &.{"/store/l2"} },
+                .sources = &.{.{ .path = "/bin/sh" }},
+                .dest = "/bin/sh",
+                .chown = "",
+                .chmod = null,
+            } } },
+        }, .config = .{ .rootfs = "" }, .key = k, .shell = &.{}, .needed = true },
+    } };
+    const got = try stagesOf(arena, p);
+    // The stage nothing needs is not built, and is not said.
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqual(@as(usize, 2), got[1].index);
+    try std.testing.expectEqualStrings("golang:1.25", got[0].base.image);
+    try std.testing.expect(got[1].base == .scratch);
+    // A step with no layer (`ENV`, `ARG`, ...) is not one.
+    try std.testing.expectEqual(@as(usize, 2), got[0].steps.len);
+    try std.testing.expectEqualStrings("/src", got[0].steps[0].op.workdir.path);
+    const run = got[0].steps[1].op.run;
+    try std.testing.expectEqual(@as(u32, 5), got[0].steps[1].line);
+    try std.testing.expectEqualStrings(&k, got[0].steps[1].key);
+    try std.testing.expectEqualStrings("go build", run.args[2]);
+    try std.testing.expectEqualStrings("/root/.cache", run.cache_targets[0]);
+    const copy = got[1].steps[0].op.copy;
+    try std.testing.expectEqual(@as(u32, 0), copy.from.stage);
+    try std.testing.expectEqualStrings("/out/app", copy.sources[0].path);
+    try std.testing.expectEqualStrings("conf", copy.sources[1].heredoc);
+    try std.testing.expectEqual(@as(?u32, 0o755), copy.chmod);
+    // An image's files are its layers to the builder: the image is among the materials.
+    try std.testing.expect(got[1].steps[1].op.copy.from == .image);
 }

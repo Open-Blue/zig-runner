@@ -464,6 +464,44 @@ session without its uuid header gets a 400.
   build's id and times. Build args appear in it, as they do in Docker's; secrets never do (none
   reach the runner). A test compares it, field for field, with the real daemon's for the same
   build (`testdata/buildkit/provenance-docker-29.1.3.json`).
+  - **`mode=max`**, which build-push-action asks for on a public repository. Docker 29.1.3's
+    BuildKit (v0.26.2) adds to min's a `buildConfig` (the build's LLB: each op, its inputs, and a
+    digest mapping) and, under `metadata`'s `https://mobyproject.org/buildkit@v1#metadata`, the
+    Dockerfile (`source.infos`: its name, language and bytes, and the LLB that loaded it), the
+    Dockerfile lines of each LLB step (`source.locations`) and the layers of each step's result
+    (`layers`); the build history also gives the machine's load (`sysUsage`), which the pushed
+    attestation does not have. Captured from a push to a local registry:
+    `testdata/buildkit/provenance-max-docker-29.1.3.json`.
+  - The runner writes what it did of that: min's fields, the Dockerfile under BuildKit's key
+    (`source.infos`, the same name, language and bytes as BuildKit's), and the builder's plan under
+    a key of its own, `https://github.com/Open-Blue/zig-runner#metadata`: each stage the image
+    needs (its index, name and base: an image as the `FROM` named it, an earlier stage, or
+    scratch) and each step that makes a layer: its line, its layer's key in the runner's store (a
+    digest of the key before it, the instruction as evaluated, and what it reads: the files a
+    `COPY` takes, the env a `RUN` sees), and what it does (a `RUN`'s argv, env, working directory,
+    user and cache mounts; a `COPY`'s or `ADD`'s source, paths, destination, owner and mode; a
+    `WORKDIR`'s directory).
+  - **No `buildConfig`.** In SLSA v0.2 its form is the `buildType`'s, and BuildKit's is LLB. The
+    runner never makes LLB, and an LLB of its own making would claim a build that did not happen,
+    so the field is left out, as are `source.locations` and `layers`, whose keys name LLB steps,
+    and the LLB in `source.infos`. Every one of these is optional (`omitempty`) in BuildKit's own
+    types, so what is there under BuildKit's names means what it means in BuildKit's. Layer
+    descriptors are not given in the runner's terms either: a layer has its registry digest only
+    when it is pushed, after the predicate is made. `sysUsage` is not given.
+  - **`buildType` stays `https://mobyproject.org/buildkit@v1`.** It names the interface the
+    predicate describes, and the runner serves that interface: buildx asked BuildKit's gateway for
+    the `dockerfile.v0` frontend with these arguments and locals, and that is what `invocation`
+    records, as tools that read BuildKit's predicates (buildx's own among them) take it by that
+    type. A type of the runner's own would leave those fields unread by them while saying nothing
+    truer about them. What is different, the builder, is said by the runner's key being there and
+    BuildKit's LLB not.
+  - `metadata.completeness` is BuildKit's for max too: `parameters` and `environment` true (the
+    invocation holds every frontend argument the build was given; the environment is the
+    platform), `materials` false (the base images are there, the context's files are not, as in
+    BuildKit's). `reproducible` is false.
+  - buildx's `--metadata-file` with `BUILDX_METADATA_PROVENANCE=max` writes what its own types
+    hold: the Dockerfile under BuildKit's key, not the runner's plan. The pushed attestation has
+    all of it.
   - On a push, the tag names an OCI image index: the image's manifest and an attestation manifest
     (platform `unknown/unknown`, one in-toto statement layer, the annotations
     `vnd.docker.reference.digest` and `vnd.docker.reference.type: attestation-manifest`), as
@@ -477,9 +515,8 @@ session without its uuid header gets a 400.
 **Carried out or refused.** What the runner cannot honour fails the build with a gRPC error
 naming it, at once, never silently does less:
 
-- provenance `mode=max` (`build-push-action` asks for it for public repositories: set
-  `provenance: mode=min` or `false`), provenance versions other than v0.2, SBOMs and other
-  attestations;
+- provenance modes other than `min` and `max`, provenance versions other than v0.2, SBOMs and
+  other attestations;
 - `--cache-from` and `--cache-to` (buildx itself drops `type=gha` and `type=s3` entries, since the
   runner does not advertise them), and `--no-cache-filter`;
 - `--pull`, a platform other than the machine's, several platforms, `--network` other than the

@@ -772,6 +772,9 @@ pub const BuildOptions = struct {
     /// Where the images the build starts from are recorded, as they are resolved (a provenance's
     /// materials), in the build's arena; null for none.
     materials: ?*std.ArrayList(docker_images.Material) = null,
+    /// Set to the build's plan once it is made, in the build's arena (a provenance's `mode=max`
+    /// says what was built from it, `api_build.zig`); null for none wanted.
+    plan: ?*?dockerfile.Plan = null,
     /// A build the job's Docker API asked for during a step (`api_build.zig`); null for a Docker
     /// action's, which the job thread runs between steps.
     api: ?Api = null,
@@ -819,6 +822,7 @@ pub fn buildImageWith(b: *Backend, bd: Build, o: BuildOptions) !Built {
         error.NoDockerfile => .{ .failed = "the action has no such Dockerfile" },
         else => e,
     };
+    if (o.plan) |out| out.* = p;
     // P2's layer store: published there, held for the job, evicted under its cap.
     const store: layers.Store = .{
         .dir = b.dir,
