@@ -51,7 +51,7 @@ fn serve(ca_out: &str) {
     lp.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
     let k = KeyPair::generate().unwrap();
     let cert = lp.signed_by(&k, &issuer).unwrap();
-    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let cfg = rustls::ServerConfig::builder_with_provider(zr_net::tls::provider())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()

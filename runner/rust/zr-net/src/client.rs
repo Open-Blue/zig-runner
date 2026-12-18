@@ -497,7 +497,7 @@ impl Client {
     fn tls_config(&self) -> Result<Arc<rustls::ClientConfig>, Fail> {
         let roots = if self.settings.roots_pem.is_empty() { roots::native() } else { roots::from_pem(&self.settings.roots_pem) }
             .map_err(|m| (Code::Config, m))?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| (Code::Config, e.to_string()))?
@@ -986,7 +986,7 @@ mod tests {
         lp.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         let k = KeyPair::generate().unwrap();
         let cert = lp.signed_by(&k, &issuer).unwrap();
-        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let cfg = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
