@@ -811,6 +811,17 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
     if (spec.container == null) for (spec.container_opts.tmpfs) |t| mountTmpfs(arena, root, t);
     var secrets = false;
     for (spec.files) |f| secrets = secrets or !f.keep;
+    // This process's own fds in /proc while /proc is still the host's: the step's `pivot_root`
+    // moves the helper's root with its PID 1's, and after it the helper's `/proc` is the step's,
+    // a procfs of the step's PID namespace, where the helper is no process and `/proc/self` is
+    // not there. A secret file's bind is unmounted through them (`unbindIn`).
+    const own_fds: linux.fd_t = if (secrets) blk: {
+        const dir: linux.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true };
+        const rc = linux.open("/proc/self/fd", dir, 0);
+        check("open the helper's /proc/self/fd", rc);
+        const ebadf: u32 = 9;
+        break :blk std.math.cast(linux.fd_t, rc) orelse fatal("open the helper's /proc/self/fd", ebadf);
+    } else -1;
     if (secrets) check("mount the tmpfs for secret files", linux.mount(
         "tmpfs",
         secrets_dir,
@@ -858,10 +869,7 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
         superviseStep(@intCast(pid), spec.container != null or spec.docker != null, early);
     for (spec.files) |f| if (!f.keep) {
         // Its bind first: a mount point cannot be removed in the namespace it is mounted in.
-        if (targetIn(arena, root, f.path, false)) |fd| {
-            _ = linux.umount2(procFd(arena, fd), linux.MNT.DETACH);
-            _ = linux.close(fd);
-        }
+        unbindIn(arena, root, own_fds, f.path);
         unlinkAt(arena, root, f.path);
     };
     if (linux.W.IFEXITED(st)) return linux.W.EXITSTATUS(st);
@@ -2530,6 +2538,23 @@ fn bindSecretIn(arena: Allocator, root: linux.fd_t, f: Spec.File, i: usize) void
     defer _ = linux.close(at);
     const rc = linux.mount(held, procFd(arena, at), null, linux.MS.BIND, 0);
     check("bind a secret file for the step", rc);
+}
+
+/// The bind at `path` under `root` (a secret file's) unmounted, reached through `own_fds` (this
+/// process's /proc/self/fd, opened before the step's `pivot_root` made `/proc` the step's):
+/// umount2 has no `*at` form, so the fd's magic link is named relative to that directory, and
+/// the working directory put back after.
+fn unbindIn(arena: Allocator, root: linux.fd_t, own_fds: linux.fd_t, path: []const u8) void {
+    const fd = targetIn(arena, root, path, false) orelse return;
+    defer _ = linux.close(fd);
+    const dir: linux.O = .{ .ACCMODE = .RDONLY, .PATH = true, .DIRECTORY = true, .CLOEXEC = true };
+    // An error is past any fd's number: no fd, and nothing unmounted.
+    const here = std.math.cast(linux.fd_t, linux.open(".", dir, 0)) orelse return;
+    defer _ = linux.close(here);
+    if (linux.errno(linux.fchdir(own_fds)) != .SUCCESS) return;
+    const name = std.fmt.allocPrint(arena, "{d}", .{fd}) catch oom();
+    _ = linux.umount2(z(arena, name), linux.MNT.DETACH);
+    check("return to the helper's working directory", linux.fchdir(here));
 }
 
 /// Opens `path` in the overlay for writing, made if missing (emptied when `truncate`), its
