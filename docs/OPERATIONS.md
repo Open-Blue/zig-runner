@@ -400,26 +400,50 @@ every check whatever came before:
 |---|---|
 | `settings` | (a bad setting stops the check before the rest, with exit 1, as it stops the runner) |
 | `kernel` | Linux is older than 5.19 |
-| `user` | the runner is not root and `RUNNER_NATIVE_ROOTLESS=1` is not set; rootless is a `warn` |
+| `user` | the runner is not root and `RUNNER_NATIVE_ROOTLESS=1` is not set; rootless is unsafe (`rootless`) |
 | `job-ids` | the jobs' ids (`RUNNER_NATIVE_SUBID_BASE`) overlap a user, a group or a subordinate range |
 | `subnet` | `RUNNER_NATIVE_SUBNET` overlaps one of the host's networks |
 | `route` | the host has no default route for the jobs' traffic |
 | `forwarding` | never: off, the runner turns IPv4 forwarding on when it starts, host-wide |
-| `forward-policy` | the host's FORWARD policy is ACCEPT, or it has none: with forwarding on it routes for its neighbours |
-| `iptables-legacy` | never: legacy filter tables are a `warn`, since their policy is not read |
+| `forward-policy` | unsafe (`forward-policy`): the host's FORWARD policy is ACCEPT, or it has none |
+| `iptables-legacy` | unsafe (`iptables-legacy`): the host has an iptables-legacy filter table |
 | `nftables` | nftables does not answer a read |
-| `cgroups` | there is no cgroup v2, or a root runner's jobs' cgroup parent cannot be made; `RUNNER_NATIVE_CGROUP=none`, a rootless runner with no cgroup delegated, or a limit set to 0 is a `warn` |
+| `cgroups` | there is no cgroup v2, or a root runner's jobs' cgroup parent cannot be made; unsafe (`cgroups`): jobs with no limits |
 | `store` | the store's place is unsafe (a directory above it another user can replace), it cannot be made, it is on overlayfs, or a rootless runner cannot make it its own |
-| `disk` | the store's caps and the floor (`RUNNER_NATIVE_STORE_MAX_MB`, `_VOLUMES_MAX_MB`, `_IMAGES_MAX_MB`, `RUNNER_NATIVE_MIN_FREE_PCT`) come to more than the filesystem, or, for a store not made yet, than is free on it; less than the floor is free already; or a cap of 0 with no floor leaves nothing bounding it. A cap of 0 with a floor is a `warn` |
+| `disk` | the store's caps and the floor (`RUNNER_NATIVE_STORE_MAX_MB`, `_VOLUMES_MAX_MB`, `_IMAGES_MAX_MB`, `RUNNER_NATIVE_MIN_FREE_PCT`) come to more than the filesystem, or, for a store not made yet, than is free on it; less than the floor is free already; or a cap of 0 with no floor leaves nothing bounding it. Unsafe (`disk-uncapped`): a cap of 0 bounded only by the floor |
 | `sandbox` | one step's sandbox, running `true`, cannot be made |
 | `apparmor` | a rootless runner's sandbox failed and Ubuntu restricts user namespaces (the line says how to install the runner's profile) |
 | `rootfs` | `RUNNER_NATIVE_ROOTFS` is set and cannot be read |
 | `image` | (`--check=pull` only) the default image cannot be pulled, or a step cannot run in it |
 
-A `fail` is something that would fail every job or harm the host; a `warn` is a choice or a limit
-worth knowing that harms neither. The last line is `check: ready` (exit 0), `check: ready, N notes`
-(exit 0, warnings only), or `check: not ready, N failures` (exit 4, as the runner's own refusal to
-start). A bad setting exits 1, and an error of the check's own 5.
+A `fail` is something that would fail every job or harm the host. A finding that leaves the host
+or the jobs less protected or less bounded than the safe default is unsafe, and fails too, ending
+with the flag that accepts it. The operator accepts it by name with `--accept-unsafe=NAME`
+(comma-separated, or the flag given again; only with `--check`, and an unknown name is refused,
+listing the names). Accepted, its line is a `warn`, its text still said, ending `accepted with
+--accept-unsafe=NAME`, and it does not fail the check. Accepting a name the check does not find
+changes nothing.
+
+| name | the unsafe finding | why it is unsafe |
+|---|---|---|
+| `rootless` | a rootless runner (`RUNNER_NATIVE_ROOTLESS=1`) | steps share the host's network and have only one id mapped |
+| `forward-policy` | the host's FORWARD policy is ACCEPT, or it has no filter | with IPv4 forwarding on, as the runner leaves it, the host routes for its neighbours |
+| `iptables-legacy` | an iptables-legacy filter table | its policy is not read: a legacy DROP would cut the jobs' traffic, an ACCEPT route for the neighbours |
+| `cgroups` | `RUNNER_NATIVE_CGROUP=none`, a rootless runner with no cgroup delegated, or a job's limit set to 0 | jobs run with no memory or process limits (and jobs the runner does not vouch for are refused) |
+| `disk-uncapped` | `RUNNER_NATIVE_VOLUMES_MAX_MB` or `RUNNER_NATIVE_IMAGES_MAX_MB` is 0 | only the disk's floor bounds what the store takes |
+
+A rootless runner needs `--accept-unsafe=rootless` as well as `RUNNER_NATIVE_ROOTLESS=1`: the setting
+says what the runner does, and the flag is the operator acknowledging the check's finding. It
+usually needs `cgroups` too:
+
+```sh
+zig-runner --check --env-file="$HOME/.config/zig-runner.env" --accept-unsafe=rootless,cgroups
+```
+
+The last line is `check: ready` (exit 0), `check: ready, N unsafe accepted` (exit 0), or
+`check: not ready, N failures` (exit 4, as the runner's own refusal to start). A bad setting, an
+unknown name or `--accept-unsafe` without `--check` exits 1, and an error of the check's own 5. The
+runner itself refuses none of the unsafe findings: only the check is this strict.
 
 What it does instead of what the runner does when it starts:
 

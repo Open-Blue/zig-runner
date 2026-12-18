@@ -9,15 +9,18 @@
 //!
 //! One line per check on stdout, `ok`, `warn`, `fail` or `skip`, its name, and what it found; every
 //! check runs, whatever came before. A `fail` is something that would make a job fail or harm the
-//! host (a store over its disk, a host that routes for its neighbours); a `warn` is a choice or a
-//! limit worth knowing that harms neither. Then `check: ready` (exit 0), `check: ready, N notes`
-//! (exit 0, warnings only), or `check: not ready, N failures` (exit `Exit.native`). The runner's
-//! own start is unchanged: only the check is this strict.
+//! host (a store over its disk, a host that routes for its neighbours). A finding that is unsafe
+//! (`Config.Unsafe`: the host or the jobs less protected or less bounded than the safe default)
+//! fails too, unless the operator accepts it by name with `--accept-unsafe=NAME`: then it is a
+//! `warn`, its text still said (`judge`). Then `check: ready` (exit 0), `check: ready, N unsafe
+//! accepted` (exit 0), or `check: not ready, N failures` (exit `Exit.native`). The runner's own
+//! start is unchanged: only the check is this strict.
 
 const std = @import("std");
 const linux = std.os.linux;
 const Allocator = std.mem.Allocator;
 const Config = @import("config.zig").Config;
+const Unsafe = Config.Unsafe;
 const Exit = @import("loop.zig").Exit;
 const Backend = @import("native/Backend.zig");
 const Store = @import("native/Store.zig");
@@ -37,7 +40,24 @@ pub const Line = struct {
     verdict: Verdict,
     name: []const u8,
     detail: []const u8,
+    /// The finding is unsafe: its verdict is `judge`'s, from whether it was accepted.
+    unsafe: ?Unsafe = null,
 };
+
+/// An unsafe finding fails, saying the flag that accepts it; accepted, it is a warning, its text
+/// still said. Any other line is as found.
+pub fn judge(arena: Allocator, l: Line, accepted: std.EnumSet(Unsafe)) !Line {
+    const u = l.unsafe orelse return l;
+    var out = l;
+    if (accepted.contains(u)) {
+        out.verdict = .warn;
+        out.detail = try std.fmt.allocPrint(arena, "{s}; accepted with --accept-unsafe={t}", .{ l.detail, u });
+    } else {
+        out.verdict = .fail;
+        out.detail = try std.fmt.allocPrint(arena, "{s} (--accept-unsafe={t} accepts it)", .{ l.detail, u });
+    }
+    return out;
+}
 
 /// The machine checked, its lines written to `out` as they are found, then the summary. The exit
 /// code (`summarize`). `env_file` is the file the settings were read from too, if any.
@@ -50,13 +70,13 @@ pub fn run(
     out: *std.Io.Writer,
 ) !u8 {
     var lines: std.ArrayList(Line) = .empty;
-    const w: Writer = .{ .out = out, .lines = &lines, .arena = arena };
+    const w: Writer = .{ .out = out, .lines = &lines, .arena = arena, .accepted = cfg.accept_unsafe };
     const native = try Backend.settingsFor(arena, io, environ, cfg, true);
     const root = linux.geteuid() == 0;
 
     try w.add(.ok, "settings", try settingsLine(arena, cfg));
     try w.add(kernelVerdict(kernelRelease()), "kernel", try kernelLine(arena, kernelRelease()));
-    try w.add(userVerdict(native, root), "user", try userLine(arena, native, root));
+    try w.line(try userLine(arena, native, root));
     if (root) {
         try w.line(try idsLine(arena, io, native.subid_base));
         try w.line(try subnetLine(arena, io, native.subnet));
@@ -85,12 +105,14 @@ const Writer = struct {
     out: *std.Io.Writer,
     lines: *std.ArrayList(Line),
     arena: Allocator,
+    accepted: std.EnumSet(Unsafe),
 
     fn add(w: Writer, verdict: Verdict, name: []const u8, detail: []const u8) !void {
         try w.line(.{ .verdict = verdict, .name = name, .detail = detail });
     }
 
-    fn line(w: Writer, l: Line) !void {
+    fn line(w: Writer, found: Line) !void {
+        const l = try judge(w.arena, found, w.accepted);
         try w.lines.append(w.arena, l);
         try w.out.print("{s:<4} {s:<15} {s}\n", .{ @tagName(l.verdict), l.name, l.detail });
         try w.out.flush();
@@ -100,24 +122,25 @@ const Writer = struct {
 /// The verdict and exit code of a check's lines.
 pub const Summary = struct {
     failures: usize,
-    notes: usize,
+    /// Unsafe findings the operator accepted: every `warn` is one (`judge`).
+    accepted: usize,
     code: u8,
 
     pub fn write(s: Summary, out: *std.Io.Writer) !void {
         if (s.failures > 0) {
             try out.print("check: not ready, {d} failure{s}\n", .{ s.failures, plural(s.failures) });
-        } else if (s.notes > 0) {
-            try out.print("check: ready, {d} note{s}\n", .{ s.notes, plural(s.notes) });
+        } else if (s.accepted > 0) {
+            try out.print("check: ready, {d} unsafe accepted\n", .{s.accepted});
         } else try out.writeAll("check: ready\n");
         try out.flush();
     }
 };
 
 pub fn summarize(lines: []const Line) Summary {
-    var s: Summary = .{ .failures = 0, .notes = 0, .code = @backingInt(Exit.done) };
+    var s: Summary = .{ .failures = 0, .accepted = 0, .code = @backingInt(Exit.done) };
     for (lines) |l| switch (l.verdict) {
         .fail => s.failures += 1,
-        .warn => s.notes += 1,
+        .warn => s.accepted += 1,
         .ok, .skip => {},
     };
     if (s.failures > 0) s.code = @backingInt(Exit.native);
@@ -162,18 +185,15 @@ fn kernelLine(arena: Allocator, release: []const u8) ![]const u8 {
         "mounts of overlay's layers)", .{if (release.len > 0) release else "of a version not read"});
 }
 
-fn userVerdict(native: Backend.Config, root: bool) Verdict {
-    if (root) return .ok;
-    // Rootless steps are a choice with limits worth knowing; refused, every job fails.
-    return if (Backend.rootlessRefusal(native, linux.geteuid()) != null) .fail else .warn;
-}
-
-fn userLine(arena: Allocator, native: Backend.Config, root: bool) ![]const u8 {
-    if (root) return "root: each job gets ids, a network and a cgroup of its own";
-    if (Backend.rootlessRefusal(native, linux.geteuid())) |why| return why;
-    return std.fmt.allocPrint(arena, "rootless (uid {d}, RUNNER_NATIVE_ROOTLESS=1): only root " ++
-        "is mapped in a step, so apt's _apt, chown to other users and tar with owners fail, " ++
-        "and steps share the host's network", .{linux.geteuid()});
+fn userLine(arena: Allocator, native: Backend.Config, root: bool) !Line {
+    const name = "user";
+    if (root) return .{ .verdict = .ok, .name = name, .detail = "root: each job gets ids, a network and a cgroup of its own" };
+    // Refused, every job fails. Accepted by the setting, the steps are less isolated than a root
+    // runner's: the setting says what the runner does, the flag that the operator knows it.
+    if (Backend.rootlessRefusal(native, linux.geteuid())) |why| return .{ .verdict = .fail, .name = name, .detail = why };
+    return .{ .verdict = .fail, .name = name, .unsafe = .rootless, .detail = try std.fmt.allocPrint(arena, "rootless " ++
+        "(uid {d}, RUNNER_NATIVE_ROOTLESS=1): only root is mapped in a step, so apt's _apt, chown to " ++
+        "other users and tar with owners fail, and steps share the host's network", .{linux.geteuid()}) };
 }
 
 fn idsLine(arena: Allocator, io: std.Io, base: u32) !Line {
@@ -213,15 +233,13 @@ fn forwardLines(arena: Allocator, io: std.Io, w: Writer) !void {
     if (reading.why != null) {
         try w.add(.skip, "forward-policy", "not read: nftables did not answer (below)");
     } else if (found.policy_accepts) {
-        try w.add(.fail, "forward-policy", net.policy_accepts_why ++ ": `nft add table ip filter; " ++
-            "nft add chain ip filter FORWARD '{ type filter hook forward priority 0; policy drop; }'`" ++
-            ", or the firewall's own setting");
+        try w.line(.{ .verdict = .fail, .name = "forward-policy", .unsafe = .@"forward-policy", .detail = net.policy_accepts_why ++
+            ": `nft add table ip filter; nft add chain ip filter FORWARD '{ type filter hook forward " ++
+            "priority 0; policy drop; }'`, or the firewall's own setting" });
     } else try w.add(.ok, "forward-policy", "the host's FORWARD policy is DROP");
     // A legacy filter table may or may not drop the jobs' traffic: its policy is not read here.
-    try w.add(if (found.legacy_tables) .warn else .ok, "iptables-legacy", if (found.legacy_tables)
-        net.legacy_tables_why ++ "; `iptables-legacy -S FORWARD` shows its policy"
-    else
-        "no iptables-legacy filter table");
+    try w.line(if (found.legacy_tables) .{ .verdict = .fail, .name = "iptables-legacy", .unsafe = .@"iptables-legacy", .detail = net.legacy_tables_why ++
+        "; `iptables-legacy -S FORWARD` shows its policy" } else .{ .verdict = .ok, .name = "iptables-legacy", .detail = "no iptables-legacy filter table" });
     try w.add(if (reading.why != null) .fail else .ok, "nftables", reading.why orelse
         "nftables answers (the jobs' rules are made in it when the runner starts)");
 }
@@ -231,12 +249,13 @@ fn cgroupLine(arena: Allocator, io: std.Io, cg: cgroup.Config, root: bool) !Line
     const name = "cgroups";
     switch (seen.found) {
         .none => |why| {
-            // No cgroup v2 at all, or a root runner whose parent cannot be made: its jobs would
-            // run unbounded, and those it does not vouch for not at all. A choice of none, or a
-            // rootless runner with nothing delegated (the usual), is said and passes.
+            // No cgroup v2 at all, or a root runner whose parent cannot be made, is the machine's
+            // to fix. A choice of none, or a rootless runner with nothing delegated (the usual),
+            // leaves the jobs unbounded: unsafe, accepted by name.
             const chosen = std.mem.eql(u8, cg.parent, "none") or !root;
             return .{
-                .verdict = if (seen.no_v2 or !chosen) .fail else .warn,
+                .verdict = .fail,
+                .unsafe = if (seen.no_v2 or !chosen) null else .cgroups,
                 .name = name,
                 .detail = try std.fmt.allocPrint(arena, "{s}: jobs run with no memory or process " ++
                     "limits, and jobs the runner does not vouch for are refused", .{why}),
@@ -246,7 +265,7 @@ fn cgroupLine(arena: Allocator, io: std.Io, cg: cgroup.Config, root: bool) !Line
             const l = cgroup.Limits.of(io, cg, if (seen.made_later) null else dir);
             const where = try std.fmt.allocPrint(arena, "{s}{s}", .{ dir, if (seen.made_later) " (made at the first job)" else "" });
             if (l.memory_max == null or l.pids_max == null or l.memory_total == null or l.pids_total == null)
-                return .{ .verdict = .warn, .name = name, .detail = try std.fmt.allocPrint(arena, "jobs' " ++
+                return .{ .verdict = .fail, .unsafe = .cgroups, .name = name, .detail = try std.fmt.allocPrint(arena, "jobs' " ++
                     "cgroups under {s}, but a limit is set to 0 (RUNNER_NATIVE_MEMORY_MAX_MB, " ++
                     "_MEMORY_TOTAL_MB or _PIDS_MAX): jobs the runner does not vouch for are refused", .{where}) };
             return .{ .verdict = .ok, .name = name, .detail = try std.fmt.allocPrint(arena, "jobs' cgroups " ++
@@ -298,8 +317,8 @@ fn diskLine(arena: Allocator, native: Backend.Config, store: Store.Inspection) !
             "every job's end would evict the store's entries to get back to it", .{ store.existing, u.free >> 20, u.floor >> 20, lim.min_free_pct }) },
         .unbounded => .{ .verdict = .fail, .name = name, .detail = try std.fmt.allocPrint(arena, "{s}: a cap " ++
             "of 0 is none, and with no floor nothing keeps the store from filling the disk", .{caps}) },
-        .floor_only => .{ .verdict = .warn, .name = name, .detail = try std.fmt.allocPrint(arena, "{s}: a cap " ++
-            "of 0 is none, so only the floor bounds it; the caps there are fit the filesystem", .{caps}) },
+        .floor_only => .{ .verdict = .fail, .unsafe = .@"disk-uncapped", .name = name, .detail = try std.fmt.allocPrint(arena, "{s}: a cap " ++
+            "of 0 is none, so only the floor bounds it; the other caps fit the filesystem", .{caps}) },
     };
 }
 
@@ -389,16 +408,42 @@ fn rootfsLine(io: std.Io, rootfs: []const u8) Line {
     return .{ .verdict = .ok, .name = name, .detail = "the native rootfs (RUNNER_NATIVE_ROOTFS) is there" };
 }
 
+test "an unsafe finding fails, naming its flag, unless accepted, when it is a warning still said" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const t = std.testing;
+    const found: Line = .{ .verdict = .fail, .name = "forward-policy", .detail = "routes for its neighbours", .unsafe = .@"forward-policy" };
+    const failed = try judge(arena, found, .empty);
+    try t.expectEqual(Verdict.fail, failed.verdict);
+    try t.expectEqualStrings("routes for its neighbours (--accept-unsafe=forward-policy accepts it)", failed.detail);
+    // Another name accepted does not accept this one.
+    try t.expectEqual(Verdict.fail, (try judge(arena, found, .initOne(.rootless))).verdict);
+    const accepted = try judge(arena, found, .initOne(.@"forward-policy"));
+    try t.expectEqual(Verdict.warn, accepted.verdict);
+    try t.expectEqualStrings("routes for its neighbours; accepted with --accept-unsafe=forward-policy", accepted.detail);
+    try t.expectEqual(@as(usize, 1), summarize(&.{accepted}).accepted);
+    try t.expectEqual(@as(u8, 0), summarize(&.{accepted}).code);
+    // A line that is not unsafe is as found, whatever is accepted: an accepted name with no
+    // finding says nothing.
+    const ok: Line = .{ .verdict = .ok, .name = "kernel", .detail = "Linux 7.0" };
+    const kept = try judge(arena, ok, .full);
+    try t.expectEqual(Verdict.ok, kept.verdict);
+    try t.expectEqualStrings("Linux 7.0", kept.detail);
+    const broken: Line = .{ .verdict = .fail, .name = "kernel", .detail = "Linux 4.19" };
+    try t.expectEqual(Verdict.fail, (try judge(arena, broken, .full)).verdict);
+}
+
 test "a check's lines decide its summary and exit code" {
     const t = std.testing;
     const ok: Line = .{ .verdict = .ok, .name = "a", .detail = "" };
     const skip: Line = .{ .verdict = .skip, .name = "b", .detail = "" };
-    const warn: Line = .{ .verdict = .warn, .name = "c", .detail = "" };
+    const warn: Line = .{ .verdict = .warn, .name = "c", .detail = "", .unsafe = .rootless };
     const fail: Line = .{ .verdict = .fail, .name = "d", .detail = "" };
     var buf: [128]u8 = undefined;
     for ([_]struct { lines: []const Line, code: u8, says: []const u8 }{
         .{ .lines = &.{ ok, skip }, .code = 0, .says = "check: ready\n" },
-        .{ .lines = &.{ ok, warn, warn }, .code = 0, .says = "check: ready, 2 notes\n" },
+        .{ .lines = &.{ ok, warn, warn }, .code = 0, .says = "check: ready, 2 unsafe accepted\n" },
         .{ .lines = &.{ ok, warn, fail }, .code = 4, .says = "check: not ready, 1 failure\n" },
         .{ .lines = &.{ fail, fail }, .code = 4, .says = "check: not ready, 2 failures\n" },
     }) |case| {

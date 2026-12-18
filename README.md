@@ -53,8 +53,11 @@ journalctl -u zig-runner -f
 `zig-runner --check` says, a line per check, whether this machine can run native jobs with these
 settings: the kernel, the user, the jobs' ids and network, the host's forwarding and FORWARD policy,
 nftables, cgroups, the store's place and whether its caps fit the disk, and one sandbox run in a
-throwaway store. It ends `check: ready` (exit 0) or `check: not ready, N failures` (exit 4). It
-needs no token, contacts no one, and changes nothing on the host: it does not turn on forwarding,
+throwaway store. It ends `check: ready` (exit 0) or `check: not ready, N failures` (exit 4).
+Something less safe than the default (a FORWARD policy of ACCEPT, jobs without limits, a rootless
+runner) fails it unless accepted by name, which still prints its warning:
+`sudo zig-runner --check --env-file=/etc/zig-runner.env --accept-unsafe=forward-policy`. It needs
+no token, contacts no one, and changes nothing on the host: it does not turn on forwarding,
 make the store or the jobs' cgroups, or pull an image (`--check=pull` pulls the default image into
 its throwaway store too). `--env-file` reads the service's env file as systemd does, so it sees
 what the service will ([docs/OPERATIONS.md](docs/OPERATIONS.md), "Checking a machine").
