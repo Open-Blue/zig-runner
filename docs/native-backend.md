@@ -551,7 +551,9 @@ Not done: rootless untrusted jobs (a userspace network stack and subordinate ids
 - **Stopped** in "Stop containers", all at once, then each one's output printed. However the job
   ends, `Backend.deinit` stops them first.
 - **Images** come from P3's pull with the service's `credentials:`. An image given by an expression
-  fails the job.
+  (`postgres:${{ matrix.pg }}`) is evaluated when the service starts, with the job's contexts
+  (`matrix`, `github`, `vars` and the rest), and pulled then; one that evaluates to nothing fails
+  "Initialize containers", naming the service.
 - **Options** are read by the job container's parser (`container_options.parseFor`) and carried
   out or refused by name, never ignored: `--health-*` and `--no-healthcheck` (above), `-e`/`--env`
   (under the service's `env:`), `-u`/`--user`, `-w`/`--workdir`, `--entrypoint` (the image's

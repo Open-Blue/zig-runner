@@ -790,15 +790,12 @@ pub fn untrustedRefusal(cfg: Config) ?[]const u8 {
 }
 
 /// Why the job's services cannot be native: they need the job's own network (a root runner),
-/// each its image named literally (pulled natively, `pullImage`), and literal `options:` and
-/// `volumes:` it can carry out (`container_options.serviceUnsupported`). Null when they can.
+/// and literal `options:` and `volumes:` it can carry out (`container_options.serviceUnsupported`).
+/// Null when they can. An image given by an expression (`postgres:${{ matrix.pg }}`) is evaluated
+/// when the service starts (`serviceSpec`) and pulled then, as a literal one is.
 fn servicesUnsupported(job: job_mod.Job, cfg: Config) ?[]const u8 {
     if (std.os.linux.geteuid() != 0 and !cfg.test_rootless_services) return "native `services:` " ++
         "need the job's own network, which a rootless runner does not give (phase 5)";
-    for (job.services) |svc| switch (svc.image) {
-        .lit => {},
-        .expr => return "a service's image given by an expression is not native yet",
-    };
     // Its options and volumes carried out or refused by name, never ignored, as a job container's.
     for (job.services) |svc| if (container_options.serviceUnsupported(svc)) |why| return why;
     return null;
@@ -6849,10 +6846,10 @@ test "unsupported: what a job cannot run natively with, and the first reason giv
         try std.testing.expect(unsupported(io, with_services, root, ok) == null)
     else
         try expectReason("`services:`", unsupported(io, with_services, root, ok));
-    // An image given by an expression is not native on a root runner either.
+    // An image given by an expression is too: evaluated when the service starts.
     if (std.os.linux.geteuid() == 0) {
         with_services.services = &.{.{ .name = "pg", .image = .{ .expr = "matrix.db" } }};
-        try expectReason("expression", unsupported(io, with_services, root, ok));
+        try std.testing.expect(unsupported(io, with_services, root, ok) == null);
     }
     // `container:` jobs and any image are pulled natively; a job container's ports and volumes
     // are not native yet, and its options only the ones `container_options.zig` carries out.

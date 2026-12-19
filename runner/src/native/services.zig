@@ -878,6 +878,41 @@ test "native services: a cmd that does not evaluate fails the service, it does n
     try std.testing.expect(std.mem.indexOf(u8, r.text, "the-step-ran") == null);
 }
 
+test "native services: an image given by an expression is the matrix leg's, evaluated when the service starts" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try Backend.testConfig(arena, &tmp);
+    cfg.test_rootless_services = true;
+    // Two images; the matrix leg picks one, as `image: postgres:${{ matrix.pg }}` does.
+    try fixtureImage(arena, &tmp, &cfg, "fixture+db16:1", &.{ "python3", "-c", "import time; time.sleep(600)" });
+    try fixtureImage(arena, &tmp, &cfg, "fixture+db17:1", &.{ "python3", "-c", "import time; time.sleep(600)" });
+    var job = testJob(&.{testStep("echo the-step-ran")});
+    job.context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"matrix":{"t":2,"d":[{"k":"pg","v":"17"}]}}
+    , .{});
+    var svc: job_mod.Service = .{ .name = "db", .image = .{ .expr = "format('fixture/db{0}:1', matrix.pg)" } };
+    svc.options = .{ .lit = "--health-cmd true --health-interval 1s" };
+    job.services = &.{svc};
+    try std.testing.expect(Backend.unsupported(io, job, .{ .step_user = .root }, cfg) == null);
+    const r = try Backend.runNativeJob(arena, cfg, job, .root);
+    errdefer std.debug.print("{s}\n", .{r.text});
+    try std.testing.expect(r.res.succeeded);
+    try Backend.expectLines(r.text, &.{ "Image: fixture/db17:1", "the-step-ran" });
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "fixture/db16") == null);
+
+    // One that evaluates to nothing fails "Initialize containers", naming the service.
+    job.services = &.{.{ .name = "db", .image = .{ .expr = "matrix.missing" } }};
+    const empty = try Backend.runNativeJob(arena, cfg, job, .root);
+    errdefer std.debug.print("{s}\n", .{empty.text});
+    try std.testing.expect(!empty.res.succeeded);
+    try std.testing.expect(std.mem.indexOf(u8, empty.text, "The service 'db' has no image") != null);
+    try std.testing.expect(std.mem.indexOf(u8, empty.text, "the-step-ran") == null);
+}
+
 test "native services: a service has no docker.sock, whether or not the job has a Docker API, and no layer holds one" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
