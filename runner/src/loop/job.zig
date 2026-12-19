@@ -287,12 +287,19 @@ fn sleepUntilStop(io: std.Io) void {
 /// time (`admission.jobKeyIn`). A job whose scope cannot be told is untrusted.
 fn gateKey(c: Runner, job: job_mod.Job, name: []const u8) u64 {
     const g = job.github;
-    const trusted = trust.vouches(c.cfg.trusted_refs, c.cfg.trusted_events, g) and scope: {
-        var ev = Evaluator.init(c.arena, &job) catch break :scope false;
-        const scope = packageCacheScope(c.arena, &ev, g.repository, true) catch break :scope false;
-        break :scope std.mem.eql(u8, scope, "repo");
-    };
+    const trusted = std.mem.eql(u8, trustScope(c, job), "repo");
     return admission.jobKeyIn(trusted, g.repository, g.workflow_ref, name);
+}
+
+/// The job's trust scope, as the backends keep volumes apart by it (`packageCacheScope`): `repo`
+/// for a job the runner vouches for whose code is the repository's own, else `untrusted`, as is a
+/// job whose scope cannot be told.
+pub fn trustScope(c: Runner, job: job_mod.Job) []const u8 {
+    const g = job.github;
+    if (!trust.vouches(c.cfg.trusted_refs, c.cfg.trusted_events, g)) return "untrusted";
+    var ev = Evaluator.init(c.arena, &job) catch return "untrusted";
+    const scope = packageCacheScope(c.arena, &ev, g.repository, true) catch return "untrusted";
+    return if (std.mem.eql(u8, scope, "repo")) "repo" else "untrusted";
 }
 
 /// The job's priority (`priority.zig`): the operator's policy file first, which is the word of whoever

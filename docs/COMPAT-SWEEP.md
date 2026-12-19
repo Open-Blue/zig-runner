@@ -68,7 +68,8 @@ Not run: the Windows and macOS jobs (itsdangerous 2, chi 4, anyhow 1), and other
    `/api/v1/repos/{o}/{r}/archive/{sha}.tar.gz`. The failed step's log also has no `##[error]` line.
 6. **There is no Actions cache service on Gitea** (already documented in docs/GITEA.md). It warns in
    every repo that uses one (`getCacheEntry failed: Invalid URL`, `Cache action is only
-   supported on GHES`), but it failed nothing.
+   supported on GHES`), but it failed nothing. The runner now serves `actions/cache` for Gitea
+   and Forgejo jobs itself (docs/GITEA.md, "Artifacts and the cache").
 
 Gitea differences, not gaps: Gitea reads reusable workflows only from its own repositories (the
 script mirrors `dtolnay/.github` in). Tag pushes start runs, which the trust gate refuses at once

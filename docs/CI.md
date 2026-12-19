@@ -205,12 +205,15 @@ against a pool from `main`: `.github/scripts/e2e.sh check <its label>`, with gh 
 against a real instance of each, on a hosted runner, with no secrets: a throwaway instance (a
 container, published on the VM's own address, its default actions URL its own), the runner built from
 the pull request in a privileged container with a memory limit, and
-five workflows, in `forge-live-workflows.sh`, dispatched through the instance's API and read back
-from its run list. They check `uses:` as Gitea's model reads it (a bare `owner/repo@ref`, `self:`, an
+nine workflows, in `forge-live-workflows.sh`, dispatched through the instance's API (one by a pull
+request from a fork) and read back from its run list. They check `uses:` as Gitea's model reads it (a bare `owner/repo@ref`, `self:`, an
 absolute URL, a directory of the repository, `$/path`), the variables the instance's own runner sets
 (`docs/GITEA.md`), services (by name and on localhost, one started with the workflow's `cmd:`), an artifact
-uploaded and downloaded through the instance (and `actions/cache` finding no service without
-failing), and the checkout, outputs, masking and a failing step (that run must end `failure`). Not
+uploaded and downloaded through the instance, the checkout, outputs, masking and a failing step (that
+run must end `failure`), and `actions/cache` (v4 and v3) against the runner's own cache service: a
+save restored in a later run by its key and by a restore key's prefix, a miss, and a fork's pull
+request that restores none of the repository's entries and whose own save a trusted run after it
+does not restore. Not
 required. Locally, `forge-live.sh --forge forgejo --setup-only` starts the
 instance and makes the repositories, workflows and token without the runner (nothing privileged), and
 removes them.

@@ -129,10 +129,94 @@ jobs:
         with: {name: probe, path: dl}
       - run: test "$(cat dl/out.txt)" = hello-artifact
       # (Pinned by commit: v4 of each, as the first run fetched them; they run beside the runtime token.)
-      # There is no cache service: the action warns (no ACTIONS_CACHE_URL) and the step does not fail.
-      - uses: https://github.com/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with: {path: dl, key: probe}
-      - run: echo after-cache
+EOF
+		;;
+	# actions/cache against the runner's cache service (gitea/cache.zig), v4.3.0 and v3.4.3 by
+	# commit: cache-save keeps entries, cache-restore (a later run) restores them by key and by a
+	# restore key's prefix and misses an absent key; cache-pr, a fork's pull request, neither reads
+	# them nor writes what cache-check, a trusted run after it, restores.
+	cache-save)
+		cat <<'EOF'
+name: cache-save
+on: workflow_dispatch
+jobs:
+  j:
+    runs-on: live
+    steps:
+      - uses: https://github.com/actions/cache@2f8e54208210a422b2efd51efaa6bd6d7ca8920f
+        with: {path: c3, key: live-v3-1}
+      - run: mkdir -p c c3 && echo saved-by-main > c/v.txt && echo v3 > c3/v.txt
+      - uses: https://github.com/actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with: {path: c, key: live-key-1}
+EOF
+		;;
+	cache-restore)
+		cat <<'EOF'
+name: cache-restore
+on: workflow_dispatch
+jobs:
+  j:
+    runs-on: live
+    steps:
+      - id: exact
+        uses: https://github.com/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with: {path: c, key: live-key-1}
+      - run: test "${{ steps.exact.outputs.cache-hit }}" = true && test "$(cat c/v.txt)" = saved-by-main && rm -rf c
+      - id: miss
+        uses: https://github.com/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with: {path: c, key: live-absent}
+      - run: test "${{ steps.miss.outputs.cache-hit }}" != true && test ! -e c
+      - id: prefix
+        uses: https://github.com/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with: {path: c, key: live-other, restore-keys: live-key-}
+      - run: |
+          test "${{ steps.prefix.outputs.cache-matched-key }}" = live-key-1
+          test "${{ steps.prefix.outputs.cache-hit }}" != true
+          test "$(cat c/v.txt)" = saved-by-main
+      - id: v3
+        uses: https://github.com/actions/cache@2f8e54208210a422b2efd51efaa6bd6d7ca8920f
+        with: {path: c3, key: live-v3-1}
+      - run: test "${{ steps.v3.outputs.cache-hit }}" = true && test "$(cat c3/v.txt)" = v3
+EOF
+		;;
+	cache-pr)
+		cat <<'EOF'
+name: cache-pr
+on: pull_request
+jobs:
+  j:
+    runs-on: live
+    steps:
+      - id: base
+        uses: https://github.com/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with: {path: c, key: live-key-1, restore-keys: live-}
+      - run: test "${{ steps.base.outputs.cache-hit }}" != true && test ! -e c
+      - run: mkdir -p c && echo poison > c/v.txt
+      - uses: https://github.com/actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with: {path: c, key: live-fork-1}
+      - run: rm -rf c
+      - id: own
+        uses: https://github.com/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with: {path: c, key: live-fork-1}
+      - run: test "${{ steps.own.outputs.cache-hit }}" = true && test "$(cat c/v.txt)" = poison
+EOF
+		;;
+	cache-check)
+		cat <<'EOF'
+name: cache-check
+on: workflow_dispatch
+jobs:
+  j:
+    runs-on: live
+    steps:
+      - id: fork
+        uses: https://github.com/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with: {path: c, key: live-fork-1, restore-keys: live-fork-}
+      - run: test "${{ steps.fork.outputs.cache-hit }}" != true && test ! -e c
+      - id: own
+        uses: https://github.com/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with: {path: c, key: live-key-1}
+      - run: test "$(cat c/v.txt)" = saved-by-main
 EOF
 		;;
 	features)

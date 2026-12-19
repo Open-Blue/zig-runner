@@ -12,6 +12,9 @@
 #   services   a service reached by name and on localhost, and started with the workflow's `cmd:`
 #   features   the checkout of the workflow's repository, outputs, a masked secret, a failing step
 #              (the run must end `failure`)
+#   cache-*    actions/cache v4 and v3 against the runner's cache service: a save, a restore in a
+#              later run by the key and by a restore key's prefix, a miss, and a fork's pull request
+#              (from an organization's fork) whose save a trusted run after it does not restore
 #
 #   forge-live.sh --forge gitea|forgejo --bin PATH [--out DIR] [--setup-only]
 #       --forge       which instance to start (ZR_FORGE_IMAGE overrides its image)
@@ -137,7 +140,7 @@ main() {
 	put act sub/action.yml "$act_action"
 	put main .gitea/actions/mine/action.yml "$act_action"
 	api -o /dev/null -X POST -d '{"tag_name":"v1","target":"main"}' "$url/api/v1/repos/zradmin/act/tags"
-	for w in actions env services artifacts features; do
+	for w in actions env services artifacts features cache-save cache-restore cache-pr cache-check; do
 		put main ".gitea/workflows/$w.yml" "$(workflow "$w" "$url" "$port" "$prefix")"
 	done
 	api "$url/api/v1/repos/zradmin/main/contents/.gitea/workflows/actions.yml" >/dev/null
@@ -192,7 +195,8 @@ nft add chain ip filter FORWARD '{ type filter hook forward priority 0; policy d
 mkdir -p /store/tmp /store/state /store/native
 export TMPDIR=/store/tmp
 export RUNNER_PREWARM=false RUNNER_COUNT=1
-export RUNNER_TRUSTED_REFS=refs/heads/main RUNNER_TRUSTED_EVENTS=workflow_dispatch RUNNER_LABELS=live
+# Pull requests too, for cache-pr: a fork's is run, in the untrusted scope (its head is the fork).
+export RUNNER_TRUSTED_REFS='refs/heads/main,refs/pull/*' RUNNER_TRUSTED_EVENTS=workflow_dispatch,pull_request RUNNER_LABELS=live
 export RUNNER_PLATFORM="$FORGE_PLATFORM" RUNNER_GITEA_URL="$FORGE_URL" RUNNER_GITEA_FETCH_INTERVAL=1
 export RUNNER_GITEA_REGISTRATION_TOKEN="$(</live/reg-token)"
 export RUNNER_STATE_DIR=/store/state RUNNER_NATIVE_STORE=/store/native RUNNER_NAME_PREFIX=live
@@ -222,22 +226,25 @@ IN
 	}
 
 	failed=0
-	for w in actions env services artifacts features; do
-		before=$(api "$url/api/v1/repos/zradmin/main/actions/runs?limit=1" | python3 -I -c 'import json,sys; r=json.load(sys.stdin)["workflow_runs"]; print(max([x["id"] for x in r], default=0))')
-		api -o /dev/null -X POST -d '{"ref":"main"}' "$url/api/v1/repos/zradmin/main/actions/workflows/$w.yml/dispatches"
-		rid=0
+	latest() {
+		api "$url/api/v1/repos/zradmin/main/actions/runs?limit=1" | python3 -I -c 'import json,sys; r=json.load(sys.stdin)["workflow_runs"]; print(max([x["id"] for x in r], default=0))'
+	}
+	# Waits for the run after `before` that `start` (a command) starts, and checks it ends `want`.
+	run_one() { # name want before start...
+		local w=$1 want=$2 before=$3 rid=0 state="" seen="" quiet=0 waited=0 now
+		shift 3
+		"$@"
 		for _ in $(seq 60); do
-			rid=$(api "$url/api/v1/repos/zradmin/main/actions/runs?limit=1" | python3 -I -c 'import json,sys; r=json.load(sys.stdin)["workflow_runs"]; print(max([x["id"] for x in r], default=0))')
+			rid=$(latest)
 			((rid > before)) && break
 			sleep 1
 		done
-		((rid > before)) || { echo "forge-live: $w: no run appeared" >&2 && failed=1 && continue; }
+		((rid > before)) || { echo "forge-live: $w: no run appeared" >&2 && failed=1 && return; }
 		# Gitea says `completed` and the conclusion; Forgejo, the conclusion as the status.
 		# Waited for while it moves, not for a fixed time: a run on a slow or busy machine takes
 		# longer, but one that is stuck stops changing. Progress is the run's state changing or
 		# the runner logging anything but its health lines (said every 2 s, job or not); 180 s
 		# with neither is a stuck run, and 15 minutes is the most any of these runs may take.
-		state="" seen="" quiet=0 waited=0
 		while ((quiet < 180 && waited < 900)); do
 			state=$(api "$url/api/v1/repos/zradmin/main/actions/runs/$rid" | python3 -I -c 'import json,sys; r=json.load(sys.stdin); s=r["status"]; print((r.get("conclusion") or "") if s == "completed" else s)')
 			case $state in success | failure | cancelled | skipped) break ;; esac
@@ -248,11 +255,30 @@ IN
 		done
 		((quiet < 180)) || echo "forge-live: $w: nothing moved for ${quiet} s (state ${state:-none})" >&2
 		((waited < 900)) || echo "forge-live: $w: still ${state:-unknown} after ${waited} s" >&2
-		want=success
-		[[ $w == features ]] && want=failure # its last step fails on purpose
 		echo "forge-live: $forge $w: ${state:-no result} (wanted $want)"
 		[[ $state == "$want" ]] || failed=1
+	}
+	dispatch() { api -o /dev/null -X POST -d '{"ref":"main"}' "$url/api/v1/repos/zradmin/main/actions/workflows/$1.yml/dispatches"; }
+	# A fork's pull request: the repository forked into an organization, a commit there, and the
+	# pull request opened from it (by the repository's owner, so no approval is waited for).
+	fork_pr() {
+		api -o /dev/null -X POST -d '{"username":"zrfork"}' "$url/api/v1/orgs"
+		api -o /dev/null -X POST -d '{"organization":"zrfork"}' "$url/api/v1/repos/zradmin/main/forks"
+		for _ in $(seq 30); do
+			api -o /dev/null "$url/api/v1/repos/zrfork/main/contents/.gitea/workflows/cache-pr.yml" 2>/dev/null && break
+			sleep 1
+		done
+		api -o /dev/null -X POST -d "{\"content\":\"$(printf fork | base64 -w0)\",\"message\":\"m\",\"branch\":\"main\"}" \
+			"$url/api/v1/repos/zrfork/main/contents/fork.txt"
+		api -o /dev/null -X POST -d '{"head":"zrfork:main","base":"main","title":"from a fork"}' "$url/api/v1/repos/zradmin/main/pulls"
+	}
+	for w in actions env services artifacts features cache-save cache-restore; do
+		want=success
+		[[ $w == features ]] && want=failure # its last step fails on purpose
+		run_one "$w" "$want" "$(latest)" dispatch "$w"
 	done
+	run_one cache-pr success "$(latest)" fork_pr
+	run_one cache-check success "$(latest)" dispatch cache-check
 	cp "$out/runner.log" "$out/runner.log.keep" 2>/dev/null || true
 	if ((failed)); then
 		echo "forge-live: a run did not end as it should; the runner's log:" >&2
