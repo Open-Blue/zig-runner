@@ -328,6 +328,8 @@ cargo_fill: bool = false,
 seed_ids: std.ArrayList([]const u8) = .empty,
 /// Tests: the Zig cache seed's build, in place of downloading and running a Zig release.
 test_seed_script: ?[]const u8 = null,
+/// The pool's pre-warm, which builds a seed a job found missing (`seeds`); null without one.
+seed_builds: ?*SeedBuilds = null,
 /// Tests: see `Config.test_exec`.
 test_exec: ?TestExec = null,
 /// How long a new named volume's filling from the image may take (`seedVolume`); tests shorten it.
@@ -473,6 +475,8 @@ pub const Config = struct {
     hash_files: hash_files.Settings = .{},
     /// The runner's place at the memory gate: told of the job's cgroup (`admission.Gate.native`).
     gate: ?*admission.Gate = null,
+    /// See `Backend.seed_builds`.
+    seed_builds: ?*SeedBuilds = null,
     /// Tests: see `Backend.test_seed_script`.
     test_seed_script: ?[]const u8 = null,
     /// Tests: see `Backend.volume_seed_limit_ms` and `Backend.test_volume_seed`.
@@ -1232,6 +1236,7 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
         .idmapped_upper = cfg.idmapped_upper,
         .idmapped_min_entries = cfg.idmapped_min_entries,
         .gate = cfg.gate,
+        .seed_builds = cfg.seed_builds,
         .test_seed_script = cfg.test_seed_script,
         .test_exec = cfg.test_exec,
         .volume_seed_limit_ms = cfg.test_volume_seed_limit_ms orelse volumes.seed_limit_ms,
@@ -2566,7 +2571,7 @@ fn setUpCaches(b: *Backend, ev: *Evaluator, plan: anytype) !void {
     try b.toolCacheUpper(plan.as_runner);
     // Before the volumes are bound: nothing a job wrote may reach a seed, which every scope's
     // jobs run with.
-    if (b.cache_plan.seeds.items.len > 0) try b.seeds(plan.as_runner);
+    if (b.cache_plan.seeds.items.len > 0) try b.seeds(plan.as_runner, plan.provision);
     b.binds = try std.mem.concat(arena, sandbox.Spec.Bind, &.{ b.binds, b.cache_plan.binds.items });
     if (b.cache_plan.zig_builtin) |v| {
         if (b.seed_layers.items.len > 0) b.seedBuiltin(v, plan.as_runner);
@@ -3128,22 +3133,130 @@ fn cargoTagsIn(
 /// The job's Zig cache seeds, each built once per release, architecture and step user, under a
 /// lock so two jobs do not build one twice (`volumes.adoptSeed`), and stacked below the job's
 /// layers; "Set up job" says which.
-fn seeds(b: *Backend, as_runner: bool) !void {
+///
+/// A job never waits for a seed. One being built (by the pool's pre-warm, or another job) is not
+/// waited for: the build took 100 to 160 s on zr-test2, all of it in the waiting job's "Set up
+/// job", for a seed of a release the job may not even use (zig-clap's jobs run a 0.18 dev build).
+/// One that is missing is left to the pool's pre-warm when there is one (`seed_builds`) and the
+/// job runs on the image the pre-warm provisions (`on_default`), so that the seed it builds is the
+/// one this job would have: only a runner with no pre-warm, or a job on another image, builds it
+/// in its own set-up, as before. A job without its seed runs unseeded, which only costs it the
+/// compiles the seed would have spared it.
+fn seeds(b: *Backend, as_runner: bool, on_default: bool) !void {
     const arena = b.arena;
     var seeded: std.ArrayList([]const u8) = .empty;
+    var later: std.ArrayList([]const u8) = .empty;
     var failure: ?[]const u8 = null;
     for (b.cache_plan.seeds.items) |s| {
-        if (try b.seed(s, as_runner)) |why| {
-            failure = why;
-            continue;
+        switch (try b.trySeed(s.dir)) {
+            .held => {},
+            .making => {
+                try later.append(arena, s.seed.version);
+                continue;
+            },
+            .absent => if (on_default and b.seed_builds != null) {
+                b.seed_builds.?.want(s.seed);
+                try later.append(arena, s.seed.version);
+                continue;
+            } else if (try b.seed(s, as_runner)) |why| {
+                failure = why;
+                continue;
+            },
         }
         try b.seed_layers.append(arena, s.dir);
         try b.seed_ids.append(arena, try volumes.seedId(arena, s.dir));
         try seeded.append(arena, s.seed.version);
     }
-    if (try volumes.seedNote(arena, b.caches, seeded.items, failure)) |note|
-        try b.notes.append(arena, note);
+    if (seeded.items.len > 0 or failure != null or later.items.len == 0)
+        if (try volumes.seedNote(arena, b.caches, seeded.items, failure)) |note|
+            try b.notes.append(arena, note);
+    if (later.items.len > 0) try b.notes.append(arena, try std.fmt.allocPrint(
+        arena,
+        "Zig cache seed for Zig {s} not ready: being built in the background, so this job runs " ++
+            "without it",
+        .{try std.mem.join(arena, ", ", later.items)},
+    ));
 }
+
+/// The seed `dir`, held for the job when it is there (`holdSeed`), without waiting for one
+/// being built (`ImageStore.tryHoldDir`).
+fn trySeed(b: *Backend, dir: []const u8) !enum { held, absent, making } {
+    const seeds_dir = std.fs.path.dirname(dir).?;
+    std.Io.Dir.cwd().createDirPath(b.io, seeds_dir) catch |e| {
+        if (e == error.Canceled) return error.Canceled;
+        return .absent;
+    };
+    // Only the runner's user may look in, as `seed` makes it.
+    _ = std.os.linux.chmod(try b.arena.dupeSentinel(u8, seeds_dir, 0), 0o700);
+    switch (try ImageStore.tryHoldDir(b.arena, b.io, dir)) {
+        .held => |lock| {
+            errdefer lock.close(b.io);
+            try b.held.append(b.arena, lock);
+            return .held;
+        },
+        .absent => return .absent,
+        .making => return .making,
+    }
+}
+
+/// The Zig cache seeds that jobs found missing and left to the pool's pre-warm
+/// (`Backend.seeds`, `loop.Warmer`): each wanted once, until the pre-warm takes it.
+pub const SeedBuilds = struct {
+    io: std.Io,
+    gpa: Allocator,
+    mu: std.Io.Mutex = .init,
+    wanted: std.ArrayList(config.ZigSeed) = .empty,
+
+    /// `zs` built by the pre-warm at its next look: a copy is kept.
+    pub fn want(sb: *SeedBuilds, zs: config.ZigSeed) void {
+        sb.mu.lockUncancelable(sb.io);
+        defer sb.mu.unlock(sb.io);
+        for (sb.wanted.items) |w| if (std.mem.eql(u8, w.version, zs.version) and
+            std.mem.eql(u8, w.sha256, zs.sha256)) return;
+        const version = sb.gpa.dupe(u8, zs.version) catch return;
+        const sha256 = sb.gpa.dupe(u8, zs.sha256) catch {
+            sb.gpa.free(version);
+            return;
+        };
+        sb.wanted.append(sb.gpa, .{ .version = version, .sha256 = sha256 }) catch {
+            sb.gpa.free(version);
+            sb.gpa.free(sha256);
+        };
+    }
+
+    /// What is wanted, copied into `arena`, and no longer wanted here.
+    pub fn take(sb: *SeedBuilds, arena: Allocator) []const config.ZigSeed {
+        sb.mu.lockUncancelable(sb.io);
+        defer sb.mu.unlock(sb.io);
+        defer sb.clear();
+        const out = arena.alloc(config.ZigSeed, sb.wanted.items.len) catch return &.{};
+        for (out, sb.wanted.items) |*o, w| o.* = .{
+            .version = arena.dupe(u8, w.version) catch return &.{},
+            .sha256 = arena.dupe(u8, w.sha256) catch return &.{},
+        };
+        return out;
+    }
+
+    /// Whether a seed is wanted.
+    pub fn pending(sb: *SeedBuilds) bool {
+        sb.mu.lockUncancelable(sb.io);
+        defer sb.mu.unlock(sb.io);
+        return sb.wanted.items.len > 0;
+    }
+
+    pub fn deinit(sb: *SeedBuilds) void {
+        sb.clear();
+        sb.wanted.deinit(sb.gpa);
+    }
+
+    fn clear(sb: *SeedBuilds) void {
+        for (sb.wanted.items) |w| {
+            sb.gpa.free(w.version);
+            sb.gpa.free(w.sha256);
+        }
+        sb.wanted.clearRetainingCapacity();
+    }
+};
 
 /// What `warm` makes: what a job with no `container:` starts from, and the seeds a Zig job gets.
 pub const Warm = struct {
@@ -11082,6 +11195,101 @@ test "the native pre-warm makes the Zig seed a job then finds, and a second warm
     const failed_warm = try b.warm(other, &err_msg);
     try std.testing.expectEqual(@as(u32, 0), failed_warm.seeds_built);
     try std.testing.expect(failed_warm.seed_failure != null);
+}
+
+test "a job never waits for a Zig seed: one being built is not waited for, a missing one goes to the pre-warm" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    // A job's own build of the seed fails: one that built it would say so.
+    cfg.test_seed_script = "exit 1";
+    var builds: SeedBuilds = .{ .io = io, .gpa = std.testing.allocator };
+    defer builds.deinit();
+    cfg.seed_builds = &builds;
+    const zig_seeds: []const config.ZigSeed = &.{.{ .version = "0.0.3", .sha256 = "00" }};
+    const caches: volumes.Options = .{ .package_caches = true, .trusted = true, .zig_seeds = zig_seeds };
+    const job = testJob(&.{testStep(
+        \\[ ! -e /root/.cache/zig/o/s/f ] || exit 9 # zig build
+        \\echo ran-unseeded
+    )});
+
+    // Missing, with a pre-warm: wanted from it, and the job runs without it, building nothing.
+    const first = try runCachedJob(arena, cfg, job, caches, .{});
+    try expectLines(first.text, &.{ "ran-unseeded", "Zig cache seed for Zig 0.0.3 not ready" });
+    try std.testing.expect(std.mem.indexOf(u8, first.text, "not built") == null);
+    const wanted = builds.take(arena);
+    try std.testing.expectEqual(@as(usize, 1), wanted.len);
+    try std.testing.expectEqualStrings("0.0.3", wanted[0].version);
+
+    // Being built (its lock taken as a build takes it, the seed not there yet): not waited for,
+    // and not wanted again. A job that waited would wait for good; the guard lets go after a
+    // minute so that the test fails instead of hanging.
+    const seed_dir = (try volumes.seedFor(arena, cfg.store, zig_seeds[0], false)).dir;
+    const building = try ImageStore.lockDir(arena, io, seed_dir, 2);
+    const Guard = struct {
+        lock: std.Io.File,
+        done: std.atomic.Value(bool) = .init(false),
+        fired: bool = false,
+        fn run(g: *@This()) void {
+            var waited: u32 = 0;
+            while (!g.done.load(.acquire) and waited < 600) : (waited += 1)
+                std.Io.sleep(std.testing.io, .fromMilliseconds(100), .awake) catch {};
+            if (!g.done.load(.acquire)) g.fired = true;
+            g.lock.close(std.testing.io);
+        }
+    };
+    var guard: Guard = .{ .lock = building };
+    const t: std.Thread = try .spawn(.{}, Guard.run, .{&guard});
+    const second = runCachedJob(arena, cfg, job, caches, .{});
+    guard.done.store(true, .release);
+    t.join();
+    const ran = try second;
+    try std.testing.expect(!guard.fired);
+    try expectLines(ran.text, &.{ "ran-unseeded", "Zig cache seed for Zig 0.0.3 not ready" });
+    try std.testing.expect(!builds.pending());
+
+    // Built (by the pre-warm, here a warm with what was wanted): the next job runs on it.
+    var good = cfg;
+    good.test_seed_script = "mkdir -p /zig-seed/o/s && echo seeded > /zig-seed/o/s/f";
+    var err_msg: []const u8 = "";
+    {
+        var b = try init(arena, io, std.testing.allocator, good);
+        defer b.deinit();
+        const plan: Warm = .{ .image = job_steps.default_image, .provision = true, .as_runner = false, .seeds = wanted };
+        try std.testing.expectEqual(@as(u32, 1), (try b.warm(plan, &err_msg)).seeds_built);
+    }
+    const seeded_job = testJob(&.{testStep(
+        \\[ "$(cat /root/.cache/zig/o/s/f)" = seeded ] || exit 9 # zig build
+        \\echo ran-seeded
+    )});
+    const third = try runCachedJob(arena, cfg, seeded_job, caches, .{});
+    try expectLines(third.text, &.{ "ran-seeded", "Zig global cache seeded from Zig 0.0.3" });
+    try std.testing.expect(!builds.pending());
+}
+
+test "with no pre-warm, a job builds a missing Zig seed itself, as before" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    cfg.test_seed_script = "mkdir -p /zig-seed/o/s && echo seeded > /zig-seed/o/s/f";
+    const caches: volumes.Options = .{
+        .package_caches = true,
+        .trusted = true,
+        .zig_seeds = &.{.{ .version = "0.0.4", .sha256 = "00" }},
+    };
+    const job = testJob(&.{testStep(
+        \\[ "$(cat /root/.cache/zig/o/s/f)" = seeded ] || exit 9 # zig build
+        \\echo ran-seeded
+    )});
+    const ran = try runCachedJob(arena, cfg, job, caches, .{});
+    try expectLines(ran.text, &.{ "ran-seeded", "Zig global cache seeded from Zig 0.0.4" });
 }
 
 /// The one seed under `dir`.

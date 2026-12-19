@@ -872,7 +872,10 @@ pub fn execute(
         trust.vouches(cfg.trusted_refs, cfg.trusted_events, job.github),
     );
     // A native job is measured in its own cgroup (`admission.Gate.native`).
-    if (native) |*n| n.gate = c.gate;
+    if (native) |*n| {
+        n.gate = c.gate;
+        n.seed_builds = c.seed_builds;
+    }
     var result = try job_steps.run(c.arena, c.io, .{
         .image = c.cfg.image,
         .js_runtime = c.cfg.js_runtime,

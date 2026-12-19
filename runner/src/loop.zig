@@ -97,6 +97,9 @@ pub const Runner = struct {
     /// This runner's place at the memory gate (`admission.zig`); null takes jobs whatever the
     /// machine's memory, as tests and `RUNNER_ADMISSION=false` do.
     gate: ?*admission.Gate = null,
+    /// The pool's pre-warm, told of a Zig seed a job found missing (`Backend.seeds`); null with
+    /// none, and a job builds the seed itself.
+    seed_builds: ?*job_steps.Backend.SeedBuilds = null,
     /// Where each job's log is spooled (`SpoolDir`), shared by the pool; null keeps job logs in
     /// memory, as tests and an empty `Config.log_spool_dir` do.
     spool_dir: ?*const SpoolDir = null,
@@ -258,6 +261,7 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
             s.gate = .{ .pool = m, .slot = i };
             s.c.gate = &s.gate;
         }
+        if (warmer) |w| s.c.seed_builds = &w.seed_builds;
         group.concurrent(c.io, Slot.main, .{s}) catch |e| {
             try logfmt.line(c.err, .err, "runners_not_started", "n={d} err={t}", .{ n, e });
             group.cancel(c.io);
@@ -598,6 +602,10 @@ pub const Warmer = struct {
     native_done: bool = false,
     /// How long `beforeListen` waits for the native warm before listening anyway.
     before_listen_max_ms: i64 = before_listen_max_ms_default,
+    /// The Zig seeds jobs found missing and ran without (`Backend.seeds`), built here.
+    seed_builds: job_steps.Backend.SeedBuilds,
+    /// How often `run` looks at `seed_builds`.
+    seed_poll_ms: i64 = 1000,
 
     const Calls = struct {
         warm_native: *const @TypeOf(job_steps.warmNative) = job_steps.warmNative,
@@ -633,7 +641,13 @@ pub const Warmer = struct {
         };
         const native = configured orelse return null;
         const w = try c.arena.create(Warmer);
-        w.* = .{ .c = c, .arena = .init(c.gpa), .memory = memory, .native = native };
+        w.* = .{
+            .c = c,
+            .arena = .init(c.gpa),
+            .memory = memory,
+            .native = native,
+            .seed_builds = .{ .io = c.io, .gpa = c.gpa },
+        };
         if (memory) |m| {
             w.gate = .{ .pool = m, .slot = slot, .warm = true };
             w.native.gate = &w.gate;
@@ -654,7 +668,7 @@ pub const Warmer = struct {
         });
         var done: std.atomic.Value(bool) = .init(false);
         var future = w.c.io.concurrent(nativeThenDone, .{ w, &done }) catch {
-            w.onceNative();
+            w.onceNative(.all);
             return w.listenSoon(t0, if (stopRequested()) "stopped" else "ended");
         };
         var outcome: []const u8 = "ended";
@@ -688,7 +702,7 @@ pub const Warmer = struct {
 
     fn nativeThenDone(w: *Warmer, done: *std.atomic.Value(bool)) void {
         defer done.store(true, .release);
-        w.onceNative();
+        w.onceNative(.all);
     }
 
     fn listenSoon(w: *Warmer, t0: i64, outcome: []const u8) void {
@@ -700,7 +714,7 @@ pub const Warmer = struct {
     }
 
     pub fn start(w: *Warmer) void {
-        w.future = w.c.io.concurrent(run, .{w}) catch |e| {
+        w.future = w.c.io.concurrent(serveSeeds, .{w}) catch |e| {
             sayUnallocated(w.c, "pre-warm not started: {s}", .{@errorName(e)});
             return;
         };
@@ -710,25 +724,50 @@ pub const Warmer = struct {
     pub fn stop(w: *Warmer) void {
         w.cancel.request(job_steps.deadlineNow(w.c.io));
         if (w.future) |*f| f.cancel(w.c.io);
+        w.seed_builds.deinit();
         w.arena.deinit();
     }
 
-    fn run(w: *Warmer) void {
-        if (!w.native_done and !stopRequested() and !w.cancel.requested.load(.acquire)) w.onceNative();
+    /// `run`, then each seed a job found missing and ran without (`Backend.seeds`), as they come,
+    /// so the next job finds it, until the pool stops.
+    fn serveSeeds(w: *Warmer) void {
+        w.run();
+        while (!w.stopping()) {
+            w.c.io.sleep(.fromMilliseconds(w.seed_poll_ms), .awake) catch return;
+            w.wanted();
+        }
     }
 
-    /// The native store's warm (`job_steps.warmNative`), said in one line.
-    fn onceNative(w: *Warmer) void {
+    fn run(w: *Warmer) void {
+        if (!w.native_done and !w.stopping()) w.onceNative(.all);
+    }
+
+    /// The seeds jobs want built, if any.
+    fn wanted(w: *Warmer) void {
+        if (w.seed_builds.pending() and !w.stopping()) w.onceNative(.wanted);
+    }
+
+    fn stopping(w: *Warmer) bool {
+        return stopRequested() or w.cancel.requested.load(.acquire);
+    }
+
+    /// The native store's warm (`job_steps.warmNative`), said in one line: with every seed the
+    /// runner knows (`all`), or only those jobs found missing (`wanted`).
+    fn onceNative(w: *Warmer, which: enum { all, wanted }) void {
         _ = w.arena.reset(.retain_capacity);
         const arena = w.arena.allocator();
         const cfg = w.c.cfg;
+        const zig_seeds = switch (which) {
+            .all => cfg.zig_seeds,
+            .wanted => w.seed_builds.take(arena),
+        };
         w.admitted = false;
         var msg: []const u8 = "";
         const result = w.calls.warm_native(arena, w.c.io, .{
             .image = cfg.image,
             .gpa = w.c.gpa,
             .package_caches = cfg.package_caches,
-            .zig_seeds = cfg.zig_seeds,
+            .zig_seeds = zig_seeds,
             .step_user = cfg.step_user,
             .provisioned_image = cfg.provisioned_image,
             .cancel = &w.cancel,
@@ -2058,6 +2097,47 @@ test "the native pre-warm runs through the gate, for what a job gets, and a fail
     try std.testing.expectEqual(@as(u32, 3), FakeNative.calls.load(.acquire));
 }
 
+test "the pre-warm builds the Zig seeds jobs ran without, each once, and nothing when none is wanted" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var out_buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
+    var cfg: Config = .{
+        .gh_token = "",
+        .scope = undefined,
+        .trusted_refs = "refs/heads/main",
+        .native_store = "/nonexistent/native",
+        .zig_seeds = &.{.{ .version = "0.17.0", .sha256 = "00" }},
+    };
+    const c = testRunner(arena, &log, &out, &cfg);
+    const w = (try Warmer.init(c, null, 1)).?;
+    defer w.arena.deinit();
+    defer w.seed_builds.deinit();
+    w.calls.warm_native = FakeNative.warm;
+    FakeNative.calls.store(0, .release);
+    FakeNative.memory = null;
+    FakeNative.failure = null;
+    FakeNative.stopped_during = false;
+
+    // Nothing wanted: no warm.
+    w.wanted();
+    try std.testing.expectEqual(@as(u32, 0), FakeNative.calls.load(.acquire));
+    // Two jobs found the same seed missing (`Backend.seeds`): one build, of that seed alone, not
+    // every seed the runner knows.
+    w.seed_builds.want(.{ .version = "0.18.0-dev.1", .sha256 = "11" });
+    w.seed_builds.want(.{ .version = "0.18.0-dev.1", .sha256 = "11" });
+    w.wanted();
+    try std.testing.expectEqual(@as(u32, 1), FakeNative.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), FakeNative.opts.zig_seeds.len);
+    try std.testing.expectEqualStrings("0.18.0-dev.1", FakeNative.opts.zig_seeds[0].version);
+    // Taken: the next look has nothing to do.
+    w.wanted();
+    try std.testing.expectEqual(@as(u32, 1), FakeNative.calls.load(.acquire));
+    try std.testing.expect(!w.seed_builds.pending());
+}
+
 test "a pre-warm that found everything in the store is not learned from: the cold warm's estimate stays" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -2089,7 +2169,7 @@ test "a pre-warm that found everything in the store is not learned from: the col
     // A cold warm: 40 s, 1.3 GB.
     FakeNative.took_ms = 40 * std.time.ms_per_s;
     FakeNative.rose_mb = 1340;
-    w.onceNative();
+    w.onceNative(.all);
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "reserving 1.3 GB for it") != null);
     // Then warms that found it all made, 0.4 s and nothing raised, more of them than a name
     // keeps runs of: each still reserves the cold estimate, and none is learned.
@@ -2097,15 +2177,15 @@ test "a pre-warm that found everything in the store is not learned from: the col
     FakeNative.rose_mb = 0;
     for (0..admission.Learned.kept + 1) |_| {
         out.end = 0;
-        w.onceNative();
+        w.onceNative(.all);
         try std.testing.expectEqual(@as(?u32, 1340), FakeNative.during.?.est_mb);
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "reserving") == null);
     }
     // A restart whose first warm finds it all made: nothing learned, so the warm after the store
     // is emptied reserves the worst case.
     memory.learned = .{};
-    w.onceNative();
-    w.onceNative();
+    w.onceNative(.all);
+    w.onceNative(.all);
     try std.testing.expectEqual(@as(?u32, null), FakeNative.during.?.est_mb);
 }
 
