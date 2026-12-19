@@ -9648,8 +9648,14 @@ test "a container job's ports, volumes and options given by expressions: evaluat
     };
     for (cases, 0..) |c, i| {
         job.container = c.jc;
-        // Nothing with an expression is decided before the job: it is decided as it starts.
-        try std.testing.expect(unsupported(io, job, .{ .step_user = .root }, cfg) == null);
+        // Nothing with an expression is decided before the job: it is decided as it starts. But
+        // a rootless runner refuses any `ports:` before, since it publishes none at all.
+        const early = unsupported(io, job, .{ .step_user = .root }, cfg);
+        if (!root and c.jc.ports_expr != null) {
+            try expectAll(early.?, &.{"a job container's `ports:` need the job's own network"});
+            continue;
+        }
+        try std.testing.expect(early == null);
         const r = try runVolumeJob(arena, cfg, job, true);
         errdefer std.debug.print("case {d}:\n{s}\n", .{ i, r.why });
         try std.testing.expectEqual(c.ok, r.ok);
