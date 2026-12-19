@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A 403 that says the rate limit is spent (`X-RateLimit-Remaining: 0`) is retried even when its reset has already passed or is missing: a slow response or a clock that differs made it read as a refusal, and a log upload failed instead of trying again.'
+time: 2026-12-19T00:50:00.000000-05:00

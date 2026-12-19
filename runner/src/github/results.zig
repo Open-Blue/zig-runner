@@ -890,6 +890,22 @@ test "a 403 with x-ratelimit-remaining 0 waits for the reset" {
     try std.testing.expect(took >= 1000 * std.time.ns_per_ms);
 }
 
+test "a 403 with x-ratelimit-remaining 0 whose reset has already passed is tried again, not taken for a refusal" {
+    // The test above under a slow build (ThreadSanitizer) read its response after its reset; the
+    // limit was then taken for a refusal and the upload failed.
+    var server: @import("testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    server.results_fail = 1;
+    server.results_fail_on = "SignedBlobURL";
+    server.results_fail_status = "403 Forbidden";
+    var hdr: [96]u8 = undefined;
+    const now_s = @divFloor(std.Io.Clock.real.now(std.testing.io).toMilliseconds(), 1000);
+    server.results_fail_headers = try std.fmt.bufPrint(&hdr, "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {d}\r\n", .{now_s - 5});
+    const r = testUpload(&server, .job, quick);
+    try std.testing.expect(r.ok);
+}
+
 test "a Retry-After longer than the budget gives up at once, not after the wait" {
     const io = std.testing.io;
     const short: Retry = .{ .delays_ms = &.{ 1, 1 }, .budget = .fromMilliseconds(500) };
