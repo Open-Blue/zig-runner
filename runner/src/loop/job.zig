@@ -372,6 +372,11 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
     const stats_before = proc_stats.read();
     const runner_token = session.token;
     const jr = runservice.parseJobRequest(c.arena, body) catch |e| return fail(c, "job request", e);
+    // A scale set's job was admitted before it was acquired: its reservation is this runner's now,
+    // if GitHub gave it the job it was registered for (`admission.Gate.take`).
+    if (c.jit != null) if (c.gate) |g| {
+        _ = g.take(std.fmt.parseInt(u64, jr.runner_request_id, 10) catch 0);
+    };
     const acq = acquire(c, jr, runner_token, &acquire_retry_ms) catch |e|
         return fail(c, "acquirejob", e);
     if (acq.status.class() != .success) return failBody(c, "acquirejob", acq);

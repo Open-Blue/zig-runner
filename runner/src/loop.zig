@@ -25,6 +25,8 @@ const jsonString = @import("loop/exchange.zig").jsonString;
 const trust = @import("trust.zig");
 const Idle = @import("loop/idle.zig").Idle;
 const logfmt = @import("logfmt.zig");
+const scaleset = @import("github/scaleset.zig");
+const priority = @import("priority.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -103,6 +105,10 @@ pub const Runner = struct {
     /// The pool's idle exit (`RUNNER_IDLE_EXIT`, `loop/idle.zig`): every job is taken through it.
     /// Null when the idle exit is off. A test may set one before `poolWith`, which then uses it.
     idle: ?*Idle = null,
+    /// The JIT runner the scale-set listener registered for this cycle's job (`Listener`), which
+    /// the cycle runs instead of registering one; null on the classic path. Its job was admitted
+    /// before it was acquired, so the cycle does not look at the gate before it polls.
+    jit: ?jitconfig.Jit = null,
 };
 
 /// Poll responses are 202 when idle. A fresh token is minted before the old one can expire.
@@ -127,7 +133,9 @@ pub const Cycle = union(enum) {
 /// They share the configuration, the log sinks and the database connection (all safe to share).
 /// Returns once every runner has stopped: the most severe exit code among them.
 pub fn pool(c: Runner, n: u32) !Exit {
-    return poolWith(c, n, {});
+    if (c.cfg.scale_set.len == 0) return poolWith(c, n, {});
+    const l = try Listener.create(c, n);
+    return poolWith(c, n, ScaleSetServing{ .l = l });
 }
 
 /// `pool`, with each runner's task running `serving.run(runner, index)` in place of `serve`, for a
@@ -138,6 +146,10 @@ pub fn pool(c: Runner, n: u32) !Exit {
 /// writer) and its place in the pool, and answers the exit code. `{}` is GitHub's `serve`.
 pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
     const Slot = SlotOf(@TypeOf(serving));
+    // A serving with work of its own beside the runners' (the scale-set listener) starts it once
+    // the runners are about to listen, and its exit counts with theirs.
+    const with_task = comptime @typeInfo(@TypeOf(serving)) == .@"struct" and
+        @hasDecl(@TypeOf(serving), "start");
     // What this runner trusts, once: a runner that trusts no ref fails every job, and one that
     // trusts every ref runs pull requests, so neither may go unnoticed (#105).
     const refs = c.cfg.trusted_refs;
@@ -249,6 +261,10 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
         break :no null;
     } else null;
     defer if (idling) |*f| f.cancel(c.io);
+    if (with_task) serving.start(memory) catch |e| {
+        try logfmt.line(c.err, .err, "listener_not_started", "err={t}", .{e});
+        return .config;
+    };
     var group: std.Io.Group = .init;
     for (slots, 0..) |*s, i| {
         s.* = .{ .c = c, .index = i, .serving = serving };
@@ -270,6 +286,10 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
     for (slots) |s| if (@backingInt(s.exit) > @backingInt(worst)) {
         worst = s.exit;
     };
+    if (with_task) {
+        const e = serving.stop();
+        if (@backingInt(e) > @backingInt(worst)) worst = e;
+    }
     if (worst == .done and idle != null and idleExit()) return .idle;
     return worst;
 }
@@ -953,6 +973,600 @@ fn copyJit(arena: Allocator, jit: jitconfig.Jit) !jitconfig.Jit {
     return .{ .runner_id = jit.runner_id, .runner_name = try arena.dupe(u8, jit.runner_name), .files = files };
 }
 
+/// The pool's work as GitHub's runner scale set (`RUNNER_SCALE_SET`, #231): `poolWith`'s serving,
+/// whose runners take their JIT configs from the listener, and whose listener runs beside them.
+pub const ScaleSetServing = struct {
+    l: *Listener,
+
+    /// Before the runners start: the listener's place at the gate, and its task.
+    pub fn start(s: ScaleSetServing, memory: ?*admission.Admission) !void {
+        return s.l.start(memory);
+    }
+
+    /// One runner of the pool (`Listener.serveSlot`).
+    pub fn run(s: ScaleSetServing, c: Runner, index: usize) Exit {
+        return s.l.serveSlot(c, index);
+    }
+
+    /// Once every runner has stopped: the listener's own exit, its session deleted.
+    pub fn stop(s: ScaleSetServing) Exit {
+        return s.l.stop();
+    }
+};
+
+/// One listener per process for a runner scale set (#231). It holds the scale set's message
+/// session and is told of each job before any runner has it (`JobAvailable`: its repository,
+/// workflow, name, event and labels). Each job offered joins a line ordered by priority
+/// (`RUNNER_PRIORITY_POLICY`, then `RUNNER_PRIORITY_DEFAULT`), raised by its wait
+/// (`priority.effective`), then by arrival. The memory gate decides on each in that order, with
+/// what jobs of its name were learned to take (`Admission.offer`), as long as a runner of the pool
+/// is idle. What fits is acquired (`acquirejobs`) and a JIT runner registered for it
+/// (`generatejitconfig`), handed to an idle runner, which runs the job as on the classic path:
+/// broker session, `acquirejob`, `Renewer`, `CancelWatch`, `completejob`, and the trust gate at
+/// the job's start, which stays the authority. A job that does not fit is not acquired: it stays
+/// in GitHub's queue, and in the line, and is offered again when memory frees (`Admission.changes`,
+/// a runner done) or at each `Admission.recheck`. A job that did not fit keeps its room: one behind
+/// it passes only if both fit (`Admission.Offered.ahead_mb`), so a stream of small jobs cannot
+/// starve a big one, and aging brings a low one to the head.
+pub const Listener = struct {
+    c: Runner,
+    /// The pool's memory gate, null without one (`RUNNER_ADMISSION=false`): every job fits.
+    memory: ?*admission.Admission = null,
+    client: scaleset.Client,
+    /// One per runner of the pool: where it is handed its JIT runner.
+    boxes: []Mailbox,
+    /// The jobs offered and not acquired (`order` ranks them).
+    line: [max_line]Waiting = undefined,
+    line_len: usize = 0,
+    /// Counts the jobs that joined the line: their arrival order.
+    seq: u64 = 0,
+    /// The last message handled, passed to the next poll (`lastMessageId`).
+    last_id: u64 = 0,
+    /// The request ids acquired lately: a message delivered again (its acknowledgement lost) does
+    /// not register a second runner for a job.
+    recent: [64]u64 = @splat(0),
+    recent_at: usize = 0,
+    /// The awake clock in ms; the aging tests move their own (as `Idle.clock`).
+    clock: *const fn (std.Io) i64 = awakeMs,
+    /// The listener ended (a stop, or a configuration it cannot work with): the runners stop too.
+    done: std.atomic.Value(bool) = .init(false),
+    exit: Exit = .done,
+    future: ?std.Io.Future(void) = null,
+    /// The line was full once: said once.
+    line_full_told: bool = false,
+
+    /// The most jobs kept waiting at a time; beyond them a job offered is left to GitHub's queue,
+    /// whose statistics still count it.
+    const max_line = 256;
+
+    const Waiting = struct {
+        request_id: u64,
+        key: u64,
+        /// Its event is one the runner trusts (`Admission.Offered.trusted`).
+        trusted: bool,
+        level: priority.Level,
+        seq: u64,
+        since_ms: i64,
+        /// Its hold was said: once per job.
+        told: bool = false,
+        name_buf: [64]u8 = undefined,
+        name_len: u8 = 0,
+
+        fn name(w: *const Waiting) []const u8 {
+            return w.name_buf[0..w.name_len];
+        }
+    };
+
+    /// One runner's place: idle, handed a JIT runner, or running it.
+    const Mailbox = struct {
+        state: std.atomic.Value(State) = .init(.idle),
+        /// Holds `jit` while the runner has it.
+        arena: std.heap.ArenaAllocator,
+        jit: jitconfig.Jit = undefined,
+        /// The job it was registered for, whose reservation goes when its cycle ends if no runner
+        /// took it (`Gate.take`).
+        request_id: u64 = 0,
+
+        const State = enum(u8) { idle, handed, busy };
+    };
+
+    fn awakeMs(io: std.Io) i64 {
+        return std.Io.Clock.awake.now(io).toMilliseconds();
+    }
+
+    /// A listener for a pool of `n` runners, in `c`'s arena (the process's).
+    pub fn create(c: Runner, n: u32) !*Listener {
+        const l = try c.arena.create(Listener);
+        l.* = .{
+            .c = c,
+            .client = .{ .io = c.io, .cfg = c.cfg },
+            .boxes = try c.arena.alloc(Mailbox, n),
+        };
+        for (l.boxes) |*b| b.* = .{ .arena = .init(c.gpa) };
+        return l;
+    }
+
+    fn start(l: *Listener, memory: ?*admission.Admission) !void {
+        l.memory = memory;
+        if (memory) |m| {
+            const entries = try l.c.arena.alloc(admission.Admission.Pending, l.boxes.len);
+            @memset(entries, .{});
+            m.mu.lockUncancelable(m.io);
+            m.pending = entries;
+            m.mu.unlock(m.io);
+        }
+        l.future = try l.c.io.concurrent(run, .{l});
+    }
+
+    fn stop(l: *Listener) Exit {
+        if (l.future) |*f| f.await(l.c.io);
+        l.future = null;
+        for (l.boxes) |*b| b.arena.deinit();
+        return l.exit;
+    }
+
+    fn run(l: *Listener) void {
+        defer l.done.store(true, .release);
+        l.exit = l.listen() catch |e| blk: {
+            if (e == error.Canceled) break :blk .done;
+            // Said already, with its exit (`renew`).
+            if (e == error.ScaleSetSessionLost) break :blk l.exit;
+            sayLine(l.c, .err, "scale_set_listener_stopped", "err={t}", .{e});
+            break :blk .internal;
+        };
+    }
+
+    /// Runner `index` of the pool: waits to be handed a JIT runner, runs its cycle, and is idle
+    /// again, until a stop or the listener's end.
+    fn serveSlot(l: *Listener, c: Runner, index: usize) Exit {
+        const box = &l.boxes[index];
+        var ending: ?std.Io.Future(void) = null;
+        defer if (ending) |*f| f.await(c.io);
+        while (true) {
+            while (box.state.load(.acquire) != .handed) {
+                if (stopRequested() or l.done.load(.acquire)) return .done;
+                c.io.sleep(.fromMilliseconds(hold_step_ms), .awake) catch return .done;
+            }
+            box.state.store(.busy, .release);
+            var cycle_arena: std.heap.ArenaAllocator = .init(c.gpa);
+            defer cycle_arena.deinit();
+            var cc = c;
+            cc.arena = cycle_arena.allocator();
+            cc.ending = &ending;
+            cc.next = null;
+            cc.jit = box.jit;
+            cc.name = box.jit.runner_name;
+            const r = cycle(cc) catch |e| r: {
+                if (e == error.Canceled) return .done;
+                logfmt.line(c.err, .err, "runner_stopped", "err={t}", .{e}) catch |we|
+                    std.log.debug("log: {t}", .{we});
+                break :r Cycle{ .failed = .{ .exit = .internal } };
+            };
+            c.err.flush() catch |e| std.log.debug("log: {t}", .{e});
+            if (c.gate) |g| {
+                g.leave(false);
+                _ = g.ended();
+            }
+            // Its job admitted, and run by another runner or by none: what it reserved goes.
+            if (l.memory) |m| m.dropPending(box.request_id);
+            _ = box.arena.reset(.retain_capacity);
+            box.state.store(.idle, .release);
+            if (r == .stopped or stopRequested()) return .done;
+        }
+    }
+
+    /// The listener's life: the scale set and its session, then polls, the line and its jobs
+    /// until a stop, and the session deleted at the end. A configuration GitHub refuses ends it,
+    /// and the pool with it; anything else is tried again, with a growing wait (`backoffSecs`).
+    fn listen(l: *Listener) !Exit {
+        var scratch: std.heap.ArenaAllocator = .init(l.c.gpa);
+        defer scratch.deinit();
+        var failures: u32 = 0;
+        // The scale set, and a session for it.
+        while (true) {
+            if (stopRequested()) return .done;
+            _ = scratch.reset(.retain_capacity);
+            var refusal: jitconfig.Refusal = .{};
+            if (l.open(scratch.allocator(), &refusal)) |_| break else |e| {
+                if (try l.refused(e, refusal)) |exit| return exit;
+                failures += 1;
+                if (!try l.wait(failures)) return .done;
+            }
+        }
+        defer {
+            var a: std.heap.ArenaAllocator = .init(l.c.gpa);
+            defer a.deinit();
+            if (!l.client.deleteSession(a.allocator()))
+                sayLine(l.c, .warn, "scale_set_session_not_deleted", "scale_set={f}", .{
+                    logfmt.q(l.c.cfg.scale_set),
+                });
+        }
+        sayUnallocated(l.c, "listening as scale set '{s}' (id {d}) for {d} runners", .{
+            l.c.cfg.scale_set, l.client.scale_set_id, l.boxes.len,
+        });
+
+        var in_flight: ?*Poll = null;
+        defer if (in_flight) |p| p.end(l.c);
+        failures = 0;
+        while (!stopRequested()) {
+            _ = scratch.reset(.retain_capacity);
+            const arena = scratch.allocator();
+            if (in_flight == null) in_flight = try Poll.start(l);
+            const p = in_flight.?;
+            // Until the poll is answered, or something may have made room: a runner done, a
+            // reservation dropped, or the gate's recheck.
+            const seen = if (l.memory) |m| m.changes() else 0;
+            const idle_before = l.idleCount();
+            const recheck_ms: i64 = if (l.memory) |m| m.recheck.toMilliseconds() else 5000;
+            var waited_ms: i64 = 0;
+            while (!p.done.load(.acquire) and !stopRequested() and waited_ms < recheck_ms and
+                (if (l.memory) |m| m.changes() == seen else true) and l.idleCount() == idle_before)
+            {
+                try l.c.io.sleep(.fromMilliseconds(hold_step_ms), .awake);
+                waited_ms += hold_step_ms;
+            }
+            if (stopRequested()) break;
+            if (p.done.load(.acquire)) {
+                in_flight = null;
+                defer p.end(l.c);
+                if (try l.answered(arena, p)) failures = 0 else {
+                    failures += 1;
+                    if (!try l.wait(failures)) break;
+                }
+            } else if (p.timedOut(l.c.io)) {
+                in_flight = null;
+                p.end(l.c);
+                sayUnallocated(l.c, "scale set '{s}': no answer to a poll in {d} s; polling " ++
+                    "again", .{
+                    l.c.cfg.scale_set, @divTrunc(poll_timeout.nanoseconds, std.time.ns_per_s),
+                });
+            }
+            try l.consider(arena);
+        }
+        return .done;
+    }
+
+    /// Finds or makes the scale set, and makes its session.
+    fn open(l: *Listener, arena: Allocator, refusal: *jitconfig.Refusal) !void {
+        try l.client.connect(arena, refusal);
+        _ = try l.client.scaleSet(arena, l.c.cfg.scale_set, l.c.cfg.labels, refusal);
+        try l.client.createSession(arena, l.c.cfg.name_prefix, refusal);
+        l.last_id = 0;
+    }
+
+    /// The exit for a refusal that waiting cannot change, said; null for one to try again.
+    fn refused(l: *Listener, e: anyerror, refusal: jitconfig.Refusal) !?Exit {
+        if (e == error.Canceled) return error.Canceled;
+        var buf: [256]u8 = undefined;
+        if (e == error.SessionConflict) {
+            sayLine(l.c, .err, "scale_set_session_held", "scale_set={f} message={f} action={f}", .{
+                logfmt.q(l.c.cfg.scale_set),
+                logfmt.q(masked(l.c, &buf, refusal.message)),
+                logfmt.q("another process listens as this scale set: give each pool a scale set " ++
+                    "of its own (RUNNER_SCALE_SET)"),
+            });
+            return .config;
+        }
+        if (e == error.RateLimited) {
+            if (!try waitOutLimit(l.c, "scale_set", refusal)) return .done;
+            return null;
+        }
+        if (e == error.GithubRejected or e == error.ScaleSetRejected) {
+            if (jitconfig.refusesCredentials(refusal.status)) {
+                try sayRefused(l.c, e, refusal);
+                return .github;
+            }
+        }
+        sayLine(l.c, .warn, "scale_set_unavailable", "err={t} http={d} message={f}", .{
+            e, @backingInt(refusal.status), logfmt.q(masked(l.c, &buf, refusal.message)),
+        });
+        return null;
+    }
+
+    /// Waits `backoffSecs(failures)`: false when a stop came first.
+    fn wait(l: *Listener, failures: u32) !bool {
+        try sleepOrStop(l.c.io, backoffSecs(failures) * std.time.ms_per_s);
+        return !stopRequested();
+    }
+
+    /// What the poll `p` brought: a message's jobs joined the line and it acknowledged, nothing,
+    /// or the session made good. False after a failure, to be waited out.
+    fn answered(l: *Listener, arena: Allocator, p: *Poll) !bool {
+        var refusal: jitconfig.Refusal = .{};
+        const got = p.result catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            error.SessionExpired, error.SessionGone => return l.renew(arena, e),
+            else => {
+                _ = try l.refused(e, p.refusal);
+                return false;
+            },
+        };
+        const msg = got orelse return true;
+        try l.absorb(arena, msg);
+        // Acknowledged only now, as the Go listener does: one lost before this comes again, and
+        // `absorb` and `recent` keep a job from being taken twice.
+        const queue = l.client.queue_url.get();
+        const token = l.client.queue_token.get();
+        scaleset.deleteMessage(arena, l.c.io, queue, token, msg.id, &refusal) catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            error.SessionExpired => return l.renew(arena, e),
+            else => {
+                sayLine(l.c, .warn, "scale_set_ack_failed", "message={d} err={t}", .{ msg.id, e });
+                return false;
+            },
+        };
+        l.last_id = msg.id;
+        return true;
+    }
+
+    /// The session's queue token expired: refreshed; or the session is gone: a new one, from the
+    /// first message again (messages already handled are not lost: the line and `recent` hold
+    /// what they said).
+    fn renew(l: *Listener, arena: Allocator, why: anyerror) !bool {
+        var refusal: jitconfig.Refusal = .{};
+        if (why == error.SessionExpired) {
+            if (l.client.refreshSession(arena, &refusal)) |_| return true else |e| {
+                if (e == error.Canceled) return e;
+            }
+        }
+        sayUnallocated(l.c, "scale set '{s}': the message session expired; making a new one", .{
+            l.c.cfg.scale_set,
+        });
+        l.client.createSession(arena, l.c.cfg.name_prefix, &refusal) catch |e| {
+            if (try l.refused(e, refusal)) |exit| {
+                l.exit = exit;
+                return error.ScaleSetSessionLost;
+            }
+            return false;
+        };
+        l.last_id = 0;
+        return true;
+    }
+
+    /// A message's job messages: each job offered joins the line (once, however often the message
+    /// comes), and a job GitHub completed leaves it, and the gate if it was admitted.
+    fn absorb(l: *Listener, arena: Allocator, msg: scaleset.Message) !void {
+        const cfg = l.c.cfg;
+        const policy: priority.Policy = if (l.memory) |m| m.policy else .{};
+        for (msg.jobs) |j| switch (j.kind) {
+            .available => {
+                if (j.request_id == 0) continue;
+                if (l.find(j.request_id) != null or l.known(j.request_id)) continue;
+                if (l.line_len == max_line) {
+                    if (!l.line_full_told) sayUnallocated(l.c, "scale set '{s}': {d} jobs wait " ++
+                        "already; more are left to GitHub's queue", .{ cfg.scale_set, max_line });
+                    l.line_full_told = true;
+                    continue;
+                }
+                const ref = scaleset.workflowFileRef(j.workflow_ref);
+                const g: @import("job.zig").Github = .{
+                    .repository = j.repository,
+                    .ref = ref,
+                    .event_name = j.event,
+                    .workflow_ref = j.workflow_ref,
+                };
+                const w = &l.line[l.line_len];
+                w.* = .{
+                    .request_id = j.request_id,
+                    .key = admission.jobKeyIn(
+                        trust.vouches(cfg.trusted_refs, cfg.trusted_events, g),
+                        j.repository,
+                        j.workflow_ref,
+                        j.display_name,
+                    ),
+                    .trusted = null ==
+                        try trust.refusal(arena, cfg.trusted_refs, cfg.trusted_events, g),
+                    .level = policy.resolve(.{
+                        .repository = j.repository,
+                        .workflow_ref = j.workflow_ref,
+                        .event = j.event,
+                        .ref = ref,
+                        .job = j.display_name,
+                    }) orelse cfg.admission_limits.priority.default,
+                    .seq = l.seq,
+                    .since_ms = l.clock(l.c.io),
+                };
+                const n = @min(j.display_name.len, w.name_buf.len);
+                @memcpy(w.name_buf[0..n], j.display_name[0..n]);
+                w.name_len = std.math.lossyCast(u8, n);
+                l.seq += 1;
+                l.line_len += 1;
+            },
+            .completed => {
+                if (l.find(j.request_id)) |i| l.remove(i);
+                if (l.memory) |m| m.dropPending(j.request_id);
+            },
+            .assigned, .started, .other => {},
+        };
+    }
+
+    /// Offers the line's jobs to the gate, first in line first, while a runner is idle; acquires
+    /// those it admits, and hands each a JIT runner.
+    fn consider(l: *Listener, arena: Allocator) !void {
+        var free = l.idleCount();
+        if (l.line_len == 0 or free == 0) return;
+        const now_ms = l.clock(l.c.io);
+        const age_step = l.c.cfg.admission_limits.priority.age_step_ms;
+        var order_buf: [max_line]usize = undefined;
+        const order = rank(l.line[0..l.line_len], now_ms, age_step, &order_buf);
+        var ids: std.ArrayList(u64) = .empty;
+        var ahead_mb: u64 = 0;
+        for (order) |i| {
+            if (free == 0) break;
+            const w = &l.line[i];
+            if (l.memory) |m| switch (m.offer(.{
+                .request_id = w.request_id,
+                .key = w.key,
+                .trusted = w.trusted,
+                .ahead_mb = ahead_mb,
+            })) {
+                .admitted => {},
+                .forced => |h| sayUnallocated(l.c, "job '{s}' is acquired without the room it " ++
+                    "asks for, as nothing else runs or is about to: {f}", .{ w.name(), h }),
+                .held => |h| {
+                    if (!w.told) sayUnallocated(l.c, "job '{s}' waits in GitHub's queue for " ++
+                        "room in memory: {f}", .{ w.name(), h });
+                    w.told = true;
+                    // The first that waits keeps its room from the ones behind it.
+                    if (ahead_mb == 0)
+                        ahead_mb = if (w.trusted) m.estimate(w.key) else admission.Learned.min_mb;
+                    continue;
+                },
+                .full => break,
+            };
+            try ids.append(arena, w.request_id);
+            free -= 1;
+        }
+        if (ids.items.len == 0) return;
+        var refusal: jitconfig.Refusal = .{};
+        const acquired = l.client.acquireJobs(arena, ids.items, &refusal) catch |e| {
+            for (ids.items) |id| if (l.memory) |m| m.dropPending(id);
+            if (e == error.Canceled) return e;
+            if (e == error.SessionExpired) {
+                _ = try l.renew(arena, e);
+                return;
+            }
+            sayLine(l.c, .warn, "scale_set_acquire_failed", "jobs={d} err={t} http={d}", .{
+                ids.items.len, e, @backingInt(refusal.status),
+            });
+            return;
+        };
+        for (ids.items) |id| {
+            const i = l.find(id).?;
+            if (std.mem.indexOfScalar(u64, acquired, id) == null) {
+                // Another runner took it first.
+                if (l.memory) |m| m.dropPending(id);
+            } else {
+                l.recent[l.recent_at] = id;
+                l.recent_at = (l.recent_at + 1) % l.recent.len;
+                sayUnallocated(l.c, "acquired job '{s}' (request {d})", .{ l.line[i].name(), id });
+                try l.hand(arena, id);
+            }
+            l.remove(i);
+        }
+    }
+
+    /// Registers a JIT runner of the scale set for the acquired job `request_id`, and hands it to
+    /// an idle runner. One that cannot be registered gives back the job's reservation: GitHub
+    /// requeues a job no runner picks up.
+    fn hand(l: *Listener, arena: Allocator, request_id: u64) !void {
+        var refusal: jitconfig.Refusal = .{};
+        var name_buf: [256]u8 = undefined;
+        const name = try runnerNameBuf(&name_buf, l.c);
+        const jit = l.client.generateJit(arena, name, &refusal) catch |e| {
+            if (l.memory) |m| m.dropPending(request_id);
+            if (e == error.Canceled) return e;
+            var buf: [256]u8 = undefined;
+            const said = logfmt.q(masked(l.c, &buf, refusal.message));
+            sayLine(l.c, .warn, "scale_set_runner_not_made", "request={d} err={t} http={d} " ++
+                "message={f}", .{ request_id, e, @backingInt(refusal.status), said });
+            return;
+        };
+        for (l.boxes) |*b| if (b.state.load(.acquire) == .idle) {
+            b.jit = try copyJit(b.arena.allocator(), jit);
+            b.request_id = request_id;
+            b.state.store(.handed, .release);
+            return;
+        };
+        // `consider` acquired no more jobs than there were idle runners, and only the listener
+        // hands them out.
+        unreachable;
+    }
+
+    fn idleCount(l: *const Listener) u32 {
+        var n: u32 = 0;
+        for (l.boxes) |*b| n += @intFromBool(b.state.load(.acquire) == .idle);
+        return n;
+    }
+
+    fn find(l: *const Listener, request_id: u64) ?usize {
+        for (l.line[0..l.line_len], 0..) |w, i| if (w.request_id == request_id) return i;
+        return null;
+    }
+
+    /// Acquired lately, or handed to a runner now.
+    fn known(l: *const Listener, request_id: u64) bool {
+        if (std.mem.indexOfScalar(u64, &l.recent, request_id) != null) return true;
+        for (l.boxes) |*b| {
+            if (b.state.load(.acquire) != .idle and b.request_id == request_id) return true;
+        }
+        return false;
+    }
+
+    fn remove(l: *Listener, i: usize) void {
+        l.line[i] = l.line[l.line_len - 1];
+        l.line_len -= 1;
+    }
+};
+
+/// The indices of `line` in the order its jobs are offered: by the level each has risen to by
+/// waiting since `since_ms` (`priority.effective`, one level per `age_step_ms`), highest first,
+/// then by arrival. A job of any level reaches `priority.max_level` within
+/// `priority.starvationBoundMs`, after which only the jobs that came before it go first.
+fn rank(line: []const Listener.Waiting, now_ms: i64, age_step_ms: u32, out: []usize) []usize {
+    const order = out[0..line.len];
+    for (order, 0..) |*o, i| o.* = i;
+    const Ctx = struct {
+        line: []const Listener.Waiting,
+        now_ms: i64,
+        step: u32,
+        fn before(ctx: @This(), x: usize, y: usize) bool {
+            const a = ctx.line[x];
+            const b = ctx.line[y];
+            const ra = priority.effective(a.level, ctx.now_ms - a.since_ms, ctx.step);
+            const rb = priority.effective(b.level, ctx.now_ms - b.since_ms, ctx.step);
+            if (ra != rb) return ra > rb;
+            return a.seq < b.seq;
+        }
+    };
+    const ctx: Ctx = .{ .line = line, .now_ms = now_ms, .step = age_step_ms };
+    std.mem.sort(usize, order, ctx, Ctx.before);
+    return order;
+}
+
+/// One long poll of the scale set's queue, in a task of its own, so that the listener can offer
+/// its line while it waits: done when answered, and given up at `poll_timeout`.
+const Poll = struct {
+    arena: std.heap.ArenaAllocator,
+    future: std.Io.Future(void) = undefined,
+    done: std.atomic.Value(bool) = .init(false),
+    started_ms: i64,
+    result: scaleset.Error!?scaleset.Message = null,
+    refusal: jitconfig.Refusal = .{},
+
+    fn start(l: *Listener) !*Poll {
+        const p = try l.c.gpa.create(Poll);
+        errdefer l.c.gpa.destroy(p);
+        const now_ms = std.Io.Clock.awake.now(l.c.io).toMilliseconds();
+        p.* = .{ .arena = .init(l.c.gpa), .started_ms = now_ms };
+        errdefer p.arena.deinit();
+        const a = p.arena.allocator();
+        // Copies: a refresh may change the client's while the poll runs.
+        const url = try a.dupe(u8, l.client.queue_url.get());
+        const token = try a.dupe(u8, l.client.queue_token.get());
+        p.future = try l.c.io.concurrent(run, .{ p, l.c.io, url, token, l.last_id, l.idleCount() });
+        return p;
+    }
+
+    fn run(p: *Poll, io: std.Io, url: []const u8, token: []const u8, last: u64, cap: u32) void {
+        defer p.done.store(true, .release);
+        const a = p.arena.allocator();
+        p.result = scaleset.getMessage(a, io, url, token, last, cap, &p.refusal);
+    }
+
+    fn timedOut(p: *const Poll, io: std.Io) bool {
+        const ms = std.Io.Clock.awake.now(io).toMilliseconds() - p.started_ms;
+        return ms > @divTrunc(poll_timeout.nanoseconds, std.time.ns_per_ms);
+    }
+
+    /// Cancelled if it is still running, and freed.
+    fn end(p: *Poll, c: Runner) void {
+        p.future.cancel(c.io);
+        p.arena.deinit();
+        c.gpa.destroy(p);
+    }
+};
+
 /// Seconds to wait after `failures` failed cycles in a row: 5, 10, 20, ... up to 5 minutes.
 fn backoffSecs(failures: u32) u32 {
     if (failures == 0) return 0;
@@ -1124,7 +1738,7 @@ pub fn cycle(c: Runner) !Cycle {
     if (c.next) |slot| slot.* = null;
     // Its session too, when it could open one.
     var opened: ?Session = null;
-    const jit = if (early) |r| taken: {
+    const jit = if (c.jit) |j| j else if (early) |r| taken: {
         const t = try r.take(c.arena);
         opened = t.session;
         break :taken switch (t.result) {
@@ -1192,7 +1806,8 @@ fn listen(
     var status: std.http.Status = .ok;
     while (true) {
         if (stopRequested()) return .stopped;
-        if (c.gate) |g| if (checkGate(c, g)) |hold| {
+        // A scale set's job was admitted before it was acquired (`Listener`).
+        if (c.jit == null) if (c.gate) |g| if (checkGate(c, g)) |hold| {
             holdingBack(c, g, hold);
             return .held;
         };
@@ -2331,4 +2946,424 @@ test "a registration made as the pool stops for idleness opens no session, and i
     r.discard(c);
     try std.testing.expectEqual(@as(u32, 0), FakeGitHub.opens);
     try std.testing.expectEqual(@as(u32, 1), FakeGitHub.removes);
+}
+
+/// A scale-set pool for the listener's tests (`ScaleSetServing`), run as `poolWith` runs one but
+/// with a memory gate of the test's: `n` runners, GitHub at `server` (the repository o/r), what
+/// is said in `out`, each runner's errors in a buffer of its own.
+const ScaleSetTest = struct {
+    const testserver = @import("github/testserver.zig");
+
+    cfg: Config,
+    log: sink.LogSink,
+    out: std.Io.Writer.Allocating,
+    lock: sink.StdoutSink.Lock,
+    err_bufs: [max][1024]u8 = undefined,
+    errs: [max]std.Io.Writer = undefined,
+    gates: [max]admission.Gate = undefined,
+    slots: [max + 1]admission.Admission.Slot = undefined,
+    memory: admission.Admission = undefined,
+    l: *Listener = undefined,
+    exit: Exit = .done,
+    running: ?std.Io.Future(void) = null,
+
+    const max = 4;
+    /// The tests' bound on waiting for an outcome: far past what any takes, and never asserted.
+    const patience = 4000;
+
+    fn init(t: *ScaleSetTest, arena: Allocator, server: *const testserver.Server) !void {
+        var url_buf: [64]u8 = undefined;
+        t.* = .{
+            .cfg = .{
+                .gh_token = "t",
+                .scope = .{ .repo = .{ .owner = "o", .name = "r" } },
+                .github_api = try arena.dupe(u8, server.url(&url_buf, "127.0.0.1", "")),
+                .scale_set = "zig-set",
+                .trusted_refs = "refs/heads/main",
+                .trusted_events = "push",
+            },
+            .log = undefined,
+            .out = .init(std.testing.allocator),
+            .lock = .{ .io = std.testing.io },
+        };
+        t.log = .{ .stdout = .{ .writer = &t.out.writer, .lock = &t.lock } };
+        stop_signals.store(0, .release);
+    }
+
+    /// A gate of the test's, whose machine has `available_mb` (`setAvailable`) and no pressure.
+    fn withMemory(t: *ScaleSetTest, n: usize, dir: []const u8) void {
+        t.memory = .init(std.testing.io, .{ .margin_percent = 0 }, t.slots[0 .. n + 1]);
+        t.memory.native = true;
+        t.memory.recheck = .fromMilliseconds(10);
+        t.memory.paths = .{ .meminfo = dir, .pressure = "/nonexistent" };
+    }
+
+    fn start(t: *ScaleSetTest, arena: Allocator, n: u32, memory: bool) !void {
+        const c = testRunner(arena, &t.log, &t.out.writer, &t.cfg);
+        t.l = try Listener.create(c, n);
+        try t.l.start(if (memory) &t.memory else null);
+        t.running = try std.testing.io.concurrent(run, .{ t, c, n, memory });
+    }
+
+    fn run(t: *ScaleSetTest, c: Runner, n: u32, memory: bool) void {
+        var group: std.Io.Group = .init;
+        for (0..n) |i| {
+            var sc = c;
+            t.errs[i] = .fixed(&t.err_bufs[i]);
+            sc.err = &t.errs[i];
+            if (memory) {
+                t.gates[i] = .{ .pool = &t.memory, .slot = i };
+                sc.gate = &t.gates[i];
+            }
+            group.concurrent(c.io, slotMain, .{ t.l, sc, i }) catch return;
+        }
+        group.await(c.io) catch |e| std.log.debug("group: {t}", .{e});
+        t.exit = t.l.stop();
+    }
+
+    fn slotMain(l: *Listener, c: Runner, i: usize) void {
+        _ = l.serveSlot(c, i);
+    }
+
+    /// Stops the pool as a signal does, and waits for it: its exit.
+    fn stop(t: *ScaleSetTest) Exit {
+        stop_signals.store(1, .release);
+        if (t.running) |*f| f.await(std.testing.io);
+        t.running = null;
+        stop_signals.store(0, .release);
+        return t.exit;
+    }
+
+    fn deinit(t: *ScaleSetTest) void {
+        if (t.running != null) _ = t.stop();
+        t.out.deinit();
+    }
+
+    fn said(t: *ScaleSetTest, text: []const u8) bool {
+        t.lock.mu.lockUncancelable(std.testing.io);
+        defer t.lock.mu.unlock(std.testing.io);
+        return std.mem.indexOf(u8, t.out.written(), text) != null;
+    }
+
+    /// Waits until `ok(ctx)`, looking every 5 ms, for at most `patience` looks.
+    fn eventually(ctx: anytype, comptime ok: fn (@TypeOf(ctx)) bool) !void {
+        var looks: u32 = 0;
+        while (!ok(ctx)) : (looks += 1) {
+            if (looks == patience) return error.TestOutcomeNeverCame;
+            try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+        }
+    }
+};
+
+/// The path of the `meminfo` that `writeAvailable` writes in `tmp`.
+fn meminfoIn(arena: Allocator, tmp: *const std.testing.TmpDir) ![]const u8 {
+    return std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "meminfo" });
+}
+
+fn writeAvailable(dir: std.Io.Dir, mb: u64) !void {
+    var buf: [64]u8 = undefined;
+    try dir.writeFile(std.testing.io, .{
+        .sub_path = "meminfo",
+        .data = try std.fmt.bufPrint(&buf, "MemAvailable: {d} kB\n", .{mb * 1024}),
+    });
+}
+
+const FakeScale = @import("github/testserver.zig").ScaleSet;
+
+fn acquiredCount(f: *FakeScale) usize {
+    return f.get("acquired_len");
+}
+
+test "a scale set's job that fits is acquired and run; a stop ends the session (#231)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    const fake = &server.scale;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeAvailable(tmp.dir, 8192);
+    var t: ScaleSetTest = undefined;
+    try t.init(arena, &server);
+    defer t.deinit();
+    t.withMemory(1, try meminfoIn(arena, &tmp));
+
+    fake.push(
+        \\[{"messageType":"JobAvailable","runnerRequestId":11,"ownerName":"o","repositoryName":"r",
+        \\ "jobWorkflowRef":"o/r/.github/workflows/ci.yml@refs/heads/main","jobDisplayName":"build",
+        \\ "eventName":"push","requestLabels":["zig-set"]}]
+    );
+    try t.start(arena, 1, true);
+    // The runner's cycle ran with the JIT runner made for the job: it said so, and removed that
+    // registration at its end (the fake's has no credentials, so the job itself goes no further).
+    const Done = struct {
+        fn ok(s: *@import("github/testserver.zig").Server) bool {
+            return s.runner_deletes.load(.acquire) == 1;
+        }
+    };
+    try ScaleSetTest.eventually(&server, Done.ok);
+    var ids: [4]u64 = undefined;
+    try std.testing.expectEqualSlices(u64, &.{11}, fake.acquiredIds(&ids));
+    try std.testing.expectEqual(@as(u32, 1), fake.get("jits"));
+    try std.testing.expect(t.said("acquired job 'build' (request 11)"));
+    try std.testing.expect(t.said("registered runner 'zig-"));
+    try std.testing.expect(t.said("(id 101)"));
+    // No runner registered the classic way: the one REST call was the removal.
+    try std.testing.expectEqual(@as(u32, 1), server.runners.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), fake.get("acks"));
+
+    try std.testing.expectEqual(Exit.done, t.stop());
+    try std.testing.expectEqual(@as(u32, 1), fake.get("session_deletes"));
+    // Nothing is left reserved for a job no runner has.
+    for (t.memory.pending) |p| try std.testing.expectEqual(@as(u64, 0), p.request_id);
+}
+
+test "a scale set's job with no room is not acquired, and is once memory frees (#231)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    const fake = &server.scale;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Room for one job not learned yet (256 MB natively) above the 1.5 GB floor, not two.
+    try writeAvailable(tmp.dir, 1536 + 300);
+    var t: ScaleSetTest = undefined;
+    try t.init(arena, &server);
+    defer t.deinit();
+    t.withMemory(1, try meminfoIn(arena, &tmp));
+    // A job runs already, in the gate's spare slot.
+    var busy: admission.Gate = .{ .pool = &t.memory, .slot = 1, .warm = true };
+    busy.leave(true);
+    busy.assigned(admission.jobKey("o/r", "o/r/.github/workflows/other.yml", "other"));
+
+    try t.start(arena, 1, true);
+    fake.push(
+        \\[{"messageType":"JobAvailable","runnerRequestId":21,"ownerName":"o","repositoryName":"r",
+        \\ "jobWorkflowRef":"o/r/.github/workflows/ci.yml@refs/heads/main","jobDisplayName":"test",
+        \\ "eventName":"push"}]
+    );
+    const Held = struct {
+        fn ok(tt: *ScaleSetTest) bool {
+            return tt.said("job 'test' waits in GitHub's queue for room in memory");
+        }
+    };
+    try ScaleSetTest.eventually(&t, Held.ok);
+    // Seen, and left in GitHub's queue: nothing asked for.
+    try std.testing.expectEqual(@as(u32, 0), fake.get("acquire_calls"));
+
+    // The running job ends: its room is the waiting job's.
+    _ = busy.ended();
+    try ScaleSetTest.eventually(fake, struct {
+        fn ok(f: *FakeScale) bool {
+            return acquiredCount(f) == 1;
+        }
+    }.ok);
+    var ids: [4]u64 = undefined;
+    try std.testing.expectEqualSlices(u64, &.{21}, fake.acquiredIds(&ids));
+    try std.testing.expectEqual(Exit.done, t.stop());
+}
+
+test "of two jobs offered to one runner the higher priority is acquired first (#231)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    const fake = &server.scale;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeAvailable(tmp.dir, 8192);
+    var t: ScaleSetTest = undefined;
+    try t.init(arena, &server);
+    defer t.deinit();
+    t.withMemory(1, try meminfoIn(arena, &tmp));
+    t.memory.policy = try priority.Policy.parse(arena, "high job=deploy*\n");
+
+    // The low one came first, in the same message.
+    fake.push(
+        \\[{"messageType":"JobAvailable","runnerRequestId":31,"ownerName":"o","repositoryName":"r",
+        \\ "jobWorkflowRef":"o/r/.github/workflows/ci.yml@refs/heads/main","jobDisplayName":"lint",
+        \\ "eventName":"push"},
+        \\ {"messageType":"JobAvailable","runnerRequestId":32,"ownerName":"o","repositoryName":"r",
+        \\ "jobWorkflowRef":"o/r/.github/workflows/cd.yml@refs/heads/main",
+        \\ "jobDisplayName":"deploy",
+        \\ "eventName":"push"}]
+    );
+    try t.start(arena, 1, true);
+    try ScaleSetTest.eventually(fake, struct {
+        fn ok(f: *FakeScale) bool {
+            return acquiredCount(f) == 2;
+        }
+    }.ok);
+    var ids: [4]u64 = undefined;
+    // One runner: one at a time, the deploy first; the lint once the runner was free again.
+    try std.testing.expectEqualSlices(u64, &.{ 32, 31 }, fake.acquiredIds(&ids));
+    try std.testing.expectEqual(@as(u32, 2), fake.get("acquire_calls"));
+    try std.testing.expectEqual(Exit.done, t.stop());
+}
+
+test "aging brings a low job to the head of the line, so later high ones cannot starve it (#231)" {
+    const step = 60 * std.time.ms_per_s;
+    const W = Listener.Waiting;
+    // A low job waiting since 0, and high ones that keep coming, each fresh.
+    const low: W = .{
+        .request_id = 1,
+        .key = 0,
+        .trusted = true,
+        .level = priority.low,
+        .seq = 0,
+        .since_ms = 0,
+    };
+    var high = low;
+    high.request_id = 2;
+    high.level = priority.high;
+    high.seq = 1;
+    var line = [_]W{ low, high };
+    var out: [2]usize = undefined;
+    // Five minutes in, the low one has risen five levels: still under a high one just come.
+    line[1].since_ms = 5 * step;
+    try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, rank(&line, 5 * step, step, &out));
+    // Six minutes in it is level with the next high one, and came first.
+    line[1] = high;
+    line[1].seq = 2;
+    line[1].since_ms = 6 * step;
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, rank(&line, 6 * step, step, &out));
+    // Past the bound it is ahead of any job that came after it, whatever its level.
+    const bound = priority.starvationBoundMs(priority.low, step).?;
+    line[1] = high;
+    line[1].level = priority.max_level;
+    line[1].seq = 3;
+    line[1].since_ms = bound;
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, rank(&line, bound, step, &out));
+    // Without aging, level alone: the low one waits.
+    try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, rank(&line, bound, 0, &out));
+}
+
+test "an expired scale-set session is made anew, and jobs are acquired on the new one (#231)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    const fake = &server.scale;
+    var t: ScaleSetTest = undefined;
+    try t.init(arena, &server);
+    defer t.deinit();
+    try t.start(arena, 1, false);
+    const Listening = struct {
+        fn ok(f: *FakeScale) bool {
+            return f.get("polls") > 0;
+        }
+    };
+    try ScaleSetTest.eventually(fake, Listening.ok);
+    // The service ends the session: its token is refused, and so is a refresh.
+    fake.set("expired", true);
+    try ScaleSetTest.eventually(fake, struct {
+        fn ok(f: *FakeScale) bool {
+            return f.get("sessions") == 2;
+        }
+    }.ok);
+    fake.push(
+        \\[{"messageType":"JobAvailable","runnerRequestId":41,"ownerName":"o","repositoryName":"r",
+        \\ "jobWorkflowRef":"o/r/.github/workflows/ci.yml@refs/heads/main","jobDisplayName":"build",
+        \\ "eventName":"push"}]
+    );
+    try ScaleSetTest.eventually(fake, struct {
+        fn ok(f: *FakeScale) bool {
+            return acquiredCount(f) == 1;
+        }
+    }.ok);
+    try std.testing.expect(t.said("the message session expired; making a new one"));
+    try std.testing.expectEqual(Exit.done, t.stop());
+    try std.testing.expectEqual(@as(u32, 1), fake.get("session_deletes"));
+}
+
+test "a scale set another process listens as stops the pool as a configuration error (#231)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    server.scale.set("conflict", true);
+    var t: ScaleSetTest = undefined;
+    try t.init(arena, &server);
+    defer t.deinit();
+    try t.start(arena, 2, false);
+    // It ends by itself, and the runners with it.
+    t.running.?.await(std.testing.io);
+    t.running = null;
+    try std.testing.expectEqual(Exit.config, t.exit);
+    try std.testing.expect(t.said("kind=scale_set_session_held scale_set=zig-set"));
+}
+
+test "an untrusted job is acquired at the least reservation; the trust gate refuses it (#231)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    const fake = &server.scale;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Room for 100 MB above the floor: not for a job not learned yet (256 MB natively).
+    try writeAvailable(tmp.dir, 1536 + 100);
+    var t: ScaleSetTest = undefined;
+    try t.init(arena, &server);
+    defer t.deinit();
+    t.withMemory(1, try meminfoIn(arena, &tmp));
+
+    // A pull request names the pool: acquired, not left waiting for a runner that will not come.
+    fake.push(
+        \\[{"messageType":"JobAvailable","runnerRequestId":51,"ownerName":"o","repositoryName":"r",
+        \\ "jobWorkflowRef":"o/r/.github/workflows/ci.yml@refs/pull/7/merge",
+        \\ "jobDisplayName":"build",
+        \\ "eventName":"pull_request"}]
+    );
+    try t.start(arena, 1, true);
+    try ScaleSetTest.eventually(fake, struct {
+        fn ok(f: *FakeScale) bool {
+            return acquiredCount(f) == 1;
+        }
+    }.ok);
+    // It fit: not let through as a job that never fits would be.
+    try std.testing.expect(!t.said("without the room it asks for"));
+    try std.testing.expectEqual(Exit.done, t.stop());
+
+    // At its start the trust gate, which decides, refuses it before any step: the pre-acquire
+    // check only sized its reservation.
+    var log: sink.LogSink = .{
+        .collect = .{ .arena = arena, .io = std.testing.io, .inner = &t.log },
+    };
+    const job: @import("job.zig").Job = .{
+        .plan_id = "p",
+        .job_id = "j",
+        .job_token = "t",
+        .check_run_id = 51,
+        .secrets = &.{},
+        .steps = &.{},
+        .github = .{
+            .repository = "o/r",
+            .ref = "refs/pull/7/merge",
+            .event_name = "pull_request",
+            .workflow_ref = "o/r/.github/workflows/ci.yml@refs/pull/7/merge",
+        },
+    };
+    var err_buf: [512]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    var c = testRunner(arena, &t.log, &err, &t.cfg);
+    c.gate = &t.gates[0];
+    t.gates[0].leave(true);
+    const refused = (try @import("loop/job.zig").unrunnable(c, job, &log)).?;
+    try std.testing.expect(refused.set_up_failed);
+    try std.testing.expect(std.mem.indexOf(u8, err.buffered(), "kind=job_refused job=51") != null);
+    _ = t.gates[0].ended();
 }

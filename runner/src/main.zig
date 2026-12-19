@@ -263,7 +263,7 @@ pub fn main(process_init: std.process.Init) !u8 {
     if (cfg.check) return machineCheck(init, &cfg, &stdout.interface, err);
     if (cfg.db_check) return dbCheck(init, pg_cfg, secrets, &stdout.interface, err);
     if (cfg.exec_job) |path| return execJobFile(init, &cfg, path, log, err);
-    if (cfg.dry_run) return dryRun(arena, log, name, cfg.labels);
+    if (cfg.dry_run) return dryRun(arena, log, name, &cfg);
     var app_auth: app.Auth = undefined;
     if (cfg.gh_app) |settings| {
         app_auth = startApp(arena, io, settings, cfg.scope, log, err) catch |e| return switch (e) {
@@ -997,15 +997,25 @@ const StaleSweep = struct {
     }
 };
 
-/// `--dry-run`: the configuration was valid; say what would have been registered, and stop.
-fn dryRun(arena: std.mem.Allocator, log: *sink.LogSink, name: []const u8, labels: []const u8) !u8 {
-    const line = try std.fmt.allocPrint(
+/// `--dry-run`: the configuration was valid; say what would have been registered, and stop. With
+/// `RUNNER_SCALE_SET`, the scale set the pool would listen as instead (`loop.Listener`).
+fn dryRun(arena: std.mem.Allocator, log: *sink.LogSink, name: []const u8, cfg: *const Config) !u8 {
+    try log.say(try dryRunLine(arena, name, cfg));
+    return @backingInt(Exit.done);
+}
+
+fn dryRunLine(arena: std.mem.Allocator, name: []const u8, cfg: *const Config) ![]const u8 {
+    if (cfg.scale_set.len == 0) return std.fmt.allocPrint(
         arena,
         "dry run: would register runner '{s}' with labels '{s}'",
-        .{ name, labels },
+        .{ name, cfg.labels },
     );
-    try log.say(line);
-    return @backingInt(Exit.done);
+    return std.fmt.allocPrint(
+        arena,
+        "dry run: would listen as runner scale set '{s}' (runner group {d}, labels '{s}') for " ++
+            "{d} runners, each job decided on by the memory gate before it is acquired",
+        .{ cfg.scale_set, cfg.runner_group_id, cfg.labels, cfg.runners },
+    );
 }
 
 /// SIGTERM / SIGINT stop the runners gracefully (see `loop.stop_signals`); a second one exits.
@@ -1168,4 +1178,18 @@ fn dbCheck(
     );
     try out.print("leftover test schemas (zig_it_*): {s}\n", .{leftovers[0][0].?});
     return @backingInt(Exit.done);
+}
+
+test "a dry run says the scale set it would listen as, or the runner it would register (#231)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var cfg: Config = .{ .gh_token = "t", .scope = undefined, .runners = 3 };
+    try std.testing.expectEqualStrings(
+        "dry run: would register runner 'zig-1' with labels 'self-hosted,linux,zig'",
+        try dryRunLine(a.allocator(), "zig-1", &cfg),
+    );
+    cfg.scale_set = "zig-prod";
+    try std.testing.expectEqualStrings("dry run: would listen as runner scale set 'zig-prod' " ++
+        "(runner group 1, labels 'self-hosted,linux,zig') for 3 runners, each job decided on by " ++
+        "the memory gate before it is acquired", try dryRunLine(a.allocator(), "zig-1", &cfg));
 }
