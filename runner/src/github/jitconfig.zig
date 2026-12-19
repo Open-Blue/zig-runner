@@ -91,7 +91,9 @@ pub fn manage(
     return r;
 }
 
-fn runnersUrl(arena: Allocator, cfg: *const Config) Allocator.Error![]const u8 {
+/// GH_SCOPE's runners on GitHub's REST API: `.../repos/<o>/<r>/actions/runners` or
+/// `.../orgs/<org>/actions/runners`.
+pub fn runnersUrl(arena: Allocator, cfg: *const Config) Allocator.Error![]const u8 {
     return switch (cfg.scope) {
         .repo => |r| std.fmt.allocPrint(
             arena,

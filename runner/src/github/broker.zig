@@ -81,6 +81,9 @@ pub const RequestOptions = struct {
     /// auth).
     token: ?[]const u8 = null,
     content_type: []const u8 = "application/json",
+    /// What the answer may be: the scale-set service's message queue asks for its API version here
+    /// (`scaleset.getMessage`).
+    accept: []const u8 = "application/json",
     extra_headers: []const std.http.Header = &.{},
     /// How long one attempt may take (`net_client.Options.deadline`); null for none, for a caller
     /// that bounds the request itself or a request that lasts as long as something else does (a
@@ -117,7 +120,7 @@ pub fn request(
     opts: RequestOptions,
 ) !Response {
     var headers: std.ArrayList(std.http.Header) = .empty;
-    try headers.append(arena, .{ .name = "Accept", .value = "application/json" });
+    try headers.append(arena, .{ .name = "Accept", .value = opts.accept });
     if (opts.token) |t| try headers.append(arena, .{
         .name = "Authorization",
         .value = try std.fmt.allocPrint(arena, "Bearer {s}", .{t}),

@@ -50,6 +50,9 @@
 //!   /cdn-blob/<n>  the same bytes, but 403 for a request that carries an Authorization header (a
 //!                signed URL refuses the token it was not made for)
 //!   /sink        200, "<bytes received> <fnv1a-64 of them, hex>" for any body (an upload)
+//!   /repos/o/r/actions/runners/registration-token, /actions/runner-registration and
+//!                /actions-svc/...  GitHub's runner scale-set service, with the state and the
+//!                behaviours `ScaleSet` describes (`scaleset.zig`)
 //!   anything else 404, with GitHub's `{"message":"Not Found"}`
 //!
 //! Every connection accepted is counted in `Server.accepts`.
@@ -107,6 +110,8 @@ pub const Server = struct {
     actions: Actions,
     /// Requests to those paths so far.
     actions_calls: std.atomic.Value(u32),
+    /// The fake runner scale-set service (`ScaleSet`).
+    scale: ScaleSet,
     /// Connections left unanswered (/silent, /keep), closed by `stop`; used by the thread only.
     held: [16]Io.net.Stream,
     held_len: usize,
@@ -135,6 +140,8 @@ pub const Server = struct {
         s.results_fail_status = "503 Service Unavailable";
         s.results_fail_headers = "";
         s.held_len = 0;
+        s.scale = .{};
+        s.scale.init();
         s.thread = try std.Thread.spawn(.{}, serve, .{s});
     }
 
@@ -248,6 +255,7 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
     var runner_token: []const u8 = "-";
     var connect_buf: [32]u8 = undefined;
     var connect_version: []const u8 = "-";
+    var capacity: ?u32 = null;
     var body_len: usize = 0;
     while (true) {
         const line = r.interface.takeDelimiterInclusive('\n') catch return .close;
@@ -261,11 +269,18 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
         if (std.ascii.eqlIgnoreCase(name, "content-type")) ctype = copy(&ctype_buf, value);
         if (std.ascii.eqlIgnoreCase(name, "x-runner-token")) runner_token = copy(&token_buf, value);
         if (std.ascii.eqlIgnoreCase(name, "connect-protocol-version")) connect_version = copy(&connect_buf, value);
+        if (std.ascii.eqlIgnoreCase(name, "x-scalesetmaxcapacity"))
+            capacity = std.fmt.parseInt(u32, value, 10) catch null;
         if (std.ascii.eqlIgnoreCase(name, "content-length"))
             body_len = std.fmt.parseInt(usize, value, 10) catch 0;
     }
     var sunk: Sink = .{};
-    if (std.mem.eql(u8, path, "/sink") or std.mem.eql(u8, path, "/results-blob")) {
+    var request_buf: [4096]u8 = undefined;
+    var request_body: []const u8 = "";
+    if (ScaleSet.serves(path) and body_len <= request_buf.len) {
+        r.interface.readSliceAll(request_buf[0..body_len]) catch return .close;
+        request_body = request_buf[0..body_len];
+    } else if (std.mem.eql(u8, path, "/sink") or std.mem.eql(u8, path, "/results-blob")) {
         var left = body_len;
         var chunk: [16 * 1024]u8 = undefined;
         while (left > 0) {
@@ -411,6 +426,8 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
             ) catch return .close;
             respond(out, "201 Created", null, body);
         }
+    } else if (ScaleSet.serves(path)) {
+        s.scale.answer(out, port, method, path, auth, capacity, request_body);
     } else if (std.mem.startsWith(u8, path, "/repos/o/r/actions/runs?") or
         std.mem.startsWith(u8, path, "/repos/o/r/actions/runs/"))
     {
@@ -491,3 +508,241 @@ fn copy(buf: []u8, s: []const u8) []const u8 {
     @memcpy(buf[0..n], s[0..n]);
     return buf[0..n];
 }
+
+/// GitHub's runner scale-set service, as `scaleset.zig` talks to it: a registration token at
+/// POST /repos/o/r/actions/runners/registration-token (201 `AREGTOKEN`), exchanged at POST
+/// /actions/runner-registration (`RemoteAuth AREGTOKEN`, else 401) for the service at
+/// /actions-svc and an admin JWT that expires in 2100 (`admin`). With that token, at
+/// /actions-svc/_apis/runtime/runnerscalesets: GET (the scale set 5 `exists`, or none), POST (made,
+/// counted in `created`), and under /5: POST sessions (session `sessions`, its queue at
+/// /actions-svc/msgq/<n> with the token `mq-<n>`; 409 with `conflict`), PATCH sessions/<id>
+/// (`refreshes`; 404 once `expired`), DELETE sessions/<id> (`session_deletes`), and POST
+/// generatejitconfig (runner 100 + `jits`, of the name asked, whose `.runner` is `{}`: no
+/// credentials). With the session's token: POST acquirejobs, which acquires each id not `taken` by
+/// another scale set (in `acquired`, in the order asked for); GET msgq/<n> (each counted in
+/// `polls`, its `X-ScaleSetMaxCapacity` in `capacity`), the first message `push`ed whose id is
+/// past `lastMessageId`, else 202 after 20 ms (the service holds a poll about 50 s); DELETE
+/// msgq/<n>/<id>, the message's acknowledgement (`acks`). A token not the current one is 401, and
+/// so is every poll once `expired` (the session timed out). Every field is read and written under
+/// `mu`, by the test and the server's thread.
+pub const ScaleSet = struct {
+    mu: Io.Mutex = .init,
+    exists: bool = false,
+    created: u32 = 0,
+    registrations: u32 = 0,
+    sessions: u32 = 0,
+    conflict: bool = false,
+    expired: bool = false,
+    refreshes: u32 = 0,
+    session_deletes: u32 = 0,
+    queue: [16]Queued = undefined,
+    queue_len: usize = 0,
+    next_id: u64 = 1,
+    acks: u32 = 0,
+    polls: u32 = 0,
+    capacity: ?u32 = null,
+    acquired: [32]u64 = undefined,
+    acquired_len: usize = 0,
+    acquire_calls: u32 = 0,
+    taken: [8]u64 = undefined,
+    taken_len: usize = 0,
+    jits: u32 = 0,
+    /// The admin token, made at `init`: a JWT, never written whole in this file.
+    admin_buf: [128]u8 = undefined,
+    admin_len: usize = 0,
+
+    const Queued = struct { id: u64, batch: []const u8 };
+
+    fn init(f: *ScaleSet) void {
+        const enc = std.base64.url_safe_no_pad.Encoder;
+        var w: Io.Writer = .fixed(&f.admin_buf);
+        enc.encodeWriter(&w, "{\"alg\":\"none\"}") catch return;
+        w.writeByte('.') catch return;
+        enc.encodeWriter(&w, "{\"exp\":4102444800}") catch return;
+        w.writeAll(".x") catch return;
+        f.admin_len = w.end;
+    }
+
+    pub fn admin(f: *const ScaleSet) []const u8 {
+        return f.admin_buf[0..f.admin_len];
+    }
+
+    /// Queues a message whose job messages are `batch`, a JSON array (kept: it must outlive the
+    /// server's use of it).
+    pub fn push(f: *ScaleSet, batch: []const u8) void {
+        f.mu.lockUncancelable(std.testing.io);
+        defer f.mu.unlock(std.testing.io);
+        f.queue[f.queue_len] = .{ .id = f.next_id, .batch = batch };
+        f.queue_len += 1;
+        f.next_id += 1;
+    }
+
+    /// A copy of a field, read under the lock.
+    pub fn get(f: *ScaleSet, comptime field: []const u8) @FieldType(ScaleSet, field) {
+        f.mu.lockUncancelable(std.testing.io);
+        defer f.mu.unlock(std.testing.io);
+        return @field(f, field);
+    }
+
+    /// Sets a field under the lock.
+    pub fn set(f: *ScaleSet, comptime field: []const u8, v: @FieldType(ScaleSet, field)) void {
+        f.mu.lockUncancelable(std.testing.io);
+        defer f.mu.unlock(std.testing.io);
+        @field(f, field) = v;
+    }
+
+    /// The request ids acquired so far, in order, copied to `out`.
+    pub fn acquiredIds(f: *ScaleSet, out: []u64) []const u64 {
+        f.mu.lockUncancelable(std.testing.io);
+        defer f.mu.unlock(std.testing.io);
+        const n = @min(out.len, f.acquired_len);
+        @memcpy(out[0..n], f.acquired[0..n]);
+        return out[0..n];
+    }
+
+    /// `id` was acquired by another scale set first: acquirejobs leaves it out.
+    pub fn take(f: *ScaleSet, id: u64) void {
+        f.mu.lockUncancelable(std.testing.io);
+        defer f.mu.unlock(std.testing.io);
+        f.taken[f.taken_len] = id;
+        f.taken_len += 1;
+    }
+
+    fn serves(path: []const u8) bool {
+        return std.mem.eql(u8, path, "/repos/o/r/actions/runners/registration-token") or
+            std.mem.eql(u8, path, "/actions/runner-registration") or
+            std.mem.startsWith(u8, path, "/actions-svc/");
+    }
+
+    fn answer(
+        f: *ScaleSet,
+        out: *Io.Writer,
+        port: u16,
+        method: []const u8,
+        path: []const u8,
+        auth: []const u8,
+        capacity: ?u32,
+        body: []const u8,
+    ) void {
+        const io = std.testing.io;
+        f.mu.lockUncancelable(io);
+        defer f.mu.unlock(io);
+        var buf: [4096]u8 = undefined;
+        var w: Io.Writer = .fixed(&buf);
+        const route = path[0 .. std.mem.indexOfScalar(u8, path, '?') orelse path.len];
+        const sets = "/actions-svc/_apis/runtime/runnerscalesets";
+        var admin_auth_buf: [160]u8 = undefined;
+        const admin_auth = std.fmt.bufPrint(&admin_auth_buf, "Bearer {s}", .{f.admin()}) catch return;
+        var queue_auth_buf: [32]u8 = undefined;
+        const queue_auth = std.fmt.bufPrint(&queue_auth_buf, "Bearer mq-{d}", .{f.sessions}) catch return;
+        if (std.mem.eql(u8, route, "/repos/o/r/actions/runners/registration-token")) {
+            f.registrations += 1;
+            return respond(out, "201 Created", null, "{\"token\":\"AREGTOKEN\",\"expires_at\":\"2030-01-01T00:00:00Z\"}");
+        }
+        if (std.mem.eql(u8, route, "/actions/runner-registration")) {
+            if (!std.mem.eql(u8, auth, "RemoteAuth AREGTOKEN")) return respond(out, "401 Unauthorized", null, "");
+            w.print("{{\"url\":\"http://127.0.0.1:{d}/actions-svc/\",\"token\":\"{s}\"}}", .{ port, f.admin() }) catch return;
+            return respond(out, "200 OK", null, w.buffered());
+        }
+        if (std.mem.startsWith(u8, route, "/actions-svc/msgq/")) {
+            if (!std.mem.eql(u8, auth, queue_auth) or f.expired) return respond(out, "401 Unauthorized", null, "");
+            if (std.mem.eql(u8, method, "DELETE")) {
+                const id = std.fmt.parseInt(u64, route[std.mem.lastIndexOfScalar(u8, route, '/').? + 1 ..], 10) catch 0;
+                for (f.queue[0..f.queue_len], 0..) |q, i| if (q.id == id) {
+                    for (i + 1..f.queue_len) |k| f.queue[k - 1] = f.queue[k];
+                    f.queue_len -= 1;
+                    break;
+                };
+                f.acks += 1;
+                return out.writeAll("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n") catch return;
+            }
+            f.polls += 1;
+            f.capacity = capacity;
+            const last = if (std.mem.indexOf(u8, path, "lastMessageId=")) |i|
+                std.fmt.parseInt(u64, path[i + "lastMessageId=".len ..], 10) catch 0
+            else
+                0;
+            for (f.queue[0..f.queue_len]) |q| if (q.id > last) {
+                w.print("{{\"messageId\":{d},\"messageType\":\"RunnerScaleSetJobMessages\"," ++
+                    "\"statistics\":{{\"totalAvailableJobs\":{d}}},\"body\":", .{ q.id, f.queue_len }) catch return;
+                std.json.Stringify.value(q.batch, .{}, &w) catch return;
+                w.writeAll("}") catch return;
+                return respond(out, "200 OK", null, w.buffered());
+            };
+            // The poll held, as the service holds one, but briefly: the lock is let go meanwhile.
+            f.mu.unlock(io);
+            io.sleep(.fromMilliseconds(20), .awake) catch |e| std.log.debug("fake hold: {t}", .{e});
+            f.mu.lockUncancelable(io);
+            return respond(out, "202 Accepted", null, "");
+        }
+        if (std.mem.eql(u8, route, sets ++ "/5/acquirejobs")) {
+            if (!std.mem.eql(u8, auth, queue_auth)) return respond(out, "401 Unauthorized", null, "");
+            f.acquire_calls += 1;
+            const ids = std.json.parseFromSliceLeaky([]const u64, std.heap.page_allocator, body, .{}) catch
+                return respond(out, "400 Bad Request", null, "");
+            defer std.heap.page_allocator.free(ids);
+            w.writeAll("{\"count\":0,\"value\":[") catch return;
+            var first = true;
+            for (ids) |id| {
+                if (std.mem.indexOfScalar(u64, f.taken[0..f.taken_len], id) != null) continue;
+                if (f.acquired_len < f.acquired.len) {
+                    f.acquired[f.acquired_len] = id;
+                    f.acquired_len += 1;
+                }
+                w.print("{s}{d}", .{ if (first) "" else ",", id }) catch return;
+                first = false;
+            }
+            w.writeAll("]}") catch return;
+            return respond(out, "200 OK", null, w.buffered());
+        }
+        // Everything else is the admin's.
+        if (!std.mem.eql(u8, auth, admin_auth)) return respond(out, "401 Unauthorized", null, "");
+        if (std.mem.eql(u8, route, sets)) {
+            if (std.mem.eql(u8, method, "POST")) {
+                f.created += 1;
+                f.exists = true;
+                return respond(out, "200 OK", null, "{\"id\":5,\"name\":\"zig-set\"}");
+            }
+            return respond(out, "200 OK", null, if (f.exists)
+                "{\"count\":1,\"value\":[{\"id\":5,\"name\":\"zig-set\"}]}"
+            else
+                "{\"count\":0,\"value\":[]}");
+        }
+        if (std.mem.eql(u8, route, sets ++ "/5/sessions")) {
+            if (f.conflict) return respond(out, "409 Conflict", null, "{\"message\":\"session exists\"}");
+            f.sessions += 1;
+            f.expired = false;
+            return f.session(out, &w, port);
+        }
+        if (std.mem.startsWith(u8, route, sets ++ "/5/sessions/")) {
+            if (std.mem.eql(u8, method, "DELETE")) {
+                f.session_deletes += 1;
+                return out.writeAll("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n") catch return;
+            }
+            if (f.expired) return respond(out, "404 Not Found", null, "{\"message\":\"session not found\"}");
+            f.refreshes += 1;
+            return f.session(out, &w, port);
+        }
+        if (std.mem.eql(u8, route, sets ++ "/5/generatejitconfig")) {
+            f.jits += 1;
+            const Asked = struct { name: []const u8 };
+            const asked = std.json.parseFromSlice(Asked, std.heap.page_allocator, body, .{ .ignore_unknown_fields = true }) catch
+                return respond(out, "400 Bad Request", null, "");
+            defer asked.deinit();
+            // {".runner":"e30="}: settings of `{}`, and no credentials.
+            w.print("{{\"runner\":{{\"id\":{d},\"name\":\"{s}\"}},\"encodedJITConfig\":" ++
+                "\"eyIucnVubmVyIjoiZTMwPSJ9\"}}", .{ 100 + f.jits, asked.value.name }) catch return;
+            return respond(out, "200 OK", null, w.buffered());
+        }
+        respond(out, "404 Not Found", null, "{\"message\":\"Not Found\"}");
+    }
+
+    fn session(f: *ScaleSet, out: *Io.Writer, w: *Io.Writer, port: u16) void {
+        w.print("{{\"sessionId\":\"00000000-0000-0000-0000-{d:0>12}\",\"ownerName\":\"zig\"," ++
+            "\"messageQueueUrl\":\"http://127.0.0.1:{d}/actions-svc/msgq/{d}\"," ++
+            "\"messageQueueAccessToken\":\"mq-{d}\",\"statistics\":{{\"totalAvailableJobs\":{d}}}}}", .{
+            f.sessions, port, f.sessions, f.sessions, f.queue_len,
+        }) catch return;
+        respond(out, "200 OK", null, w.buffered());
+    }
+};
