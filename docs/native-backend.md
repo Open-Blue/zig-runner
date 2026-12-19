@@ -421,7 +421,12 @@ an id range of their own (`Backend.volumeIdBase`) and each step sees them as its
 an idmapped mount, nosuid and nodev, the same in every slot. Zig's local cache rolls its
 generations with the same script as before; the Zig cache seed (minisign-verified, its tarball
 checked against a pinned sha256) is built once per release, architecture and step user under
-`seeds/` and stacked as an image layer.
+`seeds/` and stacked as an image layer. A job never waits for another's build of one
+(`Backend.seeds`), which is `zig build --help` compiling the build runner, about 100 s on a 4 CPU
+machine, for a release the job may not use: it runs without the seed. And a missing one is left to
+the pre-warm, which starts its build within a second (memory gate allowing). Only a runner with no
+pre-warm (`RUNNER_PREWARM=false`), or a job with a `container:` image, builds a missing seed in its
+own "Set up job", as before.
 
 Cargo's target directories (`RUNNER_CARGO_TARGET_CACHE`, docs/OPERATIONS.md, "Cargo's caches")
 are not a volume a step sees: a volume bound at `target/` cannot be removed (`rm -rf target`,

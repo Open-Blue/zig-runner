@@ -119,6 +119,51 @@ pub fn holdDir(arena: Allocator, io: std.Io, dir: []const u8) !?std.Io.File {
     }
 }
 
+/// What `tryHoldDir` found.
+pub const TryHeld = union(enum) {
+    /// There, and held as `holdDir` holds it.
+    held: std.Io.File,
+    /// Not there, and no one was making it.
+    absent,
+    /// Not there, and its lock is taken: a runner is making it (or an eviction has just taken it).
+    making,
+};
+
+/// `holdDir` that does not wait for a runner making `dir`: `making` instead. An eviction under
+/// way (its lock taken, the directory still there) is waited for, as `holdDir` waits: it is short,
+/// and a directory that is there is one to hold.
+pub fn tryHoldDir(arena: Allocator, io: std.Io, dir: []const u8) !TryHeld {
+    const path = try std.fmt.allocPrint(arena, "{s}.lock", .{dir});
+    const cwd = std.Io.Dir.cwd();
+    while (true) {
+        const f = try cwd.createFile(io, path, .{ .truncate = false });
+        errdefer f.close(io);
+        if (linux.errno(linux.flock(f.handle, lock_sh | lock_nb)) != .SUCCESS) {
+            f.close(io);
+            if (cwd.access(io, dir, .{})) |_| {
+                return if (try holdDir(arena, io, dir)) |held| .{ .held = held } else .making;
+            } else |e| {
+                if (e == error.Canceled) return error.Canceled;
+                return .making;
+            }
+        }
+        if (!LayerStore.sameFile(f, path)) {
+            f.close(io);
+            continue;
+        }
+        if (cwd.access(io, dir, .{})) |_| {
+            _ = linux.utimensat(f.handle, null, null, 0);
+            return .{ .held = f };
+        } else |e| {
+            f.close(io);
+            if (e == error.Canceled) return error.Canceled;
+            return .absent;
+        }
+    }
+}
+
+const lock_nb: i32 = 4;
+
 /// `<store>/<kind>/<key>`, held (`holdDir`), or null when it is not there.
 pub fn hold(s: Store, arena: Allocator, io: std.Io, kind: []const u8, key: []const u8) !?std.Io.File {
     return holdDir(arena, io, try std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{ s.root, kind, key }));
@@ -491,7 +536,6 @@ test "native store: a key's directory is made once and published whole" {
     // Both are held, shared, by the jobs that asked: another runner's exclusive lock waits.
     const probe = try std.Io.Dir.cwd().openFile(testing.io, try std.fmt.allocPrint(arena, "{s}.lock", .{first.dir}), .{});
     defer probe.close(testing.io);
-    const lock_nb: i32 = 4;
     try testing.expect(linux.errno(linux.flock(probe.handle, lock_ex | lock_nb)) != .SUCCESS);
     first.lock.close(testing.io);
     again.lock.close(testing.io);

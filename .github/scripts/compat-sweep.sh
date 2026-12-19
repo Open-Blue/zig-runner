@@ -29,7 +29,8 @@
 # (3399), ZR_SWEEP_RUNNERS (2, jobs at once), ZR_SWEEP_MEMORY (the runner container's memory, 4g),
 # ZR_SWEEP_JOB_MB (all jobs' and each job's memory; default the runner's rule: a third kept, one job
 # two thirds of the rest), ZR_SWEEP_EVENTS (RUNNER_TRUSTED_EVENTS, push,workflow_dispatch; a
-# reusable workflow's jobs come from Gitea as `workflow_call`), ZR_FORGE_IMAGE.
+# reusable workflow's jobs come from Gitea as `workflow_call`), ZR_SWEEP_PREWARM (RUNNER_PREWARM,
+# false), ZR_FORGE_IMAGE.
 set -euo pipefail
 
 labels_ours=ubuntu-latest,ubuntu-26.04,ubuntu-24.04,ubuntu-22.04,linux,self-hosted,x64
@@ -137,7 +138,7 @@ nft add table ip filter
 nft add chain ip filter FORWARD '{ type filter hook forward priority 0; policy drop; }'
 mkdir -p /store/tmp /store/state /store/native
 export TMPDIR=/store/tmp
-export RUNNER_PREWARM=false RUNNER_COUNT="$SWEEP_RUNNERS"
+export RUNNER_PREWARM="$SWEEP_PREWARM" RUNNER_COUNT="$SWEEP_RUNNERS"
 export RUNNER_TRUSTED_REFS=refs/heads/main,refs/heads/master RUNNER_TRUSTED_EVENTS="$SWEEP_EVENTS"
 export RUNNER_LABELS="$SWEEP_LABELS" RUNNER_NATIVE_DOCKER_API=true
 export RUNNER_PLATFORM=gitea RUNNER_GITEA_URL="$FORGE_URL" RUNNER_GITEA_FETCH_INTERVAL=1
@@ -153,7 +154,7 @@ IN
 	"$bin" --version >"$out/runner-version" 2>&1 || true
 	docker run -d --name "$runner" --privileged --network host --cgroupns private --memory "$mem" --memory-swap "$mem" \
 		--oom-score-adj=800 -e FORGE_URL="$url" -e SWEEP_RUNNERS="${ZR_SWEEP_RUNNERS:-2}" -e SWEEP_LABELS="$labels_ours" \
-		-e SWEEP_JOB_MB="${ZR_SWEEP_JOB_MB:-}" -e SWEEP_EVENTS="${ZR_SWEEP_EVENTS:-push,workflow_dispatch}" \
+		-e SWEEP_JOB_MB="${ZR_SWEEP_JOB_MB:-}" -e SWEEP_PREWARM="${ZR_SWEEP_PREWARM:-false}" -e SWEEP_EVENTS="${ZR_SWEEP_EVENTS:-push,workflow_dispatch}" \
 		-v "$rdir:/live:ro" -v "$out:/out" -v "$store:/store" \
 		"$base" bash -c '/live/inner.sh >>/out/runner.log 2>&1' >/dev/null
 	for _ in $(seq 360); do
