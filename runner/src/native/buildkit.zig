@@ -4031,7 +4031,7 @@ test "buildkit: a cache the store does not serve (registry, inline, local, s3, a
         try attrs.appendSlice(a, c.attrs);
         const built = try runBuildWith(&cli, a, ref, attrs.items, &.{.{ "name", name }}, c.extra);
         try testing.expectEqual(h2.Status.ok, built.solved.status);
-        try testing.expectEqual(@as(u32, @intCast(i + 1)), fb.calls);
+        try testing.expectEqual(i + 1, @as(usize, fb.calls));
         _ = try s.images.inspect(a, name);
         var all: std.ArrayList(u8) = .empty;
         for (built.status) |m| try all.appendSlice(a, m);
