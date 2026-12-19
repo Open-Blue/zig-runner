@@ -5,8 +5,10 @@ const auth = @import("../github/auth.zig");
 const broker = @import("../github/broker.zig");
 const redact = @import("../redact.zig");
 const logfmt = @import("../logfmt.zig");
-const Runner = @import("../loop.zig").Runner;
-const Cycle = @import("../loop.zig").Cycle;
+const results = @import("../github/results.zig");
+const loop = @import("../loop.zig");
+const Runner = loop.Runner;
+const Cycle = loop.Cycle;
 
 const Allocator = std.mem.Allocator;
 
@@ -42,6 +44,67 @@ pub fn mintToken(c: Runner, creds: auth.Credentials, status: *std.http.Status) !
         try std.fmt.allocPrint(c.arena, "{x}", .{jti}),
     );
     return auth.fetchAccessToken(c.arena, c.io, creds, jwt, status);
+}
+
+/// The waits between tries of a token exchange that failed on the network (`mintTokenRetrying`).
+pub const token_retry_ms = [_]u32{ 1000, 3000 };
+
+/// `mintToken`, tried again after each of `token_retry_ms` when it fails on the network: a lookup
+/// the resolver dropped once, a connection reset. Failing at once ended the session, deleted the
+/// runner's registration and registered again after a back-off, over one lost DNS answer (#522:
+/// razorbill's `oauth token refresh` failures, each a single 5 s lookup). A refusal is not retried.
+pub fn mintTokenRetrying(c: Runner, creds: auth.Credentials, status: *std.http.Status) ![]const u8 {
+    const Mint = struct {
+        c: Runner,
+        creds: auth.Credentials,
+        status: *std.http.Status,
+        pub fn fetch(m: @This()) ![]const u8 {
+            return mintToken(m.c, m.creds, m.status);
+        }
+    };
+    return retryOnNetwork(c.io, &token_retry_ms, Mint{ .c = c, .creds = creds, .status = status });
+}
+
+/// `fetcher.fetch()`, tried again after each of `delays_ms` while it fails with an error another
+/// try may get past (`results.transientError`), unless a stop is requested meanwhile.
+fn retryOnNetwork(io: std.Io, delays_ms: []const u32, fetcher: anytype) ![]const u8 {
+    var attempt: usize = 0;
+    while (true) {
+        if (fetcher.fetch()) |t| return t else |e| {
+            if (!results.transientError(e) or attempt == delays_ms.len or loop.stopRequested()) return e;
+            logfmt.warn("token_retry", "err={t} try={d} retry_ms={d}", .{ e, attempt + 1, delays_ms[attempt] });
+            loop.sleepOrStop(io, delays_ms[attempt]) catch return e;
+            if (loop.stopRequested()) return e;
+            attempt += 1;
+        }
+    }
+}
+
+test "a token exchange is tried again on a network failure, not on a refusal, and not past its tries" {
+    const Stub = struct {
+        calls: *u32,
+        fail_first: u32,
+        fail_with: anyerror,
+        pub fn fetch(s: @This()) ![]const u8 {
+            s.calls.* += 1;
+            if (s.calls.* > s.fail_first) return "tok";
+            return s.fail_with;
+        }
+    };
+    const io = std.testing.io;
+    const delays = [_]u32{ 0, 0 };
+    var calls: u32 = 0;
+    // A lookup dropped twice, then answered: the token, on the third try.
+    try std.testing.expectEqualStrings("tok", try retryOnNetwork(io, &delays, Stub{ .calls = &calls, .fail_first = 2, .fail_with = error.DnsFailed }));
+    try std.testing.expectEqual(@as(u32, 3), calls);
+    // Still failing after every try: the error, after one try and one per delay.
+    calls = 0;
+    try std.testing.expectError(error.DnsFailed, retryOnNetwork(io, &delays, Stub{ .calls = &calls, .fail_first = 100, .fail_with = error.DnsFailed }));
+    try std.testing.expectEqual(@as(u32, 3), calls);
+    // A refusal is said at once.
+    calls = 0;
+    try std.testing.expectError(error.BadResponse, retryOnNetwork(io, &delays, Stub{ .calls = &calls, .fail_first = 100, .fail_with = error.BadResponse }));
+    try std.testing.expectEqual(@as(u32, 1), calls);
 }
 
 /// The string at `key` in the JSON object `body`, or null when it is not one. Running out of memory

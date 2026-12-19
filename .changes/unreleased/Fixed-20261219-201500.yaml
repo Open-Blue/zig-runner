@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A runner whose access token exchange fails on the network (a name lookup the resolver dropped once, a connection reset) tries it again after 1 s and 3 s, rather than ending its session, deleting its registration and registering again after a back-off. A refused exchange still fails at once. (#522)'
+time: 2026-12-19T20:15:00.000000-05:00
