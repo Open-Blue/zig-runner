@@ -14339,7 +14339,7 @@ test "native docker api: a build's RUN --mount=type=cache: kept between builds b
     try std.testing.expect(found);
 }
 
-test "native docker api: docker buildx build --cache-from and --cache-to type=gha are the layer store's, in the job's trust scope: a fork's build never gives a layer to the repository's; other caches refused by name" {
+test "native docker api: docker buildx build --cache-from and --cache-to type=gha are the layer store's, in the job's trust scope: a fork's build never gives a layer to the repository's; other caches skipped with a warning" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -14401,18 +14401,15 @@ test "native docker api: docker buildx build --cache-from and --cache-to type=gh
     // Its next build imports what it exported: the RUN is taken from the store, not run.
     const second = try runNativeJob(arena, cfg, testJob(&.{testStep(try std.mem.concat(arena, u8, &.{
         build,
-        \\# The caches BuildKit keys by LLB, refused by name, the build not run.
+        \\# The caches BuildKit keys by LLB: skipped with a warning, the image built (its RUN
+        \\# from the store), nothing written to them.
         \\c=registry.invalid/gx:cache
-        \\docker buildx build --cache-to type=registry,ref=$c,mode=max --load -t gx:2 . 2>&1 ||
-        \\  echo "registry: refused"
-        \\docker buildx build --cache-from type=registry,ref=$c --load -t gx:3 . 2>&1 ||
-        \\  echo "registry import: refused"
-        \\docker buildx build --build-arg BUILDKIT_INLINE_CACHE=1 --load -t gx:4 . 2>&1 ||
-        \\  echo "inline: refused"
-        \\docker buildx build --cache-to type=local,dest=/tmp/gx-cache --load -t gx:5 . 2>&1 ||
-        \\  echo "local: refused"
-        \\docker buildx build --no-cache --cache-to type=gha,scope=app --load -t gx:6 . 2>&1 ||
-        \\  echo "no-cache: refused"
+        \\b() { t=$1; shift; docker buildx build --progress plain "$@" --load -t "gx:$t" . 2>&1 &&
+        \\  docker image inspect "gx:$t" >/dev/null && echo "gx:$t: built"; }
+        \\b 2 --cache-to type=registry,ref=$c,mode=max
+        \\b 3 --cache-from type=registry,ref=$c
+        \\b 4 --build-arg BUILDKIT_INLINE_CACHE=1
+        \\b 5 --cache-to type=local,dest=/tmp/gx-cache
         \\echo "kept: $(ls /tmp/gx-cache 2>/dev/null | wc -l)"
         \\
     }))}), .root);
@@ -14420,20 +14417,43 @@ test "native docker api: docker buildx build --cache-from and --cache-to type=gh
     try std.testing.expect(second.res.succeeded);
     try expectAll(second.text, &.{
         "importing cache from the runner's layer store (type=gha)",
-        "the registry cache (type=registry): BuildKit's caches are keyed by the LLB",
-        "registry: refused",
-        "registry import: refused",
-        "the inline cache (type=inline, or the build argument BUILDKIT_INLINE_CACHE)",
-        "inline: refused",
-        "the local cache (type=local)",
-        "local: refused",
-        "--no-cache with a cache export (--cache-to type=gha)",
-        "no-cache: refused",
+        "[zig-runner] WARNING: cache export type=registry skipped",
+        "the registry cache (type=registry) is not written: BuildKit's caches are keyed by the LLB",
+        "gx:2: built",
+        "[zig-runner] WARNING: cache import type=registry skipped",
+        "the registry cache (type=registry) is not read",
+        "gx:3: built",
+        "[zig-runner] WARNING: cache export type=inline skipped",
+        "the inline cache (type=inline, or the build argument BUILDKIT_INLINE_CACHE) is not written",
+        "gx:4: built",
+        "[zig-runner] WARNING: cache export type=local skipped",
+        "the local cache (type=local) is not written",
+        "gx:5: built",
         "kept: 0",
     });
     try std.testing.expect(std.mem.indexOf(u8, second.text, "made: 42") == null);
+    try std.testing.expect(std.mem.indexOf(u8, second.text, "registry.invalid/gx:cache") == std.mem.lastIndexOf(u8, second.text, "registry.invalid/gx:cache"));
+    // --no-cache with the gha export: built anew, and said that later builds do not get its
+    // layers; the next build still takes the RUN's layer kept before it.
+    const third = try runNativeJob(arena, cfg, testJob(&.{testStep(try std.mem.concat(arena, u8, &.{
+        build,
+        \\docker buildx build --progress plain --no-cache --cache-to type=gha,scope=app --load \
+        \\  -t gx:6 . 2>&1 && echo "gx:6: built"
+        \\docker buildx build --progress plain --cache-from type=gha,scope=app --load -t gx:7 . 2>&1 &&
+        \\  echo "gx:7: built"
+        \\
+    }))}), .root);
+    if (!third.res.succeeded) std.debug.print("{s}\n", .{third.text});
+    try std.testing.expect(third.res.succeeded);
+    try expectAll(third.text, &.{
+        "[zig-runner] WARNING: cache export type=gha with --no-cache",
+        "this build's layers are not kept for later builds",
+        "gx:6: built",
+        "gx:7: built",
+    });
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, third.text, "made: 42"));
     // The token is in the step's script alone: never in what the builds said.
-    for ([_][]const u8{ first.text, second.text }) |text|
+    for ([_][]const u8{ first.text, second.text, third.text }) |text|
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, token));
 }
 
