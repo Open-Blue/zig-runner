@@ -412,6 +412,13 @@ pub const Running = struct {
         return r.begun;
     }
 
+    /// Whether a helper is running now (it has its lifeline, and has not ended).
+    pub fn isRunning(r: *Running, io: std.Io) bool {
+        r.mu.lockUncancelable(io);
+        defer r.mu.unlock(io);
+        return r.lifeline != null;
+    }
+
     fn wasKilled(r: *Running, io: std.Io) bool {
         r.mu.lockUncancelable(io);
         defer r.mu.unlock(io);

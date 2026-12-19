@@ -340,7 +340,11 @@ fn fetch(b: *Backend, job: job_mod.Job, u: job_mod.Uses) !Exec.LoadResult {
     try w.writeAll(" || git remote set-url origin ");
     try job_steps.shellQuote(w, url);
     try w.writeAll(")");
-    try w.writeAll("\ngit -c protocol.version=2 fetch -q --depth=1 --no-tags -- origin ");
+    // `--progress` over `-q`: git prints the server's progress once it is connected, which is what
+    // the quiet limit listens for (`Backend.fetch_quiet_limit_ms`); an explicit `--progress` wins
+    // over `-q` (git's `transport_set_verbosity`). The progress comes before `rev-parse`'s line,
+    // which stays the output's last.
+    try w.writeAll("\ngit -c protocol.version=2 fetch -q --progress --depth=1 --no-tags -- origin ");
     try job_steps.shellQuote(w, ref);
     try w.writeAll("\ngit checkout -q --detach FETCH_HEAD\nrm -f .git/FETCH_HEAD\n" ++
         "git rev-parse HEAD\n");
@@ -352,7 +356,8 @@ fn fetch(b: *Backend, job: job_mod.Job, u: job_mod.Uses) !Exec.LoadResult {
     var stopped: []const u8 = "";
     // A network failure is tried again (`fetch_retry.zig`), each time in a new layer: the one a
     // failed attempt left, with its half-made `.git`, is dropped first, as for a missing git.
-    // Each attempt is stopped at `attempt_limit_ms` or the job's cancel (`Backend.execLimited`),
+    // Each attempt is stopped at `attempt_limit_ms`, after `fetch_quiet_limit_ms` with nothing
+    // printed (a connection that never came up), or at the job's cancel (`Backend.execLimited`),
     // and a transfer that stalls ends by git's own low-speed limit (`gitEnv`).
     const cancel = if (b.cancel) |c| &c.requested else null;
     var retry = fetch_retry.Retrying.init(b.io, cancel, b.fetch_backoff_ms, "action", &b.fetch_budget, b.live_log, 0);
@@ -362,7 +367,7 @@ fn fetch(b: *Backend, job: job_mod.Job, u: job_mod.Uses) !Exec.LoadResult {
         while (true) {
             out = .{ .arena = arena };
             const mark = b.layers_pushed;
-            const ran = try b.execLimited(&.{ "sh", "-c", aw.written() }, env, &.{git_config_file}, 0, 0, out.output(), b.fetch_attempt_limit_ms);
+            const ran = try b.execLimited(&.{ "sh", "-c", aw.written() }, env, &.{git_config_file}, 0, 0, out.output(), b.fetch_attempt_limit_ms, b.fetch_quiet_limit_ms);
             ended = ran.ended;
             // `sh` found no git in the image (any image is native since P3, not only the provisioned
             // default one): the action's tarball instead (`tarball.zig`), here and for the job's later
@@ -375,10 +380,12 @@ fn fetch(b: *Backend, job: job_mod.Job, u: job_mod.Uses) !Exec.LoadResult {
             if (ended.failure.len == 0 and ended.code == 0) break;
             stopped = if (ran.timed_out)
                 try std.fmt.allocPrint(arena, "the fetch took longer than {d} seconds", .{b.fetch_attempt_limit_ms / 1000})
+            else if (ran.silent)
+                try Backend.quietWhy(arena, b.fetch_quiet_limit_ms)
             else
                 "";
-            const why = if (ran.timed_out) stopped else if (ended.failure.len > 0) ended.failure else out.text.items;
-            const again = try retry.plan(arena, ref_label, why, ran.timed_out or fetch_retry.transientText(why));
+            const why = if (stopped.len > 0) stopped else if (ended.failure.len > 0) ended.failure else out.text.items;
+            const again = try retry.plan(arena, ref_label, why, stopped.len > 0 or fetch_retry.transientText(why));
             // The failed attempt's layer goes whether another follows or not (when it made one:
             // a run that failed before it started leaves the job's earlier layer on top).
             b.dropPushedSince(mark);
@@ -1664,9 +1671,12 @@ fn testFlakyGit(arena: Allocator, tmp: *std.testing.TmpDir, cfg: *Backend.Config
     const made = try std.process.run(arena, io, .{ .argv = &.{ "chmod", "777", ctr } });
     if (made.term != .exited or made.term.exited != 0) return error.SkipZigTest;
     try tmp.dir.writeFile(io, .{ .sub_path = "rootfs/srv/bin/realgit", .data = "" });
-    // What the fetch does while it fails: say `fail_text`, or (`hang`) never answer.
+    // What the fetch does while it fails: say `fail_text`, (`hang`) never answer and print
+    // nothing, or (`talk_then_quiet`) print a progress line, say nothing for 3 s, then fetch.
     const body: []const u8 = if (std.mem.eql(u8, fail_text, hang))
         "      exec sleep 3600"
+    else if (std.mem.eql(u8, fail_text, talk_then_quiet))
+        "      echo 'remote: Enumerating objects: 3, done.' >&2; sleep 3; exec /srv/bin/realgit \"$@\""
     else
         try std.fmt.allocPrint(arena, "      cat >&2 <<'MSG'\n{s}\nMSG", .{fail_text});
     try tmp.dir.writeFile(io, .{ .sub_path = "flaky-git.sh", .flags = .{ .permissions = .fromMode(0o755) }, .data = try std.fmt.allocPrint(arena,
@@ -1691,6 +1701,9 @@ fn testFlakyGit(arena: Allocator, tmp: *std.testing.TmpDir, cfg: *Backend.Config
 
 /// `testFlakyGit`'s `fail_text` for a fetch that never answers.
 const hang = "HANG";
+/// `testFlakyGit`'s `fail_text` for a fetch that is connected (it printed) and then quiet for 3 s
+/// before it fetches: not a failure, it is the real git after.
+const talk_then_quiet = "TALK";
 
 const dns_failure = "fatal: unable to access 'https://github.com/o/comp.git/': Could not resolve host: github.com";
 
@@ -1964,6 +1977,103 @@ test "fetch retry: the job's budget ends the retries of a network that never ans
     try std.testing.expect(!r.res.succeeded and r.res.set_up_failed);
     try std.testing.expectEqual(@as(u32, 3), r.fetches);
     try std.testing.expect(std.mem.indexOf(u8, r.text, "Unable to resolve action `o/comp@v1`: the fetch took longer than 1 seconds") != null);
+}
+
+test "fetch retry: an action fetch that prints nothing is stopped at the quiet limit, well before the attempt's, and tried again" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testActions(arena, &tmp);
+    cfg.fetch_backoff_ms = 1;
+    // The attempt's own limit is an hour: only the silence can end the hung fetches.
+    cfg.fetch_attempt_limit_ms = 60 * 60 * 1000;
+    cfg.fetch_quiet_limit_ms = 1000;
+    try testFlakyGit(arena, &tmp, &cfg, 2, hang);
+    const r = try flakyJob(arena, &tmp, cfg, null);
+    errdefer std.debug.print("{s}\n", .{r.text});
+    try std.testing.expectEqual(job_steps.Outcome.success, r.res.steps[0].outcome);
+    try std.testing.expectEqual(@as(u32, 3), r.fetches);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.text, "##[warning]Failed to fetch action 'o/comp@v1' (attempt "));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.text, "nothing came back for 1 seconds (a connection that never came up). Retrying in "));
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "took longer than") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "composite step ran") != null);
+}
+
+test "fetch retry: a checkout that prints nothing is stopped at the quiet limit and tried again, and the step succeeds" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testActions(arena, &tmp);
+    cfg.fetch_backoff_ms = 1;
+    cfg.fetch_quiet_limit_ms = 1000;
+    try testFlakyGit(arena, &tmp, &cfg, 2, hang);
+    const r = try checkoutJob(arena, &tmp, cfg, null, null);
+    errdefer std.debug.print("{s}\n", .{r.text});
+    try std.testing.expect(r.res.succeeded);
+    try std.testing.expectEqual(@as(u32, 3), r.fetches);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.text, "##[warning]Failed to fetch repository 'o/r@"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.text, "nothing came back for 1 seconds (a connection that never came up). Retrying in "));
+}
+
+test "fetch retry: a fetch that printed and then goes quiet past the quiet limit is not stopped, an action's or a checkout's" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    for ([_]bool{ false, true }) |is_checkout| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var cfg = try testActions(arena, &tmp);
+        cfg.fetch_backoff_ms = 1;
+        cfg.fetch_quiet_limit_ms = 1000;
+        // The first fetch prints a progress line, then says nothing for 3 s before it fetches.
+        try testFlakyGit(arena, &tmp, &cfg, 1, talk_then_quiet);
+        const r = if (is_checkout) blk: {
+            const c = try checkoutJob(arena, &tmp, cfg, null, null);
+            break :blk .{ c.res, c.text, c.fetches };
+        } else blk: {
+            const f = try flakyJob(arena, &tmp, cfg, null);
+            break :blk .{ f.res, f.text, f.fetches };
+        };
+        const res: job_steps.Result, const text: []const u8, const fetches: u32 = r;
+        errdefer std.debug.print("{s}\n", .{text});
+        try std.testing.expect(res.succeeded);
+        try std.testing.expectEqual(@as(u32, 1), fetches);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Failed to fetch") == null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "nothing came back") == null);
+    }
+}
+
+test "the fetch scripts print git's progress: an explicit --progress wins over -q" {
+    // What the quiet limit listens for (`Backend.fetch_quiet_limit_ms`): with `-q` alone git prints
+    // nothing at all, connected or not; with `--progress` too, the server's progress once connected.
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    _ = try ownRepo(arena, &tmp, &.{.{ "README", "x\n" }});
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
+    for ([_]bool{ false, true }) |progress| {
+        const script = try std.fmt.allocPrint(arena,
+            \\set -e
+            \\d='{s}/fetched-{d}'
+            \\git init -q "$d" && cd "$d"
+            \\git remote add origin 'file://{s}/git/o/r.git'
+            \\git -c protocol.version=2 fetch -q {s}--depth=1 --no-tags -- origin v1
+        , .{ root, @intFromBool(progress), root, if (progress) "--progress " else "" });
+        const res = try std.process.run(arena, std.testing.io, .{ .argv = &.{ "sh", "-c", script } });
+        errdefer std.debug.print("{s}\n{s}\n", .{ res.stdout, res.stderr });
+        try std.testing.expect(res.term == .exited and res.term.exited == 0);
+        try std.testing.expectEqual(progress, res.stdout.len + res.stderr.len > 0);
+    }
+    const backend = @embedFile("Backend.zig");
+    const self = @embedFile("actions.zig");
+    try std.testing.expect(std.mem.indexOf(u8, backend, "\\ngit -c protocol.version=2 fetch -q --progress --no-tags") != null);
+    try std.testing.expect(std.mem.indexOf(u8, self, "\\ngit -c protocol.version=2 fetch -q --progress --depth=1 --no-tags -- origin ") != null);
 }
 
 test "fetch retry: an action fetch's warning never carries the job's secret" {
