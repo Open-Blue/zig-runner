@@ -98,6 +98,11 @@ pub const Config = struct {
     state_dir: []const u8 = "",
     runner_group_id: u64 = 1,
     name_prefix: []const u8 = "zig",
+    /// `RUNNER_SCALE_SET`: take jobs as GitHub's runner scale set of this name (#231), made in
+    /// `runner_group_id` if there is none, instead of registering a JIT runner per slot. One
+    /// listener for the process is told of each job before any runner has it, and the memory gate
+    /// decides on that job before it is acquired (`loop.Listener`). Empty: the classic path.
+    scale_set: []const u8 = "",
     /// Absent means "log to stdout only" (StdoutSink).
     database_url: ?[]const u8 = null,
     /// Base image for jobs. The default (pinned by digest; its bare name means the same) gets git,
@@ -433,6 +438,7 @@ pub const Config = struct {
         CheckWithOtherMode,
         UnknownUnsafe,
         AcceptUnsafeWithoutCheck,
+        InvalidScaleSet,
     };
 
     /// What to tell the operator for an error whose name does not say how to fix it.
@@ -486,6 +492,9 @@ pub const Config = struct {
                 "separated by commas: " ++ unsafe_names ++ " (docs/OPERATIONS.md, \"Checking a machine\").",
             error.AcceptUnsafeWithoutCheck => "--accept-unsafe only goes with --check: the runner " ++
                 "itself refuses nothing it names.",
+            error.InvalidScaleSet => "RUNNER_SCALE_SET is a scale set's name: 1 to 64 letters, " ++
+                "digits, '-', '_' or '.'. It is for GitHub (not Gitea or Forgejo), and not with " ++
+                "--once, whose one job is the classic path's.",
             error.CheckWithOtherMode => "--check is a mode of its own: drop --dry-run, " ++
                 "--exec-job and --db-check.",
             error.MissingGiteaUrl => "RUNNER_PLATFORM=gitea or forgejo needs RUNNER_GITEA_URL, the " ++
@@ -554,6 +563,9 @@ pub const Config = struct {
             !std.mem.eql(u8, c.native_cgroup, "none") and !native_cgroup.within(c.native_cgroup))
             return error.InvalidNativeCgroup;
 
+        if (c.scale_set.len > 0 and
+            (!validScaleSet(c.scale_set) or c.platform != .github or c.once))
+            return error.InvalidScaleSet;
         if (c.platform != .github) {
             // The runner's own credentials come from the state file once it has registered; the
             // registration token is asked for then, not here (`gitea/state.zig`).
@@ -631,6 +643,7 @@ pub const Config = struct {
         if (environ.get("RUNNER_STATE_DIR")) |v| c.state_dir = v;
         if (environ.get("RUNNER_GROUP_ID")) |v| c.runner_group_id = try num(u64, v);
         if (environ.get("RUNNER_NAME_PREFIX")) |v| c.name_prefix = v;
+        if (environ.get("RUNNER_SCALE_SET")) |v| c.scale_set = v;
         if (environ.get("DATABASE_URL")) |v| c.database_url = v;
         if (environ.get("DAGGER_CMD")) |v| daggerIgnored("DAGGER_CMD", v);
         if (environ.get("RUNNER_IMAGE")) |v| c.image = v;
@@ -778,6 +791,7 @@ pub const Config = struct {
         else if (eq(key, "state-dir")) c.state_dir = val //
         else if (eq(key, "group-id")) c.runner_group_id = try num(u64, val) //
         else if (eq(key, "name-prefix")) c.name_prefix = val //
+        else if (eq(key, "scale-set")) c.scale_set = val //
         else if (eq(key, "database-url")) c.database_url = val //
         else if (eq(key, "dagger-cmd")) daggerIgnored("--dagger-cmd", val) //
         else if (eq(key, "image")) c.image = val //
@@ -908,6 +922,17 @@ pub const Config = struct {
             return std.fmt.allocPrint(arena, "{s}/zig-runner", .{d});
         const home = environ.get("HOME") orelse "/tmp";
         return std.fmt.allocPrint(arena, "{s}/.local/state/zig-runner", .{home});
+    }
+
+    /// A scale set's name as it goes into the service's query unescaped: 1 to 64 of
+    /// `[A-Za-z0-9._-]`.
+    fn validScaleSet(name: []const u8) bool {
+        if (name.len == 0 or name.len > 64) return false;
+        for (name) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "._-", ch) == null)
+                return false;
+        }
+        return true;
     }
 
     fn parsePlatform(s: []const u8) error{InvalidPlatform}!Platform {
@@ -1830,4 +1855,27 @@ test "a missing or malformed GH_SCOPE, or a bad flag, says what is wanted" {
     try std.testing.expectError(error.MissingFlagValue, Config.load(&env, &help));
     const why = Config.explain(error.MissingFlagValue).?;
     try std.testing.expect(std.mem.indexOf(u8, why, "no --help") != null);
+}
+
+test "RUNNER_SCALE_SET names a GitHub scale set; a bad name, Gitea or --once is refused (#231)" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("GH_TOKEN", "t");
+    try env.put("GH_SCOPE", "o/r");
+    try std.testing.expectEqualStrings("", (try Config.load(&env, &.{"runner"})).scale_set);
+    try env.put("RUNNER_SCALE_SET", "zig-prod.arm64_1");
+    const named = try Config.load(&env, &.{"runner"});
+    try std.testing.expectEqualStrings("zig-prod.arm64_1", named.scale_set);
+    const flagged = try Config.load(&env, &.{ "runner", "--scale-set=other" });
+    try std.testing.expectEqualStrings("other", flagged.scale_set);
+    try std.testing.expectError(error.InvalidScaleSet, Config.load(&env, &.{ "runner", "--once" }));
+    const long: [65]u8 = @splat('x');
+    for ([_][]const u8{ "has space", "a&b=c", &long }) |bad| {
+        try env.put("RUNNER_SCALE_SET", bad);
+        try std.testing.expectError(error.InvalidScaleSet, Config.load(&env, &.{"runner"}));
+    }
+    try env.put("RUNNER_SCALE_SET", "zig");
+    try env.put("RUNNER_PLATFORM", "gitea");
+    try env.put("RUNNER_GITEA_URL", "https://gitea.example.com");
+    try std.testing.expectError(error.InvalidScaleSet, Config.load(&env, &.{"runner"}));
 }
