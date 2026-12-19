@@ -222,6 +222,50 @@ To change it, rename a new directory over the old one between jobs, or touch
 `.zig-runner-provisioned` in it after an in-place change: the store's layers are keyed on the
 rootfs's fingerprint (`Store.rootfsFingerprint`).
 
+#### The default image's tools
+
+The provisioning installs what workflows written for `ubuntu-latest` most often call without a
+setup action: the apt packages in `set_up.provision_packages` (git, build-essential, Python, psql,
+jq, curl and the like), and the tools below, which the Ubuntu archive has no current version of.
+Each is the version GitHub's Ubuntu 24.04 image lists (actions/runner-images 20261129.29.1),
+downloaded from its vendor and checked against a SHA-256 written in `set_up.provisioned_tools`,
+for amd64 and arm64:
+
+| Tool | Version | From | Where |
+|---|---|---|---|
+| Node.js (`node`, `npm`, `npx`, `corepack`) | 22.23.5 | nodejs.org tarball (SHASUMS256.txt, signed by a release key) | /usr/local |
+| Yarn 1 (`yarn`, `yarnpkg`) | 1.22.22 | registry.npmjs.org tarball (the registry's sha512) | /usr/local/lib/node_modules/yarn |
+| Maven (`mvn`) | 3.10.2 | archive.apache.org (signed, Maven's KEYS) | /usr/share/apache-maven-3.10.2 |
+| Docker CLI (`docker`) | 28.0.4 | download.docker.com `docker-ce-cli` for noble (signed InRelease) | /usr/bin |
+| Docker Buildx | 0.39.1 | download.docker.com `docker-buildx-plugin` | /usr/libexec/docker/cli-plugins |
+| GitHub CLI (`gh`) | 2.106.0 | github.com/cli/cli release (its checksums file) | /usr/bin |
+
+The Docker CLI is the client only: the daemon side is the job's Docker API at
+`/var/run/docker.sock` ("The job's Docker API"), where the CLI looks without `DOCKER_HOST`. Node's
+C headers are left out (65 MB): node-gyp downloads them when an addon is built. pnpm is
+`corepack enable pnpm` away, as on GitHub, whose image does not have it either. Docker Compose is
+not installed.
+
+**No JDK.** Maven needs one, and GitHub's image has five (Temurin 8 to 25, 17 the default). Here
+`mvn` runs once a step has one, which `actions/setup-java` gives; a Maven workflow usually runs it
+first (the compatibility sweep's gson did, then failed on `mvn: command not found`). A JDK would
+cost as much again as all the tools together. Measured on zr-test2 (4 CPU, 6 GB, Ubuntu 26.04
+host), provisioning the default image from cold: natively (the pull test, `ZIG_RUNNER_TEST_PULL=1`;
+"Provisioned natively in", and `du -smx /` in the job), and in Docker (the container's writable
+layer):
+
+| | Native: time | Native: job's / | Docker: time | Docker: layer |
+|---|---|---|---|---|
+| apt packages only (before) | 27 s | 509 MB | 50-55 s | 464 MB |
+| with these tools | 35-37 s | 815 MB | 60-68 s | 769 MB |
+| and `openjdk-17-jdk-headless` | | | 74 s | 1035 MB |
+
+The tools add Node 137 MB (`node` itself 120), buildx 72, the Docker CLI 42, gh 40, Maven 11,
+Yarn 6. The provisioned rootfs is made once per store and script (`rootfs/<key>`, the script's
+hash in the key) and every job's layers stack on it, so a warm job pays none of this; a new script
+makes a new rootfs, and the old one goes with the images' cap ("Eviction"). An operator who wants a
+JDK in every job can provision their own rootfs (`RUNNER_NATIVE_ROOTFS`, below).
+
 #### Running it
 
 ```

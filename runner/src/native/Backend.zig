@@ -10925,8 +10925,12 @@ test "the default image pulled and provisioned natively, then a job in it (ZIG_R
     // No operator rootfs, nor the tests' binds: the image as pulled, provisioned.
     cfg.rootfs = "";
     cfg.binds = &.{};
-    var job = testJob(&.{testStep("git --version; python3 --version; jq --version; " ++
-        "grep PRETTY /etc/os-release")});
+    // What GitHub's ubuntu-latest has and jobs call without a setup action (`set_up.provisioned_tools`).
+    // Maven needs a JDK, which the image has none of (setup-java's): `mvn` is there and says so.
+    var job = testJob(&.{testStep("set -e; git --version; python3 --version; jq --version; " ++
+        "grep PRETTY /etc/os-release; node --version; npm --version; npx --version; yarn --version; " ++
+        "docker --version; docker buildx version; gh --version; " ++
+        "mvn -v 2>&1 | grep -q JAVA_HOME && echo \"mvn $(readlink /usr/bin/mvn)\"")});
     job.github.repository = "o/r";
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
@@ -10939,8 +10943,15 @@ test "the default image pulled and provisioned natively, then a job in it (ZIG_R
     std.debug.print("{s}\n", .{text});
     if (res.engine_error) |e| std.debug.print("engine error: {s}\n", .{e});
     try std.testing.expect(res.succeeded);
-    for ([_][]const u8{ "Image: ", "Provisioned natively in", "git version", "Python 3", "jq-", "Ubuntu 24.04" }) |e|
-        try std.testing.expect(std.mem.indexOf(u8, text, e) != null);
+    const tools = set_up.provisioned_tools;
+    for ([_][]const u8{
+        "Image: ",                             "Provisioned natively in",
+        "git version",                         "Python 3",
+        "jq-",                                 "Ubuntu 24.04",
+        "v" ++ tools.node,                     tools.yarn,
+        "Docker version " ++ tools.docker_cli, "github.com/docker/buildx v" ++ tools.buildx,
+        "gh version " ++ tools.gh,             "mvn /usr/share/apache-maven-" ++ tools.maven ++ "/bin/mvn",
+    }) |e| try std.testing.expect(std.mem.indexOf(u8, text, e) != null);
 }
 
 // --- the step cache (the layer store) ---
