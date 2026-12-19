@@ -136,8 +136,8 @@ pub fn tryHoldDir(arena: Allocator, io: std.Io, dir: []const u8) !TryHeld {
     const path = try std.fmt.allocPrint(arena, "{s}.lock", .{dir});
     const cwd = std.Io.Dir.cwd();
     while (true) {
+        // Closed by hand on every way out but `held`: an errdefer would close it twice.
         const f = try cwd.createFile(io, path, .{ .truncate = false });
-        errdefer f.close(io);
         if (linux.errno(linux.flock(f.handle, lock_sh | lock_nb)) != .SUCCESS) {
             f.close(io);
             if (cwd.access(io, dir, .{})) |_| {
