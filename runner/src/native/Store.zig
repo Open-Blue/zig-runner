@@ -2906,9 +2906,13 @@ fn linkInto(
 /// what the upper has under it is dropped, but a directory both have (and the upper's is not
 /// opaque) is gone into, so a version that is new under a tool's existing directory is moved.
 /// Deletions (whiteouts) are not carried over. Directories go before files in each directory, so a
-/// marker beside a tree (the tool cache's `<arch>.complete`) appears after the tree. Each rename
-/// is atomic and `RENAME_NOREPLACE`, so a job that publishes the same name at once loses, and its
-/// copy stays in its upper. The two must be on one filesystem (`error.CrossDevice`).
+/// marker beside a tree (the tool cache's `<arch>.complete`) appears after the tree, and a
+/// directory where anything of the upper's was dropped (a name `into` has, an opaque directory,
+/// or a drop below it) publishes none of its files after that: a marker the job wrote beside a
+/// tree it reinstalled would otherwise land beside the volume's tree, which the job found broken
+/// and did not replace. Each rename is atomic and `RENAME_NOREPLACE`, so a job that publishes the
+/// same name at once loses, and its copy stays in its upper. `into` on another filesystem than the
+/// upper (the volumes' root as the operator set it up) gets a copy instead (`copyInto`).
 pub fn publishNew(
     arena: Allocator,
     io: std.Io,
@@ -2917,35 +2921,162 @@ pub fn publishNew(
     opaque_xattr: [:0]const u8,
     depth: u32,
 ) !usize {
+    return (try publishDir(arena, io, upper, into, opaque_xattr, depth)).moved;
+}
+
+const Published = struct { moved: usize = 0, dropped: bool = false };
+
+fn publishDir(
+    arena: Allocator,
+    io: std.Io,
+    upper: linux.fd_t,
+    into: linux.fd_t,
+    opaque_xattr: [:0]const u8,
+    depth: u32,
+) !Published {
     if (depth > max_depth) return error.TooDeep;
     const nodes = try listDir(arena, io, upper);
-    var moved: usize = 0;
+    var out: Published = .{};
     for ([_]bool{ true, false }) |dirs| for (nodes) |n| {
         if ((n.kind() == linux.S.IFDIR) != dirs or isWhiteout(n)) continue;
+        // Nothing but directories once something here was dropped.
+        if (!dirs and out.dropped) break;
         var ist: linux.Statx = undefined;
         switch (linux.errno(linux.statx(into, n.name, linux.AT.SYMLINK_NOFOLLOW, stat_mask, &ist))) {
             .SUCCESS => {
-                if (!dirs or (ist.mode & linux.S.IFMT) != linux.S.IFDIR) continue;
                 // Opaque: the upper's replaces the lower's, which stays. A redirect or metacopy,
                 // which the runner never turns on, is not gone into either.
-                if (overlayDir(arena, upper, n.name, opaque_xattr) catch true) continue;
+                if (!dirs or (ist.mode & linux.S.IFMT) != linux.S.IFDIR or
+                    (overlayDir(arena, upper, n.name, opaque_xattr) catch true))
+                {
+                    out.dropped = true;
+                    continue;
+                }
                 const u = try openDirAt(upper, n.name);
                 defer _ = linux.close(u);
                 const v = try openDirAt(into, n.name);
                 defer _ = linux.close(v);
-                moved += try publishNew(arena, io, u, v, opaque_xattr, depth + 1);
+                const below = try publishDir(arena, io, u, v, opaque_xattr, depth + 1);
+                out.moved += below.moved;
+                out.dropped = out.dropped or below.dropped;
             },
             .NOENT => switch (linux.errno(linux.renameat2(upper, n.name, into, n.name, .{ .NOREPLACE = true }))) {
-                .SUCCESS => moved += 1,
+                .SUCCESS => out.moved += 1,
                 // Published meanwhile by another job: its copy stays.
-                .EXIST, .NOTEMPTY => {},
-                .XDEV => return error.CrossDevice,
+                .EXIST, .NOTEMPTY => out.dropped = true,
+                .XDEV => if (try copyInto(arena, io, upper, n, into)) {
+                    out.moved += 1;
+                } else {
+                    out.dropped = true;
+                },
                 else => return error.Publish,
             },
             else => return error.Stat,
         }
     };
-    return moved;
+    return out;
+}
+
+/// `publishDir`'s rename across filesystems: the entry `n` of `upper` copied into `into` under a
+/// name of its own (`.publish-<random>`, which no tool's is), synced, and renamed to its name with
+/// `RENAME_NOREPLACE`, so it appears whole or not at all. False, with the copy removed, when the
+/// name was taken meanwhile. Logged once per process: every publish of that store copies.
+fn copyInto(arena: Allocator, io: std.Io, upper: linux.fd_t, n: Node, into: linux.fd_t) !bool {
+    if (!cross_device_said.swap(true, .monotonic))
+        std.log.info("native: the store's volumes are on another filesystem than its jobs: " ++
+            "what a job installs in the tool cache is copied into the volume, not moved", .{});
+    var raw: [8]u8 = undefined;
+    io.random(&raw);
+    const tmp = try std.fmt.allocPrintSentinel(arena, ".publish-{s}", .{&std.fmt.bytesToHex(raw, .lower)}, 0);
+    errdefer removeAt(arena, io, into, tmp, 0) catch |e|
+        std.log.warn("native: cannot remove {s}: {s}", .{ tmp, @errorName(e) });
+    try copyEntry(arena, io, upper, n, into, tmp, 0);
+    if (linux.errno(linux.syncfs(into)) != .SUCCESS) return error.Sync;
+    switch (linux.errno(linux.renameat2(into, tmp, into, n.name, .{ .NOREPLACE = true }))) {
+        .SUCCESS => return true,
+        .EXIST, .NOTEMPTY => {
+            try removeAt(arena, io, into, tmp, 0);
+            return false;
+        },
+        else => return error.Publish,
+    }
+}
+
+var cross_device_said: std.atomic.Value(bool) = .init(false);
+
+/// The entry `n` of `src` as `name` in `out`: a directory with what is in it, a regular file, or a
+/// symlink, each with its owner, mode and modification time; a directory with its xattrs too
+/// (`copyDirMeta`). Anything else (a whiteout, a device, a FIFO, a socket) is left out.
+fn copyEntry(arena: Allocator, io: std.Io, src: linux.fd_t, n: Node, out: linux.fd_t, name: [*:0]const u8, depth: u32) !void {
+    if (depth > max_depth) return error.TooDeep;
+    switch (n.kind()) {
+        linux.S.IFDIR => {
+            if (linux.errno(linux.mkdirat(out, name, 0o700)) != .SUCCESS) return error.MakeDir;
+            const s = try openDirAt(src, n.name);
+            defer _ = linux.close(s);
+            const o = try openDirAt(out, name);
+            defer _ = linux.close(o);
+            for (try listDir(arena, io, s)) |c| try copyEntry(arena, io, s, c, o, c.name, depth + 1);
+            try copyDirMeta(arena, s, o);
+        },
+        linux.S.IFREG => {
+            const in_rc = linux.openat(src, n.name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+            if (linux.errno(in_rc) != .SUCCESS) return error.Open;
+            const in = std.math.cast(linux.fd_t, in_rc) orelse return error.Open;
+            defer _ = linux.close(in);
+            const out_rc = linux.openat(out, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+            if (linux.errno(out_rc) != .SUCCESS) return error.Open;
+            const f = std.math.cast(linux.fd_t, out_rc) orelse return error.Open;
+            defer _ = linux.close(f);
+            // In the kernel where it can be; some pairs of filesystems refuse it, and are read and
+            // written instead.
+            var plain = false;
+            while (!plain) {
+                const rc = linux.copy_file_range(in, null, f, null, 1 << 30, 0);
+                switch (linux.errno(rc)) {
+                    .SUCCESS => if (rc == 0) break,
+                    .XDEV, .INVAL, .OPNOTSUPP, .NOSYS => plain = true,
+                    else => return error.Copy,
+                }
+            }
+            if (plain) {
+                var buf: [1 << 16]u8 = undefined;
+                while (true) {
+                    const got = linux.read(in, &buf, buf.len);
+                    if (linux.errno(got) != .SUCCESS) return error.Copy;
+                    if (got == 0) break;
+                    var at: usize = 0;
+                    while (at < got) {
+                        const put = linux.write(f, buf[at..].ptr, got - at);
+                        if (linux.errno(put) != .SUCCESS or put == 0) return error.Copy;
+                        at += put;
+                    }
+                }
+            }
+            if (linux.errno(linux.fchown(f, n.st.uid, n.st.gid)) != .SUCCESS) return error.Chown;
+            if (linux.errno(linux.fchmod(f, n.st.mode & 0o7777)) != .SUCCESS) return error.Chmod;
+            _ = linux.utimensat(f, null, &mtimes(n.st), 0);
+        },
+        linux.S.IFLNK => {
+            var buf: [linux.PATH_MAX]u8 = undefined;
+            const rc = linux.readlinkat(src, n.name, &buf, buf.len - 1);
+            if (linux.errno(rc) != .SUCCESS) return error.ReadLink;
+            buf[rc] = 0;
+            if (linux.errno(linux.symlinkat(buf[0..rc :0], out, name)) != .SUCCESS) return error.Symlink;
+            if (linux.errno(linux.fchownat(out, name, n.st.uid, n.st.gid, linux.AT.SYMLINK_NOFOLLOW)) != .SUCCESS)
+                return error.Chown;
+            _ = linux.utimensat(out, name, &mtimes(n.st), linux.AT.SYMLINK_NOFOLLOW);
+        },
+        else => {},
+    }
+}
+
+fn mtimes(st: linux.Statx) [2]linux.timespec {
+    const t: linux.timespec = .{
+        .sec = std.math.cast(isize, st.mtime.sec) orelse 0,
+        .nsec = std.math.cast(isize, st.mtime.nsec) orelse 0,
+    };
+    return .{ t, t };
 }
 
 /// Fills the layer directory `upper` with what the directory `lower` (a layer below it) shows
@@ -3060,6 +3191,98 @@ fn removeAt(arena: Allocator, io: std.Io, dir: linux.fd_t, name: [*:0]const u8, 
 }
 
 // --- tests ---
+
+/// A tree of `files` (paths relative to `root`, each holding its own path) made in `root`.
+fn testTree(arena: Allocator, io: std.Io, root: []const u8, files: []const []const u8) !void {
+    for (files) |f| {
+        const p = try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, f });
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(p).?);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = f });
+    }
+}
+
+fn testExists(arena: Allocator, root: []const u8, rel: []const u8) bool {
+    var st: linux.Statx = undefined;
+    const p = std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ root, rel }, 0) catch return false;
+    return linux.errno(linux.statx(linux.AT.FDCWD, p, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &st)) == .SUCCESS;
+}
+
+test "publishNew: a marker the job wrote beside a tree it reinstalled is not published beside the volume's broken tree" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const volume = try std.fmt.allocPrint(arena, "{s}/volume", .{base});
+    const upper = try std.fmt.allocPrint(arena, "{s}/upper", .{base});
+    // A job cancelled while it copied the tool: half the tree published, and no marker.
+    try testTree(arena, io, volume, &.{"t/1/x64/half"});
+    // The next job found no marker and installed it again, as tool-cache's `cacheDir` does: the
+    // tree removed and made again (opaque in its upper), then the marker beside it.
+    try testTree(arena, io, upper, &.{ "t/1/x64/half", "t/1/x64/rest", "t/1/x64.complete" });
+    const x64 = try openRoot(arena, try std.fmt.allocPrint(arena, "{s}/t/1/x64", .{upper}));
+    const opaque_xattr = "user.overlay.opaque";
+    const set = linux.fsetxattr(x64, opaque_xattr, "y", 1, 0);
+    _ = linux.close(x64);
+    if (linux.errno(set) != .SUCCESS) return error.SkipZigTest; // no user xattrs here
+    // A version that is new beside it is published all the same.
+    try testTree(arena, io, upper, &.{ "t/2/x64/whole", "t/2/x64.complete" });
+    const u = try openRoot(arena, upper);
+    defer _ = linux.close(u);
+    const v = try openRoot(arena, volume);
+    defer _ = linux.close(v);
+    _ = try publishNew(arena, io, u, v, opaque_xattr, 0);
+    try std.testing.expect(!testExists(arena, volume, "t/1/x64.complete"));
+    try std.testing.expect(!testExists(arena, volume, "t/1/x64/rest"));
+    try std.testing.expect(testExists(arena, volume, "t/2/x64/whole"));
+    try std.testing.expect(testExists(arena, volume, "t/2/x64.complete"));
+}
+
+test "publishNew: a volume on another filesystem than the upper gets a copy, whole, under the name" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const volume = try std.fmt.allocPrint(arena, "{s}/volume", .{base});
+    try std.Io.Dir.cwd().createDirPath(io, volume);
+    // The upper on /dev/shm, a tmpfs: another filesystem than the test's directory, if any is.
+    var raw: [8]u8 = undefined;
+    io.random(&raw);
+    const upper = try std.fmt.allocPrint(arena, "/dev/shm/zr-publish-{s}", .{&std.fmt.bytesToHex(raw, .lower)});
+    std.Io.Dir.cwd().createDirPath(io, upper) catch return error.SkipZigTest;
+    defer std.Io.Dir.cwd().deleteTree(io, upper) catch |e| std.debug.print("left {s}: {s}\n", .{ upper, @errorName(e) });
+    var sv: linux.Statx = undefined;
+    var su: linux.Statx = undefined;
+    _ = linux.statx(linux.AT.FDCWD, try arena.dupeSentinel(u8, volume, 0), 0, .{ .TYPE = true }, &sv);
+    _ = linux.statx(linux.AT.FDCWD, try arena.dupeSentinel(u8, upper, 0), 0, .{ .TYPE = true }, &su);
+    if (sv.dev_major == su.dev_major and sv.dev_minor == su.dev_minor) return error.SkipZigTest;
+    try testTree(arena, io, upper, &.{ "t/1/x64/bin/tool", "t/1/x64.complete" });
+    const tool = try std.fmt.allocPrintSentinel(arena, "{s}/t/1/x64/bin/tool", .{upper}, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.chmod(tool, 0o755)));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlinkat("bin/tool", linux.AT.FDCWD, try std.fmt.allocPrintSentinel(arena, "{s}/t/1/x64/link", .{upper}, 0))));
+    const u = try openRoot(arena, upper);
+    defer _ = linux.close(u);
+    const v = try openRoot(arena, volume);
+    defer _ = linux.close(v);
+    try std.testing.expectEqual(@as(usize, 1), try publishNew(arena, io, u, v, "user.overlay.opaque", 0));
+    const got = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/t/1/x64/bin/tool", .{volume}), arena, .limited(64));
+    try std.testing.expectEqualStrings("t/1/x64/bin/tool", got);
+    var st: linux.Statx = undefined;
+    _ = linux.statx(linux.AT.FDCWD, try std.fmt.allocPrintSentinel(arena, "{s}/t/1/x64/bin/tool", .{volume}, 0), 0, .{ .MODE = true }, &st);
+    try std.testing.expectEqual(@as(u32, 0o755), st.mode & 0o7777);
+    var buf: [64]u8 = undefined;
+    const n = linux.readlinkat(linux.AT.FDCWD, try std.fmt.allocPrintSentinel(arena, "{s}/t/1/x64/link", .{volume}, 0), &buf, buf.len);
+    try std.testing.expectEqualStrings("bin/tool", buf[0..n]);
+    try std.testing.expect(testExists(arena, volume, "t/1/x64.complete"));
+    // No copy left under a name of its own.
+    var it = (std.Io.Dir{ .handle = v }).iterateAssumeFirstIteration();
+    while (try it.next(io)) |e| try std.testing.expect(!std.mem.startsWith(u8, e.name, ".publish-"));
+}
 
 test "native store: inspecting the store makes nothing, and finds what the runner would refuse" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);

@@ -412,8 +412,13 @@ truncate the zig the other was running (exit 126, `Text file busy`). When the jo
 process of it left, the runner syncs the upper and moves what is new into the volume, one rename
 each with `RENAME_NOREPLACE` (`Store.publishNew`): a name the volume has (another job's, or the
 same version published first) stays, and the job's copy goes with its directory; directories go
-before files, so a tool's `<arch>.complete` marker appears after its tree; deletions are not
-carried over. Two jobs that installed the same version at once both download it, and the volume
+before files, so a tool's `<arch>.complete` marker appears after its tree; a directory where
+anything was dropped (a name the volume has, an opaque directory the job made again) publishes none
+of its files, so a marker a job wrote beside a tree it reinstalled never lands beside a broken tree
+the volume kept (a cancelled job's half copy stays unmarked, and jobs install that version in
+their own uppers until the volume is evicted); deletions are not carried over. A volume on another
+filesystem than the job's directory gets a copy instead of a rename, under a `.publish-<n>` name
+first, synced, then renamed the same way (logged once). Two jobs that installed the same version at once both download it, and the volume
 keeps one. So a stored step whose `$GITHUB_PATH` or
 `$GITHUB_ENV` names a directory in it replays only when "Set up job" checked a tree that holds
 the directory (`native/tool_trees.zig`; `Exec.toolDirNotHeld`,
