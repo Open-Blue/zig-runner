@@ -302,12 +302,18 @@ pub const Service = struct {
     env: []const Input = &.{},
     /// As written: `5432:5432`, `6379`, `127.0.0.1:8080:80`, `53/udp`.
     ports: []const Template = &.{},
+    /// `ports:` given as one expression (`${{ fromJSON(inputs.ports) }}`), whose value is the
+    /// list; `ports` is then empty. A job container's is evaluated when the job starts
+    /// (`steps/set_up.zig`, `evaluateContainer`); a service's is refused by name.
+    ports_expr: ?[]const u8 = null,
     /// Docker `create` options as one string (`--health-cmd ...`).
     options: ?Template = null,
     /// For a private registry.
     username: ?Template = null,
     password: ?Template = null,
     volumes: []const Template = &.{},
+    /// `volumes:` given as one expression, as `ports_expr` is.
+    volumes_expr: ?[]const u8 = null,
     /// Gitea's `cmd:`: the arguments the image's entrypoint is started with, in place of its
     /// default command (Docker's `create IMAGE [COMMAND]`). GitHub's message has none.
     cmd: []const Template = &.{},
@@ -1025,9 +1031,9 @@ fn parseService(
         } else if (std.mem.eql(u8, key, "env")) {
             svc.env = try mappingInputs(arena, val);
         } else if (std.mem.eql(u8, key, "ports")) {
-            svc.ports = try sequenceTemplates(arena, val);
+            if (wholeExpression(val)) |e| svc.ports_expr = e else svc.ports = try sequenceTemplates(arena, val);
         } else if (std.mem.eql(u8, key, "volumes")) {
-            svc.volumes = try sequenceTemplates(arena, val);
+            if (wholeExpression(val)) |e| svc.volumes_expr = e else svc.volumes = try sequenceTemplates(arena, val);
         } else if (std.mem.eql(u8, key, "options")) {
             svc.options = tokenTemplate(val) orelse return error.Unsupported;
         } else if (std.mem.eql(u8, key, "credentials")) {
@@ -1038,6 +1044,16 @@ fn parseService(
         }
     }
     return svc;
+}
+
+/// A list given as one expression token (`ports: ${{ fromJSON(inputs.ports) }}`): the
+/// expression, whose value is the list.
+fn wholeExpression(v: Value) ?[]const u8 {
+    const t = tokenTemplate(v) orelse return null;
+    return switch (t) {
+        .expr => |e| e,
+        .lit => null,
+    };
 }
 
 /// A sequence token of literals or expressions.
@@ -1576,6 +1592,36 @@ test "container: arrives as jobContainer, a mapping or just the image" {
     const short = try parse(a.allocator(), head ++ "\"jobContainer\":{\"type\":0,\"lit\":\"node:22\"}}");
     try std.testing.expectEqualStrings("node:22", short.container.?.image.lit);
     try std.testing.expect(short.container_error == null);
+}
+
+test "container: ports and volumes given by one expression, or by one per entry" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const head = "{\"plan\":{\"planId\":\"p\"},\"jobId\":\"j\",\"resources\":{\"endpoints\":[{\"authorization\":{\"parameters\":{\"AccessToken\":\"t\"}}}]},\"steps\":[],";
+    const whole = try parse(a.allocator(), head ++
+        \\"jobContainer":{"type":2,"map":[{"Key":{"type":0,"lit":"image"},"Value":{"type":0,"lit":"node:22"}},
+        \\ {"Key":{"type":0,"lit":"ports"},"Value":{"type":3,"expr":"fromJSON(inputs.ports)"}},
+        \\ {"Key":{"type":0,"lit":"volumes"},"Value":{"type":3,"expr":"fromJSON(inputs.vols)"}},
+        \\ {"Key":{"type":0,"lit":"options"},"Value":{"type":3,"expr":"matrix.opts"}}]}}
+    );
+    try std.testing.expect(whole.container_error == null);
+    const jc = whole.container.?;
+    try std.testing.expectEqualStrings("fromJSON(inputs.ports)", jc.ports_expr.?);
+    try std.testing.expectEqualStrings("fromJSON(inputs.vols)", jc.volumes_expr.?);
+    try std.testing.expectEqual(@as(usize, 0), jc.ports.len + jc.volumes.len);
+    try std.testing.expectEqualStrings("matrix.opts", jc.options.?.expr);
+    const each = try parse(a.allocator(), head ++
+        \\"jobContainer":{"type":2,"map":[{"Key":{"type":0,"lit":"image"},"Value":{"type":0,"lit":"node:22"}},
+        \\ {"Key":{"type":0,"lit":"volumes"},"Value":{"type":1,"seq":[{"type":0,"lit":"/data"},{"type":3,"expr":"matrix.vol"}]}}]}}
+    );
+    try std.testing.expect(each.container.?.volumes_expr == null);
+    try std.testing.expectEqualStrings("matrix.vol", each.container.?.volumes[1].expr);
+    // A list as one literal string is still not one GitHub sends.
+    const text = try parse(a.allocator(), head ++
+        \\"jobContainer":{"type":2,"map":[{"Key":{"type":0,"lit":"image"},"Value":{"type":0,"lit":"node:22"}},
+        \\ {"Key":{"type":0,"lit":"ports"},"Value":{"type":0,"lit":"80"}}]}}
+    );
+    try std.testing.expect(text.container_error != null);
 }
 
 test "github.job comes from system.github.job when the context leaves it out" {

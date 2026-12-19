@@ -15,6 +15,7 @@ const commands = @import("commands.zig");
 const config = @import("config.zig");
 const zig_release = @import("zig_release.zig");
 const basePlan = @import("steps/set_up.zig").basePlan;
+const evaluateContainer = @import("steps/set_up.zig").evaluateContainer;
 const Base = @import("steps/set_up.zig").Base;
 pub const Backend = @import("native/Backend.zig");
 const docker_action = @import("native/docker_action.zig");
@@ -1688,12 +1689,15 @@ fn runStepsPaused(
     arena: Allocator,
     io: std.Io,
     opts_in: Options,
-    job: job_mod.Job,
+    job_in: job_mod.Job,
     sh: *JobLog,
     results: []StepResult,
     control: Control,
     native: *Backend,
 ) !Result {
+    // Its container's `ports:`, `volumes:` and `options:` are made literal below
+    // (`evaluateContainer`), where the evaluator, which points at it, sees them.
+    var job = job_in;
     // Each step's `step-end:` line (`steps/step_end.zig`), made as the step finishes.
     var opts = opts_in;
     var meter: StepMeter = undefined;
@@ -1717,6 +1721,11 @@ fn runStepsPaused(
     const no_services = job.services.len == 0;
     const step_cache = opts.step_cache and !optsOutOfStepCache(ev.job_env.items) and no_services;
     const secrets: Secrets = .{};
+    // Before the image and anything of the job's base: a refused value fails the job here.
+    evaluateContainer(arena, &ev, &job, opts, &err_msg) catch |e| switch (e) {
+        error.BaseContainerFailed => return fail(sh, results, err_msg),
+        else => return e,
+    };
     const plan = basePlan(arena, io, &ev, job, opts, step_cache, sh.mark, &err_msg) catch |e| switch (e) {
         error.BaseContainerFailed => return fail(sh, results, err_msg),
         else => return e,

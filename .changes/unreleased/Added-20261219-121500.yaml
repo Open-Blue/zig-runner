@@ -1,0 +1,3 @@
+kind: Added
+body: 'A job container whose options:, ports: or volumes: are given by an expression, such as options: ${{ matrix.opts }}, - ${{ matrix.port }} or volumes: ${{ fromJSON(inputs.vols) }}, runs natively: the expressions are evaluated as the job starts and what they give is checked exactly as literal values are, before anything is mounted, published or run. A value that would be refused as written (a volume at the Docker socket, a range of ports, --privileged) is refused with the same reason, in Set up job as the job starts rather than before it. See docs/native-backend.md.'
+time: 2026-12-19T12:15:00.000000-05:00

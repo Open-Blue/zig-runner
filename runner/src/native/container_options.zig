@@ -20,8 +20,10 @@
 //! sandbox grants, so a job that silently lost one would run differently from its workflow. The
 //! job fails in "Set up job" instead, with the flag named.
 //!
-//! Only literal text is read here. An `options:` with an expression in it is decided when the job
-//! is, before any expression can be evaluated, so that job fails the same way.
+//! Only literal text is read here. A job container's `options:`, `ports:` or `volumes:` with an
+//! expression in them is decided when the job starts instead: the expressions are evaluated
+//! (`steps/set_up.zig`, `evaluateContainer`) and the literal container they give is decided by
+//! `unsupportedWith` again, with the same inputs, before anything is mounted, published or run.
 //!
 //! A service's `options:` and `volumes:` are read by the same rules (`parseFor`, `Subject`,
 //! `serviceVolume`), each carried out in the service's own sandbox or refused, never ignored;
@@ -652,7 +654,9 @@ pub fn parseIp4(s: []const u8) ?[4]u8 {
     return if (n == 4) out else null;
 }
 
-/// A job container's `ports:`, each read by `parsePort`; a literal list only. Two entries with
+/// A job container's `ports:`, each read by `parsePort`; a literal list only (one with an
+/// expression in it is evaluated first, `evaluateContainer`, and one not evaluated is refused).
+/// Two entries with
 /// one host address, port and protocol are refused, as Docker refuses the second bind.
 pub fn ports(arena: Allocator, list: []const job_mod.Template, why: *[]const u8) Error![]const Port {
     var out: std.ArrayList(Port) = .empty;
@@ -660,7 +664,7 @@ pub fn ports(arena: Allocator, list: []const job_mod.Template, why: *[]const u8)
         const raw = switch (t) {
             .lit => |l| l,
             .expr => {
-                why.* = "a job container's `ports:` given by an expression are not native yet";
+                why.* = "a job container's `ports:` given by an expression were not evaluated";
                 return error.Refused;
             },
         };
@@ -804,8 +808,13 @@ pub fn serviceVolume(arena: Allocator, name: []const u8, raw: []const u8, why: *
 
 /// What a service's literal `options:` and `volumes:` ask for that it cannot have natively, for
 /// `Backend.unsupported`, or null. Ones with an expression are read when the service starts
-/// (`steps/services.zig`, `serviceSpec`), with the same rules.
+/// (`steps/services.zig`, `serviceSpec`), with the same rules. A whole list given by one
+/// expression is not read there, so it is refused here.
 pub fn serviceUnsupported(svc: job_mod.Service) ?[]const u8 {
+    if (svc.ports_expr != null) return "a service's `ports:` given by one expression are not " ++
+        "native yet (an expression for each entry is)";
+    if (svc.volumes_expr != null) return "a service's `volumes:` given by one expression are not " ++
+        "native yet (an expression for each entry is)";
     var fba: std.heap.FixedBufferAllocator = .init(&scratch);
     var why: []const u8 = "";
     if (svc.options) |t| switch (t) {
@@ -901,7 +910,8 @@ fn cleanTarget(arena: Allocator, path: []const u8) error{ OutOfMemory, NotPlain 
 }
 
 /// A job container's `volumes:`, each read by `parseVolume`; a literal list only (one with an
-/// expression in it is decided before expressions are evaluated). Refused too: two volumes at
+/// expression in it is evaluated first, `evaluateContainer`, and one not evaluated is refused).
+/// Refused too: two volumes at
 /// one path or one named volume at two (Docker refuses the first, and the second would need a
 /// bind to be one directory in two places).
 pub fn volumes(arena: Allocator, list: []const job_mod.Template, why: *[]const u8) Error!Volumes {
@@ -916,7 +926,7 @@ pub fn volumesWith(arena: Allocator, list: []const job_mod.Template, why: *[]con
         const raw = switch (t) {
             .lit => |l| l,
             .expr => {
-                why.* = "a job container's `volumes:` given by an expression are not native yet";
+                why.* = "a job container's `volumes:` given by an expression were not evaluated";
                 return error.Refused;
             },
         };
@@ -938,7 +948,8 @@ pub fn volumesWith(arena: Allocator, list: []const job_mod.Template, why: *[]con
 /// `volumes` does not carry out, and any of its `options:` that `parse` does not carry out
 /// (docs/native-backend.md, "Job container options"). `provisioned` is whether its image is the
 /// one the runner provisions, whose step user is `RUNNER_STEP_USER`'s choice, not the
-/// container's.
+/// container's. A field with an expression in it is left to when the job starts, where this is
+/// asked again of the container its expressions give (`evaluated` is then true of it).
 pub fn unsupported(jc: job_mod.Service, provisioned: bool) ?[]const u8 {
     return unsupportedWith(jc, provisioned, false);
 }
@@ -946,7 +957,8 @@ pub fn unsupported(jc: job_mod.Service, provisioned: bool) ?[]const u8 {
 /// `unsupported`, where `socket_ok` is whether a volume at `/var/run/docker.sock` is carried out
 /// (the job has a Docker API of its own, which it then gives up).
 pub fn unsupportedWith(jc: job_mod.Service, provisioned: bool, socket_ok: bool) ?[]const u8 {
-    if (jc.ports.len > 0) {
+    const literal_volumes = jc.volumes_expr == null and !anyExpression(jc.volumes);
+    if (jc.ports_expr == null and !anyExpression(jc.ports) and jc.ports.len > 0) {
         var fba: std.heap.FixedBufferAllocator = .init(&scratch);
         var why: []const u8 = "";
         _ = ports(fba.allocator(), jc.ports, &why) catch |e| return switch (e) {
@@ -954,7 +966,7 @@ pub fn unsupportedWith(jc: job_mod.Service, provisioned: bool, socket_ok: bool) 
             error.OutOfMemory => "a job container's `ports:` are too long to read natively",
         };
     }
-    if (jc.volumes.len > 0) {
+    if (literal_volumes and jc.volumes.len > 0) {
         var fba: std.heap.FixedBufferAllocator = .init(&scratch);
         var why: []const u8 = "";
         // A named one is the job's alone: a service's named volume, which would share it, is
@@ -967,8 +979,7 @@ pub fn unsupportedWith(jc: job_mod.Service, provisioned: bool, socket_ok: bool) 
     const t = jc.options orelse return null;
     const text = switch (t) {
         .lit => |l| l,
-        .expr => return "a job container's `options:` given by an expression are not native " ++
-            "yet",
+        .expr => return null,
     };
     var fba: std.heap.FixedBufferAllocator = .init(&scratch);
     var why: []const u8 = "";
@@ -978,7 +989,10 @@ pub fn unsupportedWith(jc: job_mod.Service, provisioned: bool, socket_ok: bool) 
     };
     if (o.user != null and provisioned) return "a job container's `--user` on the default " ++
         "image, whose steps run as RUNNER_STEP_USER's user, is not native";
-    if (o.tmpfs.len > 0 and jc.volumes.len > 0) {
+    if (o.tmpfs.len > 0 and (jc.volumes.len > 0 or jc.volumes_expr != null)) {
+        // Volumes with an expression are checked against the `--tmpfs` with the rest, once
+        // evaluated.
+        if (!literal_volumes) return null;
         // Fail closed: a job whose volumes cannot be read here is not one to run natively.
         const found = volumesWith(fba.allocator(), jc.volumes, &why, socket_ok) catch return "a job container's " ++
             "`--tmpfs` could not be checked against its `volumes:`";
@@ -986,6 +1000,18 @@ pub fn unsupportedWith(jc: job_mod.Service, provisioned: bool, socket_ok: bool) 
             return "a job container's `--tmpfs` is at or beside a path a volume mounts";
     }
     return null;
+}
+
+fn anyExpression(list: []const job_mod.Template) bool {
+    for (list) |t| if (t == .expr) return true;
+    return false;
+}
+
+/// Whether a job container's `ports:`, `volumes:` and `options:` are all literal: what
+/// `unsupportedWith` decides whole.
+pub fn evaluated(jc: job_mod.Service) bool {
+    return jc.ports_expr == null and jc.volumes_expr == null and !anyExpression(jc.ports) and
+        !anyExpression(jc.volumes) and (if (jc.options) |o| o == .lit else true);
 }
 
 fn expectRefused(arena: Allocator, text: []const u8, flag: []const u8) !void {
@@ -1395,6 +1421,12 @@ test "serviceUnsupported: literal options and volumes decided before the job, ex
     try std.testing.expect(std.mem.indexOf(u8, serviceUnsupported(svc).?, "the service `redis`'s volume `cache:/data` is a named volume") != null);
     svc.volumes = &.{.{ .expr = "matrix.volume" }};
     try std.testing.expect(serviceUnsupported(svc) == null);
+    // A whole list by one expression is not read when a service starts: refused by name.
+    svc.volumes_expr = "fromJSON(inputs.vols)";
+    try std.testing.expect(std.mem.indexOf(u8, serviceUnsupported(svc).?, "`volumes:` given by one expression") != null);
+    svc.volumes_expr = null;
+    svc.ports_expr = "fromJSON(inputs.ports)";
+    try std.testing.expect(std.mem.indexOf(u8, serviceUnsupported(svc).?, "`ports:` given by one expression") != null);
 }
 
 test "unsupported: ports and volumes fall back, options by what they hold" {
@@ -1431,8 +1463,10 @@ test "unsupported: ports and volumes fall back, options by what they hold" {
     }
     jc.options = .{ .lit = "--privileged" };
     try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false).?, "--privileged") != null);
+    // An expression is decided when the job starts, by this again on what it gave.
     jc.options = .{ .expr = "matrix.options" };
-    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false).?, "expression") != null);
+    try std.testing.expect(unsupported(jc, false) == null);
+    try std.testing.expect(!evaluated(jc));
 
     // Ports Docker publishes are native (`publish.zig` decides at the job's start what the
     // operator allows); the forms that are not are refused, and the reason names the entry.
@@ -1446,8 +1480,17 @@ test "unsupported: ports and volumes fall back, options by what they hold" {
         const why = unsupported(jc, false).?;
         try std.testing.expect(std.mem.indexOf(u8, why, p) != null);
     }
-    jc.ports = &.{.{ .expr = "matrix.ports" }};
-    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false).?, "expression") != null);
+    jc.ports = &.{ .{ .lit = "8000-8010:8000-8010" }, .{ .expr = "matrix.ports" } };
+    try std.testing.expect(unsupported(jc, false) == null);
+    try std.testing.expect(!evaluated(jc));
+    jc.ports = &.{};
+    jc.ports_expr = "fromJSON(inputs.ports)";
+    try std.testing.expect(unsupported(jc, false) == null);
+    try std.testing.expect(!evaluated(jc));
+    // Never published unevaluated.
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, ports(std.testing.allocator, &.{.{ .expr = "matrix.ports" }}, &why));
+    try std.testing.expect(std.mem.indexOf(u8, why, "not evaluated") != null);
 }
 
 test "ports read as docker create -p reads them" {
@@ -1610,9 +1653,19 @@ test "unsupported: a list of volumes is carried out whole, or the job falls back
     jc.volumes = &.{ .{ .lit = "/data" }, .{ .lit = "/other:ro" } };
     const ro = unsupported(jc, false).?;
     try std.testing.expect(std.mem.indexOf(u8, ro, "`/other:ro`") != null);
-    // An expression is read after this is decided.
-    jc.volumes = &.{.{ .expr = "matrix.volume" }};
-    try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false).?, "expression") != null);
+    // An expression is decided when the job starts, the whole list with what it gave; until
+    // then none of it is mounted.
+    jc.volumes = &.{ .{ .lit = "/var/run/docker.sock:/var/run/docker.sock" }, .{ .expr = "matrix.volume" } };
+    try std.testing.expect(unsupported(jc, false) == null);
+    try std.testing.expect(!evaluated(jc));
+    try std.testing.expectError(error.Refused, volumes(a.allocator(), jc.volumes, &why));
+    jc.volumes = &.{};
+    jc.volumes_expr = "fromJSON(inputs.vols)";
+    jc.options = .{ .lit = "--tmpfs /x" };
+    try std.testing.expect(unsupported(jc, false) == null);
+    jc.volumes_expr = null;
+    jc.options = null;
+    try std.testing.expect(evaluated(jc));
     // Two volumes at one path, and one name at two paths.
     jc.volumes = &.{ .{ .lit = "a1:/x" }, .{ .lit = "b1:/x" } };
     try std.testing.expect(std.mem.indexOf(u8, unsupported(jc, false).?, "earlier volume") != null);
