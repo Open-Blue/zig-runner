@@ -746,7 +746,11 @@ and action fetches use the repository's tarball, downloaded by the runner (the t
 host only) and extracted with the image's `tar`, modes normalised as git's. No `.git`, history,
 tags, submodules or LFS content, as with actions/checkout without git. `sparse-checkout` is not
 applied there either (the tarball is the whole tree, as actions/checkout's download is), and the
-log says so.
+log says so. On GitHub the checkout's tarball is the REST API's (`/repos/{o}/{r}/tarball/{ref}`); on
+a Gitea or Forgejo instance, which has no such endpoint, it is the instance's archive
+(`/api/v1/repos/{o}/{r}/archive/{ref}.tar.gz`), with the task's token. A download that fails
+fails the step with a `##[error]` line naming the URL (its host) and the HTTP status; the token
+is never in it.
 
 **Sparse checkouts** (`sparse-checkout`, `sparse-checkout-cone-mode`): as actions/checkout v4+
 does, the patterns (one a line, trimmed, blank lines dropped) are set after the fetch and before

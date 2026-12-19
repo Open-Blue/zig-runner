@@ -121,6 +121,17 @@ pub fn checkoutSource(arena: Allocator, server_url: []const u8, repo: []const u8
     return .{ .url = try std.fmt.allocPrint(arena, "{s}/repos/{s}/tarball{s}", .{ base, repo, tail }), .token = token };
 }
 
+/// The built-in checkout's source on a Gitea or Forgejo instance, which has no `/api/v3` tarball:
+/// its API's archive of the commit or ref (`GET /api/v1/repos/{owner}/{repo}/archive/{ref}.tar.gz`,
+/// the same on both), with the task's token as `Bearer`, which reads a private repository.
+pub fn forgeCheckoutSource(arena: Allocator, server_url: []const u8, repo: []const u8, want: []const u8, token: ?[]const u8) !Source {
+    const server = std.mem.trimEnd(u8, server_url, "/");
+    return .{
+        .url = try std.fmt.allocPrint(arena, "{s}/api/v1/repos/{s}/archive/{s}.tar.gz", .{ server, repo, try refPath(arena, want) }),
+        .token = token,
+    };
+}
+
 /// An action's source: the web archive of a public repository, as git over HTTPS reads it with no
 /// token (as for any action in another repository). `ref` is a
 /// commit, a tag or a branch. The job's own repository takes `checkoutSource`, with its token.
@@ -450,6 +461,13 @@ test "sources: the API's tarball for a checkout, the web archive for an action, 
     try std.testing.expectEqualStrings("https://api.github.com/repos/o/r/tarball", c2.url);
     const c3 = try checkoutSource(arena, "https://github.com", "o/r", "feat/a b?c#d", null);
     try std.testing.expectEqualStrings("https://api.github.com/repos/o/r/tarball/feat/a%20b%3Fc%23d", c3.url);
+    // Gitea and Forgejo: the instance's API archive, the server's trailing slash dropped.
+    const g1 = try forgeCheckoutSource(arena, "http://127.0.0.1:3300/", "zradmin/pgmgr", "0475d5c8e4a8", "tok");
+    try std.testing.expectEqualStrings("http://127.0.0.1:3300/api/v1/repos/zradmin/pgmgr/archive/0475d5c8e4a8.tar.gz", g1.url);
+    try std.testing.expectEqualStrings("tok", g1.token.?);
+    const g2 = try forgeCheckoutSource(arena, "https://git.example.com", "o/r", "refs/pull/7/merge", null);
+    try std.testing.expectEqualStrings("https://git.example.com/api/v1/repos/o/r/archive/refs/pull/7/merge.tar.gz", g2.url);
+    try std.testing.expectError(error.InvalidRef, forgeCheckoutSource(arena, "https://git.example.com", "o/r", "a/../b", null));
     const s = try actionSource(arena, "https://github.com/", "actions/cache", "v4");
     try std.testing.expectEqualStrings("https://github.com/actions/cache/archive/v4.tar.gz", s.url);
     try std.testing.expect(s.token == null);
@@ -561,6 +579,9 @@ const TestServer = struct {
     drop_seen: std.atomic.Value(u32) = .init(0),
     /// `stall_path` sends its head and 100 bytes of a larger body, then nothing for 2 s.
     stall_path: []const u8 = "",
+    /// `own_path` answers the archive itself, as a Gitea instance's API does, and keeps its
+    /// Authorization in `api_auth`.
+    own_path: []const u8 = "",
 
     fn start(s: *TestServer) !void {
         const io = std.testing.io;
@@ -635,6 +656,11 @@ const TestServer = struct {
             else
                 std.fmt.bufPrint(&hb, "Location: http://localhost:{d}/cdn\r\n", .{s.port})) catch return false;
             return reply(out, "302 Found", loc, "");
+        }
+        if (s.own_path.len > 0 and std.mem.eql(u8, path, s.own_path)) {
+            @memcpy(s.api_auth[0..auth.len], auth);
+            s.api_auth_len.store(auth.len, .release);
+            return reply(out, "200 OK", "", s.body);
         }
         if (std.mem.eql(u8, path, "/cdn")) {
             if (auth.len > 0) {
@@ -1012,6 +1038,67 @@ test "native checkout in an image with no git: the tarball's tree is the git che
         std.debug.print("the listing:\n{s}\n", .{got});
         return error.TestUnexpectedResult;
     }
+}
+
+test "native checkout on Gitea in an image with no git: the instance's API archive with the task's token; a failed download is an error line with the host and the status, never the token" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try Backend.testConfig(arena, &tmp);
+    const ar = try testArchive(arena, &tmp);
+    try tmp.dir.writeFile(io, .{ .sub_path = "nogit.sh", .data = "#!/bin/sh\necho \"sh: 1: git: not found\" >&2\nexit 127\n", .flags = .{ .permissions = .fromMode(0o755) } });
+    cfg.binds = try std.mem.concat(arena, sandbox.Spec.Bind, &.{ cfg.binds, &.{.{
+        .host = try std.fmt.allocPrint(arena, "{s}/nogit.sh", .{ar.root}),
+        .at = "/usr/bin/git",
+    }} });
+    // The instance serves only its API archive: GitHub's `/api/v3/.../tarball` is a 404 there.
+    var srv: TestServer = .{
+        .own_path = try std.fmt.allocPrint(arena, "/api/v1/repos/o/r/archive/{s}.tar.gz", .{ar.sha}),
+        .body = ar.tgz,
+    };
+    try srv.start();
+    defer srv.stop();
+
+    var co = testStep("");
+    co.name = "checkout";
+    co.action = .{ .checkout = &.{.{ .name = "ref", .value = .{ .lit = ar.sha } }} };
+    const check = testStep("cat file; test -x run.sh && cat sub/deeper/n.txt");
+    var w: Io.Writer.Allocating = .init(arena);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+    var job = testJob(&.{ co, check });
+    job.github.forge = .gitea;
+    job.github.server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/", .{srv.port});
+    job.secret_vars = &.{.{ .name = "GITHUB_TOKEN", .value = "tok-123" }};
+    const res = try job_steps.run(arena, io, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job, &log);
+    try expectSucceeded(res, w.written(), 2);
+    try std.testing.expect(std.mem.indexOf(u8, w.written(), "from-the-archive") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.written(), "nested") != null);
+    try std.testing.expectEqualStrings("Bearer tok-123", srv.api_auth[0..srv.api_auth_len.load(.acquire)]);
+    try std.testing.expect(std.mem.indexOf(u8, w.written(), "tok-123") == null);
+
+    // A commit the instance does not have: the step fails with an error line that names the
+    // instance's host and the status.
+    const missing = "0123456789abcdef0123456789abcdef01234567";
+    var co2 = co;
+    co2.action = .{ .checkout = &.{.{ .name = "ref", .value = .{ .lit = missing } }} };
+    var w2: Io.Writer.Allocating = .init(arena);
+    var log2: sink.LogSink = .{ .stdout = .{ .writer = &w2.writer } };
+    var job2 = job;
+    job2.steps = &.{co2};
+    const res2 = try job_steps.run(arena, io, .{ .native = cfg, .step_user = .root, .gpa = std.testing.allocator }, job2, &log2);
+    errdefer std.debug.print("{s}\n", .{w2.written()});
+    try std.testing.expectEqual(job_steps.Outcome.failure, res2.steps[0].outcome);
+    const url = try std.fmt.allocPrint(arena, "could not download http://127.0.0.1:{d}/api/v1/repos/o/r/archive/{s}.tar.gz: HTTP 404", .{ srv.port, missing });
+    var lines = std.mem.splitScalar(u8, w2.written(), '\n');
+    const line = while (lines.next()) |l| {
+        if (std.mem.indexOf(u8, l, "##[error]could not fetch o/r@") != null) break l;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, line, url) != null);
+    try std.testing.expect(std.mem.indexOf(u8, w2.written(), "tok-123") == null);
+    try std.testing.expect(std.mem.indexOf(u8, w2.written(), "/api/v3/") == null);
 }
 
 fn between(text: []const u8, from: []const u8, to: []const u8) []const u8 {
