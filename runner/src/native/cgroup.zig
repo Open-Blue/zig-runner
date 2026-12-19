@@ -75,8 +75,8 @@ const assumed_memory: u64 = 4 << 30;
 pub const Config = struct {
     /// `RUNNER_NATIVE_CGROUP`: "" (the default above), "self", "none", or a cgroup's path.
     parent: []const u8 = "",
-    /// `RUNNER_NATIVE_MEMORY_MAX_MB`: each job's `memory.max`; null for two thirds of all jobs'
-    /// together, 0 for no limit.
+    /// `RUNNER_NATIVE_MEMORY_MAX_MB`: each job's `memory.max`; null for all jobs' together, 0 for
+    /// no limit.
     memory_max_mb: ?u32 = null,
     /// `RUNNER_NATIVE_MEMORY_TOTAL_MB`: all jobs' under the parent together; null for what
     /// `totalOf` leaves, 0 for no limit.
@@ -116,7 +116,7 @@ pub const Limits = struct {
         const job: ?u64 = if (cfg.memory_max_mb) |mb|
             (if (mb == 0) null else @as(u64, mb) << 20)
         else
-            (set_total orelse fair) / 3 * 2;
+            set_total orelse fair;
         const total: ?u64 = if (cfg.memory_total_mb != null)
             set_total
         else if (job) |j| @max(fair, j) else null;
@@ -136,10 +136,11 @@ pub const Limits = struct {
 /// What all native jobs may hold of `memory` by default: a third is kept for the rest of the
 /// machine (the runner, the engine, a desktop), at least 2 GiB and at most 12 GiB so that a small
 /// machine stays usable and a large one is not wasted, and jobs get at least half whatever the
-/// reserve says. 20 GiB of a 30 GiB laptop, 5.3 GiB of an 8 GiB Pi, and each job two thirds of
-/// that (`Limits.compute`): 3.6 GiB on the Pi, 3.15 GiB under razorbill's `MemoryMax=90%`, above
-/// the 2.4 GB of anonymous memory its build reaches, while a job that runs away still leaves its
-/// neighbours a third. Whatever else the machine runs is not known here: an engine beside the
+/// reserve says: 20 GiB of a 30 GiB laptop, 5.3 GiB of an 8 GiB Pi. One job may have all of it
+/// (`Limits.compute`): a job is ended only when what the jobs may have is spent, not at a share
+/// of it while the rest is free (a single runner's job was killed at two thirds: 2 GB of a 6 GiB
+/// VM's 3.1, with nothing beside it). Whether a job fits is the gate's to say before it is taken
+/// (`admission.zig`, from what the job took before). Whatever else the machine runs is not known here: an engine beside the
 /// jobs is not subtracted, as razorbill's 4 GB cap would leave a job less than that build.
 fn totalOf(memory: u64) u64 {
     const reserve = std.math.clamp(memory / 3, reserve_min, reserve_max);
@@ -1267,20 +1268,24 @@ test "native cgroup: --cpu-shares as cpu.weight, and cpuset lists" {
 }
 
 test "native cgroup: all jobs' limit and each job's leave the machine room, on 8 and 30 GiB" {
-    // A Pi: a third kept, and razorbill's build (2.4 GB of anonymous memory) well inside a job's.
+    // A Pi: a third kept, and a job may have all the rest: razorbill's build (2.4 GB of anonymous
+    // memory) well inside it.
     const pi = Limits.compute(.{}, 8 * gib);
     try std.testing.expectEqual(@as(?u64, 8 * gib - 8 * gib / 3), pi.memory_total);
-    try std.testing.expectEqual(@as(?u64, pi.memory_total.? / 3 * 2), pi.memory_max);
+    try std.testing.expectEqual(pi.memory_total, pi.memory_max);
     try std.testing.expect(pi.memory_max.? >= 3 * gib);
     // What a kernel reports of an 8 GB board.
     try std.testing.expect(Limits.compute(.{}, 77 * gib / 10).memory_max.? >= 3 * gib);
     // And under deploy/zig-runner.service's `MemoryMax=90%`, with `self`.
     try std.testing.expect(Limits.compute(.{}, 693 * gib / 100).memory_max.? >= 3 * gib);
     // A 30 GiB laptop: 10 GiB kept whatever the jobs do, where one job could take 22.5 GiB, and
-    // several all of it (#367). Swap is off, so that is all they get.
+    // several all of it (#367). Swap is off, so that is all they get, one job or several.
     const laptop = Limits.compute(.{}, 30 * gib);
     try std.testing.expectEqual(@as(?u64, 20 * gib), laptop.memory_total);
-    try std.testing.expectEqual(@as(?u64, 20 * gib / 3 * 2), laptop.memory_max);
+    try std.testing.expectEqual(@as(?u64, 20 * gib), laptop.memory_max);
+    // A VM sized for the runner (zr-rock, 6 GiB): its one job is not held to a share of the 4 GiB.
+    const vm = Limits.compute(.{}, 6 * gib);
+    try std.testing.expectEqual(vm.memory_total, vm.memory_max);
     try std.testing.expect(!laptop.swap);
     // Small and large: half at the least, 12 GiB kept at the most, and never more than the total.
     try std.testing.expectEqual(@as(?u64, 1 * gib), Limits.compute(.{}, 2 * gib).memory_total);
@@ -1309,10 +1314,10 @@ test "native cgroup: what the operator sets wins, and 0 is no limit" {
     const big = Limits.compute(.{ .memory_max_mb = 28 * 1024 }, 30 * gib);
     try std.testing.expectEqual(@as(?u64, 28 * gib), big.memory_max);
     try std.testing.expectEqual(@as(?u64, 28 * gib), big.memory_total);
-    // A total sets the default job's, and is kept to even under a job's limit above it.
+    // A total is the default job's too, and is kept to even under a job's limit above it.
     const total = Limits.compute(.{ .memory_total_mb = 3 * 1024 }, 30 * gib);
     try std.testing.expectEqual(@as(?u64, 3 * gib), total.memory_total);
-    try std.testing.expectEqual(@as(?u64, 2 * gib), total.memory_max);
+    try std.testing.expectEqual(@as(?u64, 3 * gib), total.memory_max);
     const both = Limits.compute(.{ .memory_max_mb = 4096, .memory_total_mb = 2048 }, 30 * gib);
     try std.testing.expectEqual(@as(?u64, 4 * gib), both.memory_max);
     try std.testing.expectEqual(@as(?u64, 2 * gib), both.memory_total);
@@ -1322,7 +1327,7 @@ test "native cgroup: what the operator sets wins, and 0 is no limit" {
     try std.testing.expect(off.memory_total == null and off.pids_total == null);
     const no_total = Limits.compute(.{ .memory_total_mb = 0 }, 30 * gib);
     try std.testing.expect(no_total.memory_total == null);
-    try std.testing.expectEqual(@as(?u64, 20 * gib / 3 * 2), no_total.memory_max);
+    try std.testing.expectEqual(@as(?u64, 20 * gib), no_total.memory_max);
     const job_off = Limits.compute(.{ .memory_max_mb = 0, .memory_total_mb = 1024 }, 30 * gib);
     try std.testing.expect(job_off.memory_max == null);
     try std.testing.expectEqual(@as(?u64, 1 * gib), job_off.memory_total);

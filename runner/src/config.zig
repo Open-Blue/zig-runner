@@ -231,8 +231,8 @@ pub const Config = struct {
     /// whatever the caps say (`RUNNER_NATIVE_MIN_FREE_PCT`, 0 for no floor, `native/evict.zig`).
     native_min_free_pct: u8 = native_evict.default_min_free_pct,
     /// Where native jobs' cgroups go (`RUNNER_NATIVE_CGROUP`: "", `self`, `none` or a cgroup's
-    /// path), each job's limits (`RUNNER_NATIVE_MEMORY_MAX_MB`, null for two thirds of the
-    /// total and 0 for none; `RUNNER_NATIVE_PIDS_MAX`, 0 for none), all jobs' memory together
+    /// path), each job's limits (`RUNNER_NATIVE_MEMORY_MAX_MB`, null for all of the total
+    /// and 0 for none; `RUNNER_NATIVE_PIDS_MAX`, 0 for none), all jobs' memory together
     /// (`RUNNER_NATIVE_MEMORY_TOTAL_MB`, null for what `cgroup.totalOf` leaves the machine and 0
     /// for none), and whether jobs may swap (`RUNNER_NATIVE_SWAP`). See `native/cgroup.zig`.
     native_cgroup: []const u8 = "",
