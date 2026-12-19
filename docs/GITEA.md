@@ -94,6 +94,12 @@ A step's `uses:` is read as Gitea's workflow model reads it (`model.ParseActionU
 | `$/path` | the workflow's own repository at the job's commit (no `@ref`, no `..`), with the same token |
 | `./path` | the workspace, as on GitHub |
 
+`actions/checkout` in a `container:` job whose image has no git downloads the instance's archive of
+the job's commit (`GET /api/v1/repos/{owner}/{repo}/archive/{sha}.tar.gz`, the same on Gitea and
+Forgejo) with the task's token as `Bearer`, and extracts it with the image's `tar`
+([native-backend.md](native-backend.md), "Images with no git"). A download that fails fails the
+step with a `##[error]` line that names the URL and the HTTP status, never the token.
+
 `ssh://` and credentials in the URL (`https://token@host/...`) are refused, with the reason in the step's log. A composite action's own
 `uses: owner/repo@ref` steps come from the default actions URL too. `actions/checkout@v4` stays the built-in checkout; `self:actions/checkout` is the instance's action of that name.
 GitHub jobs are not changed by any of this.

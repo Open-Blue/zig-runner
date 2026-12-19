@@ -2177,7 +2177,9 @@ fn failStep(
     msg: []const u8,
     coe: bool,
 ) !void {
-    sh.append(num, msg);
+    // An error line, as GitHub's runner logs a step's own failure (and an annotation): what the
+    // log's reader and the instance's UI look for.
+    sh.errorLine(num, msg);
     const name = res.name;
     res.* = .{ .name = name, .continued = coe, .outcome = .failure, .exit_code = 1 };
     try ev.record(step, .failure, coe, &.{});

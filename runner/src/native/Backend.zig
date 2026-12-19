@@ -3482,7 +3482,7 @@ pub fn gitMissing(ended: sandbox.Ended, out: *const Captured) bool {
 }
 
 /// The built-in checkout in an image with no git (`tarball.zig`): the repository's tarball from
-/// GitHub's API with the job's token, extracted by the image's `tar`. A tree with no `.git`, as
+/// GitHub's API (a Gitea or Forgejo instance's archive) with the job's token, extracted by the image's `tar`. A tree with no `.git`, as
 /// actions/checkout leaves it without git; what needs one (submodules) fails the step and says so.
 fn fetchCheckoutTarball(b: *Backend, x: *Exec, co: job_mod.Checkout, f_in: job_steps.Fetched, num: u32) !job_steps.Fetched {
     const arena = b.arena;
@@ -3503,7 +3503,11 @@ fn fetchCheckoutTarball(b: *Backend, x: *Exec, co: job_mod.Checkout, f_in: job_s
         return f;
     }
     const token: ?[]const u8 = if (x.gitAuth()) |id| plaintext(x, id) else null;
-    var src = try tarball.checkoutSource(arena, x.job.github.server_url, f.repo, f.want, token);
+    // GitHub's API tarball, or a Gitea or Forgejo instance's archive (it has no `/api/v3`).
+    var src = if (x.job.github.forge == .github)
+        try tarball.checkoutSource(arena, x.job.github.server_url, f.repo, f.want, token)
+    else
+        try tarball.forgeCheckoutSource(arena, x.job.github.server_url, f.repo, f.want, token);
     src.backoff_ms = b.fetch_backoff_ms;
     const script = try tarball.extractScript(arena, f.mount);
     // A commit is the same tree every time, so a step under caching like any other; a branch moves.
