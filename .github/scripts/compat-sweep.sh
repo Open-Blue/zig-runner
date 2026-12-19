@@ -29,7 +29,7 @@
 # Environment: ZR_FORGE_HOST (the instance's address; default the host's own), ZR_FORGE_PORT
 # (3399), ZR_SWEEP_RUNNERS (2, jobs at once), ZR_SWEEP_MEMORY (the runner container's memory, 4g),
 # ZR_SWEEP_JOB_MB (all jobs' and each job's memory; default the runner's rule: a third kept, one job
-# two thirds of the rest), ZR_SWEEP_EVENTS (RUNNER_TRUSTED_EVENTS, push,workflow_dispatch; a
+# may have all of the rest), ZR_SWEEP_EVENTS (RUNNER_TRUSTED_EVENTS, push,workflow_dispatch; a
 # reusable workflow's jobs come from Gitea as `workflow_call`), ZR_SWEEP_PREWARM (RUNNER_PREWARM,
 # false), ZR_FORGE_IMAGE.
 set -euo pipefail
