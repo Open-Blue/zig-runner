@@ -214,7 +214,7 @@ pub const Client = struct {
         try std.json.Stringify.value(.{ .ownerName = owner }, .{}, &body.writer);
         const r = try c.adminCall(arena, .POST, "/sessions", null, body.written(), .never, refusal);
         if (@backingInt(r.status) == 409) {
-            _ = rejected(arena, r, refusal) catch {};
+            noteRefusal(arena, r, refusal);
             return error.SessionConflict;
         }
         if (r.status.class() != .success) return rejected(arena, r, refusal);
@@ -227,7 +227,7 @@ pub const Client = struct {
         const path = try std.fmt.allocPrint(arena, "/sessions/{s}", .{c.session_id.get()});
         const r = try c.adminCall(arena, .PATCH, path, null, null, .once_more, refusal);
         if (r.status.class() != .success) {
-            _ = rejected(arena, r, refusal) catch {};
+            noteRefusal(arena, r, refusal);
             return error.SessionGone;
         }
         try c.keepSession(arena, r.body);
@@ -502,12 +502,15 @@ fn send(
 
 /// Why the service refused, in `refusal`: its status and GitHub's `message`, never the whole body.
 fn rejected(arena: Allocator, r: broker.Response, refusal: *jitconfig.Refusal) Error {
+    noteRefusal(arena, r, refusal);
+    return if (r.limit_ms != null) error.RateLimited else error.ScaleSetRejected;
+}
+
+/// What the service said when it refused `r`, in `refusal`, for a caller that returns an error of
+/// its own (a 409's `SessionConflict`, a gone session's `SessionGone`).
+fn noteRefusal(arena: Allocator, r: broker.Response, refusal: *jitconfig.Refusal) void {
     refusal.* = .{ .status = r.status, .message = jitconfig.errorMessage(arena, r.body) };
-    if (r.limit_ms) |ms| {
-        refusal.limit_ms = ms;
-        return error.RateLimited;
-    }
-    return error.ScaleSetRejected;
+    if (r.limit_ms) |ms| refusal.limit_ms = ms;
 }
 
 fn parse(comptime T: type, arena: Allocator, text: []const u8) !T {
