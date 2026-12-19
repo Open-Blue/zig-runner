@@ -233,12 +233,21 @@ IN
 		done
 		((rid > before)) || { echo "forge-live: $w: no run appeared" >&2 && failed=1 && continue; }
 		# Gitea says `completed` and the conclusion; Forgejo, the conclusion as the status.
-		state=""
-		for _ in $(seq 150); do
+		# Waited for while it moves, not for a fixed time: a run on a slow or busy machine takes
+		# longer, but one that is stuck stops changing. Progress is the run's state changing or
+		# the runner logging anything but its health lines (said every 2 s, job or not); 180 s
+		# with neither is a stuck run, and 15 minutes is the most any of these runs may take.
+		state="" seen="" quiet=0 waited=0
+		while ((quiet < 180 && waited < 900)); do
 			state=$(api "$url/api/v1/repos/zradmin/main/actions/runs/$rid" | python3 -I -c 'import json,sys; r=json.load(sys.stdin); s=r["status"]; print((r.get("conclusion") or "") if s == "completed" else s)')
 			case $state in success | failure | cancelled | skipped) break ;; esac
+			now="$state $(grep -avc 'health:' "$out/runner.log" 2>/dev/null)"
+			if [[ $now != "$seen" ]]; then seen=$now quiet=0; else ((quiet += 2)); fi
 			sleep 2
+			((waited += 2))
 		done
+		((quiet < 180)) || echo "forge-live: $w: nothing moved for ${quiet} s (state ${state:-none})" >&2
+		((waited < 900)) || echo "forge-live: $w: still ${state:-unknown} after ${waited} s" >&2
 		want=success
 		[[ $w == features ]] && want=failure # its last step fails on purpose
 		echo "forge-live: $forge $w: ${state:-no result} (wanted $want)"
