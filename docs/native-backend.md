@@ -573,8 +573,21 @@ Not done: rootless untrusted jobs (a userspace network stack and subordinate ids
 ### Job container options
 
 `native/container_options.zig` reads a `container:` job's `options:`. A native job carries out or
-accepts only the flags below. Any other flag, a stray word, or an expression fails the job, naming
-the flag in "Set up job".
+accepts only the flags below. Any other flag or a stray word fails the job, naming the flag in "Set
+up job".
+
+**Expressions.** `options:`, `ports:` and `volumes:` may be given by expressions:
+`options: ${{ matrix.opts }}`, an entry (`- ${{ matrix.port }}`), or a whole list
+(`volumes: ${{ fromJSON(inputs.vols) }}`). Literal values are checked before the job runs. Ones
+with an expression are evaluated as the job starts, in the contexts the job's image is, before its
+image, base or anything else. The container they give then goes through the same check a literal
+one does, with the same inputs, and only then is anything mounted, published or run. So a value
+refused as written (a volume at `/var/run/docker.sock`, a range of ports, `--privileged`) is refused
+when an expression gives it, with the same reason, but in "Set up job" as the job starts rather than
+before it. A whole list must evaluate to a list of strings (null is no entries); an entry or
+`options:` to a string (a number is read as text). Anything else, or an expression that cannot be
+evaluated, fails the job naming the field. A service's `ports:` or `volumes:` given as one
+expression is refused; one expression per entry works.
 
 | Flag | Native job |
 |---|---|
@@ -618,7 +631,7 @@ the native set-up fails with the reason and the job never runs natively without 
 Also refused: one name at two targets or two volumes at one target; a target that is
 relative, has `..`, is `/`, is under `/proc`, `/sys` or `/dev`, or is one the runner mounts itself
 (`/__w`, `/__t`, `/__e`, `/github/home`, `/github/workflow`, `/var/run/docker.sock`); a source that
-is not a Docker volume name (`[a-zA-Z0-9][a-zA-Z0-9_.-]+`); an expression in the list; and a named
+is not a Docker volume name (`[a-zA-Z0-9][a-zA-Z0-9_.-]+`); and a named
 volume the job's `services:` also list. A volume over the workspace, `RUNNER_TEMP` or a cache
 volume's mount fails the job, naming both.
 

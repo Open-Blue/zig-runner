@@ -740,21 +740,8 @@ pub fn unsupported(io: std.Io, job: job_mod.Job, opts: job_steps.Options, cfg: C
         "onto the new one runs them natively again)";
     if (!cfg.vouched) if (untrustedRefusal(cfg)) |why| return why;
     if (rootlessRefusal(cfg, std.os.linux.geteuid())) |why| return why;
-    if (job.container) |jc| {
-        const default_image = switch (jc.image) {
-            .lit => |l| std.mem.eql(u8, job_steps.resolveImage(l), job_steps.default_image),
-            .expr => true,
-        };
-        // A job the runner does not vouch for gets no API (`base`): a volume at its socket is then
-        // one at the host's, as with the option off. A fork's pull request, vouched for, is told
-        // apart only in `base`, where its volume gives up the API first (`containerVolumes`).
-        const api = cfg.docker_api and (cfg.vouched or cfg.docker_api_untrusted);
-        if (container_options.unsupportedWith(jc, opts.provision and default_image, api)) |why| return why;
-    }
+    if (containerUnsupported(job, opts, cfg)) |why| return why;
     if (job.services.len > 0) if (servicesUnsupported(job, cfg)) |why| return why;
-    if (job.container) |jc| if (jc.ports.len > 0 and std.os.linux.geteuid() != 0)
-        return "a job container's `ports:` need the job's own network, which a rootless " ++
-            "runner does not give: its steps already share the host's (phase 5)";
     // dpkg gives files to other users and groups (`root:adm`), which one mapped id cannot hold.
     if (std.os.linux.geteuid() != 0 and cfg.rootfs.len == 0 and opts.provision and
         std.mem.eql(u8, job_steps.resolveImage(if (job.container) |jc| switch (jc.image) {
@@ -786,6 +773,29 @@ pub fn untrustedRefusal(cfg: Config) ?[]const u8 {
         "(RUNNER_TRUSTED_REFS) until each job has cgroup limits of its own (phase 4)";
     if (std.os.linux.geteuid() != 0) return "native steps run jobs this runner does not vouch " ++
         "for only on a root runner (a rootless job's own network and ids are phase 5's)";
+    return null;
+}
+
+/// Why the job's container (`container:`) cannot run natively, or null: its `ports:`, `volumes:`
+/// and `options:` (`container_options.unsupportedWith`) and what this runner gives them. Asked
+/// before the job (`unsupported`), when a field with an expression in it is left out, and again
+/// when the job starts, of the container its expressions gave (`steps/set_up.zig`,
+/// `evaluateContainer`), with the same inputs: an evaluated value is held to what a literal one
+/// is before anything is mounted, published or run.
+pub fn containerUnsupported(job: job_mod.Job, opts: job_steps.Options, cfg: Config) ?[]const u8 {
+    const jc = job.container orelse return null;
+    const default_image = switch (jc.image) {
+        .lit => |l| std.mem.eql(u8, job_steps.resolveImage(l), job_steps.default_image),
+        .expr => true,
+    };
+    // A job the runner does not vouch for gets no API (`base`): a volume at its socket is then
+    // one at the host's, as with the option off. A fork's pull request, vouched for, is told
+    // apart only in `base`, where its volume gives up the API first (`containerVolumes`).
+    const api = cfg.docker_api and (cfg.vouched or cfg.docker_api_untrusted);
+    if (container_options.unsupportedWith(jc, opts.provision and default_image, api)) |why| return why;
+    if ((jc.ports.len > 0 or jc.ports_expr != null) and std.os.linux.geteuid() != 0)
+        return "a job container's `ports:` need the job's own network, which a rootless " ++
+            "runner does not give: its steps already share the host's (phase 5)";
     return null;
 }
 
@@ -4823,14 +4833,15 @@ fn pullProvisioned(b: *Backend, as_runner: bool) !?oci.Image {
 }
 
 /// The job container's `options:`, read (`container_options.parse`; `unsupported` has already
-/// refused what it does not carry out, so this is not expected to fail), with a note in "Set up
-/// job" for what was honoured and for what is understood and has no effect here.
+/// refused what it does not carry out, of one given by an expression what it gave, so this is
+/// not expected to fail), with a note in "Set up job" for what was honoured and for what is
+/// understood and has no effect here.
 fn readContainerOptions(b: *Backend, ev: *Evaluator, err_msg: *[]const u8) !void {
     const jc = ev.job.container orelse return;
     const text = switch (jc.options orelse return) {
         .lit => |l| l,
         .expr => {
-            err_msg.* = "the job container's `options:` is an expression";
+            err_msg.* = "the job container's `options:` is an expression that was not evaluated";
             return error.BaseContainerFailed;
         },
     };
@@ -6860,8 +6871,8 @@ test "unsupported: what a job cannot run natively with, and the first reason giv
         with_services.services = &.{.{ .name = "pg", .image = .{ .expr = "matrix.db" } }};
         try std.testing.expect(unsupported(io, with_services, root, ok) == null);
     }
-    // `container:` jobs and any image are pulled natively; a job container's ports and volumes
-    // are not native yet, and its options only the ones `container_options.zig` carries out.
+    // `container:` jobs and any image are pulled natively; a job container's ports, volumes and
+    // options only the ones `container_options.zig` carries out.
     var container = run_only;
     container.container = .{ .name = "", .image = .{ .lit = "node:22" } };
     try std.testing.expect(unsupported(io, container, root, ok) == null);
@@ -6907,8 +6918,12 @@ test "unsupported: what a job cannot run natively with, and the first reason giv
         const why = unsupported(io, container, root, ok);
         try expectReason(flag[0 .. std.mem.indexOfScalar(u8, flag, ' ') orelse flag.len], why);
     }
+    // One given by an expression is decided as the job starts, of what it gave
+    // (`containerUnsupported`, again).
     container.container.?.options = .{ .expr = "matrix.options" };
-    try expectReason("expression", unsupported(io, container, root, ok));
+    try std.testing.expect(unsupported(io, container, root, ok) == null);
+    container.container.?.options = .{ .lit = "--privileged" };
+    try expectReason("--privileged", containerUnsupported(container, root, ok));
     container.container.?.options = null;
     var custom = root;
     custom.image = "alpine:3";
@@ -9575,6 +9590,99 @@ test "a container job's volume where the runner mounts something fails the job, 
     const why = res.engine_error orelse text;
     try std.testing.expect(std.mem.indexOf(u8, why, "volume at /__w/r overlaps /__w/r/r") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "ran\n") == null);
+}
+
+test "a container job's ports, volumes and options given by expressions: evaluated as the job starts, held to what literal ones are" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    const img = try testregistry.testImage(arena, "test/exprs", "1", try testImageLayers(arena), "\"PATH=/usr/bin:/bin\"", false);
+    var server: testregistry.Server = .{ .routes = img.routes };
+    try server.start();
+    defer server.stop();
+    const image = try server.image(arena, "test/exprs:1");
+    const root = std.os.linux.geteuid() == 0;
+
+    // What a matrix leg and a workflow's inputs give, as GitHub sends them.
+    const contexts =
+        \\{"matrix":{"t":2,"d":[{"k":"opts","v":"-e FROM_EXPR=yes --hostname evalbox"},{"k":"vol","v":"/data"},
+        \\  {"k":"sock","v":"/var/run/docker.sock"},{"k":"bad","v":"--privileged"},{"k":"port","v":9090}]},
+        \\ "inputs":{"t":2,"d":[{"k":"vols","v":"[\"/data\", \"/more\", \"/var/lib/deep\"]"},{"k":"ports","v":"[\"9090\"]"},
+        \\  {"k":"range","v":"[\"8000-8010:8000-8010\"]"},{"k":"list","v":"[\"-e\", \"A=1\"]"}]}}
+    ;
+    const step = "test -d /data && test -d /more && test -d /var/lib/deep && echo saw[$(cat " ++
+        "/proc/sys/kernel/hostname)/$FROM_EXPR]";
+    var job = testJob(&.{testStep(step)});
+    job.context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena, contexts, .{});
+    const Case = struct { jc: job_mod.Service, ok: bool, want: []const []const u8 };
+    const cases = [_]Case{
+        // Carried out: a whole list's expression, an entry's, a string of options.
+        .{ .jc = .{ .name = "", .image = .{ .lit = image }, .options = .{ .expr = "matrix.opts" }, .volumes_expr = "fromJSON(inputs.vols)" }, .ok = true, .want = &.{
+            "saw[evalbox/yes]", "Container volumes: 3 made as directories of the job", "`--hostname` evalbox",
+        } },
+        .{ .jc = .{ .name = "", .image = .{ .lit = image }, .options = .{ .expr = "matrix.opts" }, .volumes = &.{
+            .{ .expr = "matrix.vol" }, .{ .lit = "/more" }, .{ .expr = "format('{0}/deep', '/var/lib')" },
+        } }, .ok = true, .want = &.{"saw[evalbox/yes]"} },
+        // Refused, by the reason a literal value gets.
+        .{ .jc = .{ .name = "", .image = .{ .lit = image }, .volumes = &.{.{ .expr = "matrix.sock" }} }, .ok = false, .want = &.{
+            "a job container's volume `/var/run/docker.sock` mounts where the runner mounts its own directory",
+        } },
+        .{ .jc = .{ .name = "", .image = .{ .lit = image }, .options = .{ .expr = "matrix.bad" } }, .ok = false, .want = &.{"`--privileged`"} },
+        .{ .jc = .{ .name = "", .image = .{ .lit = image }, .ports_expr = "fromJSON(inputs.range)" }, .ok = false, .want = &.{
+            "port `8000-8010:8000-8010` is a range of ports, which is not native",
+        } },
+        // What no literal could be: no string, or no list, or an expression that fails.
+        .{ .jc = .{ .name = "", .image = .{ .lit = image }, .options = .{ .expr = "fromJSON(inputs.list)" } }, .ok = false, .want = &.{
+            "the job container's `options:` has an expression that gave no string",
+        } },
+        .{ .jc = .{ .name = "", .image = .{ .lit = image }, .volumes_expr = "matrix.vol" }, .ok = false, .want = &.{
+            "the job container's `volumes:` expression gave something other than a list of strings",
+        } },
+        .{ .jc = .{ .name = "", .image = .{ .lit = image }, .volumes_expr = "fromJSON('[nope')" }, .ok = false, .want = &.{
+            "could not evaluate the job container's `volumes:`",
+        } },
+    };
+    for (cases, 0..) |c, i| {
+        job.container = c.jc;
+        // Nothing with an expression is decided before the job: it is decided as it starts.
+        try std.testing.expect(unsupported(io, job, .{ .step_user = .root }, cfg) == null);
+        const r = try runVolumeJob(arena, cfg, job, true);
+        errdefer std.debug.print("case {d}:\n{s}\n", .{ i, r.why });
+        try std.testing.expectEqual(c.ok, r.ok);
+        try expectAll(r.why, c.want);
+        // Failed before any step ran.
+        if (!c.ok) try std.testing.expect(std.mem.indexOf(u8, r.text, "saw[") == null);
+    }
+
+    // The literal value's reason is the evaluated one's.
+    var literal = job;
+    literal.container = .{ .name = "", .image = .{ .lit = image }, .volumes = &.{.{ .lit = "/var/run/docker.sock" }} };
+    const said = unsupported(io, literal, .{ .step_user = .root }, cfg).?;
+    try std.testing.expect(std.mem.indexOf(u8, said, "a job container's volume `/var/run/docker.sock` mounts where the runner mounts its own directory") != null);
+
+    // Ports: published on a root runner, by an entry's expression or a whole list's; refused on a
+    // rootless one, as literal ones are.
+    for ([_]job_mod.Service{
+        .{ .name = "", .image = .{ .lit = image }, .ports_expr = "fromJSON(inputs.ports)" },
+        .{ .name = "", .image = .{ .lit = image }, .ports = &.{.{ .expr = "matrix.port" }} },
+    }) |jc| {
+        var ported = testJob(&.{testStep("echo ported")});
+        ported.context_data = job.context_data;
+        ported.container = jc;
+        const r = try runVolumeJob(arena, cfg, ported, true);
+        errdefer std.debug.print("{s}\n", .{r.why});
+        if (root) {
+            try std.testing.expect(r.ok);
+            try expectAll(r.text, &.{ "Container ports: 9090/tcp -> 127.0.0.1:", "ported" });
+        } else {
+            try std.testing.expect(!r.ok);
+            try expectAll(r.why, &.{"a job container's `ports:` need the job's own network"});
+        }
+    }
 }
 
 const PortJob = struct {

@@ -25,6 +25,7 @@ const runner_user = @import("../steps.zig").runner_user;
 const runner_home = @import("../steps.zig").runner_home;
 const docker_home = @import("../steps.zig").docker_home;
 const Backend = @import("../native/Backend.zig");
+const container_options = @import("../native/container_options.zig");
 const testStep = @import("testing.zig").testStep;
 const testJob = @import("testing.zig").testJob;
 const usesStep = @import("testing.zig").usesStep;
@@ -333,6 +334,130 @@ pub fn basePlan(
         .ran_marker = ran_marker,
         .mark = mark,
     };
+}
+
+/// The job's container (`container:`) with what its `ports:`, `volumes:` and `options:`
+/// expressions give put in place, as literals, when any has one: GitHub's runner evaluates them
+/// when it creates the container (`EvaluateJobContainer`), in the contexts the image is. What they
+/// give is then decided as literal ones are before the job (`Backend.containerUnsupported`, the
+/// same function with the same inputs), so a value the native job would refuse as written (a
+/// volume at the host's Docker socket, a range of ports, `--privileged`) is refused the same way,
+/// by name, before anything is mounted, published or run. A whole list (`ports:
+/// ${{ fromJSON(inputs.ports) }}`) evaluates to a list of strings and an entry (`- ${{
+/// matrix.port }}`) or `options:` to one string, numbers written as text; anything else, or an
+/// expression that fails, fails the job here, naming the field. On failure the reason is in
+/// `err_msg`.
+pub fn evaluateContainer(
+    arena: Allocator,
+    ev: *Evaluator,
+    job: *job_mod.Job,
+    opts: Options,
+    err_msg: *[]const u8,
+) !void {
+    const jc = job.container orelse return;
+    if (container_options.evaluated(jc)) return;
+    const sc = try ev.scope(&.{});
+    var out = jc;
+    out.ports = try evaluateList(arena, ev, sc, "ports", jc.ports, jc.ports_expr, err_msg);
+    out.ports_expr = null;
+    out.volumes = try evaluateList(arena, ev, sc, "volumes", jc.volumes, jc.volumes_expr, err_msg);
+    out.volumes_expr = null;
+    if (jc.options) |t| out.options = .{ .lit = try evaluateText(arena, ev, sc, "options", t, err_msg) };
+    // Fail closed: nothing evaluated is used unless all of it is literal now and decided.
+    if (!container_options.evaluated(out)) {
+        err_msg.* = "the job container's `ports:`, `volumes:` or `options:` could not be evaluated";
+        return error.BaseContainerFailed;
+    }
+    var decided = job.*;
+    decided.container = out;
+    const cfg = opts.native orelse {
+        err_msg.* = "this job cannot run natively: the job container's evaluated `ports:`, " ++
+            "`volumes:` and `options:` cannot be checked without the native backend's settings.";
+        return error.BaseContainerFailed;
+    };
+    if (Backend.containerUnsupported(decided, opts, cfg)) |why| {
+        err_msg.* = try std.fmt.allocPrint(arena, "this job cannot run natively: {s} (as its " ++
+            "expressions gave it).", .{why});
+        return error.BaseContainerFailed;
+    }
+    job.container = out;
+}
+
+/// A job container's `ports:` or `volumes:` as literals: `whole`'s list when the field is one
+/// expression, else each entry, an expression's evaluated.
+fn evaluateList(
+    arena: Allocator,
+    ev: *Evaluator,
+    sc: expr.Scope,
+    comptime field: []const u8,
+    list: []const job_mod.Template,
+    whole: ?[]const u8,
+    err_msg: *[]const u8,
+) ![]const job_mod.Template {
+    if (whole) |text| {
+        const v = expr.evaluate(arena, text, sc) catch |e| return evalFailed(arena, ev, field, e, err_msg);
+        const items: []const expr.Value = switch (v) {
+            .array => |a| a,
+            // As a field left out.
+            .null => &.{},
+            else => {
+                err_msg.* = "the job container's `" ++ field ++ ":` expression gave " ++
+                    "something other than a list of strings";
+                return error.BaseContainerFailed;
+            },
+        };
+        const out = try arena.alloc(job_mod.Template, items.len);
+        for (items, out) |item, *o| o.* = .{ .lit = try scalarText(arena, item) orelse {
+            err_msg.* = "the job container's `" ++ field ++ ":` expression gave a list with an " ++
+                "entry that is not a string";
+            return error.BaseContainerFailed;
+        } };
+        return out;
+    }
+    const out = try arena.alloc(job_mod.Template, list.len);
+    for (list, out) |t, *o| o.* = .{ .lit = try evaluateText(arena, ev, sc, field, t, err_msg) };
+    return out;
+}
+
+/// One template's text: a literal as it is, an expression's string (or number, as text).
+fn evaluateText(
+    arena: Allocator,
+    ev: *Evaluator,
+    sc: expr.Scope,
+    comptime field: []const u8,
+    t: job_mod.Template,
+    err_msg: *[]const u8,
+) ![]const u8 {
+    const text = switch (t) {
+        .lit => |l| return l,
+        .expr => |e| e,
+    };
+    const v = expr.evaluate(arena, text, sc) catch |e| return evalFailed(arena, ev, field, e, err_msg);
+    return try scalarText(arena, v) orelse {
+        err_msg.* = "the job container's `" ++ field ++ ":` has an expression that gave no " ++
+            "string (a list, an object or null)";
+        return error.BaseContainerFailed;
+    };
+}
+
+fn scalarText(arena: Allocator, v: expr.Value) Allocator.Error!?[]const u8 {
+    return switch (v) {
+        .string, .number, .boolean => try expr.toStr(arena, v),
+        .null, .array, .object => null,
+    };
+}
+
+fn evalFailed(
+    arena: Allocator,
+    ev: *Evaluator,
+    comptime field: []const u8,
+    e: expr.Error,
+    err_msg: *[]const u8,
+) error{ OutOfMemory, BaseContainerFailed } {
+    if (e == error.OutOfMemory) return error.OutOfMemory;
+    err_msg.* = try std.fmt.allocPrint(arena, "could not evaluate the job container's `" ++ field ++
+        ":`: {s}", .{if (ev.diag.len > 0) ev.diag else @errorName(e)});
+    return error.BaseContainerFailed;
 }
 
 /// The Exec a job's steps run through, from everything decided before the first step.

@@ -199,8 +199,10 @@ An option passes through three places, each run at a different time:
 2. **Decided before the job**, by `Backend.unsupported`, which calls
    `container_options.unsupportedWith`. That function parses the options in a fixed 8 KiB scratch
    buffer, and any refusal fails the job in "Set up job" (`failNotNative`): "this job cannot run
-   natively: the job container's option `--x` ...". An `options:` given by an expression cannot
-   be decided this early, so it is refused too.
+   natively: the job container's option `--x` ...". An `options:` (or `ports:`, `volumes:`)
+   given by an expression cannot be decided this early: `steps/set_up.zig` `evaluateContainer`
+   evaluates it as the job starts and asks `Backend.containerUnsupported` again of the literal
+   container it gave, failing the job in "Set up job" with the same reason.
 3. **Applied** while the job's base is made: `Backend.base` calls `readContainerOptions`, which
    parses again and carries each option out. `--env` and `--user` reach the base's environment
    and user (`baseEnv`, `prepareRootfs`). Cgroup limits go through `limitMemory`, `limitCpu`,
