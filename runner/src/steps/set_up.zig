@@ -36,7 +36,8 @@ const Allocator = std.mem.Allocator;
 /// `ubuntu-latest` most often assume without a setup action. `sudo` (steps run as `runner_user`, as
 /// on GitHub, and many call `sudo apt-get`), compilers and `make`, Python with pip and venv (and
 /// `python`), `psql` for a Postgres service, archive and transfer tools, and what composite actions
-/// often use (`jq`, `curl`). Installed once per store: the native backend keeps the provisioned
+/// often use (`jq`, `curl`); and then `provisioned_tools` (Node.js, Yarn, Maven, the Docker CLI and
+/// buildx, gh). Installed once per store: the native backend keeps the provisioned
 /// base, and the pre-warm builds it before the first job.
 ///
 /// The packages are not pinned: they come from the archive on the day this exec runs,
@@ -54,9 +55,89 @@ pub const provision_packages = [_][]const u8{
     "netcat-openbsd", "procps",
 };
 
+/// The tools that GitHub's `ubuntu-latest` has and the Ubuntu archive has no current version of,
+/// at the versions its image lists (actions/runner-images, Ubuntu2404-Readme.md, 20261129.29.1).
+/// Each is pinned by version and by the SHA-256 of its download, for amd64 and arm64, and the
+/// provisioning fails on any other digest. Where each digest was checked:
+/// - Node.js: nodejs.org's SHASUMS256.txt, its signature by a release key (nodejs/release-keys).
+///   With it `npm`, `npx` and `corepack` (`corepack enable pnpm` gives pnpm).
+/// - Yarn 1: the npm registry's tarball, against the registry's sha512 `integrity`. No native
+///   code and no dependencies, so unpacked as npm would (`npm i -g`), without asking the registry.
+/// - Maven: archive.apache.org's tarball, its signature by a key in Maven's KEYS. It needs a JDK,
+///   which setup-java gives (GitHub's image has Temurin 17 as well; see docs/native-backend.md,
+///   "The default image's tools", for why this one has none).
+/// - The Docker CLI and buildx: download.docker.com's `docker-ce-cli` and `docker-buildx-plugin`
+///   for noble, as Docker's apt repository lists them in Packages, whose hash is in the
+///   InRelease signed by Docker's key (9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88). The
+///   CLI only: the job's Docker API answers it at /var/run/docker.sock (`native/docker_api.zig`).
+/// - gh: the GitHub CLI's release tarball, against the release's checksums file.
+pub const provisioned_tools = struct {
+    pub const node = "22.23.5";
+    pub const yarn = "1.22.22";
+    pub const maven = "3.10.2";
+    pub const docker_cli = "28.0.4";
+    pub const buildx = "0.39.1";
+    pub const gh = "2.106.0";
+
+    const docker_deb = "1~ubuntu.24.04~noble";
+    const docker_pool = "https://download.docker.com/linux/ubuntu/dists/noble/pool/stable/";
+
+    /// Each architecture's names and digests, set as shell variables.
+    const arches = "case $(dpkg --print-architecture) in " ++
+        "amd64) node_arch=x64 node_sha=cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8 " ++
+        "cli_sha=b1069d84a0b4d9ecb196df7890e0aa872a738c227403507d0e9cb5aa7ce1568f " ++
+        "buildx_sha=a9ecd4ab59dbd52f395d07712a840bc7d145c5f8bec4880d5531e0443aeceba5 " ++
+        "gh_sha=a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033 ;; " ++
+        "arm64) node_arch=arm64 node_sha=2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09 " ++
+        "cli_sha=9f021d54d3337167e2e2928be5bcbcc9226aa7a7c80e7475a1a59ffe6abb964f " ++
+        "buildx_sha=e9d8cb9bf7683a576c6ce4469799af65c78eec195bdc23ca3bc219cb3a83b35a " ++
+        "gh_sha=5e8a0c51e1a8345f36bd0b8bb88604b6a5388df16f3ab3e3b9b6d794fa223a67 ;; " ++
+        "*) echo \"provision: no pinned tools for $(dpkg --print-architecture)\" >&2; exit 1 ;; esac";
+
+    /// Downloads into a directory of its own, each checked before it is unpacked, which is then
+    /// removed. Where each goes is where GitHub's image has it: node, npm and yarn under
+    /// /usr/local, Maven under /usr/share with `mvn` in /usr/bin, docker and gh in /usr/bin and
+    /// buildx as the CLI's plugin. Node's C headers (`include/`, 65 MB) are left out: node-gyp
+    /// downloads them when an addon is built, as it does for a setup-node version without them.
+    /// One line of commands joined by `&&`, as the rest of the script: the "provisioned image"
+    /// workflow passes it as one build argument, and those are a list of lines.
+    const commands = [_][]const u8{
+        arches,
+        "arch=$(dpkg --print-architecture)",
+        "tools=$(mktemp -d)",
+        "fetch() { curl -fsSL --retry 3 -o \"$tools/$1\" \"$2\" && echo \"$3  $tools/$1\" | sha256sum -c --quiet -; }",
+        "fetch node.tar.xz https://nodejs.org/dist/v" ++ node ++ "/node-v" ++ node ++ "-linux-$node_arch.tar.xz $node_sha",
+        "fetch yarn.tgz https://registry.npmjs.org/yarn/-/yarn-" ++ yarn ++
+            ".tgz c17d3797fb9a9115bf375e31bfd30058cac6bc9c3b8807a3d8cb2094794b51ca",
+        "fetch maven.tar.gz https://archive.apache.org/dist/maven/maven-3/" ++ maven ++ "/binaries/apache-maven-" ++ maven ++
+            "-bin.tar.gz 8ba13121794243e604dbca50439f6ae649ce602675a167129556fd502947b249",
+        "fetch cli.deb " ++ docker_pool ++ "$arch/docker-ce-cli_" ++ docker_cli ++ "-" ++ docker_deb ++ "_$arch.deb $cli_sha",
+        "fetch buildx.deb " ++ docker_pool ++ "$arch/docker-buildx-plugin_" ++ buildx ++ "-" ++ docker_deb ++ "_$arch.deb $buildx_sha",
+        "fetch gh.tar.gz https://github.com/cli/cli/releases/download/v" ++ gh ++ "/gh_" ++ gh ++ "_linux_$arch.tar.gz $gh_sha",
+        "tar -xJf \"$tools/node.tar.xz\" -C /usr/local --strip-components=1 --no-same-owner",
+        "rm -rf /usr/local/include/node /usr/local/share/doc/node /usr/local/CHANGELOG.md /usr/local/README.md /usr/local/LICENSE",
+        "mkdir -p /usr/local/lib/node_modules/yarn",
+        "tar -xzf \"$tools/yarn.tgz\" -C /usr/local/lib/node_modules/yarn --strip-components=1 --no-same-owner",
+        "ln -sf ../lib/node_modules/yarn/bin/yarn.js /usr/local/bin/yarn",
+        "ln -sf ../lib/node_modules/yarn/bin/yarn.js /usr/local/bin/yarnpkg",
+        "tar -xzf \"$tools/maven.tar.gz\" -C /usr/share --no-same-owner",
+        "ln -sf /usr/share/apache-maven-" ++ maven ++ "/bin/mvn /usr/bin/mvn",
+        "dpkg -i \"$tools/cli.deb\" \"$tools/buildx.deb\" >/dev/null",
+        "tar -xzf \"$tools/gh.tar.gz\" -C \"$tools\" --no-same-owner",
+        "install -m 0755 \"$tools\"/gh_*/bin/gh /usr/bin/gh",
+        "rm -rf \"$tools\"",
+    };
+
+    pub const script = script: {
+        var out: []const u8 = commands[0];
+        for (commands[1..]) |c| out = out ++ " && " ++ c;
+        break :script out;
+    };
+};
+
 pub const provision_script = "apt-get update -qq && DEBIAN_FRONTEND=noninteractive " ++
     "apt-get install -y -qq --no-install-recommends " ++ packageList() ++
-    " >/dev/null && rm -rf /var/lib/apt/lists/*";
+    " >/dev/null && rm -rf /var/lib/apt/lists/* && " ++ provisioned_tools.script;
 
 pub const provision_runner_script = provision_script ++
     " && (id -u " ++ runner_user ++ " >/dev/null 2>&1 || " ++
@@ -842,6 +923,47 @@ pub fn usesZig(job: job_mod.Job) bool {
         else => {},
     };
     return false;
+}
+
+test "every tool the provision script downloads is checked against a pinned digest, on amd64 and arm64" {
+    const script = provisioned_tools.script;
+    var fetches: usize = 0;
+    // One line, as the "provisioned image" workflow needs it.
+    try std.testing.expect(std.mem.indexOfScalar(u8, provision_runner_script, '\n') == null);
+    var lines = std.mem.splitSequence(u8, script, " && ");
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "fetch ")) continue;
+        fetches += 1;
+        // `fetch NAME URL DIGEST`: a digest written out, or an architecture's.
+        var words = std.mem.tokenizeScalar(u8, line, ' ');
+        _ = words.next();
+        _ = words.next().?;
+        try std.testing.expect(std.mem.startsWith(u8, words.next().?, "https://"));
+        const digest = words.next().?;
+        try std.testing.expect(words.next() == null);
+        if (std.mem.startsWith(u8, digest, "$")) {
+            // Set for both architectures, to 64 hex digits each.
+            var buf: [32]u8 = undefined;
+            const assign = try std.fmt.bufPrint(&buf, "{s}=", .{digest[1..]});
+            for ([_][]const u8{ "amd64) ", "arm64) " }) |arch| {
+                const from = std.mem.indexOf(u8, script, arch).?;
+                const case = script[from..][0..std.mem.indexOf(u8, script[from..], ";;").?];
+                const at = std.mem.indexOf(u8, case, assign).? + assign.len;
+                const value = case[at..];
+                const hex = value[0 .. std.mem.indexOfScalar(u8, value, ' ') orelse value.len];
+                try std.testing.expectEqual(@as(usize, 64), hex.len);
+                for (hex) |c| try std.testing.expect(std.ascii.isHex(c));
+            }
+        } else {
+            try std.testing.expectEqual(@as(usize, 64), digest.len);
+            for (digest) |c| try std.testing.expect(std.ascii.isHex(c));
+        }
+    }
+    // Node, Yarn, Maven, the Docker CLI, buildx and gh.
+    try std.testing.expectEqual(@as(usize, 6), fetches);
+    // In both variants, and before the runner variant's user is made.
+    try std.testing.expect(std.mem.indexOf(u8, provision_script, script) != null);
+    try std.testing.expect(std.mem.startsWith(u8, provision_runner_script, provision_script));
 }
 
 test "a repo-scope Zig job mounts cargo's crate caches (a Zig build may run cargo), an untrusted one and a plain one do not" {
