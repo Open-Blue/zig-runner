@@ -1,0 +1,3 @@
+kind: Added
+body: 'EXPERIMENTAL: with `RUNNER_SCALE_SET=<name>` a pool listens as a runner scale set (#231), as GitHub''s Actions Runner Controller does, instead of registering a runner per slot that takes whatever job it is handed. It sees each queued job before taking it, ranks the jobs by priority with aging (`RUNNER_PRIORITY_*`), and acquires only those the memory gate has room for; a job that does not fit stays in GitHub''s queue until memory frees. An acquired job runs on a JIT runner as any other, and the trust gate still decides at its start. Needs a GitHub App that may manage self-hosted runners; workflows say `runs-on: <name>`. See docs/OPERATIONS.md, "Listening as a scale set".'
+time: 2026-12-19T23:10:00.000000-05:00

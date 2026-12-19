@@ -1005,6 +1005,37 @@ GitHub is enforced by GitHub itself (it cancels the job through the session, and
 definition does not carry the limit), so there a pause moves the step timeouts but not the job's;
 on Gitea and Forgejo, where the runner enforces the job's limit, both move.
 
+### Listening as a scale set (#231)
+
+**Experimental** until it has run on a real pool; the classic runner per slot stays the default.
+
+A classic runner polls GitHub for a job and is handed one before it knows what it is, so the gate
+can only hold a job it already owns. With `RUNNER_SCALE_SET=<name>` the pool listens as a runner
+scale set instead, the way GitHub's Actions Runner Controller does: it holds one message session
+for the scale set and is told of each queued job (repository, workflow, job name, event) before
+any runner takes it.
+
+- Each job waits in a line ranked by its priority (the policy file, else `RUNNER_PRIORITY_DEFAULT`;
+  a job's own `ZIG_RUNNER_PRIORITY` is not known before it is acquired), rising with age as at the
+  memory gate. In that order the gate offers each the room its learned estimate asks for, the
+  most an unseen job may take until it has run. A job that fits is acquired, a JIT runner is made
+  for it, and it runs as any other job: the broker session, renewal, cancellation and the result.
+- A job that does not fit is not acquired: it stays in GitHub's queue, said once ("waits in
+  GitHub's queue for room in memory"), and is offered again as jobs end or memory frees. The first
+  one waiting keeps its room from smaller jobs behind it, so it is not starved by them. When nothing
+  runs or is about to, a job is acquired even if it doesn't fit, as at the gate (#406).
+- The trust gate decides at the job's start, as before: a job the runner would refuse is acquired
+  at the least any job reserves, and then refused before any step runs.
+- An expired session is refreshed or made anew. A stop deletes the session. A session held by
+  another process stops the pool, exit 1 (configuration): only one may listen as a scale set.
+- The scale set is made, in `RUNNER_GROUP_ID` with the labels in `RUNNER_LABELS`, the first time the
+  pool listens; workflows say `runs-on: <name>`.
+
+It needs a GitHub App (`GH_APP_ID`, `GH_APP_PRIVATE_KEY_FILE`): for a repository, Administration
+read and write; for an organization, Self-hosted runners read and write. Its requests show in the
+`request:` lines like the others, with no token in them. `--dry-run` says
+the scale set it would listen as.
+
 ### The health line
 
 While a job runs or waits, the runner logs one `health:` line a minute (`RUNNER_HEALTH_INTERVAL`
