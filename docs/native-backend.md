@@ -453,7 +453,9 @@ the volume read-only below and the job's own upper above, in the job's directory
 install is in that upper, so a later step of the job finds it, and no file another job has open
 or is running is written over: bound writable, two jobs' setup-zig in one volume had one job
 truncate the zig the other was running (exit 126, `Text file busy`). When the job ends, with no
-process of it left, the runner syncs the upper and moves what is new into the volume, one rename
+process of it left and not stopped before its steps ended (a cancel, a fail-fast matrix's, a
+timeout, the runner stopping: then nothing is published, as an install may have been cut short; a
+job whose later step failed still publishes), the runner syncs the upper and moves what is new into the volume, one rename
 each with `RENAME_NOREPLACE` (`Store.publishNew`): a name the volume has (another job's, or the
 same version published first) stays, and the job's copy goes with its directory; directories go
 before files, so a tool's `<arch>.complete` marker appears after its tree; a directory where

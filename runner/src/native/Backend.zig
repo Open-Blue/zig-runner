@@ -2621,6 +2621,15 @@ fn toolCacheUpper(b: *Backend, as_runner: bool) !void {
 fn publishToolCache(b: *Backend) void {
     const upper_path = b.tool_upper orelse return;
     const volume = b.cache_plan.tool_cache_host orelse return;
+    // A job stopped before its steps ended (cancelled, past its timeout, its runner stopping, or
+    // lost) may have stopped in the middle of an install, as a fail-fast matrix's other jobs do
+    // in their setup: a half tree published would be every later job's, under a name none
+    // replaces. A job whose later step failed ran its setup to its end, and publishes.
+    if (b.cancel) |c| if (c.requested.load(.acquire)) {
+        std.log.info("native: tool cache not published: the job was stopped before its steps " ++
+            "ended (why={t})", .{c.why.load(.acquire)});
+        return;
+    };
     const arena = b.arena;
     const upper = Store.openRoot(arena, upper_path) catch return;
     defer _ = std.os.linux.close(upper);
@@ -7852,6 +7861,70 @@ test "native tool cache: a job writing a tool another job is running writes its 
     // Both installed it; the volume has one of the two, whole, for the next job.
     const next = try runCachedJob(arena, c.cfg, testJob(&.{testStep("$RUNNER_TOOL_CACHE/t/1/x64/tool -c 'echo published-runs'")}), caches, .{});
     try expectLines(next.text, &.{"stdout] published-runs"});
+}
+
+test "native tool cache: a job cancelled while a step installs into it publishes nothing" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = try cachedConfig(arena, &tmp);
+    const ready = try std.fmt.allocPrintSentinel(arena, "{s}/ready", .{c.shared}, 0);
+    for ([_][:0]const u8{ ready, try std.fmt.allocPrintSentinel(arena, "{s}/never", .{c.shared}, 0) }) |p| {
+        try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.mknodat(std.os.linux.AT.FDCWD, p, std.os.linux.S.IFIFO | 0o666, 0)));
+        _ = std.os.linux.chmod(p, 0o666);
+    }
+    // Half a tool copied, no marker, and the step waits there (on a pipe no one writes) for the
+    // cancel, as a fail-fast matrix's job in its setup.
+    const job = testJob(&.{testStep("mkdir -p $RUNNER_TOOL_CACHE/t/1/x64 && " ++
+        "echo half > $RUNNER_TOOL_CACHE/t/1/x64/half && echo up > /shared/ready && read x < /shared/never")});
+    var cancel: job_steps.Cancel = .{};
+    const Canceller = struct {
+        /// Once the step has said it is mid-install: the read end of `ready` opened, which waits
+        /// for the step's write.
+        fn run(path: [:0]const u8, cn: *job_steps.Cancel) void {
+            const fd = std.os.linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+            if (std.os.linux.errno(fd) == .SUCCESS) {
+                var buf: [8]u8 = undefined;
+                _ = std.os.linux.read(std.math.cast(std.os.linux.fd_t, fd) orelse -1, &buf, buf.len);
+                _ = std.os.linux.close(std.math.cast(std.os.linux.fd_t, fd) orelse -1);
+            }
+            cn.requestBecause(job_steps.deadlineNow(std.testing.io) + 2_000, .github);
+        }
+    };
+    var canceller = try io.concurrent(Canceller.run, .{ ready, &cancel });
+    var w: std.Io.Writer.Allocating = .init(arena);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+    const res = job_steps.run(arena, io, .{
+        .native = c.cfg,
+        .step_user = .root,
+        .gpa = std.testing.allocator,
+        .cancel = &cancel,
+        .package_caches = true,
+        .trusted = true,
+    }, job, &log);
+    // A job that ended before its step wrote: the canceller's open is let go by a writer of ours.
+    const unblock = std.os.linux.open(ready, .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
+    if (std.os.linux.errno(unblock) == .SUCCESS) _ = std.os.linux.close(std.math.cast(std.os.linux.fd_t, unblock) orelse -1);
+    canceller.await(io);
+    const r = try res;
+    errdefer std.debug.print("{s}\n", .{w.written()});
+    try std.testing.expect(!r.succeeded);
+    try std.testing.expect(cancel.requested.load(.acquire));
+    try expectLines(w.written(), &.{"The job was cancelled"});
+    const volume = try std.fmt.allocPrint(arena, "{s}/volumes/o/r/repo/toolcache/{s}", .{
+        c.cfg.store,
+        try volumes.component(arena, job_steps.imageName(job_steps.default_image)),
+    });
+    var vol = try std.Io.Dir.cwd().openDir(io, volume, .{ .iterate = true });
+    defer vol.close(io);
+    var it = vol.iterate();
+    while (try it.next(io)) |e| {
+        std.debug.print("left in the volume: {s}\n", .{e.name});
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "native tool trees: a job's first step ends the epoch of the tool cache for those that have not checked yet" {
