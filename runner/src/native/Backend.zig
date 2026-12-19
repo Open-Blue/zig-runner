@@ -143,9 +143,16 @@ fetch_backoff_ms: i64 = @import("../steps/fetch_retry.zig").default_base_ms,
 /// The longest an action's fetch attempt may take before it is stopped (and tried again). Not a
 /// speed limit: a slow fetch that moves bytes is the fetch, and succeeded without any limit before
 /// (a 150 MB repository at 1 MB/s takes 150 s). A transfer that stalls ends by git's own low-speed
-/// limit (`actions.gitEnv`) and the kernel gives up on a connection that never answers by itself;
-/// this only ends an attempt that hangs some other way, so it is the tarball download's 15 minutes.
+/// limit (`actions.gitEnv`) and a connection that never comes up by `fetch_quiet_limit_ms`; this
+/// only ends an attempt that hangs some other way, so it is the tarball download's 15 minutes.
 fetch_attempt_limit_ms: u64 = default_fetch_attempt_limit_ms,
+/// The longest a fetch (an action's, the built-in checkout's) may run having printed nothing at
+/// all before it is stopped and tried again: git prints its progress (`--progress`) once it is
+/// connected, so this silence is a connection that never came up, such as a TLS handshake that
+/// hangs, which git has no limit of its own for (curl's connect time, 300 s, is more than the
+/// job's whole retry budget). Only the silence before the first output: the checkout's own quiet
+/// work after the fetch (`git checkout`, the `touch` of every file) is never cut.
+fetch_quiet_limit_ms: u64 = default_fetch_quiet_limit_ms,
 /// How many layers `runIn` has pushed, ever: a caller that drops the layer of its failed attempt
 /// drops one only when the attempt pushed one (`dropPushedSince`).
 layers_pushed: u64 = 0,
@@ -349,6 +356,8 @@ pub const Config = struct {
     fetch_backoff_ms: i64 = @import("../steps/fetch_retry.zig").default_base_ms,
     /// Tests: `Backend.fetch_attempt_limit_ms` and the job's retry budget (`fetch_retry.Budget`).
     fetch_attempt_limit_ms: u64 = default_fetch_attempt_limit_ms,
+    /// Tests: `Backend.fetch_quiet_limit_ms`.
+    fetch_quiet_limit_ms: u64 = default_fetch_quiet_limit_ms,
     fetch_budget_ms: i64 = 180_000,
     /// Where jobs' layers live while they run, and pulled images and provisioned rootfs
     /// (`RUNNER_NATIVE_STORE`).
@@ -1181,6 +1190,7 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
         .add_via_proxy = cfg.add_via_proxy,
         .fetch_backoff_ms = cfg.fetch_backoff_ms,
         .fetch_attempt_limit_ms = cfg.fetch_attempt_limit_ms,
+        .fetch_quiet_limit_ms = cfg.fetch_quiet_limit_ms,
         .fetch_budget = .{ .limit_ms = cfg.fetch_budget_ms },
         .binds = cfg.binds,
         .lock = lock,
@@ -3269,7 +3279,11 @@ pub fn fetchCheckout(b: *Backend, x: *Exec, co: job_mod.Checkout, num: u32) !job
     try job_steps.shellQuote(w, f.mount);
     try w.writeAll("\ngit init -q\ngit remote add origin ");
     try job_steps.shellQuote(w, try std.fmt.allocPrint(arena, "{s}.git", .{f.url}));
-    try w.writeAll("\ngit -c protocol.version=2 fetch -q --no-tags");
+    // `--progress` over `-q`: git then prints the server's progress as soon as it is connected,
+    // which is what `fetch_quiet_limit_ms` listens for (an explicit `--progress` wins over `-q`,
+    // git's `transport_set_verbosity`). The tags' and the submodules' fetches below stay quiet:
+    // a connection of theirs that never comes up is not caught by the quiet limit.
+    try w.writeAll("\ngit -c protocol.version=2 fetch -q --progress --no-tags");
     if (f.depth > 0) try w.print(" --depth={d}", .{f.depth});
     try w.writeAll(" origin ");
     try job_steps.shellQuote(w, f.want);
@@ -3364,29 +3378,37 @@ pub fn fetchCheckout(b: *Backend, x: *Exec, co: job_mod.Checkout, num: u32) !job
     // attempt's, with its half-made clone, is dropped. The whole script runs again, so a failed
     // tags or submodule fetch is retried too. The step cache's claim on the key is let go while
     // the retry waits (another job filling the same key then need not wait for it), and taken
-    // again after: the commit may be there by then. A checkout is not limited in time here (a large
-    // clone takes as long as it takes): the step's own timeout and the job's cancel stop it
-    // (`Watch`), and a connect that never answers ends by the kernel's own limit, not retried
-    // past the job's budget.
+    // again after: the commit may be there by then. A checkout is not limited in its total time
+    // here (a large clone takes as long as it takes): the step's own timeout and the job's cancel
+    // stop it (`Watch`), and neither is tried again. A connection that never comes up is: the
+    // attempt is stopped once it has printed nothing for `fetch_quiet_limit_ms` from its start
+    // (`execLimited`), as an action's fetch is.
     var retry = x.fetchRetry("repository", num, b.fetch_backoff_ms);
     retry.at.budget = &b.fetch_budget;
     var out: Captured = .{ .arena = arena };
     var ended: sandbox.Ended = undefined;
+    // Why the last attempt failed, when it was the runner that stopped it (its silence).
+    var stopped: []const u8 = "";
     while (true) {
         out = .{ .arena = arena };
         const mark = b.layers_pushed;
-        ended = try b.exec(
-            aw.written(),
+        const ran = try b.execLimited(
+            &.{ "sh", "-c", aw.written() },
             env,
             &.{native_actions.git_config_file},
             b.uid,
             b.gid,
             out.output(),
+            std.math.maxInt(u64),
+            b.fetch_quiet_limit_ms,
         );
+        ended = ran.ended;
+        stopped = if (ran.silent) try quietWhy(arena, b.fetch_quiet_limit_ms) else "";
         if (ended.code == 0 and ended.failure.len == 0 and !ended.killed) break;
-        if (ended.killed or gitMissing(ended, &out)) break;
-        const said = if (ended.failure.len > 0) ended.failure else out.text.items;
-        const again = try retry.plan(arena, try std.fmt.allocPrint(arena, "{s}@{s}", .{ f.repo, f.ref_label }), said, fetch_retry.transientText(said));
+        // A kill that was not the quiet limit's is the step's timeout or the job's cancel.
+        if ((ended.killed and !ran.silent) or gitMissing(ended, &out)) break;
+        const said = if (ran.silent) stopped else if (ended.failure.len > 0) ended.failure else out.text.items;
+        const again = try retry.plan(arena, try std.fmt.allocPrint(arena, "{s}@{s}", .{ f.repo, f.ref_label }), said, ran.silent or fetch_retry.transientText(said));
         b.dropPushedSince(mark);
         if (!again) break;
         claim.release(b.io);
@@ -3417,7 +3439,7 @@ pub fn fetchCheckout(b: *Backend, x: *Exec, co: job_mod.Checkout, num: u32) !job
         return b.fetchCheckoutTarball(x, co, f, num);
     }
     // The sandbox's own failure fails the step, as a fetch that could not be made does.
-    const why = if (ended.failure.len > 0) ended.failure else out.tail();
+    const why = if (stopped.len > 0) stopped else if (ended.failure.len > 0) ended.failure else out.tail();
     const msg = x.sh.redactedOrWithheld(arena, why);
     f.result = .{ .failed = try std.fmt.allocPrint(arena, "could not fetch {s}@{s}: {s}{s}", .{
         f.repo, f.ref_label, msg,
@@ -3761,12 +3783,20 @@ pub fn execOn(
 
 pub const default_fetch_attempt_limit_ms: u64 = 15 * 60 * 1000;
 
-/// What `execLimited` found: how the script ended, and whether it was stopped for its time.
-pub const Limited = struct { ended: sandbox.Ended, timed_out: bool };
+pub const default_fetch_quiet_limit_ms: u64 = 60 * 1000;
 
-/// `execOn` with no container, stopped after `limit_ms` (`timed_out`) or at the job's cancel: for a
-/// fetch that no other watch covers (an action's, before any step), so a network that never
-/// answers cannot hold the job for the kernel's connect time per attempt.
+/// What `execLimited` found: how the script ended, and whether it was stopped for its time
+/// (`timed_out`) or for printing nothing at all within its quiet limit (`silent`).
+pub const Limited = struct { ended: sandbox.Ended, timed_out: bool, silent: bool = false };
+
+/// Why a fetch stopped by its quiet limit failed, for its warning and its step's error.
+pub fn quietWhy(arena: Allocator, quiet_ms: u64) ![]const u8 {
+    return std.fmt.allocPrint(arena, "nothing came back for {d} seconds (a connection that never came up)", .{quiet_ms / 1000});
+}
+
+/// `execOn` with no container, stopped after `limit_ms` (`timed_out`), once it has run `quiet_ms`
+/// without printing anything (`silent`), or at the job's cancel: for a fetch, so a network that
+/// never answers cannot hold the job for curl's connect time per attempt. `maxInt` is no limit.
 pub fn execLimited(
     b: *Backend,
     argv: []const []const u8,
@@ -3776,11 +3806,13 @@ pub fn execLimited(
     gid: u32,
     out: sandbox.Output,
     limit_ms: u64,
+    quiet_ms: u64,
 ) !Limited {
-    var dog: SeedWatch = .{};
+    var heard: Heard = .{ .inner = out };
+    var dog: SeedWatch = .{ .heard = &heard.heard, .quiet_ms = quiet_ms };
     var watch = b.io.concurrent(SeedWatch.run, .{ &dog, b, limit_ms }) catch
         return .{ .ended = try b.execOn(argv, env, files, uid, gid, out, null), .timed_out = false };
-    const ended = b.execOn(argv, env, files, uid, gid, out, null) catch |e| {
+    const ended = b.execOn(argv, env, files, uid, gid, heard.output(), null) catch |e| {
         dog.done.store(true, .release);
         watch.await(b.io);
         return e;
@@ -3788,7 +3820,9 @@ pub fn execLimited(
     dog.done.store(true, .release);
     watch.await(b.io);
     const cancelled = if (b.cancel) |c| c.requested.load(.acquire) else false;
-    return .{ .ended = ended, .timed_out = dog.fired.load(.acquire) and !cancelled };
+    const fired = dog.fired.load(.acquire) and !cancelled;
+    const silent = fired and dog.silent.load(.acquire);
+    return .{ .ended = ended, .timed_out = fired and !silent, .silent = silent };
 }
 
 /// A Dockerfile's `RUN` in its `container` (`docker_action.zig`): what it writes goes to the
@@ -5269,22 +5303,33 @@ fn containerVolumes(b: *Backend, ev: *Evaluator, err_msg: *[]const u8) !void {
 }
 
 /// Stops a new named volume's filling (`seedVolume`) past `limit_ms` or at the job's cancel: it
-/// holds the volume's lock alone, which every other job opening it waits for.
+/// holds the volume's lock alone, which every other job opening it waits for. A fetch's too
+/// (`execLimited`), which is also stopped when its helper has run `quiet_ms` and `heard` is still
+/// unset (`silent`): the time before the helper starts (a flatten of the job's layers) is not
+/// counted, only the script's own.
 const SeedWatch = struct {
     done: std.atomic.Value(bool) = .init(false),
     fired: std.atomic.Value(bool) = .init(false),
+    silent: std.atomic.Value(bool) = .init(false),
+    heard: ?*const std.atomic.Value(bool) = null,
+    quiet_ms: u64 = std.math.maxInt(u64),
 
     fn run(w: *SeedWatch, b: *Backend, limit_ms: u64) void {
         var waited: u64 = 0;
+        var quiet: u64 = 0;
         while (!w.done.load(.acquire)) {
             const cancelled = if (b.cancel) |c| c.requested.load(.acquire) else false;
-            if (waited >= limit_ms or cancelled) {
+            const silent = if (w.heard) |h| !h.load(.acquire) and quiet >= w.quiet_ms else false;
+            if (waited >= limit_ms or cancelled or silent) {
+                // Said for the first reason only: the kill is sent again each turn.
+                if (!w.fired.load(.acquire)) w.silent.store(silent and waited < limit_ms and !cancelled, .release);
                 w.fired.store(true, .release);
                 // Again each turn until it ends: the helper may not have started yet.
                 _ = b.running.kill(b.io);
             }
             b.io.sleep(.fromMilliseconds(100), .awake) catch return;
             waited += 100;
+            if (w.heard != null and b.running.isRunning(b.io)) quiet += 100;
         }
     }
 };
@@ -5815,6 +5860,23 @@ pub const Live = struct {
                 l.record = null;
             };
         }
+    }
+};
+
+/// An exec's output passed on to `inner` as it comes, noting that any came (`heard`): what
+/// `execLimited`'s quiet limit listens for, from another task.
+const Heard = struct {
+    inner: sandbox.Output,
+    heard: std.atomic.Value(bool) = .init(false),
+
+    fn output(h: *Heard) sandbox.Output {
+        return .{ .ptr = h, .chunkFn = chunk };
+    }
+
+    fn chunk(ptr: *anyopaque, bytes: []const u8) void {
+        const h: *Heard = @ptrCast(@alignCast(ptr));
+        if (bytes.len > 0) h.heard.store(true, .release);
+        h.inner.chunkFn(h.inner.ptr, bytes);
     }
 };
 
