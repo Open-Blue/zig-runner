@@ -1052,9 +1052,12 @@ error: kind=upload_failed job=123 what=job_log name="" detail=NameServerFailure
 - Name lookups (#522): once a root native job's network exists, the runner asks each nameserver the job gets for
   `github.com`, from a thread inside the job's network namespace (so the query takes the job's veth, NAT and
   forward rules) and off the job's path, and logs `warn: kind=dns_lookup_slow name=github.com ms=3120 rcode=0
-  server=100.100.100.100 source=probe` when the first reply took over 2 s, or `kind=dns_lookup_failed` when the
-  reply's `rcode` was an error (`rcode=2` is SERVFAIL) or none came in 5 s (`err=Timeout`, `rcode=?`). A reply counts
-  only with the query's random id and question. The runner's own requests log the same two kinds with
+  server=100.100.100.100 source=probe resent=0` when the first reply took over 2 s, or `kind=dns_lookup_failed` when the
+  reply's `rcode` was an error (`rcode=2` is SERVFAIL) or none came in 5 s (`err=Timeout`, `rcode=?`). As the job's
+  resolver does (`timeout:2`), the query is sent again after 2 s with no answer: an answer to that second send is
+  `dns_lookup_slow` with `resent=1` (one datagram was lost on the way, as a Wi-Fi link or a home router does now
+  and then), and `dns_lookup_failed` means neither was answered. A reply counts only with the query's random id and
+  question. The runner's own requests log the same two kinds with
   `source=request` when their `dns_ms` is over 2 s (`ms` is the whole lookup, in the host's namespace) or they end in
   a resolver error (`DnsFailed`, `UnknownHostName`, `TemporaryNameServerFailure`, `NameServerFailure`,
   `HostLacksNetworkAddresses`; with no lookup time the line has `total_ms`). Nothing about the job's resolver
