@@ -5,6 +5,8 @@
 #
 #   .github/scripts/unsafe-ratchet.sh            check the counts against the baseline
 #   .github/scripts/unsafe-ratchet.sh --update   write the current counts as the baseline
+#   .github/scripts/unsafe-ratchet.sh --staged   check what is staged (git's index), as the
+#                                                pre-commit hook does, not the working tree
 #
 # Whole-line comments are left out, so a comment may name a construct; code is counted per
 # occurrence, not per line.
@@ -14,11 +16,20 @@ cd "$(dirname "$0")/../.."
 baseline=.github/scripts/unsafe-ratchet.baseline
 constructs=('@bitCast' '@ptrCast' '@alignCast' '@intCast' '@ptrFromInt' 'catch unreachable')
 
+staged=false
+[[ ${1:-} != --staged ]] || staged=true
+
+# The code's lines, whole-line comments left out: the working tree's files, or the index's.
+code() {
+	if $staged; then
+		git grep --cached -h -v -E '^[[:space:]]*//' -- 'runner/src/*.zig' 'runner/src/**/*.zig' || true
+	else
+		find runner/src -name '*.zig' -type f -print0 | xargs -0 grep -h -v -E '^[[:space:]]*//' --
+	fi
+}
+
 count() {
-	find runner/src -name '*.zig' -type f -print0 |
-		xargs -0 grep -h -v -E '^[[:space:]]*//' -- |
-		grep -o -F -- "$1" |
-		wc -l
+	code | grep -o -F -- "$1" | wc -l
 }
 
 if [[ ${1:-} == --update ]]; then

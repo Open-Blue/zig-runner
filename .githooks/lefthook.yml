@@ -187,6 +187,30 @@ pre-commit-checks:
       run: |-
         "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-commit 'shfmt (formats)'
       fail_text: "shfmt could not parse the script above"
+    - name: "unsafe constructs ratchet"
+      tags: [fast, zig]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-commit 'unsafe constructs ratchet'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-commit 'unsafe constructs ratchet'
+      fail_text: "more unsafe casts than the baseline in what is staged: .github/scripts/unsafe-ratchet.sh --staged shows which"
+    - name: "ZLint"
+      tags: [lint, zig]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-commit 'ZLint'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-commit 'ZLint'
+      fail_text: "a new catch {} or catch unreachable, or another finding: ../.github/scripts/zlint.sh shows it (it reads the working tree)"
+    - name: "the hooks' lefthook.yml"
+      tags: [fast, shell]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-commit 'the hooks'\'' lefthook.yml'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-commit 'the hooks'\'' lefthook.yml'
+      fail_text: ".githooks/lefthook.yml is not what checks.sh says: .githooks/lib/gen-lefthook.sh writes it"
     - name: "actionlint"
       tags: [lint, workflows]
       skip:

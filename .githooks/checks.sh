@@ -109,7 +109,7 @@ check pre-push "the hooks' lefthook.yml" tags=fast,shell when='^\.githooks/' \
 	run='.githooks/lib/gen-lefthook.sh --check' \
 	hint='.githooks/lefthook.yml is not what checks.sh says: .githooks/lib/gen-lefthook.sh writes it'
 
-# ── pre-commit: what is staged, formatted (and staged again), and its workflows linted ──
+# ── pre-commit: what is staged, formatted (and staged again), its workflows linted, and the quick checks ──
 # One at a time: the formatters stage what they fix, and git's index takes one writer.
 hook_piped pre-commit
 
@@ -127,6 +127,20 @@ check pre-commit "shfmt (formats)" tags=fast,shell when="$shell_code" \
 	show='^formatted ' \
 	run='.githooks/lib/fix-staged.sh sh' \
 	hint='shfmt could not parse the script above'
+
+# Quick checks that pre-push also runs, here too so a commit does not wait for the push to fail:
+# each well under a second.
+check pre-commit "unsafe constructs ratchet" tags=fast,zig when='^runner/src/.*\.zig$|^\.github/scripts/unsafe-ratchet\.' \
+	run='.github/scripts/unsafe-ratchet.sh --staged' \
+	hint='more unsafe casts than the baseline in what is staged: .github/scripts/unsafe-ratchet.sh --staged shows which'
+
+check pre-commit "ZLint" tags=lint,zig when='^runner/.*\.zig$|^runner/zlint\.json$|^\.github/scripts/zlint' \
+	run='cd runner && ../.github/scripts/zlint.sh && ../.github/scripts/zlint.sh suppressed-errors' \
+	hint='a new catch {} or catch unreachable, or another finding: ../.github/scripts/zlint.sh shows it (it reads the working tree)'
+
+check pre-commit "the hooks' lefthook.yml" tags=fast,shell when='^\.githooks/' \
+	run='.githooks/lib/gen-lefthook.sh --check' \
+	hint='.githooks/lefthook.yml is not what checks.sh says: .githooks/lib/gen-lefthook.sh writes it'
 
 check pre-commit "actionlint" tags=lint,workflows when='^\.github/workflows/.*\.yml$' \
 	run='grep -E "^\.github/workflows/.*\.yml$" "$ZR_CHANGED" | xargs .github/scripts/actionlint.sh' \

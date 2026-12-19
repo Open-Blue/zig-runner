@@ -88,7 +88,9 @@ Until you do, `zig build` and `zig build test` print a one-line note saying so (
   with CI's `.gitleaks.toml`; skipped with a note when gitleaks is not installed), and formats what
   is staged (`zig fmt`, `gofmt`, `shfmt`), staging the fix, and runs actionlint on staged workflows.
   A file with edits you have not staged keeps them as they were: only its staged content is
-  formatted, and the hook says so.
+  formatted, and the hook says so. When Zig is staged it also runs the quick checks pre-push would
+  fail on: the unsafe constructs ratchet (on the staged content) and ZLint (which reads the working
+  tree); when the hooks are staged, that `lefthook.yml` is current. Each takes under a second.
 - **pre-push** checks exactly the commits being pushed, in a temporary worktree. Always: the branch
   name's prefix, `zig fmt`, GitHub's expression cases, the build and tests, and the unsafe
   constructs ratchet. When runner code changed: the tests again on overlayfs (in Docker) and ZLint.
