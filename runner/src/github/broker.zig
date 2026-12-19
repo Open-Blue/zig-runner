@@ -279,7 +279,9 @@ test "a request never answered is given up at its deadline, and tried once on a 
     const a = arena_state.allocator();
     const io = std.testing.io;
     var buf: [64]u8 = undefined;
-    const quick: RequestOptions = .{ .deadline = .fromMilliseconds(200), .resend = .once_more };
+    // Long, as in the test below: a request that is answered must never miss it on a busy
+    // machine (ThreadSanitizer, every shard running), only the silent ones wait it out.
+    const quick: RequestOptions = .{ .deadline = .fromSeconds(5), .resend = .once_more };
     var once_only = quick;
     once_only.resend = .never;
 
@@ -290,8 +292,8 @@ test "a request never answered is given up at its deadline, and tried once on a 
         request(a, io, .PUT, server.url(&buf, "127.0.0.1", "/silent"), "log text", quick),
     );
     const took = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-    // Two attempts of 200 ms each, not the minutes a dead connection used to be read for.
-    try std.testing.expect(took >= 400 and took < 60_000);
+    // Two attempts of the deadline each, not the minutes a dead connection used to be read for.
+    try std.testing.expect(took >= 10_000 and took < 120_000);
     try std.testing.expectEqual(@as(u32, 2), server.accepts.load(.acquire));
 
     // The same request from a call that says `.never` is not sent again: the first may have been
@@ -327,7 +329,11 @@ test "a kept-alive connection that went silent is dropped, and the request tried
     const a = arena_state.allocator();
     const io = std.testing.io;
     var buf: [64]u8 = undefined;
-    const quick: RequestOptions = .{ .deadline = .fromMilliseconds(500), .resend = .once_more };
+    // The deadline is what finds the silent connection, so the test waits it out once (`/keep`);
+    // every other request here is answered at once. It is long so that a busy machine is never
+    // taken for a silent one: under ThreadSanitizer, with every shard running, 500 ms ran out on
+    // the first, ordinary request (#815's merge group).
+    const quick: RequestOptions = .{ .deadline = .fromSeconds(5), .resend = .once_more };
 
     for ([_][]const u8{ "/keep", "/keep-close" }, 0..) |path, i| {
         const kept = try request(a, io, .GET, server.url(&buf, "127.0.0.1", path), null, quick);
