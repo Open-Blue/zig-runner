@@ -964,8 +964,8 @@ happening again.
   (#406).
 - Where jobs may swap, a job gets a `memory.high` from its estimate, so one that outgrows it is
   slowed in its own cgroup rather than taking its neighbours' memory. All native jobs together stay
-  under the machine's memory less a third, with no swap, each under two thirds of that, and a job
-  that can't be held to it doesn't run natively ([docs/native-backend.md](native-backend.md),
+  under the machine's memory less a third, with no swap, and one job may have all of that: a job
+  is ended only when the jobs' memory is spent. One that can't be held to it doesn't run natively ([docs/native-backend.md](native-backend.md),
   "Bounded jobs").
 - The gate sees only its own process's runners: run one pool per machine. The limits, and why they
   are what they are, are in `deploy/runner.env.example` (`RUNNER_MIN_MEM_AVAILABLE_MB` and the
