@@ -688,6 +688,17 @@ fn githubOf(arena: Allocator, context: Value, job_key: []const u8) Allocator.Err
     g.ref = contextString(context, "ref");
     g.workflow = contextString(context, "workflow");
     g.event_name = contextString(context, "event_name");
+    // A reusable workflow's job comes as `workflow_call`, whatever started the run: the instance
+    // rewrites `event_name`, and from Gitea 28 (go-gitea/gitea#39452) keeps what it replaced in
+    // `gitea_workflow_call.original_event_name`, which act_runner puts back. The job is the run's
+    // as much as its caller's (its ref, its commit, its event payload), so it is judged by the
+    // event that started the run (`trust.refusal`): a fork's pull request that calls a reusable
+    // workflow stays a `pull_request`. Without the field the job stays `workflow_call`, which the
+    // trust gate refuses and says why.
+    if (std.mem.eql(u8, g.event_name, "workflow_call")) {
+        const call = if (context == .object) context.object.get("gitea_workflow_call") else null;
+        if (call) |c| g.event_name = callerEvent(c) orelse g.event_name;
+    }
     g.ref_name = contextString(context, "ref_name");
     g.workflow_ref = contextString(context, "workflow_ref");
     // Gitea's context has none, and the trust decision reads the ref a workflow came from
@@ -714,6 +725,14 @@ fn githubOf(arena: Allocator, context: Value, job_key: []const u8) Allocator.Err
         else => {},
     };
     return g;
+}
+
+/// The event that started a reusable workflow's run, from the task's `gitea_workflow_call`, or
+/// null when it does not say (an empty name, or `workflow_call` itself, says nothing).
+fn callerEvent(call: Value) ?[]const u8 {
+    const name = contextString(call, "original_event_name");
+    if (name.len == 0 or std.mem.eql(u8, name, "workflow_call")) return null;
+    return name;
 }
 
 /// Where a job's runtime token came from.
@@ -1318,6 +1337,64 @@ test "with no gitea_runtime_token the runtime token is the job's token, as act_r
     try testing.expectEqualStrings("", c.job.job_token);
     try testing.expectEqual(RuntimeTokenSource.none, c.runtime_token_source);
     try testing.expectEqualStrings("", c.job.runtime.results_url);
+}
+
+test "a reusable workflow's job is judged by the event that started its run, as Gitea 28 records it" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const trust = @import("../trust.zig");
+    const prod_refs = "refs/heads/main";
+    const prod_events = "push,workflow_dispatch";
+    const Case = struct { ctx: []const u8, event: []const u8, runs: bool };
+    for ([_]Case{
+        // A push to main whose workflow calls a reusable one (anyhow's ci.yml): runs.
+        .{ .ctx =
+        \\{"event_name":"workflow_call","ref":"refs/heads/main","repository":"o/r","workflow":"ci.yml",
+        \\ "gitea_workflow_call":{"original_event_name":"push","inputs":{}}}
+        , .event = "push", .runs = true },
+        // A dispatch, with its own inputs kept apart.
+        .{ .ctx =
+        \\{"event_name":"workflow_call","ref":"refs/heads/main","repository":"o/r","workflow":"ci.yml",
+        \\ "gitea_workflow_call":{"original_event_name":"workflow_dispatch","inputs":{"a":"1"},"original_event_inputs":{"b":"2"}}}
+        , .event = "workflow_dispatch", .runs = true },
+        // A (fork's) pull request that calls a reusable workflow: still a pull request, refused.
+        .{ .ctx =
+        \\{"event_name":"workflow_call","ref":"refs/pull/7/merge","repository":"o/r","workflow":"ci.yml",
+        \\ "gitea_workflow_call":{"original_event_name":"pull_request","inputs":{}}}
+        , .event = "pull_request", .runs = false },
+        // Even on main's ref (pull_request_target): its event is not trusted.
+        .{ .ctx =
+        \\{"event_name":"workflow_call","ref":"refs/heads/main","repository":"o/r","workflow":"ci.yml",
+        \\ "gitea_workflow_call":{"original_event_name":"pull_request_target"}}
+        , .event = "pull_request_target", .runs = false },
+        // An instance that does not say (before Gitea 28), or says nothing usable: refused.
+        .{ .ctx =
+        \\{"event_name":"workflow_call","ref":"refs/heads/main","repository":"o/r","workflow":"ci.yml"}
+        , .event = "workflow_call", .runs = false },
+        .{ .ctx =
+        \\{"event_name":"workflow_call","ref":"refs/heads/main","repository":"o/r","workflow":"ci.yml",
+        \\ "gitea_workflow_call":{"original_event_name":""}}
+        , .event = "workflow_call", .runs = false },
+        .{ .ctx =
+        \\{"event_name":"workflow_call","ref":"refs/heads/main","repository":"o/r","workflow":"ci.yml",
+        \\ "gitea_workflow_call":"push"}
+        , .event = "workflow_call", .runs = false },
+        // The field is read only for a called workflow's job: it cannot make a pull request a push.
+        .{ .ctx =
+        \\{"event_name":"pull_request","ref":"refs/heads/main","repository":"o/r","workflow":"ci.yml",
+        \\ "gitea_workflow_call":{"original_event_name":"push"}}
+        , .event = "pull_request", .runs = false },
+    }) |c| {
+        const ctx = try std.json.parseFromSliceLeaky(Value, arena, c.ctx, .{});
+        const g = try githubOf(arena, ctx, "j");
+        try testing.expectEqualStrings(c.event, g.event_name);
+        const why = try trust.refusal(arena, prod_refs, prod_events, g);
+        try testing.expectEqual(c.runs, why == null);
+        try testing.expectEqual(c.runs, trust.vouches(prod_refs, prod_events, g));
+        if (std.mem.eql(u8, c.event, "workflow_call"))
+            try testing.expect(std.mem.indexOf(u8, why.?, "did not say which event started") != null);
+    }
 }
 
 test "the default actions URL: the instance's own is the server, another is kept, github and self are named" {

@@ -64,6 +64,24 @@ ref the instance read the workflow at. Unset `RUNNER_TRUSTED_REFS` trusts nothin
 public repository should trust only `refs/heads/main` and its tags: `pull_request` runs are then
 refused, and nothing a fork sends reaches the runner's caches or secrets.
 
+**Reusable workflows.** The instance sends a reusable workflow's jobs (`jobs.<id>.uses:`) with
+`github.event_name` rewritten to `workflow_call`, whatever started the run. From Gitea 28
+(go-gitea/gitea#39452) it also sends the event it replaced, as
+`gitea_workflow_call.original_event_name`, and the runner judges the job by that event, with the
+run's ref and its workflow ref as for any job: a push to `main` that calls a reusable workflow
+runs its jobs, and a pull request (a fork's included) that calls one is still a `pull_request`,
+refused unless pull requests are trusted (and `RUNNER_REFUSE_FORKS` reads its head from the event as
+for any pull request). The step's `github.event_name` and `GITHUB_EVENT_NAME` are still the
+instance's `workflow_call`; only the trust decision reads the caller's event.
+
+An older instance does not say which event started the caller, and the runner refuses such a job
+with a message that says so. Upgrading the instance fixes it. Adding `workflow_call` to
+`RUNNER_TRUSTED_EVENTS` also runs them, but then every reusable workflow's jobs run on the trusted
+refs whatever event started them: with `RUNNER_TRUSTED_REFS` only `refs/heads/main` and tags, a
+pull request's (on `refs/pull/N/merge`) is still refused by its ref; with pull request refs trusted,
+a fork's pull request that calls a reusable workflow would run here. Do that only where pull
+requests may run anyway.
+
 ## Where actions come from
 
 A step's `uses:` is read as Gitea's workflow model reads it (`model.ParseActionUses`):

@@ -30,7 +30,16 @@ pub fn refusal(
     return switch (verdict(refs, events, g)) {
         .trusted => null,
         .no_refs => no_refs,
-        .event => try std.fmt.allocPrint(
+        .event => if (std.mem.eql(u8, g.event_name, "workflow_call")) try std.fmt.allocPrint(
+            arena,
+            "This runner does not run jobs from 'workflow_call' events (RUNNER_TRUSTED_EVENTS: {s}). " ++
+                "The job is a reusable workflow's, and the instance did not say which event started " ++
+                "the workflow that called it, so the runner cannot judge the job by that event, as it " ++
+                "does when the instance says (Gitea 28 and later). Upgrade the instance, or add " ++
+                "workflow_call to RUNNER_TRUSTED_EVENTS to run every reusable workflow's jobs on the " ++
+                "trusted refs, a pull request's too where its ref is trusted (docs/GITEA.md, \"Trust\").",
+            .{events},
+        ) else try std.fmt.allocPrint(
             arena,
             "This runner does not run jobs from '{s}' events (RUNNER_TRUSTED_EVENTS: {s}).",
             .{ g.event_name, events },
