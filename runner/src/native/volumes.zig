@@ -21,6 +21,11 @@
 //! A volume is a cache: one that was evicted is an empty directory to the next job, as a new one
 //! is, and a job that held it to its end never sees that.
 //!
+//! The tool cache's volume is the one no step writes to: steps see it through an overlay with the
+//! job's own upper (`sandbox.Spec.Bind.overlay`, `Backend.toolCacheUpper`), and what is new there
+//! is renamed into it when the job ends (`Backend.publishToolCache`), so jobs that share it never
+//! write over a tool another is running.
+//!
 //! Ownership. On a root runner each job's ids are its slot's range, so a volume filled by one
 //! slot's job would be nobody's to the next slot's. Its files are owned on disk by a range of
 //! their own instead (`Backend.volumeIdBase`, just past the slots' ranges, no host user's), and

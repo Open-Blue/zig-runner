@@ -299,6 +299,10 @@ gate: ?*admission.Gate = null,
 /// What the job's options say of caches, and what it got of them (`setUpCaches`).
 caches: volumes.Options = .{},
 cache_plan: volumes.Plan = .{},
+/// The job's own layer over the tool cache's volume (`toolCacheUpper`), in the job's directory:
+/// what the job's steps install there, published into the volume when the job ends
+/// (`publishToolCache`).
+tool_upper: ?[]const u8 = null,
 /// `ZIG_RUNNER_TOOL_TREES`' value, when "Set up job" checked the tool cache's trees
 /// (`checkToolTrees`): a step's key holds it, and `Exec.toolDirNotHeld` reads it.
 tool_trees: ?[]const u8 = null,
@@ -1850,6 +1854,8 @@ pub fn deinit(b: *Backend) void {
         processes_gone = j.removed(arena, b.io);
     }
     t = b.timings.since(arena, .cgroup_rm, t);
+    // A job with no cgroup has no process left either: each step's went with its PID namespace.
+    if (processes_gone or b.job_cgroup == null) b.publishToolCache();
     if (processes_gone) b.walkToolCacheIdle() else b.noteProcessesMayRemain();
     // While the job still holds its slot, and before its directory, where its layers are, goes.
     b.keepCargoTargets();
@@ -2557,6 +2563,7 @@ fn setUpCaches(b: *Backend, ev: *Evaluator, plan: anytype) !void {
         owner,
     );
     try b.notes.appendSlice(arena, b.cache_plan.notes.items);
+    try b.toolCacheUpper(plan.as_runner);
     // Before the volumes are bound: nothing a job wrote may reach a seed, which every scope's
     // jobs run with.
     if (b.cache_plan.seeds.items.len > 0) try b.seeds(plan.as_runner);
@@ -2567,6 +2574,77 @@ fn setUpCaches(b: *Backend, ev: *Evaluator, plan: anytype) !void {
     }
     if (b.cache_plan.zig_local_roll != null) b.rollZigLocal(plan.as_runner);
     if (b.caches.tool_trees) try b.checkToolTrees();
+}
+
+/// The tool cache's volume seen by the job's steps through an overlay of the job's own
+/// (`sandbox.Spec.Bind.overlay`), its upper and work directories made here in the job's
+/// directory. Jobs that run at once share the volume (a matrix, or `RUNNER_COUNT` > 1): bound
+/// writable, one job's setup action rewrote a tool's files in place while another job ran them
+/// (zig-clap's setup-zig, exit 126, `Text file busy`), or removed a tree another job was reading.
+/// Now each job sees the trees as the volume had them, and what it installs goes in its upper;
+/// the runner moves what is new into the volume when the job ends (`publishToolCache`), by
+/// rename, never over a name the volume has. The upper has the volume's owner and mode, as the
+/// volume's root is the overlay's root; the work directory is the volumes' root's (on a root
+/// runner, the ids `volumeIdBase` starts), which overlay, as the host's root, may write in.
+fn toolCacheUpper(b: *Backend, as_runner: bool) !void {
+    const volume = b.cache_plan.tool_cache_host orelse return;
+    const arena = b.arena;
+    const dir = try std.fmt.allocPrint(arena, "{s}/tool-cache", .{b.dir});
+    const volume_ids: ?u32 = if (b.how.userns == .mapped) volumeIdBase(b.subid_base) else null;
+    const parts = [_]struct { []const u8, ?u32 }{
+        .{ "", volume_ids },
+        .{ "/upper", if (volume_ids) |v| v + @as(u32, if (as_runner) runner_uid else 0) else null },
+        .{ "/work", volume_ids },
+    };
+    for (parts) |part| {
+        const p = try std.fmt.allocPrintSentinel(arena, "{s}{s}", .{ dir, part[0] }, 0);
+        switch (std.os.linux.errno(std.os.linux.mkdir(p, 0o755))) {
+            .SUCCESS, .EXIST => {},
+            else => return error.ToolCacheUpper,
+        }
+        if (std.os.linux.errno(std.os.linux.chmod(p, 0o755)) != .SUCCESS) return error.ToolCacheUpper;
+        if (part[1]) |id| if (std.os.linux.errno(std.os.linux.lchown(p, id, id)) != .SUCCESS)
+            return error.ToolCacheUpper;
+    }
+    for (b.cache_plan.binds.items) |*bd| {
+        if (bd.volume and std.mem.eql(u8, bd.host, volume)) bd.overlay = dir;
+    }
+    b.tool_upper = try std.fmt.allocPrint(arena, "{s}/upper", .{dir});
+}
+
+/// What the job's steps installed in the tool cache (`toolCacheUpper`), moved into the volume
+/// once no process of the job is left (`Store.publishNew`): new names only, each by one rename,
+/// after the upper is synced (its overlay is `volatile`), so a crash leaves a tree whole or absent.
+/// A name the volume has meanwhile, another job's, stays, and this job's copy goes with its
+/// directory. The epoch of a verdict of the trees ends first: the volume changes here. A failure
+/// is logged, and costs the next job a download.
+fn publishToolCache(b: *Backend) void {
+    const upper_path = b.tool_upper orelse return;
+    const volume = b.cache_plan.tool_cache_host orelse return;
+    const arena = b.arena;
+    const upper = Store.openRoot(arena, upper_path) catch return;
+    defer _ = std.os.linux.close(upper);
+    const into = Store.openRoot(arena, volume) catch |e| {
+        std.log.warn("native: tool cache not published: {s}: {s}", .{ volume, @errorName(e) });
+        return;
+    };
+    defer _ = std.os.linux.close(into);
+    // Nothing installed: nothing to sync or move. Listed from a descriptor of its own: a listing
+    // goes on from where the last left off.
+    const listed = Store.openRoot(arena, upper_path) catch return;
+    defer _ = std.os.linux.close(listed);
+    var it = (std.Io.Dir{ .handle = listed }).iterateAssumeFirstIteration();
+    if ((it.next(b.io) catch null) == null) return;
+    if (std.os.linux.errno(std.os.linux.syncfs(upper)) != .SUCCESS) {
+        std.log.warn("native: tool cache not published: cannot sync {s}", .{upper_path});
+        return;
+    }
+    trees_check.process_epochs.end(b.io, volume);
+    const moved = Store.publishNew(arena, b.io, upper, into, b.opaqueXattr(), 0) catch |e| {
+        std.log.warn("native: tool cache partly published: {s}", .{@errorName(e)});
+        return;
+    };
+    if (moved > 0) std.log.info("native: tool cache: {d} new entries published to {s}", .{ moved, volume });
 }
 
 /// "Set up job"'s check of the tool cache's trees (`tool_trees.zig`): what steps are given is each
@@ -7705,6 +7783,71 @@ test "native tool cache volume: a replayed step that points into it runs again (
     _ = try runCachedJob(arena, c.cfg, in_layer, .{}, .{ .ran = "j5" });
     _ = try runCachedJob(arena, c.cfg, in_layer, .{}, .{ .ran = "j6" });
     try std.testing.expectEqual(@as(usize, 1), runs(arena, c.shared, "layer"));
+}
+
+test "native tool cache: a job writing a tool another job is running writes its own copy, and the volume gets one at the end" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = try cachedConfig(arena, &tmp);
+    const caches: volumes.Options = .{ .package_caches = true, .trusted = true };
+    // Two pipes sequence the jobs, never a clock: `ready` once the first job runs the tool it
+    // installed, `go` once the second has written the same path.
+    for ([_][]const u8{ "ready", "go" }) |name| {
+        const p = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ c.shared, name }, 0);
+        try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.mknodat(std.os.linux.AT.FDCWD, p, std.os.linux.S.IFIFO | 0o666, 0)));
+        _ = std.os.linux.chmod(p, 0o666);
+    }
+    // As setup-zig on GitHub's tool cache layout: the first job installs the tool and runs it.
+    // Should it fail before it runs the tool, it still meets the second, which would otherwise wait.
+    const runs_tool = testJob(&.{testStep("t=$RUNNER_TOOL_CACHE/t/1/x64; " ++
+        "{ mkdir -p $t && cp /bin/sh $t/tool && " ++
+        "$t/tool -c 'echo up > /shared/ready; read x < /shared/go; echo tool-ran'; } || " ++
+        "{ echo install-failed; echo up > /shared/ready; read x < /shared/go; exit 1; }")});
+    // The second, once the first runs it, installs the same version over the same path. Sharing the
+    // volume, `cp` opened the running file to truncate it: `Text file busy`, exit 126 when exec'd.
+    const writes_tool = testJob(&.{testStep("t=$RUNNER_TOOL_CACHE/t/1/x64; read x < /shared/ready; " ++
+        "if test -e $t/tool; then echo saw-the-other-jobs-tool; fi; " ++
+        "if mkdir -p $t && cp /bin/sh $t/tool; then echo wrote-own-copy; else echo write-failed; fi; " ++
+        "echo go > /shared/go; $t/tool -c 'echo own-copy-runs'")});
+    const Run = struct {
+        fn one(arena_: Allocator, cfg_: Config, job_: job_mod.Job, caches_: volumes.Options, out: *[]const u8, ok: *bool) void {
+            var w: std.Io.Writer.Allocating = .init(arena_);
+            var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+            const res = job_steps.run(arena_, std.testing.io, .{
+                .native = cfg_,
+                .gpa = std.testing.allocator,
+                .package_caches = caches_.package_caches,
+                .trusted = caches_.trusted,
+            }, job_, &log) catch {
+                ok.* = false;
+                return;
+            };
+            out.* = w.written();
+            ok.* = res.steps.len > 0;
+            for (res.steps) |st| ok.* = ok.* and st.outcome == .success;
+        }
+    };
+    var texts: [2][]const u8 = .{ "", "" };
+    var oks: [2]bool = .{ false, false };
+    var arenas: [2]std.heap.ArenaAllocator = .{ .init(std.testing.allocator), .init(std.testing.allocator) };
+    defer for (&arenas) |*x| x.deinit();
+    var first = try io.concurrent(Run.one, .{ arenas[0].allocator(), c.cfg, runs_tool, caches, &texts[0], &oks[0] });
+    Run.one(arenas[1].allocator(), c.cfg, writes_tool, caches, &texts[1], &oks[1]);
+    first.await(io);
+    for (texts, oks) |t, ok| if (!ok) std.debug.print("{s}\n", .{t});
+    try std.testing.expect(oks[0] and oks[1]);
+    errdefer std.debug.print("{s}\n", .{texts[1]});
+    // Their output, not the scripts' text, which the log has too.
+    try expectLines(texts[0], &.{"stdout] tool-ran"});
+    try expectLines(texts[1], &.{ "stdout] wrote-own-copy", "stdout] own-copy-runs" });
+    try std.testing.expect(std.mem.indexOf(u8, texts[1], "stdout] saw-the-other-jobs-tool") == null);
+    // Both installed it; the volume has one of the two, whole, for the next job.
+    const next = try runCachedJob(arena, c.cfg, testJob(&.{testStep("$RUNNER_TOOL_CACHE/t/1/x64/tool -c 'echo published-runs'")}), caches, .{});
+    try expectLines(next.text, &.{"stdout] published-runs"});
 }
 
 test "native tool trees: a job's first step ends the epoch of the tool cache for those that have not checked yet" {

@@ -402,7 +402,19 @@ canonical ids a stored layer has.
 
 #### The tool cache's trees
 
-The tool cache is the `toolcache` volume, in no layer. So a stored step whose `$GITHUB_PATH` or
+The tool cache is the `toolcache` volume, in no layer. Jobs that run at once share it, but no
+job writes to it while it runs: each step sees it through an overlay (`sandbox.overlayVolumeIn`),
+the volume read-only below and the job's own upper above, in the job's directory
+(`Backend.toolCacheUpper`), idmapped on a root runner as the volume is. What the job's steps
+install is in that upper, so a later step of the job finds it, and no file another job has open
+or is running is written over: bound writable, two jobs' setup-zig in one volume had one job
+truncate the zig the other was running (exit 126, `Text file busy`). When the job ends, with no
+process of it left, the runner syncs the upper and moves what is new into the volume, one rename
+each with `RENAME_NOREPLACE` (`Store.publishNew`): a name the volume has (another job's, or the
+same version published first) stays, and the job's copy goes with its directory; directories go
+before files, so a tool's `<arch>.complete` marker appears after its tree; deletions are not
+carried over. Two jobs that installed the same version at once both download it, and the volume
+keeps one. So a stored step whose `$GITHUB_PATH` or
 `$GITHUB_ENV` names a directory in it replays only when "Set up job" checked a tree that holds
 the directory (`native/tool_trees.zig`; `Exec.toolDirNotHeld`,
 #229), and otherwise runs again. The check gives two variables, both in every step's key:
