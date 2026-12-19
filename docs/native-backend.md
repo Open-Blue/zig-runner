@@ -285,7 +285,7 @@ RUNNER_NATIVE_IDMAPPED_UPPER=true                 # false shifts layers by a wal
 RUNNER_NATIVE_CGROUP=                             # default /sys/fs/cgroup/zig-runner as root;
                                                   # `self`, a path, or `none` (no limits)
 RUNNER_NATIVE_MEMORY_TOTAL_MB=                    # all jobs'; default leaves a third ("Bounded jobs")
-RUNNER_NATIVE_MEMORY_MAX_MB=                      # each job's; default 2/3 of the total
+RUNNER_NATIVE_MEMORY_MAX_MB=                      # each job's; default all of the total
 RUNNER_NATIVE_SWAP=false                          # true lets jobs ask for swap (--memory-swap)
 RUNNER_NATIVE_PIDS_MAX=8192                       # each job's; 4 times it for all jobs
 RUNNER_NATIVE_HASHFILES_MEMORY_MB=                # default min(1 GiB, MemTotal/8)
@@ -476,13 +476,15 @@ setting and no host tuning (#367):
 
 | Machine | Kept for the rest | All jobs | One job |
 |---|---|---|---|
-| 8 GiB Pi | 2.7 GiB | 5.3 GiB | 3.6 GiB |
-| 16 GiB | 5.3 GiB | 10.7 GiB | 7.1 GiB |
-| 30 GiB laptop | 10 GiB | 20 GiB | 13.3 GiB |
-| 128 GiB | 12 GiB | 116 GiB | 77.3 GiB |
+| 8 GiB Pi | 2.7 GiB | 5.3 GiB | 5.3 GiB |
+| 16 GiB | 5.3 GiB | 10.7 GiB | 10.7 GiB |
+| 30 GiB laptop | 10 GiB | 20 GiB | 20 GiB |
+| 128 GiB | 12 GiB | 116 GiB | 116 GiB |
 
-- **The rule**: a third of the machine is kept (2 to 12 GiB), jobs get at least half; one job gets
-  two thirds of the total. "The machine" is `MemTotal`, or the tightest `memory.max` above the
+- **The rule**: a third of the machine is kept (2 to 12 GiB), jobs get at least half; one job may
+  have all of the total, so a job is ended only when the jobs' memory is spent, never at a share
+  of it while the rest is free. Whether a job fits is decided before it is taken: the gate admits
+  it only when what it took before fits (`admission.zig`). "The machine" is `MemTotal`, or the tightest `memory.max` above the
   parent. `RUNNER_NATIVE_MEMORY_TOTAL_MB` and `RUNNER_NATIVE_MEMORY_MAX_MB` override it.
 - **No swap**: `memory.swap.max` is 0, so a job past its limit is killed, not swapped into a stall.
   `RUNNER_NATIVE_SWAP=true` lets a job ask for swap with `--memory-swap`. Where jobs cannot swap,
