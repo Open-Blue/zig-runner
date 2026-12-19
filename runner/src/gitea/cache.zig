@@ -694,8 +694,10 @@ var process_mu: std.atomic.Mutex = .unlocked;
 /// ends. On a root runner it listens on the bridge's address (`subnet`'s gateway, made now if no
 /// job has made it yet), and the jobs' rules open its port there and nothing else of the host's
 /// (`net.allow`, as for an instance on the host's loopback). Rootless, a job is on the host's
-/// network, and it listens on the loopback.
-pub fn shared(gpa: Allocator, io: Io, store: []const u8, subnet: net.Subnet, limits: Limits) !*Server {
+/// network, and it listens on the loopback. It lives as long as the process, so it allocates from
+/// the process's own heap, not from the caller's (a test's leak check would take it for a leak).
+pub fn shared(io: Io, store: []const u8, subnet: net.Subnet, limits: Limits) !*Server {
+    const gpa = std.heap.smp_allocator;
     while (!process_mu.tryLock()) std.atomic.spinLoopHint();
     defer process_mu.unlock();
     if (process_server) |s| return s;

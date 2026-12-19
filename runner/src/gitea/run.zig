@@ -218,7 +218,7 @@ fn serveCache(c: loop.Runner, subnet: net.Subnet, job: job_mod.Job, t_id: i64) ?
     if (c.cfg.native_volumes_max_mb > 0) if (std.math.mul(u64, c.cfg.native_volumes_max_mb, 1024 * 1024)) |cap| {
         limits.max_entry_bytes = @min(limits.max_entry_bytes, cap);
     } else |_| {};
-    const server = cache.shared(c.gpa, c.io, store, subnet, limits) catch |e| {
+    const server = cache.shared(c.io, store, subnet, limits) catch |e| {
         loop.sayUnallocated(c, "gitea: task {d}: no cache service for actions/cache: {s}", .{ t_id, @errorName(e) });
         return null;
     };
