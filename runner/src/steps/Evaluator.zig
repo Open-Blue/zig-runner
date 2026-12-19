@@ -12,7 +12,7 @@ const Exec = @import("Exec.zig");
 const Outcome = @import("../steps.zig").Outcome;
 const jobWorkspace = @import("../steps.zig").jobWorkspace;
 const jobTemp = @import("../steps.zig").jobTemp;
-const hasKey = @import("../steps.zig").hasKey;
+const lacksValue = @import("../steps.zig").lacksValue;
 const withEntries = @import("../steps.zig").withEntries;
 const event_path = @import("../steps.zig").event_path;
 const isVolatile = @import("../steps.zig").isVolatile;
@@ -94,7 +94,9 @@ pub fn init(arena: Allocator, job: *const job_mod.Job) !Evaluator {
     };
     // GitHub's runner adds `github.token` (the job's GITHUB_TOKEN); it is not in contextData.
     // Actions default their `github-token` input to it.
-    if (ev.github == .object and !hasKey(ev.github, "token")) {
+    // Gitea and Forgejo send some of these keys empty (`"workspace": ""`): an empty value is taken
+    // as a missing one, which the runner fills as GitHub's does (`lacksValue`).
+    if (ev.github == .object and lacksValue(ev.github, "token")) {
         for (job.secret_vars) |sv| if (std.mem.eql(u8, sv.name, "GITHUB_TOKEN")) {
             ev.github = try withEntries(
                 arena,
@@ -105,7 +107,7 @@ pub fn init(arena: Allocator, job: *const job_mod.Job) !Evaluator {
     }
     // Nor is `github.job` (GITHUB_JOB, the job's key in the workflow): it comes from the
     // message's `jobName`.
-    if (ev.github == .object and !hasKey(ev.github, "job") and job.github.job.len > 0) {
+    if (ev.github == .object and lacksValue(ev.github, "job") and job.github.job.len > 0) {
         ev.github = try withEntries(
             arena,
             ev.github,
@@ -113,12 +115,21 @@ pub fn init(arena: Allocator, job: *const job_mod.Job) !Evaluator {
         );
     }
     // Nor is `github.workspace` (GITHUB_WORKSPACE), which actions use as an input default
-    // (setup-uv's `working-directory`).
-    if (ev.github == .object and !hasKey(ev.github, "workspace")) {
+    // (setup-uv's `working-directory`) and workflows build paths from (chi's
+    // `GOPATH: ${{ github.workspace }}`). Gitea sends it empty.
+    if (ev.github == .object and lacksValue(ev.github, "workspace")) {
         ev.github = try withEntries(
             arena,
             ev.github,
             &.{.{ .key = "workspace", .value = .{ .string = ev.workspace } }},
+        );
+    }
+    // Nor `github.event_path` (GITHUB_EVENT_PATH), which Gitea also sends empty.
+    if (ev.github == .object and lacksValue(ev.github, "event_path")) {
+        ev.github = try withEntries(
+            arena,
+            ev.github,
+            &.{.{ .key = "event_path", .value = .{ .string = event_path } }},
         );
     }
     for (job.env) |in| {
@@ -605,6 +616,41 @@ test "github.workspace is the job's workspace, as actions' input defaults expect
     var ev = try Evaluator.init(arena, &job);
     try std.testing.expectEqualStrings("/home/runner/work/r/r", ev.githubString("workspace"));
     try std.testing.expectEqualStrings("/home/runner/work/r/r", try ev.render(.{ .expr = "github.workspace" }, try ev.scope(&.{})));
+}
+
+test "an empty github.workspace, as Gitea sends it, is the job's workspace, as a missing one is" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const steps = [_]job_mod.Step{testStep("true")};
+    var job = testJob(&steps);
+    job.github.repository = "zradmin/chi";
+    // Gitea's task context: the keys only a runner knows are there, empty.
+    job.context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"github":{"t":2,"d":[{"k":"repository","v":"zradmin/chi"},{"k":"workspace","v":""},
+        \\ {"k":"event_path","v":""},{"k":"job","v":""},{"k":"token","v":""}]}}
+    , .{});
+    job.secret_vars = &.{.{ .name = "GITHUB_TOKEN", .value = "tok" }};
+    job.github.job = "test";
+    var ev = try Evaluator.init(arena, &job);
+    const sc = try ev.scope(&.{});
+    const Case = struct { []const u8, []const u8 };
+    for ([_]Case{
+        // chi's `GOPATH: ${{ github.workspace }}`, and the checkout path built from it.
+        .{ "github.workspace", "/home/runner/work/chi/chi" },
+        .{ "format('{0}/src/github.com/{1}', github.workspace, github.repository)", "/home/runner/work/chi/chi/src/github.com/zradmin/chi" },
+        .{ "github.event_path", event_path },
+        .{ "github.job", "test" },
+        .{ "github.token", "tok" },
+        .{ "runner.workspace", "/home/runner/work/chi" },
+        .{ "runner.temp", "/home/runner/work/_temp" },
+    }) |c| try std.testing.expectEqualStrings(c[1], try ev.render(.{ .expr = c[0] }, sc));
+    // A value the instance did send is kept.
+    job.context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"github":{"t":2,"d":[{"k":"repository","v":"zradmin/chi"},{"k":"workspace","v":"/elsewhere"}]}}
+    , .{});
+    ev = try Evaluator.init(arena, &job);
+    try std.testing.expectEqualStrings("/elsewhere", ev.githubString("workspace"));
 }
 
 test "the job context is contextData's job, with status, services and container from the runner" {

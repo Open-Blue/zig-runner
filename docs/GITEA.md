@@ -114,6 +114,19 @@ are GitHub's, set the same on every platform. The first rows are tested over a G
 Forgejo-style job (`Evaluator.zig`, "a Gitea or Forgejo job's steps see what act_runner and
 forgejo-runner set besides GitHub's"), and the trailing slash in `gitea/job.zig`.
 
+### The workspace and other empty context keys
+
+The instance sends the `github` context's runner-side keys empty: `"workspace": ""`, and
+`event_path` the same. The runner takes an empty value as a missing one and fills it as for a
+GitHub job (`steps.lacksValue`): `github.workspace` is the job's workspace
+(`/home/runner/work/<repo>/<repo>`, `/__w/<repo>/<repo>` in a `container:` job), `github.event_path`
+is `GITHUB_EVENT_PATH`, and an empty `github.job` or `github.token` is the job's key and its
+`GITHUB_TOKEN`. A workflow that builds paths from it (chi's `GOPATH: ${{ github.workspace }}` and
+its checkout `path: ${{ env.GOPATH }}/src/github.com/${{ github.repository }}`) gets absolute
+paths inside the workspace, which the built-in checkout takes as actions/checkout does; a `path:`
+outside the workspace is still refused. The `runner` context and the `RUNNER_*` variables are the
+runner's own, never the instance's.
+
 ## Services
 
 A job's `services:` run as they do for a GitHub job (the runner runs them in sandboxes of their

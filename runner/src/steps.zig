@@ -1278,7 +1278,7 @@ fn prepareCheckout(
         return null;
     };
     try logCheckoutHeader(x, num, step, rendered, step_env);
-    const co = switch (try job_mod.checkoutFromInputs(arena, rendered)) {
+    const co = switch (try job_mod.checkoutFromInputs(arena, try job_mod.workspaceRelative(arena, rendered, ev.workspace))) {
         .ok => |c| c,
         .unsupported => |why| {
             try failStep(ev, sh, x.observer, step, res, num, why, coe);
@@ -2063,11 +2063,14 @@ fn stepDebug(arena: Allocator, job: job_mod.Job) bool {
     return false;
 }
 
-/// Whether the object `v` has `key`, compared as GitHub does, ignoring case.
-pub fn hasKey(v: expr.Value, key: []const u8) bool {
-    if (v != .object) return false;
-    for (v.object) |e| if (std.ascii.eqlIgnoreCase(e.key, key)) return true;
-    return false;
+/// Whether the object `v` has no `key` (ignoring case), or has it as an empty string: what
+/// Gitea and Forgejo send for the keys only a runner can know (`"workspace": ""`), which the
+/// runner then fills in as for a key GitHub leaves out.
+pub fn lacksValue(v: expr.Value, key: []const u8) bool {
+    if (v != .object) return true;
+    for (v.object) |e| if (std.ascii.eqlIgnoreCase(e.key, key))
+        return e.value == .string and e.value.string.len == 0;
+    return true;
 }
 
 /// `base` (an object, or null) with `extra` entries added or replaced.

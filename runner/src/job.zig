@@ -829,6 +829,28 @@ const off_only_checkout_inputs = [_][]const u8{
 
 pub const CheckoutResult = union(enum) { ok: Checkout, unsupported: []const u8 };
 
+/// The checkout inputs with an absolute `path` inside `workspace` made relative to it, as
+/// actions/checkout resolves `path` against GITHUB_WORKSPACE and takes any path under it
+/// (`input-helper.ts`): chi checks out to `${{ github.workspace }}/src/github.com/<repo>`. The
+/// workspace itself is its root. Any other path is kept, for `checkoutFromInputs` to refuse.
+pub fn workspaceRelative(arena: Allocator, kv: []const EnvVar, workspace: []const u8) Allocator.Error![]const EnvVar {
+    const root = std.mem.trimEnd(u8, workspace, "/");
+    if (root.len == 0) return kv;
+    const out = try arena.dupe(EnvVar, kv);
+    for (out) |*e| {
+        if (!std.mem.eql(u8, e.name, "path")) continue;
+        const pth = std.mem.trimEnd(u8, e.value, "/");
+        if (!std.mem.startsWith(u8, pth, root)) continue;
+        const rest = pth[root.len..];
+        if (rest.len == 0) {
+            e.value = "";
+        } else if (rest[0] == '/') {
+            e.value = std.mem.trimStart(u8, rest, "/");
+        }
+    }
+    return out;
+}
+
 /// Validates checkout inputs after their expressions were evaluated.
 pub fn checkoutFromInputs(arena: Allocator, kv: []const EnvVar) Allocator.Error!CheckoutResult {
     var co: Checkout = .{};
@@ -1468,6 +1490,37 @@ test "parse job fixture" {
     try std.testing.expect((try checkoutFromInputs(a.allocator(), &.{.{ .name = "fetch-tags", .value = "maybe" }})) == .unsupported);
     const escape = try checkoutFromInputs(a.allocator(), try litEnv(a.allocator(), job.steps[6].action.checkout));
     try std.testing.expect(std.mem.indexOf(u8, escape.unsupported, "inside the workspace") != null);
+}
+
+test "a checkout path under the workspace, absolute as chi writes it, is taken relative to it; one outside is still refused" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const ws = "/home/runner/work/chi/chi";
+    const Case = struct { []const u8, ?[]const u8 };
+    for ([_]Case{
+        .{ ws ++ "/src/github.com/zradmin/chi", "src/github.com/zradmin/chi" },
+        .{ ws ++ "/sub/", "sub" },
+        .{ ws, null },
+        .{ ws ++ "/", null },
+        .{ "rel/dir", "rel/dir" },
+    }) |c| {
+        const kv = try workspaceRelative(ar, &.{.{ .name = "path", .value = c[0] }}, ws);
+        const co = (try checkoutFromInputs(ar, kv)).ok;
+        if (c[1]) |want| try std.testing.expectEqualStrings(want, co.path.?) else try std.testing.expect(co.path == null);
+    }
+    for ([_][]const u8{
+        // What chi's path was with Gitea's empty workspace.
+        "/src/github.com/zradmin/chi",
+        // A sibling whose name starts like the workspace's, and a way out of it.
+        ws ++ "-other/x",
+        ws ++ "/../escape",
+        "/home/runner/work/chi",
+    }) |pth| {
+        const kv = try workspaceRelative(ar, &.{.{ .name = "path", .value = pth }}, ws);
+        const why = (try checkoutFromInputs(ar, kv)).unsupported;
+        try std.testing.expect(std.mem.indexOf(u8, why, "inside the workspace") != null);
+    }
 }
 
 test "sparse-checkout reads a pattern a line, trimmed, with blank lines dropped, in cone mode unless turned off" {
