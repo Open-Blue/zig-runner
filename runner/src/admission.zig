@@ -214,6 +214,19 @@ pub const Admission = struct {
     protected_mb: u64 = 0,
     protected_dir_buf: [256]u8 = @splat(0),
     protected_dir_len: usize = 0,
+    /// The jobs a scale-set listener admitted before acquiring them (`offer`), that no runner of
+    /// the pool has named yet (#231): each reserves its estimate, as a job ramping up does, from
+    /// the moment it is admitted until a runner takes it (`Gate.take`) or it is dropped
+    /// (`dropPending`). One entry per runner at most, since the listener acquires no more jobs
+    /// than it has idle runners; empty outside scale-set mode.
+    pending: []Pending = &.{},
+
+    /// A job admitted by `offer` and not yet a runner's: its request id (0 for an empty entry),
+    /// and what it reserves.
+    pub const Pending = struct {
+        request_id: u64 = 0,
+        est_mb: u32 = 0,
+    };
 
     /// One runner's job. Cleared when the job ends, so a job that is over reserves nothing,
     /// however soon it ended.
@@ -273,6 +286,9 @@ pub const Admission = struct {
         /// The job started although it did not fit beside the first in line, because it is
         /// expected to finish soon (`Admission.aheadOpen`, #415).
         ahead: bool = false,
+        /// The job was admitted before it was acquired (`Admission.offer`, `Gate.take`): once
+        /// named it runs, without waiting for room a second time (`Gate.assigned`).
+        admitted: bool = false,
         /// The native job's cgroup counted an OOM kill (`nativeDone`): what it took is a lower
         /// bound, and `oom_cap_mb` is the most a raised estimate may be (its `memory.max`; 0 if
         /// it had none).
@@ -374,6 +390,8 @@ pub const Admission = struct {
         // has taken (as `idleFor` does for a poll). Without this the budget held only polls back,
         // and an idle pool's first job went past every other pool's reservation.
         if (a.peers.jobs > 0) return false;
+        // A job admitted before it was acquired is about to run.
+        if (a.pendingCount() > 0) return false;
         const mine = &a.slots[slot];
         for (a.slots, 0..) |*s, i| {
             if (i == slot) continue;
@@ -453,7 +471,20 @@ pub const Admission = struct {
             r.mb += mb;
             if (s.native or s.waiting) r.native_mb += mb;
         }
+        // A job admitted before it was acquired starts as soon as a runner has it: it reserves as
+        // one ramping up does, natively, as every pool's jobs run.
+        for (a.pending) |p| if (p.request_id != 0) {
+            r.jobs += 1;
+            r.mb += p.est_mb;
+            r.native_mb += p.est_mb;
+        };
         return r;
+    }
+
+    fn pendingCount(a: *const Admission) usize {
+        var n: usize = 0;
+        for (a.pending) |p| n += @intFromBool(p.request_id != 0);
+        return n;
     }
 
     /// The job waiting longest for room: the next to start
@@ -574,7 +605,105 @@ pub const Admission = struct {
         for (a.slots) |s| if (s.waiting or s.running()) return false;
         // Another pool's job will free its reservation (within `ramp_ms`, or when it ends).
         if (a.peers.jobs > 0) return false;
-        return true;
+        return a.pendingCount() == 0;
+    }
+
+    /// What a job of `key` reserves to start: on a native pool what it took natively, or else on
+    /// the engine, or else the native worst case (`Gate.assigned`, `Gate.noHigh`); on the engine
+    /// what it took there, or the worst case. 0 with the setting off.
+    fn startEstimate(a: *Admission, key: u64) u32 {
+        if (a.native) {
+            if (a.limits.native_per_job_mb == 0) return 0;
+            return a.reserve(a.learned_native.estimate(key)) orelse
+                a.reserve(a.learned.estimate(key)) orelse a.worstCase(true);
+        }
+        if (a.limits.per_job_mb == 0) return 0;
+        return a.reserve(a.learned.estimate(key)) orelse a.worstCase(false);
+    }
+
+    /// A job a scale-set listener is offered, before it is acquired (#231).
+    pub const Offered = struct {
+        /// `JobAvailable`'s `runnerRequestId`, which the runner given the job finds it by
+        /// (`Gate.take`). Never 0.
+        request_id: u64,
+        /// `jobKey` of what the message says of the job.
+        key: u64,
+        /// Whether the job's event is one the runner trusts. One that is not will be refused before
+        /// any of its steps (`trust.refusal`, which stays the authority: a job's ref is not in the
+        /// message), so it reserves `Learned.min_mb`, and a pull request that names this pool
+        /// cannot hold its memory by asking for it.
+        trusted: bool = true,
+        /// Room to leave for a job ahead of this one in the listener's line that did not fit:
+        /// what passes it must leave it room to start, or it would never start (#415's rule).
+        ahead_mb: u64 = 0,
+    };
+
+    /// How an offered job fares at the gate (`offer`).
+    pub const Offer = union(enum) {
+        /// It fits: it reserves this much from now, under its request id.
+        admitted: u32,
+        /// No room for it now: it is not acquired, and stays in GitHub's queue.
+        held: Hold,
+        /// No room, but nothing else runs or is about to, so none will come of waiting: it is
+        /// admitted, and the reason it would have waited is told (#406's rule).
+        forced: Hold,
+        /// Every runner already has a job admitted for it: a caller that offered more jobs than it
+        /// has idle runners.
+        full,
+    };
+
+    /// Whether the offered job may be acquired now, decided as a named job's start is
+    /// (`Gate.start`): its estimate (`startEstimate`) beside every job running, ramping up,
+    /// waiting first in line and admitted before it, and the room `o.ahead_mb` it must leave. An
+    /// admitted job reserves its estimate until a runner takes it (`Gate.take`) or the listener
+    /// drops it (`dropPending`). Decided under the lock, so offers one after another each count the
+    /// ones before them.
+    pub fn offer(a: *Admission, o: Offered) Offer {
+        std.debug.assert(o.request_id != 0);
+        a.mu.lockUncancelable(a.io);
+        defer a.mu.unlock(a.io);
+        const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
+        const signal = a.signals(now_ms);
+        const full_est = a.startEstimate(o.key);
+        const est: u32 = if (o.trusted) full_est else @min(Learned.min_mb, full_est);
+        var r = a.withHead(a.reserved(now_ms, a.polling, false), null, now_ms);
+        r.jobs += 1;
+        r.mb += est + o.ahead_mb;
+        r.native_mb += est + o.ahead_mb;
+        const hold = decide(a.limits, signal, r, false) orelse
+            a.cooldownHold(a.slots.len, est, now_ms);
+        // A machine that cannot fit the job even idle still runs it, alone, as the first in line.
+        if (hold) |h| if (h != .memory or !a.idleFor(h, false) or o.ahead_mb > 0)
+            return .{ .held = h };
+        const entry = a.freePending() orelse return .full;
+        entry.* = .{ .request_id = o.request_id, .est_mb = est };
+        a.changed();
+        return if (hold) |h| .{ .forced = h } else .{ .admitted = est };
+    }
+
+    fn freePending(a: *Admission) ?*Pending {
+        for (a.pending) |*p| if (p.request_id == 0) return p;
+        return null;
+    }
+
+    /// The reservation of a job admitted by `offer` goes: it was not acquired after all (another
+    /// runner took it first), its runner could not be registered, GitHub ended it before any runner
+    /// took it, or the runner it was registered for ran another. Nothing when it is gone already.
+    pub fn dropPending(a: *Admission, request_id: u64) void {
+        a.mu.lockUncancelable(a.io);
+        defer a.mu.unlock(a.io);
+        for (a.pending) |*p| if (p.request_id == request_id and request_id != 0) {
+            p.* = .{};
+            a.changed();
+        };
+    }
+
+    /// What `offer` would reserve for a trusted job of `key`, for a listener to leave room for one
+    /// it held (`Offered.ahead_mb`).
+    pub fn estimate(a: *Admission, key: u64) u32 {
+        a.mu.lockUncancelable(a.io);
+        defer a.mu.unlock(a.io);
+        return a.startEstimate(key);
     }
 
     /// The job in `slot` begins (`join`) or stops sharing the engine with every other job on it
@@ -1256,6 +1385,28 @@ pub const Gate = struct {
         }
     }
 
+    /// The runner's job is the one the scale-set listener admitted under `request_id` before
+    /// acquiring it (`Admission.offer`): the reservation the job held while it was acquired and
+    /// its runner registered is the slot's from here, and once named the job runs without waiting
+    /// for room a second time (`assigned`). False when there is none under that id (dropped, or
+    /// GitHub gave this runner another job of the scale set): the job is then named and waits for
+    /// room as any job does. Called after `leave(true)`, before `assigned`.
+    pub fn take(g: *Gate, request_id: u64) bool {
+        const a = g.pool;
+        a.mu.lockUncancelable(a.io);
+        defer a.mu.unlock(a.io);
+        const s = &a.slots[g.slot];
+        if (!s.running() or request_id == 0) return false;
+        for (a.pending) |*p| if (p.request_id == request_id) {
+            s.est_mb = p.est_mb;
+            s.admitted = true;
+            p.* = .{};
+            a.changed();
+            return true;
+        };
+        return false;
+    }
+
     /// The runner stops polling; `took_job` when because it was handed a job, whose memory is then
     /// reserved for `ramp_ms`, or until the job ends (`ended`) if that is sooner: the worst case
     /// until its name is known (`assigned`).
@@ -1334,11 +1485,9 @@ pub const Gate = struct {
         if (a.native and !g.warm) {
             // Unlearned, the worst case, as `noHigh` has it where jobs cannot swap: until it is
             // native, and its estimate is what it is.
-            s.est_mb = if (a.limits.native_per_job_mb == 0)
-                0
-            else
-                a.reserve(a.learned_native.estimate(key)) orelse
-                    a.reserve(a.learned.estimate(key)) orelse a.worstCase(true);
+            s.est_mb = a.startEstimate(key);
+            // Admitted before it was acquired (`take`): it had its room, and runs.
+            if (s.admitted) return;
             // It waits for room (`start`) before anything of it runs.
             s.waiting = true;
             a.waits += 1;
@@ -3734,6 +3883,70 @@ test "pressure and swap holds are not overridden when nothing runs (#406)" {
 
 const burst_novel = jobKey("o/r", "o/r/.github/workflows/ci.yml", "docs");
 const burst_long = jobKey("o/r", "o/r/.github/workflows/ci.yml", "e2e long");
+
+test "an offered job reserves its estimate until a runner takes it; one with no room is not admitted (#231)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var slots: [3]Admission.Slot = undefined;
+    // Room for the heavy job (2.6 GB) and a light one (0.2 GB) beside it, not for two heavy ones.
+    var pool = try burstPool(tmp.dir, &tmp.sub_path, &slots, 1536 + 2600 + 300);
+    var pending: [3]Admission.Pending = @splat(.{});
+    pool.pending = &pending;
+
+    try std.testing.expectEqual(Admission.Offer{ .admitted = 2600 }, pool.offer(.{ .request_id = 1, .key = burst_heavy }));
+    // The first is not running anywhere yet, but its room is taken.
+    try std.testing.expect(pool.offer(.{ .request_id = 2, .key = burst_heavy }) == .held);
+    try std.testing.expectEqual(Admission.Offer{ .admitted = 200 }, pool.offer(.{ .request_id = 3, .key = burst_light }));
+    // Not acquired after all (another runner took it): its room is free again.
+    pool.dropPending(1);
+    try std.testing.expect(pool.offer(.{ .request_id = 2, .key = burst_heavy }) == .admitted);
+
+    // A runner given the light job takes its reservation: once named it starts, without waiting
+    // for room again, and the entry is free for another job.
+    var g: Gate = .{ .pool = &pool, .slot = 0 };
+    g.leave(true);
+    try std.testing.expect(g.take(3));
+    g.assigned(burst_light);
+    try std.testing.expectEqual(StartTag.started, std.meta.activeTag(g.start()));
+    try std.testing.expectEqual(@as(usize, 1), pool.pendingCount());
+    try std.testing.expect(!g.take(3));
+
+    // A runner GitHub gave a job no one admitted (the scale set's runners are alike) names it, and
+    // it waits for room as any job does: the heavy one admitted holds it.
+    var other: Gate = .{ .pool = &pool, .slot = 1 };
+    other.leave(true);
+    try std.testing.expect(!other.take(99));
+    other.assigned(burst_heavy);
+    try std.testing.expectEqual(StartTag.wait, std.meta.activeTag(other.start()));
+}
+
+test "an untrusted job is offered at the least a job reserves; nothing running, a job that never fits is let through alone (#231)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var slots: [2]Admission.Slot = undefined;
+    // Room for 1 GB above the floor: never for the heavy job.
+    var pool = try burstPool(tmp.dir, &tmp.sub_path, &slots, 1536 + 1024);
+    var pending: [2]Admission.Pending = @splat(.{});
+    pool.pending = &pending;
+
+    // A pull request naming this pool: refused at its start, so it reserves next to nothing.
+    try std.testing.expectEqual(
+        Admission.Offer{ .admitted = Learned.min_mb },
+        pool.offer(.{ .request_id = 7, .key = burst_heavy, .trusted = false }),
+    );
+    // Beside it the heavy job has no room, and waits: something is about to run.
+    try std.testing.expect(pool.offer(.{ .request_id = 8, .key = burst_heavy }) == .held);
+    pool.dropPending(7);
+    // Nothing runs or is about to: it would never fit, so it is let through, said why.
+    try std.testing.expect(pool.offer(.{ .request_id = 8, .key = burst_heavy }) == .forced);
+    // Not a second one beside it, nor one that must leave room for a job ahead of it.
+    pool.dropPending(8);
+    try std.testing.expect(pool.offer(.{ .request_id = 9, .key = burst_light, .ahead_mb = 2600 }) == .held);
+    // Two entries, two jobs: a third is the caller's mistake, not a reservation.
+    try std.testing.expect(pool.offer(.{ .request_id = 10, .key = burst_light }) == .admitted);
+    try std.testing.expect(pool.offer(.{ .request_id = 11, .key = burst_light }) == .admitted);
+    try std.testing.expect(pool.offer(.{ .request_id = 12, .key = burst_light }) == .full);
+}
 
 fn setAvailable(dir: std.Io.Dir, mb: u64) !void {
     var buf: [64]u8 = undefined;
