@@ -783,8 +783,8 @@ fn runtimeTokenOf(t: task_mod.Task) struct { token: []const u8, source: RuntimeT
 /// artifacts v3) and `ACTIONS_RESULTS_URL` (the results service of artifacts v4), as act_runner
 /// sets them (`internal/app/run/runner.go`), with the job's runtime token as `ACTIONS_RUNTIME_TOKEN`
 /// (`job_token`). Made from the server the job reaches the instance by, so a job whose instance is on
-/// the host's loopback has them rewritten with it (`run.zig`). There is no cache service: the
-/// instance has none, and `actions/cache` finds no `ACTIONS_CACHE_URL` (docs/GITEA.md).
+/// the host's loopback has them rewritten with it (`run.zig`). The instance has no cache service:
+/// `ACTIONS_CACHE_URL` is the runner's own (`cache.zig`), set by `run.zig` (docs/GITEA.md).
 pub fn runtimeFor(arena: Allocator, server_url: []const u8) Allocator.Error!job_mod.Runtime {
     return .{
         .pipelines_url = try std.fmt.allocPrint(arena, "{s}/api/actions_pipeline/", .{std.mem.trimEnd(u8, server_url, "/")}),

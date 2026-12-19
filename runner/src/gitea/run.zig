@@ -25,6 +25,9 @@ const client_mod = @import("client.zig");
 const convert = @import("job.zig");
 const report = @import("report.zig");
 const reach = @import("reach.zig");
+const cache = @import("cache.zig");
+const expr = @import("../expr.zig");
+const net = @import("../native/net.zig");
 
 const Allocator = std.mem.Allocator;
 const Reporter = report.Reporter;
@@ -203,6 +206,42 @@ fn runTask(c: loop.Runner, client: client_mod.Client, t: client_mod.Task) !void 
     };
 }
 
+const Cached = struct { server: *cache.Server, job: *cache.Job };
+
+/// The job registered with the runner's cache service (`cache.zig`), in its trust scope, its saves
+/// under its ref and its restores falling back to the pull request's base branch and then the
+/// default branch, as on GitHub. Null, said in the runner's log, when it cannot be: the job then
+/// has no `ACTIONS_CACHE_URL`, and actions/cache warns and goes on, as before.
+fn serveCache(c: loop.Runner, subnet: net.Subnet, job: job_mod.Job, t_id: i64) ?Cached {
+    const store = c.cfg.nativeStore(c.arena, c.environ) catch return null;
+    var limits: cache.Limits = .{};
+    if (c.cfg.native_volumes_max_mb > 0) if (std.math.mul(u64, c.cfg.native_volumes_max_mb, 1024 * 1024)) |cap| {
+        limits.max_entry_bytes = @min(limits.max_entry_bytes, cap);
+    } else |_| {};
+    const server = cache.shared(c.gpa, c.io, store, subnet, limits) catch |e| {
+        loop.sayUnallocated(c, "gitea: task {d}: no cache service for actions/cache: {s}", .{ t_id, @errorName(e) });
+        return null;
+    };
+    const ev = Evaluator.init(c.arena, &job) catch return null;
+    const ctxs = [_]expr.Value.Entry{.{ .key = "github", .value = ev.github }};
+    var restore: [2][]const u8 = .{ "", "" };
+    for ([_][]const u8{ "github.base_ref", "github.event.repository.default_branch" }, &restore) |path, *out| {
+        const name = expr.evalString(c.arena, path, .{ .contexts = &ctxs }) catch "";
+        if (name.len > 0) out.* = std.fmt.allocPrint(c.arena, "refs/heads/{s}", .{name}) catch "";
+    }
+    const j = server.register(.{
+        .token = job.job_token,
+        .repository = job.github.repository,
+        .scope = jobs.trustScope(c, job),
+        .ref = job.github.ref,
+        .restore_refs = &restore,
+    }) catch |e| {
+        loop.sayUnallocated(c, "gitea: task {d}: no cache service for actions/cache: {s}", .{ t_id, @errorName(e) });
+        return null;
+    };
+    return .{ .server = server, .job = j };
+}
+
 /// The job, from its place at the memory gate to its end, reported: the part of `runTask` that
 /// has a reporter to tell. `pumping` is ended here before the end's reports are made.
 fn runJob(
@@ -215,14 +254,23 @@ fn runJob(
 ) !void {
     var job = converted.job;
     const t_id = reporter.task_id;
+    // The runner's cache service for the job's actions/cache (`cache.zig`), told the job ended
+    // when it has.
+    var cached: ?Cached = null;
+    defer if (cached) |cj| cj.server.unregister(cj.job);
     // A native job reaches the instance its task names (its ROOT_URL, which may not be the address
     // the runner was given), and fetches through the bridge when that is the host's loopback.
     {
-        const subnet = try @import("../native/net.zig").Subnet.parse(c.cfg.native_subnet);
+        const subnet = try net.Subnet.parse(c.cfg.native_subnet);
         if (reach.allow(c.arena, c.io, subnet, job.github.server_url)) |why| loop.sayUnallocated(c, "gitea: task {d}: {s}", .{ t_id, why });
         job = try reach.viewed(c.arena, c.io, subnet, job);
-        // The artifact services' addresses are the instance's, as the job reaches it.
-        if (job.job_token.len > 0) job.runtime = try convert.runtimeFor(c.arena, job.github.server_url);
+        // The artifact services' addresses are the instance's, as the job reaches it; the cache's
+        // is the runner's own.
+        if (job.job_token.len > 0) {
+            job.runtime = try convert.runtimeFor(c.arena, job.github.server_url);
+            cached = serveCache(c, subnet, job, t_id);
+            if (cached) |cj| job.runtime.cache_url = cj.server.url;
+        }
     }
     // Known by name now: it reserves what jobs of its name took at the memory gate, and what it
     // takes is learned when it ends.

@@ -116,6 +116,7 @@ comptime {
     _ = @import("gitea/report.zig");
     _ = @import("gitea/run.zig");
     _ = @import("gitea/reach.zig");
+    _ = @import("gitea/cache.zig");
     _ = @import("github/jitconfig.zig");
     _ = @import("github/rsa_sign.zig");
     _ = @import("github/auth.zig");

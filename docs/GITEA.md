@@ -128,7 +128,7 @@ and `forgejo/runner` (`internal/app/run/runner.go`, `act/runner/run_context.go`)
 | `FORGEJO_ACTION`, `_ACTION_PATH`, `_ACTION_REPOSITORY`, `_ACTION_REF` | not set | twins of `GITHUB_ACTION*` | not set (known gap) |
 | `GITHUB_TOKEN`, `FORGEJO_TOKEN` in the environment | not set | both, the job's token | not set: a step gets the token only where the workflow passes `${{ secrets.GITHUB_TOKEN }}`, as on GitHub (a difference on purpose for `GITHUB_TOKEN` itself: it is not in an action's environment. An action step does get `ACTIONS_RUNTIME_TOKEN`, in the next row, as act_runner gives it, and on Gitea that token also authenticates API requests while the task runs; see "Artifacts and the cache") |
 | `ACTIONS_RUNTIME_URL`, `ACTIONS_RUNTIME_TOKEN`, `ACTIONS_RESULTS_URL` | the instance's artifact service, the task's runtime token | the same | set for the steps that run an action (not for `run:` steps, as on GitHub): `ACTIONS_RUNTIME_URL` is the instance's `/api/actions_pipeline/`, `ACTIONS_RESULTS_URL` the instance, `ACTIONS_RUNTIME_TOKEN` the task's runtime token, which the log masks |
-| `ACTIONS_CACHE_URL`, `ACTIONS_CACHE_MODE` | the runner's cache proxy | the same | not set: the instance has no cache service, and the runner serves none (see "Artifacts and the cache") |
+| `ACTIONS_CACHE_URL`, `ACTIONS_CACHE_MODE` | the runner's cache proxy | the same | `ACTIONS_CACHE_URL` is the runner's own cache service, for the steps that run an action; `ACTIONS_CACHE_MODE` is not set (see "Artifacts and the cache") |
 | `ACTIONS_ID_TOKEN_REQUEST_URL`, `_TOKEN` | from the task's context, when it has them | from `forgejo_actions_id_token_request_*` | not set |
 | `ACT`, `ACT_SKIP_CHECKOUT`, `JOB_CONTAINER_NAME`, `ImageOS` | set by act | set by act | not set: they name the runner's implementation |
 | `RUNNER_PERFLOG`, `RUNNER_TRACKING_ID` | not set | from the task | not set |
@@ -236,18 +236,34 @@ any server that is not GitHub's. Use `forgejo/upload-artifact@v4` and `forgejo/d
 `actions/upload-artifact@v3` where the instance still serves v3. The live jobs
 ([CI.md](CI.md)) upload and download one with the first, on a real Gitea and a real Forgejo.
 
-**`actions/cache` does nothing** here: act_runner and forgejo-runner run a cache server of their own
-(the runner's, not the instance's), which zig-runner does not, so `ACTIONS_CACHE_URL` is not set and
-the action warns that the cache is unavailable and carries on. The message is `actions/cache`'s own, from
-the live jobs' log (pinned at v4.3.0, `@actions/cache` 4.1.0): with no `ACTIONS_CACHE_URL` its
-`isFeatureAvailable` is false (the v1 service needs that variable, and the action does not use v2 off
-github.com), so before any request it prints "[warning]Cache action is only supported on GHES version
->= 3.5. If you are on version >=3.5 Please check with GHES admin if Actions cache service is enabled or
-not. ..." (the instance's `GITHUB_SERVER_URL` is not github.com, so the action takes it for a GHES), sets `cache-hit` to
-`false` and returns. `ACTIONS_RESULTS_URL` is set, but the action does not look for a cache there
-without `ACTIONS_CACHE_URL` (a restore finds no entry, a save is skipped; the step does not fail). What the runner offers in its place needs no action: the
-step cache replays a step whose inputs have not changed, and the Zig, Cargo and package caches are
-volumes the runner keeps for a repository's trusted jobs (`RUNNER_ZIG_LOCAL_CACHE`,
-`RUNNER_CARGO_TARGET_CACHE`; [OPERATIONS.md](OPERATIONS.md#cache-volumes-and-trust)), the same as for
-a GitHub job. A workflow that relies on `actions/cache` for something else (a dependency directory)
-rebuilds it each job.
+**`actions/cache` is served by the runner** (`runner/src/gitea/cache.zig`), as act_runner and
+forgejo-runner each serve it: the instance has no cache service of its own. A native job that has a
+runtime token gets `ACTIONS_CACHE_URL`, the runner's cache server: on a root runner it listens on the
+bridge's address (`RUNNER_NATIVE_SUBNET`'s gateway), at a port the kernel picks when the first job
+needs it, and the jobs' firewall rules open that port and nothing else of the host's; rootless, on the
+loopback. It speaks the cache API `@actions/cache` calls v1 (`_apis/artifactcache/`), which is the only
+one the toolkit uses off github.com: its `isGhes()` is true for any other `GITHUB_SERVER_URL`, and
+then it never picks Twirp's v2. So actions/cache@v4 and @v3, their `restore` and `save` actions, and
+the setup-* actions' built-in caching all save and restore across runs. The live jobs check it with
+v4.3.0 and v3.4.3 ([CI.md](CI.md)).
+
+- **Who may use it.** A job is known by its `ACTIONS_RUNTIME_TOKEN` (the token the toolkit sends),
+  from when the task starts to when it ends; any other request is refused. An archive is downloaded
+  from a ticket the lookup made, good while the job runs, since the toolkit sends no token there.
+- **Scopes.** Entries are kept per repository and per trust scope, as the cache volumes are
+  ([OPERATIONS.md](OPERATIONS.md#cache-volumes-and-trust)): a job the runner vouches for whose code
+  is the repository's own is in the `repo` scope; a fork's pull request, or any job of a runner that
+  vouches for none, is `untrusted`. A job reads and writes its own scope only, so nothing a fork
+  saves is ever restored by the repository's own jobs, and a fork restores nothing they saved (on
+  GitHub a fork's pull request may read its base branch's entries; here it may not).
+- **Branches.** Within a scope an entry belongs to the ref that saved it (`github.ref`). A restore
+  looks in the job's ref, then the pull request's base branch, then the default branch, as GitHub
+  does: in each, the key exactly, then each key in order as a prefix, the newest entry first. An
+  entry is written once; a second save of the same key and version on its ref is refused ("another
+  job may be creating this cache"), as GitHub refuses it.
+- **Storage and eviction.** Entries are cache volumes in the native store
+  (`volumes/<owner>/<repository>/<scope>/actions-cache/<entry>`), evicted with the others, least
+  recently used first (a restore counts as a use), past `RUNNER_NATIVE_VOLUMES_MAX_MB` or under the
+  disk's floor. One entry may be at most 10 GB, as on GitHub, or the volumes' cap when that is less.
+  Entries outlive the runner's restarts; the address changes with them (the port is new), which only
+  means that a step whose environment names it misses the step cache once.
