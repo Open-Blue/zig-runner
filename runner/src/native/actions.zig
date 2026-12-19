@@ -2055,6 +2055,9 @@ test "the fetch scripts print git's progress: an explicit --progress wins over -
     const arena = a.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    // The host's git, which the test container (the overlayfs pass) does not have.
+    const has = try std.process.run(arena, std.testing.io, .{ .argv = &.{ "sh", "-c", "command -v git >/dev/null || exit 77" } });
+    if (has.term == .exited and has.term.exited == 77) return error.SkipZigTest;
     _ = try ownRepo(arena, &tmp, &.{.{ "README", "x\n" }});
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
     for ([_]bool{ false, true }) |progress| {
