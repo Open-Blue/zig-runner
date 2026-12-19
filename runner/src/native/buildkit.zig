@@ -24,10 +24,13 @@
 //! pushes it through `docker_api.Config.runner`) and answers with the exporter's response.
 //! `Control/Status` streams the build's steps and output as BuildKit's vertexes and logs.
 //!
-//! Every option is carried out or refused by name, never ignored: an LLB definition, a cache import
-//! or export but `type=gha` (which the layer store carries out, `checkCache`), entitlements, an
-//! exporter but `moby`, a frontend attribute not known here, SBOMs and provenance other than SLSA
-//! v0.2's get a gRPC error the CLI shows, naming what is not served.
+//! Every option is carried out or refused by name, never ignored: an LLB definition, entitlements,
+//! an exporter but `moby`, a frontend attribute not known here, SBOMs and provenance other than
+//! SLSA v0.2's get a gRPC error the CLI shows, naming what is not served. A build cache is the one
+//! exception, as a cache only ever saves time: `type=gha` is carried out by the layer store
+//! (`checkCache`), and any other well-formed cache import or export (registry, inline, local, s3,
+//! azblob) is skipped, the build going on without it, with a warning in its status that names the
+//! cache's type and why (`saySkipped`). A cache that is not well-formed is still refused.
 //!
 //! Provenance (`attest:provenance=mode=min`, which buildx asks for by default, or `mode=max`,
 //! which build-push-action asks for on a public repository) is SLSA v0.2's, as BuildKit's writes
@@ -1153,7 +1156,7 @@ fn info(c: *Call) !void {
 /// tell it attestations are served). The LLB capabilities are those the client checks before it
 /// sends what needs them. buildx leaves a `type=gha` or `type=s3` cache out of the Solve, saying
 /// nothing, unless `cache.gha` or `cache.s3` is here: both are, so that gha is carried out (by
-/// the store, `checkCache`) and s3 refused by name, not dropped unseen.
+/// the store, `checkCache`) and s3 skipped with a warning, not dropped unseen.
 const frontend_caps = [_][]const u8{
     "frontend.caps", "gateway.solve.metadata", "proto.refarray",     "return",
     "returnmap",     "solve.base",             "solve.inlinereturn",
@@ -1269,10 +1272,11 @@ fn parseSolve(a: Allocator, req: []const u8, b: *Build, why: *[]const u8) !void 
         else => return refuse(why, try std.fmt.allocPrint(a, "BuildKit's Solve field {d}", .{f.num})),
     };
     b.attrs = attrs.items;
-    if (b.cache.exports) for (attrs.items) |at| if (std.mem.eql(u8, at.key, "no-cache"))
-        return refuse(why, "--no-cache with a cache export (--cache-to type=gha): the store keeps " ++
-            "a step's layer once, under its key, and a build without the cache keeps its layers to " ++
-            "itself, so later builds would not get this one's");
+    // A `--no-cache` build's layers are kept under keys salted with its own (`dockerfile.Sources`):
+    // a gha export of them is not one later builds read, and its status says so.
+    for (attrs.items) |at| if (std.mem.eql(u8, at.key, "no-cache")) {
+        b.cache.fresh = true;
+    };
     if (exporters.items.len == 0 and old_exporter.len > 0)
         try exporters.append(a, .{ .kind = old_exporter, .attrs = old_attrs.items });
     if (exporters.items.len > 1) return refuse(why, "more than one output");
@@ -1322,28 +1326,39 @@ fn attrOf(a: Allocator, f: pb.Field) !Attr {
     return .{ .key = try a.dupe(u8, e.key), .value = try a.dupe(u8, e.value) };
 }
 
-/// What a build's `--cache-from` and `--cache-to` asked, once checked (`checkCache`): only
-/// `type=gha`, which the runner's layer store carries out.
+/// What a build's `--cache-from` and `--cache-to` asked, once checked (`checkCache`): `type=gha`,
+/// which the runner's layer store carries out, and the caches skipped, said in the status.
 const CacheUse = struct {
     imports: bool = false,
     exports: bool = false,
+    /// `--no-cache`: the build's layers are its own (`dockerfile.Sources.no_cache`).
+    fresh: bool = false,
+    skipped: std.ArrayList(SkippedCache) = .empty,
+};
+
+/// A cache import or export of a type BuildKit's, not the store, would serve: by its type alone
+/// (its attributes may hold a credential, and are never said).
+const SkippedCache = struct {
+    kind: []const u8,
+    exporting: bool,
 };
 
 /// BuildKit's `CacheOptions` (the Solve's field 8): each import and export checked. The
-/// deprecated fields (before BuildKit v0.4) name a registry cache.
+/// deprecated fields (before BuildKit v0.4) name a registry cache: 1 and 3 its export, 2 its
+/// imports.
 fn cacheOptionsOf(a: Allocator, msg: []const u8, use: *CacheUse, why: *[]const u8) !void {
     var r: pb.Reader = .init(msg);
     while (r.next() catch return error.BadRequest) |f| switch (f.num) {
         1, 2 => if ((f.bytes() catch return error.BadRequest).len > 0)
-            return refuse(why, try cacheRefusal(a, "registry")),
-        3 => return refuse(why, try cacheRefusal(a, "registry")),
+            try skipCache(a, &use.skipped, "registry", f.num == 1),
+        3 => try skipCache(a, &use.skipped, "registry", true),
         4 => {
-            try cacheEntryOf(a, f.bytes() catch return error.BadRequest, true, why);
-            use.exports = true;
+            if (try cacheEntryOf(a, f.bytes() catch return error.BadRequest, true, &use.skipped, why))
+                use.exports = true;
         },
         5 => {
-            try cacheEntryOf(a, f.bytes() catch return error.BadRequest, false, why);
-            use.imports = true;
+            if (try cacheEntryOf(a, f.bytes() catch return error.BadRequest, false, &use.skipped, why))
+                use.imports = true;
         },
         else => return refuse(why, try std.fmt.allocPrint(a, "BuildKit's cache options field {d}", .{
             f.num,
@@ -1351,8 +1366,15 @@ fn cacheOptionsOf(a: Allocator, msg: []const u8, use: *CacheUse, why: *[]const u
     };
 }
 
-/// A `CacheOptionsEntry` (its type, and its attributes as a map), checked.
-fn cacheEntryOf(a: Allocator, msg: []const u8, exporting: bool, why: *[]const u8) !void {
+/// A `CacheOptionsEntry` (its type, and its attributes as a map), checked: whether it is the
+/// store's (`type=gha`), else skipped.
+fn cacheEntryOf(
+    a: Allocator,
+    msg: []const u8,
+    exporting: bool,
+    skipped: *std.ArrayList(SkippedCache),
+    why: *[]const u8,
+) !bool {
     var r: pb.Reader = .init(msg);
     var kind: []const u8 = "";
     var attrs: std.ArrayList(Attr) = .empty;
@@ -1363,12 +1385,12 @@ fn cacheEntryOf(a: Allocator, msg: []const u8, exporting: bool, why: *[]const u8
             f.num,
         })),
     };
-    return checkCache(a, kind, attrs.items, exporting, why);
+    return checkCache(a, kind, attrs.items, exporting, skipped, why);
 }
 
 /// The `cache-imports` frontend option: `--cache-from` again, as BuildKit's client hands it to the
 /// frontend (a JSON list of `{"Type", "Attrs"}`), checked as the Solve's imports are.
-fn cacheImportsOf(a: Allocator, json: []const u8, why: *[]const u8) !void {
+fn cacheImportsOf(a: Allocator, json: []const u8, skipped: *std.ArrayList(SkippedCache), why: *[]const u8) !void {
     if (json.len == 0) return;
     const Entry = struct {
         Type: []const u8 = "",
@@ -1386,11 +1408,12 @@ fn cacheImportsOf(a: Allocator, json: []const u8, why: *[]const u8) !void {
             while (it.next()) |kv|
                 try attrs.append(a, .{ .key = kv.key_ptr.*, .value = kv.value_ptr.* });
         }
-        try checkCache(a, e.Type, attrs.items, false, why);
+        _ = try checkCache(a, e.Type, attrs.items, false, skipped, why);
     }
 }
 
-/// A cache import or export, or why it is not served.
+/// A cache import or export checked: whether it is the store's (`type=gha`), else skipped, or why
+/// it is refused.
 ///
 /// `type=gha` is carried out by the runner's layer store, not GitHub's cache service: the store
 /// already keeps each step's layer under its key, a digest of the step and all it reads, in the
@@ -1403,15 +1426,22 @@ fn cacheImportsOf(a: Allocator, json: []const u8, why: *[]const u8) !void {
 /// kept, whatever `mode` says. A value is never logged.
 ///
 /// Every other type is a BuildKit cache, whose records are keyed by LLB: the runner's builder
-/// makes none, so it could neither use one nor write one that BuildKit could.
+/// makes none, so it could neither use one nor write one that BuildKit could. As a cache only ever
+/// saves time, the build goes on without it, and its status says so (`saySkipped`); its
+/// attributes are BuildKit's to check, not read here. One with no type at all is refused.
 fn checkCache(
     a: Allocator,
     kind: []const u8,
     attrs: []const Attr,
     exporting: bool,
+    skipped: *std.ArrayList(SkippedCache),
     why: *[]const u8,
-) !void {
-    if (!std.mem.eql(u8, kind, "gha")) return refuse(why, try cacheRefusal(a, kind));
+) !bool {
+    if (kind.len == 0) return refuse(why, "a build cache with no type");
+    if (!std.mem.eql(u8, kind, "gha")) {
+        try skipCache(a, skipped, kind, exporting);
+        return false;
+    }
     const unused = [_][]const u8{
         "scope", "url", "url_v2", "token", "ghtoken", "repository", "version", "timeout",
     };
@@ -1431,18 +1461,34 @@ fn checkCache(
             return refuse(why, what);
         }
     }
+    return true;
 }
 
-fn cacheRefusal(a: Allocator, kind: []const u8) ![]const u8 {
+/// `kind`, imported or exported, among the caches skipped: once.
+fn skipCache(a: Allocator, skipped: *std.ArrayList(SkippedCache), kind: []const u8, exporting: bool) !void {
+    const k = try clean(a, kind);
+    for (skipped.items) |x| if (x.exporting == exporting and std.mem.eql(u8, x.kind, k)) return;
+    try skipped.append(a, .{ .kind = k, .exporting = exporting });
+}
+
+/// Each cache skipped, its own vertex in the build's status: a warning naming its type and why,
+/// never an attribute's value.
+fn saySkipped(a: Allocator, said: *Said, skipped: []const SkippedCache) !void {
     const reason = "BuildKit's caches are keyed by the LLB the runner's builder never makes, so it " ++
         "can neither use one nor write one BuildKit could; its layer store is the build cache, " ++
-        "which type=gha uses";
-    if (kind.len == 0) return "a build cache with no type";
-    if (std.mem.eql(u8, kind, "inline"))
-        return "the inline cache (type=inline, or the build argument BUILDKIT_INLINE_CACHE): " ++
-            reason;
-    const k = try clean(a, kind);
-    return std.fmt.allocPrint(a, "the {s} cache (type={s}): {s}", .{ k, k, reason });
+        "which type=gha uses. The build goes on without it\n";
+    for (skipped) |x| {
+        const way = if (x.exporting) "export" else "import";
+        said.begin(try std.fmt.allocPrint(a, "[zig-runner] WARNING: cache {s} type={s} skipped", .{ way, x.kind }));
+        const what = if (std.mem.eql(u8, x.kind, "inline"))
+            "the inline cache (type=inline, or the build argument BUILDKIT_INLINE_CACHE)"
+        else
+            try std.fmt.allocPrint(a, "the {s} cache (type={s})", .{ x.kind, x.kind });
+        said.log(try std.fmt.allocPrint(a, "{s} is not {s}: {s}", .{
+            what, if (x.exporting) "written" else "read", reason,
+        }));
+        said.end(null);
+    }
 }
 
 /// Go's `strconv.ParseBool`, which BuildKit reads a cache's `ignore-error` with.
@@ -1550,13 +1596,25 @@ fn solve(c: *Call) !void {
         if (b.return_ref.len > 0) return c.failWith(.not_found, "the result returned is not one this build made");
         return c.ok("");
     };
-    if (b.cache.exports) {
+    if (b.cache.exports and b.cache.fresh) {
+        // Kept, but under keys salted with this build's own: no later build takes them.
+        said.begin("[zig-runner] WARNING: cache export type=gha with --no-cache");
+        said.log("this build's layers are not kept for later builds: a --no-cache build keeps " ++
+            "its layers to itself, so later builds in this job's repository and trust scope go " ++
+            "on using the layers kept before it; nothing is sent to GitHub's cache service\n");
+        said.end(null);
+    } else if (b.cache.exports) {
         // Kept already: the build published each step's layer to the store as it made it.
         said.begin("exporting cache to the runner's layer store (type=gha)");
         said.log("each step's layer is kept under its key, for later builds in this job's " ++
             "repository and trust scope (every stage's, whatever the mode); nothing is sent to " ++
             "GitHub's cache service\n");
         said.end(null);
+    }
+    {
+        var exported: std.ArrayList(SkippedCache) = .empty;
+        for (b.cache.skipped.items) |x| if (x.exporting) try exported.append(c.a, x);
+        try saySkipped(c.a, &said, exported.items);
     }
     if (!b.exports) return c.ok("");
     if (b.exporter == .oci or b.exporter == .docker) return exportLayout(c, b, &said, img);
@@ -2041,6 +2099,8 @@ const Frontend = struct {
     filename: []const u8 = "Dockerfile",
     target: []const u8 = "",
     no_cache: bool = false,
+    /// The caches `cache-imports` names that are skipped (`checkCache`).
+    cache_skipped: std.ArrayList(SkippedCache) = .empty,
     args: std.ArrayList(docker_api.BuildRequest.Arg) = .empty,
     labels: std.ArrayList(docker_api.BuildRequest.Arg) = .empty,
 };
@@ -2085,7 +2145,7 @@ fn frontendOf(a: Allocator, opts: []const Attr, why: *[]const u8) !Frontend {
         } else if (std.mem.startsWith(u8, k, "context:")) {
             return refuse(why, "a named build context (--build-context)");
         } else if (std.mem.eql(u8, k, "cache-imports")) {
-            try cacheImportsOf(a, v, why);
+            try cacheImportsOf(a, v, &f.cache_skipped, why);
         } else {
             return refuse(why, try std.fmt.allocPrint(a, "the build option {s}", .{try clean(a, k)}));
         }
@@ -2105,13 +2165,15 @@ fn gatewaySolve(c: *Call) !void {
     var opts: std.ArrayList(Attr) = .empty;
     var r: pb.Reader = .init(req);
     var why: []const u8 = "";
+    // The imports the gateway is given (again, or alone), skipped: said with the Solve's own.
+    var skipped: std.ArrayList(SkippedCache) = .empty;
     while (r.next() catch return error.BadRequest) |f| switch (f.num) {
         1 => if ((f.bytes() catch return error.BadRequest).len > 0) return refused(c, "an LLB definition (only a Dockerfile is built, by the runner)"),
         2 => frontend = f.bytes() catch return error.BadRequest,
         3 => try opts.append(a, try attrOf(a, f)),
         4 => if ((f.bytes() catch return error.BadRequest).len > 0)
-            return refused(c, try cacheRefusal(a, "registry")),
-        12 => cacheEntryOf(a, f.bytes() catch return error.BadRequest, false, &why) catch |e|
+            try skipCache(a, &skipped, "registry", false),
+        12 => _ = cacheEntryOf(a, f.bytes() catch return error.BadRequest, false, &skipped, &why) catch |e|
             switch (e) {
                 error.Refused => return refused(c, why),
                 else => return e,
@@ -2191,6 +2253,9 @@ fn gatewaySolve(c: *Call) !void {
         defer h.unlock(s.io);
         break :blk .{ if (b.provenance) |p| p.max else false, b.cache };
     };
+    for (fe.cache_skipped.items) |x| try skipCache(a, &skipped, x.kind, x.exporting);
+    for (cache.skipped.items) |x| if (!x.exporting) try skipCache(a, &skipped, x.kind, x.exporting);
+    try saySkipped(a, &said, skipped.items);
     if (cache.imports and !fe.no_cache) {
         // Nothing to fetch: the build takes each step's layer from the store by its key.
         said.begin("importing cache from the runner's layer store (type=gha)");
@@ -3295,6 +3360,8 @@ const FakeBuilder = struct {
     args: []const docker_api.BuildRequest.Arg = &.{},
     /// The last build was asked for its plan (a mode=max provenance's).
     plan_asked: bool = false,
+    /// The last build was asked with `--no-cache`.
+    no_cache: bool = false,
     /// A registry the build pulls from, asking `req.auth` as a pull does: its credentials (twice,
     /// as two `FROM`s of one registry would), then a token for a `Bearer` challenge. What it got,
     /// in `pulled`: the user and the token, or `-` for none.
@@ -3328,6 +3395,7 @@ const FakeBuilder = struct {
         const labels = try a.alloc(images.Label, req.labels.len);
         for (req.labels, labels) |x, *y| y.* = .{ .name = x.name, .value = x.value };
         fb.plan_asked = req.plan != null;
+        fb.no_cache = req.no_cache;
         if (fb.pull_from.len > 0) if (req.auth) |au| {
             _ = try au.credentialsFn(au, a, fb.pull_from);
             const creds = try au.credentialsFn(au, a, fb.pull_from);
@@ -3876,12 +3944,129 @@ test "buildkit: a gha cache (--cache-from, --cache-to type=gha) is the layer sto
     try testing.expect(std.mem.indexOf(u8, img.provenance.?, token) == null);
     try testing.expect(std.mem.indexOf(u8, img.provenance.?, "cache-imports") == null);
     try testing.expect(std.mem.indexOf(u8, img.provenance.?, "results.example") == null);
-    // An unknown setting of the build cache, given to the gateway alone, is refused there.
+    // A registry cache given to the gateway alone is skipped there, said, its ref nowhere.
     const odd = [_][2][]const u8{ .{ "filename", "Dockerfile" }, .{ "cache-imports", "[{\"Type\":\"registry\",\"Attrs\":{\"ref\":\"r.example/c:cache\"}}]" } };
     const reg = try runBuild(&cli, a, "ref-gha-reg", &odd, &.{.{ "name", "app:reg" }});
-    try testing.expectEqual(h2.Status.unknown, reg.solved.status);
-    try testing.expect(std.mem.indexOf(u8, reg.solved.message, "the registry cache (type=registry)") != null);
-    try testing.expectEqual(@as(u32, 1), fb.calls);
+    try testing.expectEqual(h2.Status.ok, reg.solved.status);
+    var reg_said: std.ArrayList(u8) = .empty;
+    for (reg.status) |m| try reg_said.appendSlice(a, m);
+    try testing.expect(std.mem.indexOf(u8, reg_said.items, "[zig-runner] WARNING: cache import type=registry skipped") != null);
+    try testing.expect(std.mem.indexOf(u8, reg_said.items, "the registry cache (type=registry) is not read") != null);
+    try testing.expect(std.mem.indexOf(u8, reg_said.items, "r.example") == null);
+    try testing.expectEqual(@as(u32, 2), fb.calls);
+    _ = try s.images.inspect(a, "app:reg");
+
+    cli.stop();
+    _ = s.stop();
+    stopped = true;
+}
+
+test "buildkit: a cache the store does not serve (registry, inline, local, s3, azblob) is skipped: the image built, a warning by its type, no value said" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fb: FakeBuilder = .{};
+    defer fb.arena.deinit();
+    var fr: FakeRunner = .{};
+    defer fr.arena.deinit();
+    const s = try testServer(&fb, &fr, &tmp);
+    var stopped = false;
+    defer if (!stopped) {
+        _ = s.stop();
+    };
+    var files: FakeCli.Files = .{
+        .dockerfile = "FROM alpine:3.22\nCOPY app /app\n",
+        .context = &.{
+            .{ .path = "app", .body = null },
+            .{ .path = "app/hello.txt", .body = "hello" },
+        },
+    };
+    defer files.deinit();
+    var cli: FakeCli = .{ .files = &files };
+    try cli.start(s.path, &.{"/moby.filesync.v1.FileSync/DiffCopy"});
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The deprecated registry fields (before BuildKit v0.4): an export's ref, an import's.
+    var deprecated: pb.Writer = .init(a);
+    try deprecated.bytes(1, "r.example/c:cache");
+    try deprecated.bytes(2, "r.example/c:cache");
+    var old_cache: pb.Writer = .init(a);
+    try old_cache.bytesAlways(8, deprecated.bytesWritten());
+    const Case = struct {
+        attrs: []const [2][]const u8 = &.{},
+        extra: []const u8,
+        /// Each vertex the status has, and the log under it.
+        want: []const [2][]const u8,
+    };
+    const reg_out = .{ "[zig-runner] WARNING: cache export type=registry skipped", "the registry cache (type=registry) is not written: BuildKit's caches are keyed by the LLB" };
+    const reg_in = .{ "[zig-runner] WARNING: cache import type=registry skipped", "the registry cache (type=registry) is not read: BuildKit's caches are keyed by the LLB" };
+    const cases = [_]Case{
+        .{ .extra = try cacheOptions(a, &.{&.{ "registry", "ref", "r.example/c:cache", "mode", "max" }}, &.{&.{ "registry", "ref", "r.example/c:cache" }}), .want = &.{ reg_in, reg_out } },
+        .{
+            .attrs = &.{.{ "build-arg:BUILDKIT_INLINE_CACHE", "1" }},
+            .extra = try cacheOptions(a, &.{&.{"inline"}}, &.{}),
+            .want = &.{.{ "[zig-runner] WARNING: cache export type=inline skipped", "the inline cache (type=inline, or the build argument BUILDKIT_INLINE_CACHE) is not written" }},
+        },
+        .{
+            .extra = try cacheOptions(a, &.{&.{ "local", "dest", "/tmp/zr-c" }}, &.{&.{ "local", "src", "/tmp/zr-c", "digest", "sha256:00" }}),
+            .want = &.{ .{ "[zig-runner] WARNING: cache import type=local skipped", "the local cache (type=local) is not read" }, .{ "[zig-runner] WARNING: cache export type=local skipped", "the local cache (type=local) is not written" } },
+        },
+        .{
+            .extra = try cacheOptions(a, &.{&.{ "s3", "bucket", "b", "secret_access_key", "SK" }}, &.{}),
+            .want = &.{.{ "[zig-runner] WARNING: cache export type=s3 skipped", "the s3 cache (type=s3) is not written" }},
+        },
+        .{
+            .extra = try cacheOptions(a, &.{}, &.{&.{ "azblob", "name", "n", "secret_access_key", "SK" }}),
+            .want = &.{.{ "[zig-runner] WARNING: cache import type=azblob skipped", "the azblob cache (type=azblob) is not read" }},
+        },
+        .{ .extra = old_cache.bytesWritten(), .want = &.{ reg_in, reg_out } },
+    };
+    for (cases, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const ref = try std.fmt.allocPrint(a, "ref-skip-{d}", .{i});
+        const name = try std.fmt.allocPrint(a, "app:skip{d}", .{i});
+        var attrs: std.ArrayList([2][]const u8) = .empty;
+        try attrs.append(a, .{ "filename", "Dockerfile" });
+        try attrs.appendSlice(a, c.attrs);
+        const built = try runBuildWith(&cli, a, ref, attrs.items, &.{.{ "name", name }}, c.extra);
+        try testing.expectEqual(h2.Status.ok, built.solved.status);
+        try testing.expectEqual(@as(u32, @intCast(i + 1)), fb.calls);
+        _ = try s.images.inspect(a, name);
+        var all: std.ArrayList(u8) = .empty;
+        for (built.status) |m| try all.appendSlice(a, m);
+        const ran = std.mem.indexOf(u8, all.items, "[zig-runner] RUN echo hi").?;
+        for (c.want) |w| {
+            const at = std.mem.indexOf(u8, all.items, w[0]).?;
+            try testing.expect(std.mem.indexOf(u8, all.items[at..], w[1]) != null);
+            // An import is said before the build's steps, an export after them.
+            if (std.mem.indexOf(u8, w[0], "import") != null) try testing.expect(at < ran) else try testing.expect(at > ran);
+            // Once each (a vertex is sent as it starts and as it completes; its log once).
+            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, all.items, w[1]));
+        }
+        // Not the store's: neither the gha cache's messages nor a value (a ref, a path, a key).
+        try testing.expect(std.mem.indexOf(u8, all.items, "runner's layer store (type=gha)") == null);
+        for ([_][]const u8{ "r.example", "/tmp/zr-c", "SK" }) |v| try testing.expect(std.mem.indexOf(u8, all.items, v) == null);
+    }
+
+    // --no-cache with a gha export: built, and said that later builds do not get its layers.
+    const fresh_attrs = [_][2][]const u8{ .{ "filename", "Dockerfile" }, .{ "no-cache", "" } };
+    const fresh = try runBuildWith(&cli, a, "ref-skip-fresh", &fresh_attrs, &.{.{ "name", "app:fresh" }}, try cacheOptions(a, &.{&.{ "gha", "mode", "max" }}, &.{&.{"gha"}}));
+    try testing.expectEqual(h2.Status.ok, fresh.solved.status);
+    try testing.expect(fb.no_cache);
+    _ = try s.images.inspect(a, "app:fresh");
+    var said_fresh: std.ArrayList(u8) = .empty;
+    for (fresh.status) |m| try said_fresh.appendSlice(a, m);
+    try testing.expect(std.mem.indexOf(u8, said_fresh.items, "[zig-runner] WARNING: cache export type=gha with --no-cache") != null);
+    try testing.expect(std.mem.indexOf(u8, said_fresh.items, "this build's layers are not kept for later builds") != null);
+    try testing.expect(std.mem.indexOf(u8, said_fresh.items, "exporting cache to the runner's layer store (type=gha)") == null);
+
+    // A cache-imports option that is not BuildKit's JSON is still refused, the build not run.
+    const calls = fb.calls;
+    const bad = try runBuild(&cli, a, "ref-skip-bad", &.{ .{ "filename", "Dockerfile" }, .{ "cache-imports", "registry" } }, &.{.{ "name", "app:bad" }});
+    try testing.expectEqual(h2.Status.unknown, bad.solved.status);
+    try testing.expect(std.mem.indexOf(u8, bad.solved.message, "a cache-imports option that is not BuildKit's JSON") != null);
+    try testing.expectEqual(calls, fb.calls);
 
     cli.stop();
     _ = s.stop();
@@ -4071,28 +4256,16 @@ test "buildkit: what is not served is refused by name at once, and an unknown me
     try testing.expectEqualStrings("not supported by zig-runner yet: BuildKit's /moby.buildkit.v1.Control/Prune", unknown.message);
 
     const Case = struct { attrs: []const [2][]const u8, exporter: []const [2][]const u8 = &.{}, extra: []const u8 = "", want: []const u8 };
-    // Every cache but gha, either way, by its type; the deprecated registry fields too.
-    var deprecated: pb.Writer = .init(a);
-    try deprecated.bytes(1, "r.example/c:cache");
-    var old_cache: pb.Writer = .init(a);
-    try old_cache.bytesAlways(8, deprecated.bytesWritten());
-    const gha_max = try cacheOptions(a, &.{&.{ "gha", "mode", "max", "token", "t" }}, &.{});
+    // A cache that is not well-formed (a gha cache's option or mode not known, a cache with no
+    // type); a well-formed one of another type is skipped (the test of skipped caches).
     const cases = [_]Case{
         .{ .attrs = &.{.{ "attest:provenance", "mode=most" }}, .want = "provenance mode=most" },
         .{ .attrs = &.{.{ "attest:provenance", "mode=max,version=v1" }}, .want = "SLSA provenance version v1" },
         .{ .attrs = &.{.{ "attest:sbom", "" }}, .want = "an SBOM attestation (--sbom)" },
-        .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{&.{ "registry", "ref", "r.example/c:cache", "mode", "max" }}, &.{}), .want = "the registry cache (type=registry): BuildKit's caches are keyed by the LLB" },
-        .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{}, &.{&.{ "registry", "ref", "r.example/c:cache" }}), .want = "the registry cache (type=registry)" },
-        .{ .attrs = &.{.{ "build-arg:BUILDKIT_INLINE_CACHE", "1" }}, .extra = try cacheOptions(a, &.{&.{"inline"}}, &.{}), .want = "the inline cache (type=inline, or the build argument BUILDKIT_INLINE_CACHE)" },
-        .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{&.{ "local", "dest", "/tmp/c" }}, &.{}), .want = "the local cache (type=local)" },
-        .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{}, &.{&.{ "local", "src", "/tmp/c", "digest", "sha256:00" }}), .want = "the local cache (type=local)" },
-        .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{&.{ "s3", "bucket", "b", "secret_access_key", "SK" }}, &.{}), .want = "the s3 cache (type=s3)" },
-        .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{&.{ "azblob", "name", "n" }}, &.{}), .want = "the azblob cache (type=azblob)" },
-        .{ .attrs = &.{}, .extra = old_cache.bytesWritten(), .want = "the registry cache (type=registry)" },
         .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{&.{ "gha", "mode", "most" }}, &.{}), .want = "a gha cache's mode=most (min or max)" },
         .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{&.{ "gha", "ignore-error", "maybe" }}, &.{}), .want = "a gha cache's ignore-error=maybe" },
         .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{&.{ "gha", "compression", "zstd" }}, &.{}), .want = "the gha cache's option compression" },
-        .{ .attrs = &.{.{ "no-cache", "" }}, .extra = gha_max, .want = "--no-cache with a cache export (--cache-to type=gha)" },
+        .{ .attrs = &.{}, .extra = try cacheOptions(a, &.{}, &.{&.{ "", "ref", "r.example/c:cache" }}), .want = "a build cache with no type" },
         .{ .attrs = &.{}, .exporter = &.{.{ "compression", "zstd" }}, .want = "the output's option compression" },
         .{ .attrs = &.{}, .exporter = &.{ .{ "@type", "local" }, .{ "dest", "out" } }, .want = "the local exporter" },
         .{ .attrs = &.{}, .exporter = &.{ .{ "@type", "image" }, .{ "name", "app:1" } }, .want = "the image exporter without a push" },

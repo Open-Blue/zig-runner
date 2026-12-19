@@ -639,28 +639,46 @@ session without its uuid header gets a 400.
     another's; the store does not (it is keyed by content, and a branch's build cannot put a layer
     under a key it did not make by running the step), as for every native step's layers.
   - The cache is the machine's: a pool's other machines, or a hosted runner, do not see it.
-  - `--no-cache` with a gha export is refused: a build without the cache keeps its layers under
-    keys of its own, so later builds would not get them, and the store keeps a key's first layer.
-    `--no-cache` with an import alone is a build without the cache, as BuildKit's.
+  - `--no-cache` with a gha export builds, with a warning in its status instead of the export's
+    vertex (`[zig-runner] WARNING: cache export type=gha with --no-cache`: "this build's layers
+    are not kept for later builds"): a build without the cache keeps its layers under keys salted
+    with its own, so later builds do not take them and go on using the layers kept before it.
+    BuildKit's would refresh the cache; the store keeps a key's first layer, so it cannot. A
+    scheduled `--no-cache` rebuild still builds everything anew; it just does not refresh what
+    the next builds take. `--no-cache` with an import alone is a build without the cache, as
+    BuildKit's.
   - Every other type (`registry`, `inline` and `BUILDKIT_INLINE_CACHE`, `local`, `s3`, `azblob`),
-    either way, and the deprecated registry fields, are refused by name: BuildKit's caches are
-    keyed by the LLB the runner never makes, so it could neither use one nor write one that
-    BuildKit could. The runner says it has `cache.gha` and `cache.s3`, so that buildx sends gha
-    to be carried out and s3 to be refused, rather than dropping them unseen.
+    either way, and the deprecated registry fields (the Solve's and the gateway's), are skipped:
+    the build goes on without them, as BuildKit's goes on without a cache that is not there, and
+    its status has a vertex for each, `[zig-runner] WARNING: cache import type=registry skipped`
+    (or `export`), whose log says why: "the registry cache (type=registry) is not read:
+    BuildKit's caches are keyed by the LLB the runner's builder never makes, so it can neither
+    use one nor write one BuildKit could; its layer store is the build cache, which type=gha
+    uses. The build goes on without it". Only the type is said, never an attribute (a ref, a
+    path, a key). Their attributes are not checked: they are BuildKit's to read. A cache with no
+    type, a `cache-imports` that is not BuildKit's JSON, and a field of `CacheOptions` not known
+    here are still refused. The runner says it has `cache.gha` and `cache.s3`, so that buildx
+    sends gha to be carried out and s3 to be skipped with a warning, rather than dropping them
+    unseen.
   - Tried end to end on zr-test2 (buildx 0.30.1): as a root runner, a fork's build exports a gha
     cache, the repository's build with the same cache runs its RUN again, and the next one takes it
-    from the store; the other types and `--no-cache` with a gha export fail naming them. A rootless
-    runner (which runs no fork's job natively) the same, less the fork's build.
+    from the store; builds naming registry (either way), inline and local caches are built, their
+    RUN from the store, each with its warning, and nothing is written to the local cache's `dest`;
+    a `--no-cache` build with a gha export runs its RUN and warns, and the next build takes the
+    layer kept before it. A rootless runner (which runs no fork's job natively) the same, less the
+    fork's build.
 - **docker build** now runs buildx too: `DOCKER_BUILDKIT=0` is no longer set in a step.
   `DOCKER_BUILDKIT=0 docker build` still reaches the classic `POST /build`.
 
 **Carried out or refused.** What the runner cannot honour fails the build with a gRPC error
-naming it, at once, never silently does less:
+naming it, at once, never silently does less. A build cache is the one exception, since a cache
+only saves time: one the store does not serve is skipped with a warning in the build's status
+(above, "Build caches"). Refused:
 
 - provenance modes other than `min` and `max`, provenance versions other than v0.2, SBOMs and
   other attestations;
-- `--cache-from` and `--cache-to` of every type but `gha` (above, "Build caches"), a gha cache's
-  attributes not listed there, `--no-cache` with a gha export, and `--no-cache-filter`;
+- a gha cache's attributes not listed above, a cache with no type, a `cache-imports` that is not
+  BuildKit's JSON, and `--no-cache-filter`;
 - `--pull`, a platform other than the machine's, several platforms, `--network` other than the
   default, `--add-host`, `--ulimit`, `--cgroup-parent`, `--shm-size`, named contexts
   (`--build-context`), and frontend options it does not know;

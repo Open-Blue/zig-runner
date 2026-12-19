@@ -1,0 +1,3 @@
+kind: Added
+body: 'docker buildx build (and build-push-action) with a --cache-from or --cache-to of type registry, inline (or the build argument BUILDKIT_INLINE_CACHE), local, s3 or azblob builds, where it used to fail: the cache is skipped, and the build''s status says so in a warning naming its type and why (BuildKit''s caches are keyed by LLB, which the runner never makes; its layer store is the build cache, which type=gha uses). --no-cache with a type=gha export builds too, warning that its layers are not kept for later builds. A malformed cache option is still refused. See docs/docker-api.md.'
+time: 2026-12-19T12:00:00.000000-05:00
