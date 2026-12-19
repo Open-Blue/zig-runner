@@ -378,8 +378,12 @@ const stopped_code = 137;
 pub const Output = struct {
     ptr: *anyopaque,
     chunkFn: *const fn (ptr: *anyopaque, bytes: []const u8) void,
+    /// Set once any output has come, for a watch on another task (`Backend.execLimited`'s quiet
+    /// limit): kept here, not in a wrapping `Output`, which would cast its `ptr` back.
+    heard: ?*std.atomic.Value(bool) = null,
 
     fn chunk(o: Output, bytes: []const u8) void {
+        if (o.heard) |h| if (bytes.len > 0) h.store(true, .release);
         o.chunkFn(o.ptr, bytes);
     }
 };

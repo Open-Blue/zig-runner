@@ -3808,11 +3808,13 @@ pub fn execLimited(
     limit_ms: u64,
     quiet_ms: u64,
 ) !Limited {
-    var heard: Heard = .{ .inner = out };
-    var dog: SeedWatch = .{ .heard = &heard.heard, .quiet_ms = quiet_ms };
+    var heard: std.atomic.Value(bool) = .init(false);
+    var watched = out;
+    watched.heard = &heard;
+    var dog: SeedWatch = .{ .heard = &heard, .quiet_ms = quiet_ms };
     var watch = b.io.concurrent(SeedWatch.run, .{ &dog, b, limit_ms }) catch
         return .{ .ended = try b.execOn(argv, env, files, uid, gid, out, null), .timed_out = false };
-    const ended = b.execOn(argv, env, files, uid, gid, heard.output(), null) catch |e| {
+    const ended = b.execOn(argv, env, files, uid, gid, watched, null) catch |e| {
         dog.done.store(true, .release);
         watch.await(b.io);
         return e;
@@ -5860,23 +5862,6 @@ pub const Live = struct {
                 l.record = null;
             };
         }
-    }
-};
-
-/// An exec's output passed on to `inner` as it comes, noting that any came (`heard`): what
-/// `execLimited`'s quiet limit listens for, from another task.
-const Heard = struct {
-    inner: sandbox.Output,
-    heard: std.atomic.Value(bool) = .init(false),
-
-    fn output(h: *Heard) sandbox.Output {
-        return .{ .ptr = h, .chunkFn = chunk };
-    }
-
-    fn chunk(ptr: *anyopaque, bytes: []const u8) void {
-        const h: *Heard = @ptrCast(@alignCast(ptr));
-        if (bytes.len > 0) h.heard.store(true, .release);
-        h.inner.chunkFn(h.inner.ptr, bytes);
     }
 };
 
