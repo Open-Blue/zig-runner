@@ -15,10 +15,11 @@
 #       --only   run only these targets
 #       --keep   leave the instance and the runner running at the end
 #
-# Per target, under flock $ZR_SWEEP_LOCK (/tmp/zr-test2-heavy.lock, taken per repository so that
-# others interleave): clone the default branch (full history and tags, as a checkout with
-# fetch-depth: 0 sees them), push it with the instance's Actions off, turn them on, push the commit
-# that keeps the chosen workflows (one push event), then wait for every job a Linux runner can
+# Under flock $ZR_SWEEP_LOCK (/tmp/zr-test2-heavy.lock) from before the runner starts to the end
+# (with --keep, the runner outlives it: stop it before other native work). Per target: clone the
+# default branch (full history and tags, as a checkout with fetch-depth: 0 sees them), push it
+# with the instance's Actions off, turn them on, push the commit that keeps the chosen workflows
+# (one push event), then wait for every job a Linux runner can
 # take while the runs move: progress is a job's state changing or the runner logging anything but
 # its health lines; 180 s with neither ends the wait (ZR_SWEEP_QUIET), and ZR_SWEEP_MAX (2400 s)
 # is the most a target may take. Jobs for other labels (windows-*, macos-*) are listed as
@@ -95,6 +96,15 @@ main() {
 	trap cleanup EXIT
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
+	# Held for the runner's whole life, not per repository: a native runner, idle or not, holds the
+	# host's job bridge (zr0), its slot interfaces and the zig_runner nft table, and its slot locks
+	# are in its container, where the host's runners and tests cannot see them. Two at once took the
+	# same slot and tore down each other's interfaces and rules. Opened for reading, not created:
+	# under sudo, root may not O_CREAT another user's file in /tmp (fs.protected_regular).
+	echo "compat-sweep: waiting for $lock"
+	[[ -e $lock ]] || : >"$lock"
+	exec 9<"$lock"
+	flock 9
 	docker rm -f "$runner" "$instance" >/dev/null 2>&1 || true
 	docker volume rm "$store" >/dev/null 2>&1 || true
 
@@ -172,15 +182,8 @@ IN
 	if [[ -n $repos ]]; then targets=$(grep -v '^\s*#' "$repos" | grep .); else targets=$(default_targets); fi
 	while read -r name src wfs pin; do
 		[[ -z $only || ",$only," == *",$name,"* ]] || continue
-		echo "compat-sweep: $name: waiting for $lock"
-		# Opened for reading, not created: under sudo, root may not O_CREAT another user's file in
-		# /tmp (fs.protected_regular).
-		[[ -e $lock ]] || : >"$lock"
-		{
-			flock 9
-			(sweep_one "$name" "$src" "$wfs" "${pin:-}" "$url" "$secrets/token" "$out" "$work" "$quiet_max" "$wait_max" "$labels_ours" </dev/null) ||
-				echo "compat-sweep: $name: the sweep itself failed (see above)" >&2
-		} 9<"$lock"
+		(sweep_one "$name" "$src" "$wfs" "${pin:-}" "$url" "$secrets/token" "$out" "$work" "$quiet_max" "$wait_max" "$labels_ours" </dev/null) ||
+			echo "compat-sweep: $name: the sweep itself failed (see above)" >&2
 		cat "$out/$name/summary.tsv" >>"$out/summary.tsv" 2>/dev/null || true
 	done <<<"$targets"
 	cp "$out/runner.log" "$out/runner.log.keep" 2>/dev/null || true
