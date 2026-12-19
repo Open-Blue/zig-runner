@@ -294,7 +294,8 @@ pub const Server = struct {
             var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
             defer arena_state.deinit();
             s.handle(arena_state.allocator(), &req) catch return;
-            if (!req.head.keep_alive) return;
+            // A chunk's answer closes the connection (`answerChunk`).
+            if (!req.head.keep_alive or req.head.method == .PATCH) return;
         }
     }
 
@@ -433,13 +434,13 @@ pub const Server = struct {
         var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
         defer arena_state.deinit();
         const up = (try s.uploadOf(arena_state.allocator(), v, id, false)) orelse
-            return answer(req, .not_found, "{\"message\":\"no such upload\"}");
+            return answerChunk(req, .not_found);
         const range = parseRange(content_range) orelse
-            return answer(req, .bad_request, "{\"message\":\"Content-Range: bytes <start>-<end>/* is required\"}");
+            return answerChunk(req, .bad_request);
         if (range.end >= s.limits.max_entry_bytes)
-            return answer(req, .bad_request, "{\"message\":\"the cache is over this runner's limit\"}");
+            return answerChunk(req, .bad_request);
         const f = Io.Dir.cwd().openFile(s.io, up.path, .{ .mode = .write_only }) catch
-            return answer(req, .not_found, "{\"message\":\"no such upload\"}");
+            return answerChunk(req, .not_found);
         defer f.close(s.io);
         var body_buf: [64 * 1024]u8 = undefined;
         const br = req.readerExpectContinue(&body_buf) catch return error.BadRequest;
@@ -449,13 +450,13 @@ pub const Server = struct {
         while (true) {
             const n = br.readSliceShort(&data) catch return error.BadRequest;
             if (n == 0) break;
-            if (at - range.start + n > want) return answer(req, .bad_request, "{\"message\":\"the chunk is longer than its range\"}");
+            if (at - range.start + n > want) return answerChunk(req, .bad_request);
             f.writePositionalAll(s.io, data[0..n], at) catch
-                return answer(req, .internal_server_error, "{\"message\":\"the chunk could not be written\"}");
+                return answerChunk(req, .internal_server_error);
             at += n;
         }
-        if (at - range.start != want) return answer(req, .bad_request, "{\"message\":\"the chunk is shorter than its range\"}");
-        return answer(req, .ok, "{}");
+        if (at - range.start != want) return answerChunk(req, .bad_request);
+        return answerChunk(req, .no_content);
     }
 
     fn commit(s: *Server, a: Allocator, req: *std.http.Server.Request, v: View, id: u64) !void {
@@ -532,6 +533,14 @@ fn answer(req: *std.http.Server.Request, status: std.http.Status, body: []const 
         .status = status,
         .extra_headers = if (body.len > 0) &.{.{ .name = "content-type", .value = "application/json" }} else &.{},
     });
+}
+
+/// The answer to a chunk: a status, no body, and the connection closed. The toolkit sends a chunk
+/// with `sendStream` and never reads what comes back, and Node holds a connection whose answer
+/// has not been read: with a body left unread on a kept-alive connection, the action's process
+/// would never exit (GitHub's storage answers 201 with nothing, as here).
+fn answerChunk(req: *std.http.Server.Request, status: std.http.Status) !void {
+    try req.respond("", .{ .status = status, .keep_alive = false });
 }
 
 /// A request's JSON body, at most `max` bytes, or null.
@@ -767,7 +776,7 @@ const Fixture = struct {
             if (c[1] == c[0]) continue;
             const range = try std.fmt.allocPrint(a, "Content-Range: bytes {d}-{d}/*\r\n", .{ c[0], c[1] - 1 });
             const sent = try f.call("PATCH", target, token, range, content[c[0]..c[1]]);
-            if (sent.status != 200) return sent.status;
+            if (sent.status != 204) return sent.status;
         }
         const done = try f.call("POST", target, token, "", try std.fmt.allocPrint(a, "{{\"size\":{d}}}", .{content.len}));
         return done.status;
@@ -914,11 +923,40 @@ test "actions cache: a chunk must fill its range, and a commit must have the res
     try testing.expectEqual(@as(u16, 400), (try f.call("PATCH", target, "t", "Content-Range: bytes 0-9/*\r\n", "abcd")).status);
     try testing.expectEqual(@as(u16, 400), (try f.call("PATCH", target, "t", "Content-Range: bytes 0-1/*\r\n", "abcd")).status);
     try testing.expectEqual(@as(u16, 400), (try f.call("PATCH", target, "t", "Content-Range: bytes 0-2047/*\r\n", "abcd")).status);
-    try testing.expectEqual(@as(u16, 200), (try f.call("PATCH", target, "t", "Content-Range: bytes 0-3/*\r\n", "abcd")).status);
+    try testing.expectEqual(@as(u16, 204), (try f.call("PATCH", target, "t", "Content-Range: bytes 0-3/*\r\n", "abcd")).status);
     try testing.expectEqual(@as(u16, 400), (try f.call("POST", target, "t", "", "{\"size\":5}")).status);
     // The upload is gone with its failed commit: nothing was saved.
     try testing.expectEqual(@as(u16, 404), (try f.call("POST", target, "t", "", "{\"size\":4}")).status);
     try testing.expect(try f.restore("t", "k", "v1") == null);
+}
+
+test "actions cache: a chunk is answered with no body and the connection closed, though the client keeps it alive" {
+    // actions/cache@v3 never reads a chunk's answer: a body left in a kept-alive connection held
+    // its process for minutes after the save.
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const j = try f.s.register(.{ .token = "t", .repository = "o/r", .scope = "repo", .ref = "refs/heads/main" });
+    defer f.s.unregister(j);
+    const a = f.arena.allocator();
+    const reserved = try f.call("POST", "/_apis/artifactcache/caches", "t", "", "{\"key\":\"k\",\"version\":\"v1\"}");
+    const R = struct { cacheId: u64 };
+    const id = (try std.json.parseFromSliceLeaky(R, a, reserved.body, .{})).cacheId;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(f.s.port) };
+    const conn = try addr.connect(testing.io, .{ .mode = .stream });
+    defer conn.close(testing.io);
+    var wb: [1024]u8 = undefined;
+    var w = conn.writer(testing.io, &wb);
+    try w.interface.print("PATCH /_apis/artifactcache/caches/{d} HTTP/1.1\r\nHost: t\r\nConnection: keep-alive\r\n" ++
+        "Authorization: Bearer t\r\nContent-Range: bytes 0-3/*\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n", .{id});
+    try w.interface.flush();
+    var rb: [1024]u8 = undefined;
+    var r = conn.reader(testing.io, &rb);
+    // Read to the end: the server closes it.
+    const all = try r.interface.allocRemaining(a, .limited(4096));
+    try testing.expect(std.mem.startsWith(u8, all, "HTTP/1.1 204 "));
+    try testing.expect(std.ascii.findIgnoreCase(all, "connection: close\r\n") != null);
+    try testing.expect(std.mem.endsWith(u8, all, "\r\n\r\n"));
 }
 
 test "actions cache: Content-Range as the toolkit sends it" {
