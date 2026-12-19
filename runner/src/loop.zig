@@ -20,6 +20,7 @@ const fail = @import("loop/exchange.zig").fail;
 const failHttp = @import("loop/exchange.zig").failHttp;
 const failBody = @import("loop/exchange.zig").failBody;
 const mintToken = @import("loop/exchange.zig").mintToken;
+const mintTokenRetrying = @import("loop/exchange.zig").mintTokenRetrying;
 const jsonString = @import("loop/exchange.zig").jsonString;
 const trust = @import("trust.zig");
 const Idle = @import("loop/idle.zig").Idle;
@@ -1158,7 +1159,7 @@ pub fn cycle(c: Runner) !Cycle {
     } else {
         const settings = broker.parseSettings(c.arena, jit.files) catch |e|
             return fail(c, "runner settings", e);
-        token = mintToken(c, creds, &status) catch |e|
+        token = mintTokenRetrying(c, creds, &status) catch |e|
             return failHttp(c, "oauth token", e, status);
         token_at = std.Io.Clock.awake.now(c.io).toSeconds();
 
@@ -1197,7 +1198,7 @@ fn listen(
         };
         const now = std.Io.Clock.awake.now(c.io).toSeconds();
         if (now - token_at.* > token_refresh_secs) {
-            token.* = mintToken(c, creds, &status) catch |e|
+            token.* = mintTokenRetrying(c, creds, &status) catch |e|
                 return failHttp(c, "oauth token refresh", e, status);
             token_at.* = now;
         }
