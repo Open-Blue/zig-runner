@@ -25,8 +25,11 @@ pub fn parse(
     if (retry_after) |v| if (retryAfter(v, now_ms)) |ms| return ms;
     const rem = remaining orelse return 0;
     if (!std.mem.eql(u8, std.mem.trim(u8, rem, " "), "0")) return 0;
-    const at = std.fmt.parseInt(i64, std.mem.trim(u8, reset orelse return 0, " "), 10) catch return 0;
-    return clamp(at *| std.time.ms_per_s -| now_ms);
+    // A spent limit always asks, if only for a moment: a reset already past (the response was
+    // slow, or the clocks differ) or missing is "now", not "no request", which a caller would
+    // take a 403 for a refusal by (`results.zig`'s transient).
+    const at = std.fmt.parseInt(i64, std.mem.trim(u8, reset orelse return 1, " "), 10) catch return 1;
+    return @max(1, clamp(at *| std.time.ms_per_s -| now_ms));
 }
 
 /// How long until GitHub takes this token's requests again, in milliseconds, when `status` and
@@ -150,6 +153,10 @@ test "Retry-After in seconds, an HTTP date, and x-ratelimit-reset with remaining
     // A date in the past asks for nothing.
     try t.expectEqual(@as(i64, 0), parse(.too_many_requests, "Sun, 06 Nov 1994 08:49:37 GMT", null, null, 784_111_999_000));
     try t.expectEqual(@as(i64, 3500), parse(.forbidden, null, "0", "1000", 996_500));
+    // A spent limit whose reset has passed, or that names none, asks for a moment: still a limit.
+    try t.expectEqual(@as(i64, 1), parse(.forbidden, null, "0", "1000", 1_000_500));
+    try t.expectEqual(@as(i64, 1), parse(.forbidden, null, "0", null, 0));
+    try t.expectEqual(@as(i64, 1), parse(.forbidden, null, "0", "soon", 0));
     try t.expectEqual(@as(i64, 0), parse(.forbidden, null, "12", "1000", 0));
     // A plain 403, and a 200, ask for nothing.
     try t.expectEqual(@as(i64, 0), parse(.forbidden, null, null, null, 0));
