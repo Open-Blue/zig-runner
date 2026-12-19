@@ -2899,6 +2899,55 @@ fn linkInto(
     }
 }
 
+/// Moves what an overlay's `upper` made that the directory `into` (its lower) does not have into
+/// it, by rename, and returns how many entries it moved: a cache volume's job-own upper
+/// (`sandbox.overlayVolumeIn`) published into the volume at the job's end. Never replaces: a
+/// name `into` has is left as it is there (another job may have it open or be running it), and
+/// what the upper has under it is dropped, but a directory both have (and the upper's is not
+/// opaque) is gone into, so a version that is new under a tool's existing directory is moved.
+/// Deletions (whiteouts) are not carried over. Directories go before files in each directory, so a
+/// marker beside a tree (the tool cache's `<arch>.complete`) appears after the tree. Each rename
+/// is atomic and `RENAME_NOREPLACE`, so a job that publishes the same name at once loses, and its
+/// copy stays in its upper. The two must be on one filesystem (`error.CrossDevice`).
+pub fn publishNew(
+    arena: Allocator,
+    io: std.Io,
+    upper: linux.fd_t,
+    into: linux.fd_t,
+    opaque_xattr: [:0]const u8,
+    depth: u32,
+) !usize {
+    if (depth > max_depth) return error.TooDeep;
+    const nodes = try listDir(arena, io, upper);
+    var moved: usize = 0;
+    for ([_]bool{ true, false }) |dirs| for (nodes) |n| {
+        if ((n.kind() == linux.S.IFDIR) != dirs or isWhiteout(n)) continue;
+        var ist: linux.Statx = undefined;
+        switch (linux.errno(linux.statx(into, n.name, linux.AT.SYMLINK_NOFOLLOW, stat_mask, &ist))) {
+            .SUCCESS => {
+                if (!dirs or (ist.mode & linux.S.IFMT) != linux.S.IFDIR) continue;
+                // Opaque: the upper's replaces the lower's, which stays. A redirect or metacopy,
+                // which the runner never turns on, is not gone into either.
+                if (overlayDir(arena, upper, n.name, opaque_xattr) catch true) continue;
+                const u = try openDirAt(upper, n.name);
+                defer _ = linux.close(u);
+                const v = try openDirAt(into, n.name);
+                defer _ = linux.close(v);
+                moved += try publishNew(arena, io, u, v, opaque_xattr, depth + 1);
+            },
+            .NOENT => switch (linux.errno(linux.renameat2(upper, n.name, into, n.name, .{ .NOREPLACE = true }))) {
+                .SUCCESS => moved += 1,
+                // Published meanwhile by another job: its copy stays.
+                .EXIST, .NOTEMPTY => {},
+                .XDEV => return error.CrossDevice,
+                else => return error.Publish,
+            },
+            else => return error.Stat,
+        }
+    };
+    return moved;
+}
+
 /// Fills the layer directory `upper` with what the directory `lower` (a layer below it) shows
 /// that `upper` does not hide, as hard links: so `upper`, stored, holds the whole tree as the
 /// merge showed it, and a replay of it needs nothing below (`Backend.fillCargoTargets`). What

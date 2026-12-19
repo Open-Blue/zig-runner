@@ -167,6 +167,12 @@ pub const Spec = struct {
         /// A cache volume's root, `<store>/volumes`: `host` is below it. Reached as the operator
         /// set it up, links and all; from there on no link is followed (`openVolume`).
         volume_root: []const u8 = "",
+        /// A cache volume the step sees through an overlay (`overlayVolumeIn`): the volume
+        /// read-only below, and this directory's `upper` (its `work` beside it) above, the job's
+        /// own, relative to `Spec.root` or absolute. What the step writes there lands in the job's
+        /// layer, never in the volume another job runs from, which the runner adds to only when
+        /// the job ends, by rename (`Backend.publishToolCache`). Empty: the volume itself, writable.
+        overlay: []const u8 = "",
         /// Its mount point is made when the overlay has none, owned by the job's root, as BuildKit
         /// makes a cache mount's missing parents.
         make: bool = false,
@@ -953,9 +959,13 @@ fn bindAll(arena: Allocator, spec: Spec, volume_ns: ?linux.fd_t) void {
     for (spec.binds) |bd| {
         if (bd.make and (spec.container == null or bd.in_container)) makeDirsIn(arena, root, bd.at, owner);
     }
-    for (spec.binds) |bd| {
+    for (spec.binds, 0..) |bd, i| {
         // Nor the job's cache volumes (P4): a Docker action's container gets none.
         if (spec.container != null and (bd.volume or bd.host_path) and !bd.in_container) continue;
+        if (bd.volume and bd.overlay.len > 0) {
+            overlayVolumeIn(arena, root, spec, bd, volume_ns, i);
+            continue;
+        }
         if (bd.volume) {
             bindVolumeIn(arena, root, bd.volume_root, bd.host, bd.at, bd.read_only, volume_ns);
             continue;
@@ -1049,6 +1059,108 @@ fn bindVolumeIn(
         @intFromPtr(""),
         move_mount_f_empty_path | move_mount_t_empty_path,
     ));
+}
+
+/// A cache volume at `bd.at` through an overlay (`Bind.overlay`): the volume cloned read-only as
+/// `bindVolumeIn` clones it, the job's own `upper` and `work` above it, and the overlay, nosuid and
+/// nodev, moved into place as the volume itself would be. A step that installs a tool writes it
+/// into the job's layer, so no file another job has open, or is running, is written to or
+/// truncated under it (`ETXTBSY`, two jobs' setup-zig in one tool cache). On a root runner the
+/// volume is idmapped as `bindVolumeIn` does, and so is the upper, with the host's root as the id
+/// nothing owns as well (overlay makes its work files as the mounter): what the step writes has the
+/// volumes' ids on disk, as it would in the volume. Staged in the job's directory at `T<i>`
+/// (`L`ower, `U`pper, `M`erged), in the helper's own mount namespace. `volatile`: the runner syncs
+/// what it publishes from the upper before it renames it into the volume.
+fn overlayVolumeIn(arena: Allocator, root: linux.fd_t, spec: Spec, bd: Spec.Bind, volume_ns: ?linux.fd_t, i: usize) void {
+    const at = bd.at;
+    const lower = std.fmt.allocPrint(arena, "T{d}L", .{i}) catch oom();
+    const upper = std.fmt.allocPrint(arena, "T{d}U", .{i}) catch oom();
+    const merged = std.fmt.allocPrint(arena, "T{d}M", .{i}) catch oom();
+    const volume = switch (openVolume(arena, bd.volume_root, bd.host)) {
+        .fd => |fd| fd,
+        .err => |e| fatal(about(arena, "open the cache volume for", at), @backingInt(e)),
+    };
+    defer _ = linux.close(volume);
+    const rdonly = 0x1;
+    const nosuid = 0x2;
+    const nodev = 0x4;
+    const idmap = 0x00100000;
+    const open_tree_clone = 1;
+    const move_mount_f_empty_path = 0x4;
+    const move_mount_t_empty_path = 0x40;
+    // The volume, read-only (and idmapped through `volume_ns`), at `lower`.
+    const lower_tree = linux.syscall3(
+        .open_tree,
+        std.math.cast(usize, volume) orelse unreachable,
+        @intFromPtr(""),
+        open_tree_clone | linux.AT.EMPTY_PATH | linux.SOCK.CLOEXEC,
+    );
+    check(about(arena, "clone the cache volume for", at), lower_tree);
+    var lower_attr: MountAttr = .{ .set = rdonly | nosuid | nodev };
+    if (volume_ns) |ns| {
+        lower_attr.set |= idmap;
+        lower_attr.userns_fd = std.math.cast(u64, ns) orelse 0;
+    }
+    check(about(arena, "set up the cache volume for", at), linux.syscall5(.mount_setattr, lower_tree, @intFromPtr(""), linux.AT.EMPTY_PATH, @intFromPtr(&lower_attr), @sizeOf(MountAttr)));
+    const lower_at = stagingDir(arena, lower, at);
+    check(about(arena, "stage the cache volume for", at), linux.syscall5(.move_mount, lower_tree, @intFromPtr(""), std.math.cast(usize, lower_at) orelse unreachable, @intFromPtr(""), move_mount_f_empty_path | move_mount_t_empty_path));
+    _ = linux.close(lower_at);
+    _ = linux.close(std.math.cast(linux.fd_t, lower_tree) orelse -1);
+    // The job's upper: idmapped on a root runner, else used where it is.
+    const upper_dir = if (volume_ns != null) up: {
+        const ns = mappedRanges(&.{
+            .{ .inside = spec.volume_id_base, .outside = spec.id_base, .count = spec.id_count },
+            .{ .inside = no_owner, .outside = 0, .count = 1 },
+        }, &.{
+            .{ .inside = spec.volume_id_base, .outside = spec.id_base, .count = spec.id_count },
+            .{ .inside = no_owner, .outside = 0, .count = 1 },
+        });
+        defer _ = linux.close(ns);
+        idmapMount(arena, bd.overlay, upper, ns, false, false);
+        break :up upper;
+    } else bd.overlay;
+    const work = std.fmt.allocPrint(arena, "{s}/work", .{upper_dir}) catch oom();
+    const opts = std.fmt.allocPrint(arena, "lowerdir={s},upperdir={s}/upper,workdir={s}{s}", .{
+        lower,
+        upper_dir,
+        work,
+        overlayFeatures(spec.userns != .mapped),
+    }) catch oom();
+    _ = linux.mkdir(z(arena, merged), 0o755);
+    mountVolatile(arena, about(arena, "mount the cache volume's overlay for", at), merged, work, opts);
+    // Cloned from where it was staged, nosuid and nodev, and moved into place.
+    const merged_at = stagingDir(arena, merged, at);
+    defer _ = linux.close(merged_at);
+    const tree = linux.syscall3(
+        .open_tree,
+        std.math.cast(usize, merged_at) orelse unreachable,
+        @intFromPtr(""),
+        open_tree_clone | linux.AT.EMPTY_PATH | linux.SOCK.CLOEXEC,
+    );
+    check(about(arena, "clone the cache volume's overlay for", at), tree);
+    defer _ = linux.close(std.math.cast(linux.fd_t, tree) orelse -1);
+    var attr: MountAttr = .{ .set = nosuid | nodev };
+    if (bd.read_only) attr.set |= rdonly;
+    check(about(arena, "set up the cache volume's overlay for", at), linux.syscall5(.mount_setattr, tree, @intFromPtr(""), linux.AT.EMPTY_PATH, @intFromPtr(&attr), @sizeOf(MountAttr)));
+    const target = ownTarget(arena, root, at);
+    defer _ = linux.close(target);
+    check(about(arena, "mount the cache volume at", at), linux.syscall5(
+        .move_mount,
+        tree,
+        @intFromPtr(""),
+        std.math.cast(usize, target) orelse unreachable,
+        @intFromPtr(""),
+        move_mount_f_empty_path | move_mount_t_empty_path,
+    ));
+}
+
+/// The directory `name` in the job's directory (the helper's working directory), made if missing
+/// and opened as a path, for `overlayVolumeIn` to stage a mount there.
+fn stagingDir(arena: Allocator, name: []const u8, at: []const u8) linux.fd_t {
+    _ = linux.mkdir(z(arena, name), 0o755);
+    const rc = linux.open(z(arena, name), .{ .ACCMODE = .RDONLY, .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    check(about(arena, "stage the cache volume for", at), rc);
+    return std.math.cast(linux.fd_t, rc) orelse fatal(about(arena, "stage the cache volume for", at), @as(u32, 9));
 }
 
 /// A host directory at `bd.at` (`Bind.host_path`): `bd.host`, canonical and allowed by the
