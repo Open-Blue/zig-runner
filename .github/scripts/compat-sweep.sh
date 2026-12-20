@@ -146,6 +146,10 @@ echo "+cpu +memory +pids +io" >/sys/fs/cgroup/cgroup.subtree_control
 mkdir -p /sys/fs/cgroup/zr.slice
 nft add table ip filter
 nft add chain ip filter FORWARD '{ type filter hook forward priority 0; policy drop; }'
+# The host's binfmt handlers, as an installed runner sees them: a container's /proc has no
+# binfmt_misc mounted, and the runner answers setup-qemu from it (docs/docker-api.md, "QEMU's
+# binfmt handlers"). A privileged container is in the host's user namespace, so this is its table.
+grep -q ' /proc/sys/fs/binfmt_misc ' /proc/mounts || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
 mkdir -p /store/tmp /store/state /store/native
 export TMPDIR=/store/tmp
 export RUNNER_PREWARM="$SWEEP_PREWARM" RUNNER_COUNT="$SWEEP_RUNNERS"
