@@ -648,8 +648,13 @@ Not done: rootless untrusted jobs (a userspace network stack and subordinate ids
   step and service) and on `localhost` at each published port. A port published under another
   number is relayed by `native/forward.zig`, which runs as the job's `nobody`.
 - **Ready** when its health check passes (`--health-*` options, or the image's `HEALTHCHECK`), run
-  inside the service and tried from 10 ms, doubling up to the interval; else when its ports accept
-  connections (5 minutes at most). An unhealthy service, or one that ends first, fails the job.
+  inside the service as Docker runs it: the first check one interval after the start (the start
+  interval during a start period, whose failures do not count), each given its timeout,
+  unhealthy after `retries` counted failures. Never sooner: postgres's entrypoint runs a
+  temporary server on its Unix socket that `pg_isready` passes, then restarts it, and a check at
+  once said ready before the server listened on its port. Without a check, ready when its ports
+  accept connections (5 minutes at most), or at once with none. An unhealthy service, or one that
+  ends first, fails the job.
 - **Stopped** in "Stop containers", all at once, then each one's output printed. However the job
   ends, `Backend.deinit` stops them first.
 - **Images** come from P3's pull with the service's `credentials:`. An image given by an expression

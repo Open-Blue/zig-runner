@@ -1007,6 +1007,124 @@ test "native services: one unhealthy, or one that ends first, fails the job befo
     }
 }
 
+/// A service whose readiness passes during its first second and then goes away, as postgres's
+/// entrypoint runs a temporary server on its Unix socket and stops it before the real one
+/// listens: ready early, not ready, then ready and listening on its port for good.
+const restarter =
+    \\import os, socket, sys, time
+    \\addr, port = sys.argv[1], int(sys.argv[2])
+    \\open("/tmp/up", "w").close()
+    \\print("init server up", flush=True)
+    \\time.sleep(1)
+    \\os.remove("/tmp/up")
+    \\print("init server stopped", flush=True)
+    \\time.sleep(0.3)
+    \\s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    \\s.bind((addr, port)); s.listen()
+    \\open("/tmp/up", "w").close()
+    \\print("real server up", flush=True)
+    \\while True:
+    \\    c, _ = s.accept(); c.sendall(b"hi from the real server\n"); c.close()
+;
+
+/// A health check that fails its first `n` times and passes after: it counts its runs in the
+/// service's own /tmp.
+fn failsFirst(arena: Allocator, n: u32) ![]const u8 {
+    return std.fmt.allocPrint(arena, "--health-cmd 'n=$(cat /tmp/n 2>/dev/null || echo 0); " ++
+        "echo $((n+1)) > /tmp/n; [ $n -ge {d} ]'", .{n});
+}
+
+test "native services: health checks as Docker runs them: not before the interval, the start period's failures uncounted, retries honoured" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try Backend.testConfig(arena, &tmp);
+    cfg.test_rootless_services = true;
+    const root_runner = std.os.linux.geteuid() == 0;
+    const addr = if (root_runner) "0.0.0.0" else "127.0.0.1";
+    const port = try freePort();
+    const port_text = try std.fmt.allocPrint(arena, "{d}", .{port});
+    try fixtureImage(arena, &tmp, &cfg, "fixture+restarter:1", &.{
+        "python3", "-u", "-c", restarter, addr, port_text,
+    });
+    try fixtureImage(arena, &tmp, &cfg, "fixture+sleeper:1", &.{ "sleep", "600" });
+
+    // Its check passes at once, but the first one runs an interval after the start, when the
+    // early server is long gone: the step finds the real one.
+    {
+        var step = testStep(
+            \\python3 - <<'EOF'
+            \\import os, socket
+            \\try: print("got:", socket.create_connection(("localhost", int(os.environ["PORT"])), 3).recv(100).decode().strip())
+            \\except OSError as e: print("got", "nothing:", e)
+            \\EOF
+        );
+        step.env = &.{.{ .name = "PORT", .value = .{ .lit = port_text } }};
+        var job = testJob(&.{step});
+        job.services = &.{.{
+            .name = "db",
+            .image = .{ .lit = "fixture/restarter:1" },
+            .options = .{ .lit = "--health-cmd 'test -e /tmp/up' --health-interval 3s " ++
+                "--health-timeout 1s --health-retries 5" },
+        }};
+        const r = try Backend.runNativeJob(arena, cfg, job, .root);
+        errdefer std.debug.print("{s}\n", .{r.text});
+        try std.testing.expect(r.res.succeeded);
+        try Backend.expectLines(r.text, &.{
+            "db service is healthy.",
+            "got: hi from the real server",
+            "Print service container logs: db",
+            "init server up",
+            "init server stopped",
+            "real server up",
+        });
+        try std.testing.expect(std.mem.indexOf(u8, r.text, "got nothing") == null);
+    }
+
+    const Case = struct { options: []const u8, ok: bool, expect: []const u8 };
+    const cases = [_]Case{
+        // Three failures in the start period, at its interval, and none counted: one retry
+        // would have made it unhealthy, and the hour-long interval would never have come.
+        .{
+            .options = try std.mem.concat(arena, u8, &.{ try failsFirst(arena, 3), " --health-retries 1 " ++
+                "--health-interval 1h --health-start-period 1h --health-start-interval 100ms" }),
+            .ok = true,
+            .expect = "db service is healthy.",
+        },
+        // Two failures, then a pass: within three retries, healthy; with two, unhealthy.
+        .{
+            .options = try std.mem.concat(arena, u8, &.{ try failsFirst(arena, 2), " --health-retries 3 " ++
+                "--health-interval 100ms" }),
+            .ok = true,
+            .expect = "db service is healthy.",
+        },
+        .{
+            .options = try std.mem.concat(arena, u8, &.{ try failsFirst(arena, 2), " --health-retries 2 " ++
+                "--health-interval 100ms" }),
+            .ok = false,
+            .expect = "Failed to initialize, db service is unhealthy: its health check failed 2 " ++
+                "times in a row.",
+        },
+        // No health check and no ports: running is ready, as Docker has it.
+        .{ .options = "", .ok = true, .expect = "db service is healthy." },
+    };
+    for (cases) |c| {
+        var job = testJob(&.{testStep("echo the step ran")});
+        job.services = &.{.{
+            .name = "db",
+            .image = .{ .lit = "fixture/sleeper:1" },
+            .options = if (c.options.len > 0) .{ .lit = c.options } else null,
+        }};
+        const r = try Backend.runNativeJob(arena, cfg, job, .root);
+        errdefer std.debug.print("{s}\n", .{r.text});
+        try std.testing.expectEqual(c.ok, r.res.succeeded);
+        try std.testing.expectEqual(c.ok, std.mem.indexOf(u8, r.text, "the step ran") != null);
+        try Backend.expectLines(r.text, &.{c.expect});
+    }
+}
+
 test "native services: the host and other jobs cannot reach a job's services (root runner)" {
     try Backend.requireRoot();
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);

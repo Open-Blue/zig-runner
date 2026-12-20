@@ -9,10 +9,13 @@
 //! started. The helper writes the answer once to a file of the job's (`Ready.status`), which the
 //! runner reads (`services.zig`); the service cannot reach that file, which is outside its root.
 //!
-//! Docker counts a health check's failure once per interval, after the start period, and calls
-//! the container unhealthy after `retries` of them in a row. The helper keeps that count, but
-//! tries sooner in between (from 10 ms, doubling up to the interval), so a database that is up
-//! after two seconds is ready after two seconds, not at the first interval's end.
+//! A health check runs as Docker runs it (`Probe`): the first one interval after the service
+//! started, each next one an interval after the last ended, each given its timeout; during the
+//! start period at the start interval instead, and a failure there does not count; unhealthy
+//! after `retries` counted failures in a row. Never sooner: an image's entrypoint may answer its
+//! check early and then restart (postgres's runs its init server on the Unix socket only, which
+//! `pg_isready` passes, then stops it for the real one), and a check that passes then would say
+//! ready before the service is.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -44,14 +47,54 @@ pub const Health = struct {
     timeout_ms: u32 = default_interval_ms,
     retries: u32 = default_retries,
     start_period_ms: u32 = 0,
+    /// The pace during the start period (`--health-start-interval`).
+    start_interval_ms: u32 = default_start_interval_ms,
 };
 
-/// Docker's defaults: a check every 30 s, given 30 s, unhealthy after 3 failures.
+/// Docker's defaults: a check every 30 s, given 30 s, unhealthy after 3 failures; every 5 s during
+/// a start period.
 pub const default_interval_ms = 30_000;
 pub const default_retries = 3;
+pub const default_start_interval_ms = 5_000;
 
-/// The first try's delay (doubled after each failure, up to the interval), and how often ports
-/// are tried at most.
+/// When a service's health checks run and what their outcomes mean, as Docker's health monitor
+/// decides it (moby's `daemon/health.go`). Times are milliseconds since the service started.
+pub const Probe = struct {
+    h: Health,
+    /// Counted failures in a row.
+    failures: u32 = 0,
+
+    pub const Next = union(enum) {
+        ready,
+        /// Its counted failures, `retries` of them.
+        unhealthy: u32,
+        /// When the next check starts.
+        at: u64,
+    };
+
+    /// The wait before a check that starts `since` after the service started: the start
+    /// interval while in the start period (the service is still "starting": a passed check
+    /// ends the probing), the interval after it.
+    fn wait(p: Probe, since: u64) u64 {
+        return if (since < p.h.start_period_ms) p.h.start_interval_ms else p.h.interval_ms;
+    }
+
+    /// When the first check starts: one wait after the start, never at once.
+    pub fn first(p: Probe) u64 {
+        return p.wait(0);
+    }
+
+    /// What a check that started at `began` and ended at `ended` with `passed` means. A failure
+    /// in the start period does not count; the next check is one wait after this one ended.
+    pub fn after(p: *Probe, began: u64, ended: u64, passed: bool) Next {
+        if (passed) return .ready;
+        if (began >= p.h.start_period_ms) p.failures += 1;
+        if (p.failures >= p.h.retries) return .{ .unhealthy = p.failures };
+        return .{ .at = ended + p.wait(ended) };
+    }
+};
+
+/// How often ports are tried without a health check: from 10 ms, doubling up to 250 ms.
 const first_delay_ms = 10;
 const ports_delay_ms = 250;
 
@@ -94,11 +137,9 @@ pub fn supervise(
         decided = true;
     }
     const start = nowMs();
-    const cap: u64 = if (ready.health) |h| @max(h.interval_ms, first_delay_ms) else ports_delay_ms;
+    var probe: ?Probe = if (ready.health) |h| .{ .h = h } else null;
     var delay: u64 = first_delay_ms;
-    var next_at = start + first_delay_ms;
-    var failures: u32 = 0;
-    var last_counted = start;
+    var next_at = start + if (probe) |p| p.first() else first_delay_ms;
     var check: ?Check = null;
     while (true) {
         var timeout: i32 = -1;
@@ -121,43 +162,48 @@ pub fn supervise(
         if (fds[1].revents != 0) break;
         if (decided) continue;
         const now = nowMs();
-        var outcome: ?bool = null;
-        if (check) |c| {
-            if (fds[2].revents != 0) {
-                outcome = c.finish() == 0;
-                check = null;
-            } else if (now >= c.deadline) {
-                _ = linux.kill(c.pid, .KILL);
-                _ = c.finish();
-                outcome = false;
-                check = null;
+        if (probe) |*p| {
+            var began = now;
+            var passed: ?bool = null;
+            if (check) |c| {
+                began = c.began;
+                if (fds[2].revents != 0) {
+                    passed = c.finish() == 0;
+                    check = null;
+                } else if (now >= c.deadline) {
+                    // Past its timeout: a failure, as Docker counts it.
+                    _ = linux.kill(c.pid, .KILL);
+                    _ = c.finish();
+                    passed = false;
+                    check = null;
+                }
+            } else if (now >= next_at) {
+                check = startCheck(arena, spec, p.h, root, env, now);
+                if (check == null) passed = false;
             }
-        } else if (now >= next_at) {
-            if (ready.health) |h| {
-                check = startCheck(arena, spec, h, root, env, now);
-                if (check == null) outcome = false;
-            } else outcome = portsOpen(ready.ports);
+            const ok = passed orelse continue;
+            switch (p.after(began - start, now - start, ok)) {
+                .ready => {
+                    report(status, "ready\n");
+                    decided = true;
+                },
+                .unhealthy => |failures| {
+                    var buf: [96]u8 = undefined;
+                    report(status, std.fmt.bufPrint(&buf, "unhealthy its health check failed " ++
+                        "{d} times in a row\n", .{failures}) catch "unhealthy\n");
+                    decided = true;
+                },
+                .at => |at| next_at = start + at,
+            }
+            continue;
         }
-        const ok = outcome orelse continue;
-        if (ok) {
+        if (now < next_at) continue;
+        if (portsOpen(ready.ports)) {
             report(status, "ready\n");
             decided = true;
             continue;
         }
-        if (ready.health) |h| {
-            // Counted as Docker counts: once an interval, after the start period.
-            if (now >= start + h.start_period_ms and now >= last_counted + h.interval_ms) {
-                failures += 1;
-                last_counted = now;
-            }
-            if (failures >= h.retries) {
-                var buf: [96]u8 = undefined;
-                report(status, std.fmt.bufPrint(&buf, "unhealthy its health check failed {d} " ++
-                    "times in a row\n", .{failures}) catch "unhealthy\n");
-                decided = true;
-                continue;
-            }
-        } else if (now >= start + ready.ports_timeout_ms) {
+        if (now >= start + ready.ports_timeout_ms) {
             var buf: [128]u8 = undefined;
             report(status, std.fmt.bufPrint(&buf, "unhealthy its ports did not accept " ++
                 "connections within {d} s\n", .{ready.ports_timeout_ms / 1000}) catch
@@ -165,7 +211,7 @@ pub fn supervise(
             decided = true;
             continue;
         }
-        delay = @min(delay * 2, cap);
+        delay = @min(delay * 2, ports_delay_ms);
         next_at = now + delay;
     }
     if (check) |c| {
@@ -187,6 +233,8 @@ pub fn supervise(
 const Check = struct {
     pid: linux.pid_t,
     pidfd: linux.fd_t,
+    /// When it started, and when it must have ended (its timeout).
+    began: u64,
     deadline: u64,
 
     /// Reaps it: its exit code, or 128 + its signal.
@@ -261,7 +309,12 @@ fn startCheck(
         _ = linux.waitpid(@intCast(pid), &st, 0);
         return null;
     }
-    return .{ .pid = @intCast(pid), .pidfd = @intCast(fd), .deadline = now + h.timeout_ms };
+    return .{
+        .pid = @intCast(pid),
+        .pidfd = @intCast(fd),
+        .began = now,
+        .deadline = now + h.timeout_ms,
+    };
 }
 
 /// Whether every port accepts a connection on the loopback of the helper's network namespace,
@@ -312,6 +365,7 @@ pub const ImageCheck = struct {
     interval_ns: u64 = 0,
     timeout_ns: u64 = 0,
     start_period_ns: u64 = 0,
+    start_interval_ns: u64 = 0,
     retries: u32 = 0,
 };
 
@@ -339,6 +393,7 @@ pub fn healthFor(
         if (ic.interval_ns > 0) h.interval_ms = nsToMs(ic.interval_ns);
         if (ic.timeout_ns > 0) h.timeout_ms = nsToMs(ic.timeout_ns);
         if (ic.start_period_ns > 0) h.start_period_ms = nsToMs(ic.start_period_ns);
+        if (ic.start_interval_ns > 0) h.start_interval_ms = nsToMs(ic.start_interval_ns);
         if (ic.retries > 0) h.retries = ic.retries;
     };
     const words = try splitOptions(arena, options);
@@ -380,15 +435,16 @@ pub fn healthFor(
             h.timeout_ms = ms;
         } else if (std.mem.eql(u8, name, "--health-start-period")) {
             h.start_period_ms = ms;
+        } else if (std.mem.eql(u8, name, "--health-start-interval")) {
+            h.start_interval_ms = ms;
         }
-        // `--health-start-interval` is Docker's pace during the start period, which the
-        // helper's quicker tries already cover.
     }
     if (!have) return null;
     // Docker takes 0 for its default.
     if (h.interval_ms == 0) h.interval_ms = default_interval_ms;
     if (h.timeout_ms == 0) h.timeout_ms = default_interval_ms;
     if (h.retries == 0) h.retries = default_retries;
+    if (h.start_interval_ms == 0) h.start_interval_ms = default_start_interval_ms;
     return h;
 }
 
@@ -489,10 +545,18 @@ test "a service's health check: its options over the image's, as docker create d
     try std.testing.expectEqual(@as(u32, 10_000), pg.interval_ms);
     try std.testing.expectEqual(@as(u32, 5_000), pg.timeout_ms);
     try std.testing.expectEqual(@as(u32, 5), pg.retries);
+    try std.testing.expectEqual(@as(u32, 0), pg.start_period_ms);
+    try std.testing.expectEqual(@as(u32, default_start_interval_ms), pg.start_interval_ms);
+    const paced = (try healthFor(arena, "--health-cmd true --health-start-period 30s " ++
+        "--health-start-interval 1s", null, &bad)).?;
+    try std.testing.expectEqual(@as(u32, 30_000), paced.start_period_ms);
+    try std.testing.expectEqual(@as(u32, 1_000), paced.start_interval_ms);
     // The image's HEALTHCHECK, its times in nanoseconds, the CMD form looked up in PATH.
     const image: ImageCheck = .{
         .test_cmd = &.{ "CMD", "redis-cli", "ping" },
         .interval_ns = 2 * std.time.ns_per_s,
+        .start_period_ns = 4 * std.time.ns_per_s,
+        .start_interval_ns = 500 * std.time.ns_per_ms,
         .retries = 7,
     };
     const img = (try healthFor(arena, "--shm-size 1g", image, &bad)).?;
@@ -501,6 +565,8 @@ test "a service's health check: its options over the image's, as docker create d
     try std.testing.expectEqual(@as(u32, 2_000), img.interval_ms);
     try std.testing.expectEqual(@as(u32, default_interval_ms), img.timeout_ms);
     try std.testing.expectEqual(@as(u32, 7), img.retries);
+    try std.testing.expectEqual(@as(u32, 4_000), img.start_period_ms);
+    try std.testing.expectEqual(@as(u32, 500), img.start_interval_ms);
     // Options win over the image; --no-healthcheck and NONE turn it off; nothing is nothing.
     const over = (try healthFor(arena, "--health-cmd='redis-cli -p 7000 ping'", image, &bad)).?;
     try std.testing.expectEqualStrings("redis-cli -p 7000 ping", over.argv[2]);
@@ -513,6 +579,51 @@ test "a service's health check: its options over the image's, as docker create d
     const unreadable = "--health-cmd true --health-interval soon --health-retries x";
     _ = try healthFor(arena, unreadable, null, &bad);
     try std.testing.expectEqual(@as(usize, 2), bad.items.len);
+}
+
+test "health checks run as Docker runs them: never before the first interval, the start period's failures uncounted, retries honoured" {
+    // postgres's options: the first check one interval after the start, not at once, so an
+    // entrypoint's early, temporary server is never what passes it.
+    var pg: Probe = .{ .h = .{ .argv = &.{}, .interval_ms = 10_000, .timeout_ms = 5_000, .retries = 5 } };
+    try std.testing.expectEqual(@as(u64, 10_000), pg.first());
+    // Failures count from the first; the next check is an interval after the last ended.
+    try std.testing.expectEqual(Probe.Next{ .at = 20_100 }, pg.after(10_000, 10_100, false));
+    for (0..3) |i| {
+        const t: u64 = 20_000 + 10_000 * i;
+        try std.testing.expect(pg.after(t, t, false) == .at);
+    }
+    try std.testing.expectEqual(Probe.Next{ .unhealthy = 5 }, pg.after(50_000, 50_000, false));
+
+    // A start period: checks at the start interval while in it, failures there uncounted, and
+    // a pass there is ready at once.
+    const h: Health = .{
+        .argv = &.{},
+        .interval_ms = 1_000,
+        .retries = 2,
+        .start_period_ms = 3_000,
+        .start_interval_ms = 200,
+    };
+    var sp: Probe = .{ .h = h };
+    try std.testing.expectEqual(@as(u64, 200), sp.first());
+    var at: u64 = sp.first();
+    while (at < h.start_period_ms) {
+        const next = sp.after(at, at + 10, false);
+        try std.testing.expectEqual(@as(u32, 0), sp.failures);
+        at = next.at;
+    }
+    // Past it, the interval, and `retries` failures make it unhealthy.
+    try std.testing.expect(sp.after(at, at, false) == .at);
+    try std.testing.expectEqual(@as(u32, 1), sp.failures);
+    try std.testing.expectEqual(Probe.Next{ .unhealthy = 2 }, sp.after(at + 1_000, at + 1_000, false));
+    var early: Probe = .{ .h = h };
+    try std.testing.expectEqual(Probe.Next.ready, early.after(200, 210, true));
+    // A check that started in the start period and failed after it is not counted, as Docker
+    // goes by when it started.
+    var edge: Probe = .{ .h = h };
+    try std.testing.expectEqual(Probe.Next{ .at = 4_000 }, edge.after(2_900, 3_000, false));
+    try std.testing.expectEqual(@as(u32, 0), edge.failures);
+    // A pass resets nothing to wait for: ready, whatever failed before.
+    try std.testing.expectEqual(Probe.Next.ready, pg.after(60_000, 60_000, true));
 }
 
 test "durations as Docker reads them, and options split as a shell splits them" {

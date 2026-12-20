@@ -152,6 +152,7 @@ pub fn parseConfig(arena: Allocator, text: []const u8) !Image {
                 .interval_ns = int(h.object.get("Interval")),
                 .timeout_ns = int(h.object.get("Timeout")),
                 .start_period_ns = int(h.object.get("StartPeriod")),
+                .start_interval_ns = int(h.object.get("StartInterval")),
                 .retries = @intCast(@min(int(h.object.get("Retries")), std.math.maxInt(u32))),
             };
         };
@@ -379,7 +380,7 @@ test "an image's configuration, from docker image inspect or an OCI configuratio
         \\{"Id":"sha256:1","RepoDigests":["redis@sha256:abc"],"Config":{"User":"redis",
         \\"Env":["PATH=/usr/local/bin:/usr/bin"],"Entrypoint":["docker-entrypoint.sh"],
         \\"Cmd":["redis-server"],"WorkingDir":"/data","Healthcheck":{"Test":["CMD-SHELL",
-        \\"redis-cli ping"],"Interval":2000000000,"Retries":4}}}
+        \\"redis-cli ping"],"Interval":2000000000,"StartInterval":500000000,"Retries":4}}}
     ;
     const img = try parseConfig(arena, inspect);
     try std.testing.expectEqualStrings("docker-entrypoint.sh", img.entrypoint[0]);
@@ -389,6 +390,7 @@ test "an image's configuration, from docker image inspect or an OCI configuratio
     try std.testing.expectEqualStrings("sha256:abc", img.digest.?);
     try std.testing.expectEqual(@as(u64, 2_000_000_000), img.healthcheck.?.interval_ns);
     try std.testing.expectEqual(@as(u32, 4), img.healthcheck.?.retries);
+    try std.testing.expectEqual(@as(u64, 500_000_000), img.healthcheck.?.start_interval_ns);
     const oci = try parseConfig(arena, "{\"architecture\":\"amd64\",\"config\":" ++
         "{\"Cmd\":[\"sh\"],\"Entrypoint\":null,\"Labels\":{\"org.opencontainers.image.title\":" ++
         "\"tool\",\"odd\":1}}}");
