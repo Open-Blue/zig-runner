@@ -699,6 +699,125 @@ Not done: rootless untrusted jobs (a userspace network stack and subordinate ids
 - **One port space per job**: services and steps share the job's loopback, so two services on one
   port cannot both run. On GitHub each container has its own.
 
+#### Services: setuid and no_new_privs
+
+A design, not built yet. Today a service gets `no_new_privs`; Docker does not set it unless asked
+(`--security-opt no-new-privileges`), so an image that relies on a setuid program works on GitHub
+and fails here.
+
+**What fails.** node-postgres's CI (`.github/workflows/ci.yml`, 11 Node x PostgreSQL jobs) runs
+`ghcr.io/railwayapp-templates/postgres-ssl:<13-18>`, the official `postgres` image with `sudo`
+added (`/etc/sudoers.d/postgres`: `postgres ALL=(root) NOPASSWD: /usr/bin/mkdir, /bin/chown,
+/usr/bin/openssl`). Its entrypoint (`tini -- wrapper.sh`, then `docker-entrypoint.sh`) starts as
+root and drops to `postgres` with `gosu` for `initdb`; the init scripts then run as `postgres`, and
+the first, `/docker-entrypoint-initdb.d/init-ssl.sh`, runs `sudo mkdir -p
+/var/lib/postgresql/data/certs` and `sudo chown postgres:postgres` on it. sudo refuses (`sudo: The
+"no new privileges" flag is set, which prevents sudo from running as root.`), the script fails,
+the entrypoint exits, and the service ends before it is ready (compat sweep, gap 2). `gosu` itself
+works: it is a root process calling `setuid`, not a setuid program.
+
+**Why only some get it.** `sandbox.run` sets `no_new_privs` for a process that starts as the
+namespace's root or on a rootless runner (`nnp = spec.userns != .mapped or spec.uid == 0`). A step
+as the runner user (1001), a service or container whose image or `--user` names another user, are
+already without it on a root runner: their sudo works. A service that starts as root and drops
+privileges, the usual entrypoint, keeps the flag its root was given, so it can never climb back.
+The same image with `options: --user postgres` would work today; with the image's default it
+cannot.
+
+**What setuid would reach without it.** On a root runner (services run on no other):
+
+- *Ids.* The service is in the job's user namespace, shared with its steps: 0-65535 are host ids
+  `RUNNER_NATIVE_SUBID_BASE` + 65,536 per slot, a range no host user has. A setuid-root program
+  becomes the job's root, nobody on the host. A setuid file owned by a host id outside the range is
+  not honoured (its owner is not mapped).
+- *Capabilities.* The kernel gives a setuid-root exec the bounding set, which `dropCapabilities`
+  has cut to Docker's 14 before the entrypoint: what the service's PID 1 had at the start, no more
+  (`CapEff` `00000000a80425fb`). They act only on what the job's user namespace owns.
+  `CAP_SYS_ADMIN` is not among them, so there is no mount, no `setns` and no new namespace.
+- *Mounts.* The service's mount namespace and overlay were made by the host's root before it joined
+  the job's namespace, so its root cannot change them; the binds (the job's hosts file and the
+  others in `serviceBinds`) stay as made. The idmapped lowers and every volume are `nosuid` and
+  `nodev`.
+- *Devices.* A /dev of six nodes. Making a device node takes `CAP_MKNOD` in the host's user
+  namespace (`vfs_mknod`), not the job's: refused.
+- *Network.* The job's network namespace is made by `native-net`, owned by the host's user
+  namespace, so `CAP_NET_RAW` and `CAP_NET_ADMIN` there are not the job's: no raw socket, no
+  route, no rule. Low ports and ping already work without capabilities.
+- *Seccomp.* Installed in PID 1 before the drop, inherited by every child and exec, and never
+  removable: it binds sudo's root as it binds the steps' (`unshare`, `clone` with namespace flags,
+  `mount`, `bpf`, `keyctl`, io_uring and the rest stay refused).
+- *Cgroup.* The job's `services` cgroup, joined by the helper as the host's root; its files are
+  the host's root's and `/sys` is read-only, so its limits hold.
+
+A probe on zr-test2 (Ubuntu 26.04, Linux 7.0) checked the ids and capabilities, without the
+runner: a user namespace mapping 0-65535 to 1,900,000,000, the bounding set cut to Docker's, uid
+70, a setuid copy of `cat` owned by the namespace's root. Without the flag, the copy ran as `Uid:
+70 0 0 0` with `CapEff: 00000000a80425fb`, the bounding set exactly. With the flag it stayed 70
+with no capabilities. Either way, a host root's 0600 file, a raw socket in a network namespace the
+host owns, and `mount` were refused. (It had no seccomp filter, so `unshare(CLONE_NEWUSER)` worked
+there; in the sandbox the filter refuses it. A setuid file on a `nosuid` mount, as zr-test2's
+`/tmp` is, gains nothing even without the flag.)
+
+**What no_new_privs adds here.** Little beyond the layers above:
+
+- *Privilege dropping inside the service.* The one real effect: a process that left root (the
+  `postgres` server after `gosu`) cannot regain the service's root through a setuid program. If
+  the database is compromised, without the flag it can become the service's root: its whole
+  overlay, Docker's capabilities over the job's namespace. That is what the service's own PID 1
+  started as, and what a step's `sudo` already gives the same job.
+- *File capabilities.* Bounded by the same set; a file capability made on the host names the
+  host's root and is not honoured in the job's namespace.
+- *LSM transitions.* Ubuntu only (SELinux is not in scope). A root runner runs unconfined, so
+  there is no profile to escape; an AppArmor profile that attaches to a program path can only
+  confine more. `kernel.apparmor_restrict_unprivileged_userns` concerns making a user namespace,
+  which the runner does as the host's root and which seccomp refuses to the service either way.
+- *Unprivileged seccomp filters.* With the flag, a process may add its own filter; without it,
+  only with `CAP_SYS_ADMIN`, which the service lacks. Only filters a service would add itself are
+  lost, not the runner's.
+
+**Trust.** The flag does not separate trusted from untrusted jobs today: a job the runner does not
+vouch for (not in `RUNNER_TRUSTED_REFS`, or a fork's pull request without `trust.vouches`) runs its
+steps as the runner user, without the flag, with sudo to the job's root, and is held by the
+sandbox, its ids and the job's cgroup limits (`untrustedRefusal`). The service image is named by
+the same workflow. Whatever a setuid program in a service could do, a step of the same job can
+already do on purpose. Gating on trust would protect nothing an untrusted job cannot reach.
+
+**The options.**
+
+| Option | Choice | For | Against |
+|---|---|---|---|
+| a | Keep the flag; document the gap | Nothing changes | Every image whose init uses sudo, su or another setuid program fails, unlike Docker; workaround only by changing the workflow (`--user`) |
+| b | Drop it for services of vouched jobs, behind an operator setting | Smallest change in policy | Trust adds nothing (above); a setting the operator must find for a Docker default; untrusted jobs still fail differently from GitHub |
+| c | Drop it for services on a root runner, as Docker does; honour `--security-opt no-new-privileges` | Docker's behaviour; the same rule as the steps' non-root users; no setting | A compromised service process can regain the service's root (contained as above) |
+| d | The runner answers sudo for the service | Keeps the flag | A privileged broker into the sandbox, sudo's semantics reimplemented, one program covered and not `su`, `ping` or the rest |
+
+**Recommended: (c).** The flag's one effect here is inside the service, and its ceiling is the
+service's own starting root, which every layer that keeps a job from the host and from other jobs
+already bounds. It is not an unsafe setting under the check's rule (nothing ends up less protected
+than a step of the same job), so it needs no `--accept-unsafe` name. The safer direction stays
+open: `--security-opt no-new-privileges` (also `:true`) in `options:` sets the flag, as in Docker;
+every other `--security-opt` stays refused by name. A rootless runner keeps the flag (it runs no
+services). The health command keeps it: it is the runner's process, not the image's entrypoint.
+The Docker API's containers (`api_run.zig`, a job's `docker run`) have the same gap and should get
+the same rule, with `SecurityOpt: ["no-new-privileges"]` read from the create request.
+
+**Size.** The rule in `sandbox.run` (the `nnp` line: `spec.service` and API containers excluded on
+a mapped namespace), `--security-opt no-new-privileges` in `container_options` for services, the
+API's `SecurityOpt`, this section and the isolation list, and a changie entry: tens of lines and
+their tests.
+
+**What the tests must show** (root runner, `sudoRootfs`'s `/opt/sudo`):
+
+- a service whose entrypoint starts as root and drops to a user (as `gosu` does) runs `/opt/sudo`:
+  uid 0, `NoNewPrivs: 0`, `Seccomp: 2`, `CapEff` equal to `docker_caps`, the job's range in
+  `uid_map`, a host-root 0600 file bound in refused, `mount` and `unshare -U` refused;
+- the same service with `options: --security-opt no-new-privileges` fails its sudo, `NoNewPrivs:
+  1`; `--security-opt seccomp=unconfined` and the rest still refused in "Set up job";
+- its health command still has `NoNewPrivs: 1`;
+- a step as the job's root keeps the flag (unchanged);
+- end to end on zr-test2: node-postgres's job with `postgres-ssl:16` gets past "Initialize
+  containers" (with the health check's timing fixed, gap 1, its tests run).
+
 ### Job container options
 
 `native/container_options.zig` reads a `container:` job's `options:`. A native job carries out or
