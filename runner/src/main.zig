@@ -46,6 +46,7 @@ comptime {
     _ = @import("native/docker_api.zig");
     _ = @import("native/buildkit.zig");
     _ = @import("native/api_buildx.zig");
+    _ = @import("native/api_binfmt.zig");
     _ = @import("hpack.zig");
     _ = @import("h2.zig");
     _ = @import("protobuf.zig");

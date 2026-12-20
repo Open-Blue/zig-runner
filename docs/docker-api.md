@@ -196,7 +196,9 @@ It is bounded (256 MiB a container): past that, output is dropped and the log sa
 its zero value (as the CLI sends every one it was not given) asks for nothing.
 
 - Refused (400), as no step may have them: `--privileged`, `--network host`, `--pid`, `--ipc`,
-  `--uts` or `--userns host`, `--device`, `--cap-add`, `--cgroup-parent`.
+  `--uts` or `--userns host`, `--device`, `--cap-add`, `--cgroup-parent`. Two privileged
+  containers are stood in for instead, and run nothing: buildx's builder (5b) and setup-qemu's
+  `tonistiigi/binfmt` ([QEMU's binfmt handlers](#qemus-binfmt-handlers)).
 - Not yet (501): bind mounts and volumes (`-v`, `--mount`, `--volumes-from`), a TTY (`-t`), stdin
   (`-i`), other networks and their aliases, `-p` under another port than the container's own (a
   container has the job's network, where its port is already reachable as itself), restart
@@ -753,6 +755,69 @@ The network library (zr-net) is a client and speaks HTTP/1.1 only, so it is no h
 **What it shows:** what BuildKit adds over the classic builder: sessions, in which the server
 calls the client for files and credentials; a gateway, through which a frontend is named rather
 than run by the client; and a build's progress as a stream of vertexes.
+
+#### QEMU's binfmt handlers
+
+`docker/setup-qemu-action` (v3) runs `docker run --rm --privileged tonistiigi/binfmt` three times:
+`--version`, `--install <platforms>` (`all` by default), and with no arguments, whose JSON
+(`{"supported":[...],"emulators":[...]}`) becomes its `platforms` output. The install registers
+QEMU's user-mode emulators in the kernel's `binfmt_misc`, so that executing an arm64 binary on an
+amd64 host runs it under `qemu-aarch64`.
+
+**Why a job may not do this.** `binfmt_misc` is one table for the whole host (since Linux 6.7, per
+user namespace that mounts its own; the runner's sandboxes mount none, so they use the host's). A
+handler a job registers stays after the job, and every later job's (and the host's) foreign
+binaries run through the interpreter it named, which that job chose: with the F flag, the very
+file it supplied. That is one job planting code in every other job, whatever their trust scopes,
+and in the host. Registering needs `CAP_SYS_ADMIN` in the initial user namespace too, which no
+sandbox has.
+
+**What the runner does.** The create of `tonistiigi/binfmt` with one of those three commands is
+recorded as a container (its `Privileged` dropped, every other option checked as any container's
+are) and, at its start, answered from the host's handlers, read and never written
+(`native/api_binfmt.zig`, `/proc/sys/fs/binfmt_misc`), as the container's output and exit code:
+
+| Command | Answer |
+|---|---|
+| `--version` | a line saying the runner answers, from the host's handlers; exit 0 |
+| `--install all` | exit 0 when the host has at least one usable handler for a platform not the machine's own, each one listed, then the status; otherwise exit 1 |
+| `--install arm64,riscv64,...` | exit 0 when each named one is usable (the machine's own platform needs none); otherwise exit 1, naming each missing one and why (not registered, disabled, or registered without the F flag) |
+| no arguments | the status: this machine's platform and each usable handler's, as the image prints it |
+| anything else (`--uninstall`, an entrypoint of its own) | `501`, naming it |
+
+A usable handler is enabled and has the **F** (fix-binary) flag: the kernel opened its interpreter
+when it was registered, so it runs in a job's sandbox, where the host's `/usr/bin/qemu-*` is not.
+The failure's last line, which setup-qemu shows as the step's error, says how to register them.
+The image is pulled as `docker run` would pull it, and nothing of it runs.
+
+**Registering them on the host**, once, as root (they last until a reboot):
+
+```
+docker run --privileged --rm tonistiigi/binfmt --install all   # with Docker on the host
+apt-get install qemu-user-binfmt    # or Ubuntu's package (qemu-user-static before 26.04), registered at boot
+```
+
+`cat /proc/sys/fs/binfmt_misc/qemu-aarch64` shows one, whose `flags:` must have F (a package's
+handler without it is listed as such in the failure); `docker run
+--privileged --rm tonistiigi/binfmt --uninstall 'qemu-*'` removes them. Every job of the host can
+then run the emulated platforms' binaries: that is the operator's choice for the whole machine,
+as it is on GitHub's hosted runners, where setup-qemu registers them in a VM of one job.
+
+**Not served, and what it would take:**
+
+- **Registering from a job**, even on a root runner for a job it vouches for (`trust.vouches`),
+  with a pinned and checksummed `qemu-user-static` of the runner's own: the table stays global, so
+  a vouched job's registration still reaches every untrusted job after it, and the runner would
+  own host state that outlives jobs (when to remove it, two jobs asking at once). The operator's
+  one-time registration gives the same result without a job changing the host.
+- **A multi-platform build.** The handlers make setup-qemu pass, and a foreign binary run in a
+  step works, but the native build does not use them: `buildctl debug workers` lists this
+  machine's platform only, and a build for another (`platforms: linux/arm64`, `FROM
+  --platform=linux/arm64`, `docker run --platform`) is refused by name. Serving it would need the
+  image store to pull by platform, the build to run foreign stages' `RUN`s (the kernel would run
+  them through the handlers: nothing in the sandbox changes), the platform's build arguments, and
+  a manifest list for the result. The common case, setup-qemu then a build for the runner's own
+  platform (the compatibility sweep's http-https-echo), works.
 
 ## Decisions carried from #448, updated for native-only
 
