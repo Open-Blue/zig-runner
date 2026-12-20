@@ -462,9 +462,12 @@ fn forgeEnv(ev: *const Evaluator, out: *std.ArrayList(job_mod.EnvVar)) !void {
                 .{ .name = "FORGEJO_ACTIONS_RUNNER_VERSION", .value = version },
             });
             const copied = [_][]const u8{
-                "WORKFLOW",  "RUN_ATTEMPT", "RUN_ID",     "RUN_NUMBER", "ACTOR",        "REPOSITORY", "EVENT_NAME",       "EVENT_PATH",
-                "WORKSPACE", "SHA",         "REF",        "REF_NAME",   "REF_TYPE",     "JOB",        "REPOSITORY_OWNER", "RETENTION_DAYS",
+                "WORKFLOW",  "RUN_ATTEMPT", "RUN_ID",     "RUN_NUMBER", "ACTOR",        "REPOSITORY",        "EVENT_NAME",       "EVENT_PATH",
+                "WORKSPACE", "SHA",         "REF",        "REF_NAME",   "REF_TYPE",     "JOB",               "REPOSITORY_OWNER", "RETENTION_DAYS",
                 "BASE_REF",  "HEAD_REF",    "SERVER_URL", "API_URL",    "WORKFLOW_REF",
+                // Empty here, as their GitHub names are outside an action; an action's steps get
+                // both set to the action's (`scripts.writeEnvCommand`, `docker_action.processEnv`).
+                "ACTION_REPOSITORY", "ACTION_REF",
             };
             const n = out.items.len;
             for (copied) |suffix| {
@@ -575,6 +578,8 @@ test "a Gitea or Forgejo job's steps see what act_runner and forgejo-runner set 
         try std.testing.expectEqualStrings(w[1], got);
     }
     try std.testing.expectEqualStrings(envValue(env, "GITHUB_WORKSPACE").?, envValue(env, "FORGEJO_WORKSPACE").?);
+    try std.testing.expectEqualStrings("", envValue(env, "FORGEJO_ACTION_REPOSITORY").?);
+    try std.testing.expectEqualStrings("", envValue(env, "FORGEJO_ACTION_REF").?);
     // The token is not copied into the environment, under either name.
     try std.testing.expect(envValue(env, "FORGEJO_TOKEN") == null and envValue(env, "GITHUB_TOKEN") == null);
 }

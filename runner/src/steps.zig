@@ -182,6 +182,10 @@ pub const Resolved = union(enum) {
         /// (`secretAlias`) and `working_directory` is null: in the command, its `cd` would be in
         /// the step's key (#102).
         working_directory_alias: ?[]const u8 = null,
+        /// A Forgejo job: `GITHUB_ACTION`, `GITHUB_ACTION_PATH`, `_REPOSITORY` and `_REF` each
+        /// get a `FORGEJO_` twin with the same value, as forgejo-runner sets them
+        /// (`act/runner/run_context.go`, `withGithubEnv`; docs/GITEA.md).
+        forgejo_twins: bool = false,
     },
     checkout: Fetched,
 };

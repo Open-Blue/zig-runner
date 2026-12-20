@@ -125,7 +125,7 @@ and `forgejo/runner` (`internal/app/run/runner.go`, `act/runner/run_context.go`)
 | `FORGEJO_ACTIONS` | not set | `true` | `true` on Forgejo |
 | `FORGEJO_ACTIONS_RUNNER_VERSION` | not set | the runner's version | this runner's version, on Forgejo |
 | `FORGEJO_<X>` for `<X>` in `WORKFLOW RUN_ATTEMPT RUN_ID RUN_NUMBER ACTOR REPOSITORY EVENT_NAME EVENT_PATH WORKSPACE SHA REF REF_NAME REF_TYPE JOB REPOSITORY_OWNER RETENTION_DAYS BASE_REF HEAD_REF SERVER_URL API_URL WORKFLOW_REF` | not set | the same value as `GITHUB_<X>` | the same, on Forgejo |
-| `FORGEJO_ACTION`, `_ACTION_PATH`, `_ACTION_REPOSITORY`, `_ACTION_REF` | not set | twins of `GITHUB_ACTION*` | not set (known gap) |
+| `FORGEJO_ACTION`, `_ACTION_PATH`, `_ACTION_REPOSITORY`, `_ACTION_REF` | not set | twins of `GITHUB_ACTION*` | the same, on Forgejo, wherever the `GITHUB_` one is set (`run:` steps, action steps, Docker actions) |
 | `GITHUB_TOKEN`, `FORGEJO_TOKEN` in the environment | not set | both, the job's token | not set: a step gets the token only where the workflow passes `${{ secrets.GITHUB_TOKEN }}`, as on GitHub (a difference on purpose for `GITHUB_TOKEN` itself: it is not in an action's environment. An action step does get `ACTIONS_RUNTIME_TOKEN`, in the next row, as act_runner gives it, and on Gitea that token also authenticates API requests while the task runs; see "Artifacts and the cache") |
 | `ACTIONS_RUNTIME_URL`, `ACTIONS_RUNTIME_TOKEN`, `ACTIONS_RESULTS_URL` | the instance's artifact service, the task's runtime token | the same | set for the steps that run an action (not for `run:` steps, as on GitHub): `ACTIONS_RUNTIME_URL` is the instance's `/api/actions_pipeline/`, `ACTIONS_RESULTS_URL` the instance, `ACTIONS_RUNTIME_TOKEN` the task's runtime token, which the log masks |
 | `ACTIONS_CACHE_URL`, `ACTIONS_CACHE_MODE` | the runner's cache proxy | the same | `ACTIONS_CACHE_URL` is the runner's own cache service, for the steps that run an action; `ACTIONS_CACHE_MODE` is not set (see "Artifacts and the cache") |
@@ -136,7 +136,9 @@ and `forgejo/runner` (`internal/app/run/runner.go`, `act/runner/run_context.go`)
 The runner's own variables (`RUNNER_OS`, `RUNNER_ARCH`, `RUNNER_TEMP`, `RUNNER_TOOL_CACHE`, `RUNNER_NAME`...)
 are GitHub's, set the same on every platform. The first rows are tested over a Gitea-style and a
 Forgejo-style job (`Evaluator.zig`, "a Gitea or Forgejo job's steps see what act_runner and
-forgejo-runner set besides GitHub's"), and the trailing slash in `gitea/job.zig`.
+forgejo-runner set besides GitHub's"), the `FORGEJO_ACTION*` twins in `steps/scripts.zig`, and the
+trailing slash in `gitea/job.zig`. The live jobs ([CI.md](CI.md)) check them on a real Forgejo, in a
+composite action's step.
 
 ### The workspace and other empty context keys
 
