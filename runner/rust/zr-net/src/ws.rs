@@ -982,26 +982,30 @@ mod tests {
             s.close_flush_ms = 400;
         });
         c.open();
-        let msg = vec![5u8; 2048];
-        let (mut n, mut steady) = (0, 0);
-        while steady < 40 {
-            if unsafe { zr_net_ws_send(c.ws, KIND_BINARY, msg.as_ptr(), msg.len()) } == 0 {
-                n += 1;
-                steady = 0;
-            } else {
-                std::thread::sleep(Duration::from_millis(5));
-                steady += 1;
-            }
-            assert!(n < 100_000, "never blocked");
-        }
-        // Nothing of the caller's is waiting on a timer: the library ends it by itself.
+        // One message bigger than the kernel can hold for a peer that reads nothing (taken whole into
+        // the empty queue), so the writer is blocked however fast the machine is. Sends refused for
+        // 200 ms were not enough: a writer the kernel stopped that long can go on for megabytes.
+        let msg = vec![5u8; unread_capacity() + 4 * 1024 * 1024];
+        assert_eq!(unsafe { zr_net_ws_send(c.ws, KIND_BINARY, msg.as_ptr(), msg.len()) }, 0);
+        // Nothing of the caller's is waiting on a timer: the library ends it by itself, at the flush
+        // limit (a Timeout, with the message unsent), not with a close frame written. The bound only
+        // stands for "not TCP's limit".
         let started = Instant::now();
         unsafe { zr_net_ws_close(c.ws) };
         let i = c.until(|i| i.state == CLOSED);
-        let took = started.elapsed();
         assert_eq!(i.error, Code::Timeout as i32, "{}", c.message());
-        assert!(took >= Duration::from_millis(350) && took < Duration::from_secs(5), "{took:?}");
         assert!(i.unsent > 0);
+        assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
+    }
+
+    /// The most bytes the kernel holds for a TCP peer that reads nothing: the sender's buffer and the
+    /// receiver's at their largest (the third figure of `tcp_wmem` and `tcp_rmem`); 64 MiB elsewhere.
+    fn unread_capacity() -> usize {
+        let max = |p: &str| std::fs::read_to_string(p).ok().and_then(|t| t.split_whitespace().nth(2).and_then(|v| v.parse::<usize>().ok()));
+        match (max("/proc/sys/net/ipv4/tcp_wmem"), max("/proc/sys/net/ipv4/tcp_rmem")) {
+            (Some(w), Some(r)) => w + r,
+            _ => 64 * 1024 * 1024,
+        }
     }
 
     #[test]

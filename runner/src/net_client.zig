@@ -798,6 +798,21 @@ pub const Ws = struct {
     /// How long a send waits for room in a full queue (see `send`).
     send_wait: Io.Duration = default_send_wait,
     closed: bool = false,
+    /// How the last `close` ended, as the library said just before the connection was freed.
+    ended_as: Ended = .{},
+
+    /// How a `close` ended: a peer that stopped reading ends it at one of the library's limits, which
+    /// tests tell apart by this rather than by how long it took.
+    pub const Ended = struct {
+        /// The library's error: `error.Timeout` when what was queued was not written within
+        /// `close_flush`. Null when the close frame was written (the peer's close then came, or
+        /// `close_wait` passed without it).
+        err: ?Error = null,
+        /// Messages queued or being written that were never sent.
+        unsent: u64 = 0,
+        /// The library had not ended it within `close_limit`, and it was dropped here.
+        dropped: bool = false,
+    };
 
     pub const Config = struct {
         /// `wss://` or `ws://`.
@@ -1031,12 +1046,19 @@ pub const Ws = struct {
     pub fn close(w: *Ws) void {
         if (w.closed) return;
         zr_net_ws_close(w.handle);
+        var dropped = false;
         if (http.within(w.io, w.close_limit, untilClosed, .{w})) |ended_in_time| {
-            if (ended_in_time == null) std.log.info("net: websocket: no close from the peer within {d} ms, dropped", .{w.close_limit.toMilliseconds()});
+            if (ended_in_time == null) {
+                dropped = true;
+                std.log.info("net: websocket: no close from the peer within {d} ms, dropped", .{w.close_limit.toMilliseconds()});
+            }
         } else |e| {
             std.log.debug("net: websocket close: {t}", .{e});
             if (e == error.Canceled) w.io.recancel();
         }
+        var i: WsInfo = undefined;
+        zr_net_ws_info(w.handle, &i);
+        w.ended_as = .{ .err = if (i.@"error" == 0) null else errorOf(i.@"error"), .unsent = i.unsent, .dropped = dropped or i.state != ws_closed };
         w.abort();
     }
 
