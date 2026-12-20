@@ -2015,7 +2015,7 @@ fn startBinfmt(a: Allocator, s: *Server, c: *docker_containers.Container, comman
         error.AlreadyStarting => failure(a, 409, "the container is already starting"),
         else => noSuchContainer(a, c.name),
     };
-    const said = api_binfmt.answer(a, s.io, s.cfg.binfmt_dir, command) catch |e| {
+    const said = api_binfmt.answer(a, s.cfg.binfmt_dir, command) catch |e| {
         t.started(c, null, "the runner ran out of memory to answer it", wallMs());
         return e;
     };

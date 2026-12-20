@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const linux = std.os.linux;
 const Allocator = std.mem.Allocator;
 
 const docker_images = @import("docker_images.zig");
@@ -136,12 +137,10 @@ const Handler = enum {
     }
 };
 
-fn handlerOf(a: Allocator, io: std.Io, dir: []const u8, name: []const u8) !Handler {
-    const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name });
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 10)) catch |e| {
-        if (e == error.OutOfMemory) return e;
-        return .missing;
-    };
+fn handlerOf(a: Allocator, dir: []const u8, name: []const u8) !Handler {
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, name }, 0);
+    var buf: [4096]u8 = undefined;
+    const text = readProc(path, &buf) orelse return .missing;
     var lines = std.mem.splitScalar(u8, text, '\n');
     if (!std.mem.eql(u8, lines.first(), "enabled")) return .disabled;
     while (lines.next()) |line| if (std.mem.startsWith(u8, line, "flags:")) {
@@ -150,12 +149,31 @@ fn handlerOf(a: Allocator, io: std.Io, dir: []const u8, name: []const u8) !Handl
     return .not_fixed;
 }
 
+/// A file of `binfmt_misc` read to its end, as much of it as fits in `buf`; null when it cannot be
+/// opened. procfs's files say they are empty (a size of 0), so it is read by `read` until it ends,
+/// not by the size a reader of `std.Io` goes by (which reads nothing of them).
+fn readProc(path: [:0]const u8, buf: []u8) ?[]const u8 {
+    const rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd = std.math.cast(linux.fd_t, rc) orelse return null;
+    defer _ = linux.close(fd);
+    var n: usize = 0;
+    while (n < buf.len) {
+        const got = linux.read(fd, buf[n..].ptr, buf.len - n);
+        if (linux.errno(got) == .INTR) continue;
+        if (linux.errno(got) != .SUCCESS) return null;
+        if (got == 0) break;
+        n += got;
+    }
+    return buf[0..n];
+}
+
 const pre_register = "an operator registers them on the host once, with the F flag: " ++
     "`docker run --privileged --rm tonistiigi/binfmt --install all` as root, or Ubuntu's qemu-user-binfmt " ++
     "package (docs/docker-api.md, \"QEMU's binfmt handlers\")";
 
 /// The answer to `command`, from the handlers in `dir` (`host_dir`).
-pub fn answer(a: Allocator, io: std.Io, dir: []const u8, command: Command) !Answer {
+pub fn answer(a: Allocator, dir: []const u8, command: Command) !Answer {
     switch (command) {
         .version => return .{
             .stdout = "binfmt/zig-runner: no container runs; the host's binfmt handlers (" ++ host_dir ++
@@ -163,7 +181,7 @@ pub fn answer(a: Allocator, io: std.Io, dir: []const u8, command: Command) !Answ
             .stderr = "",
             .code = 0,
         },
-        .status => return .{ .stdout = try statusJson(a, io, dir), .stderr = "", .code = 0 },
+        .status => return .{ .stdout = try statusJson(a, dir), .stderr = "", .code = 0 },
         .install => |asked| {
             var out: std.ArrayList(u8) = .empty;
             var missing: std.ArrayList(u8) = .empty;
@@ -176,7 +194,7 @@ pub fn answer(a: Allocator, io: std.Io, dir: []const u8, command: Command) !Answ
                     if (!all) try out.print(a, "installing: {s} native: nothing to do\n", .{e.names[0]});
                     continue;
                 }
-                const h = try handlerOf(a, io, dir, e.handler);
+                const h = try handlerOf(a, dir, e.handler);
                 if (h == .usable) {
                     foreign += 1;
                     try out.print(a, "installing: {s} already registered on this host ({s}, flag F): OK\n", .{ e.names[0], e.handler });
@@ -195,7 +213,7 @@ pub fn answer(a: Allocator, io: std.Io, dir: []const u8, command: Command) !Answ
                     "a job does not register them (docker run --privileged): " ++ pre_register ++ "\n", .{missing.items}),
                 .code = 1,
             };
-            try out.appendSlice(a, try statusJson(a, io, dir));
+            try out.appendSlice(a, try statusJson(a, dir));
             return .{ .stdout = out.items, .stderr = "", .code = 0 };
         },
     }
@@ -233,13 +251,13 @@ fn unknownName(asked: []const u8) ?[]const u8 {
 
 /// The image's status, as it prints it: the platforms this machine runs (its own, and each
 /// usable handler's), and the emulators registered.
-fn statusJson(a: Allocator, io: std.Io, dir: []const u8) ![]const u8 {
+fn statusJson(a: Allocator, dir: []const u8) ![]const u8 {
     var supported: std.ArrayList([]const u8) = .empty;
     var names: std.ArrayList([]const u8) = .empty;
     try supported.append(a, try std.fmt.allocPrint(a, "linux/{s}", .{own()}));
     for (emulators) |e| {
         if (std.mem.eql(u8, e.names[0], own())) continue;
-        if (try handlerOf(a, io, dir, e.handler) != .usable) continue;
+        if (try handlerOf(a, dir, e.handler) != .usable) continue;
         try supported.appendSlice(a, e.platforms);
         try names.append(a, e.handler);
     }
@@ -318,12 +336,12 @@ test "binfmt: an install succeeds only for handlers the host has, with the F fla
     const foreign_platform = if (builtin.cpu.arch == .x86_64) "linux/arm64" else "linux/amd64";
 
     // None registered: every install fails, and says what to do; the status is this machine's own.
-    const none = try answer(a, testing.io, dir, .{ .install = "all" });
+    const none = try answer(a, dir, .{ .install = "all" });
     try testing.expectEqual(@as(i32, 1), none.code);
     try testing.expect(std.mem.indexOf(u8, none.stderr, "docker run --privileged --rm tonistiigi/binfmt --install all") != null);
     // setup-qemu shows the last line of stderr: the whole message is one line.
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, none.stderr, "\n"));
-    const own_status = try answer(a, testing.io, dir, .status);
+    const own_status = try answer(a, dir, .status);
     try testing.expectEqualStrings("{\"supported\":[\"linux/" ++ comptime own() ++ "\"],\"emulators\":[]}\n", own_status.stdout);
 
     // One handler with F, one without, one disabled.
@@ -334,22 +352,22 @@ test "binfmt: an install succeeds only for handlers the host has, with the F fla
         .{ .name = "qemu-riscv64", .text = "enabled\ninterpreter /usr/bin/qemu-riscv64\nflags: \noffset 0\n" },
         .{ .name = "qemu-s390x", .text = "disabled\ninterpreter /usr/bin/qemu-s390x\nflags: F\n" },
     });
-    const all = try answer(a, testing.io, dir, .{ .install = "all" });
+    const all = try answer(a, dir, .{ .install = "all" });
     try testing.expectEqual(@as(i32, 0), all.code);
     try testing.expect(std.mem.indexOf(u8, all.stdout, "installing: " ++ foreign ++ " already registered") != null);
     try testing.expect(std.mem.endsWith(u8, all.stdout, "{\"supported\":[\"linux/" ++ comptime own() ++ "\",\"" ++
         foreign_platform ++ "\"],\"emulators\":[\"" ++ foreign_handler ++ "\"]}\n"));
-    const named = try answer(a, testing.io, dir, .{ .install = "linux/" ++ foreign ++ "," ++ comptime own() });
+    const named = try answer(a, dir, .{ .install = "linux/" ++ foreign ++ "," ++ comptime own() });
     try testing.expectEqual(@as(i32, 0), named.code);
     try testing.expect(std.mem.indexOf(u8, named.stdout, comptime own() ++ " native") != null);
-    const without_f = try answer(a, testing.io, dir, .{ .install = foreign ++ ",riscv64,s390x" });
+    const without_f = try answer(a, dir, .{ .install = foreign ++ ",riscv64,s390x" });
     try testing.expectEqual(@as(i32, 1), without_f.code);
     try testing.expect(std.mem.indexOf(u8, without_f.stderr, "riscv64 (registered without the F flag") != null);
     try testing.expect(std.mem.indexOf(u8, without_f.stderr, "s390x (registered, disabled)") != null);
     try testing.expect(std.mem.indexOf(u8, without_f.stderr, foreign ++ " (") == null);
-    const unknown = try answer(a, testing.io, dir, .{ .install = foreign ++ ",vax" });
+    const unknown = try answer(a, dir, .{ .install = foreign ++ ",vax" });
     try testing.expectEqual(@as(i32, 1), unknown.code);
     try testing.expect(std.mem.indexOf(u8, unknown.stderr, "no QEMU emulator is named vax") != null);
-    const version = try answer(a, testing.io, dir, .version);
+    const version = try answer(a, dir, .version);
     try testing.expect(std.mem.startsWith(u8, version.stdout, "binfmt/zig-runner"));
 }
