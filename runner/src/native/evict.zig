@@ -1047,7 +1047,8 @@ var test_stuck = false;
 /// A walk (`usage`) stops after this many directories, as on a volume too big for its second. Tests.
 var test_dirs_max: u32 = 0;
 /// Directories the last walk (`usage`) took up to list. Tests: a bound on work that no clock can.
-var test_dirs_walked: u32 = 0;
+/// Atomic: collects racing below the floor all walk, and each writes it.
+var test_dirs_walked = std.atomic.Value(u32).init(0);
 /// Levels `removeSome` went down. Tests.
 var test_descents: u32 = 0;
 /// A directory listing says no entry's kind, as on a filesystem that reports DT_UNKNOWN. Tests.
@@ -1385,7 +1386,7 @@ fn usage(out: Allocator, io: std.Io, dir: []const u8, budget: Budget, from: Walk
     var whole = true;
     var seen: u32 = 0;
     var dirs: u32 = 0;
-    defer test_dirs_walked = dirs;
+    defer test_dirs_walked.store(dirs, .monotonic);
     var name: [256:0]u8 = undefined;
     while (stack.pop()) |rel| {
         // The directory not yet listed is the first to be, next time.
@@ -3312,9 +3313,10 @@ test "native eviction: a walk of a chain of directories too deep to name ends at
     const walk_budget: Budget = .initAt(io, 5000, 0);
     const seen = usage(f.arena(), io, dir, walk_budget, .{ .bytes = 0, .whole = false });
     try testing.expect(!walk_budget.late());
-    try testing.expect(test_dirs_walked >= 1000);
-    try testing.expect(test_dirs_walked <= linux.PATH_MAX / 2 + 8);
-    try testing.expect(test_dirs_walked * 3 < depth);
+    const walked = test_dirs_walked.load(.monotonic);
+    try testing.expect(walked >= 1000);
+    try testing.expect(walked <= linux.PATH_MAX / 2 + 8);
+    try testing.expect(walked * 3 < depth);
     try testing.expect(!seen.whole);
     try testing.expect(seen.bytes > 6000);
     // The chain is removed as a pass removes one: the test directory's own cleanup would take minutes.
