@@ -20,6 +20,7 @@ const config = @import("../config.zig");
 const pg = @import("../pg.zig");
 const expr = @import("../expr.zig");
 const job_steps = @import("../steps.zig");
+const zig_release = @import("../zig_release.zig");
 const native_reused_note = @import("../steps/JobLog.zig").native_reused_note;
 const sandbox = @import("sandbox.zig");
 const net = @import("net.zig");
@@ -2581,7 +2582,16 @@ fn setUpCaches(b: *Backend, ev: *Evaluator, plan: anytype) !void {
         b.binds = try std.mem.concat(arena, sandbox.Spec.Bind, &.{ b.binds, &.{v} });
     }
     if (b.cache_plan.zig_local_roll != null) b.rollZigLocal(plan.as_runner);
-    if (b.caches.tool_trees) try b.checkToolTrees();
+    if (b.caches.tool_trees) {
+        try b.checkToolTrees();
+        // The Zig versions a `repo` job's tool cache holds join the seeds of the jobs after it
+        // (`RUNNER_ZIG_SEED_VERSIONS`), each verified against Zig's signing key before a job is
+        // seeded from it (`zig_release.Registry`). Not an untrusted job's: it cannot choose what
+        // trusted jobs are seeded from, even among official releases.
+        if (std.mem.eql(u8, scope, "repo")) if (b.caches.zig_seed_registry) |r| {
+            if (b.tool_trees) |trees| if (b.cache_plan.tool_cache) |mount| r.discover(mount, trees);
+        };
+    }
 }
 
 /// The tool cache's volume seen by the job's steps through an overlay of the job's own
@@ -8097,6 +8107,42 @@ fn stampVolumeFromOutside(arena: std.mem.Allocator, io: std.Io, volume: []const 
     try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.utimensat(lock.handle, null, null, 0)));
 }
 
+test "native tool trees: the Zig versions a repo job's tool cache holds are queued as seeds, an untrusted job's are not (#731)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = try cachedConfig(arena, &tmp);
+    // Offline: what is queued is verified (downloaded) by the next job's `forJob`, not here.
+    var tool_seeds: zig_release.Registry = .{ .io = io, .gpa = std.testing.allocator, .online = false };
+    defer tool_seeds.deinit();
+    // What install-zig.sh leaves: `zig/VERSION/zig-ARCH-linux-VERSION`, and a tree beside it that
+    // is not Zig's.
+    const install = testJob(&.{testStep("d=$RUNNER_TOOL_CACHE/zig/0.15.2/zig-x86_64-linux-0.15.2 && " ++
+        "mkdir -p $d $RUNNER_TOOL_CACHE/node/22.0.0/x64 && echo z > $d/zig && " ++
+        "echo n > $RUNNER_TOOL_CACHE/node/22.0.0/x64/node")});
+    // An untrusted job's tool cache (a volume of its scope's) holds the tree from its second job
+    // on, and teaches the tool_seeds nothing.
+    const untrusted: volumes.Options = .{ .package_caches = true, .tool_trees = true, .zig_seed_registry = &tool_seeds };
+    _ = try runCachedJob(arena, c.cfg, install, untrusted, .{});
+    const seen = try runCachedJob(arena, c.cfg, install, untrusted, .{});
+    try expectLines(seen.text, &.{"Tool cache: checked "});
+    try std.testing.expect(std.mem.indexOf(u8, seen.text, "zig/0.15.2/zig-x86_64-linux-0.15.2") != null);
+    try std.testing.expectEqual(@as(usize, 0), tool_seeds.pending.items.len);
+    // A repo job's does: the first job installs the tree, the next one's "Set up job" finds it.
+    const repo: volumes.Options = .{ .package_caches = true, .trusted = true, .tool_trees = true, .zig_seed_registry = &tool_seeds };
+    _ = try runCachedJob(arena, c.cfg, install, repo, .{});
+    try std.testing.expectEqual(@as(usize, 0), tool_seeds.pending.items.len);
+    _ = try runCachedJob(arena, c.cfg, install, repo, .{});
+    try std.testing.expectEqual(@as(usize, 1), tool_seeds.pending.items.len);
+    try std.testing.expectEqualStrings("0.15.2", tool_seeds.pending.items[0]);
+    // Once only, however many jobs find it.
+    _ = try runCachedJob(arena, c.cfg, install, repo, .{});
+    try std.testing.expectEqual(@as(usize, 1), tool_seeds.pending.items.len);
+}
+
 test "native tool trees: an installing step replays while its tree is held, not once changed" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -12379,6 +12425,7 @@ fn runCachedJob(
         .zig_seeds = caches.zig_seeds,
         .zig_seeds_unverified = caches.zig_seeds_unverified,
         .tool_trees = caches.tool_trees,
+        .zig_seed_registry = caches.zig_seed_registry,
     }, job, &log);
     const text = w.written();
     for (res.steps) |s| if (s.outcome != .success) {

@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'RUNNER_ZIG_SEED_VERSIONS seeds the Zig versions found in `repo` jobs'' tool caches again, as its docs say (#731): the tool cache''s check in "Set up job" tells the seeds which `zig/<version>/` trees it found, and the jobs after it are seeded with each version once its signed release verifies (at most 3 versions in all, as before). Since the Dagger backend went, only the configured releases were seeded. An untrusted job''s tool cache still adds nothing.'
+time: 2026-12-20T12:30:00.000000-05:00
