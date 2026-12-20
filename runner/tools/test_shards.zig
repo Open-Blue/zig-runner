@@ -798,7 +798,23 @@ const Memory = struct {
     mb: u64,
     /// "memory.max" (a cgroup's, this process's or one above it) or "MemAvailable".
     source: []const u8,
+    /// What other cgroups under that memory.max held already (their anonymous memory), taken off
+    /// `mb`: the other jobs of a runner whose jobs share one total.
+    others_mb: u64 = 0,
 };
+
+/// `anon` of /sys/fs/cgroup<at>/memory.stat in bytes: memory the kernel cannot reclaim without
+/// swap, unlike the page cache. Null when it cannot be read.
+fn anonBytes(arena: std.mem.Allocator, io: Io, root: Io.Dir, at: []const u8) ?u64 {
+    const file = std.fmt.allocPrint(arena, "sys/fs/cgroup{s}/memory.stat", .{if (std.mem.eql(u8, at, "/")) "" else at}) catch return null;
+    const text = readProcFile(arena, io, root, file) catch return null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "anon ")) continue;
+        return std.fmt.parseUnsigned(u64, std.mem.trim(u8, line["anon ".len..], " "), 10) catch null;
+    }
+    return null;
+}
 
 /// The tightest of `memory.max` up this process's cgroup path (cgroup v2: the line `0::/path` of
 /// /proc/self/cgroup, then /sys/fs/cgroup/<path>/memory.max and each parent's), and of
@@ -809,13 +825,27 @@ fn memoryLimit(arena: std.mem.Allocator, io: Io, root: Io.Dir) ?Memory {
     if (readProcFile(arena, io, root, "proc/self/cgroup")) |text| {
         if (cgroupPath(text)) |path| {
             var at = path;
+            // The anonymous memory of the cgroup on this process's path one level down: what a
+            // level holds beyond it is its other children's (other jobs beside this one, as on a
+            // runner whose jobs share one total), and not this process's to have.
+            var below_anon: ?u64 = null;
             while (true) {
+                const here_anon = anonBytes(arena, io, root, at);
+                const others: u64 = if (here_anon != null and below_anon != null) here_anon.? -| below_anon.? else 0;
+                below_anon = here_anon;
                 const file = std.fmt.allocPrint(arena, "sys/fs/cgroup{s}/memory.max", .{at}) catch break;
                 if (readProcFile(arena, io, root, file)) |max| {
                     const bytes = std.fmt.parseUnsigned(u64, std.mem.trim(u8, max, " \n"), 10) catch null;
-                    if (bytes) |b| if (best == null or b / bytes_per_mb < best.?.mb) {
-                        best = .{ .mb = b / bytes_per_mb, .source = "memory.max" };
-                    };
+                    if (bytes) |b| {
+                        const room = (b -| others) / bytes_per_mb;
+                        if (best == null or room < best.?.mb) {
+                            best = .{
+                                .mb = room,
+                                .source = if (others >= bytes_per_mb) "memory.max, less what other jobs hold," else "memory.max",
+                                .others_mb = others / bytes_per_mb,
+                            };
+                        }
+                    }
                 } else |_| {}
                 if (at.len <= 1) break;
                 const slash = std.mem.lastIndexOfScalar(u8, at, '/') orelse break;
@@ -1634,4 +1664,38 @@ test "a command line that is a test run, and one that is not" {
     try std.testing.expect(looksLikeTests("/w/.zig-cache/o/abc/test\x00--listen=-\x00"));
     try std.testing.expect(looksLikeTests("test_shards\x00/w/t"));
     try std.testing.expect(!looksLikeTests("/usr/bin/firefox\x00--new-tab\x00"));
+}
+
+test "memoryLimit takes off what other jobs under a shared memory.max hold, not this job's own" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // zr-rock's two jobs since #841: each job's memory.max is the whole 5.7 GB of all of them (#860).
+    // Under jobs/ 3.0 GB is anonymous, 0.5 GB of it this job's: the other job holds 2.5 GB.
+    try writeFixture(tmp.dir, &.{
+        .{ "proc/self/cgroup", "0::/system.slice/zr.service/jobs/j1/steps\n" },
+        .{ "sys/fs/cgroup/system.slice/zr.service/jobs/j1/steps/memory.max", "max\n" },
+        .{ "sys/fs/cgroup/system.slice/zr.service/jobs/j1/steps/memory.stat", "anon 524288000\nfile 3000000000\n" },
+        .{ "sys/fs/cgroup/system.slice/zr.service/jobs/j1/memory.max", "6120328396\n" },
+        .{ "sys/fs/cgroup/system.slice/zr.service/jobs/j1/memory.stat", "anon 524288000\nfile 3000000000\n" },
+        .{ "sys/fs/cgroup/system.slice/zr.service/jobs/memory.max", "6120328396\n" },
+        .{ "sys/fs/cgroup/system.slice/zr.service/jobs/memory.stat", "anon 3145728000\nfile 4000000000\n" },
+        .{ "sys/fs/cgroup/system.slice/memory.max", "max\n" },
+        .{ "proc/meminfo", "MemTotal:       10000000 kB\nMemAvailable:    8000000 kB\n" },
+    });
+    const m = memoryLimit(arena, io, tmp.dir).?;
+    // 5836 MB less the other job's 2500 MB; this job's own 500 MB and everyone's page cache are not taken off.
+    try std.testing.expectEqual(@as(u64, 5836 - 2500), m.mb);
+    try std.testing.expectEqual(@as(u64, 2500), m.others_mb);
+    try std.testing.expectEqualStrings("memory.max, less what other jobs hold,", m.source);
+    // Under ThreadSanitizer: 3 shards, not the 7 that the whole 5.7 GB would hold.
+    try std.testing.expectEqual(@as(usize, 3), fitShards(14, m, shard_mb_tsan));
+    // Alone under the total, the job gets all of it, as before.
+    try writeFixture(tmp.dir, &.{.{ "sys/fs/cgroup/system.slice/zr.service/jobs/memory.stat", "anon 524288000\nfile 4000000000\n" }});
+    const alone = memoryLimit(arena, io, tmp.dir).?;
+    try std.testing.expectEqual(@as(u64, 5836), alone.mb);
+    try std.testing.expectEqualStrings("memory.max", alone.source);
 }
