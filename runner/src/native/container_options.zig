@@ -27,7 +27,8 @@
 //!
 //! A service's `options:` and `volumes:` are read by the same rules (`parseFor`, `Subject`,
 //! `serviceVolume`), each carried out in the service's own sandbox or refused, never ignored;
-//! one with an expression in it is read when the service starts.
+//! one with an expression in it is read when the service starts. A service's only:
+//! `--entrypoint`, `--name`, `--label` and `--security-opt no-new-privileges`.
 
 const std = @import("std");
 const job_mod = @import("../job.zig");
@@ -77,6 +78,9 @@ pub const Options = struct {
     /// `--entrypoint`: a service's entrypoint, one word, in place of its image's (and its image's
     /// `CMD` with it, as `docker create` drops it). Refused for a job container.
     entrypoint: ?[]const u8 = null,
+    /// `--security-opt no-new-privileges` (`:true`, `:false`): a service's only. Null when not
+    /// given: the service goes without the flag on a root runner, as in Docker (`sandbox.Spec`).
+    no_new_privs: ?bool = null,
     /// How many flags were understood and have no effect natively (`--workdir`, `--health-*`,
     /// `--init`; for a service `--name` and `--label`), for "Set up job" to say so.
     no_effect: u32 = 0,
@@ -188,6 +192,7 @@ const valued = [_]Flag{
     .{ .long = "--entrypoint" },
     .{ .long = "--name" },
     .{ .long = "--label", .short = 'l' },
+    .{ .long = "--security-opt" },
 };
 
 /// `text` read as a job container's `docker create` options. On `error.Refused`, `why` says which
@@ -229,7 +234,7 @@ fn parseIn(arena: Allocator, text: []const u8, why: *[]const u8, who: Subject) E
         } else return refuse(arena, why, w, "has no value");
         const name = found.def.long;
         if (value.len == 0) return refuse(arena, why, w, "has an empty value");
-        if (!service) for ([_][]const u8{ "--entrypoint", "--name", "--label" }) |only|
+        if (!service) for ([_][]const u8{ "--entrypoint", "--name", "--label", "--security-opt" }) |only|
             if (std.mem.eql(u8, name, only)) return refuse(arena, why, w, "is not carried out natively");
         if (service) for (job_limits) |limit| if (std.mem.eql(u8, name, limit))
             return refuse(arena, why, w, "is not carried out for a service natively: a job's " ++
@@ -322,6 +327,10 @@ fn parseIn(arena: Allocator, text: []const u8, why: *[]const u8, who: Subject) E
             } else out.no_effect += 1;
         } else if (std.mem.eql(u8, name, "--entrypoint")) {
             out.entrypoint = value;
+        } else if (std.mem.eql(u8, name, "--security-opt")) {
+            out.no_new_privs = noNewPrivileges(value) orelse return refuse(arena, why, w, "is " ++
+                "not carried out natively: of the security options only `no-new-privileges` is " ++
+                "(`:true` or `:false`)");
         } else if (std.mem.eql(u8, name, "--name") or std.mem.eql(u8, name, "--label")) {
             // How a service is known (`services:` names it) and what `docker ps` would show:
             // nothing about how it runs.
@@ -533,6 +542,22 @@ fn parseTmpfs(arena: Allocator, flag: []const u8, value: []const u8, why: *[]con
             "out (only rw, ro, exec, noexec, nosuid, nodev, size and mode)");
     }
     return out;
+}
+
+/// A `--security-opt` (or the Docker API's `SecurityOpt` entry) as moby reads `no-new-privileges`
+/// (`daemon/daemon_unix.go`, `parseSecurityOpt`): the bare word is true; otherwise its value after
+/// `=` or `:`, as Go's `strconv.ParseBool` reads one. Null for any other option or value.
+pub fn noNewPrivileges(opt: []const u8) ?bool {
+    const key = "no-new-privileges";
+    if (std.mem.eql(u8, opt, key)) return true;
+    if (!std.mem.startsWith(u8, opt, key) or opt.len == key.len) return null;
+    if (opt[key.len] != '=' and opt[key.len] != ':') return null;
+    const v = opt[key.len + 1 ..];
+    for ([_][]const u8{ "1", "t", "T", "TRUE", "true", "True" }) |yes|
+        if (std.mem.eql(u8, v, yes)) return true;
+    for ([_][]const u8{ "0", "f", "F", "FALSE", "false", "False" }) |no|
+        if (std.mem.eql(u8, v, no)) return false;
+    return null;
 }
 
 const Found = struct { def: Flag, attached: ?[]const u8 };
@@ -1372,7 +1397,7 @@ test "a service's options: what its own sandbox carries out, read by the job con
     try std.testing.expectEqualStrings("the service `db`'s option `--cpus` is not carried out for a " ++
         "service natively: a job's services share one cgroup, under the job's limits", why);
     // A job container's words, and what only a service has, as before.
-    for ([_][]const u8{ "--entrypoint sh", "--name x", "--label a=b", "-l a=b" }) |text| {
+    for ([_][]const u8{ "--entrypoint sh", "--name x", "--label a=b", "-l a=b", "--security-opt no-new-privileges" }) |text| {
         try std.testing.expectError(error.Refused, parse(arena, text, &why));
         try std.testing.expect(std.mem.startsWith(u8, why, "the job container's option `"));
         try std.testing.expect(std.mem.endsWith(u8, why, "is not carried out natively"));
@@ -1380,6 +1405,42 @@ test "a service's options: what its own sandbox carries out, read by the job con
     const job_o = try parse(arena, "-w relative -e HOME=/x", &why);
     try std.testing.expectEqual(null, job_o.workdir);
     try std.testing.expectEqual(@as(usize, 0), job_o.env.len);
+}
+
+test "a service's --security-opt: no-new-privileges as moby reads it, any other refused by name" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var why: []const u8 = "";
+    const svc: Subject = .{ .service = "db" };
+    // Not given: null, so the service goes without the flag (Docker's default).
+    try std.testing.expectEqual(null, (try parseFor(arena, "-e A=1", &why, svc)).no_new_privs);
+    for ([_]struct { []const u8, bool }{
+        .{ "--security-opt no-new-privileges", true },
+        .{ "--security-opt=no-new-privileges", true },
+        .{ "--security-opt no-new-privileges:true", true },
+        .{ "--security-opt no-new-privileges=1", true },
+        .{ "--security-opt no-new-privileges:false", false },
+        .{ "--security-opt no-new-privileges=False", false },
+        // The last one wins, as in moby's loop.
+        .{ "--security-opt no-new-privileges --security-opt no-new-privileges:false", false },
+    }) |case| {
+        const o = try parseFor(arena, case[0], &why, svc);
+        try std.testing.expectEqual(@as(?bool, case[1]), o.no_new_privs);
+    }
+    for ([_][]const u8{
+        "--security-opt seccomp=unconfined",
+        "--security-opt apparmor=unconfined",
+        "--security-opt label=disable",
+        "--security-opt no-new-privileges:maybe",
+        "--security-opt no-new-privileges:",
+        "--security-opt no-new-privilegesx",
+        "--security-opt systempaths=unconfined",
+    }) |text| {
+        try std.testing.expectError(error.Refused, parseFor(arena, text, &why, svc));
+        try std.testing.expect(std.mem.startsWith(u8, why, "the service `db`'s option `--security-opt"));
+        try std.testing.expect(std.mem.indexOf(u8, why, "only `no-new-privileges`") != null);
+    }
 }
 
 test "a service's volumes: an anonymous one is its own directory, a named one or the host's refused" {

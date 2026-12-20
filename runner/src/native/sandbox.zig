@@ -125,6 +125,12 @@ pub const Spec = struct {
     /// `docker run` finds it and signalled as `docker kill` signals it, and its stderr is apart
     /// from its stdout (`Docker.stderr`).
     docker: ?Docker = null,
+    /// Whether a setuid program may raise the process's ids on a root runner (`mapped`), where it
+    /// reaches only the job's own root: false lets it, as Docker does for a container; true is
+    /// `--security-opt no-new-privileges`. Null is a step's rule: the flag for a process that
+    /// starts as the job's root, none for one that starts as another user (the runner user's
+    /// sudo). A rootless runner always sets it.
+    no_new_privs: ?bool = null,
 
     pub const Docker = struct {
         /// A FIFO (absolute), which the runner made and holds open for reading: the container's
@@ -886,9 +892,11 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
     check("fork", pid);
     if (pid == 0) {
         _ = linux.close(alive[1]);
-        // no_new_privs for every step but the runner user's on a root runner: its sudo can
-        // reach only the job's own root, bounded still by the capabilities and seccomp below.
-        const nnp = spec.userns != .mapped or spec.uid == 0;
+        // no_new_privs on a rootless runner always. On a root runner a setuid program can reach
+        // only the job's own root, bounded still by the capabilities and seccomp below: a
+        // service or API container goes without the flag unless it asked for it, as in Docker,
+        // and a step has it when it starts as that root (`Spec.no_new_privs`).
+        const nnp = spec.userns != .mapped or (spec.no_new_privs orelse (spec.uid == 0));
         const program: Program = if (spec.exec.len > 0)
             .{ .path = spec.exec }
         else
@@ -2207,8 +2215,9 @@ fn stepInit(
         armParentDeath(alive);
     }
     _ = linux.close(alive);
-    // No setuid program gains anything. Every step but the runner user's on a root runner, whose
-    // sudo reaches only the job's own root (`runStep`).
+    // No setuid program gains anything. On a root runner, not for the runner user's steps nor
+    // for services and API containers that did not ask for it: their setuid programs reach only
+    // the job's own root (`runStep`).
     if (no_new_privs)
         check("no_new_privs", linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0));
     // The step gets no stdin, as on GitHub.

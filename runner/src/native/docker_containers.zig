@@ -30,6 +30,7 @@ const linux = std.os.linux;
 const Allocator = std.mem.Allocator;
 const docker_images = @import("docker_images.zig");
 const api_binfmt = @import("api_binfmt.zig");
+const container_options = @import("container_options.zig");
 const Store = @import("Store.zig");
 
 /// The most containers a job keeps at once, running or not: one more is refused until some are
@@ -82,6 +83,9 @@ pub const Config = struct {
     shm_size: u64,
     /// `--stop-timeout`, in seconds: how long `docker stop` waits before it kills.
     stop_timeout: ?u32,
+    /// `--security-opt no-new-privileges`: setuid programs gain nothing. Without it they reach
+    /// the job's own root, as in Docker (`sandbox.Spec.no_new_privs`).
+    no_new_privs: bool = false,
     /// A `tonistiigi/binfmt` container of setup-qemu's: answered from the host's handlers at its
     /// start, never run (`api_binfmt.zig`).
     binfmt: ?api_binfmt.Command = null,
@@ -671,6 +675,7 @@ fn copyConfig(a: Allocator, cfg: Config) !Config {
         .auto_remove = cfg.auto_remove,
         .shm_size = cfg.shm_size,
         .stop_timeout = cfg.stop_timeout,
+        .no_new_privs = cfg.no_new_privs,
         .binfmt = if (cfg.binfmt) |b| switch (b) {
             .install => |list| .{ .install = try a.dupe(u8, list) },
             else => b,
@@ -701,6 +706,8 @@ pub const Request = struct {
     auto_remove: bool,
     shm_size: u64,
     stop_timeout: ?u32,
+    /// `HostConfig.SecurityOpt`'s `no-new-privileges` (`container_options.noNewPrivileges`).
+    no_new_privs: bool = false,
 };
 
 pub const Parsed = union(enum) {
@@ -849,8 +856,16 @@ fn hostConfig(a: Allocator, obj: std.json.ObjectMap, req: *Request) !?Parsed {
             if (!isZero(v)) return try notYet(a, "bind mounts and volumes (docker run -v, --mount, --volumes-from); " ++
                 "a container has only its image's files, and volumes come with stage 4");
         } else if (eql(key, "SecurityOpt")) {
-            if (!isZero(v)) return try notYet(a, "security options (--security-opt): a container has a step's " ++
-                "seccomp filter and capabilities");
+            if (v == .null) continue;
+            if (v != .array) return refuse(400, "the container's SecurityOpt is not a list of strings");
+            // `no-new-privileges` is carried out; any other option is not.
+            for (v.array.items) |opt| {
+                const text = stringOf(opt) orelse
+                    return refuse(400, "the container's SecurityOpt is not a list of strings");
+                req.no_new_privs = container_options.noNewPrivileges(text) orelse
+                    return try notYet(a, "security options (--security-opt) other than no-new-privileges: " ++
+                        "a container has a step's seccomp filter and capabilities");
+            }
         } else if (!isZero(v)) {
             return try notYet(a, try std.fmt.allocPrint(a, "the container option HostConfig.{s}", .{try clean(a, key)}));
         }
@@ -1015,6 +1030,7 @@ pub fn configFor(a: Allocator, req: Request, img: *const docker_images.Image, sh
         .auto_remove = req.auto_remove,
         .shm_size = req.shm_size,
         .stop_timeout = req.stop_timeout,
+        .no_new_privs = req.no_new_privs,
     };
 }
 
@@ -1112,6 +1128,22 @@ test "docker api containers: what a container may never have is 400, what is not
     // is no option.
     _ = try parsedOk(a, "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"5432/tcp\":[{\"HostIp\":\"\",\"HostPort\":\"5432\"}]},\"Annotations\":null}}");
     _ = try parsedOk(a, "{\"Image\":\"a\",\"SomethingNew\":{\"x\":0,\"y\":[]}}");
+}
+
+test "docker api containers: SecurityOpt's no-new-privileges is carried out, any other option is 501" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `docker run` without it: setuid programs work, as in Docker.
+    try testing.expect(!(try parsedOk(a, cli_create)).no_new_privs);
+    try testing.expect((try parsedOk(a, "{\"Image\":\"a\",\"HostConfig\":{\"SecurityOpt\":[\"no-new-privileges\"]}}")).no_new_privs);
+    try testing.expect((try parsedOk(a, "{\"Image\":\"a\",\"HostConfig\":{\"SecurityOpt\":[\"no-new-privileges:true\"]}}")).no_new_privs);
+    try testing.expect(!(try parsedOk(a, "{\"Image\":\"a\",\"HostConfig\":{\"SecurityOpt\":[\"no-new-privileges=false\"]}}")).no_new_privs);
+    try testing.expect(!(try parsedOk(a, "{\"Image\":\"a\",\"HostConfig\":{\"SecurityOpt\":[]}}")).no_new_privs);
+    try expectRefused(a, "{\"Image\":\"a\",\"HostConfig\":{\"SecurityOpt\":[\"seccomp=unconfined\"]}}", 501, "other than no-new-privileges");
+    try expectRefused(a, "{\"Image\":\"a\",\"HostConfig\":{\"SecurityOpt\":[\"no-new-privileges\",\"apparmor=unconfined\"]}}", 501, "--security-opt");
+    try expectRefused(a, "{\"Image\":\"a\",\"HostConfig\":{\"SecurityOpt\":\"no-new-privileges\"}}", 400, "list of strings");
+    try expectRefused(a, "{\"Image\":\"a\",\"HostConfig\":{\"SecurityOpt\":[1]}}", 400, "list of strings");
 }
 
 test "docker api containers: entrypoint, command, env, workdir, hostname and labels as Docker decides them" {

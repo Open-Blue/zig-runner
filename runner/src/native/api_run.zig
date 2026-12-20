@@ -198,6 +198,9 @@ pub const Runs = struct {
             // The job's resolver and hosts file, as a service has them; no socket, no volume.
             .binds = b.serviceBinds(),
             .userns = b.how.userns,
+            // As Docker runs it: setuid programs reach the job's own root, unless the request
+            // asked for `no-new-privileges`.
+            .no_new_privs = cfg.no_new_privs,
             .id_base = b.idBase(),
             .id_count = Backend.ids_per_slot,
             .netns = netns,

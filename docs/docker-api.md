@@ -173,7 +173,11 @@ gets:
 - a long-running sandbox from its image's layers, on a thread of the runner's;
 - a fresh overlay, kept until the container is removed, so a container started again finds what it
   left;
-- the job's ids, capabilities and seccomp filter;
+- the job's ids, capabilities and seccomp filter, and, as in Docker, no `no_new_privs` on a root
+  runner: a setuid program in it (an init script's `sudo`) reaches the job's own root, nobody on
+  the host, and no more than Docker's capabilities and the filter allow (docs/native-backend.md,
+  "Services: setuid and no_new_privs"). `--security-opt no-new-privileges` (`SecurityOpt`) sets
+  it;
 - the job's network namespace, and the job's cgroup (with its services).
 
 It has no Docker socket and none of the job's volumes. Whatever is still running when the job ends,
@@ -202,8 +206,8 @@ its zero value (as the CLI sends every one it was not given) asks for nothing.
 - Not yet (501): bind mounts and volumes (`-v`, `--mount`, `--volumes-from`), a TTY (`-t`), stdin
   (`-i`), other networks and their aliases, `-p` under another port than the container's own (a
   container has the job's network, where its port is already reachable as itself), restart
-  policies, resource limits per container, `--security-opt`, health checks, and any option not
-  named here.
+  policies, resource limits per container, any `--security-opt` but `no-new-privileges`, health
+  checks, and any option not named here.
 
 **Not yet (501, each naming what is missing):** `docker exec`, `attach` to a running container's
 stdin, `top`, `stats`, `cp`, `export`, `pause`, `rename`, `update`, `restart`, a TTY's resize;
