@@ -138,6 +138,9 @@ pub const Server = struct {
     mu: Io.Mutex = .init,
     jobs: std.ArrayList(*Job) = .empty,
     next_id: u64 = 1,
+    /// The last entry's `created_ms`: the next one is stamped after it even within the same
+    /// millisecond, so "the newest first" never comes down to a tie.
+    last_created_ms: i64 = 0,
 
     /// Listens on `listen` (a port the kernel picks) and serves until `stop`. `advertise` is the
     /// address the jobs reach it at.
@@ -475,7 +478,7 @@ pub const Server = struct {
             .key = up.key,
             .version = up.version,
             .ref = v.refs[0],
-            .created_ms = Io.Clock.real.now(s.io).toMilliseconds(),
+            .created_ms = s.stamp(),
         }, .{});
         const key = [_][]const u8{ v.key[0], v.key[1], v.key[2], v.key[3], up.name };
         const vol = volumes.open(a, s.io, s.store, &key, .lease, null) catch |e| switch (e) {
@@ -492,6 +495,15 @@ pub const Server = struct {
         Io.Dir.renameAbsolute(tmp, try std.fmt.allocPrint(a, "{s}/{s}", .{ vol.dir, meta_name }), s.io) catch
             return answer(req, .internal_server_error, "{\"message\":\"the entry could not be made\"}");
         return answer(req, .ok, "{}");
+    }
+
+    /// A commit's `created_ms`: the clock's, or one after the last commit's if the clock has not moved
+    /// past it.
+    fn stamp(s: *Server) i64 {
+        s.mu.lockUncancelable(s.io);
+        defer s.mu.unlock(s.io);
+        s.last_created_ms = @max(Io.Clock.real.now(s.io).toMilliseconds(), s.last_created_ms + 1);
+        return s.last_created_ms;
     }
 
     fn download(s: *Server, req: *std.http.Server.Request, ticket: []const u8) !void {
@@ -967,4 +979,21 @@ test "actions cache: Content-Range as the toolkit sends it" {
     try testing.expect(parseRange("bytes 5-4/*") == null);
     try testing.expect(parseRange("bytes 5/*") == null);
     try testing.expect(parseRange("items 0-1/*") == null);
+}
+
+test "actions cache: of two saves the clock cannot tell apart, the later is the newest" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const main = try f.s.register(.{ .token = "tok-main", .repository = "o/r", .scope = "repo", .ref = "refs/heads/main" });
+    defer f.s.unregister(main);
+    // A last commit a day ahead of the clock: neither save's clock reading is past it, as when
+    // both land in one millisecond, so only the order of the commits can rank them.
+    f.s.last_created_ms = Io.Clock.real.now(f.s.io).toMilliseconds() + std.time.ms_per_day;
+
+    try testing.expectEqual(@as(u16, 200), try f.save("tok-main", "deps-linux-b", "first archive"));
+    try testing.expectEqual(@as(u16, 200), try f.save("tok-main", "deps-linux-a", "second archive"));
+    const newest = (try f.restore("tok-main", "deps-linux-", "v1")).?;
+    try testing.expectEqualStrings("deps-linux-a", newest.key);
+    try testing.expectEqualStrings("second archive", newest.content);
 }
