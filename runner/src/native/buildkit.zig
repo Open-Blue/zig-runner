@@ -959,6 +959,8 @@ fn timestamp(a: Allocator, ns: i128) ![]const u8 {
 /// One `/grpc` connection: its calls, each on a thread of its own.
 const Calls = struct {
     s: *Server,
+    /// The provenance environment of the builder the connection is to (`serveExecStream`).
+    env: []const u8 = "",
     mu: std.Io.Mutex = .init,
     threads: std.ArrayList(std.Thread) = .empty,
     iface: h2.Conn.OnStream = .{ .onFn = onStream },
@@ -966,7 +968,7 @@ const Calls = struct {
     fn onStream(on: *h2.Conn.OnStream, st: *h2.Stream) void {
         const calls: *Calls = @fieldParentPtr("iface", on);
         st.conn.acquireUser();
-        const t = std.Thread.spawn(.{}, serveCall, .{ calls.s, st }) catch {
+        const t = std.Thread.spawn(.{}, serveCall, .{ calls.s, st, calls.env }) catch {
             st.release();
             st.conn.releaseUser();
             return;
@@ -979,14 +981,14 @@ const Calls = struct {
 
 /// `/grpc`, upgraded: BuildKit's services served on `fd` until the CLI goes or the job ends.
 pub fn serveGrpc(s: *Server, fd: linux.fd_t, initial: []const u8) void {
-    serveOn(s, fd, initial, false);
+    serveOn(s, fd, initial, false, "");
 }
 
 /// `buildctl dial-stdio` in the docker-container driver's builder (`api_buildx.zig`): the same
 /// services, on an exec's hijacked connection. The client's bytes come raw, as an exec's stdin;
 /// the runner's go as its stdout does, in Docker's multiplexed frames.
-pub fn serveExecStream(s: *Server, fd: linux.fd_t, initial: []const u8) void {
-    serveOn(s, fd, initial, true);
+pub fn serveExecStream(s: *Server, fd: linux.fd_t, initial: []const u8, env: []const u8) void {
+    serveOn(s, fd, initial, true, env);
 }
 
 /// What the connection writes, each write one frame of stream 1 (stdout): an 8-byte head (the
@@ -1008,10 +1010,12 @@ const Framed = struct {
     }
 };
 
-fn serveOn(s: *Server, fd: linux.fd_t, initial: []const u8, framed: bool) void {
+/// `env`: what the builds' provenance adds to its environment (`Provenance.env`), a JSON object
+/// or "".
+fn serveOn(s: *Server, fd: linux.fd_t, initial: []const u8, framed: bool, env: []const u8) void {
     var end: h2.Fd = .{ .fd = fd, .wake_fd = s.wake_fd, .write_ms = s.cfg.limits.write_ms };
     var frames: Framed = .{ .end = &end };
-    var calls: Calls = .{ .s = s };
+    var calls: Calls = .{ .s = s, .env = env };
     var conn: h2.Conn = .init(s.gpa, s.io, .server, if (framed) &frames.iface else end.sink());
     conn.on_stream = &calls.iface;
     conn.start() catch return;
@@ -1029,6 +1033,8 @@ const Call = struct {
     st: *h2.Stream,
     a: Allocator,
     reply: h2.Reply,
+    /// Its connection's builder's provenance environment (`Calls.env`).
+    env: []const u8 = "",
 
     fn header(c: *Call, name: []const u8) []const u8 {
         return h2.field(c.st.headers orelse &.{}, name) orelse "";
@@ -1058,14 +1064,14 @@ const Call = struct {
     }
 };
 
-fn serveCall(s: *Server, st: *h2.Stream) void {
+fn serveCall(s: *Server, st: *h2.Stream, env: []const u8) void {
     // Read before `release`, which may free the stream.
     const conn = st.conn;
     defer conn.releaseUser();
     defer st.release();
     var arena: std.heap.ArenaAllocator = .init(s.gpa);
     defer arena.deinit();
-    var c: Call = .{ .s = s, .st = st, .a = arena.allocator(), .reply = .{ .s = st } };
+    var c: Call = .{ .s = s, .st = st, .a = arena.allocator(), .reply = .{ .s = st }, .env = env };
     const path = c.header(":path");
     dispatch(&c, path) catch |e| switch (e) {
         // The client went, or the job's end canceled it: no one to tell.
@@ -1559,6 +1565,7 @@ fn solve(c: *Call) !void {
         },
         else => return e,
     };
+    if (prov) |*p| p.env = try ba.dupe(u8, c.env);
     if (prov != null and (parsed.exporter == .oci or parsed.exporter == .docker)) {
         if (!prov.?.inline_only) {
             refusedBuild(s, b.ref);
@@ -2473,6 +2480,10 @@ const Provenance = struct {
     /// Only on an image pushed or kept (`inline-only=true`, buildx's with `--load`): a layout
     /// goes without it.
     inline_only: bool = false,
+    /// The builder's provenance environment (`api_buildx.Config.provenance_env`: buildx's GitHub
+    /// Actions context), a JSON object whose members BuildKit puts beside `platform` in a SLSA
+    /// v0.2 `invocation.environment`; "" for none.
+    env: []const u8 = "",
 };
 
 /// The build's `attest:provenance` (null when it asks for none), or what of it is not served.
@@ -2619,6 +2630,18 @@ fn predicateOf(a: Allocator, s: *Server, b: *Build, p: Provenance, img: docker_i
     try js.beginObject();
     try js.objectField("platform");
     try js.write(try std.fmt.allocPrint(a, "linux/{s}", .{archName()}));
+    // The builder's own, as BuildKit adds its `provenance.d` (which may not say `platform`:
+    // `api_buildx.readConfig` refused that).
+    if (p.env.len > 0) {
+        const env = try std.json.parseFromSliceLeaky(std.json.Value, a, p.env, .{});
+        if (env == .object) {
+            var it = env.object.iterator();
+            while (it.next()) |kv| if (!std.mem.eql(u8, kv.key_ptr.*, "platform")) {
+                try js.objectField(kv.key_ptr.*);
+                try js.write(kv.value_ptr.*);
+            };
+        }
+    }
     try js.endObject();
     try js.endObject();
     try js.objectField("metadata");
@@ -2987,6 +3010,10 @@ const FakeCli = struct {
     tunnel_fd: linux.fd_t = -1,
     pumps: [2]std.Thread = undefined,
     files: *Files,
+    /// The runner's end of a connection it serves as a builder's `dial-stdio` stream would be
+    /// served, with its provenance environment (`startDirect`), and the thread serving it.
+    direct_fd: linux.fd_t = -1,
+    direct: ?std.Thread = null,
     served: std.ArrayList(std.Thread) = .empty,
     mu: std.Io.Mutex = .init,
     on_session: h2.Conn.OnStream = .{ .onFn = onSessionStream },
@@ -3063,6 +3090,26 @@ const FakeCli = struct {
     /// threads between the call and a socket pair.
     fn startTunnelled(cli: *FakeCli, path: []const u8, methods: []const []const u8) !void {
         try cli.startGrpc(path);
+        try cli.openTunnel(methods);
+    }
+
+    /// `startTunnelled`, its gRPC connection served by `serveOn` with `env`, as a builder's
+    /// `dial-stdio` is (less Docker's stdout frames, which `docker_api`'s tests read).
+    fn startDirect(cli: *FakeCli, s: *Server, env: []const u8, methods: []const []const u8) !void {
+        var pair: [2]i32 = undefined;
+        if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)) != .SUCCESS) return error.TestUnexpectedResult;
+        cli.direct_fd = pair[1];
+        cli.direct = try std.Thread.spawn(.{}, serveOn, .{ s, pair[1], @as([]const u8, ""), false, env });
+        cli.grpc_fd = pair[0];
+        cli.grpc_end = .{ .fd = pair[0] };
+        cli.grpc = .init(testing.allocator, testing.io, .client, cli.grpc_end.sink());
+        cli.grpc.limits.wait_ms = 1000;
+        try cli.grpc.start();
+        cli.threads[0] = try std.Thread.spawn(.{}, h2.Conn.run, .{ &cli.grpc, &cli.grpc_end, @as([]const u8, "") });
+        try cli.openTunnel(methods);
+    }
+
+    fn openTunnel(cli: *FakeCli, methods: []const []const u8) !void {
         var extra: std.ArrayList(h2.Header) = .empty;
         defer extra.deinit(testing.allocator);
         try extra.append(testing.allocator, .{ .name = "x-docker-expose-session-uuid", .value = "sess-1" });
@@ -3166,6 +3213,10 @@ const FakeCli = struct {
         cli.session.deinit();
         _ = linux.close(cli.grpc_fd);
         _ = linux.close(cli.session_fd);
+        if (cli.direct) |t| {
+            t.join();
+            _ = linux.close(cli.direct_fd);
+        }
     }
 
     const Answer = struct { messages: []const []const u8, status: h2.Status, message: []const u8 };
@@ -4123,6 +4174,63 @@ test "buildkit: the docker-container driver's session, tunnelled in Control/Sess
     try testing.expectEqual(h2.Status.ok, pushed.solved.status);
     try testing.expectEqualStrings("ci-user", fr.user);
     cli.stop();
+    _ = s.stop();
+    stopped = true;
+}
+
+test "buildkit: a builder's provenance environment (buildx's GitHub Actions context) is in its builds' provenance, and in no other" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fb: FakeBuilder = .{};
+    defer fb.arena.deinit();
+    var fr: FakeRunner = .{};
+    defer fr.arena.deinit();
+    const s = try testServer(&fb, &fr, &tmp);
+    var stopped = false;
+    defer if (!stopped) {
+        _ = s.stop();
+    };
+    var files: FakeCli.Files = .{
+        .dockerfile = "FROM alpine:3.22\nCOPY app /app\n",
+        .context = &.{ .{ .path = "app", .body = null }, .{ .path = "app/hello.txt", .body = "hi" } },
+    };
+    defer {
+        for (files.excludes.items) |x| testing.allocator.free(x);
+        files.excludes.deinit(testing.allocator);
+    }
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const methods: []const []const u8 = &.{ "/moby.filesync.v1.FileSync/DiffCopy", "/moby.filesync.v1.Auth/Credentials" };
+    const attrs = [_][2][]const u8{
+        .{ "filename", "Dockerfile" },
+        .{ "attest:provenance", "mode=min,inline-only=true,builder-id=https://example.com/run/1" },
+    };
+    const Env = struct { platform: []const u8, github_repository: ?[]const u8 = null, github_event_name: ?[]const u8 = null };
+    const P = struct { invocation: struct { environment: Env } };
+    {
+        var cli: FakeCli = .{ .files = &files };
+        try cli.startDirect(s, "{\"github_event_name\":\"push\",\"github_repository\":\"o/r\"}", methods);
+        defer cli.stop();
+        const built = try runBuild(&cli, a, "ref-gha", &attrs, &.{.{ "name", "app:gha" }});
+        try testing.expectEqual(h2.Status.ok, built.solved.status);
+        const img = try s.images.inspect(a, "app:gha");
+        const p = try std.json.parseFromSliceLeaky(P, a, img.image.provenance.?, .{ .ignore_unknown_fields = true });
+        try testing.expectEqualStrings("o/r", p.invocation.environment.github_repository.?);
+        try testing.expectEqualStrings("push", p.invocation.environment.github_event_name.?);
+        try testing.expect(std.mem.startsWith(u8, p.invocation.environment.platform, "linux/"));
+    }
+    // A connection with none (the docker driver's /grpc): only the platform, as before.
+    {
+        var cli: FakeCli = .{ .files = &files };
+        try cli.startTunnelled(s.path, methods);
+        defer cli.stop();
+        const built = try runBuild(&cli, a, "ref-plain", &attrs, &.{.{ "name", "app:plain" }});
+        try testing.expectEqual(h2.Status.ok, built.solved.status);
+        const img = try s.images.inspect(a, "app:plain");
+        const p = try std.json.parseFromSliceLeaky(P, a, img.image.provenance.?, .{ .ignore_unknown_fields = true });
+        try testing.expect(p.invocation.environment.github_repository == null);
+    }
     _ = s.stop();
     stopped = true;
 }

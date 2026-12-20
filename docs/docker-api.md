@@ -523,7 +523,10 @@ session without its uuid header gets a 400.
   an SLSA v0.2 predicate with the builder id, `buildType` `https://mobyproject.org/buildkit@v1`,
   the materials (each base image's `pkg:docker/...` purl and its digest), the invocation (the
   Dockerfile's name, the frontend, `build-arg:*`, `label:*`, `target`, the platform) and the
-  build's id and times. Build args appear in it, as they do in Docker's; a secret's value never
+  build's id and times. On the docker-container driver, the builder's provenance environment
+  (`/etc/buildkit/provenance.d/*.json`: buildx writes `github_actions_context.json` there in a
+  GitHub Actions job, the event, actor, repository and run) is in `invocation.environment`
+  beside the platform, as BuildKit adds it. Build args appear in it, as they do in Docker's; a secret's value never
   does (`mode=max` lists the secrets' ids, as Docker's does). A test compares it, field for
   field, with the real daemon's for the same build
   (`testdata/buildkit/provenance-docker-29.1.3.json`).
@@ -706,7 +709,7 @@ containers.
 | `GET /images/moby/buildkit:<tag>/json` after that pull | an image of no layers, labelled as the builder is, with an ID of its name's and no `Descriptor` (as Docker's classic store has none, so buildx 0.36 and later, which inspect it before they make the builder, verify nothing); before the pull, `404` |
 | the GPU probe's create and start | `201`, then Docker's own `500 could not select device driver "" with capabilities: [[gpu]]`, as on a machine with no GPU |
 | `POST /containers/create?name=buildx_buildkit_*` | `201`, recorded, if it is what buildx sends: image `moby/buildkit`, its own state volume at `/var/lib/buildkit`, a privileged bridge or host network, the restart policy, buildkitd flags that only allow entitlements or ask for debug; anything else (binds, devices, env, limits, other mounts or flags) `501` naming it |
-| `PUT /containers/<builder>/archive?path=/etc` | `200` for a config that sets nothing (directories, blank or comment-only files, as buildx copies with no config given); a setting is `501` naming its file (`buildkitd-config`, `buildkitd-config-inline`) |
+| `PUT /containers/<builder>/archive?path=/etc` | `200` for a config that changes nothing about the build: directories, blank or comment-only files (as buildx copies with no config given), a `buildkitd.toml` with only `debug`, `trace`, `[log]`'s `format` and `level` and the default `provenanceEnvDir`, and `buildkit/provenance.d/*.json` (JSON objects, kept for the builder's provenance). Any other setting is `501` naming it and its file (`registry."docker.io".mirrors`, `worker.oci.max-parallelism`: `buildkitd-config`, `buildkitd-config-inline`), as is any other file |
 | `start`, `stop`, `GET .../json`, `DELETE` | as Docker's, the inspect's state its own; a label (`org.zig-runner.stand-in`) says no container runs |
 | `POST /containers/<builder>/exec`, `/exec/<id>/start`, `/exec/<id>/json` | `buildctl debug workers`: one worker, this machine's platform; `buildctl dial-stdio`: the hijacked connection served as `/grpc` is, its output in Docker's multiplexed frames; any other command `501` |
 | `Control/Session` (inside dial-stdio) | the session's HTTP/2, carried in the call's `BytesMessage`s to the same session server `/session` has |
@@ -723,7 +726,7 @@ containers.
 - **A refused build ends at once.** buildx runs a build's gateway beside its `Control/Solve`;
   when the Solve is refused, the gateway's waiting calls are answered `NotFound` at once.
 
-**Not covered by 5b:** a builder's BuildKit config with settings, a custom BuildKit image or flags,
+**Not covered by 5b:** a builder's BuildKit config with settings beyond the log's, a custom BuildKit image or flags,
 `docker ps` listing the builder (it is not a container of the job's), `docker buildx du` and
 `prune`, `--output type=oci,dest=...` and `type=docker,dest=...` were not tried against real buildx
 (they go the same way as `--load`, the tar written by the CLI), `docker load` of any tar but a

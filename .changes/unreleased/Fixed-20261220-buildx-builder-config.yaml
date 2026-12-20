@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'setup-buildx-action''s builder is made again in a GitHub Actions job: buildx''s docker-container driver copies `/etc/buildkit/provenance.d/github_actions_context.json` (the event, actor, repository and run) into its builder, which the native Docker API refused as a BuildKit config. That file is now taken and its context is in the builder''s builds'' provenance (`invocation.environment`), as BuildKit adds it; a `buildkitd.toml` with only `debug`, `trace` or the log''s format and level is taken too. A setting the runner''s BuildKit would not honour (registry mirrors, insecure registries, workers) is still refused, now naming the setting, such as `registry."docker.io".mirrors`.'
+time: 2026-12-20T10:30:00.000000-05:00

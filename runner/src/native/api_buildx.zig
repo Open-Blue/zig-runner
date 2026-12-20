@@ -61,6 +61,17 @@ pub const Builder = struct {
     started_ms: i64 = 0,
     finished_ms: i64 = 0,
     running: bool = false,
+    /// What its config's `provenance.d` adds to its builds' provenance (`Config`), one JSON
+    /// object; empty for nothing. The server's allocator's (`setProvenanceEnv`).
+    provenance_env: []u8 = &.{},
+
+    /// Its stand locked: its provenance environment is now a copy of `env`
+    /// (`Config.provenance_env`).
+    pub fn setProvenanceEnv(b: *Builder, gpa: Allocator, env: []const u8) !void {
+        const copy = try gpa.dupe(u8, env);
+        gpa.free(b.provenance_env);
+        b.provenance_env = copy;
+    }
 
     pub fn name(b: *const Builder) []const u8 {
         return b.name_buf[0..b.name_len];
@@ -140,8 +151,16 @@ pub const Stand = struct {
         return b;
     }
 
+    /// What the builders hold of `gpa`'s, freed as the job's API stops.
+    pub fn deinit(st: *Stand, gpa: Allocator) void {
+        for (st.builders[0..st.n_builders]) |*b| gpa.free(b.provenance_env);
+        st.n_builders = 0;
+    }
+
     /// Locked: the builder goes, its volume stays until it is removed too.
-    pub fn remove(st: *Stand, b: *Builder) void {
+    pub fn remove(st: *Stand, gpa: Allocator, b: *Builder) void {
+        gpa.free(b.provenance_env);
+        b.provenance_env = &.{};
         if (b.volume_len > 0) for (&st.volumes, &st.volume_lens) |*v, *len| if (len.* == 0) {
             @memcpy(v[0..b.volume_len], b.volume());
             len.* = b.volume_len;
@@ -396,7 +415,7 @@ fn isProbe(c: std.json.ObjectMap, hc: std.json.ObjectMap) bool {
 /// `buildkitd`'s flags (`--buildkitd-flags`, setup-buildx-action's `buildkitd-flags`): the
 /// entitlements, which only allow what a build may then ask for (and the runner refuses
 /// `--allow` in a build), `--debug`, and the config file buildx copies (checked by
-/// `configRefusal`) are served; any other is refused.
+/// `readConfig`) are served; any other is refused.
 fn flagsRefused(a: Allocator, cmd: ?std.json.Value) !?[]const u8 {
     const v = cmd orelse return null;
     if (v != .array) return null;
@@ -426,39 +445,128 @@ fn flagsRefused(a: Allocator, cmd: ?std.json.Value) !?[]const u8 {
     return null;
 }
 
+/// The archive buildx copies to `/etc` of its builder before its start, as read
+/// (`readConfig`): why it is not served, or what of it the builds take.
+pub const Config = struct {
+    refused: ?[]const u8 = null,
+    /// Its `buildkit/provenance.d/*.json`, BuildKit's provenance environment
+    /// (`provenanceEnvDir`): buildx's docker-container driver writes
+    /// `github_actions_context.json` there in a GitHub Actions job (the event, the actor, the
+    /// repository, the run), which BuildKit adds to each build's provenance. The files' objects
+    /// merged in name order, as BuildKit merges them, one JSON object; "" for none.
+    provenance_env: []const u8 = "",
+};
+
+/// The keys BuildKit's own provenance writes beside the environment, which it refuses in one.
+const builtin_provenance_keys = [_][]const u8{ "buildConfig", "builderPlatform", "platform" };
+
 /// The archive buildx copies to `/etc` of its builder before its start: its BuildKit config
 /// (`buildkit/buildkitd.toml`, from `--buildkitd-config` or setup-buildx-action's
-/// `buildkitd-config-inline`), and the certificates it names. Served when it sets nothing: only
-/// directories and files with nothing but blank lines and comments, as buildx copies with no config
-/// given. Otherwise why not: the settings would be the builder's, which the runner's BuildKit does
-/// not take.
-pub fn configRefusal(a: Allocator, tar: []const u8) !?[]const u8 {
+/// `buildkitd-config-inline`), the certificates it names, and the provenance environment
+/// (`buildkit/provenance.d`, above). Served: a config with nothing the runner's BuildKit would
+/// do otherwise (`tomlRefusal`), and the provenance environment, which its provenance carries.
+/// Anything else is refused by name: the settings would be the builder's, which the runner's
+/// BuildKit does not take.
+pub fn readConfig(a: Allocator, tar: []const u8) !Config {
     var off: usize = 0;
     var long_name: ?[]const u8 = null;
+    const Env = struct { name: []const u8, body: []const u8 };
+    var envs: std.ArrayList(Env) = .empty;
     while (off + 512 <= tar.len) {
         const h = tar[off..][0..512];
-        if (std.mem.allEqual(u8, h, 0)) return null;
-        const size = octal(h[124..136]) orelse return "a builder's config archive that is not a tar";
+        if (std.mem.allEqual(u8, h, 0)) break;
+        const size = octal(h[124..136]) orelse return .{ .refused = "a builder's config archive that is not a tar" };
         const body_end = off + 512 + size;
-        if (body_end > tar.len) return "a builder's config archive cut short";
+        if (body_end > tar.len) return .{ .refused = "a builder's config archive cut short" };
         const body = tar[off + 512 .. body_end];
         const kind = h[156];
-        const name = long_name orelse std.mem.sliceTo(h[0..100], 0);
+        const raw_name = long_name orelse std.mem.sliceTo(h[0..100], 0);
+        const name = std.mem.trimStart(u8, std.mem.trimStart(u8, raw_name, "."), "/");
         long_name = null;
         switch (kind) {
             '5' => {},
-            '0', 0 => if (!blank(body)) return try std.fmt.allocPrint(a, "a BuildKit config for the builder " ++
-                "(/etc/{s}: buildkitd-config, buildkitd-config-inline): its BuildKit is the runner's own, " ++
-                "which takes no settings", .{try clean(a, name)}),
+            '0', 0 => if (std.mem.cutPrefix(u8, name, "buildkit/provenance.d/")) |file| {
+                // BuildKit reads the directory's own `.json` files, and nothing else of it.
+                if (std.mem.indexOfScalar(u8, file, '/') == null and std.mem.endsWith(u8, file, ".json"))
+                    try envs.append(a, .{ .name = file, .body = body });
+            } else if (std.mem.eql(u8, name, "buildkit/buildkitd.toml")) {
+                if (try tomlRefusal(a, body)) |why| return .{ .refused = why };
+            } else if (!blank(body)) return .{ .refused = try std.fmt.allocPrint(a, "a file for the builder " ++
+                "(/etc/{s}): its BuildKit is the runner's own, which takes no files of its config", .{try clean(a, name)}) },
             'L' => long_name = std.mem.sliceTo(body, 0),
             'x', 'g' => {},
-            else => return try std.fmt.allocPrint(a, "a builder's config archive with /etc/{s}, which is " ++
-                "neither a file nor a directory", .{try clean(a, name)}),
+            else => return .{ .refused = try std.fmt.allocPrint(a, "a builder's config archive with /etc/{s}, which is " ++
+                "neither a file nor a directory", .{try clean(a, name)}) },
         }
         off += 512 + std.mem.alignForward(usize, size, 512);
     }
     // Docker takes a tar that ends without its two zero blocks.
+    if (envs.items.len == 0) return .{};
+    std.mem.sortUnstable(Env, envs.items, {}, struct {
+        fn less(_: void, x: Env, y: Env) bool {
+            return std.mem.lessThan(u8, x.name, y.name);
+        }
+    }.less);
+    var merged: std.json.ObjectMap = .empty;
+    for (envs.items) |e| {
+        const v = std.json.parseFromSliceLeaky(std.json.Value, a, e.body, .{}) catch null;
+        if (v == null or v.? != .object) return .{ .refused = try std.fmt.allocPrint(a, "the builder's provenance " ++
+            "environment /etc/buildkit/provenance.d/{s}, which is not a JSON object", .{try clean(a, e.name)}) };
+        var it = v.?.object.iterator();
+        while (it.next()) |kv| {
+            for (builtin_provenance_keys) |k| if (std.mem.eql(u8, kv.key_ptr.*, k))
+                return .{ .refused = try std.fmt.allocPrint(a, "the key {s} in the builder's provenance environment " ++
+                    "(/etc/buildkit/provenance.d/{s}): BuildKit's own provenance writes it", .{ k, try clean(a, e.name) }) };
+            try merged.put(a, kv.key_ptr.*, kv.value_ptr.*);
+        }
+    }
+    return .{ .provenance_env = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = merged }, .{}) };
+}
+
+/// A `buildkitd.toml`'s first setting that the runner's BuildKit would not honour as BuildKit
+/// does, named (`registry."docker.io".mirrors`, `worker.oci.gc`); null when it has none. Served:
+/// the log's (`debug`, `trace`, `[log]`'s `format` and `level`), which change what is said, not
+/// what is built, and `provenanceEnvDir` where buildx puts it.
+fn tomlRefusal(a: Allocator, text: []const u8) !?[]const u8 {
+    var table: []const u8 = "";
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (line[0] == '[') {
+            const end = std.mem.lastIndexOfScalar(u8, line, ']') orelse return try settingRefused(a, line);
+            table = std.mem.trim(u8, line[0 .. end + 1], "[] \t");
+            continue;
+        }
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse return try settingRefused(a, line);
+        const key = std.mem.trim(u8, line[0..eq], " \t");
+        const value = tomlValue(line[eq + 1 ..]);
+        const setting = if (table.len > 0) try std.fmt.allocPrint(a, "{s}.{s}", .{ table, key }) else key;
+        const served = if (std.mem.eql(u8, setting, "debug") or std.mem.eql(u8, setting, "trace"))
+            std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "false")
+        else if (std.mem.eql(u8, setting, "log.format") or std.mem.eql(u8, setting, "log.level"))
+            value.len >= 2 and value[0] == '"' and value[value.len - 1] == '"'
+        else if (std.mem.eql(u8, setting, "provenanceEnvDir"))
+            std.mem.eql(u8, value, "\"/etc/buildkit/provenance.d\"") or std.mem.eql(u8, value, "\"/etc/buildkit/provenance.d/\"")
+        else
+            false;
+        if (!served) return try settingRefused(a, setting);
+    }
     return null;
+}
+
+/// A TOML value as written, less a comment after it.
+fn tomlValue(text: []const u8) []const u8 {
+    const t = std.mem.trim(u8, text, " \t");
+    if (t.len > 0 and t[0] == '"') return t;
+    const hash = std.mem.indexOfScalar(u8, t, '#') orelse t.len;
+    return std.mem.trim(u8, t[0..hash], " \t");
+}
+
+fn settingRefused(a: Allocator, setting: []const u8) ![]const u8 {
+    return try std.fmt.allocPrint(a, "the BuildKit config setting {s} for the builder (/etc/buildkit/buildkitd.toml: " ++
+        "buildkitd-config, buildkitd-config-inline): its BuildKit is the runner's own, which takes only debug, trace, " ++
+        "log.format, log.level and provenanceEnvDir as buildx sets it", .{try clean(a, setting)});
 }
 
 fn octal(field: []const u8) ?usize {
@@ -756,27 +864,78 @@ fn tarOf(a: Allocator, files: []const struct { name: []const u8, body: ?[]const 
     return out.items;
 }
 
-test "api_buildx: a builder's config is served when it sets nothing, and refused naming its file when it does" {
+test "api_buildx: a builder's config is served when it sets nothing the build would do otherwise, and refused naming the setting when it does" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     // buildx's own with no config given: an empty archive.
-    try testing.expect((try configRefusal(a, &@as([1024]u8, @splat(0)))) == null);
-    try testing.expect((try configRefusal(a, try tarOf(a, &.{
+    const none = try readConfig(a, &@as([1024]u8, @splat(0)));
+    try testing.expect(none.refused == null);
+    try testing.expectEqualStrings("", none.provenance_env);
+    // Comments, and the log's settings, change nothing about what is built.
+    const quiet = try readConfig(a, try tarOf(a, &.{
         .{ .name = "buildkit", .body = null },
-        .{ .name = "buildkit/buildkitd.toml", .body = "# nothing\n\n" },
-    }))) == null);
-    const why = (try configRefusal(a, try tarOf(a, &.{
-        .{ .name = "buildkit", .body = null },
-        .{ .name = "buildkit/buildkitd.toml", .body = "[registry.\"docker.io\"]\n  mirrors = [\"mirror.gcr.io\"]\n" },
-    }))).?;
-    try testing.expect(std.mem.indexOf(u8, why, "/etc/buildkit/buildkitd.toml") != null);
+        .{ .name = "buildkit/buildkitd.toml", .body = "# nothing\n\ndebug = true\ntrace = false # loud\n" ++
+            "provenanceEnvDir = \"/etc/buildkit/provenance.d\"\n[log]\n  format = \"json\"\n  level = \"debug\"\n" },
+    }));
+    try testing.expect(quiet.refused == null);
+    // Settings the runner's BuildKit would not honour: refused, naming the setting and the file.
+    for ([_][2][]const u8{
+        .{ "[registry.\"docker.io\"]\n  mirrors = [\"mirror.gcr.io\"]\n", "setting registry.\"docker.io\".mirrors " },
+        .{ "[registry.\"r.example.com:5000\"]\nhttp = true\ninsecure = true\n", "setting registry.\"r.example.com:5000\".http " },
+        .{ "[worker.oci]\n  max-parallelism = 4\n", "setting worker.oci.max-parallelism " },
+        .{ "[[worker.oci.gcpolicy]]\nkeepBytes = 1\n", "setting worker.oci.gcpolicy.keepBytes " },
+        .{ "debug = true\nprovenanceEnvDir = \"/elsewhere\"\n", "setting provenanceEnvDir " },
+        .{ "[log]\nlevel = debug\n", "setting log.level " },
+        .{ "insecure-entitlements = [ \"network.host\" ]\n", "setting insecure-entitlements " },
+        .{ "not toml\n", "setting not toml " },
+    }) |c| {
+        const why = (try readConfig(a, try tarOf(a, &.{.{ .name = "buildkit/buildkitd.toml", .body = c[0] }}))).refused orelse {
+            std.debug.print("served: {s}\n", .{c[0]});
+            return error.TestUnexpectedResult;
+        };
+        try testing.expect(std.mem.indexOf(u8, why, c[1]) != null);
+        try testing.expect(std.mem.indexOf(u8, why, "/etc/buildkit/buildkitd.toml") != null);
+    }
+    // Any other file (a certificate a registry setting would name): refused, naming it.
+    const cert = (try readConfig(a, try tarOf(a, &.{.{ .name = "buildkit/certs/r/ca.pem", .body = "-----BEGIN" }}))).refused.?;
+    try testing.expect(std.mem.indexOf(u8, cert, "/etc/buildkit/certs/r/ca.pem") != null);
     // A file that is neither: refused, naming it.
     var link: [1024]u8 = @splat(0);
     @memcpy(link[0..4], "evil");
     _ = try std.fmt.bufPrint(link[124..135], "{o:0>11}", .{0});
     link[156] = '2';
-    try testing.expect(std.mem.indexOf(u8, (try configRefusal(a, &link)).?, "/etc/evil") != null);
+    try testing.expect(std.mem.indexOf(u8, (try readConfig(a, &link)).refused.?, "/etc/evil") != null);
+}
+
+test "api_buildx: a builder's provenance environment (buildx's GitHub Actions context) is served, merged as BuildKit merges it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // What setup-buildx-action's buildx copies in a GitHub Actions job, cut short.
+    const gha = "{\"github_event_name\":\"push\",\"github_event_payload\":{\"ref\":\"refs/heads/main\"}," ++
+        "\"github_repository\":\"o/r\",\"github_run_id\":\"7\",\"github_server_url\":\"https://github.com\"}";
+    const got = try readConfig(a, try tarOf(a, &.{
+        .{ .name = "buildkit", .body = null },
+        .{ .name = "buildkit/provenance.d", .body = null },
+        .{ .name = "buildkit/provenance.d/github_actions_context.json", .body = gha },
+        // Later by name wins, key by key; what is not a `.json` of the directory is not read.
+        .{ .name = "buildkit/provenance.d/zz.json", .body = "{\"github_run_id\":\"8\",\"extra\":[1,2]}" },
+        .{ .name = "buildkit/provenance.d/notes.txt", .body = "not read" },
+        .{ .name = "buildkit/provenance.d/sub/x.json", .body = "not read" },
+    }));
+    try testing.expect(got.refused == null);
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, got.provenance_env, .{});
+    try testing.expectEqualStrings("push", v.object.get("github_event_name").?.string);
+    try testing.expectEqualStrings("refs/heads/main", v.object.get("github_event_payload").?.object.get("ref").?.string);
+    try testing.expectEqualStrings("8", v.object.get("github_run_id").?.string);
+    try testing.expectEqual(@as(usize, 2), v.object.get("extra").?.array.items.len);
+    try testing.expectEqual(@as(usize, 6), v.object.count());
+    // What BuildKit refuses there, it is refused: not an object, or a key of its own provenance.
+    const bad = (try readConfig(a, try tarOf(a, &.{.{ .name = "buildkit/provenance.d/x.json", .body = "[1]" }}))).refused.?;
+    try testing.expect(std.mem.indexOf(u8, bad, "/etc/buildkit/provenance.d/x.json, which is not a JSON object") != null);
+    const builtin = (try readConfig(a, try tarOf(a, &.{.{ .name = "buildkit/provenance.d/x.json", .body = "{\"platform\":\"x\"}" }}))).refused.?;
+    try testing.expect(std.mem.indexOf(u8, builtin, "the key platform") != null);
 }
 
 test "api_buildx: an exec in the builder is buildx's two buildctl commands, or refused naming what it runs" {
@@ -802,7 +961,7 @@ test "api_buildx: builders by name or ID, their volumes kept past them until rem
     try st.addExec(.{ .id = @splat('e'), .builder = id, .command = .workers });
     try testing.expect(st.findExec(&@as(Id, @splat('e'))) != null);
     try testing.expectEqual(.in_use, st.removeVolume("buildx_buildkit_x0_state"));
-    st.remove(b);
+    st.remove(testing.allocator, b);
     try testing.expect(st.findExec(&@as(Id, @splat('e'))) == null);
     try testing.expectEqual(.removed, st.removeVolume("buildx_buildkit_x0_state"));
     try testing.expectEqual(.none, st.removeVolume("buildx_buildkit_x0_state"));

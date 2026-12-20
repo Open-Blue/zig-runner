@@ -470,6 +470,7 @@ pub const Server = struct {
         s.containers.deinit();
         s.images.deinit();
         s.buildkit.deinit(gpa);
+        s.builders.deinit(gpa);
         gpa.destroy(s);
         return st;
     }
@@ -2568,7 +2569,7 @@ fn removeBuilder(a: Allocator, s: *Server, name: []const u8, query: []const u8) 
     const b = st.find(name) orelse return noSuchContainer(a, name);
     if (b.running and !force) return failure(a, 409, try std.fmt.allocPrint(a, "cannot remove container \"/{s}\": " ++
         "container is running: stop the container before removing or force remove", .{b.name()}));
-    st.remove(b);
+    st.remove(s.gpa, b);
     return empty_answer;
 }
 
@@ -2682,6 +2683,14 @@ fn serveExecStart(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Han
     e.state = .running;
     const command = e.command;
     const id = e.id;
+    // Its builder's provenance environment, for the builds of its stream (`readConfig`).
+    const env: []const u8 = if (command == .dial_stdio) if (st.find(&e.builder)) |b|
+        a.dupe(u8, b.provenance_env) catch {
+            st.unlock(s.io);
+            return finishWith(s, fd, a, req, Answer.oom, true);
+        }
+    else
+        "" else "";
     st.unlock(s.io);
     defer {
         st.lock(s.io);
@@ -2708,12 +2717,13 @@ fn serveExecStart(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Han
             sendAll(s, fd, &head, s.cfg.limits.write_ms) catch return;
             sendAll(s, fd, text, s.cfg.limits.write_ms) catch return;
         },
-        .dial_stdio => buildkit.serveExecStream(s, fd, src.buf[src.head..src.tail]),
+        .dial_stdio => buildkit.serveExecStream(s, fd, src.buf[src.head..src.tail], env),
     }
 }
 
 /// `PUT /containers/{builder}/archive?path=/etc`: buildx's copy of the builder's BuildKit config,
-/// taken when it sets nothing (`api_buildx.configRefusal`).
+/// taken when it sets nothing the build would do otherwise, its provenance environment kept for
+/// the builder's builds (`api_buildx.readConfig`).
 fn serveArchive(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff, prefix: []const u8) void {
     const at = (queryParam(a, h.query, "path") catch null) orelse "";
     if (!std.mem.eql(u8, at, "/etc") and !std.mem.eql(u8, at, "/etc/"))
@@ -2785,14 +2795,16 @@ fn loadOf(s: *Server, a: Allocator, scan: *const api_buildx.TarScan) !Answer {
 }
 
 fn archiveTo(a: Allocator, s: *Server, name: []const u8, tar: []const u8) !Answer {
+    const config = try api_buildx.readConfig(a, tar);
+    if (config.refused) |why|
+        return failure(a, 501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: {s}", .{why}));
     {
         const st = &s.builders;
         st.lock(s.io);
         defer st.unlock(s.io);
-        if (st.find(name) == null) return noSuchContainer(a, name);
+        const b = st.find(name) orelse return noSuchContainer(a, name);
+        try b.setProvenanceEnv(s.gpa, config.provenance_env);
     }
-    if (try api_buildx.configRefusal(a, tar)) |why|
-        return failure(a, 501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: {s}", .{why}));
     return .{ .status = 200, .body = "", .content_type = "text/plain; charset=utf-8" };
 }
 
@@ -4312,17 +4324,34 @@ test "docker api: buildx's docker-container builder, as buildx 0.30 made it: pro
     try testing.expectEqual(@as(u16, 201), made.status);
     const id = try idOf(a, made.body);
     try testing.expectEqual(@as(u16, 409), (try createWith(f.path, a, "?name=buildx_buildkit_zrcap0", api_buildx.captured_builder)).status);
-    // Its config: buildx's empty archive taken, one with settings refused naming the file.
+    // Its config: buildx's empty archive taken, one with settings refused naming the setting.
     const empty: [1024]u8 = @splat(0);
     try testing.expectEqual(@as(u16, 200), (try send(f.path, a, "PUT", b ++ "/archive?noOverwriteDirNonDir=true&path=%2Fetc", &empty)).status);
+    const mirrors = "[registry.\"docker.io\"]\nmirrors = [\"mirror.gcr.io\"]\n";
     var toml: [2048]u8 = @splat(0);
     @memcpy(toml[0..23], "buildkit/buildkitd.toml");
-    _ = try std.fmt.bufPrint(toml[124..135], "{o:0>11}", .{12});
+    _ = try std.fmt.bufPrint(toml[124..135], "{o:0>11}", .{mirrors.len});
     toml[156] = '0';
-    @memcpy(toml[512..524], "debug = true");
+    @memcpy(toml[512..][0..mirrors.len], mirrors);
     const config = try send(f.path, a, "PUT", b ++ "/archive?path=%2Fetc", &toml);
     try testing.expectEqual(@as(u16, 501), config.status);
+    try expectContains(config.body, "the BuildKit config setting registry.\\\"docker.io\\\".mirrors");
     try expectContains(config.body, "/etc/buildkit/buildkitd.toml");
+    // setup-buildx-action's in a GitHub Actions job: the provenance environment, kept for its builds.
+    const gha = "{\"github_repository\":\"o/r\"}";
+    var prov: [2048]u8 = @splat(0);
+    const prov_name = "buildkit/provenance.d/github_actions_context.json";
+    @memcpy(prov[0..prov_name.len], prov_name);
+    _ = try std.fmt.bufPrint(prov[124..135], "{o:0>11}", .{gha.len});
+    prov[156] = '0';
+    @memcpy(prov[512..][0..gha.len], gha);
+    try testing.expectEqual(@as(u16, 200), (try send(f.path, a, "PUT", b ++ "/archive?path=%2Fetc", &prov)).status);
+    {
+        const st = &f.server.builders;
+        st.lock(testing.io);
+        defer st.unlock(testing.io);
+        try testing.expectEqualStrings(gha, st.find("buildx_buildkit_zrcap0").?.provenance_env);
+    }
     // Not running: no exec yet.
     const workers_cmd = "{\"AttachStdin\":true,\"AttachStderr\":true,\"AttachStdout\":true,\"Cmd\":[\"buildctl\",\"debug\",\"workers\"],\"Detach\":false}";
     try testing.expectEqual(@as(u16, 409), (try send(f.path, a, "POST", b ++ "/exec", workers_cmd)).status);
