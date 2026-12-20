@@ -1272,6 +1272,15 @@ fn processEnv(
         try put(arena, &all, name, try scripts.fcPath(arena, kind, fc));
     const label = if (dr.repository.len > 0) dr.repository else dr.label;
     try put(arena, &all, "GITHUB_ACTION", label);
+    // A Forgejo job's twins, of the values the action ends up with (`scripts.writeEnvCommand`).
+    if (x.job.github.forge == .forgejo) {
+        const n = all.items.len;
+        for (0..n) |i| {
+            const e = all.items[i];
+            const suffix = if (std.mem.eql(u8, e.name, "GITHUB_ACTION")) "ACTION" else scripts.forgejoTwin(e.name) orelse continue;
+            try put(arena, &all, try std.fmt.allocPrint(arena, "FORGEJO_{s}", .{suffix}), e.value);
+        }
+    }
     const out = try arena.alloc([]const u8, all.items.len);
     for (all.items, out) |e, *o| o.* = try std.fmt.allocPrint(arena, "{s}={s}", .{ e.name, e.value });
     return out;
@@ -1422,6 +1431,41 @@ test "a docker:// step runs natively in its image, with the workspace and file c
         std.debug.print("missing {s}\n", .{e});
         return error.TestUnexpectedResult;
     };
+}
+
+test "a Forgejo job's Docker action has FORGEJO_ACTION beside GITHUB_ACTION; a GitHub job's has not" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try Backend.testConfig(arena, &tmp);
+    cfg.images = try testImage(arena, &tmp, "zr-test/tool:1",
+        \\{"config":{"Env":["PATH=/usr/bin:/bin"],"Entrypoint":["/bin/sh","-c"]}}
+    );
+    const step = dockerStep("zr-test/tool:1", &.{
+        .{ .name = "entrypoint", .value = .{ .lit = "sh" } },
+        .{ .name = "args", .value = .{ .lit = "-c \"echo GH=$GITHUB_ACTION FJ=${FORGEJO_ACTION-unset}\"" } },
+    });
+    for ([_]job_mod.Forge{ .forgejo, .github }) |forge| {
+        var job = testJob(&.{step});
+        job.github.forge = forge;
+        var w: std.Io.Writer.Allocating = .init(arena);
+        var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+        const res = try job_steps.run(arena, std.testing.io, .{
+            .native = cfg,
+            .step_user = .root,
+            .gpa = std.testing.allocator,
+        }, job, &log);
+        const text = w.written();
+        errdefer std.debug.print("{s}\n", .{text});
+        try std.testing.expectEqual(job_steps.Outcome.success, res.steps[0].outcome);
+        const want = if (forge == .forgejo)
+            "GH=docker://zr-test/tool:1 FJ=docker://zr-test/tool:1"
+        else
+            "GH=docker://zr-test/tool:1 FJ=unset";
+        try std.testing.expect(std.mem.indexOf(u8, text, want) != null);
+    }
 }
 
 test "a Docker action's own PID 1 hears a native cancel, as `docker stop` tells it" {

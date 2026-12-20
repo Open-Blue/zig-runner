@@ -16,6 +16,13 @@ runs:
       run: |
         echo "hello from ${{ inputs.who }}"
         echo "ran=${{ inputs.who }}" >> "$GITHUB_OUTPUT"
+        if [ -n "${FORGEJO_ACTIONS:-}" ]; then
+          test -n "$GITHUB_ACTION_PATH"
+          test "${FORGEJO_ACTION_PATH?}" = "$GITHUB_ACTION_PATH"
+          test "${FORGEJO_ACTION_REPOSITORY?}" = "$GITHUB_ACTION_REPOSITORY"
+          test "${FORGEJO_ACTION_REF?}" = "$GITHUB_ACTION_REF"
+          test "${FORGEJO_ACTION?}" = "$GITHUB_ACTION"
+        fi
 '
 
 workflow() { # name url port prefix
@@ -73,6 +80,8 @@ jobs:
             test "$FORGEJO_SHA" = "$GITHUB_SHA"
             test "$FORGEJO_REPOSITORY" = "$GITHUB_REPOSITORY"
             test "$FORGEJO_SERVER_URL" = "$GITHUB_SERVER_URL"
+            test "$FORGEJO_ACTION" = "$GITHUB_ACTION"
+            test "${FORGEJO_ACTION_REPOSITORY?}" = "$GITHUB_ACTION_REPOSITORY"
           else
             test -n "$GITEA_RUN_ID"
             test "$GITEA_RUN_ID" = "$GITHUB_RUN_ID"

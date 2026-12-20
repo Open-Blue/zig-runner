@@ -1,0 +1,3 @@
+kind: Added
+body: 'A Forgejo job''s steps get `FORGEJO_ACTION`, `FORGEJO_ACTION_PATH`, `FORGEJO_ACTION_REPOSITORY` and `FORGEJO_ACTION_REF`, twins of the `GITHUB_ACTION*` variables with the same values, as forgejo-runner sets them: in `run:` steps, composite and JavaScript actions'' steps, and Docker actions. Gitea and GitHub jobs are unchanged. This was the last variable docs/GITEA.md listed as a known gap.'
+time: 2026-12-20T10:30:00.000000-05:00

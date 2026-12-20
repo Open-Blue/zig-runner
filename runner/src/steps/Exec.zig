@@ -309,6 +309,7 @@ pub fn resolveRunStep(
     else
         null;
     resolved.run.script_mounted = script_secret != null;
+    resolved.run.forgejo_twins = x.job.github.forge == .forgejo;
     // Its working directory too, the step's own or `defaults.run`'s (#102); registered below,
     // once its alias, after every secret variable's, is known.
     const wd_secret = if (resolved.run.working_directory) |wd|

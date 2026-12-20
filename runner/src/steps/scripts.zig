@@ -189,6 +189,7 @@ fn writeRunScript(
         sc.withhold_volatile,
         fc,
         action_name,
+        sc.forgejo_twins,
     );
     try writeShellCommand(w, arena, sc.shell, path);
     try w.writeAll(")\nrc=$?\n");
@@ -346,6 +347,7 @@ pub fn writeEnvCommand(
     withhold_volatile: bool,
     fc: u32,
     action_name: []const u8,
+    forgejo_twins: bool,
 ) !void {
     try w.writeAll(env_cmd);
     for (secret_env, 0..) |_, i| try w.print("-u {s} ", .{try secretAlias(arena, i)});
@@ -360,6 +362,11 @@ pub fn writeEnvCommand(
         const pair = try std.fmt.allocPrint(arena, "{s}={s}", .{ e.name, e.value });
         try shellQuote(w, pair);
         try w.writeByte(' ');
+        // Next to its GitHub name, so a later entry of either name overrides both.
+        if (forgejo_twins) if (forgejoTwin(e.name)) |suffix| {
+            try shellQuote(w, try std.fmt.allocPrint(arena, "FORGEJO_{s}={s}", .{ suffix, e.value }));
+            try w.writeByte(' ');
+        };
     }
     // The value is expanded by the shell from the alias; only the variable's name is in the
     // command.
@@ -384,6 +391,19 @@ pub fn writeEnvCommand(
     }
     try shellQuote(w, try std.fmt.allocPrint(arena, "GITHUB_ACTION={s}", .{action_name}));
     try w.writeByte(' ');
+    if (forgejo_twins) {
+        try shellQuote(w, try std.fmt.allocPrint(arena, "FORGEJO_ACTION={s}", .{action_name}));
+        try w.writeByte(' ');
+    }
+}
+
+/// For `GITHUB_ACTION_PATH`, `_REPOSITORY` and `_REF`, the part after `GITHUB_` that
+/// forgejo-runner also sets as `FORGEJO_<part>` (`withGithubEnv`); null for any other name.
+/// `GITHUB_ACTION` itself is set last, by `writeEnvCommand`.
+pub fn forgejoTwin(name: []const u8) ?[]const u8 {
+    for ([_][]const u8{ "GITHUB_ACTION_PATH", "GITHUB_ACTION_REPOSITORY", "GITHUB_ACTION_REF" }) |n|
+        if (std.mem.eql(u8, name, n)) return name["GITHUB_".len..];
+    return null;
 }
 
 /// The program and arguments for a step's `shell:` as GitHub runs it, `{0}` being the script
@@ -483,6 +503,31 @@ test "each shell's script extension is GitHub's: the program as written, in any 
         .{ "node {0}", "" },
         .{ "perl {0}", "" },
     }) |c| try std.testing.expectEqualStrings(c[1], shellExtension(c[0]));
+}
+
+test "a Forgejo step's GITHUB_ACTION, _PATH, _REPOSITORY and _REF have FORGEJO_ twins; GitHub's and Gitea's do not" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const env = [_]job_mod.EnvVar{
+        .{ .name = "GITHUB_ACTION_PATH", .value = "/github/_actions/o/r/v1" },
+        .{ .name = "GITHUB_ACTION_REPOSITORY", .value = "o/r" },
+        .{ .name = "GITHUB_ACTION_REF", .value = "v1" },
+        .{ .name = "GITHUB_ACTIONS", .value = "true" },
+    };
+    var run: Resolved = .{ .run = .{ .script = "true", .shell = "sh", .working_directory = null, .env = &env } };
+    const plain = try stepScript(a.allocator(), 1, run, "o/r");
+    try std.testing.expect(std.mem.indexOf(u8, plain, "FORGEJO_") == null);
+    run.run.forgejo_twins = true;
+    const w = try stepScript(a.allocator(), 1, run, "o/r");
+    // Each twin follows its GitHub name, so a later entry of either name sets both.
+    try std.testing.expect(std.mem.indexOf(u8, w, "'GITHUB_ACTION_PATH=/github/_actions/o/r/v1' 'FORGEJO_ACTION_PATH=/github/_actions/o/r/v1' ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w, "'GITHUB_ACTION_REPOSITORY=o/r' 'FORGEJO_ACTION_REPOSITORY=o/r' ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w, "'GITHUB_ACTION_REF=v1' 'FORGEJO_ACTION_REF=v1' ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w, "'GITHUB_ACTION=o/r' 'FORGEJO_ACTION=o/r' 'sh'") != null);
+    // Only those: forgejo-runner's other twins come from the job's defaults (`Evaluator.forgeEnv`).
+    try std.testing.expect(std.mem.indexOf(u8, w, "FORGEJO_ACTIONS") == null);
+    try std.testing.expect(forgejoTwin("GITHUB_ACTION") == null and forgejoTwin("GITHUB_ACTIONS") == null);
+    try std.testing.expect(forgejoTwin("GITHUB_ACTION_PATHS") == null);
 }
 
 test "script quotes, applies env, shell and working directory, and propagates the exit code" {
