@@ -11354,7 +11354,12 @@ test "the default image pulled and provisioned natively, then a job in it (ZIG_R
     var job = testJob(&.{testStep("set -e; git --version; python3 --version; jq --version; " ++
         "grep PRETTY /etc/os-release; node --version; npm --version; npx --version; yarn --version; " ++
         "docker --version; docker buildx version; gh --version; " ++
-        "mvn -v 2>&1 | grep -q JAVA_HOME && echo \"mvn $(readlink /usr/bin/mvn)\"")});
+        "mvn -v 2>&1 | grep -q JAVA_HOME && echo \"mvn $(readlink /usr/bin/mvn)\"; " ++
+        // The dev libraries native addons and builds link (`set_up.provision_packages`): libpq's
+        // `pg_config` (node-postgres's `pg-native`), zlib's static `libz.a` (GraalVM's native-image).
+        "pg_config --version; ls /usr/lib/$(uname -m)-linux-gnu/libz.a; " ++
+        "pkg-config --modversion libssl libffi yaml-0.1 sqlite3 | tr '\\n' ' '; echo; " ++
+        "echo \"job root: $(du -smx / 2>/dev/null | cut -f1) MB\"")});
     job.github.repository = "o/r";
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
@@ -11375,6 +11380,7 @@ test "the default image pulled and provisioned natively, then a job in it (ZIG_R
         "v" ++ tools.node,                     tools.yarn,
         "Docker version " ++ tools.docker_cli, "github.com/docker/buildx v" ++ tools.buildx,
         "gh version " ++ tools.gh,             "mvn /usr/share/apache-maven-" ++ tools.maven ++ "/bin/mvn",
+        "PostgreSQL ",                         "-linux-gnu/libz.a",
     }) |e| try std.testing.expect(std.mem.indexOf(u8, text, e) != null);
 }
 
