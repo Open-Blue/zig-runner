@@ -1,8 +1,134 @@
 # Compatibility sweep
 
 Eleven open-source repositories' own CI workflows, unchanged, run on zig-runner to find what
-does not work natively. The first run (2026-12-19, runner 9ecfd399) is at the end. The rerun, against
-the fixes aimed at its gaps, comes first.
+does not work natively. The first run (2026-12-19, runner 9ecfd399) is at the end. Each rerun,
+against the fixes aimed at the gaps of the one before, comes above it, the latest first.
+
+## Second rerun, 2026-12-20 (the MLP check)
+
+The same eleven repositories, commits, script and settings as the first rerun, in one invocation
+on zr-test2 with a fresh store (18 GB free at the start): Gitea 28.3.0, root, native backend, the
+per-job Docker API, 2 jobs at once, a 4 GB runner container, `ZR_SWEEP_PREWARM=true` (`native store
+ready in 183.6 s`). The runner was built from main at e4135837 (`zig-runner e2e-e4135837`), x86_64
+musl ReleaseSafe, as `e2e.sh build` builds it. The fixes since the first rerun: #850 (the store's
+disk floor evicts what jobs used, and a full disk is said to be one), #851 (libpq-dev, zlib1g-dev,
+libssl-dev, libffi-dev, libyaml-dev and libsqlite3-dev in the default image; setup-qemu's
+`tonistiigi/binfmt` answered from the host's binfmt handlers). gson ran again with a 3.5 GB limit
+(`ZR_SWEEP_MEMORY=5g ZR_SWEEP_JOB_MB=3584`), and http-https-echo with and without QEMU's arm64
+handler registered on the host (below).
+
+### Per repository
+
+Linux jobs only, as passed / failed / cancelled / skipped. "Before" is the first rerun. anyhow's
+`pre_ci` caller entry (Gitea lists the reusable workflow's call as a job of its own, with no labels)
+is not counted, as before.
+
+| Repo | Before | After | What changed |
+|---|---|---|---|
+| chalk | 2 / 0 / 0 / 0 | 2 / 0 / 0 / 0 | |
+| itsdangerous | 6 / 0 / 0 / 0 | 6 / 0 / 0 / 0 | |
+| chi | 4 / 0 / 0 / 0 | 4 / 0 / 0 / 0 | |
+| anyhow | 9 / 2 / 0 / 0 | 9 / 2 / 0 / 0 | |
+| gson | 2 / 2 / 5 / 0 | 7 / 1 / 1 / 0 | GraalVM JDK 21 ran out of the 2.0 GB; the five JDK builds passed in it this time |
+| gson, 3.5 GB | 7 / 1 / 1 / 0 | 9 / 0 / 0 / 0 | native-image links `-lz` (zlib1g-dev, #851) |
+| node-postgres | 0 / 1 / 0 / 11 | 1 / 11 / 0 / 0 | lint builds libpq's module (libpq-dev, #851); the 11 `services:` jobs ran, and failed |
+| pgmgr | 6 / 0 / 0 / 0 | 6 / 0 / 0 / 0 | in the same invocation: `postgres:15` pulled, the disk held (#850) |
+| whoami | 0 / 1 / 0 / 0 | 0 / 1 / 0 / 0 | |
+| http-https-echo | 0 / 1 / 0 / 0 | 0 / 1 / 0 / 0 | setup-qemu fails with the runner's one line (no handlers) |
+| zig-clap, 2 jobs at once | 6 / 0 / 0 / 0 | 6 / 0 / 0 / 0 | |
+| podinfo | 0 / 1 / 0 / 0 | 0 / 1 / 0 / 0 | |
+| **All, default settings** | **35 / 8 / 5 / 11** | **41 / 17 / 1 / 0** | 59 jobs, none skipped: no gap hides another now |
+
+With gson at 3.5 GB, 43 of the 59 pass.
+
+### The disk (#850)
+
+The disk did not fill. The store went under its floor (`RUNNER_NATIVE_MIN_FREE_PCT`, 10%: 7828
+MiB) 23 times, said so each time, evicted (14.8 GB in all: layers, blobs and cache entries no
+running job held) and said when it was back above. Once, during gson, the jobs' own writes took the disk to
+2358 MiB free (`still under its floor ... nothing could be freed: what is left of the store is
+held by running jobs`); it came back when they ended. No pull or write failed, and the host had
+18 GB free at the end, as at the start.
+
+### QEMU's binfmt handlers (#851)
+
+Without handlers, setup-qemu fails at `--install all` with the runner's line:
+`zig-runner: QEMU's binfmt handlers are not on this host for any platform but this machine's own
+(none registered), and a job does not register them (docker run --privileged): an operator
+registers them on the host once, with the F flag: ...`.
+
+The first run with the handler registered (`tonistiigi/binfmt --install arm64` on the host, flags
+`POCF`) failed the same way: the runner's container had no `binfmt_misc` mounted in its `/proc`, so
+it saw no handlers. The script now mounts it there, as an installed runner sees the host's (a
+privileged container is in the host's user namespace, so it is the host's table). Then, without a
+handler, the same line again; with one, setup-qemu passed:
+
+```
+installing: arm64 already registered on this host (qemu-aarch64, flag F): OK
+{"supported":["linux/amd64","linux/arm64"],"emulators":["qemu-aarch64"]}
+```
+
+and the job failed at the next step, docker/setup-buildx-action (`driver: docker-container`):
+buildx copies a GitHub Actions provenance context into the builder's `/etc/buildkit`, and the
+stand-in builder takes only a config that sets nothing (docs/docker-api.md, 5b):
+`not supported by zig-runner yet: a BuildKit config for the builder
+(/etc/buildkit/provenance.d/github_actions_context.json: buildkitd-config, buildkitd-config-inline):
+its BuildKit is the runner's own, which takes no settings`. build-push-action was not reached. The
+handler was removed afterwards (`echo -1 > /proc/sys/fs/binfmt_misc/qemu-aarch64`).
+
+### What still fails
+
+| Repo, job | Cause | Whose | Evidence (log line) |
+|---|---|---|---|
+| node-postgres: 9 of the 11 Node x PostgreSQL jobs | the service was called healthy 0.9 s after its start, while the image's entrypoint still ran its init server, which listens on its Unix socket only; the first step's `psql` over TCP was refused | zig-runner gap (health checks) | `postgres service is healthy.` then `psql: error: connection to server at "localhost" (127.0.0.1), port 5432 failed: Connection refused` |
+| node-postgres: the other 2 (PostgreSQL 15, 16), and the 9 after their step failed | the image (`railwayapp-templates/postgres-ssl`) runs `sudo` in its init script (`init-ssl.sh`), and a service container has `no_new_privs`, which Docker does not set: the entrypoint exits | zig-runner gap (service containers) | `sudo: The "no new privileges" flag is set, which prevents sudo from running as root.` and `Failed to initialize, postgres service ended before it was ready, with exit code 1.` |
+| gson: GraalVM Native Image test (JDK 21), at 2.0 GB; JDK 25 cancelled | native-image needs more than the jobs' 2.0 GB | harness (a 4 GB runner on a 6 GB VM) | `All native jobs together reached their memory limit (2.0 GB, RUNNER_NATIVE_MEMORY_TOTAL_MB): the kernel killed 5 process(es)`. All 9 pass at 3.5 GB |
+| http-https-echo: build, no handler on the host | setup-qemu: no QEMU handler registered | the operator's (by design) | the runner's line above |
+| http-https-echo: build, qemu-aarch64 registered | setup-buildx's `docker-container` builder gets buildx's GitHub provenance context, a file the stand-in builder refuses | zig-runner gap (Docker API, 5b) | `not supported by zig-runner yet: a BuildKit config for the builder (/etc/buildkit/provenance.d/github_actions_context.json: ...)` |
+| anyhow: Documentation, Outdated | `gh attestation verify` asks api.github.com with the instance's token | Gitea difference (harness) | `Error: HTTP 401: Bad credentials (https://api.github.com/orgs/dtolnay/attestations/...)` |
+| podinfo: test | the same, in fluxcd's flux-schema setup | Gitea difference (harness) | `Error: HTTP 401: Bad credentials (https://api.github.com/orgs/fluxcd/attestations/...)` |
+| whoami: Main Process | golangci-lint built with Go 1.26, on Go `stable` (1.27) | repository's own (toolchain drift) | `panic: file requires newer Go version go1.27 (application built with go1.26)` |
+
+Seen but failing nothing: setup-qemu's image cache still warns `not supported by zig-runner yet:
+GET /images/get` (`docker save`). When fail-fast cancelled gson's GraalVM JDK 25 job while "Set up
+job" downloaded its action, the job's one error line was `Unable to resolve action
+graalvm/setup-graalvm@d6eca259...:` with nothing after the colon, not that the job was cancelled.
+
+How the node-postgres jobs failed, in order: the runner tries a health command sooner than
+Docker's first interval (`native/health.zig`: from 10 ms, doubling up to the interval, so a
+database up after two seconds is ready after two seconds). The official postgres entrypoint first
+runs a temporary server for its init scripts, listening on its Unix socket only, and `pg_isready`
+(Unix socket, the default) answered it: `healthy` 0.9 s after the start. The job's first step then
+reached `localhost:5432` before any server listened there. Docker, with the workflow's
+`--health-interval 10s`, would have checked first after ten seconds. Then the init script's `sudo`
+failed and the container exited, so even a later step would have found no server. Either gap alone
+fails these jobs. `services:` with a `ghcr.io` image, `ports: 5432:5432` and `options: --health-*`
+were otherwise served.
+
+### Ranked, what is left
+
+1. **A health check passes from an entrypoint's temporary server** (node-postgres, 9 jobs). Every
+   `postgres` service with `--health-cmd pg_isready`, the most common services pattern, can be
+   called ready during its init, and a first step that connects at once is refused (pgmgr's
+   first connection comes after its Go setup, and it passed). Docker's schedule (the first check
+   after the interval, or `--health-start-interval` in the start period), or no success counted
+   before the container's ports listen, would close it.
+2. **A service container's `no_new_privs`** (node-postgres, all 11): an image whose entrypoint uses
+   `sudo` or another setuid program cannot work. A step's runner user is exempt on a root runner
+   (its `sudo` reaches only the job's own root); the services and the Docker API's containers are
+   not.
+3. **buildx's provenance context in the `docker-container` builder** (http-https-echo, once the
+   host has QEMU's handlers): `/etc/buildkit/provenance.d/github_actions_context.json` is what
+   buildx (v0.39.1, the default image's) brings into a GitHub Actions job's builder, so with it
+   the stand-in refuses setup-buildx's default `driver: docker-container`. It is context for provenance, not a buildkitd setting.
+4. **Memory** on this 6 GB VM: gson's native-image needs more than the jobs' 2.0 GB (the harness's
+   size, not a runner gap).
+
+The Gitea differences (`gh attestation verify` needs a github.com token) and the method's limits
+below remain. The MLP's bar, a real repository's CI working natively unchanged, is met by 6 of the
+11 here (chalk, itsdangerous, chi, gson at 3.5 GB, pgmgr, zig-clap), and by anyhow and podinfo but
+for a github.com token. node-postgres is two runner gaps from it (1 and 2), http-https-echo an
+operator step and gap 3, and whoami's failure is its own.
 
 ## Rerun, 2026-12-20
 
@@ -164,13 +290,14 @@ script mirrors `dtolnay/.github` in). Tag pushes start runs, which the trust gat
 and the script ignores. `GITHUB_TOKEN` is the instance's token, so a step that needs a github.com
 token (`gh attestation verify`) cannot run here.
 
-## Limits of the method (both runs)
+## Limits of the method (all runs)
 
 - Gitea only, not GitHub: Gitea-specific gaps (2, 3, 5) may not show on GitHub, and GitHub-only
   paths (the cache service, OIDC, github.com tokens) went untested.
 - Fail-fast cancelled most matrices after their first failure, so one gap hides what comes after
-  it. node-postgres's 11 `services:` jobs, whoami's docker build, and http-https-echo's
-  buildx/build-push-action were never reached.
+  it. In the first runs node-postgres's 11 `services:` jobs and http-https-echo's buildx were not
+  reached; in the second rerun they were, and whoami's docker build and http-https-echo's
+  build-push-action still were not.
 - One run per repository, on a shared 4 CPU / 6 GB VM with job limits of 1.3 GB (pass 1) and
   3.5 GB, far below a hosted runner's 16 GB. Flakes and memory effects were not separated by
   repeats, except for zig-clap.
