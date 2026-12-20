@@ -50,6 +50,7 @@ const oci_layer = @import("oci/layer.zig");
 const registry = @import("oci/registry.zig");
 const buildkit = @import("buildkit.zig");
 const api_buildx = @import("api_buildx.zig");
+const api_binfmt = @import("api_binfmt.zig");
 const oci_push = @import("oci/push.zig");
 const h2 = @import("../h2.zig");
 const Sha256 = @import("../sha256.zig").Sha256;
@@ -298,6 +299,9 @@ pub const Config = struct {
     limits: Limits = .{},
     /// Where a build's context is received and unpacked: the job's directory.
     scratch: []const u8 = "",
+    /// The kernel's binfmt handlers, read (never written) to answer setup-qemu's
+    /// `tonistiigi/binfmt` (`api_binfmt.zig`); a directory of fakes in the tests.
+    binfmt_dir: []const u8 = api_binfmt.host_dir,
     /// What builds `POST /build`'s images; null, and a build is 501.
     builder: ?Builder = null,
     /// What starts the containers, pulls images and pushes them; null, and a start, a pull or a
@@ -1983,6 +1987,7 @@ fn startContainer(a: Allocator, s: *Server, name: []const u8) !Answer {
     const t = &s.containers;
     const c = t.find(name) catch return noSuchContainer(a, name);
     defer t.release(c);
+    if (c.config.binfmt) |command| return startBinfmt(a, s, c, command);
     const runner = s.cfg.runner orelse return failure(a, 501, "not supported by zig-runner yet: " ++
         "starting a container (this job's API has no runner)");
     t.beginStart(c) catch |e| return switch (e) {
@@ -1999,6 +2004,37 @@ fn startContainer(a: Allocator, s: *Server, name: []const u8) !Answer {
         return failure(a, if (std.mem.startsWith(u8, w, "not supported by zig-runner yet")) 501 else 500, w);
     }
     return empty_answer;
+}
+
+/// A start of setup-qemu's `tonistiigi/binfmt` (`api_binfmt.zig`): no sandbox, its answer read
+/// from the host's handlers, written as its output, and its run ended with its code at once.
+fn startBinfmt(a: Allocator, s: *Server, c: *docker_containers.Container, command: api_binfmt.Command) !Answer {
+    const t = &s.containers;
+    t.beginStart(c) catch |e| return switch (e) {
+        error.Running => not_modified,
+        error.AlreadyStarting => failure(a, 409, "the container is already starting"),
+        else => noSuchContainer(a, c.name),
+    };
+    const said = api_binfmt.answer(a, s.io, s.cfg.binfmt_dir, command) catch |e| {
+        t.started(c, null, "the runner ran out of memory to answer it", wallMs());
+        return e;
+    };
+    t.started(c, nothing_to_signal, null, wallMs());
+    t.output(c, .stdout, said.stdout);
+    t.output(c, .stderr, said.stderr);
+    t.finish(c, said.code, "", wallMs());
+    t.runEnded();
+    return empty_answer;
+}
+
+/// The control of a container that ran nothing: there is nothing to signal.
+const nothing_to_signal: docker_containers.Control = .{ .ptr = &no_process, .signalFn = signalNothing };
+var no_process: u8 = 0;
+
+fn signalNothing(ptr: *anyopaque, sig: linux.SIG) bool {
+    _ = ptr;
+    _ = sig;
+    return false;
 }
 
 /// A signal as `docker kill -s` names it: `KILL`, `SIGKILL` or `9`, and so on. Only the ones a
@@ -2838,7 +2874,14 @@ fn createContainer(a: Allocator, s: *Server, query: []const u8, body: []const u8
         },
         .refused => |why| return failure(a, 501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: {s}", .{why})),
     }
-    const req = switch (try docker_containers.parseCreate(a, body)) {
+    // setup-qemu's tonistiigi/binfmt: answered from the host's handlers at its start, and its
+    // other options checked as any container's are.
+    const binfmt: ?api_binfmt.Command, const checked = switch (try api_binfmt.classify(a, body)) {
+        .other => .{ null, body },
+        .binfmt => |b| .{ b.command, b.body },
+        .refused => |why| return failure(a, 501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: {s}", .{why})),
+    };
+    const req = switch (try docker_containers.parseCreate(a, checked)) {
         .ok => |r| r,
         .refused => |why| return failure(a, why.status, why.message),
     };
@@ -2856,7 +2899,8 @@ fn createContainer(a: Allocator, s: *Server, query: []const u8, body: []const u8
     };
     const t = &s.containers;
     const id = t.newId();
-    const cfg = try docker_containers.configFor(a, req, named.image, id[0..12]);
+    var cfg = try docker_containers.configFor(a, req, named.image, id[0..12]);
+    cfg.binfmt = binfmt;
     const c = t.create(cfg, name, id, wallMs()) catch |e| return switch (e) {
         error.NameInUse => blk: {
             const other = t.find(name.?) catch break :blk failure(a, 409, "the container name is already in use");
@@ -5312,6 +5356,53 @@ test "docker api: docker run as the CLI makes it: create, attach, wait, start; t
     try expectContains(logs.text, "application/vnd.docker.multiplexed-stream");
     const st = f.finish();
     try testing.expectEqual(@as(u32, 1), st.containers);
+}
+
+test "docker api: setup-qemu's privileged tonistiigi/binfmt runs nothing: its install and status are the host's handlers, as a container's output and exit code" {
+    var fr: FakeRunner = .{};
+    var handlers = std.testing.tmpDir(.{});
+    defer handlers.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f = try startRunning(&fr);
+    errdefer _ = f.finish();
+    f.server.cfg.binfmt_dir = try handlers.dir.realPathFileAlloc(testing.io, ".", a);
+    _ = try f.server.images.put(testImage('3'), "tonistiigi/binfmt:latest");
+    const create = "{{\"Image\":\"docker.io/tonistiigi/binfmt:latest\",\"Cmd\":[{s}],\"AttachStdout\":true," ++
+        "\"AttachStderr\":true,\"HostConfig\":{{\"Privileged\":true,\"AutoRemove\":false}}}}";
+    // `docker run`, without the attach: start, then wait, then the logs.
+    const Ran = struct { code: []const u8, out: []const u8 };
+    const run = struct {
+        fn run(path: []const u8, al: Allocator, cmd: []const u8) !Ran {
+            const made = try createWith(path, al, "", try std.fmt.allocPrint(al, create, .{cmd}));
+            try testing.expectEqual(@as(u16, 201), made.status);
+            const id = try idOf(al, made.body);
+            const started = try call(path, al, "POST", try std.fmt.allocPrint(al, "/v1.52/containers/{s}/start", .{id}));
+            try testing.expectEqual(@as(u16, 204), started.status);
+            const waited = try call(path, al, "POST", try std.fmt.allocPrint(al, "/v1.52/containers/{s}/wait", .{id}));
+            const logs = try ask(path, try std.fmt.allocPrint(al, "GET /v1.52/containers/{s}/logs?stdout=1&stderr=1 HTTP/1.1\r\nHost: x\r\n\r\n", .{id}), 3000);
+            defer testing.allocator.free(logs.text);
+            return .{ .code = waited.body, .out = try al.dupe(u8, logs.text) };
+        }
+    }.run;
+    // No handler on the host: the install fails, its last line saying how to register them.
+    const bare = try run(f.path, a, "\"--install\",\"all\"");
+    try expectContains(bare.code, "\"StatusCode\":1");
+    try expectContains(bare.out, "a job does not register them (docker run --privileged)");
+    const foreign = if (builtin.cpu.arch == .x86_64) "qemu-aarch64" else "qemu-x86_64";
+    try handlers.dir.writeFile(testing.io, .{ .sub_path = foreign, .data = "enabled\ninterpreter /usr/bin/q\nflags: F\n" });
+    const ok = try run(f.path, a, "\"--install\",\"all\"");
+    try expectContains(ok.code, "\"StatusCode\":0");
+    try expectContains(ok.out, "already registered on this host (" ++ foreign);
+    const status = try run(f.path, a, "");
+    try expectContains(status.out, "\"emulators\":[\"" ++ foreign ++ "\"]");
+    // A job changes no handler, and Privileged is still refused for any other image.
+    const uninstall = try createWith(f.path, a, "", try std.fmt.allocPrint(a, create, .{"\"--uninstall\",\"qemu-*\""}));
+    try testing.expectEqual(@as(u16, 501), uninstall.status);
+    const priv = try createWith(f.path, a, "", "{\"Image\":\"x:1\",\"HostConfig\":{\"Privileged\":true}}");
+    try testing.expectEqual(@as(u16, 400), priv.status);
+    _ = f.finish();
 }
 
 test "docker api: an image not among the job's is 404 No such image, docker pull makes it the job's, then the create is served" {

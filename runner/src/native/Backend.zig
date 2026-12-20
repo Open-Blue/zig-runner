@@ -15461,6 +15461,11 @@ test "native docker api: the docker CLI's docker run, -d, logs, ps, inspect, wai
         \\docker rm bg >/dev/null && echo "cli rm: done"
         \\echo "cli pull: $(docker pull zr-test/run:1 | grep -c 'Downloaded newer image for zr-test/run:1')"
         \\docker run --rm --privileged zr-test/run:1 true 2>&1 | sed 's/^/cli refused: /'
+        \\docker tag zr-test/run:1 tonistiigi/binfmt:latest
+        \\echo "cli binfmt version: $(docker run --rm --privileged tonistiigi/binfmt --version)"
+        \\rc=0; docker run --rm --privileged tonistiigi/binfmt --install all >/dev/null 2>/tmp/binfmt.err || rc=$?
+        \\echo "cli binfmt install: $rc $(tail -n1 /tmp/binfmt.err | cut -c1-60)"
+        \\echo "cli binfmt status: $(docker run --rm --privileged tonistiigi/binfmt | cut -c1-24)"
         \\echo "cli gone: $(docker ps -aq | wc -l)"
     ;
     const got = try runNativeJob(arena, cfg, testJob(&.{testStep(cli)}), .root);
@@ -15482,8 +15487,15 @@ test "native docker api: the docker CLI's docker run, -d, logs, ps, inspect, wai
         "cli rm: done",
         "cli pull: 1",
         "cli refused: docker: Error response from daemon: privileged containers are not allowed",
+        // setup-qemu's three runs, answered from the host's handlers (`api_binfmt.zig`): an
+        // install fails unless the host has them, and says so.
+        "cli binfmt version: binfmt/zig-runner: no container runs",
+        "cli binfmt status: {\"supported\":[\"linux/",
         "cli gone: 0",
     });
+    const pre_registered = std.mem.indexOf(u8, got.text, "cli binfmt install: 0 ") != null;
+    const refused = std.mem.indexOf(u8, got.text, "cli binfmt install: 1 zig-runner: QEMU's binfmt handlers are not") != null;
+    try std.testing.expect(pre_registered or refused);
 }
 
 test "native docker api: a job cancelled while its container runs takes the container with it, and says nothing of a failure" {

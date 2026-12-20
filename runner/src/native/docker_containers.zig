@@ -29,6 +29,7 @@ const linux = std.os.linux;
 
 const Allocator = std.mem.Allocator;
 const docker_images = @import("docker_images.zig");
+const api_binfmt = @import("api_binfmt.zig");
 const Store = @import("Store.zig");
 
 /// The most containers a job keeps at once, running or not: one more is refused until some are
@@ -81,6 +82,9 @@ pub const Config = struct {
     shm_size: u64,
     /// `--stop-timeout`, in seconds: how long `docker stop` waits before it kills.
     stop_timeout: ?u32,
+    /// A `tonistiigi/binfmt` container of setup-qemu's: answered from the host's handlers at its
+    /// start, never run (`api_binfmt.zig`).
+    binfmt: ?api_binfmt.Command = null,
 };
 
 /// What signals a running container, the `Runner`'s: `.KILL` ends it and every process of it at
@@ -667,6 +671,10 @@ fn copyConfig(a: Allocator, cfg: Config) !Config {
         .auto_remove = cfg.auto_remove,
         .shm_size = cfg.shm_size,
         .stop_timeout = cfg.stop_timeout,
+        .binfmt = if (cfg.binfmt) |b| switch (b) {
+            .install => |list| .{ .install = try a.dupe(u8, list) },
+            else => b,
+        } else null,
     };
 }
 

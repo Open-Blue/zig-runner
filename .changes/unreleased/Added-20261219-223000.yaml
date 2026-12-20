@@ -1,0 +1,3 @@
+kind: Added
+body: 'docker/setup-qemu-action passes when the host has QEMU''s binfmt handlers: its `docker run --privileged tonistiigi/binfmt` (`--version`, `--install`, and the status) runs nothing, and is answered from the handlers the operator registered on the host (`/proc/sys/fs/binfmt_misc`, read only, F flag needed). Without them its install fails with a line saying how to register them once (`docker run --privileged --rm tonistiigi/binfmt --install all` as root, or Ubuntu''s qemu-user-binfmt). A job never registers handlers: they are one table for the whole host, so one job''s would run every later job''s foreign binaries. Builds for other platforms are still refused. See docs/docker-api.md, "QEMU''s binfmt handlers".'
+time: 2026-12-19T22:30:00.000000-05:00
