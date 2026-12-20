@@ -20,7 +20,9 @@
 //! test (a `--test-filter`), runs the binary itself, as without this program.
 //! `--names` only prints the binary's test names, one a line, as `.github/scripts/test-files.sh`
 //! compares them with the source's. ZIG_TEST_SHARDS=N sets the number of shards; the default is the
-//! cores this process may use.
+//! cores this process may use, fewer where the memory it may use (its cgroup's memory.max and those
+//! above it, MemAvailable) holds fewer at what a shard needs (`shardsInMemory`; ZIG_TEST_SHARD_MB
+//! sets that), and one line says which and why.
 //! ZIG_TEST_PART=K/N runs only part K of N, so N machines share a suite (CI's native tests as root,
 //! which run one at a time on each): the longest tests (`heavy`) are shared out by their measured
 //! time, the others every N-th, starting at the K-th. ZIG_TEST_HEAVY_CHECK=<file> (CI's root
@@ -351,7 +353,8 @@ pub fn main(init: std.process.Init) !u8 {
         try out.interface.flush();
         return 0;
     }
-    const wanted = try shardCount(init.environ_map);
+    const tsan = if (init.environ_map.get("ZIG_TEST_SANITIZE_THREAD")) |v| std.mem.eql(u8, v, "1") else false;
+    const wanted = try shardsInMemory(arena, io, init.environ_map, try shardCount(init.environ_map), tsan);
     const part = try partOf(init.environ_map);
     const age_s = ageOf(init.environ_map);
     sweepStale(arena, io, tmp_path, age_s, .all);
@@ -367,7 +370,6 @@ pub fn main(init: std.process.Init) !u8 {
     // A part is chosen here, test by test: the binary itself would run them all. One shard is no
     // exception: the leak check is made here, and the binary ends with the last test.
     const root = std.os.linux.geteuid() == 0;
-    const tsan = if (init.environ_map.get("ZIG_TEST_SANITIZE_THREAD")) |v| std.mem.eql(u8, v, "1") else false;
     var free: std.ArrayList(u32) = .empty;
     var alone: std.ArrayList(u32) = .empty;
     var tsan_skipped: usize = 0;
@@ -760,6 +762,276 @@ fn shardCount(environ_map: *const std.process.Environ.Map) !usize {
         return n;
     }
     return @min(std.Thread.getCpuCount() catch 1, max_shards);
+}
+
+// The shards that fit in memory.
+
+/// What a shard is taken to need, in MB, unless ZIG_TEST_SHARD_MB says. Under ThreadSanitizer
+/// (ZIG_TEST_SANITIZE_THREAD=1, CI's Database tests job), each test process carries its shadow
+/// memory and race history. The tests alone, compiled already, peaked at 0.82, 1.12 and 1.87 GB
+/// with 1, 2 and 4 shards (zr-test2, 2026-12-19): 0.35 GB a shard over 0.45 GB, and 14 shards come
+/// to 5.35 GB, past the 5.2 GB at which zr-rock's job was killed four seconds into its run. The
+/// compile is one `zig test` and two `zig build-exe` whatever the cores, so only the run grows
+/// with them. Whole steps need more: kingfisher's, compile and run, peaked at 14.4-15.1 GB with 32
+/// shards (0.46 GB a shard), and zr-rock's was killed at 5.2 GB with 10 (#847, 2026-12-20), which
+/// 384 MB a shard would still have chosen. 512 MB gives it 8.
+/// Without it, 32 shards' resident sets peaked at 1.2 GB together (Tests (x86_64), 2026-12-20).
+const shard_mb_tsan = 512;
+const shard_mb_plain = 128;
+/// Kept back from the limit for what shares it beside the shards: this process, the job's other
+/// processes (a database service), and the step's page cache that is slow to give back.
+const reserve_mb = 1024;
+
+/// The tightest memory this process may use, and where that came from.
+const Memory = struct {
+    mb: u64,
+    /// "memory.max" (a cgroup's, this process's or one above it) or "MemAvailable".
+    source: []const u8,
+};
+
+/// The tightest of `memory.max` up this process's cgroup path (cgroup v2: the line `0::/path` of
+/// /proc/self/cgroup, then /sys/fs/cgroup/<path>/memory.max and each parent's), and of
+/// /proc/meminfo's MemAvailable. `root` is `/`, or a test's directory of fixture files. Null when
+/// none can be read.
+fn memoryLimit(arena: std.mem.Allocator, io: Io, root: Io.Dir) ?Memory {
+    var best: ?Memory = null;
+    if (readProcFile(arena, io, root, "proc/self/cgroup")) |text| {
+        if (cgroupPath(text)) |path| {
+            var at = path;
+            while (true) {
+                const file = std.fmt.allocPrint(arena, "sys/fs/cgroup{s}/memory.max", .{at}) catch break;
+                if (readProcFile(arena, io, root, file)) |max| {
+                    const bytes = std.fmt.parseUnsigned(u64, std.mem.trim(u8, max, " \n"), 10) catch null;
+                    if (bytes) |b| if (best == null or b / bytes_per_mb < best.?.mb) {
+                        best = .{ .mb = b / bytes_per_mb, .source = "memory.max" };
+                    };
+                } else |_| {}
+                if (at.len <= 1) break;
+                const slash = std.mem.lastIndexOfScalar(u8, at, '/') orelse break;
+                at = if (slash == 0) "/" else at[0..slash];
+            }
+        }
+    } else |_| {}
+    if (readProcFile(arena, io, root, "proc/meminfo")) |text| {
+        if (memAvailableMb(text)) |avail| if (best == null or avail < best.?.mb) {
+            best = .{ .mb = avail, .source = "MemAvailable" };
+        };
+    } else |_| {}
+    return best;
+}
+
+const bytes_per_mb = 1 << 20;
+
+/// A file of /proc or /sys, read to its end: they report a size of 0, which `readFileAlloc` takes
+/// at its word.
+fn readProcFile(arena: std.mem.Allocator, io: Io, root: Io.Dir, path: []const u8) ![]u8 {
+    const file = try root.openFile(io, path, .{});
+    defer file.close(io);
+    var buf: [1024]u8 = undefined;
+    var reader = file.readerStreaming(io, &buf);
+    return reader.interface.allocRemaining(arena, .limited(64 << 10));
+}
+
+/// The cgroup v2 path in /proc/self/cgroup's text (`0::/a/b`), or null (cgroup v1 alone).
+fn cgroupPath(text: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "0::/")) return line["0::".len..];
+    }
+    return null;
+}
+
+/// MemAvailable in /proc/meminfo's text (`MemAvailable:   4328000 kB`), in MB.
+fn memAvailableMb(text: []const u8) ?u64 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "MemAvailable:")) continue;
+        var words = std.mem.tokenizeScalar(u8, line["MemAvailable:".len..], ' ');
+        const kb = std.fmt.parseUnsigned(u64, words.next() orelse return null, 10) catch return null;
+        return kb / 1024;
+    }
+    return null;
+}
+
+/// The shards that fit: no more than `wanted` (the cores, or ZIG_TEST_SHARDS), and no more than
+/// the memory left after `reserve_mb` holds at `shard_mb` each; one at least, however little
+/// there is, as a job fails only where there is no room for the tests at all. Unknown memory
+/// leaves `wanted`.
+fn fitShards(wanted: usize, memory: ?Memory, shard_mb: u64) usize {
+    const m = memory orelse return wanted;
+    const room = if (m.mb > reserve_mb) m.mb - reserve_mb else 0;
+    const fit = room / @max(shard_mb, 1);
+    return @max(1, @min(wanted, fit));
+}
+
+/// The MB a shard is taken to need: ZIG_TEST_SHARD_MB, or by whether the tests run under
+/// ThreadSanitizer.
+fn shardMb(environ_map: *const std.process.Environ.Map, tsan: bool) !u64 {
+    if (environ_map.get("ZIG_TEST_SHARD_MB")) |text| {
+        const n = std.fmt.parseUnsigned(u64, text, 10) catch 0;
+        if (n == 0) {
+            std.debug.print("ZIG_TEST_SHARD_MB={s}: the memory one shard needs, in MB, 1 or more\n", .{text});
+            return error.InvalidShardMb;
+        }
+        return n;
+    }
+    return if (tsan) shard_mb_tsan else shard_mb_plain;
+}
+
+/// `wanted` shards (`shardCount`) cut to the memory there is, with one line saying what was
+/// chosen and why. ZIG_TEST_SHARDS is taken as asked: it is said when it does not fit.
+fn shardsInMemory(
+    arena: std.mem.Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    wanted: usize,
+    tsan: bool,
+) !usize {
+    const shard_mb = try shardMb(environ_map, tsan);
+    var root = Io.Dir.cwd().openDir(io, "/", .{}) catch null;
+    defer if (root) |*r| r.close(io);
+    const memory = if (root) |r| memoryLimit(arena, io, r) else null;
+    const fit = fitShards(wanted, memory, shard_mb);
+    const asked = environ_map.get("ZIG_TEST_SHARDS") != null;
+    const chosen = if (asked) wanted else fit;
+    var buf: [256]u8 = undefined;
+    std.debug.print("test shards: {s}\n", .{describeShards(&buf, chosen, wanted, asked, memory, shard_mb)});
+    return chosen;
+}
+
+/// The line `shardsInMemory` prints, after "test shards: ".
+fn describeShards(buf: []u8, chosen: usize, wanted: usize, asked: bool, memory: ?Memory, shard_mb: u64) []const u8 {
+    const why = if (asked) "ZIG_TEST_SHARDS" else "CPUs";
+    const m = memory orelse
+        return std.fmt.bufPrint(buf, "{d} ({d} {s}; memory unknown)", .{ chosen, wanted, why }) catch "";
+    const fit = fitShards(wanted, memory, shard_mb);
+    const gb_limit = @as(f64, @floatFromInt(m.mb)) / 1024;
+    const gb_shard = @as(f64, @floatFromInt(shard_mb)) / 1024;
+    const gb_reserve = @as(f64, @floatFromInt(reserve_mb)) / 1024;
+    if (fit >= wanted)
+        return std.fmt.bufPrint(buf, "{d} ({d} {s}; {d:.1} GB {s} has room for them at {d:.2} GB a shard, {d:.1} GB kept back)", .{
+            chosen, wanted, why, gb_limit, m.source, gb_shard, gb_reserve,
+        }) catch "";
+    if (asked)
+        return std.fmt.bufPrint(buf, "{d} (ZIG_TEST_SHARDS, as asked, though {d:.1} GB {s} has room for {d} at {d:.2} GB a shard, {d:.1} GB kept back)", .{
+            chosen, gb_limit, m.source, fit, gb_shard, gb_reserve,
+        }) catch "";
+    return std.fmt.bufPrint(buf, "{d} ({d} CPUs, {d:.1} GB {s} at {d:.2} GB a shard, {d:.1} GB kept back)", .{
+        chosen, wanted, gb_limit, m.source, gb_shard, gb_reserve,
+    }) catch "";
+}
+
+/// Fixture files under `dir`, as `memoryLimit` reads them: `files` is path, contents, ...
+fn writeFixture(dir: Io.Dir, files: []const [2][]const u8) !void {
+    const io = std.testing.io;
+    for (files) |f| {
+        if (std.fs.path.dirname(f[0])) |parent| try dir.createDirPath(io, parent);
+        try dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+    }
+}
+
+test "memoryLimit takes the tightest memory.max up the cgroup path, or MemAvailable below it" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // zr-rock's Database tests: the step's cgroup unlimited, the job's 5.2 GB, all jobs' 5.7 GB.
+    try writeFixture(tmp.dir, &.{
+        .{ "proc/self/cgroup", "0::/system.slice/zr.service/jobs/j1/steps\n" },
+        .{ "sys/fs/cgroup/system.slice/zr.service/jobs/j1/steps/memory.max", "max\n" },
+        .{ "sys/fs/cgroup/system.slice/zr.service/jobs/j1/memory.max", "5583457484\n" },
+        .{ "sys/fs/cgroup/system.slice/zr.service/jobs/memory.max", "6120328396\n" },
+        .{ "sys/fs/cgroup/system.slice/memory.max", "max\n" },
+        .{ "proc/meminfo", "MemTotal:       24000000 kB\nMemAvailable:   20000000 kB\n" },
+    });
+    const job = memoryLimit(arena, io, tmp.dir).?;
+    try std.testing.expectEqual(@as(u64, 5324), job.mb);
+    try std.testing.expectEqualStrings("memory.max", job.source);
+    // A parent tighter than the job's own cgroup wins.
+    try writeFixture(tmp.dir, &.{.{ "sys/fs/cgroup/system.slice/memory.max", "3221225472\n" }});
+    try std.testing.expectEqual(@as(u64, 3072), memoryLimit(arena, io, tmp.dir).?.mb);
+    // The host's available memory below every limit wins.
+    try writeFixture(tmp.dir, &.{.{ "proc/meminfo", "MemTotal:       24000000 kB\nMemAvailable:    2097152 kB\n" }});
+    const host = memoryLimit(arena, io, tmp.dir).?;
+    try std.testing.expectEqual(@as(u64, 2048), host.mb);
+    try std.testing.expectEqualStrings("MemAvailable", host.source);
+}
+
+test "memoryLimit with no limit on the path is MemAvailable, and with nothing to read unknown" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.testing.expectEqual(@as(?Memory, null), memoryLimit(arena, io, tmp.dir));
+    // GitHub's hosted runner: a session's cgroup with no limits, 16 GB of memory.
+    try writeFixture(tmp.dir, &.{
+        .{ "proc/self/cgroup", "0::/user.slice/user-1001.slice/session-1.scope\n" },
+        .{ "sys/fs/cgroup/user.slice/user-1001.slice/session-1.scope/memory.max", "max\n" },
+        .{ "sys/fs/cgroup/user.slice/memory.max", "max\n" },
+        .{ "proc/meminfo", "MemTotal:       16374000 kB\nMemFree:         9000000 kB\nMemAvailable:   14680064 kB\n" },
+    });
+    const m = memoryLimit(arena, io, tmp.dir).?;
+    try std.testing.expectEqual(@as(u64, 14336), m.mb);
+    try std.testing.expectEqualStrings("MemAvailable", m.source);
+    // This machine's own files, which report a size of 0: MemAvailable at least is read.
+    var root = try Io.Dir.cwd().openDir(io, "/", .{});
+    defer root.close(io);
+    try std.testing.expect(memoryLimit(arena, io, root).?.mb > 0);
+    // cgroup v1 alone: no `0::` line, so no path to walk.
+    try std.testing.expectEqual(@as(?[]const u8, null), cgroupPath("12:memory:/x\n1:cpu:/x\n"));
+    try std.testing.expectEqualStrings("/", cgroupPath("0::/\n").?);
+}
+
+test "fitShards: the cores where memory is plenty, fewer where it is not, never none" {
+    // kingfisher: 32 threads, the job's 28.2 GB.
+    try std.testing.expectEqual(@as(usize, 32), fitShards(32, .{ .mb = 28876, .source = "memory.max" }, shard_mb_tsan));
+    // GitHub's hosted runner: 4 CPUs, about 14 GB available of 16.
+    try std.testing.expectEqual(@as(usize, 4), fitShards(4, .{ .mb = 14336, .source = "MemAvailable" }, shard_mb_tsan));
+    // razorbill: 4 cores, the job's 3.1 GB.
+    try std.testing.expectEqual(@as(usize, 4), fitShards(4, .{ .mb = 3174, .source = "memory.max" }, shard_mb_plain));
+    try std.testing.expectEqual(@as(usize, 4), fitShards(4, .{ .mb = 3174, .source = "memory.max" }, shard_mb_tsan));
+    // zr-rock: 14 vCPUs, the job's 5.2 GB, under ThreadSanitizer: 8, not the 14 or the 10 that were killed.
+    try std.testing.expectEqual(@as(usize, 8), fitShards(14, .{ .mb = 5324, .source = "memory.max" }, shard_mb_tsan));
+    try std.testing.expectEqual(@as(usize, 9), fitShards(14, .{ .mb = 5836, .source = "memory.max" }, shard_mb_tsan));
+    // Without it, all 14.
+    try std.testing.expectEqual(@as(usize, 14), fitShards(14, .{ .mb = 5324, .source = "memory.max" }, shard_mb_plain));
+    // Less than the reserve: one shard still, the tests run.
+    try std.testing.expectEqual(@as(usize, 1), fitShards(14, .{ .mb = 600, .source = "memory.max" }, shard_mb_tsan));
+    // Unknown memory: the cores.
+    try std.testing.expectEqual(@as(usize, 10), fitShards(10, null, shard_mb_tsan));
+}
+
+test "the shards line says what was chosen and why" {
+    var buf: [256]u8 = undefined;
+    const rock: Memory = .{ .mb = 5324, .source = "memory.max" };
+    try std.testing.expectEqualStrings(
+        "8 (14 CPUs, 5.2 GB memory.max at 0.50 GB a shard, 1.0 GB kept back)",
+        describeShards(&buf, 8, 14, false, rock, shard_mb_tsan),
+    );
+    try std.testing.expectEqualStrings(
+        "32 (32 CPUs; 28.2 GB memory.max has room for them at 0.50 GB a shard, 1.0 GB kept back)",
+        describeShards(&buf, 32, 32, false, .{ .mb = 28876, .source = "memory.max" }, shard_mb_tsan),
+    );
+    try std.testing.expectEqualStrings(
+        "14 (ZIG_TEST_SHARDS, as asked, though 5.2 GB memory.max has room for 8 at 0.50 GB a shard, 1.0 GB kept back)",
+        describeShards(&buf, 14, 14, true, rock, shard_mb_tsan),
+    );
+    try std.testing.expectEqualStrings("4 (4 CPUs; memory unknown)", describeShards(&buf, 4, 4, false, null, shard_mb_tsan));
+}
+
+test "ZIG_TEST_SHARD_MB sets a shard's memory, ThreadSanitizer's default otherwise" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expectEqual(@as(u64, shard_mb_plain), try shardMb(&env, false));
+    try std.testing.expectEqual(@as(u64, shard_mb_tsan), try shardMb(&env, true));
+    try env.put("ZIG_TEST_SHARD_MB", "800");
+    try std.testing.expectEqual(@as(u64, 800), try shardMb(&env, true));
+    try env.put("ZIG_TEST_SHARD_MB", "0");
+    try std.testing.expectError(error.InvalidShardMb, shardMb(&env, false));
 }
 
 /// One shard's thread: tests until none are left. The first to find the serial tests free takes

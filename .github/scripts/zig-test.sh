@@ -94,7 +94,7 @@ filter=()
 if [[ ${ZIG_TEST_NATIVE_AS_ROOT:-} == 1 ]]; then
 	filter=(--test-filter native)
 	run+=(--test-cmd sudo
-		--test-cmd '--preserve-env=ZIG_RUNNER_TEST_EXE,ZIG_RUNNER_TEST_ZIG,ZIG_RUNNER_REQUIRE_NATIVE,ZIG_RUNNER_SERVICE_IMAGES,ZIG_RUNNER_DOCKERFILE_ORACLE,ZIG_RUNNER_DOCKERFILE_ORACLE_ONLY,ZIG_TEST_STORE_STRESS_SECONDS,ZIG_TEST_STORE_STRESS_PROCS,ZIG_TEST_STORE_STRESS_SEED,ZIG_TEST_CANCEL_SWEEP,ZIG_TEST_CANCEL_SWEEP_SEED,ZIG_TEST_SHARDS,ZIG_TEST_PART,ZIG_TEST_TIMES,ZIG_TEST_HEAVY_CHECK,ZIG_TEST_FULL,TSAN_OPTIONS')
+		--test-cmd '--preserve-env=ZIG_RUNNER_TEST_EXE,ZIG_RUNNER_TEST_ZIG,ZIG_RUNNER_REQUIRE_NATIVE,ZIG_RUNNER_SERVICE_IMAGES,ZIG_RUNNER_DOCKERFILE_ORACLE,ZIG_RUNNER_DOCKERFILE_ORACLE_ONLY,ZIG_TEST_STORE_STRESS_SECONDS,ZIG_TEST_STORE_STRESS_PROCS,ZIG_TEST_STORE_STRESS_SEED,ZIG_TEST_CANCEL_SWEEP,ZIG_TEST_CANCEL_SWEEP_SEED,ZIG_TEST_SHARDS,ZIG_TEST_SHARD_MB,ZIG_TEST_PART,ZIG_TEST_TIMES,ZIG_TEST_HEAVY_CHECK,ZIG_TEST_FULL,TSAN_OPTIONS')
 fi
 if [[ -n ${ZIG_TEST_FILTER:-} ]]; then
 	filter=(--test-filter "$ZIG_TEST_FILTER")
@@ -128,7 +128,7 @@ read -ra extra <<<"${ZIG_TEST_CONTAINER_ARGS:-}"
 # --init: a step's timeout sends SIGTERM, which a container's PID 1 would otherwise ignore.
 docker run --rm --init --user "$(id -u):$(id -g)" -w /tmp "${extra[@]}" \
 	-v "$scratch:$scratch:ro" -v "$(dirname "$bin"):$(dirname "$bin"):ro" \
-	-e ZIG_RUNNER_TEST_EXE -e ZIG_TEST_SHARDS -e ZIG_TEST_FULL -e ZIG_TEST_TIMES "$image" "$shards" "$bin" 2>&1 | tee "$scratch/container.log"
+	-e ZIG_RUNNER_TEST_EXE -e ZIG_TEST_SHARDS -e ZIG_TEST_SHARD_MB -e ZIG_TEST_FULL -e ZIG_TEST_TIMES "$image" "$shards" "$bin" 2>&1 | tee "$scratch/container.log"
 status=${PIPESTATUS[0]}
 # ZIG_TEST_MIN_PASSED: a floor on the tests that passed, so a mistake that skips nearly all of
 # them (the container's directory, the runner binary) cannot stay green.
