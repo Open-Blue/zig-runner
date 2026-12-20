@@ -1,14 +1,102 @@
-# Compatibility sweep, 2026-12-19
+# Compatibility sweep
 
 Eleven open-source repositories' own CI workflows, unchanged, run on zig-runner to find what
-does not work natively. `.github/scripts/compat-sweep.sh` starts a throwaway Gitea 28.3.0 in
+does not work natively. The first run (2026-12-19, runner 9ecfd399) is at the end. The rerun, against
+the fixes aimed at its gaps, comes first.
+
+## Rerun, 2026-12-20
+
+The same eleven repositories at the same pinned commits, with the same script and settings as the
+first run's pass 1, on zr-test2 (4 CPU, 6 GB): Gitea 28.3.0, root, native backend, the per-job Docker
+API, 2 jobs at once, a 4 GB runner container. One setting is new: `ZR_SWEEP_PREWARM=true`, so the
+runner warms its store at start as an installed one does (`native store ready in 165-200 s`, most of
+it building the Zig cache seed). The runner was built from main at 5deb2723 (`zig-runner
+e2e-5deb2723`), x86_64 musl ReleaseSafe, as `e2e.sh build` builds it. The fixes since the first
+run: #836 (Gitea's empty `github.workspace`, the trust of `workflow_call`, checkout through Gitea's
+archive endpoint), #837 (the tool cache's race), #838 (node, npm, npx, yarn, mvn, docker with buildx,
+and gh in the default image), #839 (the sweep's lock), #841 (one job may have all of the jobs'
+memory), #842 (actions/cache on Gitea) and #843 (the Zig seed no longer blocks "Set up job").
+
+Each job got the runner's default memory: with #841 one job may have all of the jobs' 2.0 GB (a
+4 GiB container less the 2 GiB minimum reserve), where the first run gave each job 1.3 GB. gson
+also ran with a 3.5 GB limit (`ZR_SWEEP_MEMORY=5g ZR_SWEEP_JOB_MB=3584`), as the first run's pass 2 did.
+
+The disk filled during pgmgr: the store of one runner had grown by 21 GB in 25 minutes (cache
+volumes, one per repository, 0.5-2.9 GB each: 9.8 GB; layers: 8.3 GB) on a host with 21 GB free. The
+pull of `postgres:15` failed with `could not fetch its layers: WriteFailed`. So pgmgr, whoami and
+http-https-echo were run again in a second invocation, and zig-clap and podinfo in a third, each with
+a fresh store. The six repositories before pgmgr had finished before the disk ran out.
+
+### Per repository
+
+Linux jobs only, as passed / failed / cancelled / skipped. Jobs for Windows and macOS (no runner) are
+left out. "Before" is the first run's pass 1 unless it says otherwise.
+
+| Repo | Before | After | What changed |
+|---|---|---|---|
+| chalk | 2 / 0 / 0 / 0 | 2 / 0 / 0 / 0 | |
+| itsdangerous | 5 / 1 / 0 / 0 | 6 / 0 / 0 / 0 | typing has node (#838) |
+| chi | 0 / 1 / 3 / 0 | 4 / 0 / 0 / 0 | `github.workspace` is filled in (#836) |
+| anyhow | 0 / 1 / 0 / 7 (pass 2) | 9 / 2 / 0 / 0 | `workflow_call` judged by the caller's event (#836), with the default `RUNNER_TRUSTED_EVENTS` |
+| gson | 0 / 5 / 4 / 0 | 2 / 2 / 5 / 0 | has mvn (#838); two builds ran out of the 2.0 GB |
+| gson, 3.5 GB | | 7 / 1 / 1 / 0 | |
+| node-postgres | 0 / 1 / 0 / 11 | 0 / 1 / 0 / 11 | has yarn (#838); lint fails one step later |
+| pgmgr | 1 / 1 / 4 / 0 | 6 / 0 / 0 / 0 | checkout without git uses Gitea's archive (#836) |
+| whoami | 0 / 1 / 0 / 0 | 0 / 1 / 0 / 0 | |
+| http-https-echo | 0 / 1 / 0 / 0 | 0 / 1 / 0 / 0 | has docker (#838); setup-qemu fails one step later |
+| zig-clap, 2 jobs at once | 2 / 1 / 3 / 0 | 6 / 0 / 0 / 0 | no `Text file busy` (#837); `caches` phase 0.04-2.4 s, was 100-130 s (#843) |
+| podinfo | 0 / 1 / 0 / 0 | 0 / 1 / 0 / 0 | has gh (#838); the attestation needs a github.com token |
+| **All, default settings** | **10 / 14 / 14 / 18** | **35 / 8 / 5 / 11** | |
+
+### What still fails
+
+| Repo, job | Cause | Whose | Evidence (log line) |
+|---|---|---|---|
+| anyhow: Documentation, Outdated | dtolnay/install runs `gh attestation verify`, which asks api.github.com with the instance's token | Gitea difference (harness) | `Error: HTTP 401: Bad credentials (https://api.github.com/orgs/dtolnay/attestations/sha256:71f2...)` |
+| podinfo: test | the same, in fluxcd's flux-schema setup | Gitea difference (harness) | `Error: HTTP 401: Bad credentials (https://api.github.com/orgs/fluxcd/attestations/sha256:35cc...)` |
+| gson: JDK 11, GraalVM 21 (2.0 GB); the 5 others cancelled by fail-fast | `mvn verify` and native-image need more than the jobs' 2.0 GB, with a second job beside them | harness (a 4 GB runner on a 6 GB VM; hosted runners have 16 GB) | `All native jobs together reached their memory limit (2.0 GB, RUNNER_NATIVE_MEMORY_TOTAL_MB): the kernel killed 3 process(es)` |
+| gson: GraalVM Native Image test (JDK 21), at 3.5 GB; JDK 25 cancelled | native-image links with `-lz`, and the default image has no `libz.a` (zlib1g-dev) | zig-runner gap (default image) | `It appears as though libz:.a is missing. Please install it.` then `collect2: error: ld returned 1 exit status` |
+| node-postgres: lint; the 11 Node x PostgreSQL jobs skipped (`needs: lint`) | `yarn install` builds libpq's native module, and the default image has no `pg_config` (libpq-dev) | zig-runner gap (default image) | `gyp: Call to 'which pg_config \|\| find ...' returned exit status 1 while in binding.gyp` |
+| http-https-echo: build | docker/setup-qemu-action runs `docker run --privileged tonistiigi/binfmt` to register QEMU's binfmt handlers, and the runner refuses privileged containers | zig-runner gap (by design: a container is a step's sandbox) | `docker: Error response from daemon: privileged containers are not allowed: a container is a sandbox like any step's, with the same capabilities and seccomp filter` |
+| whoami: Main Process | golangci-lint v2.12.2 built with Go 1.26, on Go `stable` (1.27) | repository's own (toolchain drift) | `panic: file requires newer Go version go1.27 (application built with go1.26)` |
+
+Seen but failing nothing: setup-qemu's image cache warns `not supported by zig-runner yet: GET
+/images/get` (`docker save`), and anyhow's `actions/upload-artifact@v7` gives the known
+`GHESNotSupportedError` on Gitea (docs/GITEA.md; the step is allowed to fail).
+
+### Ranked, what is left
+
+1. **The default image still lacks build libraries the hosted image has**: libpq-dev's `pg_config`
+   (node-postgres: 12 jobs, the 11 `services:` jobs among them, which no run has reached yet) and
+   zlib1g-dev's `libz.a` (gson's 2 GraalVM jobs). Both are packages, like #838's.
+2. **The disk's floor does not hold during a burst of new repositories**. Under
+   `RUNNER_NATIVE_MIN_FREE_PCT` (10%) the store evicts only what was not used in the last hour
+   (`evict.zig`), and in a sweep everything was. Nothing was evicted (`collect_evict` never above
+   0.1 ms), no line said the store was under its floor, and the disk filled. Then the image pull's
+   error said `WriteFailed`, not that there was no space. On a host whose free space is near the
+   store's caps (16 GiB volumes, 8 GiB images), a day of many new repositories can do the same.
+3. **`docker run --privileged` is refused**, so docker/setup-qemu-action (multi-arch buildx) cannot
+   register binfmt. The host can register the handlers itself (`binfmt_misc` is global), and then a
+   workflow that skips setup-qemu would work. Whether to accept that step as a no-op when the
+   handlers are already there is a design choice. buildx and build-push-action were not reached.
+4. **Memory**: on this 6 GB VM a gson JDK build needs more than 2.0 GB. That is the harness's size
+   and not a runner gap, but the runner's default reserve (a third, at least 2 GiB) halves a 4 GB
+   machine's jobs.
+
+The Gitea differences (`gh attestation verify` needs a github.com token; artifacts v4+ refuse a
+server that is not GitHub's) remain, as do the method's limits below. Fail-fast still hides what
+comes after the first failure: node-postgres's `services:` jobs and http-https-echo's buildx.
+
+## First run, 2026-12-19
+
+`.github/scripts/compat-sweep.sh` starts a throwaway Gitea 28.3.0 in
 Docker and the runner (root, native backend, `RUNNER_NATIVE_DOCKER_API=true`, labels
 `ubuntu-latest,ubuntu-26.04,ubuntu-24.04,ubuntu-22.04`, 2 jobs at once) in a privileged container,
 as `forge-live.sh` does. For each repository it pushes the default branch's full history and tags,
 removes the workflows that were not chosen in one commit on top, and lets that push start the
 run. The runner was built from main at 9ecfd399, and the sweep ran on zr-test2 (4 CPU, 6 GB).
 
-## Results
+### Results
 
 Pass 1 ran everything with the defaults (runner container 4 GB, so each job got a 1.3 GB limit).
 Pass 2 reran chi (pass 1 pushed an empty commit, which matched `paths-ignore`; the script now
@@ -43,7 +131,7 @@ and zig-clap with one job at a time.
 Not run: the Windows and macOS jobs (itsdangerous 2, chi 4, anyhow 1), and other workflows
 (release, CodeQL, publish, kind e2e).
 
-## Ranked zig-runner gaps
+### Ranked zig-runner gaps
 
 1. **The default image lacks tools that the hosted ubuntu-latest image has** (6 of 11 repos,
    about 20 jobs failed or were skipped). These are `mvn` (gson), `yarn` (node-postgres), `node`
@@ -76,7 +164,7 @@ script mirrors `dtolnay/.github` in). Tag pushes start runs, which the trust gat
 and the script ignores. `GITHUB_TOKEN` is the instance's token, so a step that needs a github.com
 token (`gh attestation verify`) cannot run here.
 
-## Limits of the method
+## Limits of the method (both runs)
 
 - Gitea only, not GitHub: Gitea-specific gaps (2, 3, 5) may not show on GitHub, and GitHub-only
   paths (the cache service, OIDC, github.com tokens) went untested.
