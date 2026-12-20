@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'docs/OPERATIONS.md, "Updating", checks a release with no GitHub login too: curl for the files and the release''s own provenance bundle (zig-runner.provenance.intoto.jsonl) for gh attestation verify, which then needs no token. It names the gh it needs (2.49 or later; Ubuntu 26.04''s packaged 2.46 has no gh attestation). Found by a fresh install of v1.1.0 (#377).'
-time: 2026-12-17T08:22:37.854227-05:00

@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'CI''s jobs that need root on a fresh hosted runner (End to end, Live Gitea and Forgejo, and Native tests as root''s four parts) run only in the merge queue, not on the pull request as well: on the free plan''s few hosted runners each pull request asked for them twice, and they waited 3 to 12 minutes and more for a runner. On a pull request End to end and Live Gitea and Forgejo are skipped, and the root parts report from the pre-prod pool with their steps skipped. A failure they find takes the pull request out of the queue. See docs/CI.md, "Heavy jobs run in the merge queue".'
-time: 2026-12-18T06:40:00.000000-05:00

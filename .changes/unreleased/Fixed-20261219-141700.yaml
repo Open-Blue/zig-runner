@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'Native jobs that run at once no longer share a writable tool cache. Each job''s steps see RUNNER_TOOL_CACHE through an overlay of the job''s own over the volume, and what the job installs there is moved into the volume by rename when the job ends, never over a name the volume has. Two jobs whose setup action installed the same tool could write over a file the other was running: zig-clap''s matrix, two jobs at once, failed with exit 126, `Text file busy`, when one job''s setup-zig copied zig into /opt/hostedtoolcache while the other ran it. See docs/native-backend.md, "The tool cache''s trees".'
-time: 2026-12-19T14:17:00.000000-05:00

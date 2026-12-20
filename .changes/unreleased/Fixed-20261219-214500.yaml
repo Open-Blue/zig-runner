@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'A native job is no longer killed at two thirds of the memory all native jobs may have while the rest is free: by default one job may have all of it (RUNNER_NATIVE_MEMORY_MAX_MB still sets a smaller one). A runner that takes one job at a time on a 6 GiB VM killed its builds at 2 GB of 3.1. Whether a job fits is decided before it is taken, by the memory gate from what the job took before; a job is ended only when the jobs'' memory is spent.'
-time: 2026-12-19T21:45:00.000000-05:00

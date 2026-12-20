@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'fresh-install.sh, and every script that installs packages through .github/scripts/apt.sh, works on Debian and other systems that are not Ubuntu: apt.sh checked Ubuntu''s archive for the machine''s release (trixie, on Debian 13), found nothing there or on its Ubuntu mirrors, and failed before installing anything. Elsewhere than Ubuntu it now installs from the machine''s own sources, with the same time bounds and no fallback mirror. Found by a fresh install on Debian 13 (#377).'
-time: 2026-12-17T08:21:01.938564-05:00

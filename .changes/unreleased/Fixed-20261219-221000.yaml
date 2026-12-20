@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'A Zig job no longer spends minutes in "Set up job" on the Zig cache seed. The sweep''s zig-clap jobs spent 100-160 s in the caches phase, which was the seed''s build (`zig build --help` compiling the build runner, 98 s on zr-test2), or a second job waiting for it, for a Zig release they did not even use. Now a job never waits for a seed being built, and a missing one is left to the pre-warm, which builds it in the background; the job runs without it. With RUNNER_PREWARM=false, or on a `container:` image, a job still builds a missing seed itself. See docs/native-backend.md.'
-time: 2026-12-19T15:30:00.000000-05:00

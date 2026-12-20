@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'A rootless runner reads Ubuntu''s user-namespace restriction reliably: the sysctl''s text was returned from the stack buffer it was read into, so whether the restriction was on (and the AppArmor hint in a sandbox refusal) could come from overwritten memory. Valgrind found it.'
-time: 2026-12-18T21:35:00.000000-05:00

@@ -1,3 +1,0 @@
-kind: Added
-body: 'docker buildx build --cache-from and --cache-to type=gha (build-push-action''s cache-from: and cache-to:) work through the job''s Docker API: the runner''s layer store is the cache, in the job''s repository and trust scope, so a fork''s pull request never gives a layer to the repository''s own builds, and nothing is sent to or fetched from GitHub''s cache service. buildx used to drop a gha cache without a word; the other cache types (registry, inline and BUILDKIT_INLINE_CACHE, local, s3, azblob) and --no-cache with a gha export are refused by name.'
-time: 2026-12-18T00:17:56.690724-05:00

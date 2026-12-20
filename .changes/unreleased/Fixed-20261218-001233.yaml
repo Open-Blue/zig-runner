@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'CodeQL''s init, analyze and upload-sarif are bumped together (4.39.6), and Dependabot now proposes them as one group: a bump of init or analyze alone failed CodeQL''s analysis on its pull request (#776, #780).'
-time: 2026-12-18T00:12:33.201098-05:00

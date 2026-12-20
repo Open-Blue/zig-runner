@@ -1,3 +1,0 @@
-kind: Fixed
-body: A runner whose token GitHub refuses stops before it downloads anything (#799). Its start lists its registrations with GitHub first, and a list refused for the credentials (401, 403, 404) stops it as a refused registration does, with the same message and exit 2; only then does the native probe pull the default image and the Zig seeds download, about 87 MB on a new machine. A Gitea or Forgejo runner makes them once the instance took its registration. A GitHub that does not answer says nothing of the credentials, and the start goes on as before.
-time: 2026-12-17T21:34:05.677953-05:00
