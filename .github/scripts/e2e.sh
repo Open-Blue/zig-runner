@@ -24,7 +24,8 @@
 #                                   E2E_ROOTFS_CACHE when that holds one made the same way
 #   e2e.sh rootfs-key               the rootfs's cache key: what makes it (`rootfs_key`)
 #   e2e.sh start BIN BACKEND LABEL  a pool of the runner, in the background, serving LABEL
-#   e2e.sh stop                     stop it, as a deployment stops it (SIGTERM)
+#   e2e.sh stop                     stop it, as a deployment stops it (SIGTERM); fails if it has
+#                                   not stopped 60 s on (it is then killed)
 #   e2e.sh races BACKEND            fails on a ThreadSanitizer report in that pass's runner log or
 #                                   job logs (a tsan build's; stop the runner first)
 #
@@ -278,9 +279,12 @@ stop() {
 		sudo kill -0 "$pid" 2>/dev/null || { echo "runner stopped" && return 0; }
 		sleep 1
 	done
-	echo "::warning::the runner did not stop within 60 s: killed (#628: the facts below say why)" >&2
+	# A failure, not a warning: a deployment's stop waits for this one, and #628 (a TSan-built
+	# runner's handler held by TSan) was a warning on every pass for weeks.
+	echo "::error::the runner did not stop within 60 s: killed (the facts below say why)" >&2
 	stuck_runner "$pid" || true
 	sudo kill -KILL "$pid" 2>/dev/null || true
+	return 1
 }
 
 # What a runner that ignored SIGTERM looks like (#628), printed before it is killed; never fails.
