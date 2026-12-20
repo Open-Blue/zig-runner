@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'A fetch whose connection never comes up (a TLS handshake that hangs) is stopped once it has printed nothing for 60 seconds and tried again, for an action''s fetch and for the built-in checkout. git has no connect time limit of its own, so such a fetch waited curl''s 300 seconds, more than the job''s whole retry budget, and failed Set up job or the checkout with "SSL connection timeout" without a retry. git now prints its progress (`--progress`), so a fetch that is connected and slow, and the checkout''s quiet work after it, is never stopped.'
-time: 2026-12-18T23:59:00.000000-05:00

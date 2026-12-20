@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'CI''s Changes jobs (ci and release), the git diff every other job waits for, run on the pre-prod pool for this repository''s pull requests and the merge queue, as the pool''s other jobs do: on a hosted runner they waited minutes for one to be free (2.5 minutes in one merge-queue run), and the whole run with them. A fork''s pull request keeps the hosted runner. See docs/CI.md, "Where jobs run".'
-time: 2026-12-18T06:15:00.000000-05:00

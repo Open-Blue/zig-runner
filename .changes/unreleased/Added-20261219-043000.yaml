@@ -1,3 +1,0 @@
-kind: Added
-body: 'A service whose image is given by an expression, such as image: postgres:${{ matrix.pg }}, runs natively: the image is evaluated with the job''s contexts when the service starts and pulled then, where Set up job used to refuse the job. An image that evaluates to nothing fails Initialize containers, naming the service. See docs/native-backend.md.'
-time: 2026-12-19T04:30:00.000000-05:00

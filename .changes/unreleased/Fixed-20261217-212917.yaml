@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'fresh-install.sh no longer leaves root''s files in the checkout it is run from (#800). Under sudo, from a checkout of the user''s own, the build runs as that user, and whatever in the checkout is not theirs when the script ends, passed or failed, is handed back to them: a later zig build there used to fail after minutes with only "configuration failed: AccessDenied", which is Zig''s build runner''s message and names no path.'
-time: 2026-12-17T21:29:17.103994-05:00

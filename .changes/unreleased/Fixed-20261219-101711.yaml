@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'On Gitea and Forgejo, `${{ github.workspace }}` is the job''s workspace: the instance sends `"workspace": ""`, and the runner kept the empty value, where it fills a missing one, so chi''s `GOPATH: ${{ github.workspace }}` was empty and its checkout path became `/src/github.com/...`. Empty `github.event_path`, `github.job` and `github.token` are filled the same way. The built-in checkout also takes an absolute `path:` inside the workspace, as actions/checkout does, and still refuses one outside it. See docs/GITEA.md.'
-time: 2026-12-19T10:17:11.000000-05:00

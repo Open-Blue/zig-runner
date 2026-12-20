@@ -1,3 +1,0 @@
-kind: Fixed
-body: A native job's checkout or action fetch no longer leaves an empty /etc/zig-runner-gitconfig in the job's filesystem for the steps after it. The runner's git config is bound into the step from a tmpfs over an empty file, and the helper unmounted that bind through /proc/self/fd after the step's pivot_root, where /proc is the step's and the helper is no process in it, so the unmount failed and the empty file stayed. The file never held the config; nothing of a secret reached the disk. A step's script holding a secret was cleaned up by the runner after, so it was not affected.
-time: 2026-12-17T23:59:51.983924-05:00

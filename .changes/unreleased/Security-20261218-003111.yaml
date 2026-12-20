@@ -1,3 +1,0 @@
-kind: Security
-body: 'The runner''s TLS (GitHub''s APIs, the live log feed, Postgres) is on rustls 0.23.49, which lists P-384 ahead of X25519 among the key exchanges it offers; the server still picks (github.com picks X25519, Actions'' pipelines service P-384), and connections still complete in one round trip. Post-quantum key exchange (X25519MLKEM768) is still not offered: the ring crypto the runner builds with has none, which is why rustls now marks ring''s provider deprecated.'
-time: 2026-12-18T00:31:11.182723-05:00

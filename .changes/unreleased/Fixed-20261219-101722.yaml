@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'On Gitea 28 and later, a reusable workflow''s jobs are trusted exactly as the event that started their run would be: the instance sends them as `workflow_call` events, which the trust gate refused (in anyhow''s CI, one refused job skipped seven more), and also sends the event it replaced (`gitea_workflow_call.original_event_name`), which the gate now judges, so a push to main''s reusable jobs run and a pull request''s, a fork''s included, are still refused. An older instance''s `workflow_call` jobs are still refused, with a message that says why and how to allow them. See docs/GITEA.md, "Trust".'
-time: 2026-12-19T10:17:22.000000-05:00

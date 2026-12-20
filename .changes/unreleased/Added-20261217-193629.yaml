@@ -1,3 +1,0 @@
-kind: Added
-body: 'The job''s BuildKit API carries out provenance mode=max, which docker/build-push-action asks for on a public repository, where it used to refuse it: a stock public-repository workflow no longer needs provenance: mode=min. The predicate has everything mode=min''s has, the Dockerfile under BuildKit''s own metadata key, and the runner''s plan (each stage, its base, and each step that makes a layer, with what it runs or copies and its layer''s key) under a key of its own. It has no buildConfig: that is BuildKit''s LLB, which the runner never makes, so none is invented. See docs/docker-api.md.'
-time: 2026-12-17T19:36:29.979961-05:00
