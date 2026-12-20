@@ -42,6 +42,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const volumes = @import("../native/volumes.zig");
 const net = @import("../native/net.zig");
+const disk = @import("../native/disk.zig");
 const h2 = @import("../h2.zig");
 
 const Allocator = std.mem.Allocator;
@@ -454,8 +455,12 @@ pub const Server = struct {
             const n = br.readSliceShort(&data) catch return error.BadRequest;
             if (n == 0) break;
             if (at - range.start + n > want) return answerChunk(req, .bad_request);
-            f.writePositionalAll(s.io, data[0..n], at) catch
+            f.writePositionalAll(s.io, data[0..n], at) catch |e| {
+                if (disk.isNoRoom(e)) std.log.warn("native: a cache save cannot be written: {s}", .{disk.noRoom(arena_state.allocator(), up.path, e)});
                 return answerChunk(req, .internal_server_error);
+            };
+            // Into the store: its floor is looked at every so often (`disk.grew`).
+            disk.grew(n);
             at += n;
         }
         if (at - range.start != want) return answerChunk(req, .bad_request);

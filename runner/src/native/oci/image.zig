@@ -14,6 +14,7 @@ const layer = @import("layer.zig");
 const Store = @import("Store.zig");
 const admission = @import("../../admission.zig");
 const zr_net = @import("../../zr_net.zig");
+const disk = @import("../disk.zig");
 const linux = std.os.linux;
 
 const Allocator = std.mem.Allocator;
@@ -243,6 +244,9 @@ pub fn pull(
     }) catch |e| {
         if (e == error.Canceled) return e;
         if (unpack.why.len > 0) why.* = unpack.why;
+        // The disk, not the registry: said as such, with the filesystem and how full it is.
+        if (why.len == 0 and disk.isNoRoom(e))
+            why.* = try std.fmt.allocPrint(arena, "{s}: no room in the store for its layers: {s}", .{ req.image, disk.noRoom(arena, store.root, e) });
         return fail(arena, why, &c, e, "its layers");
     };
     errdefer made.lock.close(io);
@@ -599,6 +603,12 @@ const Unpack = struct {
                 // while the blob was read reaches `layer` as a read that failed.
                 const read_canceled = if (fr.err) |re| re == error.Canceled else false;
                 if (e == error.Canceled or (e == error.ReadFailed and read_canceled)) return error.Canceled;
+                if (e == error.FsFailed) if (layer.lastNoRoom()) |room| {
+                    u.why = try std.fmt.allocPrint(arena, "{s}: no room in the store to unpack layer {d} ({s}): {s}", .{
+                        u.image, n, l.digest, disk.noRoom(arena, u.store.root, room),
+                    });
+                    return room;
+                };
                 u.why = try std.fmt.allocPrint(arena, "{s}: layer {d} ({s}): {s}{s}", .{
                     u.image, n, l.digest, @errorName(e),
                     if (e == error.FsFailed) try std.fmt.allocPrint(arena, " ({s}: {s})", .{
@@ -729,8 +739,9 @@ const Prefetch = struct {
             errdefer cwd.deleteFile(io, tmp) catch {};
             try c.blob(l.digest, l.size, f);
             // On disk before its name is: a blob is trusted by its path, and an unpacked one is
-            // not fetched again.
-            if (linux.errno(linux.fsync(f.handle)) != .SUCCESS) return error.Sync;
+            // not fetched again. A filesystem that delays allocation says it has no room here.
+            const synced = linux.errno(linux.fsync(f.handle));
+            if (synced != .SUCCESS) return disk.roomError(synced) orelse error.Sync;
         }
         try cwd.rename(tmp, cwd, path, io);
         return l.size;

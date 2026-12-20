@@ -23,6 +23,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const sandbox = @import("../sandbox.zig");
+const disk = @import("../disk.zig");
 const zstd = @import("libzstd.zig");
 const gzip = @import("zlibng.zig");
 
@@ -845,6 +846,14 @@ fn writeAll(fd: linux.fd_t, bytes: []const u8) FsError!void {
             else => |e| return fsFail("write", e),
         }
     }
+    // An image's tree is in the store: its floor is looked at every so often (`disk.grew`).
+    disk.grew(bytes.len);
+}
+
+/// Whether the last failing call (`last_fs_error`) was refused for room, as what `disk.noRoom`
+/// takes.
+pub fn lastNoRoom() ?anyerror {
+    return disk.roomError(last_fs_error.errno);
 }
 
 // --- tests ---

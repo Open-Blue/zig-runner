@@ -1312,6 +1312,57 @@ test "native oci pull: a blob that does not match its digest is refused and not 
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, try std.fmt.allocPrint(arena, "oci/images/{s}.rootless", .{img.manifest["sha256:".len..]}), .{}));
 }
 
+// Needs a small filesystem that really fills, which no test can make without privilege: run in a
+// mount namespace of its own, as `.github/scripts/full-disk-test.sh` does, which sets
+// ZIG_RUNNER_FULL_DISK to a directory on it. Skipped everywhere else.
+test "native oci pull: on a disk that is really full, the pull says so, with the filesystem and how full it is" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = testing.io;
+    var env = try testing.environ.createMap(arena);
+    const dir = env.get("ZIG_RUNNER_FULL_DISK") orelse return error.SkipZigTest;
+    const root = try std.fmt.allocPrint(arena, "{s}/pull-{d}", .{ dir, std.Io.Clock.real.now(io).toSeconds() });
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |e| std.debug.print("cannot remove {s}: {t}\n", .{ root, e });
+    // A layer of 4 MiB as stored, far more than the disk will have.
+    var t: layer.TestTar = .{ .a = arena };
+    const body = try arena.alloc(u8, 4 << 20);
+    @memset(body, 'x');
+    try t.add(.{ .path = "big", .body = body });
+    const img = try testImage(arena, "test/full", "1", &.{try t.finish()}, "", false);
+    var server: Server = .{ .routes = img.routes };
+    try server.start();
+    defer server.stop();
+    // Full but for 256 KiB: room for the manifest, the config and the tag's record, not the layer.
+    const ballast = try std.fmt.allocPrintSentinel(arena, "{s}/ballast", .{root}, 0);
+    const rc = linux.open(ballast, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o644);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd = std.math.cast(linux.fd_t, rc) orelse return error.Unexpected;
+    defer _ = linux.close(fd);
+    var chunk: [64 * 1024]u8 = @splat(0);
+    var wrote: u64 = 0;
+    while (true) {
+        const w = linux.write(fd, &chunk, chunk.len);
+        switch (linux.errno(w)) {
+            .SUCCESS => wrote += w,
+            .NOSPC => break,
+            else => return error.Unexpected,
+        }
+    }
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.ftruncate(fd, std.math.cast(i64, wrote -| 256 * 1024) orelse return error.Unexpected)));
+    const store: Store = .{ .root = root };
+    var why: []const u8 = "";
+    try testing.expectError(error.NoSpaceLeft, image.pull(arena, testing.allocator, io, store, .{
+        .image = try server.image(arena, "test/full:1"),
+        .owners = false,
+    }, &why));
+    try testing.expect(std.mem.indexOf(u8, why, "test/full:1: no room in the store for its layers: no space left on ") != null);
+    try testing.expect(std.mem.indexOf(u8, why, "(tmpfs, mounted at ") != null);
+    try testing.expect(std.mem.indexOf(u8, why, "% full, ") != null and std.mem.indexOf(u8, why, " MiB free of ") != null);
+    try testing.expect(std.mem.indexOf(u8, why, "WriteFailed") == null);
+}
+
 test "native oci blob: a declared size of 0 allows no body, and a download cut off halfway writes nothing more to the file" {
     const registry = @import("registry.zig");
     var a: std.heap.ArenaAllocator = .init(testing.allocator);

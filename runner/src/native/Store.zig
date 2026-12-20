@@ -1793,9 +1793,10 @@ fn collectLocked(s: Store, arena: Allocator, io: std.Io, ph: ?*phases.Phases, st
         while (test_pause_after_scan.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch break;
     }
     // The disk's floor counts here first: a layer is the cheapest thing the store has to make
-    // again. So under it a layer goes as the rest does (`evict.floor`), sparing recent use, and
-    // only past the cap whatever its use.
-    const keep = @min(s.max_bytes, total -| (Eviction.shortOf(arena, io, s) orelse 0));
+    // again. So under it layers go as the rest does (`evict.floor`), the least recently used
+    // first however recent, sparing only what a job holds, before anything else does.
+    var floor_pass = Eviction.FloorPass.begin(arena, io, s);
+    const keep = @min(s.max_bytes, total -| (if (floor_pass) |p| p.short else 0));
     const budget: Eviction.Budget = .initAt(io, s.limits.budget_ms, s.limits.budget_clock_ms);
     if (total > keep) {
         std.mem.sort(Entry, entries.items, {}, struct {
@@ -1803,16 +1804,16 @@ fn collectLocked(s: Store, arena: Allocator, io: std.Io, ph: ?*phases.Phases, st
                 return a.used_ns < b.used_ns;
             }
         }.lt);
-        const recent = std.Io.Clock.real.now(io).toNanoseconds() - @as(i128, s.limits.recent_s) * std.time.ns_per_s;
         var went = false;
         for (entries.items) |e| {
             if (total <= keep) break;
             // Under the cap only the disk asks, and a pass has its time for that: the next goes on.
-            if (total <= s.max_bytes and (e.used_ns >= recent or (went and budget.late()))) continue;
+            if (total <= s.max_bytes and went and budget.late()) continue;
             if (s.evict(arena, io, e.name)) {
                 total -|= e.bytes;
                 went = true;
-            }
+                if (floor_pass) |*p| p.layerGone(e.bytes);
+            } else if (floor_pass) |*p| p.layerHeld(e.bytes);
         }
     }
     if (ph) |p| t = p.since(arena, .collect_evict, t);
@@ -1821,7 +1822,7 @@ fn collectLocked(s: Store, arena: Allocator, io: std.Io, ph: ?*phases.Phases, st
     _ = added.fetchSub(added_before, .monotonic);
     s.dropKeyLocks(arena, io);
     key_diff.sweep(arena, io, s.root);
-    Eviction.run(s, io);
+    Eviction.runFloor(s, io, floor_pass);
     if (ph) |p| _ = p.since(arena, .collect_rest, t);
 }
 
@@ -4994,7 +4995,7 @@ test "native store: a layer counts its record and its own files, not only its tr
     try std.testing.expect(try s.open(arena, io, k) == null);
 }
 
-test "native store: under the disk's floor a layer goes though the store is under its cap, not one just used" {
+test "native store: under the disk's floor a layer goes though the store is under its cap and it was just used, not one a job holds" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -5007,13 +5008,20 @@ test "native store: under the disk's floor a layer goes though the store is unde
     l0.lock.close(io);
     const new, const l1 = try testLayer(arena, io, tmp, &s, "up1");
     l1.lock.close(io);
+    // Held by a running job, and the least recently used of all.
+    const held, const l2 = try testLayer(arena, io, tmp, &s, "up2");
+    defer l2.lock.close(io);
     const t = [2]linux.timespec{ .{ .sec = 1, .nsec = 0 }, .{ .sec = 1, .nsec = 0 } };
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.utimensat(linux.AT.FDCWD, lock, &t, 0)));
+    const held_lock = try arena.dupeSentinel(u8, try join(arena, std.fs.path.dirname(l2.fs).?, "lock"), 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.utimensat(linux.AT.FDCWD, held_lock, &t, 0)));
     // A floor no disk meets.
     s.limits.min_free_pct = 100;
     s.collect(arena, io);
     try std.testing.expect(try s.open(arena, io, old) == null);
-    (try s.open(arena, io, new)).?.layer.lock.close(io);
+    try std.testing.expect(try s.open(arena, io, new) == null);
+    (try s.open(arena, io, held)).?.layer.lock.close(io);
+    try std.testing.expectEqual(@as(usize, 1), (try layerNames(arena, io, s)).len);
 }
 
 test "native store: under the disk's floor a pass takes what its budget allows of the layers" {

@@ -26,15 +26,19 @@
 //! What an honest job loses is a rebuild, and not on a loop: an entry used in the last day
 //! (`Limits.idle_s`) stays though the store is over its cap, so a store whose working set is over
 //! the cap goes over it rather than throw away what the next job needs. What stops that growing
-//! is the disk: with less than `Limits.min_free_pct` of it free, layers (`Store.collect`) and then
-//! entries go until that much is free, whatever the caps say, sparing only those used in the last
-//! hour (`Limits.recent_s`).
+//! is the disk: with less than `Limits.min_free_pct` of it free, layers (`Store.collect`), then
+//! blobs, then entries go, the least recently used first, until that much is free, whatever the
+//! caps say and however recently they were used: only what a running job holds stays (its layers,
+//! its images and its volumes, by their locks). Each time the store goes under its floor it says
+//! so, once, and once when it is back above (`report`). The floor is looked at during the
+//! runner's own writes too, every `disk.check_every` bytes (`watch`), not only at a job's end.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const Store = @import("Store.zig");
 const reaper = @import("reaper.zig");
+const disk = @import("disk.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -54,10 +58,8 @@ pub const Limits = struct {
     /// With less than this percentage of the store's filesystem free, entries go whatever the
     /// caps say (`RUNNER_NATIVE_MIN_FREE_PCT`).
     min_free_pct: u8 = default_min_free_pct,
-    /// Tests: an entry used this recently stays under a cap.
+    /// Tests: an entry used this recently stays under a cap. Under the disk's floor it does not.
     idle_s: i64 = 24 * 60 * 60,
-    /// Tests: an entry used this recently stays even when the disk is short.
-    recent_s: i64 = 60 * 60,
     /// How long one job's end may spend deleting. Each entry costs a measure on top (`measureOne`).
     budget_ms: i64 = 1500,
     /// Tests: the pass's clock stands still at this reading (ms), so that the budget runs out
@@ -148,11 +150,26 @@ pub const job_mark = "holds-trees";
 /// Past this many directories in `jobs/` a pass stops looking and takes one to be an older job.
 const max_jobs = 4096;
 
-/// One pass, under `gc.lock`.
+/// One pass, under `gc.lock`, which looks at the disk's floor itself.
 pub fn run(s: Store, io: std.Io) void {
+    var a: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer a.deinit();
+    runFloor(s, io, FloorPass.begin(a.allocator(), io, s));
+}
+
+/// One pass, `fp` what the disk was short of when `Store.collect` began and what its layers freed
+/// of it (null: not short). What it did under the floor is said, if the store has just gone under
+/// it, and that it is back above, if it is (`report`).
+pub fn runFloor(s: Store, io: std.Io, fp: ?FloorPass) void {
     var pass: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer pass.deinit();
     const arena = pass.allocator();
+    var floor_pass = fp;
+    evictPass(arena, s, io, if (floor_pass) |*p| p else null);
+    report(arena, s, if (floor_pass) |*p| p else null);
+}
+
+fn evictPass(arena: Allocator, s: Store, io: std.Io, fp: ?*FloorPass) void {
     const lim = s.limits;
     // What a deadline left first: nothing more goes until what already went is gone. Synced first,
     // and once: a runner that died may not have synced it, and a slow disk must not take what the
@@ -184,14 +201,13 @@ pub fn run(s: Store, io: std.Io) void {
     if (lim.images_max_bytes > 0 and over_by > 0 and blobs.evict(arena, io, s.root, over_by))
         evicted = capped(arena, io, s.root, trees, lim.images_max_bytes, blobs.bytes, lim, &budget, &synced, "images") or evicted;
     if (!synced) return;
-    if (shortOf(arena, io, s)) |short| {
-        var left = short;
+    if (fp) |p| if (p.left() > 0) {
         const before = blobs.bytes;
-        _ = blobs.evict(arena, io, s.root, left);
-        left -|= before - blobs.bytes;
+        if (!blobs.evict(arena, io, s.root, p.left())) p.blobs_held = blobs.bytes;
+        p.blob_bytes += before - blobs.bytes;
         const all = std.mem.concat(arena, Entry, &.{ vols, trees }) catch return;
-        evicted = floor(arena, io, s.root, all, &left, lim, &budget, &synced) or evicted;
-    }
+        evicted = floor(arena, io, s.root, all, p, &budget, &synced) or evicted;
+    };
     if (evicted) {
         if (!wait) dropRefs(arena, io, s.root);
         if (synced) for (all_areas) |a| if (!removeDead(arena, io, s.root, a, &budget, lim.stuck_retry_ms)) return;
@@ -206,26 +222,187 @@ pub fn shortOf(arena: Allocator, io: std.Io, s: Store) ?u64 {
     return shortBy(arena, s.root, s.limits.min_free_pct);
 }
 
-/// Entries evicted, the longest unused first, until `left` bytes are gone, sparing what was used
-/// in the last `recent_s`; whether any was. A size not known is measured first: an upgrade on a
-/// nearly full disk finds nothing measured, and counting those as 0 would take them all. What a
-/// walk cut short is the last to go in this pass, as how much it freed is not known. The deadline
+/// One collect's work under the disk's floor: what it was short of and what each part freed, or
+/// could not as a job held it, for the line that says so (`report`).
+pub const FloorPass = struct {
+    /// Bytes short of the floor when the pass began.
+    short: u64,
+    /// The filesystem then.
+    fs: disk.Space,
+    pct: u8,
+    layers: u32 = 0,
+    layer_bytes: u64 = 0,
+    blob_bytes: u64 = 0,
+    entries: u32 = 0,
+    entry_bytes: u64 = 0,
+    /// What a running job held, so stayed: layers and entries (images, rootfs, seeds, volumes)
+    /// tried, and the blobs while an image unpacks.
+    held: u32 = 0,
+    held_bytes: u64 = 0,
+    blobs_held: u64 = 0,
+
+    /// The pass's start, when the disk is short (`shortOf`).
+    pub fn begin(arena: Allocator, io: std.Io, s: Store) ?FloorPass {
+        const short = shortOf(arena, io, s) orelse return null;
+        const fs = fsOf(arena, s.root) orelse return null;
+        return .{ .short = short, .fs = fs, .pct = s.limits.min_free_pct };
+    }
+
+    pub fn layerGone(p: *FloorPass, bytes: u64) void {
+        p.layers += 1;
+        p.layer_bytes += bytes;
+    }
+
+    pub fn layerHeld(p: *FloorPass, bytes: u64) void {
+        p.held += 1;
+        p.held_bytes += bytes;
+    }
+
+    fn freed(p: FloorPass) u64 {
+        return p.layer_bytes +| p.blob_bytes +| p.entry_bytes;
+    }
+
+    /// What the disk is still short of, as far as this pass knows.
+    pub fn left(p: FloorPass) u64 {
+        return p.short -| p.freed();
+    }
+};
+
+/// Entries evicted, the least recently used first, until `fp` is short of nothing; whether any
+/// was. However recently an entry was used it goes: what stays is what a job holds
+/// (`evictEntry`), counted in `fp`. A size not known is measured first: an upgrade on a nearly
+/// full disk finds nothing measured, and counting those as 0 would take them all. What a walk
+/// cut short is the last to go in this pass, as how much it freed is not known. The deadline
 /// counts from the first walk: each costs up to `measure_again_ms`.
-fn floor(arena: Allocator, io: std.Io, root: []const u8, entries: []Entry, left: *u64, lim: Limits, budget: *const Budget, synced: *bool) bool {
+fn floor(arena: Allocator, io: std.Io, root: []const u8, entries: []Entry, fp: *FloorPass, budget: *const Budget, synced: *bool) bool {
     std.mem.sort(Entry, entries, {}, olderFirst);
     var evicted = false;
     for (entries) |*e| {
-        if (left.* == 0 or !synced.* or (evicted and budget.late())) break;
-        if (e.private or lim.recent_s > now(io) - e.used_s) continue;
+        if (fp.left() == 0 or !synced.* or (evicted and budget.late())) break;
+        if (e.private) continue;
         // No time left to walk it: the next may be known.
         if (e.measured_s == 0 and budget.late()) continue;
         const whole = e.measured_s != 0 or measure(arena, io, e, measure_again_ms);
-        if (!evictEntry(arena, io, root, e.*, synced)) continue;
+        if (!evictEntry(arena, io, root, e.*, synced)) {
+            fp.held += 1;
+            fp.held_bytes += e.bytes;
+            continue;
+        }
         evicted = true;
-        left.* -|= e.bytes;
+        fp.entries += 1;
+        fp.entry_bytes += e.bytes;
         if (!whole) break;
     }
     return evicted;
+}
+
+/// Whether the store is under its floor, as last said (`report`): one line going under, one
+/// coming back, not one a pass.
+var below = std.atomic.Value(bool).init(false);
+/// Whether, under the floor, a pass that could free nothing has been said.
+var said_stuck = std.atomic.Value(bool).init(false);
+/// Tests: the lines `report` says, as well as the log.
+var test_log: ?*std.Io.Writer.Allocating = null;
+
+/// After a pass: under the floor, said once as the store goes under it, with what the pass
+/// evicted and what it could not as a job held it, and once more if a later pass can free
+/// nothing; back above it, said once.
+fn report(arena: Allocator, s: Store, fp: ?*const FloorPass) void {
+    const mib = 1024 * 1024;
+    if (fp) |p| {
+        const floor_bytes = p.fs.total / 100 * p.pct;
+        const first = !below.swap(true, .acq_rel);
+        if (first) said_stuck.store(false, .release);
+        const stuck = p.freed() == 0;
+        const why_stuck: []const u8 = if (!stuck) "" else if (p.held > 0 or p.blobs_held > 0)
+            "; nothing could be freed: what is left of the store is held by running jobs"
+        else
+            "; nothing could be freed: the store has nothing left to evict";
+        if (first) {
+            say(arena, .warn, "native: the store's filesystem ({s}) has {d} MiB free, under its floor of {d}% ({d} MiB): " ++
+                "evicted {d} layers ({d} MiB), {d} MiB of blobs and {d} entries ({d} MiB), freeing {d} MiB of the {d} MiB short; " ++
+                "{d} held by running jobs ({d} MiB) and {d} MiB of blobs an unpack holds stay{s}", .{
+                s.root,              p.fs.available / mib, p.pct,              floor_bytes / mib,
+                p.layers,            p.layer_bytes / mib,  p.blob_bytes / mib, p.entries,
+                p.entry_bytes / mib, p.freed() / mib,      p.short / mib,      p.held,
+                p.held_bytes / mib,  p.blobs_held / mib,   why_stuck,
+            });
+            if (stuck) said_stuck.store(true, .release);
+        } else if (stuck and !said_stuck.swap(true, .acq_rel)) {
+            say(arena, .warn, "native: the store's filesystem ({s}) is still under its floor of {d}% with {d} MiB free{s} " ++
+                "({d} held, {d} MiB)", .{ s.root, p.pct, p.fs.available / mib, why_stuck, p.held, p.held_bytes / mib });
+        }
+        return;
+    }
+    if (!below.load(.acquire)) return;
+    // Not short by `shortOf`, which says nothing while the reaper deletes: by the disk alone.
+    if (shortBy(arena, s.root, s.limits.min_free_pct) != null) return;
+    if (!below.swap(false, .acq_rel)) return;
+    const fs = fsOf(arena, s.root);
+    say(arena, .info, "native: the store's filesystem ({s}) is back above its floor of {d}%: {d} MiB free", .{
+        s.root, s.limits.min_free_pct, if (fs) |f| f.available / mib else 0,
+    });
+}
+
+fn say(arena: Allocator, comptime level: std.log.Level, comptime fmt: []const u8, args: anytype) void {
+    const line = std.fmt.allocPrint(arena, fmt, args) catch return;
+    switch (level) {
+        .warn => std.log.warn("{s}", .{line}),
+        else => std.log.info("{s}", .{line}),
+    }
+    if (builtin.is_test) if (test_log) |w| w.writer.print("{s}\n", .{line}) catch return;
+}
+
+/// The store whose floor the runner's own writes look at (`disk.grew`): the first a runner's job
+/// gives (`Backend.init`), whose root and limits every job of the process shares. Tests watch
+/// nothing unless one says so (`test_watch`).
+const Watched = struct {
+    root_buf: [linux.PATH_MAX]u8 = undefined,
+    root_len: usize = 0,
+    max_bytes: u64 = 0,
+    limits: Limits = .{},
+    io: std.Io = undefined,
+};
+var watched: Watched = .{};
+/// 0 nothing watched, 1 being set, 2 set: written once, then only read.
+var watched_state = std.atomic.Value(u8).init(0);
+/// Whether a look at the floor is running: the writes of other threads go on meanwhile.
+var checking = std.atomic.Value(bool).init(false);
+/// Tests: `watch` takes the store given.
+var test_watch = false;
+
+/// `s`'s floor looked at every `disk.check_every` bytes the runner writes into it.
+pub fn watch(io: std.Io, s: Store) void {
+    if (builtin.is_test and !test_watch) return;
+    if (s.root.len == 0 or s.root.len > linux.PATH_MAX) return;
+    if (watched_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) return;
+    @memcpy(watched.root_buf[0..s.root.len], s.root);
+    watched.root_len = s.root.len;
+    watched.max_bytes = s.max_bytes;
+    watched.limits = s.limits;
+    watched.io = io;
+    watched_state.store(2, .release);
+    disk.onGrowth(checkFloor);
+}
+
+/// The watched store's floor: if the disk is short, a collect (`Store.collect`, which reports);
+/// if not, whether it is back above. Skipped while another thread's look runs, and a collect
+/// another runner or thread is running (`gc.lock`) is left to do it.
+fn checkFloor() void {
+    if (watched_state.load(.acquire) != 2) return;
+    if (checking.swap(true, .acquire)) return;
+    defer checking.store(false, .release);
+    var a: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const s: Store = .{
+        .root = watched.root_buf[0..watched.root_len],
+        .max_bytes = watched.max_bytes,
+        .limits = watched.limits,
+        .defer_delete = true,
+    };
+    if (shortOf(arena, watched.io, s) == null) return report(arena, s, null);
+    s.collect(arena, watched.io);
 }
 
 fn now(io: std.Io) i64 {
@@ -306,40 +483,26 @@ fn capped(arena: Allocator, io: std.Io, root: []const u8, entries: []Entry, max:
 /// when no one can tell.
 fn shortBy(arena: Allocator, root: []const u8, pct: u8) ?u64 {
     if (pct == 0) return null;
-    const z = arena.dupeSentinel(u8, root, 0) catch return null;
-    var st: Statfs = undefined;
-    if (linux.errno(linux.syscall2(.statfs, @intFromPtr(z.ptr), @intFromPtr(&st))) != .SUCCESS)
-        return null;
-    const want = st.blocks / 100 * pct;
-    if (st.bavail >= want) return null;
-    return (want - st.bavail) *| (std.math.cast(u64, st.frsize) orelse return null);
+    const fs = fsOf(arena, root) orelse return null;
+    const want = fs.total / 100 * pct;
+    if (fs.available >= want) return null;
+    return want - fs.available;
 }
+
+/// The store's filesystem as the floor sees it: `test_fs` in a test that gives one.
+fn fsOf(arena: Allocator, root: []const u8) ?Space {
+    if (builtin.is_test) if (test_fs) |f| return f;
+    return space(arena, root);
+}
+
+/// Tests: the store's filesystem as `shortBy` reads it, in place of `statfs`'s.
+var test_fs: ?Space = null;
 
 /// The filesystem at a path, in bytes, as `shortBy` sees it: for `zig-runner --check`'s look at
 /// whether the store's caps and floor fit it (`capsFit`).
-pub const Space = struct {
-    total: u64,
-    /// Free to a process that is not root: what `shortBy` holds against the floor.
-    available: u64,
-    /// `f_type`: overlayfs is `overlayfs_magic`.
-    fs_type: u64,
-};
-
-pub const overlayfs_magic: u64 = 0x794c7630;
-
-/// `path`'s filesystem, or null when it cannot be read.
-pub fn space(arena: Allocator, path: []const u8) ?Space {
-    const z = arena.dupeSentinel(u8, path, 0) catch return null;
-    var st: Statfs = undefined;
-    if (linux.errno(linux.syscall2(.statfs, @intFromPtr(z.ptr), @intFromPtr(&st))) != .SUCCESS)
-        return null;
-    const block = std.math.cast(u64, st.frsize) orelse return null;
-    return .{
-        .total = st.blocks *| block,
-        .available = st.bavail *| block,
-        .fs_type = std.math.cast(u64, st.type) orelse 0,
-    };
-}
+pub const Space = disk.Space;
+pub const overlayfs_magic = disk.overlayfs_magic;
+pub const space = disk.space;
 
 /// Whether the store's caps (`RUNNER_NATIVE_STORE_MAX_MB`, `_VOLUMES_MAX_MB`, `_IMAGES_MAX_MB`)
 /// and the disk's floor (`RUNNER_NATIVE_MIN_FREE_PCT`) fit the filesystem the store is on, and
@@ -405,22 +568,6 @@ test "the store's caps and floor fit its filesystem, or how they do not" {
     try std.testing.expectEqual(Fit.floor_only, capsFit(store_max, .{ .volumes_max_bytes = 0 }, big, true));
     try std.testing.expectEqual(Fit.unbounded, capsFit(store_max, .{ .volumes_max_bytes = 0, .min_free_pct = 0 }, big, true));
 }
-
-/// `struct statfs`, on the 64-bit machines the runner has.
-const Statfs = extern struct {
-    type: i64,
-    bsize: i64,
-    blocks: u64,
-    bfree: u64,
-    bavail: u64,
-    files: u64,
-    ffree: u64,
-    fsid: [2]i32,
-    namelen: i64,
-    frsize: i64,
-    flags: i64,
-    spare: [4]i64,
-};
 
 /// The entries of the tree areas, what dead runners left of a tree they were making, and stray
 /// lock files and sizes removed on the way: `.tmp-<key>` (`ensure`), `<name>.new-<n>`
@@ -1528,16 +1675,162 @@ test "native eviction: a job container's named volume goes as a cache volume doe
     again.share();
 }
 
-test "native eviction: the disk's floor spares only what was used in the last hour" {
+test "native eviction: the disk's floor spares what a job holds, not what was used a moment ago" {
     const f = try Fixture.init();
     defer f.deinit();
+    defer resetFloor();
     const today = try f.volume("today", 6000, 0);
     const yesterday = try f.volume("yesterday", 6000, 1);
+    const held = try f.hold("held");
+    defer held.release(testing.io);
+    try f.fill(held.dir, 6000);
+    try f.age(held.dir, 30);
     // No cap, and a floor no disk meets: only the disk asks for room.
     f.s.limits = .{ .volumes_max_bytes = 0, .min_free_pct = 100 };
     run(f.s, testing.io);
-    try testing.expect(f.there(today));
+    try testing.expect(!f.there(today));
     try testing.expect(!f.there(yesterday));
+    try testing.expect(f.there(held.dir));
+}
+
+/// A volume as `Fixture.volume` makes it, last used `s` seconds ago.
+fn usedAgo(f: *Fixture, name: []const u8, bytes: usize, s: i64) ![]const u8 {
+    const dir = try f.volume(name, bytes, 0);
+    const p = try std.fmt.allocPrintSentinel(f.arena(), "{s}.lock", .{dir}, 0);
+    const sec = now(testing.io) - s;
+    const t = [2]linux.timespec{ .{ .sec = sec, .nsec = 0 }, .{ .sec = sec, .nsec = 0 } };
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.utimensat(linux.AT.FDCWD, p, &t, 0)));
+    return dir;
+}
+
+/// A pass short of `short` bytes, as `floor` takes it.
+fn testPass(short: u64) FloorPass {
+    return .{ .short = short, .fs = .{ .total = 0, .available = 0, .fs_type = 0 }, .pct = 0 };
+}
+
+/// What the floor's tests leave: no filesystem of their own, no lines kept, and the store taken
+/// to be above its floor, as a process starts.
+fn resetFloor() void {
+    test_fs = null;
+    test_log = null;
+    below.store(false, .release);
+    said_stuck.store(false, .release);
+}
+
+test "native eviction: under the disk's floor the least recently used go, though all were used minutes ago, until it is above" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    defer resetFloor();
+    // A busy hour: everything used in the last ten minutes.
+    const m10 = try usedAgo(f, "m10", 6000, 10 * 60);
+    const m5 = try usedAgo(f, "m5", 6000, 5 * 60);
+    const m3 = try usedAgo(f, "m3", 6000, 3 * 60);
+    const m1 = try usedAgo(f, "m1", 6000, 60);
+    // A 10% floor on 100,000 bytes, 3,000 free: 7,000 short, which two of them cover.
+    test_fs = .{ .total = 100_000, .available = 3_000, .fs_type = 0 };
+    f.s.limits = .{ .volumes_max_bytes = 0, .min_free_pct = 10 };
+    run(f.s, testing.io);
+    try testing.expect(!f.there(m10) and !f.there(m5));
+    try testing.expect(f.there(m3) and f.there(m1));
+    try testing.expectEqual(@as(usize, 0), try f.deadLeft());
+}
+
+test "native eviction: under the disk's floor what a running job holds stays: its volume and its image" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    defer resetFloor();
+    const io = testing.io;
+    const held = try f.hold("held");
+    defer held.release(io);
+    try f.fill(held.dir, 6000);
+    try f.age(held.dir, 30);
+    const image = try testTree(f, "oci/images", "i1", 6000, 30);
+    const image_lock = (try OciStore.holdDir(f.arena(), io, image)).?;
+    defer image_lock.close(io);
+    try f.age(image, 30);
+    const free_image = try testTree(f, "oci/images", "i2", 6000, 20);
+    const recent = try usedAgo(f, "recent", 6000, 60);
+    // Short of more than the store holds: everything that can go goes.
+    test_fs = .{ .total = 1 << 30, .available = 0, .fs_type = 0 };
+    f.s.limits = .{ .volumes_max_bytes = 0, .images_max_bytes = 0, .min_free_pct = 10 };
+    run(f.s, io);
+    try testing.expect(f.there(held.dir) and f.there(image));
+    try testing.expect(!f.there(free_image) and !f.there(recent));
+    // The job's own file is where it left it.
+    _ = try std.Io.Dir.cwd().statFile(io, try std.fmt.allocPrint(f.arena(), "{s}/f", .{held.dir}), .{});
+    // Again, as every pass under the floor will: still there.
+    run(f.s, io);
+    try testing.expect(f.there(held.dir) and f.there(image));
+}
+
+test "native eviction: going under the floor is said once, with what went and what a job held, and coming back once" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    defer resetFloor();
+    const io = testing.io;
+    var log: std.Io.Writer.Allocating = .init(f.arena());
+    resetFloor();
+    test_log = &log;
+    const gib: u64 = 1 << 30;
+    const old = try usedAgo(f, "old", 6000, 10 * 60);
+    const held = try f.hold("held");
+    defer held.release(io);
+    try f.fill(held.dir, 6000);
+    f.s.limits = .{ .volumes_max_bytes = 0, .min_free_pct = 10 };
+    // 1 GiB free of 100: 9 GiB short of the floor.
+    test_fs = .{ .total = 100 * gib, .available = gib, .fs_type = 0 };
+    run(f.s, io);
+    try testing.expect(!f.there(old) and f.there(held.dir));
+    const first = log.written();
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, "\n"));
+    try testing.expect(std.mem.indexOf(u8, first, "has 1024 MiB free, under its floor of 10% (10240 MiB)") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "and 1 entries (0 MiB)") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "of the 9216 MiB short; 1 held by running jobs") != null);
+    // Still under it, with only the held volume left: said once that nothing more can go.
+    run(f.s, io);
+    run(f.s, io);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, log.written(), "\n"));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "is still under its floor of 10% with 1024 MiB free; nothing could be freed: " ++
+        "what is left of the store is held by running jobs (1 held") != null);
+    // Room again: said once.
+    test_fs = .{ .total = 100 * gib, .available = 50 * gib, .fs_type = 0 };
+    run(f.s, io);
+    run(f.s, io);
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, log.written(), "\n"));
+    try testing.expect(std.mem.endsWith(u8, log.written(), "is back above its floor of 10%: 51200 MiB free\n"));
+    // And under it again: said again.
+    test_fs = .{ .total = 100 * gib, .available = gib, .fs_type = 0 };
+    run(f.s, io);
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, log.written(), "\n"));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, log.written(), "under its floor of 10% (10240 MiB)"));
+}
+
+test "native eviction: the runner's writes into the store look at the floor between jobs' ends" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    defer resetFloor();
+    const io = testing.io;
+    try f.tmp.dir.createDirPath(io, "layers");
+    const recent = try usedAgo(f, "recent", 6000, 60);
+    test_fs = .{ .total = 100_000, .available = 3_000, .fs_type = 0 };
+    f.s.limits = .{ .volumes_max_bytes = 0, .min_free_pct = 10 };
+    test_watch = true;
+    watch(io, f.s);
+    defer {
+        disk.onGrowth(null);
+        watched_state.store(0, .release);
+        test_watch = false;
+    }
+    // Less than an interval written since the last look: no look.
+    const at = disk.testWritten() % disk.check_every;
+    if (at + 1 < disk.check_every) {
+        disk.grew(1);
+        try testing.expect(f.there(recent));
+    }
+    // An interval written, as a pull's blobs are, with no job's end in between: it goes.
+    disk.grew(disk.check_every);
+    reaper.drain(io);
+    try testing.expect(!f.there(recent));
 }
 
 /// Writes zeros into `path` until the filesystem says it is full; the bytes written.
@@ -1781,7 +2074,7 @@ fn raceVolume(r: *Race, arena: Allocator, i: usize, n: usize) !void {
 test "native eviction: jobs racing collects never lose a volume they hold" {
     const f = try Fixture.init();
     defer f.deinit();
-    f.s.limits = .{ .volumes_max_bytes = 1, .min_free_pct = 0, .idle_s = 0, .recent_s = 0, .remeasure_s = 0 };
+    f.s.limits = .{ .volumes_max_bytes = 1, .min_free_pct = 0, .idle_s = 0, .remeasure_s = 0 };
     try Store.prepare(f.arena(), testing.io, f.s.root, .{ .check_parents = false });
     var r: Race = .{ .s = f.s, .deadline_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 1500 };
     try r.go(raceVolume);
@@ -2103,10 +2396,10 @@ test "native eviction: under the floor, a volume never measured is measured befo
         try big.writeStreamingAll(testing.io, &(@as([65536]u8, @splat('x'))));
     }
     const short: u64 = 60 * 1024;
-    var left = short;
+    var left = testPass(short);
     var synced = true;
     var budget: Budget = .init(testing.io, 5000);
-    _ = floor(f.arena(), testing.io, f.s.root, try listVolumes(f.arena(), testing.io, f.s.root), &left, f.s.limits, &budget, &synced);
+    _ = floor(f.arena(), testing.io, f.s.root, try listVolumes(f.arena(), testing.io, f.s.root), &left, &budget, &synced);
     var there: usize = 0;
     for (dirs) |d| there += @intFromBool(f.there(d));
     try testing.expectEqual(@as(usize, 7), there);
@@ -2431,10 +2724,10 @@ test "native eviction: past its deadline the floor measures nothing more" {
         d.* = try f.volume(Hostile.p(f, "v{d}", .{i}), 10, 30);
         try std.Io.Dir.cwd().deleteFile(testing.io, Hostile.p(f, "{s}.size", .{d.*}));
     }
-    var left: u64 = 1 << 40;
+    var left = testPass(1 << 40);
     var synced = true;
     var budget: Budget = .init(testing.io, -1);
-    try testing.expect(!floor(arena, testing.io, f.s.root, try listVolumes(arena, testing.io, f.s.root), &left, f.s.limits, &budget, &synced));
+    try testing.expect(!floor(arena, testing.io, f.s.root, try listVolumes(arena, testing.io, f.s.root), &left, &budget, &synced));
     for (dirs) |d| try testing.expect(!isFile(Hostile.p(f, "{s}.size", .{d})));
 }
 
@@ -2642,7 +2935,7 @@ test "native eviction: jobs racing collects never lose a tree they hold, and mak
     defer f.deinit();
     const oci: OciStore = .{ .root = f.s.root };
     try oci.prepare(f.arena(), testing.io);
-    f.s.limits = .{ .images_max_bytes = 1, .volumes_max_bytes = 0, .min_free_pct = 0, .idle_s = 0, .recent_s = 0, .remeasure_s = 0 };
+    f.s.limits = .{ .images_max_bytes = 1, .volumes_max_bytes = 0, .min_free_pct = 0, .idle_s = 0, .remeasure_s = 0 };
     try Store.prepare(f.arena(), testing.io, f.s.root, .{ .check_parents = false });
     var r: Race = .{ .s = f.s, .deadline_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 1500 };
     try r.go(raceTree);
@@ -2774,10 +3067,10 @@ test "native eviction: a late floor passes over a volume never measured for one 
     const unknown = try f.volume("unknown", 10, 40);
     try std.Io.Dir.cwd().deleteFile(testing.io, Hostile.p(f, "{s}.size", .{unknown}));
     const known = try f.volume("known", 10, 30);
-    var left: u64 = 1 << 40;
+    var left = testPass(1 << 40);
     var synced = true;
     var budget: Budget = .init(testing.io, -1);
-    try testing.expect(floor(arena, testing.io, f.s.root, try listVolumes(arena, testing.io, f.s.root), &left, f.s.limits, &budget, &synced));
+    try testing.expect(floor(arena, testing.io, f.s.root, try listVolumes(arena, testing.io, f.s.root), &left, &budget, &synced));
     try testing.expect(f.there(unknown) and !f.there(known));
     try testing.expect(!isFile(Hostile.p(f, "{s}.size", .{unknown})));
 }

@@ -87,7 +87,6 @@ const limits: evict.Limits = .{
     .images_max_bytes = 8 * 1024,
     .min_free_pct = 0,
     .idle_s = 0,
-    .recent_s = 0,
     .remeasure_s = 0,
 };
 
