@@ -533,31 +533,42 @@ test "close does not wait for a peer that stopped reading, beyond its limit" {
     try server.start(gpa, io, .stall);
     defer server.stop();
     var buf: [64]u8 = undefined;
-    var ws = try net_client.Ws.open(gpa, io, .{ .url = server.url(&buf), .queue_limit = 4096, .close_wait = .fromMilliseconds(300) });
-    const Sender = struct {
-        ws: *net_client.Ws,
-        fn run(self: *@This()) void {
-            const msg: [2048]u8 = @splat('s');
-            while (true) self.ws.sendText(&msg) catch return;
-        }
-    };
-    var sender: Sender = .{ .ws = &ws };
-    var task = try io.concurrent(Sender.run, .{&sender});
-    var last: usize = 0;
-    var steady: u32 = 0;
-    while (steady < 30) {
-        try io.sleep(.fromMilliseconds(10), .awake);
-        const q = ws.counts().queued;
-        steady = if (q == last and q > 0) steady + 1 else 0;
-        last = q;
-    }
-    task.cancel(io);
-    // The queue is full and the writer blocked: the close frame cannot be written. `close` gives up
-    // at its limit (the wait of 300 ms and 3 s), not at TCP's.
+    var ws = try net_client.Ws.open(gpa, io, .{ .url = server.url(&buf), .queue_limit = 4096, .close_wait = .fromMilliseconds(300), .close_flush = .fromMilliseconds(500) });
+    // One message bigger than the kernel can hold for a peer that reads nothing (a message over the
+    // queue's limit is taken whole into an empty queue), so the writer is blocked whatever the
+    // machine's speed. A queue that had only looked steady for 300 ms was not enough (CI's Database
+    // tests job, under ThreadSanitizer): a writer stopped by the kernel for 200 ms can go on for
+    // megabytes after, so the close frame was written and `close` ended at `close_wait`, early.
+    const msg = try gpa.alloc(u8, unreadCapacity(io) + 4 * 1024 * 1024);
+    defer gpa.free(msg);
+    @memset(msg, 's');
+    try ws.sendText(msg);
     const started = std.Io.Clock.awake.now(io);
     ws.close();
     const took = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-    // TCP's would be many minutes.
-    try std.testing.expect(took >= 2000 and took < 60_000);
+    // What was queued could not all be written, so the close frame never was: the library's
+    // `close_flush` ended it, not the belt `close` keeps itself, and not TCP's limit (many minutes,
+    // which only this generous bound stands for).
+    try std.testing.expectEqual(@as(?net_client.Error, error.Timeout), ws.ended_as.err);
+    try std.testing.expect(ws.ended_as.unsent > 0);
+    try std.testing.expect(!ws.ended_as.dropped);
+    try std.testing.expect(took < 60_000);
     server.release();
+}
+
+/// The most bytes the kernel holds for a TCP peer that reads nothing: the sender's buffer and the
+/// receiver's at their largest (`tcp_wmem` and `tcp_rmem`, the third figure). 64 MiB where they
+/// cannot be read.
+fn unreadCapacity(io: std.Io) usize {
+    const fallback = 64 * 1024 * 1024;
+    var total: usize = 0;
+    for ([_][]const u8{ "/proc/sys/net/ipv4/tcp_wmem", "/proc/sys/net/ipv4/tcp_rmem" }) |path| {
+        var buf: [128]u8 = undefined;
+        const text = std.Io.Dir.cwd().readFile(io, path, &buf) catch return fallback;
+        var fields = std.mem.tokenizeAny(u8, text, " \t\n");
+        _ = fields.next();
+        _ = fields.next();
+        total += std.fmt.parseInt(usize, fields.next() orelse return fallback, 10) catch return fallback;
+    }
+    return total;
 }
