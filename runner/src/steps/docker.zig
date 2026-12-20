@@ -353,7 +353,7 @@ pub fn containerEnv(x: *Exec, dr: DockerRun, state: []const job_mod.EnvVar) !Con
         &plain,
         &secret,
         &x.err_msg,
-    ) catch return error.EngineFailed;
+    ) catch return error.RunnerFailed;
     if (try x.idToken()) |t| {
         try plain.append(arena, t.url);
         try secret.append(arena, t.token);

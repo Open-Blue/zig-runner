@@ -415,7 +415,7 @@ sequenceDiagram
    SIGTERM in 7500 ms and SIGKILL in 10000 ms.`
 3. **The sandbox ends, killed.** In `Backend.execScript`, `b.exec` returns with `ended.killed`.
    The step's secrets' files are removed, the remaining output is flushed, and the function
-   returns `error.EngineFailed` with "the step was stopped". Nothing is published, and step 3's
+   returns `error.RunnerFailed` with "the step was stopped". Nothing is published, and step 3's
    upper stays in the job as an unkeyed layer.
 4. **`runResolvedStep`** sees that the watch interrupted the step (`Watch.end` returns
    `.cancelled`) and calls `stepInterrupted` instead of failing the step. The log gets

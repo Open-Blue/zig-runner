@@ -783,7 +783,7 @@ pub fn plan(
     const repo = job.github.repository;
     if (!opts.package_caches or repo.len == 0) return p;
     const owner: ?u32 = if (volume_owner) |base|
-        base + @as(u32, if (as_runner) dagger_runner_uid else 0)
+        base + @as(u32, if (as_runner) runner_uid else 0)
     else
         null;
     const used = set_up.cachesUsedIn(job, std.mem.eql(u8, scope, "repo"));
@@ -975,7 +975,7 @@ const zig_index = for (set_up.package_cache_dirs, 0..) |d, i| {
 } else unreachable;
 
 /// `runner_user`'s uid in the provisioned image.
-pub const dagger_runner_uid = 1001;
+pub const runner_uid = 1001;
 
 /// "Set up job"'s line on the seeds.
 pub fn seedNote(
@@ -1177,7 +1177,7 @@ test "native volumes: shared ones are used at once, locked ones in turn, private
     try std.testing.expect(linux.errno(linux.flock(probe.handle, lock_ex | lock_nb)) == .SUCCESS);
 }
 
-test "native volumes: the job's caches, by scope and step user, as the Dagger backend names them" {
+test "native volumes: the job's caches, by scope and step user, as the Dagger backend named them" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();

@@ -1513,8 +1513,8 @@ test "a local action no commit holds is read from the workspace when its step ru
     try std.testing.expect(std.mem.indexOf(u8, w.written(), "cannot run natively") == null);
 }
 
-/// Runs `steps` natively with no engine, in a job at `sha` of `o/r`: what its log says, and whether it succeeded.
-fn runEngineless(arena: Allocator, cfg: Backend.Config, steps: []const job_mod.Step, sha: []const u8) !struct {
+/// Runs `steps` natively, in a job at `sha` of `o/r`: what its log says, and whether it succeeded.
+fn runNatively(arena: Allocator, cfg: Backend.Config, steps: []const job_mod.Step, sha: []const u8) !struct {
     succeeded: bool,
     log: []const u8,
 } {
@@ -1559,7 +1559,7 @@ test "no engine: a Dockerfile local action an earlier step wrote, action.yml and
         \\printf 'runs:\n  using: docker\n  image: Dockerfile\n' > "$d/action.yml"
         \\printf 'FROM zr-test/base:1\nRUN echo ws-built > /marker\nENTRYPOINT ["sh","-c","echo ran $(cat /marker)"]\n' > "$d/Dockerfile"
     );
-    const res = try runEngineless(arena, cfg, &.{ co, make, localUses("made") }, sha);
+    const res = try runNatively(arena, cfg, &.{ co, make, localUses("made") }, sha);
     errdefer std.debug.print("{s}\n", .{res.log});
     try std.testing.expect(res.succeeded);
     try expectLog(res.log, &.{ "Engine: native", "ran ws-built" });
@@ -1579,7 +1579,7 @@ test "no engine: a local action whose action.yml is in the commit and whose Dock
     const make = testStep(
         \\printf 'FROM zr-test/base:1\nENTRYPOINT ["sh","-c","echo late-dockerfile"]\n' > "$GITHUB_WORKSPACE/act/Dockerfile"
     );
-    const res = try runEngineless(arena, cfg, &.{ co, make, localUses("act") }, sha);
+    const res = try runNatively(arena, cfg, &.{ co, make, localUses("act") }, sha);
     errdefer std.debug.print("{s}\n", .{res.log});
     try std.testing.expect(res.succeeded);
     try expectLog(res.log, &.{"late-dockerfile"});
@@ -1604,7 +1604,7 @@ test "no engine: a local action is judged from the Dockerfile an earlier step ch
     const change = testStep(
         \\printf 'FROM zr-test/base:1\nENTRYPOINT ["sh","-c","echo changed-dockerfile"]\n' > "$GITHUB_WORKSPACE/act/Dockerfile"
     );
-    const res = try runEngineless(arena, cfg, &.{ co, change, localUses("act") }, sha);
+    const res = try runNatively(arena, cfg, &.{ co, change, localUses("act") }, sha);
     errdefer std.debug.print("{s}\n", .{res.log});
     try std.testing.expect(res.succeeded);
     try expectLog(res.log, &.{"changed-dockerfile"});
@@ -1627,7 +1627,7 @@ test "no engine: a local action whose Dockerfile an earlier step spoiled fails i
     const spoil = testStep(
         \\printf 'FROM zr-test/base:1\nONBUILD RUN true\n' > "$GITHUB_WORKSPACE/act/Dockerfile"
     );
-    const failed = try runEngineless(arena, cfg, &.{ co, spoil, localUses("act") }, bad);
+    const failed = try runNatively(arena, cfg, &.{ co, spoil, localUses("act") }, bad);
     try std.testing.expect(!failed.succeeded);
     try expectLog(failed.log, &.{"ONBUILD"});
     try std.testing.expect(std.mem.indexOf(u8, failed.log, "commit-dockerfile") == null);
@@ -1648,7 +1648,7 @@ test "no engine: a node local action in an image with no JavaScript runtime fail
         \\printf 'runs:\n  using: node20\n  main: index.js\n' > "$d/action.yml"
         \\echo 'console.log("ne" + "ver")' > "$d/index.js"
     );
-    const res = try runEngineless(arena, cfg, &.{ co, make, localUses("js") }, sha);
+    const res = try runNatively(arena, cfg, &.{ co, make, localUses("js") }, sha);
     errdefer std.debug.print("{s}\n", .{res.log});
     try std.testing.expect(!res.succeeded);
     try expectLog(res.log, &.{ "JavaScript", "runtime" });

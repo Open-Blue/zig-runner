@@ -324,7 +324,7 @@ const WarmUp = struct {
 
     /// The exit code to stop with, or null when the runners may start.
     pub fn run(w: WarmUp) !?Exit {
-        if (try refuseNativeWithoutEngine(w.arena, w.init.io, w.init, w.cfg, w.err)) |code| return code;
+        if (try refuseUnusableNative(w.arena, w.init.io, w.init, w.cfg, w.err)) |code| return code;
         try resolveZigSeeds(w.arena, w.init, w.cfg, w.zig_seeds);
         return null;
     }
@@ -487,7 +487,7 @@ fn machineCheck(init: std.process.Init, cfg: *const Config, out: *std.Io.Writer,
 
 /// A job native cannot run fails, so a machine that cannot run native steps would fail every job: found now, before
 /// registering, not per job. The exit code to stop with, or null.
-fn refuseNativeWithoutEngine(
+fn refuseUnusableNative(
     arena: std.mem.Allocator,
     io: std.Io,
     init: std.process.Init,
@@ -531,7 +531,7 @@ fn resolveZigSeeds(
 }
 
 /// A Gitea or Forgejo pool (`gitea/poller.zig`): none of the GitHub set-up above applies (App,
-/// registrations to settle, stale sweep, database). The engine and Zig seed checks (`WarmUp`, run
+/// registrations to settle, stale sweep, database). The native and Zig seed checks (`WarmUp`, run
 /// by the pool once the instance took the runner's registration), the HTTP client and the end's
 /// wait for the native store's upkeep are the jobs' own, as GitHub's.
 fn giteaMain(
@@ -1172,7 +1172,7 @@ fn execJobFile(
         if (a.an.title) |t| try err.print(" [{s}]", .{t});
         try err.print(" {s}\n", .{a.an.message});
     }
-    if (res.engine_error) |m| try err.print("job error:\n{s}\n", .{m});
+    if (res.runner_error) |m| try err.print("job error:\n{s}\n", .{m});
     try err.print("job {s}\n", .{if (res.succeeded) "succeeded" else "failed"});
     return @backingInt(if (res.succeeded) Exit.done else Exit.github);
 }

@@ -91,7 +91,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    Refuse["refuseNativeWithoutEngine<br/>probe the native backend:<br/>Backend.reprobe x5"] -->|"native unusable"| Exit4(["exit 4 native"])
+    Refuse["refuseUnusableNative<br/>probe the native backend:<br/>Backend.reprobe x5"] -->|"native unusable"| Exit4(["exit 4 native"])
     Refuse --> Prep["resolveZigSeeds,<br/>settleRegistrations,<br/>stop signals,<br/>StaleSweep"]
     Prep --> Pool["runPool<br/>loop.pool"]
     Pool --> Drain["drain collector"]
@@ -100,7 +100,6 @@ flowchart LR
 
 A machine that cannot run native steps would fail every job, so it is found before registering, not
 per job; systemd and Compose restart on exit 4, and the runner probes again.
-(`refuseNativeWithoutEngine` keeps its name from the Dagger days; #733 renames what is left.)
 
 `settleRegistrations` follows a renamed repository and finds stale runners from earlier runs, which
 `StaleSweep` removes later. Gitea's pool ends the same way, through `loop.poolWith`.
@@ -581,7 +580,7 @@ flowchart LR
     JF -->|"no"| Line(["step-end line"])
 ```
 
-"The runner failed" is `error.EngineFailed`, a name from when an engine ran the steps: the sandbox
+"The runner failed" is `error.RunnerFailed`: the sandbox
 could not start, or an image could not be had. The step and the job fail with why.
 
 The `Evaluator` carries what one step leaves for the next: `GITHUB_ENV` and `GITHUB_PATH` changes,

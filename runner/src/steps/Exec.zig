@@ -50,7 +50,7 @@ ev: *Evaluator,
 job: *const job_mod.Job,
 /// The container after the last exec; each exec starts from it.
 container_id: []const u8,
-/// What went wrong when the runner itself failed (`error.EngineFailed`).
+/// What went wrong when the runner itself failed (`error.RunnerFailed`).
 err_msg: []const u8 = "",
 /// The secrets registered in the session (see `Secrets`).
 secrets: Secrets,
@@ -251,7 +251,7 @@ pub const Out = struct {
 };
 
 /// Runs one script in the job's container, logging as step `num`, and applies its file
-/// commands. `error.EngineFailed` (with `err_msg`) when the runner itself failed (the sandbox).
+/// commands. `error.RunnerFailed` (with `err_msg`) when the runner itself failed (the sandbox).
 pub fn execScript(
     x: *Exec,
     num: u32,
@@ -305,7 +305,7 @@ pub fn resolveRunStep(
     // (#101).
     const script_secret: ?[]const u8 = if (holdsSecret(x.job.*, x.sh, resolved.run.script))
         newSecret(arena, &x.secrets, resolved.run.script, &x.err_msg) catch
-            return error.EngineFailed
+            return error.RunnerFailed
     else
         null;
     resolved.run.script_mounted = script_secret != null;
@@ -336,7 +336,7 @@ pub fn resolveRunStep(
             &x.secrets,
             resolved.run.working_directory.?,
             &x.err_msg,
-        ) catch return error.EngineFailed;
+        ) catch return error.RunnerFailed;
         const alias = try secretAlias(arena, secret_env.len);
         secret_env = try std.mem.concat(arena, SecretRef, &.{ secret_env, &.{.{
             .name = alias,
@@ -850,7 +850,7 @@ pub fn idToken(x: *Exec) !?struct { url: job_mod.EnvVar, token: SecretRef } {
             &x.secrets,
             x.job.job_token,
             &x.err_msg,
-        ) catch return error.EngineFailed;
+        ) catch return error.RunnerFailed;
         x.id_token_secret = id;
         break :id id;
     };

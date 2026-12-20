@@ -728,7 +728,7 @@ pub const Slot = struct { n: u32, lock: std.Io.File };
 /// default for an image whose config sets none.
 pub const image_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// `runner_user`'s ids in the provisioned image (`set_up.provision_runner_script`).
-const runner_uid = 1001;
+const runner_uid = volumes.runner_uid;
 /// Overlay takes at most 500 lower layers, and its options one page: past this many, the stack
 /// is merged into one layer (`flatten`), which costs directories and hard links.
 pub const default_flatten_at = 100;
@@ -2272,7 +2272,7 @@ fn baseEnv(b: *Backend, ev: *Evaluator, plan: anytype) !void {
 }
 
 /// `Exec.execScript` on this backend: one step's script, its output streamed into the job's log,
-/// its file commands applied. `error.EngineFailed` (with `x.err_msg`) when the sandbox failed or
+/// its file commands applied. `error.RunnerFailed` (with `x.err_msg`) when the sandbox failed or
 /// the step was stopped (`abort`).
 ///
 /// Under step caching, a step that does not always run (`Resolved.run.always_run`: no secret, no
@@ -2300,7 +2300,7 @@ pub fn execScript(
     var mount_files: std.ArrayList(sandbox.Spec.File) = .empty;
     if (try b.applyMounts(mounts, &mount_files)) |why| {
         x.err_msg = why;
-        return error.EngineFailed;
+        return error.RunnerFailed;
     }
     // Why the step runs again rather than replay its record (`Exec.execScript`'s, #229).
     var rerun: ?[]const u8 = null;
@@ -2352,7 +2352,7 @@ pub fn execScript(
                 // timeout's is the step's watch's, which says the step was stopped.
                 try b.io.checkCancel();
                 x.err_msg = "the step was stopped";
-                return error.EngineFailed;
+                return error.RunnerFailed;
             },
             else => return e,
         };
@@ -2415,13 +2415,13 @@ pub fn execScript(
         x.sh.flush();
         if (ended.failure.len > 0) {
             x.err_msg = ended.failure;
-            return error.EngineFailed;
+            return error.RunnerFailed;
         }
         if (ended.killed) {
             // Otherwise the step's watch stopped it, and says so.
             if (task_canceled) return error.Canceled;
             x.err_msg = "the step was stopped";
-            return error.EngineFailed;
+            return error.RunnerFailed;
         }
         const all_path = try scripts.fcPath(arena, "all", fc);
         const all = switch (try sandbox.readIn(arena, layer, all_path, max_read)) {
@@ -6920,10 +6920,10 @@ fn cancelSweep(how: SweepHook.How) !void {
         // which the caller then has), or, landing once its steps were done, as it would have.
         try std.testing.expect(std.mem.indexOf(u8, r.text, "Canceled") == null);
         if (got) |res| {
-            errdefer std.debug.print("succeeded {} cancelled {} engine_error {?s}\n", .{
-                res.succeeded, res.cancelled, res.engine_error,
+            errdefer std.debug.print("succeeded {} cancelled {} runner_error {?s}\n", .{
+                res.succeeded, res.cancelled, res.runner_error,
             });
-            if (res.engine_error) |msg| try std.testing.expect(std.mem.indexOf(u8, msg, "Canceled") == null);
+            if (res.runner_error) |msg| try std.testing.expect(std.mem.indexOf(u8, msg, "Canceled") == null);
             if (res.cancelled) {
                 try std.testing.expect(!res.succeeded);
                 // GitHub's cancel leaves the always() steps to run.
@@ -7338,10 +7338,10 @@ test "the native checkout: the commit, its .git, and the checkout's fixed time" 
     }, job, &log);
     const text = w.written();
     if (res.steps[0].outcome != .success or res.steps[1].outcome != .success) {
-        std.debug.print("checkout {s}, check {s}, engine {s}\n{s}\n", .{
+        std.debug.print("checkout {s}, check {s}, runner error {s}\n{s}\n", .{
             @tagName(res.steps[0].outcome),
             @tagName(res.steps[1].outcome),
-            res.engine_error orelse "-",
+            res.runner_error orelse "-",
             text,
         });
         return error.TestUnexpectedResult;
@@ -7453,8 +7453,8 @@ test "the native checkout's submodules: `true` the first level, `recursive` all,
         if (res.steps[0].outcome != .success or res.steps[1].outcome != .success or
             std.mem.indexOf(u8, text, want) == null)
         {
-            std.debug.print("submodules {s}: wanted {s}; engine {s}\n{s}\n", .{
-                c.input orelse "(unset)", want, res.engine_error orelse "-", text,
+            std.debug.print("submodules {s}: wanted {s}; runner error {s}\n{s}\n", .{
+                c.input orelse "(unset)", want, res.runner_error orelse "-", text,
             });
             return error.TestUnexpectedResult;
         }
@@ -7707,7 +7707,7 @@ test "a sparse checkout leaves only what its patterns cover, and hashFiles hashe
         for (wants) |want| if (res.steps[0].outcome != .success or res.steps[1].outcome != .success or
             std.mem.indexOf(u8, text, want) == null)
         {
-            std.debug.print("wanted {s}; engine {s}\n{s}\n", .{ want, res.engine_error orelse "-", text });
+            std.debug.print("wanted {s}; runner error {s}\n{s}\n", .{ want, res.runner_error orelse "-", text });
             return error.TestUnexpectedResult;
         };
     }
@@ -8404,9 +8404,9 @@ test "root runner: a job's own ids, its runner user, and sudo gaining nothing" {
         "/opt/sudo -n cat /proc/self/uid_map | sed 's/^/sudo-map /'";
     const r = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .runner);
     if (r.res.steps[0].outcome != .success) {
-        std.debug.print("step {s}, engine {s}\n{s}\n", .{
+        std.debug.print("step {s}, runner error {s}\n{s}\n", .{
             @tagName(r.res.steps[0].outcome),
-            r.res.engine_error orelse "-",
+            r.res.runner_error orelse "-",
             r.text,
         });
         return error.TestUnexpectedResult;
@@ -9564,8 +9564,8 @@ test "a container job on the native backend: its image pulled with its credentia
     }, job, &log3);
     try std.testing.expect(!res3.succeeded);
     // The reason is the job's error, which the runner writes under Set up job (`loop/job.zig`).
-    const why = res3.engine_error orelse "";
-    errdefer std.debug.print("engine_error: {s}\nlog:\n{s}\n", .{ why, w3.written() });
+    const why = res3.runner_error orelse "";
+    errdefer std.debug.print("runner_error: {s}\nlog:\n{s}\n", .{ why, w3.written() });
     for ([_][]const u8{
         "this job cannot run natively: the native set-up failed (could not pull 127.0.0.1:",
         "credentials",
@@ -9967,7 +9967,7 @@ test "a container job's volume where the runner mounts something fails the job, 
     }, job, &log);
     const text = w.written();
     try std.testing.expect(!res.succeeded);
-    const why = res.engine_error orelse text;
+    const why = res.runner_error orelse text;
     try std.testing.expect(std.mem.indexOf(u8, why, "volume at /__w/r overlaps /__w/r/r") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "ran\n") == null);
 }
@@ -10097,12 +10097,12 @@ const PortJob = struct {
         }, p.job, &log);
         p.ok = res.succeeded;
         p.text = w.written();
-        p.why = res.engine_error orelse p.text;
+        p.why = res.runner_error orelse p.text;
     }
 };
 
 /// One job of `job` on `cfg`, trusted or not: whether it passed, what it printed, and why it
-/// failed (its engine error, else its log).
+/// failed (its runner error, else its log).
 fn runVolumeJob(arena: Allocator, cfg: Config, job: job_mod.Job, trusted: bool) !struct { ok: bool, text: []const u8, why: []const u8 } {
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
@@ -10114,7 +10114,7 @@ fn runVolumeJob(arena: Allocator, cfg: Config, job: job_mod.Job, trusted: bool) 
         .step_cache = true,
         .gpa = std.testing.allocator,
     }, job, &log);
-    const why = if (res.engine_error) |e| try std.mem.concat(arena, u8, &.{ e, "\n", w.written() }) else w.written();
+    const why = if (res.runner_error) |e| try std.mem.concat(arena, u8, &.{ e, "\n", w.written() }) else w.written();
     return .{ .ok = res.succeeded, .text = w.written(), .why = why };
 }
 
@@ -10944,8 +10944,8 @@ test "a container job's --user the image does not know fails the job, never runs
     const text = w.written();
     try std.testing.expect(!res.succeeded);
     const reason = "--user typo: not in its /etc/passwd";
-    // The job's failure (`engine_error`), not a step's output.
-    try std.testing.expect(std.mem.indexOf(u8, res.engine_error orelse "", reason) != null);
+    // The job's failure (`runner_error`), not a step's output.
+    try std.testing.expect(std.mem.indexOf(u8, res.runner_error orelse "", reason) != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "ran as") == null);
 }
 
@@ -11416,7 +11416,7 @@ test "the default image pulled and provisioned natively, then a job in it (ZIG_R
     }, job, &log);
     const text = w.written();
     std.debug.print("{s}\n", .{text});
-    if (res.engine_error) |e| std.debug.print("engine error: {s}\n", .{e});
+    if (res.runner_error) |e| std.debug.print("engine error: {s}\n", .{e});
     try std.testing.expect(res.succeeded);
     const tools = set_up.provisioned_tools;
     for ([_][]const u8{
@@ -11491,7 +11491,7 @@ fn runs(arena: Allocator, shared: []const u8, name: []const u8) usize {
 
 fn expectSucceeded(r: anytype) !void {
     for (r.res.steps) |st| if (st.outcome != .success) {
-        std.debug.print("engine {s}\n{s}\n", .{ r.res.engine_error orelse "-", r.text });
+        std.debug.print("runner error {s}\n{s}\n", .{ r.res.runner_error orelse "-", r.text });
         return error.TestUnexpectedResult;
     };
 }
@@ -12427,9 +12427,9 @@ fn runCachedJob(
     }, job, &log);
     const text = w.written();
     for (res.steps) |s| if (s.outcome != .success) {
-        std.debug.print("a step {s}, engine {s}\n{s}\n", .{
+        std.debug.print("a step {s}, runner error {s}\n{s}\n", .{
             @tagName(s.outcome),
-            res.engine_error orelse "-",
+            res.runner_error orelse "-",
             text,
         });
         return error.TestUnexpectedResult;
@@ -15767,10 +15767,10 @@ test "a job that cannot be native fails before any step, and Set up job says why
     try std.testing.expectEqual(job_steps.Outcome.not_run, res.steps[0].outcome);
     // The reason is the job's error, which the runner writes under Set up job (`loop/job.zig`).
     try std.testing.expectEqualStrings("this job cannot run natively: the native store is not " ++
-        "set up. zig-runner runs steps natively only (its Dagger backend is gone).", res.engine_error.?);
+        "set up. zig-runner runs steps natively only (its Dagger backend is gone).", res.runner_error.?);
     // With no native configuration at all, the same, saying so.
     const none = try job_steps.run(arena, std.testing.io, .{}, testJob(&.{testStep("echo hi")}), &log);
     try std.testing.expect(!none.succeeded);
-    try std.testing.expect(std.mem.startsWith(u8, none.engine_error.?, "this job cannot run " ++
+    try std.testing.expect(std.mem.startsWith(u8, none.runner_error.?, "this job cannot run " ++
         "natively: this runner is not set to run jobs natively."));
 }

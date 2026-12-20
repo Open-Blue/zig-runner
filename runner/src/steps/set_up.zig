@@ -644,7 +644,7 @@ fn failSetUp(x: *Exec, results: []StepResult, why: []const u8) !Result {
     x.sh.errorLine(0, why);
     var failed = try finish(x.arena, x.sh, results, "");
     failed.succeeded = false;
-    failed.engine_error = null;
+    failed.runner_error = null;
     failed.set_up_failed = true;
     return failed;
 }
