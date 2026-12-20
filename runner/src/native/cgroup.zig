@@ -46,6 +46,7 @@ const logfmt = @import("../logfmt.zig");
 const linux = std.os.linux;
 const admission = @import("../admission.zig");
 const priority = @import("../priority.zig");
+const memory_stall = @import("memory_stall.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -87,6 +88,11 @@ pub const Config = struct {
     /// `RUNNER_NATIVE_PIDS_MAX`: each job's `pids.max`, and `pids_total_jobs` times it for all
     /// jobs together; 0 for no limit.
     pids_max: u32 = default_pids_max,
+    /// `RUNNER_NATIVE_MEMORY_STALL_SECS` (in ms, so a test can take less) and `_PCT`: how long
+    /// and how much of the time a job may stall at its memory limit before its step is stopped
+    /// (`memory_stall.zig`); 0 ms never stops one.
+    memory_stall_ms: u64 = @as(u64, memory_stall.default_secs) * 1000,
+    memory_stall_pct: u8 = memory_stall.default_pct,
 };
 
 /// The limits of a job and of all jobs under its parent, as written: null is `max`.

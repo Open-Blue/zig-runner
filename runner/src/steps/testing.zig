@@ -91,6 +91,10 @@ pub const FakeExec = struct {
     /// How the exec that makes a step's mount points ends (`Backend.applyMounts`), and what it
     /// says: 0 and nothing, as it does in a sandbox, unless a test says otherwise.
     mount_points: struct { code: i32 = 0, out: []const u8 = "" } = .{},
+    /// The directory the job's memory watch reads as its cgroup (`Backend.Config.test_memory_dir`),
+    /// and its window: none, by default.
+    memory_dir: []const u8 = "",
+    memory_stall_ms: u64 = 0,
 
     pub const Repo = struct {
         url: []const u8,
@@ -255,6 +259,8 @@ pub fn runFaked(
     try tmp.dir.writeFile(io, .{ .sub_path = "rootfs/etc/group", .data = "root:x:0:\nrunner:x:1001:\n" });
     var cfg = try Backend.testConfigAt(arena, try tmp.dir.realPathFileAlloc(io, ".", arena), "/fake-exec");
     cfg.test_exec = fake;
+    cfg.test_memory_dir = fake.memory_dir;
+    cfg.cgroup.memory_stall_ms = fake.memory_stall_ms;
     // The JavaScript runtimes' images, as `js.runtimes` names them, with a file where each binary
     // is: the fake runs no JavaScript.
     for ([_]config.JsRuntime{ .bun, .node }) |which| {

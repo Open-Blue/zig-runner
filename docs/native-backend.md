@@ -307,6 +307,8 @@ RUNNER_NATIVE_MEMORY_TOTAL_MB=                    # all jobs'; default leaves a 
 RUNNER_NATIVE_MEMORY_MAX_MB=                      # each job's; default all of the total
 RUNNER_NATIVE_SWAP=false                          # true lets jobs ask for swap (--memory-swap)
 RUNNER_NATIVE_PIDS_MAX=8192                       # each job's; 4 times it for all jobs
+RUNNER_NATIVE_MEMORY_STALL_SECS=120               # a step stalled at its limit this long stops; 0 never
+RUNNER_NATIVE_MEMORY_STALL_PCT=50                 # stalled for this share of that time ("Bounded jobs")
 RUNNER_NATIVE_HASHFILES_MEMORY_MB=                # default min(1 GiB, MemTotal/8)
 RUNNER_NATIVE_HASHFILES_TIMEOUT_S=120             # GitHub's
 RUNNER_NATIVE_MEM_PER_JOB_MB=256                  # the gate's reservation for an unlearned job
@@ -536,6 +538,23 @@ setting and no host tuning (#367):
 - **An OOM kill takes every process of the steps**: they run in a `steps` child with
   `memory.oom.group` 1, while services run in a `services` child without it, so an `always()`
   cleanup step still finds its database. The step's log says which limit killed it.
+- **A job stalled at its limit is stopped** (#854, `native/memory_stall.zig`): with no swap, the
+  kernel does not always kill a step that fills `memory.max`. While it can reclaim page cache it
+  does, and the step's processes spend their time reclaiming and reading back what it took (#851's
+  sat at 5724 MB of 5.7 GB for 15 minutes, until the job's timeout). While a step runs, its watch
+  (`steps.Watch`) samples the job's cgroup sixteen times a window: PSI's `full` total in
+  `memory.pressure` (the time every runnable process of the job waited for memory at once) and
+  `memory.events` `max` (its limit reached). When, over `RUNNER_NATIVE_MEMORY_STALL_SECS` (120 s),
+  the job's processes were stalled for `RUNNER_NATIVE_MEMORY_STALL_PCT` (50 %) of the time or more
+  and it reached its limit all along, the step is killed at once, as the OOM killer would, and fails
+  with exit code 137: "The job stalled at its memory limit (5.7 GB, RUNNER_NATIVE_MEMORY_MAX_MB) for
+  120 s: its processes spent 93% of that time waiting for memory, with nothing killed, so the step
+  was stopped. The job's memory peak was 5724 MB. Give the job more memory (...), or run fewer of
+  its processes at once." The journal gets `kind=step_memory_stall`. A build that only uses its
+  memory, a compile filling its page cache, reaches `max` too, but its `full` stays near 0: one
+  process making progress keeps it there. 0 seconds turns it off; less than 30 s or 25 % stops
+  builds that are only busy at their limit, which `--check` fails unless
+  `--accept-unsafe=memory-stall` accepts it (the runner warns, and runs with it).
 - **Job processes die before the runner**: each step's helper sets `oom_score_adj` 500, as GitHub's
   runner does (`PIPELINE_JOB_OOMSCOREADJ` may raise it, never lower it).
 - **Several runners** sharing a parent ask for the same numbers. One with other settings only

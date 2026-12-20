@@ -11,6 +11,7 @@ const native_net = @import("native/net.zig");
 const NativeStore = @import("native/Store.zig");
 const native_evict = @import("native/evict.zig");
 const native_cgroup = @import("native/cgroup.zig");
+const native_memory_stall = @import("native/memory_stall.zig");
 const native_publish = @import("native/publish.zig");
 
 pub const Scope = union(enum) {
@@ -245,6 +246,13 @@ pub const Config = struct {
     native_memory_total_mb: ?u32 = null,
     native_swap: bool = false,
     native_pids_max: u32 = native_cgroup.default_pids_max,
+    /// A native step whose job stalls at its memory limit is stopped (`native/memory_stall.zig`):
+    /// after `RUNNER_NATIVE_MEMORY_STALL_SECS` seconds (0 never) in which its processes spent
+    /// `RUNNER_NATIVE_MEMORY_STALL_PCT` percent of the time or more waiting for memory (PSI
+    /// `full`). Shorter or lower than `memory_stall.safe_min_*` stops healthy builds: `--check`
+    /// fails on it unless `--accept-unsafe=memory-stall` accepts it.
+    native_memory_stall_secs: u32 = native_memory_stall.default_secs,
+    native_memory_stall_pct: u8 = native_memory_stall.default_pct,
     /// What a native job's `hashFiles()` may use: the MiB all of them may hold together in this
     /// process (`RUNNER_NATIVE_HASHFILES_MEMORY_MB`; null for the smaller of 1 GiB and an eighth of
     /// the machine's memory, 0 for no limit), and the seconds one may take
@@ -396,7 +404,18 @@ pub const Config = struct {
         cgroups,
         /// A volumes or images cap of 0: only the disk's floor bounds them.
         @"disk-uncapped",
+        /// A memory stall window or share so small that a native step only busy at its memory
+        /// limit is stopped (`native/memory_stall.zig`, `RUNNER_NATIVE_MEMORY_STALL_SECS`, `_PCT`).
+        @"memory-stall",
     };
+
+    /// Why a memory stall setting is `Unsafe.memory-stall`, for the runner's warning and `--check`.
+    pub const memory_stall_unsafe_why = std.fmt.comptimePrint("a native step is stopped after " ++
+        "less than {d} s at its memory limit, or at less than {d}% of the time stalled there: " ++
+        "builds that are only busy at their limit are stopped too", .{
+        native_memory_stall.safe_min_secs,
+        native_memory_stall.safe_min_pct,
+    });
 
     /// `Unsafe`'s names, for the error that lists them.
     pub const unsafe_names = names: {
@@ -426,6 +445,7 @@ pub const Config = struct {
         InvalidNativePortAddresses,
         InvalidNativePortRange,
         InvalidNativeMinFree,
+        InvalidNativeMemoryStall,
         InvalidNativeSubidBase,
         InvalidNativeCgroup,
         DaggerRemoved,
@@ -461,6 +481,9 @@ pub const Config = struct {
             error.InvalidNativePortRange => "RUNNER_NATIVE_PORT_RANGE is the host ports a job " ++
                 "container may name, lo-hi with 1024 <= lo <= hi <= 65535; empty is 49152-65535.",
             error.InvalidNativeMinFree => "RUNNER_NATIVE_MIN_FREE_PCT is a percentage, 0 to 100",
+            error.InvalidNativeMemoryStall => "RUNNER_NATIVE_MEMORY_STALL_PCT is a percentage, " ++
+                "1 to 100: the share of RUNNER_NATIVE_MEMORY_STALL_SECS a job's processes spend " ++
+                "waiting for memory at its limit before its step is stopped (0 seconds turns it off).",
             error.InvalidNativeSubnet => "RUNNER_NATIVE_SUBNET is an IPv4 network a.b.c.d/p " ++
                 "with no host bits set and a prefix of 8 to 23 bits (room for every job's " ++
                 "address), by default " ++ native_net.Subnet.default_text ++ ".",
@@ -559,6 +582,10 @@ pub const Config = struct {
             std.log.warn("config: RUNNER_NATIVE_SETTLE_WINDOW_MS={d} is over the most allowed, {d}; using {d}", .{ c.native_settle_window_ms, NativeBackend.max_settle_window_ms, NativeBackend.max_settle_window_ms });
             c.native_settle_window_ms = NativeBackend.max_settle_window_ms;
         }
+        // The runner runs with it, as with every unsafe setting (`Unsafe`); `--check` fails on it.
+        if (native_memory_stall.unsafe(c.native_memory_stall_secs, c.native_memory_stall_pct))
+            std.log.warn("config: " ++ memory_stall_unsafe_why ++ " (RUNNER_NATIVE_MEMORY_STALL_SECS={d}, " ++
+                "_PCT={d})", .{ c.native_memory_stall_secs, c.native_memory_stall_pct });
         if (c.native_cgroup.len > 0 and !std.mem.eql(u8, c.native_cgroup, "self") and
             !std.mem.eql(u8, c.native_cgroup, "none") and !native_cgroup.within(c.native_cgroup))
             return error.InvalidNativeCgroup;
@@ -698,6 +725,10 @@ pub const Config = struct {
             c.native_memory_total_mb = try num(u32, v);
         if (environ.get("RUNNER_NATIVE_SWAP")) |v| c.native_swap = try boolean(v);
         if (environ.get("RUNNER_NATIVE_PIDS_MAX")) |v| c.native_pids_max = try num(u32, v);
+        if (environ.get("RUNNER_NATIVE_MEMORY_STALL_SECS")) |v|
+            c.native_memory_stall_secs = try num(u32, v);
+        if (environ.get("RUNNER_NATIVE_MEMORY_STALL_PCT")) |v|
+            c.native_memory_stall_pct = try stallPct(v);
         if (environ.get("RUNNER_NATIVE_HASHFILES_MEMORY_MB")) |v|
             c.native_hashfiles_memory_mb = try num(u32, v);
         if (environ.get("RUNNER_NATIVE_HASHFILES_TIMEOUT_S")) |v|
@@ -841,6 +872,8 @@ pub const Config = struct {
         else if (eq(key, "native-memory-total-mb")) c.native_memory_total_mb = try num(u32, val) //
         else if (eq(key, "native-swap")) c.native_swap = try boolean(val) //
         else if (eq(key, "native-pids-max")) c.native_pids_max = try num(u32, val) //
+        else if (eq(key, "native-memory-stall-secs")) c.native_memory_stall_secs = try num(u32, val) //
+        else if (eq(key, "native-memory-stall-pct")) c.native_memory_stall_pct = try stallPct(val) //
         else if (eq(key, "native-hashfiles-memory-mb")) c.native_hashfiles_memory_mb = try num(u32, val) //
         else if (eq(key, "native-hashfiles-timeout-s")) c.native_hashfiles_timeout_s = try num(u32, val) //
 
@@ -979,6 +1012,11 @@ pub const Config = struct {
     fn minFree(s: []const u8) error{InvalidNativeMinFree}!u8 {
         const n = std.fmt.parseInt(u8, s, 10) catch return error.InvalidNativeMinFree;
         return if (n <= 100) n else error.InvalidNativeMinFree;
+    }
+
+    fn stallPct(s: []const u8) error{InvalidNativeMemoryStall}!u8 {
+        const n = std.fmt.parseInt(u8, s, 10) catch return error.InvalidNativeMemoryStall;
+        return if (n >= 1 and n <= 100) n else error.InvalidNativeMemoryStall;
     }
 
     fn stepUser(s: []const u8) error{InvalidStepUser}!StepUser {
@@ -1357,6 +1395,29 @@ test "the native hashFiles() limits: GitHub's 120 seconds and a share of memory,
     try std.testing.expectEqual(@as(u32, 600), set.native_hashfiles_timeout_s);
     const flag = try Config.load(&env, &.{ "runner", "--native-hashfiles-timeout-s=0" });
     try std.testing.expectEqual(@as(u32, 0), flag.native_hashfiles_timeout_s);
+}
+
+test "the native memory stall: two minutes at half the time by default, 0 off, a share is a percentage" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("GH_TOKEN", "t");
+    try env.put("GH_SCOPE", "o/r");
+    const c = try Config.load(&env, &.{"runner"});
+    try std.testing.expectEqual(@as(u32, 120), c.native_memory_stall_secs);
+    try std.testing.expectEqual(@as(u8, 50), c.native_memory_stall_pct);
+    try env.put("RUNNER_NATIVE_MEMORY_STALL_SECS", "0");
+    try env.put("RUNNER_NATIVE_MEMORY_STALL_PCT", "80");
+    const set = try Config.load(&env, &.{"runner"});
+    try std.testing.expectEqual(@as(u32, 0), set.native_memory_stall_secs);
+    try std.testing.expectEqual(@as(u8, 80), set.native_memory_stall_pct);
+    const flag = try Config.load(&env, &.{ "runner", "--native-memory-stall-secs=300", "--native-memory-stall-pct=90" });
+    try std.testing.expectEqual(@as(u32, 300), flag.native_memory_stall_secs);
+    try std.testing.expectEqual(@as(u8, 90), flag.native_memory_stall_pct);
+    for ([_][]const u8{ "0", "101", "half" }) |v| {
+        try env.put("RUNNER_NATIVE_MEMORY_STALL_PCT", v);
+        try std.testing.expectError(error.InvalidNativeMemoryStall, Config.load(&env, &.{"runner"}));
+    }
+    try std.testing.expect(Config.explain(error.InvalidNativeMemoryStall) != null);
 }
 
 test "the native jobs' cgroups and limits: defaults, settings, and parents that are refused" {
