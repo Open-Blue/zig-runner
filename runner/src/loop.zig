@@ -176,7 +176,6 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
         // The last slot is the pre-warm's (`Warmer`).
         const entries = try c.arena.alloc(admission.Admission.Slot, n + 1);
         m.* = .init(c.io, c.cfg.admission_limits, entries);
-        m.native = true;
         m.health_interval_ms = c.cfg.health_interval_secs *| std.time.ms_per_s;
         if (c.cfg.priority_policy.len > 0) {
             // Read once, here: a policy that does not parse stops the runner (a rule silently
@@ -798,12 +797,8 @@ pub const Warmer = struct {
         if (w.admitted and w.memory != null and ms < cached_ms) w.gate.replayed();
         if (w.admitted) if (w.memory != null) if (w.gate.ended()) |learned| sayUnallocated(
             w.c,
-            "the native pre-warm took {f} of memory at most ({s}); reserving {f} for it",
-            .{
-                admission.gb(learned.seen_mb),
-                if (learned.alone) "alone" else "beside jobs",
-                admission.gb(learned.estimate_mb),
-            },
+            "the native pre-warm took {f} of memory at most; reserving {f} for it",
+            .{ admission.gb(learned.seen_mb), admission.gb(learned.estimate_mb) },
         );
         const warmed = result catch |e| {
             if (e == error.Cancelled or w.cancel.requested.load(.acquire)) return;
@@ -2419,7 +2414,7 @@ test "a held runner looks again when a reservation drops, not at its next rechec
     // Room for one runner polling (1536 + 1024), not two.
     try tmp.dir.writeFile(io, .{ .sub_path = "meminfo", .data = "MemAvailable: 3072000 kB\n" });
     var slots: [2]admission.Admission.Slot = undefined;
-    var memory: admission.Admission = .init(io, .{}, &slots);
+    var memory: admission.Admission = .init(io, .{ .native_per_job_mb = 1024 }, &slots);
     memory.paths = .{
         .meminfo = try std.fs.path.join(arena, &.{ dir, "meminfo" }),
         .pressure = "/nonexistent",
@@ -2797,11 +2792,11 @@ test "a pre-warm that found everything in the store is not learned from: the col
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "reserving") == null);
     }
     // A restart whose first warm finds it all made: nothing learned, so the warm after the store
-    // is emptied reserves the worst case.
+    // is emptied reserves the worst case (`native_per_job_mb`, with nothing heavier learned).
     memory.learned = .{};
     w.onceNative(.all);
     w.onceNative(.all);
-    try std.testing.expectEqual(@as(?u32, null), FakeNative.during.?.est_mb);
+    try std.testing.expectEqual(@as(?u32, 256), FakeNative.during.?.est_mb);
 }
 
 fn releaseAfter(io: std.Io, ms: i64) void {
@@ -3073,7 +3068,6 @@ const ScaleSetTest = struct {
     /// A gate of the test's, whose machine has `available_mb` (`setAvailable`) and no pressure.
     fn withMemory(t: *ScaleSetTest, n: usize, dir: []const u8) void {
         t.memory = .init(std.testing.io, .{ .margin_percent = 0 }, t.slots[0 .. n + 1]);
-        t.memory.native = true;
         t.memory.recheck = .fromMilliseconds(10);
         t.memory.paths = .{ .meminfo = dir, .pressure = "/nonexistent" };
     }
