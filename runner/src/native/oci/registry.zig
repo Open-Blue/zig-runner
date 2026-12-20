@@ -19,6 +19,7 @@ const net_client = @import("../../net_client.zig");
 const Allocator = std.mem.Allocator;
 const ratelimit = @import("../../github/ratelimit.zig");
 const Sha256 = @import("../../sha256.zig").Sha256;
+const disk = @import("../disk.zig");
 
 /// An image reference, normalized as Docker does: `ubuntu:24.04` is
 /// `docker.io/library/ubuntu:24.04`, pulled from `registry-1.docker.io`.
@@ -1038,6 +1039,8 @@ pub const Body = union(enum) {
         const f = &b.file;
         if (f.pending_len == 0) return;
         try writeAll(f.file, f.pending[0..f.pending_len]);
+        // Into the store: its floor is looked at every so often (`disk.grew`).
+        disk.grew(f.pending_len);
         f.pending_len = 0;
     }
 
@@ -1086,6 +1089,8 @@ pub const Body = union(enum) {
     }
 };
 
+/// A refusal for room is that (`error.NoSpaceLeft`, `error.DiskQuota`), which the pull says as
+/// such (`disk.noRoom`); any other failure is `WriteFailed`.
 fn writeAll(file: std.Io.File, bytes: []const u8) !void {
     var rest = bytes;
     while (rest.len > 0) {
@@ -1093,7 +1098,7 @@ fn writeAll(file: std.Io.File, bytes: []const u8) !void {
         switch (std.os.linux.errno(rc)) {
             .SUCCESS => rest = rest[rc..],
             .INTR => {},
-            else => return error.WriteFailed,
+            else => |e| return disk.roomError(e) orelse error.WriteFailed,
         }
     }
 }

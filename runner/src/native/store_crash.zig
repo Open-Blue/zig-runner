@@ -327,7 +327,6 @@ fn write(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, sp: 
                 .volumes_max_bytes = kept + held_bytes + 1000,
                 .min_free_pct = 0,
                 .idle_s = 0,
-                .recent_s = 0,
                 .budget_ms = -1,
             };
             try hook(io, env, mark_env, "before-evict");
@@ -392,7 +391,6 @@ fn write(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, sp: 
                 .volumes_max_bytes = 0,
                 .min_free_pct = 0,
                 .idle_s = 0,
-                .recent_s = 0,
                 .budget_ms = -1,
             };
             try hook(io, env, mark_env, "before-trees");

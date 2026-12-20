@@ -56,6 +56,7 @@ comptime {
     _ = @import("native/cgroup.zig");
     _ = @import("native/Store.zig");
     _ = @import("native/evict.zig");
+    _ = @import("native/disk.zig");
     _ = @import("native/reaper.zig");
     _ = @import("native/collector.zig");
     _ = @import("proc_stats.zig");

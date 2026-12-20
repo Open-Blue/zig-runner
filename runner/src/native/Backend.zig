@@ -1247,6 +1247,9 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
         .hash_settings = cfg.hash_files,
     };
     errdefer b.deinit();
+    // The disk's floor is looked at during the runner's own writes into the store, not only at
+    // a job's end (`evict.watch`).
+    evict.watch(io, b.store_cfg);
     if (cfg.test_fail_after_lock) return error.TestFailure;
     if (cfg.self_exe_replaced.len > 0) try b.notes.append(arena, try std.fmt.allocPrint(arena, "Native " ++
         "steps: {s} was replaced since this runner started (a deployment), so its helpers run " ++
@@ -11037,7 +11040,6 @@ const Evictor = struct {
             .images_max_bytes = 1,
             .min_free_pct = 0,
             .idle_s = 0,
-            .recent_s = 0,
             .remeasure_s = 0,
         } } };
     }
