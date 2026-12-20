@@ -1,0 +1,3 @@
+kind: Fixed
+body: '`job.container.network` and `job.services.<id>.network` are a network name as GitHub''s runner gives it, `github_network_` and 32 hex digits, the same for every container of a job and new for each job, instead of "dagger", a name left from the removed Dagger backend.'
+time: 2026-12-20T15:00:00.000000-05:00

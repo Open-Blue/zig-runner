@@ -172,7 +172,7 @@ pub fn start(b: *Backend, x: *Exec) !bool {
         ok = false;
         return false;
     }
-    try ev.setServices(x.services.items, null);
+    try ev.setServices(x.io, x.services.items, null);
     return true;
 }
 
