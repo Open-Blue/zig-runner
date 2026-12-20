@@ -963,7 +963,7 @@ jobs:
           GH_APP_PRIVATE_KEY_FILE="$RUNNER_TEMP/e2e-app.pem" .github/scripts/e2e.sh start "$RUNNER_TEMP/zig-runner" native "$label"
           status=0
           .github/scripts/e2e.sh check "$label" native || status=$?
-          .github/scripts/e2e.sh stop
+          .github/scripts/e2e.sh stop || status=1
           exit "$status"
 
       # The runner masks the jobs' secrets in its own log; any token-shaped string is masked again.

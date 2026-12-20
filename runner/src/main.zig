@@ -1021,20 +1021,85 @@ fn dryRunLine(arena: std.mem.Allocator, name: []const u8, cfg: *const Config) ![
 }
 
 /// SIGTERM / SIGINT stop the runners gracefully (see `loop.stop_signals`); a second one exits.
+/// Installed with the kernel's rt_sigaction, not libc's `sigaction`: under ThreadSanitizer libc's
+/// is TSan's, whose handler holds an asynchronous signal until the thread it landed on makes its
+/// next call TSan intercepts. The kernel gives a process's signal to its main thread, which waits
+/// on a raw futex until the pool ends and makes none, so a TSan-built runner never stopped (#628).
 fn installStopSignals() void {
-    const act: std.posix.Sigaction = .{
+    const act: std.os.linux.Sigaction = .{
         .handler = .{ .handler = onStopSignal },
-        .mask = std.posix.sigemptyset(),
-        .flags = std.posix.SA.RESTART,
+        .mask = std.os.linux.sigemptyset(),
+        .flags = std.os.linux.SA.RESTART,
     };
-    std.posix.sigaction(.TERM, &act, null);
-    std.posix.sigaction(.INT, &act, null);
+    _ = std.os.linux.sigaction(.TERM, &act, null);
+    _ = std.os.linux.sigaction(.INT, &act, null);
 }
 
 /// The first signal asks the runners to stop; a second exits at once, with the shell's code for a
-/// process ended by SIGINT (128 + 2).
-fn onStopSignal(_: std.posix.SIG) callconv(.c) void {
-    if (loop.stop_signals.fetchAdd(1, .acq_rel) >= 1) std.process.exit(130);
+/// process ended by SIGINT (128 + 2). Only what is safe in a handler TSan does not know of: a
+/// relaxed add (TSan's stronger orders take a lock the interrupted thread may hold) and the
+/// exit_group system call, not libc's `exit` and its atexit handlers.
+fn onStopSignal(_: std.os.linux.SIG) callconv(.c) void {
+    if (loop.stop_signals.fetchAdd(1, .monotonic) >= 1) std.os.linux.exit_group(130);
+}
+
+test "a SIGTERM stops the runners while the thread it lands on waits on a raw futex, under ThreadSanitizer too (#628)" {
+    const linux = std.os.linux;
+    const io = std.testing.io;
+    var old_term: linux.Sigaction = undefined;
+    var old_int: linux.Sigaction = undefined;
+    _ = linux.sigaction(.TERM, null, &old_term);
+    _ = linux.sigaction(.INT, null, &old_int);
+    defer _ = linux.sigaction(.TERM, &old_term, null);
+    defer _ = linux.sigaction(.INT, &old_int, null);
+    loop.stop_signals.store(0, .release);
+    defer loop.stop_signals.store(0, .release);
+    installStopSignals();
+
+    const T = struct {
+        done: std.atomic.Value(u32) = .init(0),
+        /// Whether the runner's wait ended for a stop, read there: a signal TSan held would run
+        /// once the main thread wakes, too late.
+        stopped: bool = false,
+        /// As a runner waits for a job: `sleepOrStop`'s steps, which end at a stop; then it wakes
+        /// the main thread, as the pool's end does. 60 s at most, so that a signal never handled
+        /// fails the test rather than hang it.
+        fn runner(t: *@This()) void {
+            loop.sleepOrStop(io, 60_000) catch {};
+            t.stopped = loop.stopRequested();
+            t.done.store(1, .release);
+            _ = linux.futex_3arg(&t.done.raw, .{ .cmd = .WAKE, .private = true }, 1);
+        }
+        /// The signal from outside the main thread, as systemd's, once that thread waits in the
+        /// futex call (its `syscall` file starts with the call's number), where the kernel gives
+        /// it the signal. The raw kill: TSan's would mark the signal the sender's own.
+        fn sender() void {
+            var path_buf: [64]u8 = undefined;
+            const path = std.fmt.bufPrint(&path_buf, "/proc/self/task/{d}/syscall", .{linux.getpid()}) catch return;
+            var want_buf: [16]u8 = undefined;
+            const want = std.fmt.bufPrint(&want_buf, "{d} ", .{@backingInt(linux.SYS.futex)}) catch return;
+            var tries: u32 = 0;
+            while (tries < 1000) : (tries += 1) {
+                var buf: [256]u8 = undefined;
+                const text = std.Io.Dir.cwd().readFile(io, path, &buf) catch break;
+                if (std.mem.startsWith(u8, text, want)) break;
+                io.sleep(.fromMilliseconds(10), .awake) catch break;
+            }
+            _ = linux.kill(linux.getpid(), .TERM);
+        }
+    };
+    var t: T = .{};
+    const runner = try std.Thread.spawn(.{}, T.runner, .{&t});
+    const sender = try std.Thread.spawn(.{}, T.sender, .{});
+    // As `main` waits for the pool: on a raw futex, in no call TSan intercepts.
+    while (t.done.load(.acquire) == 0) _ = linux.futex_4arg(&t.done.raw, .{ .cmd = .WAIT, .private = true }, 0, null);
+    sender.join();
+    runner.join();
+
+    // The handler ran, once, while the main thread waited: the runner stopped for the signal, not
+    // at the end of its wait.
+    try std.testing.expect(t.stopped);
+    try std.testing.expectEqual(@as(u32, 1), loop.stop_signals.load(.acquire));
 }
 
 /// `--exec-job`, a dev helper: runs a saved acquirejob response through the native backend.
