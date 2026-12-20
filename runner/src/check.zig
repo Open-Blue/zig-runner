@@ -29,6 +29,7 @@ const evict = @import("native/evict.zig");
 const net = @import("native/net.zig");
 const nft = @import("native/nft.zig");
 const job_steps = @import("steps.zig");
+const memory_stall = @import("native/memory_stall.zig");
 
 /// The default image by its name, without its digest.
 const default_image_name = job_steps.default_image[0..std.mem.indexOfScalar(u8, job_steps.default_image, '@').?];
@@ -85,6 +86,7 @@ pub fn run(
     } else for ([_][]const u8{ "job-ids", "subnet", "route", "forwarding", "forward-policy", "iptables-legacy", "nftables" }) |n|
         try w.add(.skip, n, "a root runner's only: a rootless runner's steps share the host's network and the runner's own ids");
     try w.line(try cgroupLine(arena, io, native.cgroup, root));
+    try w.line(try memoryStallLine(arena, cfg.native_memory_stall_secs, cfg.native_memory_stall_pct));
     const store = try Store.inspect(arena, io, native.store, .{ .check_parents = native.check_store_parents });
     try w.line(try storeLine(arena, native.store, store));
     try w.line(try diskLine(arena, native, store));
@@ -273,6 +275,43 @@ fn cgroupLine(arena: Allocator, io: std.Io, cg: cgroup.Config, root: bool) !Line
                 where, l.memory_max.? >> 20, l.pids_max.?, l.memory_total.? >> 20, l.pids_total.?,
             }) };
         },
+    }
+}
+
+/// When a native step stalled at its job's memory limit is stopped (`memory_stall.zig`): off, or
+/// after a window and share that no healthy build reaches; shorter or lower is unsafe.
+fn memoryStallLine(arena: Allocator, secs: u32, pct: u8) !Line {
+    const name = "memory-stall";
+    const settings = try std.fmt.allocPrint(arena, "RUNNER_NATIVE_MEMORY_STALL_SECS={d}, " ++
+        "RUNNER_NATIVE_MEMORY_STALL_PCT={d}", .{ secs, pct });
+    if (secs == 0) return .{ .verdict = .ok, .name = name, .detail = try std.fmt.allocPrint(arena, "{s}: " ++
+        "a step stalled at its job's memory limit runs until its timeout", .{settings}) };
+    if (memory_stall.unsafe(secs, pct)) return .{
+        .verdict = .fail,
+        .unsafe = .@"memory-stall",
+        .name = name,
+        .detail = try std.fmt.allocPrint(arena, "{s}: {s}", .{ settings, Config.memory_stall_unsafe_why }),
+    };
+    return .{ .verdict = .ok, .name = name, .detail = try std.fmt.allocPrint(arena, "{s}: a step is " ++
+        "stopped once its job has spent {d}% of {d} s waiting for memory at its limit", .{ settings, pct, secs }) };
+}
+
+test "a memory stall setting that stops healthy builds is unsafe, off and the defaults are not" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const t = std.testing;
+    const default = try memoryStallLine(arena, memory_stall.default_secs, memory_stall.default_pct);
+    try t.expectEqual(Verdict.ok, default.verdict);
+    try t.expectEqual(@as(?Unsafe, null), default.unsafe);
+    try t.expectEqual(Verdict.ok, (try memoryStallLine(arena, 0, 1)).verdict);
+    for ([_]struct { secs: u32, pct: u8 }{ .{ .secs = 10, .pct = 50 }, .{ .secs = 120, .pct = 5 } }) |c| {
+        const l = try memoryStallLine(arena, c.secs, c.pct);
+        try t.expectEqual(@as(?Unsafe, .@"memory-stall"), l.unsafe);
+        try t.expectEqual(Verdict.fail, (try judge(arena, l, .empty)).verdict);
+        const accepted = try judge(arena, l, .initOne(.@"memory-stall"));
+        try t.expectEqual(Verdict.warn, accepted.verdict);
+        try t.expect(std.mem.indexOf(u8, accepted.detail, "builds that are only busy") != null);
     }
 }
 

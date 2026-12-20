@@ -430,6 +430,7 @@ every check whatever came before:
 | `iptables-legacy` | unsafe (`iptables-legacy`): the host has an iptables-legacy filter table |
 | `nftables` | nftables does not answer a read |
 | `cgroups` | there is no cgroup v2, or a root runner's jobs' cgroup parent cannot be made; unsafe (`cgroups`): jobs with no limits |
+| `memory-stall` | unsafe (`memory-stall`): `RUNNER_NATIVE_MEMORY_STALL_SECS` under 30 (but not 0) or `RUNNER_NATIVE_MEMORY_STALL_PCT` under 25 |
 | `store` | the store's place is unsafe (a directory above it another user can replace), it cannot be made, it is on overlayfs, or a rootless runner cannot make it its own |
 | `disk` | the store's caps and the floor (`RUNNER_NATIVE_STORE_MAX_MB`, `_VOLUMES_MAX_MB`, `_IMAGES_MAX_MB`, `RUNNER_NATIVE_MIN_FREE_PCT`) come to more than the filesystem, or, for a store not made yet, than is free on it; less than the floor is free already; or a cap of 0 with no floor leaves nothing bounding it. Unsafe (`disk-uncapped`): a cap of 0 bounded only by the floor |
 | `sandbox` | one step's sandbox, running `true`, cannot be made |
@@ -452,6 +453,7 @@ changes nothing.
 | `iptables-legacy` | an iptables-legacy filter table | its policy is not read: a legacy DROP would cut the jobs' traffic, an ACCEPT route for the neighbours |
 | `cgroups` | `RUNNER_NATIVE_CGROUP=none`, a rootless runner with no cgroup delegated, or a job's limit set to 0 | jobs run with no memory or process limits (and jobs the runner does not vouch for are refused) |
 | `disk-uncapped` | `RUNNER_NATIVE_VOLUMES_MAX_MB` or `RUNNER_NATIVE_IMAGES_MAX_MB` is 0 | only the disk's floor bounds what the store takes |
+| `memory-stall` | `RUNNER_NATIVE_MEMORY_STALL_SECS` under 30 (not 0), or `RUNNER_NATIVE_MEMORY_STALL_PCT` under 25 | a native step only busy at its memory limit (a link, a large checkout) is stopped as stalled |
 
 A rootless runner needs `--accept-unsafe=rootless` as well as `RUNNER_NATIVE_ROOTLESS=1`: the setting
 says what the runner does, and the flag is the operator acknowledging the check's finding. It

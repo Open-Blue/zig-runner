@@ -33,6 +33,7 @@ const ImageStore = @import("oci/Store.zig");
 const http = @import("../github/http.zig");
 const docker = @import("../steps/docker.zig");
 const cgroup = @import("cgroup.zig");
+const memory_stall = @import("memory_stall.zig");
 const evict = @import("evict.zig");
 const reaper = @import("reaper.zig");
 const collector = @import("collector.zig");
@@ -291,6 +292,8 @@ running: sandbox.Running = .{},
 /// of the OOM kills and refused forks that happened while it ran.
 job_cgroup: ?cgroup.Job = null,
 limits: cgroup.Limits = .{ .memory_max = null, .pids_max = null },
+/// The job's memory watched while a step runs (`job_steps.Control.memory`), once it has a cgroup.
+stall: memory_stall.Stall = .{},
 oom_kills: u64 = 0,
 ooms: u64 = 0,
 parent_ooms: u64 = 0,
@@ -492,6 +495,10 @@ pub const Config = struct {
     /// Tests of the steps code (`steps/testing.zig`'s `FakeExec`): every exec is answered by it
     /// instead of run in a sandbox, so those tests run where no sandbox can be made.
     test_exec: ?TestExec = null,
+    /// Tests: a directory the job's memory watch reads as its cgroup (`memory_stall.Stall`), for
+    /// a job that has none (a `FakeExec`'s): the test writes its `memory.pressure` and
+    /// `memory.events`.
+    test_memory_dir: []const u8 = "",
 };
 
 /// What answers a job's execs in tests (`Config.test_exec`): the fake of `steps/testing.zig`,
@@ -573,6 +580,8 @@ pub fn settingsFor(
         .memory_total_mb = cfg.native_memory_total_mb,
         .swap = cfg.native_swap,
         .pids_max = cfg.native_pids_max,
+        .memory_stall_ms = @as(u64, cfg.native_memory_stall_secs) * 1000,
+        .memory_stall_pct = cfg.native_memory_stall_pct,
     };
     const exe = exeOf(arena, io, std.os.linux.getpid());
     // The list `main.zig` checked when the runner started (it refuses to start on a bad one),
@@ -1240,6 +1249,10 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
         .seed_builds = cfg.seed_builds,
         .test_seed_script = cfg.test_seed_script,
         .test_exec = cfg.test_exec,
+        .stall = if (builtin.is_test and cfg.test_memory_dir.len > 0) .{
+            .dir = cfg.test_memory_dir,
+            .window = .{ .window_ms = cfg.cgroup.memory_stall_ms, .pct = cfg.cgroup.memory_stall_pct },
+        } else .{},
         .volume_seed_limit_ms = cfg.test_volume_seed_limit_ms orelse volumes.seed_limit_ms,
         .test_volume_seed = cfg.test_volume_seed,
         .images_dir = cfg.images,
@@ -1461,6 +1474,10 @@ fn jobCgroup(
                 return error.NoJobLimits;
             };
             b.job_cgroup = j;
+            b.stall = .{ .dir = j.dir, .window = .{
+                .window_ms = cfg.cgroup.memory_stall_ms,
+                .pct = cfg.cgroup.memory_stall_pct,
+            } };
             b.parent_ooms = j.usage(b.io).parent_ooms;
             // What holds is what the log says, and what a kill is put down to.
             b.limits.memory_total = j.all.memory;
@@ -3960,7 +3977,7 @@ pub fn layerPath(b: *Backend, i: usize) ![]const u8 {
 
 /// `job_steps.Control` for the shared code: how `job_steps.Watch` stops a step.
 pub fn control(b: *Backend) job_steps.Control {
-    return .{ .ptr = b, .abortFn = abort, .warnFn = warn };
+    return .{ .ptr = b, .abortFn = abort, .warnFn = warn, .memory = &b.stall };
 }
 
 /// Stops the running step (`job_steps.Watch`, for a timeout or a cancel), or ends its wait for
@@ -13415,6 +13432,143 @@ test "root runner: an OOM kill takes every process of a step's cgroup, and the j
     try std.testing.expectEqual(job_steps.Outcome.success, r.res.steps[2].outcome);
     // The steps' cgroup is the one with the flag; services get another (`cgroup.Job.split`).
     try expectLines(r.text, &.{ "oom.group=1", "/steps" });
+}
+
+/// A step that thrashes at its job's memory limit for `secs` at the most and then ends by itself,
+/// saying `not-stopped`. A reader touches the pages of a 96 MB file at random while another
+/// process grows its anonymous memory (no swap: it cannot be reclaimed) until the cgroup's page
+/// cache is down to 32 MB (its file LRUs: `file` counts the sandbox's tmpfs too, which cannot be
+/// reclaimed, and a hog that went by it was OOM-killed), and holds it there: every read takes back a page the reads before
+/// reclaimed, and the reader spends its time waiting for memory. Nothing is over the limit for
+/// the OOM killer to end; the file is on disk before (`conv=fsync`), as dirty pages cannot be
+/// reclaimed, and left alone for 3 s: on zr-test2 (Linux 7.0, multi-gen LRU) a `steps` cgroup's
+/// page cache just written or read was not reclaimed at the job's limit, and the step was
+/// OOM-killed after a few dozen `max` events. The anonymous memory stops at 240 MB, whatever the
+/// limit.
+fn thrashStep(comptime secs: u32) job_mod.Step {
+    var step = testStep("command -v python3 >/dev/null || { echo no\"\"-python; exit 0; }\n" ++
+        "dd if=/dev/zero of=thrash bs=1M count=96 conv=fsync status=none\nsleep 3\n" ++
+        "cat >thrash.py <<'EOF'\n" ++ thrash_py ++ "EOF\n" ++
+        "python3 thrash.py thrash " ++ std.fmt.comptimePrint("{d}", .{secs}) ++ " 32\n" ++
+        "rm -f thrash thrash.py\necho not\"\"-stopped");
+    step.name = "thrash";
+    return step;
+}
+
+const thrash_py =
+    \\import mmap, os, random, sys, time
+    \\path, secs, target = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]) << 20
+    \\cg = "/sys/fs/cgroup" + open("/proc/self/cgroup").read().strip().split(":", 2)[2]
+    \\def cache():
+    \\    st = dict(line.split() for line in open(cg + "/memory.stat"))
+    \\    return int(st["active_file"]) + int(st["inactive_file"])
+    \\end = time.time() + secs
+    \\if os.fork() == 0:
+    \\    f = open(path, "rb"); m = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)
+    \\    pages = len(m) // 4096; s = 0
+    \\    while time.time() < end:
+    \\        for _ in range(256): s += m[random.randrange(pages) * 4096]
+    \\    os._exit(0)
+    \\held = []
+    \\while time.time() < end:
+    \\    if len(held) < 120 and cache() > target:
+    \\        b = bytearray(2 << 20)
+    \\        for i in range(0, len(b), 4096): b[i] = 1
+    \\        held.append(b)
+    \\        time.sleep(0.05)
+    \\    else:
+    \\        time.sleep(0.2)
+    \\os.wait()
+    \\
+;
+
+/// A skip, saying why, when the kernel OOM-killed the step before it could stall: on zr-test2
+/// (Linux 7.0, multi-gen LRU) a step reading a file at its job's 256 MB limit was killed after a
+/// few dozen `max` events with 96 MB of clean page cache in its cgroup, in nine runs of ten,
+/// where the same processes in a cgroup by hand, with the limit on their own cgroup, were
+/// reclaimed every time. There is no stall to stop, or to leave alone, on such a kernel: the job
+/// ends as an OOM kill, which it says.
+fn skipKilledEarly(text: []const u8) !void {
+    if (std.mem.indexOf(u8, text, "The job reached its memory limit") == null) return;
+    std.debug.print("native memory stall test skipped: this kernel OOM-killed the step with page " ++
+        "cache left to reclaim, so it never stalled\n", .{});
+    return error.SkipZigTest;
+}
+
+/// The stall's settings for a test: a window of 6 s, so a thrashing step is stopped well within
+/// `thrashStep`'s own end, and a share of 10 %. On zr-test2 (4 CPUs, Linux 7.0) `thrashStep`
+/// spends 16 to 25 % of its time stalled once its cache is down (still making some progress:
+/// below the default, which is for a job that has all but stopped), and `fill`'s 800 MB through
+/// the same limit about 1 %.
+fn stallConfig(cfg: *Config) void {
+    cfg.cgroup.memory_max_mb = 256;
+    cfg.cgroup.memory_stall_ms = 6000;
+    cfg.cgroup.memory_stall_pct = 10;
+}
+
+test "root runner: a step stalled at its job's memory limit is stopped, saying so, and the job goes on" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    const parent = try testCgroup(arena, &cfg);
+    defer parent.remove(arena);
+    stallConfig(&cfg);
+    var after = testStep("echo after\"\"-the-stall");
+    after.condition = "always()";
+    const r = try runNativeJob(arena, cfg, testJob(&.{ thrashStep(60), after }), .root);
+    std.debug.print("stalled job:\n{s}\n", .{r.text});
+    if (std.mem.indexOf(u8, r.text, "no-python") != null) return error.SkipZigTest;
+    try skipKilledEarly(r.text);
+    try expectLines(r.text, &.{
+        "The job stalled at its memory limit (256 MB, RUNNER_NATIVE_MEMORY_MAX_MB) for ",
+        "% of that time waiting for memory, with nothing killed, so the step was stopped. " ++
+            "The job's memory peak was ",
+        "after-the-stall",
+    });
+    // Stopped by the stall, not ended by itself or by the OOM killer.
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "not-stopped") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "reached its memory limit") == null);
+    try std.testing.expectEqual(job_steps.Outcome.failure, r.res.steps[0].outcome);
+    try std.testing.expectEqual(@as(i32, 137), r.res.steps[0].exit_code);
+    try std.testing.expectEqual(job_steps.Outcome.success, r.res.steps[1].outcome);
+}
+
+test "root runner: a step that fills its page cache at its memory limit, or a stall with the watch off, is not stopped" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    const parent = try testCgroup(arena, &cfg);
+    defer parent.remove(arena);
+    stallConfig(&cfg);
+    // A build's use of its memory: 800 MB written past the cache (`oflag=direct`: dirty pages
+    // cannot be reclaimed), then read 32 MB at a time, 1 GB in all through the 256 MB limit, so
+    // its page cache is reclaimed at the limit all along, for longer than the window.
+    var fill = testStep("dd if=/dev/zero of=fill bs=1M count=800 oflag=direct status=none\n" ++
+        "for i in $(seq 0 31); do dd if=fill of=/dev/null bs=1M skip=$(( i % 25 * 32 )) count=32 " ++
+        "status=none; sleep 0.3; done; rm -f fill; echo filled\"\"-its-cache");
+    fill.name = "fill";
+    const filled = try runNativeJob(arena, cfg, testJob(&.{fill}), .root);
+    try std.testing.expect(std.mem.indexOf(u8, filled.text, "stalled at its memory limit") == null);
+    try skipKilledEarly(filled.text);
+    if (filled.res.steps[0].outcome != .success) std.debug.print("page cache job:\n{s}\n", .{filled.text});
+    try std.testing.expectEqual(job_steps.Outcome.success, filled.res.steps[0].outcome);
+    try expectLines(filled.text, &.{"filled-its-cache"});
+    try std.testing.expect(std.mem.indexOf(u8, filled.text, "stalled at its memory limit") == null);
+
+    // Off (RUNNER_NATIVE_MEMORY_STALL_SECS=0): the same thrash as the test before runs to its own
+    // end, past the window that stops it there.
+    cfg.cgroup.memory_stall_ms = 0;
+    const off = try runNativeJob(arena, cfg, testJob(&.{thrashStep(15)}), .root);
+    if (std.mem.indexOf(u8, off.text, "no-python") != null) return error.SkipZigTest;
+    try std.testing.expect(std.mem.indexOf(u8, off.text, "stalled at its memory limit") == null);
+    try skipKilledEarly(off.text);
+    try expectLines(off.text, &.{"not-stopped"});
 }
 
 test "root runner: a step's processes, and their children, get oom_score_adj 500 or the env's" {

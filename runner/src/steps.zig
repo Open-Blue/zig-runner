@@ -19,6 +19,7 @@ const evaluateContainer = @import("steps/set_up.zig").evaluateContainer;
 const Base = @import("steps/set_up.zig").Base;
 pub const Backend = @import("native/Backend.zig");
 const docker_action = @import("native/docker_action.zig");
+const memory_stall = @import("native/memory_stall.zig");
 const execFor = @import("steps/set_up.zig").execFor;
 const setUpJob = @import("steps/set_up.zig").setUpJob;
 const JobLog = @import("steps/JobLog.zig");
@@ -336,6 +337,9 @@ pub const Control = struct {
     /// Sends `sig` to every process of the running step, which goes on until it ends or `abort`
     /// ends it. Null when there is no way to: `Watch` then aborts at once.
     warnFn: ?*const fn (ptr: *anyopaque, sig: std.os.linux.SIG) Warned = null,
+    /// The job's memory, looked at while a step runs (`memory_stall.Stall`): a step stalled at the
+    /// job's memory limit is stopped as a memory kill would stop it. Null: never looked at.
+    memory: ?*memory_stall.Stall = null,
 
     fn abort(c: Control) bool {
         return if (c.abortFn) |f| f(c.ptr) else false;
@@ -449,9 +453,16 @@ pub const Watch = struct {
     interrupt: Interrupt = .none,
     /// The ladder under way; null when no step is being stopped.
     ladder: ?Ladder = null,
+    /// Why the step was stopped for a memory stall (`memory_stalled`), its error line; until the
+    /// next `begin`.
+    stall_buf: [512]u8 = undefined,
+    stall_len: usize = 0,
     done: std.atomic.Value(bool) = .init(false),
 
-    const Interrupt = enum { none, timed_out, cancelled };
+    /// `memory_stalled`: the job stalled at its memory limit (`Control.memory`), and the step was
+    /// killed at once, as the kernel's OOM kill would have: a step that waits for memory cannot
+    /// act on a signal.
+    pub const Interrupt = enum { none, timed_out, cancelled, memory_stalled };
 
     /// `_sigintTimeout` and `_sigtermTimeout` in `ProcessInvoker.cs`, which are fixed there too.
     const sigint_ms = 7_500;
@@ -482,6 +493,12 @@ pub const Watch = struct {
         w.survives_cancel = survives_cancel;
         w.interrupt = .none;
         w.cancel_pending = false;
+        w.stall_len = 0;
+    }
+
+    /// The error line of a step stopped for a memory stall (`end` returned `memory_stalled`).
+    pub fn stallLine(w: *const Watch) []const u8 {
+        return w.stall_buf[0..w.stall_len];
     }
 
     /// How the step was interrupted, if it was. A step past its timeout in a job since cancelled
@@ -534,7 +551,19 @@ pub const Watch = struct {
             return;
         }
         if (w.in_step and w.deadline_ms > 0 and now > w.deadline_ms + w.pausedSince() and
-            w.stop(now, .timed_out, note)) w.deadline_ms = 0;
+            w.stop(now, .timed_out, note))
+        {
+            w.deadline_ms = 0;
+            return;
+        }
+        if (w.in_step and w.interrupt == .none) if (w.control.memory) |m| {
+            const line = m.check(w.io, w.step, now, &w.stall_buf) orelse return;
+            // Between two execs nothing runs to stop: the window goes on, and a stall that holds
+            // is found again.
+            if (!w.control.abort()) return;
+            w.stall_len = line.len;
+            w.interrupt = .memory_stalled;
+        };
     }
 
     /// The job's whole paused time so far (0 where nothing can pause it).
@@ -1539,6 +1568,7 @@ fn runActionStep(
             how.coe,
             intr,
             how.timeout orelse "",
+            watch.stallLine(),
         );
         return null;
     }
@@ -1595,6 +1625,7 @@ fn runResolvedStep(
             how.coe,
             intr,
             how.timeout orelse "",
+            watch.stallLine(),
         );
         return null;
     }
@@ -2097,8 +2128,9 @@ pub fn firstLine(s: []const u8) []const u8 {
     return t[0 .. std.mem.indexOfScalar(u8, t, '\n') orelse t.len];
 }
 
-/// A step its timeout or the job's cancellation stopped, logged as GitHub's runner logs it. A timed
-/// out step failed (continue-on-error applies); a cancelled one is `cancelled`, and so is the job.
+/// A step its timeout, a memory stall or the job's cancellation stopped, logged as GitHub's runner
+/// logs it. A timed out or stalled step failed (continue-on-error applies); a cancelled one is
+/// `cancelled`, and so is the job.
 fn stepInterrupted(
     ev: *Evaluator,
     sh: *JobLog,
@@ -2109,6 +2141,7 @@ fn stepInterrupted(
     coe: bool,
     intr: Watch.Interrupt,
     timeout: []const u8,
+    stall_line: []const u8,
 ) !void {
     res.completed_ms = std.Io.Clock.real.now(sh.io).toMilliseconds();
     res.exit_code = 1;
@@ -2119,6 +2152,13 @@ fn stepInterrupted(
                 try std.fmt.allocPrint(ev.arena, "The action '{s}' has timed out after {s} " ++
                     "minutes.", .{ res.name, std.mem.trim(u8, timeout, " ") }),
             );
+            res.outcome = .failure;
+            if (!coe) ev.job_failed = true;
+        },
+        // As a memory kill's step: failed with 137, its reason said (`memory_stall.line`).
+        .memory_stalled => {
+            sh.errorLine(num, stall_line);
+            res.exit_code = 137;
             res.outcome = .failure;
             if (!coe) ev.job_failed = true;
         },
@@ -2249,6 +2289,55 @@ const FakeAbort = struct {
     }
 };
 
+test "a step whose job stalls at its memory limit is stopped at once, saying so; one only busy there is not" {
+    const io = std.testing.io;
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a.allocator());
+    try tmp.dir.writeFile(io, .{ .sub_path = "memory.max", .data = "268435456\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "memory.peak", .data = "267386880\n" });
+    // The job's cgroup as its processes spend `stalled` per mille of the time waiting for memory,
+    // reaching its limit all along; the watch ticks every 100 ms over a window of 1.6 s.
+    for ([_]struct { stalled: u64, stops: bool }{ .{ .stalled = 900, .stops = true }, .{ .stalled = 20, .stops = false } }) |case| {
+        var f: FakeAbort = .{};
+        var stall: memory_stall.Stall = .{ .dir = dir, .window = .{ .window_ms = 1600, .pct = 50 } };
+        var control = f.control();
+        control.memory = &stall;
+        var w: Watch = .{ .io = io, .control = control, .cancel = null };
+        w.begin(1, 0, false);
+        f.in_flight = true;
+        var now: i64 = 0;
+        while (now <= 4000) : (now += 100) {
+            var buf: [128]u8 = undefined;
+            const ms: u64 = @abs(now);
+            try tmp.dir.writeFile(io, .{ .sub_path = "memory.pressure", .data = try std.fmt.bufPrint(&buf, "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n" ++
+                "full avg10=0.00 avg60=0.00 avg300=0.00 total={d}\n", .{ms * case.stalled}) });
+            try tmp.dir.writeFile(io, .{ .sub_path = "memory.events", .data = try std.fmt.bufPrint(&buf, "low 0\nhigh 0\nmax {d}\noom 0\noom_kill 0\n", .{ms}) });
+            w.tick(now);
+            if (f.aborted > 0) break;
+        }
+        if (!case.stops) {
+            try std.testing.expectEqual(@as(u32, 0), f.aborted);
+            try std.testing.expectEqual(Watch.Interrupt.none, w.end());
+            continue;
+        }
+        // Not before the window was seen whole, and killed at once: no ladder.
+        try std.testing.expect(now >= 1600);
+        try std.testing.expectEqual(@as(u32, 1), f.aborted);
+        try std.testing.expectEqual(Watch.Interrupt.memory_stalled, w.end());
+        try std.testing.expectEqualStrings("The job stalled at its memory limit (256 MB, " ++
+            "RUNNER_NATIVE_MEMORY_MAX_MB) for 1 s: its processes spent 90% of that time waiting for " ++
+            "memory, with nothing killed, so the step was stopped. The job's memory peak was 255 MB. " ++
+            "Give the job more memory (RUNNER_NATIVE_MEMORY_MAX_MB), or run fewer of its processes at once.", w.stallLine());
+        // The next step starts a window of its own, and its line is gone.
+        w.begin(2, 0, false);
+        try std.testing.expectEqualStrings("", w.stallLine());
+        _ = w.end();
+    }
+}
+
 test "a step past its timeout is stopped, and only that step" {
     var f: FakeAbort = .{};
     var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null };
@@ -2344,6 +2433,75 @@ test "a cancel during a pause still stops the step, whatever the pause has added
 }
 
 /// Ends a pause `after_ms` on, as `Admission.thaw` does once the steps are thawed.
+/// A job's cgroup in `dir` as its processes spend 90 % of the time waiting for memory at its limit,
+/// from now until `stop`: its `memory.pressure` and `memory.events`, each replaced whole (a rename)
+/// every 20 ms, so a read never sees half of one.
+fn stallInto(dir: std.Io.Dir, stop: *std.atomic.Value(bool)) void {
+    const io = std.testing.io;
+    const t0 = deadlineNow(io);
+    while (!stop.load(.acquire)) {
+        const ms: u64 = @abs(deadlineNow(io) - t0);
+        var buf: [160]u8 = undefined;
+        const pressure = std.fmt.bufPrint(&buf, "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n" ++
+            "full avg10=0.00 avg60=0.00 avg300=0.00 total={d}\n", .{ms * 900}) catch return;
+        dir.writeFile(io, .{ .sub_path = "p.new", .data = pressure }) catch return;
+        dir.rename("p.new", dir, "memory.pressure", io) catch return;
+        const events = std.fmt.bufPrint(&buf, "low 0\nhigh 0\nmax {d}\noom 0\noom_kill 0\n", .{ms}) catch return;
+        dir.writeFile(io, .{ .sub_path = "e.new", .data = events }) catch return;
+        dir.rename("e.new", dir, "memory.events", io) catch return;
+        io.sleep(.fromMilliseconds(20), .awake) catch return;
+    }
+}
+
+test "a whole job: a step stalled at its job's memory limit fails as a memory kill does, saying so, and the job goes on" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "cgroup");
+    var cg = try tmp.dir.openDir(io, "cgroup", .{});
+    defer cg.close(io);
+    try cg.writeFile(io, .{ .sub_path = "memory.max", .data = "268435456\n" });
+    try cg.writeFile(io, .{ .sub_path = "memory.peak", .data = "268435456\n" });
+    var stop: std.atomic.Value(bool) = .init(false);
+    var stalling = try io.concurrent(stallInto, .{ cg, &stop });
+    defer {
+        stop.store(true, .release);
+        stalling.await(io);
+    }
+    var after = testStep("after");
+    after.condition = "always()";
+    const steps = [_]job_mod.Step{ testStep("stalls"), after };
+    // The first holds until it is stopped; the watch's window is 1.6 s.
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{ .{ .hold = true }, .{ .out = "after-the-stall\n" } },
+        .memory_dir = try tmp.dir.realPathFileAlloc(io, "cgroup", arena),
+        .memory_stall_ms = 1600,
+    };
+    const r = try runFaked(arena, &tmp, &fake, .{}, testJob(&steps));
+    try std.testing.expectEqual(@as(u32, 1), fake.aborted.load(.acquire));
+    try std.testing.expectEqual(Outcome.failure, r.res.steps[0].outcome);
+    try std.testing.expectEqual(@as(i32, 137), r.res.steps[0].exit_code);
+    try std.testing.expectEqual(Outcome.success, r.res.steps[1].outcome);
+    try std.testing.expect(!r.res.succeeded);
+    for ([_][]const u8{
+        "##[error]The job stalled at its memory limit (256 MB, RUNNER_NATIVE_MEMORY_MAX_MB) for ",
+        // The share is what the samples saw (90 % but for how late the writer and the watch's
+        // ticks came), the window at least 1.6 s.
+        "% of that time waiting for memory, with nothing killed, so the step was stopped. " ++
+            "The job's memory peak was 256 MB.",
+        "after-the-stall",
+    }) |want| if (std.mem.indexOf(u8, r.text, want) == null) {
+        std.debug.print("missing {s} in:\n{s}\n", .{ want, r.text });
+        return error.TestUnexpectedResult;
+    };
+    // Not a timeout's or a cancel's.
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "The operation was canceled") == null);
+}
+
 fn endPauseAfter(pool: *admission.Admission, slot: usize, after_ms: i64) void {
     const io = std.testing.io;
     io.sleep(.fromMilliseconds(after_ms), .awake) catch return;
