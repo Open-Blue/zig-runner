@@ -285,6 +285,9 @@ fn startOne(
         .env = env_strings,
         .binds = b.serviceBinds(),
         .userns = b.how.userns,
+        // As Docker runs a container: its setuid programs (an init script's sudo) work, reaching
+        // only the job's own root, unless the service asked for `no-new-privileges`.
+        .no_new_privs = opts.no_new_privs orelse false,
         .id_base = b.idBase(),
         .id_count = Backend.ids_per_slot,
         .netns = try b.networkPath(),
@@ -820,6 +823,69 @@ test "native services: options carried out in the service's own sandbox: env, wo
     });
     try std.testing.expect(std.mem.indexOf(u8, r.text, "the image cmd ran") == null);
     try std.testing.expect(std.mem.indexOf(u8, r.text, "##[warning]") == null);
+}
+
+test "native services: setuid programs work as in Docker, reaching the job's root and no more; no-new-privileges, health checks and root steps keep the flag" {
+    try Backend.requireRoot();
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try Backend.testConfig(arena, &tmp);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try Backend.setuidProbe(arena, root);
+    cfg.binds = try std.mem.concat(arena, sandbox.Spec.Bind, &.{ cfg.binds, &.{try Backend.hostSecretBind(arena, root)} });
+    // An entrypoint that starts as root and drops to the runner user, as postgres's does with
+    // gosu, then runs sudo (railwayapp-templates/postgres-ssl's init-ssl.sh).
+    try fixtureImage(arena, &tmp, &cfg, "fixture+suid:1", &.{ "sh", "/opt/setuid-probe.sh" });
+    // Ready once the probe has run, and only while the health command itself has the flag: the
+    // runner's process, not the image's.
+    const ready = "--health-cmd 'test -e /tmp/probed && grep -qE \"^NoNewPrivs:[[:space:]]+1\" " ++
+        "/proc/self/status' --health-interval 1s --health-retries 60";
+    var job = testJob(&.{testStep("echo step-nnp=$(sed -n 's/^NoNewPrivs:[[:space:]]*//p' /proc/self/status)")});
+    job.services = &.{
+        .{
+            .name = "suid",
+            .image = .{ .lit = "fixture/suid:1" },
+            .env = &.{ .{ .name = "NAME", .value = .{ .lit = "suid" } }, .{ .name = "HOLD", .value = .{ .lit = "1" } } },
+            .options = .{ .lit = ready },
+        },
+        .{
+            .name = "nnp",
+            .image = .{ .lit = "fixture/suid:1" },
+            .env = &.{ .{ .name = "NAME", .value = .{ .lit = "nnp" } }, .{ .name = "HOLD", .value = .{ .lit = "1" } } },
+            .options = .{ .lit = "--security-opt no-new-privileges:true " ++ ready },
+        },
+    };
+    try std.testing.expect(Backend.unsupported(io, job, .{ .step_user = .root }, cfg) == null);
+    const r = try Backend.runNativeJob(arena, cfg, job, .root);
+    if (!r.res.succeeded) {
+        std.debug.print("{s}\n", .{r.text});
+        return error.TestUnexpectedResult;
+    }
+    try Backend.expectLines(r.text, &.{
+        "suid service is healthy.",
+        "nnp service is healthy.",
+        // A step as the job's root keeps the flag, as before.
+        "step-nnp=1",
+        "Print service container logs: suid",
+        // Dropped to the runner user, without the flag: its sudo is the job's root, with
+        // Docker's capabilities and the seccomp filter still on it...
+        "suid as=1001 nnp=0",
+        "suid sudo-uid=0",
+        try std.fmt.allocPrint(arena, "suid sudo-status CapEff:{x:0>16} NoNewPrivs:0 Seccomp:2", .{sandbox.docker_caps}),
+        // ...which is nobody on the host, mounts nothing, and is refused what the filter refuses.
+        "suid host-file-refused",
+        "suid mount-refused",
+        "suid unshare-refused",
+        "Print service container logs: nnp",
+        // Asked for, the flag: sudo gains nothing.
+        "nnp as=1001 nnp=1",
+        "nnp sudo-uid=refused",
+    });
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "host-file-read") == null);
 }
 
 test "native services: an option or volume a service cannot have fails the job, by name, never ignored" {

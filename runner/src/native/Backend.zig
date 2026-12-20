@@ -8361,7 +8361,7 @@ pub fn requireRoot() !void {
 /// its own), and a sudo the job's root owns at /opt/sudo, as the provisioned image has (the
 /// host's, in the bound /usr, is owned by an id the job does not map), with its sudoers and PAM
 /// configuration, in the tests' rootfs under `root`.
-fn sudoRootfs(arena: Allocator, root: []const u8) !void {
+pub fn sudoRootfs(arena: Allocator, root: []const u8) !void {
     const setup = try std.fmt.allocPrint(arena,
         \\set -e
         \\cd '{s}'
@@ -8386,6 +8386,46 @@ fn sudoRootfs(arena: Allocator, root: []const u8) !void {
     , .{root});
     const made = try std.process.run(arena, std.testing.io, .{ .argv = &.{ "sh", "-c", setup } });
     try std.testing.expect(made.term == .exited and made.term.exited == 0);
+}
+
+/// `sudoRootfs`, and a container's entrypoint that starts as root and drops to the runner user
+/// (1001) as an image's `gosu` does: `/opt/setuid-probe.sh`. Each line it prints starts with
+/// `$NAME`: its ids and no_new_privs, then what its sudo reaches: uid 0 with what capabilities,
+/// seccomp and flag, a host root's 0600 file bound at `/opt/host-secret` (made here, empty),
+/// `mount`, and `unshare -U` (which Docker's seccomp filter refuses, whatever the
+/// capabilities). With `$HOLD` set it then marks `/tmp/probed` and sleeps, as a service does.
+pub fn setuidProbe(arena: Allocator, root: []const u8) !void {
+    try sudoRootfs(arena, root);
+    const setup = try std.fmt.allocPrint(arena,
+        \\set -e
+        \\cd '{s}'
+        \\: > rootfs/opt/host-secret
+        \\grep -q '^runner:' rootfs/etc/passwd || echo 'runner:x:1001:1001::/home/runner:/bin/sh' >> rootfs/etc/passwd
+        \\[ -e rootfs/etc/group ] || printf 'root:x:0:\nrunner:x:1001:\n' > rootfs/etc/group
+        \\echo 'exec setpriv --reuid 1001 --regid 1001 --clear-groups -- sh /opt/setuid-probe-user.sh' \
+        \\  > rootfs/opt/setuid-probe.sh
+        \\cat > rootfs/opt/setuid-probe-user.sh <<'EOF'
+        \\p() {{ echo "$NAME $*"; }}
+        \\p "as=$(id -u) nnp=$(sed -n 's/^NoNewPrivs:[[:space:]]*//p' /proc/self/status)"
+        \\p "sudo-uid=$(/opt/sudo -n id -u 2>/dev/null || echo refused)"
+        \\p "sudo-status $(/opt/sudo -n grep -E '^(CapEff|Seccomp|NoNewPrivs):' /proc/self/status 2>/dev/null | tr -d '\t' | tr '\n' ' ')"
+        \\/opt/sudo -n cat /opt/host-secret >/dev/null 2>&1 && p host-file-read || p host-file-refused
+        \\/opt/sudo -n mount -t tmpfs t /root 2>/dev/null && p mount-made || p mount-refused
+        \\/opt/sudo -n unshare -U true 2>/dev/null && p unshare-made || p unshare-refused
+        \\if [ -n "$HOLD" ]; then touch /tmp/probed; exec sleep 600; fi
+        \\EOF
+    , .{root});
+    const made = try std.process.run(arena, std.testing.io, .{ .argv = &.{ "sh", "-c", setup } });
+    try std.testing.expect(made.term == .exited and made.term.exited == 0);
+}
+
+/// A host root's 0600 file, bound at `/opt/host-secret` (`setuidProbe`).
+pub fn hostSecretBind(arena: Allocator, root: []const u8) !sandbox.Spec.Bind {
+    const setup = try std.fmt.allocPrint(arena, "cd '{s}' && echo host-only > host-secret && " ++
+        "chmod 0600 host-secret", .{root});
+    const made = try std.process.run(arena, std.testing.io, .{ .argv = &.{ "sh", "-c", setup } });
+    try std.testing.expect(made.term == .exited and made.term.exited == 0);
+    return .{ .host = try std.fmt.allocPrint(arena, "{s}/host-secret", .{root}), .at = "/opt/host-secret" };
 }
 
 test "root runner: a job's own ids, its runner user, and sudo gaining nothing" {
@@ -15704,6 +15744,44 @@ test "native docker api: docker run's requests make a sandbox of the job's: its 
         std.debug.print("ERROR a job's directory is left: {s}\n", .{e.name});
         return error.TestUnexpectedResult;
     }
+}
+
+test "native docker api: a container's setuid programs work as in Docker, reaching the job's root and no more; SecurityOpt no-new-privileges blocks them" {
+    try requireRoot();
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try apiRunConfig(arena, &tmp);
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
+    try setuidProbe(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ cfg.images, try images.key(arena, "zr-test/run:1") }));
+    cfg.service_binds = try std.mem.concat(arena, sandbox.Spec.Bind, &.{ cfg.service_binds, &.{try hostSecretBind(arena, root)} });
+    const script = api_tools ++
+        \\c -X POST 'http://localhost/v1.52/images/create?fromImage=zr-test/run&tag=1' >/dev/null
+        \\run() {
+        \\  c -X POST -H 'Content-Type: application/json' -d "{\"Image\":\"zr-test/run:1\",\"Env\":[\"NAME=$1\"],\"Cmd\":[\"sh\",\"/opt/setuid-probe.sh\"],\"HostConfig\":{\"SecurityOpt\":$2}}" \
+        \\    "http://localhost/v1.52/containers/create?name=$1" >/dev/null
+        \\  c -X POST "http://localhost/v1.52/containers/$1/start"
+        \\  c -X POST "http://localhost/v1.52/containers/$1/wait" >/dev/null
+        \\  frames "/v1.52/containers/$1/logs?stdout=1"
+        \\}
+        \\run suid null
+        \\run nnp '["no-new-privileges"]'
+    ;
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    try expectAll(got.text, &.{
+        "stdout: suid as=1001 nnp=0",
+        "stdout: suid sudo-uid=0",
+        try std.fmt.allocPrint(arena, "stdout: suid sudo-status CapEff:{x:0>16} NoNewPrivs:0 Seccomp:2", .{sandbox.docker_caps}),
+        "stdout: suid host-file-refused",
+        "stdout: suid mount-refused",
+        "stdout: suid unshare-refused",
+        "stdout: nnp as=1001 nnp=1",
+        "stdout: nnp sudo-uid=refused",
+    });
 }
 
 test "native docker api: the docker CLI's docker run, -d, logs, ps, inspect, wait, kill, rm and pull, when the host has one" {
