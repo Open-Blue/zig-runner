@@ -108,10 +108,10 @@ pub fn runnersUrl(arena: Allocator, cfg: *const Config) Allocator.Error![]const 
     };
 }
 
-/// Removes a registered runner (cleanup for runners that never ran a job). Goes through
-/// `broker.request`: GitHub answers 204 with no Content-Length, and `std.http.Client.fetch` then
-/// waits on the idle connection until GitHub closes it, which kept the runner from exiting for
-/// minutes after its job. A spent rate limit is `error.RateLimited`, with why in `refusal`.
+/// Removes a registered runner (cleanup for runners that never ran a job). GitHub answers 204
+/// with no Content-Length; the network library ends that answer at its headers rather than waiting
+/// on the idle connection for a body. A spent rate limit is `error.RateLimited`, with why in
+/// `refusal`.
 pub fn deleteRunner(
     arena: Allocator,
     io: std.Io,
