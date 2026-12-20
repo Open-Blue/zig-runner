@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A Gitea Actions cache restore by a restore key now gets the newest matching entry even when two saves were committed within the same millisecond. Each commit is stamped after the one before it, so the order of saves decides, not a tie on the clock.'
+time: 2026-12-19T21:38:49.000000-05:00
