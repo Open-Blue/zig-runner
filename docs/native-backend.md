@@ -577,7 +577,20 @@ the blobs, images, provisioned rootfs and seeds. It runs at the end of every job
   rootfs and seeds (blobs first, then trees). Least recently used first, by the lock file's mtime;
   sizes from walks at jobs' ends, a second at a time. An entry used in the last day stays.
 - **The disk's floor**: below `RUNNER_NATIVE_MIN_FREE_PCT` free, layers go first, then blobs, then
-  anything unused for an hour. This bounds the store on a disk smaller than its caps.
+  images, rootfs, seeds and volumes, the least recently used first, until the floor is met, however
+  recently they were used: in a busy hour everything was. Only what a running job holds stays (its
+  layers, its images and its volumes, by their locks), and while an image unpacks, the blobs. This
+  bounds the store on a disk smaller than its caps.
+- **Looked at as the store grows**, not only at a job's end: every 64 MiB the runner writes into
+  the store (an image's blobs fetched, its layers unpacked, a cache saved; `native/disk.zig`), one
+  `statfs`, and under the floor an eviction pass, in the writing thread, unless another is running.
+  A job's own writes (its steps' layers, its volumes) are looked at when it or another job ends.
+- **Said once each way**: going under the floor, a warning with what is free, the floor, what the
+  pass evicted and freed, and what stayed because a job held it, or that nothing could be freed;
+  a later pass that can free nothing says so once more; back above it, one line.
+- **A write refused for room says so**: a pull that meets ENOSPC or EDQUOT fails with "no room in
+  the store", the filesystem's device, type and mount point, how full it is and what is free,
+  rather than `WriteFailed`; a cache save that cannot be written logs the same.
 - **A job in progress loses nothing**: an eviction takes the entry's lock exclusively and
   non-blocking, so anything a job holds is skipped, on any runner sharing the store.
 - **What a job sees after** is a cache miss: an empty volume, an image pulled again, a rootfs

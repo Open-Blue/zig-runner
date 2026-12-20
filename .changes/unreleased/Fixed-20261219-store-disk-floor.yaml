@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A native store under its disk floor (`RUNNER_NATIVE_MIN_FREE_PCT`) evicts again in a busy hour: everything used in the last hour was spared, so nothing went and one runner''s store grew 21 GB in 25 minutes until the disk was full. Below the floor the least recently used layers, blobs, images and volumes go however recent, sparing only what a running job holds; the floor is also looked at every 64 MiB a pull or a cache save writes, not only at a job''s end; going under it and coming back are logged once each, with what was evicted and what a job held; and a pull that runs out of room says so, naming the filesystem and how full it is, instead of `could not fetch its layers: WriteFailed`.'
+time: 2026-12-19T23:40:00.000000-05:00
