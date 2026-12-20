@@ -783,9 +783,11 @@ fn shardCount(environ_map: *const std.process.Environ.Map) !usize {
 /// compile is one `zig test` and two `zig build-exe` whatever the cores, so only the run grows
 /// with them. Whole steps need more: kingfisher's, compile and run, peaked at 14.4-15.1 GB with 32
 /// shards (0.46 GB a shard), and zr-rock's was killed at 5.2 GB with 10 (#847, 2026-12-20), which
-/// 384 MB a shard would still have chosen. 512 MB gives it 8.
+/// 384 MB a shard would still have chosen. At 512 MB it got 9 at 5.7 GB, with the job's Postgres
+/// service and the compile's page cache beside them, and stalled at its limit (#851, 2026-12-20):
+/// 5.72 GB for 9 shards is 0.64 GB each, all told. 640 MB gives it 7.
 /// Without it, 32 shards' resident sets peaked at 1.2 GB together (Tests (x86_64), 2026-12-20).
-const shard_mb_tsan = 512;
+const shard_mb_tsan = 640;
 const shard_mb_plain = 128;
 /// Kept back from the limit for what shares it beside the shards: this process, the job's other
 /// processes (a database service), and the step's page cache that is slow to give back.
@@ -1000,12 +1002,13 @@ test "fitShards: the cores where memory is plenty, fewer where it is not, never 
     try std.testing.expectEqual(@as(usize, 32), fitShards(32, .{ .mb = 28876, .source = "memory.max" }, shard_mb_tsan));
     // GitHub's hosted runner: 4 CPUs, about 14 GB available of 16.
     try std.testing.expectEqual(@as(usize, 4), fitShards(4, .{ .mb = 14336, .source = "MemAvailable" }, shard_mb_tsan));
-    // razorbill: 4 cores, the job's 3.1 GB.
+    // razorbill: 4 cores, the job's 3.1 GB: 3 under ThreadSanitizer.
     try std.testing.expectEqual(@as(usize, 4), fitShards(4, .{ .mb = 3174, .source = "memory.max" }, shard_mb_plain));
-    try std.testing.expectEqual(@as(usize, 4), fitShards(4, .{ .mb = 3174, .source = "memory.max" }, shard_mb_tsan));
-    // zr-rock: 14 vCPUs, the job's 5.2 GB, under ThreadSanitizer: 8, not the 14 or the 10 that were killed.
-    try std.testing.expectEqual(@as(usize, 8), fitShards(14, .{ .mb = 5324, .source = "memory.max" }, shard_mb_tsan));
-    try std.testing.expectEqual(@as(usize, 9), fitShards(14, .{ .mb = 5836, .source = "memory.max" }, shard_mb_tsan));
+    try std.testing.expectEqual(@as(usize, 3), fitShards(4, .{ .mb = 3174, .source = "memory.max" }, shard_mb_tsan));
+    // zr-rock: 14 vCPUs, under ThreadSanitizer: 6 at 5.2 GB and 7 at 5.7 GB, not the 14 or the 10 that
+    // were killed, nor the 9 that stalled.
+    try std.testing.expectEqual(@as(usize, 6), fitShards(14, .{ .mb = 5324, .source = "memory.max" }, shard_mb_tsan));
+    try std.testing.expectEqual(@as(usize, 7), fitShards(14, .{ .mb = 5836, .source = "memory.max" }, shard_mb_tsan));
     // Without it, all 14.
     try std.testing.expectEqual(@as(usize, 14), fitShards(14, .{ .mb = 5324, .source = "memory.max" }, shard_mb_plain));
     // Less than the reserve: one shard still, the tests run.
@@ -1018,15 +1021,15 @@ test "the shards line says what was chosen and why" {
     var buf: [256]u8 = undefined;
     const rock: Memory = .{ .mb = 5324, .source = "memory.max" };
     try std.testing.expectEqualStrings(
-        "8 (14 CPUs, 5.2 GB memory.max at 0.50 GB a shard, 1.0 GB kept back)",
-        describeShards(&buf, 8, 14, false, rock, shard_mb_tsan),
+        "6 (14 CPUs, 5.2 GB memory.max at 0.63 GB a shard, 1.0 GB kept back)",
+        describeShards(&buf, 6, 14, false, rock, shard_mb_tsan),
     );
     try std.testing.expectEqualStrings(
-        "32 (32 CPUs; 28.2 GB memory.max has room for them at 0.50 GB a shard, 1.0 GB kept back)",
+        "32 (32 CPUs; 28.2 GB memory.max has room for them at 0.63 GB a shard, 1.0 GB kept back)",
         describeShards(&buf, 32, 32, false, .{ .mb = 28876, .source = "memory.max" }, shard_mb_tsan),
     );
     try std.testing.expectEqualStrings(
-        "14 (ZIG_TEST_SHARDS, as asked, though 5.2 GB memory.max has room for 8 at 0.50 GB a shard, 1.0 GB kept back)",
+        "14 (ZIG_TEST_SHARDS, as asked, though 5.2 GB memory.max has room for 6 at 0.63 GB a shard, 1.0 GB kept back)",
         describeShards(&buf, 14, 14, true, rock, shard_mb_tsan),
     );
     try std.testing.expectEqualStrings("4 (4 CPUs; memory unknown)", describeShards(&buf, 4, 4, false, null, shard_mb_tsan));
