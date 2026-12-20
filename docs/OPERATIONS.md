@@ -276,7 +276,7 @@ that is the same for every project: 104 s on one core and about 1 GB. The runner
 `zig build --help` on a `build.zig` it writes itself, for each release in
 `RUNNER_ZIG_SEED_VERSIONS` (comma-separated; by default the Zig the runner is built with) and each
 Zig version the tool-cache check finds in a `repo` job's tool cache (`zig/<version>/`), at most 3
-in all.
+in all. A version found so is verified, and seeded, from the next job on.
 
 A version only picks which official, signed release is seeded, never its content. The runner
 downloads the release's tarball and `.minisig` from ziglang.org and checks the signature and its

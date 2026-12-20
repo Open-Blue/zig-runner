@@ -58,6 +58,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const config = @import("../config.zig");
 const job_steps = @import("../steps.zig");
+const zig_release = @import("../zig_release.zig");
 const job_mod = @import("../job.zig");
 const set_up = @import("../steps/set_up.zig");
 const sandbox = @import("sandbox.zig");
@@ -82,6 +83,9 @@ pub const Options = struct {
     zig_seeds_unverified: []const []const u8 = &.{},
     /// "Set up job" checks the tool cache's trees (`tool_trees.zig`).
     tool_trees: bool = false,
+    /// Told the Zig versions that check finds in a `repo` job's tool cache
+    /// (`zig_release.Registry.discover`), for the seeds of the jobs after it.
+    zig_seed_registry: ?*zig_release.Registry = null,
     /// The job's cancel, which ends that check.
     cancel: ?*const job_steps.Cancel = null,
 
@@ -97,6 +101,7 @@ pub const Options = struct {
             .zig_seeds = opts.zig_seeds,
             .zig_seeds_unverified = opts.zig_seeds_unverified,
             .tool_trees = opts.tool_trees,
+            .zig_seed_registry = opts.zig_seed_registry,
             .cancel = opts.cancel,
         };
     }
