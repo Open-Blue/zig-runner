@@ -52,6 +52,8 @@ services: ?expr.Value = null,
 /// `job.container`: `{id, network}` in a `container:` job, `{network}` in a job with only
 /// services, as GitHub sets it when it starts the job's containers.
 container: ?expr.Value = null,
+/// The job's network name in those (`networkName`), made once for the job.
+network: ?[]const u8 = null,
 /// Inside a composite action: whether the job had failed when the outermost action started.
 /// `job.status` reads it there, as on GitHub, where the job's status changes only between the
 /// job's own steps; `job_failed` is the action's own, for its steps' `success()`.
@@ -291,12 +293,14 @@ fn runnerWorkspace(ev: *const Evaluator) []const u8 {
 /// container's, null in a job with only services.
 pub fn setServices(
     ev: *Evaluator,
+    io: std.Io,
     running: []const Exec.RunningService,
     container_id: ?[]const u8,
 ) !void {
     const arena = ev.arena;
+    const network = try ev.networkName(io);
     const container = try arena.alloc(expr.Value.Entry, if (container_id != null) 2 else 1);
-    container[0] = .{ .key = "network", .value = .{ .string = "dagger" } };
+    container[0] = .{ .key = "network", .value = .{ .string = network } };
     if (container_id) |id| {
         container[1] = .{ .key = "id", .value = .{ .string = try stableId(arena, id) } };
     }
@@ -310,11 +314,25 @@ pub fn setServices(
         };
         const fields = try arena.alloc(expr.Value.Entry, 3);
         fields[0] = .{ .key = "id", .value = .{ .string = try stableId(arena, r.id) } };
-        fields[1] = .{ .key = "network", .value = .{ .string = "dagger" } };
+        fields[1] = .{ .key = "network", .value = .{ .string = network } };
         fields[2] = .{ .key = "ports", .value = .{ .object = ports } };
         e.* = .{ .key = r.name, .value = .{ .object = fields } };
     }
     ev.services = .{ .object = entries };
+}
+
+/// The job's network name, as GitHub's runner names the network it makes for a job's containers
+/// (`github_network_` and a new GUID's 32 hex digits, actions/runner's
+/// `ContainerOperationProvider`): the same for every container of the job, another for each job.
+/// The native backend has no network of the job's own to name (its steps and services share the
+/// slot's namespace), so the name is made the same way, from 16 random bytes.
+fn networkName(ev: *Evaluator, io: std.Io) ![]const u8 {
+    if (ev.network) |n| return n;
+    var id: [16]u8 = undefined;
+    io.random(&id);
+    const n = try std.fmt.allocPrint(ev.arena, "github_network_{x}", .{&id});
+    ev.network = n;
+    return n;
 }
 
 /// A stable id for a running container, from the id the runner gives it (GitHub gives the Docker
@@ -673,7 +691,19 @@ test "the job context is contextData's job, with status, services and container 
         .{ "runner.workspace", "/home/runner/work/r" },
     }) |c| try std.testing.expectEqualStrings(c[1], try ev.render(.{ .expr = c[0] }, try ev.scope(&.{})));
     // A container job's containers have started: `job.container` has its network and an id.
-    try ev.setServices(&.{}, "C0");
-    try std.testing.expectEqualStrings("dagger", try ev.render(.{ .expr = "job.container.network" }, try ev.scope(&.{})));
+    try ev.setServices(std.testing.io, &.{}, "C0");
+    const network = try ev.render(.{ .expr = "job.container.network" }, try ev.scope(&.{}));
+    try std.testing.expect(std.mem.startsWith(u8, network, "github_network_"));
+    try std.testing.expectEqual(@as(usize, "github_network_".len + 32), network.len);
+    for (network["github_network_".len..]) |ch| try std.testing.expect(std.ascii.isHex(ch) and !std.ascii.isUpper(ch));
+    // The same for the job's services, and for the rest of the job.
+    const svc: Exec.RunningService = .{ .name = "db", .id = "S0", .ports = &.{} };
+    try ev.setServices(std.testing.io, &.{svc}, "C0");
+    try std.testing.expectEqualStrings(network, try ev.render(.{ .expr = "job.container.network" }, try ev.scope(&.{})));
+    try std.testing.expectEqualStrings(network, try ev.render(.{ .expr = "job.services.db.network" }, try ev.scope(&.{})));
+    // Another job's is another.
+    var other = try Evaluator.init(arena, &job);
+    try other.setServices(std.testing.io, &.{}, null);
+    try std.testing.expect(!std.mem.eql(u8, network, try other.render(.{ .expr = "job.container.network" }, try other.scope(&.{}))));
     try std.testing.expectEqual(@as(usize, 64), (try ev.render(.{ .expr = "job.container.id" }, try ev.scope(&.{}))).len);
 }
