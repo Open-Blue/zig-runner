@@ -559,9 +559,9 @@ Linux 6.12+, cumulative before), and the journal gets `kind=step_memory_peak`.
 #### The memory gate
 
 `admission.zig` measures a job in its own cgroup (its working set: `memory.current` less inactive
-file cache and reclaimable slab) and learns estimates per job name (`Admission.learned_native`;
-the gate file keeps the table the Dagger backend learned into beside it, so its format did not
-change).
+file cache and reclaimable slab) and learns estimates per job name (`Admission.learned`). The
+table the Dagger backend learned into is gone (#732); a gate file from v1.2.0 that still holds it
+loads without it, and the format did not change.
 
 - **A job waits for room once it is named**, not before it is handed out (#361): a polling runner
   reserves `RUNNER_NATIVE_MEM_PER_JOB_MB` (256), and the named job waits in `Gate.start` for
@@ -573,7 +573,7 @@ change).
 - **No deadlock**: when nothing runs and none has room, the oldest job starts anyway.
 - **A machine that cannot fit one job** exits at start, naming the settings (#406).
 - **Estimates survive a restart** (#407): `memory-gate-<RUNNER_NAME_PREFIX>` in the store,
-  versioned, tied to the machine id, `MemTotal` and the backend.
+  versioned, tied to the machine id and `MemTotal`; one the Dagger backend wrote is not used.
 - **Pools share one budget** (`RUNNER_SHARED_MEMORY_BUDGET`, on for root runners):
   `/run/zig-runner/memory-budget` holds each pool's ramping jobs, so two pools do not admit into the
   same free memory.

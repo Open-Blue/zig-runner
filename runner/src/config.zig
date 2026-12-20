@@ -725,7 +725,7 @@ pub const Config = struct {
         if (environ.get("RUNNER_SHARED_MEMORY_BUDGET")) |v| c.shared_memory_budget = try boolean(v);
         const l = &c.admission_limits;
         if (environ.get("RUNNER_MIN_MEM_AVAILABLE_MB")) |v| l.min_available_mb = try num(u32, v);
-        if (environ.get("RUNNER_MEM_PER_JOB_MB")) |v| l.per_job_mb = try num(u32, v);
+        if (environ.get("RUNNER_MEM_PER_JOB_MB")) |v| memPerJobIgnored("RUNNER_MEM_PER_JOB_MB", v);
         if (environ.get("RUNNER_NATIVE_MEM_PER_JOB_MB")) |v|
             l.native_per_job_mb = try num(u32, v);
         if (environ.get("RUNNER_MEM_MARGIN_PERCENT")) |v| l.margin_percent = try percent(v);
@@ -861,7 +861,7 @@ pub const Config = struct {
         else if (eq(key, "admission")) c.admission = try boolean(val) //
         else if (eq(key, "shared-memory-budget")) c.shared_memory_budget = try boolean(val) //
         else if (eq(key, "min-mem-available-mb")) l.min_available_mb = try num(u32, val) //
-        else if (eq(key, "mem-per-job-mb")) l.per_job_mb = try num(u32, val) //
+        else if (eq(key, "mem-per-job-mb")) memPerJobIgnored("--mem-per-job-mb", val) //
         else if (eq(key, "native-mem-per-job-mb")) l.native_per_job_mb = try num(u32, val) //
         else if (eq(key, "mem-margin-percent")) l.margin_percent = try percent(val) //
         else if (eq(key, "max-mem-pressure")) l.max_pressure = try percent(val) //
@@ -974,6 +974,15 @@ pub const Config = struct {
     fn daggerIgnored(name: []const u8, val: []const u8) void {
         std.log.warn("config: {s}={s} was a setting of the Dagger backend, which is gone; it is " ++
             "ignored and can be removed", .{ name, val });
+    }
+
+    /// `RUNNER_MEM_PER_JOB_MB`: what the memory gate reserved for a job on the Dagger backend's
+    /// engine. Every job is native, and reserves `RUNNER_NATIVE_MEM_PER_JOB_MB` (#732): ignored,
+    /// with a warning that says which setting does it now.
+    fn memPerJobIgnored(name: []const u8, val: []const u8) void {
+        std.log.warn("config: {s}={s} was the memory gate's reservation for a job on the Dagger " ++
+            "backend, which is gone; it is ignored and can be removed. A job reserves " ++
+            "RUNNER_NATIVE_MEM_PER_JOB_MB (--native-mem-per-job-mb) until it is learned", .{ name, val });
     }
 
     fn minFree(s: []const u8) error{InvalidNativeMinFree}!u8 {
@@ -1709,7 +1718,8 @@ test "the memory gate is on by default, with limits from the environment or flag
     try std.testing.expectEqual(admission.Limits{}, d.admission_limits);
     try std.testing.expectEqual(@as(u32, 256), d.admission_limits.native_per_job_mb);
     try env.put("RUNNER_MIN_MEM_AVAILABLE_MB", "2048");
-    try env.put("RUNNER_MEM_PER_JOB_MB", "0");
+    // The Dagger engine's reservation, ignored whatever its value.
+    try env.put("RUNNER_MEM_PER_JOB_MB", "not a number");
     try env.put("RUNNER_NATIVE_MEM_PER_JOB_MB", "128");
     try env.put("RUNNER_MAX_MEM_PRESSURE", "20");
     try env.put("RUNNER_MEM_MARGIN_PERCENT", "15");
@@ -1717,13 +1727,12 @@ test "the memory gate is on by default, with limits from the environment or flag
     const set = try Config.load(&env, &.{ "runner", "--max-mem-pressure=5" });
     try std.testing.expectEqual(admission.Limits{
         .min_available_mb = 2048,
-        .per_job_mb = 0,
         .max_pressure = 5,
         .max_swap_growth_mb = 128,
         .native_per_job_mb = 128,
         .margin_percent = 15,
     }, set.admission_limits);
-    const native = try Config.load(&env, &.{ "runner", "--native-mem-per-job-mb=0" });
+    const native = try Config.load(&env, &.{ "runner", "--native-mem-per-job-mb=0", "--mem-per-job-mb=x" });
     try std.testing.expectEqual(@as(u32, 0), native.admission_limits.native_per_job_mb);
     try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{ "runner", "--max-mem-pressure=101" }));
     try env.put("RUNNER_ADMISSION", "false");

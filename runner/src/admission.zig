@@ -21,30 +21,28 @@
 //! `/proc/meminfo` and `/proc/pressure` are not namespaced: in a container they describe the whole
 //! machine, which is what the gate needs.
 //!
-//! A reservation is not the same for every job (#144). On razorbill a `zig build test` job raises
-//! the engine's working set by about 1.6 GB within 45 s of starting, a uv job by 0.3 GB, and a flat
-//! reservation held the next runner back for either as if it were the heavier. A runner cannot know
-//! which job it will be handed, so a runner polling, or asking, reserves the worst case; once its
-//! job is known (`Gate.assigned`), the job reserves what jobs of its name were seen to take
-//! (`Learned`), measured from the engine's working set while they ran (`Admission.sample`).
+//! A reservation is not the same for every job (#144). On razorbill a `zig build test` job took
+//! about 1.6 GB within 45 s of starting, a uv job 0.3 GB, and a flat reservation held the next
+//! runner back for either as if it were the heavier. Once a job is known (`Gate.assigned`), it
+//! reserves what jobs of its name were seen to take (`Learned`), measured in the job's own cgroup
+//! while they ran (`Admission.sample`).
 //!
-//! On a native pool the order is the other way round (#361). A native job is bounded by its own
-//! cgroup and its parent's `memory.max`, and nothing of it runs until the runner has set it up, so
-//! the room for it can be looked for after GitHub has handed it out and named it. A runner polling
-//! reserves `native_per_job_mb`, not the heaviest job there was: with one `zig build test` learned
-//! at 2.6 GB, six pollers reserved 15.8 GB on razorbill and held every small job behind a heavy
-//! one that was not there. The job, once named, waits for room for its own estimate (`Gate.start`)
-//! with the job's hold renewed, one job at a time under the lock so that a burst of heavy ones is
-//! let through only as far as there is room. Nothing of this on the engine, where a job starts
-//! the moment it is handed out and the poll is the only gate.
+//! A job is bounded by its own cgroup and its parent's `memory.max`, and nothing of it runs until
+//! the runner has set it up, so the room for it is looked for after GitHub has handed it out and
+//! named it (#361). A runner polling reserves `native_per_job_mb`, not the heaviest job there was:
+//! with one `zig build test` learned at 2.6 GB, six pollers reserved 15.8 GB on razorbill and held
+//! every small job behind a heavy one that was not there. The job, once named, waits for room for
+//! its own estimate (`Gate.start`) with the job's hold renewed, one job at a time under the lock so
+//! that a burst of heavy ones is let through only as far as there is room.
 //!
-//! A native job (`Gate.native`, docs/native-backend.md P4) is measured in a cgroup of its own, and
-//! learned in a table of its own (`Admission.learned_native`): the engine's reading of a job is the
-//! job plus whatever the engine grew by for it, so the two are not the same quantity. Every pool is
-//! native now; the engine's table stays in the gate file, whose format is unchanged. Native jobs
-//! have their own default too (`Limits.native_per_job_mb`): razorbill's six native runners held e2e
-//! jobs of a few MB for 87-150 s each behind 1.5 GB reserved per job not learned yet, sized for
-//! `zig build test` on the engine. What lets a native default be low is the cgroup: a native job
+//! A job (`Gate.native`, docs/native-backend.md P4) is measured in a cgroup of its own, from
+//! nothing, so never beside another job. The Dagger backend's engine measured a job as the
+//! engine's growth while it ran, a different quantity, which the gate learned in a table of its
+//! own; that table and its reservation (`RUNNER_MEM_PER_JOB_MB`) went with the engine (#732), and
+//! a gate file that still holds it is read without it. The default (`Limits.native_per_job_mb`) is
+//! low: razorbill's six native runners held e2e jobs of a few MB for 87-150 s each behind 1.5 GB
+//! reserved per job not learned yet, sized for `zig build test` on the engine. What lets it be low
+//! is the cgroup: a job
 //! that outgrows its estimate meets its `memory.high` (`nativeHighMb`) and is slowed and reclaimed
 //! there, rather than taking memory its neighbours were admitted against; while the host has
 //! memory to spare the limit moves out of its way (`Admission.growHigh`).
@@ -56,25 +54,20 @@ const priority = @import("priority.zig");
 /// The thresholds (`RUNNER_MIN_MEM_AVAILABLE_MB` and the rest, see deploy/runner.env.example). 0
 /// turns a check off.
 pub const Limits = struct {
-    /// `MemAvailable` that must be left once every job that may start has its `per_job_mb`.
+    /// `MemAvailable` that must be left once every job that may start has its reservation.
     min_available_mb: u32 = 1536,
-    /// Memory to reserve for a job that does not show in `MemAvailable` yet, and the least
-    /// reserved for one whose name is not known yet (`Admission.unknown`). A job whose name has
-    /// been seen reserves what it took instead (`Learned`).
-    per_job_mb: u32 = 1024,
     /// PSI `some avg10`, in percent, at or above which no runner takes a job.
     max_pressure: u32 = 10,
     /// Swap growth, in MB a minute, at or above which no runner takes a job.
     max_swap_growth_mb: u32 = 64,
-    /// `per_job_mb` for native jobs (`RUNNER_NATIVE_MEM_PER_JOB_MB`): what one whose name has not
-    /// run natively yet reserves while it sets up (more where jobs cannot swap, below), and what a
-    /// runner of a native pool reserves while it polls: the job it is handed is checked again once
-    /// it is named, against its own estimate (`Gate.start`). A native job is measured in its own cgroup
-    /// with nothing of the engine's in it. Where jobs can swap it is slowed at its `memory.high`
+    /// Memory to reserve for a job (`RUNNER_NATIVE_MEM_PER_JOB_MB`) that does not show in
+    /// `MemAvailable` yet: what one whose name has not run yet reserves while it sets up (more
+    /// where jobs cannot swap, below), and what a runner reserves while it polls: the job it is
+    /// handed is checked again once it is named, against its own estimate (`Gate.start`). A job is
+    /// measured in its own cgroup. Where jobs can swap it is slowed at its `memory.high`
     /// (`nativeHighMb`) if it outgrows what it reserved; where they cannot, the default, one not
-    /// learned yet reserves the most any native job took (`Gate.noHigh`). Either way this need not
-    /// cover the very first heavy job the way `per_job_mb` does in the engine's one cgroup, whose
-    /// `memory.max` holds it. 256 MB covers what the gate counts of a
+    /// learned yet reserves the most any job took (`Gate.noHigh`). Either way this need not cover
+    /// the very first heavy job, whose `memory.max` holds it. 256 MB covers what the gate counts of a
     /// shell, checkout, uv or npm job (a few MB to about 300; page cache is not counted), and six
     /// runners' worth is razorbill's 1.5 GB floor. 0 reserves nothing for native jobs and sets no
     /// `memory.high`.
@@ -83,7 +76,7 @@ pub const Limits = struct {
     /// not to what is recorded: the last five runs' highest is a sample, and the next run may
     /// exceed it. Autopilot adds 10 to 15 percent to a limit learned from per-window peaks, and
     /// this is the low end, since the gate's floor (`min_available_mb`) is a margin too. Not on
-    /// `per_job_mb` or `native_per_job_mb`, which are the operator's numbers. 0 turns it off.
+    /// `native_per_job_mb`, which is the operator's number. 0 turns it off.
     margin_percent: u32 = 10,
     /// Job priority (`priority.zig`): the order jobs waiting for room start in, and which are
     /// paused under pressure. With every job at the default level, the arrival order.
@@ -141,8 +134,8 @@ pub const Paths = struct {
     hostname: []const u8 = "/proc/sys/kernel/hostname",
 };
 
-/// How long a job's memory takes to show in `MemAvailable`: `zig build test` reached the engine's
-/// cap about 90 s after four started at once on razorbill.
+/// How long a job's memory takes to show in `MemAvailable`: `zig build test` reached the Dagger
+/// engine's cap about 90 s after four started at once on razorbill.
 pub const ramp_ms = 120 * std.time.ms_per_s;
 
 /// Once held, a runner resumes only with this much more memory than it needed to be let through,
@@ -173,9 +166,6 @@ pub const Admission = struct {
     epoch: std.atomic.Value(u32) = .init(0),
     /// Runners let through to poll for a job: each may be handed one at any moment.
     polling: u32 = 0,
-    /// The pool runs steps natively (`RUNNER_BACKEND=native`): a runner polling reserves
-    /// `native_per_job_mb`, and a job, once named, waits for room for what it took natively.
-    native: bool = false,
     /// Counts the jobs that came to wait (`Slot.wait_seq`): the oldest is let through when
     /// nothing else runs, however little room there is.
     waits: u64 = 0,
@@ -183,13 +173,12 @@ pub const Admission = struct {
     policy: priority.Policy = .{},
     /// Each runner's job, one entry per runner (`Gate.slot`): a runner runs one job at a time.
     slots: []Slot,
-    /// What jobs took, by name: on the engine, and natively. Kept in a file between runs when
-    /// `restore` was called (#407); without it a restart forgets them, and jobs reserve the worst
-    /// case again until each has run once.
+    /// What jobs took, by name. Kept in a file between runs when `restore` was called (#407);
+    /// without it a restart forgets them, and jobs reserve the worst case again until each has
+    /// run once.
     learned: Learned = .{},
-    learned_native: Learned = .{},
     swap: SwapGrowth = .{},
-    /// Where `learned` and `learned_native` are kept between runs, after `restore`.
+    /// Where `learned` is kept between runs, after `restore`.
     persist: ?Persist = null,
     /// The record of reservations the pools of this machine share, if this one takes part
     /// (`Budget`, `RUNNER_SHARED_MEMORY_BUDGET`); and what the other pools had reserved at the last
@@ -238,19 +227,14 @@ pub const Admission = struct {
         est_mb: ?u32 = null,
         /// The job's identity (`jobKey`), once known.
         key: ?u64 = null,
-        /// The engine's working set when the job's name became known, and the most it has been
-        /// since, in MB: null without an engine signal, and nothing is learned from the job.
+        /// The job's working set when its cgroup was made (`Gate.native`), and the most it has
+        /// been since, in MB: null without a cgroup, and nothing is learned from the job.
         base_mb: ?u64 = null,
         peak_mb: u64 = 0,
         /// A step was replayed from the step cache: not learned from (`Learned`).
         replayed: bool = false,
-        /// How many other jobs on the engine ran at some point during this one while it was on
-        /// the engine too: its peak is the engine's for all of them, an upper bound on its own
-        /// (`Learned`). A native job is none of them (`Admission.shareEngine`).
-        overlaps: u16 = 0,
-        /// The job runs on the native backend (`Gate.native`): measured in its own cgroup, whose
-        /// path is in `cgroup_buf` while it is there, from nothing, so never beside another job;
-        /// and it takes nothing of the engine's cap.
+        /// The job's steps were set up (`Gate.native`): it is measured in its own cgroup, whose
+        /// path is in `cgroup_buf` while it is there, from nothing, so never beside another job.
         native: bool = false,
         cgroup_buf: [256]u8 = @splat(0),
         cgroup_len: usize = 0,
@@ -306,10 +290,6 @@ pub const Admission = struct {
 
         fn running(s: *const Slot) bool {
             return s.started_ms != std.math.minInt(i64);
-        }
-
-        pub fn overlapped(s: *const Slot) bool {
-            return s.overlaps > 0;
         }
     };
 
@@ -402,24 +382,21 @@ pub const Admission = struct {
         return true;
     }
 
-    /// What a runner polling, or a job handed out and not named yet, reserves. On the engine,
-    /// the worst case: it cannot be told apart from the job it may be handed, which is then
-    /// started at once. On a native pool, `native_per_job_mb`: a job there is checked again once
-    /// it is named, and waits for room for its own estimate (`Gate.start`), so reserving the
-    /// heaviest job for every runner that polls only held small jobs behind a heavy one that was
-    /// not there (#361).
+    /// What a runner polling, or a job handed out and not named yet, reserves:
+    /// `native_per_job_mb`. A job is checked again once it is named, and waits for room for its
+    /// own estimate (`Gate.start`), so reserving the heaviest job for every runner that polls only
+    /// held small jobs behind a heavy one that was not there (#361).
     fn unknown(a: *const Admission) u32 {
-        return if (a.native) a.limits.native_per_job_mb else a.worstCase(false);
+        return a.limits.native_per_job_mb;
     }
 
-    /// A job's worst case on the engine, or natively: the configured `per_job_mb` (or
-    /// `native_per_job_mb`), or the most any job took there if that is more, so that a job heavier
-    /// than configured raises it. 0 (the setting off) reserves nothing, learned or not.
-    fn worstCase(a: *const Admission, native: bool) u32 {
-        const floor = if (native) a.limits.native_per_job_mb else a.limits.per_job_mb;
+    /// A job's worst case: `native_per_job_mb`, or the most any job took if that is more, so that
+    /// a job heavier than configured raises it. 0 (the setting off) reserves nothing, learned or
+    /// not.
+    fn worstCase(a: *const Admission) u32 {
+        const floor = a.limits.native_per_job_mb;
         if (floor == 0) return 0;
-        const largest = if (native) a.learned_native.largest() else a.learned.largest();
-        return @max(floor, a.margined(largest));
+        return @max(floor, a.margined(a.learned.largest()));
     }
 
     /// What a job learned to take reserves: `mb` and `Limits.margin_percent` more. Applied here,
@@ -434,49 +411,40 @@ pub const Admission = struct {
         return a.margined(learned orelse return null);
     }
 
-    /// What a job of this name reserves once it runs natively: what it took natively, or
-    /// `native_per_job_mb` for a name not seen there. Not the worst case, as on the engine: a
-    /// native job that outgrows its estimate is slowed at its own `memory.high` (`nativeHighMb`)
-    /// rather than taking its neighbours' memory. Where it has none, `Gate.noHigh` raises this. 0
-    /// with the setting off.
+    /// What a job of this name reserves once its steps are set up: what it took, or
+    /// `native_per_job_mb` for a name not seen. Not the worst case: a job that outgrows its
+    /// estimate is slowed at its own `memory.high` (`nativeHighMb`) rather than taking its
+    /// neighbours' memory. Where it has none, `Gate.noHigh` raises this. 0 with the setting off.
     fn nativeEstimate(a: *Admission, key: ?u64) u32 {
         if (a.limits.native_per_job_mb == 0) return 0;
         const k = key orelse return a.limits.native_per_job_mb;
-        return a.reserve(a.learned_native.estimate(k)) orelse a.limits.native_per_job_mb;
+        return a.reserve(a.learned.estimate(k)) orelse a.limits.native_per_job_mb;
     }
 
-    /// What may start without showing in the machine's or the engine's memory yet: what a runner
-    /// polling reserves (`unknown`) for each of `polling` that may be handed a job, and each job
-    /// started less than `ramp_ms` ago with its own estimate. A job without one reserves what
-    /// a runner polling does while its name is not known, and its own backend's worst case once
-    /// it is. A job waiting for room (`Slot.waiting`) reserves its estimate for as long as it
-    /// waits, unless `waiters` is false: the jobs waiting do not count each other. On a native
-    /// pool the runners polling reserve natively (`native_mb`): the job one is handed runs in its
-    /// own cgroup and never in the engine (#414).
+    /// What may start without showing in the machine's memory yet: what a runner polling
+    /// reserves (`unknown`) for each of `polling` that may be handed a job, the other pools' jobs
+    /// still ramping up (`peers`), and each job started less than `ramp_ms` ago with its own
+    /// estimate. A job without one reserves what a runner polling does while its name is not
+    /// known, and the worst case once it is. A job waiting for room (`Slot.waiting`) reserves its
+    /// estimate for as long as it waits, unless `waiters` is false: the jobs waiting do not count
+    /// each other.
     fn reserved(a: *const Admission, now_ms: i64, polling: u32, waiters: bool) Reservation {
         var r: Reservation = .{ .jobs = polling };
         r.mb = @as(u64, r.jobs) * a.unknown();
-        if (a.native) r.native_mb = r.mb;
-        // The other pools' jobs still ramping up take the machine's memory, not this engine's cap
-        // (`peers`), so they are counted as native ones.
         r.jobs += a.peers.jobs;
         r.mb += a.peers.mb;
-        r.native_mb += a.peers.mb;
         for (a.slots) |s| {
             if (s.waiting) {
                 if (!waiters) continue;
             } else if (s.started_ms <= now_ms - ramp_ms) continue;
-            const mb = a.slotMb(s);
             r.jobs += 1;
-            r.mb += mb;
-            if (s.native or s.waiting) r.native_mb += mb;
+            r.mb += a.slotMb(s);
         }
         // A job admitted before it was acquired starts as soon as a runner has it: it reserves as
-        // one ramping up does, natively, as every pool's jobs run.
+        // one ramping up does.
         for (a.pending) |p| if (p.request_id != 0) {
             r.jobs += 1;
             r.mb += p.est_mb;
-            r.native_mb += p.est_mb;
         };
         return r;
     }
@@ -524,24 +492,19 @@ pub const Admission = struct {
     fn withHead(a: *const Admission, r: Reservation, slot: ?usize, now_ms: i64) Reservation {
         const h = a.head(now_ms) orelse return r;
         if (slot) |i| if (h == &a.slots[i]) return r;
-        const mb: u64 = h.est_mb orelse a.unknown();
-        return .{ .jobs = r.jobs + 1, .mb = r.mb + mb, .native_mb = r.native_mb + mb };
+        return .{ .jobs = r.jobs + 1, .mb = r.mb + (h.est_mb orelse a.unknown()) };
     }
 
     /// What a job in `s` reserves: its estimate, or what a runner polling reserves while its name
-    /// is not known, and its backend's worst case once it is.
+    /// is not known, and the worst case once it is.
     fn slotMb(a: *const Admission, s: Slot) u64 {
-        return s.est_mb orelse if (s.key == null) a.unknown() else a.worstCase(s.native);
+        return s.est_mb orelse if (s.key == null) a.unknown() else a.worstCase();
     }
 
-    /// How long jobs of this name ran, at the longest of their last `Learned.kept` runs, in either
-    /// backend's table; null for a name that has not run (`Learned.longest`).
+    /// How long jobs of this name ran, at the longest of their last `Learned.kept` runs; null for
+    /// a name that has not run (`Learned.longest`).
     fn runMs(a: *const Admission, key: ?u64) ?u32 {
-        const k = key orelse return null;
-        const native = a.learned_native.longest(k);
-        const engine = a.learned.longest(k);
-        if (native != null and engine != null) return @max(native.?, engine.?);
-        return native orelse engine;
+        return a.learned.longest(key orelse return null);
     }
 
     fn waitingCount(a: *const Admission) usize {
@@ -581,16 +544,13 @@ pub const Admission = struct {
             if (s.started_ms > now_ms - ramp_ms) {
                 r.jobs -= 1;
                 r.mb -= mb;
-                if (s.native) r.native_mb -= mb;
             } else freed_mb += mb;
         }
         if (!others_run) return false;
         var without = signal;
         if (without.available_mb) |m| without.available_mb = m + freed_mb;
-        const mb: u64 = h.est_mb orelse a.unknown();
         r.jobs += 1;
-        r.mb += mb;
-        r.native_mb += mb;
+        r.mb += h.est_mb orelse a.unknown();
         return decide(a.limits, without, r, false) != null;
     }
 
@@ -608,17 +568,11 @@ pub const Admission = struct {
         return a.pendingCount() == 0;
     }
 
-    /// What a job of `key` reserves to start: on a native pool what it took natively, or else on
-    /// the engine, or else the native worst case (`Gate.assigned`, `Gate.noHigh`); on the engine
-    /// what it took there, or the worst case. 0 with the setting off.
+    /// What a job of `key` reserves to start: what it took, or else the worst case
+    /// (`Gate.assigned`, `Gate.noHigh`). 0 with the setting off.
     fn startEstimate(a: *Admission, key: u64) u32 {
-        if (a.native) {
-            if (a.limits.native_per_job_mb == 0) return 0;
-            return a.reserve(a.learned_native.estimate(key)) orelse
-                a.reserve(a.learned.estimate(key)) orelse a.worstCase(true);
-        }
-        if (a.limits.per_job_mb == 0) return 0;
-        return a.reserve(a.learned.estimate(key)) orelse a.worstCase(false);
+        if (a.limits.native_per_job_mb == 0) return 0;
+        return a.reserve(a.learned.estimate(key)) orelse a.worstCase();
     }
 
     /// A job a scale-set listener is offered, before it is acquired (#231).
@@ -669,7 +623,6 @@ pub const Admission = struct {
         var r = a.withHead(a.reserved(now_ms, a.polling, false), null, now_ms);
         r.jobs += 1;
         r.mb += est + o.ahead_mb;
-        r.native_mb += est + o.ahead_mb;
         const hold = decide(a.limits, signal, r, false) orelse
             a.cooldownHold(a.slots.len, est, now_ms);
         // A machine that cannot fit the job even idle still runs it, alone, as the first in line.
@@ -704,19 +657,6 @@ pub const Admission = struct {
         a.mu.lockUncancelable(a.io);
         defer a.mu.unlock(a.io);
         return a.startEstimate(key);
-    }
-
-    /// The job in `slot` begins (`join`) or stops sharing the engine with every other job on it
-    /// now; returns how many those are. It begins as it starts, and stops as it goes native (`Gate.native`): a job on the engine is
-    /// not taken as beside a native job, which was on the engine only for its few seconds of
-    /// set-up, before anything ran.
-    fn shareEngine(a: *Admission, slot: usize, join: bool) u16 {
-        var n: u16 = 0;
-        for (a.slots, 0..) |*s, i| if (i != slot and s.running() and !s.native) {
-            if (join) s.overlaps +|= 1 else s.overlaps -|= 1;
-            n +|= 1;
-        };
-        return n;
     }
 
     /// The health line for `buf`, when one is due: `health_interval_ms` have passed since the last
@@ -760,9 +700,7 @@ pub const Admission = struct {
             }
             var j: HealthJob = .{ .elapsed_ms = now_ms -| s.started_ms };
             j.setName(s.name_buf[0..s.name_len]);
-            if (s.native) if (s.cgroup()) |dir| {
-                j.mb = workingSetMb(a.io, dir);
-            };
+            if (s.cgroup()) |dir| j.mb = workingSetMb(a.io, dir);
             jobs[listed] = j;
             listed += 1;
         }
@@ -790,12 +728,12 @@ pub const Admission = struct {
         a.persistNow(false);
     }
 
-    /// A native job's peak is its own cgroup's (`Gate.native`).
+    /// A job's peak is its own cgroup's (`Gate.native`).
     fn samplePeaks(a: *Admission) void {
         a.mu.lockUncancelable(a.io);
         defer a.mu.unlock(a.io);
         for (a.slots) |*s| {
-            if (s.base_mb == null or !s.native) continue;
+            if (s.base_mb == null) continue;
             if (s.cgroup()) |dir| if (workingSetMb(a.io, dir)) |mb| {
                 s.peak_mb = @max(s.peak_mb, mb);
                 a.growHigh(s, dir, mb);
@@ -1004,13 +942,13 @@ pub const Admission = struct {
 
     /// Keeps the learned estimates at `path` (in the runner's state directory, `Config.nativeStore`)
     /// from here on, and reads what an earlier run left there (#407). A file written on another
-    /// machine, by another backend or in another format, or one that does not parse, is not used
-    /// (said in the result) and is replaced at the next write. Call once at start, before any runner
-    /// polls; `path` must outlive the pool.
+    /// machine, by the Dagger backend or in another format, or one that does not parse, is not
+    /// used (said in the result) and is replaced at the next write. Call once at start, before any
+    /// runner polls; `path` must outlive the pool.
     pub fn restore(a: *Admission, path: []const u8) Restore {
         a.mu.lockUncancelable(a.io);
         defer a.mu.unlock(a.io);
-        const id: Identity = .read(a.io, a.paths, a.native);
+        const id: Identity = .read(a.io, a.paths);
         a.persist = .{ .path = path, .identity = id };
         var buf: [file_max_bytes]u8 = undefined;
         const text = std.Io.Dir.cwd().readFile(a.io, path, &buf) catch |e| return switch (e) {
@@ -1018,16 +956,15 @@ pub const Admission = struct {
             else => .{ .ignored = "it cannot be read" },
         };
         if (text.len == buf.len) return .{ .ignored = "it is larger than the gate ever writes" };
-        var tables: Tables = .{};
+        var learned: Learned = .{};
         var why: []const u8 = "";
-        parseTables(text, id, &tables, &why) catch |e| return .{ .ignored = switch (e) {
+        parseTable(text, id, &learned, &why) catch |e| return .{ .ignored = switch (e) {
             error.Format => "it is not a memory gate file, or is damaged",
             error.WrongVersion => "it is in another format version",
             error.Foreign => why,
         } };
-        a.learned = tables.engine;
-        a.learned_native = tables.native;
-        return .{ .loaded = @truncate(tables.engine.len + tables.native.len) };
+        a.learned = learned;
+        return .{ .loaded = @truncate(learned.len) };
     }
 
     /// Writes the estimates if some changed since the last write, and not within
@@ -1035,7 +972,7 @@ pub const Admission = struct {
     /// warned of once and tried again at the next interval; what the runner knows is still in
     /// memory.
     fn persistNow(a: *Admission, force: bool) void {
-        var tables: Tables = undefined;
+        var learned: Learned = undefined;
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var id: Identity = undefined;
         const path = p: {
@@ -1051,14 +988,14 @@ pub const Admission = struct {
             if (persist.path.len > path_buf.len) return;
             persist.dirty = false;
             persist.written_ms = now_ms;
-            tables = .{ .engine = a.learned, .native = a.learned_native };
+            learned = a.learned;
             id = persist.identity;
             @memcpy(path_buf[0..persist.path.len], persist.path);
             break :p path_buf[0..persist.path.len];
         };
         var buf: [file_max_bytes]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
-        const written: anyerror!void = if (render(&w, id, &tables)) |_|
+        const written: anyerror!void = if (render(&w, id, &learned)) |_|
             writeFileAtomic(a.io, path, w.buffered())
         else |e|
             e;
@@ -1094,11 +1031,10 @@ pub const Admission = struct {
         a.mu.lockUncancelable(a.io);
         defer a.mu.unlock(a.io);
         const l = a.limits;
-        const per = if (a.native) l.native_per_job_mb else l.per_job_mb;
-        const per_name = if (a.native) "RUNNER_NATIVE_MEM_PER_JOB_MB" else "RUNNER_MEM_PER_JOB_MB";
+        const per = l.native_per_job_mb;
         if (runnerMemory(a.io, a.paths)) |m| {
             if (@as(u64, per) + l.min_available_mb > m.mb and per + l.min_available_mb > 0) return .{
-                .setting = per_name,
+                .setting = "RUNNER_NATIVE_MEM_PER_JOB_MB",
                 .setting_mb = per,
                 .floor_setting = "RUNNER_MIN_MEM_AVAILABLE_MB",
                 .floor_mb = l.min_available_mb,
@@ -1120,8 +1056,8 @@ pub const Admission = struct {
     /// Writes this pool's reservations to the shared record (`Budget.publish`): one for each job
     /// started less than `ramp_ms` ago, as `reserved` counts them, with the time they stop
     /// counting. A job waiting for room has not started and reserves nothing there: the pools'
-    /// pollers are not published either, since an engine pool's runners alone would reserve more
-    /// than a small machine has. With the lock held.
+    /// pollers are not published either, since a pool's pollers reserve for jobs it may never be
+    /// handed. With the lock held.
     fn publish(a: *Admission) void {
         const b = &(a.budget orelse return);
         const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
@@ -1244,9 +1180,7 @@ pub const Gate = struct {
         const signal = a.signals(now_ms);
         // A runner asks beside every runner polling; the warm asks for itself alone.
         const asking = if (g.warm) 1 else a.polling + @intFromBool(!g.claimed);
-        var r = a.withHead(a.reserved(now_ms, asking, false), null, now_ms);
-        // The pre-warm is a job on the engine, not a native one, however it is counted.
-        if (g.warm and a.native) r.native_mb -|= a.unknown();
+        const r = a.withHead(a.reserved(now_ms, asking, false), null, now_ms);
         var hold = decide(a.limits, signal, r, g.holding);
         // A job waits for room and the runner would take it: it may still poll if it fits without
         // that job, since what it is handed is told at `start`, where a job that is not expected
@@ -1301,7 +1235,7 @@ pub const Gate = struct {
         return @max(1, n);
     }
 
-    /// How a job named on a native pool fares at the gate (`Gate.start`).
+    /// How a named job fares at the gate (`Gate.start`).
     pub const Start = union(enum) {
         /// It may run: it reserves its estimate from now, for `ramp_ms` or until it ends.
         started,
@@ -1314,7 +1248,7 @@ pub const Gate = struct {
     };
 
     /// Whether the runner's job, handed out and named (`assigned`), runs now. A runner cannot
-    /// know its job before GitHub hands it one, so a native pool's pollers reserve little
+    /// know its job before GitHub hands it one, so the pool's pollers reserve little
     /// (`Admission.unknown`) and the room is looked for here, for this job's estimate: what
     /// jobs of its name took, or the worst case for a name not seen. Decided under the lock, so
     /// that jobs named in the same moment pass one at a time, each counting the ones before it:
@@ -1323,8 +1257,8 @@ pub const Gate = struct {
     /// would hold them all for ever; a job that is not first in line leaves room for the one that
     /// is (`withHead`). When none else runs, the one that came first is let through
     /// however little room there is: the machine cannot get freer, and a job over `memory.max`
-    /// is the kernel's to end. Always `started` for a job that does not wait: on the engine, or
-    /// the pre-warm.
+    /// is the kernel's to end. Always `started` for a job that does not wait: the pre-warm, or one
+    /// admitted before it was acquired.
     pub fn start(g: *Gate) Start {
         const a = g.pool;
         a.mu.lockUncancelable(a.io);
@@ -1337,7 +1271,6 @@ pub const Gate = struct {
         var r = a.withHead(a.reserved(now_ms, a.polling, false), g.slot, now_ms);
         r.jobs += 1;
         r.mb += est;
-        r.native_mb += est;
         const decided = decide(a.limits, signal, r, g.holding);
         // After the room: a cooldown is no reason to ask for more room once it ends.
         g.holding = decided != null;
@@ -1354,7 +1287,6 @@ pub const Gate = struct {
             var no_head = a.reserved(now_ms, a.polling, false);
             no_head.jobs += 1;
             no_head.mb += est;
-            no_head.native_mb += est;
             if (short and decide(a.limits, signal, no_head, false) == null and
                 a.aheadOpen(signal, now_ms))
             {
@@ -1418,10 +1350,7 @@ pub const Gate = struct {
         if (g.claimed) a.polling -= 1;
         g.claimed = false;
         if (!took_job) return;
-        // Two jobs overlap exactly when one starts while the other runs, so marking both here
-        // catches every overlap, however briefly the jobs shared the engine.
-        const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
-        a.slots[g.slot] = .{ .started_ms = now_ms, .overlaps = a.shareEngine(g.slot, true) };
+        a.slots[g.slot] = .{ .started_ms = std.Io.Clock.awake.now(a.io).toMilliseconds() };
     }
 
     /// The runner's job has priority `level` (`priority.zig`), from the policy or its own
@@ -1465,11 +1394,8 @@ pub const Gate = struct {
     }
 
     /// The runner's job is known as `key` (`jobKey`): it reserves what jobs of that name took, or
-    /// the worst case for a name not seen yet, and is measured from here (`Admission.sample`). On
-    /// a native pool it reserves what it took natively, or else on the engine (it went there
-    /// last time, and likely will again), or else the native worst case, until it is known to run
-    /// natively (`native`). It waits for room to start
-    /// (`start`) from here; on the engine it does not wait.
+    /// the worst case for a name not seen yet, until its steps are set up (`native`), and it waits
+    /// for room to start (`start`) from here.
     pub fn assigned(g: *Gate, key: u64) void {
         const a = g.pool;
         a.mu.lockUncancelable(a.io);
@@ -1479,21 +1405,17 @@ pub const Gate = struct {
         std.debug.assert(s.running());
         s.key = key;
         s.level = a.limits.priority.default;
-        // The pre-warm never waits here: `ready` let it through already. It reserves as on the
-        // engine until the native store's warm makes its cgroup (`native`), and stays on the
-        // engine for the engine's warm.
-        if (a.native and !g.warm) {
-            // Unlearned, the worst case, as `noHigh` has it where jobs cannot swap: until it is
-            // native, and its estimate is what it is.
-            s.est_mb = a.startEstimate(key);
-            // Admitted before it was acquired (`take`): it had its room, and runs.
-            if (s.admitted) return;
-            // It waits for room (`start`) before anything of it runs.
-            s.waiting = true;
-            a.waits += 1;
-            s.wait_seq = a.waits;
-            s.queued_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
-        } else if (a.limits.per_job_mb > 0) s.est_mb = a.reserve(a.learned.estimate(key));
+        // Unlearned, the worst case, as `noHigh` has it where jobs cannot swap: until its steps
+        // are set up, and its estimate is what it is.
+        s.est_mb = a.startEstimate(key);
+        // The pre-warm never waits here: `ready` let it through already. Nor does a job admitted
+        // before it was acquired (`take`): it had its room, and runs.
+        if (g.warm or s.admitted) return;
+        // It waits for room (`start`) before anything of it runs.
+        s.waiting = true;
+        a.waits += 1;
+        s.wait_seq = a.waits;
+        s.queued_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
     }
 
     /// The job's name, as the health line shows it (`Admission.heartbeat`). Not the gate's key: that
@@ -1507,11 +1429,9 @@ pub const Gate = struct {
         s.name_len = std.math.lossyCast(u8, copyPrintable(&s.name_buf, name));
     }
 
-    /// The runner's job runs on the native backend, in the cgroup `dir` (`native/cgroup.zig`), or
-    /// in none (null). It is measured in its cgroup, from nothing (the cgroup is new), instead of
-    /// from the engine's working set, where it takes nothing; so it is never measured beside
-    /// another job, and it does not count against the engine's cap. Without a cgroup it is not
-    /// measured, as a job without an engine signal is not. It reserves what it took natively
+    /// The runner's job's steps are set up, in the cgroup `dir` (`native/cgroup.zig`), or in none
+    /// (null). It is measured in its cgroup, from nothing (the cgroup is new), so it is never
+    /// measured beside another job. Without a cgroup it is not measured. It reserves what it took
     /// before, or `native_per_job_mb`. A job the gate was not told of (`leave`) is left alone.
     ///
     /// Returns the `memory.high` to give its cgroup, in MB (`nativeHighMb`), or null for none:
@@ -1524,10 +1444,6 @@ pub const Gate = struct {
         const s = &a.slots[g.slot];
         if (!s.running()) return null;
         s.waiting = false;
-        if (!s.native) {
-            _ = a.shareEngine(g.slot, false);
-            s.overlaps = 0;
-        }
         s.native = true;
         s.cgroup_len = 0;
         s.base_mb = null;
@@ -1559,9 +1475,9 @@ pub const Gate = struct {
         defer a.changed();
         const s = &a.slots[g.slot];
         s.high_mb = null;
-        const learned = if (s.key) |k| a.learned_native.estimate(k) else null;
+        const learned = if (s.key) |k| a.learned.estimate(k) else null;
         if (learned != null) return;
-        const worst = a.worstCase(true);
+        const worst = a.worstCase();
         s.est_mb = if (limit_mb) |l| @min(worst, l) else worst;
     }
 
@@ -1658,16 +1574,15 @@ pub const Gate = struct {
         // (its allocations slowed, its pages reclaimed or swapped out), so what it was seen to take
         // is what the limit let it, not what it needed: learned as no less than the limit, its next
         // run's limit is twice as high, until a run fits under it.
-        if (s.native and s.over_high and seen_mb > (s.est_mb orelse 0)) if (s.high_mb) |h| {
+        if (s.over_high and seen_mb > (s.est_mb orelse 0)) if (s.high_mb) |h| {
             seen_mb = @max(seen_mb, h);
         };
-        // Separate tables: an engine reading is not a native one (the module's doc comment).
-        const table = if (s.native) &a.learned_native else &a.learned;
+        const table = &a.learned;
         const before = table.estimate(key);
         // A native job killed for memory was cut short: what it took is a lower bound. It is
         // learned as the raised estimate, so the next run reserves room for more than it got, and
         // not as a small run that teaches a size too small to finish in.
-        if (s.native and s.killed) {
+        if (s.killed) {
             const raised = a.oomRaise(seen_mb, before orelse s.est_mb orelse 0, s.oom_cap_mb);
             logfmt.warn(
                 "job_killed_for_memory",
@@ -1676,31 +1591,26 @@ pub const Gate = struct {
             );
             seen_mb = raised;
         }
-        // A native job ran in a cgroup of its own: alone, whatever else ran.
-        const alone = s.native or !s.overlapped();
-        const after = table.record(key, seen_mb, alone);
+        const after = table.record(key, seen_mb);
         // How long it ran, for the jobs that may go ahead of one waiting for room (`aheadOpen`): not
         // a job that never started (cancelled while it waited), and not one that replayed steps,
         // which ran less than its next real run will (above).
         if (!s.waiting) table.recordRun(key, now_ms -| s.started_ms);
         if (a.persist) |*p| p.dirty = true;
         if (before == after) return null;
-        return .{ .seen_mb = seen_mb, .estimate_mb = after, .alone = alone, .native = s.native };
+        return .{ .seen_mb = seen_mb, .estimate_mb = after };
     }
 };
 
-/// What jobs took, by name (`jobKey`): the engine's working set at its highest while each ran, less
-/// what it was when the job's name became known. Fixed in size: the name least recently used makes
-/// room for a new one. A job that replayed any step from the step cache is not learned from: it
-/// ran little of its work and took far less than its next real run will, and re-runs of one commit
-/// after a restart would otherwise teach an estimate that under-reserves the run that matters.
+/// What jobs took, by name (`jobKey`): the working set of the job's cgroup at its highest while it
+/// ran. Fixed in size: the name least recently used makes room for a new one. A job that replayed
+/// any step from the step cache is not learned from: it ran little of its work and took far less
+/// than its next real run will, and re-runs of one commit after a restart would otherwise teach an
+/// estimate that under-reserves the run that matters.
 ///
-/// A run that shared the engine with another job (`Slot.overlapped`) measured both: an upper
-/// bound on its own peak, not the peak. On razorbill the first `zig build test` runs overlapped
-/// another and were learned at 2.9 and 3.1 GB, against 1.6 GB alone; kept as peaks, they doubled
-/// zig's estimate and the worst case with it, and held runners for memory no job needed. So runs
-/// alone and runs beside others are kept apart: a name reserves the most of its recent runs alone,
-/// and only while it has none, the least of its recent runs beside others, still an upper bound.
+/// Every run is measured alone, in its own cgroup. (The Dagger backend's engine measured a job
+/// beside the others it shared the engine with, and kept those runs apart as upper bounds; the
+/// gate file still has their field, `B`, always empty now.)
 pub const Learned = struct {
     entries: [capacity]Entry = undefined,
     len: usize = 0,
@@ -1708,7 +1618,7 @@ pub const Learned = struct {
     tick: u64 = 0,
 
     pub const capacity = 64;
-    /// A job reserves the most it took in its last `kept` runs alone: a job that varies with what
+    /// A job reserves the most it took in its last `kept` runs: a job that varies with what
     /// it is given (a cache missed, a larger change) is reserved for its heavier runs.
     pub const kept = 5;
     /// The least a job is seen to take: one that ran while another job freed memory can measure 0.
@@ -1723,9 +1633,9 @@ pub const Learned = struct {
 
     const Entry = struct {
         key: u64,
-        alone: Runs = .{},
-        beside: Runs = .{},
-        /// How long the last `kept` runs took, in ms, whatever they were beside (`recordRun`).
+        /// What the last `kept` runs took, in MB.
+        took: Runs = .{},
+        /// How long the last `kept` runs took, in ms (`recordRun`).
         ran: Runs = .{},
         used: u64 = 0,
         /// The least the estimate falls to when the run that set it leaves the last `kept`: it
@@ -1734,9 +1644,8 @@ pub const Learned = struct {
         held: u32 = 0,
 
         fn window(e: *const Entry) u32 {
-            if (e.alone.n > 0) return std.mem.max(u32, e.alone.slice());
-            if (e.beside.n == 0) return 0;
-            return std.mem.min(u32, e.beside.slice());
+            if (e.took.n == 0) return 0;
+            return std.mem.max(u32, e.took.slice());
         }
 
         fn estimate(e: *const Entry) u32 {
@@ -1762,9 +1671,9 @@ pub const Learned = struct {
         }
     };
 
-    /// A job's end that changed what its name reserves: what it took, whether it ran alone, and
-    /// what is now reserved; natively (in its own cgroup) or on the engine.
-    pub const Change = struct { seen_mb: u32, estimate_mb: u32, alone: bool, native: bool = false };
+    /// A job's end that changed what its name reserves: what it took, in its own cgroup, and what
+    /// is now reserved.
+    pub const Change = struct { seen_mb: u32, estimate_mb: u32 };
 
     /// What a job of this name reserves, or null for a name not seen.
     fn estimate(l: *Learned, key: u64) ?u32 {
@@ -1774,9 +1683,8 @@ pub const Learned = struct {
         return e.estimate();
     }
 
-    /// A run of `key` that took `seen_mb`, `alone` or beside other jobs; returns what its name now
-    /// reserves.
-    fn record(l: *Learned, key: u64, seen_mb: u32, alone: bool) u32 {
+    /// A run of `key` that took `seen_mb`; returns what its name now reserves.
+    fn record(l: *Learned, key: u64, seen_mb: u32) u32 {
         const e = l.find(key) orelse e: {
             if (l.len < capacity) {
                 l.len += 1;
@@ -1792,8 +1700,7 @@ pub const Learned = struct {
             break :e &l.entries[l.len - 1];
         };
         const prior = e.estimate();
-        const runs = if (alone) &e.alone else &e.beside;
-        runs.push(seen_mb);
+        e.took.push(seen_mb);
         e.held = prior - prior / decay_den;
         l.tick += 1;
         e.used = l.tick;
@@ -1848,23 +1755,22 @@ pub const Persist = struct {
     pub const min_interval_ms = 10 * std.time.ms_per_s;
 };
 
-/// What the estimates were measured on: a machine's memory accounting and a backend's reading of a
-/// job differ, so a file written elsewhere or by another backend is wrong here (#407).
+/// What the estimates were measured on: a machine's memory accounting differs from another's, so a
+/// file written elsewhere is wrong here (#407). So is one the Dagger backend wrote (`backend
+/// dagger`), whose engine read a job as something else.
 pub const Identity = struct {
     machine_buf: [64]u8 = undefined,
     machine_len: usize = 0,
     /// `MemTotal`, in MB; 0 when unknown.
     memory_mb: u64 = 0,
-    native: bool = false,
 
     fn machine(i: *const Identity) []const u8 {
         return i.machine_buf[0..i.machine_len];
     }
 
-    /// The machine id (`/etc/machine-id`), else the host name, else "unknown"; its memory; and the
-    /// pool's backend.
-    pub fn read(io: std.Io, paths: Paths, native: bool) Identity {
-        var i: Identity = .{ .native = native };
+    /// The machine id (`/etc/machine-id`), else the host name, else "unknown"; and its memory.
+    pub fn read(io: std.Io, paths: Paths) Identity {
+        var i: Identity = .{};
         for ([_][]const u8{ paths.machine_id, paths.hostname }) |file| {
             var buf: [64]u8 = undefined;
             const text = std.Io.Dir.cwd().readFile(io, file, &buf) catch continue;
@@ -1888,7 +1794,6 @@ pub const Identity = struct {
     /// Why a file written for `file` is no good for `i`, or null if it is.
     fn mismatch(i: *const Identity, file: Identity) ?[]const u8 {
         if (!std.mem.eql(u8, i.machine(), file.machine())) return "it was written on another machine";
-        if (i.native != file.native) return "it was written by another backend";
         // MemTotal moves a little between boots (the kernel's own reservations); a different amount
         // of memory is another machine as far as the accounting goes (a resized VM).
         const diff = if (i.memory_mb > file.memory_mb) i.memory_mb - file.memory_mb else file.memory_mb - i.memory_mb;
@@ -1901,7 +1806,7 @@ pub const Identity = struct {
 pub const Restore = union(enum) {
     /// No file: a first start.
     absent,
-    /// The estimates read, in both tables.
+    /// The estimates read.
     loaded: u32,
     /// A file that is not used, and why; to be warned of.
     ignored: []const u8,
@@ -1910,41 +1815,43 @@ pub const Restore = union(enum) {
 /// v3 adds `Entry.held` to each line. A v2 file is read as it was (held 0), so an upgrade keeps
 /// what was learned; v3 is written, so an older runner reading it refuses it by its version and
 /// learns again, as it does for any file it does not know.
+///
+/// Up to v1.2.0 the file also held the Dagger engine's table (`e engine` lines), and `B` runs
+/// (beside other jobs on the engine). Those are checked as before and dropped: the format is
+/// unchanged, and a runner of v1.2.0 reads what this one writes (no `engine` lines, `B 0 0`).
 const file_header = "zig-runner memory gate v3";
 const file_header_v2 = "zig-runner memory gate v2";
 const file_header_prefix = "zig-runner memory gate ";
 
-/// Both tables, as the file holds them.
-const Tables = struct { engine: Learned = .{}, native: Learned = .{} };
-
-/// The tables as text: the header, the identity, then one line for each name, in the order the
-/// tables hold them.
-fn render(w: *std.Io.Writer, id: Identity, t: *const Tables) std.Io.Writer.Error!void {
-    try w.print("{s}\nmachine {s}\nmemory_mb {d}\nbackend {s}\n", .{
+/// The table as text: the header, the identity, then one line for each name, in the order the
+/// table holds them.
+fn render(w: *std.Io.Writer, id: Identity, t: *const Learned) std.Io.Writer.Error!void {
+    try w.print("{s}\nmachine {s}\nmemory_mb {d}\nbackend native\n", .{
         file_header,
         id.machine(),
         id.memory_mb,
-        if (id.native) "native" else "dagger",
     });
-    inline for (.{ "engine", "native" }) |name| {
-        const table = &@field(t, name);
-        for (table.entries[0..table.len]) |*e| {
-            try w.print("e {s} {x:0>16} {d}", .{ name, e.key, e.used });
-            inline for (.{ .{ 'A', "alone" }, .{ 'B', "beside" }, .{ 'R', "ran" } }) |run| {
-                const runs = &@field(e, run[1]);
-                try w.print(" {c} {d} {d}", .{ run[0], runs.n, runs.next });
-                for (runs.slice()) |mb| try w.print(" {d}", .{mb});
-            }
-            try w.print(" H {d}\n", .{e.held});
-        }
+    for (t.entries[0..t.len]) |*e| {
+        try w.print("e native {x:0>16} {d}", .{ e.key, e.used });
+        try writeRuns(w, 'A', &e.took);
+        // What a runner of v1.2.0 reads as runs beside other jobs on the engine.
+        try writeRuns(w, 'B', &.{});
+        try writeRuns(w, 'R', &e.ran);
+        try w.print(" H {d}\n", .{e.held});
     }
+}
+
+fn writeRuns(w: *std.Io.Writer, tag: u8, runs: *const Learned.Runs) std.Io.Writer.Error!void {
+    try w.print(" {c} {d} {d}", .{ tag, runs.n, runs.next });
+    for (runs.slice()) |v| try w.print(" {d}", .{v});
 }
 
 const FileError = error{ Format, WrongVersion, Foreign };
 
-/// The tables in `text` if it is a file for `id`: all of them or an error, for half a file would
-/// teach estimates that are not any run's.
-fn parseTables(text: []const u8, id: Identity, out: *Tables, why: *[]const u8) FileError!void {
+/// The table in `text` if it is a file for `id`: all of it or an error, for half a file would
+/// teach estimates that are not any run's. The Dagger engine's table of a file from v1.2.0 or
+/// before is checked as the rest and dropped.
+fn parseTable(text: []const u8, id: Identity, out: *Learned, why: *[]const u8) FileError!void {
     var lines = std.mem.splitScalar(u8, text, '\n');
     const first = lines.next() orelse return error.Format;
     const v2 = std.mem.eql(u8, first, file_header_v2);
@@ -1952,6 +1859,7 @@ fn parseTables(text: []const u8, id: Identity, out: *Tables, why: *[]const u8) F
         return if (std.mem.startsWith(u8, first, file_header_prefix)) error.WrongVersion else error.Format;
     }
     var file: Identity = .{};
+    var dagger = false;
     for (0..3) |_| {
         var words = std.mem.tokenizeScalar(u8, lines.next() orelse return error.Format, ' ');
         const key = words.next() orelse return error.Format;
@@ -1964,48 +1872,40 @@ fn parseTables(text: []const u8, id: Identity, out: *Tables, why: *[]const u8) F
         } else if (std.mem.eql(u8, key, "memory_mb")) {
             file.memory_mb = std.fmt.parseInt(u64, value, 10) catch return error.Format;
         } else if (std.mem.eql(u8, key, "backend")) {
-            if (std.mem.eql(u8, value, "native")) {
-                file.native = true;
-            } else if (!std.mem.eql(u8, value, "dagger")) return error.Format;
+            if (std.mem.eql(u8, value, "dagger")) {
+                dagger = true;
+            } else if (!std.mem.eql(u8, value, "native")) return error.Format;
         } else return error.Format;
     }
     if (id.mismatch(file)) |reason| {
         why.* = reason;
         return error.Foreign;
     }
+    if (dagger) {
+        why.* = "it was written by the Dagger backend";
+        return error.Foreign;
+    }
+    // The engine's entries, read only to be checked.
+    var engine: Learned = .{};
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         var words = std.mem.tokenizeScalar(u8, line, ' ');
         if (!std.mem.eql(u8, words.next() orelse return error.Format, "e")) return error.Format;
         const which = words.next() orelse return error.Format;
         const table = if (std.mem.eql(u8, which, "engine"))
-            &out.engine
+            &engine
         else if (std.mem.eql(u8, which, "native"))
-            &out.native
+            out
         else
             return error.Format;
         if (table.len == Learned.capacity) return error.Format;
         var e: Learned.Entry = .{ .key = 0 };
         e.key = std.fmt.parseInt(u64, words.next() orelse return error.Format, 16) catch return error.Format;
         e.used = std.fmt.parseInt(u64, words.next() orelse return error.Format, 10) catch return error.Format;
-        inline for (.{
-            .{ "A", "alone", 1 << 20 },
-            .{ "B", "beside", 1 << 20 },
-            .{ "R", "ran", Learned.max_run_ms },
-        }) |run| {
-            const runs = &@field(e, run[1]);
-            if (!std.mem.eql(u8, words.next() orelse return error.Format, run[0])) return error.Format;
-            const n = std.fmt.parseInt(u8, words.next() orelse return error.Format, 10) catch return error.Format;
-            const next = std.fmt.parseInt(u8, words.next() orelse return error.Format, 10) catch return error.Format;
-            if (n > Learned.kept or next >= Learned.kept) return error.Format;
-            // Filled from 0 until `kept` runs are there, then overwritten oldest first.
-            if (n < Learned.kept and next != n) return error.Format;
-            runs.n = n;
-            runs.next = next;
-            for (runs.v[0..n]) |*mb| {
-                mb.* = std.fmt.parseInt(u32, words.next() orelse return error.Format, 10) catch return error.Format;
-                if (mb.* > run[2]) return error.Format;
-            }
+        // Runs beside other jobs on the engine: none in a native entry, and not used if there were.
+        var beside: Learned.Runs = .{};
+        inline for (.{ .{ "A", &e.took, 1 << 20 }, .{ "B", &beside, 1 << 20 }, .{ "R", &e.ran, Learned.max_run_ms } }) |run| {
+            try parseRuns(&words, run[0], run[1], run[2]);
         }
         if (!v2) {
             if (!std.mem.eql(u8, words.next() orelse return error.Format, "H")) return error.Format;
@@ -2017,6 +1917,22 @@ fn parseTables(text: []const u8, id: Identity, out: *Tables, why: *[]const u8) F
         table.entries[table.len] = e;
         table.len += 1;
         table.tick = @max(table.tick, e.used);
+    }
+}
+
+/// One entry's runs: `tag`, how many, where the next goes, and each, none over `max`.
+fn parseRuns(words: *std.mem.TokenIterator(u8, .scalar), tag: []const u8, runs: *Learned.Runs, max: u32) FileError!void {
+    if (!std.mem.eql(u8, words.next() orelse return error.Format, tag)) return error.Format;
+    const n = std.fmt.parseInt(u8, words.next() orelse return error.Format, 10) catch return error.Format;
+    const next = std.fmt.parseInt(u8, words.next() orelse return error.Format, 10) catch return error.Format;
+    if (n > Learned.kept or next >= Learned.kept) return error.Format;
+    // Filled from 0 until `kept` runs are there, then overwritten oldest first.
+    if (n < Learned.kept and next != n) return error.Format;
+    runs.n = n;
+    runs.next = next;
+    for (runs.v[0..n]) |*v| {
+        v.* = std.fmt.parseInt(u32, words.next() orelse return error.Format, 10) catch return error.Format;
+        if (v.* > max) return error.Format;
     }
 }
 
@@ -2134,9 +2050,8 @@ pub fn jobKeyIn(trusted: bool, repository: []const u8, workflow_ref: []const u8,
     return h.final();
 }
 
-/// What may start without showing in memory yet: how many jobs, and what they reserve together;
-/// `native_mb` of it for native jobs, which do not run in the engine (`Gate.native`).
-pub const Reservation = struct { jobs: u32, mb: u64 = 0, native_mb: u64 = 0 };
+/// What may start without showing in memory yet: how many jobs, and what they reserve together.
+pub const Reservation = struct { jobs: u32, mb: u64 = 0 };
 
 /// Why a runner may not take a job, for the log.
 pub const Hold = union(enum) {
@@ -3016,25 +2931,24 @@ test "missing files give no signal" {
 }
 
 test "the defaults on razorbill: three jobs at once from idle, not four" {
-    // Idle: about 5.5 GB available with the engine at 600 MB, no pressure.
+    // Idle: about 5.5 GB available with the Dagger engine at 600 MB, no pressure.
     const idle: Signals = .{ .available_mb = 5500, .pressure = 0, .swap_growth_mb = 0 };
     try std.testing.expect(decide(.{}, idle, flat(3), false) == null);
     try std.testing.expect(decide(.{}, idle, flat(4), false).? == .memory);
-    // Three heavy jobs in: about 1.1 GB each, the engine near its 4 GB cap.
+    // Three heavy jobs in: about 1.1 GB each, the Dagger engine near its 4 GB cap.
     const busy: Signals = .{ .available_mb = 2200, .pressure = 0, .swap_growth_mb = 0 };
     try std.testing.expect(decide(.{}, busy, flat(1), false).? == .memory);
     // Three light jobs (200 MB each) past their ramp: a fourth is let through.
     const light: Signals = .{ .available_mb = 4900, .pressure = 0, .swap_growth_mb = 0 };
     try std.testing.expect(decide(.{}, light, flat(1), false) == null);
-    // The incident: engine swapping at its cgroup cap while the host still has memory.
+    // The incident: the engine swapping at its cgroup cap while the host still has memory.
     const thrash: Signals = .{ .available_mb = 2100, .pressure = 4500, .swap_growth_mb = 400 };
     const none: Reservation = .{ .jobs = 1 };
-    try std.testing.expect(decide(.{ .per_job_mb = 0 }, thrash, none, false).? == .pressure);
+    try std.testing.expect(decide(.{}, thrash, none, false).? == .pressure);
     const thrash_no_psi: Signals = .{ .available_mb = 2100, .swap_growth_mb = 400 };
-    try std.testing.expect(decide(.{ .per_job_mb = 0 }, thrash_no_psi, none, false).? == .swap);
+    try std.testing.expect(decide(.{}, thrash_no_psi, none, false).? == .swap);
 }
 
-/// `jobs` jobs at the default `per_job_mb`, as every job reserved before #144.
 /// The tests that measure the learned sizes themselves run without the margin; its own tests turn
 /// it on.
 const no_margin: Limits = .{ .margin_percent = 0 };
@@ -3045,19 +2959,26 @@ fn settle(l: *Learned, key: u64, mb: u32) usize {
     var runs: usize = 0;
     while (l.estimate(key).? != mb) : (runs += 1) {
         const before = l.estimate(key).?;
-        const after = l.record(key, mb, true);
+        const after = l.record(key, mb);
         std.debug.assert(after >= before - before / Learned.decay_den and after <= before);
         std.debug.assert(runs < 200);
     }
     return runs;
 }
 
+/// `jobs` jobs at the Dagger engine's default of 1 GB a job, as every job reserved before #144.
 fn flat(jobs: u32) Reservation {
-    return .{ .jobs = jobs, .mb = @as(u64, jobs) * (Limits{}).per_job_mb };
+    return .{ .jobs = jobs, .mb = @as(u64, jobs) * flat_mb };
 }
 
+const flat_mb = 1024;
+
+/// `no_margin`, and 1 GB reserved for a job not learned yet: the arithmetic of the tests written
+/// for the engine's reservation (`flat`).
+const flat_limits: Limits = .{ .margin_percent = 0, .native_per_job_mb = flat_mb };
+
 test "a held runner resumes only past the margins, so it does not flap at a threshold" {
-    const limits: Limits = .{ .min_available_mb = 1000, .per_job_mb = 500 };
+    const limits: Limits = .{ .min_available_mb = 1000, .native_per_job_mb = 500 };
     const at500: Reservation = .{ .jobs = 1, .mb = 500 };
     // Needs 1500 MB to start, 1756 to resume.
     try std.testing.expect(decide(limits, .{ .available_mb = 1600 }, at500, false) == null);
@@ -3076,7 +2997,7 @@ test "a held runner resumes only past the margins, so it does not flap at a thre
     // Every check off.
     const off: Limits = .{
         .min_available_mb = 0,
-        .per_job_mb = 0,
+        .native_per_job_mb = 0,
         .max_pressure = 0,
         .max_swap_growth_mb = 0,
     };
@@ -3105,7 +3026,7 @@ test "the pool reserves memory for runners polling and jobs just started" {
     const meminfo = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/meminfo", .{tmp.sub_path});
 
     var slots: [4]Admission.Slot = undefined;
-    var pool: Admission = .init(io, no_margin, &slots);
+    var pool: Admission = .init(io, flat_limits, &slots);
     pool.paths = .{ .meminfo = meminfo, .pressure = "/nonexistent" };
     var gates: [4]Gate = undefined;
     for (&gates, 0..) |*g, i| g.* = .{ .pool = &pool, .slot = i };
@@ -3158,7 +3079,7 @@ test "a job that is over reserves nothing, however soon it ended" {
     const meminfo = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/meminfo", .{tmp.sub_path});
 
     var slots: [4]Admission.Slot = undefined;
-    var pool: Admission = .init(io, no_margin, &slots);
+    var pool: Admission = .init(io, flat_limits, &slots);
     pool.paths = .{ .meminfo = meminfo, .pressure = "/nonexistent" };
     var gates: [4]Gate = undefined;
     for (&gates, 0..) |*g, i| g.* = .{ .pool = &pool, .slot = i };
@@ -3233,22 +3154,22 @@ test "reservations add up what each job reserves, not a flat amount for each" {
 test "a name reserves the most it took in its last five runs; a full table forgets the oldest" {
     var l: Learned = .{};
     try std.testing.expectEqual(@as(?u32, null), l.estimate(1));
-    try std.testing.expectEqual(@as(u32, 1000), l.record(1, 1000, true));
-    for (0..4) |_| try std.testing.expectEqual(@as(u32, 1000), l.record(1, 300, true));
+    try std.testing.expectEqual(@as(u32, 1000), l.record(1, 1000));
+    for (0..4) |_| try std.testing.expectEqual(@as(u32, 1000), l.record(1, 300));
     // A sixth run: the heavy one is no longer among the last five, and the estimate comes down
     // by an eighth of itself, not to 300 at once.
-    try std.testing.expectEqual(@as(u32, 875), l.record(1, 300, true));
+    try std.testing.expectEqual(@as(u32, 875), l.record(1, 300));
     try std.testing.expectEqual(@as(u32, 875), l.largest());
     _ = settle(&l, 1, 300);
     try std.testing.expectEqual(@as(u32, 300), l.largest());
 
     // Full: a new name takes the place of the one least recently used, name 3, since names 1
     // and 2 were just looked up.
-    for (2..Learned.capacity + 1) |k| _ = l.record(k, 100, true);
+    for (2..Learned.capacity + 1) |k| _ = l.record(k, 100);
     try std.testing.expectEqual(@as(usize, Learned.capacity), l.len);
     _ = l.estimate(1);
     _ = l.estimate(2);
-    _ = l.record(Learned.capacity + 1, 2000, true);
+    _ = l.record(Learned.capacity + 1, 2000);
     try std.testing.expectEqual(@as(usize, Learned.capacity), l.len);
     try std.testing.expectEqual(@as(?u32, null), l.estimate(3));
     try std.testing.expectEqual(@as(?u32, 300), l.estimate(1));
@@ -3257,10 +3178,10 @@ test "a name reserves the most it took in its last five runs; a full table forge
     try std.testing.expectEqual(@as(u32, 2000), l.largest());
 }
 
-test "a native job not learned yet reserves native_per_job_mb, and a native pool's poller the native worst case" {
-    // razorbill's bench pool: six native runners, 5533 MB available. Before, three runners
-    // asking reserved 1.5 GB each and were held ("3 job(s) needing 4.5 GB would leave under
-    // 1536 MB"); natively, each reserves 256 MB.
+test "a job not learned yet reserves native_per_job_mb, and so does a poller" {
+    // razorbill's bench pool: six native runners, 5533 MB available. On the Dagger engine three
+    // runners asking reserved 1.5 GB each and were held ("3 job(s) needing 4.5 GB would leave
+    // under 1536 MB"); natively, each reserves 256 MB.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
@@ -3268,17 +3189,9 @@ test "a native job not learned yet reserves native_per_job_mb, and a native pool
     var path_buf: [256]u8 = undefined;
     const meminfo = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/meminfo", .{tmp.sub_path});
     var slots: [6]Admission.Slot = undefined;
-    const limits: Limits = .{ .per_job_mb = 1536, .margin_percent = 0 };
-    var dagger_pool: Admission = .init(io, limits, &slots);
-    dagger_pool.paths = .{ .meminfo = meminfo, .pressure = "/nonexistent" };
     var gates: [6]Gate = undefined;
-    for (&gates, 0..) |*g, i| g.* = .{ .pool = &dagger_pool, .slot = i };
-    for (gates[0..2]) |*g| try std.testing.expect(g.check() == null);
-    try std.testing.expect(gates[2].check().? == .memory);
-
-    var pool: Admission = .init(io, limits, &slots);
-    pool.paths = dagger_pool.paths;
-    pool.native = true;
+    var pool: Admission = .init(io, no_margin, &slots);
+    pool.paths = .{ .meminfo = meminfo, .pressure = "/nonexistent" };
     for (&gates, 0..) |*g, i| g.* = .{ .pool = &pool, .slot = i };
     try std.testing.expectEqual(@as(u32, 256), pool.unknown());
     // Every runner polls: 1536 + 6 x 256 = 3072 MB.
@@ -3291,7 +3204,7 @@ test "a native job not learned yet reserves native_per_job_mb, and a native pool
     try std.testing.expectEqual(@as(?u32, 256), slots[0].est_mb);
     const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
     try std.testing.expectEqual(
-        Reservation{ .jobs = 6, .mb = 6 * 256, .native_mb = 6 * 256 },
+        Reservation{ .jobs = 6, .mb = 6 * 256 },
         pool.reserved(now_ms, pool.polling, true),
     );
     _ = gates[0].ended();
@@ -3320,9 +3233,8 @@ fn burstPool(tmp: std.Io.Dir, sub_path: []const u8, slots: []Admission.Slot, ava
     const meminfo = try std.fmt.bufPrint(&Paths_.buf, ".zig-cache/tmp/{s}/meminfo", .{sub_path});
     var pool: Admission = .init(std.testing.io, no_margin, slots);
     pool.paths = .{ .meminfo = meminfo, .pressure = "/nonexistent" };
-    pool.native = true;
-    _ = pool.learned_native.record(burst_heavy, 2600, true);
-    _ = pool.learned_native.record(burst_light, 200, true);
+    _ = pool.learned.record(burst_heavy, 2600);
+    _ = pool.learned.record(burst_light, 200);
     return pool;
 }
 
@@ -3330,7 +3242,7 @@ const burst_heavy = jobKey("o/r", "o/r/.github/workflows/ci.yml", "test (zig)");
 const burst_light = jobKey("o/r", "o/r/.github/workflows/ci.yml", "lint");
 const StartTag = std.meta.Tag(Gate.Start);
 
-test "a native pool's runners reserve native_per_job_mb while they poll, however heavy a job was learned (#361)" {
+test "the runners reserve native_per_job_mb while they poll, however heavy a job was learned (#361)" {
     var slots: [6]Admission.Slot = undefined;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3338,7 +3250,7 @@ test "a native pool's runners reserve native_per_job_mb while they poll, however
     const now_ms = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
     // razorbill: six pollers beside a learned 2.6 GB job reserved 15.8 GB, now 1.5 GB.
     try std.testing.expectEqual(
-        Reservation{ .jobs = 6, .mb = 6 * 256, .native_mb = 6 * 256 },
+        Reservation{ .jobs = 6, .mb = 6 * 256 },
         pool.reserved(now_ms, 6, true),
     );
     var gates: [6]Gate = undefined;
@@ -3346,10 +3258,6 @@ test "a native pool's runners reserve native_per_job_mb while they poll, however
         g.* = .{ .pool = &pool, .slot = i };
         try std.testing.expect(g.check() == null);
     }
-    // The engine's pool keeps its worst case: a job there starts the moment it is handed out.
-    var dagger_pool: Admission = .init(std.testing.io, no_margin, &slots);
-    _ = dagger_pool.learned.record(burst_heavy, 1600, true);
-    try std.testing.expectEqual(@as(u32, 1600), dagger_pool.unknown());
 }
 
 test "heavy jobs handed out together start as far as there is room, and the rest wait (#361)" {
@@ -3427,7 +3335,7 @@ test "every runner holding a job that has no room starts them one at a time, old
     try std.testing.expectEqual(@as(StartTag, .forced), std.meta.activeTag(gates[0].start()));
 }
 
-test "on the engine a job is never held after it is named, and a native pool's job unlearned asks for the worst case (#361)" {
+test "a job not learned yet asks for the worst case to start (#361)" {
     var slots: [2]Admission.Slot = undefined;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3438,12 +3346,7 @@ test "on the engine a job is never held after it is named, and a native pool's j
     gates[0].leave(true);
     gates[0].assigned(jobKey("o/r", "o/r/.github/workflows/ci.yml", "new"));
     try std.testing.expectEqual(@as(?u32, 2600), slots[0].est_mb);
-    // A pool that is not native (only tests make one now): no waiting, whatever the memory.
-    pool.native = false;
-    gates[1].leave(true);
-    gates[1].assigned(burst_heavy);
-    try std.testing.expect(!slots[1].waiting);
-    try std.testing.expect(gates[1].start() == .started);
+    try std.testing.expect(slots[0].waiting);
 }
 
 test "a native job at its memory.high gets more while the host has memory to spare" {
@@ -3543,8 +3446,8 @@ test "a native job not learned yet, with no memory.high, reserves the most any n
     try std.testing.expectEqual(@as(?u32, 256), pool.slots[0].est_mb);
     pool.slots[0] = .{};
     // After a 3 GB job: what a burst of new names reserves, each.
-    _ = pool.learned_native.record(jobKey("o/r", "x", "heavy"), 3000, true);
-    _ = pool.learned_native.record(light, 100, true);
+    _ = pool.learned.record(jobKey("o/r", "x", "heavy"), 3000);
+    _ = pool.learned.record(light, 100);
     start.native(&gate, new);
     gate.noHigh(3400);
     try std.testing.expectEqual(@as(?u32, 3000), pool.slots[0].est_mb);
@@ -3675,7 +3578,7 @@ test "a native job held down at its memory.high is learned at no less than it, s
     try std.testing.expectEqual(@as(u32, 100), gate.ended().?.estimate_mb);
 }
 
-test "without the engine's cgroup nothing is learned, and every job reserves per_job_mb" {
+test "without a cgroup nothing is learned, and a job reserves native_per_job_mb" {
     var slots: [2]Admission.Slot = undefined;
     var pool: Admission = .init(std.testing.io, no_margin, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
@@ -3683,9 +3586,10 @@ test "without the engine's cgroup nothing is learned, and every job reserves per
     try std.testing.expect(gate.check() == null);
     gate.leave(true);
     gate.assigned(jobKey("o/r", "o/r/.github/workflows/ci.yml", "build"));
+    try std.testing.expectEqual(@as(?u32, null), gate.native(null));
     pool.samplePeaks();
     const now_ms = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
-    try std.testing.expectEqual(Reservation{ .jobs = 2, .mb = 2048 }, pool.reserved(now_ms, pool.polling + 1, true));
+    try std.testing.expectEqual(Reservation{ .jobs = 2, .mb = 2 * 256 }, pool.reserved(now_ms, pool.polling + 1, true));
     try std.testing.expectEqual(@as(?Learned.Change, null), gate.ended());
     try std.testing.expectEqual(@as(usize, 0), pool.learned.len);
 }
@@ -3699,7 +3603,7 @@ test "a pre-warm is let through on an idle machine whose pollers fill the gate, 
     var path_buf: [256]u8 = undefined;
     const meminfo = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/meminfo", .{tmp.sub_path});
     var slots: [17]Admission.Slot = undefined;
-    var pool: Admission = .init(io, no_margin, &slots);
+    var pool: Admission = .init(io, flat_limits, &slots);
     pool.paths = .{ .meminfo = meminfo, .pressure = "/nonexistent" };
     var gates: [16]Gate = undefined;
     for (&gates, 0..) |*g, i| {
@@ -3716,9 +3620,8 @@ test "a pre-warm is let through on an idle machine whose pollers fill the gate, 
     try std.testing.expectEqual(@as(u32, 16), pool.polling);
     warm.leave(true);
     warm.assigned(jobKey("", "", "zig-runner pre-warm"));
-    // A poller handed a job while the warm runs: both reserved, and both marked overlapped.
+    // A poller handed a job while the warm runs: both reserved.
     gates[0].leave(true);
-    try std.testing.expect(slots[16].overlapped() and slots[0].overlapped());
     const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
     try std.testing.expectEqual(Reservation{ .jobs = 17, .mb = 17 * 1024 }, pool.reserved(now_ms, pool.polling, true));
     // So a poller that asks again is held, the warm counted: 14 polling, itself, 2 running.
@@ -3726,22 +3629,6 @@ test "a pre-warm is let through on an idle machine whose pollers fill the gate, 
     try std.testing.expect(gates[1].check() != null);
     _ = warm.ended();
     try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), slots[16].started_ms);
-}
-
-test "runs beside other jobs are upper bounds: the most alone, else the least beside others" {
-    var l: Learned = .{};
-    // razorbill's burst: zig's first runs overlapped another zig job.
-    try std.testing.expectEqual(@as(u32, 2970), l.record(1, 2970, false));
-    // Only runs beside others: the least of them, which still bounds the job's own peak.
-    try std.testing.expectEqual(@as(u32, 2970), l.record(1, 3170, false));
-    try std.testing.expectEqual(@as(u32, 2600), l.record(1, 2600, false));
-    // A run alone replaces them, lower or not, as far as the estimate falls at a run: an eighth.
-    try std.testing.expectEqual(@as(u32, 2275), l.record(1, 1600, true));
-    _ = settle(&l, 1, 1600);
-    try std.testing.expectEqual(@as(u32, 1600), l.largest());
-    // Later runs beside others do not raise it.
-    try std.testing.expectEqual(@as(u32, 1600), l.record(1, 3100, false));
-    try std.testing.expectEqual(@as(u32, 1700), l.record(1, 1700, true));
 }
 
 test "a job is the same job on any ref, and another under another name or workflow" {
@@ -3965,12 +3852,12 @@ fn named(g: *Gate, key: u64) StartTag {
 
 /// What razorbill's pool has learned of these names: memory (`burstPool`), and how long each ran.
 fn learnRuns(pool: *Admission) void {
-    pool.learned_native.recordRun(burst_heavy, 270 * std.time.ms_per_s);
-    pool.learned_native.recordRun(burst_light, 5 * std.time.ms_per_s);
+    pool.learned.recordRun(burst_heavy, 270 * std.time.ms_per_s);
+    pool.learned.recordRun(burst_light, 5 * std.time.ms_per_s);
     // Short memory-wise, and not short in time or not timed at all.
-    _ = pool.learned_native.record(burst_long, 200, true);
-    pool.learned_native.recordRun(burst_long, 180 * std.time.ms_per_s);
-    _ = pool.learned_native.record(burst_novel, 200, true);
+    _ = pool.learned.record(burst_long, 200);
+    pool.learned.recordRun(burst_long, 180 * std.time.ms_per_s);
+    _ = pool.learned.record(burst_novel, 200);
 }
 
 test "short jobs start beside a heavy one waiting for room; it starts when the heavy one running ends (#415)" {
@@ -4147,7 +4034,6 @@ const KeptFixture = struct {
         slots: []Admission.Slot,
         machine: []const u8,
         mem_mb: u64,
-        native: bool,
     ) !Admission {
         const io = std.testing.io;
         var text: [128]u8 = undefined;
@@ -4163,7 +4049,6 @@ const KeptFixture = struct {
             .machine_id = f.path(&f.machine_id, "machine-id"),
             .hostname = "/nonexistent",
         };
-        p.native = native;
         return p;
     }
 
@@ -4178,7 +4063,7 @@ fn expectSameLearned(want: *const Learned, got: *const Learned) !void {
     for (want.entries[0..want.len], got.entries[0..got.len]) |w, g| {
         try std.testing.expectEqual(w.key, g.key);
         try std.testing.expectEqual(w.used, g.used);
-        for ([_][2]*const Learned.Runs{ .{ &w.alone, &g.alone }, .{ &w.beside, &g.beside }, .{ &w.ran, &g.ran } }) |r| {
+        for ([_][2]*const Learned.Runs{ .{ &w.took, &g.took }, .{ &w.ran, &g.ran } }) |r| {
             try std.testing.expectEqual(r[0].n, r[1].n);
             try std.testing.expectEqual(r[0].next, r[1].next);
             try std.testing.expectEqualSlices(u32, r[0].slice(), r[1].slice());
@@ -4187,19 +4072,18 @@ fn expectSameLearned(want: *const Learned, got: *const Learned) !void {
     }
 }
 
-test "a restart keeps what jobs took, natively and on the engine, in the order they were used (#407)" {
+test "a restart keeps what jobs took, in the order they were used (#407)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var fix: KeptFixture = .{ .sub_path = &tmp.sub_path };
     var slots: [2]Admission.Slot = undefined;
-    var first = try fix.pool(tmp.dir, &slots, "abc123\n", 8000, true);
+    var first = try fix.pool(tmp.dir, &slots, "abc123\n", 8000);
     try std.testing.expectEqual(Restore.absent, first.restore(fix.stateFile()));
-    // Seven runs of one name (the last five count), a name seen beside others, and a native one.
-    for ([_]u32{ 900, 1200, 600, 2600, 700, 800, 650 }) |mb| _ = first.learned_native.record(burst_heavy, mb, true);
-    _ = first.learned.record(burst_light, 300, false);
-    _ = first.learned.record(burst_heavy, 1600, true);
+    // Seven runs of one name (the last five count), and another name.
+    for ([_]u32{ 900, 1200, 600, 2600, 700, 800, 650 }) |mb| _ = first.learned.record(burst_heavy, mb);
+    _ = first.learned.record(burst_light, 300);
     // How long they ran: the longest of the last five counts, 270 s.
-    for ([_]i64{ 90_000, 270_000, 4_000 }) |ms| first.learned_native.recordRun(burst_heavy, ms);
+    for ([_]i64{ 90_000, 270_000, 4_000 }) |ms| first.learned.recordRun(burst_heavy, ms);
     first.learned.recordRun(burst_light, 2_500);
     // Used since: the light name is the one least recently used now.
     _ = first.learned.estimate(burst_heavy);
@@ -4208,23 +4092,22 @@ test "a restart keeps what jobs took, natively and on the engine, in the order t
     try std.testing.expect(!first.persist.?.dirty);
 
     var second_slots: [2]Admission.Slot = undefined;
-    var second = try fix.pool(tmp.dir, &second_slots, "abc123\n", 8000, true);
-    try std.testing.expectEqual(Restore{ .loaded = 3 }, second.restore(fix.stateFile()));
+    var second = try fix.pool(tmp.dir, &second_slots, "abc123\n", 8000);
+    try std.testing.expectEqual(Restore{ .loaded = 2 }, second.restore(fix.stateFile()));
     try expectSameLearned(&first.learned, &second.learned);
-    try expectSameLearned(&first.learned_native, &second.learned_native);
     // The estimate that reserves: the most of the last five runs, 2600.
-    try std.testing.expectEqual(@as(?u32, 2600), second.learned_native.estimate(burst_heavy));
+    try std.testing.expectEqual(@as(?u32, 2600), second.learned.estimate(burst_heavy));
     try std.testing.expectEqual(@as(u32, 2600), second.nativeEstimate(burst_heavy));
     try std.testing.expectEqual(@as(?u32, 270_000), second.runMs(burst_heavy));
     try std.testing.expectEqual(@as(?u32, 2_500), second.runMs(burst_light));
     // Least recently used goes first when the table is full, as before the restart.
-    for (0..Learned.capacity - 1) |i| _ = second.learned.record(i, 100, true);
+    for (0..Learned.capacity - 1) |i| _ = second.learned.record(i, 100);
     try std.testing.expectEqual(@as(?u32, null), second.learned.estimate(burst_light));
     try std.testing.expect(second.learned.estimate(burst_heavy) != null);
 
     // A job's end marks the estimates changed, and the next write has them.
     var third_slots: [2]Admission.Slot = undefined;
-    var third = try fix.pool(tmp.dir, &third_slots, "abc123\n", 8000, true);
+    var third = try fix.pool(tmp.dir, &third_slots, "abc123\n", 8000);
     _ = third.restore(fix.stateFile());
     var gate: Gate = .{ .pool = &third, .slot = 0 };
     gate.leave(true);
@@ -4248,8 +4131,8 @@ test "a restart keeps what jobs took, natively and on the engine, in the order t
     third.flush();
     try std.testing.expect(!third.persist.?.dirty);
     var fourth_slots: [2]Admission.Slot = undefined;
-    var fourth = try fix.pool(tmp.dir, &fourth_slots, "abc123\n", 8000, true);
-    try std.testing.expectEqual(Restore{ .loaded = 3 }, fourth.restore(fix.stateFile()));
+    var fourth = try fix.pool(tmp.dir, &fourth_slots, "abc123\n", 8000);
+    try std.testing.expectEqual(Restore{ .loaded = 2 }, fourth.restore(fix.stateFile()));
     try std.testing.expectEqual(@as(?u32, 500), fourth.learned.estimate(burst_light));
     // The job's run was learned too: at least the 3 s it was moved back by.
     try std.testing.expect(fourth.learned.longest(burst_light).? >= 3_000);
@@ -4275,7 +4158,6 @@ fn runJob(g: *Gate, key: u64, mb: u64, ms: i64, refused: bool) ?Learned.Change {
 test "an untrusted job learns apart from the trusted job of its name, and a refused job learns nothing (#465)" {
     var slots: [2]Admission.Slot = undefined;
     var pool: Admission = .init(std.testing.io, no_margin, &slots);
-    pool.native = true;
     var g: Gate = .{ .pool = &pool, .slot = 0 };
     const wf = "o/r/.github/workflows/ci.yml@refs/heads/main";
     const trusted = jobKeyIn(true, "o/r", wf, "test (zig)");
@@ -4287,7 +4169,7 @@ test "an untrusted job learns apart from the trusted job of its name, and a refu
 
     // (c) A trusted job learns as before.
     _ = runJob(&g, trusted, 2600, 270_000, false);
-    try std.testing.expectEqual(@as(?u32, 2600), pool.learned_native.estimate(trusted));
+    try std.testing.expectEqual(@as(?u32, 2600), pool.learned.estimate(trusted));
     // `ended` measures on the clock, so the machine adds what the call took to the run: in
     // milliseconds, not seconds or nanoseconds, however busy it is.
     const trusted_ms = pool.runMs(trusted).?;
@@ -4296,18 +4178,18 @@ test "an untrusted job learns apart from the trusted job of its name, and a refu
     // (a) Five tiny untrusted runs of the same name (the table keeps the last five) change
     // neither the trusted estimate nor its run time; they teach their own entry.
     for (0..5) |_| _ = runJob(&g, forged, 1, 2_000, false);
-    try std.testing.expectEqual(@as(?u32, 2600), pool.learned_native.estimate(trusted));
+    try std.testing.expectEqual(@as(?u32, 2600), pool.learned.estimate(trusted));
     try std.testing.expectEqual(@as(?u32, trusted_ms), pool.runMs(trusted));
     try std.testing.expectEqual(@as(u32, 2600), pool.nativeEstimate(trusted));
-    try std.testing.expectEqual(@as(?u32, Learned.min_mb), pool.learned_native.estimate(forged));
+    try std.testing.expectEqual(@as(?u32, Learned.min_mb), pool.learned.estimate(forged));
     try std.testing.expect(pool.runMs(forged).? < 60_000);
 
     // (b) A refused job records nothing, under any name, and its reservation is released.
     const refused = jobKeyIn(true, "o/r", wf, "refused");
-    const before = pool.learned_native.len;
+    const before = pool.learned.len;
     try std.testing.expect(runJob(&g, refused, 5000, 90_000, true) == null);
-    try std.testing.expectEqual(before, pool.learned_native.len);
-    try std.testing.expectEqual(@as(?u32, null), pool.learned_native.estimate(refused));
+    try std.testing.expectEqual(before, pool.learned.len);
+    try std.testing.expectEqual(@as(?u32, null), pool.learned.estimate(refused));
     try std.testing.expectEqual(@as(?u32, null), pool.runMs(refused));
     try std.testing.expect(!pool.slots[0].running() and !pool.slots[0].waiting);
     const r = pool.reserved(std.Io.Clock.awake.now(pool.io).toMilliseconds(), 0, true);
@@ -4328,16 +4210,16 @@ test "a file kept before job keys had a trust scope serves the trusted scope (#4
     }
     const old_key = h.final();
     var slots: [2]Admission.Slot = undefined;
-    var writer = try fix.pool(tmp.dir, &slots, "abc123\n", 8000, true);
+    var writer = try fix.pool(tmp.dir, &slots, "abc123\n", 8000);
     _ = writer.restore(fix.stateFile());
-    _ = writer.learned_native.record(old_key, 2600, true);
+    _ = writer.learned.record(old_key, 2600);
     writer.persist.?.dirty = true;
     writer.flush();
     var read_slots: [2]Admission.Slot = undefined;
-    var reader = try fix.pool(tmp.dir, &read_slots, "abc123\n", 8000, true);
+    var reader = try fix.pool(tmp.dir, &read_slots, "abc123\n", 8000);
     try std.testing.expectEqual(Restore{ .loaded = 1 }, reader.restore(fix.stateFile()));
-    try std.testing.expectEqual(@as(?u32, 2600), reader.learned_native.estimate(jobKeyIn(true, "o/r", wf, "test (zig)")));
-    try std.testing.expectEqual(@as(?u32, null), reader.learned_native.estimate(jobKeyIn(false, "o/r", wf, "test (zig)")));
+    try std.testing.expectEqual(@as(?u32, 2600), reader.learned.estimate(jobKeyIn(true, "o/r", wf, "test (zig)")));
+    try std.testing.expectEqual(@as(?u32, null), reader.learned.estimate(jobKeyIn(false, "o/r", wf, "test (zig)")));
 }
 
 test "a file from another machine, memory, backend or format, or a damaged one, is not used (#407)" {
@@ -4346,34 +4228,37 @@ test "a file from another machine, memory, backend or format, or a damaged one, 
     const io = std.testing.io;
     var fix: KeptFixture = .{ .sub_path = &tmp.sub_path };
     var slots: [2]Admission.Slot = undefined;
-    var writer = try fix.pool(tmp.dir, &slots, "abc123\n", 8000, true);
+    var writer = try fix.pool(tmp.dir, &slots, "abc123\n", 8000);
     _ = writer.restore(fix.stateFile());
-    _ = writer.learned_native.record(burst_heavy, 2600, true);
+    _ = writer.learned.record(burst_heavy, 2600);
     writer.persist.?.dirty = true;
     writer.flush();
     var good: [file_max_bytes]u8 = undefined;
     const text = try std.Io.Dir.cwd().readFile(io, fix.stateFile(), &good);
     try std.testing.expect(std.mem.startsWith(u8, text, "zig-runner memory gate v3\nmachine abc123\nmemory_mb 8000\nbackend native\ne native "));
 
-    const Case = struct { machine: []const u8, mem_mb: u64, native: bool, why: []const u8 };
+    const Case = struct { machine: []const u8, mem_mb: u64, why: []const u8 };
     const cases = [_]Case{
-        .{ .machine = "other", .mem_mb = 8000, .native = true, .why = "it was written on another machine" },
-        .{ .machine = "abc123", .mem_mb = 16000, .native = true, .why = "the machine's memory is not what it was" },
-        .{ .machine = "abc123", .mem_mb = 8000, .native = false, .why = "it was written by another backend" },
+        .{ .machine = "other", .mem_mb = 8000, .why = "it was written on another machine" },
+        .{ .machine = "abc123", .mem_mb = 16000, .why = "the machine's memory is not what it was" },
     };
     for (cases) |case| {
         var s: [2]Admission.Slot = undefined;
-        var reader = try fix.pool(tmp.dir, &s, case.machine, case.mem_mb, case.native);
+        var reader = try fix.pool(tmp.dir, &s, case.machine, case.mem_mb);
         const got = reader.restore(fix.stateFile());
         try std.testing.expectEqualStrings(case.why, got.ignored);
-        try std.testing.expectEqual(@as(usize, 0), reader.learned_native.len + reader.learned.len);
+        try std.testing.expectEqual(@as(usize, 0), reader.learned.len);
     }
     // A little less memory after a boot is the same machine.
     var s: [2]Admission.Slot = undefined;
-    var again = try fix.pool(tmp.dir, &s, "abc123\n", 7900, true);
+    var again = try fix.pool(tmp.dir, &s, "abc123\n", 7900);
     try std.testing.expectEqual(Restore{ .loaded = 1 }, again.restore(fix.stateFile()));
 
     const bad = [_]struct { []const u8, []const u8 }{
+        // The Dagger backend's: its engine read a job as something else.
+        .{ "zig-runner memory gate v3\nmachine abc123\nmemory_mb 8000\nbackend dagger\ne engine 0000000000000001 1 A 1 1 5 B 0 0 R 0 0 H 0\n", "it was written by the Dagger backend" },
+        // A damaged line of the engine's table spoils the file, as any other line does.
+        .{ "zig-runner memory gate v3\nmachine abc123\nmemory_mb 8000\nbackend native\ne engine 0000000000000001 1 A 1 1 5 B 9 0 R 0 0 H 0\n", "it is not a memory gate file, or is damaged" },
         // The last format, without the run times: not used, and warned of.
         .{ "zig-runner memory gate v1\nmachine abc123\nmemory_mb 8000\nbackend native\ne native 0000000000000001 1 A 1 1 5 B 0 0\n", "it is in another format version" },
         .{ "", "it is not a memory gate file, or is damaged" },
@@ -4392,15 +4277,15 @@ test "a file from another machine, memory, backend or format, or a damaged one, 
     for (bad) |case| {
         try tmp.dir.writeFile(io, .{ .sub_path = "memory-gate", .data = case[0] });
         var s2: [2]Admission.Slot = undefined;
-        var reader = try fix.pool(tmp.dir, &s2, "abc123\n", 8000, true);
+        var reader = try fix.pool(tmp.dir, &s2, "abc123\n", 8000);
         const got = reader.restore(fix.stateFile());
         try std.testing.expectEqualStrings(case[1], got.ignored);
         // Nothing of a damaged file is kept, and the next write replaces it.
-        try std.testing.expectEqual(@as(usize, 0), reader.learned_native.len);
+        try std.testing.expectEqual(@as(usize, 0), reader.learned.len);
         reader.persist.?.dirty = true;
         reader.flush();
         var s3: [2]Admission.Slot = undefined;
-        var next = try fix.pool(tmp.dir, &s3, "abc123\n", 8000, true);
+        var next = try fix.pool(tmp.dir, &s3, "abc123\n", 8000);
         try std.testing.expectEqual(Restore{ .loaded = 0 }, next.restore(fix.stateFile()));
     }
 }
@@ -4443,16 +4328,16 @@ test "a failed write is warned of once and tried again, and the estimates stay i
     defer tmp.cleanup();
     var fix: KeptFixture = .{ .sub_path = &tmp.sub_path };
     var slots: [2]Admission.Slot = undefined;
-    var pool = try fix.pool(tmp.dir, &slots, "abc123\n", 8000, true);
+    var pool = try fix.pool(tmp.dir, &slots, "abc123\n", 8000);
     _ = pool.restore(fix.stateFile());
     // Something is in the way of the temp file.
     try tmp.dir.createDirPath(std.testing.io, "memory-gate.tmp");
-    _ = pool.learned_native.record(burst_heavy, 2600, true);
+    _ = pool.learned.record(burst_heavy, 2600);
     pool.persist.?.dirty = true;
     pool.flush();
     try std.testing.expect(pool.persist.?.dirty);
     try std.testing.expect(pool.persist.?.warned);
-    try std.testing.expectEqual(@as(?u32, 2600), pool.learned_native.estimate(burst_heavy));
+    try std.testing.expectEqual(@as(?u32, 2600), pool.learned.estimate(burst_heavy));
     try tmp.dir.deleteDir(std.testing.io, "memory-gate.tmp");
     pool.flush();
     try std.testing.expect(!pool.persist.?.dirty);
@@ -4484,7 +4369,6 @@ test "a reservation that can never fit is named at start, with the setting and t
     var slots: [2]Admission.Slot = undefined;
     // The laptop benchmark: RUNNER_NATIVE_MEM_PER_JOB_MB=24000 on a machine with 18.6 GB.
     var pool = try fitPool(tmp.dir, &tmp.sub_path, &slots, 19000, .{ .native_per_job_mb = 24000 });
-    pool.native = true;
     const bad = pool.misfit().?;
     var buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings(
@@ -4496,17 +4380,12 @@ test "a reservation that can never fit is named at start, with the setting and t
     );
     // The floor alone can be the setting that does not fit.
     var floor = try fitPool(tmp.dir, &tmp.sub_path, &slots, 4000, .{ .min_available_mb = 4000, .native_per_job_mb = 256 });
-    floor.native = true;
     try std.testing.expectEqualStrings("RUNNER_MIN_MEM_AVAILABLE_MB", floor.misfit().?.floor_setting);
-    // A pool that is not native (only tests make one now): its setting.
-    var dagger = try fitPool(tmp.dir, &tmp.sub_path, &slots, 2000, .{});
-    try std.testing.expectEqualStrings("RUNNER_MEM_PER_JOB_MB", dagger.misfit().?.setting);
     // The defaults fit anywhere that runs jobs at all, and the gate off (0) never is a misfit.
     var fits = try fitPool(tmp.dir, &tmp.sub_path, &slots, 8000, .{});
     try std.testing.expectEqual(@as(?Misfit, null), fits.misfit());
-    fits.native = true;
     try std.testing.expectEqual(@as(?Misfit, null), fits.misfit());
-    var off = try fitPool(tmp.dir, &tmp.sub_path, &slots, 100, .{ .min_available_mb = 0, .per_job_mb = 0, .native_per_job_mb = 0 });
+    var off = try fitPool(tmp.dir, &tmp.sub_path, &slots, 100, .{ .min_available_mb = 0, .native_per_job_mb = 0 });
     try std.testing.expectEqual(@as(?Misfit, null), off.misfit());
 }
 
@@ -4515,7 +4394,7 @@ test "the cgroup limit the runner runs under is compared too (#406)" {
     defer tmp.cleanup();
     const io = std.testing.io;
     var slots: [2]Admission.Slot = undefined;
-    var pool = try fitPool(tmp.dir, &tmp.sub_path, &slots, 8000, .{ .per_job_mb = 1600, .native_per_job_mb = 1600 });
+    var pool = try fitPool(tmp.dir, &tmp.sub_path, &slots, 8000, .{ .native_per_job_mb = 1600 });
     var root_buf: [256]u8 = undefined;
     var self_buf: [256]u8 = undefined;
     const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}/cg", .{tmp.sub_path});
@@ -4526,7 +4405,6 @@ test "the cgroup limit the runner runs under is compared too (#406)" {
     try tmp.dir.writeFile(io, .{ .sub_path = "self-cgroup", .data = "0::/system.slice/runner.service\n" });
     pool.paths.cgroup_root = root;
     pool.paths.self_cgroup = try std.fmt.bufPrint(&self_buf, ".zig-cache/tmp/{s}/self-cgroup", .{tmp.sub_path});
-    pool.native = true;
     const bad = pool.misfit().?;
     try std.testing.expectEqualStrings("the memory limit the runner runs under is", bad.against);
     try std.testing.expectEqual(@as(u64, 2048), bad.limit_mb);
@@ -4544,7 +4422,6 @@ test "a job known to be light lets the next runner through where the worst case 
     var slots: [2]Admission.Slot = undefined;
     var pool: Admission = .init(io, no_margin, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var gates: [2]Gate = .{ .{ .pool = &pool, .slot = 0 }, .{ .pool = &pool, .slot = 1 } };
     const workflow = "o/r/.github/workflows/ci.yml@refs/heads/main";
     const uv = jobKey("o/r", workflow, "uv");
@@ -4572,7 +4449,7 @@ test "a job known to be light lets the next runner through where the worst case 
     try writeCgroup(tmp.dir, "job", "max", 100 * mib, .{}, null);
     pool.samplePeaks();
     gates[0].nativeDone();
-    const change: Learned.Change = .{ .seen_mb = 300, .estimate_mb = 300, .alone = true, .native = true };
+    const change: Learned.Change = .{ .seen_mb = 300, .estimate_mb = 300 };
     try std.testing.expectEqual(change, gates[0].ended().?);
 
     // 2.2 GB available. A job named but not seen yet, and the runner asking (the native default):
@@ -4607,7 +4484,6 @@ test "a job's dentries and inodes are not learned as its size" {
     var slots: [1]Admission.Slot = undefined;
     var pool: Admission = .init(io, no_margin, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var gate: Gate = .{ .pool = &pool, .slot = 0 };
     const zig = jobKey("o/r", "o/r/.github/workflows/ci.yml@refs/heads/main", "test (zig)");
 
@@ -4620,7 +4496,7 @@ test "a job's dentries and inodes are not learned as its size" {
     try writeCgroup(tmp.dir, "job", "max", 1500 * mib, .{ .slab_reclaimable = 200 * mib }, null);
     pool.samplePeaks();
     gate.nativeDone();
-    const change: Learned.Change = .{ .seen_mb = 1300, .estimate_mb = 1300, .alone = true, .native = true };
+    const change: Learned.Change = .{ .seen_mb = 1300, .estimate_mb = 1300 };
     try std.testing.expectEqual(change, gate.ended().?);
 }
 
@@ -4633,11 +4509,10 @@ test "a job heavier than configured raises what a name not seen yet reserves, no
     var slots: [2]Admission.Slot = undefined;
     var pool: Admission = .init(io, no_margin, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var gates: [2]Gate = .{ .{ .pool = &pool, .slot = 0 }, .{ .pool = &pool, .slot = 1 } };
     const workflow = "o/r/.github/workflows/ci.yml@refs/pull/7/merge";
     try std.testing.expectEqual(@as(u32, 256), pool.unknown());
-    try std.testing.expectEqual(@as(u32, 256), pool.worstCase(true));
+    try std.testing.expectEqual(@as(u32, 256), pool.worstCase());
 
     // `zig build test`: 1.6 GB in its own cgroup.
     gates[0].leave(true);
@@ -4649,7 +4524,7 @@ test "a job heavier than configured raises what a name not seen yet reserves, no
     gates[0].nativeDone();
     try std.testing.expectEqual(@as(u32, 1600), gates[0].ended().?.estimate_mb);
     // The worst case rises; a runner polling still reserves the native default (#361).
-    try std.testing.expectEqual(@as(u32, 1600), pool.worstCase(true));
+    try std.testing.expectEqual(@as(u32, 1600), pool.worstCase());
     try std.testing.expectEqual(@as(u32, 256), pool.unknown());
 
     // A name not seen yet, once named: the new worst case, while it waits to start.
@@ -4660,7 +4535,7 @@ test "a job heavier than configured raises what a name not seen yet reserves, no
     try std.testing.expectEqual(@as(u64, 1600 + 256), pool.reserved(now_ms, 1, true).mb);
     // `native_per_job_mb` off reserves nothing, whatever was learned.
     pool.limits.native_per_job_mb = 0;
-    try std.testing.expectEqual(@as(u32, 0), pool.worstCase(true));
+    try std.testing.expectEqual(@as(u32, 0), pool.worstCase());
     try std.testing.expectEqual(@as(u32, 0), pool.unknown());
 }
 
@@ -4673,7 +4548,6 @@ test "sampling raises the peaks of jobs running only; a job seen to take nothing
     var slots: [3]Admission.Slot = undefined;
     var pool: Admission = .init(io, no_margin, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var running: Gate = .{ .pool = &pool, .slot = 0 };
     // Handed a job whose name is not known yet: not measured.
     var handed: Gate = .{ .pool = &pool, .slot = 1 };
@@ -4717,7 +4591,6 @@ test "a native job is measured in its own cgroup, alone" {
     var slots: [2]Admission.Slot = undefined;
     var pool: Admission = .init(io, no_margin, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var first: Gate = .{ .pool = &pool, .slot = 0 };
     var second: Gate = .{ .pool = &pool, .slot = 1 };
     first.leave(true);
@@ -4727,17 +4600,15 @@ test "a native job is measured in its own cgroup, alone" {
     // Not learned yet: the native default (256 MB), and a memory.high from it.
     try std.testing.expectEqual(@as(?u32, 1024), first.native(job_a));
     try std.testing.expectEqual(@as(?u32, 1024), second.native(job_b));
-    // Neither is beside the other: each has a cgroup of its own.
-    try std.testing.expect(!slots[0].overlapped() and !slots[1].overlapped());
     try writeCgroup(tmp.dir, "a", "max", 900 * mib, .{}, null);
     try writeCgroup(tmp.dir, "b", "max", 700 * mib, .{}, null);
     pool.samplePeaks();
     try writeCgroup(tmp.dir, "a", "max", 300 * mib, .{}, null);
     pool.samplePeaks();
-    // Each reserves its 256 MB natively.
+    // Each reserves its 256 MB.
     const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
     const r = pool.reserved(now_ms, 0, true);
-    try std.testing.expectEqual(@as(u64, 2 * 256), r.native_mb);
+    try std.testing.expectEqual(@as(u64, 2 * 256), r.mb);
     // Its cgroup goes before the job ends: read a last time, then left alone.
     try writeCgroup(tmp.dir, "a", "max", 950 * mib, .{}, null);
     first.nativeDone();
@@ -4745,12 +4616,10 @@ test "a native job is measured in its own cgroup, alone" {
     pool.samplePeaks();
     const a_learned = first.ended().?;
     try std.testing.expectEqual(@as(u32, 950), a_learned.seen_mb);
-    try std.testing.expect(a_learned.alone and a_learned.native);
-    // The other ran beside it, but in a cgroup of its own: alone, its reading all its own.
+    // The other ran beside it, but in a cgroup of its own: its reading all its own.
     second.nativeDone();
     const b_learned = second.ended().?;
     try std.testing.expectEqual(@as(u32, 700), b_learned.seen_mb);
-    try std.testing.expect(b_learned.alone and b_learned.native);
 
     // A native job without a cgroup is not measured: nothing is learned from it, and it has no
     // cgroup to give a memory.high.
@@ -4770,7 +4639,6 @@ test "a native job is learned from its own cgroup under its name" {
     var slots: [1]Admission.Slot = undefined;
     var pool: Admission = .init(io, no_margin, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var gate: Gate = .{ .pool = &pool };
     const zig = jobKey("o/r", "o/r/.github/workflows/ci.yml@refs/heads/main", "test (zig)");
 
@@ -4785,10 +4653,9 @@ test "a native job is learned from its own cgroup under its name" {
     try writeCgroup(tmp.dir, "job", "max", 700 * mib, .{ .inactive_file = 100 * mib }, null);
     pool.samplePeaks();
     gate.nativeDone();
-    const change: Learned.Change = .{ .seen_mb = 600, .estimate_mb = 600, .alone = true, .native = true };
+    const change: Learned.Change = .{ .seen_mb = 600, .estimate_mb = 600 };
     try std.testing.expectEqual(change, gate.ended().?);
-    try std.testing.expectEqual(@as(?u32, 600), pool.learned_native.estimate(zig));
-    try std.testing.expectEqual(@as(?u32, null), pool.learned.estimate(zig));
+    try std.testing.expectEqual(@as(?u32, 600), pool.learned.estimate(zig));
 
     // Its next run reserves the 600 MB it took, its memory.high from that.
     gate.leave(true);
@@ -4799,7 +4666,7 @@ test "a native job is learned from its own cgroup under its name" {
     // A runner polling reserves the native default however heavy a job was (#361), the job
     // itself what it took.
     try std.testing.expectEqual(@as(u32, 256), pool.unknown());
-    try std.testing.expectEqual(@as(u32, 600), pool.worstCase(true));
+    try std.testing.expectEqual(@as(u32, 600), pool.worstCase());
 }
 
 test "a job that replayed steps from the cache is not learned from, and still frees its slot" {
@@ -4811,7 +4678,6 @@ test "a job that replayed steps from the cache is not learned from, and still fr
     var slots: [1]Admission.Slot = undefined;
     var pool: Admission = .init(io, no_margin, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var gate: Gate = .{ .pool = &pool };
     const zig = jobKey("o/r", "o/r/.github/workflows/ci.yml@refs/heads/main", "test (zig)");
     // A re-run of one commit: its steps replayed, 100 MB where a real run takes 1.6 GB.
@@ -4825,7 +4691,7 @@ test "a job that replayed steps from the cache is not learned from, and still fr
     gate.nativeDone();
     try std.testing.expectEqual(@as(?Learned.Change, null), gate.ended());
     try std.testing.expectEqual(Admission.Slot{}, slots[0]);
-    try std.testing.expectEqual(@as(?u32, null), pool.learned_native.estimate(zig));
+    try std.testing.expectEqual(@as(?u32, null), pool.learned.estimate(zig));
     // The next run is real: learned, and not flagged by the replay before it.
     gate.leave(true);
     gate.assigned(zig);
@@ -4886,7 +4752,6 @@ const Shared = struct {
     fn pool(s: *Shared, name: []const u8, pid: i32, start: u64, slots: []Admission.Slot) !Admission {
         try s.process(pid, start);
         var a: Admission = .init(std.testing.io, .{}, slots);
-        a.native = true;
         const meminfo = try std.fmt.allocPrint(
             std.testing.allocator,
             ".zig-cache/tmp/{s}/meminfo",
@@ -4948,8 +4813,6 @@ test "another pool's reservation takes room from this one's gate, and is given b
     const hold = g.check() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 2), hold.memory.reserved.jobs);
     try std.testing.expectEqual(@as(u64, 1256), hold.memory.reserved.mb);
-    // The other pool's reservation is the machine's, not this engine's: its cap is untouched.
-    try std.testing.expectEqual(hold.memory.reserved.mb, hold.memory.reserved.native_mb);
     // Idle here, and no room: without the other pool this poll would be forced through
     // (`idleFor`), but its job will free the room.
     try std.testing.expect(g.forced == null);
@@ -5134,7 +4997,7 @@ test "a learned size reserves its margin, rounded up, and the table keeps what w
     try std.testing.expectEqual(@as(u32, 10), pool.limits.margin_percent);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
     const zig = jobKey("o/r", "o/r/.github/workflows/ci.yml", "test (zig)");
-    _ = pool.learned.record(zig, 1600, true);
+    _ = pool.learned.record(zig, 1600);
     var gate: Gate = .{ .pool = &pool };
     gate.leave(true);
     gate.assigned(zig);
@@ -5142,8 +5005,8 @@ test "a learned size reserves its margin, rounded up, and the table keeps what w
     try std.testing.expectEqual(@as(?u32, 1760), slots[0].est_mb);
     try std.testing.expectEqual(@as(?u32, 1600), pool.learned.estimate(zig));
     // The worst case an unknown job reserves is the margined largest, and never less than the floor.
-    try std.testing.expectEqual(@as(u32, 1760), pool.worstCase(false));
-    try std.testing.expectEqual(@as(u32, 1024), (Admission.init(std.testing.io, .{}, slots[1..]).worstCase(false)));
+    try std.testing.expectEqual(@as(u32, 1760), pool.worstCase());
+    try std.testing.expectEqual(@as(u32, 256), (Admission.init(std.testing.io, .{}, slots[1..]).worstCase()));
     // Rounded up: 1001 MB is 1102, not 1101.
     try std.testing.expectEqual(@as(u32, 1102), pool.margined(1001));
     try std.testing.expectEqual(@as(u32, 0), pool.margined(0));
@@ -5154,19 +5017,18 @@ test "a learned size reserves its margin, rounded up, and the table keeps what w
     gate.leave(true);
     gate.assigned(zig);
     try std.testing.expectEqual(@as(?u32, 1600), slots[0].est_mb);
-    // The operator's numbers carry none: an unlearned job reserves per_job_mb as set.
+    // The operator's numbers carry none: an unlearned job reserves native_per_job_mb as set.
     pool.limits.margin_percent = 15;
-    try std.testing.expectEqual(@as(u32, 1024), pool.limits.per_job_mb);
+    try std.testing.expectEqual(@as(u32, 256), pool.nativeEstimate(zig +% 1));
     try std.testing.expectEqual(@as(u32, 1840), pool.margined(1600));
 }
 
 test "a native job learned reserves the margin too, and its memory.high follows the reservation" {
     var slots: [1]Admission.Slot = undefined;
     var pool: Admission = .init(std.testing.io, .{}, &slots);
-    pool.native = true;
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
     const zig = jobKey("o/r", "o/r/.github/workflows/ci.yml", "test (zig)");
-    _ = pool.learned_native.record(zig, 1000, true);
+    _ = pool.learned.record(zig, 1000);
     try std.testing.expectEqual(@as(u32, 1100), pool.nativeEstimate(zig));
     // A name not seen keeps the configured default.
     try std.testing.expectEqual(@as(u32, 256), pool.nativeEstimate(zig +% 1));
@@ -5179,23 +5041,61 @@ test "a native job learned reserves the margin too, and its memory.high follows 
 
 test "raised at once, lowered by an eighth a run: the estimate does not fall in a step" {
     var l: Learned = .{};
-    try std.testing.expectEqual(@as(u32, 800), l.record(7, 800, true));
+    try std.testing.expectEqual(@as(u32, 800), l.record(7, 800));
     // Higher than the estimate: it replaces it at once.
-    try std.testing.expectEqual(@as(u32, 2000), l.record(7, 2000, true));
-    for (0..4) |_| try std.testing.expectEqual(@as(u32, 2000), l.record(7, 500, true));
+    try std.testing.expectEqual(@as(u32, 2000), l.record(7, 2000));
+    for (0..4) |_| try std.testing.expectEqual(@as(u32, 2000), l.record(7, 500));
     // The 2000 leaves the last five; the estimate is 7/8 of itself, then 7/8 of that.
-    try std.testing.expectEqual(@as(u32, 1750), l.record(7, 500, true));
-    try std.testing.expectEqual(@as(u32, 1532), l.record(7, 500, true));
+    try std.testing.expectEqual(@as(u32, 1750), l.record(7, 500));
+    try std.testing.expectEqual(@as(u32, 1532), l.record(7, 500));
     // A rise during the fall is taken at once, and the fall starts again from there.
-    try std.testing.expectEqual(@as(u32, 1900), l.record(7, 1900, true));
-    try std.testing.expectEqual(@as(u32, 1900), l.record(7, 1900, true));
+    try std.testing.expectEqual(@as(u32, 1900), l.record(7, 1900));
+    try std.testing.expectEqual(@as(u32, 1900), l.record(7, 1900));
     // It ends at what the window says, and no lower.
     const runs = settle(&l, 7, 500);
     try std.testing.expect(runs >= 5 and runs < 40);
     try std.testing.expectEqual(@as(u32, 500), l.estimate(7).?);
     // The smallest size still falls, and stops at the window.
-    try std.testing.expectEqual(@as(u32, 64), l.record(8, 64, true));
-    try std.testing.expectEqual(@as(u32, 64), l.record(8, 64, true));
+    try std.testing.expectEqual(@as(u32, 64), l.record(8, 64));
+    try std.testing.expectEqual(@as(u32, 64), l.record(8, 64));
+}
+
+test "a file v1.2.0 wrote, with the Dagger engine's table, loads its native entries, and v1.2.0 reads what is written back (#732)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var fix: KeptFixture = .{ .sub_path = &tmp.sub_path };
+    // As v1.2.0's `render` wrote it: the engine's table first (here a run beside another job,
+    // and the native heavy job's name, which the engine knew apart), then the native table.
+    const header = "zig-runner memory gate v3\nmachine abc123\nmemory_mb 8000\nbackend native\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "memory-gate", .data = header ++
+        "e engine 0000000000000007 3 A 0 0 B 2 2 2970 3170 R 1 1 90000 H 0\n" ++
+        "e engine 00000000000000aa 4 A 1 1 1600 B 0 0 R 0 0 H 0\n" ++
+        "e native 00000000000000aa 5 A 2 2 2600 900 B 0 0 R 1 1 270000 H 1800\n" ++
+        "e native 00000000000000bb 6 A 1 1 200 B 0 0 R 1 1 4000 H 0\n" });
+    var slots: [2]Admission.Slot = undefined;
+    var pool = try fix.pool(tmp.dir, &slots, "abc123\n", 8000);
+    try std.testing.expectEqual(Restore{ .loaded = 2 }, pool.restore(fix.stateFile()));
+    // The native entries, as they were: the engine's 1600 for the same name is not used.
+    try std.testing.expectEqual(@as(?u32, 2600), pool.learned.estimate(0xaa));
+    try std.testing.expectEqual(@as(?u32, 270_000), pool.runMs(0xaa));
+    try std.testing.expectEqual(@as(u32, 1800), pool.learned.entries[0].held);
+    try std.testing.expectEqual(@as(?u32, 200), pool.learned.estimate(0xbb));
+    // A name only the engine knew is not known.
+    try std.testing.expectEqual(@as(?u32, null), pool.learned.estimate(7));
+    try std.testing.expectEqual(@as(?u32, null), pool.runMs(7));
+
+    // Written back: the native table alone, in the lines v1.2.0 reads (its `B` runs empty).
+    pool.persist.?.dirty = true;
+    pool.flush();
+    var buf: [file_max_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(header ++
+        "e native 00000000000000aa 7 A 2 2 2600 900 B 0 0 R 1 1 270000 H 1800\n" ++
+        "e native 00000000000000bb 8 A 1 1 200 B 0 0 R 1 1 4000 H 0\n", try std.Io.Dir.cwd().readFile(io, fix.stateFile(), &buf));
+    var again_slots: [2]Admission.Slot = undefined;
+    var again = try fix.pool(tmp.dir, &again_slots, "abc123\n", 8000);
+    try std.testing.expectEqual(Restore{ .loaded = 2 }, again.restore(fix.stateFile()));
+    try expectSameLearned(&pool.learned, &again.learned);
 }
 
 test "the held size is kept in the file, and a file from before it still loads as it was" {
@@ -5204,28 +5104,28 @@ test "the held size is kept in the file, and a file from before it still loads a
     const io = std.testing.io;
     var fix: KeptFixture = .{ .sub_path = &tmp.sub_path };
     var slots: [2]Admission.Slot = undefined;
-    var writer = try fix.pool(tmp.dir, &slots, "abc123\n", 8000, true);
+    var writer = try fix.pool(tmp.dir, &slots, "abc123\n", 8000);
     _ = writer.restore(fix.stateFile());
-    _ = writer.learned_native.record(burst_heavy, 2600, true);
-    for (0..5) |_| _ = writer.learned_native.record(burst_heavy, 300, true);
+    _ = writer.learned.record(burst_heavy, 2600);
+    for (0..5) |_| _ = writer.learned.record(burst_heavy, 300);
     // The heavy run left the window; 2275 is held, and kept.
-    try std.testing.expectEqual(@as(?u32, 2275), writer.learned_native.estimate(burst_heavy));
+    try std.testing.expectEqual(@as(?u32, 2275), writer.learned.estimate(burst_heavy));
     writer.persist.?.dirty = true;
     writer.flush();
     var s2: [2]Admission.Slot = undefined;
-    var reader = try fix.pool(tmp.dir, &s2, "abc123\n", 8000, true);
+    var reader = try fix.pool(tmp.dir, &s2, "abc123\n", 8000);
     try std.testing.expectEqual(Restore{ .loaded = 1 }, reader.restore(fix.stateFile()));
-    try std.testing.expectEqual(@as(?u32, 2275), reader.learned_native.estimate(burst_heavy));
-    try std.testing.expectEqual(@as(u32, 2275), reader.learned_native.entries[0].held);
+    try std.testing.expectEqual(@as(?u32, 2275), reader.learned.estimate(burst_heavy));
+    try std.testing.expectEqual(@as(u32, 2275), reader.learned.entries[0].held);
 
     // A v2 file, as v0.30.0 wrote it: loads, with nothing held, so it reserves what it did.
     try tmp.dir.writeFile(io, .{ .sub_path = "memory-gate", .data = "zig-runner memory gate v2\nmachine abc123\nmemory_mb 8000\nbackend native\n" ++
         "e native 0000000000000001 1 A 2 2 2600 300 B 0 0 R 0 0\n" });
     var s3: [2]Admission.Slot = undefined;
-    var old = try fix.pool(tmp.dir, &s3, "abc123\n", 8000, true);
+    var old = try fix.pool(tmp.dir, &s3, "abc123\n", 8000);
     try std.testing.expectEqual(Restore{ .loaded = 1 }, old.restore(fix.stateFile()));
-    try std.testing.expectEqual(@as(?u32, 2600), old.learned_native.estimate(1));
-    try std.testing.expectEqual(@as(u32, 0), old.learned_native.entries[0].held);
+    try std.testing.expectEqual(@as(?u32, 2600), old.learned.estimate(1));
+    try std.testing.expectEqual(@as(u32, 0), old.learned.entries[0].held);
     // It is rewritten as v3 at the next write, and then reads back the same.
     old.persist.?.dirty = true;
     old.flush();
@@ -5245,7 +5145,7 @@ test "the held size is kept in the file, and a file from before it still loads a
     for (bad) |file| {
         try tmp.dir.writeFile(io, .{ .sub_path = "memory-gate", .data = file });
         var s4: [2]Admission.Slot = undefined;
-        var r = try fix.pool(tmp.dir, &s4, "abc123\n", 8000, true);
+        var r = try fix.pool(tmp.dir, &s4, "abc123\n", 8000);
         try std.testing.expectEqualStrings("it is not a memory gate file, or is damaged", r.restore(fix.stateFile()).ignored);
     }
 }
@@ -5285,30 +5185,29 @@ test "a native job killed for memory is learned at half as much again, up to wha
     const meminfo = try std.fmt.bufPrint(&mem_buf, ".zig-cache/tmp/{s}/meminfo", .{tmp.sub_path});
     var slots: [1]Admission.Slot = undefined;
     var pool: Admission = .init(std.testing.io, no_margin, &slots);
-    pool.native = true;
     pool.paths = .{ .meminfo = meminfo, .pressure = "/nonexistent" };
     var gate: Gate = .{ .pool = &pool };
     const zig = jobKey("o/r", "o/r/.github/workflows/ci.yml", "test (zig)");
 
     // Learned at 1000 and killed at its 1500 MB limit: the next run reserves 1500 (1000 x 1.5 is
     // 1500, and it was seen to take 1500), not the 1500 of a run cut short taken as its size.
-    _ = pool.learned_native.record(zig, 1000, true);
+    _ = pool.learned.record(zig, 1000);
     var change = (try killedJob(tmp.dir, &tmp.sub_path, &gate, zig, "1572864000", 1400, 1)).?;
     try std.testing.expectEqual(@as(u32, 1500), change.estimate_mb);
-    try std.testing.expectEqual(@as(?u32, 1500), pool.learned_native.estimate(zig));
+    try std.testing.expectEqual(@as(?u32, 1500), pool.learned.estimate(zig));
 
     // Killed again, at its limit of 1500: raised to what it may have, no more (1500 x 1.5 = 2250).
     // Seen at 1490, the cap is 1500.
     try std.testing.expectEqual(@as(?Learned.Change, null), try killedJob(tmp.dir, &tmp.sub_path, &gate, zig, "1572864000", 1490, 1));
-    try std.testing.expectEqual(@as(?u32, 1500), pool.learned_native.estimate(zig));
+    try std.testing.expectEqual(@as(?u32, 1500), pool.learned.estimate(zig));
 
     // Killed with a limit well above (a kill from the machine's memory): half as much again.
     change = (try killedJob(tmp.dir, &tmp.sub_path, &gate, zig, "max", 1500, 1)).?;
     try std.testing.expectEqual(@as(u32, 2250), change.estimate_mb);
 
     // The machine's memory caps it: 8000 MB.
-    _ = pool.learned_native.record(zig, 6000, true);
-    for (0..5) |_| _ = pool.learned_native.record(zig, 6000, true);
+    _ = pool.learned.record(zig, 6000);
+    for (0..5) |_| _ = pool.learned.record(zig, 6000);
     change = (try killedJob(tmp.dir, &tmp.sub_path, &gate, zig, "max", 7000, 1)).?;
     try std.testing.expectEqual(@as(u32, 8000), change.estimate_mb);
 

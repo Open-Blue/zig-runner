@@ -6413,7 +6413,6 @@ test "root runner: a cancel of a job whose steps are frozen thaws them first, an
     var slots: [1]admission.Admission.Slot = undefined;
     var pool: admission.Admission = .init(io, .{ .margin_percent = 0, .priority = .{ .freeze = true } }, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var gate: admission.Gate = .{ .pool = &pool };
     var gated = cfg;
     gated.gate = &gate;
@@ -6444,7 +6443,6 @@ test "root runner: a job's own --cpu-shares wins over the weight its priority gi
     var slots: [1]admission.Admission.Slot = undefined;
     var pool: admission.Admission = .init(io, .{ .margin_percent = 0 }, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var gate: admission.Gate = .{ .pool = &pool };
     var gated = cfg;
     gated.gate = &gate;
@@ -13397,7 +13395,6 @@ test "root runner: a native job with no options has memory.swap.max 0 and no mem
     var slots: [1]admission.Admission.Slot = undefined;
     var pool: admission.Admission = .init(io, .{ .margin_percent = 0 }, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var gate: admission.Gate = .{ .pool = &pool };
     var gated = cfg;
     gated.gate = &gate;
@@ -13430,7 +13427,6 @@ test "root runner: a job that asks for swap with --memory-swap gets memory.high,
     var slots: [1]admission.Admission.Slot = undefined;
     var pool: admission.Admission = .init(io, .{ .margin_percent = 0 }, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var gate: admission.Gate = .{ .pool = &pool };
     var gated = cfg;
     gated.gate = &gate;
@@ -13461,7 +13457,6 @@ test "root runner: with no swap a job past what the gate reserves is not held th
     var slots: [1]admission.Admission.Slot = undefined;
     var pool: admission.Admission = .init(io, .{ .margin_percent = 0 }, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    pool.native = true;
     var gate: admission.Gate = .{ .pool = &pool };
     cfg.gate = &gate;
     var sampling = try io.concurrent(admission.Admission.sample, .{&pool});
