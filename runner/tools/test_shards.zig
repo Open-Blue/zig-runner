@@ -354,7 +354,14 @@ pub fn main(init: std.process.Init) !u8 {
     const wanted = try shardCount(init.environ_map);
     const part = try partOf(init.environ_map);
     const age_s = ageOf(init.environ_map);
-    sweepStale(arena, io, tmp_path, age_s, .all);
+    // What the sweep and the leak check say goes to a buffer, printed here: their own tests read it
+    // instead, and stay silent (a test step that writes to stderr is shown as `run test w` with a
+    // `failed command:` line even when it passes, and was taken for a failure).
+    var report: Io.Writer.Allocating = .init(arena);
+    sweepStale(arena, io, tmp_path, age_s, .all, &report.writer) catch |err|
+        std.debug.print("test_shards: the sweep's report was cut short: {t}\n", .{err});
+    std.debug.print("{s}", .{report.written()});
+    report.clearRetainingCapacity();
     const kept = tmpNames(arena, io, tmp_path);
     const listening = try std.mem.concat(arena, []const u8, &.{
         args[1..2], &.{"--listen=-"}, args[2..],
@@ -423,7 +430,9 @@ pub fn main(init: std.process.Init) !u8 {
     for (threads) |t| t.join();
     run.done.store(true, .release);
     watcher.join();
-    leakCheck(arena, &run, tmp_path, kept, .all);
+    leakCheck(arena, &run, tmp_path, kept, .all, &report.writer) catch |err|
+        std.debug.print("test_shards: the leak report was cut short: {t}\n", .{err});
+    std.debug.print("{s}", .{report.written()});
     saveTimes(arena, io, times_path, &run, last_ms);
     if (heavyCheckPath(init.environ_map)) |path| {
         // Said here, and written for the job's warnings; the run's result stays the tests'.
@@ -1089,8 +1098,8 @@ fn openDirAt(parent: linux.fd_t, name: [*:0]const u8) ?linux.fd_t {
 
 /// Directories an earlier run left, older than `age_s`, removed: a run killed in the middle (a
 /// timeout, the OOM killer) could not remove its own. Not one a process holds open (or may: see
-/// `heldOpen`): a long test of another run is no leftover.
-fn sweepStale(arena: std.mem.Allocator, io: Io, tmp_dir: []const u8, age_s: i64, procs: Procs) void {
+/// `heldOpen`): a long test of another run is no leftover. Each removal is said on `out`.
+fn sweepStale(arena: std.mem.Allocator, io: Io, tmp_dir: []const u8, age_s: i64, procs: Procs, out: *Io.Writer) Io.Writer.Error!void {
     var tmp = Io.Dir.cwd().openDir(io, tmp_dir, .{ .iterate = true }) catch return;
     defer tmp.close(io);
     const now_s = Io.Clock.real.now(io).toSeconds();
@@ -1101,13 +1110,13 @@ fn sweepStale(arena: std.mem.Allocator, io: Io, tmp_dir: []const u8, age_s: i64,
         var found: Found = .{};
         const z = arena.dupeSentinel(u8, name, 0) catch continue;
         wipe(arena, io, tmp.handle, z, &found);
-        std.debug.print("test_shards: removed {s}/{s}, left by an earlier run (depth {d})\n", .{ tmp_dir, name, found.depth });
+        try out.print("test_shards: removed {s}/{s}, left by an earlier run (depth {d})\n", .{ tmp_dir, name, found.depth });
     }
 }
 
 /// What the run left in `.zig-cache/tmp` beyond what was there at its start (`kept`): reported, its
-/// owner among the tests that ran then named, and removed. The run fails.
-fn leakCheck(arena: std.mem.Allocator, run: *Run, tmp_dir: []const u8, kept: []const []const u8, procs: Procs) void {
+/// owner among the tests that ran then named, and removed. The run fails. The report is on `out`.
+fn leakCheck(arena: std.mem.Allocator, run: *Run, tmp_dir: []const u8, kept: []const []const u8, procs: Procs, out: *Io.Writer) Io.Writer.Error!void {
     const io = run.io;
     var tmp = Io.Dir.cwd().openDir(io, tmp_dir, .{ .iterate = true }) catch return;
     defer tmp.close(io);
@@ -1120,7 +1129,7 @@ fn leakCheck(arena: std.mem.Allocator, run: *Run, tmp_dir: []const u8, kept: []c
         switch (heldOpen(arena, io, tmp_dir, name, procs)) {
             .yes => continue,
             .maybe => {
-                std.debug.print("test_shards: {s}/{s} is new, and a test of another user may hold it: not checked\n", .{ tmp_dir, name });
+                try out.print("test_shards: {s}/{s} is new, and a test of another user may hold it: not checked\n", .{ tmp_dir, name });
                 continue;
             },
             .no => {},
@@ -1152,16 +1161,16 @@ fn leakCheck(arena: std.mem.Allocator, run: *Run, tmp_dir: []const u8, kept: []c
         }
         if (allowed) continue;
         _ = run.failed.fetchAdd(1, .monotonic);
-        std.debug.print("LEAK {s}/{s}: left in the tests' temporary directory (depth {d}); removed. ", .{ tmp_dir, name, found.depth });
+        try out.print("LEAK {s}/{s}: left in the tests' temporary directory (depth {d}); removed. ", .{ tmp_dir, name, found.depth });
         if (owners.items.len == 0) {
-            std.debug.print("No test was running when it was made.\n", .{});
+            try out.print("No test was running when it was made.\n", .{});
         } else {
-            std.debug.print("Made while {s}: ", .{if (owners.items.len == 1) "this ran" else "these ran, one left it"});
-            for (owners.items) |i| std.debug.print("\n  {s}", .{run.names[i]});
-            if (owners_short) std.debug.print("\n  (more, not listed: out of memory)", .{});
-            std.debug.print("\n", .{});
+            try out.print("Made while {s}: ", .{if (owners.items.len == 1) "this ran" else "these ran, one left it"});
+            for (owners.items) |i| try out.print("\n  {s}", .{run.names[i]});
+            if (owners_short) try out.print("\n  (more, not listed: out of memory)", .{});
+            try out.print("\n", .{});
         }
-        for (found.paths.items) |p| std.debug.print("  {s}/{s}\n", .{ name, p });
+        for (found.paths.items) |p| try out.print("  {s}/{s}\n", .{ name, p });
     }
 }
 
@@ -1288,15 +1297,25 @@ test "leakCheck flags a directory the tests left, names it, removes it, and fail
     try tmp.dir.createDir(std.testing.io, "leaked", .default_dir);
     try makeChain(tmp.dir.handle, "leaked-deep", 300);
     var run = try testRun(arena);
-    leakCheck(arena, &run, where, kept, .this);
-    // The two new ones are leaks (with no test running when they were made); `kept` is not.
+    var report: Io.Writer.Allocating = .init(arena);
+    try leakCheck(arena, &run, where, kept, .this, &report.writer);
+    // The two new ones are leaks (with no test running when they were made); `kept` is not. The
+    // report names both, the deep one with its depth and its first paths.
     try std.testing.expectEqual(@as(usize, 2), run.failed.load(.monotonic));
+    const said = report.written();
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, said, "LEAK "));
+    try std.testing.expect(std.mem.indexOf(u8, said, "/leaked: left in the tests' temporary directory (depth 0)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "/leaked-deep: left in the tests' temporary directory (depth 300)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "  leaked-deep/a/a/a/a/a/a\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "kept") == null);
     try tmp.dir.access(std.testing.io, "kept", .{});
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "leaked", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "leaked-deep", .{}));
     // Nothing new, nothing reported.
-    leakCheck(arena, &run, where, tmpNames(arena, std.testing.io, where), .this);
+    report.clearRetainingCapacity();
+    try leakCheck(arena, &run, where, tmpNames(arena, std.testing.io, where), .this, &report.writer);
     try std.testing.expectEqual(@as(usize, 2), run.failed.load(.monotonic));
+    try std.testing.expectEqualStrings("", report.written());
 }
 
 test "heldOpen sees a directory a process has open, and sweepStale and leakCheck leave it" {
@@ -1318,16 +1337,22 @@ test "heldOpen sees a directory a process has open, and sweepStale and leakCheck
     try std.testing.expectEqual(Held.no, heldOpen(arena, io, where, "idle", .this));
     try std.testing.expect(heldOpen(arena, io, where, "idle", .all) != .yes);
     // Both are "old" at age 0, but the one held is left alone.
-    sweepStale(arena, io, where, 0, .this);
+    var report: Io.Writer.Allocating = .init(arena);
+    try sweepStale(arena, io, where, 0, .this, &report.writer);
     try tmp.dir.access(io, "busy", .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "idle", .{}));
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "test_shards: removed {s}/idle, left by an earlier run (depth 0)\n", .{where}), report.written());
+    report.clearRetainingCapacity();
     var run = try testRun(arena);
-    leakCheck(arena, &run, where, kept, .this);
+    try leakCheck(arena, &run, where, kept, .this, &report.writer);
     try tmp.dir.access(io, "busy", .{});
     try std.testing.expectEqual(@as(usize, 0), run.failed.load(.monotonic));
+    try std.testing.expectEqualStrings("", report.written());
     busy.close(io);
     // Closed, it is a leftover as any other.
-    sweepStale(arena, io, where, 0, .this);
+    try sweepStale(arena, io, where, 0, .this, &report.writer);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "busy", .{}));
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "test_shards: removed {s}/busy, left by an earlier run (depth 0)\n", .{where}), report.written());
 }
 
 test "a command line that is a test run, and one that is not" {
