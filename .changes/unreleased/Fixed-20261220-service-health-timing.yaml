@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A native service''s health check runs as Docker runs it: the first one interval after the service starts, not 10 ms after, then an interval after each check ends; during `--health-start-period` at `--health-start-interval` (5 s by default, now read from the option and the image''s `HEALTHCHECK`), with failures there not counted; each bounded by its timeout, and unhealthy after `--health-retries` counted failures. node-postgres''s postgres service was declared healthy 0.9 s after it started, while the image''s entrypoint still ran its temporary init server on the Unix socket only, so the first step''s `psql -h localhost` was refused.'
+time: 2026-12-20T10:00:00.000000-05:00
