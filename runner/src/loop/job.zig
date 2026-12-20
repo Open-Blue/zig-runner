@@ -919,7 +919,7 @@ pub fn execute(
         result.cancelled = true;
         result.succeeded = false;
     }
-    if (result.engine_error) |msg| if (!result.cancelled) {
+    if (result.runner_error) |msg| if (!result.cancelled) {
         try log.append(job.check_run_id, 0, .stderr, "the job could not run before its steps:");
         try log.append(job.check_run_id, 0, .stderr, msg);
     };
@@ -933,7 +933,7 @@ fn failedInSetUp(arena: std.mem.Allocator, steps: usize) !job_steps.Result {
     @memset(step_results, .{});
     return .{
         .steps = step_results,
-        .engine_error = null,
+        .runner_error = null,
         .succeeded = false,
         .set_up_failed = true,
     };

@@ -381,7 +381,7 @@ pub fn jsEnv(
         &plain,
         &secret,
         &x.err_msg,
-    ) catch return error.EngineFailed;
+    ) catch return error.RunnerFailed;
     return .{ .plain = plain.items, .secret = secret.items };
 }
 
@@ -560,7 +560,7 @@ test "mount points that cannot be made fail the step and the job with what their
         "Runner error: the mount points of the step's runtime files could not be made",
         "exited 1; it said: mkdir: cannot create directory '/github/_runtime': Read-only file system",
     }) |want| try std.testing.expect(std.mem.indexOf(u8, ran.text, want) != null);
-    try std.testing.expect(std.mem.indexOf(u8, ran.res.engine_error orelse "", "mount points") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.res.runner_error orelse "", "mount points") != null);
 
     // The next job runs.
     var next: FakeExec = .{ .arena = arena, .answers = &.{ .{ .out = "action ran\n" }, .{ .out = "later\n" } }, .repos = &repos };
@@ -579,7 +579,7 @@ test "a step whose run fails with an error of the runner's own fails, with the e
     const action_yml = "runs:\n  using: node24\n  main: dist/index.js\n";
     const steps = [_]job_mod.Step{ testStep("echo first"), usesStep("x", "o", "act", "v1", &.{}) };
     // No answer for the action's exec: the fake fails it with `error.NoMoreAnswers`, an error that
-    // is not `error.EngineFailed`, as an unforeseen one of the backend's would be.
+    // is not `error.RunnerFailed`, as an unforeseen one of the backend's would be.
     var fake: FakeExec = .{
         .arena = arena,
         .answers = &.{.{ .out = "first\n" }},

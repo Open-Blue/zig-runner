@@ -260,8 +260,8 @@ pub const Teardown = struct {
 pub const Result = struct {
     steps: []StepResult,
     /// Set when the runner itself failed, not a step (an image pull, the sandbox, a job native
-    /// cannot run): what went wrong. The name is from when an engine ran the steps.
-    engine_error: ?[]const u8,
+    /// cannot run): what went wrong.
+    runner_error: ?[]const u8,
     /// False if any step failed without continue-on-error, or the runner failed before running
     /// them.
     succeeded: bool,
@@ -999,7 +999,7 @@ fn stoppedSetUp(opts: Options, e: anyerror) bool {
 fn stoppedBeforeSteps(io: std.Io, sh: *JobLog, results: []StepResult) !Result {
     try io.checkCancel();
     sh.flush();
-    return .{ .steps = results, .engine_error = null, .succeeded = false, .cancelled = true };
+    return .{ .steps = results, .runner_error = null, .succeeded = false, .cancelled = true };
 }
 
 /// What every task of a job shares: the log, and one slot per log step — the job's steps, then
@@ -1540,7 +1540,7 @@ fn runActionStep(
     }
     const out = ran catch |e| {
         try runnerFailed(x, e);
-        return try engineFailed(x, x.observer, res, num, how.coe, results);
+        return try failOnRunner(x, x.observer, res, num, how.coe, results);
     };
     try recordOutcome(
         x,
@@ -1596,7 +1596,7 @@ fn runResolvedStep(
     }
     const out = ran catch |e| {
         try runnerFailed(x, e);
-        return try engineFailed(x, x.observer, res, num, how.coe, results);
+        return try failOnRunner(x, x.observer, res, num, how.coe, results);
     };
     if (resolved == .run and out.code != 0) logExitCode(x.sh, num, out);
     // As actions/checkout, a post step once the checkout ran (see `Post.checkout`).
@@ -1795,7 +1795,7 @@ fn runStepsPaused(
 fn servicesFailed(x: *Exec, arena: Allocator, sh: *JobLog, results: []StepResult) !Result {
     var failed = try finish(arena, sh, results, "");
     failed.succeeded = false;
-    failed.engine_error = null;
+    failed.runner_error = null;
     failed.extra = x.extra.items;
     failed.next_log_step = x.next_log_step;
     return failed;
@@ -2128,23 +2128,23 @@ fn stepInterrupted(
     if (observer) |o| o.finished(num, res.*);
 }
 
-/// A step's run (or a `pre` or `post` script's) that returned `e`: `error.EngineFailed` has its
+/// A step's run (or a `pre` or `post` script's) that returned `e`: `error.RunnerFailed` has its
 /// reason in `x.err_msg` already; any other error but the task's cancel, which goes on up, is the
 /// runner's own failure in the step, and gets its name as the reason. Either fails the step and
-/// the job (`engineFailed`), never the runner: an error let through here once stopped the whole
+/// the job (`failOnRunner`), never the runner: an error let through here once stopped the whole
 /// runner, and with `RestartPreventExitStatus` its pool stayed down.
 fn runnerFailed(x: *Exec, e: anyerror) error{Canceled}!void {
     if (e == error.Canceled) return error.Canceled;
-    if (e == error.EngineFailed) return;
+    if (e == error.RunnerFailed) return;
     // A wait that took the task's cancel re-arms it (`stoppedSetUp`): the cancel goes on up.
     if (e == error.Stopped) try x.io.checkCancel();
     x.err_msg = std.fmt.allocPrint(x.arena, "the runner failed in this step: {t}", .{e}) catch
         @errorName(e);
 }
 
-/// The runner itself failed during a step (`error.EngineFailed`: the sandbox, an image, a
+/// The runner itself failed during a step (`error.RunnerFailed`: the sandbox, an image, a
 /// secret; or any other error, `runnerFailed`): the step and the job fail with what went wrong.
-fn engineFailed(
+fn failOnRunner(
     x: *Exec,
     observer: ?Observer,
     res: *StepResult,
@@ -2190,14 +2190,14 @@ fn failStep(
 fn fail(sh: *JobLog, results: []StepResult, msg: []const u8) !Result {
     JobLog.noCancelSaid(msg);
     sh.flush();
-    return .{ .steps = results, .engine_error = msg, .succeeded = false };
+    return .{ .steps = results, .runner_error = msg, .succeeded = false };
 }
 
 /// Builds the job's `Result` from its steps' results: flushes the log, and keeps the runner's
-/// message with the log's last lines as `engine_error` when there is one or a step did not run
+/// message with the log's last lines as `runner_error` when there is one or a step did not run
 /// though none failed.
-pub fn finish(arena: Allocator, sh: *JobLog, results: []StepResult, engine_msg: []const u8) !Result {
-    JobLog.noCancelSaid(engine_msg);
+pub fn finish(arena: Allocator, sh: *JobLog, results: []StepResult, runner_msg: []const u8) !Result {
+    JobLog.noCancelSaid(runner_msg);
     sh.flush();
     var any_failed = false;
     var any_not_run = false;
@@ -2205,24 +2205,24 @@ pub fn finish(arena: Allocator, sh: *JobLog, results: []StepResult, engine_msg: 
         if (res.outcome == .failure and !res.continued) any_failed = true;
         if (res.outcome == .not_run) any_not_run = true;
     }
-    var engine_error: ?[]const u8 = null;
-    if ((any_not_run and !any_failed) or engine_msg.len > 0) {
+    var runner_error: ?[]const u8 = null;
+    if ((any_not_run and !any_failed) or runner_msg.len > 0) {
         sh.mu.lockUncancelable(sh.io);
         defer sh.mu.unlock(sh.io);
         const tail = try std.mem.join(arena, "\n", sh.tail[0..sh.tail_len]);
-        engine_error = if (engine_msg.len > 0)
+        runner_error = if (runner_msg.len > 0)
             try std.fmt.allocPrint(
                 arena,
                 "{s}{s}{s}",
-                .{ engine_msg, if (tail.len > 0) "\n" else "", tail },
+                .{ runner_msg, if (tail.len > 0) "\n" else "", tail },
             )
         else
             tail;
     }
     return .{
         .steps = results,
-        .engine_error = engine_error,
-        .succeeded = !any_failed and engine_error == null,
+        .runner_error = runner_error,
+        .succeeded = !any_failed and runner_error == null,
         .annotations = sh.annotations.items,
     };
 }

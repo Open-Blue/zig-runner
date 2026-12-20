@@ -967,7 +967,7 @@ const tree_listing = "echo BEGIN-LIST''ING; find . -path ./.git -prune -o -print
 
 fn expectSucceeded(res: job_steps.Result, text: []const u8, steps: usize) !void {
     for (res.steps[0..steps]) |st| if (st.outcome != .success) {
-        std.debug.print("a step failed ({s}); engine {s}\n{s}\n", .{ @tagName(st.outcome), res.engine_error orelse "-", text });
+        std.debug.print("a step failed ({s}); runner error {s}\n{s}\n", .{ @tagName(st.outcome), res.runner_error orelse "-", text });
         return error.TestUnexpectedResult;
     };
 }

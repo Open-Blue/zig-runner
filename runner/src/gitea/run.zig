@@ -144,7 +144,7 @@ pub fn task(c: loop.Runner, client: client_mod.Client, t: client_mod.Task) void 
 
 const noSteps: job_steps.Result = .{
     .steps = &.{},
-    .engine_error = null,
+    .runner_error = null,
     .succeeded = false,
     .set_up_failed = true,
 };
@@ -313,7 +313,7 @@ fn runJob(
     defer if (result.teardown) |td| {
         _ = td.run();
     };
-    if (result.engine_error) |msg| if (!result.cancelled) {
+    if (result.runner_error) |msg| if (!result.cancelled) {
         try log.append(job.check_run_id, 0, .stderr, "the job could not run before its steps:");
         try log.append(job.check_run_id, 0, .stderr, msg);
     };

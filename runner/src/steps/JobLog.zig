@@ -54,7 +54,7 @@ bun_refused: std.atomic.Value(u32) = .init(0),
 /// This job's `mark_env` value: a `begin` or `end` marker without it is a step's output.
 /// Set before the log reader starts, and never changed.
 mark: []const u8 = "",
-/// Output outside any step (guarded by `mu`), kept for the runner's own errors (`engine_error`).
+/// Output outside any step (guarded by `mu`), kept for the runner's own errors (`runner_error`).
 tail: [20][]const u8 = undefined,
 tail_len: usize = 0,
 /// Lines replayed from a step's record whose live copy may still arrive late (guarded by `mu`).

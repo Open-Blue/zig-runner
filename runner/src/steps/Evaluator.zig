@@ -319,9 +319,9 @@ pub fn setServices(
 
 /// A stable id for a running container, from the id the runner gives it (GitHub gives the Docker
 /// container's id, which no step here can use, so only its shape matters).
-fn stableId(arena: Allocator, dagger_id: []const u8) ![]const u8 {
+fn stableId(arena: Allocator, given_id: []const u8) ![]const u8 {
     var digest: [32]u8 = undefined;
-    Sha256.hash(dagger_id, &digest, .{});
+    Sha256.hash(given_id, &digest, .{});
     return std.fmt.allocPrint(arena, "{x}", .{&digest});
 }
 

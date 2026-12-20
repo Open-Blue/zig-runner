@@ -663,7 +663,7 @@ fn runJob(w: *Worker, arena: Allocator, io: std.Io, n: usize) !void {
     const text = out.written();
     w.stats.jobs += 1;
     if (!res.succeeded)
-        return w.fault("job {d} ({s}) failed: {s}\n{s}", .{ n, c, res.engine_error orelse "-", w.log(text) });
+        return w.fault("job {d} ({s}) failed: {s}\n{s}", .{ n, c, res.runner_error orelse "-", w.log(text) });
 
     var nonces: [max_depth][]const u8 = undefined;
     for (0..depth) |i| {
@@ -744,7 +744,7 @@ fn runVolumeJob(w: *Worker, arena: Allocator, io: std.Io, n: usize) !void {
     const text = out.written();
     w.stats.volume_jobs += 1;
     if (!res.succeeded)
-        return w.fault("volume job {d} lost its volume: {s}\n{s}", .{ n, res.engine_error orelse "-", w.log(text) });
+        return w.fault("volume job {d} lost its volume: {s}\n{s}", .{ n, res.runner_error orelse "-", w.log(text) });
     if (std.mem.indexOf(u8, text, try print(arena, "@whole {s}", .{nonce})) == null)
         return w.fault("volume job {d}: its files were not whole at its end:\n{s}", .{ n, w.log(text) });
     if (std.mem.indexOf(u8, text, "@empty 0") != null) w.stats.volume_new += 1;
