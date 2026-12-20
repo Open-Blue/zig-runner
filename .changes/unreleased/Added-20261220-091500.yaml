@@ -1,0 +1,3 @@
+kind: Added
+body: 'The default image has the dev libraries native addons and builds most often link, as GitHub''s ubuntu-latest does: `libpq-dev` (`pg_config`, which node-postgres''s `pg-native` and the `pg` gem build with), `zlib1g-dev` (the static `libz.a` GraalVM''s native-image links), `libssl-dev`, `libffi-dev`, `libyaml-dev` and `libsqlite3-dev`. Jobs that failed with `gyp: Call to ''which pg_config ...'' returned exit status 1` or `It appears as though libz:.a is missing` now build. They add about 19 MB to a provisioned rootfs and no measurable time to a cold provisioning. `libicu-dev` (82 MB) is left out. See docs/native-backend.md, "The default image''s tools".'
+time: 2026-12-20T09:15:00.000000-05:00

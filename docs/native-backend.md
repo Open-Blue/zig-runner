@@ -226,7 +226,7 @@ rootfs's fingerprint (`Store.rootfsFingerprint`).
 
 The provisioning installs what workflows written for `ubuntu-latest` most often call without a
 setup action: the apt packages in `set_up.provision_packages` (git, build-essential, Python, psql,
-jq, curl and the like), and the tools below, which the Ubuntu archive has no current version of.
+jq, curl and the like, and the dev libraries below), and the tools below, which the Ubuntu archive has no current version of.
 Each is the version GitHub's Ubuntu 24.04 image lists (actions/runner-images 20261129.29.1),
 downloaded from its vendor and checked against a SHA-256 written in `set_up.provisioned_tools`,
 for amd64 and arm64:
@@ -245,6 +245,25 @@ The Docker CLI is the client only: the daemon side is the job's Docker API at
 C headers are left out (65 MB): node-gyp downloads them when an addon is built. pnpm is
 `corepack enable pnpm` away, as on GitHub, whose image does not have it either. Docker Compose is
 not installed.
+
+**Dev libraries.** Native addons and builds link against libraries whose headers GitHub's image
+has. The provisioning installs those the most common need, from the Ubuntu archive as the other
+packages are (the versions and installed sizes of 2026-12-19, Ubuntu 24.04, `--no-install-recommends`):
+
+| Package | Installed | Needed by |
+|---|---|---|
+| `libpq-dev` 16.16 | 0.6 MB, and `libssl-dev`, which it depends on | `pg_config`: node-postgres's `pg-native`, Ruby's `pg`, Python's `psycopg2` built from source |
+| `libssl-dev` 3.0.13 | 12.7 MB | OpenSSL's headers: Ruby, Python and Node native modules, `openssl-sys` crates |
+| `zlib1g-dev` 1.3 | 1.3 MB | `libz.a` and `zlib.h`: GraalVM's `native-image` (it links `-lz` statically), most C builds |
+| `libsqlite3-dev` 3.45.1 | 3.2 MB | `sqlite3` gems and modules built from source |
+| `libyaml-dev` 0.2.5 | 0.4 MB, with `libyaml-0-2` | Ruby's `psych` (any `ruby/setup-ruby` build of Ruby) |
+| `libffi-dev` 3.4.6 | 0.3 MB | Ruby's `ffi`, Python's `cffi` built from source |
+
+About 19 MB together (dpkg's `Installed-Size`); measured as #838's were, on zr-test2 (the pull test,
+twice each), the job's `/` went from 817 to 835 MB and the cold native provisioning took 31-37 s, as
+it did without them (36-37 s): the apt install's time is in its download and unpack of the rest. Left out: `libicu-dev` (on GitHub's list; 82 MB with
+`libicu74` and `icu-devtools`, four times all of these) and the rest of GitHub's (X11, GTK, the browsers' libraries),
+which an operator adds with a rootfs of their own (`RUNNER_NATIVE_ROOTFS`, below).
 
 **No JDK.** Maven needs one, and GitHub's image has five (Temurin 8 to 25, 17 the default). Here
 `mvn` runs once a step has one, which `actions/setup-java` gives; a Maven workflow usually runs it
