@@ -425,7 +425,7 @@ mod tests {
     use super::*;
     use socket2::Socket;
     use std::mem::MaybeUninit;
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -559,6 +559,12 @@ mod tests {
 
         /// Writes `len` bytes of the pattern: how many it took before the call was over, and how often it had to wait.
         fn write_all(&self, len: u64, piece: usize) -> (u64, u32) {
+            self.write_all_opening(len, piece, None)
+        }
+
+        /// `write_all`, setting `waited` the first time the queue is full: a server that holds its
+        /// reads until then (`serve_sink`) makes the writer wait whatever the socket buffers hold.
+        fn write_all_opening(&self, len: u64, piece: usize, waited: Option<&AtomicBool>) -> (u64, u32) {
             let (mut sent, mut waits) = (0u64, 0u32);
             while sent < len {
                 let data: Vec<u8> = (sent..(sent + piece as u64).min(len)).map(pattern).collect();
@@ -569,6 +575,9 @@ mod tests {
                         0 => off += taken,
                         1 => {
                             waits += 1;
+                            if let Some(w) = waited {
+                                w.store(true, Ordering::SeqCst);
+                            }
                             self.wait();
                         }
                         _ => return (sent + off as u64, waits),
@@ -708,11 +717,22 @@ mod tests {
         unsafe { zr_net_client_free(c) };
     }
 
-    /// A server that reads a request's body slowly to its end and answers with its length and a count of bad bytes.
-    async fn serve_sink(s: TcpStream, slow: bool) {
+    /// A server that reads a request's body to its end and answers with its length and a count of bad bytes.
+    /// Given `waited`, it reads none of a body until the writer has found its queue full (`write_all_opening`):
+    /// a slow server by what the writer saw, not by the clock. A writer that never waits is read after a
+    /// minute, so its test fails rather than hangs.
+    async fn serve_sink(s: TcpStream, waited: Option<Arc<AtomicBool>>) {
         let mut r = BufReader::new(s);
         while let Some((_, h)) = head(&mut r).await {
             let len: u64 = h.iter().find(|(n, _)| n == "content-length").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+            if let Some(w) = &waited {
+                for _ in 0..60_000 {
+                    if w.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
             let (mut got, mut bad) = (0u64, 0u64);
             let mut b = vec![0u8; 32768];
             while got < len {
@@ -726,9 +746,6 @@ mod tests {
                     }
                 }
                 got += n as u64;
-                if slow && got < (4 << 20) {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
             }
             let body = format!("{got} {bad}");
             let _ = r.get_mut().write_all(format!("HTTP/1.1 201 Created\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await;
@@ -739,11 +756,13 @@ mod tests {
     fn an_upload_streams_a_body_written_in_pieces_and_waits_when_the_queue_is_full() {
         let _g = crate::runtime::test_lock();
         let c = client();
-        let (port, accepts) = serve(|s, _| serve_sink(s, true));
+        let waited = Arc::new(AtomicBool::new(false));
+        let gate = waited.clone();
+        let (port, accepts) = serve(move |s, _| serve_sink(s, Some(gate.clone())));
         let url = format!("http://127.0.0.1:{port}/put");
         let len = 24u64 << 20;
         let s = start(c, "PUT", &url, FLAG_STREAM_REQUEST, len as usize, 0, 0, 0, "x-ms-blob-type: BlockBlob\n");
-        let (sent, waits) = s.write_all(len, 300_000);
+        let (sent, waits) = s.write_all_opening(len, 300_000, Some(&waited));
         assert_eq!(sent, len);
         assert!(waits > 0, "a slow server must have made the writer wait");
         let i = s.info();
