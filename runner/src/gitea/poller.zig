@@ -1,7 +1,9 @@
 //! The Gitea and Forgejo side of the pool: register once (or find the saved registration), then
-//! every runner of the pool asks the instance for a task of its own, as `act_runner`'s `capacity`
-//! does: one registration, `RUNNER_COUNT` pollers. A task it is handed is run and reported
-//! (`run.zig`) before the runner asks again, so a runner has one task at a time.
+//! the runners of the pool take turns asking the instance for tasks, as `act_runner`'s and
+//! forgejo-runner's `capacity` does: one registration, `RUNNER_COUNT` runners. A Forgejo fetch asks
+//! for as many tasks as there are runners waiting (`taskCapacity`), and the ones beyond the first
+//! go to the others. A task a runner is handed is run and reported (`run.zig`) before it asks
+//! again, so a runner has one task at a time.
 //!
 //! The pool is GitHub's (`loop.poolWith`): the trust notice, the memory gate, the log spool and the
 //! pre-warm are the same, and only what each runner does is this file's.
@@ -40,33 +42,56 @@ pub const Pace = struct {
     }
 };
 
-/// What the runners of the pool share: the credentials, the pace and the instance's latest tasks
-/// version, which a runner that sees a newer one tells the others of (they would otherwise each
-/// ask what the last answer already said).
+/// What the runners of the pool share: the credentials, the pace, the instance's latest tasks
+/// version, and the fetch. One runner fetches at a time, as forgejo-runner does
+/// (`internal/app/poll/poller.go`): it asks for a task for itself and one for each runner waiting
+/// behind it (`ready`), and the tasks the answer has for those (Forgejo's `additionalTasks`) are
+/// queued for them (`queued`). A fetch that brought nothing is followed by the pace's wait, which
+/// the fetching runner sleeps holding the fetch, so the pool asks once an interval whatever its
+/// size, as act_runner's runners share one rate limiter.
 const Shared = struct {
     client: Client,
     pace: Pace,
+    /// Holds what `queued` holds.
+    gpa: Allocator,
     tasks_version: std.atomic.Value(i64) = .init(0),
+    /// Held by the runner fetching, through the fetch and the wait after it.
+    fetching: std.Io.Mutex = .init,
+    /// Runners past the memory gate and wanting a task: the one fetching and those waiting for
+    /// the fetch. What a fetch asks the instance for.
+    ready: std.atomic.Value(u32) = .init(0),
+    /// Tasks a fetch brought for runners waiting, as their JSON text (`Fetched.additional`), each
+    /// taken by the next runner to hold the fetch before it asks for more. Under `fetching`.
+    queued: std.ArrayList(Queued) = .empty,
+    /// Fetches in a row that found nothing or failed. Under `fetching`.
+    streak: u32 = 0,
+
+    const Queued = struct {
+        text: []u8,
+        /// Taken through the idle exit (`Idle.begin`), and so to end through it.
+        counted: bool,
+    };
+
+    /// A task for a runner, and whether it was taken through the idle exit.
+    const Taken = struct { task: client_mod.Task, counted: bool };
+    const Took = union(enum) { task: Taken, none, exit: loop.Exit };
 
     fn seen(sh: *Shared, version: i64) void {
         var cur = sh.tasks_version.load(.acquire);
         while (version > cur) cur = sh.tasks_version.cmpxchgWeak(cur, version, .acq_rel, .acquire) orelse return;
     }
 
-    /// One runner of the pool (`loop.poolWith` calls this in its task): asks for a task until it
-    /// gets one, runs it, and asks again, until a stop is requested. Between asks it waits the
-    /// pace's interval, longer while there is nothing (or the instance is failing), so a quiet
-    /// instance is not asked every 2 s by every runner for ever. A stop is noticed between calls
-    /// (a call in flight ends within `Client.deadline`, 10 s at the most); one in flight is not
-    /// cut, because the instance may already have given it a task, which the answer would lose.
-    /// A task running when the stop comes gets `RUNNER_STOP_GRACE_SECS` and is then cancelled
+    /// One runner of the pool (`loop.poolWith` calls this in its task): takes a task (`take`),
+    /// runs it, and takes another, until a stop is requested. A stop is noticed between calls (a
+    /// call in flight ends within `Client.deadline`, 10 s at the most); one in flight is not cut,
+    /// because the instance may already have given it a task, which the answer would lose. A
+    /// task running when the stop comes gets `RUNNER_STOP_GRACE_SECS` and is then cancelled
     /// (`jobs.StopDeadline`).
     pub fn run(sh: *Shared, c: loop.Runner, index: usize) loop.Exit {
         var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena_state.deinit();
         var slot: Slot = .{ .shared = sh, .c = c, .index = index };
         defer if (c.gate) |g| g.leave(false);
-        var streak: u32 = 0;
         while (!loop.stopRequested()) {
             // The memory gate: ask for a task only once the machine has the memory for one more.
             if (c.gate) |g| if (loop.checkGate(c, g)) |hold| {
@@ -74,64 +99,136 @@ const Shared = struct {
             };
             _ = arena_state.reset(.retain_capacity);
             const arena = arena_state.allocator();
-            // The idle exit (`loop/idle.zig`): a fetch may bring a task the instance then counts
-            // as this runner's, so the pool does not decide to stop while one is in flight, and
-            // once it has decided, no fetch goes out. A fetch that brought nothing does not reset
-            // the idle time; a task's end does.
-            if (c.idle) |i| if (!i.begin()) return .done;
-            var failure: Failure = .{};
-            const sent = sh.tasks_version.load(.acquire);
-            const fetched = sh.client.fetchTask(arena, c.io, sent, &failure);
-            const brought = if (fetched) |f| f.task != null else |_| false;
-            if (c.idle) |i| if (!brought) i.cancel();
-            if (fetched) |f| {
-                // A fetch that took a task does not say the instance has no other: it answers a
-                // version equal to the sender's with no assignment at all, so a version learned
-                // from a task would leave the next task of the same burst (a matrix's second
-                // job) unassigned until something else bumped it. Only an empty answer advances
-                // the version, as it did, and a task is followed by a fetch with the old one.
-                if (f.task == null) sh.seen(f.tasks_version);
-                if (f.additional > 0) slot.tell(arena, "runner {d}: the instance also sent {d} " ++
-                    "additional task(s), which are not used (one task is asked for)", .{ index, f.additional });
-                if (f.task) |t| {
-                    slot.runTask(arena, t);
-                    if (c.idle) |i| i.end(i.now());
-                    streak = 0;
-                    continue;
-                }
-                // A newer version means tasks may have been made: ask again soon.
-                streak = if (f.tasks_version > sent) 0 else streak +| 1;
-            } else |e| switch (e) {
-                error.Unauthenticated => {
-                    slot.tell(arena, "error: kind=gitea_runner_unknown runner={d} http={d} code={f} message={f} " ++
-                        "action=\"remove its saved registration and register again with " ++
-                        "RUNNER_GITEA_REGISTRATION_TOKEN\"", .{
-                        index,
-                        @backingInt(failure.status),
-                        logfmt.q(failure.code),
-                        logfmt.q(failure.message),
-                    });
-                    return .github;
-                },
-                // Cancelled with the pool (a later runner could not start): not a failed fetch,
-                // and the runner ends here instead of polling until a stop.
-                error.Canceled => return .done,
-                else => {
-                    streak +|= 1;
-                    slot.tell(arena, "warn: kind=gitea_fetch_failed runner={d} err={s} message={f} retry_ms={d}", .{
-                        index,
-                        @errorName(e),
-                        logfmt.q(failure.message),
-                        sh.pace.waitMs(streak, 0),
-                    });
+            switch (sh.take(&slot, arena)) {
+                .exit => |e| return e,
+                .none => {},
+                .task => |t| {
+                    slot.runTask(arena, t.task);
+                    if (t.counted) if (c.idle) |i| i.end(i.now());
                 },
             }
-            var rnd: [4]u8 = undefined;
-            c.io.random(&rnd);
-            sleepOrStop(c.io, sh.pace.waitMs(streak, std.mem.readInt(u32, &rnd, .little))) catch
-                return .done;
         }
         return .done;
+    }
+
+    /// A task for `slot`'s runner: one a fetch queued for it, else one it fetches, for itself
+    /// and for the runners waiting behind it; or none, after the pace's wait. Waits its turn
+    /// first; a stop ends the wait of whoever holds the fetch within a step, and each runner then
+    /// takes what was queued for it before it sees the stop.
+    fn take(sh: *Shared, slot: *Slot, arena: Allocator) Took {
+        const c = slot.c;
+        const index = slot.index;
+        _ = sh.ready.fetchAdd(1, .acq_rel);
+        sh.fetching.lock(c.io) catch {
+            _ = sh.ready.fetchSub(1, .acq_rel);
+            return .{ .exit = .done };
+        };
+        defer sh.fetching.unlock(c.io);
+        // Before the fetch is let go, so the next fetch does not count this runner.
+        defer _ = sh.ready.fetchSub(1, .acq_rel);
+        if (sh.queued.items.len > 0) {
+            const q = sh.queued.orderedRemove(0);
+            defer sh.gpa.free(q.text);
+            const t = client_mod.parseTask(arena, q.text) catch |e| {
+                // Read once already (`fetchTask`): only memory can fail it here.
+                slot.tell(arena, "error: kind=gitea_task_lost runner={d} err={s}", .{ index, @errorName(e) });
+                if (q.counted) if (c.idle) |i| i.cancel();
+                return .none;
+            };
+            return .{ .task = .{ .task = t, .counted = q.counted } };
+        }
+        if (loop.stopRequested()) return .none;
+        // The idle exit (`loop/idle.zig`): a fetch may bring a task the instance then counts as
+        // this runner's, so the pool does not decide to stop while one is in flight, and once it
+        // has decided, no fetch goes out. A fetch that brought nothing does not reset the idle
+        // time; a task's end does.
+        if (c.idle) |i| if (!i.begin()) return .{ .exit = .done };
+        var failure: Failure = .{};
+        const sent = sh.tasks_version.load(.acquire);
+        const capacity = sh.ready.load(.acquire);
+        const fetched = sh.client.fetchTask(arena, c.io, sent, capacity, &failure);
+        const brought = if (fetched) |f| f.task != null else |_| false;
+        if (c.idle) |i| if (!brought) i.cancel();
+        if (fetched) |f| {
+            // A fetch that took a task does not say the instance has no other: it answers a
+            // version equal to the sender's with no assignment at all, so a version learned
+            // from a task would leave the next task of the same burst (a matrix's second
+            // job) unassigned until something else bumped it. Only an empty answer advances
+            // the version, as it did, and a task is followed by a fetch with the old one.
+            if (f.task == null) sh.seen(f.tasks_version);
+            if (f.task) |t| {
+                sh.streak = 0;
+                if (f.additional.len > 0) {
+                    slot.tell(arena, "runner {d}: the instance sent {d} tasks for {d} runner(s) " ++
+                        "asking: the others are for the runners waiting", .{ index, f.additional.len + 1, capacity });
+                    for (f.additional) |text| sh.enqueue(slot, arena, text);
+                }
+                return .{ .task = .{ .task = t, .counted = c.idle != null } };
+            }
+            // A newer version means tasks may have been made: ask again soon.
+            sh.streak = if (f.tasks_version > sent) 0 else sh.streak +| 1;
+        } else |e| switch (e) {
+            error.Unauthenticated => {
+                slot.tell(arena, "error: kind=gitea_runner_unknown runner={d} http={d} code={f} message={f} " ++
+                    "action=\"remove its saved registration and register again with " ++
+                    "RUNNER_GITEA_REGISTRATION_TOKEN\"", .{
+                    index,
+                    @backingInt(failure.status),
+                    logfmt.q(failure.code),
+                    logfmt.q(failure.message),
+                });
+                return .{ .exit = .github };
+            },
+            // Cancelled with the pool (a later runner could not start): not a failed fetch,
+            // and the runner ends here instead of polling until a stop.
+            error.Canceled => return .{ .exit = .done },
+            else => {
+                sh.streak +|= 1;
+                slot.tell(arena, "warn: kind=gitea_fetch_failed runner={d} err={s} message={f} retry_ms={d}", .{
+                    index,
+                    @errorName(e),
+                    logfmt.q(failure.message),
+                    sh.pace.waitMs(sh.streak, 0),
+                });
+            },
+        }
+        var rnd: [4]u8 = undefined;
+        c.io.random(&rnd);
+        sleepOrStop(c.io, sh.pace.waitMs(sh.streak, std.mem.readInt(u32, &rnd, .little))) catch
+            return .{ .exit = .done };
+        return .none;
+    }
+
+    /// Queues a task the instance gave the pool for a runner waiting. Under `fetching`. The
+    /// idle exit counts it from here, so the pool does not stop with it queued: the fetch's own
+    /// `begin` holds the exit off until now, so this one is let through.
+    fn enqueue(sh: *Shared, slot: *Slot, arena: Allocator, text: []const u8) void {
+        const c = slot.c;
+        const counted = if (c.idle) |i| i.begin() else false;
+        const kept = sh.gpa.dupe(u8, text) catch |e| return sh.lost(slot, arena, counted, e);
+        sh.queued.append(sh.gpa, .{ .text = kept, .counted = counted }) catch |e| {
+            sh.gpa.free(kept);
+            return sh.lost(slot, arena, counted, e);
+        };
+    }
+
+    /// A task given to the pool that no runner will run: said, as the instance will find it
+    /// abandoned (its zombie timeout) rather than failed.
+    fn lost(sh: *Shared, slot: *Slot, arena: Allocator, counted: bool, e: anyerror) void {
+        _ = sh;
+        slot.tell(arena, "error: kind=gitea_task_lost runner={d} err={s}", .{ slot.index, @errorName(e) });
+        if (counted) if (slot.c.idle) |i| i.cancel();
+    }
+
+    /// What is still queued once the pool's runners have all stopped: a task the instance sent
+    /// beyond what was asked for, which no runner came back for. Said, and let go.
+    fn drop(sh: *Shared, c: loop.Runner) void {
+        for (sh.queued.items) |q| {
+            loop.sayUnallocated(c, "warn: kind=gitea_task_not_run why=\"the pool stopped before a runner was free for it\"", .{});
+            if (q.counted) if (c.idle) |i| i.cancel();
+            sh.gpa.free(q.text);
+        }
+        sh.queued.deinit(sh.gpa);
     }
 };
 
@@ -204,12 +301,14 @@ pub fn pool(c: loop.Runner, n: u32, warm: anytype) !loop.Exit {
     pooled.secrets = all.items;
 
     var shared: Shared = .{
+        .gpa = c.gpa,
         .client = .{ .url = cfg.gitea_url, .flavor = flavorOf(cfg), .uuid = creds.uuid, .token = creds.token },
         .pace = .{
             .interval_ms = cfg.gitea_fetch_interval_secs *| 1000,
             .max_ms = cfg.gitea_fetch_interval_max_secs *| 1000,
         },
     };
+    defer shared.drop(pooled);
     return loop.poolWith(pooled, n, &shared);
 }
 
@@ -342,6 +441,8 @@ const Rig = struct {
     out: std.Io.Writer.Allocating,
     err_out: std.Io.Writer.Allocating,
     log: sink.LogSink = undefined,
+    /// The console lock `main` gives the log: a pool of several runners says lines at once.
+    lock: sink.StdoutSink.Lock = undefined,
     arena: std.heap.ArenaAllocator,
     dir: std.testing.TmpDir,
     url_buf: [64]u8 = undefined,
@@ -365,7 +466,8 @@ const Rig = struct {
         try r.env.put("RUNNER_ADMISSION", "false");
         try r.env.put("RUNNER_PREWARM", "false");
         r.cfg = try Config.load(&r.env, &.{"runner"});
-        r.log = .{ .stdout = .{ .writer = &r.out.writer } };
+        r.lock = .{ .io = std.testing.io };
+        r.log = .{ .stdout = .{ .writer = &r.out.writer, .lock = &r.lock } };
     }
 
     fn deinit(r: *Rig) void {
@@ -387,15 +489,21 @@ const Rig = struct {
 
     /// `pool` on a thread, stopped once the server has seen `fetches` FetchTask calls.
     fn runUntil(r: *Rig, fetches: usize) !loop.Exit {
+        return r.runPool(1, fetches, &.{});
+    }
+
+    /// `pool` of `n` runners on a thread, stopped once the server has seen `fetches` FetchTask
+    /// calls and each task of `ended` (ids) reported ended, or 10 s have gone by.
+    fn runPool(r: *Rig, n: u32, fetches: usize, ended: []const u32) !loop.Exit {
         const T = struct {
-            fn go(c: loop.Runner, out: *loop.Exit) void {
-                out.* = pool(c, 1, {}) catch .config;
+            fn go(c: loop.Runner, count: u32, out: *loop.Exit) void {
+                out.* = pool(c, count, {}) catch .config;
             }
         };
         var code: loop.Exit = .done;
-        const t = try std.Thread.spawn(.{}, T.go, .{ r.runner(), &code });
+        const t = try std.Thread.spawn(.{}, T.go, .{ r.runner(), n, &code });
         var waited: u32 = 0;
-        while (r.server.count("FetchTask") < fetches and waited < 500) : (waited += 1)
+        while ((r.server.count("FetchTask") < fetches or !r.allEnded(ended)) and waited < 500) : (waited += 1)
             try std.testing.io.sleep(.fromMilliseconds(20), .awake);
         try std.testing.io.sleep(.fromMilliseconds(100), .awake);
         _ = loop.stop_signals.fetchAdd(1, .acq_rel);
@@ -403,10 +511,105 @@ const Rig = struct {
         t.join();
         return code;
     }
+
+    /// Whether each of the tasks `ids` has been reported ended (an `UpdateTask` with its id and a
+    /// `stoppedAt`).
+    fn allEnded(r: *Rig, ids: []const u32) bool {
+        var buf: [32]u8 = undefined;
+        next: for (ids) |id| {
+            const key = std.fmt.bufPrint(&buf, "{{\"id\":\"{d}\"", .{id}) catch return false;
+            for (0..r.server.count("UpdateTask")) |i| {
+                const body = r.server.nth("UpdateTask", i).body;
+                if (std.mem.indexOf(u8, body, key) != null and std.mem.indexOf(u8, body, "\"stoppedAt\"") != null) continue :next;
+            }
+            return false;
+        }
+        return true;
+    }
 };
 
 const testserver = @import("testserver.zig");
 const Idle = @import("../loop/idle.zig").Idle;
+
+/// A Forgejo answer with tasks `ids` (the first as `task`, the others as `additionalTasks`), each a
+/// workflow of no jobs.
+fn tasksAnswer(arena: Allocator, ids: []const u32) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    try w.print("{{\"tasksVersion\":\"3\",\"task\":{{\"id\":\"{d}\",\"workflowPayload\":\"am9iczoge30K\"}}", .{ids[0]});
+    try w.writeAll(",\"additionalTasks\":[");
+    for (ids[1..], 0..) |id, i| try w.print("{s}{{\"id\":\"{d}\",\"workflowPayload\":\"am9iczoge30K\"}}", .{ if (i > 0) "," else "", id });
+    try w.writeAll("]}");
+    return out.written();
+}
+
+test "a Forgejo fetch asks for the runners waiting, and queues the tasks it brings for them" {
+    var r: Rig = undefined;
+    try r.init("forgejo");
+    defer r.deinit();
+    const s = &r.server;
+    const arena = r.arena.allocator();
+    try s.reply("FetchTask", "200 OK", try tasksAnswer(arena, &.{ 11, 12, 13 }));
+    const io = std.testing.io;
+    var idle: Idle = .init(io, 15 * std.time.ms_per_min, 0);
+    var c = r.runner();
+    c.idle = &idle;
+    var buf: [64]u8 = undefined;
+    var sh: Shared = .{
+        .gpa = std.testing.allocator,
+        .client = .{ .url = s.url(&buf), .flavor = .forgejo, .uuid = "u", .token = "t" },
+        .pace = .{},
+    };
+    defer sh.drop(c);
+    var slot: Slot = .{ .shared = &sh, .c = c, .index = 0 };
+    // Two runners wait behind this one: the fetch asks for three tasks.
+    sh.ready.store(2, .release);
+    const first = sh.take(&slot, arena);
+    try std.testing.expectEqual(@as(i64, 11), first.task.task.id);
+    try std.testing.expect(first.task.counted);
+    try std.testing.expectEqualStrings("{\"taskCapacity\":\"3\"}", s.nth("FetchTask", 0).body);
+    try std.testing.expectEqual(@as(usize, 2), sh.queued.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, r.out.written(), "the instance sent 3 tasks for 3 runner(s)") != null);
+    // Each task is counted by the idle exit until it ends: the pool does not stop with one queued.
+    try std.testing.expectEqual(@as(u32, 3), idle.running);
+    try std.testing.expect(!idle.due(60 * std.time.ms_per_min));
+    // The runners waiting take theirs without asking the instance again.
+    sh.ready.store(0, .release);
+    for ([_]i64{ 12, 13 }) |want| {
+        const next = sh.take(&slot, arena);
+        try std.testing.expectEqual(want, next.task.task.id);
+        try std.testing.expect(next.task.counted);
+        idle.end(0);
+    }
+    idle.end(0);
+    try std.testing.expectEqual(@as(usize, 1), s.count("FetchTask"));
+    try std.testing.expectEqual(@as(usize, 0), sh.queued.items.len);
+    try std.testing.expectEqual(@as(u32, 0), sh.ready.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), idle.running);
+}
+
+test "a Forgejo pool runs every task one fetch brought, each on a runner of its own turn" {
+    var r: Rig = undefined;
+    try r.init("forgejo");
+    defer r.deinit();
+    const s = &r.server;
+    try s.reply("Register", "200 OK", "{\"runner\":{\"id\":\"7\",\"uuid\":\"uuid-7\",\"token\":\"runner-token-7\",\"name\":\"zig-ab\"}}");
+    try s.reply("FetchTask", "200 OK", try tasksAnswer(r.arena.allocator(), &.{ 21, 22, 23 }));
+    try s.replyAlways("FetchTask", "200 OK", "{\"tasksVersion\":\"3\"}");
+    try std.testing.expectEqual(loop.Exit.done, try r.runPool(3, 2, &.{ 21, 22, 23 }));
+    // All three were run and reported ended.
+    try std.testing.expect(r.allEnded(&.{ 21, 22, 23 }));
+    const log = r.out.written();
+    for ([_][]const u8{ "fetched task 21", "fetched task 22", "fetched task 23" }) |line|
+        try std.testing.expect(std.mem.indexOf(u8, log, line) != null);
+    // Every fetch said how many it could take, and none asked for more than the pool has.
+    for (0..s.count("FetchTask")) |i| {
+        const body = s.nth("FetchTask", i).body;
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"taskCapacity\":\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"taskCapacity\":\"4\"") == null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, log, "gitea_task_not_run") == null);
+}
 
 test "a pool registers once, keeps the registration, fetches, runs the task and reports it" {
     var r: Rig = undefined;

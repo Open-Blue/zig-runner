@@ -839,16 +839,18 @@ pub fn gitAuth(x: *Exec) ?[]const u8 {
     return null;
 }
 
-/// With `id-token: write` (GitHub then sends GenerateIdTokenUrl), the variables every step
-/// requests OIDC tokens with: the URL, and the job token as a secret (registered once
-/// per job).
+/// With `id-token: write` (GitHub then sends GenerateIdTokenUrl), or Forgejo's
+/// `enable-openid-connect: true` (it then sends `forgejo_actions_id_token_request_url` and its
+/// token), the variables every step requests OIDC tokens with: the URL, and the job token (or
+/// Forgejo's) as a secret (registered once per job).
 pub fn idToken(x: *Exec) !?struct { url: job_mod.EnvVar, token: SecretRef } {
-    if (x.job.runtime.id_token_url.len == 0) return null;
+    const rt = x.job.runtime;
+    if (rt.id_token_url.len == 0) return null;
     const id = x.id_token_secret orelse id: {
         const id = newSecret(
             x.arena,
             &x.secrets,
-            x.job.job_token,
+            if (rt.id_token.len > 0) rt.id_token else x.job.job_token,
             &x.err_msg,
         ) catch return error.RunnerFailed;
         x.id_token_secret = id;

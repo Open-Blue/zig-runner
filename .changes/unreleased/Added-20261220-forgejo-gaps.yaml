@@ -1,0 +1,3 @@
+kind: Added
+body: 'Forgejo jobs match forgejo-runner on three more things. A job with `enable-openid-connect: true` (Forgejo 15 and later) gets `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` from the task''s `forgejo_actions_id_token_request_*`, so actions that request an OIDC id token work. A pool asks Forgejo (14 and later) for a task for each free runner in one fetch (`taskCapacity`), one fetch at a time, and hands the extra tasks to the runners waiting. Gitea and Forgejo jobs get `RUNNER_PERFLOG=/dev/null` and an empty `RUNNER_TRACKING_ID`, as both instances'' runners set them.'
+time: 2026-12-20T20:00:00.000000-05:00

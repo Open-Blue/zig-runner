@@ -120,7 +120,7 @@ const Builder = struct {
         const id_text = try std.fmt.allocPrint(arena, "{d}", .{t.id});
 
         const github = try githubOf(arena, t.context, key);
-        const j: job_mod.Job = .{
+        var j: job_mod.Job = .{
             .plan_id = id_text,
             .job_id = id_text,
             .job_token = token,
@@ -142,6 +142,9 @@ const Builder = struct {
             .context_data = try b.contextData(t, jn),
             .steps = steps,
         };
+        const oidc = idTokenOf(t.context);
+        j.runtime.id_token_url = oidc.url;
+        j.runtime.id_token = oidc.token;
         return .{
             .job = j,
             .runtime_token_source = rt.source,
@@ -779,6 +782,18 @@ fn runtimeTokenOf(t: task_mod.Task) struct { token: []const u8, source: RuntimeT
     return .{ .token = "", .source = .none };
 }
 
+/// What a step requests OIDC tokens with, as forgejo-runner sets them
+/// (`internal/app/run/runner.go`): `ACTIONS_ID_TOKEN_REQUEST_URL` and `_TOKEN` are the context's
+/// `forgejo_actions_id_token_request_url` and `_token`. Forgejo (15 and later) sends both for a job
+/// with `enable-openid-connect: true`, but never for a fork's pull request; without them a step
+/// gets neither (forgejo-runner sets both empty).
+pub fn idTokenOf(context: Value) struct { url: []const u8, token: []const u8 } {
+    const url = contextString(context, "forgejo_actions_id_token_request_url");
+    const token = contextString(context, "forgejo_actions_id_token_request_token");
+    if (url.len == 0 or token.len == 0) return .{ .url = "", .token = "" };
+    return .{ .url = url, .token = token };
+}
+
 /// What artifact actions reach the instance by: `ACTIONS_RUNTIME_URL` (the pipelines API of
 /// artifacts v3) and `ACTIONS_RESULTS_URL` (the results service of artifacts v4), as act_runner
 /// sets them (`internal/app/run/runner.go`), with the job's runtime token as `ACTIONS_RUNTIME_TOKEN`
@@ -823,6 +838,8 @@ fn secretValues(arena: Allocator, t: task_mod.Task, runtime_token: []const u8) A
         while (it.next()) |e| {
             if (e.value_ptr.* != .string or e.value_ptr.string.len == 0) continue;
             if (std.ascii.findIgnoreCase(e.key_ptr.*, "token") == null) continue;
+            // Where a token is requested, not one (`forgejo_actions_id_token_request_url`).
+            if (std.ascii.endsWithIgnoreCase(e.key_ptr.*, "_url")) continue;
             if (!contains(out.items, e.value_ptr.string)) try out.append(arena, e.value_ptr.string);
         }
     }
@@ -1337,6 +1354,32 @@ test "with no gitea_runtime_token the runtime token is the job's token, as act_r
     try testing.expectEqualStrings("", c.job.job_token);
     try testing.expectEqual(RuntimeTokenSource.none, c.runtime_token_source);
     try testing.expectEqualStrings("", c.job.runtime.results_url);
+}
+
+test "Forgejo's OIDC request URL and token become the job's, the token masked and the URL not" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const text = "jobs:\n  j:\n    steps:\n      - run: echo\n";
+    var why: []const u8 = "";
+    const url = "http://h:3300/api/actions/_apis/pipelines/workflows/4/idtoken?placeholder=true";
+    // What Forgejo 15 sends for `enable-openid-connect: true`: the runtime token, under its own key.
+    var t = try textTask(arena, text, "{\"server_url\":\"http://h:3300\",\"forgejo_runtime_token\":\"fj-tok\"," ++
+        "\"forgejo_actions_id_token_request_token\":\"oidc-tok\",\"forgejo_actions_id_token_request_url\":\"" ++ url ++ "\"}");
+    var c = try fromTask(arena, t, &why);
+    try testing.expectEqualStrings(url, c.job.runtime.id_token_url);
+    try testing.expectEqualStrings("oidc-tok", c.job.runtime.id_token);
+    try testing.expect(contains(c.job.secrets, "oidc-tok"));
+    try testing.expect(!contains(c.job.secrets, url));
+    // Without the setting (or for a fork's pull request) neither comes, and a step gets neither.
+    t = try textTask(arena, text, "{\"server_url\":\"http://h:3300\",\"forgejo_runtime_token\":\"fj-tok\"}");
+    c = try fromTask(arena, t, &why);
+    try testing.expectEqualStrings("", c.job.runtime.id_token_url);
+    try testing.expectEqualStrings("", c.job.runtime.id_token);
+    // One without the other is no way to request a token.
+    t = try textTask(arena, text, "{\"forgejo_actions_id_token_request_url\":\"" ++ url ++ "\"}");
+    c = try fromTask(arena, t, &why);
+    try testing.expectEqualStrings("", c.job.runtime.id_token_url);
 }
 
 test "a reusable workflow's job is judged by the event that started its run, as Gitea 28 records it" {

@@ -326,6 +326,9 @@ pub const Runtime = struct {
     cache_url: []const u8 = "",
     results_url: []const u8 = "",
     id_token_url: []const u8 = "",
+    /// What a step requests OIDC tokens with (ACTIONS_ID_TOKEN_REQUEST_TOKEN) when it is not the
+    /// job token: Forgejo's `forgejo_actions_id_token_request_token`. Empty: the job token.
+    id_token: []const u8 = "",
     /// The live log feed, a WebSocket (`wss://results-receiver.../_ws/ingest.sock`).
     feed_url: []const u8 = "",
     cache_v2: bool = false,

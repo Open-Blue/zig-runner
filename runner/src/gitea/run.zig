@@ -263,6 +263,8 @@ fn runJob(
     {
         const subnet = try net.Subnet.parse(c.cfg.native_subnet);
         if (reach.allow(c.arena, c.io, subnet, job.github.server_url)) |why| loop.sayUnallocated(c, "gitea: task {d}: {s}", .{ t_id, why });
+        const given = job.github.server_url;
+        const oidc = job.runtime;
         job = try reach.viewed(c.arena, c.io, subnet, job);
         // The artifact services' addresses are the instance's, as the job reaches it; the cache's
         // is the runner's own.
@@ -271,6 +273,9 @@ fn runJob(
             cached = serveCache(c, subnet, job, t_id);
             if (cached) |cj| job.runtime.cache_url = cj.server.url;
         }
+        // Forgejo's OIDC address is on the instance too (its ROOT_URL), so it moves with it.
+        job.runtime.id_token_url = try reach.rebased(c.arena, oidc.id_token_url, given, job.github.server_url);
+        job.runtime.id_token = oidc.id_token;
     }
     // Known by name now: it reserves what jobs of its name took at the memory gate, and what it
     // takes is learned when it ends.
