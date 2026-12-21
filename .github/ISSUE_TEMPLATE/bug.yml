@@ -1,0 +1,57 @@
+name: Bug report
+description: The runner did something wrong with a job, a setting or a machine.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A vulnerability goes to the private form in [docs/SECURITY.md](https://github.com/Open-Blue/zig-runner/blob/main/docs/SECURITY.md), not here. Remove secrets, tokens and private hostnames from everything you paste.
+  - type: input
+    id: version
+    attributes:
+      label: The runner's version
+      description: What `zig-runner --version` prints, or the commit it was built from.
+      placeholder: zig-runner v1.2.3
+    validations:
+      required: true
+  - type: dropdown
+    id: forge
+    attributes:
+      label: The forge
+      description: What the runner serves (`RUNNER_PLATFORM`).
+      options:
+        - GitHub
+        - Gitea
+        - Forgejo
+    validations:
+      required: true
+  - type: dropdown
+    id: user
+    attributes:
+      label: Root or rootless
+      options:
+        - root
+        - rootless
+    validations:
+      required: true
+  - type: input
+    id: machine
+    attributes:
+      label: The machine
+      description: The distribution and its version, the kernel (`uname -r`) and the architecture.
+      placeholder: Ubuntu 26.04, 7.0.0-15-generic, x86_64
+  - type: textarea
+    id: job
+    attributes:
+      label: What the job did
+      description: The workflow or step (a link, or the YAML cut down to what fails), what it did, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: The runner's log around it
+      description: From `journalctl -u zig-runner` (or the job's log), from a little before the job to a little after, with secrets removed.
+      render: text
+    validations:
+      required: true

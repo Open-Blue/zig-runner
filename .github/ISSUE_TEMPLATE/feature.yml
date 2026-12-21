@@ -1,0 +1,21 @@
+name: Feature request
+description: Something the runner should do, or do differently.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need
+      description: What you are trying to do, and what stops you today. A workflow that GitHub's runner runs and this one does not is a good example.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would do it
+      description: The change you have in mind, if any (a setting, a feature of GitHub's runner, a check).
+  - type: textarea
+    id: else
+    attributes:
+      label: What you tried instead
+      description: Workarounds, or other ways it could be done.

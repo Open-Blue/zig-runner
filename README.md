@@ -168,6 +168,7 @@ the job in "Set up job", saying which.
 | [docs/docker-api.md](docs/docker-api.md) | The plan for `docker build`, `run` and `push` in steps, with no daemon |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Measurements on the reference machine, a Raspberry Pi 5 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Changing it: set-up, hooks, branches and versions, tests, the changelog |
+| [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | The code of conduct (Contributor Covenant 2.1), and where to report a breach |
 | [docs/CI.md](docs/CI.md) | The CI pipeline, workflow by workflow, and how it is hardened |
 | [docs/STYLE.md](docs/STYLE.md) | Code style |
 | [proofs/README.md](proofs/README.md) | The SPIN models of the native store |
