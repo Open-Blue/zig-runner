@@ -38,6 +38,7 @@
 //! directory (`Store.secure`) is not the host's to walk.
 
 const std = @import("std");
+const logfmt = @import("../logfmt.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 
@@ -1885,9 +1886,9 @@ fn isTrue(v: []const u8) bool {
 pub fn removeScratch(io: std.Io, tar_path: []const u8, dir_path: []const u8) void {
     const cwd = std.Io.Dir.cwd();
     cwd.deleteFile(io, tar_path) catch |e| if (e != error.FileNotFound)
-        std.log.warn("docker api: a build's context {s} is left until the job ends: {t}", .{ tar_path, e });
+        logfmt.warn("docker_api_build_context_left", "path={f} err={t}", .{ logfmt.q(tar_path), e });
     cwd.deleteTree(io, dir_path) catch |e|
-        std.log.warn("docker api: a build's context {s} is left until the job ends: {t}", .{ dir_path, e });
+        logfmt.warn("docker_api_build_context_left", "path={f} err={t}", .{ logfmt.q(dir_path), e });
 }
 
 /// A layer as `docker image inspect` lists it: never its place on the host, but a digest of it

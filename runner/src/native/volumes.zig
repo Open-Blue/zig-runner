@@ -54,6 +54,7 @@
 //! runs on until it ends (`Backend.holdSeed`), and `evict.zig` takes one no job holds.
 
 const std = @import("std");
+const logfmt = @import("../logfmt.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const config = @import("../config.zig");
@@ -147,7 +148,7 @@ pub const Volume = struct {
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
         std.Io.Dir.cwd().deleteTree(io, v.dir) catch |e|
-            std.log.warn("native: cannot remove {s}: {s}", .{ v.dir, @errorName(e) });
+            logfmt.warn("volume_not_removed", "path={f} err={t}", .{ logfmt.q(v.dir), e });
         v.lock.close(io);
     }
 
@@ -160,7 +161,7 @@ pub const Volume = struct {
         defer _ = io.swapCancelProtection(protection);
         const cwd = std.Io.Dir.cwd();
         cwd.deleteTree(io, v.dir) catch |e|
-            std.log.warn("native: cannot remove {s}: {s}", .{ v.dir, @errorName(e) });
+            logfmt.warn("volume_not_removed", "path={f} err={t} private=true", .{ logfmt.q(v.dir), e });
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const lock = std.fmt.bufPrint(&buf, "{s}.lock", .{v.dir}) catch return;
         cwd.deleteFile(io, lock) catch {};

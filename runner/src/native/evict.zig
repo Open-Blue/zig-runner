@@ -34,6 +34,7 @@
 //! runner's own writes too, every `disk.check_every` bytes (`watch`), not only at a job's end.
 
 const std = @import("std");
+const logfmt = @import("../logfmt.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const Store = @import("Store.zig");
@@ -314,23 +315,23 @@ fn report(arena: Allocator, s: Store, fp: ?*const FloorPass) void {
         const first = !below.swap(true, .acq_rel);
         if (first) said_stuck.store(false, .release);
         const stuck = p.freed() == 0;
-        const why_stuck: []const u8 = if (!stuck) "" else if (p.held > 0 or p.blobs_held > 0)
-            "; nothing could be freed: what is left of the store is held by running jobs"
-        else
-            "; nothing could be freed: the store has nothing left to evict";
+        // What is left when nothing could be freed: held by running jobs, or nothing to evict.
+        const left: []const u8 = if (!stuck) "-" else if (p.held > 0 or p.blobs_held > 0) "held" else "nothing";
         if (first) {
-            say(arena, .warn, "native: the store's filesystem ({s}) has {d} MiB free, under its floor of {d}% ({d} MiB): " ++
-                "evicted {d} layers ({d} MiB), {d} MiB of blobs and {d} entries ({d} MiB), freeing {d} MiB of the {d} MiB short; " ++
-                "{d} held by running jobs ({d} MiB) and {d} MiB of blobs an unpack holds stay{s}", .{
-                s.root,              p.fs.available / mib, p.pct,              floor_bytes / mib,
+            warnLine("store_below_floor", "path={f} free_mib={d} floor_pct={d} floor_mib={d} " ++
+                "evicted_layers={d} evicted_layer_mib={d} evicted_blob_mib={d} evicted_entries={d} " ++
+                "evicted_entry_mib={d} freed_mib={d} short_mib={d} held={d} held_mib={d} " ++
+                "blobs_held_mib={d} stuck={s}", .{
+                logfmt.q(s.root),    p.fs.available / mib, p.pct,              floor_bytes / mib,
                 p.layers,            p.layer_bytes / mib,  p.blob_bytes / mib, p.entries,
                 p.entry_bytes / mib, p.freed() / mib,      p.short / mib,      p.held,
-                p.held_bytes / mib,  p.blobs_held / mib,   why_stuck,
+                p.held_bytes / mib,  p.blobs_held / mib,   left,
             });
             if (stuck) said_stuck.store(true, .release);
         } else if (stuck and !said_stuck.swap(true, .acq_rel)) {
-            say(arena, .warn, "native: the store's filesystem ({s}) is still under its floor of {d}% with {d} MiB free{s} " ++
-                "({d} held, {d} MiB)", .{ s.root, p.pct, p.fs.available / mib, why_stuck, p.held, p.held_bytes / mib });
+            warnLine("store_still_below_floor", "path={f} free_mib={d} floor_pct={d} stuck={s} held={d} held_mib={d}", .{
+                logfmt.q(s.root), p.fs.available / mib, p.pct, left, p.held, p.held_bytes / mib,
+            });
         }
         return;
     }
@@ -339,17 +340,21 @@ fn report(arena: Allocator, s: Store, fp: ?*const FloorPass) void {
     if (shortBy(arena, s.root, s.limits.min_free_pct) != null) return;
     if (!below.swap(false, .acq_rel)) return;
     const fs = fsOf(arena, s.root);
-    say(arena, .info, "native: the store's filesystem ({s}) is back above its floor of {d}%: {d} MiB free", .{
+    say(arena, "native: the store's filesystem ({s}) is back above its floor of {d}%: {d} MiB free", .{
         s.root, s.limits.min_free_pct, if (fs) |f| f.available / mib else 0,
     });
 }
 
-fn say(arena: Allocator, comptime level: std.log.Level, comptime fmt: []const u8, args: anytype) void {
+/// A warning in the runner's format (`logfmt`), and in `test_log` as it is logged.
+fn warnLine(comptime kind: []const u8, comptime fmt: []const u8, args: anytype) void {
+    logfmt.warn(kind, fmt, args);
+    if (builtin.is_test) if (test_log) |w| logfmt.line(&w.writer, .warn, kind, fmt, args) catch return;
+}
+
+/// An info line, and in `test_log` too.
+fn say(arena: Allocator, comptime fmt: []const u8, args: anytype) void {
     const line = std.fmt.allocPrint(arena, fmt, args) catch return;
-    switch (level) {
-        .warn => std.log.warn("{s}", .{line}),
-        else => std.log.info("{s}", .{line}),
-    }
+    std.log.info("{s}", .{line});
     if (builtin.is_test) if (test_log) |w| w.writer.print("{s}\n", .{line}) catch return;
 }
 
@@ -1025,7 +1030,7 @@ fn evictEntry(arena: Allocator, io: std.Io, root: []const u8, e: Entry, synced: 
     }
     if (moved != .SUCCESS) return false;
     for ([_]linux.fd_t{ from, area }) |d| if (test_sync_fails or linux.errno(linux.fsync(d)) != .SUCCESS) {
-        std.log.warn("native: cannot sync a directory of {s}; what went from there stays until it can be", .{root});
+        logfmt.warn("evict_sync_failed", "path={f} what=directory", .{logfmt.q(root)});
         synced.* = false;
     };
     _ = linux.unlinkat(from, lock_name, 0);
@@ -1072,7 +1077,7 @@ fn syncDead(arena: Allocator, io: std.Io, root: []const u8) bool {
             if (test_sync_ms > 0) io.sleep(.fromMilliseconds(test_sync_ms), .awake) catch {};
             test_syncs += 1;
             if (!test_sync_fails and linux.errno(linux.syncfs(dir.handle)) == .SUCCESS) return true;
-            std.log.warn("native: cannot sync {s}; what is dead there stays until it can be", .{dir_path});
+            logfmt.warn("evict_sync_failed", "path={f} what=dead", .{logfmt.q(dir_path)});
             return false;
         }
     }
@@ -1137,7 +1142,7 @@ fn removeDead(arena: Allocator, io: std.Io, root: []const u8, name: []const u8, 
             .gone => {},
             .spent => return false,
             .stuck => {
-                std.log.warn("native: cannot remove {s}; it stays, and eviction goes on", .{p});
+                logfmt.warn("evict_not_removed", "path={f}", .{logfmt.q(p)});
                 Stuck.add(io, p, retry_ms);
             },
         }
@@ -1193,7 +1198,7 @@ fn removeSome(arena: Allocator, path: []const u8, io: std.Io, budget: *Budget) R
                 if (held > 2) _ = cutUp(io, chain[held - 2], &names[held - 1], chain[0]);
                 return .spent;
             }
-            std.log.warn("native: cannot remove all of {s}: {t}", .{ path, e });
+            logfmt.warn("evict_not_removed", "path={f} err={t}", .{ logfmt.q(path), e });
             return .stuck;
         };
         if (down) |n| {
@@ -1784,15 +1789,16 @@ test "native eviction: going under the floor is said once, with what went and wh
     try testing.expect(!f.there(old) and f.there(held.dir));
     const first = log.written();
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, "\n"));
-    try testing.expect(std.mem.indexOf(u8, first, "has 1024 MiB free, under its floor of 10% (10240 MiB)") != null);
-    try testing.expect(std.mem.indexOf(u8, first, "and 1 entries (0 MiB)") != null);
-    try testing.expect(std.mem.indexOf(u8, first, "of the 9216 MiB short; 1 held by running jobs") != null);
+    try testing.expect(std.mem.startsWith(u8, first, "warn: kind=store_below_floor path="));
+    try testing.expect(std.mem.indexOf(u8, first, " free_mib=1024 floor_pct=10 floor_mib=10240 ") != null);
+    try testing.expect(std.mem.indexOf(u8, first, " evicted_entries=1 evicted_entry_mib=0 ") != null);
+    try testing.expect(std.mem.indexOf(u8, first, " short_mib=9216 held=1 ") != null);
     // Still under it, with only the held volume left: said once that nothing more can go.
     run(f.s, io);
     run(f.s, io);
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, log.written(), "\n"));
-    try testing.expect(std.mem.indexOf(u8, log.written(), "is still under its floor of 10% with 1024 MiB free; nothing could be freed: " ++
-        "what is left of the store is held by running jobs (1 held") != null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "warn: kind=store_still_below_floor path=") != null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), " free_mib=1024 floor_pct=10 stuck=held held=1 ") != null);
     // Room again: said once.
     test_fs = .{ .total = 100 * gib, .available = 50 * gib, .fs_type = 0 };
     run(f.s, io);
@@ -1803,7 +1809,7 @@ test "native eviction: going under the floor is said once, with what went and wh
     test_fs = .{ .total = 100 * gib, .available = gib, .fs_type = 0 };
     run(f.s, io);
     try testing.expectEqual(@as(usize, 4), std.mem.count(u8, log.written(), "\n"));
-    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, log.written(), "under its floor of 10% (10240 MiB)"));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, log.written(), "warn: kind=store_below_floor "));
 }
 
 test "native eviction: the runner's writes into the store look at the floor between jobs' ends" {

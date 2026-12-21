@@ -35,6 +35,7 @@
 //! Metadata Docker records but a Docker action never uses (`EXPOSE`, `VOLUME`, `STOPSIGNAL`, `HEALTHCHECK`, `MAINTAINER`) is accepted and ignored.
 
 const std = @import("std");
+const logfmt = @import("../logfmt.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const images = @import("images.zig");
@@ -1870,7 +1871,7 @@ fn discard(io: std.Io, upper: []const u8) void {
     std.Io.Dir.cwd().deleteTree(io, upper) catch |e| if (e == error.Canceled)
         io.recancel()
     else
-        std.log.warn("native: cannot remove a failed step's layer {s}: {s}", .{ upper, @errorName(e) });
+        logfmt.warn("build_layer_not_removed", "path={f} err={t}", .{ logfmt.q(upper), e });
 }
 
 /// Places a `COPY`'s sources in a new layer as Docker places them: a directory's contents (not

@@ -13,6 +13,7 @@
 //! it is made so. What the workflow sees of it (the `github` context, in expressions) is not
 //! changed, nor is `GITHUB_SERVER_URL`.
 const std = @import("std");
+const logfmt = @import("../logfmt.zig");
 const net = @import("../native/net.zig");
 const job_mod = @import("../job.zig");
 
@@ -82,8 +83,8 @@ pub fn allow(arena: Allocator, io: std.Io, subnet: net.Subnet, url: []const u8) 
             if (net.Socket.open()) |opened| {
                 var sock = opened;
                 defer sock.close();
-                sock.ensureBridge(subnet) catch |e| std.log.warn("gitea: bridge: {s}", .{@errorName(e)});
-            } else |e| std.log.warn("gitea: bridge: {s}", .{@errorName(e)});
+                sock.ensureBridge(subnet) catch |e| logfmt.warn("gitea_bridge_failed", "err={t}", .{e});
+            } else |e| logfmt.warn("gitea_bridge_failed", "err={t} what=socket", .{e});
             startForward(io, subnet.gateway(), t.port);
         }
     }
@@ -101,7 +102,7 @@ fn startForward(io: std.Io, gateway: [4]u8, port: u16) void {
     for (forwarded[0..forwarded_len]) |p| if (p == port) return;
     if (forwarded_len == forwarded.len) return;
     const th = std.Thread.spawn(.{}, forward, .{ io, gateway, port }) catch |e| {
-        std.log.warn("gitea: no forwarder for port {d}: {s}", .{ port, @errorName(e) });
+        logfmt.warn("gitea_forwarder_not_started", "port={d} err={t}", .{ port, e });
         return;
     };
     th.detach();

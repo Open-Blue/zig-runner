@@ -23,6 +23,7 @@
 const Store = @This();
 
 const std = @import("std");
+const logfmt = @import("../logfmt.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 
@@ -172,7 +173,7 @@ pub const Prepare = struct {
 /// logging why (`secure` returns the reason, for the probe to give it).
 pub fn prepare(arena: Allocator, io: std.Io, root: []const u8, how: Prepare) !void {
     if (try secure(arena, io, root, how)) |why| {
-        std.log.err("native: {s}", .{why});
+        logfmt.err("store_unsafe", "path={f} why={f}", .{ logfmt.q(root), logfmt.q(why) });
         return error.StoreUnsafe;
     }
 }
@@ -704,7 +705,7 @@ pub fn checkOncePerBoot(s: Store, arena: Allocator, io: std.Io) void {
         const full = join(a, layers, e.name) catch return;
         // Out of memory ends the check, unmarked: the next job does it. It said nothing of the tree.
         if (s.treeAsCounted(a, io, full) catch return) continue;
-        std.log.warn("native: layer {s}'s tree is not what was published; evicted", .{e.name});
+        logfmt.warn("store_layer_tree_changed", "layer={f} evicted=true", .{logfmt.q(e.name)});
         _ = s.evict(a, io, e.name);
     }
 
@@ -716,7 +717,7 @@ pub fn checkOncePerBoot(s: Store, arena: Allocator, io: std.Io) void {
     cwd.rename(tmp, cwd, mark, io) catch |e| {
         // It returns nothing: a cancel is re-armed for what runs next, and not said.
         if (e == error.Canceled) return io.recancel();
-        std.log.warn("native: cannot mark {s}, so the next job checks it again: {s}", .{ mark, @errorName(e) });
+        logfmt.warn("store_check_not_marked", "path={f} err={t}", .{ logfmt.q(mark), e });
     };
 }
 
@@ -849,7 +850,7 @@ fn publishStaged(
     errdefer {
         if (lock) |l| l.close(io);
         const back = !moved or if (cwd.rename(fs_tmp, cwd, upper, io)) true else |e| no: {
-            std.log.warn("native: cannot put {s} back from {s}: {s}", .{ upper, fs_tmp, @errorName(e) });
+            logfmt.warn("store_upper_not_restored", "path={f} from={f} err={t}", .{ logfmt.q(upper), logfmt.q(fs_tmp), e });
             break :no false;
         };
         if (back) removeTree(arena, io, tmp);
@@ -871,7 +872,7 @@ fn publishStaged(
         .data = rec.components,
     }) catch |e| {
         if (e == error.Canceled) return e;
-        std.log.warn("native: a layer's key components cannot be written: {s}", .{@errorName(e)});
+        logfmt.warn("store_key_components_not_written", "err={t}", .{e});
     };
     lock = try cwd.createFile(io, try join(arena, tmp, "lock"), .{});
     if (!flock(lock.?, lock_sh)) return error.Locked;
@@ -1009,7 +1010,7 @@ fn noteRenamed(s: Store, arena: Allocator, key: Key, pending: bool) void {
     if (pending) l.pending = key;
     l.renamed(arena, key) catch {
         // Not tracked, so it could not be evicted if a sync fails: nothing more is published.
-        std.log.warn("native: out of memory noting a published layer; the job publishes no more", .{});
+        logfmt.warn("store_publish_stopped", "err=OutOfMemory detail={f}", .{logfmt.q("noting a published layer; the job publishes no more")});
         l.failed = true;
     };
 }
@@ -1043,7 +1044,7 @@ fn syncDisk(s: Store, lock: std.Io.File) !void {
 /// retried: a failed `fsync` or `syncfs` reports the error once and may have dropped the data it
 /// could not write, so a second call on the same descriptor succeeding proves nothing.
 fn syncError(what: []const u8, e: linux.E) error{Sync} {
-    std.log.warn("native: {s} failed ({t}); the layer is not published, and none will be by this job", .{ what, e });
+    logfmt.warn("store_sync_failed", "what={f} err={t} published=false", .{ logfmt.q(what), e });
     return error.Sync;
 }
 
@@ -1282,7 +1283,7 @@ pub fn detach(s: Store, arena: Allocator) ?Store {
 pub fn syncLayersBatch(s: Store, arena: Allocator, logs: []const *SyncLog) void {
     const p = join(arena, s.root, "layers") catch return markAll(logs);
     const opened: ?linux.fd_t = if (builtin.is_test and test_dir_fd != null) null else openRoot(arena, p) catch |e| {
-        std.log.warn("native: cannot open {s} to sync it ({s}); the layers just published are in doubt", .{ p, @errorName(e) });
+        logfmt.warn("store_layers_sync_failed", "path={f} what=open err={t}", .{ logfmt.q(p), e });
         return markAll(logs);
     };
     defer if (opened) |f| {
@@ -1294,7 +1295,7 @@ pub fn syncLayersBatch(s: Store, arena: Allocator, logs: []const *SyncLog) void 
         for (logs) |l| l.since.clearRetainingCapacity();
         return;
     }
-    std.log.warn("native: cannot sync {s} ({t}); the layers just published are in doubt", .{ p, e });
+    logfmt.warn("store_layers_sync_failed", "path={f} what=syncfs err={t}", .{ logfmt.q(p), e });
     markAll(logs);
 }
 
@@ -1305,7 +1306,7 @@ fn markAll(logs: []const *SyncLog) void {
 pub fn syncLayers(s: Store, arena: Allocator) void {
     const p = join(arena, s.root, "layers") catch return;
     const fd = openRoot(arena, p) catch |e| {
-        std.log.warn("native: cannot open {s} to sync it ({s}); the layers just published are in doubt", .{ p, @errorName(e) });
+        logfmt.warn("store_layers_sync_failed", "path={f} what=open err={t}", .{ logfmt.q(p), e });
         if (s.sync_log) |l| l.failed = true;
         return;
     };
@@ -1321,7 +1322,7 @@ fn syncLayersDir(s: Store, fd: linux.fd_t, p: []const u8) void {
         if (s.sync_log) |l| l.since.clearRetainingCapacity();
         return;
     }
-    std.log.warn("native: cannot sync {s} ({t}); the layers just published are in doubt", .{ p, e });
+    logfmt.warn("store_layers_sync_failed", "path={f} what=syncfs err={t}", .{ logfmt.q(p), e });
     if (s.sync_log) |l| l.failed = true;
 }
 
@@ -1395,7 +1396,7 @@ fn settleFailed(s: Store, arena: Allocator, io: std.Io, key: Key, e: anyerror) e
     l.failed = true;
     l.settle_failed = true;
     s.poison(arena, io, key);
-    if (e != error.Sync) std.log.warn("native: cannot make a published layer durable: {s}; it is refused from now on, and the job's layers since the last good sync are evicted", .{@errorName(e)});
+    if (e != error.Sync) logfmt.warn("store_layer_not_durable", "layer={s} err={t} refused=true", .{ &hex(key), e });
     return error.Sync;
 }
 
@@ -1568,7 +1569,7 @@ pub const end_batch = struct {
         const after = phases.now();
         _ = syncs.fetchAdd(1, .monotonic);
         if (e != .SUCCESS) {
-            std.log.warn("native: syncfs for {d} jobs' last layers failed ({t}); each is refused, and those jobs' layers since their last good sync are evicted", .{ n, e });
+            logfmt.warn("store_batch_sync_failed", "jobs={d} err={t} refused=true", .{ n, e });
         } else std.log.info("native: one syncfs made {d} jobs' last layers durable: {d} ms", .{ n, (after -| t) / std.time.ns_per_ms });
         mu.lockUncancelable(io);
         if (e != .SUCCESS) failed_ns = after;
@@ -1595,7 +1596,7 @@ fn poison(s: Store, arena: Allocator, io: std.Io, key: Key) void {
     const bad = join(arena, dir, "meta.bad") catch return;
     cwd.rename(meta, cwd, bad, io) catch |e| {
         if (e == error.FileNotFound) return;
-        cwd.deleteFile(io, meta) catch |e2| std.log.warn("native: cannot poison layer {s} ({t}, {t}); it is refused all the same (its job is the only one that may read it) and evicted when the disk allows", .{ &hex(key), e, e2 });
+        cwd.deleteFile(io, meta) catch |e2| logfmt.warn("store_layer_not_poisoned", "layer={s} rename_err={t} delete_err={t} refused=true", .{ &hex(key), e, e2 });
     };
 }
 
@@ -1621,7 +1622,7 @@ fn settle(s: Store, arena: Allocator, io: std.Io, key: Key, synced: bool) !void 
     m.bytes = try treeBytes(arena, io, try join(arena, dir, "fs"));
     m.pending = null;
     const new = try join(arena, dir, "meta.new");
-    errdefer cwd.deleteFile(io, new) catch |e| std.log.warn("native: cannot remove {s}: {t}", .{ new, e });
+    errdefer cwd.deleteFile(io, new) catch |e| logfmt.warn("store_file_not_removed", "path={f} err={t}", .{ logfmt.q(new), e });
     const f = try cwd.createFile(io, new, .{});
     defer f.close(io);
     try f.writeStreamingAll(io, try m.write(arena));
@@ -1651,10 +1652,7 @@ pub fn dropUnsynced(s: Store, arena: Allocator, io: std.Io) void {
     for (l.since.items) |name| if (!s.evict(arena, io, name)) {
         held += 1;
     };
-    std.log.warn("native: {d} layers renamed since the last good sync were evicted after a failed sync ({d} held by other jobs stay)", .{
-        l.since.items.len - held,
-        held,
-    });
+    logfmt.warn("store_layers_evicted_after_failed_sync", "evicted={d} held={d}", .{ l.since.items.len - held, held });
     l.since.clearRetainingCapacity();
 }
 
@@ -2002,7 +2000,7 @@ pub fn removeTree(arena: Allocator, io: std.Io, p: []const u8) void {
         chmodDirs(arena, io, p);
         cwd.deleteTree(io, p) catch |e| {
             if (e == error.Canceled) return io.recancel();
-            std.log.warn("native: cannot remove {s}: {s}", .{ p, @errorName(e) });
+            logfmt.warn("store_file_not_removed", "path={f} err={t}", .{ logfmt.q(p), e });
         };
     };
 }
@@ -2170,11 +2168,13 @@ fn leave(arena: Allocator, root: linux.fd_t, done: []const Entered) void {
     while (i > 0) {
         i -= 1;
         const fd = if (done[i].rel.len == 0) root else openRel(arena, root, done[i].rel) catch |e| {
-            std.log.warn("native: cannot open {s} to restore its mode {o}: {s}", .{ done[i].rel, done[i].mode, @errorName(e) });
+            logfmt.warn("store_mode_not_restored", "path={f} mode={o} what=open err={t}", .{ logfmt.q(done[i].rel), done[i].mode, e });
             continue;
         };
         const rc = linux.fchmod(fd, done[i].mode);
-        if (linux.errno(rc) != .SUCCESS) std.log.warn("native: cannot restore the mode {o} of {s}: {t}", .{ done[i].mode, done[i].rel, linux.errno(rc) });
+        if (linux.errno(rc) != .SUCCESS) logfmt.warn("store_mode_not_restored", "path={f} mode={o} what=fchmod err={t}", .{
+            logfmt.q(done[i].rel), done[i].mode, linux.errno(rc),
+        });
         if (fd != root) _ = linux.close(fd);
     }
 }
@@ -2990,7 +2990,7 @@ fn copyInto(arena: Allocator, io: std.Io, upper: linux.fd_t, n: Node, into: linu
     io.random(&raw);
     const tmp = try std.fmt.allocPrintSentinel(arena, ".publish-{s}", .{&std.fmt.bytesToHex(raw, .lower)}, 0);
     errdefer removeAt(arena, io, into, tmp, 0) catch |e|
-        std.log.warn("native: cannot remove {s}: {s}", .{ tmp, @errorName(e) });
+        logfmt.warn("store_file_not_removed", "path={f} err={t}", .{ logfmt.q(tmp), e });
     try copyEntry(arena, io, upper, n, into, tmp, 0);
     if (linux.errno(linux.syncfs(into)) != .SUCCESS) return error.Sync;
     switch (linux.errno(linux.renameat2(into, tmp, into, n.name, .{ .NOREPLACE = true }))) {

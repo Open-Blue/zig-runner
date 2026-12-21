@@ -4,6 +4,7 @@
 //! queued answers as an instance without it does: 404 with a Connect error. As `github/testserver`,
 //! it is real connections, so the client's headers and deadlines are tested as they go out.
 const std = @import("std");
+const logfmt = @import("../logfmt.zig");
 const Io = std.Io;
 
 const gpa = std.testing.allocator;
@@ -56,8 +57,8 @@ pub const Server = struct {
         if (connect(s.port)) |conn| {
             var wb: [64]u8 = undefined;
             var w = conn.writer(io, &wb);
-            w.interface.writeAll("GET /quit HTTP/1.1\r\nHost: x\r\n\r\n") catch |e| std.log.warn("testserver: {s}", .{@errorName(e)});
-            w.interface.flush() catch |e| std.log.warn("testserver: {s}", .{@errorName(e)});
+            w.interface.writeAll("GET /quit HTTP/1.1\r\nHost: x\r\n\r\n") catch |e| logfmt.warn("testserver", "err={t}", .{e});
+            w.interface.flush() catch |e| logfmt.warn("testserver", "err={t}", .{e});
             conn.close(io);
         } else |_| {}
         s.thread.join();

@@ -10,6 +10,7 @@
 //! never what is in it. A few at most (`max_versions`): each costs a download at startup, a seed
 //! build per engine and about 60 MB in every Zig job's global cache.
 const std = @import("std");
+const logfmt = @import("logfmt.zig");
 const Sha256 = @import("sha256.zig").Sha256;
 const builtin = @import("builtin");
 const config = @import("config.zig");
@@ -46,14 +47,14 @@ pub fn versions(arena: std.mem.Allocator, list: []const u8) ![]const []const u8 
     while (it.next()) |item| {
         const v = std.mem.trim(u8, item, " ");
         if (!config.validZigVersion(v)) {
-            std.log.warn("Zig seed: {s} is not a Zig version, left out", .{v});
+            logfmt.warn("zig_seed", "what=skipped version={f} why=not_a_version", .{logfmt.q(v)});
             continue;
         }
         for (out.items) |seen| {
             if (std.mem.eql(u8, seen, v)) break;
         } else {
             if (out.items.len == max_versions) {
-                std.log.warn("Zig seed: at most {d} versions, {s} left out", .{ max_versions, v });
+                logfmt.warn("zig_seed", "what=skipped version={f} why=too_many max={d}", .{ logfmt.q(v), max_versions });
                 continue;
             }
             try out.append(arena, v);
@@ -148,22 +149,19 @@ pub fn resolve(
         download(tmp.allocator(), io, url, &digests) catch |e| {
             // A cancel says nothing of the release: it is returned, not recorded as unverified.
             if (e == error.Canceled) return error.Canceled;
-            std.log.warn("Zig seed: {s} not seeded, {s}: {s}", .{ v, url, @errorName(e) });
+            logfmt.warn("zig_seed", "what=not_seeded version={f} url={f} err={t}", .{ logfmt.q(v), logfmt.q(url), e });
             try unverified.append(arena, v);
             continue;
         };
         const sig_url = try std.mem.concat(tmp.allocator(), u8, &.{ url, ".minisig" });
         const sig = downloadSmall(tmp.allocator(), io, sig_url) catch |e| {
             if (e == error.Canceled) return error.Canceled;
-            std.log.warn("Zig seed: {s} not seeded, {s}: {s}", .{ v, sig_url, @errorName(e) });
+            logfmt.warn("zig_seed", "what=not_seeded version={f} url={f} err={t}", .{ logfmt.q(v), logfmt.q(sig_url), e });
             try unverified.append(arena, v);
             continue;
         };
         const seed = checkDigests(arena, pk, v, digests.final(), sig) catch |e| {
-            std.log.err(
-                "Zig seed: {s} not seeded, its signature does not verify: {s}",
-                .{ v, @errorName(e) },
-            );
+            logfmt.err("zig_seed", "what=signature_bad version={f} err={t}", .{ logfmt.q(v), e });
             try unverified.append(arena, v);
             continue;
         };

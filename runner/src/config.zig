@@ -2,6 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const zig_release = @import("zig_release.zig");
+const logfmt = @import("logfmt.zig");
 const pg = @import("pg.zig");
 const admission = @import("admission.zig");
 const trust = @import("trust.zig");
@@ -579,13 +580,16 @@ pub const Config = struct {
         // A window is a pause in every job's end, while it waits for jobs that may not come: a day's
         // worth of it is a typo, not a setting.
         if (c.native_settle_window_ms > NativeBackend.max_settle_window_ms) {
-            std.log.warn("config: RUNNER_NATIVE_SETTLE_WINDOW_MS={d} is over the most allowed, {d}; using {d}", .{ c.native_settle_window_ms, NativeBackend.max_settle_window_ms, NativeBackend.max_settle_window_ms });
+            logfmt.warn("config", "setting=RUNNER_NATIVE_SETTLE_WINDOW_MS value={d} max={d} using={d} detail=\"over the most allowed\"", .{
+                c.native_settle_window_ms, NativeBackend.max_settle_window_ms, NativeBackend.max_settle_window_ms,
+            });
             c.native_settle_window_ms = NativeBackend.max_settle_window_ms;
         }
         // The runner runs with it, as with every unsafe setting (`Unsafe`); `--check` fails on it.
         if (native_memory_stall.unsafe(c.native_memory_stall_secs, c.native_memory_stall_pct))
-            std.log.warn("config: " ++ memory_stall_unsafe_why ++ " (RUNNER_NATIVE_MEMORY_STALL_SECS={d}, " ++
-                "_PCT={d})", .{ c.native_memory_stall_secs, c.native_memory_stall_pct });
+            logfmt.warn("config", "setting=RUNNER_NATIVE_MEMORY_STALL_SECS value={d} pct={d} unsafe=true detail={f}", .{
+                c.native_memory_stall_secs, c.native_memory_stall_pct, logfmt.q(memory_stall_unsafe_why),
+            });
         if (c.native_cgroup.len > 0 and !std.mem.eql(u8, c.native_cgroup, "self") and
             !std.mem.eql(u8, c.native_cgroup, "none") and !native_cgroup.within(c.native_cgroup))
             return error.InvalidNativeCgroup;
@@ -989,33 +993,45 @@ pub const Config = struct {
     /// natively without its operator knowing (`error.DaggerRemoved`, `explain`).
     fn daggerSetting(name: []const u8, val: []const u8, native: []const u8) error{DaggerRemoved}!void {
         if (!std.mem.eql(u8, val, native)) return error.DaggerRemoved;
-        std.log.warn("config: {s}={s} is how every runner runs now that the Dagger backend is " ++
-            "gone; the setting can be removed", .{ name, val });
+        daggerDefault(name, val);
     }
 
     /// `RUNNER_DAGGER_NESTING`: off is taken, with a warning to remove it; on is refused, as there
     /// is no engine for a step's `dagger call` (`daggerSetting`).
     fn daggerNesting(name: []const u8, val: []const u8) error{ DaggerRemoved, InvalidBool }!void {
         if (try boolean(val)) return error.DaggerRemoved;
-        std.log.warn("config: {s}={s} is how every runner runs now that the Dagger backend is " ++
-            "gone; the setting can be removed", .{ name, val });
+        daggerDefault(name, val);
+    }
+
+    fn daggerDefault(name: []const u8, val: []const u8) void {
+        logfmt.warn("config", "setting={f} value={f} detail={f}", .{
+            logfmt.q(name),
+            logfmt.q(val),
+            logfmt.q("how every runner runs now that the Dagger backend is gone; the setting can be removed"),
+        });
     }
 
     /// A setting only the Dagger backend read (its engine, its output keys, the admission gate's
     /// hold on the engine's memory): ignored, with a warning to remove it, as it changes nothing
     /// a native runner does (unlike `daggerSetting`'s, which would change what runs).
     fn daggerIgnored(name: []const u8, val: []const u8) void {
-        std.log.warn("config: {s}={s} was a setting of the Dagger backend, which is gone; it is " ++
-            "ignored and can be removed", .{ name, val });
+        logfmt.warn("config", "setting={f} value={f} ignored=true detail={f}", .{
+            logfmt.q(name),
+            logfmt.q(val),
+            logfmt.q("a setting of the Dagger backend, which is gone; it can be removed"),
+        });
     }
 
     /// `RUNNER_MEM_PER_JOB_MB`: what the memory gate reserved for a job on the Dagger backend's
     /// engine. Every job is native, and reserves `RUNNER_NATIVE_MEM_PER_JOB_MB` (#732): ignored,
     /// with a warning that says which setting does it now.
     fn memPerJobIgnored(name: []const u8, val: []const u8) void {
-        std.log.warn("config: {s}={s} was the memory gate's reservation for a job on the Dagger " ++
-            "backend, which is gone; it is ignored and can be removed. A job reserves " ++
-            "RUNNER_NATIVE_MEM_PER_JOB_MB (--native-mem-per-job-mb) until it is learned", .{ name, val });
+        logfmt.warn("config", "setting={f} value={f} ignored=true detail={f}", .{
+            logfmt.q(name),
+            logfmt.q(val),
+            logfmt.q("the memory gate's reservation for a job on the Dagger backend, which is gone; it can be " ++
+                "removed. A job reserves RUNNER_NATIVE_MEM_PER_JOB_MB (--native-mem-per-job-mb) until it is learned"),
+        });
     }
 
     fn minFree(s: []const u8) error{InvalidNativeMinFree}!u8 {

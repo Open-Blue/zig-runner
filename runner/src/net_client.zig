@@ -10,6 +10,7 @@
 //! its line is written when the body ends or the stream is closed. A request body that does not fit
 //! in memory is written as it is sent (`Options.upload`, the same queue the other way).
 const std = @import("std");
+const logfmt = @import("logfmt.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const http = @import("github/http.zig");
@@ -415,7 +416,7 @@ const Live = struct {
         var msg: [256]u8 = undefined;
         const rc = zr_net_call_start(c, &spec, &handle, &fd, &msg, msg.len);
         if (rc != 0) {
-            std.log.warn("net: {s}", .{std.mem.sliceTo(&msg, 0)});
+            logfmt.warn("net_request_not_started", "err={t} detail={f}", .{ errorOf(rc), logfmt.q(std.mem.sliceTo(&msg, 0)) });
             return errorOf(rc);
         }
         return .{ .io = io, .call = handle.?, .done = .{ .handle = fd, .flags = .{ .nonblocking = false } }, .own = if (opts.roots_pem.len > 0) c else null };
@@ -461,7 +462,7 @@ const Live = struct {
             // A writer that was cancelled failed for the caller's cancel, not the body's: it is
             // the call's error as it is, and no warning.
             if (e == error.Canceled) return error.Canceled;
-            std.log.warn("net: the request body could not be written: {t}", .{e});
+            logfmt.warn("net_request_body_failed", "err={t}", .{e});
             return error.UploadFailed;
         };
         u.interface.flush() catch {
@@ -484,7 +485,9 @@ const Live = struct {
             var url_buf: [300]u8 = undefined;
             // A cancel is the caller's, not the request's failure: no warning for it.
             if (errorOf(info_.@"error") != error.Canceled)
-                std.log.warn("net: {s} {s}: {s}", .{ method, request_log.urlForLog(&url_buf, url), m[0..n] });
+                logfmt.warn("net_request_failed", "method={f} url={f} err={t} detail={f}", .{
+                    logfmt.q(method), logfmt.q(request_log.urlForLog(&url_buf, url)), errorOf(info_.@"error"), logfmt.q(m[0..n]),
+                });
             if (probe.opts.why) |w| {
                 w.len = @min(n, w.buf.len);
                 @memcpy(w.buf[0..w.len], m[0..w.len]);
@@ -641,7 +644,9 @@ pub const Stream = struct {
                     // with no warning.
                     if (e != error.Canceled) {
                         var url_buf: [300]u8 = undefined;
-                        std.log.warn("net: {s}: {s}", .{ request_log.urlForLog(&url_buf, s.probe.opts.url), std.mem.sliceTo(&msg, 0) });
+                        logfmt.warn("net_stream_failed", "url={f} err={t} detail={f}", .{
+                            logfmt.q(request_log.urlForLog(&url_buf, s.probe.opts.url)), e, logfmt.q(std.mem.sliceTo(&msg, 0)),
+                        });
                     }
                     s.log(.{ .err = @errorName(e) });
                     return e;
@@ -896,7 +901,7 @@ pub const Ws = struct {
         var msg: [256]u8 = undefined;
         const rc = zr_net_ws_connect(c, &spec, &handle, &fd, &msg, msg.len);
         if (rc != 0) {
-            std.log.warn("net: {s}", .{std.mem.sliceTo(&msg, 0)});
+            logfmt.warn("websocket_not_connected", "err={t} detail={f}", .{ errorOf(rc), logfmt.q(std.mem.sliceTo(&msg, 0)) });
             return errorOf(rc);
         }
         var w: Ws = .{
@@ -925,7 +930,9 @@ pub const Ws = struct {
         if (info.@"error" != 0) {
             var url_buf: [300]u8 = undefined;
             if (errorOf(info.@"error") != error.Canceled)
-                std.log.warn("net: GET {s}: {s}", .{ request_log.urlForLog(&url_buf, opts.url), w.message(&msg) });
+                logfmt.warn("websocket_not_connected", "url={f} err={t} detail={f}", .{
+                    logfmt.q(request_log.urlForLog(&url_buf, opts.url)), errorOf(info.@"error"), logfmt.q(w.message(&msg)),
+                });
             return errorOf(info.@"error");
         }
         probe.status = info.status;
@@ -959,7 +966,8 @@ pub const Ws = struct {
             std.log.info("net: websocket: {s}", .{w.message(&msg)});
             return error.WebSocketClosed;
         }
-        if (errorOf(info.@"error") != error.Canceled) std.log.warn("net: websocket: {s}", .{w.message(&msg)});
+        if (errorOf(info.@"error") != error.Canceled)
+            logfmt.warn("websocket_failed", "err={t} detail={f}", .{ errorOf(info.@"error"), logfmt.q(w.message(&msg)) });
         return errorOf(info.@"error");
     }
 
@@ -977,13 +985,13 @@ pub const Ws = struct {
         // With no task to bound the wait in, it fails as a timed-out one does: it is never unbounded.
         const waited = http.withinStrict(w.io, w.send_wait, sendWaiting, .{ w, kind, data }) catch |e| switch (e) {
             error.Unbounded => {
-                std.log.warn("net: websocket: the queue is full and no task can bound the wait; the send is given up", .{});
+                logfmt.warn("websocket_send_given_up", "why=unbounded detail={f}", .{logfmt.q("the queue is full and no task can bound the wait")});
                 return error.Timeout;
             },
             error.Canceled => return error.Canceled,
         };
         return waited orelse {
-            std.log.warn("net: websocket: the queue stayed full for {d} ms; the peer reads nothing", .{w.send_wait.toMilliseconds()});
+            logfmt.warn("websocket_send_given_up", "why=queue_full waited_ms={d}", .{w.send_wait.toMilliseconds()});
             return error.Timeout;
         };
     }

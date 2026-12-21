@@ -39,6 +39,7 @@
 //! The entry's key, version and ref are written by the runner, beside it.
 
 const std = @import("std");
+const logfmt = @import("../logfmt.zig");
 const linux = std.os.linux;
 const volumes = @import("../native/volumes.zig");
 const net = @import("../native/net.zig");
@@ -456,7 +457,9 @@ pub const Server = struct {
             if (n == 0) break;
             if (at - range.start + n > want) return answerChunk(req, .bad_request);
             f.writePositionalAll(s.io, data[0..n], at) catch |e| {
-                if (disk.isNoRoom(e)) std.log.warn("native: a cache save cannot be written: {s}", .{disk.noRoom(arena_state.allocator(), up.path, e)});
+                if (disk.isNoRoom(e)) logfmt.warn("cache_save_no_room", "err={t} detail={f}", .{
+                    e, logfmt.q(disk.noRoom(arena_state.allocator(), up.path, e)),
+                });
                 return answerChunk(req, .internal_server_error);
             };
             // Into the store: its floor is looked at every so often (`disk.grew`).
@@ -678,7 +681,7 @@ pub fn pick(entries: []const Entry, refs: []const []const u8, keys: []const []co
 fn remove(io: Io, dir: Io.Dir, path: []const u8) void {
     dir.deleteFile(io, path) catch |e| switch (e) {
         error.FileNotFound => {},
-        else => std.log.warn("actions cache: cannot remove {s}: {s}", .{ path, @errorName(e) }),
+        else => logfmt.warn("cache_file_not_removed", "path={f} err={t}", .{ logfmt.q(path), e }),
     };
 }
 

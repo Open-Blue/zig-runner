@@ -18,6 +18,7 @@
 //! lines go to `Options.step_ends`, which the caller writes out with the job's other lines.
 
 const std = @import("std");
+const logfmt = @import("../logfmt.zig");
 const job_steps = @import("../steps.zig");
 const phases = @import("../native/phases.zig");
 const admission = @import("../admission.zig");
@@ -260,7 +261,7 @@ pub const Meter = struct {
                 f.peak_job_scope = f.mem_peak != null and !m.peak.reset;
             }
         }
-        f.write(&m.out.writer) catch |e| std.log.warn("step-end line not kept: {t}", .{e});
+        f.write(&m.out.writer) catch |e| logfmt.warn("step_end_not_kept", "err={t}", .{e});
     }
 };
 
