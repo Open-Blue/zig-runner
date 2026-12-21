@@ -55,7 +55,7 @@ main() {
 		default_actions=self
 		;;
 	forgejo)
-		image=${ZR_FORGE_IMAGE:-data.forgejo.org/forgejo/forgejo@sha256:d05b9e587f02a746784d42c815c486b1d4f138646128f990a841833f513fe088}
+		image=${ZR_FORGE_IMAGE:-data.forgejo.org/forgejo/forgejo@sha256:c0fddfc04075e4198cc8e075fe6a1182984a5a7d5951c3a3c39b7fba2f10fbce}
 		cli=forgejo prefix=FORGEJO
 		default_actions=
 		;;

@@ -4,7 +4,7 @@ zig-runner can serve a Gitea or Forgejo instance instead of GitHub: the same run
 backend, its step cache and its trust rules, for the tasks an instance hands out. This page
 is how to set it up and what a job from an instance sees. Linux only, as everywhere else.
 
-Tested live against Gitea 28.3 and Forgejo 13.0 (register, fetch, run, report, cancel), and the
+Tested live against Gitea 28.3 and Forgejo 16.0 (register, fetch, run, report, cancel), and the
 weekly oracle run compares 79 real tasks from both with what Gitea's own workflow model reads
 ([CI.md](CI.md)).
 
