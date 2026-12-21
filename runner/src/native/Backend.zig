@@ -1511,15 +1511,17 @@ fn jobCgroup(
             }
             // memory.high from what the gate reserves for the job; under memory.max, which stays
             // the hard cap. Only where it can slow a job, not stop it: the job's own swap is 0
-            // here (above), so none is set; a job that asks for swap (`limitSwap`) gets it then.
+            // here (above), so it keeps the one `Job.make` set just under memory.max
+            // (`cgroup.reclaimHigh`); a job that asks for swap (`limitSwap`) gets the gate's then.
             const g = b.gate orelse return;
             const high_opt = g.native(j.dir);
             try b.prioritize(arena, j, g);
             _ = high_opt orelse return;
             g.noHigh(if (b.limits.memory_max) |m| m >> 20 else null);
-            try b.notes.append(arena, "Native steps: no memory.high: with no swap it would " ++
-                "stop a job past it instead of slowing it. memory.max ends one that takes " ++
-                "too much.");
+            try b.notes.append(arena, "Native steps: no memory.high from the memory gate: " ++
+                "with no swap it would stop a job past it instead of slowing it. memory.max ends " ++
+                "one that takes too much; the job's memory.high is just under it, where the " ++
+                "kernel starts to reclaim its page cache.");
             return;
         } else |e| if (e == error.Canceled) return e else try std.fmt.allocPrint(arena, "it could not be made under {s}: {s}", .{
             dir,
@@ -5251,7 +5253,7 @@ fn highForSwap(b: *Backend, j: cgroup.Job, allowance: ?u64) !void {
     const high = j.setHigh(b.arena, b.io, @as(u64, high_mb) << 20) catch |e| {
         // The write may have gone through before the read-back failed: the kernel must not keep
         // a limit the gate has given up.
-        j.clearHigh(b.arena);
+        j.clearHigh(b.arena, b.io);
         g.noHigh(if (b.limits.memory_max) |m| m >> 20 else null);
         try b.notes.append(b.arena, try std.fmt.allocPrint(b.arena, "Native steps: the " ++
             "job's memory.high could not be set ({s}).", .{@errorName(e)}));
@@ -13481,10 +13483,10 @@ test "root runner: an OOM kill takes every process of a step's cgroup, and the j
 /// reclaimed, and a hog that went by it was OOM-killed), and holds it there: every read takes back a page the reads before
 /// reclaimed, and the reader spends its time waiting for memory. Nothing is over the limit for
 /// the OOM killer to end; the file is on disk before (`conv=fsync`), as dirty pages cannot be
-/// reclaimed, and left alone for 3 s: on zr-test2 (Linux 7.0, multi-gen LRU) a `steps` cgroup's
-/// page cache just written or read was not reclaimed at the job's limit, and the step was
-/// OOM-killed after a few dozen `max` events. The anonymous memory stops at 240 MB, whatever the
-/// limit.
+/// reclaimed, and left alone for 3 s. The job is held at its `memory.high`, the reclaim point
+/// under its limit (`cgroup.reclaimHigh`): without it, Linux 7.0 with the multi-gen LRU OOM-killed
+/// the step with page cache left to reclaim in nine runs of ten (#867). The anonymous memory stops
+/// at 240 MB, whatever the limit.
 fn thrashStep(comptime secs: u32) job_mod.Step {
     var step = testStep("command -v python3 >/dev/null || { echo no\"\"-python; exit 0; }\n" ++
         "dd if=/dev/zero of=thrash bs=1M count=96 conv=fsync status=none\nsleep 3\n" ++
@@ -13522,19 +13524,6 @@ const thrash_py =
     \\
 ;
 
-/// A skip, saying why, when the kernel OOM-killed the step before it could stall: on zr-test2
-/// (Linux 7.0, multi-gen LRU) a step reading a file at its job's 256 MB limit was killed after a
-/// few dozen `max` events with 96 MB of clean page cache in its cgroup, in nine runs of ten,
-/// where the same processes in a cgroup by hand, with the limit on their own cgroup, were
-/// reclaimed every time. There is no stall to stop, or to leave alone, on such a kernel: the job
-/// ends as an OOM kill, which it says.
-fn skipKilledEarly(text: []const u8) !void {
-    if (std.mem.indexOf(u8, text, "The job reached its memory limit") == null) return;
-    std.debug.print("native memory stall test skipped: this kernel OOM-killed the step with page " ++
-        "cache left to reclaim, so it never stalled\n", .{});
-    return error.SkipZigTest;
-}
-
 /// The stall's settings for a test: a window of 6 s, well within `thrashStep`'s own end, and a
 /// share of `pct`. On zr-test2 (4 CPUs, Linux 7.0) `thrashStep` spends 16 to 25 % of its time
 /// stalled once its cache is down (still making some progress: below the default, which is for
@@ -13557,9 +13546,11 @@ fn skipNotStalled(text: []const u8) !void {
     return error.SkipZigTest;
 }
 
-// What a real kernel does with a thrash at a tight limit is its own: it may OOM-kill the step
-// (`skipKilledEarly`), stall it too little to stop (`skipNotStalled`), or stall it until the watch
-// stops it. Only the last is judged here, and then by all of it: the line, the kill, the step after.
+// What a real kernel does with a thrash at a tight limit is its own: it may stall it too little to
+// stop (`skipNotStalled`), or stall it until the watch stops it. Only the last is judged here, and
+// then by all of it: the line, the kill, the step after. An OOM kill fails it: the job's
+// `memory.high` under its limit (`cgroup.reclaimHigh`) is there so that page cache left to
+// reclaim is reclaimed, not killed for (#867).
 test "root runner: a step stalled at its job's memory limit is stopped, saying so, and the job goes on" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -13575,7 +13566,6 @@ test "root runner: a step stalled at its job's memory limit is stopped, saying s
     const r = try runNativeJob(arena, cfg, testJob(&.{ thrashStep(60), after }), .root);
     std.debug.print("stalled job:\n{s}\n", .{r.text});
     if (std.mem.indexOf(u8, r.text, "no-python") != null) return error.SkipZigTest;
-    try skipKilledEarly(r.text);
     try skipNotStalled(r.text);
     try expectLines(r.text, &.{
         "The job stalled at its memory limit (256 MB, RUNNER_NATIVE_MEMORY_MAX_MB) for ",
@@ -13613,7 +13603,6 @@ test "root runner: a step that fills its page cache at its memory limit is not s
     fill.name = "fill";
     const filled = try runNativeJob(arena, cfg, testJob(&.{fill}), .root);
     try std.testing.expect(std.mem.indexOf(u8, filled.text, "stalled at its memory limit") == null);
-    try skipKilledEarly(filled.text);
     if (filled.res.steps[0].outcome != .success) std.debug.print("page cache job:\n{s}\n", .{filled.text});
     try std.testing.expectEqual(job_steps.Outcome.success, filled.res.steps[0].outcome);
     try expectLines(filled.text, &.{"filled-its-cache"});
@@ -13621,7 +13610,7 @@ test "root runner: a step that fills its page cache at its memory limit is not s
 }
 
 // Off (RUNNER_NATIVE_MEMORY_STALL_SECS=0) nothing is looked at, whatever the kernel does: the
-// thrash runs to its own end, or the kernel's OOM kill ends it.
+// thrash runs to its own end.
 test "root runner: with the memory watch off, a thrashing step is never stopped for a stall" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -13636,8 +13625,41 @@ test "root runner: with the memory watch off, a thrashing step is never stopped 
     const off = try runNativeJob(arena, cfg, testJob(&.{thrashStep(15)}), .root);
     if (std.mem.indexOf(u8, off.text, "no-python") != null) return error.SkipZigTest;
     try std.testing.expect(std.mem.indexOf(u8, off.text, "stalled at its memory limit") == null);
-    try skipKilledEarly(off.text);
     try expectLines(off.text, &.{"not-stopped"});
+}
+
+test "root runner: a step that fills its page cache past its job's memory limit is not OOM-killed" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    const parent = try testCgroup(arena, &cfg);
+    defer parent.remove(arena);
+    cfg.cgroup.memory_max_mb = 256;
+    // A build writing its artifacts: 4 writers of 200 MB at once, each read back, 8 times over,
+    // 6.4 GB through the 256 MB limit with little anonymous memory. All of it is page cache the
+    // kernel can write back and reclaim, and the step must only slow down. With `memory.max`
+    // alone, Linux 7.0 with the multi-gen LRU OOM-killed such a round in 3 of 8 in a job on
+    // zr-test2, and this test failed 4 runs of 4 (#867); with the job's `memory.high` 16 MiB
+    // under it (`cgroup.reclaimHigh`) it passed 4 of 4. On a kernel that reclaims at `memory.max`
+    // it passes either way.
+    var fill = testStep("for round in 1 2 3 4 5 6 7 8; do\n" ++
+        "  for k in 1 2 3 4; do ( dd if=/dev/zero of=fill$k bs=1M count=200 status=none && " ++
+        "dd if=fill$k of=/dev/null bs=1M status=none ) & done\n" ++
+        "  for k in 1 2 3 4; do wait -n || exit 1; done\n  rm -f fill1 fill2 fill3 fill4\n" ++
+        "done\necho filled\"\"-the-cache");
+    fill.name = "fill";
+    var events = testStep("cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup | sed 's,/steps$,,')\n" ++
+        "echo \"events: $(tr '\\n' ' ' < $cg/memory.events)\"");
+    events.name = "events";
+    events.condition = "always()";
+    const r = try runNativeJob(arena, cfg, testJob(&.{ fill, events }), .root);
+    if (r.res.steps[0].outcome != .success) std.debug.print("page cache job:\n{s}\n", .{r.text});
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "reached its memory limit") == null);
+    try std.testing.expectEqual(job_steps.Outcome.success, r.res.steps[0].outcome);
+    try expectLines(r.text, &.{"filled-the-cache"});
 }
 
 test "root runner: a step's processes, and their children, get oom_score_adj 500 or the env's" {
@@ -13709,10 +13731,19 @@ test "root runner: a native job with no options has memory.swap.max 0 and no mem
     gate.leave(true);
     gate.assigned(admission.jobKey("o/r", "ci.yml", "no swap unless asked"));
     const step = testStep("cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup | sed 's,/steps$,,')\n" ++
-        "echo \"swap=$(cat $cg/memory.swap.max)\"; echo \"high=$(cat $cg/memory.high)\"");
+        "echo \"swap=$(cat $cg/memory.swap.max)\"; echo \"high=$(cat $cg/memory.high)\"; " ++
+        "echo \"job-\"\"max=$(cat $cg/memory.max)\"");
     const r = try runNativeJob(arena, gated, testJob(&.{step}), .root);
     if (!r.res.succeeded) std.debug.print("{s}\n", .{r.text});
-    try expectLines(r.text, &.{ "swap=0", "high=max", "Native steps: no memory.high", "each job's own memory.swap.max is 0 unless" });
+    try expectLines(r.text, &.{ "swap=0", "Native steps: no memory.high from the memory gate", "each job's own memory.swap.max is 0 unless" });
+    // Not the gate's: the one just under memory.max, for the kernel to reclaim page cache at (#867).
+    const max = b: {
+        const key = "job-max=";
+        const at = (std.mem.indexOf(u8, r.text, key) orelse return error.TestUnexpectedResult) + key.len;
+        const end = std.mem.indexOfScalarPos(u8, r.text, at, '\n') orelse r.text.len;
+        break :b try std.fmt.parseInt(u64, std.mem.trim(u8, r.text[at..end], " \r"), 10);
+    };
+    try expectLines(r.text, &.{try std.fmt.allocPrint(arena, "high={d}", .{cgroup.reclaimHigh(max)})});
     try std.testing.expectEqual(@as(?u32, null), slots[0].high_mb);
     _ = gate.ended();
 }
@@ -13777,7 +13808,7 @@ test "root runner: with no swap a job past what the gate reserves is not held th
         "print(\"held\", len(x) >> 20, flush=True); time.sleep(4)' || echo exit=$?");
     const r = try runNativeJob(arena, cfg, testJob(&.{step}), .root);
     if (!r.res.succeeded) std.debug.print("{s}\n", .{r.text});
-    try expectLines(r.text, &.{ "held 1100", "Native steps: no memory.high: with no swap" });
+    try expectLines(r.text, &.{ "held 1100", "Native steps: no memory.high from the memory gate: with no swap" });
     try std.testing.expectEqual(@as(?u32, null), slots[0].high_mb);
     // Seen at what it took, with nothing held down.
     const learned = gate.ended() orelse return error.TestUnexpectedResult;

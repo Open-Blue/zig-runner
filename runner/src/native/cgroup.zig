@@ -694,6 +694,14 @@ fn limitAll(arena: Allocator, io: std.Io, dir: []const u8, limits: Limits) !All 
             all.memory = wanted;
         } else all.kept = true;
     }
+    // The same point under all jobs' `memory.max` as under each job's (`reclaimHigh`), for what
+    // stands there, written or kept: jobs that reach it together have their page cache reclaimed
+    // instead of being OOM-killed at the limit with it (#867). It kills nothing, so it follows the
+    // limit with jobs there too.
+    const high_text = if (all.memory) |m| try std.fmt.allocPrint(arena, "{d}", .{reclaimHigh(m)}) else "max";
+    if (!sameHigh(admission.readCgroupBytes(io, dir, "memory.high"), all.memory)) {
+        if (write(arena, dir, "memory.high", high_text) != .SUCCESS) return error.TotalMemoryLimitFailed;
+    }
     if (all.pids != limits.pids_total) {
         const wanted: ?u64 = if (limits.pids_total) |w| w else null;
         const current = admission.readCgroupBytes(io, dir, "pids.current");
@@ -717,6 +725,13 @@ fn limitAll(arena: Allocator, io: std.Io, dir: []const u8, limits: Limits) !All 
 
 fn numberOrMax(arena: Allocator, n: ?u64) ![]const u8 {
     return if (n) |v| try std.fmt.allocPrint(arena, "{d}", .{v}) else "max";
+}
+
+/// Whether `memory.high` already stands at the reclaim point (`reclaimHigh`) for all jobs'
+/// `memory.max` of `max` (null: no limit, and no `memory.high`).
+fn sameHigh(now: ?u64, max: ?u64) bool {
+    const m = max orelse return now == null;
+    return now == reclaimHigh(m);
 }
 
 /// `memory.max` as the kernel holds `wanted`: rounded down to a page, 64 KiB at the most.
@@ -757,6 +772,30 @@ fn hasJobs(io: std.Io, dir: []const u8) bool {
     return (admission.parseStat(text, "nr_descendants") orelse 0) > 0;
 }
 
+/// A job's `memory.high` when the gate sets none (`Job.setHigh`): 16 MiB under its `memory.max`,
+/// or 1/16 of it under a smaller one, on a page. Past it the kernel reclaims the job's page cache
+/// as the job goes (on its way back to user space), with no OOM kill there, so the job reaches
+/// `memory.max` only with memory that cannot be reclaimed. At `memory.max` alone, Linux 7.0 with
+/// the multi-gen LRU (`/sys/kernel/mm/lru_gen/enabled`) often gave up reclaiming with the cgroup
+/// full of page cache and OOM-killed the step (#867): on zr-test2, in a cgroup by hand at 256 MiB,
+/// writing 600 MB and reading it back was killed in 9 runs of 41, once with 184 MB of clean
+/// inactive file pages, none dirty, at the kill, and 4 writers of 200 MB each in 7 of 16; with
+/// the multi-gen LRU off 0 of 16, and with this `memory.high` 0 of 16. In a job,
+/// `fills its page cache past` failed 4 runs of 4 without it, and passed 4 of 4 with it; at 4 MiB
+/// under the limit it still failed 6 of 6.
+///
+/// No further under: past `memory.high` the kernel delays a job by the square of how far past it
+/// is, against `memory.high`, which is what holds back a job whose memory cannot be reclaimed
+/// (`canSwap`). A hog allocating 800 MB in a 256 MiB job, killed in 0.14 s with no `memory.high`,
+/// was killed in 7 s at 16 MiB under the limit, 63 s at 32 and 380 s at 64. Under a larger limit
+/// the same 16 MiB is a smaller share of it, and delays less (0.2 s at 1/64).
+pub fn reclaimHigh(max: u64) u64 {
+    const page = 4096;
+    return (max - @min(reclaim_margin, max / 16)) / page * page;
+}
+
+const reclaim_margin: u64 = 16 << 20;
+
 /// The job's children where steps and services run, when the kernel can group-kill (`Job.split`).
 const steps_name = "steps";
 const services_name = "services";
@@ -784,6 +823,14 @@ pub const Job = struct {
     pub fn lowerMemory(j: Job, arena: Allocator, bytes: u64) !void {
         const text = try std.fmt.allocPrint(arena, "{d}", .{bytes});
         if (write(arena, j.dir, "memory.max", text) != .SUCCESS) return error.MemoryLimitFailed;
+        try j.reclaimAt(arena, bytes);
+    }
+
+    /// `memory.high` at `reclaimHigh(max)`, the point where the kernel starts to reclaim the
+    /// job's page cache, just under its `memory.max` of `max` bytes.
+    fn reclaimAt(j: Job, arena: Allocator, max: u64) !void {
+        const text = try std.fmt.allocPrint(arena, "{d}", .{reclaimHigh(max)});
+        if (write(arena, j.dir, "memory.high", text) != .SUCCESS) return error.MemoryHighFailed;
     }
 
     /// `cpu.max` for the job, `quota` microseconds of CPU time in each `period`, as Docker sets it
@@ -905,6 +952,9 @@ pub const Job = struct {
         else
             "max";
         if (write(arena, dir, "memory.max", memory) != .SUCCESS) return error.MemoryLimitFailed;
+        // `max` too, for a directory left by a runner that died with another there.
+        if (limits.memory_max) |m| try j.reclaimAt(arena, m) else if (write(arena, dir, "memory.high", "max") != .SUCCESS)
+            return error.MemoryHighFailed;
         const pids = if (limits.pids_max) |p| try std.fmt.allocPrint(arena, "{d}", .{p}) else "max";
         if (write(arena, dir, "pids.max", pids) != .SUCCESS) return error.PidsLimitFailed;
         j = try j.split(arena);
@@ -958,16 +1008,23 @@ pub const Job = struct {
     /// past it the kernel reclaims the job's memory, its page cache first, and then slows its
     /// allocations, so a job that outgrows what it reserved is held back in its own cgroup instead
     /// of taking memory its neighbours were let in against. Nothing is killed there; that is
-    /// `memory.max`'s, the hard cap, above it. Returns what the kernel holds afterwards.
+    /// `memory.max`'s, the hard cap, above it. Never above `reclaimHigh` under the job's
+    /// `memory.max`: an estimate above the limit would leave the job at `memory.max` alone, where
+    /// the kernel may OOM-kill it with its page cache unreclaimed (#867). Returns what the kernel
+    /// holds afterwards.
     pub fn setHigh(j: Job, arena: Allocator, io: std.Io, bytes: u64) !u64 {
-        const text = try std.fmt.allocPrint(arena, "{d}", .{bytes});
+        const capped = if (admission.readCgroupBytes(io, j.dir, "memory.max")) |m| @min(bytes, reclaimHigh(m)) else bytes;
+        const text = try std.fmt.allocPrint(arena, "{d}", .{capped});
         if (write(arena, j.dir, "memory.high", text) != .SUCCESS) return error.MemoryHighFailed;
         return admission.readCgroupBytes(io, j.dir, "memory.high") orelse error.MemoryHighFailed;
     }
 
-    /// Back to no `memory.high` (`max`), for a limit the kernel holds that nothing else knows of.
-    pub fn clearHigh(j: Job, arena: Allocator) void {
-        _ = write(arena, j.dir, "memory.high", "max");
+    /// Back to the `memory.high` the job had before `setHigh` (`reclaimHigh` under its
+    /// `memory.max`, or `max` with none), for a limit the kernel holds that nothing else knows of.
+    pub fn clearHigh(j: Job, arena: Allocator, io: std.Io) void {
+        const max = admission.readCgroupBytes(io, j.dir, "memory.max");
+        const text = if (max) |m| std.fmt.allocPrint(arena, "{d}", .{reclaimHigh(m)}) catch "max" else "max";
+        _ = write(arena, j.dir, "memory.high", text);
     }
 
     /// What the job has used so far.
@@ -1369,7 +1426,7 @@ test "native cgroup: the tightest limit above the parent counts, the parent's ow
 /// `cgroup.stat` says whether jobs have cgroups under it.
 fn writeParent(t: *std.testing.TmpDir, swap: ?[]const u8, jobs: bool) !void {
     const io = std.testing.io;
-    for ([_][]const u8{ "memory.max", "pids.max" }) |f|
+    for ([_][]const u8{ "memory.max", "memory.high", "pids.max" }) |f|
         try t.dir.writeFile(io, .{ .sub_path = f, .data = "max\n\n\n\n\n\n\n\n\n\n\n\n" });
     if (swap) |text| try t.dir.writeFile(io, .{ .sub_path = "memory.swap.max", .data = text });
     try t.dir.writeFile(io, .{
@@ -1378,7 +1435,7 @@ fn writeParent(t: *std.testing.TmpDir, swap: ?[]const u8, jobs: bool) !void {
     });
 }
 
-test "native cgroup: a job container's --memory is written as the job's memory.max" {
+test "native cgroup: a job container's --memory is written as the job's memory.max, and memory.high just under it" {
     const io = std.testing.io;
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -1386,6 +1443,7 @@ test "native cgroup: a job container's --memory is written as the job's memory.m
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeParent(&tmp, null, false);
+    try tmp.dir.writeFile(io, .{ .sub_path = "memory.high", .data = "max\n\n\n\n\n\n\n\n\n\n\n\n" });
     const job: Job = .{ .dir = try tmp.dir.realPathFileAlloc(io, ".", arena) };
     try job.lowerMemory(arena, 128 << 20);
     var buf: [32]u8 = undefined;
@@ -1393,6 +1451,36 @@ test "native cgroup: a job container's --memory is written as the job's memory.m
         "134217728",
         std.mem.trim(u8, try tmp.dir.readFile(io, "memory.max", &buf), "\n\x00"),
     );
+    try std.testing.expectEqualStrings(
+        "125829120",
+        std.mem.trim(u8, try tmp.dir.readFile(io, "memory.high", &buf), "\n\x00"),
+    );
+}
+
+test "native cgroup: the gate's memory.high for a job with swap is capped at the reclaim point under memory.max" {
+    const io = std.testing.io;
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeParent(&tmp, null, false);
+    try tmp.dir.writeFile(io, .{ .sub_path = "memory.max", .data = "536870912\n" });
+    const job: Job = .{ .dir = try tmp.dir.realPathFileAlloc(io, ".", arena) };
+    // 1 GiB of estimate under a 512 MiB limit: 496 MiB.
+    try std.testing.expectEqual(reclaimHigh(512 << 20), try job.setHigh(arena, io, 1 << 30));
+    // Under it, the estimate stands.
+    try std.testing.expectEqual(@as(u64, 256 << 20), try job.setHigh(arena, io, 256 << 20));
+}
+
+test "native cgroup: a job's memory.high for reclaim is 16 MiB under its memory.max, or 1/16 of a small one" {
+    try std.testing.expectEqual(@as(u64, 240 << 20), reclaimHigh(256 << 20));
+    try std.testing.expectEqual(@as(u64, (64 << 30) - (16 << 20)), reclaimHigh(64 << 30));
+    try std.testing.expectEqual(@as(u64, 60 << 20), reclaimHigh(64 << 20));
+    // 5.7 GB, not on a MiB: under it by 16 MiB, rounded down to a page.
+    const odd: u64 = 5_724_000_256;
+    try std.testing.expect(reclaimHigh(odd) % 4096 == 0);
+    try std.testing.expect(odd - reclaimHigh(odd) >= 16 << 20 and odd - reclaimHigh(odd) < (16 << 20) + 4096);
 }
 
 test "native cgroup: every job's start holds all jobs to their limits on the parent" {
@@ -1417,6 +1505,11 @@ test "native cgroup: every job's start holds all jobs to their limits on the par
         "32768",
         std.mem.trim(u8, try tmp.dir.readFile(io, "pids.max", &buf), "\n"),
     );
+    // And the reclaim point under it, as under each job's (#867).
+    try std.testing.expectEqualStrings(
+        "1056964608",
+        std.mem.trim(u8, try tmp.dir.readFile(io, "memory.high", &buf), "\n"),
+    );
     // With it, swap is off unless the operator allows it.
     try writeParent(&tmp, "max\n", false);
     const no_swap = try limitAll(arena, io, dir, limits);
@@ -1438,6 +1531,7 @@ test "native cgroup: every job's start holds all jobs to their limits on the par
     }, 30 * gib));
     try std.testing.expect(off.memory == null and off.pids == null and !off.kept);
     try std.testing.expectEqualStrings("max", (try tmp.dir.readFile(io, "memory.max", &buf))[0..3]);
+    try std.testing.expectEqualStrings("max", (try tmp.dir.readFile(io, "memory.high", &buf))[0..3]);
     // A parent that takes no limit is not one to run jobs under.
     try tmp.dir.deleteFile(io, "memory.max");
     try std.testing.expectError(error.TotalMemoryLimitFailed, limitAll(arena, io, dir, limits));
@@ -1471,6 +1565,8 @@ test "native cgroup: under jobs, all jobs' limits only tighten, and only as far 
         try std.testing.expect(all.kept);
         try std.testing.expectEqual(@as(?u64, 2 * gib), all.memory);
         try std.testing.expectEqualStrings(theirs, try tmp.dir.readFile(io, "memory.max", &buf));
+        // The reclaim point follows the limit that stands: it kills nothing.
+        try std.testing.expectEqual(@as(?u64, reclaimHigh(2 * gib)), admission.readCgroupBytes(io, dir, "memory.high"));
     }
     // The same limits, rounded down to a page by the kernel, are no difference.
     try tmp.dir.writeFile(io, .{ .sub_path = "memory.max", .data = "2147434496\n" });
@@ -1526,6 +1622,8 @@ test "native cgroup: the steps' cgroup kills as a group, the services' does not,
     // Only the job's own limits, which both children count towards.
     const held = admission.readCgroupBytes(io, job.dir, "memory.max");
     try std.testing.expectEqual(@as(?u64, 1 << 30), held);
+    // And the point under it where the kernel starts to reclaim the job's page cache (#867).
+    try std.testing.expectEqual(@as(?u64, reclaimHigh(1 << 30)), admission.readCgroupBytes(io, job.dir, "memory.high"));
     job.remove(arena, io);
     for ([_][]const u8{ steps, services, job.dir }) |gone|
         try std.testing.expectError(error.FileNotFound, readIn(io, gone, "cgroup.procs", &buf));
