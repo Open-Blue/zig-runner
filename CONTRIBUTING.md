@@ -149,14 +149,15 @@ CI checks the same things whatever the hooks did. Don't push with `--no-verify`.
    `ci/`, `release/`, `docs/`, `perf/` or `refactor/`); the pre-push hook refuses a
    branch without one. The prefix only sorts branches: the release's bump comes from the
    changelog entries (below).
-2. **Add a changelog entry** with `changie new` (below).
+2. **Add a changelog entry** with `changie new` (below), if the change is one users can see.
 3. **Open a pull request.** A draft until it's ready. Its checks run on GitHub's hosted runners;
    once they pass, it joins the merge queue, which runs them again on top of `main`.
 4. **After the merge,** `main`'s own CI runs on the project's runner (prod), which the hosted
    runners can't stand in for: arm64, 16 KiB pages and overlayfs. Check it is green.
 
 A fix comes with a test that fails before it and passes after, and new functionality with tests of
-what it does. Every pull request adds a changelog entry, refactors included.
+what it does. A change users can see adds a changelog entry, a refactor that changes behavior
+included; a change only to docs, tests or CI adds none, and its pull request says so.
 
 ## Versioning
 
