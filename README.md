@@ -159,7 +159,7 @@ the job in "Set up job", saying which.
 
 | Document | For |
 | --- | --- |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Running it: trust and environments, caches, deploying releases, rebooting, machines that run only when there is work, memory |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Running it: trust and environments, caches, updating to a release, rebooting, machines that run only when there is work, memory |
 | [docs/GITEA.md](docs/GITEA.md) | Serving a Gitea or Forgejo instance: setup, labels, trust, actions, variables, services |
 | [docs/native-backend.md](docs/native-backend.md) | The native backend's design as it stands |
 | [docs/RUNNER-LOGIC.md](docs/RUNNER-LOGIC.md) | How it works: the runner's logic, section by section |

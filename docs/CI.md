@@ -218,6 +218,22 @@ required. Locally, `forge-live.sh --forge forgejo --setup-only` starts the
 instance and makes the repositories, workflows and token without the runner (nothing privileged), and
 removes them.
 
+### Rings
+
+A change reaches a release through four rings (#550), each with a verdict the next one needs:
+
+| Ring | Where | Gate to the next |
+| --- | --- | --- |
+| 0, local | the pre-push hook (CONTRIBUTING.md, "Git hooks") | the push |
+| 1, pull request | the pre-prod pool and GitHub's runners ("Where jobs run", above) | the required checks |
+| 2, merge queue | the same, on top of `main`, with the heavy hosted jobs | the required checks |
+| 3, QA | each commit of `main`'s own build on the QA machines ("The QA ring", below) | the QA verdict, which `release` asks for before it publishes a tag (the QA release gate, "Releasing") |
+
+Rings 4 and 5 were dropped on 2026-12-06 (3851d4a7), with the deploy agent and the candidate
+builds: release candidates on a canary pool, a staged rollout, and health checks with rollback
+after a deploy. Releasing ("Releasing", below) and updating a machine
+([docs/OPERATIONS.md](OPERATIONS.md), "Updating") are by hand.
+
 ### The QA ring
 
 `qa` (`.github/workflows/qa.yml`, ring 3 of #550) runs on every push to `main`, beside `ci`, on the
@@ -243,9 +259,9 @@ run only pushes to `main` and dispatches from it, so no pull request's code reac
 
 The commit's binary runs inside the jobs; the QA runner's own binary stays the release its operator
 installed, so a bad commit cannot take the QA pool down with it. Running each commit's binary as
-the QA runner itself is a deploy channel, with the release candidates (#550, rings 4 and 5).
+the QA runner itself would be a deploy channel, which went with rings 4 and 5 ("Rings", above).
 
-A later ring asks for a commit's verdict with `qa-verdict.sh query <sha> [lane...]` (`GH_TOKEN`
+`release` asks for a commit's verdict with `qa-verdict.sh query <sha> [lane...]` (`GH_TOKEN`
 that reads Actions): it finds the commit's latest `qa` run from a push to (or dispatch on) `main`,
 by workflow file, event and branch rather than by a check's name, which any workflow could reuse,
 and exits 0 only when its "QA verdict" passed, and "QA (<lane>)" for each lane named:

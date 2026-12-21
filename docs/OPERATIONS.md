@@ -17,8 +17,8 @@ trust, and the runner itself enforces the split.
   include `prod` refuses to start without it. `RUNNER_TRUSTED_REFS=*` trusts every ref (prod starts
   with it, but logs a warning). `RUNNER_TRUSTED_EVENTS` defaults to `push,workflow_dispatch`, and
   `*` trusts every event. The runner logs what it trusts when it starts. The `prod` GitHub
-  environment holds the release's deploy key, deploys only from `main`, and waits for the
-  maintainer's approval.
+  environment, which a by-hand rebuild of a release's image uses, runs only from `main` and waits
+  for the maintainer's approval.
 - **pre-prod** is where pull requests and the merge queue run. For a pull request from one of this
   repository's own branches, and for the merge queue, it is the project's own machines (the
   pre-prod pool, below; `runs-on: [self-hosted, pre-prod, x86_64]` or `arm64`), for the jobs a
@@ -28,8 +28,9 @@ trust, and the runner itself enforces the split.
 - **qa** is the QA ring: each commit of `main` gets its own runner build, run on the project's own
   machines (`runs-on: [self-hosted, qa, x86_64]` or `arm64`, `.github/workflows/qa.yml`), and a
   verdict a release can ask for, once the repository variable `QA_POOL` turns it on (the QA ring,
-  below). Its runners run only pushes to `main` and dispatches from it. The later rings, release
-  candidates and a staged rollout, are #550.
+  below). Its runners run only pushes to `main` and dispatches from it. It is the last ring
+  (docs/CI.md, "Rings"): the release candidates and staged rollout planned after it (#550, rings 4
+  and 5) were dropped, and a release reaches a machine by hand ("Updating").
 
 Workflows name `prod`, `pre-prod` or `qa`, never just `zig`, which every one of this project's
 runners carries.
@@ -156,8 +157,8 @@ external contributors" makes a maintainer approve every fork's run first, wherev
 
 ### The QA ring
 
-Ring 3 of #550: each commit of `main` gets its own runner build, run on the project's own
-machines, and a pass or fail a later ring (a release candidate) can ask for by commit.
+Ring 3 of #550, the last: each commit of `main` gets its own runner build, run on the project's
+own machines, and a pass or fail that `release` asks for by commit before it publishes a tag.
 `.github/workflows/qa.yml` runs on every push to `main`; prod still runs `main`'s `ci` as before.
 docs/CI.md, "The QA ring", has its jobs and what a pass means.
 
@@ -247,10 +248,10 @@ sudo rm -rf /var/lib/zig-runner-qa /etc/zig-runner-qa.env /etc/systemd/system/zi
 sudo systemctl daemon-reload
 ```
 
-**What it does not do yet.** The QA runner's own binary stays what its operator installed: the
+**What it does not do.** The QA runner's own binary stays what its operator installed: the
 commit's binary runs inside the QA jobs, which cannot make sandboxes, so it cannot serve real jobs
 there (docs/CI.md, "The QA ring", says where it does). A QA runner that runs each commit's binary
-itself is a deploy channel (#550's building blocks 1 and 2), with the release candidates.
+itself would be a deploy channel, which went with #550's rings 4 and 5 (docs/CI.md, "Rings").
 
 ### Cache volumes and trust
 

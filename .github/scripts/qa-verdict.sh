@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The QA ring's verdict on one commit of main (#550, ring 3; docs/CI.md, "The QA ring"), and the
-# query a later ring (a release candidate) asks of it.
+# query release.yml asks of it before it publishes a tag.
 #
 #   qa-verdict.sh decide OUT.json       qa.yml's verdict job: this run's verdict, written to OUT.json
 #                                       and the job's summary; exits 1 unless it is a pass
