@@ -148,7 +148,8 @@ request:
   rootless jobs share the Pi's network, as prod's there do, so they reach its LAN: the reason it
   names its refs and takes only this repository's pull requests and merge groups.
 
-A merge group can hold a fork's pull request, once it was reviewed and a maintainer queued it.
+A merge group can hold a fork's pull request, once its review was done and the maintainer queued
+it (CONTRIBUTING.md, "Review and merging").
 That code is what `main` runs on prod a few minutes later, so the merge queue is no less trusted
 than `main`. Beside the runners, the repository's Actions setting "Require approval for all
 external contributors" makes a maintainer approve every fork's run first, wherever it runs.
