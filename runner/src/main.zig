@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Config = @import("config.zig").Config;
 const loop = @import("loop.zig");
 const job_steps = @import("steps.zig");
@@ -34,8 +35,39 @@ const scale = @import("scale.zig");
 const check = @import("check.zig");
 const env_file = @import("env_file.zig");
 
-/// Warnings and errors in one format (`logfmt`).
-pub const std_options: std.Options = .{ .logFn = logfmt.logFn };
+/// Warnings and errors in one format (`logfmt`). Stack traces are allowed in a `-Dstrip` build too
+/// (Zig allows them only with debug info), as in the release's, stripped after the build: a leak
+/// report and a panic give their addresses, which the release's debug info resolves
+/// (docs/OPERATIONS.md, "Reading a leak report").
+pub const std_options: std.Options = .{ .logFn = logfmt.logFn, .allow_stack_tracing = true };
+
+/// How many frames of each allocation's stack the heap keeps in a ReleaseSafe build, so that a leak
+/// reported at exit says where it was allocated (`RUNNER_ALLOC_TRACE_FRAMES`, 0 for none). Zig's own
+/// `SafeAllocator` keeps 7 in Debug and none in ReleaseSafe.
+pub const alloc_trace_frames = 8;
+const alloc_trace_frames_max = 32;
+
+/// `RUNNER_ALLOC_TRACE_FRAMES`: read before anything is allocated, so not by `Config`. A value that
+/// is not 0 to 32 is said, and the default kept.
+fn traceFrames(environ: *const std.process.Environ.Map) usize {
+    const v = environ.get("RUNNER_ALLOC_TRACE_FRAMES") orelse return alloc_trace_frames;
+    const n = std.fmt.parseInt(usize, v, 10) catch alloc_trace_frames_max + 1;
+    if (n <= alloc_trace_frames_max) return n;
+    logfmt.warn("config", "setting=RUNNER_ALLOC_TRACE_FRAMES value={f} using={d} detail=\"not 0 to 32\"", .{
+        logfmt.q(v), alloc_trace_frames,
+    });
+    return alloc_trace_frames;
+}
+
+/// The runner's heap in a ReleaseSafe build: `std.process.Init`'s keeps no allocation's stack there.
+/// Its own canary, so that memory freed into the wrong one panics instead of being taken.
+var traced_heap: std.heap.SafeAllocator = undefined;
+
+fn heapFor(process_gpa: std.mem.Allocator, frames: usize) std.mem.Allocator {
+    if (builtin.mode != .safe) return process_gpa;
+    traced_heap = .init(std.heap.page_allocator, .{ .stack_trace_frames = frames, .canary = 0x523a110c });
+    return traced_heap.allocator();
+}
 
 comptime {
     _ = @import("sha256.zig");
@@ -163,7 +195,11 @@ pub fn main(process_init: std.process.Init) !u8 {
     // Every allocation of the runner's, counted (`proc_stats.heap`), for the health and job-end
     // lines: a leak then shows as a heap that grows, not only at exit.
     var init = process_init;
-    init.gpa = proc_stats.heap.allocator(process_init.gpa);
+    init.gpa = proc_stats.heap.allocator(heapFor(process_init.gpa, traceFrames(process_init.environ_map)));
+    // A leak is reported here, as the process's own allocator reports one after `main` returns.
+    defer if (builtin.mode == .safe) {
+        _ = traced_heap.deinit();
+    };
     const arena = init.arena.allocator();
     const io = init.io;
 
@@ -1260,4 +1296,18 @@ test "a dry run says the scale set it would listen as, or the runner it would re
     try std.testing.expectEqualStrings("dry run: would listen as runner scale set 'zig-prod' " ++
         "(runner group 1, labels 'self-hosted,linux,zig') for 3 runners, each job decided on by " ++
         "the memory gate before it is acquired", try dryRunLine(a.allocator(), "zig-1", &cfg));
+}
+
+test "RUNNER_ALLOC_TRACE_FRAMES: 8 by default, 0 for none, and the default for a value out of range" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expectEqual(@as(usize, 8), traceFrames(&env));
+    try env.put("RUNNER_ALLOC_TRACE_FRAMES", "0");
+    try std.testing.expectEqual(@as(usize, 0), traceFrames(&env));
+    try env.put("RUNNER_ALLOC_TRACE_FRAMES", "16");
+    try std.testing.expectEqual(@as(usize, 16), traceFrames(&env));
+    try env.put("RUNNER_ALLOC_TRACE_FRAMES", "33");
+    try std.testing.expectEqual(@as(usize, 8), traceFrames(&env));
+    try env.put("RUNNER_ALLOC_TRACE_FRAMES", "many");
+    try std.testing.expectEqual(@as(usize, 8), traceFrames(&env));
 }

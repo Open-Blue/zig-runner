@@ -233,6 +233,32 @@ rounds per benchmark and build, the order swapped every run:
 The glob is the one near the limit: about 0.3 ms more per 5,500-entry walk. The binaries grew by
 0.6% (x86_64) and 1.6% (aarch64).
 
+## Allocation stacks
+
+*2026-12-20, zr-test2 (x86_64, 4 vCPU), and an OrbStack VM (aarch64, 9 vCPU) on a laptop.* A release
+binary keeps the last 8 frames of each allocation's stack, so that a leak at exit says where it was
+allocated (docs/OPERATIONS.md, "Reading a leak report"); this was allowed only if it cost about 3%
+or less. `tools/alloc-traces.sh` runs jobs through `--exec-job`, natively, with 8 frames and with
+none (`RUNNER_ALLOC_TRACE_FRAMES=0`) in turn, and counts the runner's own CPU by a cgroup of its
+own (its steps are in their jobs' cgroups). Every job succeeded.
+
+| Machine | Workload | Jobs each way | Runner CPU a job, none | 8 frames | Change |
+| --- | --- | --- | --- | --- | --- |
+| zr-test2 | warm `zig build test` | 24 | 134.3 ms (± 4.4) | 136.2 ms (± 4.6) | +1.4% |
+| zr-test2 | burst: 4 jobs at once, 40,000 log lines and 400 env and output lines each | 96 | 240.6 ms (± 2.7) | 240.2 ms (± 2.7) | -0.2% |
+| zr-test2, an earlier run | warm `zig build test` | 6 | 136.6 ms | 135.6 ms | -0.7% |
+| zr-test2, an earlier run | burst | 24 | 240.3 ms | 244.0 ms | +1.5% |
+| OrbStack, aarch64 | warm `zig build test` | 5 | 1538 ms | 1553 ms | +0.9% |
+| OrbStack, aarch64 | burst | 20 | 1629 ms | 1629 ms | +0.0% |
+
+(± is the standard error of the mean.) **Keeping 8 frames costs nothing that can be told from the
+noise, at most about 1.5% of the runner's own CPU**, which is itself a small part of a job's: the
+frames are taken from the unwind tables (`.eh_frame`) as each block is allocated, and the runner
+allocates little per log line. It is on by default; `RUNNER_ALLOC_TRACE_FRAMES=0` turns it off.
+Not yet measured on the Pi (razorbill); the commands are in `tools/alloc-traces.sh`. ReleaseSafe
+keeps frame pointers on both architectures (`builtin.omit_frame_pointer` is false for x86_64 and
+aarch64), though the allocator unwinds by the tables, not by them.
+
 ## zstd layers: libzstd against the runner's own decoder
 
 *2026-11-12, laptop, balanced power.* Output bytes a second, median of 5-9 rounds, ReleaseSafe

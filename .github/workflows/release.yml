@@ -167,8 +167,12 @@ jobs:
         if: steps.published.outputs.published == 'false'
         run: .github/scripts/install-zig.sh
 
+      # With each binary's debug info beside it (zig-runner-linux-ARCH.debug), for addr2line on a
+      # leak report's or a panic's addresses (docs/OPERATIONS.md, "Reading a leak report").
       - name: Build
         if: steps.published.outputs.published == 'false'
+        env:
+          DEBUG_INFO: "1"
         run: .github/scripts/build-binaries.sh "$TAG" dist
 
       # Static PIE, full RELRO, NX and W^X, or nothing is published (docs/CI.md, "Hardening").
@@ -191,7 +195,8 @@ jobs:
           fi
           if grep -qs '^\* ' ".changes/$TAG.md"; then notes=(--notes-file ".changes/$TAG.md"); else notes=(--generate-notes); fi
           gh release create "$TAG" --draft --verify-tag --title "$TAG" "${notes[@]}" \
-            dist/zig-runner-linux-x86_64 dist/zig-runner-linux-aarch64 dist/SHA256SUMS
+            dist/zig-runner-linux-x86_64 dist/zig-runner-linux-aarch64 \
+            dist/zig-runner-linux-x86_64.debug dist/zig-runner-linux-aarch64.debug dist/SHA256SUMS
 
       # SHA256SUMS names every binary with its digest, so this covers each under its release name.
       - name: Attest the binaries' provenance
@@ -256,6 +261,8 @@ jobs:
         run: .github/scripts/install-zig.sh
 
       - name: Build
+        env:
+          DEBUG_INFO: "1"
         run: .github/scripts/build-binaries.sh "$TAG" dist
 
       - name: Hardening
@@ -273,10 +280,12 @@ jobs:
           retention-days: 1
 
   # The x86_64 binary build-binaries.sh makes must be byte for byte what `zig build` makes, so the
-  # module graph it gives the compiler cannot drift from build.zig's. `zig build` here, compared
-  # with binaries-check's binary rather than a second build of its own: the same compiler, the same
-  # sources and the same version, so the same bytes, whichever host built them. After
-  # binaries-check, beside the image check, which does not wait for this.
+  # module graph it gives the compiler cannot drift from build.zig's. `zig build` here, unstripped and
+  # then split by split-debug.sh as build-binaries.sh splits its own, compared with binaries-check's
+  # binary rather than a second build of its own: the same compiler, the same sources and the same
+  # version, so the same bytes, whichever host and directory built them. Not its debug info, which
+  # holds the paths each build ran in (the binary does not name it, so it does not vary with them).
+  # After binaries-check, beside the image check, which does not wait for this.
   binaries-zig-build:
     name: Binaries (same as zig build)
     needs: binaries-check
@@ -304,9 +313,12 @@ jobs:
 
       - name: The same as zig build
         run: |
-          (cd runner && zig build -Doptimize=ReleaseSafe -Dstrip -Dtarget=x86_64-linux-musl \
+          (cd runner && zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl \
             -Dversion="$TAG" --prefix "$RUNNER_TEMP/zig-build")
-          cmp "$RUNNER_TEMP/zig-build/bin/runner" "$RUNNER_TEMP/dist/zig-runner-linux-x86_64"
+          mkdir "$RUNNER_TEMP/split"
+          .github/scripts/split-debug.sh "$RUNNER_TEMP/zig-build/bin/runner" "$RUNNER_TEMP/split/zig-runner-linux-x86_64" \
+            "$RUNNER_TEMP/split/zig-runner-linux-x86_64.debug"
+          cmp "$RUNNER_TEMP/split/zig-runner-linux-x86_64" "$RUNNER_TEMP/dist/zig-runner-linux-x86_64"
 
   # The release's builds of both targets in ReleaseSafe, which nothing else compiles before the tag
   # (the tests build x86_64 in Debug): code that compiles there and not for aarch64, or not in
