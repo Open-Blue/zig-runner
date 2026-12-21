@@ -207,9 +207,18 @@ Two project rules:
 
 ## Review and merging
 
-Each pull request is reviewed, and merges through the merge queue once its checks pass and the
-maintainer merges it (or turns on auto-merge). Workflows from outside contributors' pull requests
-wait for approval before they run.
+The project has one maintainer, and most of its changes are written by AI coding agents working
+for them. Merging needs no human approval, and no second person reviews a change. What gates a
+merge is:
+
+- **The merge queue's required checks** ([docs/CI.md](docs/CI.md), "Required checks"), run again on
+  top of `main`. The queue merges nothing that fails one.
+- **A review by an agent that did not write the change**, reading the diff on its own. Its findings
+  are fixed, or answered, before the change is queued.
+- **The maintainer queueing it** (or turning on auto-merge).
+
+Workflows from outside contributors' pull requests wait for the maintainer's approval before they
+run.
 
 `main` keeps a linear history: the merge queue rebases each pull request's commits onto `main`, and
 the branch ruleset refuses merge commits. To bring a branch up to date, rebase it (`git rebase
