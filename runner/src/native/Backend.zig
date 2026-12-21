@@ -13495,17 +13495,31 @@ fn skipKilledEarly(text: []const u8) !void {
     return error.SkipZigTest;
 }
 
-/// The stall's settings for a test: a window of 6 s, so a thrashing step is stopped well within
-/// `thrashStep`'s own end, and a share of 10 %. On zr-test2 (4 CPUs, Linux 7.0) `thrashStep`
-/// spends 16 to 25 % of its time stalled once its cache is down (still making some progress:
-/// below the default, which is for a job that has all but stopped), and `fill`'s 800 MB through
-/// the same limit about 1 %.
-fn stallConfig(cfg: *Config) void {
+/// The stall's settings for a test: a window of 6 s, well within `thrashStep`'s own end, and a
+/// share of `pct`. On zr-test2 (4 CPUs, Linux 7.0) `thrashStep` spends 16 to 25 % of its time
+/// stalled once its cache is down (still making some progress: below the default, which is for
+/// a job that has all but stopped), and the page-cache fill about 1 %.
+fn stallConfig(cfg: *Config, pct: u8) void {
     cfg.cgroup.memory_max_mb = 256;
     cfg.cgroup.memory_stall_ms = 6000;
-    cfg.cgroup.memory_stall_pct = 10;
+    cfg.cgroup.memory_stall_pct = pct;
 }
 
+/// A skip, saying why, when the thrash ran to its own end: how much a kernel stalls it is the
+/// kernel's and the machine's (a hosted runner's ran its 60 s with less than 10 % of it stalled,
+/// #869), so this is no failure of the watch. The watch, its kill and its line are proved apart
+/// from any kernel by steps.zig's whole-job test on the fake exec.
+fn skipNotStalled(text: []const u8) !void {
+    if (std.mem.indexOf(u8, text, "not-stopped") == null) return;
+    if (std.mem.indexOf(u8, text, "stalled at its memory limit") != null) return;
+    std.debug.print("native memory stall test skipped: this kernel did not stall the thrash long " ++
+        "or hard enough for the watch to stop it\n", .{});
+    return error.SkipZigTest;
+}
+
+// What a real kernel does with a thrash at a tight limit is its own: it may OOM-kill the step
+// (`skipKilledEarly`), stall it too little to stop (`skipNotStalled`), or stall it until the watch
+// stops it. Only the last is judged here, and then by all of it: the line, the kill, the step after.
 test "root runner: a step stalled at its job's memory limit is stopped, saying so, and the job goes on" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -13515,13 +13529,14 @@ test "root runner: a step stalled at its job's memory limit is stopped, saying s
     var cfg = try testConfig(arena, &tmp);
     const parent = try testCgroup(arena, &cfg);
     defer parent.remove(arena);
-    stallConfig(&cfg);
+    stallConfig(&cfg, 10);
     var after = testStep("echo after\"\"-the-stall");
     after.condition = "always()";
     const r = try runNativeJob(arena, cfg, testJob(&.{ thrashStep(60), after }), .root);
     std.debug.print("stalled job:\n{s}\n", .{r.text});
     if (std.mem.indexOf(u8, r.text, "no-python") != null) return error.SkipZigTest;
     try skipKilledEarly(r.text);
+    try skipNotStalled(r.text);
     try expectLines(r.text, &.{
         "The job stalled at its memory limit (256 MB, RUNNER_NATIVE_MEMORY_MAX_MB) for ",
         "% of that time waiting for memory, with nothing killed, so the step was stopped. " ++
@@ -13536,7 +13551,10 @@ test "root runner: a step stalled at its job's memory limit is stopped, saying s
     try std.testing.expectEqual(job_steps.Outcome.success, r.res.steps[1].outcome);
 }
 
-test "root runner: a step that fills its page cache at its memory limit, or a stall with the watch off, is not stopped" {
+// At the default share: what a build that only uses its memory must never reach. A sequential
+// reader that sleeps between reads stalls about 1 % of the time; 50 % would be a watch that stops
+// healthy builds.
+test "root runner: a step that fills its page cache at its memory limit is not stopped" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -13545,7 +13563,7 @@ test "root runner: a step that fills its page cache at its memory limit, or a st
     var cfg = try testConfig(arena, &tmp);
     const parent = try testCgroup(arena, &cfg);
     defer parent.remove(arena);
-    stallConfig(&cfg);
+    stallConfig(&cfg, memory_stall.default_pct);
     // A build's use of its memory: 800 MB written past the cache (`oflag=direct`: dirty pages
     // cannot be reclaimed), then read 32 MB at a time, 1 GB in all through the 256 MB limit, so
     // its page cache is reclaimed at the limit all along, for longer than the window.
@@ -13560,9 +13578,20 @@ test "root runner: a step that fills its page cache at its memory limit, or a st
     try std.testing.expectEqual(job_steps.Outcome.success, filled.res.steps[0].outcome);
     try expectLines(filled.text, &.{"filled-its-cache"});
     try std.testing.expect(std.mem.indexOf(u8, filled.text, "stalled at its memory limit") == null);
+}
 
-    // Off (RUNNER_NATIVE_MEMORY_STALL_SECS=0): the same thrash as the test before runs to its own
-    // end, past the window that stops it there.
+// Off (RUNNER_NATIVE_MEMORY_STALL_SECS=0) nothing is looked at, whatever the kernel does: the
+// thrash runs to its own end, or the kernel's OOM kill ends it.
+test "root runner: with the memory watch off, a thrashing step is never stopped for a stall" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    const parent = try testCgroup(arena, &cfg);
+    defer parent.remove(arena);
+    stallConfig(&cfg, 10);
     cfg.cgroup.memory_stall_ms = 0;
     const off = try runNativeJob(arena, cfg, testJob(&.{thrashStep(15)}), .root);
     if (std.mem.indexOf(u8, off.text, "no-python") != null) return error.SkipZigTest;
