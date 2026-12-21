@@ -5,8 +5,9 @@
 Please report it privately, through GitHub's
 [private vulnerability reporting](https://github.com/Open-Blue/zig-runner/security/advisories/new)
 ("Report a vulnerability" on the Security tab), not in a public issue. Say what is affected, how
-to reproduce it, and what an attacker gains. Reports are read by the maintainer and answered on a
-best-effort basis; a fix is released as soon as it is ready, and the advisory published with it.
+to reproduce it, and what an attacker gains. The maintainer reads every report and gives it a
+first response within 14 days. A fix is best-effort: it is released when it is ready, and the
+advisory published with it.
 
 ## What is in scope
 
@@ -24,5 +25,5 @@ The runner runs other people's workflows, so these matter most:
 
 ## Supported versions
 
-The latest release. Older ones get no fixes; the deployment script installs the latest release a
-deployment records.
+The latest release. Older ones get no fixes. A machine is updated by hand, to a release it checks
+first ([docs/OPERATIONS.md](OPERATIONS.md), "Updating").

@@ -155,7 +155,8 @@ CI checks the same things whatever the hooks did. Don't push with `--no-verify`.
 4. **After the merge,** `main`'s own CI runs on the project's runner (prod), which the hosted
    runners can't stand in for: arm64, 16 KiB pages and overlayfs. Check it is green.
 
-Every pull request adds a changelog entry, refactors included.
+A fix comes with a test that fails before it and passes after, and new functionality with tests of
+what it does. Every pull request adds a changelog entry, refactors included.
 
 ## Versioning
 
