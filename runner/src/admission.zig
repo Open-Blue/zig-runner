@@ -50,6 +50,7 @@ const proc_stats = @import("proc_stats.zig");
 const std = @import("std");
 const logfmt = @import("logfmt.zig");
 const priority = @import("priority.zig");
+const native_cgroup = @import("native/cgroup.zig");
 
 /// The thresholds (`RUNNER_MIN_MEM_AVAILABLE_MB` and the rest, see deploy/runner.env.example). 0
 /// turns a check off.
@@ -926,7 +927,14 @@ pub const Admission = struct {
         a.refreshPeers();
         const others = a.reserved(now_ms, 0, true).mb;
         if (available < @as(u64, a.limits.min_available_mb) + others + high_step_mb) return;
-        const next = high +| high_step_mb;
+        // Never past the reclaim point under the job's `memory.max` (`cgroup.reclaimHigh`, #867):
+        // above it the job is back at `memory.max` alone.
+        const cap: u32 = if (readBytes(a.io, dir, "memory.max")) |m|
+            std.math.cast(u32, native_cgroup.reclaimHigh(m) >> 20) orelse std.math.maxInt(u32)
+        else
+            std.math.maxInt(u32);
+        const next = @min(high +| high_step_mb, cap);
+        if (next <= high) return;
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var text_buf: [32]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buf, "{s}/memory.high", .{dir}) catch return;
@@ -3423,6 +3431,18 @@ test "a native job at its memory.high gets more while the host has memory to spa
     pool.paths.meminfo = "/nonexistent";
     pool.samplePeaks();
     try std.testing.expectEqual(@as(u64, 1024 + high_step_mb), try high(tmp.dir));
+
+    // Never past the reclaim point under its own memory.max (#867): up to it, and no further.
+    pool.paths.meminfo = meminfo;
+    try available(tmp.dir, 6000);
+    var max_buf: [32]u8 = undefined;
+    const max_mb = 1024 + 2 * high_step_mb;
+    try writeCgroup(tmp.dir, "job", try std.fmt.bufPrint(&max_buf, "{d}", .{@as(u64, max_mb) << 20}), (1024 + high_step_mb) * mib, .{}, null);
+    pool.samplePeaks();
+    try std.testing.expectEqual(@as(u64, max_mb - 16), try high(tmp.dir));
+    try writeCgroup(tmp.dir, "job", try std.fmt.bufPrint(&max_buf, "{d}", .{@as(u64, max_mb) << 20}), (max_mb - 16) * mib, .{}, null);
+    pool.samplePeaks();
+    try std.testing.expectEqual(@as(u64, max_mb - 16), try high(tmp.dir));
 }
 
 test "a native job not learned yet, with no memory.high, reserves the most any native job took" {

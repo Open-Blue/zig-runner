@@ -7,12 +7,16 @@
 //!
 //! The job's step watch (`steps.Watch`, every 200 ms) looks at the job's cgroup while a step runs
 //! (`Stall.check`): PSI's `full` total in `memory.pressure`, the time in which every runnable
-//! process of the job was waiting for memory at once, and `memory.events` `max`, how often the
-//! job's own limit was reached. A step is stopped when, over the whole window
+//! process of the job was waiting for memory at once, and `memory.events`, how often the job's own
+//! limit was reached: `max`, and `high` where the job's `memory.high` is the reclaim point just
+//! under `memory.max` (`cgroup.reclaimHigh`, #867). There the kernel reclaims and throttles the
+//! job, so a job held at its limit stays at `memory.high` and its `max` hardly moves; a lower
+//! `memory.high`, the gate's for a job with swap, is a point it is slowed at, not its limit, and
+//! its `high` does not count. A step is stopped when, over the whole window
 //! (`RUNNER_NATIVE_MEMORY_STALL_SECS`, 120 s by default), the job's processes spent at least
 //! `RUNNER_NATIVE_MEMORY_STALL_PCT` (50 % by default) of the time stalled on memory and its limit
 //! was being reached all along, up to the last sample. A build that only uses its memory (a compile
-//! that fills the page cache, which the kernel reclaims at the limit as it goes) reaches `max`
+//! that fills the page cache, which the kernel reclaims at the limit as it goes) reaches its limit
 //! too, but its `full` stays near 0: one process making progress is enough to keep it there. A job
 //! frozen by its priority (`cgroup.freeze`) is stalled on nothing.
 //!
@@ -22,6 +26,7 @@
 const std = @import("std");
 const admission = @import("../admission.zig");
 const logfmt = @import("../logfmt.zig");
+const cgroup = @import("cgroup.zig");
 
 /// The defaults (`Config.native_memory_stall_secs`, `_pct`). Two minutes at half the time: a step
 /// that pages heavily but still makes progress spends less (the root tests' thrash, a reader at a
@@ -47,9 +52,22 @@ pub fn unsafe(secs: u32, pct: u8) bool {
 pub const Reading = struct {
     /// PSI memory `full` `total`: microseconds every non-idle process was stalled on memory.
     full_us: u64,
-    /// `memory.events` `max`: times the job's `memory.max` was reached.
-    max_events: u64,
+    /// Times the job's limit was reached (`limitEvents`): `memory.events` `max`, and `high` where
+    /// `memory.high` is the reclaim point under `memory.max`.
+    limit_events: u64,
 };
+
+/// `memory.events`' count of the job's limit reached, from its `max` and `high` (`events`), with
+/// `memory.high` of `high_bytes` and `memory.max` of `max_bytes` (null: `max`, none). `high`
+/// counts only where `memory.high` is at the reclaim point under the limit (`cgroup.reclaimHigh`)
+/// or above it: lower, it is where a job with swap is slowed, short of its limit.
+pub fn limitEvents(events: []const u8, high_bytes: ?u64, max_bytes: ?u64) ?u64 {
+    const max = admission.parseStat(events, "max") orelse return null;
+    const high = admission.parseStat(events, "high") orelse 0;
+    const limit = max_bytes orelse return max;
+    const at = high_bytes orelse return max;
+    return if (at >= cgroup.reclaimHigh(limit)) max +| high else max;
+}
 
 /// The `full` line's `total` of a PSI file.
 pub fn parseFullTotal(text: []const u8) ?u64 {
@@ -74,7 +92,11 @@ pub fn read(io: std.Io, dir: []const u8) ?Reading {
     const events = readIn(io, dir, "memory.events", &buf) orelse return null;
     return .{
         .full_us = full_us,
-        .max_events = admission.parseStat(events, "max") orelse return null,
+        .limit_events = limitEvents(
+            events,
+            admission.readCgroupBytes(io, dir, "memory.high"),
+            admission.readCgroupBytes(io, dir, "memory.max"),
+        ) orelse return null,
     };
 }
 
@@ -148,8 +170,8 @@ pub const Window = struct {
         const span = std.math.cast(u64, now_ms - oldest.at_ms) orelse return null;
         if (span == 0 or span < w.window_ms) return null;
         // At the limit across the window, and still at it now.
-        if (r.max_events <= oldest.r.max_events) return null;
-        if (prev) |p| if (r.max_events <= p.r.max_events) return null;
+        if (r.limit_events <= oldest.r.limit_events) return null;
+        if (prev) |p| if (r.limit_events <= p.r.limit_events) return null;
         // us * 100 / (ms * 1000).
         const pct = (r.full_us -| oldest.r.full_us) / 10 / span;
         if (pct < w.pct) return null;
@@ -232,7 +254,7 @@ test "memory stall: a window stalled at the limit is found, one that only fills 
     const window_ms = 16_000;
     // Each interval (1 s) the job was stalled 900 ms of it, reaching its limit all along.
     var thrash: [Window.slots]Reading = undefined;
-    for (&thrash, 0..) |*r, i| r.* = .{ .full_us = i * 900_000, .max_events = i * 50 };
+    for (&thrash, 0..) |*r, i| r.* = .{ .full_us = i * 900_000, .limit_events = i * 50 };
     var w: Window = .{ .window_ms = window_ms, .pct = 50 };
     const found = feed(&w, 1, 1000, &thrash) orelse return error.TestExpectedStall;
     try std.testing.expectEqual(@as(u64, window_ms), found.window_ms);
@@ -243,15 +265,15 @@ test "memory stall: a window stalled at the limit is found, one that only fills 
         "memory, with nothing killed, so the step was stopped. The job's memory peak was 5724 MB. " ++
         "Give the job more memory (RUNNER_NATIVE_MEMORY_MAX_MB), or run fewer of its processes at once.", line(&buf, 5870 << 20, 5724 << 20, found));
 
-    // A build at its limit whose page cache is reclaimed as it goes: `max` grows, `full` hardly.
+    // A build at its limit whose page cache is reclaimed as it goes: its events grow, `full` hardly.
     var busy: [Window.slots * 2]Reading = undefined;
-    for (&busy, 0..) |*r, i| r.* = .{ .full_us = i * 20_000, .max_events = i * 50 };
+    for (&busy, 0..) |*r, i| r.* = .{ .full_us = i * 20_000, .limit_events = i * 50 };
     w = .{ .window_ms = window_ms, .pct = 50 };
     try std.testing.expectEqual(@as(?Found, null), feed(&w, 1, 1000, &busy));
 
     // Stalled, but no longer at its own limit at the end (another cause): not this.
     var left = thrash;
-    left[Window.slots - 1].max_events = left[Window.slots - 2].max_events;
+    left[Window.slots - 1].limit_events = left[Window.slots - 2].limit_events;
     w = .{ .window_ms = window_ms, .pct = 50 };
     try std.testing.expectEqual(@as(?Found, null), feed(&w, 1, 1000, &left));
 
@@ -271,6 +293,23 @@ test "memory stall: a window stalled at the limit is found, one that only fills 
     _ = feed(&w, 1, 1000, thrash[0..8]);
     try std.testing.expectEqual(@as(?Found, null), w.add(9000, null));
     try std.testing.expectEqual(@as(usize, 0), w.len);
+}
+
+test "memory stall: the limit is reached at memory.max, and at memory.high where that is the reclaim point under it" {
+    const events = "low 0\nhigh 700\nmax 3\noom 0\noom_kill 0\n";
+    const max: u64 = 256 << 20;
+    // At the reclaim point under the limit, where `Job.make` puts it: both count.
+    try std.testing.expectEqual(@as(?u64, 703), limitEvents(events, cgroup.reclaimHigh(max), max));
+    // No memory.high (`max`): only `max`. One above the limit counts too: the kernel never
+    // reaches it before `memory.max`, so its `high` is 0 there.
+    try std.testing.expectEqual(@as(?u64, 3), limitEvents(events, null, max));
+    try std.testing.expectEqual(@as(?u64, 703), limitEvents(events, 1 << 30, max));
+    // The gate's for a job with swap, well under the limit: slowed there, not at its limit.
+    try std.testing.expectEqual(@as(?u64, 3), limitEvents(events, 128 << 20, max));
+    // No limit: only `max`, which then never moves.
+    try std.testing.expectEqual(@as(?u64, 3), limitEvents(events, null, null));
+    // No `max` line: not a memory.events the watch can read.
+    try std.testing.expectEqual(@as(?u64, null), limitEvents("high 4\n", null, max));
 }
 
 test "memory stall: settings that stop healthy jobs are unsafe, off is not" {

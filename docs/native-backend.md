@@ -538,7 +538,18 @@ setting and no host tuning (#367):
   parent. `RUNNER_NATIVE_MEMORY_TOTAL_MB` and `RUNNER_NATIVE_MEMORY_MAX_MB` override it.
 - **No swap**: `memory.swap.max` is 0, so a job past its limit is killed, not swapped into a stall.
   `RUNNER_NATIVE_SWAP=true` lets a job ask for swap with `--memory-swap`. Where jobs cannot swap,
-  no `memory.high` is set: without swap it stalls a job instead of slowing it.
+  the memory gate sets no `memory.high` of its own: without swap it stalls a job instead of
+  slowing it.
+- **Page cache is reclaimed before the limit**: a job's `memory.high` is 16 MiB under its
+  `memory.max` (1/16 of a limit under 256 MiB), where the kernel starts to reclaim the job's page
+  cache, and all jobs' the same under their `memory.max` on the parent. The gate's `memory.high`
+  for a job with swap is never above it. At `memory.max` alone, Linux 7.0 with the multi-gen LRU (`/sys/kernel/mm/lru_gen/enabled`)
+  often OOM-killed a step whose cgroup held mostly page cache, such as a build writing and reading
+  back big files (#867). A job whose memory cannot be reclaimed is still OOM-killed at its limit,
+  a little later: past `memory.high` the kernel delays it by how far past it is, against the
+  limit. A hog in a 256 MiB job was killed in 7 s instead of 0.14 s; under a larger limit the
+  delay is shorter. Turning the multi-gen LRU off (`echo n > /sys/kernel/mm/lru_gen/enabled`) also
+  ended the kills on zr-test2.
 - **Processes**: `pids.max` per job (8192) and four jobs' worth on the parent.
 - **An OOM kill takes every process of the steps**: they run in a `steps` child with
   `memory.oom.group` 1, while services run in a `services` child without it, so an `always()`
@@ -549,14 +560,16 @@ setting and no host tuning (#367):
   sat at 5724 MB of 5.7 GB for 15 minutes, until the job's timeout). While a step runs, its watch
   (`steps.Watch`) samples the job's cgroup sixteen times a window: PSI's `full` total in
   `memory.pressure` (the time every runnable process of the job waited for memory at once) and
-  `memory.events` `max` (its limit reached). When, over `RUNNER_NATIVE_MEMORY_STALL_SECS` (120 s),
+  `memory.events` (its limit reached: `max`, and `high` where `memory.high` is the reclaim point
+  under `memory.max`, where a job held at its limit now stays; the gate's lower one for a job with
+  swap does not count). When, over `RUNNER_NATIVE_MEMORY_STALL_SECS` (120 s),
   the job's processes were stalled for `RUNNER_NATIVE_MEMORY_STALL_PCT` (50 %) of the time or more
   and it reached its limit all along, the step is killed at once, as the OOM killer would, and fails
   with exit code 137: "The job stalled at its memory limit (5.7 GB, RUNNER_NATIVE_MEMORY_MAX_MB) for
   120 s: its processes spent 93% of that time waiting for memory, with nothing killed, so the step
   was stopped. The job's memory peak was 5724 MB. Give the job more memory (...), or run fewer of
   its processes at once." The journal gets `kind=step_memory_stall`. A build that only uses its
-  memory, a compile filling its page cache, reaches `max` too, but its `full` stays near 0: one
+  memory, a compile filling its page cache, reaches its limit too, but its `full` stays near 0: one
   process making progress keeps it there. 0 seconds turns it off; less than 30 s or 25 % stops
   builds that are only busy at their limit, which `--check` fails unless
   `--accept-unsafe=memory-stall` accepts it (the runner warns, and runs with it).
