@@ -205,7 +205,7 @@ against a pool from `main`: `.github/scripts/e2e.sh check <its label>`, with gh 
 against a real instance of each, on a hosted runner, with no secrets: a throwaway instance (a
 container, published on the VM's own address, its default actions URL its own), the runner built from
 the pull request in a privileged container with a memory limit, and
-nine workflows, in `forge-live-workflows.sh`, dispatched through the instance's API (one by a pull
+ten workflows (eleven on a Forgejo with OIDC), in `forge-live-workflows.sh`, dispatched through the instance's API (one by a pull
 request from a fork) and read back from its run list. They check `uses:` as Gitea's model reads it (a bare `owner/repo@ref`, `self:`, an
 absolute URL, a directory of the repository, `$/path`), the variables the instance's own runner sets
 (`docs/GITEA.md`), services (by name and on localhost, one started with the workflow's `cmd:`), an artifact
@@ -213,7 +213,10 @@ uploaded and downloaded through the instance, the checkout, outputs, masking and
 run must end `failure`), and `actions/cache` (v4 and v3) against the runner's own cache service: a
 save restored in a later run by its key and by a restore key's prefix, a miss, and a fork's pull
 request that restores none of the repository's entries and whose own save a trusted run after it
-does not restore. Not
+does not restore. The runner runs three to a pool there, for a burst of three jobs, which a Forgejo
+of 14 or later must hand over in one fetch (`taskCapacity`); on Forgejo 15 or later a job with
+`enable-openid-connect: true` requests an OIDC id token, from a run step and from an action. The
+pinned Forgejo is 13, which has neither: `ZR_FORGE_IMAGE` runs them on a newer one. Not
 required. Locally, `forge-live.sh --forge forgejo --setup-only` starts the
 instance and makes the repositories, workflows and token without the runner (nothing privileged), and
 removes them.

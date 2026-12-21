@@ -87,6 +87,61 @@ jobs:
             test "$GITEA_RUN_ID" = "$GITHUB_RUN_ID"
           fi
           test "${{ github.server_url }}" = "@URL@"
+          # Both runners' act sets these two: a file that exists, and set with no value.
+          test "$RUNNER_PERFLOG" = /dev/null
+          test "${RUNNER_TRACKING_ID-unset}" = ""
+          # No OIDC without enable-openid-connect: neither variable (forgejo-runner sets both empty).
+          test -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+EOF
+		;;
+	# A burst: three jobs at once, which a pool of three takes in one fetch from a Forgejo that
+	# has `taskCapacity` (14 and later); forge-live.sh looks for that fetch in the runner's log.
+	burst)
+		cat <<'EOF'
+name: burst
+on: workflow_dispatch
+jobs:
+  j:
+    runs-on: live
+    strategy:
+      matrix:
+        n: [1, 2, 3]
+    steps:
+      - run: echo "job ${{ matrix.n }} of the burst"
+EOF
+		;;
+	# OIDC id tokens (Forgejo 15 and later; forge-live.sh puts this one only there): a run step
+	# requests one with curl, and an action with @actions/core's getIDToken.
+	oidc)
+		cat <<'EOF'
+name: oidc
+on: workflow_dispatch
+jobs:
+  j:
+    runs-on: live
+    enable-openid-connect: true
+    steps:
+      - run: |
+          set -eu
+          test -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+          case $ACTIONS_ID_TOKEN_REQUEST_URL in
+          "$GITHUB_SERVER_URL"/*) ;;
+          *) echo "the request URL is not the instance's: $ACTIONS_ID_TOKEN_REQUEST_URL" && exit 1 ;;
+          esac
+          body=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=zr-live")
+          payload=$(printf '%s' "$body" | sed -n 's/.*"value":"[^".]*\.\([^".]*\)\..*/\1/p' | tr '_-' '/+')
+          while [ $((${#payload} % 4)) -ne 0 ]; do payload="$payload="; done
+          claims=$(printf '%s' "$payload" | base64 -d)
+          echo "id token claims: $claims"
+          case $claims in *zr-live*) ;; *) echo "no audience zr-live" && exit 1 ;; esac
+          case $claims in *'"repository":"zradmin/main"'*) ;; *) echo "not this repository's" && exit 1 ;; esac
+      - uses: https://github.com/actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        with:
+          script: |
+            const jwt = await core.getIDToken('zr-live-action')
+            const claims = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString())
+            core.info(`aud ${claims.aud}, repository ${claims.repository}`)
+            if (!String(claims.aud).includes('zr-live-action') || claims.repository !== 'zradmin/main') core.setFailed('wrong claims')
 EOF
 		;;
 	services)

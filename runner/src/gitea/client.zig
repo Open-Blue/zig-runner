@@ -34,8 +34,10 @@ pub const Failure = struct {
 };
 
 /// Which instance software answers. They share the transport, the headers and the three calls here;
-/// Forgejo's `RegisterRequest` and `DeclareRequest` have no `capabilities`, and its `FetchTask` can
-/// take a `taskCapacity` (not sent: one task per runner) and answer `additionalTasks`.
+/// Forgejo's `RegisterRequest` and `DeclareRequest` have no `capabilities`, and its `FetchTask`
+/// takes a `taskCapacity` (Forgejo 14 and later) and answers up to that many tasks, the first in
+/// `task` and the others in `additionalTasks`, as forgejo-runner asks for them
+/// (`internal/app/poll/poller.go`).
 pub const Flavor = enum { gitea, forgejo };
 
 pub const Client = struct {
@@ -136,38 +138,57 @@ pub const Client = struct {
     }
 
     /// Asks for a task. `tasks_version` is the last the runner saw (0 at first): the instance
-    /// answers with the latest, and a task when there is one for this runner.
+    /// answers with the latest, and a task when there is one for this runner. `capacity` is how
+    /// many tasks the runner can start now; Forgejo is sent it (`taskCapacity`) and may answer as
+    /// many, Gitea is not (its `FetchTaskRequest` has no such field) and answers one at most.
     pub fn fetchTask(
         c: Client,
         arena: Allocator,
         io: std.Io,
         tasks_version: i64,
+        capacity: u32,
         failure: *Failure,
     ) !Fetched {
         // An int64 is a string in protobuf's JSON, and a zero is left out.
-        const body = if (tasks_version == 0)
-            "{}"
-        else
-            try std.fmt.allocPrint(arena, "{{\"tasksVersion\":\"{d}\"}}", .{tasks_version});
-        const text = try c.call(arena, io, "FetchTask", body, .never, failure);
+        var body: std.Io.Writer.Allocating = .init(arena);
+        const w = &body.writer;
+        try w.writeByte('{');
+        if (tasks_version != 0) try w.print("\"tasksVersion\":\"{d}\"", .{tasks_version});
+        if (c.flavor == .forgejo and capacity > 0)
+            try w.print("{s}\"taskCapacity\":\"{d}\"", .{ if (tasks_version != 0) "," else "", capacity });
+        try w.writeByte('}');
+        const text = try c.call(arena, io, "FetchTask", body.written(), .never, failure);
         const parsed = std.json.parseFromSliceLeaky(
             struct {
                 task: ?task_mod.Wire = null,
                 tasksVersion: task_mod.Int64 = .{},
-                additionalTasks: []const task_mod.Wire = &.{},
+                additionalTasks: []const std.json.Value = &.{},
             },
             arena,
             text,
             .{ .ignore_unknown_fields = true },
         ) catch return error.BadResponse;
-        const t = if (parsed.task) |w| (task_mod.fromWire(arena, w) catch |e| switch (e) {
+        var t = if (parsed.task) |tw| (task_mod.fromWire(arena, tw) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadTask => return error.BadResponse,
         }) else null;
+        // Each further task as its own JSON text, which the poller hands to another of its
+        // runners (`parseTask`); each is read here first, so a bad one fails the answer as a bad
+        // `task` does. One in `additionalTasks` with no `task` is taken as the first: Forgejo
+        // 14.0.0 and 14.0.1 could answer so (forgejo-runner's `fetchTasks` runs them too).
+        var more: std.ArrayList([]const u8) = .empty;
+        for (parsed.additionalTasks) |v| {
+            const one = try std.json.Stringify.valueAlloc(arena, v, .{});
+            const read = parseTask(arena, one) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.BadResponse,
+            };
+            if (t == null) t = read else try more.append(arena, one);
+        }
         return .{
             .task = t,
             .tasks_version = parsed.tasksVersion.value,
-            .additional = parsed.additionalTasks.len,
+            .additional = more.items,
         };
     }
 
@@ -462,10 +483,22 @@ const WireRunner = struct {
 pub const Fetched = struct {
     task: ?Task,
     tasks_version: i64,
-    /// Forgejo's `additionalTasks`: how many came besides `task`. Read, not used: the runner asks
-    /// for one task, so none should (`taskCapacity` is not sent).
-    additional: usize = 0,
+    /// Forgejo's `additionalTasks`, the tasks besides `task`, each as its JSON text
+    /// (`parseTask` reads one): empty unless more than one was asked for.
+    additional: []const []const u8 = &.{},
 };
+
+/// A task as `Fetched.additional` holds it, read into `arena`.
+pub fn parseTask(arena: Allocator, text: []const u8) (task_mod.Error || error{BadResponse})!Task {
+    const w = std.json.parseFromSliceLeaky(task_mod.Wire, arena, text, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadResponse,
+    };
+    return task_mod.fromWire(arena, w);
+}
 
 /// `value` as JSON with protobuf's habit of leaving out what is empty or false.
 fn json(arena: Allocator, value: anytype) error{ WriteFailed, OutOfMemory }![]const u8 {
@@ -559,7 +592,7 @@ test "Declare and FetchTask carry the runner's uuid and token" {
     var failure: Failure = .{};
     const io = std.testing.io;
     _ = try c.declare(arena, io, .{ .version = "0.1.0", .labels = &.{"zig"}, .capabilities = &.{"cancelling"} }, &failure);
-    const f = try c.fetchTask(arena, io, 3, &failure);
+    const f = try c.fetchTask(arena, io, 3, 1, &failure);
     try std.testing.expectEqual(@as(?Task, null), f.task);
     try std.testing.expectEqual(@as(i64, 4), f.tasks_version);
 
@@ -586,7 +619,7 @@ test "FetchTask with a task answers it typed, and sends no version the first tim
     const arena = arena_state.allocator();
     var buf: [64]u8 = undefined;
     var failure: Failure = .{};
-    const f = try testClient(&s, &buf).fetchTask(arena, std.testing.io, 0, &failure);
+    const f = try testClient(&s, &buf).fetchTask(arena, std.testing.io, 0, 1, &failure);
     try std.testing.expectEqual(@as(i64, 1), f.task.?.id);
     try std.testing.expectEqual(@as(i64, 1), f.tasks_version);
     try std.testing.expectEqualStrings("{}", s.nth("FetchTask", 0).body);
@@ -604,12 +637,12 @@ test "a 401 and Connect's unauthenticated are the instance not knowing the runne
     var buf: [64]u8 = undefined;
     const c = testClient(&s, &buf);
     var failure: Failure = .{};
-    try std.testing.expectError(error.Unauthenticated, c.fetchTask(arena, std.testing.io, 0, &failure));
+    try std.testing.expectError(error.Unauthenticated, c.fetchTask(arena, std.testing.io, 0, 1, &failure));
     try std.testing.expectEqual(std.http.Status.unauthorized, failure.status);
     try std.testing.expectEqualStrings("unauthenticated", failure.code);
     try std.testing.expectEqualStrings("unregistered runner", failure.message);
     // A refusal that is not Connect's still says what it was.
-    try std.testing.expectError(error.Unauthenticated, c.fetchTask(arena, std.testing.io, 0, &failure));
+    try std.testing.expectError(error.Unauthenticated, c.fetchTask(arena, std.testing.io, 0, 1, &failure));
     try std.testing.expectEqualStrings("not json", failure.message);
 }
 
@@ -633,7 +666,7 @@ test "other refusals are Rejected, with Connect's code and message" {
     }, &failure));
     try std.testing.expectEqualStrings("invalid_argument", failure.code);
     try std.testing.expectEqualStrings("runner registration token is invalid", failure.message);
-    try std.testing.expectError(error.Rejected, c.fetchTask(arena, std.testing.io, 0, &failure));
+    try std.testing.expectError(error.Rejected, c.fetchTask(arena, std.testing.io, 0, 1, &failure));
     try std.testing.expectEqual(std.http.Status.not_found, failure.status);
     try std.testing.expectEqualStrings("unimplemented", failure.code);
 }
@@ -655,8 +688,8 @@ test "an answer that is not the method's is a BadResponse, not a crash" {
     var failure: Failure = .{};
     try std.testing.expectError(error.BadResponse, c.register(arena, io, .{ .name = "n", .token = "t", .version = "v", .labels = &.{} }, &failure));
     try std.testing.expectError(error.BadResponse, c.declare(arena, io, .{ .version = "v", .labels = &.{} }, &failure));
-    try std.testing.expectError(error.BadResponse, c.fetchTask(arena, io, 0, &failure));
-    try std.testing.expectError(error.BadResponse, c.fetchTask(arena, io, 0, &failure));
+    try std.testing.expectError(error.BadResponse, c.fetchTask(arena, io, 0, 1, &failure));
+    try std.testing.expectError(error.BadResponse, c.fetchTask(arena, io, 0, 1, &failure));
 }
 
 test "a call that is never answered times out instead of hanging" {
@@ -672,17 +705,21 @@ test "a call that is never answered times out instead of hanging" {
     var c = testClient(&s, &buf);
     c.deadline = .fromMilliseconds(200);
     var failure: Failure = .{};
-    try std.testing.expectError(error.Timeout, c.fetchTask(arena, std.testing.io, 0, &failure));
+    try std.testing.expectError(error.Timeout, c.fetchTask(arena, std.testing.io, 0, 1, &failure));
 }
 
-test "Forgejo is sent no capabilities, and an answer with additional tasks is counted" {
+test "Forgejo is sent no capabilities and its task capacity, and answers several tasks" {
     var s: testserver.Server = undefined;
     try s.start();
     defer s.stop();
     try s.reply("Register", "200 OK", registered);
     try s.reply("Declare", "200 OK", registered);
     try s.reply("FetchTask", "200 OK", @embedFile("testdata/fetch-task-forgejo.json"));
-    try s.reply("FetchTask", "200 OK", "{\"task\":{\"id\":\"2\",\"workflowPayload\":\"am9iczoge30K\"},\"additionalTasks\":[{\"id\":\"3\",\"workflowPayload\":\"am9iczoge30K\"}],\"tasksVersion\":\"9\"}");
+    try s.reply("FetchTask", "200 OK", "{\"task\":{\"id\":\"2\",\"workflowPayload\":\"am9iczoge30K\"},\"additionalTasks\":[{\"id\":\"3\",\"workflowPayload\":\"am9iczoge30K\",\"secrets\":{\"S\":\"v\"}},{\"id\":\"4\",\"workflowPayload\":\"am9iczoge30K\"}],\"tasksVersion\":\"9\"}");
+    // Forgejo 14.0.0 and 14.0.1 could answer the tasks in `additionalTasks` alone.
+    try s.reply("FetchTask", "200 OK", "{\"additionalTasks\":[{\"id\":\"5\",\"workflowPayload\":\"am9iczoge30K\"},{\"id\":\"6\",\"workflowPayload\":\"am9iczoge30K\"}]}");
+    // A further task that is no task fails the answer, as a bad first one does.
+    try s.reply("FetchTask", "200 OK", "{\"task\":{\"id\":\"7\",\"workflowPayload\":\"am9iczoge30K\"},\"additionalTasks\":[{\"id\":\"8\"}]}");
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -696,16 +733,43 @@ test "Forgejo is sent no capabilities, and an answer with additional tasks is co
     try std.testing.expect(std.mem.indexOf(u8, s.nth("Register", 0).body, "capabilities") == null);
     try std.testing.expect(std.mem.indexOf(u8, s.nth("Declare", 0).body, "capabilities") == null);
 
-    const f = try c.fetchTask(arena, io, 0, &failure);
+    const f = try c.fetchTask(arena, io, 0, 1, &failure);
     try std.testing.expect(f.task != null);
-    try std.testing.expectEqual(@as(usize, 0), f.additional);
+    try std.testing.expectEqual(@as(usize, 0), f.additional.len);
     // The payload is Forgejo's: 4-space indents and "on".
     try std.testing.expect(std.mem.indexOf(u8, f.task.?.workflow, "jobs:") != null);
     try std.testing.expect(f.task.?.context.object.get("job_name") != null);
     try std.testing.expect(f.task.?.context.object.get("workflow_sha") == null);
-    const g = try c.fetchTask(arena, io, 0, &failure);
-    try std.testing.expectEqual(@as(usize, 1), g.additional);
+    // The capacity is an int64, so a string, as forgejo-runner sends it.
+    try std.testing.expectEqualStrings("{\"taskCapacity\":\"1\"}", s.nth("FetchTask", 0).body);
+
+    const g = try c.fetchTask(arena, io, 4, 3, &failure);
+    try std.testing.expectEqualStrings("{\"tasksVersion\":\"4\",\"taskCapacity\":\"3\"}", s.nth("FetchTask", 1).body);
+    try std.testing.expectEqual(@as(i64, 2), g.task.?.id);
     try std.testing.expectEqual(@as(i64, 9), g.tasks_version);
-    // taskCapacity is never sent.
-    try std.testing.expect(std.mem.indexOf(u8, s.nth("FetchTask", 0).body, "taskCapacity") == null);
+    try std.testing.expectEqual(@as(usize, 2), g.additional.len);
+    var other: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer other.deinit();
+    const third = try parseTask(other.allocator(), g.additional[0]);
+    try std.testing.expectEqual(@as(i64, 3), third.id);
+    try std.testing.expectEqualStrings("v", third.secrets[0].value);
+    try std.testing.expectEqual(@as(i64, 4), (try parseTask(other.allocator(), g.additional[1])).id);
+
+    const h = try c.fetchTask(arena, io, 0, 2, &failure);
+    try std.testing.expectEqual(@as(i64, 5), h.task.?.id);
+    try std.testing.expectEqual(@as(usize, 1), h.additional.len);
+    try std.testing.expectError(error.BadResponse, c.fetchTask(arena, io, 0, 2, &failure));
+}
+
+test "Gitea is not sent a task capacity" {
+    var s: testserver.Server = undefined;
+    try s.start();
+    defer s.stop();
+    try s.reply("FetchTask", "200 OK", "{\"tasksVersion\":\"4\"}");
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var buf: [64]u8 = undefined;
+    var failure: Failure = .{};
+    _ = try testClient(&s, &buf).fetchTask(arena_state.allocator(), std.testing.io, 0, 3, &failure);
+    try std.testing.expectEqualStrings("{}", s.nth("FetchTask", 0).body);
 }

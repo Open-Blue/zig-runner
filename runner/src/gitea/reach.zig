@@ -175,6 +175,37 @@ pub fn viewed(arena: Allocator, io: std.Io, subnet: net.Subnet, job: job_mod.Job
     return out;
 }
 
+/// `url` with its `from` prefix (an instance's address, a trailing `/` aside) replaced by `to`,
+/// as `viewed` moves the instance; as it is when it is not on `from`, or `from` is `to`.
+pub fn rebased(arena: Allocator, url: []const u8, from: []const u8, to: []const u8) Allocator.Error![]const u8 {
+    const base = std.mem.trimEnd(u8, from, "/");
+    if (base.len == 0 or std.mem.eql(u8, base, std.mem.trimEnd(u8, to, "/"))) return url;
+    if (!std.mem.startsWith(u8, url, base)) return url;
+    const rest = url[base.len..];
+    if (rest.len > 0 and rest[0] != '/' and rest[0] != '?') return url;
+    return std.fmt.allocPrint(arena, "{s}{s}", .{ std.mem.trimEnd(u8, to, "/"), rest });
+}
+
+test "an address on the instance moves with it, and no other does" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const url = "http://127.0.0.1:3300/api/actions/_apis/pipelines/workflows/4/idtoken?placeholder=true";
+    try std.testing.expectEqualStrings(
+        "http://10.211.0.1:3300/api/actions/_apis/pipelines/workflows/4/idtoken?placeholder=true",
+        try rebased(arena, url, "http://127.0.0.1:3300", "http://10.211.0.1:3300"),
+    );
+    try std.testing.expectEqualStrings(
+        "http://10.211.0.1:3300/api/x",
+        try rebased(arena, "http://127.0.0.1:3300/api/x", "http://127.0.0.1:3300/", "http://10.211.0.1:3300/"),
+    );
+    // Not on the instance's address (another port is another server), or nothing moved.
+    try std.testing.expectEqualStrings("http://127.0.0.1:33001/x", try rebased(arena, "http://127.0.0.1:33001/x", "http://127.0.0.1:3300", "http://10.211.0.1:3300"));
+    try std.testing.expectEqualStrings("https://sso.example/t", try rebased(arena, "https://sso.example/t", "http://127.0.0.1:3300", "http://10.211.0.1:3300"));
+    try std.testing.expectEqualStrings(url, try rebased(arena, url, "http://127.0.0.1:3300", "http://127.0.0.1:3300/"));
+    try std.testing.expectEqualStrings("", try rebased(arena, "", "http://127.0.0.1:3300", "http://10.211.0.1:3300"));
+}
+
 test "a URL's host and port, with the scheme's default" {
     const a = target("http://127.0.0.1:3300/").?;
     try std.testing.expectEqualStrings("127.0.0.1", a.host);

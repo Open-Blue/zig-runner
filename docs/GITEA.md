@@ -36,9 +36,13 @@ be removed from the environment. Starting again declares the labels again, so a 
 instance's reason; delete the state file to register a new one. A state file left from another
 instance is not used.
 
-`RUNNER_COUNT` pollers share the one registration (act_runner's `capacity`), each running one task at
-a time; `RUNNER_GITEA_FETCH_INTERVAL` and `RUNNER_GITEA_FETCH_INTERVAL_MAX` set how often an idle
-runner asks (2 s, growing to 60 s). The runner stops cleanly on SIGTERM and cancels a job the instance
+`RUNNER_COUNT` runners share the one registration (act_runner's and forgejo-runner's `capacity`),
+each running one task at a time. They take turns to ask: one fetch at a time for the pool, as
+forgejo-runner does. A fetch from Forgejo (14 and later) asks for a task for each runner that is
+free and past the memory gate (`taskCapacity`), and the tasks beyond the first go to the other
+runners waiting, so a burst of jobs starts in one round trip; Gitea answers one task a fetch.
+`RUNNER_GITEA_FETCH_INTERVAL` and `RUNNER_GITEA_FETCH_INTERVAL_MAX` set how often the pool asks
+while there is nothing (2 s, growing to 60 s). The runner stops cleanly on SIGTERM and cancels a job the instance
 cancels (the job's `timeout-minutes` too).
 
 A job's steps reach the instance, if it is on the host's loopback, LAN or tailnet, through an
@@ -129,9 +133,9 @@ and `forgejo/runner` (`internal/app/run/runner.go`, `act/runner/run_context.go`)
 | `GITHUB_TOKEN`, `FORGEJO_TOKEN` in the environment | not set | both, the job's token | not set: a step gets the token only where the workflow passes `${{ secrets.GITHUB_TOKEN }}`, as on GitHub (a difference on purpose for `GITHUB_TOKEN` itself: it is not in an action's environment. An action step does get `ACTIONS_RUNTIME_TOKEN`, in the next row, as act_runner gives it, and on Gitea that token also authenticates API requests while the task runs; see "Artifacts and the cache") |
 | `ACTIONS_RUNTIME_URL`, `ACTIONS_RUNTIME_TOKEN`, `ACTIONS_RESULTS_URL` | the instance's artifact service, the task's runtime token | the same | set for the steps that run an action (not for `run:` steps, as on GitHub): `ACTIONS_RUNTIME_URL` is the instance's `/api/actions_pipeline/`, `ACTIONS_RESULTS_URL` the instance, `ACTIONS_RUNTIME_TOKEN` the task's runtime token, which the log masks |
 | `ACTIONS_CACHE_URL`, `ACTIONS_CACHE_MODE` | the runner's cache proxy | the same | `ACTIONS_CACHE_URL` is the runner's own cache service, for the steps that run an action; `ACTIONS_CACHE_MODE` is not set (see "Artifacts and the cache") |
-| `ACTIONS_ID_TOKEN_REQUEST_URL`, `_TOKEN` | from the task's context, when it has them | from `forgejo_actions_id_token_request_*` | not set |
+| `ACTIONS_ID_TOKEN_REQUEST_URL`, `_TOKEN` | from the task's context, when it has them | from `forgejo_actions_id_token_request_*`, empty without them | the same, on every step, when the task has them (Forgejo 15 and later, for a job with `enable-openid-connect: true`, never a fork's pull request); not set without them. The token is masked; the URL moves with the instance's address when that is the host's loopback (see "Reaching the instance from a job") |
 | `ACT`, `ACT_SKIP_CHECKOUT`, `JOB_CONTAINER_NAME`, `ImageOS` | set by act | set by act | not set: they name the runner's implementation |
-| `RUNNER_PERFLOG`, `RUNNER_TRACKING_ID` | not set | from the task | not set |
+| `RUNNER_PERFLOG`, `RUNNER_TRACKING_ID` | `/dev/null` and empty, unless the runner's own environment sets them (`gitea/act`'s `withGithubEnv`) | the same | `/dev/null` and empty (set, with no value), on Gitea and Forgejo |
 
 The runner's own variables (`RUNNER_OS`, `RUNNER_ARCH`, `RUNNER_TEMP`, `RUNNER_TOOL_CACHE`, `RUNNER_NAME`...)
 are GitHub's, set the same on every platform. The first rows are tested over a Gitea-style and a

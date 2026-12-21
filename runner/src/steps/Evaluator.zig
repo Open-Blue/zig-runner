@@ -463,8 +463,14 @@ pub fn defaultEnv(ev: *const Evaluator) ![]const job_mod.EnvVar {
 /// (docs/GITEA.md has the table): Gitea's `GITEA_ACTIONS`, its runner version and run id, and
 /// Forgejo's `FORGEJO_ACTIONS`, its runner version and a `FORGEJO_` twin of the `GITHUB_` ones it
 /// copies. `GITHUB_TOKEN` and `FORGEJO_TOKEN` are not set in the environment (docs/GITEA.md says why).
+/// Both runners' act also sets `RUNNER_PERFLOG` (`/dev/null` unless the runner's own environment
+/// names a file) and `RUNNER_TRACKING_ID` (empty unless it does), in `withGithubEnv`.
 fn forgeEnv(ev: *const Evaluator, out: *std.ArrayList(job_mod.EnvVar)) !void {
     const version = @import("../version.zig").string;
+    if (ev.job.github.forge != .github) try out.appendSlice(ev.arena, &.{
+        .{ .name = "RUNNER_PERFLOG", .value = "/dev/null" },
+        .{ .name = "RUNNER_TRACKING_ID", .value = "" },
+    });
     switch (ev.job.github.forge) {
         .github => {},
         .gitea => {
@@ -600,6 +606,31 @@ test "a Gitea or Forgejo job's steps see what act_runner and forgejo-runner set 
     try std.testing.expectEqualStrings("", envValue(env, "FORGEJO_ACTION_REF").?);
     // The token is not copied into the environment, under either name.
     try std.testing.expect(envValue(env, "FORGEJO_TOKEN") == null and envValue(env, "GITHUB_TOKEN") == null);
+}
+
+test "a Gitea or Forgejo job's steps get RUNNER_PERFLOG and an empty RUNNER_TRACKING_ID, a GitHub job's neither" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var job = testJob(&.{});
+    job.context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"github":{"t":2,"d":[{"k":"repository","v":"o/r"}]}}
+    , .{});
+    var env = try (try Evaluator.init(arena, &job)).defaultEnv();
+    try std.testing.expect(envValue(env, "RUNNER_PERFLOG") == null and envValue(env, "RUNNER_TRACKING_ID") == null);
+    for ([_]job_mod.Forge{ .gitea, .forgejo }) |forge| {
+        job.github.forge = forge;
+        const ev = try Evaluator.init(arena, &job);
+        env = try ev.defaultEnv();
+        try std.testing.expectEqualStrings("/dev/null", envValue(env, "RUNNER_PERFLOG").?);
+        // Set, and empty, as forgejo-runner's own tests want it (`${RUNNER_TRACKING_ID-x}` is "").
+        try std.testing.expectEqualStrings("", envValue(env, "RUNNER_TRACKING_ID").?);
+        // Set again over what the workflow's env says, as the other RUNNER_ names are.
+        const mine = [_]job_mod.EnvVar{ .{ .name = "RUNNER_PERFLOG", .value = "/tmp/p" }, .{ .name = "KEEP", .value = "1" } };
+        const kept = try ev.withoutReapplied(&mine);
+        try std.testing.expectEqual(@as(usize, 1), kept.len);
+        try std.testing.expectEqualStrings("KEEP", kept[0].name);
+    }
 }
 
 test "the env context reaches processes but for the defaults GitHub sets again" {

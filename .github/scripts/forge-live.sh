@@ -15,6 +15,11 @@
 #   cache-*    actions/cache v4 and v3 against the runner's cache service: a save, a restore in a
 #              later run by the key and by a restore key's prefix, a miss, and a fork's pull request
 #              (from an organization's fork) whose save a trusted run after it does not restore
+#   burst      three jobs at once for the pool's three runners; on Forgejo 14 and later they must
+#              come in one fetch (`taskCapacity`, the runner's log says so)
+#   oidc       Forgejo 15 and later only: `enable-openid-connect: true`, and an id token requested
+#              with ACTIONS_ID_TOKEN_REQUEST_URL and _TOKEN by a run step (curl) and an action
+#              (getIDToken), its claims checked
 #
 #   forge-live.sh --forge gitea|forgejo --bin PATH [--out DIR] [--setup-only]
 #       --forge       which instance to start (ZR_FORGE_IMAGE overrides its image)
@@ -118,6 +123,18 @@ main() {
 		sleep 1
 	done
 	curl -fsS -o /dev/null "$url/api/v1/version" || { docker logs "$instance" 2>&1 | tail -20 >&2 && exit 1; }
+	# What the instance's version has: Forgejo answers several tasks a fetch from 14, id tokens from 15.
+	version=$(curl -fsS "$url/api/v1/version" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["version"])')
+	major=${version%%.*}
+	[[ $major =~ ^[0-9]+$ ]] || major=0
+	batch=0 oidc=0
+	if [[ $forge == forgejo ]]; then
+		((major >= 14)) && batch=1
+		((major >= 15)) && oidc=1
+	fi
+	workflows="actions env services artifacts features cache-save cache-restore cache-pr cache-check burst"
+	((oidc)) && workflows+=" oidc"
+	echo "forge-live: $forge $version: several tasks a fetch checked: $batch, OIDC checked: $oidc"
 	docker exec -u git "$instance" "$cli" admin user create --admin --username zradmin --email zr@localhost \
 		--password "$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')" --must-change-password=false >/dev/null
 	umask 077
@@ -140,7 +157,7 @@ main() {
 	put act sub/action.yml "$act_action"
 	put main .gitea/actions/mine/action.yml "$act_action"
 	api -o /dev/null -X POST -d '{"tag_name":"v1","target":"main"}' "$url/api/v1/repos/zradmin/act/tags"
-	for w in actions env services artifacts features cache-save cache-restore cache-pr cache-check; do
+	for w in $workflows; do
 		put main ".gitea/workflows/$w.yml" "$(workflow "$w" "$url" "$port" "$prefix")"
 	done
 	api "$url/api/v1/repos/zradmin/main/contents/.gitea/workflows/actions.yml" >/dev/null
@@ -194,7 +211,8 @@ nft add table ip filter
 nft add chain ip filter FORWARD '{ type filter hook forward priority 0; policy drop; }'
 mkdir -p /store/tmp /store/state /store/native
 export TMPDIR=/store/tmp
-export RUNNER_PREWARM=false RUNNER_COUNT=1
+# Three runners, for the burst: the runs before it come one at a time, so one runner takes each.
+export RUNNER_PREWARM=false RUNNER_COUNT=3
 # Pull requests too, for cache-pr: a fork's is run, in the untrusted scope (its head is the fork).
 export RUNNER_TRUSTED_REFS='refs/heads/main,refs/pull/*' RUNNER_TRUSTED_EVENTS=workflow_dispatch,pull_request RUNNER_LABELS=live
 export RUNNER_PLATFORM="$FORGE_PLATFORM" RUNNER_GITEA_URL="$FORGE_URL" RUNNER_GITEA_FETCH_INTERVAL=1
@@ -279,6 +297,12 @@ IN
 	done
 	run_one cache-pr success "$(latest)" fork_pr
 	run_one cache-check success "$(latest)" dispatch cache-check
+	run_one burst success "$(latest)" dispatch burst
+	if ((batch)) && ! grep -aqE "the instance sent [23] tasks for [23] runner" "$out/runner.log"; then
+		echo "forge-live: $forge burst: the three jobs did not come in one fetch (taskCapacity)" >&2
+		failed=1
+	fi
+	if ((oidc)); then run_one oidc success "$(latest)" dispatch oidc; fi
 	cp "$out/runner.log" "$out/runner.log.keep" 2>/dev/null || true
 	if ((failed)); then
 		echo "forge-live: a run did not end as it should; the runner's log:" >&2
