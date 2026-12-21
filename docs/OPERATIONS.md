@@ -42,8 +42,8 @@ pool takes the jobs it can run off that queue:
 
 | Job | Where |
 | --- | --- |
-| `ci`'s Tests (x86_64), Release builds, Database tests; `release`'s Binaries (check), Binaries (same as zig build) | the pool, x86_64 |
-| `ci`'s Tests (arm64), Release builds (arm64) | the pool, arm64 |
+| `ci`'s Tests (x86_64), Database tests; `release`'s Binaries (check), Binaries (same as zig build), Release builds | the pool, x86_64 |
+| `ci`'s Tests (arm64); `release`'s Release builds (arm64) | the pool, arm64 |
 | `ci`'s Tests (x86_64, cold) and Tests (arm64, cold), the merge queue only | GitHub's runners, cold, so a build that works only warm, or only on the pool, still fails before `main`, and the rootless native tests run on every merge |
 | Native tests as root, End to end, Live gitea and forgejo, Workflows, `release`'s Image | GitHub's runner (docs/CI.md, "Where jobs run", says why each) |
 

@@ -232,8 +232,9 @@ jobs:
           gh release edit "$TAG" --draft=false
 
   # The pull request's (and the merge group's) check of the same build: everything into dist/,
-  # nothing published. The binaries go to the image check; binaries-zig-build checks them against
-  # `zig build`.
+  # nothing published. The run's one release build of each target (#524): the binaries go to the
+  # image check, to Release builds and Release builds (arm64), which run them, and to
+  # binaries-zig-build, which checks them against `zig build`.
   binaries-check:
     name: Binaries (check)
     needs: changes
@@ -272,14 +273,15 @@ jobs:
           retention-days: 1
 
   # The x86_64 binary build-binaries.sh makes must be byte for byte what `zig build` makes, so the
-  # module graph it gives the compiler cannot drift from build.zig's. A job of its own, beside
-  # binaries-check rather than after its build: `zig build` first compiles Zig's build system (about
-  # 100 s on an empty cache), and the image check need not wait for that. Both builds here at once.
+  # module graph it gives the compiler cannot drift from build.zig's. `zig build` here, compared
+  # with binaries-check's binary rather than a second build of its own: the same compiler, the same
+  # sources and the same version, so the same bytes, whichever host built them. After
+  # binaries-check, beside the image check, which does not wait for this.
   binaries-zig-build:
     name: Binaries (same as zig build)
-    needs: changes
+    needs: binaries-check
     if: >-
-      ${{ !cancelled() && needs.changes.outputs.code != 'false'
+      ${{ !cancelled() && needs.binaries-check.result == 'success'
       && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
     # On the pre-prod pool for this repository's own pull requests and the merge queue, once
     # PREPROD_POOL names x86_64; otherwise GitHub's runner (ci.yml's `test` says how jobs are routed).
@@ -292,17 +294,67 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries
+          path: ${{ runner.temp }}/dist
+
       - name: Install Zig
         run: .github/scripts/install-zig.sh
 
       - name: The same as zig build
         run: |
-          .github/scripts/build-binaries.sh "$TAG" dist &
-          direct=$!
           (cd runner && zig build -Doptimize=ReleaseSafe -Dstrip -Dtarget=x86_64-linux-musl \
             -Dversion="$TAG" --prefix "$RUNNER_TEMP/zig-build")
-          wait "$direct"
-          cmp "$RUNNER_TEMP/zig-build/bin/runner" dist/zig-runner-linux-x86_64
+          cmp "$RUNNER_TEMP/zig-build/bin/runner" "$RUNNER_TEMP/dist/zig-runner-linux-x86_64"
+
+  # The release's builds of both targets in ReleaseSafe, which nothing else compiles before the tag
+  # (the tests build x86_64 in Debug): code that compiles there and not for aarch64, or not in
+  # ReleaseSafe, would otherwise fail first at the release, after the tag, which cannot be cut
+  # again. Built once, by binaries-check (which also checks their hardening), and each run here on
+  # its own architecture: the x86_64 binary on x86_64, the aarch64 one on GitHub's arm64 runner or
+  # razorbill (a Pi, prod), which would otherwise be the first machine ever to execute it. Once a
+  # static PIE runs, it has relocated itself, before anything else. Until #524 these were ci.yml's,
+  # each with a build of its own; the names are the required checks'.
+  release-builds:
+    name: Release builds
+    needs: binaries-check
+    if: >-
+      ${{ !cancelled() && needs.binaries-check.result == 'success'
+      && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
+    runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries
+          path: ${{ runner.temp }}/dist
+
+      - name: The x86_64 binary run
+        run: |
+          chmod +x "$RUNNER_TEMP/dist/zig-runner-linux-x86_64"
+          "$RUNNER_TEMP/dist/zig-runner-linux-x86_64" --version
+
+  arm64-builds:
+    name: Release builds (arm64)
+    needs: binaries-check
+    if: >-
+      ${{ !cancelled() && needs.binaries-check.result == 'success'
+      && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
+    runs-on: ${{ contains(vars.PREPROD_POOL, 'arm64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","arm64"]') || 'ubuntu-26.04-arm' }}
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries
+          path: ${{ runner.temp }}/dist
+
+      - name: The aarch64 binary run
+        run: |
+          chmod +x "$RUNNER_TEMP/dist/zig-runner-linux-aarch64"
+          "$RUNNER_TEMP/dist/zig-runner-linux-aarch64" --version
 
   # A run by hand pushes an image for a tag that is already released, so it waits for the
   # maintainer's approval in the prod environment, which also refuses a run from any branch but
