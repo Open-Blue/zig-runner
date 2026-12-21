@@ -11,6 +11,7 @@ const proc_stats = @import("proc_stats.zig");
 const collector = @import("native/collector.zig");
 
 const forward = @import("native/forward.zig");
+const rootless_net = @import("native/rootless_net.zig");
 const tool_trees = @import("native/tool_trees.zig");
 const native_publish = @import("native/publish.zig");
 const trust = @import("trust.zig");
@@ -89,6 +90,7 @@ comptime {
     _ = @import("native/container_options.zig");
     _ = @import("native/images.zig");
     _ = @import("native/forward.zig");
+    _ = @import("native/rootless_net.zig");
     _ = @import("native/publish.zig");
     _ = @import("native/volumes.zig");
     _ = @import("native/docker_action.zig");
@@ -182,6 +184,7 @@ pub fn main(process_init: std.process.Init) !u8 {
     if (args.len == 5 and std.mem.eql(u8, args[1], sandbox.userns_command))
         return sandbox.usernsMain(arena, args[2], args[3], args[4]);
     if (args.len >= 3 and std.mem.eql(u8, args[1], nft.command)) return nft.main(args[2..]);
+    if (args.len >= 4 and std.mem.eql(u8, args[1], rootless_net.command)) return rootless_net.main(arena, io, args[2..]);
     if (args.len >= 2 and std.mem.eql(u8, args[1], key_diff.command)) return keyDiff(arena, init, args[2..]);
     if (try printVersionIfAsked(io, args)) return @backingInt(Exit.done);
     // `zig-runner scale`: the poller that starts runner machines when jobs wait for them

@@ -471,6 +471,9 @@ jobs:
             # with each job's own ids and network (nft makes its NAT), in `native-root`.
             # Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; lift it on this throwaway VM.
             ../.github/scripts/allow-userns.sh
+            # A rootless job's own network for its services (docs/rootless-services.md): without
+            # slirp4netns the services tests skip rootless, saying so.
+            sudo ../.github/scripts/apt.sh install slirp4netns uidmap
             ZIG_RUNNER_REQUIRE_NATIVE=1 ../.github/scripts/memory-peak.sh compile-and-run -- ../.github/scripts/zig-test.sh
           else
             ../.github/scripts/self-hosted-test.sh

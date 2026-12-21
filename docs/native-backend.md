@@ -64,8 +64,9 @@ its spec as one JSON line on stdin, never on a command line, with stdin kept ope
 
 `Backend.unsupported`'s list, each named in "Set up job" when a job fails on it: a machine whose
 probe fails; a job the runner does not vouch for, unless the runner is root and bounds its jobs
-(P5); a job that cannot get a cgroup ("Bounded jobs"); on a rootless runner, `services:`, `ports:`,
-a non-root image `USER` and the provisioned default image ("Rootless"); a container option, volume
+(P5); a job that cannot get a cgroup ("Bounded jobs"); on a rootless runner, a job container's
+`ports:`, a non-root image `USER` for the steps and the provisioned default image, and `services:`
+where the machine lacks what they need ("Rootless"); a container option, volume
 or port the native job does not carry out ("Job container options"); a Dockerfile feature the
 builder refuses, or a JavaScript action whose runtime cannot be pulled (P7); a service image given
 by an expression (P6); and `dagger call` in a step, which needs a Dagger engine. Steps that run
@@ -104,7 +105,8 @@ On a root runner, each step runs:
   prefix is reached only out of the host's default-route interfaces, as the internet is: not a
   tailnet peer behind `tailscale0`, nor the host itself; `0.0.0.0/0` turns the block off. Its
   nameservers and the Gitea or Forgejo instance the runner serves stay reachable wherever they are.
-  Rootless jobs share the host's network (below), so none of this applies to them. The job reaches nothing on the host (`input` drops
+  A rootless job without services shares the host's network (below), so none of this applies to it;
+  one with services has its own, with the same reach ("Rootless"). The job reaches nothing on the host (`input` drops
   whatever comes from `zr0` and is not a reply) and nothing reaches the job unasked (`output` and
   `forward` drop what goes to `zr0` and is not a reply). Jobs cannot reach each other: each port is
   isolated (`IFLA_BRPORT_ISOLATED`), a per-slot bridge table pins the job's IPv4 address and MAC
@@ -167,9 +169,27 @@ step before it kills it (#379), as GitHub's runner does (`ProcessInvoker.cs`: SI
 Rootless is for tests and the laptop, off unless `RUNNER_NATIVE_ROOTLESS=1`: without it, a runner
 that is not root refuses to start, saying why. A user namespace maps
 the runner's user to root, with overlay's `userxattr` (Linux 5.11). Only one id is mapped and steps
-share the host's network, so `services:`, `ports:`, non-root image users and the provisioned default
-image fail the job ("What native does not run yet"). Per-job cgroups need a delegated cgroup:
-`systemd-run --user --scope -p Delegate=yes zig-runner ...` with `RUNNER_NATIVE_CGROUP=self`.
+share the host's network, so a job container's `ports:`, non-root image users for the steps and the
+provisioned default image fail the job ("What native does not run yet"). Per-job cgroups need a
+delegated cgroup: `systemd-run --user --scope -p Delegate=yes zig-runner ...` with
+`RUNNER_NATIVE_CGROUP=self`.
+
+A job with `services:` gets a user namespace and a network of its own when its services start
+([rootless-services.md](rootless-services.md), `rootless_net.zig`). A helper
+(`native-rootless-net`) makes the user namespace, mapped by `newuidmap` and `newgidmap`: the
+job's root is the runner's user, ids 1 to 65535 the first of its range in `/etc/subuid` and
+`/etc/subgid`. Services run in it with that range, so an entrypoint that drops to its own user
+(postgres's `gosu`) works; steps run in a namespace of their own inside it that maps only root, as
+without services. The helper's network namespace has `lo` (with fe80::1 besides ::1, as a root runner's job has it, so a server's and a client's `localhost` meet), slirp4netns's `tap0` for the internet
+(`--configure --disable-host-loopback --enable-sandbox --enable-seccomp`, ended by a pipe the
+runner holds) and an `output` table (`nft.jobEgress`) that keeps the job to what a root runner's
+job reaches: its nameservers, `RUNNER_NATIVE_EGRESS_ALLOW`, not the private ranges nor the host's
+own addresses. Services are reached by name and published ports as on a root runner. When the job
+ends the helper, as the job's root, removes the services' directories, whose files belong to
+subordinate ids; a dead runner's are removed by the next one's sweep through the same helper. A
+machine without `uidmap`, slirp4netns, a range for the user, or (where Ubuntu restricts them) the
+runner's AppArmor profile fails such a job in "Set up job", naming what is missing; `--check`'s
+`services` line says the same ([OPERATIONS.md](OPERATIONS.md), "Rootless runners and services").
 
 Where AppArmor restricts unprivileged user namespaces
 (`kernel.apparmor_restrict_unprivileged_userns=1`), the sandbox starts under util-linux's
@@ -657,8 +677,10 @@ the blobs, images, provisioned rootfs and seeds. It runs at the end of every job
 - **The gate** (`Backend.untrustedRefusal`): a job the runner does not vouch for runs only on a
   root runner whose jobs have `memory.max` and `pids.max`; anywhere else it fails, saying why.
 
-Not done: rootless untrusted jobs (a userspace network stack and subordinate ids through
-`newuidmap`). A rootless runner never runs an untrusted job: such a job fails in "Set up job".
+Not done: rootless untrusted jobs. A rootless job has a network and subordinate ids of its own
+only for its services ("Rootless"); its steps' root is the runner's own user, and a job without
+services shares the host's network. A rootless runner never runs an untrusted job: such a job fails
+in "Set up job".
 
 ### P6: services
 

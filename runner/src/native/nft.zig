@@ -152,6 +152,61 @@ pub fn apply(
     }
 }
 
+/// The rules of a rootless job's own network (`rootless_net.zig`), made by its helper in that
+/// namespace, which only the job's user namespace owns: what may leave the job by slirp4netns,
+/// which makes each connection from the host's network as the runner's user. As a root runner's
+/// job (`ruleBatch`'s `forward` and `input`): its own loopback, DNS to its nameservers, the
+/// prefixes the operator allows, then nothing in the private ranges around the host
+/// (`net.lan_blocked`, which holds slirp4netns's own 10.0.2.2, the host's loopback, and 10.0.2.3)
+/// nor at the host's own addresses (`own`), and the rest of the internet. Null when made, else why
+/// not. A step cannot change them: its user namespace is a child of the owner's, so it has no
+/// capability over this network.
+pub fn jobEgress(dns: []const [4]u8, allow: []const net.Prefix, own: []const [4]u8) ?[]const u8 {
+    var sock = Socket.open() catch return "cannot open an nftables netlink socket";
+    defer sock.close();
+    var buf: [48 * 1024]u8 align(4) = undefined;
+    var b: Batch = .init(&buf, sock.seq);
+    b.tableMsg(.NEWTABLE, linux.NLM_F_CREATE);
+    b.baseChain("output", "filter", hook_output, priority_filter);
+    var r = b.rule(table, "output", linux.NLM_F_APPEND);
+    b.ifname(.oif, .eq, "lo\x00");
+    b.verdict(nf_accept);
+    b.endRule(r);
+    for (dns) |addr| for ([_]u8{ ipproto_udp, ipproto_tcp }) |proto| {
+        r = b.rule(table, "output", linux.NLM_F_APPEND);
+        b.payloadEq(nft_payload_network_header, 16, &addr);
+        b.l4proto(proto);
+        b.payloadEq(nft_payload_transport_header, 2, &.{ 0, 53 });
+        b.verdict(nf_accept);
+        b.endRule(r);
+    };
+    for (allow) |p| {
+        r = b.rule(table, "output", linux.NLM_F_APPEND);
+        b.destIn(p);
+        b.verdict(nf_accept);
+        b.endRule(r);
+    }
+    for (net.lan_blocked) |p| {
+        r = b.rule(table, "output", linux.NLM_F_APPEND);
+        b.destIn(p);
+        b.counter();
+        b.verdict(nf_drop);
+        b.endRule(r);
+    }
+    for (own) |a| {
+        r = b.rule(table, "output", linux.NLM_F_APPEND);
+        b.destIn(.{ .base = a, .len = 32 });
+        b.counter();
+        b.verdict(nf_drop);
+        b.endRule(r);
+    }
+    const bytes = b.finish();
+    if (b.overflow) return "the job's rules do not fit their batch";
+    const e = sock.send(bytes, b.first_seq, b.seq, b.acks) catch |err| return @errorName(err);
+    if (e == .SUCCESS) return null;
+    return explain(e);
+}
+
 /// Where the processes of one host record which instances their jobs may reach (`net.allow`), one
 /// line each, `<pid> <IPv4> <port>`, so that the rules one makes (`apply` replaces the table
 /// whole) carry what the others' jobs need too. A line of a process that is gone is dropped. Read

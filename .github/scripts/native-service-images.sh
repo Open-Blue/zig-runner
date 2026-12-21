@@ -10,15 +10,20 @@
 # test reads from <dir> (one per name), so a bump here needs no edit there. The filesystem is
 # unpacked as root (sudo when not), so its files keep the image's owners: a service's entrypoint
 # changes to its own user (postgres, redis) and must find its files as the image has them.
+#
+# `native-service-images.sh <dir> rootless` unpacks them as the user instead, owned by the user, as a
+# rootless runner's own pull unpacks an image: for the test's rootless pass, whose services run in a
+# user namespace where the user is root (docs/rootless-services.md).
 set -euo pipefail
 
-dir=${1:?usage: native-service-images.sh <dir>}
+dir=${1:?usage: native-service-images.sh <dir> [rootless]}
+mode=${2:-}
 images=(
 	"postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f"
 	"redis:8-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483"
 )
 as_root=()
-if [[ $(id -u) != 0 ]]; then as_root=(sudo); fi
+if [[ $(id -u) != 0 && $mode != rootless ]]; then as_root=(sudo); fi
 
 mkdir -p "$dir"
 for pinned in "${images[@]}"; do

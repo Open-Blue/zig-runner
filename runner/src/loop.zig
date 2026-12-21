@@ -2025,11 +2025,15 @@ test "backoffSecs doubles from 5s up to 5 minutes" {
 
 /// A runner for tests that make requests but run no job: its log lines go to `log`.
 pub fn testRunner(arena: Allocator, log: *sink.LogSink, err: *std.Io.Writer, cfg: *Config) Runner {
+    // Empty: what a test's runner reads of it (a rootless runner's tools for services, on PATH)
+    // is then not found.
+    const environ = arena.create(std.process.Environ.Map) catch @panic("out of memory");
+    environ.* = .init(arena);
     return .{
         .arena = arena,
         .gpa = std.testing.allocator,
         .io = std.testing.io,
-        .environ = undefined,
+        .environ = environ,
         .cfg = cfg,
         .log = log,
         .err = err,
