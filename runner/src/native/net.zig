@@ -583,10 +583,12 @@ pub const Socket = struct {
         }
     }
 
-    /// Inside a job's namespace: `lo` and `eth0` up, `eth0` with slot `n`'s address, and the
-    /// default route through the bridge.
+    /// Inside a job's namespace: `lo` and `eth0` up, `lo` with `lo_ipv6` too, `eth0` with slot
+    /// `n`'s address, and the default route through the bridge.
     pub fn configureJob(s: *Socket, subnet: Subnet, slot: u32) !void {
-        try s.up(s.index("lo") orelse return error.NoLoopback);
+        const lo = s.index("lo") orelse return error.NoLoopback;
+        try s.up(lo);
+        try s.addLoopbackIpv6(lo);
         const eth = s.index("eth0") orelse return error.NoVeth;
         try s.addAddress(eth, subnet.jobAddress(slot), subnet.prefix);
         try s.up(eth);
@@ -595,6 +597,26 @@ pub const Socket = struct {
         const gw = subnet.gateway();
         m.attrBytes(rta_gateway, &gw);
         try expect(s.request(&m), false);
+    }
+
+    /// `lo_ipv6` on the job's `lo`. Where the kernel has no IPv6 (`ipv6.disable=1`) or `lo` has
+    /// it off, `lo` has no ::1 either, `localhost` is 127.0.0.1 alone, and there is nothing to add.
+    fn addLoopbackIpv6(s: *Socket, lo: i32) !void {
+        var m: Message = .init(.RTM_NEWADDR, linux.NLM_F_CREATE | linux.NLM_F_EXCL);
+        m.put(IfAddrMsg, .{
+            .family = linux.AF.INET6,
+            .prefixlen = 128,
+            .flags = ifa_f_nodad,
+            .index = std.math.cast(u32, lo) orelse return error.Netlink,
+        });
+        m.attrBytes(ifa_local, &lo_ipv6);
+        switch (s.request(&m)) {
+            .SUCCESS, .EXIST, .AFNOSUPPORT, .ACCES => {},
+            else => |e| {
+                std.log.debug("rtnetlink: {s}", .{@tagName(e)});
+                return error.Netlink;
+            },
+        }
     }
 
     fn addAddress(s: *Socket, i: i32, addr: [4]u8, prefix: u8) !void {
@@ -643,6 +665,14 @@ const ifla_info_data = 2;
 const veth_info_peer = 1;
 const ifa_address = 1;
 const ifa_local = 2;
+const ifa_f_nodad = 0x02;
+/// An IPv6 address of the job's `lo` besides ::1 (fe80::1/128, link-local), which leads nowhere:
+/// it is there for glibc's `AI_ADDRCONFIG`, which counts any IPv6 address but ::1 as IPv6
+/// configured. Without one (the job's `eth0` has no IPv6), a client's `localhost` is 127.0.0.1
+/// alone while a server's, asked with no hints, is ::1 first: Node's `server.listen(port,
+/// 'localhost')` then listens on ::1 and `net.connect(port, 'localhost')` is refused at
+/// 127.0.0.1. GitHub's runner has eth0's link-local address, so both get ::1 there.
+const lo_ipv6 = [16]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
 const rta_gateway = 5;
 const iff_up = 1;
 

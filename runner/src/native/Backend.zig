@@ -8543,6 +8543,44 @@ test "root runner: a job's own network, out of reach of the host's services and 
     try expectLines(r.text, &.{ "dns-ok", "http 200" });
 }
 
+test "root runner: a job's localhost is the one a server listens on and a client connects to, as on GitHub's runner" {
+    try requireRoot();
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    // Ubuntu's (base-files): glibc gives every line of the hosts file that names `localhost`, the
+    // host's `::1` one as well as `127.0.0.1`.
+    try tmp.dir.writeFile(io, .{ .sub_path = "rootfs/etc/host.conf", .data = "multi on\n" });
+    // As Node does (node-postgres's connection timeout tests): `server.listen(port, 'localhost')`
+    // takes getaddrinfo's first address, asked with no hints (::1); `net.connect(port, 'localhost')`
+    // asks with AI_ADDRCONFIG and tries each address it gets, which was 127.0.0.1 alone.
+    const script =
+        \\echo "eth0 disable_ipv6=$(cat /proc/sys/net/ipv6/conf/eth0/disable_ipv6)"
+        \\python3 - <<'EOF'
+        \\import socket
+        \\def addrs(flags):
+        \\    return socket.getaddrinfo("localhost", 0, 0, socket.SOCK_STREAM, 0, flags)
+        \\fam, _, _, _, sa = addrs(0)[0]
+        \\server = socket.socket(fam); server.bind(sa[:2]); server.listen()
+        \\port = server.getsockname()[1]
+        \\print("listening on", sa[0])
+        \\for fam, _, _, _, sa in addrs(socket.AI_ADDRCONFIG):
+        \\    try:
+        \\        socket.create_connection((sa[0], port), 2).close(); print("connected to", sa[0]); break
+        \\    except OSError as e: print("refused at", sa[0], e)
+        \\EOF
+    ;
+    const r = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+    if (!r.res.succeeded) std.debug.print("{s}\n", .{r.text});
+    try std.testing.expect(r.res.succeeded);
+    // And the job's eth0 still has no IPv6: nothing of it reaches the host past the IPv4 rules.
+    try expectLines(r.text, &.{ "eth0 disable_ipv6=1", "listening on ::1", "connected to ::1" });
+}
+
 test "root runner: a job's source address pin is on the host while it runs, and gone after (#603)" {
     try requireRoot();
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);

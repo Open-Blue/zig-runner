@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A server and a client on `localhost` in a native job find each other again, as on GitHub''s runner: Node''s `server.listen(port, ''localhost'')` listened on ::1 while `net.connect(port, ''localhost'')` was refused at 127.0.0.1 (node-postgres''s connection timeout tests, `ECONNREFUSED 127.0.0.1`). glibc''s `AI_ADDRCONFIG`, which Node''s clients ask with, counts IPv6 as configured only for an address other than ::1, and the job''s `eth0` has no IPv6 (GitHub''s has a link-local address), so a client got 127.0.0.1 alone where a server, asking with no hints, got ::1 first. The job''s `lo` now has fe80::1 as well, which leads nowhere; `eth0` still has no IPv6.'
+time: 2026-12-20T15:00:00.000000-05:00

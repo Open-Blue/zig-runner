@@ -110,7 +110,10 @@ On a root runner, each step runs:
   isolated (`IFLA_BRPORT_ISOLATED`), a per-slot bridge table pins the job's IPv4 address and MAC
   (#603, #616), the ports do not learn or flood unicast, and `zr0` has `no_linklocal_learn`. A
   per-slot netdev table drops link-local group frames, and IPv6 is off on the job's port, `eth0`
-  and the bridge, so a job reaches the host's own sockets only through the rules above. The
+  and the bridge, so a job reaches the host's own sockets only through the rules above. The job's `lo` has
+  fe80::1 besides ::1, which leads nowhere: with it glibc's `AI_ADDRCONFIG` counts IPv6 as
+  configured, as eth0's link-local address makes it on GitHub's runner, so a client's `localhost` is
+  ::1 and 127.0.0.1, as a server's is (Node's `listen` and `connect` on `localhost` meet). The
   network is made by a helper (`native-net`) that runs while the job's image and caches are set
   up.
 - **DNS**: a resolv.conf made from the host's as Docker makes one: loopback and IPv6 nameservers
