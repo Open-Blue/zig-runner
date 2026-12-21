@@ -88,7 +88,8 @@ pending_matchers: std.ArrayList([]const u8) = .empty,
 service_logs: []std.ArrayList([]const u8) = &.{},
 service_dropped: []u32 = &.{},
 /// Lines logged per log step so far (guarded by `mu`): an annotation without a file points to
-/// its line in the step's log, as GitHub's runner does.
+/// its line in the step's log, as GitHub's runner does. A record with newlines in it counts as a
+/// line for each, as it shows in the uploaded log and as GitHub's `PagingLogger` counts it.
 line_counts: []u32 = &.{},
 /// The job's secrets and `::add-mask::` values (guarded by `mu`), created by the first mask and
 /// handed to the log, which redacts through its index (see `redact.Set`).
@@ -149,7 +150,7 @@ pub fn append(sh: *JobLog, step: u32, text: []const u8) void {
 
 fn appendLocked(sh: *JobLog, step: u32, text: []const u8) void {
     sh.log.append(sh.sink_job_id, step, .stdout, text) catch {};
-    if (step < sh.line_counts.len) sh.line_counts[step] += 1;
+    if (step < sh.line_counts.len) sh.line_counts[step] +|= countLines(text);
 }
 
 /// A line of a step's output: workflow commands (`::add-mask::`, `::group::`, ...) are carried
@@ -540,14 +541,15 @@ fn annotateLocked(sh: *JobLog, step: u32, an: commands_mod.Annotation) void {
         f,
         sh.workspace,
     ) and std.mem.startsWith(u8, f[sh.workspace.len..], "/")) f[sh.workspace.len + 1 ..] else f;
-    // Its line in the log: the annotation's own line was logged just before this.
-    if (an.file == null and an.line == null and step < sh.line_counts.len and
-        sh.line_counts[step] > 0)
-        copy.line = std.fmt.allocPrint(
-            sh.arena,
-            "{d}",
-            .{sh.line_counts[step] - countLines(an.message) + 1},
-        ) catch null;
+    // Its line in the log, the first of its message's: the message was logged just before this,
+    // a line for each of its lines. Were fewer logged than that, where it begins is not known,
+    // and it is given no line rather than a wrong one (it once underflowed here, #877).
+    if (an.file == null and an.line == null and step < sh.line_counts.len) {
+        const logged = sh.line_counts[step];
+        const lines = countLines(an.message);
+        if (logged >= lines)
+            copy.line = std.fmt.allocPrint(sh.arena, "{d}", .{logged - lines + 1}) catch null;
+    }
     sh.annotations.append(sh.arena, .{ .step = step, .an = copy }) catch {};
 }
 
@@ -1502,6 +1504,47 @@ test "a matched line is logged as the issue; a file outside the workspace is dro
     try std.testing.expectEqualStrings("12", got[1].an.line.?);
     try std.testing.expectEqualStrings("src/b.c", got[2].an.file.?);
     try std.testing.expectEqualStrings("src/c.c", got[3].an.file.?);
+}
+
+test "a multi-line error early in a step points to its first line, and the lines after count" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &out.writer } };
+    var live: [1]std.atomic.Value(u32) = .{.init(0)};
+    var ended: [1]std.atomic.Value(bool) = .{.init(false)};
+    var replayed: [1]bool = .{false};
+    var cmds: [1]StepCommands = .{.{}};
+    var line_counts: [2]u32 = .{ 0, 0 };
+    var sh: JobLog = .{
+        .io = std.testing.io,
+        .arena = arena,
+        .log = &log,
+        .sink_job_id = 0,
+        .live_lines = &live,
+        .ended = &ended,
+        .replayed_steps = &replayed,
+        .commands = &cmds,
+        .line_counts = &line_counts,
+    };
+    // The step's first lines: an error of three lines, logged as one record (#877).
+    sh.errorLine(1, "first\nsecond\nthird");
+    sh.stepOutput(1, "plain");
+    sh.stepOutput(1, "::warning::after");
+    sh.stepOutput(1, "::error::two%0Alines");
+    try std.testing.expectEqual(@as(u32, 7), line_counts[1]);
+    const got = sh.annotations.items;
+    try std.testing.expectEqual(@as(usize, 3), got.len);
+    try std.testing.expectEqualStrings("1", got[0].an.line.?);
+    try std.testing.expectEqualStrings("5", got[1].an.line.?);
+    try std.testing.expectEqualStrings("6", got[2].an.line.?);
+    // Fewer lines logged than its message has: where it begins is not known, so no line.
+    line_counts[1] = 1;
+    sh.mu.lockUncancelable(sh.io);
+    sh.annotateLocked(1, .{ .level = "warning", .message = "a\nb" });
+    sh.mu.unlock(sh.io);
+    try std.testing.expect(sh.annotations.items[3].an.line == null);
 }
 
 test "::echo::on logs commands' own lines; add-mask with nothing to mask warns" {
