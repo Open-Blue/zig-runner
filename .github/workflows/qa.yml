@@ -1,13 +1,13 @@
 # The QA ring (#550, ring 3; docs/CI.md, "The QA ring"; docs/OPERATIONS.md, "The QA ring"): each
-# commit on main gets its own runner build, run on the project's QA machines, and a verdict a
-# later ring (a release candidate) can ask for by commit (.github/scripts/qa-verdict.sh query).
+# commit on main gets its own runner build, run on the project's QA machines, and a verdict
+# release.yml asks for by commit before it publishes a tag (.github/scripts/qa-verdict.sh query).
 # Prod still runs main's ci as before; this is beside it, and a workflow of its own so that it has
 # its own runs per commit (what `query` looks up), its own concurrency and permissions, and turning
 # it on or off never touches ci's required checks.
 #
 # - QA build: the commit's release binaries, both targets, as release.yml builds them
 #   (build-binaries.sh), checked for their hardening (checksec.sh), and kept as the run's artifact
-#   `qa-binaries-<sha>`: the candidate binaries a later ring can take.
+#   `qa-binaries-<sha>`.
 # - QA (x86_64), QA (arm64): one per lane, each on a QA machine of its architecture: the build's
 #   own binary for that architecture, checked against its SHA256SUMS and run, then the commit's
 #   tests (`zig build test`, self-hosted-test.sh) with the QA runner's trusted (`repo`) caches.
@@ -19,8 +19,8 @@
 # stays what the machine's operator installed. A step is a sandbox that cannot make sandboxes of
 # its own (Docker's seccomp refuses unshare and mount), so the commit's runner cannot serve real
 # jobs from inside one: End to end, on GitHub's runner as root, is where it does, and the verdict
-# requires it. A QA runner that runs each commit's binary itself is a deploy channel (#550's
-# building blocks 1 and 2), the next step.
+# requires it. A QA runner that runs each commit's binary itself would be a deploy channel, which
+# went with #550's rings 4 and 5 (docs/CI.md, "Rings").
 #
 # The repository variable QA_POOL names the lanes (x86_64, arm64, or "x86_64,arm64"), as
 # PREPROD_POOL does for pre-prod. Unset, nothing here runs, and a commit has no verdict, which a
