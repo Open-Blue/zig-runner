@@ -5,6 +5,7 @@
 //! (conditions, expressions, step outputs), and every step gives its real exit code and separate
 //! stdout and stderr, even one replayed from the step store.
 const std = @import("std");
+const logfmt = @import("logfmt.zig");
 const job_mod = @import("job.zig");
 const sink = @import("sink.zig");
 const broker = @import("github/broker.zig");
@@ -900,7 +901,7 @@ pub fn run(
         try Backend.usable(arena, io, opts.gpa, cfg);
     if (why) |w| {
         const note = try std.fmt.allocPrint(arena, "{s}.", .{w});
-        std.log.warn("native: this job cannot run natively: {s}", .{note});
+        logfmt.warn("job_not_native", "why={f}", .{logfmt.q(note)});
         return failNotNative(arena, io, opts, job, log, note);
     }
     return runNative(arena, io, opts, cfg, job, log);

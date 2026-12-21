@@ -1115,9 +1115,23 @@ error: kind=upload_failed job=123 what=job_log name="" detail=NameServerFailure
   character is double-quoted, with `\"`, `\\`, `\n` and `\xNN` escapes, so a line is one line
   and a value never reads as a key. `err=` is a Zig error's name or a system error's (`Busy`,
   `FileNotFound`), `job=` a check run id, `path=` a path.
-- A warning from a part of the runner that has not named its kind is `kind=<its prefix>
-  msg="…"`: `native: cannot remove /x: Busy` is `warn: kind=native msg="cannot remove /x: Busy"`.
-  One with no prefix is `kind=log msg="…"`.
+- Every warning and error of the runner's own names its kind (`.github/scripts/log-format.sh`
+  fails CI on one that does not). Some, by part of the runner:
+  - the step store: `store_below_floor` and `store_still_below_floor` (the store's filesystem
+    under `RUNNER_NATIVE_MIN_FREE_PCT`, with `free_mib`, `floor_pct`, what was evicted and
+    `stuck=held|nothing`), `store_layers_sync_failed`, `store_batch_sync_failed`,
+    `store_layer_not_durable`, `store_layers_evicted_after_failed_sync`, `store_unsafe` (an error);
+  - eviction: `evict_not_removed`, `evict_sync_failed`;
+  - a native job: `job_not_native`, `job_network_failed`, `job_nat_rules_failed`,
+    `stale_job_dir_removed`, `host_path_closed`, `userns_helper_failed`, `tool_cache_not_published`,
+    `ip_forward_turned_on`, `forward_policy_accepts`, `iptables_legacy_tables`;
+  - the runner's requests: `net_request_failed`, `websocket_failed`, `websocket_send_given_up`,
+    `request_refused` (a 403 or 429, with `http=` and `retry_after=`);
+  - Gitea and Forgejo: `gitea_log_not_written`, `gitea_bridge_failed`, `gitea_forwarder_not_started`;
+  - settings: `config` (with `setting=` and `value=`), `zig_seed` (with `what=`).
+- A line from code that is not the runner's (Zig's standard library) and names no kind is
+  `kind=<its prefix> msg="…"`: `x: cannot remove /x: Busy` is `warn: kind=x msg="cannot remove
+  /x: Busy"`; one with no prefix is `kind=log msg="…"`.
 
 - Name lookups (#522): once a root native job's network exists, the runner asks each nameserver the job gets for
   `github.com`, from a thread inside the job's network namespace (so the query takes the job's veth, NAT and

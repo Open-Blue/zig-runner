@@ -12,6 +12,7 @@
 //! image.
 
 const std = @import("std");
+const logfmt = @import("../logfmt.zig");
 const job_mod = @import("../job.zig");
 const job_steps = @import("../steps.zig");
 const Backend = @import("Backend.zig");
@@ -605,7 +606,7 @@ fn refusal(arena: Allocator, message: []const u8, class: net_client.Why.Refusal,
 fn addRanges(arena: Allocator, io: std.Io, subnet: @import("net.zig").Subnet, allow_private: bool) ![]const u8 {
     const route = std.Io.Dir.cwd().readFileAlloc(io, "/proc/net/route", arena, .limited(256 << 10)) catch |e| {
         if (e == error.Canceled) return e;
-        std.log.warn("native: ADD: the host's Docker bridges cannot be listed ({t}); {s}", .{ e, if (allow_private) "refusing the ADD, as private ranges are allowed and a bridge could not be told from them" else "going on with the default 172.17.0.0/16 and the private ranges refused" });
+        logfmt.warn("docker_add_bridges_unknown", "err={t} action={s}", .{ e, if (allow_private) "add_refused" else "default_bridge_assumed" });
         if (allow_private) return error.BridgeRangesUnknown;
         return ranges(arena, subnet, "");
     };

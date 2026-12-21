@@ -27,6 +27,7 @@
 const Store = @This();
 
 const std = @import("std");
+const logfmt = @import("../../logfmt.zig");
 const linux = std.os.linux;
 const layer = @import("layer.zig");
 const LayerStore = @import("../Store.zig");
@@ -249,8 +250,8 @@ pub fn removeTree(io: std.Io, path: []const u8) void {
         // Not a failure to say: the job is stopping. Nothing here can return it, and std.Io
         // delivers it once, so it is re-armed for what runs next.
         error.Canceled => io.recancel(),
-        error.FsFailed => std.log.warn("native: cannot remove {s}: {s} ({s})", .{
-            path, layer.last_fs_error.op, @tagName(layer.last_fs_error.errno),
+        error.FsFailed => logfmt.warn("image_layer_not_removed", "path={f} op={f} err={t}", .{
+            logfmt.q(path), logfmt.q(layer.last_fs_error.op), layer.last_fs_error.errno,
         }),
     };
 }

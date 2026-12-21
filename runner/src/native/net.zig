@@ -909,11 +909,12 @@ pub fn natRules(
                 @errorName(e),
             });
         };
-        std.log.warn("native: turned on IPv4 forwarding (net.ipv4.ip_forward=1, host-wide) for " ++
-            "the jobs' NAT; it stays on (docs/native-backend.md)", .{});
+        logfmt.warn("ip_forward_turned_on", "sysctl=net.ipv4.ip_forward value=1 detail={f}", .{
+            logfmt.q("host-wide, for the jobs' NAT; it stays on (docs/native-backend.md)"),
+        });
     }
-    if (found.policy_accepts) std.log.warn("native: " ++ policy_accepts_why, .{});
-    if (found.legacy_tables) std.log.warn("native: " ++ legacy_tables_why, .{});
+    if (found.policy_accepts) logfmt.warn("forward_policy_accepts", "detail={f}", .{logfmt.q(policy_accepts_why)});
+    if (found.legacy_tables) logfmt.warn("iptables_legacy_tables", "detail={f}", .{logfmt.q(legacy_tables_why)});
     return nft.apply(subnet, ups, dns, reach, egress_allow);
 }
 

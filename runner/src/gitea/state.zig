@@ -5,6 +5,7 @@
 //! The file holds the runner's token, so it is created readable by its user alone and replaced as a
 //! whole (written beside it, then renamed): a crash leaves the old file or the new one, never half.
 const std = @import("std");
+const logfmt = @import("../logfmt.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -66,7 +67,7 @@ pub fn save(
     body.writer.writeByte('\n') catch return error.OutOfMemory;
     // Created, never opened: nothing already at the name is written through.
     var f = try dir.createFile(io, tmp, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-    errdefer dir.deleteFile(io, tmp) catch |e| std.log.warn("state: {s} left behind: {s}", .{ tmp, @errorName(e) });
+    errdefer dir.deleteFile(io, tmp) catch |e| logfmt.warn("state_temp_not_removed", "path={f} err={t}", .{ logfmt.q(tmp), e });
     {
         defer f.close(io);
         try f.writeStreamingAll(io, body.writer.buffered());

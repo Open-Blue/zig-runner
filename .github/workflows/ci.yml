@@ -170,6 +170,11 @@ jobs:
       - name: Unsafe constructs ratchet
         run: .github/scripts/unsafe-ratchet.sh
 
+      # The runner's warnings and errors in one format: none through std.log directly, so each has
+      # a kind= (runner/src/logfmt.zig, docs/OPERATIONS.md).
+      - name: One log format
+        run: .github/scripts/log-format.sh
+
       # The changie the release installs, against its pinned checksum: a new version (Dependabot's)
       # fails here until the checksum is updated, not at the release, after it was approved.
       - name: changie's checksum

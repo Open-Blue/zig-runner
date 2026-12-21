@@ -610,8 +610,11 @@ pub fn settingsFor(
         &.{};
     if (cfg.native_host_allowed == null and cfg.native_host_paths.len > 0)
         try closed.append(arena, cfg.native_host_paths);
-    for (closed.items) |e| std.log.warn("native: {s}: `{s}` is not the directory checked when " ++
-        "the runner started (moved, replaced or remounted since); closed for this job", .{ host_paths.setting, e });
+    for (closed.items) |e| logfmt.warn("host_path_closed", "setting={s} path={f} detail={f}", .{
+        host_paths.setting,
+        logfmt.q(e),
+        logfmt.q("not the directory checked when the runner started (moved, replaced or remounted since); closed for this job"),
+    });
     return .{
         // Checked when the configuration is loaded (`Config.load`).
         .port_addresses = publish.parseAddresses(arena, cfg.native_port_addresses) catch &publish.default_addresses,
@@ -1575,7 +1578,7 @@ fn jobCgroup(
                     "with these, and changing them could kill those jobs or leave them " ++
                     "unbounded. Runners on one parent must use the same settings.", .{dir});
                 try b.notes.append(arena, said);
-                std.log.warn("native: {s}", .{said});
+                logfmt.warn("cgroup_parent_shared", "path={f} detail={f}", .{ logfmt.q(dir), logfmt.q("another runner's jobs run under it with other limits; runners on one parent must use the same settings") });
             }
             // memory.high from what the gate reserves for the job; under memory.max, which stays
             // the hard cap. Only where it can slow a job, not stop it: the job's own swap is 0
@@ -1820,7 +1823,7 @@ fn jobNetwork(b: *Backend, cfg: Config, why: *[]const u8) !void {
     const rules = natRulesFor(arena, b.io, cfg.subnet, b.nameservers, cfg.egress_allow, false) catch |e|
         return failed(why, arena, "making the jobs' NAT rules for", subnet, e);
     if (rules) |no| {
-        std.log.warn("native: the jobs' NAT rules: {s}", .{no});
+        logfmt.warn("job_nat_rules_failed", "subnet={f} why={f}", .{ logfmt.q(subnet), logfmt.q(no) });
         why.* = try std.fmt.allocPrint(arena, "making the jobs' NAT rules for {s}: {s}", .{ subnet, no });
         return error.JobNetworkFailed;
     }
@@ -1890,7 +1893,7 @@ pub fn networkPath(b: *Backend) !?[]const u8 {
         b.timings.add(arena, .netns, b.net_ns);
         if (term != .exited or term.exited != 0) {
             const said = std.mem.trim(u8, err.items, " \n");
-            std.log.warn("native: the job's network: {s}", .{said});
+            logfmt.warn("job_network_failed", "path={f} detail={f}", .{ logfmt.q(h.path), logfmt.q(said) });
             b.net_why = std.fmt.allocPrint(arena, "making the job's network {s} ({s} {s}): {s}", .{
                 h.path, b.self_exe, net.command, if (said.len > 0) said else "it failed",
             }) catch "making the job's network failed";
@@ -2113,7 +2116,7 @@ fn sweep(arena: Allocator, io: std.Io, store: []const u8, cg_parent: ?[]const u8
         if (!sameFile(held, lock_path)) continue;
         // Only a runner that died leaves one: worth seeing (and the stress test fails on it, as
         // a live job's directory taken for stale did before `removeJobDir`).
-        std.log.warn("native: removing {s}, a job directory a runner left (it died)", .{path});
+        logfmt.warn("stale_job_dir_removed", "path={f}", .{logfmt.q(path)});
         detachNetns(arena, std.fmt.allocPrint(arena, "{s}/netns", .{path}) catch return);
         detachNetns(arena, std.fmt.allocPrint(arena, "{s}/userns", .{path}) catch return);
         if (cg_parent) |p| (cgroup.Job{
@@ -2802,7 +2805,7 @@ fn publishToolCache(b: *Backend) void {
     const upper = Store.openRoot(arena, upper_path) catch return;
     defer _ = std.os.linux.close(upper);
     const into = Store.openRoot(arena, volume) catch |e| {
-        std.log.warn("native: tool cache not published: {s}: {s}", .{ volume, @errorName(e) });
+        logfmt.warn("tool_cache_not_published", "path={f} what=open err={t}", .{ logfmt.q(volume), e });
         return;
     };
     defer _ = std.os.linux.close(into);
@@ -2813,12 +2816,12 @@ fn publishToolCache(b: *Backend) void {
     var it = (std.Io.Dir{ .handle = listed }).iterateAssumeFirstIteration();
     if ((it.next(b.io) catch null) == null) return;
     if (std.os.linux.errno(std.os.linux.syncfs(upper)) != .SUCCESS) {
-        std.log.warn("native: tool cache not published: cannot sync {s}", .{upper_path});
+        logfmt.warn("tool_cache_not_published", "path={f} what=syncfs", .{logfmt.q(upper_path)});
         return;
     }
     trees_check.process_epochs.end(b.io, volume);
     const moved = Store.publishNew(arena, b.io, upper, into, b.opaqueXattr(), 0) catch |e| {
-        std.log.warn("native: tool cache partly published: {s}", .{@errorName(e)});
+        logfmt.warn("tool_cache_partly_published", "path={f} err={t}", .{ logfmt.q(volume), e });
         return;
     };
     if (moved > 0) std.log.info("native: tool cache: {d} new entries published to {s}", .{ moved, volume });
@@ -2878,7 +2881,7 @@ fn noteProcessesMayRemain(b: *Backend) void {
     const volume = b.cache_plan.tool_cache_host orelse return;
     const lists = trees_check.listsDir(b.arena, b.store_cfg.root, volume) catch return;
     if (!trees_check.markUnproven(b.arena, b.io, lists))
-        std.log.warn("native: cannot note that {s} may have processes left", .{volume});
+        logfmt.warn("tool_cache_unproven_not_marked", "path={f}", .{logfmt.q(volume)});
 }
 
 /// The last job out of the tool cache's volume walks its trees for the next job
@@ -2937,12 +2940,12 @@ fn seedBuiltin(b: *Backend, volume: sandbox.Spec.Bind, as_runner: bool) void {
     const ended = b.exec(script, &.{"PATH=" ++ image_path}, &.{}, user, user, out.output()) catch |e| {
         // It returns nothing: a cancel is re-armed for what runs next, and not said.
         if (e == error.Canceled) return b.io.recancel();
-        std.log.warn("native: Zig builtin volume not filled: {s}", .{@errorName(e)});
+        logfmt.warn("zig_builtin_volume_not_filled", "err={t}", .{e});
         return;
     };
     b.dropLastLayer();
     if (ended.failure.len > 0 or ended.code != 0)
-        std.log.warn("native: Zig builtin volume not filled: {s}{s}", .{ ended.failure, out.tail() });
+        logfmt.warn("zig_builtin_volume_not_filled", "exit={d} failure={f} output={f}", .{ ended.code, logfmt.q(ended.failure), logfmt.q(out.tail()) });
 }
 
 /// `set_up.zig_local_roll_script` on the job's Zig local-cache volume, as root, in a sandbox
@@ -2966,12 +2969,12 @@ fn rollZigLocal(b: *Backend, as_runner: bool) void {
     const ended = b.exec(script, &.{"PATH=" ++ image_path}, &.{}, 0, 0, out.output()) catch |e| {
         // It returns nothing: a cancel is re-armed for what runs next, and not said.
         if (e == error.Canceled) return b.io.recancel();
-        std.log.warn("native: Zig local cache not rolled: {s}", .{@errorName(e)});
+        logfmt.warn("zig_local_cache_not_rolled", "err={t}", .{e});
         return;
     };
     b.dropLastLayer();
     if (ended.failure.len > 0 or ended.code != 0)
-        std.log.warn("native: Zig local cache not rolled: {s}{s}", .{ ended.failure, out.tail() });
+        logfmt.warn("zig_local_cache_not_rolled", "exit={d} failure={f} output={f}", .{ ended.code, logfmt.q(ended.failure), logfmt.q(out.tail()) });
 }
 
 /// The cargo target directories the job's slot of the cache holds (`volumes.cargoSlot`), moved
@@ -4448,11 +4451,11 @@ fn keepUserns(b: *Backend) error{Canceled}!?[]const u8 {
             b.upper_userns_tried = false;
             return error.Canceled;
         }
-        std.log.warn("native: cannot start the user namespace's helper: {s}", .{@errorName(e)});
+        logfmt.warn("userns_helper_failed", "what=start err={t}", .{e});
         return null;
     };
     if (ran.term != .exited or ran.term.exited != 0) {
-        std.log.warn("native: the user namespace's helper failed: {s}", .{std.mem.trim(u8, ran.stderr, " \n")});
+        logfmt.warn("userns_helper_failed", "what=exit detail={f}", .{logfmt.q(std.mem.trim(u8, ran.stderr, " \n"))});
         detachNetns(arena, full);
         return null;
     }
@@ -4655,9 +4658,7 @@ fn below(b: *Backend) error{Canceled}!?Store.Key {
     const fp = Store.rootfsFingerprint(b.arena, b.io, b.rootfs, b.store_cfg.root) catch |e| {
         // A cancel read nothing of the rootfs: the store stays, and the job ends.
         if (e == error.Canceled) return error.Canceled;
-        std.log.warn("native: the rootfs's fingerprint: {s}; the job's steps are not cached", .{
-            @errorName(e),
-        });
+        logfmt.warn("rootfs_fingerprint_failed", "err={t} cached=false", .{e});
         b.store = null;
         return null;
     };
@@ -4786,7 +4787,7 @@ fn canonicalize(b: *Backend, l: *Layer) error{ LayerNotShifted, Canceled }!void 
         // Half shifted either way, so never stored; a cancel ends the job as one, unsaid.
         l.poisoned = true;
         if (e == error.Canceled) return error.Canceled;
-        std.log.err("native: a step's layer could not be given the canonical ids: {s}", .{@errorName(e)});
+        logfmt.err("layer_not_shifted", "path={f} err={t}", .{ logfmt.q(l.path), e });
         return error.LayerNotShifted;
     };
     l.canonical = true;
@@ -4839,7 +4840,7 @@ fn claimKey(
             b.io.recancel();
             return error.Stopped;
         }
-        std.log.warn("native: the step store's lock: {s}", .{@errorName(e)});
+        logfmt.warn("step_store_lock_failed", "err={t}", .{e});
         return .{};
     };
     b.waiting.store(false, .release);
@@ -4851,9 +4852,7 @@ fn claimKey(
             b.io.recancel();
             return error.Stopped;
         }
-        std.log.warn("native: a stored layer cannot be replayed ({s}); the step runs", .{
-            @errorName(e),
-        });
+        logfmt.warn("stored_layer_not_replayed", "err={t}", .{e});
         return .{};
     }) orelse return .{
         .key = k,
@@ -4874,9 +4873,7 @@ fn claimKey(
             b.io.recancel();
             return error.Stopped;
         }
-        std.log.warn("native: a stored layer cannot be linked ({s}); the step runs", .{
-            @errorName(e),
-        });
+        logfmt.warn("stored_layer_not_linked", "err={t}", .{e});
         return .{};
     };
     b.held.appendAssumeCapacity(hit.layer.lock);
@@ -4950,7 +4947,7 @@ fn publishTop(b: *Backend, key: Store.Key, kind: Store.Kind, rec_in: Store.Recor
     const cwd = std.Io.Dir.cwd();
     cwd.symLink(b.io, layer_fs, link, .{}) catch |e| {
         if (e == error.Canceled) return e;
-        std.log.warn("native: cannot link a layer into the store: {s}", .{@errorName(e)});
+        logfmt.warn("layer_not_linked_into_store", "err={t}", .{e});
         return;
     };
     const layer = s.publishTimed(arena, b.io, key, kind, top.path, rec, &b.timings) catch |e| {
@@ -4959,7 +4956,7 @@ fn publishTop(b: *Backend, key: Store.Key, kind: Store.Kind, rec_in: Store.Recor
             return e;
         }
         // A failed sync was logged with its errno, once, by the store.
-        if (e != error.Sync) std.log.warn("native: cannot publish a layer to the store: {s}", .{@errorName(e)});
+        if (e != error.Sync) logfmt.warn("layer_not_published", "err={t}", .{e});
         cwd.deleteFile(b.io, link) catch |d| std.log.debug("native: {s} not removed: {s}", .{ link, @errorName(d) });
         // The key has an entry already (another job's, perhaps not yet durable, so this job could not
         // replay it): this job's own upper stays its own layer under the key, which is derived from

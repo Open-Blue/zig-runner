@@ -83,6 +83,11 @@ pre-push-checks:
       run: |-
         "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'unsafe constructs ratchet'
       fail_text: "more unsafe casts than the baseline: .github/scripts/unsafe-ratchet.sh shows which"
+    - name: "one log format"
+      tags: [fast, zig]
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'one log format'
+      fail_text: "a warning or error through std.log directly: use logfmt.warn(kind, ...) (.github/scripts/log-format.sh shows where)"
     - name: "shellcheck"
       tags: [fast, shell, lint]
       skip:

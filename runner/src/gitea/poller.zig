@@ -249,7 +249,7 @@ const Slot = struct {
         run.task(c, s.shared.client, t);
         // What the job's end said on the slot's own writer (native phases, `job-end:`) is not left
         // for the buffer to fill: `serve` flushes it after each cycle too.
-        c.err.flush() catch |e| std.log.warn("gitea: stderr: {s}", .{@errorName(e)});
+        c.err.flush() catch |e| logfmt.warn("gitea_stderr_not_flushed", "err={t}", .{e});
         if (c.gate) |g| {
             g.leave(false);
             _ = g.ended();
@@ -263,7 +263,7 @@ const Slot = struct {
         // cancel is asked for again for the poller's next cancelation point.
         s.c.log.say(text) catch |e| {
             s.c.io.checkCancel() catch return s.c.io.recancel();
-            std.log.warn("gitea: log: {s}", .{@errorName(e)});
+            logfmt.warn("gitea_log_not_written", "err={t}", .{e});
         };
     }
 };

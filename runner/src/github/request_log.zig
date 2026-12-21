@@ -245,9 +245,13 @@ pub fn emit(io: std.Io, l: Line, retry_after: []const u8) void {
     } else std.Io.File.stderr().writeStreamingAll(io, w.buffered()) catch return;
     if (l.status == .code and (l.status.code == 403 or l.status.code == 429)) {
         if (retry_after.len > 0)
-            std.log.warn("request: {s} {s}{s} answered {d}; retry-after={s}", .{ l.method, l.host, l.path, l.status.code, retry_after })
+            logfmt.warn("request_refused", "method={f} host={f} path={f} http={d} retry_after={f}", .{
+                logfmt.q(l.method), logfmt.q(l.host), logfmt.q(l.path), l.status.code, logfmt.q(retry_after),
+            })
         else
-            std.log.warn("request: {s} {s}{s} answered {d}", .{ l.method, l.host, l.path, l.status.code });
+            logfmt.warn("request_refused", "method={f} host={f} path={f} http={d}", .{
+                logfmt.q(l.method), logfmt.q(l.host), logfmt.q(l.path), l.status.code,
+            });
     }
 }
 

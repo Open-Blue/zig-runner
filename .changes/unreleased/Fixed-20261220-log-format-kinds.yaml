@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'The runner''s warnings and errors all use one format and name their kind. About a hundred lines that still came out as `warn: kind=native msg="..."` (or `kind=gitea`, `kind=net`, `kind=config`, ...) now have their own kind and key=value pairs, such as `warn: kind=store_below_floor path=/var/lib/zig-runner free_mib=1024 floor_pct=10 ...` or `warn: kind=job_network_failed path=... detail=...`, so a grep or an alert can pick out one event. The kinds already named (`upload_failed`, `zig_builtin_volume_not_filled`, ...) are unchanged. Only the runner''s own log changes; what a job''s log shows is as before. docs/OPERATIONS.md lists them.'
+time: 2026-12-20T12:00:00.000000-05:00

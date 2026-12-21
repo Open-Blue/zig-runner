@@ -13,6 +13,7 @@
 //! ladder), and nothing for `continue-on-error` of the job, which is the instance's to apply to the
 //! run: the task's result is what the job did.
 const std = @import("std");
+const logfmt = @import("../logfmt.zig");
 const job_steps = @import("../steps.zig");
 const job_mod = @import("../job.zig");
 const sink = @import("../sink.zig");
@@ -102,7 +103,7 @@ pub const JobTimeout = struct {
         // A write cut by the task's cancel fails too (`WriteFailed`): the task ends, nothing failed.
         w.log.say(text) catch |e| {
             w.io.checkCancel() catch return;
-            std.log.warn("gitea: log: {s}", .{@errorName(e)});
+            logfmt.warn("gitea_log_not_written", "err={t}", .{e});
         };
     }
 };

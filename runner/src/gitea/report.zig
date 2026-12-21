@@ -15,6 +15,7 @@
 //! tick. A report that fails is tried again at the next tick and said once; the end is retried for
 //! a while, because a task that is never reported is failed by the instance's zombie timeout.
 const std = @import("std");
+const logfmt = @import("../logfmt.zig");
 const job_steps = @import("../steps.zig");
 const job_mod = @import("../job.zig");
 const sink = @import("../sink.zig");
@@ -440,7 +441,7 @@ pub const Reporter = struct {
         // the cancel is asked for again for the pump's next sleep.
         r.log.say(text) catch |le| {
             r.io.checkCancel() catch return r.io.recancel();
-            std.log.warn("gitea: log: {s}", .{@errorName(le)});
+            logfmt.warn("gitea_log_not_written", "err={t}", .{le});
         };
     }
 
@@ -530,7 +531,7 @@ pub const Reporter = struct {
             // A write cut by a cancel fails too (`WriteFailed`): the cancel is passed on instead.
             r.log.say(text) catch |e| {
                 r.io.checkCancel() catch return error.Canceled;
-                std.log.warn("gitea: log: {s}", .{@errorName(e)});
+                logfmt.warn("gitea_log_not_written", "err={t}", .{e});
             };
         }
         if (result != .unspecified) for (r.outputs.items) |o| if (!o.sent) return error.OutputsNotAccepted;
@@ -636,7 +637,7 @@ pub const Reporter = struct {
             if (s.stage != .main or s.log_step == 0 or s.log_step > summaries.len) continue;
             const text = summaries[s.log_step - 1];
             if (text.len > 0) list.append(arena, .{ .step = s.number, .content = text }) catch |e|
-                std.log.warn("gitea: summary: {s}", .{@errorName(e)});
+                logfmt.warn("gitea_summary_dropped", "step={d} err={t}", .{ s.number, e });
         }
         r.mu.unlock(r.io);
         if (list.items.len == 0) return;
@@ -651,7 +652,7 @@ pub const Reporter = struct {
                 if (failure.message.len > 0) ": " else "",
                 failure.message,
             }) catch return;
-            r.log.say(text) catch |le| std.log.warn("gitea: log: {s}", .{@errorName(le)});
+            r.log.say(text) catch |le| logfmt.warn("gitea_log_not_written", "err={t}", .{le});
         };
     }
 

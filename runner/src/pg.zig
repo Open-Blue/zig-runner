@@ -9,6 +9,7 @@
 //! backslash is an ordinary character and only `'` needs doubling) or sent through COPY's text
 //! format.
 const std = @import("std");
+const logfmt = @import("logfmt.zig");
 
 const Allocator = std.mem.Allocator;
 /// Not std's TLS client: it fails when the server asks for a client certificate (a TLS 1.3
@@ -528,7 +529,7 @@ pub const Client = struct {
             // What the library says (an unknown issuer, a name that does not match) is the reason
             // an operator needs; `last_error` is where this file keeps the server's.
             c.last_error = std.fmt.bufPrint(&c.error_buf, "TLS {t}: {s}", .{ c.tls.?.kind, c.tls.?.message() }) catch c.error_buf[0..0];
-            std.log.warn("pg: TLS to {s}: {s}", .{ cfg.host, c.last_error });
+            logfmt.warn("pg_tls_failed", "host={f} err={t} detail={f}", .{ logfmt.q(cfg.host), e, logfmt.q(c.last_error) });
             c.tls = null;
             return if (e == error.ConnectionClosed) error.ConnectionClosed else error.TlsFailed;
         };

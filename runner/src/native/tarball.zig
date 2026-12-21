@@ -15,6 +15,7 @@
 //! 40-digit hex string.
 
 const std = @import("std");
+const logfmt = @import("../logfmt.zig");
 const net_client = @import("../net_client.zig");
 const ratelimit = @import("../github/ratelimit.zig");
 const checkout = @import("../steps/checkout.zig");
@@ -201,7 +202,7 @@ pub fn fetchInto(b: *Backend, mount: []const u8, src: Source, expect: ?[]const u
     defer cwd.deleteTree(b.io, dir) catch |e| if (e == error.Canceled)
         b.io.recancel()
     else
-        std.log.warn("native: the downloaded archive in {s} is left behind: {s}", .{ dir, @errorName(e) });
+        logfmt.warn("download_not_removed", "path={f} err={t}", .{ logfmt.q(dir), e });
     const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, archive_name });
 
     if (try downloadFailure(arena, b.gpa, b.io, src, path)) |msg| return .{ .failed = msg };
@@ -598,7 +599,7 @@ const TestServer = struct {
                 var wb: [64]u8 = undefined;
                 var w = conn.writer(io, &wb);
                 const sent = w.interface.writeAll("GET /quit HTTP/1.1\r\nHost: x\r\n\r\n");
-                if (sent) w.interface.flush() catch |e| std.log.warn("test server: {s}", .{@errorName(e)}) else |e| std.log.warn("test server: {s}", .{@errorName(e)});
+                if (sent) w.interface.flush() catch |e| logfmt.warn("test_server", "err={t}", .{e}) else |e| logfmt.warn("test_server", "err={t}", .{e});
                 conn.close(io);
             } else |_| {}
         } else |_| {}
