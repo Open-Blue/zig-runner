@@ -13772,10 +13772,11 @@ test "root runner: a job that asks for swap with --memory-swap gets memory.high,
     gate.leave(true);
     gate.assigned(admission.jobKey("o/r", "ci.yml", "asks for swap"));
     const show = "echo \"swap=$(cat $cg/memory.swap.max)\"; echo \"high=$(cat $cg/memory.high)\"";
-    // 1 GiB of memory plus swap over 512 MiB of memory: 512 MiB of swap, and the gate's memory.high
-    // (twice the 256 MB a job not learned yet reserves, and 512 MB of headroom).
+    // 1 GiB of memory plus swap over 512 MiB of memory: 512 MiB of swap. The gate asks for 1 GiB of
+    // memory.high (twice the 256 MB a job not learned yet reserves, and 512 MB of headroom), which
+    // the kernel gets capped at the job's reclaim point, 16 MiB under its memory.max: 496 MiB.
     const text = try runOptionsJob(arena, gated, "-m 512m --memory-swap 1g", show);
-    try expectLines(text, &.{ "swap=536870912", "high=1073741824", "Native steps: memory.high 1.0 GB", "as the job has swap" });
+    try expectLines(text, &.{ "swap=536870912", "high=520093696", "Native steps: memory.high 496 MB", "as the job has swap" });
     try std.testing.expectEqual(@as(?u32, 1024), slots[0].high_mb);
     _ = gate.ended();
 }
