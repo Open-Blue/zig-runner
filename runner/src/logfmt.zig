@@ -16,6 +16,7 @@
 //! - a plain `std.log.warn("native: cannot remove {s}", …)` still works: `logFn` gives it
 //!   `kind=native msg="cannot remove …"`, taking the kind from its leading `word:`.
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const Level = enum {
     warn,
@@ -164,11 +165,15 @@ pub fn logFn(
     };
     // On the stack, so that it is said however little memory the machine has left. A message
     // longer than this is cut.
-    var msg_buf: [1024]u8 = undefined;
+    var msg_buf: [2048]u8 = undefined;
     var m: std.Io.Writer = .fixed(&msg_buf);
-    if (scope != .default) m.print("kind={t} ", .{scope}) catch {};
-    m.print(format, args) catch {};
-    var out_buf: [2200]u8 = undefined;
+    if (scope == .SafeAllocator) {
+        allocatorMessage(&m, exeBase(), format, args);
+    } else {
+        if (scope != .default) m.print("kind={t} ", .{scope}) catch {};
+        m.print(format, args) catch {};
+    }
+    var out_buf: [4200]u8 = undefined;
     var o: std.Io.Writer = .fixed(&out_buf);
     compose(&o, l, m.buffered()) catch {
         // The line did not fit once quoted: cut the end of it, and end it.
@@ -184,6 +189,27 @@ pub fn logFn(
     const stderr = std.debug.lockStderr(&buffer).terminal();
     defer std.debug.unlockStderr();
     stderr.writer.writeAll(o.buffered()) catch {};
+}
+
+/// A message of Zig's `SafeAllocator` (a leak at exit, with the stack it was allocated from) as
+/// `kind=SafeAllocator exe_base=0x… msg="…"`: one line, its stack's lines quoted into it, and the
+/// address the executable was loaded at, which an address in the stack less is the one `addr2line`
+/// finds in the release's debug info (docs/OPERATIONS.md, "Reading a leak report").
+fn allocatorMessage(m: *std.Io.Writer, base: usize, comptime format: []const u8, args: anytype) void {
+    var raw_buf: [1536]u8 = undefined;
+    var raw: std.Io.Writer = .fixed(&raw_buf);
+    raw.print(format, args) catch {};
+    const text = std.mem.trimEnd(u8, raw.buffered(), "\n");
+    m.print("kind=SafeAllocator exe_base=0x{x} msg={f}", .{ base, q(text) }) catch {};
+}
+
+/// Where the running executable was loaded (a static PIE's is random): its program headers' own
+/// address less theirs in the file. 0 where that cannot be read.
+fn exeBase() usize {
+    if (builtin.os.tag != .linux) return 0;
+    const phdrs = std.posix.getSelfPhdrs();
+    for (phdrs) |p| if (p.type == .PHDR) return @intFromPtr(phdrs.ptr) -% p.vaddr;
+    return 0;
 }
 
 fn expectLine(expected: []const u8, comptime level: Level, comptime kind: []const u8, comptime fmt: []const u8, args: anytype) !void {
@@ -234,4 +260,27 @@ test "a plain std.log message: its leading word is the kind" {
     try expectComposed("warn: kind=k a=1\n", .warn, "kind=k a=1");
     // A message with a newline stays on one line.
     try expectComposed("warn: kind=native msg=\"a\\nb\"\n", .warn, "native: a\nb");
+}
+
+test "a leak report is one line, with the base to take from its addresses" {
+    var msg_buf: [512]u8 = undefined;
+    var m: std.Io.Writer = .fixed(&msg_buf);
+    // As SafeAllocator says one (`leaked {f} allocated at: {f}`, the stack a line a frame).
+    allocatorMessage(&m, 0x55d0c0000000, "leaked {s} allocated at: {s}", .{
+        "[addr: 7f00, len: 16 (0x10) align: 8]",
+        "???:?:?: 0x55d0c0123455 in ??? (???)\n???:?:?: 0x55d0c0100fff in ??? (???)\n",
+    });
+    var out_buf: [1024]u8 = undefined;
+    var o: std.Io.Writer = .fixed(&out_buf);
+    try compose(&o, .err, m.buffered());
+    try std.testing.expectEqualStrings("error: kind=SafeAllocator exe_base=0x55d0c0000000 msg=\"leaked [addr: 7f00, len: 16 " ++
+        "(0x10) align: 8] allocated at: ???:?:?: 0x55d0c0123455 in ??? (???)\\n???:?:?: 0x55d0c0100fff in ??? (???)\"\n", o.buffered());
+}
+
+test "the executable's base is where its program headers are, less their address in the file" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const base = exeBase();
+    try std.testing.expect(base % std.heap.pageSize() == 0);
+    // This function's code is in the executable, above where it was loaded.
+    try std.testing.expect(@intFromPtr(&exeBase) > base);
 }

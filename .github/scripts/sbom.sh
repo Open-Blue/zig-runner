@@ -26,6 +26,8 @@ zig_version=$(zig version)
 
 {
 	while read -r digest file; do
+		# A binary's debug info (build-binaries.sh) is no package: nothing runs from it.
+		[[ $file != *.debug ]] || continue
 		jq -n --arg file "$file" --arg digest "$digest" --arg tag "$tag" --arg repo "$repo" '{
 			kind: "binary", SPDXID: ("SPDXRef-Binary-" + ($file | gsub("[^A-Za-z0-9.-]"; "-"))), name: $file, versionInfo: $tag,
 			packageFileName: $file, primaryPackagePurpose: "APPLICATION",

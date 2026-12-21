@@ -1194,6 +1194,42 @@ error: kind=upload_failed job=123 what=job_log name="" detail=NameServerFailure
 `journalctl -u <unit> | grep -E '^(warn|error):'` lists them all; `grep ' kind=zombie_children '`
 finds one kind.
 
+### Reading a leak report
+
+A release binary keeps, for each allocation, the last 8 frames of the stack that made it, and
+checks at exit that everything was freed (`SafeAllocator`). `RUNNER_ALLOC_TRACE_FRAMES` (0 to 32)
+keeps another number of frames, 0 none; the 8 cost no CPU that could be measured
+([BENCHMARKS.md](BENCHMARKS.md), "Allocation stacks"). Memory still held at exit is a leak, said in
+one line per block:
+
+```
+error: kind=SafeAllocator exe_base=0x5603e2600000 msg="leaked [addr: 7f2c40001010, len: 24 (0x18) align: 1] allocated at: \n???:?:?: 0x5603e27b0767 in ??? (/proc/self/exe)\n???:?:?: 0x5603e27b7e53 in ??? (/proc/self/exe)"
+```
+
+The binary is stripped, so the frames are addresses. The executable is loaded at a random address
+each run, `exe_base`; an address less `exe_base` is where the code is in the file. Each release
+after v1.2.0 has the binaries' debug info beside them, `zig-runner-linux-<arch>.debug` (in `SHA256SUMS`, so
+checked and attested as the binaries are), made from the same build as the binary:
+
+```sh
+tag=v1.2.3 arch=x86_64 # or aarch64
+gh release download "$tag" --repo Open-Blue/zig-runner --pattern "zig-runner-linux-$arch.debug" --pattern SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+line=$(journalctl -u zig-runner | grep -m 1 'kind=SafeAllocator')
+base=$(grep -o 'exe_base=0x[0-9a-f]*' <<<"$line" | cut -d= -f2)
+for a in $(grep -o '0x[0-9a-f]* in' <<<"$line" | cut -d' ' -f1); do printf '0x%x\n' $((a - base)); done |
+  addr2line -f -i -p -e "zig-runner-linux-$arch.debug" 2>/dev/null
+```
+
+which prints each frame's function, file and line (`main.main at runner/src/main.zig:190`;
+`(inlined by)` for a call the compiler inlined). The debug file must be the release's that is
+running (`zig-runner --version`): another's addresses mean other code. binutils' `addr2line`
+reads either architecture's file; its `DWARF error` lines are about musl's own objects and can be
+ignored. A panic's stack has the same kind of addresses; take `exe_base` from a leak line of the
+same process if there is one. The binary does not name its debug file, so that it is the same
+bytes wherever it is built (docs/CI.md, "Binaries (same as zig build)"); give it to a debugger:
+`gdb -e zig-runner-linux-$arch -s zig-runner-linux-$arch.debug`.
+
 ### The step-end and request lines
 
 Two more kinds of line say where a job's time and resources go (`journalctl -u <unit> | grep

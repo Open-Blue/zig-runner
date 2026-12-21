@@ -22,6 +22,11 @@ binaries=(zig-runner-linux-x86_64 zig-runner-linux-aarch64)
 if [[ -n $complete ]]; then
 	want=("${binaries[@]}" SHA256SUMS zig-runner.spdx.json zig-runner.provenance.intoto.jsonl zig-runner.sbom.jsonl)
 	have=$(gh release view "$tag" --json assets --jq '.assets[].name')
+	# The binaries' debug info, attached since build-binaries.sh made it (DEBUG_INFO): a release
+	# with one has both.
+	if grep -qF .debug <<<"$have"; then
+		want+=(zig-runner-linux-x86_64.debug zig-runner-linux-aarch64.debug)
+	fi
 	for name in "${want[@]}"; do
 		# Releases up to v0.28.1 carry the provenance bundle under its old name.
 		[[ $name == zig-runner.provenance.intoto.jsonl ]] && grep -qxF zig-runner.provenance.jsonl <<<"$have" && continue

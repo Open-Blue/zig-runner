@@ -9,6 +9,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{ .default_target = .{ .abi = if (sanitize_thread == true) .gnu else .musl } });
     const optimize = b.standardOptimizeOption(.{});
     // Release builds for deployment drop debug info (`zig build -Doptimize=ReleaseSafe -Dstrip`).
+    // The release's binaries are built with it and stripped after, the debug info kept beside them
+    // (.github/scripts/split-debug.sh): a -Dstrip build is other code, which no debug info fits.
     const strip = b.option(bool, "strip", "Omit debug information") orelse null;
     // A position-independent executable, static still: the kernel loads it at a random address, so
     // its code is not where an exploit of the runner (root on prod, reading untrusted input) knows

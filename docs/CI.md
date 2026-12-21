@@ -284,7 +284,9 @@ merge queue, `release` builds and scans the same and publishes nothing ("Binarie
 "Binaries (same as zig build)", "Release builds", "Release builds (arm64)" and "Image").
 "Binaries (check)" is the run's one build of each target, in ReleaseSafe as the release builds
 them, checked for their hardening; the others take its binaries rather than building their own.
-"Binaries (same as zig build)" checks that `zig build` makes its x86_64 binary byte for byte.
+"Binaries (same as zig build)" checks that `zig build` makes its x86_64 binary byte for byte,
+stripped after as the release's are (`split-debug.sh`); not the debug info, which holds the paths
+it was built in, and which the binary does not name so that it is the same bytes from any checkout.
 "Release builds" runs the x86_64 binary, and "Release builds (arm64)" the aarch64 one on arm64,
 which would otherwise first run on razorbill, so code that doesn't compile for aarch64 or in
 ReleaseSafe, or doesn't start there, fails here rather than after the tag. Run by hand with an existing tag, it rebuilds that
@@ -456,8 +458,11 @@ The workflows are written to be hard to turn against the repository.
   hand was built from `main`, so its `--source-ref` is `refs/heads/main`. The release also carries
   its SBOM (`zig-runner.spdx.json`: the Rust crates of `Cargo.lock`, musl, libunwind and Zig's standard library, the only code compiled in
   besides the runner's own), attested too, and both attestations' bundles for checking offline
-  (`--bundle zig-runner.provenance.intoto.jsonl`; `zig-runner.provenance.jsonl` up to v0.28.1). A
-  release is published only once all of it is attached.
+  (`--bundle zig-runner.provenance.intoto.jsonl`; `zig-runner.provenance.jsonl` up to v0.28.1), and
+  each binary's debug info (`zig-runner-linux-<arch>.debug`, in `SHA256SUMS` and so attested): the
+  binaries are stripped, and this resolves a leak report's or a panic's addresses
+  ([OPERATIONS.md](OPERATIONS.md), "Reading a leak report"). A release is published only once all
+  of it is attached.
 - **Hardened binaries.** The runner runs as root on prod and parses what GitHub, registries and
   jobs send it, so its binaries are hard to exploit, and the release checks that they are before
   publishing them. Both are static position-independent executables (`runner/build.zig`'s `pie`,
