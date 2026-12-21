@@ -3,9 +3,12 @@
 Thanks for helping. This page covers setting up, making a change, and how a change reaches a
 release. The CI pipeline itself is in [docs/CI.md](docs/CI.md).
 
+Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md) (the Contributor Covenant
+2.1). Report a conduct problem privately, as it says.
+
 Report a vulnerability privately, as [docs/SECURITY.md](docs/SECURITY.md) says, not in an issue.
-Report a bug in an issue with the runner's version, whether it runs as root or rootless, what the
-job did, and the runner's log around it, with secrets removed.
+Report a bug in an issue (its form asks for these) with the runner's version, the forge, whether it
+runs as root or rootless, what the job did, and the runner's log around it, with secrets removed.
 
 ## Set-up
 
