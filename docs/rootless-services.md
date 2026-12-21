@@ -147,7 +147,7 @@ not refuses them.
 
 ### A missing prerequisite is refused, saying why
 
-The runner looks for them when it starts (`rootless_net.prerequisites`, from `Backend.settingsFor`):
+The runner looks for them for each job (`rootless_net.prerequisites`, from `Backend.settingsFor`):
 the two id helpers and slirp4netns on its `PATH`, the helpers setuid root or with file
 capabilities, the user's ranges and their sizes, and, where Ubuntu restricts user namespaces,
 whether the runner runs under an AppArmor profile. A job with services on a runner that lacks one
@@ -157,8 +157,8 @@ thing and what installs it, for example:
 > native `services:` on a rootless runner need slirp4netns, which is not on the runner's PATH
 > (`sudo apt install slirp4netns`)
 
-`zig-runner --check` prints the same as its `services` line (`warn`: the runner still runs every
-other job). What can only fail when the job's network is made (the namespace, the map, slirp4netns
+`zig-runner --check` prints the same as its `services` line (a `skip`, not a failure: the runner
+still runs every other job). What can only fail when the job's network is made (the namespace, the map, slirp4netns
 starting, the rules) fails the job's "Initialize containers" with the helper's or slirp4netns's
 own words, and every service and step after it is not run.
 

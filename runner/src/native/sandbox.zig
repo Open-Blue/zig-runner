@@ -79,6 +79,9 @@ pub const Spec = struct {
     id_count: u32 = 0,
     /// The job's network namespace (a bind-mounted namespace file), when it has one.
     netns: ?[]const u8 = null,
+    /// A rootless job's own user and network namespaces (`rootless_net.zig`), joined before
+    /// anything else: a job with services on a rootless runner (`userns` is then `self`).
+    join: ?Join = null,
     /// A layer below every other, the image's included (and below a container's image), with
     /// empty files where the job's resolver and hosts file are bound (`/etc/resolv.conf`,
     /// `/etc/hosts`): an image without them (Alpine's, most of Docker Hub's but Debian's and
@@ -266,6 +269,47 @@ pub const Spec = struct {
 /// `inherited`: rootless, started inside one already (under `unshare -r -m`, where an LSM lets
 /// only allow-listed programs make user namespaces, as Ubuntu's AppArmor does).
 pub const Userns = enum { mapped, self, inherited };
+
+/// A rootless job's own user namespace, with the runner user's subordinate ids, and the network
+/// namespace it owns (`rootless_net.zig`): `/proc/<pid>/ns/...` of the helper that holds them,
+/// with the inode numbers they had when it said they were made, so a helper that is gone, its pid
+/// taken by another process of the runner's user, is never joined for it.
+pub const Join = struct {
+    userns: []const u8,
+    netns: []const u8,
+    userns_ino: u64,
+    netns_ino: u64,
+    /// A user namespace of the process's own inside the job's, mapping only its root, as a
+    /// rootless step's is without a network (a step's: what it writes stays the runner's own
+    /// user's on the host, as the store expects); false stays in the job's, with its range (a
+    /// service's, whose entrypoint drops to its image's users).
+    own_userns: bool = true,
+};
+
+/// Into the job's user namespace, then its network (`Join`), each checked to be the one the
+/// runner was told of; the process then has every capability in the job's namespace, and none
+/// on the host. Both opened first, while the process is still the host's user that may.
+pub fn enterJob(arena: Allocator, j: Join) void {
+    const user = openJobNs(arena, j.userns, j.userns_ino, "open the job's user namespace");
+    const network = openJobNs(arena, j.netns, j.netns_ino, "open the job's network namespace");
+    check("enter the job's user namespace", linux.setns(user, linux.CLONE.NEWUSER));
+    check("enter the job's network namespace", linux.setns(network, linux.CLONE.NEWNET));
+    _ = linux.close(user);
+    _ = linux.close(network);
+}
+
+fn openJobNs(arena: Allocator, path: []const u8, ino: u64, what: []const u8) linux.fd_t {
+    const rc = linux.open(z(arena, path), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    check(what, rc);
+    const ebadf: u32 = 9;
+    const fd = std.math.cast(linux.fd_t, rc) orelse fatal(what, ebadf);
+    var st: linux.Statx = undefined;
+    check(what, linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &st));
+    // Not the namespace the helper made: it ended, and its pid is another process's now.
+    const esrch: u32 = 3;
+    if (st.ino != ino) fatal(what, esrch);
+    return fd;
+}
 
 /// What a step ended with: its exit code (128 + n for signal n, as a shell reports it), and the
 /// helper's own failure, when the sandbox could not be made. `killed`: it was stopped
@@ -804,7 +848,10 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
             marks.binds = phases.now();
         },
         .self, .inherited => {
-            if (spec.userns == .self) enterUserns();
+            if (spec.join) |j| {
+                enterJob(arena, j);
+                if (j.own_userns) enterUserns() else check("unshare(mount)", linux.unshare(linux.CLONE.NEWNS));
+            } else if (spec.userns == .self) enterUserns();
             makePrivate();
             marks.namespaces = phases.now();
             marks.idmap = marks.namespaces;

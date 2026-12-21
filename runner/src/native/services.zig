@@ -31,6 +31,7 @@ const registry = @import("oci/registry.zig");
 const docker = @import("../steps/docker.zig");
 const container_options = @import("container_options.zig");
 const forward = @import("forward.zig");
+const rootless_net = @import("rootless_net.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -144,6 +145,20 @@ pub fn start(b: *Backend, x: *Exec) !bool {
             return e;
         };
         if (x.job.services.len == 0) return true;
+    }
+    // A rootless runner's job: its own network and ids first (`Backend.rootlessNetwork`), which
+    // every service and step from here on joins.
+    if (b.how.userns != .mapped and b.rootless_tools != null and b.rootless_network == null) {
+        var why: []const u8 = "";
+        b.rootlessNetwork(&why) catch |e| {
+            if (e == error.Canceled) return e;
+            x.sh.errorLine(ls, try std.fmt.allocPrint(arena, "Failed to make the job's own network " ++
+                "for its services on this rootless runner: {s}", .{if (why.len > 0) why else @errorName(e)}));
+            ok = false;
+            return false;
+        };
+        x.sh.append(ls, "The job's own network and ids, for its services: slirp4netns, and the runner " ++
+            "user's subordinate ids (rootless)");
     }
     var names: std.ArrayList([]const u8) = .empty;
     for (x.job.services) |svc| try names.append(arena, svc.name);
@@ -291,6 +306,8 @@ fn startOne(
         .id_base = b.idBase(),
         .id_count = Backend.ids_per_slot,
         .netns = try b.networkPath(),
+        // Rootless: the job's own user namespace, with its range, not one of the service's own.
+        .join = if (b.rootless_network) |*r| r.forService() else null,
         .mount_points = Backend.mount_points,
         // P4: the service's helper and everything it starts are in the job's cgroup, held to
         // the job's limits and measured with it.
@@ -403,8 +420,10 @@ fn startRelay(b: *Backend, x: *Exec, ls: u32) !bool {
     var why: []const u8 = "";
     b.service_set.relay = forward.start(arena, b.io, b.self_exe, .{
         .netns = try b.networkPath(),
-        // The job's nobody: an id of its range, nothing on the host.
-        .id = if (b.how.userns == .mapped) b.idBase() + nobody else null,
+        .join = b.join,
+        // The job's nobody: an id of its range, nothing on the host; rootless, in the job's own
+        // user namespace.
+        .id = if (b.how.userns == .mapped) b.idBase() + nobody else if (b.join != null) nobody else null,
         .cgroup = if (b.job_cgroup) |j| j.servicesDir() else null,
         .ports = maps.items,
     }, &why) catch {
@@ -609,6 +628,118 @@ fn reachable(addr: [4]u8, port: u16) bool {
     return err == 0;
 }
 
+/// `Backend.testConfig` for a job with services. Rootless, with what a job's own network and ids
+/// need, as this machine has them (`Backend.rootlessServices`), or the test is skipped, saying
+/// what is missing: subordinate ids for the user, `uidmap` and slirp4netns (docs/rootless-services.md).
+fn servicesConfig(arena: Allocator, tmp: *std.testing.TmpDir) !Backend.Config {
+    var cfg = try Backend.testConfig(arena, tmp);
+    if (std.os.linux.geteuid() == 0) return cfg;
+    var env = try std.testing.environ.createMap(arena);
+    cfg.rootless_services = try Backend.rootlessServices(arena, std.testing.io, &env);
+    switch (cfg.rootless_services) {
+        .ready => {},
+        .missing => |why| {
+            std.debug.print("native services test skipped: {s}\n", .{why});
+            return error.SkipZigTest;
+        },
+    }
+    return cfg;
+}
+
+/// A service that does what postgres's entrypoint does as root (its data `chown`ed to its user,
+/// then that user dropped to, as `gosu` does), then greets each connection with the ids it ended
+/// as and whether it owns its data.
+const dropper =
+    \\import os, socket, sys
+    \\port = int(sys.argv[1])
+    \\os.makedirs("/tmp/data", exist_ok=True); os.chown("/tmp/data", 999, 999)
+    \\os.setgroups([]); os.setgid(999); os.setuid(999)
+    \\open("/tmp/data/owned", "w").write("mine")
+    \\os.chmod("/tmp/data", 0o700)
+    \\s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    \\s.bind(("0.0.0.0", port)); s.listen()
+    \\print("dropped to", os.getuid(), os.getgid(), flush=True)
+    \\while True:
+    \\    c, _ = s.accept(); c.sendall(("uid %d gid %d\n" % (os.getuid(), os.getgid())).encode()); c.close()
+;
+
+test "native services in a network and ids of the job's own, rootless as on a root runner: the service's own user, the host unreachable" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try servicesConfig(arena, &tmp);
+    const svc_port, const host_port = try freePorts(2);
+    try fixtureImage(arena, &tmp, &cfg, "fixture+db:1", &.{
+        "python3", "-u", "-c", dropper, try std.fmt.allocPrint(arena, "{d}", .{svc_port}),
+    });
+    // A listener of the host's, on every address: before (#353) a rootless job's steps shared
+    // the host's network and reached it on its loopback, and a service listened beside it.
+    var listener = try std.process.spawn(io, .{
+        .argv = &.{ "python3", "-u", "-c", "import socket, sys, time\n" ++
+            "s = socket.socket(); s.bind(('0.0.0.0', int(sys.argv[1]))); s.listen(16)\n" ++
+            "print('listening', flush=True); time.sleep(600)", try std.fmt.allocPrint(arena, "{d}", .{host_port}) },
+        .stdin = .ignore,
+        .stdout = .pipe,
+    });
+    defer listener.kill(io);
+    var said: [16]u8 = undefined;
+    _ = try listener.stdout.?.readStreaming(io, &.{&said});
+    var own_buf: [32][4]u8 = undefined;
+    const own = rootless_net.hostAddresses(&own_buf) orelse &.{};
+    const host_addr = if (own.len > 0) try std.fmt.allocPrint(arena, "{d}.{d}.{d}.{d}", .{ own[0][0], own[0][1], own[0][2], own[0][3] }) else "";
+    if (own.len > 0) try std.testing.expect(reachable(own[0], host_port));
+    try std.testing.expect(reachable(.{ 127, 0, 0, 1 }, host_port));
+
+    var step = testStep(
+        \\python3 - <<'EOF'
+        \\import os, socket
+        \\def get(host, port):
+        \\    try: return socket.create_connection((host, int(port)), 2).recv(100).decode().strip()
+        \\    except OSError as e: return "unreachable"
+        \\print("by-name", get("db", os.environ["SVC"]))
+        \\print("host-loopback", get("127.0.0.1", os.environ["HOST"]))
+        \\if os.environ["HOST_ADDR"]: print("host-address", get(os.environ["HOST_ADDR"], os.environ["HOST"]))
+        \\if os.path.exists("/proc/net/if_inet6"):
+        \\    print("lo fe80::1", any(l.split()[0] == "fe800000000000000000000000000001" and l.split()[-1] == "lo" for l in open("/proc/net/if_inet6")))
+        \\EOF
+    );
+    step.env = &.{
+        .{ .name = "SVC", .value = .{ .lit = try std.fmt.allocPrint(arena, "{d}", .{svc_port}) } },
+        .{ .name = "HOST", .value = .{ .lit = try std.fmt.allocPrint(arena, "{d}", .{host_port}) } },
+        .{ .name = "HOST_ADDR", .value = .{ .lit = host_addr } },
+    };
+    var job = testJob(&.{step});
+    job.services = &.{.{ .name = "db", .image = .{ .lit = "fixture/db:1" }, .ports = &.{.{
+        .lit = try std.fmt.allocPrint(arena, "{d}", .{svc_port}),
+    }} }};
+    try std.testing.expect(Backend.unsupported(io, job, .{ .step_user = .root }, cfg) == null);
+    const r = try Backend.runNativeJob(arena, cfg, job, .root);
+    if (!r.res.succeeded) {
+        std.debug.print("{s}\n", .{r.text});
+        return error.TestUnexpectedResult;
+    }
+    try Backend.expectLines(r.text, &.{
+        "db service is healthy.",
+        "by-name uid 999 gid 999",
+        "host-loopback unreachable",
+        "dropped to 999 999",
+    });
+    if (own.len > 0) try Backend.expectLines(r.text, &.{"host-address unreachable"});
+    // The job's `lo` has fe80::1 as a root runner's has it (`net.configureJob`), where the
+    // kernel has IPv6.
+    const has_ipv6 = if (std.Io.Dir.cwd().access(io, "/proc/net/if_inet6", .{})) |_| true else |_| false;
+    if (has_ipv6) try Backend.expectLines(r.text, &.{"lo fe80::1 True"});
+    // Its files, owned by ids the runner's own user is not, are gone with the job.
+    const jobs_path = try std.fmt.allocPrint(arena, "{s}/jobs", .{cfg.store});
+    var jobs = try std.Io.Dir.cwd().openDir(io, jobs_path, .{ .iterate = true });
+    defer jobs.close(io);
+    var it = jobs.iterate();
+    try std.testing.expect(try it.next(io) == null);
+}
+
 test "native services: by name and on localhost, health checks and port probes, logs, teardown" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -616,10 +747,9 @@ test "native services: by name and on localhost, health checks and port probes, 
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var cfg = try Backend.testConfig(arena, &tmp);
-    cfg.test_rootless_services = true;
+    var cfg = try servicesConfig(arena, &tmp);
     const root_runner = std.os.linux.geteuid() == 0;
-    // Rootless (tests only), services share the host's network: listen on its loopback alone.
+    // The job's own network either way: as root on every address of it, rootless on its loopback.
     const addr = if (root_runner) "0.0.0.0" else "127.0.0.1";
     const web_port, const web_published, const echo_port = try freePorts(3);
     const web = try std.fmt.allocPrint(arena, "{d}", .{web_port});
@@ -706,8 +836,7 @@ test "native services from a Gitea task: by name and on localhost, the task's ow
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var cfg = try Backend.testConfig(arena, &tmp);
-    cfg.test_rootless_services = true;
+    var cfg = try servicesConfig(arena, &tmp);
     const root_runner = std.os.linux.geteuid() == 0;
     const addr = if (root_runner) "0.0.0.0" else "127.0.0.1";
     const web_port, const web_published = try freePorts(2);
@@ -787,8 +916,7 @@ test "native services: options carried out in the service's own sandbox: env, wo
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var cfg = try Backend.testConfig(arena, &tmp);
-    cfg.test_rootless_services = true;
+    var cfg = try servicesConfig(arena, &tmp);
     // The image's own command never runs: `--entrypoint` drops it, as `docker create` does.
     try fixtureImage(arena, &tmp, &cfg, "fixture+opts:1", &.{ "python3", "-c", "print('the image cmd ran')" });
     var job = testJob(&.{testStep("echo the-step-ran")});
@@ -895,8 +1023,7 @@ test "native services: an option or volume a service cannot have fails the job, 
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var cfg = try Backend.testConfig(arena, &tmp);
-    cfg.test_rootless_services = true;
+    var cfg = try servicesConfig(arena, &tmp);
     try fixtureImage(arena, &tmp, &cfg, "fixture+db:1", &.{ "python3", "-c", "print(1)" });
     var job = testJob(&.{testStep("echo the-step-ran")});
     var svc: job_mod.Service = .{ .name = "db", .image = .{ .lit = "fixture/db:1" } };
@@ -928,8 +1055,7 @@ test "native services: a cmd that does not evaluate fails the service, it does n
     const arena = a.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var cfg = try Backend.testConfig(arena, &tmp);
-    cfg.test_rootless_services = true;
+    var cfg = try servicesConfig(arena, &tmp);
     try fixtureImage(arena, &tmp, &cfg, "fixture+web:1", &.{ "python3", "-c", "print(1)" });
     var job = testJob(&.{testStep("echo the-step-ran")});
     job.services = &.{.{
@@ -951,8 +1077,7 @@ test "native services: an image given by an expression is the matrix leg's, eval
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var cfg = try Backend.testConfig(arena, &tmp);
-    cfg.test_rootless_services = true;
+    var cfg = try servicesConfig(arena, &tmp);
     // Two images; the matrix leg picks one, as `image: postgres:${{ matrix.pg }}` does.
     try fixtureImage(arena, &tmp, &cfg, "fixture+db16:1", &.{ "python3", "-c", "import time; time.sleep(600)" });
     try fixtureImage(arena, &tmp, &cfg, "fixture+db17:1", &.{ "python3", "-c", "import time; time.sleep(600)" });
@@ -986,8 +1111,7 @@ test "native services: a service has no docker.sock, whether or not the job has 
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var cfg = try Backend.testConfig(arena, &tmp);
-    cfg.test_rootless_services = true;
+    var cfg = try servicesConfig(arena, &tmp);
     cfg.docker_api = true;
     const root_runner = std.os.linux.geteuid() == 0;
     const addr = if (root_runner) "0.0.0.0" else "127.0.0.1";
@@ -1032,8 +1156,7 @@ test "native services: one unhealthy, or one that ends first, fails the job befo
     const arena = a.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var cfg = try Backend.testConfig(arena, &tmp);
-    cfg.test_rootless_services = true;
+    var cfg = try servicesConfig(arena, &tmp);
     try fixtureImage(arena, &tmp, &cfg, "fixture+sleeper:1", &.{ "sleep", "600" });
     try fixtureImage(arena, &tmp, &cfg, "fixture+quitter:1", &.{
         "sh", "-c", "echo giving up on purpose; exit 3",
@@ -1106,8 +1229,7 @@ test "native services: health checks as Docker runs them: not before the interva
     const arena = a.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var cfg = try Backend.testConfig(arena, &tmp);
-    cfg.test_rootless_services = true;
+    var cfg = try servicesConfig(arena, &tmp);
     const root_runner = std.os.linux.geteuid() == 0;
     const addr = if (root_runner) "0.0.0.0" else "127.0.0.1";
     const port = try freePort();
@@ -1248,18 +1370,19 @@ test "native services: the host and other jobs cannot reach a job's services (ro
     try std.testing.expect(!reached);
 }
 
-test "native services: postgres and redis from real images (ZIG_RUNNER_SERVICE_IMAGES, root)" {
+test "native services: postgres and redis from real images (ZIG_RUNNER_SERVICE_IMAGES), as root and rootless" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
     var env = try std.testing.environ.createMap(arena);
     const dir = env.get("ZIG_RUNNER_SERVICE_IMAGES") orelse return error.SkipZigTest;
     // Their entrypoints change to their own users (gosu, su-exec), which needs a job's range of
-    // ids.
-    try Backend.requireRoot();
+    // ids: a root runner's slot's, or a rootless job's own (`servicesConfig`). Rootless, the
+    // images are unpacked as the user (native-service-images.sh's `rootless`), as a rootless
+    // runner's pull unpacks them.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var cfg = try Backend.testConfig(arena, &tmp);
+    var cfg = try servicesConfig(arena, &tmp);
     cfg.images = dir;
     // The tags are the ones native-service-images.sh filed, so a bump there (by hand) needs no
     // edit here.

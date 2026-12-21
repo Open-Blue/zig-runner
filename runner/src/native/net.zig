@@ -339,7 +339,7 @@ fn sysctlIs(arena: Allocator, path: []const u8, value: []const u8) bool {
 
 /// Writes a sysctl; true when it took, or when the kernel has no such file under an IPv6 that is
 /// off altogether (`ipv6.disable=1`), where there is nothing to turn off.
-fn writeSysctl(arena: Allocator, path: []const u8, value: []const u8) bool {
+pub fn writeSysctl(arena: Allocator, path: []const u8, value: []const u8) bool {
     const fd = linux.open(z(arena, path), .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
     if (linux.errno(fd) == .NOENT and std.mem.indexOf(u8, path, "/ipv6/") != null) return true;
     if (linux.errno(fd) != .SUCCESS) return false;
@@ -597,6 +597,15 @@ pub const Socket = struct {
         const gw = subnet.gateway();
         m.attrBytes(rta_gateway, &gw);
         try expect(s.request(&m), false);
+    }
+
+    /// `lo` up, with `lo_ipv6` as a root runner's job has it (`configureJob`): a rootless
+    /// job's network has nothing else of the socket's to make (`rootless_net.zig`; slirp4netns
+    /// makes its `tap0`).
+    pub fn upLoopback(s: *Socket) !void {
+        const lo = s.index("lo") orelse return error.NoLoopback;
+        try s.up(lo);
+        try s.addLoopbackIpv6(lo);
     }
 
     /// `lo_ipv6` on the job's `lo`. Where the kernel has no IPv6 (`ipv6.disable=1`) or `lo` has

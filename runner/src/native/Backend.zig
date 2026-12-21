@@ -24,6 +24,7 @@ const zig_release = @import("../zig_release.zig");
 const native_reused_note = @import("../steps/JobLog.zig").native_reused_note;
 const sandbox = @import("sandbox.zig");
 const net = @import("net.zig");
+const rootless_net = @import("rootless_net.zig");
 const nft = @import("nft.zig");
 const dns_probe = @import("dns_probe.zig");
 const Store = @import("Store.zig");
@@ -201,6 +202,18 @@ images_dir: []const u8 = "",
 self_exe: []const u8 = "",
 /// The job's running services (`services.zig`), stopped however the job ends (`deinit`).
 service_set: services.Set = .{},
+/// A rootless runner's tools for a job's own network (`Config.rootless_services`), when it has
+/// them: a job with services gets one (`rootlessNetwork`).
+rootless_tools: ?rootless_net.Tools = null,
+/// That network, once made: stopped after the services (`deinit`).
+rootless_network: ?rootless_net.Running = null,
+/// How every sandbox from then on joins it (`sandbox.Spec.join`): a step's; a service's is
+/// `rootless_net.Running.forService`.
+join: ?sandbox.Join = null,
+/// `Config.egress_allow`, for a rootless job's own network's rules (`rootlessNetwork`).
+egress_allow: []const net.Prefix = &.{},
+/// The host's resolver files (`resolvPaths`), for a rootless job's own resolver.
+resolv_paths: []const []const u8 = &.{},
 /// The relay that publishes a job container's `ports:` (`publishPorts`), stopped first.
 publisher: ?forward.Running = null,
 /// Held while the job runs (`lock`): a directory whose lock is free is stale (`sweep`).
@@ -388,7 +401,8 @@ pub const Config = struct {
     job_limits: bool = false,
     /// Rootless native steps (`RUNNER_NATIVE_ROOTLESS`): only root is mapped inside, so apt's
     /// `_apt`, `chown` to other users and `tar` with owners fail, and steps share the host's
-    /// network. Off: a rootless runner's jobs fail in "Set up job", saying why.
+    /// network unless the job has services (`rootless_services`). Off: a rootless runner's jobs
+    /// fail in "Set up job", saying why.
     rootless: bool = false,
     /// Whether a job's last layer is made durable after its result is reported
     /// (`RUNNER_NATIVE_DEFER_SYNC`, `Store.defer_sync`).
@@ -462,9 +476,10 @@ pub const Config = struct {
     images: []const u8 = "",
     /// Host paths mounted into every service: tests bind the host's /usr into a fixture image.
     service_binds: []const sandbox.Spec.Bind = &.{},
-    /// Tests: services on a rootless runner, in the host's network, as its steps are. Never
-    /// configurable: a service listening there would be the host's neighbours' to reach.
-    test_rootless_services: bool = false,
+    /// What a rootless runner has for its jobs' services: the subordinate ids and the programs
+    /// a job's own network needs (`rootless_net.prerequisites`, found by `settingsFor`), or the
+    /// first that is missing, which fails a job with services in "Set up job". Unused as root.
+    rootless_services: rootless_net.Prereqs = .{ .missing = no_rootless_services },
     /// Tests: `init` fails once the job's lock is the Backend's, as a failed network does.
     test_fail_after_lock: bool = false,
     /// A root runner's job gets a slot and a network of its own (`jobNetwork`). Off only for
@@ -624,6 +639,7 @@ pub fn settingsFor(
         .self_exe_replaced = exe.replaced,
         .vouched = vouched,
         .rootless = cfg.native_rootless,
+        .rootless_services = if (std.os.linux.geteuid() != 0) try rootlessServices(arena, io, environ) else .{ .missing = "" },
         .defer_sync = cfg.native_defer_sync,
         .settle_window_ms = cfg.native_settle_window_ms,
         .idmapped_upper = cfg.native_idmapped_upper,
@@ -643,6 +659,39 @@ pub fn settingsFor(
             .timeout_s = cfg.native_hashfiles_timeout_s,
         },
     };
+}
+
+/// A rootless runner's `Config.rootless_services` before it is looked for.
+const no_rootless_services = "native `services:` on a rootless runner need a network and ids of " ++
+    "the job's own, which this runner did not look for";
+
+/// What this machine has for a rootless runner's jobs' services (`rootless_net.prerequisites`),
+/// for the runner's own user, its programs looked for on its `PATH`.
+pub fn rootlessServices(
+    arena: Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+) !rootless_net.Prereqs {
+    var label_buf: [256]u8 = undefined;
+    // The process's AppArmor label: "unconfined", or the profile's name and mode.
+    const label = procLabel(&label_buf) orelse "unconfined";
+    return rootless_net.prerequisites(arena, environ.get("PATH") orelse "", .{}, std.os.linux.getuid(), std.os.linux.getgid(), .{
+        .restricted = restrictsUserns(io),
+        .label = try arena.dupe(u8, label),
+    }, io);
+}
+
+/// `/proc/self/attr/current`, or null when it cannot be read. Read with the syscalls themselves:
+/// a kernel with no security module that keeps the file (OrbStack's) answers EINVAL, which
+/// `std.Io`'s read takes for a programmer's bug and panics on in a safe build.
+fn procLabel(buf: []u8) ?[]const u8 {
+    const linux = std.os.linux;
+    const rc = linux.open("/proc/self/attr/current", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    const fd = std.math.cast(linux.fd_t, rc) orelse return null;
+    defer _ = linux.close(fd);
+    const n = linux.read(fd, buf.ptr, buf.len);
+    if (linux.errno(n) != .SUCCESS) return null;
+    return buf[0..n];
 }
 
 pub const HostPathRefusal = host_paths.Refusal;
@@ -784,13 +833,15 @@ pub fn unsupported(io: std.Io, job: job_mod.Job, opts: job_steps.Options, cfg: C
 
 /// Why a job the runner does not vouch for cannot run natively here, or null when it can: only
 /// with every phase 5 isolation in place (Docker's seccomp allow list, the nftables rules) and
-/// phase 4's per-job resource limits (`Config.job_limits`), and only on a root runner, since a
-/// rootless one has neither the job's own network nor its own range of ids yet.
+/// phase 4's per-job resource limits (`Config.job_limits`), and only on a root runner: a rootless
+/// one's job has a network and a range of ids of its own only for its services
+/// (docs/rootless-services.md, "Security"), and its steps' root is the runner's own user.
 pub fn untrustedRefusal(cfg: Config) ?[]const u8 {
     if (!cfg.job_limits) return "native steps run only in jobs this runner vouches for " ++
         "(RUNNER_TRUSTED_REFS) until each job has cgroup limits of its own (phase 4)";
     if (std.os.linux.geteuid() != 0) return "native steps run jobs this runner does not vouch " ++
-        "for only on a root runner (a rootless job's own network and ids are phase 5's)";
+        "for only on a root runner (a rootless job has a network of its own only for its " ++
+        "services, and its steps' root is the runner's own user)";
     return null;
 }
 
@@ -817,13 +868,18 @@ pub fn containerUnsupported(job: job_mod.Job, opts: job_steps.Options, cfg: Conf
     return null;
 }
 
-/// Why the job's services cannot be native: they need the job's own network (a root runner),
-/// and literal `options:` and `volumes:` it can carry out (`container_options.serviceUnsupported`).
+/// Why the job's services cannot be native: they need the job's own network (a root runner's,
+/// or a rootless one's with `rootless_net.prerequisites`), and literal `options:` and `volumes:` it
+/// can carry out (`container_options.serviceUnsupported`).
 /// Null when they can. An image given by an expression (`postgres:${{ matrix.pg }}`) is evaluated
 /// when the service starts (`serviceSpec`) and pulled then, as a literal one is.
 fn servicesUnsupported(job: job_mod.Job, cfg: Config) ?[]const u8 {
-    if (std.os.linux.geteuid() != 0 and !cfg.test_rootless_services) return "native `services:` " ++
-        "need the job's own network, which a rootless runner does not give (phase 5)";
+    // A rootless runner's job gets a network and ids of its own for them, where the machine has
+    // what they need (docs/rootless-services.md).
+    if (std.os.linux.geteuid() != 0) switch (cfg.rootless_services) {
+        .ready => {},
+        .missing => |why| return why,
+    };
     // Its options and volumes carried out or refused by name, never ignored, as a job container's.
     for (job.services) |svc| if (container_options.serviceUnsupported(svc)) |why| return why;
     return null;
@@ -1156,7 +1212,10 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
     sweep(arena, io, cfg.store, switch (cg_parent) {
         .dir => |d| d,
         .none => null,
-    });
+    }, if (std.os.linux.geteuid() != 0) switch (cfg.rootless_services) {
+        .ready => |tools| .{ .exe = cfg.self_exe, .tools = tools },
+        .missing => null,
+    } else null);
     (Store{ .root = cfg.store }).checkOncePerBoot(arena, io);
     // What was done to a volume while no runner was up is not in a verdict from before: the first
     // job of a process drops them all (`tool_trees.takeVerdict`).
@@ -1274,6 +1333,15 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
     t = phases.now();
     b.binds = try b.jobBinds(cfg, why);
     t = b.timings.since(arena, .resolver, t);
+    // A rootless job with services gets a network of its own when they start (`rootlessNetwork`).
+    if (b.how.userns != .mapped and std.os.linux.geteuid() != 0) switch (cfg.rootless_services) {
+        .ready => |tools| {
+            b.rootless_tools = tools;
+            b.egress_allow = cfg.egress_allow;
+            b.resolv_paths = try arena.dupe([]const u8, resolvPaths(&cfg));
+        },
+        .missing => {},
+    };
     try b.jobLimitsOrRefuse(cfg, cg_parent, why);
     // The network's helper first of what is left, so that it runs beside the cgroup's set-up and
     // the image's and caches': it needs the resolver's nameservers (the NAT rules) and nothing of
@@ -1643,11 +1711,51 @@ fn withHosts(
     binds: []const sandbox.Spec.Bind,
     path: []const u8,
 ) ![]const sandbox.Spec.Bind {
+    return withBind(arena, binds, "/etc/hosts", path);
+}
+
+/// `binds` with what is bound at `at` taken from `path` instead.
+fn withBind(
+    arena: Allocator,
+    binds: []const sandbox.Spec.Bind,
+    at: []const u8,
+    path: []const u8,
+) ![]const sandbox.Spec.Bind {
     const out = try arena.dupe(sandbox.Spec.Bind, binds);
-    for (out) |*bd| if (std.mem.eql(u8, bd.at, "/etc/hosts")) {
+    for (out) |*bd| if (std.mem.eql(u8, bd.at, at)) {
         bd.host = path;
     };
     return out;
+}
+
+/// A rootless job's own network and ids, for its services (`rootless_net.zig`,
+/// docs/rootless-services.md): made when they start, before the first, and joined by every
+/// sandbox from then on, the steps' included (`join`), as a root runner's job's network is
+/// (`jobNetwork`). Its resolver is the host's, as a root runner's job's (`jobBinds`), reached
+/// through slirp4netns. On failure `why` says what failed, and the job's services do not start.
+pub fn rootlessNetwork(b: *Backend, why: *[]const u8) !void {
+    const arena = b.arena;
+    const tools = b.rootless_tools orelse {
+        why.* = no_rootless_services;
+        return error.RootlessNetworkFailed;
+    };
+    const r = net.jobResolver(arena, b.io, b.resolv_paths, rootless_net.slirp_subnet) catch |e| {
+        if (e == error.Canceled) return e;
+        why.* = try std.fmt.allocPrint(arena, "making the job's resolver: {t}", .{e});
+        return error.RootlessNetworkFailed;
+    };
+    const path = try std.fmt.allocPrint(arena, "{s}/resolv.conf", .{b.dir});
+    std.Io.Dir.cwd().writeFile(b.io, .{ .sub_path = path, .data = r.conf }) catch |e|
+        return failed(why, arena, "writing", path, e);
+    b.nameservers = r.nameservers;
+    const cg = if (b.job_cgroup) |j| j.servicesDir() else null;
+    b.rootless_network = try rootless_net.start(arena, b.io, b.self_exe, tools, b.dir, r.nameservers, b.egress_allow, cg, why);
+    b.join = b.rootless_network.?.join;
+    b.binds = try withBind(arena, b.binds, "/etc/resolv.conf", path);
+    b.etc_binds = try withBind(arena, b.etc_binds, "/etc/resolv.conf", path);
+    // Every helper joins the job's namespaces itself from now on: one started under `unshare`'s
+    // namespace (`launch`) could join no other.
+    b.how = .{ .argv_prefix = try arena.dupe([]const u8, &.{b.self_exe}), .userns = .self };
 }
 
 /// What every service gets mounted (`services.zig`): the job's resolver and hosts file, and
@@ -1819,9 +1927,11 @@ const sameFile = Store.sameFile;
 /// What "Set up job" says of the job's ids and network: a range of its own and a network of its
 /// own on a root runner; only root, and the host's network, rootless.
 pub fn idsNote(b: *const Backend, arena: Allocator) ![]const u8 {
-    if (b.how.userns != .mapped) return "Native steps, rootless: only root is mapped inside " ++
-        "(apt's _apt user, chown to other users and tar with owners fail), and steps share the " ++
-        "host's network.";
+    const rootless = "Native steps, rootless: only root is mapped inside (apt's _apt user, chown " ++
+        "to other users and tar with owners fail), and steps share the host's network";
+    if (b.how.userns != .mapped) return if (b.rootless_tools != null) rootless ++ ", unless the " ++
+        "job has services: then it has a network of its own (slirp4netns), and its services the " ++
+        "runner user's subordinate ids." else rootless ++ ".";
     const addr = b.subnet.jobAddress(b.slot.?.n);
     return std.fmt.allocPrint(arena, "Native steps: ids 0-65535 are host ids {d}-{d}, and the " ++
         "job's network is its own ({d}.{d}.{d}.{d} on {s}).", .{
@@ -1872,6 +1982,10 @@ pub fn deinit(b: *Backend) void {
     if (b.publisher) |*p| p.stop(b.io);
     b.publisher = null;
     b.service_set.stopAll(b.io);
+    // A rootless job's own network after its services and their relay, which were in it: its
+    // helper removes their directories, whose files a rootless runner's own user cannot.
+    if (b.rootless_network) |*r| r.stop(b.io);
+    b.rootless_network = null;
     t = b.timings.since(arena, .services, t);
     // The volumes are let go only once every process of the job is gone, which the removal of its
     // cgroup shows (the kernel refuses while one is left): another job that takes a volume
@@ -1968,7 +2082,10 @@ pub const removeTree = Store.removeTree;
 /// Removes the job directories no runner holds (their runner died), their network namespaces'
 /// mounts, and their cgroups under `cg_parent`. A directory still being made (`.new-`) is left
 /// alone.
-fn sweep(arena: Allocator, io: std.Io, store: []const u8, cg_parent: ?[]const u8) void {
+/// What the sweep removes a rootless job's services' directories with (`rootless_net.removeServices`).
+const RootlessSweep = struct { exe: []const u8, tools: rootless_net.Tools };
+
+fn sweep(arena: Allocator, io: std.Io, store: []const u8, cg_parent: ?[]const u8, rootless: ?RootlessSweep) void {
     const jobs = std.fmt.allocPrint(arena, "{s}/jobs", .{store}) catch return;
     var dir = std.Io.Dir.cwd().openDir(io, jobs, .{ .iterate = true }) catch return;
     defer dir.close(io);
@@ -2002,8 +2119,22 @@ fn sweep(arena: Allocator, io: std.Io, store: []const u8, cg_parent: ?[]const u8
         if (cg_parent) |p| (cgroup.Job{
             .dir = std.fmt.allocPrint(arena, "{s}/{s}", .{ p, e.name }) catch return,
         }).remove(arena, io);
+        // A rootless job's services' files belong to subordinate ids: removed as the job's root.
+        if (rootless) |r| if (hasServiceDirs(io, path)) {
+            const why = rootless_net.removeServices(arena, io, r.exe, r.tools, path) catch |err| @errorName(err);
+            if (why) |w| logfmt.warn("sweep_services_not_removed", "path={f} why={f}", .{ logfmt.q(path), logfmt.q(w) });
+        };
         removeJobDir(arena, io, path);
     }
+}
+
+/// Whether a job's directory holds a service's (`serviceDirs`).
+fn hasServiceDirs(io: std.Io, path: []const u8) bool {
+    var d = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return false;
+    defer d.close(io);
+    var it = d.iterate();
+    while (it.next(io) catch null) |e| if (rootless_net.isServiceDir(e.name)) return true;
+    return false;
 }
 
 /// A job's directory removed with its lock last, while the lock is held: until the directory is
@@ -4219,6 +4350,7 @@ fn runIn(
         .id_base = base_id,
         .id_count = ids_per_slot,
         .netns = netns,
+        .join = b.join,
         .mount_points = if (b.docker_api_server != null) api_mount_points else mount_points,
         .cgroup = if (b.job_cgroup) |j| j.stepsDir() else null,
         .image_layers = @intCast(b.seed_layers.items.len + 1 + @intFromBool(b.cargo_layer != null)),
@@ -9422,7 +9554,7 @@ test "native sweep: a job's directory its runner is removing is left to it; a de
     try tmp.dir.writeFile(io, .{ .sub_path = "jobs/dead/lock", .data = "" });
     // Midway through `removeJobDir`: everything but the lock gone.
     try tmp.dir.deleteTree(io, "jobs/removing/W");
-    sweep(arena, io, store, null);
+    sweep(arena, io, store, null, null);
     try tmp.dir.access(io, "jobs/live/W/x", .{});
     try tmp.dir.access(io, "jobs/removing/lock", .{});
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "jobs/dead", .{}));
@@ -9430,7 +9562,7 @@ test "native sweep: a job's directory its runner is removing is left to it; a de
     // lock its runner removed while it still has files is not given a lock of the sweep's.
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "jobs/emptied", .{}));
     try tmp.dir.createDirPath(io, "jobs/unlocked/W");
-    sweep(arena, io, store, null);
+    sweep(arena, io, store, null, null);
     try tmp.dir.access(io, "jobs/unlocked/W", .{});
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "jobs/unlocked/lock", .{}));
     // Its runner's removal ends with the lock, while held.
@@ -9472,7 +9604,7 @@ test "native sweep: a crash that left only a job's mark leaves nothing" {
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
     try tmp.dir.createDirPath(io, "jobs/crashed");
     try tmp.dir.writeFile(io, .{ .sub_path = "jobs/crashed/" ++ evict.job_mark, .data = "" });
-    sweep(arena, io, store, null);
+    sweep(arena, io, store, null, null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "jobs/crashed", .{}));
 }
 
@@ -9488,7 +9620,7 @@ test "native sweep: a dead runner's directory goes where a listing does not say 
     try tmp.dir.writeFile(io, .{ .sub_path = "jobs/dead/lock", .data = "" });
     evict.test_unknown_kinds = true;
     defer evict.test_unknown_kinds = false;
-    sweep(arena, io, store, null);
+    sweep(arena, io, store, null, null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "jobs/dead", .{}));
 }
 

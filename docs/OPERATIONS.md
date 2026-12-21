@@ -435,6 +435,7 @@ every check whatever came before:
 | `disk` | the store's caps and the floor (`RUNNER_NATIVE_STORE_MAX_MB`, `_VOLUMES_MAX_MB`, `_IMAGES_MAX_MB`, `RUNNER_NATIVE_MIN_FREE_PCT`) come to more than the filesystem, or, for a store not made yet, than is free on it; less than the floor is free already; or a cap of 0 with no floor leaves nothing bounding it. Unsafe (`disk-uncapped`): a cap of 0 bounded only by the floor |
 | `sandbox` | one step's sandbox, running `true`, cannot be made |
 | `apparmor` | a rootless runner's sandbox failed and Ubuntu restricts user namespaces (the line says how to install the runner's profile) |
+| `services` | never: a rootless runner that lacks what a job's own network and ids need says what (a `skip`), and such a job fails in "Set up job" ("Rootless runners and services") |
 | `rootfs` | `RUNNER_NATIVE_ROOTFS` is set and cannot be read |
 | `image` | (`--check=pull` only) the default image cannot be pulled, or a step cannot run in it |
 
@@ -448,7 +449,7 @@ changes nothing.
 
 | name | the unsafe finding | why it is unsafe |
 |---|---|---|
-| `rootless` | a rootless runner (`RUNNER_NATIVE_ROOTLESS=1`) | steps share the host's network and have only one id mapped |
+| `rootless` | a rootless runner (`RUNNER_NATIVE_ROOTLESS=1`) | steps have only one id mapped, and share the host's network unless the job has services |
 | `forward-policy` | the host's FORWARD policy is ACCEPT, or it has no filter | with IPv4 forwarding on, as the runner leaves it, the host routes for its neighbours |
 | `iptables-legacy` | an iptables-legacy filter table | its policy is not read: a legacy DROP would cut the jobs' traffic, an ACCEPT route for the neighbours |
 | `cgroups` | `RUNNER_NATIVE_CGROUP=none`, a rootless runner with no cgroup delegated, or a job's limit set to 0 | jobs run with no memory or process limits (and jobs the runner does not vouch for are refused) |
@@ -485,6 +486,40 @@ What it does not test: a real job (the token, the registry's credentials, the ac
 the jobs' network and DNS, a job's cgroup and limits), and the operator's rootfs beyond that it is
 there. A root runner's check shows the root runner's view; a rootless one's the rootless view, with
 the root-only checks skipped.
+
+### Rootless runners and services
+
+A rootless runner (`RUNNER_NATIVE_ROOTLESS=1`) runs a job's `services:` (and their `ports:`) in a
+network and a range of ids of the job's own, as a root runner does (#353,
+[rootless-services.md](rootless-services.md)). The steps of such a job join that network; they
+keep their one id (the runner's own user as root). A job without services shares the host's
+network, as before. The machine needs, set up once as root:
+
+```sh
+sudo apt install uidmap slirp4netns
+# A range of subordinate ids for the runner's user, if it has none (useradd makes one; check with
+# `grep "^$USER:" /etc/subuid /etc/subgid`). Pick a range no other user has.
+sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 <runner user>
+# Ubuntu 23.10 and later: the runner's AppArmor profile, so it may make user namespaces itself
+# (a runner elsewhere than /usr/local/bin/zig-runner: edit the profile's path first).
+sudo install -m 0644 deploy/apparmor/usr.local.bin.zig-runner /etc/apparmor.d/
+sudo apparmor_parser -r /etc/apparmor.d/usr.local.bin.zig-runner
+```
+
+`zig-runner --check`'s `services` line says whether the runner found them (`ok`, with the ids and
+programs), or the first one missing (`skip`); a job with services on such a runner fails in "Set up
+job", naming it. The runner looks for them each job, so a restart is not needed after installing
+them. What a job's network reaches matches a root runner's job: the internet and its nameservers,
+the prefixes in `RUNNER_NATIVE_EGRESS_ALLOW`, and not the private ranges around the host nor the
+host's own addresses. A rootless runner still runs only the jobs it vouches for.
+
+To try it by hand on a test machine, as the runner's user:
+
+```sh
+cd runner && ZIG_TEST_FILTER="native services" ../.github/scripts/zig-test.sh
+```
+
+The services tests skip rootless, saying what is missing, on a machine without these.
 
 ## Updating
 

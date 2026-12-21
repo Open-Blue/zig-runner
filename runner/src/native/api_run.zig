@@ -204,6 +204,7 @@ pub const Runs = struct {
             .id_base = b.idBase(),
             .id_count = Backend.ids_per_slot,
             .netns = netns,
+            .join = b.join,
             .mount_points = Backend.mount_points,
             .cgroup = if (b.job_cgroup) |j| j.servicesDir() else null,
             .image_layers = @intCast(lowers.len),

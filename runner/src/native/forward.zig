@@ -25,7 +25,11 @@ pub const command = "native-forward";
 pub const Spec = struct {
     /// The job's network namespace file; null rootless, where the job has none.
     netns: ?[]const u8 = null,
-    /// Root runner: the host id the relay runs as once it listens.
+    /// A rootless job's own namespaces (`rootless_net.zig`), a job with services: joined, user
+    /// namespace first, instead of `netns`.
+    join: ?sandbox.Join = null,
+    /// The id the relay runs as once it listens: a host id of the job's range on a root runner,
+    /// the job's `nobody` in its own user namespace with `join`.
     id: ?u32 = null,
     /// The job's cgroup (P4), joined first: the relay is held to the job's limits and killed
     /// with it.
@@ -92,7 +96,7 @@ pub fn main(arena: Allocator) u8 {
     // Published from the host: listening in the runner's network namespace, then into the job's,
     // where every connection to the job's port is made. A socket stays in the namespace it was
     // made in, so the listeners are the host's and the connections the job's.
-    if (!spec.publish) joinNetns(arena, spec.netns);
+    if (!spec.publish) joinNetns(arena, spec);
     // The host's routes, opened while the helper is in the host's network: a file of /proc/net
     // stays its namespace's, so `Guard` reads the host's bridges from it later.
     var guard: ?Guard = if (spec.publish) if (spec.guard) |g| .{
@@ -134,7 +138,7 @@ pub fn main(arena: Allocator) u8 {
         const v6 = listen(m.host, true) orelse continue;
         listeners.append(arena, .{ .fd = v6, .to = m.container, .v6 = true }) catch sandbox.oom();
     }
-    if (spec.publish) joinNetns(arena, spec.netns);
+    if (spec.publish) joinNetns(arena, spec);
     ready.append(arena, '\n') catch sandbox.oom();
     if (spec.id) |id| {
         sandbox.check("setgroups", linux.setgroups(0, sandbox.no_groups));
@@ -150,9 +154,10 @@ pub fn main(arena: Allocator) u8 {
     return 0;
 }
 
-/// Into the job's network namespace, when it has one (a rootless job has none).
-fn joinNetns(arena: Allocator, netns: ?[]const u8) void {
-    const p = netns orelse return;
+/// Into the job's network namespace, when it has one (a rootless job without services has none).
+fn joinNetns(arena: Allocator, spec: Spec) void {
+    if (spec.join) |j| return sandbox.enterJob(arena, j);
+    const p = spec.netns orelse return;
     const rc = linux.open(sandbox.z(arena, p), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     sandbox.check("open the job's network namespace", rc);
     const fd = std.math.cast(linux.fd_t, rc) orelse sandbox.fatal("open the job's network namespace", @as(u32, 9));

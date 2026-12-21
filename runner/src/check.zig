@@ -28,6 +28,7 @@ const cgroup = @import("native/cgroup.zig");
 const evict = @import("native/evict.zig");
 const net = @import("native/net.zig");
 const nft = @import("native/nft.zig");
+const rootless_net = @import("native/rootless_net.zig");
 const job_steps = @import("steps.zig");
 const memory_stall = @import("native/memory_stall.zig");
 
@@ -93,6 +94,7 @@ pub fn run(
     const sandbox = try sandboxLine(arena, io, gpa, native, tmpBase(environ), false);
     try w.line(sandbox);
     try w.line(try apparmorLine(arena, io, root, sandbox.verdict, native.self_exe));
+    try w.line(try servicesLine(arena, native, root));
     if (cfg.check_pull) try w.line(try sandboxLine(arena, io, gpa, native, tmpBase(environ), true));
     // Pulled now, the default image needs no line of its own.
     if (!cfg.check_pull or native.rootfs.len > 0) try w.line(rootfsLine(io, native.rootfs));
@@ -195,7 +197,8 @@ fn userLine(arena: Allocator, native: Backend.Config, root: bool) !Line {
     if (Backend.rootlessRefusal(native, linux.geteuid())) |why| return .{ .verdict = .fail, .name = name, .detail = why };
     return .{ .verdict = .fail, .name = name, .unsafe = .rootless, .detail = try std.fmt.allocPrint(arena, "rootless " ++
         "(uid {d}, RUNNER_NATIVE_ROOTLESS=1): only root is mapped in a step, so apt's _apt, chown to " ++
-        "other users and tar with owners fail, and steps share the host's network", .{linux.geteuid()}) };
+        "other users and tar with owners fail, and steps share the host's network unless the job has " ++
+        "services", .{linux.geteuid()}) };
 }
 
 fn idsLine(arena: Allocator, io: std.Io, base: u32) !Line {
@@ -436,6 +439,28 @@ fn apparmorLine(arena: Allocator, io: std.Io, root: bool, sandbox: Verdict, exe:
         "stopped the sandbox: install deploy/apparmor/usr.local.bin.zig-runner into " ++
         "/etc/apparmor.d/ (edited if the runner is not at its path, {s}) and load it with " ++
         "`apparmor_parser -r`, or run the runner as root", .{exe}) };
+}
+
+/// What a rootless runner's job with `services:` gets (`rootless_net.prerequisites`): a network
+/// and ids of its own, or a refusal in "Set up job" naming what is missing. Not a failure: it
+/// fails no other job, and a `warn` is an unsafe finding accepted (`judge`).
+fn servicesLine(arena: Allocator, native: Backend.Config, root: bool) !Line {
+    const name = "services";
+    if (root) return .{ .verdict = .skip, .name = name, .detail = "a root runner's jobs have a network and ids of their own" };
+    return switch (native.rootless_services) {
+        .ready => |t| .{ .verdict = .ok, .name = name, .detail = try std.fmt.allocPrint(arena, "a job with " ++
+            "services gets a network of its own ({s}) and the runner user's subordinate ids {d}-{d} " ++
+            "(uid) and {d}-{d} (gid), mapped by {s}", .{
+            t.slirp4netns,
+            t.subuid,
+            t.subuid + rootless_net.ids_mapped - 1,
+            t.subgid,
+            t.subgid + rootless_net.ids_mapped - 1,
+            t.newuidmap,
+        }) },
+        .missing => |why| .{ .verdict = .skip, .name = name, .detail = try std.fmt.allocPrint(arena, "{s}: " ++
+            "a job with services fails in \"Set up job\"; every other job runs", .{why}) },
+    };
 }
 
 fn rootfsLine(io: std.Io, rootfs: []const u8) Line {
