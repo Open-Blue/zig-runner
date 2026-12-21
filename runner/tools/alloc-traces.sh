@@ -16,8 +16,13 @@
 # runner's per job.
 set -euo pipefail
 bin=${1:?usage: alloc-traces.sh BINARY OUT_DIR [ROUNDS]} out=${2:?usage: alloc-traces.sh BINARY OUT_DIR [ROUNDS]} rounds=${3:-5}
+[[ -x $bin ]] || {
+	echo "alloc-traces: $bin is not an executable runner binary" >&2
+	exit 1
+}
 store=/var/tmp/zr-alloc-traces-store
 mkdir -p "$out" "$store"
+rm -f "$out"/*.failed
 arch=$(uname -m)
 # Zig 0.17.0's tarball, as .github/scripts/install-zig.sh pins it.
 case $arch in
@@ -62,7 +67,10 @@ run_job() {
 		RUNNER_TRUSTED_EVENTS=push "$bin" --exec-job "$2" >"$out/$3.out" 2>&1 || true; } 2>"$out/$3.time"
 	awk '$1 == "usage_usec" {print $2 / 1e6}' "$cg/cpu.stat" >"$out/$3.self"
 	rmdir "$cg"
-	grep -q '^job succeeded' "$out/$3.out" || echo "$3: the job did not succeed" >&2
+	grep -q '^job succeeded' "$out/$3.out" || {
+		echo "$3: the job did not succeed" >&2
+		: >"$out/$3.failed"
+	}
 }
 
 # self TAG: the runner's own CPU seconds for one job, and its process tree's.
@@ -86,6 +94,12 @@ for r in $(seq 1 "$rounds"); do
 		wait
 	done
 done
+
+# A failed job measures nothing: no totals then, and the script fails.
+if compgen -G "$out/*.failed" >/dev/null; then
+	echo "alloc-traces: $(find "$out" -name "*.failed" | wc -l | tr -d " ") job(s) did not succeed; see $out/*.out" >&2
+	exit 1
+fi
 
 for w in zig burst; do
 	for frames in 0 8; do
