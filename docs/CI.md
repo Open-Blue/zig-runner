@@ -48,9 +48,9 @@ CI may cache and parallelise for speed. The cost of a cold build is measured on 
 
 The ruleset for `main` requires these, and each reports on every pull request and in the merge
 queue: "Workflows", "Tests (x86_64)", "Tests (x86_64, cold)", "Tests (arm64)", "Tests (arm64, cold)", "Native tests as root (…)" in two parts
-per architecture, "Database tests", "Release builds", "Release builds (arm64)", "End
-to end", `release`'s "Binaries (check)", "Binaries (same as zig build)" and "Image", and
-`security`'s "Secrets".
+per architecture, "Database tests", "End to end", `release`'s "Binaries (check)", "Binaries
+(same as zig build)", "Release builds", "Release builds (arm64)" and "Image", and `security`'s
+"Secrets".
 
 Every required check runs in the merge queue, in full but for a docs-only change (below), and no
 pull request's run is reused. On a pull request the heavy hosted ones do not run (next section).
@@ -154,9 +154,6 @@ Dependency updates come from Dependabot (`.github/dependabot.yml`), as in action
   store stress test runs for 10 s, where analysis runs it for minutes.
 - **Database tests**: against TimescaleDB, every test under ThreadSanitizer but the single-threaded
   exhaustive ones, which the Tests jobs run (`test_shards.zig`).
-- **Release builds** and **Release builds (arm64)**: the release's own builds for both targets in
-  ReleaseSafe, so code that doesn't compile for aarch64 fails here rather than after the tag; on
-  arm64 the aarch64 binary is run.
 - **Queue fail-fast**: in the merge queue only, on the pre-prod pool (not with the pool off), and
   not a required check. It watches the merge group's commit (`queue-fail-fast.sh`), and at the
   first required check that fails it cancels every run of that commit still going. The queue does
@@ -265,8 +262,13 @@ A version tag (`vX.Y.Z`) runs `release`: the binaries (compiled directly,
 `.github/scripts/build-binaries.sh`), and the image from those same binaries after a
 [Trivy](https://trivy.dev) scan, each with signed build provenance. On pull requests and in the
 merge queue, `release` builds and scans the same and publishes nothing ("Binaries (check)",
-"Binaries (same as zig build)" and "Image"). "Binaries (same as zig build)" checks that `zig build`
-makes the release's x86_64 binary byte for byte. Run by hand with an existing tag, it rebuilds that
+"Binaries (same as zig build)", "Release builds", "Release builds (arm64)" and "Image").
+"Binaries (check)" is the run's one build of each target, in ReleaseSafe as the release builds
+them, checked for their hardening; the others take its binaries rather than building their own.
+"Binaries (same as zig build)" checks that `zig build` makes its x86_64 binary byte for byte.
+"Release builds" runs the x86_64 binary, and "Release builds (arm64)" the aarch64 one on arm64,
+which would otherwise first run on razorbill, so code that doesn't compile for aarch64 or in
+ReleaseSafe, or doesn't start there, fails here rather than after the tag. Run by hand with an existing tag, it rebuilds that
 tag's image from its release's binaries, after approval in the `prod` environment.
 
 ### Releasing
@@ -446,8 +448,7 @@ The workflows are written to be hard to turn against the repository.
   "Position-independent executable"). Intel CET is not available: Zig 0.17 has no
   `-fcf-protection` for Zig code. [checksec](https://github.com/slimm609/checksec) 3.2
   (`.github/scripts/checksec.sh`, pinned by version and checksum) fails the release, and on pull
-  requests "Release builds", "Release builds (arm64)" and "Binaries (check)", on any binary without
-  PIE, full RELRO, NX or W^X:
+  requests "Binaries (check)", on any binary without PIE, full RELRO, NX or W^X:
 
   ```sh
   .github/scripts/checksec.sh zig-runner-linux-x86_64 zig-runner-linux-aarch64
