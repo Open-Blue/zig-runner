@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A `docker buildx build` on a busy machine no longer fails now and then with `failed to receive status: rpc error: code = Canceled` (#889). When a build had nothing new to build, its result could come before buildx''s request for its progress reached the runner, which then waited for a build that had already ended; buildx gives the progress 3 seconds after the result and then gave up. The runner now keeps the last builds for a progress request that comes late, which reads what the build said and ends, and it answers a build only once its progress has ended.'
+time: 2026-12-22T12:00:00.000000-05:00
