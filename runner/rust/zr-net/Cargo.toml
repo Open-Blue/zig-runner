@@ -16,6 +16,8 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Roots: the system's, honouring SSL_CERT_FILE and SSL_CERT_DIR (src/roots.rs).
 rustls-native-certs = "0.8"
+# RS256 for the runner's JWTs (src/rsa.rs): the ring rustls already links, not a second one.
+ring = { version = "0.17", default-features = false, features = ["alloc"] }
 
 # HTTP/1.1 (src/client.rs): hyper's connection API under our own pool, connector and timing, TLS by
 # tokio-rustls on the same rustls and roots as the database's.

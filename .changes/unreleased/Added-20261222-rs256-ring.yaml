@@ -1,0 +1,3 @@
+kind: Added
+body: 'Signing through ring. The runner signs its JWTs (RS256: the JIT runner''s client assertion and a GitHub App''s JWT) with ring, the cryptography library rustls already brings into the network library, instead of RSA code of its own. The JWTs are the same bytes as before. A GitHub App key is still read from a PKCS#1 or PKCS#8 PEM and a bad one is still `err=BadKey` at the start; keys ring does not take are now refused there too: under 2048 bits, over 4096, a public exponent under 65537, or primes that are not a multiple of 512 bits (GitHub''s keys are 2048 bits). See docs/rust-net.md, "RS256".'
+time: 2026-12-22T12:00:00.000000-05:00

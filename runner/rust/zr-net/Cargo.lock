@@ -1028,6 +1028,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-native-certs",
  "socket2",

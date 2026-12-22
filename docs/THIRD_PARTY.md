@@ -26,6 +26,7 @@ Fetched by cargo at build time from crates.io, pinned by `runner/rust/zr-net/Car
 | [tokio-rustls](https://github.com/rustls/tokio-rustls) | TLS over the client's sockets | Apache-2.0 OR MIT |
 | [socket2](https://github.com/rust-lang/socket2) | `TCP_USER_TIMEOUT`, keepalive and the call's socket pair | MIT OR Apache-2.0 |
 | [rustls-native-certs](https://github.com/rustls/rustls-native-certs) | the system's root certificates, honouring `SSL_CERT_FILE` and `SSL_CERT_DIR` | Apache-2.0 OR ISC OR MIT |
+| [ring](https://github.com/briansmith/ring) | RS256 signing of the runner's JWTs (`zr_net_rs256_sign`): the JIT runner's client assertion and a GitHub App's JWT; the same crate rustls's crypto provider is | Apache-2.0 AND ISC |
 
 The lock file lists the others (all permissive; the tokio skeleton adds `pin-project-lite`, MIT or Apache-2.0). The runner now also links Zig's bundled copies of [musl libc](https://musl.libc.org) (MIT) and LLVM's libunwind (Apache-2.0 WITH LLVM-exception), which Rust's standard library needs.
 
@@ -54,7 +55,7 @@ A third, `runner/tools/hashfilesdiff` (run by `.github/scripts/hashfiles-diff.sh
 
 A fourth, `runner/tools/regexdiff` (run by `.github/scripts/regex-diff.sh`), runs a small C# program (`reference/`, this project's own) in Microsoft's [.NET SDK](https://github.com/dotnet/sdk) container (MIT) to compare `runner/src/regex.zig` with .NET's regular expressions; `matchers.txt` lists the problem matcher files on GitHub it reads patterns from, fetched when it runs and not kept.
 
-Two more, `runner/tools/hpackdiff` and `runner/tools/rsadiff` (Go, run by `.github/scripts/hpack-diff.sh` and `rsa-diff.sh`), compare `runner/src/hpack.zig` with [golang.org/x/net/http2/hpack](https://pkg.go.dev/golang.org/x/net/http2/hpack) (BSD-3-Clause, Copyright The Go Authors), pinned in its `go.mod`, and `runner/src/github/rsa_sign.zig` with Go's standard library `crypto/rsa` (BSD-3-Clause).
+Two more, `runner/tools/hpackdiff` and `runner/tools/rsadiff` (Go, run by `.github/scripts/hpack-diff.sh` and `rsa-diff.sh`), compare `runner/src/hpack.zig` with [golang.org/x/net/http2/hpack](https://pkg.go.dev/golang.org/x/net/http2/hpack) (BSD-3-Clause, Copyright The Go Authors), pinned in its `go.mod`, and the runner's RS256 signing (ring, through `runner/src/zr_net.zig`) with Go's standard library `crypto/rsa` (BSD-3-Clause).
 
 CI runs these weekly (`.github/workflows/compare.yml`); none of them is in any build.
 

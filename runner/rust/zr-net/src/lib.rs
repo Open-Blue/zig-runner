@@ -2,7 +2,8 @@
 //! pointers and opaque handles; no Rust type crosses.
 //!
 //! R1: the library's version and the lifetime of the tokio runtime. R2: TLS for Postgres (sans-IO)
-//! and the count of what Rust allocates. R3 to R5: the HTTP client. R6: the WebSocket (`ws`).
+//! and the count of what Rust allocates. R3 to R5: the HTTP client. R6: the WebSocket (`ws`). And
+//! RS256 signing for the runner's JWTs (`rsa`), with the ring that rustls brings.
 
 // The policy of docs/rust-net.md ("Risks"): a panic aborts the runner, so no `unwrap`, `expect` or
 // index that can panic in the library; each exception says why it cannot. Tests may.
@@ -15,6 +16,7 @@ pub mod call;
 mod client;
 mod proxy;
 mod roots;
+mod rsa;
 mod runtime;
 pub mod tls;
 pub mod ws;
@@ -179,4 +181,23 @@ pub unsafe extern "C" fn zr_net_tls_error(t: *mut tls::Tls, msg: *mut u8, msg_ca
     let (kind, text) = (*t).error();
     copy_message(text, msg, msg_cap);
     kind as i32
+}
+
+/// Signs `msg` with RS256 (RSASSA-PKCS1-v1_5, SHA-256) with the RSA key `key`, into `out`: the
+/// signature's length (the modulus's bytes), or a negative `rsa::Error`: -1 a key ring refuses,
+/// -2 a modulus under 2048 bits, -3 `out` shorter than the modulus. Deterministic: the same key
+/// and message give the same bytes. Nothing is kept between calls.
+///
+/// # Safety
+/// `key` is valid for a read and each of its pointers for its length (or the length is 0); `msg`
+/// is valid for `msg_len` bytes (or `msg_len` is 0); `out` for `out_cap`.
+#[no_mangle]
+pub unsafe extern "C" fn zr_net_rs256_sign(key: *const rsa::Key, msg: *const u8, msg_len: usize, out: *mut u8, out_cap: usize) -> isize {
+    let msg = if msg_len == 0 || msg.is_null() { &[][..] } else { std::slice::from_raw_parts(msg, msg_len) };
+    let out = if out_cap == 0 || out.is_null() { &mut [][..] } else { std::slice::from_raw_parts_mut(out, out_cap) };
+    match rsa::sign(&(*key).parts(), msg, out) {
+        // A signature is at most 512 bytes (ring's 4096-bit limit).
+        Ok(n) => n as isize,
+        Err(e) => e as isize,
+    }
 }

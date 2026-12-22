@@ -1,7 +1,7 @@
 # The network library (zr-net)
 
-All of the runner's HTTP, the live WebSocket feed and the database's TLS go through one library in
-Rust, `runner/rust/zr-net` (hyper, rustls with `ring`, tokio-tungstenite), behind a small C ABI.
+All of the runner's HTTP, the live WebSocket feed, the database's TLS and the RS256 signing of its
+JWTs go through one library in Rust, `runner/rust/zr-net` (hyper, rustls with `ring`, tokio-tungstenite), behind a small C ABI.
 The runner has one network and TLS stack, with exact timings and no shims around `std.Io`. Zig's
 `std.http.Client` is not used in production.
 
@@ -46,6 +46,7 @@ runner/rust/
     src/body.rs            streaming bodies
     src/ws.rs              WebSocket
     src/tls.rs             sans-IO rustls for Postgres
+    src/rsa.rs             RS256 signing with ring
     fuzz/                  cargo-fuzz targets
 runner/src/zr_net.zig      the Zig side: externs, error mapping, typed wrappers
 runner/src/net_client.zig  the HTTP client's Zig API (`fetch`, `open`, `Ws`)
@@ -212,6 +213,28 @@ kind (`unknown_issuer`, `name_mismatch`, `expired`, `certificate`, `alert`, `pro
   `name_mismatch`, an IP address needs an IP SAN. `.github/scripts/pg-tls-fixture.sh` makes an
   acceptable CA, server and client set. `sslmode=no-verify` is unaffected.
 - **Memory**: about 40 KB of Rust heap per connection, none after `close`.
+
+## RS256
+
+The runner signs two JWTs with RS256 (RSASSA-PKCS1-v1_5, SHA-256): the JIT runner's client
+assertion, with the key in `.credentials_rsaparams`, and a GitHub App's, with the App's private key.
+Both go through `zr_net_rs256_sign` (`rsa.rs`), which signs with ring's `RsaKeyPair` and
+`RSA_PKCS1_SHA256`: the ring rustls already links, not a second copy. The runner once had its
+own RSA code (`github/rsa_sign.zig`), as Zig's std only verifies RSA.
+
+- **The key as its parts**: `n`, `e`, `d`, `p`, `q`, `dP`, `dQ`, `qInv`, big-endian, leading zero
+  bytes allowed (`zr_net.RsaKey`). Zig reads them from the formats it is given: the JSON of
+  `.credentials_rsaparams` (.NET's RSAParameters, `github/auth.zig`) and a PKCS#1 or PKCS#8 PEM,
+  whose base64 and DER it decodes (`github/app.zig`). ring signs with the CRT values, so a key
+  without them is refused.
+- **Stateless**: the key is checked and the pair built on each call, then dropped; nothing is kept
+  and no handle crosses. A JWT is signed about once an hour.
+- **Errors**: -1 a key ring refuses (`InvalidKey`: parts that do not agree, primes not a multiple of
+  512 bits, a modulus over 4096 bits, a public exponent under 65537), -2 a modulus under 2048 bits
+  (`ModulusTooSmall`), -3 an output shorter than the modulus (`BufferTooSmall`). An App's key is
+  signed with once when it is read, so a key ring refuses is `BadKey` at the start.
+- **Checked** against Go's `crypto/rsa` weekly, byte for byte (`rsa-diff.sh`, docs/CI.md), through
+  the same Zig call the runner makes.
 
 ## Build
 

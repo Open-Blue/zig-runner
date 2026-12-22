@@ -408,8 +408,8 @@ and every test with its sweeps in full (`ZIG_TEST_FULL=1`).
 ### compare
 
 Weekly, the comparison tools (`.github/scripts/*-diff.sh`) check the expression evaluator, YAML
-reader, `hashFiles()`, problem matcher regular expressions and RS256 signing against
-the implementations they follow, on fresh random cases. One of them, `gitea-job-diff.sh`, has no
+reader, `hashFiles()`, problem matcher regular expressions and RS256 signing (ring, through the
+network library's C ABI; `rsa-diff.sh` builds the library) against the implementations they follow, on fresh random cases. One of them, `gitea-job-diff.sh`, has no
 random cases: it compares the `job.Job` built from each Gitea and Forgejo task in a committed
 corpus with what Gitea's own workflow model reads from the same task. Another,
 `dockerfile-diff.sh`, builds the Dockerfiles of `runner/tools/dockerfile_oracle` with BuildKit and

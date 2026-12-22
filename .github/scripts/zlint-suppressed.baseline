@@ -31,7 +31,6 @@ src/github/http.zig	1ac94ec2f65f4a63	P.setsockopt(fd, linux.IPPROTO.TCP, linux.T
 src/github/http.zig	4045dfff4fa88126	sel.concurrent(.timeout, sleep, .{ io, limit }) catch {};
 src/github/http.zig	7e293b606d72deba	P.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPINTVL, std.mem.asBytes(&interval)) catch {};
 src/github/http.zig	86a262728eced8b2	io.sleep(d, .awake) catch {};
-src/github/rsa_sign.zig	23189d376b1ab6fc	_ = std.fmt.hexToBytes(&out, s) catch unreachable;
 src/github/testserver.zig	641c633e4cf85866	w.interface.flush() catch {};
 src/github/testserver.zig	9554515ba43a452a	out.flush() catch {};
 src/github/testserver.zig	9554515ba43a452a	out.flush() catch {};
