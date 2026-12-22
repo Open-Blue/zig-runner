@@ -37,3 +37,21 @@ updates:
         update-types:
           - minor
           - patch
+
+  # The comparison oracles in runner/tools (Go): CI runs them, no release ships them. Their `go`
+  # line is the toolchain CI uses (go-lint.sh takes the highest) and is raised by hand.
+  - package-ecosystem: gomod
+    directories:
+      - /runner/tools/exprdiff
+      - /runner/tools/gitea-jobdiff
+      - /runner/tools/hashfilesdiff
+      - /runner/tools/hpackdiff
+      - /runner/tools/regexdiff
+      - /runner/tools/rsadiff
+      - /runner/tools/yamldiff
+    schedule:
+      interval: weekly
+    groups:
+      gomod:
+        patterns:
+          - "*"

@@ -1,6 +1,6 @@
 module github.com/Open-Blue/zig-runner/runner/tools/gitea-jobdiff
 
-go 1.27.3
+go 1.27.5
 
 require (
 	gitea.dev/actionslib v1.7.1
