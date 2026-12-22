@@ -329,11 +329,13 @@ Machines are updated by hand from the release ([docs/OPERATIONS.md](OPERATIONS.m
 ### Dependencies
 
 Dependabot proposes updates to the actions the workflows use, the base images in
-`runner/Dockerfile`, and the network library's crates (`runner/rust/zr-net`), weekly. The rest is
-updated by hand: Zig, the vendored C (`vendor-zstd.sh`, `vendor-zlib-ng.sh`), the tools CI installs
-by pinned checksum (changie, checksec, gitleaks, hadolint, shfmt, ZLint, the Rust toolchain), zizmor's
-hashes, and the image digests in `runner/src` (ubuntu, the JavaScript runtimes). Each has a
-check in CI that fails until a changed pin and its checksum agree.
+`runner/Dockerfile`, the network library's crates (`runner/rust/zr-net`), and the requirements of
+the comparison oracles' Go modules (`runner/tools/*/go.mod`), weekly. The rest is updated by hand:
+those modules' `go` line, which is the Go toolchain CI uses (`go-lint.sh` takes the highest), Zig,
+the vendored C (`vendor-zstd.sh`, `vendor-zlib-ng.sh`), the tools CI installs by pinned checksum
+(changie, checksec, gitleaks, hadolint, shfmt, ZLint, the Rust toolchain), zizmor's hashes, and the
+image digests in `runner/src` (ubuntu, the JavaScript runtimes). Each has a check in CI that fails
+until a changed pin and its checksum agree.
 
 ### security
 
