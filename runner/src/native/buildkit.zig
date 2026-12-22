@@ -3003,12 +3003,21 @@ const FakeCli = struct {
     session_end: h2.Fd = undefined,
     grpc: h2.Conn = undefined,
     session: h2.Conn = undefined,
-    threads: [2]std.Thread = undefined,
+    /// Whether `grpc` and `session` are made (`init`), and so are `stop`'s to free.
+    made: [2]bool = .{ false, false },
+    /// Each connection's reading thread (`runConn`), once started.
+    threads: [2]?std.Thread = .{ null, null },
+    /// Counts the connections' reading threads while they run, if set (the test of a failed
+    /// start): one that outlived its `FakeCli` would read and free through its dead frame.
+    running: ?*std.atomic.Value(u32) = null,
+    /// Fails `openTunnel` once both connections' threads run, as a failure partway through a
+    /// start would (the test of a failed start).
+    fail_in_start: bool = false,
     /// The docker-container driver's session (`startTunnelled`): its call, the socket its server's
     /// bytes go through, and the two threads that carry them.
     tunnel: ?*h2.Stream = null,
     tunnel_fd: linux.fd_t = -1,
-    pumps: [2]std.Thread = undefined,
+    pumps: [2]?std.Thread = .{ null, null },
     files: *Files,
     /// The runner's end of a connection it serves as a builder's `dial-stdio` stream would be
     /// served, with its provenance environment (`startDirect`), and the thread serving it.
@@ -3089,6 +3098,7 @@ const FakeCli = struct {
     /// connection, the CLI's HTTP/2 server inside the call's messages (`tunnel`), carried by two
     /// threads between the call and a socket pair.
     fn startTunnelled(cli: *FakeCli, path: []const u8, methods: []const []const u8) !void {
+        errdefer cli.stop();
         try cli.startGrpc(path);
         try cli.openTunnel(methods);
     }
@@ -3096,6 +3106,8 @@ const FakeCli = struct {
     /// `startTunnelled`, its gRPC connection served by `serveOn` with `env`, as a builder's
     /// `dial-stdio` is (less Docker's stdout frames, which `docker_api`'s tests read).
     fn startDirect(cli: *FakeCli, s: *Server, env: []const u8, methods: []const []const u8) !void {
+        // A start that fails partway ends what it started: no thread outlives its owner.
+        errdefer cli.stop();
         var pair: [2]i32 = undefined;
         if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)) != .SUCCESS) return error.TestUnexpectedResult;
         cli.direct_fd = pair[1];
@@ -3103,13 +3115,15 @@ const FakeCli = struct {
         cli.grpc_fd = pair[0];
         cli.grpc_end = .{ .fd = pair[0] };
         cli.grpc = .init(testing.allocator, testing.io, .client, cli.grpc_end.sink());
+        cli.made[0] = true;
         cli.grpc.limits.wait_ms = 1000;
         try cli.grpc.start();
-        cli.threads[0] = try std.Thread.spawn(.{}, h2.Conn.run, .{ &cli.grpc, &cli.grpc_end, @as([]const u8, "") });
+        try cli.spawnConn(0);
         try cli.openTunnel(methods);
     }
 
     fn openTunnel(cli: *FakeCli, methods: []const []const u8) !void {
+        errdefer cli.stop();
         var extra: std.ArrayList(h2.Header) = .empty;
         defer extra.deinit(testing.allocator);
         try extra.append(testing.allocator, .{ .name = "x-docker-expose-session-uuid", .value = "sess-1" });
@@ -3123,10 +3137,12 @@ const FakeCli = struct {
         cli.tunnel_fd = pair[1];
         cli.session_end = .{ .fd = pair[0] };
         cli.session = .init(testing.allocator, testing.io, .server, cli.session_end.sink());
+        cli.made[1] = true;
         cli.session.limits.wait_ms = 5000;
         cli.session.on_stream = &cli.on_session;
         try cli.session.start();
-        cli.threads[1] = try std.Thread.spawn(.{}, h2.Conn.run, .{ &cli.session, &cli.session_end, @as([]const u8, "") });
+        try cli.spawnConn(1);
+        if (cli.fail_in_start) return error.TestFailEarly;
         cli.pumps[0] = try std.Thread.spawn(.{}, toTunnel, .{cli});
         cli.pumps[1] = try std.Thread.spawn(.{}, fromTunnel, .{cli});
     }
@@ -3166,6 +3182,7 @@ const FakeCli = struct {
     }
 
     fn start(cli: *FakeCli, path: []const u8, methods: []const []const u8) !void {
+        errdefer cli.stop();
         var head: std.ArrayList(u8) = .empty;
         defer head.deinit(testing.allocator);
         try head.appendSlice(testing.allocator, "POST /session HTTP/1.1\r\nHost: \r\nConnection: Upgrade\r\nUpgrade: h2c\r\n" ++
@@ -3176,46 +3193,84 @@ const FakeCli = struct {
         cli.session_fd = sess.fd;
         cli.session_end = .{ .fd = sess.fd };
         cli.session = .init(testing.allocator, testing.io, .server, cli.session_end.sink());
+        cli.made[1] = true;
         cli.session.limits.wait_ms = 5000;
         cli.session.on_stream = &cli.on_session;
         try cli.session.start();
-        cli.threads[1] = try std.Thread.spawn(.{}, h2.Conn.run, .{ &cli.session, &cli.session_end, @as([]const u8, "") });
+        try cli.spawnConn(1);
         try cli.startGrpc(path);
     }
 
     fn startGrpc(cli: *FakeCli, path: []const u8) !void {
+        errdefer cli.stop();
         const grpc = try upgrade(path, "POST /grpc HTTP/1.1\r\nHost: \r\nContent-Length: 0\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n");
         cli.grpc_fd = grpc.fd;
         cli.grpc_end = .{ .fd = grpc.fd };
         cli.grpc = .init(testing.allocator, testing.io, .client, cli.grpc_end.sink());
+        cli.made[0] = true;
         // A call that does not answer in a second fails the test: no answer may hang.
         cli.grpc.limits.wait_ms = 1000;
         try cli.grpc.start();
-        cli.threads[0] = try std.Thread.spawn(.{}, h2.Conn.run, .{ &cli.grpc, &cli.grpc_end, @as([]const u8, "") });
+        try cli.spawnConn(0);
     }
 
+    /// Connection `i`'s reading thread (0 `grpc`, 1 `session`).
+    fn spawnConn(cli: *FakeCli, i: usize) !void {
+        const conn, const end = if (i == 0) .{ &cli.grpc, &cli.grpc_end } else .{ &cli.session, &cli.session_end };
+        if (cli.running) |r| _ = r.fetchAdd(1, .acq_rel);
+        errdefer if (cli.running) |r| {
+            _ = r.fetchSub(1, .acq_rel);
+        };
+        cli.threads[i] = try std.Thread.spawn(.{}, runConn, .{ conn, end, cli.running });
+    }
+
+    /// `running` is passed, not read from the `FakeCli`: it is counted down once `run` is done
+    /// with the connection, its last free included.
+    fn runConn(conn: *h2.Conn, end: *const h2.Fd, running: ?*std.atomic.Value(u32)) void {
+        conn.run(end, "");
+        if (running) |r| _ = r.fetchSub(1, .acq_rel);
+    }
+
+    /// Ends and joins whatever was started, however far a start got; once is enough, and again is
+    /// nothing. A test defers it right after its `FakeCli`: its threads read the `FakeCli`, which
+    /// is on the test's stack, and free through `testing.allocator`, so none may outlive a test
+    /// that fails early.
     fn stop(cli: *FakeCli) void {
         if (cli.tunnel) |st| {
             // The session's end, as buildx ends it: the call's, and the tunnel's.
-            _ = linux.shutdown(cli.tunnel_fd, linux.SHUT.RDWR);
-            for (cli.pumps) |t| t.join();
+            if (cli.tunnel_fd >= 0) _ = linux.shutdown(cli.tunnel_fd, linux.SHUT.RDWR);
+            for (&cli.pumps) |*p| if (p.*) |t| {
+                t.join();
+                p.* = null;
+            };
             st.release();
-            _ = linux.close(cli.tunnel_fd);
+            cli.tunnel = null;
         }
-        _ = linux.shutdown(cli.grpc_fd, linux.SHUT.RDWR);
-        _ = linux.shutdown(cli.session_fd, linux.SHUT.RDWR);
-        for (cli.threads) |t| t.join();
-        cli.grpc.waitUnused();
-        cli.session.waitUnused();
+        if (cli.tunnel_fd >= 0) _ = linux.close(cli.tunnel_fd);
+        cli.tunnel_fd = -1;
+        if (cli.grpc_fd >= 0) _ = linux.shutdown(cli.grpc_fd, linux.SHUT.RDWR);
+        if (cli.session_fd >= 0) _ = linux.shutdown(cli.session_fd, linux.SHUT.RDWR);
+        for (&cli.threads) |*th| if (th.*) |t| {
+            t.join();
+            th.* = null;
+        };
+        if (cli.made[0]) cli.grpc.waitUnused();
+        if (cli.made[1]) cli.session.waitUnused();
         for (cli.served.items) |t| t.join();
         cli.served.deinit(testing.allocator);
-        cli.grpc.deinit();
-        cli.session.deinit();
-        _ = linux.close(cli.grpc_fd);
-        _ = linux.close(cli.session_fd);
+        cli.served = .empty;
+        if (cli.made[0]) cli.grpc.deinit();
+        if (cli.made[1]) cli.session.deinit();
+        cli.made = .{ false, false };
+        if (cli.grpc_fd >= 0) _ = linux.close(cli.grpc_fd);
+        if (cli.session_fd >= 0) _ = linux.close(cli.session_fd);
+        cli.grpc_fd = -1;
+        cli.session_fd = -1;
         if (cli.direct) |t| {
             t.join();
             _ = linux.close(cli.direct_fd);
+            cli.direct = null;
+            cli.direct_fd = -1;
         }
     }
 
@@ -3647,6 +3702,7 @@ test "buildkit: buildx's build through the gateway: the session's files, the ima
         files.excludes.deinit(testing.allocator);
     }
     var cli: FakeCli = .{ .files = &files };
+    defer cli.stop();
     try cli.start(s.path, &.{ "/moby.filesync.v1.FileSync/DiffCopy", "/moby.filesync.v1.Auth/Credentials", "/moby.filesync.v1.Secrets/GetSecret" });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -3813,6 +3869,7 @@ test "buildkit: a build's pulls have the client's docker login through its sessi
     };
     defer files.deinit();
     var cli: FakeCli = .{ .files = &files };
+    defer cli.stop();
     try cli.start(s.path, &.{
         "/moby.filesync.v1.FileSync/DiffCopy",         "/moby.filesync.v1.Auth/Credentials",
         "/moby.filesync.v1.Auth/GetTokenAuthority",    "/moby.filesync.v1.Auth/FetchToken",
@@ -3871,6 +3928,7 @@ test "buildkit: a RUN's secret comes from the session by its id when the build a
     };
     defer files.deinit();
     var cli: FakeCli = .{ .files = &files };
+    defer cli.stop();
     try cli.start(s.path, &.{ "/moby.filesync.v1.FileSync/DiffCopy", "/moby.buildkit.secrets.v1.Secrets/GetSecret" });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -3952,6 +4010,7 @@ test "buildkit: a gha cache (--cache-from, --cache-to type=gha) is the layer sto
     };
     defer files.deinit();
     var cli: FakeCli = .{ .files = &files };
+    defer cli.stop();
     try cli.start(s.path, &.{"/moby.filesync.v1.FileSync/DiffCopy"});
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -4033,6 +4092,7 @@ test "buildkit: a cache the store does not serve (registry, inline, local, s3, a
     };
     defer files.deinit();
     var cli: FakeCli = .{ .files = &files };
+    defer cli.stop();
     try cli.start(s.path, &.{"/moby.filesync.v1.FileSync/DiffCopy"});
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -4151,6 +4211,7 @@ test "buildkit: the docker-container driver's session, tunnelled in Control/Sess
         files.excludes.deinit(testing.allocator);
     }
     var cli: FakeCli = .{ .files = &files };
+    defer cli.stop();
     try cli.startTunnelled(s.path, &.{
         "/moby.filesync.v1.FileSync/DiffCopy",
         "/moby.filesync.v1.Auth/Credentials",
@@ -4210,8 +4271,8 @@ test "buildkit: a builder's provenance environment (buildx's GitHub Actions cont
     const P = struct { invocation: struct { environment: Env } };
     {
         var cli: FakeCli = .{ .files = &files };
-        try cli.startDirect(s, "{\"github_event_name\":\"push\",\"github_repository\":\"o/r\"}", methods);
         defer cli.stop();
+        try cli.startDirect(s, "{\"github_event_name\":\"push\",\"github_repository\":\"o/r\"}", methods);
         const built = try runBuild(&cli, a, "ref-gha", &attrs, &.{.{ "name", "app:gha" }});
         try testing.expectEqual(h2.Status.ok, built.solved.status);
         const img = try s.images.inspect(a, "app:gha");
@@ -4223,8 +4284,8 @@ test "buildkit: a builder's provenance environment (buildx's GitHub Actions cont
     // A connection with none (the docker driver's /grpc): only the platform, as before.
     {
         var cli: FakeCli = .{ .files = &files };
-        try cli.startTunnelled(s.path, methods);
         defer cli.stop();
+        try cli.startTunnelled(s.path, methods);
         const built = try runBuild(&cli, a, "ref-plain", &attrs, &.{.{ "name", "app:plain" }});
         try testing.expectEqual(h2.Status.ok, built.solved.status);
         const img = try s.images.inspect(a, "app:plain");
@@ -4276,7 +4337,7 @@ test "buildkit: --load on the docker-container driver: the oci exporter's tar se
     };
     defer files.deinit();
     var cli: FakeCli = .{ .files = &files };
-    defer if (!stopped) cli.stop();
+    defer cli.stop();
     try cli.startTunnelled(s.path, &.{ "/moby.filesync.v1.FileSync/DiffCopy", "/moby.filesync.v1.FileSend/DiffCopy" });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -4329,18 +4390,38 @@ test "buildkit: a tunnelled session without its uuid is refused at once" {
     defer _ = s.stop();
     var files: FakeCli.Files = .{ .dockerfile = "", .context = &.{} };
     var cli: FakeCli = .{ .files = &files };
-    try cli.startGrpc(s.path);
-    cli.session_fd = -1;
-    cli.threads[1] = try std.Thread.spawn(.{}, struct {
-        fn f() void {}
-    }.f, .{});
-    cli.session = .init(testing.allocator, testing.io, .server, cli.grpc_end.sink());
     defer cli.stop();
+    try cli.startGrpc(s.path);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const got = try cli.call(arena.allocator(), control ++ "Session", &.{}, "");
     try testing.expectEqual(h2.Status.invalid_argument, got.status);
     try testing.expect(std.mem.indexOf(u8, got.message, "X-Docker-Expose-Session-Uuid") != null);
+}
+
+/// A test's owner of a `FakeCli` whose start fails once both its connections' threads run.
+fn ownerFailingEarly(path: []const u8, files: *FakeCli.Files, running: *std.atomic.Value(u32)) !void {
+    var cli: FakeCli = .{ .files = files, .running = running, .fail_in_start = true };
+    try cli.startTunnelled(path, &.{"/moby.filesync.v1.FileSync/DiffCopy"});
+    defer cli.stop();
+    return error.TestUnexpectedResult;
+}
+
+test "buildkit: a test's session client that fails partway through its start has ended its connections' threads when its owner returns" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fb: FakeBuilder = .{};
+    defer fb.arena.deinit();
+    var fr: FakeRunner = .{};
+    defer fr.arena.deinit();
+    const s = try testServer(&fb, &fr, &tmp);
+    defer _ = s.stop();
+    var files: FakeCli.Files = .{ .dockerfile = "", .context = &.{} };
+    defer files.deinit();
+    var running: std.atomic.Value(u32) = .init(0);
+    try testing.expectError(error.TestFailEarly, ownerFailingEarly(s.path, &files, &running));
+    // Its frame is gone: a connection's thread still running would read it (#888).
+    try testing.expectEqual(@as(u32, 0), running.load(.acquire));
 }
 
 test "buildkit: what is not served is refused by name at once, and an unknown method never hangs" {
@@ -4351,8 +4432,13 @@ test "buildkit: what is not served is refused by name at once, and an unknown me
     var fr: FakeRunner = .{};
     defer fr.arena.deinit();
     const s = try testServer(&fb, &fr, &tmp);
+    var stopped = false;
+    defer if (!stopped) {
+        _ = s.stop();
+    };
     var files: FakeCli.Files = .{ .dockerfile = "FROM scratch\n", .context = &.{} };
     var cli: FakeCli = .{ .files = &files };
+    defer cli.stop();
     try cli.start(s.path, &.{"/moby.filesync.v1.FileSync/DiffCopy"});
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -4403,6 +4489,7 @@ test "buildkit: what is not served is refused by name at once, and an unknown me
 
     cli.stop();
     _ = s.stop();
+    stopped = true;
 }
 
 /// Whether `want` and `got` are the same JSON, objects' keys in any order; a string of `want`

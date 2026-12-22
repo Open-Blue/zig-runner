@@ -1282,9 +1282,19 @@ const Pair = struct {
         p.conns[0].on_stream = on_stream;
         p.conns[0].limits.wait_ms = 5000;
         p.conns[1].limits.wait_ms = 5000;
+        // A failure partway ends what was started: no reading thread outlives the test's `p`.
+        var n: usize = 0;
+        errdefer {
+            _ = linux.shutdown(fds[1], linux.SHUT.RDWR);
+            _ = linux.shutdown(fds[0], linux.SHUT.RDWR);
+            for (p.threads[0..n]) |t| t.join();
+            for (&p.conns) |*c| c.deinit();
+            _ = linux.close(fds[0]);
+            _ = linux.close(fds[1]);
+        }
         try p.conns[0].start();
         try p.conns[1].start();
-        for (0..2) |i| p.threads[i] = try std.Thread.spawn(.{}, Conn.run, .{ &p.conns[i], &p.ends[i], @as([]const u8, "") });
+        while (n < 2) : (n += 1) p.threads[n] = try std.Thread.spawn(.{}, Conn.run, .{ &p.conns[n], &p.ends[n], @as([]const u8, "") });
     }
 
     fn deinit(p: *Pair) void {
