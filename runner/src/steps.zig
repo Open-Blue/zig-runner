@@ -486,11 +486,27 @@ pub const Watch = struct {
     pub fn begin(w: *Watch, step: u32, deadline_ms: i64, survives_cancel: bool) void {
         w.mu.lockUncancelable(w.io);
         defer w.mu.unlock(w.io);
+        w.beginLocked(step, w.pausedTotal(), deadline_ms, survives_cancel);
+    }
+
+    /// `begin` for a step given `timeout_ms` from now (0: none). The job's pause so far is read
+    /// before the deadline is taken, so a pause under way as the step starts never takes from
+    /// its timeout, however long the start waits for `mu` or the gate's lock: taken the other
+    /// way round, the pause in that wait was in the base and not added to the deadline.
+    pub fn start(w: *Watch, step: u32, timeout_ms: i64, survives_cancel: bool) void {
+        w.mu.lockUncancelable(w.io);
+        defer w.mu.unlock(w.io);
+        const base = w.pausedTotal();
+        const deadline_ms = if (timeout_ms > 0) deadlineNow(w.io) + timeout_ms else 0;
+        w.beginLocked(step, base, deadline_ms, survives_cancel);
+    }
+
+    fn beginLocked(w: *Watch, step: u32, paused_base_ms: i64, deadline_ms: i64, survives_cancel: bool) void {
         w.in_step = true;
         w.step = step;
         w.ladder = null;
         w.deadline_ms = deadline_ms;
-        w.paused_base_ms = w.pausedTotal();
+        w.paused_base_ms = paused_base_ms;
         w.survives_cancel = survives_cancel;
         w.interrupt = .none;
         w.cancel_pending = false;
@@ -1546,8 +1562,7 @@ fn runActionStep(
 ) !?Result {
     res.started_ms = std.Io.Clock.real.now(x.io).toMilliseconds();
     if (x.observer) |o| o.started(num, res.name, res.started_ms);
-    const deadline_ms = if (how.timeout_ms > 0) deadlineNow(x.io) + how.timeout_ms else 0;
-    watch.begin(num, deadline_ms, how.survives_cancel);
+    watch.start(num, how.timeout_ms, how.survives_cancel);
     const ran = switch (step.action) {
         .uses => |u| x.runAction(num, u, how.scope, plain, secret, false),
         .docker => |d| x.runImageStep(num, d, how.scope, plain, secret),
@@ -1606,8 +1621,7 @@ fn runResolvedStep(
 ) !?Result {
     res.started_ms = std.Io.Clock.real.now(x.io).toMilliseconds();
     if (x.observer) |o| o.started(num, res.name, res.started_ms);
-    const deadline_ms = if (how.timeout_ms > 0) deadlineNow(x.io) + how.timeout_ms else 0;
-    watch.begin(num, deadline_ms, how.survives_cancel);
+    watch.start(num, how.timeout_ms, how.survives_cancel);
     const name = if (step.context_name.len > 0) step.context_name else step.id;
     const ran = x.execScript(num, num, resolved, name, secret, mounts);
     const intr = watch.end();
@@ -2433,7 +2447,6 @@ test "a cancel during a pause still stops the step, whatever the pause has added
     try std.testing.expectEqual(Watch.Interrupt.cancelled, w.end());
 }
 
-/// Ends a pause `after_ms` on, as `Admission.thaw` does once the steps are thawed.
 /// A job's cgroup in `dir` as its processes spend 90 % of the time waiting for memory at its limit,
 /// from now until `stop`: its `memory.pressure` and `memory.events`, each replaced whole (a rename)
 /// every 20 ms, so a read never sees half of one.
@@ -2503,15 +2516,34 @@ test "a whole job: a step stalled at its job's memory limit fails as a memory ki
     try std.testing.expect(std.mem.indexOf(u8, r.text, "The operation was canceled") == null);
 }
 
-fn endPauseAfter(pool: *admission.Admission, slot: usize, after_ms: i64) void {
-    const io = std.testing.io;
-    io.sleep(.fromMilliseconds(after_ms), .awake) catch return;
-    pool.mu.lockUncancelable(io);
-    defer pool.mu.unlock(io);
-    const s = &pool.slots[slot];
-    s.paused_total_ms += std.Io.Clock.awake.now(io).toMilliseconds() - s.paused_since_ms;
-    s.paused = false;
-}
+/// Ends the job's pause in `pool`'s slot 0, as `Admission.thaw` does once the steps are thawed, when
+/// its step has run `run_ms` while paused: past its timeout, and the watch's looks past that.
+const PauseEnd = struct {
+    pool: *admission.Admission,
+    fake: *FakeExec,
+    run_ms: i64,
+    /// How many times the step had been stopped when the pause ended.
+    stopped_while_paused: u32 = 0,
+    ended: bool = false,
+    /// When it ended, on `deadlineNow`'s clock.
+    thawed_ms: i64 = 0,
+
+    fn run(e: *PauseEnd) void {
+        const io = std.testing.io;
+        // From when the step runs, not from the job's start: what comes before it (a sandbox, a
+        // checkout) takes as long as the machine makes it, over a second under load.
+        while (!e.fake.holding.load(.acquire)) io.sleep(.fromMilliseconds(5), .awake) catch return;
+        io.sleep(.fromMilliseconds(e.run_ms), .awake) catch return;
+        e.pool.mu.lockUncancelable(io);
+        defer e.pool.mu.unlock(io);
+        e.stopped_while_paused = e.fake.aborted.load(.acquire);
+        const s = &e.pool.slots[0];
+        e.thawed_ms = deadlineNow(io);
+        s.paused_total_ms += e.thawed_ms - s.paused_since_ms;
+        s.paused = false;
+        e.ended = true;
+    }
+};
 
 test "a whole job: a step paused longer than its timeout is not stopped while paused, only at the extended deadline, and the pause is reported" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -2521,7 +2553,8 @@ test "a whole job: a step paused longer than its timeout is not stopped while pa
     var hog = testStep("hog");
     hog.timeout_minutes = .{ .lit = "1" };
     const steps = [_]job_mod.Step{hog};
-    // The job's gate slot has been paused since the start, for 1.2 s, and the step's minute is 300 ms.
+    // The job's gate slot is paused from the start, and the step's minute is 300 ms. The pause
+    // ends once the step has run 700 ms of it: its 300 ms, and two of the watch's 200 ms looks.
     var slots = [_]admission.Admission.Slot{.{}};
     var pool: admission.Admission = .init(io, .{}, &slots);
     var gate: admission.Gate = .{ .pool = &pool, .slot = 0 };
@@ -2529,35 +2562,66 @@ test "a whole job: a step paused longer than its timeout is not stopped while pa
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var ends: std.Io.Writer.Allocating = .init(arena);
-    const t0 = std.Io.Clock.awake.now(io).toMilliseconds();
     slots[0].paused = true;
-    slots[0].paused_since_ms = t0;
-    var ending = try io.concurrent(endPauseAfter, .{ &pool, 0, 1_200 });
+    slots[0].paused_since_ms = deadlineNow(io);
+    var pause_end: PauseEnd = .{ .pool = &pool, .fake = &fake, .run_ms = 700 };
+    var ending = try io.concurrent(PauseEnd.run, .{&pause_end});
     defer ending.cancel(io);
     const res = (try runFaked(arena, &tmp, &fake, .{
         .test_timeout_unit_ms = 300,
         .pause = gate.pauseClock(),
         .step_ends = &ends,
     }, testJob(&steps))).res;
-    const took = std.Io.Clock.awake.now(io).toMilliseconds() - t0;
-    // Not stopped before the pause ended and the 300 ms after it were out: 1_500 ms from the start
-    // of the pause, less a few ms the step began late.
-    try std.testing.expect(took >= 1_490);
+    const done_ms = deadlineNow(io);
+    // Done by now, unless the step ended before it held (and then `ended` says so).
+    ending.cancel(io);
+    // Not stopped while paused, though it ran past its timeout; stopped once the pause was over.
+    try std.testing.expect(pause_end.ended);
+    try std.testing.expectEqual(@as(u32, 0), pause_end.stopped_while_paused);
     try std.testing.expectEqual(@as(u32, 1), fake.aborted.load(.acquire));
+    // At the extended deadline: the step had its whole 300 ms after the pause, as it had none
+    // before it.
+    try std.testing.expect(done_ms - pause_end.thawed_ms >= 300);
     try std.testing.expectEqual(Outcome.failure, res.steps[0].outcome);
-    // At most the pause as it was: endPauseAfter counts from its start to when it ended, which is
-    // 1_200 ms plus however late the sleep woke (tens of ms on a busy arm64 runner, 2026-11-20).
-    const pause_was = blk: {
-        pool.mu.lockUncancelable(io);
-        defer pool.mu.unlock(io);
-        break :blk slots[0].paused_total_ms;
-    };
-    try std.testing.expect(pause_was >= 1_200);
-    try std.testing.expect(res.steps[0].paused_ms > 0 and res.steps[0].paused_ms <= pause_was);
+    // The step's pause: at least what it ran paused, at most the job's.
+    const pause_was = slots[0].paused_total_ms;
+    try std.testing.expect(res.steps[0].paused_ms >= 700 and res.steps[0].paused_ms <= pause_was);
     try std.testing.expect(std.mem.indexOf(u8, ends.written(), " paused_ms=") != null);
+    // "Complete job" says the job's pause, as it was.
+    const said = try std.fmt.allocPrint(arena, "this job was paused for {d}.{d} s by its priority", .{
+        @divTrunc(pause_was, 1000), @divTrunc(@mod(pause_was, 1000), 100),
+    });
     var told = false;
-    for (res.output_lines) |l| told = told or std.mem.indexOf(u8, l, "was paused for 1.") != null;
+    for (res.output_lines) |l| told = told or std.mem.indexOf(u8, l, said) != null;
     try std.testing.expect(told);
+}
+
+test "a pause under way as a step starts takes nothing from its timeout, however long the start waits for the gate" {
+    const io = std.testing.io;
+    var f: FakeAbort = .{};
+    var slots = [_]admission.Admission.Slot{.{}};
+    var pool: admission.Admission = .init(io, .{}, &slots);
+    var gate: admission.Gate = .{ .pool = &pool, .slot = 0 };
+    var w: Watch = .{ .io = io, .control = f.control(), .cancel = null, .paused = gate.pauseClock() };
+    slots[0].paused = true;
+    slots[0].paused_since_ms = deadlineNow(io);
+    // The gate's lock is held as the step starts (a thaw, another runner's check), with the job
+    // paused all the while.
+    pool.mu.lockUncancelable(io);
+    var starting = try io.concurrent(Watch.start, .{ &w, 1, 300, false });
+    try io.sleep(.fromMilliseconds(200), .awake);
+    // The pause ends as the lock is let go: from here the step has its whole 300 ms.
+    const thawed = deadlineNow(io);
+    slots[0].paused_total_ms = thawed - slots[0].paused_since_ms;
+    slots[0].paused = false;
+    pool.mu.unlock(io);
+    starting.await(io);
+    f.in_flight = true;
+    w.tick(thawed + 300);
+    try std.testing.expectEqual(@as(u32, 0), f.aborted);
+    w.tick(thawed + 10_000);
+    try std.testing.expectEqual(@as(u32, 1), f.aborted);
+    try std.testing.expectEqual(Watch.Interrupt.timed_out, w.end());
 }
 
 test "a deadline passed between a step's queries stops its next query" {
