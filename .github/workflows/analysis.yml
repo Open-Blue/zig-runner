@@ -133,7 +133,12 @@ jobs:
           - { target: regular expressions, runs: 1M }
           - { target: hashFiles patterns, runs: 1M }
           - { target: minisign, runs: 1M }
-          - { target: workflow commands, runs: 3M }
+          # Slows as its corpus grows toward 4 KiB inputs (a run costs in proportion to its input,
+          # 0.05 ms at 512 bytes and 0.24 ms at 4 KiB on a laptop, and no input more): a million
+          # runs took 170 s on 12-16, 300 on 12-18 and 401 on 12-21, when 3M ran out of the 30
+          # minutes (#884). 1M is under 7 minutes at that speed, after a build of up to 5, with
+          # room for the speed to halve again.
+          - { target: workflow commands, runs: 1M }
           - { target: problem matchers, runs: 3M }
           # The text paths that guard secrets and a job's environment: about ten minutes of
           # fuzzing each, from their first run here (pull request #300): 600 runs a second for
@@ -166,9 +171,17 @@ jobs:
           # an upload written into a server that may answer before it is sent and close.
           - { target: HTTP streams, runs: 100K }
           # The Docker API's BuildKit connections (stage 5): HPACK's decoder, a server's HTTP/2
-          # frames, and gRPC's messages walked as protobuf. No I/O: first guesses, to be set from
-          # the first run's timing.
-          - { target: HPACK, runs: 3M }
+          # frames, and gRPC's messages walked as protobuf. No I/O.
+          # HPACK: a run costs in proportion to its input (0.4 to 0.6 ms for the 2 KiB in flight
+          # when it ran out, on a laptop): a million runs took 440 to 760 s on GitHub's runner from
+          # 12-17 to 12-21, so 3M ran out of the 30 minutes on 12-17 and 12-19 (#884). 1M is under
+          # 13 minutes at the slowest, plus the build.
+          - { target: HPACK, runs: 1M }
+          # HTTP2 frames: a run sends at most 256 KiB (http2_run_bytes in fuzz.zig), over a heap
+          # that is not the testing allocator. Before both, a 4-byte flood decoded 2 MB of HPACK
+          # (130 ms) and it ran 209 runs a second on an arm64 laptop, out of the 30 minutes on
+          # 12-19 to 12-21 (#884); now 2,100 to 2,900, as before 12-18, when 1M took 12 minutes
+          # with the build here.
           - { target: HTTP2 frames, runs: 1M }
           - { target: gRPC messages, runs: 3M }
     steps:
