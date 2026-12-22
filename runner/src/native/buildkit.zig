@@ -69,17 +69,27 @@ pub const Hub = struct {
     history: std.ArrayList(Record) = .empty,
     /// The refs of the last builds whose Solve was refused: their gateway's calls, which wait for
     /// the Solve to say what the build is, are answered at once.
-    refused: [16][64]u8 = undefined,
-    refused_lens: [16]usize = @splat(0),
-    refused_next: usize = 0,
+    refused: Refs = .{},
+    /// The last builds whose Solve has answered, held: a `Control/Status` that comes after (the
+    /// client's call slower than the build, which a build of nothing new is) reads what it said
+    /// and ends, where it would make a build of its own and wait for its end forever (#889).
+    kept: [4]?*Build = @splat(null),
+    kept_next: usize = 0,
+    /// The refs of the last builds whose Solve has answered: one no longer kept, whose status
+    /// comes later still, ends at once with nothing said.
+    ended: Refs = .{},
 
     /// Locked.
     fn wasRefused(h: *const Hub, ref: []const u8) bool {
-        for (&h.refused, h.refused_lens) |*x, n| if (n > 0 and std.mem.eql(u8, x[0..n], ref)) return true;
-        return false;
+        return h.refused.has(ref);
     }
 
+    /// Every call has ended: the kept builds are the hub's own.
     pub fn deinit(h: *Hub, gpa: Allocator) void {
+        for (h.kept) |kept| if (kept) |b| {
+            b.arena.deinit();
+            gpa.destroy(b);
+        };
         for (h.history.items) |r| r.free(gpa);
         h.history.deinit(gpa);
         h.sessions.deinit(gpa);
@@ -112,6 +122,25 @@ pub const Hub = struct {
             error.Timeout => {},
             error.Canceled => return error.Canceled,
         };
+    }
+};
+
+/// The last 16 builds' refs, as `Hub` keeps them.
+const Refs = struct {
+    refs: [16][64]u8 = undefined,
+    lens: [16]usize = @splat(0),
+    next: usize = 0,
+
+    fn has(r: *const Refs, ref: []const u8) bool {
+        for (&r.refs, r.lens) |*x, n| if (n > 0 and std.mem.eql(u8, x[0..n], ref)) return true;
+        return false;
+    }
+
+    fn add(r: *Refs, ref: []const u8) void {
+        const n = @min(ref.len, 64);
+        @memcpy(r.refs[r.next][0..n], ref[0..n]);
+        r.lens[r.next] = n;
+        r.next = (r.next + 1) % r.refs.len;
     }
 };
 
@@ -774,6 +803,8 @@ const Build = struct {
     return_error: ?[]const u8 = null,
     /// Its status, each a `StatusResponse` message; `done` once no more come.
     events: std.ArrayList([]const u8) = .empty,
+    /// The `Control/Status` calls of it still under way (`Said.finish` waits for them).
+    status_calls: u32 = 0,
     status_bytes: usize = 0,
     cut: bool = false,
     done: bool = false,
@@ -805,10 +836,7 @@ fn refusedBuild(s: *Server, ref: []const u8) void {
     const h = &s.buildkit;
     h.lock(s.io);
     defer h.unlock(s.io);
-    const n = @min(ref.len, 64);
-    @memcpy(h.refused[h.refused_next][0..n], ref[0..n]);
-    h.refused_lens[h.refused_next] = n;
-    h.refused_next = (h.refused_next + 1) % h.refused.len;
+    h.refused.add(ref);
     h.cond.broadcast(s.io);
 }
 
@@ -924,13 +952,18 @@ const Said = struct {
         said.log(text);
     }
 
-    /// The build's status is all said: `Control/Status` ends.
-    fn finish(said: *Said) void {
+    /// The build's status is all said: `Control/Status` ends, and has ended when this returns
+    /// (every call of it has sent its last, or gone), unless `caller` went first. The Solve's
+    /// answer comes after: buildx gives the status 3 s from the answer to end, and cancels it
+    /// after that (BuildKit's `client.solve`), which failed builds on a loaded machine (#889).
+    fn finish(said: *Said, caller: *h2.Conn) void {
         const h = &said.s.buildkit;
         h.lock(said.s.io);
         defer h.unlock(said.s.io);
         said.b.done = true;
         h.cond.broadcast(said.s.io);
+        while (said.b.status_calls > 0 and !caller.isClosed())
+            h.waitUntil(said.s.io, nowMs() + 60_000) catch return;
     }
 };
 
@@ -1035,6 +1068,8 @@ const Call = struct {
     reply: h2.Reply,
     /// Its connection's builder's provenance environment (`Calls.env`).
     env: []const u8 = "",
+    /// A `Control/Solve`'s build status, ended before the call is answered.
+    said: ?*Said = null,
 
     fn header(c: *Call, name: []const u8) []const u8 {
         return h2.field(c.st.headers orelse &.{}, name) orelse "";
@@ -1050,11 +1085,13 @@ const Call = struct {
     }
 
     fn ok(c: *Call, payload: ?[]const u8) !void {
+        if (c.said) |said| said.finish(c.st.conn);
         if (payload) |p| try c.reply.send(p);
         try c.reply.finish(c.a, .ok, "");
     }
 
     fn failWith(c: *Call, status: h2.Status, message: []const u8) !void {
+        if (c.said) |said| said.finish(c.st.conn);
         try c.reply.finish(c.a, status, message);
     }
 
@@ -1201,6 +1238,18 @@ fn streamStatus(c: *Call) !void {
     const b = try holdBuild(s, ref);
     defer release(s, b);
     const h = &s.buildkit;
+    h.lock(s.io);
+    // Made by this call for a ref whose Solve answered already, and is no longer kept.
+    const late = !b.solving and !b.done and h.ended.has(ref);
+    b.status_calls += 1;
+    h.unlock(s.io);
+    defer {
+        h.lock(s.io);
+        b.status_calls -= 1;
+        h.cond.broadcast(s.io);
+        h.unlock(s.io);
+    }
+    if (late) return c.ok(null);
     var sent: usize = 0;
     while (true) {
         h.lock(s.io);
@@ -1540,12 +1589,25 @@ fn solve(c: *Call) !void {
     defer release(s, b);
     var said: Said = .{ .s = s, .b = b };
     // Its status ends with it, however it ends.
-    defer said.finish();
+    defer said.finish(c.st.conn);
     const h = &s.buildkit;
     {
         h.lock(s.io);
         defer h.unlock(s.io);
         if (b.solving) return c.failWith(.already_exists, "a build of this ref is under way");
+    }
+    // Every answer from here on comes once its status has ended (`Said.finish`).
+    c.said = &said;
+    defer {
+        c.said = null;
+        h.lock(s.io);
+        h.ended.add(b.ref);
+        b.refs += 1;
+        const old = h.kept[h.kept_next];
+        h.kept[h.kept_next] = b;
+        h.kept_next = (h.kept_next + 1) % h.kept.len;
+        h.unlock(s.io);
+        if (old) |o| release(s, o);
     }
     var why: []const u8 = "";
     // Into the build's own arena, which its gateway calls read.
@@ -3671,6 +3733,14 @@ fn runBuildWith(cli: *FakeCli, a: Allocator, ref: []const u8, attrs: []const [2]
     var msgs: std.ArrayList([]const u8) = .empty;
     while (try h2.readMessage(solve_st, a, h2.max_message)) |m| try msgs.append(a, m);
     const e = try h2.ended(solve_st, a);
+    // The status had ended when the Solve answered: the connection's frames come in order, and
+    // buildx cancels a status still going 3 s after the answer (#889).
+    {
+        const conn = status_st.conn;
+        conn.mu.lockUncancelable(conn.io);
+        defer conn.mu.unlock(conn.io);
+        try testing.expect(status_st.remote_ended);
+    }
     var status: std.ArrayList([]const u8) = .empty;
     while (try h2.readMessage(status_st, a, h2.max_message)) |m| try status.append(a, m);
     return .{ .solved = .{ .messages = msgs.items, .status = e.status, .message = e.message }, .status = status.items };
@@ -3723,6 +3793,13 @@ test "buildkit: buildx's build through the gateway: the session's files, the ima
     // buildx 0.36 and later ask for the image's digest over its config's, for that label.
     const built = try runBuild(&cli, a, "ref-load", &attrs, &.{ .{ "name", "app:v1" }, .{ "prefer-image-digest", "true" } });
     try testing.expectEqual(h2.Status.ok, built.solved.status);
+    // A status asked for once the Solve has answered (the client's call slower than the build)
+    // is what the build said, and ends (#889).
+    var late_req: pb.Writer = .init(a);
+    try late_req.bytes(1, "ref-load");
+    const late = try cli.call(a, control ++ "Status", &.{}, late_req.bytesWritten());
+    try testing.expectEqual(h2.Status.ok, late.status);
+    try testing.expectEqual(built.status.len, late.messages.len);
     // The context came through the session, its .dockerignore applied by the client.
     try testing.expectEqualStrings("FROM alpine:3.22\nCOPY app /app\n", fb.dockerfile_text);
     try testing.expectEqualStrings("hello from the session", fb.hello);
