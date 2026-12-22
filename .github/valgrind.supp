@@ -42,6 +42,17 @@
    fun:native.Store.publishStaged
 }
 
+# The same probe at the start of `loop.cycle`, whose frame in a debug build is about 6.4 KiB
+# (`sub $0x1990,%rsp`). It reports when the page below has been used and given back on that
+# thread before: seen from a scale-set slot on a worker thread (#882), whose earlier tasks went
+# deeper. The report's address was the probe's `test %esp,-0x1000(%rsp)`, cycle's third
+# instruction.
+{
+   zig-stack-probe-loop-cycle
+   Memcheck:Addr4
+   fun:loop.cycle
+}
+
 # An ECDSA signature the network library's TLS (rustls with ring) sends in a handshake: Memcheck
 # says the bytes handed to sendmsg derive from an undefined stack slot in ring's nonce code
 # (`ecdsa::signing::NonceRandom::fill_impl`), which ring fills by its P-256 assembly (ADX and BMI2
