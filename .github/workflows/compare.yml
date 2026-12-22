@@ -12,7 +12,8 @@ name: compare
 #   regex-diff.sh      runner/src/regex.zig against .NET, as GitHub's runner compiles problem matchers
 #   hpack-diff.sh      runner/src/hpack.zig against golang.org/x/net/http2/hpack, on random connections
 #                      (dynamic table, size updates, evictions) and broken blocks
-#   rsa-diff.sh        runner/src/github/rsa_sign.zig against Go's crypto/rsa, signatures byte for byte
+#   rsa-diff.sh        the runner's RS256 signing (ring, through zr-net's C ABI) against Go's
+#                      crypto/rsa, signatures byte for byte; builds the network library (pinned Rust)
 #   dockerfile-diff.sh the native Dockerfile builder against BuildKit: the filesystem and the image
 #                      config each builds from the same Dockerfiles (runner/tools/dockerfile_oracle)
 #   gitea-job-diff.sh  the job.Job runner/src/gitea/job.zig builds from a Gitea or Forgejo task against

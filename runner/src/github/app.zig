@@ -12,12 +12,12 @@ const auth = @import("auth.zig");
 const net_client = @import("../net_client.zig");
 const jitconfig = @import("jitconfig.zig");
 const ratelimit = @import("ratelimit.zig");
-const rsa_sign = @import("rsa_sign.zig");
+const zr_net = @import("../zr_net.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const Error = error{
-    /// The private key is not an RSA key in PKCS#1 or PKCS#8 PEM.
+    /// The private key is not an RSA key in PKCS#1 or PKCS#8 PEM, or not one ring signs with.
     BadKey,
     /// GitHub refused the App's JWT or found no installation: non-2xx, its reason in the
     /// `jitconfig.Refusal`.
@@ -25,7 +25,7 @@ pub const Error = error{
     /// GitHub's rate limit, spent: not a refusal; the `jitconfig.Refusal` says when it resets.
     RateLimited,
     BadResponse,
-} || Allocator.Error || net_client.Error || std.Io.Writer.Error || rsa_sign.Error || std.Io.Cancelable;
+} || Allocator.Error || net_client.Error || std.Io.Writer.Error || zr_net.SignError || std.Io.Cancelable;
 
 /// The App's installation tokens for one scope, shared by every runner of the process: one token
 /// at a time, minted when the last is near its end or GitHub refused it.
@@ -148,12 +148,8 @@ const max_token_len = 1024;
 /// that runs out on the way.
 const refresh_margin_secs = 5 * 60;
 
-/// An RSA private key, big-endian, as `rsa_sign` takes it.
-pub const Key = struct {
-    modulus: []const u8,
-    public_exponent: []const u8,
-    private_exponent: []const u8,
-};
+/// An RSA private key's parts, as ring signs with them (`zr_net.rs256Sign`).
+pub const Key = zr_net.RsaKey;
 
 /// The App's JWT: issued a minute in the past and valid for nine more, as GitHub allows ten at
 /// most and a clock a little off must not turn it away.
@@ -163,7 +159,7 @@ pub fn buildJwt(arena: Allocator, app_id: []const u8, key: Key, now: i64) Error!
         "{{\"iat\":{d},\"exp\":{d},\"iss\":\"{s}\"}}",
         .{ now - 60, now + 9 * 60, app_id },
     );
-    return auth.signJwt(arena, claims, key.modulus, key.private_exponent);
+    return auth.signJwt(arena, claims, key);
 }
 
 /// One request to the App API with the App's JWT; the body of a 2xx answer. Any other is why in
@@ -205,8 +201,16 @@ fn call(
 /// The key in a PEM: PKCS#1 (`BEGIN RSA PRIVATE KEY`, what GitHub's "Generate a private key"
 /// downloads) or PKCS#8 (`BEGIN PRIVATE KEY`, what `openssl pkcs8` makes of it). A key given
 /// inline in an env file has its line breaks written `\n`, as env files hold one line per
-/// variable; those count as line breaks.
+/// variable; those count as line breaks. The key is signed with once here, so a key ring refuses
+/// is `BadKey` at the start, not a failure at the first token.
 pub fn parsePem(arena: Allocator, pem: []const u8) error{ BadKey, OutOfMemory }!Key {
+    const key = try pemKey(arena, pem);
+    var sig: [zr_net.rs256_max_len]u8 = undefined;
+    _ = zr_net.rs256Sign(&sig, key, "") catch return error.BadKey;
+    return key;
+}
+
+fn pemKey(arena: Allocator, pem: []const u8) error{ BadKey, OutOfMemory }!Key {
     const pkcs1 = "RSA PRIVATE KEY";
     const pkcs8 = "PRIVATE KEY";
     if (pemBody(pem, pkcs1)) |body| return rsaPrivateKey(try unbase64(arena, body));
@@ -250,23 +254,23 @@ fn unbase64(arena: Allocator, text: []const u8) error{ BadKey, OutOfMemory }![]c
     return out;
 }
 
-/// RSAPrivateKey (RFC 8017 A.1.2): version 0, n, e, d, then the CRT values the signer does not use.
+/// RSAPrivateKey (RFC 8017 A.1.2): version 0, then n, e, d, p, q, dP, dQ, qInv. Whether they
+/// make a key is ring's to say (`parsePem`).
 fn rsaPrivateKey(der: []const u8) error{BadKey}!Key {
     var outer: Der = .{ .bytes = der };
     var seq: Der = .{ .bytes = try outer.next(.sequence) };
     const version = try seq.next(.integer);
     if (version.len != 1 or version[0] != 0) return error.BadKey; // 1 is multi-prime
-    const key: Key = .{
-        .modulus = trimZeros(try seq.next(.integer)),
-        .public_exponent = trimZeros(try seq.next(.integer)),
-        .private_exponent = trimZeros(try seq.next(.integer)),
+    return .{
+        .n = try seq.next(.integer),
+        .e = try seq.next(.integer),
+        .d = try seq.next(.integer),
+        .p = try seq.next(.integer),
+        .q = try seq.next(.integer),
+        .dp = try seq.next(.integer),
+        .dq = try seq.next(.integer),
+        .qinv = try seq.next(.integer),
     };
-    if (key.modulus.len < 256 or key.private_exponent.len == 0) return error.BadKey;
-    return key;
-}
-
-fn trimZeros(b: []const u8) []const u8 {
-    return std.mem.trimStart(u8, b, &.{0});
 }
 
 /// DER elements read one after another, checked against the bytes there are: the key is the
@@ -340,7 +344,7 @@ fn verifyJwt(jwt: []const u8, key: Key) !void {
     var sig: [256]u8 = undefined;
     try b64url.Decoder.decode(&sig, jwt[sig_at + 1 ..]);
     const rsa = std.crypto.Certificate.rsa;
-    const pk = try rsa.PublicKey.fromBytes(key.public_exponent, key.modulus);
+    const pk = try rsa.PublicKey.fromBytes(key.e, std.mem.trimStart(u8, key.n, &.{0}));
     try rsa.PKCS1v1_5Signature.verify(256, &sig, jwt[0..sig_at], pk, std.crypto.hash.sha2.Sha256);
 }
 
@@ -350,14 +354,14 @@ test "PKCS#1 and PKCS#8 PEMs give the same key; anything else is BadKey" {
     const arena = arena_state.allocator();
     const k1 = try parsePem(arena, test_pkcs1);
     const k8 = try parsePem(arena, test_pkcs8);
-    try std.testing.expectEqual(@as(usize, 256), k1.modulus.len);
-    try std.testing.expectEqualSlices(u8, &.{ 0x01, 0x00, 0x01 }, k1.public_exponent);
-    try std.testing.expectEqualSlices(u8, k1.modulus, k8.modulus);
-    try std.testing.expectEqualSlices(u8, k1.private_exponent, k8.private_exponent);
+    try std.testing.expectEqual(@as(usize, 257), k1.n.len); // DER's sign byte, then 256
+    try std.testing.expectEqualSlices(u8, &.{ 0x01, 0x00, 0x01 }, k1.e);
+    inline for (@typeInfo(Key).@"struct".field_names) |name|
+        try std.testing.expectEqualSlices(u8, @field(k1, name), @field(k8, name));
 
     // Inline in an env file: one line, its breaks written `\n`.
     const escaped = try std.mem.replaceOwned(u8, arena, test_pkcs1, "\n", "\\n");
-    try std.testing.expectEqualSlices(u8, k1.modulus, (try parsePem(arena, escaped)).modulus);
+    try std.testing.expectEqualSlices(u8, k1.n, (try parsePem(arena, escaped)).n);
 
     try std.testing.expectError(error.BadKey, parsePem(arena, "not a key"));
     try std.testing.expectError(error.BadKey, parsePem(arena, "-----BEGIN " ++
@@ -365,6 +369,21 @@ test "PKCS#1 and PKCS#8 PEMs give the same key; anything else is BadKey" {
     // Cut short: every length is checked against what is there.
     const cut = test_pkcs1[0 .. test_pkcs1.len / 2] ++ "\n-----END RSA PRIVATE KEY-----";
     try std.testing.expectError(error.BadKey, parsePem(arena, cut));
+
+    // Well formed, but not a key: its parts do not agree, which only ring can tell.
+    const der = try unbase64(arena, pemBody(test_pkcs1, "RSA PRIVATE KEY").?);
+    const bent = try arena.dupe(u8, der);
+    bent[bent.len - 1] ^= 1; // qInv's last byte
+    try std.testing.expectError(error.BadKey, parsePem(arena, try pemOf(arena, bent)));
+    _ = try parsePem(arena, try pemOf(arena, der));
+}
+
+/// `der` as a PKCS#1 PEM.
+fn pemOf(arena: Allocator, der: []const u8) ![]const u8 {
+    const enc = std.base64.standard.Encoder;
+    const body = try arena.alloc(u8, enc.calcSize(der.len));
+    _ = enc.encode(body, der);
+    return std.fmt.allocPrint(arena, "-----BEGIN RSA " ++ "PRIVATE KEY-----\n{s}\n-----END RSA PRIVATE KEY-----\n", .{body});
 }
 
 test "the App JWT has GitHub's claims and verifies with the key" {
@@ -374,6 +393,16 @@ test "the App JWT has GitHub's claims and verifies with the key" {
     const key = try parsePem(arena, test_pkcs1);
     const jwt = try buildJwt(arena, "123456", key, 1_800_000_000);
     try verifyJwt(jwt, key);
+    // RS256 is deterministic: these are the bytes the runner's own RSA made before ring, and
+    // `openssl dgst -sha256 -sign` makes.
+    try std.testing.expectEqualStrings(
+        "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpYXQiOjE3OTk5OTk5NDAsImV4cCI6MTgwMDAwMDU0MCwiaXNzIjoiMTIzNDU2In0." ++
+            "EM03iMqnsDw4mk25uRk1BPY4HQ4MTNeQxUnDUJevMDCjlHp6PIsBQQWuFjfcp-Pvksas_88vTI9G9Ozo371hTrym6j2a-r-08i-Z" ++
+            "2f_tjggKnd8zl82P19qFJGPCvobV_XbVGwXOq4QEg6khMWPV6uPDYjRDG5QjYM7VJBKgEBsfGQP0OiTbY15bWwtJ0Conj7I4utro" ++
+            "FEvOp5ePErye3ChbUi8Lzz8GEzlo8x48_KJ4bGC3P78DMsvviCBq6i87J393c4d2Ob4RZkf1ncb6XNdfGxDB6ktJZZTIG4_HfgY_" ++
+            "JLqH4c_IxF_KbWZhlPEl6lOm_k76iEq70yQg0naPRg",
+        jwt,
+    );
 
     var parts = std.mem.splitScalar(u8, jwt, '.');
     _ = parts.next();
@@ -487,7 +516,7 @@ test "Auth.init reads the key from a file or inline" {
     const scope: Scope = .{ .org = "acme" };
     const from_file = try Auth.init(arena, io, .{ .id = "7", .key = .{ .file = path } }, scope);
     const inline_ = try Auth.init(arena, io, .{ .id = "7", .key = .{ .pem = test_pkcs1 } }, scope);
-    try std.testing.expectEqualSlices(u8, from_file.key.modulus, inline_.key.modulus);
+    try std.testing.expectEqualSlices(u8, from_file.key.n, inline_.key.n);
     try std.testing.expectEqual(@as(?u64, null), from_file.installation_id);
 }
 

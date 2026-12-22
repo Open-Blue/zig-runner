@@ -1,13 +1,15 @@
 //! The Zig half of `.github/scripts/rsa-diff.sh`: signs the messages runner/tools/rsadiff wrote
-//! with src/github/rsa_sign.zig, from the same keys, and compares the signatures with Go's
-//! crypto/rsa SignPKCS1v15, byte for byte.
+//! with the runner's RS256 signing (`zr_net.rs256Sign`: ring, through zr-net's C ABI), from the
+//! same keys, and compares the signatures with Go's crypto/rsa SignPKCS1v15, byte for byte. A key
+//! ring does not take (primes that are not a multiple of 512 bits, a modulus outside 2048 to 4096
+//! bits) must be refused, and every other one signed.
 //!
 //!     rsacorpus <cases.jsonl>
 //!
-//! Prints every case where the signatures differ or rsa_sign.zig fails, with the key (the keys are
-//! new each run), then counts.
+//! Prints every case where the signatures differ, or a key is refused that should be signed with
+//! or the other way round, with the key (the keys are new each run), then counts.
 const std = @import("std");
-const rsa_sign = @import("rsa_sign");
+const zr_net = @import("zr_net");
 const corpus = @import("corpus");
 
 const Io = std.Io;
@@ -27,6 +29,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const cases = try Io.Dir.cwd().readFileAlloc(io, args[1], arena, .limited(1 << 30));
     var same: usize = 0;
+    var refused: usize = 0;
     var differ: usize = 0;
     var lines = std.mem.splitScalar(u8, cases, '\n');
     while (lines.next()) |l| {
@@ -35,24 +38,48 @@ pub fn main(init: std.process.Init) !u8 {
         defer case_arena.deinit();
         const a = case_arena.allocator();
         const c = (try std.json.parseFromSliceLeaky(std.json.Value, a, l, .{})).object;
-        const n = try corpus.unhex(a, c.get("n").?.string);
-        const d = try corpus.unhex(a, c.get("d").?.string);
+        var key: zr_net.RsaKey = undefined;
+        inline for (@typeInfo(zr_net.RsaKey).@"struct".field_names) |name|
+            @field(key, name) = try corpus.unhex(a, c.get(name).?.string);
         const msg = try corpus.unhex(a, c.get("msg").?.string);
         const want = try corpus.unhex(a, c.get("sig").?.string);
-        var buf: [512]u8 = undefined;
-        if (rsa_sign.signSha256(&buf, n, d, msg)) |sig| {
-            if (std.mem.eql(u8, sig, want)) {
+        const id = c.get("id").?.integer;
+        const takes = ringTakes(key);
+        var buf: [zr_net.rs256_max_len]u8 = undefined;
+        if (zr_net.rs256Sign(&buf, key, msg)) |sig| {
+            if (takes and std.mem.eql(u8, sig, want)) {
                 same += 1;
                 continue;
             }
             differ += 1;
-            try out.print("DIFFERS  case {d}\n    Go:           {x}\n    rsa_sign.zig: {x}\n", .{ c.get("id").?.integer, want, sig });
+            if (!takes)
+                try out.print("DIFFERS  case {d}: signed with a key ring should refuse\n", .{id})
+            else
+                try out.print("DIFFERS  case {d}\n    Go:   {x}\n    ring: {x}\n", .{ id, want, sig });
         } else |e| {
+            if (!takes) {
+                refused += 1;
+                continue;
+            }
             differ += 1;
-            try out.print("DIFFERS  case {d}: rsa_sign.zig fails ({s}), Go signs {x}\n", .{ c.get("id").?.integer, @errorName(e), want });
+            try out.print("DIFFERS  case {d}: ring fails ({s}), Go signs {x}\n", .{ id, @errorName(e), want });
         }
-        try out.print("    n {x}\n    d {x}\n    message {x}\n", .{ n, d, msg });
+        try out.print("    n {x}\n    d {x}\n    p {x}\n    q {x}\n    message {x}\n", .{ key.n, key.d, key.p, key.q, msg });
     }
-    try out.print("\n{d} signatures the same, {d} differ\n", .{ same, differ });
-    return if (differ == 0) 0 else 1;
+    try out.print("\n{d} signatures the same, {d} keys refused as ring refuses them, {d} differ\n", .{ same, refused, differ });
+    return if (differ == 0 and same > 0) 0 else 1;
+}
+
+/// Whether ring signs with a key Go made: a modulus of 2048 to 4096 bits (rounded up to whole
+/// bytes at the bottom), two primes of half its bits each, a multiple of 512 bits.
+fn ringTakes(k: zr_net.RsaKey) bool {
+    const n = bits(k.n);
+    const half = (n + 1) / 2;
+    return n >= 2041 and n <= 4096 and half % 512 == 0 and bits(k.p) == half and bits(k.q) == half;
+}
+
+fn bits(be: []const u8) usize {
+    const t = std.mem.trimStart(u8, be, &.{0});
+    if (t.len == 0) return 0;
+    return t.len * 8 - @clz(t[0]);
 }

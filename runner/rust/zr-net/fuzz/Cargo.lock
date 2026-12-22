@@ -744,6 +744,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ring",
  "rustls",
  "rustls-native-certs",
  "socket2",

@@ -1,20 +1,21 @@
 // Command rsadiff writes the keys, messages and signatures .github/scripts/rsa-diff.sh checks the
-// runner's RS256 signing (runner/src/github/rsa_sign.zig) against: SHA-256 RSASSA-PKCS1-v1_5,
-// signed by Go's crypto/rsa SignPKCS1v15. The scheme is deterministic, so the signatures must be
-// the same byte for byte.
+// runner's RS256 signing (ring, through zr-net's zr_net_rs256_sign and runner/src/zr_net.zig)
+// against: SHA-256 RSASSA-PKCS1-v1_5, signed by Go's crypto/rsa SignPKCS1v15. The scheme is
+// deterministic, so the signatures must be the same byte for byte.
 //
 //	go run . -out <cases.jsonl> [-n 2000] [-seed 1]
 //
 // Keys are few (one per 50 messages, at most 40) and reused: 2048 bits mostly, as GitHub's runner
-// keys are, some 3072 and 4096 (the most rsa_sign.zig takes), and sizes that are not whole bytes.
-// The key is given as the runner reads it from .credentials_rsaparams (.NET's RSAParameters): the
-// modulus and private exponent big-endian, the exponent padded to the modulus's length; sometimes
-// unpadded, or the modulus with a leading zero byte. Messages are JWT signing inputs like the
+// keys are, some 3072 and 4096 (the most ring takes), and sizes ring refuses (primes that are not
+// a multiple of 512 bits), which the runner must refuse too. The key is given as the runner reads
+// it from .credentials_rsaparams (.NET's RSAParameters): every part big-endian, d padded to the
+// modulus's length and the CRT values to half of it; sometimes unpadded, or the modulus with a
+// leading zero byte. Messages are JWT signing inputs like the
 // runner's, empty, short, and long random bytes. Go's crypto/rsa ignores the random source it is
 // given, so the keys are new each run; runner/tools/rsacorpus.zig prints the key with a
 // disagreement.
 //
-// Each line is {"id": n, "n": hex, "d": hex, "msg": hex, "sig": hex}.
+// Each line is {"id": n, "n", "e", "d", "p", "q", "dp", "dq", "qinv", "msg", "sig": hex}.
 package main
 
 import (
@@ -28,6 +29,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math/big"
 	mrand "math/rand/v2"
 	"os"
 	"sync"
@@ -37,11 +39,17 @@ import (
 var sizes = []int{2048, 4096, 2047, 3072, 2049, 2048, 4095, 2048, 3071, 2052, 2048, 2048}
 
 type testCase struct {
-	ID  int    `json:"id"`
-	N   string `json:"n"`
-	D   string `json:"d"`
-	Msg string `json:"msg"`
-	Sig string `json:"sig"`
+	ID   int    `json:"id"`
+	N    string `json:"n"`
+	E    string `json:"e"`
+	D    string `json:"d"`
+	P    string `json:"p"`
+	Q    string `json:"q"`
+	Dp   string `json:"dp"`
+	Dq   string `json:"dq"`
+	Qinv string `json:"qinv"`
+	Msg  string `json:"msg"`
+	Sig  string `json:"sig"`
 }
 
 func main() {
@@ -80,15 +88,29 @@ func main() {
 		sig, err := rsa.SignPKCS1v15(nil, k, crypto.SHA256, digest[:])
 		must(err)
 		nb := k.N.Bytes()
+		half := (len(nb) + 1) / 2
 		d := k.D.FillBytes(make([]byte, len(nb)))
+		crt := []*big.Int{k.Primes[0], k.Primes[1], k.Precomputed.Dp, k.Precomputed.Dq, k.Precomputed.Qinv}
+		parts := make([]string, len(crt))
+		unpadded := false
 		switch r.IntN(8) {
 		case 0:
 			d = k.D.Bytes()
 		case 1:
 			nb = append([]byte{0}, nb...)
+		case 2:
+			unpadded = true
+		}
+		for i, v := range crt {
+			b := v.FillBytes(make([]byte, half))
+			if unpadded {
+				b = v.Bytes()
+			}
+			parts[i] = hex.EncodeToString(b)
 		}
 		must(enc.Encode(testCase{
-			ID: id, N: hex.EncodeToString(nb), D: hex.EncodeToString(d),
+			ID: id, N: hex.EncodeToString(nb), E: hex.EncodeToString(big.NewInt(int64(k.E)).Bytes()),
+			D: hex.EncodeToString(d), P: parts[0], Q: parts[1], Dp: parts[2], Dq: parts[3], Qinv: parts[4],
 			Msg: hex.EncodeToString(msg), Sig: hex.EncodeToString(sig),
 		}))
 	}

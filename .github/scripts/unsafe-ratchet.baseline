@@ -4,4 +4,4 @@
 @alignCast	83
 @intCast	262
 @ptrFromInt	4
-catch unreachable	12
+catch unreachable	11

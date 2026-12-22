@@ -156,7 +156,6 @@ comptime {
     _ = @import("gitea/cache.zig");
     _ = @import("github/jitconfig.zig");
     _ = @import("github/scaleset.zig");
-    _ = @import("github/rsa_sign.zig");
     _ = @import("github/auth.zig");
     _ = @import("github/app.zig");
     _ = @import("github/broker.zig");

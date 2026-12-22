@@ -1,5 +1,6 @@
 //! The network library (`rust/zr-net`, docs/rust-net.md) behind its C ABI. R1: the version and the
-//! runtime's lifetime; the HTTP, WebSocket and TLS calls arrive with R2 to R6.
+//! runtime's lifetime; the HTTP, WebSocket and TLS calls arrive with R2 to R6. And RS256 signing
+//! with ring (`rs256Sign`), for the runner's JWTs.
 const std = @import("std");
 
 extern fn zr_net_version() [*:0]const u8;
@@ -46,6 +47,81 @@ pub fn selftest(n: u32) Error!i64 {
 
 pub fn stop() void {
     zr_net_runtime_stop();
+}
+
+/// An RSA private key's parts, big-endian, leading zero bytes allowed: what a PEM's RSAPrivateKey
+/// and `.credentials_rsaparams` hold.
+pub const RsaKey = struct {
+    n: []const u8,
+    e: []const u8,
+    d: []const u8,
+    p: []const u8,
+    q: []const u8,
+    dp: []const u8,
+    dq: []const u8,
+    qinv: []const u8,
+};
+
+const CRsaKey = extern struct {
+    n: [*]const u8,
+    n_len: usize,
+    e: [*]const u8,
+    e_len: usize,
+    d: [*]const u8,
+    d_len: usize,
+    p: [*]const u8,
+    p_len: usize,
+    q: [*]const u8,
+    q_len: usize,
+    dp: [*]const u8,
+    dp_len: usize,
+    dq: [*]const u8,
+    dq_len: usize,
+    qinv: [*]const u8,
+    qinv_len: usize,
+};
+
+extern fn zr_net_rs256_sign(key: *const CRsaKey, msg: [*]const u8, msg_len: usize, out: [*]u8, out_cap: usize) isize;
+
+pub const SignError = error{
+    /// ring refused the key: parts that do not agree, primes not a multiple of 512 bits, a modulus
+    /// over 4096 bits, a public exponent under 65537.
+    InvalidKey,
+    /// The modulus is under 2048 bits.
+    ModulusTooSmall,
+    BufferTooSmall,
+};
+
+/// The longest signature `rs256Sign` makes: ring signs with keys of 4096 bits at most.
+pub const rs256_max_len = 512;
+
+/// `msg` signed with RS256 (RSASSA-PKCS1-v1_5, SHA-256) by ring, in the front of `out`: as many
+/// bytes as the modulus has. Deterministic, so the same key and message give the same bytes.
+pub fn rs256Sign(out: []u8, key: RsaKey, msg: []const u8) SignError![]u8 {
+    const c: CRsaKey = .{
+        .n = key.n.ptr,
+        .n_len = key.n.len,
+        .e = key.e.ptr,
+        .e_len = key.e.len,
+        .d = key.d.ptr,
+        .d_len = key.d.len,
+        .p = key.p.ptr,
+        .p_len = key.p.len,
+        .q = key.q.ptr,
+        .q_len = key.q.len,
+        .dp = key.dp.ptr,
+        .dp_len = key.dp.len,
+        .dq = key.dq.ptr,
+        .dq_len = key.dq.len,
+        .qinv = key.qinv.ptr,
+        .qinv_len = key.qinv.len,
+    };
+    const r = zr_net_rs256_sign(&c, msg.ptr, msg.len, out.ptr, out.len);
+    return switch (r) {
+        -2 => error.ModulusTooSmall,
+        -3 => error.BufferTooSmall,
+        else => out[0 .. std.math.cast(usize, r) orelse return error.InvalidKey],
+    };
 }
 
 /// The version `Cargo.toml` names, which the archive linked in must have: a stale archive is a build

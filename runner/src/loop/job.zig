@@ -38,7 +38,6 @@ const Cycle = @import("../loop.zig").Cycle;
 const Registering = @import("../loop.zig").Registering;
 const stopRequested = @import("../loop.zig").stopRequested;
 const ratelimit = @import("../github/ratelimit.zig");
-const rsa_sign = @import("../github/rsa_sign.zig");
 const stop_signals = &@import("../loop.zig").stop_signals;
 const say = @import("exchange.zig").say;
 const sayUnallocated = @import("../loop.zig").sayUnallocated;
@@ -1760,8 +1759,7 @@ test "a job's cancel watch stops at once when the job ends mid token refresh" {
         .creds = .{
             .client_id = "cid",
             .authorization_url = token_url,
-            .modulus = &rsa_sign.test_n,
-            .private_exponent = &rsa_sign.test_d,
+            .key = try auth.testKey(arena),
         },
         .token = "token",
         .token_at = std.Io.Clock.awake.now(io).toSeconds() - token_refresh_secs - 1,
