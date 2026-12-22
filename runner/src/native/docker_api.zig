@@ -4240,8 +4240,18 @@ const DialClient = struct {
         dc.end = .{ .fd = dc.pair[0] };
         dc.conn = .init(testing.allocator, testing.io, .client, dc.raw.sink());
         dc.conn.limits.wait_ms = 5000;
+        // A failure partway ends what was started: no thread outlives the test's `dc`.
+        var demuxer: ?std.Thread = null;
+        errdefer {
+            _ = linux.shutdown(dc.fd, linux.SHUT.RDWR);
+            if (demuxer) |t| t.join();
+            dc.conn.deinit();
+            _ = linux.close(dc.pair[0]);
+            _ = linux.close(dc.pair[1]);
+        }
         try dc.conn.start();
         dc.threads[0] = try std.Thread.spawn(.{}, demuxInto, .{dc});
+        demuxer = dc.threads[0];
         dc.threads[1] = try std.Thread.spawn(.{}, h2.Conn.run, .{ &dc.conn, &dc.end, @as([]const u8, "") });
     }
 
