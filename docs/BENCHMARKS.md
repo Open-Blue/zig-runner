@@ -235,7 +235,7 @@ The glob is the one near the limit: about 0.3 ms more per 5,500-entry walk. The 
 
 ## Allocation stacks
 
-*2026-12-20, zr-test2 (x86_64, 4 vCPU), and an OrbStack VM (aarch64, 9 vCPU) on a laptop.* A release
+*2026-12-20, zr-test2 (x86_64, 4 vCPU), and an OrbStack VM (aarch64, 9 vCPU) on a laptop; 2026-12-21, razorbill (Raspberry Pi 5, aarch64, USB SSD), its pools idle.* A release
 binary keeps the last 8 frames of each allocation's stack, so that a leak at exit says where it was
 allocated (docs/OPERATIONS.md, "Reading a leak report"); this was allowed only if it cost about 3%
 or less. `tools/alloc-traces.sh` runs jobs through `--exec-job`, natively, with 8 frames and with
@@ -250,12 +250,15 @@ own (its steps are in their jobs' cgroups). Every job succeeded.
 | zr-test2, an earlier run | burst | 24 | 240.3 ms | 244.0 ms | +1.5% |
 | OrbStack, aarch64 | warm `zig build test` | 5 | 1538 ms | 1553 ms | +0.9% |
 | OrbStack, aarch64 | burst | 20 | 1629 ms | 1629 ms | +0.0% |
+| razorbill (Pi 5) | warm `zig build test` | 6 | 267.2 ms | 274.2 ms | +2.6% |
+| razorbill (Pi 5) | burst | 24 | 484.6 ms | 469.5 ms | -3.1% |
 
 (± is the standard error of the mean.) **Keeping 8 frames costs nothing that can be told from the
-noise, at most about 1.5% of the runner's own CPU**, which is itself a small part of a job's: the
+noise: at most about 1.5% of the runner's own CPU on x86_64, and within about 3% either way on the Pi**, which is itself a small part of a job's: the
 frames are taken from the unwind tables (`.eh_frame`) as each block is allocated, and the runner
 allocates little per log line. It is on by default; `RUNNER_ALLOC_TRACE_FRAMES=0` turns it off.
-Not yet measured on the Pi (razorbill); the commands are in `tools/alloc-traces.sh`. ReleaseSafe
+On the Pi the two workloads moved in opposite directions by about the same amount, so there the
+noise is the size of any cost. ReleaseSafe
 keeps frame pointers on both architectures (`builtin.omit_frame_pointer` is false for x86_64 and
 aarch64), though the allocator unwinds by the tables, not by them.
 
