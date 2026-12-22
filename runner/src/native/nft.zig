@@ -2544,19 +2544,34 @@ fn linkLocal(c: *Pinned, suffix: []const u8, dir: []const u8, mode: LinkLocalMod
         \\nft add chain ip zrt_post f '{ type filter hook forward priority 10; }'
         \\nft add rule ip zrt_post f iifname zrh2 counter
         \\ip link add zrh2 type veth peer name e0 address 02:bb:00:00:00:02; ip link set e0 netns zrt-b-$sfx; ip link set zrh2 master zr0
+        \\# The probes' last frame (EtherType 0x88b5, a local experimental one), counted and dropped on
+        \\# the port's ingress before anything else of it sees it (the ingress rule's chain is at 0).
+        \\nft add table netdev zrt_last
+        \\nft add chain netdev zrt_last in '{ type filter hook ingress device zrh2 priority -100; }'
+        \\nft add rule netdev zrt_last in ether type 0x88b5 counter drop
+        \\# A host service: bound, it says so ($d/<port>.ready); once $d/stop is there it counts what
+        \\# came, all of it queued by then (`attack`), and prints it.
         \\cat > $d/udp.py <<'EOF'
-        \\import socket, sys, time
-        \\v6 = sys.argv[1] == "6"; port = int(sys.argv[2]); secs = float(sys.argv[3])
+        \\import os, socket, sys
+        \\v6 = sys.argv[1] == "6"; port = int(sys.argv[2]); d = sys.argv[3]
         \\s = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_DGRAM)
         \\s.bind(("::" if v6 else "0.0.0.0", port)); s.settimeout(0.2)
-        \\n = 0; end = time.time() + secs
-        \\while time.time() < end:
+        \\open("%s/%d.ready" % (d, port), "w").close()
+        \\n = 0
+        \\while not os.path.exists(d + "/stop"):
         \\    try: s.recvfrom(100); n += 1
         \\    except socket.timeout: pass
+        \\s.setblocking(False)
+        \\while True:
+        \\    try: s.recvfrom(100); n += 1
+        \\    except BlockingIOError: break
         \\print(n)
         \\EOF
         \\cat > $d/ll.py <<'EOF'
-        \\import socket, struct, sys
+        \\import os, socket, struct, sys
+        \\# On one CPU: its frames go through the port's receive queue on it, in the order sent, so
+        \\# the last one counted on the port's ingress means the host's stack is done with the others.
+        \\os.sched_setaffinity(0, [min(os.sched_getaffinity(0))])
         \\def csum(b):
         \\    if len(b) % 2: b += b"\0"
         \\    t = sum(struct.unpack("!%dH" % (len(b) // 2), b))
@@ -2580,6 +2595,7 @@ fn linkLocal(c: *Pinned, suffix: []const u8, dir: []const u8, mode: LinkLocalMod
         \\    s.send(v4("192.0.2.9", "10.211.0.1", 9999))
         \\    s.send(v4("10.211.1.4", "10.1.0.77", 9))
         \\    if len(sys.argv) > 1: s.send(v6("fe80::bb", sys.argv[1], 9998))
+        \\s.send(b"\xff" * 6 + mine + struct.pack("!H", 0x88b5) + b"last" + b"\0" * 42)
         \\EOF
     ;
     const ran = std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", topology, "sh", suffix, dir } }) catch |e| {
@@ -2628,11 +2644,18 @@ fn linkLocal(c: *Pinned, suffix: []const u8, dir: []const u8, mode: LinkLocalMod
         \\v6=fd00::48
         \\pin_sum() { nft list table bridge zig_runner_pin2 | sed -n 's/.*counter packets \([0-9][0-9]*\).*/\1/p' | awk '{s+=$1} END {print s+0}'; }
         \\p0=$(pin_sum)
-        \\python3 $d/udp.py 4 9999 3 > $d/v4.out &
-        \\python3 $d/udp.py 6 9998 3 > $d/v6.out &
-        \\sleep 0.5
+        \\rm -f $d/stop $d/9999.ready $d/9998.ready
+        \\python3 $d/udp.py 4 9999 $d > $d/v4.out & l4=$!
+        \\python3 $d/udp.py 6 9998 $d > $d/v6.out & l6=$!
+        \\# The services bound before the first frame, however long Python takes to start (a bound
+        \\# on a hang, not a time the frames need).
+        \\for i in $(seq 600); do [ -e $d/9999.ready ] && [ -e $d/9998.ready ] && break; sleep 0.1; done
         \\ip netns exec zrt-b-$sfx python3 $d/ll.py $v6
-        \\sleep 3
+        \\# Every frame handled once the last is counted (ll.py): what the services get is queued.
+        \\last() { nft list chain netdev zrt_last in | sed -n 's/.*counter packets \([0-9][0-9]*\).*/\1/p'; }
+        \\for i in $(seq 600); do [ "$(last)" = 1 ] && break; sleep 0.1; done
+        \\echo "last_frame_counted $(last)"
+        \\touch $d/stop; wait $l4 $l6
         \\echo "host_udp4 $(cat $d/v4.out) udp6 $(cat $d/v6.out)"
         \\echo "forwarded $(nft list chain ip zrt_post f | grep zrh2 | num)"
         \\echo "pin_counted $(( $(pin_sum) - p0 ))"
@@ -2693,6 +2716,8 @@ test "native nft: a job's frames to a link-local group address reach nothing of 
         const out = c.out[0..c.out_len];
         std.debug.print("native nft link-local (runner rules {}, port ingress rule {}, port IPv6 off {}):\n{s}", .{ mode.rules, mode.guard, mode.v6off, out });
         try std.testing.expect(std.mem.indexOf(u8, out, "NaN") == null);
+        // The counts are of every frame sent, the last one handled (#889).
+        try std.testing.expect(std.mem.indexOf(u8, out, "last_frame_counted 1\n") != null);
         // The pin never sees them, in any mode.
         try std.testing.expect(std.mem.indexOf(u8, out, "pin_counted 0") != null);
         // IPv4 (the host's service on 9999): the `ip` rules or the ingress rule stop it, and IPv6 off
