@@ -65,3 +65,12 @@ regexes = [
   '''^\s*const env_secret2? = "zr-env-secret-(other-)?[0-9a-f]{4,6}";$''',
   '''^\s*\\\\export ZR_SECRET=zr-env-secret-(other-)?[0-9a-f]{4,6}$''',
 ]
+
+# The App JWT test's expected token (runner/src/github/app.zig): the RS256 signature of a made-up
+# App ID (123456) with the test's own throwaway key, to show ring signs the same bytes as before.
+[[allowlists]]
+description = "Expected test JWT in runner/src/github/app.zig"
+targetRules = ["jwt"]
+paths = ['''^runner/src/github/app\.zig$''']
+regexTarget = "line"
+regexes = ['''^\s*"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9\.eyJpYXQiOjE3OTk5OTk5NDAsImV4cCI6MTgwMDAwMDU0MCwiaXNzIjoiMTIzNDU2In0\." \+\+$''']
