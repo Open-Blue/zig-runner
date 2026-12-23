@@ -20,6 +20,9 @@
 #   oidc       Forgejo 15 and later only: `enable-openid-connect: true`, and an id token requested
 #              with ACTIONS_ID_TOKEN_REQUEST_URL and _TOKEN by a run step (curl) and an action
 #              (getIDToken), its claims checked
+#   lost       Forgejo 15 and later only: the runner again, through a proxy that loses the first
+#              answer with a task (forge-live-proxy.py); the fetch after it, with the same request
+#              key, must be answered that task, and the run must end `success`
 #
 #   forge-live.sh --forge gitea|forgejo --bin PATH [--out DIR] [--setup-only]
 #       --forge       which instance to start (ZR_FORGE_IMAGE overrides its image)
@@ -29,7 +32,7 @@
 #                     that they are there and stop (no runner, nothing privileged)
 #
 # Environment: ZR_FORGE_HOST (the instance's address; the VM's own address, or the loopback for --setup-only),
-# ZR_FORGE_DIR (~/.cache/zr-forge-live), ZR_FORGE_PORT (3398), ZR_FORGE_LOCK
+# ZR_FORGE_DIR (~/.cache/zr-forge-live), ZR_FORGE_PORT (3398; the proxy's is the next), ZR_FORGE_LOCK
 # (~/.cache/zig-runner-locks/root-tests.lock, held while the runner's container runs). The
 # containers and the token files are removed when it ends. The steps reach the instance at
 # 127.0.0.1:<port>, which the runner makes reachable from a job's network (gitea/reach.zig); a
@@ -102,6 +105,7 @@ main() {
 		docker rm -f "$runner" "$instance" >/dev/null 2>&1 || true
 		docker volume rm "$store" >/dev/null 2>&1 || true
 		rm -f "$token_file" "$reg_file"
+		[[ -z ${proxy_pid:-} ]] || kill "$proxy_pid" 2>/dev/null || true
 	}
 	trap cleanup EXIT
 	trap 'exit 130' INT
@@ -123,18 +127,20 @@ main() {
 		sleep 1
 	done
 	curl -fsS -o /dev/null "$url/api/v1/version" || { docker logs "$instance" 2>&1 | tail -20 >&2 && exit 1; }
-	# What the instance's version has: Forgejo answers several tasks a fetch from 14, id tokens from 15.
+	# What the instance's version has: Forgejo answers several tasks a fetch from 14, id tokens and
+	# a fetch's tasks again for its request key from 15.
 	version=$(curl -fsS "$url/api/v1/version" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["version"])')
 	major=${version%%.*}
 	[[ $major =~ ^[0-9]+$ ]] || major=0
-	batch=0 oidc=0
+	batch=0 oidc=0 recover=0
 	if [[ $forge == forgejo ]]; then
 		((major >= 14)) && batch=1
-		((major >= 15)) && oidc=1
+		((major >= 15)) && oidc=1 recover=1
 	fi
 	workflows="actions env services artifacts features cache-save cache-restore cache-pr cache-check burst"
 	((oidc)) && workflows+=" oidc"
-	echo "forge-live: $forge $version: several tasks a fetch checked: $batch, OIDC checked: $oidc"
+	((recover)) && workflows+=" lost"
+	echo "forge-live: $forge $version: several tasks a fetch checked: $batch, OIDC checked: $oidc, a lost answer checked: $recover"
 	docker exec -u git "$instance" "$cli" admin user create --admin --username zradmin --email zr@localhost \
 		--password "$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')" --must-change-password=false >/dev/null
 	umask 077
@@ -219,7 +225,14 @@ export RUNNER_PLATFORM="$FORGE_PLATFORM" RUNNER_GITEA_URL="$FORGE_URL" RUNNER_GI
 export RUNNER_GITEA_REGISTRATION_TOKEN="$(</live/reg-token)"
 export RUNNER_STATE_DIR=/store/state RUNNER_NATIVE_STORE=/store/native RUNNER_NAME_PREFIX=live
 export RUNNER_NATIVE_CGROUP=/sys/fs/cgroup/zr.slice RUNNER_HEALTH_IDLE_INTERVAL=2 RUNNER_HEALTH_INTERVAL=3600
-exec /live/runner
+/live/runner || echo "forge-live: the runner exited $?"
+# The lost-answer check: forge-live.sh leaves the proxy's address in /out/lost-url and stops the
+# runner, which starts again through the proxy, as a runner of its own (one, its own state).
+[ -f /out/lost-url ] || exit 0
+RUNNER_GITEA_URL="$(</out/lost-url)"
+export RUNNER_GITEA_URL RUNNER_COUNT=1 RUNNER_STATE_DIR=/store/state-lost RUNNER_NAME_PREFIX=lost
+mkdir -p /store/state-lost
+exec /live/runner >>/out/runner-lost.log 2>&1
 IN
 	chmod 755 "$rdir/inner.sh"
 	cp "$bin" "$rdir/runner"
@@ -303,6 +316,39 @@ IN
 		failed=1
 	fi
 	if ((oidc)); then run_one oidc success "$(latest)" dispatch oidc; fi
+	if ((recover)); then
+		# The proxy runs here, on the address the runner's container (the host's network) dials.
+		lost_port=$((port + 1))
+		python3 -I "$script_dir/forge-live-proxy.py" "$host" "$lost_port" "$host" "$port" "$out/proxy.log" &
+		proxy_pid=$!
+		for _ in $(seq 30); do
+			grep -q "proxy: up" "$out/proxy.log" 2>/dev/null && break
+			sleep 1
+		done
+		echo "http://$host:$lost_port" >"$out/lost-url"
+		docker exec "$runner" pkill -TERM -x runner || true
+		for _ in $(seq 60); do
+			grep -aq "registered runner" "$out/runner-lost.log" 2>/dev/null && break
+			sleep 1
+		done
+		if grep -aq "registered runner" "$out/runner-lost.log" 2>/dev/null; then
+			run_one lost success "$(latest)" dispatch lost
+			if ! grep -q "proxy: lost an answer of" "$out/proxy.log"; then
+				echo "forge-live: $forge lost: the proxy lost no answer, so nothing was checked" >&2
+				failed=1
+			elif ! grep -qE "FetchTask 200, [1-9][0-9]* task\(s\); the lost answer's key: yes" "$out/proxy.log"; then
+				echo "forge-live: $forge lost: no fetch with the lost answer's key was answered its task" >&2
+				failed=1
+			fi
+			cat "$out/proxy.log"
+		else
+			echo "forge-live: $forge lost: the runner did not start again through the proxy; its log:" >&2
+			tail -n 30 "$out/runner-lost.log" >&2 2>/dev/null || true
+			failed=1
+		fi
+		# One log for the artifact and the failure's tail.
+		cat "$out/runner-lost.log" >>"$out/runner.log" 2>/dev/null || true
+	fi
 	cp "$out/runner.log" "$out/runner.log.keep" 2>/dev/null || true
 	if ((failed)); then
 		echo "forge-live: a run did not end as it should; the runner's log:" >&2

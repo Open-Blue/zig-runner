@@ -41,6 +41,12 @@ each running one task at a time. They take turns to ask: one fetch at a time for
 forgejo-runner does. A fetch from Forgejo (14 and later) asks for a task for each runner that is
 free and past the memory gate (`taskCapacity`), and the tasks beyond the first go to the other
 runners waiting, so a burst of jobs starts in one round trip; Gitea answers one task a fetch.
+Each fetch from Forgejo carries a request key, as forgejo-runner's does (the
+`x-runner-request-key` header). When a fetch gets no answer (a cut connection, a timeout, a refusal)
+the next fetch sends the same key, and Forgejo (15 and later) answers it the tasks it had assigned
+to the lost one, instead of leaving them assigned to a runner that never saw them until its
+zombie-task timeout ends them. Once an answer arrives, the next fetch has a new key. A fresh
+start has a new key too. Gitea is sent no key.
 `RUNNER_GITEA_FETCH_INTERVAL` and `RUNNER_GITEA_FETCH_INTERVAL_MAX` set how often the pool asks
 while there is nothing (2 s, growing to 60 s). The runner stops cleanly on SIGTERM and cancels a job the instance
 cancels (the job's `timeout-minutes` too).
