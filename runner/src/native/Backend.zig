@@ -13913,18 +13913,30 @@ test "root runner: a job that asks for swap with --memory-swap gets memory.high,
 test "root runner: with no swap a job past what the gate reserves is not held there" {
     // It stops dead at a `memory.high` it cannot reclaim: nothing kills it, and it holds its runner
     // until the job's timeout. `timeout` ends it here if it comes to that.
+    const held_mb = 800;
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    // The step's memory is the machine's: a machine short of it (beside a test process under
+    // ThreadSanitizer, which held about 1 GB of zr-test2's 1.8 GB available) kills the step
+    // whatever the runner does (#889). Too little to start with is said, not failed.
+    var info_buf: [4096]u8 = undefined;
+    const info = std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &info_buf) catch return error.SkipZigTest;
+    const available = admission.parseMeminfo(info).available_mb orelse return error.SkipZigTest;
+    if (available < held_mb + 512) {
+        std.debug.print("skipped: {d} MB available, and the step holds {d} MB\n", .{ available, held_mb });
+        return error.SkipZigTest;
+    }
     var cfg = try testConfig(arena, &tmp);
     const parent = try testCgroup(arena, &cfg);
     defer parent.remove(arena);
-    cfg.cgroup.memory_max_mb = 1536;
+    cfg.cgroup.memory_max_mb = 1024;
     var slots: [1]admission.Admission.Slot = undefined;
-    var pool: admission.Admission = .init(io, .{ .margin_percent = 0 }, &slots);
+    // A job not learned yet reserves 64 MB: 640 MB of `memory.high` (`admission.nativeHighMb`).
+    var pool: admission.Admission = .init(io, .{ .margin_percent = 0, .native_per_job_mb = 64 }, &slots);
     pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
     var gate: admission.Gate = .{ .pool = &pool };
     cfg.gate = &gate;
@@ -13932,17 +13944,18 @@ test "root runner: with no swap a job past what the gate reserves is not held th
     defer sampling.cancel(io);
     gate.leave(true);
     gate.assigned(admission.jobKey("o/r", "ci.yml", "past its high"));
-    // 1.1 GiB, over the 1 GB a job not learned yet would get, under its `memory.max`, and held for
-    // the gate to see.
-    const step = testStep("timeout 60 python3 -c 'import time; x = b\"x\" * (1100 << 20); " ++
+    // Over the 640 MB a job not learned yet would get, under its `memory.max`, and held for the
+    // gate to see.
+    comptime std.debug.assert(held_mb > 64 * 2 + admission.high_headroom_mb);
+    const step = testStep(std.fmt.comptimePrint("timeout 60 python3 -c 'import time; x = b\"x\" * ({d} << 20); ", .{held_mb}) ++
         "print(\"held\", len(x) >> 20, flush=True); time.sleep(4)' || echo exit=$?");
     const r = try runNativeJob(arena, cfg, testJob(&.{step}), .root);
     if (!r.res.succeeded) std.debug.print("{s}\n", .{r.text});
-    try expectLines(r.text, &.{ "held 1100", "Native steps: no memory.high from the memory gate: with no swap" });
+    try expectLines(r.text, &.{ std.fmt.comptimePrint("held {d}", .{held_mb}), "Native steps: no memory.high from the memory gate: with no swap" });
     try std.testing.expectEqual(@as(?u32, null), slots[0].high_mb);
     // Seen at what it took, with nothing held down.
     const learned = gate.ended() orelse return error.TestUnexpectedResult;
-    try std.testing.expect(learned.seen_mb >= 1100);
+    try std.testing.expect(learned.seen_mb >= held_mb);
 }
 
 test "the error line says which limit an OOM kill came from" {
