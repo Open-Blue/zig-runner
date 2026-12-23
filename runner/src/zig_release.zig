@@ -190,9 +190,14 @@ pub const Registry = struct {
     /// Taken from `pending` by a job verifying them.
     inflight: std.ArrayList([]const u8) = .empty,
 
-    /// Frees what the registry holds in its own allocator, at the pool's end: its lists and the
-    /// versions `discover` queued. The seeds' own strings are `resolve`'s arena's.
+    /// Frees what the registry holds in its own allocator, at the pool's end: its lists and their
+    /// strings (`add`'s copies, and the versions `discover` queued).
     pub fn deinit(r: *Registry) void {
+        for (r.seeds.items) |s| {
+            r.gpa.free(s.version);
+            r.gpa.free(s.sha256);
+        }
+        for (r.unverified.items) |v| r.gpa.free(v);
         for (r.pending.items) |v| r.gpa.free(v);
         for (r.inflight.items) |v| r.gpa.free(v);
         r.seeds.deinit(r.gpa);
@@ -214,10 +219,31 @@ pub const Registry = struct {
         return false;
     }
 
-    /// Starts with what `resolve` found.
+    /// Keeps what `resolve` found, copied into the registry's allocator: `resolved` may be freed
+    /// after.
     pub fn add(r: *Registry, resolved: Resolved) !void {
-        try r.seeds.appendSlice(r.gpa, resolved.seeds);
-        try r.unverified.appendSlice(r.gpa, resolved.unverified);
+        try r.seeds.ensureUnusedCapacity(r.gpa, resolved.seeds.len);
+        try r.unverified.ensureUnusedCapacity(r.gpa, resolved.unverified.len);
+        for (resolved.seeds) |s| {
+            const version = try r.gpa.dupe(u8, s.version);
+            errdefer r.gpa.free(version);
+            r.seeds.appendAssumeCapacity(.{ .version = version, .sha256 = try r.gpa.dupe(u8, s.sha256) });
+        }
+        for (resolved.unverified) |v| r.unverified.appendAssumeCapacity(try r.gpa.dupe(u8, v));
+    }
+
+    /// After `resolve` returned for `taken` (taken from `pending` into `inflight`): each is no
+    /// longer in flight, and what was found is kept (`add`).
+    fn settle(r: *Registry, taken: []const []const u8, got: Resolved) !void {
+        r.mu.lockUncancelable(r.io);
+        defer r.mu.unlock(r.io);
+        for (taken) |v| for (r.inflight.items, 0..) |w, i| {
+            if (std.mem.eql(u8, v, w)) {
+                r.gpa.free(r.inflight.orderedRemove(i));
+                break;
+            }
+        };
+        try r.add(got);
     }
 
     /// Queues the Zig versions of the tool cache's trees (`DIGEST TREE` lines, TREE
@@ -253,7 +279,10 @@ pub const Registry = struct {
         }
         if (taken.len > 0) {
             const todo = try std.mem.join(arena, ",", taken);
-            const got = resolve(r.gpa, r.gpa, r.io, todo) catch |e| {
+            // What `resolve` makes on its way is freed here; `settle` keeps copies of the seeds.
+            var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+            defer scratch.deinit();
+            const got = resolve(scratch.allocator(), r.gpa, r.io, todo) catch |e| {
                 // Not verified, nor found wanting (a cancel): queued again for the next job.
                 r.mu.lockUncancelable(r.io);
                 defer r.mu.unlock(r.io);
@@ -265,15 +294,7 @@ pub const Registry = struct {
                 };
                 return e;
             };
-            r.mu.lockUncancelable(r.io);
-            defer r.mu.unlock(r.io);
-            for (taken) |v| for (r.inflight.items, 0..) |w, i| {
-                if (std.mem.eql(u8, v, w)) {
-                    _ = r.inflight.orderedRemove(i);
-                    break;
-                }
-            };
-            try r.add(got);
+            try r.settle(taken, got);
         }
         r.mu.lockUncancelable(r.io);
         defer r.mu.unlock(r.io);
@@ -323,6 +344,28 @@ test "a registry frees what it holds: its lists and the versions it queued" {
     try r.add(.{ .seeds = &seeds, .unverified = &.{"0.16.0"} });
     r.discover("/tc", "d /tc/zig/0.15.2/x\nd /tc/zig/0.14.1/y");
     try std.testing.expectEqual(@as(usize, 1), r.pending.items.len);
+}
+
+test "a version verified for a job leaves nothing behind: its queued copy is freed, the seed kept" {
+    var r: Registry = .{ .io = std.testing.io, .gpa = std.testing.allocator, .online = false };
+    defer r.deinit();
+    r.discover("/tc", "d /tc/zig/0.16.0/x\nd /tc/zig/0.15.2/y");
+    // As `forJob` takes them; then what `resolve` found, in an arena freed before the registry.
+    const taken = try std.testing.allocator.dupe([]const u8, r.pending.items);
+    defer std.testing.allocator.free(taken);
+    try r.inflight.appendSlice(r.gpa, r.pending.items);
+    r.pending.clearRetainingCapacity();
+    {
+        var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const seeds = try a.dupe(config.ZigSeed, &.{.{ .version = try a.dupe(u8, "0.16.0"), .sha256 = try a.dupe(u8, "ab") }});
+        try r.settle(taken, .{ .seeds = seeds, .unverified = try a.dupe([]const u8, &.{try a.dupe(u8, "0.15.2")}) });
+    }
+    try std.testing.expectEqual(@as(usize, 0), r.inflight.items.len);
+    try std.testing.expectEqualStrings("0.16.0", r.seeds.items[0].version);
+    try std.testing.expectEqualStrings("ab", r.seeds.items[0].sha256);
+    try std.testing.expectEqualStrings("0.15.2", r.unverified.items[0]);
 }
 
 test "versions: each once, in order, at most three, nothing that is not a version" {

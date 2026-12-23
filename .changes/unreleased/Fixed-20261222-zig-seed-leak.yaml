@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'Verifying a Zig version found in a job''s tool cache no longer leaks a few hundred bytes of the runner''s memory each time. The check''s working memory was taken from the runner''s long-lived allocator and never freed, as was the queued copy of the version; the check now works in memory freed when it ends, and the registry keeps and frees its own copies.'
+time: 2026-12-22T22:50:00.000000-05:00
