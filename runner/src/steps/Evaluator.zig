@@ -14,6 +14,7 @@ const jobWorkspace = @import("../steps.zig").jobWorkspace;
 const jobTemp = @import("../steps.zig").jobTemp;
 const lacksValue = @import("../steps.zig").lacksValue;
 const withEntries = @import("../steps.zig").withEntries;
+const reach = @import("../gitea/reach.zig");
 const event_path = @import("../steps.zig").event_path;
 const isVolatile = @import("../steps.zig").isVolatile;
 const testJob = @import("testing.zig").testJob;
@@ -133,6 +134,21 @@ pub fn init(arena: Allocator, job: *const job_mod.Job) !Evaluator {
             ev.github,
             &.{.{ .key = "event_path", .value = .{ .string = event_path } }},
         );
+    }
+    // A Gitea or Forgejo on the host's loopback is reached through the bridge (`gitea/reach.zig`,
+    // `viewed`, which moves `job.github.server_url`); the context's addresses move with it, so
+    // `GITHUB_SERVER_URL` and `${{ github.server_url }}`, which actions/checkout fetches from, are
+    // the ones the job can reach.
+    if (ev.github == .object and job.github.forge != .github) {
+        const given = githubString(&ev, "server_url");
+        const seen = job.github.server_url;
+        if (given.len > 0 and !std.mem.eql(u8, std.mem.trimEnd(u8, given, "/"), std.mem.trimEnd(u8, seen, "/"))) {
+            ev.github = try withEntries(arena, ev.github, &.{
+                .{ .key = "server_url", .value = .{ .string = seen } },
+                .{ .key = "api_url", .value = .{ .string = try reach.rebased(arena, githubString(&ev, "api_url"), given, seen) } },
+                .{ .key = "graphql_url", .value = .{ .string = try reach.rebased(arena, githubString(&ev, "graphql_url"), given, seen) } },
+            });
+        }
     }
     for (job.env) |in| {
         const sc = try ev.scope(&.{});
@@ -567,6 +583,30 @@ fn envValue(env: []const job_mod.EnvVar, name: []const u8) ?[]const u8 {
     return null;
 }
 
+test "a Forgejo on the host's loopback: the steps get the address the job reaches it at" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var job = testJob(&.{});
+    job.context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"github":{"t":2,"d":[{"k":"server_url","v":"http://127.0.0.1:3300/"},
+        \\ {"k":"api_url","v":"http://127.0.0.1:3300/api/v1"},{"k":"graphql_url","v":""}]}}
+    , .{});
+    job.github.forge = .forgejo;
+    // As `gitea/reach.zig`'s `viewed` moves it: the bridge's gateway, at the same port.
+    job.github.server_url = "http://10.211.0.1:3300";
+    const ev = try Evaluator.init(arena, &job);
+    const env = try ev.defaultEnv();
+    try std.testing.expectEqualStrings("http://10.211.0.1:3300", envValue(env, "GITHUB_SERVER_URL").?);
+    try std.testing.expectEqualStrings("http://10.211.0.1:3300/api/v1", envValue(env, "GITHUB_API_URL").?);
+    try std.testing.expectEqualStrings("http://10.211.0.1:3300", envValue(env, "FORGEJO_SERVER_URL").?);
+    try std.testing.expectEqualStrings("", envValue(env, "GITHUB_GRAPHQL_URL").?);
+    try std.testing.expectEqualStrings("http://10.211.0.1:3300", ev.githubString("server_url"));
+    // Not moved (an instance elsewhere): the context's own, trailing slash and all.
+    job.github.server_url = "http://127.0.0.1:3300";
+    try std.testing.expectEqualStrings("http://127.0.0.1:3300/", envValue(try (try Evaluator.init(arena, &job)).defaultEnv(), "GITHUB_SERVER_URL").?);
+}
+
 test "a Gitea or Forgejo job's steps see what act_runner and forgejo-runner set besides GitHub's" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -576,6 +616,7 @@ test "a Gitea or Forgejo job's steps see what act_runner and forgejo-runner set 
         \\{"github":{"t":2,"d":[{"k":"repository","v":"o/r"},{"k":"run_id","v":"32"},{"k":"server_url","v":"http://h:3300"},
         \\ {"k":"api_url","v":"http://h:3300/api/v1"},{"k":"sha","v":"abc"},{"k":"workflow","v":"ci.yml"},{"k":"base_ref","v":""}]}}
     , .{});
+    job.github.server_url = "http://h:3300"; // as `gitea/job.zig` takes it from the context
     // GitHub's: none of the others.
     var env = try (try Evaluator.init(arena, &job)).defaultEnv();
     try std.testing.expect(envValue(env, "GITEA_ACTIONS") == null and envValue(env, "FORGEJO_ACTIONS") == null);
