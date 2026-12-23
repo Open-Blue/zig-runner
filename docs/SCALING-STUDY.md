@@ -133,14 +133,46 @@ These figures are estimates; the study replaces them.
 
 ## The harness, tested small
 
-*2026-12-21, zr-test2 (KVM guest, 4 vCPUs of a Ryzen 5 PRO 4650U, 6 GB, Ubuntu 26.04).* The whole
+*2026-12-21 and 22, zr-test2 (KVM guest, 4 vCPUs of a Ryzen 5 PRO 4650U, 6 GB, Ubuntu 26.04).* The whole
 chain at 4 slots per pool, against a throwaway Forgejo on the VM's loopback, for the three kinds that
 need no GitHub registration: zig-runner (`zr-fj`), gitea-runner (`act`) and forgejo-runner (`fj`).
 Each kind: e2e at steps 1 and 2 (7 and 14 jobs over 4 slots), and a warm build at step 1; a 30 s hold
 and a 10 s baseline. The load preflight was overridden (other agents' builds had just finished), so
 the series are marked INVALID, as they must be.
 
-RESULTS_PLACEHOLDER
+| Kind | e2e step 1 (14 jobs) | e2e step 2 | warm build, step 1 |
+|---|---|---|---|
+| `zr-fj` | 12 of 14 pass | 30 of 35 pass | 0 of 2 pass |
+| `act` | 14 of 14 pass, queue p50 3 s | 49 of 49 pass, 32 jobs/min | 1 of 2 pass (897 s); the other failed in the test suite |
+| `fj` | 14 of 14 pass, queue p50 2 s | 28 of 28 pass, 24 jobs/min | 0 of 4 pass: `Cannot find: node in PATH` (fixed below; the fix not yet rerun) |
+
+Every series wrote what it should: per-job times from Forgejo's API, about one sampler line a
+second (host, disk, network, PSI, the pool's and Forgejo's cgroups), the runner's journal, the
+preflight checks and the replay check (zig-runner's journal shows no replays across nonces). For
+zig-runner the journal held a `job-end:` line for every job and the `health:` lines. The e2e
+service job ran several copies at once on every kind, now that its port is any free host port.
+
+What the small run found, and what was done:
+
+- **zig-runner v1.2.0 cannot check out from a Forgejo on the host's loopback.** Every `zr-fj`
+  failure is `actions/checkout` of the zig-runner mirror: `Failed to connect to 127.0.0.1 port
+  3300`. The runner rewrites `github.server_url` to the bridge's address (`gitea/reach.zig`), but
+  `GITHUB_SERVER_URL`, which checkout reads, comes from the task's context unchanged, so the job
+  dials its own loopback. The jobs that do not check out (service, docker, js, files, secret,
+  cache) pass. The study therefore puts Forgejo's ROOT_URL on kingfisher's tailnet address (a
+  port-scoped address the runner opens), not on loopback; the bug wants an issue of its own.
+- forgejo-runner has no Node of its own for host-mode jobs, and Ubuntu has none: `pools.sh
+  install` now puts Node 24.22.3 (SHA-256 pinned, the job image's) in `/opt/zrb/node` on the PATH
+  of the act and fj units alone.
+- `pools.sh preflight` died under `pipefail` when `pgrep` found nothing; it failed on zig-runner's
+  own pre-warm job right after a pool started, and on an unattended upgrade. It now waits up to
+  `ZRB_SETTLE_WAIT_S` (300 s) for both before failing.
+- e2e's service mapped `6379:6379`, so two service jobs on one host fought over the port under
+  actions/runner, act and fj. It now maps the container port alone and reads the host port from
+  `job.services.redis.ports['6379']`.
+
+The build is about 15 minutes on 4 vCPUs here; the warm-build numbers are not comparable across
+kinds until `zr-fj` checks out.
 
 Not tested here, by decision: anything that registers on GitHub (`zr-gh`, `gha`). Their commands
 were printed by `study.py --dry-run`, and `pools.sh up gha` refuses to start without the trees the
@@ -187,15 +219,17 @@ sudo install -m 0600 -o root -g root /tmp/APP.pem /etc/zrb/app.pem && shred -u /
 printf 'GH_APP_ID=%s\nGH_APP_PRIVATE_KEY_FILE=/etc/zrb/app.pem\nGH_SCOPE=Open-Blue/zr-scaling-study\n' APP_ID \
   | sudo tee /etc/zrb/zr-gh.env >/dev/null && sudo chmod 0600 /etc/zrb/zr-gh.env
 
-# the throwaway Forgejo, on 127.0.0.1 only, on two threads of its own, as your user
-export FORGE_BIND=loopback FORGE_REGISTRY=0 FORGE_CPUSET=30-31 FORGE_DATA=$HOME/.local/share/zr-forge-kf
+# the throwaway Forgejo, on 127.0.0.1 and kingfisher's tailnet address (its ROOT_URL), on two threads of
+# its own, as your user. Not loopback alone: zig-runner v1.2.0's native checkout cannot fetch from an
+# instance on the host's loopback (above, "The harness, tested small").
+export FORGE_BIND=tailscale FORGE_REGISTRY=0 FORGE_CPUSET=30-31 FORGE_DATA=$HOME/.local/share/zr-forge-kf
 /opt/runner-bench/tools/forge-local/forge.sh up
 /opt/runner-bench/tools/forge-local/forge.sh token        # the runners' registration token, into a 0600 file
 /opt/runner-bench/tools/forge-local/forge.sh api-token    # the driver's API token, into a 0600 file
 
 # the pools' settings: every store on sda (the production store's disk; / has 21 GB free)
-printf 'ZRB_STATE=/var/lib/zig-runner/zrb-study\nZRB_FORGE_TOKEN_FILE=%s\n' "$FORGE_DATA/runner-token" \
-  | sudo tee /etc/zrb/pools.env >/dev/null
+printf 'ZRB_STATE=/var/lib/zig-runner/zrb-study\nZRB_FORGE_TOKEN_FILE=%s\nZRB_FORGE_URL=http://%s:3300\n' \
+  "$FORGE_DATA/runner-token" "$(tailscale ip -4 | head -n1)" | sudo tee /etc/zrb/pools.env >/dev/null
 sudo install -d -m 0755 -o "$USER" /var/lib/zig-runner/zrb-probe    # the sampler's fsync probe, as your user
 
 # the driver runs pools.sh and journalctl through sudo -n, and nothing else
@@ -242,14 +276,14 @@ them; the idle minute before each series records what they cost.
 
 ### Run it
 
-From the laptop, with Forgejo's API reached through a tunnel:
+From the laptop, with Forgejo's API on kingfisher's tailnet address:
 
 ```sh
-ssh -fN -L 13300:127.0.0.1:3300 $KF
+KF_TS=$(ssh $KF tailscale ip -4 | head -n1)
 export FORGE_TOKEN=$(ssh $KF cat .local/share/zr-forge-kf/secrets/api-token)
 cd ~/projects/runner-bench && git checkout docs/scaling-study
 STUDY="tools/scale/study.py --host $KF --machine kingfisher --gh-repo Open-Blue/zr-scaling-study \
-  --forge-api http://127.0.0.1:13300 --disk sda --disk sdb --net wlp2s0 --fsync-dir /var/lib/zig-runner/zrb-probe --no-load"
+  --forge-api http://$KF_TS:3300 --disk sda --disk sdb --net wlp2s0 --fsync-dir /var/lib/zig-runner/zrb-probe --no-load"
 $STUDY --results ~/results/kf-scaling --dry-run                    # read the plan: every command it would run
 $STUDY --results ~/results/kf-scaling                              # phase 1: e2e, cold and warm builds, the mix
 tools/scale/summary.py ~/results/kf-scaling/kingfisher-*            # a first look, without ClickHouse
@@ -265,7 +299,7 @@ knees (`--repeats 6 --steps e2e=...`; runner-bench `docs/scaling-run.md`).
 # kingfisher: the study's pools, units, stores and job slice; the probe directory; the job image
 sudo /opt/zrb/pools.sh teardown && sudo rm -rf /var/lib/zig-runner/zrb-probe && sudo docker image rm zrb-deb
 # kingfisher: the throwaway Forgejo and its data
-export FORGE_BIND=loopback FORGE_REGISTRY=0 FORGE_DATA=$HOME/.local/share/zr-forge-kf
+export FORGE_BIND=tailscale FORGE_REGISTRY=0 FORGE_DATA=$HOME/.local/share/zr-forge-kf
 /opt/runner-bench/tools/forge-local/forge.sh down && /opt/runner-bench/tools/forge-local/forge.sh purge
 # kingfisher: production back
 sudo systemctl start clickhouse-server zig-runner zig-runner-preprod gitea-runner
