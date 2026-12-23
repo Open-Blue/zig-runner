@@ -3,6 +3,8 @@
 //! (`reply`), and remembers each call (`calls`), headers and body included. A method with nothing
 //! queued answers as an instance without it does: 404 with a Connect error. As `github/testserver`,
 //! it is real connections, so the client's headers and deadlines are tested as they go out.
+//! An answer can be lost on its way (`replyLost`), and a call with the lost one's request key is
+//! answered it again, as Forgejo answers a fetch's tasks again for its key.
 const std = @import("std");
 const logfmt = @import("../logfmt.zig");
 const Io = std.Io;
@@ -16,6 +18,8 @@ pub const Call = struct {
     token: []const u8,
     content_type: []const u8,
     connect_version: []const u8,
+    /// `x-runner-request-key`, empty when there is none.
+    request_key: []const u8,
     body: []const u8,
 };
 
@@ -25,8 +29,14 @@ const Reply = struct {
     body: []const u8,
     /// Never answered: the connection is held open, as one to a peer that went away is.
     silent: bool,
+    /// Taken (kept under the call's request key, `Server.kept`) and not answered: the connection
+    /// is closed as the request is read, as one cut after the instance assigned the tasks.
+    lost: bool = false,
     used: bool = false,
 };
+
+/// An answer kept under a request key (`Server.replyLost`).
+const Kept = struct { key: []const u8, body: []const u8 };
 
 pub const Server = struct {
     listener: Io.net.Server,
@@ -42,6 +52,9 @@ pub const Server = struct {
     always: std.ArrayList(Reply) = .empty,
     held: [4]Io.net.Stream = undefined,
     held_len: usize = 0,
+    /// Answers lost on their way, by the request key they were for: a later call with the key gets
+    /// the same answer once nothing queued is left for it, before what `replyAlways` set.
+    kept: std.ArrayList(Kept) = .empty,
 
     pub fn start(s: *Server) !void {
         const io = std.testing.io;
@@ -76,12 +89,18 @@ pub const Server = struct {
             gpa.free(r.body);
         }
         s.always.deinit(gpa);
+        for (s.kept.items) |k| {
+            gpa.free(k.key);
+            gpa.free(k.body);
+        }
+        s.kept.deinit(gpa);
         for (s.calls.items) |c| {
             gpa.free(c.method);
             gpa.free(c.uuid);
             gpa.free(c.token);
             gpa.free(c.content_type);
             gpa.free(c.connect_version);
+            gpa.free(c.request_key);
             gpa.free(c.body);
         }
         s.calls.deinit(gpa);
@@ -132,6 +151,19 @@ pub const Server = struct {
             .status = try gpa.dupe(u8, ""),
             .body = try gpa.dupe(u8, ""),
             .silent = true,
+        });
+    }
+
+    /// Queues an answer (`200 OK`, `body`) for `method` that is lost on its way: the connection is
+    /// closed unanswered. Kept under the call's request key, when it has one, and answered to each
+    /// later call with that key once the queue for `method` is used up.
+    pub fn replyLost(s: *Server, method: []const u8, body: []const u8) !void {
+        try s.queue(.{
+            .method = try gpa.dupe(u8, method),
+            .status = try gpa.dupe(u8, "200 OK"),
+            .body = try gpa.dupe(u8, body),
+            .silent = false,
+            .lost = true,
         });
     }
 
@@ -220,6 +252,7 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
     var token: []const u8 = "";
     var content_type: []const u8 = "";
     var version: []const u8 = "";
+    var request_key: []const u8 = "";
     var body_len: usize = 0;
     var strings: std.ArrayList([]const u8) = .empty;
     defer {
@@ -238,6 +271,7 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
         if (std.ascii.eqlIgnoreCase(name, "x-runner-token")) token = value;
         if (std.ascii.eqlIgnoreCase(name, "content-type")) content_type = value;
         if (std.ascii.eqlIgnoreCase(name, "connect-protocol-version")) version = value;
+        if (std.ascii.eqlIgnoreCase(name, "x-runner-request-key")) request_key = value;
         if (std.ascii.eqlIgnoreCase(name, "content-length"))
             body_len = std.fmt.parseInt(usize, value, 10) catch 0;
     }
@@ -255,19 +289,30 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
         .token = gpa.dupe(u8, token) catch @panic("oom"),
         .content_type = gpa.dupe(u8, content_type) catch @panic("oom"),
         .connect_version = gpa.dupe(u8, version) catch @panic("oom"),
+        .request_key = gpa.dupe(u8, request_key) catch @panic("oom"),
         .body = gpa.dupe(u8, body) catch @panic("oom"),
     }) catch @panic("oom");
     var status: []const u8 = default_status;
     var out_body: []const u8 = "{\"code\":\"unimplemented\",\"message\":\"no such method\"}";
     var silent = false;
+    var lost = false;
     for (s.replies.items) |*rep| {
         if (rep.used or !std.mem.eql(u8, rep.method, method)) continue;
         rep.used = true;
         status = rep.status;
         out_body = rep.body;
         silent = rep.silent;
+        lost = rep.lost;
+        if (lost and request_key.len > 0) s.kept.append(gpa, .{
+            .key = gpa.dupe(u8, request_key) catch @panic("oom"),
+            .body = gpa.dupe(u8, rep.body) catch @panic("oom"),
+        }) catch @panic("oom");
         break;
-    }
+    } else if (request_key.len > 0) for (s.kept.items) |k| if (std.mem.eql(u8, k.key, request_key)) {
+        status = "200 OK";
+        out_body = k.body;
+        break;
+    };
     var echoed: ?[]u8 = null;
     defer if (echoed) |e| gpa.free(e);
     if (status.ptr == default_status.ptr) {
@@ -291,6 +336,7 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
     defer gpa.free(status_copy);
     defer gpa.free(body_copy);
     if (silent) return .hold;
+    if (lost) return .close;
 
     var wb: [1024]u8 = undefined;
     var w = conn.writer(io, &wb);

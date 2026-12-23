@@ -1,0 +1,3 @@
+kind: Added
+body: 'Forgejo: each task fetch carries a request key (`x-runner-request-key`), as forgejo-runner''s does. A fetch whose answer was lost (a cut connection, a timeout) is made again with the same key, and Forgejo 15 and later answer it the tasks it had assigned, so they run instead of waiting out the zombie-task timeout. A new key follows each answer. Gitea is sent no key. See docs/GITEA.md, "Registration".'
+time: 2026-12-22T22:45:00.000000-05:00

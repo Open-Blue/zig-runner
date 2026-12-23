@@ -175,6 +175,7 @@ comptime {
     _ = @import("scale.zig");
     _ = @import("logfmt.zig");
     _ = @import("timefmt.zig");
+    _ = @import("uuid.zig");
     _ = @import("expr.zig");
     _ = @import("glob.zig");
     _ = @import("alloc_failures.zig");

@@ -40,6 +40,9 @@ pub const Failure = struct {
 /// (`internal/app/poll/poller.go`).
 pub const Flavor = enum { gitea, forgejo };
 
+/// The header a Forgejo fetch's request key goes in (`Client.fetchTask`).
+pub const request_key_header = "x-runner-request-key";
+
 pub const Client = struct {
     flavor: Flavor = .gitea,
     /// The instance's address, without a trailing slash.
@@ -68,11 +71,26 @@ pub const Client = struct {
         resend: broker.Resend,
         failure: *Failure,
     ) !([]const u8) {
+        return c.callWith(arena, io, method, body, resend, &.{}, failure);
+    }
+
+    /// `call`, with `extra` headers after the runner's own.
+    fn callWith(
+        c: Client,
+        arena: Allocator,
+        io: std.Io,
+        method: []const u8,
+        body: []const u8,
+        resend: broker.Resend,
+        extra: []const std.http.Header,
+        failure: *Failure,
+    ) !([]const u8) {
         const url = try std.fmt.allocPrint(arena, "{s}/api/actions/runner.v1.RunnerService/{s}", .{ c.url, method });
         var headers: std.ArrayList(std.http.Header) = .empty;
         try headers.append(arena, .{ .name = "Connect-Protocol-Version", .value = "1" });
         if (c.uuid.len > 0) try headers.append(arena, .{ .name = "x-runner-uuid", .value = c.uuid });
         if (c.token.len > 0) try headers.append(arena, .{ .name = "x-runner-token", .value = c.token });
+        try headers.appendSlice(arena, extra);
         const r = try broker.request(arena, io, .POST, url, body, .{
             .extra_headers = headers.items,
             .deadline = c.deadline,
@@ -141,12 +159,21 @@ pub const Client = struct {
     /// answers with the latest, and a task when there is one for this runner. `capacity` is how
     /// many tasks the runner can start now; Forgejo is sent it (`taskCapacity`) and may answer as
     /// many, Gitea is not (its `FetchTaskRequest` has no such field) and answers one at most.
+    ///
+    /// `request_key` (empty for none) goes to Forgejo alone, as forgejo-runner's
+    /// `x-runner-request-key` header (`internal/pkg/client/header.go`): Forgejo 15 and later keep
+    /// the tasks a fetch assigned under its key, and a fetch with the same key is answered those
+    /// tasks again (`recoverTasks`, `routers/api/actions/runner/runner.go`), so a fetch whose answer
+    /// was lost can be made again without losing them. A fetch with a key another fetch is still
+    /// using is refused (`internal`, "request key is currently locked"). Forgejo 14 and Gitea know
+    /// no such header; Gitea is not sent it.
     pub fn fetchTask(
         c: Client,
         arena: Allocator,
         io: std.Io,
         tasks_version: i64,
         capacity: u32,
+        request_key: []const u8,
         failure: *Failure,
     ) !Fetched {
         // An int64 is a string in protobuf's JSON, and a zero is left out.
@@ -157,7 +184,9 @@ pub const Client = struct {
         if (c.flavor == .forgejo and capacity > 0)
             try w.print("{s}\"taskCapacity\":\"{d}\"", .{ if (tasks_version != 0) "," else "", capacity });
         try w.writeByte('}');
-        const text = try c.call(arena, io, "FetchTask", body.written(), .never, failure);
+        const key = [_]std.http.Header{.{ .name = request_key_header, .value = request_key }};
+        const extra: []const std.http.Header = if (c.flavor == .forgejo and request_key.len > 0) &key else &.{};
+        const text = try c.callWith(arena, io, "FetchTask", body.written(), .never, extra, failure);
         const parsed = std.json.parseFromSliceLeaky(
             struct {
                 task: ?task_mod.Wire = null,
@@ -592,7 +621,7 @@ test "Declare and FetchTask carry the runner's uuid and token" {
     var failure: Failure = .{};
     const io = std.testing.io;
     _ = try c.declare(arena, io, .{ .version = "0.1.0", .labels = &.{"zig"}, .capabilities = &.{"cancelling"} }, &failure);
-    const f = try c.fetchTask(arena, io, 3, 1, &failure);
+    const f = try c.fetchTask(arena, io, 3, 1, "", &failure);
     try std.testing.expectEqual(@as(?Task, null), f.task);
     try std.testing.expectEqual(@as(i64, 4), f.tasks_version);
 
@@ -619,7 +648,7 @@ test "FetchTask with a task answers it typed, and sends no version the first tim
     const arena = arena_state.allocator();
     var buf: [64]u8 = undefined;
     var failure: Failure = .{};
-    const f = try testClient(&s, &buf).fetchTask(arena, std.testing.io, 0, 1, &failure);
+    const f = try testClient(&s, &buf).fetchTask(arena, std.testing.io, 0, 1, "", &failure);
     try std.testing.expectEqual(@as(i64, 1), f.task.?.id);
     try std.testing.expectEqual(@as(i64, 1), f.tasks_version);
     try std.testing.expectEqualStrings("{}", s.nth("FetchTask", 0).body);
@@ -637,12 +666,12 @@ test "a 401 and Connect's unauthenticated are the instance not knowing the runne
     var buf: [64]u8 = undefined;
     const c = testClient(&s, &buf);
     var failure: Failure = .{};
-    try std.testing.expectError(error.Unauthenticated, c.fetchTask(arena, std.testing.io, 0, 1, &failure));
+    try std.testing.expectError(error.Unauthenticated, c.fetchTask(arena, std.testing.io, 0, 1, "", &failure));
     try std.testing.expectEqual(std.http.Status.unauthorized, failure.status);
     try std.testing.expectEqualStrings("unauthenticated", failure.code);
     try std.testing.expectEqualStrings("unregistered runner", failure.message);
     // A refusal that is not Connect's still says what it was.
-    try std.testing.expectError(error.Unauthenticated, c.fetchTask(arena, std.testing.io, 0, 1, &failure));
+    try std.testing.expectError(error.Unauthenticated, c.fetchTask(arena, std.testing.io, 0, 1, "", &failure));
     try std.testing.expectEqualStrings("not json", failure.message);
 }
 
@@ -666,7 +695,7 @@ test "other refusals are Rejected, with Connect's code and message" {
     }, &failure));
     try std.testing.expectEqualStrings("invalid_argument", failure.code);
     try std.testing.expectEqualStrings("runner registration token is invalid", failure.message);
-    try std.testing.expectError(error.Rejected, c.fetchTask(arena, std.testing.io, 0, 1, &failure));
+    try std.testing.expectError(error.Rejected, c.fetchTask(arena, std.testing.io, 0, 1, "", &failure));
     try std.testing.expectEqual(std.http.Status.not_found, failure.status);
     try std.testing.expectEqualStrings("unimplemented", failure.code);
 }
@@ -688,8 +717,8 @@ test "an answer that is not the method's is a BadResponse, not a crash" {
     var failure: Failure = .{};
     try std.testing.expectError(error.BadResponse, c.register(arena, io, .{ .name = "n", .token = "t", .version = "v", .labels = &.{} }, &failure));
     try std.testing.expectError(error.BadResponse, c.declare(arena, io, .{ .version = "v", .labels = &.{} }, &failure));
-    try std.testing.expectError(error.BadResponse, c.fetchTask(arena, io, 0, 1, &failure));
-    try std.testing.expectError(error.BadResponse, c.fetchTask(arena, io, 0, 1, &failure));
+    try std.testing.expectError(error.BadResponse, c.fetchTask(arena, io, 0, 1, "", &failure));
+    try std.testing.expectError(error.BadResponse, c.fetchTask(arena, io, 0, 1, "", &failure));
 }
 
 test "a call that is never answered times out instead of hanging" {
@@ -705,7 +734,7 @@ test "a call that is never answered times out instead of hanging" {
     var c = testClient(&s, &buf);
     c.deadline = .fromMilliseconds(200);
     var failure: Failure = .{};
-    try std.testing.expectError(error.Timeout, c.fetchTask(arena, std.testing.io, 0, 1, &failure));
+    try std.testing.expectError(error.Timeout, c.fetchTask(arena, std.testing.io, 0, 1, "", &failure));
 }
 
 test "Forgejo is sent no capabilities and its task capacity, and answers several tasks" {
@@ -733,7 +762,7 @@ test "Forgejo is sent no capabilities and its task capacity, and answers several
     try std.testing.expect(std.mem.indexOf(u8, s.nth("Register", 0).body, "capabilities") == null);
     try std.testing.expect(std.mem.indexOf(u8, s.nth("Declare", 0).body, "capabilities") == null);
 
-    const f = try c.fetchTask(arena, io, 0, 1, &failure);
+    const f = try c.fetchTask(arena, io, 0, 1, "", &failure);
     try std.testing.expect(f.task != null);
     try std.testing.expectEqual(@as(usize, 0), f.additional.len);
     // The payload is Forgejo's: 4-space indents and "on".
@@ -743,7 +772,10 @@ test "Forgejo is sent no capabilities and its task capacity, and answers several
     // The capacity is an int64, so a string, as forgejo-runner sends it.
     try std.testing.expectEqualStrings("{\"taskCapacity\":\"1\"}", s.nth("FetchTask", 0).body);
 
-    const g = try c.fetchTask(arena, io, 4, 3, &failure);
+    try std.testing.expectEqualStrings("", s.nth("FetchTask", 0).request_key);
+    // A request key goes in its header (forgejo-runner's), not the body.
+    const g = try c.fetchTask(arena, io, 4, 3, "5f0c2a54-6d0e-4b8e-9f6e-0a7c9d1b2e3f", &failure);
+    try std.testing.expectEqualStrings("5f0c2a54-6d0e-4b8e-9f6e-0a7c9d1b2e3f", s.nth("FetchTask", 1).request_key);
     try std.testing.expectEqualStrings("{\"tasksVersion\":\"4\",\"taskCapacity\":\"3\"}", s.nth("FetchTask", 1).body);
     try std.testing.expectEqual(@as(i64, 2), g.task.?.id);
     try std.testing.expectEqual(@as(i64, 9), g.tasks_version);
@@ -755,13 +787,13 @@ test "Forgejo is sent no capabilities and its task capacity, and answers several
     try std.testing.expectEqualStrings("v", third.secrets[0].value);
     try std.testing.expectEqual(@as(i64, 4), (try parseTask(other.allocator(), g.additional[1])).id);
 
-    const h = try c.fetchTask(arena, io, 0, 2, &failure);
+    const h = try c.fetchTask(arena, io, 0, 2, "", &failure);
     try std.testing.expectEqual(@as(i64, 5), h.task.?.id);
     try std.testing.expectEqual(@as(usize, 1), h.additional.len);
-    try std.testing.expectError(error.BadResponse, c.fetchTask(arena, io, 0, 2, &failure));
+    try std.testing.expectError(error.BadResponse, c.fetchTask(arena, io, 0, 2, "", &failure));
 }
 
-test "Gitea is not sent a task capacity" {
+test "Gitea is not sent a task capacity or a request key" {
     var s: testserver.Server = undefined;
     try s.start();
     defer s.stop();
@@ -770,6 +802,7 @@ test "Gitea is not sent a task capacity" {
     defer arena_state.deinit();
     var buf: [64]u8 = undefined;
     var failure: Failure = .{};
-    _ = try testClient(&s, &buf).fetchTask(arena_state.allocator(), std.testing.io, 0, 3, &failure);
+    _ = try testClient(&s, &buf).fetchTask(arena_state.allocator(), std.testing.io, 0, 3, "5f0c2a54-6d0e-4b8e-9f6e-0a7c9d1b2e3f", &failure);
     try std.testing.expectEqualStrings("{}", s.nth("FetchTask", 0).body);
+    try std.testing.expectEqualStrings("", s.nth("FetchTask", 0).request_key);
 }

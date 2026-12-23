@@ -19,6 +19,7 @@ const state_mod = @import("state.zig");
 const run = @import("run.zig");
 const reach = @import("reach.zig");
 const net = @import("../native/net.zig");
+const uuid = @import("../uuid.zig");
 
 const Allocator = std.mem.Allocator;
 const Client = client_mod.Client;
@@ -65,6 +66,14 @@ const Shared = struct {
     queued: std.ArrayList(Queued) = .empty,
     /// Fetches in a row that found nothing or failed. Under `fetching`.
     streak: u32 = 0,
+    /// The request key the next fetch is sent with (Forgejo's `x-runner-request-key`,
+    /// `Client.fetchTask`), kept as forgejo-runner keeps it (`pollForClient`,
+    /// `internal/app/poll/poller.go`): the same until a fetch is answered, so the fetch after one
+    /// whose answer was lost is answered the tasks the instance assigned to it; a new one once an
+    /// answer arrives. Under `fetching`.
+    key: [36]u8 = undefined,
+    /// Whether `key` has had its answer, and the next fetch makes a new one.
+    key_spent: bool = true,
 
     const Queued = struct {
         text: []u8,
@@ -75,6 +84,19 @@ const Shared = struct {
     /// A task for a runner, and whether it was taken through the idle exit.
     const Taken = struct { task: client_mod.Task, counted: bool };
     const Took = union(enum) { task: Taken, none, exit: loop.Exit };
+
+    /// Whether a fetch's answer reached the runner, read or not, which spends its request key. One
+    /// that came and could not be read (a task the runner cannot take, a body past its limit) is
+    /// not asked for again, as the same key would bring the same answer each time. Anything else
+    /// (no answer, a cut one, a refusal, Forgejo's "request key is currently locked" among them)
+    /// keeps the key, as forgejo-runner does.
+    fn answered(fetched: anytype) bool {
+        _ = fetched catch |e| return switch (e) {
+            error.BadResponse, error.ResponseTooLarge => true,
+            else => false,
+        };
+        return true;
+    }
 
     fn seen(sh: *Shared, version: i64) void {
         var cur = sh.tasks_version.load(.acquire);
@@ -146,7 +168,9 @@ const Shared = struct {
         var failure: Failure = .{};
         const sent = sh.tasks_version.load(.acquire);
         const capacity = sh.ready.load(.acquire);
-        const fetched = sh.client.fetchTask(arena, c.io, sent, capacity, &failure);
+        if (sh.key_spent) uuid.v4(c.io, &sh.key);
+        const fetched = sh.client.fetchTask(arena, c.io, sent, capacity, &sh.key, &failure);
+        sh.key_spent = answered(fetched);
         const brought = if (fetched) |f| f.task != null else |_| false;
         if (c.idle) |i| if (!brought) i.cancel();
         if (fetched) |f| {
@@ -588,6 +612,79 @@ test "a Forgejo fetch asks for the runners waiting, and queues the tasks it brin
     try std.testing.expectEqual(@as(u32, 0), idle.running);
 }
 
+test "a Forgejo fetch whose answer was lost is made again with its key, and its tasks come then" {
+    var r: Rig = undefined;
+    try r.init("forgejo");
+    defer r.deinit();
+    const s = &r.server;
+    const arena = r.arena.allocator();
+    // The instance assigns two tasks and the answer is lost; the fetch after it is refused, as
+    // Forgejo refuses a key another fetch is still using; the next with the key gets the two; the
+    // fetches after that find nothing. Each answer is the instance's for the key it is sent.
+    try s.replyLost("FetchTask", try tasksAnswer(arena, &.{ 31, 32 }));
+    try s.reply("FetchTask", "500 Internal Server Error", "{\"code\":\"internal\",\"message\":\"request key is currently locked; retry soon\"}");
+    try s.replyAlways("FetchTask", "200 OK", "{\"tasksVersion\":\"3\"}");
+    const c = r.runner();
+    var buf: [64]u8 = undefined;
+    var sh: Shared = .{
+        .gpa = std.testing.allocator,
+        .client = .{ .url = s.url(&buf), .flavor = .forgejo, .uuid = "u", .token = "t" },
+        .pace = .{ .interval_ms = 1, .max_ms = 1 },
+    };
+    defer sh.drop(c);
+    var slot: Slot = .{ .shared = &sh, .c = c, .index = 0 };
+    // One runner waits behind this one.
+    sh.ready.store(1, .release);
+    try std.testing.expect(sh.take(&slot, arena) == .none);
+    try std.testing.expect(sh.take(&slot, arena) == .none);
+    try std.testing.expectEqual(@as(i64, 31), sh.take(&slot, arena).task.task.id);
+    sh.ready.store(0, .release);
+    // The other was queued for the runner waiting, and is not asked for again.
+    try std.testing.expectEqual(@as(i64, 32), sh.take(&slot, arena).task.task.id);
+    try std.testing.expectEqual(@as(usize, 3), s.count("FetchTask"));
+    // An answer spends the key: the next fetch has a new one, and gets no task twice.
+    try std.testing.expect(sh.take(&slot, arena) == .none);
+    try std.testing.expectEqual(@as(usize, 4), s.count("FetchTask"));
+    const key = s.nth("FetchTask", 0).request_key;
+    try std.testing.expectEqual(@as(usize, 36), key.len);
+    try std.testing.expectEqualStrings(key, s.nth("FetchTask", 1).request_key);
+    try std.testing.expectEqualStrings(key, s.nth("FetchTask", 2).request_key);
+    try std.testing.expectEqual(@as(usize, 36), s.nth("FetchTask", 3).request_key.len);
+    try std.testing.expect(!std.mem.eql(u8, key, s.nth("FetchTask", 3).request_key));
+    try std.testing.expect(std.mem.indexOf(u8, r.out.written(), "kind=gitea_fetch_failed") != null);
+}
+
+test "each Forgejo answer, tasks, none or one that cannot be read, is followed by a new key" {
+    var r: Rig = undefined;
+    try r.init("forgejo");
+    defer r.deinit();
+    const s = &r.server;
+    const arena = r.arena.allocator();
+    try s.reply("FetchTask", "200 OK", try tasksAnswer(arena, &.{41}));
+    try s.reply("FetchTask", "200 OK", "{\"tasksVersion\":\"4\"}");
+    // A task with no workflow: read as no task, and not asked for again with the same key, which
+    // would bring it back each time.
+    try s.reply("FetchTask", "200 OK", "{\"task\":{\"id\":\"42\"}}");
+    try s.replyAlways("FetchTask", "200 OK", "{\"tasksVersion\":\"4\"}");
+    const c = r.runner();
+    var buf: [64]u8 = undefined;
+    var sh: Shared = .{
+        .gpa = std.testing.allocator,
+        .client = .{ .url = s.url(&buf), .flavor = .forgejo, .uuid = "u", .token = "t" },
+        .pace = .{ .interval_ms = 1, .max_ms = 1 },
+    };
+    defer sh.drop(c);
+    var slot: Slot = .{ .shared = &sh, .c = c, .index = 0 };
+    try std.testing.expectEqual(@as(i64, 41), sh.take(&slot, arena).task.task.id);
+    for (0..3) |_| try std.testing.expect(sh.take(&slot, arena) == .none);
+    try std.testing.expectEqual(@as(usize, 4), s.count("FetchTask"));
+    for (0..4) |i| {
+        const key = s.nth("FetchTask", i).request_key;
+        try std.testing.expectEqual(@as(usize, 36), key.len);
+        for (0..i) |j| try std.testing.expect(!std.mem.eql(u8, key, s.nth("FetchTask", j).request_key));
+    }
+}
+
 test "a Forgejo pool runs every task one fetch brought, each on a runner of its own turn" {
     var r: Rig = undefined;
     try r.init("forgejo");
@@ -648,6 +745,8 @@ test "a pool registers once, keeps the registration, fetches, runs the task and 
     try std.testing.expectEqualStrings("{\"tasksVersion\":\"1\"}", s.nth("FetchTask", 1).body);
     try std.testing.expectEqualStrings("runner-token-7", s.nth("FetchTask", 2).token);
     try std.testing.expectEqualStrings("uuid-7", s.nth("FetchTask", 2).uuid);
+    // Gitea is sent no request key, a fetch after a failed one included.
+    for (0..3) |i| try std.testing.expectEqualStrings("", s.nth("FetchTask", i).request_key);
 
     // A restart finds the registration: it declares, and does not register again.
     r.out.clearRetainingCapacity();

@@ -110,6 +110,19 @@ jobs:
       - run: echo "job ${{ matrix.n }} of the burst"
 EOF
 		;;
+	# The lost-answer check (Forgejo 15 and later; forge-live.sh puts this one only there): one
+	# job, whose first answer the proxy loses.
+	lost)
+		cat <<'EOF'
+name: lost
+on: workflow_dispatch
+jobs:
+  j:
+    runs-on: live
+    steps:
+      - run: echo "a task whose first answer was lost"
+EOF
+		;;
 	# OIDC id tokens (Forgejo 15 and later; forge-live.sh puts this one only there): a run step
 	# requests one with curl, and an action with @actions/core's getIDToken.
 	oidc)

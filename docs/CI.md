@@ -202,7 +202,7 @@ against a pool from `main`: `.github/scripts/e2e.sh check <its label>`, with gh 
 against a real instance of each, on a hosted runner, with no secrets: a throwaway instance (a
 container, published on the VM's own address, its default actions URL its own), the runner built from
 the pull request in a privileged container with a memory limit, and
-ten workflows (eleven on a Forgejo with OIDC), in `forge-live-workflows.sh`, dispatched through the instance's API (one by a pull
+ten workflows (twelve on Forgejo 15 or later), in `forge-live-workflows.sh`, dispatched through the instance's API (one by a pull
 request from a fork) and read back from its run list. They check `uses:` as Gitea's model reads it (a bare `owner/repo@ref`, `self:`, an
 absolute URL, a directory of the repository, `$/path`), the variables the instance's own runner sets
 (`docs/GITEA.md`), services (by name and on localhost, one started with the workflow's `cmd:`), an artifact
@@ -212,8 +212,10 @@ save restored in a later run by its key and by a restore key's prefix, a miss, a
 request that restores none of the repository's entries and whose own save a trusted run after it
 does not restore. The runner runs three to a pool there, for a burst of three jobs, which a Forgejo
 of 14 or later must hand over in one fetch (`taskCapacity`); on Forgejo 15 or later a job with
-`enable-openid-connect: true` requests an OIDC id token, from a run step and from an action. The
-pinned Forgejo is 13, which has neither: `ZR_FORGE_IMAGE` runs them on a newer one. Not
+`enable-openid-connect: true` requests an OIDC id token, from a run step and from an action, and
+the runner starts again behind a proxy (`forge-live-proxy.py`) that loses the first answer with a
+task: the fetch after it, with the same request key, must be answered that task, and its run must
+pass. The pinned Forgejo is 16.0.7; `ZR_FORGE_IMAGE` runs another. Not
 required. Locally, `forge-live.sh --forge forgejo --setup-only` starts the
 instance and makes the repositories, workflows and token without the runner (nothing privileged), and
 removes them.
