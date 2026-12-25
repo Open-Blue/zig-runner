@@ -825,7 +825,8 @@ pub const ZigLocal = struct {
         const gen = try std.fmt.allocPrint(arena, "{s}/gen-{d}", .{ dir, n });
         if (!isDir(gen)) {
             // A lock this open made again after the roll removed both: no job wants it.
-            std.Io.Dir.cwd().deleteFile(io, lock_path) catch {};
+            std.Io.Dir.cwd().deleteFile(io, lock_path) catch |e| if (e != error.FileNotFound)
+                logfmt.warn("zig_local_lock_not_removed", "path={f} err={t}", .{ logfmt.q(lock_path), e });
             f.close(io);
             return null;
         }
@@ -853,7 +854,8 @@ pub const ZigLocal = struct {
             for (u.gens.items, u.locks.items) |n, f| {
                 const gen = std.fmt.allocPrint(arena, "{s}/gen-{d}", .{ u.dir, n }) catch "";
                 if (gen.len > 0 and !isDir(gen)) if (lockPath(arena, u.dir, n)) |p| {
-                    std.Io.Dir.cwd().deleteFile(io, p) catch {};
+                    std.Io.Dir.cwd().deleteFile(io, p) catch |e| if (e != error.FileNotFound)
+                        logfmt.warn("zig_local_lock_not_removed", "path={f} err={t}", .{ logfmt.q(p), e });
                 } else |_| {};
                 f.close(io);
             }
