@@ -92,6 +92,10 @@ build), which made native's tool-tree check feed `discover` again. Any trusted j
 holds a Zig version that cannot be downloaded (a dev build that is gone) crashes the next job's
 runner.
 
+Fixed since by #896, which was found from ThreadSanitizer's leak report on the same path. The registry now keeps its
+own copies of the seeds and unverified versions (`Registry.add`), `resolve` works in a scratch arena, and
+`inflight`'s copies are freed.
+
 #### The services' network (node-postgres)
 
 `native/services.zig` runs a service in the job's own network namespace, and a step reaches it on
