@@ -2201,6 +2201,10 @@ fn frontendOf(a: Allocator, opts: []const Attr, why: *[]const u8) !Frontend {
                 return refuse(why, try std.fmt.allocPrint(a, "building for {s} on {s}", .{ try clean(a, v), own }));
         } else if (std.mem.startsWith(u8, k, "attest:")) {
             // Read by `Control/Solve` (`provenanceOf`), which refused what it does not make.
+        } else if (std.mem.startsWith(u8, k, "vcs:")) {
+            // buildx's git metadata (`vcs:source`, `vcs:revision`, `vcs:localdir:<local>`),
+            // which BuildKit takes for any `vcs:` key: what was built from, never what is built.
+            // Written into the provenance's metadata (`predicateOf`), as BuildKit writes it.
         } else if (std.mem.eql(u8, k, "force-network-mode")) {
             if (v.len > 0 and !std.mem.eql(u8, v, "default")) return refuse(why, try std.fmt.allocPrint(a, "--network={s}", .{try clean(a, v)}));
         } else if (std.mem.eql(u8, k, "add-hosts") or std.mem.eql(u8, k, "ulimit") or
@@ -2725,9 +2729,21 @@ fn predicateOf(a: Allocator, s: *Server, b: *Build, p: Provenance, img: docker_i
     try js.endObject();
     try js.objectField("reproducible");
     try js.write(false);
-    if (p.max) {
+    const vcs = try vcsOf(a, b.attrs);
+    if (p.max or vcs.len > 0) {
         try js.objectField("https://mobyproject.org/buildkit@v1#metadata");
         try js.beginObject();
+        if (vcs.len > 0) {
+            try js.objectField("vcs");
+            try js.beginObject();
+            for (vcs) |at| {
+                try js.objectField(at.key);
+                try js.write(at.value);
+            }
+            try js.endObject();
+        }
+    }
+    if (p.max) {
         try js.objectField("source");
         try js.beginObject();
         try js.objectField("infos");
@@ -2744,7 +2760,9 @@ fn predicateOf(a: Allocator, s: *Server, b: *Build, p: Provenance, img: docker_i
         try js.endObject();
         try js.endArray();
         try js.endObject();
-        try js.endObject();
+    }
+    if (p.max or vcs.len > 0) try js.endObject();
+    if (p.max) {
         try js.objectField(runner_metadata);
         try js.beginObject();
         try js.objectField("stages");
@@ -2755,6 +2773,46 @@ fn predicateOf(a: Allocator, s: *Server, b: *Build, p: Provenance, img: docker_i
     try js.endObject();
     _ = s;
     return out.written();
+}
+
+/// The build's `vcs:*` frontend options (buildx's git metadata) as BuildKit writes them in its
+/// metadata's `vcs`, in either mode: the key less `vcs:`, an empty value left out, the source's
+/// credentials masked; by key.
+fn vcsOf(a: Allocator, attrs: []const Attr) ![]const Attr {
+    var out: std.ArrayList(Attr) = .empty;
+    for (attrs) |at| {
+        const key = std.mem.cutPrefix(u8, at.key, "vcs:") orelse continue;
+        if (at.value.len == 0) continue;
+        const value = if (std.mem.eql(u8, key, "source")) try redactCredentials(a, at.value) else at.value;
+        try out.append(a, .{ .key = key, .value = value });
+    }
+    std.mem.sort(Attr, out.items, {}, struct {
+        fn lt(_: void, x: Attr, y: Attr) bool {
+            return std.mem.lessThan(u8, x.key, y.key);
+        }
+    }.lt);
+    return out.items;
+}
+
+/// A URL's user and password masked, as BuildKit's `urlutil.RedactCredentials` masks them
+/// (`https://user:token@host/r.git` is `https://xxxxx:xxxxx@host/r.git`); anything else as is.
+fn redactCredentials(a: Allocator, url: []const u8) ![]const u8 {
+    const sep = std.mem.indexOf(u8, url, "://") orelse return url;
+    const start = sep + 3;
+    const end = std.mem.indexOfAnyPos(u8, url, start, "/?#") orelse url.len;
+    const at = std.mem.lastIndexOfScalar(u8, url[start..end], '@') orelse return url;
+    const userinfo = url[start..][0..at];
+    const colon = std.mem.indexOfScalar(u8, userinfo, ':');
+    const user = if (colon) |c| userinfo[0..c] else userinfo;
+    const mask: []const u8 = if (user.len > 0 and colon != null)
+        "xxxxx:xxxxx"
+    else if (user.len > 0)
+        "xxxxx"
+    else if (colon != null)
+        ":xxxxx"
+    else
+        return url;
+    return std.mem.concat(a, u8, &.{ url[0..start], mask, url[start + at ..] });
 }
 
 /// The key of the runner's own part of a `mode=max` predicate's metadata: named as BuildKit
@@ -4371,6 +4429,84 @@ test "buildkit: a builder's provenance environment (buildx's GitHub Actions cont
     }
     _ = s.stop();
     stopped = true;
+}
+
+test "buildkit: buildx's vcs:* options (its git metadata) are taken: the image built, and they are in its provenance's metadata, as BuildKit writes them, not its args" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fb: FakeBuilder = .{};
+    defer fb.arena.deinit();
+    var fr: FakeRunner = .{};
+    defer fr.arena.deinit();
+    const s = try testServer(&fb, &fr, &tmp);
+    var stopped = false;
+    defer if (!stopped) {
+        _ = s.stop();
+    };
+    var files: FakeCli.Files = .{
+        .dockerfile = "FROM alpine:3.22\nCOPY app /app\n",
+        .context = &.{ .{ .path = "app", .body = null }, .{ .path = "app/hello.txt", .body = "hi" } },
+    };
+    defer {
+        for (files.excludes.items) |x| testing.allocator.free(x);
+        files.excludes.deinit(testing.allocator);
+    }
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cli: FakeCli = .{ .files = &files };
+    defer cli.stop();
+    try cli.start(s.path, &.{ "/moby.filesync.v1.FileSync/DiffCopy", "/moby.filesync.v1.Auth/Credentials" });
+    // What buildx's `getGitAttributes` sends (build/git.go): the commit, the remote, and each
+    // local's directory in the work tree. A remote with a token in it is masked.
+    const attrs = [_][2][]const u8{
+        .{ "filename", "Dockerfile" },
+        .{ "build-arg:WHO", "me" },
+        .{ "vcs:source", "https://x-access-token:s3cr3t@github.com/o/r.git" },
+        .{ "vcs:revision", "0123456789abcdef0123456789abcdef01234567" },
+        .{ "vcs:localdir:context", "." },
+        .{ "vcs:localdir:dockerfile", "docker" },
+        .{ "vcs:untracked", "" },
+        .{ "attest:provenance", "mode=min,inline-only=true,builder-id=https://example.com/run/1" },
+    };
+    const built = try runBuild(&cli, a, "ref-vcs", &attrs, &.{.{ "name", "app:vcs" }});
+    try testing.expectEqual(h2.Status.ok, built.solved.status);
+    const img = try s.images.inspect(a, "app:vcs");
+    const predicate = img.image.provenance.?;
+    try testing.expect(std.mem.indexOf(u8, predicate, "s3cr3t") == null);
+    const Vcs = std.json.ArrayHashMap([]const u8);
+    const P = struct {
+        invocation: struct { parameters: struct { args: std.json.ArrayHashMap([]const u8) } },
+        metadata: struct { @"https://mobyproject.org/buildkit@v1#metadata": struct { vcs: Vcs } },
+    };
+    const p = try std.json.parseFromSliceLeaky(P, a, predicate, .{ .ignore_unknown_fields = true });
+    const vcs = p.metadata.@"https://mobyproject.org/buildkit@v1#metadata".vcs.map;
+    try testing.expectEqual(@as(usize, 4), vcs.count());
+    try testing.expectEqualStrings("https://xxxxx:xxxxx@github.com/o/r.git", vcs.get("source").?);
+    try testing.expectEqualStrings("0123456789abcdef0123456789abcdef01234567", vcs.get("revision").?);
+    try testing.expectEqualStrings(".", vcs.get("localdir:context").?);
+    try testing.expectEqualStrings("docker", vcs.get("localdir:dockerfile").?);
+    // The args are the build's, as before: the git metadata is not one.
+    const args = p.invocation.parameters.args.map;
+    try testing.expectEqual(@as(usize, 1), args.count());
+    try testing.expectEqualStrings("me", args.get("build-arg:WHO").?);
+    _ = s.stop();
+    stopped = true;
+}
+
+test "redactCredentials: a URL's user and password masked as BuildKit's urlutil masks them, anything else as is" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_][2][]const u8{
+        .{ "https://user:pass@host.tld/path.git", "https://xxxxx:xxxxx@host.tld/path.git" },
+        .{ "https://token@host.tld/path.git", "https://xxxxx@host.tld/path.git" },
+        .{ "https://:pass@host.tld/p", "https://:xxxxx@host.tld/p" },
+        .{ "https://host.tld/a@b", "https://host.tld/a@b" },
+        .{ "https://github.com/o/r.git", "https://github.com/o/r.git" },
+        .{ "git@github.com:o/r.git", "git@github.com:o/r.git" },
+    };
+    for (cases) |c| try testing.expectEqualStrings(c[1], try redactCredentials(a, c[0]));
 }
 
 /// A request to the API on a connection of its own, its whole answer once the server closes it.

@@ -367,7 +367,8 @@ default builder uses buildx's `docker` driver: it talks to the daemon's socket, 
      statuses, logs) until the build ends.
    - `Control/Solve`: the ref, the session, **no frontend** (`Frontend: ""`), the frontend
      attributes (`filename`, `build-arg:NAME`, `label:NAME`, `target`, `platform`,
-     `image-resolve-mode`, `attest:provenance`), and the exporters: type `moby` with `name`
+     `image-resolve-mode`, `attest:provenance`, and buildx's git metadata `vcs:source`,
+     `vcs:revision` and `vcs:localdir:<local>`), and the exporters: type `moby` with `name`
      (comma-separated tags) and, for `--push`, `push=true`. Its answer comes when the build and
      export end: `containerimage.digest`, `containerimage.descriptor` (base64 JSON) and
      `image.name`, from which buildx writes `--iidfile` and `--metadata-file`. A failure is a gRPC
@@ -530,7 +531,10 @@ session without its uuid header gets a 400.
   build's id and times. On the docker-container driver, the builder's provenance environment
   (`/etc/buildkit/provenance.d/*.json`: buildx writes `github_actions_context.json` there in a
   GitHub Actions job, the event, actor, repository and run) is in `invocation.environment`
-  beside the platform, as BuildKit adds it. Build args appear in it, as they do in Docker's; a secret's value never
+  beside the platform, as BuildKit adds it. buildx's git metadata (the `vcs:*` options: the
+  remote, its credentials masked, the commit and each local's directory in the work tree) is in
+  `metadata`'s `https://mobyproject.org/buildkit@v1#metadata` `vcs`, in either mode, as BuildKit
+  writes it, and not among the args. Build args appear in it, as they do in Docker's; a secret's value never
   does (`mode=max` lists the secrets' ids, as Docker's does). A test compares it, field for
   field, with the real daemon's for the same build
   (`testdata/buildkit/provenance-docker-29.1.3.json`).
