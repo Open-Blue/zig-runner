@@ -196,6 +196,96 @@ pub const Subnet = struct {
     }
 };
 
+/// A job's services' network (#901): each service has a network namespace of its own, joined to
+/// the job's by a veth pair, as a container on Docker's bridge is to the job's. So a step's
+/// connection to a service, by its name, or on `localhost` through the port relay
+/// (`forward.zig`), comes from the job's end of the pair, never from the service's own loopback,
+/// which stays the service's alone (its health check's, its init's). Service `n` has the `/30`
+/// at `4n` of this range: the job's end (`zs<n>`) is its first address, the service's (`eth0`
+/// there) its second. Link-local, so it shadows nothing a job reaches (the jobs' rules block the
+/// range beyond the host); it never leaves the job's namespace, where the services' traffic out
+/// is masqueraded as the job's (`nft.servicesRules`).
+pub const services_subnet: Subnet = .{ .base = .{ 169, 254, 42, 0 }, .prefix = 24 };
+/// A job's services beyond this have no address in `services_subnet`.
+pub const max_services = 64;
+/// The job's end of a service's veth pair: `zs<n>` (`serviceLink`).
+pub const service_link_prefix = "zs";
+
+/// Service `n`'s address, which its name stands for in the job's hosts file.
+pub fn serviceAddress(n: u32) [4]u8 {
+    std.debug.assert(n < max_services);
+    return Subnet.bytes(services_subnet.int() + 4 * n + 2);
+}
+
+/// The job's end of service `n`'s pair: the service's default route, and where a step's
+/// connection to it comes from.
+pub fn serviceGateway(n: u32) [4]u8 {
+    std.debug.assert(n < max_services);
+    return Subnet.bytes(services_subnet.int() + 4 * n + 1);
+}
+
+pub fn serviceLink(buf: *[16]u8, n: u32) []const u8 {
+    // `zs` and a u32 fit: the empty name, which no link has, is never returned.
+    return std.fmt.bufPrint(buf, service_link_prefix ++ "{d}", .{n}) catch buf[0..0];
+}
+
+/// Service `n`'s own network namespace, made by its helper (`sandbox.zig`), which is in the job's
+/// network namespace with the capabilities to change it (as the host's root, or as the root of a
+/// rootless job's own user namespace): the job's namespace forwarding, with its services' rules
+/// (`nft.servicesRules`); then a new namespace for the helper, with `lo` up as the job's is
+/// (`upLoopback`), what the job's namespace allows a step (`ports below 1024`, ping) and no IPv6
+/// but its loopback's; and the pair between the two, addressed, with the service's default route
+/// through the job's end. The namespace goes with the service's last process, and the pair with
+/// it. On failure, what failed.
+pub fn serviceUp(arena: Allocator, n: u32) ?[]const u8 {
+    if (n >= max_services) return "give the service an address (too many services)";
+    var job = Socket.open() catch return "open rtnetlink in the job's namespace";
+    defer job.close();
+    if (!writeSysctl(arena, "/proc/sys/net/ipv4/ip_forward", "1")) return "turn on forwarding in the job's namespace";
+    if (nft.servicesRules(services_subnet)) |why|
+        return std.fmt.allocPrint(arena, "make the services' rules in the job's namespace: {s}", .{why}) catch "make the services' rules";
+    // The job's ping range, for the service's: all ids on a root runner's job, the range its user
+    // namespace maps on a rootless one's, where no more can be written.
+    var ping_buf: [64]u8 = undefined;
+    const ping = readSmall("/proc/sys/net/ipv4/ping_group_range", &ping_buf) orelse return "read the job's ping range";
+    const job_open = linux.open("/proc/self/ns/net", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(job_open) != .SUCCESS) return "open the job's network namespace";
+    const job_ns = std.math.lossyCast(linux.fd_t, job_open);
+    defer _ = linux.close(job_ns);
+    if (linux.errno(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return "unshare(net) for the service";
+    var svc = Socket.open() catch return "open rtnetlink in the service's namespace";
+    defer svc.close();
+    const sysctls = [_][2][]const u8{
+        .{ "/proc/sys/net/ipv4/ip_unprivileged_port_start", "0" },
+        .{ "/proc/sys/net/ipv4/ping_group_range", ping },
+        .{ "/proc/sys/net/ipv6/conf/default/disable_ipv6", "1" },
+    };
+    for (sysctls) |kv| if (!writeSysctl(arena, kv[0], kv[1]))
+        return std.fmt.allocPrint(arena, "set {s} in the service's namespace", .{kv[0]}) catch "set a sysctl";
+    const svc_open = linux.open("/proc/self/ns/net", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(svc_open) != .SUCCESS) return "open the service's network namespace";
+    const svc_ns = std.math.lossyCast(linux.fd_t, svc_open);
+    defer _ = linux.close(svc_ns);
+    job.addServiceVeth(n, svc_ns) catch return "make the service's veth pair";
+    // The job's end has no IPv6, as the job's `eth0` has none: a sysctl of the job's namespace.
+    var buf: [16]u8 = undefined;
+    const link = serviceLink(&buf, n);
+    const v6 = std.fmt.allocPrint(arena, "/proc/sys/net/ipv6/conf/{s}/disable_ipv6", .{link}) catch return "a path";
+    if (linux.errno(linux.setns(job_ns, linux.CLONE.NEWNET)) != .SUCCESS) return "enter the job's namespace";
+    const wrote = writeSysctl(arena, v6, "1");
+    if (linux.errno(linux.setns(svc_ns, linux.CLONE.NEWNET)) != .SUCCESS) return "go back to the service's namespace";
+    if (!wrote) return "turn IPv6 off on the service's link";
+    const j = job.index(link) orelse return "find the service's link";
+    job.addAddress(j, serviceGateway(n), 30) catch return "address the job's end of the service's link";
+    job.up(j) catch return "bring the job's end of the service's link up";
+    svc.upLoopback() catch return "bring the service's lo up";
+    const eth = svc.index("eth0") orelse return "find the service's eth0";
+    svc.addAddress(eth, serviceAddress(n), 30) catch return "address the service's eth0";
+    svc.up(eth) catch return "bring the service's eth0 up";
+    svc.defaultRoute(serviceGateway(n)) catch return "route the service's traffic through the job";
+    return null;
+}
+
 /// The host's end of slot `n`'s veth pair; the job's end is named `eth0` inside its namespace.
 pub fn hostLink(buf: *[16]u8, slot: u32) []const u8 {
     return std.fmt.bufPrint(buf, "zrh{d}", .{slot}) catch unreachable;
@@ -335,6 +425,17 @@ fn sysctlIs(arena: Allocator, path: []const u8, value: []const u8) bool {
     const n = linux.read(f, &buf, buf.len);
     if (linux.errno(n) != .SUCCESS) return false;
     return std.mem.eql(u8, std.mem.trim(u8, buf[0..n], " \n"), value);
+}
+
+/// A small /proc file's text, its trailing newline dropped; null when it cannot be read.
+fn readSmall(path: [*:0]const u8, buf: []u8) ?[]const u8 {
+    const fd = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd) != .SUCCESS) return null;
+    const f: linux.fd_t = std.math.cast(linux.fd_t, fd) orelse return null;
+    defer _ = linux.close(f);
+    const n = linux.read(f, buf.ptr, buf.len);
+    if (linux.errno(n) != .SUCCESS) return null;
+    return std.mem.trim(u8, buf[0..n], " \n");
 }
 
 /// Writes a sysctl; true when it took, or when the kernel has no such file under an IPv6 that is
@@ -592,10 +693,34 @@ pub const Socket = struct {
         const eth = s.index("eth0") orelse return error.NoVeth;
         try s.addAddress(eth, subnet.jobAddress(slot), subnet.prefix);
         try s.up(eth);
+        try s.defaultRoute(subnet.gateway());
+    }
+
+    /// The default route, through `gw`.
+    fn defaultRoute(s: *Socket, gw: [4]u8) !void {
         var m: Message = .init(.RTM_NEWROUTE, linux.NLM_F_CREATE | linux.NLM_F_EXCL);
         m.put(RtMsg, .{});
-        const gw = subnet.gateway();
         m.attrBytes(rta_gateway, &gw);
+        try expect(s.request(&m), false);
+    }
+
+    /// Service `n`'s veth pair (`serviceUp`): `zs<n>` in the socket's namespace (the job's), its
+    /// peer `eth0` made in the namespace `netns` (a file descriptor, the service's), both down.
+    fn addServiceVeth(s: *Socket, n: u32, netns: linux.fd_t) !void {
+        var buf: [16]u8 = undefined;
+        var m: Message = .init(.RTM_NEWLINK, linux.NLM_F_CREATE | linux.NLM_F_EXCL);
+        m.ifinfo(0, 0);
+        m.attrString(ifla_ifname, serviceLink(&buf, n));
+        const info = m.begin(ifla_linkinfo);
+        m.attrString(ifla_info_kind, "veth");
+        const data = m.begin(ifla_info_data);
+        const peer = m.begin(veth_info_peer);
+        m.ifinfo(0, 0);
+        m.attrString(ifla_ifname, "eth0");
+        m.attrU32(ifla_net_ns_fd, std.math.cast(u32, netns) orelse return error.Netlink);
+        m.end(peer);
+        m.end(data);
+        m.end(info);
         try expect(s.request(&m), false);
     }
 
@@ -1264,6 +1389,20 @@ test "slots' addresses and links" {
     try std.testing.expectEqual([4]u8{ 192, 168, 65, 251 }, small.jobAddress(max_slots - 1));
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("zrh7", hostLink(&buf, 7));
+}
+
+test "services' addresses: a /30 each in the link-local range, the job's end first, none on the loopback" {
+    try std.testing.expectEqual([4]u8{ 169, 254, 42, 1 }, serviceGateway(0));
+    try std.testing.expectEqual([4]u8{ 169, 254, 42, 2 }, serviceAddress(0));
+    try std.testing.expectEqual([4]u8{ 169, 254, 42, 6 }, serviceAddress(1));
+    try std.testing.expectEqual([4]u8{ 169, 254, 42, 253 }, serviceGateway(max_services - 1));
+    try std.testing.expectEqual([4]u8{ 169, 254, 42, 254 }, serviceAddress(max_services - 1));
+    // Never a job's or a host's: in the range the jobs' rules keep a job from beyond the host.
+    var blocked = false;
+    for (lan_blocked) |p| blocked = blocked or p.contains(serviceAddress(0));
+    try std.testing.expect(blocked);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("zs3", serviceLink(&buf, 3));
 }
 
 test "the jobs' subnet: what parses, and a clash with the host's routes" {

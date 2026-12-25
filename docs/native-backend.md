@@ -704,9 +704,18 @@ in "Set up job".
   As in Docker, no `no_new_privs` on a root runner unless `--security-opt no-new-privileges` asks
   for it (below). Its first process is PID 1: the image's entrypoint and command, env, `USER`
   and working directory, then `env:`.
-- **The job's network is shared**: a step reaches a service by name (a hosts file bound into every
-  step and service) and on `localhost` at each published port. A port published under another
-  number is relayed by `native/forward.zig`, which runs as the job's `nobody`.
+- **A network of its own, joined to the job's** (#901), as a container on Docker's bridge: each
+  service has a network namespace of its own, made by its helper (`net.serviceUp`), with a veth
+  pair to the job's (`zs<n>` there, service `n`'s `/30` of 169.254.42.0/24). A step reaches a
+  service by name (a hosts file bound into every step and service names each service's address)
+  and on `localhost` at each published port, `5432` and `15432:5432` alike, relayed by
+  `native/forward.zig` to the service's address as the job's `nobody`. Either way the service sees
+  the job's address, never its own loopback, which stays its own (its health check's, its init's):
+  an image that trusts its loopback (postgres's `host all all 127.0.0.1/32 trust`) asks a step for
+  its password, as on GitHub. Services reach each other by name, and the internet as the job, its
+  rules and all (the job's namespace forwards their traffic and masquerades it,
+  `nft.servicesRules`); nothing from beyond the job reaches one. A port a service listens on but
+  does not publish is reached by its name, not on `localhost`, as on GitHub.
 - **Ready** when its health check passes (`--health-*` options, or the image's `HEALTHCHECK`), run
   inside the service as Docker runs it: the first check one interval after the start (the start
   interval during a start period, whose failures do not count), each given its timeout,
@@ -735,8 +744,8 @@ in "Set up job".
   service starts, failing "Initialize containers".
 - **Volumes**: an anonymous one (`- /var/lib/postgresql/data`) is a directory of the service's own
   overlay, gone with the job as the service is. A named volume or a path of the host is refused.
-- **One port space per job**: services and steps share the job's loopback, so two services on one
-  port cannot both run. On GitHub each container has its own.
+- **One port space per service**: each has its own, as on GitHub; two services published on one
+  host port are not, as on GitHub, where the second fails to bind (here the first one's gets it).
 
 #### Services: setuid and no_new_privs
 

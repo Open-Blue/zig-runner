@@ -29,7 +29,7 @@ pub const Ready = struct {
     /// `ready` or `unhealthy <why>`, written once.
     status: []const u8,
     health: ?Health = null,
-    /// Without a health check: the ports that must accept a connection on the job's loopback.
+    /// Without a health check: the ports that must accept a connection on the service's own loopback.
     ports: []const u16 = &.{},
     ports_timeout_ms: u32 = default_ports_timeout_ms,
 };

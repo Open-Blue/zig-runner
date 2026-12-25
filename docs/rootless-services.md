@@ -74,9 +74,9 @@ job's root has `CAP_NET_ADMIN` over it and nothing on the host's. In it the help
 lets the job bind any port and ping (`ip_unprivileged_port_start=0`, `ping_group_range`, as
 `net.upMain` does on a root runner, since the steps' namespace does not own this one) and makes the
 egress rules below. Steps, services and the relay join it (`setns`, into the user namespace and
-then the network), so they share one loopback exactly as on a root runner: services by name
-through the job's hosts file, published ports through the relay, and two jobs' services on the
-same port do not clash.
+then the network); each service then makes a namespace of its own joined to it, as on a root
+runner (#901, `net.serviceUp`): services by name through the job's hosts file, published ports
+through the relay, and two jobs' services on the same port do not clash.
 
 Steps also need the internet (checkout, apt, npm, an action's download). Without root there is no
 veth and no NAT: something in the host's namespace must make the job's connections for it. The
@@ -104,11 +104,12 @@ when `/etc/resolv.conf` names only its stub), reached through slirp4netns like a
 address, so slirp4netns's own DNS forwarder (10.0.2.3) is not used.
 
 What slirp4netns makes for the job comes from the host's namespace, as the runner's user. So the
-helper's rules in the job's namespace (an `ip zig_runner` table, `output` hook, made over
+helper's rules in the job's namespace (an `ip zig_runner` table, `output` and `forward` hooks, the
+latter for its services' traffic, made over
 nftables netlink as `nft.zig` makes the root runner's) hold the job to what a root runner's job
 reaches:
 
-- the job's own loopback, and DNS to its nameservers;
+- the job's own loopback and its services' links (`zs<n>`), and DNS to its nameservers;
 - the prefixes the operator allows (`RUNNER_NATIVE_EGRESS_ALLOW`), as on a root runner;
 - nothing in the private ranges around the host (`net.lan_blocked`: 10/8, which holds slirp's
   10.0.2.2 and 10.0.2.3, 172.16/12, 192.168/16, 100.64/10, link-local and Azure's wire server), and

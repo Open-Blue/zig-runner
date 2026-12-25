@@ -1685,10 +1685,10 @@ fn resolvPaths(cfg: *const Config) []const []const u8 {
 }
 
 /// The job's services by name, for its steps and its services: a hosts file of the job's (the
-/// host's, as steps get it, and a line naming the loopback, `services.hostsLine`) bound in place
-/// of the host's, read-only.
-pub fn serviceHosts(b: *Backend, names: []const []const u8) !void {
-    try b.writeHosts(try services.hostsLine(b.arena, names));
+/// host's, as steps get it, and a line for each service's address, `services.hostsLine`) bound in
+/// place of the host's, read-only. `own`: the services have networks of their own.
+pub fn serviceHosts(b: *Backend, names: []const []const u8, own: bool) !void {
+    try b.writeHosts(try services.hostsLine(b.arena, names, own));
 }
 
 /// The job's hosts file: the host's, `hosts_extra` (the container's `--add-host`s) and `line`

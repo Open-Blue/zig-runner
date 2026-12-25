@@ -1,9 +1,10 @@
 //! A native job's published service ports (docs/native-backend.md, P6): `ports: ['15432:5432']`
 //! makes `localhost:15432` in the job's steps reach the service's 5432, as a job on GitHub's
-//! runner reaches a container's published port. The steps and the services share the job's
-//! network namespace, so a port published as itself (`5432:5432`, `6379`) needs nothing: the
-//! service listens on the job's loopback already. Only a port published under another number
-//! needs this, a small TCP relay of the runner's own in the job's namespace.
+//! runner reaches a container's published port, and `5432` its `localhost:5432`. Each service has
+//! a network namespace of its own (`net.serviceUp`), so this small TCP relay of the runner's own
+//! listens on the job's loopback and connects to the service's address (`Map.to`): the service
+//! sees the job's address, as a container sees Docker's proxy's (#901). A job whose services
+//! share its network relays only a port published under another number, to the loopback.
 //!
 //! It is a helper (`zig-runner native-forward`), as the job's network is made by one: a thread of
 //! the runner must not change its namespace. Its spec is one line of JSON on stdin, which then
@@ -57,6 +58,9 @@ pub const Spec = struct {
         address: [4]u8 = .{ 127, 0, 0, 1 },
         /// A published UDP port: datagrams relayed per client (`Assoc`).
         udp: bool = false,
+        /// A service's own address (`net.serviceAddress`), which its port is connected to over
+        /// IPv4; null for the job's loopback (127.0.0.1, then `::1`).
+        to: ?[4]u8 = null,
     };
 
     pub const GuardSpec = struct { subnet: [4]u8, prefix: u8 };
@@ -133,10 +137,10 @@ pub fn main(arena: Allocator) u8 {
             const what = sandbox.about(arena, "listen on 127.0.0.1 port", portText(arena, m.host));
             sandbox.fatal(what, @as(u32, 98));
         };
-        listeners.append(arena, .{ .fd = v4, .to = m.container }) catch sandbox.oom();
+        listeners.append(arena, .{ .fd = v4, .to = m.container, .addr = m.to }) catch sandbox.oom();
         // ::1 too, as Docker publishes it, where the namespace has IPv6.
         const v6 = listen(m.host, true) orelse continue;
-        listeners.append(arena, .{ .fd = v6, .to = m.container, .v6 = true }) catch sandbox.oom();
+        listeners.append(arena, .{ .fd = v6, .to = m.container, .addr = m.to, .v6 = true }) catch sandbox.oom();
     }
     if (spec.publish) joinNetns(arena, spec);
     ready.append(arena, '\n') catch sandbox.oom();
@@ -172,6 +176,8 @@ fn portText(arena: Allocator, port: u16) []const u8 {
 const Listener = struct {
     fd: linux.fd_t,
     to: u16,
+    /// `Spec.Map.to`.
+    addr: ?[4]u8 = null,
     udp: bool = false,
     /// Its peers are IPv6 (it is on `::1`).
     v6: bool = false,
@@ -525,6 +531,8 @@ const Conn = struct {
     /// That connect is to `::1` (IPv4's was refused).
     v6: bool = false,
     to: u16 = 0,
+    /// `Spec.Map.to`: with one, there is no `::1` to try.
+    addr: ?[4]u8 = null,
     /// When a byte last went either way (or it was accepted), `nowMs`.
     last: u64 = 0,
 
@@ -760,16 +768,38 @@ fn accept(conns: []Conn, l: Listener, guard: ?*Guard, now: u64, limits: Spec.Lim
         _ = linux.close(client);
         return;
     };
-    const up = dial(l.to, false) orelse dial(l.to, true) orelse {
+    const up = (if (l.addr) |a| dialAt(a, l.to) else dial(l.to, false) orelse dial(l.to, true)) orelse {
         _ = linux.close(client);
         return;
     };
-    s.* = .{ .used = true, .fds = .{ client, up.fd }, .connecting = !up.done, .v6 = up.v6, .to = l.to, .last = now };
+    s.* = .{ .used = true, .fds = .{ client, up.fd }, .connecting = !up.done, .v6 = up.v6, .to = l.to, .addr = l.addr, .last = now };
+}
+
+const Dialed = struct { fd: linux.fd_t, done: bool, v6: bool };
+
+/// A non-blocking connection to `port` at a service's own address (`Spec.Map.to`).
+fn dialAt(addr: [4]u8, port: u16) ?Dialed {
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd = std.math.cast(linux.fd_t, rc) orelse return null;
+    var sa: linux.sockaddr.in = .{
+        .port = std.mem.nativeToBig(u16, port),
+        // The bytes as they are, in network order.
+        .addr = std.mem.bytesToValue(u32, &addr),
+    };
+    switch (linux.errno(linux.connect(fd, asSockaddr(&sa), @sizeOf(linux.sockaddr.in)))) {
+        .SUCCESS => return .{ .fd = fd, .done = true, .v6 = false },
+        .INPROGRESS => return .{ .fd = fd, .done = false, .v6 = false },
+        else => {
+            _ = linux.close(fd);
+            return null;
+        },
+    }
 }
 
 /// A non-blocking connection to the service's `port` on the loopback (`::1` for `v6`): made
 /// (`done`), under way, or null when it was refused at once.
-fn dial(port: u16, v6: bool) ?struct { fd: linux.fd_t, done: bool, v6: bool } {
+fn dial(port: u16, v6: bool) ?Dialed {
     const family: u32 = if (v6) linux.AF.INET6 else linux.AF.INET;
     const rc = linux.socket(family, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
     if (linux.errno(rc) != .SUCCESS) return null;
@@ -806,10 +836,10 @@ fn step(c: *Conn, polled: []const linux.pollfd, now: u64, limits: Spec.Limits) b
             c.last = now;
             return true;
         }
-        // Refused on IPv4: the job's port may be on `::1` alone.
+        // Refused on IPv4: the job's port may be on `::1` alone (not a service's own address).
         _ = linux.close(c.fds[1]);
         c.fds[1] = -1;
-        if (c.v6) return false;
+        if (c.v6 or c.addr != null) return false;
         const up = dial(c.to, true) orelse return false;
         c.fds[1] = up.fd;
         c.connecting = !up.done;
