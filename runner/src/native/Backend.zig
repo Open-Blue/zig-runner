@@ -1311,10 +1311,10 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
         .seed_builds = cfg.seed_builds,
         .test_seed_script = cfg.test_seed_script,
         .test_exec = cfg.test_exec,
-        .stall = if (builtin.is_test and cfg.test_memory_dir.len > 0) .{
-            .dir = cfg.test_memory_dir,
-            .window = .{ .window_ms = cfg.cgroup.memory_stall_ms, .pct = cfg.cgroup.memory_stall_pct },
-        } else .{},
+        .stall = if (builtin.is_test and cfg.test_memory_dir.len > 0)
+            .init(cfg.test_memory_dir, cfg.cgroup.memory_stall_ms, cfg.cgroup.memory_stall_pct)
+        else
+            .{},
         .volume_seed_limit_ms = cfg.test_volume_seed_limit_ms orelse volumes.seed_limit_ms,
         .test_volume_seed = cfg.test_volume_seed,
         .images_dir = cfg.images,
@@ -1545,10 +1545,7 @@ fn jobCgroup(
                 return error.NoJobLimits;
             };
             b.job_cgroup = j;
-            b.stall = .{ .dir = j.dir, .window = .{
-                .window_ms = cfg.cgroup.memory_stall_ms,
-                .pct = cfg.cgroup.memory_stall_pct,
-            } };
+            b.stall = .init(j.dir, cfg.cgroup.memory_stall_ms, cfg.cgroup.memory_stall_pct);
             b.parent_ooms = j.usage(b.io).parent_ooms;
             // What holds is what the log says, and what a kill is put down to.
             b.limits.memory_total = j.all.memory;

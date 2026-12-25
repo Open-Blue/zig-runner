@@ -22,6 +22,21 @@
 //!
 //! The window is judged by sixteen samples across it (`slots`), so the share is the window's
 //! average, not one moment's, and a short stall inside a long healthy step never adds up to it.
+//!
+//! The jobs' shared total (`RUNNER_NATIVE_MEMORY_TOTAL_MB`, `memory.max` on the jobs' parent) is
+//! watched the same way, beside the job's own (#902): two gson jobs at 1.4 GB each, far under
+//! their own 3.5 GB, filled the jobs' 3.5 GB with the pre-warm's seed build beside them and made
+//! no progress for 40 minutes, the parent's `high` climbing and its PSI `full` at 58 %. The
+//! parent's `memory.events.local` is read, not its `memory.events`, which adds up its children's
+//! events: a job with swap slowed at its own lower `memory.high` is not the total being reached.
+//! Every job under the parent sees the same thrash, and one of them is to stop, chosen the same
+//! way by each without a word between them (they may be other runners' jobs): the youngest, the
+//! cgroup made last (`younger`). It has done the least work, so the least is lost; it is the one
+//! whose start the total had no room for; and the order cannot change while the jobs run, as
+//! "the most memory" can between two samples, which could stop two jobs or none. The next
+//! youngest waits a window more (one for each job younger than itself), so a youngest that cannot
+//! be stopped (between two steps, or an older runner's job) or whose end did not end the thrash
+//! is followed by the next, and each is judged on a window after the stop before it.
 
 const std = @import("std");
 const admission = @import("../admission.zig");
@@ -86,10 +101,20 @@ pub fn parseFullTotal(text: []const u8) ?u64 {
 /// The job's `memory.pressure` and `memory.events` under `dir`; null when either cannot be read
 /// (a kernel without PSI, or `psi=0`: nothing is ever stopped there).
 pub fn read(io: std.Io, dir: []const u8) ?Reading {
+    return readEvents(io, dir, "memory.events");
+}
+
+/// The jobs' parent's (`parent`): its PSI, and its own limit reached, from `memory.events.local`
+/// (`memory.events` there counts every job's own too).
+pub fn readTotal(io: std.Io, parent: []const u8) ?Reading {
+    return readEvents(io, parent, "memory.events.local");
+}
+
+fn readEvents(io: std.Io, dir: []const u8, events_name: []const u8) ?Reading {
     var buf: [512]u8 = undefined;
     const pressure = readIn(io, dir, "memory.pressure", &buf) orelse return null;
     const full_us = parseFullTotal(pressure) orelse return null;
-    const events = readIn(io, dir, "memory.events", &buf) orelse return null;
+    const events = readIn(io, dir, events_name, &buf) orelse return null;
     return .{
         .full_us = full_us,
         .limit_events = limitEvents(
@@ -111,6 +136,8 @@ fn readIn(io: std.Io, dir: []const u8, name: []const u8, buf: []u8) ?[]u8 {
 pub const Found = struct {
     window_ms: u64,
     pct: u64,
+    /// How long the stall has been found, sample after sample, before this one: 0 the first time.
+    held_ms: u64 = 0,
 };
 
 /// The samples of the running step's window, kept by the step watch's task alone.
@@ -124,6 +151,8 @@ pub const Window = struct {
     next: usize = 0,
     /// The step the samples are of: another starts a new window.
     step: u32 = 0,
+    /// When the stall under way was first found; null while none is.
+    found_ms: ?i64 = null,
 
     /// Sixteen intervals across the window.
     pub const slots = 17;
@@ -137,6 +166,7 @@ pub const Window = struct {
     fn reset(w: *Window) void {
         w.len = 0;
         w.next = 0;
+        w.found_ms = null;
     }
 
     /// Whether a sample of `step` is due at `now_ms` (any monotonic clock in ms). A new step
@@ -157,6 +187,16 @@ pub const Window = struct {
     /// the stall it completes, if any: over at least the window, a share of `full` at `pct` or
     /// more, with the job's limit reached across it and since the sample before.
     pub fn add(w: *Window, now_ms: i64, reading: ?Reading) ?Found {
+        const found = w.judge(now_ms, reading) orelse {
+            w.found_ms = null;
+            return null;
+        };
+        const since = w.found_ms orelse now_ms;
+        w.found_ms = since;
+        return .{ .window_ms = found.window_ms, .pct = found.pct, .held_ms = std.math.cast(u64, now_ms - since) orelse 0 };
+    }
+
+    fn judge(w: *Window, now_ms: i64, reading: ?Reading) ?Found {
         const r = reading orelse {
             w.reset();
             return null;
@@ -201,30 +241,126 @@ pub fn line(buf: []u8, limit: ?u64, peak: ?u64, f: Found) []const u8 {
     return w.buffered();
 }
 
-/// The job's watch: its cgroup's directory, once it has one, and the window over it.
+/// Where a job stands among the jobs sharing its parent (`younger`).
+pub const Rank = struct {
+    /// The jobs' cgroups under the parent, this one's included.
+    jobs: u32,
+    /// How many of them were made after this one.
+    younger: u32,
+};
+
+/// The job `dir`'s place among the cgroups beside it under `parent`, by when each was made: a
+/// cgroup's inode number is its cgroup id, which the kernel hands out in increasing order (64-bit
+/// since Linux 5.5), so a larger one was made later, and every runner on the parent reads the same
+/// order. Null when `dir` cannot be looked at.
+pub fn younger(io: std.Io, parent: []const u8, dir: []const u8) ?Rank {
+    const own = (std.Io.Dir.cwd().statFile(io, dir, .{}) catch return null).inode;
+    var d = std.Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return null;
+    defer d.close(io);
+    var rank: Rank = .{ .jobs = 0, .younger = 0 };
+    var it = d.iterate();
+    while (it.next(io) catch return null) |e| {
+        if (e.kind != .directory) continue;
+        const st = d.statFile(io, e.name, .{}) catch continue;
+        rank.jobs += 1;
+        if (st.inode > own) rank.younger += 1;
+    }
+    // Itself, if it was not listed (gone and made again between the two looks).
+    rank.jobs = @max(rank.jobs, rank.younger + 1);
+    return rank;
+}
+
+/// The step's error line for a stall at the jobs' shared total `limit` (bytes, the parent's
+/// `memory.max`), as `line` has it for the job's own: `rank` is the job's among them, `peak` its
+/// own memory peak (bytes) when known.
+pub fn totalLine(buf: []u8, limit: ?u64, peak: ?u64, rank: Rank, f: Found) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    w.writeAll("The jobs stalled at their shared memory limit (") catch return w.buffered();
+    if (limit) |l| {
+        if (l < 1 << 30)
+            w.print("{d} MB", .{l >> 20}) catch return w.buffered()
+        else
+            w.print("{f}", .{admission.gb(l >> 20)}) catch return w.buffered();
+    } else w.writeAll("max") catch return w.buffered();
+    w.print(", RUNNER_NATIVE_MEMORY_TOTAL_MB) for {d} s: their processes spent {d}% of that time " ++
+        "waiting for memory, with nothing killed, so this job's step was stopped", .{
+        (f.window_ms + f.held_ms) / 1000,
+        f.pct,
+    }) catch return w.buffered();
+    if (rank.younger == 0) {
+        w.print(": it is the youngest of the {d} jobs there, and the older ones go on.", .{rank.jobs}) catch
+            return w.buffered();
+    } else w.print(": {d} of the {d} jobs there {s} younger, and the youngest is stopped first, " ++
+        "each next one a window later while the stall goes on.", .{
+        rank.younger,
+        rank.jobs,
+        if (rank.younger == 1) "is" else "are",
+    }) catch return w.buffered();
+    if (peak) |p| w.print(" The job's memory peak was {d} MB.", .{p >> 20}) catch return w.buffered();
+    w.writeAll(" Give the jobs more memory (RUNNER_NATIVE_MEMORY_TOTAL_MB), or run fewer jobs " ++
+        "at once.") catch return w.buffered();
+    return w.buffered();
+}
+
+/// The job's watch: its cgroup's directory, once it has one, and the windows over it and over the
+/// jobs' shared total on its parent.
 pub const Stall = struct {
     /// The job's cgroup (`cgroup.Job.dir`): its limit is what is reached. Null: no cgroup, or
     /// none yet, and nothing is looked at.
     dir: ?[]const u8 = null,
     window: Window = .{},
+    /// Over the jobs' parent, the directory above `dir`: its `memory.max` is all jobs' total.
+    total: Window = .{},
+
+    /// Both windows of `window_ms` at `pct`, over the job's cgroup `dir` and its parent.
+    pub fn init(dir: []const u8, window_ms: u64, pct: u8) Stall {
+        return .{
+            .dir = dir,
+            .window = .{ .window_ms = window_ms, .pct = pct },
+            .total = .{ .window_ms = window_ms, .pct = pct },
+        };
+    }
 
     /// One look while step `step` runs, at `now_ms`: the line that says why the step is to be
     /// stopped, written to `buf`, or null while it is not stalled.
     pub fn check(s: *Stall, io: std.Io, step: u32, now_ms: i64, buf: []u8) ?[]const u8 {
         const dir = s.dir orelse return null;
-        if (!s.window.due(step, now_ms)) return null;
-        const found = s.window.add(now_ms, read(io, dir)) orelse return null;
-        const limit = admission.readCgroupBytes(io, dir, "memory.max");
-        const peak = admission.readCgroupBytes(io, dir, "memory.peak") orelse
-            admission.readCgroupBytes(io, dir, "memory.current");
-        logfmt.warn("step_memory_stall", "step={d} window_s={d} full_pct={d} peak_mb={d} limit_mb={d}", .{
+        if (s.window.due(step, now_ms)) if (s.window.add(now_ms, read(io, dir))) |found| {
+            const limit = admission.readCgroupBytes(io, dir, "memory.max");
+            const peak = peakOf(io, dir);
+            logfmt.warn("step_memory_stall", "step={d} window_s={d} full_pct={d} peak_mb={d} limit_mb={d}", .{
+                step,
+                found.window_ms / 1000,
+                found.pct,
+                (peak orelse 0) >> 20,
+                (limit orelse 0) >> 20,
+            });
+            return line(buf, limit, peak, found);
+        };
+        const parent = std.fs.path.dirname(dir) orelse return null;
+        if (!s.total.due(step, now_ms)) return null;
+        const found = s.total.add(now_ms, readTotal(io, parent)) orelse return null;
+        const rank = younger(io, parent, dir) orelse return null;
+        // A window more for each job younger than this one: theirs come first.
+        if (found.held_ms < @as(u64, rank.younger) * s.total.window_ms) return null;
+        const limit = admission.readCgroupBytes(io, parent, "memory.max");
+        const peak = peakOf(io, dir);
+        logfmt.warn("step_memory_stall_total", "step={d} window_s={d} full_pct={d} peak_mb={d} " ++
+            "total_mb={d} jobs={d} younger={d}", .{
             step,
-            found.window_ms / 1000,
+            (found.window_ms + found.held_ms) / 1000,
             found.pct,
             (peak orelse 0) >> 20,
             (limit orelse 0) >> 20,
+            rank.jobs,
+            rank.younger,
         });
-        return line(buf, limit, peak, found);
+        return totalLine(buf, limit, peak, rank, found);
+    }
+
+    fn peakOf(io: std.Io, dir: []const u8) ?u64 {
+        return admission.readCgroupBytes(io, dir, "memory.peak") orelse
+            admission.readCgroupBytes(io, dir, "memory.current");
     }
 };
 
@@ -310,6 +446,142 @@ test "memory stall: the limit is reached at memory.max, and at memory.high where
     try std.testing.expectEqual(@as(?u64, 3), limitEvents(events, null, null));
     // No `max` line: not a memory.events the watch can read.
     try std.testing.expectEqual(@as(?u64, null), limitEvents("high 4\n", null, max));
+}
+
+test "memory stall: a stall found sample after sample says how long it has held, and a break starts it again" {
+    const window_ms = 16_000;
+    var thrash: [Window.slots * 3]Reading = undefined;
+    for (&thrash, 0..) |*r, i| r.* = .{ .full_us = i * 900_000, .limit_events = i * 50 };
+    var w: Window = .{ .window_ms = window_ms, .pct = 50 };
+    // The first found holds for nothing yet; one window of samples later, for a window.
+    const first = feed(&w, 1, 0, thrash[0..Window.slots]) orelse return error.TestExpectedStall;
+    try std.testing.expectEqual(@as(u64, 0), first.held_ms);
+    const later = feed(&w, 1, 17_000, thrash[Window.slots .. Window.slots * 2 - 1]) orelse
+        return error.TestExpectedStall;
+    try std.testing.expectEqual(@as(u64, window_ms), later.held_ms);
+    // A sample short of the limit: not found, and the next one found starts from 0.
+    const at: i64 = 17_000 + window_ms;
+    const last = thrash[Window.slots * 2 - 2];
+    try std.testing.expectEqual(@as(?Found, null), w.add(at, .{ .full_us = last.full_us + 900_000, .limit_events = last.limit_events }));
+    const again = w.add(at + 1000, .{ .full_us = thrash[Window.slots * 2].full_us, .limit_events = 1 << 20 }) orelse
+        return error.TestExpectedStall;
+    try std.testing.expectEqual(@as(u64, 0), again.held_ms);
+}
+
+/// A fake cgroup `name` under `dir`: `full_us` of PSI `full`, `high` events in its
+/// `memory.events` (as `local` in `memory.events.local` too, for a parent), and `memory.max`
+/// `max` with `memory.high` at the reclaim point under it.
+fn fakeCgroup(dir: std.Io.Dir, name: []const u8, full_us: u64, high: u64, local: u64, max: u64) !void {
+    const io = std.testing.io;
+    var path_buf: [256]u8 = undefined;
+    var buf: [256]u8 = undefined;
+    try dir.writeFile(io, .{
+        .sub_path = try std.fmt.bufPrint(&path_buf, "{s}/memory.pressure", .{name}),
+        .data = try std.fmt.bufPrint(&buf, "some avg10=0.00 avg60=0.00 avg300=0.00 total={d}\n" ++
+            "full avg10=0.00 avg60=0.00 avg300=0.00 total={d}\n", .{ full_us, full_us }),
+    });
+    try dir.writeFile(io, .{
+        .sub_path = try std.fmt.bufPrint(&path_buf, "{s}/memory.events", .{name}),
+        .data = try std.fmt.bufPrint(&buf, "low 0\nhigh {d}\nmax 0\noom 0\noom_kill 0\n", .{high}),
+    });
+    try dir.writeFile(io, .{
+        .sub_path = try std.fmt.bufPrint(&path_buf, "{s}/memory.events.local", .{name}),
+        .data = try std.fmt.bufPrint(&buf, "low 0\nhigh {d}\nmax 0\noom 0\noom_kill 0\n", .{local}),
+    });
+    try dir.writeFile(io, .{
+        .sub_path = try std.fmt.bufPrint(&path_buf, "{s}/memory.max", .{name}),
+        .data = try std.fmt.bufPrint(&buf, "{d}\n", .{max}),
+    });
+    try dir.writeFile(io, .{
+        .sub_path = try std.fmt.bufPrint(&path_buf, "{s}/memory.high", .{name}),
+        .data = try std.fmt.bufPrint(&buf, "{d}\n", .{cgroup.reclaimHigh(max)}),
+    });
+}
+
+test "memory stall: a thrash at the jobs' shared total stops the youngest job first, the next a window later" {
+    const io = std.testing.io;
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // #902's: the jobs' 3.5 GB, each job's own 3.5 GB too, which neither comes near.
+    const total: u64 = 3758096384;
+    try tmp.dir.createDirPath(io, "jobs/a");
+    try tmp.dir.createDirPath(io, "jobs/b");
+    const parent = try tmp.dir.realPathFileAlloc(io, "jobs", arena);
+    const dirs = [2][]const u8{ try std.fmt.allocPrint(arena, "{s}/a", .{parent}), try std.fmt.allocPrint(arena, "{s}/b", .{parent}) };
+    // Which was made last is the kernel's order on a cgroup file system (its ids); here, the
+    // file system's inode numbers, read the same way.
+    const ino = [2]u64{
+        (try std.Io.Dir.cwd().statFile(io, dirs[0], .{})).inode,
+        (try std.Io.Dir.cwd().statFile(io, dirs[1], .{})).inode,
+    };
+    const young: usize = if (ino[1] > ino[0]) 1 else 0;
+    const old = 1 - young;
+    const ry = younger(io, parent, dirs[young]) orelse return error.TestUnexpectedResult;
+    const ro = younger(io, parent, dirs[old]) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Rank{ .jobs = 2, .younger = 0 }, ry);
+    try std.testing.expectEqual(Rank{ .jobs = 2, .younger = 1 }, ro);
+    try tmp.dir.writeFile(io, .{ .sub_path = "jobs/a/memory.peak", .data = "1463812096\n" });
+
+    const window_ms = 1600;
+    const every = window_ms / (Window.slots - 1);
+    for ([_]struct { local: bool, stops: bool }{ .{ .local = true, .stops = true }, .{ .local = false, .stops = false } }) |case| {
+        var stalls = [2]Stall{ .init(dirs[0], window_ms, 50), .init(dirs[1], window_ms, 50) };
+        var stopped: [2]?i64 = .{ null, null };
+        var lines: [2][512]u8 = undefined;
+        var lens: [2]usize = .{ 0, 0 };
+        var now: i64 = 0;
+        while (now <= 4 * window_ms) : (now += every) {
+            const ms: u64 = @abs(now);
+            // Each job busy, its own limit never reached; the parent stalled 60 % of the time,
+            // at its own limit all along (`local`), or only in what its children's events add
+            // up to: a job with swap slowed at its lower memory.high.
+            try fakeCgroup(tmp.dir, "jobs/a", ms * 10, 0, 0, total);
+            try fakeCgroup(tmp.dir, "jobs/b", ms * 10, if (case.local) 0 else ms, 0, total);
+            try fakeCgroup(tmp.dir, "jobs", ms * 600, ms, if (case.local) ms else 0, total);
+            for (&stalls, 0..) |*st, i| {
+                if (stopped[i] != null) continue;
+                const l = st.check(io, 1, now, &lines[i]) orelse continue;
+                stopped[i] = now;
+                lens[i] = l.len;
+            }
+        }
+        if (!case.stops) {
+            try std.testing.expectEqual([2]?i64{ null, null }, stopped);
+            continue;
+        }
+        // The youngest once the window was seen whole; the older a window after (the youngest's
+        // stop is the test's to make here, and the thrash went on).
+        try std.testing.expectEqual(@as(?i64, window_ms), stopped[young]);
+        try std.testing.expectEqual(@as(?i64, 2 * window_ms), stopped[old]);
+        const want_young = "The jobs stalled at their shared memory limit (3.5 GB, RUNNER_NATIVE_MEMORY_TOTAL_MB) " ++
+            "for 1 s: their processes spent 60% of that time waiting for memory, with nothing killed, so " ++
+            "this job's step was stopped: it is the youngest of the 2 jobs there, and the older ones go on.";
+        const want_old = "The jobs stalled at their shared memory limit (3.5 GB, RUNNER_NATIVE_MEMORY_TOTAL_MB) " ++
+            "for 3 s: their processes spent 60% of that time waiting for memory, with nothing killed, so " ++
+            "this job's step was stopped: 1 of the 2 jobs there is younger, and the youngest is stopped " ++
+            "first, each next one a window later while the stall goes on.";
+        const peak = " The job's memory peak was 1396 MB.";
+        const advice = " Give the jobs more memory (RUNNER_NATIVE_MEMORY_TOTAL_MB), or run fewer jobs at once.";
+        const got_young = lines[young][0..lens[young]];
+        const got_old = lines[old][0..lens[old]];
+        const peak_young = if (young == 0) peak else "";
+        const peak_old = if (old == 0) peak else "";
+        try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ want_young, peak_young, advice }), got_young);
+        try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ want_old, peak_old, advice }), got_old);
+    }
+}
+
+test "memory stall: the longest line for a stall at the shared total fits the step's" {
+    var buf: [512]u8 = undefined;
+    const l = totalLine(&buf, std.math.maxInt(u64), std.math.maxInt(u64), .{ .jobs = std.math.maxInt(u32), .younger = std.math.maxInt(u32) - 1 }, .{
+        .window_ms = std.math.maxInt(u64) / 2,
+        .held_ms = std.math.maxInt(u64) / 2,
+        .pct = 100,
+    });
+    try std.testing.expect(std.mem.endsWith(u8, l, "run fewer jobs at once."));
 }
 
 test "memory stall: settings that stop healthy jobs are unsafe, off is not" {

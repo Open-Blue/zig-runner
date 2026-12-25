@@ -596,6 +596,22 @@ setting and no host tuning (#367):
   process making progress keeps it there. 0 seconds turns it off; less than 30 s or 25 % stops
   builds that are only busy at their limit, which `--check` fails unless
   `--accept-unsafe=memory-stall` accepts it (the runner warns, and runs with it).
+- **Jobs stalled at their shared total are stopped too** (#902): jobs far under their own limits
+  can fill all jobs' `memory.max` on the parent together (`RUNNER_NATIVE_MEMORY_TOTAL_MB`), as two
+  gson builds of 1.4 GB each did with the pre-warm's seed build beside them, 40 minutes at 3.5 GB
+  with no output. Each job's watch samples the parent the same way, with the same settings: PSI's
+  `full` in its `memory.pressure`, and its own limit reached in `memory.events.local` (not
+  `memory.events`, which adds up the jobs' own events). One job is stopped, the youngest: the
+  cgroup made last, by its cgroup id, which the kernel hands out in increasing order, so every
+  runner on the parent picks the same one with nothing said between them. It has done the least
+  work, it is the start the total had no room for, and the order cannot change between two
+  samples as "the job using the most" can. Each older job waits a window more for each job younger
+  than itself, so a youngest that cannot be stopped, or whose stop did not end the thrash, is
+  followed by the next, judged on a window after the stop before it. The step fails with 137:
+  "The jobs stalled at their shared memory limit (3.5 GB, RUNNER_NATIVE_MEMORY_TOTAL_MB) for 120
+  s: their processes spent 57% of that time waiting for memory, with nothing killed, so this job's
+  step was stopped: it is the youngest of the 2 jobs there, and the older ones go on. ..." The
+  journal gets `kind=step_memory_stall_total`.
 - **Job processes die before the runner**: each step's helper sets `oom_score_adj` 500, as GitHub's
   runner does (`PIPELINE_JOB_OOMSCOREADJ` may raise it, never lower it).
 - **Several runners** sharing a parent ask for the same numbers. One with other settings only
