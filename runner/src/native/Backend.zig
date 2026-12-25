@@ -8805,8 +8805,37 @@ test "root runner: a job's localhost is the one a server listens on and a client
     const r = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
     if (!r.res.succeeded) std.debug.print("{s}\n", .{r.text});
     try std.testing.expect(r.res.succeeded);
-    // And the job's eth0 still has no IPv6: nothing of it reaches the host past the IPv4 rules.
-    try expectLines(r.text, &.{ "eth0 disable_ipv6=1", "listening on ::1", "connected to ::1" });
+    // And the job's eth0 still has no IPv6: nothing of it reaches the host past the IPv4 rules. The
+    // job's hosts file is the host's: `::1` is first when it names `localhost` (Ubuntu's base-files,
+    // GitHub's images), and a host whose `localhost` is `127.0.0.1` alone gives both ends that.
+    const hosts = std.Io.Dir.cwd().readFileAlloc(io, "/etc/hosts", arena, .limited(1 << 20)) catch "";
+    const addr = if (hostsNameLoopback6(hosts, "localhost")) "::1" else "127.0.0.1";
+    try expectLines(r.text, &.{
+        "eth0 disable_ipv6=1",
+        try std.fmt.allocPrint(arena, "listening on {s}", .{addr}),
+        try std.fmt.allocPrint(arena, "connected to {s}", .{addr}),
+    });
+}
+
+/// Whether a hosts file gives `name` to `::1`.
+fn hostsNameLoopback6(hosts: []const u8, name: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, hosts, '\n');
+    while (lines.next()) |line| {
+        const text = line[0 .. std.mem.indexOfScalar(u8, line, '#') orelse line.len];
+        var fields = std.mem.tokenizeAny(u8, text, " \t\r");
+        const addr = fields.next() orelse continue;
+        if (!std.mem.eql(u8, addr, "::1")) continue;
+        while (fields.next()) |n| if (std.mem.eql(u8, n, name)) return true;
+    }
+    return false;
+}
+
+test "a hosts file gives localhost to ::1 only when a ::1 line names it" {
+    try std.testing.expect(hostsNameLoopback6("127.0.0.1 localhost\n::1\tlocalhost ip6-localhost\n", "localhost"));
+    // Debian's and cloud images' default.
+    try std.testing.expect(!hostsNameLoopback6("127.0.0.1 localhost\n::1     ip6-localhost ip6-loopback\n", "localhost"));
+    try std.testing.expect(!hostsNameLoopback6("# ::1 localhost\n::1 ip6-localhost # localhost\n", "localhost"));
+    try std.testing.expect(!hostsNameLoopback6("", "localhost"));
 }
 
 test "root runner: a job's source address pin is on the host while it runs, and gone after (#603)" {
