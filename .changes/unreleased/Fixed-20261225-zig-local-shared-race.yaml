@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'Native jobs that share Zig''s local cache no longer lose their own build outputs when another job starts a new generation of it: past `RUNNER_ZIG_LOCAL_CACHE_MAX_MB`, a job''s set-up moved the cache''s `current` link to a new, empty generation, and a job in the middle of `zig build test` then found the test binary it had just built missing (`FileNotFound`, at 12 or more concurrent jobs, #908). Each job now sees the generation that was current when it started, for its whole run, and an old generation is removed only once no job is using it.'
+time: 2026-12-25T13:00:00.000000-05:00

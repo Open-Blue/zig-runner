@@ -2734,7 +2734,10 @@ fn setUpCaches(b: *Backend, ev: *Evaluator, plan: anytype) !void {
         if (b.seed_layers.items.len > 0) b.seedBuiltin(v, plan.as_runner);
         b.binds = try std.mem.concat(arena, sandbox.Spec.Bind, &.{ b.binds, &.{v} });
     }
-    if (b.cache_plan.zig_local_roll != null) b.rollZigLocal(plan.as_runner);
+    if (b.cache_plan.zig_local_roll) |dir| {
+        b.rollZigLocal(dir, plan.as_runner);
+        try b.pinZigLocal(dir, plan.as_runner);
+    }
     if (b.caches.tool_trees) {
         try b.checkToolTrees();
         // The Zig versions a `repo` job's tool cache holds join the seeds of the jobs after it
@@ -2948,18 +2951,26 @@ fn seedBuiltin(b: *Backend, volume: sandbox.Spec.Bind, as_runner: bool) void {
         logfmt.warn("zig_builtin_volume_not_filled", "exit={d} failure={f} output={f}", .{ ended.code, logfmt.q(ended.failure), logfmt.q(out.tail()) });
 }
 
-/// `set_up.zig_local_roll_script` on the job's Zig local-cache volume, as root, in a sandbox
-/// whose layer is dropped. Nothing of it fails the job: a cache that did not roll is only bigger.
-fn rollZigLocal(b: *Backend, as_runner: bool) void {
+/// `set_up.zig_local_roll_script` on the job's Zig local-cache volume `dir`, as root, in a
+/// sandbox whose layer is dropped, with the generations no job holds locked for it to remove
+/// (`volumes.ZigLocal.unheldGenerations`). Nothing of it fails the job: a cache that did not roll
+/// is only bigger.
+fn rollZigLocal(b: *Backend, dir: []const u8, as_runner: bool) void {
     const arena = b.arena;
+    var unheld = volumes.ZigLocal.unheldGenerations(arena, b.io, dir) catch |e| {
+        logfmt.warn("zig_local_cache_not_rolled", "err={t}", .{e});
+        return;
+    };
+    defer unheld.release(arena, b.io);
     // A nonce for the script's temporary link.
     var raw: [8]u8 = undefined;
     b.io.random(&raw);
-    const script = std.fmt.allocPrint(arena, "set -- {s} {d} '{s}' {s}\n{s}", .{
+    const script = std.fmt.allocPrint(arena, "set -- {s} {d} '{s}' {s} '{s}'\n{s}", .{
         set_up.zigLocalCacheDir(as_runner),
         @as(u64, b.caches.zig_local_cache_max_mb) * 1024,
         if (as_runner) "1001:1001" else "",
         &std.fmt.bytesToHex(raw, .lower),
+        unheld.words(arena) catch return,
         set_up.zig_local_roll_script,
     }) catch return;
     var out: Captured = .{ .arena = arena };
@@ -2975,6 +2986,35 @@ fn rollZigLocal(b: *Backend, as_runner: bool) void {
     b.dropLastLayer();
     if (ended.failure.len > 0 or ended.code != 0)
         logfmt.warn("zig_local_cache_not_rolled", "exit={d} failure={f} output={f}", .{ ended.code, logfmt.q(ended.failure), logfmt.q(out.tail()) });
+}
+
+/// The steps' view of Zig's local cache volume `dir`: the generation now current, held for the
+/// job (`volumes.ZigLocal.hold`) and bound at ZIG_LOCAL_CACHE_DIR itself, in place of the
+/// volume's root. A roll by another job moves the volume's `current` link, never this bind, and
+/// removes no generation a job holds (#908). When no generation can be held (the roll did not
+/// make one), the job's Zig local cache is its own, in its layers.
+fn pinZigLocal(b: *Backend, dir: []const u8, as_runner: bool) !void {
+    const arena = b.arena;
+    const at = set_up.zigLocalCacheEnv(as_runner, b.caches.zig_local_cache_max_mb);
+    const i = for (b.binds, 0..) |bd, i| {
+        if (bd.volume and std.mem.eql(u8, bd.host, dir)) break i;
+    } else return;
+    // `current` moves only forward, and a generation goes only once it is not current: a hold
+    // that finds its generation going looks at the link again.
+    const held = for (0..8) |_| {
+        const n = volumes.ZigLocal.current(dir) orelse continue;
+        const got = volumes.ZigLocal.hold(arena, b.io, dir, b.binds[i].volume_root, n) catch null;
+        if (got) |v| break v;
+    } else {
+        logfmt.warn("zig_local_cache_not_held", "path={f}", .{logfmt.q(dir)});
+        b.binds = try volumes.without(arena, b.binds, dir);
+        return;
+    };
+    try b.cache_plan.held.append(arena, held);
+    const binds = try arena.dupe(sandbox.Spec.Bind, b.binds);
+    binds[i].host = held.dir;
+    binds[i].at = at;
+    b.binds = binds;
 }
 
 /// The cargo target directories the job's slot of the cache holds (`volumes.cargoSlot`), moved
@@ -12718,15 +12758,32 @@ test "native cache volumes: kept between jobs, apart by scope, Zig's local cache
     cfg.test_seed_script = "exit 1";
     const read = testStep("cat /root/.npm/marker # npm\ncat /root/.cache/zig/p/t # zig\n" ++
         "test -e /root/.cache/zig/o/mine && echo leaked || echo global-cache-own\n" ++
-        "readlink /root/.cache/zig-local/current");
+        // Its generation itself, not the volume's link, which another job's roll moves (#908).
+        "test -L /root/.cache/zig-local/current && echo link || echo generation\n" ++
+        "test -e /root/.cache/zig-local/current/big && echo old || echo new-generation\n" ++
+        "echo second > /root/.cache/zig-local/current/mark");
     const second = try runCachedJob(arena, cfg, testJob(&.{read}), caches, .{});
     try expectLines(second.text, &.{
         "from-the-first",
         "tarball",
         "global-cache-own",
-        "gen-1",
+        "stdout] generation",
+        "stdout] new-generation",
         "Zig global cache seeded from Zig 0.0.1",
     });
+    const zig_local = try std.fmt.allocPrint(arena, "{s}/volumes/o/r/repo/zig-local", .{cfg.store});
+    try std.testing.expectEqualStrings("second\n", try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        try std.fmt.allocPrint(arena, "{s}/gen-1/mark", .{zig_local}),
+        arena,
+        .limited(64),
+    ));
+    // The first generation, which no job holds now, goes with the next job's set-up.
+    const gen0 = try std.fmt.allocPrint(arena, "{s}/gen-0", .{zig_local});
+    try std.Io.Dir.cwd().access(io, gen0, .{});
+    _ = try runCachedJob(arena, cfg, testJob(&.{testStep("cat /root/.cache/zig-local/current/mark")}), caches, .{});
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, gen0, .{}));
+    try std.Io.Dir.cwd().access(io, try std.fmt.allocPrint(arena, "{s}/gen-1/mark", .{zig_local}), .{});
 
     // A job the runner does not trust with the repository's caches (a fork's pull request) has
     // its own, empty, and no shared Zig local cache.
@@ -12741,6 +12798,81 @@ test "native cache volumes: kept between jobs, apart by scope, Zig's local cache
         "Zig local cache: this job's own (not kept between untrusted jobs)",
     });
     try std.testing.expect(std.mem.indexOf(u8, third.text, "stdout] leaked") == null);
+}
+
+/// A job that builds a "test binary" in Zig's local cache, waits there for `go` (put in every
+/// generation by the test, once another job has set up), and then runs what it built, as
+/// `zig build test` hands `test_shards` its test binary by its path under `current` (#908).
+const ZigLocalBuilder = struct {
+    cfg: Config,
+    caches: volumes.Options,
+    text: []const u8 = "",
+
+    const script = "mkdir -p $ZIG_LOCAL_CACHE_DIR/o/h\n" ++
+        "{ echo '#!/bin/sh'; echo 'echo ran-own-build'; head -c 2000000 /dev/zero | tr '\\0' '#'; } " ++
+        "> $ZIG_LOCAL_CACHE_DIR/o/h/test\n" ++
+        "chmod +x $ZIG_LOCAL_CACHE_DIR/o/h/test\n" ++
+        "i=0; until [ -e $ZIG_LOCAL_CACHE_DIR/o/h/go ]; do\n" ++
+        "  i=$((i + 1)); [ $i -lt 1200 ] || { echo no-go; break; }; sleep 0.1\n" ++
+        "done\n" ++
+        "$ZIG_LOCAL_CACHE_DIR/o/h/test || echo own-build-gone";
+
+    fn run(self: *ZigLocalBuilder) void {
+        var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer a.deinit();
+        const r = runCachedJob(a.allocator(), self.cfg, testJob(&.{testStep(script)}), self.caches, .{}) catch return;
+        self.text = std.testing.allocator.dupe(u8, r.text) catch "";
+    }
+};
+
+test "native cache volumes: another job's set-up never takes Zig's local cache from under a running build (#908)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    const caches: volumes.Options = .{
+        .package_caches = true,
+        .trusted = true,
+        .zig_local_cache = true,
+        .zig_local_cache_max_mb = 1,
+    };
+    // Job A builds, which takes the cache past its 1 MB limit, and waits.
+    var job_a: ZigLocalBuilder = .{ .cfg = cfg, .caches = caches };
+    const thread = try std.Thread.spawn(.{}, ZigLocalBuilder.run, .{&job_a});
+    const vol = try std.fmt.allocPrint(arena, "{s}/volumes/o/r/repo/zig-local", .{cfg.store});
+    const built = try std.fmt.allocPrint(arena, "{s}/gen-0/o/h/test", .{vol});
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 120_000;
+    while (true) {
+        if (cwd.statFile(io, built, .{})) |st| if (st.size > 2_000_000) break else {} else |_| {}
+        if (std.Io.Clock.awake.now(io).toMilliseconds() > deadline) {
+            // A ends by itself, its wait bounded too.
+            thread.join();
+            std.testing.allocator.free(job_a.text);
+            return error.TestTimedOut;
+        }
+        try io.sleep(.fromMilliseconds(50), .awake);
+    }
+    // Job B sets up in the middle of A's build: the cache is over its limit, so it starts the
+    // next generation, and builds in that.
+    const b = try runCachedJob(arena, cfg, testJob(&.{testStep(
+        "test -e $ZIG_LOCAL_CACHE_DIR/o/h/test && echo shared-generation || echo new-generation",
+    )}), caches, .{});
+    try expectLines(b.text, &.{"stdout] new-generation"});
+    // A goes on, wherever it looks for the word, and runs what it built.
+    for ([_][]const u8{ "gen-0", "gen-1" }) |g| {
+        const dir = try std.fmt.allocPrint(arena, "{s}/{s}/o/h", .{ vol, g });
+        try cwd.createDirPath(io, dir);
+        try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}/go", .{dir}), .data = "" });
+    }
+    thread.join();
+    defer std.testing.allocator.free(job_a.text);
+    try expectLines(job_a.text, &.{"stdout] ran-own-build"});
+    try std.testing.expect(std.mem.indexOf(u8, job_a.text, "stdout] own-build-gone") == null);
+    try std.testing.expect(std.mem.indexOf(u8, job_a.text, "stdout] no-go") == null);
 }
 
 /// What cargo does to its target directory, for the cargo target cache's tests: builds `app` into
