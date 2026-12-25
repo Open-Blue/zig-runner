@@ -4,6 +4,147 @@ Eleven open-source repositories' own CI workflows, unchanged, run on zig-runner 
 does not work natively. The first run (2026-12-19, runner 9ecfd399) is at the end. Each rerun,
 against the fixes aimed at the gaps of the one before, comes above it, the latest first.
 
+## Third rerun, 2026-12-22 (the MLP check, again)
+
+The same eleven repositories, commits, script and settings as the second rerun, on zr-test2 with a
+fresh store (47 GB free at the start): Gitea 28.3.0, root, native backend, the per-job Docker API, 2
+jobs at once, a 4 GB runner container, `ZR_SWEEP_PREWARM=true` (`native store ready in 202.8 s`).
+The runner was built from main at c5378d3b (`zig-runner e2e-c5378d3b`), x86_64 musl ReleaseSafe, as
+`e2e.sh build` builds it. The fixes since the second rerun are the three gaps it ranked: health
+checks on Docker's schedule (ce70d245), services and API containers without `no_new_privs` on a
+root runner (55f3e179, #868), and buildx's provenance context taken by the builder (eaedbfe3).
+As before, gson ran again with a 3.5 GB limit (`ZR_SWEEP_MEMORY=5g ZR_SWEEP_JOB_MB=3584`), and
+http-https-echo with QEMU's arm64 handler registered on the host (`tonistiigi/binfmt --install
+arm64`, removed afterwards with `echo -1 > /proc/sys/fs/binfmt_misc/qemu-aarch64`). gson at 3.5 GB
+hung, and was run once more (2026-12-25) with its memory sampled every 30 s.
+
+### Per repository
+
+Linux jobs only, as passed / failed / cancelled / skipped, and "not run" for jobs no runner took.
+"Before" is the second rerun. anyhow's `pre_ci` caller entry is not counted, as before.
+
+| Repo | Before | After | What changed |
+|---|---|---|---|
+| chalk | 2 / 0 / 0 / 0 | 2 / 0 / 0 / 0 | |
+| itsdangerous | 6 / 0 / 0 / 0 | 6 / 0 / 0 / 0 | |
+| chi | 4 / 0 / 0 / 0 | 4 / 0 / 0 / 0 | |
+| anyhow | 9 / 2 / 0 / 0 | 9 / 2 / 0 / 0 | |
+| gson | 7 / 1 / 1 / 0 | 7 / 1 / 1 / 0 | GraalVM JDK 21 stalled at the 2.0 GB, and was stopped by the stall check (#854) |
+| gson, 3.5 GB | 9 / 0 / 0 / 0 | 0 / 0 / 0 / 0, 9 not finished | twice: the first two jobs thrashed at the jobs' shared 3.5 GB, with the pre-warm's Zig seed build beside them, and never ended (below) |
+| node-postgres | 1 / 11 / 0 / 0 | 1 / 11 / 0 / 0 | the services start and are ready on Docker's schedule now; all 11 fail later, at one SCRAM test |
+| pgmgr | 6 / 0 / 0 / 0 | 6 / 0 / 0 / 0 | |
+| whoami | 0 / 1 / 0 / 0 | 0 / 1 / 0 / 0 | |
+| http-https-echo | 0 / 1 / 0 / 0 | 0 / 1 / 0 / 0 | no handler: setup-qemu's line, by design |
+| http-https-echo, qemu-aarch64 registered | 0 / 1 / 0 / 0 | 0 / 1 / 0 / 0 | setup-buildx passes now; build-push-action refuses buildx's git info |
+| zig-clap, 2 jobs at once | 6 / 0 / 0 / 0 | 3 / 0 / 0 / 0, 3 not run | the runner crashed (segfault) as the fourth job started |
+| podinfo | 0 / 1 / 0 / 0 | 0 / 0 / 0 / 0, 1 not run | not reached: no runner after the crash |
+| **All, default settings** | **41 / 17 / 1 / 0** | **38 / 16 / 1 / 0, 4 not run** | 59 jobs |
+
+The disk did not reach the store's floor (10%) in any invocation; 48 GB were free at the end.
+
+### What still fails
+
+| Repo, job | Cause | Whose | Evidence (log line) |
+|---|---|---|---|
+| zig-clap: test (ReleaseSmall), examples, lint; podinfo: test | the runner process crashed: a use-after-free of the Zig seeds' "unverified" list (below), so no runner was left to take these jobs | zig-runner gap (new, a crash) | `Segmentation fault at address 0x7fe5311a32e0` ... `src/native/volumes.zig:904:31: ... in plan`, after `warn: kind=zig_seed what=not_seeded version=0.18.0-dev.1708 url=https://ziglang.org/builds/zig-x86_64-linux-0.18.0-dev.1708.tar.xz err=HttpStatus` |
+| node-postgres: all 11 Node x PostgreSQL jobs | a service shares the job's network namespace, so a step's `localhost:5432` reaches postgres from 127.0.0.1, which the image's initdb rules trust: no password is asked, no SASL exchange happens, and the test that checks for SCRAM-SHA-256 fails. On Docker the connection comes from the bridge, and the image's `host all all all md5` rule applies | zig-runner gap (new: services' network) | `can connect using sasl/scram with channel binding disabled FAILED!` and `AssertionError [ERR_ASSERTION]: Should be using SCRAM-SHA-256 (no channel binding) for authentication`. The image's pg_hba.conf after init has `host all all 127.0.0.1/32 trust`, `host all all ::1/128 trust`, then `host all all all md5` |
+| gson at 3.5 GB: Build on JDK 11 and 17, and the 7 queued behind them | the two Maven builds (about 1.35 GB each) and the pre-warm's Zig seed build (`zig build --help`, about 0.8 GB) filled the jobs' shared 3.5 GB. Nothing was killed, and nothing progressed for 40 minutes. The stall check watches a job's own limit, and neither job was near its own | zig-runner gap (new: the stall check misses the shared total); harness timing (gson first, alongside the pre-warm) | the jobs' cgroup: `cur=3568M max=3758096384 events=... high 5936417 max 627 ... oom_kill 0`, PSI `full avg300=57.73`; each job `cur=1396M` and `cur=1354M` of `max=3758096384`. The last line of the log was `T E S T S`, then `compat-sweep: gson: still going after 2400 s` |
+| gson: GraalVM Native Image test (JDK 21), at 2.0 GB; JDK 25 cancelled | native-image needs more than the jobs' 2.0 GB | harness (a 4 GB runner on a 6 GB VM) | `The job stalled at its memory limit (2.0 GB, RUNNER_NATIVE_MEMORY_MAX_MB) for 121 s: its processes spent 51% of that time waiting for memory, with nothing killed, so the step was stopped. The job's memory peak was 2042 MB.` |
+| http-https-echo: build, qemu-aarch64 registered | build-push-action's `docker buildx build` sends buildx's git info for provenance as frontend options (`vcs:localdir:dockerfile`, with `vcs:localdir:context`, `vcs:source`, `vcs:revision`), and the Dockerfile frontend refuses any option it does not know | zig-runner gap (new: Docker API, buildx's git info) | `ERROR: failed to build: failed to solve: not supported by zig-runner yet: the build option vcs:localdir:dockerfile` |
+| http-https-echo: build, no handler on the host | setup-qemu: no QEMU handler registered | the operator's (by design) | `zig-runner: QEMU's binfmt handlers are not on this host for any platform but this machine's own (none registered) ...` |
+| anyhow: Documentation, Outdated | `gh attestation verify` asks api.github.com with the instance's token | Gitea difference (harness) | `Error: HTTP 401: Bad credentials (https://api.github.com/orgs/dtolnay/attestations/...)` |
+| whoami: Main Process | golangci-lint built with Go 1.26, on Go `stable` (1.27) | repository's own (toolchain drift) | `panic: file requires newer Go version go1.27 (application built with go1.26)` |
+
+The three fixes held. node-postgres's services were ready one interval after their start
+(`Waiting for all services to be ready` at 04:23:07.89, `postgres service is healthy.` at
+04:23:17.94). The init script's `sudo` ran, with no `no new privileges` line in any log. The first
+step's `psql` created its roles. Then each job ran its suites (80, 77 and 88 tests passing) up to the
+SCRAM test. With the handler, setup-buildx's `docker-container` builder started
+(`"driver": "docker-container"`, `"status": "running"`).
+
+Seen but failing nothing: setup-qemu's image cache still warns `not supported by zig-runner yet:
+GET /images/get`. anyhow's Rust nightly passed with a failed `actions/upload-artifact@v7` step (Bun
+could not load the action, `Cannot use import statement with CommonJS-only features`, and the
+runner ran it with Node), which Gitea refuses: `upload-artifact@v4+ ... are not currently supported
+on GHES` (a Gitea difference). gson's cancelled JDK 25 job still says only `Unable to resolve action
+graalvm/setup-graalvm@d6eca259...:`, with nothing after the colon.
+
+The sweep's wait counts the runner's request lines as progress. A job's heartbeat
+(`UpdateTask`, a few a second) is one, so a hung job runs to `ZR_SWEEP_MAX` (2400 s) instead of
+the 180 s quiet limit. That is the harness's own flaw.
+
+#### The crash (zig-clap)
+
+`zig_release.Registry.forJob` verifies the Zig versions that `discover` queued from a `repo` job's
+tool cache. It joins them into `todo` in the job's own arena, and `resolve` splits that string with
+`versions`, whose items are slices of it. A version that fails to download goes into `unverified`
+as one of those slices, and `Registry.add` keeps it in the registry, which outlives the job. In the
+crash, job 54 found `0.18.0-dev.1708` in its tool cache (`Zig seed: 0.18.0-dev.1708 found in a tool
+cache, to be verified`), and job 55 verified it. The dev build is no longer on ziglang.org, so the
+download got `HttpStatus`. Job 55's note printed while its arena lived (`not seeded from Zig
+0.18.0-dev.1708: its tarball's signature was not verified`), and then job 55 ended. Job 56 copied
+the registry's list, which now pointed into freed memory, and `volumes.zig:904`
+(`std.mem.join(arena, ", ", opts.zig_seeds_unverified)`) faulted, taking both runners down. A verified
+seed is safe because `checkDigests` dupes its version (`zig_release.zig:119`). The unverified ones
+need the same copy into `r.gpa`. Also, `forJob` takes the queued copies out of `inflight` without
+freeing them. The path has been reachable since e531a53d (2026-12-20, after the second rerun's
+build), which made native's tool-tree check feed `discover` again. Any trusted job whose tool cache
+holds a Zig version that cannot be downloaded (a dev build that is gone) crashes the next job's
+runner.
+
+#### The services' network (node-postgres)
+
+`native/services.zig` runs a service in the job's own network namespace, and a step reaches it on
+`localhost` at each published port (docs/native-backend.md, P6). The server therefore sees a step's
+connection coming from its own loopback. Docker publishes a port through its bridge, so there the
+server sees the gateway's address. Any image whose access rules trust the loopback behaves
+differently on the runner. The official postgres image's initdb keeps `trust` for
+127.0.0.1/32 and ::1/128, so on the runner every TCP client is let in without a password. A suite
+that checks authentication (SCRAM, md5, a wrong password refused) fails. A suite that only connects
+passes, which is why pgmgr passed.
+
+#### The thrash at the shared total (gson, 3.5 GB)
+
+`native/memory_stall.zig` stops a step when the job's own cgroup spent at least half of 120 s with
+`full` memory pressure and its own limit was being reached (`memory.events` `max`, or `high` at the
+reclaim point). Here the limit being reached was the parent's: `zr.slice/jobs`, all jobs' total
+(`RUNNER_NATIVE_MEMORY_TOTAL_MB`). A job's `memory.events` counts its own and its descendants'
+events, not its parent's, so neither job's count moved, and the check never fired. The pre-warm's
+Zig seed build runs in a cgroup under the same total. In a gson-only invocation it was still
+building when gson's first two jobs started, and it took 0.8 GB of the 3.5 GB. The memory gate had
+no learned sizes yet (a fresh store) and admitted both jobs. In the second rerun's gson pass the same
+settings passed 9 of 9.
+
+### Ranked, what is left
+
+1. **The runner crashes after a Zig seed fails to verify** (zig-clap, and podinfo unreached). A
+   use-after-free in `zig_release.Registry.forJob`'s unverified versions takes the whole process
+   down. It is a regression since the second rerun, and any repository using a Zig dev build
+   (`mlugg/setup-zig` with a nightly) can hit it.
+2. **A service sees its clients on the loopback** (node-postgres, all 11). Images that trust the
+   loopback skip authentication, which Docker would apply. postgres is the most common `services:`
+   image, and its initdb defaults do exactly this.
+3. **A thrash at the jobs' shared total is not stopped** (gson at 3.5 GB). The stall check judges
+   only a job's own limit. When the total is what is reached, the jobs hang until their timeout
+   (gson sets none, so six hours), and nothing in the log says why. The pre-warm's seed build in
+   the same total, beside the first jobs, made it likelier here.
+4. **buildx's git info for provenance** (`vcs:*` frontend options) is refused by the Dockerfile
+   frontend (http-https-echo, once the host has QEMU's handlers). It is metadata for provenance,
+   as the provenance context in eaedbfe3 was.
+5. **Memory** on this 6 GB VM: gson's native-image needs more than the jobs' 2.0 GB (the harness's
+   size, not a runner gap).
+
+The Gitea differences (`gh attestation verify` needs a github.com token; upload-artifact v4+ is
+refused) and the method's limits below remain, and so does whoami's own failure.
+
+The MLP's bar, a real repository's CI working natively unchanged, is met by 38 of the 59 eligible
+Linux jobs (41 in the second rerun, 43 there with gson at 3.5 GB). By repository it is met by 4 of
+the 11 (chalk, itsdangerous, chi, pgmgr), down from 6: zig-clap lost its last three jobs to gap 1,
+and gson at 3.5 GB lost all nine to gap 3. anyhow would meet it but for a github.com token, and
+podinfo was not reached. node-postgres is one runner gap from the bar (2), http-https-echo an
+operator step and gap 4 (with build-push-action's later steps not yet reached), and whoami's
+failure is its own.
+
 ## Second rerun, 2026-12-20 (the MLP check)
 
 The same eleven repositories, commits, script and settings as the first rerun, in one invocation
