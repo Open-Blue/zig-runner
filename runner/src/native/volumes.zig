@@ -763,6 +763,131 @@ pub fn without(arena: Allocator, binds: []const sandbox.Spec.Bind, host: []const
     return kept.items;
 }
 
+/// Zig's local cache's generations (`set_up.zig_local_roll_script`), as jobs hold them. A job's
+/// steps see the one generation that was current at its set-up, bound at `current` itself
+/// (`Backend.pinZigLocal`), never the volume's `current` link: Zig gives the cache's paths
+/// through that name to what it runs (`zig build test` hands `test_shards` the test binary as
+/// `.../current/o/<hash>/test`), so a job whose link moved to the next, empty generation in the
+/// middle of a build found its own outputs gone (#908). Each job holds its generation's lock,
+/// `.gen-<N>.lock` in the volume, shared until it ends; a roll removes only a generation older
+/// than `current` whose lock it takes exclusively (`unheldGenerations`), so none goes while a
+/// job is on it.
+pub const ZigLocal = struct {
+    /// The generation `current` links to in the volume at `dir` on the host, or null when it is
+    /// no `gen-<N>` link.
+    pub fn current(dir: []const u8) ?u64 {
+        var buf: [linux.PATH_MAX]u8 = undefined;
+        var path_buf: [linux.PATH_MAX]u8 = undefined;
+        const p = std.fmt.bufPrintSentinel(&path_buf, "{s}/current", .{dir}, 0) catch return null;
+        const rc = linux.readlink(p, &buf, buf.len);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        return parse(buf[0..rc]);
+    }
+
+    /// N of `gen-<N>`, or null for any other name.
+    pub fn parse(name: []const u8) ?u64 {
+        if (!std.mem.startsWith(u8, name, "gen-") or name.len == 4) return null;
+        for (name[4..]) |c| if (!std.ascii.isDigit(c)) return null;
+        return std.fmt.parseInt(u64, name[4..], 10) catch null;
+    }
+
+    fn lockPath(arena: Allocator, dir: []const u8, n: u64) ![]const u8 {
+        return std.fmt.allocPrint(arena, "{s}/.gen-{d}.lock", .{ dir, n });
+    }
+
+    fn isDir(path: []const u8) bool {
+        var buf: [linux.PATH_MAX]u8 = undefined;
+        const z = Store.cPath(&buf, path) orelse return false;
+        var st: linux.Statx = undefined;
+        if (linux.errno(linux.statx(linux.AT.FDCWD, z, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &st)) != .SUCCESS)
+            return false;
+        return st.mode & linux.S.IFMT == linux.S.IFDIR;
+    }
+
+    /// Generation `n` of the volume at `dir` held for a job, its lock taken shared: a `Volume`
+    /// whose `dir` is the generation's, let go with the job's others (`Plan.release`). Null when
+    /// it is gone, or a roll is removing it (its lock is held exclusively): `current` has moved
+    /// on, and the caller looks again.
+    pub fn hold(arena: Allocator, io: std.Io, dir: []const u8, root: []const u8, n: u64) !?Volume {
+        const lock_path = try lockPath(arena, dir, n);
+        const f = Store.lockBeside(arena, io, lock_path) catch |e| switch (e) {
+            error.FileNotFound => return null,
+            else => return e,
+        };
+        errdefer f.close(io);
+        if (linux.errno(linux.flock(f.handle, lock_sh | lock_nb)) != .SUCCESS or
+            !Store.sameFile(f, lock_path))
+        {
+            f.close(io);
+            return null;
+        }
+        // Checked with the lock held: a roll removes a generation before it lets its lock go.
+        const gen = try std.fmt.allocPrint(arena, "{s}/gen-{d}", .{ dir, n });
+        if (!isDir(gen)) {
+            // A lock this open made again after the roll removed both: no job wants it.
+            std.Io.Dir.cwd().deleteFile(io, lock_path) catch {};
+            f.close(io);
+            return null;
+        }
+        return .{ .dir = gen, .root = root, .lock = f };
+    }
+
+    /// The generations older than `current` that no job holds, each lock taken exclusively so
+    /// that none is held while the roll runs: the ones it may remove.
+    pub const Unheld = struct {
+        dir: []const u8,
+        gens: std.ArrayList(u64) = .empty,
+        locks: std.ArrayList(std.Io.File) = .empty,
+
+        /// The generations as the roll script's argument: ` <N> <M> `.
+        pub fn words(u: Unheld, arena: Allocator) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            try out.append(arena, ' ');
+            for (u.gens.items) |n| try out.print(arena, "{d} ", .{n});
+            return out.items;
+        }
+
+        /// The locks let go, each removed first if the roll removed its generation (still held,
+        /// so no job holds a lock of a generation that is not there).
+        pub fn release(u: *Unheld, arena: Allocator, io: std.Io) void {
+            for (u.gens.items, u.locks.items) |n, f| {
+                const gen = std.fmt.allocPrint(arena, "{s}/gen-{d}", .{ u.dir, n }) catch "";
+                if (gen.len > 0 and !isDir(gen)) if (lockPath(arena, u.dir, n)) |p| {
+                    std.Io.Dir.cwd().deleteFile(io, p) catch {};
+                } else |_| {};
+                f.close(io);
+            }
+            u.gens.clearRetainingCapacity();
+            u.locks.clearRetainingCapacity();
+        }
+    };
+
+    pub fn unheldGenerations(arena: Allocator, io: std.Io, dir: []const u8) !Unheld {
+        var u: Unheld = .{ .dir = dir };
+        errdefer u.release(arena, io);
+        const now = current(dir) orelse return u;
+        var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return u;
+        defer d.close(io);
+        var it = d.iterate();
+        while (try it.next(io)) |e| {
+            if (e.kind != .directory) continue;
+            const n = parse(e.name) orelse continue;
+            if (n >= now) continue;
+            const lock_path = try lockPath(arena, dir, n);
+            const f = Store.lockBeside(arena, io, lock_path) catch continue;
+            if (linux.errno(linux.flock(f.handle, lock_ex | lock_nb)) != .SUCCESS or
+                !Store.sameFile(f, lock_path))
+            {
+                f.close(io);
+                continue;
+            }
+            try u.gens.append(arena, n);
+            try u.locks.append(arena, f);
+        }
+        return u;
+    }
+};
+
 /// The job's caches, as `set_up.basePlan` names them: its volumes opened
 /// and held, their mounts, the variables that point at them, and the seeds it runs with.
 /// `volume_owner` is the volumes' first on-disk id on a root runner (null rootless).
@@ -1142,6 +1267,93 @@ test "native volumes: a key's parts are names of their own" {
     try std.testing.expectEqualStrings("foo.lock~", try component(arena, "foo.lock"));
     try std.testing.expectEqualStrings("~.github", try component(arena, ".github"));
     try std.testing.expectEqualStrings("a~private-b", try component(arena, "a.private-b"));
+}
+
+/// `set_up.zig_local_roll_script` on the host, as a job's set-up runs it (`Backend.rollZigLocal`):
+/// the generations no job holds locked for it, past a limit of 16 KB.
+fn testRoll(arena: Allocator, io: std.Io, dir: []const u8) !void {
+    var unheld = try ZigLocal.unheldGenerations(arena, io, dir);
+    defer unheld.release(arena, io);
+    const script = try std.fmt.allocPrint(arena, "set -- '{s}' 16 '' n '{s}'\n{s}", .{
+        dir,
+        try unheld.words(arena),
+        set_up.zig_local_roll_script,
+    });
+    const res = try std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", script } });
+    if (res.term != .exited or res.term.exited != 0) return error.RollFailed;
+}
+
+fn testFill(arena: Allocator, io: std.Io, gen: []const u8, name: []const u8) ![]const u8 {
+    const path = try std.fmt.allocPrint(arena, "{s}/o/{s}/test", .{ gen, name });
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
+    const data: [64 * 1024]u8 = @splat(0x7f);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = &data });
+    return path;
+}
+
+test "native volumes: another job's roll of Zig's local cache leaves a job's generation alone (#908)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const vol = try open(arena, io, store, &.{ "o", "r", "repo", "zig-local" }, .shared, null);
+    defer vol.release(io);
+
+    // Job A sets up (the first generation is made), holds it, and builds a test binary in it,
+    // which takes the generation past its limit.
+    try testRoll(arena, io, vol.dir);
+    try std.testing.expectEqual(@as(?u64, 0), ZigLocal.current(vol.dir));
+    const job_a = (try ZigLocal.hold(arena, io, vol.dir, vol.root, 0)).?;
+    const built = try testFill(arena, io, job_a.dir, "ce16");
+    // The same file as a step named it before: through the volume's link.
+    const through_link = try std.fmt.allocPrint(arena, "{s}/current/o/ce16/test", .{vol.dir});
+    try cwd.access(io, through_link, .{});
+
+    // Job B sets up while A runs: the cache is over its limit, so it rolls. A step that reached
+    // its outputs through `current` lost them here, in the middle of its build: `test_shards`
+    // was handed `current/o/<hash>/test`, and its spawn found nothing there.
+    try testRoll(arena, io, vol.dir);
+    try std.testing.expectEqual(@as(?u64, 1), ZigLocal.current(vol.dir));
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, through_link, .{}));
+    // A's own generation, which its steps see, is whole.
+    try cwd.access(io, built, .{});
+    const job_b = (try ZigLocal.hold(arena, io, vol.dir, vol.root, 1)).?;
+    _ = try testFill(arena, io, job_b.dir, "0b80");
+    job_b.release(io);
+
+    // Job C sets up: B's generation is over the limit too, and rolls. A still holds its
+    // generation, so that one stays; B's is no longer current, and goes at a later set-up.
+    try testRoll(arena, io, vol.dir);
+    try std.testing.expectEqual(@as(?u64, 2), ZigLocal.current(vol.dir));
+    try cwd.access(io, built, .{});
+
+    // While a roll holds a generation to remove it, no job can take it.
+    var unheld = try ZigLocal.unheldGenerations(arena, io, vol.dir);
+    try std.testing.expectEqualStrings(" 1 ", try unheld.words(arena));
+    try std.testing.expect(try ZigLocal.hold(arena, io, vol.dir, vol.root, 1) == null);
+    unheld.release(arena, io);
+
+    // A ends; the next set-up removes both old generations, and their locks.
+    job_a.release(io);
+    try testRoll(arena, io, vol.dir);
+    try std.testing.expectEqual(@as(?u64, 2), ZigLocal.current(vol.dir));
+    for ([_][]const u8{ "gen-0", "gen-1", ".gen-0.lock", ".gen-1.lock" }) |name|
+        try std.testing.expectError(error.FileNotFound, cwd.access(
+            io,
+            try std.fmt.allocPrint(arena, "{s}/{s}", .{ vol.dir, name }),
+            .{},
+        ));
+    // A job that read `current` before that roll finds its generation gone, and looks again.
+    try std.testing.expect(try ZigLocal.hold(arena, io, vol.dir, vol.root, 0) == null);
+    try std.testing.expectError(error.FileNotFound, cwd.access(
+        io,
+        try std.fmt.allocPrint(arena, "{s}/.gen-0.lock", .{vol.dir}),
+        .{},
+    ));
 }
 
 test "native volumes: shared ones are used at once, locked ones in turn, private ones copied" {

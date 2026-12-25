@@ -465,7 +465,10 @@ every step and in no layer. Each has an flock beside it, held for the job: share
 locked (exclusive) or private (a fresh copy when busy). On a root runner a volume's files belong to
 an id range of their own (`Backend.volumeIdBase`) and each step sees them as its own ids through
 an idmapped mount, nosuid and nodev, the same in every slot. Zig's local cache rolls its
-generations with the same script as before; the Zig cache seed (minisign-verified, its tarball
+generations with the same script as before, and each job's steps see the generation that was
+current at its set-up, bound at `.../zig-local/current` and held (`.gen-<N>.lock`, shared) until
+the job ends: a roll moves the volume's `current` link, never a running job's bind, and removes
+only an older generation whose lock it takes exclusively (`volumes.ZigLocal`, #908). The Zig cache seed (minisign-verified, its tarball
 checked against a pinned sha256) is built once per release, architecture and step user under
 `seeds/` and stacked as an image layer. A job never waits for another's build of one
 (`Backend.seeds`), which is `zig build --help` compiling the build runner, about 100 s on a 4 CPU

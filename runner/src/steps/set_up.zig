@@ -199,23 +199,24 @@ pub fn zigLocalCacheEnv(as_runner: bool, max_mb: u32) []const u8 {
 /// Keeps Zig's local cache under a limit without ever removing part of one (an `h/` manifest
 /// whose `o/` outputs are gone breaks a Zig cache for good): the cache lives in `gen-<N>` and
 /// `current` links to it. Past the limit the next job starts `gen-<N+1>` and moves the link
-/// (`mv -T`, a rename: atomic). A Zig process resolves the link once, when it opens the cache, so
-/// one that is running keeps its generation; a `mkdir` of the new one decides between two jobs
-/// rolling at once. A generation goes once its successor has been current for 6 hours, GitHub's
-/// default job timeout: nothing started since then can still be using it. The volume's root from
-/// before generations is removed (the runner's restart into this version ended the jobs that used
-/// it); a `current` that Zig made as a directory after a failed roll becomes the newest generation
-/// in place, and a running job keeps its open directory through the rename.
+/// (`mv -T`, a rename: atomic); a `mkdir` of the new one decides between two jobs rolling at
+/// once. No job's steps follow the link: each sees the generation that was current when it set
+/// up, bound at `current` and held until it ends (`volumes.ZigLocal`), so a roll in the middle
+/// of a build changes nothing under it (#908). An older generation goes once no job holds it:
+/// the runner takes those generations' locks before the script runs and names them in $5. The
+/// volume's root from before generations is removed (the runner's restart into this version
+/// ended the jobs that used it); a `current` that Zig made as a directory after a failed roll
+/// becomes the newest generation in place.
 /// Arguments: $1 the volume, $2 the limit in KB, $3 the owner (or empty), $4 a nonce for the
-/// temporary link (concurrent jobs' containers have the same PIDs).
+/// temporary link (concurrent jobs' containers have the same PIDs), $5 the generations no job
+/// holds, as ` <N> <M> `.
 pub const zig_local_roll_script =
-    \\owner=$3 nonce=$4
+    \\owner=$3 nonce=$4 unheld=$5
     \\cd "$1" || exit 0
     \\own() { [ -z "$owner" ] || chown -h "$owner" "$@"; }
     \\gens() { ls -d gen-* 2>/dev/null | sed -n 's/^gen-\([0-9][0-9]*\)$/\1/p' | sort -n; }
     \\point() {
-    \\  touch "gen-$1/.zig-runner-since" && ln -s "gen-$1" ".current-$nonce" &&
-    \\    own "gen-$1" "gen-$1/.zig-runner-since" ".current-$nonce" &&
+    \\  ln -s "gen-$1" ".current-$nonce" && own "gen-$1" ".current-$nonce" &&
     \\    mv -T ".current-$nonce" current
     \\}
     \\if [ -L current ]; then
@@ -230,11 +231,9 @@ pub const zig_local_roll_script =
     \\if [ "$(du -sk "gen-$n" | cut -f1)" -gt "$2" ] && mkdir "gen-$((n + 1))"; then
     \\  point "$((n + 1))" && n=$((n + 1))
     \\fi
-    \\p=
     \\for k in $(gens); do
-    \\  [ "$k" -le "$n" ] || break
-    \\  [ -n "$p" ] && [ -n "$(find "gen-$k/.zig-runner-since" -mmin +360)" ] && rm -rf "gen-$p"
-    \\  p=$k
+    \\  [ "$k" -lt "$n" ] || break
+    \\  case $unheld in *" $k "*) rm -rf "gen-$k" ;; esac
     \\done
     \\readlink current
 ;
