@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'Native jobs that together fill the jobs'' shared memory total (RUNNER_NATIVE_MEMORY_TOTAL_MB), each far under its own limit, are no longer left thrashing until their timeout. The memory stall check watches the jobs'' parent cgroup too, and when the total stalls for the stall window it stops the youngest job''s step, saying so in its log, then the next youngest a window later if the stall goes on.'
+time: 2026-12-25T12:00:00.000000-05:00
