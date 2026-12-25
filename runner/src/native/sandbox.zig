@@ -28,6 +28,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const seccomp = @import("seccomp.zig");
 const health = @import("health.zig");
+const net = @import("net.zig");
 const phases = @import("phases.zig");
 const host_paths = @import("host_paths.zig");
 const container_options = @import("container_options.zig");
@@ -79,6 +80,10 @@ pub const Spec = struct {
     id_count: u32 = 0,
     /// The job's network namespace (a bind-mounted namespace file), when it has one.
     netns: ?[]const u8 = null,
+    /// A service's number in the job (`services.zig`): it gets a network namespace of its own,
+    /// joined to the job's (`net.serviceUp`, #901), once the helper is in the job's. Null for a
+    /// step, and for a service of a job with no network of its own, which shares the job's.
+    service_net: ?u32 = null,
     /// A rootless job's own user and network namespaces (`rootless_net.zig`), joined before
     /// anything else: a job with services on a rootless runner (`userns` is then `self`).
     join: ?Join = null,
@@ -791,6 +796,7 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
             // rootfs seen through it (an idmapped mount, so its root's files are the job's
             // root's), the overlay mounted, and only then into the namespace.
             if (spec.netns) |p| joinNetns(arena, p);
+            serviceNetwork(arena, spec);
             const userns = mappedUserns(0, spec.id_base, spec.id_count);
             // The cache volumes' on-disk ids, seen as the job's.
             var volumes = false;
@@ -850,6 +856,7 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
         .self, .inherited => {
             if (spec.join) |j| {
                 enterJob(arena, j);
+                serviceNetwork(arena, spec);
                 if (j.own_userns) enterUserns() else check("unshare(mount)", linux.unshare(linux.CLONE.NEWNS));
             } else if (spec.userns == .self) enterUserns();
             makePrivate();
@@ -1441,6 +1448,13 @@ fn mountVolatile(arena: Allocator, what: []const u8, merged: []const u8, work: [
         return;
     }
     check(what, rc);
+}
+
+/// A service's own network namespace (`Spec.service_net`), made from the job's, which the helper
+/// is in.
+fn serviceNetwork(arena: Allocator, spec: Spec) void {
+    const n = spec.service_net orelse return;
+    if (net.serviceUp(arena, n)) |what| refused(arena, "making the service's own network: {s} failed", .{what});
 }
 
 /// Joins the job's network namespace (its file, bind-mounted by `netUp`).

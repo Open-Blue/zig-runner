@@ -1,14 +1,17 @@
 //! A native job's `services:` (docs/native-backend.md, P6): "Initialize containers" starts each
 //! service as a long-running sandbox of its own (`sandbox.zig`, as a step's, from its image's
-//! filesystem, `images.zig`), in the job's network namespace, which the steps share; waits until
-//! each is ready (`health.zig`); and "Stop containers" stops them and prints their logs. The log
-//! lines are `steps/services.zig`'s, shared.
+//! filesystem, `images.zig`), each in a network namespace of its own joined to the job's
+//! (`net.serviceUp`); waits until each is ready (`health.zig`); and "Stop containers" stops them
+//! and prints their logs. The log lines are `steps/services.zig`'s, shared.
 //!
 //! How a job sees its services, as on GitHub's runner: by name (`postgres:5432`, an `/etc/hosts`
-//! line of the job's that names the loopback, `Backend.serviceHosts`) and on `localhost` at each
-//! published port (`ports: ['15432:5432']`, relayed by `forward.zig` when the numbers differ).
-//! Nothing outside the job reaches them: the job's network is its own (P1's isolation), and so
-//! are its services'.
+//! line of the job's for each, naming the service's address, `Backend.serviceHosts`) and on
+//! `localhost` at each published port (`ports: ['15432:5432']`, `5432`), relayed by
+//! `forward.zig` to the service's address. Either way the service sees the job's address, not its
+//! own loopback, as a container on Docker's bridge sees the gateway's (#901): a server that trusts
+//! its loopback (postgres's `host all all 127.0.0.1/32 trust`) asks a step for its password as on
+//! GitHub. Nothing outside the job reaches them: the job's network is its own (P1's isolation),
+//! and so are its services'.
 //!
 //! A service runs as a step does, but until it is stopped: its own mount, PID, UTS and IPC
 //! namespaces, the job's ids (its root is nobody on the host), Docker's capabilities and the
@@ -32,6 +35,7 @@ const docker = @import("../steps/docker.zig");
 const container_options = @import("container_options.zig");
 const forward = @import("forward.zig");
 const rootless_net = @import("rootless_net.zig");
+const net = @import("net.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -162,8 +166,14 @@ pub fn start(b: *Backend, x: *Exec) !bool {
     }
     var names: std.ArrayList([]const u8) = .empty;
     for (x.job.services) |svc| try names.append(arena, svc.name);
+    if (names.items.len > net.max_services) {
+        x.sh.errorLine(ls, try std.fmt.allocPrint(arena, "A job may have at most {d} services " ++
+            "natively, this one has {d}", .{ net.max_services, names.items.len }));
+        ok = false;
+        return false;
+    }
     // Before any service starts: they reach each other by name too.
-    try b.serviceHosts(names.items);
+    try b.serviceHosts(names.items, try ownNetworks(b));
     for (x.job.services, 0..) |svc, i| {
         x.sh.append(ls, try std.fmt.allocPrint(arena, "##[group]Starting {s} service container", .{
             svc.name,
@@ -308,6 +318,8 @@ fn startOne(
         .netns = try b.networkPath(),
         // Rootless: the job's own user namespace, with its range, not one of the service's own.
         .join = if (b.rootless_network) |*r| r.forService() else null,
+        // A network of its own, joined to the job's (#901).
+        .service_net = if (try ownNetworks(b)) index else null,
         .mount_points = Backend.mount_points,
         // P4: the service's helper and everything it starts are in the job's cgroup, held to
         // the job's limits and measured with it.
@@ -409,13 +421,32 @@ fn printLog(x: *Exec, ls: u32, s: *Service) void {
     for (x.sh.takeServiceLog(s.index)) |l| x.sh.append(ls, l);
 }
 
-/// The relay for every port published under a number other than its own (`forward.zig`). False
-/// when it could not listen (logged).
+/// Whether the job's services each get a network of their own (`net.serviceUp`): when the job has
+/// one, on a root runner (its slot's) or a rootless one (`Backend.rootlessNetwork`). Without, they
+/// share the job's, as before #901.
+fn ownNetworks(b: *Backend) !bool {
+    return b.rootless_network != null or (try b.networkPath()) != null;
+}
+
+/// The relay for every published port (`forward.zig`), on the job's loopback, to its service's
+/// address; without networks of their own (`ownNetworks`), only for a port published under a
+/// number other than its own, the rest being the service's on the loopback already. False when it
+/// could not listen (logged).
 fn startRelay(b: *Backend, x: *Exec, ls: u32) !bool {
     const arena = x.arena;
+    const own = try ownNetworks(b);
     var maps: std.ArrayList(forward.Spec.Map) = .empty;
-    for (x.services.items) |r| for (r.ports) |p| if (p.host != p.container)
-        try maps.append(arena, .{ .host = p.host, .container = p.container });
+    for (x.services.items, 0..) |r, i| for (r.ports) |p| if (own or p.host != p.container) {
+        // Two services of one job published on one port: the first's, as only one can listen.
+        for (maps.items) |m| {
+            if (m.host == p.host) break;
+        } else try maps.append(arena, .{
+            .host = p.host,
+            .container = p.container,
+            // Fewer than `net.max_services`, which `start` checked.
+            .to = if (own) net.serviceAddress(std.math.lossyCast(u32, i)) else null,
+        });
+    };
     if (maps.items.len == 0) return true;
     var why: []const u8 = "";
     b.service_set.relay = forward.start(arena, b.io, b.self_exe, .{
@@ -486,10 +517,21 @@ fn textIn(arena: Allocator, rootfs: []const u8, path: []const u8) []const u8 {
     };
 }
 
-/// The `/etc/hosts` line that gives the job's services their names: the loopback, which the
-/// services and the steps share. Names a hosts file cannot hold are left out.
-pub fn hostsLine(arena: Allocator, names: []const []const u8) ![]const u8 {
+/// The `/etc/hosts` lines that give the job's services their names: each service's own address
+/// (`net.serviceAddress`, its number in the job's), with networks of their own (`own`); else one
+/// line naming the loopback, which the services and the steps share. Names a hosts file cannot
+/// hold are left out.
+pub fn hostsLine(arena: Allocator, names: []const []const u8, own: bool) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    if (own) {
+        for (names, 0..) |n, i| {
+            const k = std.math.cast(u32, i) orelse continue;
+            if (!validHostname(n) or k >= net.max_services) continue;
+            const a = net.serviceAddress(k);
+            try out.print(arena, "{d}.{d}.{d}.{d}\t{s}\n", .{ a[0], a[1], a[2], a[3], n });
+        }
+        return out.items;
+    }
     try out.appendSlice(arena, "127.0.0.1\t");
     var any = false;
     for (names) |n| {
@@ -510,15 +552,22 @@ fn validHostname(name: []const u8) bool {
     return true;
 }
 
-test "the services' names in the job's hosts file: the loopback, and only names it can hold" {
+test "the services' names in the job's hosts file: each its own address, and only names it can hold" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
+    // Each at its number's address, a name left out keeping the others' numbers.
+    try std.testing.expectEqualStrings(
+        "169.254.42.2\tpostgres\n169.254.42.10\tmy_db\n",
+        try hostsLine(arena, &.{ "postgres", "bad name\n10.0.0.1 github.com", "my_db" }, true),
+    );
+    try std.testing.expectEqualStrings("", try hostsLine(arena, &.{"x y"}, true));
+    // Sharing the job's network: the loopback.
     try std.testing.expectEqualStrings(
         "127.0.0.1\tpostgres redis my_db\n",
-        try hostsLine(arena, &.{ "postgres", "redis", "my_db", "bad name\n10.0.0.1 github.com" }),
+        try hostsLine(arena, &.{ "postgres", "redis", "my_db", "bad name\n10.0.0.1 github.com" }, false),
     );
-    try std.testing.expectEqualStrings("", try hostsLine(arena, &.{"x y"}));
+    try std.testing.expectEqualStrings("", try hostsLine(arena, &.{"x y"}, false));
 }
 
 // --- tests ---
@@ -749,8 +798,8 @@ test "native services: by name and on localhost, health checks and port probes, 
     defer tmp.cleanup();
     var cfg = try servicesConfig(arena, &tmp);
     const root_runner = std.os.linux.geteuid() == 0;
-    // The job's own network either way: as root on every address of it, rootless on its loopback.
-    const addr = if (root_runner) "0.0.0.0" else "127.0.0.1";
+    // On every address of the service's own network: a step reaches it at its address.
+    const addr = "0.0.0.0";
     const web_port, const web_published, const echo_port = try freePorts(3);
     const web = try std.fmt.allocPrint(arena, "{d}", .{web_port});
     const echo = try std.fmt.allocPrint(arena, "{d}", .{echo_port});
@@ -809,7 +858,9 @@ test "native services: by name and on localhost, health checks and port probes, 
         try std.fmt.allocPrint(arena, "{d}/tcp -> localhost:{d}", .{ web_port, web_published }),
         "web service is healthy.",
         "echo service is healthy.",
-        "127.0.0.1\tweb echo",
+        // Each at its own address (`net.serviceAddress`).
+        "169.254.42.2\tweb",
+        "169.254.42.6\techo",
         "by-name hi from web",
         "relayed hi from web",
         "plain hi from echo",
@@ -829,6 +880,107 @@ test "native services: by name and on localhost, health checks and port probes, 
     try std.testing.expect(try it.next(io) == null);
 }
 
+/// A TCP server that answers each connection with the address it came from, `peer <address>`,
+/// and says so in its log.
+const peer_echo =
+    \\import socket, sys
+    \\port, name = int(sys.argv[1]), sys.argv[2]
+    \\s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    \\s.bind(("0.0.0.0", port)); s.listen()
+    \\print(name, "listening", flush=True)
+    \\while True:
+    \\    c, a = s.accept(); print(name, "saw", a[0], flush=True); c.sendall(("peer " + a[0] + "\n").encode()); c.close()
+;
+
+/// A health check that passes only while the service at `host`:`port` says the connection came
+/// from `want`.
+fn peerCheck(arena: Allocator, host: []const u8, port: u16, want: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "--health-cmd \"python3 -c 'import socket, sys; " ++
+        "r = socket.create_connection((\\\"{s}\\\", {d}), 2).recv(100).decode(); " ++
+        "sys.exit(0 if r.strip() == \\\"peer {s}\\\" else 1)'\" --health-interval 1s --health-retries 30", .{ host, port, want });
+}
+
+test "native services see a step's connections from the job's address, by name and on localhost, and their own from their loopback (#901)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try servicesConfig(arena, &tmp);
+    const db_port, const db_published, const cache_port = try freePorts(3);
+    const text = struct {
+        fn of(arena_: Allocator, n: u16) ![]const u8 {
+            return std.fmt.allocPrint(arena_, "{d}", .{n});
+        }
+    }.of;
+    try fixtureImage(arena, &tmp, &cfg, "fixture+peer:1", &.{ "python3", "-u", "-c", peer_echo });
+    const job_end = net.serviceGateway(0);
+    const step_addr = try std.fmt.allocPrint(arena, "{d}.{d}.{d}.{d}", .{ job_end[0], job_end[1], job_end[2], job_end[3] });
+    const cache_addr_bytes = net.serviceAddress(1);
+    const cache_addr = try std.fmt.allocPrint(arena, "{d}.{d}.{d}.{d}", .{ cache_addr_bytes[0], cache_addr_bytes[1], cache_addr_bytes[2], cache_addr_bytes[3] });
+
+    var step = testStep(
+        \\python3 - <<'EOF'
+        \\import os, socket
+        \\def get(host, port):
+        \\    try: return socket.create_connection((host, int(port)), 3).recv(100).decode().strip()
+        \\    except OSError as e: return "unreachable %s" % e
+        \\print("by-name", get("db", os.environ["DB"]))
+        \\print("localhost", get("localhost", os.environ["DB"]))
+        \\print("loopback", get("127.0.0.1", os.environ["DB"]))
+        \\print("relayed", get("localhost", os.environ["DB_PUBLISHED"]))
+        \\if os.path.exists("/proc/net/if_inet6"): print("ipv6", get("::1", os.environ["DB"]))
+        \\EOF
+    );
+    step.env = &.{
+        .{ .name = "DB", .value = .{ .lit = try text(arena, db_port) } },
+        .{ .name = "DB_PUBLISHED", .value = .{ .lit = try text(arena, db_published) } },
+    };
+    var job = testJob(&.{step});
+    job.services = &.{
+        .{
+            .name = "db",
+            .image = .{ .lit = "fixture/peer:1" },
+            .cmd = &.{ .{ .lit = "python3" }, .{ .lit = "-u" }, .{ .lit = "-c" }, .{ .lit = peer_echo }, .{ .lit = try text(arena, db_port) }, .{ .lit = "db" } },
+            // Published as itself and under another number, as `5432` and `15432:5432` are.
+            .ports = &.{
+                .{ .lit = try text(arena, db_port) },
+                .{ .lit = try std.fmt.allocPrint(arena, "{d}:{d}", .{ db_published, db_port }) },
+            },
+            // Healthy only while its own connection to itself is its loopback's, as in a container.
+            .options = .{ .lit = try peerCheck(arena, "127.0.0.1", db_port, "127.0.0.1") },
+        },
+        .{
+            .name = "cache",
+            .image = .{ .lit = "fixture/peer:1" },
+            .cmd = &.{ .{ .lit = "python3" }, .{ .lit = "-u" }, .{ .lit = "-c" }, .{ .lit = peer_echo }, .{ .lit = try text(arena, cache_port) }, .{ .lit = "cache" } },
+            // Healthy only once it reaches the other service by name, from its own address.
+            .options = .{ .lit = try peerCheck(arena, "db", db_port, cache_addr) },
+        },
+    };
+    try std.testing.expect(Backend.unsupported(io, job, .{ .step_user = .root }, cfg) == null);
+    const r = try Backend.runNativeJob(arena, cfg, job, .root);
+    if (!r.res.succeeded) {
+        std.debug.print("{s}\n", .{r.text});
+        return error.TestUnexpectedResult;
+    }
+    const want = try std.fmt.allocPrint(arena, "peer {s}", .{step_addr});
+    try Backend.expectLines(r.text, &.{
+        "db service is healthy.",
+        "cache service is healthy.",
+        try std.fmt.allocPrint(arena, "by-name {s}", .{want}),
+        try std.fmt.allocPrint(arena, "localhost {s}", .{want}),
+        try std.fmt.allocPrint(arena, "loopback {s}", .{want}),
+        try std.fmt.allocPrint(arena, "relayed {s}", .{want}),
+        "db saw 127.0.0.1",
+        try std.fmt.allocPrint(arena, "db saw {s}", .{cache_addr}),
+        try std.fmt.allocPrint(arena, "db saw {s}", .{step_addr}),
+    });
+    const has_ipv6 = if (std.Io.Dir.cwd().access(io, "/proc/net/if_inet6", .{})) |_| true else |_| false;
+    if (has_ipv6) try Backend.expectLines(r.text, &.{try std.fmt.allocPrint(arena, "ipv6 {s}", .{want})});
+}
+
 test "native services from a Gitea task: by name and on localhost, the task's own cmd, health check and teardown" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -837,8 +989,7 @@ test "native services from a Gitea task: by name and on localhost, the task's ow
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg = try servicesConfig(arena, &tmp);
-    const root_runner = std.os.linux.geteuid() == 0;
-    const addr = if (root_runner) "0.0.0.0" else "127.0.0.1";
+    const addr = "0.0.0.0";
     const web_port, const web_published = try freePorts(2);
     // The image's own command names the server "image-default"; the task's `cmd:` replaces it.
     try fixtureImage(arena, &tmp, &cfg, "fixture+web:1", &.{ "python3", "-u", "-c", greeter, addr, "1", "image-default" });
@@ -1113,8 +1264,7 @@ test "native services: a service has no docker.sock, whether or not the job has 
     defer tmp.cleanup();
     var cfg = try servicesConfig(arena, &tmp);
     cfg.docker_api = true;
-    const root_runner = std.os.linux.geteuid() == 0;
-    const addr = if (root_runner) "0.0.0.0" else "127.0.0.1";
+    const addr = "0.0.0.0";
     const web_port, const web_published, _ = try freePorts(3);
     const web = try std.fmt.allocPrint(arena, "{d}", .{web_port});
     const py: []const []const u8 = &.{ "python3", "-u", "-c", greeter, addr };
@@ -1230,8 +1380,7 @@ test "native services: health checks as Docker runs them: not before the interva
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg = try servicesConfig(arena, &tmp);
-    const root_runner = std.os.linux.geteuid() == 0;
-    const addr = if (root_runner) "0.0.0.0" else "127.0.0.1";
+    const addr = "0.0.0.0";
     const port = try freePort();
     const port_text = try std.fmt.allocPrint(arena, "{d}", .{port});
     try fixtureImage(arena, &tmp, &cfg, "fixture+restarter:1", &.{
@@ -1245,7 +1394,7 @@ test "native services: health checks as Docker runs them: not before the interva
         var step = testStep(
             \\python3 - <<'EOF'
             \\import os, socket
-            \\try: print("got:", socket.create_connection(("localhost", int(os.environ["PORT"])), 3).recv(100).decode().strip())
+            \\try: print("got:", socket.create_connection(("db", int(os.environ["PORT"])), 3).recv(100).decode().strip())
             \\except OSError as e: print("got", "nothing:", e)
             \\EOF
         );
@@ -1399,8 +1548,25 @@ test "native services: postgres and redis from real images (ZIG_RUNNER_SERVICE_I
         \\    s = socket.create_connection((host, port), 5)
         \\    s.sendall(b"PING\r\n")
         \\    return s.recv(16).decode().strip()
+        \\def exactly(s, n):
+        \\    b = b""
+        \\    while len(b) < n:
+        \\        got = s.recv(n - len(b))
+        \\        if not got: break
+        \\        b += got
+        \\    return b
+        \\def pg_auth(host, port):
+        \\    s = socket.create_connection((host, port), 5)
+        \\    body = struct.pack("!i", 196608) + b"user\0postgres\0database\0postgres\0\0"
+        \\    s.sendall(struct.pack("!i", len(body) + 4) + body)
+        \\    kind = exactly(s, 1)
+        \\    if kind != b"R": return "an answer of kind %r" % kind
+        \\    code = struct.unpack("!ii", exactly(s, 8))[1]
+        \\    return "no password (trust)" if code == 0 else "a password (method %d)" % code
         \\print("pg by name:", pg("postgres", 5432))
         \\print("pg on localhost:", pg("localhost", 5432))
+        \\print("pg by name asks for", pg_auth("postgres", 5432))
+        \\print("pg on localhost asks for", pg_auth("localhost", 5432))
         \\print("redis by name:", redis("redis", 6379))
         \\print("redis relayed:", redis("localhost", 16379))
         \\EOF
@@ -1412,8 +1578,10 @@ test "native services: postgres and redis from real images (ZIG_RUNNER_SERVICE_I
             .image = .{ .lit = postgres },
             .env = &.{.{ .name = "POSTGRES_PASSWORD", .value = .{ .lit = "postgres" } }},
             .ports = &.{.{ .lit = "5432:5432" }},
-            // Over TCP: the entrypoint's first, set-up server listens on its socket alone.
-            .options = .{ .lit = "--health-cmd \"pg_isready -h 127.0.0.1\" " ++
+            // Over TCP: the entrypoint's first, set-up server listens on its socket alone. Its
+            // own connection is its loopback's, which the image's pg_hba.conf trusts: no
+            // password (#901).
+            .options = .{ .lit = "--health-cmd \"pg_isready -h 127.0.0.1 && psql -h 127.0.0.1 -U postgres -tAc 'select 1'\" " ++
                 "--health-interval 10s --health-timeout 5s --health-retries 5" },
         },
         .{
@@ -1434,6 +1602,10 @@ test "native services: postgres and redis from real images (ZIG_RUNNER_SERVICE_I
         "redis service is healthy.",
         "pg by name: postgres answers",
         "pg on localhost: postgres answers",
+        // Steps come from the job's address, which the image's `host all all all` rule covers,
+        // as on Docker: a password is asked for (#901).
+        "pg by name asks for a password",
+        "pg on localhost asks for a password",
         "redis by name: +PONG",
         "redis relayed: +PONG",
         "database system is ready to accept connections",

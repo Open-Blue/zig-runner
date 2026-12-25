@@ -155,12 +155,14 @@ pub fn apply(
 /// The rules of a rootless job's own network (`rootless_net.zig`), made by its helper in that
 /// namespace, which only the job's user namespace owns: what may leave the job by slirp4netns,
 /// which makes each connection from the host's network as the runner's user. As a root runner's
-/// job (`ruleBatch`'s `forward` and `input`): its own loopback, DNS to its nameservers, the
-/// prefixes the operator allows, then nothing in the private ranges around the host
-/// (`net.lan_blocked`, which holds slirp4netns's own 10.0.2.2, the host's loopback, and 10.0.2.3)
-/// nor at the host's own addresses (`own`), and the rest of the internet. Null when made, else why
-/// not. A step cannot change them: its user namespace is a child of the owner's, so it has no
-/// capability over this network.
+/// job (`ruleBatch`'s `forward` and `input`): its own loopback and its services' links
+/// (`net.services_subnet`), DNS to its nameservers, the prefixes the operator allows, then nothing
+/// in the private ranges around the host (`net.lan_blocked`, which holds slirp4netns's own
+/// 10.0.2.2, the host's loopback, and 10.0.2.3) nor at the host's own addresses (`own`), and the
+/// rest of the internet. The same for what the job's namespace forwards, its services' traffic
+/// (#901), but that to a service, which `servicesRules` decides. Null when made, else why not. A
+/// step cannot change them: its user namespace is a child of the owner's, so it has no capability
+/// over this network.
 pub fn jobEgress(dns: []const [4]u8, allow: []const net.Prefix, own: []const [4]u8) ?[]const u8 {
     var sock = Socket.open() catch return "cannot open an nftables netlink socket";
     defer sock.close();
@@ -168,43 +170,109 @@ pub fn jobEgress(dns: []const [4]u8, allow: []const net.Prefix, own: []const [4]
     var b: Batch = .init(&buf, sock.seq);
     b.tableMsg(.NEWTABLE, linux.NLM_F_CREATE);
     b.baseChain("output", "filter", hook_output, priority_filter);
+    b.baseChain("forward", "filter", hook_forward, priority_filter);
     var r = b.rule(table, "output", linux.NLM_F_APPEND);
     b.ifname(.oif, .eq, "lo\x00");
     b.verdict(nf_accept);
     b.endRule(r);
-    for (dns) |addr| for ([_]u8{ ipproto_udp, ipproto_tcp }) |proto| {
-        r = b.rule(table, "output", linux.NLM_F_APPEND);
-        b.payloadEq(nft_payload_network_header, 16, &addr);
-        b.l4proto(proto);
-        b.payloadEq(nft_payload_transport_header, 2, &.{ 0, 53 });
+    for ([_][]const u8{ "output", "forward" }) |chain| {
+        r = b.rule(table, chain, linux.NLM_F_APPEND);
+        b.ifname(.oif, .eq, net.service_link_prefix);
         b.verdict(nf_accept);
         b.endRule(r);
-    };
-    for (allow) |p| {
-        r = b.rule(table, "output", linux.NLM_F_APPEND);
-        b.destIn(p);
-        b.verdict(nf_accept);
-        b.endRule(r);
-    }
-    for (net.lan_blocked) |p| {
-        r = b.rule(table, "output", linux.NLM_F_APPEND);
-        b.destIn(p);
-        b.counter();
-        b.verdict(nf_drop);
-        b.endRule(r);
-    }
-    for (own) |a| {
-        r = b.rule(table, "output", linux.NLM_F_APPEND);
-        b.destIn(.{ .base = a, .len = 32 });
-        b.counter();
-        b.verdict(nf_drop);
-        b.endRule(r);
+        for (dns) |addr| for ([_]u8{ ipproto_udp, ipproto_tcp }) |proto| {
+            r = b.rule(table, chain, linux.NLM_F_APPEND);
+            b.payloadEq(nft_payload_network_header, 16, &addr);
+            b.l4proto(proto);
+            b.payloadEq(nft_payload_transport_header, 2, &.{ 0, 53 });
+            b.verdict(nf_accept);
+            b.endRule(r);
+        };
+        for (allow) |p| {
+            r = b.rule(table, chain, linux.NLM_F_APPEND);
+            b.destIn(p);
+            b.verdict(nf_accept);
+            b.endRule(r);
+        }
+        for (net.lan_blocked) |p| {
+            r = b.rule(table, chain, linux.NLM_F_APPEND);
+            b.destIn(p);
+            b.counter();
+            b.verdict(nf_drop);
+            b.endRule(r);
+        }
+        for (own) |a| {
+            r = b.rule(table, chain, linux.NLM_F_APPEND);
+            b.destIn(.{ .base = a, .len = 32 });
+            b.counter();
+            b.verdict(nf_drop);
+            b.endRule(r);
+        }
     }
     const bytes = b.finish();
     if (b.overflow) return "the job's rules do not fit their batch";
     const e = sock.send(bytes, b.first_seq, b.seq, b.acks) catch |err| return @errorName(err);
     if (e == .SUCCESS) return null;
     return explain(e);
+}
+
+/// The table of a job's services' rules, in the job's network namespace.
+pub const services_table = "zig_runner_services";
+
+/// A job's services' rules (#901), made in the job's network namespace by each service's helper
+/// as it makes the service's own (`net.serviceUp`), the table replaced whole in one transaction, so
+/// helpers starting together make the same rules. Into a service, only what it answers and what
+/// another service sends: nothing from beyond the job reaches one, as nothing reaches a job
+/// (P6); a step's connections are the job's own, not forwarded. Out of the job, its services'
+/// traffic as the job's address (masqueraded), under the job's own rules: the host's on a root
+/// runner, `jobEgress`'s on a rootless one. Null when made, else why not.
+pub fn servicesRules(subnet: net.Subnet) ?[]const u8 {
+    var sock = Socket.open() catch return "cannot open an nftables netlink socket";
+    defer sock.close();
+    var buf: [8 * 1024]u8 align(4) = undefined;
+    var b: Batch = .init(&buf, sock.seq);
+    b.tableNamed(.NEWTABLE, linux.NLM_F_CREATE, services_table);
+    b.tableNamed(.DELTABLE, 0, services_table);
+    b.tableNamed(.NEWTABLE, linux.NLM_F_CREATE, services_table);
+    b.baseChainIn(services_table, "forward", "filter", hook_forward, priority_filter);
+    b.baseChainIn(services_table, "postrouting", "nat", hook_postrouting, priority_srcnat);
+    const link = net.service_link_prefix;
+    var r = b.rule(services_table, "forward", linux.NLM_F_APPEND);
+    b.ifname(.oif, .eq, link);
+    b.replies();
+    b.verdict(nf_accept);
+    b.endRule(r);
+    r = b.rule(services_table, "forward", linux.NLM_F_APPEND);
+    b.ifname(.oif, .eq, link);
+    b.ifname(.iif, .eq, link);
+    b.verdict(nf_accept);
+    b.endRule(r);
+    r = b.rule(services_table, "forward", linux.NLM_F_APPEND);
+    b.ifname(.oif, .eq, link);
+    b.counter();
+    b.verdict(nf_drop);
+    b.endRule(r);
+    r = b.rule(services_table, "postrouting", linux.NLM_F_APPEND);
+    b.sourceIn(subnet);
+    b.ifname(.oif, .neq, link);
+    b.expr("masq");
+    b.endExpr(b.begin(nfta_expr_data));
+    b.endRule(r);
+    const bytes = b.finish();
+    if (b.overflow) return "the services' rules do not fit their batch";
+    var attempt: u32 = 0;
+    while (true) : (attempt += 1) {
+        const e = sock.send(bytes, b.first_seq, b.seq, b.acks) catch |err| return @errorName(err);
+        switch (e) {
+            .SUCCESS => return null,
+            // Another service's helper replacing the table at the same time.
+            .NOENT, .EXIST, .BUSY, .AGAIN => if (attempt < max_retries) {
+                pause(attempt);
+                continue;
+            },
+            else => return explain(e),
+        }
+    }
 }
 
 /// Where the processes of one host record which instances their jobs may reach (`net.allow`), one

@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A native job''s services now see a step''s connections from the job''s address, as on Docker, not from their own loopback: each service has a network namespace of its own, joined to the job''s, and a step reaches it by name or on `localhost` at its published ports as before. An image that trusts its loopback, such as postgres''s `host all all 127.0.0.1/32 trust`, now asks a step for its password, as on GitHub (#901). A port a service listens on but does not publish is now reached by the service''s name only, as on GitHub, not on `localhost`: add it to the service''s `ports:` to reach it there.'
+time: 2026-12-25T12:00:00.000000-05:00
