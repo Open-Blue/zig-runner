@@ -8,10 +8,11 @@
 #   compat-sweep.sh --bin PATH [--out DIR] [--repos FILE] [--only NAME[,NAME]] [--keep]
 #       --bin    the runner (a static musl build: e2e.sh build)
 #       --out    where the results go (a new directory under ~/.cache/zr-compat-sweep)
-#       --repos  the targets, one per line: NAME URL WORKFLOW[,WORKFLOW] [COMMIT]
+#       --repos  the targets, one per line: NAME URL WORKFLOW[,WORKFLOW] [COMMIT [MAX]]
 #                (default: the list at the end of this file). WORKFLOW is a file name under
 #                .github/workflows; the others are removed in one commit on top, so that only
-#                the chosen ones start. COMMIT pins the default branch's commit.
+#                the chosen ones start. COMMIT pins the default branch's commit. MAX is the
+#                most, in seconds, the target may take, where it needs more than ZR_SWEEP_MAX.
 #       --only   run only these targets
 #       --keep   leave the instance and the runner running at the end
 #
@@ -21,8 +22,9 @@
 # with the instance's Actions off, turn them on, push the commit that keeps the chosen workflows
 # (one push event), then wait for every job a Linux runner can
 # take while the runs move: progress is a job's state changing or the runner logging anything but
-# its health lines; 180 s with neither ends the wait (ZR_SWEEP_QUIET), and ZR_SWEEP_MAX (2400 s)
-# is the most a target may take. Jobs for other labels (windows-*, macos-*) are listed as
+# its health lines and its requests to the instance (a running job's UpdateTask is a heartbeat, a
+# few a second, which a hung job sends too); 180 s with neither ends the wait (ZR_SWEEP_QUIET),
+# and ZR_SWEEP_MAX (2400 s), or the target's own MAX where larger, is the most a target may take. Jobs for other labels (windows-*, macos-*) are listed as
 # `no-runner`. Writes $out/<name>/jobs.tsv (job, labels, status, conclusion), the jobs' logs, the
 # runner's and the logs' refusals (runner-notes.log, job-notes.log), and $out/summary.tsv. Needs root (Docker, the privileged container): run under sudo.
 #
@@ -44,7 +46,7 @@ itsdangerous https://github.com/pallets/itsdangerous tests.yaml 672971d66a2ef9f8
 chi https://github.com/go-chi/chi ci.yml 7a71d40988a63728d8a700c0667325ed29fd3933
 anyhow https://github.com/dtolnay/anyhow ci.yml d31ea48146d747359f550c4df79914b9c75aeefe
 gson https://github.com/google/gson build.yml e44a74aa314719656369f5f6773fe0d358f8a8cd
-node-postgres https://github.com/brianc/node-postgres ci.yml 2a5850fb0db18f5e40a642bbb4a4743de412ab54
+node-postgres https://github.com/brianc/node-postgres ci.yml 2a5850fb0db18f5e40a642bbb4a4743de412ab54 3600
 pgmgr https://github.com/rnubel/pgmgr ci.yml 0475d5c8e4a8fc69d459b21f9693dd5d107a897f
 whoami https://github.com/traefik/whoami ci.yml 1ce75d01b6978863647da42557a707a479da3a51
 http-https-echo https://github.com/mendhak/docker-http-https-echo build.yml 184fd2ab87a9dfbac4d25f1260f6028df855aead
@@ -185,9 +187,15 @@ IN
 	printf 'target\tcommit\tworkflow\tjob\tlabels\tresult\n' >"$out/summary.tsv"
 	local targets
 	if [[ -n $repos ]]; then targets=$(grep -v '^\s*#' "$repos" | grep .); else targets=$(default_targets); fi
-	while read -r name src wfs pin; do
+	local target_max
+	while read -r name src wfs pin most; do
 		[[ -z $only || ",$only," == *",$name,"* ]] || continue
-		(sweep_one "$name" "$src" "$wfs" "${pin:-}" "$url" "$secrets/token" "$out" "$work" "$quiet_max" "$wait_max" "$labels_ours" </dev/null) ||
+		target_max=$wait_max
+		if [[ -n ${most:-} ]]; then
+			[[ $most =~ ^[0-9]+$ ]] || { echo "compat-sweep: $name: MAX '$most' is not a number of seconds" >&2 && exit 2; }
+			((most <= wait_max)) || target_max=$most
+		fi
+		(sweep_one "$name" "$src" "$wfs" "${pin:-}" "$url" "$secrets/token" "$out" "$work" "$quiet_max" "$target_max" "$labels_ours" </dev/null) ||
 			echo "compat-sweep: $name: the sweep itself failed (see above)" >&2
 		cat "$out/$name/summary.tsv" >>"$out/summary.tsv" 2>/dev/null || true
 	done <<<"$targets"
@@ -203,6 +211,14 @@ api() { # token-file curl-args...
 }
 
 pyj() { python3 -I -c "$1"; }
+
+# How many of the runner's lines say something moved: all but its health lines and its requests to
+# the instance. Those it makes whether or not a job moves: FetchTask polls, and a running job's
+# UpdateTask (a heartbeat, a few a second, which a hung job sends too), UpdateLog and their retries.
+# A step's output, a job starting or ending, and the memory gate's lines all count.
+progress_lines() { # runner.log
+	grep -avc -e '^health:' -e 'path=/api/actions/runner\.v1\.RunnerService/' -e ': UpdateTask failed' "$1" 2>/dev/null || true
+}
 
 sweep_one() {
 	local name=$1 src=$2 wfs=$3 pin=$4 url=$5 tok=$6 out=$7 work=$8 quiet_max=$9 wait_max=${10} ours=${11}
@@ -291,9 +307,7 @@ for r in sorted(runs, key=lambda r: r["id"]):
 				END { print pending + 0 }' <<<"$state")
 			((lines > 0)) || break
 		fi
-		# The runner's own lines, but its health lines and its polls for a task, which it says
-		# whether or not a job runs.
-		now="$state $(grep -av 'health:' "$out/runner.log" 2>/dev/null | grep -avc 'RunnerService/FetchTask')"
+		now="$state $(progress_lines "$out/runner.log")"
 		if [[ $now != "$seen" ]]; then seen=$now quiet=0; else ((quiet += 5)); fi
 		sleep 5
 		((waited += 5))
