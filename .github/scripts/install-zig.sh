@@ -72,7 +72,28 @@ elif [ ! -d "$tree" ] || ! plain "$tree" || [ "$(digest "$tree" 2>/dev/null)" !=
 		# rewrote the tarball the first was checking. The rename is atomic, so the tarball at its
 		# name is always whole and checked; a later job's rename replaces it with the same bytes.
 		download=$(mktemp "$cache/.$dir.tar.xz.XXXXXX")
-		curl -fsSL -o "$download" "https://ziglang.org/download/$version/$dir.tar.xz"
+		# From Zig's community mirrors first, as ziglang.org asks of CI, and ziglang.org itself
+		# last. ziglang.org alone was the merge queue's slowest step: the e2e suite's tool cache
+		# job, which downloads on a fresh runner every time, took 15-24 s, but 192 s and 229 s on
+		# 2026-12-21 and 2026-12-26, which left the suite's later reruns no time (e2e/cache,
+		# attempt 3: not done within the suite's 300 s). Any mirror's bytes are checked against the
+		# same pinned checksum, so a mirror can only be slow or wrong, never trusted: a transfer
+		# under 1 MB/s for 15 s, an error or bytes that do not match move on to the next one.
+		fetched=""
+		while read -r mirror; do
+			if curl -fsSL --connect-timeout 10 --speed-limit 1048576 --speed-time 15 -o "$download" \
+				"$mirror/$dir.tar.xz?source=zig-runner-install-zig" 2>/dev/null && verified "$download"; then
+				fetched=$mirror
+				break
+			fi
+			echo "Zig $version: the mirror $mirror gave no checked $dir.tar.xz (an error, under 1 MB/s for 15 s, or other bytes); trying the next"
+		done < <(curl -fsSL --connect-timeout 10 -m 20 https://ziglang.org/download/community-mirrors.txt 2>/dev/null |
+			grep -E '^https://[^[:space:]]+$' | shuf -n 3 || true)
+		if [[ -n $fetched ]]; then
+			echo "Zig $version: downloaded from the mirror $fetched"
+		else
+			curl -fsSL -o "$download" "https://ziglang.org/download/$version/$dir.tar.xz"
+		fi
 		if ! verified "$download"; then
 			echo "Zig $version for $arch does not match its pinned checksum" >&2
 			rm -f "$download"
