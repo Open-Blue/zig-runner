@@ -138,6 +138,11 @@ the trust scope.
 **How images are named and listed:**
 
 - Tags are a per-job index, removed with the job. No tag is shared across jobs or trust scopes.
+- `docker images` takes the filters `reference` (`docker images NAME[:TAG]`, matched as Docker
+  matches it: the tag, then its name alone, with `*` and `?` stopping at a `/`), `dangling` and
+  `label`. With a `reference` filter an image is listed with only the tags that match. Another
+  filter (`before`, `since`, `until`) is answered 501 by name, since a filter not applied would
+  list the wrong images.
 - The image ID is a hash of the image config and the final step key, not Docker's value. Real OCI
   digests come with push (stage 3).
 
