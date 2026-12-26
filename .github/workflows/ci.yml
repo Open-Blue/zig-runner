@@ -1030,5 +1030,8 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           name: forge-live-${{ matrix.forge }}
-          path: ${{ runner.temp }}/forge-live/run-*/runner.log
+          path: |
+            ${{ runner.temp }}/forge-live/run-*/runner.log
+            ${{ runner.temp }}/forge-live/run-*/runner-lost.log
+            ${{ runner.temp }}/forge-live/run-*/proxy.log
           if-no-files-found: ignore
