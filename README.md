@@ -167,7 +167,7 @@ the job in "Set up job", saying which.
 | [docs/EXTENDING.md](docs/EXTENDING.md) | Adding to it: worked examples at each extension point |
 | [docs/docker-api.md](docs/docker-api.md) | The plan for `docker build`, `run` and `push` in steps, with no daemon |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Measurements on the reference machine, a Raspberry Pi 5 |
-| [docs/SCALING-STUDY.md](docs/SCALING-STUDY.md) | The scaling study on kingfisher (#528): the plan, the estimates, the commands for the window |
+| [docs/SCALING-STUDY.md](docs/SCALING-STUDY.md) | The scaling study on kingfisher (#528): the results, what limits each runner, and how to run it again |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Changing it: set-up, hooks, branches and versions, tests, the changelog |
 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | The code of conduct (Contributor Covenant 2.1), and where to report a breach |
 | [docs/CI.md](docs/CI.md) | The CI pipeline, workflow by workflow, and how it is hardened |

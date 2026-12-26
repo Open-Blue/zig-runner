@@ -3,7 +3,9 @@
 Where each runner stops scaling on one larger machine: zig-runner, actions/runner, act_runner and
 forgejo-runner, the same work on each. This page is the run plan and the commands for the window.
 The harness lives in the companion `runner-bench` repository (`tools/scale/pools.sh`,
-`tools/scale/study.py`; `docs/kingfisher-study.md` there). Nothing here has run on kingfisher yet.
+`tools/scale/study.py`; `docs/kingfisher-study.md` there). It ran on 2026-12-25: the results are
+under "Results", and what the run found in the harness and in zig-runner's tests under "What the
+run found".
 
 ## The machine
 
@@ -117,10 +119,10 @@ For small jobs the expected first limits differ by kind:
 - **zr-gh, the GitHub API.** Every zig-runner job on GitHub costs two REST calls: a
   just-in-time registration and its deletion. A token's 5,000 calls an hour are about 2,500 jobs an
   hour, or 40 a minute. With e2e jobs of 10-20 s that is reached near 8-12 jobs at once. A personal
-  token is also shared with the driver's own `gh` calls when it is the same user. Use a GitHub App
-  for `zr-gh` (its own 5,000 an hour or more); the study then measures the App's limit. That
-  measurement is what question 5 (#231) needs: the scale-set API registers once per scale set,
-  not once per job.
+  token is also shared with the driver's own `gh` calls when it is the same user. The run used a
+  personal token all the same (no App: #899) and did not meet the limit: e2e's four steps were
+  about 1,500 jobs in 30 minutes, under an hour's 5,000 calls. A longer step would; that is what
+  question 5 (#231) needs, as the scale-set API registers once per scale set, not once per job.
 - **gha, no API limit.** Persistent runners make no REST call per job. They are expected to meet
   memory and CPU of 64 listener processes, and Docker for the service and `docker://` jobs.
 - **The Forgejo kinds, Forgejo itself.** It is capped at 2 CPUs and runs on SQLite, so a
@@ -178,6 +180,60 @@ Not tested here, by decision: anything that registers on GitHub (`zr-gh`, `gha`)
 were printed by `study.py --dry-run`, and `pools.sh up gha` refuses to start without the trees the
 maintainer registers.
 
+## Results
+
+kingfisher, 2026-12-25 (16 cores, 32 threads, 64 GB). Each step kept that many runs going at once;
+an e2e run is seven small jobs, a build run one `zig build test` of zig-runner. The runners:
+zig-runner v1.2.0 native on GitHub (`zr-gh`) and on Forgejo (`zr-fj`), actions/runner 2.339.1 with
+64 slots, act_runner and forgejo-runner (job containers on the host's network, the only mode with
+`services:`). The tables are `tools/scale/summary.py`'s, cut to these columns.
+
+### e2e
+
+| Runner | Step | Jobs | Failed | Jobs a minute | Queue p50 | CPU p95 | Pool memory |
+|---|---|---|---|---|---|---|---|
+| zig-runner, GitHub | 1 / 8 | 133 / 672 | 0 / 0 | 24 / 114 | 1 s | 12 / 24 % | 2.7 / 7.2 GB |
+| actions/runner | 1 / 8 | 84 / 714 | 0 / 0 | 14 / 114 | 1 s | 23 / 68 % | 28 / 35 GB |
+| zig-runner, Forgejo | 1 / 8 | 196 / 1176 | 0 / 0 | 37 / 211 | 1 s | 16 / 36 % | 2.6 / 2.9 GB |
+| act_runner | 1 / 8 | 70 / 441 | 0 / 5 | 12 / 62 | 4 s | 12 / 39 % | 0.2 GB |
+| forgejo-runner | 1 / 8 | 63 / 490 | 0 / 0 | 10 / 77 | 1 s | 11 / 55 % | 0.1 GB |
+
+- On GitHub, zig-runner kept up with actions/runner (114 jobs a minute at step 8 for both) on a
+  third of its CPU and a fifth of its memory: actions/runner's 64 slots are 64 .NET processes.
+- On Forgejo, zig-runner ran 2.7 to 3.4 times the jobs of act_runner and forgejo-runner at step 8.
+- act_runner failed 12 service jobs over its steps and forgejo-runner 7: on the host's network
+  each job's Redis binds `*:6379`, and two at once collide ("Address in use"). zig-runner gives each
+  service a network namespace of its own (#907).
+
+### Warm builds
+
+| Runner | Steps | Clean through | Run p50 | Where it stopped |
+|---|---|---|---|---|
+| zig-runner, GitHub | 1–12 | 8 (40 jobs) | 72 s | step 12: 8 of 42 failed, every one a test's own timeout at 100 % CPU |
+| zig-runner, Forgejo | 1–16 | 4 (20 jobs) | 75 s | steps 8–16: the shared zig-local race (#908, fixed after v1.2.0) |
+| actions/runner | 1–2 | 1 (2 jobs) | 1111 s | step 2: two suites collide on host-wide test names (#911) |
+| act_runner | 1 | — | 1058 s | 1 of 2 failed: the watch-off thrash test OOM-killed (#912) |
+| forgejo-runner | 1 | 1 (2 jobs) | 1012 s | one step only, as actions/runner |
+
+The build times are not like for like, and are not a speed-up to quote: under zig-runner the outer
+job is not root, so the suite's root tests skip, and its Zig cache stays between jobs; under the
+others the root tests run on the host. What the builds show is where each stops: zig-runner at 12
+builds on 32 threads, when the machine is full; the others at 2, when two runs of a suite that
+assumes a host of its own meet on one.
+
+## What the run found
+
+In the harness (runner-bench, fixed on `docs/scaling-study`): run numbers that started again at
+every step, so a later step's run had an earlier one's nonce and zig-runner rightly replayed it;
+`gh api` refusing job logs with terminal escape sequences unless `--allow-escape-sequences`; a
+nested job's "Reused from" line taken for the job's own; a wipe that deleted a stopped job's lock
+and then failed on its still-mounted network namespace.
+
+In zig-runner: #908 (the shared zig-local cache's `current` moved under a running build, fixed in
+#909), the localhost test's `::1` expectation on a host whose hosts file maps `::1` to
+`ip6-localhost` alone (#910), the root tests' fixed host-wide names (#911), and the watch-off thrash
+test's OOM kill (#912).
+
 ## The window
 
 Everything below is for the maintainer. Agents do not register runners on GitHub and do not change
@@ -202,10 +258,9 @@ git -C ~/projects/runner-bench archive docs/scaling-study \
   | ssh -t $KF 'sudo install -d -m 0755 /opt/runner-bench && sudo tar -x --no-same-owner -C /opt/runner-bench'
 ```
 
-A GitHub App for `zr-gh` (Settings, Developer settings, GitHub Apps, New GitHub App): webhook off;
-repository permissions Administration read and write, Actions read, Metadata read; installed on
-`Open-Blue/zr-scaling-study` only. Generate a private key, note the App ID, and
-`scp` the `.pem` to kingfisher's `/tmp`. Then on kingfisher:
+zig-runner's GitHub credential for `zr-gh` is a token (`GH_TOKEN`) for the window only, no GitHub
+App: the study ran on the maintainer's `gh` token, written to a root-only file and shredded at the
+end (a registration-token mode, as actions/runner's `config.sh`, is #899). Then on kingfisher:
 
 ```sh
 # the pools' tool, the runners (downloaded and checked), the job image of act_runner and forgejo-runner
@@ -213,11 +268,10 @@ sudo install -d -m 0755 /opt/zrb && sudo install -m 0755 /opt/runner-bench/tools
 sudo /opt/zrb/pools.sh install
 sudo docker build -t zrb-deb -f /opt/runner-bench/tools/forge/job.Dockerfile /opt/runner-bench/tools/forge
 
-# zig-runner's GitHub credentials: the App, its key readable by root alone (APP_ID: the App's ID)
-sudo install -d -m 0700 /etc/zrb
-sudo install -m 0600 -o root -g root /tmp/APP.pem /etc/zrb/app.pem && shred -u /tmp/APP.pem
-printf 'GH_APP_ID=%s\nGH_APP_PRIVATE_KEY_FILE=/etc/zrb/app.pem\nGH_SCOPE=Open-Blue/zr-scaling-study\n' APP_ID \
-  | sudo tee /etc/zrb/zr-gh.env >/dev/null && sudo chmod 0600 /etc/zrb/zr-gh.env
+# zig-runner's GitHub credential, readable by root alone (from the laptop: the token never lands
+# in a file there)
+# laptop: { printf 'GH_TOKEN=%s\nGH_SCOPE=Open-Blue/zr-scaling-study\n' "$(gh auth token)"; } \
+#   | ssh $KF 'sudo install -d -m 0700 /etc/zrb && sudo install -m 0600 -o root -g root /dev/stdin /etc/zrb/zr-gh.env'
 
 # the throwaway Forgejo, on 127.0.0.1 and kingfisher's tailnet address (its ROOT_URL), on two threads of
 # its own, as your user. Not loopback alone: zig-runner v1.2.0's native checkout cannot fetch from an
@@ -313,7 +367,7 @@ gh api repos/Open-Blue/zr-scaling-study/actions/runners --paginate -q '.runners[
   | xargs -I{} gh api -X DELETE repos/Open-Blue/zr-scaling-study/actions/runners/{}
 ```
 
-Uninstall the GitHub App on github.com (Settings, Applications) or delete it. Then load the series
+Then load the series
 into ClickHouse (runner-bench `tools/ch/load.py load DIR`), run `tools/scale/report.py` and
 `compare.py`, put the curves and each kind's first limit in BENCHMARKS.md, and open an issue for
 each limit zig-runner should move.
