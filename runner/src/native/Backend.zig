@@ -13950,6 +13950,16 @@ test "root runner: with the memory watch off, a thrashing step is never stopped 
     const off = try runNativeJob(arena, cfg, testJob(&.{thrashStep(15, 100)}), .root);
     if (std.mem.indexOf(u8, off.text, "no-python") != null) return error.SkipZigTest;
     try std.testing.expect(std.mem.indexOf(u8, off.text, "stalled at its memory limit") == null);
+    // The kernel's OOM, not the watch, may still end it where Python takes more than zr-test2's
+    // (GitHub's arm64 runner did, #912, with 200 MB held): what the test is about held, as the
+    // line above shows, and the thrash did not run to its end, so there is no more to see.
+    if (std.mem.indexOf(u8, off.text, "not-stopped") == null and
+        std.mem.indexOf(u8, off.text, "the kernel killed") != null)
+    {
+        std.debug.print("memory watch off test skipped: the kernel OOM-killed the thrash before " ++
+            "its end, with no stall line\n", .{});
+        return error.SkipZigTest;
+    }
     try expectLines(off.text, &.{"not-stopped"});
 }
 
