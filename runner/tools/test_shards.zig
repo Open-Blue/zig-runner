@@ -233,10 +233,39 @@ fn heavyCheckPath(environ_map: *const std.process.Environ.Map) ?[]const u8 {
 /// them, and slows them about tenfold. Under it (ZIG_TEST_SANITIZE_THREAD=1, zig-test.sh) they
 /// are skipped, saying so; the Tests jobs run them without it. Measured in a database part under
 /// ThreadSanitizer: 69 s, 51 s and 35 s, the rest of the part's tests 20 s.
+///
+/// The allocation-failure tests here start no thread, and neither does the code they call. They
+/// held zr-rock's Database tests for over 300 s each, four shards at once, until the jobs' shared
+/// 5.7 GB was reached and the step was killed (2026-12-26). Those whose code runs on threads stay
+/// under ThreadSanitizer: the Store's (its fsync threads), a layer applied (a piped decompress),
+/// OCI manifests (a prefetch group), the test registry's and the network library's (a server).
 const untouched_by_tsan = [_][]const u8{
     "zstd decoders: every bit of the small seeds flipped",
-    "allocation failures: the job message",
     "native oci zstd: a stream that is wrong is refused with a reason, never read out of bounds",
+    "allocation failures: the job message",
+    "allocation failures: action metadata, valid and not",
+    "allocation failures: with no stack traces the sample falls back to a stride, and with them it follows the sites",
+    "allocation failures: a leak after one failure is found",
+    "allocation failures: YAML",
+    "allocation failures: expressions",
+    "allocation failures: regular expressions",
+    "allocation failures: HPACK",
+    "allocation failures: hashFiles patterns and the walk",
+    "allocation failures: the broker's messages",
+    "allocation failures: OCI image references and registry challenges",
+    "allocation failures: tar headers, GNU long names and PAX records",
+    "allocation failures: a task is converted or fails with OutOfMemory, never leaks",
+    "allocation failures: the state saved and loaded",
+    "allocation failures: a response's string",
+    "allocation failures: a matcher file loaded, with a pattern refused and a file that is not one",
+    "allocation failures: a container's options, ports and volumes",
+    "allocation failures: a Dockerfile parsed, substituted and planned",
+    "allocation failures: hashFiles over layers, links and exclusions",
+    "allocation failures: a directory's lock file",
+    "allocation failures: a directory made where a dead runner left a half-made one",
+    "allocation failures: libzstd's reader, its state and its buffers",
+    "allocation failures: zlib-ng's reader, its state and its buffers",
+    "allocation failures: the Zig zstd decoder, from its state to a window grown for a frame",
 };
 
 fn skippedUnderTsan(name: []const u8) bool {
