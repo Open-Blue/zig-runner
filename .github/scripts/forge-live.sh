@@ -219,6 +219,10 @@ mkdir -p /store/tmp /store/state /store/native
 export TMPDIR=/store/tmp
 # Three runners, for the burst: the runs before it come one at a time, so one runner takes each.
 export RUNNER_PREWARM=false RUNNER_COUNT=3
+# No Zig seed: no workflow here builds Zig, and each start of the runner would download the release
+# (57 MB, from ziglang.org) before it fetched a task. A slow ziglang.org (173 s once) held the lost
+# check's runner, started again, past the 180 s a run may go without moving (e2e.sh does the same).
+export RUNNER_ZIG_SEED_VERSIONS=
 # Pull requests too, for cache-pr: a fork's is run, in the untrusted scope (its head is the fork).
 export RUNNER_TRUSTED_REFS='refs/heads/main,refs/pull/*' RUNNER_TRUSTED_EVENTS=workflow_dispatch,pull_request RUNNER_LABELS=live
 export RUNNER_PLATFORM="$FORGE_PLATFORM" RUNNER_GITEA_URL="$FORGE_URL" RUNNER_GITEA_FETCH_INTERVAL=1
@@ -279,7 +283,8 @@ IN
 		while ((quiet < 180 && waited < 900)); do
 			state=$(api "$url/api/v1/repos/zradmin/main/actions/runs/$rid" | python3 -I -c 'import json,sys; r=json.load(sys.stdin); s=r["status"]; print((r.get("conclusion") or "") if s == "completed" else s)')
 			case $state in success | failure | cancelled | skipped) break ;; esac
-			now="$state $(grep -avc 'health:' "$out/runner.log" 2>/dev/null)"
+			# Both runners' logs: the one started again through the proxy writes its own.
+			now="$state $({ cat "$out/runner.log" "$out/runner-lost.log" 2>/dev/null || true; } | grep -avc 'health:' || true)"
 			if [[ $now != "$seen" ]]; then seen=$now quiet=0; else ((quiet += 2)); fi
 			sleep 2
 			((waited += 2))
@@ -346,13 +351,17 @@ IN
 			tail -n 30 "$out/runner-lost.log" >&2 2>/dev/null || true
 			failed=1
 		fi
-		# One log for the artifact and the failure's tail.
-		cat "$out/runner-lost.log" >>"$out/runner.log" 2>/dev/null || true
 	fi
 	cp "$out/runner.log" "$out/runner.log.keep" 2>/dev/null || true
 	if ((failed)); then
 		echo "forge-live: a run did not end as it should; the runner's log:" >&2
 		tail -n 80 "$out/runner.log" >&2
+		# The runner started again through the proxy logs on its own (the container's root owns
+		# runner.log, so the host cannot add to it).
+		if [[ -s $out/runner-lost.log ]]; then
+			echo "forge-live: the log of the runner started again through the proxy:" >&2
+			tail -n 80 "$out/runner-lost.log" >&2
+		fi
 		exit 1
 	fi
 	echo "forge-live: $forge: all runs ended as they should"
