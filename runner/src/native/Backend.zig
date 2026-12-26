@@ -16197,7 +16197,7 @@ test "native docker api: docker run -t: a pty of the container's own as its stdi
         \\read -r pid _ _ _ _ sid _ < /proc/1/stat; [ "$pid" = "$sid" ] && echo session-leader
         \\EOF
         \\body=$(python3 -c 'import json, sys; print(json.dumps({"Image": "zr-test/run:1", "Tty": True, "HostConfig": {"ConsoleSize": [30, 100]}, "Cmd": ["sh", "-c", sys.argv[1]]}))' "$(cat /tmp/checks.sh)")
-        \\echo "create: $(c -X POST -H 'Content-Type: application/json' -d "$body" 'http://localhost/v1.52/containers/create?name=t' | cut -c1-8)"
+        \\echo "create: $(c -X POST -H 'Content-Type: application/json' -d "$body" 'http://localhost/v1.52/containers/create?name=t')"
         \\c -X POST http://localhost/v1.52/containers/t/start
         \\echo "wait: $(c -X POST http://localhost/v1.52/containers/t/wait)"
         \\c 'http://localhost/v1.52/containers/t/logs?stdout=1&stderr=1' > /tmp/tty.log
