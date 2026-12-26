@@ -3236,7 +3236,7 @@ const FakeCli = struct {
         cli.grpc_end = .{ .fd = pair[0] };
         cli.grpc = .init(testing.allocator, testing.io, .client, cli.grpc_end.sink());
         cli.made[0] = true;
-        cli.grpc.limits.wait_ms = 1000;
+        cli.grpc.limits.wait_ms = call_wait_ms;
         try cli.grpc.start();
         try cli.spawnConn(0);
         try cli.openTunnel(methods);
@@ -3328,8 +3328,7 @@ const FakeCli = struct {
         cli.grpc_end = .{ .fd = grpc.fd };
         cli.grpc = .init(testing.allocator, testing.io, .client, cli.grpc_end.sink());
         cli.made[0] = true;
-        // A call that does not answer in a second fails the test: no answer may hang.
-        cli.grpc.limits.wait_ms = 1000;
+        cli.grpc.limits.wait_ms = call_wait_ms;
         try cli.grpc.start();
         try cli.spawnConn(0);
     }
@@ -3393,6 +3392,12 @@ const FakeCli = struct {
             cli.direct_fd = -1;
         }
     }
+
+    /// How long a call of the CLI's may go unanswered before it fails the test: no answer may
+    /// hang. Not a second, as it was: a tunnelled session's Solve took longer than that under a
+    /// pre-push's nine shards (2026-12-26), and the tests are of the answers, not of how soon
+    /// they come.
+    const call_wait_ms = 30_000;
 
     const Answer = struct { messages: []const []const u8, status: h2.Status, message: []const u8 };
 
