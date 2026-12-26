@@ -110,6 +110,42 @@ ends, its name, and its output if it failed; then a summary with each check's ti
 skipped, and the fix for one that failed. A check's own output is hidden unless it fails.
 `PRE_PUSH_VERBOSE=1 git push` shows every check's output.
 
+The build caches outlive each push's worktree: Zig's local cache and zr-net's cargo target are kept
+in `~/.cache/zig-runner-hooks` (`zig-local`, `cargo-target`), so a push compiles only what it changed.
+Before, each push compiled the runner and its tests from nothing, twice (the build and tests, then
+the overlayfs run). `ZIG_LOCAL_CACHE_DIR` and `CARGO_TARGET_DIR` move them. Nothing evicts them:
+remove the directory when it grows too big.
+
+**On another host.** `ZR_HOOKS_REMOTE=user@host git push` runs pre-push's checks there instead, over
+ssh ([`.githooks/lib/remote.sh`](.githooks/lib/remote.sh)). Use it where this machine's own run is
+slow or partial: a Mac runs the checks in a Linux VM, where the native backend's sandbox tests skip,
+and its Zig need not be the project's, since nothing is built here.
+
+- **What travels:** each pushed commit, as a git bundle of what main does not hold, over ssh's stdin.
+  The host keeps a clone (`ZR_HOOKS_REMOTE_DIR`, default `~/zig-runner-hooks`), fetches main from the
+  project's own URL, and checks the commit out in a worktree of its own.
+- **Whose checks:** the commit's own (its `.githooks`), as CI runs a pull request's. The push itself
+  still goes from this machine, so the host needs no credentials of the project's.
+- **What the host needs:** git, Zig, Rust, and Docker for the overlayfs run. Go is needed only for
+  lefthook; without it, `bash-runner.sh` shows the same checks. `ZR_HOOKS_REMOTE_PATH` puts
+  directories first on the host's PATH (`:`-separated, `~` its home).
+- **Sharing the host:** `ZR_HOOKS_REMOTE_LOCK=FILE` takes turns with the host's other heavy work, as
+  a flock on FILE.
+- **Reaching the host:** `ZR_HOOKS_REMOTE_SSH` is the ssh command, for a key or a jump host.
+
+For example, a Linux box reached through a jump host, whose Zig and Rust are in a tool cache:
+
+```sh
+export ZR_HOOKS_REMOTE=me@build-box
+export ZR_HOOKS_REMOTE_SSH="ssh -i $HOME/.ssh/build-box -J jump-host"
+export ZR_HOOKS_REMOTE_LOCK=/tmp/heavy.lock
+export ZR_HOOKS_REMOTE_PATH="~/toolcache/zig/0.17.0/zig-x86_64-linux-0.17.0:~/toolcache/rust/1.99.1/x86_64/bin"
+git push -u origin HEAD
+```
+
+A user outside the host's docker group can put a `docker` of its own first on that PATH, one that
+runs `sudo -n docker "$@"`.
+
 Two runners show this, both from `checks.sh`:
 
 - **[lefthook](https://github.com/evilmartians/lefthook)**, when Go is installed: built once, pinned
