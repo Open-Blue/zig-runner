@@ -962,8 +962,11 @@ test "extraction makes a mode 000 directory usable by the job's user" {
 }
 
 /// The listing a job prints of its workspace, for comparing a tree from git with one from a tarball:
-/// every path but `.git` with its type, mode, size and mtime, and the files' hashes.
-const tree_listing = "echo BEGIN-LIST''ING; find . -path ./.git -prune -o -printf '%P|%y|%m|%s|%T@\\n' | sort; " ++
+/// every path but `.git` with its type, mode, size and mtime, and the files' hashes. A directory's
+/// size is the file system's, not its tree's: on tmpfs it counts the entries, so git's root, with
+/// its `.git` beside the rest, is 20 more than the tarball's; on ext4 both are 4096. So none.
+const tree_listing = "echo BEGIN-LIST''ING; find . -path ./.git -prune -o -type d -printf '%P|%y|%m|-|%T@\\n' " ++
+    "-o -printf '%P|%y|%m|%s|%T@\\n' | sort; " ++
     "find . -path ./.git -prune -o -type f -exec sha256sum {} + | sort -k2; readlink link; echo END-LIST''ING";
 
 fn expectSucceeded(res: job_steps.Result, text: []const u8, steps: usize) !void {
