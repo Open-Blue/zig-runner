@@ -4,6 +4,102 @@ Eleven open-source repositories' own CI workflows, unchanged, run on zig-runner 
 does not work natively. The first run (2026-12-19, runner 9ecfd399) is at the end. Each rerun,
 against the fixes aimed at the gaps of the one before, comes above it, the latest first.
 
+## Fourth rerun, 2026-12-25 (the MLP check, a third time)
+
+The same eleven repositories, commits, script and settings as the third rerun, on zr-test2: Gitea
+28.3.0, root, native backend, the per-job Docker API, 2 jobs at once, a 4 GB runner container,
+`ZR_SWEEP_PREWARM=true` (`native store ready in 221.1 s`). The runner was built from main at
+22532f8a (`zig-runner e2e-22532f8`), x86_64 musl ReleaseSafe, as `e2e.sh build` builds it. The
+fixes since the third rerun are the four gaps it ranked:
+
+- the seeds' use-after-free (#896);
+- a service's clients seen from the bridge, not the loopback (#907);
+- buildx's git info for provenance (#904);
+- a thrash at the jobs' shared total stopped (#905).
+
+As before, gson ran again with a 3.5 GB limit (`ZR_SWEEP_MEMORY=5g ZR_SWEEP_JOB_MB=3584`), and
+http-https-echo with QEMU's arm64 handler registered on the host (`tonistiigi/binfmt --install
+arm64`, removed afterwards with `echo -1 > /proc/sys/fs/binfmt_misc/qemu-aarch64`). Two later
+builds ran one repository each:
+
+- gson at 3.5 GB on main at 5de30b5, with #918: the memory gate counts the jobs' shared total.
+- http-https-echo with the handler, on #919: `docker images` takes filters.
+
+### Per repository
+
+Linux jobs only, as passed / failed / cancelled / skipped, and "not run" for jobs no runner took.
+"Before" is the third rerun. anyhow's `pre_ci` caller entry is not counted, as before.
+
+| Repo | Before | After | What changed |
+|---|---|---|---|
+| chalk | 2 / 0 / 0 / 0 | 2 / 0 / 0 / 0 | |
+| itsdangerous | 6 / 0 / 0 / 0 | 6 / 0 / 0 / 0 | |
+| chi | 4 / 0 / 0 / 0 | 4 / 0 / 0 / 0 | |
+| anyhow | 9 / 2 / 0 / 0 | 9 / 2 / 0 / 0 | |
+| gson | 7 / 1 / 1 / 0 | 7 / 1 / 1 / 0 | GraalVM JDK 21 stalled at 2.0 GB again, and was stopped by the stall check |
+| gson, 3.5 GB | 0 / 0 / 0 / 0, 9 not finished | 4 / 1 / 4 / 0 | the thrash at the shared total is stopped now (#905): JDK 17 after 122 s, and fail-fast cancelled four |
+| gson, 3.5 GB, with #918 | | 9 / 0 / 0 / 0 | the gate held jobs back while the total was short; nothing stalled |
+| node-postgres | 1 / 11 / 0 / 0 | 10 / 1 / 0 / 0, 1 not finished | the SCRAM tests pass (#907). PostgreSQL 13 failed two load tests' 2 s timeouts; Node 26 x PostgreSQL 18 passed at 02:13, after the sweep's 2400 s |
+| pgmgr | 6 / 0 / 0 / 0 | 6 / 0 / 0 / 0 | |
+| whoami | 0 / 1 / 0 / 0 | 0 / 1 / 0 / 0 | |
+| http-https-echo | 0 / 1 / 0 / 0 | 0 / 1 / 0 / 0 | no handler: setup-qemu's line, by design |
+| http-https-echo, qemu-aarch64 registered | 0 / 1 / 0 / 0 | 0 / 1 / 0 / 0 | build-push-action passes now (#904); the repository's `tests.sh` asks `docker images -q`, which the API refused |
+| http-https-echo, qemu-aarch64 registered, with #919 | | 0 / 1 / 0 / 0 | the image check passes now; tests.sh's first `docker run -d -t` is refused (#920) |
+| zig-clap, 2 jobs at once | 3 / 0 / 0 / 0, 3 not run | 6 / 0 / 0 / 0 | no crash (#896), with the same `kind=zig_seed what=not_seeded version=0.18.0-dev.1708` line |
+| podinfo | 0 / 0 / 0 / 0, 1 not run | 0 / 1 / 0 / 0 | reached; fails at `gh attestation verify`, as anyhow does |
+| **All, default settings** | **38 / 16 / 1 / 0, 4 not run** | **50 / 7 / 1 / 0, 1 not finished** | 59 jobs |
+
+The disk reached the store's floor (10%, 7828 MiB) twice, late in the run. The store evicted 277
+and 672 MiB of layers, and no job failed for it.
+
+### What still fails
+
+| Repo, job | Cause | Whose | Evidence (log line) |
+|---|---|---|---|
+| http-https-echo: build, qemu-aarch64 registered, with #919 | `tests.sh` starts each test's server with `docker run -d ... -t`, and the API refuses a TTY | zig-runner gap (new: Docker API, #920) | `docker: Error response from daemon: not supported by zig-runner yet: a container with a TTY (docker run -t); run it without -t` |
+| http-https-echo: build, qemu-aarch64 registered | the repository's `tests.sh` checks that its image was built with `docker images -q mendhak/http-https-echo:testing 2> /dev/null`, which sends a `reference` filter. The API answered any filter 501, so the empty answer read as no image | zig-runner gap (new: Docker API, image filters); fixed in #919 | `Docker image mendhak/http-https-echo:testing not found. Exiting.`, after `docker images` listed `mendhak/http-https-echo   testing   c43ae3005c07` |
+| node-postgres: Node.js 26 x PostgreSQL 13 | pg-native's two load tests did not finish within mocha's 2 s, beside another job on the 4-CPU VM. The other eleven jobs passed them | harness timing (two jobs at once), not shown to be the runner's | `1) Load tests single client and many queries: Error: Timeout of 2000ms exceeded.` |
+| gson: GraalVM Native Image test (JDK 21), at 2.0 GB; JDK 25 cancelled | native-image needs more than the jobs' 2.0 GB; at 3.5 GB both pass | harness (a 4 GB runner on a 6 GB VM) | `The job stalled at its memory limit (2.0 GB, RUNNER_NATIVE_MEMORY_MAX_MB) for 121 s: its processes spent 50% of that time waiting for memory, with nothing killed, so the step was stopped.` |
+| gson at 3.5 GB, without #918: Build on JDK 17, and four cancelled | the two first Maven builds and the pre-warm's seed build filled the shared 3.5 GB (`jobs=3`). The stall check now stops the youngest, and says why. The gate admitted both, since it did not count the shared total; #918 makes it | zig-runner gap, fixed in #918 | `warn: kind=step_memory_stall_total step=3 window_s=122 full_pct=50 peak_mb=1526 total_mb=3584 jobs=3 younger=0`, and `The jobs stalled at their shared memory limit (3.5 GB, RUNNER_NATIVE_MEMORY_TOTAL_MB) for 122 s` |
+| anyhow: Documentation, Outdated; podinfo: test | `gh attestation verify` asks api.github.com with the instance's token | Gitea difference (harness) | `Error: HTTP 401: Bad credentials (https://api.github.com/orgs/fluxcd/attestations/...)` (podinfo's Flux Schema CLI step), and the same for dtolnay |
+| whoami: Main Process | golangci-lint built with Go 1.26, on Go `stable` (1.27) | repository's own (toolchain drift) | `panic: file requires newer Go version go1.27 (application built with go1.26)` |
+
+All four fixes held:
+
+- zig-clap ran its six jobs with the seed that cannot be downloaded in its tool cache.
+- node-postgres's suites passed their SCRAM tests (`can connect using sasl/scram with channel
+  binding disabled ✔`).
+- With the handler, build-push-action's `docker buildx build` built the image.
+- gson's thrash at 3.5 GB ended in two minutes with the reason in the log, where the third rerun's
+  hung for the 40 minutes the sweep allows.
+
+Seen but failing nothing: setup-qemu's image cache still warns `not supported by zig-runner yet:
+GET /images/get`. anyhow's `pre_ci` is refused by name (`This runner does not run jobs from
+'schedule' events`), as before.
+
+The sweep's 2400 s per repository is short for node-postgres at two jobs at once. Its twelve jobs
+also wait their turn at the memory gate (`job 44 waited 154075 ms for room in memory`). The last job
+passed three minutes after the cap, and is counted above as not finished.
+
+### Ranked, what is left
+
+1. **`docker images` with a filter** (http-https-echo): fixed in #919. With it, the repository's tests reach their first container.
+2. **`docker run -t`** (http-https-echo, #920): a container with a TTY, on 22 of `tests.sh`'s 25
+   `docker run`s. Behind it are a port published under another number (`-p 8080:8888`) and a bind
+   mount (`-v`), both already on the stage plan.
+3. **Memory** on this 6 GB VM: gson's native-image needs more than the jobs' 2.0 GB (the harness's
+   size, not a runner gap). At 3.5 GB, with #918, gson passes 9 of 9.
+
+The Gitea differences (`gh attestation verify` needs a github.com token; upload-artifact v4+ is
+refused) and the method's limits below remain, and so does whoami's own failure.
+
+The MLP's bar, a real repository's CI working natively unchanged, is met by 50 of the 59 eligible
+Linux jobs (38 in the third rerun), and by 51 counting node-postgres's job that passed after the
+cap. By repository it is met by 5 of the 11 (chalk, itsdangerous, chi, pgmgr, zig-clap), up from 4.
+gson meets it at 3.5 GB with #918. node-postgres is one load test's timing from the bar, anyhow and
+podinfo a github.com token, and http-https-echo the operator's QEMU handlers and #920. whoami's
+failure is its own.
+
 ## Third rerun, 2026-12-22 (the MLP check, again)
 
 The same eleven repositories, commits, script and settings as the second rerun, on zr-test2 with a
