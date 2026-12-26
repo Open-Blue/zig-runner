@@ -9169,6 +9169,9 @@ const TestResolver = struct {
         errdefer lock.close(io);
         _ = std.process.run(arena, io, .{ .argv = &.{ "ip", "netns", "del", ns } }) catch
             return error.NoIp;
+        // A veth left by a run that crashed: gone with its peer, before ours is made.
+        delVeth(arena);
+        errdefer delVeth(arena);
         errdefer _ = std.process.run(arena, io, .{ .argv = &.{ "ip", "netns", "del", ns } }) catch {};
         try ip(arena, &.{ "netns", "add", ns });
         try ip(arena, &.{ "link", "add", "zrtdns0", "type", "veth", "peer", "name", "eth0", "netns", ns });
@@ -9238,8 +9241,17 @@ const TestResolver = struct {
 
     fn stop(r: *TestResolver, arena: Allocator) void {
         r.child.kill(std.testing.io);
+        // `ip netns del` only unmounts the namespace: the kernel destroys it, and the veth with
+        // it, later, once nothing holds it. Deleting the veth here takes both ends at once, so
+        // the next run that takes the lock finds no `zrtdns0` (#911).
+        delVeth(arena);
         _ = std.process.run(arena, std.testing.io, .{ .argv = &.{ "ip", "netns", "del", ns } }) catch {};
         r.lock.close(std.testing.io);
+    }
+
+    /// Deletes the host's end of the resolver's veth, and with it the peer, if it is there.
+    fn delVeth(arena: Allocator) void {
+        _ = std.process.run(arena, std.testing.io, .{ .argv = &.{ "ip", "link", "del", "zrtdns0" } }) catch return;
     }
 
     fn ip(arena: Allocator, args: []const []const u8) !void {
