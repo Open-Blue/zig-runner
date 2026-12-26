@@ -16200,16 +16200,16 @@ test "native docker api: docker run -t: a pty of the container's own as its stdi
         \\EOF
         \\c -X POST 'http://localhost/v1.52/images/create?fromImage=zr-test/run&tag=1' >/dev/null
         \\body=$(python3 -c 'import json, sys; print(json.dumps({"Image": "zr-test/run:1", "Tty": True, "HostConfig": {"ConsoleSize": [30, 100]}, "Cmd": ["sh", "-c", sys.argv[1]]}))' "$(cat /tmp/checks.sh)")
-        \\echo "create: $(c -X POST -H 'Content-Type: application/json' -d "$body" 'http://localhost/v1.52/containers/create?name=t')"
-        \\c -X POST http://localhost/v1.52/containers/t/start
-        \\echo "wait: $(c -X POST http://localhost/v1.52/containers/t/wait)"
-        \\c 'http://localhost/v1.52/containers/t/logs?stdout=1&stderr=1' > /tmp/tty.log
+        \\echo "create: $(c -X POST -H 'Content-Type: application/json' -d "$body" 'http://localhost/v1.52/containers/create?name=tt')"
+        \\c -X POST http://localhost/v1.52/containers/tt/start
+        \\echo "wait: $(c -X POST http://localhost/v1.52/containers/tt/wait)"
+        \\c 'http://localhost/v1.52/containers/tt/logs?stdout=1&stderr=1' > /tmp/tty.log
         \\tr -d '\r' < /tmp/tty.log | sed 's/^/tty: /'
         \\od -An -c /tmp/tty.log | sed 's/^/tty bytes:/'
         \\echo "first bytes: $(head -c 3 /tmp/tty.log)"
         \\echo "line ends: $(grep -c "$(printf '\r')\$" /tmp/tty.log)"
-        \\echo "inspect: $(c http://localhost/v1.52/containers/t/json | grep -o '"Tty":[a-z]*')"
-        \\echo "resize stopped: $(c -X POST -o /dev/null -w '%{http_code}' 'http://localhost/v1.52/containers/t/resize?h=40&w=120')"
+        \\echo "inspect: $(c http://localhost/v1.52/containers/tt/json | grep -o '"Tty":[a-z]*')"
+        \\echo "resize stopped: $(c -X POST -o /dev/null -w '%{http_code}' 'http://localhost/v1.52/containers/tt/resize?h=40&w=120')"
         \\if command -v docker >/dev/null; then
         \\  docker run --rm -t zr-test/run:1 sh -c 'tty; echo hi' > /tmp/attached.out
         \\  docker run -d -t --name bg zr-test/run:1 sh -c 'tty; echo hi' >/dev/null
