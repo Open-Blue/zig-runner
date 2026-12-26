@@ -279,3 +279,34 @@ v4.3.0 and v3.4.3 ([CI.md](CI.md)).
   disk's floor. One entry may be at most 10 GB, as on GitHub, or the volumes' cap when that is less.
   Entries outlive the runner's restarts; the address changes with them (the port is new), which only
   means that a step whose environment names it misses the step cache once.
+
+## github.com's API
+
+A job's token is the instance's: `${{ secrets.GITHUB_TOKEN }}` and `${{ github.token }}` are what
+the instance sends with the task, and github.com refuses them. A step that sends that token to
+api.github.com fails with `HTTP 401: Bad credentials`, whatever the runner. The common cases:
+
+- `gh attestation verify` of a tool the workflow downloads from a github.com release. The
+  compatibility sweep's anyhow (`Documentation`, `Outdated`) and podinfo (`test`, the Flux Schema
+  CLI step) fail this way ([COMPAT-SWEEP.md](COMPAT-SWEEP.md)).
+- `gh release download`, `gh api` and actions that read github.com's API with `github.token` (a
+  setup action's version lookup, for example), when they are given the job's token.
+
+This is a difference of the instance, not of zig-runner, and no runner setting changes it.
+
+- **On GitHub's side,** make a fine-grained token with "Public repositories (read-only)" access
+  and no permissions. Public data needs nothing more, and `gh attestation verify` reads public
+  attestations.
+- **On the instance,** keep that token as a repository or organisation secret, for example
+  `GH_COM_TOKEN`.
+- **In the workflow,** pass that secret to the steps that call github.com, in place of the job's
+  token:
+
+```yaml
+- run: gh attestation verify "$file" --owner fluxcd
+  env:
+    GH_TOKEN: ${{ secrets.GH_COM_TOKEN }}
+```
+
+A step that only downloads a release over HTTPS (`curl -L https://github.com/...`) needs no token,
+and is subject to github.com's limit for anonymous requests.
