@@ -9140,6 +9140,15 @@ test "an image without /etc/resolv.conf or /etc/hosts gets the job's, in a step 
     try expectLines(r.text, &.{ "action-hosts", "action-resolv" });
 }
 
+/// The host-wide lock of the root tests' fixtures on the host's own network (`TestResolver`'s
+/// namespace, veth and TEST-NET-2 addresses; the bridge peer of the relay's test), held while one
+/// is up. Their names and addresses are fixed, as the tests' assertions name them, so two runs of
+/// the suite on one host (two CI jobs on a runner without a network of their own each, or two
+/// shards of one run) take turns instead of meeting there (#911).
+fn hostNetLock(arena: Allocator, io: std.Io) !std.Io.File {
+    return lockFile(arena, io, "/run/zig-runner-test-host-net.lock", true);
+}
+
 /// A resolver for the root tests, as Tailscale's MagicDNS is to razorbill: on no uplink, but on
 /// an interface of its own (a veth to a network namespace of the test's, TEST-NET-2, the host at
 /// 198.51.100.1), at 198.51.100.53 and .54, with a TCP port that is not DNS (8080). The host routes
@@ -9150,11 +9159,14 @@ test "an image without /etc/resolv.conf or /etc/hosts gets the job's, in a step 
 /// asked at. `error.NoIp` without iproute2's `ip`.
 const TestResolver = struct {
     child: std.process.Child,
+    lock: std.Io.File,
 
     const ns = "zrtest-dns";
 
     fn start(arena: Allocator) !TestResolver {
         const io = std.testing.io;
+        const lock = try hostNetLock(arena, io);
+        errdefer lock.close(io);
         _ = std.process.run(arena, io, .{ .argv = &.{ "ip", "netns", "del", ns } }) catch
             return error.NoIp;
         errdefer _ = std.process.run(arena, io, .{ .argv = &.{ "ip", "netns", "del", ns } }) catch {};
@@ -9221,12 +9233,13 @@ const TestResolver = struct {
         var ready = child.stdout.?.readerStreaming(io, &ready_buf);
         const line = (try ready.interface.takeDelimiter('\n')) orelse return error.ResponderDidNotStart;
         try std.testing.expectEqualStrings("ready", line);
-        return .{ .child = child };
+        return .{ .child = child, .lock = lock };
     }
 
     fn stop(r: *TestResolver, arena: Allocator) void {
         r.child.kill(std.testing.io);
         _ = std.process.run(arena, std.testing.io, .{ .argv = &.{ "ip", "netns", "del", ns } }) catch {};
+        r.lock.close(std.testing.io);
     }
 
     fn ip(arena: Allocator, args: []const []const u8) !void {
@@ -10545,11 +10558,18 @@ test "a container job's ports: published on the host, never another job's nor a 
         \\print("bridge=" + r)
         \\'
     , .{hp});
-    const bridged = std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", bridge_script } }) catch |e| {
-        std.debug.print("the bridge peer could not be made: {s}\n", .{@errorName(e)});
-        return e;
+    const bridged = bridged: {
+        const lock = try hostNetLock(arena, io);
+        defer lock.close(io);
+        // A run that died here left its peer: gone first, under the lock, as after.
+        const remove: []const []const u8 = &.{ "sh", "-c", "ip netns del zrtpeer; ip link del zrtbr0" };
+        _ = std.process.run(arena, io, .{ .argv = remove }) catch {};
+        defer _ = std.process.run(arena, io, .{ .argv = remove }) catch {};
+        break :bridged std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", bridge_script } }) catch |e| {
+            std.debug.print("the bridge peer could not be made: {s}\n", .{@errorName(e)});
+            return e;
+        };
     };
-    _ = std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", "ip netns del zrtpeer; ip link del zrtbr0" } }) catch {};
     if (std.mem.indexOf(u8, bridged.stdout, "bridge=") == null) std.debug.print("{s}{s}\n", .{ bridged.stdout, bridged.stderr });
     // Accepted by the host's socket and closed by the relay at once, or not let in at all.
     try std.testing.expect(std.mem.indexOf(u8, bridged.stdout, "bridge=hello") == null);
