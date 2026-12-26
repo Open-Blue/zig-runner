@@ -145,6 +145,14 @@ pub const Spec = struct {
         /// stderr, as Docker keeps it apart from its stdout. Opened by the helper while it is
         /// still the host's user that may.
         stderr: []const u8,
+        /// `docker run -t`: the container's program gets a pty of its own `/dev/pts` as its
+        /// stdin, stdout and stderr, and as its controlling terminal in a session of its own, as
+        /// runc starts one. The pty's master is read into the helper's stdout (`copyPty`), so its
+        /// output is one stream, as Docker gives a TTY container's; the FIFO above is unused.
+        tty: bool = false,
+        /// The window's size from the create (`HostConfig.ConsoleSize`); 0 leaves the kernel's.
+        rows: u16 = 0,
+        cols: u16 = 0,
     };
 
     /// `--hostname`, `--shm-size` and `--tmpfs`, as `docker create` sets them on the job container.
@@ -868,6 +876,30 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
         },
     }
 
+    // A TTY container's pty reader, forked before the step's PID namespace is made: outside it,
+    // it outlives the container's processes and takes the last of their output (`copyPty`). Not a
+    // thread: the kernel makes none in a process past `unshare(CLONE_NEWPID)`, and a thread
+    // before the user namespace's join would keep the helper from joining it.
+    var pty: PtyInit = .{};
+    var pty_reader: ?linux.pid_t = null;
+    if (spec.docker) |d| if (d.tty) {
+        var pair: [2]linux.fd_t = undefined;
+        check("make the pty's socket pair", linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &pair));
+        const rc = linux.fork();
+        check("fork the pty's reader", rc);
+        if (rc == 0) {
+            // Only the socket and the helper's stdout: not PID 1's end, nor the FIFO or the
+            // service's state file the helper holds.
+            _ = linux.close(pair[1]);
+            if (stderr >= 0) _ = linux.close(stderr);
+            if (status >= 0) _ = linux.close(status);
+            copyPty(pair[0]);
+        }
+        _ = linux.close(pair[0]);
+        pty_reader = std.math.cast(linux.pid_t, rc) orelse fatal("fork the pty's reader", @as(u32, 10));
+        pty = .{ .sock = pair[1], .rows = d.rows, .cols = d.cols };
+    };
+
     // 2. The step's own namespaces, owned by the user namespace; its first process is PID 1.
     check("unshare(mount, pid, uts, ipc)", linux.unshare(linux.CLONE.NEWNS | linux.CLONE.NEWPID |
         linux.CLONE.NEWUTS | linux.CLONE.NEWIPC));
@@ -956,15 +988,20 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
         else
             .{ .search = .{ .name = spec.argv[0], .env = env } };
         const in_image = spec.container != null or spec.docker != null;
-        stepInit(arena, root, shmSize(spec), workdir, spec.uid, spec.gid, spec.groups, nnp, alive[0], in_image, stderr, program, argv, envp);
+        stepInit(arena, root, shmSize(spec), workdir, spec.uid, spec.gid, spec.groups, nnp, alive[0], in_image, stderr, pty, program, argv, envp);
     }
     _ = linux.close(alive[0]);
-    // The child has its own: the FIFO's end is the container's processes' alone.
+    // The child has its own: the FIFO's end is the container's processes' alone, and so is the
+    // pty's socket, so the reader hears its end if PID 1 fails before it hands the pty over.
     if (stderr >= 0) _ = linux.close(stderr);
+    if (pty.sock >= 0) _ = linux.close(pty.sock);
     const st = if (spec.service) |s|
         health.supervise(arena, spec, s, @intCast(pid), root, status, env)
     else
         superviseStep(@intCast(pid), spec.container != null or spec.docker != null, early);
+    // The container's processes are gone with its PID 1, and with them every end of the pty's
+    // slave: the reader takes what is left in the pty and ends.
+    if (pty_reader) |r| waitReader(r);
     for (spec.files) |f| if (!f.keep) {
         // Its bind first: a mount point cannot be removed in the namespace it is mounted in. A
         // build's secret's target is removed with its stubs below, and only if made for it.
@@ -993,6 +1030,149 @@ fn openStderr(arena: Allocator, path: []const u8) linux.fd_t {
     // F_SETFL leaves the access mode alone: no status flag, so no O_NONBLOCK.
     check("make the container's stderr blocking", linux.fcntl(fd, linux.F.SETFL, 0));
     return fd;
+}
+
+/// A TTY container's pty, for its PID 1 (`Spec.Docker.tty`): the socket its master is handed to
+/// the helper's reader on, and the window's size; `sock` -1 for none.
+const PtyInit = struct {
+    sock: linux.fd_t = -1,
+    rows: u16 = 0,
+    cols: u16 = 0,
+};
+
+/// PID 1's pty: a new one of the container's own `/dev/pts`, unlocked, its slave its user's (as
+/// runc gives a `-t` container's console to the process's user) and at the size asked for. Its
+/// master goes to the helper's reader (`copyPty`) and is closed here: no process of the
+/// container's holds it. Returns the slave.
+fn openPty(arena: Allocator, pty: PtyInit, uid: u32, gid: u32) linux.fd_t {
+    const flags: linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true };
+    const m = linux.open("/dev/ptmx", flags, 0);
+    check("open /dev/ptmx", m);
+    const master = fdOf("open /dev/ptmx", m);
+    var unlock: c_int = 0;
+    check("unlock the pty", linux.ioctl(master, linux.T.IOCSPTLCK, @intFromPtr(&unlock)));
+    var n: c_uint = 0;
+    check("find the pty's number", linux.ioctl(master, linux.T.IOCGPTN, @intFromPtr(&n)));
+    const path = std.fmt.allocPrintSentinel(arena, "/dev/pts/{d}", .{n}, 0) catch oom();
+    const s = linux.open(path, flags, 0);
+    check("open the pty", s);
+    const slave = fdOf("open the pty", s);
+    check("give the pty to the container's user", linux.fchown(slave, uid, gid));
+    if (pty.rows > 0 and pty.cols > 0) {
+        const size: std.posix.winsize = .{ .row = pty.rows, .col = pty.cols, .xpixel = 0, .ypixel = 0 };
+        check("set the pty's size", linux.ioctl(slave, linux.T.IOCSWINSZ, @intFromPtr(&size)));
+    }
+    check("hand the pty to the helper", sendFd(pty.sock, master));
+    _ = linux.close(master);
+    _ = linux.close(pty.sock);
+    return slave;
+}
+
+/// The helper's pty reader: the master PID 1 hands over (none if PID 1 failed first), copied to
+/// the helper's stdout, the container's output, until every end of the slave has closed (EIO,
+/// once the container's processes are gone). Never returns.
+fn copyPty(sock: linux.fd_t) noreturn {
+    const master = recvFd(sock) orelse linux.exit_group(0);
+    _ = linux.close(sock);
+    var buf: [16 * 1024]u8 = undefined;
+    while (true) {
+        const n = linux.read(master, &buf, buf.len);
+        switch (linux.errno(n)) {
+            .SUCCESS => if (n == 0) break,
+            .INTR, .AGAIN => continue,
+            // EIO: no slave is left.
+            else => break,
+        }
+        var done: usize = 0;
+        while (done < n) {
+            const w = linux.write(1, buf[done..n].ptr, n - done);
+            switch (linux.errno(w)) {
+                .SUCCESS => done += w,
+                .INTR => {},
+                // The runner has gone: nothing reads the output any more.
+                else => linux.exit_group(0),
+            }
+        }
+    }
+    linux.exit_group(0);
+}
+
+/// Until the pty's reader has ended, with the container's last output written.
+fn waitReader(pid: linux.pid_t) void {
+    var status: i32 = 0;
+    while (true) {
+        const rc = linux.waitpid(pid, &status, 0);
+        if (linux.errno(rc) != .INTR) return;
+    }
+}
+
+/// A descriptor from a system call's result, which `check` has passed.
+fn fdOf(what: []const u8, rc: usize) linux.fd_t {
+    const ebadf: u32 = 9;
+    return std.math.cast(linux.fd_t, rc) orelse fatal(what, ebadf);
+}
+
+/// Where a control message's data starts (`CMSG_DATA`), and the room one descriptor's message
+/// takes (`CMSG_SPACE(sizeof(int))`).
+const cmsg_data_at = std.mem.alignForward(usize, @sizeOf(linux.cmsghdr), linux.cmsg_align);
+const cmsg_space = cmsg_data_at + std.mem.alignForward(usize, @sizeOf(linux.fd_t), linux.cmsg_align);
+const native_endian = @import("builtin").cpu.arch.endian();
+
+/// Sends `fd` on the socket `sock` (`SCM_RIGHTS`), with one byte to carry it.
+fn sendFd(sock: linux.fd_t, fd: linux.fd_t) usize {
+    const one = [1]u8{0};
+    const iov = [_]std.posix.iovec_const{.{ .base = &one, .len = one.len }};
+    var control: [cmsg_space]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
+    std.mem.writeInt(usize, control[0..@sizeOf(usize)], cmsg_data_at + @sizeOf(linux.fd_t), native_endian);
+    std.mem.writeInt(i32, control[@offsetOf(linux.cmsghdr, "level")..][0..4], linux.SOL.SOCKET, native_endian);
+    std.mem.writeInt(i32, control[@offsetOf(linux.cmsghdr, "type")..][0..4], linux.SCM.RIGHTS, native_endian);
+    std.mem.writeInt(linux.fd_t, control[cmsg_data_at..][0..@sizeOf(linux.fd_t)], fd, native_endian);
+    const msg: linux.msghdr_const = .{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = iov.len,
+        .control = &control,
+        .controllen = control.len,
+        .flags = 0,
+    };
+    while (true) {
+        const rc = linux.sendmsg(sock, &msg, 0);
+        if (linux.errno(rc) != .INTR) return rc;
+    }
+}
+
+/// The descriptor `sendFd` sent on `sock`, close-on-exec here; null when the other end closed
+/// without one.
+fn recvFd(sock: linux.fd_t) ?linux.fd_t {
+    var one: [1]u8 = undefined;
+    var iov = [_]std.posix.iovec{.{ .base = &one, .len = one.len }};
+    var control: [cmsg_space]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
+    var msg: linux.msghdr = .{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = iov.len,
+        .control = &control,
+        .controllen = control.len,
+        .flags = 0,
+    };
+    const rc = while (true) {
+        const rc = linux.recvmsg(sock, &msg, linux.MSG.CMSG_CLOEXEC);
+        if (linux.errno(rc) != .INTR) break rc;
+    };
+    if (linux.errno(rc) != .SUCCESS or rc == 0) return null;
+    return fdIn(control[0..@min(msg.controllen, control.len)]);
+}
+
+/// The descriptor in one `SCM_RIGHTS` control message, as `recvmsg` filled it in; null for any
+/// other.
+fn fdIn(control: []const u8) ?linux.fd_t {
+    if (control.len < cmsg_data_at + @sizeOf(linux.fd_t)) return null;
+    const level = std.mem.readInt(i32, control[@offsetOf(linux.cmsghdr, "level")..][0..4], native_endian);
+    const kind = std.mem.readInt(i32, control[@offsetOf(linux.cmsghdr, "type")..][0..4], native_endian);
+    if (level != linux.SOL.SOCKET or kind != linux.SCM.RIGHTS) return null;
+    return std.mem.readInt(linux.fd_t, control[cmsg_data_at..][0..@sizeOf(linux.fd_t)], native_endian);
 }
 
 /// Where the step's `/` is mounted: the container's overlay for a Docker action, else the job's.
@@ -2238,6 +2418,7 @@ fn stepInit(
     alive: linux.fd_t,
     in_image: bool,
     stderr: linux.fd_t,
+    pty: PtyInit,
     program: Program,
     argv: [*:null]const ?[*:0]const u8,
     envp: [*:null]const ?[*:0]const u8,
@@ -2261,6 +2442,9 @@ fn stepInit(
     // BuildKit makes a missing working directory; one that cannot be made fails the step.
     _ = linux.mkdir(workdir, 0o755);
     check("chdir to the working directory", linux.chdir(workdir));
+    // A TTY container's pty, of its own /dev/pts (`makeDev`), while PID 1 is still the
+    // namespace's root: its master to the helper's reader, its slave the program's below.
+    const slave: linux.fd_t = if (pty.sock >= 0) openPty(arena, pty, uid, gid) else -1;
 
     dropCapabilities();
     // The filter goes in while PID 1 is still the namespace's root: without no_new_privs (the
@@ -2281,13 +2465,23 @@ fn stepInit(
     // the job's own root (`runStep`).
     if (no_new_privs)
         check("no_new_privs", linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0));
-    // The step gets no stdin, as on GitHub.
-    const devnull = linux.open("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-    check("open /dev/null", devnull);
-    _ = linux.dup2(@intCast(devnull), 0);
-    // From here the helper's failures would be the step's output; the step's stderr is its
-    // stdout, as the script's `exec 2>&1` would make it anyway. An API container's is its own.
-    _ = linux.dup2(if (stderr >= 0) stderr else 1, 2);
+    if (slave >= 0) {
+        // `docker run -t`: a session of its own, the pty its controlling terminal and its stdin,
+        // stdout and stderr, as runc starts a `-t` container's process. Its output is the pty's,
+        // one stream, as in Docker; its stdin reads nothing, as no `-i` writes to it.
+        check("start a session", linux.setsid());
+        check("make the pty the controlling terminal", linux.ioctl(slave, linux.T.IOCSCTTY, 0));
+        for ([_]linux.fd_t{ 0, 1, 2 }) |to| check("give the pty to the program", linux.dup2(slave, to));
+        _ = linux.close(slave);
+    } else {
+        // The step gets no stdin, as on GitHub.
+        const devnull = linux.open("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        check("open /dev/null", devnull);
+        _ = linux.dup2(@intCast(devnull), 0);
+        // From here the helper's failures would be the step's output; the step's stderr is its
+        // stdout, as the script's `exec 2>&1` would make it anyway. An API container's is its own.
+        _ = linux.dup2(if (stderr >= 0) stderr else 1, 2);
+    }
     // Nothing but those three reaches the step's program. Every descriptor the runner opens is
     // close-on-exec, but one it inherited without (a service manager's, a wrapper script's) would
     // otherwise pass through to the step: inside the sandbox, past `pivot_root`, where a
@@ -3150,4 +3344,34 @@ test "a host path swapped for a symlink after its check fails to open, wherever 
     try tmp.dir.symLink(io, "../outside", "allowed/mid", .{});
     const middle = openHostPath(arena, sub);
     try std.testing.expect(middle == .err and middle.err == .LOOP);
+}
+
+test "sandbox: a TTY's master goes over the socket as SCM_RIGHTS, and a message of any other kind gives no descriptor" {
+    var pair: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &pair)));
+    defer for (pair) |p| {
+        _ = linux.close(p);
+    };
+    var pipe: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&pipe, .{ .CLOEXEC = true })));
+    defer _ = linux.close(pipe[0]);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(sendFd(pair[1], pipe[1])));
+    _ = linux.close(pipe[1]);
+    const got = recvFd(pair[0]) orelse return error.TestUnexpectedResult;
+    // The descriptor that came is the pipe's write end: what is written to it is read at the other.
+    try std.testing.expectEqual(@as(usize, 2), linux.write(got, "hi", 2));
+    _ = linux.close(got);
+    var buf: [4]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), linux.read(pipe[0], &buf, buf.len));
+    try std.testing.expectEqualStrings("hi", buf[0..2]);
+    // The other end closed with nothing sent: no descriptor.
+    _ = linux.close(pair[1]);
+    pair[1] = -1;
+    try std.testing.expectEqual(@as(?linux.fd_t, null), recvFd(pair[0]));
+    // Too short, or not SCM_RIGHTS.
+    try std.testing.expectEqual(@as(?linux.fd_t, null), fdIn(&.{ 1, 2, 3 }));
+    var other: [cmsg_space]u8 = @splat(0);
+    std.mem.writeInt(i32, other[@offsetOf(linux.cmsghdr, "level")..][0..4], linux.SOL.SOCKET, native_endian);
+    std.mem.writeInt(i32, other[@offsetOf(linux.cmsghdr, "type")..][0..4], linux.SCM.CREDENTIALS, native_endian);
+    try std.testing.expectEqual(@as(?linux.fd_t, null), fdIn(&other));
 }

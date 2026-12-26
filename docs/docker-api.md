@@ -196,6 +196,29 @@ reaches the runner through a FIFO the sandbox's helper opens for it, so the two 
 Docker keeps them. `logs` and `attach` read the file from where they start; the file is the stream.
 It is bounded (256 MiB a container): past that, output is dropped and the log says so once.
 
+**A TTY (`docker run -t`):** the container's program gets a pty, as runc gives one:
+
+- The pty comes from the container's own `/dev/pts` (a `devpts` of its own, `newinstance`).
+- It is the program's stdin, stdout and stderr, and its controlling terminal, in a session of its
+  own. `tty` prints `/dev/pts/0`.
+- `TERM=xterm` is set unless the image or the request sets `TERM`.
+- The window's size is the create's (`ConsoleSize`, which the CLI sends from a terminal).
+
+PID 1 opens the pty inside the sandbox and hands its master to the sandbox's helper over a socket
+(`SCM_RIGHTS`). A reader the helper forked before it made the container's PID namespace copies the
+master into the helper's stdout. Being outside that namespace, the reader outlives the container's
+processes and takes the last of their output.
+
+Docker's log of a TTY container is one stream, and so is this one: all of it is stdout, and the
+pty's own line endings (`\r\n`) are kept. `docker logs` and `attach` send it raw
+(`application/vnd.docker.raw-stream`), with no frame headers, and `docker inspect` shows
+`Config.Tty: true`.
+
+A resize (`POST /containers/{id}/resize`) is answered 200 while the container runs, as Docker
+answers it, and is not applied: the master is the helper's, out of the runner's reach, so a TTY
+keeps its create's size. The CLI asks for a resize only when its own output is a terminal, which a
+job's step never is. `-i` (stdin) is still not served.
+
 **Options:** each option of a create is carried out or refused by name, never ignored. An option at
 its zero value (as the CLI sends every one it was not given) asks for nothing.
 
@@ -203,14 +226,13 @@ its zero value (as the CLI sends every one it was not given) asks for nothing.
   `--uts` or `--userns host`, `--device`, `--cap-add`, `--cgroup-parent`. Two privileged
   containers are stood in for instead, and run nothing: buildx's builder (5b) and setup-qemu's
   `tonistiigi/binfmt` ([QEMU's binfmt handlers](#qemus-binfmt-handlers)).
-- Not yet (501): bind mounts and volumes (`-v`, `--mount`, `--volumes-from`), a TTY (`-t`), stdin
-  (`-i`), other networks and their aliases, `-p` under another port than the container's own (a
+- Not yet (501): bind mounts and volumes (`-v`, `--mount`, `--volumes-from`), stdin (`-i`), other networks and their aliases, `-p` under another port than the container's own (a
   container has the job's network, where its port is already reachable as itself), restart
   policies, resource limits per container, any `--security-opt` but `no-new-privileges`, health
   checks, and any option not named here.
 
 **Not yet (501, each naming what is missing):** `docker exec`, `attach` to a running container's
-stdin, `top`, `stats`, `cp`, `export`, `pause`, `rename`, `update`, `restart`, a TTY's resize;
+stdin, `top`, `stats`, `cp`, `export`, `pause`, `rename`, `update`, `restart`;
 `docker logs --timestamps`, `--since`, `--until`; a pull by digest; `docker kill -s` with a signal
 other than KILL, TERM or INT.
 

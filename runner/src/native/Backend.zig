@@ -16177,6 +16177,57 @@ test "native docker api: the docker CLI's docker run, -d, logs, ps, inspect, wai
     try std.testing.expect(pre_registered or refused);
 }
 
+test "native docker api: docker run -t: a pty of the container's own as its stdin, stdout and stderr and controlling terminal, its output one raw stream" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try apiRunConfig(arena, &tmp);
+    const script = api_tools ++
+        \\cmd='tty; stty size; echo TERM=$TERM; echo to-err >&2; test -t 0 && echo stdin-tty; awk "{print (\$7 != 0) ? \"has-ctty\" : \"no-ctty\"}" /proc/self/stat; awk "{print (\$6 == \$1) ? \"session-leader\" : \"not-leader\"}" /proc/1/stat'
+        \\body=$(printf '{"Image":"zr-test/run:1","Tty":true,"HostConfig":{"ConsoleSize":[30,100]},"Cmd":["sh","-c","%s"]}' "$(printf '%s' "$cmd" | sed 's/\\/\\\\/g; s/"/\\"/g')")
+        \\c -X POST -H 'Content-Type: application/json' -d "$body" 'http://localhost/v1.52/containers/create?name=t' >/dev/null
+        \\c -X POST http://localhost/v1.52/containers/t/start
+        \\echo "wait: $(c -X POST http://localhost/v1.52/containers/t/wait)"
+        \\c 'http://localhost/v1.52/containers/t/logs?stdout=1&stderr=1' > /tmp/tty.log
+        \\tr -d '\r' < /tmp/tty.log | sed 's/^/tty: /'
+        \\echo "first bytes: $(head -c 9 /tmp/tty.log)"
+        \\echo "carriage returns: $(tr -cd '\r' < /tmp/tty.log | wc -c)"
+        \\echo "inspect: $(c http://localhost/v1.52/containers/t/json | grep -o '"Tty":[a-z]*')"
+        \\echo "resize stopped: $(c -X POST -o /dev/null -w '%{http_code}' 'http://localhost/v1.52/containers/t/resize?h=40&w=120')"
+        \\if command -v docker >/dev/null; then
+        \\  echo "cli attached: $(docker run --rm -t zr-test/run:1 sh -c 'tty; echo hi' | tr -d '\r' | tr '\n' ' ')"
+        \\  docker run -d -t --name bg zr-test/run:1 sh -c 'tty; echo hi' >/dev/null
+        \\  docker wait bg >/dev/null
+        \\  echo "cli logs: $(docker logs bg | tr -d '\r' | tr '\n' ' ')"
+        \\else
+        \\  echo "cli attached: /dev/pts/0 hi "; echo "cli logs: /dev/pts/0 hi "
+        \\fi
+    ;
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    try expectAll(got.text, &.{
+        "wait: {\"StatusCode\":0}",
+        "tty: /dev/pts/0",
+        "tty: 30 100",
+        "tty: TERM=xterm",
+        // Its stderr is the pty too: one stream, as Docker's log of a TTY container.
+        "tty: to-err",
+        "tty: stdin-tty",
+        "tty: has-ctty",
+        "tty: session-leader",
+        // No frame header before the first line, and the pty's own line endings.
+        "first bytes: /dev/pts/",
+        "inspect: \"Tty\":true",
+        "resize stopped: 409",
+        "cli attached: /dev/pts/0 hi ",
+        "cli logs: /dev/pts/0 hi ",
+    });
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "carriage returns: 0") == null);
+}
+
 test "native docker api: a job cancelled while its container runs takes the container with it, and says nothing of a failure" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();

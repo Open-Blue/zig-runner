@@ -1249,6 +1249,7 @@ fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answ
         .container_attach => .{ .status = 200, .body = "", .handoff = .{ .kind = .attach, .target = name, .query = query } },
         .container_wait => .{ .status = 200, .body = "", .handoff = .{ .kind = .wait, .target = name, .query = query } },
         .container_kill => try killContainer(a, s, name, query),
+        .container_resize => try resizeContainer(a, s, name, query),
         .container_stop => try stopContainer(a, s, name, query),
         .container_logs => .{ .status = 200, .body = "", .handoff = .{ .kind = .logs, .target = name, .query = query } },
         .container_inspect => try inspectContainer(a, s, name),
@@ -1300,6 +1301,7 @@ pub const endpoints = [_]Endpoint{
     .{ .method = "POST", .path = "/containers/{id}/attach", .route = .container_attach, .serves = "docker run" },
     .{ .method = "POST", .path = "/containers/{id}/wait", .route = .container_wait, .serves = "docker wait" },
     .{ .method = "POST", .path = "/containers/{id}/kill", .route = .container_kill, .serves = "docker kill" },
+    .{ .method = "POST", .path = "/containers/{id}/resize", .route = .container_resize, .serves = "docker run -t" },
     .{ .method = "POST", .path = "/containers/{id}/stop", .route = .container_stop, .serves = "docker stop" },
     .{ .method = "GET", .path = "/containers/{id}/logs", .route = .container_logs, .serves = "docker logs" },
     .{ .method = "GET", .path = "/containers/{id}/json", .route = .container_inspect, .serves = "docker inspect" },
@@ -1363,6 +1365,7 @@ pub const Route = enum {
     container_attach,
     container_wait,
     container_kill,
+    container_resize,
     container_stop,
     container_logs,
     container_inspect,
@@ -2062,6 +2065,24 @@ fn killContainer(a: Allocator, s: *Server, name: []const u8, query: []const u8) 
     return empty_answer;
 }
 
+/// `POST /containers/{id}/resize?h=&w=`: a TTY's new size, as the CLI sends it for `docker run
+/// -t` from a terminal. Answered, and not applied: the pty's master is the sandbox helper's
+/// (`sandbox.copyPty`), out of the runner's reach, so a TTY container keeps the size its create
+/// asked for (`ConsoleSize`). A job's step has no terminal, so its CLI does not ask.
+fn resizeContainer(a: Allocator, s: *Server, name: []const u8, query: []const u8) !Answer {
+    const t = &s.containers;
+    const c = t.find(name) catch return noSuchContainer(a, name);
+    defer t.release(c);
+    for ([_][]const u8{ "h", "w" }) |key| {
+        const text = (try queryParam(a, query, key)) orelse "";
+        if (text.len > 0) _ = std.fmt.parseInt(u16, text, 10) catch
+            return failure(a, 400, try std.fmt.allocPrint(a, "the size {s} is not a number of {s}", .{ try cleanText(a, text, 32), if (key[0] == 'h') "rows" else "columns" }));
+    }
+    if (!t.isRunning(c)) return failure(a, 409, try std.fmt.allocPrint(a, "Container {s} is not running", .{&c.id}));
+    // Docker's is 200, with nothing in it.
+    return .{ .status = 200, .body = "", .content_type = "text/plain; charset=utf-8" };
+}
+
 /// `POST /containers/{id}/stop?t=N`: TERM, then KILL after `t` seconds (the container's
 /// `--stop-timeout`, or Docker's 10) if it has not ended; returns once it has.
 fn stopContainer(a: Allocator, s: *Server, name: []const u8, query: []const u8) !Answer {
@@ -2195,7 +2216,7 @@ fn inspectContainer(a: Allocator, s: *Server, name: []const u8) !Answer {
             .AttachStdin = false,
             .AttachStdout = true,
             .AttachStderr = true,
-            .Tty = false,
+            .Tty = cfg.tty,
             .OpenStdin = false,
             .StdinOnce = false,
             .Env = cfg.env,
@@ -3029,6 +3050,9 @@ const StreamOpts = struct {
     exits0: u32 = 0,
     /// `--tail N`: only the last N lines of what there is when it begins.
     tail: ?u64 = null,
+    /// A TTY container's (`docker run -t`): its output as it is, with no frame headers, as
+    /// Docker sends a TTY's one stream.
+    raw: bool = false,
 };
 
 /// A container's output from `opts.from`, frame by frame as its log has it, the streams not asked
@@ -3068,9 +3092,11 @@ fn streamFrames(s: *Server, fd: linux.fd_t, c: *docker_containers.Container, opt
                 from += i;
             }
             if (from >= body_end) continue;
-            var out_head: [8]u8 = .{ head.stream, 0, 0, 0, 0, 0, 0, 0 };
-            std.mem.writeInt(u32, out_head[4..8], @intCast(body_end - from), .big);
-            sendAll(s, fd, &out_head, s.cfg.limits.write_ms) catch return;
+            if (!opts.raw) {
+                var out_head: [8]u8 = .{ head.stream, 0, 0, 0, 0, 0, 0, 0 };
+                std.mem.writeInt(u32, out_head[4..8], @intCast(body_end - from), .big);
+                sendAll(s, fd, &out_head, s.cfg.limits.write_ms) catch return;
+            }
             while (from < body_end) {
                 const got = docker_containers.readLog(c, &buf, from, body_end);
                 if (got.len == 0) return;
@@ -3120,8 +3146,9 @@ fn flag(a: Allocator, query: []const u8, name: []const u8, default: bool) bool {
 }
 
 /// `POST /containers/{id}/attach`: the connection hijacked (`101 UPGRADED`), then the container's
-/// output as Docker's multiplexed stream (8-byte frames, stdout 1 and stderr 2) from now on (all of
-/// it with `logs=1`) to its end. The CLI's `docker run` attaches before it starts the container.
+/// output as Docker's multiplexed stream (8-byte frames, stdout 1 and stderr 2; a TTY container's
+/// as it is, one stream) from now on (all of it with `logs=1`) to its end. The CLI's `docker run`
+/// attaches before it starts the container.
 fn serveAttach(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff) void {
     const t = &s.containers;
     const c = t.find(h.target) catch return finishWith(s, fd, a, req, answerOrOom(a, noSuchContainer(a, h.target)), false);
@@ -3132,12 +3159,14 @@ fn serveAttach(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handof
     if (snap.state == .exited and stream and !logs)
         return finishWith(s, fd, a, req, answerOrOom(a, failure(a, 409, "You cannot attach to a stopped container, start it first")), false);
     const st = t.logState(c);
+    const tty = c.config.tty;
     const ok = if (req.upgrade)
-        sendHead(s, fd, a, 101, "application/vnd.docker.multiplexed-stream", "Connection: Upgrade\r\nUpgrade: tcp\r\n")
+        sendHead(s, fd, a, 101, streamType(tty), "Connection: Upgrade\r\nUpgrade: tcp\r\n")
     else
         sendHead(s, fd, a, 200, "application/vnd.docker.raw-stream", "Connection: close\r\n");
     if (!ok) return;
     streamFrames(s, fd, c, .{
+        .raw = tty,
         .from = if (logs) 0 else st.size,
         .stdout = flag(a, h.query, "stdout", false),
         .stderr = flag(a, h.query, "stderr", false),
@@ -3146,7 +3175,13 @@ fn serveAttach(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handof
     });
 }
 
-/// `GET /containers/{id}/logs`: the container's output as Docker's multiplexed stream, the
+/// The media type of a container's output: a TTY's one stream as it is, else Docker's frames.
+fn streamType(tty: bool) []const u8 {
+    return if (tty) "application/vnd.docker.raw-stream" else "application/vnd.docker.multiplexed-stream";
+}
+
+/// `GET /containers/{id}/logs`: the container's output as Docker's multiplexed stream (a TTY
+/// container's as it is, one stream), the
 /// streams asked for, `--tail N` lines, and with `-f` what comes until it ends.
 fn serveLogs(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff) void {
     const t = &s.containers;
@@ -3175,8 +3210,10 @@ fn serveLogs(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff)
             return finishWith(s, fd, a, req, answerOrOom(a, failure(a, 400, "the tail is not a number of lines or all")), false);
         if (n >= 0) tail = std.math.cast(usize, n) orelse std.math.maxInt(usize);
     }
-    if (!sendHead(s, fd, a, 200, "application/vnd.docker.multiplexed-stream", "Connection: close\r\n")) return;
+    const tty = c.config.tty;
+    if (!sendHead(s, fd, a, 200, streamType(tty), "Connection: close\r\n")) return;
     streamFrames(s, fd, c, .{
+        .raw = tty,
         .from = 0,
         .stdout = out,
         .stderr = err,
@@ -5814,4 +5851,49 @@ test "docker api: docker push of a built image to a registry: its real digests, 
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, again.body, "{\"status\":\"Layer already exists\""));
     try expectContains(again.body, try std.fmt.allocPrint(a, "v1: digest: {s} size: {d}", .{ digest, m.len }));
     try testing.expectEqual(sessions, server.sessions.load(.acquire));
+}
+
+test "docker api: docker run -t: logs and attach give a TTY container's output as it is, inspect says Tty, a resize is answered while it runs" {
+    var fr: FakeRunner = .{};
+    var f = try startRunning(&fr);
+    errdefer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const made = try createWith(f.path, a, "?name=tty", "{\"Image\":\"x:1\",\"Cmd\":[\"both\"],\"Tty\":true,\"AttachStdout\":true," ++
+        "\"AttachStderr\":true,\"HostConfig\":{\"AutoRemove\":false,\"ConsoleSize\":[24,80]}}");
+    try testing.expectEqual(@as(u16, 201), made.status);
+    const att = try connect(f.path);
+    defer _ = linux.close(att);
+    const att_req = "POST /v1.52/containers/tty/attach?stderr=1&stdout=1&stream=1 HTTP/1.1\r\n" ++
+        "Host: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n";
+    _ = linux.sendto(att, att_req.ptr, att_req.len, linux.MSG.NOSIGNAL, null, 0);
+    const att_head = try readUntil(a, att, "\r\n\r\n");
+    try expectContains(att_head, "HTTP/1.1 101 UPGRADED");
+    try expectContains(att_head, "application/vnd.docker.raw-stream");
+    try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", "/containers/tty/start")).status);
+    // No frame headers: the bytes as the pty gave them.
+    try testing.expectEqualStrings("out\nerr\n", try readUntil(a, att, "\x00never"));
+    const logs = try call(f.path, a, "GET", "/containers/tty/logs?stdout=1&stderr=1");
+    try testing.expectEqualStrings("out\nerr\n", logs.body);
+    const tail = try call(f.path, a, "GET", "/containers/tty/logs?stdout=1&stderr=1&tail=1");
+    try testing.expectEqualStrings("err\n", tail.body);
+    const raw = try ask(f.path, "GET /containers/tty/logs?stdout=1 HTTP/1.1\r\nHost: x\r\n\r\n", 3000);
+    defer testing.allocator.free(raw.text);
+    try expectContains(raw.text, "application/vnd.docker.raw-stream");
+    try expectContains((try call(f.path, a, "GET", "/containers/tty/json")).body, "\"Tty\":true");
+    // A resize: not running is Docker's 409, a size not a number 400; while it runs, answered.
+    try testing.expectEqual(@as(u16, 409), (try call(f.path, a, "POST", "/containers/tty/resize?h=40&w=120")).status);
+    try testing.expectEqual(@as(u16, 404), (try call(f.path, a, "POST", "/containers/nothing/resize?h=40&w=120")).status);
+    const sl = try createWith(f.path, a, "?name=sl", "{\"Image\":\"sleeper:1\",\"Tty\":true}");
+    try testing.expectEqual(@as(u16, 201), sl.status);
+    try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", "/containers/sl/start")).status);
+    try testing.expectEqual(@as(u16, 400), (try call(f.path, a, "POST", "/containers/sl/resize?h=tall&w=120")).status);
+    try testing.expectEqual(@as(u16, 200), (try call(f.path, a, "POST", "/v1.52/containers/sl/resize?h=40&w=120")).status);
+    try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", "/containers/sl/kill?signal=KILL")).status);
+    // A container without -t keeps Docker's frames.
+    const plain = try createWith(f.path, a, "?name=plain", "{\"Image\":\"x:1\",\"Cmd\":[\"both\"]}");
+    try testing.expectEqual(@as(u16, 201), plain.status);
+    try expectContains((try call(f.path, a, "GET", "/containers/plain/json")).body, "\"Tty\":false");
+    _ = f.finish();
 }

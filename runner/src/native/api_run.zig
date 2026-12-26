@@ -209,7 +209,9 @@ pub const Runs = struct {
             .cgroup = if (b.job_cgroup) |j| j.servicesDir() else null,
             .image_layers = @intCast(lowers.len),
             .container_opts = .{ .hostname = cfg.hostname, .shm_size = cfg.shm_size },
-            .docker = .{ .stderr = fifo },
+            // With `-t`, a pty is its stdin, stdout and stderr, read into the helper's stdout:
+            // all of its output comes as stdout, as Docker's log of a TTY container has it.
+            .docker = .{ .stderr = fifo, .tty = cfg.tty, .rows = cfg.rows, .cols = cfg.cols },
         };
         // From here the run is the table's to know of: it runs, or it ends with why not.
         given = true;

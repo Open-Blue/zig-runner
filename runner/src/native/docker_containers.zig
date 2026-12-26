@@ -86,6 +86,13 @@ pub const Config = struct {
     /// `--security-opt no-new-privileges`: setuid programs gain nothing. Without it they reach
     /// the job's own root, as in Docker (`sandbox.Spec.no_new_privs`).
     no_new_privs: bool = false,
+    /// `docker run -t`: a pty as its stdin, stdout and stderr, its output one stream
+    /// (`sandbox.Spec.Docker.tty`), and `docker logs` and attach give it raw, as Docker does.
+    tty: bool = false,
+    /// The window's size from the create (`HostConfig.ConsoleSize`, rows then columns); 0 for
+    /// the kernel's.
+    rows: u16 = 0,
+    cols: u16 = 0,
     /// A `tonistiigi/binfmt` container of setup-qemu's: answered from the host's handlers at its
     /// start, never run (`api_binfmt.zig`).
     binfmt: ?api_binfmt.Command = null,
@@ -676,6 +683,9 @@ fn copyConfig(a: Allocator, cfg: Config) !Config {
         .shm_size = cfg.shm_size,
         .stop_timeout = cfg.stop_timeout,
         .no_new_privs = cfg.no_new_privs,
+        .tty = cfg.tty,
+        .rows = cfg.rows,
+        .cols = cfg.cols,
         .binfmt = if (cfg.binfmt) |b| switch (b) {
             .install => |list| .{ .install = try a.dupe(u8, list) },
             else => b,
@@ -708,6 +718,10 @@ pub const Request = struct {
     stop_timeout: ?u32,
     /// `HostConfig.SecurityOpt`'s `no-new-privileges` (`container_options.noNewPrivileges`).
     no_new_privs: bool = false,
+    /// `Tty` (`docker run -t`), and `HostConfig.ConsoleSize` as rows and columns.
+    tty: bool = false,
+    rows: u16 = 0,
+    cols: u16 = 0,
 };
 
 pub const Parsed = union(enum) {
@@ -775,7 +789,8 @@ pub fn parseCreate(a: Allocator, body: []const u8) !Parsed {
             if (sig.len > 0 and !eql(sig, "SIGTERM") and !eql(sig, "TERM") and !eql(sig, "15"))
                 return try notYet(a, "a stop signal other than SIGTERM (--stop-signal)");
         } else if (eql(key, "Tty")) {
-            if (!isZero(v)) return try notYet(a, "a container with a TTY (docker run -t); run it without -t");
+            if (v == .bool) req.tty = v.bool else if (v != .null)
+                return refuse(400, "the container's Tty is not a boolean");
         } else if (eql(key, "OpenStdin") or eql(key, "AttachStdin") or eql(key, "StdinOnce")) {
             if (!isZero(v)) return try notYet(a, "a container's stdin (docker run -i)");
         } else if (eql(key, "Volumes")) {
@@ -827,8 +842,17 @@ fn hostConfig(a: Allocator, obj: std.json.ObjectMap, req: *Request) !?Parsed {
         } else if (eql(key, "ShmSize")) {
             if (v == .integer and v.integer >= 0) req.shm_size = @intCast(v.integer) else if (v != .null)
                 return refuse(400, "the container's ShmSize is not a number of bytes");
-        } else if (eql(key, "ConsoleSize") or eql(key, "ContainerIDFile")) {
-            // The client's own concerns.
+        } else if (eql(key, "ConsoleSize")) {
+            // `[rows, columns]`, the size of the client's terminal for a TTY container's pty.
+            if (v == .null) continue;
+            if (v != .array or v.array.items.len != 2) return refuse(400, "the container's ConsoleSize is not two numbers");
+            const rows = v.array.items[0];
+            const cols = v.array.items[1];
+            if (rows != .integer or cols != .integer) return refuse(400, "the container's ConsoleSize is not two numbers");
+            req.rows = std.math.cast(u16, rows.integer) orelse return refuse(400, "the container's ConsoleSize is out of range");
+            req.cols = std.math.cast(u16, cols.integer) orelse return refuse(400, "the container's ConsoleSize is out of range");
+        } else if (eql(key, "ContainerIDFile")) {
+            // The client's own concern.
         } else if (eql(key, "MemorySwappiness") or eql(key, "PidsLimit")) {
             // -1 is the CLI's "not given" for both, as 0 is.
             if (!isZero(v) and !(v == .integer and v.integer == -1))
@@ -1012,6 +1036,8 @@ pub fn configFor(a: Allocator, req: Request, img: *const docker_images.Image, sh
     if (!hasEnv(env.items, "PATH")) try env.append(a, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
     const hostname = if (req.hostname.len > 0) req.hostname else short_id;
     if (!hasEnv(env.items, "HOSTNAME")) try env.append(a, try std.fmt.allocPrint(a, "HOSTNAME={s}", .{hostname}));
+    // As Docker sets it for a TTY container, unless the image or the request does.
+    if (req.tty and !hasEnv(env.items, "TERM")) try env.append(a, "TERM=xterm");
     var labels: std.ArrayList(Label) = .empty;
     for (img.config.labels) |l| if (!hasLabel(req.labels, l.name)) try labels.append(a, l);
     try labels.appendSlice(a, req.labels);
@@ -1031,6 +1057,9 @@ pub fn configFor(a: Allocator, req: Request, img: *const docker_images.Image, sh
         .shm_size = req.shm_size,
         .stop_timeout = req.stop_timeout,
         .no_new_privs = req.no_new_privs,
+        .tty = req.tty,
+        .rows = req.rows,
+        .cols = req.cols,
     };
 }
 
@@ -1115,7 +1144,9 @@ test "docker api containers: what a container may never have is 400, what is not
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Memory\":1048576}}", .status = 501, .says = "HostConfig.Memory" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[{\"HostIp\":\"\",\"HostPort\":\"8080\"}]}}}", .status = 501, .says = "publishing port 80 as 8080" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"always\"}}}", .status = 501, .says = "--restart" },
-        .{ .body = "{\"Image\":\"a\",\"Tty\":true}", .status = 501, .says = "TTY" },
+        .{ .body = "{\"Image\":\"a\",\"Tty\":\"yes\"}", .status = 400, .says = "Tty" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"ConsoleSize\":[24]}}", .status = 400, .says = "ConsoleSize" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"ConsoleSize\":[-1,80]}}", .status = 400, .says = "ConsoleSize" },
         .{ .body = "{\"Image\":\"a\",\"OpenStdin\":true}", .status = 501, .says = "stdin" },
         .{ .body = "{\"Image\":\"a\",\"SomethingNew\":{\"x\":1}}", .status = 501, .says = "SomethingNew" },
         .{ .body = "{\"Image\":\"a\",\"NetworkingConfig\":{\"EndpointsConfig\":{\"mynet\":{}}}}", .status = 501, .says = "mynet" },
@@ -1182,6 +1213,28 @@ test "docker api containers: entrypoint, command, env, workdir, hostname and lab
     try testing.expectEqualStrings("h", ep.hostname);
     const none = try configFor(a, try parsedOk(a, "{\"Image\":\"x\",\"Entrypoint\":[\"\"],\"Cmd\":[\"ls\"]}"), &img, "abcdefabcdef");
     try testing.expectEqualDeep(@as([]const []const u8, &.{"ls"}), none.argv);
+}
+
+test "docker api containers: docker run -t is a TTY container at the client's size, with Docker's TERM unless the image sets one" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // As the CLI sends `docker run -d -t` from a terminal of 24 rows and 80 columns.
+    const req = try parsedOk(a, "{\"Image\":\"x\",\"Tty\":true,\"HostConfig\":{\"ConsoleSize\":[24,80]}}");
+    try testing.expect(req.tty);
+    try testing.expectEqual(@as(u16, 24), req.rows);
+    try testing.expectEqual(@as(u16, 80), req.cols);
+    var img: docker_images.Image = .{ .id = test_image_id, .created_ms = 0, .config = .{ .env = &.{"PATH=/bin"} }, .lowers = &.{"/l/fs"} };
+    const cfg = try configFor(a, req, &img, "abcdefabcdef");
+    try testing.expect(cfg.tty);
+    try testing.expectEqual(@as(u16, 80), cfg.cols);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "PATH=/bin", "HOSTNAME=abcdefabcdef", "TERM=xterm" }), cfg.env);
+    img.config.env = &.{ "PATH=/bin", "TERM=dumb" };
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "PATH=/bin", "TERM=dumb", "HOSTNAME=abcdefabcdef" }), (try configFor(a, req, &img, "abcdefabcdef")).env);
+    // Without -t: no TERM, and no TTY.
+    const plain = try configFor(a, try parsedOk(a, cli_create), &img, "abcdefabcdef");
+    try testing.expect(!plain.tty);
+    try testing.expectEqual(@as(u16, 0), plain.rows);
 }
 
 test "docker api containers: names are Docker's, looked up by ID, name or a prefix, and freed only by the last reference" {
