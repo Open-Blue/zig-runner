@@ -7,6 +7,7 @@ const jitconfig = @import("github/jitconfig.zig");
 const timefmt = @import("timefmt.zig");
 const auth = @import("github/auth.zig");
 const broker = @import("github/broker.zig");
+const registration = @import("github/registration.zig");
 const job_steps = @import("steps.zig");
 const db = @import("db.zig");
 const sink = @import("sink.zig");
@@ -112,6 +113,10 @@ pub const Runner = struct {
     /// the cycle runs instead of registering one; null on the classic path. Its job was admitted
     /// before it was acquired, so the cycle does not look at the gate before it polls.
     jit: ?jitconfig.Jit = null,
+    /// The runner this slot registered once from a registration token, or claimed from the saved
+    /// ones (`RUNNER_GITHUB_REGISTRATIONS`, `github/registration.zig`): every cycle runs as it, and
+    /// none removes it. Null registers a JIT runner each cycle.
+    registered: ?jitconfig.Jit = null,
 };
 
 /// Poll responses are 202 when idle. A fresh token is minted before the old one can expire.
@@ -350,7 +355,21 @@ fn SlotOf(comptime Serving: type) type {
 /// next. A cycle that fails before running a job is retried with a growing delay (`backoffSecs`),
 /// unless GitHub rejected the registration itself (bad token or scope), which retrying cannot fix.
 /// With `--once`, returns after the first cycle: 0 if its job succeeded.
-pub fn serve(c: Runner) !Exit {
+pub fn serve(slot: Runner) !Exit {
+    var c = slot;
+    // A runner registered once (#899): claimed, or registered, for as long as the slot runs.
+    var registered_arena: std.heap.ArenaAllocator = .init(c.gpa);
+    defer registered_arena.deinit();
+    var claimed: ?registration.Claimed = null;
+    defer if (claimed) |*h| h.release(c.io);
+    if (c.cfg.github_registrations and c.jit == null) {
+        claimed = claimOrRegister(c, registered_arena.allocator()) catch |e| {
+            // Said before the slot ends, which may be long before the pool does.
+            c.err.flush() catch |fe| std.log.debug("registration: flush: {t}", .{fe});
+            return registrationExit(e);
+        };
+        c.registered = claimed.?.jit;
+    }
     var ending: ?std.Io.Future(void) = null;
     defer if (ending) |*f| f.await(c.io);
     var next: ?*Registering = null;
@@ -382,7 +401,9 @@ pub fn serve(c: Runner) !Exit {
         cc.arena = cycle_arena.allocator();
         cc.ending = &ending;
         if (!c.cfg.once) cc.next = &next;
-        cc.name = if (next) |r|
+        cc.name = if (c.registered) |r|
+            try cc.arena.dupe(u8, r.runner_name)
+        else if (next) |r|
             try cc.arena.dupe(u8, r.name)
         else if (held_name) |n|
             try cc.arena.dupe(u8, n)
@@ -1708,10 +1729,13 @@ const Ending = struct {
     name: []const u8,
     session: ?struct { base: []const u8, sid: []const u8 } = null,
     token: []const u8 = "",
+    /// The runner stays registered: one registered once from a registration token, which no
+    /// credential here could register again (`Runner.registered`).
+    keep: bool = false,
 
     fn now(e: Ending, c: Runner) void {
         if (e.session) |s| deleteSession(c, s.base, s.sid, e.token);
-        removeRegistration(c, e.id, e.name);
+        if (!e.keep) removeRegistration(c, e.id, e.name);
     }
 };
 
@@ -1743,6 +1767,7 @@ const EndingTask = struct {
             .id = e.id,
             .name = try a.dupe(u8, e.name),
             .token = try a.dupe(u8, e.token),
+            .keep = e.keep,
             .session = if (e.session) |s|
                 .{ .base = try a.dupe(u8, s.base), .sid = try a.dupe(u8, s.sid) }
             else
@@ -1763,6 +1788,72 @@ const EndingTask = struct {
     }
 };
 
+/// The slot's runner (#899): a saved one no other slot holds, else one registered now from
+/// `RUNNER_GITHUB_REGISTRATION_TOKEN` and saved. Both are said, with where they are kept.
+fn claimOrRegister(c: Runner, arena: Allocator) !registration.Claimed {
+    const dir = try std.fs.path.join(arena, &.{
+        try c.cfg.stateDir(arena, c.environ),
+        try std.fmt.allocPrint(arena, "github-registrations-{s}", .{c.cfg.name_prefix}),
+    });
+    if (try registration.claim(arena, c.io, dir)) |got| {
+        try say(c, "runner '{s}' (id {d}): registered before, kept in {s}", .{ got.jit.runner_name, got.jit.runner_id, dir });
+        return got;
+    }
+    const token = c.cfg.github_registration_token;
+    if (token.len == 0) {
+        try logfmt.line(c.err, .err, "github_registration", "err=NoRegistrationToken dir={f} hint={f}", .{
+            logfmt.q(dir),
+            logfmt.q("no runner kept there is free for this slot: set RUNNER_GITHUB_REGISTRATION_TOKEN " ++
+                "to a registration token (Settings, Actions, Runners, New self-hosted runner; " ++
+                "an hour's) to register one"),
+        });
+        return error.NoRegistrationToken;
+    }
+    const name = try runnerName(arena, c);
+    const key = registration.newKey(arena, c.io) catch |e| {
+        try logfmt.line(c.err, .err, "github_registration", "err={t} hint={f}", .{
+            e, logfmt.q("the runner's key is made with `openssl genpkey`: is openssl installed?"),
+        });
+        return e;
+    };
+    var refusal: jitconfig.Refusal = .{};
+    const jit = registration.register(arena, c.io, c.cfg, token, name, key, &refusal) catch |e| {
+        try sayRefused(c, e, refusal);
+        return e;
+    };
+    const saved = registration.save(arena, c.io, dir, jit) catch |e| {
+        // Registered on GitHub but not kept: it would be lost at the next start, so said with its
+        // name, for its removal there.
+        try logfmt.line(c.err, .err, "github_registration_not_kept", "runner={f} id={d} dir={f} err={t}", .{
+            logfmt.q(jit.runner_name), jit.runner_id, logfmt.q(dir), e,
+        });
+        return e;
+    };
+    try say(c, "registered runner '{s}' (id {d}) from the registration token, kept in {s}", .{ jit.runner_name, jit.runner_id, dir });
+    return saved;
+}
+
+/// A runner registered once that GitHub no longer signs in (removed in the settings, or never
+/// seen online for 14 days, as GitHub removes idle self-hosted runners): nothing here can register
+/// it again, so the slot says so and stops, instead of retrying for ever.
+fn registrationGone(c: Runner, jit: jitconfig.Jit, status: std.http.Status) !Cycle {
+    try logfmt.line(c.err, .err, "github_registration_gone", "runner={f} id={d} http={d} hint={f}", .{
+        logfmt.q(jit.runner_name), jit.runner_id, @backingInt(status),
+        logfmt.q("GitHub refused the runner's key: it was removed there. Delete its file from the " ++
+            "registrations directory and set RUNNER_GITHUB_REGISTRATION_TOKEN to register a new one"),
+    });
+    return .{ .failed = .{ .exit = .github, .retry = false } };
+}
+
+/// The exit for a slot that has no runner to run as (`claimOrRegister`).
+fn registrationExit(e: anyerror) Exit {
+    return switch (e) {
+        error.RegistrationRefused, error.RateLimited, error.PipelinesFlow, error.BadResponse => .github,
+        error.NoRegistrationToken, error.KeyGenFailed => .config,
+        else => .internal,
+    };
+}
+
 /// One registration and at most one job.
 pub fn cycle(c: Runner) !Cycle {
     var status: std.http.Status = .ok;
@@ -1772,7 +1863,7 @@ pub fn cycle(c: Runner) !Cycle {
     if (c.next) |slot| slot.* = null;
     // Its session too, when it could open one.
     var opened: ?Session = null;
-    const jit = if (c.jit) |j| j else if (early) |r| taken: {
+    const jit = if (c.jit) |j| j else if (c.registered) |j| j else if (early) |r| taken: {
         const t = try r.take(c.arena);
         opened = t.session;
         break :taken switch (t.result) {
@@ -1792,6 +1883,7 @@ pub fn cycle(c: Runner) !Cycle {
         .name = jit.runner_name,
         .session = session,
         .token = token,
+        .keep = c.registered != null,
     });
     try say(c, "registered runner '{s}' (id {d})", .{ jit.runner_name, jit.runner_id });
 
@@ -1807,8 +1899,12 @@ pub fn cycle(c: Runner) !Cycle {
     } else {
         const settings = broker.parseSettings(c.arena, jit.files) catch |e|
             return fail(c, "runner settings", e);
-        token = mintTokenRetrying(c, creds, &status) catch |e|
+        token = mintTokenRetrying(c, creds, &status) catch |e| {
+            // A 4xx is GitHub's word on the runner; a 5xx, its bad moment, retried as any failure.
+            if (c.registered != null and e == error.TokenRejected and status.class() == .client_error)
+                return registrationGone(c, jit, status);
             return failHttp(c, "oauth token", e, status);
+        };
         token_at = std.Io.Clock.awake.now(c.io).toSeconds();
 
         base = try withSlash(c.arena, settings.broker_url);
@@ -3444,4 +3540,84 @@ test "an untrusted job is acquired at the least reservation; the trust gate refu
     try std.testing.expect(refused.set_up_failed);
     try std.testing.expect(std.mem.indexOf(u8, err.buffered(), "kind=job_refused job=51") != null);
     _ = t.gates[0].ended();
+}
+
+test "a slot registers its runner once from a registration token, keeps it, never removes it, and stops when GitHub refuses it" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    // The runner's key is made by openssl: none here, nothing to register with.
+    _ = registration.newKey(arena, io) catch return error.SkipZigTest;
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var lock: sink.StdoutSink.Lock = .{ .io = io };
+    var t: RateTest = undefined;
+    const c = try t.init(arena, &server, &out.writer);
+    t.log.stdout.lock = &lock;
+    t.cfg.gh_token = "";
+    t.cfg.github_registrations = true;
+    t.cfg.github_registration_token = "AREGTOKEN";
+    t.cfg.state_dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    t.cfg.admission = false;
+    t.cfg.prewarm = false;
+    t.cfg.log_spool_dir = "";
+    stop_signals.store(0, .release);
+
+    // Registered and kept; the fake's OAuth endpoint is not there (404), as a removed runner's is
+    // refused: the slot says so and stops, and nothing is removed, here or on GitHub.
+    try std.testing.expectEqual(Exit.github, try serve(c));
+    try std.testing.expectEqual(@as(u32, 1), server.scale.get("registered"));
+    try std.testing.expectEqual(@as(u32, 0), server.runner_deletes.load(.acquire));
+    const text = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, text, "registered runner 'r-") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "from the registration token, kept in ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "kind=github_registration_gone runner=r-") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "AREGTOKEN") == null);
+    var dir = try tmp.dir.openDir(io, "github-registrations-r", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var kept: u32 = 0;
+    while (try it.next(io)) |e| kept += @intFromBool(std.mem.endsWith(u8, e.name, ".json"));
+    try std.testing.expectEqual(@as(u32, 1), kept);
+
+    // The next start runs as the same runner, with no token: none is registered again.
+    out.clearRetainingCapacity();
+    t.cfg.github_registration_token = "";
+    try std.testing.expectEqual(Exit.github, try serve(c));
+    try std.testing.expectEqual(@as(u32, 1), server.scale.get("registered"));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "registered before, kept in ") != null);
+    try std.testing.expectEqual(@as(u32, 0), server.runner_deletes.load(.acquire));
+}
+
+test "a slot with no runner kept and no registration token stops, saying what to set" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var lock: sink.StdoutSink.Lock = .{ .io = io };
+    var t: RateTest = undefined;
+    const c = try t.init(arena, &server, &out.writer);
+    t.log.stdout.lock = &lock;
+    t.cfg.gh_token = "";
+    t.cfg.github_registrations = true;
+    t.cfg.state_dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    t.cfg.admission = false;
+    t.cfg.prewarm = false;
+    try std.testing.expectEqual(Exit.config, try serve(c));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "err=NoRegistrationToken") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "RUNNER_GITHUB_REGISTRATION_TOKEN") != null);
+    try std.testing.expectEqual(@as(u32, 0), server.scale.get("registered"));
 }

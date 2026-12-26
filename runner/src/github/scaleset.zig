@@ -468,7 +468,7 @@ pub fn workflowFileRef(workflow_ref: []const u8) []const u8 {
 
 /// The URL the runner-registration exchange names: GH_SCOPE on github.com, or on the test server
 /// that stands for GitHub's API.
-fn configUrl(arena: Allocator, cfg: *const Config) Allocator.Error![]const u8 {
+pub fn configUrl(arena: Allocator, cfg: *const Config) Allocator.Error![]const u8 {
     const server = if (std.mem.eql(u8, cfg.github_api, "https://api.github.com"))
         "https://github.com"
     else

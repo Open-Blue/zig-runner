@@ -90,6 +90,13 @@ pub const Config = struct {
     /// is registered: the state file keeps the runner's own credentials after that.
     gitea_url: []const u8 = "",
     gitea_registration_token: []const u8 = "",
+    /// `RUNNER_GITHUB_REGISTRATIONS`: on GitHub, register each slot's runner once from a
+    /// registration token, as actions/runner's `config.sh --token` does (#899), and keep it in the
+    /// state directory (`github/registration.zig`), instead of a JIT runner per job through
+    /// `GH_TOKEN` or a GitHub App: no API credential is needed, or kept. The token
+    /// (`RUNNER_GITHUB_REGISTRATION_TOKEN`, an hour's) is needed only while a slot has no runner.
+    github_registrations: bool = false,
+    github_registration_token: []const u8 = "",
     /// Seconds between two `FetchTask` calls of a runner that finds nothing, and the longest the
     /// wait grows to while it keeps finding nothing (`gitea/poller.zig`): `act_runner`'s
     /// `fetch_interval` and `fetch_interval_max`.
@@ -427,6 +434,10 @@ pub const Config = struct {
 
     pub const Error = error{
         MissingGhToken,
+        /// `RUNNER_GITHUB_REGISTRATIONS` with `GH_TOKEN` or a GitHub App: one way to register.
+        RegistrationsAndToken,
+        /// `RUNNER_GITHUB_REGISTRATIONS` with `RUNNER_SCALE_SET`, which needs an API credential.
+        RegistrationsAndScaleSet,
         GhTokenAndApp,
         MissingGhAppId,
         MissingGhAppKey,
@@ -499,6 +510,11 @@ pub const Config = struct {
                 "GH_APP_ID and GH_APP_PRIVATE_KEY_FILE (or GH_APP_PRIVATE_KEY) " ++
                 "(deploy/runner.env.example). `zig-runner --check` checks this machine without " ++
                 "them.",
+            error.RegistrationsAndToken => "RUNNER_GITHUB_REGISTRATIONS registers from a " ++
+                "registration token alone: unset GH_TOKEN and GH_APP_*, or the setting.",
+            error.RegistrationsAndScaleSet => "RUNNER_SCALE_SET needs GH_TOKEN or a GitHub App " ++
+                "to make its runners; RUNNER_GITHUB_REGISTRATIONS registers without one, as " ++
+                "classic runners.",
             error.MissingGhScope => "GH_SCOPE is not set: owner/repo for a repository, or " ++
                 "org:NAME for an organization (deploy/runner.env.example).",
             error.InvalidScope => "GH_SCOPE is owner/repo for a repository, or org:NAME for an " ++
@@ -627,7 +643,11 @@ pub const Config = struct {
         }
         c.gh_app = try ghApp(environ);
         if (c.gh_app != null and creds.token != null) return error.GhTokenAndApp;
-        if (c.gh_app == null) c.gh_token = creds.token orelse return error.MissingGhToken;
+        if (c.github_registrations) {
+            if (c.gh_app != null or creds.token != null) return error.RegistrationsAndToken;
+            if (c.scale_set.len > 0) return error.RegistrationsAndScaleSet;
+            c.gh_token = "";
+        } else if (c.gh_app == null) c.gh_token = creds.token orelse return error.MissingGhToken;
         c.scope = try Scope.parse(creds.scope orelse return error.MissingGhScope);
         return c;
     }
@@ -668,6 +688,8 @@ pub const Config = struct {
         if (environ.get("RUNNER_PLATFORM")) |v| c.platform = try parsePlatform(v);
         if (environ.get("RUNNER_GITEA_URL")) |v| c.gitea_url = v;
         if (environ.get("RUNNER_GITEA_REGISTRATION_TOKEN")) |v| c.gitea_registration_token = v;
+        if (environ.get("RUNNER_GITHUB_REGISTRATIONS")) |v| c.github_registrations = try boolean(v);
+        if (environ.get("RUNNER_GITHUB_REGISTRATION_TOKEN")) |v| c.github_registration_token = v;
         if (environ.get("RUNNER_GITEA_FETCH_INTERVAL")) |v| c.gitea_fetch_interval_secs = try secs(v);
         if (environ.get("RUNNER_GITEA_FETCH_INTERVAL_MAX")) |v|
             c.gitea_fetch_interval_max_secs = try secs(v);
@@ -932,7 +954,7 @@ pub const Config = struct {
     }
 
     /// Secrets that must never appear in output (SPEC §9).
-    pub fn secrets(c: *const Config, buf: *[3][]const u8) []const []const u8 {
+    pub fn secrets(c: *const Config, buf: *[4][]const u8) []const []const u8 {
         buf[0] = c.gh_token;
         var n: usize = 1;
         if (c.database_url) |u| {
@@ -941,6 +963,10 @@ pub const Config = struct {
         }
         if (c.gitea_registration_token.len > 0) {
             buf[n] = c.gitea_registration_token;
+            n += 1;
+        }
+        if (c.github_registration_token.len > 0) {
+            buf[n] = c.github_registration_token;
             n += 1;
         }
         return buf[0..n];
@@ -1862,6 +1888,39 @@ test "load: GH_TOKEN or a GitHub App, not both and not neither" {
     try std.testing.expectError(error.MissingGhAppId, Config.load(&env, &.{"runner"}));
 }
 
+test "RUNNER_GITHUB_REGISTRATIONS registers from a registration token alone, and with no API credential" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("GH_SCOPE", "o/r");
+    try env.put("RUNNER_GITHUB_REGISTRATIONS", "true");
+    // No token yet is no error here: a slot that has a saved runner needs none.
+    const none = try Config.load(&env, &.{"runner"});
+    try std.testing.expect(none.github_registrations);
+    try std.testing.expectEqualStrings("", none.gh_token);
+    try env.put("RUNNER_GITHUB_REGISTRATION_TOKEN", "AREG-secret");
+    const c = try Config.load(&env, &.{"runner"});
+    // Redacted wherever the runner writes.
+    var buf: [4][]const u8 = undefined;
+    const listed = c.secrets(&buf);
+    try std.testing.expectEqualStrings("AREG-secret", listed[listed.len - 1]);
+    // One way to register.
+    try env.put("GH_TOKEN", "ghp_x");
+    try std.testing.expectError(error.RegistrationsAndToken, Config.load(&env, &.{"runner"}));
+    _ = env.swapRemove("GH_TOKEN");
+    try env.put("GH_APP_ID", "7");
+    try env.put("GH_APP_PRIVATE_KEY_FILE", "/k.pem");
+    try std.testing.expectError(error.RegistrationsAndToken, Config.load(&env, &.{"runner"}));
+    _ = env.swapRemove("GH_APP_ID");
+    _ = env.swapRemove("GH_APP_PRIVATE_KEY_FILE");
+    // A scale set's runners are made through the API.
+    try env.put("RUNNER_SCALE_SET", "zig-set");
+    try std.testing.expectError(error.RegistrationsAndScaleSet, Config.load(&env, &.{"runner"}));
+    _ = env.swapRemove("RUNNER_SCALE_SET");
+    // Off, the API credential is asked for as before.
+    try env.put("RUNNER_GITHUB_REGISTRATIONS", "false");
+    try std.testing.expectError(error.MissingGhToken, Config.load(&env, &.{"runner"}));
+}
+
 test "RUNNER_PLATFORM=gitea needs the instance's address, and no GitHub credentials" {
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
@@ -1885,7 +1944,7 @@ test "RUNNER_PLATFORM=gitea needs the instance's address, and no GitHub credenti
     try std.testing.expectEqual(@as(u32, 5), c.gitea_fetch_interval_secs);
     try std.testing.expectEqualStrings("http://127.0.0.1:3300", c.gitea_url);
     // The registration token is redacted wherever the runner writes.
-    var buf: [3][]const u8 = undefined;
+    var buf: [4][]const u8 = undefined;
     try std.testing.expectEqualStrings("reg-secret", c.secrets(&buf)[1]);
     // Flags override, and GitHub stays the default.
     const flag = [_][:0]const u8{ "runner", "--platform=github", "--token=t", "--scope=o/r" };

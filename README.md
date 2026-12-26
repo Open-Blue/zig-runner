@@ -111,7 +111,10 @@ why its default is what it is. The ones most setups touch:
   installed on: `GH_APP_ID` (the App's ID or Client ID) and `GH_APP_PRIVATE_KEY_FILE` (or
   `GH_APP_PRIVATE_KEY`). The App needs "Administration: read and write" on a repository, or
   "Self-hosted runners: read and write" on an organization. The runner mints installation tokens
-  and refreshes them before they expire.
+  and refreshes them before they expire. Or neither, as actions/runner's `config.sh --token`:
+  `RUNNER_GITHUB_REGISTRATIONS=true` with a registration token (`RUNNER_GITHUB_REGISTRATION_TOKEN`)
+  registers each slot's runner once and keeps it, with no API credential on the machine. See
+  [docs/OPERATIONS.md](docs/OPERATIONS.md), "Registering with a registration token".
 - **Trust.** `RUNNER_TRUSTED_REFS` and `RUNNER_TRUSTED_EVENTS` say which jobs a runner runs, and
   which of them share the repository's trusted caches. An unset `RUNNER_TRUSTED_REFS` trusts
   nothing. `RUNNER_REFUSE_FORKS=true` also refuses every fork's pull request. See [docs/OPERATIONS.md](docs/OPERATIONS.md), "Environments".
