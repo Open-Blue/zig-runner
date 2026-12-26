@@ -981,10 +981,10 @@ pub fn allow(r: Reach) bool {
     return true;
 }
 
-/// This process's instances forgotten by the others: at its end (a pid that is gone is ignored
-/// anyway).
+/// This process's instances and nameservers forgotten by the others: at its end (a pid that is
+/// gone is ignored anyway).
 pub fn forget() void {
-    nft.publishReach(linux.getpid(), &.{});
+    nft.forget(linux.getpid());
 }
 
 /// What `allow` was told, copied into `buf`.
@@ -1040,7 +1040,7 @@ pub fn natRules(
     }
     if (found.policy_accepts) logfmt.warn("forward_policy_accepts", "detail={f}", .{logfmt.q(policy_accepts_why)});
     if (found.legacy_tables) logfmt.warn("iptables_legacy_tables", "detail={f}", .{logfmt.q(legacy_tables_why)});
-    return nft.apply(subnet, ups, dns, reach, egress_allow);
+    return nft.apply(subnet, ups, dns, reach, egress_allow, linux.getpid());
 }
 
 pub const ip_forward_path = "/proc/sys/net/ipv4/ip_forward";
