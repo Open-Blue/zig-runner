@@ -16188,6 +16188,8 @@ test "native docker api: docker run -t: a pty of the container's own as its stdi
     // are printed (`od -c`) too, so a changed one says how.
     const script = api_tools ++
         \\cat > /tmp/checks.sh <<'EOF'
+        \\echo one
+        \\/bin/echo two
         \\tty
         \\stty size
         \\echo "TERM=$TERM"
@@ -16196,6 +16198,7 @@ test "native docker api: docker run -t: a pty of the container's own as its stdi
         \\read -r _ _ _ _ _ sid tty_nr _ < /proc/self/stat; [ "$tty_nr" != 0 ] && echo has-ctty
         \\read -r pid _ _ _ _ sid _ < /proc/1/stat; [ "$pid" = "$sid" ] && echo session-leader
         \\EOF
+        \\c -X POST 'http://localhost/v1.52/images/create?fromImage=zr-test/run&tag=1' >/dev/null
         \\body=$(python3 -c 'import json, sys; print(json.dumps({"Image": "zr-test/run:1", "Tty": True, "HostConfig": {"ConsoleSize": [30, 100]}, "Cmd": ["sh", "-c", sys.argv[1]]}))' "$(cat /tmp/checks.sh)")
         \\echo "create: $(c -X POST -H 'Content-Type: application/json' -d "$body" 'http://localhost/v1.52/containers/create?name=t')"
         \\c -X POST http://localhost/v1.52/containers/t/start
@@ -16203,7 +16206,7 @@ test "native docker api: docker run -t: a pty of the container's own as its stdi
         \\c 'http://localhost/v1.52/containers/t/logs?stdout=1&stderr=1' > /tmp/tty.log
         \\tr -d '\r' < /tmp/tty.log | sed 's/^/tty: /'
         \\od -An -c /tmp/tty.log | sed 's/^/tty bytes:/'
-        \\echo "first bytes: $(head -c 9 /tmp/tty.log)"
+        \\echo "first bytes: $(head -c 3 /tmp/tty.log)"
         \\echo "line ends: $(grep -c "$(printf '\r')\$" /tmp/tty.log)"
         \\echo "inspect: $(c http://localhost/v1.52/containers/t/json | grep -o '"Tty":[a-z]*')"
         \\echo "resize stopped: $(c -X POST -o /dev/null -w '%{http_code}' 'http://localhost/v1.52/containers/t/resize?h=40&w=120')"
@@ -16226,6 +16229,8 @@ test "native docker api: docker run -t: a pty of the container's own as its stdi
     try expectAll(got.text, &.{
         "create: {\"Id\":\"",
         "wait: {\"StatusCode\":0}",
+        "tty: one",
+        "tty: two",
         "tty: /dev/pts/0",
         "tty: 30 100",
         "tty: TERM=xterm",
@@ -16234,9 +16239,9 @@ test "native docker api: docker run -t: a pty of the container's own as its stdi
         "tty: stdin-tty",
         "tty: has-ctty",
         "tty: session-leader",
-        // No frame header before the first line, and the pty's own line endings on all seven.
-        "first bytes: /dev/pts/",
-        "line ends: 7",
+        // No frame header before the first line, and the pty's own line endings on all nine.
+        "first bytes: one",
+        "line ends: 9",
         "inspect: \"Tty\":true",
         "resize stopped: 409",
         "cli attached: /dev/pts/0 hi ",
