@@ -13794,11 +13794,13 @@ test "root runner: an OOM kill takes every process of a step's cgroup, and the j
 /// under its limit (`cgroup.reclaimHigh`): without it, Linux 7.0 with the multi-gen LRU OOM-killed
 /// the step with page cache left to reclaim in nine runs of ten (#867). The anonymous memory stops
 /// at 240 MB, whatever the limit.
-fn thrashStep(comptime secs: u32) job_mod.Step {
+/// A step that thrashes at its job's memory limit for `secs`: it holds up to `held` blocks of 2 MB
+/// while its page cache is over 32 MB, and reads a 96 MB file at random all along.
+fn thrashStep(comptime secs: u32, comptime held: u32) job_mod.Step {
     var step = testStep("command -v python3 >/dev/null || { echo no\"\"-python; exit 0; }\n" ++
         "dd if=/dev/zero of=thrash bs=1M count=96 conv=fsync status=none\nsleep 3\n" ++
         "cat >thrash.py <<'EOF'\n" ++ thrash_py ++ "EOF\n" ++
-        "python3 thrash.py thrash " ++ std.fmt.comptimePrint("{d}", .{secs}) ++ " 32\n" ++
+        "python3 thrash.py thrash " ++ std.fmt.comptimePrint("{d} 32 {d}", .{ secs, held }) ++ "\n" ++
         "rm -f thrash thrash.py\necho not\"\"-stopped");
     step.name = "thrash";
     return step;
@@ -13806,7 +13808,7 @@ fn thrashStep(comptime secs: u32) job_mod.Step {
 
 const thrash_py =
     \\import mmap, os, random, sys, time
-    \\path, secs, target = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]) << 20
+    \\path, secs, target, most = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]) << 20, int(sys.argv[4])
     \\cg = "/sys/fs/cgroup" + open("/proc/self/cgroup").read().strip().split(":", 2)[2]
     \\def cache():
     \\    st = dict(line.split() for line in open(cg + "/memory.stat"))
@@ -13820,7 +13822,7 @@ const thrash_py =
     \\    os._exit(0)
     \\held = []
     \\while time.time() < end:
-    \\    if len(held) < 120 and cache() > target:
+    \\    if len(held) < most and cache() > target:
     \\        b = bytearray(2 << 20)
     \\        for i in range(0, len(b), 4096): b[i] = 1
     \\        held.append(b)
@@ -13870,7 +13872,7 @@ test "root runner: a step stalled at its job's memory limit is stopped, saying s
     stallConfig(&cfg, 10);
     var after = testStep("echo after\"\"-the-stall");
     after.condition = "always()";
-    const r = try runNativeJob(arena, cfg, testJob(&.{ thrashStep(60), after }), .root);
+    const r = try runNativeJob(arena, cfg, testJob(&.{ thrashStep(60, 120), after }), .root);
     std.debug.print("stalled job:\n{s}\n", .{r.text});
     if (std.mem.indexOf(u8, r.text, "no-python") != null) return error.SkipZigTest;
     try skipNotStalled(r.text);
@@ -13929,7 +13931,11 @@ test "root runner: with the memory watch off, a thrashing step is never stopped 
     defer parent.remove(arena);
     stallConfig(&cfg, 10);
     cfg.cgroup.memory_stall_ms = 0;
-    const off = try runNativeJob(arena, cfg, testJob(&.{thrashStep(15)}), .root);
+    // 200 MB held at most, under the job's reclaim point (`cgroup.reclaimHigh`, 240 MB at 256): the
+    // thrash's 240 MB with Python and the shell on top could need more than the limit, which no
+    // reclaim makes room for, and the kernel OOM-killed it on some hosts (#912). Still a thrash:
+    // its cache is held down to 32 MB under 96 MB read at random.
+    const off = try runNativeJob(arena, cfg, testJob(&.{thrashStep(15, 100)}), .root);
     if (std.mem.indexOf(u8, off.text, "no-python") != null) return error.SkipZigTest;
     try std.testing.expect(std.mem.indexOf(u8, off.text, "stalled at its memory limit") == null);
     try expectLines(off.text, &.{"not-stopped"});
