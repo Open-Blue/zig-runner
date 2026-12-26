@@ -11,6 +11,17 @@ cd "$top"
 . .githooks/common.sh
 # Git may hand hooks these; inside the worktree they would point back here.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+# The build caches outlive each push's worktree: Zig's (the compiler's local cache, which is the
+# worktree's own otherwise, so every push compiled the runner and its tests from nothing) and
+# cargo's for zr-net. What a push did not change is a lookup.
+cache_root=${XDG_CACHE_HOME:-$HOME/.cache}/zig-runner-hooks
+export ZIG_LOCAL_CACHE_DIR=${ZIG_LOCAL_CACHE_DIR:-$cache_root/zig-local}
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$cache_root/cargo-target}
+# ZR_HOOKS_REMOTE: the checks run on that host instead (.githooks/lib/remote.sh says how).
+if [[ -n ${ZR_HOOKS_REMOTE:-} ]]; then
+	# shellcheck source=.githooks/lib/remote.sh
+	. .githooks/lib/remote.sh
+fi
 
 zero=0000000000000000000000000000000000000000
 checked=false
@@ -33,6 +44,17 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 		changed=$(git diff --name-only "$base" "$local_sha")
 	else
 		changed=$(git ls-tree -r --name-only "$local_sha")
+	fi
+
+	if [[ -n ${ZR_HOOKS_REMOTE:-} ]]; then
+		changed_file=$(mktemp -t pre-push-changed.XXXXXX)
+		printf '%s\n' "$changed" >"$changed_file"
+		remote_check "$local_sha" "$changed_file" "$top/.githooks" || {
+			rm -f "$changed_file"
+			fail "$branch at ${local_sha:0:8}: a check failed on $ZR_HOOKS_REMOTE (above)"
+		}
+		rm -f "$changed_file"
+		continue
 	fi
 
 	$checked || use_zig "$top"
