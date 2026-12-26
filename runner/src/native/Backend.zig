@@ -16123,14 +16123,14 @@ test "native docker api: -p 8080:8888 relays the job's 8080 to the container's 8
         \\for i in $(seq 1 100); do got=$(curl -s --max-time 2 http://127.0.0.1:8080/ || true); [ -n "$got" ] && break; sleep 0.1; done
         \\echo "relayed: $got"
         \\echo "own port: $(curl -s --max-time 2 http://127.0.0.1:8888/)"
-        \\echo "inspect: $(c http://localhost/v1.52/containers/one/json | grep -o '"Ports":{[^}]*}')"
+        \\echo "inspect: $(c http://localhost/v1.52/containers/one/json | grep -oE '"Ports":[{]("[^"]+":[[][^]]*[]])?[}]')"
         \\echo "ps: $(c http://localhost/v1.52/containers/json | grep -o '"PrivatePort":8888,"PublicPort":8080,"Type":"tcp"')"
         \\web two served-by-two
         \\echo "second: $(c -X POST -w '\ncode=%{http_code}' http://localhost/v1.52/containers/two/start)"
         \\c -X POST 'http://localhost/v1.52/containers/one/kill?signal=KILL'
         \\c -X POST http://localhost/v1.52/containers/one/wait >/dev/null
         \\echo "after: $(curl -s --max-time 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/ || true)"
-        \\echo "stopped inspect: $(c http://localhost/v1.52/containers/one/json | grep -o '"Ports":{[^}]*}')"
+        \\echo "stopped inspect: $(c http://localhost/v1.52/containers/one/json | grep -oE '"Ports":[{]("[^"]+":[[][^]]*[]])?[}]')"
         \\c -X POST http://localhost/v1.52/containers/two/start
         \\got=""
         \\for i in $(seq 1 100); do got=$(curl -s --max-time 2 http://127.0.0.1:8080/ || true); [ -n "$got" ] && break; sleep 0.1; done
