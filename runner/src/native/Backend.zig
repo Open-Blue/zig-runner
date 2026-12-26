@@ -16184,23 +16184,38 @@ test "native docker api: docker run -t: a pty of the container's own as its stdi
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const cfg = try apiRunConfig(arena, &tmp);
+    // The checks are a file in the image's own terms: no quoting through JSON. Each line's bytes
+    // are printed (`od -c`) too, so a changed one says how.
     const script = api_tools ++
-        \\cmd='tty; stty size; echo TERM=$TERM; echo to-err >&2; test -t 0 && echo stdin-tty; awk "{print (\$7 != 0) ? \"has-ctty\" : \"no-ctty\"}" /proc/self/stat; awk "{print (\$6 == \$1) ? \"session-leader\" : \"not-leader\"}" /proc/1/stat'
-        \\body=$(printf '{"Image":"zr-test/run:1","Tty":true,"HostConfig":{"ConsoleSize":[30,100]},"Cmd":["sh","-c","%s"]}' "$(printf '%s' "$cmd" | sed 's/\\/\\\\/g; s/"/\\"/g')")
-        \\c -X POST -H 'Content-Type: application/json' -d "$body" 'http://localhost/v1.52/containers/create?name=t' >/dev/null
+        \\cat > /tmp/checks.sh <<'EOF'
+        \\tty
+        \\stty size
+        \\echo "TERM=$TERM"
+        \\echo to-err >&2
+        \\test -t 0 && echo stdin-tty
+        \\read -r _ _ _ _ _ sid tty_nr _ < /proc/self/stat; [ "$tty_nr" != 0 ] && echo has-ctty
+        \\read -r pid _ _ _ _ sid _ < /proc/1/stat; [ "$pid" = "$sid" ] && echo session-leader
+        \\EOF
+        \\body=$(python3 -c 'import json, sys; print(json.dumps({"Image": "zr-test/run:1", "Tty": True, "HostConfig": {"ConsoleSize": [30, 100]}, "Cmd": ["sh", "-c", sys.argv[1]]}))' "$(cat /tmp/checks.sh)")
+        \\echo "create: $(c -X POST -H 'Content-Type: application/json' -d "$body" 'http://localhost/v1.52/containers/create?name=t' | cut -c1-8)"
         \\c -X POST http://localhost/v1.52/containers/t/start
         \\echo "wait: $(c -X POST http://localhost/v1.52/containers/t/wait)"
         \\c 'http://localhost/v1.52/containers/t/logs?stdout=1&stderr=1' > /tmp/tty.log
         \\tr -d '\r' < /tmp/tty.log | sed 's/^/tty: /'
+        \\od -An -c /tmp/tty.log | sed 's/^/tty bytes:/'
         \\echo "first bytes: $(head -c 9 /tmp/tty.log)"
-        \\echo "carriage returns: $(tr -cd '\r' < /tmp/tty.log | wc -c)"
+        \\echo "line ends: $(grep -c "$(printf '\r')\$" /tmp/tty.log)"
         \\echo "inspect: $(c http://localhost/v1.52/containers/t/json | grep -o '"Tty":[a-z]*')"
         \\echo "resize stopped: $(c -X POST -o /dev/null -w '%{http_code}' 'http://localhost/v1.52/containers/t/resize?h=40&w=120')"
         \\if command -v docker >/dev/null; then
-        \\  echo "cli attached: $(docker run --rm -t zr-test/run:1 sh -c 'tty; echo hi' | tr -d '\r' | tr '\n' ' ')"
+        \\  docker run --rm -t zr-test/run:1 sh -c 'tty; echo hi' > /tmp/attached.out
         \\  docker run -d -t --name bg zr-test/run:1 sh -c 'tty; echo hi' >/dev/null
         \\  docker wait bg >/dev/null
-        \\  echo "cli logs: $(docker logs bg | tr -d '\r' | tr '\n' ' ')"
+        \\  docker logs bg > /tmp/logs.out
+        \\  od -An -c /tmp/attached.out | sed 's/^/cli attached bytes:/'
+        \\  od -An -c /tmp/logs.out | sed 's/^/cli logs bytes:/'
+        \\  echo "cli attached: $(tr -d '\r' < /tmp/attached.out | tr '\n' ' ')"
+        \\  echo "cli logs: $(tr -d '\r' < /tmp/logs.out | tr '\n' ' ')"
         \\else
         \\  echo "cli attached: /dev/pts/0 hi "; echo "cli logs: /dev/pts/0 hi "
         \\fi
@@ -16209,6 +16224,7 @@ test "native docker api: docker run -t: a pty of the container's own as its stdi
     if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
     try std.testing.expect(got.res.succeeded);
     try expectAll(got.text, &.{
+        "create: {\"Id\":\"",
         "wait: {\"StatusCode\":0}",
         "tty: /dev/pts/0",
         "tty: 30 100",
@@ -16218,14 +16234,14 @@ test "native docker api: docker run -t: a pty of the container's own as its stdi
         "tty: stdin-tty",
         "tty: has-ctty",
         "tty: session-leader",
-        // No frame header before the first line, and the pty's own line endings.
+        // No frame header before the first line, and the pty's own line endings on all seven.
         "first bytes: /dev/pts/",
+        "line ends: 7",
         "inspect: \"Tty\":true",
         "resize stopped: 409",
         "cli attached: /dev/pts/0 hi ",
         "cli logs: /dev/pts/0 hi ",
     });
-    try std.testing.expect(std.mem.indexOf(u8, got.text, "carriage returns: 0") == null);
 }
 
 test "native docker api: a job cancelled while its container runs takes the container with it, and says nothing of a failure" {
