@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'Root runners of one host keep each other''s jobs'' DNS rules. The jobs'' nftables table is host-wide and replaced whole, and each runner made it with only its own jobs'' nameservers, so when the host''s resolver changed while one runner''s job ran, another runner''s next job removed the DNS rule that job still used. Each process now records its nameservers in /run/zig-runner/reach, beside its instances, and every rule set carries the live processes'' nameservers, each once. The same fixes two runs of the root test suite on one host (#911).'
+time: 2026-12-25T22:45:00.000000-05:00

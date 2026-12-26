@@ -37,9 +37,10 @@
 //!   port of the host itself, reaches `input` and is matched there by the address and port as the
 //!   job dialled them, which the NAT may have changed (not handled: Docker does neither). The
 //!   instances are the host's runners' together (`mergedReach`, the file below), so a job reaches
-//!   the instance another runner of the host serves too. What the rule does not do: it does not
-//!   check a job's source address, which no rule here does (a job can send as another job's
-//!   address on the shared bridge, in the first direction; #603).
+//!   the instance another runner of the host serves too. So are the nameservers (`mergedDns`): a
+//!   process's rules do not take away the DNS of another's running job, whose resolver may differ.
+//!   What the rule does not do: it does not check a job's source address, which no rule here does
+//!   (a job can send as another job's address on the shared bridge, in the first direction; #603).
 //! - `output` (filter): to the bridge, replies only. No process of the host's reaches a job, its
 //!   services' ports included (P6's `not_asked`).
 //!
@@ -100,7 +101,7 @@ pub fn main(args: []const []const u8) u8 {
             ups.appendBounded(arg) catch return fail("native nft: too many uplinks");
         }
     }
-    if (apply(subnet, ups.items, dns.items, reach.items, allow.items)) |why| {
+    if (apply(subnet, ups.items, dns.items, reach.items, allow.items, null)) |why| {
         var buf: [512]u8 = undefined;
         return fail(std.fmt.bufPrint(&buf, "native nft: {s}", .{why}) catch "native nft: failed");
     }
@@ -114,7 +115,9 @@ fn fail(msg: []const u8) u8 {
 }
 
 /// Makes the rules for `subnet`, the host's `uplinks` and the jobs' nameservers `dns` (see the
-/// file's comment). Null when they were made, else why not. A batch that fails because another
+/// file's comment), with the host's other processes' instances and nameservers (`reach_path`).
+/// `record`: the process whose nameservers `dns` are, recorded for the others' rules (the runner's;
+/// null for a helper's or a test's own namespace, whose would otherwise reach the host's rules). Null when they were made, else why not. A batch that fails because another
 /// program changed a chain between the rules being read and replaced (Docker starting, ufw
 /// reloading) is tried again after a pause of a random length that grows with each failure. The
 /// runners of one host take turns (`lock_path`): each removes the rules the others read, and
@@ -126,6 +129,7 @@ pub fn apply(
     dns: []const [4]u8,
     reach: []const net.Reach,
     allow: []const net.Prefix,
+    record: ?linux.pid_t,
 ) ?[]const u8 {
     var sock = Socket.open() catch return "cannot open an nftables netlink socket";
     defer sock.close();
@@ -134,11 +138,14 @@ pub fn apply(
     defer if (lock) |fd| {
         _ = linux.close(fd);
     };
+    if (record) |pid| recordOwn(pid, .dns, &.{}, dns);
     var merged_buf: [max_shared]net.Reach = undefined;
     const merged = mergedReach(reach, &merged_buf);
+    var dns_buf: [max_shared_dns][4]u8 = undefined;
+    const all_dns = mergedDns(dns, &dns_buf);
     var attempt: u32 = 0;
     while (true) : (attempt += 1) {
-        const e = sock.replace(subnet, uplinks, dns, merged, allow) catch |err| return @errorName(err);
+        const e = sock.replace(subnet, uplinks, all_dns, merged, allow) catch |err| return @errorName(err);
         switch (e) {
             .SUCCESS => return null,
             // A rule removed or a chain made under us: read again.
@@ -275,35 +282,73 @@ pub fn servicesRules(subnet: net.Subnet) ?[]const u8 {
     }
 }
 
-/// Where the processes of one host record which instances their jobs may reach (`net.allow`), one
-/// line each, `<pid> <IPv4> <port>`, so that the rules one makes (`apply` replaces the table
-/// whole) carry what the others' jobs need too. A line of a process that is gone is dropped. Read
-/// and written under `lock_path`. Without the directory (no /run/zig-runner) nothing is shared.
+/// Where the processes of one host record what their jobs need of the table they share (`apply`
+/// replaces it whole), so that the rules one makes carry the others' too: the instances their jobs
+/// may reach (`net.allow`), a line each `<pid> <IPv4> <port>`, and their jobs' nameservers (what
+/// the runner's last `apply` was given), `<pid> dns <IPv4>`. A line of a process that is gone is
+/// dropped. Read and written under `lock_path`. Without the directory (no /run/zig-runner) nothing
+/// is shared. A runner from before the nameservers' lines skips them (`dns` is no address), and
+/// drops them when it writes: until the newer one's next rules.
 pub var reach_path: [:0]const u8 = "/run/zig-runner/reach";
 
+/// The most lines kept, and the most instances the merged rules carry.
 const max_shared = 32;
+/// The most nameservers the merged rules carry: four processes' each.
+const max_shared_dns = 4 * net.max_nameservers;
 
-/// `own` recorded as this process's (`pid`), and every dead process's and `pid`'s old lines
-/// dropped: what `net.allow` calls, and the process's end with none.
+const Shared = struct {
+    pid: linux.pid_t,
+    what: union(enum) { reach: net.Reach, dns: [4]u8 },
+};
+
+/// `own` recorded as this process's (`pid`) instances, its old ones and every dead process's lines
+/// dropped: what `net.allow` calls.
 pub fn publishReach(pid: linux.pid_t, own: []const net.Reach) void {
     const lock = takeLock();
     defer if (lock) |fd| {
         _ = linux.close(fd);
     };
-    var lines: [max_shared]SharedReach = undefined;
-    var n = readShared(&lines, pid);
-    for (own) |r| {
-        if (n == lines.len) break;
-        lines[n] = .{ .pid = pid, .reach = r };
+    recordOwn(pid, .reach, own, &.{});
+}
+
+/// Every line of this process's (`pid`) dropped, instances and nameservers: its end.
+pub fn forget(pid: linux.pid_t) void {
+    const lock = takeLock();
+    defer if (lock) |fd| {
+        _ = linux.close(fd);
+    };
+    recordOwn(pid, .all, &.{}, &.{});
+}
+
+/// The shared lines with `pid`'s of `kind` replaced by `reach` and `dns`, and dead processes'
+/// dropped. Called with `lock_path` held.
+fn recordOwn(pid: linux.pid_t, kind: enum { reach, dns, all }, reach: []const net.Reach, dns: []const [4]u8) void {
+    var lines: [max_shared]Shared = undefined;
+    const m = readShared(&lines);
+    var n: usize = 0;
+    for (lines[0..m]) |l| {
+        const mine = l.pid == pid and switch (kind) {
+            .all => true,
+            .reach => l.what == .reach,
+            .dns => l.what == .dns,
+        };
+        if (mine) continue;
+        lines[n] = l;
         n += 1;
     }
+    for (reach) |r| if (n < lines.len) {
+        lines[n] = .{ .pid = pid, .what = .{ .reach = r } };
+        n += 1;
+    };
+    for (dns) |d| if (n < lines.len) {
+        lines[n] = .{ .pid = pid, .what = .{ .dns = d } };
+        n += 1;
+    };
     writeShared(lines[0..n]);
 }
 
-const SharedReach = struct { pid: linux.pid_t, reach: net.Reach };
-
-/// The lines of live processes other than `except`, from `reach_path`.
-fn readShared(out: *[max_shared]SharedReach, except: linux.pid_t) usize {
+/// The lines of live processes, from `reach_path`.
+fn readShared(out: *[max_shared]Shared) usize {
     const rc = linux.open(reach_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return 0;
     const fd = std.math.cast(linux.fd_t, rc) orelse return 0;
@@ -316,10 +361,16 @@ fn readShared(out: *[max_shared]SharedReach, except: linux.pid_t) usize {
     while (it.next()) |line| {
         var f = std.mem.tokenizeScalar(u8, line, ' ');
         const pid = std.fmt.parseInt(linux.pid_t, f.next() orelse continue, 10) catch continue;
-        const addr = net.parseIp4(f.next() orelse continue) orelse continue;
-        const port = std.fmt.parseInt(u16, f.next() orelse continue, 10) catch continue;
-        if (pid == except or !alive(pid) or n == out.len) continue;
-        out[n] = .{ .pid = pid, .reach = .{ .addr = addr, .port = port } };
+        const first = f.next() orelse continue;
+        const what: @FieldType(Shared, "what") = if (std.mem.eql(u8, first, "dns"))
+            .{ .dns = net.parseIp4(f.next() orelse continue) orelse continue }
+        else
+            .{ .reach = .{
+                .addr = net.parseIp4(first) orelse continue,
+                .port = std.fmt.parseInt(u16, f.next() orelse continue, 10) catch continue,
+            } };
+        if (!alive(pid) or n == out.len) continue;
+        out[n] = .{ .pid = pid, .what = what };
         n += 1;
     }
     return n;
@@ -335,12 +386,13 @@ fn alive(pid: linux.pid_t) bool {
     return linux.errno(linux.access(path, 0)) == .SUCCESS;
 }
 
-fn writeShared(lines: []const SharedReach) void {
+fn writeShared(lines: []const Shared) void {
     var buf: [4096]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    for (lines) |l| w.print("{d} {d}.{d}.{d}.{d} {d}\n", .{
-        l.pid, l.reach.addr[0], l.reach.addr[1], l.reach.addr[2], l.reach.addr[3], l.reach.port,
-    }) catch return;
+    for (lines) |l| switch (l.what) {
+        .reach => |r| w.print("{d} {d}.{d}.{d}.{d} {d}\n", .{ l.pid, r.addr[0], r.addr[1], r.addr[2], r.addr[3], r.port }) catch return,
+        .dns => |d| w.print("{d} dns {d}.{d}.{d}.{d}\n", .{ l.pid, d[0], d[1], d[2], d[3] }) catch return,
+    };
     _ = linux.mkdir("/run/zig-runner", 0o755);
     const rc = linux.open(reach_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
     if (linux.errno(rc) != .SUCCESS) return;
@@ -352,21 +404,42 @@ fn writeShared(lines: []const SharedReach) void {
 /// `own` and every live process's recorded instances, each once, in `out`: what the rules are made
 /// for. Called with `lock_path` held.
 fn mergedReach(own: []const net.Reach, out: *[max_shared]net.Reach) []const net.Reach {
-    var shared: [max_shared]SharedReach = undefined;
-    const m = readShared(&shared, 0);
+    var shared: [max_shared]Shared = undefined;
+    const m = readShared(&shared);
     var n: usize = 0;
     for (own) |r| if (n < out.len) {
         out[n] = r;
         n += 1;
     };
-    for (shared[0..m]) |l| {
+    for (shared[0..m]) |l| if (l.what == .reach) {
         var seen = false;
-        for (out[0..n]) |have| seen = seen or std.meta.eql(have, l.reach);
+        for (out[0..n]) |have| seen = seen or std.meta.eql(have, l.what.reach);
         if (!seen and n < out.len) {
-            out[n] = l.reach;
+            out[n] = l.what.reach;
             n += 1;
         }
-    }
+    };
+    return out[0..n];
+}
+
+/// `own` and every live process's recorded nameservers, each once, in `out`: whose DNS the rules
+/// let through. Called with `lock_path` held.
+fn mergedDns(own: []const [4]u8, out: *[max_shared_dns][4]u8) []const [4]u8 {
+    var shared: [max_shared]Shared = undefined;
+    const m = readShared(&shared);
+    var n: usize = 0;
+    for (own) |d| if (n < out.len) {
+        out[n] = d;
+        n += 1;
+    };
+    for (shared[0..m]) |l| if (l.what == .dns) {
+        var seen = false;
+        for (out[0..n]) |have| seen = seen or std.mem.eql(u8, &have, &l.what.dns);
+        if (!seen and n < out.len) {
+            out[n] = l.what.dns;
+            n += 1;
+        }
+    };
     return out[0..n];
 }
 
@@ -1337,7 +1410,7 @@ const Socket = struct {
         };
         for (scanned) |tc| try s.bridgeRules(tc[0], tc[1], &stale);
         // Sized from what it holds: the operator's allow list is accepted out of every uplink.
-        const buf = try std.heap.page_allocator.alignedAlloc(u8, .@"4", batchBytes(uplinks.len, reach.len, allow.len));
+        const buf = try std.heap.page_allocator.alignedAlloc(u8, .@"4", batchBytes(uplinks.len, reach.len, allow.len, dns.len));
         defer std.heap.page_allocator.free(buf);
         var b: Batch = .init(buf, s.seq);
         ruleBatch(&b, subnet, uplinks, dns, reach, allow, .{ .accept_in = accept.items, .stale = stale.items });
@@ -1349,11 +1422,11 @@ const Socket = struct {
 
     /// Room for `ruleBatch`'s batch: 32 KiB for the rules that do not grow with the inputs, the
     /// stale ones' removals and the host chains' accepts, and 512 bytes for each rule that grows
-    /// (about 400 measured): an uplink's, a reach entry's two, and an allowed prefix out of each
-    /// uplink. At every input's limit the batch is 140 KB, under the kernel's default socket
+    /// (about 400 measured): an uplink's, a reach entry's two, an allowed prefix out of each
+    /// uplink, and a nameserver's four (UDP and TCP, in forward and input). At every input's limit the batch is 140 KB, under the kernel's default socket
     /// buffer for it (212 992 bytes); "the batch fits every input at its limit" checks it.
-    fn batchBytes(uplinks: usize, reach: usize, allow: usize) usize {
-        return 32 * 1024 + (uplinks + 2 * reach + uplinks * allow) * 512;
+    fn batchBytes(uplinks: usize, reach: usize, allow: usize, dns: usize) usize {
+        return 32 * 1024 + (uplinks + 2 * reach + uplinks * allow + 4 * dns) * 512;
     }
 
     /// Sends a batch and reads one answer per message that asked for one: the first error, or
@@ -1601,7 +1674,7 @@ test "the batch: begin, every message acknowledged, end, within its buffer" {
 test "the batch fits every input at its limit" {
     var ups: [16][]const u8 = undefined;
     for (&ups) |*u| u.* = "wlp0s20f3-long1";
-    var dns: [net.max_nameservers][4]u8 = undefined;
+    var dns: [max_shared_dns][4]u8 = undefined;
     for (&dns, 0..) |*d, i| d.* = .{ 10, 0, 0, @truncate(i + 1) };
     var reach: [net.max_reach]net.Reach = undefined;
     for (&reach, 0..) |*r, i| r.* = .{ .addr = .{ 10, 1, @truncate(i / 256), @truncate(i % 256) }, .port = 3398 };
@@ -1609,7 +1682,7 @@ test "the batch fits every input at its limit" {
     for (&allow, 0..) |*p, i| p.* = .{ .base = .{ 10, @truncate(i), 0, 0 }, .len = 16 };
     var stale: [64]Stale = undefined;
     for (&stale) |*st| st.* = .{ .table = "filter", .chain = "DOCKER-USER", .handle = 7 };
-    const buf = try std.testing.allocator.alignedAlloc(u8, .@"4", Socket.batchBytes(ups.len, reach.len, allow.len));
+    const buf = try std.testing.allocator.alignedAlloc(u8, .@"4", Socket.batchBytes(ups.len, reach.len, allow.len, dns.len));
     defer std.testing.allocator.free(buf);
     var b: Batch = .init(buf, 100);
     ruleBatch(&b, net.Subnet.default, &ups, &dns, &reach, &allow, .{
@@ -1645,7 +1718,7 @@ test "the instances jobs may reach add one accept each, the loopback's in input 
     }));
 }
 
-test "each process's instances are kept by the others' rules, and a dead process's are dropped" {
+test "each process's instances and nameservers are kept by the others' rules, and a dead process's are dropped" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1660,12 +1733,18 @@ test "each process's instances are kept by the others' rules, and a dead process
     const gitea: net.Reach = .{ .addr = .{ 127, 0, 0, 1 }, .port = 3300 };
     const forgejo: net.Reach = .{ .addr = .{ 10, 0, 0, 43 }, .port = 3400 };
     const dead: net.Reach = .{ .addr = .{ 10, 0, 0, 9 }, .port = 22 };
+    const ns_mine: [4]u8 = .{ 198, 51, 100, 53 };
+    const ns_init: [4]u8 = .{ 192, 0, 2, 53 };
+    const ns_dead: [4]u8 = .{ 203, 0, 113, 53 };
     // Two live processes (this one, and init) and one that is gone.
     const me = linux.getpid();
-    var lines: [3]SharedReach = .{
-        .{ .pid = 1, .reach = forgejo },
-        .{ .pid = 2147483000, .reach = dead },
-        .{ .pid = me, .reach = gitea },
+    var lines: [6]Shared = .{
+        .{ .pid = 1, .what = .{ .reach = forgejo } },
+        .{ .pid = 1, .what = .{ .dns = ns_init } },
+        .{ .pid = 2147483000, .what = .{ .reach = dead } },
+        .{ .pid = 2147483000, .what = .{ .dns = ns_dead } },
+        .{ .pid = me, .what = .{ .reach = gitea } },
+        .{ .pid = me, .what = .{ .dns = ns_mine } },
     };
     writeShared(&lines);
     // This process makes rules for its own set: the other live process's is in them too.
@@ -1677,12 +1756,25 @@ test "each process's instances are kept by the others' rules, and a dead process
     var other_buf: [max_shared]net.Reach = undefined;
     const other = mergedReach(&.{forgejo}, &other_buf);
     try std.testing.expectEqual(@as(usize, 2), other.len);
-    // Publishing drops the dead process's line, and an end with none drops this one's.
+    // The same for nameservers: the other's rules keep this process's resolver, the dead one's goes.
+    var dns_buf: [max_shared_dns][4]u8 = undefined;
+    const dns = mergedDns(&.{ns_init}, &dns_buf);
+    try std.testing.expectEqual(@as(usize, 2), dns.len);
+    try std.testing.expectEqualSlices(u8, &ns_init, &dns[0]);
+    try std.testing.expectEqualSlices(u8, &ns_mine, &dns[1]);
+    // Publishing drops the dead process's lines and keeps this one's nameserver.
     publishReach(me, &.{gitea});
-    var after: [max_shared]SharedReach = undefined;
-    try std.testing.expectEqual(@as(usize, 2), readShared(&after, 0));
-    publishReach(me, &.{});
-    try std.testing.expectEqual(@as(usize, 1), readShared(&after, 0));
+    var after: [max_shared]Shared = undefined;
+    try std.testing.expectEqual(@as(usize, 4), readShared(&after));
+    // New nameservers replace this process's old ones, and keep its instances.
+    recordOwn(me, .dns, &.{}, &.{ ns_init, .{ 198, 51, 100, 54 } });
+    try std.testing.expectEqual(@as(usize, 5), readShared(&after));
+    // Each once: init's and this process's 192.0.2.53, and 198.51.100.54.
+    try std.testing.expectEqual(@as(usize, 2), mergedDns(&.{}, &dns_buf).len);
+    try std.testing.expectEqual(@as(usize, 2), mergedReach(&.{}, &merged_buf).len);
+    // The end drops all of this process's lines.
+    forget(me);
+    try std.testing.expectEqual(@as(usize, 2), readShared(&after));
 }
 
 /// What `contendedApply` found: how many `apply`s failed, and the first one's reason.
@@ -1733,7 +1825,7 @@ fn contendedApply(c: *Contended) void {
 
 fn applyRounds(c: *Contended) void {
     for (0..applies) |_| {
-        const why = apply(net.Subnet.default, &.{"eth0"}, &.{}, &.{}, &.{}) orelse continue;
+        const why = apply(net.Subnet.default, &.{"eth0"}, &.{}, &.{}, &.{}, null) orelse continue;
         _ = c.failures.fetchAdd(1, .monotonic);
         while (!c.mu.tryLock()) std.atomic.spinLoopHint();
         defer c.mu.unlock();
@@ -1896,7 +1988,7 @@ fn dockerPublished(c: *Published, suffix: []const u8, dir: []const u8) void {
         c.fail("the topology: {s}", .{ran.stderr[0..@min(ran.stderr.len, 600)]});
         return;
     }
-    if (apply(net.Subnet.default, &.{"d0"}, &.{}, &.{.{ .addr = .{ 10, 1, 0, 48 }, .port = 3398 }}, &.{})) |why| {
+    if (apply(net.Subnet.default, &.{"d0"}, &.{}, &.{.{ .addr = .{ 10, 1, 0, 48 }, .port = 3398 }}, &.{}, null)) |why| {
         c.fail("apply: {s}", .{why});
         return;
     }
@@ -2177,7 +2269,7 @@ fn pinned(c: *Pinned, suffix: []const u8, dir: []const u8, pin: bool) void {
             return;
         }
     };
-    if (apply(net.Subnet.default, &.{"d0"}, &.{}, &.{.{ .addr = .{ 10, 1, 0, 48 }, .port = 3398 }}, &.{})) |why| {
+    if (apply(net.Subnet.default, &.{"d0"}, &.{}, &.{.{ .addr = .{ 10, 1, 0, 48 }, .port = 3398 }}, &.{}, null)) |why| {
         c.fail("apply: {s}", .{why});
         return;
     }
@@ -2680,7 +2772,7 @@ fn linkLocal(c: *Pinned, suffix: []const u8, dir: []const u8, mode: LinkLocalMod
         c.fail("pinSource: {s}", .{why});
         return;
     }
-    if (mode.rules) if (apply(net.Subnet.default, &.{"d0"}, &.{}, &.{}, &.{})) |why| {
+    if (mode.rules) if (apply(net.Subnet.default, &.{"d0"}, &.{}, &.{}, &.{}, null)) |why| {
         c.fail("apply: {s}", .{why});
         return;
     };
@@ -2872,7 +2964,7 @@ fn lanBlocked(c: *Lan, suffix: []const u8, dir: []const u8) void {
         .{ "allowed", &.{.{ .base = .{ 192, 168, 77, 2 }, .len = 32 }} },
     };
     for (rounds) |round| {
-        if (apply(net.Subnet.default, &.{"up0"}, &.{}, &.{}, round[1])) |why| {
+        if (apply(net.Subnet.default, &.{"up0"}, &.{}, &.{}, round[1], null)) |why| {
             c.fail("apply: {s}", .{why});
             return;
         }
