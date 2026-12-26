@@ -612,6 +612,15 @@ setting and no host tuning (#367):
   s: their processes spent 57% of that time waiting for memory, with nothing killed, so this job's
   step was stopped: it is the youngest of the 2 jobs there, and the older ones go on. ..." The
   journal gets `kind=step_memory_stall_total`.
+- **The gate admits against the shared total too** (#906): the reservations of the jobs that may
+  start must fit in what the jobs' parent has left, its `memory.max` less its working set, and in
+  what any cgroup above it with a limit of its own (a container's) has left; the machine's
+  `MemAvailable` above its floor is the other room, and a job needs both. The gate finds the parent
+  by reading only when the runner starts, and until the parent is made at the first job it counts
+  the total the runner will write there. A job held for it says so: "2784 MB left of the jobs'
+  shared memory total (3.5 GB, RUNNER_NATIVE_MEMORY_TOTAL_MB); 2 job(s) needing 2.7 GB would pass
+  it". With nothing else running, the first job in line still starts (its limit holds it). A total
+  of 0 (none) leaves only the machine's room.
 - **Job processes die before the runner**: each step's helper sets `oom_score_adj` 500, as GitHub's
   runner does (`PIPELINE_JOB_OOMSCOREADJ` may raise it, never lower it).
 - **Several runners** sharing a parent ask for the same numbers. One with other settings only

@@ -210,6 +210,34 @@ pub const Admission = struct {
     /// (`dropPending`). One entry per runner at most, since the listener acquires no more jobs
     /// than it has idle runners; empty outside scale-set mode.
     pending: []Pending = &.{},
+    /// The jobs' shared total (`RUNNER_NATIVE_MEMORY_TOTAL_MB`, the parent cgroup's `memory.max`),
+    /// as a second room beside the machine's (#906): where the jobs' parent is and what the runner
+    /// writes there (`watchTotal`). Unset, only the machine's memory is looked at.
+    total: Total = .{},
+
+    /// Where the jobs' shared total is read (`totalRoomMb`), and the total the runner writes on that
+    /// parent, which counts until it is there (the parent is made at the first job).
+    pub const Total = struct {
+        dir_buf: [256]u8 = @splat(0),
+        dir_len: usize = 0,
+        cap_mb: ?u64 = null,
+
+        fn dir(t: *const Total) ?[]const u8 {
+            return if (t.dir_len > 0) t.dir_buf[0..t.dir_len] else null;
+        }
+    };
+
+    /// The jobs' parent cgroup `dir` (made or not yet) and the total in MB the runner gives all
+    /// jobs there (null for none): from here on the reservations must fit in the room the total
+    /// leaves, as well as above the machine's floor. A path too long for the buffer is not watched.
+    pub fn watchTotal(a: *Admission, dir: []const u8, cap_mb: ?u64) void {
+        a.mu.lockUncancelable(a.io);
+        defer a.mu.unlock(a.io);
+        if (dir.len == 0 or dir.len > a.total.dir_buf.len) return;
+        @memcpy(a.total.dir_buf[0..dir.len], dir);
+        a.total.dir_len = dir.len;
+        a.total.cap_mb = cap_mb;
+    }
 
     /// A job admitted by `offer` and not yet a runner's: its request id (0 for an empty entry),
     /// and what it reserves.
@@ -319,10 +347,16 @@ pub const Admission = struct {
         a.refreshPeers();
         const reading = read(a.io, a.paths);
         const swap_rate = if (reading.swap_used_mb) |u| a.swap.update(u, now_ms) else null;
+        const room: ?TotalRoom = if (a.total.dir()) |dir|
+            totalRoomMb(a.io, a.paths.cgroup_root, dir, a.total.cap_mb)
+        else
+            null;
         return .{
             .available_mb = reading.available_mb,
             .pressure = reading.pressure,
             .swap_growth_mb = swap_rate,
+            .total_room_mb = if (room) |r| r.room_mb else null,
+            .total_mb = if (room) |r| r.total_mb else 0,
         };
     }
 
@@ -550,6 +584,7 @@ pub const Admission = struct {
         if (!others_run) return false;
         var without = signal;
         if (without.available_mb) |m| without.available_mb = m + freed_mb;
+        if (without.total_room_mb) |m| without.total_room_mb = m + freed_mb;
         r.jobs += 1;
         r.mb += h.est_mb orelse a.unknown();
         return decide(a.limits, without, r, false) != null;
@@ -561,7 +596,7 @@ pub const Admission = struct {
     /// swap, which pass by themselves. `claimed` is whether the runner asking is counted in
     /// `polling`.
     fn idleFor(a: *const Admission, hold: Hold, claimed: bool) bool {
-        if (hold != .memory) return false;
+        if (hold != .memory and hold != .total) return false;
         if (a.polling != @intFromBool(claimed)) return false;
         for (a.slots) |s| if (s.waiting or s.running()) return false;
         // Another pool's job will free its reservation (within `ramp_ms`, or when it ends).
@@ -627,7 +662,7 @@ pub const Admission = struct {
         const hold = decide(a.limits, signal, r, false) orelse
             a.cooldownHold(a.slots.len, est, now_ms);
         // A machine that cannot fit the job even idle still runs it, alone, as the first in line.
-        if (hold) |h| if (h != .memory or !a.idleFor(h, false) or o.ahead_mb > 0)
+        if (hold) |h| if ((h != .memory and h != .total) or !a.idleFor(h, false) or o.ahead_mb > 0)
             return .{ .held = h };
         const entry = a.freePending() orelse return .full;
         entry.* = .{ .request_id = o.request_id, .est_mb = est };
@@ -2064,6 +2099,9 @@ pub const Reservation = struct { jobs: u32, mb: u64 = 0 };
 /// Why a runner may not take a job, for the log.
 pub const Hold = union(enum) {
     memory: struct { available_mb: u64, reserved: Reservation, floor_mb: u32 },
+    /// The jobs' shared total (`RUNNER_NATIVE_MEMORY_TOTAL_MB`) has not the room (#906): what it
+    /// leaves now, of how much.
+    total: struct { room_mb: u64, total_mb: u64, reserved: Reservation },
     /// Hundredths of a percent.
     pressure: struct { now: u32, limit: u32 },
     /// MB a minute.
@@ -2076,6 +2114,11 @@ pub const Hold = union(enum) {
             .memory => |m| try w.print(
                 "{d} MB of memory available; {d} job(s) needing {f} would leave under {d} MB",
                 .{ m.available_mb, m.reserved.jobs, gb(m.reserved.mb), m.floor_mb },
+            ),
+            .total => |t| try w.print(
+                "{d} MB left of the jobs' shared memory total ({f}, RUNNER_NATIVE_MEMORY_TOTAL_MB); " ++
+                    "{d} job(s) needing {f} would pass it",
+                .{ t.room_mb, gb(t.total_mb), t.reserved.jobs, gb(t.reserved.mb) },
             ),
             .pressure => |p| try w.print(
                 "memory pressure {d}.{d:0>2}% (PSI some avg10), limit {d}%",
@@ -2113,6 +2156,10 @@ pub const Signals = struct {
     /// PSI `some avg10`, in hundredths of a percent.
     pressure: ?u32 = null,
     swap_growth_mb: ?u64 = null,
+    /// What the jobs' shared total leaves (`totalRoomMb`), and the total, for the log; null for
+    /// none set, or no parent to read.
+    total_room_mb: ?u64 = null,
+    total_mb: u64 = 0,
 };
 
 /// Whether one more job may be taken when the jobs `reserved` (this one included) may start
@@ -2126,6 +2173,16 @@ pub fn decide(limits: Limits, s: Signals, reserved: Reservation, holding: bool) 
             .available_mb = avail,
             .reserved = reserved,
             .floor_mb = limits.min_available_mb,
+        } };
+    }
+    // The jobs' own limit, with no floor of the machine's: what the reservations may fill is what
+    // the total leaves, as memory.max is what the kernel holds them to (#906).
+    if (s.total_room_mb) |room| {
+        const margin: u64 = if (holding) resume_margin_mb else 0;
+        if (reserved.mb > 0 and room < reserved.mb + margin) return .{ .total = .{
+            .room_mb = room,
+            .total_mb = s.total_mb,
+            .reserved = reserved,
         } };
     }
     if (s.pressure) |p| if (limits.max_pressure > 0) {
@@ -2209,6 +2266,30 @@ pub fn read(io: std.Io, paths: Paths) Sample {
 /// so the gate can only charge more than meant. A native job's own cgroup is read so
 /// (`Gate.native`); this was first written for a container engine's cgroup, whose numbers the
 /// examples above are. Null unless usage is readable.
+/// What the jobs' shared total leaves, and that total, in MB (#906).
+pub const TotalRoom = struct { room_mb: u64, total_mb: u64 };
+
+/// The room under the jobs' parent `dir`: its `memory.max` (or `cap_mb`, the total the runner writes
+/// there, while the parent is not made yet or still says `max`) less its working set
+/// (`workingSetMb`), and less still where a cgroup above it, under `root`, has a lower limit for
+/// what it holds (a container's, or a slice's that holds other runners too). Null with no limit
+/// anywhere.
+pub fn totalRoomMb(io: std.Io, root: []const u8, dir: []const u8, cap_mb: ?u64) ?TotalRoom {
+    var best: ?TotalRoom = null;
+    const own_mb: ?u64 = if (readBytes(io, dir, "memory.max")) |b| b >> 20 else cap_mb;
+    if (own_mb) |limit| best = .{ .room_mb = limit -| (workingSetMb(io, dir) orelse 0), .total_mb = limit };
+    var p = dir;
+    while (std.fs.path.dirname(p)) |up| {
+        // Only cgroups under the mount: the root itself has no memory.max.
+        if (up.len <= root.len or !std.mem.startsWith(u8, up, root)) break;
+        p = up;
+        const limit = (readBytes(io, up, "memory.max") orelse continue) >> 20;
+        const room = limit -| (workingSetMb(io, up) orelse 0);
+        if (best == null or room < best.?.room_mb) best = .{ .room_mb = room, .total_mb = limit };
+    }
+    return best;
+}
+
 pub fn workingSetMb(io: std.Io, dir: []const u8) ?u64 {
     const current = readBytes(io, dir, "memory.current") orelse return null;
     // memory.stat is about 1.3 KB (cgroup v2 on Linux 7.0), both keys in its first half. A longer
@@ -3313,6 +3394,103 @@ test "heavy jobs handed out together start as far as there is room, and the rest
     // Cancelled while it waits, a job runs what survives a cancel, and is then reserved.
     gates[3].startNow();
     try std.testing.expect(!slots[3].waiting);
+}
+
+/// A cgroup fixture `rel` under the test's tmp: `max_mb` in memory.max (null for "max"), `current_mb`
+/// in memory.current, and no reclaimable memory in memory.stat.
+fn fakeMemoryCgroup(tmp: std.Io.Dir, rel: []const u8, max_mb: ?u64, current_mb: u64) !void {
+    const io = std.testing.io;
+    try tmp.createDirPath(io, rel);
+    var path: [256]u8 = undefined;
+    var text: [32]u8 = undefined;
+    try tmp.writeFile(io, .{
+        .sub_path = try std.fmt.bufPrint(&path, "{s}/memory.max", .{rel}),
+        .data = if (max_mb) |m| try std.fmt.bufPrint(&text, "{d}\n", .{m << 20}) else "max\n",
+    });
+    try tmp.writeFile(io, .{
+        .sub_path = try std.fmt.bufPrint(&path, "{s}/memory.current", .{rel}),
+        .data = try std.fmt.bufPrint(&text, "{d}\n", .{current_mb << 20}),
+    });
+    try tmp.writeFile(io, .{
+        .sub_path = try std.fmt.bufPrint(&path, "{s}/memory.stat", .{rel}),
+        .data = "inactive_file 0\nslab_reclaimable 0\n",
+    });
+}
+
+test "the jobs' shared total leaves its memory.max less its working set, or less where a cgroup above has less (#906)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [3][256]u8 = undefined;
+    const root = try std.fmt.bufPrint(&buf[0], ".zig-cache/tmp/{s}/cg", .{&tmp.sub_path});
+    const jobs = try std.fmt.bufPrint(&buf[1], "{s}/box/zig-runner/jobs", .{root});
+    // No parent yet: the total the runner will write there, all of it free.
+    try std.testing.expectEqual(TotalRoom{ .room_mb = 3584, .total_mb = 3584 }, totalRoomMb(io, root, jobs, 3584).?);
+    try std.testing.expectEqual(@as(?TotalRoom, null), totalRoomMb(io, root, jobs, null));
+    // The parent made, its total written, a pre-warm's seed build in it (#906's 6 GB VM).
+    try fakeMemoryCgroup(tmp.dir, "cg/box", null, 900);
+    try fakeMemoryCgroup(tmp.dir, "cg/box/zig-runner", null, 850);
+    try fakeMemoryCgroup(tmp.dir, "cg/box/zig-runner/jobs", 3584, 800);
+    try std.testing.expectEqual(TotalRoom{ .room_mb = 2784, .total_mb = 3584 }, totalRoomMb(io, root, jobs, 3584).?);
+    // Its memory.max still `max` (not written yet): the runner's total counts.
+    try fakeMemoryCgroup(tmp.dir, "cg/box/zig-runner/jobs", null, 800);
+    try std.testing.expectEqual(TotalRoom{ .room_mb = 2784, .total_mb = 3584 }, totalRoomMb(io, root, jobs, 3584).?);
+    // A container's limit above it, with less room in it: that one holds.
+    try fakeMemoryCgroup(tmp.dir, "cg/box", 2048, 900);
+    try std.testing.expectEqual(TotalRoom{ .room_mb = 1148, .total_mb = 2048 }, totalRoomMb(io, root, jobs, 3584).?);
+    try std.testing.expectEqual(TotalRoom{ .room_mb = 1148, .total_mb = 2048 }, totalRoomMb(io, root, jobs, null).?);
+}
+
+test "a job is held when the jobs' shared total has not the room, though the machine has (#906)" {
+    const io = std.testing.io;
+    var slots: [3]Admission.Slot = undefined;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // 6 GB free on the machine: 4.4 GB above its floor, room for three 1.4 GB jobs there.
+    var pool = try burstPool(tmp.dir, &tmp.sub_path, &slots, 6000);
+    const gson = jobKey("o/r", "o/r/.github/workflows/ci.yml", "gson");
+    _ = pool.learned.record(gson, 1400);
+    var buf: [2][256]u8 = undefined;
+    const root = try std.fmt.bufPrint(&buf[0], ".zig-cache/tmp/{s}/cg", .{&tmp.sub_path});
+    pool.paths.cgroup_root = root;
+    // The jobs' total, 3.5 GB, with the pre-warm's seed build (0.8 GB) in it: 2.7 GB left.
+    try fakeMemoryCgroup(tmp.dir, "cg/zig-runner/jobs", 3584, 800);
+    pool.watchTotal(try std.fmt.bufPrint(&buf[1], "{s}/zig-runner/jobs", .{root}), 3584);
+    var gates: [2]Gate = undefined;
+    for (&gates, 0..) |*g, i| {
+        g.* = .{ .pool = &pool, .slot = i };
+        try std.testing.expect(g.check() == null);
+        g.leave(true);
+        g.assigned(gson);
+    }
+    try std.testing.expectEqual(@as(StartTag, .started), std.meta.activeTag(gates[0].start()));
+    // The second would take the two past the total: it waits, saying so, although the machine
+    // has the room for it.
+    const second = gates[1].start();
+    try std.testing.expectEqual(@as(StartTag, .wait), std.meta.activeTag(second));
+    const hold = second.wait;
+    try std.testing.expectEqual(@as(std.meta.Tag(Hold), .total), std.meta.activeTag(hold));
+    var text: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "2784 MB left of the jobs' shared memory total (3.5 GB, RUNNER_NATIVE_MEMORY_TOTAL_MB); " ++
+            "2 job(s) needing 2.7 GB would pass it",
+        try std.fmt.bufPrint(&text, "{f}", .{hold}),
+    );
+    // The seed build done: the total has the room for both.
+    try fakeMemoryCgroup(tmp.dir, "cg/zig-runner/jobs", 3584, 0);
+    try std.testing.expectEqual(@as(StartTag, .started), std.meta.activeTag(gates[1].start()));
+    _ = io;
+}
+
+test "with no total on the jobs, only the machine's room counts (#906)" {
+    const limits: Limits = .{};
+    const r: Reservation = .{ .jobs = 2, .mb = 2800 };
+    try std.testing.expectEqual(@as(?Hold, null), decide(limits, .{ .available_mb = 6000 }, r, false));
+    const held = decide(limits, .{ .available_mb = 6000, .total_room_mb = 2784, .total_mb = 3584 }, r, false).?;
+    try std.testing.expectEqual(@as(u64, 2784), held.total.room_mb);
+    // Held, it resumes only past the margin, as the machine's room does.
+    try std.testing.expect(decide(limits, .{ .available_mb = 6000, .total_room_mb = 2900, .total_mb = 3584 }, r, true) != null);
+    try std.testing.expectEqual(@as(?Hold, null), decide(limits, .{ .available_mb = 6000, .total_room_mb = 2900, .total_mb = 3584 }, r, false));
 }
 
 test "every runner holding a job that has no room starts them one at a time, oldest first (#361)" {

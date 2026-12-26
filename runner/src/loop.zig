@@ -27,6 +27,7 @@ const Idle = @import("loop/idle.zig").Idle;
 const logfmt = @import("logfmt.zig");
 const scaleset = @import("github/scaleset.zig");
 const priority = @import("priority.zig");
+const native_cgroup = @import("native/cgroup.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -198,6 +199,7 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
             admission.Budget.default_path,
             try poolFileName(c.arena, c.cfg.name_prefix),
         );
+        watchJobsTotal(c, m);
         break :m m;
     } else null;
     if (memory) |m| if (n > 0) {
@@ -434,6 +436,24 @@ const hold_step_ms = 50;
 /// Waits, held at the memory gate for `hold`, until the machine has the memory for one more job:
 /// true then, false if a stop is requested first. The hold and its end are each logged once, not
 /// at every look.
+/// The gate's second room (#906): the jobs' parent cgroup, found by reading only (nothing is made
+/// or moved before the first job, `cgroup.inspect`), and the total the runner writes there. A
+/// runner whose jobs have no parent has no total to watch.
+fn watchJobsTotal(c: Runner, m: *admission.Admission) void {
+    const cfg: native_cgroup.Config = .{
+        .parent = c.cfg.native_cgroup,
+        .memory_max_mb = c.cfg.native_memory_max_mb,
+        .memory_total_mb = c.cfg.native_memory_total_mb,
+    };
+    const found = native_cgroup.inspect(c.arena, c.io, cfg.parent) catch return;
+    const dir = switch (found.found) {
+        .dir => |d| d,
+        .none => return,
+    };
+    const limits = native_cgroup.Limits.of(c.io, cfg, dir);
+    m.watchTotal(dir, if (limits.memory_total) |b| b >> 20 else null);
+}
+
 pub fn admit(c: Runner, g: *admission.Gate, hold: admission.Hold) !bool {
     holdingBack(c, g, hold);
     // Read before each look, so that a change between the look and the wait is not missed.
