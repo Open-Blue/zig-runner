@@ -16185,12 +16185,14 @@ test "native docker api: docker run -t: a pty of the container's own as its stdi
     defer tmp.cleanup();
     const cfg = try apiRunConfig(arena, &tmp);
     // The checks are a file in the image's own terms: no quoting through JSON. Each line's bytes
-    // are printed (`od -c`) too, so a changed one says how.
+    // are printed (`od -c`) too, so a changed one says how. The pty's name comes from
+    // /proc/self/fd/0, not `tty`: uutils coreutils' `tty` (0.10.0, Ubuntu 26.04's) writes it with
+    // no newline, on a pty or a pipe, so its line ran into the next one's.
     const script = api_tools ++
         \\cat > /tmp/checks.sh <<'EOF'
         \\echo one
         \\/bin/echo two
-        \\tty
+        \\echo "$(readlink /proc/self/fd/0)"
         \\stty size
         \\echo "TERM=$TERM"
         \\echo to-err >&2
@@ -16211,8 +16213,8 @@ test "native docker api: docker run -t: a pty of the container's own as its stdi
         \\echo "inspect: $(c http://localhost/v1.52/containers/tt/json | grep -o '"Tty":[a-z]*')"
         \\echo "resize stopped: $(c -X POST -o /dev/null -w '%{http_code}' 'http://localhost/v1.52/containers/tt/resize?h=40&w=120')"
         \\if command -v docker >/dev/null; then
-        \\  docker run --rm -t zr-test/run:1 sh -c 'tty; echo hi' > /tmp/attached.out
-        \\  docker run -d -t --name bg zr-test/run:1 sh -c 'tty; echo hi' >/dev/null
+        \\  docker run --rm -t zr-test/run:1 sh -c 'echo "$(readlink /proc/self/fd/0)"; echo hi' > /tmp/attached.out
+        \\  docker run -d -t --name bg zr-test/run:1 sh -c 'echo "$(readlink /proc/self/fd/0)"; echo hi' >/dev/null
         \\  docker wait bg >/dev/null
         \\  docker logs bg > /tmp/logs.out
         \\  od -An -c /tmp/attached.out | sed 's/^/cli attached bytes:/'
