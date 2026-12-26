@@ -1219,11 +1219,11 @@ fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answ
             return .{ .status = 200, .body = "", .build = query };
         },
         .images => {
-            // `docker images <name>` filters by reference: a filter not applied would list the
-            // wrong images, so it is said instead.
-            if (try queryParam(a, query, "filters")) |f| if (f.len > 0 and !std.mem.eql(u8, f, "{}"))
-                return try failure(a, 501, "not supported by zig-runner yet: GET /images/json with filters");
-            return .{ .status = 200, .body = try imageListJson(a, try s.images.list(a)) };
+            const filters = switch (try imageFilters(a, (try queryParam(a, query, "filters")) orelse "")) {
+                .ok => |f| f,
+                .refused => |why| return failure(a, if (std.mem.startsWith(u8, why, "not supported")) 501 else 400, why),
+            };
+            return .{ .status = 200, .body = try imageListJson(a, try filterImages(a, filters, try s.images.list(a))) };
         },
         .pull => .{ .status = 200, .body = "", .handoff = .{ .kind = .pull, .query = query } },
         .image_load => .{ .status = 200, .body = "", .handoff = .{ .kind = .load, .query = query } },
@@ -2253,21 +2253,12 @@ fn psFilters(a: Allocator, text: []const u8) !union(enum) { ok: PsFilters, refus
     if (v != .object) return .{ .refused = "the filters are not a JSON object" };
     var it = v.object.iterator();
     while (it.next()) |kv| {
-        // Each is a list of values, or (older clients) an object of value -> true.
-        var values: std.ArrayList([]const u8) = .empty;
-        switch (kv.value_ptr.*) {
-            .array => |arr| for (arr.items) |item| if (item == .string) try values.append(a, item.string),
-            .object => |obj| {
-                var vi = obj.iterator();
-                while (vi.next()) |e| try values.append(a, e.key_ptr.*);
-            },
-            else => return .{ .refused = "a filter's values are not a list" },
-        }
+        const values = (try filterValues(a, kv.value_ptr.*)) orelse return .{ .refused = "a filter's values are not a list" };
         const key = kv.key_ptr.*;
-        if (std.mem.eql(u8, key, "name")) f.name = values.items //
-        else if (std.mem.eql(u8, key, "id")) f.id = values.items //
-        else if (std.mem.eql(u8, key, "status")) f.status = values.items //
-        else if (std.mem.eql(u8, key, "label")) f.label = values.items //
+        if (std.mem.eql(u8, key, "name")) f.name = values //
+        else if (std.mem.eql(u8, key, "id")) f.id = values //
+        else if (std.mem.eql(u8, key, "status")) f.status = values //
+        else if (std.mem.eql(u8, key, "label")) f.label = values //
         else return .{ .refused = try std.fmt.allocPrint(a, "not supported by zig-runner yet: GET /containers/json " ++
             "with the filter {s}", .{try cleanText(a, key, 64)}) };
     }
@@ -2294,10 +2285,15 @@ fn psMatches(f: PsFilters, snap: docker_containers.Snapshot) bool {
         } else false;
         if (!hit) return false;
     }
-    for (f.label) |want| {
+    return labelsMatch(f.label, c.config.labels);
+}
+
+/// Whether `labels` has every `label` filter: `key`, or `key=value`.
+fn labelsMatch(wants: []const []const u8, labels: []const docker_containers.Label) bool {
+    for (wants) |want| {
         const eq = std.mem.indexOfScalar(u8, want, '=');
         const key = want[0 .. eq orelse want.len];
-        const hit = for (c.config.labels) |l| {
+        const hit = for (labels) |l| {
             if (!std.mem.eql(u8, l.name, key)) continue;
             if (eq) |i| {
                 if (std.mem.eql(u8, l.value, want[i + 1 ..])) break true;
@@ -2306,6 +2302,100 @@ fn psMatches(f: PsFilters, snap: docker_containers.Snapshot) bool {
         if (!hit) return false;
     }
     return true;
+}
+
+/// `docker images` filters this stage applies: `reference` (what `docker images NAME[:TAG]`
+/// sends), `dangling` and `label`. Another is refused by name: a filter not applied would list
+/// the wrong images.
+const ImageFilters = struct {
+    reference: []const []const u8 = &.{},
+    dangling: ?bool = null,
+    label: []const []const u8 = &.{},
+};
+
+fn imageFilters(a: Allocator, text: []const u8) !union(enum) { ok: ImageFilters, refused: []const u8 } {
+    var f: ImageFilters = .{};
+    if (text.len == 0) return .{ .ok = f };
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch return .{ .refused = "the filters are not JSON" };
+    if (v != .object) return .{ .refused = "the filters are not a JSON object" };
+    var it = v.object.iterator();
+    while (it.next()) |kv| {
+        const values = (try filterValues(a, kv.value_ptr.*)) orelse return .{ .refused = "a filter's values are not a list" };
+        const key = kv.key_ptr.*;
+        if (std.mem.eql(u8, key, "reference")) f.reference = values //
+        else if (std.mem.eql(u8, key, "label")) f.label = values //
+        else if (std.mem.eql(u8, key, "dangling")) {
+            for (values) |d| {
+                const yes = if (std.mem.eql(u8, d, "true") or std.mem.eql(u8, d, "1")) true //
+                    else if (std.mem.eql(u8, d, "false") or std.mem.eql(u8, d, "0")) false //
+                    else return .{ .refused = try std.fmt.allocPrint(a, "Invalid filter 'dangling={s}'", .{try cleanText(a, d, 64)}) };
+                // Docker refuses both at once.
+                if (f.dangling) |had| if (had != yes) return .{ .refused = "Invalid filter 'dangling': both true and false" };
+                f.dangling = yes;
+            }
+        } else return .{ .refused = try std.fmt.allocPrint(a, "not supported by zig-runner yet: GET /images/json " ++
+            "with the filter {s}", .{try cleanText(a, key, 64)}) };
+    }
+    return .{ .ok = f };
+}
+
+/// A filter's values: a list of them, or (older clients) an object of value -> true; null for
+/// anything else.
+fn filterValues(a: Allocator, v: std.json.Value) !?[]const []const u8 {
+    var values: std.ArrayList([]const u8) = .empty;
+    switch (v) {
+        .array => |arr| for (arr.items) |item| if (item == .string) try values.append(a, item.string),
+        .object => |obj| {
+            var vi = obj.iterator();
+            while (vi.next()) |e| try values.append(a, e.key_ptr.*);
+        },
+        else => return null,
+    }
+    return values.items;
+}
+
+/// The images `f` keeps, as Docker's list does: with a `reference` filter, an image is listed
+/// with only its tags that match, and not at all with none.
+fn filterImages(a: Allocator, f: ImageFilters, all: []const docker_images.Named) ![]const docker_images.Named {
+    var out: std.ArrayList(docker_images.Named) = .empty;
+    for (all) |n| {
+        if (f.dangling) |d| if ((n.tags.len == 0) != d) continue;
+        if (!labelsMatch(f.label, n.image.config.labels)) continue;
+        var tags = n.tags;
+        if (f.reference.len > 0) {
+            var kept: std.ArrayList([]const u8) = .empty;
+            for (n.tags) |t| for (f.reference) |p| if (referenceMatches(p, t)) {
+                try kept.append(a, t);
+                break;
+            };
+            if (kept.items.len == 0) continue;
+            tags = kept.items;
+        }
+        try out.append(a, .{ .image = n.image, .tags = tags });
+    }
+    return out.items;
+}
+
+/// Docker's `reference.FamiliarMatch`: `pattern` against a tag in its short form (`name:tag`),
+/// then against its name alone, so `app` and `app:*` both match `app:latest`.
+fn referenceMatches(pattern: []const u8, tag: []const u8) bool {
+    if (pathMatch(pattern, tag)) return true;
+    const colon = std.mem.lastIndexOfScalar(u8, tag, ':') orelse return false;
+    if (std.mem.lastIndexOfScalar(u8, tag, '/')) |slash| if (slash > colon) return false;
+    return pathMatch(pattern, tag[0..colon]);
+}
+
+/// Go's `path.Match`: as `dockerfile.globMatch` for each `/`-separated part, since `*` and `?`
+/// never match a `/`.
+fn pathMatch(pattern: []const u8, text: []const u8) bool {
+    var ps = std.mem.splitScalar(u8, pattern, '/');
+    var ts = std.mem.splitScalar(u8, text, '/');
+    while (true) {
+        const p = ps.next();
+        const t = ts.next();
+        if (p == null or t == null) return p == null and t == null;
+        if (!dockerfile_mod.globMatch(p.?, t.?)) return false;
+    }
 }
 
 /// Docker matches `name` filters as a regular expression on `/name`; the part of one a script
@@ -3884,8 +3974,26 @@ test "docker api: image inspect, tag, list and rmi over the job's images" {
     r = try call(f.path, a, "GET", "/images/json?manifests=1");
     try expectContains(r.body, "\"RepoTags\":[\"app:latest\",\"localhost:5000/app:v1\"]");
     try expectContains(r.body, "\"Labels\":{\"org.opencontainers.image.title\":\"app\",\"maintainer\":\"me\"}");
+    // `docker images app`: only the image's tags that match are listed.
     r = try call(f.path, a, "GET", "/images/json?filters=%7B%22reference%22%3A%7B%22app%22%3Atrue%7D%7D");
+    try testing.expectEqual(200, r.status);
+    try expectContains(r.body, "\"RepoTags\":[\"app:latest\"]");
+    // `docker images 'localhost:5000/*'`, as a list (older clients).
+    r = try call(f.path, a, "GET", "/images/json?filters=%7B%22reference%22%3A%5B%22localhost%3A5000%2F%2A%22%5D%7D");
+    try expectContains(r.body, "\"RepoTags\":[\"localhost:5000/app:v1\"]");
+    r = try call(f.path, a, "GET", "/images/json?filters=%7B%22reference%22%3A%7B%22app%3Anope%22%3Atrue%7D%7D");
+    try testing.expectEqualStrings("[]\n", r.body);
+    r = try call(f.path, a, "GET", "/images/json?filters=%7B%22dangling%22%3A%7B%22true%22%3Atrue%7D%7D");
+    try testing.expectEqualStrings("[]\n", r.body);
+    r = try call(f.path, a, "GET", "/images/json?filters=%7B%22label%22%3A%7B%22maintainer%3Dme%22%3Atrue%7D%7D");
+    try expectContains(r.body, "\"RepoTags\":[\"app:latest\",\"localhost:5000/app:v1\"]");
+    r = try call(f.path, a, "GET", "/images/json?filters=%7B%22label%22%3A%7B%22maintainer%3Dyou%22%3Atrue%7D%7D");
+    try testing.expectEqualStrings("[]\n", r.body);
+    r = try call(f.path, a, "GET", "/images/json?filters=%7B%22dangling%22%3A%7B%22maybe%22%3Atrue%7D%7D");
+    try testing.expectEqual(400, r.status);
+    r = try call(f.path, a, "GET", "/images/json?filters=%7B%22before%22%3A%7B%22app%22%3Atrue%7D%7D");
     try testing.expectEqual(501, r.status);
+    try expectContains(r.body, "with the filter before");
 
     r = try call(f.path, a, "DELETE", "/v1.52/images/aaaa");
     try testing.expectEqual(409, r.status);
@@ -5814,4 +5922,20 @@ test "docker api: docker push of a built image to a registry: its real digests, 
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, again.body, "{\"status\":\"Layer already exists\""));
     try expectContains(again.body, try std.fmt.allocPrint(a, "v1: digest: {s} size: {d}", .{ digest, m.len }));
     try testing.expectEqual(sessions, server.sessions.load(.acquire));
+}
+
+test "docker api: a reference filter matches as Docker's FamiliarMatch: the tag, then its name, with * stopping at a /" {
+    try testing.expect(referenceMatches("app", "app:latest"));
+    try testing.expect(referenceMatches("app:latest", "app:latest"));
+    try testing.expect(referenceMatches("app:*", "app:v1"));
+    try testing.expect(referenceMatches("mendhak/http-https-echo:testing", "mendhak/http-https-echo:testing"));
+    try testing.expect(referenceMatches("mendhak/*", "mendhak/http-https-echo:testing"));
+    try testing.expect(referenceMatches("localhost:5000/app", "localhost:5000/app:v1"));
+    try testing.expect(referenceMatches("ap?", "app:latest"));
+    try testing.expect(referenceMatches("[a-c]pp", "app:latest"));
+    try testing.expect(!referenceMatches("*", "mendhak/http-https-echo:testing"));
+    try testing.expect(!referenceMatches("app", "localhost:5000/app:v1"));
+    try testing.expect(!referenceMatches("app:v2", "app:v1"));
+    try testing.expect(!referenceMatches("ap", "app:latest"));
+    try testing.expect(!referenceMatches("app", "apps:latest"));
 }
