@@ -126,20 +126,23 @@ and its Zig need not be the project's, since nothing is built here.
   project's own URL, and checks the commit out in a worktree of its own.
 - **Whose checks:** the commit's own (its `.githooks`), as CI runs a pull request's. The push itself
   still goes from this machine, so the host needs no credentials of the project's.
-- **What the host needs:** git, Zig, Rust, and Docker for the overlayfs run. Go is needed only for
-  lefthook; without it, `bash-runner.sh` shows the same checks. `ZR_HOOKS_REMOTE_PATH` puts
-  directories first on the host's PATH (`:`-separated, `~` its home).
+- **What the host needs:** git, Zig, Rust, and Docker (the overlayfs run, and shellcheck's image).
+  Go is needed for actionlint, the Go modules' gofmt and go vet, and lefthook (without Go,
+  `bash-runner.sh` shows the same checks). zizmor needs python3 with venv. shfmt, hadolint and ZLint
+  fetch their own pinned binaries. `gh` is optional: without it, the required check names are
+  skipped, saying so. `ZR_HOOKS_REMOTE_PATH` puts directories first on the host's PATH
+  (`:`-separated, `~` its home).
 - **Sharing the host:** `ZR_HOOKS_REMOTE_LOCK=FILE` takes turns with the host's other heavy work, as
   a flock on FILE.
 - **Reaching the host:** `ZR_HOOKS_REMOTE_SSH` is the ssh command, for a key or a jump host.
 
-For example, a Linux box reached through a jump host, whose Zig and Rust are in a tool cache:
+For example, a Linux box reached through a jump host, whose Zig, Rust and Go are in a tool cache:
 
 ```sh
 export ZR_HOOKS_REMOTE=me@build-box
 export ZR_HOOKS_REMOTE_SSH="ssh -i $HOME/.ssh/build-box -J jump-host"
 export ZR_HOOKS_REMOTE_LOCK=/tmp/heavy.lock
-export ZR_HOOKS_REMOTE_PATH="~/toolcache/zig/0.17.0/zig-x86_64-linux-0.17.0:~/toolcache/rust/1.99.1/x86_64/bin"
+export ZR_HOOKS_REMOTE_PATH="~/toolcache/zig/0.17.0/zig-x86_64-linux-0.17.0:~/toolcache/rust/1.99.1/x86_64/bin:~/toolcache/go/1.27.5/go/bin"
 git push -u origin HEAD
 ```
 
