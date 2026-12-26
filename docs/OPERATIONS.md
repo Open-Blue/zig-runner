@@ -1075,6 +1075,34 @@ read and write; for an organization, Self-hosted runners read and write. Its req
 `request:` lines like the others, with no token in them. `--dry-run` says
 the scale set it would listen as.
 
+### Registering with a registration token
+
+`RUNNER_GITHUB_REGISTRATIONS=true` registers on GitHub as actions/runner's `config.sh --url <scope>
+--token <token>` does (#899), with no `GH_TOKEN` and no GitHub App, so nothing on the machine can
+manage the repository's runners:
+
+1. Each slot of the pool takes a runner it registered before, kept in
+   `RUNNER_STATE_DIR/github-registrations-<RUNNER_NAME_PREFIX>/`: one file per runner, mode 0600,
+   each locked by the slot that runs as it. It says `runner '<name>' (id N): registered before`.
+2. A slot that finds none free registers one with `RUNNER_GITHUB_REGISTRATION_TOKEN`:
+   - `POST /actions/runner-registration` (`RemoteAuth <token>`), which says GitHub's flow;
+   - a key made for the runner with `openssl genpkey`;
+   - `POST /actions/runners/register` with its name, labels, group and public key.
+   
+   It saves what GitHub gave (the files a JIT config holds) and says `registered runner '<name>' (id N)
+   from the registration token`.
+3. From then on the runner signs in with its own key, as a JIT runner does. It stays registered
+   between jobs and across restarts; no cycle removes it.
+
+The token lasts an hour and is read only by a slot with no runner, so it can be emptied after the
+first start. Raising the pool's size needs a new one for the new slots.
+
+A runner removed on GitHub, by hand or by GitHub after 14 days offline, is refused there. Its slot
+logs `github_registration_gone` with the runner's name and stops. Delete its file and give a new
+token to register another. The mode is GitHub's runner-admin flow, which github.com uses; an older
+GHES that answers with the pipelines flow is refused (`PipelinesFlow`). Not with
+`RUNNER_SCALE_SET`, whose runners are made through the API.
+
 ### The health line
 
 While a job runs or waits, the runner logs one `health:` line a minute (`RUNNER_HEALTH_INTERVAL`

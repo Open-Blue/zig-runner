@@ -1,0 +1,3 @@
+kind: Added
+body: 'On GitHub, `RUNNER_GITHUB_REGISTRATIONS=true` registers each slot''s runner once from a registration token (`RUNNER_GITHUB_REGISTRATION_TOKEN`), as actions/runner''s `config.sh --token` does, and keeps it: no `GH_TOKEN` or GitHub App is needed, and none is kept (#899).'
+time: 2026-12-26T01:00:00.000000Z

@@ -52,7 +52,8 @@
 //!   /sink        200, "<bytes received> <fnv1a-64 of them, hex>" for any body (an upload)
 //!   /repos/o/r/actions/runners/registration-token, /actions/runner-registration and
 //!                /actions-svc/...  GitHub's runner scale-set service, with the state and the
-//!                behaviours `ScaleSet` describes (`scaleset.zig`)
+//!                behaviours `ScaleSet` describes (`scaleset.zig`); /actions/runners/register,
+//!                a runner registered from a registration token (`registration.zig`)
 //!   anything else 404, with GitHub's `{"message":"Not Found"}`
 //!
 //! Every connection accepted is counted in `Server.accepts`.
@@ -547,6 +548,15 @@ pub const ScaleSet = struct {
     taken: [8]u64 = undefined,
     taken_len: usize = 0,
     jits: u32 = 0,
+    /// The runner-registration exchange answers with the pipelines flow (an older GHES's), not
+    /// the runner-admin one.
+    pipelines: bool = false,
+    /// POST /actions/runners/register (`RemoteAuth AREGTOKEN`, else 401): runner 200 + `registered`,
+    /// of the name asked, its OAuth client `c1-<n>` at /oauth-token and its broker at /broker/. The
+    /// last request's body is kept in `register_body`.
+    registered: u32 = 0,
+    register_body: [4096]u8 = undefined,
+    register_len: usize = 0,
     /// The admin token, made at `init`: a JWT, never written whole in this file.
     admin_buf: [128]u8 = undefined,
     admin_len: usize = 0,
@@ -611,6 +621,7 @@ pub const ScaleSet = struct {
     fn serves(path: []const u8) bool {
         return std.mem.eql(u8, path, "/repos/o/r/actions/runners/registration-token") or
             std.mem.eql(u8, path, "/actions/runner-registration") or
+            std.mem.eql(u8, path, "/actions/runners/register") or
             std.mem.startsWith(u8, path, "/actions-svc/");
     }
 
@@ -641,8 +652,23 @@ pub const ScaleSet = struct {
         }
         if (std.mem.eql(u8, route, "/actions/runner-registration")) {
             if (!std.mem.eql(u8, auth, "RemoteAuth AREGTOKEN")) return respond(out, "401 Unauthorized", null, "");
-            w.print("{{\"url\":\"http://127.0.0.1:{d}/actions-svc/\",\"token\":\"{s}\"}}", .{ port, f.admin() }) catch return;
+            w.print("{{\"url\":\"http://127.0.0.1:{d}/actions-svc/\",\"token\":\"{s}\"," ++
+                "\"token_schema\":\"OAuthAccessToken\",\"use_v2_flow\":{}}}", .{ port, f.admin(), !f.pipelines }) catch return;
             return respond(out, "200 OK", null, w.buffered());
+        }
+        if (std.mem.eql(u8, route, "/actions/runners/register")) {
+            if (!std.mem.eql(u8, auth, "RemoteAuth AREGTOKEN")) return respond(out, "401 Unauthorized", null, "");
+            f.registered += 1;
+            f.register_len = @min(body.len, f.register_body.len);
+            @memcpy(f.register_body[0..f.register_len], body[0..f.register_len]);
+            const Asked = struct { name: []const u8 = "" };
+            const asked = std.json.parseFromSliceLeaky(Asked, std.heap.page_allocator, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+                return respond(out, "400 Bad Request", null, "");
+            defer std.heap.page_allocator.free(asked.name);
+            w.print("{{\"id\":{d},\"name\":\"{s}\",\"authorization\":{{" ++
+                "\"authorization_url\":\"http://127.0.0.1:{d}/oauth-token\"," ++
+                "\"server_url\":\"http://127.0.0.1:{d}/broker/\",\"client_id\":\"c1-{d}\"}}}}", .{ 200 + f.registered, asked.name, port, port, f.registered }) catch return;
+            return respond(out, "201 Created", null, w.buffered());
         }
         if (std.mem.startsWith(u8, route, "/actions-svc/msgq/")) {
             if (!std.mem.eql(u8, auth, queue_auth) or f.expired) return respond(out, "401 Unauthorized", null, "");
