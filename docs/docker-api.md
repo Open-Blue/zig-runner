@@ -209,8 +209,8 @@ its zero value (as the CLI sends every one it was not given) asks for nothing.
   containers are stood in for instead, and run nothing: buildx's builder (5b) and setup-qemu's
   `tonistiigi/binfmt` ([QEMU's binfmt handlers](#qemus-binfmt-handlers)).
 - Not yet (501): bind mounts and volumes (`-v`, `--mount`, `--volumes-from`), a TTY (`-t`), stdin
-  (`-i`), other networks and their aliases, `-p` under another port than the container's own (a
-  container has the job's network, where its port is already reachable as itself), restart
+  (`-i`), other networks and their aliases, a UDP or SCTP port under another number (`-p
+  5353:53/udp`), `-p` on an address other than `0.0.0.0`, `::` or `127.0.0.1`, restart
   policies, resource limits per container, any `--security-opt` but `no-new-privileges`, health
   checks, and any option not named here.
 
@@ -220,6 +220,15 @@ stdin, `top`, `stats`, `cp`, `export`, `pause`, `rename`, `update`, `restart`, a
 other than KILL, TERM or INT.
 
 **Differences from Docker, by design or for now:**
+
+- `-p` publishes on the job's network, not the host's. A container has the job's network, so its
+  port is reachable as itself already: `-p 8080:8080` and a bare `-p 8080` ask for nothing more.
+  Under another number (`-p 8080:8888`), the job's `localhost:8080` (127.0.0.1 and `::1`) is
+  relayed to the container's 8888 while it runs, by the relay a service's port has
+  (`forward.zig`, as the job's `nobody` in the job's cgroup), and the relay goes when the
+  container ends. A second container relaying the same port is refused at its start, as Docker's
+  `port is already allocated`. `docker inspect` (`NetworkSettings.Ports`) and `docker ps` show the
+  mapping while it runs.
 
 - TERM and INT reach every process of the container, as a step's stop does (`sandbox.Running.warn`),
   not only its PID 1. As in Docker, a PID 1 without a handler for TERM is not ended by it (a PID

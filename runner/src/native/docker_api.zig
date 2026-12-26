@@ -2152,6 +2152,31 @@ fn labelMap(a: Allocator, labels: []const docker_containers.Label) !std.json.Arr
     return m;
 }
 
+/// One of `docker ps`'s `Ports`.
+const PsPort = struct { IP: []const u8 = "0.0.0.0", PrivatePort: u16, PublicPort: u16, Type: []const u8 };
+
+fn psPorts(a: Allocator, ports: []const docker_containers.Port) ![]const PsPort {
+    const out = try a.alloc(PsPort, ports.len);
+    for (ports, out) |p, *o| o.* = .{ .PrivatePort = p.container, .PublicPort = p.host, .Type = @tagName(p.proto) };
+    return out;
+}
+
+/// `-p`'s bindings by the container's port (`8888/tcp`), as inspect's `HostConfig.PortBindings`
+/// (`ip` "", as given) and `NetworkSettings.Ports` (`0.0.0.0`) show them.
+fn portMap(a: Allocator, ports: []const docker_containers.Port, ip: []const u8) !std.json.ArrayHashMap([]const PortBinding) {
+    var m: std.json.ArrayHashMap([]const PortBinding) = .{};
+    for (ports) |p| {
+        const key = try std.fmt.allocPrint(a, "{d}/{t}", .{ p.container, p.proto });
+        const one = try a.alloc(PortBinding, 1);
+        one[0] = .{ .HostIp = ip, .HostPort = try std.fmt.allocPrint(a, "{d}", .{p.host}) };
+        const got = try m.map.getOrPut(a, key);
+        got.value_ptr.* = if (got.found_existing) try std.mem.concat(a, PortBinding, &.{ got.value_ptr.*, one }) else one;
+    }
+    return m;
+}
+
+const PortBinding = struct { HostIp: []const u8, HostPort: []const u8 };
+
 /// `GET /containers/{id}/json`: what `docker inspect` prints.
 fn inspectContainer(a: Allocator, s: *Server, name: []const u8) !Answer {
     const t = &s.containers;
@@ -2159,6 +2184,8 @@ fn inspectContainer(a: Allocator, s: *Server, name: []const u8) !Answer {
     defer t.release(c);
     const snap = try t.snapshot(a, c);
     const cfg = c.config;
+    // As Docker's: the ports are published while it runs.
+    const published = try portMap(a, if (snap.state == .running) cfg.ports else &.{}, "0.0.0.0");
     return .{ .status = 200, .body = try jsonLine(a, .{
         .Id = &c.id,
         .Created = try timefmt.isoTime(a, c.created_ms),
@@ -2185,6 +2212,7 @@ fn inspectContainer(a: Allocator, s: *Server, name: []const u8) !Answer {
             .LogConfig = .{ .Type = "json-file", .Config = empty_object },
             .Privileged = false,
             .ShmSize = cfg.shm_size,
+            .PortBindings = try portMap(a, cfg.ports, ""),
         },
         .GraphDriver = .{ .Name = "overlay2", .Data = null },
         .Mounts = &[_][]const u8{},
@@ -2208,7 +2236,7 @@ fn inspectContainer(a: Allocator, s: *Server, name: []const u8) !Answer {
             .Labels = try labelMap(a, cfg.labels),
             .StopTimeout = cfg.stop_timeout,
         },
-        .NetworkSettings = .{ .Bridge = "", .SandboxID = "", .Ports = empty_object, .Networks = empty_object, .IPAddress = "" },
+        .NetworkSettings = .{ .Bridge = "", .SandboxID = "", .Ports = published, .Networks = empty_object, .IPAddress = "" },
     }) };
 }
 
@@ -2436,7 +2464,7 @@ fn listContainers(a: Allocator, s: *Server, query: []const u8) !Answer {
         ImageID: []const u8,
         Command: []const u8,
         Created: i64,
-        Ports: []const []const u8 = &.{},
+        Ports: []const PsPort = &.{},
         Labels: std.json.ArrayHashMap([]const u8),
         State: []const u8,
         Status: []const u8,
@@ -2459,6 +2487,7 @@ fn listContainers(a: Allocator, s: *Server, query: []const u8) !Answer {
             .Command = try std.mem.join(a, " ", c.config.argv),
             .Created = @divFloor(c.created_ms, 1000),
             .Labels = try labelMap(a, c.config.labels),
+            .Ports = if (snap.state == .running) try psPorts(a, c.config.ports) else &.{},
             .State = snap.state.text(),
             .Status = try statusText(a, snap, now),
         });

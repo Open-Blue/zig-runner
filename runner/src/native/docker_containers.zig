@@ -89,6 +89,24 @@ pub const Config = struct {
     /// A `tonistiigi/binfmt` container of setup-qemu's: answered from the host's handlers at its
     /// start, never run (`api_binfmt.zig`).
     binfmt: ?api_binfmt.Command = null,
+    /// `-p`, each binding as given. One under another number is relayed while the container runs
+    /// (`Port.relayed`, `api_run.zig`); one as itself is the container's own port already.
+    ports: []const Port = &.{},
+};
+
+/// One `-p` binding: `host` on the job's network reaches the container's `container`.
+pub const Port = struct {
+    host: u16,
+    container: u16,
+    proto: Proto = .tcp,
+
+    pub const Proto = enum { tcp, udp, sctp };
+
+    /// A container has the job's network, so a port published as itself needs nothing; one under
+    /// another number needs the relay.
+    pub fn relayed(p: Port) bool {
+        return p.host != p.container;
+    }
 };
 
 /// What signals a running container, the `Runner`'s: `.KILL` ends it and every process of it at
@@ -374,6 +392,18 @@ pub const Table = struct {
         c.starting = true;
         c.refs += 1;
         t.runs += 1;
+    }
+
+    /// A port another container running (or starting) has relayed on the job's network, which
+    /// `c`'s start would relay too: Docker's `port is already allocated`. Null when none.
+    pub fn relayedElsewhere(t: *Table, c: *const Container) ?u16 {
+        t.lock();
+        defer t.unlock();
+        for (c.config.ports) |p| if (p.relayed()) for (t.list.items) |o| {
+            if (o == c or o.removed or (o.state != .running and !o.starting)) continue;
+            for (o.config.ports) |q| if (q.relayed() and q.host == p.host and q.proto == p.proto) return p.host;
+        };
+        return null;
     }
 
     /// The start begun by `beginStart` has the container running (`control` signals it), or did
@@ -680,6 +710,7 @@ fn copyConfig(a: Allocator, cfg: Config) !Config {
             .install => |list| .{ .install = try a.dupe(u8, list) },
             else => b,
         } else null,
+        .ports = try a.dupe(Port, cfg.ports),
     };
 }
 
@@ -708,6 +739,8 @@ pub const Request = struct {
     stop_timeout: ?u32,
     /// `HostConfig.SecurityOpt`'s `no-new-privileges` (`container_options.noNewPrivileges`).
     no_new_privs: bool = false,
+    /// `HostConfig.PortBindings` (`-p`).
+    ports: []const Port = &.{},
 };
 
 pub const Parsed = union(enum) {
@@ -819,7 +852,7 @@ fn hostConfig(a: Allocator, obj: std.json.ObjectMap, req: *Request) !?Parsed {
             const name = if (v == .object) (if (v.object.get("Name")) |n| stringOf(n) orelse "" else "") else "";
             if (name.len > 0 and !eql(name, "no")) return try notYet(a, "a restart policy (--restart)");
         } else if (eql(key, "PortBindings")) {
-            if (try portBindings(a, v)) |why| return why;
+            if (try portBindings(a, v, &req.ports)) |why| return why;
         } else if (eql(key, "LogConfig")) {
             const kind = if (v == .object) (if (v.object.get("Type")) |n| stringOf(n) orelse "" else "") else "";
             if (kind.len > 0 and !eql(kind, "json-file") and !eql(kind, "local"))
@@ -874,15 +907,22 @@ fn hostConfig(a: Allocator, obj: std.json.ObjectMap, req: *Request) !?Parsed {
 }
 
 /// `-p`: a container has the job's network, so its ports are on the job's addresses already. A
-/// port published as itself asks for nothing more; under another number it would need a relay.
-fn portBindings(a: Allocator, v: std.json.Value) !?Parsed {
+/// port published as itself asks for nothing more; one under another number (`-p 8080:8888`) is
+/// relayed from the job's loopback while the container runs (`api_run.zig`). A bare `-p 8888`
+/// is the port as itself: the job's network has no other host to pick a port on.
+fn portBindings(a: Allocator, v: std.json.Value, out: *[]const Port) !?Parsed {
     if (v == .null) return null;
     if (v != .object) return refuse(400, "the container's PortBindings is not an object");
+    var ports: std.ArrayList(Port) = .empty;
     var it = v.object.iterator();
     while (it.next()) |kv| {
         const spec = kv.key_ptr.*;
         const slash = std.mem.indexOfScalar(u8, spec, '/') orelse spec.len;
         const port = spec[0..slash];
+        const proto: Port.Proto = if (slash == spec.len) .tcp else std.meta.stringToEnum(Port.Proto, spec[slash + 1 ..]) orelse
+            return refuse(400, try std.fmt.allocPrint(a, "invalid proto '{s}'", .{try clean(a, spec[slash + 1 ..])}));
+        const container = parsePort(port) orelse
+            return refuse(400, try std.fmt.allocPrint(a, "invalid containerPort: {s}", .{try clean(a, port)}));
         const binds = kv.value_ptr.*;
         if (binds == .null) continue;
         if (binds != .array) return refuse(400, "a port's bindings are not a list");
@@ -890,14 +930,32 @@ fn portBindings(a: Allocator, v: std.json.Value) !?Parsed {
             if (b != .object) return refuse(400, "a port binding is not an object");
             const host_port = if (b.object.get("HostPort")) |h| stringOf(h) orelse "" else "";
             const host_ip = if (b.object.get("HostIp")) |h| stringOf(h) orelse "" else "";
-            if (host_port.len > 0 and !eql(host_port, port))
-                return try notYet(a, try std.fmt.allocPrint(a, "publishing port {s} as {s} (docker run -p); a container " ++
-                    "has the job's network, where it is reachable on {s} itself", .{ try clean(a, port), try clean(a, host_port), try clean(a, port) }));
             if (host_ip.len > 0 and !eql(host_ip, "0.0.0.0") and !eql(host_ip, "127.0.0.1") and !eql(host_ip, "::"))
                 return try notYet(a, try std.fmt.allocPrint(a, "publishing on the address {s}", .{try clean(a, host_ip)}));
+            const host = if (host_port.len == 0) container else parsePort(host_port) orelse
+                return try notYet(a, try std.fmt.allocPrint(a, "publishing port {s} as {s} (docker run -p)", .{ try clean(a, port), try clean(a, host_port) }));
+            const p: Port = .{ .host = host, .container = container, .proto = proto };
+            if (p.relayed() and proto != .tcp)
+                return try notYet(a, try std.fmt.allocPrint(a, "publishing the {t} port {d} as {d} (docker run -p); a container " ++
+                    "has the job's network, where it is reachable on {d} itself", .{ proto, container, host, container }));
+            // One port on two addresses (`0.0.0.0` and `::`) is one binding here, where both are
+            // the job's; two ports on one host port could not both listen, as Docker's start says.
+            const dup = for (ports.items) |o| {
+                if (o.host != host or o.proto != proto) continue;
+                if (o.container == container) break true;
+                return refuse(400, try std.fmt.allocPrint(a, "Bind for 0.0.0.0:{d} failed: port is already allocated", .{host}));
+            } else false;
+            if (!dup) try ports.append(a, p);
         }
     }
+    out.* = ports.items;
     return null;
+}
+
+/// A port number, 1 to 65535.
+fn parsePort(text: []const u8) ?u16 {
+    const n = std.fmt.parseInt(u16, text, 10) catch return null;
+    return if (n == 0) null else n;
 }
 
 /// `NetworkingConfig`: only the default network, which is the job's.
@@ -1031,6 +1089,7 @@ pub fn configFor(a: Allocator, req: Request, img: *const docker_images.Image, sh
         .shm_size = req.shm_size,
         .stop_timeout = req.stop_timeout,
         .no_new_privs = req.no_new_privs,
+        .ports = req.ports,
     };
 }
 
@@ -1100,6 +1159,32 @@ test "docker api containers: the docker CLI's create of docker run --rm is serve
     try testing.expect(req.auto_remove);
 }
 
+test "docker api containers: -p under another number is kept to be relayed; as itself, or bare, it is the container's own port" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `docker run -p 8080:8888 -p 8443:9999 -p 5432 -p 53:53/udp`, as the CLI sends it, with one
+    // port on both of Docker's addresses.
+    const req = try parsedOk(a, "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{" ++
+        "\"8888/tcp\":[{\"HostIp\":\"\",\"HostPort\":\"8080\"}]," ++
+        "\"9999/tcp\":[{\"HostIp\":\"0.0.0.0\",\"HostPort\":\"8443\"},{\"HostIp\":\"::\",\"HostPort\":\"8443\"}]," ++
+        "\"5432/tcp\":[{\"HostIp\":\"\",\"HostPort\":\"\"}]," ++
+        "\"53/udp\":[{\"HostIp\":\"\",\"HostPort\":\"53\"}]}}}");
+    try testing.expectEqual(@as(usize, 4), req.ports.len);
+    var relayed: usize = 0;
+    for (req.ports) |p| {
+        if (p.relayed()) relayed += 1;
+        switch (p.container) {
+            8888 => try testing.expectEqual(@as(u16, 8080), p.host),
+            9999 => try testing.expectEqual(@as(u16, 8443), p.host),
+            5432 => try testing.expectEqual(@as(u16, 5432), p.host),
+            53 => try testing.expectEqual(Port.Proto.udp, p.proto),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), relayed);
+}
+
 test "docker api containers: what a container may never have is 400, what is not built yet 501, each by name" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1113,7 +1198,11 @@ test "docker api containers: what a container may never have is 400, what is not
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PidMode\":\"host\"}}", .status = 400, .says = "PidMode host" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/etc:/x\"]}}", .status = 501, .says = "bind mounts" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Memory\":1048576}}", .status = 501, .says = "HostConfig.Memory" },
-        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[{\"HostIp\":\"\",\"HostPort\":\"8080\"}]}}}", .status = 501, .says = "publishing port 80 as 8080" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"53/udp\":[{\"HostIp\":\"\",\"HostPort\":\"5353\"}]}}}", .status = 501, .says = "publishing the udp port 53 as 5353" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[{\"HostIp\":\"10.0.0.1\",\"HostPort\":\"8080\"}]}}}", .status = 501, .says = "the address 10.0.0.1" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[{\"HostPort\":\"8080\"}],\"81/tcp\":[{\"HostPort\":\"8080\"}]}}}", .status = 400, .says = "0.0.0.0:8080 failed: port is already allocated" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[{\"HostPort\":\"8080-8081\"}]}}}", .status = 501, .says = "publishing port 80 as 8080-8081" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"x/tcp\":[{\"HostPort\":\"8080\"}]}}}", .status = 400, .says = "invalid containerPort" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"always\"}}}", .status = 501, .says = "--restart" },
         .{ .body = "{\"Image\":\"a\",\"Tty\":true}", .status = 501, .says = "TTY" },
         .{ .body = "{\"Image\":\"a\",\"OpenStdin\":true}", .status = 501, .says = "stdin" },

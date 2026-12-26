@@ -30,6 +30,7 @@ const registry = @import("oci/registry.zig");
 const oci_push = @import("oci/push.zig");
 const docker_api = @import("docker_api.zig");
 const docker_containers = @import("docker_containers.zig");
+const forward = @import("forward.zig");
 const api_build = @import("api_build.zig");
 
 const ended_step = "the step that asked for this has ended";
@@ -134,6 +135,32 @@ pub const Runs = struct {
         return x.startIn(b, a, table, c);
     }
 
+    /// The relay of a container's ports published under another number (`forward.zig`, as a
+    /// service's are when it shares the job's network): listening on the job's loopback, as the
+    /// job's `nobody` in the job's cgroup, connecting each client to the container's port there.
+    /// None when no port is published under another number.
+    fn relayPorts(x: *Runs, b: *Backend, ra: Allocator, ports: []const docker_containers.Port) !union(enum) {
+        none,
+        relay: forward.Running,
+        failed: []const u8,
+    } {
+        var maps: std.ArrayList(forward.Spec.Map) = .empty;
+        for (ports) |p| if (p.relayed()) try maps.append(ra, .{ .host = p.host, .container = p.container });
+        if (maps.items.len == 0) return .none;
+        var why: []const u8 = "";
+        const rel = forward.start(ra, x.io, b.self_exe, .{
+            .netns = try b.networkPath(),
+            .join = b.join,
+            .id = if (b.how.userns == .mapped) b.idBase() + nobody else if (b.join != null) nobody else null,
+            .cgroup = if (b.job_cgroup) |j| j.servicesDir() else null,
+            .ports = maps.items,
+        }, &why) catch |e| {
+            if (e == error.OutOfMemory) return e;
+            return .{ .failed = if (why.len > 0) why else "the port relay could not start" };
+        };
+        return .{ .relay = rel };
+    }
+
     fn startIn(x: *Runs, b: *Backend, a: Allocator, table: *docker_containers.Table, c: *docker_containers.Container) !?[]const u8 {
         const cfg = c.config;
         if (cfg.argv.len == 0) return "no command specified";
@@ -211,6 +238,16 @@ pub const Runs = struct {
             .container_opts = .{ .hostname = cfg.hostname, .shm_size = cfg.shm_size },
             .docker = .{ .stderr = fifo },
         };
+        // `-p 8080:8888`: the job's 8080 relayed to the container's 8888, for as long as it runs.
+        if (table.relayedElsewhere(c)) |port|
+            return try std.fmt.allocPrint(a, "driver failed programming external connectivity on endpoint {s}: " ++
+                "Bind for 0.0.0.0:{d} failed: port is already allocated", .{ c.name, port });
+        switch (try x.relayPorts(b, ra, cfg.ports)) {
+            .none => {},
+            .relay => |relay| run.relay = relay,
+            .failed => |why| return try std.fmt.allocPrint(a, "driver failed programming external connectivity on " ++
+                "endpoint {s}: {s}", .{ c.name, why }),
+        }
         // From here the run is the table's to know of: it runs, or it ends with why not.
         given = true;
         table.started(c, .{ .ptr = run, .signalFn = Run.signal }, null, realMs());
@@ -234,6 +271,9 @@ pub const Runs = struct {
     }
 };
 
+/// `nobody` in the job's range of ids, as the services' relay runs.
+const nobody = 65534;
+
 /// How much of a container's stderr is read at a time.
 const stderr_buf = 32 * 1024;
 
@@ -255,12 +295,21 @@ const Run = struct {
     stop_fd: linux.fd_t = -1,
     done: std.atomic.Value(bool) = .init(false),
     refs: std.atomic.Value(u32) = .init(2),
+    /// `-p` under another number (`Runs.relayPorts`): stopped when the container ends.
+    relay: ?forward.Running = null,
+
+    /// Its ports' relay gone: the container's end is the published ports' too.
+    fn stopRelay(r: *Run) void {
+        if (r.relay) |*rel| rel.stop(r.runs.io);
+        r.relay = null;
+    }
 
     fn drop(r: *Run) void {
         if (r.refs.fetchSub(1, .acq_rel) == 1) r.free();
     }
 
     fn free(r: *Run) void {
+        r.stopRelay();
         if (r.stderr_fd >= 0) _ = linux.close(r.stderr_fd);
         if (r.stop_fd >= 0) _ = linux.close(r.stop_fd);
         const gpa = r.runs.gpa;
@@ -301,6 +350,8 @@ const Run = struct {
                 "zig-runner: the container's sandbox failed\n";
             t.output(c, .stderr, line);
         }
+        // Before it is seen to have ended, so a container started next may publish the port.
+        r.stopRelay();
         // A sandbox that failed is Docker's 125, as a daemon's own failure to run one is.
         const code: i32 = if (failure.len > 0 and !ended.killed) 125 else ended.code;
         t.finish(c, code, if (ended.killed) "" else failure, realMs());

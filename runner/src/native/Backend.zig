@@ -16104,6 +16104,54 @@ test "native docker api: docker run's requests make a sandbox of the job's: its 
     }
 }
 
+test "native docker api: -p 8080:8888 relays the job's 8080 to the container's 8888 while it runs; a second container on 8080 is refused, and the port is free once the first ends" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try apiRunConfig(arena, &tmp);
+    const script = api_tools ++
+        \\c -X POST 'http://localhost/v1.52/images/create?fromImage=zr-test/run&tag=1' >/dev/null
+        \\web() {
+        \\  c -X POST -H 'Content-Type: application/json' -d "{\"Image\":\"zr-test/run:1\",\"Cmd\":[\"sh\",\"-c\",\"mkdir -p /tmp/w && cd /tmp/w && echo $2 > index.html && exec python3 -m http.server 8888\"],\"HostConfig\":{\"PortBindings\":{\"8888/tcp\":[{\"HostIp\":\"\",\"HostPort\":\"8080\"}]}}}" \
+        \\    "http://localhost/v1.52/containers/create?name=$1" >/dev/null
+        \\}
+        \\web one served-by-one
+        \\c -X POST http://localhost/v1.52/containers/one/start
+        \\got=""
+        \\for i in $(seq 1 100); do got=$(curl -s --max-time 2 http://127.0.0.1:8080/ || true); [ -n "$got" ] && break; sleep 0.1; done
+        \\echo "relayed: $got"
+        \\echo "own port: $(curl -s --max-time 2 http://127.0.0.1:8888/)"
+        \\echo "inspect: $(c http://localhost/v1.52/containers/one/json | grep -o '"Ports":{[^}]*}')"
+        \\echo "ps: $(c http://localhost/v1.52/containers/json | grep -o '"PrivatePort":8888,"PublicPort":8080,"Type":"tcp"')"
+        \\web two served-by-two
+        \\echo "second: $(c -X POST -w '\ncode=%{http_code}' http://localhost/v1.52/containers/two/start)"
+        \\c -X POST 'http://localhost/v1.52/containers/one/kill?signal=KILL'
+        \\c -X POST http://localhost/v1.52/containers/one/wait >/dev/null
+        \\echo "after: $(curl -s --max-time 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/ || true)"
+        \\echo "stopped inspect: $(c http://localhost/v1.52/containers/one/json | grep -o '"Ports":{[^}]*}')"
+        \\c -X POST http://localhost/v1.52/containers/two/start
+        \\got=""
+        \\for i in $(seq 1 100); do got=$(curl -s --max-time 2 http://127.0.0.1:8080/ || true); [ -n "$got" ] && break; sleep 0.1; done
+        \\echo "relayed next: $got"
+    ;
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    try expectAll(got.text, &.{
+        "relayed: served-by-one",
+        "own port: served-by-one",
+        "inspect: \"Ports\":{\"8888/tcp\":[{\"HostIp\":\"0.0.0.0\",\"HostPort\":\"8080\"}]}",
+        "ps: \"PrivatePort\":8888,\"PublicPort\":8080,\"Type\":\"tcp\"",
+        "Bind for 0.0.0.0:8080 failed: port is already allocated",
+        "code=500",
+        "after: 000",
+        "stopped inspect: \"Ports\":{}",
+        "relayed next: served-by-two",
+    });
+}
+
 test "native docker api: a container's setuid programs work as in Docker, reaching the job's root and no more; SecurityOpt no-new-privileges blocks them" {
     try requireRoot();
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
