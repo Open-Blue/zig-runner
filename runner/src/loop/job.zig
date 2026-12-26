@@ -453,7 +453,7 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
     };
     // The steps are done: register the next runner, and open its session, while this job is
     // wrapped up.
-    if (c.next) |slot| if (slot.* == null and !stopRequested()) {
+    if (c.next) |slot| if (slot.* == null and c.registered == null and !stopRequested()) {
         slot.* = Registering.start(c) catch null;
     };
 

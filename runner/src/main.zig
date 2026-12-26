@@ -159,6 +159,7 @@ comptime {
     _ = @import("gitea/cache.zig");
     _ = @import("github/jitconfig.zig");
     _ = @import("github/scaleset.zig");
+    _ = @import("github/registration.zig");
     _ = @import("github/auth.zig");
     _ = @import("github/app.zig");
     _ = @import("github/broker.zig");
@@ -390,6 +391,12 @@ const Started = union(enum) { exit: Exit, stale: []const u64 };
 /// rate limit) does not say the credentials are bad: the start goes on, and the registration
 /// meets it again, as before.
 fn checkThenWarm(c: loop.Runner, cfg: *Config, warm: anytype) !Started {
+    // Registered from a registration token (#899): no credential lists or removes runners, and the
+    // runners kept are the slots' own, not stale ones.
+    if (cfg.github_registrations) {
+        if (try warm.run()) |code| return .{ .exit = code };
+        return .{ .stale = &.{} };
+    }
     var refusal: jitconfig.Refusal = .{};
     const stale = settleRegistrations(c.arena, c.io, cfg, c.log, &refusal) catch |e| switch (e) {
         error.GithubRejected => {
@@ -1146,6 +1153,12 @@ fn dryRun(arena: std.mem.Allocator, log: *sink.LogSink, name: []const u8, cfg: *
 }
 
 fn dryRunLine(arena: std.mem.Allocator, name: []const u8, cfg: *const Config) ![]const u8 {
+    if (cfg.github_registrations) return std.fmt.allocPrint(
+        arena,
+        "dry run: would run {d} runners registered from a registration token, with labels '{s}' " ++
+            "(each slot's kept one, else one registered with RUNNER_GITHUB_REGISTRATION_TOKEN{s})",
+        .{ cfg.runners, cfg.labels, if (cfg.github_registration_token.len == 0) ", not set" else "" },
+    );
     if (cfg.scale_set.len == 0) return std.fmt.allocPrint(
         arena,
         "dry run: would register runner '{s}' with labels '{s}'",
@@ -1398,6 +1411,11 @@ test "a dry run says the scale set it would listen as, or the runner it would re
     try std.testing.expectEqualStrings("dry run: would listen as runner scale set 'zig-prod' " ++
         "(runner group 1, labels 'self-hosted,linux,zig') for 3 runners, each job decided on by " ++
         "the memory gate before it is acquired", try dryRunLine(a.allocator(), "zig-1", &cfg));
+    cfg.scale_set = "";
+    cfg.github_registrations = true;
+    try std.testing.expectEqualStrings("dry run: would run 3 runners registered from a registration " ++
+        "token, with labels 'self-hosted,linux,zig' (each slot's kept one, else one registered with " ++
+        "RUNNER_GITHUB_REGISTRATION_TOKEN, not set)", try dryRunLine(a.allocator(), "zig-1", &cfg));
 }
 
 test "RUNNER_ALLOC_TRACE_FRAMES: 8 by default, 0 for none, and the default for a value out of range" {
