@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'The memory gate no longer admits native jobs past the jobs'' shared memory total (`RUNNER_NATIVE_MEMORY_TOTAL_MB`, the parent cgroup''s `memory.max`): it looked only at the machine''s `MemAvailable`, so on a 6 GB VM with a 3.5 GB total it admitted two 1.4 GB jobs beside the pre-warm''s seed build, and the three thrashed at the total (#906). The jobs'' reservations must now also fit in what the total leaves (its `memory.max` less its working set, or less where a container''s limit above it has less), and a job held for it says so: "2784 MB left of the jobs'' shared memory total (3.5 GB, RUNNER_NATIVE_MEMORY_TOTAL_MB); 2 job(s) needing 2.7 GB would pass it".'
+time: 2026-12-25T19:10:00.000000-05:00
