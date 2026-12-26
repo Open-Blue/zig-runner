@@ -58,7 +58,7 @@ and 672 MiB of layers, and no job failed for it.
 |---|---|---|---|
 | http-https-echo: build, qemu-aarch64 registered, with #919 | `tests.sh` starts each test's server with `docker run -d ... -t`, and the API refuses a TTY | zig-runner gap (new: Docker API, #920) | `docker: Error response from daemon: not supported by zig-runner yet: a container with a TTY (docker run -t); run it without -t` |
 | http-https-echo: build, qemu-aarch64 registered | the repository's `tests.sh` checks that its image was built with `docker images -q mendhak/http-https-echo:testing 2> /dev/null`, which sends a `reference` filter. The API answered any filter 501, so the empty answer read as no image | zig-runner gap (new: Docker API, image filters); fixed in #919 | `Docker image mendhak/http-https-echo:testing not found. Exiting.`, after `docker images` listed `mendhak/http-https-echo   testing   c43ae3005c07` |
-| node-postgres: Node.js 26 x PostgreSQL 13 | pg-native's two load tests did not finish within mocha's 2 s, beside another job on the 4-CPU VM. The other eleven jobs passed them | harness timing (two jobs at once), not shown to be the runner's | `1) Load tests single client and many queries: Error: Timeout of 2000ms exceeded.` |
+| node-postgres: Node.js 26 x PostgreSQL 13 | pg-native's two load tests did not finish within mocha's 2 s, beside another job on the 4-CPU VM. The other eleven jobs passed them | the repository's timing-sensitive tests (below) | `1) Load tests single client and many queries: Error: Timeout of 2000ms exceeded.` |
 | gson: GraalVM Native Image test (JDK 21), at 2.0 GB; JDK 25 cancelled | native-image needs more than the jobs' 2.0 GB; at 3.5 GB both pass | harness (a 4 GB runner on a 6 GB VM) | `The job stalled at its memory limit (2.0 GB, RUNNER_NATIVE_MEMORY_MAX_MB) for 121 s: its processes spent 50% of that time waiting for memory, with nothing killed, so the step was stopped.` |
 | gson at 3.5 GB, without #918: Build on JDK 17, and four cancelled | the two first Maven builds and the pre-warm's seed build filled the shared 3.5 GB (`jobs=3`). The stall check now stops the youngest, and says why. The gate admitted both, since it did not count the shared total; #918 makes it | zig-runner gap, fixed in #918 | `warn: kind=step_memory_stall_total step=3 window_s=122 full_pct=50 peak_mb=1526 total_mb=3584 jobs=3 younger=0`, and `The jobs stalled at their shared memory limit (3.5 GB, RUNNER_NATIVE_MEMORY_TOTAL_MB) for 122 s` |
 | anyhow: Documentation, Outdated; podinfo: test | `gh attestation verify` asks api.github.com with the instance's token | Gitea difference (harness) | `Error: HTTP 401: Bad credentials (https://api.github.com/orgs/fluxcd/attestations/...)` (podinfo's Flux Schema CLI step), and the same for dtolnay |
@@ -72,6 +72,19 @@ All four fixes held:
 - With the handler, build-push-action's `docker buildx build` built the image.
 - gson's thrash at 3.5 GB ended in two minutes with the reason in the log, where the third rerun's
   hung for the 40 minutes the sweep allows.
+
+node-postgres ran once more alone, one job at a time (`ZR_SWEEP_RUNNERS=1 ZR_SWEEP_MAX=5400`, on
+main at 5de30b5). PostgreSQL 13 passed its load tests, and all twelve jobs ended within the cap. Two
+other jobs then failed, each in a pg-pool test that times itself:
+
+- Node.js 20: `events: emits acquire every time a client is acquired` (`expected 19 to equal 20`,
+  counted in a `setTimeout`).
+- Node.js 22: `idle timeout: keeps old behavior when allowExitOnIdle option is not set` (one
+  `removed` line too many).
+
+Both jobs had passed in the sweep. Across the two runs every job passed at least once, and a
+different timing test failed each time. These are the suite's own races on a 4-CPU VM, not a gap of
+the runner's.
 
 Seen but failing nothing: setup-qemu's image cache still warns `not supported by zig-runner yet:
 GET /images/get`. anyhow's `pre_ci` is refused by name (`This runner does not run jobs from
