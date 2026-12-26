@@ -167,7 +167,8 @@ graalvm/setup-graalvm@d6eca259...:`, with nothing after the colon.
 
 The sweep's wait counts the runner's request lines as progress. A job's heartbeat
 (`UpdateTask`, a few a second) is one, so a hung job runs to `ZR_SWEEP_MAX` (2400 s) instead of
-the 180 s quiet limit. That is the harness's own flaw.
+the 180 s quiet limit. That is the harness's own flaw. Fixed since by #923: none of the runner's requests to the instance count
+as progress now, and a target may have a longer maximum of its own (node-postgres, 3600 s).
 
 #### The crash (zig-clap)
 
