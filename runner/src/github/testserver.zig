@@ -521,10 +521,10 @@ fn copy(buf: []u8, s: []const u8) []const u8 {
 /// credentials). With the session's token: POST acquirejobs, which acquires each id not `taken` by
 /// another scale set (in `acquired`, in the order asked for); GET msgq/<n> (each counted in
 /// `polls`, its `X-ScaleSetMaxCapacity` in `capacity`), the first message `push`ed whose id is
-/// past `lastMessageId`, else 202 after 20 ms (the service holds a poll about 50 s); DELETE
-/// msgq/<n>/<id>, the message's acknowledgement (`acks`). A token not the current one is 401, and
-/// so is every poll once `expired` (the session timed out). Every field is read and written under
-/// `mu`, by the test and the server's thread.
+/// past `lastMessageId` (its statistics: `assigned`), else 202 after 20 ms (the service holds a
+/// poll about 50 s); DELETE msgq/<n>/<id>, the message's acknowledgement (`acks`). A token not the
+/// current one is 401, and so is every poll once `expired` (the session timed out). Every field is
+/// read and written under `mu`, by the test and the server's thread.
 pub const ScaleSet = struct {
     mu: Io.Mutex = .init,
     exists: bool = false,
@@ -547,6 +547,10 @@ pub const ScaleSet = struct {
     taken: [8]u64 = undefined,
     taken_len: usize = 0,
     jits: u32 = 0,
+    /// The jobs assigned to the scale set, as each message's and session's statistics say
+    /// (`totalAssignedJobs`): github.com assigns jobs up to the capacity sent and says so with
+    /// `JobAssigned`, never `JobAvailable` (actions/scaleset#107).
+    assigned: u32 = 0,
     /// The admin token, made at `init`: a JWT, never written whole in this file.
     admin_buf: [128]u8 = undefined,
     admin_len: usize = 0,
@@ -664,7 +668,9 @@ pub const ScaleSet = struct {
                 0;
             for (f.queue[0..f.queue_len]) |q| if (q.id > last) {
                 w.print("{{\"messageId\":{d},\"messageType\":\"RunnerScaleSetJobMessages\"," ++
-                    "\"statistics\":{{\"totalAvailableJobs\":{d}}},\"body\":", .{ q.id, f.queue_len }) catch return;
+                    "\"statistics\":{{\"totalAvailableJobs\":{d},\"totalAssignedJobs\":{d}}},\"body\":", .{
+                    q.id, f.queue_len, f.assigned,
+                }) catch return;
                 std.json.Stringify.value(q.batch, .{}, &w) catch return;
                 w.writeAll("}") catch return;
                 return respond(out, "200 OK", null, w.buffered());
@@ -740,8 +746,9 @@ pub const ScaleSet = struct {
     fn session(f: *ScaleSet, out: *Io.Writer, w: *Io.Writer, port: u16) void {
         w.print("{{\"sessionId\":\"00000000-0000-0000-0000-{d:0>12}\",\"ownerName\":\"zig\"," ++
             "\"messageQueueUrl\":\"http://127.0.0.1:{d}/actions-svc/msgq/{d}\"," ++
-            "\"messageQueueAccessToken\":\"mq-{d}\",\"statistics\":{{\"totalAvailableJobs\":{d}}}}}", .{
-            f.sessions, port, f.sessions, f.sessions, f.queue_len,
+            "\"messageQueueAccessToken\":\"mq-{d}\",\"statistics\":{{\"totalAvailableJobs\":{d}," ++
+            "\"totalAssignedJobs\":{d}}}}}", .{
+            f.sessions, port, f.sessions, f.sessions, f.queue_len, f.assigned,
         }) catch return;
         respond(out, "200 OK", null, w.buffered());
     }

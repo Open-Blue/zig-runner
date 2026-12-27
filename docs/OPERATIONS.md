@@ -1082,8 +1082,19 @@ on Gitea and Forgejo, where the runner enforces the job's limit, both move.
 A classic runner polls GitHub for a job and is handed one before it knows what it is, so the gate
 can only hold a job it already owns. With `RUNNER_SCALE_SET=<name>` the pool listens as a runner
 scale set instead, the way GitHub's Actions Runner Controller does: it holds one message session
-for the scale set and is told of each queued job (repository, workflow, job name, event) before
-any runner takes it.
+for the scale set, and tells the service with each poll how many jobs it can hold: the jobs it has,
+and how many more it has idle runners and memory for, each at the least a polling runner reserves
+(`RUNNER_NATIVE_PER_JOB_MB`).
+
+On github.com (and newer GitHub Enterprise Servers) that number is the only say the pool has. The
+service assigns jobs to the scale set up to it and says so ("scale set '<name>' was assigned job
+…"); it offers none first, and its count of the jobs assigned decides how many runners are
+needed, as it does for ARC (actions/scaleset#107). The pool makes a JIT runner for each job it has
+no runner for. Any runner of a scale set may be given any of its jobs, so the job waits at its
+runner's memory gate for its own estimate, as a classic runner's does.
+
+Older Enterprise Servers instead tell the listener of each queued job (repository, workflow, job
+name, event) before any runner takes it, and the gate decides before the job is acquired:
 
 - Each job waits in a line ranked by its priority (the policy file, else `RUNNER_PRIORITY_DEFAULT`;
   a job's own `ZIG_RUNNER_PRIORITY` is not known before it is acquired), rising with age as at the

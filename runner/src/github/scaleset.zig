@@ -88,7 +88,8 @@ pub const Job = struct {
 /// the scale set's figures, and the job messages it carries, at most 50.
 pub const Message = struct {
     id: u64,
-    statistics: Statistics,
+    /// Null when the message carried none.
+    statistics: ?Statistics,
     jobs: []const Job,
 };
 
@@ -406,7 +407,7 @@ pub fn parseMessage(arena: Allocator, text: []const u8) !Message {
         statistics: ?Statistics = null,
     };
     const outer = try parse(Outer, arena, text);
-    var msg: Message = .{ .id = outer.messageId, .statistics = outer.statistics orelse .{}, .jobs = &.{} };
+    var msg: Message = .{ .id = outer.messageId, .statistics = outer.statistics, .jobs = &.{} };
     if (!std.mem.eql(u8, outer.messageType, "RunnerScaleSetJobMessages")) return msg;
     const batch = outer.body orelse return msg;
     if (batch.len == 0) return msg;
@@ -686,7 +687,7 @@ test "a message of another type, or with no batch, carries no jobs; a JWT's expi
     try std.testing.expectEqual(@as(usize, 0), other.jobs.len);
     const empty = try parseMessage(arena, "{\"messageId\":4,\"messageType\":\"RunnerScaleSetJobMessages\"," ++
         "\"statistics\":{\"totalAssignedJobs\":2}}");
-    try std.testing.expectEqual(@as(u32, 2), empty.statistics.totalAssignedJobs);
+    try std.testing.expectEqual(@as(u32, 2), empty.statistics.?.totalAssignedJobs);
     try std.testing.expectEqual(@as(usize, 0), empty.jobs.len);
     try std.testing.expect(if (parseMessage(arena, "{\"messageId\":")) |_| false else |_| true);
 
