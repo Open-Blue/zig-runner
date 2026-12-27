@@ -1151,7 +1151,18 @@ manage the repository's runners:
    between jobs and across restarts; no cycle removes it.
 
 The token lasts an hour and is read only by a slot with no runner, so it can be emptied after the
-first start. Raising the pool's size needs a new one for the new slots.
+first start.
+
+What the mode cannot do, since nothing on the machine can manage the repository's runners:
+
+- **Grow after the hour.** The pool's size is the runners registered while the token was good. A
+  bigger `RUNNER_COUNT` later needs a new token for the new slots; until then they stop with
+  `err=NoRegistrationToken`.
+- **Make a runner per job.** The runners stay registered between jobs, as actions/runner's do, so a
+  job runs on a runner that ran others. JIT and ephemeral runners need `GH_TOKEN` or an App.
+- **Replace or remove a runner.** There is no `config.sh --replace` or `remove`: remove it in the
+  repository's or organization's runner settings and delete its file.
+- **Scale sets.** `RUNNER_SCALE_SET` needs the API, and is refused with this mode.
 
 A runner removed on GitHub, by hand or by GitHub after 14 days offline, is refused there. Its slot
 logs `github_registration_gone` with the runner's name and stops. Delete its file and give a new

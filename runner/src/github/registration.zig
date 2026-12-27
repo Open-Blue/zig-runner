@@ -125,6 +125,7 @@ pub fn register(
         name: []const u8,
         authorization: struct {
             authorization_url: []const u8,
+            legacy_authorization_url: ?[]const u8 = null,
             server_url: []const u8,
             client_id: []const u8,
         },
@@ -143,9 +144,23 @@ pub fn register(
             .broker_url = r.authorization.server_url,
             .scope_url = scope_url,
             .client_id = r.authorization.client_id,
-            .authorization_url = r.authorization.authorization_url,
+            .authorization_url = signInUrl(r.authorization.authorization_url, r.authorization.legacy_authorization_url),
         }, key),
     };
+}
+
+/// Where the runner's tokens are minted: the legacy URL when GitHub sends one, else
+/// `authorization_url`, as actions/runner's `ConfigurationManager` keeps it (the v2 URL is only
+/// used there when the service allows a migration at runtime, `OAuthCredential.GetVssCredentials`).
+fn signInUrl(v2: []const u8, legacy: ?[]const u8) []const u8 {
+    if (legacy) |l| if (l.len > 0) return l;
+    return v2;
+}
+
+test "a runner signs in at the legacy authorization URL when GitHub sends one, as actions/runner does" {
+    try std.testing.expectEqualStrings("https://legacy/token", signInUrl("https://v2/token", "https://legacy/token"));
+    try std.testing.expectEqualStrings("https://v2/token", signInUrl("https://v2/token", null));
+    try std.testing.expectEqualStrings("https://v2/token", signInUrl("https://v2/token", ""));
 }
 
 /// What `files` writes into `.runner` and `.credentials`.
