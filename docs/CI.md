@@ -379,6 +379,10 @@ ThreadSanitizer jobs. None of these is a required check. What a pull request lea
 every test under Valgrind, the full fuzz budgets, 100 stress rounds, ten-minute store stress passes,
 and every test with its sweeps in full (`ZIG_TEST_FULL=1`).
 
+A night with a job that did not pass opens the issue "The nightly analysis run does not pass", or
+adds to it when it is open, and the next night that passes closes it
+(`.github/scripts/nightly-issue.sh`). A job cut off at its time limit counts as not passed.
+
 - **Fuzz** runs each of `runner/src/fuzz.zig`'s targets with Zig's coverage-guided fuzzer
   (`.github/scripts/zig-fuzz.sh`, LLVM-built, for a bounded number of runs): an image layer's tar,
   PAX and paths applied beside a directory it must not reach; image references, registry challenges

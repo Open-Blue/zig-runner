@@ -175,6 +175,11 @@ jobs:
       - name: One log format
         run: .github/scripts/log-format.sh
 
+      # No test in runner/src fails because something took a few seconds: a slow machine is not a
+      # broken one (test-clocks.sh).
+      - name: Tests' time limits
+        run: .github/scripts/test-clocks.sh
+
       # The changie the release installs, against its pinned checksum: a new version (Dependabot's)
       # fails here until the checksum is updated, not at the release, after it was approved.
       - name: changie's checksum

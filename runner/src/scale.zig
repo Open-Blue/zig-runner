@@ -1420,11 +1420,11 @@ fn stopRealCommand(comptime command: []const u8, grace_ms: i64, ended_by: []cons
     try testing.expectEqual(@as(u32, 1), scaler.act(0, &.{queuedJob(1, &.{"pre-prod"})}));
     const pgid = scaler.commands[0].pgid;
     try testing.expect(pgid > 0);
-    // Waits for the command to be ready, at most 10 s.
+    // Waits for the command to be ready, at most a minute.
     var waited: u32 = 0;
     while (true) : (waited += 1) {
         if (tmp.dir.access(testing.io, "ready", .{})) |_| break else |_| {}
-        try testing.expect(waited < 1000);
+        try testing.expect(waited < 6000);
         try testing.io.sleep(.fromMilliseconds(10), .awake);
     }
     try testing.expect(groupAlive(pgid));

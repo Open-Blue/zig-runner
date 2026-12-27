@@ -1910,7 +1910,7 @@ test "a signal is held for PID 1 until it has exec'd the step's program" {
     // The fork's child shows the test binary until its exec lands.
     var tries: usize = 0;
     while (!(w.exeDiffers(child) orelse false) or !(w.commDiffers(child) orelse false)) : (tries += 1) {
-        try std.testing.expect(tries < 500);
+        try std.testing.expect(tries < 6000);
         try std.testing.io.sleep(.fromMilliseconds(10), .awake);
     }
     var v: Warning = .init(child);

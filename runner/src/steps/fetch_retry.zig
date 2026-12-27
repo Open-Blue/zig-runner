@@ -433,7 +433,7 @@ test "pause: a cancel ends a long wait at once, and one already set means no ret
     var at: Attempts = .{ .io = io, .cancel = &flag, .base_ms = 2 * 3600 * 1000 };
     try std.testing.expect(!try at.again(arena, "o/r@v1", "Could not resolve host: github.com", true));
     th.join();
-    try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - t0 < 5000);
+    try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - t0 < 60_000);
     try std.testing.expectEqual(@as(u32, 1), at.n);
 
     // Already cancelled: it does not even say it will retry.

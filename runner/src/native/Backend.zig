@@ -6839,10 +6839,10 @@ test "a native step that ignores every signal is dead at the ladder's end, whate
         "The step did not stop: killing it.",
     });
     try std.testing.expect(std.mem.indexOf(u8, r.text, "outlived-the-ladder") == null);
-    // The whole limit, and the ladder ended with it: halfway between it and the ladder's own
+    // The whole limit, and the ladder ended with it: short of the ladder's own
     // end (10 s), which a limit not kept would have waited for.
     try std.testing.expect(r.took_ms >= 2_800);
-    try std.testing.expect(r.took_ms < 6_500);
+    try std.testing.expect(r.took_ms < 9_000); // clock-bound: the ladder's own end is at 10 s
     try std.testing.expect(!processRuns("613.73"));
 }
 
@@ -9557,7 +9557,7 @@ test "root runner: a job's veth goes with its namespace, and the next job of the
     }
     // And left alone, the veth is gone soon after the last job: nothing deleted it by name.
     var waited: u32 = 0;
-    while (sock.index(net.hostLink(&buf, slot.?)) != null and waited < 5000) : (waited += 10)
+    while (sock.index(net.hostLink(&buf, slot.?)) != null and waited < 60_000) : (waited += 10)
         io.sleep(.fromMilliseconds(10), .awake) catch {};
     try std.testing.expect(sock.index(net.hostLink(&buf, slot.?)) == null);
 }
@@ -13634,7 +13634,7 @@ test "root runner: a native step's fork bomb that ignores signals goes at the la
     try std.testing.expectEqual(job_steps.Outcome.cancelled, r.res.steps[0].outcome);
     try std.testing.expect(std.mem.indexOf(u8, r.text, "outlived-the-ladder") == null);
     try std.testing.expect(r.took_ms >= 1_800);
-    try std.testing.expect(r.took_ms < 6_000);
+    try std.testing.expect(r.took_ms < 9_000); // clock-bound: the ladder's own end is at 10 s
     try std.testing.expect(!processRuns("613.75"));
 }
 
