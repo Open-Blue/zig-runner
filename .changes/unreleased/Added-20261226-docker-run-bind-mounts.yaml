@@ -1,0 +1,3 @@
+kind: Added
+body: 'The job''s Docker API serves bind mounts: `docker run -v SRC:DST[:ro]` and `--mount type=bind` give a container the calling step''s own path, as the step sees it, with reads and writes both ways (#920).'
+time: 2026-12-26T22:30:00.000000+00:00

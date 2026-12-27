@@ -7,8 +7,8 @@
 //! started again finds what it left), the job's ids, Docker's capabilities and the seccomp filter,
 //! the job's network namespace, its processes in the job's cgroup (with the services, held to the
 //! job's limits), its first process PID 1 of its own namespace. It has no Docker socket, as a
-//! build's RUN has none, and none of the job's volumes. Nothing in it is more than a step could
-//! have.
+//! build's RUN has none, and none of the job's volumes; its binds (`-v SRC:DST`) are the asking
+//! step's own paths (`stepbind.zig`). Nothing in it is more than a step could have.
 //!
 //! It runs on a thread of its own (`Run.main`), for as long as it runs: past the step that started
 //! it (`docker run -d`), to the job's end at most, when the API's stop kills it
@@ -32,6 +32,7 @@ const docker_api = @import("docker_api.zig");
 const docker_containers = @import("docker_containers.zig");
 const forward = @import("forward.zig");
 const api_build = @import("api_build.zig");
+const stepbind = @import("stepbind.zig");
 
 const ended_step = "the step that asked for this has ended";
 
@@ -42,7 +43,23 @@ pub const Runs = struct {
     gate: *api_build.Builds,
 
     pub fn runner(x: *Runs) docker_api.Runner {
-        return .{ .ptr = x, .pullFn = pull, .startFn = start, .pushFn = push, .layoutFn = layout };
+        return .{ .ptr = x, .pullFn = pull, .startFn = start, .pushFn = push, .layoutFn = layout, .bindFn = bind };
+    }
+
+    /// `docker run -v SRC:DST`: SRC cloned from the step `pid` that asked, once it is found to be
+    /// one of this job's (`stepbind.inJob`: on a root runner its user namespace maps the job's
+    /// root, on a rootless one it is below the job's, and it is in the job's cgroup when the job
+    /// has one). Through the gate, as a start is: only while a step runs, which is when one asks.
+    fn bind(ptr: *anyopaque, a: Allocator, pid: linux.pid_t, b: docker_containers.Bind) anyerror!stepbind.Clone {
+        const x: *Runs = @ptrCast(@alignCast(ptr));
+        const be = x.gate.enter() orelse return .{ .refused = .{ .status = 500, .message = ended_step } };
+        defer x.gate.leave();
+        const job: stepbind.Job = .{
+            .id_base = if (be.how.userns == .mapped) be.idBase() else null,
+            .userns_ino = if (be.join) |j| j.userns_ino else null,
+            .cgroup_dir = if (be.job_cgroup) |j| j.dir else null,
+        };
+        return stepbind.clone(a, pid, job, .{ .path = b.src, .read_only = b.read_only, .make = b.make });
     }
 
     /// `docker pull`: the image fetched into the store, or found there, as a service's is
@@ -198,6 +215,27 @@ pub const Runs = struct {
             _ = linux.chown(p, b.idBase(), b.idBase());
             _ = linux.chmod(p, 0o755);
         }
+        // Its binds, each cloned again for this start (`stepbind.again`).
+        run.mounts = try ra.alloc(linux.fd_t, cfg.trees.len);
+        @memset(run.mounts, -1);
+        var held = false;
+        for (cfg.trees, cfg.binds, run.mounts) |tree, bd, *m| {
+            const got = try stepbind.again(ra, tree, bd.src) orelse {
+                // A kernel before 6.15: the create's own mount, moved into this start's sandbox.
+                if (c.binds_moved) return "not supported by zig-runner yet: starting a container with " ++
+                    "bind mounts again on this kernel (Linux 6.15 clones them for each start)";
+                held = true;
+                const rc = linux.dup(tree.mount);
+                if (linux.errno(rc) != .SUCCESS) return "the container's bind mount could not be held";
+                m.* = std.math.cast(linux.fd_t, rc) orelse return "the container's bind mount could not be held";
+                continue;
+            };
+            switch (got) {
+                .tree => |t| m.* = t.mount,
+                .refused => |why| return try a.dupe(u8, why.message),
+            }
+        }
+        if (held) c.binds_moved = true;
         const fifo = try std.fmt.allocPrintSentinel(ra, "{s}/{s}/err", .{ b.dir, rel }, 0);
         _ = linux.unlink(fifo);
         if (linux.errno(linux.mknodat(linux.AT.FDCWD, fifo, linux.S.IFIFO | 0o600, 0)) != .SUCCESS)
@@ -222,8 +260,9 @@ pub const Runs = struct {
             // Its command is found as `docker run` finds it, in its own PATH.
             .exec = "",
             .env = cfg.env,
-            // The job's resolver and hosts file, as a service has them; no socket, no volume.
-            .binds = b.serviceBinds(),
+            // The job's resolver and hosts file, as a service has them; no socket, no volume;
+            // and its binds, the asking step's paths (`treeBinds`).
+            .binds = try std.mem.concat(ra, sandbox.Spec.Bind, &.{ b.serviceBinds(), try treeBinds(ra, cfg, run.mounts) }),
             .userns = b.how.userns,
             // As Docker runs it: setuid programs reach the job's own root, unless the request
             // asked for `no-new-privileges`.
@@ -293,6 +332,9 @@ const Run = struct {
     argv_prefix: []const []const u8 = &.{},
     running: sandbox.Running = .{},
     stderr_fd: linux.fd_t = -1,
+    /// Its binds' mounts for this start (`treeBinds`): the helper opens them, and moves them into
+    /// place.
+    mounts: []linux.fd_t = &.{},
     /// Readable once the helper is gone: the stderr reader takes what is left and ends.
     stop_fd: linux.fd_t = -1,
     done: std.atomic.Value(bool) = .init(false),
@@ -313,6 +355,9 @@ const Run = struct {
     fn free(r: *Run) void {
         r.stopRelay();
         if (r.stderr_fd >= 0) _ = linux.close(r.stderr_fd);
+        for (r.mounts) |fd| if (fd >= 0) {
+            _ = linux.close(fd);
+        };
         if (r.stop_fd >= 0) _ = linux.close(r.stop_fd);
         const gpa = r.runs.gpa;
         r.arena.deinit();
@@ -432,4 +477,18 @@ fn realMs() i64 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.REALTIME, &ts);
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
+
+/// The container's binds (`Config.trees`): each mount, cloned at its create from the step that
+/// asked and again for this start (`mounts`), reached by the helper through the runner's
+/// descriptor for it (`sandbox.Spec.Bind.tree`).
+fn treeBinds(a: Allocator, cfg: docker_containers.Config, mounts: []const linux.fd_t) ![]const sandbox.Spec.Bind {
+    const out = try a.alloc(sandbox.Spec.Bind, mounts.len);
+    for (cfg.binds, mounts, out) |bd, fd, *o| o.* = .{
+        .host = try std.fmt.allocPrint(a, "/proc/{d}/fd/{d}", .{ linux.getpid(), fd }),
+        .at = bd.dst,
+        .read_only = bd.read_only,
+        .tree = true,
+    };
+    return out;
 }

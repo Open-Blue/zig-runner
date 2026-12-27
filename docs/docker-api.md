@@ -167,7 +167,8 @@ classic builder and a Docker action have no client to fetch one from, and refuse
 
 **Endpoints:** those under `/containers/`, and `POST /images/create`, which is pull. Together they
 serve `docker run` (attached or `-d`, `--rm`, `--name`, `-e`, `-w`, `-u`,
-`--entrypoint`, `-h`, `-l`, `--shm-size`, `--stop-timeout`), `docker create` and `start`, `docker
+`--entrypoint`, `-h`, `-l`, `--shm-size`, `--stop-timeout`, `-p`, `-t`, `-v` and `--mount
+type=bind`), `docker create` and `start`, `docker
 logs` (`-f`, `--tail`), `docker wait`, `docker kill` (KILL, TERM, INT), `docker stop`, `docker ps`
 (`-a`, `-q`, and filters by name, id, status and label), `docker inspect`, `docker rm` (`-f`) and
 `docker pull`.
@@ -185,7 +186,8 @@ gets:
   it;
 - the job's network namespace, and the job's cgroup (with its services).
 
-It has no Docker socket and none of the job's volumes. Whatever is still running when the job ends,
+It has no Docker socket and none of the job's volumes, except the binds it asks for (below).
+Whatever is still running when the job ends,
 cancelled or not, is killed and waited for before the job's teardown goes on; its files go with the
 job's directory.
 
@@ -224,6 +226,49 @@ answers it, and is not applied: the master is the helper's, out of the runner's 
 keeps its create's size. The CLI asks for a resize only when its own output is a terminal, which a
 job's step never is. `-i` (stdin) is still not served.
 
+**Bind mounts (`-v SRC:DST[:ro]`, `--mount type=bind,src=,dst=[,readonly]`):** a container gets
+the step's own `SRC`, as the step that ran `docker run` sees it. Reads and writes go both ways: what
+the container writes there the step sees, and so do the job's later steps. This is Docker's bind of
+a host path, where the step is the host. `$PWD` is the step's workspace, so `docker run -v
+$PWD:/src` works as it does on GitHub's hosted runners.
+
+- **Who asked:** the API socket's peer (`SO_PEERCRED`), the step's `docker` CLI. The runner checks
+  it is one of the job's processes before it uses it: its mount namespace is a sandbox's, it is in
+  the job's cgroup, and its user namespace is the job's (on a root runner, one that maps the job's
+  root at the slot's ids; on a rootless one, the job's own or one below it). Any other process is
+  refused (403).
+- **How the source is found:** a child of the runner's joins the step's user and mount namespaces
+  (`setns`), becomes the step's root, and opens `SRC` from the step's root with `openat2`
+  (`RESOLVE_IN_ROOT`, no magic links). A symlink resolves inside the step's root, never onto the
+  runner's or the host's files. The open has the step's own permissions.
+- **What is mounted:** a recursive, detached clone of the source's mount (`open_tree`, as Docker's
+  `rbind`), set nosuid and nodev (and read-only for `:ro`, throughout, with `mount_setattr`). The
+  container's sandbox moves it to `DST` (`move_mount`), found through no other mount of the
+  container's, so an image's symlink cannot point the bind elsewhere. The mount point is made as
+  the source's kind: a directory, or an empty file for a file.
+- **Ids:** the container sees the same owners the step sees. Both are in the job's ids.
+- **A missing source:** `-v` makes it, a directory and its parents, as the step's root, as Docker
+  makes a missing host path. `--mount` refuses it (400 `bind source path does not exist`), as
+  Docker does.
+- **Each start:** a detached mount can be cloned only from the mount namespace it came from. So
+  the runner holds the step's namespaces for as long as the container is there, and clones the
+  mount again there for each start: `docker start` of a stopped container gets its binds again,
+  even after the step that made it has ended. A kernel before Linux 6.15 cannot clone a detached
+  mount, so there the first start uses the create's own mount, and a container with binds starts
+  only once. Everything is closed when the container is removed, or at the job's end.
+- **Refused:** propagation other than private (`shared`, `slave` and their `r` forms, 501),
+  `--mount`'s `bind-nonrecursive` (501), a source in the step's `/proc` or `/sys` (400, checked by
+  path and by the opened filesystem's type) or `/dev`, and a target inside `/proc`, `/sys` or
+  `/dev`, at or above the files the sandbox puts in `/etc` (`hosts`, `resolv.conf`, `hostname`), or
+  inside another bind's (501). Two binds at one target are Docker's `Duplicate mount point` (400).
+  SELinux's `z` and `Z` are taken and do nothing, as on a Docker host without SELinux, with a
+  warning in the create's `Warnings`.
+- **The kernel:** `open_tree`, `move_mount` and `mount_setattr` need Linux 5.12. An older kernel
+  gets a 501 that says so.
+
+Named and anonymous volumes (`-v name:/path`), `--volumes-from` and `--mount type=volume` or
+`type=tmpfs` are still 501, each saying that bind mounts are served.
+
 **Options:** each option of a create is carried out or refused by name, never ignored. An option at
 its zero value (as the CLI sends every one it was not given) asks for nothing.
 
@@ -231,7 +276,7 @@ its zero value (as the CLI sends every one it was not given) asks for nothing.
   `--uts` or `--userns host`, `--device`, `--cap-add`, `--cgroup-parent`. Two privileged
   containers are stood in for instead, and run nothing: buildx's builder (5b) and setup-qemu's
   `tonistiigi/binfmt` ([QEMU's binfmt handlers](#qemus-binfmt-handlers)).
-- Not yet (501): bind mounts and volumes (`-v`, `--mount`, `--volumes-from`), stdin
+- Not yet (501): named volumes (`-v name:/path`, `--mount type=volume`), `--volumes-from`, stdin
   (`-i`), other networks and their aliases, a UDP or SCTP port under another number (`-p
   5353:53/udp`), `-p` on an address other than `0.0.0.0`, `::` or `127.0.0.1`, restart
   policies, resource limits per container, any `--security-opt` but `no-new-privileges`, health

@@ -16174,6 +16174,75 @@ test "native docker api: -p 8080:8888 relays the job's 8080 to the container's 8
     });
 }
 
+test "native docker api: docker run -v binds the asking step's own paths, both ways: a file read, a directory written and seen by the next step with the same owners, :ro refused, a symlink resolved in the step's root, a missing -v source made and a missing --mount one refused" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try apiRunConfig(arena, &tmp);
+    // A file of the host's at a path the step makes its own copy of: the step's link to it must
+    // reach the step's, never the host's.
+    const outside = try std.fmt.allocPrint(arena, "{s}/outside", .{try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena)});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "outside", .data = "host-secret\n" });
+    const first = try std.mem.replaceOwned(u8, arena, api_tools ++
+        \\c -X POST 'http://localhost/v1.52/images/create?fromImage=zr-test/run&tag=1' >/dev/null
+        \\run() {
+        \\  made=$(c -X POST -H 'Content-Type: application/json' -d "$2" -w ' %{http_code}' "http://localhost/v1.52/containers/create?name=$1")
+        \\  echo "create $1: $(echo "$made" | grep -oE '"message":".*"| [0-9]+$' | tr '\n' ' ')"
+        \\  case "$made" in *201) ;; *) return 0 ;; esac
+        \\  c -X POST "http://localhost/v1.52/containers/$1/start"
+        \\  c -X POST "http://localhost/v1.52/containers/$1/wait" >/dev/null
+        \\  frames "/v1.52/containers/$1/logs?stdout=1&stderr=1" | sed "s/^/$1 /"
+        \\}
+        \\body() { printf '{"Image":"zr-test/run:1","Cmd":["sh","-c","%s"],"HostConfig":{%s}}' "$1" "$2"; }
+        \\mkdir -p "$PWD/bt" && echo from-the-step > "$PWD/bt/f"
+        \\run file "$(body 'cat /app/f' "\"Binds\":[\"$PWD/bt/f:/app/f\"]")"
+        \\run dir "$(body 'echo from-the-container > /out/w; echo owner=$(stat -c %u:%g /out/f)' "\"Binds\":[\"$PWD/bt:/out\"]")"
+        \\echo "owners: step=$(stat -c %u:%g "$PWD/bt/f") container=$(frames /v1.52/containers/dir/logs?stdout=1 | sed -n 's/^stdout: owner=//p')"
+        \\rm "$PWD/bt/w"
+        \\c -X POST http://localhost/v1.52/containers/dir/start
+        \\c -X POST http://localhost/v1.52/containers/dir/wait >/dev/null
+        \\echo "again: $(cat "$PWD/bt/w" || frames /v1.52/containers/dir/logs?stderr=1)"
+        \\run ro "$(body 'echo x > /ro/x' "\"Binds\":[\"$PWD/bt:/ro:ro\"]")"
+        \\echo "ro left: $(ls "$PWD/bt" | tr '\n' ' ')"
+        \\mkdir -p "$(dirname @OUTSIDE@)" && echo step-copy > @OUTSIDE@
+        \\ln -s @OUTSIDE@ "$PWD/link"
+        \\run link "$(body 'cat /x' "\"Binds\":[\"$PWD/link:/x:ro\"]")"
+        \\run made "$(body 'echo in-made > /m/x' "\"Binds\":[\"$PWD/made/deep:/m\"]")"
+        \\echo "made: $(cat "$PWD/made/deep/x") owner=$(stat -c %u "$PWD/made/deep") step=$(id -u)"
+        \\run mount "$(body 'true' "\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"$PWD/missing\",\"Target\":\"/m\"}]")"
+        \\echo "mount made: $(test -e "$PWD/missing" && echo yes || echo no)"
+    , "@OUTSIDE@", outside);
+    const second =
+        \\echo "next step saw: $(cat "$PWD/bt/w")"
+    ;
+    const got = try runNativeJob(arena, cfg, testJob(&.{ testStep(first), testStep(second) }), .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    try expectAll(got.text, &.{
+        "file stdout: from-the-step",
+        "again: from-the-container",
+        "next step saw: from-the-container",
+        "Read-only file system",
+        "ro left: f ",
+        "link stdout: step-copy",
+        "made: in-made owner=0 step=0",
+        "create mount: \"message\":\"invalid mount config for type \\\"bind\\\": bind source path does not exist:",
+        " 400",
+        "mount made: no",
+    });
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "host-secret") == null);
+    // The container sees the step's files with the owners the step sees.
+    // The last: the first is the script's own line, echoed.
+    const owners = std.mem.lastIndexOf(u8, got.text, "owners: step=") orelse return error.TestUnexpectedResult;
+    const line = got.text[owners..][0 .. std.mem.indexOfScalar(u8, got.text[owners..], '\n') orelse got.text.len - owners];
+    var it = std.mem.splitSequence(u8, line["owners: step=".len..], " container=");
+    const step_owner = it.next().?;
+    try std.testing.expect(step_owner.len > 0);
+    try std.testing.expectEqualStrings(step_owner, it.next() orelse "");
+}
+
 test "native docker api: a container's setuid programs work as in Docker, reaching the job's root and no more; SecurityOpt no-new-privileges blocks them" {
     try requireRoot();
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
