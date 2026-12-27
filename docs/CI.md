@@ -36,6 +36,7 @@ QA ring", below).
 | Tests (arm64, cold) | no | the same for Tests (arm64), on GitHub's arm64 runner: the rootless native tests, the image preflight and the 4 KiB page check, as before the pool. |
 | Native tests as root (×4) | no | they make sandboxes (namespaces, mounts, nftables, cgroups) as root; a native step has Docker's seccomp and no host root. |
 | End to end | no | it runs the runner as root with sudo and needs Docker (`docker export`) and the `e2e` environment's secret, which no pool job gets. |
+| Live runner build | yes | Zig builds the runner the two Live jobs run, once for both, and passes it on as an artifact. |
 | Live gitea, Live forgejo | no | the runner in a `docker run --privileged` container, which a job's Docker API refuses. |
 | Workflows | no | light, and its tools (Go, Docker for some linters) are the hosted image's. |
 | `release`'s Image | no | buildx with a BuildKit container and Trivy with the Docker socket (the Docker API's stage 5, BuildKit, is not done). |
@@ -201,7 +202,7 @@ against a pool from `main`: `.github/scripts/e2e.sh check <its label>`, with gh 
 "Live gitea" and "Live forgejo" (`.github/scripts/forge-live.sh`) run the Gitea and Forgejo support
 against a real instance of each, on a hosted runner, with no secrets: a throwaway instance (a
 container, published on the VM's own address, its default actions URL its own), the runner built from
-the pull request in a privileged container with a memory limit, and
+the pull request ("Live runner build", once for both) in a privileged container with a memory limit, and
 ten workflows (twelve on Forgejo 15 or later), in `forge-live-workflows.sh`, dispatched through the instance's API (one by a pull
 request from a fork) and read back from its run list. They check `uses:` as Gitea's model reads it (a bare `owner/repo@ref`, `self:`, an
 absolute URL, a directory of the repository, `$/path`), the variables the instance's own runner sets
@@ -383,10 +384,14 @@ and every test with its sweeps in full (`ZIG_TEST_FULL=1`).
   PAX and paths applied beside a directory it must not reach; image references, registry challenges
   and manifests; expressions, YAML, regular expressions, `hashFiles()` patterns, minisign
   signatures, workflow commands and problem matchers; and the runner's zstd decoder against std's,
-  input for input. Each target's corpus is kept in the Actions cache. A crash, failed check, leak
-  or hang fails the job, named after the target, with the input as an artifact. `zig build test`
+  input for input. The targets run in four jobs ("Fuzz (images)", "Fuzz (workflow files)", "Fuzz
+  (job output)" and "Fuzz (network and compression)"; `.github/scripts/fuzz-group.sh`), each of
+  which compiles them once and runs its own in turn; a new target is a line in one of the lists in
+  `analysis.yml`. Each target's corpus is kept in the Actions cache, with its group's. A crash,
+  failed check, leak or hang fails the job, with an error naming the target and the input as an
+  artifact, and the group's other targets still run. `zig build test`
   runs the same targets over their seed corpus every time. Locally: `zig build test -Dllvm --fuzz`,
-  with `-Dtest-filter='fuzz: YAML'` for one target.
+  with `-Dfuzz-target=YAML` for one target.
 - **Valgrind** runs every test under memcheck (`.github/scripts/zig-valgrind.sh`), for reads of
   memory never written and accesses outside an allocation, which Debug's safety checks miss.
   Known-benign reports are suppressed in `.github/valgrind.supp`, each with why. A run that stops

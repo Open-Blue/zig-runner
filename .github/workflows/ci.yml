@@ -987,16 +987,46 @@ jobs:
           path: ${{ runner.temp }}/e2e-rootfs-cache
           key: ${{ steps.rootfs_key.outputs.key }}
 
+  # The runner "Live gitea" and "Live forgejo" run, built once for both: each spent three minutes on
+  # the same build, on a hosted runner. On the pre-prod pool, as Tests (x86_64), where it starts at
+  # once. End to end builds its own: it hands the runner a secret, and no pool job makes what a job
+  # with a secret runs (docs/CI.md, "Where jobs run").
+  forge-live-build:
+    name: Live runner build
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && github.event_name == 'merge_group' }}
+    runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Zig
+        run: .github/scripts/install-zig.sh
+
+      - name: Build the runner
+        run: .github/scripts/e2e.sh build "$RUNNER_TEMP/zig-runner"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: forge-live-runner
+          path: ${{ runner.temp }}/zig-runner
+          if-no-files-found: error
+          retention-days: 1
+
   # Gitea and Forgejo support against a real instance of each (forge-live.sh): a throwaway
   # container of the instance, the real runner (native backend, no engine) in a privileged
   # container, and four workflows dispatched through the instance's API: `uses:` as Gitea reads it,
   # the variables its runner sets, services, and the checkout, outputs, masking and a failing step.
-  # About 6 minutes. Not a required check, and not on main (the merge queue ran it). Only in the
+  # About 3 minutes. Not a required check, and not on main (the merge queue ran it). Only in the
   # merge queue, as End to end.
   forge-live:
     name: Live ${{ matrix.forge }}
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && github.event_name == 'merge_group' }}
+    needs: forge-live-build
+    if: ${{ !cancelled() && needs.forge-live-build.result == 'success' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
@@ -1010,11 +1040,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Zig
-        run: .github/scripts/install-zig.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: forge-live-runner
+          path: ${{ runner.temp }}
 
-      - name: Build the runner
-        run: .github/scripts/e2e.sh build "$RUNNER_TEMP/zig-runner"
+      # An artifact keeps no file modes.
+      - name: The runner
+        run: |
+          chmod +x "$RUNNER_TEMP/zig-runner"
+          "$RUNNER_TEMP/zig-runner" --version
 
       # The runner needs root and user namespaces: it runs in a container of its own, with a
       # memory limit, as the memory soak runs it; the instance is a container too, published on

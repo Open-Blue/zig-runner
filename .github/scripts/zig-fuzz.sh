@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# One fuzz target of runner/src/fuzz.zig, for a bounded number of runs (the `fuzz` workflow):
+# One fuzz target of runner/src/fuzz.zig, for a bounded number of runs (fuzz-group.sh runs a list
+# of them, for the analysis workflow):
 #
 #   zig-fuzz.sh TARGET RUNS MINUTES [OUT]
 #
@@ -8,6 +9,9 @@
 # seed corpus, guided by coverage, and keeps what it found in runner/.zig-cache/f, which the
 # workflow carries from one night to the next. Its instrumentation needs LLVM (`-Dllvm`): Zig's own
 # x86_64 backend instruments nothing, and the run then fails on an empty coverage file.
+#
+# Every target is in the one test binary, and `-Dfuzz-target` says which of them runs, so only the
+# first target on a machine waits for the compile (about 100 s): the next finds it in the cache.
 #
 # The fuzzer has no time limit of its own, and none per input, so RUNS is the bound and MINUTES
 # catches an input that hangs the target: RUNS should take well under MINUTES. Outcomes:
@@ -31,6 +35,9 @@ minutes=${3:?usage: zig-fuzz.sh TARGET RUNS MINUTES [OUT]}
 out=${4:-${RUNNER_TEMP:-/tmp}/fuzz}
 mkdir -p "$out"
 rm -f .zig-cache/f/crash .zig-cache/f/in*
+# The coverage of the binary, which every target shares: without it the report of this target would
+# start from the runs and the coverage of the ones before it.
+rm -rf .zig-cache/v
 
 # The packages first, tried three times: a failed lookup of github.com once failed a fuzz job
 # that had nothing to do with its target ("NameServerFailure").
@@ -41,12 +48,12 @@ for attempt in 1 2 3; do
 	sleep $((attempt * 15))
 done
 
-# The corpus the run starts from: the fuzzer says nothing while it runs, so a run that ends at the
+# The corpora on the machine as the run starts (this target's, and in a group its neighbours'): the fuzzer says nothing while it runs, so a run that ends at the
 # time limit leaves this and its own timing as the facts to tell a slow target from a hang.
 # (No directory on a first run: `find` fails, and pipefail with it.)
 corpus_files=$({ find .zig-cache/f -type f 2>/dev/null || true; } | wc -l)
 corpus_bytes=$({ find .zig-cache/f -type f -printf '%s\n' 2>/dev/null || true; } | awk '{ s += $1 } END { print s + 0 }')
-echo "fuzz: $target: $runs runs asked, $minutes minutes allowed, from a corpus of $corpus_files files, $corpus_bytes bytes"
+echo "fuzz: $target: $runs runs asked, $minutes minutes allowed, from corpora of $corpus_files files, $corpus_bytes bytes"
 started=$SECONDS
 
 # The tests' output is only text to the job (zig-test.sh): an input can hold `::` lines.
@@ -79,7 +86,7 @@ while ((remaining > 0)); do
 	chunk_status=0
 	# GNU timeout signals the whole process group: the build runner and the test it runs.
 	timeout --kill-after=30 "$left" \
-		zig build test -Dllvm -Dtest-filter="fuzz: $target" --fuzz="$n" 2>&1 | tee "$out/chunk.log" ||
+		zig build test -Dllvm -Dtest-filter="fuzz: " -Dfuzz-target="$target" --fuzz="$n" 2>&1 | tee "$out/chunk.log" ||
 		chunk_status=$?
 	cat "$out/chunk.log" >>"$out/log"
 	got=$(awk '/^Runs: / { print $4 - $2; exit }' "$out/chunk.log" 2>/dev/null || true)
