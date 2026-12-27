@@ -71,9 +71,11 @@ ID, a volume's name), which does not.
 | `GET` | `/images/json` | `docker images` | 1b |
 | `POST` | `/images/create` | `docker pull`; buildx's pull of `moby/buildkit`, stood in for | 2, 5b |
 | `POST` | `/images/load` | `docker load` of a build's own `--load` | 5b |
+| `GET` | `/images/get` | `docker save` (`?names=`; grype's `docker:` source) | 3 |
 | `GET` | `/images/{name}/json` | `docker image inspect`; `moby/buildkit`'s after its pull | 1b, 5b |
 | `POST` | `/images/{name}/tag` | `docker tag` | 1b |
 | `POST` | `/images/{name}/push` | `docker push` | 3 |
+| `GET` | `/images/{name}/get` | `docker save` of one image | 3 |
 | `DELETE` | `/images/{name}` | `docker rmi` | 1b |
 | `GET` | `/containers/json` | `docker ps` | 2 |
 | `POST` | `/containers/create` | `docker run`, `docker create` | 2 |
@@ -438,6 +440,25 @@ neither is it for a pull.
 
 **What it shows:** the OCI distribution protocol in both directions, and why a layer's digest, not
 its name, is what moves.
+
+**Done: `docker save`** (`docker_api.serveSave`, #954). `GET /images/get?names=…`, the Docker
+client's `ImageSave` (`docker save`, and the `docker:` source of image scanners such as grype),
+and `GET /images/{name}/get` answer the job's image as the tar Docker 25 and later write:
+
+- **Its layout** is the push's (`push.Layout`): the same blobs, its layers gzip-compressed as the
+  containerd store saves them, under `blobs/sha256/`, with `index.json` (each name in full,
+  `docker.io/library/app:v1`) and `oci-layout`. Docker's `manifest.json` beside it lists the
+  config and the layers by their paths, and `RepoTags` as Docker writes them (`app:v1`), so
+  `docker load` and `tarball` readers (go-containerregistry's, which grype uses) both take it.
+- **Its names:** a tag saves that tag; a repository without a tag saves every tag of it, as
+  Docker does; an ID saves the image with no `RepoTags`. An image the job does not have is
+  Docker's 404 `No such image`. Names of two different images are 501: one image a tar, for now.
+- **Streamed:** the layers are made or taken in the store first (a layer pushed or saved before
+  is not made again), then the tar goes out as it is read, one chunk at a time, so no image is
+  held in memory.
+
+`repositories`, the legacy file older `docker save`s wrote beside `manifest.json`, is not written:
+nothing that reads `manifest.json` needs it.
 
 ### 4. Compose
 
