@@ -51,7 +51,10 @@ its spec as one JSON line on stdin, never on a command line, with stdin kept ope
   provisioning and the Zig cache seeds, under the locks a job uses, in a job directory and cgroup
   of its own and through the memory gate. `RUNNER_PREWARM=before-listen` finishes it before any
   runner polls (at most 15 minutes), so a machine added for scaling takes jobs only once warm;
-  `RUNNER_PREWARM=false` turns it off.
+  `RUNNER_PREWARM=false` turns it off. It never keeps a job from memory: it stops when a job waits
+  at the gate for room it takes, or when a job's steps run and the machine's or the jobs' memory
+  pressure (PSI `full avg10`) reaches `RUNNER_MAX_MEM_PRESSURE`, and goes on once the pool has had
+  no job for 30 s (`Gate.jobsNeed`).
 - **Jobs.** Each job is checked before it starts (`Backend.unsupported`, `usable`). A job that uses
   something native cannot do fails in "Set up job": "this job cannot run natively: <the reason>
   zig-runner runs steps natively only (its Dagger backend is gone)."
@@ -475,7 +478,8 @@ checked against a pinned sha256) is built once per release, architecture and ste
 `seeds/` and stacked as an image layer. A job never waits for another's build of one
 (`Backend.seeds`), which is `zig build --help` compiling the build runner, about 100 s on a 4 CPU
 machine, for a release the job may not use: it runs without the seed. And a missing one is left to
-the pre-warm, which starts its build within a second (memory gate allowing). Only a runner with no
+the pre-warm, which starts its build within a second (memory gate allowing, and no job needing the
+memory: "Pre-warm" above). Only a runner with no
 pre-warm (`RUNNER_PREWARM=false`), or a job with a `container:` image, builds a missing seed in its
 own "Set up job", as before.
 
