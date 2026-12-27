@@ -423,19 +423,24 @@ pub const Admission = struct {
         // A job admitted before it was acquired is about to run.
         if (a.pendingCount() > 0) return false;
         const mine = &a.slots[slot];
+        for (a.slots, 0..) |*s, i| {
+            if (i != slot and s.waiting and a.before(s, mine, now_ms)) return false;
+        }
+        return a.onlyTinyRun(slot, a.slotMb(mine.*));
+    }
+
+    /// Whether the jobs running, but for the one in `slot`, need no more than `tiny_share` of
+    /// `need_mb` all together. For 0, whether none runs.
+    fn onlyTinyRun(a: *const Admission, slot: ?usize, need_mb: u64) bool {
         var beside_mb: u64 = 0;
         for (a.slots, 0..) |*s, i| {
-            if (i == slot) continue;
-            if (s.waiting) {
-                if (a.before(s, mine, now_ms)) return false;
-            } else if (s.running()) {
-                // Not known to be small: not named yet, a name not learned, or reservations are off.
-                const mb = a.slotMb(s.*);
-                if (s.learned_mb == null or mb == 0) return false;
-                beside_mb += @max(mb, s.peak_mb);
-            }
+            if (i == slot or s.waiting or !s.running()) continue;
+            // Not known to be small: not named yet, a name not learned, or reservations are off.
+            const mb = a.slotMb(s.*);
+            if (s.learned_mb == null or mb == 0) return false;
+            beside_mb += @max(mb, s.peak_mb);
         }
-        return beside_mb <= a.slotMb(mine.*) / tiny_share;
+        return beside_mb <= need_mb / tiny_share;
     }
 
     /// What a runner polling, or a job handed out and not named yet, reserves:
@@ -641,16 +646,18 @@ pub const Admission = struct {
     /// free as it gets, and a pool that never polls would never say why. Not for pressure or
     /// swap, which pass by themselves. `claimed` is whether the runner asking is counted in
     /// `polling`.
-    fn idleFor(a: *const Admission, hold: Hold, claimed: bool) bool {
+    fn idleFor(a: *const Admission, hold: Hold, claimed: bool, need_mb: u64) bool {
         if (a.polling != @intFromBool(claimed)) return false;
-        return a.quiet(hold);
+        return a.quiet(hold, need_mb);
     }
 
     /// `idleFor` without the runners polling: the hold is about the machine's room, and nothing
-    /// runs, waits or is admitted to start.
-    fn quiet(a: *const Admission, hold: Hold) bool {
+    /// runs, waits or is admitted to start, but for jobs tiny next to one that needs `need_mb`
+    /// (`onlyTinyRun`).
+    fn quiet(a: *const Admission, hold: Hold, need_mb: u64) bool {
         if (hold != .memory and hold != .total) return false;
-        for (a.slots) |s| if (s.waiting or s.running()) return false;
+        for (a.slots) |s| if (s.waiting) return false;
+        if (!a.onlyTinyRun(null, need_mb)) return false;
         // Another pool's job will free its reservation (within `ramp_ms`, or when it ends).
         if (a.peers.jobs > 0) return false;
         return a.pendingCount() == 0;
@@ -690,8 +697,8 @@ pub const Admission = struct {
         admitted: u32,
         /// No room for it now: it is not acquired, and stays in GitHub's queue.
         held: Hold,
-        /// No room, but nothing else runs or is about to, so none will come of waiting: it is
-        /// admitted, and the reason it would have waited is told (#406's rule).
+        /// No room, but nothing else runs (`onlyTinyRun`) or is about to, so none will come of
+        /// waiting: it is admitted, and the reason it would have waited is told (#406's rule).
         forced: Hold,
         /// Every runner already has a job admitted for it: a caller that offered more jobs than it
         /// has idle runners.
@@ -725,7 +732,7 @@ pub const Admission = struct {
         // only without them was held on an idle machine for good (a 0.7 GB job, three runners
         // reserving 0.2 GB each, 1.1 GB for the jobs: the cluster measurement of #944).
         if (hold) |h| {
-            const idle = if (o.claimed) a.quiet(h) else a.idleFor(h, false);
+            const idle = if (o.claimed) a.quiet(h, est) else a.idleFor(h, false, est);
             if (!idle or o.ahead_mb > 0) return .{ .held = h };
         }
         const entry = a.freePending() orelse return .full;
@@ -1347,7 +1354,7 @@ pub const Gate = struct {
             }
         }
         g.forced = null;
-        if (hold) |h| if (!g.warm and a.idleFor(h, g.claimed)) {
+        if (hold) |h| if (!g.warm and a.idleFor(h, g.claimed, 0)) {
             g.forced = h;
             hold = null;
         };
@@ -3756,6 +3763,15 @@ test "a job too big to fit beside anything starts beside a job tiny next to it, 
             _ = f.pool.learned.record(whole, TotalFixture.total_mb);
             try f.first(&gates[0], neighbour, ago_ms);
             try f.uses(34);
+            // Offered before it is acquired (Forgejo's pick, a scale set's listener), the same.
+            var pending: [2]Admission.Pending = @splat(.{});
+            f.pool.pending = &pending;
+            const offered = f.pool.offer(.{ .request_id = 7, .key = whole });
+            try std.testing.expectEqual(
+                if (case.starts == .forced) std.meta.Tag(Admission.Offer).forced else .held,
+                std.meta.activeTag(offered),
+            );
+            f.pool.dropPending(7);
             gates[1].leave(true);
             gates[1].assigned(whole);
             try std.testing.expectEqual(case.starts, std.meta.activeTag(gates[1].start()));
