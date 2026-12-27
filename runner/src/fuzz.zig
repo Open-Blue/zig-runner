@@ -13,8 +13,9 @@
 //! `zig build test` runs each over its seed corpus below (and empty input), as ordinary tests;
 //! `zig build test -Dllvm --fuzz` runs them continuously, mutating the seeds (Zig's fuzzer, with a
 //! web UI showing coverage; LLVM, since Zig's own x86_64 backend instruments nothing for it).
-//! The `fuzz` workflow runs each for a bounded number of runs every night
-//! (`.github/scripts/zig-fuzz.sh`). A crash it finds belongs in the corpus once fixed.
+//! The `analysis` workflow runs each for a bounded number of runs every night, in groups
+//! (`.github/scripts/fuzz-group.sh`): a new target goes into one of its lists. A crash
+//! it finds belongs in the corpus once fixed.
 const std = @import("std");
 const linux = std.os.linux;
 
@@ -50,6 +51,22 @@ const h2 = @import("h2.zig");
 const protobuf = @import("protobuf.zig");
 
 const Smith = std.testing.Smith;
+
+/// `std.testing.fuzz` for the test that calls it, unless the build was asked for another target
+/// (`zig build test -Dfuzz-target='YAML'`, build.zig): it is then skipped, so the fuzzer, which
+/// fuzzes the tests that called `std.testing.fuzz`, never sees it. Which target runs is so a matter
+/// of the run and not of the compile, and one build serves them all (.github/scripts/zig-fuzz.sh).
+fn fuzz(
+    comptime src: std.builtin.SourceLocation,
+    context: anytype,
+    comptime testOne: fn (context: @TypeOf(context), smith: *Smith) anyerror!void,
+    options: std.testing.FuzzInputOptions,
+) anyerror!void {
+    const name = comptime src.fn_name["test.fuzz: ".len..];
+    if (std.testing.environ.getPosix("ZIG_FUZZ_TARGET")) |target|
+        if (!std.mem.eql(u8, target, name)) return error.SkipZigTest;
+    return std.testing.fuzz(context, testOne, options);
+}
 
 /// The next input string, at most `buf.len` bytes.
 fn take(smith: *Smith, buf: []u8) []const u8 {
@@ -92,7 +109,7 @@ fn seeds(comptime list: []const []const []const u8) []const []const u8 {
 }
 
 test "fuzz: workflow commands" {
-    try std.testing.fuzz({}, workflowCommands, .{ .corpus = comptime seeds(&.{
+    try fuzz(@src(), {}, workflowCommands, .{ .corpus = comptime seeds(&.{
         &.{"::set-output name=x::1"},
         &.{"::error file=a.zig,line=3,col=7,title=T%0A::boom%25"},
         &.{"::add-mask::secret"},
@@ -118,7 +135,7 @@ fn workflowCommands(_: void, smith: *Smith) !void {
 }
 
 test "fuzz: problem matchers" {
-    try std.testing.fuzz({}, problemMatchers, .{ .corpus = comptime seeds(&.{
+    try fuzz(@src(), {}, problemMatchers, .{ .corpus = comptime seeds(&.{
         &.{
             \\{"problemMatcher":[{"owner":"zig","pattern":[{"regexp":"^(.+):(\\d+):(\\d+): (error|warning): (.*)$","file":1,"line":2,"column":3,"severity":4,"message":5}]}]}
             ,
@@ -159,7 +176,7 @@ fn problemMatchers(_: void, smith: *Smith) !void {
 }
 
 test "fuzz: regular expressions" {
-    try std.testing.fuzz({}, regularExpressions, .{
+    try fuzz(@src(), {}, regularExpressions, .{
         .corpus = comptime seeds(&.{
             &.{ "^(.+):(\\d+):(\\d+): (error|warning): (.*)$", "src/a.zig:1:2: error: x" },
             &.{ "(a|ab)(c|bcd)(d*)", "abcd" },
@@ -209,7 +226,7 @@ fn regularExpressions(_: void, smith: *Smith) !void {
 }
 
 test "fuzz: YAML" {
-    try std.testing.fuzz({}, yamlDocuments, .{
+    try fuzz(@src(), {}, yamlDocuments, .{
         .corpus = comptime seeds(&.{
             &.{"on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          echo hi\n"},
             &.{"a: &x {b: [1, 2, {c: d}]}\ne: *x\nf: >-\n  folded\n  text\n"},
@@ -238,7 +255,7 @@ fn yamlDocuments(_: void, smith: *Smith) !void {
 }
 
 test "fuzz: expressions" {
-    try std.testing.fuzz({}, expressions, .{ .corpus = comptime seeds(&.{
+    try fuzz(@src(), {}, expressions, .{ .corpus = comptime seeds(&.{
         &.{"github.event.pull_request.labels.*.name"},
         &.{"contains(fromJSON('[\"a\",\"b\"]'), matrix.os) && !cancelled()"},
         &.{"format('{0}-{1}', runner.os, hashFiles('**/x'))"},
@@ -272,7 +289,7 @@ fn expressions(_: void, smith: *Smith) !void {
 }
 
 test "fuzz: hashFiles patterns" {
-    try std.testing.fuzz({}, hashFilesPatterns, .{
+    try fuzz(@src(), {}, hashFilesPatterns, .{
         .corpus = comptime seeds(&.{
             &.{"**/*.txt\n!a/skip.txt"},
             &.{"--follow-symbolic-links\n~/x/**"},
@@ -432,7 +449,7 @@ test "fuzz: OCI layer" {
     }
     for ([_][]const u8{ &layer.test_gzip, &layer.test_zstd }) |blob|
         try corpus.append(arena, try seedAlloc(arena, &.{ &raw, blob }));
-    try std.testing.fuzz(&box, ociLayer, .{ .corpus = corpus.items });
+    try fuzz(@src(), &box, ociLayer, .{ .corpus = corpus.items });
 }
 
 fn ociLayer(box: *const LayerBox, smith: *Smith) !void {
@@ -579,7 +596,7 @@ fn tarFrom(arena: std.mem.Allocator, smith: *Smith) ![]const u8 {
 
 test "fuzz: OCI references and challenges" {
     const hex = "fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852";
-    try std.testing.fuzz({}, ociRefs, .{ .corpus = comptime seeds(&.{
+    try fuzz(@src(), {}, ociRefs, .{ .corpus = comptime seeds(&.{
         &.{ "ubuntu:24.04", "Bearer realm=\"https://auth.docker.io/token\",service=\"registry.docker.io\",scope=\"repository:library/ubuntu:pull\"" },
         &.{ "ghcr.io/acme/app/img:1.2@sha256:" ++ hex, "Basic realm=\"x\"" },
         &.{ "localhost:5000/db", "bearer realm=\"http://127.0.0.1:1/t?a=b\" , service=x" },
@@ -625,7 +642,7 @@ fn ociRefs(_: void, smith: *Smith) !void {
 
 test "fuzz: tarball sources and pax header" {
     const sha = "0123456789abcdef0123456789abcdef01234567";
-    try std.testing.fuzz({}, tarballs, .{ .corpus = comptime seeds(&.{
+    try fuzz(@src(), {}, tarballs, .{ .corpus = comptime seeds(&.{
         &.{ "https://github.com", "o/r", "refs/pull/7/merge", "\x00" ++ "52 comment=" ++ sha ++ "\n" },
         &.{ "https://git.example.com:8443/", "org/repo", "feat/a b?c#d", "" },
         &.{ "http://127.0.0.1:1", "a/b", "../../etc", "9999 comment=x\n" },
@@ -679,7 +696,7 @@ fn tarballs(_: void, smith: *Smith) !void {
 
 test "fuzz: OCI manifests" {
     const d = "sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852";
-    try std.testing.fuzz({}, ociManifests, .{ .corpus = comptime seeds(&.{
+    try fuzz(@src(), {}, ociManifests, .{ .corpus = comptime seeds(&.{
         &.{"{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[" ++
             "{\"digest\":\"" ++ d ++ "\",\"size\":1,\"platform\":{\"architecture\":\"unknown\",\"os\":\"unknown\"}}," ++
             "{\"digest\":\"" ++ d ++ "\",\"platform\":{\"architecture\":\"arm64\",\"os\":\"linux\",\"variant\":\"v8\"}}," ++
@@ -826,7 +843,7 @@ const zstd_seeds = zstd_seeds: {
 };
 
 test "fuzz: zstd" {
-    try std.testing.fuzz({}, zstdFrames, .{ .corpus = zstd_seeds });
+    try fuzz(@src(), {}, zstdFrames, .{ .corpus = zstd_seeds });
 }
 
 /// What a decoder made of the input: `done` (all of it), `capped` (the output buffer full, with
@@ -968,7 +985,7 @@ fn zstdAgrees(input: []const u8) !void {
 // fail, or both give the same bytes (or the same first `zstd_output` of them). A failure has a
 // reason, and reading on after one fails again, never out of bounds.
 test "fuzz: libzstd" {
-    try std.testing.fuzz({}, libzstdFrames, .{ .corpus = zstd_seeds });
+    try fuzz(@src(), {}, libzstdFrames, .{ .corpus = zstd_seeds });
 }
 
 fn libzstdFrames(_: void, smith: *Smith) !void {
@@ -1045,7 +1062,7 @@ const gzip_seeds = gzip_seeds: {
 };
 
 test "fuzz: zlib-ng" {
-    try std.testing.fuzz({}, zlibngStreams, .{ .corpus = gzip_seeds });
+    try fuzz(@src(), {}, zlibngStreams, .{ .corpus = gzip_seeds });
 }
 
 fn zlibngStreams(_: void, smith: *Smith) !void {
@@ -1145,7 +1162,7 @@ test "fuzz: minisign" {
         try seedAlloc(arena, &.{ try std.mem.replaceOwned(u8, arena, f.minisig, "\n", "\r\n"), content, "RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U" }),
         try seedAlloc(arena, &.{ try std.mem.replaceOwned(u8, arena, f.minisig, "timestamp:1", "timestamp:2"), content, "" }),
     };
-    try std.testing.fuzz(&signed, minisignatures, .{ .corpus = &corpus });
+    try fuzz(@src(), &signed, minisignatures, .{ .corpus = &corpus });
 }
 
 fn minisignatures(signed: *const Signed, smith: *Smith) !void {
@@ -1168,7 +1185,7 @@ fn minisignatures(signed: *const Signed, smith: *Smith) !void {
 // --- secret masking ---
 
 test "fuzz: secret masking" {
-    try std.testing.fuzz({}, secretMasking, .{
+    try fuzz(@src(), {}, secretMasking, .{
         .corpus = comptime seeds(&.{
             // A job secret and an added mask, raw, encoded and split across records.
             &.{ "s3cret-value\x00\x01added-mask", "plain s3cret-value text\n\x04\x01after \x02\x01 and \x03\x01\x00 \x03\x01\x09 \x03\x01\x12\n", "\x05\x03\x07" },
@@ -1465,7 +1482,7 @@ fn expectNoneShown(arena: std.mem.Allocator, line: []const u8, masks: []const []
 // --- file commands ---
 
 test "fuzz: file commands" {
-    try std.testing.fuzz({}, fileCommands, .{ .corpus = comptime seeds(&.{
+    try fuzz(@src(), {}, fileCommands, .{ .corpus = comptime seeds(&.{
         &.{ "a=1\nmsg<<EOF\nline one\nk=v << not one\nEOF\nafter=ok\n", "EOF\x00v\x00x\nEOF\r\nINJECTED=1\x00", "/usr/bin\r/opt/x\n\n" },
         &.{ "a=1\r\nb<<D\r\nx\r\nD\r\n\r\n", "ghadelimiter_7f3a\x00naïve ✓\x00\x00EOF\x00", "\xEF\xBB\xBF/bin\n" },
         &.{ "\xEF\xBB\xBFa<<E\nx", "E\x00 E\nE \nxE\x00=x\x00", "::zig-file-command::env 3\nA=1\n" },
@@ -1638,7 +1655,7 @@ fn ghKeyValues(arena: std.mem.Allocator, file: []const u8) !struct { pairs: []co
 var capped_heap: [4 << 20]u8 = undefined;
 
 test "fuzz: job messages" {
-    try std.testing.fuzz({}, jobMessages, .{ .corpus = comptime seeds(&.{
+    try fuzz(@src(), {}, jobMessages, .{ .corpus = comptime seeds(&.{
         &.{ "{\"messageType\":\"RunnerJobRequest\",\"body\":\"{\\\"runner_request_id\\\":\\\"1\\\",\\\"run_service_url\\\":\\\"https://run/\\\"}\"}", "extra", "[1,{\"a\":null}]" },
         &.{ "{\"runner_request_id\":\"r\",\"run_service_url\":\"u\",\"billing_owner_id\":\"b\",\"should_acknowledge\":true}", "should_acknowledge", "\"x\"" },
         &.{ job_base, "Steps", "{\"type\":\"action\"}" },
@@ -1725,7 +1742,7 @@ fn jobMessages(_: void, smith: *Smith) !void {
 test "fuzz: TLS records" {
     const flight13 = @embedFile("fuzz_corpus/tls/flight13.bin");
     const flight12 = @embedFile("fuzz_corpus/tls/flight12.bin");
-    try std.testing.fuzz({}, tlsRecords, .{
+    try fuzz(@src(), {}, tlsRecords, .{
         .corpus = comptime seeds(&.{
             // The server's first flight, in one piece and in two (verifying, then not).
             &.{ "\x01", flight13 },
@@ -1775,7 +1792,7 @@ fn tlsRecords(_: void, smith: *Smith) !void {
 // --- HTTP responses (the network library's hyper, behind the C ABI) ---
 
 test "fuzz: HTTP responses" {
-    try std.testing.fuzz({}, httpResponses, .{
+    try fuzz(@src(), {}, httpResponses, .{
         .corpus = comptime seeds(&.{
             &.{"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Ratelimit-Remaining: 4999\r\n\r\nok"},
             &.{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"},
@@ -1878,7 +1895,7 @@ fn httpResponses(_: void, smith: *Smith) !void {
 // --- HTTP streams (R4: the same answers, read as a stream; and an upload into them) ---
 
 test "fuzz: HTTP streams" {
-    try std.testing.fuzz({}, httpStreams, .{
+    try fuzz(@src(), {}, httpStreams, .{
         .corpus = comptime seeds(&.{
             &.{"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"},
             &.{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"},
@@ -1941,7 +1958,7 @@ fn httpStreams(_: void, smith: *Smith) !void {
 // is well formed: each stage's key is its last step's, a stage starts from or copies from an
 // earlier one only, and the last stage is planned.
 test "fuzz: Dockerfile builder" {
-    try std.testing.fuzz({}, dockerfileBuilder, .{ .corpus = comptime seeds(&.{
+    try fuzz(@src(), {}, dockerfileBuilder, .{ .corpus = comptime seeds(&.{
         &.{"FROM alpine:3.22\nRUN apk add --no-cache curl \\\n    jq\nCOPY entrypoint.sh /entrypoint.sh\nENTRYPOINT [\"/entrypoint.sh\"]\n"},
         &.{"ARG V=1\nFROM golang:$V AS build\nWORKDIR /src\nRUN go build -o /out/app\nFROM scratch\nCOPY --from=build /out/app /app\nCMD [\"/app\"]\n"},
         &.{"FROM a AS one\nFROM one AS two\nCOPY --from=0 x y\nCOPY --from=one --chown=1:2 --chmod=755 *.sh lib/[a-c]? /d/\n"},
@@ -2032,7 +2049,7 @@ fn dockerfileBuilder(_: void, smith: *Smith) !void {
 }
 
 test "fuzz: COPY patterns" {
-    try std.testing.fuzz({}, copyPatterns, .{ .corpus = comptime seeds(&.{
+    try fuzz(@src(), {}, copyPatterns, .{ .corpus = comptime seeds(&.{
         &.{ "*.sh", "run.sh" },
         &.{ "[a-c]x?", "bxy" },
         &.{ "[^a-c]", "d" },
@@ -2058,7 +2075,7 @@ fn copyPatterns(_: void, smith: *Smith) !void {
 // --- HTTP/2 and gRPC (the Docker API's BuildKit connections, docs/docker-api.md stage 5) ---
 
 test "fuzz: HPACK" {
-    try std.testing.fuzz({}, hpackBlocks, .{
+    try fuzz(@src(), {}, hpackBlocks, .{
         .corpus = comptime seeds(&.{
             // :status 200, then a literal with incremental indexing and its dynamic-table reference.
             &.{ "\x88\x40\x0acustom-key\x0dcustom-header\xbe", "\x8c\x82" },
@@ -2105,7 +2122,7 @@ fn hpackBlocks(_: void, smith: *Smith) !void {
 const http2_run_bytes = 256 * 1024;
 
 test "fuzz: HTTP2 frames" {
-    try std.testing.fuzz({}, http2Frames, .{
+    try fuzz(@src(), {}, http2Frames, .{
         .corpus = comptime seeds(&.{
             // SETTINGS, PING, HEADERS for a call, DATA with its END_STREAM, WINDOW_UPDATE, GOAWAY.
             &.{"\x04\x00\x00\x06\x00\x03\x00\x00\x00\x64\x06\x00\x00\x0812345678\x01\x04\x01\x1e\x00\x05:path\x15/moby.Control/Solve\x00\x01\x01\x05\x00\x00\x00\x00\x00\x08\x00\x00\x04\x00\x00\x00\x10\x07\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00"},
@@ -2192,7 +2209,7 @@ fn http2Conn(gpa: std.mem.Allocator, smith: *Smith) !void {
 }
 
 test "fuzz: gRPC messages" {
-    try std.testing.fuzz({}, grpcMessages, .{
+    try fuzz(@src(), {}, grpcMessages, .{
         .corpus = comptime seeds(&.{
             // A StatusRequest, then a SolveRequest's ref, exporter and a frontend attribute.
             &.{"\x00\x00\x00\x00\x05\x0a\x03ref\x00\x00\x00\x00\x1b\x0a\x01r\x6a\x08\x0a\x04moby\x12\x00\x3a\x0c\x0a\x08filename\x12\x00"},

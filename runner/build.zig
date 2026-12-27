@@ -68,8 +68,8 @@ pub fn build(b: *std.Build) void {
     hotbench.pie = pie;
     b.step("hotbench", "Build the hot-path microbenchmarks (tools/hotbench.zig)").dependOn(&b.addInstallArtifact(hotbench, .{}).step);
 
-    // `zig build test -Dtest-filter='fuzz: YAML' --fuzz=100K`: one fuzz target at a time, as the
-    // fuzz workflow runs them (.github/scripts/zig-fuzz.sh).
+    // `zig build test -Dtest-filter='fuzz: ' -Dfuzz-target=YAML --fuzz=100K`: one fuzz target at a
+    // time from a build of them all, as the analysis workflow runs them (.github/scripts/zig-fuzz.sh).
     const test_filters = b.option([]const []const u8, "test-filter", "Only the tests whose names contain this") orelse &.{};
     // `-Dllvm`: the tests compiled by LLVM rather than Zig's own x86_64 backend, which instruments
     // no code for the fuzzer (`--fuzz` then fails on an empty coverage file).
@@ -116,6 +116,11 @@ pub fn build(b: *std.Build) void {
     // set here fixes the step's whole environment at configure time, so ZIG_TEST_FULL, PG* and the
     // rest would be those of the first `zig build` after the build script last changed.
     if (!shard_tests) run_tests.setEnvironmentVariable("ZIG_RUNNER_TEST_EXE", ".zig-cache/native-step/runner");
+    // One fuzz target of the build's (src/fuzz.zig, `fuzz`). An option and not a variable of the
+    // caller's: the line above fixes the run's environment when the build is configured, so a second
+    // target's variable would not be seen. It reaches the run alone, so every target shares a compile.
+    const fuzz_target = b.option([]const u8, "fuzz-target", "The one fuzz target to run, by its test's name after \"fuzz: \"");
+    if (fuzz_target) |name| run_tests.setEnvironmentVariable("ZIG_FUZZ_TARGET", name);
     test_step.dependOn(&run_tests.step);
     // The shard runner's own tests (its leak check): they work in directories of their own.
     const shards_tests = b.addTest(.{ .root_module = b.createModule(.{

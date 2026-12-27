@@ -3,19 +3,18 @@ name: analysis
 # Zig-specific analysis of the runner's own code, nightly (docs/CI.md). CodeQL and Semgrep
 # read no Zig, so these search where the tests and ci's ThreadSanitizer pass do not look:
 #
-#   Fuzz (TARGET)  runner/src/fuzz.zig's targets, each with Zig's coverage-guided fuzzer for a
-#                  bounded number of runs (.github/scripts/zig-fuzz.sh): the parsers that read what
-#                  registries, workflows, jobs and servers hand the runner, and the text paths
-#                  that guard secrets and a job's environment (masking, file commands, the
-#                  broker's messages, HTTP/2 framing) held to GitHub's runner, and the runner's own
-#                  zstd decoder held to std's, and libzstd, which reads the layers, to that decoder,
-#                  and zlib-ng's inflater held to std's, on every input (an image layer from any
-#                  registry), and the native Dockerfile builder's parser and planner, which read
-#                  what an action's author wrote.
-#                  The corpus each finds
-#                  is kept from night to night in the Actions cache; a crash, a failed check, a
-#                  leak or a hang fails the job, named after its target, with the input as an
-#                  artifact (fuzz-TARGET).
+#   Fuzz (GROUP)   runner/src/fuzz.zig's targets, in four groups, each target with Zig's coverage-
+#                  guided fuzzer for a bounded number of runs (.github/scripts/fuzz-group.sh): the
+#                  parsers that read what registries, workflows, jobs and servers hand the runner,
+#                  and the text paths that guard secrets and a job's environment (masking, file
+#                  commands, the broker's messages, HTTP/2 framing) held to GitHub's runner, and
+#                  the runner's own zstd decoder held to std's, and libzstd, which reads the
+#                  layers, to that decoder, and zlib-ng's inflater held to std's, on every input
+#                  (an image layer from any registry), and the native Dockerfile builder's parser
+#                  and planner, which read what an action's author wrote. The corpus each finds is
+#                  kept from night to night in the Actions cache; a crash, a failed check, a leak
+#                  or a hang fails the job, with an error naming the target and the input as an
+#                  artifact (fuzz-group-GROUP-input); the group's other targets still run.
 #   Valgrind       every test under Valgrind's memcheck (.github/scripts/zig-valgrind.sh): reads
 #                  of memory never written, and accesses outside what was allocated. A pull
 #                  request runs the tests it adds or edits.
@@ -84,6 +83,7 @@ on:
     paths:
       - .github/workflows/analysis.yml
       - .github/scripts/zig-fuzz.sh
+      - .github/scripts/fuzz-group.sh
       - .github/scripts/zr-net-fuzz.sh
       - .github/scripts/install-rust-nightly.sh
       - runner/rust/**
@@ -107,83 +107,98 @@ concurrency:
 
 jobs:
   fuzz:
-    name: Fuzz (${{ matrix.target }})
+    name: Fuzz (${{ matrix.group }})
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    # The night's longest group takes a little over an hour. Each target has 30 minutes of its own
+    # (fuzz-group.sh), so a hang ends in the log with its target's name, well inside this.
+    timeout-minutes: 150
     permissions:
       contents: read # to check out the code
     strategy:
       fail-fast: false
-      # About five minutes of fuzzing each on GitHub's runner, from the first run's speeds (2,000
-      # runs a second for regular expressions and minisign, 25,000 for references and
-      # manifests; the build before them takes about two minutes). zig-fuzz.sh gives each 30,
-      # since a corpus that grows slows its target, and a run past them is taken for a hang.
+      # Four jobs and not one for each of the 25 targets: a job a target took 25 of GitHub's few
+      # hosted runners, from the merge queue's jobs too, and on a pull request spent nearly all of
+      # its three minutes compiling the same tests. A group compiles once and runs its targets in
+      # turn. The groups are about equal at night (50 to 65 minutes, from the times of 12-26).
+      #
+      # The runs: about five minutes of fuzzing a target on GitHub's runner, from the first run's
+      # speeds (2,000 runs a second for regular expressions and minisign, 25,000 for references and
+      # manifests). zig-fuzz.sh gives each 30, since a corpus that grows slows its target, and a run
+      # past them is taken for a hang.
       matrix:
         include:
-          # Slows as its corpus grows (more files per layer): 3M took 27 minutes with a kept one.
-          - { target: OCI layer, runs: 1M }
-          - { target: OCI references and challenges, runs: 8M }
-          # 8M took 6 minutes on 11-13, 29 on 11-18, and ran out of the 30 on 11-19: not a hang (the
-          # input in flight replays in 0.0 s) but each run costing more; under investigation.
-          - { target: OCI manifests, runs: 8M }
-          - { target: tarball sources and pax header, runs: 8M }
-          - { target: expressions, runs: 1M }
-          - { target: YAML, runs: 5M }
-          - { target: regular expressions, runs: 1M }
-          - { target: hashFiles patterns, runs: 1M }
-          - { target: minisign, runs: 1M }
-          # Slows as its corpus grows toward 4 KiB inputs (a run costs in proportion to its input,
-          # 0.05 ms at 512 bytes and 0.24 ms at 4 KiB on a laptop, and no input more): a million
-          # runs took 170 s on 12-16, 300 on 12-18 and 401 on 12-21, when 3M ran out of the 30
-          # minutes (#884). 1M is under 7 minutes at that speed, after a build of up to 5, with
-          # room for the speed to halve again.
-          - { target: workflow commands, runs: 1M }
-          - { target: problem matchers, runs: 3M }
-          # The text paths that guard secrets and a job's environment: about ten minutes of
-          # fuzzing each, from their first run here (pull request #300): 600 runs a second for
-          # secret masking (each run a whole step's log through records, line cuts, commands and
-          # masking), 2,300 for file commands and 4,600 for job messages, with
-          # room for corpora that grow.
-          - { target: secret masking, runs: 300K }
-          - { target: file commands, runs: 1M }
-          - { target: job messages, runs: 2M }
-          # Two decoders per input, std's slow one among them (libzstd's target runs the runner's
-          # decoder and libzstd instead): about 500 runs a second on a laptop
-          # and 1,000 on GitHub's runner (the first run, pull request #426: 200K in 3 minutes after
-          # a 2 minute build), so about ten minutes, with room for a corpus that grows.
-          - { target: zstd, runs: 500K }
-          - { target: libzstd, runs: 500K }
-          # zlib-ng's inflater against std's.
-          - { target: zlib-ng, runs: 500K }
-          # What a TLS server sends the network library's rustls (the database's TLS, docs/rust-net.md):
-          # the runs set below are a first guess, to be set from the first run's timing as zstd's was.
-          - { target: TLS records, runs: 300K }
-          # What an HTTP server answers the network library's client with (hyper's parsing and our
-          # redirect, header and body handling), one loopback server per run.
-          - { target: HTTP responses, runs: 100K }
-          # What an action's Dockerfile is, read by the native builder before the job's first step:
-          # its parser and planner (stages, heredocs, flags, ARG scopes) and COPY's pattern matcher.
-          # No I/O: a run costs microseconds, so many runs fit in the time.
-          - { target: Dockerfile builder, runs: 2M }
-          - { target: COPY patterns, runs: 3M }
-          # The same answers read as a stream (the queue between the connection and the reader), and
-          # an upload written into a server that may answer before it is sent and close.
-          - { target: HTTP streams, runs: 100K }
-          # The Docker API's BuildKit connections (stage 5): HPACK's decoder, a server's HTTP/2
-          # frames, and gRPC's messages walked as protobuf. No I/O.
-          # HPACK: a run costs in proportion to its input (0.4 to 0.6 ms for the 2 KiB in flight
-          # when it ran out, on a laptop): a million runs took 440 to 760 s on GitHub's runner from
-          # 12-17 to 12-21, so 3M ran out of the 30 minutes on 12-17 and 12-19 (#884). 1M is under
-          # 13 minutes at the slowest, plus the build.
-          - { target: HPACK, runs: 1M }
-          # HTTP2 frames: a run sends at most 256 KiB (http2_run_bytes in fuzz.zig), over a heap
-          # that is not the testing allocator. Before both, a 4-byte flood decoded 2 MB of HPACK
-          # (130 ms) and it ran 209 runs a second on an arm64 laptop, out of the 30 minutes on
-          # 12-19 to 12-21 (#884); now 2,100 to 2,900, as before 12-18, when 1M took 12 minutes
-          # with the build here.
-          - { target: HTTP2 frames, runs: 1M }
-          - { target: gRPC messages, runs: 3M }
+          - group: images
+            targets: |
+              # Slows as its corpus grows (more files per layer): 3M took 27 minutes with a kept one.
+              OCI layer = 1M
+              OCI references and challenges = 8M
+              # 8M took 6 minutes on 11-13, 29 on 11-18, and ran out of the 30 on 11-19: not a hang (the
+              # input in flight replays in 0.0 s) but each run costing more; under investigation.
+              OCI manifests = 8M
+              tarball sources and pax header = 8M
+          - group: workflow files
+            targets: |
+              expressions = 1M
+              YAML = 5M
+              regular expressions = 1M
+              hashFiles patterns = 1M
+              # What an action's Dockerfile is, read by the native builder before the job's first step:
+              # its parser and planner (stages, heredocs, flags, ARG scopes) and COPY's pattern matcher.
+              # No I/O: a run costs microseconds, so many runs fit in the time.
+              Dockerfile builder = 2M
+              COPY patterns = 3M
+          - group: job output
+            targets: |
+              # Slows as its corpus grows toward 4 KiB inputs (a run costs in proportion to its input,
+              # 0.05 ms at 512 bytes and 0.24 ms at 4 KiB on a laptop, and no input more): a million
+              # runs took 170 s on 12-16, 300 on 12-18 and 401 on 12-21, when 3M ran out of the 30
+              # minutes (#884). 1M is under 7 minutes at that speed, after a build of up to 5, with
+              # room for the speed to halve again.
+              workflow commands = 1M
+              problem matchers = 3M
+              # The text paths that guard secrets and a job's environment: about ten minutes of
+              # fuzzing each, from their first run here (pull request #300): 600 runs a second for
+              # secret masking (each run a whole step's log through records, line cuts, commands and
+              # masking), 2,300 for file commands and 4,600 for job messages, with
+              # room for corpora that grow.
+              secret masking = 300K
+              file commands = 1M
+              job messages = 2M
+          - group: network and compression
+            targets: |
+              # What a TLS server sends the network library's rustls (the database's TLS, docs/rust-net.md):
+              # the runs set below are a first guess, to be set from the first run's timing as zstd's was.
+              TLS records = 300K
+              # What an HTTP server answers the network library's client with (hyper's parsing and our
+              # redirect, header and body handling), one loopback server per run.
+              HTTP responses = 100K
+              # The same answers read as a stream (the queue between the connection and the reader), and
+              # an upload written into a server that may answer before it is sent and close.
+              HTTP streams = 100K
+              # The Docker API's BuildKit connections (stage 5): HPACK's decoder, a server's HTTP/2
+              # frames, and gRPC's messages walked as protobuf. No I/O.
+              # HPACK: a run costs in proportion to its input (0.4 to 0.6 ms for the 2 KiB in flight
+              # when it ran out, on a laptop): a million runs took 440 to 760 s on GitHub's runner from
+              # 12-17 to 12-21, so 3M ran out of the 30 minutes on 12-17 and 12-19 (#884). 1M is under
+              # 13 minutes at the slowest, plus the build.
+              HPACK = 1M
+              # HTTP2 frames: a run sends at most 256 KiB (http2_run_bytes in fuzz.zig), over a heap
+              # that is not the testing allocator. Before both, a 4-byte flood decoded 2 MB of HPACK
+              # (130 ms) and it ran 209 runs a second on an arm64 laptop, out of the 30 minutes on
+              # 12-19 to 12-21 (#884); now 2,100 to 2,900, as before 12-18, when 1M took 12 minutes
+              # with the build here.
+              HTTP2 frames = 1M
+              gRPC messages = 3M
+              # Two decoders per input, std's slow one among them (libzstd's target runs the runner's
+              # decoder and libzstd instead): about 500 runs a second on a laptop
+              # and 1,000 on GitHub's runner (the first run, pull request #426: 200K in 3 minutes after
+              # a 2 minute build), so about ten minutes, with room for a corpus that grows.
+              zstd = 500K
+              libzstd = 500K
+              # zlib-ng's inflater against std's.
+              zlib-ng = 500K
+              minisign = 1M
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -192,14 +207,15 @@ jobs:
       - name: Install Zig
         run: .github/scripts/install-zig.sh
 
-      # The cache key's name for the target: "OCI layer" is fuzz-OCI-layer-.
-      - name: The corpus's key
+      # The names of the group's cache and artifact: "job output" is fuzz-group-job-output-.
+      - name: The corpora's key
         id: key
         env:
-          TARGET: ${{ matrix.target }}
-        run: echo "prefix=fuzz-${TARGET// /-}-" >>"$GITHUB_OUTPUT"
+          GROUP: ${{ matrix.group }}
+        run: echo "prefix=fuzz-group-${GROUP// /-}-" >>"$GITHUB_OUTPUT"
 
-      # The newest corpus of this target (keys are per run: a cache entry cannot be overwritten).
+      # The newest corpora of the group (keys are per run: a cache entry cannot be overwritten). Zig
+      # keeps each target's in a directory of its own, named by a hash of the test's name.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: runner/.zig-cache/f
@@ -208,11 +224,11 @@ jobs:
 
       - name: Fuzz
         env:
-          TARGET: ${{ matrix.target }}
+          TARGETS: ${{ matrix.targets }}
           # A pull request fuzzes briefly (50K runs: under two minutes for the slowest target,
           # after the build); the night keeps each target's own budget.
-          RUNS: ${{ inputs.runs || (github.event_name == 'pull_request' && '50K' || matrix.runs) }}
-        run: .github/scripts/zig-fuzz.sh "$TARGET" "$RUNS" 30 "$RUNNER_TEMP/fuzz"
+          RUNS: ${{ inputs.runs || (github.event_name == 'pull_request' && '50K' || '') }}
+        run: .github/scripts/fuzz-group.sh "$RUNNER_TEMP/fuzz" "$RUNS" <<<"$TARGETS"
 
       # Kept whatever happened: what the fuzzer found up to a crash is worth starting from. Not by
       # a pull request: its entry is private to its ref, and a short run adds little to keep.
