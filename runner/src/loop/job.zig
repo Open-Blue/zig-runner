@@ -429,7 +429,7 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
         step_logs.deinit();
     }
     // For the runner's own console and database only: the job's log starts as GitHub's does.
-    try sayJob(c.log, c.arena, job, "job acquired: {d} steps", .{job.steps.len});
+    try sayAcquired(c.log, c.arena, job);
     // Named, the job asks the gate for its own room: a native pool's runners reserved little to
     // be handed it.
     if (c.gate) |gate| try awaitRoom(c, gate, log, job, &cancel);
@@ -589,6 +589,40 @@ pub fn sayJob(
     args: anytype,
 ) !void {
     try log.append(job.check_run_id, 0, .stdout, try std.fmt.allocPrint(arena, fmt, args));
+}
+
+/// Whose job it is, for the operator: the repository, and the event, ref and commit it runs for.
+/// The ref is named by whoever pushed it, so each value is quoted when it is not plain.
+fn sayAcquired(log: *sink.LogSink, arena: Allocator, job: job_mod.Job) !void {
+    const g = job.github;
+    try sayJob(log, arena, job, "job acquired: {d} steps repo={f} event={f} ref={f} sha={f}", .{
+        job.steps.len, logfmt.q(g.repository), logfmt.q(g.event_name), logfmt.q(g.ref), logfmt.q(g.sha),
+    });
+}
+
+test "the job acquired line says whose job it is, on one line whatever the ref is called" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var buf: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
+    var job: job_mod.Job = .{
+        .plan_id = "p",
+        .job_id = "j",
+        .job_token = "t",
+        .check_run_id = 7,
+        .secrets = &.{},
+        .steps = &.{},
+        .github = .{ .repository = "o/r", .event_name = "push", .ref = "refs/heads/main", .sha = "abc123" },
+    };
+    try sayAcquired(&log, a.allocator(), job);
+    try std.testing.expect(std.mem.endsWith(u8, out.buffered(), "job acquired: 0 steps repo=o/r event=push " ++
+        "ref=refs/heads/main sha=abc123\n"));
+    out.end = 0;
+    job.github.ref = "refs/heads/a sha=b\nwarn: kind=x";
+    try sayAcquired(&log, a.allocator(), job);
+    try std.testing.expect(std.mem.endsWith(u8, out.buffered(), " ref=\"refs/heads/a sha=b\\nwarn: kind=x\" sha=abc123\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "\n"));
 }
 
 /// The run-state rows at the job's end, and a note when any of its writes failed.
@@ -979,6 +1013,10 @@ test "the gate learns a job in its trust scope, and not at all from one the runn
         \\{"github":{"t":2,"d":[{"k":"event","v":{"t":2,"d":[{"k":"pull_request","v":{"t":2,"d":[
         \\{"k":"head","v":{"t":2,"d":[{"k":"repo","v":{"t":2,"d":[{"k":"full_name","v":"someone/r"}]}}]}}]}}]}}]}}
     ;
+    // One that does not say whose code it is counts as a fork's.
+    try std.testing.expectEqual(untrusted, gateKey(c, job, "zig"));
+    const own = try std.mem.replaceOwned(u8, arena, fork, "someone/r", "o/r");
+    job.context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena, own, .{});
     try std.testing.expectEqual(trusted, gateKey(c, job, "zig"));
     job.context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena, fork, .{});
     try std.testing.expectEqual(untrusted, gateKey(c, job, "zig"));

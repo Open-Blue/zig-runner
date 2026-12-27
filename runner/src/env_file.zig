@@ -188,6 +188,37 @@ pub fn apply(environ: *std.process.Environ.Map, parsed: Parsed) error{OutOfMemor
     for (parsed.assignments) |a| try environ.put(a.name, a.value);
 }
 
+/// The permission bits of the file at `file`, when its group or every user may read it: it holds a
+/// credential, so only its owner should. Null when they may not, or when it is no regular file (a
+/// pipe the shell made) or cannot be looked at (reading it says so).
+pub fn readableByOthers(io: std.Io, file: []const u8) ?u32 {
+    const st = std.Io.Dir.cwd().statFile(io, file, .{}) catch return null;
+    if (st.kind != .file) return null;
+    const mode = @as(u32, st.permissions.toMode()) & 0o777;
+    return if (mode & 0o044 != 0) mode else null;
+}
+
+test "a credential's file is said to be readable by others when its group or everyone may read it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "env", .data = "GH_TOKEN=x\n" });
+    const file = try tmp.dir.realPathFileAlloc(io, "env", std.testing.allocator);
+    defer std.testing.allocator.free(file);
+    for ([_]struct { mode: u16, found: ?u32 }{
+        .{ .mode = 0o600, .found = null },
+        .{ .mode = 0o400, .found = null },
+        .{ .mode = 0o644, .found = 0o644 },
+        .{ .mode = 0o640, .found = 0o640 },
+        .{ .mode = 0o604, .found = 0o604 },
+    }) |case| {
+        try tmp.dir.setFilePermissions(io, "env", .fromMode(case.mode), .{});
+        try std.testing.expectEqual(case.found, readableByOthers(io, file));
+    }
+    try std.testing.expectEqual(null, readableByOthers(io, "/dev/null"));
+    try std.testing.expectEqual(null, readableByOthers(io, "/nonexistent/zr"));
+}
+
 test "an env file is read as systemd reads one" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();

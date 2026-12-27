@@ -102,7 +102,7 @@ The three background tasks matter later:
 runner's own spool directory (`SpoolDir`). It is deleted when the job ends.
 
 **What you see:** the job shows as in progress. The runner's own console says
-`job acquired: 4 steps`.
+`job acquired: 4 steps repo=o/r event=push ref=refs/heads/main sha=…`.
 
 ## 2. Can this runner run it?
 

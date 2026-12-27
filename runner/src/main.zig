@@ -317,6 +317,11 @@ pub fn main(process_init: std.process.Init) !u8 {
     if (cfg.db_check) return dbCheck(init, pg_cfg, secrets, &stdout.interface, err);
     if (cfg.exec_job) |path| return execJobFile(init, &cfg, path, log, err);
     if (cfg.dry_run) return dryRun(arena, log, name, &cfg);
+    if (cfg.env_file) |path| try warnReadable(io, err, "--env-file", path);
+    if (cfg.gh_app) |settings| switch (settings.key) {
+        .file => |path| try warnReadable(io, err, "GH_APP_PRIVATE_KEY_FILE", path),
+        .pem => {},
+    };
     var app_auth: app.Auth = undefined;
     if (cfg.gh_app) |settings| {
         app_auth = startApp(arena, io, settings, cfg.scope, log, err) catch |e| return switch (e) {
@@ -529,6 +534,17 @@ fn readEnvFile(
     });
     try env_file.apply(environ, parsed);
     return null;
+}
+
+/// Said once at the start: a file that holds a credential can be read by more than its owner.
+fn warnReadable(io: std.Io, err: *std.Io.Writer, setting: []const u8, path: []const u8) !void {
+    const mode = env_file.readableByOthers(io, path) orelse return;
+    try logfmt.line(err, .warn, "credential_file_readable", "setting={s} path={f} mode={o:0>4} detail={f}", .{
+        setting,
+        logfmt.q(path),
+        mode,
+        logfmt.q("it holds a credential other users can read: chmod 600 it"),
+    });
 }
 
 /// `zig-runner token` (`token_cmd.zig`, #949): a registration token for the scope, made with the
