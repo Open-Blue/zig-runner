@@ -1343,15 +1343,44 @@ fn secretMasking(_: void, smith: *Smith) !void {
         try want.appendSlice(ar, masked);
     }
 
-    // What this runner logs for it.
-    // The job's own log: the console shows a NUL or a carriage return in a line its own way.
-    var console_buf: [256]u8 = undefined;
-    var console_out: std.Io.Writer.Discarding = .init(&console_buf);
-    var console: sink.LogSink = .{ .stdout = .{ .writer = &console_out.writer } };
-    var log: sink.LogSink = .{ .collect = .{ .arena = ar, .io = std.testing.io, .inner = &console } };
+    // What this runner logs for it, in the job's own log.
     var job_secrets: std.ArrayList([]const u8) = .empty;
     for (mask_list, added[0..n]) |m, add| if (!add) try job_secrets.append(ar, m);
-    log.setSecrets(try redact.expand(ar, job_secrets.items));
+    const secrets = try redact.expand(ar, job_secrets.items);
+    const wanted = try oneSpans(ar, want.items);
+    var discard_buf: [256]u8 = undefined;
+    var discard: std.Io.Writer.Discarding = .init(&discard_buf);
+    var nowhere: sink.LogSink = .{ .stdout = .{ .writer = &discard.writer } };
+    var job_log: sink.LogSink = .{ .collect = .{ .arena = ar, .io = std.testing.io, .inner = &nowhere } };
+    job_log.setSecrets(secrets);
+    try logPieces(ar, &job_log, text.items, sizes, max_line);
+    var got: std.ArrayList(u8) = .empty;
+    for (job_log.collect.collected(ar)) |l| {
+        try std.testing.expectEqual(@as(u32, 1), l.step);
+        try got.appendSlice(ar, l.text);
+    }
+    try expectSameLog(wanted, try oneSpans(ar, got.items));
+
+    // And on the console, given the lines unmasked so that the masking is its own: it shows a
+    // carriage return or a NUL in a line its own way (`sink.StdoutSink`), and any other text as it is.
+    if (std.mem.indexOfAny(u8, text.items, "\r\x00") != null) return;
+    var console_out: std.Io.Writer.Allocating = .init(ar);
+    var console: sink.LogSink = .{ .stdout = .{ .writer = &console_out.writer } };
+    console.setSecrets(secrets);
+    try logPieces(ar, &console, text.items, sizes, max_line);
+    got = .empty;
+    var logged = std.mem.splitScalar(u8, console_out.written(), '\n');
+    while (logged.next()) |l| {
+        if (l.len == 0) continue;
+        const prefix = "[job 0 step 1 stdout] ";
+        try std.testing.expect(std.mem.startsWith(u8, l, prefix));
+        try got.appendSlice(ar, l[prefix.len..]);
+    }
+    try expectSameLog(wanted, try oneSpans(ar, got.items));
+}
+
+/// `text` logged to `log` as step 1's output, in pieces of `sizes`.
+fn logPieces(ar: std.mem.Allocator, log: *sink.LogSink, text: []const u8, sizes: []const u8, max_line: usize) !void {
     var live = [_]std.atomic.Value(u32){.init(0)};
     var ended = [_]std.atomic.Value(bool){.init(false)};
     var replayed = [_]bool{false};
@@ -1360,7 +1389,7 @@ fn secretMasking(_: void, smith: *Smith) !void {
     var sh: JobLog = .{
         .io = std.testing.io,
         .arena = ar,
-        .log = &log,
+        .log = log,
         .sink_job_id = 0,
         .live_lines = &live,
         .ended = &ended,
@@ -1374,17 +1403,11 @@ fn secretMasking(_: void, smith: *Smith) !void {
     JobLog.SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = job_steps.marker ++ "begin 1 m\n" });
     var at: usize = 0;
     var k: usize = 0;
-    while (at < text.items.len) : (k += 1) {
-        const len = @min(1 + sizes[k % sizes.len] % 64, text.items.len - at);
-        JobLog.SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = text.items[at..][0..len] });
+    while (at < text.len) : (k += 1) {
+        const len = @min(1 + sizes[k % sizes.len] % 64, text.len - at);
+        JobLog.SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = text[at..][0..len] });
         at += len;
     }
-    var got: std.ArrayList(u8) = .empty;
-    for (log.collect.collected(ar)) |l| {
-        try std.testing.expectEqual(@as(u32, 1), l.step);
-        try got.appendSlice(ar, l.text);
-    }
-    try expectSameLog(try oneSpans(ar, want.items), try oneSpans(ar, got.items));
 }
 
 /// `want` and `got` the same, or where they part shown escaped (binary logs are unreadable as
