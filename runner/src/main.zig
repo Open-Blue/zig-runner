@@ -550,8 +550,9 @@ fn refuseUnusableNative(
     return null;
 }
 
-/// The Zig seeds' tarballs are checked once, outside any job (`zig_release.zig`); the tool caches'
-/// Zig versions join them as `repo` jobs find them. `zig_seeds` is the caller's, made for this
+/// The Zig seeds' tarballs are checked once, outside any job (`zig_release.zig`), and what was
+/// verified is kept in the state directory for the next start (`zig_release.kept_file`); the tool
+/// caches' Zig versions join them as `repo` jobs find them. `zig_seeds` is the caller's, made for this
 /// process, and must outlive the pool.
 fn resolveZigSeeds(
     arena: std.mem.Allocator,
@@ -562,7 +563,8 @@ fn resolveZigSeeds(
     if (cfg.zig_seed) |*s| {
         cfg.zig_seeds = s[0..1];
     } else if (cfg.package_caches) {
-        const r = try zig_release.resolve(arena, init.gpa, init.io, cfg.zig_seed_versions);
+        const state_dir = try cfg.stateDir(arena, init.environ_map);
+        const r = try zig_release.resolveKept(arena, init.gpa, init.io, cfg.zig_seed_versions, state_dir);
         cfg.zig_seeds = r.seeds;
         cfg.zig_seeds_unverified = r.unverified;
         try zig_seeds.add(r);
