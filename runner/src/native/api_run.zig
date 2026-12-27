@@ -33,6 +33,7 @@ const docker_containers = @import("docker_containers.zig");
 const forward = @import("forward.zig");
 const api_build = @import("api_build.zig");
 const stepbind = @import("stepbind.zig");
+const container_exec = @import("container_exec.zig");
 
 const ended_step = "the step that asked for this has ended";
 
@@ -247,6 +248,8 @@ pub const Runs = struct {
         if (linux.errno(stop_rc) != .SUCCESS) return "no eventfd for the container";
         run.stop_fd = std.math.cast(linux.fd_t, stop_rc) orelse return "no eventfd for the container";
         run.argv_prefix = b.how.argv_prefix;
+        run.self_exe = try ra.dupe(u8, b.self_exe);
+        run.upper = try std.fmt.allocPrint(ra, "{s}/{s}/U", .{ b.dir, rel });
         run.spec = .{
             .root = b.dir,
             .lowers = lowers,
@@ -291,7 +294,7 @@ pub const Runs = struct {
         }
         // From here the run is the table's to know of: it runs, or it ends with why not.
         given = true;
-        table.started(c, .{ .ptr = run, .signalFn = Run.signal }, null, realMs());
+        table.started(c, .{ .ptr = run, .signalFn = Run.signal, .execFn = Run.execTarget }, null, realMs());
         const thread = std.Thread.spawn(.{ .stack_size = run_stack }, Run.main, .{run}) catch |e| {
             table.finish(c, 125, switch (e) {
                 error.OutOfMemory => "the container's thread could not start: out of memory",
@@ -330,6 +333,9 @@ const Run = struct {
     arena: std.heap.ArenaAllocator,
     spec: sandbox.Spec = undefined,
     argv_prefix: []const []const u8 = &.{},
+    /// The runner's binary and the container's own layer, for its execs (`execTarget`).
+    self_exe: []const u8 = "",
+    upper: []const u8 = "",
     running: sandbox.Running = .{},
     stderr_fd: linux.fd_t = -1,
     /// Its binds' mounts for this start (`treeBinds`): the helper opens them, and moves them into
@@ -374,6 +380,40 @@ const Run = struct {
             return true;
         }
         return r.running.warn(io, sig);
+    }
+
+    /// The table's `Control.execFn`, under its lock (so the run is there): what `docker exec`
+    /// needs of the container, copied into `a`. Null once its helper has ended.
+    fn execTarget(ptr: *anyopaque, a: Allocator) anyerror!?container_exec.Target {
+        const r: *Run = @ptrCast(@alignCast(ptr));
+        const h = r.running.helperOf(r.runs.io) orelse return null;
+        errdefer _ = linux.close(h.pidfd);
+        const spec = r.spec;
+        const cfg = r.c.config;
+        var join: ?sandbox.Join = null;
+        if (spec.join) |j| join = .{
+            .userns = try a.dupe(u8, j.userns),
+            .netns = try a.dupe(u8, j.netns),
+            .userns_ino = j.userns_ino,
+            .netns_ino = j.netns_ino,
+            .own_userns = j.own_userns,
+        };
+        const mapped = spec.userns == .mapped;
+        return .{
+            .helper = h.pid,
+            .pidfd = h.pidfd,
+            .self_exe = try a.dupe(u8, r.self_exe),
+            .mapped = mapped,
+            .join = join,
+            .cgroup = if (spec.cgroup) |g| try a.dupe(u8, g) else null,
+            .env = try dupeAll(a, cfg.env),
+            .user = try a.dupe(u8, cfg.user),
+            .workdir = try a.dupe(u8, cfg.workdir),
+            .layers = try std.mem.concat(a, []const u8, &.{ &.{try a.dupe(u8, r.upper)}, try dupeAll(a, cfg.lowers) }),
+            // As its PID 1 has it (`sandbox.runStep`): always rootless, and on a root runner when
+            // the container asked for it.
+            .no_new_privs = !mapped or cfg.no_new_privs,
+        };
     }
 
     fn main(r: *Run) void {
@@ -471,6 +511,12 @@ fn textInLayers(a: Allocator, lowers: []const []const u8, path: []const u8) []co
         .missing => {},
     };
     return "";
+}
+
+fn dupeAll(a: Allocator, items: []const []const u8) ![]const []const u8 {
+    const out = try a.alloc([]const u8, items.len);
+    for (items, out) |i, *o| o.* = try a.dupe(u8, i);
+    return out;
 }
 
 fn realMs() i64 {

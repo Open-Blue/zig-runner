@@ -12,6 +12,7 @@ const proc_stats = @import("proc_stats.zig");
 const collector = @import("native/collector.zig");
 
 const forward = @import("native/forward.zig");
+const container_exec = @import("native/container_exec.zig");
 const rootless_net = @import("native/rootless_net.zig");
 const tool_trees = @import("native/tool_trees.zig");
 const native_publish = @import("native/publish.zig");
@@ -88,6 +89,7 @@ comptime {
     _ = @import("native/api_build.zig");
     _ = @import("native/docker_containers.zig");
     _ = @import("native/api_run.zig");
+    _ = @import("native/container_exec.zig");
     _ = @import("native/cgroup.zig");
     _ = @import("native/Store.zig");
     _ = @import("native/evict.zig");
@@ -217,6 +219,7 @@ pub fn main(process_init: std.process.Init) !u8 {
     // started a thread when it makes its namespaces.
     if (args.len == 2 and std.mem.eql(u8, args[1], sandbox.command)) return sandbox.main(arena);
     if (args.len == 2 and std.mem.eql(u8, args[1], forward.command)) return forward.main(arena);
+    if (args.len == 2 and std.mem.eql(u8, args[1], container_exec.command)) return container_exec.main(arena);
     if (args.len == 6 and std.mem.eql(u8, args[1], net.command))
         return net.upMain(arena, args[2], args[3], args[4], args[5]);
     if (args.len == 5 and std.mem.eql(u8, args[1], sandbox.userns_command))

@@ -380,7 +380,13 @@ pub fn run(
     }
     // Sent: no copy of a secret is left in the runner's memory for longer than it must be.
     std.crypto.secureZero(u8, json.written());
-    running.begin(io, child.stdin.?);
+    // An API container's helper, held by a pidfd before anything can reap it: an exec finds its
+    // PID 1 through it (`helperOf`), never a process that took its pid after.
+    const pidfd: linux.fd_t = if (spec.docker != null) blk: {
+        const rc = linux.pidfd_open(child.id.?, 0);
+        break :blk if (linux.errno(rc) == .SUCCESS) std.math.cast(linux.fd_t, rc) orelse -1 else -1;
+    } else -1;
+    running.begin(io, child.stdin.?, child.id.?, pidfd);
     child.stdin = null;
     defer running.end(io);
     var ended = try finish(arena, io, &child, running, out);
@@ -473,11 +479,16 @@ pub const Running = struct {
     /// A helper was started with this, and was given its lifeline (`begin`): from then on `warn`
     /// reaches it.
     begun: bool = false,
+    /// The helper's pid, and an API container's pidfd of it (`run`), until it has ended (`end`).
+    pid: linux.pid_t = 0,
+    pidfd: linux.fd_t = -1,
 
-    fn begin(r: *Running, io: std.Io, lifeline: std.Io.File) void {
+    fn begin(r: *Running, io: std.Io, lifeline: std.Io.File, pid: linux.pid_t, pidfd: linux.fd_t) void {
         r.mu.lockUncancelable(io);
         defer r.mu.unlock(io);
         r.begun = true;
+        r.pid = pid;
+        r.pidfd = pidfd;
         if (r.stopped) {
             lifeline.close(io);
             r.killed = true;
@@ -485,6 +496,17 @@ pub const Running = struct {
         }
         r.lifeline = lifeline;
         r.killed = false;
+    }
+
+    /// The running helper's pid and a pidfd of it, the caller's to close (`docker exec`,
+    /// `container_exec.zig`); null when none runs, or it has no pidfd.
+    pub fn helperOf(r: *Running, io: std.Io) ?struct { pid: linux.pid_t, pidfd: linux.fd_t } {
+        r.mu.lockUncancelable(io);
+        defer r.mu.unlock(io);
+        if (r.lifeline == null or r.pidfd < 0) return null;
+        const rc = linux.fcntl(r.pidfd, linux.F.DUPFD_CLOEXEC, 0);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        return .{ .pid = r.pid, .pidfd = std.math.cast(linux.fd_t, rc) orelse return null };
     }
 
     /// Whether `stop` was called.
@@ -519,6 +541,8 @@ pub const Running = struct {
         defer r.mu.unlock(io);
         if (r.lifeline) |f| f.close(io);
         r.lifeline = null;
+        if (r.pidfd >= 0) _ = linux.close(r.pidfd);
+        r.pidfd = -1;
     }
 
     /// Sends `sig` to the step's processes, through its lifeline (`Warning`). The step goes on,
@@ -1113,7 +1137,7 @@ fn waitReader(pid: linux.pid_t) void {
 }
 
 /// A descriptor from a system call's result, which `check` has passed.
-fn fdOf(what: []const u8, rc: usize) linux.fd_t {
+pub fn fdOf(what: []const u8, rc: usize) linux.fd_t {
     const ebadf: u32 = 9;
     return std.math.cast(linux.fd_t, rc) orelse fatal(what, ebadf);
 }
@@ -2578,7 +2602,7 @@ fn stepInit(
 /// step's `trap ... INT` could not be set (a shell cannot trap what it was started ignoring), and
 /// SIGTERM ended the step 7.5 s later with its clean-up never run. Container runtimes start a
 /// container's process so too.
-fn defaultSignals() void {
+pub fn defaultSignals() void {
     const dfl: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
     var n: u32 = 1;
     while (n < linux.NSIG) : (n += 1) {
@@ -2662,7 +2686,7 @@ pub fn lookPath(arena: Allocator, name: []const u8, env: []const []const u8) [*:
 /// slash, else found in the env's PATH (runc's default PATH when it has none). What cannot be run
 /// is the step's failure, on its output, with the shell's codes: 126 when a file was found but
 /// could not be run, 127 when none was.
-fn execCommand(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) noreturn {
+pub fn execCommand(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) noreturn {
     const name = std.mem.span(argv[0].?);
     var denied = false;
     if (std.mem.indexOfScalar(u8, name, '/') != null) {
@@ -2701,7 +2725,7 @@ pub const no_groups: [*]const linux.gid_t = @ptrFromInt(@alignOf(linux.gid_t));
 
 /// Dies with the helper, and exits at once if the helper is already gone (its end of `alive` then
 /// reads as hung up): the helper is how the runner stops a step.
-fn armParentDeath(alive: linux.fd_t) void {
+pub fn armParentDeath(alive: linux.fd_t) void {
     _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0);
     var fds = [_]linux.pollfd{.{ .fd = alive, .events = linux.POLL.IN, .revents = 0 }};
     if (linux.poll(&fds, 1, 0) == 1 and fds[0].revents & linux.POLL.HUP != 0) linux.exit_group(137);
