@@ -2136,13 +2136,14 @@ const Hostile = struct {
         }
     };
 
-    /// `run` to its end, failing if it is still blocked after a few seconds, when the FIFO is
-    /// opened for it so that the test can end.
+    /// `run` to its end, failing if it is still blocked after a minute, when the FIFO is opened for
+    /// it so that the test can end. Only a pass that hangs waits that long: one that does not is as
+    /// slow as the disk, and beside a build it took more than the 3 s it once had.
     fn endsDespite(s: Store, fifo: []const u8) !void {
         var h: Pass = .{ .s = s };
         const t = try std.Thread.spawn(.{}, Pass.go, .{&h});
         const start = std.Io.Clock.awake.now(testing.io).toMilliseconds();
-        while (!h.done.load(.acquire) and std.Io.Clock.awake.now(testing.io).toMilliseconds() - start < 3000)
+        while (!h.done.load(.acquire) and std.Io.Clock.awake.now(testing.io).toMilliseconds() - start < 60_000)
             try testing.io.sleep(.fromMilliseconds(20), .awake);
         const stuck = !h.done.load(.acquire);
         // Off the stack: with this frame's `Pass` (a `Store` by value) a 4 KiB buffer takes it past a
