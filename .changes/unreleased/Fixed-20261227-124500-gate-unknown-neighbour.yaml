@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A job learned to need about all of the memory the jobs share no longer waits for a tiny job whose name the runner has not run before. After its first two minutes such a job counts as what it was seen to take, where it had counted as big for as long as it ran.'
+time: 2026-12-27T12:45:00.000000-05:00

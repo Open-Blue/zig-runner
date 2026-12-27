@@ -624,7 +624,8 @@ setting and no host tuning (#367):
   it". With nothing else running, the first job in line still starts (its limit holds it); jobs
   that together are learned to need no more than a sixteenth of what it reserves count as nothing,
   so that a job learned at about the whole total does not wait for a tiny one that may be waiting
-  for it. The same holds for a job a scale set or a Forgejo pick is offered. A total
+  for it. A job not run before counts as what it takes once its first two minutes are over. The
+  same holds for a job a scale set or a Forgejo pick is offered. A total
   of 0 (none) leaves only the machine's room.
 - **A running job keeps its learned size of the shared total**: in the machine's memory a job's
   reservation lasts its first two minutes, until its use shows in `MemAvailable`; in the total it
