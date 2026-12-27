@@ -16507,8 +16507,11 @@ test "native docker api: docker exec runs in a running container: its namespaces
         \\else
         \\  echo "cli exec: cli 1 /tmp"; echo "cli stdin: piped"; echo "cli rc: 5"; echo "cli env: 9 /"
         \\fi
-        \\long=$(mk 'exec sleep 613.25' '{"AttachStdout":false,"AttachStderr":false}')
+        \\long=$(mk 'touch /tmp/long-up; exec sleep 613.25' '{"AttachStdout":false,"AttachStderr":false}')
         \\xstart "$long" '{"Detach":true}' '' >/dev/null
+        \\# Killed once it runs in the container: a container killed while the exec is still entering
+        \\# its namespaces leaves it never started (126), as a slow machine (ThreadSanitizer) showed.
+        \\for i in $(seq 200); do xstart "$(mk 'test -e /tmp/long-up && echo up')" '{}' '' | grep -qx 'stdout: up' && break; sleep 0.05; done
         \\c -X POST http://localhost/v1.52/containers/bg/kill
         \\c -X POST http://localhost/v1.52/containers/bg/wait >/dev/null
         \\for i in $(seq 200); do [ "$(code "$long")" = '"ExitCode":137' ] && break; sleep 0.05; done
