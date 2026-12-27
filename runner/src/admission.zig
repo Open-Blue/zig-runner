@@ -116,6 +116,11 @@ pub fn nativeHighMb(est_mb: u32) u32 {
 
 pub const high_headroom_mb = 512;
 
+/// The jobs running beside the first in line are tiny next to it when they need no more than one
+/// part in this many of what it reserves, all together (`Admission.firstAlone`): 6 %, inside the
+/// margin a learned job reserves (`Limits.margin_percent`, 10 by default).
+const tiny_share = 16;
+
 /// How much a native job's `memory.high` grows at a time (`Admission.growHigh`), and how close to
 /// it its working set comes first.
 pub const high_step_mb = 256;
@@ -404,6 +409,11 @@ pub const Admission = struct {
     /// Whether the job in `slot` is the one waiting longest and no other job runs: the one that
     /// may start whatever the room (`Gate.start`). A job handed out and not named yet counts as
     /// running, for it may be a job that fits, or end at once.
+    ///
+    /// Jobs tiny next to it, that together need no more than `tiny_share` of what it reserves, are
+    /// no reason to wait: its own margin has the room. A job learned at about the whole total fits
+    /// beside nothing, and waited for a watcher of 34 MB which was there until the job it watched,
+    /// this one, had finished.
     fn firstAlone(a: *const Admission, slot: usize, now_ms: i64) bool {
         // Another pool's job holds room on this machine: it frees it within `ramp_ms`, or when it
         // ends, so the first job here waits for that instead of starting into memory another pool
@@ -413,13 +423,19 @@ pub const Admission = struct {
         // A job admitted before it was acquired is about to run.
         if (a.pendingCount() > 0) return false;
         const mine = &a.slots[slot];
+        var beside_mb: u64 = 0;
         for (a.slots, 0..) |*s, i| {
             if (i == slot) continue;
             if (s.waiting) {
                 if (a.before(s, mine, now_ms)) return false;
-            } else if (s.running()) return false;
+            } else if (s.running()) {
+                // Not known to be small: not named yet, a name not learned, or reservations are off.
+                const mb = a.slotMb(s.*);
+                if (s.learned_mb == null or mb == 0) return false;
+                beside_mb += @max(mb, s.peak_mb);
+            }
         }
-        return true;
+        return beside_mb <= a.slotMb(mine.*) / tiny_share;
     }
 
     /// What a runner polling, or a job handed out and not named yet, reserves:
@@ -3720,6 +3736,48 @@ test "a job learned to need more than the jobs' whole total runs alone, and the 
     _ = gates[0].ended();
     try f.uses(0);
     try std.testing.expectEqual(StartTag.forced, std.meta.activeTag(gates[1].start()));
+}
+
+test "a job too big to fit beside anything starts beside a job tiny next to it, and not beside a bigger one" {
+    const Case = struct { neighbour_mb: u32, starts: StartTag };
+    // The merge queue's watcher (64 MB learned, there until the job it watches has finished) and a
+    // job learned at the whole total: each waited for the other until GitHub's limit.
+    for ([_]Case{ .{ .neighbour_mb = 64, .starts = .forced }, .{ .neighbour_mb = 1024, .starts = .wait } }) |case| {
+        // While the neighbour ramps up, and long after.
+        for ([_]i64{ 1000, 20 * std.time.ms_per_min }) |ago_ms| {
+            var slots: [2]Admission.Slot = undefined;
+            var f: TotalFixture = .{ .tmp = std.testing.tmpDir(.{}) };
+            defer f.tmp.cleanup();
+            try f.init(&slots);
+            var gates: [2]Gate = .{ .{ .pool = &f.pool, .slot = 0 }, .{ .pool = &f.pool, .slot = 1 } };
+            const neighbour = jobKey("o/r", "o/r/.github/workflows/ci.yml", "neighbour");
+            const whole = jobKey("o/r", "o/r/.github/workflows/ci.yml", "whole");
+            _ = f.pool.learned.record(neighbour, case.neighbour_mb);
+            _ = f.pool.learned.record(whole, TotalFixture.total_mb);
+            try f.first(&gates[0], neighbour, ago_ms);
+            try f.uses(34);
+            gates[1].leave(true);
+            gates[1].assigned(whole);
+            try std.testing.expectEqual(case.starts, std.meta.activeTag(gates[1].start()));
+        }
+    }
+}
+
+test "a tiny job that has outgrown what it was learned to need holds a big one back" {
+    var slots: [2]Admission.Slot = undefined;
+    var f: TotalFixture = .{ .tmp = std.testing.tmpDir(.{}) };
+    defer f.tmp.cleanup();
+    try f.init(&slots);
+    var gates: [2]Gate = .{ .{ .pool = &f.pool, .slot = 0 }, .{ .pool = &f.pool, .slot = 1 } };
+    const neighbour = jobKey("o/r", "o/r/.github/workflows/ci.yml", "neighbour");
+    const whole = jobKey("o/r", "o/r/.github/workflows/ci.yml", "whole");
+    _ = f.pool.learned.record(neighbour, 64);
+    _ = f.pool.learned.record(whole, TotalFixture.total_mb);
+    try f.first(&gates[0], neighbour, ramp_ms + 1);
+    try f.uses(2000);
+    gates[1].leave(true);
+    gates[1].assigned(whole);
+    try std.testing.expectEqual(StartTag.wait, std.meta.activeTag(gates[1].start()));
 }
 
 test "with no total on the jobs, only the machine's room counts (#906)" {

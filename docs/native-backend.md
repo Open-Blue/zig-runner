@@ -621,7 +621,10 @@ setting and no host tuning (#367):
   by reading only when the runner starts, and until the parent is made at the first job it counts
   the total the runner will write there. A job held for it says so: "2784 MB left of the jobs'
   shared memory total (3.5 GB, RUNNER_NATIVE_MEMORY_TOTAL_MB); 2 job(s) needing 2.7 GB would pass
-  it". With nothing else running, the first job in line still starts (its limit holds it). A total
+  it". With nothing else running, the first job in line still starts (its limit holds it); jobs
+  that together are learned to need no more than a sixteenth of what it reserves count as nothing,
+  so that a job learned at about the whole total does not wait for a tiny one that may be waiting
+  for it. A total
   of 0 (none) leaves only the machine's room.
 - **A running job keeps its learned size of the shared total**: in the machine's memory a job's
   reservation lasts its first two minutes, until its use shows in `MemAvailable`; in the total it
