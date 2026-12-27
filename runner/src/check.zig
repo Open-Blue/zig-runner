@@ -22,6 +22,7 @@ const Allocator = std.mem.Allocator;
 const Config = @import("config.zig").Config;
 const Unsafe = Config.Unsafe;
 const Exit = @import("loop.zig").Exit;
+const env_file = @import("env_file.zig");
 const Backend = @import("native/Backend.zig");
 const Store = @import("native/Store.zig");
 const cgroup = @import("native/cgroup.zig");
@@ -77,6 +78,7 @@ pub fn run(
     const root = linux.geteuid() == 0;
 
     try w.add(.ok, "settings", try settingsLine(arena, cfg));
+    try w.line(try credentialsLine(arena, io, cfg.env_file, environ.get("GH_APP_PRIVATE_KEY_FILE") orelse ""));
     try w.add(kernelVerdict(kernelRelease()), "kernel", try kernelLine(arena, kernelRelease()));
     try w.line(try userLine(arena, native, root));
     if (root) {
@@ -126,7 +128,7 @@ const Writer = struct {
 /// The verdict and exit code of a check's lines.
 pub const Summary = struct {
     failures: usize,
-    /// Unsafe findings the operator accepted: every `warn` is one (`judge`).
+    /// Unsafe findings the operator accepted (`judge`). A `warn` that is no unsafe finding is not one.
     accepted: usize,
     code: u8,
 
@@ -144,7 +146,9 @@ pub fn summarize(lines: []const Line) Summary {
     var s: Summary = .{ .failures = 0, .accepted = 0, .code = @backingInt(Exit.done) };
     for (lines) |l| switch (l.verdict) {
         .fail => s.failures += 1,
-        .warn => s.accepted += 1,
+        .warn => if (l.unsafe != null) {
+            s.accepted += 1;
+        },
         .ok, .skip => {},
     };
     if (s.failures > 0) s.code = @backingInt(Exit.native);
@@ -161,6 +165,49 @@ fn settingsLine(arena: Allocator, cfg: *const Config) ![]const u8 {
     const from = if (cfg.env_file) |f| try std.fmt.allocPrint(arena, " and {s}", .{f}) else "";
     return std.fmt.allocPrint(arena, "the runner's settings from the environment{s} load " ++
         "({s}); no token is needed or used", .{ from, @tagName(cfg.platform) });
+}
+
+/// Whether the files that hold the runner's credentials are their owner's alone: a warning, since
+/// the runner works either way.
+fn credentialsLine(arena: Allocator, io: std.Io, settings_file: ?[]const u8, app_key: []const u8) !Line {
+    const name = "credentials";
+    var said: std.ArrayList(u8) = .empty;
+    var files: usize = 0;
+    for ([_][]const u8{ settings_file orelse "", app_key }) |path| if (path.len > 0) {
+        files += 1;
+        const mode = env_file.readableByOthers(io, path) orelse continue;
+        try said.print(arena, "{s}{s} (mode {o:0>4})", .{ if (said.items.len > 0) ", " else "", path, mode });
+    };
+    if (said.items.len > 0) return .{ .verdict = .warn, .name = name, .detail = try std.fmt.allocPrint(
+        arena,
+        "other users can read {s}, which holds a credential: chmod 600 it",
+        .{said.items},
+    ) };
+    return if (files == 0) .{ .verdict = .skip, .name = name, .detail = "no --env-file or GH_APP_PRIVATE_KEY_FILE given" } else //
+    .{ .verdict = .ok, .name = name, .detail = "no other user can read the files that hold the runner's credentials" };
+}
+
+test "a credential file others can read is a warning that leaves the check ready" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    const t = std.testing;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "env", .data = "" });
+    try tmp.dir.setFilePermissions(io, "env", .fromMode(0o644), .{});
+    const path = try tmp.dir.realPathFileAlloc(io, "env", arena);
+    const open = try credentialsLine(arena, io, path, "");
+    try t.expectEqual(Verdict.warn, open.verdict);
+    try t.expect(std.mem.indexOf(u8, open.detail, "(mode 0644)") != null);
+    const s = summarize(&.{open});
+    try t.expectEqual(@as(u8, 0), s.code);
+    try t.expectEqual(@as(usize, 0), s.accepted);
+    try t.expectEqual(Verdict.warn, (try credentialsLine(arena, io, null, path)).verdict);
+    try tmp.dir.setFilePermissions(io, "env", .fromMode(0o600), .{});
+    try t.expectEqual(Verdict.ok, (try credentialsLine(arena, io, path, path)).verdict);
+    try t.expectEqual(Verdict.skip, (try credentialsLine(arena, io, null, "")).verdict);
 }
 
 fn kernelRelease() []const u8 {

@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'On a runner that trusts `pull_request` or `workflow_run` events, a job shares the repository''s package caches only when its event names the repository itself as the code''s; one that names none now gets the separate `untrusted` caches. A service''s health check starts with no descriptor the runner inherited, as steps do. The runner and `--check` warn when others can read the `--env-file` or the GitHub App''s key file, and the Compose instructions make the env file mode 0600.'
+time: 2026-12-27T09:00:00.000000+00:00

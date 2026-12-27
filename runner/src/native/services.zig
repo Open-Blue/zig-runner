@@ -1104,6 +1104,39 @@ test "native services: options carried out in the service's own sandbox: env, wo
     try std.testing.expect(std.mem.indexOf(u8, r.text, "##[warning]") == null);
 }
 
+test "native services: a health check inherits no descriptor the runner was started with" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try servicesConfig(arena, &tmp);
+    try fixtureImage(arena, &tmp, &cfg, "fixture+fds:1", &.{ "sleep", "600" });
+    // As a service manager or a wrapper script may leave one: a directory, open across exec.
+    const linux = std.os.linux;
+    try tmp.dir.createDirPath(io, "zr-leak-7315");
+    const dir = try tmp.dir.realPathFileAlloc(io, "zr-leak-7315", arena);
+    const rc = linux.open(try arena.dupeSentinel(u8, dir, 0), .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.TestUnexpectedResult;
+    const fd = std.math.cast(linux.fd_t, rc) orelse return error.TestUnexpectedResult;
+    defer _ = linux.close(fd);
+    var job = testJob(&.{testStep("echo the-step-ran")});
+    // Healthy only when its descriptors can be listed and none is the directory.
+    job.services = &.{.{
+        .name = "fds",
+        .image = .{ .lit = "fixture/fds:1" },
+        .options = .{ .lit = "--health-cmd 'ls -l /proc/self/fd > /tmp/fds && test -s /tmp/fds && " ++
+            "! grep -q zr-leak-7315 /tmp/fds' --health-interval 1s --health-retries 3" },
+    }};
+    const r = try Backend.runNativeJob(arena, cfg, job, .root);
+    if (!r.res.succeeded) {
+        std.debug.print("{s}\n", .{r.text});
+        return error.TestUnexpectedResult;
+    }
+    try Backend.expectLines(r.text, &.{ "fds service is healthy.", "the-step-ran" });
+}
+
 test "native services: setuid programs work as in Docker, reaching the job's root and no more; no-new-privileges, health checks and root steps keep the flag" {
     try Backend.requireRoot();
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);

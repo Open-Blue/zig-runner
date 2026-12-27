@@ -1,6 +1,6 @@
 # A pool of runners on one machine, running every job's steps natively (docs/native-backend.md).
 #
-#   cp deploy/runner.env.example deploy/runner.env   # then fill it in
+#   install -m 0600 deploy/runner.env.example deploy/runner.env   # then fill it in: it holds a token
 #   docker compose -f deploy/compose.yaml up -d
 #
 # Jobs the native backend cannot run fail at once, saying why, and a machine that cannot run

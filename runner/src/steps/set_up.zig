@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const job_mod = @import("../job.zig");
 const expr = @import("../expr.zig");
+const trust = @import("../trust.zig");
 const config = @import("../config.zig");
 const zig_release = @import("../zig_release.zig");
 const JobLog = @import("JobLog.zig");
@@ -852,8 +853,10 @@ fn namesAny(text: []const u8, words: []const []const u8) bool {
 /// cache, cargo's sources, the tool cache's binaries). It fails closed (#105): it used to give a
 /// separate scope only to a pull request whose head repository was named and was another, so a
 /// same-repository pull request, a `workflow_run` or `issue_comment` a fork triggered, or a fork's
-/// pull request whose repository was deleted all shared `repo`. A fork's pull request stays apart
-/// even on a runner that vouches for pull requests.
+/// pull request whose repository was deleted all shared `repo`. A fork's code stays apart even on a
+/// runner that vouches for its event: an event that can bring in another repository's code
+/// (`trust.headRepositoryPath`) must name the job's own as its head's, and one that names none is
+/// `untrusted`, as `RUNNER_REFUSE_FORKS` refuses it.
 pub fn packageCacheScope(
     arena: Allocator,
     ev: *Evaluator,
@@ -862,12 +865,56 @@ pub fn packageCacheScope(
 ) ![]const u8 {
     if (!trusted) return "untrusted";
     const ctxs = [_]expr.Value.Entry{.{ .key = "github", .value = ev.github }};
-    const head = expr.evalString(
-        arena,
-        "github.event.pull_request.head.repo.full_name",
-        .{ .contexts = &ctxs },
-    ) catch "";
-    return if (head.len > 0 and !std.ascii.eqlIgnoreCase(head, repository)) "untrusted" else "repo";
+    const event_path = trust.headRepositoryPath(ev.job.github.event_name);
+    // A pull request's head is looked at whatever the event is called (a forge's comment on one).
+    const path = event_path orelse trust.headRepositoryPath("pull_request").?;
+    const head = expr.evalString(arena, path, .{ .contexts = &ctxs }) catch "";
+    if (head.len == 0) return if (event_path == null) "repo" else "untrusted";
+    return if (std.ascii.eqlIgnoreCase(head, repository)) "repo" else "untrusted";
+}
+
+test "a job shares the repository's volumes only when the code it runs is the repository's own" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const pr_head = "{\"k\":\"pull_request\",\"v\":{\"t\":2,\"d\":[{\"k\":\"head\",\"v\":" ++
+        "{\"t\":2,\"d\":[{\"k\":\"repo\",\"v\":{\"t\":2,\"d\":[{\"k\":\"full_name\",\"v\":\"HEAD\"}]}}]}}]}}";
+    // A deleted fork's pull request, as GitHub sends it.
+    const pr_gone = "{\"k\":\"pull_request\",\"v\":{\"t\":2,\"d\":[{\"k\":\"head\",\"v\":" ++
+        "{\"t\":2,\"d\":[{\"k\":\"repo\",\"v\":null}]}}]}}";
+    const run_head = "{\"k\":\"workflow_run\",\"v\":{\"t\":2,\"d\":[{\"k\":\"head_repository\",\"v\":" ++
+        "{\"t\":2,\"d\":[{\"k\":\"full_name\",\"v\":\"HEAD\"}]}}]}}";
+    for ([_]struct { event: []const u8, payload: []const u8, head: []const u8 = "", scope: []const u8 }{
+        .{ .event = "push", .payload = "", .scope = "repo" },
+        .{ .event = "merge_group", .payload = "", .scope = "repo" },
+        .{ .event = "pull_request", .payload = pr_head, .head = "O/r", .scope = "repo" },
+        .{ .event = "pull_request", .payload = pr_head, .head = "someone/r", .scope = "untrusted" },
+        .{ .event = "pull_request", .payload = pr_gone, .scope = "untrusted" },
+        .{ .event = "pull_request_target", .payload = "", .scope = "untrusted" },
+        .{ .event = "workflow_run", .payload = run_head, .head = "o/r", .scope = "repo" },
+        .{ .event = "workflow_run", .payload = run_head, .head = "someone/r", .scope = "untrusted" },
+        .{ .event = "workflow_run", .payload = "", .scope = "untrusted" },
+        // An event with no head of its own that carries a fork's pull request.
+        .{ .event = "issue_comment", .payload = pr_head, .head = "someone/r", .scope = "untrusted" },
+    }) |case| {
+        const payload = try std.mem.replaceOwned(u8, arena, case.payload, "HEAD", case.head);
+        const text = try std.fmt.allocPrint(arena, "{{\"github\":{{\"t\":2,\"d\":[" ++
+            "{{\"k\":\"event\",\"v\":{{\"t\":2,\"d\":[{s}]}}}}]}}}}", .{payload});
+        const job: job_mod.Job = .{
+            .plan_id = "p",
+            .job_id = "j",
+            .job_token = "t",
+            .check_run_id = 7,
+            .secrets = &.{},
+            .steps = &.{},
+            .github = .{ .repository = "o/r", .event_name = case.event },
+            .context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}),
+        };
+        var ev = try Evaluator.init(arena, &job);
+        errdefer std.debug.print("{s}: {s}\n", .{ case.event, payload });
+        try std.testing.expectEqualStrings(case.scope, try packageCacheScope(arena, &ev, "o/r", true));
+        try std.testing.expectEqualStrings("untrusted", try packageCacheScope(arena, &ev, "o/r", false));
+    }
 }
 
 // The Zig cache seed (`Options.zig_seeds`): the global cache `zig build --help` leaves on a trivial

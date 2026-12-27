@@ -261,7 +261,9 @@ job shares the repository's `repo` volumes only when the runner vouches for it: 
 gate on `RUNNER_TRUSTED_REFS` and `RUNNER_TRUSTED_EVENTS` lists that name what they trust
 (`trust.vouches`), and it is not a fork's pull request. Every other job gets the `untrusted`
 volumes, including a same-repository pull request, a `workflow_run` or `issue_comment` a fork set
-off, and a fork's pull request whose repository was deleted. A `*` in either list lets every job
+off, and a fork's pull request whose repository was deleted. A runner that vouches for pull requests
+or `workflow_run` still shares `repo` only with those whose event names the repository itself as the
+code's. A `*` in either list lets every job
 through without vouching for any, so all of a pre-prod runner's jobs share the `untrusted` volumes,
 and none can write what prod reads.
 
@@ -417,7 +419,9 @@ sudo zig-runner --check --env-file=/etc/zig-runner.env
 `--env-file=PATH` reads an env file as systemd's `EnvironmentFile=` does (comments, quotes,
 backslashes, no expansion). Its values win over the shell's environment, since the service sees
 only the file and a variable left in a shell must not hide what the file says; flags still win
-over both. Its values are never printed. The file is usually root's alone, mode 0600.
+over both. Its values are never printed. The file is usually root's alone, mode 0600: the check, and
+the runner's start when it is given the file, warn when others can read it
+(`kind=credential_file_readable`).
 
 It writes one line per check, `ok`, `warn`, `fail` or `skip`, its name and what it found, and runs
 every check whatever came before:
@@ -425,6 +429,7 @@ every check whatever came before:
 | check | fails when |
 |---|---|
 | `settings` | (a bad setting stops the check before the rest, with exit 1, as it stops the runner) |
+| `credentials` | never: a `warn` when a user other than its owner can read the `--env-file` or the `GH_APP_PRIVATE_KEY_FILE` |
 | `kernel` | Linux is older than 5.19 |
 | `user` | the runner is not root and `RUNNER_NATIVE_ROOTLESS=1` is not set; rootless is unsafe (`rootless`) |
 | `job-ids` | the jobs' ids (`RUNNER_NATIVE_SUBID_BASE`) overlap a user, a group or a subordinate range |
@@ -1247,8 +1252,11 @@ error: kind=upload_failed job=123 what=job_log name="" detail=NameServerFailure
   lines. What a job's log shows to the user (GitHub's `##[warning]`, an action's `Warning:`) is
   the job's, and stays as GitHub shows it.
 
-`journalctl -u <unit> | grep -E '^(warn|error):'` lists them all; `grep ' kind=zombie_children '`
-finds one kind.
+`journalctl -u <unit> -o cat | grep -E '^(warn|error):'` lists them all (`-o cat` leaves out the
+journal's own date and unit before each line); `grep ' kind=zombie_children '` finds one kind.
+
+Each job starts with a line that says whose it is: `job acquired: 4 steps repo=o/r event=push
+ref=refs/heads/main sha=…`, quoted as above.
 
 ### Reading a leak report
 
