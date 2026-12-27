@@ -33,6 +33,7 @@ const app = @import("github/app.zig");
 const build_version = @import("version.zig");
 const logfmt = @import("logfmt.zig");
 const scale = @import("scale.zig");
+const token_cmd = @import("token_cmd.zig");
 const check = @import("check.zig");
 const env_file = @import("env_file.zig");
 
@@ -183,6 +184,7 @@ comptime {
     _ = @import("regex.zig");
     _ = @import("minisign.zig");
     _ = @import("zig_release.zig");
+    _ = @import("token_cmd.zig");
     _ = @import("matcher.zig");
     _ = @import("fuzz.zig");
     _ = @import("pg.zig");
@@ -232,6 +234,11 @@ pub fn main(process_init: std.process.Init) !u8 {
         var out_w: std.Io.File.Writer = .initStreaming(.stdout(), io, &out_buf);
         defer out_w.interface.flush() catch |e| std.log.debug("scale: stdout: {t}", .{e});
         return scale.main(init, args[2..], &out_w.interface);
+    }
+    // `zig-runner token` (`token_cmd.zig`): a registration token, made with the runner's credentials.
+    if (args.len >= 2 and std.mem.eql(u8, args[1], token_cmd.command)) {
+        defer net_client.deinit();
+        return tokenMain(init, args, err);
     }
     if (try printProvisionIfAsked(io, args)) return @backingInt(Exit.done);
 
@@ -512,6 +519,93 @@ fn readEnvFile(
     });
     try env_file.apply(environ, parsed);
     return null;
+}
+
+/// `zig-runner token` (`token_cmd.zig`, #949): a registration token for the scope, made with the
+/// runner's settings (the environment, or `--env-file`), alone on stdout, or set in the env file
+/// `--write` names. The token is in no line of stderr.
+fn tokenMain(init: std.process.Init, args: []const [:0]const u8, err: *std.Io.Writer) !u8 {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    var out_buf: [1024]u8 = undefined;
+    var out_w: std.Io.File.Writer = .initStreaming(.stdout(), io, &out_buf);
+    const out = &out_w.interface;
+    defer out.flush() catch |e| std.log.debug("token: stdout: {t}", .{e});
+    const opts = token_cmd.parseArgs(args[2..]) catch |e| {
+        try logfmt.line(err, .err, "token", "err={t} detail={f}", .{ e, logfmt.q("see zig-runner token --help") });
+        return @backingInt(Exit.config);
+    };
+    if (opts.help) {
+        try out.writeAll(token_cmd.usage);
+        return @backingInt(Exit.done);
+    }
+    // As the runner reads it: `args[1..]`, the command's name taking the program's place.
+    if (try readEnvFile(arena, io, init.environ_map, args[1..], err)) |code| return code;
+    const github = std.mem.eql(u8, init.environ_map.get("RUNNER_PLATFORM") orelse "github", "github");
+    if (github) if (opts.scope) |s| try init.environ_map.put("GH_SCOPE", token_cmd.githubScope(s));
+    var cfg = Config.load(init.environ_map, &.{"zig-runner"}) catch |e| {
+        try logfmt.line(err, .err, "config", "detail={f}", .{logfmt.q(Config.explain(e) orelse @errorName(e))});
+        return @backingInt(Exit.config);
+    };
+    var failure: token_cmd.Failure = .{};
+    const minted = if (cfg.platform == .github) blk: {
+        if (opts.write != null) {
+            try logfmt.line(err, .err, "token", "setting=--write detail={f}", .{logfmt.q(
+                "the GitHub runner registers its runners with GH_TOKEN or the App and reads no " ++
+                    "registration token: leave out --write, and the token is printed",
+            )});
+            return @backingInt(Exit.config);
+        }
+        var auth: app.Auth = undefined;
+        if (cfg.gh_app) |settings| {
+            auth = app.Auth.init(arena, io, settings, cfg.scope) catch |e| {
+                try logfmt.line(err, .err, "config", "setting=GH_APP_PRIVATE_KEY err={t}", .{e});
+                return @backingInt(Exit.config);
+            };
+            cfg.app_auth = &auth;
+        }
+        break :blk token_cmd.mintGithub(arena, io, &cfg, &failure);
+    } else blk: {
+        const scope = opts.scope orelse if (cfg.forgejo_job_pick.len > 0) cfg.forgejo_job_pick else "";
+        if (!Config.validForgejoJobPick(scope)) {
+            try logfmt.line(err, .err, "token", "setting=--scope value={f} detail={f}", .{ logfmt.q(scope), logfmt.q(
+                "--scope names where the token registers runners: repo:<owner>/<name>, org:<name>, user or admin",
+            ) });
+            return @backingInt(Exit.config);
+        }
+        if (cfg.gitea_api_token.len == 0) {
+            try logfmt.line(err, .err, "token", "missing=RUNNER_GITEA_API_TOKEN detail={f}", .{logfmt.q(
+                "an access token of an owner or admin of the scope makes the registration token " ++
+                    "(docs/GITEA.md, \"Making a registration token\")",
+            )});
+            return @backingInt(Exit.config);
+        }
+        break :blk token_cmd.mintForge(arena, io, &cfg, scope, &failure);
+    };
+    const t = minted catch |e| {
+        try logfmt.line(err, .err, "token", "err={t} http={d} message={f}", .{
+            e, @backingInt(failure.status), logfmt.q(failure.message),
+        });
+        return @backingInt(Exit.github);
+    };
+    if (opts.write) |path| {
+        token_cmd.writeEnvFile(arena, io, path, token_cmd.forge_setting, t.token) catch |e| {
+            try logfmt.line(err, .err, "token", "setting=--write path={f} err={t} detail={f}", .{
+                logfmt.q(path), e,
+                logfmt.q(switch (e) {
+                    error.NotSimple, error.Unchanged => "the file's " ++ token_cmd.forge_setting ++
+                        " line goes on past its line (a backslash or a quote): set it by hand, or leave out --write",
+                    else => "the env file cannot be written",
+                }),
+            });
+            return @backingInt(Exit.config);
+        };
+        try err.print("zig-runner token: {s} set in {s}\n", .{ token_cmd.forge_setting, path });
+        return @backingInt(Exit.done);
+    }
+    try out.print("{s}\n", .{t.token});
+    if (t.expires_at.len > 0) try err.print("zig-runner token: expires at {s}\n", .{t.expires_at});
+    return @backingInt(Exit.done);
 }
 
 /// `--check` (`check.zig`): its lines on stdout; an error of the check's own exits
@@ -904,7 +998,7 @@ fn allSecrets(
     cfg: *const Config,
     pg_cfg: ?pg.Config,
 ) ![]const []const u8 {
-    var secret_buf: [4][]const u8 = undefined;
+    var secret_buf: [Config.secrets_max][]const u8 = undefined;
     var list: std.ArrayList([]const u8) = .empty;
     try list.appendSlice(arena, cfg.secrets(&secret_buf));
     if (pg_cfg) |p| if (p.password.len > 0) try list.append(arena, p.password);

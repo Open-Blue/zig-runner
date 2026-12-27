@@ -106,6 +106,10 @@ pub const Config = struct {
     /// waiting jobs, their repositories and runs, never anything else. The runner's own token is not
     /// one the instance's REST API takes.
     forgejo_peek_token: []const u8 = "",
+    /// A Gitea or Forgejo access token of an owner or admin of a scope, which `zig-runner token`
+    /// makes registration tokens with (`RUNNER_GITEA_API_TOKEN`, `token_cmd.zig`). The runner itself
+    /// never sends it.
+    gitea_api_token: []const u8 = "",
     /// With the job pick, the machines picking from the same instance (`RUNNER_CLUSTER_PEERS`,
     /// `gitea/pick.zig` `Cluster`): `name:mb` or `name`, separated by commas, this machine among
     /// them as `cluster_name`. Empty: the pick knows of no other machine.
@@ -714,6 +718,7 @@ pub const Config = struct {
             c.gitea_fetch_interval_max_secs = try secs(v);
         if (environ.get("RUNNER_FORGEJO_JOB_PICK")) |v| c.forgejo_job_pick = v;
         if (environ.get("RUNNER_FORGEJO_PEEK_TOKEN")) |v| c.forgejo_peek_token = v;
+        if (environ.get("RUNNER_GITEA_API_TOKEN")) |v| c.gitea_api_token = v;
         if (environ.get("RUNNER_CLUSTER_PEERS")) |v| c.cluster_peers = v;
         if (environ.get("RUNNER_CLUSTER_NAME")) |v| c.cluster_name = v;
         if (environ.get("RUNNER_CLUSTER_COLD_DELAY")) |v| c.cluster_cold_delay_secs = try num(u32, v);
@@ -871,6 +876,7 @@ pub const Config = struct {
         else if (eq(key, "gitea-fetch-interval-max")) c.gitea_fetch_interval_max_secs = try secs(val) //
         else if (eq(key, "forgejo-job-pick")) c.forgejo_job_pick = val //
         else if (eq(key, "forgejo-peek-token")) c.forgejo_peek_token = val //
+        else if (eq(key, "gitea-api-token")) c.gitea_api_token = val //
         else if (eq(key, "cluster-peers")) c.cluster_peers = val //
         else if (eq(key, "cluster-name")) c.cluster_name = val //
         else if (eq(key, "cluster-cold-delay")) c.cluster_cold_delay_secs = try num(u32, val) //
@@ -982,8 +988,11 @@ pub const Config = struct {
         return pg.fromEnv(environ);
     }
 
+    /// How many `secrets` there can be.
+    pub const secrets_max = 5;
+
     /// Secrets that must never appear in output (SPEC §9).
-    pub fn secrets(c: *const Config, buf: *[4][]const u8) []const []const u8 {
+    pub fn secrets(c: *const Config, buf: *[secrets_max][]const u8) []const []const u8 {
         buf[0] = c.gh_token;
         var n: usize = 1;
         if (c.database_url) |u| {
@@ -996,6 +1005,10 @@ pub const Config = struct {
         }
         if (c.forgejo_peek_token.len > 0) {
             buf[n] = c.forgejo_peek_token;
+            n += 1;
+        }
+        if (c.gitea_api_token.len > 0) {
+            buf[n] = c.gitea_api_token;
             n += 1;
         }
         return buf[0..n];
@@ -1965,7 +1978,7 @@ test "RUNNER_PLATFORM=gitea needs the instance's address, and no GitHub credenti
     try std.testing.expectEqual(@as(u32, 5), c.gitea_fetch_interval_secs);
     try std.testing.expectEqualStrings("http://127.0.0.1:3300", c.gitea_url);
     // The registration token is redacted wherever the runner writes.
-    var buf: [4][]const u8 = undefined;
+    var buf: [Config.secrets_max][]const u8 = undefined;
     try std.testing.expectEqualStrings("reg-secret", c.secrets(&buf)[1]);
     // Flags override, and GitHub stays the default.
     const flag = [_][:0]const u8{ "runner", "--platform=github", "--token=t", "--scope=o/r" };
@@ -2023,6 +2036,26 @@ test "a missing or malformed GH_SCOPE, or a bad flag, says what is wanted" {
     try std.testing.expect(std.mem.indexOf(u8, why, "no --help") != null);
 }
 
+test "RUNNER_GITEA_API_TOKEN, which zig-runner token makes registration tokens with, is a secret (#949)" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("RUNNER_PLATFORM", "gitea");
+    try env.put("RUNNER_GITEA_URL", "http://127.0.0.1:3300");
+    try env.put("RUNNER_GITEA_REGISTRATION_TOKEN", "reg-secret");
+    try env.put("RUNNER_FORGEJO_PEEK_TOKEN", "peek-secret");
+    try env.put("RUNNER_GITEA_API_TOKEN", "api-secret");
+    try env.put("DATABASE_URL", "postgres://u:p@h/db");
+    const c = try Config.load(&env, &.{"runner"});
+    try std.testing.expectEqualStrings("api-secret", c.gitea_api_token);
+    // Every secret there can be, at once: the buffer holds them all.
+    var buf: [Config.secrets_max][]const u8 = undefined;
+    const secrets = c.secrets(&buf);
+    try std.testing.expectEqual(@as(usize, Config.secrets_max), secrets.len);
+    try std.testing.expectEqualStrings("api-secret", secrets[secrets.len - 1]);
+    const flag = try Config.load(&env, &.{ "runner", "--gitea-api-token=from-flag" });
+    try std.testing.expectEqualStrings("from-flag", flag.gitea_api_token);
+}
+
 test "RUNNER_FORGEJO_JOB_PICK is Forgejo's alone, names a scope, needs a peek token, and the token is a secret (#231)" {
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
@@ -2034,7 +2067,7 @@ test "RUNNER_FORGEJO_JOB_PICK is Forgejo's alone, names a scope, needs a peek to
     try env.put("RUNNER_FORGEJO_PEEK_TOKEN", "peek-secret");
     const c = try Config.load(&env, &.{"runner"});
     try std.testing.expectEqualStrings("repo:zradmin/main", c.forgejo_job_pick);
-    var buf: [4][]const u8 = undefined;
+    var buf: [Config.secrets_max][]const u8 = undefined;
     const secrets = c.secrets(&buf);
     try std.testing.expectEqualStrings("peek-secret", secrets[secrets.len - 1]);
     for ([_][]const u8{ "org:zr", "user", "admin" }) |ok| {
