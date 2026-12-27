@@ -347,6 +347,11 @@ IN
 			tail -n 40 "$out/runner-pick.log" >&2 2>/dev/null || true
 			failed=1
 		fi
+		# A look that fails falls back without failing the run, so it is checked here.
+		if grep -aq "kind=forgejo_job_pick_failed" "$out/runner-pick.log" 2>/dev/null; then
+			echo "forge-live: $forge pick: looking at the waiting jobs failed" >&2
+			failed=1
+		fi
 		grep -aE "forgejo job pick|picked job|forgejo_job_pick" "$out/runner-pick.log" 2>/dev/null || true
 		# The proxy runs here, on the address the runner's container (the host's network) dials.
 		lost_port=$((port + 1))

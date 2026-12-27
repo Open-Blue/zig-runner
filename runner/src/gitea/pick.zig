@@ -81,7 +81,8 @@ pub fn parseWaiting(arena: Allocator, text: []const u8) error{ BadResponse, OutO
         name: []const u8 = "",
         status: []const u8 = "",
     };
-    const jobs = std.json.parseFromSliceLeaky([]const Wire, arena, text, .{
+    // No job at all is `null` (Go's nil slice), not `[]`.
+    const jobs = std.json.parseFromSliceLeaky(?[]const Wire, arena, text, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     }) catch |e| switch (e) {
@@ -89,7 +90,7 @@ pub fn parseWaiting(arena: Allocator, text: []const u8) error{ BadResponse, OutO
         else => return error.BadResponse,
     };
     var out: std.ArrayList(Waiting) = .empty;
-    for (jobs) |j| {
+    for (jobs orelse &.{}) |j| {
         if (!std.mem.eql(u8, j.status, "waiting") or j.handle.len == 0) continue;
         // The gate's pending reservation is kept under it, and 0 means none there.
         const id = std.math.cast(u64, j.id) orelse continue;
@@ -305,6 +306,9 @@ test "only waiting jobs with a handle are candidates, oldest first" {
     try std.testing.expectEqualStrings("h4", got[0].handle);
     try std.testing.expectEqual(@as(u64, 9), got[1].id);
     try std.testing.expectError(error.BadResponse, parseWaiting(a.allocator(), "{\"message\":\"no\"}"));
+    // Forgejo answers no jobs at all with `null`, as forge-live saw.
+    try std.testing.expectEqual(@as(usize, 0), (try parseWaiting(a.allocator(), "null")).len);
+    try std.testing.expectEqual(@as(usize, 0), (try parseWaiting(a.allocator(), "[]")).len);
 }
 
 test "a repository's full name goes into a path only as owner/name" {
