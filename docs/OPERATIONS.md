@@ -1070,8 +1070,11 @@ any runner takes it.
 - The scale set is made, in `RUNNER_GROUP_ID` with the labels in `RUNNER_LABELS`, the first time the
   pool listens; workflows say `runs-on: <name>`.
 
-It needs a GitHub App (`GH_APP_ID`, `GH_APP_PRIVATE_KEY_FILE`): for a repository, Administration
-read and write; for an organization, Self-hosted runners read and write. Its requests show in the
+It uses the credential the runner registers with, `GH_TOKEN` or a GitHub App (`GH_APP_ID`,
+`GH_APP_PRIVATE_KEY_FILE`); no App is needed. For a repository, a fine-grained token or App needs
+Administration read and write (a classic token, `repo`); for an organization, Self-hosted runners
+read and write and Administration read (a classic token, `admin:org`). It has not yet run against
+GitHub with a token alone, only against a test server. Its requests show in the
 `request:` lines like the others, with no token in them. `--dry-run` says
 the scale set it would listen as.
 
