@@ -291,7 +291,12 @@ pub fn main(process_init: std.process.Init) !u8 {
     var stdout: std.Io.File.Writer = .initStreaming(.stdout(), io, &out_buf);
     var console_lock: sink.StdoutSink.Lock = .{ .io = io, .file = &stdout };
     var console: sink.LogSink = .{
-        .stdout = .{ .writer = &stdout.interface, .secrets = secrets, .lock = &console_lock },
+        .stdout = .{
+            .writer = &stdout.interface,
+            .secrets = secrets,
+            .lock = &console_lock,
+            .journal = sink.isJournal(init.environ_map.get("JOURNAL_STREAM"), std.Io.File.stdout().handle),
+        },
     };
     defer console.close();
 

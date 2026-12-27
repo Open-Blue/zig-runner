@@ -1301,6 +1301,13 @@ error: kind=upload_failed job=123 what=job_log name="" detail=NameServerFailure
 
 `journalctl -u <unit> -o cat | grep -E '^(warn|error):'` lists them all (`-o cat` leaves out the
 journal's own date and unit before each line); `grep ' kind=zombie_children '` finds one kind.
+Add `-p info` to search the runner's own lines only. The output of steps is in the same journal, as
+`[job N step M stdout] …`, at the level `debug`, and the runner's lines are at `info`; journald
+applies its rate limit (`RateLimitBurst=` in journald.conf) to each of the two by itself, so a step
+that prints a great deal leaves the runner's lines alone. A journald set to store less than `debug`
+(`MaxLevelStore=`) keeps no step output; the job's own log on the forge has it all the same. Away
+from the journal (a terminal, a container's log) the lines are the same without a level. A long line
+of a step is shown there in pieces of 8 KiB, each with the `[job …]` prefix.
 
 Each job starts with a line that says whose it is: `job acquired: 4 steps repo=o/r event=push
 ref=refs/heads/main sha=…`, quoted as above.
@@ -1326,7 +1333,7 @@ checked and attested as the binaries are), made from the same build as the binar
 tag=v1.2.3 arch=x86_64 # or aarch64
 gh release download "$tag" --repo Open-Blue/zig-runner --pattern "zig-runner-linux-$arch.debug" --pattern SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
-line=$(journalctl -u zig-runner | grep -m 1 'kind=SafeAllocator')
+line=$(journalctl -u zig-runner -p info | grep -m 1 'kind=SafeAllocator')
 base=$(grep -o 'exe_base=0x[0-9a-f]*' <<<"$line" | cut -d= -f2)
 for a in $(grep -o '0x[0-9a-f]* in' <<<"$line" | cut -d' ' -f1); do printf '0x%x\n' $((a - base)); done |
   addr2line -f -i -p -e "zig-runner-linux-$arch.debug" 2>/dev/null

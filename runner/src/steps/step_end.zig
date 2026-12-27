@@ -51,9 +51,9 @@ pub const Figures = struct {
     paused_ms: i64 = 0,
 
     pub fn write(f: Figures, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("step-end: job={d} step={d} name='", .{ f.job, f.step });
-        for (f.name) |c| try w.writeByte(if (c == '\'') '"' else if (c < 0x20 or c == 0x7f) ' ' else c);
-        try w.print("' result={s} wall_ms=", .{f.result});
+        try w.print("step-end: job={d} step={d} name='{f}' result={s} wall_ms=", .{
+            f.job, f.step, logfmt.name(f.name), f.result,
+        });
         try tenths(w, f.wall_ns / 1000);
         try w.writeAll(" cpu_ms=");
         try tenths(w, f.cpu_us);

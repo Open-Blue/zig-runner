@@ -1,5 +1,6 @@
 //! LogSink (SPEC §5.1). The runner must work with `StdoutSink` alone; `PostgresSink` comes with M5.
 const std = @import("std");
+const linux = std.os.linux;
 const redact = @import("redact.zig");
 const pgsink = @import("pgsink.zig");
 
@@ -18,6 +19,11 @@ pub const StdoutSink = struct {
     /// read, unlocked, while another job's thread held it (ThreadSanitizer, whenever two jobs
     /// log at once). A copied pointer is only ever read.
     lock: ?*Lock = null,
+    /// `writer` is systemd's journal (`isJournal`): a step's lines are given to it at `debug`, and
+    /// the runner's own stay at `info`. journald counts each of the two against a rate limit of its
+    /// own, so a step that prints more than the limit loses its own lines there and none of the
+    /// runner's, and `journalctl -p info` shows the runner's alone.
+    journal: bool = false,
 
     /// Held for a whole line. A cancel taken in the console's write stays the writing task's: std's
     /// file writer turns `Canceled` into `WriteFailed` and keeps the `Canceled` in its `err`, which
@@ -93,9 +99,15 @@ pub const StdoutSink = struct {
     ) Error!void {
         const held = Lock.take(s.lock);
         defer held.give();
-        try s.writer.print("[job {d} step {d} {s}] ", .{ job_id, step_number, @tagName(stream) });
-        try redact.writeWith(s.writer, line, s.secrets, s.index);
-        try s.writer.writeByte('\n');
+        var one: ConsoleLine = .init(s.writer, .{
+            // Step 0 is the runner speaking about the job.
+            .debug = s.journal and step_number > 0,
+            .job = job_id,
+            .step = step_number,
+            .stream = stream,
+        });
+        try redact.writeWith(&one.interface, line, s.secrets, s.index);
+        try one.finish();
         // Dev sink: show lines as they arrive so streaming is visible.
         try s.writer.flush();
     }
@@ -105,8 +117,9 @@ pub const StdoutSink = struct {
     pub fn say(s: *StdoutSink, line: []const u8) Error!void {
         const held = Lock.take(s.lock);
         defer held.give();
-        try redact.writeWith(s.writer, line, s.secrets, s.index);
-        try s.writer.writeByte('\n');
+        var one: ConsoleLine = .init(s.writer, null);
+        try redact.writeWith(&one.interface, line, s.secrets, s.index);
+        try one.finish();
         try s.writer.flush();
     }
 
@@ -118,6 +131,126 @@ pub const StdoutSink = struct {
 
     pub fn close(s: *StdoutSink) void {
         s.flush() catch {};
+    }
+};
+
+/// Whether `fd` is the journal's own stream, as systemd says in `JOURNAL_STREAM` ("device:inode").
+/// The variable is inherited, so by itself it does not say where this process's output goes.
+pub fn isJournal(journal_stream: ?[]const u8, fd: linux.fd_t) bool {
+    const said = journal_stream orelse return false;
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &st)) != .SUCCESS) return false;
+    const colon = std.mem.indexOfScalar(u8, said, ':') orelse return false;
+    const dev = std.fmt.parseInt(u64, said[0..colon], 10) catch return false;
+    const ino = std.fmt.parseInt(u64, said[colon + 1 ..], 10) catch return false;
+    return ino == st.ino and dev == deviceNumber(st.dev_major, st.dev_minor);
+}
+
+/// `st_dev` as the C library and systemd write it, from its two halves.
+fn deviceNumber(major: u64, minor: u64) u64 {
+    return (minor & 0xff) | (major & 0xfff) << 8 | (minor & ~@as(u64, 0xff)) << 12 | (major & ~@as(u64, 0xfff)) << 32;
+}
+
+/// One logged line as the console shows it (the job's own log keeps it as it was). A step's line is
+/// written in pieces of at most `max_piece` bytes, each with the line's prefix: journald and
+/// container engines start a new record at a length of their own (48 KiB and 16 KiB by default),
+/// at a newline and, for journald, at a NUL, and a record with no prefix would not say whose it is.
+/// The runner's own line has no prefix and stays one line. A carriage return inside a line is shown
+/// as a space, and one at its end is left out.
+const ConsoleLine = struct {
+    interface: std.Io.Writer,
+    out: *std.Io.Writer,
+    /// Null for the runner's own line.
+    from: ?From,
+    /// Bytes of text in the piece under way.
+    len: usize = 0,
+    begun: bool = false,
+    returns: bool = false,
+
+    const max_piece = 8 * 1024;
+    const From = struct { debug: bool, job: u64, step: u32, stream: Stream };
+
+    fn init(out: *std.Io.Writer, from: ?From) ConsoleLine {
+        return .{
+            .interface = .{ .vtable = &.{ .drain = drain }, .buffer = &.{}, .end = 0 },
+            .out = out,
+            .from = from,
+        };
+    }
+
+    /// Ends the line. A line of no text is still a line.
+    fn finish(l: *ConsoleLine) Error!void {
+        try l.begin();
+        try l.out.writeByte('\n');
+    }
+
+    fn begin(l: *ConsoleLine) Error!void {
+        if (l.begun) return;
+        l.begun = true;
+        const f = l.from orelse return;
+        // journald takes a leading `<7>` as the record's level (sd-daemon(3)) and leaves it out.
+        if (f.debug) try l.out.writeAll("<7>");
+        try l.out.print("[job {d} step {d} {s}] ", .{ f.job, f.step, @tagName(f.stream) });
+    }
+
+    fn nextPiece(l: *ConsoleLine) Error!void {
+        try l.finish();
+        l.begun = false;
+        l.len = 0;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const l: *ConsoleLine = @fieldParentPtr("interface", w);
+        var n: usize = 0;
+        for (data, 1..) |bytes, i| {
+            for (0..if (i == data.len) splat else 1) |_| {
+                l.text(bytes) catch return error.WriteFailed;
+                n += bytes.len;
+            }
+        }
+        return n;
+    }
+
+    fn text(l: *ConsoleLine, bytes: []const u8) Error!void {
+        var rest = bytes;
+        while (rest.len > 0) {
+            const plain = std.mem.indexOfAny(u8, rest, "\n\r\x00") orelse rest.len;
+            if (plain > 0) try l.plainText(rest[0..plain]);
+            if (plain == rest.len) return;
+            if (rest[plain] == '\r') {
+                l.returns = true;
+            } else if (l.from == null) {
+                try l.plainText(" ");
+            } else {
+                l.returns = false;
+                try l.nextPiece();
+            }
+            rest = rest[plain + 1 ..];
+        }
+    }
+
+    fn plainText(l: *ConsoleLine, bytes: []const u8) Error!void {
+        try l.begin();
+        if (l.returns) {
+            l.returns = false;
+            try l.out.writeByte(' ');
+            l.len += 1;
+        }
+        if (l.from == null) return l.out.writeAll(bytes);
+        var rest = bytes;
+        while (l.len + rest.len > max_piece) {
+            var at = max_piece -| l.len;
+            // Not inside a character: up to three more bytes finish it.
+            while (at < rest.len and rest[at] & 0xc0 == 0x80 and l.len + at < max_piece + 3) at += 1;
+            try l.out.writeAll(rest[0..at]);
+            rest = rest[at..];
+            l.len += at;
+            if (rest.len == 0) return;
+            try l.nextPiece();
+            try l.begin();
+        }
+        try l.out.writeAll(rest);
+        l.len += rest.len;
     }
 };
 
@@ -584,6 +717,76 @@ test "the runner's own lines carry no step prefix; a step's output does" {
     );
     // Nor is it part of the job's log.
     try std.testing.expectEqual(@as(usize, 1), job.collect.lines.items.len);
+}
+
+test "every line the console shows of a step's output says whose it is" {
+    const gpa = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var console: LogSink = .{ .stdout = .{ .writer = &out.writer, .secrets = &.{"s3cret"} } };
+    const prefix = "[job 7 step 2 stdout] ";
+
+    // Longer than a record of the journal or a container engine, a character across a cut, and a
+    // secret where a cut would be.
+    const long = try gpa.alloc(u8, 100 * 1024);
+    defer gpa.free(long);
+    @memset(long, 'x');
+    const cut = ConsoleLine.max_piece;
+    @memcpy(long[cut - 1 ..][0.."\u{20ac}".len], "\u{20ac}");
+    @memcpy(long[2 * cut - 1 ..][0..6], "s3cret");
+    try console.append(7, 2, .stdout, long);
+    var shown: std.ArrayList(u8) = .empty;
+    defer shown.deinit(gpa);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out.written(), "\n"), '\n');
+    while (lines.next()) |l| {
+        try std.testing.expectStringStartsWith(l, prefix);
+        try std.testing.expect(l.len < 16 * 1024);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(l));
+        try shown.appendSlice(gpa, l[prefix.len..]);
+    }
+    const want = try std.mem.replaceOwned(u8, gpa, long, "s3cret", "***");
+    defer gpa.free(want);
+    try std.testing.expectEqualStrings(want, shown.items);
+
+    out.clearRetainingCapacity();
+    try console.append(7, 2, .stdout, "a\nb\x00c");
+    try console.append(7, 2, .stdout, "10%\r20%\r");
+    try console.append(7, 2, .stdout, "");
+    try console.say("the runner's\nown\r\x00line");
+    try std.testing.expectEqualStrings(prefix ++ "a\n" ++ prefix ++ "b\n" ++ prefix ++ "c\n" ++
+        prefix ++ "10% 20%\n" ++ prefix ++ "\n" ++ "the runner's own  line\n", out.written());
+}
+
+test "the journal is given a step's lines at debug and the runner's own at its default level" {
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var console: LogSink = .{ .stdout = .{ .writer = &w, .journal = true } };
+    try console.say("listening for jobs");
+    try console.append(7, 0, .stdout, "job acquired");
+    try console.append(7, 1, .stderr, "a\nb");
+    try std.testing.expectEqualStrings("listening for jobs\n[job 7 step 0 stdout] job acquired\n" ++
+        "<7>[job 7 step 1 stderr] a\n<7>[job 7 step 1 stderr] b\n", w.buffered());
+}
+
+test "output is the journal's when JOURNAL_STREAM names the descriptor's own file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "out", .{});
+    defer file.close(std.testing.io);
+    var st: linux.Statx = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(
+        linux.statx(file.handle, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &st),
+    ));
+    const dev = deviceNumber(st.dev_major, st.dev_minor);
+    var buf: [64]u8 = undefined;
+    try std.testing.expect(isJournal(try std.fmt.bufPrint(&buf, "{d}:{d}", .{ dev, st.ino }), file.handle));
+    try std.testing.expect(!isJournal(try std.fmt.bufPrint(&buf, "{d}:{d}", .{ dev, st.ino + 1 }), file.handle));
+    try std.testing.expect(!isJournal(try std.fmt.bufPrint(&buf, "{d}:{d}", .{ dev + 1, st.ino }), file.handle));
+    try std.testing.expect(!isJournal(null, file.handle));
+    try std.testing.expect(!isJournal("nonsense", file.handle));
+    // sda1's, and one whose minor is over a byte, as stat(1) prints them.
+    try std.testing.expectEqual(@as(u64, 0x801), deviceNumber(8, 1));
+    try std.testing.expectEqual(@as(u64, 0x100802), deviceNumber(8, 0x102));
 }
 
 test "collect sink forwards, redacts and timestamps" {

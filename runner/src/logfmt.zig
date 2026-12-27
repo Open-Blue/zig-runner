@@ -61,6 +61,21 @@ pub fn q(s: []const u8) Value {
     return .{ .s = s };
 }
 
+/// A name for `'{f}'`, in the lines with formats of their own: a control character is shown as a
+/// space and a `'` as a `"`, so the line is one line and the name ends at its quote.
+pub const Name = struct {
+    s: []const u8,
+
+    pub fn format(n: Name, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (n.s) |c| try w.writeByte(if (c == '\'') '"' else if (c < 0x20 or c == 0x7f) ' ' else c);
+    }
+};
+
+/// `'{f}'` with `name(text)`: the name as above.
+pub fn name(s: []const u8) Name {
+    return .{ .s = s };
+}
+
 fn joined(comptime kind: []const u8, comptime fmt: []const u8) []const u8 {
     return "kind=" ++ kind ++ if (fmt.len == 0) "" else " " ++ fmt;
 }
@@ -283,4 +298,11 @@ test "the executable's base is where its program headers are, less their address
     try std.testing.expect(base % std.heap.pageSize() == 0);
     // This function's code is in the executable, above where it was loaded.
     try std.testing.expect(@intFromPtr(&exeBase) > base);
+}
+
+test "a name in a line of its own format keeps the line one line" {
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("job-end: job=1 name='{f}' rss=1", .{name("it's\na \x1b[1mjob")});
+    try std.testing.expectEqualStrings("job-end: job=1 name='it\"s a  [1mjob' rss=1", w.buffered());
 }
