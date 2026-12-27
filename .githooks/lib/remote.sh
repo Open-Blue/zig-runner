@@ -25,23 +25,25 @@ remote_quote() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
 # remote_check SHA CHANGED_FILE HOOKS_DIR: the pre-push checks of SHA on $ZR_HOOKS_REMOTE, with
 # HOOKS_DIR/lib/remote-checks.sh as the far side; their status.
 remote_check() {
-	local sha=$1 changed=$2 hooks=$3 url base bundle script args ssh status
+	local sha=$1 changed=$2 hooks=$3 url base bundle ref script args ssh status
 	url=$(git remote get-url origin 2>/dev/null) || fail "ZR_HOOKS_REMOTE: this clone has no remote named origin to tell the host where to fetch main"
 	case $url in
 	git@github.com:*) url=https://github.com/${url#git@github.com:} ;;
 	esac
 	base=$(git merge-base "$sha" origin/main 2>/dev/null || echo "")
 	bundle=$(mktemp -t zr-hooks-push.XXXXXX)
-	git update-ref refs/zr-hooks/push "$sha"
+	# A ref of this push's own: worktrees share the clone's refs, and two may be pushed at once.
+	ref=refs/zr-hooks/$sha.$$
+	git update-ref "$ref" "$sha"
 	# What main does not hold; the whole history only when the commit is main's already (a bundle
 	# must carry something) or there is no main to leave out.
 	if [[ -n $base && $base != "$sha" ]]; then
-		git bundle create -q "$bundle" refs/zr-hooks/push "^$base" 2>/dev/null
+		git bundle create -q "$bundle" "$ref" "^$base" 2>/dev/null
 	else
-		git bundle create -q "$bundle" refs/zr-hooks/push 2>/dev/null
+		git bundle create -q "$bundle" "$ref" 2>/dev/null
 	fi
 	status=$?
-	git update-ref -d refs/zr-hooks/push
+	git update-ref -d "$ref"
 	((status == 0)) || {
 		rm -f "$bundle"
 		fail "ZR_HOOKS_REMOTE: could not bundle ${sha:0:8}"

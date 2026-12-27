@@ -44,12 +44,15 @@ if [[ ! -d $dir/.git ]]; then
 fi
 # The bundle's prerequisites are commits of main: fetched first, then the bundle on top.
 git -C "$dir" fetch -q origin main || exit 2
-git -C "$dir" fetch -q "$work/push.bundle" "refs/zr-hooks/push" || {
-	echo "remote-checks.sh: the bundle did not apply in $dir (is main there behind the push's base?)" >&2
+# The commit is asked of the bundle by its hash, not read from FETCH_HEAD, which every push to this
+# clone shares.
+read -r held ref < <(git -C "$dir" bundle list-heads "$work/push.bundle")
+[[ $held == "$sha" ]] || {
+	echo "remote-checks.sh: the bundle holds ${held:-no commit}, not $sha" >&2
 	exit 2
 }
-[[ $(git -C "$dir" rev-parse FETCH_HEAD) == "$sha" ]] || {
-	echo "remote-checks.sh: the bundle holds $(git -C "$dir" rev-parse FETCH_HEAD), not $sha" >&2
+git -C "$dir" fetch -q --no-write-fetch-head "$work/push.bundle" "$ref" || {
+	echo "remote-checks.sh: the bundle did not apply in $dir (is main there behind the push's base?)" >&2
 	exit 2
 }
 git -C "$dir" worktree add --detach --quiet "$tree" "$sha" || exit 2
