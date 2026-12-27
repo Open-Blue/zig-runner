@@ -52,6 +52,7 @@ const registry = @import("oci/registry.zig");
 const buildkit = @import("buildkit.zig");
 const api_buildx = @import("api_buildx.zig");
 const api_binfmt = @import("api_binfmt.zig");
+const stepbind = @import("stepbind.zig");
 const oci_push = @import("oci/push.zig");
 const h2 = @import("../h2.zig");
 const Sha256 = @import("../sha256.zig").Sha256;
@@ -288,6 +289,10 @@ pub const Runner = struct {
     pushFn: *const fn (ptr: *anyopaque, a: Allocator, req: PushRequest) anyerror!Pushed,
     /// `req.image` as an OCI image layout (`oci/push.zig`), or why not.
     layoutFn: *const fn (ptr: *anyopaque, a: Allocator, req: LayoutRequest) anyerror!Laid,
+    /// A bind mount's source as process `pid` of the job sees it (the API socket's peer, the step
+    /// that asked): a detached mount for the container (`stepbind.clone`), the caller's to close,
+    /// or Docker's refusal. Null: bind mounts are 501.
+    bindFn: ?*const fn (ptr: *anyopaque, a: Allocator, pid: linux.pid_t, bind: docker_containers.Bind) anyerror!stepbind.Clone = null,
 };
 
 pub const Config = struct {
@@ -2999,10 +3004,20 @@ fn serveCreate(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, query: []
         };
         return finishWith(s, fd, a, req, answer, false);
     };
-    finishWith(s, fd, a, req, answerOrOom(a, createContainer(a, s, query, body.written())), true);
+    finishWith(s, fd, a, req, answerOrOom(a, createContainer(a, s, query, body.written(), peerPid(fd))), true);
 }
 
-fn createContainer(a: Allocator, s: *Server, query: []const u8, body: []const u8) !Answer {
+/// The process on the other end of the API's connection `fd`, as the kernel says when it
+/// connected (`SO_PEERCRED`); null when it cannot say.
+fn peerPid(fd: linux.fd_t) ?linux.pid_t {
+    const Ucred = extern struct { pid: linux.pid_t, uid: linux.uid_t, gid: linux.gid_t };
+    var cred: Ucred = undefined;
+    var len: linux.socklen_t = @sizeOf(Ucred);
+    if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&cred), &len)) != .SUCCESS) return null;
+    return if (cred.pid > 0) cred.pid else null;
+}
+
+fn createContainer(a: Allocator, s: *Server, query: []const u8, body: []const u8, peer: ?linux.pid_t) !Answer {
     // buildx's builder and its GPU probe: recorded, never run (stage 5b).
     const asked = if (try queryParam(a, query, "name")) |n| (if (n.len > 0) n else null) else null;
     switch (try api_buildx.classify(a, asked, body)) {
@@ -3054,6 +3069,24 @@ fn createContainer(a: Allocator, s: *Server, query: []const u8, body: []const u8
     const id = t.newId();
     var cfg = try docker_containers.configFor(a, req, named.image, id[0..12]);
     cfg.binfmt = binfmt;
+    // The binds' sources, from the step that asked: closed here unless the container takes them.
+    var trees: std.ArrayList(stepbind.Tree) = .empty;
+    defer for (trees.items) |tree| tree.close();
+    if (req.binds.len > 0) {
+        const runner = s.cfg.runner orelse return failure(a, 501, "not supported by zig-runner yet: bind mounts " ++
+            "where the job's containers are not run");
+        const bind = runner.bindFn orelse return failure(a, 501, "not supported by zig-runner yet: bind mounts " ++
+            "where the job's containers are not run");
+        const pid = peer orelse return failure(a, 500, "the bind mount's asker is not known: the API's peer has no process");
+        for (req.binds) |b| switch (try bind(runner.ptr, a, pid, b)) {
+            .tree => |tree| {
+                errdefer tree.close();
+                try trees.append(a, tree);
+            },
+            .refused => |why| return failure(a, why.status, why.message),
+        };
+        cfg.trees = trees.items;
+    }
     const c = t.create(cfg, name, id, wallMs()) catch |e| return switch (e) {
         error.NameInUse => blk: {
             const other = t.find(name.?) catch break :blk failure(a, 409, "the container name is already in use");
@@ -3069,8 +3102,10 @@ fn createContainer(a: Allocator, s: *Server, query: []const u8, body: []const u8
         error.OutOfMemory => error.OutOfMemory,
         else => failure(a, 500, try std.fmt.allocPrint(a, "the container could not be made: {t}", .{e})),
     };
+    // The container's now: closed when it goes (`Table.free`).
+    trees.clearRetainingCapacity();
     t.release(c);
-    return .{ .status = 201, .body = try jsonLine(a, .{ .Id = &id, .Warnings = &[_][]const u8{} }) };
+    return .{ .status = 201, .body = try jsonLine(a, .{ .Id = &id, .Warnings = req.warnings }) };
 }
 
 fn platformOk(p: []const u8) bool {

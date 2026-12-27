@@ -32,6 +32,7 @@ const docker_images = @import("docker_images.zig");
 const api_binfmt = @import("api_binfmt.zig");
 const container_options = @import("container_options.zig");
 const Store = @import("Store.zig");
+const stepbind = @import("stepbind.zig");
 
 /// The most containers a job keeps at once, running or not: one more is refused until some are
 /// removed.
@@ -99,6 +100,23 @@ pub const Config = struct {
     /// `-p`, each binding as given. One under another number is relayed while the container runs
     /// (`Port.relayed`, `api_run.zig`); one as itself is the container's own port already.
     ports: []const Port = &.{},
+    /// `-v SRC:DST` and `--mount type=bind`, as asked.
+    binds: []const Bind = &.{},
+    /// Each bind's source, as the step that made the container saw it: a detached mount and the
+    /// step's namespaces (`stepbind.clone`), one per bind, the container's own, closed when it
+    /// goes (`Table.free`).
+    trees: []const stepbind.Tree = &.{},
+};
+
+/// A bind mount of the calling step's `src` at the container's `dst`: what the container writes
+/// there the step sees, and the other way round.
+pub const Bind = struct {
+    /// Absolute and clean: as the step sees it.
+    src: []const u8,
+    dst: []const u8,
+    read_only: bool = false,
+    /// `-v`'s: a missing source is made, a directory. `--mount` refuses one, as Docker's does.
+    make: bool = false,
 };
 
 /// One `-p` binding: `host` on the job's network reaches the container's `container`.
@@ -157,6 +175,9 @@ pub const Container = struct {
     control: ?Control = null,
     /// Out of the table: a `docker rm`, or `--rm` once it ended. Found by nothing.
     removed: bool = false,
+    /// Its binds' own mounts went to a start (`api_run.zig`, a kernel that clones no detached
+    /// mount): another start has none. Only a start, one at a time, uses it.
+    binds_moved: bool = false,
     refs: u32 = 1,
 
     pub fn shortId(c: *const Container) []const u8 {
@@ -344,6 +365,7 @@ pub const Table = struct {
 
     fn free(t: *Table, c: *Container) void {
         if (c.log_fd >= 0) _ = linux.close(c.log_fd);
+        for (c.config.trees) |tree| tree.close();
         c.arena.deinit();
         t.gpa.destroy(c);
     }
@@ -721,6 +743,12 @@ fn copyConfig(a: Allocator, cfg: Config) !Config {
             else => b,
         } else null,
         .ports = try a.dupe(Port, cfg.ports),
+        .binds = binds: {
+            const out = try a.alloc(Bind, cfg.binds.len);
+            for (cfg.binds, out) |b, *o| o.* = .{ .src = try a.dupe(u8, b.src), .dst = try a.dupe(u8, b.dst), .read_only = b.read_only, .make = b.make };
+            break :binds out;
+        },
+        .trees = try a.dupe(stepbind.Tree, cfg.trees),
     };
 }
 
@@ -755,6 +783,10 @@ pub const Request = struct {
     tty: bool = false,
     rows: u16 = 0,
     cols: u16 = 0,
+    /// `HostConfig.Binds` (`-v`) and `HostConfig.Mounts`' binds (`--mount type=bind`).
+    binds: []const Bind = &.{},
+    /// Docker's `Warnings`: what was asked for and is taken as Docker on this host would.
+    warnings: []const []const u8 = &.{},
 };
 
 pub const Parsed = union(enum) {
@@ -827,7 +859,9 @@ pub fn parseCreate(a: Allocator, body: []const u8) !Parsed {
         } else if (eql(key, "OpenStdin") or eql(key, "AttachStdin") or eql(key, "StdinOnce")) {
             if (!isZero(v)) return try notYet(a, "a container's stdin (docker run -i)");
         } else if (eql(key, "Volumes")) {
-            if (!isZero(v)) return try notYet(a, "volumes (docker run -v); they come with stage 4");
+            // The CLI puts only anonymous volumes here (`-v /path`); a bind's target it leaves out.
+            if (!isZero(v)) return try notYet(a, "anonymous volumes (docker run -v /path); a bind mount " ++
+                "(docker run -v /src:/path) is served");
         } else if (eql(key, "Healthcheck")) {
             if (!isZero(v)) return try notYet(a, "a container's health check (--health-cmd)");
         } else if (eql(key, "HostConfig")) {
@@ -845,6 +879,7 @@ pub fn parseCreate(a: Allocator, body: []const u8) !Parsed {
         }
     }
     if (req.image.len == 0) return refuse(400, "the container's config names no Image");
+    if (try checkBinds(a, req.binds)) |why| return why;
     return .{ .ok = req };
 }
 
@@ -909,9 +944,13 @@ fn hostConfig(a: Allocator, obj: std.json.ObjectMap, req: *Request) !?Parsed {
             if (!isZero(v)) return refuse(400, "the host's devices are not given to a container");
         } else if (eql(key, "CgroupParent") or eql(key, "Cgroup")) {
             if (!isZero(v)) return refuse(400, "a container's cgroup is the job's");
-        } else if (eql(key, "Binds") or eql(key, "Mounts") or eql(key, "VolumesFrom") or eql(key, "VolumeDriver")) {
-            if (!isZero(v)) return try notYet(a, "bind mounts and volumes (docker run -v, --mount, --volumes-from); " ++
-                "a container has only its image's files, and volumes come with stage 4");
+        } else if (eql(key, "Binds")) {
+            if (try bindsOf(a, v, req)) |why| return why;
+        } else if (eql(key, "Mounts")) {
+            if (try mountsOf(a, v, req)) |why| return why;
+        } else if (eql(key, "VolumesFrom") or eql(key, "VolumeDriver")) {
+            if (!isZero(v)) return try notYet(a, "volumes (--volumes-from, --volume-driver); bind mounts " ++
+                "(docker run -v /src:/path, --mount type=bind) are served");
         } else if (eql(key, "SecurityOpt")) {
             if (v == .null) continue;
             if (v != .array) return refuse(400, "the container's SecurityOpt is not a list of strings");
@@ -973,6 +1012,189 @@ fn portBindings(a: Allocator, v: std.json.Value, out: *[]const Port) !?Parsed {
         }
     }
     out.* = ports.items;
+    return null;
+}
+
+/// `HostConfig.Binds`, Docker's `SRC:DST[:OPTIONS]`, each as Docker's Linux parser takes it
+/// (`volume/mounts/linux_parser.go`): SRC absolute (a name is a named volume), DST absolute and not
+/// `/`, OPTIONS a comma list of `ro`, `rw`, `z`, `Z`, a propagation, `nocopy` and the consistency
+/// modes Docker takes and does nothing with on Linux.
+fn bindsOf(a: Allocator, v: std.json.Value, req: *Request) !?Parsed {
+    if (v == .null) return null;
+    if (v != .array) return refuse(400, "the container's Binds is not a list of strings");
+    var binds: std.ArrayList(Bind) = .empty;
+    var warnings: std.ArrayList([]const u8) = .empty;
+    for (v.array.items) |item| {
+        const spec = stringOf(item) orelse return refuse(400, "the container's Binds is not a list of strings");
+        var parts: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, spec, ':');
+        while (it.next()) |p| try parts.append(a, p);
+        if (parts.items.len < 2 or parts.items.len > 3 or parts.items[0].len == 0 or parts.items[1].len == 0)
+            return refuse(400, try std.fmt.allocPrint(a, "invalid volume specification: '{s}'", .{try clean(a, spec)}));
+        const src = parts.items[0];
+        if (src[0] != '/') return try notYet(a, try std.fmt.allocPrint(a, "named volumes (docker run -v {s}:...); " ++
+            "a bind mount of an absolute path (docker run -v /src:/path) is served", .{try clean(a, src)}));
+        var b: Bind = .{ .src = try cleanPath(a, src), .dst = "", .make = true };
+        b.dst = switch (try targetOf(a, parts.items[1])) {
+            .ok => |t| t,
+            .refused => |why| return refuse(400, try std.fmt.allocPrint(a, "invalid volume specification: '{s}': {s}", .{ try clean(a, spec), why })),
+        };
+        if (parts.items.len == 3) {
+            var opts = std.mem.splitScalar(u8, parts.items[2], ',');
+            var rw_seen = false;
+            while (opts.next()) |opt| {
+                if (eql(opt, "ro") or eql(opt, "rw")) {
+                    if (rw_seen) return refuse(400, try std.fmt.allocPrint(a, "invalid mode: {s}", .{try clean(a, parts.items[2])}));
+                    rw_seen = true;
+                    b.read_only = eql(opt, "ro");
+                } else if (eql(opt, "z") or eql(opt, "Z")) {
+                    try warnings.append(a, try std.fmt.allocPrint(a, "the SELinux relabel '{s}' of the bind mount at {s} " ++
+                        "is ignored: zig-runner's sandboxes have no SELinux labels, as Docker on a host without SELinux", .{ opt, b.dst }));
+                } else if (eql(opt, "private") or eql(opt, "rprivate")) {
+                    // What a bind is here, as Docker's is by default.
+                } else if (eql(opt, "shared") or eql(opt, "rshared") or eql(opt, "slave") or eql(opt, "rslave")) {
+                    return try notYet(a, try std.fmt.allocPrint(a, "the mount propagation {s} (docker run -v ...:{s}); a bind " ++
+                        "mount is private, as Docker's is by default", .{ opt, opt }));
+                } else if (eql(opt, "consistent") or eql(opt, "cached") or eql(opt, "delegated")) {
+                    // Docker for Mac's; Docker on Linux takes them and does nothing.
+                } else {
+                    // `nocopy` among them: a volume's, never a bind's.
+                    return refuse(400, try std.fmt.allocPrint(a, "invalid mode: {s}", .{try clean(a, parts.items[2])}));
+                }
+            }
+        }
+        try binds.append(a, b);
+    }
+    req.binds = try std.mem.concat(a, Bind, &.{ req.binds, binds.items });
+    req.warnings = try std.mem.concat(a, []const u8, &.{ req.warnings, warnings.items });
+    return null;
+}
+
+/// `HostConfig.Mounts`: a `type=bind` one is served; a missing source is refused, as Docker's
+/// `--mount` refuses one.
+fn mountsOf(a: Allocator, v: std.json.Value, req: *Request) !?Parsed {
+    if (v == .null) return null;
+    if (v != .array) return refuse(400, "the container's Mounts is not a list");
+    var binds: std.ArrayList(Bind) = .empty;
+    for (v.array.items) |m| {
+        if (m != .object) return refuse(400, "a mount is not an object");
+        var kind: []const u8 = "";
+        var src: []const u8 = "";
+        var dst: []const u8 = "";
+        var read_only = false;
+        var it = m.object.iterator();
+        while (it.next()) |kv| {
+            const key = kv.key_ptr.*;
+            const val = kv.value_ptr.*;
+            if (eql(key, "Type")) {
+                kind = stringOf(val) orelse return refuse(400, "a mount's Type is not a string");
+            } else if (eql(key, "Source")) {
+                src = stringOf(val) orelse return refuse(400, "a mount's Source is not a string");
+            } else if (eql(key, "Target")) {
+                dst = stringOf(val) orelse return refuse(400, "a mount's Target is not a string");
+            } else if (eql(key, "ReadOnly")) {
+                if (val == .bool) read_only = val.bool else if (val != .null) return refuse(400, "a mount's ReadOnly is not a boolean");
+            } else if (eql(key, "Consistency")) {
+                // Docker for Mac's; nothing on Linux.
+            } else if (eql(key, "BindOptions")) {
+                if (try bindOptions(a, val)) |why| return why;
+            } else if (!isZero(val)) {
+                return try notYet(a, try std.fmt.allocPrint(a, "the mount option {s}", .{try clean(a, key)}));
+            }
+        }
+        if (!eql(kind, "bind")) return try notYet(a, try std.fmt.allocPrint(a, "mounts of type {s} (--mount type={s}); " ++
+            "a bind mount (--mount type=bind) is served", .{ try clean(a, kind), try clean(a, kind) }));
+        if (src.len == 0) return refuse(400, "invalid mount config for type \"bind\": field Source must not be empty");
+        if (dst.len == 0) return refuse(400, "invalid mount config for type \"bind\": field Target must not be empty");
+        if (src[0] != '/') return refuse(400, try std.fmt.allocPrint(a, "invalid mount config for type \"bind\": invalid " ++
+            "mount path: '{s}' mount path must be absolute", .{try clean(a, src)}));
+        const at = switch (try targetOf(a, dst)) {
+            .ok => |t| t,
+            .refused => |why| return refuse(400, why),
+        };
+        try binds.append(a, .{ .src = try cleanPath(a, src), .dst = at, .read_only = read_only });
+    }
+    req.binds = try std.mem.concat(a, Bind, &.{ req.binds, binds.items });
+    return null;
+}
+
+/// A `--mount`'s `BindOptions`: a private, recursive bind is what one is here.
+fn bindOptions(a: Allocator, v: std.json.Value) !?Parsed {
+    if (v == .null) return null;
+    if (v != .object) return refuse(400, "a mount's BindOptions is not an object");
+    var it = v.object.iterator();
+    while (it.next()) |kv| {
+        const key = kv.key_ptr.*;
+        const val = kv.value_ptr.*;
+        if (eql(key, "Propagation")) {
+            const p = stringOf(val) orelse "";
+            if (p.len > 0 and !eql(p, "private") and !eql(p, "rprivate"))
+                return try notYet(a, try std.fmt.allocPrint(a, "the mount propagation {s} (--mount bind-propagation); a " ++
+                    "bind mount is private, as Docker's is by default", .{try clean(a, p)}));
+        } else if (eql(key, "ReadOnlyForceRecursive")) {
+            // What `readonly` is here: every mount below the source read-only too.
+        } else if (!isZero(val)) {
+            return try notYet(a, try std.fmt.allocPrint(a, "the bind option {s} (--mount bind-...); a bind mount " ++
+                "is recursive, read-only throughout when asked to be", .{try clean(a, key)}));
+        }
+    }
+    return null;
+}
+
+/// A bind's target, clean, or Docker's reason to refuse it.
+fn targetOf(a: Allocator, dst: []const u8) !union(enum) { ok: []const u8, refused: []const u8 } {
+    if (dst[0] != '/') return .{ .refused = try std.fmt.allocPrint(a, "invalid mount config for type \"bind\": " ++
+        "invalid mount path: '{s}' mount path must be absolute", .{try clean(a, dst)}) };
+    const at = try cleanPath(a, dst);
+    if (at.len == 1) return .{ .refused = "invalid mount config for type \"bind\": invalid specification: " ++
+        "destination can't be '/'" };
+    return .{ .ok = at };
+}
+
+/// `path` (absolute) as Go's `filepath.Clean` makes it, as Docker's parser does: no empty or `.`
+/// part, and each `..` taken back lexically, never above `/`.
+fn cleanPath(a: Allocator, path: []const u8) ![]const u8 {
+    std.debug.assert(path.len > 0 and path[0] == '/');
+    var parts: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |p| {
+        if (eql(p, ".")) continue;
+        if (eql(p, "..")) {
+            _ = parts.pop();
+            continue;
+        }
+        try parts.append(a, p);
+    }
+    if (parts.items.len == 0) return "/";
+    var out: std.ArrayList(u8) = .empty;
+    for (parts.items) |p| {
+        try out.append(a, '/');
+        try out.appendSlice(a, p);
+    }
+    return out.items;
+}
+
+/// The binds together, as Docker's create checks them, and what the sandbox may not have: two at
+/// one target, a target the sandbox mounts itself (`/proc`, `/sys`, `/dev`, and the files it
+/// puts in `/etc`) or one inside another bind's, a source in the step's `/proc`, `/sys` or `/dev`.
+fn checkBinds(a: Allocator, binds: []const Bind) !?Parsed {
+    for (binds, 0..) |b, i| {
+        for (binds[0..i]) |o| {
+            if (eql(o.dst, b.dst)) return refuse(400, try std.fmt.allocPrint(a, "Duplicate mount point: {s}", .{b.dst}));
+            if (container_options.under(b.dst, o.dst) or container_options.under(o.dst, b.dst))
+                return try notYet(a, try std.fmt.allocPrint(a, "a bind mount inside another ({s} and {s})", .{ o.dst, b.dst }));
+        }
+        for ([_][]const u8{ "/proc", "/sys", "/dev" }) |t| {
+            if (container_options.under(b.dst, t)) return refuse(400, try std.fmt.allocPrint(a, "the bind mount at {s} " ++
+                "is inside {s}, which the sandbox mounts itself", .{ b.dst, t }));
+            if (container_options.under(b.src, t)) return refuse(400, try std.fmt.allocPrint(a, "the bind mount's " ++
+                "source {s} is in the step's {s}, which a container is not given", .{ b.src, t }));
+        }
+        for ([_][]const u8{ "/etc/hosts", "/etc/resolv.conf", "/etc/hostname" }) |f| {
+            if (eql(b.dst, f) or container_options.under(f, b.dst)) return refuse(400, try std.fmt.allocPrint(a, "the " ++
+                "bind mount at {s} would cover {s}, which the sandbox puts in place itself", .{ b.dst, f }));
+        }
+    }
     return null;
 }
 
@@ -1119,6 +1341,7 @@ pub fn configFor(a: Allocator, req: Request, img: *const docker_images.Image, sh
         .tty = req.tty,
         .rows = req.rows,
         .cols = req.cols,
+        .binds = req.binds,
     };
 }
 
@@ -1225,7 +1448,8 @@ test "docker api containers: what a container may never have is 400, what is not
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"CapAdd\":[\"SYS_ADMIN\"]}}", .status = 400, .says = "--cap-add" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Devices\":[{\"PathOnHost\":\"/dev/kvm\"}]}}", .status = 400, .says = "devices" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PidMode\":\"host\"}}", .status = 400, .says = "PidMode host" },
-        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/etc:/x\"]}}", .status = 501, .says = "bind mounts" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"data:/x\"]}}", .status = 501, .says = "named volumes" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"VolumesFrom\":[\"other\"]}}", .status = 501, .says = "--volumes-from" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Memory\":1048576}}", .status = 501, .says = "HostConfig.Memory" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"53/udp\":[{\"HostIp\":\"\",\"HostPort\":\"5353\"}]}}}", .status = 501, .says = "publishing the udp port 53 as 5353" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[{\"HostIp\":\"10.0.0.1\",\"HostPort\":\"8080\"}]}}}", .status = 501, .says = "the address 10.0.0.1" },
@@ -1248,6 +1472,59 @@ test "docker api containers: what a container may never have is 400, what is not
     // is no option.
     _ = try parsedOk(a, "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"5432/tcp\":[{\"HostIp\":\"\",\"HostPort\":\"5432\"}]},\"Annotations\":null}}");
     _ = try parsedOk(a, "{\"Image\":\"a\",\"SomethingNew\":{\"x\":0,\"y\":[]}}");
+}
+
+test "docker api containers: -v and --mount type=bind are binds of the step's paths, cleaned, read-only when asked; -v makes a missing source, --mount does not" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `docker run -v /w/./f:/app/f -v /w/out/:/out:rw -v /w/ro:/ro:ro,z --mount type=bind,src=/w/m,dst=/m,readonly`,
+    // as the CLI sends it.
+    const req = try parsedOk(a, "{\"Image\":\"a\",\"Volumes\":{},\"HostConfig\":{" ++
+        "\"Binds\":[\"/w/./f:/app/f\",\"/w/out/:/out:rw\",\"/w/ro:/ro:ro,z\"]," ++
+        "\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"/w/m\",\"Target\":\"/m/\",\"ReadOnly\":true," ++
+        "\"BindOptions\":{\"Propagation\":\"rprivate\"}}]}}");
+    try testing.expectEqual(@as(usize, 4), req.binds.len);
+    const want = [_]Bind{
+        .{ .src = "/w/f", .dst = "/app/f", .make = true },
+        .{ .src = "/w/out", .dst = "/out", .make = true },
+        .{ .src = "/w/ro", .dst = "/ro", .read_only = true, .make = true },
+        .{ .src = "/w/m", .dst = "/m", .read_only = true },
+    };
+    for (want, req.binds) |w, got| {
+        try testing.expectEqualStrings(w.src, got.src);
+        try testing.expectEqualStrings(w.dst, got.dst);
+        try testing.expectEqual(w.read_only, got.read_only);
+        try testing.expectEqual(w.make, got.make);
+    }
+    // SELinux's relabel is nothing here, as on a Docker host without SELinux, and said so.
+    try testing.expectEqual(@as(usize, 1), req.warnings.len);
+    try testing.expectEqualStrings("/", try cleanPath(a, "/a/../../."));
+    const Case = struct { body: []const u8, status: u16, says: []const u8 };
+    const cases = [_]Case{
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/a:/x\",\"/b:/x/\"]}}", .status = 400, .says = "Duplicate mount point: /x" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/a:/x\"],\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"/b\",\"Target\":\"/x\"}]}}", .status = 400, .says = "Duplicate mount point" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/a:/x\",\"/b:/x/y\"]}}", .status = 501, .says = "inside another" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/a:rel\"]}}", .status = 400, .says = "mount path must be absolute" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/a:/\"]}}", .status = 400, .says = "destination can't be '/'" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/a\"]}}", .status = 400, .says = "invalid volume specification" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/a:/x:ro:rw\"]}}", .status = 400, .says = "invalid volume specification" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/a:/x:bogus\"]}}", .status = 400, .says = "invalid mode: bogus" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/a:/x:ro,rw\"]}}", .status = 400, .says = "invalid mode" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/a:/x:rshared\"]}}", .status = 501, .says = "propagation rshared" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/proc/1:/x\"]}}", .status = 400, .says = "step's /proc" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/sys:/x\"]}}", .status = 400, .says = "step's /sys" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/a:/dev/x\"]}}", .status = 400, .says = "sandbox mounts itself" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/a:/etc/hosts\"]}}", .status = 400, .says = "puts in place itself" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/a:/etc\"]}}", .status = 400, .says = "puts in place itself" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Mounts\":[{\"Type\":\"volume\",\"Source\":\"v\",\"Target\":\"/x\"}]}}", .status = 501, .says = "type volume" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Mounts\":[{\"Type\":\"tmpfs\",\"Target\":\"/x\"}]}}", .status = 501, .says = "type tmpfs" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Mounts\":[{\"Type\":\"bind\",\"Target\":\"/x\"}]}}", .status = 400, .says = "Source must not be empty" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"rel\",\"Target\":\"/x\"}]}}", .status = 400, .says = "must be absolute" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"/a\",\"Target\":\"/x\",\"BindOptions\":{\"Propagation\":\"rslave\"}}]}}", .status = 501, .says = "propagation rslave" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"/a\",\"Target\":\"/x\",\"BindOptions\":{\"NonRecursive\":true}}]}}", .status = 501, .says = "NonRecursive" },
+    };
+    for (cases) |c| try expectRefused(a, c.body, c.status, c.says);
 }
 
 test "docker api containers: SecurityOpt's no-new-privileges is carried out, any other option is 501" {

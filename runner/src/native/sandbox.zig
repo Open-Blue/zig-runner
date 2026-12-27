@@ -213,6 +213,11 @@ pub const Spec = struct {
         /// A host path whose filesystem the kernel cannot idmap is bound with the host's ids
         /// (`RUNNER_NATIVE_HOST_PATHS_UNMAPPED`); otherwise the step fails.
         unmapped_ok: bool = false,
+        /// An API container's `-v SRC:DST` (`stepbind.zig`): `host` is the runner's descriptor of
+        /// a detached mount, cloned from the step that asked (`/proc/<runner>/fd/<n>`), opened as
+        /// the host's user before anything else, and cloned again here (`bindTreeIn`). Its mount
+        /// point is made as the source's kind, a directory or an empty file.
+        tree: bool = false,
     };
 
     /// The job's overlay (`lowers`, `upper`) is still mounted, and this step's layer is where
@@ -787,6 +792,7 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
     // helper is still the host's user that may.
     const status: linux.fd_t = if (spec.service) |s| health.openStatus(arena, s.status) else -1;
     const stderr: linux.fd_t = if (spec.docker) |d| openStderr(arena, d.stderr) else -1;
+    const trees = openTrees(arena, spec);
 
     // 1. The user namespace, and the overlay mounted in a mount namespace the helper owns. The
     // mount points' layer, when there is one, lowest of all, as the image's own.
@@ -849,7 +855,7 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
             // The binds, as the host's root: in the job's namespace the helper is nobody on the
             // host and may not search the directories on the way to a host path. They go on
             // with the overlay into the step's namespace (its bind onto itself is recursive).
-            bindAll(arena, spec, volume_ns);
+            bindAll(arena, spec, volume_ns, trees);
             if (volume_ns) |fd| _ = linux.close(fd);
             check("enter the job's user namespace", linux.setns(userns, linux.CLONE.NEWUSER));
             _ = linux.close(userns);
@@ -925,7 +931,7 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
     const root: linux.fd_t = @intCast(root_rc);
     // As the namespace's root, so what is made here is the job's root's.
     if (spec.userns != .mapped) {
-        bindAll(arena, spec, null);
+        bindAll(arena, spec, null, trees);
         marks.binds = phases.now();
     }
     if (spec.container == null) for (spec.container_opts.tmpfs) |t| mountTmpfs(arena, root, t);
@@ -1188,7 +1194,7 @@ fn topOf(spec: Spec) []const u8 {
 /// directory it made, and gave the job, on the host. A cache volume's or a host path's target is
 /// then found through no mount either: one that lies inside another bind (`/x/y` with `/x` a
 /// host path, or `/y/z` with the image's `/y` a link to `/x`) fails the step.
-fn bindAll(arena: Allocator, spec: Spec, volume_ns: ?linux.fd_t) void {
+fn bindAll(arena: Allocator, spec: Spec, volume_ns: ?linux.fd_t, trees: []const linux.fd_t) void {
     const flags: linux.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true };
     const rc = linux.open(z(arena, topOf(spec)), flags, 0);
     check("open the overlay", rc);
@@ -1198,10 +1204,15 @@ fn bindAll(arena: Allocator, spec: Spec, volume_ns: ?linux.fd_t) void {
     // A Docker action's image gets a bind only where it has the path: the job's binds are made
     // for the job's image, and nothing is made in the image for them.
     // A build's cache mounts are the one exception: they are the container's own.
-    for (spec.binds) |bd| {
+    for (spec.binds, trees) |bd, tree| {
         if (bd.make and (spec.container == null or bd.in_container)) makeDirsIn(arena, root, bd.at, owner);
+        if (bd.tree) makeTreeTarget(arena, root, bd.at, isDir(tree), owner);
     }
-    for (spec.binds, 0..) |bd, i| {
+    for (spec.binds, trees, 0..) |bd, tree, i| {
+        if (bd.tree) {
+            bindTreeIn(arena, root, bd.at, tree);
+            continue;
+        }
         // Nor the job's cache volumes (P4): a Docker action's container gets none.
         if (spec.container != null and (bd.volume or bd.host_path) and !bd.in_container) continue;
         if (bd.volume and bd.overlay.len > 0) {
@@ -1223,6 +1234,67 @@ fn bindAll(arena: Allocator, spec: Spec, volume_ns: ?linux.fd_t) void {
         if (bd.nosuid) add |= linux.MS.NOSUID | linux.MS.NODEV;
         if (add != 0) remountWith(arena, root, bd.at, add);
     }
+}
+
+/// Each `Bind.tree`'s mount, by the runner's descriptor of it; -1 for every other bind.
+fn openTrees(arena: Allocator, spec: Spec) []const linux.fd_t {
+    const out = arena.alloc(linux.fd_t, spec.binds.len) catch oom();
+    for (spec.binds, out) |bd, *o| {
+        o.* = -1;
+        if (!bd.tree) continue;
+        const rc = linux.open(z(arena, bd.host), .{ .ACCMODE = .RDONLY, .PATH = true, .CLOEXEC = true }, 0);
+        check(about(arena, "open the bind mount for", bd.at), rc);
+        o.* = std.math.cast(linux.fd_t, rc) orelse fatal(about(arena, "open the bind mount for", bd.at), @as(u32, 9));
+    }
+    return out;
+}
+
+fn isDir(fd: linux.fd_t) bool {
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st)) != .SUCCESS) return false;
+    return st.mode & linux.S.IFMT == linux.S.IFDIR;
+}
+
+/// A tree bind's mount point: a directory, or an empty file for a file's bind, made with its
+/// parents (owned by host id `owner` when given), through no mount.
+fn makeTreeTarget(arena: Allocator, root: linux.fd_t, at: []const u8, dir: bool, owner: ?u32) void {
+    if (dir) return makeDirsIn(arena, root, at, owner);
+    const parent = std.fs.path.dirnamePosix(at) orelse "/";
+    makeDirsIn(arena, root, parent, owner);
+    const dir_fd = dirResolved(arena, root, parent, resolve_no_xdev) orelse return;
+    defer _ = linux.close(dir_fd);
+    const name = z(arena, std.fs.path.basenamePosix(at));
+    switch (openIn(dir_fd, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644, resolve_no_xdev)) {
+        .fd => |f| {
+            if (owner) |o| _ = linux.fchown(f, o, o);
+            _ = linux.close(f);
+        },
+        .err => {},
+    }
+}
+
+/// An API container's bind (`Bind.tree`) at `at`: the runner's detached mount for this start,
+/// moved into place.
+fn bindTreeIn(arena: Allocator, root: linux.fd_t, at: []const u8, tree: linux.fd_t) void {
+    const rel = z(arena, std.mem.trimStart(u8, at, "/"));
+    const flags: linux.O = .{ .ACCMODE = .RDONLY, .PATH = true, .DIRECTORY = isDir(tree) };
+    const target = switch (openIn(root, rel, flags, 0, resolve_no_xdev)) {
+        .fd => |f| f,
+        .err => |e| if (e == .XDEV) refused(arena, "the bind mount at {s} lies inside another mount of " ++
+            "the container (perhaps through a symlink of the image's)", .{at}) else fatal(about(arena, "find the bind mount's target", at), @backingInt(e)),
+    };
+    defer _ = linux.close(target);
+    const move_mount_f_empty_path = 0x4;
+    const move_mount_t_empty_path = 0x40;
+    const rc = linux.syscall5(
+        .move_mount,
+        std.math.cast(usize, tree) orelse unreachable,
+        @intFromPtr(""),
+        std.math.cast(usize, target) orelse unreachable,
+        @intFromPtr(""),
+        move_mount_f_empty_path | move_mount_t_empty_path,
+    );
+    check(about(arena, "mount the bind at", at), rc);
 }
 
 /// The directory `host` itself, held. A volume inside another (`<key>/runner`) is a name a job in
