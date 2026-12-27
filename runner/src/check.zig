@@ -251,7 +251,7 @@ fn userLine(arena: Allocator, native: Backend.Config, root: bool) !Line {
 fn idsLine(arena: Allocator, io: std.Io, base: u32) !Line {
     if (try Backend.idsClash(arena, io, base, Backend.host_id_files)) |why|
         return .{ .verdict = .fail, .name = "job-ids", .detail = why };
-    const end = @as(u64, base) + @as(u64, Backend.ids_per_slot) * (net.max_slots + 1) - 1;
+    const end = @as(u64, base) + Backend.ids_reserved - 1;
     return .{ .verdict = .ok, .name = "job-ids", .detail = try std.fmt.allocPrint(arena, "{d}-{d} " ++
         "(RUNNER_NATIVE_SUBID_BASE) are no user's, group's or subordinate range's", .{ base, end }) };
 }

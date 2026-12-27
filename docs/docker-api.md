@@ -326,6 +326,14 @@ other than KILL, TERM or INT.
 
 **Differences from Docker, by design or for now:**
 
+- `-u` (`User`): a container's user and group are the job's ids, 0 to 65535 in its user
+  namespace, as an image expects. A uid or gid past them (`-u 1001000`, a test that the image runs
+  as a user it never named) is mapped too, to one host id that is the job's slot's alone, so the
+  container runs as it as it would on Docker, which has no user namespace and runs any uid. One
+  such id per container: a `docker exec -u` of another id past 65535 is refused by name (501), as
+  the namespace has no mapping to switch to. Files it makes in a bind mount are owned on the host
+  by that slot's id, and show in the job's own view as `nobody`. On a rootless runner the jobs
+  have one id, root's, and any other `-u` is refused by name (501), as before.
 - `-p` publishes on the job's network, not the host's. A container has the job's network, so its
   port is reachable as itself already: `-p 8080:8080` and a bare `-p 8080` ask for nothing more.
   Under another number (`-p 8080:8888`), the job's `localhost:8080` (127.0.0.1 and `::1`) is

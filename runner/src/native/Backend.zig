@@ -567,6 +567,16 @@ pub fn volumeIdBase(subid_base: u32) u32 {
     return subid_base + net.max_slots * ids_per_slot;
 }
 
+/// The host ids a root runner keeps for its jobs, from `subid_base`: each slot's range, the cache
+/// volumes' (`volumeIdBase`), and one id for each slot past them (`highId`).
+pub const ids_reserved: u64 = @as(u64, ids_per_slot) * (net.max_slots + 1) + net.max_slots;
+
+/// Slot `n`'s one host id for a `docker run -u` user or group past its 65536 (`-u 1001000`),
+/// just past the cache volumes' range: the slot's own, so no other job's files share it.
+pub fn highId(subid_base: u32, n: u32) u32 {
+    return volumeIdBase(subid_base) + ids_per_slot + n;
+}
+
 /// The native backend's settings from the runner's (never null now that it is the only backend).
 pub fn configFor(
     arena: Allocator,
@@ -1123,8 +1133,8 @@ pub fn idsClash(arena: Allocator, io: std.Io, first: u32, files: IdFiles) !?[]co
         "RUNNER_NATIVE_SUBID_BASE ({d}) is below {d}, where the host's own users and groups are",
         .{ first, min_subid_base },
     );
-    // The slots' ranges, and the cache volumes' after them (`volumeIdBase`).
-    const end = @as(u64, first) + @as(u64, ids_per_slot) * (net.max_slots + 1);
+    // The slots' ranges, the cache volumes' after them (`volumeIdBase`), and the slots' high ids.
+    const end = @as(u64, first) + ids_reserved;
     if (end > std.math.maxInt(u32)) return "RUNNER_NATIVE_SUBID_BASE leaves no room for the " ++
         "jobs' ids below 2^32";
     const cwd = std.Io.Dir.cwd();
@@ -1948,6 +1958,11 @@ pub fn idsNote(b: *const Backend, arena: Allocator) ![]const u8 {
 /// The first of the 65536 host ids the job's slot maps.
 pub fn idBase(b: *const Backend) u32 {
     return b.subid_base + (if (b.slot) |s| s.n else 0) * ids_per_slot;
+}
+
+/// The job's slot's one host id for a container user or group past its 65536 (`highId`).
+pub fn slotHighId(b: *const Backend) u32 {
+    return highId(b.subid_base, if (b.slot) |s| s.n else 0);
 }
 
 /// An exclusive lock on `path`: waited for (`wait`), or `error.Locked` at once.
@@ -9395,8 +9410,8 @@ test "the jobs' ids: each range the host already uses, or may, is refused" {
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const Case = struct { file: []const u8, text: []const u8, reason: []const u8 };
     const first: u32 = 2_000_000;
-    // The slots' ranges and the cache volumes' after them.
-    const end = first + ids_per_slot * (net.max_slots + 1);
+    // The slots' ranges, the cache volumes' after them, and the slots' high ids.
+    const end: u64 = first + ids_reserved;
     const cases = [_]Case{
         .{
             .file = "subuid",
@@ -9444,7 +9459,7 @@ test "the jobs' ids: each range the host already uses, or may, is refused" {
     try expectReason("2^32", try idsClash(arena, io, std.math.maxInt(u32) - ids_per_slot, files));
     // The default range clears systemd's container and foreign ranges, below 2^31.
     try std.testing.expect(default_subid_base > 1_879_048_191);
-    try std.testing.expect(volumeIdBase(default_subid_base) + ids_per_slot <= 2_147_352_576);
+    try std.testing.expect(default_subid_base + ids_reserved <= 2_147_352_576);
 }
 
 test "a failed probe is tried again after its back-off; a success holds" {
@@ -16127,6 +16142,54 @@ test "native docker api: docker run's requests make a sandbox of the job's: its 
         std.debug.print("ERROR a job's directory is left: {s}\n", .{e.name});
         return error.TestUnexpectedResult;
     }
+}
+
+test "native docker api: docker run -u with a uid past the job's 65536 runs as it, as Docker does; a rootless runner refuses it by name" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try apiRunConfig(arena, &tmp);
+    // mendhak/docker-http-https-echo's tests.sh: `docker run -u 1001000`, the image's user plus a
+    // million, then `docker exec` to ask it its id.
+    const script = api_tools ++ exec_tools ++
+        \\c -X POST 'http://localhost/v1.52/images/create?fromImage=zr-test/run&tag=1' >/dev/null
+        \\run() {
+        \\  c -X POST -H 'Content-Type: application/json' -d "{\"Image\":\"zr-test/run:1\",\"User\":\"$2\",\"Cmd\":[\"sh\",\"-c\",\"echo id=\$(id -u):\$(id -g); echo map=\$(wc -l < /proc/self/uid_map):\$(wc -l < /proc/self/gid_map)\"]}" \
+        \\    "http://localhost/v1.52/containers/create?name=$1" >/dev/null
+        \\  echo "$1 start: $(c -X POST -w ' code=%{http_code}' http://localhost/v1.52/containers/$1/start)"
+        \\  echo "$1 wait: $(c -X POST http://localhost/v1.52/containers/$1/wait)"
+        \\  frames "/v1.52/containers/$1/logs?stdout=1&stderr=1" | sed "s/^/$1 /"
+        \\}
+        \\run high 1001000
+        \\run both 1001000:1001001
+        \\run low 1000:1000
+        \\c -X POST -H 'Content-Type: application/json' -d '{"Image":"zr-test/run:1","User":"1001000","Cmd":["sleep","612.5"]}' 'http://localhost/v1.52/containers/create?name=bg' >/dev/null
+        \\c -X POST http://localhost/v1.52/containers/bg/start
+        \\xstart "$(mk 'echo exec=$(id -u)')" '{}' ''
+        \\o=$(mk 'id -u' '{"User":"1001001"}')
+        \\echo "other high: $(c -X POST -H 'Content-Type: application/json' -d '{}' "http://localhost/v1.52/exec/$o/start")"
+        \\c -X POST 'http://localhost/v1.52/containers/bg/kill?signal=KILL'
+    ;
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    if (std.os.linux.geteuid() != 0) {
+        try expectAll(got.text, &.{"a container as the user 1001000 on a rootless runner"});
+        return;
+    }
+    try expectAll(got.text, &.{
+        "high wait: {\"StatusCode\":0}",
+        "high stdout: id=1001000:0",
+        "high stdout: map=2:1",
+        "both stdout: id=1001000:1001001",
+        "both stdout: map=2:2",
+        "low stdout: id=1000:1000",
+        "low stdout: map=1:1",
+        "stdout: exec=1001000",
+        "other high: {\"message\":\"not supported by zig-runner yet: an exec as the user 1001001 (1001001:0), past the job's ids",
+    });
 }
 
 test "native docker api: -p 8080:8888 relays the job's 8080 to the container's 8888 while it runs; a second container on 8080 is refused, and the port is free once the first ends" {
