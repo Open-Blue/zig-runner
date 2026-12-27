@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A job learned to need about all of the memory the jobs share (`RUNNER_NATIVE_MEMORY_TOTAL_MB`) no longer waits for a tiny job to end. Such a job fits beside nothing, so it started only once nothing else ran, and a job of 34 MB that itself waited for it to finish held it until GitHub''s time limit ended both. Running jobs that together are learned to need no more than a sixteenth of what the first job in line reserves no longer hold it back.'
+time: 2026-12-27T12:05:00.000000-05:00
