@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'The default image has `bc`, as GitHub''s `ubuntu-latest` does: a job''s script that calls it no longer stops at `bc: command not found`.'
+time: 2026-12-27T04:00:00.000000+00:00
