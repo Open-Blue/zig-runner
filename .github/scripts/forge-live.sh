@@ -356,9 +356,13 @@ IN
 			sleep 1
 		done
 		run_one pick success "$(latest)" dispatch pick
-		if ! grep -aqE "picked job '[^']+' \(job [0-9]+\) by its handle" "$out/runner-pick.log" 2>/dev/null; then
-			echo "forge-live: $forge pick: no job was taken by its handle; the picking runner's log:" >&2
-			tail -n 40 "$out/runner-pick.log" >&2 2>/dev/null || true
+		# By either machine: the peer polls from its own start on, and the job is cold on both, so
+		# whichever looks first once the cold delay is over takes it.
+		if ! cat "$out/runner-pick.log" "$out/runner-peer.log" 2>/dev/null | grep -aE "picked job '[^']+' \(job [0-9]+\) by its handle" >/dev/null; then
+			for l in pick peer; do
+				echo "forge-live: $forge pick: no job was taken by its handle; the $l runner's log:" >&2
+				tail -n 40 "$out/runner-$l.log" >&2 2>/dev/null || true
+			done
 			failed=1
 		fi
 		# A look that fails falls back without failing the run, so it is checked here.
