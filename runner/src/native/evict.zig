@@ -45,7 +45,10 @@ const Allocator = std.mem.Allocator;
 
 pub const default_volumes_max_bytes: u64 = 16 * 1024 * 1024 * 1024;
 pub const default_images_max_bytes: u64 = 8 * 1024 * 1024 * 1024;
-pub const default_min_free_pct: u8 = 10;
+/// Tests: no floor. How full the disk they run on is must not decide what their stores keep; a
+/// test of the floor sets its own.
+pub const default_min_free_pct: u8 = if (builtin.is_test) 0 else shipped_min_free_pct;
+const shipped_min_free_pct: u8 = 10;
 
 /// What `run` keeps to (`Store.limits`). A cap of 0 is no cap, as it is for the disk's floor:
 /// such a store keeps what it has.
@@ -546,7 +549,7 @@ pub fn capsFit(store_max: u64, lim: Limits, fs: Space, store_made: bool) Fit {
 
 test "the store's caps and floor fit its filesystem, or how they do not" {
     const gb: u64 = 1 << 30;
-    const defaults: Limits = .{};
+    const defaults: Limits = .{ .min_free_pct = shipped_min_free_pct };
     const store_max = Store.default_max_bytes;
     // The defaults (10 + 16 + 8 GiB, and 10%) on a 100 GiB disk, half free.
     const big: Space = .{ .total = 100 * gb, .available = 50 * gb, .fs_type = 0 };
@@ -557,7 +560,7 @@ test "the store's caps and floor fit its filesystem, or how they do not" {
     try std.testing.expectEqual(34 * gb + small.total / 100 * 10, over.over_total.need);
     try std.testing.expectEqual(small.total, over.over_total.room);
     // Lowered to fit, they do.
-    const lowered: Limits = .{ .volumes_max_bytes = 8 * gb, .images_max_bytes = 4 * gb };
+    const lowered: Limits = .{ .volumes_max_bytes = 8 * gb, .images_max_bytes = 4 * gb, .min_free_pct = shipped_min_free_pct };
     try std.testing.expectEqual(Fit.fits, capsFit(4 * gb, lowered, small, true));
     // A disk whose other files leave the caps no room: refused before the store is made...
     const full: Space = .{ .total = 100 * gb, .available = 20 * gb, .fs_type = 0 };
@@ -570,7 +573,7 @@ test "the store's caps and floor fit its filesystem, or how they do not" {
     const short: Space = .{ .total = 100 * gb, .available = 5 * gb, .fs_type = 0 };
     try std.testing.expectEqual(5 * gb, capsFit(store_max, defaults, short, true).under_floor.free);
     // No cap on volumes: the floor alone bounds them, and without it nothing does.
-    try std.testing.expectEqual(Fit.floor_only, capsFit(store_max, .{ .volumes_max_bytes = 0 }, big, true));
+    try std.testing.expectEqual(Fit.floor_only, capsFit(store_max, .{ .volumes_max_bytes = 0, .min_free_pct = shipped_min_free_pct }, big, true));
     try std.testing.expectEqual(Fit.unbounded, capsFit(store_max, .{ .volumes_max_bytes = 0, .min_free_pct = 0 }, big, true));
 }
 
