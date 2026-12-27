@@ -364,6 +364,16 @@ fn writeEntry(js: *std.json.Stringify, manifest: registry.Blob, platform: image.
     try js.endObject();
 }
 
+/// Docker's `manifest.json` of these blobs under `names` (`RepoTags`, as Docker writes them:
+/// `mendhak/http-https-echo:testing`, Docker Hub's names short), for a layout whose index names
+/// them in full (`docker save`, `docker_api.zig`).
+pub fn dockerManifest(arena: Allocator, layers: []const registry.Blob, config: registry.Blob, names: []const []const u8) Allocator.Error![]const u8 {
+    var m: std.Io.Writer.Allocating = .init(arena);
+    var mj: std.json.Stringify = .{ .writer = &m.writer };
+    writeDockerManifest(&mj, arena, layers, config, names) catch return error.OutOfMemory;
+    return m.written();
+}
+
 /// Docker's `manifest.json`: the config and the layers by their paths in the tar.
 fn writeDockerManifest(js: *std.json.Stringify, arena: Allocator, layers: []const registry.Blob, config: registry.Blob, names: []const []const u8) !void {
     const path = struct {

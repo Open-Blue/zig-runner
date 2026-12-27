@@ -1098,7 +1098,7 @@ const Answer = struct {
 };
 
 const Handoff = struct {
-    kind: enum { create, pull, push, wait, attach, logs, grpc, session, exec_create, job_exec_create, exec_start, archive, load },
+    kind: enum { create, pull, push, save, wait, attach, logs, grpc, session, exec_create, job_exec_create, exec_start, archive, load },
     /// The container's name or ID, or the image's name for a push, as the path gave it.
     target: []const u8 = "",
     query: []const u8,
@@ -1247,6 +1247,7 @@ fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answ
             return .{ .status = 201, .body = "", .content_type = "text/plain; charset=utf-8" };
         },
         .image_push => .{ .status = 200, .body = "", .handoff = .{ .kind = .push, .target = name, .query = query } },
+        .image_save => .{ .status = 200, .body = "", .handoff = .{ .kind = .save, .target = name, .query = query } },
         .image_remove => {
             const force = if (try queryParam(a, query, "force")) |f| isTrue(f) else false;
             const removed = s.images.remove(a, name, force) catch |e| return try imageFailure(a, e, name);
@@ -1300,7 +1301,9 @@ pub const endpoints = [_]Endpoint{
     .{ .method = "GET", .path = "/images/json", .route = .images, .serves = "docker images" },
     .{ .method = "POST", .path = "/images/create", .route = .pull, .serves = "docker pull" },
     .{ .method = "POST", .path = "/images/load", .route = .image_load, .serves = "docker load" },
+    .{ .method = "GET", .path = "/images/get", .route = .image_save, .serves = "docker save" },
     .{ .method = "GET", .path = "/images/{name}/json", .route = .image_inspect, .serves = "docker image inspect" },
+    .{ .method = "GET", .path = "/images/{name}/get", .route = .image_save, .serves = "" },
     .{ .method = "POST", .path = "/images/{name}/tag", .route = .image_tag, .serves = "docker tag" },
     .{ .method = "POST", .path = "/images/{name}/push", .route = .image_push, .serves = "docker push" },
     .{ .method = "DELETE", .path = "/images/{name}", .route = .image_remove, .serves = "docker rmi" },
@@ -1367,6 +1370,7 @@ pub const Route = enum {
     image_inspect,
     image_tag,
     image_push,
+    image_save,
     image_remove,
     containers,
     container_create,
@@ -2531,6 +2535,7 @@ fn serveHandoff(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Hando
         .create => serveCreate(s, fd, a, req, h.query, prefix),
         .pull => servePull(s, fd, a, req, h.query),
         .push => servePush(s, fd, a, req, h),
+        .save => serveSave(s, fd, a, req, h),
         .wait => serveWait(s, fd, a, req, h),
         .attach => serveAttach(s, fd, a, req, h),
         .logs => serveLogs(s, fd, a, req, h),
@@ -3947,6 +3952,130 @@ fn pushOf(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff) !?
     }
     return stream.end();
 }
+
+// --- save ---
+
+/// `GET /images/get?names=` (the Docker client's `ImageSave`: `docker save`, grype's `docker:`
+/// source) and `GET /images/{name}/get`: the job's image as the tar Docker 25 and later write, an
+/// OCI image layout (`blobs/sha256/*`, `index.json`, `oci-layout`) with Docker's `manifest.json`
+/// (`oci/push.zig`'s `Layout`, the blobs a push sends: its layers gzip-compressed, as the
+/// containerd store saves them). Each name is a tag, a repository (every tag of it, as Docker
+/// saves them) or an ID. The tar streams from the image store as it is read, a chunk at a time;
+/// only the job's own images are saved, others are Docker's `No such image`.
+fn serveSave(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff) void {
+    const answer = saveOf(s, fd, a, h) catch |e| answerOrOom(a, e);
+    if (answer) |x| finishWith(s, fd, a, req, x, false);
+}
+
+/// What `serveSave` answers instead of the tar, or null once the tar was the answer.
+fn saveOf(s: *Server, fd: linux.fd_t, a: Allocator, h: Handoff) !?Answer {
+    const runner = s.cfg.runner orelse return try failure(a, 501, "not supported by zig-runner " ++
+        "yet: docker save (this job's API has no runner)");
+    if (try queryParam(a, h.query, "platform")) |p| if (!pushPlatformOk(a, p))
+        return try failure(a, 501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: " ++
+            "saving for the platform {s}; this job's images are linux/{s}", .{
+            try cleanText(a, p, 128), archName(),
+        }));
+    var asked: std.ArrayList([]const u8) = .empty;
+    if (h.target.len > 0) try asked.append(a, h.target);
+    var params = std.mem.splitScalar(u8, h.query, '&');
+    while (params.next()) |p| {
+        const eq = std.mem.indexOfScalar(u8, p, '=') orelse continue;
+        if (std.mem.eql(u8, p[0..eq], "names")) try asked.append(a, try percentDecode(a, p[eq + 1 ..]));
+    }
+    if (asked.items.len == 0) return try failure(a, 400, "docker save names no image");
+
+    var img: ?*const docker_images.Image = null;
+    var tags: std.ArrayList([]const u8) = .empty;
+    for (asked.items) |name| {
+        // A repository without a tag: every tag of it. Else a tag, or an ID (no name saved).
+        const in_repo: []const docker_images.Index.Tagged = if (!docker_images.hasTag(name) and
+            std.mem.indexOfScalar(u8, name, '@') == null)
+            s.images.inRepository(a, name) catch &.{}
+        else
+            &.{};
+        var these: std.ArrayList(docker_images.Index.Tagged) = .empty;
+        try these.appendSlice(a, in_repo);
+        if (these.items.len == 0) {
+            const named = s.images.inspect(a, name) catch |e| return try imageFailure(a, e, name);
+            var buf: [400]u8 = undefined;
+            const as_tag: ?[]const u8 = docker_images.normalize(&buf, name) catch null;
+            const tagged = if (as_tag) |t| for (named.tags) |have| {
+                if (std.mem.eql(u8, have, t)) break true;
+            } else false else false;
+            try these.append(a, .{ .name = if (tagged) try a.dupe(u8, as_tag.?) else "", .image = named.image });
+        }
+        for (these.items) |t| {
+            if (img) |have| if (have != t.image) return try failure(a, 501, "not supported by zig-runner " ++
+                "yet: docker save of more than one image in one tar (save each on its own)");
+            img = t.image;
+            if (t.name.len == 0) continue;
+            for (tags.items) |have| {
+                if (std.mem.eql(u8, have, t.name)) break;
+            } else try tags.append(a, t.name);
+        }
+    }
+    // The index names them in full (`docker.io/library/app:v1`), as Docker's containerd store does.
+    var full: std.ArrayList([]const u8) = .empty;
+    for (tags.items) |t| {
+        const ref = registry.parseRef(a, t) catch return try failure(a, 400, try std.fmt.allocPrint(a, "invalid reference format: {s}", .{try cleanText(a, t, 300)}));
+        try full.append(a, try std.fmt.allocPrint(a, "{s}/{s}:{s}", .{ ref.registry, ref.repository, ref.tag }));
+    }
+    const laid = runner.layoutFn(runner.ptr, a, .{ .image = img.?, .names = full.items, .docker = true }) catch |e|
+        return try failure(a, 500, try failedBy(a, "the image's tar", e));
+    var l = switch (laid) {
+        .failed => |why| return try failure(a, 500, why),
+        .laid => |l| l,
+    };
+    defer l.deinit();
+    l.docker_manifest = try oci_push.dockerManifest(a, l.blobs[0 .. l.blobs.len - 2], l.config, tags.items);
+
+    if (!sendHead(s, fd, a, 200, "application/x-tar", "Transfer-Encoding: chunked\r\nConnection: close\r\n")) return null;
+    var buf: [64 * 1024]u8 = undefined;
+    var out: ChunkedOut = .init(s, fd, &buf);
+    // A tar cut short is all a client gone or stalled can be told: no last chunk, so it is no tar.
+    l.write(&out.interface) catch return null;
+    out.interface.flush() catch return null;
+    sendAll(s, fd, "0\r\n\r\n", s.cfg.limits.write_ms) catch return null;
+    return null;
+}
+
+/// A chunked answer's body as a writer: each buffer's worth one chunk, sent in the server's
+/// write time.
+const ChunkedOut = struct {
+    s: *Server,
+    fd: linux.fd_t,
+    interface: std.Io.Writer,
+
+    fn init(s: *Server, fd: linux.fd_t, buffer: []u8) ChunkedOut {
+        return .{ .s = s, .fd = fd, .interface = .{ .buffer = buffer, .vtable = &.{ .drain = drainOut } } };
+    }
+
+    fn chunk(c: *ChunkedOut, bytes: []const u8) std.Io.Writer.Error!void {
+        // An empty chunk is the body's end: never one before it.
+        if (bytes.len == 0) return;
+        var head: [20]u8 = undefined;
+        const h = std.fmt.bufPrint(&head, "{x}\r\n", .{bytes.len}) catch return error.WriteFailed;
+        const limit = c.s.cfg.limits.write_ms;
+        sendAll(c.s, c.fd, h, limit) catch return error.WriteFailed;
+        sendAll(c.s, c.fd, bytes, limit) catch return error.WriteFailed;
+        sendAll(c.s, c.fd, "\r\n", limit) catch return error.WriteFailed;
+    }
+
+    fn drainOut(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const c: *ChunkedOut = @fieldParentPtr("interface", w);
+        try c.chunk(w.buffered());
+        w.end = 0;
+        const last = data[data.len - 1];
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            try c.chunk(d);
+            n += d.len;
+        }
+        for (0..splat) |_| try c.chunk(last);
+        return n + last.len * splat;
+    }
+};
 
 /// A push's `platform` (API 1.46: JSON of an OCI platform), which may only name what the job's
 /// images are: this machine's linux. A field not known here (a variant, an OS version) is not one
@@ -6429,6 +6558,90 @@ test "docker api: docker push of a built image to a registry: its real digests, 
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, again.body, "{\"status\":\"Layer already exists\""));
     try expectContains(again.body, try std.fmt.allocPrint(a, "v1: digest: {s} size: {d}", .{ digest, m.len }));
     try testing.expectEqual(sessions, server.sessions.load(.acquire));
+}
+
+test "docker api: docker save of a built image: Docker's archive, each blob what its name says, the config's diff ids its layers'; another's image refused" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var fr: FakeRunner = .{ .store = try std.fmt.allocPrint(a, "{s}/store", .{root}) };
+    var cfg = test_cfg;
+    cfg.runner = fr.runner();
+    var f = try Fixture.start(cfg);
+    defer _ = f.finish();
+
+    try tmp.dir.createDirPath(io, "base/fs/etc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "base/fs/etc/os-release", .data = "ID=test\n" });
+    try tmp.dir.createDirPath(io, "l1/fs/app");
+    try tmp.dir.writeFile(io, .{ .sub_path = "l1/fs/app/main", .data = "built\n" });
+    _ = try f.server.images.put(.{
+        .id = "sha256:" ++ repeat("9", 64),
+        .created_ms = 1_700_000_000_000,
+        .config = .{ .cmd = &.{"/app/main"} },
+        .lowers = &.{ try std.fmt.allocPrint(a, "{s}/l1/fs", .{root}), try std.fmt.allocPrint(a, "{s}/base/fs", .{root}) },
+    }, "mendhak/http-https-echo:testing");
+
+    // As the Docker client asks (`docker save`, grype's `docker:` source), and by its path.
+    for ([_][]const u8{
+        "/v1.52/images/get?names=mendhak%2Fhttp-https-echo%3Atesting",
+        "/v1.52/images/mendhak/http-https-echo:testing/get",
+    }) |target| {
+        const req = try std.fmt.allocPrint(a, "GET {s} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .{target});
+        const heard = try ask(f.path, req, 10_000);
+        defer testing.allocator.free(heard.text);
+        try testing.expectEqual(@as(u16, 200), statusOf(heard.text));
+        const head = heard.text[0 .. heard.text.len - bodyOf(heard.text).len];
+        try testing.expect(std.ascii.findIgnoreCase(head, "content-type: application/x-tar") != null);
+        const tar = try dechunk(a, bodyOf(heard.text));
+
+        var files: std.StringHashMapUnmanaged([]const u8) = .empty;
+        var in: std.Io.Reader = .fixed(tar);
+        var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var it: std.tar.Iterator = .init(&in, .{ .file_name_buffer = &name_buf, .link_name_buffer = &link_buf });
+        while (try it.next()) |e| {
+            if (e.kind != .file) continue;
+            const n = try a.dupe(u8, e.name);
+            var body: std.Io.Writer.Allocating = .init(a);
+            try it.streamRemaining(e, &body.writer);
+            try files.put(a, n, body.written());
+            if (std.mem.cutPrefix(u8, n, "blobs/sha256/")) |hex|
+                try testing.expectEqualStrings(try std.fmt.allocPrint(a, "sha256:{s}", .{hex}), try registry.digestOf(a, body.written()));
+        }
+        // Docker's manifest.json: the name as Docker writes it, the config and the layers in the tar.
+        const Docker = []const struct { Config: []const u8, RepoTags: []const []const u8, Layers: []const []const u8 };
+        const docker = try std.json.parseFromSliceLeaky(Docker, a, files.get("manifest.json") orelse return error.NoManifest, .{});
+        try testing.expectEqual(@as(usize, 1), docker.len);
+        try testing.expectEqual(@as(usize, 1), docker[0].RepoTags.len);
+        try testing.expectEqualStrings("mendhak/http-https-echo:testing", docker[0].RepoTags[0]);
+        try testing.expectEqual(@as(usize, 2), docker[0].Layers.len);
+        const ImageConfig = struct { rootfs: struct { diff_ids: []const []const u8 } };
+        const config = try std.json.parseFromSliceLeaky(ImageConfig, a, files.get(docker[0].Config) orelse return error.NoConfig, .{ .ignore_unknown_fields = true });
+        // Each layer, uncompressed, is the diff id the config lists for it.
+        for (docker[0].Layers, config.rootfs.diff_ids) |path, diff_id| {
+            var lin: std.Io.Reader = .fixed(files.get(path) orelse return error.NoLayer);
+            const window = try a.alloc(u8, std.compress.flate.max_window_len);
+            var d: std.compress.flate.Decompress = .init(&lin, .gzip, window);
+            var plain: std.Io.Writer.Allocating = .init(a);
+            _ = try d.reader.streamRemaining(&plain.writer);
+            try testing.expectEqualStrings(diff_id, try registry.digestOf(a, plain.written()));
+        }
+        try testing.expect(files.get("index.json") != null);
+        try testing.expect(files.get("oci-layout") != null);
+    }
+
+    // An image this job does not have: Docker's 404, and no tar.
+    const none = try call(f.path, a, "GET", "/v1.52/images/get?names=alpine%3A3");
+    try testing.expectEqual(@as(u16, 404), none.status);
+    try expectContains(none.body, "No such image: alpine:3");
+    const none2 = try call(f.path, a, "GET", "/images/alpine:3/get");
+    try testing.expectEqual(@as(u16, 404), none2.status);
+    // No name at all.
+    try testing.expectEqual(@as(u16, 400), (try call(f.path, a, "GET", "/images/get")).status);
 }
 
 test "docker api: a reference filter matches as Docker's FamiliarMatch: the tag, then its name, with * stopping at a /" {

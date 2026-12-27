@@ -1,0 +1,3 @@
+kind: Added
+body: '`docker save` of a job''s own image (`GET /images/get`, `GET /images/{name}/get`): the tar Docker writes, streamed from the image store, so image scanners such as grype''s `docker:` source and `anchore/scan-action` work.'
+time: 2026-12-27T08:00:00.000000+00:00
