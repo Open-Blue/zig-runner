@@ -171,6 +171,121 @@ pub fn resolve(
     return .{ .seeds = out.items, .unverified = unverified.items };
 }
 
+/// The file of the runner's state directory (`Config.stateDir`) where the seeds `resolve` verified
+/// are kept between starts: a line `<version> <sha256>` each. Without it every start downloaded each
+/// release's tarball (about 57 MB) again before it took a job, and a slow ziglang.org held a
+/// restart for minutes (#935). A release's tarball never changes, so what one start verified
+/// stands for the next. The file is the runner's own, written by it alone (mode 0600, replaced as
+/// a whole), as trusted as a `RUNNER_ZIG_SEED` pin: the seed build still checks the tarball it
+/// downloads against the digest.
+pub const kept_file = "zig-seeds";
+
+/// The seeds of a kept file's text. A line that is not a version and a sha256 is left out, so a
+/// damaged file costs a download, never a wrong seed's name.
+fn parseKept(arena: std.mem.Allocator, text: []const u8) ![]const config.ZigSeed {
+    var out: std.ArrayList(config.ZigSeed) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeScalar(u8, line, ' ');
+        const version = words.next() orelse continue;
+        const sha = words.next() orelse continue;
+        if (words.next() != null or !config.validZigVersion(version) or !isSha256(sha)) continue;
+        try out.append(arena, .{ .version = version, .sha256 = sha });
+    }
+    return out.items;
+}
+
+/// 64 lowercase hex digits, as `checkDigests` writes a sha256.
+fn isSha256(s: []const u8) bool {
+    if (s.len != 64) return false;
+    for (s) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return false;
+    return true;
+}
+
+fn findKept(kept: []const config.ZigSeed, version: []const u8) ?config.ZigSeed {
+    for (kept) |k| if (std.mem.eql(u8, k.version, version)) return k;
+    return null;
+}
+
+/// The kept file's seeds in `state_dir`, or none: one that is missing is a first start, and one
+/// that cannot be read is said and verified again.
+fn loadKept(arena: std.mem.Allocator, io: std.Io, state_dir: []const u8) error{Canceled}![]const config.ZigSeed {
+    const path = std.fs.path.join(arena, &.{ state_dir, kept_file }) catch return &.{};
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 * 1024)) catch |e| switch (e) {
+        error.FileNotFound => return &.{},
+        error.Canceled => return error.Canceled,
+        else => {
+            logfmt.warn("zig_seed", "what=kept_unreadable path={f} err={t}", .{ logfmt.q(path), e });
+            return &.{};
+        },
+    };
+    return parseKept(arena, text) catch &.{};
+}
+
+/// Writes `seeds` to the kept file in `state_dir` (mode 0600), replacing it whole.
+fn saveKept(arena: std.mem.Allocator, io: std.Io, state_dir: []const u8, seeds: []const config.ZigSeed) !void {
+    var body: std.Io.Writer.Allocating = .init(arena);
+    for (seeds) |k| body.writer.print("{s} {s}\n", .{ k.version, k.sha256 }) catch return error.OutOfMemory;
+    try std.Io.Dir.cwd().createDirPath(io, state_dir);
+    var dir = try std.Io.Dir.cwd().openDir(io, state_dir, .{});
+    defer dir.close(io);
+    var suffix: [4]u8 = undefined;
+    io.random(&suffix);
+    const tmp = try std.fmt.allocPrint(arena, "{s}.{x}.tmp", .{ kept_file, suffix });
+    // Created, never opened: nothing already at the name is written through.
+    var f = try dir.createFile(io, tmp, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    errdefer dir.deleteFile(io, tmp) catch |e| logfmt.warn("zig_seed", "what=kept_temp_not_removed path={f} err={t}", .{ logfmt.q(tmp), e });
+    {
+        defer f.close(io);
+        try f.writeStreamingAll(io, body.writer.buffered());
+    }
+    try dir.rename(tmp, dir, kept_file, io);
+}
+
+/// `resolve` for `list`, but a version an earlier start verified (the kept file in `state_dir`) is
+/// taken from there, downloading nothing; only the others are downloaded and checked, and what
+/// they gave is kept for the next start. The seeds are in `list`'s order.
+pub fn resolveKept(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    list: []const u8,
+    state_dir: []const u8,
+) !Resolved {
+    return resolveKeptWith(arena, gpa, io, list, state_dir, resolve);
+}
+
+fn resolveKeptWith(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    list: []const u8,
+    state_dir: []const u8,
+    comptime resolver: fn (std.mem.Allocator, std.mem.Allocator, std.Io, []const u8) anyerror!Resolved,
+) !Resolved {
+    const wanted = try versions(arena, list);
+    const kept = try loadKept(arena, io, state_dir);
+    var todo: std.ArrayList([]const u8) = .empty;
+    for (wanted) |v| if (findKept(kept, v) == null) try todo.append(arena, v);
+    const got: Resolved = if (todo.items.len == 0)
+        .{ .seeds = &.{}, .unverified = &.{} }
+    else
+        try resolver(arena, gpa, io, try std.mem.join(arena, ",", todo.items));
+    var seeds: std.ArrayList(config.ZigSeed) = .empty;
+    for (wanted) |v| {
+        if (findKept(kept, v)) |k| {
+            std.log.info("Zig seed: {s} verified at an earlier start ({s}/{s})", .{ v, state_dir, kept_file });
+            try seeds.append(arena, k);
+        } else if (findKept(got.seeds, v)) |k| try seeds.append(arena, k);
+    }
+    if (got.seeds.len > 0) saveKept(arena, io, state_dir, seeds.items) catch |e| {
+        if (e == error.Canceled) return error.Canceled;
+        // Not kept: the next start downloads it again, as before.
+        logfmt.warn("zig_seed", "what=kept_not_saved dir={f} err={t}", .{ logfmt.q(state_dir), e });
+    };
+    return .{ .seeds = seeds.items, .unverified = got.unverified };
+}
+
 /// The seeds jobs get, shared by the process's runners: the configured releases (`resolve`, at
 /// startup), and the Zig versions `repo` jobs' tool caches hold (`discover`, from the tool cache's
 /// check in "Set up job", `native/tool_trees.zig`), each verified before any job is seeded from it
@@ -431,4 +546,98 @@ test "Registry: tool cache versions are queued once each, within the cap, and on
     const got = try r.forJob(arena);
     try std.testing.expectEqual(@as(usize, 1), got.seeds.len);
     try std.testing.expectEqualStrings("0.17.0", got.seeds[0].version);
+}
+
+/// 64 times `c`, at compile time: a sha256's length.
+fn hex64(comptime c: u8) *const [64]u8 {
+    const S = struct {
+        const out: [64]u8 = @splat(c);
+    };
+    return &S.out;
+}
+
+/// `resolve` for the kept file's tests: 0.17.0 and 0.16.0 verify, any other version does not, and
+/// each call's list is recorded.
+const FakeResolve = struct {
+    var asked: [4][]const u8 = undefined;
+    var calls: usize = 0;
+    const sha_a = hex64('a');
+    const sha_b = hex64('b');
+
+    fn run(arena: std.mem.Allocator, _: std.mem.Allocator, _: std.Io, list: []const u8) anyerror!Resolved {
+        asked[calls] = try arena.dupe(u8, list);
+        calls += 1;
+        var seeds: std.ArrayList(config.ZigSeed) = .empty;
+        var unverified: std.ArrayList([]const u8) = .empty;
+        for (try versions(arena, list)) |v| {
+            if (std.mem.eql(u8, v, "0.17.0")) {
+                try seeds.append(arena, .{ .version = v, .sha256 = sha_a });
+            } else if (std.mem.eql(u8, v, "0.16.0")) {
+                try seeds.append(arena, .{ .version = v, .sha256 = sha_b });
+            } else try unverified.append(arena, v);
+        }
+        return .{ .seeds = seeds.items, .unverified = unverified.items };
+    }
+};
+
+test "kept seeds: a start downloads only what no earlier start verified, and keeps what it verified" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const dir = try std.fs.path.join(arena, &.{ root, "state" });
+    FakeResolve.calls = 0;
+
+    // The first start: nothing kept, so all three are resolved; the two that verify are kept.
+    const first = try resolveKeptWith(arena, std.testing.allocator, io, "0.17.0,0.15.2,0.16.0", dir, FakeResolve.run);
+    try std.testing.expectEqual(@as(usize, 1), FakeResolve.calls);
+    try std.testing.expectEqualStrings("0.17.0,0.15.2,0.16.0", FakeResolve.asked[0]);
+    try std.testing.expectEqual(@as(usize, 2), first.seeds.len);
+    try std.testing.expectEqualStrings("0.17.0", first.seeds[0].version);
+    try std.testing.expectEqualStrings("0.16.0", first.seeds[1].version);
+    try std.testing.expectEqualStrings("0.15.2", first.unverified[0]);
+    const path = try std.fs.path.join(arena, &.{ dir, kept_file });
+    const st = try std.Io.Dir.cwd().statFile(io, path, .{});
+    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, st.permissions.toMode()) & 0o777);
+
+    // The next start: only the release that did not verify is tried again.
+    const second = try resolveKeptWith(arena, std.testing.allocator, io, "0.17.0,0.15.2,0.16.0", dir, FakeResolve.run);
+    try std.testing.expectEqual(@as(usize, 2), FakeResolve.calls);
+    try std.testing.expectEqualStrings("0.15.2", FakeResolve.asked[1]);
+    try std.testing.expectEqual(@as(usize, 2), second.seeds.len);
+    try std.testing.expectEqualStrings("0.17.0", second.seeds[0].version);
+    try std.testing.expectEqualStrings(FakeResolve.sha_a, second.seeds[0].sha256);
+    try std.testing.expectEqualStrings(FakeResolve.sha_b, second.seeds[1].sha256);
+
+    // All kept: nothing is downloaded at all.
+    const third = try resolveKeptWith(arena, std.testing.allocator, io, "0.16.0, 0.17.0", dir, FakeResolve.run);
+    try std.testing.expectEqual(@as(usize, 2), FakeResolve.calls);
+    try std.testing.expectEqualStrings("0.16.0", third.seeds[0].version);
+    try std.testing.expectEqualStrings("0.17.0", third.seeds[1].version);
+    try std.testing.expectEqual(@as(usize, 0), third.unverified.len);
+}
+
+test "kept seeds: a line that is not a version and a sha256 is left out, and its release downloaded" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const good = "0.17.0 " ++ hex64('c');
+    const text = good ++ "\n0.16.0 " ++ hex64('C') ++ "\n0.15.2 abc\n0.14.1 " ++ hex64('d') ++ " more\n;rm " ++
+        hex64('e') ++ "\n\n0.13.0\n";
+    const kept = try parseKept(arena, text);
+    try std.testing.expectEqual(@as(usize, 1), kept.len);
+    try std.testing.expectEqualStrings("0.17.0", kept[0].version);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = kept_file, .data = "0.17.0 " ++ hex64('z') ++ "\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    FakeResolve.calls = 0;
+    const got = try resolveKeptWith(arena, std.testing.allocator, io, "0.17.0", root, FakeResolve.run);
+    try std.testing.expectEqual(@as(usize, 1), FakeResolve.calls);
+    try std.testing.expectEqualStrings(FakeResolve.sha_a, got.seeds[0].sha256);
 }

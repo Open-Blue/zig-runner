@@ -285,6 +285,11 @@ downloads the release's tarball and `.minisig` from ziglang.org and checks the s
 trusted comment against Zig's public key, pinned in `runner/src/zig_release.zig` (Ed25519 over
 BLAKE2b-512, natively). Only then does the seed build get the tarball's sha256, which it checks the
 tarball it downloads against. A release that doesn't verify isn't seeded, and "Set up job" says so.
+A release that verified is kept in the runner's state directory (`zig-seeds`: a version and its
+sha256 a line, readable by the runner alone), so the next start downloads nothing for it and takes
+jobs at once; without it a restart waited on that download, minutes when ziglang.org was slow. A
+release's tarball never changes, and the seed build still checks the tarball it downloads against
+the kept digest. Delete the file to have every release verified again.
 `RUNNER_ZIG_SEED=<version>=<sha256>` pins one release by digest instead. The seed never takes
 anything from a job, so one seed safely serves `repo` and `untrusted` jobs in every repository.
 
