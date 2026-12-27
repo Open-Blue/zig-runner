@@ -399,7 +399,10 @@ and every test with its sweeps in full (`ZIG_TEST_FULL=1`).
   dynamically linked PIEs, not the release's static PIE, and the network library (`runner/rust/zr-net`)
   is built into them instrumented, by a pinned nightly Rust with `-Zsanitizer=thread -Zbuild-std`
   (`build-zr-net.sh ... tsan`; docs/rust-net.md, "ThreadSanitizer"). The Database tests job also
-  runs the library's own tests under it (`cargo-test.sh tsan`).
+  runs the library's own tests under it (`cargo-test.sh tsan`). TSan does not intercept `mremap`,
+  which Zig's page allocator grows large buffers with, and reported a race that was none;
+  `runner/src/tsan_mremap.zig` is that interceptor, in these builds only, and
+  `tsan-mremap-check.sh` checks before the tests that it is still needed and hides no real race.
 - **Stress** runs the concurrency-sensitive tests (cancels, deadlines, the memory gate, the native
   store's locks, the database, the broker's long-poll, log uploads;
   `.github/scripts/zig-race-tests.sh` names them) 100 times under stress-ng's CPU and memory load,

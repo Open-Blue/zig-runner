@@ -110,6 +110,7 @@ comptime {
     _ = @import("native/oci/layer.zig");
     _ = @import("native/oci/zstd.zig");
     _ = @import("c_alloc.zig");
+    _ = @import("tsan_mremap.zig");
     _ = @import("native/oci/libzstd.zig");
     _ = @import("native/oci/zlibng.zig");
     _ = @import("native/oci/registry.zig");
