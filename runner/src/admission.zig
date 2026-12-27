@@ -626,6 +626,10 @@ pub const Admission = struct {
         /// Room to leave for a job ahead of this one in the listener's line that did not fit:
         /// what passes it must leave it room to start, or it would never start (#415's rule).
         ahead_mb: u64 = 0,
+        /// Whether the runner offered the job is counted in `polling` (a pool's runner picking a
+        /// job it is about to take, `gitea/pick.zig`): its own polling reservation is the job's,
+        /// not one beside it.
+        claimed: bool = false,
     };
 
     /// How an offered job fares at the gate (`offer`).
@@ -656,13 +660,14 @@ pub const Admission = struct {
         const signal = a.signals(now_ms);
         const full_est = a.startEstimate(o.key);
         const est: u32 = if (o.trusted) full_est else @min(Learned.min_mb, full_est);
-        var r = a.withHead(a.reserved(now_ms, a.polling, false), null, now_ms);
+        const polling = a.polling -| @intFromBool(o.claimed);
+        var r = a.withHead(a.reserved(now_ms, polling, false), null, now_ms);
         r.jobs += 1;
         r.mb += est + o.ahead_mb;
         const hold = decide(a.limits, signal, r, false) orelse
             a.cooldownHold(a.slots.len, est, now_ms);
         // A machine that cannot fit the job even idle still runs it, alone, as the first in line.
-        if (hold) |h| if ((h != .memory and h != .total) or !a.idleFor(h, false) or o.ahead_mb > 0)
+        if (hold) |h| if ((h != .memory and h != .total) or !a.idleFor(h, o.claimed) or o.ahead_mb > 0)
             return .{ .held = h };
         const entry = a.freePending() orelse return .full;
         entry.* = .{ .request_id = o.request_id, .est_mb = est };
@@ -685,6 +690,22 @@ pub const Admission = struct {
             p.* = .{};
             a.changed();
         };
+    }
+
+    /// Whether jobs of `key` were seen to take memory (`Learned`): for a caller that has more than
+    /// one key a job may be under, to find the one its runs were learned as.
+    pub fn knows(a: *Admission, key: u64) bool {
+        a.mu.lockUncancelable(a.io);
+        defer a.mu.unlock(a.io);
+        return a.learned.estimate(key) != null;
+    }
+
+    /// For tests outside this file (`gitea/poller.zig`'s pick): jobs of `key` were seen to take
+    /// `mb`.
+    pub fn learnForTest(a: *Admission, key: u64, mb: u32) void {
+        a.mu.lockUncancelable(a.io);
+        defer a.mu.unlock(a.io);
+        _ = a.learned.record(key, mb);
     }
 
     /// What `offer` would reserve for a trusted job of `key`, for a listener to leave room for one

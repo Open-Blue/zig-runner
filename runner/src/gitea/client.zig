@@ -221,6 +221,63 @@ pub const Client = struct {
         };
     }
 
+    /// Asks Forgejo (15 and later) for the one job `handle` names (`FetchSingleTask`), as
+    /// forgejo-runner's `job --handle` does (`internal/app/poll/single.go`): null when it is gone,
+    /// taken by another runner, or not one this runner may run. No `tasksVersion` is sent: Forgejo
+    /// picks only for a version other than its latest (`routers/api/actions/runner/runner.go`), and
+    /// the job was just seen waiting. `request_key` is the fetch's (`fetchTask`), so an answer lost
+    /// on its way is answered again.
+    pub fn fetchSingleTask(
+        c: Client,
+        arena: Allocator,
+        io: std.Io,
+        handle: []const u8,
+        request_key: []const u8,
+        failure: *Failure,
+    ) !?Task {
+        var body: std.Io.Writer.Allocating = .init(arena);
+        try body.writer.writeAll("{\"handle\":");
+        try std.json.Stringify.value(handle, .{}, &body.writer);
+        try body.writer.writeByte('}');
+        const key = [_]std.http.Header{.{ .name = request_key_header, .value = request_key }};
+        const extra: []const std.http.Header = if (request_key.len > 0) &key else &.{};
+        const text = try c.callWith(arena, io, "FetchSingleTask", body.written(), .never, extra, failure);
+        const parsed = std.json.parseFromSliceLeaky(
+            struct { task: ?task_mod.Wire = null },
+            arena,
+            text,
+            .{ .ignore_unknown_fields = true },
+        ) catch return error.BadResponse;
+        const tw = parsed.task orelse return null;
+        return task_mod.fromWire(arena, tw) catch |e| switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.BadTask => error.BadResponse,
+        };
+    }
+
+    /// GET `<instance>/api/v1/<path>` with `token`, Forgejo's REST API (the runner's own token is
+    /// not one it takes): the answer's body, or a refusal in `failure`.
+    pub fn rest(
+        c: Client,
+        arena: Allocator,
+        io: std.Io,
+        path: []const u8,
+        token: []const u8,
+        failure: *Failure,
+    ) ![]const u8 {
+        const url = try std.fmt.allocPrint(arena, "{s}/api/v1/{s}", .{ c.url, path });
+        const r = try broker.request(arena, io, .GET, url, null, .{
+            .token = token,
+            .deadline = c.deadline,
+            .max_body = 4 * 1024 * 1024,
+            .resend = .once_more,
+        });
+        if (r.status == .ok) return r.body;
+        failure.* = refusal(arena, r);
+        if (r.status == .unauthorized or r.status == .forbidden) return error.Unauthenticated;
+        return error.Rejected;
+    }
+
     /// Reports the task's state (`UpdateTask`): its steps, and once it has one its result, and the
     /// outputs the instance has not accepted yet. The answer's result is the instance's own: a
     /// result the runner did not send means the instance has ended the task (a cancel).

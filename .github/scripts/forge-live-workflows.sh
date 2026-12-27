@@ -110,6 +110,19 @@ jobs:
       - run: echo "job ${{ matrix.n }} of the burst"
 EOF
 		;;
+	# The job pick's check (Forgejo 15 and later; forge-live.sh puts this one only there): one job,
+	# looked at through the API and taken by its handle.
+	pick)
+		cat <<'EOF'
+name: pick
+on: workflow_dispatch
+jobs:
+  j:
+    runs-on: live
+    steps:
+      - run: echo "a task taken by its handle"
+EOF
+		;;
 	# The lost-answer check (Forgejo 15 and later; forge-live.sh puts this one only there): one
 	# job, whose first answer the proxy loses.
 	lost)

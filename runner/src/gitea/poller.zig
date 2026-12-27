@@ -20,6 +20,8 @@ const run = @import("run.zig");
 const reach = @import("reach.zig");
 const net = @import("../native/net.zig");
 const uuid = @import("../uuid.zig");
+const admission = @import("../admission.zig");
+const pick_mod = @import("pick.zig");
 
 const Allocator = std.mem.Allocator;
 const Client = client_mod.Client;
@@ -74,6 +76,17 @@ const Shared = struct {
     key: [36]u8 = undefined,
     /// Whether `key` has had its answer, and the next fetch makes a new one.
     key_spent: bool = true,
+    /// Forgejo's job pick (`RUNNER_FORGEJO_JOB_PICK`, `pick.zig`), when it is on. Under `fetching`.
+    pick: ?pick_mod.Pick = null,
+    /// The runners of the pool: as many reservations as the gate may hold for jobs picked and not
+    /// yet taken (`Admission.pending`, made at the first pick).
+    runners: u32 = 1,
+    pending: []admission.Admission.Pending = &.{},
+    /// The first job the pick found waiting for room, and since when (awake clock, ms): it is said
+    /// once, and once it has waited `PriorityConfig.age_step_ms` the jobs behind it leave it room
+    /// (`pick.choose`).
+    held_id: u64 = 0,
+    held_since_ms: i64 = 0,
 
     const Queued = struct {
         text: []u8,
@@ -81,8 +94,9 @@ const Shared = struct {
         counted: bool,
     };
 
-    /// A task for a runner, and whether it was taken through the idle exit.
-    const Taken = struct { task: client_mod.Task, counted: bool };
+    /// A task for a runner, whether it was taken through the idle exit, and the id of the job the
+    /// pick took it for (0 for none), whose reservation the runner takes (`Gate.take`).
+    const Taken = struct { task: client_mod.Task, counted: bool, picked: u64 = 0 };
     const Took = union(enum) { task: Taken, none, exit: loop.Exit };
 
     /// Whether a fetch's answer reached the runner, read or not, which spends its request key. One
@@ -125,7 +139,7 @@ const Shared = struct {
                 .exit => |e| return e,
                 .none => {},
                 .task => |t| {
-                    slot.runTask(arena, t.task);
+                    slot.runTask(arena, t.task, t.picked);
                     if (t.counted) if (c.idle) |i| i.end(i.now());
                 },
             }
@@ -165,6 +179,18 @@ const Shared = struct {
         // has decided, no fetch goes out. A fetch that brought nothing does not reset the idle
         // time; a task's end does.
         if (c.idle) |i| if (!i.begin()) return .{ .exit = .done };
+        if (sh.pick) |*p| if (!p.off) if (c.gate) |g| switch (sh.pickOne(slot, arena, p, g)) {
+            .task => |t| return .{ .task = .{ .task = t.task, .counted = c.idle != null, .picked = t.id } },
+            .wait => {
+                if (c.idle) |i| i.cancel();
+                var jitter: [4]u8 = undefined;
+                c.io.random(&jitter);
+                sleepOrStop(c.io, sh.pace.waitMs(1, std.mem.readInt(u32, &jitter, .little))) catch
+                    return .{ .exit = .done };
+                return .none;
+            },
+            .fetch => {},
+        };
         var failure: Failure = .{};
         const sent = sh.tasks_version.load(.acquire);
         const capacity = sh.ready.load(.acquire);
@@ -223,6 +249,98 @@ const Shared = struct {
         return .none;
     }
 
+    const Picked = union(enum) {
+        /// A job the gate has room for, taken by its handle.
+        task: struct { task: client_mod.Task, id: u64 },
+        /// Nothing to take now (none fits, or another runner took the one chosen): look again
+        /// after the pace's interval.
+        wait,
+        /// Fetch as without the pick: nothing waits for the runner's labels, or the look failed.
+        fetch,
+    };
+
+    /// Forgejo's job pick (`pick.zig`): the jobs waiting, the first the gate has room for taken by
+    /// its handle. Under `fetching`.
+    fn pickOne(sh: *Shared, slot: *Slot, arena: Allocator, p: *pick_mod.Pick, g: *admission.Gate) Picked {
+        const c = slot.c;
+        const memory = g.pool;
+        sh.ensurePending(memory) catch return .fetch;
+        var failure: Failure = .{};
+        const cands = p.candidates(sh.client, arena, c.io, memory, &failure) catch |e| {
+            if (e == error.Canceled) return .wait;
+            if (!p.warned) slot.tell(arena, "warn: kind=forgejo_job_pick_failed err={s} http={d} message={f} " ++
+                "action=\"fetching as without RUNNER_FORGEJO_JOB_PICK until looking works again\"", .{
+                @errorName(e), @backingInt(failure.status), logfmt.q(failure.message),
+            });
+            p.warned = true;
+            return .fetch;
+        };
+        if (p.warned) slot.tell(arena, "forgejo job pick: looking at the waiting jobs works again", .{});
+        p.warned = false;
+        if (cands.len == 0) return .fetch;
+        const now_ms = std.Io.Clock.awake.now(c.io).toMilliseconds();
+        const age_ms = c.cfg.admission_limits.priority.age_step_ms;
+        const keep = if (sh.held_id != 0 and now_ms - sh.held_since_ms >= age_ms) sh.held_id else 0;
+        const choice = pick_mod.choose(memory, cands, g.claimed, keep);
+        const first_held: ?usize = switch (choice) {
+            .none => null,
+            .held => |h| h.index,
+            .take => |t| t.passed,
+        };
+        if (first_held) |i| {
+            const job = cands[i].job;
+            if (job.id != sh.held_id) {
+                sh.held_id = job.id;
+                sh.held_since_ms = now_ms;
+                if (choice == .held) slot.tell(arena, "job '{s}' waits on the instance for room in " ++
+                    "memory, and is left for a runner that has it: {f}", .{ job.name, choice.held.hold });
+            }
+        } else sh.held_id = 0;
+        const chosen = switch (choice) {
+            .none, .held => return .wait,
+            .take => |t| t,
+        };
+        const cand = cands[chosen.index];
+        if (chosen.forced) |h| slot.tell(arena, "job '{s}' is taken without the room it asks for, as " ++
+            "nothing else runs or is about to: {f}", .{ cand.job.name, h });
+        if (sh.key_spent) uuid.v4(c.io, &sh.key);
+        const got = sh.client.fetchSingleTask(arena, c.io, cand.job.handle, &sh.key, &failure);
+        sh.key_spent = answered(got);
+        const task = got catch |e| {
+            memory.dropPending(cand.job.id);
+            if (e == error.Canceled) return .wait;
+            if (e == error.Rejected and std.mem.eql(u8, failure.code, "unimplemented")) {
+                p.off = true;
+                slot.tell(arena, "warn: kind=forgejo_job_pick_off why=\"the instance has no FetchSingleTask " ++
+                    "(Forgejo 15 and later have it)\" action=\"fetching as without RUNNER_FORGEJO_JOB_PICK\"", .{});
+                return .fetch;
+            }
+            slot.tell(arena, "warn: kind=forgejo_job_pick_take_failed job={d} err={s} message={f}", .{
+                cand.job.id, @errorName(e), logfmt.q(failure.message),
+            });
+            return .fetch;
+        } orelse {
+            memory.dropPending(cand.job.id);
+            slot.tell(arena, "job '{s}' was taken by another runner before this one: looking again", .{cand.job.name});
+            return .wait;
+        };
+        slot.tell(arena, "runner {d}: picked job '{s}' (job {d}) by its handle: the memory gate has room for it", .{
+            slot.index, cand.job.name, cand.job.id,
+        });
+        return .{ .task = .{ .task = task, .id = cand.job.id } };
+    }
+
+    /// The gate's reservations for jobs picked and not yet taken, one for each runner, made once.
+    fn ensurePending(sh: *Shared, memory: *admission.Admission) !void {
+        if (sh.pending.len > 0) return;
+        const entries = try sh.gpa.alloc(admission.Admission.Pending, sh.runners);
+        @memset(entries, .{});
+        memory.mu.lockUncancelable(memory.io);
+        memory.pending = entries;
+        memory.mu.unlock(memory.io);
+        sh.pending = entries;
+    }
+
     /// Queues a task the instance gave the pool for a runner waiting. Under `fetching`. The
     /// idle exit counts it from here, so the pool does not stop with it queued: the fetch's own
     /// `begin` holds the exit off until now, so this one is let through.
@@ -247,6 +365,8 @@ const Shared = struct {
     /// What is still queued once the pool's runners have all stopped: a task the instance sent
     /// beyond what was asked for, which no runner came back for. Said, and let go.
     fn drop(sh: *Shared, c: loop.Runner) void {
+        if (sh.pick) |*p| p.deinit();
+        sh.gpa.free(sh.pending);
         for (sh.queued.items) |q| {
             loop.sayUnallocated(c, "warn: kind=gitea_task_not_run why=\"the pool stopped before a runner was free for it\"", .{});
             if (q.counted) if (c.idle) |i| i.cancel();
@@ -263,13 +383,17 @@ const Slot = struct {
 
     /// Runs the task the instance handed this runner, and reports it (`run.task`). Its end frees
     /// the memory gate's reservation, as a GitHub job's does.
-    fn runTask(s: *Slot, arena: Allocator, t: client_mod.Task) void {
+    fn runTask(s: *Slot, arena: Allocator, t: client_mod.Task, picked: u64) void {
         const c = s.c;
         const what = t.describe(arena) catch |e| std.fmt.allocPrint(arena, "task {d} ({s})", .{ t.id, @errorName(e) }) catch "a task";
         s.tell(arena, "runner {d}: fetched {s}", .{ s.index, what });
         // The instance has handed it a job: it stops polling for the gate, which reserves the
         // job's memory from here (`Gate.leave`, `Admitted.begin`).
-        if (c.gate) |g| g.leave(true);
+        if (c.gate) |g| {
+            g.leave(true);
+            // A job the pick chose reserves what the gate admitted it with, from here.
+            if (picked != 0) _ = g.take(picked);
+        }
         run.task(c, s.shared.client, t);
         // What the job's end said on the slot's own writer (native phases, `job-end:`) is not left
         // for the buffer to fill: `serve` flushes it after each cycle too.
@@ -332,6 +456,19 @@ pub fn pool(c: loop.Runner, n: u32, warm: anytype) !loop.Exit {
             .max_ms = cfg.gitea_fetch_interval_max_secs *| 1000,
         },
     };
+    shared.runners = @max(n, 1);
+    if (cfg.forgejo_job_pick.len > 0) {
+        if (cfg.admission) {
+            shared.pick = .{
+                .gpa = c.gpa,
+                .token = cfg.forgejo_peek_token,
+                .jobs_path = try pick_mod.jobsPath(c.arena, cfg.forgejo_job_pick, try splitLabels(c.arena, cfg.labels)),
+            };
+            try c.log.say(try std.fmt.allocPrint(c.arena, "forgejo job pick ({s}): each runner takes, by " ++
+                "its handle, a waiting job the memory gate has room for (RUNNER_FORGEJO_JOB_PICK)", .{cfg.forgejo_job_pick}));
+        } else try c.log.say("forgejo job pick: off, as the memory gate is (RUNNER_ADMISSION=0): " ++
+            "it would have nothing to choose by");
+    }
     defer shared.drop(pooled);
     return loop.poolWith(pooled, n, &shared);
 }
@@ -706,6 +843,194 @@ test "a Forgejo pool runs every task one fetch brought, each on a runner of its 
         try std.testing.expect(std.mem.indexOf(u8, body, "\"taskCapacity\":\"4\"") == null);
     }
     try std.testing.expect(std.mem.indexOf(u8, log, "gitea_task_not_run") == null);
+}
+
+/// A memory gate for the pick's tests: `available_mb` free, a job of "test" learned at 2.6 GB and
+/// one of "lint" at 0.2 GB in zr/app's `.forgejo/workflows/ci.yml`, and the runner polling.
+const PickGate = struct {
+    slots: [2]admission.Admission.Slot = undefined,
+    pool: admission.Admission = undefined,
+    gate: admission.Gate = undefined,
+
+    const heavy = admission.jobKeyIn(true, "zr/app", "zr/app/.forgejo/workflows/ci.yml", "test");
+    const light = admission.jobKeyIn(true, "zr/app", "zr/app/.forgejo/workflows/ci.yml", "lint");
+
+    fn init(pg: *PickGate, r: *Rig, available_mb: u64) !void {
+        const io = std.testing.io;
+        var text: [64]u8 = undefined;
+        try r.dir.dir.writeFile(io, .{
+            .sub_path = "meminfo",
+            .data = try std.fmt.bufPrint(&text, "MemAvailable: {d} kB\n", .{available_mb * 1024}),
+        });
+        const dir = try r.dir.dir.realPathFileAlloc(io, ".", r.arena.allocator());
+        pg.pool = .init(io, .{ .margin_percent = 0 }, &pg.slots);
+        pg.pool.paths = .{
+            .meminfo = try std.fs.path.join(r.arena.allocator(), &.{ dir, "meminfo" }),
+            .pressure = "/nonexistent",
+        };
+        pg.pool.learnForTest(heavy, 2600);
+        pg.pool.learnForTest(light, 200);
+        pg.gate = .{ .pool = &pg.pool, .slot = 0 };
+        try std.testing.expect(pg.gate.check() == null);
+    }
+
+    /// Another runner's job admitted and about to start: it holds `key`'s room, and the machine
+    /// is not idle.
+    fn other(pg: *PickGate, sh: *Shared, key: u64) !void {
+        try sh.ensurePending(&pg.pool);
+        try std.testing.expect(pg.pool.offer(.{ .request_id = 999, .key = key }) == .admitted);
+    }
+};
+
+/// The answers of a Forgejo instance for the pick's look: `jobs` waiting, all in zr/app's run 9 of
+/// `ci.yml`, not a fork's.
+fn pickAnswers(s: *testserver.Server, jobs: []const u8) !void {
+    try s.replyAlways("admin/actions/runners/jobs?labels=ubuntu", "200 OK", jobs);
+    try s.replyAlways("repositories/1", "200 OK", "{\"id\":1,\"full_name\":\"zr/app\"}");
+    try s.replyAlways("repos/zr/app/actions/runs/9", "200 OK", "{\"id\":9,\"workflow_id\":\"ci.yml\",\"is_fork_pull_request\":false}");
+}
+
+const heavy_then_light =
+    \\[{"id":5,"handle":"h-heavy","repo_id":1,"run_id":9,"name":"test","status":"waiting"},
+    \\ {"id":4,"handle":"h-run","repo_id":1,"run_id":9,"name":"build","status":"running"},
+    \\ {"id":6,"handle":"h-light","repo_id":1,"run_id":9,"name":"lint","status":"waiting"}]
+;
+
+fn pickShared(s: *testserver.Server, buf: []u8) Shared {
+    return .{
+        .gpa = std.testing.allocator,
+        .client = .{ .url = s.url(buf), .flavor = .forgejo, .uuid = "u", .token = "t" },
+        .pace = .{ .interval_ms = 1, .max_ms = 1 },
+        .pick = .{ .gpa = std.testing.allocator, .token = "peek-secret", .jobs_path = "admin/actions/runners/jobs?labels=ubuntu" },
+        .runners = 2,
+    };
+}
+
+const single_task = "{\"task\":{\"id\":\"61\",\"workflowPayload\":\"am9iczoge30K\"},\"tasksVersion\":\"3\"}";
+
+test "the Forgejo pick takes the waiting job the gate has room for, by its handle, over a heavier one ahead (#231)" {
+    var r: Rig = undefined;
+    try r.init("forgejo");
+    defer r.deinit();
+    const s = &r.server;
+    const arena = r.arena.allocator();
+    var pg: PickGate = .{};
+    // 0.5 GB free past the 1.5 GB kept free, 0.2 GB of it about to be taken: room for the light
+    // job, not the heavy one.
+    try pg.init(&r, 1536 + 500);
+    try pickAnswers(s, heavy_then_light);
+    try s.reply("FetchSingleTask", "200 OK", single_task);
+    var c = r.runner();
+    c.gate = &pg.gate;
+    var buf: [64]u8 = undefined;
+    var sh = pickShared(s, &buf);
+    defer sh.drop(c);
+    try pg.other(&sh, PickGate.light);
+    var slot: Slot = .{ .shared = &sh, .c = c, .index = 0 };
+    const got = sh.take(&slot, arena);
+    try std.testing.expectEqual(@as(i64, 61), got.task.task.id);
+    try std.testing.expectEqual(@as(u64, 6), got.task.picked);
+    try std.testing.expectEqualStrings("{\"handle\":\"h-light\"}", s.nth("FetchSingleTask", 0).body);
+    try std.testing.expectEqual(@as(usize, 36), s.nth("FetchSingleTask", 0).request_key.len);
+    try std.testing.expectEqualStrings("Bearer peek-secret", s.nth("admin/actions/runners/jobs?labels=ubuntu", 0).authorization);
+    try std.testing.expectEqual(@as(usize, 0), s.count("FetchTask"));
+    // The runner given it takes the reservation it was admitted with.
+    pg.gate.leave(true);
+    try std.testing.expect(pg.gate.take(got.task.picked));
+    try std.testing.expect(std.mem.indexOf(u8, r.out.written(), "picked job 'lint' (job 6) by its handle") != null);
+}
+
+test "the Forgejo pick takes nothing while no waiting job fits, and the job once memory frees (#231)" {
+    var r: Rig = undefined;
+    try r.init("forgejo");
+    defer r.deinit();
+    const s = &r.server;
+    const arena = r.arena.allocator();
+    var pg: PickGate = .{};
+    // 1.5 GB kept free (RUNNER_MIN_MEM_AVAILABLE_MB's default), room for one heavy job beside it, and
+    // that room about to be taken by another runner's.
+    try pg.init(&r, 1536 + 2600 + 400);
+    try pickAnswers(s, "[{\"id\":5,\"handle\":\"h-heavy\",\"repo_id\":1,\"run_id\":9,\"name\":\"test\",\"status\":\"waiting\"}]");
+    try s.reply("FetchSingleTask", "200 OK", single_task);
+    var c = r.runner();
+    c.gate = &pg.gate;
+    var buf: [64]u8 = undefined;
+    var sh = pickShared(s, &buf);
+    defer sh.drop(c);
+    try pg.other(&sh, PickGate.heavy);
+    var slot: Slot = .{ .shared = &sh, .c = c, .index = 0 };
+    for (0..2) |_| try std.testing.expect(sh.take(&slot, arena) == .none);
+    try std.testing.expectEqual(@as(usize, 0), s.count("FetchSingleTask"));
+    try std.testing.expectEqual(@as(usize, 0), s.count("FetchTask"));
+    // Said once, not each round.
+    const said = "job 'test' waits on the instance for room in memory";
+    const log = r.out.written();
+    const at = std.mem.indexOf(u8, log, said).?;
+    try std.testing.expect(std.mem.indexOf(u8, log[at + said.len ..], said) == null);
+    // The other job was taken elsewhere after all: its room is free.
+    pg.pool.dropPending(999);
+    const got = sh.take(&slot, arena);
+    try std.testing.expectEqual(@as(u64, 5), got.task.picked);
+    try std.testing.expectEqualStrings("{\"handle\":\"h-heavy\"}", s.nth("FetchSingleTask", 0).body);
+}
+
+test "a job the Forgejo pick chose and another runner took first is let go, and the next look takes a job again (#231)" {
+    var r: Rig = undefined;
+    try r.init("forgejo");
+    defer r.deinit();
+    const s = &r.server;
+    const arena = r.arena.allocator();
+    var pg: PickGate = .{};
+    try pg.init(&r, 8000);
+    try pickAnswers(s, heavy_then_light);
+    // The heavy job went to another runner between the look and the take.
+    try s.reply("FetchSingleTask", "200 OK", "{\"tasksVersion\":\"3\"}");
+    try s.reply("FetchSingleTask", "200 OK", single_task);
+    var c = r.runner();
+    c.gate = &pg.gate;
+    var buf: [64]u8 = undefined;
+    var sh = pickShared(s, &buf);
+    // One entry: a reservation not let go would leave none for the next job.
+    sh.runners = 1;
+    defer sh.drop(c);
+    var slot: Slot = .{ .shared = &sh, .c = c, .index = 0 };
+    try std.testing.expect(sh.take(&slot, arena) == .none);
+    try std.testing.expect(std.mem.indexOf(u8, r.out.written(), "job 'test' was taken by another runner") != null);
+    const got = sh.take(&slot, arena);
+    try std.testing.expectEqual(@as(i64, 61), got.task.task.id);
+    try std.testing.expectEqual(@as(usize, 2), s.count("admin/actions/runners/jobs?labels=ubuntu"));
+    try std.testing.expectEqual(@as(usize, 2), s.count("FetchSingleTask"));
+    // The repository and the run were looked up once.
+    try std.testing.expectEqual(@as(usize, 1), s.count("repositories/1"));
+    try std.testing.expectEqual(@as(usize, 1), s.count("repos/zr/app/actions/runs/9"));
+}
+
+test "a Forgejo pick whose look fails fetches as without it, and says so once (#231)" {
+    var r: Rig = undefined;
+    try r.init("forgejo");
+    defer r.deinit();
+    const s = &r.server;
+    const arena = r.arena.allocator();
+    var pg: PickGate = .{};
+    try pg.init(&r, 8000);
+    try s.replyAlways("admin/actions/runners/jobs?labels=ubuntu", "403 Forbidden", "{\"message\":\"token does not have at least one of required scope(s)\"}");
+    try s.reply("FetchTask", "200 OK", try tasksAnswer(arena, &.{51}));
+    try s.replyAlways("FetchTask", "200 OK", "{\"tasksVersion\":\"3\"}");
+    var c = r.runner();
+    c.gate = &pg.gate;
+    var buf: [64]u8 = undefined;
+    var sh = pickShared(s, &buf);
+    defer sh.drop(c);
+    var slot: Slot = .{ .shared = &sh, .c = c, .index = 0 };
+    try std.testing.expectEqual(@as(i64, 51), sh.take(&slot, arena).task.task.id);
+    try std.testing.expectEqual(@as(usize, 0), sh.queued.items.len);
+    try std.testing.expect(sh.take(&slot, arena) == .none);
+    try std.testing.expectEqual(@as(usize, 2), s.count("FetchTask"));
+    try std.testing.expectEqual(@as(usize, 0), s.count("FetchSingleTask"));
+    const log = r.out.written();
+    const said = "kind=forgejo_job_pick_failed";
+    const at = std.mem.indexOf(u8, log, said).?;
+    try std.testing.expect(std.mem.indexOf(u8, log[at + said.len ..], said) == null);
 }
 
 test "a pool registers once, keeps the registration, fetches, runs the task and reports it" {
