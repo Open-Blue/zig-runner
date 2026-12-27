@@ -36,6 +36,49 @@ be removed from the environment. Starting again declares the labels again, so a 
 instance's reason; delete the state file to register a new one. A state file left from another
 instance is not used.
 
+### Making a registration token
+
+`zig-runner token` makes one from the command line, so a new machine needs no visit to the
+instance's website (#949). It reads the settings as the runner does, from the environment or
+`--env-file`, and uses `RUNNER_GITEA_API_TOKEN`: an access token of an owner or admin of the scope,
+which the runner itself never sends. On Gitea the token needs the write scope that matches:
+`write:repository` for a repository, `write:organization` for an organization, `write:user` for a
+user, `write:admin` for the instance.
+
+```sh
+# Printed alone on stdout:
+sudo zig-runner token --env-file=/etc/zig-runner.env --scope=org:acme
+# Or set as RUNNER_GITEA_REGISTRATION_TOKEN in the env file, and not printed:
+sudo zig-runner token --env-file=/etc/zig-runner.env --scope=org:acme --write=/etc/zig-runner.env
+```
+
+`--scope` is `repo:<owner>/<name>`, `org:<name>`, `user` (the token's own user) or `admin` (the
+whole instance), as for `RUNNER_FORGEJO_JOB_PICK`, whose scope it takes when it is not given.
+`--write` changes only that setting's lines, or adds one, and writes the file anew with mode 0600
+through a file beside it, renamed over it.
+
+What each forge answers to `/api/v1/<scope>/actions/runners/registration-token`:
+
+| | Makes it on | The other method | Each time |
+|---|---|---|---|
+| Gitea 28 | `POST` | `GET` is 404 (the path is read as a runner's id) | the same token, until it is reset |
+| Forgejo 16 | `GET` | `POST` is 405 | a new token; the ones before still register |
+
+The command asks each forge its own way first and the other way after a 404 or 405, for a version
+that moved. Forgejo 16 marks the `GET` deprecated in favour of `POST /api/v1/<scope>/actions/runners`
+(`{"name": ...}`), which registers a runner outright and answers its `uuid` and `token`, the
+credentials the runner otherwise gets from its own registration. The runner still registers itself
+with a registration token, so the command makes one of those.
+
+The same by hand, with the instance's own CLI on its host (no access token needed) or with `curl`:
+
+```sh
+gitea actions generate-runner-token --scope acme                  # Gitea, as the git user
+forgejo forgejo-cli actions generate-runner-token --scope acme    # Forgejo
+curl -fsS -X POST -H "Authorization: token $TOKEN" https://git.example.com/api/v1/orgs/acme/actions/runners/registration-token   # Gitea
+curl -fsS -H "Authorization: token $TOKEN" https://git.example.com/api/v1/orgs/acme/actions/runners/registration-token           # Forgejo
+```
+
 `RUNNER_COUNT` runners share the one registration (act_runner's and forgejo-runner's `capacity`),
 each running one task at a time. They take turns to ask: one fetch at a time for the pool, as
 forgejo-runner does. A fetch from Forgejo (14 and later) asks for a task for each runner that is

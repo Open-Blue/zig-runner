@@ -16,6 +16,8 @@ const gpa = std.testing.allocator;
 /// What the server was asked: the method named in the path, the runner headers and the JSON body.
 pub const Call = struct {
     method: []const u8,
+    /// The request line's method: `POST` for the runner protocol, `GET` or another for an API call.
+    verb: []const u8,
     uuid: []const u8,
     token: []const u8,
     content_type: []const u8,
@@ -100,6 +102,7 @@ pub const Server = struct {
         s.kept.deinit(gpa);
         for (s.calls.items) |c| {
             gpa.free(c.method);
+            gpa.free(c.verb);
             gpa.free(c.uuid);
             gpa.free(c.token);
             gpa.free(c.content_type);
@@ -250,7 +253,7 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
     var r = conn.reader(io, &rb);
     const first = r.interface.takeDelimiterInclusive('\n') catch return .close;
     var parts = std.mem.tokenizeAny(u8, first, " \r\n");
-    _ = parts.next() orelse return .close;
+    const verb = parts.next() orelse return .close;
     const path = parts.next() orelse return .close;
     if (std.mem.eql(u8, path, "/quit")) return .quit;
 
@@ -294,6 +297,7 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
     s.mu.lockUncancelable(io);
     s.calls.append(gpa, .{
         .method = gpa.dupe(u8, method) catch @panic("oom"),
+        .verb = gpa.dupe(u8, verb) catch @panic("oom"),
         .uuid = gpa.dupe(u8, uuid) catch @panic("oom"),
         .token = gpa.dupe(u8, token) catch @panic("oom"),
         .content_type = gpa.dupe(u8, content_type) catch @panic("oom"),

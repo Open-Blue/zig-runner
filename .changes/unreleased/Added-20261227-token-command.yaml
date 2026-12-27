@@ -1,0 +1,3 @@
+kind: Added
+body: '`zig-runner token` makes a runner registration token from the command line with the credential the runner''s settings hold: `GH_TOKEN` or the App on GitHub, the new `RUNNER_GITEA_API_TOKEN` on Gitea and Forgejo. It prints the token, or with `--write` sets `RUNNER_GITEA_REGISTRATION_TOKEN` in the env file, so a new machine needs no visit to the forge''s website (#949).'
+time: 2026-12-27T07:00:00.000000+00:00

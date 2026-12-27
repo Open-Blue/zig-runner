@@ -526,6 +526,32 @@ cd runner && ZIG_TEST_FILTER="native services" ../.github/scripts/zig-test.sh
 
 The services tests skip rootless, saying what is missing, on a machine without these.
 
+## Making a registration token
+
+`zig-runner token` makes a runner registration token with the credential the runner's settings
+already hold, and prints it alone on stdout (#949). It reads the settings as the runner does, from
+the environment or `--env-file`, and `zig-runner token --help` lists its flags.
+
+- **GitHub:** with `GH_TOKEN` or the GitHub App, for `GH_SCOPE` or the `--scope` given
+  (`repo:<owner>/<name>`, `<owner>/<name>` or `org:<name>`): `POST
+  /repos/{owner}/{repo}/actions/runners/registration-token` (or `/orgs/{org}/...`). The token lasts
+  an hour; its expiry goes to stderr. The runner does not need one, since it registers its runners
+  with the same credential (JIT configurations). It is for what does need one: actions/runner's
+  `config.sh --token`, say. `--write` is refused for GitHub, as no setting reads such a token.
+- **Gitea and Forgejo:** with `RUNNER_GITEA_API_TOKEN`, for `--scope` (`repo:`, `org:`, `user` or
+  `admin`). `--write=FILE` sets `RUNNER_GITEA_REGISTRATION_TOKEN` in the env file instead of
+  printing it. What each forge answers, and the same by hand, is in docs/GITEA.md, "Making a
+  registration token".
+
+```sh
+sudo zig-runner token --env-file=/etc/zig-runner.env                       # GitHub, GH_SCOPE
+sudo zig-runner token --env-file=/etc/zig-runner.env --scope=org:acme --write=/etc/zig-runner.env
+```
+
+No line on stderr names the token, and `RUNNER_GITEA_API_TOKEN` is redacted like the runner's other
+secrets. A refusal says the forge's status and message (`error: kind=token err=Refused http=403
+message=...`) and exits 2; a setting that is missing or wrong exits 1.
+
 ## Updating
 
 Releases are published on GitHub ([docs/CI.md](CI.md), "Releasing"); a machine is updated by hand.
