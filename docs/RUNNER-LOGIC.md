@@ -252,6 +252,7 @@ flowchart LR
     subgraph Reserved["What is reserved"]
         Polling["each polling runner:<br/>the unknown-job size"]
         Ramp["each job started<br/>in the last 120 s:<br/>its estimate"]
+        Grow["of the jobs' shared total:<br/>each older job's learned size<br/>less its use, until its peak"]
         Head["the head of the<br/>waiting line"]
         Peers["other pools<br/>on the machine"]
     end
