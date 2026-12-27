@@ -53,12 +53,17 @@ pub const provision_packages = [_][]const u8{
     "file",           "lsb-release", "tzdata",          "build-essential",   "pkg-config",
     "python3",        "python3-pip", "python3-venv",    "python-is-python3", "postgresql-client",
     "netcat-openbsd", "procps",
+    // In GitHub's image, though its list of apt packages does not name it (the base it is built
+    // from has it). mendhak/docker-http-https-echo's tests.sh, green on ubuntu-latest, does its
+    // arithmetic with it, and stopped at `bc: command not found` here (the compatibility sweep,
+    // 2026-12-27).
+         "bc",
     // The headers and libraries that native addons and builds most often link, as GitHub's image
     // has them: libpq (`pg_config`, node-postgres's `pg-native`), zlib (`libz.a`, GraalVM's
     // native-image), OpenSSL, libffi, libyaml and SQLite (Ruby's, Python's and Node's native
     // gems and modules). Sizes in docs/native-backend.md, "The default image's tools".
-         "libpq-dev",       "zlib1g-dev",        "libssl-dev",
-    "libffi-dev",     "libyaml-dev", "libsqlite3-dev",
+                 "libpq-dev",         "zlib1g-dev",
+    "libssl-dev",     "libffi-dev",  "libyaml-dev",     "libsqlite3-dev",
 };
 
 /// The tools that GitHub's `ubuntu-latest` has and the Ubuntu archive has no current version of,

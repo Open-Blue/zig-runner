@@ -11729,6 +11729,8 @@ test "the default image pulled and provisioned natively, then a job in it (ZIG_R
         // `pg_config` (node-postgres's `pg-native`), zlib's static `libz.a` (GraalVM's native-image).
         "pg_config --version; ls /usr/lib/$(uname -m)-linux-gnu/libz.a; " ++
         "pkg-config --modversion libssl libffi yaml-0.1 sqlite3 | tr '\\n' ' '; echo; " ++
+        // `bc`, which GitHub's image has though its apt list does not name it.
+        "echo \"bc: $(echo '6*7' | bc)\"; " ++
         "echo \"job root: $(du -smx / 2>/dev/null | cut -f1) MB\"")});
     job.github.repository = "o/r";
     var w: std.Io.Writer.Allocating = .init(arena);
@@ -11751,6 +11753,7 @@ test "the default image pulled and provisioned natively, then a job in it (ZIG_R
         "Docker version " ++ tools.docker_cli, "github.com/docker/buildx v" ++ tools.buildx,
         "gh version " ++ tools.gh,             "mvn /usr/share/apache-maven-" ++ tools.maven ++ "/bin/mvn",
         "PostgreSQL ",                         "-linux-gnu/libz.a",
+        "bc: 42",
     }) |e| try std.testing.expect(std.mem.indexOf(u8, text, e) != null);
 }
 
