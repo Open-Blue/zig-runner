@@ -283,20 +283,23 @@ test "a request never answered is given up at its deadline, and tried once on a 
     const io = std.testing.io;
     var buf: [64]u8 = undefined;
     // Long, as in the test below: a request that is answered must never miss it on a busy
-    // machine (ThreadSanitizer, every shard running), only the silent ones wait it out.
-    const quick: RequestOptions = .{ .deadline = .fromSeconds(5), .resend = .once_more };
-    var once_only = quick;
+    // machine (ThreadSanitizer, every shard running).
+    const answered: RequestOptions = .{ .deadline = .fromSeconds(5), .resend = .once_more };
+    // Shorter for a request the server answers on no attempt: it always waits the whole of it, and
+    // needs only the time to connect.
+    const silent: RequestOptions = .{ .deadline = .fromSeconds(2), .resend = .once_more };
+    var once_only = silent;
     once_only.resend = .never;
 
     // A blob upload, as `results.putBlob` makes it, to a server that never answers.
     const started = std.Io.Clock.awake.now(io);
     try std.testing.expectError(
         error.Timeout,
-        request(a, io, .PUT, server.url(&buf, "127.0.0.1", "/silent"), "log text", quick),
+        request(a, io, .PUT, server.url(&buf, "127.0.0.1", "/silent"), "log text", silent),
     );
     const took = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
     // Two attempts of the deadline each, not the minutes a dead connection used to be read for.
-    try std.testing.expect(took >= 10_000 and took < 120_000);
+    try std.testing.expect(took >= 4_000 and took < 120_000);
     try std.testing.expectEqual(@as(u32, 2), server.accepts.load(.acquire));
 
     // The same request from a call that says `.never` is not sent again: the first may have been
@@ -312,7 +315,7 @@ test "a request never answered is given up at its deadline, and tried once on a 
     // (two connections), one that may not fails and leaves the second request unsent (one).
     const once = server.url(&buf, "127.0.0.1", "/silent-once/x");
     const before_again = server.accepts.load(.acquire);
-    const r = try request(a, io, .POST, once, "{}", quick);
+    const r = try request(a, io, .POST, once, "{}", answered);
     try std.testing.expectEqual(std.http.Status.ok, r.status);
     try std.testing.expectEqualStrings("ok", r.body);
     try std.testing.expectEqual(before_again + 2, server.accepts.load(.acquire));
