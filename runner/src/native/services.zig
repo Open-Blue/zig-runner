@@ -777,6 +777,9 @@ test "native services in a network and ids of the job's own, rootless as on a ro
         "dropped to 999 999",
     });
     if (own.len > 0) try Backend.expectLines(r.text, &.{"host-address unreachable"});
+    // The job's end says what was dropped on the way there.
+    const dropped = r.res.blocked orelse return error.TestUnexpectedResult;
+    if (own.len > 0) try std.testing.expect(dropped.net + dropped.host > 0);
     // The job's `lo` has fe80::1 as a root runner's has it (`net.configureJob`), where the
     // kernel has IPv6.
     const has_ipv6 = if (std.Io.Dir.cwd().access(io, "/proc/net/if_inet6", .{})) |_| true else |_| false;

@@ -21,6 +21,7 @@ const Base = @import("steps/set_up.zig").Base;
 pub const Backend = @import("native/Backend.zig");
 const docker_action = @import("native/docker_action.zig");
 const memory_stall = @import("native/memory_stall.zig");
+const nft = @import("native/nft.zig");
 const execFor = @import("steps/set_up.zig").execFor;
 const setUpJob = @import("steps/set_up.zig").setUpJob;
 const JobLog = @import("steps/JobLog.zig");
@@ -260,6 +261,11 @@ pub const Teardown = struct {
         t.phases = t.backend.timings.text(t.arena, null, .all) catch null;
         return t.phases;
     }
+
+    /// What the rules dropped of the job's traffic, once `run` has.
+    pub fn blocked(t: *const Teardown) ?nft.Blocked {
+        return t.backend.blocked;
+    }
 };
 
 /// How a job went: every step, the runner's own error if it had one, and the annotations.
@@ -290,6 +296,8 @@ pub const Result = struct {
     /// On the native backend: where the job's time went, phase by phase (`native/phases.zig`),
     /// its teardown included, for the runner's own log (.github/scripts/native-phases.sh).
     native_phases: ?[]const u8 = null,
+    /// With `native_phases`: what the network's rules dropped of the job's traffic.
+    blocked: ?nft.Blocked = null,
     /// With `Options.defer_teardown`, a native job's teardown not run yet: the caller runs it
     /// (`Teardown.run`) once it has reported the result, on every path out, and then has the
     /// phases. Null when the job is torn down.
@@ -1030,6 +1038,7 @@ fn runNative(
         return result;
     }
     result.native_phases = teardown.run();
+    result.blocked = teardown.blocked();
     return result;
 }
 

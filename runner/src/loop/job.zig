@@ -28,6 +28,7 @@ const db = @import("../db.zig");
 const sink = @import("../sink.zig");
 const redact = @import("../redact.zig");
 const logfmt = @import("../logfmt.zig");
+const nft = @import("../native/nft.zig");
 const timefmt = @import("../timefmt.zig");
 const Live = @import("../live.zig").Live;
 const admission = @import("../admission.zig");
@@ -493,7 +494,7 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
         logfmt.name(jobName(job)),
         p,
     });
-    sayJobEnd(c, job, stats_before);
+    sayJobEnd(c, job, stats_before, if (result.teardown) |t| t.blocked() else null);
     if (failed) |f| return f;
     return .{ .job = result.succeeded };
 }
@@ -503,17 +504,28 @@ fn sayStepEnds(c: Runner, lines: *std.Io.Writer.Allocating) void {
     c.err.writeAll(lines.written()) catch return;
 }
 
+/// `blocked_net=12 blocked_host=0`, in packets; `?` for a job whose traffic was not counted.
+const BlockedText = struct {
+    v: ?nft.Blocked,
+
+    pub fn format(b: BlockedText, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const v = b.v orelse return w.writeAll("blocked_net=? blocked_host=?");
+        try w.print("blocked_net={d} blocked_host={d}", .{ v.net, v.host });
+    }
+};
+
 /// One line per job, once its teardown ran: the runner process's resources and what changed while
 /// the job ran (`proc_stats`), so a leak shows as a trend across jobs (other jobs of the process
 /// change them too: a trend, not a charge). A child left unwaited for is a warning: each is a
-/// process the runner lost track of.
-pub fn sayJobEnd(c: Runner, job: job_mod.Job, before: proc_stats.Stats) void {
+/// process the runner lost track of. `blocked` is what the network's rules dropped of the job's.
+pub fn sayJobEnd(c: Runner, job: job_mod.Job, before: proc_stats.Stats, blocked: ?nft.Blocked) void {
     const after = proc_stats.read();
-    c.err.print("job-end: job={d} name='{f}' {f} {f}\n", .{
+    c.err.print("job-end: job={d} name='{f}' {f} {f} {f}\n", .{
         job.check_run_id,
         logfmt.name(jobName(job)),
         after,
         proc_stats.Delta{ .before = before, .after = after },
+        BlockedText{ .v = blocked },
     }) catch return;
     if (after.zombies) |z| if (z > 0)
         logfmt.warn("zombie_children", "job={d} count={d}", .{ job.check_run_id, z });

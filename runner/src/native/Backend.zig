@@ -207,6 +207,9 @@ service_set: services.Set = .{},
 rootless_tools: ?rootless_net.Tools = null,
 /// That network, once made: stopped after the services (`deinit`).
 rootless_network: ?rootless_net.Running = null,
+/// What the rules dropped of the job's traffic, known once it is torn down (`deinit`); null for a
+/// job with no network of its own, or when it could not be read.
+blocked: ?nft.Blocked = null,
 /// How every sandbox from then on joins it (`sandbox.Spec.join`): a step's; a service's is
 /// `rootless_net.Running.forService`.
 join: ?sandbox.Join = null,
@@ -1834,6 +1837,8 @@ fn jobNetwork(b: *Backend, cfg: Config, why: *[]const u8) !void {
         why.* = try std.fmt.allocPrint(arena, "making the jobs' NAT rules for {s}: {s}", .{ subnet, no });
         return error.JobNetworkFailed;
     }
+    // The slot's last job had the address this one will.
+    nft.forgetBlocked(b.subnet.jobAddress(n));
     t = b.timings.since(arena, .nat, t);
     const path = try std.fmt.allocPrint(arena, "{s}/netns", .{b.dir});
     const slot = try std.fmt.allocPrint(arena, "{d}", .{n});
@@ -1999,7 +2004,7 @@ pub fn deinit(b: *Backend) void {
     b.service_set.stopAll(b.io);
     // A rootless job's own network after its services and their relay, which were in it: its
     // helper removes their directories, whose files a rootless runner's own user cannot.
-    if (b.rootless_network) |*r| r.stop(b.io);
+    if (b.rootless_network) |*r| b.blocked = r.stop(b.io);
     b.rootless_network = null;
     t = b.timings.since(arena, .services, t);
     // The volumes are let go only once every process of the job is gone, which the removal of its
@@ -2040,7 +2045,10 @@ pub fn deinit(b: *Backend) void {
     // only once no process of the job is left: one that is may still hold the namespace and its
     // port, and could send as another job's address. Left, the slot's next holder replaces it
     // when it makes its own.
-    if (b.slot) |s| if (processes_gone) nft.unpinSource(s.n);
+    if (b.slot) |s| {
+        b.blocked = nft.blockedOf(b.subnet.jobAddress(s.n));
+        if (processes_gone) nft.unpinSource(s.n);
+    }
     t = b.timings.since(arena, .veth_rm, t);
     removeJobDir(arena, b.io, b.dir);
     t = b.timings.since(arena, .tree_rm, t);

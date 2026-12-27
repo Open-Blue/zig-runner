@@ -178,6 +178,13 @@ pub fn jobEgress(dns: []const [4]u8, allow: []const net.Prefix, own: []const [4]
     b.tableMsg(.NEWTABLE, linux.NLM_F_CREATE);
     b.baseChain("output", "filter", hook_output, priority_filter);
     b.baseChain("forward", "filter", hook_forward, priority_filter);
+    for (Blocked.chains) |name| {
+        b.chainNamed(name);
+        const d = b.rule(table, name, linux.NLM_F_APPEND);
+        b.counter();
+        b.verdict(nf_drop);
+        b.endRule(d);
+    }
     var r = b.rule(table, "output", linux.NLM_F_APPEND);
     b.ifname(.oif, .eq, "lo\x00");
     b.verdict(nf_accept);
@@ -204,15 +211,13 @@ pub fn jobEgress(dns: []const [4]u8, allow: []const net.Prefix, own: []const [4]
         for (net.lan_blocked) |p| {
             r = b.rule(table, chain, linux.NLM_F_APPEND);
             b.destIn(p);
-            b.counter();
-            b.verdict(nf_drop);
+            b.goTo(Blocked.net_chain);
             b.endRule(r);
         }
         for (own) |a| {
             r = b.rule(table, chain, linux.NLM_F_APPEND);
             b.destIn(.{ .base = a, .len = 32 });
-            b.counter();
-            b.verdict(nf_drop);
+            b.goTo(Blocked.host_chain);
             b.endRule(r);
         }
     }
@@ -221,6 +226,62 @@ pub fn jobEgress(dns: []const [4]u8, allow: []const net.Prefix, own: []const [4]
     const e = sock.send(bytes, b.first_seq, b.seq, b.acks) catch |err| return @errorName(err);
     if (e == .SUCCESS) return null;
     return explain(e);
+}
+
+/// The packets of a job's that the rules dropped, for its `job-end:` line: what it sent to an
+/// address it may not reach (`net.lan_blocked`, or no way out), and to the host itself.
+pub const Blocked = struct {
+    net: u64 = 0,
+    host: u64 = 0,
+
+    /// The chains a dropped packet goes through, `net`'s and `host`'s.
+    const chains = [_][]const u8{ net_chain, host_chain };
+    const net_chain = "drop_net";
+    const host_chain = "drop_host";
+    /// The sets that count a root runner's by the job's address: the jobs share the table.
+    const sets = [_][]const u8{ net_set, host_set };
+    const net_set = "blocked_net";
+    const host_set = "blocked_host";
+
+    fn both(counts: [2]?u64) ?Blocked {
+        return .{ .net = counts[0] orelse return null, .host = counts[1] orelse return null };
+    }
+};
+
+/// What the host's rules dropped of the job at `addr` since `forgetBlocked`; null when it cannot
+/// be read (another version's table, say).
+pub fn blockedOf(addr: [4]u8) ?Blocked {
+    var sock = Socket.open() catch return null;
+    defer sock.close();
+    var counts: [2]?u64 = undefined;
+    for (Blocked.sets, &counts) |set, *n| n.* = sock.setPackets(set, addr) catch null;
+    return .both(counts);
+}
+
+/// The counts of `addr` start again from nothing: before a job has it.
+pub fn forgetBlocked(addr: [4]u8) void {
+    var sock = Socket.open() catch return;
+    defer sock.close();
+    // A batch each: an address with nothing counted is an error, which undoes its batch.
+    for (Blocked.sets) |set| {
+        var buf: [512]u8 align(4) = undefined;
+        var b: Batch = .init(&buf, sock.seq);
+        b.message(.DELSETELEM, 0);
+        b.setElem(set, addr);
+        b.endMsg();
+        const bytes = b.finish();
+        _ = sock.send(bytes, b.first_seq, b.seq, b.acks) catch return;
+        sock.seq = b.seq + 1;
+    }
+}
+
+/// What `jobEgress`'s rules dropped, read in the job's network namespace; null when it cannot be.
+pub fn blockedHere() ?Blocked {
+    var sock = Socket.open() catch return null;
+    defer sock.close();
+    var counts: [2]?u64 = undefined;
+    for (Blocked.chains, &counts) |chain, *n| n.* = sock.chainPackets(chain) catch null;
+    return .both(counts);
 }
 
 /// The table of a job's services' rules, in the job's network namespace.
@@ -746,7 +807,7 @@ const bridge_name = net.bridge ++ "\x00";
 /// A job's port's name as far as its slot number: `iifname "zrh*"` (no terminating zero).
 const job_port_prefix = "zrh";
 
-/// `ip zig_runner` replaced, and the jobs' accepts in the iptables-nft chains made again, in one
+/// `ip zig_runner`'s rules replaced, and the jobs' accepts in the iptables-nft chains made again, in one
 /// batch: the kernel's errno for it (`.SUCCESS` when it was committed).
 fn ruleBatch(
     b: *Batch,
@@ -757,15 +818,28 @@ fn ruleBatch(
     allow: []const net.Prefix,
     host: HostChains,
 ) void {
-    // Made if missing, then removed and made afresh: one batch is one transaction, so no packet
-    // ever meets a half-made table.
+    // Made if missing, then every rule removed and made afresh: one batch is one transaction, so no
+    // packet ever meets a half-made table. The table itself stays, with what its sets have counted
+    // of the jobs running now.
     b.tableMsg(.NEWTABLE, linux.NLM_F_CREATE);
-    b.tableMsg(.DELTABLE, 0);
-    b.tableMsg(.NEWTABLE, linux.NLM_F_CREATE);
+    b.flushTable();
+    for (Blocked.sets, 1..) |set, id| b.countSet(set, std.math.lossyCast(u32, id));
     b.baseChain("forward", "filter", hook_forward, priority_filter);
     b.baseChain("input", "filter", hook_input, priority_filter);
     b.baseChain("output", "filter", hook_output, priority_filter);
     b.baseChain("postrouting", "nat", hook_postrouting, priority_srcnat);
+    // Where a packet of a job's that is refused goes: counted under its source, then dropped. The
+    // drop is a rule of its own: a full set ends the rule that adds to it.
+    for (Blocked.chains, Blocked.sets) |name, set| {
+        b.chainNamed(name);
+        const c = b.rule(table, name, linux.NLM_F_APPEND);
+        b.countSource(set);
+        b.endRule(c);
+        const d = b.rule(table, name, linux.NLM_F_APPEND);
+        b.counter();
+        b.verdict(nf_drop);
+        b.endRule(d);
+    }
 
     // Nothing that arrives on a job's own port (`zrh<slot>`) is the host's to handle: the bridge
     // hands the host's stack frames it does not forward (to a link-local group address) as received
@@ -798,8 +872,7 @@ fn ruleBatch(
         const r = b.rule(table, "forward", linux.NLM_F_APPEND);
         b.ifname(.iif, .eq, bridge_name);
         b.destIn(p);
-        b.counter();
-        b.verdict(nf_drop);
+        b.goTo(Blocked.net_chain);
         b.endRule(r);
     }
     for (uplinks) |up| {
@@ -812,7 +885,7 @@ fn ruleBatch(
     }
     var r = b.rule(table, "forward", linux.NLM_F_APPEND);
     b.ifname(.iif, .eq, bridge_name);
-    b.verdict(nf_drop);
+    b.goTo(Blocked.net_chain);
     b.endRule(r);
     r = b.rule(table, "forward", linux.NLM_F_APPEND);
     b.ifname(.oif, .eq, bridge_name);
@@ -834,7 +907,7 @@ fn ruleBatch(
     reachRules(b, "input", reach, subnet);
     r = b.rule(table, "input", linux.NLM_F_APPEND);
     b.ifname(.iif, .eq, bridge_name);
-    b.verdict(nf_drop);
+    b.goTo(Blocked.host_chain);
     b.endRule(r);
 
     // output: to the bridge, replies only (P6): what the host's own processes send a job.
@@ -962,6 +1035,9 @@ const Op = enum(u8) {
     NEWRULE = 6,
     GETRULE = 7,
     DELRULE = 8,
+    NEWSET = 9,
+    GETSETELEM = 13,
+    DELSETELEM = 14,
 };
 
 fn msgType(op: Op) u16 {
@@ -993,6 +1069,31 @@ const nfta_cmp_data = 3;
 const nfta_data_value = 1;
 const nfta_data_verdict = 2;
 const nfta_verdict_code = 1;
+const nfta_verdict_chain = 2;
+/// `NFT_GOTO`, -4 as the kernel reads it.
+const nft_goto: u32 = 0xfffffffc;
+const nfta_set_table = 1;
+const nfta_set_name = 2;
+const nfta_set_flags = 3;
+const nfta_set_key_type = 4;
+const nfta_set_key_len = 5;
+const nfta_set_desc = 9;
+const nfta_set_id = 10;
+const nfta_set_desc_size = 1;
+/// `NFT_SET_EVAL`: rules add to it (nft's `flags dynamic`).
+const nft_set_eval = 0x20;
+/// nft's own number for `ipv4_addr`, so that it lists the set.
+const nft_type_ipaddr = 7;
+const nfta_dynset_set_name = 1;
+const nfta_dynset_op = 3;
+const nfta_dynset_sreg_key = 4;
+const nfta_dynset_expr = 7;
+const nft_dynset_op_add = 0;
+const nfta_set_elem_list_table = 1;
+const nfta_set_elem_list_set = 2;
+const nfta_set_elem_list_elements = 3;
+const nfta_set_elem_key = 1;
+const nfta_set_elem_expr = 7;
 const nfta_counter_bytes = 1;
 const nfta_counter_packets = 2;
 const nfta_immediate_dreg = 1;
@@ -1143,6 +1244,68 @@ const Batch = struct {
         b.endMsg();
     }
 
+    /// Every rule of the table removed: its chains and sets stay.
+    fn flushTable(b: *Batch) void {
+        b.message(.DELRULE, 0);
+        b.attrStr(nfta_rule_table, table);
+        b.endMsg();
+    }
+
+    /// A set of addresses with a packet counter each, which rules add to (`countSource`); one
+    /// that is there already stays as it is. A job has one address, so it never fills.
+    fn countSet(b: *Batch, name: []const u8, id: u32) void {
+        b.message(.NEWSET, linux.NLM_F_CREATE);
+        b.attrStr(nfta_set_table, table);
+        b.attrStr(nfta_set_name, name);
+        b.attrBe32(nfta_set_flags, nft_set_eval);
+        b.attrBe32(nfta_set_key_type, nft_type_ipaddr);
+        b.attrBe32(nfta_set_key_len, 4);
+        b.attrBe32(nfta_set_id, id);
+        const d = b.begin(nfta_set_desc);
+        b.attrBe32(nfta_set_desc_size, 1024);
+        b.end(d);
+        b.endMsg();
+    }
+
+    /// The body of a message about `addr`'s element of the set `name`.
+    fn setElem(b: *Batch, name: []const u8, addr: [4]u8) void {
+        b.attrStr(nfta_set_elem_list_table, table);
+        b.attrStr(nfta_set_elem_list_set, name);
+        const list = b.begin(nfta_set_elem_list_elements);
+        const elem = b.begin(nfta_list_elem);
+        const key = b.begin(nfta_set_elem_key);
+        b.attr(nfta_data_value, &addr);
+        b.end(key);
+        b.end(elem);
+        b.end(list);
+    }
+
+    /// `add @<set> { ip saddr counter }`: the packet counted under its source.
+    fn countSource(b: *Batch, set: []const u8) void {
+        b.payloadLoad(nft_payload_network_header, 12, 4);
+        b.expr("dynset");
+        const d = b.begin(nfta_expr_data);
+        b.attrStr(nfta_dynset_set_name, set);
+        b.attrBe32(nfta_dynset_op, nft_dynset_op_add);
+        b.attrBe32(nfta_dynset_sreg_key, nft_reg_1);
+        const e = b.begin(nfta_dynset_expr);
+        b.attrStr(nfta_expr_name, "counter");
+        const c = b.begin(nfta_expr_data);
+        b.attrBe64(nfta_counter_bytes, 0);
+        b.attrBe64(nfta_counter_packets, 0);
+        b.end(c);
+        b.end(e);
+        b.endExpr(d);
+    }
+
+    /// A chain that rules send packets to (`goTo`), on no hook of its own.
+    fn chainNamed(b: *Batch, name: []const u8) void {
+        b.message(.NEWCHAIN, linux.NLM_F_CREATE);
+        b.attrStr(nfta_chain_table, table);
+        b.attrStr(nfta_chain_name, name);
+        b.endMsg();
+    }
+
     fn baseChain(b: *Batch, name: []const u8, kind: []const u8, hook: u32, priority: i32) void {
         b.baseChainIn(table, name, kind, hook, priority);
     }
@@ -1240,12 +1403,22 @@ const Batch = struct {
     }
 
     fn verdict(b: *Batch, code: u32) void {
+        b.verdictIn(code, null);
+    }
+
+    /// `goto <chain>`.
+    fn goTo(b: *Batch, chain: []const u8) void {
+        b.verdictIn(nft_goto, chain);
+    }
+
+    fn verdictIn(b: *Batch, code: u32, chain: ?[]const u8) void {
         b.expr("immediate");
         const d = b.begin(nfta_expr_data);
         b.attrBe32(nfta_immediate_dreg, nft_reg_verdict);
         const data = b.begin(nfta_immediate_data);
         const v = b.begin(nfta_data_verdict);
         b.attrBe32(nfta_verdict_code, code);
+        if (chain) |name| b.attrStr(nfta_verdict_chain, name);
         b.end(v);
         b.end(data);
         b.endExpr(d);
@@ -1496,6 +1669,57 @@ const Socket = struct {
         }
     }
 
+    /// The packets counted under `addr` in the runner's set `set`: 0 when it has none, null when
+    /// there is no such set.
+    fn setPackets(s: *Socket, set: []const u8, addr: [4]u8) !?u64 {
+        var buf: [256]u8 align(4) = undefined;
+        var b: Batch = .{ .buf = &buf, .seq = s.seq, .first_seq = s.seq };
+        b.start(msgType(.GETSETELEM), linux.NLM_F_REQUEST | linux.NLM_F_DUMP);
+        b.put(GenMsg, .{ .family = nfproto_ipv4 });
+        b.attrStr(nfta_set_elem_list_table, table);
+        b.attrStr(nfta_set_elem_list_set, set);
+        b.endMsg();
+        return s.dumpPackets(&b, addr);
+    }
+
+    /// The packets counted by the rules of the runner's chain `name`; null when there is none.
+    fn chainPackets(s: *Socket, name: []const u8) !?u64 {
+        var buf: [256]u8 align(4) = undefined;
+        var b: Batch = .{ .buf = &buf, .seq = s.seq, .first_seq = s.seq };
+        b.start(msgType(.GETRULE), linux.NLM_F_REQUEST | linux.NLM_F_DUMP);
+        b.put(GenMsg, .{ .family = nfproto_ipv4 });
+        b.attrStr(nfta_rule_table, table);
+        b.attrStr(nfta_rule_chain, name);
+        b.endMsg();
+        return s.dumpPackets(&b, null);
+    }
+
+    /// Sends the dump request `b` holds and adds up the counters in what comes back: a set's
+    /// elements' for `addr`, or the rules' with none given.
+    fn dumpPackets(s: *Socket, b: *const Batch, addr: ?[4]u8) !?u64 {
+        s.seq = b.seq + 1;
+        const sent = linux.sendto(s.fd, b.buf.ptr, b.len, 0, null, 0);
+        if (linux.errno(sent) != .SUCCESS) return error.NetlinkSend;
+        var total: u64 = 0;
+        var rbuf: [64 * 1024]u8 align(4) = undefined;
+        while (true) {
+            const n = linux.recvfrom(s.fd, &rbuf, rbuf.len, 0, null, null);
+            if (linux.errno(n) == .INTR) continue;
+            if (linux.errno(n) != .SUCCESS) return error.NoAnswer;
+            var it: Messages = .{ .buf = rbuf[0..n] };
+            while (it.next()) |m| {
+                if (m.hdr.seq != b.seq) continue;
+                if (m.hdr.type == @backingInt(linux.NetlinkMessageType.DONE)) return total;
+                if (m.hdr.type == @backingInt(linux.NetlinkMessageType.ERROR)) return switch (errorOf(m.body)) {
+                    .SUCCESS => total,
+                    .NOENT => null,
+                    else => error.Netlink,
+                };
+                total += if (addr) |a| elementPackets(m.body, a) else rulePackets(m.body);
+            }
+        }
+    }
+
     /// Adds to `out` every rule of `ip <tbl> <chain>` that matches an interface named as the
     /// bridge: the runner's, made by this or by P1. Nothing when the host has no such chain.
     fn bridgeRules(
@@ -1538,6 +1762,59 @@ const Socket = struct {
         }
     }
 };
+
+/// The packets the counters of a dumped rule have counted.
+fn rulePackets(body: []const u8) u64 {
+    var total: u64 = 0;
+    var attrs: Attrs = .{ .buf = body[@min(body.len, @sizeOf(GenMsg))..] };
+    while (attrs.next()) |a| if (a.type == nfta_rule_expressions) {
+        var elems: Attrs = .{ .buf = a.data };
+        while (elems.next()) |e| total += counterPackets(e.data);
+    };
+    return total;
+}
+
+/// The packets counted by `addr`'s element, of those in a dumped message of a set's.
+fn elementPackets(body: []const u8, addr: [4]u8) u64 {
+    var total: u64 = 0;
+    var attrs: Attrs = .{ .buf = body[@min(body.len, @sizeOf(GenMsg))..] };
+    while (attrs.next()) |a| if (a.type == nfta_set_elem_list_elements) {
+        var elems: Attrs = .{ .buf = a.data };
+        while (elems.next()) |e| {
+            var ours = false;
+            var packets: u64 = 0;
+            var fields: Attrs = .{ .buf = e.data };
+            while (fields.next()) |f| switch (f.type) {
+                nfta_set_elem_key => {
+                    var values: Attrs = .{ .buf = f.data };
+                    while (values.next()) |v| ours = ours or (v.type == nfta_data_value and std.mem.eql(u8, v.data, &addr));
+                },
+                nfta_set_elem_expr => packets = counterPackets(f.data),
+                else => {},
+            };
+            if (ours) total += packets;
+        }
+    };
+    return total;
+}
+
+/// A `counter` expression's packets; 0 for any other expression.
+fn counterPackets(elem: []const u8) u64 {
+    var name: []const u8 = "";
+    var packets: u64 = 0;
+    var attrs: Attrs = .{ .buf = elem };
+    while (attrs.next()) |a| switch (a.type) {
+        nfta_expr_name => name = std.mem.sliceTo(a.data, 0),
+        nfta_expr_data => {
+            var values: Attrs = .{ .buf = a.data };
+            while (values.next()) |v| if (v.type == nfta_counter_packets and v.data.len == 8) {
+                packets = std.mem.readInt(u64, v.data[0..8], .big);
+            };
+        },
+        else => {},
+    };
+    return if (std.mem.eql(u8, name, "counter")) packets else 0;
+}
 
 /// The handle of a dumped rule (a NEWRULE message's body) when one of its expressions compares
 /// an interface name with the bridge's; null otherwise.
@@ -1664,10 +1941,11 @@ test "the batch: begin, every message acknowledged, end, within its buffer" {
     while (it.next()) |m| try types.append(std.testing.allocator, m.hdr.type);
     try std.testing.expectEqual(@as(u16, nfnl_msg_batch_begin), types.items[0]);
     try std.testing.expectEqual(@as(u16, nfnl_msg_batch_end), types.getLast());
-    // 3 table messages, 4 chains, 2 uplinks' accepts and 10 more rules of ours (2 of them dropping
-    // what a job's port itself sends the host), the 6 blocked ranges' drops, UDP and TCP to 2
-    // nameservers in forward and input, 1 removal, and 2 accepts in each of the host's 2 chains.
-    try std.testing.expectEqual(@as(u32, 3 + 4 + 12 + net.lan_blocked.len + 2 * 2 * 2 + 1 + 4), b.acks);
+    // The table and its rules' removal, 2 sets, 6 chains, 2 uplinks' accepts and 10 more rules of
+    // ours (2 of them dropping what a job's port itself sends the host), 2 in each chain that
+    // drops, the 6 blocked ranges', UDP and TCP to 2 nameservers in forward and input, 1 removal,
+    // and 2 accepts in each of the host's 2 chains.
+    try std.testing.expectEqual(@as(u32, 2 + 2 + 6 + 12 + 4 + net.lan_blocked.len + 2 * 2 * 2 + 1 + 4), b.acks);
     try std.testing.expectEqual(@as(usize, b.acks + 2), types.items.len);
 }
 
@@ -2957,7 +3235,9 @@ fn lanBlocked(c: *Lan, suffix: []const u8, dir: []const u8) void {
         \\sfx=$1; d=$2; tag=$3
         \\echo "$tag public $(ip netns exec zrt-j-$sfx python3 $d/try.py 203.0.113.5)"
         \\echo "$tag router $(ip netns exec zrt-j-$sfx python3 $d/try.py 192.168.77.2)"
+        \\echo "$tag host $(ip netns exec zrt-j-$sfx python3 $d/try.py 10.211.0.1)"
     ;
+    const job: [4]u8 = .{ 10, 211, 0, 2 };
     var out: std.ArrayList(u8) = .empty;
     const rounds = [_]struct { []const u8, []const net.Prefix }{
         .{ "blocked", &.{} },
@@ -2968,12 +3248,21 @@ fn lanBlocked(c: *Lan, suffix: []const u8, dir: []const u8) void {
             c.fail("apply: {s}", .{why});
             return;
         }
+        // What was counted before the rules were made again is still there; another address has none.
+        const kept = blockedOf(job) orelse return c.fail("the counts cannot be read", .{});
+        const other = blockedOf(.{ 10, 211, 0, 3 }) orelse return c.fail("the counts cannot be read", .{});
+        out.print(arena, "{s} before net={d} host={d} other={d}\n", .{
+            round[0], @min(kept.net, 1), @min(kept.host, 1), other.net + other.host,
+        }) catch return;
         const got = std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", probe, "sh", suffix, dir, round[0] } }) catch |e| {
             c.fail("the probe: {s}", .{@errorName(e)});
             return;
         };
         out.appendSlice(arena, got.stdout) catch return;
     }
+    forgetBlocked(job);
+    const after = blockedOf(job) orelse return c.fail("the counts cannot be read", .{});
+    out.print(arena, "forgotten net={d} host={d}\n", .{ after.net, after.host }) catch return;
     c.out_len = @min(out.items.len, c.out.len);
     @memcpy(c.out[0..c.out_len], out.items[0..c.out_len]);
 }
@@ -3020,4 +3309,9 @@ test "native nft: a job reaches the internet but not the host's LAN, unless the 
     try std.testing.expect(std.mem.indexOf(u8, out, "blocked router none") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "allowed public answer") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "allowed router answer") != null);
+    // What was dropped is counted under the job's address, over the rules being made again.
+    try std.testing.expect(std.mem.indexOf(u8, out, "blocked before net=0 host=0 other=0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "blocked host none") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "allowed before net=1 host=1 other=0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "forgotten net=0 host=0") != null);
 }

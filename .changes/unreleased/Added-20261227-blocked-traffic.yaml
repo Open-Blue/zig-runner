@@ -1,0 +1,3 @@
+kind: Added
+body: 'A job''s `job-end:` line says how many packets of its traffic the network''s rules dropped: `blocked_net` to addresses jobs may not reach, `blocked_host` to the host itself (docs/OPERATIONS.md).'
+time: 2026-12-27T12:00:00.000000+00:00

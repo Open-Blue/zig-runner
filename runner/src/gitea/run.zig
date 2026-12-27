@@ -350,7 +350,7 @@ fn runJob(
         logfmt.name(jobs.jobName(job)),
         p,
     });
-    jobs.sayJobEnd(c, job, stats_before);
+    jobs.sayJobEnd(c, job, stats_before, if (result.teardown) |td| td.blocked() else null);
 }
 
 /// A workflow the runner cannot read: the task fails with the reason, which is all the log holds.
