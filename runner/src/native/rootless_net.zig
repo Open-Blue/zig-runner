@@ -219,19 +219,38 @@ pub const Running = struct {
     }
 
     /// slirp4netns ended, then the helper, which removes the services' directories first. After
-    /// every service and step has ended (`Backend.deinit`).
-    pub fn stop(r: *Running, io: std.Io) void {
+    /// every service and step has ended (`Backend.deinit`). What the job's rules dropped, as the
+    /// helper says it at its end; null when it did not.
+    pub fn stop(r: *Running, io: std.Io) ?nft.Blocked {
         r.slirp_exit.close(io);
         _ = r.slirp.wait(io) catch |e| std.log.debug("native: slirp4netns: {t}", .{e});
         r.lifeline.close(io);
+        var buf: [64]u8 = undefined;
+        const said: ?nft.Blocked = if (lineOf(io, &r.helper, &buf) catch null) |line| blockedIn(line) else null;
         const term = r.helper.wait(io) catch |e| {
             std.log.debug("native: the job's namespaces' helper: {t}", .{e});
-            return;
+            return said;
         };
         if (term != .exited or term.exited != 0)
             logfmt.warn("rootless_net_helper_failed", "term={any}", .{term});
+        return said;
     }
 };
+
+/// The helper's last line, `blocked <net> <host>`.
+fn blockedIn(line: []const u8) ?nft.Blocked {
+    var words = std.mem.splitScalar(u8, line, ' ');
+    if (!std.mem.eql(u8, words.first(), "blocked")) return null;
+    const to_net = std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null;
+    const to_host = std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null;
+    return .{ .net = to_net, .host = to_host };
+}
+
+test "the helper's last line gives what the job's rules dropped" {
+    try std.testing.expectEqual(nft.Blocked{ .net = 12, .host = 3 }, blockedIn("blocked 12 3").?);
+    for ([_][]const u8{ "", "ready", "blocked", "blocked 1", "blocked x 2" }) |l|
+        try std.testing.expect(blockedIn(l) == null);
+}
 
 /// The job's namespaces made for its directory `dir` (`Backend.rootlessNetwork`): the helper
 /// started and mapped, its rules made for the nameservers `dns` and the operator's `allow`, then
@@ -379,17 +398,22 @@ fn mapped(arena: Allocator, io: std.Io, argv: []const []const u8, tools: Tools, 
 /// Whether the child's next line on stdout is `want`; false at its end.
 fn lineIs(io: std.Io, child: *std.process.Child, want: []const u8) !bool {
     var buf: [64]u8 = undefined;
+    return std.mem.eql(u8, try lineOf(io, child, &buf) orelse return false, want);
+}
+
+/// The child's next line on stdout, in `buf`; null at its end, or when it does not fit.
+fn lineOf(io: std.Io, child: *std.process.Child, buf: []u8) !?[]const u8 {
     var n: usize = 0;
     while (n < buf.len) {
         const got = child.stdout.?.readStreaming(io, &.{buf[n .. n + 1]}) catch |e| switch (e) {
             error.Canceled => return error.Canceled,
             else => 0,
         };
-        if (got == 0) return false;
-        if (buf[n] == '\n') return std.mem.eql(u8, buf[0..n], want);
+        if (got == 0) return null;
+        if (buf[n] == '\n') return buf[0..n];
         n += got;
     }
-    return false;
+    return null;
 }
 
 /// What the child said on stderr before it ended (it is waited for), or `fallback`.
@@ -543,6 +567,9 @@ pub fn main(arena: Allocator, io: std.Io, args: []const []const u8) u8 {
         const n = linux.read(0, &b, b.len);
         if (linux.errno(n) == .INTR) continue;
         if (linux.errno(n) != .SUCCESS or n == 0) break;
+    }
+    if (nft.blockedHere()) |dropped| {
+        say(std.fmt.bufPrint(&b, "blocked {d} {d}\n", .{ dropped.net, dropped.host }) catch "");
     }
     removeServiceDirs(arena, io, dir);
     return 0;

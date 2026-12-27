@@ -1198,7 +1198,12 @@ handed out and not taken back (bytes and blocks). Each job also ends with one `j
 same figures once its teardown ran, and how they changed while it ran (`dheap`, `dblocks`, `dfds`,
 `dthr`, `dmounts`). Other jobs of the process change them too, so read them as a trend: a heap,
 descriptor count or mount count that only climbs across jobs is a leak
-(`journalctl -u <unit> | grep job-end:`). A zombie child is logged as a warning at the job's end.
+(`journalctl -u <unit> | grep job-end:`). It ends with what the network's rules dropped of the job's
+traffic, in packets: `blocked_net` to an address the job may not reach (the private ranges around
+the host, cloud metadata; `RUNNER_NATIVE_EGRESS_ALLOW` allows one) and `blocked_host` to the host
+itself. A few are common, such as a cloud tool that asks for instance metadata; `?` is a job with no
+network of its own (a rootless one without services). `grep -E 'job-end:.* blocked_(net|host)=[1-9]'`
+finds the jobs with any. A zombie child is logged as a warning at the job's end.
 
 While no job runs or waits, only the process's own line is logged, `health: proc …`, every 15
 minutes (`RUNNER_HEALTH_IDLE_INTERVAL` seconds, or `--health-idle-interval`; 0 for none, and
