@@ -705,6 +705,34 @@ pub const Admission = struct {
         };
     }
 
+    /// How many more jobs, up to `most`, there is room for now, each reserving what a polling
+    /// runner does (`native_per_job_mb`): what a scale-set listener tells the service it can take
+    /// (`X-ScaleSetMaxCapacity`, beside the jobs it has). `out` runners were handed a JIT runner
+    /// and may not have a job yet; those without a slot running reserve as a polling runner does.
+    /// A job the service then gives a runner waits at its gate for its own estimate, as on the
+    /// classic path (#361). With nothing running or about to, at least one: the machine is as free
+    /// as it gets, and a job it cannot fit even so runs alone (#406's rule).
+    pub fn roomFor(a: *Admission, most: u32, out: u32) u32 {
+        if (most == 0) return 0;
+        a.mu.lockUncancelable(a.io);
+        defer a.mu.unlock(a.io);
+        const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
+        const signal = a.signals(now_ms);
+        var started: u32 = 0;
+        for (a.slots) |s| started += @intFromBool(s.running());
+        const base = a.withHead(a.reserved(now_ms, a.polling + (out -| started), false), null, now_ms);
+        var n: u32 = 0;
+        while (n < most) : (n += 1) {
+            var r = base;
+            r.jobs += n + 1;
+            r.mb += @as(u64, n + 1) * a.unknown();
+            if (decide(a.limits, signal, r, false) != null) break;
+        }
+        if (n > 0 or out > 0 or a.peers.jobs > 0 or a.pendingCount() > 0) return n;
+        for (a.slots) |s| if (s.waiting or s.running()) return n;
+        return 1;
+    }
+
     /// Whether jobs of `key` were seen to take memory (`Learned`): for a caller that has more than
     /// one key a job may be under, to find the one its runs were learned as.
     pub fn knows(a: *Admission, key: u64) bool {

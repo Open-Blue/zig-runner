@@ -1062,6 +1062,14 @@ pub const ScaleSetServing = struct {
 /// a runner done) or at each `Admission.recheck`. A job that did not fit keeps its room: one behind
 /// it passes only if both fit (`Admission.Offered.ahead_mb`), so a stream of small jobs cannot
 /// starve a big one, and aging brings a low one to the head.
+///
+/// That is older Enterprise Servers' way. github.com assigns jobs to the scale set itself, as many
+/// as the capacity sent with each poll lets it (`X-ScaleSetMaxCapacity`: the jobs the pool has,
+/// and how many more the gate has room for, `capacity`), and says so (`JobAssigned`) without
+/// offering them first. Its statistics count the jobs assigned, running ones too: for each the pool
+/// has no runner for, a JIT runner is made and handed to an idle runner (`fill`), as ARC does. Any
+/// runner of the scale set may be given any of its jobs, so such a job waits at its runner's gate
+/// for its own estimate, as on the classic path (#361).
 pub const Listener = struct {
     c: Runner,
     /// The pool's memory gate, null without one (`RUNNER_ADMISSION=false`): every job fits.
@@ -1088,6 +1096,12 @@ pub const Listener = struct {
     future: ?std.Io.Future(void) = null,
     /// The line was full once: said once.
     line_full_told: bool = false,
+    /// Jobs the service assigned to the scale set that no runner of the pool is there for yet,
+    /// made by `fill`. github.com and newer Enterprise Servers do not offer jobs (`JobAvailable`)
+    /// to be acquired: they assign them up to the capacity sent with each poll and say so
+    /// (`JobAssigned`), and the scaling is done from the statistics (actions/scaleset#107). Set
+    /// from each message's and session's `totalAssignedJobs`, less the runners out (`held`).
+    owed: u32 = 0,
 
     /// The most jobs kept waiting at a time; beyond them a job offered is left to GitHub's queue,
     /// whose statistics still count it.
@@ -1118,10 +1132,21 @@ pub const Listener = struct {
         arena: std.heap.ArenaAllocator,
         jit: jitconfig.Jit = undefined,
         /// The job it was registered for, whose reservation goes when its cycle ends if no runner
-        /// took it (`Gate.take`).
+        /// took it (`Gate.take`); 0 for a runner made for a job the service assigned (`fill`).
         request_id: u64 = 0,
+        /// The JIT runner's name, the listener's own copy (the runner resets `arena` as it goes
+        /// idle): a `JobCompleted` that names it says its job is done (`finished`).
+        name_buf: [256]u8 = undefined,
+        name_len: u16 = 0,
+        /// The service said its job completed, though the runner may still be finishing it: it
+        /// counts no more against the jobs assigned (`held`). The listener's alone.
+        finished: bool = false,
 
         const State = enum(u8) { idle, handed, busy };
+
+        fn runnerName(b: *const Mailbox) []const u8 {
+            return b.name_buf[0..b.name_len];
+        }
     };
 
     fn awakeMs(io: std.Io) i64 {
@@ -1286,6 +1311,7 @@ pub const Listener = struct {
         _ = try l.client.scaleSet(arena, l.c.cfg.scale_set, l.c.cfg.labels, refusal);
         try l.client.createSession(arena, l.c.cfg.name_prefix, refusal);
         l.last_id = 0;
+        l.owe(l.client.statistics);
     }
 
     /// The exit for a refusal that waiting cannot change, said; null for one to try again.
@@ -1374,6 +1400,7 @@ pub const Listener = struct {
             return false;
         };
         l.last_id = 0;
+        l.owe(l.client.statistics);
         return true;
     }
 
@@ -1426,17 +1453,67 @@ pub const Listener = struct {
                 l.seq += 1;
                 l.line_len += 1;
             },
+            .assigned => if (j.request_id == 0 or !l.known(j.request_id)) {
+                const name = if (j.display_name.len > 0) j.display_name else "(not named)";
+                sayUnallocated(l.c, "scale set '{s}' was assigned job '{s}' of {s}", .{
+                    cfg.scale_set, name, j.repository,
+                });
+            },
             .completed => {
                 if (l.find(j.request_id)) |i| l.remove(i);
                 if (l.memory) |m| m.dropPending(j.request_id);
+                if (j.runner_name.len > 0) for (l.boxes) |*b| {
+                    if (b.state.load(.acquire) != .idle and std.mem.eql(u8, b.runnerName(), j.runner_name))
+                        b.finished = true;
+                };
             },
-            .assigned, .started, .other => {},
+            .started, .other => {},
         };
+        if (msg.statistics) |st| l.owe(st);
+    }
+
+    /// The jobs assigned to the scale set (`st.totalAssignedJobs`) that no runner of the pool is
+    /// out for: what `fill` makes runners for. Each message's statistics replace the last's.
+    fn owe(l: *Listener, st: scaleset.Statistics) void {
+        l.owed = st.totalAssignedJobs -| l.held();
+    }
+
+    /// A JIT runner for each job assigned that has none, while a runner is idle. Any runner of the
+    /// scale set may be given any job of it, so none is made for a job by name: its runner's gate
+    /// holds it until it fits (`Gate.take` finds no reservation under request 0).
+    fn fill(l: *Listener, arena: Allocator) !void {
+        while (l.owed > 0 and l.idleCount() > 0) {
+            l.owed -= 1;
+            try l.hand(arena, 0);
+        }
+    }
+
+    /// The runners out (handed a JIT runner, or running it) whose job the service has not said
+    /// completed: the jobs assigned to the scale set that the pool is there for.
+    fn held(l: *const Listener) u32 {
+        var n: u32 = 0;
+        for (l.boxes) |*b| n += @intFromBool(b.state.load(.acquire) != .idle and !b.finished);
+        return n;
+    }
+
+    /// What the pool can hold (`X-ScaleSetMaxCapacity`), as ARC sends it: the jobs it has, and
+    /// how many more it has idle runners for and the gate room for (`Admission.roomFor`).
+    fn capacity(l: *const Listener) u32 {
+        const idle = l.idleCount();
+        const out = l.held();
+        const room = if (l.memory) |m| m.roomFor(idle, std.math.lossyCast(u32, l.boxes.len) - idle) else idle;
+        return out + room;
     }
 
     /// Offers the line's jobs to the gate, first in line first, while a runner is idle; acquires
-    /// those it admits, and hands each a JIT runner.
+    /// those it admits, and hands each a JIT runner (`offerLine`). Then a runner for each job the
+    /// service assigned and the pool has none for (`fill`).
     fn consider(l: *Listener, arena: Allocator) !void {
+        try l.offerLine(arena);
+        try l.fill(arena);
+    }
+
+    fn offerLine(l: *Listener, arena: Allocator) !void {
         var free = l.idleCount();
         if (l.line_len == 0 or free == 0) return;
         const now_ms = l.clock(l.c.io);
@@ -1500,9 +1577,9 @@ pub const Listener = struct {
         }
     }
 
-    /// Registers a JIT runner of the scale set for the acquired job `request_id`, and hands it to
-    /// an idle runner. One that cannot be registered gives back the job's reservation: GitHub
-    /// requeues a job no runner picks up.
+    /// Registers a JIT runner of the scale set for the acquired job `request_id` (0 for one the
+    /// service assigned, `fill`), and hands it to an idle runner. One that cannot be registered
+    /// gives back the job's reservation: GitHub requeues a job no runner picks up.
     fn hand(l: *Listener, arena: Allocator, request_id: u64) !void {
         var refusal: jitconfig.Refusal = .{};
         var name_buf: [256]u8 = undefined;
@@ -1519,11 +1596,15 @@ pub const Listener = struct {
         for (l.boxes) |*b| if (b.state.load(.acquire) == .idle) {
             b.jit = try copyJit(b.arena.allocator(), jit);
             b.request_id = request_id;
+            const n = @min(jit.runner_name.len, b.name_buf.len);
+            @memcpy(b.name_buf[0..n], jit.runner_name[0..n]);
+            b.name_len = std.math.lossyCast(u16, n);
+            b.finished = false;
             b.state.store(.handed, .release);
             return;
         };
-        // `consider` acquired no more jobs than there were idle runners, and only the listener
-        // hands them out.
+        // `offerLine` acquired no more jobs than there were idle runners, `fill` makes one only
+        // while one is idle, and only the listener hands them out.
         unreachable;
     }
 
@@ -1598,7 +1679,7 @@ const Poll = struct {
         // Copies: a refresh may change the client's while the poll runs.
         const url = try a.dupe(u8, l.client.queue_url.get());
         const token = try a.dupe(u8, l.client.queue_token.get());
-        p.future = try l.c.io.concurrent(run, .{ p, l.c.io, url, token, l.last_id, l.idleCount() });
+        p.future = try l.c.io.concurrent(run, .{ p, l.c.io, url, token, l.last_id, l.capacity() });
         return p;
     }
 
@@ -3216,6 +3297,75 @@ test "a scale set's job that fits is acquired and run; a stop ends the session (
     try std.testing.expectEqual(@as(u32, 1), fake.get("session_deletes"));
     // Nothing is left reserved for a job no runner has.
     for (t.memory.pending) |p| try std.testing.expectEqual(@as(u64, 0), p.request_id);
+}
+
+test "a job github.com assigns the scale set (JobAssigned) gets a runner, nothing acquired (#941)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    const fake = &server.scale;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeAvailable(tmp.dir, 8192);
+    var t: ScaleSetTest = undefined;
+    try t.init(arena, &server);
+    defer t.deinit();
+    t.withMemory(1, try meminfoIn(arena, &tmp));
+
+    try t.start(arena, 1, true);
+    // As github.com does: no JobAvailable, no request id, and the statistics count the job.
+    fake.set("assigned", 1);
+    fake.push(
+        \\[{"messageType":"JobAssigned","runnerRequestId":0,"ownerName":"o","repositoryName":"r",
+        \\ "jobWorkflowRef":"o/r/.github/workflows/ci.yml@refs/heads/main","jobDisplayName":"build",
+        \\ "eventName":"push","requestLabels":["zig-set"]}]
+    );
+    // A JIT runner was made, and its cycle ran and removed it at its end (the fake's has no
+    // credentials, so no job comes to it).
+    try ScaleSetTest.eventually(&server, struct {
+        fn ok(s: *@import("github/testserver.zig").Server) bool {
+            return s.runner_deletes.load(.acquire) == 1;
+        }
+    }.ok);
+    try std.testing.expect(t.said("scale set 'zig-set' was assigned job 'build' of o/r"));
+    try std.testing.expect(t.said("registered runner 'zig-"));
+    // The pool could take its one job: it said so with each poll.
+    try std.testing.expectEqual(@as(?u32, 1), fake.get("capacity"));
+    try std.testing.expectEqual(Exit.done, t.stop());
+    // Nothing was acquired, and one runner made: the polls after the message brought no more.
+    try std.testing.expectEqual(@as(u32, 0), fake.get("acquire_calls"));
+    try std.testing.expectEqual(@as(u32, 1), fake.get("jits"));
+}
+
+test "a scale set's capacity is the room the gate has, not its idle runners (#941)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var server: @import("github/testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    const fake = &server.scale;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Room for one job not learned yet (256 MB natively) above the 1.5 GB floor, not two.
+    try writeAvailable(tmp.dir, 1536 + 300);
+    var t: ScaleSetTest = undefined;
+    try t.init(arena, &server);
+    defer t.deinit();
+    t.withMemory(2, try meminfoIn(arena, &tmp));
+
+    try t.start(arena, 2, true);
+    try ScaleSetTest.eventually(fake, struct {
+        fn ok(f: *FakeScale) bool {
+            return f.get("polls") > 0;
+        }
+    }.ok);
+    // Two runners idle, room for one job.
+    try std.testing.expectEqual(@as(?u32, 1), fake.get("capacity"));
+    try std.testing.expectEqual(Exit.done, t.stop());
 }
 
 test "a scale set's job with no room is not acquired, and is once memory frees (#231)" {
