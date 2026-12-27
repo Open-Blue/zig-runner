@@ -430,15 +430,21 @@ pub const Admission = struct {
     }
 
     /// Whether the jobs running, but for the one in `slot`, need no more than `tiny_share` of
-    /// `need_mb` all together. For 0, whether none runs.
+    /// `need_mb` all together. For 0, whether none runs. A job whose name is not learned is as big
+    /// as any while it ramps up, and what it was seen to take after that, as it is for the jobs'
+    /// total (`growMb`): a guess must not hold the pool for as long as each new job runs.
     fn onlyTinyRun(a: *const Admission, slot: ?usize, need_mb: u64) bool {
+        const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
         var beside_mb: u64 = 0;
         for (a.slots, 0..) |*s, i| {
             if (i == slot or s.waiting or !s.running()) continue;
-            // Not known to be small: not named yet, a name not learned, or reservations are off.
             const mb = a.slotMb(s.*);
-            if (s.learned_mb == null or mb == 0) return false;
-            beside_mb += @max(mb, s.peak_mb);
+            // Reservations are off: nothing says what is small.
+            if (mb == 0) return false;
+            if (s.learned_mb == null) {
+                if (s.base_mb == null or s.started_ms > now_ms - ramp_ms) return false;
+                beside_mb += @max(Learned.min_mb, s.peak_mb);
+            } else beside_mb += @max(mb, s.peak_mb);
         }
         return beside_mb <= need_mb / tiny_share;
     }
@@ -3794,6 +3800,175 @@ test "a tiny job that has outgrown what it was learned to need holds a big one b
     gates[1].leave(true);
     gates[1].assigned(whole);
     try std.testing.expectEqual(StartTag.wait, std.meta.activeTag(gates[1].start()));
+}
+
+/// Jobs of random sizes, lengths and arrivals on one pool, with time and memory made up, so that a
+/// rule of the gate is tried beside the others and not only in the case it was written for: each of
+/// this file's deadlocks and overruns was two rules, or two jobs, that no test had put together.
+const Simulation = struct {
+    f: TotalFixture,
+    slots: [max_jobs]Admission.Slot = undefined,
+    gates: [max_jobs]Gate = undefined,
+    pending: [max_jobs]Admission.Pending = @splat(.{}),
+    jobs: [max_jobs]Job = undefined,
+    n: usize = 0,
+    now_s: u32 = 0,
+    /// Every job's size is learned, so the total holds them. A job the gate has not seen may be
+    /// any size, and is only held to end.
+    learned: bool = true,
+
+    const max_jobs = 6;
+    const step_s = 10;
+
+    const Job = struct {
+        key: u64,
+        arrives_s: u32,
+        runs_s: u32,
+        /// When in its run it is biggest: `ramp_ms` is not it.
+        peaks_s: u32,
+        peak_mb: u32,
+        /// Ends when every job that is not a watcher has (the merge queue's fail-fast).
+        watcher: bool,
+        /// Offered before it is acquired, as Forgejo's pick and a scale set's listener do.
+        offered: bool,
+        level: priority.Level,
+        state: enum { coming, waiting, running, over } = .coming,
+        started_s: u32 = 0,
+
+        fn usesMb(j: *const Job, now_s: u32) u32 {
+            if (j.state != .running) return 0;
+            const at = now_s - j.started_s;
+            if (at == j.peaks_s) return j.peak_mb;
+            return if (at < j.peaks_s) j.peak_mb / 3 else j.peak_mb / 2;
+        }
+    };
+
+    fn init(sim: *Simulation, random: std.Random) !void {
+        try sim.f.init(&sim.slots);
+        sim.f.pool.pending = &sim.pending;
+        sim.n = random.intRangeAtMost(usize, 2, max_jobs);
+        sim.learned = random.uintLessThan(u32, 4) > 0;
+        for (sim.jobs[0..sim.n], sim.gates[0..sim.n], 0..) |*j, *g, i| {
+            g.* = .{ .pool = &sim.f.pool, .slot = i };
+            var name: [16]u8 = undefined;
+            const steps = random.intRangeAtMost(u32, 2, 60);
+            // At least one job is not a watcher, for the others to wait for.
+            const watcher = i > 0 and random.uintLessThan(u32, 4) == 0;
+            j.* = .{
+                .key = jobKey("o/r", "o/r/.github/workflows/ci.yml", try std.fmt.bufPrint(&name, "job {d}", .{i})),
+                .arrives_s = random.uintLessThan(u32, 30) * step_s,
+                .runs_s = steps * step_s,
+                .peaks_s = random.uintLessThan(u32, steps) * step_s,
+                .peak_mb = if (watcher) 64 else switch (random.uintLessThan(u32, 4)) {
+                    0 => TotalFixture.total_mb,
+                    1 => random.intRangeAtMost(u32, 2000, TotalFixture.total_mb),
+                    else => random.intRangeAtMost(u32, 64, 2000),
+                },
+                .watcher = watcher,
+                .offered = random.boolean(),
+                .level = random.intRangeAtMost(priority.Level, 0, priority.max_level),
+            };
+            if (!sim.learned and random.boolean()) continue;
+            _ = sim.f.pool.learned.record(j.key, j.peak_mb);
+            sim.f.pool.learned.recordRun(j.key, j.runs_s * std.time.ms_per_s);
+        }
+    }
+
+    /// The machine as the jobs are now: each job's cgroup, their parent's, and what is available.
+    fn measure(sim: *Simulation) !void {
+        const tmp = sim.f.tmp.dir;
+        var used: u64 = 0;
+        for (sim.jobs[0..sim.n], 0..) |*j, i| {
+            var rel: [32]u8 = undefined;
+            const mb = j.usesMb(sim.now_s);
+            used += mb;
+            if (j.state == .running) try fakeMemoryCgroup(tmp, try std.fmt.bufPrint(&rel, "cg/jobs/{d}", .{i}), null, mb);
+        }
+        try fakeMemoryCgroup(tmp, "cg/jobs", TotalFixture.total_mb, used);
+        var text: [64]u8 = undefined;
+        try tmp.writeFile(std.testing.io, .{
+            .sub_path = "meminfo",
+            .data = try std.fmt.bufPrint(&text, "MemAvailable: {d} kB\n", .{(12_000 -| used) * 1024}),
+        });
+        sim.f.pool.samplePeaks();
+        // Learned sizes are right here, so the jobs stay under the total; but for the tiny ones
+        // beside a job that fills it, which is the rule's price (`tiny_share`).
+        if (sim.learned) try std.testing.expect(used <= TotalFixture.total_mb + TotalFixture.total_mb / (tiny_share - 2));
+    }
+
+    fn begin(sim: *Simulation, i: usize) !void {
+        const j = &sim.jobs[i];
+        j.state = .running;
+        j.started_s = sim.now_s;
+        try sim.measure();
+        var buf: [256]u8 = undefined;
+        _ = sim.gates[i].native(try std.fmt.bufPrint(&buf, "{s}/{d}", .{ sim.f.pool.total.dir().?, i }));
+        sim.gates[i].noHigh(TotalFixture.total_mb);
+    }
+
+    fn step(sim: *Simulation) !void {
+        for (sim.jobs[0..sim.n], sim.gates[0..sim.n], 0..) |*j, *g, i| {
+            if (j.state == .coming and sim.now_s >= j.arrives_s) {
+                if (j.offered) switch (sim.f.pool.offer(.{ .request_id = i + 1, .key = j.key })) {
+                    .held, .full => continue,
+                    .admitted, .forced => {},
+                };
+                g.leave(true);
+                if (j.offered) try std.testing.expect(g.take(i + 1));
+                g.assigned(j.key);
+                g.prioritize(j.level);
+                j.state = .waiting;
+            }
+            if (j.state == .waiting and g.start() != .wait) try sim.begin(i);
+        }
+        // Time passes: the gate's clock is real, so what it compares with is moved back instead.
+        sim.now_s += step_s;
+        for (sim.slots[0..sim.n]) |*s| if (s.running()) {
+            s.started_ms -= step_s * std.time.ms_per_s;
+            s.queued_ms -= step_s * std.time.ms_per_s;
+        };
+        var watched = false;
+        for (sim.jobs[0..sim.n]) |*j| {
+            if (j.state == .running and !j.watcher and sim.now_s - j.started_s >= j.runs_s) j.state = .over;
+            if (!j.watcher and j.state != .over) watched = true;
+        }
+        for (sim.jobs[0..sim.n], sim.gates[0..sim.n], sim.slots[0..sim.n]) |*j, *g, *s| {
+            if (j.watcher and j.state == .running and !watched) j.state = .over;
+            if (j.state == .over and s.running()) {
+                g.nativeDone();
+                _ = g.ended();
+            }
+        }
+        try sim.measure();
+    }
+
+    fn run(sim: *Simulation) !void {
+        // One after the other, with nothing side by side, they would all be over by then.
+        var bound: u32 = 300 + step_s;
+        for (sim.jobs[0..sim.n]) |*j| bound += j.runs_s + 2 * step_s;
+        while (true) {
+            for (sim.jobs[0..sim.n]) |*j| {
+                if (j.state != .over) break;
+            } else return;
+            if (sim.now_s > bound) return error.JobWaitsForEver;
+            try sim.step();
+        }
+    }
+};
+
+test "whatever jobs come, none waits for ever and together they stay in the jobs' total" {
+    const seeds: u64 = if (@import("alloc_failures.zig").full()) 5000 else 250;
+    for (0..seeds) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        var sim: Simulation = .{ .f = .{ .tmp = std.testing.tmpDir(.{}) } };
+        defer sim.f.tmp.cleanup();
+        try sim.init(prng.random());
+        sim.run() catch |e| {
+            std.debug.print("seed {d}, at {d} s of the made-up time:\n", .{ seed, sim.now_s });
+            for (sim.jobs[0..sim.n]) |j| std.debug.print("  {any}\n", .{j});
+            return e;
+        };
+    }
 }
 
 test "with no total on the jobs, only the machine's room counts (#906)" {
