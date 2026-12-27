@@ -3941,7 +3941,7 @@ test "ACTIONS_STEP_DEBUG shows ::debug:: lines" {
     defer tmp.cleanup();
     const faked = try runFaked(arena, &tmp, &fake, .{}, job);
     _ = faked.res;
-    try std.testing.expect(std.mem.indexOf(u8, faked.text, "##[debug]shown\nnow") != null);
+    try std.testing.expect(std.mem.indexOf(u8, faked.text, "##[debug]shown\n[job 0 step 1 stdout] now\n") != null);
 }
 
 test "what a step writes to GITHUB_STEP_SUMMARY is kept for upload" {

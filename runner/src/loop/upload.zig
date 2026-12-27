@@ -266,8 +266,8 @@ pub fn logs(
     _ = awaitAtMost(c.io, &group, up.limit);
     defer for (uploads.items) |*u| u.arena.deinit();
     for (covered.items) |cv| if (cv.whole and cv.early.result.ok) try c.err.print(
-        "job {d}: log upload '{s}': ok, {s} (as the step finished)\n",
-        .{ job.check_run_id, cv.name, cv.early.result.detail },
+        "job {d}: log upload '{f}': ok, {s} (as the step finished)\n",
+        .{ job.check_run_id, logfmt.name(cv.name), cv.early.result.detail },
     );
     for (uploads.items) |*u| {
         const r = u.result;
@@ -290,11 +290,11 @@ pub fn logs(
         switch (u.what) {
             .log => |w| switch (w) {
                 .step => if (u.again) |why| try c.err.print(
-                    "job {d}: log upload '{s}': {s}{s} (again; as the step finished: {s})\n",
-                    .{ job.check_run_id, u.name, outcome, r.detail, why },
+                    "job {d}: log upload '{f}': {s}{s} (again; as the step finished: {s})\n",
+                    .{ job.check_run_id, logfmt.name(u.name), outcome, r.detail, why },
                 ) else try c.err.print(
-                    "job {d}: log upload '{s}': {s}{s}\n",
-                    .{ job.check_run_id, u.name, outcome, r.detail },
+                    "job {d}: log upload '{f}': {s}{s}\n",
+                    .{ job.check_run_id, logfmt.name(u.name), outcome, r.detail },
                 ),
                 .job => try c.err.print(
                     "job {d}: log upload job: {s}{s}\n",
@@ -302,8 +302,8 @@ pub fn logs(
                 ),
             },
             .summary => try c.err.print(
-                "job {d}: summary upload '{s}': {s}{s}\n",
-                .{ job.check_run_id, u.name, outcome, r.detail },
+                "job {d}: summary upload '{f}': {s}{s}\n",
+                .{ job.check_run_id, logfmt.name(u.name), outcome, r.detail },
             ),
         }
     }

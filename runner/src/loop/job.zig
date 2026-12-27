@@ -488,9 +488,9 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
     if (result.teardown) |t| phases = t.run();
     step_ends_said = true;
     sayStepEnds(c, &step_ends);
-    if (phases) |p| try c.err.print("job {d} '{s}': native phases (ms): {s}\n", .{
+    if (phases) |p| try c.err.print("job {d} '{f}': native phases (ms): {s}\n", .{
         job.check_run_id,
-        jobName(job),
+        logfmt.name(jobName(job)),
         p,
     });
     sayJobEnd(c, job, stats_before);
@@ -509,9 +509,9 @@ fn sayStepEnds(c: Runner, lines: *std.Io.Writer.Allocating) void {
 /// process the runner lost track of.
 pub fn sayJobEnd(c: Runner, job: job_mod.Job, before: proc_stats.Stats) void {
     const after = proc_stats.read();
-    c.err.print("job-end: job={d} name='{s}' {f} {f}\n", .{
+    c.err.print("job-end: job={d} name='{f}' {f} {f}\n", .{
         job.check_run_id,
-        jobName(job),
+        logfmt.name(jobName(job)),
         after,
         proc_stats.Delta{ .before = before, .after = after },
     }) catch return;

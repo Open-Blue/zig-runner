@@ -1327,8 +1327,11 @@ fn secretMasking(_: void, smith: *Smith) !void {
     }
 
     // What this runner logs for it.
-    var log_out: std.Io.Writer.Allocating = .init(ar);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &log_out.writer } };
+    // The job's own log: the console shows a NUL or a carriage return in a line its own way.
+    var console_buf: [256]u8 = undefined;
+    var console_out: std.Io.Writer.Discarding = .init(&console_buf);
+    var console: sink.LogSink = .{ .stdout = .{ .writer = &console_out.writer } };
+    var log: sink.LogSink = .{ .collect = .{ .arena = ar, .io = std.testing.io, .inner = &console } };
     var job_secrets: std.ArrayList([]const u8) = .empty;
     for (mask_list, added[0..n]) |m, add| if (!add) try job_secrets.append(ar, m);
     log.setSecrets(try redact.expand(ar, job_secrets.items));
@@ -1360,12 +1363,9 @@ fn secretMasking(_: void, smith: *Smith) !void {
         at += len;
     }
     var got: std.ArrayList(u8) = .empty;
-    var logged = std.mem.splitScalar(u8, log_out.written(), '\n');
-    while (logged.next()) |l| {
-        if (l.len == 0) continue;
-        const prefix = "[job 0 step 1 stdout] ";
-        try std.testing.expect(std.mem.startsWith(u8, l, prefix));
-        try got.appendSlice(ar, l[prefix.len..]);
+    for (log.collect.collected(ar)) |l| {
+        try std.testing.expectEqual(@as(u32, 1), l.step);
+        try got.appendSlice(ar, l.text);
     }
     try expectSameLog(try oneSpans(ar, want.items), try oneSpans(ar, got.items));
 }
