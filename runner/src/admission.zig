@@ -596,8 +596,14 @@ pub const Admission = struct {
     /// swap, which pass by themselves. `claimed` is whether the runner asking is counted in
     /// `polling`.
     fn idleFor(a: *const Admission, hold: Hold, claimed: bool) bool {
-        if (hold != .memory and hold != .total) return false;
         if (a.polling != @intFromBool(claimed)) return false;
+        return a.quiet(hold);
+    }
+
+    /// `idleFor` without the runners polling: the hold is about the machine's room, and nothing
+    /// runs, waits or is admitted to start.
+    fn quiet(a: *const Admission, hold: Hold) bool {
+        if (hold != .memory and hold != .total) return false;
         for (a.slots) |s| if (s.waiting or s.running()) return false;
         // Another pool's job will free its reservation (within `ramp_ms`, or when it ends).
         if (a.peers.jobs > 0) return false;
@@ -667,8 +673,15 @@ pub const Admission = struct {
         const hold = decide(a.limits, signal, r, false) orelse
             a.cooldownHold(a.slots.len, est, now_ms);
         // A machine that cannot fit the job even idle still runs it, alone, as the first in line.
-        if (hold) |h| if ((h != .memory and h != .total) or !a.idleFor(h, o.claimed) or o.ahead_mb > 0)
-            return .{ .held = h };
+        // For a job a pool's runner picks, the other runners polling beside it do not count
+        // against that: each reserves room for a job it has not chosen, which it offers here before
+        // it takes it, and none of them frees any by waiting. Counted, a job that fits the machine
+        // only without them was held on an idle machine for good (a 0.7 GB job, three runners
+        // reserving 0.2 GB each, 1.1 GB for the jobs: the cluster measurement of #944).
+        if (hold) |h| {
+            const idle = if (o.claimed) a.quiet(h) else a.idleFor(h, false);
+            if (!idle or o.ahead_mb > 0) return .{ .held = h };
+        }
         const entry = a.freePending() orelse return .full;
         entry.* = .{ .request_id = o.request_id, .est_mb = est };
         a.changed();
@@ -4052,6 +4065,33 @@ test "an untrusted job is offered at the least a job reserves; nothing running, 
     try std.testing.expect(pool.offer(.{ .request_id = 10, .key = burst_light }) == .admitted);
     try std.testing.expect(pool.offer(.{ .request_id = 11, .key = burst_light }) == .admitted);
     try std.testing.expect(pool.offer(.{ .request_id = 12, .key = burst_light }) == .full);
+}
+
+test "a picked job that fits only without the runners polling beside it is let through on an idle machine (#944)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var slots: [3]Admission.Slot = undefined;
+    // The heavy job fits beside the floor (1536 + 2600), not beside two more pollers' 256 MB each.
+    var pool = try burstPool(tmp.dir, &tmp.sub_path, &slots, 1536 + 2600 + 300);
+    var pending: [3]Admission.Pending = @splat(.{});
+    pool.pending = &pending;
+    var gates: [3]Gate = undefined;
+    for (&gates, 0..) |*g, i| g.* = .{ .pool = &pool, .slot = i };
+    // Three runners poll, nothing runs: the pool's idle runners each reserve the floor.
+    for (&gates) |*g| try std.testing.expect(g.check() == null);
+    try std.testing.expectEqual(@as(u32, 3), pool.polling);
+    // One picks the heavy job: the machine is idle, so it is let through, said why, alone.
+    try std.testing.expect(pool.offer(.{ .request_id = 1, .key = burst_heavy, .claimed = true }) == .forced);
+    try std.testing.expect(pool.offer(.{ .request_id = 2, .key = burst_heavy, .claimed = true }) == .held);
+    // Not when something runs: the job ending frees the room it waits for.
+    pool.dropPending(1);
+    gates[0].leave(true);
+    gates[0].assigned(burst_light);
+    try std.testing.expectEqual(StartTag.started, std.meta.activeTag(gates[0].start()));
+    try std.testing.expect(pool.offer(.{ .request_id = 3, .key = burst_heavy, .claimed = true }) == .held);
+    // A job offered by no polling runner (a scale set's listener) is still held while runners poll.
+    _ = gates[0].ended();
+    try std.testing.expect(pool.offer(.{ .request_id = 4, .key = burst_heavy }) == .held);
 }
 
 fn setAvailable(dir: std.Io.Dir, mb: u64) !void {
