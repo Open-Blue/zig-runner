@@ -1083,6 +1083,17 @@ GitHub with a token alone, only against a test server. Its requests show in the
 `request:` lines like the others, with no token in them. `--dry-run` says
 the scale set it would listen as.
 
+### Choosing jobs on Forgejo (#231)
+
+A Forgejo pool can choose its jobs by memory too, without a scale set: with
+`RUNNER_FORGEJO_JOB_PICK=<scope>` and `RUNNER_FORGEJO_PEEK_TOKEN` each runner looks at the jobs
+waiting for its labels (Forgejo's API), offers them to the gate oldest first as the listener does,
+and takes the first that fits by its handle. A job that does not fit stays on the instance for a
+runner that has room ("waits on the instance for room in memory", said once); lighter jobs may pass
+it until it has waited `RUNNER_PRIORITY_AGE_SECS`. Anything wrong with the look makes that round a
+plain fetch, so no job waits on it. docs/GITEA.md, "Choosing jobs by memory", has the scopes and
+the token.
+
 ### The health line
 
 While a job runs or waits, the runner logs one `health:` line a minute (`RUNNER_HEALTH_INTERVAL`

@@ -904,7 +904,7 @@ fn allSecrets(
     cfg: *const Config,
     pg_cfg: ?pg.Config,
 ) ![]const []const u8 {
-    var secret_buf: [3][]const u8 = undefined;
+    var secret_buf: [4][]const u8 = undefined;
     var list: std.ArrayList([]const u8) = .empty;
     try list.appendSlice(arena, cfg.secrets(&secret_buf));
     if (pg_cfg) |p| if (p.password.len > 0) try list.append(arena, p.password);

@@ -95,6 +95,16 @@ pub const Config = struct {
     /// `fetch_interval` and `fetch_interval_max`.
     gitea_fetch_interval_secs: u32 = 2,
     gitea_fetch_interval_max_secs: u32 = 60,
+    /// Forgejo only (`RUNNER_FORGEJO_JOB_PICK`, `gitea/pick.zig`): the runner looks at the jobs
+    /// waiting for its labels before it takes one, and takes one the memory gate has room for by
+    /// its handle, leaving the others. Where it looks: `repo:<owner>/<name>`, `org:<name>`, `user`
+    /// or `admin`, the scope its registration token was made in. Empty: off, and a runner takes the
+    /// job the instance hands it, as before.
+    forgejo_job_pick: []const u8 = "",
+    /// The Forgejo access token the job pick looks with (`RUNNER_FORGEJO_PEEK_TOKEN`): it reads the
+    /// waiting jobs, their repositories and runs, never anything else. The runner's own token is not
+    /// one the instance's REST API takes.
+    forgejo_peek_token: []const u8 = "",
     /// Where the runner keeps what must survive a restart: a Gitea runner's registration
     /// (`gitea/state.zig`). Empty: `/var/lib/zig-runner` for root, else the user's state directory.
     state_dir: []const u8 = "",
@@ -460,6 +470,8 @@ pub const Config = struct {
         UnknownUnsafe,
         AcceptUnsafeWithoutCheck,
         InvalidScaleSet,
+        InvalidForgejoJobPick,
+        MissingForgejoPeekToken,
     };
 
     /// What to tell the operator for an error whose name does not say how to fix it.
@@ -519,6 +531,11 @@ pub const Config = struct {
             error.InvalidScaleSet => "RUNNER_SCALE_SET is a scale set's name: 1 to 64 letters, " ++
                 "digits, '-', '_' or '.'. It is for GitHub (not Gitea or Forgejo), and not with " ++
                 "--once, whose one job is the classic path's.",
+            error.InvalidForgejoJobPick => "RUNNER_FORGEJO_JOB_PICK is for RUNNER_PLATFORM=forgejo " ++
+                "(Gitea cannot take a job by its handle, nor GitHub's classic runner), and names where " ++
+                "the runner looks for waiting jobs: repo:<owner>/<name>, org:<name>, user or admin.",
+            error.MissingForgejoPeekToken => "RUNNER_FORGEJO_JOB_PICK needs RUNNER_FORGEJO_PEEK_TOKEN, " ++
+                "a Forgejo access token that may read that scope's runners and jobs (docs/GITEA.md).",
             error.CheckWithOtherMode => "--check is a mode of its own: drop --dry-run, " ++
                 "--exec-job and --db-check.",
             error.MissingGiteaUrl => "RUNNER_PLATFORM=gitea or forgejo needs RUNNER_GITEA_URL, the " ++
@@ -597,6 +614,11 @@ pub const Config = struct {
         if (c.scale_set.len > 0 and
             (!validScaleSet(c.scale_set) or c.platform != .github or c.once))
             return error.InvalidScaleSet;
+        if (c.forgejo_job_pick.len > 0) {
+            if (c.platform != .forgejo or !validForgejoJobPick(c.forgejo_job_pick))
+                return error.InvalidForgejoJobPick;
+            if (c.forgejo_peek_token.len == 0) return error.MissingForgejoPeekToken;
+        }
         if (c.platform != .github) {
             // The runner's own credentials come from the state file once it has registered; the
             // registration token is asked for then, not here (`gitea/state.zig`).
@@ -671,6 +693,8 @@ pub const Config = struct {
         if (environ.get("RUNNER_GITEA_FETCH_INTERVAL")) |v| c.gitea_fetch_interval_secs = try secs(v);
         if (environ.get("RUNNER_GITEA_FETCH_INTERVAL_MAX")) |v|
             c.gitea_fetch_interval_max_secs = try secs(v);
+        if (environ.get("RUNNER_FORGEJO_JOB_PICK")) |v| c.forgejo_job_pick = v;
+        if (environ.get("RUNNER_FORGEJO_PEEK_TOKEN")) |v| c.forgejo_peek_token = v;
         if (environ.get("RUNNER_STATE_DIR")) |v| c.state_dir = v;
         if (environ.get("RUNNER_GROUP_ID")) |v| c.runner_group_id = try num(u64, v);
         if (environ.get("RUNNER_NAME_PREFIX")) |v| c.name_prefix = v;
@@ -823,6 +847,8 @@ pub const Config = struct {
         else if (eq(key, "gitea-registration-token")) c.gitea_registration_token = val //
         else if (eq(key, "gitea-fetch-interval")) c.gitea_fetch_interval_secs = try secs(val) //
         else if (eq(key, "gitea-fetch-interval-max")) c.gitea_fetch_interval_max_secs = try secs(val) //
+        else if (eq(key, "forgejo-job-pick")) c.forgejo_job_pick = val //
+        else if (eq(key, "forgejo-peek-token")) c.forgejo_peek_token = val //
         else if (eq(key, "state-dir")) c.state_dir = val //
         else if (eq(key, "group-id")) c.runner_group_id = try num(u64, val) //
         else if (eq(key, "name-prefix")) c.name_prefix = val //
@@ -932,7 +958,7 @@ pub const Config = struct {
     }
 
     /// Secrets that must never appear in output (SPEC §9).
-    pub fn secrets(c: *const Config, buf: *[3][]const u8) []const []const u8 {
+    pub fn secrets(c: *const Config, buf: *[4][]const u8) []const []const u8 {
         buf[0] = c.gh_token;
         var n: usize = 1;
         if (c.database_url) |u| {
@@ -941,6 +967,10 @@ pub const Config = struct {
         }
         if (c.gitea_registration_token.len > 0) {
             buf[n] = c.gitea_registration_token;
+            n += 1;
+        }
+        if (c.forgejo_peek_token.len > 0) {
+            buf[n] = c.forgejo_peek_token;
             n += 1;
         }
         return buf[0..n];
@@ -959,6 +989,26 @@ pub const Config = struct {
             return std.fmt.allocPrint(arena, "{s}/zig-runner", .{d});
         const home = environ.get("HOME") orelse "/tmp";
         return std.fmt.allocPrint(arena, "{s}/.local/state/zig-runner", .{home});
+    }
+
+    /// `RUNNER_FORGEJO_JOB_PICK`'s scope: `user`, `admin`, `org:<name>` or `repo:<owner>/<name>`,
+    /// each name 1 to 100 of `[A-Za-z0-9._-]`, as it goes into a URL's path unescaped.
+    pub fn validForgejoJobPick(v: []const u8) bool {
+        if (std.mem.eql(u8, v, "user") or std.mem.eql(u8, v, "admin")) return true;
+        if (std.mem.startsWith(u8, v, "org:")) return validForgeName(v["org:".len..]);
+        if (!std.mem.startsWith(u8, v, "repo:")) return false;
+        const rest = v["repo:".len..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
+        return validForgeName(rest[0..slash]) and validForgeName(rest[slash + 1 ..]);
+    }
+
+    fn validForgeName(name: []const u8) bool {
+        if (name.len == 0 or name.len > 100) return false;
+        for (name) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "._-", ch) == null)
+                return false;
+        }
+        return !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
     }
 
     /// A scale set's name as it goes into the service's query unescaped: 1 to 64 of
@@ -1885,7 +1935,7 @@ test "RUNNER_PLATFORM=gitea needs the instance's address, and no GitHub credenti
     try std.testing.expectEqual(@as(u32, 5), c.gitea_fetch_interval_secs);
     try std.testing.expectEqualStrings("http://127.0.0.1:3300", c.gitea_url);
     // The registration token is redacted wherever the runner writes.
-    var buf: [3][]const u8 = undefined;
+    var buf: [4][]const u8 = undefined;
     try std.testing.expectEqualStrings("reg-secret", c.secrets(&buf)[1]);
     // Flags override, and GitHub stays the default.
     const flag = [_][:0]const u8{ "runner", "--platform=github", "--token=t", "--scope=o/r" };
@@ -1941,6 +1991,34 @@ test "a missing or malformed GH_SCOPE, or a bad flag, says what is wanted" {
     try std.testing.expectError(error.MissingFlagValue, Config.load(&env, &help));
     const why = Config.explain(error.MissingFlagValue).?;
     try std.testing.expect(std.mem.indexOf(u8, why, "no --help") != null);
+}
+
+test "RUNNER_FORGEJO_JOB_PICK is Forgejo's alone, names a scope, needs a peek token, and the token is a secret (#231)" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("RUNNER_PLATFORM", "forgejo");
+    try env.put("RUNNER_GITEA_URL", "http://127.0.0.1:3300");
+    try std.testing.expectEqualStrings("", (try Config.load(&env, &.{"runner"})).forgejo_job_pick);
+    try env.put("RUNNER_FORGEJO_JOB_PICK", "repo:zradmin/main");
+    try std.testing.expectError(error.MissingForgejoPeekToken, Config.load(&env, &.{"runner"}));
+    try env.put("RUNNER_FORGEJO_PEEK_TOKEN", "peek-secret");
+    const c = try Config.load(&env, &.{"runner"});
+    try std.testing.expectEqualStrings("repo:zradmin/main", c.forgejo_job_pick);
+    var buf: [4][]const u8 = undefined;
+    const secrets = c.secrets(&buf);
+    try std.testing.expectEqualStrings("peek-secret", secrets[secrets.len - 1]);
+    for ([_][]const u8{ "org:zr", "user", "admin" }) |ok| {
+        try env.put("RUNNER_FORGEJO_JOB_PICK", ok);
+        _ = try Config.load(&env, &.{"runner"});
+    }
+    for ([_][]const u8{ "repo:zradmin", "repo:a/b/c", "org:", "org:a?b", "everything", "repo:../x" }) |bad| {
+        try env.put("RUNNER_FORGEJO_JOB_PICK", bad);
+        try std.testing.expectError(error.InvalidForgejoJobPick, Config.load(&env, &.{"runner"}));
+    }
+    // Gitea hands out the oldest job that matches and cannot take one by its handle.
+    try env.put("RUNNER_FORGEJO_JOB_PICK", "user");
+    try env.put("RUNNER_PLATFORM", "gitea");
+    try std.testing.expectError(error.InvalidForgejoJobPick, Config.load(&env, &.{"runner"}));
 }
 
 test "RUNNER_SCALE_SET names a GitHub scale set; a bad name, Gitea or --once is refused (#231)" {

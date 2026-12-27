@@ -3,6 +3,8 @@
 //! (`reply`), and remembers each call (`calls`), headers and body included. A method with nothing
 //! queued answers as an instance without it does: 404 with a Connect error. As `github/testserver`,
 //! it is real connections, so the client's headers and deadlines are tested as they go out.
+//! A Forgejo API call (`GET /api/v1/<path>`, the job pick's look, `pick.zig`) is a method too,
+//! named by its path after `/api/v1/`, query included, its `Authorization` header remembered.
 //! An answer can be lost on its way (`replyLost`), and a call with the lost one's request key is
 //! answered it again, as Forgejo answers a fetch's tasks again for its key.
 const std = @import("std");
@@ -20,6 +22,8 @@ pub const Call = struct {
     connect_version: []const u8,
     /// `x-runner-request-key`, empty when there is none.
     request_key: []const u8,
+    /// `Authorization`, empty when there is none (only an API call sends one).
+    authorization: []const u8,
     body: []const u8,
 };
 
@@ -101,6 +105,7 @@ pub const Server = struct {
             gpa.free(c.content_type);
             gpa.free(c.connect_version);
             gpa.free(c.request_key);
+            gpa.free(c.authorization);
             gpa.free(c.body);
         }
         s.calls.deinit(gpa);
@@ -237,6 +242,7 @@ fn connect(port: u16) !Io.net.Stream {
 }
 
 const prefix = "/api/actions/runner.v1.RunnerService/";
+const api_prefix = "/api/v1/";
 
 fn answer(s: *Server, conn: Io.net.Stream) Outcome {
     const io = std.testing.io;
@@ -253,6 +259,7 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
     var content_type: []const u8 = "";
     var version: []const u8 = "";
     var request_key: []const u8 = "";
+    var authorization: []const u8 = "";
     var body_len: usize = 0;
     var strings: std.ArrayList([]const u8) = .empty;
     defer {
@@ -272,6 +279,7 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
         if (std.ascii.eqlIgnoreCase(name, "content-type")) content_type = value;
         if (std.ascii.eqlIgnoreCase(name, "connect-protocol-version")) version = value;
         if (std.ascii.eqlIgnoreCase(name, "x-runner-request-key")) request_key = value;
+        if (std.ascii.eqlIgnoreCase(name, "authorization")) authorization = value;
         if (std.ascii.eqlIgnoreCase(name, "content-length"))
             body_len = std.fmt.parseInt(usize, value, 10) catch 0;
     }
@@ -281,6 +289,7 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
 
     var method: []const u8 = "";
     if (std.mem.startsWith(u8, path, prefix)) method = path[prefix.len..];
+    if (std.mem.startsWith(u8, path, api_prefix)) method = path[api_prefix.len..];
 
     s.mu.lockUncancelable(io);
     s.calls.append(gpa, .{
@@ -290,6 +299,7 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
         .content_type = gpa.dupe(u8, content_type) catch @panic("oom"),
         .connect_version = gpa.dupe(u8, version) catch @panic("oom"),
         .request_key = gpa.dupe(u8, request_key) catch @panic("oom"),
+        .authorization = gpa.dupe(u8, authorization) catch @panic("oom"),
         .body = gpa.dupe(u8, body) catch @panic("oom"),
     }) catch @panic("oom");
     var status: []const u8 = default_status;

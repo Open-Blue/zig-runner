@@ -51,6 +51,35 @@ start has a new key too. Gitea is sent no key.
 while there is nothing (2 s, growing to 60 s). The runner stops cleanly on SIGTERM and cancels a job the instance
 cancels (the job's `timeout-minutes` too).
 
+### Choosing jobs by memory (Forgejo, #231)
+
+A fetch is handed whatever job the instance picks, so the memory gate can only hold a job the
+runner already has. With `RUNNER_FORGEJO_JOB_PICK` (Forgejo 15 and later) a runner looks at the
+jobs waiting first, and takes the one it has room for by its handle (`FetchSingleTask`), as
+GitHub's scale-set listener does (docs/OPERATIONS.md, "Choosing jobs on Forgejo"):
+
+- The look is Forgejo's API: `GET /api/v1/<scope>/actions/runners/jobs?labels=<RUNNER_LABELS>`,
+  where the scope is `repo:<owner>/<name>`, `org:<name>`, `user` or `admin`; then, once each, the
+  job's repository (`/repositories/{id}`) and run (`/repos/{owner}/{name}/actions/runs/{id}`), for
+  the workflow file and whether it is a fork's pull request.
+- The jobs are offered to the gate oldest first, each with what jobs of its name took before. The
+  first that fits is taken; one that does not stays waiting on the instance, said once. A lighter
+  job may go ahead of it, until it has waited `RUNNER_PRIORITY_AGE_SECS` (60 s): from then the jobs
+  behind it must leave it room. With nothing running a job is taken even if it doesn't fit.
+- A job another runner took between the look and the take is let go, and the next look finds
+  another. A look that fails (a refused token, an older Forgejo) is said once, and the runner
+  fetches as without the setting; an instance with no `FetchSingleTask` turns it off for good.
+- It needs its own token, `RUNNER_FORGEJO_PEEK_TOKEN`, of a user who owns the scope (the
+  repository's owner or an admin of it, an owner of the organization, a site admin for `admin`),
+  with `read:repository`, and `read:organization`, `read:user` or `read:admin` for `org:`, `user`
+  or `admin`. The runner's own token is not one the API takes. The workflow's directory is not in the run's API
+  answer, so jobs are known by `.forgejo/workflows`, `.gitea/workflows` or `.github/workflows`,
+  whichever jobs of the name were learned under. A job not from a fork reserves what a trusted job
+  of its name took; the trust gate decides at the job's start, as always.
+
+Gitea is refused the setting (its API has no `FetchSingleTask`), as is a scope that isn't one of
+the four or a missing token.
+
 A job's steps reach the instance, if it is on the host's loopback, LAN or tailnet, through an
 address the runner opens for them (`gitea/reach.zig`), so `github.server_url` works from a step.
 

@@ -20,6 +20,8 @@
 #   oidc       Forgejo 15 and later only: `enable-openid-connect: true`, and an id token requested
 #              with ACTIONS_ID_TOKEN_REQUEST_URL and _TOKEN by a run step (curl) and an action
 #              (getIDToken), its claims checked
+#   pick       Forgejo 15 and later only: the runner again with RUNNER_FORGEJO_JOB_PICK=user and a
+#              read-only API token; a job must be taken by its handle (the runner's log says so)
 #   lost       Forgejo 15 and later only: the runner again, through a proxy that loses the first
 #              answer with a task (forge-live-proxy.py); the fetch after it, with the same request
 #              key, must be answered that task, and the run must end `success`
@@ -104,7 +106,7 @@ main() {
 		trap - EXIT INT TERM
 		docker rm -f "$runner" "$instance" >/dev/null 2>&1 || true
 		docker volume rm "$store" >/dev/null 2>&1 || true
-		rm -f "$token_file" "$reg_file"
+		rm -f "$token_file" "$reg_file" "$dir/peek-token-$forge"
 		[[ -z ${proxy_pid:-} ]] || kill "$proxy_pid" 2>/dev/null || true
 	}
 	trap cleanup EXIT
@@ -139,13 +141,16 @@ main() {
 	fi
 	workflows="actions env services artifacts features cache-save cache-restore cache-pr cache-check burst"
 	((oidc)) && workflows+=" oidc"
-	((recover)) && workflows+=" lost"
+	((recover)) && workflows+=" pick lost"
 	echo "forge-live: $forge $version: several tasks a fetch checked: $batch, OIDC checked: $oidc, a lost answer checked: $recover"
 	docker exec -u git "$instance" "$cli" admin user create --admin --username zradmin --email zr@localhost \
 		--password "$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')" --must-change-password=false >/dev/null
 	umask 077
 	docker exec -u git "$instance" "$cli" admin user generate-access-token --username zradmin --scopes all --raw >"$token_file"
 	docker exec -u git "$instance" "$cli" actions generate-runner-token --scope zradmin | tail -n1 >"$reg_file"
+	# The job pick's look (Forgejo 15 and later): a token that reads, and nothing more.
+	((recover)) && docker exec -u git "$instance" "$cli" admin user generate-access-token --username zradmin \
+		--token-name peek --scopes read:repository,read:user --raw >"$dir/peek-token-$forge"
 	umask 022
 	api() { curl -fsS -H "Authorization: token $(<"$token_file")" -H 'Content-Type: application/json' "$@"; }
 	put() { # repository path text
@@ -230,6 +235,12 @@ export RUNNER_GITEA_REGISTRATION_TOKEN="$(</live/reg-token)"
 export RUNNER_STATE_DIR=/store/state RUNNER_NATIVE_STORE=/store/native RUNNER_NAME_PREFIX=live
 export RUNNER_NATIVE_CGROUP=/sys/fs/cgroup/zr.slice RUNNER_HEALTH_IDLE_INTERVAL=2 RUNNER_HEALTH_INTERVAL=3600
 /live/runner || echo "forge-live: the runner exited $?"
+# The job pick's check: forge-live.sh leaves /out/pick-on and stops the runner, which starts again,
+# registered as before, choosing its jobs by their handles (RUNNER_FORGEJO_JOB_PICK).
+if [ -f /out/pick-on ]; then
+	RUNNER_FORGEJO_JOB_PICK=user RUNNER_FORGEJO_PEEK_TOKEN="$(</live/peek-token)" RUNNER_COUNT=1 \
+		/live/runner >>/out/runner-pick.log 2>&1 || echo "forge-live: the picking runner exited $?" >>/out/runner-pick.log
+fi
 # The lost-answer check: forge-live.sh leaves the proxy's address in /out/lost-url and stops the
 # runner, which starts again through the proxy, as a runner of its own (one, its own state).
 [ -f /out/lost-url ] || exit 0
@@ -241,6 +252,7 @@ IN
 	chmod 755 "$rdir/inner.sh"
 	cp "$bin" "$rdir/runner"
 	cp "$reg_file" "$rdir/reg-token"
+	[[ ! -f $dir/peek-token-$forge ]] || cp "$dir/peek-token-$forge" "$rdir/peek-token"
 	# shellcheck disable=SC2064
 	trap "rm -rf '$rdir'; cleanup" EXIT
 	docker run -d --name "$runner" --privileged --network host --cgroupns private --memory 4g --memory-swap 4g \
@@ -284,7 +296,7 @@ IN
 			state=$(api "$url/api/v1/repos/zradmin/main/actions/runs/$rid" | python3 -I -c 'import json,sys; r=json.load(sys.stdin); s=r["status"]; print((r.get("conclusion") or "") if s == "completed" else s)')
 			case $state in success | failure | cancelled | skipped) break ;; esac
 			# Both runners' logs: the one started again through the proxy writes its own.
-			now="$state $({ cat "$out/runner.log" "$out/runner-lost.log" 2>/dev/null || true; } | grep -avc 'health:' || true)"
+			now="$state $({ cat "$out/runner.log" "$out/runner-pick.log" "$out/runner-lost.log" 2>/dev/null || true; } | grep -avc 'health:' || true)"
 			if [[ $now != "$seen" ]]; then seen=$now quiet=0; else ((quiet += 2)); fi
 			sleep 2
 			((waited += 2))
@@ -322,6 +334,20 @@ IN
 	fi
 	if ((oidc)); then run_one oidc success "$(latest)" dispatch oidc; fi
 	if ((recover)); then
+		# The runner again, choosing its jobs: a job taken by its handle.
+		touch "$out/pick-on"
+		docker exec "$runner" pkill -TERM -x runner || true
+		for _ in $(seq 60); do
+			grep -aq "registered earlier\|registered runner" "$out/runner-pick.log" 2>/dev/null && break
+			sleep 1
+		done
+		run_one pick success "$(latest)" dispatch pick
+		if ! grep -aqE "picked job '[^']+' \(job [0-9]+\) by its handle" "$out/runner-pick.log" 2>/dev/null; then
+			echo "forge-live: $forge pick: no job was taken by its handle; the picking runner's log:" >&2
+			tail -n 40 "$out/runner-pick.log" >&2 2>/dev/null || true
+			failed=1
+		fi
+		grep -aE "forgejo job pick|picked job|forgejo_job_pick" "$out/runner-pick.log" 2>/dev/null || true
 		# The proxy runs here, on the address the runner's container (the host's network) dials.
 		lost_port=$((port + 1))
 		python3 -I "$script_dir/forge-live-proxy.py" "$host" "$lost_port" "$host" "$port" "$out/proxy.log" &
@@ -331,6 +357,7 @@ IN
 			sleep 1
 		done
 		echo "http://$host:$lost_port" >"$out/lost-url"
+		rm -f "$out/pick-on"
 		docker exec "$runner" pkill -TERM -x runner || true
 		for _ in $(seq 60); do
 			grep -aq "registered runner" "$out/runner-lost.log" 2>/dev/null && break
