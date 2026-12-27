@@ -50,6 +50,8 @@ if [[ ${ZIG_TEST_SANITIZE_THREAD:-} == 1 ]]; then
 	else
 		echo "zig-test.sh: no llvm-symbolizer found; ThreadSanitizer reports fall back to addr2line (slow)" >&2
 	fi
+	# TSan does not intercept `mremap`; src/tsan_mremap.zig does, checked here.
+	../.github/scripts/tsan-mremap-check.sh >&2
 	zig_modules "$scratch" "$scratch/version" -fsanitize-thread
 	tests=("${modules[@]}")
 	runner=("${modules[@]}")
