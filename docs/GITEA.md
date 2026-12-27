@@ -102,6 +102,10 @@ the others, so they reach for one job less often and a job tends to go where its
 - Of the machines big enough for a job held past `RUNNER_PRIORITY_AGE_SECS`, one keeps room for it
   (the same hash, worked out alike on each), and the others go on taking lighter jobs. If that one
   is asleep or gone, every machine keeps room from twice the age.
+- With no job waiting, a machine looks again after a short wait (the poll's, with jitter) rather
+  than fetching: a fetch takes whatever the instance gives it, so a job made between the look and
+  the fetch would pass by the order, the delay and the room kept. A new job may start up to that
+  wait later than it would without `RUNNER_CLUSTER_PEERS`.
 - The log's `picked job` line says `warm=1` or `warm=0` and how long the job had been seen
   waiting (`seen_ms`), and `was taken by another runner before this one` counts the races.
 

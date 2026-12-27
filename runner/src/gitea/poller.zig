@@ -292,7 +292,11 @@ const Shared = struct {
         };
         if (p.warned) slot.tell(arena, "forgejo job pick: looking at the waiting jobs works again", .{});
         p.warned = false;
-        if (cands.len == 0) return .fetch;
+        // None waiting: in a cluster, look again after the short wait rather than fetch, since a
+        // fetch takes whatever the instance gives (its oldest job, up to the runners ready),
+        // passing by the ranking, the cold delay and the room kept. In the measurement on three
+        // machines, 6 of 78 jobs went that way, made between the look and the fetch.
+        if (cands.len == 0) return if (p.cluster != null) .wait else .fetch;
         const age_ms = c.cfg.admission_limits.priority.age_step_ms;
         const keep = keepRoomFor(p.cluster, sh.held_id, sh.held_mb, now_ms - sh.held_since_ms, age_ms);
         var cold_delay_ms: i64 = 0;
@@ -1086,6 +1090,30 @@ test "in a cluster, a job none of whose name ran here is left for the cold delay
     try s.reply("FetchSingleTask", "200 OK", single_task);
     try std.testing.expectEqual(@as(u64, 7), sh.take(&slot, arena).task.picked);
     try std.testing.expectEqualStrings("{\"handle\":\"h-cold\"}", s.nth("FetchSingleTask", 1).body);
+}
+
+test "in a cluster, no job waiting means looking again, not fetching what the instance gives" {
+    var r: Rig = undefined;
+    try r.init("forgejo");
+    defer r.deinit();
+    const s = &r.server;
+    const arena = r.arena.allocator();
+    var pg: PickGate = .{};
+    try pg.init(&r, 1536 + 8000);
+    // Forgejo answers `null` when nothing waits; FetchTask would bring a task, passing the pick by.
+    try s.reply("admin/actions/runners/jobs?labels=ubuntu", "200 OK", "null");
+    try s.reply("FetchTask", "200 OK", try tasksAnswer(arena, &.{51}));
+    var c = r.runner();
+    c.gate = &pg.gate;
+    var buf: [64]u8 = undefined;
+    var sh = pickShared(s, &buf);
+    defer sh.drop(c);
+    const peers = [_]pick_mod.Peer{ .{ .name = "here" }, .{ .name = "there" } };
+    sh.pick.?.cluster = .{ .self = "here", .peers = &peers, .cold_delay_ms = 0 };
+    var slot: Slot = .{ .shared = &sh, .c = c, .index = 0 };
+    try std.testing.expect(sh.take(&slot, arena) == .none);
+    try std.testing.expectEqual(@as(usize, 0), s.count("FetchTask"));
+    try std.testing.expectEqual(@as(usize, 0), s.count("FetchSingleTask"));
 }
 
 test "in a cluster one machine keeps room for a job held past the age step, and every machine from twice it" {
