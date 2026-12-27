@@ -53,6 +53,7 @@ const buildkit = @import("buildkit.zig");
 const api_buildx = @import("api_buildx.zig");
 const api_binfmt = @import("api_binfmt.zig");
 const stepbind = @import("stepbind.zig");
+const container_exec = @import("container_exec.zig");
 const oci_push = @import("oci/push.zig");
 const h2 = @import("../h2.zig");
 const Sha256 = @import("../sha256.zig").Sha256;
@@ -357,6 +358,8 @@ pub const Server = struct {
     buildkit: buildkit.Hub = .{},
     /// buildx's docker-container builders, stood in for (stage 5b).
     builders: api_buildx.Stand = .{},
+    /// The execs of the job's own containers (`docker exec`).
+    execs: JobExecs = .{},
     path: []const u8,
     listen_fd: linux.fd_t,
     /// Readable for good once `stop` is called.
@@ -477,6 +480,7 @@ pub const Server = struct {
         s.images.deinit();
         s.buildkit.deinit(gpa);
         s.builders.deinit(gpa);
+        s.execs.deinit(gpa);
         gpa.destroy(s);
         return st;
     }
@@ -1094,7 +1098,7 @@ const Answer = struct {
 };
 
 const Handoff = struct {
-    kind: enum { create, pull, push, wait, attach, logs, grpc, session, exec_create, exec_start, archive, load },
+    kind: enum { create, pull, push, wait, attach, logs, grpc, session, exec_create, job_exec_create, exec_start, archive, load },
     /// The container's name or ID, or the image's name for a push, as the path gave it.
     target: []const u8 = "",
     query: []const u8,
@@ -1261,9 +1265,9 @@ fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answ
         .container_remove => try removeContainer(a, s, name, query),
         .grpc => .{ .status = 200, .body = "", .handoff = .{ .kind = .grpc, .query = query } },
         .session => .{ .status = 200, .body = "", .handoff = .{ .kind = .session, .query = query } },
-        // Only buildx's builder is exec'd into, or copied to (`standIn`); a job's own container
-        // is not, yet.
-        .container_exec => try failure(a, 501, "not supported by zig-runner yet: docker exec in a container of the job's"),
+        // buildx's builder's are its own (`standIn`); any other is the job's container's.
+        .container_exec => .{ .status = 200, .body = "", .handoff = .{ .kind = .job_exec_create, .target = name, .query = query } },
+        // Only buildx's builder is copied to (`standIn`); a job's own container is not, yet.
         .container_archive => try failure(a, 501, "not supported by zig-runner yet: docker cp into a container of the job's"),
         .exec_start => .{ .status = 200, .body = "", .handoff = .{ .kind = .exec_start, .target = name, .query = query } },
         .exec_inspect => try inspectExec(a, s, name),
@@ -1315,7 +1319,7 @@ pub const endpoints = [_]Endpoint{
     .{ .method = "POST", .path = "/grpc", .route = .grpc, .serves = "docker buildx build" },
     .{ .method = "POST", .path = "/session", .route = .session, .serves = "" },
     // buildx's docker-container builder, stood in for (stage 5b): its execs and its state volume.
-    .{ .method = "POST", .path = "/containers/{id}/exec", .route = .container_exec, .serves = "docker buildx create" },
+    .{ .method = "POST", .path = "/containers/{id}/exec", .route = .container_exec, .serves = "docker exec, docker buildx create" },
     .{ .method = "PUT", .path = "/containers/{id}/archive", .route = .container_archive, .serves = "" },
     .{ .method = "POST", .path = "/exec/{id}/start", .route = .exec_start, .serves = "" },
     .{ .method = "GET", .path = "/exec/{id}/json", .route = .exec_inspect, .serves = "" },
@@ -2532,6 +2536,7 @@ fn serveHandoff(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Hando
         .logs => serveLogs(s, fd, a, req, h),
         .grpc, .session => serveUpgrade(s, fd, a, req, h, prefix),
         .exec_create => serveExecCreate(s, fd, a, req, h, prefix),
+        .job_exec_create => serveJobExecCreate(s, fd, a, req, h, prefix),
         .exec_start => serveExecStart(s, fd, a, req, h, prefix),
         .archive => serveArchive(s, fd, a, req, h, prefix),
         .load => serveLoad(s, fd, a, req, prefix),
@@ -2774,7 +2779,7 @@ fn inspectExec(a: Allocator, s: *Server, id: []const u8) !Answer {
     st.lock(s.io);
     const e = (st.findExec(id) orelse {
         st.unlock(s.io);
-        return failure(a, 404, try std.fmt.allocPrint(a, "No such exec instance: {s}", .{try cleanText(a, id, 200)}));
+        return inspectJobExec(a, s, id);
     }).*;
     st.unlock(s.io);
     const args: []const []const u8 = switch (e.command) {
@@ -2809,19 +2814,33 @@ fn serveExecStart(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Han
         .answer => |x| return if (x.status != 0) finishWith(s, fd, a, req, x, false),
         .body => |b| b,
     };
+    var detach = false;
+    var size: ?[2]u16 = null;
     if (body.len > 0) {
         const v = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch
             return finishWith(s, fd, a, req, failure(a, 400, "the exec's start is not JSON") catch Answer.oom, true);
-        if (v == .object) if (v.object.get("Detach")) |d| if (d == .bool and d.bool)
-            return finishWith(s, fd, a, req, failure(a, 501, "not supported by zig-runner yet: a detached exec in " ++
-                builder_container_hint) catch Answer.oom, true);
+        if (v == .object) {
+            if (v.object.get("Detach")) |d| detach = d == .bool and d.bool;
+            if (v.object.get("ConsoleSize")) |c| if (c == .array and c.array.items.len == 2) {
+                const rows = c.array.items[0];
+                const cols = c.array.items[1];
+                if (rows == .integer and cols == .integer) if (std.math.cast(u16, rows.integer)) |r| if (std.math.cast(u16, cols.integer)) |w| {
+                    if (r > 0 and w > 0) size = .{ r, w };
+                };
+            };
+        }
     }
     const st = &s.builders;
     st.lock(s.io);
     const e = st.findExec(h.target) orelse {
         st.unlock(s.io);
-        return finishWith(s, fd, a, req, failure(a, 404, std.fmt.allocPrint(a, "No such exec instance: {s}", .{cleanText(a, h.target, 200) catch ""}) catch "No such exec instance") catch Answer.oom, true);
+        return serveJobExecStart(s, fd, a, req, h, &src, detach, size);
     };
+    if (detach) {
+        st.unlock(s.io);
+        return finishWith(s, fd, a, req, failure(a, 501, "not supported by zig-runner yet: a detached exec in " ++
+            builder_container_hint) catch Answer.oom, true);
+    }
     if (e.state != .created) {
         st.unlock(s.io);
         return finishWith(s, fd, a, req, failure(a, 409, "Error: Exec command is already running") catch Answer.oom, true);
@@ -2865,6 +2884,393 @@ fn serveExecStart(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Han
         },
         .dial_stdio => buildkit.serveExecStream(s, fd, src.buf[src.head..src.tail], env),
     }
+}
+
+// --- the execs of the job's own containers (`docker exec`, `container_exec.zig`) ---
+
+/// What each `docker exec` of the job's containers was asked, and how it runs or ended, for its
+/// start and its inspect. At most `max`: past that, the oldest that has ended makes room.
+const JobExecs = struct {
+    mu: std.Io.Mutex = .init,
+    list: std.ArrayList(*JobExec) = .empty,
+
+    const max = 256;
+
+    fn deinit(x: *JobExecs, gpa: Allocator) void {
+        for (x.list.items) |e| e.free(gpa);
+        x.list.deinit(gpa);
+    }
+
+    fn lock(x: *JobExecs, io: std.Io) void {
+        x.mu.lockUncancelable(io);
+    }
+
+    fn unlock(x: *JobExecs, io: std.Io) void {
+        x.mu.unlock(io);
+    }
+
+    /// Under the lock.
+    fn find(x: *JobExecs, id: []const u8) ?*JobExec {
+        for (x.list.items) |e| if (std.mem.eql(u8, &e.id, id)) return e;
+        return null;
+    }
+
+    /// Under the lock. `error.Full` when every one is still to run or running.
+    fn add(x: *JobExecs, gpa: Allocator, e: *JobExec) !void {
+        if (x.list.items.len >= max) {
+            const i = for (x.list.items, 0..) |o, k| {
+                if (o.state == .done) break k;
+            } else return error.Full;
+            x.list.orderedRemove(i).free(gpa);
+        }
+        try x.list.append(gpa, e);
+    }
+
+    /// The exec has ended with `code`. Under no lock.
+    fn finish(x: *JobExecs, io: std.Io, id: []const u8, code: i32) void {
+        x.lock(io);
+        defer x.unlock(io);
+        const e = x.find(id) orelse return;
+        e.state = .done;
+        e.exit_code = code;
+    }
+};
+
+const JobExec = struct {
+    arena: std.heap.ArenaAllocator,
+    id: [64]u8,
+    container: [64]u8,
+    req: container_exec.Request,
+    state: enum { created, running, done } = .created,
+    exit_code: i32 = 0,
+    pid: linux.pid_t = 0,
+
+    fn free(e: *JobExec, gpa: Allocator) void {
+        e.arena.deinit();
+        gpa.destroy(e);
+    }
+};
+
+/// What an exec's start that did not run it leaves for its inspect: Docker's code for an exec that
+/// could not be started.
+const exec_not_started = 126;
+
+/// `POST /containers/{id}/exec` of a job's own container: its config checked (`parseExec`) and
+/// kept, to be started (`serveJobExecStart`).
+fn serveJobExecCreate(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff, prefix: []const u8) void {
+    var src: BodySource = .{ .s = s, .fd = fd, .idle_ms = s.cfg.limits.body_idle_ms };
+    src.start(prefix);
+    const got = smallBody(s, fd, a, req, &src, max_builder_body) catch return finishWith(s, fd, a, req, Answer.oom, false);
+    const body = switch (got) {
+        .answer => |x| return if (x.status != 0) finishWith(s, fd, a, req, x, false),
+        .body => |b| b,
+    };
+    finishWith(s, fd, a, req, answerOrOom(a, jobExecCreate(a, s, h.target, body)), true);
+}
+
+fn jobExecCreate(a: Allocator, s: *Server, name: []const u8, body: []const u8) !Answer {
+    const t = &s.containers;
+    const c = t.find(name) catch return noSuchContainer(a, name);
+    defer t.release(c);
+    const parsed = switch (try docker_containers.parseExec(a, body)) {
+        .ok => |r| r,
+        .refused => |r| return failure(a, r.status, r.message),
+    };
+    if (!t.isRunning(c)) return failure(a, 409, try std.fmt.allocPrint(a, "Container {s} is not running", .{&c.id}));
+    if (s.cfg.runner == null) return failure(a, 501, "not supported by zig-runner yet: docker exec (this job's API has no runner)");
+    const e = try s.gpa.create(JobExec);
+    e.* = .{ .arena = .init(s.gpa), .id = t.newId(), .container = c.id, .req = undefined };
+    var kept = false;
+    defer if (!kept) e.free(s.gpa);
+    e.req = try copyExecRequest(e.arena.allocator(), parsed);
+    const x = &s.execs;
+    x.lock(s.io);
+    defer x.unlock(s.io);
+    x.add(s.gpa, e) catch |err| return if (err == error.Full)
+        failure(a, 500, "this job's containers have as many execs under way as they may")
+    else
+        err;
+    kept = true;
+    return .{ .status = 201, .body = try jsonLine(a, .{ .Id = &e.id }) };
+}
+
+fn copyExecRequest(a: Allocator, r: container_exec.Request) !container_exec.Request {
+    var out = r;
+    const argv = try a.alloc([]const u8, r.argv.len);
+    for (r.argv, argv) |v, *o| o.* = try a.dupe(u8, v);
+    out.argv = argv;
+    const env = try a.alloc([]const u8, r.env.len);
+    for (r.env, env) |v, *o| o.* = try a.dupe(u8, v);
+    out.env = env;
+    out.user = try a.dupe(u8, r.user);
+    out.workdir = try a.dupe(u8, r.workdir);
+    return out;
+}
+
+/// `GET /exec/{id}/json` of a job container's exec.
+fn inspectJobExec(a: Allocator, s: *Server, id: []const u8) !Answer {
+    const x = &s.execs;
+    x.lock(s.io);
+    const found = x.find(id);
+    const e: JobExec = if (found) |f| f.* else {
+        x.unlock(s.io);
+        return failure(a, 404, try std.fmt.allocPrint(a, "No such exec instance: {s}", .{try cleanText(a, id, 200)}));
+    };
+    const r = copyExecRequest(a, e.req) catch |err| {
+        x.unlock(s.io);
+        return err;
+    };
+    x.unlock(s.io);
+    return .{ .status = 200, .body = try jsonLine(a, .{
+        .ID = &e.id,
+        .Running = e.state == .running,
+        .ExitCode = if (e.state == .done) @as(?i32, e.exit_code) else null,
+        .ProcessConfig = .{
+            .tty = r.tty,
+            .entrypoint = r.argv[0],
+            .arguments = r.argv[1..],
+            .privileged = false,
+            .user = r.user,
+        },
+        .OpenStdin = r.stdin,
+        .OpenStderr = r.stderr,
+        .OpenStdout = r.stdout,
+        .CanRemove = false,
+        .ContainerID = &e.container,
+        .DetachKeys = "",
+        .Pid = e.pid,
+    }) };
+}
+
+/// `POST /exec/{id}/start` of a job container's exec: its helper started in the container
+/// (`container_exec.start`), and the connection hijacked as `docker exec` hijacks it (`101
+/// UPGRADED`): the client's bytes to the exec's stdin, and its stdout and stderr to the client, in
+/// Docker's frames (a TTY's one raw stream), until it ends. Its code is kept before the stream
+/// ends, for the inspect the client makes then. Detached (`docker exec -d`), the answer is at once
+/// and the exec runs on, its output to nothing.
+fn serveJobExecStart(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff, src: *BodySource, detach: bool, size: ?[2]u16) void {
+    const x = &s.execs;
+    x.lock(s.io);
+    const e = x.find(h.target) orelse {
+        x.unlock(s.io);
+        return finishWith(s, fd, a, req, failure(a, 404, std.fmt.allocPrint(a, "No such exec instance: {s}", .{cleanText(a, h.target, 200) catch ""}) catch "No such exec instance") catch Answer.oom, true);
+    };
+    if (e.state != .created) {
+        const ran = e.state == .done;
+        x.unlock(s.io);
+        return finishWith(s, fd, a, req, failure(a, 409, if (ran) "Error: Exec command has already run" else "Error: Exec command is already running") catch Answer.oom, true);
+    }
+    e.state = .running;
+    const id = e.id;
+    const cid = e.container;
+    var r = copyExecRequest(a, e.req) catch {
+        e.state = .created;
+        x.unlock(s.io);
+        return finishWith(s, fd, a, req, Answer.oom, true);
+    };
+    x.unlock(s.io);
+    if (size) |sz| {
+        r.rows = sz[0];
+        r.cols = sz[1];
+    }
+    if (detach) {
+        r.stdin = false;
+        r.stdout = false;
+        r.stderr = false;
+    }
+    const started = startJobExec(a, s, &cid, r) catch |err| container_exec.Started{ .refused = .{
+        .status = 500,
+        .message = if (err == error.OutOfMemory) "the runner ran out of memory to start the exec" else failedBy(a, "the exec's start", err) catch "the exec could not start",
+    } };
+    var child = switch (started) {
+        .refused => |why| {
+            x.finish(s.io, &id, exec_not_started);
+            return finishWith(s, fd, a, req, failure(a, why.status, why.message) catch Answer.oom, true);
+        },
+        .child => |c| c,
+    };
+    {
+        x.lock(s.io);
+        defer x.unlock(s.io);
+        if (x.find(&id)) |found| found.pid = child.id orelse 0;
+    }
+    if (detach) {
+        finishWith(s, fd, a, req, .{ .status = 200, .body = "", .content_type = "text/plain; charset=utf-8" }, true);
+        _ = linux.shutdown(fd, linux.SHUT.RDWR);
+    } else {
+        const ok = if (req.upgrade)
+            sendHead(s, fd, a, 101, streamType(r.tty), "Connection: Upgrade\r\nUpgrade: tcp\r\n")
+        else
+            sendHead(s, fd, a, 200, streamType(r.tty), "Connection: close\r\n");
+        if (!ok) _ = linux.shutdown(fd, linux.SHUT.RDWR);
+    }
+    const code = relayExec(s, fd, &child, if (detach) null else src.buf[src.head..src.tail], r.tty);
+    x.finish(s.io, &id, code);
+}
+
+/// The container's run's part of an exec (`Table.execTarget`), then its helper.
+fn startJobExec(a: Allocator, s: *Server, cid: []const u8, r: container_exec.Request) !container_exec.Started {
+    const t = &s.containers;
+    const c = t.find(cid) catch return .{ .refused = .{ .status = 404, .message = try std.fmt.allocPrint(a, "No such container: {s}", .{cid}) } };
+    const target = t.execTarget(a, c) catch |err| {
+        t.release(c);
+        return switch (err) {
+            error.NotRunning, error.NoSuchContainer => .{ .refused = .{ .status = 409, .message = try std.fmt.allocPrint(a, "Container {s} is not running", .{cid}) } },
+            else => err,
+        };
+    };
+    t.release(c);
+    const got = target orelse return .{ .refused = .{ .status = 501, .message = "not supported by zig-runner yet: " ++
+        "docker exec (this job's runner starts no exec)" } };
+    return container_exec.start(a, s.io, got, r);
+}
+
+/// The exec's streams, both ways, until its stdout and stderr have ended or its helper has (what
+/// is left in them then is taken); its helper waited for, and its code. `initial` is what the
+/// client sent after the start's request, its stdin's first bytes; null for a detached exec, whose
+/// client is gone. On the server's stop the exec is killed.
+fn relayExec(s: *Server, fd: linux.fd_t, child: *std.process.Child, initial: ?[]const u8, tty: bool) i32 {
+    var stdin_fd: linux.fd_t = if (child.stdin) |f| f.handle else -1;
+    var out_fd: linux.fd_t = child.stdout.?.handle;
+    var err_fd: linux.fd_t = child.stderr.?.handle;
+    for ([_]linux.fd_t{ stdin_fd, out_fd, err_fd }) |f| if (f >= 0) setNonblocking(f);
+    const pid_rc = linux.pidfd_open(child.id.?, 0);
+    const pidfd: linux.fd_t = if (linux.errno(pid_rc) == .SUCCESS) std.math.cast(linux.fd_t, pid_rc) orelse -1 else -1;
+    defer if (pidfd >= 0) {
+        _ = linux.close(pidfd);
+    };
+    var client_out = initial != null;
+    var client_in = client_out and stdin_fd >= 0;
+    var inbuf: [64 * 1024]u8 = undefined;
+    var pending: []const u8 = &.{};
+    if (initial) |bytes| if (stdin_fd >= 0 and bytes.len > 0) {
+        const n = @min(bytes.len, inbuf.len);
+        @memcpy(inbuf[0..n], bytes[0..n]);
+        pending = inbuf[0..n];
+    };
+    var killed = false;
+    var buf: [32 * 1024]u8 = undefined;
+    const closeStdin = struct {
+        fn f(child_: *std.process.Child, sfd: *linux.fd_t, io: std.Io) void {
+            if (sfd.* < 0) return;
+            if (child_.stdin) |file| file.close(io);
+            child_.stdin = null;
+            sfd.* = -1;
+        }
+    }.f;
+    while (out_fd >= 0 or err_fd >= 0) {
+        if (!client_in and pending.len == 0) closeStdin(child, &stdin_fd, s.io);
+        var fds = [_]linux.pollfd{
+            .{ .fd = if (client_in and pending.len == 0) fd else -1, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = if (pending.len > 0) stdin_fd else -1, .events = linux.POLL.OUT, .revents = 0 },
+            .{ .fd = out_fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = err_fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = if (killed) -1 else s.wake_fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = pidfd, .events = linux.POLL.IN, .revents = 0 },
+        };
+        const rc = linux.poll(&fds, fds.len, -1);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => break,
+        }
+        if (fds[4].revents != 0) {
+            // The job's API is stopping: the exec goes with it, as with its container.
+            if (child.id) |pid| _ = linux.kill(pid, .KILL);
+            killed = true;
+            client_out = false;
+            client_in = false;
+        }
+        if (fds[0].revents != 0) {
+            const n = linux.recvfrom(fd, &inbuf, inbuf.len, linux.MSG.DONTWAIT, null, null);
+            switch (linux.errno(n)) {
+                .SUCCESS => if (n == 0) {
+                    // The client's half-close: the exec's stdin ends.
+                    client_in = false;
+                } else {
+                    pending = inbuf[0..n];
+                },
+                .INTR, .AGAIN => {},
+                else => {
+                    client_in = false;
+                    client_out = false;
+                },
+            }
+        }
+        if (fds[1].revents != 0) {
+            const n = linux.write(stdin_fd, pending.ptr, pending.len);
+            switch (linux.errno(n)) {
+                .SUCCESS => pending = pending[n..],
+                .INTR, .AGAIN => {},
+                // The exec does not read it any more.
+                else => {
+                    pending = &.{};
+                    client_in = false;
+                },
+            }
+        }
+        inline for (.{ .{ 2, 1 }, .{ 3, 2 } }) |pair| {
+            if (fds[pair[0]].revents != 0) {
+                const which = if (pair[1] == 1) &out_fd else &err_fd;
+                _ = relayRead(s, fd, which, &buf, @as(u8, if (tty) 0 else pair[1]), &client_out);
+            }
+        }
+        if (fds[5].revents != 0) {
+            // The helper has ended: what its exec (or what that left running) wrote by now is
+            // taken, and nothing waits for more.
+            for ([_]*linux.fd_t{ &out_fd, &err_fd }, [_]u8{ 1, 2 }) |which, stream| {
+                while (which.* >= 0) if (!relayRead(s, fd, which, &buf, if (tty) 0 else stream, &client_out)) break;
+            }
+            break;
+        }
+    }
+    closeStdin(child, &stdin_fd, s.io);
+    const term = child.wait(s.io) catch return exec_not_started;
+    return switch (term) {
+        .exited => |c| c,
+        .signal => |sig| 128 + std.math.lossyCast(i32, @backingInt(sig)),
+        else => 128,
+    };
+}
+
+/// One read of an exec's stream, sent on as one frame of `stream` (0: raw, a TTY's): false when
+/// nothing more is there now. At its end `which` becomes -1.
+fn relayRead(s: *Server, fd: linux.fd_t, which: *linux.fd_t, buf: []u8, stream: u8, client_out: *bool) bool {
+    const n = linux.read(which.*, buf.ptr, buf.len);
+    switch (linux.errno(n)) {
+        .SUCCESS => {},
+        .INTR => return true,
+        .AGAIN => return false,
+        // Its end: it is read no more (`child.wait` closes it).
+        else => {
+            which.* = -1;
+            return false;
+        },
+    }
+    if (n == 0) {
+        which.* = -1;
+        return false;
+    }
+    if (!client_out.*) return true;
+    if (stream != 0) {
+        var head: [8]u8 = .{ stream, 0, 0, 0, 0, 0, 0, 0 };
+        std.mem.writeInt(u32, head[4..8], std.math.lossyCast(u32, n), .big);
+        sendAll(s, fd, &head, s.cfg.limits.write_ms) catch {
+            client_out.* = false;
+            return true;
+        };
+    }
+    sendAll(s, fd, buf[0..n], s.cfg.limits.write_ms) catch {
+        client_out.* = false;
+    };
+    return true;
+}
+
+fn setNonblocking(fd: linux.fd_t) void {
+    const flags = linux.fcntl(fd, linux.F.GETFL, 0);
+    if (linux.errno(flags) != .SUCCESS) return;
+    // `SOCK_NONBLOCK` is `O_NONBLOCK`'s value, as Linux defines it.
+    _ = linux.fcntl(fd, linux.F.SETFL, flags | linux.SOCK.NONBLOCK);
 }
 
 /// `PUT /containers/{builder}/archive?path=/etc`: buildx's copy of the builder's BuildKit config,
@@ -3950,9 +4356,9 @@ test "docker api: every other endpoint is 501 naming the method and the path" {
     const prefix = "not supported by zig-runner yet: ";
     try expectMessage(&f, "GET", "/networks", 501, prefix ++ "GET /networks");
     try expectMessage(&f, "GET", "/v1.43/containers/x/top", 501, prefix ++ "GET /containers/x/top");
-    // An exec, a copy or a volume's removal is buildx's builder's alone (stage 5b): any other is
-    // refused by name.
-    try expectMessage(&f, "POST", "/v1.43/containers/x/exec", 501, prefix ++ "docker exec in a container of the job's");
+    // A copy or a volume's removal is buildx's builder's alone (stage 5b): any other is refused by
+    // name. An exec is a running container's of the job's (`docker exec`); none is named x.
+    try expectMessage(&f, "POST", "/v1.43/containers/x/exec", 404, "No such container: x");
     try expectMessage(&f, "PUT", "/containers/x/archive?path=%2F", 501, prefix ++ "docker cp into a container of the job's");
     try expectMessage(&f, "DELETE", "/volumes/data", 501, prefix ++ "docker volume rm of a volume not buildx's builder's");
     try expectMessage(&f, "POST", "/volumes/create", 501, prefix ++ "POST /volumes/create");

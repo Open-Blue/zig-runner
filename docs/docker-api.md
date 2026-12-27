@@ -87,16 +87,17 @@ ID, a volume's name), which does not.
 | `DELETE` | `/containers/{id}` | `docker rm` | 2 |
 | `POST` | `/grpc` | `docker buildx build` (BuildKit's API, upgraded to h2c) | 5 |
 | `POST` | `/session` | the CLI's session for a build (upgraded to h2c) | 5 |
-| `POST` | `/containers/{id}/exec` | buildx's two `buildctl` commands in its builder | 5b |
+| `POST` | `/containers/{id}/exec` | `docker exec` in a container of the job's; buildx's two `buildctl` commands in its builder | 2, 5b |
 | `PUT` | `/containers/{id}/archive` | buildx's copy of its builder's (empty) config | 5b |
-| `POST` | `/exec/{id}/start` | those commands, run (a hijacked stream) | 5b |
-| `GET` | `/exec/{id}/json` | their state and exit code | 5b |
+| `POST` | `/exec/{id}/start` | the exec, run (a hijacked stream; `-d` answered at once) | 2, 5b |
+| `GET` | `/exec/{id}/json` | its state and exit code | 2, 5b |
 | `DELETE` | `/volumes/{id}` | `docker buildx rm`: its builder's state volume | 5b |
 
 The `docker-container` driver's builder shares the container entries with the job's own
 containers: its GPU probe and its `buildx_buildkit_*` container answer as [stage 5b](#5b-the-docker-container-driver-stood-in-for)
-says, any other container as stage 2 does. An exec, a copy or a volume's removal of anything but
-the builder's is 501 naming it (`docker exec`, `docker cp`, `docker volume rm`). Anything else gets
+says, any other container as stage 2 does: an exec of the builder's is its `buildctl`, any other
+is `docker exec` in a container of the job's. A copy or a volume's removal of anything but the
+builder's is 501 naming it (`docker cp`, `docker volume rm`). Anything else gets
 HTTP 501 with `not supported by zig-runner yet: <METHOD> <path>`; `/build?version=2` gets a hint
 that BuildKit's builds come through `/grpc`. Each stage below says what its endpoints do.
 
@@ -170,8 +171,8 @@ serve `docker run` (attached or `-d`, `--rm`, `--name`, `-e`, `-w`, `-u`,
 `--entrypoint`, `-h`, `-l`, `--shm-size`, `--stop-timeout`, `-p`, `-t`, `-v` and `--mount
 type=bind`), `docker create` and `start`, `docker
 logs` (`-f`, `--tail`), `docker wait`, `docker kill` (KILL, TERM, INT), `docker stop`, `docker ps`
-(`-a`, `-q`, and filters by name, id, status and label), `docker inspect`, `docker rm` (`-f`) and
-`docker pull`.
+(`-a`, `-q`, and filters by name, id, status and label), `docker inspect`, `docker rm` (`-f`),
+`docker exec` (`-i`, `-t`, `-d`, `-e`, `-w`, `-u`) and `docker pull`.
 
 **Served by:** the sandbox, the way `services.zig` runs a service (`api_run.zig`). Each container
 gets:
@@ -269,6 +270,43 @@ $PWD:/src` works as it does on GitHub's hosted runners.
 Named and anonymous volumes (`-v name:/path`), `--volumes-from` and `--mount type=volume` or
 `type=tmpfs` are still 501, each saying that bind mounts are served.
 
+**`docker exec` (#946):** a process in the running container, as `runc exec` starts one. It is
+`container_exec.zig`.
+
+- **Where it runs:** in the container's user, mount, PID, UTS, IPC and network namespaces and its
+  cgroup, at its PID 1's root. It has the container's capabilities, seccomp filter and
+  no_new_privs, so it can do nothing the container's own processes cannot. It runs as the
+  container's user or `-u`'s (looked up in the container's own `/etc/passwd` and `/etc/group`,
+  its layer first), in its working directory or `-w`'s. Its environment is the container's with
+  `-e`'s over it, and `HOME` from the user's entry when neither sets it.
+- **How it gets there:** the runner finds the container's PID 1 through its sandbox's helper, by
+  a pidfd held since the helper started, so a pid another process took later is never followed.
+  It waits for PID 1 to run the container's program, at most 10 s: until then the container's
+  namespaces are still being made, and `docker run -d` followed at once by `docker exec` does
+  not join them half made. It opens PID 1's namespaces, and checks PID 1 and the helper are both
+  still alive once it has, so what it opened is the container's. A helper of its own (`zig-runner
+  native-exec`), started with those descriptors, joins the cgroup, then the namespaces in the
+  order the container's helper made them: the job's, the container's user namespace, then the
+  rest. It becomes that namespace's root, takes PID 1's root, and forks the exec into the
+  container's PID namespace. The exec dies with the helper, and with the container: the end of
+  its PID namespace kills it.
+- **Its streams:** the start's connection is hijacked (`101 UPGRADED`), as the CLI asks. What the
+  client sends is the exec's stdin with `-i` (`AttachStdin`), and the client's half-close ends
+  it. Its stdout and stderr come back apart in Docker's frames. With `-t` the exec has a pty of
+  the container's own `/dev/pts`, as a `-t` container has, at the start's `ConsoleSize`. Its
+  output is then one raw stream. The stream ends when the exec's stdout and stderr have, or soon
+  after its helper has ended. The exit code is in the exec's inspect before the stream ends, so
+  the CLI's inspect right after finds it.
+- **`-d`:** answered 200 at once, and the exec runs on with its stdio on `/dev/null`. Its inspect
+  shows it running, then its code.
+- **Refused:** an exec of a container that is not running (409, as Docker answers), `--privileged`
+  (400, as a container's), a non-root `-u` on a rootless runner (501, as for a container), and any
+  other option not at its zero value (501). A program that is not there exits 127, and one that
+  cannot run exits 126, saying so on stderr as Docker's runtime does. A working directory that
+  cannot be entered exits 126.
+- **Not yet:** resizing an exec's pty (`POST /exec/{id}/resize`, 501). The CLI asks for it only
+  from a terminal, and says so and goes on.
+
 **Options:** each option of a create is carried out or refused by name, never ignored. An option at
 its zero value (as the CLI sends every one it was not given) asks for nothing.
 
@@ -282,8 +320,7 @@ its zero value (as the CLI sends every one it was not given) asks for nothing.
   policies, resource limits per container, any `--security-opt` but `no-new-privileges`, health
   checks, and any option not named here.
 
-**Not yet (501, each naming what is missing):** `docker exec`, `attach` to a running container's
-stdin, `top`, `stats`, `cp`, `export`, `pause`, `rename`, `update`, `restart`;
+**Not yet (501, each naming what is missing):** `attach` to a running container's stdin, `top`, `stats`, `cp`, `export`, `pause`, `rename`, `update`, `restart`;
 `docker logs --timestamps`, `--since`, `--until`; a pull by digest; `docker kill -s` with a signal
 other than KILL, TERM or INT.
 

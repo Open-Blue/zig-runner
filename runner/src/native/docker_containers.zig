@@ -33,6 +33,7 @@ const api_binfmt = @import("api_binfmt.zig");
 const container_options = @import("container_options.zig");
 const Store = @import("Store.zig");
 const stepbind = @import("stepbind.zig");
+const container_exec = @import("container_exec.zig");
 
 /// The most containers a job keeps at once, running or not: one more is refused until some are
 /// removed.
@@ -139,6 +140,9 @@ pub const Port = struct {
 pub const Control = struct {
     ptr: *anyopaque,
     signalFn: *const fn (ptr: *anyopaque, sig: linux.SIG) bool,
+    /// What a `docker exec` needs of the running container (`container_exec.Target`), copied into
+    /// `a`; null when nothing runs. A Runner without it serves no exec.
+    execFn: ?*const fn (ptr: *anyopaque, a: Allocator) anyerror!?container_exec.Target = null,
 
     pub fn signal(c: Control, sig: linux.SIG) bool {
         return c.signalFn(c.ptr, sig);
@@ -523,6 +527,19 @@ pub const Table = struct {
         const ctl = c.control orelse return error.NotRunning;
         if (c.state != .running) return error.NotRunning;
         if (!ctl.signal(sig)) return error.NotRunning;
+    }
+
+    /// What an exec in the running container needs (`Control.execFn`), under the lock, so its run
+    /// is there while it is copied. `error.NotRunning` when it is not running, null when its
+    /// runner serves no exec.
+    pub fn execTarget(t: *Table, a: Allocator, c: *Container) !?container_exec.Target {
+        t.lock();
+        defer t.unlock();
+        if (c.removed) return error.NoSuchContainer;
+        const ctl = c.control orelse return error.NotRunning;
+        if (c.state != .running) return error.NotRunning;
+        const f = ctl.execFn orelse return null;
+        return (try f(ctl.ptr, a)) orelse error.NotRunning;
     }
 
     /// Whether it is running, or about to be.
@@ -1291,6 +1308,67 @@ fn notYet(a: Allocator, what: []const u8) !Parsed {
     return refuse(501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: {s}", .{what}));
 }
 
+pub const ExecParsed = union(enum) {
+    ok: container_exec.Request,
+    refused: container_exec.Refusal,
+};
+
+/// `POST /containers/{id}/exec`'s body (Docker's `ExecConfig`), as the docker CLI sends it: each
+/// option carried out or refused by name, as a create's (`parseCreate`).
+pub fn parseExec(a: Allocator, body: []const u8) !ExecParsed {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch
+        return execRefused(400, "the exec's config is not JSON");
+    if (root != .object) return execRefused(400, "the exec's config is not a JSON object");
+    var req: container_exec.Request = .{ .argv = &.{} };
+    var it = root.object.iterator();
+    while (it.next()) |kv| {
+        const key = kv.key_ptr.*;
+        const v = kv.value_ptr.*;
+        if (eql(key, "Cmd")) {
+            req.argv = (try strslice(a, v)) orelse return execRefused(400, "the exec's Cmd is not a list of strings");
+        } else if (eql(key, "Env")) {
+            const list = (try strslice(a, v)) orelse return execRefused(400, "the exec's Env is not a list of strings");
+            var kept: std.ArrayList([]const u8) = .empty;
+            // A bare `NAME` is one the CLI found unset: Docker leaves it out.
+            for (list) |e| if (std.mem.indexOfScalar(u8, e, '=') != null) try kept.append(a, e);
+            req.env = kept.items;
+        } else if (eql(key, "User")) {
+            req.user = stringOf(v) orelse return execRefused(400, "the exec's User is not a string");
+        } else if (eql(key, "WorkingDir")) {
+            req.workdir = stringOf(v) orelse return execRefused(400, "the exec's WorkingDir is not a string");
+            if (req.workdir.len > 0 and req.workdir[0] != '/')
+                return execRefused(400, try std.fmt.allocPrint(a, "the working directory '{s}' is invalid, it needs to be an absolute path", .{try clean(a, req.workdir)}));
+        } else if (eql(key, "Tty") or eql(key, "AttachStdin") or eql(key, "AttachStdout") or eql(key, "AttachStderr")) {
+            if (v != .bool and v != .null) return execRefused(400, try std.fmt.allocPrint(a, "the exec's {s} is not a boolean", .{key}));
+            const on = v == .bool and v.bool;
+            if (eql(key, "Tty")) req.tty = on else if (eql(key, "AttachStdin")) req.stdin = on else if (eql(key, "AttachStdout")) req.stdout = on else req.stderr = on;
+        } else if (eql(key, "ConsoleSize")) {
+            // `[rows, columns]`, the client's terminal, for a TTY exec's pty.
+            if (v == .null) continue;
+            if (v != .array or v.array.items.len != 2) return execRefused(400, "the exec's ConsoleSize is not two numbers");
+            const rows = v.array.items[0];
+            const cols = v.array.items[1];
+            if (rows != .integer or cols != .integer) return execRefused(400, "the exec's ConsoleSize is not two numbers");
+            req.rows = std.math.cast(u16, rows.integer) orelse return execRefused(400, "the exec's ConsoleSize is out of range");
+            req.cols = std.math.cast(u16, cols.integer) orelse return execRefused(400, "the exec's ConsoleSize is out of range");
+        } else if (eql(key, "Privileged")) {
+            if (!isZero(v)) return execRefused(400, "a privileged exec is not allowed: an exec has the " ++
+                "capabilities and seccomp filter of the container's own processes");
+        } else if (eql(key, "Detach") or eql(key, "DetachKeys")) {
+            // How the client attaches (a start's `Detach` is the one that counts); the keys only
+            // matter to an interactive client, whose own they are.
+        } else if (!isZero(v)) {
+            return execRefused(501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: the exec option {s}", .{try clean(a, key)}));
+        }
+    }
+    if (req.argv.len == 0) return execRefused(400, "No exec command specified");
+    return .{ .ok = req };
+}
+
+fn execRefused(status: u16, message: []const u8) ExecParsed {
+    return .{ .refused = .{ .status = status, .message = message } };
+}
+
 /// A client's text, cut and printable, for a message.
 fn clean(a: Allocator, text: []const u8) ![]const u8 {
     const cut = text[0..@min(text.len, 100)];
@@ -1647,4 +1725,38 @@ test "docker api containers: names are Docker's, looked up by ID, name or a pref
     try testing.expectError(error.NoSuchContainer, t.find("web"));
     try testing.expectEqualStrings("web", held.name);
     t.release(held);
+}
+
+test "an exec's config as the docker CLI sends it: carried out, its zero values asking for nothing; any other option refused by name" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cli =
+        \\{"User":"app","Privileged":false,"Tty":true,"ConsoleSize":[24,80],"AttachStdin":true,"AttachStderr":true,
+        \\"AttachStdout":true,"Detach":false,"DetachKeys":"","Env":["A=1","UNSET"],"WorkingDir":"/w","Cmd":["sh","-c","id"]}
+    ;
+    const r = (try parseExec(a, cli)).ok;
+    try std.testing.expectEqual(@as(usize, 3), r.argv.len);
+    try std.testing.expectEqualStrings("id", r.argv[2]);
+    try std.testing.expectEqualStrings("app", r.user);
+    try std.testing.expectEqualStrings("/w", r.workdir);
+    try std.testing.expectEqual(@as(usize, 1), r.env.len);
+    try std.testing.expect(r.tty and r.stdin and r.stdout and r.stderr);
+    try std.testing.expectEqual(@as(u16, 24), r.rows);
+    try std.testing.expectEqual(@as(u16, 80), r.cols);
+    const plain = (try parseExec(a, "{\"Cmd\":[\"true\"],\"Env\":null,\"ConsoleSize\":[0,0]}")).ok;
+    try std.testing.expect(!plain.tty and !plain.stdin and !plain.stdout and !plain.stderr);
+    const cases = [_]struct { body: []const u8, status: u16, says: []const u8 }{
+        .{ .body = "{\"Cmd\":[]}", .status = 400, .says = "No exec command specified" },
+        .{ .body = "{\"Cmd\":[\"true\"],\"Privileged\":true}", .status = 400, .says = "a privileged exec is not allowed" },
+        .{ .body = "{\"Cmd\":[\"true\"],\"WorkingDir\":\"w\"}", .status = 400, .says = "it needs to be an absolute path" },
+        .{ .body = "{\"Cmd\":[\"true\"],\"Tty\":\"yes\"}", .status = 400, .says = "Tty is not a boolean" },
+        .{ .body = "{\"Cmd\":[\"true\"],\"Something\":1}", .status = 501, .says = "the exec option Something" },
+        .{ .body = "[1]", .status = 400, .says = "not a JSON object" },
+    };
+    for (cases) |c| {
+        const got = (try parseExec(a, c.body)).refused;
+        try std.testing.expectEqual(c.status, got.status);
+        try std.testing.expect(std.mem.indexOf(u8, got.message, c.says) != null);
+    }
 }

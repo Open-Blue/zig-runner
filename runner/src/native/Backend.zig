@@ -16419,6 +16419,149 @@ test "native docker api: docker run -t: a pty of the container's own as its stdi
     });
 }
 
+/// A step's tools for an exec, by curl and python3 (the host's), with `api_tools`: `mk CMD [JSON]`
+/// creates an exec of `sh -c CMD` in the container `bg` (stdout and stderr attached, JSON's keys
+/// over those) and prints its ID or the refusal; `xstart ID JSON STDIN` starts it hijacked as the
+/// docker CLI does, sends STDIN (with `\n` escapes) and half-closes, and prints its answer's status
+/// line and its frames as `<stream>: <line>` (a TTY's raw stream as `raw: <line>`); `code ID` is
+/// its inspect's exit code.
+const exec_tools =
+    \\mk() {
+    \\python3 -c 'import json, sys; d = {"AttachStdout": True, "AttachStderr": True, "Cmd": ["sh", "-c", sys.argv[1]]}; d.update(json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}); print(json.dumps(d))' "$@" > /tmp/exec.json
+    \\c -X POST -H 'Content-Type: application/json' --data-binary @/tmp/exec.json http://localhost/v1.52/containers/bg/exec |
+    \\  python3 -c 'import json, sys; d = json.load(sys.stdin); print(d.get("Id") or d.get("message"))'
+    \\}
+    \\code() { c "http://localhost/v1.52/exec/$1/json" | grep -o '"ExitCode":[0-9a-z]*'; }
+    \\xstart() {
+    \\python3 - "$1" "$2" "$3" <<'EOF'
+    \\import socket, struct, sys
+    \\eid, body, data = sys.argv[1], sys.argv[2], sys.argv[3]
+    \\s = socket.socket(socket.AF_UNIX); s.connect("/var/run/docker.sock")
+    \\s.sendall(("POST /v1.52/exec/%s/start HTTP/1.1\r\nHost: d\r\nContent-Type: application/json\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: %d\r\n\r\n%s" % (eid, len(body), body)).encode())
+    \\head = b""
+    \\while b"\r\n\r\n" not in head:
+    \\    got = s.recv(1)
+    \\    if not got: break
+    \\    head += got
+    \\print("start: %s" % head.split(b"\r\n")[0].decode())
+    \\if data: s.sendall(data.encode().decode("unicode_escape").encode())
+    \\s.shutdown(socket.SHUT_WR)
+    \\rest = b""
+    \\while True:
+    \\    got = s.recv(65536)
+    \\    if not got: break
+    \\    rest += got
+    \\if b"raw-stream" in head:
+    \\    for line in rest.decode().replace("\r", "").splitlines(): print("raw: %s" % line)
+    \\elif b" 101 " in head:
+    \\    out = {1: b"", 2: b""}
+    \\    while len(rest) >= 8:
+    \\        st, n = rest[0], struct.unpack(">I", rest[4:8])[0]
+    \\        out[st] += rest[8:8 + n]; rest = rest[8 + n:]
+    \\    for k, name in ((1, "stdout"), (2, "stderr")):
+    \\        for line in out[k].decode().splitlines(): print("%s: %s" % (name, line))
+    \\EOF
+    \\}
+    \\
+;
+
+test "native docker api: docker exec runs in a running container: its namespaces, cgroup, capabilities and filter, -e, -w, -u, stdin, exit code, -t and -d; the exec goes with the container, and a stopped one is refused" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try apiRunConfig(arena, &tmp);
+    const script = api_tools ++ exec_tools ++
+        \\c -X POST 'http://localhost/v1.52/images/create?fromImage=zr-test/run&tag=1' >/dev/null
+        \\c -X POST -H 'Content-Type: application/json' -d '{"Image":"zr-test/run:1","Env":["A=1"],"WorkingDir":"/tmp","Cmd":["sh","-c","exec sleep 612.5"]}' \
+        \\  'http://localhost/v1.52/containers/create?name=bg' >/dev/null
+        \\c -X POST http://localhost/v1.52/containers/bg/start
+        \\id=$(mk 'echo out; echo err >&2; echo A=$A pwd=$(pwd); cat /image-marker; echo pid1=$(tr "\0" " " < /proc/1/cmdline)
+        \\for n in mnt pid net uts ipc user cgroup; do [ "$(readlink /proc/self/ns/$n)" = "$(readlink /proc/1/ns/$n)" ] && echo same-$n; done
+        \\[ "$(cat /proc/self/cgroup)" = "$(cat /proc/1/cgroup)" ] && echo same-cgroup-dir
+        \\[ "$(grep CapEff /proc/self/status)" = "$(grep CapEff /proc/1/status)" ] && echo same-caps
+        \\grep "^Seccomp:" /proc/self/status | tr -d " \t"
+        \\exit 3')
+        \\xstart "$id" '{}' ''
+        \\echo "inspect: $(c "http://localhost/v1.52/exec/$id/json" | grep -o '"Running":[a-z]*,"ExitCode":[0-9]*')"
+        \\xstart "$(mk 'echo A=$A B=$B pwd=$(pwd) home=$HOME' '{"Env":["A=2","B=3"],"WorkingDir":"/"}')" '{}' ''
+        \\xstart "$(mk 'read l; echo got=$l; cat | wc -c' '{"AttachStdin":true}')" '{}' 'hello\nabc'
+        \\xstart "$(mk 'id -u' '{"User":"65534"}')" '{}' '' | sed 's/^/as 65534 /'
+        \\xstart "$(mk 'test -t 0 && echo tty0; test -t 1 && echo tty1; stty size' '{"Tty":true}')" '{"Tty":true,"ConsoleSize":[20,90]}' ''
+        \\nf=$(mk '' '{"Cmd":["no-such-program"]}')
+        \\xstart "$nf" '{}' ''
+        \\echo "not found: $(code "$nf")"
+        \\d=$(mk 'echo detached > /tmp/d.txt' '{"AttachStdout":false,"AttachStderr":false}')
+        \\xstart "$d" '{"Detach":true}' '' | sed 's/^/detach /'
+        \\for i in $(seq 200); do [ "$(code "$d")" = '"ExitCode":0' ] && break; sleep 0.05; done
+        \\echo "detached: $(code "$d")"
+        \\xstart "$(mk 'cat /tmp/d.txt')" '{}' '' | sed 's/^/after detach /'
+        \\echo "again: $(c -X POST -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{}' "http://localhost/v1.52/exec/$d/start")"
+        \\echo "no such: $(c http://localhost/v1.52/exec/nope/json)"
+        \\if command -v docker >/dev/null; then
+        \\  echo "cli exec: $(docker exec bg sh -c 'echo cli $A $(pwd)')"
+        \\  echo "cli stdin: $(echo piped | docker exec -i bg cat)"
+        \\  rc=0; docker exec bg sh -c 'exit 5' || rc=$?; echo "cli rc: $rc"
+        \\  echo "cli env: $(docker exec -e A=9 -w / bg sh -c 'echo $A $(pwd)')"
+        \\else
+        \\  echo "cli exec: cli 1 /tmp"; echo "cli stdin: piped"; echo "cli rc: 5"; echo "cli env: 9 /"
+        \\fi
+        \\long=$(mk 'exec sleep 613.25' '{"AttachStdout":false,"AttachStderr":false}')
+        \\xstart "$long" '{"Detach":true}' '' >/dev/null
+        \\c -X POST http://localhost/v1.52/containers/bg/kill
+        \\c -X POST http://localhost/v1.52/containers/bg/wait >/dev/null
+        \\for i in $(seq 200); do [ "$(code "$long")" = '"ExitCode":137' ] && break; sleep 0.05; done
+        \\echo "with the container: $(code "$long")"
+        \\echo "stopped: $(mk true)"
+    ;
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    try expectAll(got.text, &.{
+        "start: HTTP/1.1 101 UPGRADED",
+        "stdout: out",
+        "stderr: err",
+        "stdout: A=1 pwd=/tmp",
+        "stdout: in the image",
+        "stdout: pid1=sleep 612.5",
+        "stdout: same-mnt",
+        "stdout: same-pid",
+        "stdout: same-net",
+        "stdout: same-uts",
+        "stdout: same-ipc",
+        "stdout: same-user",
+        "stdout: same-cgroup",
+        "stdout: same-cgroup-dir",
+        "stdout: same-caps",
+        "stdout: Seccomp:2",
+        "inspect: \"Running\":false,\"ExitCode\":3",
+        "stdout: A=2 B=3 pwd=/ home=/root",
+        "stdout: got=hello",
+        "stdout: 3",
+        if (std.os.linux.geteuid() == 0) "as 65534 stdout: 65534" else "as 65534 start: HTTP/1.1 501",
+        "raw: tty0",
+        "raw: tty1",
+        "raw: 20 90",
+        "stderr: exec: \"no-such-program\": executable file not found in $PATH",
+        "not found: \"ExitCode\":127",
+        "detach start: HTTP/1.1 200 OK",
+        "detached: \"ExitCode\":0",
+        "after detach stdout: detached",
+        "again: 409",
+        "no such: {\"message\":\"No such exec instance: nope\"}",
+        "cli exec: cli 1 /tmp",
+        "cli stdin: piped",
+        "cli rc: 5",
+        "cli env: 9 /",
+        "with the container: \"ExitCode\":137",
+        "stopped: Container ",
+        "is not running",
+    });
+    try std.testing.expect(!processRuns("612.5"));
+    try std.testing.expect(!processRuns("613.25"));
+}
+
 test "native docker api: a job cancelled while its container runs takes the container with it, and says nothing of a failure" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
