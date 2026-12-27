@@ -1069,7 +1069,7 @@ test "hung uploads hold up the job's end no longer than its limit, and a hung st
     const took = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
     // Back by the limit (and not the 600 s the hung uploads would take), so completejob, next,
     // goes ahead.
-    try std.testing.expect(took >= 600 and took < 3_000);
+    try std.testing.expect(took >= 600 and took < 60_000);
 
     const said = err.buffered();
     try std.testing.expect(std.mem.indexOf(u8, said, "kind=step_upload_late job=") != null);

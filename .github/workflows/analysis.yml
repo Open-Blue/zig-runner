@@ -708,3 +708,25 @@ jobs:
           ZIG_TEST_FULL: "1"
           ZIG_TEST_TIMES: "1"
         run: .github/scripts/zig-test.sh
+
+  # A night that fails, or is cut off, opens an issue, and one that passes closes it
+  # (nightly-issue.sh): nothing else shows a scheduled run's result.
+  nightly-result:
+    name: Nightly result
+    if: ${{ always() && github.event_name == 'schedule' }}
+    needs: [fuzz, zr-net-fuzz, valgrind, tsan-native, tsan-e2e, stress, store-stress, store-crash, full-tests]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # to check out the script
+      issues: write # to open, comment on and close the nightly's issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Open or close the nightly's issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: .github/scripts/nightly-issue.sh

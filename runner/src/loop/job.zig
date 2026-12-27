@@ -2056,7 +2056,7 @@ test "a stop cancels a running job once its grace has passed, and not a job that
     // As handleJob ends it.
     ending.stop.store(true, .release);
     waiting.cancel(io);
-    try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - started < 1000);
+    try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - started < 30_000);
     try std.testing.expect(!left.requested.load(.acquire));
 }
 

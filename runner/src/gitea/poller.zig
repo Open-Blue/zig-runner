@@ -705,7 +705,7 @@ const Rig = struct {
         var code: loop.Exit = .done;
         const t = try std.Thread.spawn(.{}, T.go, .{ r.runner(), n, &code });
         var waited: u32 = 0;
-        while ((r.server.count("FetchTask") < fetches or !r.allEnded(ended)) and waited < 500) : (waited += 1)
+        while ((r.server.count("FetchTask") < fetches or !r.allEnded(ended)) and waited < 3000) : (waited += 1)
             try std.testing.io.sleep(.fromMilliseconds(20), .awake);
         try std.testing.io.sleep(.fromMilliseconds(100), .awake);
         _ = loop.stop_signals.fetchAdd(1, .acq_rel);

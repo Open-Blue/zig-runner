@@ -88,6 +88,11 @@ pre-push-checks:
       run: |-
         "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'one log format'
       fail_text: "a warning or error through std.log directly: use logfmt.warn(kind, ...) (.github/scripts/log-format.sh shows where)"
+    - name: "short time limits in tests"
+      tags: [fast, zig]
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'short time limits in tests'
+      fail_text: "a test that fails when something takes a few seconds: give it 30 s (.github/scripts/test-clocks.sh shows which)"
     - name: "shellcheck"
       tags: [fast, shell, lint]
       skip:

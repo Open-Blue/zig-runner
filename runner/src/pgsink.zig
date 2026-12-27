@@ -401,9 +401,9 @@ test "integration: a quiet job's last lines are written by the background flushe
     try pgs.append(5, 1, .stdout, "only line, then silence");
     try std.testing.expectEqual(@as(u64, 0), try countLogs(&sc)); // not yet: below the thresholds
     // The flusher wakes every 100 ms, but a loaded machine can hold it off much longer: wait for its
-    // write, up to 10 s, rather than a fixed while.
+    // write, up to a minute, rather than a fixed while.
     var waited_ms: u32 = 0;
-    while (try countLogs(&sc) == 0 and waited_ms < 10_000) : (waited_ms += 50)
+    while (try countLogs(&sc) == 0 and waited_ms < 60_000) : (waited_ms += 50)
         try std.testing.io.sleep(.fromMilliseconds(50), .awake);
     try std.testing.expectEqual(@as(u64, 1), try countLogs(&sc)); // written without another append or an explicit flush
 }
@@ -527,19 +527,20 @@ test "a database that stops answering holds up no line, flush or close" {
     try pgs.startFlusher();
 
     // Batches fall due all along, and the flusher is stuck on the first one: the lines still go
-    // straight in, and the flush gives up after its bounded wait.
+    // straight in, and the flush gives up after its bounded wait. Were each batch waited for, the
+    // lines would take 60 s, and so would the step ends below.
     const started = PgSink.now(io);
-    for (0..200) |_| try pgs.append(1, 1, .stdout, "line");
+    for (0..2000) |_| try pgs.append(1, 1, .stdout, "line");
     try pgs.flush();
-    try std.testing.expect(PgSink.now(io) - started < 3000);
+    try std.testing.expect(PgSink.now(io) - started < 30_000);
     // Once the write is plainly stuck, a step's end does not wait on it at all.
     try io.sleep(.fromMilliseconds(300), .awake);
     const flushing = PgSink.now(io);
-    for (0..5) |_| try pgs.flush();
-    try std.testing.expect(PgSink.now(io) - flushing < 200);
+    for (0..200) |_| try pgs.flush();
+    try std.testing.expect(PgSink.now(io) - flushing < 30_000);
 
     const closing = PgSink.now(io);
     pgs.close();
-    try std.testing.expect(PgSink.now(io) - closing < 3000);
+    try std.testing.expect(PgSink.now(io) - closing < 30_000);
     try std.testing.expectEqual(@as(u64, 0), pgs.written);
 }

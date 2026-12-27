@@ -70,6 +70,10 @@ check pre-push "one log format" tags=fast,zig \
 	run='.github/scripts/log-format.sh' \
 	hint='a warning or error through std.log directly: use logfmt.warn(kind, ...) (.github/scripts/log-format.sh shows where)'
 
+check pre-push "short time limits in tests" tags=fast,zig \
+	run='.github/scripts/test-clocks.sh' \
+	hint='a test that fails when something takes a few seconds: give it 30 s (.github/scripts/test-clocks.sh shows which)'
+
 check pre-push "shellcheck" tags=fast,shell,lint when="$shell_code" \
 	run='.github/scripts/shellcheck.sh' \
 	hint='.github/scripts/shellcheck.sh shows the findings'

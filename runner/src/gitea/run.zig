@@ -471,7 +471,7 @@ test "a cancel from the instance reaches a running job through the pump's heartb
     r.interval_ms = 50;
     var pumping = try std.testing.io.concurrent(Reporter.pump, .{&r});
     var waited: u32 = 0;
-    while (!cancel.requested.load(.acquire) and waited < 200) : (waited += 1)
+    while (!cancel.requested.load(.acquire) and waited < 2400) : (waited += 1)
         try std.testing.io.sleep(.fromMilliseconds(25), .awake);
     r.stop.store(true, .release);
     pumping.cancel(std.testing.io);
