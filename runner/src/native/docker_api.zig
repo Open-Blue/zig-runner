@@ -290,10 +290,10 @@ pub const Runner = struct {
     pushFn: *const fn (ptr: *anyopaque, a: Allocator, req: PushRequest) anyerror!Pushed,
     /// `req.image` as an OCI image layout (`oci/push.zig`), or why not.
     layoutFn: *const fn (ptr: *anyopaque, a: Allocator, req: LayoutRequest) anyerror!Laid,
-    /// A bind mount's source as process `pid` of the job sees it (the API socket's peer, the step
+    /// A bind mount's source as `caller` of the job sees it (the API socket's peer, the step
     /// that asked): a detached mount for the container (`stepbind.clone`), the caller's to close,
     /// or Docker's refusal. Null: bind mounts are 501.
-    bindFn: ?*const fn (ptr: *anyopaque, a: Allocator, pid: linux.pid_t, bind: docker_containers.Bind) anyerror!stepbind.Clone = null,
+    bindFn: ?*const fn (ptr: *anyopaque, a: Allocator, caller: stepbind.Caller, bind: docker_containers.Bind) anyerror!stepbind.Clone = null,
 };
 
 pub const Config = struct {
@@ -3415,20 +3415,11 @@ fn serveCreate(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, query: []
         };
         return finishWith(s, fd, a, req, answer, false);
     };
-    finishWith(s, fd, a, req, answerOrOom(a, createContainer(a, s, query, body.written(), peerPid(fd))), true);
+    finishWith(s, fd, a, req, answerOrOom(a, createContainer(a, s, query, body.written(), fd)), true);
 }
 
-/// The process on the other end of the API's connection `fd`, as the kernel says when it
-/// connected (`SO_PEERCRED`); null when it cannot say.
-fn peerPid(fd: linux.fd_t) ?linux.pid_t {
-    const Ucred = extern struct { pid: linux.pid_t, uid: linux.uid_t, gid: linux.gid_t };
-    var cred: Ucred = undefined;
-    var len: linux.socklen_t = @sizeOf(Ucred);
-    if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&cred), &len)) != .SUCCESS) return null;
-    return if (cred.pid > 0) cred.pid else null;
-}
-
-fn createContainer(a: Allocator, s: *Server, query: []const u8, body: []const u8, peer: ?linux.pid_t) !Answer {
+/// `fd` is the API's connection, whose peer a bind mount's source is seen by.
+fn createContainer(a: Allocator, s: *Server, query: []const u8, body: []const u8, fd: linux.fd_t) !Answer {
     // buildx's builder and its GPU probe: recorded, never run (stage 5b).
     const asked = if (try queryParam(a, query, "name")) |n| (if (n.len > 0) n else null) else null;
     switch (try api_buildx.classify(a, asked, body)) {
@@ -3488,8 +3479,9 @@ fn createContainer(a: Allocator, s: *Server, query: []const u8, body: []const u8
             "where the job's containers are not run");
         const bind = runner.bindFn orelse return failure(a, 501, "not supported by zig-runner yet: bind mounts " ++
             "where the job's containers are not run");
-        const pid = peer orelse return failure(a, 500, "the bind mount's asker is not known: the API's peer has no process");
-        for (req.binds) |b| switch (try bind(runner.ptr, a, pid, b)) {
+        const caller = stepbind.Caller.of(fd) orelse return failure(a, 500, "the bind mount's asker is not known: the API's peer has no process");
+        defer caller.close();
+        for (req.binds) |b| switch (try bind(runner.ptr, a, caller, b)) {
             .tree => |tree| {
                 errdefer tree.close();
                 try trees.append(a, tree);

@@ -47,11 +47,11 @@ pub const Runs = struct {
         return .{ .ptr = x, .pullFn = pull, .startFn = start, .pushFn = push, .layoutFn = layout, .bindFn = bind };
     }
 
-    /// `docker run -v SRC:DST`: SRC cloned from the step `pid` that asked, once it is found to be
+    /// `docker run -v SRC:DST`: SRC cloned from the step that asked (`caller`), once it is found to be
     /// one of this job's (`stepbind.inJob`: on a root runner its user namespace maps the job's
     /// root, on a rootless one it is below the job's, and it is in the job's cgroup when the job
     /// has one). Through the gate, as a start is: only while a step runs, which is when one asks.
-    fn bind(ptr: *anyopaque, a: Allocator, pid: linux.pid_t, b: docker_containers.Bind) anyerror!stepbind.Clone {
+    fn bind(ptr: *anyopaque, a: Allocator, caller: stepbind.Caller, b: docker_containers.Bind) anyerror!stepbind.Clone {
         const x: *Runs = @ptrCast(@alignCast(ptr));
         const be = x.gate.enter() orelse return .{ .refused = .{ .status = 500, .message = ended_step } };
         defer x.gate.leave();
@@ -60,7 +60,7 @@ pub const Runs = struct {
             .userns_ino = if (be.join) |j| j.userns_ino else null,
             .cgroup_dir = if (be.job_cgroup) |j| j.dir else null,
         };
-        return stepbind.clone(a, pid, job, .{ .path = b.src, .read_only = b.read_only, .make = b.make });
+        return stepbind.clone(a, caller, job, .{ .path = b.src, .read_only = b.read_only, .make = b.make });
     }
 
     /// `docker pull`: the image fetched into the store, or found there, as a service's is

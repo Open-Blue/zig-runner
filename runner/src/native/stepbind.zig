@@ -2,7 +2,7 @@
 //! `--mount type=bind`, through the job's Docker API): cloned at the container's create from the
 //! calling step's own mount namespace, and attached at its start (`sandbox.Spec.Bind.tree`).
 //!
-//! The step is the API socket's peer (`SO_PEERCRED`): a process of the job, checked to be one
+//! The step is the API socket's peer (`Caller`): a process of the job, checked to be one
 //! (`inJob`), never taken on its word. Its source is found from its root, as its own `open` would
 //! find it: a symlink there resolves inside the step's root, never onto the runner's or the host's
 //! files (`RESOLVE_IN_ROOT`), and with the step's own permissions, as its root user.
@@ -34,17 +34,64 @@ pub const Job = struct {
     cgroup_dir: ?[]const u8 = null,
 };
 
-/// Whether process `pid` is one of the job's sandboxes'. Its mount namespace is not the runner's,
-/// and each of what `job` knows holds for it.
-pub fn inJob(a: Allocator, pid: linux.pid_t, job: Job) !bool {
-    if (pid <= 0 or pid == linux.getpid()) return false;
-    const ns = Namespaces.open(a, pid) orelse return false;
-    defer ns.close();
-    return ns.ofJob(a, pid, job);
+/// The process on the other end of the API's connection, held by a pidfd: a pid alone may be
+/// another process's once its own has ended.
+pub const Caller = struct {
+    pid: linux.pid_t,
+    pidfd: linux.fd_t,
+
+    /// `sock`'s peer, the process that connected, as the kernel says; null when it cannot. Linux
+    /// 6.5 gives its pidfd (`SO_PEERPIDFD`); before that it is opened from its pid here, and is
+    /// that process's from here on.
+    pub fn of(sock: linux.fd_t) ?Caller {
+        const Ucred = extern struct { pid: linux.pid_t, uid: linux.uid_t, gid: linux.gid_t };
+        var cred: Ucred = undefined;
+        var len: linux.socklen_t = @sizeOf(Ucred);
+        if (linux.errno(linux.getsockopt(sock, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&cred), &len)) != .SUCCESS) return null;
+        if (cred.pid <= 0) return null;
+        const so_peerpidfd = 77;
+        var pidfd: linux.fd_t = -1;
+        len = @sizeOf(linux.fd_t);
+        return switch (linux.errno(linux.getsockopt(sock, linux.SOL.SOCKET, so_peerpidfd, std.mem.asBytes(&pidfd), &len))) {
+            .SUCCESS => .{ .pid = cred.pid, .pidfd = pidfd },
+            .NOPROTOOPT => .open(cred.pid),
+            else => null,
+        };
+    }
+
+    fn open(pid: linux.pid_t) ?Caller {
+        if (pid <= 0) return null;
+        const rc = linux.pidfd_open(pid, 0);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        return .{ .pid = pid, .pidfd = std.math.cast(linux.fd_t, rc) orelse return null };
+    }
+
+    pub fn close(c: Caller) void {
+        _ = linux.close(c.pidfd);
+    }
+
+    /// Whether it still runs: `pid` has been its own all along, and what was read by it is its.
+    fn runs(c: Caller) bool {
+        var pfd = [_]linux.pollfd{.{ .fd = c.pidfd, .events = linux.POLL.IN, .revents = 0 }};
+        while (true) {
+            const rc = linux.poll(&pfd, 1, 0);
+            if (linux.errno(rc) == .INTR) continue;
+            return linux.errno(rc) == .SUCCESS and rc == 0;
+        }
+    }
+};
+
+/// Whether `caller` is one of the job's sandboxes'. Its mount namespace is not the runner's, and
+/// each of what `job` knows holds for it.
+pub fn inJob(a: Allocator, caller: Caller, job: Job) !bool {
+    const ns = try Namespaces.ofJob(a, caller, job) orelse return false;
+    ns.close();
+    return true;
 }
 
-/// The step's user and mount namespaces and its root, held: what the check looks at is what the
-/// clone enters, whatever becomes of the pid between the two.
+/// The step's user and mount namespaces and its root, held: they are what the clone enters, step
+/// gone or not. Its cgroup and its id map are read by its pid, so the step is checked to still run
+/// once everything has been (`ofJob`).
 const Namespaces = struct {
     user: linux.fd_t,
     mnt: linux.fd_t,
@@ -70,7 +117,17 @@ const Namespaces = struct {
         _ = linux.close(ns.root);
     }
 
-    fn ofJob(ns: Namespaces, a: Allocator, pid: linux.pid_t, job: Job) !bool {
+    /// The caller's, the caller's to close, when it is one of the job's processes; null when not.
+    fn ofJob(a: Allocator, caller: Caller, job: Job) !?Namespaces {
+        if (caller.pid <= 0 or caller.pid == linux.getpid()) return null;
+        const ns = open(a, caller.pid) orelse return null;
+        var ours = false;
+        defer if (!ours) ns.close();
+        ours = try ns.areOfJob(a, caller.pid, job) and caller.runs();
+        return if (ours) ns else null;
+    }
+
+    fn areOfJob(ns: Namespaces, a: Allocator, pid: linux.pid_t, job: Job) !bool {
         // A sandbox always has a mount namespace of its own.
         if (inode(ns.mnt) == ownInode("/proc/self/ns/mnt")) return false;
         if (job.cgroup_dir) |dir| if (!try inCgroup(a, pid, dir)) return false;
@@ -194,17 +251,15 @@ const wait_ms = 30_000;
 
 const not_the_jobs = "the bind mount was asked for by a process that is not the job's";
 
-/// `src` as process `pid` of the job sees it, a detached mount for the container: or why not.
-/// `pid` is checked to be the job's (`inJob`) on the same namespaces the clone then enters.
-pub fn clone(a: Allocator, pid: linux.pid_t, job: Job, src: Source) !Clone {
+/// `src` as `caller`, a process of the job, sees it, a detached mount for the container: or why
+/// not. It is checked to be the job's (as `inJob`) on the same namespaces the clone then enters.
+pub fn clone(a: Allocator, caller: Caller, job: Job, src: Source) !Clone {
     std.debug.assert(src.path.len > 0 and src.path[0] == '/');
-    if (pid <= 0 or pid == linux.getpid()) return refused(403, not_the_jobs);
-    const ns = Namespaces.open(a, pid) orelse return refused(403, not_the_jobs);
+    const ns = try Namespaces.ofJob(a, caller, job) orelse return refused(403, not_the_jobs);
     var kept = false;
     defer if (kept) {
         _ = linux.close(ns.root);
     } else ns.close();
-    if (!try ns.ofJob(a, pid, job)) return refused(403, not_the_jobs);
     // Everything the child uses, made before the fork: it must not allocate.
     const rel = std.mem.trim(u8, src.path, "/");
     var open: Open = .{
@@ -485,14 +540,97 @@ test "stepbind: the runner itself, and a process outside the job's cgroup, are n
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try std.testing.expect(!try inJob(a, linux.getpid(), .{}));
-    try std.testing.expect(!try inJob(a, 0, .{}));
-    try std.testing.expect(!try inJob(a, -1, .{}));
+    const own = Caller.open(linux.getpid()) orelse return error.SkipZigTest;
+    defer own.close();
+    try std.testing.expect(!try inJob(a, own, .{}));
+    try std.testing.expect(Caller.open(0) == null);
+    try std.testing.expect(Caller.open(-1) == null);
     // PID 1 is the host's (or a container's) init: outside any job's cgroup, and not a step's
     // user namespace.
-    try std.testing.expect(!try inJob(a, 1, .{ .cgroup_dir = "/sys/fs/cgroup/zr-no-such-job" }));
-    try std.testing.expect(!try inJob(a, 1, .{ .id_base = 1 << 30 }));
-    const got = try clone(a, linux.getpid(), .{}, .{ .path = "/tmp" });
+    const init = Caller.open(1) orelse return error.SkipZigTest;
+    defer init.close();
+    try std.testing.expect(!try inJob(a, init, .{ .cgroup_dir = "/sys/fs/cgroup/zr-no-such-job" }));
+    try std.testing.expect(!try inJob(a, init, .{ .id_base = 1 << 30 }));
+    const got = try clone(a, own, .{}, .{ .path = "/tmp" });
     if (got == .tree) got.tree.close();
     try std.testing.expectEqual(@as(u16, 403), got.refused.status);
+}
+
+const TestAddress = extern union { base: linux.sockaddr, un: linux.sockaddr.un };
+
+/// A child of the test's in a mount namespace of its own, connected to `to` when it is given; it
+/// says on `ready` whether it could be made, and waits to be killed.
+fn testPeer(to: ?*const TestAddress, ready: linux.fd_t) !linux.pid_t {
+    const rc = linux.fork();
+    if (linux.errno(rc) != .SUCCESS) return error.ForkFailed;
+    if (rc > 0) return std.math.cast(linux.pid_t, rc) orelse error.ForkFailed;
+    _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0);
+    const flags: usize = if (linux.geteuid() == 0) linux.CLONE.NEWNS else linux.CLONE.NEWNS | linux.CLONE.NEWUSER;
+    var ok = linux.errno(linux.unshare(flags)) == .SUCCESS;
+    if (to) |addr| {
+        const s = std.math.cast(linux.fd_t, linux.socket(linux.AF.UNIX, linux.SOCK.STREAM, 0)) orelse -1;
+        ok = ok and linux.errno(linux.connect(s, &addr.base, @sizeOf(linux.sockaddr.un))) == .SUCCESS;
+    }
+    _ = linux.write(ready, if (ok) "y" else "n", 1);
+    while (true) _ = linux.pause();
+}
+
+fn endPeer(pid: linux.pid_t) void {
+    _ = linux.kill(pid, .KILL);
+    var status: i32 = 0;
+    while (linux.errno(linux.waitpid(pid, &status, 0)) == .INTR) {}
+}
+
+test "stepbind: the caller is the process that connected, and is taken for no other once it has ended" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // An abstract address of the test's own.
+    var addr: TestAddress = .{ .un = .{ .path = @splat(0) } };
+    _ = try std.fmt.bufPrint(addr.un.path[1..], "zr-stepbind-{d}", .{linux.getpid()});
+    const listener = std.math.cast(linux.fd_t, linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0)) orelse return error.SkipZigTest;
+    defer _ = linux.close(listener);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.bind(listener, &addr.base, @sizeOf(linux.sockaddr.un))));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.listen(listener, 1)));
+    var ready: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&ready, .{ .CLOEXEC = true })));
+    defer for (ready) |fd| {
+        _ = linux.close(fd);
+    };
+    var said: [1]u8 = undefined;
+
+    const other = try testPeer(null, ready[1]);
+    defer endPeer(other);
+    _ = linux.read(ready[0], &said, 1);
+    // No user namespace for a rootless test here (Ubuntu's AppArmor).
+    if (said[0] != 'y') return error.SkipZigTest;
+    const peer = try testPeer(&addr, ready[1]);
+    var ended = false;
+    defer if (!ended) endPeer(peer);
+    _ = linux.read(ready[0], &said, 1);
+    try std.testing.expectEqual(@as(u8, 'y'), said[0]);
+    const conn = std.math.cast(linux.fd_t, linux.accept4(listener, null, null, linux.SOCK.CLOEXEC)) orelse return error.TestUnexpectedResult;
+    defer _ = linux.close(conn);
+
+    const caller = Caller.of(conn) orelse return error.TestUnexpectedResult;
+    defer caller.close();
+    try std.testing.expectEqual(peer, caller.pid);
+    try std.testing.expect(try inJob(a, caller, .{}));
+    // The same from a pid, as before Linux 6.5.
+    const opened = Caller.open(peer) orelse return error.TestUnexpectedResult;
+    defer opened.close();
+    try std.testing.expect(try inJob(a, opened, .{}));
+
+    endPeer(peer);
+    ended = true;
+    // Its pid now another process's, one that would pass by itself.
+    const passes = Caller.open(other) orelse return error.TestUnexpectedResult;
+    defer passes.close();
+    try std.testing.expect(try inJob(a, passes, .{}));
+    for ([_]Caller{ caller, opened }) |gone| {
+        try std.testing.expect(!try inJob(a, .{ .pid = other, .pidfd = gone.pidfd }, .{}));
+        const got = try clone(a, .{ .pid = other, .pidfd = gone.pidfd }, .{}, .{ .path = "/tmp" });
+        if (got == .tree) got.tree.close();
+        try std.testing.expectEqual(@as(u16, 403), got.refused.status);
+    }
 }
