@@ -5,6 +5,7 @@ const zig_release = @import("zig_release.zig");
 const logfmt = @import("logfmt.zig");
 const pg = @import("pg.zig");
 const admission = @import("admission.zig");
+const pick = @import("gitea/pick.zig");
 const trust = @import("trust.zig");
 const app = @import("github/app.zig");
 const NativeBackend = @import("native/Backend.zig");
@@ -105,6 +106,15 @@ pub const Config = struct {
     /// waiting jobs, their repositories and runs, never anything else. The runner's own token is not
     /// one the instance's REST API takes.
     forgejo_peek_token: []const u8 = "",
+    /// With the job pick, the machines picking from the same instance (`RUNNER_CLUSTER_PEERS`,
+    /// `gitea/pick.zig` `Cluster`): `name:mb` or `name`, separated by commas, this machine among
+    /// them as `cluster_name`. Empty: the pick knows of no other machine.
+    cluster_peers: []const u8 = "",
+    /// This machine's name in `cluster_peers` (`RUNNER_CLUSTER_NAME`); empty: `name_prefix`.
+    cluster_name: []const u8 = "",
+    /// Seconds a job no job of whose name ran here is left for a machine that ran one
+    /// (`RUNNER_CLUSTER_COLD_DELAY`), at most `RUNNER_PRIORITY_AGE_SECS`; 0: taken at once.
+    cluster_cold_delay_secs: u32 = 10,
     /// Where the runner keeps what must survive a restart: a Gitea runner's registration
     /// (`gitea/state.zig`). Empty: `/var/lib/zig-runner` for root, else the user's state directory.
     state_dir: []const u8 = "",
@@ -472,6 +482,7 @@ pub const Config = struct {
         InvalidScaleSet,
         InvalidForgejoJobPick,
         MissingForgejoPeekToken,
+        InvalidClusterPeers,
     };
 
     /// What to tell the operator for an error whose name does not say how to fix it.
@@ -536,6 +547,10 @@ pub const Config = struct {
                 "the runner looks for waiting jobs: repo:<owner>/<name>, org:<name>, user or admin.",
             error.MissingForgejoPeekToken => "RUNNER_FORGEJO_JOB_PICK needs RUNNER_FORGEJO_PEEK_TOKEN, " ++
                 "a Forgejo access token that may read that scope's runners and jobs (docs/GITEA.md).",
+            error.InvalidClusterPeers => "RUNNER_CLUSTER_PEERS goes with RUNNER_FORGEJO_JOB_PICK, and " ++
+                "names the machines picking from the instance, separated by commas, each name:mb or name " ++
+                "(1 to 64 letters, digits, '.', '_' or '-'; each once), this one among them as " ++
+                "RUNNER_CLUSTER_NAME (or RUNNER_NAME_PREFIX).",
             error.CheckWithOtherMode => "--check is a mode of its own: drop --dry-run, " ++
                 "--exec-job and --db-check.",
             error.MissingGiteaUrl => "RUNNER_PLATFORM=gitea or forgejo needs RUNNER_GITEA_URL, the " ++
@@ -619,6 +634,10 @@ pub const Config = struct {
                 return error.InvalidForgejoJobPick;
             if (c.forgejo_peek_token.len == 0) return error.MissingForgejoPeekToken;
         }
+        if (c.cluster_peers.len > 0) {
+            if (c.forgejo_job_pick.len == 0 or !pick.Cluster.valid(c.cluster_peers, c.clusterName()))
+                return error.InvalidClusterPeers;
+        }
         if (c.platform != .github) {
             // The runner's own credentials come from the state file once it has registered; the
             // registration token is asked for then, not here (`gitea/state.zig`).
@@ -695,6 +714,9 @@ pub const Config = struct {
             c.gitea_fetch_interval_max_secs = try secs(v);
         if (environ.get("RUNNER_FORGEJO_JOB_PICK")) |v| c.forgejo_job_pick = v;
         if (environ.get("RUNNER_FORGEJO_PEEK_TOKEN")) |v| c.forgejo_peek_token = v;
+        if (environ.get("RUNNER_CLUSTER_PEERS")) |v| c.cluster_peers = v;
+        if (environ.get("RUNNER_CLUSTER_NAME")) |v| c.cluster_name = v;
+        if (environ.get("RUNNER_CLUSTER_COLD_DELAY")) |v| c.cluster_cold_delay_secs = try num(u32, v);
         if (environ.get("RUNNER_STATE_DIR")) |v| c.state_dir = v;
         if (environ.get("RUNNER_GROUP_ID")) |v| c.runner_group_id = try num(u64, v);
         if (environ.get("RUNNER_NAME_PREFIX")) |v| c.name_prefix = v;
@@ -849,6 +871,9 @@ pub const Config = struct {
         else if (eq(key, "gitea-fetch-interval-max")) c.gitea_fetch_interval_max_secs = try secs(val) //
         else if (eq(key, "forgejo-job-pick")) c.forgejo_job_pick = val //
         else if (eq(key, "forgejo-peek-token")) c.forgejo_peek_token = val //
+        else if (eq(key, "cluster-peers")) c.cluster_peers = val //
+        else if (eq(key, "cluster-name")) c.cluster_name = val //
+        else if (eq(key, "cluster-cold-delay")) c.cluster_cold_delay_secs = try num(u32, val) //
         else if (eq(key, "state-dir")) c.state_dir = val //
         else if (eq(key, "group-id")) c.runner_group_id = try num(u64, val) //
         else if (eq(key, "name-prefix")) c.name_prefix = val //
@@ -989,6 +1014,11 @@ pub const Config = struct {
             return std.fmt.allocPrint(arena, "{s}/zig-runner", .{d});
         const home = environ.get("HOME") orelse "/tmp";
         return std.fmt.allocPrint(arena, "{s}/.local/state/zig-runner", .{home});
+    }
+
+    /// This machine's name among `cluster_peers`.
+    pub fn clusterName(c: *const Config) []const u8 {
+        return if (c.cluster_name.len > 0) c.cluster_name else c.name_prefix;
     }
 
     /// `RUNNER_FORGEJO_JOB_PICK`'s scope: `user`, `admin`, `org:<name>` or `repo:<owner>/<name>`,
@@ -2019,6 +2049,32 @@ test "RUNNER_FORGEJO_JOB_PICK is Forgejo's alone, names a scope, needs a peek to
     try env.put("RUNNER_FORGEJO_JOB_PICK", "user");
     try env.put("RUNNER_PLATFORM", "gitea");
     try std.testing.expectError(error.InvalidForgejoJobPick, Config.load(&env, &.{"runner"}));
+}
+
+test "RUNNER_CLUSTER_PEERS goes with the job pick and names this machine once among the others" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("RUNNER_PLATFORM", "forgejo");
+    try env.put("RUNNER_GITEA_URL", "http://127.0.0.1:3300");
+    try env.put("RUNNER_CLUSTER_PEERS", "a:8800,b");
+    try env.put("RUNNER_CLUSTER_NAME", "a");
+    // Without the pick there is nothing to rank.
+    try std.testing.expectError(error.InvalidClusterPeers, Config.load(&env, &.{"runner"}));
+    try env.put("RUNNER_FORGEJO_JOB_PICK", "user");
+    try env.put("RUNNER_FORGEJO_PEEK_TOKEN", "peek-secret");
+    const c = try Config.load(&env, &.{"runner"});
+    try std.testing.expectEqualStrings("a", c.clusterName());
+    try std.testing.expectEqual(@as(u32, 10), c.cluster_cold_delay_secs);
+    try env.put("RUNNER_CLUSTER_COLD_DELAY", "0");
+    try std.testing.expectEqual(@as(u32, 0), (try Config.load(&env, &.{"runner"})).cluster_cold_delay_secs);
+    // RUNNER_NAME_PREFIX is the name when RUNNER_CLUSTER_NAME is not set.
+    _ = env.swapRemove("RUNNER_CLUSTER_NAME");
+    try env.put("RUNNER_NAME_PREFIX", "b");
+    _ = try Config.load(&env, &.{"runner"});
+    for ([_][]const u8{ "a,c", "b,b", "b:x", "b:", ":1,b", "b,,a", "b,a/c" }) |bad| {
+        try env.put("RUNNER_CLUSTER_PEERS", bad);
+        try std.testing.expectError(error.InvalidClusterPeers, Config.load(&env, &.{"runner"}));
+    }
 }
 
 test "RUNNER_SCALE_SET names a GitHub scale set; a bad name, Gitea or --once is refused (#231)" {

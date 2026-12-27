@@ -87,6 +87,9 @@ const Shared = struct {
     /// (`pick.choose`).
     held_id: u64 = 0,
     held_since_ms: i64 = 0,
+    /// What the job held reserves (`pick.needMb`), for which machine keeps room for it
+    /// (`pick.Cluster.keepsRoom`).
+    held_mb: u64 = 0,
 
     const Queued = struct {
         text: []u8,
@@ -259,6 +262,17 @@ const Shared = struct {
         fetch,
     };
 
+    /// The job the jobs behind it must leave room for (0 for none): the one held, once it has
+    /// waited `age_ms`. In a cluster only one machine big enough keeps room for it
+    /// (`pick.Cluster.keepsRoom`), so the others go on with lighter jobs; from twice that, every
+    /// machine does, in case that one is asleep or gone.
+    fn keepRoomFor(cluster: ?pick_mod.Cluster, held_id: u64, held_mb: u64, waited_ms: i64, age_ms: i64) u64 {
+        if (held_id == 0 or waited_ms < age_ms) return 0;
+        const cl = cluster orelse return held_id;
+        if (waited_ms >= age_ms *| 2 or cl.keepsRoom(held_id, held_mb)) return held_id;
+        return 0;
+    }
+
     /// Forgejo's job pick (`pick.zig`): the jobs waiting, the first the gate has room for taken by
     /// its handle. Under `fetching`.
     fn pickOne(sh: *Shared, slot: *Slot, arena: Allocator, p: *pick_mod.Pick, g: *admission.Gate) Picked {
@@ -266,7 +280,8 @@ const Shared = struct {
         const memory = g.pool;
         sh.ensurePending(memory) catch return .fetch;
         var failure: Failure = .{};
-        const cands = p.candidates(sh.client, arena, c.io, memory, &failure) catch |e| {
+        const now_ms = std.Io.Clock.awake.now(c.io).toMilliseconds();
+        const cands = p.candidates(sh.client, arena, c.io, memory, now_ms, &failure) catch |e| {
             if (e == error.Canceled) return .wait;
             if (!p.warned) slot.tell(arena, "warn: kind=forgejo_job_pick_failed err={s} http={d} message={f} " ++
                 "action=\"fetching as without RUNNER_FORGEJO_JOB_PICK until looking works again\"", .{
@@ -278,10 +293,19 @@ const Shared = struct {
         if (p.warned) slot.tell(arena, "forgejo job pick: looking at the waiting jobs works again", .{});
         p.warned = false;
         if (cands.len == 0) return .fetch;
-        const now_ms = std.Io.Clock.awake.now(c.io).toMilliseconds();
         const age_ms = c.cfg.admission_limits.priority.age_step_ms;
-        const keep = if (sh.held_id != 0 and now_ms - sh.held_since_ms >= age_ms) sh.held_id else 0;
-        const choice = pick_mod.choose(memory, cands, g.claimed, keep);
+        const keep = keepRoomFor(p.cluster, sh.held_id, sh.held_mb, now_ms - sh.held_since_ms, age_ms);
+        var cold_delay_ms: i64 = 0;
+        if (p.cluster) |cl| {
+            pick_mod.rank(cands, cl.self, age_ms);
+            // Capped by the age step, so a job cold everywhere is not held past it for warmth.
+            cold_delay_ms = @min(cl.cold_delay_ms, age_ms);
+        }
+        const choice = pick_mod.choose(memory, cands, .{
+            .claimed = g.claimed,
+            .keep_room_for = keep,
+            .cold_delay_ms = cold_delay_ms,
+        });
         const first_held: ?usize = switch (choice) {
             .none => null,
             .held => |h| h.index,
@@ -292,6 +316,7 @@ const Shared = struct {
             if (job.id != sh.held_id) {
                 sh.held_id = job.id;
                 sh.held_since_ms = now_ms;
+                sh.held_mb = pick_mod.needMb(memory, cands[i]);
                 if (choice == .held) slot.tell(arena, "job '{s}' waits on the instance for room in " ++
                     "memory, and is left for a runner that has it: {f}", .{ job.name, choice.held.hold });
             }
@@ -324,8 +349,9 @@ const Shared = struct {
             slot.tell(arena, "job '{s}' was taken by another runner before this one: looking again", .{cand.job.name});
             return .wait;
         };
-        slot.tell(arena, "runner {d}: picked job '{s}' (job {d}) by its handle: the memory gate has room for it", .{
-            slot.index, cand.job.name, cand.job.id,
+        slot.tell(arena, "runner {d}: picked job '{s}' (job {d}) by its handle: the memory gate has room for it " ++
+            "(warm={d} seen_ms={d})", .{
+            slot.index, cand.job.name, cand.job.id, @intFromBool(pick_mod.warm(memory, cand)), cand.age_ms,
         });
         return .{ .task = .{ .task = task, .id = cand.job.id } };
     }
@@ -466,6 +492,17 @@ pub fn pool(c: loop.Runner, n: u32, warm: anytype) !loop.Exit {
             };
             try c.log.say(try std.fmt.allocPrint(c.arena, "forgejo job pick ({s}): each runner takes, by " ++
                 "its handle, a waiting job the memory gate has room for (RUNNER_FORGEJO_JOB_PICK)", .{cfg.forgejo_job_pick}));
+            if (cfg.cluster_peers.len > 0) {
+                const cl: pick_mod.Cluster = .{
+                    .self = cfg.clusterName(),
+                    .peers = try pick_mod.Cluster.parsePeers(c.arena, cfg.cluster_peers),
+                    .cold_delay_ms = @as(i64, cfg.cluster_cold_delay_secs) * std.time.ms_per_s,
+                };
+                shared.pick.?.cluster = cl;
+                try c.log.say(try std.fmt.allocPrint(c.arena, "forgejo job pick: one of {d} machines, as '{s}' " ++
+                    "(RUNNER_CLUSTER_PEERS): jobs ranked for this machine, one none of whose name ran here " ++
+                    "left {d} s for one where it did", .{ cl.peers.len, cl.self, cfg.cluster_cold_delay_secs }));
+            }
         } else try c.log.say("forgejo job pick: off, as the memory gate is (RUNNER_ADMISSION=0): " ++
             "it would have nothing to choose by");
     }
@@ -1003,6 +1040,70 @@ test "a job the Forgejo pick chose and another runner took first is let go, and 
     // The repository and the run were looked up once.
     try std.testing.expectEqual(@as(usize, 1), s.count("repositories/1"));
     try std.testing.expectEqual(@as(usize, 1), s.count("repos/zr/app/actions/runs/9"));
+}
+
+test "in a cluster, a job none of whose name ran here is left for the cold delay, and a warm one is taken first" {
+    var r: Rig = undefined;
+    try r.init("forgejo");
+    defer r.deinit();
+    const s = &r.server;
+    const arena = r.arena.allocator();
+    var pg: PickGate = .{};
+    try pg.init(&r, 1536 + 8000);
+    // Job 7 ('docs') was never run here; job 6 ('lint') was. Whatever this machine's ranking,
+    // 'lint' is taken while 'docs' is cold.
+    const jobs = "admin/actions/runners/jobs?labels=ubuntu";
+    const cold_only = "[{\"id\":7,\"handle\":\"h-cold\",\"repo_id\":1,\"run_id\":9,\"name\":\"docs\",\"status\":\"waiting\"}]";
+    try s.reply(jobs, "200 OK",
+        \\[{"id":7,"handle":"h-cold","repo_id":1,"run_id":9,"name":"docs","status":"waiting"},
+        \\ {"id":6,"handle":"h-warm","repo_id":1,"run_id":9,"name":"lint","status":"waiting"}]
+    );
+    // Then the warm job is gone (taken), and the cold one is all that waits.
+    try pickAnswers(s, cold_only);
+    try s.reply("FetchSingleTask", "200 OK", single_task);
+    var c = r.runner();
+    c.gate = &pg.gate;
+    var buf: [64]u8 = undefined;
+    var sh = pickShared(s, &buf);
+    defer sh.drop(c);
+    const peers = [_]pick_mod.Peer{ .{ .name = "here" }, .{ .name = "there" } };
+    sh.pick.?.cluster = .{ .self = "here", .peers = &peers, .cold_delay_ms = 10_000 };
+    var slot: Slot = .{ .shared = &sh, .c = c, .index = 0 };
+    const got = sh.take(&slot, arena);
+    try std.testing.expectEqual(@as(u64, 6), got.task.picked);
+    try std.testing.expectEqualStrings("{\"handle\":\"h-warm\"}", s.nth("FetchSingleTask", 0).body);
+    try std.testing.expect(std.mem.indexOf(u8, r.out.written(), "picked job 'lint' (job 6) by its handle: " ++
+        "the memory gate has room for it (warm=1") != null);
+    pg.gate.leave(true);
+    try std.testing.expect(pg.gate.take(got.task.picked));
+
+    // Only the cold job left: not taken, and not fetched for, while it is younger than the delay.
+    try std.testing.expect(sh.take(&slot, arena) == .none);
+    try std.testing.expectEqual(@as(usize, 1), s.count("FetchSingleTask"));
+    try std.testing.expectEqual(@as(usize, 0), s.count("FetchTask"));
+    // Seen long enough ago (the pick's clock moved on): taken, though cold.
+    sh.pick.?.seen.getPtr(7).?.* -= 10_000;
+    try s.reply("FetchSingleTask", "200 OK", single_task);
+    try std.testing.expectEqual(@as(u64, 7), sh.take(&slot, arena).task.picked);
+    try std.testing.expectEqualStrings("{\"handle\":\"h-cold\"}", s.nth("FetchSingleTask", 1).body);
+}
+
+test "in a cluster one machine keeps room for a job held past the age step, and every machine from twice it" {
+    const peers = [_]pick_mod.Peer{ .{ .name = "a" }, .{ .name = "b" }, .{ .name = "c" } };
+    const step = 60_000;
+    for (1..50) |id| {
+        var keepers: usize = 0;
+        for (peers) |p| {
+            const cl: pick_mod.Cluster = .{ .self = p.name, .peers = &peers, .cold_delay_ms = 0 };
+            try std.testing.expectEqual(@as(u64, 0), Shared.keepRoomFor(cl, id, 2_600, step - 1, step));
+            if (Shared.keepRoomFor(cl, id, 2_600, step, step) == id) keepers += 1;
+            try std.testing.expectEqual(@as(u64, id), Shared.keepRoomFor(cl, id, 2_600, 2 * step, step));
+        }
+        try std.testing.expectEqual(@as(usize, 1), keepers);
+    }
+    // Alone, a machine keeps room from the age step, as before.
+    try std.testing.expectEqual(@as(u64, 5), Shared.keepRoomFor(null, 5, 2_600, step, step));
+    try std.testing.expectEqual(@as(u64, 0), Shared.keepRoomFor(null, 0, 2_600, 2 * step, step));
 }
 
 test "a Forgejo pick whose look fails fetches as without it, and says so once (#231)" {
