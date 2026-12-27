@@ -11,6 +11,8 @@
 //!   for each job started in the last `ramp_ms`, and one for the runner asking. Without the
 //!   reservations, four idle runners all pass the check and are all handed a job in the same
 //!   second, which is what happened.
+//!   The jobs' shared total (`Admission.total`), where the kernel kills, is a second room: a job
+//!   keeps what it is learned to need of that one past `ramp_ms` (`Admission.growMb`).
 //! - memory pressure (PSI, /proc/pressure/memory, `some avg10`): the share of the last 10 s in
 //!   which some task waited on memory, reclaiming or reading back from swap. It sees what
 //!   `MemAvailable` cannot: a cgroup swapping at its cap while the host still has memory to spare.
@@ -256,6 +258,9 @@ pub const Admission = struct {
         est_mb: ?u32 = null,
         /// The job's identity (`jobKey`), once known.
         key: ?u64 = null,
+        /// The most jobs of its name were seen to take, without the margin `est_mb` has; null for
+        /// a name not learned (`Admission.growMb`).
+        learned_mb: ?u32 = null,
         /// The job's working set when its cgroup was made (`Gate.native`), and the most it has
         /// been since, in MB: null without a cgroup, and nothing is learned from the job.
         base_mb: ?u64 = null,
@@ -462,7 +467,8 @@ pub const Admission = struct {
     /// estimate. A job without one reserves what a runner polling does while its name is not
     /// known, and the worst case once it is. A job waiting for room (`Slot.waiting`) reserves its
     /// estimate for as long as it waits, unless `waiters` is false: the jobs waiting do not count
-    /// each other.
+    /// each other. A job started before that reserves nothing of the machine's memory, but what it
+    /// is still expected to take of the jobs' shared total (`growMb`).
     fn reserved(a: *const Admission, now_ms: i64, polling: u32, waiters: bool) Reservation {
         var r: Reservation = .{ .jobs = polling };
         r.mb = @as(u64, r.jobs) * a.unknown();
@@ -471,7 +477,10 @@ pub const Admission = struct {
         for (a.slots) |s| {
             if (s.waiting) {
                 if (!waiters) continue;
-            } else if (s.started_ms <= now_ms - ramp_ms) continue;
+            } else if (s.started_ms <= now_ms - ramp_ms) {
+                r.grow_mb += a.growMb(&s);
+                continue;
+            }
             r.jobs += 1;
             r.mb += a.slotMb(s);
         }
@@ -482,6 +491,23 @@ pub const Admission = struct {
             r.mb += p.est_mb;
         };
         return r;
+    }
+
+    /// What a job past its ramp is still expected to take of the jobs' shared total: its estimate
+    /// less what it uses now, until it has been as big as it was learned to get, or its steps are
+    /// over. `ramp_ms` is when a job's memory shows, not when it peaks: a job that builds first
+    /// peaked at minute 3, and one admitted beside it at 2m05s took both to the total, where the
+    /// kernel kills. The machine's own room has a floor above it (`min_available_mb`), and is
+    /// given back at the end of the ramp. Nothing for a name not learned: its estimate is the
+    /// worst case, a guess that must not hold the pool for as long as each new job runs.
+    fn growMb(a: *const Admission, s: *const Slot) u64 {
+        if (a.total.dir() == null or !s.running()) return 0;
+        const learned = s.learned_mb orelse return 0;
+        // Its steps not set up yet (an image pulled for minutes): all of it is still to come.
+        if (!s.native) return a.slotMb(s.*);
+        const used = workingSetMb(a.io, s.cgroup() orelse return 0) orelse return 0;
+        if (@max(s.peak_mb, used) >= learned) return 0;
+        return a.slotMb(s.*) -| used;
     }
 
     fn pendingCount(a: *const Admission) usize {
@@ -527,7 +553,10 @@ pub const Admission = struct {
     fn withHead(a: *const Admission, r: Reservation, slot: ?usize, now_ms: i64) Reservation {
         const h = a.head(now_ms) orelse return r;
         if (slot) |i| if (h == &a.slots[i]) return r;
-        return .{ .jobs = r.jobs + 1, .mb = r.mb + (h.est_mb orelse a.unknown()) };
+        var with = r;
+        with.jobs += 1;
+        with.mb += h.est_mb orelse a.unknown();
+        return with;
     }
 
     /// What a job in `s` reserves: its estimate, or what a runner polling reserves while its name
@@ -575,7 +604,8 @@ pub const Admission = struct {
             }
             if (now_ms -| s.started_ms > overdue_ms) return false;
             const mb = a.slotMb(s);
-            // In the reservation while it ramps up, in `available_mb` after.
+            // In the reservation while it ramps up, in `available_mb` after. In the total, what it
+            // uses and what it may still take (`growMb`, left in `r`) are its estimate together.
             if (s.started_ms > now_ms - ramp_ms) {
                 r.jobs -= 1;
                 r.mb -= mb;
@@ -781,7 +811,8 @@ pub const Admission = struct {
         a.health_last_ms = now_ms;
         var snap = readHealth(a.io, a.paths);
         snap.proc = proc_stats.read();
-        snap.reserved_mb = a.reserved(now_ms, a.polling, true).mb;
+        const r = a.reserved(now_ms, a.polling, true);
+        snap.reserved_mb = r.mb + r.grow_mb;
         var jobs: [max_health_jobs]HealthJob = undefined;
         var listed: usize = 0;
         var more: u32 = 0;
@@ -1342,7 +1373,8 @@ pub const Gate = struct {
 
     /// How a named job fares at the gate (`Gate.start`).
     pub const Start = union(enum) {
-        /// It may run: it reserves its estimate from now, for `ramp_ms` or until it ends.
+        /// It may run: it reserves its estimate from now, for `ramp_ms` or until it ends (of the
+        /// jobs' shared total for longer: `Admission.growMb`).
         started,
         /// No room, and the job waits.
         wait: Hold,
@@ -1513,6 +1545,7 @@ pub const Gate = struct {
         // Unlearned, the worst case, as `noHigh` has it where jobs cannot swap: until its steps
         // are set up, and its estimate is what it is.
         s.est_mb = a.startEstimate(key);
+        s.learned_mb = a.learned.estimate(key);
         // The pre-warm never waits here: `ready` let it through already. Nor does a job admitted
         // before it was acquired (`take`): it had its room, and runs.
         if (g.warm or s.admitted) return;
@@ -1555,6 +1588,7 @@ pub const Gate = struct {
         s.high_mb = null;
         const est = a.nativeEstimate(s.key);
         s.est_mb = est;
+        s.learned_mb = if (s.key) |k| a.learned.estimate(k) else null;
         const d = dir orelse return null;
         if (d.len > s.cgroup_buf.len) return null;
         @memcpy(s.cgroup_buf[0..d.len], d);
@@ -2156,7 +2190,13 @@ pub fn jobKeyIn(trusted: bool, repository: []const u8, workflow_ref: []const u8,
 }
 
 /// What may start without showing in memory yet: how many jobs, and what they reserve together.
-pub const Reservation = struct { jobs: u32, mb: u64 = 0 };
+pub const Reservation = struct {
+    jobs: u32,
+    mb: u64 = 0,
+    /// What the jobs past their ramp are still expected to take (`Admission.growMb`): counted
+    /// against the jobs' shared total only (`decide`).
+    grow_mb: u64 = 0,
+};
 
 /// Why a runner may not take a job, for the log.
 pub const Hold = union(enum) {
@@ -2177,11 +2217,17 @@ pub const Hold = union(enum) {
                 "{d} MB of memory available; {d} job(s) needing {f} would leave under {d} MB",
                 .{ m.available_mb, m.reserved.jobs, gb(m.reserved.mb), m.floor_mb },
             ),
-            .total => |t| try w.print(
-                "{d} MB left of the jobs' shared memory total ({f}, RUNNER_NATIVE_MEMORY_TOTAL_MB); " ++
-                    "{d} job(s) needing {f} would pass it",
-                .{ t.room_mb, gb(t.total_mb), t.reserved.jobs, gb(t.reserved.mb) },
-            ),
+            .total => |t| {
+                try w.print(
+                    "{d} MB left of the jobs' shared memory total ({f}, RUNNER_NATIVE_MEMORY_TOTAL_MB)",
+                    .{ t.room_mb, gb(t.total_mb) },
+                );
+                if (t.reserved.grow_mb > 0) try w.print(
+                    ", of which the jobs running are expected to take {d} MB more",
+                    .{t.reserved.grow_mb},
+                );
+                try w.print("; {d} job(s) needing {f} would pass it", .{ t.reserved.jobs, gb(t.reserved.mb) });
+            },
             .pressure => |p| try w.print(
                 "memory pressure {d}.{d:0>2}% (PSI some avg10), limit {d}%",
                 .{ p.now / 100, p.now % 100, p.limit },
@@ -2238,10 +2284,11 @@ pub fn decide(limits: Limits, s: Signals, reserved: Reservation, holding: bool) 
         } };
     }
     // The jobs' own limit, with no floor of the machine's: what the reservations may fill is what
-    // the total leaves, as memory.max is what the kernel holds them to (#906).
+    // the total leaves, as memory.max is what the kernel holds them to (#906), less what the jobs
+    // running have still to take of it.
     if (s.total_room_mb) |room| {
         const margin: u64 = if (holding) resume_margin_mb else 0;
-        if (reserved.mb > 0 and room < reserved.mb + margin) return .{ .total = .{
+        if (reserved.mb > 0 and room < reserved.mb + reserved.grow_mb + margin) return .{ .total = .{
             .room_mb = room,
             .total_mb = s.total_mb,
             .reserved = reserved,
@@ -3542,6 +3589,137 @@ test "a job is held when the jobs' shared total has not the room, though the mac
     try fakeMemoryCgroup(tmp.dir, "cg/zig-runner/jobs", 3584, 0);
     try std.testing.expectEqual(@as(StartTag, .started), std.meta.activeTag(gates[1].start()));
     _ = io;
+}
+
+/// zr-rock on 2026-12-27: a pool of `slots.len` runners on a machine with 8.5 GB available, whose
+/// jobs share 5921 MB. `total_database` was learned at 5689 MB (6258 MB with the margin) and
+/// `total_binaries` at 2343 MB (2578 MB).
+const TotalFixture = struct {
+    tmp: std.testing.TmpDir,
+    buf: [2][256]u8 = undefined,
+    pool: Admission = undefined,
+
+    const total_mb = 5921;
+
+    fn init(f: *TotalFixture, slots: []Admission.Slot) !void {
+        f.pool = try burstPool(f.tmp.dir, &f.tmp.sub_path, slots, 8500);
+        f.pool.limits.margin_percent = 10;
+        _ = f.pool.learned.record(total_database, 5689);
+        _ = f.pool.learned.record(total_binaries, 2343);
+        const root = try std.fmt.bufPrint(&f.buf[0], ".zig-cache/tmp/{s}/cg", .{&f.tmp.sub_path});
+        f.pool.paths.cgroup_root = root;
+        try f.uses(0);
+        f.pool.watchTotal(try std.fmt.bufPrint(&f.buf[1], "{s}/jobs", .{root}), total_mb);
+    }
+
+    /// The first job, and so all jobs together, use `mb` now; a sample is taken.
+    fn uses(f: *TotalFixture, mb: u64) !void {
+        try fakeMemoryCgroup(f.tmp.dir, "cg/jobs", total_mb, mb);
+        try fakeMemoryCgroup(f.tmp.dir, "cg/jobs/first", null, mb);
+        f.pool.samplePeaks();
+    }
+
+    /// The job `key` starts on `g`, alone, in the cgroup `uses` writes, `ago_ms` ago.
+    fn first(f: *TotalFixture, g: *Gate, key: u64, ago_ms: i64) !void {
+        g.leave(true);
+        g.assigned(key);
+        try std.testing.expect(g.start() != .wait);
+        var buf: [256]u8 = undefined;
+        _ = g.native(try std.fmt.bufPrint(&buf, "{s}/first", .{f.pool.total.dir().?}));
+        g.noHigh(total_mb);
+        f.pool.slots[g.slot].started_ms -= ago_ms;
+    }
+};
+
+const total_database = jobKey("o/r", "o/r/.github/workflows/ci.yml", "Database tests");
+const total_binaries = jobKey("o/r", "o/r/.github/workflows/ci.yml", "Binaries (same as zig build)");
+
+test "a job past its ramp keeps the room it is learned to need of the jobs' shared total" {
+    // What frees the room: the first job ends, or its peak is behind it.
+    for ([_]enum { ends, peaked }{ .ends, .peaked }) |how| {
+        var slots: [2]Admission.Slot = undefined;
+        var f: TotalFixture = .{ .tmp = std.testing.tmpDir(.{}) };
+        defer f.tmp.cleanup();
+        try f.init(&slots);
+        var gates: [2]Gate = .{ .{ .pool = &f.pool, .slot = 0 }, .{ .pool = &f.pool, .slot = 1 } };
+        // 2m05s in, the build that takes the most still to come.
+        try f.first(&gates[0], total_database, 125 * std.time.ms_per_s);
+        try f.uses(1931);
+        // Every way to a job says the same: a runner about to poll, a job offered (Forgejo's
+        // pick, a scale set's listener), the capacity told, and a job handed out.
+        try std.testing.expectEqual(std.meta.Tag(Hold).total, std.meta.activeTag(gates[1].check() orelse return error.NotHeld));
+        const offered: Admission.Offered = .{ .request_id = 7, .key = total_binaries };
+        try std.testing.expect(f.pool.offer(offered) == .held);
+        try std.testing.expectEqual(@as(u32, 0), f.pool.roomFor(1, 0));
+        gates[1].leave(true);
+        gates[1].assigned(total_binaries);
+        const second = gates[1].start();
+        try std.testing.expectEqual(StartTag.wait, std.meta.activeTag(second));
+        var text: [256]u8 = undefined;
+        try std.testing.expectEqualStrings(
+            "3990 MB left of the jobs' shared memory total (5.7 GB, RUNNER_NATIVE_MEMORY_TOTAL_MB), " ++
+                "of which the jobs running are expected to take 4327 MB more; " ++
+                "1 job(s) needing 2.5 GB would pass it",
+            try std.fmt.bufPrint(&text, "{f}", .{second.wait}),
+        );
+        switch (how) {
+            .ends => {
+                _ = gates[0].ended();
+                try f.uses(0);
+            },
+            .peaked => {
+                // At its peak the total itself has no room; after it, what it uses is all it holds.
+                try f.uses(5689);
+                try std.testing.expectEqual(StartTag.wait, std.meta.activeTag(gates[1].start()));
+                try f.uses(1500);
+            },
+        }
+        try std.testing.expectEqual(StartTag.started, std.meta.activeTag(gates[1].start()));
+    }
+}
+
+test "a job past its ramp holds no more of the jobs' total than it is learned to need, and an unlearned one nothing" {
+    const novel = jobKey("o/r", "o/r/.github/workflows/ci.yml", "novel");
+    // `burst_light` was learned at 200 MB, 220 MB with the margin.
+    for ([_]struct { key: u64, grow_mb: u64 }{
+        .{ .key = burst_light, .grow_mb = 120 },
+        .{ .key = novel, .grow_mb = 0 },
+    }) |case| {
+        var slots: [2]Admission.Slot = undefined;
+        var f: TotalFixture = .{ .tmp = std.testing.tmpDir(.{}) };
+        defer f.tmp.cleanup();
+        try f.init(&slots);
+        var gates: [2]Gate = .{ .{ .pool = &f.pool, .slot = 0 }, .{ .pool = &f.pool, .slot = 1 } };
+        try f.first(&gates[0], case.key, ramp_ms + 1);
+        try f.uses(100);
+        const now_ms = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+        try std.testing.expectEqual(Reservation{ .jobs = 0, .grow_mb = case.grow_mb }, f.pool.reserved(now_ms, 0, true));
+        gates[1].leave(true);
+        gates[1].assigned(total_binaries);
+        try std.testing.expectEqual(StartTag.started, std.meta.activeTag(gates[1].start()));
+        // Its steps over, it holds nothing while it is torn down.
+        gates[0].nativeDone();
+        try std.testing.expectEqual(@as(u64, 0), f.pool.reserved(now_ms, 0, true).grow_mb);
+    }
+}
+
+test "a job learned to need more than the jobs' whole total runs alone, and the next starts when it ends" {
+    var slots: [2]Admission.Slot = undefined;
+    var f: TotalFixture = .{ .tmp = std.testing.tmpDir(.{}) };
+    defer f.tmp.cleanup();
+    try f.init(&slots);
+    var gates: [2]Gate = .{ .{ .pool = &f.pool, .slot = 0 }, .{ .pool = &f.pool, .slot = 1 } };
+    const huge = jobKey("o/r", "o/r/.github/workflows/ci.yml", "huge");
+    _ = f.pool.learned.record(huge, 2 * TotalFixture.total_mb);
+    // Nothing else runs, so it starts anyway.
+    try f.first(&gates[0], huge, ramp_ms + 1);
+    try f.uses(1000);
+    gates[1].leave(true);
+    gates[1].assigned(huge);
+    try std.testing.expectEqual(StartTag.wait, std.meta.activeTag(gates[1].start()));
+    _ = gates[0].ended();
+    try f.uses(0);
+    try std.testing.expectEqual(StartTag.forced, std.meta.activeTag(gates[1].start()));
 }
 
 test "with no total on the jobs, only the machine's room counts (#906)" {

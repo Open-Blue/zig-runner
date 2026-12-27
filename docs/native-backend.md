@@ -623,6 +623,15 @@ setting and no host tuning (#367):
   shared memory total (3.5 GB, RUNNER_NATIVE_MEMORY_TOTAL_MB); 2 job(s) needing 2.7 GB would pass
   it". With nothing else running, the first job in line still starts (its limit holds it). A total
   of 0 (none) leaves only the machine's room.
+- **A running job keeps its learned size of the shared total**: in the machine's memory a job's
+  reservation lasts its first two minutes, until its use shows in `MemAvailable`; in the total it
+  lasts, less what the job uses now, until the job has been as big as it was learned to get or its
+  steps are over. A job that builds for two minutes and peaks in the third would otherwise have a
+  second job admitted beside it, and the kernel kills at the total. The message then says "3990 MB
+  left of the jobs' shared memory total (5.7 GB, RUNNER_NATIVE_MEMORY_TOTAL_MB), of which the jobs
+  running are expected to take 4327 MB more; ...". A job whose learned size is about the whole total
+  so runs alone until its peak has passed. A name not learned yet keeps nothing past the two
+  minutes. Each runner process counts its own jobs only.
 - **Job processes die before the runner**: each step's helper sets `oom_score_adj` 500, as GitHub's
   runner does (`PIPELINE_JOB_OOMSCOREADJ` may raise it, never lower it).
 - **Several runners** sharing a parent ask for the same numbers. One with other settings only

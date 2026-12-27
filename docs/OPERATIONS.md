@@ -1029,6 +1029,11 @@ happening again.
   room for its own estimate once it is named (#361). The runners polling count only the job that has
   waited longest, so small jobs aren't held behind a queue of heavy ones, and a job whose name has
   run for 60 s at most each time starts beside the one waiting if it fits without it (#415).
+- A job's estimate is reserved of the machine's memory for its first two minutes, until its use shows
+  in `MemAvailable`. Of the jobs' shared total (`RUNNER_NATIVE_MEMORY_TOTAL_MB`), where going over
+  means a kill, a job that has run before keeps it, less what it uses now, until it has been that
+  big or its steps are over. So a job learned at about the whole total has the pool to itself until
+  its peak has passed.
 - Pools on one machine share one budget (`RUNNER_SHARED_MEMORY_BUDGET`, on for a root runner): each
   writes what its jobs still ramping up have reserved to `/run/zig-runner/memory-budget`, and every
   gate takes the other pools' live lines off `MemAvailable`, so two pools don't admit a job each
@@ -1187,7 +1192,8 @@ for its removal in the settings; a `RUNNER_GROUP_ID` with no pool is `err=PoolNo
 
 While a job runs or waits, the runner logs one `health:` line a minute (`RUNNER_HEALTH_INTERVAL`
 seconds, 0 for none): `MemAvailable` and `SwapFree`, memory PSI (`some`/`full` avg10), I/O PSI
-(`some` avg10), the load averages, what the gate has reserved, the jobs running and waiting, and for
+(`some` avg10), the load averages, what the gate has reserved (what running jobs are
+still expected to take of the jobs' total included), the jobs running and waiting, and for
 each running job its name, elapsed time and working set. After a machine drops off, the last
 `health:` lines in the journal show what it looked like (`journalctl -u <unit> | grep health:`).
 

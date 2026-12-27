@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'The memory gate keeps a running job''s learned size reserved in the jobs'' shared memory total (`RUNNER_NATIVE_MEMORY_TOTAL_MB`) until the job has been that big or its steps are over. The reservation ended two minutes after the job started, whatever it had still to take, so a job that peaks in its third minute had a second one admitted beside it, and the kernel killed processes at the total. A job learned at about the whole total now has the pool to itself until its peak has passed; a job held for this says how much the running jobs are still expected to take, and the `health:` line''s `reserved=` includes it. The machine''s own memory (`MemAvailable`) is reserved as before.'
+time: 2026-12-27T10:25:00.000000-05:00
