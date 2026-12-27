@@ -526,11 +526,12 @@ jobs:
           .github/scripts/e2e.sh stop || true
           rm -f "$RUNNER_TEMP/e2e-app.pem"
 
-  # The concurrency-sensitive tests under load. About 11 s a round on an idle runner: 25 rounds a
-  # job, on four runners, 100 in all. The rounds are independent runs, each loaded as the
+  # The concurrency-sensitive tests under load. A round takes about 65 s, so a job's 25 take about 30
+  # minutes with the setup (at 80 s a round, every night of 12-23 to 12-26 ran into a limit of 30 at
+  # round 21). Four runners, 100 rounds in all. The rounds are independent runs, each loaded as the
   # runner's own cores size it (stress-ng takes one worker a CPU), so what a round reaches is the
   # same on four runners as on one; what differs is which machines the 100 land on. A pull request
-  # runs one job of 5 rounds, about a minute of load after the build.
+  # runs one job of 5 rounds, about six minutes of load after the build.
   #
   # On arm64 too, where memory is weakly ordered: a store another thread sees late, or out of order,
   # is a race x86_64's stronger ordering hides. Nightly only; a pull request runs x86_64's.
@@ -538,7 +539,7 @@ jobs:
     name: Stress (${{ matrix.arch == 'arm64' && 'arm64, ' || '' }}${{ matrix.part }}/4)
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
-    timeout-minutes: 30
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:

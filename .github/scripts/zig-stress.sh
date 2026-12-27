@@ -42,7 +42,7 @@ kill -0 "$load" || {
 	exit 1
 }
 
-# A round takes about 11 s on an idle 4-core runner; 300 s is a hang.
+# A round takes about 65 s under the load on a 4-core runner; 300 s is a hang.
 stop="stress-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 started=$SECONDS
 for ((round = 1; round <= rounds; round++)); do
