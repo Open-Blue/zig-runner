@@ -78,6 +78,10 @@ pub const Spec = struct {
     /// `id_base` onwards outside.
     id_base: u32 = 0,
     id_count: u32 = 0,
+    /// `mapped`: the host id a `docker run -u` user or group past `id_count` is mapped to (one
+    /// id of the slot's own, `Backend.highId`), as Docker, which has no user namespace, runs
+    /// any uid. Null: none past `id_count` is mapped, and such a user fails to start.
+    high_id: ?u32 = null,
     /// The job's network namespace (a bind-mounted namespace file), when it has one.
     netns: ?[]const u8 = null,
     /// A service's number in the job (`services.zig`): it gets a network namespace of its own,
@@ -835,7 +839,7 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
             // root's), the overlay mounted, and only then into the namespace.
             if (spec.netns) |p| joinNetns(arena, p);
             serviceNetwork(arena, spec);
-            const userns = mappedUserns(0, spec.id_base, spec.id_count);
+            const userns = jobUserns(spec);
             // The cache volumes' on-disk ids, seen as the job's.
             var volumes = false;
             for (spec.binds) |bd| volumes = volumes or bd.volume or bd.host_path;
@@ -1750,6 +1754,19 @@ fn mappedUserns(inside: u32, base: u32, count: u32) linux.fd_t {
 }
 
 const Range = struct { inside: u32, outside: u32, count: u32 };
+
+/// The job's ids, 0 to `id_count` - 1 as `id_base` onwards, and a user or group past them
+/// (`docker run -u 1001000`) as `high_id`: a second line in the map, so the kernel lets the
+/// step's setuid to it (EINVAL for an id the map does not hold).
+fn jobUserns(spec: Spec) linux.fd_t {
+    const job: Range = .{ .inside = 0, .outside = spec.id_base, .count = spec.id_count };
+    const h = spec.high_id orelse return mappedUserns(0, spec.id_base, spec.id_count);
+    const uids = [_]Range{ job, .{ .inside = spec.uid, .outside = h, .count = 1 } };
+    const gids = [_]Range{ job, .{ .inside = spec.gid, .outside = h, .count = 1 } };
+    const past_uid: usize = if (spec.uid >= spec.id_count) 2 else 1;
+    const past_gid: usize = if (spec.gid >= spec.id_count) 2 else 1;
+    return mappedRanges(uids[0..past_uid], gids[0..past_gid]);
+}
 
 /// `mappedUserns` with several ranges, for the uids and for the gids.
 fn mappedRanges(uids: []const Range, gids: []const Range) linux.fd_t {

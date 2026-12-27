@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A `docker run -u` with a uid or gid past the job''s 65536 (`-u 1001000`) runs as that user, as on Docker, instead of failing to start with `setuid failed (errno 22)`.'
+time: 2026-12-27T12:00:00.000000+00:00

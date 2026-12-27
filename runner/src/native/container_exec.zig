@@ -51,6 +51,12 @@ pub const Target = struct {
     layers: []const []const u8,
     /// Whether the container's processes have no_new_privs.
     no_new_privs: bool,
+    /// The ids its namespace maps past the job's 65536 (`sandbox.Spec.high_id`): the container's
+    /// own user's and group's when they are past them, else none (`ids_per_slot`).
+    high_uid: u32 = ids_per_slot,
+    high_gid: u32 = ids_per_slot,
+    /// The job's ids: those below it are mapped in every container.
+    pub const ids_per_slot: u32 = 65536;
 };
 
 /// `POST /containers/{id}/exec` (`docker_containers.parseExec`).
@@ -130,6 +136,13 @@ pub fn start(a: Allocator, io: std.Io, t: Target, req: Request) !Started {
     if (!t.mapped and (ids.uid != 0 or ids.gid != 0))
         return refused(501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: an exec as the user {s} on a " ++
             "rootless runner, whose jobs have one id (root)", .{user}));
+    // The namespace maps the job's 65536 ids and the container's own user and group past them
+    // (`docker run -u 1001000`); another id past them has no mapping to switch to (EINVAL).
+    const past_uid = ids.uid >= Target.ids_per_slot and ids.uid != t.high_uid;
+    const past_gid = ids.gid >= Target.ids_per_slot and ids.gid != t.high_gid;
+    if (t.mapped and (past_uid or past_gid))
+        return refused(501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: an exec as the user {s} " ++
+            "({d}:{d}), past the job's ids (0 to 65535) and not the container's own user", .{ user, ids.uid, ids.gid }));
     var env = try merged(a, t.env, req.env);
     if (valueOf(env, "HOME") == null)
         env = try std.mem.concat(a, []const u8, &.{ env, &.{try std.fmt.allocPrint(a, "HOME={s}", .{sandbox.homeOf(passwd, ids.uid) orelse "/"})} });

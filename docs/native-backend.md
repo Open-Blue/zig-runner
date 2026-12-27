@@ -94,7 +94,9 @@ On a root runner, each step runs:
   range, below its foreign range and below 2^31). The probe refuses a base below 100,000, a range
   past 2^32, and one that overlaps /etc/subuid, /etc/subgid, /etc/passwd or /etc/group. The step's
   root is nobody on the host. The rootfs and the stored layers are seen through idmapped mounts
-  (Linux 5.19), not copied per range.
+  (Linux 5.19), not copied per range. Past the slots' ranges come the cache volumes' 65,536 ids,
+  then one id per slot that a `docker run -u` user past 65535 maps to (`-u 1001000`, docker-api.md),
+  all within the range the probe checks.
 - **In a network namespace of the job's own**, shared by its steps and services: its own `lo` and
   ports, a veth on the runner's bridge `zr0` (`RUNNER_NATIVE_SUBNET`, default 10.211.0.0/16, refused
   when it overlaps a host route), NAT out to the internet but not to the networks around the host:

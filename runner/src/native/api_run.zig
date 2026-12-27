@@ -186,6 +186,8 @@ pub const Runs = struct {
         const group = textInLayers(a, cfg.lowers, "/etc/group");
         const ids = images.userIds(cfg.user, passwd, group) orelse
             return try std.fmt.allocPrint(a, "unable to find user {s}: no matching entries in passwd file", .{cfg.user});
+        if (ids.uid == std.math.maxInt(u32) or ids.gid == std.math.maxInt(u32))
+            return try std.fmt.allocPrint(a, "unable to find user {s}: 4294967295 is no valid id", .{cfg.user});
         if (b.how.userns != .mapped and (ids.uid != 0 or ids.gid != 0))
             return try std.fmt.allocPrint(a, "not supported by zig-runner yet: a container as the user {s} on a " ++
                 "rootless runner, whose jobs have one id (root)", .{cfg.user});
@@ -272,6 +274,8 @@ pub const Runs = struct {
             .no_new_privs = cfg.no_new_privs,
             .id_base = b.idBase(),
             .id_count = Backend.ids_per_slot,
+            // `-u 1001000`: a user past the job's 65536 mapped to the slot's own high id.
+            .high_id = if (b.how.userns == .mapped) b.slotHighId() else null,
             .netns = netns,
             .join = b.join,
             .mount_points = Backend.mount_points,
@@ -413,6 +417,8 @@ const Run = struct {
             // As its PID 1 has it (`sandbox.runStep`): always rootless, and on a root runner when
             // the container asked for it.
             .no_new_privs = !mapped or cfg.no_new_privs,
+            .high_uid = spec.uid,
+            .high_gid = spec.gid,
         };
     }
 
