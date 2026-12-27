@@ -8,12 +8,22 @@
 //! 55f52e5, 2026-12):
 //!
 //! 1. `POST {api}/actions/runner-registration` with `Authorization: RemoteAuth <token>` and the
-//!    scope's URL: the Actions service's URL, and whether GitHub registers runners through its
-//!    REST API (`use_v2_flow`, the runner-admin flow), as github.com does. A GitHub that answers
-//!    with the older pipelines flow (an older GHES) is refused here: `error.PipelinesFlow`.
-//! 2. `POST {api}/actions/runners/register`, `RemoteAuth <token>` again, with the runner's name,
-//!    labels, group, and the public half of a key made for it (`newKey`): the runner's id, and its
-//!    OAuth client (`authorization.client_id`, `authorization_url`) and broker (`server_url`).
+//!    scope's URL: the Actions service's URL (`url`), an OAuth token for it (`token`, never
+//!    logged), and whether GitHub registers runners through its REST API (`use_v2_flow`, the
+//!    runner-admin flow) or through the Actions service (the pipelines flow). github.com still
+//!    answers some repositories with the pipelines flow (seen 2026-12-27).
+//! 2. Runner-admin: `POST {api}/actions/runners/register`, `RemoteAuth <token>` again, with the
+//!    runner's name, labels, group, and the public half of a key made for it (`newKey`): the
+//!    runner's id, and its OAuth client (`authorization.client_id`, `authorization_url`) and broker
+//!    (`server_url`).
+//!    Pipelines (`pipelines`): with `Bearer <the exchange's token>`, `GET {url}/_apis/
+//!    distributedtask/pools` for the runner group's pool, then `POST {url}/_apis/distributedtask/
+//!    pools/{id}/agents` with the agent and its public key (RSAParameters' exponent and modulus):
+//!    its id, its OAuth client (`authorization.clientId`, `authorizationUrl`), and in its
+//!    properties the broker the service has it listen on (`ServerUrlV2`, `UseV2Flow`), as
+//!    actions/runner reads them ("Service enforced serverUrlV2"). A runner the service leaves on
+//!    the old message queue (no broker in its properties) is refused, `error.PipelinesNoBroker`:
+//!    zig-runner listens on the broker only.
 //! 3. The three files a JIT config holds are written from that (`files`): `.runner`,
 //!    `.credentials` and `.credentials_rsaparams`, kept in the registrations directory
 //!    (`RUNNER_GITHUB_REGISTRATIONS_DIR`) by `save`, one file per runner, readable by its user alone.
@@ -38,9 +48,12 @@ const b64 = std.base64.standard;
 pub const Error = error{
     /// GitHub refused a call; its status and message are in the `Refusal`.
     RegistrationRefused,
-    /// GitHub answered the exchange with the pipelines flow, which only an older GHES still has:
-    /// its registration is not this one.
-    PipelinesFlow,
+    /// The pipelines flow added the agent, but the service gave it no broker to listen on (only
+    /// the old message queue, which zig-runner does not speak). The agent's name and id are in
+    /// the `Refusal`'s message, for its removal in GitHub's settings.
+    PipelinesNoBroker,
+    /// The pipelines flow found no self-hosted pool for `RUNNER_GROUP_ID`.
+    PoolNotFound,
     /// No key could be made for the runner (`openssl` missing or failing).
     KeyGenFailed,
     BadResponse,
@@ -84,17 +97,9 @@ pub fn register(
         .resend = .once_more,
     });
     if (ex.status.class() != .success) return refused(arena, ex, refusal);
-    const Exchange = struct { url: []const u8 = "", use_v2_flow: bool = false };
     const exchanged = parse(Exchange, arena, ex.body) catch return error.BadResponse;
-    if (!exchanged.use_v2_flow) return error.PipelinesFlow;
+    if (exchanged.url.len == 0) return error.BadResponse;
 
-    // 2. The runner, with the public half of its key (.NET's `RSA.ToXmlString(false)`).
-    const public_key = try std.fmt.allocPrint(
-        arena,
-        "<RSAKeyValue><Modulus>{s}</Modulus><Exponent>{s}</Exponent></RSAKeyValue>",
-        .{ try encode(arena, key.n), try encode(arena, key.e) },
-    );
-    const Label = struct { id: u32 = 0, name: []const u8, type: []const u8 };
     var labels: std.ArrayList(Label) = .empty;
     var it = std.mem.tokenizeScalar(u8, cfg.labels, ',');
     while (it.next()) |raw| {
@@ -102,6 +107,14 @@ pub fn register(
         if (l.len == 0) continue;
         try labels.append(arena, .{ .name = l, .type = if (systemLabel(l)) "system" else "user" });
     }
+    if (!exchanged.use_v2_flow) return pipelines(arena, io, cfg, exchanged, scope_url, name, labels.items, key, refusal);
+
+    // 2. The runner, with the public half of its key (.NET's `RSA.ToXmlString(false)`).
+    const public_key = try std.fmt.allocPrint(
+        arena,
+        "<RSAKeyValue><Modulus>{s}</Modulus><Exponent>{s}</Exponent></RSAKeyValue>",
+        .{ try encode(arena, key.n), try encode(arena, key.e) },
+    );
     body = .init(arena);
     try std.json.Stringify.value(.{
         .url = scope_url,
@@ -145,8 +158,130 @@ pub fn register(
             .scope_url = scope_url,
             .client_id = r.authorization.client_id,
             .authorization_url = signInUrl(r.authorization.authorization_url, r.authorization.legacy_authorization_url),
+            .runner_admin = true,
         }, key),
     };
+}
+
+/// What the exchange answers: the Actions service's URL and an OAuth token for it (secret: never
+/// logged), and the flow.
+const Exchange = struct {
+    url: []const u8 = "",
+    token: []const u8 = "",
+    token_schema: []const u8 = "",
+    use_v2_flow: bool = false,
+};
+
+const Label = struct { id: u32 = 0, name: []const u8, type: []const u8 };
+
+/// Step 2 on the pipelines flow (actions/runner's `RunnerServer.GetAgentPoolsAsync` and
+/// `AddAgentAsync`, its `ConfigurationManager` reading the agent's properties after).
+fn pipelines(
+    arena: Allocator,
+    io: std.Io,
+    cfg: *const Config,
+    exchanged: Exchange,
+    scope_url: []const u8,
+    name: []const u8,
+    labels: []const Label,
+    key: zr_net.RsaKey,
+    refusal: *jitconfig.Refusal,
+) Error!jitconfig.Jit {
+    // `VssOAuthAccessTokenCredential`: the only schema actions/runner takes (`GitHubAuthResult`).
+    if (!std.ascii.eqlIgnoreCase(exchanged.token_schema, "OAuthAccessToken") or exchanged.token.len == 0)
+        return error.BadResponse;
+    const bearer = try std.fmt.allocPrint(arena, "Bearer {s}", .{exchanged.token});
+    const headers: []const std.http.Header = &.{.{ .name = "Authorization", .value = bearer }};
+    const service = std.mem.trimEnd(u8, exchanged.url, "/");
+
+    const pools_url = try std.fmt.allocPrint(arena, "{s}/_apis/distributedtask/pools?api-version=5.1-preview.1", .{service});
+    const pr = try broker.request(arena, io, .GET, pools_url, null, .{ .extra_headers = headers, .resend = .once_more });
+    if (pr.status.class() != .success) return refused(arena, pr, refusal);
+    const Pools = struct { value: []const Pool = &.{} };
+    const pools = parse(Pools, arena, pr.body) catch return error.BadResponse;
+    const pool_id = choosePool(pools.value, cfg.runner_group_id) orelse return error.PoolNotFound;
+
+    // The agent as `CreateNewAgent` makes it; byte arrays are base64, as Newtonsoft writes them.
+    var body: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(.{
+        .name = name,
+        .version = broker.version,
+        .osDescription = "Linux",
+        .maxParallelism = 1,
+        .ephemeral = false,
+        .disableUpdate = true,
+        .authorization = .{ .publicKey = .{ .exponent = try encode(arena, key.e), .modulus = try encode(arena, key.n) } },
+        .labels = labels,
+    }, .{}, &body.writer);
+    const add_url = try std.fmt.allocPrint(arena, "{s}/_apis/distributedtask/pools/{d}/agents?api-version=6.0-preview.2", .{ service, pool_id });
+    // Not sent again: an agent the service made would be made twice.
+    const ar = try broker.request(arena, io, .POST, add_url, body.written(), .{ .extra_headers = headers, .resend = .never });
+    if (ar.status.class() != .success) return refused(arena, ar, refusal);
+    const Agent = struct {
+        id: u64,
+        name: []const u8,
+        authorization: struct { authorizationUrl: []const u8 = "", clientId: []const u8 = "" } = .{},
+        properties: ?std.json.Value = null,
+    };
+    const agent = parse(Agent, arena, ar.body) catch return error.BadResponse;
+    if (agent.authorization.authorizationUrl.len == 0 or agent.authorization.clientId.len == 0) return error.BadResponse;
+    const broker_url = brokerOf(agent.properties) orelse {
+        refusal.* = .{ .status = ar.status, .message = try std.fmt.allocPrint(arena, "runner '{s}' (id {d}) was added, but GitHub " ++
+            "gave it no broker (ServerUrlV2, UseV2Flow), only the old message queue, which zig-runner does not " ++
+            "listen on: remove it in the runner settings", .{ agent.name, agent.id }) };
+        return error.PipelinesNoBroker;
+    };
+    return .{
+        .runner_id = agent.id,
+        .runner_name = agent.name,
+        .files = try files(arena, .{
+            .id = agent.id,
+            .name = agent.name,
+            .group_id = pool_id,
+            .service_url = exchanged.url,
+            .broker_url = broker_url,
+            .scope_url = scope_url,
+            .client_id = agent.authorization.clientId,
+            .authorization_url = agent.authorization.authorizationUrl,
+            .runner_admin = false,
+        }, key),
+    };
+}
+
+const Pool = struct { id: u64 = 0, name: []const u8 = "", isHosted: bool = false, isInternal: bool = false };
+
+/// The pool for runner group `group`: the self-hosted pool of that id, or, for the default group
+/// (1), the internal one, as `ConfigurationManager` takes the default pool when no group is named.
+fn choosePool(pools: []const Pool, group: u64) ?u64 {
+    for (pools) |p| if (!p.isHosted and p.id == group) return p.id;
+    if (group == 1) for (pools) |p| if (p.isInternal) return p.id;
+    return null;
+}
+
+/// The broker the service set in an added agent's properties (`ServerUrlV2`, with `UseV2Flow`
+/// true), each a PropertiesCollection item: `{"$type": ..., "$value": ...}`.
+fn brokerOf(properties: ?std.json.Value) ?[]const u8 {
+    const props = properties orelse return null;
+    if (props != .object) return null;
+    const url = propValue(props, "ServerUrlV2") orelse return null;
+    const v2 = propValue(props, "UseV2Flow") orelse return null;
+    const on = switch (v2) {
+        .bool => |b| b,
+        .string => |t| std.ascii.eqlIgnoreCase(t, "true"),
+        else => false,
+    };
+    if (!on or url != .string or url.string.len == 0) return null;
+    return url.string;
+}
+
+fn propValue(props: std.json.Value, name: []const u8) ?std.json.Value {
+    var it = props.object.iterator();
+    while (it.next()) |e| if (std.ascii.eqlIgnoreCase(e.key_ptr.*, name)) {
+        const item = e.value_ptr.*;
+        if (item == .object) return item.object.get("$value");
+        return item;
+    };
+    return null;
 }
 
 /// Where the runner's tokens are minted: the legacy URL when GitHub sends one, else
@@ -173,6 +308,8 @@ pub const Registered = struct {
     scope_url: []const u8,
     client_id: []const u8,
     authorization_url: []const u8,
+    /// Registered through GitHub's REST API (the runner-admin flow), not the pipelines flow.
+    runner_admin: bool = true,
 };
 
 /// The three files a JIT config holds, for a runner registered here: what `auth.parseCredentials`
@@ -189,7 +326,7 @@ pub fn files(arena: Allocator, r: Registered, key: zr_net.RsaKey) Allocator.Erro
         .GitHubUrl = r.scope_url,
         .WorkFolder = "_work",
         .UseV2Flow = "true",
-        .UseRunnerAdminFlow = "true",
+        .UseRunnerAdminFlow = if (r.runner_admin) "true" else "false",
         .DisableUpdate = "true",
         .Ephemeral = "false",
     }, .{}, &runner.writer) catch return error.OutOfMemory;
@@ -424,7 +561,7 @@ test "a registration token registers a runner that signs in with its own key, an
     for (jit.files) |f| try std.testing.expect(std.mem.indexOf(u8, f.content, "AREGTOKEN") == null);
 }
 
-test "a refused registration token says why; a GitHub on the pipelines flow is refused" {
+test "a refused registration token says why" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -437,9 +574,68 @@ test "a refused registration token says why; a GitHub on the pipelines flow is r
     var refusal: jitconfig.Refusal = .{};
     try std.testing.expectError(error.RegistrationRefused, register(arena, io, &cfg, "EXPIRED", "zig-kf-1", key, &refusal));
     try std.testing.expectEqual(std.http.Status.unauthorized, refusal.status);
-    server.scale.set("pipelines", true);
-    try std.testing.expectError(error.PipelinesFlow, register(arena, io, &cfg, "AREGTOKEN", "zig-kf-1", key, &refusal));
     try std.testing.expectEqual(@as(u32, 0), server.scale.get("registered"));
+}
+
+test "on the pipelines flow, the agent is added to the group's pool and listens on the broker the service gives it" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var server: @import("testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    var cfg = try testConfig(arena, &server);
+    cfg.runner_group_id = 1;
+    const key = try auth.testKey(arena);
+    var refusal: jitconfig.Refusal = .{};
+    server.scale.set("pipelines", true);
+
+    const jit = try register(arena, io, &cfg, "AREGTOKEN", "zig-kf-1", key, &refusal);
+    try std.testing.expectEqual(@as(u64, 301), jit.runner_id);
+    try std.testing.expectEqualStrings("zig-kf-1", jit.runner_name);
+    // Asked: the agent, staying, its labels by kind, and only the public half of the key.
+    const asked = server.scale.register_body[0..server.scale.get("register_len")];
+    const Asked = struct {
+        name: []const u8,
+        ephemeral: bool,
+        disableUpdate: bool,
+        labels: []const struct { name: []const u8, type: []const u8 },
+        authorization: struct { publicKey: struct { exponent: []const u8, modulus: []const u8 } },
+    };
+    const got = try std.json.parseFromSliceLeaky(Asked, arena, asked, .{ .ignore_unknown_fields = true });
+    try std.testing.expect(!got.ephemeral);
+    try std.testing.expect(got.disableUpdate);
+    try std.testing.expectEqual(@as(usize, 4), got.labels.len);
+    try std.testing.expectEqualStrings("system", got.labels[0].type);
+    try std.testing.expectEqualStrings("user", got.labels[3].type);
+    try std.testing.expectEqualStrings("AQAB", got.authorization.publicKey.exponent);
+    try std.testing.expect(std.mem.indexOf(u8, asked, "\"d\"") == null);
+
+    // The files: the broker from the agent's properties, the OAuth client from its authorization.
+    const settings = try broker.parseSettings(arena, jit.files);
+    try std.testing.expectEqual(@as(u64, 301), settings.agent_id);
+    try std.testing.expect(settings.use_v2);
+    try std.testing.expect(std.mem.endsWith(u8, settings.broker_url, "/broker/"));
+    const creds = try auth.parseCredentials(arena, jit.files);
+    try std.testing.expectEqualStrings("c1-1", creds.client_id);
+    try std.testing.expect(std.mem.endsWith(u8, creds.authorization_url, "/oauth-token"));
+    // Neither the registration token nor the exchange's is kept.
+    for (jit.files) |f| {
+        try std.testing.expect(std.mem.indexOf(u8, f.content, "AREGTOKEN") == null);
+        try std.testing.expect(std.mem.indexOf(u8, f.content, server.scale.admin()) == null);
+    }
+
+    // A group with no pool of its id is said, before any agent is added.
+    cfg.runner_group_id = 7;
+    try std.testing.expectError(error.PoolNotFound, register(arena, io, &cfg, "AREGTOKEN", "zig-kf-2", key, &refusal));
+    try std.testing.expectEqual(@as(u32, 1), server.scale.get("registered"));
+
+    // An agent the service leaves on the old message queue is refused, named for its removal.
+    cfg.runner_group_id = 1;
+    server.scale.set("pipelines_no_broker", true);
+    try std.testing.expectError(error.PipelinesNoBroker, register(arena, io, &cfg, "AREGTOKEN", "zig-kf-3", key, &refusal));
+    try std.testing.expect(std.mem.indexOf(u8, refusal.message, "'zig-kf-3' (id 302)") != null);
 }
 
 test "a saved registration is claimed by one slot at a time, and one that is not one is passed over" {

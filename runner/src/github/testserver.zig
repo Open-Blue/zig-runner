@@ -555,6 +555,16 @@ pub const ScaleSet = struct {
     /// The runner-registration exchange answers with the pipelines flow (an older GHES's), not
     /// the runner-admin one.
     pipelines: bool = false,
+    /// With `pipelines`, the agent the pipelines flow adds (POST
+    /// /actions-svc/_apis/distributedtask/pools/1/agents) is told no broker in its properties:
+    /// the service would have it listen on the old message queue.
+    pipelines_no_broker: bool = false,
+    /// GET /actions-svc/_apis/distributedtask/pools (`Bearer` the admin token, else 401): the
+    /// pools, Default (1, internal) and a hosted one (2). POST .../pools/1/agents, the same
+    /// token: agent 300 + `registered`, of the name asked, its OAuth client `c1-<n>` at
+    /// /oauth-token and, unless `pipelines_no_broker`, its broker at /broker/ in the agent's
+    /// properties (`ServerUrlV2`, `UseV2Flow`), as github.com sets them. Its body is kept in
+    /// `register_body`, as the runner-admin flow's is.
     /// POST /actions/runners/register (`RemoteAuth AREGTOKEN`, else 401): runner 200 + `registered`,
     /// of the name asked, its OAuth client `c1-<n>` at /oauth-token and its broker at /broker/. The
     /// last request's body is kept in `register_body`.
@@ -658,6 +668,29 @@ pub const ScaleSet = struct {
             if (!std.mem.eql(u8, auth, "RemoteAuth AREGTOKEN")) return respond(out, "401 Unauthorized", null, "");
             w.print("{{\"url\":\"http://127.0.0.1:{d}/actions-svc/\",\"token\":\"{s}\"," ++
                 "\"token_schema\":\"OAuthAccessToken\",\"use_v2_flow\":{}}}", .{ port, f.admin(), !f.pipelines }) catch return;
+            return respond(out, "200 OK", null, w.buffered());
+        }
+        if (std.mem.eql(u8, route, "/actions-svc/_apis/distributedtask/pools")) {
+            if (!std.mem.eql(u8, auth, admin_auth)) return respond(out, "401 Unauthorized", null, "");
+            return respond(out, "200 OK", null, "{\"count\":2,\"value\":[" ++
+                "{\"id\":2,\"name\":\"Azure Pipelines\",\"isHosted\":true,\"isInternal\":false}," ++
+                "{\"id\":1,\"name\":\"Default\",\"isHosted\":false,\"isInternal\":true}]}");
+        }
+        if (std.mem.eql(u8, route, "/actions-svc/_apis/distributedtask/pools/1/agents")) {
+            if (!std.mem.eql(u8, auth, admin_auth)) return respond(out, "401 Unauthorized", null, "");
+            f.registered += 1;
+            f.register_len = @min(body.len, f.register_body.len);
+            @memcpy(f.register_body[0..f.register_len], body[0..f.register_len]);
+            const Asked = struct { name: []const u8 = "" };
+            const asked = std.json.parseFromSliceLeaky(Asked, std.heap.page_allocator, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+                return respond(out, "400 Bad Request", null, "");
+            defer std.heap.page_allocator.free(asked.name);
+            w.print("{{\"id\":{d},\"name\":\"{s}\",\"authorization\":{{" ++
+                "\"authorizationUrl\":\"http://127.0.0.1:{d}/oauth-token\",\"clientId\":\"c1-{d}\"}}", .{ 300 + f.registered, asked.name, port, f.registered }) catch return;
+            if (!f.pipelines_no_broker) w.print(",\"properties\":{{" ++
+                "\"ServerUrlV2\":{{\"$type\":\"System.String\",\"$value\":\"http://127.0.0.1:{d}/broker/\"}}," ++
+                "\"UseV2Flow\":{{\"$type\":\"System.Boolean\",\"$value\":true}}}}", .{port}) catch return;
+            w.writeAll("}") catch return;
             return respond(out, "200 OK", null, w.buffered());
         }
         if (std.mem.eql(u8, route, "/actions/runners/register")) {

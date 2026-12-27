@@ -1141,9 +1141,15 @@ manage the repository's runners:
    `RUNNER_STATE_DIR/github-registrations-<RUNNER_NAME_PREFIX>/`: one file per runner, mode 0600,
    each locked by the slot that runs as it. It says `runner '<name>' (id N): registered before`.
 2. A slot that finds none free registers one with `RUNNER_GITHUB_REGISTRATION_TOKEN`:
-   - `POST /actions/runner-registration` (`RemoteAuth <token>`), which says GitHub's flow;
+   - `POST /actions/runner-registration` (`RemoteAuth <token>`), which says GitHub's flow and
+     gives the Actions service's URL and a token for it (never logged);
    - a key made for the runner with `openssl genpkey`;
-   - `POST /actions/runners/register` with its name, labels, group and public key.
+   - on the runner-admin flow, `POST /actions/runners/register` with its name, labels, group and
+     public key;
+   - on the pipelines flow, which github.com still answers some repositories with, the Actions
+     service's `_apis/distributedtask/pools` for the pool of `RUNNER_GROUP_ID` (the default group's
+     when it is 1), then `.../pools/{id}/agents` with the runner and its public key, as
+     actions/runner's `config.sh` does.
    
    It saves what GitHub gave (the files a JIT config holds) and says `registered runner '<name>' (id N)
    from the registration token`.
@@ -1166,8 +1172,10 @@ What the mode cannot do, since nothing on the machine can manage the repository'
 
 A runner removed on GitHub, by hand or by GitHub after 14 days offline, is refused there. Its slot
 logs `github_registration_gone` with the runner's name and stops. Delete its file and give a new
-token to register another. The mode is GitHub's runner-admin flow, which github.com uses; an older
-GHES that answers with the pipelines flow is refused (`PipelinesFlow`). Not with
+token to register another. Either way the runner then listens on GitHub's broker, as a JIT runner
+does. A runner the pipelines flow adds without a broker in its properties (only the old message
+queue, which zig-runner does not speak) is refused with `err=PipelinesNoBroker` and its name and id,
+for its removal in the settings; a `RUNNER_GROUP_ID` with no pool is `err=PoolNotFound`. Not with
 `RUNNER_SCALE_SET`, whose runners are made through the API.
 
 ### The health line

@@ -1949,8 +1949,8 @@ fn registrationGone(c: Runner, jit: jitconfig.Jit, status: std.http.Status) !Cyc
 /// The exit for a slot that has no runner to run as (`claimOrRegister`).
 fn registrationExit(e: anyerror) Exit {
     return switch (e) {
-        error.RegistrationRefused, error.RateLimited, error.PipelinesFlow, error.BadResponse => .github,
-        error.NoRegistrationToken, error.KeyGenFailed => .config,
+        error.RegistrationRefused, error.RateLimited, error.PipelinesNoBroker, error.BadResponse => .github,
+        error.NoRegistrationToken, error.KeyGenFailed, error.PoolNotFound => .config,
         else => .internal,
     };
 }
