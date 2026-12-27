@@ -221,6 +221,9 @@ pub const Admission = struct {
     /// as a second room beside the machine's (#906): where the jobs' parent is and what the runner
     /// writes there (`watchTotal`). Unset, only the machine's memory is looked at.
     total: Total = .{},
+    /// A job was held that would have its room without the pool's pre-warm (`heldByWarm`), since
+    /// the pre-warm under way started: it is to stop (`Gate.jobsNeed`).
+    warm_in_way: bool = false,
 
     /// Where the jobs' shared total is read (`totalRoomMb`), and the total the runner writes on that
     /// parent, which counts until it is there (the parent is made at the first job).
@@ -312,6 +315,8 @@ pub const Admission = struct {
         /// The job was admitted before it was acquired (`Admission.offer`, `Gate.take`): once
         /// named it runs, without waiting for room a second time (`Gate.assigned`).
         admitted: bool = false,
+        /// The pool's pre-warm (`Gate.warm`), not a job.
+        warm: bool = false,
         /// The native job's cgroup counted an OOM kill (`nativeDone`): what it took is a lower
         /// bound, and `oom_cap_mb` is the most a raised estimate may be (its `memory.max`; 0 if
         /// it had none).
@@ -351,9 +356,20 @@ pub const Admission = struct {
         a.publish();
     }
 
+    /// A cancel of the task that calls the gate waits until the gate is done, for the caller's next
+    /// wait to see: a file read takes the cancel, and one that fails is only "no signal" here, so a
+    /// loop that ends by its cancel (`sample`, `loop.sampleAndReport`, `Warmer.giveWay`) went on
+    /// for ever, and what waited for it with it. The caller hands what this returns back to
+    /// `swapCancelProtection`.
+    fn keepCancel(a: *Admission) std.Io.CancelProtection {
+        return a.io.swapCancelProtection(.blocked);
+    }
+
     /// What the gate reads now: the machine's memory, pressure and swap growth. With the lock
     /// held.
     fn signals(a: *Admission, now_ms: i64) Signals {
+        const prev = a.keepCancel();
+        defer _ = a.io.swapCancelProtection(prev);
         a.refreshPeers();
         const reading = read(a.io, a.paths);
         const swap_rate = if (reading.swap_used_mb) |u| a.swap.update(u, now_ms) else null;
@@ -375,6 +391,82 @@ pub const Admission = struct {
     fn admit(s: *Slot, now_ms: i64) void {
         s.waiting = false;
         s.started_ms = now_ms;
+    }
+
+    /// The pool as it is without its pre-warm: the slot emptied, and what it takes given back to
+    /// the machine and to the jobs' total. Pressure and swap growth are not looked at: what they
+    /// would be without it cannot be known, and it may be what causes them. `back` puts it back,
+    /// under the same hold of the lock.
+    const WarmAside = struct {
+        slot: *Slot,
+        was: Slot,
+        signal: Signals,
+
+        fn back(w: *const WarmAside) void {
+            w.slot.* = w.was;
+        }
+    };
+
+    /// Null when no pre-warm runs.
+    fn warmAside(a: *Admission, signal: Signals) ?WarmAside {
+        const s = for (a.slots) |*s| {
+            if (s.warm and s.running()) break s;
+        } else return null;
+        const freed_mb = if (s.cgroup()) |dir| workingSetMb(a.io, dir) orelse 0 else 0;
+        const w: WarmAside = .{ .slot = s, .was = s.*, .signal = .{
+            .available_mb = if (signal.available_mb) |m| m + freed_mb else null,
+            .total_room_mb = if (signal.total_room_mb) |m| m + freed_mb else null,
+            .total_mb = signal.total_mb,
+        } };
+        s.* = .{};
+        return w;
+    }
+
+    /// Notes when a job of `est_mb` that is held, the one waiting in `slot` or one offered (null),
+    /// would start without the pre-warm: nothing is lost with the pre-warm but its own work, and
+    /// a job never waits for it. One waiting in a slot is held already, so it is to have what
+    /// resumes it (`decide`'s `holding`): the pre-warm is not stopped for less.
+    fn heldByWarm(a: *Admission, slot: ?usize, est_mb: u64, polling: u32, signal: Signals, now_ms: i64) void {
+        const w = a.warmAside(signal) orelse return;
+        defer w.back();
+        var r = a.withHead(a.reserved(now_ms, polling, false), slot, now_ms);
+        r.jobs += 1;
+        r.mb += est_mb;
+        const hold = decide(a.limits, w.signal, r, slot != null) orelse
+            a.cooldownHold(slot orelse a.slots.len, est_mb, now_ms);
+        a.warm_in_way = a.warm_in_way or hold == null or
+            if (slot) |i| a.firstAlone(i, now_ms) else a.quiet(hold.?, est_mb);
+    }
+
+    /// Whether another job's steps run beside the pre-warm in `s`: one of this pool, or of
+    /// another on the same parent cgroup.
+    fn jobBeside(a: *const Admission, s: *const Slot) bool {
+        for (a.slots) |*o| if (!o.warm and o.running() and !o.waiting and o.native) return true;
+        const dir = s.cgroup() orelse return false;
+        const parent = std.fs.path.dirname(dir) orelse return false;
+        var d = std.Io.Dir.cwd().openDir(a.io, parent, .{ .iterate = true }) catch return false;
+        defer d.close(a.io);
+        var it = d.iterate();
+        while (it.next(a.io) catch return false) |e| {
+            if (e.kind == .directory and !std.mem.eql(u8, e.name, std.fs.path.basename(dir))) return true;
+        }
+        return false;
+    }
+
+    /// The highest share of time in which all the processes of the machine, or of the jobs' parent
+    /// cgroup, waited for memory at once (PSI `full avg10`), in hundredths of a percent.
+    fn fullPressure(a: *const Admission) u32 {
+        var buf: [256]u8 = undefined;
+        const machine = if (std.Io.Dir.cwd().readFile(a.io, a.paths.pressure, &buf)) |text|
+            parsePressureKind(text, "full ") orelse 0
+        else |_|
+            0;
+        const dir = a.total.dir() orelse return machine;
+        const jobs = if (readIn(a.io, dir, "memory.pressure", &buf)) |text|
+            parsePressureKind(text, "full ") orelse 0
+        else |_|
+            0;
+        return @max(machine, jobs);
     }
 
     /// Holds a named job of `est_mb` while a kill for memory is recent (`oom_cooldown_ms`) and another
@@ -739,7 +831,10 @@ pub const Admission = struct {
         // reserving 0.2 GB each, 1.1 GB for the jobs: the cluster measurement of #944).
         if (hold) |h| {
             const idle = if (o.claimed) a.quiet(h, est) else a.idleFor(h, false, est);
-            if (!idle or o.ahead_mb > 0) return .{ .held = h };
+            if (!idle or o.ahead_mb > 0) {
+                a.heldByWarm(null, est + o.ahead_mb, polling, signal, now_ms);
+                return .{ .held = h };
+            }
         }
         const entry = a.freePending() orelse return .full;
         entry.* = .{ .request_id = o.request_id, .est_mb = est };
@@ -770,7 +865,8 @@ pub const Admission = struct {
     /// and may not have a job yet; those without a slot running reserve as a polling runner does.
     /// A job the service then gives a runner waits at its gate for its own estimate, as on the
     /// classic path (#361). With nothing running or about to, at least one: the machine is as free
-    /// as it gets, and a job it cannot fit even so runs alone (#406's rule).
+    /// as it gets, and a job it cannot fit even so runs alone (#406's rule). The pre-warm is not
+    /// counted as running there: it stops for the job (`Gate.jobsNeed`).
     pub fn roomFor(a: *Admission, most: u32, out: u32) u32 {
         if (most == 0) return 0;
         a.mu.lockUncancelable(a.io);
@@ -788,7 +884,7 @@ pub const Admission = struct {
             if (decide(a.limits, signal, r, false) != null) break;
         }
         if (n > 0 or out > 0 or a.peers.jobs > 0 or a.pendingCount() > 0) return n;
-        for (a.slots) |s| if (s.waiting or s.running()) return n;
+        for (a.slots) |s| if (!s.warm and (s.waiting or s.running())) return n;
         return 1;
     }
 
@@ -823,6 +919,8 @@ pub const Admission = struct {
     /// stack and `buf` are used, so it can be said while the machine is out of memory. The
     /// machine's files are read here once per line, through the readers the gate uses.
     pub fn heartbeat(a: *Admission, buf: []u8) ?[]const u8 {
+        const prev = a.keepCancel();
+        defer _ = a.io.swapCancelProtection(prev);
         a.mu.lockUncancelable(a.io);
         defer a.mu.unlock(a.io);
         const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
@@ -880,6 +978,8 @@ pub const Admission = struct {
     /// What `sample` does each second; the pool's own sampler (`loop.sampleAndReport`) also says
     /// the health line after it.
     pub fn tick(a: *Admission) void {
+        const prev = a.keepCancel();
+        defer _ = a.io.swapCancelProtection(prev);
         a.samplePeaks();
         a.govern();
         a.syncProtection();
@@ -1364,6 +1464,18 @@ pub const Gate = struct {
             g.forced = h;
             hold = null;
         };
+        // Nor does the pre-warm keep the last runner from asking: it stops for the job the runner
+        // is handed (`jobsNeed`).
+        if (hold) |h| if (!g.warm and a.polling == @intFromBool(g.claimed)) if (a.warmAside(signal)) |w| {
+            defer w.back();
+            const without = a.withHead(a.reserved(now_ms, asking, false), null, now_ms);
+            if (decide(a.limits, w.signal, without, false) == null) {
+                hold = null;
+            } else if (a.idleFor(h, g.claimed, 0)) {
+                g.forced = h;
+                hold = null;
+            }
+        };
         g.holding = hold != null;
         if (g.warm) return hold;
         if (hold == null and !g.claimed) a.polling += 1;
@@ -1463,7 +1575,10 @@ pub const Gate = struct {
                 return .started;
             }
         }
-        if (!a.firstAlone(g.slot, now_ms)) return .{ .wait = h };
+        if (!a.firstAlone(g.slot, now_ms)) {
+            a.heldByWarm(g.slot, est, a.polling, signal, now_ms);
+            return .{ .wait = h };
+        }
         Admission.admit(s, now_ms);
         a.publish();
         g.holding = false;
@@ -1516,7 +1631,48 @@ pub const Gate = struct {
         if (g.claimed) a.polling -= 1;
         g.claimed = false;
         if (!took_job) return;
-        a.slots[g.slot] = .{ .started_ms = std.Io.Clock.awake.now(a.io).toMilliseconds() };
+        a.slots[g.slot] = .{
+            .started_ms = std.Io.Clock.awake.now(a.io).toMilliseconds(),
+            .warm = g.warm,
+        };
+        if (g.warm) a.warm_in_way = false;
+    }
+
+    /// Why jobs need the memory the pre-warm takes.
+    pub const Need = enum {
+        /// One waits at the gate that would have its room without it.
+        room,
+        /// One runs, and the machine or the jobs' shared total is so short of memory that all
+        /// their processes wait for it (`Admission.fullPressure`): the kernel evicts and reads back
+        /// the files they run from, and none gets on. Two Maven builds beside a cold pre-warm at
+        /// the jobs' 2 GB made no progress for 20 minutes at 26 to 45 %, short of what the stall
+        /// check stops a job at (`memory_stall.zig`).
+        pressure,
+    };
+
+    /// For the pre-warm: whether it is to stop now, since jobs need its memory; null for no, or
+    /// when it does not run. The limit is the one no job starts at (`Limits.max_pressure`; 0
+    /// turns the look at pressure off).
+    pub fn jobsNeed(g: *Gate) ?Need {
+        const a = g.pool;
+        const prev = a.keepCancel();
+        defer _ = a.io.swapCancelProtection(prev);
+        a.mu.lockUncancelable(a.io);
+        defer a.mu.unlock(a.io);
+        const s = &a.slots[g.slot];
+        if (!s.running()) return null;
+        if (a.warm_in_way) return .room;
+        if (a.limits.max_pressure == 0 or a.fullPressure() < a.limits.max_pressure * 100) return null;
+        return if (a.jobBeside(s)) .pressure else null;
+    }
+
+    /// For the pre-warm: whether the pool has no job, running, waiting or about to.
+    pub fn noJobs(g: *Gate) bool {
+        const a = g.pool;
+        a.mu.lockUncancelable(a.io);
+        defer a.mu.unlock(a.io);
+        for (a.slots) |*s| if (!s.warm and s.running()) return false;
+        return a.pendingCount() == 0;
     }
 
     /// The runner's job has priority `level` (`priority.zig`), from the policy or its own
@@ -2453,6 +2609,9 @@ fn readBytes(io: std.Io, dir: []const u8, name: []const u8) ?u64 {
 fn readIn(io: std.Io, dir: []const u8, name: []const u8, buf: []u8) ![]u8 {
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir, name });
+    // Every caller takes a failure for "not readable": a cancel is not one (`keepCancel`).
+    const prev = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(prev);
     return std.Io.Dir.cwd().readFile(io, path, buf);
 }
 
@@ -6285,4 +6444,178 @@ test "priority: a job holding a lock another process waits for is not paused, an
     try std.testing.expect(contendedLockHeld(locks, "100\n222\n"));
     try std.testing.expect(!contendedLockHeld(locks, "333\n"));
     try std.testing.expect(!contendedLockHeld("", "222\n"));
+}
+
+/// A pool of two runners whose jobs share 2 GB, with its pre-warm in the last slot, running long
+/// enough to reserve only what it has still to take, at 900 MB of its learned 1000.
+const WarmFixture = struct {
+    f: TotalFixture,
+    slots: [3]Admission.Slot = undefined,
+    pending: [1]Admission.Pending = @splat(.{}),
+    warm: Gate = undefined,
+    runners: [2]Gate = undefined,
+
+    const total_mb = 2048;
+    const seed_build = jobKey("", "", "zig-runner pre-warm");
+    const big = jobKey("o/r", "o/r/.github/workflows/ci.yml", "big");
+
+    fn init(x: *WarmFixture) !void {
+        try x.f.init(&x.slots);
+        const pool = &x.f.pool;
+        pool.pending = &x.pending;
+        pool.total.cap_mb = total_mb;
+        _ = pool.learned.record(seed_build, 1000);
+        _ = pool.learned.record(big, 1200);
+        x.warm = .{ .pool = pool, .slot = 2, .warm = true };
+        for (&x.runners, 0..) |*g, i| g.* = .{ .pool = pool, .slot = i };
+        x.warm.leave(true);
+        x.warm.assigned(seed_build);
+        try x.f.tmp.dir.deleteTree(std.testing.io, "cg/jobs/first");
+        try fakeMemoryCgroup(x.f.tmp.dir, "cg/jobs", total_mb, 900);
+        try fakeMemoryCgroup(x.f.tmp.dir, "cg/jobs/warm", null, 900);
+        var buf: [256]u8 = undefined;
+        _ = x.warm.native(try std.fmt.bufPrint(&buf, "{s}/warm", .{pool.total.dir().?}));
+        pool.slots[2].started_ms -= 2 * ramp_ms;
+    }
+
+    fn pressure(x: *WarmFixture, full: []const u8) !void {
+        var text: [160]u8 = undefined;
+        try x.f.tmp.dir.writeFile(std.testing.io, .{
+            .sub_path = "cg/jobs/memory.pressure",
+            .data = try std.fmt.bufPrint(&text, "some avg10=60.00 avg60=0.00 avg300=0.00 total=1\n" ++
+                "full avg10={s} avg60=0.00 avg300=0.00 total=1\n", .{full}),
+        });
+    }
+
+    fn job(g: *Gate, key: u64) Gate.Start {
+        g.leave(true);
+        g.assigned(key);
+        return g.start();
+    }
+};
+
+test "a job that would have its room without the pre-warm asks it to stop, and starts once it has" {
+    var x: WarmFixture = .{ .f = .{ .tmp = std.testing.tmpDir(.{}) } };
+    defer x.f.tmp.cleanup();
+    try x.init();
+    try std.testing.expect(x.warm.noJobs());
+    try std.testing.expectEqual(@as(?Gate.Need, null), x.warm.jobsNeed());
+    // A small job fits beside it: nothing is asked of it.
+    try std.testing.expectEqual(@as(StartTag, .started), std.meta.activeTag(WarmFixture.job(&x.runners[0], burst_light)));
+    try std.testing.expectEqual(@as(?Gate.Need, null), x.warm.jobsNeed());
+    try std.testing.expect(!x.warm.noJobs());
+    // A big one does not, and would without it.
+    try std.testing.expectEqual(@as(StartTag, .wait), std.meta.activeTag(WarmFixture.job(&x.runners[1], WarmFixture.big)));
+    try std.testing.expectEqual(@as(?Gate.Need, .room), x.warm.jobsNeed());
+    // The pool is as it was: the pre-warm is still counted until it is gone.
+    try std.testing.expect(x.slots[2].running() and x.slots[2].warm);
+    try std.testing.expectEqual(@as(StartTag, .wait), std.meta.activeTag(x.runners[1].start()));
+    x.warm.nativeDone();
+    x.warm.replayed();
+    try std.testing.expectEqual(@as(?Learned.Change, null), x.warm.ended());
+    try fakeMemoryCgroup(x.f.tmp.dir, "cg/jobs", WarmFixture.total_mb, 100);
+    try std.testing.expectEqual(@as(?Gate.Need, null), x.warm.jobsNeed());
+    try std.testing.expectEqual(@as(StartTag, .started), std.meta.activeTag(x.runners[1].start()));
+    // What it was asked is not asked of the next one.
+    x.warm.leave(true);
+    try std.testing.expectEqual(@as(?Gate.Need, null), x.warm.jobsNeed());
+}
+
+test "a job held by another job, not by the pre-warm, does not stop the pre-warm" {
+    var x: WarmFixture = .{ .f = .{ .tmp = std.testing.tmpDir(.{}) } };
+    defer x.f.tmp.cleanup();
+    try x.init();
+    // The big job runs: started as the only one, before the pre-warm took its room.
+    x.runners[0].leave(true);
+    x.runners[0].assigned(WarmFixture.big);
+    x.runners[0].startNow();
+    try std.testing.expectEqual(@as(StartTag, .wait), std.meta.activeTag(WarmFixture.job(&x.runners[1], WarmFixture.big)));
+    try std.testing.expectEqual(@as(?Gate.Need, null), x.warm.jobsNeed());
+}
+
+test "a job offered and held for the pre-warm's room alone asks it to stop" {
+    var x: WarmFixture = .{ .f = .{ .tmp = std.testing.tmpDir(.{}) } };
+    defer x.f.tmp.cleanup();
+    try x.init();
+    const offered: Admission.Offered = .{ .request_id = 7, .key = WarmFixture.big };
+    try std.testing.expect(x.f.pool.offer(offered) == .held);
+    try std.testing.expectEqual(@as(?Gate.Need, .room), x.warm.jobsNeed());
+    x.warm.nativeDone();
+    x.warm.replayed();
+    _ = x.warm.ended();
+    try fakeMemoryCgroup(x.f.tmp.dir, "cg/jobs", WarmFixture.total_mb, 0);
+    try std.testing.expect(x.f.pool.offer(offered) == .admitted);
+    // About to run: the pre-warm does not start again yet.
+    try std.testing.expect(!x.warm.noJobs());
+}
+
+test "a pre-warm that fills the jobs' memory keeps neither the last runner from asking nor a scale set at none" {
+    var x: WarmFixture = .{ .f = .{ .tmp = std.testing.tmpDir(.{}) } };
+    defer x.f.tmp.cleanup();
+    try x.init();
+    try fakeMemoryCgroup(x.f.tmp.dir, "cg/jobs", WarmFixture.total_mb, 2000);
+    try fakeMemoryCgroup(x.f.tmp.dir, "cg/jobs/warm", null, 2000);
+    try std.testing.expectEqual(@as(u32, 1), x.f.pool.roomFor(2, 0));
+    try std.testing.expect(x.runners[0].check() == null);
+    // One asks; the others wait as they do for any job, so another machine may take the next.
+    try std.testing.expect(x.runners[1].check() != null);
+    try std.testing.expect(x.runners[0].check() == null);
+    try std.testing.expectEqual(@as(u32, 1), x.f.pool.polling);
+    try std.testing.expect(x.slots[2].running());
+}
+
+test "a pre-warm stops when a job's steps run beside it and the jobs all wait for memory" {
+    var x: WarmFixture = .{ .f = .{ .tmp = std.testing.tmpDir(.{}) } };
+    defer x.f.tmp.cleanup();
+    try x.init();
+    // Alone, however short of memory: stopping it would help no one.
+    try x.pressure("45.00");
+    try std.testing.expectEqual(@as(?Gate.Need, null), x.warm.jobsNeed());
+    // A job that has no steps yet takes no memory: it may be waiting for what the pre-warm makes.
+    try std.testing.expectEqual(@as(StartTag, .started), std.meta.activeTag(WarmFixture.job(&x.runners[0], burst_light)));
+    try std.testing.expectEqual(@as(?Gate.Need, null), x.warm.jobsNeed());
+    _ = x.runners[0].native(null);
+    try std.testing.expectEqual(@as(?Gate.Need, .pressure), x.warm.jobsNeed());
+    // Some waiting (`some`, 60 %) while others get on is a machine at work.
+    try x.pressure("9.99");
+    try std.testing.expectEqual(@as(?Gate.Need, null), x.warm.jobsNeed());
+    try x.pressure("10.00");
+    x.f.pool.limits.max_pressure = 0;
+    try std.testing.expectEqual(@as(?Gate.Need, null), x.warm.jobsNeed());
+    x.f.pool.limits.max_pressure = 10;
+    _ = x.runners[0].ended();
+    try std.testing.expectEqual(@as(?Gate.Need, null), x.warm.jobsNeed());
+    // Another pool's job on the same parent is one beside it too.
+    try fakeMemoryCgroup(x.f.tmp.dir, "cg/jobs/other", null, 900);
+    try std.testing.expectEqual(@as(?Gate.Need, .pressure), x.warm.jobsNeed());
+}
+
+test "a cancel that comes while the gate reads its files is still there for its caller to see" {
+    var x: WarmFixture = .{ .f = .{ .tmp = std.testing.tmpDir(.{}) } };
+    defer x.f.tmp.cleanup();
+    try x.init();
+    try x.pressure("45.00");
+    const T = struct {
+        /// Whether each of `calls`, begun with a cancel pending, left it pending.
+        fn task(g: *Gate, kept: *[4]bool) void {
+            const io = g.pool.io;
+            io.sleep(.fromSeconds(std.time.s_per_day), .awake) catch {};
+            for (kept, 0..) |*k, i| {
+                io.recancel();
+                var buf: [1024]u8 = undefined;
+                switch (i) {
+                    0 => _ = g.jobsNeed(),
+                    1 => g.pool.tick(),
+                    2 => _ = g.pool.heartbeat(&buf),
+                    else => _ = g.pool.roomFor(1, 0),
+                }
+                k.* = if (io.checkCancel()) |_| false else |_| true;
+            }
+        }
+    };
+    var kept: [4]bool = @splat(false);
+    x.f.pool.health_interval_ms = 1;
+    var f = try std.testing.io.concurrent(T.task, .{ &x.warm, &kept });
+    f.cancel(std.testing.io);
+    try std.testing.expectEqual([4]bool{ true, true, true, true }, kept);
 }

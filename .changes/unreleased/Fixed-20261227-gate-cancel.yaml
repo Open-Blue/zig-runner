@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'A runner that stops no longer hangs now and then until it is killed. The task that samples memory each second could miss that it was to end, when that came while it read a file.'
+time: 2026-12-27T20:40:00.000000-05:00

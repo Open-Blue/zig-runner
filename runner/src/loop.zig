@@ -643,6 +643,11 @@ fn runnerNameBuf(buf: []u8, c: Runner) ![]const u8 {
 /// It runs in a job directory and cgroup of its own, through the memory gate as a job of its own,
 /// in the pool's extra slot, and a job that comes while it runs waits on the store's locks for the
 /// piece being made, as two jobs always did, instead of making it too.
+///
+/// It never keeps a job from memory: it saves the jobs time and no job needs it, so it stops at
+/// once when one would have its room without it, or when the jobs' steps beside it are short of
+/// memory (`admission.Gate.jobsNeed`), and starts again once the pool has been without a job for a
+/// while (`again_ms`). What it had made whole by then (the image, the provisioning, a seed) stays.
 pub const Warmer = struct {
     c: Runner,
     /// Backs the warm.
@@ -666,6 +671,19 @@ pub const Warmer = struct {
     seed_builds: job_steps.Backend.SeedBuilds,
     /// How often `run` looks at `seed_builds`.
     seed_poll_ms: i64 = 1000,
+    /// How often a warm under way looks whether jobs need its memory (`giveWay`).
+    give_way_ms: i64 = 1000,
+    /// The warm that gave way to jobs, to be made again, and how long the pool is to have had no
+    /// job first: not in the moment between two jobs, which it would only have to give way to again.
+    again: ?Which = null,
+    again_ms: i64 = 30 * std.time.ms_per_s,
+    /// Since when the pool has had no job, as `quiet` sees it.
+    quiet_since_ms: ?i64 = null,
+    /// `stop` was called: `cancel` stays requested, also past a warm that gave way.
+    stopped: std.atomic.Value(bool) = .init(false),
+
+    /// Every seed the runner knows, or only those jobs found missing.
+    const Which = enum { all, wanted };
 
     const Calls = struct {
         warm_native: *const @TypeOf(job_steps.warmNative) = job_steps.warmNative,
@@ -756,7 +774,7 @@ pub const Warmer = struct {
         // then be said as a warm that ended, and the runners as about to register.
         if (stopRequested()) outcome = "stopped";
         // Only a stop of the whole pool keeps the cancel; one made here was for the native warm.
-        if (!std.mem.eql(u8, outcome, "stopped")) w.cancel = .{};
+        if (!std.mem.eql(u8, outcome, "stopped")) w.resetCancel();
         w.listenSoon(t0, outcome);
     }
 
@@ -782,6 +800,7 @@ pub const Warmer = struct {
 
     /// Ends a warm under way, waiting for it, and frees what it used.
     pub fn stop(w: *Warmer) void {
+        w.stopped.store(true, .release);
         w.cancel.request(job_steps.deadlineNow(w.c.io));
         if (w.future) |*f| f.cancel(w.c.io);
         w.seed_builds.deinit();
@@ -794,8 +813,45 @@ pub const Warmer = struct {
         w.run();
         while (!w.stopping()) {
             w.c.io.sleep(.fromMilliseconds(w.seed_poll_ms), .awake) catch return;
-            w.wanted();
+            w.look();
         }
+    }
+
+    /// One look for something to make: the warm that gave way, once the pool is quiet, or else what
+    /// jobs want.
+    fn look(w: *Warmer) void {
+        const which = w.again orelse return w.wanted();
+        if (w.quiet() and !w.stopping()) w.onceNative(which);
+    }
+
+    /// Whether the pool has had no job for `again_ms`.
+    fn quiet(w: *Warmer) bool {
+        if (!w.gate.noJobs()) {
+            w.quiet_since_ms = null;
+            return false;
+        }
+        const now_ms = std.Io.Clock.awake.now(w.c.io).toMilliseconds();
+        const since_ms = w.quiet_since_ms orelse now_ms;
+        w.quiet_since_ms = since_ms;
+        return now_ms - since_ms >= w.again_ms;
+    }
+
+    /// Beside a warm: stops it when jobs need its memory, and says why in `gave_way`.
+    fn giveWay(w: *Warmer, gave_way: *?admission.Gate.Need) void {
+        while (true) {
+            w.c.io.sleep(.fromMilliseconds(w.give_way_ms), .awake) catch return;
+            gave_way.* = w.gate.jobsNeed() orelse continue;
+            return w.cancel.request(job_steps.deadlineNow(w.c.io));
+        }
+    }
+
+    /// The cancel of one warm is over; one of `stop` or of the whole runner is not.
+    fn resetCancel(w: *Warmer) void {
+        w.cancel.requested.store(false, .release);
+        w.cancel.hard_deadline_ms.store(0, .release);
+        w.cancel.why.store(.none, .release);
+        // After the reset: a stop that comes between the two is not lost.
+        if (w.stopped.load(.acquire) or stopRequested()) w.cancel.request(job_steps.deadlineNow(w.c.io));
     }
 
     fn run(w: *Warmer) void {
@@ -813,7 +869,8 @@ pub const Warmer = struct {
 
     /// The native store's warm (`job_steps.warmNative`), said in one line: with every seed the
     /// runner knows (`all`), or only those jobs found missing (`wanted`).
-    fn onceNative(w: *Warmer, which: enum { all, wanted }) void {
+    fn onceNative(w: *Warmer, which: Which) void {
+        w.again = null;
         _ = w.arena.reset(.retain_capacity);
         const arena = w.arena.allocator();
         const cfg = w.c.cfg;
@@ -823,6 +880,12 @@ pub const Warmer = struct {
         };
         w.admitted = false;
         var msg: []const u8 = "";
+        var gave_way: ?admission.Gate.Need = null;
+        // Without a task to look from, it runs to its end.
+        var giving_way: ?std.Io.Future(void) = if (w.memory != null)
+            w.c.io.concurrent(giveWay, .{ w, &gave_way }) catch null
+        else
+            null;
         const result = w.calls.warm_native(arena, w.c.io, .{
             .image = cfg.image,
             .gpa = w.c.gpa,
@@ -833,14 +896,32 @@ pub const Warmer = struct {
             .cancel = &w.cancel,
             .native = w.native,
         }, .{ .ptr = w, .readyFn = ready }, &msg);
+        if (giving_way) |*f| f.cancel(w.c.io);
         const ms = std.Io.Clock.awake.now(w.c.io).toMilliseconds() - w.admitted_ms;
-        // A warm that found it all made takes no memory worth learning (`cached_ms`).
-        if (w.admitted and w.memory != null and ms < cached_ms) w.gate.replayed();
+        // A warm that found it all made takes no memory worth learning (`cached_ms`), and one cut
+        // short had not taken all it does.
+        if (w.admitted and w.memory != null and (ms < cached_ms or gave_way != null)) w.gate.replayed();
         if (w.admitted) if (w.memory != null) if (w.gate.ended()) |learned| sayUnallocated(
             w.c,
             "the native pre-warm took {f} of memory at most; reserving {f} for it",
             .{ admission.gb(learned.seen_mb), admission.gb(learned.estimate_mb) },
         );
+        if (gave_way) |need| {
+            w.again = which;
+            w.quiet_since_ms = null;
+            if (which == .wanted) for (zig_seeds) |zs| w.seed_builds.want(zs);
+            w.resetCancel();
+            if (w.stopping()) return;
+            return sayUnallocated(w.c, "pre-warm stopped after {d} s: {s}; it goes on once the pool has " ++
+                "had no job for {d} s", .{
+                @divTrunc(ms, std.time.ms_per_s),
+                switch (need) {
+                    .room => "a job waits for the memory it takes",
+                    .pressure => "the jobs beside it are short of memory",
+                },
+                @divTrunc(w.again_ms, std.time.ms_per_s),
+            });
+        }
         const warmed = result catch |e| {
             if (e == error.Cancelled or w.cancel.requested.load(.acquire)) return;
             sayUnallocated(w.c, "pre-warm failed ({s}): {s}; the first job makes what it needs", .{
@@ -2801,6 +2882,8 @@ const FakeNative = struct {
     /// It runs until `released` or a cancel, as a warm that takes minutes does.
     var block = false;
     var released: std.atomic.Value(bool) = .init(false);
+    /// It is past the gate, and runs so.
+    var building: std.atomic.Value(bool) = .init(false);
 
     fn warm(_: Allocator, io: std.Io, o: job_steps.Options, ready: job_steps.Ready, msg: *[]const u8) anyerror!job_steps.Backend.Warmed {
         _ = calls.fetchAdd(1, .acq_rel);
@@ -2808,6 +2891,8 @@ const FakeNative = struct {
         if (!ready.readyFn(ready.ptr)) return error.Cancelled;
         const w: *Warmer = @ptrCast(@alignCast(ready.ptr));
         w.admitted_ms -= took_ms;
+        building.store(true, .release);
+        defer building.store(false, .release);
         while (block and !released.load(.acquire)) {
             if (o.cancel.?.requested.load(.acquire)) return error.Cancelled;
             io.sleep(.fromMilliseconds(5), .awake) catch return error.Cancelled;
@@ -2998,6 +3083,82 @@ test "a pre-warm that found everything in the store is not learned from: the col
     w.onceNative(.all);
     w.onceNative(.all);
     try std.testing.expectEqual(@as(?u32, 256), FakeNative.during.?.est_mb);
+}
+
+test "the pre-warm gives way to a job that needs its memory, and goes on once the pool has no job" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var out_buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
+    var cfg: Config = .{
+        .gh_token = "",
+        .scope = undefined,
+        .trusted_refs = "refs/heads/main",
+        .native_store = "/nonexistent/native",
+    };
+    const c = testRunner(arena, &log, &out, &cfg);
+    // 2 GB for jobs: the warm's 1000 MB and the job's 1500 do not fit beside each other.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "meminfo", .data = "MemAvailable: 2048000 kB\n" });
+    var slots: [2]admission.Admission.Slot = undefined;
+    var memory: admission.Admission = .init(io, .{ .margin_percent = 0, .min_available_mb = 0 }, &slots);
+    memory.paths = .{
+        .meminfo = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/meminfo", .{tmp.sub_path}),
+        .pressure = "/nonexistent",
+    };
+    const warm_key = admission.jobKey("", "", Warmer.job_name);
+    memory.learnForTest(warm_key, 1000);
+    memory.learnForTest(1, 1500);
+    const w = (try Warmer.init(c, &memory, 1)).?;
+    defer w.arena.deinit();
+    defer w.seed_builds.deinit();
+    w.give_way_ms = 2;
+    w.again_ms = 0;
+    w.calls.warm_native = FakeNative.warm;
+    FakeNative.calls.store(0, .release);
+    FakeNative.memory = &memory;
+    FakeNative.failure = null;
+    FakeNative.stopped_during = false;
+    FakeNative.released.store(false, .release);
+    FakeNative.block = true;
+    defer FakeNative.block = false;
+    var job: admission.Gate = .{ .pool = &memory, .slot = 0 };
+
+    // The build of a seed a job wanted, which would go on for ever; a job comes.
+    w.seed_builds.want(.{ .version = "0.18.0-dev.1", .sha256 = "11" });
+    const t = try std.Thread.spawn(.{}, Warmer.look, .{w});
+    while (!FakeNative.building.load(.acquire)) try io.sleep(.fromMilliseconds(2), .awake);
+    job.leave(true);
+    job.assigned(1);
+    try std.testing.expect(job.start() == .wait);
+    t.join();
+    // The warm is gone, and the job has its room.
+    try std.testing.expect(job.start() == .started);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "a job waits for the memory it takes; " ++
+        "it goes on once the pool has had no job for 0 s") != null);
+    // Cut short, it teaches nothing, and the stop is not a stop of the pool.
+    try std.testing.expectEqual(@as(u32, 1000), memory.estimate(warm_key));
+    try std.testing.expect(!w.stopping());
+
+    // Not made again beside the job, but for it to be over; then the same seed is.
+    FakeNative.block = false;
+    w.look();
+    try std.testing.expectEqual(@as(u32, 1), FakeNative.calls.load(.acquire));
+    _ = job.ended();
+    w.look();
+    try std.testing.expectEqual(@as(u32, 2), FakeNative.calls.load(.acquire));
+    try std.testing.expectEqualStrings("0.18.0-dev.1", FakeNative.opts.zig_seeds[0].version);
+    w.look();
+    try std.testing.expectEqual(@as(u32, 2), FakeNative.calls.load(.acquire));
+
+    // A stop of the pool is not lost when a warm that gave way resets its own.
+    w.stopped.store(true, .release);
+    w.resetCancel();
+    try std.testing.expect(w.stopping());
 }
 
 fn releaseAfter(io: std.Io, ms: i64) void {

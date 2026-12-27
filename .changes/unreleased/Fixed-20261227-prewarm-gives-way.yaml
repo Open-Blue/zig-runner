@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'The pre-warm no longer keeps a job from memory. It stops when a job waits for room that it takes, or when jobs running beside it are short of memory, and goes on once the pool has had no job for 30 seconds; the log says so. Before, the first jobs after a start on a small machine could wait for the pre-warm to end, or slow to a crawl beside it. A runner whose memory the pre-warm fills also asks for a job again, where it had waited.'
+time: 2026-12-27T13:50:00.000000-05:00
