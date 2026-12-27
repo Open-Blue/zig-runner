@@ -80,6 +80,31 @@ GitHub's scale-set listener does (docs/OPERATIONS.md, "Choosing jobs on Forgejo"
 Gitea is refused the setting (its API has no `FetchSingleTask`), as is a scope that isn't one of
 the four or a missing token.
 
+#### Several machines picking from one instance
+
+Machines that each pick from the same instance take jobs as idle threads steal work, with no
+dispatcher: the take by handle is a claim in Forgejo's database, so of two machines reaching for
+one job one gets it and the other looks again. `RUNNER_CLUSTER_PEERS` tells each machine about
+the others, so they reach for one job less often and a job tends to go where its caches are warm:
+
+- `RUNNER_CLUSTER_PEERS=kingfisher:12000,cowbird:6000,razorbill` names every machine, the same
+  list on each, with the most memory one job could have there (MB: its memory less
+  `RUNNER_MIN_MEM_AVAILABLE_MB`; no size for any job). `RUNNER_CLUSTER_NAME` is this machine's
+  name in it (`RUNNER_NAME_PREFIX` when not set). It needs `RUNNER_FORGEJO_JOB_PICK`.
+- Each machine offers the jobs to the gate in its own order, by a hash of the job and its name, so
+  two machines with room usually take different jobs. A job that has waited
+  `RUNNER_PRIORITY_AGE_SECS` comes first everywhere, oldest first.
+- A job none of whose name has run on this machine (the gate has learned nothing of it) is left
+  `RUNNER_CLUSTER_COLD_DELAY` seconds (10; at most `RUNNER_PRIORITY_AGE_SECS`; 0 for none) for a
+  machine where it has run, whose step cache, volumes and layers are likely warm. The delay is
+  counted from when this machine first saw the job waiting, and is a cost when no warm machine is
+  awake.
+- Of the machines big enough for a job held past `RUNNER_PRIORITY_AGE_SECS`, one keeps room for it
+  (the same hash, worked out alike on each), and the others go on taking lighter jobs. If that one
+  is asleep or gone, every machine keeps room from twice the age.
+- The log's `picked job` line says `warm=1` or `warm=0` and how long the job had been seen
+  waiting (`seen_ms`), and `was taken by another runner before this one` counts the races.
+
 A job's steps reach the instance, if it is on the host's loopback, LAN or tailnet, through an
 address the runner opens for them (`gitea/reach.zig`), so `github.server_url` works from a step.
 

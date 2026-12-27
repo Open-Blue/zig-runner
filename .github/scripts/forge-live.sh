@@ -22,6 +22,9 @@
 #              (getIDToken), its claims checked
 #   pick       Forgejo 15 and later only: the runner again with RUNNER_FORGEJO_JOB_PICK=user and a
 #              read-only API token; a job must be taken by its handle (the runner's log says so)
+#   cluster    with pick, a second runner of its own (its state, store and name) beside it, the two
+#              as a cluster (RUNNER_CLUSTER_PEERS): the burst again, which both pick from, each
+#              saying it is one of two; how many each took and the races lost are printed
 #   lost       Forgejo 15 and later only: the runner again, through a proxy that loses the first
 #              answer with a task (forge-live-proxy.py); the fetch after it, with the same request
 #              key, must be answered that task, and the run must end `success`
@@ -237,9 +240,20 @@ export RUNNER_NATIVE_CGROUP=/sys/fs/cgroup/zr.slice RUNNER_HEALTH_IDLE_INTERVAL=
 /live/runner || echo "forge-live: the runner exited $?"
 # The job pick's check: forge-live.sh leaves /out/pick-on and stops the runner, which starts again,
 # registered as before, choosing its jobs by their handles (RUNNER_FORGEJO_JOB_PICK).
+# With it a second machine, as a runner of its own (its state, store and name), picking from the
+# same instance: the two know of each other (RUNNER_CLUSTER_PEERS), and the pick checks after
+# the burst run again on both.
 if [ -f /out/pick-on ]; then
-	RUNNER_FORGEJO_JOB_PICK=user RUNNER_FORGEJO_PEEK_TOKEN="$(</live/peek-token)" RUNNER_COUNT=1 \
-		/live/runner >>/out/runner-pick.log 2>&1 || echo "forge-live: the picking runner exited $?" >>/out/runner-pick.log
+	export RUNNER_FORGEJO_JOB_PICK=user RUNNER_FORGEJO_PEEK_TOKEN="$(</live/peek-token)" RUNNER_COUNT=1
+	export RUNNER_CLUSTER_PEERS=live,peer RUNNER_CLUSTER_COLD_DELAY=2
+	mkdir -p /store/state-peer /store/native-peer
+	RUNNER_STATE_DIR=/store/state-peer RUNNER_NATIVE_STORE=/store/native-peer RUNNER_NAME_PREFIX=peer \
+		/live/runner >>/out/runner-peer.log 2>&1 &
+	peer=$!
+	/live/runner >>/out/runner-pick.log 2>&1 || echo "forge-live: the picking runner exited $?" >>/out/runner-pick.log
+	kill -TERM "$peer" 2>/dev/null || true
+	wait "$peer" || true
+	unset RUNNER_CLUSTER_PEERS RUNNER_CLUSTER_COLD_DELAY RUNNER_FORGEJO_JOB_PICK RUNNER_FORGEJO_PEEK_TOKEN
 fi
 # The lost-answer check: forge-live.sh leaves the proxy's address in /out/lost-url and stops the
 # runner, which starts again through the proxy, as a runner of its own (one, its own state).
@@ -352,7 +366,28 @@ IN
 			echo "forge-live: $forge pick: looking at the waiting jobs failed" >&2
 			failed=1
 		fi
-		grep -aE "forgejo job pick|picked job|forgejo_job_pick" "$out/runner-pick.log" 2>/dev/null || true
+		# Both machines, as a cluster: the burst's three jobs, each taken by its handle by one of
+		# them. Which takes how many is the instance's timing, so it is said, not checked.
+		for _ in $(seq 60); do
+			grep -aq "registered runner\|registered earlier" "$out/runner-peer.log" 2>/dev/null && break
+			sleep 1
+		done
+		run_one cluster success "$(latest)" dispatch burst
+		for l in pick peer; do
+			if ! grep -aq "forgejo job pick: one of 2 machines" "$out/runner-$l.log" 2>/dev/null; then
+				echo "forge-live: $forge cluster: the $l runner did not pick as one of two machines" >&2
+				failed=1
+			fi
+			if grep -aq "kind=forgejo_job_pick_failed" "$out/runner-$l.log" 2>/dev/null; then
+				echo "forge-live: $forge cluster: the $l runner's look at the waiting jobs failed" >&2
+				failed=1
+			fi
+		done
+		takes=$(cat "$out/runner-pick.log" "$out/runner-peer.log" 2>/dev/null | grep -acE "picked job '[^']+' \(job [0-9]+\) by its handle" || true)
+		raced=$(cat "$out/runner-pick.log" "$out/runner-peer.log" 2>/dev/null | grep -ac "was taken by another runner before this one" || true)
+		echo "forge-live: $forge cluster: $takes job(s) taken by their handles, $raced race(s) lost;" \
+			"live: $(grep -ac "picked job" "$out/runner-pick.log" || true), peer: $(grep -ac "picked job" "$out/runner-peer.log" || true)"
+		grep -aE "forgejo job pick|picked job|forgejo_job_pick|taken by another runner" "$out/runner-pick.log" "$out/runner-peer.log" 2>/dev/null || true
 		# The proxy runs here, on the address the runner's container (the host's network) dials.
 		lost_port=$((port + 1))
 		python3 -I "$script_dir/forge-live-proxy.py" "$host" "$lost_port" "$host" "$port" "$out/proxy.log" &
