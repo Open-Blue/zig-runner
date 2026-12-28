@@ -419,9 +419,11 @@ with buildx's `docker` driver and with its `docker-container` driver (`setup-bui
 default), whose builder container the runner's own BuildKit stands in for, running none. A job that uses the API logs one
 `info: kind=native_docker_api job=.. connections=.. requests=.. unsupported=.. refused=..
 timeouts=.. busy=..` line when it ends. Each job's API answers at most 100 requests a second (429 past that), and a step that makes any
-request beyond `/_ping`, `/version` and `/info` is not stored for replay in the step cache. A job container whose
-`volumes:` are at or around `/var/run/docker.sock` gets no API, and says so in "Set up job". The
-later stages (`push`, compose and BuildKit) are planned in the same document.
+request beyond `/_ping`, `/version` and `/info` is not stored for replay in the step cache. A step
+whose script runs `docker` runs every time and has the run's real event file, which buildx reads. A
+script in a file that builds with a `docker-container` builder needs `GITHUB_EVENT_PATH` named in the step. A job container whose
+`volumes:` are at or around `/var/run/docker.sock` gets no API, and says so in "Set up job". What is not
+served yet is in the same document.
 
 ### Which Ubuntu a job runs on
 

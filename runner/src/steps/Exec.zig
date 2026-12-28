@@ -35,6 +35,7 @@ const holdsSecret = @import("../steps.zig").holdsSecret;
 const envContext = @import("../steps.zig").envContext;
 const firstLine = @import("../steps.zig").firstLine;
 const readsRunSpecific = @import("../steps.zig").readsRunSpecific;
+const runsDocker = @import("../steps.zig").runsDocker;
 const bun_load_errors = @import("../steps.zig").bun_load_errors;
 const default_image = @import("../steps.zig").default_image;
 const Backend = @import("../native/Backend.zig");
@@ -357,6 +358,8 @@ pub fn resolveRunStep(
             "it can request OIDC tokens (id-token: write)"
         else if (readsRunSpecific(resolved.run.script))
             "it reads run- or commit-specific values"
+        else if (runsDocker(resolved.run.script))
+            "it runs docker, which reads the run's event"
         else
             rerun;
         if (reason) |r| resolved.run.always_run = try std.fmt.allocPrint(

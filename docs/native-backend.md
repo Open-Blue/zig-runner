@@ -293,7 +293,7 @@ for amd64 and arm64:
 |---|---|---|---|---|
 | Node.js (`node`, `npm`, `npx`, `corepack`) | 22.23.5 | 24.24.0 | nodejs.org tarball (SHASUMS256.txt, signed by a release key) | /usr/local |
 | Yarn 1 (`yarn`, `yarnpkg`) | 1.22.22 | 1.22.22 | registry.npmjs.org tarball (the registry's sha512) | /usr/local/lib/node_modules/yarn |
-| Maven (`mvn`) | 3.10.2 | 3.9.15 | archive.apache.org (signed, Maven's KEYS) | /usr/share/apache-maven-<version> |
+| Maven (`mvn`) | 3.10.2 | 3.9.15 | Maven Central (signed, Maven's KEYS) | /usr/share/apache-maven-<version> |
 | Docker CLI (`docker`) | 28.0.4 | 29.4.2 | download.docker.com `docker-ce-cli` for the release (signed InRelease) | /usr/bin |
 | Docker Buildx | 0.39.1 | 0.39.1 | download.docker.com `docker-buildx-plugin` | /usr/libexec/docker/cli-plugins |
 | Docker Compose | 2.38.2 | 5.1.3 | download.docker.com `docker-compose-plugin` | /usr/libexec/docker/cli-plugins |

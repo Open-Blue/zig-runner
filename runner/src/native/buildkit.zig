@@ -1346,7 +1346,7 @@ fn parseSolve(a: Allocator, req: []const u8, b: *Build, why: *[]const u8) !void 
             if (std.mem.eql(u8, at.key, "name")) {
                 var it = std.mem.splitScalar(u8, at.value, ',');
                 while (it.next()) |n| if (std.mem.trim(u8, n, " ").len > 0) try names.append(a, std.mem.trim(u8, n, " "));
-            } else if (std.mem.eql(u8, at.key, "push") and !layout) {
+            } else if (std.mem.eql(u8, at.key, "push") and (!layout or std.mem.eql(u8, at.value, "false"))) {
                 b.push = std.mem.eql(u8, at.value, "true") or std.mem.eql(u8, at.value, "1");
                 if (!b.push and !std.mem.eql(u8, at.value, "false") and !std.mem.eql(u8, at.value, "0"))
                     return refuse(why, "an output's push that is neither true nor false");
@@ -1357,6 +1357,11 @@ fn parseSolve(a: Allocator, req: []const u8, b: *Build, why: *[]const u8) !void 
                 // `false` of a push (with --push or type=registry), to save the unpacking: the
                 // docker driver's image is still the job's, as the daemon's image store keeps
                 // it, and the image exporter's is kept nowhere but the registry here.
+            } else if (std.mem.eql(u8, at.key, "load") and
+                (std.mem.eql(u8, at.value, "true") or std.mem.eql(u8, at.value, "false")))
+            {
+                // Compose 2's, for every image it builds, which BuildKit's exporters never read:
+                // the image is the job's (the docker driver's), or the client loads the layout.
             } else if (std.mem.eql(u8, at.key, "prefer-image-digest")) {
                 // buildx's own, which BuildKit's exporters never read: buildx sets it when the
                 // daemon stores images the containerd way (`docker load` of a layout, from 0.30;
@@ -3868,8 +3873,9 @@ test "buildkit: buildx's build through the gateway: the session's files, the ima
         .{ "image-resolve-mode", "local" },
         .{ "attest:provenance", "mode=min,inline-only=true,builder-id=https://example.com/run/1" },
     };
-    // buildx 0.36 and later ask for the image's digest over its config's, for that label.
-    const built = try runBuild(s, &cli, a, "ref-load", &attrs, &.{ .{ "name", "app:v1" }, .{ "prefer-image-digest", "true" } });
+    // buildx 0.36 and later ask for the image's digest over its config's, for that label, and
+    // Compose 2.38 says `load=true,push=false` of every image it builds.
+    const built = try runBuild(s, &cli, a, "ref-load", &attrs, &.{ .{ "name", "app:v1" }, .{ "prefer-image-digest", "true" }, .{ "load", "true" }, .{ "push", "false" } });
     try testing.expectEqual(h2.Status.ok, built.solved.status);
     // A status asked for once the Solve has answered (the client's call slower than the build)
     // is what the build said, and ends (#889).
@@ -4575,9 +4581,10 @@ test "buildkit: --load on the docker-container driver: the oci exporter's tar se
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // As buildx 0.30 asks it (captured): the provenance only for an image kept or pushed.
+    // As buildx 0.30 asks it (captured): the provenance only for an image kept or pushed. The last
+    // two are what Compose 2.38 adds.
     const attrs = [_][2][]const u8{ .{ "filename", "Dockerfile" }, .{ "attest:provenance", "mode=min,inline-only=true" } };
-    const built = try runBuild(s, &cli, a, "ref-load", &attrs, &.{ .{ "@type", "oci" }, .{ "prefer-image-digest", "true" }, .{ "name", "capd:1" } });
+    const built = try runBuild(s, &cli, a, "ref-load", &attrs, &.{ .{ "@type", "oci" }, .{ "prefer-image-digest", "true" }, .{ "name", "capd:1" }, .{ "load", "true" }, .{ "push", "false" } });
     try testing.expectEqual(h2.Status.ok, built.solved.status);
     const digest = (try mapGet(a, built.solved.messages[0], 1, "containerimage.digest")).?;
     try testing.expectEqualStrings("docker.io/library/capd:1", (try mapGet(a, built.solved.messages[0], 1, "image.name")).?);
@@ -4698,6 +4705,7 @@ test "buildkit: what is not served is refused by name at once, and an unknown me
         .{ .attrs = &.{}, .exporter = &.{ .{ "@type", "image" }, .{ "name", "app:1" } }, .want = "the image exporter without a push" },
         .{ .attrs = &.{}, .exporter = &.{ .{ "@type", "oci" }, .{ "push", "true" } }, .want = "the output's option push" },
         .{ .attrs = &.{}, .exporter = &.{ .{ "name", "app:1" }, .{ "unpack", "maybe" } }, .want = "the output's option unpack" },
+        .{ .attrs = &.{}, .exporter = &.{ .{ "name", "app:1" }, .{ "load", "maybe" } }, .want = "the output's option load" },
         .{ .attrs = &.{.{ "attest:provenance", "mode=min" }}, .exporter = &.{.{ "@type", "oci" }}, .want = "a provenance attestation in an OCI layout" },
     };
     for (cases, 0..) |c, i| {

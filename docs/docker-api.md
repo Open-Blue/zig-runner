@@ -762,7 +762,8 @@ session without its uuid header gets a 400.
   `unpack` (`false`, which buildx 0.31 and later ask of a push, saves nothing here: the image is
   the job's either way) and `prefer-image-digest` (buildx's own, from 0.36 for this exporter: it
   then drops `containerimage.config.digest` from what it writes, and names the image by
-  `containerimage.digest`, which is its ID here, or what a push sent). A push goes through stage
+  `containerimage.digest`, which is its ID here, or what a push sent), and `load` (Compose 2's, for
+  every image it builds: it is loaded either way). A push goes through stage
   3's client with the session's `Auth/Credentials`. The answer has `containerimage.digest`,
   `containerimage.config.digest`, `image.name` and, for a push, `containerimage.descriptor`: what
   buildx writes to `--iidfile` and `--metadata-file`.
