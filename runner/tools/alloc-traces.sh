@@ -7,7 +7,8 @@
 # env and output lines. The runner's own CPU is what a cgroup of its own used (cpu.stat), its
 # steps' being in their jobs' cgroups; the process tree's (bash's `time`) is the job's. The store is
 # /var/tmp/zr-alloc-traces-store, apart from a runner's own; Zig is downloaded from ziglang.org
-# into the tool cache once, checked against install-zig.sh's checksum.
+# into the tool cache once, checked against install-zig.sh's checksum. Run by hand, before a change
+# to how the stacks are kept.
 #
 #   sudo tools/alloc-traces.sh BINARY OUT_DIR [ROUNDS]
 #   sudo tools/alloc-traces.sh ./zig-runner-linux-aarch64 /var/tmp/alloc-traces 6

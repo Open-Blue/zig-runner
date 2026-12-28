@@ -299,7 +299,8 @@ tag's image from its release's binaries, after approval in the `prod` environmen
 
 Releases are cut by hand, as in actions/runner:
 
-1. On a `release/vX.Y.Z` branch from `main`: `changie batch auto && changie merge` (the version is
+1. Look for what can go first (CONTRIBUTING.md, "Before a release"). Then, on a `release/vX.Y.Z`
+   branch from `main`: `changie batch auto && changie merge` (the version is
    the one `changie next auto` prints, from the kinds of the unreleased entries), and set
    `.version` in `runner/build.zig.zon` to it. Open the pull request; it merges like any other.
    `.github/scripts/install-changie.sh` fetches the pinned changie into

@@ -5,7 +5,8 @@
 # (CARGO_PROFILE_RELEASE_OPT_LEVEL=3), `--features X`, and RUSTFLAGS_EXTRA=FLAG for one more rustc
 # flag (no spaces). The first variant is the baseline the others are compared with, and its binary
 # is also the server, so that only the client's build differs. Built as build-zr-net.sh builds the
-# library: the pinned Rust, `zig cc`, the musl target, the release profile.
+# library: the pinned Rust, `zig cc`, the musl target, the release profile. Run by hand, before a
+# change to how the library is built.
 #
 #   tools/netbench.sh ROUNDS RUNS VARIANT...
 #   tools/netbench.sh 5 8 s= o3=CARGO_PROFILE_RELEASE_OPT_LEVEL=3

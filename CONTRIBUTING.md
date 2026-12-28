@@ -198,6 +198,28 @@ A fix comes with a test that fails before it and passes after, and new functiona
 what it does. A change users can see adds a changelog entry, a refactor that changes behavior
 included; a change only to docs, tests or CI adds none, and its pull request says so.
 
+### Keeping it small
+
+Most of the code here is written quickly, and what is never removed is what makes a repository hard
+to read. So:
+
+- **Replacing means deleting.** A change that replaces something removes the old version in the same
+  pull request, or names the release that will.
+- **A new setting says why a good default is not enough**, in the pull request and where
+  `deploy/runner.env.example` describes it: which users need different values, and why the runner
+  cannot work it out for itself.
+- **Experiments end.** Anything marked experimental names an open issue that says what decides
+  whether it is kept or removed, and by which release. Today: the scale-set listener (#941) and the
+  job-priority policy file (#983).
+- **Private by default.** A declaration is `pub` when another file uses it, not before.
+- **A tool earns its place.** A script that answered one question once stays out of the repository;
+  the answer goes in the docs or the pull request. One that is kept says who runs it: CI, a hook, or
+  a person, by hand.
+
+Each pull request's "Changes" job shows how many lines it adds and removes, separately for the
+runner's code, tests, tooling and docs (`.github/scripts/growth.sh BASE` prints the same). It is for
+information: nothing fails on it, since a limit would reward cramped code and missing tests.
+
 ## Versioning
 
 Releases follow [semantic versioning](https://semver.org/) and are cut by hand ([docs/CI.md](docs/CI.md),
@@ -217,6 +239,18 @@ So file a change as Changed or Removed only when it breaks something a user reli
 Run the end-to-end suite against a pool built from `main` (`.github/scripts/e2e.sh check <its
 label>`, docs/CI.md, "End to end"): CI tests the runner on hosted runners, and a release is the
 first time many machines run it.
+
+Then look for what can go, in a pull request of its own before the release's:
+
+- **What has each check found?** For each tool, nightly check and hook: has it found anything since
+  it was added, and does something else cover it? One that has found nothing and is covered goes.
+  Checks for failures that are rare but serious, such as the store's crash recovery, stay whatever
+  they have found. Tests are never removed to lower the line count.
+- **Scripts nothing runs.** Every script under `.github/scripts/` and `runner/tools/` is run by CI, a
+  hook or another script, or says that it is run by hand and which page describes it. Remove the
+  others.
+- **Vendored code and dependencies.** Only what the runner uses, and one version of each.
+- **Experiments whose release this is.** Keep or remove each one, as its issue says.
 
 ## Changelog
 
