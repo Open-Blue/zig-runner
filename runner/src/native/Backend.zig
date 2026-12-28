@@ -12443,7 +12443,14 @@ test "an image's USER: by name, by uid, with a group, and what a rootless runner
     try std.testing.expectEqual([2]u32{ 0, 0 }, try b.imageUser("0"));
 }
 
-test "the default image pulled and provisioned natively, then a job in it (ZIG_RUNNER_TEST_PULL=1; needs the network)" {
+test "the default image pulled, ready made and provisioned natively, then a job in it (ZIG_RUNNER_TEST_PULL=1; needs the network)" {
+    try defaultImageJob(true);
+    try defaultImageJob(false);
+}
+
+/// One job in the default image on an empty store: from the pinned, provisioned image (`ready`), or
+/// the base image provisioned here.
+fn defaultImageJob(ready: bool) !void {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -12454,6 +12461,7 @@ test "the default image pulled and provisioned natively, then a job in it (ZIG_R
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg = try testConfig(arena, &tmp);
+    cfg.provisioned_image = ready;
     // No operator rootfs, nor the tests' binds: the image as pulled, provisioned.
     cfg.rootfs = "";
     cfg.binds = &.{};
@@ -12499,7 +12507,7 @@ test "the default image pulled and provisioned natively, then a job in it (ZIG_R
     try std.testing.expect(res.succeeded);
     const tools = set_up.provisioned_tools;
     for ([_][]const u8{
-        "Image: ",                             "Provisioned natively in",
+        "Image: ",                             if (ready) "(no apt-get install)" else "Provisioned natively in",
         "git version",                         "Python 3",
         "jq-",                                 "Ubuntu 24.04",
         "v" ++ tools.node,                     tools.yarn,
@@ -12510,6 +12518,7 @@ test "the default image pulled and provisioned natively, then a job in it (ZIG_R
         "libncurses.so.6",                     "pwsh " ++ tools.powershell,
         "from-pwsh has 18",                    "exit code 1.",
     }) |e| try std.testing.expect(std.mem.indexOf(u8, text, e) != null);
+    try std.testing.expectEqual(!ready, std.mem.indexOf(u8, text, "Provisioned natively in") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "not-stopped") == null);
     try std.testing.expect(std.mem.indexOf(u8, text, "s3cr3t") == null);
     for ([_]job_steps.Outcome{ .success, .success, .failure, .failure, .failure }, res.steps[0..5]) |want, st|

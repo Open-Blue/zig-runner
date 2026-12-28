@@ -4,12 +4,12 @@
 //! runner provisions with apt, as it did before there was an image.
 
 pub const root: Pin = .{
-    .fingerprint = "",
-    .digest = "",
+    .fingerprint = "be1ef2c22bb0",
+    .digest = "sha256:fbb77526b6f836a895c1e4498e7195b8adeb60ec7675747d1d43e2df00b497fc",
 };
 pub const runner: Pin = .{
-    .fingerprint = "",
-    .digest = "",
+    .fingerprint = "579ae53fedab",
+    .digest = "sha256:40eda523e769a582b395014317f7b8cdca1171f303699ecc5f488eb694dfbb0a",
 };
 
 /// One variant's image: the fingerprint the image was built for (provisioned.zig, `fingerprint`;
