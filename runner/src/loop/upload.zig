@@ -820,7 +820,18 @@ const FakeResults = struct {
         return .{ .ok = true, .detail = std.fmt.allocPrint(arena, "{d} lines", .{blob.line_count}) catch "" };
     }
 
-    fn summary(_: Allocator, _: std.Io, _: job_mod.Job, _: []const u8, _: []const u8) results.Result {
+    /// The last step summary uploaded, and how many were.
+    var summary_buf: [128]u8 = undefined;
+    var summary_text: []const u8 = "";
+    var summaries: usize = 0;
+
+    fn summary(_: Allocator, io: std.Io, _: job_mod.Job, _: []const u8, text: []const u8) results.Result {
+        mu.lockUncancelable(io);
+        defer mu.unlock(io);
+        const len = @min(text.len, summary_buf.len);
+        @memcpy(summary_buf[0..len], text[0..len]);
+        summary_text = summary_buf[0..len];
+        summaries += 1;
         return .{ .ok = true, .detail = "" };
     }
 
@@ -864,6 +875,31 @@ const FakeLive = struct {
         _ = l.finished.fetchAdd(1, .monotonic);
     }
 };
+
+test "a step summary goes up masked, as the log is" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var out_buf: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
+    var err_buf: [4096]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    var cfg: Config = .{ .gh_token = "", .scope = undefined };
+    const c = testRunner(arena, &log, &err, &cfg);
+    FakeResults.summaries = 0;
+
+    const job: job_mod.Job = .{ .plan_id = "p", .job_id = "j", .job_token = "t", .check_run_id = 9, .secrets = &.{}, .steps = &.{} };
+    const shown = [_]Shown{
+        .{ .id = "a", .name = "A", .number = 1, .log_step = 1, .conclusion = "success" },
+        .{ .id = "b", .name = "B", .number = 2, .log_step = 2, .conclusion = "success" },
+    };
+    // The second step wrote none: nothing is uploaded for it.
+    const summaries = [_][]const u8{ "# Deployed with hunter2-token\n", "" };
+    try logs(c, job, &shown, &.{ .memory = &.{} }, &summaries, &.{"hunter2-token"}, null, FakeResults.uploader);
+    try std.testing.expectEqual(@as(usize, 1), FakeResults.summaries);
+    try std.testing.expectEqualStrings("# Deployed with ***\n", FakeResults.summary_text);
+}
 
 test "each step's log goes up as the step finishes, and the job's end uploads only the rest" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
