@@ -47,6 +47,9 @@ pub const Request = struct {
     tokens: ?*registry.TokenSource = null,
     /// Give files the image's owners (a root runner; `layer.Options.owners`).
     owners: bool,
+    /// Keep the layers' blobs in the store, for the images that share them and for what is built
+    /// on this one. Without it they are unpacked as they come and never written.
+    keep_blobs: bool = true,
     platform: ?Platform = null,
     /// The runner's place at the memory gate, for sizing the layer downloads (`Prefetch.start`);
     /// without it, `Prefetch.default_fetchers`.
@@ -236,6 +239,7 @@ pub fn pull(
         .doc = doc,
         .manifest = man.bytes,
         .owners = req.owners,
+        .keep_blobs = req.keep_blobs,
         .gate = req.gate,
         .image = req.image,
     };
@@ -546,6 +550,7 @@ const Unpack = struct {
     /// an image built on this one can name these layers' blobs (`push.zig`).
     manifest: []const u8,
     owners: bool,
+    keep_blobs: bool,
     gate: ?*admission.Gate = null,
     image: []const u8,
     bytes: u64 = 0,
@@ -602,7 +607,10 @@ const Unpack = struct {
                 if (e == error.Canceled or tail.canceled) return error.Canceled;
                 // It unpacked what had not been checked yet: a download that failed, or came wrong,
                 // is what is said, not what became of its bytes.
-                if (e != error.FsFailed) try ahead.wait(i);
+                if (e != error.FsFailed) {
+                    tail.drain();
+                    try ahead.wait(i);
+                }
                 if (e == error.FsFailed) if (layer.lastNoRoom()) |room| {
                     u.why = try std.fmt.allocPrint(arena, "{s}: no room in the store to unpack layer {d} ({s}): {s}", .{
                         u.image, n, l.digest, disk.noRoom(arena, u.store.root, room),
@@ -617,6 +625,7 @@ const Unpack = struct {
                 });
                 return e;
             };
+            tail.drain();
         }
         // Every blob whole, its digest right, and in the store: until then the rootfs has no name.
         for (0..layers.len) |i| try ahead.wait(i);
@@ -680,7 +689,7 @@ const Prefetch = struct {
         p.next.store(p.slots.len, .monotonic);
         p.group.cancel(io);
         for (p.slots) |*s| {
-            s.landing.close(io);
+            s.landing.close(io, p.u.gpa);
             if (s.why.len > 0) p.u.gpa.free(s.why);
         }
     }
@@ -690,7 +699,7 @@ const Prefetch = struct {
         const s = &p.slots[i];
         if (p.running == 0 and !s.done.isSet()) {
             var client = p.u.client.*;
-            p.fetch(&client, p.u.arena, i);
+            p.fetch(&client, p.u.arena, i, true);
         }
         return &s.landing;
     }
@@ -718,18 +727,18 @@ const Prefetch = struct {
             if (i >= p.slots.len) return;
             _ = arena_state.reset(.retain_capacity);
             client.arena = arena_state.allocator();
-            p.fetch(&client, arena_state.allocator(), i);
+            p.fetch(&client, arena_state.allocator(), i, p.u.keep_blobs);
         }
     }
 
     /// Layer `i`'s blob made sure of, the slot set and its event raised.
-    fn fetch(p: *Prefetch, client: *registry.Client, arena: Allocator, i: usize) void {
+    fn fetch(p: *Prefetch, client: *registry.Client, arena: Allocator, i: usize, keep: bool) void {
         const s = &p.slots[i];
         defer s.done.set(p.u.io);
         // A reader waits for no more: `blob` has said so of one that came whole.
         defer s.landing.finish(p.u.io, false);
         if (!layerType(p.layers[i].mediaType)) return;
-        s.bytes = p.blob(client, arena, p.layers[i], s) catch |e| {
+        s.bytes = p.blob(client, arena, p.layers[i], s, keep) catch |e| {
             s.err = e;
             if (client.why.len > 0) s.why = p.u.gpa.dupe(u8, client.why) catch "";
             return;
@@ -737,7 +746,8 @@ const Prefetch = struct {
     }
 
     /// The layer's blob in the store, fetched when it is not there yet: the bytes fetched.
-    fn blob(p: *Prefetch, c: *registry.Client, arena: Allocator, l: Descriptor, s: *Slot) !u64 {
+    /// Unless it is to `keep`, one that is not there only passes to its unpacking.
+    fn blob(p: *Prefetch, c: *registry.Client, arena: Allocator, l: Descriptor, s: *Slot, keep: bool) !u64 {
         const io = p.u.io;
         const cwd = std.Io.Dir.cwd();
         if (cwd.openFile(io, s.path, .{})) |f| {
@@ -751,6 +761,12 @@ const Prefetch = struct {
             s.landing.finish(io, true);
             return 0;
         } else |e| if (e != error.FileNotFound) return e;
+        if (!keep) {
+            try s.landing.beginPassing(io, p.u.gpa);
+            try c.blob(l.digest, l.size, null, &s.landing);
+            s.landing.finish(io, true);
+            return l.size;
+        }
         const tmp = try p.u.store.blobTemp(arena, io, l.digest);
         const f = try cwd.createFile(io, tmp, .{ .exclusive = true, .read = true });
         s.landing.begin(io, f, 0);

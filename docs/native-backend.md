@@ -488,6 +488,9 @@ symlink). Both kinds mix freely.
   default image) does not wait for its last byte first. What is unpacked then is not checked yet:
   the image gets its name, and so can run, only once every blob is whole with its digest right.
   A download that fails or comes wrong is the error the job sees, not what its bytes unpacked to.
+  The default image's layers never become files: they pass through memory (8 MiB each at most) and
+  the download waits for the unpacking. Other images keep their blobs, for images that share them
+  and for builds and pushes. An image without its blobs is as one whose blobs were evicted.
 - **Tags**: a tag's resolution is reused for `RUNNER_IMAGE_TAG_TTL` seconds (300), then checked with
   one `HEAD` of the manifest (Docker Hub does not count it). A digest-pinned image in the store
   needs no request when an anonymous pull resolved it; one pulled with credentials is recorded as

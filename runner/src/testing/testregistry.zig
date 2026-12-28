@@ -23,6 +23,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const Io = std.Io;
 const layer = @import("../native/oci/layer.zig");
+const Landing = @import("../native/oci/landing.zig");
 
 const Allocator = std.mem.Allocator;
 const Sha256 = @import("../sha256.zig").Sha256;
@@ -36,7 +37,7 @@ pub const Route = struct {
     /// Only this many bytes of the body are sent, whole length declared, and the connection closed.
     cut_at: ?usize = null,
     /// The body's first `after` bytes are sent, and the rest once `go` is set.
-    hold: ?struct { after: usize, go: *std.atomic.Value(bool) } = null,
+    hold: ?struct { after: usize, go: *std.Io.Event } = null,
 };
 
 pub const Server = struct {
@@ -217,7 +218,7 @@ fn answer(s: *Server, conn: Io.net.Stream) bool {
                 out.print("HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ rt.content_type, rt.body.len }) catch return false;
                 out.writeAll(rt.body[0..h.after]) catch return false;
                 out.flush() catch return false;
-                while (!h.go.load(.acquire)) std.Thread.yield() catch {};
+                h.go.waitUncancelable(std.testing.io);
                 out.writeAll(rt.body[h.after..]) catch return false;
                 out.flush() catch return false;
                 return false;
@@ -1416,11 +1417,16 @@ test "native oci blob: a declared size of 0 allows no body, and a download cut o
     try testing.expectEqual(@as(u64, 0), (try cut.stat(io)).size);
 }
 
-/// An image of one layer: a small file, then one of 4 MB. The route of its blob, last of `routes`.
+/// How far a passing blob's download runs ahead here, and a layer that is more than that and the
+/// download's own buffer: small, for the runs under Valgrind.
+const ahead = 256 << 10;
+const big_layer = 3 << 20;
+
+/// An image of one layer: a small file, then one of `big_layer`. The route of its blob, last of `routes`.
 fn bigLayerImage(arena: Allocator) !struct { routes: []Route, blob: *Route } {
     var t: layer.TestTar = .{ .a = arena };
     try t.add(.{ .path = "first", .body = "early\n" });
-    const big = try arena.alloc(u8, 4 << 20);
+    const big = try arena.alloc(u8, big_layer);
     for (big, 0..) |*b, i| b.* = @truncate(i *% 31 +% (i >> 8));
     try t.add(.{ .path = "big", .body = big });
     const bytes = try t.finish();
@@ -1430,7 +1436,16 @@ fn bigLayerImage(arena: Allocator) !struct { routes: []Route, blob: *Route } {
     return error.TestUnexpectedResult;
 }
 
-test "native oci pull: a layer unpacks while it is still arriving, and is an image only once it is whole" {
+test "native oci pull: a layer unpacks while it is still arriving, and is an image only once it is whole; its blob is kept, or never written" {
+    for ([_]bool{ true, false }) |keep| {
+        errdefer std.debug.print("ERROR with keep_blobs={}\n", .{keep});
+        try unpacksEarly(keep);
+    }
+}
+
+fn unpacksEarly(keep: bool) !void {
+    Landing.test_ahead_bytes = ahead;
+    defer Landing.test_ahead_bytes = null;
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -1439,26 +1454,27 @@ test "native oci pull: a layer unpacks while it is still arriving, and is an ima
     const io = testing.io;
     const store: Store = .{ .root = try tmp.dir.realPathFileAlloc(io, ".", arena) };
     const img = try bigLayerImage(arena);
-    var go: std.atomic.Value(bool) = .init(false);
-    img.blob.hold = .{ .after = 3 << 20, .go = &go };
+    var go: std.Io.Event = .unset;
+    img.blob.hold = .{ .after = 3 << 19, .go = &go };
     var server: Server = .{ .routes = img.routes };
     try server.start();
     defer server.stop();
     // Before `stop`, which waits for the answer being held.
-    defer go.store(true, .release);
+    defer go.set(io);
 
     const Task = struct {
         store: Store,
         ref: []const u8,
+        keep: bool,
         got: anyerror!void = error.TestUnexpectedResult,
         fn run(t: *@This()) void {
             var ta: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ta.deinit();
             var why: []const u8 = "";
-            t.got = if (pullTag(ta.allocator(), t.store, t.ref, 0, &why)) |_| {} else |e| e;
+            t.got = if (pullKeeping(ta.allocator(), t.store, t.ref, t.keep, &why)) |_| {} else |e| e;
         }
     };
-    var t: Task = .{ .store = store, .ref = try server.image(arena, "test/big:1") };
+    var t: Task = .{ .store = store, .ref = try server.image(arena, "test/big:1"), .keep = keep };
     var task = try io.concurrent(Task.run, .{&t});
     defer task.await(io);
     // The rest of the blob is not sent before the first file is there, so it came from a part.
@@ -1469,11 +1485,14 @@ test "native oci pull: a layer unpacks while it is still arriving, and is an ima
     } else return error.TestUnexpectedResult;
     // It has no name an image is found by yet.
     try testing.expect(std.mem.indexOf(u8, early, "/.tmp-") != null);
-    go.store(true, .release);
+    go.set(io);
     task.await(io);
     try t.got;
     const whole = (try unpacked(arena, tmp.dir, "big")).?;
     try testing.expect(std.mem.indexOf(u8, whole, "/.tmp-") == null);
+    try testing.expectEqual(@as(u64, big_layer), (try tmp.dir.statFile(io, whole, .{})).size);
+    const blobs = try std.fmt.allocPrint(arena, "oci/blobs/sha256/{s}", .{(try digestOf(arena, img.blob.body))["sha256:".len..]});
+    try testing.expectEqual(keep, if (tmp.dir.access(io, blobs, .{})) |_| true else |_| false);
 }
 
 /// The path of an unpacked image's `name` in the store, whether the image is whole yet or not.
@@ -1490,12 +1509,15 @@ fn unpacked(arena: Allocator, dir: std.Io.Dir, name: []const u8) !?[]const u8 {
 }
 
 test "native oci pull: a layer that came wrong or not to its end is no image, though it had begun to unpack" {
+    Landing.test_ahead_bytes = ahead;
+    defer Landing.test_ahead_bytes = null;
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
     const io = testing.io;
-    for ([_]enum { other_bytes, cut }{ .other_bytes, .cut }) |how| {
-        errdefer std.debug.print("ERROR with the layer {t}\n", .{how});
+    const How = enum { other_bytes, cut, no_archive };
+    for (std.enums.values(How)) |how| for ([_]bool{ true, false }) |keep| {
+        errdefer std.debug.print("ERROR with the layer {t}, keep_blobs={}\n", .{ how, keep });
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
         const store: Store = .{ .root = try tmp.dir.realPathFileAlloc(io, ".", arena) };
@@ -1514,20 +1536,28 @@ test "native oci pull: a layer that came wrong or not to its end is no image, th
             },
             .cut => routes: {
                 const img = try bigLayerImage(arena);
-                img.blob.cut_at = 3 << 20;
+                img.blob.cut_at = 3 << 19;
                 break :routes img.routes;
+            },
+            // Whole and what its digest says, but no tar: the unpacking stops at its first block.
+            .no_archive => routes: {
+                const junk = try arena.alloc(u8, big_layer);
+                @memset(junk, 'x');
+                break :routes (try testImage(arena, "test/big", "1", &.{junk}, "\"A=1\"", false)).routes;
             },
         };
         var server: Server = .{ .routes = routes };
         try server.start();
         defer server.stop();
         var why: []const u8 = "";
-        if (pullTag(arena, store, try server.image(arena, "test/big:1"), 0, &why)) |_| return error.TestExpectedError else |e| switch (how) {
+        if (pullKeeping(arena, store, try server.image(arena, "test/big:1"), keep, &why)) |_| return error.TestExpectedError else |e| switch (how) {
             .other_bytes => try testing.expectEqual(error.DigestMismatch, e),
             // What the download said, not what its missing end did to the archive.
             .cut => try testing.expect(e != error.ReadFailed and e != error.UnexpectedEndOfStream and e != error.DiffIdMismatch),
+            .no_archive => try testing.expect(e != error.DigestMismatch and e != error.ReadFailed),
         }
-        for ([_][]const u8{ "oci/images", "oci/blobs/sha256" }) |d| {
+        // A blob that came whole is one to keep, whatever is in it.
+        for (if (how == .no_archive) &[_][]const u8{"oci/images"} else &[_][]const u8{ "oci/images", "oci/blobs/sha256" }) |d| {
             var left = tmp.dir.openDir(io, d, .{ .iterate = true }) catch continue;
             defer left.close(io);
             var it = left.iterate();
@@ -1536,7 +1566,13 @@ test "native oci pull: a layer that came wrong or not to its end is no image, th
                 return error.TestUnexpectedResult;
             };
         }
-    }
+    };
+}
+
+fn pullKeeping(arena: Allocator, store: Store, reference: []const u8, keep: bool, why: *[]const u8) !image.Image {
+    const got = try image.pull(arena, testing.allocator, testing.io, store, .{ .image = reference, .owners = false, .keep_blobs = keep }, why);
+    got.lock.close(testing.io);
+    return got;
 }
 
 test "native oci pull: a kept-alive connection the registry closed is replaced; a registry that never answers fails, after a bounded number of tries" {
@@ -1674,7 +1710,7 @@ test "native oci pull of the default image from Docker Hub (ZIG_RUNNER_TEST_PULL
     std.debug.print("after 70 s idle: {s}\n", .{idle.digest});
 }
 
-test "bench: a cold image pull (ZIG_RUNNER_BENCH_PULL=<image>; ZIG_RUNNER_BENCH_POLICY=new|fixed; ZIG_RUNNER_BENCH_BUSY=<other jobs running>)" {
+test "bench: a cold image pull (ZIG_RUNNER_BENCH_PULL=<image>; ZIG_RUNNER_BENCH_POLICY=new|fixed; ZIG_RUNNER_BENCH_BUSY=<other jobs running>; ZIG_RUNNER_BENCH_PASS=1 to write no blob)" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -1705,6 +1741,7 @@ test "bench: a cold image pull (ZIG_RUNNER_BENCH_PULL=<image>; ZIG_RUNNER_BENCH_
     const got = image.pull(arena, testing.allocator, io, store, .{
         .image = image_name,
         .owners = false,
+        .keep_blobs = env.get("ZIG_RUNNER_BENCH_PASS") == null,
         .gate = if (new_policy) &gate else null,
     }, &why) catch |e| {
         std.debug.print("pull: {s}\n", .{why});
