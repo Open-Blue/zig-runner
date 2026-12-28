@@ -4730,6 +4730,14 @@ const Fixture = struct {
 /// Returns what came, and whether the server closed the connection.
 const Heard = struct { text: []u8, closed: bool };
 
+/// How long a test waits for an answer that must come: far past any a busy machine needs, so that
+/// only a hang meets it.
+const answer_ms = 30_000;
+
+/// A limit no test waits for. A test of one limit sets the others to it: what then ends within
+/// `answer_ms` was ended by the limit the test is about, however slow the machine.
+const never_ms = 120_000;
+
 fn ask(path: []const u8, request: []const u8, ms: u32) !Heard {
     const fd = try connect(path);
     defer _ = linux.close(fd);
@@ -4782,7 +4790,7 @@ fn statusOf(text: []const u8) u16 {
 fn get(path: []const u8, target: []const u8) ![]u8 {
     const req = try std.fmt.allocPrint(testing.allocator, "GET {s} HTTP/1.1\r\nHost: docker\r\n\r\n", .{target});
     defer testing.allocator.free(req);
-    const r = try ask(path, req, 3000);
+    const r = try ask(path, req, answer_ms);
     return r.text;
 }
 
@@ -4811,7 +4819,7 @@ test "docker api: /_ping answers OK with Docker's headers, with and without a ve
 test "docker api: HEAD /_ping has the headers and no body" {
     var f = try Fixture.start(test_cfg);
     defer _ = f.finish();
-    const r = try ask(f.path, "HEAD /_ping HTTP/1.1\r\nHost: docker\r\n\r\n", 300);
+    const r = try ask(f.path, "HEAD /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n", answer_ms);
     defer testing.allocator.free(r.text);
     try testing.expectEqual(@as(u16, 200), statusOf(r.text));
     try expectContains(r.text, "Content-Length: 2\r\n");
@@ -4859,7 +4867,7 @@ test "docker api: /version and /info are the JSON the docker CLI reads" {
 fn expectMessage(f: *Fixture, method: []const u8, target: []const u8, status: u16, message: []const u8) !void {
     const req = try std.fmt.allocPrint(testing.allocator, "{s} {s} HTTP/1.1\r\nHost: docker\r\n\r\n", .{ method, target });
     defer testing.allocator.free(req);
-    const r = try ask(f.path, req, 3000);
+    const r = try ask(f.path, req, answer_ms);
     defer testing.allocator.free(r.text);
     try testing.expectEqual(status, statusOf(r.text));
     var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, bodyOf(r.text), .{});
@@ -4930,7 +4938,7 @@ test "docker api: the router serves exactly the endpoints of its table" {
 /// `method target` with no body, on a connection of its own: the status and the body.
 fn call(path: []const u8, a: Allocator, method: []const u8, target: []const u8) !struct { status: u16, body: []const u8 } {
     const req = try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .{ method, target });
-    const heard = try ask(path, req, 3000);
+    const heard = try ask(path, req, answer_ms);
     defer testing.allocator.free(heard.text);
     return .{ .status = statusOf(heard.text), .body = try a.dupe(u8, bodyOf(heard.text)) };
 }
@@ -5165,7 +5173,7 @@ fn postBuild(path: []const u8, a: Allocator, target: []const u8, body: []const u
         try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-tar\r\nContent-Length: {d}\r\n\r\n{s}", .{ target, body.len, body })
     else
         try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-tar\r\nTransfer-Encoding: chunked\r\n\r\n{s}", .{ target, try chunked(a, body, 700) });
-    const heard = try ask(path, req, 5000);
+    const heard = try ask(path, req, answer_ms);
     defer testing.allocator.free(heard.text);
     const raw = bodyOf(heard.text);
     const chunked_answer = std.ascii.findIgnoreCase(heard.text[0 .. heard.text.len - raw.len], "transfer-encoding: chunked") != null;
@@ -5244,7 +5252,7 @@ test "docker api: a real docker CLI's `docker build .`, replayed, is built" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const heard = try ask(f.path, captures[2].request, 5000);
+    const heard = try ask(f.path, captures[2].request, answer_ms);
     defer testing.allocator.free(heard.text);
     // The ping's answer, then the build's.
     const second = std.mem.indexOfPos(u8, heard.text, 1, "HTTP/1.1 ") orelse return error.TestUnexpectedResult;
@@ -5291,11 +5299,11 @@ test "docker api: a build refused before it starts: bad tags, options not served
     try testing.expectEqual(400, r.status);
     try expectContains(r.body, "PathEscapesRootfs");
     // A body that stops coming.
-    const stalled = try ask(f.path, "POST /build HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabc", 3000);
+    const stalled = try ask(f.path, "POST /build HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabc", answer_ms);
     defer testing.allocator.free(stalled.text);
     try testing.expectEqual(408, statusOf(stalled.text));
     // A chunk size that is no number.
-    const bad = try ask(f.path, "POST /build HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", 3000);
+    const bad = try ask(f.path, "POST /build HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", answer_ms);
     defer testing.allocator.free(bad.text);
     try testing.expectEqual(400, statusOf(bad.text));
     const st = f.finish();
@@ -5325,7 +5333,7 @@ test "docker api: BuildKit's endpoints want an upgrade, a builder not made is no
 fn send(path: []const u8, a: Allocator, method: []const u8, target: []const u8, body: []const u8) !struct { status: u16, body: []const u8 } {
     const req = try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n" ++
         "Content-Length: {d}\r\n\r\n{s}", .{ method, target, body.len, body });
-    const r = try ask(path, req, 3000);
+    const r = try ask(path, req, answer_ms);
     defer testing.allocator.free(r.text);
     return .{ .status = statusOf(r.text), .body = try a.dupe(u8, bodyOf(r.text)) };
 }
@@ -5585,16 +5593,16 @@ test "docker api: requests are kept alive and pipelined requests are all answere
     defer _ = f.finish();
     const fd = try connect(f.path);
     defer _ = linux.close(fd);
-    const one = try askOn(fd, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", 3000);
+    const one = try askOn(fd, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", answer_ms);
     defer testing.allocator.free(one.text);
     try testing.expectEqual(@as(u16, 200), statusOf(one.text));
     try testing.expect(!one.closed);
     try expectContains(one.text, "Connection: keep-alive");
     const both = "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\nGET /nope HTTP/1.1\r\nHost: d\r\n\r\n";
-    // The two answers may come in one read or in two: until both are in, or three seconds.
+    // The two answers may come in one read or in two: until both are in, or `answer_ms`.
     var heard: std.ArrayList(u8) = .empty;
     defer heard.deinit(testing.allocator);
-    const until = nowMs() + 3000;
+    const until = nowMs() + answer_ms;
     var first_round = true;
     while (std.mem.count(u8, heard.items, "HTTP/1.1 ") < 2 and nowMs() < until) {
         const part = try askOn(fd, if (first_round) both else "", 100);
@@ -5613,11 +5621,11 @@ test "docker api: requests are kept alive and pipelined requests are all answere
 test "docker api: Connection: close and HTTP/1.0 close after the answer" {
     var f = try Fixture.start(test_cfg);
     defer _ = f.finish();
-    const a = try ask(f.path, "GET /_ping HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n", 3000);
+    const a = try ask(f.path, "GET /_ping HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n", answer_ms);
     defer testing.allocator.free(a.text);
     try testing.expectEqual(@as(u16, 200), statusOf(a.text));
     try expectContains(a.text, "Connection: close");
-    const b = try ask(f.path, "GET /_ping HTTP/1.0\r\n\r\n", 3000);
+    const b = try ask(f.path, "GET /_ping HTTP/1.0\r\n\r\n", answer_ms);
     defer testing.allocator.free(b.text);
     try testing.expectEqual(@as(u16, 200), statusOf(b.text));
     try expectContains(b.text, "Connection: close");
@@ -5646,7 +5654,7 @@ test "docker api: malformed requests are 400 and closed, never a crash" {
         "GET /_ping HTTP/1.1\nHost: d\n\n\r\n\r\n",
     };
     for (bad) |req| {
-        const r = try ask(f.path, req, 3000);
+        const r = try ask(f.path, req, answer_ms);
         defer testing.allocator.free(r.text);
         errdefer std.debug.print("ERROR request {any}\n", .{req});
         try testing.expectEqual(@as(u16, 400), statusOf(r.text));
@@ -5654,7 +5662,7 @@ test "docker api: malformed requests are 400 and closed, never a crash" {
         try testing.expect(r.closed or std.mem.indexOf(u8, r.text, "Connection: close") != null);
     }
     // Binary noise, and a connection that sends nothing and goes: the server is still there.
-    const noise = try ask(f.path, "\xff\xfe\x00\x01\r\n\r\n", 3000);
+    const noise = try ask(f.path, "\xff\xfe\x00\x01\r\n\r\n", answer_ms);
     defer testing.allocator.free(noise.text);
     try testing.expectEqual(@as(u16, 400), statusOf(noise.text));
     const fd = try connect(f.path);
@@ -5672,50 +5680,51 @@ test "docker api: an oversized head is 431 and an oversized target 414" {
     defer _ = f.finish();
     const big = try std.fmt.allocPrint(testing.allocator, "GET /_ping HTTP/1.1\r\nHost: d\r\nX-Fill: {s}\r\n\r\n", .{repeat("a", 2000)});
     defer testing.allocator.free(big);
-    const a = try ask(f.path, big, 3000);
+    const a = try ask(f.path, big, answer_ms);
     defer testing.allocator.free(a.text);
     try testing.expectEqual(@as(u16, 431), statusOf(a.text));
     // No end to the head at all: the same, without waiting for one.
-    const endless = try ask(f.path, "GET /_ping HTTP/1.1\r\n" ++ comptime repeat("X: b\r\n", 400), 3000);
+    const endless = try ask(f.path, "GET /_ping HTTP/1.1\r\n" ++ comptime repeat("X: b\r\n", 400), answer_ms);
     defer testing.allocator.free(endless.text);
     try testing.expectEqual(@as(u16, 431), statusOf(endless.text));
     const long = try std.fmt.allocPrint(testing.allocator, "GET /{s} HTTP/1.1\r\nHost: d\r\n\r\n", .{repeat("p", 200)});
     defer testing.allocator.free(long);
-    const b = try ask(f.path, long, 3000);
+    const b = try ask(f.path, long, answer_ms);
     defer testing.allocator.free(b.text);
     try testing.expectEqual(@as(u16, 414), statusOf(b.text));
 }
 
 test "docker api: a head that stalls is 408 and a silent connection is closed, within the limits" {
+    {
+        var cfg = test_cfg;
+        cfg.limits.header_ms = 200;
+        cfg.limits.idle_ms = never_ms;
+        var f = try Fixture.start(cfg);
+        defer _ = f.finish();
+        const slow = try ask(f.path, "GET /_ping HTTP/1.1\r\nHost: d\r\n", answer_ms);
+        defer testing.allocator.free(slow.text);
+        try testing.expectEqual(@as(u16, 408), statusOf(slow.text));
+        try testing.expect(slow.closed);
+        try testing.expectEqual(@as(u32, 1), f.server.stats().timeouts);
+    }
     var cfg = test_cfg;
-    cfg.limits.header_ms = 200;
+    cfg.limits.header_ms = never_ms;
     cfg.limits.idle_ms = 300;
     var f = try Fixture.start(cfg);
     defer _ = f.finish();
-    var t0 = nowMs();
-    const slow = try ask(f.path, "GET /_ping HTTP/1.1\r\nHost: d\r\n", 3000);
-    defer testing.allocator.free(slow.text);
-    try testing.expectEqual(@as(u16, 408), statusOf(slow.text));
-    try testing.expect(slow.closed);
-    try testing.expect(nowMs() - t0 < 1500);
-    t0 = nowMs();
-    const idle = try ask(f.path, "", 3000);
+    const idle = try ask(f.path, "", answer_ms);
     defer testing.allocator.free(idle.text);
     try testing.expect(idle.closed);
     try testing.expectEqualStrings("", idle.text);
-    try testing.expect(nowMs() - t0 < 1500);
     // A kept connection that goes quiet after an answer is closed too.
     const fd = try connect(f.path);
     defer _ = linux.close(fd);
-    const one = try askOn(fd, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", 1000);
+    const one = try askOn(fd, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", answer_ms);
     defer testing.allocator.free(one.text);
     try testing.expectEqual(@as(u16, 200), statusOf(one.text));
-    t0 = nowMs();
-    const after = try askOn(fd, "", 3000);
+    const after = try askOn(fd, "", answer_ms);
     defer testing.allocator.free(after.text);
     try testing.expect(after.closed);
-    try testing.expect(nowMs() - t0 < 1500);
-    try testing.expect(f.server.stats().timeouts >= 1);
 }
 
 test "docker api: a request with a body is answered at once, then its body is dropped and the connection closed" {
@@ -5726,7 +5735,7 @@ test "docker api: a request with a body is answered at once, then its body is dr
     const head = "POST /v1.41/build?t=x HTTP/1.1\r\nHost: d\r\nContent-Length: 1000000\r\n\r\n";
     _ = linux.sendto(fd, head.ptr, head.len, linux.MSG.NOSIGNAL, null, 0);
     // The answer comes before the body is sent.
-    var got = try askOn(fd, "", 3000);
+    var got = try askOn(fd, "", answer_ms);
     try testing.expectEqual(@as(u16, 501), statusOf(got.text));
     try expectContains(got.text, build_stage_1b);
     try expectContains(got.text, "Connection: close");
@@ -5741,51 +5750,54 @@ test "docker api: a request with a body is answered at once, then its body is dr
         sent += rc;
     }
     try testing.expectEqual(@as(usize, 1_000_000), sent);
-    got = try askOn(fd, "", 3000);
+    got = try askOn(fd, "", answer_ms);
     defer testing.allocator.free(got.text);
     try testing.expect(got.closed);
 }
 
-test "docker api: a client that sends a body forever is let go after the drain limit" {
+test "docker api: a client whose body never ends is let go after the drain limit" {
     var cfg = test_cfg;
     cfg.limits.drain_bytes = 100_000;
     cfg.limits.drain_ms = 300;
+    cfg.limits.idle_ms = never_ms;
+    cfg.limits.body_idle_ms = never_ms;
     var f = try Fixture.start(cfg);
     defer _ = f.finish();
     const fd = try connect(f.path);
     defer _ = linux.close(fd);
     const head = "POST /networks/prune HTTP/1.1\r\nHost: d\r\nTransfer-Encoding: chunked\r\n\r\n";
-    const r = try askOn(fd, head, 3000);
+    const r = try askOn(fd, head, answer_ms);
     defer testing.allocator.free(r.text);
     try testing.expectEqual(@as(u16, 501), statusOf(r.text));
-    const t0 = nowMs();
-    const more = try askOn(fd, "", 3000);
-    defer testing.allocator.free(more.text);
-    try testing.expect(more.closed);
-    try testing.expect(nowMs() - t0 < 1500);
+    // The server's end of writing comes with its answer; a hang-up only once it has closed, which
+    // is after the drain. The body never ends, and no other limit is short.
+    var fds = [_]linux.pollfd{.{ .fd = fd, .events = 0, .revents = 0 }};
+    try testing.expectEqual(@as(usize, 1), linux.poll(&fds, 1, answer_ms));
+    try testing.expect(fds[0].revents & linux.POLL.HUP != 0);
 }
 
 test "docker api: with every connection busy the next is 503, and stop does not wait for them" {
     var cfg = test_cfg;
     cfg.limits.max_connections = 2;
+    cfg.limits.idle_ms = never_ms;
     var f = try Fixture.start(cfg);
     const a = try connect(f.path);
     defer _ = linux.close(a);
     const b = try connect(f.path);
     defer _ = linux.close(b);
-    // Each holds a connection open and silent (the default idle limit is long).
-    const one = try askOn(a, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", 1000);
+    // Each holds a connection open and silent (the idle limit is `never_ms`).
+    const one = try askOn(a, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", answer_ms);
     testing.allocator.free(one.text);
-    const two = try askOn(b, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", 1000);
+    const two = try askOn(b, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", answer_ms);
     testing.allocator.free(two.text);
-    const third = try ask(f.path, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", 3000);
+    const third = try ask(f.path, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", answer_ms);
     defer testing.allocator.free(third.text);
     try testing.expectEqual(@as(u16, 503), statusOf(third.text));
     const kept_path = try testing.allocator.dupe(u8, f.path);
     defer testing.allocator.free(kept_path);
     const t0 = nowMs();
     const st = f.finish();
-    try testing.expect(nowMs() - t0 < 1000);
+    try testing.expect(nowMs() - t0 < answer_ms);
     try testing.expectEqual(@as(u32, 1), st.busy);
     try testing.expectEqual(@as(u32, 3), st.connections);
     // The socket's file is gone with the server.
@@ -5849,7 +5861,7 @@ test "docker api: the log line's counts" {
     testing.allocator.free(a);
     const b = try get(f.path, "/plugins");
     testing.allocator.free(b);
-    const c = try ask(f.path, "junk\r\n\r\n", 3000);
+    const c = try ask(f.path, "junk\r\n\r\n", answer_ms);
     testing.allocator.free(c.text);
     const st = f.finish();
     try testing.expectEqual(Stats{ .connections = 3, .requests = 3, .unsupported = 1, .refused = 1, .beyond = 1 }, st);
@@ -5997,7 +6009,7 @@ test "docker api: a real docker CLI's traffic, replayed, is answered as it was (
         defer _ = linux.close(fd);
         var got_bytes: std.ArrayList(u8) = .empty;
         var sent = false;
-        const end = nowMs() + 3000;
+        const end = nowMs() + answer_ms;
         var got: []const Response = &.{};
         while (nowMs() < end and got.len < want.len) {
             const heard = try askOn(fd, if (sent) "" else c.request, 100);
@@ -6137,7 +6149,7 @@ test "docker api: over its budget a job's API is told 429 once, after a wait, an
     const batch = comptime repeat("GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", 12);
     var heard: std.ArrayList(u8) = .empty;
     defer heard.deinit(testing.allocator);
-    const until = nowMs() + 3000;
+    const until = nowMs() + answer_ms;
     var first = true;
     var closed = false;
     while (!closed and nowMs() < until) {
@@ -6161,6 +6173,8 @@ test "docker api: over its budget a job's API is told 429 once, after a wait, an
 test "docker api: settle waits for what a client sent before it went to be counted" {
     var cfg = test_cfg;
     cfg.test_route_delay_ms = 300;
+    cfg.limits.settle_ms = never_ms;
+    cfg.limits.idle_ms = never_ms;
     var f = try Fixture.start(cfg);
     defer _ = f.finish();
     {
@@ -6170,20 +6184,17 @@ test "docker api: settle waits for what a client sent before it went to be count
         _ = linux.sendto(fd, req.ptr, req.len, linux.MSG.NOSIGNAL, null, 0);
         _ = linux.close(fd);
     }
-    try testing.expectEqual(@as(u32, 0), f.server.stats().beyond);
-    const t0 = nowMs();
     f.server.settle();
     // The request was routed and counted by the time it returned, though it was held 300 ms.
     try testing.expectEqual(@as(u32, 1), f.server.stats().beyond);
-    try testing.expect(nowMs() - t0 >= 250);
     // With nothing sent, nothing to wait for, and an idle kept connection answers at once.
     const keep = try connect(f.path);
     defer _ = linux.close(keep);
-    const one = try askOn(keep, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", 1000);
+    const one = try askOn(keep, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", answer_ms);
     testing.allocator.free(one.text);
     const t1 = nowMs();
     f.server.settle();
-    try testing.expect(nowMs() - t1 < 250);
+    try testing.expect(nowMs() - t1 < answer_ms);
     try testing.expectEqual(@as(u32, 1), f.server.stats().beyond);
 }
 
@@ -6192,9 +6203,9 @@ test "docker api: an oversized head is counted as refused, a stalled one as a ti
     cfg.limits.header_bytes = 256;
     cfg.limits.header_ms = 150;
     var f = try Fixture.start(cfg);
-    const big = try ask(f.path, "GET /_ping HTTP/1.1\r\nX: " ++ comptime repeat("a", 400) ++ "\r\n\r\n", 3000);
+    const big = try ask(f.path, "GET /_ping HTTP/1.1\r\nX: " ++ comptime repeat("a", 400) ++ "\r\n\r\n", answer_ms);
     testing.allocator.free(big.text);
-    const slow = try ask(f.path, "GET /_ping HTTP/1.1\r\n", 3000);
+    const slow = try ask(f.path, "GET /_ping HTTP/1.1\r\n", answer_ms);
     testing.allocator.free(slow.text);
     const st = f.finish();
     try testing.expectEqual(@as(u32, 2), st.refused);
@@ -6237,11 +6248,14 @@ test "docker api: a compare-and-swap that loses goes round again with a new read
 }
 
 test "docker api: settle returns at once for an idle connection opened before the first settle, and for one that answered one" {
-    var f = try Fixture.start(test_cfg);
+    var cfg = test_cfg;
+    cfg.limits.settle_ms = never_ms;
+    cfg.limits.idle_ms = never_ms;
+    var f = try Fixture.start(cfg);
     defer _ = f.finish();
     const idle = try connect(f.path);
     defer _ = linux.close(idle);
-    const one = try askOn(idle, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", 1000);
+    const one = try askOn(idle, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", answer_ms);
     testing.allocator.free(one.text);
     // A connection that has not said a word, too.
     const silent = try connect(f.path);
@@ -6251,10 +6265,10 @@ test "docker api: settle returns at once for an idle connection opened before th
         errdefer std.debug.print("ERROR settle round {d}\n", .{round});
         const t0 = nowMs();
         f.server.settle();
-        try testing.expect(nowMs() - t0 < 300);
+        try testing.expect(nowMs() - t0 < answer_ms);
     }
     // Still served after them.
-    const again = try askOn(idle, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", 1000);
+    const again = try askOn(idle, "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n", answer_ms);
     defer testing.allocator.free(again.text);
     try testing.expectEqual(@as(u16, 200), statusOf(again.text));
 }
@@ -6446,7 +6460,7 @@ fn startRunning(fr: *FakeRunner) !Fixture {
 fn createWith(path: []const u8, a: Allocator, query: []const u8, body: []const u8) !struct { status: u16, body: []const u8 } {
     const req = try std.fmt.allocPrint(a, "POST /v1.52/containers/create{s} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n" ++
         "Content-Length: {d}\r\n\r\n{s}", .{ query, body.len, body });
-    const r = try ask(path, req, 3000);
+    const r = try ask(path, req, answer_ms);
     defer testing.allocator.free(r.text);
     return .{ .status = statusOf(r.text), .body = try a.dupe(u8, bodyOf(r.text)) };
 }
@@ -6522,7 +6536,7 @@ test "docker api: docker run as the CLI makes it: create, attach, wait, start; t
     // Started again: 304 while it runs is Docker's, and an exited one runs again.
     const again = try call(f.path, a, "POST", "/containers/web/start");
     try testing.expectEqual(@as(u16, 204), again.status);
-    const logs = try ask(f.path, "GET /v1.52/containers/web/logs?stdout=1&stderr=1 HTTP/1.1\r\nHost: x\r\n\r\n", 3000);
+    const logs = try ask(f.path, "GET /v1.52/containers/web/logs?stdout=1&stderr=1 HTTP/1.1\r\nHost: x\r\n\r\n", answer_ms);
     defer testing.allocator.free(logs.text);
     try expectContains(logs.text, "application/vnd.docker.multiplexed-stream");
     const st = f.finish();
@@ -6552,7 +6566,7 @@ test "docker api: setup-qemu's privileged tonistiigi/binfmt runs nothing: its in
             const started = try call(path, al, "POST", try std.fmt.allocPrint(al, "/v1.52/containers/{s}/start", .{id}));
             try testing.expectEqual(@as(u16, 204), started.status);
             const waited = try call(path, al, "POST", try std.fmt.allocPrint(al, "/v1.52/containers/{s}/wait", .{id}));
-            const logs = try ask(path, try std.fmt.allocPrint(al, "GET /v1.52/containers/{s}/logs?stdout=1&stderr=1 HTTP/1.1\r\nHost: x\r\n\r\n", .{id}), 3000);
+            const logs = try ask(path, try std.fmt.allocPrint(al, "GET /v1.52/containers/{s}/logs?stdout=1&stderr=1 HTTP/1.1\r\nHost: x\r\n\r\n", .{id}), answer_ms);
             defer testing.allocator.free(logs.text);
             return .{ .code = waited.body, .out = try al.dupe(u8, logs.text) };
         }
@@ -6608,7 +6622,7 @@ test "docker api: an image not among the job's is 404 No such image, docker pull
     try expectContains(inspect.body, "\"Cmd\":[\"echo\",\"from-image\"]");
     try expectContains(inspect.body, "\"Status\":\"created\"");
     // A pull that fails says so in the stream, as Docker's error message; by digest is not yet.
-    const bad = try ask(f.path, "POST /images/create?fromImage=missing%2Fimage&tag=1 HTTP/1.1\r\nHost: x\r\n\r\n", 3000);
+    const bad = try ask(f.path, "POST /images/create?fromImage=missing%2Fimage&tag=1 HTTP/1.1\r\nHost: x\r\n\r\n", answer_ms);
     defer testing.allocator.free(bad.text);
     try expectContains(bad.text, "\"error\":\"manifest unknown\"");
     const digest = try call(f.path, a, "POST", "/images/create?fromImage=alpine&tag=sha256%3Aabc");
@@ -7271,7 +7285,7 @@ test "docker api: docker save of a built image: Docker's archive, each blob what
         "/v1.52/images/mendhak/http-https-echo:testing/get",
     }) |target| {
         const req = try std.fmt.allocPrint(a, "GET {s} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .{target});
-        const heard = try ask(f.path, req, 10_000);
+        const heard = try ask(f.path, req, answer_ms);
         defer testing.allocator.free(heard.text);
         try testing.expectEqual(@as(u16, 200), statusOf(heard.text));
         const head = heard.text[0 .. heard.text.len - bodyOf(heard.text).len];
@@ -7365,7 +7379,7 @@ test "docker api: docker run -t: logs and attach give a TTY container's output a
     try testing.expectEqualStrings("out\nerr\n", logs.body);
     const tail = try call(f.path, a, "GET", "/containers/tty/logs?stdout=1&stderr=1&tail=1");
     try testing.expectEqualStrings("err\n", tail.body);
-    const raw = try ask(f.path, "GET /containers/tty/logs?stdout=1 HTTP/1.1\r\nHost: x\r\n\r\n", 3000);
+    const raw = try ask(f.path, "GET /containers/tty/logs?stdout=1 HTTP/1.1\r\nHost: x\r\n\r\n", answer_ms);
     defer testing.allocator.free(raw.text);
     try expectContains(raw.text, "application/vnd.docker.raw-stream");
     try expectContains((try call(f.path, a, "GET", "/containers/tty/json")).body, "\"Tty\":true");
