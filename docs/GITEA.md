@@ -297,6 +297,11 @@ packet reaches the job's rule, and the rule matches what the job dialled (`ct or
 instance on the loopback also cannot hand a job URLs made from its `ROOT_URL` (artifact uploads, for
 one): the job's `127.0.0.1` is its own. Give `ROOT_URL` the address the host has on its network.
 
+The variables that differ from run to run (`GITHUB_SHA`, `GITHUB_RUN_ID`...) are kept out of the step
+cache's keys, under the forge's names for them too (`GITEA_RUN_ID`, `FORGEJO_SHA`...). A step whose
+script names one runs every time and has its value; any other finds `zig-runner-withheld` in it, since
+it may be replayed in a later run.
+
 ## Artifacts and the cache
 
 **Artifacts** go through the instance, as with its own runner: an action that uploads or downloads one

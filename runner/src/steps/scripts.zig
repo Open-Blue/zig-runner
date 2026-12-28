@@ -13,6 +13,7 @@ const event_env = @import("../steps.zig").event_env;
 const withheld_event = @import("../steps.zig").withheld_event;
 const mark_env = @import("../steps.zig").mark_env;
 const ran_env = @import("../steps.zig").ran_env;
+const forgeCopy = @import("../steps.zig").forgeCopy;
 const volatile_env = @import("../steps.zig").volatile_env;
 const volatile_sentinel = @import("../steps.zig").volatile_sentinel;
 const readsRunSpecific = @import("../steps.zig").readsRunSpecific;
@@ -193,7 +194,7 @@ fn writeRunScript(
         sc.withhold_volatile,
         fc,
         action_name,
-        sc.forgejo_twins,
+        sc.forge,
     );
     try writeShellCommand(w, arena, sc.shell, path);
     try w.writeAll(")\nrc=$?\n");
@@ -351,7 +352,7 @@ pub fn writeEnvCommand(
     withhold_volatile: bool,
     fc: u32,
     action_name: []const u8,
-    forgejo_twins: bool,
+    forge: job_mod.Forge,
 ) !void {
     try w.writeAll(env_cmd);
     for (secret_env, 0..) |_, i| try w.print("-u {s} ", .{try secretAlias(arena, i)});
@@ -359,15 +360,17 @@ pub fn writeEnvCommand(
     try w.writeAll("-u " ++ ran_env ++ " -u " ++ mark_env ++ " ");
     // Before the step's own env, so a workflow that sets one of these itself still wins.
     if (withhold_volatile) for (volatile_env) |name| {
-        try shellQuote(w, try std.fmt.allocPrint(arena, "{s}=" ++ volatile_sentinel, .{name}));
-        try w.writeByte(' ');
+        for ([_]?[]const u8{ name, try forgeCopy(arena, forge, name) }) |n| {
+            try shellQuote(w, try std.fmt.allocPrint(arena, "{s}=" ++ volatile_sentinel, .{n orelse continue}));
+            try w.writeByte(' ');
+        }
     };
     for (env) |e| {
         const pair = try std.fmt.allocPrint(arena, "{s}={s}", .{ e.name, e.value });
         try shellQuote(w, pair);
         try w.writeByte(' ');
         // Next to its GitHub name, so a later entry of either name overrides both.
-        if (forgejo_twins) if (forgejoTwin(e.name)) |suffix| {
+        if (forge == .forgejo) if (forgejoTwin(e.name)) |suffix| {
             try shellQuote(w, try std.fmt.allocPrint(arena, "FORGEJO_{s}={s}", .{ suffix, e.value }));
             try w.writeByte(' ');
         };
@@ -395,7 +398,7 @@ pub fn writeEnvCommand(
     }
     try shellQuote(w, try std.fmt.allocPrint(arena, "GITHUB_ACTION={s}", .{action_name}));
     try w.writeByte(' ');
-    if (forgejo_twins) {
+    if (forge == .forgejo) {
         try shellQuote(w, try std.fmt.allocPrint(arena, "FORGEJO_ACTION={s}", .{action_name}));
         try w.writeByte(' ');
     }
@@ -521,7 +524,7 @@ test "a Forgejo step's GITHUB_ACTION, _PATH, _REPOSITORY and _REF have FORGEJO_ 
     var run: Resolved = .{ .run = .{ .script = "true", .shell = "sh", .working_directory = null, .env = &env } };
     const plain = try stepScript(a.allocator(), 1, run, "o/r");
     try std.testing.expect(std.mem.indexOf(u8, plain, "FORGEJO_") == null);
-    run.run.forgejo_twins = true;
+    run.run.forge = .forgejo;
     const w = try stepScript(a.allocator(), 1, run, "o/r");
     // Each twin follows its GitHub name, so a later entry of either name sets both.
     try std.testing.expect(std.mem.indexOf(u8, w, "'GITHUB_ACTION_PATH=/github/_actions/o/r/v1' 'FORGEJO_ACTION_PATH=/github/_actions/o/r/v1' ") != null);

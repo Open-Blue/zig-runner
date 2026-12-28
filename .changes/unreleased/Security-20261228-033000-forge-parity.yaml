@@ -1,0 +1,3 @@
+kind: Security
+body: 'On Forgejo, a step''s summary (`GITHUB_STEP_SUMMARY`) is masked like its log before it is sent to the instance: the job''s secrets, and the values steps add with `::add-mask::`.'
+time: 2026-12-28T03:30:00.000000-05:00

@@ -16,6 +16,7 @@ const lacksValue = @import("../steps.zig").lacksValue;
 const withEntries = @import("../steps.zig").withEntries;
 const reach = @import("../gitea/reach.zig");
 const event_path = @import("../steps.zig").event_path;
+const forgeCopy = @import("../steps.zig").forgeCopy;
 const isVolatile = @import("../steps.zig").isVolatile;
 const testJob = @import("../testing/steps.zig").testJob;
 const testStep = @import("../testing/steps.zig").testStep;
@@ -501,24 +502,11 @@ fn forgeEnv(ev: *const Evaluator, out: *std.ArrayList(job_mod.EnvVar)) !void {
                 .{ .name = "FORGEJO_ACTIONS", .value = "true" },
                 .{ .name = "FORGEJO_ACTIONS_RUNNER_VERSION", .value = version },
             });
-            const copied = [_][]const u8{
-                "WORKFLOW",  "RUN_ATTEMPT", "RUN_ID",     "RUN_NUMBER", "ACTOR",        "REPOSITORY",        "EVENT_NAME",       "EVENT_PATH",
-                "WORKSPACE", "SHA",         "REF",        "REF_NAME",   "REF_TYPE",     "JOB",               "REPOSITORY_OWNER", "RETENTION_DAYS",
-                "BASE_REF",  "HEAD_REF",    "SERVER_URL", "API_URL",    "WORKFLOW_REF",
-                // Empty here, as their GitHub names are outside an action; an action's steps get
-                // both set to the action's (`scripts.writeEnvCommand`, `docker_action.processEnv`).
-                "ACTION_REPOSITORY", "ACTION_REF",
-            };
-            const n = out.items.len;
-            for (copied) |suffix| {
-                const from = try std.fmt.allocPrint(ev.arena, "GITHUB_{s}", .{suffix});
-                for (out.items[0..n]) |e| if (std.mem.eql(u8, e.name, from)) {
-                    try out.append(ev.arena, .{
-                        .name = try std.fmt.allocPrint(ev.arena, "FORGEJO_{s}", .{suffix}),
-                        .value = e.value,
-                    });
-                    break;
-                };
+            // By index: an append can move the list.
+            for (0..out.items.len) |i| {
+                const e = out.items[i];
+                if (try forgeCopy(ev.arena, .forgejo, e.name)) |name|
+                    try out.append(ev.arena, .{ .name = name, .value = e.value });
             }
         },
     }

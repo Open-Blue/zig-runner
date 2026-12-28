@@ -12732,6 +12732,38 @@ test "native step cache: steps with secrets or run-specific values always run, a
     try std.testing.expectEqual(@as(usize, 2), runs(arena, c.shared, "opted-out"));
 }
 
+test "native step cache: a Gitea or Forgejo job run again is replayed, its forge's names for the run in no key" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    for ([_]job_mod.Forge{ .gitea, .forgejo }) |forge| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const c = try cachedConfig(arena, &tmp);
+        const own: []const u8 = if (forge == .gitea) "GITEA_RUN_ID" else "FORGEJO_RUN_ID";
+        // The first reads the run without naming it: it is replayed, so it is given none. The second
+        // names it: it runs every time, and has the real one.
+        const unnamed = testStep("echo x >> /shared/unnamed; v=RUN_ID; env | grep \"^[A-Z]*_$v=\" | sort");
+        const named = testStep(try std.fmt.allocPrint(arena, "echo x >> /shared/named; echo \"run is ${s}\"", .{own}));
+        var job = testJob(&.{ unnamed, named });
+        job.github.forge = forge;
+        for ([_][]const u8{ "41", "42" }) |run| {
+            job.context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.fmt.allocPrint(arena,
+                \\{{"github":{{"t":2,"d":[{{"k":"run_id","v":"{s}"}},{{"k":"run_number","v":"{s}"}},{{"k":"sha","v":"c0ffee{s}"}}]}}}}
+            , .{ run, run, run }), .{});
+            const r = try runCached(arena, c.cfg, job, run);
+            try expectSucceeded(r);
+            try expectLines(r.text, &.{
+                try std.fmt.allocPrint(arena, "{s}={s}", .{ own, job_steps.volatile_sentinel }),
+                "GITHUB_RUN_ID=" ++ job_steps.volatile_sentinel,
+                try std.fmt.allocPrint(arena, "run is {s}", .{run}),
+            });
+        }
+        try std.testing.expectEqual(@as(usize, 1), runs(arena, c.shared, "unnamed"));
+        try std.testing.expectEqual(@as(usize, 2), runs(arena, c.shared, "named"));
+    }
+}
+
 test "nothing is keyed above a layer with no key: what a Docker action or a mount left is in no key" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();

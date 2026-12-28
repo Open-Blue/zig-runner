@@ -94,6 +94,30 @@ jobs:
           test -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
 EOF
 		;;
+	# The second run is told it is one (`again`), and compares what its first step wrote, which names
+	# nothing of the run, with what the first run's did.
+	replay)
+		cat <<'EOF'
+name: replay
+on:
+  workflow_dispatch:
+    inputs:
+      again: {type: string, default: "no"}
+jobs:
+  j:
+    runs-on: live
+    steps:
+      - run: date +%s%N > stamp
+      - uses: https://github.com/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with: {path: earlier, key: replay-none, restore-keys: replay-}
+      - run: |
+          echo "again: ${{ inputs.again }}; stamp $(cat stamp), earlier $(cat earlier || true)"
+          test "${{ inputs.again }}" = no || cmp stamp earlier
+          cp stamp earlier
+      - uses: https://github.com/actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with: {path: earlier, key: "replay-${{ github.run_id }}"}
+EOF
+		;;
 	# A burst: three jobs at once, which a pool of three takes in one fetch from a Forgejo that
 	# has `taskCapacity` (14 and later); forge-live.sh looks for that fetch in the runner's log.
 	burst)
