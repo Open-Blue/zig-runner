@@ -5530,7 +5530,7 @@ fn pullProvisioned(b: *Backend, as_runner: bool) !?oci.Image {
     const ref = try provisioned.reference(arena, b.provisioned_image, b.provisioned_pins, .of(as_runner)) orelse
         return null;
     var why: []const u8 = "";
-    const img = b.pullBefore(ref, null, provisioned_pull_deadline, &why) catch |e| {
+    const img = b.pullBefore(ref, null, provisioned_pull_deadline, false, &why) catch |e| {
         // A cancel is not a pull that failed: no other image is pulled in its place.
         if (e == error.Canceled) return e;
         try b.notes.append(arena, try provisioned.fallbackNote(arena, ref, if (why.len > 0) why else @errorName(e)));
@@ -6270,7 +6270,7 @@ test "a musl image is told by its /lib, never through a symlink" {
 
 /// `image` pulled into the store, or found there (`oci/image.zig`), within `pull_deadline`.
 fn pull(b: *Backend, image: []const u8, creds: ?registry.Credentials, why: *[]const u8) !oci.Image {
-    return b.pullBefore(image, creds, pull_deadline, why);
+    return b.pullBefore(image, creds, pull_deadline, true, why);
 }
 
 /// `pull` within `deadline`.
@@ -6279,9 +6279,17 @@ fn pullBefore(
     image: []const u8,
     creds: ?registry.Credentials,
     deadline: std.Io.Duration,
+    keep_blobs: bool,
     why: *[]const u8,
 ) !oci.Image {
-    const img = try pullWithin(b.arena, b.gpa, b.io, b.store_cfg.root, b.how.userns == .mapped, image, creds, null, deadline, b.gate, b.image_tag_ttl_s, why);
+    const img = try pullWithin(b.arena, b.gpa, b.io, b.store_cfg.root, .{
+        .image = image,
+        .creds = creds,
+        .owners = b.how.userns == .mapped,
+        .keep_blobs = keep_blobs,
+        .gate = b.gate,
+        .tag_ttl_s = b.image_tag_ttl_s,
+    }, deadline, why);
     errdefer img.lock.close(b.io);
     // Held to the job's end, as its layers are: eviction leaves it alone (`evict.zig`).
     try b.held.append(b.arena, img.lock);
@@ -6304,7 +6312,7 @@ pub fn pullAt(
     tag_ttl_s: u32,
     why: *[]const u8,
 ) !oci.Image {
-    return pullWithin(arena, gpa, io, root, owners, image, creds, tokens, pull_deadline, null, tag_ttl_s, why);
+    return pullWithin(arena, gpa, io, root, .{ .image = image, .creds = creds, .tokens = tokens, .owners = owners, .tag_ttl_s = tag_ttl_s }, pull_deadline, why);
 }
 
 fn pullWithin(
@@ -6312,17 +6320,11 @@ fn pullWithin(
     gpa: Allocator,
     io: std.Io,
     root: []const u8,
-    owners: bool,
-    image: []const u8,
-    creds: ?registry.Credentials,
-    tokens: ?*registry.TokenSource,
+    req: oci.Request,
     deadline: std.Io.Duration,
-    gate: ?*admission.Gate,
-    tag_ttl_s: u32,
     why: *[]const u8,
 ) !oci.Image {
     const store: ImageStore = .{ .root = root };
-    const req: oci.Request = .{ .image = image, .creds = creds, .tokens = tokens, .owners = owners, .gate = gate, .tag_ttl_s = tag_ttl_s };
     const r = try http.within(io, deadline, pullInto, .{
         arena, gpa, io, store, req, why,
     });

@@ -274,8 +274,9 @@ pub const Client = struct {
         return if (validDigest(c.content_digest)) c.content_digest else null;
     }
 
-    /// A blob into `file`, checked against its digest and size as it arrives.
-    pub fn blob(c: *Client, digest: []const u8, size: u64, file: std.Io.File, landing: ?*Landing) !void {
+    /// A blob into `file`, or with none through `landing`, checked against its digest and size as
+    /// it arrives.
+    pub fn blob(c: *Client, digest: []const u8, size: u64, file: ?std.Io.File, landing: ?*Landing) !void {
         const url = try std.fmt.allocPrint(c.arena, "{s}://{s}/v2/{s}/blobs/{s}", .{
             c.ref.scheme(), c.ref.host, c.ref.repository, digest,
         });
@@ -1029,7 +1030,7 @@ fn basic(arena: Allocator, cr: Credentials) ![]const u8 {
 pub const Body = union(enum) {
     memory: struct { arena: Allocator, limit: usize, bytes: std.ArrayList(u8) = .empty },
     file: struct {
-        file: std.Io.File,
+        file: ?std.Io.File,
         limit: u64,
         written: u64 = 0,
         hash: Sha256 = .init(.{}),
@@ -1045,10 +1046,13 @@ pub const Body = union(enum) {
         if (b.* != .file) return;
         const f = &b.file;
         if (f.pending_len == 0) return;
-        try writeAll(f.file, f.pending[0..f.pending_len]);
-        // Into the store: its floor is looked at every so often (`disk.grew`).
-        disk.grew(f.pending_len);
-        if (f.landing) |l| l.to.add(l.io, f.pending_len);
+        const data = f.pending[0..f.pending_len];
+        if (f.file) |file| {
+            try writeAll(file, data);
+            // Into the store: its floor is looked at every so often (`disk.grew`).
+            disk.grew(data.len);
+            if (f.landing) |l| l.to.add(l.io, data.len);
+        } else if (f.landing) |l| try l.to.pass(l.io, data);
         f.pending_len = 0;
     }
 
