@@ -7357,6 +7357,8 @@ fn cancelSweep(how: SweepHook.How) !void {
     // fewer would test less than it says, and a phase added later is swept or listed here.
     var unreached: std.EnumSet(phases.Phase) = .initMany(&.{ .image, .provision, .syncfs, .flatten });
     if (std.os.linux.geteuid() != 0) for ([_]phases.Phase{ .slot, .nat, .netns }) |p| unreached.insert(p);
+    // Nor a settle where the kernel has no unique mount ids (before Linux 6.8): each publish syncs first.
+    if (Store.epochOf(io, root) == null) unreached.insert(.settle);
 
     // ZIG_TEST_CANCEL_SWEEP=one (zig-race-tests.sh's, for the stress rounds and Valgrind, which
     // run this test again and again and whose rounds have a time limit): one phase, picked from
@@ -11037,9 +11039,14 @@ test "a container job's ports: published on the host, never another job's nor a 
 
 /// Mounts a filesystem of `fstype` at `path` (made first) with `flags`, for the root tests of host
 /// paths: an allowed directory must be on a `nosuid,nodev` mount, and the work directory is not.
-fn testMount(arena: Allocator, path: []const u8, fstype: [*:0]const u8, flags: u32) !void {
+/// A null `fstype` is the directory itself, bound in place: a tmpfs is idmapped only from Linux 6.3.
+fn testMount(arena: Allocator, path: []const u8, fstype: ?[*:0]const u8, flags: u32) !void {
+    const linux = std.os.linux;
     const z = try arena.dupeSentinel(u8, path, 0);
-    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.mount(fstype, z, fstype, flags, 0)));
+    if (fstype) |t| return std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mount(t, z, t, flags, 0)));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mount(z, z, null, linux.MS.BIND, 0)));
+    // A bind takes its flags only when mounted again.
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mount(null, z, null, linux.MS.BIND | linux.MS.REMOUNT | flags, 0)));
 }
 
 fn testUnmount(arena: Allocator, path: []const u8) void {
@@ -11094,7 +11101,7 @@ test "a container job's host-path volumes: only where the operator allows, nosui
     }
 
     // What an operator does: the allowed tree on a nosuid,nodev mount.
-    try testMount(arena, host, "tmpfs", std.os.linux.MS.NOSUID | std.os.linux.MS.NODEV);
+    try testMount(arena, host, null, std.os.linux.MS.NOSUID | std.os.linux.MS.NODEV);
     defer testUnmount(arena, host);
     for ([_][]const u8{ "host/allowed/data/sub", "host/allowed/plain", "host/outside" }) |d| try tmp.dir.createDirPath(io, d);
     try tmp.dir.writeFile(io, .{ .sub_path = "host/allowed/data/from-host", .data = "host file\n" });
@@ -11236,7 +11243,7 @@ test "a container job's host path inside another bind through the image's symlin
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const host = try std.fmt.allocPrint(arena, "{s}/host", .{root});
     try tmp.dir.createDirPath(io, "host");
-    try testMount(arena, host, "tmpfs", std.os.linux.MS.NOSUID | std.os.linux.MS.NODEV);
+    try testMount(arena, host, null, std.os.linux.MS.NOSUID | std.os.linux.MS.NODEV);
     defer testUnmount(arena, host);
     for ([_][]const u8{ "host/one", "host/two" }) |d| try tmp.dir.createDirPath(io, d);
     cfg.host_paths = try testHostPaths(arena, host);
@@ -11451,7 +11458,7 @@ test "a container job's named volume and host path together: both bound, nesting
     const image = try server.image(arena, "test/bothvol:1");
     const host = try std.fmt.allocPrint(arena, "{s}/host", .{root});
     try tmp.dir.createDirPath(io, "host");
-    try testMount(arena, host, "tmpfs", std.os.linux.MS.NOSUID | std.os.linux.MS.NODEV);
+    try testMount(arena, host, null, std.os.linux.MS.NOSUID | std.os.linux.MS.NODEV);
     defer testUnmount(arena, host);
     try tmp.dir.createDirPath(io, "host/data");
     try tmp.dir.writeFile(io, .{ .sub_path = "host/data/from-host", .data = "host file\n" });
@@ -11546,7 +11553,7 @@ test "a container job's ports, host path and named volume together: each carried
     defer server.stop();
     const host = try std.fmt.allocPrint(arena, "{s}/host", .{root});
     try tmp.dir.createDirPath(io, "host");
-    try testMount(arena, host, "tmpfs", linux.MS.NOSUID | linux.MS.NODEV);
+    try testMount(arena, host, null, linux.MS.NOSUID | linux.MS.NODEV);
     defer testUnmount(arena, host);
     try tmp.dir.createDirPath(io, "host/data");
     try tmp.dir.writeFile(io, .{ .sub_path = "host/data/from-host", .data = "host file\n" });

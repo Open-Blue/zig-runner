@@ -121,7 +121,7 @@ holds no pull request.
 | `security` | pull requests, weekly | gitleaks, cargo-deny and dependency review |
 | `codeql` | pull requests (not docs-only), `main`, weekly (not the merge queue) | CodeQL `security-extended` |
 | `analysis` | nightly; pull requests once ready, lighter | fuzzing, Valgrind, ThreadSanitizer, stress, every test with its sweeps in full (nightly) |
-| `compare` | weekly | the comparison tools against the implementations they follow |
+| `compare` | weekly, by hand | the comparison tools against the implementations they follow; the oldest kernel, the image's tools, speed |
 | `scorecard` | weekly | [OpenSSF Scorecard](https://scorecard.dev) |
 
 Dependency updates come from Dependabot (`.github/dependabot.yml`), as in actions/runner: see
@@ -443,6 +443,20 @@ owners, sizes, hashes, link targets) and the image configs; a fixture's `differe
 what the native build does differently on purpose. It also lints the tools' own Go
 (`.github/scripts/go-lint.sh`: `go vet`, a pinned staticcheck, the race detector, and govulncheck
 for information).
+
+Three more checks run with them, for what no pull request shows:
+
+- **Root tests on Linux 5.19** (`oldest-kernel.sh`): the oldest kernel the runner supports. Every
+  other machine here has a newer one. The tests are compiled on the job's machine and run as root in
+  a VM: Ubuntu 26.04, as the host, on the 5.19 kernel Ubuntu 22.04 had.
+- **The default image's tools** (`image-tools.sh`): the versions pinned in
+  `runner/src/steps/set_up.zig` against those GitHub's own image lists.
+- **Speed** (`speed-compare.sh`): the same job on the last release and on `main`, in turns on one
+  machine, with a real Gitea; the table is in the run's summary. By hand on a branch
+  (`gh workflow run compare.yml --ref BRANCH`), the base is `main`, or `-f base=REF`.
+
+A weekly run that does not pass opens an issue, and the next that passes closes it. For Speed that
+is a job more than 20% slower, and by more than the times vary; by hand it never fails for the time.
 
 ### store model
 

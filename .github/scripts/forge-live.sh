@@ -31,12 +31,14 @@
 #              answer with a task (forge-live-proxy.py); the fetch after it, with the same request
 #              key, must be answered that task, and the run must end `success`
 #
-#   forge-live.sh --forge gitea|forgejo --bin PATH [--out DIR] [--setup-only]
+#   forge-live.sh --forge gitea|forgejo --bin PATH [--out DIR] [--setup-only | --speed N]
 #       --forge       which instance to start (ZR_FORGE_IMAGE overrides its image)
 #       --bin         the runner (a static musl build: e2e.sh build)
 #       --out         where the runner's log and the run logs go (a new directory under $ZR_FORGE_DIR)
 #       --setup-only  start the instance, make the repositories and the registration token, check
 #                     that they are there and stop (no runner, nothing privileged)
+#       --speed       not the checks: N runs of the `speed` workflow, one at a time, whose times the
+#                     runner's log has (speed-compare.sh)
 #
 # Environment: ZR_FORGE_HOST (the instance's address; the VM's own address, or the loopback for --setup-only),
 # ZR_FORGE_DIR (~/.cache/zr-forge-live), ZR_FORGE_PORT (3398; the proxy's is the next), ZR_FORGE_LOCK
@@ -46,7 +48,7 @@
 # container's name does not resolve there.
 set -euo pipefail
 main() {
-	forge=gitea bin="" out="" setup_only=0
+	forge=gitea bin="" out="" setup_only=0 speed=0
 	dir=${ZR_FORGE_DIR:-$HOME/.cache/zr-forge-live}
 	while (($#)); do
 		case $1 in
@@ -54,6 +56,7 @@ main() {
 		--bin) bin=$2 && shift 2 ;;
 		--out) out=$2 && shift 2 ;;
 		--setup-only) setup_only=1 && shift ;;
+		--speed) speed=$2 && shift 2 ;;
 		*) sed -n '2,/^set -e/p' "$0" | sed 's/^# \{0,1\}//' | head -n -1 && exit 2 ;;
 		esac
 	done
@@ -99,7 +102,7 @@ main() {
 
 	if ((! setup_only)) && [[ ${ZR_FORGE_LOCKED:-} != 1 ]]; then
 		mkdir -p "$(dirname "$lock")"
-		ZR_FORGE_LOCKED=1 exec flock "$lock" "$0" --forge "$forge" --bin "$bin" --out "$out"
+		ZR_FORGE_LOCKED=1 exec flock "$lock" "$0" --forge "$forge" --bin "$bin" --out "$out" --speed "$speed"
 	fi
 	((setup_only)) || [[ -x $bin ]] || { echo "no runner at $bin" >&2 && exit 1; }
 	mkdir -p "$out" "$dir"
@@ -147,6 +150,7 @@ main() {
 	workflows="actions env services artifacts features cache-save cache-restore cache-pr cache-check replay burst"
 	((oidc)) && workflows+=" oidc"
 	((recover)) && workflows+=" pick lost"
+	((speed == 0)) || workflows=speed
 	echo "forge-live: $forge $version: several tasks a fetch checked: $batch, OIDC checked: $oidc, a lost answer checked: $recover"
 	docker exec -u git "$instance" "$cli" admin user create --admin --username zradmin --email zr@localhost \
 		--password "$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')" --must-change-password=false >/dev/null
@@ -176,7 +180,7 @@ main() {
 	for w in $workflows; do
 		put main ".gitea/workflows/$w.yml" "$(workflow "$w" "$url" "$port" "$prefix")"
 	done
-	api "$url/api/v1/repos/zradmin/main/contents/.gitea/workflows/actions.yml" >/dev/null
+	api "$url/api/v1/repos/zradmin/main/contents/.gitea/workflows/${workflows%% *}.yml" >/dev/null
 	if ((setup_only)); then
 		echo "forge-live: $forge is up at $url, repositories and workflows made, registration token made"
 		exit 0
@@ -339,6 +343,13 @@ IN
 			"$url/api/v1/repos/zrfork/main/contents/fork.txt"
 		api -o /dev/null -X POST -d '{"head":"zrfork:main","base":"main","title":"from a fork"}' "$url/api/v1/repos/zradmin/main/pulls"
 	}
+	if ((speed)); then
+		for ((n = 0; n < speed; n++)); do
+			run_one speed success "$(latest)" dispatch speed "{\"n\":\"$n-$RANDOM\"}"
+		done
+		((failed == 0)) || tail -n 80 "$out/runner.log" >&2
+		exit "$failed"
+	fi
 	for w in actions env services artifacts features cache-save cache-restore; do
 		want=success
 		[[ $w == features ]] && want=failure # its last step fails on purpose

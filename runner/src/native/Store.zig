@@ -499,7 +499,7 @@ pub const Epoch = struct {
 
 /// The epoch of the filesystem `path` is on, or null when the boot id or the mount's unique id
 /// (Linux 6.8) cannot be read: a publish then syncs before it renames.
-noinline fn epochOf(io: std.Io, path: []const u8) ?Epoch {
+pub noinline fn epochOf(io: std.Io, path: []const u8) ?Epoch {
     const boot = bootId(io) orelse return null;
     var buf: [linux.PATH_MAX]u8 = undefined;
     const z = cPath(&buf, path) orelse return null;

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The analysis workflow's nightly result as an issue, so that a night that fails, or is cut off at a
+# A scheduled workflow's result (analysis nightly, compare weekly) as an issue, so that a night that fails, or is cut off at a
 # job's time limit, is seen: a scheduled run has no pull request to turn red, and its eight stress
 # jobs ran into their limit four nights in a row before anyone looked.
 #
@@ -8,10 +8,10 @@
 # A night with a job that did not succeed opens the issue, or adds a comment to the open one; the
 # next night that passes closes it. One issue at a time, found by its title.
 #
-# Environment: NEEDS (the workflow's `toJSON(needs)`), RUN_URL, GH_TOKEN (issues: write),
+# Environment: NEEDS (the workflow's `toJSON(needs)`), ISSUE_TITLE (default the nightly's), RUN_URL, GH_TOKEN (issues: write),
 # GITHUB_REPOSITORY.
 set -euo pipefail
-title="The nightly analysis run does not pass"
+title=${ISSUE_TITLE:-The nightly analysis run does not pass}
 
 bad=$(jq -r 'to_entries[] | select(.value.result != "success") | "- `\(.key)`: \(.value.result)"' <<<"$NEEDS")
 open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --search "in:title \"$title\"" \
