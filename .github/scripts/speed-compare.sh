@@ -13,8 +13,8 @@
 # on a shared machine says where to look and not whether the code works, unless SPEED_LIMIT says
 # from how many percent it is one: the weekly run's, so that a clear slowdown opens its issue.
 set -euo pipefail
-base=$(realpath "${1:?usage: speed-compare.sh BASE NEW [ROUNDS] [RUNS]}")
-new=$(realpath "${2:?usage: speed-compare.sh BASE NEW [ROUNDS] [RUNS]}")
+usage="usage: speed-compare.sh BASE NEW [ROUNDS] [RUNS]"
+declare -A bin=([base]=$(realpath "${1:?$usage}") [new]=$(realpath "${2:?$usage}"))
 rounds=${3:-2}
 runs=${4:-10}
 out=${SPEED_OUT:-$(mktemp -d)}
@@ -24,7 +24,7 @@ for ((round = 1; round <= rounds; round++)); do
 	order=(base new)
 	((round % 2)) || order=(new base)
 	for build in "${order[@]}"; do
-		"$here/forge-live.sh" --forge gitea --bin "${!build}" --out "$out/$build-$round" --speed "$((runs + 1))" >&2
+		"$here/forge-live.sh" --forge gitea --bin "${bin[$build]}" --out "$out/$build-$round" --speed "$((runs + 1))" >&2
 		# The first job fills the store: not counted.
 		grep -a "native phases (ms): " "$out/$build-$round/runner.log" | tail -n +2 | sed "s/^/$build /" >>"$out/phases"
 	done

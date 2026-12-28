@@ -15248,10 +15248,10 @@ test "root runner: all native jobs together stay under the limit on their parent
     cfg.cgroup.memory_max_mb = 350;
     cfg.cgroup.memory_total_mb = 400;
     const Run = struct {
-        fn one(arena_: Allocator, cfg_: Config, out: *[]const u8) void {
-            const r = runNativeJob(arena_, cfg_, testJob(&.{testStep("python3 -c 'import time; " ++
-                "x = b\"x\" * (300 << 20); print(\"held\", flush=True); time.sleep(8)' || " ++
-                "echo exit=$?")}), .root) catch return;
+        fn one(arena_: Allocator, cfg_: Config, hold: []const u8, out: *[]const u8, done: *std.atomic.Value(bool)) void {
+            defer done.store(true, .release);
+            const script = std.fmt.allocPrint(arena_, "python3 -c 'import time; x = b\"x\" * (300 << 20); {s}' || echo exit=$?", .{hold}) catch return;
+            const r = runNativeJob(arena_, cfg_, testJob(&.{testStep(script)}), .root) catch return;
             out.* = r.text;
         }
     };
@@ -15261,9 +15261,14 @@ test "root runner: all native jobs together stay under the limit on their parent
         .init(std.testing.allocator),
     };
     defer for (&arenas) |*x| x.deinit();
-    var first = try io.concurrent(Run.one, .{ arenas[0].allocator(), cfg, &texts[0] });
-    try io.sleep(.fromSeconds(3), .awake);
-    Run.one(arenas[1].allocator(), cfg, &texts[1]);
+    var dones: [2]std.atomic.Value(bool) = @splat(.init(false));
+    // The first holds its memory until the second has ended, however long that one takes to start.
+    var first = try io.concurrent(Run.one, .{ arenas[0].allocator(), cfg, "time.sleep(3600)", &texts[0], &dones[0] });
+    while (!dones[0].load(.acquire) and (admission.readCgroupBytes(io, parent.dir, "memory.current") orelse 0) < 300 << 20)
+        try io.sleep(.fromMilliseconds(20), .awake);
+    Run.one(arenas[1].allocator(), cfg, "pass", &texts[1], &dones[1]);
+    const kill = try std.fs.path.join(arena, &.{ parent.dir, "cgroup.kill" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = kill, .data = "1", .flags = .{ .truncate = false } });
     first.await(io);
     for (texts) |t| try expectLines(t, &.{
         "with memory.max 350 MB",

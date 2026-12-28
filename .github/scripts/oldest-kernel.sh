@@ -26,8 +26,16 @@ shift
 	exit 1
 }
 
-work=$(mktemp -d)
+# Not /tmp, which may be a tmpfs: the VM's disk takes some GB.
+work=$(mktemp -d -p "${RUNNER_TEMP:-/var/tmp}")
+free=$(df --output=avail -BG "$work" | tail -n 1 | tr -dc 0-9)
+((free >= 12)) || {
+	echo "oldest-kernel: $work has $free GB free, and the VM's disk needs 12: a full one fails tests that are not at fault" >&2
+	rmdir "$work"
+	exit 1
+}
 mnt=$work/mnt
+# shellcheck disable=SC2329 # run by the trap
 cleanup() {
 	if mountpoint -q "$mnt"; then sudo umount "$mnt"; fi
 	rm -rf "$work"
@@ -61,7 +69,8 @@ sudo cp -r "$work/kernel/lib/modules/$kernel" "$mnt/usr/lib/modules/"
 sudo depmod -b "$mnt/usr" "$kernel" 2>/dev/null || sudo depmod -b "$mnt" "$kernel"
 : | sudo tee "$mnt/etc/fstab" >/dev/null
 sudo touch "$mnt/etc/cloud/cloud-init.disabled"
-printf '[Match]\nType=ether\n[Network]\nDHCP=yes\n' | sudo tee "$mnt/etc/systemd/network/10-dhcp.network" >/dev/null
+# The VM's own card only: networkd would take the jobs' interfaces off the runner's bridge.
+printf '[Match]\nName=en*\n[Network]\nDHCP=yes\n' | sudo tee "$mnt/etc/systemd/network/10-dhcp.network" >/dev/null
 
 # The files, at their own paths. The checkout without its history and the compiler's cache.
 top=$(cd "$(dirname "$0")/../.." && pwd)
