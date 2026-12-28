@@ -533,6 +533,10 @@ const Parser = struct {
             '&', '*', '!' => return p.unsupported(l, "anchors, aliases and tags"),
             else => if (cannotStartPlain(rest)) return p.invalid(l, "a character that cannot start a value"),
         }
+        // `key: some: text`: a value with a `: ` in it needs quotes.
+        var first = l;
+        first.text = rest;
+        if (keyEnd(first)) |_| return p.invalid(l, "mapping values are not allowed here");
         var buf: std.ArrayList(u8) = .empty;
         try buf.appendSlice(p.arena, rest);
         var commented = commentAt(std.mem.trim(u8, rest_in, " \t")) != null;
@@ -1327,11 +1331,11 @@ test "plain scalars continue on following lines; expressions keep their colons" 
     const n = try parse(a.allocator(),
         \\description: first part
         \\  second part
-        \\if: ${{ inputs.x == 'a: b' && github.event_name }}
+        \\if: ${{ inputs.x == 'a:b' && github.event_name }}
         \\value: ${{ steps.exec.outputs.stdout }}
     , null);
     try expectStr(n.get("description"), "first part second part");
-    try expectStr(n.get("if"), "${{ inputs.x == 'a: b' && github.event_name }}");
+    try expectStr(n.get("if"), "${{ inputs.x == 'a:b' && github.event_name }}");
     try expectStr(n.get("value"), "${{ steps.exec.outputs.stdout }}");
 }
 
@@ -1698,6 +1702,13 @@ test "constructs outside the subset are rejected, not misread" {
         .{ .src = "a: {[a]: b}\n", .err = error.UnsupportedYaml },
         .{ .src = "a:\n\tb: 1\n", .err = error.InvalidYaml },
         .{ .src = "a: b\n  c: d\n", .err = error.InvalidYaml },
+        .{ .src = "a: b: c\n", .err = error.InvalidYaml },
+        .{ .src = "if: ${{ inputs.x == 'a: b' }}\n", .err = error.InvalidYaml },
+        .{ .src = "a: b:\n", .err = error.InvalidYaml },
+        .{ .src = "a: b: # note\n", .err = error.InvalidYaml },
+        .{ .src = "a: b:\tc\n", .err = error.InvalidYaml },
+        .{ .src = "a: http://x:\n", .err = error.InvalidYaml },
+        .{ .src = "- a: b:\n", .err = error.InvalidYaml },
     };
     for (cases) |c| {
         var d: Diag = .{};

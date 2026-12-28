@@ -1,0 +1,6 @@
+component: Jobs and steps
+kind: Fixed
+body: 'An `action.yml` with a value such as `key: some: text`, which YAML needs in quotes, is refused with its line, as GitHub refuses it, instead of being read as text.'
+time: 2026-12-28T12:34:22.85069-05:00
+custom:
+    PR: "1010"
