@@ -12545,7 +12545,7 @@ fn defaultImageJob(comptime release: job_steps.ubuntu.Release, ready: bool) !voi
     var steps = [_]job_mod.Step{
         testStep("set -e; git --version; python3 --version; jq --version; " ++
             "grep PRETTY /etc/os-release; node --version; npm --version; npx --version; yarn --version; " ++
-            "docker --version; docker buildx version; gh --version; " ++
+            "docker --version; docker buildx version; docker compose version; gh --version; " ++
             "mvn -v; echo \"mvn $(readlink /usr/bin/mvn)\"; " ++
             "\"$JAVA_HOME/bin/javac\" -version; echo \"java home: $" ++ comptime set_up.Java.of(release).env_name ++ "\"; " ++
             "cmake --version; ninja --version; clang --version; cc --version; " ++
@@ -12598,19 +12598,19 @@ fn defaultImageJob(comptime release: job_steps.ubuntu.Release, ready: bool) !voi
     };
     for (own) |e| try std.testing.expect(std.mem.indexOf(u8, text, e) != null);
     for ([_][]const u8{
-        "Image: ",                             if (ready) "(no apt-get install)" else "Provisioned natively in",
-        "git version",                         "Python 3",
-        "jq-",                                 "Ubuntu " ++ comptime release.version(),
-        "v" ++ tools.node,                     tools.yarn,
-        "Docker version " ++ tools.docker_cli, "github.com/docker/buildx v" ++ tools.buildx,
-        "gh version " ++ tools.gh,             "mvn /usr/share/apache-maven-" ++ tools.maven ++ "/bin/mvn",
-        "PostgreSQL ",                         "-linux-gnu/libz.a",
-        "bc: 42",                              "display: :",
-        "libncurses.so.6",                     "pwsh " ++ tools.powershell,
-        "from-pwsh has 18",                    "exit code 1.",
-        "browser libraries: 4",                "java home: " ++ java.home,
-        "javac " ++ java.version ++ ".",       "Java version: " ++ java.version ++ ".",
-        "small-tools-there",
+        "Image: ",                                                   if (ready) "(no apt-get install)" else "Provisioned natively in",
+        "git version",                                               "Python 3",
+        "jq-",                                                       "Ubuntu " ++ comptime release.version(),
+        "v" ++ tools.node,                                           tools.yarn,
+        "Docker version " ++ tools.docker_cli,                       "github.com/docker/buildx v" ++ tools.buildx,
+        "Docker Compose version v" ++ tools.compose,                 "gh version " ++ tools.gh,
+        "mvn /usr/share/apache-maven-" ++ tools.maven ++ "/bin/mvn", "PostgreSQL ",
+        "-linux-gnu/libz.a",                                         "bc: 42",
+        "display: :",                                                "libncurses.so.6",
+        "pwsh " ++ tools.powershell,                                 "from-pwsh has 18",
+        "exit code 1.",                                              "browser libraries: 4",
+        "java home: " ++ java.home,                                  "javac " ++ java.version ++ ".",
+        "Java version: " ++ java.version ++ ".",                     "small-tools-there",
     }) |e| try std.testing.expect(std.mem.indexOf(u8, text, e) != null);
     try std.testing.expectEqual(!ready, std.mem.indexOf(u8, text, "Provisioned natively in") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "not-stopped") == null);

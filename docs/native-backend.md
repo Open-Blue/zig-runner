@@ -296,15 +296,16 @@ for amd64 and arm64:
 | Maven (`mvn`) | 3.10.2 | 3.9.15 | archive.apache.org (signed, Maven's KEYS) | /usr/share/apache-maven-<version> |
 | Docker CLI (`docker`) | 28.0.4 | 29.4.2 | download.docker.com `docker-ce-cli` for the release (signed InRelease) | /usr/bin |
 | Docker Buildx | 0.39.1 | 0.39.1 | download.docker.com `docker-buildx-plugin` | /usr/libexec/docker/cli-plugins |
+| Docker Compose | 2.38.2 | 5.1.3 | download.docker.com `docker-compose-plugin` | /usr/libexec/docker/cli-plugins |
 | GitHub CLI (`gh`) | 2.106.0 | 2.107.0 | github.com/cli/cli release (its checksums file) | /usr/bin |
 | PowerShell (`pwsh`, `shell: pwsh`) | 7.6.10 | 7.6.11 | github.com/PowerShell/PowerShell release (its hashes.sha256) | /opt/microsoft/powershell/7 |
 
 The Docker CLI is the client only: the daemon side is the job's Docker API at
 `/var/run/docker.sock` ("The job's Docker API"), where the CLI looks without `DOCKER_HOST`. Node's
 C headers are left out (65 MB): node-gyp downloads them when an addon is built. pnpm is
-`corepack enable pnpm` away, as on GitHub, whose image does not have it either. Docker Compose is
-not installed: the job's Docker API serves what most Compose files ask for, but not yet
-`docker compose run` ([docker-api.md](docker-api.md), "Compose").
+`corepack enable pnpm` away, as on GitHub, whose image does not have it either. The
+job's Docker API serves what most Compose files ask for, but not yet `docker compose run`
+([docker-api.md](docker-api.md), "Compose").
 
 **A display, and two libraries.** `xvfb` and `xauth` (`xvfb-run`, for browser tests), `libicu74`
 or `libicu78` (PowerShell's), and `libncurses6` (MariaDB's client). The compatibility sweep's alpine,
