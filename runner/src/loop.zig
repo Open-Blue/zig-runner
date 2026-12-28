@@ -12,6 +12,7 @@ const job_steps = @import("steps.zig");
 const db = @import("db.zig");
 const sink = @import("sink.zig");
 const admission = @import("admission.zig");
+const metrics = @import("metrics.zig");
 const handleJob = @import("loop/job.zig").handleJob;
 const SpoolDir = @import("loop/job.zig").SpoolDir;
 const say = @import("loop/exchange.zig").say;
@@ -105,6 +106,8 @@ pub const Runner = struct {
     /// The pool's pre-warm, told of a Zig seed a job found missing (`Backend.seeds`); null with
     /// none, and a job builds the seed itself.
     seed_builds: ?*job_steps.Backend.SeedBuilds = null,
+    /// What the pool counts for Prometheus (`RUNNER_METRICS_LISTEN`, `metrics.zig`); null with none.
+    metrics: ?*metrics.Metrics = null,
     /// Where each job's log is spooled (`SpoolDir`), shared by the pool; null keeps job logs in
     /// memory, as tests and an empty `Config.log_spool_dir` do.
     spool_dir: ?*const SpoolDir = null,
@@ -266,6 +269,24 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
             break :none null;
         };
     };
+    var counts: metrics.Metrics = .{ .io = c.io, .runners = n, .gate = memory };
+    var endpoint: ?*metrics.Server = null;
+    if (c.cfg.metrics_listen) |addr| {
+        counts.store = c.cfg.nativeStore(c.arena, c.environ) catch "";
+        const e = try c.arena.create(metrics.Server);
+        // Numbers are no reason to stop running jobs: said, and the pool runs without.
+        if (metrics.Server.listen(&counts, addr)) |s| {
+            e.* = s;
+            endpoint = e;
+            try say(c, "metrics: http://{f}/metrics", .{e.listener.socket.address});
+        } else |err| try logfmt.line(c.err, .warn, "metrics_not_listening", "address={f} err={t}", .{ addr, err });
+    }
+    defer if (endpoint) |e| e.listener.deinit(c.io);
+    var scraped: ?std.Io.Future(void) = if (endpoint) |e| c.io.concurrent(metrics.Server.run, .{e}) catch |err| no: {
+        try logfmt.line(c.err, .warn, "metrics_not_served", "err={t}", .{err});
+        break :no null;
+    } else null;
+    defer if (scraped) |*f| f.cancel(c.io);
     // In the background, so no runner waits for it to listen for jobs.
     const warmer = if (n > 0) try Warmer.init(c, memory, n) else null;
     defer if (warmer) |w| w.stop();
@@ -299,6 +320,7 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
         s.* = .{ .c = c, .index = i, .serving = serving };
         s.c.idle = if (idling != null) idle else null;
         if (spool_dir) |*sd| s.c.spool_dir = sd;
+        if (endpoint != null) s.c.metrics = &counts;
         if (memory) |m| {
             s.gate = .{ .pool = m, .slot = i };
             s.c.gate = &s.gate;
@@ -2874,6 +2896,71 @@ test "the pool logs what it trusts once at startup, and warns when prod trusts e
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "trusting every ref") != null);
     const warning = "warn: kind=prod_trusts_every_ref label=prod trusted_refs=*";
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), warning) != null);
+}
+
+/// Stands for a platform's serving: one job counted, then a scrape of the address the pool said.
+const ScrapeServing = struct {
+    out: *std.Io.Writer.Allocating,
+    text: []const u8 = "",
+    off: bool = false,
+
+    pub fn run(s: *ScrapeServing, c: Runner, _: usize) Exit {
+        s.scrape(c) catch return .config;
+        return .done;
+    }
+
+    fn scrape(s: *ScrapeServing, c: Runner) !void {
+        s.off = c.metrics == null;
+        if (s.off) return;
+        var job: metrics.Metrics.Job = .begin(c.metrics);
+        defer job.end();
+        const said = s.out.written();
+        const at = (std.mem.indexOf(u8, said, "metrics: http://") orelse return error.NotSaid) + "metrics: http://".len;
+        const end = std.mem.indexOfScalarPos(u8, said, at, '/') orelse return error.NotSaid;
+        s.text = try metrics.scrapeForTest(c.arena, metrics.parseListen(said[at..end]) orelse return error.NotSaid);
+    }
+};
+
+test "a pool serves its counts where RUNNER_METRICS_LISTEN says, nowhere by default, and runs on when it cannot" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var lock: sink.StdoutSink.Lock = .{ .io = std.testing.io };
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &out.writer, .lock = &lock } };
+    var cfg: Config = .{
+        .gh_token = "",
+        .scope = undefined,
+        .admission = false,
+        .prewarm = false,
+        .log_spool_dir = "",
+        .native_store = "/nonexistent",
+        .metrics_listen = .{ .ip4 = .loopback(0) },
+    };
+    var err_buf: [1024]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    const c = testRunner(arena, &log, &err, &cfg);
+    var s: ScrapeServing = .{ .out = &out };
+    try std.testing.expectEqual(Exit.done, try poolWith(c, 1, &s));
+    try metrics.expectLine(s.text, "zig_runner_runners{state=\"busy\"} 1");
+
+    // The address taken: a warning, and the pool's runners run without counting.
+    const taken: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var holder = try taken.listen(std.testing.io, .{});
+    defer holder.deinit(std.testing.io);
+    cfg.metrics_listen = holder.socket.address;
+    var held: ScrapeServing = .{ .out = &out };
+    try std.testing.expectEqual(Exit.done, try poolWith(c, 1, &held));
+    try std.testing.expect(held.off);
+    try std.testing.expect(std.mem.indexOf(u8, err.buffered(), "warn: kind=metrics_not_listening address=127.0.0.1:") != null);
+
+    cfg.metrics_listen = null;
+    out.clearRetainingCapacity();
+    var off: ScrapeServing = .{ .out = &out };
+    try std.testing.expectEqual(Exit.done, try poolWith(c, 1, &off));
+    try std.testing.expect(off.off);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "metrics:") == null);
 }
 
 test "no pre-warm when it is off, or when the runner trusts no ref" {

@@ -1331,6 +1331,47 @@ minutes (`RUNNER_HEALTH_IDLE_INTERVAL` seconds, or `--health-idle-interval`; 0 f
 `RUNNER_HEALTH_INTERVAL=0` turns it off too). It counts from the last health line of either kind, so
 growth between jobs shows, and the first one is said when the runner starts, as a baseline.
 
+### Metrics
+
+`RUNNER_METRICS_LISTEN=127.0.0.1:9464` (or `--metrics-listen`) serves the pool's figures to
+Prometheus at `GET /metrics` on that IP address and port. Off by default. Each pool on a machine
+needs a port of its own; an address already in use is a warning (`metrics_not_listening`), and the
+pool runs without. There is no password and no TLS: listen on `127.0.0.1` for a Prometheus on the
+same machine, or on the address of a private network whose firewall lets only Prometheus in.
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: zig-runner
+    static_configs:
+      - targets: ["127.0.0.1:9464"]
+```
+
+| Metric | What it is |
+|---|---|
+| `zig_runner_build_info{version}` | 1, with the runner's version |
+| `zig_runner_runners{state="busy"\|"idle"}` | the pool's runners, with a job or without |
+| `zig_runner_jobs_waiting` | jobs a runner has that wait for room in memory |
+| `zig_runner_jobs_total{result}` | jobs ended: `success`, `failure`, `cancelled`, or `runner_error` (the runner gave up on it) |
+| `zig_runner_job_duration_seconds` | histogram: from a job's start, once it has room, to its result |
+| `zig_runner_job_wait_seconds` | histogram: from the runner having the job to its start |
+| `zig_runner_step_cache_steps_total`, `_replayed_total` | steps of jobs with step caching on, and those replayed |
+| `zig_runner_memory_available_bytes`, `_floor_bytes`, `_reserved_bytes`, `_pressure_percent` | the machine's available memory, what the gate keeps free, what it has reserved, and memory pressure (PSI `some`, 10 s) |
+| `zig_runner_jobs_memory_bytes`, `_limit_bytes` | the running jobs' working sets together, and the most they may take (`RUNNER_NATIVE_MEMORY_TOTAL_MB`) |
+| `zig_runner_store_layers_bytes`, `zig_runner_store_disk_free_bytes`, `_size_bytes` | the native store's layers, once a job's end has measured them, and its disk |
+| `zig_runner_process_resident_bytes`, `_heap_bytes`, `_threads`, `_open_fds`, `_mounts` | the runner process's own: one that only climbs is a leak |
+
+The counts start again at 0 with the runner. A figure that is not known is left out, and so is the
+memory gate's with `RUNNER_ADMISSION=false`. How long a job waited in the platform's queue before a
+runner had it is not here: the runner is not told. No label names a repository, a workflow or a job.
+
+A scrape does not hold a job up: one connection is served at a time, for 5 s at most, and an answer
+stands for a second. Jobs cannot read the metrics: the runner's firewall drops what a job sends to
+the host, on any of its addresses. A rootless runner's jobs may be on the host's own network, so
+the setting is refused there. A Dockerfile's `ADD <url>` is the exception, as the runner fetches it
+from the host: never from loopback, but from a public address of the machine, and from a private one
+with `RUNNER_NATIVE_ADD_ALLOW_PRIVATE`.
+
 ### The runner's warnings and errors
 
 The runner's own warnings and errors, on its stderr (the journal), have one format, so that a grep

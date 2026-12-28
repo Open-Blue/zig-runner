@@ -9,6 +9,7 @@ const net = @import("native/net.zig");
 const nft = @import("native/nft.zig");
 const key_diff = @import("native/key_diff.zig");
 const proc_stats = @import("proc_stats.zig");
+const metrics = @import("metrics.zig");
 const collector = @import("native/collector.zig");
 
 const forward = @import("native/forward.zig");
@@ -102,6 +103,7 @@ comptime {
     _ = @import("native/reaper.zig");
     _ = @import("native/collector.zig");
     _ = @import("proc_stats.zig");
+    _ = @import("metrics.zig");
     _ = @import("steps/step_end.zig");
     _ = @import("steps/fetch_retry.zig");
     _ = @import("github/request_log.zig");
@@ -269,6 +271,10 @@ pub fn main(process_init: std.process.Init) !u8 {
         return @backingInt(Exit.config);
     };
     request_log.enabled.store(cfg.log_requests, .monotonic);
+    if (metrics.refusal(cfg.metrics_listen, std.os.linux.geteuid())) |why| {
+        try logfmt.line(err, .err, "config", "setting=RUNNER_METRICS_LISTEN detail={f}", .{logfmt.q(why)});
+        return @backingInt(Exit.config);
+    }
     // The host paths jobs may bind are checked once, now: a bad entry is the operator's to fix,
     // never a list quietly narrower or wider than the one they wrote.
     // The list every job is then held to (`Backend.configFor`), never read from the setting again.

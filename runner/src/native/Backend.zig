@@ -13,6 +13,7 @@ const Backend = @This();
 
 const std = @import("std");
 const logfmt = @import("../logfmt.zig");
+const metrics = @import("../metrics.zig");
 const builtin = @import("builtin");
 const Sha256 = @import("../sha256.zig").Sha256;
 const job_mod = @import("../job.zig");
@@ -9080,6 +9081,14 @@ test "root runner: a job's own network, out of reach of the host's services and 
     defer _ = std.os.linux.close(loopback);
     const any = try listen(17124, 0);
     defer _ = std.os.linux.close(any);
+    // The runner's metrics on every address of the host, the most open they can be: served to the
+    // host itself, below, and not to a job.
+    var counts: metrics.Metrics = .{ .io = io, .runners = 1 };
+    var endpoint: metrics.Server = try .listen(&counts, .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 17125 } });
+    defer endpoint.listener.deinit(io);
+    var serving = try io.concurrent(metrics.Server.run, .{&endpoint});
+    defer serving.cancel(io);
+    _ = try metrics.scrapeForTest(arena, .{ .ip4 = .loopback(17125) });
 
     // Two jobs at once, both serving on :5432 and on their own lo, neither reaching the host's
     // listeners, and neither reaching the other's :5432 (bridge ports isolated, and the host
@@ -9099,13 +9108,14 @@ test "root runner: a job's own network, out of reach of the host's services and 
         \\    except OSError: return False
         \\print("host loopback", "reached" if reach("127.0.0.1", 17123) else "unreachable")
         \\print("host via bridge", "reached" if reach("{d}.{d}.{d}.{d}", 17124) else "unreachable")
+        \\print("metrics", "reached" if reach("127.0.0.1", 17125) or reach("{d}.{d}.{d}.{d}", 17125) else "unreachable")
         \\time.sleep(2)
         \\base = "{d}.{d}.{d}."
         \\peers = [base + str(i) for i in range({d}, {d} + 4) if base + str(i) != me]
         \\print("peers", "reached" if any(reach(p, 5432) for p in peers) else "unreachable")
         \\time.sleep(8)
         \\EOF
-    , .{ gw[0], gw[1], gw[2], gw[3], first[0], first[1], first[2], first[3], first[3] });
+    , .{ gw[0], gw[1], gw[2], gw[3], gw[0], gw[1], gw[2], gw[3], first[0], first[1], first[2], first[3], first[3] });
     const Run = struct {
         fn one(
             arena_: Allocator,
@@ -9141,6 +9151,7 @@ test "root runner: a job's own network, out of reach of the host's services and 
             "own lo works",
             "host loopback unreachable",
             "host via bridge unreachable",
+            "metrics unreachable",
             "peers unreachable",
         });
     }
