@@ -22,7 +22,7 @@ name: analysis
 #                  the native backend's tests under ThreadSanitizer, on x86_64 and arm64, rootless
 #                  and as root, the runner binary they start for each step (its helper) built
 #                  with it too: ci's pass runs where the native backend cannot make a sandbox, so
-#                  its tests skip there.
+#                  its tests skip there. A pull request runs the tests it adds or edits.
 #   ThreadSanitizer, end to end
 #                  the end-to-end suite (ci's "End to end", .github/scripts/e2e.sh) with a
 #                  runner built under ThreadSanitizer: the runner's main loop, its
@@ -61,8 +61,8 @@ name: analysis
 #
 # Each search costs more than a pull request should wait for, so they run here and not in ci; a
 # failure is a case for an issue (or a fix), not a broken main. A pull request that changes the
-# runner's code or this workflow runs them too, once it is marked ready, in miniature: Valgrind on
-# the tests it adds or edits, Fuzz for 50K runs a target, Stress as one job of 5 rounds, Store
+# runner's code or this workflow runs them too, once it is marked ready, in miniature: Valgrind and
+# ThreadSanitizer, native on the tests it adds or edits, Fuzz for 50K runs a target, Stress as one job of 5 rounds, Store
 # stress for 90 seconds a pass. The night runs everything, at full length.
 
 on:
@@ -370,6 +370,11 @@ jobs:
   # and the runner binary they start for each step (`zig-runner native-step`), whose reports land
   # on its stderr, the step's failure. Both dynamically linked against glibc, as TSan's runtime
   # needs; zig-test.sh says why not the release's static PIE.
+  #
+  # Every test nightly and by hand: 25 to 30 minutes. A pull request runs the tests it adds or edits
+  # (changed-tests.sh), on both architectures: whole, it held two of GitHub's 20 runners for longer
+  # than the pull request took to merge, and the 10 runs it failed there from 2026-12-25 to 27
+  # reported no race: tests too slow under ThreadSanitizer, or wrong ones.
   tsan-native:
     name: ThreadSanitizer, native (${{ matrix.arch }})
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -403,19 +408,61 @@ jobs:
       - name: Install Zig
         run: .github/scripts/install-zig.sh
 
+      # The tests to run, a line each, for zig-test.sh's ZIG_TEST_FILTER: `mode` is all, changed or
+      # none, and `root` whether any of them is one the pass as root runs.
+      - name: Which tests to run
+        id: tests
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -z "$BASE" ]; then
+            echo "mode=all" >>"$GITHUB_OUTPUT"
+            echo "ThreadSanitizer: every native test"
+            exit 0
+          fi
+          .github/scripts/changed-tests.sh "$BASE" >"$RUNNER_TEMP/tsan-tests"
+          .github/scripts/changed-tests.sh "$BASE" native >"$RUNNER_TEMP/tsan-tests-root"
+          if [ -s "$RUNNER_TEMP/tsan-tests" ]; then
+            echo "mode=changed" >>"$GITHUB_OUTPUT"
+            echo "ThreadSanitizer: the tests this change adds or edits"
+          else
+            echo "mode=none" >>"$GITHUB_OUTPUT"
+            echo "ThreadSanitizer: this change adds or edits no test: skipped"
+          fi
+          [ ! -s "$RUNNER_TEMP/tsan-tests-root" ] || echo "root=true" >>"$GITHUB_OUTPUT"
+          # Test names are the author's text: a `::error::x` in one must not be read as a command.
+          stop="tests-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+          echo "::stop-commands::$stop"
+          cat "$RUNNER_TEMP/tsan-tests"
+          echo "::$stop::"
+
       # Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; lift it on this throwaway
       # VM. And the address space's randomness down to 28 bits (Ubuntu's is 32): TSan's runtime
       # cannot place its shadow memory in more, so it re-executes itself with ADDR_NO_RANDOMIZE,
       # which every process it starts inherits, the steps' too, where the containment test finds
       # it ("personality query 0" fails).
       - name: Rootless
+        if: steps.tests.outputs.mode != 'none'
+        env:
+          MODE: ${{ steps.tests.outputs.mode }}
         run: |
           .github/scripts/allow-userns.sh
           .github/scripts/mmap-rnd-bits.sh 28
+          if [ "$MODE" = changed ]; then
+            ZIG_TEST_FILTER=$(cat "$RUNNER_TEMP/tsan-tests")
+            export ZIG_TEST_FILTER
+          fi
           .github/scripts/zig-test.sh
 
       - name: As root, with the service images
+        if: steps.tests.outputs.mode == 'all' || steps.tests.outputs.root == 'true'
+        env:
+          MODE: ${{ steps.tests.outputs.mode }}
         run: |
+          if [ "$MODE" = changed ]; then
+            ZIG_TEST_FILTER=$(cat "$RUNNER_TEMP/tsan-tests-root")
+            export ZIG_TEST_FILTER
+          fi
           .github/scripts/native-service-images.sh "$RUNNER_TEMP/native-images"
           ZIG_TEST_NATIVE_AS_ROOT=1 ZIG_RUNNER_SERVICE_IMAGES="$RUNNER_TEMP/native-images" \
             .github/scripts/zig-test.sh
@@ -425,7 +472,7 @@ jobs:
   # fails on any report in the runner's log or the jobs' logs. The same e2e environment, App and
   # runner-bench workflows; skipped, still reporting, without its key.
   #
-  # On every pull request that changes the runner's code, with ThreadSanitizer, native: about nine
+  # On every pull request that changes the runner's code, whichever tests it touches: about nine
   # runner minutes, and a race found before it merges, not the night after.
   tsan-e2e:
     name: ThreadSanitizer, end to end

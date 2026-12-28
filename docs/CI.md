@@ -380,10 +380,11 @@ setup, which must stay off for its uploads to be accepted. Every run analyzes al
 
 Nightly, at full length, for the runner's own code. A pull request that changes the runner's code,
 the workflow or its scripts runs it too, once marked ready (a draft gets none), in miniature: the
-tests it adds or edits under Valgrind (`.github/scripts/changed-tests.sh`), Fuzz at 50K runs a
-target, one Stress job of 5 rounds, Store stress for 90 seconds a pass, Store crash, and both
-ThreadSanitizer jobs. None of these is a required check. What a pull request leaves to the night:
-every test under Valgrind, the full fuzz budgets, 100 stress rounds, ten-minute store stress passes,
+tests it adds or edits under Valgrind and in ThreadSanitizer, native
+(`.github/scripts/changed-tests.sh`), Fuzz at 50K runs a target, one Stress job of 5 rounds, Store
+stress for 90 seconds a pass, Store crash, and ThreadSanitizer, end to end. None of these is a required check. What a pull request leaves to the night:
+every test under Valgrind, every native test under ThreadSanitizer (`ci`'s Database tests runs the
+rest under it on every pull request), the full fuzz budgets, 100 stress rounds, ten-minute store stress passes,
 and every test with its sweeps in full (`ZIG_TEST_FULL=1`).
 
 A night with a job that did not pass opens the issue "The nightly analysis run does not pass", or

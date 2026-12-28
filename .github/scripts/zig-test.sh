@@ -92,7 +92,7 @@ run+=(--test-cmd bash --test-cmd -c --test-cmd 'until [ -e "$0" ]; do sleep 0.2;
 # (tokio's epoll hand-over is reported at every socket), and so does ZIG_TEST_SANITIZE_THREAD, or
 # test_shards takes the root run's tests for plain ones: 4 shards at 128 MB each on zr-test2's
 # 2.3 GB, where the machine ran out of memory and killed a step of the page-cache test (#889).
-# ZIG_TEST_FILTER: only the tests whose names contain it (with ZIG_TEST_NATIVE_AS_ROOT=1, it
+# ZIG_TEST_FILTER: only the tests whose names contain it, or one of its lines (with ZIG_TEST_NATIVE_AS_ROOT=1, it
 # should name native tests only), as the nightly analysis workflow runs the stress test alone.
 filter=()
 if [[ ${ZIG_TEST_NATIVE_AS_ROOT:-} == 1 ]]; then
@@ -101,7 +101,10 @@ if [[ ${ZIG_TEST_NATIVE_AS_ROOT:-} == 1 ]]; then
 		--test-cmd '--preserve-env=ZIG_RUNNER_TEST_EXE,ZIG_RUNNER_TEST_ZIG,ZIG_RUNNER_REQUIRE_NATIVE,ZIG_RUNNER_SERVICE_IMAGES,ZIG_RUNNER_DOCKERFILE_ORACLE,ZIG_RUNNER_DOCKERFILE_ORACLE_ONLY,ZIG_TEST_STORE_STRESS_SECONDS,ZIG_TEST_STORE_STRESS_PROCS,ZIG_TEST_STORE_STRESS_SEED,ZIG_TEST_CANCEL_SWEEP,ZIG_TEST_CANCEL_SWEEP_SEED,ZIG_TEST_SHARDS,ZIG_TEST_SHARD_MB,ZIG_TEST_PART,ZIG_TEST_TIMES,ZIG_TEST_HEAVY_CHECK,ZIG_TEST_FULL,ZIG_TEST_SANITIZE_THREAD,TSAN_OPTIONS')
 fi
 if [[ -n ${ZIG_TEST_FILTER:-} ]]; then
-	filter=(--test-filter "$ZIG_TEST_FILTER")
+	filter=()
+	while IFS= read -r name; do
+		[[ -z $name ]] || filter+=(--test-filter "$name")
+	done <<<"$ZIG_TEST_FILTER"
 fi
 # ZIG_TEST_IN_CONTAINER=1: the tests run in a Docker container of the default job image
 # (runner/src/steps.zig), as the project's own runner runs them on a push to main, where the
