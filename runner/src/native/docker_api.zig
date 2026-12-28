@@ -6917,7 +6917,7 @@ test "docker api: a container option not served is refused by name before anythi
 fn postJson(path: []const u8, a: Allocator, target: []const u8, body: []const u8) !struct { status: u16, body: []const u8 } {
     const req = try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n" ++
         "Content-Length: {d}\r\n\r\n{s}", .{ target, body.len, body });
-    const r = try ask(path, req, 3000);
+    const r = try ask(path, req, answer_ms);
     defer testing.allocator.free(r.text);
     return .{ .status = statusOf(r.text), .body = try a.dupe(u8, bodyOf(r.text)) };
 }
