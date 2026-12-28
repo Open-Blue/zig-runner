@@ -24,6 +24,9 @@
 # The first run of the workflow found a crash in hashFiles() that this script then called nothing
 # found: Zig's own exit status says nothing about the test's, below.
 #
+# ZIG_LOCAL_CACHE_DIR is the cache to use in place of runner/.zig-cache: two targets at once need one
+# each, as the crash, the inputs in flight and the coverage have fixed names in it (fuzz-group.sh).
+#
 # Each failure is a `::error` naming the target. A crash's input reproduces as a corpus entry of
 # its test (`@embedFile` it into the test's `.corpus`), which `zig build test` then runs every time.
 set -euo pipefail
@@ -33,28 +36,12 @@ target=${1:?usage: zig-fuzz.sh TARGET RUNS MINUTES [OUT]}
 runs=${2:?usage: zig-fuzz.sh TARGET RUNS MINUTES [OUT]}
 minutes=${3:?usage: zig-fuzz.sh TARGET RUNS MINUTES [OUT]}
 out=${4:-${RUNNER_TEMP:-/tmp}/fuzz}
+cache=${ZIG_LOCAL_CACHE_DIR:-.zig-cache}
 mkdir -p "$out"
-rm -f .zig-cache/f/crash .zig-cache/f/in*
+rm -f "$cache"/f/crash "$cache"/f/in*
 # The coverage of the binary, which every target shares: without it the report of this target would
 # start from the runs and the coverage of the ones before it.
-rm -rf .zig-cache/v
-
-# The fuzzer keeps a target's corpus under a hash of its test's name, which changed with fuzz.zig's
-# move to src/testing/: the old one is renamed, once. To remove at v1.4.0, when every kept one has been.
-if [[ -d .zig-cache/f ]]; then
-	cat >"$out/dirs.zig" <<-'EOF'
-		const std = @import("std");
-		pub fn main(init: std.process.Init) !void {
-		    var args = init.minimal.args.iterate();
-		    _ = args.skip();
-		    while (args.next()) |name| std.debug.print("{s} ", .{&std.fmt.hex(std.hash.Wyhash.hash(0, name))});
-		    std.debug.print("\n", .{});
-		}
-	EOF
-	read -r old new < <(zig run "$out/dirs.zig" -- "fuzz.test.fuzz: $target" "testing.fuzz.test.fuzz: $target" 2>&1)
-	rm "$out/dirs.zig"
-	[[ ! -d .zig-cache/f/$old || -d .zig-cache/f/$new ]] || mv ".zig-cache/f/$old" ".zig-cache/f/$new"
-fi
+rm -rf "$cache/v"
 
 # The packages first, tried three times: a failed lookup of github.com once failed a fuzz job
 # that had nothing to do with its target ("NameServerFailure").
@@ -65,11 +52,12 @@ for attempt in 1 2 3; do
 	sleep $((attempt * 15))
 done
 
-# The corpora on the machine as the run starts (this target's, and in a group its neighbours'): the fuzzer says nothing while it runs, so a run that ends at the
-# time limit leaves this and its own timing as the facts to tell a slow target from a hang.
+# The corpora on the machine as the run starts (this target's, and in a group its neighbours'): the
+# fuzzer says nothing while it runs, so a run that ends at the time limit leaves this and its own
+# timing as the facts to tell a slow target from a hang.
 # (No directory on a first run: `find` fails, and pipefail with it.)
-corpus_files=$({ find .zig-cache/f -type f 2>/dev/null || true; } | wc -l)
-corpus_bytes=$({ find .zig-cache/f -type f -printf '%s\n' 2>/dev/null || true; } | awk '{ s += $1 } END { print s + 0 }')
+corpus_files=$({ find -L "$cache/f" -type f 2>/dev/null || true; } | wc -l)
+corpus_bytes=$({ find -L "$cache/f" -type f -printf '%s\n' 2>/dev/null || true; } | awk '{ s += $1 } END { print s + 0 }')
 echo "fuzz: $target: $runs runs asked, $minutes minutes allowed, from corpora of $corpus_files files, $corpus_bytes bytes"
 started=$SECONDS
 
@@ -113,7 +101,7 @@ while ((remaining > 0)); do
 		status=$chunk_status
 		break
 	fi
-	[[ -e .zig-cache/f/crash ]] && break
+	[[ -e "$cache/f/crash" ]] && break
 	grep -q '^error: ' "$out/chunk.log" && break
 	remaining=$((remaining - n))
 done
@@ -122,15 +110,15 @@ echo "fuzz: $target: $done_runs runs in $((SECONDS - started)) s (exit $status)"
 
 # `zig build --fuzz=N` exits 0 even when the test failed (Zig 0.17 prints the failure, saves the
 # input, and goes on to its report), so the crash file and the build runner's `error:` lines decide.
-if ((status == 0)) && [[ ! -e .zig-cache/f/crash ]] && ! grep -q '^error: ' "$out/log"; then
+if ((status == 0)) && [[ ! -e "$cache/f/crash" ]] && ! grep -q '^error: ' "$out/log"; then
 	echo "fuzz: $target: $runs runs, nothing found"
 	exit 0
 fi
 if ((status == 124 || status == 137)); then
-	cp .zig-cache/f/in* "$out/" 2>/dev/null || true
+	cp "$cache"/f/in* "$out/" 2>/dev/null || true
 	echo "::error title=fuzz: $target::did not finish $runs runs in $minutes minutes: an input hangs it, or the runs are too many for the time (the inputs in flight are in the artifact)"
-elif [[ -e .zig-cache/f/crash ]]; then
-	cp .zig-cache/f/crash "$out/crash"
+elif [[ -e "$cache/f/crash" ]]; then
+	cp "$cache/f/crash" "$out/crash"
 	echo "::error title=fuzz: $target::found a crash, failed check or leak (the input is the artifact's crash file; the log above has the trace)"
 else
 	echo "::error title=fuzz: $target::failed (exit $status) without a crashing input: see the log above"

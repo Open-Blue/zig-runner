@@ -26,6 +26,11 @@ Each push to `main` also runs `qa` on the QA machines (`[self-hosted, qa, <arch>
 repository variable `QA_POOL` names the lane: the commit's own runner build and its verdict ("The
 QA ring", below).
 
+The nightly's four Fuzz jobs run on kingfisher (`[self-hosted, nightly, x86_64]`), once the
+repository variable `NIGHTLY_POOL` names `x86_64` ([OPERATIONS.md](OPERATIONS.md), "The nightly's
+fuzzing"). The rest of `analysis` stays on GitHub's runners: a native step cannot make the sandboxes
+its tests need, and Stress loads the whole machine it is on.
+
 | Job | Pool | Why |
 | --- | --- | --- |
 | Tests (x86_64), Tests (arm64) | yes | `zig build test` in a native step, as on prod; the native backend's own tests skip there (a step cannot make sandboxes), and run in Native tests as root and the cold lane. Tests (arm64) runs on 16 KiB pages there, as prod. |
@@ -393,7 +398,8 @@ adds to it when it is open, and the next night that passes closes it
   signatures, workflow commands and problem matchers; and the runner's zstd decoder against std's,
   input for input. The targets run in four jobs ("Fuzz (images)", "Fuzz (workflow files)", "Fuzz
   (job output)" and "Fuzz (network and compression)"; `.github/scripts/fuzz-group.sh`), each of
-  which compiles them once and runs its own in turn; a new target is a line in one of the lists in
+  which compiles them once and runs its own three at a time (five on a machine with 16 processors or
+  more), the longest first; a new target is a line in one of the lists in
   `analysis.yml`. Each target's corpus is kept in the Actions cache, with its group's. A crash,
   failed check, leak or hang fails the job, with an error naming the target and the input as an
   artifact, and the group's other targets still run. `zig build test`

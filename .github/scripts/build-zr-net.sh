@@ -121,7 +121,12 @@ else
 	cargo_release --manifest-path zr-net/Cargo.toml --target "$triple"
 fi
 mkdir -p "$(dirname "$out")"
-cp "$CARGO_TARGET_DIR/$triple/release/libzr_net.a" "$out"
+# The same file under a second name, where it can be: Zig builds again whatever links an archive
+# whose time or inode moved, and `zig build --fuzz` runs this script every time (29 s a run, against
+# one). Cargo leaves a file it does not rebuild alone, and replaces one it does, never writing into it.
+rm -f "$out"
+ln "$CARGO_TARGET_DIR/$triple/release/libzr_net.a" "$out" 2>/dev/null ||
+	cp -p "$CARGO_TARGET_DIR/$triple/release/libzr_net.a" "$out"
 # Cargo's dep-info (libzr_net.d) has the crate's own sources, absolute, and not the registry's
 # crates, which Cargo.lock pins by checksum; the manifest, the lock and the scripts are added here.
 if [[ -n $deps ]]; then
