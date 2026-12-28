@@ -4,6 +4,7 @@
 # but anonymous clones and the actions' downloads: as forge-live.sh does, it starts a throwaway
 # Gitea in Docker and the real runner (native backend, root, in a privileged container), pushes
 # each repository into the instance and lets the push start its workflows.
+# Run by hand, before a release or after a change to how jobs run.
 #
 #   compat-sweep.sh --bin PATH [--out DIR] [--repos FILE] [--only NAME[,NAME]] [--keep]
 #       --bin    the runner (a static musl build: e2e.sh build)

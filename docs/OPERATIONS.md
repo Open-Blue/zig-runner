@@ -1064,9 +1064,10 @@ start in order of level, rising one level for each `RUNNER_PRIORITY_AGE_SECS` (6
 per pool: a `low` job reaches the top within 8 minutes); native jobs get `cpu.weight`,
 `io.weight` and, for a high one, `memory.low` from the level.
 
-**The policy file's format is experimental** until it has run on real pools: its fields, its
-globs and its first-match order may change between releases. A level in `ZIG_RUNNER_PRIORITY` and
-the `RUNNER_PRIORITY_*` settings are not part of that note.
+**The policy file's format is experimental** until it has run on real pools (#983
+decides, by v1.5.0, whether it stays): its fields, its globs and its first-match order may change
+between releases. A level in `ZIG_RUNNER_PRIORITY` and the `RUNNER_PRIORITY_*` settings are not
+part of that note.
 
 **Freezing is opt-in and bounded** (`RUNNER_PRIORITY_FREEZE`, off by default): under memory
 pressure a lower native job's steps are frozen (`cgroup.freeze`) for a higher job, for at most
@@ -1087,7 +1088,8 @@ on Gitea and Forgejo, where the runner enforces the job's limit, both move.
 
 ### Listening as a scale set (#231)
 
-**Experimental** until it has run on a real pool; the classic runner per slot stays the default.
+**Experimental** until it has run on a real pool (#941 decides, by v1.5.0, whether it stays); the
+classic runner per slot stays the default.
 
 A classic runner polls GitHub for a job and is handed one before it knows what it is, so the gate
 can only hold a job it already owns. With `RUNNER_SCALE_SET=<name>` the pool listens as a runner

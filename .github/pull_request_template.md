@@ -4,6 +4,8 @@
 
 <!-- What it does now that it did not before, and the issue it closes ("Closes #N"). -->
 
+<!-- If it replaces something: the old version is gone, or the release that removes it. If it adds a setting: why a good default is not enough. If it is experimental: the issue that decides whether it stays, and by which release. (CONTRIBUTING.md, "Keeping it small".) -->
+
 ## Changelog
 
 <!-- The changie entry (`.changes/unreleased/...yaml`, made with `changie new`), or why there is none (docs only, CI only, tests only). -->

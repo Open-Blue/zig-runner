@@ -52,6 +52,13 @@ jobs:
           else
             echo "code=true" | tee -a "$GITHUB_OUTPUT"
           fi
+      # For information only (CONTRIBUTING.md, "Keeping it small"), so a failure here fails nothing.
+      - name: How much it grows the repository
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: .github/scripts/growth.sh "$BASE" | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The merge queue's fail-fast (queue-fail-fast.sh): a merge group's first failed required check
   # cancels every run of its commit still going, so a group that cannot merge stops holding runners,
