@@ -437,7 +437,7 @@ flowchart LR
     Start(["giteaMain"]) --> State{"saved state<br/>for this URL?"}
     State -->|"yes"| Declare["Declare<br/>version, labels"]
     Declare -->|"unauthenticated"| Register
-    State -->|"no"| Register["Register with the<br/>registration token;<br/>save state, 0600"]
+    State -->|"no"| Register["Register with the<br/>registration token, or<br/>itself with an access token;<br/>save state, 0600"]
     Declare --> Slots(["N poller slots,<br/>one registration"])
     Register --> Slots
 ```

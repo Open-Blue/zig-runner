@@ -115,8 +115,12 @@ pub const Config = struct {
     forgejo_peek_token: []const u8 = "",
     /// A Gitea or Forgejo access token of an owner or admin of a scope, which `zig-runner token`
     /// makes registration tokens with (`RUNNER_GITEA_API_TOKEN`, `token_cmd.zig`). The runner itself
-    /// never sends it.
+    /// sends it only to register, with `gitea_scope` set.
     gitea_api_token: []const u8 = "",
+    /// Where the runner registers itself with `gitea_api_token` when it has no saved registration and
+    /// no registration token (`RUNNER_GITEA_SCOPE`, #952): `repo:<owner>/<name>`, `org:<name>`,
+    /// `user` or `admin`. Also `zig-runner token`'s scope when it is given none. Empty: it does not.
+    gitea_scope: []const u8 = "",
     /// With the job pick, the machines picking from the same instance (`RUNNER_CLUSTER_PEERS`,
     /// `gitea/pick.zig` `Cluster`): `name:mb` or `name`, separated by commas, this machine among
     /// them as `cluster_name`. Empty: the pick knows of no other machine.
@@ -496,6 +500,7 @@ pub const Config = struct {
         AcceptUnsafeWithoutCheck,
         InvalidScaleSet,
         InvalidForgejoJobPick,
+        InvalidGiteaScope,
         MissingForgejoPeekToken,
         InvalidClusterPeers,
     };
@@ -565,6 +570,8 @@ pub const Config = struct {
             error.InvalidForgejoJobPick => "RUNNER_FORGEJO_JOB_PICK is for RUNNER_PLATFORM=forgejo " ++
                 "(Gitea cannot take a job by its handle, nor GitHub's classic runner), and names where " ++
                 "the runner looks for waiting jobs: repo:<owner>/<name>, org:<name>, user or admin.",
+            error.InvalidGiteaScope => "RUNNER_GITEA_SCOPE is for RUNNER_PLATFORM=gitea or forgejo, and " ++
+                "names where the runner registers itself: repo:<owner>/<name>, org:<name>, user or admin.",
             error.MissingForgejoPeekToken => "RUNNER_FORGEJO_JOB_PICK needs RUNNER_FORGEJO_PEEK_TOKEN, " ++
                 "a Forgejo access token that may read that scope's runners and jobs (docs/GITEA.md).",
             error.InvalidClusterPeers => "RUNNER_CLUSTER_PEERS goes with RUNNER_FORGEJO_JOB_PICK, and " ++
@@ -654,6 +661,8 @@ pub const Config = struct {
                 return error.InvalidForgejoJobPick;
             if (c.forgejo_peek_token.len == 0) return error.MissingForgejoPeekToken;
         }
+        if (c.gitea_scope.len > 0 and (c.platform == .github or !validForgejoJobPick(c.gitea_scope)))
+            return error.InvalidGiteaScope;
         if (c.cluster_peers.len > 0) {
             if (c.forgejo_job_pick.len == 0 or !pick.Cluster.valid(c.cluster_peers, c.clusterName()))
                 return error.InvalidClusterPeers;
@@ -741,6 +750,7 @@ pub const Config = struct {
         if (environ.get("RUNNER_FORGEJO_JOB_PICK")) |v| c.forgejo_job_pick = v;
         if (environ.get("RUNNER_FORGEJO_PEEK_TOKEN")) |v| c.forgejo_peek_token = v;
         if (environ.get("RUNNER_GITEA_API_TOKEN")) |v| c.gitea_api_token = v;
+        if (environ.get("RUNNER_GITEA_SCOPE")) |v| c.gitea_scope = v;
         if (environ.get("RUNNER_CLUSTER_PEERS")) |v| c.cluster_peers = v;
         if (environ.get("RUNNER_CLUSTER_NAME")) |v| c.cluster_name = v;
         if (environ.get("RUNNER_CLUSTER_COLD_DELAY")) |v| c.cluster_cold_delay_secs = try num(u32, v);
@@ -899,6 +909,7 @@ pub const Config = struct {
         else if (eq(key, "forgejo-job-pick")) c.forgejo_job_pick = val //
         else if (eq(key, "forgejo-peek-token")) c.forgejo_peek_token = val //
         else if (eq(key, "gitea-api-token")) c.gitea_api_token = val //
+        else if (eq(key, "gitea-scope")) c.gitea_scope = val //
         else if (eq(key, "cluster-peers")) c.cluster_peers = val //
         else if (eq(key, "cluster-name")) c.cluster_name = val //
         else if (eq(key, "cluster-cold-delay")) c.cluster_cold_delay_secs = try num(u32, val) //
@@ -1060,7 +1071,7 @@ pub const Config = struct {
         return if (c.cluster_name.len > 0) c.cluster_name else c.name_prefix;
     }
 
-    /// `RUNNER_FORGEJO_JOB_PICK`'s scope: `user`, `admin`, `org:<name>` or `repo:<owner>/<name>`,
+    /// `RUNNER_FORGEJO_JOB_PICK`'s and `RUNNER_GITEA_SCOPE`'s scope: `user`, `admin`, `org:<name>` or `repo:<owner>/<name>`,
     /// each name 1 to 100 of `[A-Za-z0-9._-]`, as it goes into a URL's path unescaped.
     pub fn validForgejoJobPick(v: []const u8) bool {
         if (std.mem.eql(u8, v, "user") or std.mem.eql(u8, v, "admin")) return true;
@@ -2116,6 +2127,30 @@ test "RUNNER_GITEA_API_TOKEN, which zig-runner token makes registration tokens w
     try std.testing.expectEqualStrings("areg-secret", secrets[secrets.len - 1]);
     const flag = try Config.load(&env, &.{ "runner", "--gitea-api-token=from-flag" });
     try std.testing.expectEqualStrings("from-flag", flag.gitea_api_token);
+}
+
+test "RUNNER_GITEA_SCOPE names a scope of Gitea or Forgejo, and GitHub has none (#952)" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("RUNNER_GITEA_URL", "http://127.0.0.1:3300");
+    for ([_][]const u8{ "gitea", "forgejo" }) |platform| {
+        try env.put("RUNNER_PLATFORM", platform);
+        for ([_][]const u8{ "repo:o/r", "org:acme", "user", "admin" }) |ok| {
+            try env.put("RUNNER_GITEA_SCOPE", ok);
+            try std.testing.expectEqualStrings(ok, (try Config.load(&env, &.{"runner"})).gitea_scope);
+        }
+        for ([_][]const u8{ "o/r", "org:", "repo:../x", "org:a?b" }) |bad| {
+            try env.put("RUNNER_GITEA_SCOPE", bad);
+            try std.testing.expectError(error.InvalidGiteaScope, Config.load(&env, &.{"runner"}));
+        }
+    }
+    const flag = try Config.load(&env, &.{ "runner", "--gitea-scope=org:flag" });
+    try std.testing.expectEqualStrings("org:flag", flag.gitea_scope);
+    try env.put("RUNNER_GITEA_SCOPE", "admin");
+    try env.put("RUNNER_PLATFORM", "github");
+    try env.put("GH_TOKEN", "t");
+    try env.put("GH_SCOPE", "o/r");
+    try std.testing.expectError(error.InvalidGiteaScope, Config.load(&env, &.{"runner"}));
 }
 
 test "RUNNER_FORGEJO_JOB_PICK is Forgejo's alone, names a scope, needs a peek token, and the token is a secret (#231)" {

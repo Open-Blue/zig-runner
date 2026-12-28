@@ -606,7 +606,7 @@ fn tokenMain(init: std.process.Init, args: []const [:0]const u8, err: *std.Io.Wr
         }
         break :blk token_cmd.mintGithub(arena, io, &cfg, &failure);
     } else blk: {
-        const scope = opts.scope orelse if (cfg.forgejo_job_pick.len > 0) cfg.forgejo_job_pick else "";
+        const scope = opts.scope orelse if (cfg.gitea_scope.len > 0) cfg.gitea_scope else cfg.forgejo_job_pick;
         if (!Config.validForgejoJobPick(scope)) {
             try logfmt.line(err, .err, "token", "setting=--scope value={f} detail={f}", .{ logfmt.q(scope), logfmt.q(
                 "--scope names where the token registers runners: repo:<owner>/<name>, org:<name>, user or admin",
