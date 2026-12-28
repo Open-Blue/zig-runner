@@ -1,7 +1,3 @@
-# Scorecard: OpenSSF's checks of how the repository is kept (branch protection, pinned
-# dependencies, token permissions, signed releases and more), weekly and on every change to main or
-# its protection. Results go to the repository's code scanning alerts and the public Scorecard API,
-# which the README's badge reads. https://github.com/ossf/scorecard
 name: scorecard
 
 on:
@@ -11,10 +7,8 @@ on:
     - cron: "23 7 * * 1"
   branch_protection_rule:
 
-# Nothing by default; the job asks for what it needs.
 permissions: {}
 
-# A newer run replaces one still going: only the latest result matters.
 concurrency:
   group: scorecard
   cancel-in-progress: true

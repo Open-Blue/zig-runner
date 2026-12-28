@@ -1,22 +1,3 @@
-# The provisioned images: the default job images (runner/src/steps/ubuntu.zig, one per Ubuntu
-# release) with the runner's packages installed (set_up.zig, `provisionScript`), for linux/amd64 and
-# linux/arm64, on GitHub's container registry, one image per release and way steps run (root and the
-# runner user) tagged `<fingerprint>-<variant>`. The runner pulls it, by the digest pinned in
-# runner/src/steps/provisioned_pin.zig, instead of running apt-get on every new machine and empty
-# store (22-45 s, and Ubuntu's mirrors).
-#
-# The script is the runner's own: the binary this builds prints it, the image it runs on and the
-# fingerprint (a hash of both) for the Dockerfile (runner/provisioned.Dockerfile), so no copy of the
-# script exists besides set_up.zig's. A changed script, or a new Ubuntu digest, is a new fingerprint
-# and so a new tag, which a pull request publishes by a run of this workflow by hand on its branch,
-# then pins (`.github/scripts/provisioned-pin.sh update`); a unit test fails until the pin is the
-# current fingerprint's, so a changed script cannot keep an old image.
-#
-# On pull requests the images are built for both architectures and published nowhere: proof that
-# the script still builds. On a push to main, and by hand, they are pushed, once the build is done
-# on both: an architecture on its own runner, so apt runs natively and not under emulation. A tag
-# that exists is never replaced. Signed build provenance (`gh attestation verify`), as the runner
-# image has.
 name: provisioned image
 
 on:
@@ -40,7 +21,6 @@ on:
       - .github/workflows/provisioned-image.yml
   workflow_dispatch:
 
-# Nothing by default; each job asks for what it needs.
 permissions: {}
 
 concurrency:
@@ -49,11 +29,9 @@ concurrency:
 
 env:
   PUBLISH: ${{ github.event_name != 'pull_request' }}
-  # BuildKit, which builds the image (setup-buildx-action would take buildx-stable-1, a moving tag), as release.yml.
   BUILDKIT_IMAGE: moby/buildkit:v0.34.1@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c
 
 jobs:
-  # What to build: the runner binary prints each variant's base image, fingerprint and script.
   plan:
     name: Provisioned image (plan)
     runs-on: ubuntu-26.04
@@ -94,13 +72,8 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=${{ env.BUILDKIT_IMAGE }}
-      # No build context: the Dockerfile copies nothing in.
       - name: Empty build context
         run: mkdir "$RUNNER_TEMP/context"
-      # The runner's script is built as it is. When Ubuntu's archive does not answer here, a command
-      # in front of it points the container's sources at a mirror (apt.sh): the image is the same
-      # packages, signed by Ubuntu's keys as always, and the product's own script is not touched. A command after it puts the sources back, so the
-      # published image's are what they would be without the fallback.
       - name: Apt mirror, if the archive is down
         id: mirror
         env:
@@ -120,10 +93,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      # Pushed by digest, untagged: the tag goes on the index of both architectures, once both exist
-      # (the next job). On a pull request it is only built, so the script is proved to build.
-      # zstd (provisioned.zig, `layout`): a sixth less to download than gzip, and unpacked with a
-      # third of the CPU time. One layer: it is unpacked as it downloads, and rebuilt whole anyway.
       - name: Build
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -155,8 +124,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # The index of both architectures' images, tagged with the fingerprint, and attested. Only this job
-  # writes tags, and only on main or by hand; it does not replace a tag that exists.
   publish:
     name: Provisioned image (publish ${{ matrix.variant }})
     needs: [plan, build]
@@ -210,7 +177,6 @@ jobs:
           for digest in "${digests[@]}"; do images+=("$image@sha256:$digest"); done
           docker buildx imagetools create -t "$image:$tag" "${images[@]}"
           echo "digest=$(docker buildx imagetools inspect "$image:$tag" --format '{{.Manifest.Digest}}')" >> "$GITHUB_OUTPUT"
-      # The packages that went in, for whoever pins this: the runner's logs name the same.
       - name: What was installed
         env:
           IMAGE: ${{ steps.index.outputs.image }}

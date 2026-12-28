@@ -4,33 +4,17 @@ on:
   push:
     branches: [main]
   pull_request:
-  # The merge queue tests each pull request on top of main and those queued before it; without
-  # this its required checks never report.
   merge_group:
 
-# Nothing by default; each job asks for what it needs.
 permissions: {}
 
-# Every job has a time limit well above how long it takes: without one, a hung job holds its runner
-# for GitHub's default of six hours, and on prod that runner is the project's own.
-
-# A pull request's new push replaces the run of its old one; main's runs all finish.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Whether this change touches anything but docs (changes.sh; docs/CI.md, "Docs-only changes"):
-  # `code` is false only for a pull request or merge group whose every file is docs/**/*.md, a
-  # top-level *.md or under .changes/, and true for everything else, a push to main included. The
-  # heavy jobs below run only when it is not false, so a docs-only change skips them, and a skipped
-  # job counts as passing for a required check. They run when this job failed (`code` empty), so
-  # a broken Changes can only cost time, never pass a check it should have run. Workflows, which
-  # reads .changes/ (changie's entries), runs on every change.
   changes:
     name: Changes
-    # A git diff that gates every job: on the pre-prod pool, as the Tests job below says ("Where a
-    # job runs"; docs/CI.md), so the pool's jobs do not wait for a hosted runner to start.
     runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
     timeout-minutes: 5
     permissions:
@@ -52,7 +36,6 @@ jobs:
           else
             echo "code=true" | tee -a "$GITHUB_OUTPUT"
           fi
-      # For information only (CONTRIBUTING.md, "Keeping it small"), so a failure here fails nothing.
       - name: How much it grows the repository
         if: github.event_name == 'pull_request'
         continue-on-error: true
@@ -60,11 +43,6 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: .github/scripts/growth.sh "$BASE" | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # The merge queue's fail-fast (queue-fail-fast.sh): a merge group's first failed required check
-  # cancels every run of its commit still going, so a group that cannot merge stops holding runners,
-  # hosted ones above all, while the queue waits on the entries ahead of it to decide whom to take
-  # out. Only in the merge queue and only on the pre-prod pool, where it starts at once and costs
-  # no hosted runner: with the pool off it does not run. Not a required check.
   queue-fail-fast:
     name: Queue fail-fast
     if: github.event_name == 'merge_group' && contains(vars.PREPROD_POOL, 'x86_64')
@@ -85,11 +63,6 @@ jobs:
           QUEUE_WATCH_ALSO: Root tests (
         run: .github/scripts/queue-fail-fast.sh
 
-
-  # The workflows themselves: actionlint for mistakes, zizmor for security; the shell scripts
-  # they and the deployment run, with shellcheck and shfmt; and the Dockerfile, with hadolint
-  # (docs/CI.md). Also ZLint and the Go tools, which would each take a runner of their own for
-  # seconds.
   workflows:
     name: Workflows
     runs-on: ubuntu-26.04
@@ -101,27 +74,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # ZLint over the runner's Zig (.github/scripts/zlint.sh, its rules in runner/zlint.json): CodeQL
-      # and Semgrep read no Zig, so this is the only static analysis of the runner's own code besides
-      # the compiler. Its suppressed-errors rule runs against the baseline of the sites read and
-      # meant (zlint.sh says why it cannot be on in runner/zlint.json).
       - name: ZLint
         run: .github/scripts/zlint.sh
 
       - name: ZLint (suppressed-errors)
         run: .github/scripts/zlint.sh suppressed-errors
 
-      # The comparison tools' Go (runner/tools/*diff), with go vet, staticcheck and the race
-      # detector (go-lint.sh): they are test oracles, so a bug in one hides one in the runner. Go is
-      # on GitHub's runner; it fetches the pinned staticcheck and the toolchain the go.mods name,
-      # checked against Go's checksum database.
-      # Go's build and module caches, for the Go tools below and actionlint: otherwise every run
-      # compiles staticcheck, actionlint and the comparison tools, and downloads the toolchain
-      # go-lint.sh asks for (GOTOOLCHAIN). Both are Go's own content-addressed stores (a build
-      # output is used only for the exact inputs that made it; a module version's files are fixed
-      # by go.sum and Go's checksum database), so an older entry restored by its prefix is safe,
-      # and Go trims build entries unused for five days. Only a push to main saves; a pull request or
-      # merge group restores (as the Rust cache does: their own entries evicted main's).
       - name: Go caches' key
         id: go_cache
         run: |
@@ -154,9 +112,6 @@ jobs:
       - name: actionlint
         run: .github/scripts/actionlint.sh
 
-      # The checks the rulesets require are jobs that run on pull requests and in the merge queue: a
-      # check renamed here and not there would hold every pull request. The rulesets are read with
-      # the job's token (metadata only).
       - name: Required check names
         env:
           GH_TOKEN: ${{ github.token }}
@@ -165,57 +120,39 @@ jobs:
       - name: shellcheck
         run: .github/scripts/shellcheck.sh
 
-      # The release binaries, against their pinned checksums: a new version (Dependabot's) fails
-      # here until they are updated. shfmt shows the diff that would format a script.
       - name: shfmt
         run: .github/scripts/shfmt.sh
 
       - name: hadolint
         run: .github/scripts/hadolint.sh
 
-      # The casts and assertions that skip Zig's checks (@bitCast, @ptrCast, @alignCast, @intCast,
-      # `catch unreachable`) in runner/src, against their checked-in counts: a new one raises
-      # unsafe-ratchet.baseline in the same pull request, where a reviewer sees it.
       - name: Unsafe constructs ratchet
         run: .github/scripts/unsafe-ratchet.sh
 
-      # Here, not in Tests, so that it runs on a change of comments alone too. Named, not `.`:
-      # zig-pkg/ holds the dependencies, in their own style.
       - name: Install Zig
         run: .github/scripts/install-zig.sh
       - name: Format check
         working-directory: runner
         run: zig fmt --check build.zig build.zig.zon src tools
 
-      # A `pub` that no other file names is private instead, so that ZLint sees it fall out of use.
       - name: Private by default
         run: .github/scripts/needless-pub.sh
 
-      # The runner's warnings and errors in one format: none through std.log directly, so each has
-      # a kind= (runner/src/logfmt.zig, docs/OPERATIONS.md).
       - name: One log format
         run: .github/scripts/log-format.sh
 
-      # Every path a workflow lists names a file (workflow-paths.sh).
       - name: The workflows' paths
         run: .github/scripts/workflow-paths.sh
 
       - name: Which changes are comments alone
         run: .github/scripts/comment-only-test.py
 
-      # No test in runner/src fails because something took a few seconds: a slow machine is not a
-      # broken one (test-clocks.sh).
       - name: Tests' time limits
         run: .github/scripts/test-clocks.sh
 
-      # The changie the release installs, against its pinned checksum: a new version (Dependabot's)
-      # fails here until the checksum is updated, not at the release, after it was approved.
       - name: changie's checksum
         run: .github/scripts/install-changie.sh
 
-      # Every unreleased entry, batched as the release will (dry run): a change file that is not
-      # valid YAML (an unescaped ' in a single-quoted body broke v0.24.0's Tag step) fails here, on
-      # the pull request that adds it, not after the release is approved.
       - name: changie's entries
         run: |
           if compgen -G '.changes/unreleased/*.yaml' >/dev/null; then
@@ -232,11 +169,6 @@ jobs:
             fi
           fi
 
-      # The default job images (runner/src/steps/ubuntu.zig), the shared base of every job, pinned by
-      # digest: checked to be a multi-arch index (amd64 and arm64) whose bytes hash to the pin, so
-      # an ubuntu update, or a re-wrapped literal, fails here, not on a runner. Asked
-      # of Docker Hub's registry API anonymously, with curl: only a fetch that fails (exit 75) is
-      # tried again, twice, after a pause, as for zizmor.
       - name: ubuntu's pin
         run: |
           for attempt in 1 2 3; do
@@ -247,9 +179,6 @@ jobs:
             sleep $((attempt * 15))
           done
 
-      # The libzstd vendored under runner/vendor/zstd, which decompresses zstd layers: checked
-      # to be the files of the release vendor-zstd.sh pins, byte for byte. Fetched from GitHub's
-      # release assets; only a fetch that fails (exit 75) is tried again, twice, after a pause.
       - name: vendored libzstd
         run: |
           for attempt in 1 2 3; do
@@ -260,10 +189,6 @@ jobs:
             sleep $((attempt * 15))
           done
 
-      # The zlib-ng vendored under runner/vendor/zlib-ng, which inflates gzip layers: checked
-      # to be the files of the commit vendor-zlib-ng.sh pins (and the three headers its CMake would
-      # generate), byte for byte. Fetched from GitHub; only a fetch that fails (exit 75) is tried
-      # again, twice, after a pause.
       - name: vendored zlib-ng
         run: |
           for attempt in 1 2 3; do
@@ -274,12 +199,6 @@ jobs:
             sleep $((attempt * 15))
           done
 
-      # The provisioned images (runner/src/steps/provisioned_pin.zig), pinned by digest once the
-      # "provisioned image" workflow published them: checked to be indexes for amd64 and arm64
-      # whose images are labelled with the fingerprint the pin says, so a pin of a missing or
-      # another image fails here, not on a runner. (That the fingerprint is the current script's
-      # and base image's is a unit test.) With nothing pinned there is nothing to ask. Asked of
-      # ghcr.io anonymously; only a fetch that fails (exit 75) is tried again, as for ubuntu.
       - name: provisioned images' pin
         run: |
           for attempt in 1 2 3; do
@@ -290,13 +209,8 @@ jobs:
             sleep $((attempt * 15))
           done
 
-      # zizmor's online audits ask GitHub (its advisories, the pinned commits). A request that fails
-      # makes zizmor exit 1, the code for its own failure, which once took a pull request out of
-      # the merge queue (#194). Only that is tried again, twice, after a pause: findings (exit 10
-      # to 14) and anything else fail at once, and the online audits run everywhere.
       - name: zizmor
         env:
-          # Read-only; zizmor asks GitHub whether the pinned actions' commits are what they say.
           GH_TOKEN: ${{ github.token }}
         run: |
           for attempt in 1 2 3; do
@@ -307,7 +221,6 @@ jobs:
             sleep $((attempt * 15))
           done
 
-  # Every test under ThreadSanitizer. Named for the database it once tested: a ruleset requires the name.
   database:
     name: Database tests
     needs: changes
@@ -326,8 +239,6 @@ jobs:
       - name: Install Zig
         run: .github/scripts/install-zig.sh
 
-      # The Rust toolchain and the network library's build outputs, restored from the last run
-      # with the same inputs and saved after this one (.github/actions/rust-cache); a miss builds as before.
       - name: Rust build cache
         if: runner.environment == 'github-hosted'
         uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
@@ -335,14 +246,6 @@ jobs:
           name: database
           tools: nightly
 
-      # The proof that the cache's keys need not hold the runner image: the musl and gnu builds
-      # with failing cc, ld and ar on PATH (a pull request only: it is a cold build, about a minute
-      # and a half with the stable Rust's install, and the cache above holds what the next step needs).
-      # Only when the Rust build's own inputs change: those alone could bring the image's C
-      # toolchain back, and the check is a cold build (about a minute of runner time). On the pool
-      # too, which takes this repository's own pull requests (only a fork's stay on GitHub's
-      # runner): the check needs nothing of GitHub's image, and the default job image there has a
-      # C toolchain (build-essential) for the shims to stand in front of.
       - name: Rust builds without the image's C toolchain
         if: github.event_name == 'pull_request'
         env:
@@ -362,63 +265,33 @@ jobs:
           while IFS= read -r input; do echo "  $input"; done <<<"$inputs"
           .github/scripts/rust-image-free-check.sh
 
-      # The network library's own tests under ThreadSanitizer (the pinned nightly, -Zbuild-std): the
-      # races among its own threads, which Zig's TSan only sees through the archive below, linked
-      # instrumented too (docs/rust-net.md, "ThreadSanitizer").
       - name: Rust tests, under ThreadSanitizer
         run: .github/scripts/cargo-test.sh tsan
 
-      # Without `zig build`, whose first step here would be compiling Zig's build system (about
-      # 100 s): on GitHub's runner this job's cache always starts empty (zig-test.sh). The pool keeps
-      # Zig's cache in a volume, so there it is only the shorter way.
       - name: Test, under ThreadSanitizer
         run: .github/scripts/zig-test.sh
 
-      # Nothing may be left under the tests' temporary directory, nor a chain of directories deeper
-      # than 32 levels there (tools/test_shards.zig checks each run, naming the tests).
       - name: Test leftovers
         run: .github/scripts/tmp-leaks.sh
 
-      # A test killed in the middle leaves its directory, a deep chain in it; the next run must
-      # remove it (leak-kill-test.sh). The deep-chain eviction test only, killed and run again.
       - name: A killed test's leftovers
         run: ZIG_TEST_KILL_CHECK=1 .github/scripts/zig-test.sh
 
-  # Where a job runs (docs/CI.md, "Where jobs run"). A push to main runs on prod, this project's own
-  # runner, so every merge exercises it (the repository variable PROD_RUNNER holds its runs-on
-  # labels as JSON, ["self-hosted","prod"]; unset, GitHub's runner stands in). A pull request from
-  # one of this repository's branches, and the merge queue, run on the pre-prod pool, the project's
-  # own machines, for the jobs a native step can run (`[self-hosted, pre-prod, <arch>]`), once the
-  # repository variable PREPROD_POOL names the lane's architecture (x86_64, arm64, or both:
-  # "x86_64,arm64"). Unset, or a lane it does not name, is GitHub's runner, as before the pool.
-  # Every other event, a fork's pull request above all, keeps GitHub's runner: the condition here
-  # is the first of three defences, and a fork's pull request can change it, so the pool's runners
-  # also refuse a fork's code themselves (RUNNER_REFUSE_FORKS) and run only pull_request and
-  # merge_group jobs (RUNNER_TRUSTED_EVENTS; docs/OPERATIONS.md, "The pre-prod pool"). GitHub's
-  # image is pinned (ubuntu-26.04, not ubuntu-latest) on purpose: an image change moves what the
-  # native passes stand on (AppArmor's userns restriction, idmapped mounts, nftables), so upgrade
-  # it deliberately, here and in the other workflows together.
   test:
     name: Tests (x86_64)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ${{ fromJSON(github.event_name == 'push' && (vars.PROD_RUNNER || '"ubuntu-26.04"') || contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","pre-prod","x86_64"]' || '"ubuntu-26.04"') }}
     timeout-minutes: 30
-    # The store stress test's workers for 10 s, and 10 s more with the deferred sync, where it defaults to 30 and 15:
-    # analysis.yml runs it for minutes on every change to the store and nightly, and here it was 46 s
-    # of a Tests job and 31 s of the longest root part.
     env: &test-env
       ZIG_TEST_STORE_STRESS_SECONDS: "10"
     permissions:
       contents: read # to check out the code
-    # The same steps as the cold lane's (`test-cold`, through this anchor).
     steps: &test-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # What this image gives the job, as facts in its log, and a failure naming a missing tool
-      # (image-preflight.sh), not a test that blames itself.
       - name: Runner image preflight
         if: runner.environment == 'github-hosted'
         run: .github/scripts/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
@@ -426,32 +299,21 @@ jobs:
       - name: Install Zig
         run: .github/scripts/install-zig.sh
 
-      # The Rust toolchain and the network library's build outputs, restored from the last run
-      # with the same inputs and saved after this one (.github/actions/rust-cache); a miss builds as before.
       - name: Rust build cache
         if: runner.environment == 'github-hosted'
         uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
         with:
           name: test
           tools: stable
-      # The network library's own tests (runner/rust/zr-net), which the Zig tests below reach only
-      # through the C ABI: TLS against an in-process server, the roots, malformed input.
       - name: Rust tests
         run: .github/scripts/cargo-test.sh
 
-      # clippy over the library with `-D warnings` and its policy: no unwrap, expect or panicking
-      # index outside tests (docs/rust-net.md, "Risks"), with a clippy of the pinned Rust's version.
       - name: Rust lints
         run: .github/scripts/clippy.sh
 
-      # runner/src/expr.zig against GitHub's own expression test cases (actions/languageservices):
-      # fails on a case that broke, or on one that now passes and is still listed as failing.
       - name: Expressions against GitHub's test cases
         run: .github/scripts/expr-conformance.sh
 
-      # On GitHub's runners, whose cache always starts empty, without `zig build` (zig-test.sh); on the
-      # project's own (prod and the pre-prod pool), through it, as developers build
-      # (self-hosted-test.sh, which says why it holds a floor on the tests that passed).
       - name: Test
         working-directory: runner
         run: |
@@ -469,21 +331,9 @@ jobs:
             ../.github/scripts/self-hosted-test.sh
           fi
 
-      # Nothing may be left under the tests' temporary directory, nor a chain of directories deeper
-      # than 32 levels there (tools/test_shards.zig checks each run, naming the tests).
       - name: Test leftovers
         run: .github/scripts/tmp-leaks.sh
 
-      # The same tests in a Docker container, where the working directory is overlayfs, as on the
-      # project's own runner (a push to main): pull requests and the merge queue otherwise test on
-      # the VM's ext4, which agrees with overlayfs on nearly everything and not on all (#332's test
-      # passed on every pull request and failed on every push to main, as overlayfs grants a read
-      # lease over a writable mapping). The native backend's tests skip in it, as there: Docker's
-      # seccomp refuses their namespaces, and the passes above ran them. The compile is the tests'
-      # above, cached (zig-test.sh, ZIG_TEST_IN_CONTAINER). Over 700 tests pass in it (a floor of
-      # 500 is held, ZIG_TEST_MIN_PASSED), so a mistake that skips them cannot stay green. The two
-      # chains of directories tens of thousands deep skip there at once (evict.zig,
-      # `needsDeepDirs`): overlayfs refuses them, after nine minutes of building them.
       - name: Test, on overlayfs
         if: runner.environment == 'github-hosted'
         # Several times the step's time, so a test that does not finish fails here, not at the
@@ -495,15 +345,9 @@ jobs:
           ZIG_TEST_MIN_PASSED: "500"
         run: ../.github/scripts/zig-test.sh
 
-      # Nothing may be left under the tests' temporary directory, nor a chain of directories deeper
-      # than 32 levels there (tools/test_shards.zig checks each run, naming the tests).
       - name: Test leftovers
         run: .github/scripts/tmp-leaks.sh
 
-      # Eviction's floor on a disk that is really full: a 64 MiB tmpfs in a mount namespace of the
-      # test's own (bubblewrap, no root), filled until a write fails (full-disk-test.sh, #357). The
-      # test skips everywhere else, so it would otherwise never run. Its compile is the tests'
-      # above, cached.
       - name: Eviction on a really full disk
         if: runner.environment == 'github-hosted'
         timeout-minutes: 5
@@ -513,11 +357,6 @@ jobs:
           sudo .github/scripts/apt.sh install bubblewrap
           .github/scripts/full-disk-test.sh
 
-      # Every test in runner/src is one the test binary has: a file that nothing reached compiled
-      # and passed with its tests never run (github/http.zig's, until #326). Its compile is the
-      # tests' on a runner that ran them with zig-test.sh, cached.
-      # Built by the weekly comparison (`hashfiles-diff.sh`), which pull requests do not run: #366
-      # would have broken it unseen.
       - name: The hashFiles comparison tool compiles
         working-directory: runner
         run: zig build-exe --dep runner --dep corpus -Mroot=tools/hashfilescorpus.zig -Mrunner=src/hashfiles_corpus.zig -Mcorpus=tools/corpus.zig --name hashfilescorpus -fno-emit-bin
@@ -525,12 +364,6 @@ jobs:
       - name: Every test file is compiled
         run: .github/scripts/test-files.sh
 
-  # Tests (x86_64) once more in the merge queue, on GitHub's runner, cold, while the pool runs the
-  # other: a build that works only with a warm cache, or only on the pool's machines, fails here
-  # before it reaches main, and the steps that need GitHub's runner (the rootless native tests,
-  # overlayfs, the really full disk) run on every merge. Only when the x86_64 lane is on the pool;
-  # otherwise Tests (x86_64) is this already. Skipped on pull requests, so as a required check it
-  # passes there (docs/CI.md, "Required checks").
   test-cold:
     name: Tests (x86_64, cold)
     needs: changes
@@ -544,23 +377,12 @@ jobs:
       contents: read # to check out the code
     steps: *test-steps
 
-  # The native backend's tests as root, on both architectures, in four parts each. As root they run
-  # one at a time (a root job takes the host's first free slot of ids and addresses,
-  # runner/tools/test_shards.zig, `serial`): 760 to 820 s on one runner. ZIG_TEST_PART=K/N gives
-  # each part its share by measured time (test_shards.zig's `heavy`, longest first to the lighter
-  # part; the rest every N-th), so the parts run side by side, end close together, and together are
-  # the suite. Only in the merge queue, and not for a docs-only change (docs/CI.md, "Heavy jobs run in
-  # the merge queue"). The ruleset does not name the parts: it requires the four checks of
-  # `native-root-gate-*` below, so their number is this file's to choose.
   native-root:
     name: Root tests (${{ matrix.arch }}, ${{ matrix.part }}/4)
     needs: changes
     if: ${{ !cancelled() && github.event_name == 'merge_group' && needs.changes.outputs.code != 'false' }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     timeout-minutes: 30
-    # The store stress test's workers for 10 s, and 10 s more with the deferred sync, where it defaults to 30 and 15:
-    # analysis.yml runs it for minutes on every change to the store and nightly, and here it was 46 s
-    # of a Tests job and 31 s of the longest root part.
     env:
       ZIG_TEST_STORE_STRESS_SECONDS: "10"
     permissions:
@@ -576,34 +398,23 @@ jobs:
         with:
           persist-credentials: false
 
-      # What this image gives the job, as facts in its log, and a failure naming a missing tool
-      # (image-preflight.sh), not a test that blames itself.
       - name: Runner image preflight
         run: .github/scripts/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
 
       - name: Install Zig
         run: .github/scripts/install-zig.sh
 
-      # The Rust toolchain and the network library's build outputs, restored from the last run
-      # with the same inputs and saved after this one (.github/actions/rust-cache); a miss builds as before.
-      # End to end's entry, which a push to main saves (this job never runs on one): both build the
-      # network library for musl and nothing else. There is none for arm64, which builds it.
       - name: Rust build cache
         uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
         with:
           name: e2e
           tools: stable
 
-      # As the tests' output in `test`: only text to this job, never its workflow commands
-      # (zig-test.sh stops them).
       - name: Test, as root
         working-directory: runner
         env:
           PART: ${{ matrix.part }}/4
-          # Every test's time in the log (longest first): what tools/test_shards.zig's `heavy` table is
-          # refreshed from, which shares the root tests out between the parts by time.
           ZIG_TEST_TIMES: "1"
-          # And the tests whose share of the part has moved from the table's, for the step below.
           HEAVY_DRIFT: ${{ runner.temp }}/heavy-drift
         run: |
           # Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; lift it on this throwaway VM.
@@ -614,10 +425,6 @@ jobs:
           ZIG_RUNNER_REQUIRE_NATIVE=1 ZIG_TEST_NATIVE_AS_ROOT=1 ZIG_TEST_PART="$PART" ZIG_TEST_HEAVY_CHECK="$HEAVY_DRIFT" \
             ZIG_RUNNER_SERVICE_IMAGES="$RUNNER_TEMP/native-images" ../.github/scripts/zig-test.sh
 
-      # The tests whose time, scaled to the table's machine (so a slower runner names none for being
-      # slower), is a minute or more off test_shards.zig's `heavy` (or unlisted and that long): a
-      # warning each, with the table line to write, and the job's summary. Never a failure: a
-      # clock tells when the split is worth refreshing, not whether the code works.
       - name: The split's table of times
         if: ${{ !cancelled() }}
         env:
@@ -638,17 +445,9 @@ jobs:
             echo "::warning title=heavy table out of date::took ${took} s (scaled), table ${table} s; write ${line}"
           done <"$HEAVY_DRIFT"
 
-      # Nothing may be left under the tests' temporary directory, nor a chain of directories deeper
-      # than 32 levels there (tools/test_shards.zig checks each run, naming the tests).
       - name: Test leftovers
         run: .github/scripts/tmp-leaks.sh
 
-  # What the ruleset requires of the root tests: four names it has had since they ran in two parts
-  # per architecture. A gate is skipped, which a required check counts as passing and which takes
-  # no runner, when every part passed or none had to run; else it runs, and fails (`always()`: a
-  # cancelled part must not leave its gate skipped, which would pass). It waits for the parts
-  # (`needs`), so it reports nothing before they end. Jobs of their own and not a matrix, which
-  # reports one check under its unexpanded name when it is skipped.
   native-root-gate-1:
     name: Native tests as root (x86_64, 1/2)
     needs: [changes, native-root]
@@ -693,41 +492,25 @@ jobs:
     permissions: {}
     steps: *native-root-gate-steps
 
-  # The tests on arm64, rootless; as root they are `native-root`'s. Apart from the release builds
-  # (release.yml's Release builds (arm64)), which used to run first in the same job and held the
-  # tests back. On the
-  # pre-prod pool (razorbill, a Pi, as prod), as Tests (x86_64) runs there: through `zig build`, the
-  # native backend's tests skipping in the native step, on 16 KiB pages.
   arm64-test:
     name: Tests (arm64)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && github.event_name != 'push' }}
     runs-on: ${{ contains(vars.PREPROD_POOL, 'arm64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","arm64"]') || 'ubuntu-26.04-arm' }}
     timeout-minutes: 30
-    # The store stress test's workers for 10 s, and 10 s more with the deferred sync, where it defaults to 30 and 15:
-    # analysis.yml runs it for minutes on every change to the store and nightly, and here it was 46 s
-    # of a Tests job and 31 s of the longest root part.
     env: &arm64-test-env
       ZIG_TEST_STORE_STRESS_SECONDS: "10"
     permissions:
       contents: read # to check out the code
-    # The same steps as the hosted arm64 lane's (`test-arm64-cold`, through this anchor).
     steps: &arm64-test-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # What this image gives the job, as facts in its log, and a failure naming a missing tool
-      # (image-preflight.sh), not a test that blames itself.
       - name: Runner image preflight
         if: runner.environment == 'github-hosted'
         run: .github/scripts/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
 
-      # Razorbill (a Pi) runs 16 KiB pages; GitHub's arm64 runner has 4 KiB, which the tests here
-      # are held to: a test that depends on the page size passes here on 4 KiB and is not seen at
-      # 16. Printed either way, and a different size fails, so a runner image that changes it is
-      # noticed here, not by a test that starts failing for no change of ours. On the pool the
-      # pages are razorbill's.
       - name: Page size
         if: runner.environment == 'github-hosted'
         run: |
@@ -742,8 +525,6 @@ jobs:
       - name: Install Zig
         run: .github/scripts/install-zig.sh
 
-      # As the test job's Test step: on GitHub's runner the native backend's tests must run, not
-      # skip; on the pool, `zig build test` (self-hosted-test.sh).
       - name: Test
         working-directory: runner
         run: |
@@ -755,16 +536,9 @@ jobs:
             ../.github/scripts/self-hosted-test.sh
           fi
 
-      # Nothing may be left under the tests' temporary directory, nor a chain of directories deeper
-      # than 32 levels there (tools/test_shards.zig checks each run, naming the tests).
       - name: Test leftovers
         run: .github/scripts/tmp-leaks.sh
 
-  # Tests (arm64) once more in the merge queue, on GitHub's arm64 runner, while the pool runs the
-  # other on razorbill: the rootless native tests, the image preflight and the 4 KiB page check run
-  # there as before the pool, and a build that works only on razorbill fails before main. Only when
-  # the arm64 lane is on the pool; otherwise Tests (arm64) is this already. Skipped on pull
-  # requests, so as a required check it passes there (docs/CI.md, "Required checks").
   test-arm64-cold:
     name: Tests (arm64, cold)
     needs: changes
@@ -778,37 +552,14 @@ jobs:
       contents: read # to check out the code
     steps: *arm64-test-steps
 
-  # The end-to-end suite (.github/scripts/e2e.sh): the runner built from this change serves
-  # runner-bench's e2e workflows (Open-Blue/runner-bench, e2e.yml and e2e-cancel.yml) on GitHub's
-  # runner, through GitHub's broker and the native backend's real sandboxes, and
-  # the suite checks the jobs, their steps and their logs through the API: a script installing into
-  # the tool cache (v0.22.0 broke that), a service, a docker:// step, a JavaScript action, the file
-  # commands, a masked secret, a cancelled run, and a rerun replayed from the step cache. The tests
-  # run every step against a fake; this is the only check before a merge of the real
-  # thing, which otherwise first ran on prod. Each job's times go to the e2e-timings
-  # artifact.
-  #
-  # Everything on runner-bench is done as the GitHub App zig-runner-e2e (installed there only):
-  # the runner registers its just-in-time runners with its key, under a label of this run's own,
-  # and the suite dispatches and reads the workflows with one of its installation tokens. The key
-  # is the e2e environment's secret, which pull requests from forks do not get: without it (or its
-  # App ID, the environment's variable), the job skips its steps, still reporting. A required check
-  # (the "main and release branches" ruleset); not on main, whose commits the merge queue checked.
-  # Only in the merge queue: skipped on a pull request (docs/CI.md, "Heavy jobs run in the merge
-  # queue").
   e2e:
     name: End to end
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && github.event_name == 'merge_group' }}
     runs-on: ubuntu-26.04
-    # Setup takes about 4 minutes, the pass 2 to 3, and the whole job 5 to 10; the limit is what a hang
-    # costs. The pass's step limit below (12 minutes) is its worst case, so that a
-    # hang ends in a step with its own message, and the log steps after it still run.
     timeout-minutes: 30
     environment: e2e
     env:
-      # Each wait for a run (or the native rootfs), and all of `check`'s waits together (e2e.sh): a
-      # hang is reported by the script, 240 s and 300 s, well inside the steps' limits.
       E2E_TIMEOUT: 240
       E2E_SUITE_LIMIT: 300
     permissions:
@@ -818,12 +569,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # What this image gives the job, as facts in its log, and a failure naming a missing tool
-      # (image-preflight.sh), not a test that blames itself.
       - name: Runner image preflight
         run: .github/scripts/image-preflight.sh docker
 
-      # Whether the key is set, as true or false: the key itself goes only to the steps that use it.
       - name: Whether the suite's GitHub App is set up
         id: go
         env:
@@ -841,8 +589,6 @@ jobs:
         if: steps.go.outputs.run == 'true'
         run: .github/scripts/install-zig.sh
 
-      # The Rust toolchain and the network library's build outputs (zr-net, musl), restored from the
-      # last run with the same inputs and saved after this one (.github/actions/rust-cache); a miss builds as before.
       - name: Rust build cache
         if: steps.go.outputs.run == 'true' && runner.environment == 'github-hosted'
         uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
@@ -854,9 +600,6 @@ jobs:
         if: steps.go.outputs.run == 'true'
         run: .github/scripts/e2e.sh build "$RUNNER_TEMP/zig-runner"
 
-      # The native rootfs from main's cache (`e2e-rootfs` saves it on a push to main): restored only,
-      # never saved here, as the Go and Rust caches. The key is what makes the rootfs (e2e.sh
-      # rootfs-key), and e2e.sh checks what it restores against the built runner's own recipe.
       - name: The native rootfs's cache key
         if: steps.go.outputs.run == 'true'
         id: rootfs_key
@@ -868,9 +611,6 @@ jobs:
           path: ${{ runner.temp }}/e2e-rootfs-cache
           key: ${{ steps.rootfs_key.outputs.key }}
 
-      # The native rootfs, in the background while the suite's token and key are set up; the pass
-      # waits for it (240 s at most, E2E_TIMEOUT). From the cache, seconds; otherwise apt in a
-      # container, a minute when Ubuntu's archive is quick and past the wait when it is not.
       - name: Make the native rootfs
         if: steps.go.outputs.run == 'true'
         env:
@@ -882,7 +622,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/e2e"
           nohup .github/scripts/e2e.sh rootfs "$RUNNER_TEMP/zig-runner" >"$RUNNER_TEMP/e2e/rootfs.log" 2>&1 &
 
-      # What the suite needs on runner-bench, and nothing else the App may do.
       - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         if: steps.go.outputs.run == 'true'
         id: app
@@ -893,8 +632,6 @@ jobs:
           repositories: runner-bench
           permission-actions: write
 
-      # The runner's own copy, as deployments give it one (GH_APP_PRIVATE_KEY_FILE); removed at
-      # the end.
       - name: The runner's key
         if: steps.go.outputs.run == 'true'
         env:
@@ -903,7 +640,6 @@ jobs:
 
       - name: End to end, native
         if: ${{ !cancelled() && steps.go.outputs.run == 'true' }}
-        # Worst case: the rootfs's wait 240 s, the suite 300 s and the reads after it 90 s, stop 35 s.
         timeout-minutes: 12
         env:
           GH_APP_ID: ${{ vars.E2E_GH_APP_ID }}
@@ -917,8 +653,6 @@ jobs:
           .github/scripts/e2e.sh stop || status=1
           exit "$status"
 
-      # The runner masks the jobs' secrets in its own log; any token-shaped string is masked again.
-      # The jobs' own workflow commands in it (`##[error]`, `::add-mask::`) are only text here.
       - name: The runner's log, on a failure
         if: ${{ failure() && steps.go.outputs.run == 'true' }}
         run: |
@@ -945,11 +679,6 @@ jobs:
           path: ${{ runner.temp }}/e2e/timings.tsv
           if-no-files-found: ignore
 
-  # The End to end job's native rootfs, for main's cache: made on a push to main when the cache has
-  # none under its key (e2e.sh rootfs-key: what makes it), and saved. End to end does not run on a
-  # push, and pull requests and merge groups only restore (their entries are readable by their own
-  # ref alone, and would evict main's), so this is the one writer, with main's code only and no
-  # secrets. Its apt has the job's 30 minutes, not End to end's 240 s; a hit is a lookup and ends.
   e2e-rootfs:
     name: End to end rootfs cache
     if: github.event_name == 'push'
@@ -976,7 +705,6 @@ jobs:
         if: steps.rootfs_cache.outputs.cache-hit != 'true'
         run: .github/scripts/install-zig.sh
 
-      # As End to end's, and saved here (a push): its build reads the same entry.
       - name: Rust build cache
         if: steps.rootfs_cache.outputs.cache-hit != 'true'
         uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
@@ -1003,10 +731,6 @@ jobs:
           path: ${{ runner.temp }}/e2e-rootfs-cache
           key: ${{ steps.rootfs_key.outputs.key }}
 
-  # The runner "Live gitea" and "Live forgejo" run, built once for both: each spent three minutes on
-  # the same build, on a hosted runner. On the pre-prod pool, as Tests (x86_64), where it starts at
-  # once. End to end builds its own: it hands the runner a secret, and no pool job makes what a job
-  # with a secret runs (docs/CI.md, "Where jobs run").
   forge-live-build:
     name: Live runner build
     needs: changes
@@ -1033,12 +757,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Gitea and Forgejo support against a real instance of each (forge-live.sh): a throwaway
-  # container of the instance, the real runner (native backend, no engine) in a privileged
-  # container, and four workflows dispatched through the instance's API: `uses:` as Gitea reads it,
-  # the variables its runner sets, services, and the checkout, outputs, masking and a failing step.
-  # About 3 minutes. Not a required check, and not on main (the merge queue ran it). Only in the
-  # merge queue, as End to end.
   forge-live:
     name: Live ${{ matrix.forge }}
     needs: forge-live-build
@@ -1067,9 +785,6 @@ jobs:
           chmod +x "$RUNNER_TEMP/zig-runner"
           "$RUNNER_TEMP/zig-runner" --version
 
-      # The runner needs root and user namespaces: it runs in a container of its own, with a
-      # memory limit, as the memory soak runs it; the instance is a container too, published on
-      # the VM's loopback, which the runner makes reachable from a job's network.
       - name: Run the workflows
         env:
           ZR_FORGE_DIR: ${{ runner.temp }}/forge-live

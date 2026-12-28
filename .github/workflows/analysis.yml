@@ -1,69 +1,5 @@
 name: analysis
 
-# Zig-specific analysis of the runner's own code, nightly (docs/CI.md). CodeQL and Semgrep
-# read no Zig, so these search where the tests and ci's ThreadSanitizer pass do not look:
-#
-#   Fuzz (GROUP)   runner/src/testing/fuzz.zig's targets, in four groups, each target with Zig's coverage-
-#                  guided fuzzer for a bounded number of runs (.github/scripts/fuzz-group.sh): the
-#                  parsers that read what registries, workflows, jobs and servers hand the runner,
-#                  and the text paths that guard secrets and a job's environment (masking, file
-#                  commands, the broker's messages, HTTP/2 framing) held to GitHub's runner, and
-#                  the runner's own zstd decoder held to std's, and libzstd, which reads the
-#                  layers, to that decoder, and zlib-ng's inflater held to std's, on every input
-#                  (an image layer from any registry), and the native Dockerfile builder's parser
-#                  and planner, which read what an action's author wrote. The corpus each finds is
-#                  kept from night to night in the Actions cache; a crash, a failed check, a leak
-#                  or a hang fails the job, with an error naming the target and the input as an
-#                  artifact (fuzz-group-GROUP-input); the group's other targets still run.
-#   Valgrind       every test under Valgrind's memcheck (.github/scripts/zig-valgrind.sh): reads
-#                  of memory never written, and accesses outside what was allocated. A pull
-#                  request runs the tests it adds or edits.
-#   ThreadSanitizer, native (ARCH)
-#                  the native backend's tests under ThreadSanitizer, on x86_64 and arm64, rootless
-#                  and as root, the runner binary they start for each step (its helper) built
-#                  with it too: ci's pass runs where the native backend cannot make a sandbox, so
-#                  its tests skip there. A pull request runs the tests it adds or edits.
-#   ThreadSanitizer, end to end
-#                  the end-to-end suite (ci's "End to end", .github/scripts/e2e.sh) with a
-#                  runner built under ThreadSanitizer: the runner's main loop, its
-#                  pool and its helpers, which no test reaches. Any report in the runner's log or
-#                  the jobs' fails it.
-#   Tests, every sweep in full
-#                  the whole suite with ZIG_TEST_FULL=1 (the test script, as ci runs it): the
-#                  allocation-failure, bit-flip and long-chain tests that ci and pull requests
-#                  run sampled, in full (nightly, not on pull requests).
-#   Stress         the concurrency-sensitive tests (.github/scripts/zig-race-tests.sh: cancels,
-#                  deadlines, the memory gate, the native store's locks, the
-#                  broker's long-poll, log uploads) 100 times over under CPU and memory load
-#                  (.github/scripts/zig-stress.sh), as four jobs of 25 rounds,
-#                  on x86_64 and on arm64 (weakly ordered memory); the first failing round fails
-#                  its job, its output an artifact (stress-output-ARCH-K).
-#   Store stress   the native layer store under load (runner/src/testing/store_stress.zig): eight
-#                  processes sharing one store under a small cap, ten minutes rootless and ten as
-#                  root, on x86_64 and arm64, where ci runs it for 30 s each. A failure prints the
-#                  seed that runs the same workers again (ZIG_TEST_STORE_STRESS_SEED).
-#   Store crash    the native layer store across a crash and on a disk that fails writes
-#                  (.github/scripts/store-crash.sh): ext4 over dm-log-writes while a sequence of
-#                  publishes, an eviction, the once-per-boot check, `oci.Store.ensure` and
-#                  `volumes.adoptSeed` runs; the disk put back to every flush, FUA and mark of the
-#                  log with xfstests' replay-log, mounted, and the store checked (a layer `open`
-#                  accepts is what was published; none a finished job synced is missing); and
-#                  ext4 over dm-flakey failing writes during a publish, which must fail rather
-#                  than publish. On x86_64 only: nothing in it depends on the architecture.
-#
-# Not here, as they cannot work on these tests (measured 2026-11-02): rr, which needs the CPU's
-# performance counters, and GitHub's runner (an Azure VM) exposes none (no `cpu` event source,
-# even with perf_event_paranoid at 1: "Unable to open performance counter"); and Valgrind's
-# Helgrind and DRD, which know only pthreads' locks and their own annotations, and Zig's std
-# builds every lock on raw futexes and atomics (Io.Threaded's own run queue is the first of
-# 109,234 Helgrind and 105,938 DRD reports from pg.zig's one deadline test).
-# ThreadSanitizer, here and in ci, sees those locks.
-#
-# Each search costs more than a pull request should wait for, so they run here and not in ci; a
-# failure is a case for an issue (or a fix), not a broken main. A pull request that changes the
-# runner's code or this workflow runs them too, once it is marked ready, in miniature: Valgrind and
-# ThreadSanitizer, native on the tests it adds or edits, Fuzz for 50K runs a target, Stress as one job of 5 rounds, Store
-# stress for 90 seconds a pass. The night runs everything, at full length.
 
 on:
   schedule:
@@ -73,11 +9,6 @@ on:
       runs:
         description: Runs per fuzz target (each target's own when empty; `100K`, `2M`)
         required: false
-  # A pull request that changes the runner's code, this workflow or its scripts runs it, so a change
-  # to them is seen working before it merges (workflow_dispatch reaches a workflow only once the
-  # default branch has it). Not a required check, so the path filter leaves nothing waiting. Not
-  # while the pull request is a draft (each job's `if:`); it runs once the pull request is marked
-  # ready (`ready_for_review`), and on each push after.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -95,12 +26,8 @@ on:
       - .github/scripts/store-crash.sh
       - runner/src/**
       - runner/build.zig
-  # zig-test.sh and e2e.sh are not listed: ci runs them on every change that touches them, and
-  # their ThreadSanitizer options only add a compiler flag.
-
 permissions: {}
 
-# A pull request's new push replaces the run of its old one.
 concurrency:
   group: analysis-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -109,26 +36,12 @@ jobs:
   fuzz:
     name: Fuzz (${{ matrix.group }})
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    # The project's own machine for main's runs, once the repository variable NIGHTLY_POOL names
-    # x86_64; otherwise GitHub's (docs/OPERATIONS.md, "The nightly's fuzzing"). Only these jobs: they
-    # want processors for half an hour, and no sandbox, root or second architecture.
     runs-on: ${{ contains(vars.NIGHTLY_POOL, 'x86_64') && github.ref == 'refs/heads/main' && fromJSON('["self-hosted","nightly","x86_64"]') || 'ubuntu-26.04' }}
-    # Three targets at a time, a group takes about half an hour at night. Each target has 50 minutes
-    # of its own (fuzz-group.sh), so a hang ends in the log with its target's name, inside this.
     timeout-minutes: 150
     permissions:
       contents: read # to check out the code
     strategy:
       fail-fast: false
-      # Four jobs and not one for each of the 25 targets: a job a target took 25 of GitHub's few
-      # hosted runners, from the merge queue's jobs too, and on a pull request spent nearly all of
-      # its three minutes compiling the same tests. A group compiles once and runs its targets
-      # three at a time, a core each, in the order here: the longest first (from the times of 12-27).
-      #
-      # The runs: about five minutes of fuzzing a target on GitHub's runner, from the first run's
-      # speeds (2,000 runs a second for regular expressions and minisign, 25,000 for references and
-      # manifests). fuzz-group.sh gives each 50, since a corpus that grows slows its target, as do
-      # the others beside it, and a run past them is taken for a hang.
       matrix:
         include:
           - group: images
@@ -207,15 +120,12 @@ jobs:
       - name: Install Zig
         run: .github/scripts/install-zig.sh
 
-      # The names of the group's cache and artifact: "job output" is fuzz-group-job-output-.
       - name: The corpora's key
         id: key
         env:
           GROUP: ${{ matrix.group }}
         run: echo "prefix=fuzz-group-${GROUP// /-}-" >>"$GITHUB_OUTPUT"
 
-      # The newest corpora of the group (keys are per run: a cache entry cannot be overwritten). Zig
-      # keeps each target's in a directory of its own, named by a hash of the test's name.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: runner/.zig-cache/f
@@ -225,13 +135,9 @@ jobs:
       - name: Fuzz
         env:
           TARGETS: ${{ matrix.targets }}
-          # A pull request fuzzes briefly (50K runs: under two minutes for the slowest target,
-          # after the build); the night keeps each target's own budget.
           RUNS: ${{ inputs.runs || (github.event_name == 'pull_request' && '50K' || '') }}
         run: .github/scripts/fuzz-group.sh "$RUNNER_TEMP/fuzz" "$RUNS" <<<"$TARGETS"
 
-      # Kept whatever happened: what the fuzzer found up to a crash is worth starting from. Not by
-      # a pull request: its entry is private to its ref, and a short run adds little to keep.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
         with:
@@ -245,10 +151,6 @@ jobs:
           path: ${{ runner.temp }}/fuzz
           if-no-files-found: ignore
 
-  # The network library's libFuzzer targets (runner/rust/zr-net/fuzz): the same code Zig's
-  # "HTTP responses" target reaches, from Rust, under libFuzzer and
-  # AddressSanitizer (nightly Rust). A pull request only builds them (the build is what a change
-  # to the library can break); the night runs each for a minute on top of the corpus it kept.
   zr-net-fuzz:
     name: Fuzz (zr-net, libFuzzer)
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -289,14 +191,6 @@ jobs:
           path: runner/rust/zr-net/fuzz/artifacts
           if-no-files-found: ignore
 
-  # Every test, about 21 minutes on GitHub's runner (the 11-03 night: 20 minutes 54 seconds), nightly
-  # and by hand. On a pull request, even one that changes what runs them, only the tests it adds
-  # or edits in runner/src (changed-tests.sh): the build and the install, then seconds a test,
-  # about 5 minutes in all; a pull request that changes no test skips the steps and costs the
-  # checkout. A new test is where a hang or a bad read arrives (#324's hung the nightly
-  # until its 45 minute limit, unseen), and the rest of the suite is what the nightly keeps.
-  # Either run ends at its own time limit, with the test it was in named (zig-valgrind.sh), well
-  # before the job's.
   valgrind:
     name: Valgrind
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -351,8 +245,6 @@ jobs:
         if: steps.tests.outputs.mode == 'all'
         run: .github/scripts/zig-valgrind.sh
 
-      # Fifteen minutes is far past the tests it is given, with Valgrind's slowdown (a test that
-      # takes a second takes a minute); a hang is named by then, not at the job's limit.
       - name: The changed tests under memcheck
         if: steps.tests.outputs.mode == 'changed'
         env:
@@ -362,16 +254,6 @@ jobs:
           mapfile -t tests <"$RUNNER_TEMP/valgrind-tests"
           .github/scripts/zig-valgrind.sh "${tests[@]}"
 
-  # The native backend's tests under ThreadSanitizer, as ci's hosted Test step runs them (rootless,
-  # then as root with the service images) with ZIG_TEST_SANITIZE_THREAD=1 (zig-test.sh): the tests
-  # and the runner binary they start for each step (`zig-runner native-step`), whose reports land
-  # on its stderr, the step's failure. Both dynamically linked against glibc, as TSan's runtime
-  # needs; zig-test.sh says why not the release's static PIE.
-  #
-  # Every test nightly and by hand: 25 to 30 minutes. A pull request runs the tests it adds or edits
-  # (changed-tests.sh), on both architectures: whole, it held two of GitHub's 20 runners for longer
-  # than the pull request took to merge, and the 10 runs it failed there from 2026-12-25 to 27
-  # reported no race: tests too slow under ThreadSanitizer, or wrong ones.
   tsan-native:
     name: ThreadSanitizer, native (${{ matrix.arch }})
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -388,25 +270,18 @@ jobs:
     env:
       ZIG_RUNNER_REQUIRE_NATIVE: "1"
       ZIG_TEST_SANITIZE_THREAD: "1"
-      # The store stress test's workers for 60 s (30 s for its deferred half) under ThreadSanitizer,
-      # and on until they covered what it checks (one 15 s run had 10 volume jobs, none evicted
-      # between jobs); the store-stress job below is the long run.
       ZIG_TEST_STORE_STRESS_SECONDS: "60"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # What this image gives the job, as facts in its log, and a failure naming a missing tool
-      # (image-preflight.sh), not a test that blames itself.
       - name: Runner image preflight
         run: .github/scripts/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
 
       - name: Install Zig
         run: .github/scripts/install-zig.sh
 
-      # The tests to run, a line each, for zig-test.sh's ZIG_TEST_FILTER: `mode` is all, changed or
-      # none, and `root` whether any of them is one the pass as root runs.
       - name: Which tests to run
         id: tests
         env:
@@ -433,11 +308,6 @@ jobs:
           cat "$RUNNER_TEMP/tsan-tests"
           echo "::$stop::"
 
-      # Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; lift it on this throwaway
-      # VM. And the address space's randomness down to 28 bits (Ubuntu's is 32): TSan's runtime
-      # cannot place its shadow memory in more, so it re-executes itself with ADDR_NO_RANDOMIZE,
-      # which every process it starts inherits, the steps' too, where the containment test finds
-      # it ("personality query 0" fails).
       - name: Rootless
         if: steps.tests.outputs.mode != 'none'
         env:
@@ -464,13 +334,6 @@ jobs:
           ZIG_TEST_NATIVE_AS_ROOT=1 ZIG_RUNNER_SERVICE_IMAGES="$RUNNER_TEMP/native-images" \
             .github/scripts/zig-test.sh
 
-  # ci's "End to end" (its comments say what each step is for), with the runner built under
-  # ThreadSanitizer (`e2e.sh build BIN tsan`), and the pass followed by `e2e.sh races`, which
-  # fails on any report in the runner's log or the jobs' logs. The same e2e environment, App and
-  # runner-bench workflows; skipped, still reporting, without its key.
-  #
-  # On every pull request that changes the runner's code, whichever tests it touches: about nine
-  # runner minutes, and a race found before it merges, not the night after.
   tsan-e2e:
     name: ThreadSanitizer, end to end
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -501,9 +364,6 @@ jobs:
         if: steps.go.outputs.run == 'true'
         run: .github/scripts/install-zig.sh
 
-      # The address space's randomness down to 28 bits, as for the native tests: otherwise the
-      # runner re-executes itself with ADDR_NO_RANDOMIZE, and every step it starts runs without
-      # ASLR.
       - name: Build the runner, under ThreadSanitizer
         if: steps.go.outputs.run == 'true'
         run: |
@@ -532,15 +392,6 @@ jobs:
           KEY: ${{ secrets.E2E_GH_APP_PRIVATE_KEY }}
         run: (umask 077 && printf '%s\n' "$KEY" >"$RUNNER_TEMP/e2e-app.pem")
 
-      # The suite failing and its races are both reported, the races last. The TSan runner
-      # has not stopped on its SIGTERM within 60 s in this pass, and `stop` then kills it
-      # (#628). The cause first assumed here, that TSan defers a signal to its thread's next call
-      # into libc while std.Io parks its threads in raw futex syscalls, did not reproduce: a
-      # signal sent to a thread parked in a raw futex is handled at once in a TSan build, and an
-      # idle TSan runner stops in under a second. `stop` now prints the process tree, each
-      # thread's state, stacks and signal masks and the log's end before it kills, which is
-      # where to read why. Reports are written as races happen, so only a race in the shutdown
-      # itself is lost.
       - name: End to end, native
         if: ${{ !cancelled() && steps.go.outputs.run == 'true' }}
         env:
@@ -589,15 +440,6 @@ jobs:
           .github/scripts/e2e.sh stop || true
           rm -f "$RUNNER_TEMP/e2e-app.pem"
 
-  # The concurrency-sensitive tests under load. A round takes 85 to 150 s, by the machine, so a job's
-  # 25 take 40 to 65 minutes with the setup (the nights of 12-23 to 12-28 ran into limits of 30 and 50
-  # with every round passing). Four runners, 100 rounds in all. The rounds are independent runs, each loaded as the
-  # runner's own cores size it (stress-ng takes one worker a CPU), so what a round reaches is the
-  # same on four runners as on one; what differs is which machines the 100 land on. A pull request
-  # runs one job of 5 rounds, about six minutes of load after the build.
-  #
-  # On arm64 too, where memory is weakly ordered: a store another thread sees late, or out of order,
-  # is a race x86_64's stronger ordering hides. Nightly only; a pull request runs x86_64's.
   stress:
     name: Stress (${{ matrix.arch == 'arm64' && 'arm64, ' || '' }}${{ matrix.part }}/4)
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -618,8 +460,6 @@ jobs:
       - name: Install Zig
         run: .github/scripts/install-zig.sh
 
-      # Ubuntu's own package, checked by apt against the archive's signed index, at the version
-      # pinned here, so every night loads the machine the same way.
       - name: Install stress-ng
         run: |
           sudo .github/scripts/apt-pinned.sh --no-install-recommends stress-ng=0.20.01-1
@@ -637,8 +477,6 @@ jobs:
           path: ${{ runner.temp }}/stress
           if-no-files-found: ignore
 
-  # About 25 minutes each: two ten-minute passes after the build; a pull request runs 90 seconds a
-  # pass.
   store-stress:
     name: Store stress (${{ matrix.arch }})
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -657,15 +495,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # What this image gives the job, as facts in its log, and a failure naming a missing tool
-      # (image-preflight.sh), not a test that blames itself.
       - name: Runner image preflight
         run: .github/scripts/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
 
       - name: Install Zig
         run: .github/scripts/install-zig.sh
 
-      # As ci's Test step runs the native tests: rootless, then as root.
       - name: Stress, rootless and as root
         working-directory: runner
         env:
@@ -679,7 +514,6 @@ jobs:
           ../.github/scripts/zig-test.sh
           ZIG_TEST_NATIVE_AS_ROOT=1 ../.github/scripts/zig-test.sh
 
-  # About 10 minutes: the build, and then a hundred or so disks mounted and checked.
   store-crash:
     name: Store crash
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -695,12 +529,9 @@ jobs:
       - name: Install Zig
         run: .github/scripts/install-zig.sh
 
-      # replay-log, from xfstests at a pinned commit, and the store's checks, compiled.
       - name: Build
         run: .github/scripts/store-crash.sh build "$RUNNER_TEMP/store-crash"
 
-      # Root on a throwaway VM, where device-mapper is the kernel's: dm-flakey and dm-log-writes
-      # are modules of this image's kernel, loaded here, and the script fails saying so if not.
       - name: Write errors
         run: sudo .github/scripts/store-crash.sh errors "$RUNNER_TEMP/store-crash"
 
@@ -715,10 +546,6 @@ jobs:
             ${{ runner.temp }}/store-crash/keep
           if-no-files-found: ignore
 
-  # Every test with nothing sampled (ZIG_TEST_FULL=1, CONTRIBUTING.md): every allocation failed in
-  # turn, every bit of the small seeds flipped, the long eviction chains at full depth on the real
-  # clock. The runs on a pull request and in ci sample them to stay short. About 5 minutes on
-  # GitHub's runner; nightly only. A failure fails the night like the other jobs here.
   full-tests:
     name: Tests, every sweep in full
     if: github.event_name != 'pull_request'
@@ -740,8 +567,6 @@ jobs:
           ZIG_TEST_TIMES: "1"
         run: .github/scripts/zig-test.sh
 
-  # A night that fails, or is cut off, opens an issue, and one that passes closes it
-  # (nightly-issue.sh): nothing else shows a scheduled run's result.
   nightly-result:
     name: Nightly result
     if: ${{ always() && github.event_name == 'schedule' }}

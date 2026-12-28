@@ -1,35 +1,14 @@
 name: security
 
-# Secrets and dependencies (docs/CI.md):
-#
-#   Secrets             gitleaks over a pull request's own commits, again over the merge queue's
-#                       (a required check), and weekly over main's whole history (with the rules a
-#                       newer gitleaks brings). Any finding fails the job;
-#                       one that is not a secret is allowed, narrowly and with why, in
-#                       .gitleaks.toml. The log shows the rule, file, line and commit, never the
-#                       value (--redact).
-#   Dependency review   the dependencies a pull request adds or changes, as GitHub's dependency
-#                       graph sees them (the Go tools' go.mod files and the workflows' actions; not
-#                       runner/build.zig.zon or the Dockerfile's images), failing on a known
-#                       vulnerability of moderate severity or worse, or a license outside the list
-#                       below.
-#
-# Neither is skipped by path: a secret can be in any file, and dependency review reads only
-# the graph's diff, in seconds, finding nothing when no manifest changed.
-
 on:
   pull_request:
-  # Secrets is a required check, so it reports in the merge queue too; the other jobs do not run
-  # there.
   merge_group:
   schedule:
     - cron: "37 6 * * 1" # Mondays, 06:37 UTC
   workflow_dispatch:
 
-# Nothing by default; each job asks for what it needs.
 permissions: {}
 
-# A pull request's new push replaces the run of its old one.
 concurrency:
   group: security-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -42,20 +21,14 @@ jobs:
     permissions:
       contents: read # to check out the history
     steps:
-      # The whole history: a pull request's range is from its base, which a shallow clone lacks.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      # Pinned by version and checksum, as changie is.
       - name: Install gitleaks
         run: .github/scripts/install-gitleaks.sh
 
-      # A pull request: the commits on its branch since its base (not main's, already scanned). The
-      # merge queue: the group's commits since the main it is built on. Anything else: everything
-      # reachable from the commit checked out. `gitleaks:allow` comments are ignored: a finding is
-      # allowed only in .gitleaks.toml, where its reason is written down.
       - name: Scan
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
@@ -67,9 +40,6 @@ jobs:
           fi
           gitleaks git --config .gitleaks.toml --redact --ignore-gitleaks-allow --no-banner --verbose "${range[@]}" .
 
-  # The network library's crates (runner/rust, docs/rust-net.md): licenses, advisories, sources.
-  # Weekly too, for advisories published after a lockfile was merged. Needs no Rust toolchain:
-  # cargo-deny reads Cargo.lock.
   cargo-deny:
     name: Rust dependencies
     if: github.event_name != 'merge_group'
@@ -93,26 +63,6 @@ jobs:
     permissions:
       contents: read # to read the dependency graph's diff
     steps:
-      # The license list is what can be compiled into, or run beside, an MIT-licensed project
-      # without changing its terms (docs/THIRD_PARTY.md: MIT, Apache-2.0, BSD, ISC, Unicode so far).
-      # Copyleft (GPL, LGPL, MPL) is not on it: such a dependency needs a decision, not a merge.
-      # A dependency whose license the graph does not know is reported, not failed (the actions).
-      #
-      # golang.org/x/net is BSD-3-Clause with Go's patent grant, which the graph reads as a
-      # second license (LicenseRef-scancode-google-patent-license-golang) that no SPDX list names;
-      # the grant only adds rights. hpackdiff's go.mod pins it (docs/THIRD_PARTY.md).
-      # GHSA-g3hv-75wg-m249 (minimatch before 11.0.1, a denial of service from a crafted pattern)
-      # is allowed, for the whole repository (the action has no per-file allow), because of its
-      # only user here, runner/tools/hashfilesdiff/package-lock.json: @actions/glob 0.7.0, the
-      # version GitHub's hashFiles runs, needs minimatch ^10.2.5, and overriding it would make the
-      # reference something other than GitHub's. It runs weekly (hashfiles-diff.sh, compare.yml)
-      # on patterns the corpus generates, never a workflow's. Remove it when @actions/glob moves
-      # to minimatch 11 (a dependency update would propose that). minimatch moved to BlueOak-1.0.0
-      # within 10.x (permissive, OSI approved): allowed by name, for the same lockfile, so another
-      # dependency under that license is still flagged (docs/THIRD_PARTY.md). libfuzzer-sys
-      # bundles LLVM's libFuzzer under NCSA (permissive, BSD-style, OSI approved); it is in
-      # runner/rust/zr-net/fuzz/Cargo.lock only, builds the fuzz targets and never ships, so it is
-      # allowed by name and another NCSA dependency is still flagged.
       - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: moderate
