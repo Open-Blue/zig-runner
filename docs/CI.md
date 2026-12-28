@@ -304,9 +304,9 @@ Releases are cut by hand, as in actions/runner:
    the one `changie next auto` prints, from the kinds of the unreleased entries), and set
    `.version` in `runner/build.zig.zon` to it. Open the pull request; it merges like any other.
    `.github/scripts/install-changie.sh` fetches the pinned changie into
-   `${RUNNER_TEMP:-/tmp}/changie-<version>`. A release with much in it opens with a summary
-   and what to check before upgrading: `.changes/unreleased/header-vX.Y.Z.md`, given to `changie
-   batch` as `--header-path header-vX.Y.Z.md`. `release/*` branches are ordinary pull request
+   `${RUNNER_TEMP:-/tmp}/changie-<version>`. Between the two commands, edit
+   the batched `.changes/vX.Y.Z.md` into notes a reader can use (CONTRIBUTING.md, "Changelog"): it
+   is what the GitHub release shows. `release/*` branches are ordinary pull request
    branches: the rules that protect `main` do not cover them.
 2. Smoke-test `main` on a pool of your own (CONTRIBUTING.md, "Before a release"). With the QA ring
    on, the commit must have passed it: `release`'s first job, "QA passed", asks
