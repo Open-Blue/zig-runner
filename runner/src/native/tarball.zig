@@ -193,12 +193,35 @@ pub const Owner = struct { uid: u32, gid: u32 };
 /// The end of a script that root ran to fetch an action into `mount`: the tree is the step user's,
 /// as on GitHub, where the runner's own user fetches it. An action may change its own files
 /// (setup-dotnet makes its installer executable). In the fetch's own layer: a later chown would
-/// copy every file up into another. Links are not followed out of the tree.
+/// copy every file up into another. Links are not followed out of the tree. The directories above
+/// it, up to `/github`, are theirs too, themselves only: an action may keep something beside itself
+/// (vmactions makes `_actions/_vmcache`).
 pub fn handOver(w: *std.Io.Writer, mount: []const u8, uid: u32, gid: u32) !void {
     if (uid == 0 and gid == 0) return;
     try w.print("chown -hR {d}:{d} ", .{ uid, gid });
     try shellQuote(w, mount);
+    var above = false;
+    var dir = std.fs.path.dirnamePosix(mount);
+    while (dir) |d| : (dir = std.fs.path.dirnamePosix(d)) {
+        if (d.len <= "/github".len) break;
+        if (!above) try w.print("\nchown -h {d}:{d}", .{ uid, gid });
+        above = true;
+        try w.writeByte(' ');
+        try shellQuote(w, d);
+    }
     try w.writeByte('\n');
+}
+
+test "handOver: the tree, and the directories above it alone, up to /github" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var w: std.Io.Writer.Allocating = .init(a.allocator());
+    try handOver(&w.writer, "/github/_actions/o/it's/v1", 1001, 1002);
+    try std.testing.expectEqualStrings("chown -hR 1001:1002 '/github/_actions/o/it'\\''s/v1'\n" ++
+        "chown -h 1001:1002 '/github/_actions/o/it'\\''s' '/github/_actions/o' '/github/_actions'\n", w.written());
+    w.clearRetainingCapacity();
+    try handOver(&w.writer, "/github/_actions/o/r/v1", 0, 0);
+    try std.testing.expectEqualStrings("", w.written());
 }
 
 /// What came of `fetchInto`: the commit the archive holds, or why it could not be had.

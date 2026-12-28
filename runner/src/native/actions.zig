@@ -458,7 +458,7 @@ fn fetch(b: *Backend, job: job_mod.Job, u: job_mod.Uses) !Exec.LoadResult {
     // above it keep their keys from job to job (`Backend.keyFetched`).
     // Whose it is counts too: the same commit fetched for another step user is another tree.
     if (sha.len == 40) try b.keyFetched(try std.fmt.allocPrint(arena, "an action's tree: {s}/{s}.git " ++
-        "at {s} in {s} of {d}:{d}", .{ server, repository, sha, mount, b.uid, b.gid }));
+        "at {s} in {s}, its directories too, of {d}:{d}", .{ server, repository, sha, mount, b.uid, b.gid }));
 
     const layer = try b.layerPath(b.layers.items.len - 1);
     if (sha.len == 40) try b.fetched_trees.put(arena, tree_key, .{ .layer = layer, .sha = sha });
@@ -860,6 +860,7 @@ test "root runner: an action's files are the step user's, who may change them, a
             \\        cd "$GITHUB_ACTION_PATH"
             \\        echo "uid=$(id -u) not-mine=$(find . ! -user "$(id -u)" | wc -l) os=$ImageOS"
             \\        chmod 700 sub/install.sh && sub/install.sh && touch sub/new && git status --porcelain
+            \\        mkdir ../beside ../../../_cache && echo made-beside
         },
         .{ "sub/install.sh", "#!/bin/sh\necho installed\n" },
     });
@@ -883,6 +884,7 @@ test "root runner: an action's files are the step user's, who may change them, a
             if (user == .root) "uid=0 not-mine=0 os=ubuntu24" else "uid=1001 not-mine=0 os=ubuntu24",
             "stdout] installed",
             "?? sub/new",
+            "stdout] made-beside",
             "after=ubuntu24",
         });
         // The second job of each user has the first's tree, and so its steps.
