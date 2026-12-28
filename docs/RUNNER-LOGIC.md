@@ -853,6 +853,7 @@ socket.
 | Pool, slots, cycles | `loop.zig` |
 | One job: acquire, renew, cancel, report | `loop/job.zig`, `loop/exchange.zig`, `loop/upload.zig`, `live.zig` |
 | Memory gate, priority, health line | `admission.zig`, `priority.zig`, `proc_stats.zig` |
+| Metrics for Prometheus | `metrics.zig` |
 | Trust | `trust.zig` |
 | GitHub protocol | `github/` (`jitconfig`, `app`, `auth`, `broker`, `runservice`, `results`, `feed`, `ratelimit`) |
 | Gitea and Forgejo | `gitea/` (`client`, `poller`, `task`, `job`, `run`, `report`, `reach`) |

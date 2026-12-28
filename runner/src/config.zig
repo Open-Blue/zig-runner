@@ -2,6 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const zig_release = @import("zig_release.zig");
+const metrics = @import("metrics.zig");
 const logfmt = @import("logfmt.zig");
 const pg = @import("pg.zig");
 const admission = @import("admission.zig");
@@ -162,6 +163,9 @@ pub const Config = struct {
     /// Seconds between the `health: proc` lines said while no job runs or waits, so that growth
     /// between jobs shows (`admission.Admission.heartbeat`). Fifteen minutes; 0 turns them off.
     health_idle_interval_secs: u32 = 900,
+    /// Where the pool's counts are served to Prometheus (`metrics.zig`, `RUNNER_METRICS_LISTEN`,
+    /// `address:port`); null, the default, listens nowhere.
+    metrics_listen: ?std.Io.net.IpAddress = null,
     /// The Docker API socket (from DOCKER_HOST when it is `unix://`).
     docker_socket: []const u8 = "/var/run/docker.sock",
     /// Mount persistent cache volumes at package managers' cache directories in every job.
@@ -505,6 +509,7 @@ pub const Config = struct {
         UnknownUnsafe,
         AcceptUnsafeWithoutCheck,
         InvalidScaleSet,
+        InvalidMetricsListen,
         InvalidForgejoJobPick,
         InvalidGiteaScope,
         MissingForgejoPeekToken,
@@ -571,6 +576,8 @@ pub const Config = struct {
                 "separated by commas: " ++ unsafe_names ++ " (docs/OPERATIONS.md, \"Checking a machine\").",
             error.AcceptUnsafeWithoutCheck => "--accept-unsafe only goes with --check: the runner " ++
                 "itself refuses nothing it names.",
+            error.InvalidMetricsListen => "RUNNER_METRICS_LISTEN is an IP address of this machine " ++
+                "and a port, as in 127.0.0.1:9464 or [::1]:9464; empty serves no metrics.",
             error.InvalidScaleSet => "RUNNER_SCALE_SET is a scale set's name: 1 to 64 letters, " ++
                 "digits, '-', '_' or '.'. It is for GitHub (not Gitea or Forgejo), and not with " ++
                 "--once, whose one job is the classic path's.",
@@ -788,6 +795,7 @@ pub const Config = struct {
             daggerIgnored("RUNNER_ENGINE_SILENCE_TIMEOUT", v);
         if (environ.get("RUNNER_HEALTH_INTERVAL")) |v| c.health_interval_secs = try secs(v);
         if (environ.get("RUNNER_HEALTH_IDLE_INTERVAL")) |v| c.health_idle_interval_secs = try secs(v);
+        if (environ.get("RUNNER_METRICS_LISTEN")) |v| c.metrics_listen = try metricsListen(v);
         if (environ.get("DOCKER_HOST")) |v| if (std.mem.startsWith(u8, v, "unix://")) {
             c.docker_socket = v["unix://".len..];
         };
@@ -948,6 +956,7 @@ pub const Config = struct {
         else if (eq(key, "engine-silence-timeout")) daggerIgnored("--engine-silence-timeout", val) //
         else if (eq(key, "health-interval")) c.health_interval_secs = try secs(val) //
         else if (eq(key, "health-idle-interval")) c.health_idle_interval_secs = try secs(val) //
+        else if (eq(key, "metrics-listen")) c.metrics_listen = try metricsListen(val) //
         else if (eq(key, "dagger-nesting")) try daggerNesting("--dagger-nesting", val) //
         else if (eq(key, "package-caches")) c.package_caches = try boolean(val) //
         else if (eq(key, "tool-trees")) c.tool_trees = try boolean(val) //
@@ -1244,6 +1253,11 @@ pub const Config = struct {
     }
 
     const max_count = 1024;
+
+    fn metricsListen(v: []const u8) error{InvalidMetricsListen}!?std.Io.net.IpAddress {
+        if (v.len == 0) return null;
+        return metrics.parseListen(v) orelse error.InvalidMetricsListen;
+    }
 
     /// Seconds, up to a day.
     fn secs(s: []const u8) error{InvalidNumber}!u32 {
@@ -1552,6 +1566,24 @@ test "the idle health interval: fifteen minutes by default, in seconds, 0 turns 
     try std.testing.expectEqual(@as(u32, 60), c.health_idle_interval_secs);
     try env.put("RUNNER_HEALTH_IDLE_INTERVAL", "often");
     try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{"runner"}));
+}
+
+test "the metrics address: none by default, an IP address and a port, by setting or flag" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("GH_TOKEN", "t");
+    try env.put("GH_SCOPE", "o/r");
+    try std.testing.expect((try Config.load(&env, &.{"runner"})).metrics_listen == null);
+    try env.put("RUNNER_METRICS_LISTEN", "127.0.0.1:9464");
+    try std.testing.expectEqual(@as(u16, 9464), (try Config.load(&env, &.{"runner"})).metrics_listen.?.getPort());
+    const flagged = try Config.load(&env, &.{ "runner", "--metrics-listen=[::1]:9465" });
+    try std.testing.expect(flagged.metrics_listen.? == .ip6 and flagged.metrics_listen.?.getPort() == 9465);
+    try std.testing.expect((try Config.load(&env, &.{ "runner", "--metrics-listen=" })).metrics_listen == null);
+    // A name, no port, or a port left to the kernel: nothing a scraper could be pointed at.
+    for ([_][]const u8{ "9464", "localhost:9464", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:70000", ":9464" }) |bad| {
+        try env.put("RUNNER_METRICS_LISTEN", bad);
+        try std.testing.expectError(error.InvalidMetricsListen, Config.load(&env, &.{"runner"}));
+    }
 }
 
 test "the native hashFiles() limits: GitHub's 120 seconds and a share of memory, or what is set" {

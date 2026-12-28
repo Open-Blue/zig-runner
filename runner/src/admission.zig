@@ -1016,6 +1016,42 @@ pub const Admission = struct {
         return w.buffered();
     }
 
+    /// The gate's figures for `metrics.zig`, in MB, null for one that is not known or not set;
+    /// pressure in hundredths of a percent.
+    const Gauges = struct {
+        available_mb: ?u64,
+        floor_mb: u64,
+        reserved_mb: u64,
+        jobs_mb: u64,
+        jobs_limit_mb: ?u64,
+        pressure: ?u32,
+    };
+
+    /// Read as the health line reads them (`heartbeat`), with the lock held for as long.
+    pub fn gauges(a: *Admission) Gauges {
+        const prev = a.keepCancel();
+        defer _ = a.io.swapCancelProtection(prev);
+        a.mu.lockUncancelable(a.io);
+        defer a.mu.unlock(a.io);
+        const r = a.reserved(std.Io.Clock.awake.now(a.io).toMilliseconds(), a.polling, true);
+        const machine = readHealth(a.io, a.paths);
+        var jobs_mb: u64 = 0;
+        for (a.slots) |*s| if (s.running() and !s.warm) if (s.cgroup()) |dir| {
+            jobs_mb += workingSetMb(a.io, dir) orelse 0;
+        };
+        return .{
+            .available_mb = machine.available_mb,
+            .floor_mb = a.limits.min_available_mb,
+            .reserved_mb = r.mb + r.grow_mb,
+            .jobs_mb = jobs_mb,
+            .jobs_limit_mb = if (a.total.dir()) |dir|
+                if (readBytes(a.io, dir, "memory.max")) |b| b >> 20 else a.total.cap_mb
+            else
+                null,
+            .pressure = machine.mem_some,
+        };
+    }
+
     /// Raises the peak of every job running, once a second, from its cgroup's working set, until
     /// cancelled with the pool. It reads nothing while no job is being measured.
     pub fn sample(a: *Admission) void {

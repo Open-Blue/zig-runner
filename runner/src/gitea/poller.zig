@@ -677,8 +677,10 @@ const Rig = struct {
     arena: std.heap.ArenaAllocator,
     dir: std.testing.TmpDir,
     url_buf: [64]u8 = undefined,
+    metrics: ?*metrics.Metrics = null,
 
     fn init(r: *Rig, platform: []const u8) !void {
+        r.metrics = null;
         r.env = .init(std.testing.allocator);
         r.out = .init(std.testing.allocator);
         r.err_out = .init(std.testing.allocator);
@@ -715,6 +717,7 @@ const Rig = struct {
         c.environ = &r.env;
         c.name = "zig-ab";
         c.secrets = &.{"registration-secret"};
+        c.metrics = r.metrics;
         return c;
     }
 
@@ -761,6 +764,7 @@ const Rig = struct {
 
 const testserver = @import("../testing/gitea_testserver.zig");
 const Idle = @import("../loop/idle.zig").Idle;
+const metrics = @import("../metrics.zig");
 
 /// A Forgejo answer with tasks `ids` (the first as `task`, the others as `additionalTasks`), each a
 /// workflow of no jobs.
@@ -900,8 +904,13 @@ test "a Forgejo pool runs every task one fetch brought, each on a runner of its 
     try s.reply("Register", "200 OK", "{\"runner\":{\"id\":\"7\",\"uuid\":\"uuid-7\",\"token\":\"runner-token-7\",\"name\":\"zig-ab\"}}");
     try s.reply("FetchTask", "200 OK", try tasksAnswer(r.arena.allocator(), &.{ 21, 22, 23 }));
     try s.replyAlways("FetchTask", "200 OK", "{\"tasksVersion\":\"3\"}");
+    var counts: metrics.Metrics = .{ .io = std.testing.io, .runners = 3 };
+    r.metrics = &counts;
     try std.testing.expectEqual(loop.Exit.done, try r.runPool(3, 2, &.{ 21, 22, 23 }));
-    // All three were run and reported ended.
+    // All three were run and reported ended, and counted so.
+    try std.testing.expectEqual(@as(u64, 3), counts.ended[@backingInt(metrics.Result.failure)].load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), counts.busy.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), counts.waiting.load(.acquire));
     try std.testing.expect(r.allEnded(&.{ 21, 22, 23 }));
     const log = r.out.written();
     for ([_][]const u8{ "fetched task 21", "fetched task 22", "fetched task 23" }) |line|
@@ -913,6 +922,29 @@ test "a Forgejo pool runs every task one fetch brought, each on a runner of its 
         try std.testing.expect(std.mem.indexOf(u8, body, "\"taskCapacity\":\"4\"") == null);
     }
     try std.testing.expect(std.mem.indexOf(u8, log, "gitea_task_not_run") == null);
+}
+
+test "a Forgejo job the runner refuses is counted once, as a failure that waited and ran" {
+    var r: Rig = undefined;
+    try r.init("forgejo");
+    defer r.deinit();
+    const s = &r.server;
+    try s.reply("Register", "200 OK", "{\"runner\":{\"id\":\"7\",\"uuid\":\"uuid-7\",\"token\":\"runner-token-7\",\"name\":\"zig-ab\"}}");
+    // One job of one step, base64: read, and failed in its set-up, as this runner trusts no ref.
+    try s.reply("FetchTask", "200 OK", "{\"tasksVersion\":\"3\",\"task\":{\"id\":\"24\",\"workflowPayload\":\"" ++
+        "b246IHB1c2gKam9iczoKICBhOgogICAgcnVucy1vbjogemlnCiAgICBzdGVwczoKICAgICAgLSBydW46IGVjaG8gaGkK\"}}");
+    try s.replyAlways("FetchTask", "200 OK", "{\"tasksVersion\":\"3\"}");
+    var counts: metrics.Metrics = .{ .io = std.testing.io, .runners = 1 };
+    r.metrics = &counts;
+    try std.testing.expectEqual(loop.Exit.done, try r.runPool(1, 2, &.{24}));
+    var buf: [16 * 1024]u8 = undefined;
+    const text = try counts.textForTest(&buf);
+    try metrics.expectLine(text, "zig_runner_jobs_total{result=\"failure\"} 1");
+    try metrics.expectLine(text, "zig_runner_jobs_total{result=\"runner_error\"} 0");
+    try metrics.expectLine(text, "zig_runner_job_wait_seconds_count 1");
+    try metrics.expectLine(text, "zig_runner_job_duration_seconds_count 1");
+    try metrics.expectLine(text, "zig_runner_runners{state=\"busy\"} 0");
+    try metrics.expectLine(text, "zig_runner_jobs_waiting 0");
 }
 
 /// A memory gate for the pick's tests: `available_mb` free, a job of "test" learned at 2.6 GB and

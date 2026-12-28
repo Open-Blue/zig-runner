@@ -284,6 +284,8 @@ fn runJob(
     const stats_before = jobs.proc_stats.read();
     const admitted = jobs.Admitted.begin(c, job);
     defer admitted.end();
+    var counted: jobs.metrics.Metrics.Job = .begin(c.metrics);
+    defer counted.end();
 
     collect.collect.listener = reporter.listener();
     defer collect.collect.listener = null;
@@ -308,6 +310,7 @@ fn runJob(
 
     try jobs.sayJob(log, c.arena, job, "task {d}: {s}, runner {s}", .{ t_id, jobs.jobName(job), c.name });
     if (c.gate) |gate| try jobs.awaitRoom(c, gate, log, job, cancel);
+    counted.started();
 
     // The steps, as a GitHub job's are run: refused or unsupported ones failed in "Set up job".
     const result = if (try jobs.unrunnable(c, job, log)) |failed|
@@ -343,6 +346,7 @@ fn runJob(
     }
     const outcome = report.jobResult(result);
     try reporter.finish(c.arena, outcome, result, result.summaries);
+    counted.finished(.of(result.cancelled, result.succeeded));
     loop.sayUnallocated(c, "gitea: task {d} '{s}' {s}", .{ t_id, jobs.jobName(job), @tagName(outcome) });
     // The result is with the instance: the teardown can go, and the job's end is told.
     if (result.teardown) |td| if (td.run()) |p| try c.err.print("job {d} '{f}': native phases (ms): {s}\n", .{
@@ -361,6 +365,7 @@ fn failUnread(c: loop.Runner, client: client_mod.Client, t: client_mod.Task, why
     defer r.deinit();
     r.say(why);
     try r.finish(c.arena, .failure, noSteps, &.{});
+    if (c.metrics) |m| m.count(.failure);
     loop.sayUnallocated(c, "gitea: task {d} is not a job this runner can run ({s}); reported failed", .{ t.id, why });
 }
 

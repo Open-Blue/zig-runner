@@ -16,6 +16,7 @@ const auth = @import("../github/auth.zig");
 const broker = @import("../github/broker.zig");
 const runservice = @import("../github/runservice.zig");
 pub const proc_stats = @import("../proc_stats.zig");
+pub const metrics = @import("../metrics.zig");
 const job_mod = @import("../job.zig");
 const trust = @import("../trust.zig");
 const Evaluator = @import("../steps/Evaluator.zig");
@@ -379,6 +380,8 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
     // takes is learned when it ends.
     const admitted = Admitted.begin(c, job);
     defer admitted.end();
+    var counted: metrics.Metrics.Job = .begin(c.metrics);
+    defer counted.end();
 
     // GitHub cancels a job (in its UI, or at the job's timeout-minutes) through the runner's
     // session.
@@ -434,6 +437,7 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
     // Named, the job asks the gate for its own room: a native pool's runners reserved little to
     // be handed it.
     if (c.gate) |gate| try awaitRoom(c, gate, log, job, &cancel);
+    counted.started();
 
     const job_started_ms = std.Io.Clock.real.now(c.io).toMilliseconds();
     var reporter = try startReporter(c, job, job_started_ms);
@@ -483,6 +487,7 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
 
     const conclusion = jobConclusion(result);
     const failed = try completeJobWithRetry(c, jr, job, conclusion, shown, result, log.currentSecrets());
+    counted.finished(.of(result.cancelled, result.succeeded));
     if (failed == null) try sayJob(log, c.arena, job, "job {s}", .{@tagName(conclusion)});
     // The result is with GitHub: the job's hold needs no more renewing, and the teardown can go.
     renewer.stop.store(true, .release);
@@ -1185,11 +1190,36 @@ pub fn reportCache(c: Runner, job: job_mod.Job, log: *sink.LogSink) !void {
             }) replayed += 1;
         }
         if (replayed > 0) if (c.gate) |gate| gate.replayed();
+        if (c.metrics) |m| m.cached(job.steps.len, replayed);
         try c.err.print(
             "job {d}: {d} of {d} steps replayed from the cache\n",
             .{ job.check_run_id, replayed, job.steps.len },
         );
     }
+}
+
+test "a job's steps replayed from the cache are counted, and none of a runner that caches none" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var console: sink.LogSink = .{ .stdout = .{ .writer = &out.writer } };
+    var log: sink.LogSink = .{ .collect = .{ .arena = arena, .io = std.testing.io, .inner = &console } };
+    try log.append(7, 1, .stdout, "hi");
+    try log.append(7, 2, .stdout, native_reused_note);
+    var cfg: Config = .{ .gh_token = "", .scope = undefined };
+    var c = testRunner(arena, &log, &out.writer, &cfg);
+    var counts: metrics.Metrics = .{ .io = std.testing.io, .runners = 1 };
+    c.metrics = &counts;
+    const step: job_mod.Step = .{ .id = "i", .name = "s", .condition = "success()", .action = .{ .script = .{ .script = .{ .lit = "true" }, .shell = null, .working_directory = null } } };
+    const job: job_mod.Job = .{ .plan_id = "p", .job_id = "j", .job_token = "t", .check_run_id = 7, .secrets = &.{}, .steps = &.{ step, step, step } };
+    try reportCache(c, job, &log);
+    cfg.step_cache = false;
+    try reportCache(c, job, &log);
+    var buf: [16 * 1024]u8 = undefined;
+    const text = try counts.textForTest(&buf);
+    try metrics.expectLine(text, "zig_runner_step_cache_steps_total 3");
+    try metrics.expectLine(text, "zig_runner_step_cache_replayed_total 1");
 }
 
 /// The steps as completejob reports them, for the live view's last update.
@@ -2072,6 +2102,79 @@ test "a stop cancels a running job once its grace has passed, and not a job that
     waiting.cancel(io);
     try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - started < 30_000);
     try std.testing.expect(!left.requested.load(.acquire));
+}
+
+/// GitHub's run service with one job to hand out, for `handleJob` as a whole: `job` for acquirejob
+/// and `{}` for all else, each path counted, until cancelled.
+const FakeRunService = struct {
+    listener: std.Io.net.Server,
+    job: []const u8,
+    completed: std.atomic.Value(u32) = .init(0),
+
+    fn serve(f: *FakeRunService) void {
+        while (true) {
+            const conn = f.listener.accept(std.testing.io) catch return;
+            defer conn.close(std.testing.io);
+            f.answer(conn) catch continue;
+        }
+    }
+
+    fn answer(f: *FakeRunService, conn: std.Io.net.Stream) !void {
+        var in: [4096]u8 = undefined;
+        var out: [4096]u8 = undefined;
+        var r = conn.reader(std.testing.io, &in);
+        var w = conn.writer(std.testing.io, &out);
+        var http = std.http.Server.init(&r.interface, &w.interface);
+        var req = try http.receiveHead();
+        const acquiring = std.mem.indexOf(u8, req.head.target, "acquirejob") != null;
+        if (std.mem.indexOf(u8, req.head.target, "completejob") != null) _ = f.completed.fetchAdd(1, .acq_rel);
+        try req.respond(if (acquiring) f.job else "{}", .{ .keep_alive = false });
+    }
+};
+
+test "a job of GitHub's is counted once, by its result, and the runner is free after it" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var fake: FakeRunService = .{
+        .listener = try addr.listen(io, .{}),
+        .job =
+        \\{"plan":{"planId":"p"},"jobId":"j","jobDisplayName":"build","steps":[],
+        \\ "resources":{"endpoints":[{"authorization":{"parameters":{"AccessToken":"t"}}}]}}
+        ,
+    };
+    defer fake.listener.deinit(io);
+    var serving = try io.concurrent(FakeRunService.serve, .{&fake});
+    defer serving.cancel(io);
+    const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{fake.listener.socket.address.getPort()});
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var lock: sink.StdoutSink.Lock = .{ .io = io };
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &out.writer, .lock = &lock } };
+    var err: std.Io.Writer.Allocating = .init(arena);
+    // It trusts no ref: the job fails in Set up job, with no sandbox needed.
+    var cfg: Config = .{ .gh_token = "", .scope = undefined, .log_spool_dir = "" };
+    var c = testRunner(arena, &log, &err.writer, &cfg);
+    var counts: metrics.Metrics = .{ .io = io, .runners = 1 };
+    c.metrics = &counts;
+    const cycle = try handleJob(c, .{
+        .creds = undefined,
+        .token = "token",
+        .token_at = std.Io.Clock.awake.now(io).toSeconds(),
+        .url = try std.fmt.allocPrint(arena, "{s}/message", .{url}),
+    }, try std.fmt.allocPrint(arena, "{{\"runner_request_id\":\"5\",\"run_service_url\":\"{s}\",\"billing_owner_id\":\"b\"}}", .{url}));
+    try std.testing.expect(cycle == .job and !cycle.job);
+    try std.testing.expectEqual(@as(u32, 1), fake.completed.load(.acquire));
+    var buf: [16 * 1024]u8 = undefined;
+    const text = try counts.textForTest(&buf);
+    try metrics.expectLine(text, "zig_runner_jobs_total{result=\"failure\"} 1");
+    try metrics.expectLine(text, "zig_runner_jobs_total{result=\"runner_error\"} 0");
+    try metrics.expectLine(text, "zig_runner_job_wait_seconds_count 1");
+    try metrics.expectLine(text, "zig_runner_job_duration_seconds_count 1");
+    try metrics.expectLine(text, "zig_runner_runners{state=\"busy\"} 0");
+    try metrics.expectLine(text, "zig_runner_jobs_waiting 0");
 }
 
 test "acquirejob is tried again after a 5xx or a failed connection, not after a 4xx" {
