@@ -17285,6 +17285,7 @@ test "native docker api: containers find each other by name and alias, one start
         \\get='python3 -c \"import sys,time,urllib.request as u\nfor i in range(600):\n  try: print(u.urlopen(sys.argv[1],timeout=60).read().decode().strip()); break\n  except OSError: time.sleep(0.1)\"'
         \\
     ;
+    // `getent -s files`: a name that is not there is not asked of the machine's DNS.
     const first = setup ++
         \\c -X POST 'http://localhost/v1.52/images/create?fromImage=zr-test/run&tag=1' >/dev/null
         \\post /networks/create '{"Name":"back"}' >/dev/null
@@ -17297,7 +17298,7 @@ test "native docker api: containers find each other by name and alias, one start
         \\make asks a1 "$get http://api:18471/index.html; $get http://web:18471/seed; grep -c . /etc/hosts >/dev/null && echo hosts-read; (echo x >> /etc/hosts) 2>/dev/null || echo hosts-read-only"
         \\wait_for asks >/dev/null; frames '/v1.52/containers/asks/logs?stdout=1' | sed 's/^/asks /'
         \\frames '/v1.52/containers/web/logs?stderr=1' | sed 's/^/web /'
-        \\getent hosts web >/dev/null || echo "a step does not know web"
+        \\echo "a step finds web: $(getent -s files hosts web || echo no)"
         \\make taken t1 'exec python3 -m http.server 18471'
         \\echo "taken waited: $(wait_for taken)"
         \\frames '/v1.52/containers/taken/logs?stderr=1' | grep zig-runner: | sed 's/^/taken /'
@@ -17305,7 +17306,7 @@ test "native docker api: containers find each other by name and alias, one start
     const second = setup ++
         \\c -X DELETE 'http://localhost/v1.52/containers/web?force=1&v=1'
         \\echo "volume in the way: $(c -X DELETE http://localhost/v1.52/networks/back)"
-        \\make again g1 'cat /srv/data/index.html /srv/data/seed; (echo x > /srv/data/new) 2>/dev/null || echo volume-read-only; getent hosts web || echo web is gone' ',"Binds":["data:/srv/data:ro"]'
+        \\make again g1 'cat /srv/data/index.html /srv/data/seed; (echo x > /srv/data/new) 2>/dev/null || echo volume-read-only; getent -s files hosts web || echo web is gone' ',"Binds":["data:/srv/data:ro"]'
         \\wait_for again >/dev/null; frames '/v1.52/containers/again/logs?stdout=1' | sed 's/^/again /'
         \\c -X DELETE http://localhost/v1.52/containers/again
         \\echo "volume rm: $(c -X DELETE -o /dev/null -w '%{http_code}' http://localhost/v1.52/volumes/data)"
@@ -17321,7 +17322,7 @@ test "native docker api: containers find each other by name and alias, one start
         "asks stdout: from-the-image",
         "asks stdout: hosts-read",
         "asks stdout: hosts-read-only",
-        "a step does not know web",
+        "a step finds web: no",
         "taken waited: {\"StatusCode\":1}",
         "taken stderr: zig-runner: taken could not listen",
         "error while removing network: network back has active endpoints (name:",
