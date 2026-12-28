@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'An action may make a directory beside itself (vmactions'' FreeBSD and other VMs do): the directories that hold the job''s actions are the step user''s too, as on GitHub.'
+time: 2026-12-27T22:40:00.000000-05:00
