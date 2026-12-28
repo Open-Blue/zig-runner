@@ -1001,7 +1001,7 @@ test "a ref with a slash and the ref that is its prefix are two trees, in either
     // The tag `v1` and the branch `v1/b`: on the job's default server `/github/_actions/o/comp/v1/b`
     // is inside `.../v1`, as on GitHub. Each tree has a file the other has not, and the action says
     // which files its directory holds when it runs.
-    const action_yml = "runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo \"tree[${{ github.action_path }}]: $(ls ${{ github.action_path }} | tr '\\n' ' ')\"\n";
+    const action_yml = "runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: |\n        echo \"tree[${{ github.action_path }}]: $(ls ${{ github.action_path }} | tr '\\n' ' ')\"\n";
     try testRepo(arena, &tmp, "comp", &.{ .{ "action.yml", action_yml }, .{ "only-v1.txt", "v1\n" } });
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
     const branch = try std.process.run(arena, std.testing.io, .{ .argv = &.{
