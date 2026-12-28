@@ -36,7 +36,8 @@
 //! "the most memory" can between two samples, which could stop two jobs or none. The next
 //! youngest waits a window more (one for each job younger than itself), so a youngest that cannot
 //! be stopped (between two steps, or an older runner's job) or whose end did not end the thrash
-//! is followed by the next, and each is judged on a window after the stop before it.
+//! is followed by the next, and each is judged on a window after the stop before it: a job that
+//! leaves frees what it held, so the window starts again for the others (`Neighbours`).
 
 const std = @import("std");
 const admission = @import("../admission.zig");
@@ -270,6 +271,39 @@ fn younger(io: std.Io, parent: []const u8, dir: []const u8) ?Rank {
     return rank;
 }
 
+/// The jobs' cgroups under the parent as last looked at, by inode number, to tell when one has
+/// left. A job that comes changes nothing: a stream of them must not keep a thrash from being found.
+const Neighbours = struct {
+    seen: [most]std.Io.File.INode = undefined,
+    len: usize = 0,
+
+    /// More jobs than one machine's pools run; one past it leaves without being noticed.
+    const most = 64;
+
+    /// Looks at `parent` again: whether a job seen the last time is gone. False when it cannot be
+    /// read, and what was seen stays.
+    fn left(n: *Neighbours, io: std.Io, parent: []const u8) bool {
+        var d = std.Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return false;
+        defer d.close(io);
+        var now: [most]std.Io.File.INode = undefined;
+        var len: usize = 0;
+        var it = d.iterate();
+        while (it.next(io) catch return false) |e| {
+            if (e.kind != .directory or len == most) continue;
+            now[len] = (d.statFile(io, e.name, .{}) catch continue).inode;
+            len += 1;
+        }
+        defer {
+            n.seen = now;
+            n.len = len;
+        }
+        for (n.seen[0..n.len]) |ino| {
+            if (std.mem.indexOfScalar(std.Io.File.INode, now[0..len], ino) == null) return true;
+        }
+        return false;
+    }
+};
+
 /// The step's error line for a stall at the jobs' shared total `limit` (bytes, the parent's
 /// `memory.max`), as `line` has it for the job's own: `rank` is the job's among them, `peak` its
 /// own memory peak (bytes) when known.
@@ -287,7 +321,9 @@ fn totalLine(buf: []u8, limit: ?u64, peak: ?u64, rank: Rank, f: Found) []const u
         (f.window_ms + f.held_ms) / 1000,
         f.pct,
     }) catch return w.buffered();
-    if (rank.younger == 0) {
+    if (rank.jobs == 1) {
+        w.writeAll(": it is the only job there.") catch return w.buffered();
+    } else if (rank.younger == 0) {
         w.print(": it is the youngest of the {d} jobs there, and the older ones go on.", .{rank.jobs}) catch
             return w.buffered();
     } else w.print(": {d} of the {d} jobs there {s} younger, and the youngest is stopped first, " ++
@@ -311,6 +347,8 @@ pub const Stall = struct {
     window: Window = .{},
     /// Over the jobs' parent, the directory above `dir`: its `memory.max` is all jobs' total.
     total: Window = .{},
+    /// The jobs sharing it.
+    beside: Neighbours = .{},
 
     /// Both windows of `window_ms` at `pct`, over the job's cgroup `dir` and its parent.
     pub fn init(dir: []const u8, window_ms: u64, pct: u8) Stall {
@@ -339,6 +377,8 @@ pub const Stall = struct {
         };
         const parent = std.fs.path.dirname(dir) orelse return null;
         if (!s.total.due(step, now_ms)) return null;
+        // One stopped or done left its memory to the others: judged on what comes after.
+        if (s.beside.left(io, parent)) s.total.reset();
         const found = s.total.add(now_ms, readTotal(io, parent)) orelse return null;
         const rank = younger(io, parent, dir) orelse return null;
         // A window more for each job younger than this one: theirs come first.
@@ -571,6 +611,56 @@ test "memory stall: a thrash at the jobs' shared total stops the youngest job fi
         const peak_old = if (old == 0) peak else "";
         try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ want_young, peak_young, advice }), got_young);
         try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ want_old, peak_old, advice }), got_old);
+    }
+}
+
+test "memory stall: a job that leaves gives those left at the shared total a whole window more" {
+    const io = std.testing.io;
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const total: u64 = 3758096384;
+    const window_ms = 1600;
+    const every = window_ms / (Window.slots - 1);
+    // One leaves just before the window of the job watched is full, or after it was found and waits
+    // for a younger one's; another comes as it goes, so that as many are there as before; or one
+    // only comes, which changes nothing.
+    const Case = struct { at: i64, leaves: bool, comes: bool, stops: i64 };
+    for ([_]Case{
+        .{ .at = window_ms - every, .leaves = true, .comes = false, .stops = 2 * window_ms - every },
+        .{ .at = window_ms - every, .leaves = true, .comes = true, .stops = 2 * window_ms - every },
+        .{ .at = window_ms - every, .leaves = false, .comes = true, .stops = window_ms },
+    }) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "jobs/other");
+        try tmp.dir.createDirPath(io, "jobs/mine");
+        const parent = try tmp.dir.realPathFileAlloc(io, "jobs", arena);
+        const mine = try std.fmt.allocPrint(arena, "{s}/mine", .{parent});
+        var stall: Stall = .init(mine, window_ms, 50);
+        var stopped: ?i64 = null;
+        var now: i64 = 0;
+        while (now <= 4 * window_ms and stopped == null) : (now += every) {
+            const ms: u64 = @abs(now);
+            if (now == case.at) {
+                if (case.comes) try tmp.dir.createDirPath(io, "jobs/new");
+                if (case.leaves) try tmp.dir.deleteTree(io, "jobs/other");
+            }
+            try fakeCgroup(tmp.dir, "jobs/mine", ms * 10, 0, 0, total);
+            try fakeCgroup(tmp.dir, "jobs", ms * 600, ms, ms, total);
+            var buf: [512]u8 = undefined;
+            const said = stall.check(io, 1, now, &buf) orelse continue;
+            // Another file system hands out inode numbers in its own order: who is the youngest is
+            // the test's above.
+            if (case.leaves and !case.comes) try std.testing.expect(std.mem.indexOf(u8, said, "it is the only job there. ") != null);
+            stopped = now;
+        }
+        const got = stopped orelse return error.TestExpectedStall;
+        // A window more for the job that came or stayed, if it counts as younger here.
+        if (got != case.stops and got != case.stops + window_ms) {
+            std.debug.print("stopped at {d}, not {d}: {any}\n", .{ got, case.stops, case });
+            return error.TestUnexpectedResult;
+        }
     }
 }
 

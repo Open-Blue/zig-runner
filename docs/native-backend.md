@@ -649,7 +649,7 @@ setting and no host tuning (#367):
   work, it is the start the total had no room for, and the order cannot change between two
   samples as "the job using the most" can. Each older job waits a window more for each job younger
   than itself, so a youngest that cannot be stopped, or whose stop did not end the thrash, is
-  followed by the next, judged on a window after the stop before it. The step fails with 137:
+  followed by the next, judged on a window after the stop before it. A job that leaves starts the window again for those left. The step fails with 137:
   "The jobs stalled at their shared memory limit (3.5 GB, RUNNER_NATIVE_MEMORY_TOTAL_MB) for 120
   s: their processes spent 57% of that time waiting for memory, with nothing killed, so this job's
   step was stopped: it is the youngest of the 2 jobs there, and the older ones go on. ..." The
@@ -669,12 +669,13 @@ setting and no host tuning (#367):
   of 0 (none) leaves only the machine's room.
 - **A running job keeps its learned size of the shared total**: in the machine's memory a job's
   reservation lasts its first two minutes, until its use shows in `MemAvailable`; in the total it
-  lasts, less what the job uses now, until the job has been as big as it was learned to get or its
-  steps are over. A job that builds for two minutes and peaks in the third would otherwise have a
-  second job admitted beside it, and the kernel kills at the total. The message then says "3990 MB
+  lasts, less what the job uses now, until its steps are over. A job that builds for two minutes and
+  peaks in the third would otherwise have a second job admitted beside it, and the kernel kills at
+  the total. One that has been as big as it was learned to get can be so again (a compile, then the
+  tests), so it keeps the most it has been, and gives back only its estimate's margin. The message then says "3990 MB
   left of the jobs' shared memory total (5.7 GB, RUNNER_NATIVE_MEMORY_TOTAL_MB), of which the jobs
   running are expected to take 4327 MB more; ...". A job whose learned size is about the whole total
-  so runs alone until its peak has passed. A name not learned yet keeps nothing past the two
+  so runs alone, but for tiny ones once its peak has passed. A name not learned yet keeps nothing past the two
   minutes. Each runner process counts its own jobs only.
 - **Job processes die before the runner**: each step's helper sets `oom_score_adj` 500, as GitHub's
   runner does (`PIPELINE_JOB_OOMSCOREADJ` may raise it, never lower it).
