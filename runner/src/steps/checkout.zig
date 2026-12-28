@@ -21,6 +21,24 @@ pub fn isSha(s: []const u8) bool {
 /// The time checked-out files get: 2000-01-01 00:00 UTC (see `query`).
 pub const mtime: i64 = 946684800;
 
+/// Shell that gives everything under the working directory `mtime`, links themselves included. The
+/// job's image may have no `find` (findutils is not in rockylinux:8), which GitHub does not need
+/// there: then one `touch` a directory, by the names it holds.
+pub const stamp_script = std.fmt.comptimePrint(
+    \\if command -v find >/dev/null; then
+    \\find . -exec touch -h -d @{[t]d} {{}} +
+    \\else
+    \\zr_stamp() {{
+    \\touch -c -h -d @{[t]d} . ./* ./.[!.]* ./..?*
+    \\for d in ./* ./.[!.]* ./..?*; do
+    \\if [ -d "$d" ] && [ ! -L "$d" ]; then (cd "$d" && zr_stamp); fi
+    \\done
+    \\}}
+    \\zr_stamp
+    \\fi
+    \\
+, .{ .t = mtime });
+
 /// The checkout step's log up to the commit: actions/checkout's folds ("Fetching the repository",
 /// "Checking out the ref"), filled with what the built-in checkout did instead of git commands it
 /// did not run. The script closes the last fold after setting up the refs.

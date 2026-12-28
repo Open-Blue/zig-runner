@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'Checkouts and actions work in a job image that has no `find`, such as `rockylinux:8`. They failed with `find: command not found`.'
+time: 2026-12-27T21:50:00.000000-05:00

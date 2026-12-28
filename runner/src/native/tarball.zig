@@ -167,12 +167,16 @@ fn extractScriptFrom(arena: Allocator, mount: []const u8, from: []const u8) ![]c
     // group-writable) and whoever extracts it: directories 755, executables 755, other files 644.
     // A directory the archive stores with no owner access (mode 000) is made enterable first, one
     // `chmod` at a time: `find` runs it before it reads the directory, where the batched `+` forms
-    // below run after the walk, which a non-root job user cannot make through one.
-    try w.writer.writeAll("find . -type d ! -perm -700 -exec chmod u+rwx {} \\;\n" ++
+    // below run after the walk, which a non-root job user cannot make through one. In an image with
+    // no `find` (`checkout.stamp_script`), `chmod -R` does it: it too changes a directory before it
+    // reads it, and `X` is the executables' and directories'.
+    try w.writer.writeAll("if command -v find >/dev/null; then\n" ++
+        "find . -type d ! -perm -700 -exec chmod u+rwx {} \\;\n" ++
         "find . -type d -exec chmod 755 {} +\n" ++
         "find . -type f -perm -100 -exec chmod 755 {} +\n" ++
-        "find . -type f ! -perm -100 -exec chmod 644 {} +\n");
-    try w.writer.print("find . -exec touch -h -d @{d} {{}} +\n", .{checkout.mtime});
+        "find . -type f ! -perm -100 -exec chmod 644 {} +\n" ++
+        "else\nchmod -R a=rX,u+w .\nfi\n");
+    try w.writer.writeAll(checkout.stamp_script);
     return w.written();
 }
 
@@ -991,6 +995,43 @@ fn expectSucceeded(res: job_steps.Result, text: []const u8, steps: usize) !void 
         std.debug.print("a step failed ({s}); runner error {s}\n{s}\n", .{ @tagName(st.outcome), res.runner_error orelse "-", text });
         return error.TestUnexpectedResult;
     };
+}
+
+test "an archive extracted in an image with no find has the same tree, modes and times" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    // Dot files, names with spaces and a leading dash, links to a file, a directory and nothing,
+    // an empty directory, a locked one; and a PATH with what the script may use, `find` not in it.
+    const make = try std.fmt.allocPrint(arena,
+        \\set -e; cd '{s}'; mkdir -p top/sub/deep top/.hidden top/..odd top/empty top/locked/in "top/a b" dl bin
+        \\echo x > top/run.sh; chmod 775 top/run.sh; echo y > top/plain; chmod 664 top/plain
+        \\for f in sub/deep/f .hidden/f ..odd/f "a b/c d" ./-dash .dot locked/in/f; do echo z > "top/$f"; done
+        \\ln -s plain top/link; ln -s sub top/dirlink; ln -s nowhere top/broken; chmod 000 top/locked
+        \\tar -czf dl/source.tar.gz top 2>/dev/null || [ "$(id -u)" != 0 ]; chmod 755 top/locked
+        \\for t in sh tar gzip mkdir chmod touch; do ln -s "$(command -v $t)" bin/$t; done
+    , .{root});
+    const made = std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", make } }) catch return error.SkipZigTest;
+    if (made.term != .exited or made.term.exited != 0) return error.SkipZigTest;
+    var listed: [2][]const u8 = undefined;
+    for (&listed, [_][]const u8{ "with", "without" }) |*l, name| {
+        const script = try extractScriptFrom(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, name }), try std.fmt.allocPrint(arena, "{s}/dl", .{root}));
+        const path = if (std.mem.eql(u8, name, "without")) try std.fmt.allocPrint(arena, "PATH='{s}/bin'\n", .{root}) else "";
+        const ran = try std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", try std.mem.concat(arena, u8, &.{ path, script }) } });
+        errdefer std.debug.print("{s}{s}\n", .{ ran.stdout, ran.stderr });
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, ran.term);
+        try std.testing.expectEqualStrings("", ran.stderr);
+        const ls = try std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", try std.fmt.allocPrint(arena, "cd '{s}/{s}' && find . -printf '%P|%y|%m|%T@|%l\\n' | LC_ALL=C sort", .{ root, name }) } });
+        l.* = ls.stdout;
+    }
+    try std.testing.expectEqualStrings(listed[0], listed[1]);
+    for ([_][]const u8{ "run.sh|f|755|946684800.", "plain|f|644|946684800.", "broken|l|777|946684800.", "..odd/f|f|644|946684800." }) |want|
+        try std.testing.expect(std.mem.indexOf(u8, listed[1], want) != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed[1], "*") == null);
 }
 
 test "native checkout in an image with no git: the tarball's tree is the git checkout's (oracle), and the token stays with the API" {
