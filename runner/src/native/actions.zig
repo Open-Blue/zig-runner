@@ -348,6 +348,7 @@ fn fetch(b: *Backend, job: job_mod.Job, u: job_mod.Uses) !Exec.LoadResult {
     try job_steps.shellQuote(w, ref);
     try w.writeAll("\ngit checkout -q --detach FETCH_HEAD\nrm -f .git/FETCH_HEAD\n" ++
         "git rev-parse HEAD\n");
+    try tarball.handOver(w, mount, b.uid, b.gid);
 
     var out: Backend.Captured = .{ .arena = arena };
     var tar_sha: []const u8 = "";
@@ -423,7 +424,7 @@ fn fetch(b: *Backend, job: job_mod.Job, u: job_mod.Uses) !Exec.LoadResult {
         // lookup, a connection or a stream that fails is tried again (a 5xx or a 429 already is,
         // in `tarball.download`).
         var tar_retry = fetch_retry.Retrying.init(b.io, cancel, b.fetch_backoff_ms, "action", &b.fetch_budget, b.live_log, 0);
-        while (true) switch (try tarball.fetchInto(b, mount, src, if (checkout_mod.isSha(ref)) ref else null, 0, 0)) {
+        while (true) switch (try tarball.fetchInto(b, mount, src, if (checkout_mod.isSha(ref)) ref else null, 0, 0, .{ .uid = b.uid, .gid = b.gid })) {
             .sha => |s| {
                 tar_sha = s;
                 break;
@@ -455,8 +456,9 @@ fn fetch(b: *Backend, job: job_mod.Job, u: job_mod.Uses) !Exec.LoadResult {
     const sha = if (b.no_git) tar_sha else out.tail();
     // The tree is the commit's, whoever fetched it and when: keyed so, the base and the steps
     // above it keep their keys from job to job (`Backend.keyFetched`).
+    // Whose it is counts too: the same commit fetched for another step user is another tree.
     if (sha.len == 40) try b.keyFetched(try std.fmt.allocPrint(arena, "an action's tree: {s}/{s}.git " ++
-        "at {s} in {s}", .{ server, repository, sha, mount }));
+        "at {s} in {s} of {d}:{d}", .{ server, repository, sha, mount, b.uid, b.gid }));
 
     const layer = try b.layerPath(b.layers.items.len - 1);
     if (sha.len == 40) try b.fetched_trees.put(arena, tree_key, .{ .layer = layer, .sha = sha });
@@ -833,6 +835,63 @@ test "a job with an action keeps its steps cached: the action's tree is keyed by
     try std.testing.expect(std.mem.indexOf(u8, texts[0], native_reused_note) == null);
     try std.testing.expect(std.mem.count(u8, texts[1], native_reused_note) >= 1);
     try std.testing.expect(std.mem.indexOf(u8, texts[1], "after the action") != null);
+}
+
+test "root runner: an action's files are the step user's, who may change them, and its tree is kept per user" {
+    try Backend.requireRoot();
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testActions(arena, &tmp);
+    try Backend.runnerRootfs(arena, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    try tmp.dir.writeFile(io, .{ .sub_path = "rootfs/etc/os-release", .data = "ID=ubuntu\nVERSION_ID=\"24.04\"\n" });
+    // As setup-dotnet's first version did: the action changes the mode of a script of its own.
+    try testRepo(arena, &tmp, "comp", &.{
+        .{
+            "action.yml",
+            \\runs:
+            \\  using: composite
+            \\  steps:
+            \\    - shell: bash
+            \\      run: |
+            \\        cd "$GITHUB_ACTION_PATH"
+            \\        echo "uid=$(id -u) not-mine=$(find . ! -user "$(id -u)" | wc -l) os=$ImageOS"
+            \\        chmod 700 sub/install.sh && sub/install.sh && touch sub/new && git status --porcelain
+        },
+        .{ "sub/install.sh", "#!/bin/sh\necho installed\n" },
+    });
+    var job = testJob(&.{ usesStep("comp", "o", "comp", "v1", &.{}), testStep("echo after=$ImageOS") });
+    job.github.server_url = "file:///srv/git";
+    // One store for all: the runner user's job must not be given the tree root's job kept.
+    for ([_]config.StepUser{ .root, .runner, .root, .runner }, 0..) |user, i| {
+        var w: std.Io.Writer.Allocating = .init(arena);
+        var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+        const res = try job_steps.run(arena, io, .{
+            .native = cfg,
+            .step_user = user,
+            .step_cache = true,
+            .test_ran_marker = try std.fmt.allocPrint(arena, "ran-{d}", .{i}),
+            .gpa = std.testing.allocator,
+        }, job, &log);
+        const text = w.written();
+        errdefer std.debug.print("{t}:\n{s}\n", .{ user, text });
+        for (res.steps) |st| try std.testing.expectEqual(job_steps.Outcome.success, st.outcome);
+        try Backend.expectLines(text, &.{
+            if (user == .root) "uid=0 not-mine=0 os=ubuntu24" else "uid=1001 not-mine=0 os=ubuntu24",
+            "stdout] installed",
+            "?? sub/new",
+            "after=ubuntu24",
+        });
+        // The second job of each user has the first's tree, and so its steps.
+        try std.testing.expectEqual(i >= 2, std.mem.indexOf(u8, text, native_reused_note) != null);
+    }
+    // The job's own `env:` wins.
+    job.env = &.{.{ .name = "ImageOS", .value = .{ .lit = "mine" } }};
+    const own = try Backend.runNativeJob(arena, cfg, job, .runner);
+    try Backend.expectLines(own.text, &.{"after=mine"});
 }
 
 test "an action is fetched from the server its `uses` names: the default actions URL, self: or $/" {
