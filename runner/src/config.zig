@@ -348,7 +348,7 @@ pub const Config = struct {
     /// An explicit seed, `<version>=<sha256>`, used instead of `zig_seed_versions`: the digest is
     /// the operator's pin, so no signature is checked.
     zig_seed: ?ZigSeed = null,
-    /// The seeds jobs get: `zig_seed`, or the verified `zig_seed_versions` (`zig_release.resolve`,
+    /// The seeds jobs get: `zig_seed`, or the verified `zig_seed_versions` (`zig_release.Registry`,
     /// set by `main`).
     zig_seeds: []const ZigSeed = &.{},
     /// The `zig_seed_versions` that did not verify (`zig_release.resolve`), for "Set up job".

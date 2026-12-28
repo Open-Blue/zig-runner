@@ -297,7 +297,8 @@ that is the same for every project: 104 s on one core and about 1 GB. The runner
 `zig build --help` on a `build.zig` it writes itself, for each release in
 `RUNNER_ZIG_SEED_VERSIONS` (comma-separated; by default the Zig the runner is built with) and each
 Zig version the tool-cache check finds in a `repo` job's tool cache (`zig/<version>/`), at most 3
-in all. A version found so is verified, and seeded, from the next job on.
+in all. No job waits for that: one that starts before a version is verified and its seed built runs
+unseeded.
 
 A version only picks which official, signed release is seeded, never its content. The runner
 downloads the release's tarball and `.minisig` from ziglang.org and checks the signature and its
@@ -305,8 +306,8 @@ trusted comment against Zig's public key, pinned in `runner/src/zig_release.zig`
 BLAKE2b-512, natively). Only then does the seed build get the tarball's sha256, which it checks the
 tarball it downloads against. A release that doesn't verify isn't seeded, and "Set up job" says so.
 A release that verified is kept in the runner's state directory (`zig-seeds`: a version and its
-sha256 a line, readable by the runner alone), so the next start downloads nothing for it and takes
-jobs at once; without it a restart waited on that download, minutes when ziglang.org was slow. A
+sha256 a line, readable by the runner alone), so the next start downloads nothing for it. A start
+does not wait for the others either, unless `RUNNER_PREWARM=before-listen` asks for it. A
 release's tarball never changes, and the seed build still checks the tarball it downloads against
 the kept digest. Delete the file to have every release verified again.
 `RUNNER_ZIG_SEED=<version>=<sha256>` pins one release by digest instead. The seed never takes

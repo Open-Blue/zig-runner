@@ -7,7 +7,7 @@
 //!
 //! Which versions are seeded is configuration (`Config.zig_seed_versions`), never a job's choice,
 //! and even a list a job could influence would only pick which official, signed release is seeded,
-//! never what is in it. A few at most (`max_versions`): each costs a download at startup, a seed
+//! never what is in it. A few at most (`max_versions`): each costs a download, once, a seed
 //! build per engine and about 60 MB in every Zig job's global cache.
 const std = @import("std");
 const logfmt = @import("logfmt.zig");
@@ -242,26 +242,22 @@ fn saveKept(arena: std.mem.Allocator, io: std.Io, state_dir: []const u8, seeds: 
     try dir.rename(tmp, dir, kept_file, io);
 }
 
-/// `resolve` for `list`, but a version an earlier start verified (the kept file in `state_dir`) is
-/// taken from there, downloading nothing; only the others are downloaded and checked, and what
-/// they gave is kept for the next start. The seeds are in `list`'s order.
-pub fn resolveKept(
-    arena: std.mem.Allocator,
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    list: []const u8,
-    state_dir: []const u8,
-) !Resolved {
-    return resolveKeptWith(arena, gpa, io, list, state_dir, resolve);
-}
+/// How `resolve` is passed: tests have one that downloads nothing.
+const Resolver = *const fn (std.mem.Allocator, std.mem.Allocator, std.Io, []const u8) anyerror!Resolved;
 
-fn resolveKeptWith(
+/// How many seeds the kept file holds at most: the newest, whatever the tool caches had.
+const max_kept = 16;
+
+/// `resolve` for `list`, but a version verified earlier (the kept file in `state_dir`) is taken
+/// from there, downloading nothing; only the others are downloaded and checked, and what they gave
+/// is kept, with what the file had. The seeds are in `list`'s order.
+fn resolveKept(
     arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
     io: std.Io,
     list: []const u8,
     state_dir: []const u8,
-    comptime resolver: fn (std.mem.Allocator, std.mem.Allocator, std.Io, []const u8) anyerror!Resolved,
+    resolver: Resolver,
 ) !Resolved {
     const wanted = try versions(arena, list);
     const kept = try loadKept(arena, io, state_dir);
@@ -278,7 +274,10 @@ fn resolveKeptWith(
             try seeds.append(arena, k);
         } else if (findKept(got.seeds, v)) |k| try seeds.append(arena, k);
     }
-    if (got.seeds.len > 0) saveKept(arena, io, state_dir, seeds.items) catch |e| {
+    var keep: std.ArrayList(config.ZigSeed) = .empty;
+    try keep.appendSlice(arena, seeds.items);
+    for (kept) |k| if (keep.items.len < max_kept and findKept(keep.items, k.version) == null) try keep.append(arena, k);
+    if (got.seeds.len > 0) saveKept(arena, io, state_dir, keep.items) catch |e| {
         if (e == error.Canceled) return error.Canceled;
         // Not kept: the next start downloads it again, as before.
         logfmt.warn("zig_seed", "what=kept_not_saved dir={f} err={t}", .{ logfmt.q(state_dir), e });
@@ -286,28 +285,42 @@ fn resolveKeptWith(
     return .{ .seeds = seeds.items, .unverified = got.unverified };
 }
 
-/// The seeds jobs get, shared by the process's runners: the configured releases (`resolve`, at
-/// startup), and the Zig versions `repo` jobs' tool caches hold (`discover`, from the tool cache's
-/// check in "Set up job", `native/tool_trees.zig`), each verified before any job is seeded from it
-/// (`forJob`). Every version tried counts against `max_versions`, verified or not, so a tool cache
-/// full of made-up versions costs a few failed downloads, once each, and no more. Only `repo` jobs
-/// add to it: an untrusted job cannot choose what trusted jobs are seeded from, even among
-/// official releases.
+/// The seeds jobs get, shared by the process's runners: the configured releases (`configured`), and
+/// the Zig versions `repo` jobs' tool caches hold (`discover`, from the tool cache's check in "Set
+/// up job", `native/tool_trees.zig`), each verified before any job is seeded from it.
+///
+/// Nothing waits for that: a seed only saves a job time, and the download is the 50 MB of a mirror
+/// that may be slow. A task of the registry's own verifies them, a job gets those verified by then
+/// (`forJob`), and the pre-warm builds the new ones (`passOn`).
+///
+/// Every version tried counts against `max_versions`, verified or not, so a tool cache full of
+/// made-up versions costs a few failed downloads, once each, and no more. Only `repo` jobs add to
+/// it: an untrusted job cannot choose what trusted jobs are seeded from, even among official
+/// releases.
 pub const Registry = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
-    /// Whether it may download (`forJob` verifies what `discover` queued); tests have none.
+    /// Whether it may download (`verify`); some tests have none.
     online: bool,
+    /// Where what was verified is kept for the next start (`resolveKept`), or null.
+    state_dir: ?[]const u8 = null,
+    resolver: Resolver = resolve,
     mu: std.Io.Mutex = .init,
     seeds: std.ArrayList(config.ZigSeed) = .empty,
     unverified: std.ArrayList([]const u8) = .empty,
     pending: std.ArrayList([]const u8) = .empty,
-    /// Taken from `pending` by a job verifying them.
+    /// Taken from `pending` by `verify`.
     inflight: std.ArrayList([]const u8) = .empty,
+    /// `verify`, running while `verifying`.
+    task: ?std.Io.Future(void) = null,
+    verifying: bool = false,
+    /// How many of `seeds` the pre-warm has been told of, or was started with (`passOn`).
+    passed: usize = 0,
 
-    /// Frees what the registry holds in its own allocator, at the pool's end: its lists and their
-    /// strings (`add`'s copies, and the versions `discover` queued).
+    /// Ends a download under way, and frees what the registry holds in its own allocator, at the
+    /// pool's end: its lists and their strings (`add`'s copies, and the versions queued).
     pub fn deinit(r: *Registry) void {
+        if (r.task) |*t| t.cancel(r.io);
         for (r.seeds.items) |s| {
             r.gpa.free(s.version);
             r.gpa.free(s.sha256);
@@ -332,6 +345,106 @@ pub const Registry = struct {
         for (r.pending.items) |p| if (std.mem.eql(u8, p, v)) return true;
         for (r.inflight.items) |p| if (std.mem.eql(u8, p, v)) return true;
         return false;
+    }
+
+    /// The configured releases (`versions`), at the start: those verified at an earlier one, for the
+    /// pre-warm to begin with. The others are verified while the runner takes jobs. `state_dir` must
+    /// outlive the registry.
+    pub fn configured(r: *Registry, arena: std.mem.Allocator, list: []const u8, state_dir: []const u8) !Resolved {
+        const kept = try loadKept(arena, r.io, state_dir);
+        var seeds: std.ArrayList(config.ZigSeed) = .empty;
+        r.mu.lockUncancelable(r.io);
+        defer r.mu.unlock(r.io);
+        r.state_dir = state_dir;
+        for (try versions(arena, list)) |v| {
+            if (findKept(kept, v)) |k| {
+                try seeds.append(arena, k);
+            } else try r.queue(v);
+        }
+        const found: Resolved = .{ .seeds = seeds.items, .unverified = &.{} };
+        try r.add(found);
+        r.passed = r.seeds.items.len;
+        r.begin();
+        return found;
+    }
+
+    /// `configured`, but every release is verified before it returns: for a runner that is to be
+    /// warm before it listens.
+    pub fn configuredNow(r: *Registry, arena: std.mem.Allocator, list: []const u8, state_dir: []const u8) !Resolved {
+        const found = try resolveKept(arena, r.gpa, r.io, list, state_dir, r.resolver);
+        r.mu.lockUncancelable(r.io);
+        defer r.mu.unlock(r.io);
+        r.state_dir = state_dir;
+        try r.add(found);
+        r.passed = r.seeds.items.len;
+        return found;
+    }
+
+    /// Queues a copy of `v`. `mu` is held.
+    fn queue(r: *Registry, v: []const u8) !void {
+        const copy = try r.gpa.dupe(u8, v);
+        errdefer r.gpa.free(copy);
+        try r.pending.append(r.gpa, copy);
+    }
+
+    /// Starts `verify` for what is queued, unless it runs. `mu` is held.
+    fn begin(r: *Registry) void {
+        if (!r.online or r.verifying or r.pending.items.len == 0) return;
+        // One that ended: it does nothing more that needs `mu`.
+        if (r.task) |*t| t.await(r.io);
+        r.task = r.io.concurrent(verify, .{r}) catch |e| {
+            // Still queued: the next job tries again.
+            r.task = null;
+            return logfmt.warn("zig_seed", "what=not_started err={t}", .{e});
+        };
+        r.verifying = true;
+    }
+
+    /// Verifies what is queued, until nothing is: a download each, outside the lock, once.
+    fn verify(r: *Registry) void {
+        while (true) {
+            // What `resolve` makes on its way is freed here; `settle` keeps copies of the seeds.
+            var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+            defer scratch.deinit();
+            const taken = r.take(scratch.allocator()) orelse return;
+            const got = r.resolveTaken(scratch.allocator(), taken) catch |e| failed: {
+                // The pool's end (`deinit`), which frees what was in flight.
+                if (e == error.Canceled) return;
+                logfmt.warn("zig_seed", "what=not_seeded versions={d} err={t}", .{ taken.len, e });
+                break :failed Resolved{ .seeds = &.{}, .unverified = taken };
+            };
+            r.settle(taken, got) catch |e| logfmt.warn("zig_seed", "what=not_kept versions={d} err={t}", .{ taken.len, e });
+        }
+    }
+
+    /// What is queued, now in flight, or null when nothing is and `verify` ends.
+    fn take(r: *Registry, arena: std.mem.Allocator) ?[]const []const u8 {
+        r.mu.lockUncancelable(r.io);
+        defer r.mu.unlock(r.io);
+        if (r.pending.items.len > 0) take: {
+            const taken = arena.alloc([]const u8, r.pending.items.len) catch break :take;
+            for (taken, r.pending.items) |*t, p| t.* = arena.dupe(u8, p) catch break :take;
+            r.inflight.appendSlice(r.gpa, r.pending.items) catch break :take;
+            r.pending.clearRetainingCapacity();
+            return taken;
+        }
+        r.verifying = false;
+        return null;
+    }
+
+    fn resolveTaken(r: *Registry, arena: std.mem.Allocator, taken: []const []const u8) !Resolved {
+        const list = try std.mem.join(arena, ",", taken);
+        const dir = r.state_dir orelse return r.resolver(arena, r.gpa, r.io, list);
+        return resolveKept(arena, r.gpa, r.io, list, dir, r.resolver);
+    }
+
+    /// Tells `builds` (`Backend.SeedBuilds`) of the seeds verified since the last call, so the
+    /// pre-warm builds each before a job wants it.
+    pub fn passOn(r: *Registry, builds: anytype) void {
+        r.mu.lockUncancelable(r.io);
+        defer r.mu.unlock(r.io);
+        for (r.seeds.items[r.passed..]) |s| builds.want(s);
+        r.passed = r.seeds.items.len;
     }
 
     /// Keeps what `resolve` found, copied into the registry's allocator: `resolved` may be freed
@@ -375,44 +488,17 @@ pub const Registry = struct {
             const rest = tree[prefix_len..];
             const v = rest[0 .. std.mem.indexOfScalar(u8, rest, '/') orelse rest.len];
             if (!config.validZigVersion(v) or r.has(v) or r.known() >= max_versions) continue;
-            const copy = r.gpa.dupe(u8, v) catch return;
-            r.pending.append(r.gpa, copy) catch return;
+            r.queue(v) catch return;
             std.log.info("Zig seed: {s} found in a tool cache, to be verified", .{v});
         }
+        r.begin();
     }
 
-    /// The seeds for a job, copied into `arena`, after verifying what `discover` queued (a
-    /// download each, once, outside the lock).
+    /// The seeds verified by now, for a job, copied into `arena`. It never waits for one.
     pub fn forJob(r: *Registry, arena: std.mem.Allocator) !Resolved {
-        var taken: []const []const u8 = &.{};
-        if (r.online) {
-            r.mu.lockUncancelable(r.io);
-            defer r.mu.unlock(r.io);
-            taken = try arena.dupe([]const u8, r.pending.items);
-            try r.inflight.appendSlice(r.gpa, r.pending.items);
-            r.pending.clearRetainingCapacity();
-        }
-        if (taken.len > 0) {
-            const todo = try std.mem.join(arena, ",", taken);
-            // What `resolve` makes on its way is freed here; `settle` keeps copies of the seeds.
-            var scratch: std.heap.ArenaAllocator = .init(r.gpa);
-            defer scratch.deinit();
-            const got = resolve(scratch.allocator(), r.gpa, r.io, todo) catch |e| {
-                // Not verified, nor found wanting (a cancel): queued again for the next job.
-                r.mu.lockUncancelable(r.io);
-                defer r.mu.unlock(r.io);
-                for (taken) |v| for (r.inflight.items, 0..) |w, i| {
-                    if (std.mem.eql(u8, v, w)) {
-                        r.pending.append(r.gpa, r.inflight.orderedRemove(i)) catch r.gpa.free(w);
-                        break;
-                    }
-                };
-                return e;
-            };
-            try r.settle(taken, got);
-        }
         r.mu.lockUncancelable(r.io);
         defer r.mu.unlock(r.io);
+        r.begin();
         return .{
             .seeds = try arena.dupe(config.ZigSeed, r.seeds.items),
             .unverified = try arena.dupe([]const u8, r.unverified.items),
@@ -548,6 +634,114 @@ test "Registry: tool cache versions are queued once each, within the cap, and on
     try std.testing.expectEqualStrings("0.17.0", got.seeds[0].version);
 }
 
+/// `FakeResolve` behind a mirror that answers only once `open` is set, or never.
+const SlowResolve = struct {
+    var asked: std.Io.Event = .unset;
+    var open: std.Io.Event = .unset;
+
+    fn run(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, list: []const u8) anyerror!Resolved {
+        asked.set(io);
+        try open.wait(io);
+        return FakeResolve.run(arena, gpa, io, list);
+    }
+
+    fn reset() void {
+        asked = .unset;
+        open = .unset;
+        FakeResolve.calls = 0;
+    }
+};
+
+test "no job and no start waits for a release to be verified: a slow mirror holds neither, and what it gives reaches the jobs after, the pre-warm and the next start" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    const dir = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(io, ".", arena), "state" });
+    SlowResolve.reset();
+    var builds: struct {
+        got: [4][]const u8 = undefined,
+        n: usize = 0,
+        fn want(b: *@This(), s: config.ZigSeed) void {
+            b.got[b.n] = s.version;
+            b.n += 1;
+        }
+    } = .{};
+    {
+        var r: Registry = .{ .io = io, .gpa = std.testing.allocator, .online = true, .resolver = SlowResolve.run };
+        defer r.deinit();
+        // The mirror does not answer: were the start or a job to wait for it, this test would hang.
+        const start = try r.configured(arena, "0.17.0", dir);
+        try std.testing.expectEqual(@as(usize, 0), start.seeds.len);
+        try SlowResolve.asked.wait(io);
+        r.discover("/tc", "d /tc/zig/0.16.0/x\nd /tc/zig/0.15.2/y");
+        const early = try r.forJob(arena);
+        try std.testing.expectEqual(@as(usize, 0), early.seeds.len);
+        try std.testing.expectEqual(@as(usize, 0), early.unverified.len);
+        r.passOn(&builds);
+        try std.testing.expectEqual(@as(usize, 0), builds.n);
+
+        // It answers: the first is verified, then those a tool cache had, by the one task.
+        SlowResolve.open.set(io);
+        const late = while (true) {
+            const got = try r.forJob(arena);
+            if (got.seeds.len == 2 and got.unverified.len == 1) break got;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        };
+        try std.testing.expectEqualStrings("0.17.0", late.seeds[0].version);
+        try std.testing.expectEqualStrings("0.16.0", late.seeds[1].version);
+        try std.testing.expectEqualStrings("0.15.2", late.unverified[0]);
+        try std.testing.expectEqual(@as(usize, 2), FakeResolve.calls);
+        r.passOn(&builds);
+        r.passOn(&builds);
+        try std.testing.expectEqual(@as(usize, 2), builds.n);
+    }
+    // The next start has both, the tool cache's too, and downloads nothing.
+    var next: Registry = .{ .io = io, .gpa = std.testing.allocator, .online = true, .resolver = SlowResolve.run };
+    defer next.deinit();
+    const again = try next.configured(arena, "0.17.0,0.16.0", dir);
+    try std.testing.expectEqual(@as(usize, 2), again.seeds.len);
+    try std.testing.expectEqual(@as(usize, 2), FakeResolve.calls);
+    // The pre-warm starts with those: it is not told of them again.
+    builds.n = 0;
+    next.passOn(&builds);
+    try std.testing.expectEqual(@as(usize, 0), builds.n);
+}
+
+test "a runner that stops does not wait for a release being downloaded" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    SlowResolve.reset();
+    var r: Registry = .{ .io = std.testing.io, .gpa = std.testing.allocator, .online = true, .resolver = SlowResolve.run };
+    r.discover("/tc", "d /tc/zig/0.17.0/x");
+    try SlowResolve.asked.wait(std.testing.io);
+    // Never opened: `deinit` returns because it ends the download, and frees what was queued.
+    r.deinit();
+    try std.testing.expectEqual(@as(usize, 0), FakeResolve.calls);
+}
+
+test "kept seeds: verifying one keeps the others the file had, the newest first and no more than the limit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var old: std.Io.Writer.Allocating = .init(arena);
+    for (0..max_kept) |i| try old.writer.print("0.18.0-dev.{d} {s}\n", .{ i, hex64('d') });
+    try tmp.dir.writeFile(io, .{ .sub_path = kept_file, .data = old.written() });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    FakeResolve.calls = 0;
+    const got = try resolveKept(arena, std.testing.allocator, io, "0.17.0", root, FakeResolve.run);
+    try std.testing.expectEqual(@as(usize, 1), got.seeds.len);
+    const kept = try loadKept(arena, io, root);
+    try std.testing.expectEqual(@as(usize, max_kept), kept.len);
+    try std.testing.expectEqualStrings("0.17.0", kept[0].version);
+    try std.testing.expectEqualStrings("0.18.0-dev.0", kept[1].version);
+}
+
 /// 64 times `c`, at compile time: a sha256's length.
 fn hex64(comptime c: u8) *const [64]u8 {
     const S = struct {
@@ -592,7 +786,7 @@ test "kept seeds: a start downloads only what no earlier start verified, and kee
     FakeResolve.calls = 0;
 
     // The first start: nothing kept, so all three are resolved; the two that verify are kept.
-    const first = try resolveKeptWith(arena, std.testing.allocator, io, "0.17.0,0.15.2,0.16.0", dir, FakeResolve.run);
+    const first = try resolveKept(arena, std.testing.allocator, io, "0.17.0,0.15.2,0.16.0", dir, FakeResolve.run);
     try std.testing.expectEqual(@as(usize, 1), FakeResolve.calls);
     try std.testing.expectEqualStrings("0.17.0,0.15.2,0.16.0", FakeResolve.asked[0]);
     try std.testing.expectEqual(@as(usize, 2), first.seeds.len);
@@ -604,7 +798,7 @@ test "kept seeds: a start downloads only what no earlier start verified, and kee
     try std.testing.expectEqual(@as(u32, 0o600), @as(u32, st.permissions.toMode()) & 0o777);
 
     // The next start: only the release that did not verify is tried again.
-    const second = try resolveKeptWith(arena, std.testing.allocator, io, "0.17.0,0.15.2,0.16.0", dir, FakeResolve.run);
+    const second = try resolveKept(arena, std.testing.allocator, io, "0.17.0,0.15.2,0.16.0", dir, FakeResolve.run);
     try std.testing.expectEqual(@as(usize, 2), FakeResolve.calls);
     try std.testing.expectEqualStrings("0.15.2", FakeResolve.asked[1]);
     try std.testing.expectEqual(@as(usize, 2), second.seeds.len);
@@ -613,7 +807,7 @@ test "kept seeds: a start downloads only what no earlier start verified, and kee
     try std.testing.expectEqualStrings(FakeResolve.sha_b, second.seeds[1].sha256);
 
     // All kept: nothing is downloaded at all.
-    const third = try resolveKeptWith(arena, std.testing.allocator, io, "0.16.0, 0.17.0", dir, FakeResolve.run);
+    const third = try resolveKept(arena, std.testing.allocator, io, "0.16.0, 0.17.0", dir, FakeResolve.run);
     try std.testing.expectEqual(@as(usize, 2), FakeResolve.calls);
     try std.testing.expectEqualStrings("0.16.0", third.seeds[0].version);
     try std.testing.expectEqualStrings("0.17.0", third.seeds[1].version);
@@ -637,7 +831,7 @@ test "kept seeds: a line that is not a version and a sha256 is left out, and its
     try tmp.dir.writeFile(io, .{ .sub_path = kept_file, .data = "0.17.0 " ++ hex64('z') ++ "\n" });
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     FakeResolve.calls = 0;
-    const got = try resolveKeptWith(arena, std.testing.allocator, io, "0.17.0", root, FakeResolve.run);
+    const got = try resolveKept(arena, std.testing.allocator, io, "0.17.0", root, FakeResolve.run);
     try std.testing.expectEqual(@as(usize, 1), FakeResolve.calls);
     try std.testing.expectEqualStrings(FakeResolve.sha_a, got.seeds[0].sha256);
 }

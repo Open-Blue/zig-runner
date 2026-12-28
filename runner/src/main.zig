@@ -387,7 +387,8 @@ pub fn main(process_init: std.process.Init) !u8 {
 
 /// What the start downloads before any runner listens, once the platform has taken the
 /// credentials (`checkThenWarm`, `gitea_poller.pool`): the native probe, which pulls the default
-/// image into an empty store, and the Zig seeds' tarballs, about 87 MB together on a new machine.
+/// image into an empty store, and the Zig seeds' tarballs (which it waits for only with
+/// `RUNNER_PREWARM=before-listen`), about 87 MB together on a new machine.
 /// A token the platform refuses then stops the runner before any of it (#799). The pool's own
 /// pre-warm (`loop.Warmer`) comes after, as before.
 const WarmUp = struct {
@@ -692,8 +693,9 @@ fn refuseUnusableNative(
 
 /// The Zig seeds' tarballs are checked once, outside any job (`zig_release.zig`), and what was
 /// verified is kept in the state directory for the next start (`zig_release.kept_file`); the tool
-/// caches' Zig versions join them as `repo` jobs find them. `zig_seeds` is the caller's, made for this
-/// process, and must outlive the pool.
+/// caches' Zig versions join them as `repo` jobs find them. One not verified yet does not hold the
+/// start, unless the runner is to be warm before it listens. `zig_seeds` is the caller's, made for
+/// this process, and must outlive the pool.
 fn resolveZigSeeds(
     arena: std.mem.Allocator,
     init: std.process.Init,
@@ -704,10 +706,12 @@ fn resolveZigSeeds(
         cfg.zig_seeds = s[0..1];
     } else if (cfg.package_caches) {
         const state_dir = try cfg.stateDir(arena, init.environ_map);
-        const r = try zig_release.resolveKept(arena, init.gpa, init.io, cfg.zig_seed_versions, state_dir);
+        const r = if (cfg.prewarm and cfg.prewarm_before_listen)
+            try zig_seeds.configuredNow(arena, cfg.zig_seed_versions, state_dir)
+        else
+            try zig_seeds.configured(arena, cfg.zig_seed_versions, state_dir);
         cfg.zig_seeds = r.seeds;
         cfg.zig_seeds_unverified = r.unverified;
-        try zig_seeds.add(r);
         cfg.zig_seed_registry = zig_seeds;
     }
 }
