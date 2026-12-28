@@ -1,17 +1,3 @@
-# Release: on a version tag (pushed by the maintainer, docs/CI.md "Releasing"), static runner binaries (x86_64 and
-# aarch64 Linux) on a GitHub release, built by the compiler directly (build-binaries.sh: `zig build`
-# would first spend about 100 s compiling Zig's build system, on runners whose cache is always
-# empty), and the runner image (linux/amd64 and linux/arm64) on GitHub's container registry, made
-# from those same binaries rather than a second build. Both carry signed build provenance
-# (`gh attestation verify`), the binaries an attested SPDX SBOM too; the binaries are checked by
-# checksec for their hardening (static PIE, full RELRO, NX, W^X: checksec.sh) and the image is
-# scanned by Trivy, before either is published.
-# On pull requests and in the merge queue, the same builds and scans, publishing nothing: required
-# checks.
-# Run by hand with a tag to (re)build and push that tag's image, from its release's binaries: from
-# main, once the maintainer approves it in the prod environment (which deploys only from main), and
-# only for v0.14.0 or later (#93), whose Dockerfile has the `prebuilt` stage this builds. `latest`
-# moves only for the newest version tag.
 name: release
 
 on:
@@ -24,42 +10,26 @@ on:
         description: "An existing version tag, v0.14.0 or later, whose image to rebuild and push from its release's binaries"
         required: true
   pull_request:
-  # The merge queue's runs; without this the required checks never report there.
   merge_group:
 
-# Nothing by default; each job asks for what it needs.
 permissions: {}
 
-# One release of a tag at a time, run to the end, whether the tag's push or a run by hand started
-# it (both by the tag's name, so they cannot push the same image tags at once); a pull request's new
-# push replaces the checks of its old one, as in ci.yml.
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # The tag released: pushed, or given by hand.
   TAG: ${{ inputs.tag || github.ref_name }}
   PUBLISH: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
-  # Images by digest; the tag says which release each is.
-  # Trivy's own;
   TRIVY_IMAGE: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
-  # BuildKit, which builds the image (setup-buildx-action would take buildx-stable-1, a moving tag);
   BUILDKIT_IMAGE: moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
-  # and the scanner that writes the image's SBOM (BuildKit would take stable-1, a moving tag).
   SBOM_SCANNER_IMAGE: docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
-  # Where Trivy's vulnerability database comes from, in order: Google's mirror, then GitHub's.
   TRIVY_DB: mirror.gcr.io/aquasec/trivy-db:2,ghcr.io/aquasec/trivy-db:2
 
 jobs:
-  # Whether this change touches anything but docs, as ci.yml's Changes (changes.sh; docs/CI.md,
-  # "Docs-only changes"): `code` false only for a docs-only pull request or merge group, when the
-  # build checks below are skipped (a skipped job counts as passing for a required check). Empty
-  # when this job failed, and then they run. Not needed on a tag or by hand, whose jobs do not read it.
   changes:
     name: Changes
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-    # On the pre-prod pool, as ci.yml's Changes (docs/CI.md, "Where jobs run").
     runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
     timeout-minutes: 5
     permissions:
@@ -73,15 +43,9 @@ jobs:
       - name: Docs only, or code
         id: changes
         env:
-          # The merge group's main; the pull request's base.
           BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
         run: .github/scripts/changes.sh "$BASE"
 
-  # A tag is released only from a commit the QA ring passed (docs/CI.md, "The QA ring"): its build,
-  # every lane QA_POOL names, and the merge queue's End to end on the same commit. A failed or
-  # missing verdict stops the release before anything is published; run qa.yml again on the commit
-  # (or fix it and tag the next one). With QA off (QA_POOL unset) there is nothing to ask: the
-  # release goes ahead with a warning saying it was not checked.
   qa:
     name: QA passed
     if: startsWith(github.ref, 'refs/tags/')
@@ -122,10 +86,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # A re-run of the whole release after this job published it ("Re-run all jobs", for a failed
-      # image) finds the release published, which cannot be created again: it checks
-      # that every file is there and the binaries are the ones this workflow attested for the tag,
-      # and leaves the release alone. The image then runs as on the first run.
       - name: Whether the release is published already
         id: published
         env:
@@ -139,9 +99,6 @@ jobs:
             echo "published=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # What a tag may release, now that tags are pushed by hand (docs/CI.md, "Releasing"): a
-      # commit on main, which the merge queue tested, whose build.zig.zon says the tag's version.
-      # Either failing publishes nothing.
       - name: The tag is a release commit on main
         if: steps.published.outputs.published == 'false'
         env:
@@ -167,23 +124,16 @@ jobs:
         if: steps.published.outputs.published == 'false'
         run: .github/scripts/install-zig.sh
 
-      # With each binary's debug info beside it (zig-runner-linux-ARCH.debug), for addr2line on a
-      # leak report's or a panic's addresses (docs/OPERATIONS.md, "Reading a leak report").
       - name: Build
         if: steps.published.outputs.published == 'false'
         env:
           DEBUG_INFO: "1"
         run: .github/scripts/build-binaries.sh "$TAG" dist
 
-      # Static PIE, full RELRO, NX and W^X, or nothing is published (docs/CI.md, "Hardening").
       - name: Hardening
         if: steps.published.outputs.published == 'false'
         run: .github/scripts/checksec.sh dist/zig-runner-linux-x86_64 dist/zig-runner-linux-aarch64
 
-      # A draft until it is attested and complete (below). A draft a failed run left is replaced.
-      # The version's changie notes, or GitHub's generated ones when they have no entries: changie
-      # writes the version's heading regardless, so a release of dependency updates alone (which add
-      # none) would otherwise say nothing.
       - name: Draft the release
         if: steps.published.outputs.published == 'false'
         env:
@@ -198,7 +148,6 @@ jobs:
             dist/zig-runner-linux-x86_64 dist/zig-runner-linux-aarch64 \
             dist/zig-runner-linux-x86_64.debug dist/zig-runner-linux-aarch64.debug dist/SHA256SUMS
 
-      # SHA256SUMS names every binary with its digest, so this covers each under its release name.
       - name: Attest the binaries' provenance
         if: steps.published.outputs.published == 'false'
         id: provenance
@@ -218,10 +167,6 @@ jobs:
           subject-checksums: dist/SHA256SUMS
           sbom-path: dist/zig-runner.spdx.json
 
-      # The release is published complete (a draft's files are not public). The bundles verify offline:
-      # `gh attestation verify BINARY --repo Open-Blue/zig-runner --bundle zig-runner.provenance.intoto.jsonl`.
-      # The provenance bundle's `.intoto.jsonl` suffix is what OpenSSF Scorecard's Signed-Releases
-      # check looks for in a release's assets (until v0.28.1 it was zig-runner.provenance.jsonl).
       - name: Attach the SBOM and attestations, and publish
         if: steps.published.outputs.published == 'false'
         env:
@@ -236,18 +181,12 @@ jobs:
             dist/zig-runner.spdx.json dist/zig-runner.provenance.intoto.jsonl dist/zig-runner.sbom.jsonl
           gh release edit "$TAG" --draft=false
 
-  # The pull request's (and the merge group's) check of the same build: everything into dist/,
-  # nothing published. The run's one release build of each target (#524): the binaries go to the
-  # image check, to Release builds and Release builds (arm64), which run them, and to
-  # binaries-zig-build, which checks them against `zig build`.
   binaries-check:
     name: Binaries (check)
     needs: changes
     if: >-
       ${{ !cancelled() && needs.changes.outputs.code != 'false'
       && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
-    # On the pre-prod pool for this repository's own pull requests and the merge queue, once
-    # PREPROD_POOL names x86_64; otherwise GitHub's runner (ci.yml's `test` says how jobs are routed).
     runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
     timeout-minutes: 30
     permissions:
@@ -279,21 +218,12 @@ jobs:
           path: dist/
           retention-days: 1
 
-  # The x86_64 binary build-binaries.sh makes must be byte for byte what `zig build` makes, so the
-  # module graph it gives the compiler cannot drift from build.zig's. `zig build` here, unstripped and
-  # then split by split-debug.sh as build-binaries.sh splits its own, compared with binaries-check's
-  # binary rather than a second build of its own: the same compiler, the same sources and the same
-  # version, so the same bytes, whichever host and directory built them. Not its debug info, which
-  # holds the paths each build ran in (the binary does not name it, so it does not vary with them).
-  # After binaries-check, beside the image check, which does not wait for this.
   binaries-zig-build:
     name: Binaries (same as zig build)
     needs: binaries-check
     if: >-
       ${{ !cancelled() && needs.binaries-check.result == 'success'
       && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
-    # On the pre-prod pool for this repository's own pull requests and the merge queue, once
-    # PREPROD_POOL names x86_64; otherwise GitHub's runner (ci.yml's `test` says how jobs are routed).
     runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
     timeout-minutes: 30
     permissions:
@@ -320,14 +250,6 @@ jobs:
             "$RUNNER_TEMP/split/zig-runner-linux-x86_64.debug"
           cmp "$RUNNER_TEMP/split/zig-runner-linux-x86_64" "$RUNNER_TEMP/dist/zig-runner-linux-x86_64"
 
-  # The release's builds of both targets in ReleaseSafe, which nothing else compiles before the tag
-  # (the tests build x86_64 in Debug): code that compiles there and not for aarch64, or not in
-  # ReleaseSafe, would otherwise fail first at the release, after the tag, which cannot be cut
-  # again. Built once, by binaries-check (which also checks their hardening), and each run here on
-  # its own architecture: the x86_64 binary on x86_64, the aarch64 one on GitHub's arm64 runner or
-  # razorbill (a Pi, prod), which would otherwise be the first machine ever to execute it. Once a
-  # static PIE runs, it has relocated itself, before anything else. Until #524 these were ci.yml's,
-  # each with a build of its own; the names are the required checks'.
   release-builds:
     name: Release builds
     needs: binaries-check
@@ -368,10 +290,6 @@ jobs:
           chmod +x "$RUNNER_TEMP/dist/zig-runner-linux-aarch64"
           "$RUNNER_TEMP/dist/zig-runner-linux-aarch64" --version
 
-  # A run by hand pushes an image for a tag that is already released, so it waits for the
-  # maintainer's approval in the prod environment, which also refuses a run from any branch but
-  # main. The tag must be a version tag whose Dockerfile has the `prebuilt` stage (v0.14.0, #93,
-  # and later): an earlier one would fail only after the approval, in the build.
   rebuild:
     name: Approve the image rebuild
     if: github.event_name == 'workflow_dispatch'
@@ -391,14 +309,6 @@ jobs:
           grep -qE '^FROM .* AS prebuilt$' <<<"$dockerfile" ||
             { echo "::error::$TAG's Dockerfile has no prebuilt stage: only v0.14.0 and later can be rebuilt"; exit 1; }
 
-  # The image's checks, from the release's own binaries: a tag's, once the binaries job published
-  # them (checked against SHA256SUMS and their provenance); a pull request's or merge group's from
-  # its check; by hand, the tag's release, once the rebuild is approved. Each needed job is either
-  # skipped (binaries but on a tag, binaries-check on one, rebuild but by hand) or must not have
-  # failed; by hand, the rebuild must have been approved. On a pull request or merge group it needs
-  # binaries-check's binaries, so it runs only once that passed, and is skipped with it for a
-  # docs-only change (Changes), never run without them. It only reads: pushing is
-  # image-publish's, after this, on a tag or by hand.
   image:
     name: Image
     needs: [qa, binaries, binaries-check, rebuild]
@@ -414,9 +324,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # A tag by name; a pull request or merge group by commit, not by its ref: the merge
-          # queue deletes its temporary branch once the required checks pass, and this job can
-          # still be starting then (it waits for the binaries), so fetching the branch failed.
           ref: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref) || github.sha }}
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -430,8 +337,6 @@ jobs:
           name: binaries
           path: dist
 
-      # Checked against SHA256SUMS, and built by this workflow from the
-      # tag on GitHub's own runners.
       - name: The release's binaries
         if: env.PUBLISH == 'true'
         env:
@@ -439,25 +344,18 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: .github/scripts/release-binaries.sh "$TAG" dist
 
-      # Where the Dockerfile's `prebuilt` stage takes them, by Docker's name for each architecture.
       - name: Into the build context
         run: |
           mkdir -p runner/prebuilt
           install -m 0755 dist/zig-runner-linux-x86_64 runner/prebuilt/runner-amd64
           install -m 0755 dist/zig-runner-linux-aarch64 runner/prebuilt/runner-arm64
 
-      # Not the oracle's fixtures (tools/dockerfile_oracle): they are inputs to the Dockerfile
-      # builder, written to use what BuildKit accepts (no USER, a relative WORKDIR), not images the
-      # repository ships. Only that directory is skipped.
       - name: Scan the Dockerfile
         run: |
           docker run --rm -v "$PWD:/src:ro" -w /src "$TRIVY_IMAGE" config \
             --exit-code 1 --severity HIGH,CRITICAL --ignorefile .trivyignore.yaml \
             --skip-dirs tools/dockerfile_oracle runner/
 
-      # Trivy's vulnerability database, fetched once, with retries, from Google's mirror of it
-      # first (GitHub's registry limits anonymous pulls): on a tag the release is already public,
-      # and a fetch that failed once would leave it with no image.
       - name: Trivy's database
         run: |
           mkdir -p "$RUNNER_TEMP/trivy"
@@ -469,7 +367,6 @@ jobs:
           done
           exit 1
 
-      # Scanned before anything is pushed: one platform, loaded into the local Docker.
       - name: Build for the scan
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -485,9 +382,6 @@ jobs:
             "$TRIVY_IMAGE" image --cache-dir /cache --skip-db-update \
             --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed zig-runner:scan
 
-      # Both platforms, with BuildKit's provenance and SBOM, as image-publish builds them, under a
-      # local name: a pull request's ref (`123/merge`) or a merge group's is no image tag. On a tag
-      # or by hand image-publish builds the same, so it is not built twice.
       - name: Build both platforms
         if: env.PUBLISH != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -499,11 +393,6 @@ jobs:
           attests: type=sbom,generator=${{ env.SBOM_SCANNER_IMAGE }}
           tags: zig-runner:check
 
-  # The image pushed, for a tag or by hand, once `image` has scanned it: the only job here that can
-  # write packages, so a pull request's never holds that. From the same binaries, checked again, and
-  # the same Dockerfile, pinned by digest. A job of its own rather than steps of `image`, whose
-  # check name ("Image") the merge queue requires, on pull requests, where it must not have these
-  # permissions.
   image-publish:
     name: Image (publish)
     needs: image
@@ -539,8 +428,6 @@ jobs:
           install -m 0755 dist/zig-runner-linux-x86_64 runner/prebuilt/runner-amd64
           install -m 0755 dist/zig-runner-linux-aarch64 runner/prebuilt/runner-arm64
 
-      # Registry names must be lowercase; owners often are not (Open-Blue). `latest` is the newest
-      # version tag's image: a rebuild of an older one leaves it where it is.
       - name: Image name
         env:
           OWNER: ${{ github.repository_owner }}
@@ -567,7 +454,6 @@ jobs:
           target: prebuilt
           platforms: linux/amd64,linux/arm64
           push: true
-          # BuildKit's own provenance and SBOM, stored with the image in the registry.
           provenance: mode=max
           attests: type=sbom,generator=${{ env.SBOM_SCANNER_IMAGE }}
           tags: >-

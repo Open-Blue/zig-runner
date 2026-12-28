@@ -1,40 +1,5 @@
 name: compare
 
-# The comparison tools, weekly: the runner's own implementations against the ones they follow, on
-# fresh random cases each week (docs/CI.md). They search rather than check, and need the
-# network and containers, so they stay out of pull requests; a failure here is a case for an issue.
-#
-#   expr-diff.sh       runner/src/expr.zig against Gitea's actionslib, on random expressions
-#   yaml-diff.sh       runner/src/yaml.zig against go.yaml.in/yaml/v3, on popular actions' action.yml
-#                      and random YAML
-#   hashfiles-diff.sh  hashFiles() (runner/src/glob.zig, and the native backend's) against GitHub's own
-#                      script on @actions/glob
-#   regex-diff.sh      runner/src/regex.zig against .NET, as GitHub's runner compiles problem matchers
-#   hpack-diff.sh      runner/src/hpack.zig against golang.org/x/net/http2/hpack, on random connections
-#                      (dynamic table, size updates, evictions) and broken blocks
-#   rsa-diff.sh        the runner's RS256 signing (ring, through zr-net's C ABI) against Go's
-#                      crypto/rsa, signatures byte for byte; builds the network library (pinned Rust)
-#   dockerfile-diff.sh the native Dockerfile builder against BuildKit: the filesystem and the image
-#                      config each builds from the same Dockerfiles (runner/tools/dockerfile_oracle)
-#   gitea-job-diff.sh  the job.Job runner/src/gitea/job.zig builds from a Gitea or Forgejo task against
-#                      what Gitea's workflow model (actionslib) reads from it, on a committed corpus
-#
-# The seed is the run number (or the one given), and is printed: a failure reproduces locally with
-# the same script and seed.
-#
-# Weekly too, for what no pull request shows:
-#
-#   oldest-kernel.sh   the root tests on Linux 5.19, the oldest the runner supports (README.md)
-#   image-tools.sh     the default image's pinned tools against the versions GitHub's image has
-#   speed-compare.sh   the time a job takes against the last release's; by hand on a branch, against
-#                      `main` or the ref given
-#
-# A scheduled run that does not pass opens an issue, and the next that passes closes it
-# (nightly-issue.sh).
-#
-# The tools' own Go is linted here too (go-lint.sh: go vet, staticcheck, the race detector, and
-# govulncheck for information), as ci.yml does on a pull request that changes them.
-
 on:
   schedule:
     - cron: "23 5 * * 1" # Mondays, 05:23 UTC
@@ -68,8 +33,6 @@ jobs:
       - name: Install Zig
         run: .github/scripts/install-zig.sh
 
-      # Go is on GitHub's runner; it fetches the toolchain each go.mod names, checked against Go's
-      # checksum database.
       - name: Compare
         env:
           TOOL: ${{ matrix.tool }}
@@ -87,9 +50,6 @@ jobs:
             dockerfile-diff) .github/scripts/dockerfile-diff.sh ;;
           esac
 
-  # Every other machine CI has runs a newer kernel, so a change that needs one passes everywhere else.
-  # The tests are compiled here and run as root in a VM (oldest-kernel.sh), without the merge
-  # queue's parts: once a week, one machine is enough.
   oldest-kernel:
     name: Root tests on Linux 5.19
     runs-on: ubuntu-26.04
@@ -131,7 +91,6 @@ jobs:
       - name: Against the versions GitHub's image has
         run: .github/scripts/image-tools.sh
 
-  # Both builds from source, the same way, then the same jobs on each in turns (speed-compare.sh).
   speed:
     name: Speed
     runs-on: ubuntu-26.04
@@ -165,10 +124,6 @@ jobs:
           SPEED_LIMIT: ${{ github.event_name == 'schedule' && '20' || '' }}
         run: .github/scripts/speed-compare.sh "$RUNNER_TEMP/runner-base" "$RUNNER_TEMP/runner-new"
 
-  # The tools' own Go, linted (go-lint.sh) as on a pull request that changes them, so a new
-  # staticcheck check or a new toolchain's vet finds what pull requests have not touched. Then
-  # govulncheck, informational: the tools only read inputs CI makes or pins, so a vulnerability
-  # shows as a failed step to look at, not a failed run.
   lint:
     name: Go tools
     runs-on: ubuntu-26.04
@@ -188,7 +143,6 @@ jobs:
         continue-on-error: true
         run: .github/scripts/go-lint.sh vuln
 
-  # Nothing else shows a scheduled run's result.
   weekly-result:
     name: Weekly result
     if: ${{ always() && github.event_name == 'schedule' }}
