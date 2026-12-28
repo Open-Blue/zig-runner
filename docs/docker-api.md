@@ -326,9 +326,11 @@ Named and anonymous volumes are [stage 4](#4-compose-done-but-for-what-is-named-
 its zero value (as the CLI sends every one it was not given) asks for nothing.
 
 - Refused (400), as no step may have them: `--privileged`, `--network host`, `--pid`, `--ipc`,
-  `--uts` or `--userns host`, `--device`, `--cap-add`, `--cgroup-parent`. Two privileged
+  `--uts` or `--userns host`, `--cap-add`, `--cgroup-parent`, and any `--device` but `/dev/kvm`. Two privileged
   containers are stood in for instead, and run nothing: buildx's builder (5b) and setup-qemu's
   `tonistiigi/binfmt` ([QEMU's binfmt handlers](#qemus-binfmt-handlers)).
+- `--device /dev/kvm` and `--gpus`: given where the operator allows them and the runner vouches for the
+  job, else refused (400) ([Devices](native-backend.md#devices)).
 - Not yet (501): `--volumes-from`, tmpfs mounts, one mount inside another, stdin
   (`-i`), `--network none` and `--network container:NAME`, a UDP or SCTP port under another number (`-p
   5353:53/udp`), `-p` on an address other than `0.0.0.0`, `::` or `127.0.0.1`, restart

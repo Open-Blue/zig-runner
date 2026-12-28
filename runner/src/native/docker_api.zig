@@ -59,6 +59,7 @@ const api_health = @import("api_health.zig");
 const api_events = @import("api_events.zig");
 const stepbind = @import("stepbind.zig");
 const container_exec = @import("container_exec.zig");
+const devices = @import("devices.zig");
 const oci_push = @import("oci/push.zig");
 const h2 = @import("../h2.zig");
 const Sha256 = @import("../sha256.zig").Sha256;
@@ -365,6 +366,9 @@ pub const Server = struct {
     builders: api_buildx.Stand = .{},
     /// The execs of the job's own containers (`docker exec`).
     execs: JobExecs = .{},
+    /// The host's devices the job's containers may ask for (`Backend.takeDevices`, before any step
+    /// has the socket).
+    devices: devices.Allowed = .{},
     path: []const u8,
     listen_fd: linux.fd_t,
     /// Readable for good once `stop` is called.
@@ -3967,6 +3971,12 @@ fn createContainer(a: Allocator, s: *Server, query: []const u8, body: []const u8
         .ok => |r| r,
         .refused => |why| return failure(a, why.status, why.message),
     };
+    if (req.devices.any()) {
+        if (devices.whyNot("the container's", req.devices, s.devices, true)) |why| return failure(a, 400, why);
+        var why: []const u8 = "";
+        if (try devices.give(a, s.devices, req.devices, &why) == null)
+            return failure(a, 400, try std.fmt.allocPrint(a, "the container's `--gpus` asks for {s}", .{why}));
+    }
     if (try queryParam(a, query, "platform")) |p| if (!platformOk(p))
         return failure(a, 501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: a container for {s} on linux/{s}", .{ try cleanText(a, p, 64), archName() }));
     const name = if (try queryParam(a, query, "name")) |n| (if (n.len > 0) n else null) else null;

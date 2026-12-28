@@ -528,6 +528,7 @@ every check whatever came before:
 | `apparmor` | a rootless runner's sandbox failed and Ubuntu restricts user namespaces (the line says how to install the runner's profile) |
 | `services` | never: a rootless runner that lacks what a job's own network and ids need says what (a `skip`), and such a job fails in "Set up job" ("Rootless runners and services") |
 | `job-hooks` | (only with a hook set) a job hook's path is not absolute, not a `.sh` or `.ps1` file, or cannot be read ("Job hooks") |
+| `devices` | `RUNNER_NATIVE_DEVICES` names a device that is not there, or that jobs cannot be given |
 | `rootfs` | `RUNNER_NATIVE_ROOTFS` is set and cannot be read |
 | `image` | (`--check=pull` only) the default image cannot be pulled, or a step cannot run in it |
 
@@ -1440,7 +1441,7 @@ error: kind=upload_failed job=123 what=job_log name="" detail=NameServerFailure
     `store_layer_not_durable`, `store_layers_evicted_after_failed_sync`, `store_unsafe` (an error);
   - eviction: `evict_not_removed`, `evict_sync_failed`;
   - a native job: `job_not_native`, `job_network_failed`, `job_nat_rules_failed`,
-    `stale_job_dir_removed`, `host_path_closed`, `userns_helper_failed`, `tool_cache_not_published`,
+    `stale_job_dir_removed`, `host_path_closed`, `device_closed`, `userns_helper_failed`, `tool_cache_not_published`,
     `ip_forward_turned_on`, `forward_policy_accepts`, `iptables_legacy_tables`;
   - the runner's requests: `net_request_failed`, `websocket_failed`, `websocket_send_given_up`,
     `request_refused` (a 403 or 429, with `http=` and `retry_after=`);

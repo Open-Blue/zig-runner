@@ -26,6 +26,7 @@ const env_file = @import("env_file.zig");
 const Backend = @import("native/Backend.zig");
 const Store = @import("native/Store.zig");
 const cgroup = @import("native/cgroup.zig");
+const devices = @import("native/devices.zig");
 const evict = @import("native/evict.zig");
 const net = @import("native/net.zig");
 const nft = @import("native/nft.zig");
@@ -98,6 +99,7 @@ pub fn run(
     try w.line(try apparmorLine(arena, io, root, sandbox.verdict, native.self_exe));
     try w.line(try servicesLine(arena, native, root));
     if (cfg.hooks.any()) try w.line(try hooksLine(arena, io, cfg.hooks));
+    if (cfg.native_devices.len > 0) try w.line(try devicesLine(arena, io, cfg.native_devices, linux.geteuid()));
     if (cfg.check_pull) try w.line(try sandboxLine(arena, io, gpa, native, tmpBase(environ), true));
     // Pulled now, the default image needs no line of its own.
     if (!cfg.check_pull or native.rootfs.len > 0) try w.line(try rootfsLine(arena, io, cfg, native.rootfs));
@@ -287,6 +289,32 @@ fn idsLine(arena: Allocator, io: std.Io, base: u32) !Line {
     const end = @as(u64, base) + Backend.ids_reserved - 1;
     return .{ .verdict = .ok, .name = "job-ids", .detail = try std.fmt.allocPrint(arena, "{d}-{d} " ++
         "(RUNNER_NATIVE_SUBID_BASE) are no user's, group's or subordinate range's", .{ base, end }) };
+}
+
+/// `RUNNER_NATIVE_DEVICES`, as the runner's start reads it.
+fn devicesLine(arena: Allocator, io: std.Io, raw: []const u8, uid: u32) !Line {
+    var found: devices.Allowed = .{};
+    if (try devices.refusedAtStart(arena, io, raw, uid, &found)) |r| return .{
+        .verdict = .fail,
+        .name = "devices",
+        .detail = try std.fmt.allocPrint(arena, "{s}: `{s}` {s}", .{ devices.setting, r.entry, r.why }),
+    };
+    return .{ .verdict = .ok, .name = "devices", .detail = try std.fmt.allocPrint(arena, "jobs the runner " ++
+        "vouches for may have {s}{s} ({s})", .{
+        try (try devices.everything(arena, found)).names(arena),
+        if (found.nvidia) |n| try std.fmt.allocPrint(arena, ", driver {s}", .{n.version}) else "",
+        devices.setting,
+    }) };
+}
+
+test "check: the devices jobs may have, or why the runner would not start with them" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const io = std.testing.io;
+    const bad = try devicesLine(a.allocator(), io, "tpu", 0);
+    try std.testing.expectEqual(Verdict.fail, bad.verdict);
+    try std.testing.expect(std.mem.indexOf(u8, bad.detail, "RUNNER_NATIVE_DEVICES: `tpu`") != null);
+    try std.testing.expectEqual(Verdict.fail, (try devicesLine(a.allocator(), io, "kvm", 1000)).verdict);
 }
 
 fn subnetLine(arena: Allocator, io: std.Io, subnet: net.Subnet) !Line {
