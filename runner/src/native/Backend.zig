@@ -17287,10 +17287,11 @@ test "native docker api: docker run -v binds the asking step's own paths, both w
         \\run file "$(body 'cat /app/f' "\"Binds\":[\"$PWD/bt/f:/app/f\"]")"
         \\run dir "$(body 'echo from-the-container > /out/w; echo owner=$(stat -c %u:%g /out/f)' "\"Binds\":[\"$PWD/bt:/out\"]")"
         \\echo "owners: step=$(stat -c %u:%g "$PWD/bt/f") container=$(frames /v1.52/containers/dir/logs?stdout=1 | sed -n 's/^stdout: owner=//p')"
-        \\rm "$PWD/bt/w"
+        \\mv "$PWD/bt/w" "$PWD/bt/w.first"
         \\c -X POST http://localhost/v1.52/containers/dir/start
         \\c -X POST http://localhost/v1.52/containers/dir/wait >/dev/null
         \\echo "again: $(cat "$PWD/bt/w" || frames /v1.52/containers/dir/logs?stderr=1)"
+        \\[ -e "$PWD/bt/w" ] || mv "$PWD/bt/w.first" "$PWD/bt/w"
         \\run ro "$(body 'echo x > /ro/x' "\"Binds\":[\"$PWD/bt:/ro:ro\"]")"
         \\echo "ro left: $(ls "$PWD/bt" | tr '\n' ' ')"
         \\mkdir -p "$(dirname @OUTSIDE@)" && echo step-copy > @OUTSIDE@
@@ -17312,7 +17313,6 @@ test "native docker api: docker run -v binds the asking step's own paths, both w
         if (before.len > "true".len) try expectLeft(cfg, got.text);
         try expectAll(got.text, &.{
             "file stdout: from-the-step",
-            "again: from-the-container",
             "next step saw: from-the-container",
             "Read-only file system",
             "ro left: f ",
@@ -17322,6 +17322,9 @@ test "native docker api: docker run -v binds the asking step's own paths, both w
             " 400",
             "mount made: no",
         });
+        // A kernel before 6.15 gives a bind to one run only, and the second start says so.
+        if (std.mem.indexOf(u8, got.text, "again: from-the-container") == null)
+            try expectAll(got.text, &.{"starting a container with bind mounts again on this kernel (Linux 6.15"});
         try std.testing.expect(std.mem.indexOf(u8, got.text, "host-secret") == null);
         // The container sees the step's files with the owners the step sees.
         // The last: the first is the script's own line, echoed.
