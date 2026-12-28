@@ -7245,8 +7245,7 @@ const Leftovers = struct {
                 while (try it.next(io)) |e| {
                     _ = std.fmt.parseInt(u32, e.name, 10) catch continue;
                     var buf: [512]u8 = undefined;
-                    const path = try std.fmt.allocPrint(arena, "/proc/{s}/stat", .{e.name});
-                    const stat = cwd.readFile(io, path, &buf) catch continue;
+                    const stat = procText(proc, e.name, "stat", &buf) orelse continue;
                     // `pid (comm) state ppid ...`: the name may hold spaces and parentheses.
                     const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse continue;
                     var fields = std.mem.tokenizeScalar(u8, stat[close + 1 ..], ' ');
@@ -7796,6 +7795,20 @@ fn waitForProcess(number: []const u8) !void {
     }
 }
 
+/// The start of `what` of process `pid`, for a test that looks at every process; null when it has
+/// ended. By the system calls: one that ends between the open and the read is ESRCH, for which std's
+/// reader prints a stack trace in a debug build, which under ThreadSanitizer can outlast the process
+/// looked for.
+fn procText(proc: std.Io.Dir, pid: []const u8, what: []const u8, buf: []u8) ?[]const u8 {
+    const linux = std.os.linux;
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/{s}", .{ pid, what }, 0) catch return null;
+    const fd = std.math.cast(i32, linux.openat(proc.handle, path, .{ .CLOEXEC = true }, 0)) orelse return null;
+    defer _ = linux.close(fd);
+    const got = linux.read(fd, buf.ptr, buf.len);
+    return if (got <= buf.len) buf[0..got] else null;
+}
+
 /// Whether a `sleep <number>` of this process's tests (`ownSleeps`) runs, seen from outside any
 /// namespace. The numbers are the tests' own. Exactly that command line, or `sleep` behind a path or a shebang's
 /// arguments (RHEL's single-binary coreutils shows `/usr/bin/coreutils --coreutils-prog-shebang=sleep
@@ -7811,10 +7824,8 @@ pub fn processRuns(number: []const u8) bool {
     var it = proc.iterate();
     while (it.next(io) catch null) |e| {
         _ = std.fmt.parseInt(u32, e.name, 10) catch continue;
-        var path_buf: [64]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "{s}/cmdline", .{e.name}) catch continue;
         var buf: [128]u8 = undefined;
-        const line = proc.readFile(io, path, &buf) catch continue;
+        const line = procText(proc, e.name, "cmdline", &buf) orelse continue;
         if (!std.mem.endsWith(u8, line, want)) continue;
         const before = line.len - want.len;
         if (before == 0 or line[before - 1] == '/') return true;
