@@ -232,7 +232,7 @@ so the step's script will use `bash` if the image has it, else `sh`. Then it log
 record turns out to be unusable:
 
 1. **`Exec.resolveRunStep`** decides whether the step may be cached at all. With the step cache
-   on, a step always runs if it uses secrets, can request OIDC tokens, or names a run-specific
+   on, a step always runs if it uses secrets, can request OIDC tokens, runs `docker`, or names a run-specific
    value such as `GITHUB_SHA` (`readsRunSpecific`). The reason is written into the script as a
    `: 'zig-runner runs this step every time: ...'` line, with the run's nonce, so its key is
    never the same twice. Our step is cacheable. It never mentions a run-specific name, so it is

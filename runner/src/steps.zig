@@ -2130,6 +2130,23 @@ pub fn readsRunSpecific(script: []const u8) bool {
         std.mem.indexOf(u8, script, event_path) != null;
 }
 
+/// Whether a script runs the Docker CLI: `docker` or `docker-compose` as a command's name. buildx,
+/// which `docker build`, `docker buildx` and `docker compose` go through, reads the event payload
+/// itself for a `docker-container` builder (setup-buildx-action's) and fails on `withheld_event`.
+/// Such a step loses no replay: one that used the job's Docker API is never kept
+/// (`Backend.execScript`). One that runs docker from a script in a file is not seen here.
+pub fn runsDocker(script: []const u8) bool {
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, script, at, "docker")) |i| {
+        at = i + "docker".len;
+        if (i > 0 and (std.ascii.isAlphanumeric(script[i - 1]) or std.mem.indexOfScalar(u8, "_-.$/", script[i - 1]) != null)) continue;
+        const rest = script[at..];
+        const after = if (std.mem.startsWith(u8, rest, "-compose")) rest["-compose".len..] else rest;
+        if (after.len > 0 and (after[0] == ' ' or after[0] == '\t')) return true;
+    }
+    return false;
+}
+
 /// Whether `name` is an environment variable whose value differs between jobs, so it is kept out of
 /// exec cache keys: a forge's own copy of one (`forgeCopy`) as much as GitHub's.
 pub fn isVolatile(name: []const u8) bool {
@@ -4191,6 +4208,10 @@ test "a script that names the commit or a ref runs every time; one that does not
     try std.testing.expect(readsRunSpecific("if [ \"$GITHUB_REF\" = refs/heads/main ]; then ./deploy.sh; fi"));
     try std.testing.expect(readsRunSpecific("echo ${GITHUB_HEAD_REF}"));
     try std.testing.expect(!readsRunSpecific("go test ./..."));
+    for ([_][]const u8{ "docker buildx build .", "set -e\ndocker compose up --wait", "x=$(docker build -q .)", "A=1 docker\tps", "docker-compose up -d", "cat docker/x && docker run a" }) |s|
+        try std.testing.expect(runsDocker(s));
+    for ([_][]const u8{ "go test ./docker", "cp docker/a.conf .", "make docker-build", "echo $docker x", "apt-get install -y docker.io", "my-docker run", "docker" }) |s|
+        try std.testing.expect(!runsDocker(s));
     try std.testing.expect(isVolatile("GITHUB_SHA") and isVolatile("GITHUB_REF_NAME") and !isVolatile("GITHUB_REPOSITORY"));
     // Gitea's and Forgejo's own names for them.
     try std.testing.expect(readsRunSpecific("echo $GITEA_RUN_ID") and readsRunSpecific("echo ${FORGEJO_SHA}"));

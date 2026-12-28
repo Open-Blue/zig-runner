@@ -12933,6 +12933,33 @@ test "native step cache: a Gitea or Forgejo job run again is replayed, its forge
     }
 }
 
+test "native step cache: a step that runs docker runs every time, with the run's own event" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = try cachedConfig(arena, &tmp);
+    // Both read the event's file without naming it, as buildx does for a docker-container builder.
+    const read = "p=GITHUB_EVENT; f=$(env | grep \"^${p}_PATH=\" | cut -d= -f2); echo \"$n read $(tr -d ' \\n' < \"$f\")\"";
+    const job = testJob(&.{
+        testStep("echo x >> /shared/other; n=other; " ++ read),
+        testStep("echo x >> /shared/builds; docker() { n=docker; }; docker build .; " ++ read),
+    });
+    for ([_][]const u8{ "41", "42" }) |run| {
+        var this = job;
+        this.context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.fmt.allocPrint(arena,
+            \\{{"github":{{"t":2,"d":[{{"k":"event","v":{{"t":2,"d":[{{"k":"number","v":"{s}"}}]}}}}]}}}}
+        , .{run}), .{});
+        const r = try runCached(arena, c.cfg, this, run);
+        try expectSucceeded(r);
+        try expectLines(r.text, &.{"other read " ++ job_steps.withheld_event});
+        try expectLines(r.text, &.{try std.fmt.allocPrint(arena, "docker read {{\"number\":\"{s}\"}}", .{run})});
+    }
+    try std.testing.expectEqual(@as(usize, 1), runs(arena, c.shared, "other"));
+    try std.testing.expectEqual(@as(usize, 2), runs(arena, c.shared, "builds"));
+}
+
 test "nothing is keyed above a layer with no key: what a Docker action or a mount left is in no key" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();

@@ -130,11 +130,11 @@ pub const Java = struct {
 ///   With it `npm`, `npx` and `corepack` (`corepack enable pnpm` gives pnpm).
 /// - Yarn 1: the npm registry's tarball, against the registry's sha512 `integrity`. No native
 ///   code and no dependencies, so unpacked as npm would (`npm i -g`), without asking the registry.
-/// - Maven: archive.apache.org's tarball, its signature by a key in Maven's KEYS. It runs
-///   on the image's JDK (`Java`), or on setup-java's.
+/// - Maven: Maven Central's tarball, the same file as archive.apache.org's, its signature by a key
+///   in Maven's KEYS. It runs on the image's JDK (`Java`), or on setup-java's.
 /// - The Docker CLI, buildx and Compose: download.docker.com's `docker-ce-cli`,
-///   `docker-buildx-plugin` and `docker-compose-plugin` for the release, as Docker's apt repository lists them in Packages, whose hash is in the
-///   InRelease signed by Docker's key (9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88). The
+///   `docker-buildx-plugin` and `docker-compose-plugin` for the release, as Docker's apt repository
+///   lists them in Packages, whose hash is in the InRelease signed by Docker's key (9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88). The
 ///   CLI only: the job's Docker API answers it at /var/run/docker.sock (`native/docker_api.zig`).
 /// - gh: the GitHub CLI's release tarball, against the release's checksums file.
 /// - PowerShell (`shell: pwsh`): its release's tarball, against the release's hashes.sha256.
@@ -245,11 +245,11 @@ pub const Tools = struct {
             t.arches(),
             "arch=$(dpkg --print-architecture)",
             "tools=$(mktemp -d)",
-            "fetch() { curl -fsSL --retry 3 -o \"$tools/$1\" \"$2\" && echo \"$3  $tools/$1\" | sha256sum -c --quiet -; }",
+            "fetch() { curl -fsSL --connect-timeout 20 --retry 3 -o \"$tools/$1\" \"$2\" && echo \"$3  $tools/$1\" | sha256sum -c --quiet -; }",
             "fetch node.tar.xz https://nodejs.org/dist/v" ++ t.node ++ "/node-v" ++ t.node ++ "-linux-$node_arch.tar.xz $node_sha",
             "fetch yarn.tgz https://registry.npmjs.org/yarn/-/yarn-" ++ t.yarn ++
                 ".tgz c17d3797fb9a9115bf375e31bfd30058cac6bc9c3b8807a3d8cb2094794b51ca",
-            "fetch maven.tar.gz https://archive.apache.org/dist/maven/maven-3/" ++ t.maven ++ "/binaries/apache-maven-" ++ t.maven ++
+            "fetch maven.tar.gz https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/" ++ t.maven ++ "/apache-maven-" ++ t.maven ++
                 "-bin.tar.gz " ++ t.maven_sha,
             "fetch cli.deb " ++ docker_pool ++ "$arch/docker-ce-cli_" ++ t.docker_cli ++ "-" ++ t.docker_deb ++ "_$arch.deb $cli_sha",
             "fetch buildx.deb " ++ docker_pool ++ "$arch/docker-buildx-plugin_" ++ t.buildx ++ "-" ++ t.buildx_deb ++ "_$arch.deb $buildx_sha",
@@ -1175,8 +1175,8 @@ fn expectPinned(comptime release: ubuntu.Release) !void {
             for (digest) |c| try std.testing.expect(std.ascii.isHex(c));
         }
     }
-    // Node, Yarn, Maven, the Docker CLI, buildx, gh and PowerShell.
-    try std.testing.expectEqual(@as(usize, 7), fetches);
+    // Node, Yarn, Maven, the Docker CLI, buildx, Compose, gh and PowerShell.
+    try std.testing.expectEqual(@as(usize, 8), fetches);
     // In both variants, and before the runner variant's user is made.
     try std.testing.expect(std.mem.indexOf(u8, root, script) != null);
     try std.testing.expect(std.mem.startsWith(u8, runner, root));
