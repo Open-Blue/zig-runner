@@ -26,12 +26,12 @@ const phases = @import("phases.zig");
 const forward = @import("forward.zig");
 
 /// The name asked for.
-pub const probe_name = "github.com";
+const probe_name = "github.com";
 /// A lookup over this is logged as slow; one with no answer in `give_up_ms` as failed.
 pub const slow_ms = 2000;
-pub const give_up_ms = 5000;
+const give_up_ms = 5000;
 /// When the query is sent again, as `options timeout:2` makes the job's resolver do.
-pub const resend_ms = 2000;
+const resend_ms = 2000;
 
 pub const Outcome = union(enum) {
     /// A reply to our query: its RCODE (0 is NOERROR, 2 SERVFAIL, 3 NXDOMAIN, 5 REFUSED).
@@ -68,7 +68,7 @@ pub fn query(buf: []u8, id: u16, name: []const u8) usize {
 /// The RCODE of `reply` when it answers `sent` (a query of `query`): same id, the response bit
 /// set, one question and that question's bytes. Anything else (another id, a short or cut reply)
 /// is null: not ours.
-pub fn replyTo(sent: []const u8, reply: []const u8) ?u4 {
+fn replyTo(sent: []const u8, reply: []const u8) ?u4 {
     if (reply.len < sent.len or !std.mem.eql(u8, reply[0..2], sent[0..2])) return null;
     if (reply[2] & 0x80 == 0 or std.mem.readInt(u16, reply[4..6], .big) != 1) return null;
     if (!std.mem.eql(u8, reply[12..sent.len], sent[12..])) return null;
@@ -89,7 +89,7 @@ pub fn ask(server: [4]u8, name: []const u8) Outcome {
 /// a late answer to the first counts) after `again_ms`: the time from the first send to the first
 /// reply that is ours (a datagram that is not is read past), whatever its RCODE; or `failed` with
 /// why.
-pub fn askAt(server: [4]u8, port: u16, name: []const u8, budget_ms: u32, again_ms: u32) Outcome {
+fn askAt(server: [4]u8, port: u16, name: []const u8, budget_ms: u32, again_ms: u32) Outcome {
     const t0 = phases.now();
     const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(rc) != .SUCCESS) return .{ .failed = .{ .ms = 0, .err = "Socket" } };

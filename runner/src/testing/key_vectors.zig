@@ -46,7 +46,7 @@ pub const Bind = @import("../native/sandbox.zig").Spec.Bind;
 /// What a key is given (`Backend.keyFor`): the tag (0 a base, 1 a step's exec or a checkout's
 /// fetch), the parent's key (for a base, the digest below it), the script, the whole env in the
 /// container's order, who runs it, where, and the files kept.
-pub const KeyInput = struct {
+const KeyInput = struct {
     tag: u64,
     parent: [32]u8,
     script: []const u8,
@@ -58,7 +58,7 @@ pub const KeyInput = struct {
 };
 
 /// What the digest below a base is of (`Backend.below`).
-pub const BelowInput = struct {
+const BelowInput = struct {
     format: []const u8,
     scope: []const u8,
     repository: []const u8,
@@ -70,10 +70,10 @@ pub const BelowInput = struct {
 };
 
 /// What a Dockerfile build's first key is of (`dockerfile.fromKey`).
-pub const BuildFromInput = struct { reference: []const u8, id: []const u8 };
+const BuildFromInput = struct { reference: []const u8, id: []const u8 };
 
 /// What an instruction's key is of (`dockerfile.stepKey`).
-pub const BuildStepInput = struct {
+const BuildStepInput = struct {
     parent: []const u8,
     kind: []const u8,
     evaluated: []const u8,
@@ -81,7 +81,7 @@ pub const BuildStepInput = struct {
 };
 
 /// What a build's layer is kept under (`layers.layerKey`); `label` is the model's, `layerKey`'s own.
-pub const BuildLayerInput = struct {
+const BuildLayerInput = struct {
     label: []const u8,
     format: []const u8,
     scope: []const u8,
@@ -89,13 +89,13 @@ pub const BuildLayerInput = struct {
     key: [32]u8,
 };
 
-pub const KeyFn = fn (Allocator, KeyInput) anyerror![32]u8;
-pub const BelowFn = fn (Allocator, BelowInput) anyerror![32]u8;
+const KeyFn = fn (Allocator, KeyInput) anyerror![32]u8;
+const BelowFn = fn (Allocator, BelowInput) anyerror![32]u8;
 
 /// A key's preimage, through P2's `Store.KeyHasher`: the tag, `core` (parent, script, the env
 /// through `Store.stableEnv`), then `Backend.keyFor`'s tail: uid, gid, the working directory, the
 /// count of kept files and each one's path, contents and mode.
-pub fn keyPreimage(gpa: Allocator, in: KeyInput) ![]u8 {
+fn keyPreimage(gpa: Allocator, in: KeyInput) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(gpa);
     defer w.deinit();
     var h: Store.KeyHasher = .init(@fromBackingInt(@intCast(in.tag)));
@@ -124,7 +124,7 @@ pub fn keyPreimage(gpa: Allocator, in: KeyInput) ![]u8 {
 }
 
 /// The digest below a base's preimage, through `Backend.belowKey`.
-pub fn belowPreimage(gpa: Allocator, in: BelowInput) ![]u8 {
+fn belowPreimage(gpa: Allocator, in: BelowInput) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(gpa);
     defer w.deinit();
     const key = Backend.belowKey(.{
@@ -177,7 +177,7 @@ pub fn storeKey(gpa: Allocator, in: KeyInput) ![32]u8 {
 }
 
 /// The digest below a base P2 gives, through `Backend.belowKey`.
-pub fn storeBelow(gpa: Allocator, in: BelowInput) ![32]u8 {
+fn storeBelow(gpa: Allocator, in: BelowInput) ![32]u8 {
     return sha(gpa, try belowPreimage(gpa, in));
 }
 
@@ -347,7 +347,7 @@ fn parse(arena: Allocator) ![]Vector {
 }
 
 /// Key functions give equal keys exactly for the pairs the model's keys are equal for.
-pub fn checkRelation(comptime keyFn: KeyFn, comptime belowFn: BelowFn) !void {
+fn checkRelation(comptime keyFn: KeyFn, comptime belowFn: BelowFn) !void {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

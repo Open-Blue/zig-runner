@@ -35,10 +35,10 @@ pub const Ready = struct {
 };
 
 /// How long a service with ports and no health check may take to accept connections on them.
-pub const default_ports_timeout_ms = 5 * 60 * 1000;
+const default_ports_timeout_ms = 5 * 60 * 1000;
 
 /// A health check, as Docker's `HEALTHCHECK` and `--health-*` options give it.
-pub const Health = struct {
+const Health = struct {
     /// `CMD-SHELL` (and `--health-cmd`): `/bin/sh -c <cmd>`; `CMD`: the arguments, the first
     /// looked up in the service's PATH (`search`).
     argv: []const []const u8,
@@ -53,9 +53,9 @@ pub const Health = struct {
 
 /// Docker's defaults: a check every 30 s, given 30 s, unhealthy after 3 failures; every 5 s during
 /// a start period.
-pub const default_interval_ms = 30_000;
-pub const default_retries = 3;
-pub const default_start_interval_ms = 5_000;
+const default_interval_ms = 30_000;
+const default_retries = 3;
+const default_start_interval_ms = 5_000;
 
 /// When a service's health checks run and what their outcomes mean, as Docker's health monitor
 /// decides it (moby's `daemon/health.go`). Times are milliseconds since the service started.
@@ -64,7 +64,7 @@ pub const Probe = struct {
     /// Counted failures in a row.
     failures: u32 = 0,
 
-    pub const Next = union(enum) {
+    const Next = union(enum) {
         ready,
         /// Its counted failures, `retries` of them.
         unhealthy: u32,

@@ -518,7 +518,7 @@ pub const space = disk.space;
 /// with the floor must fit the whole filesystem; and where the store is not made yet, what is
 /// free now (the rest is someone else's). A cap of volumes or images of 0 is none: then only
 /// the floor bounds them, and with no floor nothing does.
-pub const Fit = union(enum) {
+const Fit = union(enum) {
     fits,
     /// The caps and the floor are more than the filesystem: `need` bytes against `room`.
     over_total: struct { need: u64, room: u64 },

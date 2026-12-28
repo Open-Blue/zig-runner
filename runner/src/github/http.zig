@@ -103,16 +103,16 @@ fn sleep(io: std.Io, d: std.Io.Duration) void {
 /// Seconds idle before a connection is probed, between probes, and probes unanswered before it is
 /// given up: a peer that went away (the machine slept, the network dropped) is noticed within about
 /// 90 s even by a request that is only waiting to read, which nothing else would ever interrupt.
-pub const keepalive_idle_secs = 60;
-pub const keepalive_interval_secs = 10;
-pub const keepalive_probes = 3;
+const keepalive_idle_secs = 60;
+const keepalive_interval_secs = 10;
+const keepalive_probes = 3;
 
 /// How long data sent may go unacknowledged before the kernel gives the connection up
 /// (`TCP_USER_TIMEOUT`), the same 90 s. Keepalive probes only an idle connection: a request written
 /// to a peer that had silently gone away is retransmitted instead, for as long as Linux's
 /// `tcp_retries2` allows, about 15 minutes, and a log upload read its answer for 17 (razorbill,
 /// 2026-10-28). A slow peer still acknowledges what it gets, so only a dead one is cut off.
-pub const unacked_limit_ms = (keepalive_idle_secs + keepalive_probes * keepalive_interval_secs) *
+const unacked_limit_ms = (keepalive_idle_secs + keepalive_probes * keepalive_interval_secs) *
     1000;
 
 /// Turns on TCP keepalive for a connection's socket, and the limit on unacknowledged data. Best

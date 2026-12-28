@@ -19,7 +19,7 @@ pub fn isoTime(arena: Allocator, ms: i64) Allocator.Error![]const u8 {
 }
 
 /// Log blobs use 7 fractional digits ("2026-10-11T17:45:56.4050000Z").
-pub fn isoTime7(arena: Allocator, ms: i64) Allocator.Error![]const u8 {
+fn isoTime7(arena: Allocator, ms: i64) Allocator.Error![]const u8 {
     const t = try isoTime(arena, ms);
     return std.fmt.allocPrint(arena, "{s}0000Z", .{t[0 .. t.len - 1]});
 }

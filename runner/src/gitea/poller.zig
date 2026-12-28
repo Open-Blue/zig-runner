@@ -29,7 +29,7 @@ const Failure = client_mod.Failure;
 
 /// How often a runner asks, and how far the wait grows while there is nothing: `act_runner`'s
 /// `fetch_interval` (2 s) and `fetch_interval_max` (60 s).
-pub const Pace = struct {
+const Pace = struct {
     interval_ms: u32 = 2_000,
     max_ms: u32 = 60_000,
 
@@ -37,7 +37,7 @@ pub const Pace = struct {
     /// first, then doubling up to `max_ms`. `jitter` (any value) adds up to a fifth on top, so
     /// runners that started together, or all met an outage together, do not ask together; the
     /// result never passes `max_ms`.
-    pub fn waitMs(p: Pace, streak: u32, jitter: u32) u32 {
+    fn waitMs(p: Pace, streak: u32, jitter: u32) u32 {
         const shift: u5 = std.math.cast(u5, @min(streak -| 1, 16)) orelse 16;
         const grown: u64 = @min(@as(u64, p.interval_ms) << shift, p.max_ms);
         const extra: u64 = grown / 5 * jitter / std.math.maxInt(u32);

@@ -47,7 +47,7 @@ pub fn mintToken(c: Runner, creds: auth.Credentials, status: *std.http.Status) !
 }
 
 /// The waits between tries of a token exchange that failed on the network (`mintTokenRetrying`).
-pub const token_retry_ms = [_]u32{ 1000, 3000 };
+const token_retry_ms = [_]u32{ 1000, 3000 };
 
 /// `mintToken`, tried again after each of `token_retry_ms` when it fails on the network: a lookup
 /// the resolver dropped once, a connection reset. Failing at once ended the session, deleted the

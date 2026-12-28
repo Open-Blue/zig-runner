@@ -39,7 +39,7 @@ pub fn start(threads: u32) Error!void {
 }
 
 /// A task's round trip through the runtime's workers: `n + 1`.
-pub fn selftest(n: u32) Error!i64 {
+fn selftest(n: u32) Error!i64 {
     const r = zr_net_selftest(n);
     if (r < 0) return error.RuntimeStopped;
     return r;
@@ -126,7 +126,7 @@ pub fn rs256Sign(out: []u8, key: RsaKey, msg: []const u8) SignError![]u8 {
 
 /// The version `Cargo.toml` names, which the archive linked in must have: a stale archive is a build
 /// mistake that should stop the runner, not misbehave. Read by `main`.
-pub const expected_version = "0.2.0";
+const expected_version = "0.2.0";
 
 test "the runtime starts, runs a task through the ABI and stops" {
     try std.testing.expectEqualStrings(expected_version, version());

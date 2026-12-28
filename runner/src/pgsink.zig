@@ -253,7 +253,7 @@ pub const PgSink = struct {
         s.last_flush_ms = t;
     }
 
-    pub fn errorText(s: *const PgSink) []const u8 {
+    fn errorText(s: *const PgSink) []const u8 {
         return s.outage.lastError();
     }
 

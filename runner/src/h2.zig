@@ -33,7 +33,7 @@ const hpack = @import("hpack.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 pub const Kind = enum(u8) {
     data = 0,
@@ -50,15 +50,15 @@ pub const Kind = enum(u8) {
 };
 
 pub const flag = struct {
-    pub const end_stream: u8 = 0x1;
+    const end_stream: u8 = 0x1;
     pub const ack: u8 = 0x1;
-    pub const end_headers: u8 = 0x4;
+    const end_headers: u8 = 0x4;
     pub const padded: u8 = 0x8;
     pub const priority: u8 = 0x20;
 };
 
 /// RFC 9113 §7.
-pub const Code = enum(u32) {
+const Code = enum(u32) {
     no_error = 0,
     protocol = 1,
     internal = 2,
@@ -77,14 +77,14 @@ pub const Code = enum(u32) {
 pub const max_frame = 16 * 1024;
 /// The largest header block (a HEADERS frame and its CONTINUATIONs) taken: a call's headers are a
 /// few hundred bytes.
-pub const max_header_block = 64 * 1024;
+const max_header_block = 64 * 1024;
 /// What a peer may send on one stream before this end has read it (SETTINGS_INITIAL_WINDOW_SIZE).
-pub const stream_window = 1 << 20;
+const stream_window = 1 << 20;
 /// What a peer may send on the whole connection before this end has read it.
-pub const conn_window = 16 << 20;
+const conn_window = 16 << 20;
 /// Streams a peer may have open at once (SETTINGS_MAX_CONCURRENT_STREAMS), and open in all.
 pub const max_streams = 100;
-pub const max_opened = 100_000;
+const max_opened = 100_000;
 /// A header list's most fields, and a field's most bytes, when it is kept.
 const max_fields = 64;
 
@@ -112,10 +112,10 @@ pub const Head = struct {
     }
 };
 
-pub const FrameError = error{BadFrame};
+const FrameError = error{BadFrame};
 
 /// A HEADERS frame's block fragment: its padding and priority taken off.
-pub fn headerFragment(h: Head, payload: []const u8) FrameError![]const u8 {
+fn headerFragment(h: Head, payload: []const u8) FrameError![]const u8 {
     var p = try unpadded(h, payload);
     if (h.flags & flag.priority != 0) {
         if (p.len < 5) return error.BadFrame;
@@ -125,7 +125,7 @@ pub fn headerFragment(h: Head, payload: []const u8) FrameError![]const u8 {
 }
 
 /// A DATA or HEADERS frame's payload without its padding.
-pub fn unpadded(h: Head, payload: []const u8) FrameError![]const u8 {
+fn unpadded(h: Head, payload: []const u8) FrameError![]const u8 {
     if (h.flags & flag.padded == 0) return payload;
     if (payload.len < 1 or payload[0] >= payload.len) return error.BadFrame;
     return payload[1 .. payload.len - payload[0]];
@@ -134,7 +134,7 @@ pub fn unpadded(h: Head, payload: []const u8) FrameError![]const u8 {
 pub const Setting = struct { id: u16, value: u32 };
 
 /// The settings of a SETTINGS frame, each checked as RFC 9113 §6.5.2 says.
-pub fn settingsOf(payload: []const u8, out: *[16]Setting) FrameError![]const Setting {
+fn settingsOf(payload: []const u8, out: *[16]Setting) FrameError![]const Setting {
     if (payload.len % 6 != 0) return error.BadFrame;
     var n: usize = 0;
     var i: usize = 0;
@@ -159,7 +159,7 @@ pub fn settingsOf(payload: []const u8, out: *[16]Setting) FrameError![]const Set
 }
 
 /// A WINDOW_UPDATE's increment: 1 to 2^31-1.
-pub fn windowIncrement(payload: []const u8) FrameError!u31 {
+fn windowIncrement(payload: []const u8) FrameError!u31 {
     if (payload.len != 4) return error.BadFrame;
     // The top bit is reserved, and ignored (§6.9).
     const v: u31 = @truncate(std.mem.readInt(u32, payload[0..4], .big));
@@ -190,7 +190,7 @@ pub fn checkHead(h: Head) FrameError!void {
 
 /// A header block, encoded: each field a literal without indexing and with a new name, as this end
 /// writes every block. Names must be lowercase (RFC 9113 §8.2.1).
-pub fn encodeBlock(a: Allocator, fields: []const Header) Allocator.Error![]u8 {
+fn encodeBlock(a: Allocator, fields: []const Header) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     for (fields) |f| try hpack.encodeLiteral(a, &out, f.name, f.value);
     return out.toOwnedSlice(a);
@@ -280,7 +280,7 @@ pub const Limits = struct {
     frame_ms: u32 = 10_000,
 };
 
-pub const Role = enum { server, client };
+const Role = enum { server, client };
 
 pub const Error = error{
     /// The connection has ended: the peer went, broke its framing, or `close` was called.
@@ -907,7 +907,7 @@ pub const Stream = struct {
     }
 
     /// Waits for the peer's headers (a response's, or a request's own, which a server has).
-    pub fn waitHeaders(s: *Stream) Error![]const Header {
+    fn waitHeaders(s: *Stream) Error![]const Header {
         const c = s.conn;
         c.mu.lockUncancelable(c.io);
         defer c.mu.unlock(c.io);
@@ -985,7 +985,7 @@ pub const Stream = struct {
     }
 
     /// Headers on this end's side of the stream: a server's response or trailers.
-    pub fn sendHeaders(s: *Stream, fields: []const Header, end: bool) Error!void {
+    fn sendHeaders(s: *Stream, fields: []const Header, end: bool) Error!void {
         const c = s.conn;
         const block = try encodeBlock(c.gpa, fields);
         defer c.gpa.free(block);
@@ -1082,7 +1082,7 @@ pub const Status = enum(u8) {
 /// The largest message taken: BuildKit's own default (`defaultMaxRecvMsgSize`, 16 MiB).
 pub const max_message = 16 << 20;
 
-pub const MessageError = error{ BadMessage, Compressed, TooLarge };
+const MessageError = error{ BadMessage, Compressed, TooLarge };
 
 /// The message at the start of `bytes`, if it is all there: its payload and the bytes it took.
 /// The parser `readMessage` uses, and the fuzz target's.

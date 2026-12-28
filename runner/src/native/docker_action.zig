@@ -50,7 +50,7 @@ fn shares(arena: Allocator, workspace: []const u8) ![]const sandbox.Spec.Contain
 }
 
 /// Who a Docker action's image runs as, resolved as Docker resolves its `USER`.
-pub const ImageUser = struct { uid: u32, gid: u32, groups: []const u32 };
+const ImageUser = struct { uid: u32, gid: u32, groups: []const u32 };
 
 /// `path` in an image's layers, `lowers` top first: the first layer that has it, "" when none
 /// does or one deletes it. The image's own links are followed, inside it.
@@ -67,7 +67,7 @@ fn textInLayers(arena: Allocator, lowers: []const []const u8, path: []const u8) 
 /// image's /etc/passwd and /etc/group (a name there, or a number; `images.userIds`), or why it
 /// cannot be: a name the image does not have (`docker run` refuses it as well), or ids past the
 /// job's range, which only root outside could give (`Backend.ids_per_slot`).
-pub fn resolveUser(arena: Allocator, lowers: []const []const u8, user: []const u8) !union(enum) {
+fn resolveUser(arena: Allocator, lowers: []const []const u8, user: []const u8) !union(enum) {
     ok: ImageUser,
     refused: []const u8,
 } {
@@ -92,7 +92,7 @@ pub fn resolveUser(arena: Allocator, lowers: []const []const u8, user: []const u
 /// Who an image run as `user` runs as, or why it cannot be run natively: root always can; another
 /// user only on a root runner (the shares are idmapped, `sandbox.Spec.Container.owner`), and one
 /// the image has. Resolved once, so what is checked is what is used.
-pub fn userCheck(arena: Allocator, lowers: []const []const u8, ref: []const u8, user: []const u8) !union(enum) {
+fn userCheck(arena: Allocator, lowers: []const []const u8, ref: []const u8, user: []const u8) !union(enum) {
     root,
     ok: ImageUser,
     refused: []const u8,
@@ -175,7 +175,7 @@ pub fn find(
 
 /// `find` with the credentials of whoever asked (`creds`, and `tokens` for a token challenge;
 /// `oci.Request`), which go to the registry and its token service alone.
-pub fn findWith(
+fn findWith(
     arena: Allocator,
     gpa: Allocator,
     io: std.Io,
@@ -782,7 +782,7 @@ pub fn buildReason(b: *Backend, bd: Build, label: []const u8) !?[]const u8 {
 
 /// `buildReason` for a Dockerfile whose text is all there is (a local action's, read from the
 /// job's commit before the job: its context is not anywhere yet).
-pub fn buildReasonText(b: *Backend, text: []const u8, label: []const u8) !?[]const u8 {
+fn buildReasonText(b: *Backend, text: []const u8, label: []const u8) !?[]const u8 {
     var why: []const u8 = "";
     _ = planText(b, text, null, .{}, &why) catch |e| return switch (e) {
         error.Refused => try std.fmt.allocPrint(b.arena, "{s}'s Dockerfile cannot be built " ++
@@ -804,7 +804,7 @@ pub const Built = union(enum) {
 
 /// What a build is given beyond its Dockerfile and context (`docker build`'s options), and,
 /// for the job's Docker API's, where it runs.
-pub const BuildOptions = struct {
+const BuildOptions = struct {
     build_args: []const dockerfile.Var = &.{},
     /// The stage the image is (`--target`); "" for the last.
     target: []const u8 = "",

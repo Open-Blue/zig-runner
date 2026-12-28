@@ -26,8 +26,8 @@ const docker_images = @import("docker_images.zig");
 
 /// Builders a job may have at once, the execs of them remembered, and the GPU probes waiting for
 /// their start. A job makes one builder (two with `docker buildx create` run twice).
-pub const max_builders = 8;
-pub const max_execs = 64;
+const max_builders = 8;
+const max_execs = 64;
 const max_probes = 8;
 const max_pulls = 8;
 const max_name = 128;
@@ -317,7 +317,7 @@ pub fn pullKey(buf: []u8, ref: []const u8) ?[]const u8 {
 }
 
 /// Whether `ref` is BuildKit's image, `moby/buildkit` on Docker Hub (any tag or digest).
-pub fn isBuildkitImage(ref: []const u8) bool {
+fn isBuildkitImage(ref: []const u8) bool {
     // `normalize` takes no digest: the name before it is what is checked.
     const name = ref[0 .. std.mem.indexOfScalar(u8, ref, '@') orelse ref.len];
     var buf: [400]u8 = undefined;

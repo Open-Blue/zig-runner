@@ -46,7 +46,7 @@ pub const Space = struct {
     fs_type: u64,
 
     /// How full it is, as `df` has it for a process that is not root: in percent, rounded up.
-    pub fn fullPct(s: Space) u64 {
+    fn fullPct(s: Space) u64 {
         if (s.total == 0) return 100;
         const used = s.total -| s.available;
         return (used *| 100 + s.total - 1) / s.total;
@@ -56,7 +56,7 @@ pub const Space = struct {
 pub const overlayfs_magic: u64 = 0x794c7630;
 
 /// `struct statfs`, on the 64-bit machines the runner has.
-pub const Statfs = extern struct {
+const Statfs = extern struct {
     type: i64,
     bsize: i64,
     blocks: u64,
@@ -106,7 +106,7 @@ pub fn noRoom(arena: Allocator, path: []const u8, e: anyerror) []const u8 {
 }
 
 /// `noRoom` with the filesystem's numbers given: a test's, or what `space` read.
-pub fn noRoomOf(arena: Allocator, path: []const u8, e: anyerror, sp: ?Space) ![]const u8 {
+fn noRoomOf(arena: Allocator, path: []const u8, e: anyerror, sp: ?Space) ![]const u8 {
     const what = if (e == error.DiskQuota) "the disk quota is used up" else "no space left";
     const fs: []const u8 = if (mountOf(arena, path)) |m|
         try std.fmt.allocPrint(arena, "{s} ({s}, mounted at {s})", .{ m.source, m.fstype, m.point })

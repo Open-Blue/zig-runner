@@ -478,7 +478,7 @@ fn isInstanceServer(job: job_mod.Job, server: []const u8) bool {
 /// other server, under `@<server>` (its whole URL, scheme included, as one escaped segment: `http`
 /// and `https` of one host, and two servers' `o/r@v1`, are two trees) with the ref as one directory
 /// name (its `/` escaped, so that no mount is inside another, as `o/r@a/b` would be in `o/r@a`).
-pub fn mountFor(arena: Allocator, job: job_mod.Job, from: job_mod.Resolved) ![]const u8 {
+fn mountFor(arena: Allocator, job: job_mod.Job, from: job_mod.Resolved) ![]const u8 {
     const default = std.mem.trimEnd(u8, if (job.github.actions_url.len > 0) job.github.actions_url else job.github.server_url, "/");
     if (std.mem.eql(u8, from.server, default))
         return std.fmt.allocPrint(arena, "/github/_actions/{s}/{s}", .{ from.repository, from.ref });

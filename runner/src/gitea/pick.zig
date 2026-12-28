@@ -187,7 +187,7 @@ pub fn jobsPath(arena: Allocator, scope: []const u8, labels: []const []const u8)
 
 /// The jobs of a `runners/jobs` answer that wait (not those running), oldest first: the order
 /// the instance hands them out in.
-pub fn parseWaiting(arena: Allocator, text: []const u8) error{ BadResponse, OutOfMemory }![]Waiting {
+fn parseWaiting(arena: Allocator, text: []const u8) error{ BadResponse, OutOfMemory }![]Waiting {
     const Wire = struct {
         id: i64 = 0,
         handle: []const u8 = "",

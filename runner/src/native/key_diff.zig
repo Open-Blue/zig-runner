@@ -22,11 +22,11 @@ const Sha256 = @import("../sha256.zig").Sha256;
 
 pub const Component = struct { name: []const u8, value: []const u8 };
 
-pub const max_components = 256;
+const max_components = 256;
 pub const max_bytes = 32 * 1024;
 
 /// A step's index entry that nothing has refreshed for this long is removed (`sweep`).
-pub const index_days = 30;
+const index_days = 30;
 
 /// The component of a key that is the layer below it. When it is the only one that differs, the
 /// cause is in an earlier step (`firstChange`).
@@ -363,7 +363,7 @@ fn componentsOf(arena: Allocator, io: std.Io, root: []const u8, key: []const u8)
 }
 
 /// The two keys' components side by side, a `!` before those that differ.
-pub fn diffTable(
+fn diffTable(
     w: *std.Io.Writer,
     a_key: []const u8,
     b_key: []const u8,

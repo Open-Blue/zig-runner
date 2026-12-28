@@ -47,7 +47,7 @@ pub const std_options: std.Options = .{ .logFn = logfmt.logFn, .allow_stack_trac
 /// How many frames of each allocation's stack the heap keeps in a ReleaseSafe build, so that a leak
 /// reported at exit says where it was allocated (`RUNNER_ALLOC_TRACE_FRAMES`, 0 for none). Zig's own
 /// `SafeAllocator` keeps 7 in Debug and none in ReleaseSafe.
-pub const alloc_trace_frames = 8;
+const alloc_trace_frames = 8;
 const alloc_trace_frames_max = 32;
 
 /// `RUNNER_ALLOC_TRACE_FRAMES`: read before anything is allocated, so not by `Config`. A value that

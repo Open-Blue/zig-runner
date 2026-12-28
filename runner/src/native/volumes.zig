@@ -185,7 +185,7 @@ pub fn open(
 /// `open`, where a shared lock waits for an exclusive one (the tool cache's walk at the end of a
 /// job, `Plan.idleToolCache`, an eviction's moment) as `wait` says: polled, so the job's cancel is
 /// seen, and `error.VolumeBusy` past its time. A `locked` volume waits as it always did.
-pub fn openWaiting(
+fn openWaiting(
     arena: Allocator,
     io: std.Io,
     store: []const u8,
@@ -316,7 +316,7 @@ pub fn component(arena: Allocator, part: []const u8) ![]const u8 {
 
 /// The part of a key under a scope that holds the job containers' named volumes: no cache volume
 /// is called so (`set_up.package_cache_dirs`, `zig-local`, `zig-builtin`).
-pub const named_part = "named";
+const named_part = "named";
 
 /// The key of a job container's named volume `name` (`volumes: - name:/path`):
 /// `<owner>/<repository>/<scope>/named/<name>`. Docker's volumes are the host's, one namespace for
@@ -332,7 +332,7 @@ pub fn namedKey(arena: Allocator, repository: []const u8, scope: []const u8, nam
     return arena.dupe([]const u8, &.{ repo_owner, parts.rest(), scope, named_part, name });
 }
 
-pub const build_cache_part = "buildkit";
+const build_cache_part = "buildkit";
 
 /// The key of a Dockerfile RUN's cache mount `id` (`--mount=type=cache,id=...`):
 /// `<owner>/<repository>/<scope>/buildkit/<id>`. BuildKit's caches are the builder's, one
@@ -510,7 +510,7 @@ fn stampWith(io: std.Io, fd: linux.fd_t, left: ?tool_trees.Left, held: bool, coa
 
 /// What an open tells its caller of the lock file's mtime before anything else can change it from
 /// this process: as it was found (`left`) and as this open set it (`stamp`).
-pub const Stamped = struct {
+const Stamped = struct {
     call: *const fn (*Stamped, dir: []const u8, left: ?tool_trees.Left, stamp: ?tool_trees.Left) void,
 };
 
@@ -835,7 +835,7 @@ pub const ZigLocal = struct {
 
     /// The generations older than `current` that no job holds, each lock taken exclusively so
     /// that none is held while the roll runs: the ones it may remove.
-    pub const Unheld = struct {
+    const Unheld = struct {
         dir: []const u8,
         gens: std.ArrayList(u64) = .empty,
         locks: std.ArrayList(std.Io.File) = .empty,
@@ -1045,7 +1045,7 @@ pub fn plan(
 /// How many jobs of one repository, scope and step user keep cargo target directories at once:
 /// each holds a slot of its own (`cargoSlot`), so no job's `target/` changes under it, and a
 /// matrix's jobs each find one their kind left. A job past them builds in its own workspace.
-pub const cargo_slots = 4;
+const cargo_slots = 4;
 
 fn usesCargo(used: [set_up.package_cache_dirs.len]bool) bool {
     for (set_up.package_cache_dirs, used) |d, u|

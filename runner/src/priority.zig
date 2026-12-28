@@ -105,7 +105,7 @@ pub fn fromEnv(value: []const u8, cfg: Config, trusted: bool) ?Level {
 }
 
 /// What a rule matches on: the facts GitHub wrote into the job, not the workflow's own claims.
-pub const Facts = struct {
+const Facts = struct {
     repository: []const u8 = "",
     workflow_ref: []const u8 = "",
     event: []const u8 = "",

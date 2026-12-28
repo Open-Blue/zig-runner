@@ -66,6 +66,10 @@ check pre-push "unsafe constructs ratchet" tags=fast,zig \
 	run='.github/scripts/unsafe-ratchet.sh' \
 	hint='more unsafe casts than the baseline: .github/scripts/unsafe-ratchet.sh shows which'
 
+check pre-push "private by default" tags=fast,zig \
+	run='.github/scripts/needless-pub.sh' \
+	hint='a pub declaration only its own file names: make it private (.github/scripts/needless-pub.sh lists them)'
+
 check pre-push "one log format" tags=fast,zig \
 	run='.github/scripts/log-format.sh' \
 	hint='a warning or error through std.log directly: use logfmt.warn(kind, ...) (.github/scripts/log-format.sh shows where)'

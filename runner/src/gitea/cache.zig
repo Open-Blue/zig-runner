@@ -74,7 +74,7 @@ pub const Limits = struct {
 };
 
 /// What a job is known by and may reach (`register`).
-pub const Registration = struct {
+const Registration = struct {
     /// Its `ACTIONS_RUNTIME_TOKEN`.
     token: []const u8,
     /// `owner/name`.

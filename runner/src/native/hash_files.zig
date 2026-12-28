@@ -52,7 +52,7 @@ const Error = glob.Fs.Error;
 
 /// GitHub's own limit for one `hashFiles()` (`_hashFileTimeoutSeconds` in actions/runner's
 /// `HashFilesFunction.cs`, which throws "couldn't finish within 120 seconds").
-pub const default_timeout_s: u32 = 120;
+const default_timeout_s: u32 = 120;
 
 /// What the runner configures (`RUNNER_NATIVE_HASHFILES_MEMORY_MB`, `RUNNER_NATIVE_HASHFILES_TIMEOUT_S`).
 pub const Settings = struct {
@@ -157,7 +157,7 @@ pub const Budget = struct {
         return b.serving;
     }
 
-    pub fn isTurn(b: *Budget, t: u64) bool {
+    fn isTurn(b: *Budget, t: u64) bool {
         b.lock();
         defer b.unlock();
         return b.serving == t;
@@ -225,7 +225,7 @@ pub const Limits = struct {
 
 /// A clock a test sets, and counts the reads of, so that what it waits for is a count and not a
 /// time that load can stretch.
-pub const TestClock = struct {
+const TestClock = struct {
     ms: std.atomic.Value(i64) = .init(0),
     reads: std.atomic.Value(u64) = .init(0),
 

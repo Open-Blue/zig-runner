@@ -19,7 +19,7 @@ const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
 
 /// The largest window a frame may declare: libzstd's default limit, 2^27, as `zstd.zig`'s.
-pub const max_window_log = 27;
+const max_window_log = 27;
 
 const Buffer = extern struct { ptr: ?*anyopaque, size: usize, pos: usize };
 

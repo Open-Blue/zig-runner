@@ -64,7 +64,7 @@ var served: u64 = 0;
 /// Tests: how many passes ran, and how many ran at once at the most.
 pub var passes: std.atomic.Value(u32) = .init(0);
 var active: std.atomic.Value(u32) = .init(0);
-pub var most_active: std.atomic.Value(u32) = .init(0);
+var most_active: std.atomic.Value(u32) = .init(0);
 /// Tests of a whole job: whether its end waits for the thread, so that what the store holds is as
 /// when the end collected itself. The stress test turns it off to run the thread as it runs.
 pub var test_wait = true;

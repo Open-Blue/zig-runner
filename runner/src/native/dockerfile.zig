@@ -52,7 +52,7 @@ const View = layer_view.View;
 pub const Kind = enum { from, run, copy, add, env, workdir, entrypoint, cmd, arg, user, label, shell, ignored };
 
 /// A heredoc's body, as `RUN <<EOF` and `COPY <<EOF /file` carry one.
-pub const Heredoc = struct {
+const Heredoc = struct {
     /// The delimiter, which is also the file's name when it is a `COPY`'s source.
     name: []const u8,
     /// The lines between, each with its newline, with a `<<-` heredoc's leading tabs removed.
@@ -61,7 +61,7 @@ pub const Heredoc = struct {
     expand: bool,
 };
 
-pub const Instruction = struct {
+const Instruction = struct {
     kind: Kind,
     /// The text after the instruction's word, continuations joined.
     text: []const u8,
@@ -399,7 +399,7 @@ fn scanHeredocs(arena: Allocator, text: []const u8) !struct { found: []const Mar
 
 /// Docker's substitution in `text` from `vars` (later entries win): `$NAME`, `${NAME}`,
 /// `${NAME:-word}` and `${NAME:+word}`, and `\$` for a literal dollar. An unset name is empty.
-pub fn substitute(arena: Allocator, text: []const u8, vars: []const Var) ![]const u8 {
+fn substitute(arena: Allocator, text: []const u8, vars: []const Var) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < text.len) {
@@ -565,7 +565,7 @@ pub const CacheMount = struct {
 /// one. Its id and options are in the RUN's key, as written in the instruction; its value never
 /// is, nor in the RUN's layer, so a RUN given another value is the same layer, as in BuildKit's
 /// cache. Who fetches it, and how, is the runner's (`Secrets`, `docker_action.BuildRunner`).
-pub const SecretMount = struct {
+const SecretMount = struct {
     id: []const u8,
     /// Absolute; "" for a secret given only as `env`.
     target: []const u8,
@@ -678,7 +678,7 @@ pub const Plan = struct {
     final: u32,
 };
 
-pub const Planned = union(enum) { ok: Plan, refused: Refusal };
+const Planned = union(enum) { ok: Plan, refused: Refusal };
 
 /// An image the build starts from or copies from.
 pub const BaseImage = struct {
@@ -690,7 +690,7 @@ pub const BaseImage = struct {
     /// job's Docker API built); empty for `config.rootfs` alone.
     layers: []const []const u8 = &.{},
 
-    pub fn layersOf(i: BaseImage, arena: Allocator) ![]const []const u8 {
+    fn layersOf(i: BaseImage, arena: Allocator) ![]const []const u8 {
         if (i.layers.len > 0) return i.layers;
         const one = try arena.alloc([]const u8, 1);
         one[0] = i.config.rootfs;
@@ -1636,7 +1636,7 @@ pub const Runner = struct {
 
 /// What `build` reads from: the context's files, and how overlay marks an opaque directory in
 /// the layers it looks into (`View`).
-pub const Sources = struct {
+const Sources = struct {
     /// The build context; null for a build that copies nothing from one.
     context: ?*View,
     opaque_xattr: [:0]const u8,

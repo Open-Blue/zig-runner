@@ -143,7 +143,7 @@ const kind_max = 32;
 /// starts with `kind=` is the pairs already; any other is `kind=<its leading word> msg=<the rest>`
 /// when it starts with a short `word:` ("native: cannot remove /x" is `kind=native msg="cannot
 /// remove /x"`), and `kind=log msg=<all of it>` otherwise.
-pub fn compose(w: *std.Io.Writer, level: Level, message: []const u8) std.Io.Writer.Error!void {
+fn compose(w: *std.Io.Writer, level: Level, message: []const u8) std.Io.Writer.Error!void {
     try w.print("{s}: ", .{level.text()});
     if (std.mem.startsWith(u8, message, "kind=")) {
         try w.writeAll(message);

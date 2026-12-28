@@ -146,7 +146,7 @@ pub const Rule = struct {
     name: ?[]const u8 = null,
 };
 
-pub const Rules = struct {
+const Rules = struct {
     rules: []const Rule,
     /// Each command once: rules with the same command share its state, so it is never run twice
     /// at once whichever rule asks.
@@ -156,7 +156,7 @@ pub const Rules = struct {
 };
 
 /// The name that pauses every rule.
-pub const pause_all = "all";
+const pause_all = "all";
 
 /// Why `name` cannot be a rule's name (a file's name in the pause directory), or null.
 fn badName(name: []const u8) ?[]const u8 {
@@ -171,11 +171,11 @@ fn badName(name: []const u8) ?[]const u8 {
 }
 
 /// Why the rules did not parse: the line, and what is wrong with it.
-pub const RuleError = struct { line: usize = 0, why: []const u8 = "" };
+const RuleError = struct { line: usize = 0, why: []const u8 = "" };
 
 /// The rules in `text` (see the file's comment), or `error.InvalidRules` with the first fault in
 /// `why`: a scaler that would silently drop a rule would leave its machine off.
-pub fn parseRules(arena: Allocator, text: []const u8, why: *RuleError) error{ InvalidRules, OutOfMemory }!Rules {
+fn parseRules(arena: Allocator, text: []const u8, why: *RuleError) error{ InvalidRules, OutOfMemory }!Rules {
     var rules: std.ArrayList(Rule) = .empty;
     var commands: std.ArrayList([]const u8) = .empty;
     var names: std.ArrayList(?[]const u8) = .empty;
@@ -283,7 +283,7 @@ pub const Queue = struct { jobs: []const Job, calls: u32 };
 /// The repository's queued jobs: its `queued` runs and then its `in_progress` ones (2 calls), and
 /// the jobs of up to `max_runs` of them (a call each). A spent rate limit is `error.RateLimited`, a
 /// refusal `error.GithubRejected`, both with GitHub's answer in `refusal`.
-pub fn queuedJobs(
+fn queuedJobs(
     arena: Allocator,
     io: std.Io,
     cfg: *const Config,
@@ -394,7 +394,7 @@ pub const Command = struct {
 };
 
 /// The waits after failures in a row: 30 s, then doubling, up to 10 minutes.
-pub fn backoffMs(failures: u32) i64 {
+fn backoffMs(failures: u32) i64 {
     if (failures == 0) return 0;
     const shift: u6 = std.math.cast(u6, @min(failures - 1, 10)) orelse 10;
     return @min(@as(i64, 30 * std.time.ms_per_s) << shift, 10 * std.time.ms_per_min);
@@ -404,7 +404,7 @@ pub fn backoffMs(failures: u32) i64 {
 /// (`Shell`, `DryRun` or a test's): a type with `launch(*Launcher, *Command) void`, which returns at
 /// once and says the command's end by `Command.outcome`, then `Command.done`, and perhaps
 /// `stop(*Launcher, []Command) void`, which ends the commands still running when the scaler stops.
-pub fn Scaler(comptime Launcher: type) type {
+fn Scaler(comptime Launcher: type) type {
     return struct {
         const Self = @This();
         io: std.Io,
@@ -539,7 +539,7 @@ pub fn Scaler(comptime Launcher: type) type {
         }
 
         /// The file in the pause directory that pauses `cmd` (`all`, or its name), or null.
-        pub fn pausedBy(s: *Self, cmd: *const Command) ?[]const u8 {
+        fn pausedBy(s: *Self, cmd: *const Command) ?[]const u8 {
             if (s.pauseFile(pause_all)) |f| return f;
             if (cmd.name) |n| if (s.pauseFile(n)) |f| return f;
             return null;

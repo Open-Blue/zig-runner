@@ -299,7 +299,7 @@ test "a runner signs in at the legacy authorization URL when GitHub sends one, a
 }
 
 /// What `files` writes into `.runner` and `.credentials`.
-pub const Registered = struct {
+const Registered = struct {
     id: u64,
     name: []const u8,
     group_id: u64,

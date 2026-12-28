@@ -76,7 +76,7 @@ pub const Server = struct {
     }
 
     /// Answers from `routes` from now on; the slice must outlive the server.
-    pub fn setRoutes(s: *Server, routes: *const []const Route) void {
+    fn setRoutes(s: *Server, routes: *const []const Route) void {
         s.moved.store(routes, .release);
     }
 
@@ -242,7 +242,7 @@ pub fn digestOf(a: Allocator, bytes: []const u8) ![]const u8 {
 }
 
 /// The digest of a layer once decompressed (its diff id).
-pub fn diffIdOf(a: Allocator, blob: []const u8) ![]const u8 {
+fn diffIdOf(a: Allocator, blob: []const u8) ![]const u8 {
     var in: Io.Reader = .fixed(blob);
     var out: Io.Writer.Allocating = .init(a);
     if (std.mem.startsWith(u8, blob, "\x1f\x8b")) {
@@ -260,7 +260,7 @@ pub fn diffIdOf(a: Allocator, blob: []const u8) ![]const u8 {
 /// An image of `layers` (blobs as stored) with `env`, as routes for repository `repo` under tag
 /// `tag`: an index (with an attestation, for every platform the pull may ask for) pointing at
 /// one manifest. `redirect_first` sends the first layer's blob through the CDN redirect.
-pub const TestImage = struct {
+const TestImage = struct {
     routes: []const Route,
     /// The index's digest (what the tag resolves to) and the manifest's (the image's key).
     index: []const u8,

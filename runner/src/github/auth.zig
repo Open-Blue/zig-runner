@@ -159,7 +159,7 @@ pub fn fetchAccessToken(
     return parseTokenResponse(arena, result.body);
 }
 
-pub fn parseTokenResponse(arena: Allocator, body: []const u8) Error![]const u8 {
+fn parseTokenResponse(arena: Allocator, body: []const u8) Error![]const u8 {
     const R = struct { access_token: []const u8 };
     const r = std.json.parseFromSliceLeaky(
         R,
@@ -218,7 +218,7 @@ test "parse credentials and build a verifiable JWT" {
 
 /// The test key (app.zig's `test_pkcs1`) as `.credentials_rsaparams` holds it: .NET pads `d` to
 /// the modulus's length and the CRT values to half of it.
-pub const test_rsaparams =
+const test_rsaparams =
     \\{"d":"KDBiGyFKHstBk8AjzsHaYbo5XugxgXpVgPNEg8+cKUKoiany2dEstoMP+dMY2StYkV41NGD0ywYabS7QF3YNp/5n206zRYxN5H+ch8oMeGg4IzarL28adWbO6dSM6vCSnuBsJEQ/c1DdLvlOw2aEkgAkcBk43TIOfBMHWjI8x85AOGRW4+vKKoDFeKUsCga/sbZb4Mn0ueEy9//dq8yS4PTLuvdD+B54soESoM2/cc6H4TSLC7fwp8Z4cTTa4WVtND4xMypC9zuL3X+t3SPM6xGBjoebDdpmNJDkZcrjrbNg2qDVuagixosoBZNbAWzSB57mq71sc3DeqXBILePf4Q==",
     \\"dp":"wNgw2RkRDSbZIztb7HsjpC4ZN+C97O/kbB25nQgrTpTCZCttbEqvnXVMtnp8egHXlRrS9rdUlPlQAemivb9aL+7PmWTBnrDks8YiXjzKoCPaZXwdCI0AeewlaL6uPv22hm4Fd21xFIcnOqzlGUIIyBIIG4rA+0GK6RCju4ADe0E=",
     \\"dq":"Mynj640Av+gASgicWwR5QIjirLaKMFKtsDWkMMuJZ891T9e74F0RdFtwAOGabLF92792QRtZienEPsEIdCyTq1qcEUrjW23Z2H45/6XmzEpCmAM2X/VoJLTNZ1t5lNVigl0ogXM/173NTxI9WT4qsZZUZv2mfVUnYxIx2yHRvyE=",

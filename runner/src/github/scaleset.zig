@@ -523,7 +523,7 @@ fn parse(comptime T: type, arena: Allocator, text: []const u8) !T {
 
 /// When the JWT `token` expires (its `exp`, Unix seconds); null when it has none or is not a JWT.
 /// Not verified: the service that issued it checks it, and this only decides when to fetch another.
-pub fn jwtExpiry(arena: Allocator, token: []const u8) ?i64 {
+fn jwtExpiry(arena: Allocator, token: []const u8) ?i64 {
     var parts = std.mem.splitScalar(u8, token, '.');
     _ = parts.next() orelse return null;
     const payload = std.mem.trimEnd(u8, parts.next() orelse return null, "=");

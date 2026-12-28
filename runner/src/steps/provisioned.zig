@@ -58,7 +58,7 @@ pub const Variant = enum {
     }
 };
 
-pub const fingerprint_len = 12;
+const fingerprint_len = 12;
 
 /// The script and the image it runs on, hashed: `sha256(default_image ++ "\n" ++ script)`, 12 hex
 /// digits. Not the installed packages' fingerprint (`set_up.package_fingerprint_script`), which

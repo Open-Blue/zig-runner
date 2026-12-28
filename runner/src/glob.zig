@@ -488,7 +488,7 @@ fn splitPath(arena: Allocator, path: []const u8) Allocator.Error![]const []const
 // --- patterns ---
 
 /// What a pattern matches a path as (@actions/glob's MatchKind).
-pub const MatchKind = struct {
+const MatchKind = struct {
     pub const none: u2 = 0;
     pub const directory: u2 = 1;
     pub const file: u2 = 2;
@@ -575,7 +575,7 @@ pub const Pattern = struct {
     }
 
     /// Whether this pattern may match something below `item` (`Pattern.partialMatch`).
-    pub fn partialMatch(p: Pattern, arena: Allocator, item_in: []const u8) Allocator.Error!bool {
+    fn partialMatch(p: Pattern, arena: Allocator, item_in: []const u8) Allocator.Error!bool {
         const item = trimTrailing(try normalize(arena, item_in));
         if (std.mem.eql(u8, dirname(item), item)) return std.mem.eql(u8, item, "/");
         return matchOne(arena, try splitPath(arena, item), p.parts, true);
@@ -796,7 +796,7 @@ pub fn walk(
 }
 
 /// `walk`, failing when it would visit more than `limit` files and directories.
-pub fn walkLimited(
+fn walkLimited(
     arena: Allocator,
     fs: Fs,
     patterns_in: []const Pattern,

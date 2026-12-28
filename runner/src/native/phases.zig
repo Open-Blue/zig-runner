@@ -18,7 +18,7 @@ const Allocator = std.mem.Allocator;
 /// act at an exact point of a job's life: the cancel-point sweep in Backend.zig. The tests of one
 /// process run one at a time, so one test at a time sets it.
 pub var test_hook: if (builtin.is_test) ?Hook else void = if (builtin.is_test) null else {};
-pub const Hook = struct { ctx: *anyopaque, ended: *const fn (ctx: *anyopaque, p: Phase) void };
+const Hook = struct { ctx: *anyopaque, ended: *const fn (ctx: *anyopaque, p: Phase) void };
 
 pub const Phase = enum {
     // The job's set-up (`Backend.initWhy`, then `Backend.base`).
@@ -80,7 +80,7 @@ pub const Phase = enum {
     collect_rest,
     collect,
 
-    pub fn setUp(p: Phase) bool {
+    fn setUp(p: Phase) bool {
         return @backingInt(p) <= @backingInt(Phase.base);
     }
 };

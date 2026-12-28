@@ -142,7 +142,7 @@ pub const Summary = struct {
     }
 };
 
-pub fn summarize(lines: []const Line) Summary {
+fn summarize(lines: []const Line) Summary {
     var s: Summary = .{ .failures = 0, .accepted = 0, .code = @backingInt(Exit.done) };
     for (lines) |l| switch (l.verdict) {
         .fail => s.failures += 1,
@@ -219,7 +219,7 @@ fn kernelRelease() []const u8 {
 }
 
 /// Native steps need idmapped mounts of overlay's layers (Linux 5.19).
-pub fn kernelVerdict(release: []const u8) Verdict {
+fn kernelVerdict(release: []const u8) Verdict {
     var parts = std.mem.splitScalar(u8, release, '.');
     const major = std.fmt.parseInt(u32, parts.next() orelse "", 10) catch return .fail;
     const minor_text = parts.next() orelse "0";
@@ -421,7 +421,7 @@ fn tmpBase(environ: *const std.process.Environ.Map) []const u8 {
 /// and removed after, however it went: over the host's /usr, or (`pull`) in the default image
 /// pulled into that store. On a root runner it takes no slot and has no network of its own
 /// (`Backend.Config.network`), so it turns on no forwarding and makes no nftables rule.
-pub fn sandboxLine(
+fn sandboxLine(
     arena: Allocator,
     io: std.Io,
     gpa: Allocator,

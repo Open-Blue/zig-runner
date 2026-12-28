@@ -83,6 +83,11 @@ pre-push-checks:
       run: |-
         "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'unsafe constructs ratchet'
       fail_text: "more unsafe casts than the baseline: .github/scripts/unsafe-ratchet.sh shows which"
+    - name: "private by default"
+      tags: [fast, zig]
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'private by default'
+      fail_text: "a pub declaration only its own file names: make it private (.github/scripts/needless-pub.sh lists them)"
     - name: "one log format"
       tags: [fast, zig]
       run: |-

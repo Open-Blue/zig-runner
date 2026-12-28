@@ -504,7 +504,7 @@ const Into = union(enum) {
 
 const Copied = struct { entries: u64 = 0, bytes: u64 = 0 };
 
-pub const FetchError = error{ Transfer, TooLarge } || h2.Error;
+const FetchError = error{ Transfer, TooLarge } || h2.Error;
 
 /// The directory `dir_name` of the session's, as the CLI sends it (fsutil's DiffCopy, the runner
 /// receiving): every entry's stat first, then each regular file's content asked for by its index,
@@ -722,7 +722,7 @@ const TarWriter = struct {
 
 /// `.dockerignore`'s patterns as BuildKit's `dockerignore.ReadAll` gives them to fsutil: comment
 /// lines dropped, each pattern trimmed and cleaned, a leading `/` dropped, `!` kept.
-pub fn ignorePatterns(a: Allocator, text: []const u8) ![]const []const u8 {
+fn ignorePatterns(a: Allocator, text: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
@@ -1182,7 +1182,7 @@ fn listWorkers(c: *Call) !void {
 
 /// The BuildKit version the CLI is told: the one whose API buildx's docker driver was captured
 /// against (docs/docker-api.md), what the gates on it (build-push-action's) are about.
-pub const buildkit_version = "v0.26.2";
+const buildkit_version = "v0.26.2";
 
 fn info(c: *Call) !void {
     _ = try c.request();

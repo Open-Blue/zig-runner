@@ -9,14 +9,14 @@ const Allocator = std.mem.Allocator;
 
 pub const KeyValue = struct { name: []const u8, value: []const u8 };
 
-pub const InputDef = struct {
+const InputDef = struct {
     name: []const u8,
     /// May contain expressions (`${{ github.token }}` is common).
     default: ?[]const u8 = null,
     required: bool = false,
 };
 
-pub const OutputDef = struct { name: []const u8, value: []const u8 };
+const OutputDef = struct { name: []const u8, value: []const u8 };
 
 /// One step of a composite action.
 pub const Step = struct {
