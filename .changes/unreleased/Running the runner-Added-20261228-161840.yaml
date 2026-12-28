@@ -1,0 +1,6 @@
+component: Running the runner
+kind: Added
+body: 'Job hooks: `ACTIONS_RUNNER_HOOK_JOB_STARTED` and `_COMPLETED` run an operator''s script around every job, in its sandbox and not on the host as GitHub does'
+time: 2026-12-28T16:18:40.223876-05:00
+custom:
+    PR: ""

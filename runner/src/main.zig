@@ -298,6 +298,17 @@ pub fn main(process_init: std.process.Init) !u8 {
         };
     }
 
+    // `--check` says it on a line of its own (`check.zig`).
+    if (!cfg.check) for (std.enums.values(job_steps.hooks.Which)) |which| {
+        const path = cfg.hooks.of(which);
+        if (path.len == 0) continue;
+        const why = try job_steps.hooks.refusal(arena, io, path) orelse continue;
+        try logfmt.line(err, .err, "config", "setting={s} path={f} why={f}", .{
+            which.setting(), logfmt.q(path), logfmt.q(why),
+        });
+        return @backingInt(Exit.config);
+    };
+
     // Where logs and run state go: DATABASE_URL / PG* when set, else stdout only.
     const pg_cfg = cfg.pgConfig(arena, init.environ_map) catch |e| {
         try logfmt.line(err, .err, "config", "setting=database err={t}", .{e});

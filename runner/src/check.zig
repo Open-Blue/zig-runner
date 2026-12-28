@@ -97,12 +97,29 @@ pub fn run(
     try w.line(sandbox);
     try w.line(try apparmorLine(arena, io, root, sandbox.verdict, native.self_exe));
     try w.line(try servicesLine(arena, native, root));
+    if (cfg.hooks.any()) try w.line(try hooksLine(arena, io, cfg.hooks));
     if (cfg.check_pull) try w.line(try sandboxLine(arena, io, gpa, native, tmpBase(environ), true));
     // Pulled now, the default image needs no line of its own.
     if (!cfg.check_pull or native.rootfs.len > 0) try w.line(try rootfsLine(arena, io, cfg, native.rootfs));
     const s = summarize(lines.items);
     try s.write(out);
     return s.code;
+}
+
+/// The operator's job hooks: the scripts can be read, as the runner's start wants them.
+fn hooksLine(arena: Allocator, io: std.Io, paths: job_steps.hooks.Paths) !Line {
+    var said: std.ArrayList(u8) = .empty;
+    var verdict: Verdict = .ok;
+    for (std.enums.values(job_steps.hooks.Which)) |which| {
+        const path = paths.of(which);
+        if (path.len == 0) continue;
+        const why = try job_steps.hooks.refusal(arena, io, path);
+        if (why != null) verdict = .fail;
+        try said.print(arena, "{s}{s}={s}: {s}", .{
+            if (said.items.len > 0) "; " else "", which.setting(), path, why orelse "readable, run in each job's sandbox",
+        });
+    }
+    return .{ .verdict = verdict, .name = "job-hooks", .detail = said.items };
 }
 
 /// The lines as they are found: written at once (a sandbox or a pull takes a while), and kept
@@ -185,6 +202,22 @@ fn credentialsLine(arena: Allocator, io: std.Io, settings_file: ?[]const u8, app
     ) };
     return if (files == 0) .{ .verdict = .skip, .name = name, .detail = "no --env-file or GH_APP_PRIVATE_KEY_FILE given" } else //
     .{ .verdict = .ok, .name = name, .detail = "no other user can read the files that hold the runner's credentials" };
+}
+
+test "a job hook the runner cannot use fails the check, naming its setting" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    const t = std.testing;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "hook.sh", .data = "" });
+    const path = try tmp.dir.realPathFileAlloc(io, "hook.sh", arena);
+    try t.expectEqual(Verdict.ok, (try hooksLine(arena, io, .{ .started = path })).verdict);
+    const bad = try hooksLine(arena, io, .{ .started = path, .completed = "relative.sh" });
+    try t.expectEqual(Verdict.fail, bad.verdict);
+    try t.expect(std.mem.indexOf(u8, bad.detail, "ACTIONS_RUNNER_HOOK_JOB_COMPLETED=relative.sh: not an absolute path") != null);
 }
 
 test "a credential file others can read is a warning that leaves the check ready" {

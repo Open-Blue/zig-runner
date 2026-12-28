@@ -540,7 +540,10 @@ flowchart LR
 ```
 
 Log step 0 is "Set up job" and steps 1 to n are the job's own. Pre, post, "Initialize containers"
-and "Stop containers" are extra log steps numbered after them.
+and "Stop containers" are extra log steps numbered after them, as are the operator's job hooks when
+they are set (`steps/hooks.zig`): "Set up runner" comes before "Initialize containers", and "Complete
+runner" after "Stop containers", also when the job ended early. A started hook that fails fails the
+job, and the containers are not started (docs/OPERATIONS.md, "Job hooks").
 
 ## 10. Running one step
 

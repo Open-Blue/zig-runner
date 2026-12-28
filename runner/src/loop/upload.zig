@@ -59,6 +59,7 @@ pub fn shownSteps(
     };
     const set_up: []const u8 = if (result.set_up_failed) "failed" else "succeeded";
     try out.append(arena, bookend(ids[0], "Set up job", 0, set_up, job_started_ms, first_started));
+    for (result.extra) |e| if (e.kind == .started_hook) try out.append(arena, extraShown(ids, e));
     for (result.extra) |e| if (e.kind == .initialize) try out.append(arena, extraShown(ids, e));
     for (result.extra) |e| if (e.kind == .pre) try out.append(arena, extraShown(ids, e));
     for (job.steps, result.steps, 1..) |step, r, n| try out.append(arena, .{
@@ -90,6 +91,7 @@ pub fn shownSteps(
     const stop_at = out.items.len;
     for (result.extra) |e| if (e.kind == .stop) try out.append(arena, extraShown(ids, e));
     const has_stop = out.items.len > stop_at;
+    for (result.extra) |e| if (e.kind == .completed_hook) try out.append(arena, extraShown(ids, e));
     try out.append(arena, completeShown(ids, complete));
 
     // GitHub's numbers (seen on every hosted job compared): in order up to the last main step. With
@@ -1193,7 +1195,7 @@ test "step numbers as GitHub gives them (cases from hosted jobs)" {
         }
     };
     const ids = [_][]const u8{ "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" };
-    const Case = struct { steps: usize, extra: []const job_steps.ExtraStep, complete_log: u32, want: []const u32 };
+    const Case = struct { steps: usize, extra: []const job_steps.ExtraStep, complete_log: u32, want: []const u32, logs: []const u32 = &.{} };
     const cases = [_]Case{
         // checkout, a run step, github-script; checkout's post: 1 2 3 4 · 8 9.
         .{ .steps = 3, .extra = &.{.{ .kind = .post, .name = "Post Run actions/checkout@v6", .log_step = 4, .outcome = .success, .started_ms = 0, .completed_ms = 0 }}, .complete_log = 5, .want = &.{ 1, 2, 3, 4, 8, 9 } },
@@ -1202,6 +1204,13 @@ test "step numbers as GitHub gives them (cases from hosted jobs)" {
             .{ .kind = .initialize, .name = "Initialize containers", .log_step = 5, .outcome = .success, .started_ms = 0, .completed_ms = 0 },
             .{ .kind = .stop, .name = "Stop containers", .log_step = 6, .outcome = .success, .started_ms = 0, .completed_ms = 0 },
         }, .complete_log = 7, .want = &.{ 1, 2, 3, 4, 5, 6, 12, 13 } },
+        // The runner's hooks around them (not seen on a hosted job): first, and after "Stop containers".
+        .{ .steps = 1, .extra = &.{
+            .{ .kind = .started_hook, .name = "Set up runner", .log_step = 2, .outcome = .success, .started_ms = 0, .completed_ms = 0 },
+            .{ .kind = .initialize, .name = "Initialize containers", .log_step = 3, .outcome = .success, .started_ms = 0, .completed_ms = 0 },
+            .{ .kind = .stop, .name = "Stop containers", .log_step = 4, .outcome = .success, .started_ms = 0, .completed_ms = 0 },
+            .{ .kind = .completed_hook, .name = "Complete runner", .log_step = 5, .outcome = .success, .started_ms = 0, .completed_ms = 0 },
+        }, .complete_log = 6, .want = &.{ 1, 2, 3, 4, 7, 8, 9 }, .logs = &.{ 0, 2, 3, 1, 4, 5, 6 } },
         // no post, no services: no gap.
         .{ .steps = 2, .extra = &.{}, .complete_log = 3, .want = &.{ 1, 2, 3, 4 } },
     };
@@ -1215,5 +1224,6 @@ test "step numbers as GitHub gives them (cases from hosted jobs)" {
         const shown = try shownSteps(arena, &ids, job, result, 0, .{ .log_step = cs.complete_log, .started_ms = 0, .completed_ms = 0 });
         try std.testing.expectEqual(cs.want.len, shown.len);
         for (shown, cs.want) |sh, n| try std.testing.expectEqual(n, sh.number);
+        if (cs.logs.len > 0) for (shown, cs.logs) |sh, n| try std.testing.expectEqual(n, sh.log_step);
     }
 }

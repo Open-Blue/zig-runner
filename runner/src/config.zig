@@ -16,6 +16,7 @@ const native_evict = @import("native/evict.zig");
 const native_cgroup = @import("native/cgroup.zig");
 const native_memory_stall = @import("native/memory_stall.zig");
 const native_publish = @import("native/publish.zig");
+const hooks = @import("steps/hooks.zig");
 
 pub const Scope = union(enum) {
     repo: struct { owner: []const u8, name: []const u8 },
@@ -191,6 +192,9 @@ pub const Config = struct {
     /// Reuse a step's result from an earlier run when its inputs are unchanged (steps that use
     /// secrets always run). A workflow can opt out with `ZIG_RUNNER_STEP_CACHE: false` in its env.
     step_cache: bool = true,
+    /// Scripts run in every job's sandbox before and after it (`ACTIONS_RUNNER_HOOK_JOB_STARTED`,
+    /// `ACTIONS_RUNNER_HOOK_JOB_COMPLETED`, `steps/hooks.zig`). Checked when the runner starts.
+    hooks: hooks.Paths = .{},
     /// Who steps run as in the default image (`RUNNER_STEP_USER`).
     step_user: StepUser = .runner,
     /// The native backend's rootfs, the default image provisioned, used instead of pulling and
@@ -806,6 +810,10 @@ pub const Config = struct {
         if (environ.get("RUNNER_IMAGE_TAG_TTL")) |v| c.image_tag_ttl_secs = try secs(v);
         if (environ.get("RUNNER_IMAGE_TAG_MAX_STALE")) |v| c.image_tag_max_stale_secs = try secs(v);
         if (environ.get("RUNNER_STEP_CACHE")) |v| c.step_cache = try boolean(v);
+        c.hooks = .{
+            .started = environ.get(hooks.Which.started.setting()) orelse "",
+            .completed = environ.get(hooks.Which.completed.setting()) orelse "",
+        };
         if (environ.get("RUNNER_STEP_USER")) |v| c.step_user = try stepUser(v);
         if (environ.get("RUNNER_BACKEND")) |v| try daggerSetting("RUNNER_BACKEND", v, "native");
         if (environ.get("RUNNER_NATIVE_ROOTFS")) |v| c.native_rootfs = v;
@@ -1925,6 +1933,19 @@ test "RUNNER_TRUSTED_REFS and RUNNER_TRUSTED_EVENTS" {
     const all = try Config.load(&env, &.{"runner"});
     try std.testing.expectEqualStrings("*", all.trusted_refs);
     try std.testing.expectEqualStrings("*", all.trusted_events);
+}
+
+test "the job hooks are read from the runner's environment, and empty is none" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("GH_TOKEN", "t");
+    try env.put("GH_SCOPE", "o/r");
+    try std.testing.expect(!(try Config.load(&env, &.{"runner"})).hooks.any());
+    try env.put("ACTIONS_RUNNER_HOOK_JOB_STARTED", "/etc/hooks/started.sh");
+    try env.put("ACTIONS_RUNNER_HOOK_JOB_COMPLETED", "");
+    const c = try Config.load(&env, &.{"runner"});
+    try std.testing.expectEqualStrings("/etc/hooks/started.sh", c.hooks.of(.started));
+    try std.testing.expectEqualStrings("", c.hooks.of(.completed));
 }
 
 test "RUNNER_REFUSE_FORKS: off unless set, and a value that is not a boolean is refused" {

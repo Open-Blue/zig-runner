@@ -984,6 +984,45 @@ test "native services see a step's connections from the job's address, by name a
     if (has_ipv6) try Backend.expectLines(r.text, &.{try std.fmt.allocPrint(arena, "ipv6 {s}", .{want})});
 }
 
+test "native services start after the started hook, and not at all when it fails; the completed hook is last, a failed service or not" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    const steps = @import("../steps.zig");
+    const Kind = steps.ExtraKind;
+    const Case = struct { hook: []const u8, options: []const u8 = "", want: []const Kind };
+    for ([_]Case{
+        .{ .hook = "true\n", .want = &.{ .started_hook, .initialize, .stop, .completed_hook } },
+        .{ .hook = "false\n", .want = &.{ .started_hook, .completed_hook } },
+        .{ .hook = "true\n", .options = "--health-cmd false --health-interval 1s --health-retries 1", .want = &.{ .started_hook, .initialize, .completed_hook } },
+    }, 0..) |c, n| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var cfg = try servicesConfig(arena, &tmp);
+        try fixtureImage(arena, &tmp, &cfg, "fixture+idle:1", &.{ "sleep", "600" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "hook.sh", .data = c.hook });
+        try tmp.dir.writeFile(io, .{ .sub_path = "end.sh", .data = "true\n" });
+        var job = testJob(&.{testStep("true")});
+        job.services = &.{.{ .name = "idle", .image = .{ .lit = "fixture/idle:1" }, .options = .{ .lit = c.options } }};
+        var w: std.Io.Writer.Allocating = .init(arena);
+        var log: @import("../sink.zig").LogSink = .{ .stdout = .{ .writer = &w.writer } };
+        const res = try steps.run(arena, io, .{
+            .native = cfg,
+            .gpa = std.testing.allocator,
+            .hooks = .{
+                .started = try tmp.dir.realPathFileAlloc(io, "hook.sh", arena),
+                .completed = try tmp.dir.realPathFileAlloc(io, "end.sh", arena),
+            },
+        }, job, &log);
+        errdefer std.debug.print("{s}\n", .{w.written()});
+        try std.testing.expectEqual(n == 0, res.succeeded);
+        try std.testing.expectEqual(c.want.len, res.extra.len);
+        for (c.want, res.extra) |kind, e| try std.testing.expectEqual(kind, e.kind);
+        try std.testing.expectEqual(steps.Outcome.success, res.extra[res.extra.len - 1].outcome);
+    }
+}
+
 test "native services from a Gitea task: by name and on localhost, the task's own cmd, health check and teardown" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();

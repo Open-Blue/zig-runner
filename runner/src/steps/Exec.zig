@@ -91,6 +91,10 @@ actions: std.StringHashMapUnmanaged(LoadResult) = .empty,
 posts: std.ArrayList(Post) = .empty,
 /// A `pre` or `post` script failed: the job fails, whatever its steps' results.
 hook_failed: bool = false,
+/// The operator's job hooks (`steps/hooks.zig`).
+hooks: @import("hooks.zig").Paths = .{},
+/// The job's containers were started ("Initialize containers"), so "Stop containers" follows.
+containers: bool = false,
 /// Unchanged steps may be reused across runs (see `Options.step_cache`).
 step_cache: bool,
 /// What a minute of `timeout-minutes` is, in ms; the tests make it shorter.
@@ -309,7 +313,7 @@ pub fn resolveRunStep(
             return error.RunnerFailed
     else
         null;
-    resolved.run.script_mounted = script_secret != null;
+    resolved.run.script_mounted = script_secret != null or resolved.run.hook;
     resolved.run.forge = x.job.github.forge;
     // Its working directory too, the step's own or `defaults.run`'s (#102); registered below,
     // once its alias, after every secret variable's, is known.
@@ -352,7 +356,9 @@ pub fn resolveRunStep(
     // run's; every step after it then runs too. One that can get OIDC tokens may publish or
     // deploy without any secret (npm's trusted publishing, cloud logins), so it runs too.
     if (x.step_cache) {
-        const reason: ?[]const u8 = if (uses_secrets)
+        const reason: ?[]const u8 = if (resolved.run.hook)
+            "it is the runner's job hook"
+        else if (uses_secrets)
             "it uses secrets"
         else if (oidc != null)
             "it can request OIDC tokens (id-token: write)"

@@ -300,6 +300,9 @@ pub const Spec = struct {
         keep: bool = false,
         /// A container's file (`Container.owner`) owned by the step's user rather than root.
         own: bool = false,
+        /// With `keep` false: bound read-only, for a script the step's processes must not change
+        /// (a job hook's, `steps/hooks.zig`).
+        read_only: bool = false,
         /// A build's `RUN --mount=type=secret` (`docker_action.GivenSecrets`): `contents` is the
         /// value in base64 (a secret is any bytes, the spec JSON), written to the step's tmpfs
         /// owned by `uid`:`gid` with `mode`, and bound read-only, nosuid, nodev and noexec in the
@@ -1637,6 +1640,8 @@ fn enterFiles(arena: Allocator, root: linux.fd_t, files: []const Spec.File) void
         const at = createIn(arena, root, f.path, f.mode, false);
         defer _ = linux.close(at);
         const tree = checked("bind a secret file for the step", openTree(held, name, 0));
+        // Before it is in place: `/proc` is the job's here, so no remount by descriptor (`remountWith`).
+        if (f.read_only) treeReadOnly(arena, tree, f.path, true);
         moveTree(arena, tree, at, f.path);
         _ = linux.close(tree);
     }
@@ -1664,8 +1669,14 @@ fn cloneBind(arena: Allocator, bd: Spec.Bind) linux.fd_t {
     if (bd.volume or bd.host_path or bd.tree or bd.optional or !bd.read_only)
         fatal(about(arena, "bind in a sandbox that runs already", bd.at), @as(u32, 95));
     const tree = checked(about(arena, "clone the mount of", bd.host), openTree(linux.AT.FDCWD, z(arena, bd.host), 0));
-    var attr: MountAttr = .{ .set = 0x1 | (if (bd.nosuid) @as(u64, 0x2 | 0x4) else 0) };
-    check(about(arena, "make read-only", bd.host), linux.syscall5(
+    treeReadOnly(arena, tree, bd.host, bd.nosuid);
+    return tree;
+}
+
+/// A detached mount (`openTree`) made read-only, and with `nosuid` nosuid and nodev too.
+fn treeReadOnly(arena: Allocator, tree: linux.fd_t, what: []const u8, nosuid: bool) void {
+    var attr: MountAttr = .{ .set = 0x1 | (if (nosuid) @as(u64, 0x2 | 0x4) else 0) };
+    check(about(arena, "make read-only", what), linux.syscall5(
         .mount_setattr,
         fdArg(tree),
         @intFromPtr(""),
@@ -1673,7 +1684,6 @@ fn cloneBind(arena: Allocator, bd: Spec.Bind) linux.fd_t {
         @intFromPtr(&attr),
         @sizeOf(MountAttr),
     ));
-    return tree;
 }
 
 /// For a Docker action's container while a step's sandbox is kept: that sandbox's files, live, in
@@ -3857,6 +3867,7 @@ fn bindSecretIn(arena: Allocator, root: linux.fd_t, f: Spec.File, i: usize) void
     defer _ = linux.close(at);
     const rc = linux.mount(held, procFd(arena, at), null, linux.MS.BIND, 0);
     check("bind a secret file for the step", rc);
+    if (f.read_only) remountWith(arena, root, f.path, linux.MS.RDONLY | linux.MS.NOSUID | linux.MS.NODEV);
 }
 
 /// A build's secret (`Spec.File.build_secret`): its value written to the step's tmpfs

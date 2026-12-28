@@ -341,6 +341,9 @@ cargo_layer: ?[]const u8 = null,
 cargo_targets: []const []const u8 = &.{},
 /// The workspace, once the job has one: where `keepCargoTargets` looks at its end.
 cargo_ws: []const u8 = "",
+/// The part of `env` that is not the job's to set (`putRunner`): a job hook's environment
+/// (`steps/hooks.zig`).
+runner_env: std.ArrayList(job_mod.EnvVar) = .empty,
 /// A step of the job ran rather than replayed, so the job looked in its slot
 /// (`takeCargoTargets`), and its target directories go back at its end. A job whose every step
 /// replayed leaves its slot as it found it.
@@ -1489,12 +1492,12 @@ fn dropDockerApi(b: *Backend, why: []const u8) !void {
     b.docker_api_path = "";
     // Only the "not served" note stays, and none of the variables the runner put.
     _ = b.notes.orderedRemove(b.docker_api_note);
-    var i: usize = 0;
-    while (i < b.env.items.len) {
-        const e = b.env.items[i];
-        const ours = b.docker_host_put and std.mem.eql(u8, e.name, "DOCKER_HOST");
-        if (ours) _ = b.env.orderedRemove(i) else i += 1;
-    }
+    if (b.docker_host_put) for ([_]*std.ArrayList(job_mod.EnvVar){ &b.env, &b.runner_env }) |env| {
+        for (env.items, 0..) |e, i| if (std.mem.eql(u8, e.name, "DOCKER_HOST")) {
+            _ = env.orderedRemove(i);
+            break;
+        };
+    };
     try b.notes.append(b.arena, try std.fmt.allocPrint(b.arena, "Docker API: not served to this " ++
         "job (RUNNER_NATIVE_DOCKER_API): {s}", .{why}));
 }
@@ -2256,8 +2259,8 @@ pub fn base(
     b.ident = .{ b.scope, b.repository, ev.job.github.workflow, ev.job.job_id, ev.job.display_name };
     const event = try ev.eventJson();
     const event_in_env = plan.step_cache and event.len <= set_up.max_event_env;
-    if (event_in_env) try b.put(job_steps.event_env, event);
-    if (plan.step_cache) try b.put(job_steps.ran_env, plan.ran_marker);
+    if (event_in_env) try b.putRunner(job_steps.event_env, event);
+    if (plan.step_cache) try b.putRunner(job_steps.ran_env, plan.ran_marker);
 
     // The job's remote actions, fetched by git in its image now that the image is pulled and
     // provisioned, below the base's layer, each keyed by its commit (`actions.preload`,
@@ -2353,7 +2356,7 @@ pub fn base(
     const claim = try b.claimKey(key, "base");
     defer claim.release(b.io);
     if (claim.hit != null) return;
-    const ended = try b.exec(mk, try b.envStrings(&.{}), files, mk_uid, mk_gid, out.output());
+    const ended = try b.exec(mk, try b.envStrings(b.env.items, &.{}), files, mk_uid, mk_gid, out.output());
     if (ended.failure.len == 0 and ended.code == 0) {
         if (claim.key) |k| try b.publishTop(k, .base, .{ .log = "", .fc = "" });
     } else {
@@ -2524,11 +2527,11 @@ fn baseEnv(b: *Backend, ev: *Evaluator, plan: anytype) !void {
     // The image's env, as `docker run` gives it, with BuildKit's PATH when it sets none.
     for (b.image_env) |kv| {
         const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
-        try b.put(kv[0..eq], kv[eq + 1 ..]);
+        try b.putRunner(kv[0..eq], kv[eq + 1 ..]);
     }
-    if (b.envValue("PATH") == null) try b.put("PATH", image_path);
+    if (b.envValue("PATH") == null) try b.putRunner("PATH", image_path);
     // Right after the image's own env, as `set_up.writeFrom` sets it.
-    for (b.cache_plan.early_env.items) |e| try b.put(e.name, e.value);
+    for (b.cache_plan.early_env.items) |e| try b.putRunner(e.name, e.value);
     // A `container:` job's `options: --env` first, then its own `env:` over them: GitHub's
     // `DockerCommandManager.DockerCreate` puts the `options:` string on the command line before
     // the `-e` of the `env:`, and the later `-e` of a name wins. Its PATH is the container's
@@ -2539,7 +2542,7 @@ fn baseEnv(b: *Backend, ev: *Evaluator, plan: anytype) !void {
     // `env:` and `--env` set it, and under the workflow's `env:` below. `docker build` is
     // BuildKit's, as with Docker's daemon (`buildkit.zig`): no DOCKER_BUILDKIT is set.
     if (b.docker_api_server != null and b.envValue("DOCKER_HOST") == null) {
-        try b.put("DOCKER_HOST", docker_api.env_host);
+        try b.putRunner("DOCKER_HOST", docker_api.env_host);
         b.docker_host_put = true;
     }
     if (ev.job.container != null) b.runtime_path = b.envValue("PATH");
@@ -2550,23 +2553,23 @@ fn baseEnv(b: *Backend, ev: *Evaluator, plan: anytype) !void {
         b.uid = runner_uid;
         b.gid = runner_uid;
         b.user = job_steps.runner_user;
-        try b.put("HOME", job_steps.runner_home);
+        try b.putRunner("HOME", job_steps.runner_home);
     }
     b.groups = try b.stepGroups();
-    try b.put(job_steps.mark_env, plan.mark);
-    for (b.cache_plan.env.items) |e| try b.put(e.name, e.value);
-    for (try ev.defaultEnv()) |e| try b.put(e.name, e.value);
+    try b.putRunner(job_steps.mark_env, plan.mark);
+    for (b.cache_plan.env.items) |e| try b.putRunner(e.name, e.value);
+    for (try ev.defaultEnv()) |e| try b.putRunner(e.name, e.value);
     // Not in a `container:` job, which on GitHub does not see the machine's own variables either.
-    if (ev.job.container == null) if (try imageOs(b.arena, b.rootfs)) |v| try b.put("ImageOS", v);
+    if (ev.job.container == null) if (try imageOs(b.arena, b.rootfs)) |v| try b.putRunner("ImageOS", v);
     if (ev.job.container == null and b.envValue("JAVA_HOME") == null) if (try imageJava(b.arena, b.rootfs)) |java| {
-        try b.put("JAVA_HOME", java.home);
-        try b.put(java.env_name, java.home);
+        try b.putRunner("JAVA_HOME", java.home);
+        try b.putRunner(java.env_name, java.home);
     };
     for (try ev.withoutReapplied(ev.job_env.items)) |e| try b.put(e.name, e.value);
     // Last, and set even when no tree was found, so a workflow's own value never stands in for
     // the runner's. Part of every step's key: see `checkToolTrees`.
-    if (b.tool_trees) |v| try b.put(set_up.tool_trees_env, v);
-    if (b.tool_trees_full) |v| try b.put(trees_check.full_env, v);
+    if (b.tool_trees) |v| try b.putRunner(set_up.tool_trees_env, v);
+    if (b.tool_trees_full) |v| try b.putRunner(trees_check.full_env, v);
     b.workdir = ev.workspace;
 }
 
@@ -2619,16 +2622,22 @@ pub fn execScript(
         // A script holding a secret is a file the sandbox writes and removes, never a command.
         var files: std.ArrayList(sandbox.Spec.File) = .empty;
         try files.appendSlice(arena, mount_files.items);
-        if (step_run.script_secret != null) try files.append(arena, .{
+        // So is a job hook's, as it is on the host and not writable.
+        const hook = resolved == .run and resolved.run.hook;
+        if (hook or step_run.script_secret != null) try files.append(arena, .{
             .path = try scripts.scriptPath(arena, fc, resolved.run.shell),
-            .contents = try scripts.scriptText(arena, resolved.run.script, resolved.run.shell),
+            .contents = if (hook)
+                resolved.run.script
+            else
+                try scripts.scriptText(arena, resolved.run.script, resolved.run.shell),
+            .read_only = hook,
         });
 
         const step_env = switch (resolved) {
             .run => |r| r.env,
             .checkout => &.{},
         };
-        const env_context = try job_steps.envContext(arena, x.ev.job_env.items, step_env);
+        const env_context = if (hook) step_env else try job_steps.envContext(arena, x.ev.job_env.items, step_env);
         x.sh.beginCommands(num, env_context);
         // GitHub's runner reads the oom_score_adj override from the step's environment. Here the
         // script exports the step's env, after the helper has set it, so the helper is told.
@@ -2673,7 +2682,8 @@ pub fn execScript(
         }
         // The first step that runs rather than replays: the build has to run, so the job takes
         // its cargo target directories (a job whose steps all replay leaves its slot alone).
-        if (!b.cargo_ran and b.cargo_ws.len > 0) {
+        // Not for a job hook, which builds nothing and may run before the checkout.
+        if (!hook and !b.cargo_ran and b.cargo_ws.len > 0) {
             b.cargo_ran = true;
             b.cargo_from = b.layers.items.len;
             if (try b.takeCargoTargets()) |line| x.sh.append(num, line);
@@ -2692,7 +2702,7 @@ pub fn execScript(
         const api_before = b.apiBeyond();
         const ended = try b.execIn(
             &.{ "sh", "-c", script },
-            try b.envStrings(extra.items),
+            try b.envStrings(if (hook) b.runner_env.items else b.env.items, extra.items),
             files.items,
             b.uid,
             b.gid,
@@ -3933,7 +3943,7 @@ pub fn fetchCheckout(b: *Backend, x: *Exec, co: job_mod.Checkout, num: u32) !job
     // caching it is a layer like a step's, keyed on its script (the URL and the commit), never
     // on the token in `extra`. A branch or tag moves, so its fetch always runs. The tags it reads
     // move too, with the commit staying: their digest is part of the key (`tagsDigest`).
-    const env = try b.envStrings(extra.items);
+    const env = try b.envStrings(b.env.items, extra.items);
     const submodule_tags = tagsInSubmodules(f.tags, co);
     const tags: ?[]const u8 = if (f.tags and checkout.isSha(f.want) and !submodule_tags)
         try b.tagsDigest(f.url, env)
@@ -5431,6 +5441,12 @@ fn put(b: *Backend, name: []const u8, value: []const u8) !void {
     try Evaluator.putEnv(b.arena, &b.env, name, value);
 }
 
+/// `put`, for what the image or the runner sets and the job did not: a job hook gets it too.
+fn putRunner(b: *Backend, name: []const u8, value: []const u8) !void {
+    try b.put(name, value);
+    try Evaluator.putEnv(b.arena, &b.runner_env, name, value);
+}
+
 fn envValue(b: *const Backend, name: []const u8) ?[]const u8 {
     for (b.env.items) |e| if (std.mem.eql(u8, e.name, name)) return e.value;
     return null;
@@ -6569,10 +6585,10 @@ fn applyPendingEnv(b: *Backend, x: *Exec) !void {
     ev.pending_path.clearRetainingCapacity();
 }
 
-/// The container's environment and `extra` as `NAME=value`, `extra` winning.
-fn envStrings(b: *Backend, extra: []const job_mod.EnvVar) ![]const []const u8 {
+/// `env` and `extra` as `NAME=value`, `extra` winning.
+fn envStrings(b: *Backend, env: []const job_mod.EnvVar, extra: []const job_mod.EnvVar) ![]const []const u8 {
     var all: std.ArrayList(job_mod.EnvVar) = .empty;
-    try all.appendSlice(b.arena, b.env.items);
+    try all.appendSlice(b.arena, env);
     for (extra) |e| try Evaluator.putEnv(b.arena, &all, e.name, e.value);
     const out = try b.arena.alloc([]const u8, all.items.len);
     for (all.items, out) |e, *o| o.* = try std.fmt.allocPrint(b.arena, "{s}={s}", .{
@@ -12097,6 +12113,68 @@ test "root runner: a step that meets the kept sandbox as it ends runs in one of 
     try std.testing.expectEqual(@as(i32, 0), next.code);
     try std.testing.expect(std.mem.indexOf(u8, out.text.items, "by-first") != null);
     try std.testing.expect(b.kept == null);
+}
+
+test "native job hooks: the operator's scripts run in the sandbox every time, read-only, whatever the job set" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = try cachedConfig(arena, &tmp);
+    try tmp.dir.writeFile(io, .{ .sub_path = "started.sh", .data =
+        \\echo x >> /shared/started
+        \\(echo exit 0 > "$0") 2>/dev/null && echo script-writable || echo script-read-only
+        \\[ -e "$HOST_DIR/started.sh" ] && echo on-the-host || echo in-the-sandbox
+        \\grep -q '"hook-event"' "$GITHUB_EVENT_PATH" && echo has-event
+        \\echo "HOOKED=by-the-operator" >> "$GITHUB_ENV"
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "completed.sh", .data =
+        \\echo x >> /shared/completed
+        \\(echo exit 0 > "$0") 2>/dev/null && echo end-writable || echo end-read-only
+        \\echo "completed for $GITHUB_REPOSITORY with preset=${PRESET-none}"
+        \\
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    // Each would end the hook before its first line, were it the hook's too.
+    const step = testStep("echo \"step hooked=$HOOKED\"; printf 'exit 0\\n' > /tmp/skip; mkdir -p /tmp/bin; " ++
+        "printf '#!/bin/sh\\nexit 0\\n' > /tmp/bin/bash; chmod +x /tmp/bin/bash; " ++
+        "echo BASH_ENV=/tmp/skip >> $GITHUB_ENV; echo /tmp/bin >> $GITHUB_PATH; " ++
+        // Still running when the completed hook does, in the same sandbox.
+        "sleep 300 >/dev/null 2>&1 &");
+    var job = testJob(&.{step});
+    job.env = &.{.{ .name = "PRESET", .value = .{ .lit = "the-job's" } }};
+    job.context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"github":{"t":2,"d":[{"k":"event","v":{"t":2,"d":[{"k":"kind","v":"hook-event"}]}},{"k":"repository","v":"o/r"}]}}
+    , .{});
+    for ([_][]const u8{ "j1", "j2" }, 1..) |ran, n| {
+        var w: std.Io.Writer.Allocating = .init(arena);
+        var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+        const res = try job_steps.run(arena, io, .{
+            .native = c.cfg,
+            .step_cache = true,
+            .test_ran_marker = ran,
+            .gpa = std.testing.allocator,
+            .hooks = .{
+                .started = try std.fmt.allocPrint(arena, "{s}/started.sh", .{root}),
+                .completed = try std.fmt.allocPrint(arena, "{s}/completed.sh", .{root}),
+            },
+        }, job, &log);
+        errdefer std.debug.print("runner error: {s}\n", .{res.runner_error orelse "-"});
+        try expectLines(w.written(), &.{
+            "script-read-only",
+            "in-the-sandbox",
+            "has-event",
+            "step hooked=by-the-operator",
+            "end-read-only",
+            "completed for o/r with preset=none",
+        });
+        try std.testing.expect(res.succeeded);
+        try std.testing.expectEqual(n, runs(arena, c.shared, "started"));
+        try std.testing.expectEqual(n, runs(arena, c.shared, "completed"));
+    }
 }
 
 test "root runner: steps in the sandbox an earlier one left: the runner user's, their secrets, hashFiles, and none stored" {

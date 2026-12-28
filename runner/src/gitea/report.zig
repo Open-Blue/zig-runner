@@ -299,16 +299,16 @@ pub const Reporter = struct {
         if (r.indexOfLogStep(log_step)) |i| return i;
         const stage: Stage = switch (kind) {
             .initialize => .init_containers,
-            .pre => .pre,
-            .post => .post,
+            .pre, .started_hook => .pre,
+            .post, .completed_hook => .post,
             .stop => .stop_containers,
         };
         const at: usize = switch (kind) {
-            .initialize, .pre => first: {
+            .initialize, .pre, .started_hook => first: {
                 for (r.steps.items, 0..) |s, i| if (s.stage == .main) break :first i;
                 break :first r.steps.items.len - 1;
             },
-            .post, .stop => r.steps.items.len - 1,
+            .post, .stop, .completed_hook => r.steps.items.len - 1,
         };
         const own = r.ownerOf(stage, name) orelse log_step;
         r.steps.insert(r.gpa, at, .{
@@ -969,6 +969,30 @@ test "pre and post steps are listed where the instance wants them, and a step ne
     // The post step belongs to step 0, and the step that never ran is skipped, not left open.
     try std.testing.expect(has(body, "\"stage\":\"STEP_STAGE_POST\""));
     try std.testing.expect(has(body, "\"id\":\"1\",\"result\":\"RESULT_SKIPPED\""));
+}
+
+test "the runner's hooks are the instance's first and last steps around the job's containers" {
+    var rig: Rig = undefined;
+    var r = try rig.init(.gitea, &.{"act"}, &.{});
+    defer rig.deinit(&r);
+    const o = r.observer();
+    const Kind = job_steps.ExtraKind;
+    const extras = [_]struct { Kind, []const u8 }{
+        .{ .started_hook, "Set up runner" },
+        .{ .initialize, "Initialize containers" },
+        .{ .stop, "Stop containers" },
+        .{ .completed_hook, "Complete runner" },
+    };
+    var log_step: u32 = 2;
+    for (extras) |e| {
+        o.extraStartedFn.?(o.ptr, e[0], log_step, e[1], 500);
+        log_step += 1;
+    }
+    var at: usize = 0;
+    for ([_][]const u8{ "Set up runner", "Initialize containers", "act", "Stop containers", "Complete runner" }) |name| {
+        while (!std.mem.eql(u8, r.steps.items[at].name, name)) at += 1;
+    }
+    try std.testing.expectEqual(r.steps.items.len - 2, at);
 }
 
 test "a step's header, logged just before the backend says it began, is the step's own row" {

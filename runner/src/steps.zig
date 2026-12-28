@@ -47,6 +47,7 @@ const admission = @import("admission.zig");
 const Allocator = std.mem.Allocator;
 
 pub const ubuntu = @import("steps/ubuntu.zig");
+pub const hooks = @import("steps/hooks.zig");
 
 /// The image a job runs in without `container:` when nothing names another, and the shared base
 /// its chain starts from (set_up.zig provisions it).
@@ -171,6 +172,9 @@ pub const Resolved = union(enum) {
         /// The script holds a secret, so its file (`scripts.scriptPath`) is written by the sandbox
         /// and removed after, instead of by the command, which the step's key records (#101).
         script_mounted: bool = false,
+        /// One of the operator's job hooks (`steps/hooks.zig`): always run, its script bound
+        /// read-only, and with the runner's environment, none of the job's.
+        hook: bool = false,
         /// The working directory holds a secret, so it is a secret variable under this alias
         /// (`secretAlias`) and `working_directory` is null: in the command, its `cd` would be in
         /// the step's key (#102).
@@ -308,7 +312,9 @@ pub const max_recorded_bytes = 4 * 1024 * 1024;
 /// A `pre` or `post` script that ran: a step of its own in GitHub's list ("Pre Run x@v1",
 /// "Post Run x@v1"). Its lines are logged under `log_step`, a number after the job's own steps
 /// (0 is "Set up job", 1..n the job's steps).
-pub const ExtraKind = enum { pre, post, initialize, stop };
+///
+/// `started_hook` and `completed_hook` are the operator's (`steps/hooks.zig`), first and last.
+pub const ExtraKind = enum { pre, post, initialize, stop, started_hook, completed_hook };
 
 /// A step the runner adds to the job's own (see `ExtraKind`), shown to GitHub like any other.
 pub const ExtraStep = struct {
@@ -323,9 +329,9 @@ pub const ExtraStep = struct {
 };
 
 /// Log step numbers a job can use: its steps, at most one `pre` and one `post` each, and
-/// "Initialize containers" and "Stop containers" for its services.
+/// "Initialize containers" and "Stop containers" for its services, and the runner's two hooks.
 pub fn logSteps(n: usize) usize {
-    return n * 3 + 3;
+    return n * 3 + 5;
 }
 
 /// How `Watch` stops the running step: kills it, or warns it first with a signal.
@@ -767,6 +773,8 @@ pub const Options = struct {
     zig_seeds_unverified: []const []const u8 = &.{},
     /// `Config.zig_seed_registry`: told the Zig versions a `repo` job's tool cache holds.
     zig_seed_registry: ?*zig_release.Registry = null,
+    /// The operator's job hooks (`Config.hooks`).
+    hooks: hooks.Paths = .{},
     /// Set by the runner when GitHub cancels the job.
     cancel: ?*Cancel = null,
     /// The native backend's configuration (`Backend.configFor`); null fails every job, saying
@@ -1815,6 +1823,7 @@ fn runStepsPaused(
     x.timeout_unit_ms = opts.test_timeout_unit_ms;
     x.fetch_backoff_ms = opts.test_fetch_backoff_ms;
     x.tool_trees = base.tool_trees;
+    x.hooks = opts.hooks;
     ev.hash_files = .{ .ptr = &x, .hashFn = Exec.hashFiles };
 
     var watch: Watch = .{ .io = io, .control = control, .cancel = opts.cancel, .log = sh };
@@ -1836,16 +1845,34 @@ fn runStepsPaused(
     if (sh.step_debug) x.setUpLine(try std.fmt.allocPrint(arena, "##[debug]Native " ++
         "set-up took {d} ms: {s}", .{ native.timings.setUpMs(), try native.timings.text(arena, null, .set_up) }));
 
-    if (job.container != null or !no_services) {
-        if (!try x.startServices()) return servicesFailed(&x, arena, sh, results);
+    hooks.run(&x, .started) catch |e| {
+        try runnerFailed(&x, e);
+        return endEarly(&x, try finish(arena, sh, results, x.err_msg));
+    };
+    // Not after a hook that failed, as on GitHub, whose condition here is `success()`.
+    x.containers = (job.container != null or !no_services) and !x.hook_failed;
+    if (x.containers) {
+        if (!try x.startServices()) return endEarly(&x, try servicesFailed(&x, arena, sh, results));
     }
-    if (try runPres(&x, arena, sh, results, job)) |failed| return failed;
+    if (try runPres(&x, arena, sh, results, job)) |failed| return endEarly(&x, failed);
     for (job.steps, results, 1..) |step, *res, n| {
         const num: u32 = @intCast(n);
         if (try runStep(&x, &watch, opts.cancel, results, step, res, num)) |finished|
-            return finished;
+            return endEarly(&x, finished);
     }
     return finishJob(&x, opts, results);
+}
+
+/// A job over before its post steps (the runner failed, or a service): the completed hook runs all
+/// the same, and the steps the hooks were are shown.
+fn endEarly(x: *Exec, result: Result) !Result {
+    if (!x.hooks.any()) return result;
+    hooks.run(x, .completed) catch |e| try runnerFailed(x, e);
+    var out = result;
+    out.succeeded = false;
+    out.extra = x.extra.items;
+    out.next_log_step = x.next_log_step;
+    return out;
 }
 
 /// The job, failed at "Initialize containers": every step not run, the service steps shown.
@@ -1885,14 +1912,18 @@ fn runPres(
 fn finishJob(x: *Exec, opts: Options, results: []StepResult) !Result {
     const arena = x.arena;
     const job = x.job;
-    const stopping = job.services.len > 0 or job.container != null;
+    const stopping = x.containers;
     if (x.posts.items.len > 0 or stopping)
         if (opts.observer) |o| if (o.postsFn) |f| f(o.ptr, @intCast(x.posts.items.len), stopping);
     x.runPosts() catch |e| {
         try runnerFailed(x, e);
+        return endEarly(x, try finish(arena, x.sh, results, x.err_msg));
+    };
+    if (x.containers) try x.stopServices();
+    hooks.run(x, .completed) catch |e| {
+        try runnerFailed(x, e);
         return finish(arena, x.sh, results, x.err_msg);
     };
-    try x.stopServices();
     var result = try finish(arena, x.sh, results, "");
     if (x.hook_failed) result.succeeded = false;
     if (opts.cancel) |c| if (c.requested.load(.acquire)) {
