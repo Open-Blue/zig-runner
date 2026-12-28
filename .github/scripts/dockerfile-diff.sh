@@ -24,8 +24,9 @@ fi
 mkdir -p "$work/bases" "$work/cases"
 export DOCKER_BUILDKIT=1
 
-# What `ADD <url>` downloads: a server on the host's docker0 address, one process for all cases.
-addr_ip=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+# What `ADD <url>` downloads: a server on this machine's own address, one process for all cases. Not
+# docker0's: the runner never downloads from a Docker bridge.
+addr_ip=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 mkdir -p "$work/www/dir"
 head -c 3000 /dev/urandom >"$work/www/tool.bin"
 echo "other file" >"$work/www/dir/other.txt"
