@@ -3752,20 +3752,34 @@ fn mapGet(a: Allocator, msg: []const u8, num: u29, key: []const u8) !?[]const u8
 
 /// A build as buildx's docker driver runs one, through the gateway: Status, Solve, Ping, the
 /// gateway's Solve and Return, then the history and the content of its provenance.
-fn runBuild(cli: *FakeCli, a: Allocator, ref: []const u8, attrs: []const [2][]const u8, exporter: []const [2][]const u8) !Ran {
-    return runBuildWith(cli, a, ref, attrs, exporter, "");
+fn runBuild(s: *Server, cli: *FakeCli, a: Allocator, ref: []const u8, attrs: []const [2][]const u8, exporter: []const [2][]const u8) !Ran {
+    return runBuildWith(s, cli, a, ref, attrs, exporter, "");
+}
+
+/// Waits until the server serves the `Control/Status` of `ref`: only such a call is one the Solve's
+/// answer waits for (`Said.finish`). One whose thread has not run yet ends at once when it does.
+fn statusCounted(s: *Server, ref: []const u8) !void {
+    const h = &s.buildkit;
+    const until = nowMs() + 60_000;
+    while (nowMs() < until) : (try s.io.sleep(.fromMilliseconds(1), .awake)) {
+        h.lock(s.io);
+        defer h.unlock(s.io);
+        for (h.builds.items) |b| if (std.mem.eql(u8, b.ref, ref) and b.status_calls > 0) return;
+    }
+    return error.StatusNeverServed;
 }
 
 const Ran = struct { solved: FakeCli.Answer, status: []const []const u8 };
 
 /// `runBuild`, with `extra` (fields of its own) in the Solve.
-fn runBuildWith(cli: *FakeCli, a: Allocator, ref: []const u8, attrs: []const [2][]const u8, exporter: []const [2][]const u8, extra: []const u8) !Ran {
+fn runBuildWith(s: *Server, cli: *FakeCli, a: Allocator, ref: []const u8, attrs: []const [2][]const u8, exporter: []const [2][]const u8, extra: []const u8) !Ran {
     const id: []const h2.Header = &.{.{ .name = "buildkit-controlapi-buildid", .value = ref }};
     var status_req: pb.Writer = .init(a);
     try status_req.bytes(1, ref);
     const status_st = try h2.call(&cli.grpc, control ++ "Status", &.{});
     defer status_st.release();
     try h2.writeMessage(status_st, status_req.bytesWritten(), true);
+    try statusCounted(s, ref);
     const solve_st = try h2.call(&cli.grpc, control ++ "Solve", &.{});
     defer solve_st.release();
     try h2.writeMessage(solve_st, try solveRequest(a, ref, attrs, exporter, extra), true);
@@ -3796,8 +3810,8 @@ fn runBuildWith(cli: *FakeCli, a: Allocator, ref: []const u8, attrs: []const [2]
     var msgs: std.ArrayList([]const u8) = .empty;
     while (try h2.readMessage(solve_st, a, h2.max_message)) |m| try msgs.append(a, m);
     const e = try h2.ended(solve_st, a);
-    // The status had ended when the Solve answered: the connection's frames come in order, and
-    // buildx cancels a status still going 3 s after the answer (#889).
+    // The status, counted before the Solve was sent, had ended when it answered: the connection's
+    // frames come in order, and buildx cancels a status still going 3 s after the answer (#889).
     {
         const conn = status_st.conn;
         conn.mu.lockUncancelable(conn.io);
@@ -3854,7 +3868,7 @@ test "buildkit: buildx's build through the gateway: the session's files, the ima
         .{ "attest:provenance", "mode=min,inline-only=true,builder-id=https://example.com/run/1" },
     };
     // buildx 0.36 and later ask for the image's digest over its config's, for that label.
-    const built = try runBuild(&cli, a, "ref-load", &attrs, &.{ .{ "name", "app:v1" }, .{ "prefer-image-digest", "true" } });
+    const built = try runBuild(s, &cli, a, "ref-load", &attrs, &.{ .{ "name", "app:v1" }, .{ "prefer-image-digest", "true" } });
     try testing.expectEqual(h2.Status.ok, built.solved.status);
     // A status asked for once the Solve has answered (the client's call slower than the build)
     // is what the build said, and ends (#889).
@@ -3951,7 +3965,7 @@ test "buildkit: buildx's build through the gateway: the session's files, the ima
 
     // A push: the image pushed with its provenance, as the CLI's credentials allow; buildx 0.31
     // and later ask that it not be unpacked.
-    const pushed = try runBuild(&cli, a, "ref-push", &attrs, &.{ .{ "name", "registry.example.com/team/app:v2" }, .{ "push", "true" }, .{ "unpack", "false" }, .{ "prefer-image-digest", "true" } });
+    const pushed = try runBuild(s, &cli, a, "ref-push", &attrs, &.{ .{ "name", "registry.example.com/team/app:v2" }, .{ "push", "true" }, .{ "unpack", "false" }, .{ "prefer-image-digest", "true" } });
     try testing.expectEqual(h2.Status.ok, pushed.solved.status);
     try testing.expectEqualStrings("sha256:" ++ @as([64]u8, @splat('d')), (try mapGet(a, pushed.solved.messages[0], 1, "containerimage.digest")).?);
     try testing.expectEqualStrings("registry.example.com/team/app:v2", fr.target);
@@ -3964,7 +3978,7 @@ test "buildkit: buildx's build through the gateway: the session's files, the ima
     // Dockerfile the session sent and the builder's plan, and no LLB.
     var max_attrs = attrs;
     max_attrs[4] = .{ "attest:provenance", "mode=max,builder-id=https://example.com/run/1" };
-    const maxed = try runBuild(&cli, a, "ref-max", &max_attrs, &.{ .{ "name", "registry.example.com/team/app:v3" }, .{ "push", "true" } });
+    const maxed = try runBuild(s, &cli, a, "ref-max", &max_attrs, &.{ .{ "name", "registry.example.com/team/app:v3" }, .{ "push", "true" } });
     try testing.expectEqual(h2.Status.ok, maxed.solved.status);
     try testing.expect(fb.plan_asked);
     try testing.expectEqualStrings("registry.example.com/team/app:v3", fr.target);
@@ -4021,7 +4035,7 @@ test "buildkit: a build's pulls have the client's docker login through its sessi
 
     // buildx's default: the client has a key for the registry, and fetches the token itself with
     // its login; the runner has the token. The host is asked once a build, whatever asks again.
-    const built = try runBuild(&cli, a, "ref-auth", &.{.{ "filename", "Dockerfile" }}, &.{.{ "name", "app:v1" }});
+    const built = try runBuild(s, &cli, a, "ref-auth", &.{.{ "filename", "Dockerfile" }}, &.{.{ "name", "app:v1" }});
     try testing.expectEqual(h2.Status.ok, built.solved.status);
     try testing.expectEqualStrings("ci-user client-token", fb.pulled);
     try testing.expectEqualStrings("Credentials GetTokenAuthority FetchToken ", files.auth_calls.text());
@@ -4035,7 +4049,7 @@ test "buildkit: a build's pulls have the client's docker login through its sessi
     // asks the token service with the credentials, as BuildKit then does.
     files.authority = false;
     files.auth_calls = .{};
-    const again = try runBuild(&cli, a, "ref-auth-2", &.{.{ "filename", "Dockerfile" }}, &.{.{ "name", "app:v2" }});
+    const again = try runBuild(s, &cli, a, "ref-auth-2", &.{.{ "filename", "Dockerfile" }}, &.{.{ "name", "app:v2" }});
     try testing.expectEqual(h2.Status.ok, again.solved.status);
     try testing.expectEqualStrings("ci-user -", fb.pulled);
     try testing.expectEqualStrings("Credentials GetTokenAuthority ", files.auth_calls.text());
@@ -4078,7 +4092,7 @@ test "buildkit: a RUN's secret comes from the session by its id when the build a
         .{ "filename", "Dockerfile" },
         .{ "attest:provenance", "mode=max,builder-id=https://example.com/run/1" },
     };
-    const built = try runBuild(&cli, a, "ref-secret-max", &attrs, &.{.{ "name", "sec:max" }});
+    const built = try runBuild(s, &cli, a, "ref-secret-max", &attrs, &.{.{ "name", "sec:max" }});
     try testing.expectEqual(h2.Status.ok, built.solved.status);
     // Each asked of the session as a RUN asks: the one it has by its value, the other none.
     try testing.expectEqual(@as(u32, 2), files.secrets_asked.load(.acquire));
@@ -4102,7 +4116,7 @@ test "buildkit: a RUN's secret comes from the session by its id when the build a
 
     // mode=min: none, as Docker 29.1.3 pushes it.
     attrs[1] = .{ "attest:provenance", "mode=min" };
-    const min_built = try runBuild(&cli, a, "ref-secret-min", &attrs, &.{.{ "name", "sec:min" }});
+    const min_built = try runBuild(s, &cli, a, "ref-secret-min", &attrs, &.{.{ "name", "sec:min" }});
     try testing.expectEqual(h2.Status.ok, min_built.solved.status);
     const min = (try s.images.inspect(a, "sec:min")).image.provenance.?;
     try testing.expect(std.mem.indexOf(u8, min, "secrets") == null);
@@ -4175,7 +4189,7 @@ test "buildkit: a gha cache (--cache-from, --cache-to type=gha) is the layer sto
         "gha",          "mode", "max",   "scope", "s1", "url", "https://results.example/", "url_v2", "https://results.example/",
         "ignore-error", "true", "token", token,
     }}, &.{&.{ "gha", "scope", "s1", "token", token, "url", "https://results.example/", "url_v2", "https://results.example/" }});
-    const built = try runBuildWith(&cli, a, "ref-gha", &attrs, &.{.{ "name", "app:gha" }}, extra);
+    const built = try runBuildWith(s, &cli, a, "ref-gha", &attrs, &.{.{ "name", "app:gha" }}, extra);
     try testing.expectEqual(h2.Status.ok, built.solved.status);
     try testing.expectEqual(@as(u32, 1), fb.calls);
 
@@ -4196,7 +4210,7 @@ test "buildkit: a gha cache (--cache-from, --cache-to type=gha) is the layer sto
     try testing.expect(std.mem.indexOf(u8, img.provenance.?, "results.example") == null);
     // A registry cache given to the gateway alone is skipped there, said, its ref nowhere.
     const odd = [_][2][]const u8{ .{ "filename", "Dockerfile" }, .{ "cache-imports", "[{\"Type\":\"registry\",\"Attrs\":{\"ref\":\"r.example/c:cache\"}}]" } };
-    const reg = try runBuild(&cli, a, "ref-gha-reg", &odd, &.{.{ "name", "app:reg" }});
+    const reg = try runBuild(s, &cli, a, "ref-gha-reg", &odd, &.{.{ "name", "app:reg" }});
     try testing.expectEqual(h2.Status.ok, reg.solved.status);
     var reg_said: std.ArrayList(u8) = .empty;
     for (reg.status) |m| try reg_said.appendSlice(a, m);
@@ -4280,7 +4294,7 @@ test "buildkit: a cache the store does not serve (registry, inline, local, s3, a
         var attrs: std.ArrayList([2][]const u8) = .empty;
         try attrs.append(a, .{ "filename", "Dockerfile" });
         try attrs.appendSlice(a, c.attrs);
-        const built = try runBuildWith(&cli, a, ref, attrs.items, &.{.{ "name", name }}, c.extra);
+        const built = try runBuildWith(s, &cli, a, ref, attrs.items, &.{.{ "name", name }}, c.extra);
         try testing.expectEqual(h2.Status.ok, built.solved.status);
         try testing.expectEqual(i + 1, @as(usize, fb.calls));
         _ = try s.images.inspect(a, name);
@@ -4302,7 +4316,7 @@ test "buildkit: a cache the store does not serve (registry, inline, local, s3, a
 
     // --no-cache with a gha export: built, and said that later builds do not get its layers.
     const fresh_attrs = [_][2][]const u8{ .{ "filename", "Dockerfile" }, .{ "no-cache", "" } };
-    const fresh = try runBuildWith(&cli, a, "ref-skip-fresh", &fresh_attrs, &.{.{ "name", "app:fresh" }}, try cacheOptions(a, &.{&.{ "gha", "mode", "max" }}, &.{&.{"gha"}}));
+    const fresh = try runBuildWith(s, &cli, a, "ref-skip-fresh", &fresh_attrs, &.{.{ "name", "app:fresh" }}, try cacheOptions(a, &.{&.{ "gha", "mode", "max" }}, &.{&.{"gha"}}));
     try testing.expectEqual(h2.Status.ok, fresh.solved.status);
     try testing.expect(fb.no_cache);
     _ = try s.images.inspect(a, "app:fresh");
@@ -4314,7 +4328,7 @@ test "buildkit: a cache the store does not serve (registry, inline, local, s3, a
 
     // A cache-imports option that is not BuildKit's JSON is still refused, the build not run.
     const calls = fb.calls;
-    const bad = try runBuild(&cli, a, "ref-skip-bad", &.{ .{ "filename", "Dockerfile" }, .{ "cache-imports", "registry" } }, &.{.{ "name", "app:bad" }});
+    const bad = try runBuild(s, &cli, a, "ref-skip-bad", &.{ .{ "filename", "Dockerfile" }, .{ "cache-imports", "registry" } }, &.{.{ "name", "app:bad" }});
     try testing.expectEqual(h2.Status.unknown, bad.solved.status);
     try testing.expect(std.mem.indexOf(u8, bad.solved.message, "a cache-imports option that is not BuildKit's JSON") != null);
     try testing.expectEqual(calls, fb.calls);
@@ -4361,7 +4375,7 @@ test "buildkit: the docker-container driver's session, tunnelled in Control/Sess
     defer arena.deinit();
     const a = arena.allocator();
     const attrs = [_][2][]const u8{ .{ "filename", "Dockerfile" }, .{ "build-arg:WHO", "tunnel" } };
-    const built = try runBuild(&cli, a, "ref-tunnel", &attrs, &.{.{ "name", "app:tunnel" }});
+    const built = try runBuild(s, &cli, a, "ref-tunnel", &attrs, &.{.{ "name", "app:tunnel" }});
     try testing.expectEqual(h2.Status.ok, built.solved.status);
     try testing.expectEqualStrings("FROM alpine:3.22\nCOPY app /app\n", fb.dockerfile_text);
     try testing.expectEqualStrings("hello through the tunnel", fb.hello);
@@ -4371,7 +4385,7 @@ test "buildkit: the docker-container driver's session, tunnelled in Control/Sess
     try testing.expectEqualStrings("tunnelled-secret", fb.secrets_got.items[0].?);
     _ = try s.images.inspect(a, "app:tunnel");
     // A push asks the tunnelled session for the CLI's credentials.
-    const pushed = try runBuild(&cli, a, "ref-tunnel-push", &attrs, &.{ .{ "name", "registry.example.com/t/app:1" }, .{ "push", "true" }, .{ "unpack", "false" } });
+    const pushed = try runBuild(s, &cli, a, "ref-tunnel-push", &attrs, &.{ .{ "name", "registry.example.com/t/app:1" }, .{ "push", "true" }, .{ "unpack", "false" } });
     try testing.expectEqual(h2.Status.ok, pushed.solved.status);
     try testing.expectEqualStrings("ci-user", fr.user);
     cli.stop();
@@ -4413,7 +4427,7 @@ test "buildkit: a builder's provenance environment (buildx's GitHub Actions cont
         var cli: FakeCli = .{ .files = &files };
         defer cli.stop();
         try cli.startDirect(s, "{\"github_event_name\":\"push\",\"github_repository\":\"o/r\"}", methods);
-        const built = try runBuild(&cli, a, "ref-gha", &attrs, &.{.{ "name", "app:gha" }});
+        const built = try runBuild(s, &cli, a, "ref-gha", &attrs, &.{.{ "name", "app:gha" }});
         try testing.expectEqual(h2.Status.ok, built.solved.status);
         const img = try s.images.inspect(a, "app:gha");
         const p = try std.json.parseFromSliceLeaky(P, a, img.image.provenance.?, .{ .ignore_unknown_fields = true });
@@ -4426,7 +4440,7 @@ test "buildkit: a builder's provenance environment (buildx's GitHub Actions cont
         var cli: FakeCli = .{ .files = &files };
         defer cli.stop();
         try cli.startTunnelled(s.path, methods);
-        const built = try runBuild(&cli, a, "ref-plain", &attrs, &.{.{ "name", "app:plain" }});
+        const built = try runBuild(s, &cli, a, "ref-plain", &attrs, &.{.{ "name", "app:plain" }});
         try testing.expectEqual(h2.Status.ok, built.solved.status);
         const img = try s.images.inspect(a, "app:plain");
         const p = try std.json.parseFromSliceLeaky(P, a, img.image.provenance.?, .{ .ignore_unknown_fields = true });
@@ -4474,7 +4488,7 @@ test "buildkit: buildx's vcs:* options (its git metadata) are taken: the image b
         .{ "vcs:untracked", "" },
         .{ "attest:provenance", "mode=min,inline-only=true,builder-id=https://example.com/run/1" },
     };
-    const built = try runBuild(&cli, a, "ref-vcs", &attrs, &.{.{ "name", "app:vcs" }});
+    const built = try runBuild(s, &cli, a, "ref-vcs", &attrs, &.{.{ "name", "app:vcs" }});
     try testing.expectEqual(h2.Status.ok, built.solved.status);
     const img = try s.images.inspect(a, "app:vcs");
     const predicate = img.image.provenance.?;
@@ -4562,7 +4576,7 @@ test "buildkit: --load on the docker-container driver: the oci exporter's tar se
     const a = arena.allocator();
     // As buildx 0.30 asks it (captured): the provenance only for an image kept or pushed.
     const attrs = [_][2][]const u8{ .{ "filename", "Dockerfile" }, .{ "attest:provenance", "mode=min,inline-only=true" } };
-    const built = try runBuild(&cli, a, "ref-load", &attrs, &.{ .{ "@type", "oci" }, .{ "prefer-image-digest", "true" }, .{ "name", "capd:1" } });
+    const built = try runBuild(s, &cli, a, "ref-load", &attrs, &.{ .{ "@type", "oci" }, .{ "prefer-image-digest", "true" }, .{ "name", "capd:1" } });
     try testing.expectEqual(h2.Status.ok, built.solved.status);
     const digest = (try mapGet(a, built.solved.messages[0], 1, "containerimage.digest")).?;
     try testing.expectEqualStrings("docker.io/library/capd:1", (try mapGet(a, built.solved.messages[0], 1, "image.name")).?);
@@ -4700,7 +4714,7 @@ test "buildkit: what is not served is refused by name at once, and an unknown me
         try testing.expectEqual(h2.Status.not_found, pong.status);
     }
     // A gateway option the runner does not carry out is refused, the build not run.
-    const no_net = try runBuild(&cli, a, "ref-net", &.{.{ "force-network-mode", "none" }}, &.{});
+    const no_net = try runBuild(s, &cli, a, "ref-net", &.{.{ "force-network-mode", "none" }}, &.{});
     try testing.expectEqual(h2.Status.unknown, no_net.solved.status);
     try testing.expect(std.mem.indexOf(u8, no_net.solved.message, "--network=none") != null);
     try testing.expectEqual(@as(u32, 0), fb.calls);
