@@ -23,7 +23,7 @@ found=$(find "$root" -name '*.zig' -type f -print0 | sort -z | xargs -0 awk -v l
 	!/expect\(|while \(/ { next }
 	{
 		rest = $0
-		while (match(rest, /(took(_ms)?|elapsed(_ms)?|waited_ms|(now\([a-z_.]*\)|toMilliseconds\(\)) - [a-z_0-9]+) <=? [0-9][0-9_]*[^0-9_]/)) {
+		while (match(rest, /(took(_ms)?|elapsed(_ms)?|waited_ms|([nN]ow(Ms)?\([a-z_.]*\)|toMilliseconds\(\)) -%? [a-z_0-9.]+) <=? [0-9][0-9_]*[^0-9_]/)) {
 			hit = substr(rest, RSTART, RLENGTH)
 			after = substr(rest, RSTART + RLENGTH - 1)
 			rest = substr(rest, RSTART + RLENGTH)
