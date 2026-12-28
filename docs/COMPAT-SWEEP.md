@@ -79,8 +79,8 @@ Linux jobs only, at the commits of the day.
 1. **Tools GitHub's image has and the default image does not:** Docker Compose. PowerShell,
    Xvfb and `libncurses6` came with v1.4.0, and a browser's libraries, a JDK, Clang, CMake and 25
    small tools after it.
-2. **An Ubuntu 26.04 image**, which GitHub's `ubuntu-latest` now is. (Ubuntu 22.04, which fmt's job
-   asks for, is `container: ubuntu:22.04`.)
+2. **Ubuntu 22.04**, which fmt's job asks for: `container: ubuntu:22.04`. (26.04, which GitHub's
+   `ubuntu-latest` now is, came after v1.4.0.)
 3. The memory of a cold start on a small machine.
 
 ## Fourth rerun, 2026-12-25 (the MLP check, a third time)

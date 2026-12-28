@@ -219,7 +219,7 @@ jobs:
             fi
           fi
 
-      # The default job image (runner/src/steps.zig), the shared base of every job, pinned by
+      # The default job images (runner/src/steps/ubuntu.zig), the shared base of every job, pinned by
       # digest: checked to be a multi-arch index (amd64 and arm64) whose bytes hash to the pin, so
       # an ubuntu update, or a re-wrapped literal, fails here, not on a runner. Asked
       # of Docker Hub's registry API anonymously, with curl: only a fetch that fails (exit 75) is

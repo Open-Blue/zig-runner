@@ -19,7 +19,7 @@ const Result = @import("../steps.zig").Result;
 const containsSecret = @import("../steps.zig").containsSecret;
 const logSteps = @import("../steps.zig").logSteps;
 const finish = @import("../steps.zig").finish;
-const default_image = @import("../steps.zig").default_image;
+const ubuntu = @import("ubuntu.zig");
 const resolveImage = @import("../steps.zig").resolveImage;
 const work_root = @import("../steps.zig").work_root;
 const runner_user = @import("../steps.zig").runner_user;
@@ -33,11 +33,11 @@ const usesStep = @import("../testing/steps.zig").usesStep;
 
 const Allocator = std.mem.Allocator;
 
-/// What the default image (`ubuntu:24.04`, pinned by digest) gets before a job: what workflows written for GitHub's
+/// What the default images (`ubuntu.zig`, pinned by digest) get before a job: what workflows written for GitHub's
 /// `ubuntu-latest` most often assume without a setup action. `sudo` (steps run as `runner_user`, as
 /// on GitHub, and many call `sudo apt-get`), compilers and `make`, Python with pip and venv (and
 /// `python`), `psql` for a Postgres service, archive and transfer tools, and what composite actions
-/// often use (`jq`, `curl`); and then `provisioned_tools` (Node.js, Yarn, Maven, the Docker CLI and
+/// often use (`jq`, `curl`); and then `Tools` (Node.js, Yarn, Maven, the Docker CLI and
 /// buildx, gh, PowerShell). Installed once per store: the native backend keeps the provisioned
 /// base, and the pre-warm builds it before the first job.
 ///
@@ -48,56 +48,82 @@ const Allocator = std.mem.Allocator;
 /// The pre-warm logs a fingerprint of what got installed (`package_fingerprint_script`), so a
 /// seed is identifiable.
 const provision_packages = [_][]const u8{
-    "git",            "git-lfs",       "ca-certificates", "curl",              "wget",
-    "xz-utils",       "bzip2",         "zstd",            "zip",               "unzip",
-    "jq",             "sudo",          "gnupg",           "openssh-client",    "rsync",
-    "file",           "lsb-release",   "tzdata",          "build-essential",   "pkg-config",
-    "python3",        "python3-pip",   "python3-venv",    "python-is-python3", "postgresql-client",
+    "git",            "git-lfs",     "ca-certificates", "curl",              "wget",
+    "xz-utils",       "bzip2",       "zstd",            "zip",               "unzip",
+    "jq",             "sudo",        "gnupg",           "openssh-client",    "rsync",
+    "file",           "lsb-release", "tzdata",          "build-essential",   "pkg-config",
+    "python3",        "python3-pip", "python3-venv",    "python-is-python3", "postgresql-client",
     "netcat-openbsd", "procps",
     // In GitHub's image, though its list of apt packages does not name it (the base it is built
     // from has it). mendhak/docker-http-https-echo's tests.sh, green on ubuntu-latest, does its
     // arithmetic with it, and stopped at `bc: command not found` here (the compatibility sweep,
     // 2026-12-27).
-           "bc",
+         "bc",
     // The headers and libraries that native addons and builds most often link, as GitHub's image
     // has them: libpq (`pg_config`, node-postgres's `pg-native`), zlib (`libz.a`, GraalVM's
     // native-image), OpenSSL, libffi, libyaml and SQLite (Ruby's, Python's and Node's native
     // gems and modules). Sizes in docs/native-backend.md, "The default image's tools".
                  "libpq-dev",         "zlib1g-dev",
-    "libssl-dev",     "libffi-dev",    "libyaml-dev",     "libsqlite3-dev",
+    "libssl-dev",     "libffi-dev",  "libyaml-dev",     "libsqlite3-dev",
     // A display for browser tests (`xvfb-run`, which needs xauth), PowerShell's ICU, and what
     // MariaDB's client links. GitHub's image has each. Sizes in docs/native-backend.md too.
        "xvfb",
-    "xauth",          "libicu74",      "libncurses6",
+    "xauth",          "libncurses6",
     // What a browser that a job downloads links (Cypress's Electron, Playwright's and Puppeteer's
     // Chromium): GitHub's image has these through the browsers it ships. No browser is here.
-        "libgtk-3-0t64",     "libgbm1",
-    "libnss3",        "libasound2t64",
+    "libgtk-3-0t64",   "libgbm1",           "libnss3",
+    "libasound2t64",
     // Small tools of GitHub's that workflows call without installing them.
-    "acl",             "autoconf",          "automake",
-    "bison",          "brotli",        "dnsutils",        "flex",              "iproute2",
-    "iputils-ping",   "libtool",       "lz4",             "m4",                "net-tools",
-    "p7zip-full",     "parallel",      "patchelf",        "pigz",              "shellcheck",
-    "sqlite3",        "sshpass",       "telnet",          "time",              "tree",
-    "yamllint",       "zsync",
-    // C and C++ builds beside GCC, and the JDK that is GitHub's default on Ubuntu 24.04
-    // (`java_home`). `cc` stays GCC.
-            "cmake",           "ninja-build",       "clang",
-    java_package,
+     "acl",         "autoconf",        "automake",          "bison",
+    "brotli",         "flex",        "iproute2",        "iputils-ping",      "libtool",
+    "lz4",            "m4",          "net-tools",       "parallel",          "patchelf",
+    "pigz",           "shellcheck",  "sqlite3",         "sshpass",           "telnet",
+    "time",           "tree",        "yamllint",        "zsync",
+    // C and C++ builds beside GCC. `cc` stays GCC.
+                "cmake",
+    "ninja-build",    "clang",
 };
 
-/// The default image's JDK, and where Ubuntu's package puts it. A job there gets it as `JAVA_HOME`
-/// and `java_home_name`, GitHub's name for it (on Arm as well, by its image's list).
-const java_version = "17";
-const java_package = "openjdk-" ++ java_version ++ "-jdk-headless";
-pub const java_home = "/usr/lib/jvm/java-" ++ java_version ++ "-openjdk-" ++ switch (@import("builtin").cpu.arch) {
-    .aarch64 => "arm64",
-    else => "amd64",
+/// What each release has under a name of its own: PowerShell's ICU, `dig`, `7z`, and the JDK that
+/// is GitHub's default there (`Java`).
+fn releasePackages(comptime r: ubuntu.Release) []const []const u8 {
+    return switch (r) {
+        .noble => &.{ "libicu74", "dnsutils", "p7zip-full", Java.of(r).package },
+        .resolute => &.{ "libicu78", "bind9-dnsutils", "7zip", Java.of(r).package },
+    };
+}
+
+/// A release's JDK, and where Ubuntu's package puts it. A job there gets it as `JAVA_HOME` and
+/// `env_name`, GitHub's name for it (on Arm as well, by its image's list).
+pub const Java = struct {
+    version: []const u8,
+    package: []const u8,
+    home: []const u8,
+    env_name: []const u8,
+
+    pub fn of(r: ubuntu.Release) Java {
+        return switch (r) {
+            .noble => comptime make("17"),
+            .resolute => comptime make("25"),
+        };
+    }
+
+    fn make(comptime v: []const u8) Java {
+        return .{
+            .version = v,
+            .package = "openjdk-" ++ v ++ "-jdk-headless",
+            .home = "/usr/lib/jvm/java-" ++ v ++ "-openjdk-" ++ switch (@import("builtin").cpu.arch) {
+                .aarch64 => "arm64",
+                else => "amd64",
+            },
+            .env_name = "JAVA_HOME_" ++ v ++ "_X64",
+        };
+    }
 };
-pub const java_home_name = "JAVA_HOME_" ++ java_version ++ "_X64";
 
 /// The tools that GitHub's `ubuntu-latest` has and the Ubuntu archive has no current version of,
-/// at the versions its image lists (actions/runner-images, Ubuntu2404-Readme.md, 20261129.29.1).
+/// at the versions its image lists (actions/runner-images: Ubuntu2404-Readme.md
+/// 20261129.29.1, Ubuntu2604-Readme.md 20261214.36.1).
 /// Each is pinned by version and by the SHA-256 of its download, for amd64 and arm64, and the
 /// provisioning fails on any other digest. Where each digest was checked:
 /// - Node.js: nodejs.org's SHASUMS256.txt, its signature by a release key (nodejs/release-keys).
@@ -105,38 +131,95 @@ pub const java_home_name = "JAVA_HOME_" ++ java_version ++ "_X64";
 /// - Yarn 1: the npm registry's tarball, against the registry's sha512 `integrity`. No native
 ///   code and no dependencies, so unpacked as npm would (`npm i -g`), without asking the registry.
 /// - Maven: archive.apache.org's tarball, its signature by a key in Maven's KEYS. It runs
-///   on the image's JDK (`java_home`), or on setup-java's.
+///   on the image's JDK (`Java`), or on setup-java's.
 /// - The Docker CLI and buildx: download.docker.com's `docker-ce-cli` and `docker-buildx-plugin`
-///   for noble, as Docker's apt repository lists them in Packages, whose hash is in the
+///   for the release, as Docker's apt repository lists them in Packages, whose hash is in the
 ///   InRelease signed by Docker's key (9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88). The
 ///   CLI only: the job's Docker API answers it at /var/run/docker.sock (`native/docker_api.zig`).
 /// - gh: the GitHub CLI's release tarball, against the release's checksums file.
 /// - PowerShell (`shell: pwsh`): its release's tarball, against the release's hashes.sha256.
-pub const provisioned_tools = struct {
-    pub const node = "22.23.5";
-    pub const yarn = "1.22.22";
-    pub const maven = "3.10.2";
-    pub const docker_cli = "28.0.4";
-    pub const buildx = "0.39.1";
-    pub const gh = "2.106.0";
-    pub const powershell = "7.6.10";
+pub const Tools = struct {
+    node: []const u8,
+    yarn: []const u8 = "1.22.22",
+    maven: []const u8,
+    maven_sha: []const u8,
+    docker_cli: []const u8,
+    /// The CLI's package revision, and buildx's.
+    docker_deb: []const u8,
+    buildx_deb: []const u8,
+    buildx: []const u8 = "0.39.1",
+    gh: []const u8,
+    powershell: []const u8,
+    amd64: Digests,
+    arm64: Digests,
 
-    const docker_deb = "1~ubuntu.24.04~noble";
-    const docker_pool = "https://download.docker.com/linux/ubuntu/dists/noble/pool/stable/";
+    const Digests = struct { node: []const u8, cli: []const u8, buildx: []const u8, gh: []const u8, pwsh: []const u8 };
+
+    pub fn of(r: ubuntu.Release) Tools {
+        return switch (r) {
+            .noble => .{
+                .node = "22.23.5",
+                .maven = "3.10.2",
+                .maven_sha = "8ba13121794243e604dbca50439f6ae649ce602675a167129556fd502947b249",
+                .docker_cli = "28.0.4",
+                .docker_deb = "1~ubuntu.24.04~noble",
+                .buildx_deb = "1~ubuntu.24.04~noble",
+                .gh = "2.106.0",
+                .powershell = "7.6.10",
+                .amd64 = .{
+                    .node = "cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8",
+                    .cli = "b1069d84a0b4d9ecb196df7890e0aa872a738c227403507d0e9cb5aa7ce1568f",
+                    .buildx = "a9ecd4ab59dbd52f395d07712a840bc7d145c5f8bec4880d5531e0443aeceba5",
+                    .gh = "a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033",
+                    .pwsh = "e261cabc91c78a9afe8d1e5f24731ab0d38204735ab2ec94b0af55102652e10d",
+                },
+                .arm64 = .{
+                    .node = "2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09",
+                    .cli = "9f021d54d3337167e2e2928be5bcbcc9226aa7a7c80e7475a1a59ffe6abb964f",
+                    .buildx = "e9d8cb9bf7683a576c6ce4469799af65c78eec195bdc23ca3bc219cb3a83b35a",
+                    .gh = "5e8a0c51e1a8345f36bd0b8bb88604b6a5388df16f3ab3e3b9b6d794fa223a67",
+                    .pwsh = "439432cdecf4418413b9a8f547e3ab4d9b40e8e4258913ec3d15fc92c67a9235",
+                },
+            },
+            .resolute => .{
+                .node = "24.24.0",
+                .maven = "3.9.15",
+                .maven_sha = "36182f85e91128cd5c4608462ac92194e7a30638f65034de66f4e1b00600a6fc",
+                .docker_cli = "29.4.2",
+                .docker_deb = "2~ubuntu.26.04~resolute",
+                .buildx_deb = "1~ubuntu.26.04~resolute",
+                .gh = "2.107.0",
+                .powershell = "7.6.11",
+                .amd64 = .{
+                    .node = "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17",
+                    .cli = "1b8b6ae143c302702914f0dc1871308b8dc977d5fa4b4dbef27f05ff83877a7d",
+                    .buildx = "969bbbb85df032d7a3f79153e009fb42ad1e659fafcc2d15a8f73420bbde78a4",
+                    .gh = "3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270",
+                    .pwsh = "8c0150127a24e1d2058b725d205fde9c64217934f9ff7bb1b5e14ccc68a2d798",
+                },
+                .arm64 = .{
+                    .node = "1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31",
+                    .cli = "a13acad8bed9eb11898833a630c3c56f910eb597b20ae0ce6c5c6f1952b098fe",
+                    .buildx = "be64ebeab8719c48135002b5d46c97e40a5e182c9b8471f659598473582a972b",
+                    .gh = "2aa49071b5cc4665ae6f3af7d513f874fa9a648daf0aa4107f0630444ffbca1f",
+                    .pwsh = "92e565d57588b625d3f086b94101bc5b1250cc22d07f50b02b1f7313fee7ebb0",
+                },
+            },
+        };
+    }
 
     /// Each architecture's names and digests, set as shell variables.
-    const arches = "case $(dpkg --print-architecture) in " ++
-        "amd64) node_arch=x64 node_sha=cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8 " ++
-        "cli_sha=b1069d84a0b4d9ecb196df7890e0aa872a738c227403507d0e9cb5aa7ce1568f " ++
-        "buildx_sha=a9ecd4ab59dbd52f395d07712a840bc7d145c5f8bec4880d5531e0443aeceba5 " ++
-        "gh_sha=a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033 " ++
-        "pwsh_sha=e261cabc91c78a9afe8d1e5f24731ab0d38204735ab2ec94b0af55102652e10d ;; " ++
-        "arm64) node_arch=arm64 node_sha=2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09 " ++
-        "cli_sha=9f021d54d3337167e2e2928be5bcbcc9226aa7a7c80e7475a1a59ffe6abb964f " ++
-        "buildx_sha=e9d8cb9bf7683a576c6ce4469799af65c78eec195bdc23ca3bc219cb3a83b35a " ++
-        "gh_sha=5e8a0c51e1a8345f36bd0b8bb88604b6a5388df16f3ab3e3b9b6d794fa223a67 " ++
-        "pwsh_sha=439432cdecf4418413b9a8f547e3ab4d9b40e8e4258913ec3d15fc92c67a9235 ;; " ++
-        "*) echo \"provision: no pinned tools for $(dpkg --print-architecture)\" >&2; exit 1 ;; esac";
+    fn arches(comptime t: Tools) []const u8 {
+        const S = struct {
+            fn set(comptime node_arch: []const u8, comptime d: Digests) []const u8 {
+                return "node_arch=" ++ node_arch ++ " node_sha=" ++ d.node ++ " cli_sha=" ++ d.cli ++
+                    " buildx_sha=" ++ d.buildx ++ " gh_sha=" ++ d.gh ++ " pwsh_sha=" ++ d.pwsh ++ " ;; ";
+            }
+        };
+        return "case $(dpkg --print-architecture) in " ++
+            "amd64) " ++ S.set("x64", t.amd64) ++ "arm64) " ++ S.set("arm64", t.arm64) ++
+            "*) echo \"provision: no pinned tools for $(dpkg --print-architecture)\" >&2; exit 1 ;; esac";
+    }
 
     /// Downloads into a directory of its own, each checked before it is unpacked, which is then
     /// removed. Where each goes is where GitHub's image has it: node, npm and yarn under
@@ -145,58 +228,76 @@ pub const provisioned_tools = struct {
     /// downloads them when an addon is built, as it does for a setup-node version without them.
     /// One line of commands joined by `&&`, as the rest of the script: the "provisioned image"
     /// workflow passes it as one build argument, and those are a list of lines.
-    const commands = [_][]const u8{
-        arches,
-        "arch=$(dpkg --print-architecture)",
-        "tools=$(mktemp -d)",
-        "fetch() { curl -fsSL --retry 3 -o \"$tools/$1\" \"$2\" && echo \"$3  $tools/$1\" | sha256sum -c --quiet -; }",
-        "fetch node.tar.xz https://nodejs.org/dist/v" ++ node ++ "/node-v" ++ node ++ "-linux-$node_arch.tar.xz $node_sha",
-        "fetch yarn.tgz https://registry.npmjs.org/yarn/-/yarn-" ++ yarn ++
-            ".tgz c17d3797fb9a9115bf375e31bfd30058cac6bc9c3b8807a3d8cb2094794b51ca",
-        "fetch maven.tar.gz https://archive.apache.org/dist/maven/maven-3/" ++ maven ++ "/binaries/apache-maven-" ++ maven ++
-            "-bin.tar.gz 8ba13121794243e604dbca50439f6ae649ce602675a167129556fd502947b249",
-        "fetch cli.deb " ++ docker_pool ++ "$arch/docker-ce-cli_" ++ docker_cli ++ "-" ++ docker_deb ++ "_$arch.deb $cli_sha",
-        "fetch buildx.deb " ++ docker_pool ++ "$arch/docker-buildx-plugin_" ++ buildx ++ "-" ++ docker_deb ++ "_$arch.deb $buildx_sha",
-        "fetch gh.tar.gz https://github.com/cli/cli/releases/download/v" ++ gh ++ "/gh_" ++ gh ++ "_linux_$arch.tar.gz $gh_sha",
-        // Its names for the architectures are Node's.
-        "fetch pwsh.tar.gz https://github.com/PowerShell/PowerShell/releases/download/v" ++ powershell ++
-            "/powershell-" ++ powershell ++ "-linux-$node_arch.tar.gz $pwsh_sha",
-        "tar -xJf \"$tools/node.tar.xz\" -C /usr/local --strip-components=1 --no-same-owner",
-        "rm -rf /usr/local/include/node /usr/local/share/doc/node /usr/local/CHANGELOG.md /usr/local/README.md /usr/local/LICENSE",
-        "mkdir -p /usr/local/lib/node_modules/yarn",
-        "tar -xzf \"$tools/yarn.tgz\" -C /usr/local/lib/node_modules/yarn --strip-components=1 --no-same-owner",
-        "ln -sf ../lib/node_modules/yarn/bin/yarn.js /usr/local/bin/yarn",
-        "ln -sf ../lib/node_modules/yarn/bin/yarn.js /usr/local/bin/yarnpkg",
-        "tar -xzf \"$tools/maven.tar.gz\" -C /usr/share --no-same-owner",
-        "ln -sf /usr/share/apache-maven-" ++ maven ++ "/bin/mvn /usr/bin/mvn",
-        "dpkg -i \"$tools/cli.deb\" \"$tools/buildx.deb\" >/dev/null",
-        "tar -xzf \"$tools/gh.tar.gz\" -C \"$tools\" --no-same-owner",
-        "install -m 0755 \"$tools\"/gh_*/bin/gh /usr/bin/gh",
-        "mkdir -p /opt/microsoft/powershell/7",
-        "tar -xzf \"$tools/pwsh.tar.gz\" -C /opt/microsoft/powershell/7 --no-same-owner",
-        "chmod 0755 /opt/microsoft/powershell/7/pwsh",
-        "ln -sf /opt/microsoft/powershell/7/pwsh /usr/bin/pwsh",
-        "rm -rf \"$tools\"",
-    };
+    fn commands(comptime t: Tools) []const []const u8 {
+        const docker_pool = "https://download.docker.com/linux/ubuntu/dists/" ++
+            t.docker_deb[std.mem.lastIndexOfScalar(u8, t.docker_deb, '~').? + 1 ..] ++ "/pool/stable/";
+        return &.{
+            t.arches(),
+            "arch=$(dpkg --print-architecture)",
+            "tools=$(mktemp -d)",
+            "fetch() { curl -fsSL --retry 3 -o \"$tools/$1\" \"$2\" && echo \"$3  $tools/$1\" | sha256sum -c --quiet -; }",
+            "fetch node.tar.xz https://nodejs.org/dist/v" ++ t.node ++ "/node-v" ++ t.node ++ "-linux-$node_arch.tar.xz $node_sha",
+            "fetch yarn.tgz https://registry.npmjs.org/yarn/-/yarn-" ++ t.yarn ++
+                ".tgz c17d3797fb9a9115bf375e31bfd30058cac6bc9c3b8807a3d8cb2094794b51ca",
+            "fetch maven.tar.gz https://archive.apache.org/dist/maven/maven-3/" ++ t.maven ++ "/binaries/apache-maven-" ++ t.maven ++
+                "-bin.tar.gz " ++ t.maven_sha,
+            "fetch cli.deb " ++ docker_pool ++ "$arch/docker-ce-cli_" ++ t.docker_cli ++ "-" ++ t.docker_deb ++ "_$arch.deb $cli_sha",
+            "fetch buildx.deb " ++ docker_pool ++ "$arch/docker-buildx-plugin_" ++ t.buildx ++ "-" ++ t.buildx_deb ++ "_$arch.deb $buildx_sha",
+            "fetch gh.tar.gz https://github.com/cli/cli/releases/download/v" ++ t.gh ++ "/gh_" ++ t.gh ++ "_linux_$arch.tar.gz $gh_sha",
+            // Its names for the architectures are Node's.
+            "fetch pwsh.tar.gz https://github.com/PowerShell/PowerShell/releases/download/v" ++ t.powershell ++
+                "/powershell-" ++ t.powershell ++ "-linux-$node_arch.tar.gz $pwsh_sha",
+            "tar -xJf \"$tools/node.tar.xz\" -C /usr/local --strip-components=1 --no-same-owner",
+            "rm -rf /usr/local/include/node /usr/local/share/doc/node /usr/local/CHANGELOG.md /usr/local/README.md /usr/local/LICENSE",
+            "mkdir -p /usr/local/lib/node_modules/yarn",
+            "tar -xzf \"$tools/yarn.tgz\" -C /usr/local/lib/node_modules/yarn --strip-components=1 --no-same-owner",
+            "ln -sf ../lib/node_modules/yarn/bin/yarn.js /usr/local/bin/yarn",
+            "ln -sf ../lib/node_modules/yarn/bin/yarn.js /usr/local/bin/yarnpkg",
+            "tar -xzf \"$tools/maven.tar.gz\" -C /usr/share --no-same-owner",
+            "ln -sf /usr/share/apache-maven-" ++ t.maven ++ "/bin/mvn /usr/bin/mvn",
+            "dpkg -i \"$tools/cli.deb\" \"$tools/buildx.deb\" >/dev/null",
+            "tar -xzf \"$tools/gh.tar.gz\" -C \"$tools\" --no-same-owner",
+            "install -m 0755 \"$tools\"/gh_*/bin/gh /usr/bin/gh",
+            "mkdir -p /opt/microsoft/powershell/7",
+            "tar -xzf \"$tools/pwsh.tar.gz\" -C /opt/microsoft/powershell/7 --no-same-owner",
+            "chmod 0755 /opt/microsoft/powershell/7/pwsh",
+            "ln -sf /opt/microsoft/powershell/7/pwsh /usr/bin/pwsh",
+            "rm -rf \"$tools\"",
+        };
+    }
 
-    pub const script = script: {
-        var out: []const u8 = commands[0];
-        for (commands[1..]) |c| out = out ++ " && " ++ c;
-        break :script out;
-    };
+    pub fn script(comptime t: Tools) []const u8 {
+        comptime {
+            var out: []const u8 = "";
+            for (t.commands(), 0..) |c, n| out = out ++ (if (n == 0) "" else " && ") ++ c;
+            return out;
+        }
+    }
 };
 
-pub const provision_script = "apt-get update -qq && DEBIAN_FRONTEND=noninteractive " ++
-    "apt-get install -y -qq --no-install-recommends " ++ packageList() ++
-    " >/dev/null && rm -rf /var/lib/apt/lists/* && " ++ provisioned_tools.script;
+/// The release's packages and tools installed, on its image: the root variant's whole script.
+fn installScript(comptime r: ubuntu.Release) []const u8 {
+    return "apt-get update -qq && DEBIAN_FRONTEND=noninteractive " ++
+        "apt-get install -y -qq --no-install-recommends " ++ packageList(r) ++
+        " >/dev/null && rm -rf /var/lib/apt/lists/* && " ++ Tools.of(r).script();
+}
 
-pub const provision_runner_script = provision_script ++
-    " && (id -u " ++ runner_user ++ " >/dev/null 2>&1 || " ++
+const runner_user_script = " && (id -u " ++ runner_user ++ " >/dev/null 2>&1 || " ++
     "useradd -m -u 1001 -s /bin/bash " ++ runner_user ++ ")" ++
     " && printf '%s\\n' '" ++ runner_user ++ " ALL=(ALL) NOPASSWD:ALL' > " ++
     "/etc/sudoers.d/" ++ runner_user ++ " && chmod 0440 /etc/sudoers.d/" ++ runner_user ++
     " && mkdir -p " ++ work_root ++ " " ++ docker_home ++ runnerCacheDirs() ++
     " && chown -R " ++ runner_user ++ ":" ++ runner_user ++ " /github " ++ runner_home;
+
+/// What a release's image is provisioned with, and with `as_runner` the user that steps run as.
+pub fn provisionScript(release: ubuntu.Release, as_runner: bool) []const u8 {
+    switch (release) {
+        inline else => |r| {
+            const install = comptime installScript(r);
+            return if (as_runner) install ++ runner_user_script else install;
+        },
+    }
+}
 
 /// The package caches' directories under the user's home, made in advance: a cache mount's
 /// missing parents are made as root (`/home/runner/go` for `/home/runner/go/pkg/mod`), and then the
@@ -358,10 +459,10 @@ pub fn uvEnvPath(arena: Allocator, cache_path: []const u8, ref: []const u8) ![]c
     );
 }
 
-fn packageList() []const u8 {
+fn packageList(comptime r: ubuntu.Release) []const u8 {
     comptime {
         var out: []const u8 = "";
-        for (provision_packages, 0..) |p, n| out = out ++ (if (n == 0) "" else " ") ++ p;
+        for (provision_packages ++ releasePackages(r), 0..) |p, n| out = out ++ (if (n == 0) "" else " ") ++ p;
         return out;
     }
 }
@@ -450,7 +551,7 @@ pub fn basePlan(
         );
         return error.BaseContainerFailed;
     };
-    const provision = opts.provision and std.mem.eql(u8, job_image, default_image);
+    const provision = opts.provision and ubuntu.Release.of(job_image) != null;
     const ran_marker = opts.test_ran_marker orelse ran: {
         var raw: [12]u8 = undefined;
         io.random(&raw);
@@ -1022,10 +1123,18 @@ pub fn usesZig(job: job_mod.Job) bool {
 }
 
 test "every tool the provision script downloads is checked against a pinned digest, on amd64 and arm64" {
-    const script = provisioned_tools.script;
+    for (std.enums.values(ubuntu.Release)) |r| switch (r) {
+        inline else => |release| try expectPinned(release),
+    };
+}
+
+fn expectPinned(comptime release: ubuntu.Release) !void {
+    const script = comptime Tools.of(release).script();
+    const root = provisionScript(release, false);
+    const runner = provisionScript(release, true);
     var fetches: usize = 0;
     // One line, as the "provisioned image" workflow needs it.
-    try std.testing.expect(std.mem.indexOfScalar(u8, provision_runner_script, '\n') == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, runner, '\n') == null);
     var lines = std.mem.splitSequence(u8, script, " && ");
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "fetch ")) continue;
@@ -1058,8 +1167,8 @@ test "every tool the provision script downloads is checked against a pinned dige
     // Node, Yarn, Maven, the Docker CLI, buildx, gh and PowerShell.
     try std.testing.expectEqual(@as(usize, 7), fetches);
     // In both variants, and before the runner variant's user is made.
-    try std.testing.expect(std.mem.indexOf(u8, provision_script, script) != null);
-    try std.testing.expect(std.mem.startsWith(u8, provision_runner_script, provision_script));
+    try std.testing.expect(std.mem.indexOf(u8, root, script) != null);
+    try std.testing.expect(std.mem.startsWith(u8, runner, root));
 }
 
 test "a repo-scope Zig job mounts cargo's crate caches (a Zig build may run cargo), an untrusted one and a plain one do not" {

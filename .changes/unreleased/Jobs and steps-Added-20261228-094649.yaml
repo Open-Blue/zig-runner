@@ -1,0 +1,6 @@
+component: Jobs and steps
+kind: Added
+body: 'Jobs run on the Ubuntu their label names: `ubuntu-latest` and `ubuntu-26.04` get 26.04, `ubuntu-24.04` stays. `RUNNER_IMAGE=ubuntu:24.04` keeps every job on 24.04.'
+time: 2026-12-28T09:46:49.907282-05:00
+custom:
+    PR: ""

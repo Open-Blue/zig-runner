@@ -422,6 +422,26 @@ request beyond `/_ping`, `/version` and `/info` is not stored for replay in the 
 `volumes:` are at or around `/var/run/docker.sock` gets no API, and says so in "Set up job". The
 later stages (`push`, compose and BuildKit) are planned in the same document.
 
+### Which Ubuntu a job runs on
+
+A job without `container:` runs on the release its `runs-on` names, as on GitHub:
+
+| Label | Release |
+|---|---|
+| `ubuntu-latest`, `ubuntu-26.04`, `ubuntu-26.04-arm` | 26.04 |
+| `ubuntu-24.04`, `ubuntu-24.04-arm`, any other | 24.04 |
+
+- **A runner whose `RUNNER_LABELS` name one release, or none,** gives that one (24.04 for none) to
+  every job.
+- **A runner of both** looks at the job's `runs-on`. Gitea and Forgejo send it. GitHub does not, so
+  the runner asks GitHub with the job's own token; in a private repository that needs
+  `permissions: actions: read`. Without it the job runs on 24.04 and "Set up job" says why. Such a
+  runner keeps both images ready, so its store holds two.
+- **`RUNNER_IMAGE=ubuntu:24.04`** (or `ubuntu:26.04`, or an image of your own) gives every job that
+  one. Set it to keep `ubuntu-latest` jobs on 24.04.
+
+What each image has: [native-backend.md](native-backend.md#the-default-images-tools).
+
 ## Checking a machine
 
 `zig-runner --check` says whether this machine can run native jobs with the runner's settings,

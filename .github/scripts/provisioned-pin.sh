@@ -8,7 +8,7 @@
 #                                    the workflow gave them: the fingerprint the pin says. (That the
 #                                    fingerprint is this build's, the script's and the base image's, is
 #                                    a unit test's; this is that the registry holds what the pin says.)
-#   provisioned-pin.sh fingerprints  JSON for the workflow: per variant (root, runner), the image to build
+#   provisioned-pin.sh fingerprints  JSON for the workflow: per variant (24.04-root, ...), the image to build
 #                                    on, the fingerprint to tag with, and the script to run, all printed
 #                                    by the runner itself, so no second copy of the script exists.
 #   provisioned-pin.sh update        writes the pin from ghcr.io's tags of the current fingerprints:
@@ -23,14 +23,14 @@ pin_file=runner/src/steps/provisioned_pin.zig
 registry=https://ghcr.io/v2/open-blue/zig-runner-base
 label=dev.zig-runner.provision-fingerprint
 accept='application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
-variants=(root runner)
+# As provisioned.zig names them (`Variant`).
+variants=(24.04-root 24.04-runner 26.04-root 26.04-runner)
 
 # pin_of VARIANT FIELD: the field (fingerprint or digest) of the variant's pin.
 pin_of() {
-	awk -v v="$1" -v f="$2" '
-		$0 ~ "^pub const " v ": Pin" { inside = 1; next }
-		inside && $0 ~ "^    \\." f " = " { gsub(/^[^"]*"|",?$/, ""); print; exit }
-		inside && /^};/ { inside = 0 }' "$pin_file"
+	awk -v v="$1" -v f="$2" 'index($0, ".@\"" v "\" = ") {
+		if (match($0, "\\." f " = \"[^\"]*\"")) { split(substr($0, RSTART, RLENGTH), part, "\""); print part[2] }
+	}' "$pin_file"
 }
 
 # runner_bin: sets `bin` to a runner binary (ZIG_RUNNER_BIN, or one compiled here, removed when this
@@ -150,10 +150,7 @@ update() {
 				"(workflow_dispatch, on this branch) first" >&2
 			return 1
 		fi
-		sed -i "/^pub const $v: Pin/,/^};/{
-			s|\.fingerprint = \".*\"|.fingerprint = \"$fp\"|
-			s|\.digest = \".*\"|.digest = \"$digest\"|
-		}" "$pin_file"
+		sed -i "s|^    \.@\"$v\" = .*|    .@\"$v\" = .{ .fingerprint = \"$fp\", .digest = \"$digest\" },|" "$pin_file"
 		echo "provisioned-pin: $v: $fp-$v@$digest"
 	done
 	echo "provisioned-pin: written to $pin_file; run 'provisioned-pin.sh check' and commit it"

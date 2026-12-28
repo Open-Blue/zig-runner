@@ -264,11 +264,11 @@ jobs' cgroups need `/sys/fs/cgroup` writable, or `Delegate=yes` with `RUNNER_NAT
 The runner pulls and provisions the default image itself (P3). Where the build pins one
 (`runner/src/steps/provisioned_pin.zig`), a job in the default image pulls the pre-provisioned
 image the "provisioned image" workflow built instead
-(`ghcr.io/open-blue/zig-runner-base:<fingerprint>-<root|runner>@<digest>`). How much that saves
+(`ghcr.io/open-blue/zig-runner-base:<fingerprint>-<24.04|26.04>-<root|runner>@<digest>`). How much that saves
 depends on the disk, since unpacking writes 1.2 GB: a small job on an empty store took 20 s instead
 of 37 s on a fast disk, and 51 s instead of 56 s on a VM with a slow, shared one, where rounds
-varied by more than that (medians of 3, 2026-12-28). It also needs no Ubuntu mirror. Its fingerprint is `sha256(default_image, "\n", script)[:12]`, taken from the
-runner binary itself, so `set_up.zig` holds the only copy of the script. A failed pull is said in
+varied by more than that (medians of 3, 2026-12-28). It also needs no Ubuntu mirror. Its fingerprint is `sha256(base image, "\n", script, "\n", layout)[:12]`,
+taken from the runner binary itself, so `set_up.zig` holds the only copy of the script. A failed pull is said in
 "Set up job" and the base is provisioned with apt as before. `RUNNER_PROVISIONED_IMAGE=false`
 never pulls it.
 
@@ -280,22 +280,24 @@ rootfs's fingerprint (`Store.rootfsFingerprint`).
 
 #### The default image's tools
 
+There is one for Ubuntu 24.04 and one for 26.04, and a job gets the one its label names
+(`steps/ubuntu.zig`, `loop/job_image.zig`; [OPERATIONS.md](OPERATIONS.md#which-ubuntu-a-job-runs-on)).
 The provisioning installs what workflows written for `ubuntu-latest` most often call without a
 setup action: the apt packages in `set_up.provision_packages` (git, build-essential, Python, psql,
 jq, curl and the like, and the dev libraries below), and the tools below, which the Ubuntu archive has no current version of.
-Each is the version GitHub's Ubuntu 24.04 image lists (actions/runner-images 20261129.29.1),
-downloaded from its vendor and checked against a SHA-256 written in `set_up.provisioned_tools`,
+Each is the version GitHub's image of that release lists (actions/runner-images 20261129.29.1 and
+20261214.36.1), downloaded from its vendor and checked against a SHA-256 written in `set_up.Tools`,
 for amd64 and arm64:
 
-| Tool | Version | From | Where |
-|---|---|---|---|
-| Node.js (`node`, `npm`, `npx`, `corepack`) | 22.23.5 | nodejs.org tarball (SHASUMS256.txt, signed by a release key) | /usr/local |
-| Yarn 1 (`yarn`, `yarnpkg`) | 1.22.22 | registry.npmjs.org tarball (the registry's sha512) | /usr/local/lib/node_modules/yarn |
-| Maven (`mvn`) | 3.10.2 | archive.apache.org (signed, Maven's KEYS) | /usr/share/apache-maven-3.10.2 |
-| Docker CLI (`docker`) | 28.0.4 | download.docker.com `docker-ce-cli` for noble (signed InRelease) | /usr/bin |
-| Docker Buildx | 0.39.1 | download.docker.com `docker-buildx-plugin` | /usr/libexec/docker/cli-plugins |
-| GitHub CLI (`gh`) | 2.106.0 | github.com/cli/cli release (its checksums file) | /usr/bin |
-| PowerShell (`pwsh`, `shell: pwsh`) | 7.6.10 | github.com/PowerShell/PowerShell release (its hashes.sha256) | /opt/microsoft/powershell/7 |
+| Tool | On 24.04 | On 26.04 | From | Where |
+|---|---|---|---|---|
+| Node.js (`node`, `npm`, `npx`, `corepack`) | 22.23.5 | 24.24.0 | nodejs.org tarball (SHASUMS256.txt, signed by a release key) | /usr/local |
+| Yarn 1 (`yarn`, `yarnpkg`) | 1.22.22 | 1.22.22 | registry.npmjs.org tarball (the registry's sha512) | /usr/local/lib/node_modules/yarn |
+| Maven (`mvn`) | 3.10.2 | 3.9.15 | archive.apache.org (signed, Maven's KEYS) | /usr/share/apache-maven-<version> |
+| Docker CLI (`docker`) | 28.0.4 | 29.4.2 | download.docker.com `docker-ce-cli` for the release (signed InRelease) | /usr/bin |
+| Docker Buildx | 0.39.1 | 0.39.1 | download.docker.com `docker-buildx-plugin` | /usr/libexec/docker/cli-plugins |
+| GitHub CLI (`gh`) | 2.106.0 | 2.107.0 | github.com/cli/cli release (its checksums file) | /usr/bin |
+| PowerShell (`pwsh`, `shell: pwsh`) | 7.6.10 | 7.6.11 | github.com/PowerShell/PowerShell release (its hashes.sha256) | /opt/microsoft/powershell/7 |
 
 The Docker CLI is the client only: the daemon side is the job's Docker API at
 `/var/run/docker.sock` ("The job's Docker API"), where the CLI looks without `DOCKER_HOST`. Node's
@@ -305,7 +307,7 @@ not installed: the job's Docker API serves what most Compose files ask for, but 
 policies or `docker compose run` ([docker-api.md](docker-api.md), "Compose").
 
 **A display, and two libraries.** `xvfb` and `xauth` (`xvfb-run`, for browser tests), `libicu74`
-(PowerShell's), and `libncurses6` (MariaDB's client). The compatibility sweep's alpine,
+or `libicu78` (PowerShell's), and `libncurses6` (MariaDB's client). The compatibility sweep's alpine,
 FluentValidation and go-sql-driver/mysql each stopped for want of one. Measured on 2026-12-28 on
 zr-test2, amd64: Xvfb adds 235 MB (Mesa and LLVM, mostly) and 73 MB to the download, PowerShell with
 ICU 212 MB and 90 MB, `libncurses6` under 1 MB. The job's `/` went from 835 to 1241 MB, and the cold
@@ -319,11 +321,12 @@ GitHub's image has Chrome, Chromium, Edge and Firefox.
 
 **Small tools, and builds.** 25 packages of GitHub's list that workflows call without installing
 them (`set_up.provision_packages` has the names: autoconf, automake, libtool, ping, ip, 7z,
-shellcheck, sqlite3 and so on), CMake and Ninja, and Clang 18 beside GCC, which stays `cc`.
+shellcheck, sqlite3 and so on), CMake and Ninja, and the release's Clang (18 on 24.04) beside GCC,
+which stays `cc`.
 
-**A JDK.** OpenJDK 17 from the Ubuntu archive, without its GUI libraries. 17 is GitHub's default on
-Ubuntu 24.04 (Temurin, there). A job in the default image has `JAVA_HOME` and `JAVA_HOME_17_X64`,
-as on GitHub, unless it sets its own. Maven runs on it. Other versions are `actions/setup-java`'s.
+**A JDK.** OpenJDK from the Ubuntu archive, without its GUI libraries: 17 on Ubuntu 24.04 and 25 on
+26.04, GitHub's defaults there (Temurin's builds). A job in the default image has `JAVA_HOME` and
+`JAVA_HOME_17_X64` or `JAVA_HOME_25_X64`, as on GitHub, unless it sets its own. Maven runs on it. Other versions are `actions/setup-java`'s.
 
 What these four add, on amd64 (apt's own figures, 2026-12-28; 710 MB measured with `du` in all, and
 42 s to install in a container on zr-test3):

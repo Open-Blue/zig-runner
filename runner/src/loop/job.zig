@@ -918,8 +918,10 @@ pub fn execute(
         n.gate = c.gate;
         n.seed_builds = c.seed_builds;
     }
+    const chosen = try @import("job_image.zig").forJob(c.arena, c.io, cfg, job);
     var result = try job_steps.run(c.arena, c.io, .{
-        .image = c.cfg.image,
+        .image = chosen.image,
+        .image_note = chosen.note,
         .js_runtime = c.cfg.js_runtime,
         .gpa = c.gpa,
         .package_caches = c.cfg.package_caches,

@@ -93,7 +93,7 @@ build() {
 }
 
 # The default image, provisioned for steps run as the runner user, exported into a directory
-# (docs/native-backend.md, "The rootfs"): the image is the runner's own pin (default_image), the
+# (docs/native-backend.md, "The rootfs"): the image is the runner's own pin for 24.04, the
 # script its own (--provision-script). Writes $rootfs.ok, or $rootfs.failed, which `start` waits on,
 # and its pid to $out/rootfs.pid, so that `start` can tell a build that is slow from one that died.
 #
@@ -108,8 +108,7 @@ make_rootfs() {
 	mkdir -p "$out"
 	echo $$ >"$out/rootfs.pid"
 	bin=$(realpath "${1:?}")
-	image=$(tr -d '\n' <runner/src/steps.zig |
-		grep -oE '"ubuntu:[A-Za-z0-9._-]+" *\+\+ *"@sha256:[a-f0-9]{64}"' | tr -d '" +')
+	read -r image _ < <("$bin" --provisioned-image=24.04-runner)
 	script=$("$bin" --provision-script)
 	recipe=$(printf 'image %s\narch %s\nprovision script sha256 %s\n' "$image" "$(dpkg --print-architecture)" \
 		"$(printf '%s' "$script" | sha256sum | cut -d' ' -f1)")
@@ -166,7 +165,7 @@ make_rootfs() {
 }
 
 # rootfs_key: the cache key of make_rootfs's result, from the files that make it, read without a
-# build: the default image's digest and the provision script, packages included (steps.zig and
+# build: the default image's digest and the provision script, packages included (ubuntu.zig and
 # steps/set_up.zig, whole, so nothing in them is missed), make_rootfs itself and apt.sh (whose
 # mirror-suffix leaves the sources), and the architecture. A key that holds more than the rootfs
 # depends on only misses more often; make_rootfs checks the restored recipe against the binary's.
@@ -174,7 +173,7 @@ rootfs_key() {
 	local inputs
 	inputs=$({
 		sed -n '/^make_rootfs() {/,/^}/p' .github/scripts/e2e.sh
-		cat runner/src/steps.zig runner/src/steps/set_up.zig .github/scripts/apt.sh
+		cat runner/src/steps/ubuntu.zig runner/src/steps/set_up.zig .github/scripts/apt.sh
 	} | sha256sum | cut -c1-32)
 	echo "e2e-rootfs-v1-$(uname -s)-$(dpkg --print-architecture)-$inputs"
 }

@@ -886,8 +886,11 @@ const Warmer = struct {
             w.c.io.concurrent(giveWay, .{ w, &gave_way }) catch null
         else
             null;
+        var releases: job_steps.ubuntu.Offered.Buf = undefined;
+        const images: @import("loop/job_image.zig").Warm = .of(cfg, &releases);
         const result = w.calls.warm_native(arena, w.c.io, .{
-            .image = cfg.image,
+            .image = images.image,
+            .warm_too = images.too,
             .gpa = w.c.gpa,
             .package_caches = cfg.package_caches,
             .zig_seeds = zig_seeds,
@@ -2959,7 +2962,8 @@ test "the native pre-warm runs through the gate, for what a job gets, and a fail
     try std.testing.expectEqual(@as(u32, 1), FakeNative.calls.load(.acquire));
     // What a job is given: the runner's image and seeds, the native settings, and the warm's gate,
     // whose slot is held under the warm's own name while it runs.
-    try std.testing.expectEqualStrings(cfg.image, FakeNative.opts.image);
+    try std.testing.expectEqualStrings(job_steps.default_image, FakeNative.opts.image);
+    try std.testing.expectEqual(@as(usize, 0), FakeNative.opts.warm_too.len);
     try std.testing.expectEqual(@as(usize, 1), FakeNative.opts.zig_seeds.len);
     try std.testing.expectEqualStrings("/nonexistent/native", FakeNative.opts.native.?.store);
     try std.testing.expect(FakeNative.opts.native.?.gate == &w.gate);

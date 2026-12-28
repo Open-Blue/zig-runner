@@ -363,8 +363,7 @@ test_volume_seed: ?[]const u8 = null,
 
 /// What the runner configures (`RUNNER_BACKEND=native`).
 pub const Config = struct {
-    /// A directory holding the default image's filesystem, provisioned (`set_up.provision_script`,
-    /// or `provision_runner_script` for the runner user), used instead of pulling and provisioning
+    /// A directory holding the default image's filesystem, provisioned (`set_up.provisionScript`), used instead of pulling and provisioning
     /// it natively; "" to pull it (`RUNNER_NATIVE_ROOTFS`).
     rootfs: []const u8 = "",
     /// Pull the pre-provisioned default image (`provisioned.zig`) instead of pulling Ubuntu and
@@ -832,7 +831,7 @@ pub const Slot = struct { n: u32, lock: std.Io.File };
 /// The default image's PATH (`ubuntu:24.04`'s config), with the operator's rootfs, and BuildKit's
 /// default for an image whose config sets none.
 pub const image_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-/// `runner_user`'s ids in the provisioned image (`set_up.provision_runner_script`).
+/// `runner_user`'s ids in the provisioned image (`set_up.provisionScript`).
 const runner_uid = volumes.runner_uid;
 /// Overlay takes at most 500 lower layers, and its options one page: past this many, the stack
 /// is merged into one layer (`flatten`), which costs directories and hard links.
@@ -858,10 +857,10 @@ pub fn unsupported(io: std.Io, job: job_mod.Job, opts: job_steps.Options, cfg: C
     if (job.services.len > 0) if (servicesUnsupported(job, cfg)) |why| return why;
     // dpkg gives files to other users and groups (`root:adm`), which one mapped id cannot hold.
     if (std.os.linux.geteuid() != 0 and cfg.rootfs.len == 0 and opts.provision and
-        std.mem.eql(u8, job_steps.resolveImage(if (job.container) |jc| switch (jc.image) {
+        job_steps.ubuntu.Release.of(job_steps.resolveImage(if (job.container) |jc| switch (jc.image) {
             .lit => |l| l,
             .expr => "",
-        } else opts.image), job_steps.default_image))
+        } else opts.image)) != null)
         return "provisioning the default image needs a range of ids, which a rootless runner " ++
             "does not have (RUNNER_NATIVE_ROOTFS, or a root runner)";
     const as_runner = opts.step_user == .runner;
@@ -901,7 +900,7 @@ fn untrustedRefusal(cfg: Config) ?[]const u8 {
 pub fn containerUnsupported(job: job_mod.Job, opts: job_steps.Options, cfg: Config) ?[]const u8 {
     const jc = job.container orelse return null;
     const default_image = switch (jc.image) {
-        .lit => |l| std.mem.eql(u8, job_steps.resolveImage(l), job_steps.default_image),
+        .lit => |l| job_steps.ubuntu.Release.of(job_steps.resolveImage(l)) != null,
         .expr => true,
     };
     // A job the runner does not vouch for gets no API (`base`): a volume at its socket is then
@@ -2453,9 +2452,14 @@ fn imageOs(arena: Allocator, rootfs: []const u8) !?[]const u8 {
     return try std.fmt.allocPrint(arena, "ubuntu{s}", .{major});
 }
 
-/// Whether the job's image has the default image's JDK: an operator's own rootfs may not.
-fn hasJava(arena: Allocator, rootfs: []const u8) !bool {
-    return try sandbox.readFollowingIn(arena, rootfs, set_up.java_home ++ "/release", 64 << 10) == .text;
+/// The default image's JDK, where the job's image has it: an operator's own rootfs may not.
+fn imageJava(arena: Allocator, rootfs: []const u8) !?set_up.Java {
+    for (std.enums.values(job_steps.ubuntu.Release)) |r| {
+        const java: set_up.Java = .of(r);
+        const release = try std.fmt.allocPrint(arena, "{s}/release", .{java.home});
+        if (try sandbox.readFollowingIn(arena, rootfs, release, 64 << 10) == .text) return java;
+    }
+    return null;
 }
 
 test "JAVA_HOME: a job gets the image's JDK where there is one, and its own value wins" {
@@ -2466,19 +2470,20 @@ test "JAVA_HOME: a job gets the image's JDK where there is one, and its own valu
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const cfg = try testConfig(arena, &tmp);
-    var steps = [_]job_mod.Step{testStep("echo \"java[$JAVA_HOME][$" ++ set_up.java_home_name ++ "]\"")};
+    const java: set_up.Java = comptime .of(.resolute);
+    var steps = [_]job_mod.Step{testStep("echo \"java[$JAVA_HOME][$" ++ java.env_name ++ "]\"")};
     var job = testJob(&steps);
     const without = try runNativeJob(arena, cfg, job, .root);
     try expectLines(without.text, &.{"java[][]"});
 
-    const dir = "rootfs" ++ set_up.java_home;
+    const dir = "rootfs" ++ java.home;
     try tmp.dir.createDirPath(io, dir);
     try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/release", .data = "JAVA_VERSION=\"17\"\n" });
     const with = try runNativeJob(arena, cfg, job, .root);
-    try expectLines(with.text, &.{"java[" ++ set_up.java_home ++ "][" ++ set_up.java_home ++ "]"});
+    try expectLines(with.text, &.{"java[" ++ java.home ++ "][" ++ java.home ++ "]"});
     job.env = &.{.{ .name = "JAVA_HOME", .value = .{ .lit = "/mine" } }};
     const own = try runNativeJob(arena, cfg, job, .root);
-    try expectLines(own.text, &.{"java[/mine][" ++ set_up.java_home ++ "]"});
+    try expectLines(own.text, &.{"java[/mine][" ++ java.home ++ "]"});
 }
 
 test "ImageOS: Ubuntu's release as GitHub names it, nothing for another system or an image that does not say" {
@@ -2552,10 +2557,10 @@ fn baseEnv(b: *Backend, ev: *Evaluator, plan: anytype) !void {
     for (try ev.defaultEnv()) |e| try b.put(e.name, e.value);
     // Not in a `container:` job, which on GitHub does not see the machine's own variables either.
     if (ev.job.container == null) if (try imageOs(b.arena, b.rootfs)) |v| try b.put("ImageOS", v);
-    if (ev.job.container == null and b.envValue("JAVA_HOME") == null and try hasJava(b.arena, b.rootfs)) {
-        try b.put("JAVA_HOME", set_up.java_home);
-        try b.put(set_up.java_home_name, set_up.java_home);
-    }
+    if (ev.job.container == null and b.envValue("JAVA_HOME") == null) if (try imageJava(b.arena, b.rootfs)) |java| {
+        try b.put("JAVA_HOME", java.home);
+        try b.put(java.env_name, java.home);
+    };
     for (try ev.withoutReapplied(ev.job_env.items)) |e| try b.put(e.name, e.value);
     // Last, and set even when no tree was found, so a workflow's own value never stands in for
     // the runner's. Part of every step's key: see `checkToolTrees`.
@@ -3615,7 +3620,9 @@ pub const SeedBuilds = struct {
 const Warm = struct {
     /// The job's image (`job_steps.resolveImage`).
     image: []const u8,
-    /// Provisioned, as the default image is (`set_up.provision_script`).
+    /// Other releases of the default image, which other jobs of this runner start from.
+    too: []const job_steps.ubuntu.Release = &.{},
+    /// Provisioned, as the default image is (`set_up.provisionScript`).
     provision: bool,
     /// The step user is the runner user, not root (`Options.step_user`).
     as_runner: bool,
@@ -3650,11 +3657,10 @@ pub fn warm(b: *Backend, w: Warm, err_msg: *[]const u8) !Warmed {
     if (b.operator_rootfs.len > 0 and w.provision) {
         b.rootfs = b.operator_rootfs;
     } else {
-        const img = try b.fetchRootfs(w.image, null, w.provision, w.as_runner, err_msg);
-        out.pulled = img.pulled != null;
+        // `image` last: its rootfs is the one the seeds are built in.
+        for (w.too) |r| try b.warmImage(&out, r.image(), true, w.as_runner, err_msg);
+        try b.warmImage(&out, w.image, w.provision, w.as_runner, err_msg);
     }
-    out.image_ms = b.timings.lastMs(.image);
-    out.provision_ms = b.timings.lastMs(.provision);
     const started = std.Io.Clock.awake.now(b.io).toMilliseconds();
     for (w.seeds) |sd| {
         const s = try volumes.seedFor(arena, b.store_cfg.root, sd, w.as_runner);
@@ -3669,6 +3675,15 @@ pub fn warm(b: *Backend, w: Warm, err_msg: *[]const u8) !Warmed {
     }
     out.seed_ms = std.math.cast(u64, std.Io.Clock.awake.now(b.io).toMilliseconds() - started) orelse 0;
     return out;
+}
+
+fn warmImage(b: *Backend, out: *Warmed, image: []const u8, provision_it: bool, as_runner: bool, err_msg: *[]const u8) !void {
+    const provisionings = &b.timings.samples[@backingInt(phases.Phase.provision)];
+    const before = provisionings.items.len;
+    const img = try b.fetchRootfs(image, null, provision_it, as_runner, err_msg);
+    out.pulled = out.pulled or img.pulled != null;
+    out.image_ms += b.timings.lastMs(.image);
+    if (provisionings.items.len > before) out.provision_ms += b.timings.lastMs(.provision);
 }
 
 /// `e` as the "why" a refusal or note gives, or the task's cancel handed on: a cancel failed
@@ -5433,7 +5448,7 @@ const pull_deadline: std.Io.Duration = .fromSeconds(30 * 60);
 /// image is that directory instead, as in P1. Then who the image's `USER` is.
 fn prepareRootfs(b: *Backend, ev: *Evaluator, plan: anytype, err_msg: *[]const u8) !void {
     const arena = b.arena;
-    const default = std.mem.eql(u8, plan.job_image, job_steps.default_image);
+    const default = job_steps.ubuntu.Release.of(plan.job_image) != null;
     if (b.operator_rootfs.len > 0 and default and plan.provision) {
         b.rootfs = b.operator_rootfs;
         return;
@@ -5482,7 +5497,8 @@ fn fetchRootfs(
     const arena = b.arena;
     var why: []const u8 = "";
     var t = phases.now();
-    if (provision_it) if (try b.pullProvisioned(as_runner)) |img| {
+    const release: ?job_steps.ubuntu.Release = if (provision_it) .of(image) else null;
+    if (release) |r| if (try b.pullProvisioned(r, as_runner)) |img| {
         _ = b.timings.since(arena, .image, t);
         return img;
     };
@@ -5506,11 +5522,7 @@ fn fetchRootfs(
     ) else if (img.reused) |r| try std.fmt.allocPrint(arena, "Image: from the native store; {s}", .{r}) else "Image: from the native store");
     b.rootfs = img.rootfs;
     t = b.timings.since(arena, .image, t);
-    if (provision_it) b.rootfs = try b.provision(
-        img,
-        if (as_runner) set_up.provision_runner_script else set_up.provision_script,
-        err_msg,
-    );
+    if (release) |r| b.rootfs = try b.provision(img, set_up.provisionScript(r, as_runner), err_msg);
     _ = b.timings.since(arena, .provision, t);
     return img;
 }
@@ -5525,9 +5537,9 @@ const provisioned_pull_deadline: std.Io.Duration = .fromSeconds(5 * 60);
 /// `rootfs/<key>/rootfs`) shares, so `Store.rootfsFingerprint` and the step cache's keys never
 /// take one for the other. Null when none is pinned or the operator turned it off, and when the
 /// pull fails (the note says why): the caller pulls Ubuntu and provisions it with apt.
-fn pullProvisioned(b: *Backend, as_runner: bool) !?oci.Image {
+fn pullProvisioned(b: *Backend, release: job_steps.ubuntu.Release, as_runner: bool) !?oci.Image {
     const arena = b.arena;
-    const ref = try provisioned.reference(arena, b.provisioned_image, b.provisioned_pins, .of(as_runner)) orelse
+    const ref = try provisioned.reference(arena, b.provisioned_image, b.provisioned_pins, .of(release, as_runner)) orelse
         return null;
     var why: []const u8 = "";
     const img = b.pullBefore(ref, null, provisioned_pull_deadline, &why) catch |e| {
@@ -6363,8 +6375,7 @@ fn pullInto(
     return oci.pull(arena, gpa, io, store, req, why);
 }
 
-/// The default image provisioned (`set_up.provision_script`, or `provision_runner_script` when
-/// steps run as the runner user), in one cached exec: a native step
+/// The default image provisioned (`set_up.provisionScript`), in one cached exec: a native step
 /// on the pulled image, its layer keyed by the image, the script and its env (P2's
 /// `Store.KeyHasher`) and flattened onto the image (`ImageStore.flatten`), so it runs once per
 /// store. The provisioned rootfs is a whole tree with the image's ids, shared across slots and
@@ -8411,7 +8422,7 @@ test "a native job's tool cache is the step user's, as on Dagger; a later step f
     else
         &.{.root};
     for (users) |user| {
-        // What `set_up.provision_runner_script` gives the runner user: /tmp for all, /github and
+        // What `set_up.provisionScript` gives the runner user: /tmp for all, /github and
         // its home its own.
         if (user == .runner) {
             const rootfs = try std.fmt.allocPrint(arena, "{s}/rootfs", .{
@@ -8892,7 +8903,7 @@ pub fn requireRoot() !void {
     }
 }
 
-/// What `set_up.provision_runner_script` gives the runner user (/tmp for all, /github and its home
+/// What `set_up.provisionScript` gives the runner user (/tmp for all, /github and its home
 /// its own), in the tests' rootfs under `root`.
 pub fn runnerRootfs(arena: Allocator, root: []const u8) !void {
     const setup = try std.fmt.allocPrint(arena,
@@ -10147,7 +10158,7 @@ fn testImageLayersWith(arena: Allocator, etc_files: bool) ![]const []const u8 {
     try t.add(.{ .path = "etc/os-release", .body = "ID=ubuntu\nVERSION_ID=\"24.04\"\n" });
     try t.add(.{ .path = "etc/gone", .body = "x" });
     // An image of the operator's or a workflow's choosing may have the default image's JDK too.
-    try t.add(.{ .path = set_up.java_home[1..] ++ "/release", .body = "JAVA_VERSION=\"17\"\n" });
+    try t.add(.{ .path = comptime set_up.Java.of(.noble).home[1..] ++ "/release", .body = "JAVA_VERSION=\"17\"\n" });
     var t2: oci_layer.TestTar = .{ .a = arena };
     try t2.add(.{ .path = "etc/.wh.gone" });
     return arena.dupe([]const u8, &.{ try t.finish(), try t2.finish() });
@@ -12112,16 +12123,15 @@ test "native pre-provisioned image: pulled as the rootfs; nothing pinned, a stal
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg = try testConfig(arena, &tmp);
-    const fp = try arena.dupe(u8, &provisioned.fingerprint(.root));
-    const tag = try std.fmt.allocPrint(arena, "{s}-root", .{fp});
+    const fp = try arena.dupe(u8, &provisioned.fingerprint(.@"24.04-root"));
+    const tag = try std.fmt.allocPrint(arena, "{s}-24.04-root", .{fp});
     const img = try testregistry.testImage(arena, "test/base", tag, try testImageLayers(arena), "\"PATH=/usr/bin:/bin\"", false);
     var server: testregistry.Server = .{ .routes = img.routes };
     try server.start();
     defer server.stop();
     const repository = try server.image(arena, "test/base");
     const pins: provisioned.Pins = .{
-        .root = .{ .fingerprint = fp, .digest = img.index },
-        .runner = .{ .fingerprint = "", .digest = "" },
+        .of = .initDefault(provisioned.none, .{ .@"24.04-root" = .{ .fingerprint = fp, .digest = img.index } }),
         .repository = repository,
     };
 
@@ -12145,13 +12155,13 @@ test "native pre-provisioned image: pulled as the rootfs; nothing pinned, a stal
     // Not pinned for the runner variant, a pin made for another script, and the setting off:
     // nothing is pulled, and nothing is said.
     const stale: provisioned.Pins = .{
-        .root = .{ .fingerprint = "000000000000", .digest = img.index },
-        .runner = pins.runner,
+        .of = .initDefault(provisioned.none, .{ .@"24.04-root" = .{ .fingerprint = "000000000000", .digest = img.index } }),
         .repository = repository,
     };
     const before = server.requests.load(.acquire);
-    for ([_]struct { pins: provisioned.Pins, on: bool, as_runner: bool }{
+    for ([_]struct { pins: provisioned.Pins, on: bool, as_runner: bool, release: job_steps.ubuntu.Release = .noble }{
         .{ .pins = pins, .on = true, .as_runner = true },
+        .{ .pins = pins, .on = true, .as_runner = false, .release = .resolute },
         .{ .pins = stale, .on = true, .as_runner = false },
         .{ .pins = pins, .on = false, .as_runner = false },
     }) |case| {
@@ -12159,7 +12169,7 @@ test "native pre-provisioned image: pulled as the rootfs; nothing pinned, a stal
         cfg.provisioned_image = case.on;
         var b = try init(arena, std.testing.io, std.testing.allocator, cfg);
         defer b.deinit();
-        try std.testing.expect(try b.pullProvisioned(case.as_runner) == null);
+        try std.testing.expect(try b.pullProvisioned(case.release, case.as_runner) == null);
         for (b.notes.items) |n| try std.testing.expect(std.mem.indexOf(u8, n, "Provisioned image") == null);
     }
     try std.testing.expectEqual(before, server.requests.load(.acquire));
@@ -12169,14 +12179,13 @@ test "native pre-provisioned image: pulled as the rootfs; nothing pinned, a stal
     // (Not the digest the store has: an image it holds is found without asking the registry.)
     const unseen = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     cfg.provisioned_pins = .{
-        .root = .{ .fingerprint = fp, .digest = unseen },
-        .runner = pins.runner,
+        .of = .initDefault(provisioned.none, .{ .@"24.04-root" = .{ .fingerprint = fp, .digest = unseen } }),
         .repository = "127.0.0.1:1/test/base",
     };
     cfg.provisioned_image = true;
     var gone = try init(arena, std.testing.io, std.testing.allocator, cfg);
     defer gone.deinit();
-    try std.testing.expect(try gone.pullProvisioned(false) == null);
+    try std.testing.expect(try gone.pullProvisioned(.noble, false) == null);
     const said = gone.notes.getLast();
     try std.testing.expect(std.mem.indexOf(u8, said, "Provisioned image: could not pull 127.0.0.1:1/test/base:") != null);
     try std.testing.expect(std.mem.indexOf(u8, said, "provisioning with apt-get instead") != null);
@@ -12490,14 +12499,25 @@ test "an image's USER: by name, by uid, with a group, and what a rootless runner
     try std.testing.expectEqual([2]u32{ 0, 0 }, try b.imageUser("0"));
 }
 
-test "the default image pulled, ready made and provisioned natively, then a job in it (ZIG_RUNNER_TEST_PULL=1; needs the network)" {
-    try defaultImageJob(true);
-    try defaultImageJob(false);
+test "Ubuntu 24.04 pulled ready made, then a job in it (ZIG_RUNNER_TEST_PULL=1; needs the network)" {
+    try defaultImageJob(.noble, true);
 }
 
-/// One job in the default image on an empty store: from the pinned, provisioned image (`ready`), or
+test "Ubuntu 24.04 provisioned natively, then a job in it (ZIG_RUNNER_TEST_PULL=1; needs the network)" {
+    try defaultImageJob(.noble, false);
+}
+
+test "Ubuntu 26.04 pulled ready made, then a job in it (ZIG_RUNNER_TEST_PULL=1; needs the network)" {
+    try defaultImageJob(.resolute, true);
+}
+
+test "Ubuntu 26.04 provisioned natively, then a job in it (ZIG_RUNNER_TEST_PULL=1; needs the network)" {
+    try defaultImageJob(.resolute, false);
+}
+
+/// One job in a release's image on an empty store: from the pinned, provisioned image (`ready`), or
 /// the base image provisioned here.
-fn defaultImageJob(ready: bool) !void {
+fn defaultImageJob(comptime release: job_steps.ubuntu.Release, ready: bool) !void {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -12512,13 +12532,13 @@ fn defaultImageJob(ready: bool) !void {
     // No operator rootfs, nor the tests' binds: the image as pulled, provisioned.
     cfg.rootfs = "";
     cfg.binds = &.{};
-    // What GitHub's ubuntu-latest has and jobs call without a setup action (`set_up.provisioned_tools`).
+    // What GitHub's ubuntu-latest has and jobs call without a setup action (`set_up.Tools`).
     var steps = [_]job_mod.Step{
         testStep("set -e; git --version; python3 --version; jq --version; " ++
             "grep PRETTY /etc/os-release; node --version; npm --version; npx --version; yarn --version; " ++
             "docker --version; docker buildx version; gh --version; " ++
             "mvn -v; echo \"mvn $(readlink /usr/bin/mvn)\"; " ++
-            "\"$JAVA_HOME/bin/javac\" -version; echo \"java home: $JAVA_HOME_17_X64\"; " ++
+            "\"$JAVA_HOME/bin/javac\" -version; echo \"java home: $" ++ comptime set_up.Java.of(release).env_name ++ "\"; " ++
             "cmake --version; ninja --version; clang --version; cc --version; " ++
             // One command of each small tool's package, all of them there or the step fails.
             "for c in getfacl autoconf automake bison brotli dig flex ip ping libtoolize lz4 m4 ifconfig 7z parallel " ++
@@ -12552,6 +12572,7 @@ fn defaultImageJob(ready: bool) !void {
     log.setSecrets(try @import("../redact.zig").expand(arena, job.secrets));
     const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
+        .image = release.image(),
         .step_user = .root,
         .gpa = std.testing.allocator,
     }, job, &log);
@@ -12559,11 +12580,18 @@ fn defaultImageJob(ready: bool) !void {
     std.debug.print("{s}\n", .{text});
     if (res.runner_error) |e| std.debug.print("engine error: {s}\n", .{e});
     try std.testing.expect(res.succeeded);
-    const tools = set_up.provisioned_tools;
+    const tools = comptime set_up.Tools.of(release);
+    const java = comptime set_up.Java.of(release);
+    // What Ubuntu's own packages are at in each.
+    const own: []const []const u8 = switch (release) {
+        .noble => &.{ "cmake version 3.", "clang version 18", "cc (Ubuntu 13" },
+        .resolute => &.{ "cmake version 4.", "clang version 21", "cc (Ubuntu 15" },
+    };
+    for (own) |e| try std.testing.expect(std.mem.indexOf(u8, text, e) != null);
     for ([_][]const u8{
         "Image: ",                             if (ready) "(no apt-get install)" else "Provisioned natively in",
         "git version",                         "Python 3",
-        "jq-",                                 "Ubuntu 24.04",
+        "jq-",                                 "Ubuntu " ++ comptime release.version(),
         "v" ++ tools.node,                     tools.yarn,
         "Docker version " ++ tools.docker_cli, "github.com/docker/buildx v" ++ tools.buildx,
         "gh version " ++ tools.gh,             "mvn /usr/share/apache-maven-" ++ tools.maven ++ "/bin/mvn",
@@ -12571,10 +12599,9 @@ fn defaultImageJob(ready: bool) !void {
         "bc: 42",                              "display: :",
         "libncurses.so.6",                     "pwsh " ++ tools.powershell,
         "from-pwsh has 18",                    "exit code 1.",
-        "browser libraries: 4",                "java home: " ++ set_up.java_home,
-        "javac 17.",                           "Java version: 17.",
-        "cmake version 3.",                    "clang version 18",
-        "cc (Ubuntu 13",                       "small-tools-there",
+        "browser libraries: 4",                "java home: " ++ java.home,
+        "javac " ++ java.version ++ ".",       "Java version: " ++ java.version ++ ".",
+        "small-tools-there",
     }) |e| try std.testing.expect(std.mem.indexOf(u8, text, e) != null);
     try std.testing.expectEqual(!ready, std.mem.indexOf(u8, text, "Provisioned natively in") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "not-stopped") == null);
