@@ -613,8 +613,10 @@ pub const Admission = struct {
     }
 
     /// What a job past its ramp is still expected to take of the jobs' shared total: its estimate
-    /// less what it uses now, until it has been as big as it was learned to get, or its steps are
-    /// over. `ramp_ms` is when a job's memory shows, not when it peaks: a job that builds first
+    /// less what it uses now, until its steps are over. Once it has been as big as it was learned to
+    /// get, the most it has been stands for the estimate, and its margin is given back. Not its
+    /// room: a job can be as big twice (one that compiled at minute 2 and ran the tests at minute 3
+    /// was, and the job let in between the two took both to a thrash at the total). `ramp_ms` is when a job's memory shows, not when it peaks: a job that builds first
     /// peaked at minute 3, and one admitted beside it at 2m05s took both to the total, where the
     /// kernel kills. The machine's own room has a floor above it (`min_available_mb`), and is
     /// given back at the end of the ramp. Nothing for a name not learned: its estimate is the
@@ -625,8 +627,8 @@ pub const Admission = struct {
         // Its steps not set up yet (an image pulled for minutes): all of it is still to come.
         if (!s.native) return a.slotMb(s.*);
         const used = workingSetMb(a.io, s.cgroup() orelse return 0) orelse return 0;
-        if (@max(s.peak_mb, used) >= learned) return 0;
-        return a.slotMb(s.*) -| used;
+        const seen = @max(s.peak_mb, used);
+        return (if (seen >= learned) seen else a.slotMb(s.*)) -| used;
     }
 
     fn pendingCount(a: *const Admission) usize {
@@ -1515,7 +1517,7 @@ pub const Gate = struct {
     /// How a named job fares at the gate (`Gate.start`).
     const Start = union(enum) {
         /// It may run: it reserves its estimate from now, for `ramp_ms` or until it ends (of the
-        /// jobs' shared total for longer: `Admission.growMb`).
+        /// jobs' shared total until its steps are over: `Admission.growMb`).
         started,
         /// No room, and the job waits.
         wait: Hold,
@@ -3823,7 +3825,7 @@ const total_database = jobKey("o/r", "o/r/.github/workflows/ci.yml", "Database t
 const total_binaries = jobKey("o/r", "o/r/.github/workflows/ci.yml", "Binaries (same as zig build)");
 
 test "a job past its ramp keeps the room it is learned to need of the jobs' shared total" {
-    // What frees the room: the first job ends, or its peak is behind it.
+    // What frees the room: the first job ends, at once or after its peak. The peak alone does not.
     for ([_]enum { ends, peaked }{ .ends, .peaked }) |how| {
         var slots: [2]Admission.Slot = undefined;
         var f: TotalFixture = .{ .tmp = std.testing.tmpDir(.{}) };
@@ -3850,18 +3852,18 @@ test "a job past its ramp keeps the room it is learned to need of the jobs' shar
                 "1 job(s) needing 2.5 GB would pass it",
             try std.fmt.bufPrint(&text, "{f}", .{second.wait}),
         );
-        switch (how) {
-            .ends => {
-                _ = gates[0].ended();
-                try f.uses(0);
-            },
-            .peaked => {
-                // At its peak the total itself has no room; after it, what it uses is all it holds.
-                try f.uses(5689);
-                try std.testing.expectEqual(StartTag.wait, std.meta.activeTag(gates[1].start()));
-                try f.uses(1500);
-            },
+        if (how == .peaked) {
+            try f.uses(5700);
+            try std.testing.expectEqual(StartTag.wait, std.meta.activeTag(gates[1].start()));
+            // Smaller again, it can be as big again (zr-rock, 2026-12-28): it holds the most it has
+            // been, and its margin no longer.
+            try f.uses(1500);
+            try std.testing.expectEqual(StartTag.wait, std.meta.activeTag(gates[1].start()));
+            const now_ms = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+            try std.testing.expectEqual(@as(u64, 4200), f.pool.reserved(now_ms, 0, true).grow_mb);
         }
+        _ = gates[0].ended();
+        try f.uses(0);
         try std.testing.expectEqual(StartTag.started, std.meta.activeTag(gates[1].start()));
     }
 }
@@ -3985,6 +3987,8 @@ const Simulation = struct {
         runs_s: u32,
         /// When in its run it is biggest: `ramp_ms` is not it.
         peaks_s: u32,
+        /// When it is as big again, if it is (a compile, then the tests).
+        again_s: ?u32,
         peak_mb: u32,
         /// Ends when every job that is not a watcher has (the merge queue's fail-fast).
         watcher: bool,
@@ -3997,7 +4001,7 @@ const Simulation = struct {
         fn usesMb(j: *const Job, now_s: u32) u32 {
             if (j.state != .running) return 0;
             const at = now_s - j.started_s;
-            if (at == j.peaks_s) return j.peak_mb;
+            if (at == j.peaks_s or at == j.again_s) return j.peak_mb;
             return if (at < j.peaks_s) j.peak_mb / 3 else j.peak_mb / 2;
         }
     };
@@ -4026,6 +4030,7 @@ const Simulation = struct {
                 .watcher = watcher,
                 .offered = random.boolean(),
                 .level = random.intRangeAtMost(priority.Level, 0, priority.max_level),
+                .again_s = if (random.boolean()) random.uintLessThan(u32, steps) * step_s else null,
             };
             if (!sim.learned and random.boolean()) continue;
             _ = sim.f.pool.learned.record(j.key, j.peak_mb);
