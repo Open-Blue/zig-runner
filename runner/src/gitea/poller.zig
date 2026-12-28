@@ -22,6 +22,7 @@ const net = @import("../native/net.zig");
 const uuid = @import("../uuid.zig");
 const admission = @import("../admission.zig");
 const pick_mod = @import("pick.zig");
+const token_cmd = @import("../token_cmd.zig");
 
 const Allocator = std.mem.Allocator;
 const Client = client_mod.Client;
@@ -556,24 +557,40 @@ fn connect(c: loop.Runner) !Connected {
         client.uuid = "";
         client.token = "";
     };
-    if (cfg.gitea_registration_token.len == 0) {
-        try logfmt.line(c.err, .err, "config", "what=no_registration path={f}/{f} missing=RUNNER_GITEA_REGISTRATION_TOKEN", .{
-            logfmt.q(dir), logfmt.q(file),
+    // With an access token and a scope the runner registers itself (#952), on Forgejo outright.
+    const itself = cfg.gitea_registration_token.len == 0 and cfg.gitea_api_token.len > 0 and cfg.gitea_scope.len > 0;
+    if (cfg.gitea_registration_token.len == 0 and !itself) {
+        try logfmt.line(c.err, .err, "config", "what=no_registration path={f}/{f} missing=RUNNER_GITEA_REGISTRATION_TOKEN detail={f}", .{
+            logfmt.q(dir),                                                                                                   logfmt.q(file),
+            logfmt.q("or RUNNER_GITEA_API_TOKEN and RUNNER_GITEA_SCOPE, for the runner to register itself (docs/GITEA.md)"),
         });
         return .{ .exit = .config };
     }
-    const r = client.register(c.arena, c.io, .{
-        .name = c.name,
-        .token = cfg.gitea_registration_token,
-        .version = build_version.string,
-        .labels = labels,
-    }, &failure) catch |e| return explain(c, "register", e, failure);
-    const st: state_mod.State = .{
+    var refusal: token_cmd.Failure = .{};
+    const created: ?token_cmd.Created = if (itself and cfg.platform == .forgejo)
+        token_cmd.createForgejo(c.arena, c.io, cfg, cfg.gitea_scope, c.name, &refusal) catch |e|
+            return explainRefusal(c, "create_runner", e, refusal)
+    else
+        null;
+    const st: state_mod.State = if (created) |made| .{
         .url = cfg.gitea_url,
-        .id = r.id,
-        .uuid = r.uuid,
-        .token = r.token,
-        .name = r.name,
+        .id = made.id,
+        .uuid = made.uuid,
+        .token = made.token,
+        .name = c.name,
+    } else st: {
+        const token = if (itself)
+            (token_cmd.mintForge(c.arena, c.io, cfg, cfg.gitea_scope, &refusal) catch |e|
+                return explainRefusal(c, "registration_token", e, refusal)).token
+        else
+            cfg.gitea_registration_token;
+        const r = client.register(c.arena, c.io, .{
+            .name = c.name,
+            .token = token,
+            .version = build_version.string,
+            .labels = labels,
+        }, &failure) catch |e| return explain(c, "register", e, failure);
+        break :st .{ .url = cfg.gitea_url, .id = r.id, .uuid = r.uuid, .token = r.token, .name = r.name };
     };
     state_mod.save(c.arena, c.io, dir, file, st) catch |e| {
         // Not fatal: the runner works, and registers again at its next start.
@@ -582,6 +599,13 @@ fn connect(c: loop.Runner) !Connected {
             logfmt.q(dir), logfmt.q(file), e,
         }));
     };
+    // Saved first: a runner created is on the instance whatever comes next, and the next start uses it.
+    if (created != null) {
+        client.uuid = st.uuid;
+        client.token = st.token;
+        _ = client.declare(c.arena, c.io, .{ .version = build_version.string, .labels = labels }, &failure) catch |e|
+            return explain(c, "declare", e, failure);
+    }
     try c.log.say(try std.fmt.allocPrint(
         c.arena,
         "Gitea: registered runner '{s}' (id {d}) with labels: {s}",
@@ -604,6 +628,11 @@ fn explain(c: loop.Runner, what: []const u8, e: anyerror, failure: Failure) !Con
     }
     try c.err.flush();
     return .{ .exit = .github };
+}
+
+/// `explain`, for a call to the instance's API with the access token (`token_cmd`).
+fn explainRefusal(c: loop.Runner, what: []const u8, e: anyerror, r: token_cmd.Failure) !Connected {
+    return explain(c, what, if (e == error.Refused) error.Rejected else e, .{ .status = r.status, .message = r.message });
 }
 
 fn flavorOf(cfg: *const Config) client_mod.Flavor {
@@ -1308,6 +1337,83 @@ test "the start's downloads are made once the instance took the registration, an
     try std.testing.expectEqual(loop.Exit.done, try pool(r.runner(), 1, &warm));
     try std.testing.expectEqual(@as(u32, 1), warm.runs);
     try std.testing.expectEqual(@as(usize, 1), r.server.count("Declare"));
+}
+
+/// A pool that is told to stop before its first fetch: only its start is run.
+fn startOnly(r: *Rig) !loop.Exit {
+    _ = loop.stop_signals.fetchAdd(1, .acq_rel);
+    defer loop.stop_signals.store(0, .release);
+    return pool(r.runner(), 1, {});
+}
+
+const forge_reg = "{\"runner\":{\"id\":\"7\",\"uuid\":\"uuid-x\",\"token\":\"runner-token-x\",\"name\":\"zig-ab\"}}";
+
+test "on Forgejo a runner with an access token and a scope registers itself, declares its labels, and is kept (#952)" {
+    var r: Rig = undefined;
+    try r.init("forgejo");
+    defer r.deinit();
+    const s = &r.server;
+    r.cfg.gitea_registration_token = "";
+    r.cfg.gitea_api_token = "api-tok";
+    r.cfg.gitea_scope = "org:acme";
+    const path = "orgs/acme/actions/runners";
+    try s.reply(path, "201 Created", "{\"id\":7,\"uuid\":\"uuid-c\",\"token\":\"runner-token-c\"}");
+    try s.replyAlways("Declare", "200 OK", forge_reg);
+    try std.testing.expectEqual(loop.Exit.done, try startOnly(&r));
+    const made = s.nth(path, 0);
+    try std.testing.expectEqualStrings("POST", made.verb);
+    try std.testing.expectEqualStrings("Bearer api-tok", made.authorization);
+    try std.testing.expect(std.mem.indexOf(u8, made.body, "\"name\":\"") != null);
+    // Declared as the runner it was made, with no registration token anywhere.
+    try std.testing.expectEqualStrings("uuid-c", s.nth("Declare", 0).uuid);
+    try std.testing.expectEqualStrings("runner-token-c", s.nth("Declare", 0).token);
+    try std.testing.expectEqual(@as(usize, 0), s.count("Register"));
+    // Kept: started again without the access token, it is the same runner.
+    r.cfg.gitea_api_token = "";
+    try std.testing.expectEqual(loop.Exit.done, try startOnly(&r));
+    try std.testing.expectEqual(@as(usize, 1), s.count(path));
+    try std.testing.expectEqualStrings("uuid-c", s.nth("Declare", 1).uuid);
+    for ([_][]const u8{ r.out.written(), r.err_out.written() }) |said| {
+        try std.testing.expect(std.mem.indexOf(u8, said, "runner-token-c") == null);
+        try std.testing.expect(std.mem.indexOf(u8, said, "api-tok") == null);
+    }
+}
+
+test "on Gitea, and a Forgejo with no call to create a runner, it registers with a token it makes (#952)" {
+    for ([_][]const u8{ "gitea", "forgejo" }) |platform| {
+        var r: Rig = undefined;
+        try r.init(platform);
+        defer r.deinit();
+        const s = &r.server;
+        r.cfg.gitea_registration_token = "";
+        r.cfg.gitea_api_token = "api-tok";
+        r.cfg.gitea_scope = "repo:o/r";
+        const forgejo = std.mem.eql(u8, platform, "forgejo");
+        if (forgejo) try s.reply("repos/o/r/actions/runners", "405 Method Not Allowed", "");
+        try s.reply("repos/o/r/actions/runners/registration-token", "200 OK", "{\"token\":\"made-reg\"}");
+        try s.reply("Register", "200 OK", forge_reg);
+        try std.testing.expectEqual(loop.Exit.done, try startOnly(&r));
+        try std.testing.expectEqual(@as(usize, @intFromBool(forgejo)), s.count("repos/o/r/actions/runners"));
+        try std.testing.expect(std.mem.indexOf(u8, s.nth("Register", 0).body, "\"made-reg\"") != null);
+    }
+}
+
+test "an access token the forge refuses for the scope stops the pool with its words, and no token (#952)" {
+    for ([_][]const u8{ "gitea", "forgejo" }) |platform| {
+        var r: Rig = undefined;
+        try r.init(platform);
+        defer r.deinit();
+        r.cfg.gitea_registration_token = "";
+        r.cfg.gitea_api_token = "api-tok";
+        r.cfg.gitea_scope = "admin";
+        const path = if (std.mem.eql(u8, platform, "forgejo")) "admin/actions/runners" else "admin/actions/runners/registration-token";
+        try r.server.reply(path, "403 Forbidden", "{\"message\":\"required scope(s): [write:admin]\"}");
+        try std.testing.expectEqual(loop.Exit.github, try pool(r.runner(), 1, {}));
+        try std.testing.expect(std.mem.indexOf(u8, r.err_out.written(), "write:admin") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.err_out.written(), "http=403") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.err_out.written(), "api-tok") == null);
+        try std.testing.expectEqual(@as(usize, 0), r.server.count("Register"));
+    }
 }
 
 test "with no saved registration and no token the pool asks for one" {

@@ -36,12 +36,31 @@ be removed from the environment. Starting again declares the labels again, so a 
 instance's reason; delete the state file to register a new one. A state file left from another
 instance is not used.
 
+### Registering with an access token
+
+With `RUNNER_GITEA_API_TOKEN` and `RUNNER_GITEA_SCOPE` in place of a registration token, a runner with
+no saved registration registers itself at its first start (#952), so a new machine needs no visit
+to the instance's website:
+
+```sh
+RUNNER_GITEA_API_TOKEN=...          # an access token of an owner or admin of the scope
+RUNNER_GITEA_SCOPE=repo:acme/app    # or org:<name>, user, admin
+```
+
+On Forgejo it creates the runner outright (`POST /api/v1/<scope>/actions/runners`, seen on 16.0). On
+Gitea, and on a Forgejo without that call, it makes a registration token and registers with it. The
+access token needs the write scope that matches (below) and nothing more. It can manage every
+runner of its scope, so take it out of the environment once the runner has registered: the runner
+keeps only its own credentials, and does not need it to start again. Left there, a runner the
+instance has forgotten registers again at its next start. A `RUNNER_GITEA_REGISTRATION_TOKEN`, when
+set, is used instead.
+
 ### Making a registration token
 
 `zig-runner token` makes one from the command line, so a new machine needs no visit to the
 instance's website (#949). It reads the settings as the runner does, from the environment or
 `--env-file`, and uses `RUNNER_GITEA_API_TOKEN`: an access token of an owner or admin of the scope,
-which the runner itself never sends. On Gitea the token needs the write scope that matches:
+which the runner itself sends only to register (above). The token needs the write scope that matches:
 `write:repository` for a repository, `write:organization` for an organization, `write:user` for a
 user, `write:admin` for the instance.
 
@@ -53,7 +72,8 @@ sudo zig-runner token --env-file=/etc/zig-runner.env --scope=org:acme --write=/e
 ```
 
 `--scope` is `repo:<owner>/<name>`, `org:<name>`, `user` (the token's own user) or `admin` (the
-whole instance), as for `RUNNER_FORGEJO_JOB_PICK`, whose scope it takes when it is not given.
+whole instance). When it is not given, it is `RUNNER_GITEA_SCOPE`'s, or else
+`RUNNER_FORGEJO_JOB_PICK`'s.
 `--write` changes only that setting's lines, or adds one, and writes the file anew with mode 0600
 through a file beside it, renamed over it.
 
@@ -67,8 +87,8 @@ What each forge answers to `/api/v1/<scope>/actions/runners/registration-token`:
 The command asks each forge its own way first and the other way after a 404 or 405, for a version
 that moved. Forgejo 16 marks the `GET` deprecated in favour of `POST /api/v1/<scope>/actions/runners`
 (`{"name": ...}`), which registers a runner outright and answers its `uuid` and `token`, the
-credentials the runner otherwise gets from its own registration. The runner still registers itself
-with a registration token, so the command makes one of those.
+credentials the runner otherwise gets from its own registration. A runner that registers itself uses
+it; the command makes a registration token, which works for any runner.
 
 The same by hand, with the instance's own CLI on its host (no access token needed) or with `curl`:
 

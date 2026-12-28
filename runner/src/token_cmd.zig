@@ -11,8 +11,8 @@
 //!   on POST (a GET is 404: the path is taken for a runner's id), the same token each time until it
 //!   is reset; Forgejo 16 on GET (a POST is 405), a new one each time. Each is asked its own way
 //!   first and the other way after a 404 or 405, for a version that moved. Forgejo 16 marks the GET
-//!   deprecated, for `POST .../actions/runners`, which registers a runner outright; the runner
-//!   registers itself (`gitea/state.zig`), so it is not used here.
+//!   deprecated, for `POST .../actions/runners`, which registers a runner outright: what a runner
+//!   that registers itself uses there (`createForgejo`, `gitea/poller.zig`), not the command.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const config_mod = @import("config.zig");
@@ -136,6 +136,30 @@ pub fn mintForge(arena: Allocator, io: std.Io, cfg: *const Config, scope: []cons
         return error.Refused;
     }
     return parseToken(arena, r.body);
+}
+
+/// A runner's credentials, as Forgejo answers them for one it created.
+pub const Created = struct { id: i64, uuid: []const u8, token: []const u8 };
+
+/// Registers the runner `name` in `scope` on a Forgejo instance with `cfg.gitea_api_token` alone
+/// (#952): `POST .../actions/runners`, seen on 16.0. Null when the instance has no such call (404,
+/// 405), or no such scope: `mintForge` then says which. Its labels are for the runner to declare.
+pub fn createForgejo(arena: Allocator, io: std.Io, cfg: *const Config, scope: []const u8, name: []const u8, failure: *Failure) !?Created {
+    const url = try std.fmt.allocPrint(arena, "{s}/api/v1/{s}/actions/runners", .{
+        std.mem.trimEnd(u8, cfg.gitea_url, "/"), try scopePath(arena, scope),
+    });
+    const body = try std.json.Stringify.valueAlloc(arena, .{ .name = name }, .{});
+    // Never twice: each one answered makes a runner.
+    const r = try broker.request(arena, io, .POST, url, body, .{ .token = cfg.gitea_api_token, .resend = .never });
+    if (r.status == .not_found or r.status == .method_not_allowed) return null;
+    if (r.status.class() != .success) {
+        failure.* = .{ .status = r.status, .message = jitconfig.errorMessage(arena, r.body) };
+        return error.Refused;
+    }
+    const c = std.json.parseFromSliceLeaky(Created, arena, r.body, .{ .ignore_unknown_fields = true }) catch |e|
+        return if (e == error.OutOfMemory) error.OutOfMemory else error.BadResponse;
+    if (c.uuid.len == 0 or c.token.len == 0) return error.BadResponse;
+    return c;
 }
 
 pub const Token = struct {
