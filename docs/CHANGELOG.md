@@ -135,947 +135,1089 @@ More Docker commands work inside a job, rootless runners can run `services:`, me
 [Updating a machine](https://github.com/Open-Blue/zig-runner/blob/v1.3.0/docs/OPERATIONS.md#updating) · [Every commit since v1.2.0](https://github.com/Open-Blue/zig-runner/compare/v1.2.0...v1.3.0)
 
 ## v1.2.0 - 2026-12-19
+
+More real workflows run unchanged: common tools in the default image, build secrets and private images, and `actions/cache` on Gitea and Forgejo.
+
+**Before you upgrade**
+
+* One job may now use all the memory jobs share, instead of two thirds of it. `RUNNER_NATIVE_MEMORY_MAX_MB` sets a smaller limit.
+
 ### Added
-* The job's BuildKit API carries out provenance mode=max, which docker/build-push-action asks for on a public repository, where it used to refuse it: a stock public-repository workflow no longer needs provenance: mode=min. The predicate has everything mode=min's has, the Dockerfile under BuildKit's own metadata key, and the runner's plan (each stage, its base, and each step that makes a layer, with what it runs or copies and its layer's key) under a key of its own. It has no buildConfig: that is BuildKit's LLB, which the runner never makes, so none is invented. See docs/docker-api.md.
-* A buildx build (docker/build-push-action after docker/login-action) can start FROM, or COPY --from, a private image: the job's BuildKit API asks the client's session for its docker login, as BuildKit does (Auth/Credentials for the registry; for a token registry, GetTokenAuthority and FetchToken, so the client fetches the token itself and the runner sends the registry only the token). The credentials reach only the registry and its token service, and are never logged or stored. A private image the store holds is not served to a job without the same login, even by digest: a pinned reference pulled with credentials is now recorded under them, as a tag already was, for docker pull and container credentials too. See docs/docker-api.md.
-* A buildx build's RUN --mount=type=secret works through the job's Docker API, as BuildKit's does: docker buildx build --secret (and build-push-action's secrets:, secret-files: and secret-envs:) gives the RUN its secret, fetched from the client's session when the RUN runs, as a read-only file at /run/secrets/<id> or its target, with its mode, uid and gid, or as a variable (env=). A missing secret is skipped unless required, which fails the build naming it. The value is never in a layer, the store's keys, a provenance or a log: a RUN given another value is the same layer, as in BuildKit's cache, and a mode=max provenance lists the secrets by id, as Docker's does. The classic builder and Docker actions still refuse a secret mount, by name; ssh, bind and tmpfs mounts stay refused.
-* zig-runner --check says whether this machine can run native jobs before it has a token (#798): one line per check (the kernel, the user, the jobs' ids and network, IPv4 forwarding and the FORWARD policy, nftables, cgroups, the store's place, whether its caps and floor fit the disk, and one sandbox), then check: ready (exit 0) or check: not ready, N failures (exit 4). It needs no credentials, contacts no one, and changes nothing on the host: it turns on no forwarding, makes no nftables rule, cgroup or store, and runs its sandbox in a throwaway store with no network of its own. A store whose caps and floor are more than its disk can hold fails the check. So does anything less safe than the default (a FORWARD policy of ACCEPT, an iptables-legacy filter table, jobs without limits, an uncapped part of the store, a rootless runner) unless the operator accepts it by name with --accept-unsafe=NAME (rootless, forward-policy, iptables-legacy, cgroups, disk-uncapped), when it is still said as a warning and the check ends check: ready, N unsafe accepted. The runner's own start is unchanged. --check=pull also pulls the default image into the throwaway store and runs a step in it. --env-file=PATH reads an env file as systemd does, its values over the environment's, so sudo zig-runner --check --env-file=/etc/zig-runner.env sees what the service sees. fresh-install.sh checks the machine so before its tests.
-* docker buildx build --cache-from and --cache-to type=gha (build-push-action's cache-from: and cache-to:) work through the job's Docker API: the runner's layer store is the cache, in the job's repository and trust scope, so a fork's pull request never gives a layer to the repository's own builds, and nothing is sent to or fetched from GitHub's cache service. buildx used to drop a gha cache without a word; the other cache types (registry, inline and BUILDKIT_INLINE_CACHE, local, s3, azblob) and --no-cache with a gha export are refused by name.
-* CI's merge queue fails fast: a merge group's first failed required check cancels every run of its commit still going (the "Queue fail-fast" job, .github/scripts/queue-fail-fast.sh, on the pre-prod pool). GitHub keeps a failed entry in the queue until the entries ahead of it are decided, and its other jobs went on holding the free plan's few hosted runners ahead of groups that could still merge. See docs/CI.md.
-* The built-in checkout carries out actions/checkout's sparse-checkout and sparse-checkout-cone-mode, where a sparse-checkout used to fail the step as unsupported. The patterns (one a line, trimmed, blank lines dropped) are set after the fetch and before the checkout, in cone mode unless it is false, and the fetch takes --filter=blob:none, as actions/checkout v4+ does. The step cache keeps a sparse checkout and a full one apart, and hashFiles() hashes only the files the checkout left. An image with no git still gets the whole tree from the tarball, and the log says the patterns were not applied. See docs/native-backend.md.
-* A service whose image is given by an expression, such as image: postgres:${{ matrix.pg }}, runs natively: the image is evaluated with the job's contexts when the service starts and pulled then, where Set up job used to refuse the job. An image that evaluates to nothing fails Initialize containers, naming the service. See docs/native-backend.md.
-* docker buildx build (and build-push-action) with a --cache-from or --cache-to of type registry, inline (or the build argument BUILDKIT_INLINE_CACHE), local, s3 or azblob builds, where it used to fail: the cache is skipped, and the build's status says so in a warning naming its type and why (BuildKit's caches are keyed by LLB, which the runner never makes; its layer store is the build cache, which type=gha uses). --no-cache with a type=gha export builds too, warning that its layers are not kept for later builds. A malformed cache option is still refused. See docs/docker-api.md.
-* actions/cache saves and restores across runs on Gitea and Forgejo (#520): the runner serves the cache API the toolkit uses off github.com (v1, `_apis/artifactcache`) to its native jobs as ACTIONS_CACHE_URL, as act_runner and forgejo-runner serve theirs, so actions/cache@v4 and @v3, their restore and save actions, and the setup-* actions' caching work where they only warned before. Entries are cache volumes in the native store, kept per repository and trust scope (a fork's pull request neither restores the repository's entries nor writes what its own jobs restore) and per ref, restores falling back to the base branch and then the default branch as on GitHub, and are evicted with the other volumes under RUNNER_NATIVE_VOLUMES_MAX_MB. A job is known by its runtime token, from when its task starts to when it ends (docs/GITEA.md, "Artifacts and the cache").
-* A job container whose options:, ports: or volumes: are given by an expression, such as options: ${{ matrix.opts }}, - ${{ matrix.port }} or volumes: ${{ fromJSON(inputs.vols) }}, runs natively: the expressions are evaluated as the job starts and what they give is checked exactly as literal values are, before anything is mounted, published or run. A value that would be refused as written (a volume at the Docker socket, a range of ports, --privileged) is refused with the same reason, in Set up job as the job starts rather than before it. See docs/native-backend.md.
-* The default image has the tools GitHub's ubuntu-latest has that jobs most often call without a setup action: Node.js 22.23.5 (`node`, `npm`, `npx`, `corepack`), Yarn 1.22.22, Maven 3.10.2, the Docker CLI 28.0.4 with buildx 0.39.1 (talking to the job's Docker API), and gh 2.106.0, the versions GitHub's Ubuntu 24.04 image lists. Each is downloaded from its vendor and checked against a pinned SHA-256, for amd64 and arm64. Jobs that failed with `mvn: command not found`, `yarn: command not found`, no `node` for `npx pyright`, no `docker`, or `gh: command not found` after their setup actions passed now find them. There is no JDK (Maven uses the one setup-java gives, which a Maven workflow usually runs first): it would add 266 MB to the 306 MB these add, and about 11 s to the 8 s they add to a cold provisioning. See docs/native-backend.md, "The default image's tools".
-* EXPERIMENTAL: with `RUNNER_SCALE_SET=<name>` a pool listens as a runner scale set (#231), as GitHub's Actions Runner Controller does, instead of registering a runner per slot that takes whatever job it is handed. It sees each queued job before taking it, ranks the jobs by priority with aging (`RUNNER_PRIORITY_*`), and acquires only those the memory gate has room for; a job that does not fit stays in GitHub's queue until memory frees. An acquired job runs on a JIT runner as any other, and the trust gate still decides at its start. Needs a GitHub App that may manage self-hosted runners; workflows say `runs-on: <name>`. See docs/OPERATIONS.md, "Listening as a scale set".
+
+* Builds with `provenance: mode=max` work. ([#797](https://github.com/Open-Blue/zig-runner/pull/797))
+* Builds can start from private images, with the login from `docker/login-action`. ([#802](https://github.com/Open-Blue/zig-runner/pull/802))
+* `RUN --mount=type=secret` works. ([#818](https://github.com/Open-Blue/zig-runner/pull/818))
+* `zig-runner --check` says whether a machine can run jobs, before it has a token. ([#820](https://github.com/Open-Blue/zig-runner/pull/820))
+* `cache-from` and `cache-to` with `type=gha` work, from the runner's own store. ([#827](https://github.com/Open-Blue/zig-runner/pull/827))
+* The built-in checkout supports `sparse-checkout`. ([#830](https://github.com/Open-Blue/zig-runner/pull/830))
+* A service's image can be an expression, such as `postgres:${{ matrix.pg }}`. ([#828](https://github.com/Open-Blue/zig-runner/pull/828))
+* Other build cache types (`registry`, `inline`, `local`, `s3`) are skipped with a warning instead of failing the build. ([#832](https://github.com/Open-Blue/zig-runner/pull/832))
+* `actions/cache` saves and restores on Gitea and Forgejo. ([#842](https://github.com/Open-Blue/zig-runner/pull/842))
+* A job container's `options:`, `ports:` and `volumes:` can be expressions. ([#834](https://github.com/Open-Blue/zig-runner/pull/834))
+* The default image has Node.js, Yarn, Maven, the Docker CLI with buildx, and `gh`. ([#838](https://github.com/Open-Blue/zig-runner/pull/838))
+* Experimental: `RUNNER_SCALE_SET` makes a pool a GitHub scale set, which takes only the jobs it has memory for. ([#844](https://github.com/Open-Blue/zig-runner/pull/844))
+
 ### Fixed
-* fresh-install.sh, and every script that installs packages through .github/scripts/apt.sh, works on Debian and other systems that are not Ubuntu: apt.sh checked Ubuntu's archive for the machine's release (trixie, on Debian 13), found nothing there or on its Ubuntu mirrors, and failed before installing anything. Elsewhere than Ubuntu it now installs from the machine's own sources, with the same time bounds and no fallback mirror. Found by a fresh install on Debian 13 (#377).
-* docs/OPERATIONS.md, "Updating", checks a release with no GitHub login too: curl for the files and the release's own provenance bundle (zig-runner.provenance.intoto.jsonl) for gh attestation verify, which then needs no token. It names the gh it needs (2.49 or later; Ubuntu 26.04's packaged 2.46 has no gh attestation). Found by a fresh install of v1.1.0 (#377).
-* Under the hood, no change in behaviour: three of h2's tests joined their echo server's threads before ending its connections, so a connection could still be adding a thread to the list being joined. ThreadSanitizer caught it once on arm64 ("an unsupported call is answered at once with its status and message"). The connections now end first.
-* fresh-install.sh no longer leaves root's files in the checkout it is run from (#800). Under sudo, from a checkout of the user's own, the build runs as that user, and whatever in the checkout is not theirs when the script ends, passed or failed, is handed back to them: a later zig build there used to fail after minutes with only "configuration failed: AccessDenied", which is Zig's build runner's message and names no path.
-* A runner whose token GitHub refuses stops before it downloads anything (#799). Its start lists its registrations with GitHub first, and a list refused for the credentials (401, 403, 404) stops it as a refused registration does, with the same message and exit 2; only then does the native probe pull the default image and the Zig seeds download, about 87 MB on a new machine. A Gitea or Forgejo runner makes them once the instance took its registration. A GitHub that does not answer says nothing of the credentials, and the start goes on as before.
-* A native job's checkout or action fetch no longer leaves an empty /etc/zig-runner-gitconfig in the job's filesystem for the steps after it. The runner's git config is bound into the step from a tmpfs over an empty file, and the helper unmounted that bind through /proc/self/fd after the step's pivot_root, where /proc is the step's and the helper is no process in it, so the unmount failed and the empty file stayed. The file never held the config; nothing of a secret reached the disk. A step's script holding a secret was cleaned up by the runner after, so it was not affected.
-* CodeQL's init, analyze and upload-sarif are bumped together (4.39.6), and Dependabot now proposes them as one group: a bump of init or analyze alone failed CodeQL's analysis on its pull request (#776, #780).
-* CI's Database tests run on the pre-prod pool for this repository's own pull requests and the merge queue, as Tests (x86_64) and Release builds do, instead of waiting 3 to 12 minutes or more for one of GitHub's hosted runners; a fork's pull request and a push to main keep the hosted runner. The database is now the job's service container, everywhere, and its TLS (for pg.zig's client-certificate tests) is set up over SQL once it is healthy (`ci-database.sh tls`), so no step needs Docker. The pool's x86_64 machines need `vm.mmap_rnd_bits=28` for ThreadSanitizer (docs/OPERATIONS.md, "The pre-prod pool"): with Ubuntu's 32, its runtime asks for a `personality` the step's seccomp filter refuses, and that filter stays as it is.
-* CI's Changes jobs (ci and release), the git diff every other job waits for, run on the pre-prod pool for this repository's pull requests and the merge queue, as the pool's other jobs do: on a hosted runner they waited minutes for one to be free (2.5 minutes in one merge-queue run), and the whole run with them. A fork's pull request keeps the hosted runner. See docs/CI.md, "Where jobs run".
-* Dependabot's Rust updates come as one pull request a week per directory (runner/rust/zr-net and its fuzz crate), not one per crate, as CodeQL's actions do: each pull request runs the whole of CI twice, its own checks and then the merge queue, and four separate ones queued behind one another for an hour. A major version still comes on its own.
-* CI's jobs that need root on a fresh hosted runner (End to end, Live Gitea and Forgejo, and Native tests as root's four parts) run only in the merge queue, not on the pull request as well: on the free plan's few hosted runners each pull request asked for them twice, and they waited 3 to 12 minutes and more for a runner. On a pull request End to end and Live Gitea and Forgejo are skipped, and the root parts report from the pre-prod pool with their steps skipped. A failure they find takes the pull request out of the queue. See docs/CI.md, "Heavy jobs run in the merge queue".
-* A rootless runner reads Ubuntu's user-namespace restriction reliably: the sysctl's text was returned from the stack buffer it was read into, so whether the restriction was on (and the AppArmor hint in a sandbox refusal) could come from overwritten memory. Valgrind found it.
-* A fetch whose connection never comes up (a TLS handshake that hangs) is stopped once it has printed nothing for 60 seconds and tried again, for an action's fetch and for the built-in checkout. git has no connect time limit of its own, so such a fetch waited curl's 300 seconds, more than the job's whole retry budget, and failed Set up job or the checkout with "SSL connection timeout" without a retry. git now prints its progress (`--progress`), so a fetch that is connected and slow, and the checkout's quiet work after it, is never stopped.
-* A 403 that says the rate limit is spent (`X-RateLimit-Remaining: 0`) is retried even when its reset has already passed or is missing: a slow response or a clock that differs made it read as a refusal, and a log upload failed instead of trying again.
-* The native job's DNS probe sends its query again after 2 s with no answer, as the job's own resolver does, so one lost datagram is logged as dns_lookup_slow with resent=1 instead of dns_lookup_failed, which now means neither send was answered. On razorbill, every probe failure in 30 days was against the Wi-Fi router, which answers the host in about 29 ms and drops a single query now and then (#522). The probe's lines now carry resent=0 or 1. See docs/OPERATIONS.md.
-* On Gitea and Forgejo, `${{ github.workspace }}` is the job's workspace: the instance sends `"workspace": ""`, and the runner kept the empty value, where it fills a missing one, so chi's `GOPATH: ${{ github.workspace }}` was empty and its checkout path became `/src/github.com/...`. Empty `github.event_path`, `github.job` and `github.token` are filled the same way. The built-in checkout also takes an absolute `path:` inside the workspace, as actions/checkout does, and still refuses one outside it. See docs/GITEA.md.
-* On Gitea 28 and later, a reusable workflow's jobs are trusted exactly as the event that started their run would be: the instance sends them as `workflow_call` events, which the trust gate refused (in anyhow's CI, one refused job skipped seven more), and also sends the event it replaced (`gitea_workflow_call.original_event_name`), which the gate now judges, so a push to main's reusable jobs run and a pull request's, a fork's included, are still refused. An older instance's `workflow_call` jobs are still refused, with a message that says why and how to allow them. See docs/GITEA.md, "Trust".
-* On Gitea and Forgejo, the built-in checkout in a `container:` job whose image has no git downloads the instance's archive (`/api/v1/repos/{owner}/{repo}/archive/{sha}.tar.gz`, with the task's token) instead of GitHub's `/api/v3/.../tarball`, which is a 404 there (pgmgr's `golang:1.24-alpine` jobs failed at checkout). A step the runner itself fails (a download, a checkout input, an expression) now logs its reason as a `##[error]` line, with an annotation, as GitHub's runner does; the failed download's names the URL and the HTTP status, never the token. See docs/GITEA.md.
-* Native jobs that run at once no longer share a writable tool cache. Each job's steps see RUNNER_TOOL_CACHE through an overlay of the job's own over the volume, and what the job installs there is moved into the volume by rename when the job ends, never over a name the volume has. Two jobs whose setup action installed the same tool could write over a file the other was running: zig-clap's matrix, two jobs at once, failed with exit 126, `Text file busy`, when one job's setup-zig copied zig into /opt/hostedtoolcache while the other ran it. See docs/native-backend.md, "The tool cache's trees".
-* A Zig job no longer spends minutes in "Set up job" on the Zig cache seed. The sweep's zig-clap jobs spent 100-160 s in the caches phase, which was the seed's build (`zig build --help` compiling the build runner, 98 s on zr-test2), or a second job waiting for it, for a Zig release they did not even use. Now a job never waits for a seed being built, and a missing one is left to the pre-warm, which builds it in the background; the job runs without it. With RUNNER_PREWARM=false, or on a `container:` image, a job still builds a missing seed itself. See docs/native-backend.md.
-* A runner whose access token exchange fails on the network (a name lookup the resolver dropped once, a connection reset) tries it again after 1 s and 3 s, rather than ending its session, deleting its registration and registering again after a back-off. A refused exchange still fails at once. (#522)
-* A native job is no longer killed at two thirds of the memory all native jobs may have while the rest is free: by default one job may have all of it (RUNNER_NATIVE_MEMORY_MAX_MB still sets a smaller one). A runner that takes one job at a time on a 6 GiB VM killed its builds at 2 GB of 3.1. Whether a job fits is decided before it is taken, by the memory gate from what the job took before; a job is ended only when the jobs' memory is spent.
+
+* A runner whose token is refused stops before it downloads anything. ([#803](https://github.com/Open-Blue/zig-runner/pull/803))
+* The runner's git settings no longer leave an empty file in the job. ([#806](https://github.com/Open-Blue/zig-runner/pull/806))
+* The hint about Ubuntu's user-namespace restriction is reliable. ([#821](https://github.com/Open-Blue/zig-runner/pull/821))
+* A fetch whose connection hangs is stopped after 60 s and retried. ([#823](https://github.com/Open-Blue/zig-runner/pull/823))
+* A log upload is retried after GitHub's rate limit. ([#824](https://github.com/Open-Blue/zig-runner/pull/824))
+* One lost DNS packet is no longer logged as a failed lookup. ([#831](https://github.com/Open-Blue/zig-runner/pull/831))
+* `${{ github.workspace }}` is set on Gitea and Forgejo, and a checkout `path:` may be absolute. ([#836](https://github.com/Open-Blue/zig-runner/pull/836))
+* On Gitea 28 and later, reusable workflows run, trusted as the event that started them is. ([#836](https://github.com/Open-Blue/zig-runner/pull/836))
+* On Gitea and Forgejo, checkouts work in images with no git. ([#836](https://github.com/Open-Blue/zig-runner/pull/836))
+* Two jobs installing the same tool at once no longer break each other. ([#837](https://github.com/Open-Blue/zig-runner/pull/837))
+* A Zig job no longer waits minutes for its cache to be built. ([#843](https://github.com/Open-Blue/zig-runner/pull/843))
+* A runner whose token request fails on the network retries it instead of registering again. ([#840](https://github.com/Open-Blue/zig-runner/pull/840))
+* One job may use all the memory jobs share while the rest is free. ([#841](https://github.com/Open-Blue/zig-runner/pull/841))
+
 ### Security
-* The runner's TLS (GitHub's APIs, the live log feed, Postgres) is on rustls 0.23.49, which lists P-384 ahead of X25519 among the key exchanges it offers; the server still picks (github.com picks X25519, Actions' pipelines service P-384), and connections still complete in one round trip. Post-quantum key exchange (X25519MLKEM768) is still not offered: the ring crypto the runner builds with has none, which is why rustls now marks ring's provider deprecated.
+
+* TLS uses rustls 0.23.49. ([#808](https://github.com/Open-Blue/zig-runner/pull/808))
+
+Also changes to tests, CI, docs and code layout ([#795](https://github.com/Open-Blue/zig-runner/pull/795), [#796](https://github.com/Open-Blue/zig-runner/pull/796), [#804](https://github.com/Open-Blue/zig-runner/pull/804), [#807](https://github.com/Open-Blue/zig-runner/pull/807), [#813](https://github.com/Open-Blue/zig-runner/pull/813), [#814](https://github.com/Open-Blue/zig-runner/pull/814), [#815](https://github.com/Open-Blue/zig-runner/pull/815), [#816](https://github.com/Open-Blue/zig-runner/pull/816), [#819](https://github.com/Open-Blue/zig-runner/pull/819)).
+
+[Every commit since v1.1.0](https://github.com/Open-Blue/zig-runner/compare/v1.1.0...v1.2.0)
 
 ## v1.1.0 - 2026-12-17
+
+Docker works inside a job: `docker run`, `docker push` and `docker buildx build`. Machines can also start and stop with demand.
+
+**Before you upgrade**
+
+* A service's option is applied or the job fails naming it. Options such as `--memory` or `--privileged` used to be ignored.
+* Zig's and cargo's build caches are kept between a repository's trusted jobs by default. `RUNNER_ZIG_LOCAL_CACHE=false` and `RUNNER_CARGO_TARGET_CACHE=false` turn them off.
+* Jobs the runner does not vouch for no longer get the Docker API. `RUNNER_NATIVE_DOCKER_API_UNTRUSTED=true` gives it back.
+
 ### Added
-* The nightly Stress job runs on arm64 as well as x86_64 ("Stress (arm64, K/4)"): the concurrency-sensitive tests, 100 rounds under load, where weakly ordered memory can show a race that x86_64 hides. ThreadSanitizer and the store stress already ran on both.
-* A cancel-point sweep among the native tests: a job is cancelled at the end of each phase of its life (set-up, each step's sandbox, the layers it stores, its teardown), once as GitHub cancels it and once as the runner ends its task, and every time it must end promptly, leave no job directory, lock, cgroup, mount, descriptor or process behind, and leave the store so that the next job, with the same steps, runs. A GitHub cancel that lands while steps remain is reported cancelled, with the always() steps run. Every phase a plain job has is swept, as root and rootless; a phase added later fails the test until it is swept or listed.
-* docs/TRACE-A-JOB.md follows one small job through the runner, from GitHub's job message to its completion, naming the function at each stage, what it writes to disk and what the log shows, then what a rerun replays from the step cache and what a cancel mid-step does. docs/EXTENDING.md gives worked examples for adding a Docker API endpoint, a container option, a Dockerfile instruction or flag, and a workflow command or expression function: the files to change, the tests to add, and the rules each change follows.
-* The job's Docker API (RUNNER_NATIVE_DOCKER_API) serves docker run: docker run (attached or -d, with --rm, --name, -e, -w, -u, --entrypoint), docker create and start, logs (-f, --tail), wait, kill, stop, ps, inspect, rm and pull. Each container is a sandbox of the job's, as a service is: a fresh overlay on its image, the job's ids, capabilities, seccomp filter, network namespace and cgroup, no Docker socket and none of the job's volumes; its stdout and stderr are kept apart. Whatever still runs when the job ends, cancelled or not, is killed and waited for before the teardown. Options no step may have (--privileged, the host's network, devices, added capabilities) are refused with Docker's error; bind mounts and volumes, a TTY, stdin, other networks and the rest not built yet are answered 501, naming what is missing.
-* The git hooks show how long each running check has taken, once it has taken 5 s, beside its name in the spinner: `running build and tests 1m12s`. lefthook has no such option, so the hooks build their pinned lefthook from its own source with a small patch to its spinner (.githooks/lib/lefthook-elapsed.patch); the first push after this builds it again, once.
-* The job's Docker API serves `docker push` (RUNNER_NATIVE_DOCKER_API, stage 3 of #448): an image the job built or pulled goes to a registry with real OCI digests, its layers made gzip blobs once and kept in the image store, a base image's blobs mounted from its repository, with docker login's credentials (a password, an identity token or a registry token), which reach only the registry and its token service. `--all-tags` pushes each tag. Docker's progress is streamed to the CLI. A root runner's job does not push to a loopback, link-local or unspecified address, which is not the job's there.
-* CI: the secret scan (gitleaks, the "Secrets" check) now runs in the merge queue too, so that it can be a required check: a pull request whose commits hold a secret no longer reaches main because the check was not required.
-* Benchmarks for comparing release builds: runner/tools/hotbench.sh (the hot paths, SHA-256 and layer decoding) and runner/tools/netbench.sh (the HTTP client over TLS); docs/BENCHMARKS.md has what they measured for CPU-specific builds, the network library's opt-level and allocator, PGO and BOLT
-* Zig's local cache (RUNNER_ZIG_LOCAL_CACHE) and cargo's target directories (RUNNER_CARGO_TARGET_CACHE) are now kept between a repository's trusted jobs by default; RUNNER_ZIG_LOCAL_CACHE=false or RUNNER_CARGO_TARGET_CACHE=false turns either off. The cargo cache no longer sets CARGO_TARGET_DIR (nor needs the Zig local cache): the workspace's target/ stays a real directory with cargo's output in it, so reading target/release/<bin>, archiving or uploading target/, rm -rf target and cargo clean all work as without it. A job takes the repository's target directories when its first step runs (a re-run whose steps all replay from the step cache leaves them alone and stays a replay), and finds them at the same paths, built; when it ends the runner links each cargo target directory in its workspace (target/, or one a build put elsewhere inside it, such as runner/rust/target) back into the repository's cache: zig-runner's own CI job went from 102 s to 75 s on kingfisher. The step cache stays on: the first step stored after the take holds target/ whole, so it replays without the cache. Each job holds one of 4 slots per repository, so a concurrent job never changes another's target/; untrusted jobs keep theirs in their own workspace; a target directory past RUNNER_CARGO_TARGET_CACHE_MAX_MB (4096 by default) starts over. See docs/OPERATIONS.md, Cargo's caches.
-* `zig build` and `zig build test` print a one-line note when the clone's git hooks are off, with the command that turns them on; silent in CI. actionlint's version is pinned once, in `.github/scripts/actionlint.sh`, which CI and the hooks both run, and a failed hook says to fix and run the command again rather than how to skip the hooks.
-* A self-hosted pre-prod pool for CI: with the repository variable PREPROD_POOL naming a lane (x86_64, arm64), pull requests from this repository's own branches and the merge queue run Tests, Release builds and release's binary checks on the project's own machines ([self-hosted, pre-prod, x86_64] or arm64) instead of waiting for a hosted runner; unset, nothing changes. In the merge queue new "Tests (x86_64, cold)" and "Tests (arm64, cold)" checks run on GitHub's runners, cold. The runner's RUNNER_REFUSE_FORKS=true refuses every job whose pull request (or workflow_run) comes from another repository, or does not say where it comes from, so a fork that edits the workflows still runs nothing on the pool (docs/OPERATIONS.md, "The pre-prod pool"). The later rings are #550.
-* Native jobs' Docker API (RUNNER_NATIVE_DOCKER_API=true) serves BuildKit's API (#448, stage 5): docker buildx build, docker build (no longer DOCKER_BUILDKIT=0) and docker/build-push-action with buildx's docker driver build with the runner's own builder. --load, --push, --iidfile and --metadata-file work, with a mode=min SLSA provenance, pushed as an attestation in an image index as Docker does. What it cannot honour (provenance mode=max, SBOMs, cache import and export, --pull, other exporters and platforms, ...) fails the build naming it. DOCKER_BUILDKIT=0 docker build still uses the classic builder. See docs/docker-api.md.
-* Native jobs' Docker API (RUNNER_NATIVE_DOCKER_API=true) serves buildx's docker-container driver, docker/setup-buildx-action's default (#448, stage 5b): its moby/buildkit builder container is recorded and stood in for by the runner's own BuildKit, with no container run. docker buildx create --use, build --load (loaded under its tags, by the digest buildx reports) and --push (with its provenance) work as on the docker driver; a builder asking for what the stand-in cannot be (a BuildKit config with settings, binds, devices, other commands) is refused naming it. A build refused by the API now ends at once rather than after its gateway's wait. See docs/docker-api.md.
-* The QA ring (#550, ring 3): with the repository variable QA_POOL naming a lane (x86_64, arm64), every push to main runs the new `qa` workflow on the project's QA machines ([self-hosted, qa, x86_64] or arm64): the commit's own release binaries, built and checked for their hardening, run on each lane's architecture, the commit's tests with the QA runner's trusted caches, and a "QA verdict" check that passes only when those did and the merge queue's End to end passed on the same commit. A version tag is released only from a commit that passed (`release`'s new "QA passed" job, which publishes nothing otherwise), and `.github/scripts/qa-verdict.sh query <sha>` asks for a commit's verdict. The QA runner is a second unit beside pre-prod's, with its own env file and store (deploy/runner.qa.env.example), and runs only pushes to main and dispatches from it (docs/OPERATIONS.md, "The QA ring"). Unset, nothing changes.
-* RUNNER_IDLE_EXIT=15m (a duration; unset or 0, the default, is off): a pool none of whose runners has had a job for that long stops as on a SIGTERM, its waiting runners removing their registrations, and exits 6, a code of its own. A job that comes as it stops is never acquired, and GitHub hands it to another runner; a Gitea or Forgejo pool stops the same way. deploy/zig-runner-idle-poweroff.conf, a drop-in for the runner's unit, powers the machine off after exit 6 and after nothing else (not a crash, a systemctl stop or a deploy's restart), for a VM that holds its memory while it runs (docs/OPERATIONS.md, "Machines that run only when there is work").
-* `zig-runner scale`, for the host the runner machines live on: every 30 s it reads a repository's queued jobs (a token with "Actions: read" alone) and, for a job whose runs-on includes all of a rule's labels, runs the rule's start command (`pre-prod, x86_64 = sudo multipass start zr-test`, from SCALE_RULES_FILE). A command is never run twice at once, not again within SCALE_COOLDOWN after it worked, and after a failure it is tried again with a backoff of 30 s doubling to 10 minutes; GitHub's rate limit is waited out. deploy/zig-runner-scale.service, scale.env.example and scale.rules.example set it up (docs/OPERATIONS.md, "Machines that run only when there is work").
-* The README's quick start installs the runner as a root systemd service, from a release or a build, and says what the journal shows before a token is set, what `--dry-run` checks, what the build downloads (a Rust toolchain), and what the runner needs of and changes on the machine (IPv4 forwarding, the FORWARD policy and how to set it to drop, the native store's size). Its rootless section lists everything a rootless runner needs beyond the AppArmor profile. CONTRIBUTING.md says how to run the native tests on Ubuntu, where AppArmor makes 158 of them skip, and the root tests without Docker; docs/OPERATIONS.md, "A fresh install", gives a run on a 4-vCPU, 5.9 GB Ubuntu 26.04 VM. Found by a fresh install (#377).
-* A docs-only pull request or merge group (every file Markdown under docs/, a top-level *.md, or under .changes/) skips the heavy CI jobs: a first "Changes" job in ci and release says so, the jobs are skipped by their if: (which a required check counts as passing), and the native root tests run with their steps skipped, so their four required checks still report. Workflows and Secrets, which read those files, always run (docs/CI.md, "Docs-only changes").
-* zig-runner scale can pause a rule for a machine's maintenance without stopping the scaler. A rule may have a name, `zr-test: pre-prod, x86_64 = sudo multipass start zr-test` (a line without one parses as before), and while a file of that name is in SCALE_PAUSE_DIR (/run/zig-runner-scale, the unit's RuntimeDirectory, writable by root and the scaler's user) the rule's command is not run, however many jobs wait; a file `all` pauses every rule. The pause is logged once (kind=scale_paused) and its end once (kind=scale_resumed). docs/OPERATIONS.md, "Pausing a machine for maintenance", has the steps: pause, stop and resize the VM, start it, unpause.
+
+* `docker run` works in a job, with `create`, `logs`, `ps`, `stop` and the rest. Containers left running end with the job. ([#756](https://github.com/Open-Blue/zig-runner/pull/756))
+* `docker push` works, with the login from `docker login`. ([#758](https://github.com/Open-Blue/zig-runner/pull/758))
+* Zig's and cargo's build caches are kept between a repository's trusted jobs by default. ([#772](https://github.com/Open-Blue/zig-runner/pull/772))
+* `docker buildx build`, `docker/build-push-action` and `docker/setup-buildx-action` work. ([#774](https://github.com/Open-Blue/zig-runner/pull/774))
+* `RUNNER_IDLE_EXIT=15m` stops a pool that has had no job for that long, so its machine can power off. ([#788](https://github.com/Open-Blue/zig-runner/pull/788))
+* `zig-runner scale` starts machines when jobs are waiting for them, and can be paused for maintenance. ([#788](https://github.com/Open-Blue/zig-runner/pull/788), [#792](https://github.com/Open-Blue/zig-runner/pull/792))
+
 ### Fixed
-* docs/CI.md, "Releasing", says what a release by hand needs: where changie comes from, that release/* branches are ordinary pull request branches, that only repository admins can create a v* tag, and how a fix for a privately reported vulnerability is released with its advisory.
-* Setting the host's clock no longer moves the runner's timers. Step and job timeouts, the cancel grace, the hashFiles bound, the token's age, the live feed's keepalive, the database backoff and flush interval, the admission budget's peer lines and the tool trees' verdict age are all measured on a clock that does not jump: the awake clock, or the boot clock for the verdict. A clock set back no longer stretches a timeout, and one set forward no longer ends it early. Rows and logs keep wall-clock timestamps. While runners of this version and an older one share a host, each ignores the other's admission budget lines until the older one is upgraded.
-* A native step, and a service's health check, start with the stack limit the runner was started with (`ulimit -s` 8192 on most hosts, as on GitHub's runners and under Docker), not 16384. Zig's start code raises a program's soft stack limit to its binary's 16 MiB, in the runner and in the step's helper, and an exec kept it, so a step's threads each reserved 16 MiB of address space instead of 8. A limit the runner was started with that the raise left alone (unlimited, or 32 MiB, say) is kept; one below 8 MiB cannot be told from the raise and becomes 8 MiB.
-* A cancel is never reported as a failure. A job cancelled while it was being set up, while its image was pulled, or as a step started could end as a failed job with an error like "could not make the job's native store: ...: Canceled"; it now ends as a cancel, with the always() steps run when GitHub cancelled it. Across the runner, a cancel is no longer written as an error or warning in the job's log, in the runner's own log, or in a report to GitHub or Gitea; it no longer counts as a failed database write, a failed upload (an upload cut off at its time limit says it was not finished within that limit), or a failed connect to back off from; and it is no longer taken for a missing file, so a cancel while the image store's secret was read can no longer replace it and orphan every tag record. A cancel that lands while a layer is being poisoned or a volume released no longer leaves either half done.
-* Two more places where a cancel was reported as a failure. A job cancelled while its kept log was read for upload was logged as `job_log_unreadable err=ReadFailed`, and its "steps replayed from the cache" count stopped where the cancel landed; the cancel is now passed on. A Gitea runner stopped while it was starting up, as it read its saved registration, said the file was not a registration (`saved_registration_unreadable err=BadState`) and exited with a configuration error; it now stops as it was asked to.
-* A native image pull the registry refuses says the registry's own error code and message (for example `HTTP 403 DENIED: requested access to the resource is denied`), not only the HTTP status. Under the hood, the image store gains a client that pushes a job's built images to a registry, with real OCI digests; the Docker API's `docker push` endpoint that will use it comes in a later release.
-* Under the hood, no change in behaviour: the expression evaluator names its status functions (success, always, cancelled, failure) once, in expr.zig's `Status`, which the parser's function table, their evaluation, the implicit success() of an if: and the check for a condition that is never true all read, instead of four lists that had to agree.
-* A Dockerfile's `LABEL`s are kept in the image's config: `docker image inspect` and `docker images` on the job's Docker API showed `Labels: {}` for an image built with them. As in Docker, a later `LABEL` replaces an earlier one of the same name, an image has its base image's labels (a pulled one's, or an earlier stage's), the config the push client sends holds them (for `docker push`, still to come), and a container started with `docker run` has its image's labels under its own `--label`s.
-* Under the hood, no change in what is served: the job's Docker API lists its endpoints once, in `docker_api.endpoints`, the table the router answers from and the "Set up job" note lists its docker commands from; a test fails if the router serves anything the table does not name. The docs list them once too, in docs/docker-api.md, "What is served", which docs/native-backend.md, docs/OPERATIONS.md and docs/RUNNER-LOGIC.md now link to instead of each keeping its own list (two of which still said only `/_ping`, `/version` and `/info` were answered, and one that `docker build` took `labels`, which it refuses).
-* A service's options and volumes are carried out or refused, never warned about and ignored. -e, -u, -w, --entrypoint, --hostname, --shm-size, --tmpfs and the health flags now take effect in the service's sandbox, and a service's anonymous volume is its own directory; --init, --name and --label are accepted with no effect. Anything else (resource limits such as --memory or --cpus, --add-host, --network-alias, --privileged, named volumes and host paths, ...) fails the job in Set up job, naming the service and the option, where it used to run without it.
-* GitHub's API rate limit no longer stops the runner. A runner whose GH_TOKEN shares its user's 5000 requests an hour with other tools, and found them spent when it registered again after a job, took GitHub's 403 for a refused token: it printed the permissions hint and exited 2, which systemd does not restart, so the pool stayed down for hours after the limit had reset. Registration, a runner's removal and the GitHub App's token now wait for the limit to reset (an hour at most; a stop ends the wait), saying so once in a `kind=github_rate_limited` warning, and then ask again. A 403 that is not the rate limit still stops the runner with the hint.
-* The layer store's stress test no longer fails on a slow machine for doing too little in its time: its workers run until they have replayed steps, run evicted keys again and seen volumes and trees evicted, and for at least ZIG_TEST_STORE_STRESS_SECONDS, and a store that never does one of those fails after five more minutes naming it.
-* For contributors: `zig build test` waits less on its longest tests. It starts them first, by the times the last run on the machine measured (kept in `.zig-cache/test-times`; a short list of known slow tests stands in when there are none), and the tests that held a run back are shorter or split: the database test that waited out a 30 s connect, and the native cancel-point sweep. On 4 CPUs with the native tests the run took 145 s, and now about 90 s; on 9 cores without them, 31 s and now 13 s.
-* For contributors: the test runner's own leak and sweep tests no longer fail when another user's tests run on the same machine (a root job's, which /proc hides): they look only at their own process's open directories. They failed on CI's Pi, where jobs share the machine.
-* An unchanged `zig build` or `zig build test-compile` is a cache hit again (milliseconds, not the 34 s test compile and 12 s link): the Rust library's build step reran on every build and its archive, copied again with the same bytes, looked new to the compilations after it. It is now cached on the files it is built from (the crate's sources as cargo lists them, Cargo.toml, Cargo.lock and the build scripts), so a Rust change still rebuilds and relinks.
-* CI: the two "Native tests as root" parts of each architecture end close together (they took about 600 s and 370 s: two long tests missing from the split's table of times both fell in part 1), and a test whose time, scaled to the machine, is a minute or more off that table is a warning on the part with the line to write (never a failure); End to end takes its native rootfs from the Actions cache, saved on a push to main, instead of building it with apt from Ubuntu's archive on every run, which a slow mirror had run past its 240 s wait.
-* A native job whose steps run as the runner user, with no Zig cache seed, on a root filesystem that does not already give that user ~/.cache/zig (the provisioned image does), could not compile: ~/.cache/zig, made only as the parent of the Zig cache volumes' mount points, was root's, and zig build failed with "failed to create path 'h' in local cache directory: AccessDenied". The job's base now hands the directories of the runner user's home that lie around its cache volumes (~/.cache, ~/.cache/zig) to that user.
-* A JavaScript action Bun cannot load (actions/upload-artifact v7, whose code mixes `import` and CommonJS) runs with Node natively again: Node's second try handed on the first try's mounts, and the mount point of the Bun runtime, written again onto the read-only runtime bound there, failed with EROFS. And an error of the runner's own in a job no longer stops the runner: it fails the step, or the job, with the reason in the step's log (for mount points, what their step said), the job is reported, and the runner takes the next one. The error stopped the whole pool before (`runner_stopped err=MountPointsFailed`), with its job never completed, and with exit 2, which the systemd unit does not restart; a runner stopped by such an error now exits 5, which it does.
-* The QA ring's "QA build" job has 45 minutes, not 20: both architectures' release builds from a cold cache on a 3-CPU QA machine took longer than 20, so the first QA run on main was cancelled and its verdict failed.
-* A rootless runner's first start no longer refuses the native store it has just made. Under Ubuntu's umask for a user (002), the runner made `~/.cache/zig-runner` writable by the user's group, then failed every job with "... is writable by its group or others (mode 775) without the sticky bit". It makes the store's directories 0755 whatever the umask.
-* A missing or malformed GH_SCOPE, and a bad flag, say what is wanted instead of `MissingGhScope`, `InvalidScope` or `MissingFlagValue`. An organization is `org:NAME`, which deploy/runner.env.example now says (it said a bare organization name, which the runner refuses), and `--help` says there is none. `.github/scripts/install-zig.sh`, run by hand as the README says, no longer fails on an unset GITHUB_PATH after installing Zig, and prints where Zig is.
-* Stopping zig-runner scale (systemctl stop, SIGTERM or Ctrl-C) now ends the commands it launched before it exits: each one's process group gets SIGTERM, then SIGKILL 10 s later. Before, it sent SIGKILL alone, which ends a rule's `sudo` but not the root command the `sudo` runs, so a `sudo multipass start` went on after the scaler stopped. A `sudo` relays the SIGTERM to its command. A command past SCALE_COMMAND_TIMEOUT is ended the same way.
+
+* Changing the machine's clock no longer moves timeouts. ([#747](https://github.com/Open-Blue/zig-runner/pull/747))
+* Steps and services get the stack limit the runner was started with. ([#750](https://github.com/Open-Blue/zig-runner/pull/750))
+* A cancelled job is never reported as failed. ([#751](https://github.com/Open-Blue/zig-runner/pull/751), [#752](https://github.com/Open-Blue/zig-runner/pull/752))
+* A refused image pull says the registry's own reason. ([#755](https://github.com/Open-Blue/zig-runner/pull/755))
+* Images keep their `LABEL`s. ([#759](https://github.com/Open-Blue/zig-runner/pull/759))
+* A service's options are applied or refused, never ignored. ([#761](https://github.com/Open-Blue/zig-runner/pull/761))
+* GitHub's rate limit no longer stops the runner: it waits for the reset. ([#764](https://github.com/Open-Blue/zig-runner/pull/764))
+* Zig jobs with no prepared cache can compile again. ([#772](https://github.com/Open-Blue/zig-runner/pull/772))
+* JavaScript actions Bun cannot load run with Node, and an error of the runner's own fails one job instead of stopping the runner. ([#787](https://github.com/Open-Blue/zig-runner/pull/787))
+* A rootless runner no longer refuses the store it has just made on Ubuntu. ([#793](https://github.com/Open-Blue/zig-runner/pull/793))
+* A wrong `GH_SCOPE` or flag says what is expected. ([#793](https://github.com/Open-Blue/zig-runner/pull/793))
+* Stopping `zig-runner scale` also ends the commands it started. ([#792](https://github.com/Open-Blue/zig-runner/pull/792))
+
 ### Security
-* With RUNNER_NATIVE_DOCKER_API=true, a job whose cache scope is `untrusted` (one the runner does not vouch for, on a runner whose RUNNER_TRUSTED_REFS or RUNNER_TRUSTED_EVENTS is `*`, or a pull request from a fork) no longer gets the job's Docker API, whose `docker build` and `docker run` build images and start containers from what the job sends. It gets no socket and no DOCKER_HOST, and "Set up job" says why. RUNNER_NATIVE_DOCKER_API_UNTRUSTED=true (`--native-docker-api-untrusted`) gives such jobs the API again, as before; their builds' layers stay keyed in their own scope.
+
+* Jobs the runner does not vouch for no longer get the Docker API. ([#760](https://github.com/Open-Blue/zig-runner/pull/760))
+
+Also changes to tests, CI, docs and code layout ([#748](https://github.com/Open-Blue/zig-runner/pull/748), [#749](https://github.com/Open-Blue/zig-runner/pull/749), [#751](https://github.com/Open-Blue/zig-runner/pull/751), [#753](https://github.com/Open-Blue/zig-runner/pull/753), [#754](https://github.com/Open-Blue/zig-runner/pull/754), [#757](https://github.com/Open-Blue/zig-runner/pull/757), [#762](https://github.com/Open-Blue/zig-runner/pull/762), [#763](https://github.com/Open-Blue/zig-runner/pull/763), [#765](https://github.com/Open-Blue/zig-runner/pull/765), [#766](https://github.com/Open-Blue/zig-runner/pull/766), [#767](https://github.com/Open-Blue/zig-runner/pull/767), [#768](https://github.com/Open-Blue/zig-runner/pull/768), [#769](https://github.com/Open-Blue/zig-runner/pull/769), [#770](https://github.com/Open-Blue/zig-runner/pull/770), [#771](https://github.com/Open-Blue/zig-runner/pull/771), [#773](https://github.com/Open-Blue/zig-runner/pull/773), [#790](https://github.com/Open-Blue/zig-runner/pull/790), [#791](https://github.com/Open-Blue/zig-runner/pull/791), [#793](https://github.com/Open-Blue/zig-runner/pull/793)).
+
+[Every commit since v1.0.0](https://github.com/Open-Blue/zig-runner/compare/v1.0.0...v1.1.0)
 
 ## v1.0.0 - 2026-12-12
+
+Every job runs natively: the Dagger engine is gone. Jobs can also build images with `docker build`.
+
+**Before you upgrade**
+
+* Remove the Dagger engine and its settings. `RUNNER_BACKEND`, `RUNNER_ENGINE` and `RUNNER_DAGGER_NESTING` stop the runner unless set to `native`, `none` and `false`; the others are ignored with a warning.
+* A job native cannot run now fails in "Set up job", saying why, where it used to go to Dagger.
+* On a root runner, jobs no longer reach private networks around the host. `RUNNER_NATIVE_EGRESS_ALLOW` names the ones they may.
+
 ### Added
-* docs/docker-api.md: the plan for a Docker API with no daemon (#448). The runner answers the Docker API per job and turns each request into its native parts: build, then run, push, compose and BuildKit, in stages, each one also explaining how that part of Docker works.
-* With RUNNER_NATIVE_DOCKER_API=true, a job's Docker API now keeps the job's own images and builds them (#448, stage 1b). docker images, docker image inspect, docker tag and docker rmi are answered, and docker build (classic) is built by the runner's own Dockerfile builder, with -t, -f, --build-arg, --target and --no-cache; FROM and COPY --from can name an image the job built. Tags belong to the job and go with it. A step that makes any request other than /_ping, /version or /info is not stored for replay, whatever the answer.
-* A native Dockerfile build (a Dockerfile action, or docker build through the job's Docker API) runs a RUN as a non-root USER on a root runner: as the user's ids, groups and home from the image's /etc/passwd and /etc/group (#448, stage 1c).
-* A native Dockerfile build unpacks an ADDed tar from the context (plain, gzip or zstd, told by its content) into its destination, as Docker does (#448, stage 1c). xz, bzip2 and ADD --chown of an archive are refused with the reason.
-* A native Dockerfile build supports RUN --mount=type=cache (#448, stage 1c): a cache volume per repository and trust scope, with id, sharing (shared, locked, private), ro, uid, gid and mode, kept out of the layer and evicted with the other cache volumes. Other mount types are refused with the reason.
-* docs/RUNNER-LOGIC.md: a map of the runner's logic in diagrams, from the process starting to one step in its sandbox, each box named after the function to search for: the pool, one job, the memory gate, GitHub and Gitea, trust, steps, logs and masking, cancellation, the native backend and its Docker API, and the network library.
-* The git hooks list their checks once, in .githooks/checks.sh, and show them as they run: each running check with its latest line, each finished one with its output if it failed, then a summary with times, why a check was skipped and how to fix one that failed. Checks run at the same time where they can. lefthook runs them when Go is installed (built once, pinned), plain bash otherwise; LEFTHOOK_EXCLUDE=slow or a lefthook-local.yml leaves checks out. The pre-commit now formats what is staged (zig fmt, gofmt, shfmt) and stages the fix rather than refusing the commit, leaving edits that are not staged alone.
+
+* With `RUNNER_NATIVE_DOCKER_API=true`, a job can `docker build`, `tag`, `rmi` and list images of its own.
+* Docker builds can `RUN` as a non-root user on a root runner. ([#736](https://github.com/Open-Blue/zig-runner/pull/736))
+* `ADD` unpacks tar archives.
+* `RUN --mount=type=cache` works. ([#736](https://github.com/Open-Blue/zig-runner/pull/736))
+
 ### Removed
-* The Dagger backend: every job's steps run natively, with no engine, and native is the only option. RUNNER_BACKEND=native, RUNNER_ENGINE=none and RUNNER_DAGGER_NESTING=false (and their flags) are still taken, with a warning to remove them; any other value of them stops the runner at start-up, saying what to do (DaggerRemoved). A job native cannot run (rootless services or ports, some Dockerfile instructions, a non-root USER in a Docker action, `dagger call` in a step, ...) fails in Set up job, saying why, instead of going to Dagger. A runner that is not root refuses to start, saying why, unless RUNNER_NATIVE_ROOTLESS=1 accepts rootless steps (its jobs used to go to Dagger). deploy/compose.yaml is the native layout (deploy/compose.engineless.yaml is gone), deploy/zig-runner.service has what native needs (StateDirectory, RuntimeDirectory, Delegate=yes; no NoNewPrivileges=, which the runner user's sudo in a step needs off), and CI's end-to-end runs only the native pass.
-* The Dagger backend's code and its remaining settings. DAGGER_CMD, RUNNER_ENGINE_CONTAINER, RUNNER_ENGINE_HOST, RUNNER_ENGINE_SILENCE_TIMEOUT, RUNNER_OUTPUT_KEYS, RUNNER_OUTPUT_KEYS_MAX_MS, RUNNER_OUTPUT_KEYS_DAYS, RUNNER_MIN_ENGINE_HEADROOM_MB and RUNNER_ENGINE_CGROUP (and their flags) are ignored, whatever their value, with a warning to remove them. RUNNER_BACKEND, RUNNER_ENGINE and RUNNER_DAGGER_NESTING are still refused unless set to native, none and false. The memory gate no longer looks for the engine's cgroup, holds on its cap or swap, or says "engine" in its holds; the pre-warm warms the native store only; --version no longer names a Dagger version; deploy/engine.json is gone.
+
+* The Dagger backend. Every job's steps run natively. ([#727](https://github.com/Open-Blue/zig-runner/pull/727))
+* The Dagger backend's settings. ([#729](https://github.com/Open-Blue/zig-runner/pull/729))
+
 ### Fixed
-* A runner log line longer than 512 bytes (a pre-warm failure with a long error, a job's wait for memory, a Gitea task's outcome) is logged cut, ending in [line cut at 512 bytes], instead of not at all
-* CI and the repository are cut back to what actions/runner has, plus the code safety checks. Removed: the Lean proofs and the Proofs check (Lean 4.36.0 crashed on them, #660); the automated release (version, candidate and candidate-prune workflows, the deploy job and the deploy agent, the release pipeline model); automerge and close-linked-issues; mutation testing and coverage; the memory soak; the merge queue's run reuse and the path scopes, so every required check runs in full; the TLS oracle and the tls.zig dependency; the unused benchmark tools; Renovate, replaced by Dependabot for actions, the image and the Rust crates. Kept: build, tests, release builds, end to end, the live Gitea and Forgejo runs, CodeQL, Scorecard, gitleaks, cargo-deny, dependency review, fuzzing, Valgrind, ThreadSanitizer, stress, the store models with SPIN, and the oracles. Releases are now cut by hand (docs/CI.md, Releasing) and machines updated by hand (docs/OPERATIONS.md, Updating).
-* docs/rust-net.md and docs/BENCHMARKS.md describe the network library and the current measurements (292 and 167 lines, from 679 and 448); the R1-R6 series log, its oracle and older studies stay in git history. The unimplemented eBPF research note is removed from docs/research.
-* CI no longer runs tests of its own helper scripts (apt fallback, pinned apt, allow-userns, image preflight, memory-peak, spin heartbeat, test-files, mmap_rnd_bits, e2e.sh); the runner's own behaviour tests stay.
-* docs/native-backend.md describes the native backend as it works today, in about 700 lines instead of 3,900; the phase log, measurements and learnings stay in git history (git show 9394a58e:docs/native-backend.md)
-* The runner's undocumented --inspect mode (an early probe of the registration flow) is gone, and so are dagger.zig's re-exports left from its split. The store's models are SPIN's alone: the TLA+ modules went, their comments now beside the Promela actions, and proofs/README.md is cut to what each model checks and found (full history: git show 9394a58e:proofs/README.md).
-* The code both backends run steps with moved out of the Dagger backend's directory: runner/src/dagger.zig is now steps.zig and dagger/ is now steps/, imported as job_steps. Only the Dagger GraphQL query builder stays in dagger/, which goes with the Dagger backend next. Nothing behaves differently.
-* A native job with a remote `uses:` step whose `if:` is always false no longer fails Set up job with "could not reach the Dagger session": the step's action is fetched, as GitHub's runner does, though not judged (#351 left it out entirely).
-* In a native `container:` job, a step after GITHUB_PATH entries gets those directories in front of the container's own PATH, as GitHub's runner and the Dagger backend do; a PATH written to GITHUB_ENV no longer replaces the container's.
-* The shared step tests that ran on Dagger's scripted session run on a test-only fake of the native backend's step exec, unprivileged, so they keep testing what native jobs do once the Dagger backend is removed.
-* The collector's tests hold its thread only once the last one has gone, so a thread still finishing a pass no longer takes jobs a test meant to queue (a ThreadSanitizer run on #714 counted 10 taken of 8).
-* Netlink requests no longer send uninitialised pad bytes to the kernel: the request buffer starts zeroed (Valgrind's memcheck reported them in the bridge set-up).
-* Docs, log lines and error messages no longer describe the removed Dagger backend: a job native cannot run is said to fail in Set up job (not to go to Dagger), "Dagger error:" is now "Runner error:", and docs/RUNNER-LOGIC.md maps the runner's logic in diagrams. The busybox pin, the shell tool-cache check and other Dagger-only code that was left behind are removed.
-* A docker build context through the job's Docker API holding a file named .wh.<name> keeps it as a file; it was applied as an image layer's whiteout.
-* Tests no longer flake on a loaded machine: none bounds how long something took close to how long it should take. A test of a timeout or a cancel tells by its outcome (Timeout, Canceled, the reason given) which one ended it; where the time is the point, the slow path is made minutes long and the bound sits halfway, so only a broken one can reach it.
-* A native step starts with every signal at its default action and none blocked: a runner started with SIGINT ignored (a background job, `nohup`, some service managers) no longer passes that on, so a cancel's SIGINT reaches the step and its `trap ... INT` runs
-* The pre-push hook takes branches named security/ as well as bugfix/ and hotfix/
-* CONTRIBUTING.md lists the branch prefixes the pre-push hook takes: fix/ is not one of them (bugfix/ and hotfix/ are)
-* Three native nft tests wait for their test server to say it is listening before the first connection, rather than starting it in the background and connecting at once (or after a second): one failed on a pull request when the connection came first and was refused.
-* The network library's test of a WebSocket inbox that overflows no longer fails on a busy machine: its server sends, is answered and closes at once, and a test that looked late found the connection already closed where it asked for it open. It failed main's CI twice when two runs shared the runner.
+
+* Log lines over 512 bytes are cut instead of left out. ([#704](https://github.com/Open-Blue/zig-runner/pull/704))
+* The undocumented `--inspect` mode is gone. ([#715](https://github.com/Open-Blue/zig-runner/pull/715))
+* A step whose `if:` is always false no longer fails the job. ([#718](https://github.com/Open-Blue/zig-runner/pull/718))
+* In a `container:` job, `GITHUB_PATH` entries come before the container's own `PATH`. ([#719](https://github.com/Open-Blue/zig-runner/pull/719))
+* Requests to the kernel about the jobs' network no longer carry uninitialised bytes. ([#725](https://github.com/Open-Blue/zig-runner/pull/725))
+* Log lines and error messages no longer mention Dagger. ([#730](https://github.com/Open-Blue/zig-runner/pull/730))
+* A build context may hold a file named `.wh.<name>`. ([#736](https://github.com/Open-Blue/zig-runner/pull/736))
+* A step's `trap ... INT` works even when the runner itself was started ignoring SIGINT. ([#738](https://github.com/Open-Blue/zig-runner/pull/738))
+
 ### Security
-* Native jobs run as root no longer reach the networks around the host: their traffic to private ranges (10/8, 172.16/12, 192.168/16, the 100.64/10 tailnets use, link-local 169.254/16 and Azure's wire server 168.63.129.16) is dropped, so a job reaches the internet, its nameservers and the Gitea or Forgejo instance the runner serves, but no router, NAS or other machine on the LAN. RUNNER_NATIVE_EGRESS_ALLOW names prefixes jobs may still reach out of the default-route interfaces (a LAN mirror, say); every runner on a host must agree. Rootless jobs share the host's network and are not covered. Jobs that used a LAN service (a registry, a mirror, a proxy) need it listed after upgrading.
-* A native step no longer inherits file descriptors the runner was started with and did not mark close-on-exec (a service manager's, a wrapper script's): every descriptor above stderr is closed when the step's program starts. GHSA-wwh5-97pv-c5gh
+
+* Jobs on a root runner can no longer reach the private networks around the host. ([#716](https://github.com/Open-Blue/zig-runner/pull/716))
+* A native step no longer inherits files the runner was started with. GHSA-wwh5-97pv-c5gh ([#744](https://github.com/Open-Blue/zig-runner/pull/744))
+
+Also changes to tests, CI, docs and code layout ([#705](https://github.com/Open-Blue/zig-runner/pull/705), [#706](https://github.com/Open-Blue/zig-runner/pull/706), [#713](https://github.com/Open-Blue/zig-runner/pull/713), [#714](https://github.com/Open-Blue/zig-runner/pull/714), [#717](https://github.com/Open-Blue/zig-runner/pull/717), [#720](https://github.com/Open-Blue/zig-runner/pull/720), [#724](https://github.com/Open-Blue/zig-runner/pull/724), [#728](https://github.com/Open-Blue/zig-runner/pull/728), [#739](https://github.com/Open-Blue/zig-runner/pull/739), [#740](https://github.com/Open-Blue/zig-runner/pull/740), [#741](https://github.com/Open-Blue/zig-runner/pull/741), [#742](https://github.com/Open-Blue/zig-runner/pull/742), [#743](https://github.com/Open-Blue/zig-runner/pull/743), [#745](https://github.com/Open-Blue/zig-runner/pull/745)).
+
+[Every commit since v0.39.0](https://github.com/Open-Blue/zig-runner/compare/v0.39.0...v1.0.0)
 
 ## v0.39.0 - 2026-12-06
-### Added
-* docs: a research spike on eBPF and kernel hardening (cgroup stats in job logs, a cgroup-BPF egress backstop, Landlock), with a recommended order
+
 ### Fixed
-* A failed request's log line shows the URL's host and a redacted path, never its query: an Azure SAS signature (sig=) or a token no longer reaches the journal, in the Zig client's warnings and in zr-net's error messages
-* The live log feed no longer holds a job's end: a send to a peer that stopped reading gives up after 5 s (the feed is dropped, not reopened), and the job's end cancels the feed's sender instead of waiting for it
-* A stalled built-in checkout now ends: its git got no GIT_HTTP_LOW_SPEED_LIMIT/TIME (an action's fetch had them), so a clone or fetch that stopped moving never errored and the fetch retry never started; both now end it after 30 s under 1 KB/s and retry. The fetch retry's warning and a failed fetch's message are withheld, not shown unredacted, when redaction itself fails. Dagger's engine fetches have no such limit
-* Network-library hardening from the R6 review: a failed TLS handshake or proxy is retried like other transient errors for the results service's calls; a server's handshake_failure, protocol_version or insufficient_security TLS alert is a protocol failure that is not retried (other alerts still are), and the dead TlsAlert names are gone from the fetch retry; a roots reload that fails keeps the roots already held and no longer reads the bundle while holding the lock; tarball downloads give up a body that sends nothing for 60 s (retried) instead of waiting for the 15 minutes; a redirect's own body is read for 2 s at most; and the live feed accepts wss:// URLs only
-* Review follow-ups to the network hardening: a scheme-less URL whose query holds ://, such as h.example/a?sig=SECRET&next=https://x, no longer leaks its query into a log line or an error message; a cancel taken by the live feed's sender is taken up again so the rest of that send cannot ignore it; a send that finds its queue full when no task can bound the wait gives up as a timeout instead of waiting for ever; a TLS illegal_parameter, decode_error or no_application_protocol alert is a protocol failure that is not retried (with handshake_failure, protocol_version and insufficient_security; a refused client certificate still is); and a tarball body that goes quiet for 60 s is retried as a whole download at any size, bounded by the 180 s retry budget, not by the 64 MiB rule for cut bodies
-* The test of native tool trees no longer fails on a slow machine: its changes to the volume from the host now stamp the volume as a foreign open, as the runner sees one, and wait for the last job's walk
-* The nightly memory soak decided a real growth of anonymous memory (about 6 KiB per job, 21 KiB per container job, measured over 250 jobs) by the Theil-Sen slope of its last 15 samples, so it passed or failed by chance; it now runs 135 jobs, leaves out the first 60, fits three whole cycles, refuses --jobs not above --warmup, and prints the largest one-job step and the growth per job shape
-* Native Docker API: when a job's socket path is longer than a unix address holds and its directory cannot be opened, the job log now names the directory's failure (FileNotFound or AccessDenied) instead of NameTooLong, and a client connecting there gets a refused connection, as for a short path
-* CI: two jobs of a self-hosted pool that install the pinned Rust toolchain at the same time no longer remove each other's tree mid-build (both failed with rustc unable to load libLLVM); the tree is unpacked beside its place and renamed in whole, as for Zig, and the job log says when another job's tree was used
-* CI: two jobs repairing a bad Zig tree in a self-hosted pool's tool cache at the same time no longer delete the tree one of them runs (the moved-aside tree is kept when it is whole), the job log says which repair happened, and kept trees and the work of killed jobs are removed a day later
-* runner inspect shows only a URL's scheme and host: user info, a query or fragment after the host, and a query in a string with no scheme are no longer printed
-* A cancel that arrives while a log line is written is no longer lost: the cancelled task still stops at its next wait, the line stays in the job's log and on the console for the next flush, and the job's log spool stays on
-* zr-net's test of the roots SSL_CERT_FILE names no longer reads the roots another test left held (it failed on main's CI with 2 roots for 1)
-* A test that runs longer than 5 minutes is named in the test log (ZIG_TEST_STALL_S sets the limit): a CI job cut off at its time limit used to show nothing of the test it waited on
-* The shard runner's own tests compile again: their Run is built with the field #699 added (main's Pi compile failed on it)
-* A live-feed test that fails before it closes the feed now fails at once instead of hanging the test run (it held CI's Database tests job to its time limit)
-* Tests: the live feed's stalled-peer fixture counts the queue as full only once a send waited its whole limit and the queue is still exactly full, so a writer that took more after it filled no longer fails the send-limit test
-* Tests: the native services test runs postgres 19 (was 18), and takes each image tag from the directory native-service-images.sh fills, so an image bump there needs no edit in the test
+
+* Failed requests are logged without the URL's query, which can hold a token. ([#677](https://github.com/Open-Blue/zig-runner/pull/677), [#689](https://github.com/Open-Blue/zig-runner/pull/689), [#696](https://github.com/Open-Blue/zig-runner/pull/696))
+* A live log that stops being read no longer holds up a job's end. ([#679](https://github.com/Open-Blue/zig-runner/pull/679))
+* A stalled checkout ends after 30 s and is retried. ([#680](https://github.com/Open-Blue/zig-runner/pull/680))
+* Failed TLS handshakes and stalled downloads are retried, or fail at once when a retry cannot help. ([#682](https://github.com/Open-Blue/zig-runner/pull/682))
+* The Docker API's socket says why it could not be opened. ([#693](https://github.com/Open-Blue/zig-runner/pull/693))
+* A cancel that comes while a log line is written is no longer lost. ([#697](https://github.com/Open-Blue/zig-runner/pull/697))
+
 ### Security
-* A Docker action's Dockerfile ADD of a URL no longer connects to loopback, link-local, cloud metadata addresses (169.254.169.254, fd00:ec2::254, 100.100.100.200, 168.63.129.16), the runner's own job network or the host's Docker bridges, and by default not to private ranges (RFC1918, CGNAT, unique-local; RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1 allows those). The check is on the address each redirect hop connects to, so 127.1, 2130706433 and IPv4-mapped or NAT64 forms are refused too. Through HTTP(S)_PROXY an ADD by name fails closed unless RUNNER_NATIVE_ADD_VIA_PROXY=1
-* Native image pulls decompress zstd layers with libzstd 1.6.0 (was 1.5.7), which fixes CVE-2026-124851: streaming decompression of malformed data could expose uninitialized memory
-* osv-scanner ignores GHSA-c859-jr93-m5j4 (minimatch.escape) in the hashfilesdiff test reference, with the reason: neither it nor @actions/glob 0.7.0 calls minimatch.escape(), and it never ships
+
+* A Dockerfile's `ADD` of a URL no longer reaches the host, cloud metadata or private networks. `RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1` allows private ones. ([#678](https://github.com/Open-Blue/zig-runner/pull/678))
+* Image pulls use libzstd 1.6.0, which fixes CVE-2026-124851. ([#673](https://github.com/Open-Blue/zig-runner/pull/673))
+
+Also changes to tests, CI, docs and code layout ([#675](https://github.com/Open-Blue/zig-runner/pull/675), [#690](https://github.com/Open-Blue/zig-runner/pull/690), [#691](https://github.com/Open-Blue/zig-runner/pull/691), [#692](https://github.com/Open-Blue/zig-runner/pull/692), [#694](https://github.com/Open-Blue/zig-runner/pull/694), [#695](https://github.com/Open-Blue/zig-runner/pull/695), [#698](https://github.com/Open-Blue/zig-runner/pull/698), [#699](https://github.com/Open-Blue/zig-runner/pull/699), [#700](https://github.com/Open-Blue/zig-runner/pull/700), [#701](https://github.com/Open-Blue/zig-runner/pull/701), [#702](https://github.com/Open-Blue/zig-runner/pull/702), [#703](https://github.com/Open-Blue/zig-runner/pull/703)).
+
+[Every commit since v0.38.1](https://github.com/Open-Blue/zig-runner/compare/v0.38.1...v0.39.0)
 
 ## v0.38.1 - 2026-12-04
+
 ### Fixed
-* Native image pulls: a HEAD that fails with a 5xx or no answer no longer runs the stored image without asking for the manifest once; a tag a HEAD showed to have moved is no longer run by its old digest when the manifest fetch then fails (the job fails and says the tag moved); a cancel, running out of memory or a registry certificate failure is not treated as the registry being unavailable
-* RUNNER_NATIVE_SETTLE_WINDOW_MS is lowered to 1000 ms when it is set higher, a native job that announced its end and never settled no longer leaves later batches counting it, and no settle descriptor is opened when the window is 0
-* CI's Live gitea/forgejo job and the end-to-end native rootfs build no longer fail on a hosted VM with no IPv6 route: the container's apt is held to IPv4 with 5 retries and a 20 s timeout, forge-live points the container at the VM's own Azure mirror, and the job log names the mirror, the sources, the addresses and apt's output when it fails
-* The native job's source pin also drops an ARP whose sender hardware address is not the job's own MAC, so a job cannot steer the host's neighbour entry for its address to another job's MAC
+
+* When the registry fails, a tag known to have moved no longer runs its old image. ([#681](https://github.com/Open-Blue/zig-runner/pull/681))
+* `RUNNER_NATIVE_SETTLE_WINDOW_MS` is at most 1000. ([#685](https://github.com/Open-Blue/zig-runner/pull/685))
+* A native job can no longer redirect the host's traffic for its address to another job. ([#684](https://github.com/Open-Blue/zig-runner/pull/684))
+
+Also changes to tests, CI, docs and code layout ([#683](https://github.com/Open-Blue/zig-runner/pull/683)).
+
+[Every commit since v0.38.0](https://github.com/Open-Blue/zig-runner/compare/v0.38.0...v0.38.1)
 
 ## v0.38.0 - 2026-11-21
+
+Gitea and Forgejo support is complete enough to document, and fetches survive network failures.
+
 ### Added
-* Gitea and Forgejo steps get the variables their own runners set (#520, G5): GITEA_ACTIONS, GITEA_ACTIONS_RUNNER_VERSION and GITEA_RUN_ID on Gitea, FORGEJO_ACTIONS, FORGEJO_ACTIONS_RUNNER_VERSION and a FORGEJO_ twin of each GITHUB_ variable Forgejo's runner copies on Forgejo, and GITHUB_SERVER_URL and github.server_url have no trailing slash, as act_runner has them. The job's token is still not put in the environment (docs/GITEA.md has the table against act_runner and forgejo-runner).
-* Gitea and Forgejo services: a service's own cmd: (Gitea's field) starts the image's entrypoint with those arguments on the native backend, instead of being dropped, and a Gitea task's services are tested end to end on the native backend (by name, on localhost, health check, teardown) (#520, G6). The Dagger backend logs that it ignores cmd. See docs/GITEA.md.
-* docs/GITEA.md: how to serve a Gitea or Forgejo instance (install, registration, labels, trust, where a step's actions come from, the variables and services a job sees), with a pointer in the README (#520, G7). The table of where actions come from moved there from docs/OPERATIONS.md.
-* CI: a job against a real Gitea and a real Forgejo ("Live gitea", "Live forgejo", .github/scripts/forge-live.sh): the runner built from the pull request serves a throwaway instance of each and four dispatched workflows check actions named by self:, a URL, $/ and the default actions URL, the variables the instance's runner sets, services and the checkout, outputs, masking and a failing step (#520, G7). Not required; see docs/CI.md.
-* Gitea and Forgejo artifacts go through the instance (#520, G5): action steps get ACTIONS_RUNTIME_URL, ACTIONS_RESULTS_URL and ACTIONS_RUNTIME_TOKEN (the task's runtime token, from forgejo_runtime_token, else gitea_runtime_token, masked in the log; the job's own token when an older instance sends none, as act_runner does, and the log says which) as act_runner sets them, so artifact actions that take a Gitea or Forgejo server (forgejo/upload-artifact@v4 and download-artifact@v4) upload to and download from the instance. actions/cache stays a no-op there, as documented (docs/GITEA.md, which also says what the runtime token can do on the instance); the live Gitea and Forgejo CI jobs upload and download an artifact.
-* CI tests test-files.sh's failure path with no compile: a fixture tree and a list of test names, where a file whose tests are missing from the test binary, or fewer there, must fail naming that file
-* CI fails a pull request that adds a change entry of a kind that bumps the major version (Changed or Removed, as .changie.yaml's auto: major says) unless it is labelled breaking. #610 merged a fix filed as Changed, and the next release would have been v1.0.0. Only the entries a pull request adds or changes count.
-* Native jobs of a runner process that end together make their last layers durable with one shared syncfs instead of one each (seven jobs ending in a burst synced the Pi's SD card seven times, 5-8 s each beside a writer): the first waits up to RUNNER_NATIVE_SETTLE_WINDOW_MS (off by default until it is measured on razorbill, #521; 100 is the window being measured) for the other jobs whose ends have begun, none when it ends alone, and jobs that end while its syncfs runs share the next. The sync goes through a descriptor the process opens before any job's, so a write error is still reported to every job it may concern; a failure refuses every layer of the batch, as a job's own failed sync does. The settle stays in the teardown, out of the job's reported time; the SPIN model of the deferred sync has the batch, and a mutant that marks a layer durable before its batch's sync fails it.
-* The live log feed runs on the network library (tokio-tungstenite on the same connection, proxy and CA policy as every request, with a request: line for the upgrade); ping, pong and the close handshake are handled there and sending is bounded with backpressure. A message is now accepted when it is queued, not when it is in the kernel's buffer: a lost connection loses the queue (at most 64 KiB), the message being written, the library's write buffer (at most 64 KiB) and the kernel's buffer, and the live log feed lost line says how many queued messages were never sent; the job's log is uploaded whole either way. The upgrade request now sends User-Agent zig-runner/<version>. Rust lints (clippy, no unwrap, expect or panicking index) are enforced in CI. The std client version of the feed stays as a test oracle until its removal
+
+* Gitea and Forgejo steps get the variables their own runners set. ([#593](https://github.com/Open-Blue/zig-runner/pull/593))
+* A Gitea service's `cmd:` works. ([#592](https://github.com/Open-Blue/zig-runner/pull/592), [#594](https://github.com/Open-Blue/zig-runner/pull/594))
+* [docs/GITEA.md](https://github.com/Open-Blue/zig-runner/blob/v0.38.0/docs/GITEA.md) explains how to serve a Gitea or Forgejo instance. ([#595](https://github.com/Open-Blue/zig-runner/pull/595))
+* Gitea and Forgejo jobs can upload and download artifacts. ([#600](https://github.com/Open-Blue/zig-runner/pull/600))
+* Native jobs that end together can share one disk sync (`RUNNER_NATIVE_SETTLE_WINDOW_MS`, off by default). ([#544](https://github.com/Open-Blue/zig-runner/pull/544))
+* Gitea and Forgejo jobs fetch actions from where the instance says, and read every form of `uses:` it allows. ([#592](https://github.com/Open-Blue/zig-runner/pull/592), [#594](https://github.com/Open-Blue/zig-runner/pull/594), [#654](https://github.com/Open-Blue/zig-runner/pull/654))
+
 ### Fixed
-* Gitea and Forgejo jobs fetch an action named owner/repo@ref from the instance's default actions URL (the task's gitea_default_actions_url: github.com on Gitea, data.forgejo.org on Forgejo) instead of the instance itself, and read Gitea's other forms as its model does (#520, G5): self:owner/repo[/path]@ref is the instance, https://host/owner/repo[/path]@ref is that host, and $/path is an action of the workflow's own repository at the job's commit, fetched with the task's token. ssh:// and credentials in a URL are refused with a reason. On GitHub an action's mount path (github.action_path) is unchanged, but an action whose ref has a character outside letters, digits and -_./+@, or a .. or an empty segment, is now refused with a reason before anything is fetched, as on Gitea.
-* Gitea and Forgejo jobs fetch self: and $/ actions with the task's GITHUB_TOKEN, not the runtime token (which git refuses: "could not read Username"), and an action fetch no longer trips on the half-made checkout an earlier fetch of the same repository and ref left ("remote origin already exists"); two actions of one repository at one ref (the root and a directory of it) share one fetch (#520, G5).
-* Gitea and Forgejo actions: an action's owner, name and ref are checked before anything is fetched (no .., no leading -, only the characters a repository name and a git ref have), so a uses: such as o/r@../../.. cannot reach a directory above the action's own or put an option on git's command line, and git's refs follow --; two servers' o/r@v1 are two trees in two directories; an instance's archive of a private repository takes the task's token when the image has no git; and the task's runtime token is never sent to git (#520, G5).
-* A Gitea service's cmd: that does not evaluate fails the service with the reason in the log, instead of starting it with an empty argument (#520, G6).
-* Gitea and Forgejo action trees: an action from a server other than the job's default one is mounted under a directory named by the server's whole URL (http and https of one host are two trees), and its ref's slash no longer nests one tree's directory in another's (o/r@a/b and o/r@a are two directories, whichever is fetched first). The default server keeps GitHub's path, github.action_path unchanged, where o/r@a/b is a directory inside o/r@a's as before; a fetch never deletes a directory, so both trees are there whichever is fetched first; the Dagger path mounts the same way, so two servers' o/r@v1 no longer share one mount and run the first one's code; directory names made from a ref or a host are escaped injectively (h:80 and h_80 differ), and the host of an absolute URL in uses: must be a host name or IPv4 address and an optional port (#520, G5).
-* Action and checkout fetches retry a network failure: a `uses:` action's fetch and the checkout step's git (clone, tags, submodules), tarball download or Dagger fetch that fails on a DNS lookup, a refused or reset connection, a TLS failure or timeout, or a 5xx/429 is tried again, up to 5 attempts 4, 8, 16 and 32 s apart (each wait a random half to all of that), within a 180 s budget per job; a stalled transfer ends after 30 s, and no attempt that is still moving bytes is stopped before 15 minutes. Each retry is a redacted warning in the job log as it happens; the failed attempt's partial tree is dropped, and only a layer that attempt made. A missing repository or ref and refused credentials still fail at once, and a job's cancel or timeout ends the waiting. actions/runner tries 3 times, 10 to 30 s apart.
-* The nightly's full test run and Valgrind job pass again: the allocation-failure sampling test and the leak test no longer depend on the environment's sampling mode, and the eviction FIFO test keeps its buffer off the stack (Valgrind reported Zig's stack probe)
-* Gitea and Forgejo jobs whose image has no git no longer download an action named by an arbitrary host (uses: https://host/owner/repo@ref) from the runner's own network, which let a workflow probe the host's loopback and LAN; such an action fails its step saying that it needs git in the image, and only the instance's own server and its default actions URL are fetched by the runner (#520, G5).
-* The runner's own git fetches (the native checkout and action fetches) run with git's automatic maintenance and gc off: git 2.48 and later start maintenance in the background after a fetch, which took .git/objects/maintenance.lock under the checkout's timestamp pass (touch: setting times of './.git/objects/maintenance.lock': No such file or directory) and could write a fetched layer after its step ended. A job's own git keeps its defaults.
-* CI caches the Rust toolchain and the network library's build outputs between runs, keyed on the exact inputs, so an unchanged Rust side is not built again in the Database tests, TLS oracle and Tests jobs
-* Install Zig no longer fails when jobs that share a tool cache install the same Zig at once, as on a self-hosted pool after a Zig version bump. Each job downloaded to one shared .part name, so the first job's rename took the file from under the second ("mv: cannot stat ....tar.xz.part"), and the second's curl rewrote the tarball the first was checking. Each job now downloads to a file of its own, checks it, and only then renames it into place. A tree in place is no longer removed before a job's own is moved in: a whole one is another job's and is used, and a bad one is renamed aside first. Found by the v0.37.0 smoke test with an empty tool cache.
-* CI: the native tests as root and End to end restore the Rust toolchain and zr-net's build outputs from the cache, and the root tests are shared between their two parts by measured time.
-* memory-peak.sh, which wraps CI's compile and test steps, passes an interrupt on to its command again. Bash starts a background command with SIGINT ignored, so the INT that GitHub sends first when a job is cancelled did nothing, and the step ran on until its command ended or the TERM came. The command now starts with the default action for INT and QUIT. Its self-test also checks that a signal ends the script promptly: the INT case had passed by waiting out a 30 s sleep, which cost every Workflows run 30 s.
-* CI's Workflows job keeps Go's build and module caches between runs, so staticcheck, actionlint and the comparison tools are no longer compiled from source, nor the Go toolchain go-lint.sh asks for downloaded, on every run. Both caches are Go's own content-addressed stores, so an older entry is safe to restore by its prefix.
-* security.yml's cargo-deny check no longer waits for rustup to install the pinned Rust toolchain and its two musl targets: cargo-deny only reads the dependency graph through cargo metadata, which any cargo answers the same way for the lock file, so it runs under the runner's default toolchain, named in the log.
-* CI: on a push to main a hosted job per consumer (Tests (x86_64), Native tests as root on both architectures, End to end) builds the Rust side and saves it under the consumer's own Rust build cache key, so a merge group and a pull request's first run no longer build zr-net cold there
-* CI's Rust and Go caches are saved only by pushes to main; pull requests and merge groups restore main's entries and save none. Each pull request that changed the Rust inputs or ci.yml had saved its own copies (about 1.6 GB of Rust, 0.7 GB of Go), readable by that pull request only. They filled the repository's 10 GB cache and evicted main's entries, which every merge group and pull request needs. The Rust cache warmer now fills main's entries for the jobs that don't run on a push.
-* CI's TLS oracle job keeps Zig's global cache between runs, so zig build no longer compiles build.zig and Zig's build system from scratch each time: 70 s of a 230 s job on a hosted runner, about 1 s on a hit (measured in #638). The key holds the CPU model (the build runner is built for the machine's CPU), Zig's version, build.zig and build.zig.zon; only a push to main saves.
-* CI: one script, allow-userns.sh, replaces the bare writes of the AppArmor user-namespace sysctl; it logs the kernel, whether the key exists and its value before and after, and a kernel without it no longer fails every native job
-* Quiet CI checks fail loudly: check-names fails in CI when gh or the rulesets are unreadable, the arm64 page size is asserted, vm.mmap_rnd_bits is read back for the TSan jobs, and a failed pinned apt install (stress-ng, kcov, spin) prints what the archive offers
-* #610's changelog entry is filed as a fix, as it is one, not a breaking change: it had been filed as Changed, which bumps the major version.
-* Native container jobs ask the registry about a tag past its TTL with a HEAD, which Docker Hub does not count toward its pull limit, and run the stored image when the digest is unchanged, so a cached image costs one uncounted request per RUNNER_IMAGE_TAG_TTL (300 s) instead of two counted GETs; a registry that cannot answer (429, 5xx, network) runs the tag's last known digest with a warn kind=image_tag_reused line, and digest-pinned images never contact the registry once cached (#551)
-* CI's Rust build cache no longer misses when GitHub rolls out a new runner image: every C compile, link and archive of the Rust builds, the host's build scripts and proc-macros included, now goes through the pinned Zig (host side for glibc 2.28) and `zig ar`, so the cached outputs do not depend on the image's compiler, linker or glibc, and the keys no longer hold the image. The shipped musl archive is byte-identical.
-* The ThreadSanitizer end-to-end job no longer fails on its own diagnostics: when the runner didn't stop, e2e.sh's stuck-runner report read $backend, which isn't set in a separate e2e.sh stop call, and under set -u that failed the step after every check had passed (nightly 2026-11-20). start now records the backend for stop to read.
-* A native container job's fallback to a tag's last known digest, when the registry cannot answer, ends RUNNER_IMAGE_TAG_MAX_STALE seconds (default 86400) after the registry last confirmed the tag, so a deleted or replaced tag is not run for ever; the image_tag_reused warning now has age_s and moved=true new_digest=... when a HEAD saw the tag move, and a HEAD-confirmed tag is said so in Set up job (#551)
-* The image tag fallback's maximum age (RUNNER_IMAGE_TAG_MAX_STALE) is read and set atomically: every native job's start stored it into a plain global, and jobs starting at once raced on it (ThreadSanitizer, arm64 native tests).
-* The runners' shared live-feed HTTPS client loads its CA bundle once at the start, on the main thread, and a renewed client does too before it is shared. Zig 0.17's std.http.Client set its TLS clock on the first HTTPS request under a lock that the TLS handshake didn't take when reading it, so runners whose first feed connects ran at once raced on it (ThreadSanitizer, the e2e suite).
-* When the e2e suite gives up waiting for a run, it now says what it last saw: the attempt and status GitHub reported, how many polls failed and the last API error, and whether the suite's limit or the per-run timeout ended it. A failed wait had printed only "not done within 240 s", even once when GitHub had marked that attempt completed four minutes earlier.
-* Action and repository tarballs (an image with no git) are downloaded through the network library, as every other download is, which removes the last download that used Zig's std HTTP client. The token still goes to the first origin only, and the retries of a busy server and a lost connection are kept. Against before: only 301, 302, 303, 307 and 308 are followed (it was any 3xx with a Location); a redirect from https to http is refused (it was followed with the token dropped); a connection cut in the middle of the archive is now tried again when 64 MiB or less had arrived (a cut body was never retried; above 64 MiB it still is not); a TLS handshake the peer breaks with malformed or unexpected records (no shared protocol or cipher, or a captive portal answering plain HTTP on port 443) is no longer retried; the whole download and its retries share the 15 minutes; each attempt writes its own request: line, with retry= counting the attempts
-* The runner no longer carries Zig's std HTTP client: the last users (the live feed, the action tarball downloads) run on the network library, so the std client's stale-TLS-clock workarounds (renew, keepFresh, preloadCa, the retired-client list), the std timing wrapper and the oracle tests that compared the two stacks are removed. The network library now reads the system CA bundle again when a handshake meets an unknown issuer (at most once a minute), which replaces what the std client's renew did for a CA added after the runner started
-* The network library's test of where each phase of a request is timed no longer fails when the host's resolver is slow: it bounded the lookup of localhost at 50 ms, and a hosted runner took 600 ms. It still checks that the lookup is measured, that connect is the loopback's, and that neither the TLS nor the answer's delay is counted in them.
+
+* An action's owner, name and ref are checked before anything is fetched. ([#592](https://github.com/Open-Blue/zig-runner/pull/592))
+* Two actions, servers or refs with similar names no longer share a directory.
+* Fetching actions and checkouts is retried after a network failure. ([#601](https://github.com/Open-Blue/zig-runner/pull/601))
+* In an image with no git, actions are downloaded only from the instance and its default actions server. ([#592](https://github.com/Open-Blue/zig-runner/pull/592))
+* git no longer starts maintenance in the background of the runner's own fetches. ([#615](https://github.com/Open-Blue/zig-runner/pull/615))
+* Container images cost far fewer registry requests, and a stored image is used for at most a day when the registry is down (`RUNNER_IMAGE_TAG_MAX_STALE`). ([#644](https://github.com/Open-Blue/zig-runner/pull/644), [#649](https://github.com/Open-Blue/zig-runner/pull/649))
+* The live log and all downloads use the Rust network library, and certificates added after the start are found. ([#650](https://github.com/Open-Blue/zig-runner/pull/650), [#655](https://github.com/Open-Blue/zig-runner/pull/655), [#656](https://github.com/Open-Blue/zig-runner/pull/656))
+
 ### Security
-* A native job can no longer add entries to the jobs' bridge's MAC table with made-up source addresses, or move another job's address to its own port: each job's port drops frames whose Ethernet source is not its veth's MAC, learns nothing and floods no unknown unicast (#616)
-* A native job's frames to a link-local group address (01:80:c2:00:00:0X) no longer reach the host's own sockets, IPv4 or IPv6, past the runner's rules: the bridge hands them to the host's stack as received on the job's own port, which the rules (they name zr0) did not cover; each port now drops them on ingress
+
+* A native job can no longer confuse the jobs' network with made-up hardware addresses. ([#642](https://github.com/Open-Blue/zig-runner/pull/642), [#648](https://github.com/Open-Blue/zig-runner/pull/648))
+
+Also changes to tests, CI, docs and code layout ([#597](https://github.com/Open-Blue/zig-runner/pull/597), [#609](https://github.com/Open-Blue/zig-runner/pull/609), [#611](https://github.com/Open-Blue/zig-runner/pull/611), [#612](https://github.com/Open-Blue/zig-runner/pull/612), [#614](https://github.com/Open-Blue/zig-runner/pull/614), [#629](https://github.com/Open-Blue/zig-runner/pull/629), [#633](https://github.com/Open-Blue/zig-runner/pull/633), [#634](https://github.com/Open-Blue/zig-runner/pull/634), [#635](https://github.com/Open-Blue/zig-runner/pull/635), [#636](https://github.com/Open-Blue/zig-runner/pull/636), [#637](https://github.com/Open-Blue/zig-runner/pull/637), [#639](https://github.com/Open-Blue/zig-runner/pull/639), [#640](https://github.com/Open-Blue/zig-runner/pull/640), [#641](https://github.com/Open-Blue/zig-runner/pull/641), [#643](https://github.com/Open-Blue/zig-runner/pull/643), [#645](https://github.com/Open-Blue/zig-runner/pull/645), [#646](https://github.com/Open-Blue/zig-runner/pull/646), [#647](https://github.com/Open-Blue/zig-runner/pull/647), [#652](https://github.com/Open-Blue/zig-runner/pull/652), [#658](https://github.com/Open-Blue/zig-runner/pull/658)).
+
+[Every commit since v0.37.0](https://github.com/Open-Blue/zig-runner/compare/v0.37.0...v0.38.0)
 
 ## v0.37.0 - 2026-11-20
+
 ### Added
-* Job priority (#549): a job paused by RUNNER_PRIORITY_FREEZE keeps its timeouts: the time it was paused (monotonic, all pauses added) moves the deadline of the running step and, where the runner enforces it (Gitea and Forgejo), of the job, so a pause never eats a timeout-minutes. The step-end line carries paused_ms= for a paused step, "Set up job" says a pool may pause, "Complete job" says how long the job was. Not extended: a GitHub job's own timeout-minutes (GitHub enforces it), the readiness waits of services and image pulls (set-up, before the steps run). docs/OPERATIONS.md documents job priority and that the policy file format is experimental until it has run on real pools.
-* CI jobs say what the runner image gives them (image, kernel, page size, cgroup version, each tool's path and version) as their first step, and fail naming every missing tool (nft, ip, unshare, python3, Docker), instead of a test that blames itself
+
+* A job paused for a more important one keeps its step timeouts. ([#591](https://github.com/Open-Blue/zig-runner/pull/591))
+
 ### Fixed
-* CI: ThreadSanitizer's native job gives the store stress test 60 s, so its eviction check no longer fails on a slow run.
-* A job reaches a Gitea or Forgejo that is a Docker container with a port published on the host's own address (-p 10.0.0.5:3000:3000, with that address as ROOT_URL): the jobs' forward rule matches the connection's original destination (ct original ip daddr and proto-dst), not the address Docker's NAT has already rewritten, so the job's connections no longer time out. The rule takes the connection's first direction only and not a packet going back out of the jobs' bridge, so a packet made up to look like a reply to another job's connection is no longer forwarded back to the bridge by it; packets with no connection (invalid, untracked) match nothing and are dropped in forward. A job reaches what the published port maps to, by that address and port, and no other published port or container address (root tests on the wire, with a second job making up replies). What it does not change: jobs on the shared bridge can still send packets with another job's source address in the first direction (#603), and a local REDIRECT or a DNAT to a port of the host itself is matched in input as before, by the address and port as dialled.
-* The release's aarch64 binary links again on runners without Rust 1.99.1 (GitHub's ubuntu26 image of 2026-11-16 on): install-rust.sh, sourced by build-zr-net.sh, set its own arch to the machine's and so replaced the build's, which then built the network library for x86_64 again and copied it under the aarch64 name (the link failed on every object, "incompatible with aarch64linux"). The installers' variables are now rust_-prefixed, build-zr-net.sh makes what it was asked for read-only (a sourced script that assigns it fails at once, by name) and checks the archive's ELF machine before handing it on. The job's log now says, for each build, the architecture asked for, cargo's target, which cargo from where, whether Rust was reused or unpacked, and the archive's architecture, member count and SHA-256.
-* The nightly analysis: the fuzz job says its corpus, runs and time; the memory soak waits for its container's packages with retries and says what it did when the runner does not start; Install Zig no longer prints sha256sum's FAILED line when it downloads
-* The runner builds again on a machine with libunwind's development package installed (Ubuntu's libunwind-dev): the build asked pkg-config for libunwind, which added the host's glibc include directory (-I/usr/include/x86_64-linux-gnu) to a musl build, and the vendored zstd and zlib-ng failed to compile with 37 errors. The build now links Zig's own libunwind without asking pkg-config.
-* A runner with a GitHub App no longer exits at its start when its first token request fails on the network: a failed name lookup, a refused or reset connection, or GitHub answering 5xx or 429 is tried again after 1, 2, 4, 8 and 16 s (one github_app_retry warning each), and a stop signal ends the wait. Only a refusal (4xx) still gives the hint about the App's installation; a network failure that outlasts the retries says to check DNS and the network instead. Before, one DNS miss on a GitHub-hosted VM stopped the e2e suite's runner, its jobs stayed queued and the hint blamed the App. The e2e suite now fails as soon as the runner it started has exited, with the last of its log, instead of waiting out each run's timeout.
-* CI's apt.sh says what it probed and chose, on stderr in the job's log: each archive and mirror URL with its HTTP status and time, or curl's error, and whether the configured sources or which mirror were used. apt.sh probe ARCH CODENAME prints one such line. The e2e suite's native rootfs build logs its image and container, and while it is waited for, a status line every minute: the container's state, how much apt has fetched, its running apt and dpkg processes, and how Ubuntu's archive answers now; a timeout says the last status. A slow archive is then told apart from a hung build.
-* CI: one Scope job decides every scope once, and the jobs it rules out are skipped before they take a hosted runner, so a documentation-only change no longer queues for about eleven runners
-* The merge queue's ci run reuses a pull request's pass when it tests the very same tree on the very same base, and skips the heavy jobs instead of running them again
-* The test of a step paused past its timeout no longer fails on a busy runner: it held the step's paused time to the nominal 1.2 s, but the pause it ends runs 1.2 s plus however late its sleep wakes, so a slow arm64 runner measured more (Tests (arm64), 2026-11-20). The bound is now the pause as it was recorded.
-* ThreadSanitizer no longer reports a false data race in the Dagger session's log reader: the process heap wrapper declines to remap in a sanitized build, because ThreadSanitizer does not intercept mremap.
-* The ThreadSanitizer end-to-end stop prints why a runner that ignores SIGTERM did not stop (process tree, thread states, signal masks, log end) before killing it (#628)
-* The nightly ThreadSanitizer end-to-end check ignores a job GitHub lists twice (one that never had a runner) and, when jobs report no step for five minutes, prints the runner's threads, the engine's log and each run's jobs before cancelling
+
+* Jobs reach a Gitea or Forgejo that runs in Docker on the same machine. ([#602](https://github.com/Open-Blue/zig-runner/pull/602))
+* The runner builds on machines that have libunwind's development package. ([#617](https://github.com/Open-Blue/zig-runner/pull/617))
+* A runner with a GitHub App retries when its first request fails on the network, instead of exiting. ([#618](https://github.com/Open-Blue/zig-runner/pull/618))
+
 ### Security
-* A native job on a root runner can no longer send packets as another job: each job's port on the jobs' bridge has a table of its own in the nftables bridge family (zig_runner_pin<slot>) that drops IPv4 whose source is not the job's address, and ARP whose sender is not, before anything is routed or forwarded (#603). The job's network helper makes it before the port exists and in the host's namespace, and fails the job's network if it cannot (a kernel without nf_tables_bridge); the job's teardown removes it, and a crash's leftover is replaced by the slot's next job. Root tests on the wire send spoofed TCP and ARP as another job's address, with and without the pin, and check a real job's pin is on the host while it runs and gone after.
+
+* A native job on a root runner can no longer send packets as another job. ([#606](https://github.com/Open-Blue/zig-runner/pull/606))
+
+Also changes to tests, CI, docs and code layout ([#599](https://github.com/Open-Blue/zig-runner/pull/599), [#607](https://github.com/Open-Blue/zig-runner/pull/607), [#608](https://github.com/Open-Blue/zig-runner/pull/608), [#613](https://github.com/Open-Blue/zig-runner/pull/613), [#619](https://github.com/Open-Blue/zig-runner/pull/619), [#621](https://github.com/Open-Blue/zig-runner/pull/621), [#623](https://github.com/Open-Blue/zig-runner/pull/623), [#625](https://github.com/Open-Blue/zig-runner/pull/625), [#626](https://github.com/Open-Blue/zig-runner/pull/626), [#631](https://github.com/Open-Blue/zig-runner/pull/631), [#632](https://github.com/Open-Blue/zig-runner/pull/632)).
+
+[Every commit since v0.36.0](https://github.com/Open-Blue/zig-runner/compare/v0.36.0...v0.37.0)
 
 ## v0.36.0 - 2026-11-19
+
 ### Added
-* RUNNER_CARGO_TARGET_CACHE=true (with RUNNER_ZIG_LOCAL_CACHE) keeps cargo's target directory between jobs, in Zig's local cache volume (cargo-target/), so a Rust library a Zig build compiles, such as zig-runner's own zr-net, is not compiled again by every job: same scope (repo jobs only; an untrusted job's is its own), same size limit and generations, on the Dagger and native backends; a job keeps the generation it started in even when another job rolls the cache. Repo-scope jobs that run Zig now get the scope's cargo registry volume too (untrusted ones do not), and build-zr-net.sh uses it, builds offline (--frozen) first and falls back to the network, so a failing crates.io lookup no longer fails a build whose crates are cached. See docs/OPERATIONS.md, Cargo's caches.
-* On a push to main, the Pi's tests are compiled on GitHub's fast runner and only run on the Pi: a "Tests, compiled for the Pi" job cross-compiles the tests, the runner and the shard runner for aarch64 musl (LLVM, debug info kept), and "Tests (x86_64)" downloads that one tar, checks it against the sha256 the build job output, and runs it (.github/scripts/zig-test-prebuilt.sh), so the Pi no longer spends its two minutes and 4 GB of memory compiling. Pull requests compile in the Test job as before (docs/CI.md).
-* Native jobs can have a Docker-compatible API of their own (#448, stage 1a): RUNNER_NATIVE_DOCKER_API=true (off by default; nothing changes while it is off) serves a unix socket per job, bound into every step at /var/run/docker.sock with DOCKER_HOST and DOCKER_BUILDKIT=0 set (a workflow's env: wins), torn down with the job and never the host's. It answers /_ping, /version and /info for the CLI; every other endpoint, builds included until stage 1b, gets HTTP 501 'not supported by zig-runner yet: <METHOD> <path>', and BuildKit's endpoints a hint. Requests are bounded and time out; a job that used the API logs one kind=native_docker_api line. See docs/OPERATIONS.md and docs/native-backend.md.
+
+* `RUNNER_CARGO_TARGET_CACHE=true` keeps cargo's build output between a repository's jobs. ([#581](https://github.com/Open-Blue/zig-runner/pull/581))
+* A first step towards Docker in native jobs: `RUNNER_NATIVE_DOCKER_API=true` gives each job a Docker API of its own. It answers only version and info requests yet. ([#586](https://github.com/Open-Blue/zig-runner/pull/586))
+
 ### Fixed
-* A deploy's restart no longer kills the native jobs a runner is running: deploy/zig-runner.service sets KillMode=mixed, so systemd's SIGTERM goes to the runner alone, which lets running jobs finish (RUNNER_STOP_GRACE_SECS) as it says. With the default, control-group, the signal also reached every process of the jobs in the unit's cgroup and their steps died at once (exit 143). Existing units take it with a drop-in (docs/OPERATIONS.md).
-* spin.sh (the SPIN model checks of the pre-push hook and CI) sizes its parallelism to what it is given instead of one check a core: the cores are nproc and the cgroup's cpu.max quota, and a configuration starts only while the estimates of the running pans (hash table plus states, measured per configuration) stay within 70% of the memory left under the cgroup's memory.max or memory.high and MemAvailable, so a push in a 4 GB scope no longer ends in an OOM kill. SPIN_JOBS=N overrides it. The configurations and verdicts are unchanged.
-* The unit tests run faster, and the two long eviction tests no longer fail on a loaded machine: they wait for the count of passes eviction guarantees, not for a 120-second deadline, and run with a clock that stands still. ZIG_TEST_TIMES=1 prints every test's wall time and each shard's busy time. The allocation-failure sweeps fail a sample of the allocations (the first and last, each call site's first visits, then every power of two, at most 48 runs of a sweep), the bit-flip fuzz tests flip the header, the end and every 7th bit of each seed, and the hashFiles many-entries test and the eviction chains use smaller trees; ZIG_TEST_FULL=1 runs everything as before. See CONTRIBUTING.md.
-* The network library's test of a call that runs too long no longer fails on a loaded CI runner: its whole-call deadline is 2 s instead of 300 ms, which the response head also had to arrive within (it failed with status 0 in main's Database tests job on a GitHub-hosted runner).
-* CI on a push to main: "Every test file is compiled" runs in the hosted prebuild job, not on the Pi (about 2.5 min and 3.6 GB less on the Pi job, to be confirmed on the first push to main), and the Test step's `memory-peak:` line reports a peak on the prebuilt path (sampled from /proc where there is no cgroup or GNU time) instead of "unavailable".
-* e2e.sh says why it could not find a dispatched run: the suite's time ran out, the last GitHub API error (a rate limit or an outage used to read the same as a run never made), or no run of that title among the 50 newest dispatches. PR #586's ThreadSanitizer end-to-end job failed once with only "the e2e run never appeared" and passed on a rerun.
-* The Dockerfile oracle's bases.txt pins alpine 3.24, as its fixtures do since Renovate moved them (#580); it still named 3.22, so the oracle looked for a base it had not prepared. Renovate's rule for bases.txt never matched (its ^...$ anchors apply to the whole file, which holds two lines) and is fixed.
+
+* Restarting the service no longer kills running jobs. Existing units need `KillMode=mixed` added by hand. ([#584](https://github.com/Open-Blue/zig-runner/pull/584))
+
+Also changes to tests, CI, docs and code layout ([#583](https://github.com/Open-Blue/zig-runner/pull/583), [#585](https://github.com/Open-Blue/zig-runner/pull/585), [#587](https://github.com/Open-Blue/zig-runner/pull/587), [#588](https://github.com/Open-Blue/zig-runner/pull/588), [#589](https://github.com/Open-Blue/zig-runner/pull/589), [#590](https://github.com/Open-Blue/zig-runner/pull/590), [#598](https://github.com/Open-Blue/zig-runner/pull/598)).
+
+[Every commit since v0.35.0](https://github.com/Open-Blue/zig-runner/compare/v0.35.0...v0.36.0)
 
 ## v0.35.0 - 2026-11-16
+
+Gitea and Forgejo jobs run, the network code moves to Rust's hyper and rustls, and native jobs need the Dagger engine far less.
+
+**Before you upgrade**
+
+* No job swaps unless its container asks for it with `--memory-swap` and `RUNNER_NATIVE_SWAP=true`.
+* The runner's warnings and errors have a new format, `kind=… key=value`: check any alerts on its log.
+
 ### Added
-* Gitea and Forgejo runners run the tasks they fetch and report them (#520, G4): the task's job goes through the same steps, memory gate, trust decision and step cache as a GitHub job, and its steps, logs, outputs and result reach the instance as it runs, with the instance's cancel and the job's timeout-minutes (default 360) stopping it through the usual cancel ladder. Checkout fetches from the instance with the task's own token. No run state is written to the database for these platforms.
-* A step-end: line for every step (its time and, for native steps, its cgroup's CPU, peak memory, I/O and page faults, and its sandbox's set-up phases) and a request: line for every HTTP request to GitHub, Gitea or Forgejo (DNS, connect, TLS and first-byte times, rate limit headers, retries), for finding where a job's time and resources go. RUNNER_LOG_REQUESTS=0 turns the request lines off. See docs/OPERATIONS.md.
-* docs/BENCHMARKS.md: a study of the runner's compute-bound stages against C and Rust implementations (zstd and gzip inflating, SHA-256, secret masking, tar, parsing), with what was adopted, what was rejected and the one measurement the Xeon is needed for
-* Native jobs of a Gitea or Forgejo runner reach the instance they came from, so actions/checkout works: the instance's address and port (and the one its tasks name) are opened to the job's network, and nothing else of the host's. An instance on the host's loopback is served at the bridge's address by a forwarder in the runner (docs/native-backend.md).
-* The runner links musl libc and a Rust static library (runner/rust/zr-net, a tokio runtime behind a small C ABI) as the first step of moving HTTP, the live feed and the database TLS to hyper and rustls (docs/rust-net.md has the design); the binary grows by 0.6 MB (x86_64) and 0.5 MB (aarch64), tests now build for musl, and cargo-deny checks the crates
-* The database connection's TLS is rustls (the network library) instead of tls.zig, which is gone: it takes a client certificate and a private CA (sslcert, sslkey, sslrootcert in the URL or PGSSLCERT, PGSSLKEY, PGSSLROOTCERT), reads the system roots from SSL_CERT_FILE or SSL_CERT_DIR, and checks certificates more strictly (a CA certificate used as the server's, or a name only in the subject, is refused: see deploy/runner.env.example)
-* The runner's GitHub App, OAuth and registration calls (auth, app, jitconfig) go through the network library's HTTP client (rustls over hyper) instead of std's, which sets TCP_NODELAY, drops credentials on a redirect to another origin, reads HTTPS_PROXY, HTTP_PROXY and NO_PROXY and SSL_CERT_FILE, and logs one request: line per call with exact DNS, connect, TLS and first-byte times
-* A step compares the database's old TLS client (tls.zig, now a lazy dependency only the step fetches) with the rustls one on the same servers: `zig build test-tls-oracle -Dtls-oracle`, run by a job of its own, "TLS oracle"; the differences left (a CA certificate as the server's own, a name only in the subject, client certificates) are written down in docs/rust-net.md
-* Downloads, the log upload and the image registry go through the Rust network library with streaming bodies (R4 of docs/rust-net.md): a Zig release tarball is hashed as it arrives instead of held (about 50 MB less memory at startup), a layer or a log of any size costs the library's 1 MiB queue, kept connections are reused per host, and `request:` lines are written for them with the library's exact figures; the registry's hand-written redirect workaround and stale-connection retries are gone (the library drops `Authorization` on a redirect to another origin and replaces a closed kept connection itself)
-* Native jobs in an image with no git (slim and Alpine images) fetch the checkout and `uses:` actions from the repository's tarball, as actions/checkout does, instead of going to the Dagger engine or failing
-* With RUNNER_ENGINE=none, a local `uses: ./path` action that is not in the job's commit (made by an earlier step, or in another repository's checkout) is read from the workspace when its step runs, instead of the job being refused before any step
-* A native job whose container `options:` carry `--cpus` (or `--cpu-quota` and `--cpu-period`) no longer falls back to the Dagger engine: the runner sets `cpu.max` on the job's cgroup as Docker does (`--cpus 0.5` is 50000 of every 100000 µs), asking its parent for the cpu controller when it does not give it. Values are read as Docker reads them (decimals such as 0.5 and 1.5, `a/b`; negative, too precise, a quota under 1 ms, a period outside 1 ms to 1 s, and `--cpus` with a quota or period are refused with the flag named). Where the cpu controller cannot be delegated or the job has no cgroup, the native set-up fails saying so (the job then goes to Dagger, which drops the flag) instead of running unlimited.
-* The run service, the broker (its long poll, the Dagger engine's queries) and the Gitea and Forgejo client go through the network library (`broker.request` on `net_client`): one pool, one CA load, one `request:` line implementation, redirects and the stale-connection retry in the library; the runner's std HTTP client now serves only the live feed (moved in R6). Differences: a redirect of a request with a body is followed (a 302 of a POST becomes a GET; a streamed body refuses a redirect) where std handed the 3xx back, the User-Agent is zig-runner/<version>, errors carry the library's names (DnsFailed, NetworkIo, TooManyRedirects), no Accept-Encoding is sent, and the request: line shows the port of an explicit one in every call
-* Container `options:` `--cpu-shares` (as `cpu.weight`), `--cpuset-cpus` and `--cpuset-mems` (as `cpuset.cpus` and `cpuset.mems`, checked against what the machine allows), `--pids-limit` (lowers `pids.max`, never raises it) and `--memory-swap` (as the job's own `memory.swap.max`, see the Changed entry) no longer send a native job to Dagger. Deliberate differences from Docker: `--cpus` above the machine's CPU count is accepted and never throttles, a negative `--cpu-quota` is no quota, and `--cpu-shares` becomes a weight as systemd converts it (1024 shares is the default weight 100; runc's formula gives 39) so a job that asks for the default competes as an equal.
-* The native Dockerfile builder builds multi-stage Dockerfiles (stages keyed one on another, `COPY --from` a stage or an image, only the stages the last needs), wildcards in `COPY` and `ADD`, `.dockerignore`, `ADD` of a URL, heredocs, `SHELL`, `FROM scratch`, `FROM --platform` and `COPY --chown` by name, and a Dockerfile action of the job's own repository from the job's files, so these no longer send a job to the Dagger engine; `dockerfile-diff.sh` compares its images with BuildKit's weekly, and a fuzz target covers its parser (differences in docs/native-backend.md)
-* A memory soak for the runner (`.github/scripts/memory-soak.sh`): 500 jobs of seven shapes (run steps, checkout, a container, a failing job, a cancelled job, a large log, a step timeout) through one native runner in a capped container against a local Gitea, sampling after each job and failing when resident or anonymous memory, the heap, the network library's counter, descriptors, threads, mounts or zombies grow past their margins. The nightly analysis run does a 50-job version.
-* Job priority, a feature GitHub Actions does not have (prototype). A job gets a level from a policy file (`RUNNER_PRIORITY_POLICY`: `high repo=o/r event=push ref=refs/heads/main`), its own `ZIG_RUNNER_PRIORITY` env (capped, and at the default level for jobs the runner does not vouch for), or the pool default. Jobs waiting for room at the memory gate start by level, a job rising one level for each `RUNNER_PRIORITY_AGE_SECS` it waits so none starves (the bound is `(9 - level)` steps), with the #415 backfill unchanged. Native jobs get `cpu.weight`, `io.weight` and (high) `memory.low` by level, and with `RUNNER_PRIORITY_FREEZE` the steps of lower jobs are frozen under memory pressure while a higher one runs, never longer than `RUNNER_PRIORITY_FREEZE_MAX_SECS`. Nothing changes while every job has the default level.
-* Deploy channels (#550): every push to main and every tag vX.Y.Z-rcN is built, attested and published as a GitHub pre-release (the `candidate` workflow: main-N-SHA12, with binaries saying vX.Y.Z-main.N+SHA12; never latest), and zig-runner-deploy follows a channel per agent (`CHANNEL=stable|rc|main`, `zig-runner-deploy@.service` for a second pool beside the stable one) with the same checksum and provenance checks against the right workflow, ref and commit, a version monotonic within the channel, and an explicit, logged switch between channels. `stable`, the default, installs releases only and refuses a candidate (tested against hostile feeds and deployment orders). Candidates are pruned past a retention window (14 days, `CANDIDATE_RETENTION_DAYS`; the newest `CANDIDATE_KEEP`=20 of each kind and what the rc pool is deployed from stay; `candidate-prune` daily, with a dry run). A release candidate also gets an image (`:vX.Y.Z-rcN`, and `:rc` while it is the newest; never `:latest`) and a deployment record to `razorbill-rc`; a main candidate has neither. docs/OPERATIONS.md has a "Channels" section
-* The pre-push hook names the log of its long steps as they start (`build and tests (output: /tmp/pre-push-tests.…)`), so `tail -f` follows them, and `PRE_PUSH_VERBOSE=1 git push` shows every check's output as it runs; by default each step still prints only its name and a summary line.
-* CI's Test step prints the memory peak of the compile and of the run apart, one `memory-peak: phase=... peak_mb=... source=cgroup|cgroup-total|time|none` line each (from the step's cgroup, or the largest process where there is none), to measure the Pi's compile spike that came within a few percent of the job's 3.1 GB limit; new `zig build test-compile` step.
-* Each native step's log ends with its memory peak ("Native steps: this step's memory peak was 2410 MB of the job's 4.5 GB limit"), also when the step was OOM-killed, and the journal has a matching kind=step_memory_peak line (step, peak_mb, limit_mb, scope=step|job), so CI sees how close a step came to its limit without help from the job's image. On kernels before 6.12 the peak cannot be reset per step and the line says "peak so far" (scope=job); with no memory.peak (cgroup v1, Linux before 5.19) there is no line. See docs/native-backend.md.
-* Native jobs and the runner's own requests log slow or failed name lookups: warn kind=dns_lookup_slow (over 2 s) and kind=dns_lookup_failed, with the name, the time and the nameserver, so a DNS stall (#522) can be shown from the journal. Nothing about a job's resolver changes.
-* OpenSSF Scorecard's Fuzzing check finds libFuzzer targets for the network library (runner/rust/zr-net/fuzz): what an HTTP server answers the client with (redirects, headers, body limits, chunked and streamed bodies), what a caller's request becomes on the wire, and what a TLS server sends, through the C ABI Zig calls and under AddressSanitizer. A pull request that changes the library builds them; the night fuzzes each for a minute (analysis.yml, zr-net-fuzz).
+
+* Gitea and Forgejo jobs run, with logs, outputs, cancels and time limits. ([#529](https://github.com/Open-Blue/zig-runner/pull/529))
+* The log has a line for each step's time and resources, and one for each request (`RUNNER_LOG_REQUESTS=0` turns those off). ([#541](https://github.com/Open-Blue/zig-runner/pull/541))
+* Native jobs can reach the Gitea or Forgejo instance they came from, so `actions/checkout` works. ([#529](https://github.com/Open-Blue/zig-runner/pull/529))
+* Requests, downloads, uploads and image pulls use Rust's hyper and rustls, with proxy settings and much less memory for large files. ([#536](https://github.com/Open-Blue/zig-runner/pull/536), [#541](https://github.com/Open-Blue/zig-runner/pull/541), [#547](https://github.com/Open-Blue/zig-runner/pull/547), [#552](https://github.com/Open-Blue/zig-runner/pull/552))
+* TLS to the database uses rustls, with client certificates and private CAs. It checks certificates more strictly. ([#540](https://github.com/Open-Blue/zig-runner/pull/540))
+* Jobs in images with no git, such as Alpine's, can check out and fetch actions. ([#545](https://github.com/Open-Blue/zig-runner/pull/545))
+* With `RUNNER_ENGINE=none`, a local action may be made by an earlier step. ([#546](https://github.com/Open-Blue/zig-runner/pull/546))
+* Native containers take `--cpus`, `--cpu-shares`, `--cpuset-cpus`, `--pids-limit` and `--memory-swap`. ([#557](https://github.com/Open-Blue/zig-runner/pull/557))
+* The native Dockerfile builder handles multi-stage builds, wildcards, `.dockerignore`, heredocs and `ADD` of a URL. ([#562](https://github.com/Open-Blue/zig-runner/pull/562))
+* Job priority (prototype): a policy file or `ZIG_RUNNER_PRIORITY` decides which waiting job starts first (`RUNNER_PRIORITY_POLICY`). ([#558](https://github.com/Open-Blue/zig-runner/pull/558))
+* Machines can follow a `stable`, `rc` or `main` deploy channel. ([#553](https://github.com/Open-Blue/zig-runner/pull/553))
+* Each native step's log ends with the most memory it used and its limit. ([#572](https://github.com/Open-Blue/zig-runner/pull/572))
+* Slow and failed DNS lookups are logged. ([#574](https://github.com/Open-Blue/zig-runner/pull/574))
+
 ### Changed
-* zstd layers are decompressed with libzstd (vendored, decompressor only, built into the static binaries for x86_64 and arm64) instead of the runner's own decoder: 3.7 times the speed and half the CPU for a pull. The own decoder stays as the oracle libzstd is fuzzed and tested against
-* Masking secrets in a step's log is 5 to 6 times faster: a position of a line is tested against the first two bytes any mask can start with before the trie is walked (the result is the same)
-* A job's layers are canonicalised faster: the step's ids are shifted with one xattr listing per entry instead of three reads through the descriptor's magic link, so an upper of 3,000 files takes about 40 ms instead of 72 ms. The same ids, set-id bits, capabilities and ACLs result.
-* gzip layers are inflated with zlib-ng (vendored, inflater only, built into the static binaries for x86_64 and arm64) instead of Zig's std: 3 times the speed, and 40% less CPU for a pull. std's inflater stays as the oracle zlib-ng is fuzzed and tested against. A gzip layer with a reserved header flag or a wrong trailer is now refused, where std let it through
-* The runner's HTTP connections to GitHub, Gitea and Forgejo set TCP_NODELAY: a new TLS connection no longer waits about 40 ms for Nagle's algorithm and the peer's delayed ACK (45 ms against 2.2 ms for a cold request, measured locally).
-* Renovate proposes new libzstd releases (vendor-zstd.sh's version); the tarball's SHA-256 and the vendored files then follow by hand, which CI's vendored-libzstd check enforces by failing, with the new hash in its message
-* Renovate proposes new zlib-ng tags (vendor-zlib-ng.sh's tag); the commit it names and the vendored files then follow by hand, which CI's vendored-zlib-ng check enforces by failing, with the commit to pin in its message
-* CI builds the release binaries once for the merge queue's ci run: the arm64 check runs the x86_64 job's build instead of compiling it again
-* The runner's own warnings and errors have one format, `warn: kind=… key=value` or `error: kind=… key=value` (documented in docs/OPERATIONS.md), so that a grep or an alert can key on them; plain log lines get `kind=<prefix> msg="…"`. Lines that changed: the log upload failures, `error during …`, `github error: …`, `trying again`, `could not remove runner registration`, the memory gate's and the Gitea poller's warnings. While no job runs, a `health: proc` line is logged every 15 minutes (`RUNNER_HEALTH_IDLE_INTERVAL`, 0 for none), so growth between jobs shows.
-* The broker, run service, results service and Gitea client no longer send a POST again after a timeout or a lost connection unless it is one the server answers the same when it comes twice: each call now says (`broker.Resend`). GETs, DELETEs, the run service's acquirejob, renewjob and completejob (actions/runner retries them too) and Gitea's Declare and UpdateLog are sent once more on a new connection; session creation, acknowledge, the results metadata and step updates, Gitea's Register, FetchTask and UpdateTask, and the Dagger engine's queries are not. A closed kept connection is still replaced unseen
-* A native job container's `--memory-swap` now sets the job's own `memory.swap.max` as Docker reads it (0 by default and when equal to `--memory`; the difference when larger; `max` for -1), up to what `RUNNER_NATIVE_SWAP` allows: where jobs may not swap it is capped to 0 and "Set up job" says so. A `--cpus` or `--cpu-quota` above the kernel's maximum, and a `--cpuset-cpus` list past 8192 ids on big machines, are now handled (refused with the flag named, and accepted).
-* The health line's heap= and rust= sizes are exact KiB (heap=510K/9), not rounded to MiB from 10 MiB up, so the memory soak resolves them
-* No swap unless asked: every native job with a cgroup now has its own `memory.swap.max` at 0, container options or not, and only its `--memory-swap` raises it. `RUNNER_NATIVE_SWAP=true` now means jobs may ask for swap (false still caps every job to 0). `memory.high` is set only for a job that has swap (on a machine that has some): a job that asks for swap with `--memory-swap` gets the gate's, and a job with swap 0 gets none.
-* Pull requests reach `main` by rebase, so its history stays linear: auto-merge asks for a rebase merge, and CONTRIBUTING.md says to rebase a branch onto `main` (never merge `main` into it).
-* Native container jobs no longer ask the registry for their image on every job: a tag resolved within RUNNER_IMAGE_TAG_TTL seconds (default 300; 0 asks every time) is taken from the store, ten repeat jobs on one image cost 0 registry requests instead of 20; a registry that answers 429 or cannot be reached runs the tag's last known digest and says so in "Set up job", and with nothing known a 429 is waited out as its Retry-After asks (#551)
+
+* Image layers unpack 3 times faster or more, with libzstd and zlib-ng. ([#533](https://github.com/Open-Blue/zig-runner/pull/533))
+* Masking secrets in logs is 5 to 6 times faster. ([#531](https://github.com/Open-Blue/zig-runner/pull/531))
+* Storing a step's files is almost twice as fast. ([#535](https://github.com/Open-Blue/zig-runner/pull/535))
+* New connections no longer wait about 40 ms. ([#541](https://github.com/Open-Blue/zig-runner/pull/541))
+* The runner's warnings and errors share one format, and its health lines are more exact. ([#539](https://github.com/Open-Blue/zig-runner/pull/539), [#559](https://github.com/Open-Blue/zig-runner/pull/559))
+* A request that could take effect twice is no longer sent again after a timeout. ([#552](https://github.com/Open-Blue/zig-runner/pull/552))
+* Swap is off for every job unless its container asks for it and `RUNNER_NATIVE_SWAP=true` allows it. ([#557](https://github.com/Open-Blue/zig-runner/pull/557))
+* Container images are not looked up in the registry on every job: `RUNNER_IMAGE_TAG_TTL` (300 s) says how long a tag is trusted. ([#575](https://github.com/Open-Blue/zig-runner/pull/575))
+
 ### Fixed
-* Runners of one host keep each other's instance reach rules (each process records its instances under /run/zig-runner/reach, and every nft apply merges the live ones), the Gitea loopback forwarder binds when the pool starts, and the Zig seed registry is freed at exit.
-* ThreadSanitizer builds link the network library instrumented (a pinned nightly Rust with -Zsanitizer=thread and -Zbuild-std) instead of suppressing every report with a Rust frame, so a race in or across Rust is reported; the sharded test runner now fails a test that printed a ThreadSanitizer report, and a shard that ends with a failing status, which it ignored before (it found a race in a test fake, fixed)
-* The network library's HTTP client writes its request: lines through the same code and the same RUNNER_LOG_REQUESTS switch as the other requests (it had a copy of that code, and a switch main did not set)
-* CI: cargo keeps its registry in the job's temp directory, so a self-hosted runner whose home .cargo belongs to another user no longer fails the build
-* Native eviction tests no longer fail under load: the pass's time budget can be held still in tests, so a slow disk cannot cut a pass short (#548)
-* Retries wait at least GitHub's Retry-After (seconds or a date) or the rate limit's reset on a 429, 503 or secondary-limit 403, within the caller's own budget; a push to main fails when fewer than 900 tests pass; ci.yml's comment says End to end is a required check
-* Running out of memory is no longer read as an answer: allocation-failure tests of the OCI decoders, registry client, native store, Dockerfile, problem-matcher and Gitea-state code found and fixed a lock loop that spun at 100% CPU, a stale image tree built over, layers evicted and locks removed for want of memory, a Dockerfile JSON instruction read as shell text, and OutOfMemory reported as WriteFailed, Unauthorized or BadState; the Rust network library's abort on a null malloc is now documented.
-* The test runner checks what the tests leave in .zig-cache/tmp, fails the run naming the tests, and removes a killed run's leftovers (chains of directories too deep to name included) at the next one; CI and the pre-push hook check the directory too (#548)
-* The apt mirror fallback test serves its own signed mirror, so it no longer fails when public mirrors time out
-* A kept connection the server closed under a request (hyper reports the request as canceled, nothing sent) is replaced and the request sent again, as for the other closed-connection errors; it failed with NetworkIo about one registry pull in twenty against a server that closes after every answer
-* Three tests that failed on a busy machine, the HTTP hooks' lookup and connect timing, openIn under a rename storm and the results upload's retry budget, no longer depend on how long anything takes
-* Job priority: a cancel, timeout or shutdown thaws a job's frozen steps before it signals them (they waited up to RUNNER_PRIORITY_FREEZE_MAX_SECS), a failed thaw is retried at the next tick, a job's directory left frozen by a dead runner is thawed when it is made again, a job holding a file lock another process waits for is not paused, and a job's own --cpu-shares wins over its level's cpu.weight. Priorities not applied (no cpu controller, no memory.low) are logged.
-* The network library's TLS phase timing test no longer fails on a loaded machine: its test server now starts the 150 ms handshake delay when the ClientHello arrives, not when the connection is accepted, so a client stalled between the connect and the handshake still measures the delay (main's push CI failed with a 4.5 ms TLS phase).
-* A job no longer fails with EAGAIN when other jobs on the machine are publishing layers or mounting while it opens a path through `..`: the retry gives up the CPU, then waits a millisecond between tries, for up to about a quarter of a second.
-* CI's Store crash job fetches the pinned xfstests commit from kernel.org, then kernel.googlesource.com, then GitHub's mirror, giving up on one after 60 s (a dead host, or a transfer stalled for 30 s) and checking the commit's hash, so one unreachable host no longer fails the job.
-* The allocation-failure test for a tree's size no longer fails when a file's blocks were being written back as it measured them (a file still being written back can show fewer blocks than it takes), as it did in CI with "expected 12288, found 16384"
-* Eviction's test of a big volume counted over several passes no longer fails now and then on a loaded disk: it flushes the files it writes before the walk that sets the count to reach, since a dirty file's blocks are counted differently as the disk allocates them; two tests' pass counts became deadlines
-* spin.sh leaves nothing running when it ends, on any path: an EXIT trap (also on INT and TERM) ends its heartbeat and every worker with the spin, gcc and pan it runs, and for a SIGKILL the heartbeat does so at its next tick, so a pre-push hook that ended no longer leaves a heartbeat or workers writing into a shared SPIN_DIR; two runs in one SPIN_DIR take turns (flock)
-* A cancel arriving while a step's sandbox is still starting is delivered to the step, not lost: a Docker action's SIGINT is held until its PID 1 has exec'd the action's program (a post step signalled within a tick of its start lost it under load, which failed the ThreadSanitizer native job's post-script test).
-* The Dockerfile builder's BuildKit oracle pins its fixtures' base images by digest (alpine:3.22@sha256:...), the form the builder has to read in FROM, an ARG's default and COPY --from (a test covers it), and Renovate keeps those digests and bases.txt together in one pull request; bases.txt names the busybox the copy-from-image fixture really uses (1.38), which the oracle missed since #busybox's bump.
-* A release candidate's image scan skips the Dockerfile oracle's test fixtures, as the release's scan already did, so v*-rc* builds publish their image.
-* The daily release no longer skips a release when a release candidate (vX.Y.Z-rcN) is tagged on main's head: next-version.sh now bumps from the last release tag, not the newest candidate, which sorted above it and made main read as "nothing merged since".
+
+* Runners of one machine keep each other's rules for reaching Gitea or Forgejo. ([#538](https://github.com/Open-Blue/zig-runner/pull/538))
+* Retries wait as long as GitHub asks. ([#556](https://github.com/Open-Blue/zig-runner/pull/556))
+* Running out of memory no longer damages the store or is mistaken for another error. ([#560](https://github.com/Open-Blue/zig-runner/pull/560))
+* A request on a connection the server had closed is sent again. ([#547](https://github.com/Open-Blue/zig-runner/pull/547))
+* A paused job can be cancelled at once, and a job holding a lock others wait for is not paused. ([#558](https://github.com/Open-Blue/zig-runner/pull/558))
+* A native job no longer fails at random while others store results or mount. ([#563](https://github.com/Open-Blue/zig-runner/pull/563))
+* A cancel that comes as a step starts is no longer lost. ([#573](https://github.com/Open-Blue/zig-runner/pull/573))
+
+Also changes to tests, CI, docs and code layout ([#533](https://github.com/Open-Blue/zig-runner/pull/533), [#534](https://github.com/Open-Blue/zig-runner/pull/534), [#537](https://github.com/Open-Blue/zig-runner/pull/537), [#540](https://github.com/Open-Blue/zig-runner/pull/540), [#541](https://github.com/Open-Blue/zig-runner/pull/541), [#543](https://github.com/Open-Blue/zig-runner/pull/543), [#554](https://github.com/Open-Blue/zig-runner/pull/554), [#555](https://github.com/Open-Blue/zig-runner/pull/555), [#559](https://github.com/Open-Blue/zig-runner/pull/559), [#561](https://github.com/Open-Blue/zig-runner/pull/561), [#563](https://github.com/Open-Blue/zig-runner/pull/563), [#565](https://github.com/Open-Blue/zig-runner/pull/565), [#566](https://github.com/Open-Blue/zig-runner/pull/566), [#567](https://github.com/Open-Blue/zig-runner/pull/567), [#569](https://github.com/Open-Blue/zig-runner/pull/569), [#570](https://github.com/Open-Blue/zig-runner/pull/570), [#571](https://github.com/Open-Blue/zig-runner/pull/571), [#576](https://github.com/Open-Blue/zig-runner/pull/576), [#577](https://github.com/Open-Blue/zig-runner/pull/577), [#578](https://github.com/Open-Blue/zig-runner/pull/578), [#582](https://github.com/Open-Blue/zig-runner/pull/582)).
+
+[Every commit since v0.34.0](https://github.com/Open-Blue/zig-runner/compare/v0.34.0...v0.35.0)
 
 ## v0.34.0 - 2026-11-13
+
+The first step towards serving Gitea and Forgejo.
+
 ### Added
-* The runner logs its own resources: a health: proc line after each health: line, and a job-end: line per job, with its memory (resident, anonymous, and what its allocator holds, in bytes and blocks), threads, open descriptors, mounts and unwaited children, and how they changed during the job, so a leak shows as a trend instead of only at exit. A zombie child is a warning, as are failures that were silent: deleting the broker session, a job's veth or its namespace mounts, and writing a step's index or size.
-* A Gitea or Forgejo front end, first step: RUNNER_PLATFORM=gitea or forgejo with RUNNER_GITEA_URL and RUNNER_GITEA_REGISTRATION_TOKEN registers a runner (kept in RUNNER_STATE_DIR) and fetches tasks over their Connect JSON protocol. Tasks are logged by name and not run yet.
-* Gitea and Forgejo tasks become the same job GitHub's job message makes (#520, G3): runner/src/gitea/job.zig reads a task's workflow YAML, context, secrets, vars and needs into a job.Job, with expressions kept as templates by GitHub's rules, and reports what the backends cannot run. It is compared with Gitea's own workflow model over 79 real tasks (runner/tools/gitea-jobdiff, run weekly by compare.yml).
+
+* The log shows the runner's own memory, threads and open files, and how each job changed them. ([#519](https://github.com/Open-Blue/zig-runner/pull/519))
+* A runner can register with Gitea or Forgejo (`RUNNER_PLATFORM`, `RUNNER_GITEA_URL`). It does not run their jobs yet. ([#526](https://github.com/Open-Blue/zig-runner/pull/526))
+* Gitea and Forgejo jobs are read into the same form as GitHub's. ([#527](https://github.com/Open-Blue/zig-runner/pull/527))
+
 ### Fixed
-* The runner frees the HTTP clients it replaces to renew its view of certificates: each was left behind with its CA bundle (about 160 KB), once a day or every 15 minutes through a TLS outage, and the last one's pooled connections (about 75 KB each) were reported as leaks when the runner stopped. A replaced client is freed once none of its connections is in use and it was replaced an hour ago, and the rest when the runner stops.
+
+* The runner frees HTTP clients it has replaced, about 160 KB each. ([#518](https://github.com/Open-Blue/zig-runner/pull/518))
+
+[Every commit since v0.33.0](https://github.com/Open-Blue/zig-runner/compare/v0.33.0...v0.34.0)
 
 ## v0.33.0 - 2026-11-12
+
+Native jobs start and finish faster, pools on one machine share one memory budget, and the store survives failing disks.
+
 ### Added
-* Runner pools on one machine now share one memory budget: a root runner's gate counts the jobs the other pools started less than 2 minutes ago and have not yet used the memory of (recorded in /run/zig-runner/memory-budget), as it counts its own pool's, so two pools no longer admit a job each into the same free memory. A gate is stricter only while another pool has such a job. RUNNER_SHARED_MEMORY_BUDGET=false turns it off; a unit under ProtectSystem=strict needs RuntimeDirectory=zig-runner with RuntimeDirectoryPreserve=yes.
-* A `health:` line in the runner's log once a minute while a job runs or waits (`RUNNER_HEALTH_INTERVAL`, 0 turns it off): memory, swap, pressure, load, what the memory gate has reserved, and each running job's name, age and memory, so that the last lines before an outage show what the machine looked like.
-* RUNNER_NATIVE_DEFER_SYNC=false turns off the native store's deferred sync of a job's last layer (on by default); a pending layer is read only by the job that published it, and a layer whose deferred sync failed is refused at once, whoever holds it.
+
+* Runner pools on one machine share one memory budget. `RUNNER_SHARED_MEMORY_BUDGET=false` turns it off. ([#469](https://github.com/Open-Blue/zig-runner/pull/469))
+* A `health:` line each minute shows the machine's memory and load and each running job (`RUNNER_HEALTH_INTERVAL`). ([#479](https://github.com/Open-Blue/zig-runner/pull/479))
+* A job's last layer is written to disk after its result is reported. `RUNNER_NATIVE_DEFER_SYNC=false` turns that off. ([#485](https://github.com/Open-Blue/zig-runner/pull/485))
+
 ### Changed
-* A native job's tool cache walk is cheaper when no file has to be read: the paths are joined and the digests' lines written without formatting, the entries are sorted by key, and a list whose every line was kept is not made again. The same two digests come out (a changed, added, removed or replaced file, link or directory is still caught), and the walk of Zig's 19,505 files takes 82 ms on the laptop instead of 118.
-* Native jobs that open the tool cache together are all told the last job's walk of its trees, until the first process starts with it mounted, instead of all but one walking it themselves.
-* The native backend makes a job's network namespace beside the job's image and caches instead of before them, and no longer asks the kernel to change a bridge that is already as wanted: with seven jobs starting together on a Raspberry Pi 5 the `netns` phase (33-130 ms each, 8 ms for one job) is off the job's critical path.
-* A native step on a root runner now writes its upper through an idmapped mount where the kernel allows it, so its layer has the canonical ids on disk when the step ends and publishing it no longer walks and chowns every entry (a 20,000-file layer took about 570 ms to shift, a cold build's 64 ms on the Pi). Each step pays about 0.8 ms for the mount, and any machine or filesystem that cannot do it, and RUNNER_NATIVE_IDMAPPED_UPPER=false, keeps the shift as before; the layers and the store are the same either way.
-* A job's last layer is renamed into the native store without waiting for its data to reach the disk, and is made durable in the job's teardown, after its result is reported (a pending mark naming the boot, refused in any other); the way a layer is synced (its own files or one syncfs) is chosen by the disk's I/O pressure and dirty data. A reported job may now lose its last layer to a power cut before its teardown sync: a clean cache miss.
-* CI's End to end runs only its native pass on pull requests and in the merge queue: on GitHub's runner the Dagger engine was slow enough to fail jobs that were right, which took pull requests out of the queue while the native pass and main were green. The Dagger backend is still run end to end every night, and under ThreadSanitizer on every change to the runner's code.
-* A native job that lost a step's layer to another job's pending one keeps caching its later steps over its own copy; a deferred layer whose sync fails mid-job warns in the next step's log; the store stress test also runs with the deferred sync.
-* A native job on a root runner now writes a step's upper through an idmapped mount once it has made one large layer or is expected to (80 entries or more, by the size the step's layer had last time or its job's earlier layers), keeping the mount's user namespace in a file of the job's directory so later steps pay nothing to make it; with that, the idmapped upper is never slower than shifting the layer's ids afterwards.
-* A native job's set-up spends less where jobs start together: it no longer asks the kernel for a link that is not there by name (which made it run `modprobe netdev-zrhN`: 5 ms a job in the `slot` phase, more in a burst), a dead job's veth of the slot is removed by the job's network helper, beside the rest of the set-up, instead of by the job itself waiting on the kernel's lock for link changes (20-30 ms with seven jobs starting together), the helper starts before the cgroup is made, and the image store's directories are not chmod-ed when they are already 0700. The slot's lock, the job's limits, rules and ids are as they were.
-* The last job out's walk of the tool cache's trees runs on a thread after the job has let go, so a runner takes its next job without waiting for it; a job that opens the volume meanwhile waits for the walk and is told its verdict.
-* CI's apt steps fall back to other Ubuntu mirrors when Ubuntu's own archive is unreachable: `.github/scripts/apt.sh` retries against kernel.org and Leaseweb (amd64) or Berkeley and Chemnitz (arm64), keeping apt's signature checks, and the provisioned image and end-to-end rootfs builds do the same when the archive does not answer.
-* `RUNNER_NATIVE_DEFER_COLLECT=false` runs a native job's store upkeep before its end returns, as before (default true: on a thread after it); `native-phases.sh` reads the upkeep's own log line, which names the jobs it served.
-* A native job's end no longer waits for the store's upkeep: the sync of the layers' directory and the eviction pass (`Store.collect`) run on a thread once the runner is polling again, one pass at a time, serving every job that ended meanwhile. On a Pi 5's SD card they took 12-24 ms of a job's end and 200-700 ms under load. A job's end still collects before it returns when the store may be past its cap by more than a sixteenth (at least 64 MiB, per runner process), when the disk is short of its floor, for the first job of a process, or after a failed sync; a stopping runner waits for the syncs without a limit and for the collect for five seconds.
-* Make the analysis workflow lighter on pull requests: Valgrind runs only the changed tests, Fuzz 50K runs a target, Stress one job of 5 rounds, Store stress 90 seconds a pass, and Coverage runs only at night; both ThreadSanitizer jobs, native and end to end, run on every pull request that changes the runner's code; the nightly run is unchanged.
-* Run CodeQL's go and python analyses only when Go or Python files change, and actions on every change; the weekly run analyzes all three, and CodeQL no longer runs in the merge queue, where it is not required and each pull request and push to main is analysed already.
-* SPIN checks the store's locking liveness too, with the TLA+ module's own fairness; a new mutant shows the fairness forces no crash.
-* SPIN checks the store's eviction and the release pipeline models too, with the same states as TLC; TLC no longer runs any of the three modules.
-* SPIN checks the store's deferred-sync model too, with the same states as TLC.
-* The analysis workflow no longer runs on draft pull requests: it runs once a pull request is marked ready, and on each push after, so drafts' pushes no longer take the hosted runners the merge queue waits for.
-* CI takes fewer hosted runners: the branch name, ZLint and Go tools checks are steps of the Workflows job, not jobs of their own, and "Branch name" is no longer a required check.
-* Test runs name their slowest tests (each past 2 s, up to five), and under ThreadSanitizer three single-threaded exhaustive tests are skipped, saying why: they found nothing for it and took 69, 51 and 35 s of a Database tests part; the Tests jobs still run them.
-* CI's longest jobs are shorter: the store stress test runs for 10 s in ci (analysis still runs it for minutes on every store change and nightly), a run split into parts shares its slow tests out among the parts on their own, and the Workflows job runs apt.sh's mirror fallback test only when apt.sh or its test changes.
-### Removed
-* TLC and Java are gone from the tooling: SPIN checks every model, its state counts are the reference, and the TLA+ modules stay as documentation.
+
+* Checking the tool cache is faster, and no longer delays the next job. ([#480](https://github.com/Open-Blue/zig-runner/pull/480), [#481](https://github.com/Open-Blue/zig-runner/pull/481), [#490](https://github.com/Open-Blue/zig-runner/pull/490))
+* Native jobs that start together are set up faster. ([#482](https://github.com/Open-Blue/zig-runner/pull/482), [#491](https://github.com/Open-Blue/zig-runner/pull/491))
+* Storing a large layer no longer has to change the owner of every file. ([#484](https://github.com/Open-Blue/zig-runner/pull/484), [#487](https://github.com/Open-Blue/zig-runner/pull/487))
+* A job that loses a layer to another job keeps caching its later steps. ([#485](https://github.com/Open-Blue/zig-runner/pull/485))
+* A native job's end no longer waits for the store's clean-up. `RUNNER_NATIVE_DEFER_COLLECT=false` restores that. ([#489](https://github.com/Open-Blue/zig-runner/pull/489))
+
 ### Fixed
-* The memory gate sizes jobs more carefully (from Autopilot, Borg and HTCondor): a learned size reserves RUNNER_MEM_MARGIN_PERCENT (10) more than was recorded, a learned size falls by at most an eighth a run after its heaviest run leaves the last five instead of in one step, a native job killed for memory is learned at half as much again (up to its memory.max and the machine's memory) instead of as the small run it was cut to, and for 30 s after such a kill no big job starts beside others unless nothing else runs. The memory-gate file is now v3; v2 files are still read.
-* A native job's Docker action that starts while the job's limit is already near no longer loses its SIGINT: the helper holds the signal until the action's first process has a handler for it, as the kernel drops a signal to a namespace's PID 1 that has none, and the ThreadSanitizer job's test of each post script hearing its own SIGINT failed on it.
-* A native job's layer store now fails closed when a sync fails: a failed fsync, write-back wait, syncfs or layers-directory sync fails that publish (nothing renamed in, the staged entry removed, the step's result unaffected), is logged once with its errno and never retried on the same descriptor, and the job publishes nothing more and evicts at its end every layer it renamed since its last successful sync, as an error already told to one descriptor could make a later sync report success for data that was lost.
-* The nightly analysis passes again: the OCI layer fuzz test no longer fails on a race in the test's own thread pool, and Valgrind no longer reports the stack probe of a publish or fails on a signal test it cannot run.
-* When CI falls back to another Ubuntu mirror while building a container (the provisioned image, the end-to-end rootfs), the container's apt sources are put back afterwards, so an image built during an outage of Ubuntu's archive ships the same sources as one built without it.
-* The pgsink test of a quiet job's last lines waits up to 10 s for the background flusher's write instead of a fixed 600 ms, which a loaded stress run could outlast.
-* The runner's console no longer races when two jobs log at once: its lock lives outside the log sink, which LogSink copies whole on every line, so no job reads it unlocked; the test of a job waiting for room in memory gives each waiting job its own log, as the runner does, where both shared one (ThreadSanitizer reported 19 races).
-* The eviction test of names a job planted under a dead tree waits up to 120 s for the removal instead of 300 passes of 15 ms, which a loaded machine ran past: it needs about 170 passes alone and 256 under ThreadSanitizer.
-* yamldiff stays on go.yaml.in/yaml/v3, the parser nektos/act reads workflows with, and drops a v4 requirement nothing imports; Renovate no longer proposes its major.
-* The repository no longer holds a built yamldiff (4.9 MB) that #503 committed by mistake, and .gitignore keeps out what go build writes in each Go tool's directory.
-* A native Docker action's PID 1 that sets its signal handler late, as a post step's sh under load does, still hears the step's SIGINT: the helper holds the signal until PID 1 has a handler for as long as the stop's stage lasts, where it gave up after 2 s and sent it to be dropped.
-* A stopping runner whose store collect outlasts its 5 s wait ends at once, which the store survives as it does a crash, instead of tearing down the I/O the collector's thread still uses; the store's stress workers wait for their last jobs' upkeep before they end (ThreadSanitizer reported the race in both stress tests).
-* The store stress test's run with the deferred sync is no shorter than 10 s (or all of the budget, when that is less): at ci's 10 s budget it ran 5 s, too few jobs to see a volume evicted, and failed its own check that one was.
+
+* The memory gate reserves a margin (`RUNNER_MEM_MARGIN_PERCENT`), and learns more from a job killed for memory. ([#464](https://github.com/Open-Blue/zig-runner/pull/464))
+* A Docker action gets its SIGINT even when the cancel comes as it starts. ([#478](https://github.com/Open-Blue/zig-runner/pull/478), [#510](https://github.com/Open-Blue/zig-runner/pull/510))
+* When the disk reports a write error, the job stops storing layers instead of keeping damaged ones. ([#483](https://github.com/Open-Blue/zig-runner/pull/483))
+* Two jobs logging at once no longer race for the console. ([#505](https://github.com/Open-Blue/zig-runner/pull/505))
+* A stopping runner ends at once while the store is being cleaned up. ([#513](https://github.com/Open-Blue/zig-runner/pull/513))
+
+Also changes to tests, CI, docs and code layout ([#488](https://github.com/Open-Blue/zig-runner/pull/488), [#492](https://github.com/Open-Blue/zig-runner/pull/492), [#493](https://github.com/Open-Blue/zig-runner/pull/493), [#495](https://github.com/Open-Blue/zig-runner/pull/495), [#496](https://github.com/Open-Blue/zig-runner/pull/496), [#497](https://github.com/Open-Blue/zig-runner/pull/497), [#499](https://github.com/Open-Blue/zig-runner/pull/499), [#500](https://github.com/Open-Blue/zig-runner/pull/500), [#503](https://github.com/Open-Blue/zig-runner/pull/503), [#504](https://github.com/Open-Blue/zig-runner/pull/504), [#506](https://github.com/Open-Blue/zig-runner/pull/506), [#508](https://github.com/Open-Blue/zig-runner/pull/508), [#509](https://github.com/Open-Blue/zig-runner/pull/509), [#511](https://github.com/Open-Blue/zig-runner/pull/511), [#512](https://github.com/Open-Blue/zig-runner/pull/512), [#514](https://github.com/Open-Blue/zig-runner/pull/514), [#515](https://github.com/Open-Blue/zig-runner/pull/515), [#516](https://github.com/Open-Blue/zig-runner/pull/516)).
+
+[Every commit since v0.32.0](https://github.com/Open-Blue/zig-runner/compare/v0.32.0...v0.33.0)
 
 ## v0.32.0 - 2026-11-10
+
 ### Changed
-* SHA-256 uses the CPU's SHA-2 instructions when it has them (checked once, at the first hash), with the same one binary per architecture: the digests of tool trees, image layers and blobs, and step keys are 5 to 7 times faster on a Raspberry Pi 5 and on x86_64 with SHA-NI, and unchanged on CPUs without them
-* A native job's end now shows the parts of its collect (touch, directory sync, scan, evict, rest), and a pass queues evicted layers for the reaper without starting its thread until the pass is done, so the thread's directory sync and deletes cannot slow the pass's own renames and unlinks on a slow disk
+
+* Hashing uses the CPU's SHA-2 instructions when it has them: 5 to 7 times faster on a Raspberry Pi 5.
+* Removing old layers no longer slows a native job's end on a slow disk.
+
+[Every commit since v0.31.0](https://github.com/Open-Blue/zig-runner/compare/v0.31.0...v0.32.0)
 
 ## v0.31.0 - 2026-11-10
+
 ### Added
-* Step cache misses are explainable. A native step that is not replayed now logs which part of its key changed since its last run (`Not replayed: the tool tree /opt/hostedtoolcache/zig changed (a1b2c3d4 → e5f6a7b8)`), and `zig-runner key-diff <key-a> <key-b>` prints two layers' key parts side by side. The parts are digests, kept beside each layer and in a per-step index; keys are unchanged, so existing caches still hit.
-* Tests that a job the runner does not vouch for, and a fork's pull request, cannot change anything a trusted job of the repository reads or replays on the native backend: its cache volumes, the rootfs, the Zig seed, the stored layers and the runner's own files.
-* The pre-commit hook scans the staged changes for secrets with gitleaks, using CI's .gitleaks.toml, so a token is caught before it is committed; without gitleaks it says so and goes ahead
+
+* A step that is not replayed says which part of its key changed, and `zig-runner key-diff` compares two. ([#463](https://github.com/Open-Blue/zig-runner/pull/463))
+
 ### Changed
-* A native job's result is reported to GitHub before the job is torn down. Its teardown (the store's eviction, the network, the cgroup, the job's directory) used to run first, so every job's completion waited for it; it now runs right after the result is sent and before the runner polls again, holding the job's slot, network and memory reservation until it ends, so a following job never meets what it still holds.
-* The native backend no longer rewrites a tool-cache tree's list when a walk finds it unchanged, and the native phases line splits the layer sync into sync_wb, sync_fsync, sync_meta and, when the whole filesystem was synced, syncfs.
-* The last job out of the tool cache's volume walks its trees for the next job, which is told the answer instead of walking, when no job holds the volume, every process of the job is gone, and the walk was whole with no racy file; a job that opens a volume the last job is walking waits cancellably
-* A native job's teardown costs less before the runner polls again: a job's network is taken down by letting go of its namespace, the kernel removing the veth after, and an evicted layer's tree is deleted by one background thread after its rename out of the store, which the disk's floor waits for.
+
+* A native job's result is reported before its clean-up, which is also faster. ([#460](https://github.com/Open-Blue/zig-runner/pull/460), [#471](https://github.com/Open-Blue/zig-runner/pull/471))
+* The tool cache is checked for the next job in advance. ([#461](https://github.com/Open-Blue/zig-runner/pull/461), [#470](https://github.com/Open-Blue/zig-runner/pull/470))
+
 ### Fixed
-* The end to end check no longer fails when the network is slow: the native half waits for its rootfs for as long as the build runs (and stops at once if it dies), and the cancel test cancels once the runner's log shows its step started, not after a fixed 30 s (#458).
-* Layer eviction no longer removes a chain's base before its newest layer: a job now marks the layers it used with the base most recent, so the least-recently-used order evicts a step's layer before its parents.
-* The memory gate no longer learns a job's size and run time from untrusted jobs of the same name, or from jobs the runner refused, which let a fork's pull request shrink a trusted job's estimate.
-* The nightly Valgrind run takes every 13th failure of the allocation-failure tests instead of all of them, so a slow runner no longer pushes it past its time limit
-* The native store's once-per-boot check of its layers runs after every boot again: it read the boot id from /proc with a call that reads nothing there, so after the first check no boot, a power cut's included, was ever checked
-* The End to end job ends a hang in its own step, with the runner's and engine's logs kept, instead of being cancelled at the job's limit with no log: each pass has a step limit, the suite a clock of its own, and the cancel test's last resort scales with the wait limit
-* A native job's resolver retries a lost DNS query sooner: a job has one nameserver where its host may have two (Tailscale's second is an IPv6 one the job cannot reach), so a single lost query left `git fetch` failing with `Could not resolve host` after glibc's two tries 5 s apart. The job's resolv.conf now adds `options timeout:2 attempts:5` (the same 10 s in all) unless the host's file sets them.
+
+* The store removes a step's layer before the layers it builds on. ([#462](https://github.com/Open-Blue/zig-runner/pull/462))
+* The memory gate no longer learns a job's size from untrusted jobs of the same name. ([#466](https://github.com/Open-Blue/zig-runner/pull/466))
+* The native store is checked after every boot again. ([#473](https://github.com/Open-Blue/zig-runner/pull/473))
+* A native job retries a lost DNS query sooner. ([#475](https://github.com/Open-Blue/zig-runner/pull/475))
+
+Also changes to tests, CI, docs and code layout ([#459](https://github.com/Open-Blue/zig-runner/pull/459), [#465](https://github.com/Open-Blue/zig-runner/pull/465), [#467](https://github.com/Open-Blue/zig-runner/pull/467), [#468](https://github.com/Open-Blue/zig-runner/pull/468), [#474](https://github.com/Open-Blue/zig-runner/pull/474)).
+
+[Every commit since v0.30.0](https://github.com/Open-Blue/zig-runner/compare/v0.30.0...v0.31.0)
 
 ## v0.30.0 - 2026-11-10
-### Added
-* A fresh-install script (`.github/scripts/fresh-install.sh`) that, on a clean machine, installs Zig, builds the runner, runs the native tests as root and runs a real job through the native backend with no engine, for throwaway cloud VMs (#377).
+
 ### Changed
-* The refusals of RUNNER_DAGGER_NESTING under the native backend and RUNNER_ENGINE=none now say why (`dagger call` in a step needs a Dagger engine) and what to do: keep an engine for that pool, or turn nesting off. The docs now state that native refuses nesting for good.
-* A published port's relay closes a connection quiet for 5 minutes by default; RUNNER_NATIVE_PORT_IDLE_TIMEOUT (seconds, 0 for never) sets that, so idle connection pools and websockets can outlive it. With none set, a newcomer still takes the place of a connection quiet 10 s once all 64 places are taken. Part of #428.
-* The native backend's check of the tool cache's trees is shared by jobs that start together: jobs that wait on one volume at the same moment share one walk of its files instead of each stat-ing all ~19,500 files of Zig at once (part of #359).
+
+* Refusing `RUNNER_DAGGER_NESTING` on the native backend now says why, and what to do. ([#449](https://github.com/Open-Blue/zig-runner/pull/449))
+* A published port closes a connection quiet for 5 minutes. `RUNNER_NATIVE_PORT_IDLE_TIMEOUT` changes that. ([#451](https://github.com/Open-Blue/zig-runner/pull/451))
+* Native jobs that start together share one check of the tool cache. ([#455](https://github.com/Open-Blue/zig-runner/pull/455))
+
 ### Fixed
-* RUNNER_ENGINE=cli names the program it cannot find (the dagger CLI, `sh` or `cat`) in "Set up job", and refuses to start without them, instead of blaming the Docker daemon (#389)
-* The native backend's fetch of an action, a local action's preflight and the checkout of a job read a file:// source on git before 2.50 (Ubuntu 24.04, Debian 13): git's ownership check no longer refuses a repository the job's root does not own, as the runner's `safe.directory` now reaches it through a global config file
-* The native backend's root tests pass on RHEL-family hosts (AlmaLinux 10): they no longer lose a step's `sleep` behind RHEL's single-binary coreutils, copy PAM's authselect links as links, miss `/etc/pki` behind `/etc/ssl`, or set-uid a script.
+
+* `RUNNER_ENGINE=cli` names the program it cannot find. ([#450](https://github.com/Open-Blue/zig-runner/pull/450))
+
+Also changes to tests, CI, docs and code layout ([#453](https://github.com/Open-Blue/zig-runner/pull/453), [#454](https://github.com/Open-Blue/zig-runner/pull/454), [#456](https://github.com/Open-Blue/zig-runner/pull/456)).
+
+[Every commit since v0.29.0](https://github.com/Open-Blue/zig-runner/compare/v0.29.0...v0.30.0)
 
 ## v0.29.0 - 2026-11-09
+
+Native `container:` jobs can use volumes, published ports and most container options, and images unpack much faster.
+
 ### Added
-* Native backend: a job container's named volumes outlive the job as Docker's do, kept in the native store per repository and trust scope, filled from the image when new, read-only with `:ro`, and evicted like the cache volumes
-* Native backend: a job container's host-path volumes, off by default, bound only from the directories RUNNER_NATIVE_HOST_PATHS allows (never for untrusted jobs), nosuid and nodev, read-only with `:ro`, idmapped through the volumes' id range; a path not allowed fails the job naming the setting
-* The runner can pull the default job image already provisioned, built by a new "provisioned image" workflow for linux/amd64 and linux/arm64 from the runner's own provisioning script and pinned by digest, instead of running apt-get on every new machine and empty store (22-45 s, and Ubuntu's mirrors). A pull that fails provisions as before and "Set up job" says so; RUNNER_PROVISIONED_IMAGE=false never pulls it. Nothing is pinned yet, so nothing changes until a maintainer publishes the images and pins them (provisioned-pin.sh).
-* Native backend: a job container's `ports:` are published from the host by a relay of the runner's (TCP and UDP), on 127.0.0.1 unless RUNNER_NATIVE_PORT_ADDRESSES allows other addresses, with a bare port given one the kernel picks and reported as `docker port` does; no port below 1024, none for untrusted jobs
-* The nightly fuzz job has a zstd target that holds the runner's own zstd decoder to std's on every input (the same bytes or both an error, within a window limit, a heap limit and an output cap, and no hang), seeded with frames of every literals and sequences mode, and a test that flips each bit of the small seeds. It found three things std's decoder takes that libzstd refuses (an offset past the window, a Huffman tree that is not complete, a literal stream not used up), which the runner's decoder refuses with errors of their own; the decoder also now refuses a block over its window and a frame that is not the size its header says
-* A Docker action whose image runs as a non-root USER runs on the native backend on a root runner: the workspace, home, file commands and event are the image's user's through an idmap of the job's layers that swaps it with the job's user, so what the action writes is the job's user's afterwards (#351)
-* Native job containers honour more of `options:`: `--hostname`, `--add-host`, `--shm-size`, `--tmpfs` (nosuid and nodev, noexec unless asked), `--memory` (within the job's cgroup limit, never above it) and `--init` (#352). Security-sensitive flags (`--privileged`, `--cap-add`, `--security-opt`, `--device`, `--network`, `--pid`, `--ipc`, `--userns`) stay refused, naming the flag. A native job no longer logs the Dagger path's "options not supported here and ignored" warning for settings it carries out.
+
+* A native job container's named volumes are kept between jobs, per repository. ([#419](https://github.com/Open-Blue/zig-runner/pull/419))
+* Native job containers can mount host directories that `RUNNER_NATIVE_HOST_PATHS` allows. Off by default, and never for untrusted jobs. ([#420](https://github.com/Open-Blue/zig-runner/pull/420))
+* The runner can pull the default job image ready made instead of installing its packages. No image is published yet. ([#422](https://github.com/Open-Blue/zig-runner/pull/422))
+* Native job containers can publish `ports:`, on 127.0.0.1 unless `RUNNER_NATIVE_PORT_ADDRESSES` allows more. ([#423](https://github.com/Open-Blue/zig-runner/pull/423))
+* Docker actions whose image runs as a non-root user work natively on a root runner. ([#444](https://github.com/Open-Blue/zig-runner/pull/444))
+* Native job containers take `--hostname`, `--add-host`, `--shm-size`, `--tmpfs`, `--memory` and `--init`. ([#443](https://github.com/Open-Blue/zig-runner/pull/443))
+
 ### Changed
-* Native image pulls unpack several times faster: zstd layers use a decoder of the runner's own (std's took 19 s for a 500 MB layer, now 1 s), a layer's inflating and hashing run on a thread of their own beside the unpacking, the layers' blobs are fetched ahead while the earlier ones unpack, and large files start their writeback as they are written so the store's syncfs has little left to wait for
-* CI scripts stream their progress into the job log as they run (tlc.sh and spin.sh per configuration, zig-stress.sh per round, store-crash.sh every 25 crash points, the comparison scripts per phase), not only a summary at the end
-* Valgrind in CI stops a run whose log has not grown for ten minutes (eight for a pull request's changed tests) and names the test that was running, instead of waiting for the job's limit
-* The README is now a short overview; contributing (set-up, hooks, versioning, changelog) moved to CONTRIBUTING.md, the CI pipeline to docs/CI.md, and running the runner (trust, caches, deploying, memory) to docs/OPERATIONS.md
-* A release's provenance bundle is attached as zig-runner.provenance.intoto.jsonl (was zig-runner.provenance.jsonl), the name OpenSSF Scorecard's Signed-Releases check recognises
-* CI runs eviction's really-full-disk test (full-disk-test.sh) on every pull request that can affect the tests, instead of only by hand
-* docs/native-backend.md says the published ports' 127/8 exemption assumes route_localnet is off on the host's bridges, and what a container can send when it is on
-* A native job container's --tmpfs is refused above the runner's mounts and files (/github, /etc) and where an image's symlink leads onto them, and with no job cgroup (RUNNER_NATIVE_CGROUP=none) an unsized --tmpfs or more than 1 GiB of --tmpfs and --shm-size fails the job
+
+* Image layers compressed with zstd unpack many times faster: 1 s instead of 19 s for a 500 MB layer. ([#426](https://github.com/Open-Blue/zig-runner/pull/426))
+* A release's provenance file is now named `zig-runner.provenance.intoto.jsonl`. ([#436](https://github.com/Open-Blue/zig-runner/pull/436))
+* A container's `--tmpfs` cannot cover the runner's own files, and needs a size when jobs have no memory limit. ([#443](https://github.com/Open-Blue/zig-runner/pull/443))
+
 ### Fixed
-* Native backend: a job container's host-path volumes are refused on a mount without nosuid and nodev on the host, nested with another volume, on a rootless runner, or on a filesystem that cannot be idmapped unless RUNNER_NATIVE_HOST_PATHS_UNMAPPED=true; mount points are made before any bind and through no mount; each job is held to the list checked at start; the runner's executable, App key directory and env files are refused; and a refused source says nothing of what exists on the host
-* Native backend: a job container's explicit host ports must be inside RUNNER_NATIVE_PORT_RANGE (49152-65535 by default) and never the runner's own database, engine or Docker port; ports published beyond loopback refuse peers of the runner's jobs and of the host's bridges; 127.0.0.1 is published on ::1 too; the relay connects without blocking, closes idle connections, lets a newcomer replace the quietest and caps new UDP clients a second
-* Native backend: a job container's named volumes are refused for a job the runner does not vouch for and for a fork's pull request, an open waits for another job's filling of one only so long and not past a cancel, and the filling is stopped after 10 minutes or at the job's cancel
-* Named volumes: a fork's cache growth no longer evicts a repository's named volume ahead of untrusted ones; repository-scope volumes rank a week later, as images rank an hour later (#428)
-* Published ports (#428): the relay also refuses peers reached through a veth into another namespace or a tun/tap device (routed pods, VMs), keeps a UDP client's verdict for a second instead of reading the routes per datagram, and counts an engine or Docker host written without tcp:// as reserved; the range refusal names RUNNER_NATIVE_PORT_RANGE=1024-65535 for Docker's behaviour.
-* A native job's Zig cache seed that an eviction took just as it was built is built again (up to three times) instead of leaving the job unseeded
-* Eviction no longer overruns a job's end on a chain of directories with no files: a walk of a volume asks the clock at every directory, and a directory too deep to name is not walked a component at a time. A volume too big to walk in one pass is counted over several, resuming from the directories the last one left in its size file. A dead tree that will not go is left alone for an hour instead of costing a syncfs at every job's end (#357).
-* The end to end suite reads a cancelled job's steps only once each has its conclusion, not when GitHub's step list still lags behind the finished job (#437)
-* A host path (RUNNER_NATIVE_HOST_PATHS) that the runner's mount table also shows at another path without nosuid and nodev is refused at start and closed for each job; the docs say to mount the whole filesystem nosuid,nodev, since a self-bind covers only the runner's mount namespace and is lost at reboot
-* A docker:// step that never runs (an if: that is false whatever the job's state) no longer decides whether the job runs natively: its image is not pulled, so one that cannot be pulled no longer moves the whole job to Dagger (#351)
+
+* Host directories must be mounted `nosuid` and `nodev`, and the runner's own files and keys are refused. ([#420](https://github.com/Open-Blue/zig-runner/pull/420), [#440](https://github.com/Open-Blue/zig-runner/pull/440))
+* Published ports must be inside `RUNNER_NATIVE_PORT_RANGE`, and refuse connections from other jobs and containers. ([#423](https://github.com/Open-Blue/zig-runner/pull/423), [#431](https://github.com/Open-Blue/zig-runner/pull/431))
+* Named volumes are refused for untrusted jobs and forks, whose caches can no longer push out a repository's own. ([#419](https://github.com/Open-Blue/zig-runner/pull/419), [#430](https://github.com/Open-Blue/zig-runner/pull/430))
+* A job no longer goes without its Zig cache when it was removed just after being built. ([#432](https://github.com/Open-Blue/zig-runner/pull/432))
+* Cleaning up very large or deep volumes no longer delays a job's end. ([#439](https://github.com/Open-Blue/zig-runner/pull/439))
+* A `docker://` step that never runs no longer sends the whole job to Dagger. ([#445](https://github.com/Open-Blue/zig-runner/pull/445))
+
+Also changes to tests, CI, docs and code layout ([#426](https://github.com/Open-Blue/zig-runner/pull/426), [#429](https://github.com/Open-Blue/zig-runner/pull/429), [#433](https://github.com/Open-Blue/zig-runner/pull/433), [#434](https://github.com/Open-Blue/zig-runner/pull/434), [#438](https://github.com/Open-Blue/zig-runner/pull/438), [#442](https://github.com/Open-Blue/zig-runner/pull/442), [#446](https://github.com/Open-Blue/zig-runner/pull/446)).
+
+[Every commit since v0.28.1](https://github.com/Open-Blue/zig-runner/compare/v0.28.1...v0.29.0)
 
 ## v0.28.1 - 2026-11-08
+
 ### Fixed
-* The runner no longer aborts with "integer overflow" at the first job end after a start, when the memory gate first writes what it learned (v0.28.0); each pool on a machine keeps its learned sizes in a file of its own, memory-gate-<RUNNER_NAME_PREFIX>
+
+* The runner no longer aborts at the first job's end after a start (a v0.28.0 bug), and each pool keeps its own learned sizes. ([#427](https://github.com/Open-Blue/zig-runner/pull/427))
+
+[Every commit since v0.28.0](https://github.com/Open-Blue/zig-runner/compare/v0.28.0...v0.28.1)
 
 ## v0.28.0 - 2026-11-08
+
 ### Added
-* A TLA+ model of the release pipeline as #408 has it (proofs/tla/ReleasePipeline.tla), checked by TLC in CI with its mutants: tags only checked commits, deploys only checked releases, waits for the current check names, and ends every wait
-* RUNNER_PREWARM=before-listen (or --prewarm=before-listen) finishes the native store pre-warm before any runner registers or polls, so a machine added to a pool takes jobs only once warm; a failed warm, or one over 15 minutes, still lets the runners listen, and a stop ends the wait
-### Changed
-* TLC runs in four parts side by side, each configuration given to a part by its expected time, so the model check takes about three minutes instead of twelve
-* The analysis workflow splits its Coverage job into four parts of a quarter of the tests each, merged by a final Coverage job, and its Stress job into four jobs of 25 rounds, so each finishes in about a quarter of the time.
-* The pre-push hook also runs the tests on overlayfs and ZLint when the runner changed, and TLC when the models or the release pipeline changed, so failures CI found first are found before a push
-* TLC checks what its configurations claim, a little faster than it did: the store's locking model ordered a directory listing by the runners' names, which the runners' symmetry does not allow, so TLC left part of the model unexplored (StoreLocking-crash.cfg 6.5 million states where every orbit is 7.3 million); the order is now the lister's own and every orbit is explored. The release pipeline's safety is checked under a view that leaves out what no action reads again (2.0 million states to 156,000, the same violations found), and its liveness as two configurations of one property each
-* StoreLocking's safety is model-checked with SPIN, on a Promela port of the TLA+ model that reaches exactly TLC's states, in a fifth of the time; its liveness stays TLC's
+
+* `RUNNER_PREWARM=before-listen` finishes preparing the store before the runner takes any job. ([#418](https://github.com/Open-Blue/zig-runner/pull/418))
+
 ### Fixed
-* The release and the deploy wait for the check names in .github/checks-on-main, read from the commit they check out, and fail at once on one that never ran; CI checks those names and the rulesets' required checks are jobs that run
-* The memory gate no longer charges a native pool's idle runners to the engine's cap (#414), counts only the job that has waited longest against small jobs (#415), keeps what jobs took across restarts (#407), and refuses to start, or lets one runner poll, when a single job could never fit (#406).
-* The memory gate learns how long each job runs, and lets a job whose name ran 60 s at most each time start beside a heavy one waiting for room, so a burst of small jobs no longer queues at GitHub behind it (#415); the memory-gate file is now format v2 and a v1 file is ignored with a warning
-* A stop during RUNNER_PREWARM=before-listen is no longer said as a finished warm with the runners about to register, when the stopped warm was done before the wait first looked
+
+* The memory gate keeps what it learned across restarts, and says at start when a job could never fit. ([#416](https://github.com/Open-Blue/zig-runner/pull/416))
+* Jobs that usually take under a minute start beside a heavy one that is waiting for memory. ([#421](https://github.com/Open-Blue/zig-runner/pull/421))
+* A stop during RUNNER_PREWARM=before-listen is no longer said as a finished warm with the runners about to register, when the stopped warm was done before the wait first looked ([#425](https://github.com/Open-Blue/zig-runner/pull/425))
+
+Also changes to tests, CI, docs and code layout ([#408](https://github.com/Open-Blue/zig-runner/pull/408), [#410](https://github.com/Open-Blue/zig-runner/pull/410), [#411](https://github.com/Open-Blue/zig-runner/pull/411), [#412](https://github.com/Open-Blue/zig-runner/pull/412), [#413](https://github.com/Open-Blue/zig-runner/pull/413), [#417](https://github.com/Open-Blue/zig-runner/pull/417), [#424](https://github.com/Open-Blue/zig-runner/pull/424)).
+
+[Every commit since v0.27.0](https://github.com/Open-Blue/zig-runner/compare/v0.27.0...v0.28.0)
 
 ## v0.27.0 - 2026-11-07
+
 ### Added
-* A native pool warms its store when it starts: the default image is provisioned and the Zig cache seeds are built in the background, with or without an engine (`RUNNER_ENGINE=none`), so the first jobs on an empty store no longer wait for them. A failed warm is only said.
-* A `container:` job's `volumes:` that are directories of the job (an anonymous `/data`, a named `cache:/cache`) run on the native backend: each is made in the base, root's, there for every step and gone with the job. Host paths, read-only volumes, a named volume a service also lists and odd targets still go to Dagger with the volume named, as does `ports:` (publishing to the host needs a network rule the runner does not have); the reasons say Dagger ignores them too.
-* The engine container can be set with `--engine-container`, as `RUNNER_ENGINE_CONTAINER` does.
-### Changed
-* The helpers loop.zig and loop/job.zig share (say, fail, failBody, mintToken, jsonString) moved to loop/exchange.zig, so the two files share little more than Runner, Cycle, Registering and handleJob (#148).
-* The part of the dagger.zig overview about markers and reading the log moved to dagger/JobLog.zig, next to the code it describes (#148).
-* The README links the SPEC, DESIGN and STUDY documents that the code comments cite, at the commit the runner was split from.
-* Declarations in dagger.zig and dagger/ that other files use got doc comments, ten that no other file uses are private again, and docker.dockerRunFor is now docker.runFor (#148).
-* The select that runs a function next to a timer and closes a result that arrives late, repeated in pg.Client.connect and feed.Socket.openWithin, is one helper, http.withinClosing, beside http.within (#148).
-* The database store and the log sink share one record of their last failure and back-off, and one close-wait, instead of two copies.
-* The job message and results-service code share one reader for a mapping's Key/Value entries and one wrapper that turns a failed try into a Result.
-* The corpus comparison tools share `unhex` and the reference loader in `runner/tools/corpus.zig`.
-* BENCHMARKS.md, THIRD_PARTY.md and CHANGELOG.md moved into docs/, with every link and reference to them updated; README.md stays at the root
-* CI runs the native tests as root in two parts per architecture, side by side, and the arm64 release builds apart from its tests; the required checks are now gates over those jobs
-* The required checks are the test jobs themselves (Tests on both architectures, Release builds (arm64) and the four parts of the native tests as root) instead of two gate jobs, which waited up to 14 minutes for a runner in a busy merge queue
+
+* A native pool prepares its store in the background when it starts. ([#388](https://github.com/Open-Blue/zig-runner/pull/388))
+* A native `container:` job can have `volumes:` that live as long as the job. ([#387](https://github.com/Open-Blue/zig-runner/pull/387))
+* The engine container can be set with `--engine-container`, as `RUNNER_ENGINE_CONTAINER` does. ([#396](https://github.com/Open-Blue/zig-runner/pull/396))
+
 ### Fixed
-* A native step that is cancelled, times out or is stopped with the runner now gets GitHub's warning before it is killed: SIGINT to every process of the step, SIGTERM 7.5 s later, the kill 2.5 s after that, all inside the job's cancel limit, and the step's log says why it was stopped. A second cancel from GitHub can now shorten the limit.
-* A native exec stopped during a cancel never counts as exiting 0, so a Dockerfile `RUN` cut short stores no layer, however its script ended. A step stopped is reported cancelled, or failed on a timeout, whatever it exited with. GitHub's cancel limit is taken as its runner takes it: at least 60 s, less 15 s.
-* A pull request based on another branch no longer turns on auto-merge, which merged a stacked pull request as it opened, before CI ran.
-* A native pool no longer holds small jobs behind a heavy one that is not there (#361): a runner polling reserves RUNNER_NATIVE_MEM_PER_JOB_MB instead of the heaviest job learned, and a job waits for room for its own estimate once GitHub has handed it out and named it, kept by the renewed lock, one at a time under the gate so a burst of heavy jobs starts only as far as there is room.
-* The tests of loop/job.zig (the job's log spool, the cancel watch, the stop deadline) were never part of the test build; they run now.
-* The README says automerge skips pull requests based on another branch, as automerge.yml does.
-* Native eviction's floor is now tested on a really full disk (a tmpfs filled until writes fail with ENOSPC, in a bubblewrap mount namespace) as well as on simulated shortages.
-* The unsupported-step-reference message names the types the runner supports, and `inspect` no longer crashes on an unexpected job message.
-* The test of an abort that comes as the answer does no longer races a 10 ms timer, which a busy CI machine could pause past and fail
+
+* A native step gets SIGINT, then SIGTERM, before it is killed on a cancel or timeout, as on GitHub. ([#383](https://github.com/Open-Blue/zig-runner/pull/383))
+* A Docker build step cut short by a cancel is never stored as finished. ([#383](https://github.com/Open-Blue/zig-runner/pull/383))
+* Small jobs no longer wait behind a heavy one that has not arrived. ([#386](https://github.com/Open-Blue/zig-runner/pull/386))
+* The unsupported-step-reference message names the types the runner supports, and `inspect` no longer crashes on an unexpected job message. ([#393](https://github.com/Open-Blue/zig-runner/pull/393))
+
+Also changes to tests, CI, docs and code layout ([#385](https://github.com/Open-Blue/zig-runner/pull/385), [#386](https://github.com/Open-Blue/zig-runner/pull/386), [#390](https://github.com/Open-Blue/zig-runner/pull/390), [#391](https://github.com/Open-Blue/zig-runner/pull/391), [#392](https://github.com/Open-Blue/zig-runner/pull/392), [#394](https://github.com/Open-Blue/zig-runner/pull/394), [#395](https://github.com/Open-Blue/zig-runner/pull/395), [#397](https://github.com/Open-Blue/zig-runner/pull/397), [#398](https://github.com/Open-Blue/zig-runner/pull/398), [#399](https://github.com/Open-Blue/zig-runner/pull/399), [#400](https://github.com/Open-Blue/zig-runner/pull/400), [#401](https://github.com/Open-Blue/zig-runner/pull/401), [#402](https://github.com/Open-Blue/zig-runner/pull/402), [#403](https://github.com/Open-Blue/zig-runner/pull/403), [#404](https://github.com/Open-Blue/zig-runner/pull/404), [#405](https://github.com/Open-Blue/zig-runner/pull/405)).
+
+[Every commit since v0.26.0](https://github.com/Open-Blue/zig-runner/compare/v0.26.0...v0.27.0)
 
 ## v0.26.0 - 2026-11-07
+
+The native backend covers most jobs and can run with no Dagger engine at all.
+
 ### Added
-* Jobs that use `hashFiles()` run on the native backend. The runner reads the job's layers itself, as the next step sees them (whiteouts and opaque directories included), with no mount and no Dagger engine; a link is hashed as what it leads to inside the job's tree, never the host's, and the result is the same files, order and hash as on Dagger. A call is bounded (files visited, steps, memory shared by all jobs, GitHub's 120 seconds; RUNNER_NATIVE_HASHFILES_MEMORY_MB and RUNNER_NATIVE_HASHFILES_TIMEOUT_S) and stops when the job is cancelled.
-* The systemd unit sets `MemoryMax=90%`, so a runner that runs away stops its own pool, which systemd restarts, rather than leaving the kernel to pick what to kill on the host. Existing installs need the setting added by hand: deploys do not replace the unit.
-* Native cache volumes are evicted: past `RUNNER_NATIVE_VOLUMES_MAX_MB` (16 GiB), or with under `RUNNER_NATIVE_MIN_FREE_PCT` (10) of the disk free, those no job holds go, the longest unused first. A volume used today stays over the cap; one evicted is an empty directory to the next job.
-* Native images, provisioned rootfs, Zig cache seeds and blobs are evicted: past `RUNNER_NATIVE_IMAGES_MAX_MB` (8 GiB) together, or under the disk floor, the blobs go first, then what no job holds, the longest unused first, a rootfs before its image. A job holds each until it ends. Something used today stays, so the base image is not evicted on a loop.
-* RUNNER_ENGINE=none (with RUNNER_BACKEND=native) runs the runner with no Dagger engine: no pre-warm, no engine look in the memory gate, and a job native cannot run fails at once in Set up job, naming why, instead of waiting for an engine. deploy/compose.engineless.yaml drops the engine service. The default is unchanged.
-* The native backend fetches a checkout `submodules:` (`true` the first level, `recursive` all, as GitHub does) in the job image, so these jobs no longer fall back to Dagger. The flags are part of the step key, so a checkout with other flags is never replayed.
-* A `container:` job's `options:` run natively when they are `--env`, `--user`, `--workdir` or `--health-*`; any other flag is refused by name and the job runs on Dagger. `ports:` and `volumes:` still run on Dagger.
-* An optional AppArmor profile (`deploy/apparmor/`) for Ubuntu 23.10 and later, which grants the runner binary `userns` so rootless native sandboxes work without lifting `kernel.apparmor_restrict_unprivileged_userns`; the refusal names it when that restriction stops the sandbox (#380)
+
+* Native jobs can use `hashFiles()`. ([#327](https://github.com/Open-Blue/zig-runner/pull/327))
+* The systemd unit limits the runner to 90% of the machine's memory. Add `MemoryMax=90%` to an existing install by hand. ([#328](https://github.com/Open-Blue/zig-runner/pull/328))
+* Old caches, images and other stored files are removed by age: `RUNNER_NATIVE_VOLUMES_MAX_MB`, `RUNNER_NATIVE_IMAGES_MAX_MB`, `RUNNER_NATIVE_MIN_FREE_PCT`. ([#338](https://github.com/Open-Blue/zig-runner/pull/338), [#339](https://github.com/Open-Blue/zig-runner/pull/339))
+* `RUNNER_ENGINE=none` runs the runner with no Dagger engine. A job native cannot run then fails, saying why. ([#348](https://github.com/Open-Blue/zig-runner/pull/348))
+* Native checkouts fetch `submodules:`. ([#362](https://github.com/Open-Blue/zig-runner/pull/362))
+* A native `container:` job takes `--env`, `--user`, `--workdir` and `--health-*` in `options:`. ([#364](https://github.com/Open-Blue/zig-runner/pull/364))
+* An AppArmor profile lets rootless runners work on Ubuntu 23.10 and later. ([#381](https://github.com/Open-Blue/zig-runner/pull/381))
+
 ### Fixed
-* A check fails CI and the pre-push hook when a file's tests are not in the test binary, so a file left off main.zig's test block cannot pass with its tests never run
-* A runner held at the memory gate looks again as soon as a job starts, is named or ends, instead of at its next 5 s check, so a burst of short jobs no longer waits out the check once per job.
-* The end-to-end suite says why a job has no log, with what the runner reported of its log uploads, and does not wait for one the runner says failed
-* A rerun of a job that installs a tool into the tool cache (`Install Zig`) replays that step on the native backend, as on Dagger. "Set up job" checks the tool cache's trees in the runner itself, bounded and confined to the volume, and a step whose record names a tree that is still the same is no longer run again.
-* Runners starting together on one host no longer send a native job to Dagger: they take turns making the NAT rules, and a rule batch that another runner overtook is tried again after a pause, up to twelve times. A job sent to Dagger that cannot start it now fails saying why it was sent.
-* A native image pull whose token request fails after its resets says how many times it sent it, and the stale-connection test says how many requests the registry read.
-* A native checkout of a commit with fetch-tags is no longer replayed with tags that have since moved: the remote's tags are part of its key
-* A job's log and its steps' logs are uploaded again after a transient failure (DNS, connection, timeout, 5xx, 429), with a bounded backoff, instead of being lost to one network blip
-* The native store's TLA+ model follows the publish as #309 left it, the machine's crash loses renames no `syncLayers` covered, and the jobs after one run through `checkOncePerBoot`; every configuration holds, with three new mutants.
-* A native layer counts its record and its own files against `RUNNER_NATIVE_STORE_MAX_MB`, not only its tree, so steps that change nothing no longer grow the store for ever under a cap that saw 0 bytes.
-* Three tests that failed with nothing wrong: a rename race that never ended under Valgrind, an output keys check tripped by a random name, and a fuzz check tripped by a repeated JSON key
-* Under the native disk floor layers go first, and every native job sent to Dagger logs why.
-* A native Zig cache seed built again is a new key, and a rootfs in the store keeps its fingerprint while a sibling sharing its files is evicted. Layers on such a rootfs miss once at the upgrade.
-* The nightly suppressed-errors check accepts the best-effort sites hashFiles and the tool trees added
-* A task's cancel that lands in hashFiles' wait for its turn, or in the tool trees' upkeep of their lists, is no longer lost
-* A job no longer fails when the Dagger engine refuses to give an image's digest after a pull that worked ("Image reference can only be retrieved immediately after the Container.From call"): the digest is only a log line, so it is asked for on its own and its Digest line is left out when refused. A pull that fails still fails the job or service, and the pre-warm falls back to the pinned image name.
-* On a filesystem where a read lease does not see a writable mapping, such as overlayfs, the tool trees' check reads every file again instead of trusting its list
-* Tool-tree checks and hashFiles() now count their memory in one number, so the runner has a single limit for what a job's checks and hashFiles() hold at once
-* The weekly hashFiles() comparison with @actions/glob now covers the native backend's hashFiles() too, not only glob.zig
-* Native eviction's removal of a dead tree counts going down a directory against its budget, so a chain of directories with no files no longer overruns it
-* CI tests on overlayfs and checks ZLint's suppressed errors on every pull request that changes runner code, and runs Valgrind on the tests a pull request adds or edits, stopping a Valgrind run that does not finish and naming its test
-* The Dagger path warns in "Set up job" about a job container's `options:`, `ports:` and `volumes:`, which it does not apply, naming each value, instead of dropping them silently (#368).
-* Native jobs are bounded together: a limit on their parent cgroup leaves the machine a third of its memory, jobs do not swap, and a job that cannot be limited does not run natively unless RUNNER_NATIVE_CGROUP=none accepts the risk
-* With `RUNNER_ENGINE=cli`, a GitHub cancel, a stop or a step timeout ends the running step (#135). The query to the `dagger run` session is dropped and its connection closed, as the direct session does, so the session stays up for the `always()` steps that follow; before, the step ran to its end. An abort that lands as the answer arrives is not lost.
-* A job container's `options: -e` no longer beats the container's own `env:` (GitHub puts `env:` last), `-e HOME` has no effect, a `--user` on an image without a writable `/__w` works because the base makes the workspace as root and hands it over, a `--user` the image does not know fails the job instead of falling back to Dagger as root, and the note for a refused flag says Dagger drops it
-* RUNNER_ENGINE=none now checks at start-up that native steps can run and refuses to start with the reason, instead of failing every job; it rejects RUNNER_DAGGER_NESTING; and deploy/compose.engineless.yaml gives the runner the privileges, host network, private cgroup, store volume and /run/zig-runner the native backend needs
-* Tool-tree checks are limited by what checks hold (128 MiB together), not by what hashFiles() calls hold too, so two or three large hashFiles() calls no longer leave every other job's trees out; the two still share one visible number (the earlier note's single limit was wrong). The eviction descents counter wraps instead of panicking a ReleaseSafe runner after 2^32 descents. A native checkout with submodules and tags is not replayed, as a submodule's tags can move
-* A native job's OOM kill now takes every process of its steps together (`memory.oom.group` on a `steps` child of the job's cgroup), not only the largest one, so a step no longer carries on in a damaged state; services and the ports' relay run in a sibling cgroup without it and survive a step's OOM for the cleanup steps. Job processes also get `oom_score_adj` 500, as GitHub's runner does (`PIPELINE_JOB_OOMSCOREADJ` overrides it, never below the runner's own), so a machine-wide OOM prefers a job to the runner. Both are best effort.
-* A pull request merged by the automerge app now closes the issues it links with `Closes #N`, which GitHub left open.
+
+* Bursts of short jobs start sooner when memory frees. ([#330](https://github.com/Open-Blue/zig-runner/pull/330))
+* A native re-run replays steps that install tools. ([#332](https://github.com/Open-Blue/zig-runner/pull/332))
+* Runners starting together no longer send a native job to Dagger over the firewall rules. ([#333](https://github.com/Open-Blue/zig-runner/pull/333))
+* A checkout with `fetch-tags` is no longer replayed with old tags. ([#335](https://github.com/Open-Blue/zig-runner/pull/335))
+* Logs are uploaded again after a network failure instead of being lost. ([#336](https://github.com/Open-Blue/zig-runner/pull/336))
+* The native store stays under its size limit, and frees layers first when the disk is short. ([#338](https://github.com/Open-Blue/zig-runner/pull/338), [#363](https://github.com/Open-Blue/zig-runner/pull/363))
+* A cancel during `hashFiles()` or the tool cache's check is no longer lost. ([#343](https://github.com/Open-Blue/zig-runner/pull/343))
+* A job no longer fails when the engine cannot name an image's digest. ([#344](https://github.com/Open-Blue/zig-runner/pull/344))
+* On overlayfs, the tool cache is read in full instead of trusting a list that may be out of date. ([#345](https://github.com/Open-Blue/zig-runner/pull/345))
+* The memory for `hashFiles()` and the tool cache's checks is limited, each apart from the other. ([#346](https://github.com/Open-Blue/zig-runner/pull/346), [#376](https://github.com/Open-Blue/zig-runner/pull/376))
+* "Set up job" warns about each container option the Dagger backend does not apply. ([#370](https://github.com/Open-Blue/zig-runner/pull/370))
+* Native jobs together leave the machine a third of its memory, and do not swap. ([#372](https://github.com/Open-Blue/zig-runner/pull/372))
+* With `RUNNER_ENGINE=cli`, a cancel or timeout ends the running step. ([#315](https://github.com/Open-Blue/zig-runner/pull/315))
+* A container's own `env:` wins over `-e` in its `options:`, and an unknown `--user` fails the job. ([#373](https://github.com/Open-Blue/zig-runner/pull/373))
+* `RUNNER_ENGINE=none` checks at start that native steps can run. ([#375](https://github.com/Open-Blue/zig-runner/pull/375))
+* When a native job runs out of memory, all of its step's processes end together, and its services survive. ([#382](https://github.com/Open-Blue/zig-runner/pull/382))
+
 ### Security
-* A symlink a job swaps in at a nested cache volume is refused rather than bound, and a root runner's overlays turn off redirects and metacopy whatever the kernel defaults to
-* A symlink a job plants anywhere below the volumes root, not only at a nested volume's last name, is refused rather than bound
-* Native steps have their user's supplementary groups, as on Dagger, and hashFiles counts that same list, so editing /etc/group gains a step nothing
-* On a native backend, hashFiles() refuses a file the step's user could not read, as under Dagger, such as through a link to /etc/shadow
+
+* A job can no longer use a symlink to have a cache mounted somewhere else. ([#347](https://github.com/Open-Blue/zig-runner/pull/347), [#371](https://github.com/Open-Blue/zig-runner/pull/371))
+* Native steps have their user's supplementary groups, as on Dagger, and hashFiles counts that same list, so editing /etc/group gains a step nothing ([#374](https://github.com/Open-Blue/zig-runner/pull/374))
+* On a native backend, hashFiles() refuses a file the step's user could not read, as under Dagger, such as through a link to /etc/shadow ([#366](https://github.com/Open-Blue/zig-runner/pull/366))
+
+Also changes to tests, CI, docs and code layout ([#329](https://github.com/Open-Blue/zig-runner/pull/329), [#331](https://github.com/Open-Blue/zig-runner/pull/331), [#334](https://github.com/Open-Blue/zig-runner/pull/334), [#337](https://github.com/Open-Blue/zig-runner/pull/337), [#340](https://github.com/Open-Blue/zig-runner/pull/340), [#342](https://github.com/Open-Blue/zig-runner/pull/342), [#349](https://github.com/Open-Blue/zig-runner/pull/349), [#365](https://github.com/Open-Blue/zig-runner/pull/365), [#384](https://github.com/Open-Blue/zig-runner/pull/384)).
+
+[Every commit since v0.25.0](https://github.com/Open-Blue/zig-runner/compare/v0.25.0...v0.26.0)
 
 ## v0.25.0 - 2026-11-06
-### Added
-* The native layer store is crash-tested. In CI, `Store.publish`, the once-per-boot check, `oci.Store.ensure` and `volumes.adoptSeed` run on ext4 over dm-log-writes, the disk is put back to every flush, FUA and mark of the log and mounted, and no layer `open` accepts differs from what was published; and a publish on a disk that fails writes (dm-flakey) must fail, in `syncTree`, in `syncfs` and through the job's descriptor, rather than publish.
-* The tests run in as many processes as the machine has cores, in `zig build test`, CI and the pre-push hook alike (`runner/tools/test_shards.zig`; `ZIG_TEST_SHARDS=1` for one). The tests that use fixed ports on the host, and as root all the native backend's, still run one at a time.
+
 ### Fixed
-* A native job near its `memory.high` gets more while the host has memory to spare. A first `zig build test` was held at the 1 GB a job with no history gets, and spent over an hour in swap with 4 GB free, where the Dagger backend took 2 minutes.
-* A native publish commits a layer in one journal commit, not two or three. The layer's data is written back first and its `meta` written before the fsyncs, so a small layer's publish takes about half the time.
-* The end-to-end suite tolerates GitHub's API lag: it re-reads jobs and runs that are completed but still list no conclusion, starts the cancel when the job has plainly been running for 30 s even if the step list does not show Hog (the checks still need Hog cancelled and its output in the log), and bounds the wait for job logs GitHub does not serve (one 60 s budget for the suite, and a skipped job is asked once).
-* With `RUNNER_ZIG_LOCAL_CACHE`, an unchanged commit no longer recompiles. Zig's local cache names the `builtin.zig` files it generated in the global cache's `b/`, which is each job's own, so every job found them gone and compiled the tests and the runner again (9 s and 8 s on the laptop, `cached` now). `b/` has a volume of its own beside the local cache's, in the same `repo` scope, filled from the seed's so that the seed's build runner still hits; on the Dagger and the native backends.
-* The allocation-failure tests rerun on a faster allocator and count what is left themselves, so they take half as long with the same checks: a quarter off the test run of every build and push.
-* Running out of memory while reading the Results service's answer to a log or step summary upload is reported as that, not as "no logs_url in response" (or "no summary_url"): the lookup swallowed the allocation failure as a missing key.
-* A rerun of the same commit replays its steps again. `RUNNER_TOOL_TREES` (on by default) reached `--exec-job` but never the jobs the runner's loop runs, so "Set up job" did not check the tool cache's trees, and a replayed step that put a directory of the tool cache on the PATH (`Install Zig`) ran again, with every step after it: a rerun took as long as the first run, 41-48 s against 2 s on the laptop.
-* A native publish of a checkout no longer waits for everything else being written to the disk. Layers of up to 512 entries sync only their own files, up from 256.
-* The end-to-end suite checks the replay of `cache` on its third attempt. With the tool cache's trees checked (`RUNNER_TOOL_TREES`), the tree list is in every step's key, so a tree installed by the run's `toolcache` job between two attempts makes the next one run its steps again, once; the second attempt now only has to succeed.
-* Native Dockerfile actions: a build's stored layers are keyed on what the base image is, not only its tag, so a tag that moved builds again instead of stacking layers from the old image on the new one. Build keys also keep a root and a rootless runner apart and hash every field length-prefixed. The store format is now 5, so existing layers are rebuilt once.
-* The native services test asks for the redis image CI fetches, and a change to those images runs the tests. Renovate moved the images to redis 8 on a change that skipped the tests, which left every later test run failing.
-* A native job no longer fails at random unpacking an image with a `..` symlink while another job publishes a layer. The kernel refuses such a lookup with EAGAIN when any rename on the machine races it, and `openIn` now tries again.
-* A runner that has been up for a while no longer loses GitHub when a certificate rotates. A certificate issued after the runner started failed every new connection until a restart: std reports any failed handshake as `TlsInitializationFailed`, which the check that replaces the client did not match. The client is now replaced after such a failure, at most once in 15 minutes, and once it is a day old, so it also stops accepting a certificate that expired since it started; and `github/http.zig`s tests, which the build never listed, now run.
+
+* A native job near its memory limit gets more while the machine has memory to spare. ([#306](https://github.com/Open-Blue/zig-runner/pull/306))
+* Storing a native step's result takes about half as long, and no longer waits for other writes. ([#309](https://github.com/Open-Blue/zig-runner/pull/309), [#310](https://github.com/Open-Blue/zig-runner/pull/310))
+* With `RUNNER_ZIG_LOCAL_CACHE`, an unchanged commit no longer compiles again. ([#319](https://github.com/Open-Blue/zig-runner/pull/319))
+* Running out of memory during a log upload is reported as that. ([#314](https://github.com/Open-Blue/zig-runner/pull/314))
+* A re-run of the same commit replays its steps again: 2 s instead of 41-48 s. ([#320](https://github.com/Open-Blue/zig-runner/pull/320))
+* A Docker action is built again when its base image's tag has moved. ([#317](https://github.com/Open-Blue/zig-runner/pull/317))
+* A native job no longer fails at random while another job stores its results. ([#324](https://github.com/Open-Blue/zig-runner/pull/324))
+* A long-running runner no longer loses GitHub when a certificate is renewed. ([#326](https://github.com/Open-Blue/zig-runner/pull/326))
+
 ### Security
-* The inputs #107 listed as untracked are pinned and tracked: the JavaScript runtime images for actions (`oven/bun`, `node`) by multi-arch index digest and zizmor by version and file hashes (`.github/zizmor-requirements.txt`, installed by `.github/scripts/zizmor.sh` with `--require-hashes`). Renovate moves both, and leaves a Node or Bun major to be moved by hand.
+
+* The images JavaScript actions run in are pinned by digest. ([#316](https://github.com/Open-Blue/zig-runner/pull/316))
+
+Also changes to tests, CI, docs and code layout ([#308](https://github.com/Open-Blue/zig-runner/pull/308), [#311](https://github.com/Open-Blue/zig-runner/pull/311), [#313](https://github.com/Open-Blue/zig-runner/pull/313), [#320](https://github.com/Open-Blue/zig-runner/pull/320), [#321](https://github.com/Open-Blue/zig-runner/pull/321)).
+
+[Every commit since v0.24.4](https://github.com/Open-Blue/zig-runner/compare/v0.24.4...v0.25.0)
 
 ## v0.24.4 - 2026-11-04
-### Added
-* Mutation testing of the security-critical modules (secret masking, workflow commands, expressions, the native store, minisign): runner/tools/mutate.py changes a module's code one thing at a time (a comparison flipped, `and` for `or`, a `return error.X` guard taken away, a constant off by one, a statement deleted), runs that module's tests on each change, and reports every change they let through by file and line. The `mutation` workflow runs it for one module when asked for, over four of GitHub's runners, with the report as an artifact; it is too slow for a pull request. New tests kill the most important survivors of the first run: in masking (a lone secret, a one-byte one, a line of exactly four bytes, URL-encoded forms, bytes past ASCII, the stop-commands token), the native store (collect keeping what it should and evicting least recently used first, a changed record, half-built layers, record limits), workflow commands (an escape cut short at the end of the data, which a mutant read past), minisign (the key's algorithm tag, the trusted comment's prefix and limit), and `if:` conditions after a failure.
-* Line coverage of the runner's tests with kcov (Ubuntu's package, pinned), nightly and on every pull request that changes `runner/src`, as `analysis`'s "Coverage" job: the rootless tests, the native backend's root pass and the runner binary they start for their sandboxes, merged into an HTML report with Cobertura XML and JSON (the `coverage` artifact), and a job summary with the total, each directory and the least-covered security-relevant files. It reports without failing; `COVERAGE_MIN` sets a floor later. Nothing is sent to a coverage service.
-* Store stress runs on a pull request that changes the native store, its layers, or the locks and mounts around them (the new `store` scope), not only nightly.
+
 ### Fixed
-* The native layer store refuses to publish a layer unless its key's lock is held, so a caller that forgets it (as Dockerfile builds once did) fails at once instead of racing another runner's collect. A new stress test runs six processes against one native store under a small cap for 30 seconds (rootless and as root, on x86_64 and arm64; ten minutes with eight processes in the nightly analysis workflow), each running jobs and Dockerfile builds on overlapping keys, and checks that every replay matches the live run that stored it, no job sees an evicted or half-published layer, every entry stays whole, no key runs in two jobs at once, no fd or lock leaks and no warning is logged, and a last collect leaves no temporary entry and the store within its cap. It found the Dockerfile build lock race independently of the store's TLA+ model.
-* A native job's directory is no longer removed by another runner while its own runner is removing it: the job's lock file went early in that removal, and another runner sharing the store, starting a job, made a new lock in its place, found it free, took the directory for a dead runner's and removed it at the same time (logging `AccessDenied` when the two collided). A job's directory is now removed with its lock last, and a runner's sweep opens a lock without making one; a directory a dead runner really left is removed with a warning. Found by the store's stress test in its first ten-minute nightly run.
-* The native layer store counts a layer's bytes once it is on disk: it measured the tree before its syncfs, while the kernel could still be writing back a file just written, and counted a block short now and then (seen on x86_64 and arm64, rootless and as root), so the store could hold a little more than its cap. The tree itself was always whole. And a Dockerfile build looks its layer up under the key's lock before publishing, as before the store's TLA+ model work: publishing first, a collect could evict the layer another builder stored between the refused publish and the lookup, and the build failed for nothing. The model now checks that no build is lost so (NoBuildLost), with the publish-first order as a mutant it must reject.
-* A native job cancelled while a step waited for its key's lock (another job running the same step) or for a service to be ready now stops: both waits swallowed the cancel, which std.Io delivers once, and went on until the other job finished or the service's readiness limit passed. ZLint's suppressed-errors rule, which ci cannot run until ZLint applies line-level disables, now runs nightly (analysis's "ZLint (suppressed-errors)") against a baseline of the 119 sites read and meant, matched by file and a fingerprint of the line, and fails on a new one. CI's Workflows job also runs hadolint on the Dockerfile (whose findings are fixed: one RUN for the certs stage, pipefail for the build stage's; unversioned apk packages kept, with why) and shfmt on every shell script, both pinned and checked against their checksums, with Renovate following them.
-* Native steps no longer wait for every other write to the disk they run on, which cost native jobs seconds on razorbill's SD card (toolcache 26 s and cache 20 s against Dagger's 6 s and 8 s), most of all while another job filled its tool cache. Each step's overlay synced its whole upper filesystem when it was unmounted, at every step's end: it is now mounted `volatile` (Linux 5.10; older kernels mount it as before). Publishing a layer synced the whole store's filesystem (`syncfs`, #272): a layer of up to 256 entries now fsyncs only its own files and directories, from 16 threads so the journal commits them together, and a larger one syncs the filesystem as before. A published entry is still never visible before its contents are on disk, and the job syncs the layers' directory once at its end. On a laptop with another process filling the same disk, a cached job's syncs went from 42 s to 5.5 s; alone, from 316 ms to 259 ms. A helper now reads its spec in one go, not a byte at a time. Native jobs also say where their time goes: the runner's log gets one line per native job with every phase of its set-up, of each sandbox, of each layer published and of its teardown, and with step debug "Set up job" and each step show theirs. `.github/scripts/native-phases.sh` turns those lines into per-phase medians; the end-to-end suite prints them after its native pass, and on razorbill `journalctl -u zig-runner@bench.service | .github/scripts/native-phases.sh` does.
-* A registry token request whose kept-alive connection was reset is sent again, as a closed one already was, instead of failing the pull.
-* A rootfs, a seed, an image, and an image's blobs are on disk before their names are, so a power loss cannot leave one empty under the name that says it is whole; a failed fsync in a publish is no longer lost when another file of the layer could not be opened.
-* The first native job after a boot checks every stored layer's tree against what was published and evicts one a crash damaged. A large layer's publish reports a write error from since its job began even if another job's sync was told first, and a kept layer digest is on disk before its name and refused unless whole.
+
+* Runners sharing one native store no longer remove each other's job directories or miscount its size. ([#295](https://github.com/Open-Blue/zig-runner/pull/295))
+* A native job can be cancelled while it waits for another job's step or for a service. ([#294](https://github.com/Open-Blue/zig-runner/pull/294))
+* Native steps no longer wait for everything else being written to the disk, which cost seconds on slow disks.
+* An image pull no longer fails when a kept connection was reset. ([#304](https://github.com/Open-Blue/zig-runner/pull/304))
+* A power cut can no longer leave a damaged image or layer in use: stored layers are checked at the first job after a boot. ([#298](https://github.com/Open-Blue/zig-runner/pull/298))
+
+Also changes to tests, CI, docs and code layout ([#296](https://github.com/Open-Blue/zig-runner/pull/296), [#297](https://github.com/Open-Blue/zig-runner/pull/297), [#305](https://github.com/Open-Blue/zig-runner/pull/305)).
+
+[Every commit since v0.24.3](https://github.com/Open-Blue/zig-runner/compare/v0.24.3...v0.24.4)
 
 ## v0.24.3 - 2026-11-02
-### Added
-* A nightly "Stress" job in the `analysis` workflow: the runner's concurrency-sensitive tests (cancels, deadlines and timeouts, the memory gate, the native store's locks, pg's connect and the log writer, the broker's long-poll, log uploads) run 100 times over under stress-ng's CPU and memory load, with the database, failing on the first round that fails, its output an artifact. `-Dtest-filter=upload` now finds the log upload tests, and pg's test of a server that never answers no longer fails under Valgrind (its connect to the answering server had 200 ms). rr and Valgrind's Helgrind and DRD were tried and left out: GitHub's runner has no performance counters for rr, and Helgrind and DRD cannot see Zig's futex-based locks.
-* More race detection. The nightly `analysis` workflow runs the native backend's tests under ThreadSanitizer on x86_64 and arm64, rootless and as root with the service images ("ThreadSanitizer, native"), with the runner binary they start for each step (`zig-runner native-step`) built with it too, as `ZIG_TEST_SANITIZE_THREAD=1` now builds it; and the end-to-end suite on both backends with a runner built under ThreadSanitizer ("ThreadSanitizer, end to end", `e2e.sh build BIN tsan`), failing on any report in the runner's log or the jobs' (`e2e.sh races`). TSan's runtime needs glibc's dynamic loader, so these builds are dynamically linked PIEs: the release's static PIE crashes at startup with it. "Go tools" runs `go test -race` and a race build of each module under `runner/tools`, and runs rsadiff, the one tool with goroutines of its own, with that build.
+
 ### Fixed
-* The native layer store's locking is model-checked with TLC (proofs/tla/StoreLocking.tla, run by the new store-model workflow), and the model found two races, both fixed. A Dockerfile build's layer was published without its key's lock, so another runner's collect could take the half-published entry for a dead runner's and remove it while it was renamed into place, leaving a published layer with a half-deleted tree or no lock file; layers.zig now publishes under the key's lock, as a step does. And an eviction that opened an entry's lock file just before another runner evicted that entry would take the lock on the unlinked file and rename away the entry published under the key since, from under the job holding it; evict now checks its lock is on the file the path names, as open and lockKey do.
-* A native runner whose binary a deployment replaced while it kept running (an instance not in zig-runner-deploy's `UNITS`, as razorbill's zig-runner@bench.service was) now goes on running native jobs: it took its own path from /proc/self/exe for each job, which then reads "/usr/local/bin/zig-runner (deleted)", and every job fell back to Dagger with "could not make the job's sandbox: FileNotFound" when its network helper could not be started. Its helpers now run /proc/<pid>/exe, the binary it started from, until it restarts, and "Set up job" says so; a rootless runner that starts its helpers under `unshare`, which cannot run that, sends its jobs to Dagger saying why. Every native set-up failure now says what failed and on which path ("starting the job's network helper /usr/local/bin/zig-runner (deleted): FileNotFound"), not the error's name alone. A test replaces a running runner's binary as the deployment does and runs a native job on it, in both native passes.
-* A problem matcher's pattern with a lookbehind no longer crashes the runner ("integer overflow") on a log line that is not valid UTF-8: a backreference compared bytes, so a lone 0xC3 matched the first byte of "À" and ended inside it, and a step back from there (`(?=.(.))\1(?<=.)` on C3 80 C3) went past the start of the line. Backreferences now compare whole characters, as .NET does, and a step back from inside a character takes the byte before as a character of its own, never more than the text before it. Found by the nightly fuzzer; its input is a seed now, the case is in the .NET comparison's fixed cases, and tests cover lookbehinds and backreferences (folded or not) that do not fit before or after where they are tried.
+
+* Two races between runners sharing one native store are fixed. Either could leave a stored layer damaged. ([#299](https://github.com/Open-Blue/zig-runner/pull/299))
+* A native runner keeps running jobs after a deployment replaces its binary. ([#290](https://github.com/Open-Blue/zig-runner/pull/290))
+* A problem matcher no longer crashes the runner on a log line that is not valid UTF-8. ([#301](https://github.com/Open-Blue/zig-runner/pull/301))
+
 ### Security
-* A new `security` workflow scans for secrets and checks dependencies. "Secrets" runs gitleaks (pinned by version and checksum, `.github/scripts/install-gitleaks.sh`) over each pull request's own commits and weekly over `main`'s whole history, failing on any finding and never printing the value; the one finding in the history so far, a test's made-up layer key in `runner/src/native/layers.zig`, is allowed in `.gitleaks.toml`, narrowly and with why, and `gitleaks:allow` comments are ignored. "Dependency review" fails a pull request that brings a dependency with a known vulnerability of moderate severity or worse, or a license outside the permissive ones (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode), as GitHub's dependency graph sees them: the Go tools' modules and the workflows' actions, not `runner/build.zig.zon` or pinned images. Renovate follows gitleaks' version.
-* Fuzz targets and property checks for the text paths that guard secrets and a job's environment, run nightly by the `analysis` workflow, and the bugs they and their review found, each fixed: a GITHUB_OUTPUT or step summary value holding `::zig-file-command::env` lines was read as the step's GITHUB_ENV (setting BASH_ENV ran code in later steps), now each file command's part carries its length; a heredoc value's `EOF\r` line ended a value delimited by `EOF`, so the lines after it set more variables, now file commands are read exactly as GitHub's runner reads them on Linux (a CRLF file's values keep their `\r`); overlapping secrets left most of one shown (`***cdef`), now they are masked as one span as GitHub masks them; secrets were not masked in base64 at an offset (`base64(user:password)`) or the other forms GitHub's runner masks (command line, expression and XML escapes, inside double quotes, PowerShell's halves); a secret across the cut of a line longer than 1 MiB was shown half on each line, and a long `::add-mask::` line was cut and its tail shown; and the engine's HTTP/2 connection kept CONTINUATION frames without end (a memory flood) and read frames past the 16 KiB a peer may send.
+
+* A step's output can no longer set variables for later steps, and secrets are masked in more forms: overlapping ones, base64 inside a longer value, and very long lines. ([#300](https://github.com/Open-Blue/zig-runner/pull/300))
+
+Also changes to tests, CI, docs and code layout ([#291](https://github.com/Open-Blue/zig-runner/pull/291), [#292](https://github.com/Open-Blue/zig-runner/pull/292), [#293](https://github.com/Open-Blue/zig-runner/pull/293)).
+
+[Every commit since v0.24.2](https://github.com/Open-Blue/zig-runner/compare/v0.24.2...v0.24.3)
 
 ## v0.24.2 - 2026-11-02
+
 ### Fixed
-* Native jobs in an image without /etc/resolv.conf or /etc/hosts (Alpine's, and most of Docker Hub's but Debian's and Ubuntu's) now get the job's resolver and hosts file: a `container:` job, a Docker action, its Dockerfile's `RUN` and a service in such an image had no DNS, since the binds were made only over a file the image has. A layer of the job's below every image holds empty files at both paths, so the binds always have a mount point and no layer of the job's keeps one. A root test now checks that the built-in checkout's and an action's fetch resolve through the job's resolver as root and as the runner user with a Zig seed below (razorbill's toolcache job), and a Docker action in an image without a resolver of its own; the services test asks for postgres 18, as its image script now provides.
-* The memory gate no longer holds native jobs back for memory they never use: a native job is learned from its own cgroup under its name, apart from the same job on Dagger, and one not learned yet reserves RUNNER_NATIVE_MEM_PER_JOB_MB (256 MB) instead of the engine's 1.5 GB, which held e2e jobs of a few MB on razorbill's native runners for up to 150 s. Each native job's cgroup gets a memory.high from that estimate (twice it, plus 512 MB), so a job that outgrows it is slowed there rather than taking its neighbours' memory; memory.max stays the hard cap. A job a native pool sends to Dagger is learned on the engine, and a Dagger job is no longer taken as running beside a native one.
+
+* Native jobs have DNS in images with no `/etc/resolv.conf`, such as Alpine's. ([#287](https://github.com/Open-Blue/zig-runner/pull/287))
+* The memory gate no longer holds native jobs back for memory they never use: it learns each from its own use. ([#289](https://github.com/Open-Blue/zig-runner/pull/289))
+
+[Every commit since v0.24.1](https://github.com/Open-Blue/zig-runner/compare/v0.24.1...v0.24.2)
 
 ## v0.24.1 - 2026-11-02
-### Added
-* Zig-specific analysis of the runner's own code, which CodeQL and Semgrep cannot read: ZLint (pinned, checksum-checked) on every pull request ("Lint (ZLint)", with the rules that find bugs, `runner/zlint.json`); and a nightly `analysis` workflow that fuzzes each parser in `runner/src/fuzz.zig` with Zig's coverage-guided fuzzer, now including an image layer's tar, PAX and paths applied beside a directory it must never reach, image references and registry challenges, manifests and minisign signatures (each corpus kept in the Actions cache; a crash, failed check, leak or hang fails the job named after its target, with the input as an artifact), and runs every test under Valgrind's memcheck. `zig build test` runs the fuzz targets over their seed corpus every time; `zig build test -Dllvm --fuzz` fuzzes locally.
+
 ### Fixed
-* What ZLint's first run and the new fuzzing found: the database writer went on writing its whole queue after `close` gave up waiting for it (the cancel was swallowed), so a slow database held the runner's exit for a statement timeout per queued row; a runner held at the memory gate, or backing off after a failed registration, ignored the pool's cancel when another runner could not start, so the runner did not exit; and a workflow command the runner had no memory to carry out (`set-output`, `save-state`, `set-env`, `add-path`, `add-mask`, `stop-commands`) was dropped silently, where it now fails the step. `hashFiles()` with a pattern whose implicit descendants GitHub refuses (`hashFiles('\.')`, found by the new fuzzing) crashed the runner, every job on it included; it now fails as GitHub's does ("Relative pathing '.' and '..' is not allowed"). Unused declarations removed.
-* The native backend on its first real host (razorbill: a Raspberry Pi with Tailscale): a root runner's jobs had no DNS when the host's resolver is not behind its default route (Tailscale's MagicDNS, 100.100.100.100 through `tailscale0`), so provisioning failed (`Unable to locate package build-essential`). Each job now gets a resolv.conf of its own, made from the host's as Docker makes a container's (no loopback or IPv6 nameservers, search domains and options kept, systemd-resolved's upstreams behind its stub, Google's public resolvers when nothing else is left, which "Set up job" then says), and the jobs' firewall lets UDP and TCP to port 53 of those nameservers out of whichever interface the host routes them by, and nothing else there; the rules follow the host's resolver when it changes. Native image pulls failed with `HttpConnectionClosing` once the process's HTTP client kept a connection Docker Hub had closed after a minute idle: a request on such a connection is now sent again on another, a bounded number of times. And a native set-up that fails before any step (the pull, provisioning, the base, the job's store, cgroup, slot or network) now sends the job to Dagger with the reason in "Set up job", as other unsupported cases do, instead of failing it; a cancelled job does not, and the memory gate measures the job on the engine again.
-* The nightly OCI layer fuzz job runs 1M inputs instead of 3M: it took 27 of its 30 minutes as its kept corpus grew, and past 30 minutes zig-fuzz.sh reports a hang.
+
+* A slow database no longer delays the runner's exit, and a runner waiting for memory stops when it is told to.
+* Native jobs have DNS on machines whose resolver is not on the default route, such as with Tailscale. ([#285](https://github.com/Open-Blue/zig-runner/pull/285))
+
 ### Security
-* The release's binaries are hardened and gated: both are now static position-independent executables (`-fPIE`, and `runner/build.zig`'s new `pie` option, on by default, so `zig build`, the image and the release still make the same binary), which the kernel loads at a random address instead of the fixed 0x1000000, with full RELRO, beside the non-executable stack and W^X segments they had. checksec 3.2 (slimm609/checksec, pinned by version and checksum, `.github/scripts/checksec.sh`) fails the release, and on pull requests "Release builds" and "Binaries (check)", on any binary without PIE, full RELRO, NX or W^X. A new check, "Release builds and tests (arm64)", builds the release on GitHub's arm64 runner, runs the aarch64 binary and the tests natively there (rootless and as root), so razorbill is no longer the first machine to execute an aarch64 build. PIE costs 0-3% on the runner's hot paths on the laptop (`.github/scripts/hotbench.sh`: expressions +2.9%, the hashFiles() glob +2.1%, YAML 4.2% faster) and nothing on the test suite (BENCHMARKS.md). Intel CET is not available: Zig 0.17 has no `-fcf-protection` for Zig code.
+
+* The release's binaries load at a random address, with full RELRO. ([#283](https://github.com/Open-Blue/zig-runner/pull/283))
+
+Also changes to tests, CI, docs and code layout ([#284](https://github.com/Open-Blue/zig-runner/pull/284), [#286](https://github.com/Open-Blue/zig-runner/pull/286)).
+
+[Every commit since v0.24.0](https://github.com/Open-Blue/zig-runner/compare/v0.24.0...v0.24.1)
 
 ## v0.24.0 - 2026-11-02
+
+The first native backend: `RUNNER_BACKEND=native` runs a job's steps in the runner itself, with no Dagger engine. It is off by default.
+
 ### Added
-* docs/native-backend.md: the plan for running steps in the runner itself, with namespaces, overlayfs and chroot, in place of the Dagger engine. A `Backend` boundary between job orchestration and step execution, `RUNNER_BACKEND=dagger|native` (default dagger) with a per-job fallback to Dagger for what native cannot do yet, nine phases with exit criteria and measurements, the result that would make us stop at the hybrid, and a running log of what each phase learns.
-* A native step backend, behind `RUNNER_BACKEND=native` (the default stays `dagger`): a job whose steps are `run:` scripts and the built-in checkout, on the default image, runs its steps in the runner itself, through the same code for scripts, env, file commands, masks, live logs, conditions, timeouts and cancellation as on Dagger. On a root runner each job gets a range of host ids of its own (`RUNNER_NATIVE_SUBID_BASE`; its root and runner user are nobody on the host) and a network namespace of its own on the runner's bridge `zr0` with NAT (`RUNNER_NATIVE_SUBNET`, by default 10.211.0.0/16: its own `lo` and ports, no reach to the host's services or to other jobs); slots are locked host-wide under `/run/zig-runner`, which a systemd unit needs as `RuntimeDirectory=zig-runner` with `RuntimeDirectoryPreserve=yes`; each step gets a fresh overlay, mount, PID, UTS and IPC namespaces, `pivot_root`, runc's masked and read-only `/proc` (a mask that cannot be applied fails the step), Docker's default capabilities, a seccomp deny list (io_uring refused, `personality` limited to Docker's values), and `no_new_privs` (but for the runner user on a root runner, whose sudo reaches only the job's own root). It is not yet a boundary for untrusted jobs: no cgroup limits, and native runs only jobs the runner vouches for. A rootless runner sends jobs to Dagger unless `RUNNER_NATIVE_ROOTLESS=1`. Anything native cannot do yet (`container:`, `services:`, `uses:` actions, a custom image, `hashFiles()`, submodules) runs on Dagger, and "Set up job" says why. The rootfs is a provisioned `ubuntu:24.04` directory (`RUNNER_NATIVE_ROOTFS`) until the native image pull. On the laptop a trivial step takes 33 ms against about 224 ms on Dagger. docs/native-backend.md has what the runner needs and what this taught.
-* Native steps get the step cache: a layer store (`native/Store.zig`) keeps each step's layer, output and file commands under the model's key (parent, script, stable env; P8's preimage format), so a job run again replays unchanged steps from the store instead of running them, its log the live one's byte for byte, its file commands applied again. Only a step that exited 0, uses no secret and follows a stored step is kept, so a failure is never replayed (#69) and no layer or log holds a secret; a commit's checkout is kept like a step. Layers are published by one rename that never replaces, one flock per key keeps two jobs sharing the store from running one key twice, a job holds the layers it uses so eviction (least recently used first, past `RUNNER_NATIVE_STORE_MAX_MB`, by default 10240) never takes them, a stack past 100 layers is flattened with hard links, and a layer's digest is deterministic (paths, modes, ids as the job sees them, xattrs, content). The store is mode 0700 (its layers hold files owned by the jobs' ids). Native stays off by default; the Dagger backend is unchanged.
-* Native image pull (phase 3 of the native step backend, behind `RUNNER_BACKEND=native`): the runner pulls a job's image itself, a Zig port of the registry protocol with token auth and a `container:` job's `credentials:`, an index narrowed to linux/amd64 or arm64, gzip and zstd layers, whiteouts and opaque directories, blobs checked against their digests and kept content-addressed, and every layer unpacked inside the rootfs and nowhere else (no `..`, no symlink or hard link out, device nodes left out). The default image is provisioned by a native step on it, keyed by the image, the script and its env and kept in the store, so no Dagger session is needed to make the rootfs and `RUNNER_NATIVE_ROOTFS` is now optional. `container:` jobs and any image run natively (a job container's `ports:`, `volumes:` and `options:` still go to Dagger), with the image's env and `USER`, and "Set up job" says how the image and its provisioning were got. The Dagger backend is unchanged.
-* Native steps (`RUNNER_BACKEND=native`) get cache volumes, a cgroup per job and the memory gate's per-job accounting. The package caches, the tool cache, Zig's package tarballs and local cache (with its generations), uv's environment and the minisign-verified Zig cache seed work as on Dagger: host directories under the native store bound into every step, never part of a step's layers, with the `repo` and `untrusted` scopes as separate trees and Dagger's sharing modes kept with flock (shared by default); on a root runner a volume's files are owned by a range of ids of its own, past the slots', and each job sees them as its own through an idmapped mount, nosuid and nodev. Each native job runs in a cgroup v2 of its own with `memory.max` (`RUNNER_NATIVE_MEMORY_MAX_MB`, by default three quarters of the machine's memory) and `pids.max` (`RUNNER_NATIVE_PIDS_MAX`, by default 8192), so a runaway job is OOM-killed in its own cgroup and a fork bomb stops at its own limit, and the step's log says when it hit either. The cgroups go under `/sys/fs/cgroup/zig-runner` on a root runner, or in a cgroup delegated to the runner (`RUNNER_NATIVE_CGROUP=self`, under `Delegate=yes` or `systemd-run --user --scope -p Delegate=yes`); without one a native job runs as before, and "Set up job" says why. The memory gate measures a native job in its own cgroup instead of the Dagger engine's, so two overlapping jobs are no longer charged for each other: holding 300 MB each, the first measured 304 MB against 610 MB engine-wide.
-* Native `services:`, behind `RUNNER_BACKEND=native` on a root runner: each service runs as a long-running sandbox of the runner's own (its own mount, PID, UTS and IPC namespaces, the job's ids, Docker's capabilities and seccomp filter, a fresh overlay over its image) in the job's network namespace, which the steps share; steps reach it by name and on `localhost` at each published port (a TCP relay of the runner's own when the numbers differ). A service is ready when its health check passes (`--health-cmd` and the other `--health-*` options, or the image's `HEALTHCHECK`), run inside the service, or else when its ports accept connections, as on the Dagger path; "Stop containers" stops it and prints its logs. Images come from the native image pull, with the service's credentials; a job whose service image is given by an expression runs on Dagger. Each service and its port relay run in the job's cgroup. The jobs' NAT rules now also drop what goes to `zr0` and is not a reply, so neither the host nor anything it routes reaches a job's services. docs/native-backend.md has the measurements and what this taught.
-* Native steps run `uses: docker://<image>` steps (behind `RUNNER_BACKEND=native`): the action runs in its image's filesystem in a sandbox of its own, with the job's workspace and its home, workflow and file-command directories bound in at the paths GitHub binds them, its entrypoint, args, env, inputs and file commands as on Dagger, and what it writes in the workspace in the job's next layer without a copy (given to the runner user, as Dagger gives it). Its image comes from the native image pull; a step whose image runs as a non-root `USER` sends its job to Dagger, as `uses:` Docker actions still do. On the laptop a `docker://` step takes about 11 ms natively.
-* The Lean proofs cover the native step store (P8 of docs/native-backend.md): `Runner.Native` proves that the native key as P2's store hashes it (the parent's key, the script, the stable environment, then the user, working directory and kept files, every field length-prefixed, and for a base the digest of the rootfs, id mapping, slot and binds below it) keeps exactly what the model's key keeps (mounts, volatile variables and the event payload stay out); that a job run against a store other runners share, which records only successes of unmarked steps, produces what it does with the step cache off, under the same hypothesis as on Dagger and whatever other runners publish or evict and whichever reads fail; that which of two racing writers wins does not matter; that an entry must be read whole or be a miss; and what a layer digest must hash (a sorted walk, nothing that differs between runs) for output keys. P2's layer walk now counts each entry's xattrs, without which two different layers could share a digest. `keyoracle` writes the key and layer vectors runner/src/native/key_vectors.zig checks the Zig key against, until P2's own hashing takes its place there.
-* A native Dockerfile interpreter for Docker actions, not yet wired to jobs (they need the native action loader first): it parses a Dockerfile as Docker does and builds `FROM`, `RUN`, `COPY`, `ADD`, `ENV`, `WORKDIR`, `ENTRYPOINT`, `CMD`, `ARG`, `USER` and `LABEL` as a chain of keyed layers (each key from its parent's, the instruction as evaluated, and what it reads: the build arguments for `RUN`, the sources' content for `COPY`), taken from a layer store when the key is there. Multi-stage builds, wildcards, `ADD` of URLs or archives, `SHELL`, `ONBUILD` and heredocs are refused with the line and the reason.
-* An end-to-end check before merge ("End to end" in ci, `.github/scripts/e2e.sh`): the runner built from the pull request serves real workflows on GitHub's runner, through GitHub's broker and the pinned Dagger engine, once on Dagger and once with `RUNNER_BACKEND=native`. It registers just-in-time runners on Open-Blue/runner-bench under a label of the run's own (as the GitHub App `zig-runner-e2e`, whose key only the `e2e` environment holds, so fork pull requests skip it, still reporting), dispatches runner-bench's `e2e.yml` and `e2e-cancel.yml`, and checks jobs, steps and logs through the API: a script installing into the tool cache (what v0.22.0 broke), a service, a `docker://` step, a JavaScript action, the file commands, a masked secret, a cancelled run, and a rerun replayed from the step cache. Each job's times on both backends go to the `e2e-timings` artifact. `e2e.sh check <label>` runs the same suite by hand against a running pool, in place of the manual smoke test before a release. `zig-runner --provision-script` prints the script that provisions the default image, for making the native backend's rootfs. Not a required check yet.
-* Native steps run `uses:` actions (behind `RUNNER_BACKEND=native`): every remote action is fetched by git in the job's image before "Set up job" and read from there, Docker actions run natively (with a `docker://` image from the native image store, or built from their Dockerfile into keyed layers kept under the native store and reused across jobs), and composite actions run their steps natively. A job with a JavaScript action or a local action (`uses: ./...`) still runs on Dagger, and "Set up job" says why.
-* Native steps run JavaScript actions (node20, node24) with pre, main, post and `post-if`, through the same code as on Dagger, with the runtime pulled natively (its musl build in a musl image) and bound nosuid and nodev; and local actions (`uses: ./...`), judged before the job from the job's own repository at its commit and read from the workspace when they run. A local action built from a Dockerfile, or one not in the repository at the job's commit, still sends its job to Dagger.
-* Native steps (`RUNNER_BACKEND=native`) share stored layers across slots on a root runner: a layer is published with the canonical ids (the ids the job's namespace saw, 0 to 65535; any other host id becomes the overflow id; set-id bits, file capabilities and ACLs kept), and each step mounts the stored layers idmapped onto its own job's range, read-only, nosuid and nodev, as it already did the rootfs and the Zig cache seeds. The slot left the step store's key (the store's format is now 3, so older layers age out), so a rerun replays whichever slot it lands in, where before it mostly missed in a busy pool. Root and rootless runners keep separate keys; rootless runners are unchanged. Native stays off by default; the Dagger backend is unchanged.
-* The Lean proofs' CI (proofs.yml) has three gates where it had one plain `lake build`: `lake build --wfail`, so a `sorry` (a warning until now) or any other warning fails the check; `lake env leanchecker`, which replays every declaration of the `Runner` and `Glob` libraries and the oracles in the kernel from the built `.olean` files; and `proofs/Axioms.lean`, which fails when any declaration in `Runner` or `Glob` depends on an axiom outside its allow list (`propext` and `Quot.sound`, what the proofs use today: no `Classical.choice`, `sorryAx` or `Lean.ofReduceBool`), when a module there declares an axiom, or when one of the 61 main theorems it names is missing, and prints `#print axioms` for each of them. No theorem changed; proofs/README.md documents the gates. The runner itself is unchanged.
-* The comparison tools' Go (the six modules under `runner/tools`, the test oracles the weekly `compare` runs) is linted with `go vet` and staticcheck 2026.2.2 (`.github/scripts/go-lint.sh`, which builds staticcheck at its pinned version with the newest toolchain the modules name, kept current by Renovate): by "Go tools" in `ci` on a pull request that changes them or the script (skipped, still reporting, otherwise, by `ci-scope.sh go`), and weekly in `compare`, which also runs govulncheck for information. They had no findings. The runner itself is unchanged.
+
+* `RUNNER_BACKEND=native` runs `run:` steps and the checkout in sandboxes of the runner's own. ([#251](https://github.com/Open-Blue/zig-runner/pull/251))
+* Native steps have the step cache: unchanged steps are replayed, on whichever runner of the machine the job lands. ([#268](https://github.com/Open-Blue/zig-runner/pull/268), [#276](https://github.com/Open-Blue/zig-runner/pull/276))
+* The runner pulls job images itself, including private ones. ([#264](https://github.com/Open-Blue/zig-runner/pull/264))
+* Native jobs have package caches, the tool cache, and memory limits of their own. ([#265](https://github.com/Open-Blue/zig-runner/pull/265))
+* Native `services:` on a root runner, reached by name and on `localhost`. ([#267](https://github.com/Open-Blue/zig-runner/pull/267))
+* Native jobs run JavaScript, composite, local and Docker actions. ([#266](https://github.com/Open-Blue/zig-runner/pull/266), [#270](https://github.com/Open-Blue/zig-runner/pull/270), [#271](https://github.com/Open-Blue/zig-runner/pull/271))
+* A builder for Docker actions' Dockerfiles, used by native jobs. ([#269](https://github.com/Open-Blue/zig-runner/pull/269))
+
 ### Fixed
-* The native step store, after review: a rootfs provisioned again in place is noticed (the rootfs's fingerprint now covers ctimes and inodes, and every job checks the root and a `.zig-runner-provisioned` stamp the recipe touches); the store's format is in every key, so layers do not outlive a runner upgrade that changes their meaning; a vouched fork's pull request keys its layers apart from its repository's jobs (the package caches' scope); a record that cannot be replayed is refused at publish, and a stored entry is checked whole on every hit (lengths and sha256s in a `meta`) and evicted when it is not; entries are synced to disk before the rename that publishes them; a lock is not leaked on an error, and an upper that cannot be put back is never deleted; a layer's size is counted with no depth limit and a layer that cannot be counted whole is not published.
-* Native steps get the tool cache, as Dagger steps do (#261): each job's base makes `/opt/hostedtoolcache` (`RUNNER_TOOL_CACHE`) owned by the step user, so a script that installs into it, such as zig-runner's `install-zig.sh`, no longer fails natively with `mkdir: cannot create directory '/opt/hostedtoolcache': Permission denied`. What a step puts there is in its layer and comes back with its replay, until phase 4's cache volume takes the directory's place. Native stays off by default; the Dagger backend is unchanged.
-* CI's runs are free of annotations that were not about them: the tests' output is only text to the job that runs them (`::stop-commands::` in `zig-test.sh` and in ci.yml's `zig build test`), so the native backend's runaway and fork-bomb tests no longer raise "The job reached its process limit" and "its memory limit" as CI's own errors; and the GitHub-hosted jobs are pinned to `ubuntu-26.04`, not `ubuntu-latest`, ending the migration notice on every job and making an image upgrade, which moves what the native passes stand on, a deliberate change. The runner itself is unchanged.
-* Running out of memory is reported as that, never read as an answer: a broker message is no longer ignored as one of type `''` (a job request dropped), `if: always()` after a failed step no longer skips the step, a valid `fromJSON()` argument is no longer "invalid JSON", a regular expression's `(?(...)...)` is no longer refused, a numeric `github.run_id` is no longer left empty, and an image's manifest, index or config is no longer "not one" (nor a just-unpacked image "lost by the store"). Found by new allocation-failure tests (`runner/src/alloc_failures.zig`, `std.testing.checkAllAllocationFailures` and a one-failure-at-a-time variant) over YAML, expressions, regular expressions, HPACK, hashFiles, the job and broker messages, OCI references, manifests and configs, tar and PAX headers and a whole layer. The `@bitCast` uses were audited against Zig 0.17's new definition (one, an address array cast to an integer, now reads the bytes directly), and CI counts the casts and assertions that skip Zig's checks against a checked-in baseline (`.github/scripts/unsafe-ratchet.sh`).
-* A change file with an unescaped apostrophe in its single-quoted body (native services, Added-20261101-120600) stopped v0.24.0 at its Tag step; it is fixed, and the Workflows job now batches every unreleased entry as a dry run, so a change file that is not valid YAML fails the pull request that adds it.
+
+* Stored native layers are checked on every use, and are not reused when the image or the format has changed. ([#272](https://github.com/Open-Blue/zig-runner/pull/272))
+* Native steps can install into the tool cache. ([#274](https://github.com/Open-Blue/zig-runner/pull/274))
+* Running out of memory is reported as that, not mistaken for an answer such as "invalid JSON". ([#281](https://github.com/Open-Blue/zig-runner/pull/281))
+
 ### Security
-* Native steps (`RUNNER_BACKEND=native`): the seccomp filter is now Docker's default profile as an allow list, for x86_64 and aarch64 (a call it does not name gets EPERM, one newer than it ENOSYS; `clone` without namespace flags, `personality` and `socket` limited to Docker's values), instead of a deny list. The jobs' NAT and firewall rules are made over nftables netlink instead of with `iptables`, in a table of the runner's own (`ip zig_runner`) that forwards the jobs' traffic only out through the host's uplinks, plus `-i zr0`/`-o zr0` accepts in the host's iptables-nft `FORWARD` and `DOCKER-USER` chains; P1's iptables rules are replaced. No `iptables` binary is needed. Jobs the runner does not vouch for still run on Dagger until each native job has cgroup limits (phase 4).
-* CodeQL runs from a checked-in workflow (`.github/workflows/codeql.yml`) in place of the repository's default setup: the workflows (actions), the comparison tools under `runner/tools` (Go, built by autobuild) and the Unicode table generator (Python), each a job of its own on the pinned `ubuntu-26.04` (ending default setup's `ubuntu-latest` migration notice), with the `security-extended` queries instead of the default suite, on every pull request, in the merge queue (so it can become a required check), on every push to main and weekly. Its uploads are refused until default setup is turned off. The runner itself is unchanged.
+
+* Native steps run under Docker's default system-call filter, and the firewall rules are made without `iptables`. ([#262](https://github.com/Open-Blue/zig-runner/pull/262))
+
+Also changes to tests, CI, docs and code layout ([#250](https://github.com/Open-Blue/zig-runner/pull/250), [#263](https://github.com/Open-Blue/zig-runner/pull/263), [#273](https://github.com/Open-Blue/zig-runner/pull/273), [#277](https://github.com/Open-Blue/zig-runner/pull/277), [#278](https://github.com/Open-Blue/zig-runner/pull/278), [#279](https://github.com/Open-Blue/zig-runner/pull/279), [#280](https://github.com/Open-Blue/zig-runner/pull/280), [#282](https://github.com/Open-Blue/zig-runner/pull/282)).
+
+[Every commit since v0.23.0](https://github.com/Open-Blue/zig-runner/compare/v0.23.0...v0.24.0)
 
 ## v0.23.0 - 2026-11-01
+
 ### Fixed
-* Runners that share one Dagger engine pre-warm it one at a time. Two pools started together (razorbill's two systemd units) both built the base container and the Zig seed at once, 205 s each, doubling the startup CPU and memory: the engine does not merge two identical builds. Each warm now takes a lock on the directory of the engine's unix socket, which every runner of the engine can open under systemd and compose alike, and the next logs "pre-warm waiting for another runner's warm on this engine", then finds it all cached. A stop ends the wait, and a runner that dies releases the lock.
-* Every job mounts the tool cache again. v0.22.0 mounted it only for jobs whose workflow names it or uses an action, so a step that installs into it from a script file (zig-runner's own `install-zig.sh`) found no `/opt/hostedtoolcache` and failed: the step user cannot make it. The package managers' caches stay mounted on demand, where a miss only costs a cold cache.
-* Four behaviours now match GitHub's runner (#214). A step's own `env:` no longer changes the variables GitHub sets again over it (`GITHUB_SHA`, `RUNNER_TEMP`, `GITHUB_ACTIONS` and the rest), in the process; `${{ env.X }}` still reads the step's value. A step failed only by a workflow or file command (a refused `::set-env`, a malformed `$GITHUB_OUTPUT`) no longer also logs "Process completed with exit code 1.". In a composite action's `run:` steps, a `shell:` or `working-directory:` expression that cannot be evaluated fails the step instead of being used as written. A `::` command keeps trailing whitespace in its data, and its property names match in any case (`FILE=`, `Title=`), with the last of a name winning.
-* Step caching: a replayed step whose $GITHUB_PATH entry or $GITHUB_ENV value names a directory in the tool cache that "Set up job" found no tree holding (the volume was pruned or wiped since the recorded run, or the trees were not checked) runs again instead of pointing PATH at a directory that may be gone (`protoc: not found`). A replay whose directory lies in a tree "Set up job" checked still stands (#229).
-* A `run:` step's script file is named as GitHub's runner names it (#214): `.sh` for `bash` and `sh`, `.py` for `python`, in any case, and no extension for any other program as written, `python3 {0}` and full paths such as `/bin/bash` included. A traceback or `$0` now shows the same file name as on GitHub. This reverses #196's choice to recognise those by their base name. Steps with such a shell get a new cache key and are not replayed the first time they run after the upgrade.
-* The README says how merges are checked as #104 decided: an automated review by the assistant, CI, and the maintainer's approval of each release (#107).
+
+* Runners sharing one engine prepare it one at a time instead of doing the same work twice. ([#260](https://github.com/Open-Blue/zig-runner/pull/260))
+* Every job gets the tool cache again. v0.22.0 left it out of jobs that installed tools from a script. ([#261](https://github.com/Open-Blue/zig-runner/pull/261))
+* A step's `env:` no longer changes the variables GitHub sets, and failures from commands are reported as on GitHub. ([#257](https://github.com/Open-Blue/zig-runner/pull/257))
+* A replayed step runs again when a tool it put on the `PATH` is gone. ([#256](https://github.com/Open-Blue/zig-runner/pull/256))
+* A step's script file is named as GitHub names it, such as `.py` for `python`. ([#258](https://github.com/Open-Blue/zig-runner/pull/258))
+
+Also changes to tests, CI, docs and code layout ([#259](https://github.com/Open-Blue/zig-runner/pull/259)).
+
+[Every commit since v0.22.0](https://github.com/Open-Blue/zig-runner/compare/v0.22.0...v0.23.0)
 
 ## v0.22.0 - 2026-11-01
+
+The runner can register as a GitHub App, and caches are safer to share between jobs.
+
+**Before you upgrade**
+
+* Steps no longer get the Dagger engine by default. A trusted pool that runs `dagger call` in a step needs `RUNNER_DAGGER_NESTING=true`.
+* Every step runs once more after the update, because the default image is now pinned.
+
 ### Added
-* Zig's local cache volume (`RUNNER_ZIG_LOCAL_CACHE`) stays under `RUNNER_ZIG_LOCAL_CACHE_MAX_MB` (4096 by default; 0 for no limit). It grew by about 111 MB for every commit built, 5.7 GB after 50 jobs on the laptop. Before each job, a container of its own starts the cache over, whole, in a new generation of the volume once the live one is past the limit, and removes a generation 6 hours after its successor became current; jobs see the live one through one fixed path (`.../zig-local/current`), so no step's cache key changes. A roll that fails is logged and the job goes on.
-* The runner can register and remove its self-hosted runners as a GitHub App instead of with GH_TOKEN: GH_APP_ID (the App ID or Client ID), GH_APP_PRIVATE_KEY_FILE or GH_APP_PRIVATE_KEY (PKCS#1 or PKCS#8 PEM), and optionally GH_APP_INSTALLATION_ID, else looked up from GH_SCOPE. It signs the App JWT natively, caches the hour-long installation token, and mints a new one 5 minutes before expiry or after a 401. GH_TOKEN and the App exclude each other; the runner refuses to start with both or neither.
+
+* Zig's local cache stays under `RUNNER_ZIG_LOCAL_CACHE_MAX_MB` (4096). ([#244](https://github.com/Open-Blue/zig-runner/pull/244))
+* The runner can register as a GitHub App instead of with `GH_TOKEN`: `GH_APP_ID` and `GH_APP_PRIVATE_KEY_FILE`. ([#254](https://github.com/Open-Blue/zig-runner/pull/254))
+
 ### Changed
-* CI's "Format, build and test" job runs `zig build test -j1` on an ARM64 self-hosted runner (the Pi), so Zig compiles the tests and the runner one after the other instead of side by side. Measured on razorbill, the two compiles peak at about 947 MB and 890 MB, so together a job raised the engine by about 1.7 GB, and two jobs (about 4.2 GB) went over its 4 GB cap and ran one at a time. One at a time a job peaks at about 1 GB, so two fit in about 3.5 GB: each takes about 25 s longer (81 s instead of 56 s), and the pool finishes about 38% more. GitHub's runners and x86_64 self-hosted runners build as before.
-* Steps no longer get the job's Dagger engine by default (`RUNNER_DAGGER_NESTING` is now off). A step with it could open any cache volume by its key and run privileged containers, which is control of the machine, so it also defeated the check that a tool tree in a cache volume is the runner's own. To turn it back on for a pool whose trusted jobs run `dagger call` inside a step, set `RUNNER_DAGGER_NESTING=true` (or `--dagger-nesting=true`); it is still given only in jobs the runner vouches for (#230). The runner logs `Dagger in steps: on` or `off` at startup, next to what it trusts.
+
+* Steps no longer get the job's Dagger engine by default (`RUNNER_DAGGER_NESTING`). ([#248](https://github.com/Open-Blue/zig-runner/pull/248))
+
 ### Fixed
-* The test suite takes about 16 s to run instead of about 37 s (`zig build test`, warm, on the laptop), and every test asserts what it did. A step none of whose lines arrived is no longer waited for once the log stream has ended, and the fake Dagger session ends its stream at once: every job test waited 60 ms per step for lines that could not come. The test of a live line without its end marker waits 50 ms for the rest instead of 5 s, and the two slow-engine cases run side by side.
-* About a third of steps no longer end ~100 ms late. A step's `end` marker is now echoed straight after the step, before the script's own bookkeeping (the file commands touched and combined, the script file removed). That bookkeeping started eight processes (~20 ms) between the step's last line and the marker, so the engine's log export, in batches about 100 ms apart, often delivered the marker one batch after the step's output, and the runner waited for it after the exec had already answered. The bookkeeping prints nothing, so the marker still follows every line of the step. The script text is part of every step's cache key, so the first run after the upgrade replays nothing.
-* A pre-warm that found everything in the engine's cache (under 3 s) no longer teaches the memory gate its estimate for `zig-runner pre-warm`, as a job that replayed steps does not. On razorbill a warm right after a restart, with the other instance having warmed the shared engine, took 0.4 s and was learned at 0 GB against 1.3 GB cold, so the warm after the next engine wipe would have been admitted with nothing reserved.
-* A job mounts only the package-cache volumes of the tools its `run:` scripts and actions name (npm, pip, uv, cargo, go, Gradle, Maven and the rest), the tool cache when it uses an action, and Zig's as the Zig cache seed decides, instead of all sixteen. Turning the mounts off measured 24 ms of wall time and 45 ms of engine CPU per step on the laptop, about a quarter of a trivial step's engine CPU. A tool the heuristic misses only starts with a cold cache; a job that names every tool mounts exactly what it did.
-* A step replayed from the cache right after another replayed step is one query instead of two: its recorded output is asked for in the exec's own query, where it used to be sent again for it. A replayed step cost 97 ms on the laptop, largely that second round trip. The output shown is still exactly what was recorded; one past 4 MiB is still not read, and a step that turns out to run shows only its live log.
-* The test suite takes about 1.3 s less to run (`zig build test`, warm, on the laptop), and every test asserts what it did, with the same deadlines and inputs. Independent slow cases now run side by side: the two 70000-deep YAML inputs, the two interpolation limit cases, the PostgreSQL client's silent connect and silent statement, and the database writer's queued-at-once case beside its 2 s connect timeout.
-* The runner no longer checks every 10 ms for a step's end marker: the log reader wakes it when a line, the marker or the end of the stream arrives, which cost a step about 5 ms on average. The waits are bounded as before: 60 ms for a first line, 5 s between lines, 2 minutes in all.
-* Install Zig no longer re-reads the cached Zig tree (19,500 files, 309 MB; 10-19 s on razorbill under load) when the runner has already checked it. In "Set up job", before any step runs, the runner checks every tree in the tool cache (TOOL/VERSION/NAME). It re-hashes only the files whose size, inode, mtime or ctime changed, using lists kept in a volume that no step ever mounts, so a job cannot forge them. It then gives steps each tree's path and digest in `ZIG_RUNNER_TOOL_TREES`, and install-zig.sh skips its own check only when that variable names its tree with the pinned digest. Anything else means the full check, as on GitHub's runners. The check is skipped in jobs that have Dagger nesting, whose steps could reach the volume, and `RUNNER_TOOL_TREES=false` turns it off.
+
+* Steps end sooner, and a replayed step takes one query instead of two. ([#240](https://github.com/Open-Blue/zig-runner/pull/240), [#245](https://github.com/Open-Blue/zig-runner/pull/245), [#246](https://github.com/Open-Blue/zig-runner/pull/246))
+* The memory gate no longer learns too small a size from a start that found everything cached. ([#239](https://github.com/Open-Blue/zig-runner/pull/239))
+* A job mounts only the package caches of the tools it names. ([#243](https://github.com/Open-Blue/zig-runner/pull/243))
+* Installing Zig no longer reads the whole cached copy again when the runner has already checked it.
+
 ### Security
-* The default job image, the shared base of every job across trust scopes, is pinned by its Docker Hub multi-arch index digest (`ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852`, one pin for amd64 and arm64) instead of the moving tag the pre-warm rebuilt from at every boot. Renovate moves the pin monthly and CI's `ubuntu-pin.sh` checks it. After upgrading, every step re-keys once, because the base image's identity changes, and runs once more; the tool cache keeps its volume, as it is keyed by the image's name. A config or `container:` naming `ubuntu:24.04` gets the pinned, provisioned image; another digest is used as is. Provisioning's apt packages still come from the archive on the build date (`pkg=version` pins vanish from noble-updates within weeks, and snapshot.ubuntu.com does not serve arm64), so the pre-warm's line now names the provisioned seed by a fingerprint of its installed packages.
-* Zig's global cache is no longer shared between jobs, and seeding it is on by default, from signature-verified Zig releases. Zig runs the compiled outputs it finds in `o/` without checking them, so one compromised job in a trust scope could plant a binary or object that every later Zig job in that scope linked or ran. Each job now gets the seed as a directory of its own container, or an empty cache without one, and what it writes there is gone when it ends. Only the package tarballs (`p/`), which Zig hashes again when it unpacks them, stay shared, in a new volume (`.../zig-packages`). The runner seeds the releases in `RUNNER_ZIG_SEED_VERSIONS` (by default the Zig it is built with) and the Zig versions its tool-cache check finds in `repo` jobs' tool caches, at most 3 in all. Before seeding from one it checks each tarball's minisign signature and trusted comment natively against Zig's pinned public key, and a release that does not verify is not seeded, which "Set up job" says. `RUNNER_ZIG_SEED=<version>=<sha256>` still pins one release by digest. Zig's local cache volume (`RUNNER_ZIG_LOCAL_CACHE`) is now kept only for `repo` jobs; an untrusted job's is its own, and "Set up job" says so.
+
+* The default job image is pinned by digest. ([#253](https://github.com/Open-Blue/zig-runner/pull/253))
+* Zig's global cache is no longer shared between jobs, so one job cannot plant files another runs. Each job starts from a verified copy.
+
+Also changes to tests, CI, docs and code layout ([#241](https://github.com/Open-Blue/zig-runner/pull/241), [#247](https://github.com/Open-Blue/zig-runner/pull/247), [#249](https://github.com/Open-Blue/zig-runner/pull/249)).
+
+[Every commit since v0.21.0](https://github.com/Open-Blue/zig-runner/compare/v0.21.0...v0.22.0)
 
 ## v0.21.0 - 2026-10-31
+
+The first job on a machine starts much sooner, and untrusted jobs are kept further apart from trusted ones.
+
 ### Added
-* `RUNNER_ZIG_SEED=<version>=<sha256>` (off when unset): the runner builds a Zig global-cache seed in the engine, from only the pinned Zig tarball and a `build.zig` it writes, and gives it to the Zig cache volume of every job that runs Zig. A new volume starts from the seed (`withMountedCache(source:)`) and an existing one gets what it lacks (`cp -an`, manifests last). No job compiles Zig 0.17's build runner itself any more: a cold `zig build test` of zig-runner went from 146 s to 49 s on the laptop. Jobs without Zig send the same documents as before.
-* The runner pre-warms the engine in the background (`RUNNER_PREWARM`, on by default): it builds the default image's provisioned base container, and the Zig cache seed with `RUNNER_ZIG_SEED`, with no job, when the pool starts, when the engine starts again (seen by the memory gate's engine detector where the engine's cgroup is visible, else by its unix socket appearing or being replaced) and after a job that had to wait for the engine. The documents are written by the job's own writers, so the engine answers the first job from its cache: on the laptop that job had spent 169 s in "Set up job" after an engine wipe. The warm takes a memory-gate slot of its own once the engine accepts its session, mounts no volume, logs `pre-warm: base container ... built in N s (<image@digest>)`, can be cancelled by a stop, and never fails or blocks a job. Skipped with `RUNNER_ENGINE=cli` and when the runner trusts no ref.
-### Changed
-* The README and the proofs' "Against today's code" table now say that the tool cache and the package download caches are the runner's own cache volumes, outside every step's key, with mount-blindness assumed: a step that installs a tool into the tool cache itself and is replayed after the volume was pruned leaves a later step a PATH to a directory that is gone.
-* The proofs' README and the Lean docstrings no longer credit BuildKit with leaving cache volumes out of a step's key: since Dagger v0.21.0 an exec is reused by DagQL's recipe digest, in which a cache volume is its key string, namespace, sharing and owner and never its content. No theorem changed. The `Key` row now spells out that the volume's identity (repository and trust scope) is in the real key, the one-time miss a change of trust scope costs, that the provisioned base container is today's one cross-scope seed, and that a seeded volume may only come from a trusted, pinned input.
-* The from/ZIG_LOCAL_CACHE_DIR and provisioning nodes of the base container, and the wait for a starting engine, are each written by one function (`writeFrom`, `writeProvision`, `openSessionWaiting`), ahead of the base-container pre-warm that will use them; documents and behaviour unchanged.
+
+* `RUNNER_ZIG_SEED` gives Zig jobs a ready-built cache: a cold `zig build test` took 49 s instead of 146 s. ([#237](https://github.com/Open-Blue/zig-runner/pull/237))
+* The runner prepares the engine in the background when it starts, so the first job does not wait (`RUNNER_PREWARM`). ([#238](https://github.com/Open-Blue/zig-runner/pull/238))
+
 ### Fixed
-* A step that prints a lot no longer has its last lines logged after the next step has started, and an `::add-matcher::` or `::add-mask::` near the end of its output now applies to the steps after it instead of being lost (#140): once a step's live output has started, the runner reads it up to the step's end before collecting its result, waiting while lines keep coming and warning in the step's log if they stop for 5 s or take over 2 minutes.
-* With step caching, a failed step whose record lacks the marker saying which job ran it (its file commands cut short by a full disk, or never written because the step killed its own shell) is no longer replayed as this run's failure: unless the step showed it ran in this job, it runs again, as a failure the cache kept from an earlier run does (#69).
-* With step caching, a cached step inside a composite action is replayed, its log, masks, outputs and state included, even while the previous inner step's last live lines are still arriving: the runner no longer takes them for the cached step's own. And a line one inner step replayed no longer swallows the same line printed live by a later one.
-* With output keys, pruning the output store no longer deletes a stored output in place while another job is copying it into its next step, which could leave that step starting from part of the output: a pruned directory is renamed out of the way first, and the copy fails, falling back to the step's own container, if its directory went during it.
-* The memory gate no longer charges the engine for reclaimable slab (`memory.stat slab_reclaimable`, the kernel's dentry and inode cache: 180-270 MB on razorbill at idle, where the gate charged 1.3 GB for an engine whose own heap was about 650 MB). The kernel drops it as cheaply as the inactive file cache already left out, so a runner was held, and a job's learned size raised, for memory the engine gives up the moment a job needs it. Active file pages stay counted, since dropping them means reads from the SD card. `docker stats` still shows memory.current less inactive_file, so it reads that much higher than the gate's log.
+
+* The last lines of a step that prints a lot are logged under that step, and its masks and matchers apply to later steps. ([#221](https://github.com/Open-Blue/zig-runner/pull/221))
+* With step caching, failed steps and steps inside composite actions are no longer replayed wrongly. ([#224](https://github.com/Open-Blue/zig-runner/pull/224), [#225](https://github.com/Open-Blue/zig-runner/pull/225))
+* A step can no longer start from a stored output that is being deleted. ([#227](https://github.com/Open-Blue/zig-runner/pull/227))
+* The memory gate no longer counts memory the engine would give back at once. ([#234](https://github.com/Open-Blue/zig-runner/pull/234))
+
 ### Security
-* A `run:` step's working directory holding a secret, its own `working-directory:` or the one `defaults.run` gives it, now reaches the step as a Dagger secret, instead of in plain text in the command the engine keeps in its cache metadata, and the step runs every time, as one using a secret does.
-* A job's log spool is no longer made by name in a shared `/tmp` (#106). The runner makes its own directory under `RUNNER_LOG_SPOOL_DIR`, `zig-runner-<uid>`, mode 0700, once at startup, and uses one already there only if it is a directory (not a symlink), owned by the runner's user and closed to everyone else. Each job's `zig-runner-job-<id>.log` is created in it exclusively with mode 0600, so a file or symlink planted at that name is refused rather than followed or written through (the job then keeps its log in memory, and says so). This makes running the runner by hand as safe as under the systemd unit's `PrivateTmp`. The file is still removed when the job ends.
-* Steps get the Dagger engine (`RUNNER_DAGGER_NESTING`) only in jobs the runner vouches for: a step's own Dagger client could open any cache volume by its key, so a pull request, a job from a ref or event outside the trusted lists, or any job on a `*` runner could write the caches and output-key store trusted jobs read. In those jobs, "Set up job" says Dagger in steps is off, and a failed step that names Dagger is told why.
-* The busybox the runner puts into job containers, which Docker actions, service containers and output keys run their scripts with, is pinned by digest (`busybox:1.37.0-musl@sha256:f6a95d61...`, the multi-arch index, so one pin serves amd64 and arm64) instead of a tag its owner could move. Renovate moves the pin (a new busybox version in a pull request of its own, a rebuilt image's digest monthly at most), and CI checks on every pull request that the pin is a pullable index with the applets the runner uses (`.github/scripts/busybox-pin.sh`). Docker actions, service containers and output-keyed steps run once more after upgrading, and after each busybox update, as the busybox file's key changes.
+
+* A `working-directory:` holding a secret is kept out of the engine's cache metadata. ([#222](https://github.com/Open-Blue/zig-runner/pull/222))
+* A job's log on disk is kept in a directory only the runner's user can open. ([#223](https://github.com/Open-Blue/zig-runner/pull/223))
+* Only jobs the runner vouches for can use the Dagger engine inside a step. ([#230](https://github.com/Open-Blue/zig-runner/pull/230))
+* The busybox image the runner uses is pinned by digest. ([#235](https://github.com/Open-Blue/zig-runner/pull/235))
+
+Also changes to tests, CI, docs and code layout ([#226](https://github.com/Open-Blue/zig-runner/pull/226), [#233](https://github.com/Open-Blue/zig-runner/pull/233), [#236](https://github.com/Open-Blue/zig-runner/pull/236)).
+
+[Every commit since v0.20.0](https://github.com/Open-Blue/zig-runner/compare/v0.20.0...v0.21.0)
 
 ## v0.20.0 - 2026-10-31
-### Changed
-* BENCHMARKS.md: on a laptop, zig-runner now beats GitHub's hosted runner in every scenario of the same job: 29% faster cold, 33% on a new commit, and 1 s against 54 s on the same commit again.
-* BENCHMARKS.md: one line of the hosted-runner comparison rewrapped to the 100-column limit.
+
+Many small differences from GitHub's runner are gone, and trust settings that are missing now refuse jobs instead of allowing them.
+
+**Before you upgrade**
+
+* `RUNNER_TRUSTED_REFS` must be set: when it is missing or empty, every job is refused. `*` trusts every ref.
+
 ### Fixed
-* A step output written more than once keeps its last value, with names matched regardless of case, as on GitHub; a name written to `GITHUB_OUTPUT` takes its value from there, not from a deprecated `::set-output` line (#103).
-* A step can set any variable through `$GITHUB_ENV` but `NODE_OPTIONS`, as on GitHub (#103): `CI=false`, `GITHUB_TOKEN` and other `GITHUB_*` or `RUNNER_*` names now reach later steps instead of being ignored, the variables GitHub derives from the run (`GITHUB_SHA`, `RUNNER_TEMP` and the like) keep their real values in the process while `${{ env.NAME }}` reads what was written, and `NODE_OPTIONS` and the runner's own `ZIG_RUNNER_*` and `ZIG_SECRET_*` variables are refused with an error annotation.
-* A step's `if:` and `name:` can read the step's own `env:`, as on GitHub, and a step whose `env:` fails to evaluate fails even when its `if:` is false (#103).
-* The deprecated `::set-env` and `::add-path` commands behave as on GitHub (#103): they fail the step, where before they only logged an error, and with `ACTIONS_ALLOW_UNSECURE_COMMANDS: true` in the step's env they set the variable or add the directory for later steps, which before they never did.
-* A job's `environment.url` is evaluated after its steps and reported to GitHub, so the deployment links to it as on GitHub (#103); a url that would carry a secret is left out with GitHub's warning, and one that cannot be evaluated fails the job.
-* Directories added through `$GITHUB_PATH` come first in `PATH` newest first, each once, as on GitHub (two lines `/a` then `/b` give `/b:/a:…`, not `/a:/b:…`), and they also go before a `PATH` set in a step's `env:` or through `$GITHUB_ENV`, which used to drop them (#103).
-* `::stop-commands::` behaves as on GitHub (#103): the line that stops commands and the one that resumes them are both logged, a token longer than six characters is masked, the resume line matches in any case, a token that is empty, `pause-logging` or a command's name fails the step unless `ACTIONS_ALLOW_UNSECURE_STOPCOMMAND_TOKENS` is true, and a pause ends with the step (or composite step) that started it.
-* Problem matchers behave as on GitHub (#103): a matched line is logged as the error or warning itself (without color codes) instead of as plain output, the most recently added matcher is tried first, a match with an empty message or a severity other than error, warning or notice makes no annotation, and an annotation names a file only when it is inside the workspace.
-* Several small cases now behave as on GitHub (#103): the entries of `$GITHUB_OUTPUT`, `$GITHUB_ENV` or `$GITHUB_STATE` before a malformed line still apply before the step fails, and a malformed `$GITHUB_STATE` fails the step too; the 1 MiB step summary limit applies to each file, not to a composite action's steps together; `timeout-minutes` counts whole minutes, so `0.5` means no timeout; and a `shell:` or `working-directory:` expression that cannot be evaluated fails the step instead of being ignored.
-* A Docker action's `runs.env` no longer overrides a variable the workflow, the job, the step or the action's inputs already set; as on GitHub, it only fills names left unset (#103).
-* More workflow commands behave as on GitHub (#103): the legacy `##[command]data` syntax works anywhere in a line, `::echo::on` logs each later command's own line (and step debug turns it on), an invalid `::echo::` value fails the step, and `::add-mask::` with nothing to mask logs a warning.
-* A step whose `env:` fails to evaluate now fails the job even with `continue-on-error: true`, as on GitHub, which never runs the step and so never applies `continue-on-error` to it (#103).
-* Cancelling a job no longer stops a running step whose `if:` still holds once the job is cancelled, such as `if: always()` or `if: cancelled()`: as on GitHub, it runs on until the cancel's grace period ends (#103).
-* The `pre` scripts of actions used inside a composite action now run before the job's steps, as one "Pre" step for the composite action, under their own `pre-if`, and hand their saved state to their action's main and post, as on GitHub; they used not to run at all (#103).
-* In a `container:` job, once a step has added directories through `$GITHUB_PATH`, every later step gets those directories followed by the container's own `PATH`, as on GitHub, which then ignores a `PATH` set in the workflow's, the job's, the step's or `$GITHUB_ENV`'s env (#103).
-* `defaults.run.shell` and `working-directory` now apply to `run:` steps that do not set their own, as on GitHub; a `defaults.run` that cannot be evaluated fails "Set up job" (#103).
-* CI compiles the release's binaries before the tag (#106): a new "Release builds" check builds both targets (x86_64 and aarch64) in ReleaseSafe, as the release does, on every pull request and in the merge queue that changes `runner/src`, `build.zig`, `build.zig.zon` or the build scripts (`ci-scope.sh binaries`). Code that compiled only in Debug or only for x86_64 used to fail first at the release, after its tag was pushed, losing the version.
-* The `steps` context now holds only steps with an `id:` of their own, as on GitHub, so `contains(steps.*.outcome, 'failure')` no longer counts a step without one (#103).
-* An action's `pre-if` that cannot be evaluated now fails its pre step and the job with an error naming the action, as on GitHub, instead of silently skipping the pre script (#103).
-* The `job` context now has everything GitHub sends for it (`job.check_run_id`, `job.workflow_ref` and the like) and `job.container`, `runner.workspace` is set, and `job.status` inside a composite action reports the job's status instead of always "success", as on GitHub (#103).
-* `shell:` now accepts any program given `{0}` for the script file (`node {0}`, `ruby {0}`, `perl -w {0}`), as on GitHub, whose script file then has no extension; PowerShell and cmd are still refused (#103).
-* Release re-runs and image rebuilds (#106). "Re-run all jobs" after the release was published no longer fails at creating it again: the binaries job checks the published release is complete and attested for its tag, and leaves it alone, so the image and the deploy run. Rebuilding a tag's image by hand now waits for approval in `prod` (so only from `main`), refuses tags before v0.14.0, whose Dockerfile has no `prebuilt` stage, and moves `latest` only for the newest version tag. A tag's push and a rebuild of the same tag share one concurrency group, so they cannot push its image at once. The release checks the binaries' provenance as razorbill does (`--source-ref refs/tags/<tag> --deny-self-hosted-runners`), as do the README's commands. A release with no changelog entries (Renovate's alone) gets GitHub's generated notes instead of a bare heading.
-* `version` tags `main` only once `main`'s own checks have passed on the commit it releases (#106): "Format, build and test", "Database tests", "Workflows" and "Proofs" from the push to `main`, waiting up to 30 minutes. The merge queue checked each merge, not `main` as it stands after them. A run by hand can skip the wait (`skip_main_checks`) for a release that fixes what fails them; it still needs `prod`'s approval. The wait is now one script (`wait-for-checks.sh`) shared with the release's deploy gate, whose behaviour is unchanged. The `prod` environment deploys only from `main` (its `v*` tag rule is removed).
-* A run-state database that accepts connections and never answers no longer holds up the end of a job (#100): connecting is given up after 10 s and a statement after 30 s, the job's end reads the last database error without waiting for the writer, and the next connection attempt waits 2 s from when the last one ended.
-* Opening the live log feed is given up after 30 s (#100): a feed endpoint that accepted the connection and never answered held the start of a job, or its end when the feed was opened again, for good. The log then appears when the job ends, as for any feed that is unavailable.
-* A new changie with a stale checksum now fails its pull request, not the release (#106). changie's version and checksum moved from `version.yml` into `.github/scripts/install-changie.sh`, which the release runs and CI's Workflows job runs on every pull request, so a Renovate update to changie fails until its checksum is updated, as for Zig and tls.zig. Before, it passed, merged on its own, and broke the next release after it was approved.
-* CI's Workflows job tries zizmor again when a request to GitHub fails (#106). A failed request makes zizmor exit 1, its code for its own failure, which took a pull request (#194) out of the merge queue. That exit is now retried twice, after 15 and 30 s; findings (exits 10 to 14) and every other exit still fail at once, and the online audits still run on pull requests and in the merge queue.
-* An engine that vanishes or stops answering no longer holds up a job for good (#100): connections to a remote engine (`RUNNER_ENGINE_HOST=tcp://`) have TCP keepalive, so a host that went away is noticed in about 90 s, and the session's `/shutdown` at the end of a job is given up after 10 s.
-* A step whose Dagger engine has gone silent no longer waits for it for hours (#100): once nothing at all has come from the engine for `RUNNER_ENGINE_SILENCE_TIMEOUT` seconds (600 by default; no health check, no answer, no log line), the step's query is aborted and the step fails, saying why. Only while a step runs; the runner logs the timeout at startup, and `0` turns it off.
-* The deadline tests from #100 no longer fail on a busy CI machine: the run-state test waits for the answer while the connect is still going on instead of within 100 ms, and the database, live feed and GitHub request deadline tests allow 10 s to end rather than 2 s.
+
+* Step outputs, `$GITHUB_OUTPUT` and other file commands handle repeated names, letter case and malformed lines as on GitHub. ([#185](https://github.com/Open-Blue/zig-runner/pull/185), [#211](https://github.com/Open-Blue/zig-runner/pull/211))
+* A step can set any variable but `NODE_OPTIONS` through `$GITHUB_ENV`, as on GitHub. ([#188](https://github.com/Open-Blue/zig-runner/pull/188))
+* A step's `if:` and `name:` can read its own `env:`, and an `env:` that cannot be evaluated fails the step and the job. ([#187](https://github.com/Open-Blue/zig-runner/pull/187), [#200](https://github.com/Open-Blue/zig-runner/pull/200))
+* The deprecated `::set-env` and `::add-path` commands fail the step, unless `ACTIONS_ALLOW_UNSECURE_COMMANDS` is set. ([#192](https://github.com/Open-Blue/zig-runner/pull/192))
+* A job's `environment.url` is evaluated after its steps and shown on GitHub. ([#195](https://github.com/Open-Blue/zig-runner/pull/195))
+* `$GITHUB_PATH` entries come first in `PATH`, the newest first, in `container:` jobs too. ([#191](https://github.com/Open-Blue/zig-runner/pull/191), [#212](https://github.com/Open-Blue/zig-runner/pull/212))
+* `::stop-commands::` behaves as on GitHub. ([#197](https://github.com/Open-Blue/zig-runner/pull/197))
+* Problem matchers log and annotate matched lines as on GitHub. ([#199](https://github.com/Open-Blue/zig-runner/pull/199))
+* File commands before a malformed line still apply, and `timeout-minutes` counts whole minutes, as on GitHub. ([#205](https://github.com/Open-Blue/zig-runner/pull/205))
+* A Docker action's `runs.env` no longer overrides variables that are already set. ([#194](https://github.com/Open-Blue/zig-runner/pull/194))
+* A cancel no longer stops a running `if: always()` or `if: cancelled()` step. ([#204](https://github.com/Open-Blue/zig-runner/pull/204))
+* The `pre` scripts of actions inside a composite action run, and a `pre-if` that cannot be evaluated fails the job. ([#208](https://github.com/Open-Blue/zig-runner/pull/208), [#216](https://github.com/Open-Blue/zig-runner/pull/216))
+* `defaults.run` applies its `shell` and `working-directory`. ([#186](https://github.com/Open-Blue/zig-runner/pull/186))
+* The `steps` context holds only steps with an `id:`. ([#190](https://github.com/Open-Blue/zig-runner/pull/190))
+* The `job` and `runner` contexts have everything GitHub's do. ([#193](https://github.com/Open-Blue/zig-runner/pull/193))
+* `shell:` accepts any program given `{0}`, such as `node {0}`. PowerShell and cmd are still refused. ([#196](https://github.com/Open-Blue/zig-runner/pull/196))
+* A database, live log or Dagger engine that stops answering no longer holds up a job. ([#202](https://github.com/Open-Blue/zig-runner/pull/202), [#203](https://github.com/Open-Blue/zig-runner/pull/203), [#207](https://github.com/Open-Blue/zig-runner/pull/207))
+* A step whose engine has been silent for `RUNNER_ENGINE_SILENCE_TIMEOUT` seconds (600) fails, saying why. ([#215](https://github.com/Open-Blue/zig-runner/pull/215))
+
 ### Security
-* The trust gate fails closed (#105): an unset or empty `RUNNER_TRUSTED_REFS` now trusts no ref, so every job fails before its first step with a message saying what to set, instead of trusting every job. Trusting every ref takes `RUNNER_TRUSTED_REFS=*`, and every event `RUNNER_TRUSTED_EVENTS=*` (unset is still `push,workflow_dispatch`). A runner whose `RUNNER_LABELS` include `prod` refuses to start without trusted refs, and warns when they are `*`. The runner logs what it trusts at startup. Upgrade: a runner that relied on unset to run every job (a pre-prod) sets `RUNNER_TRUSTED_REFS=*` and `RUNNER_TRUSTED_EVENTS=*`.
-* Package-cache volumes fail closed (#105): a job shares the repository's `repo` volumes only when the runner vouches for it, by the trust gate's own rule on lists that name what they trust (no `*`), and it is not a fork's pull request. Every other job gets the `untrusted` volumes (formerly `fork-pr`, only for pull requests from a named fork): same-repository pull requests, `workflow_run` and `issue_comment` events, fork pull requests whose repository was deleted, and every job on a runner with `RUNNER_TRUSTED_REFS=*` or `RUNNER_TRUSTED_EVENTS=*`. Fork pull requests start once from empty caches under the new name. Run one engine per trust level (README, "Environments").
-* The image is built and scanned with fewer privileges and pinned tools (#106). The "Image" check (pull requests, the merge queue, tags) now only reads; pushing and attesting the image moved to a new job, "Image (publish)", which runs only on a tag or a rebuild by hand and alone holds `packages`, `id-token` and `attestations` write. BuildKit (`moby/buildkit`) and its SBOM scanner (`docker/buildkit-syft-scanner`) are pinned by digest, followed by Renovate, instead of the moving `buildx-stable-1` and `stable-1` tags. Trivy's vulnerability database is fetched once, with retries, from `mirror.gcr.io` first and then `ghcr.io`, so a rate-limited fetch no longer leaves a published release without an image or a deployment.
-* The deploy agent (`deploy/zig-runner-deploy`) refuses downgrades and retries what fails for a reason of the moment (#106). A deployment of a version older than the one installed is reported failed unless `ALLOW_DOWNGRADE` in `/etc/zig-runner-deploy.env` names that version, so whoever can create a deployment can no longer roll razorbill back to an older, genuinely attested release. A download, attestation or Sigstore trust-root fetch that fails with no network, a rate limit or a timeout no longer marks the deployment failed for good: the agent reports nothing and the timer tries again each minute, up to `ATTEMPTS` (30) tries counted in its state directory. Provenance is then verified offline, so a checksum or provenance mismatch, or a missing release or attestation, still fails at once. Upgrade: install the new `zig-runner-deploy` on the machine.
+
+* A runner with no trusted refs refuses every job, instead of trusting every job. ([#183](https://github.com/Open-Blue/zig-runner/pull/183))
+* Jobs the runner does not vouch for get package caches of their own. ([#184](https://github.com/Open-Blue/zig-runner/pull/184))
+* The deploy agent refuses to install an older version unless told to, and retries network failures. ([#213](https://github.com/Open-Blue/zig-runner/pull/213))
+
+Also changes to tests, CI, docs and code layout ([#189](https://github.com/Open-Blue/zig-runner/pull/189), [#198](https://github.com/Open-Blue/zig-runner/pull/198), [#201](https://github.com/Open-Blue/zig-runner/pull/201), [#206](https://github.com/Open-Blue/zig-runner/pull/206), [#210](https://github.com/Open-Blue/zig-runner/pull/210), [#217](https://github.com/Open-Blue/zig-runner/pull/217), [#218](https://github.com/Open-Blue/zig-runner/pull/218), [#219](https://github.com/Open-Blue/zig-runner/pull/219), [#220](https://github.com/Open-Blue/zig-runner/pull/220)).
+
+[Every commit since v0.19.0](https://github.com/Open-Blue/zig-runner/compare/v0.19.0...v0.20.0)
 
 ## v0.19.0 - 2026-10-30
-### Added
-* BENCHMARKS.md: how many jobs a Raspberry Pi runs at once, from four days of stress tests on razorbill: one `zig build test` at a time, about 2 jobs a minute in a mixed load, without thrashing.
-* BENCHMARKS.md: zig-runner against GitHub's hosted runner on the same job: a tie cold, 25% faster on a new commit, and 2 s against 45 s on the same commit again.
-### Changed
-* The fakes shared by the Dagger tests (`FakeSession`, the answers it gives, and the test steps and jobs) moved from dagger.zig to dagger/testing.zig, the first step in splitting dagger.zig into smaller files (#148).
-* The code that writes each step's shell script (file commands, env and shell commands, markers) and its tests moved from dagger.zig to dagger/scripts.zig, the second step in splitting dagger.zig into smaller files (#148).
-* The built-in checkout (the fetch query, submodules left empty, the log and refs it leaves) and its tests moved from dagger.zig to dagger/checkout.zig, the third step in splitting dagger.zig into smaller files (#148).
-* The `Evaluator`, which holds what expressions can see while a job runs, moved with its tests from dagger.zig to its own file, dagger/Evaluator.zig, the fourth step in splitting dagger.zig into smaller files (#148).
-* The job's log state (`Shared`), the log readers, the step-marker protocol and the replay of cached output moved with their tests from dagger.zig to dagger/Shared.zig, the fifth step in splitting dagger.zig into smaller files (#148).
-* `hashFiles()` in a job (the search of the job's container through Dagger and the hashing) moved with its tests from dagger.zig to dagger/hash_files.zig, the sixth step in splitting dagger.zig into smaller files (#148).
-* Output keys (keying the step after an always-run step on what that step produced, stored by digest) moved with their tests from dagger.zig to dagger/output_keys.zig, the seventh step in splitting dagger.zig into smaller files (#148).
-* Docker actions (the image pulled or built, the command run under busybox, the workspace copied in and back) and registry credentials for private images moved with their tests from dagger.zig to dagger/docker.zig, the eighth step in splitting dagger.zig into smaller files (#148).
-* Services and the job container ("Initialize containers" pulling the job's container and starting each service with its ports forwarded to localhost, and "Stop containers") moved with their tests from dagger.zig to dagger/services.zig, the ninth step in splitting dagger.zig into smaller files (#148).
-* JavaScript actions (the runtime taken from its image with its shims, the action's script run with its inputs, and Node again for code Bun refuses to load) moved with their tests from dagger.zig to dagger/js.zig, the tenth step in splitting dagger.zig into smaller files (#148).
-* Actions (loading an action, resolving its inputs, running composite and nested steps, and JavaScript actions' pre and post scripts) moved with their tests from dagger.zig to dagger/actions.zig, the eleventh step in splitting dagger.zig into smaller files (#148).
-* The rest of `Exec` (what running steps needs: its fields, running a step's exec and reading back its result, matchers, the "Set up job" log, and busybox and image lookups) moved with its test from dagger.zig to dagger/Exec.zig, the twelfth step in splitting dagger.zig into smaller files (#148).
-* "Set up job" (the base container with the image, provisioning, package cache volumes and the job's env, and the `Exec` the steps run with) moved with its tests from dagger.zig to dagger/set_up.zig, the thirteenth step in splitting dagger.zig into smaller files (#148).
-* What GitHub shows for a job once it ends (the steps in its runner's order and numbering, the log uploads, each step's as it finishes, and the step results and annotations completejob sends) moved with its tests from loop.zig to loop/upload.zig, the first step in splitting loop.zig into smaller files (#148).
-* Job handling (one job from acquire to completejob: its log and spool, its run through Dagger, the run state in the database, and the hold renewer, cancel watch and stop deadline that watch it) moved with its tests from loop.zig to loop/job.zig, the last step in splitting loop.zig into smaller files (#148).
-* The job's log state, shared by the main and reader tasks, is now named for what it holds: the type `Shared` and dagger/Shared.zig became `JobLog` and dagger/JobLog.zig, and `sharedFor` became `jobLogFor` (#148).
-* The loop's per-runner state (its config, name, gate and output) is now named for what it is, one runner of the pool: `loop.Context` became `loop.Runner` and `testContext` became `testRunner` (#148).
-* dagger/hash_files.zig's view of the job's container for glob.zig is now `Fs`, not `DaggerFs`, since the file already says it is Dagger's (#148).
-* dagger/checkout.zig's names no longer repeat "checkout" (`fetchCheckout`, `checkoutQuery`, `checkoutLog` and `checkoutRefCommands` became `fetch`, `query`, `log` and `refCommands`), and its callers use them as `checkout.fetch` and so on (#148).
-* dagger/services.zig's names no longer repeat "service" where the file already says it: `ServicePort`, `parseServicePort`, `ServiceSpec` and `ignoredServiceOptions` became `Port`, `parsePort`, `Spec` and `ignoredOptions` (#148).
-* dagger/js.zig's private names no longer repeat "js" where the file already says it: `jsCommand`, `jsRuntimeQuery`, `JsRuntimeSource` and the `js_*` paths and runtime tables lost the prefix (#148).
-* `Exec.ExecOut`, what a step's exec reads back, is now `Exec.Out`, and js.zig and docker.zig name it through `Exec` instead of importing it by name (#148).
-* loop/upload.zig's `uploadLogs` is now `upload.logs`, and loop/job.zig imports the `upload` namespace instead of nine names from it (#148).
-* The doc comment about the static busybox moved from `Exec.startExtra` to `Exec.busyboxFile`, which it describes, `startExtra` got one of its own, and dagger.zig no longer imports glob.zig, which it did not use (#148).
+
+Secrets no longer reach the Dagger engine's cache metadata in plain text. Most other changes split large source files into smaller ones.
+
 ### Fixed
-* A step that logged more after it finished no longer risks GitHub showing only the lines it had logged by then: the job's end uploaded its whole log while the shorter upload made as the step finished could still be running and land last (#167).
+
+* A step's log on GitHub no longer risks missing its last lines. ([#175](https://github.com/Open-Blue/zig-runner/pull/175))
+
 ### Security
-* A secret in a `container:` job's `env:` now reaches steps as a Dagger secret instead of in plain text in the engine's cache metadata, and every step of such a job runs each time instead of being replayed from an earlier run.
-* A secret or `::add-mask::` value a step writes to `$GITHUB_ENV` now reaches later steps as a Dagger secret instead of in plain text in the engine's cache metadata, and the steps that get it run each time instead of being replayed from an earlier run.
-* A `run:` script with a secret written into it (`${{ secrets.X }}`) now reaches its step as a mounted Dagger secret file instead of in plain text in the command the engine keeps in its cache metadata.
-* A secret in a service container's `env:` (a database password) now reaches the service as a Dagger secret instead of in plain text in the engine's metadata.
-* A Docker action's `args:` holding a secret now reach the action as a Dagger secret, still as the same arguments, instead of in plain text in the command the engine keeps in its cache metadata.
+
+* Secrets in a container's or service's `env:`, a `run:` script, `$GITHUB_ENV` or a Docker action's `args:` are kept out of the engine's cache metadata. ([#177](https://github.com/Open-Blue/zig-runner/pull/177), [#178](https://github.com/Open-Blue/zig-runner/pull/178), [#179](https://github.com/Open-Blue/zig-runner/pull/179), [#181](https://github.com/Open-Blue/zig-runner/pull/181), [#182](https://github.com/Open-Blue/zig-runner/pull/182))
+
+Also changes to tests, CI, docs and code layout ([#147](https://github.com/Open-Blue/zig-runner/pull/147), [#149](https://github.com/Open-Blue/zig-runner/pull/149), [#150](https://github.com/Open-Blue/zig-runner/pull/150), [#151](https://github.com/Open-Blue/zig-runner/pull/151), [#152](https://github.com/Open-Blue/zig-runner/pull/152), [#153](https://github.com/Open-Blue/zig-runner/pull/153), [#154](https://github.com/Open-Blue/zig-runner/pull/154), [#155](https://github.com/Open-Blue/zig-runner/pull/155), [#156](https://github.com/Open-Blue/zig-runner/pull/156), [#157](https://github.com/Open-Blue/zig-runner/pull/157), [#158](https://github.com/Open-Blue/zig-runner/pull/158), [#159](https://github.com/Open-Blue/zig-runner/pull/159), [#160](https://github.com/Open-Blue/zig-runner/pull/160), [#161](https://github.com/Open-Blue/zig-runner/pull/161), [#162](https://github.com/Open-Blue/zig-runner/pull/162), [#163](https://github.com/Open-Blue/zig-runner/pull/163), [#164](https://github.com/Open-Blue/zig-runner/pull/164), [#165](https://github.com/Open-Blue/zig-runner/pull/165), [#168](https://github.com/Open-Blue/zig-runner/pull/168), [#169](https://github.com/Open-Blue/zig-runner/pull/169), [#170](https://github.com/Open-Blue/zig-runner/pull/170), [#171](https://github.com/Open-Blue/zig-runner/pull/171), [#172](https://github.com/Open-Blue/zig-runner/pull/172), [#173](https://github.com/Open-Blue/zig-runner/pull/173), [#174](https://github.com/Open-Blue/zig-runner/pull/174), [#176](https://github.com/Open-Blue/zig-runner/pull/176)).
+
+[Every commit since v0.18.0](https://github.com/Open-Blue/zig-runner/compare/v0.18.0...v0.19.0)
 
 ## v0.18.0 - 2026-10-30
+
 ### Fixed
-* The memory gate no longer learns a job's reservation from runs that shared the engine with another job (#144): on razorbill the first `zig build test` runs overlapped another and were learned at 2.9 and 3.1 GB against 1.6 GB alone, which raised the worst case too and held runners for memory no job needed. A job now reserves the most of its recent runs alone, and only while it has none, the least of its recent runs beside other jobs. The end-of-job log line says which it was.
+
+* The memory gate no longer overestimates a job from runs that shared the engine with another job. ([#146](https://github.com/Open-Blue/zig-runner/pull/146))
+
+[Every commit since v0.17.0](https://github.com/Open-Blue/zig-runner/compare/v0.17.0...v0.18.0)
 
 ## v0.17.0 - 2026-10-29
+
 ### Added
-* The memory gate learns what each job takes (#144): once a runner knows which job it was handed (by repository, workflow file and job name), the job reserves, while it starts, the most its last 5 runs raised the engine's working set by, instead of `RUNNER_MEM_PER_JOB_MB` for every job. On razorbill a uv job takes about 300 MB and `zig build test` 1.6 GB, so light jobs no longer hold the next runner back as if they were heavy. Runners polling, and jobs not seen yet, reserve the worst case: `RUNNER_MEM_PER_JOB_MB`, or the most any job took if that is more. Learned only where the engine's cgroup is found, and in memory only; a job whose run changed its reservation is logged once.
+
+* The memory gate learns what each job takes from its last 5 runs, so light jobs no longer hold back the next runner. ([#145](https://github.com/Open-Blue/zig-runner/pull/145))
+
+[Every commit since v0.16.0](https://github.com/Open-Blue/zig-runner/compare/v0.16.0...v0.17.0)
 
 ## v0.16.0 - 2026-10-28
+
 ### Added
-* The memory gate also holds on the Dagger engine container's own memory cap and swap (#142): razorbill's engine filled its 4 GB cap and swapped while the host still showed 2 GB available. The runner finds the engine's cgroup through the process listening on its unix socket, with no Docker access, and logs which one, or why it could not, in which case it holds on the host's memory only. New settings: `RUNNER_MIN_ENGINE_HEADROOM_MB` (256) and `RUNNER_ENGINE_CGROUP`.
+
+* The memory gate also watches the Dagger engine's own memory limit and swap (`RUNNER_MIN_ENGINE_HEADROOM_MB`, `RUNNER_ENGINE_CGROUP`). ([#143](https://github.com/Open-Blue/zig-runner/pull/143))
+
+[Every commit since v0.15.3](https://github.com/Open-Blue/zig-runner/compare/v0.15.3...v0.16.0)
 
 ## v0.15.3 - 2026-10-28
+
 ### Fixed
-* The memory gate no longer throttles short jobs: a job's memory is reserved while it ramps up or until it ends, whichever is sooner, not for two minutes regardless. A burst of short jobs went through at about 1.5 a minute on razorbill.
+
+* The memory gate no longer holds back bursts of short jobs. ([#141](https://github.com/Open-Blue/zig-runner/pull/141))
+
+[Every commit since v0.15.2](https://github.com/Open-Blue/zig-runner/compare/v0.15.2...v0.15.3)
 
 ## v0.15.2 - 2026-10-28
+
 ### Fixed
-* A job that logs a lot no longer grows the runner by hundreds of MB to over 1.8 GB: the image has a /tmp again, so each job's log is spooled to disk instead of kept in memory; a step's whole output is no longer asked for with every exec (the engine sent it back, and logged it again, once more than the log already had it) but only to replay a step served from the cache, up to 4 MiB; the logs uploaded at a job's end are read from the spool as they go up instead of formatted in memory; and the live log, a line without a newline and the engine's log stream each hold a bounded amount. A step whose env fails to evaluate keeps its continue-on-error.
+
+* A job that logs a lot no longer grows the runner by hundreds of megabytes: its log is kept on disk. ([#138](https://github.com/Open-Blue/zig-runner/pull/138))
+
+[Every commit since v0.15.1](https://github.com/Open-Blue/zig-runner/compare/v0.15.1...v0.15.2)
 
 ## v0.15.1 - 2026-10-28
+
 ### Fixed
-* A runner the memory gate holds back logs its own name, the one it then registers under, instead of the name every runner of the pool shared.
-* A request to GitHub on a connection that died without a word no longer holds up a job's end: every request has a deadline (30 s; blob uploads longer with their size, up to 5 minutes; long polls 90 s) and is tried once more on a new connection, connections give up unacknowledged data after 90 s, and the job's end waits for its log uploads at most about 7 minutes before completejob, instead of the 17 minutes a step's upload once read a dead connection for (#100).
+
+* A runner the memory gate holds back logs its own name, the one it then registers under, instead of the name every runner of the pool shared. ([#136](https://github.com/Open-Blue/zig-runner/pull/136))
+* A dead connection to GitHub no longer holds up a job's end: every request has a time limit and is tried once more. ([#137](https://github.com/Open-Blue/zig-runner/pull/137))
+
+[Every commit since v0.15.0](https://github.com/Open-Blue/zig-runner/compare/v0.15.0...v0.15.1)
 
 ## v0.15.0 - 2026-10-28
+
 ### Added
-* A memory gate (#126): a runner asks GitHub for a job only while the machine has the memory for it, reserving room for the jobs its pool's other runners may be handed at the same moment and for jobs started in the last two minutes, and holds while memory pressure (PSI) or swap growth says the machine is struggling. A held runner removes its registration and waits, logging once when it holds and once when it resumes; running jobs are never touched. On by default (RUNNER_ADMISSION, RUNNER_MIN_MEM_AVAILABLE_MB=1536, RUNNER_MEM_PER_JOB_MB=1024, RUNNER_MAX_MEM_PRESSURE=10, RUNNER_MAX_SWAP_GROWTH_MB=64), which on razorbill lets three heavy jobs start together from idle, not four. The README and compose.yaml also describe giving the engine no swap of its own (memswap_limit equal to mem_limit), and its trade-off.
+
+* A memory gate: a runner asks for a job only while the machine has the memory for it. On by default; `RUNNER_ADMISSION` turns it off. ([#132](https://github.com/Open-Blue/zig-runner/pull/132))
+
 ### Fixed
-* The image's provenance step no longer warns "Failed to create storage record": the Image job may record the pushed image as the attestation's artifact (artifact-metadata: write).
-* A stop (SIGTERM from systemd, Docker or a deploy) no longer waits for a running job however long it takes (#127). Running jobs get RUNNER_STOP_GRACE_SECS (10 minutes by default) to finish, then are cancelled as GitHub cancels a job: the running step stops in the engine, always() steps and post scripts get a minute, and the job is reported cancelled. The service's TimeoutStopSec and Compose's stop_grace_period go from 60 to 15 minutes to match.
-* The runner's own messages (starting, registering, listening for jobs) are logged bare instead of as `[job 0 step 0 stderr]`, which passed them off as step output.
+
+* A stop waits at most `RUNNER_STOP_GRACE_SECS` (10 minutes) for running jobs, then cancels them as GitHub does. ([#133](https://github.com/Open-Blue/zig-runner/pull/133))
+* The runner's own messages (starting, registering, listening for jobs) are logged bare instead of as `[job 0 step 0 stderr]`, which passed them off as step output. ([#131](https://github.com/Open-Blue/zig-runner/pull/131))
+
+Also changes to tests, CI, docs and code layout ([#130](https://github.com/Open-Blue/zig-runner/pull/130)).
+
+[Every commit since v0.14.1](https://github.com/Open-Blue/zig-runner/compare/v0.14.1...v0.15.0)
 
 ## v0.14.1 - 2026-10-28
-### Changed
-* The Lean proofs and the release's pull-request checks (Binaries (check), Binaries (same as zig build), Image) run on every pull request and in the merge queue, so they can be required: each skips its steps, still reporting, when the change cannot affect it (ci-scope.sh proofs and packaging). The packaging checks now also run when runner/build.zig.zon changes, which a tls.zig bump skipped before.
-* A release deploys to razorbill only once CI has passed on its tagged commit (Format, build and test, Database tests, Workflows, Binaries and Image): the deploy job waits up to 40 minutes for them, fails naming any that did not succeed, and lists them as the deployment's required contexts. A maintainer can still deploy by hand (README, "Deploying releases").
-### Fixed
-* A release deploys to razorbill again: the deploy job was skipped because a pull-request-only job before the image job is skipped on a tag (v0.14.0 was released and never deployed).
-* The release workflow's Image check no longer fails in the merge queue when the queue has already deleted its temporary branch: it checks out the commit, not the branch.
+
+Only changes to tests, CI, docs and code layout ([#123](https://github.com/Open-Blue/zig-runner/pull/123), [#124](https://github.com/Open-Blue/zig-runner/pull/124), [#125](https://github.com/Open-Blue/zig-runner/pull/125), [#129](https://github.com/Open-Blue/zig-runner/pull/129)).
+
+[Every commit since v0.14.0](https://github.com/Open-Blue/zig-runner/compare/v0.14.0...v0.14.1)
 
 ## v0.14.0 - 2026-10-28
-### Added
-* A style guide, docs/STYLE.md: how the runner's code is named, when it is abstracted, where it lives, and which rule wins when they disagree.
-* README: how to reboot a runner machine without losing the engine's cache, and why the engine must be started again afterwards (its restart policy leaves it down after a `docker stop`).
+
+Faster turnaround between jobs, bounded memory use, and secrets masked in every form.
+
 ### Changed
-* A runner registers its next registration with GitHub while the job it is running finishes (uploading logs, completing the job), instead of after: back listening for jobs in 0.23 s instead of 0.92 s after a job ends (median, 4 runners, 24 job ends each), 0.69 s less between one job and the next. A registration made for a cycle that never comes (the runner stopping) is removed.
-* Less time between a job's last step and the runner listening for the next one: the next runner's token and broker session are made in the background with its registration, while the job finishes, so the next cycle polls at once (about 0.2 s, the token and session, off the path); each step's log is uploaded as the step finishes, as GitHub's runner does, leaving the job's end with "Set up job", "Complete job" and the job's whole log; the live view's last update is sent while the logs upload rather than after; and the job-hold renewer is stopped at once instead of after its current 50 ms wait. Every log is still up (or reported failed) before completejob, a step that logged after its upload or whose upload failed is uploaded again at the end, and a session no cycle takes over is deleted with its registration.
-* Fewer round trips to the Dagger engine per job, with the same results and, by default, the same cache keys (with the experimental output keys on, output-keyed steps run once more after upgrading): a secret is registered once per job however many steps use it (the job token reached every action phase, a step's secret env every step), and secrets first needed together are registered in one query; "Set up job" registers the secrets the job will need in the cache volumes' query, which also asks for the output-key store; an action used by several steps (or composite actions) is fetched once; the files of several `::add-matcher::` commands are read in one query; and output keys read the container before an always-run step in that step's own query, and ask for the store with busybox. A job with a JavaScript action in two steps sends 9 queries instead of 18, each always-run step with a secret under output keys 4 instead of 6 after the first.
+
+* A runner listens for its next job sooner: 0.23 s after a job ends instead of 0.92 s. ([#90](https://github.com/Open-Blue/zig-runner/pull/90), [#116](https://github.com/Open-Blue/zig-runner/pull/116))
+* Fewer round trips to the Dagger engine for each job. ([#120](https://github.com/Open-Blue/zig-runner/pull/120))
+
 ### Fixed
-* A problem matcher's regular expression can no longer take gigabytes of memory or seconds per log line: a large group number (`(?<100000000>a)`, 7 GB) or thousands of groups with a lookahead (4.4 GB) now cost what a few groups do, and a long backreference counts against the step budget by the characters it compares (`(?i)(.*)\1b` took 2 s on a 30 KB line, now 20 ms).
-* With step caching, a step run again because the cache answered with an earlier run's failure (v0.13.x) lost what the step before it exported through `GITHUB_ENV` and `GITHUB_PATH`, and so did every step after it. The second try now starts from them, as the first did.
-* A session the Dagger engine refused partway through opening (its `/init` failing, or the engine container restarting) no longer frees the same memory twice, which panicked and took down every job on the runner, or otherwise closed another runner's connection by its number.
-* Input nested deep enough no longer overflows the stack and takes the runner down: block collections in YAML (`- - - … x` on one line, in a third party's `action.yml`) are refused past 1000 levels, a problem matcher's nested class subtractions (`[a-[b-[…]]]`) past 64, and context data nested past 1000 levels becomes null.
-* A job's memory no longer grows with every line its steps print: problem matchers (setup-node's `tsc` matcher took 18.8 GB over a million ordinary lines), lines containing `::`, and the log collector, which kept a copy of every line past its 64 MB cap and of every spooled one, now keep only what outlives the line. `::add-mask::` costs memory in proportion to the number of masks rather than its square (20000 masks took 5.8 GB, now 7 MB), and masking a line no longer slows down with the number of masks.
-* `join()`, `toJSON()` and `${{ }}` in `action.yml` files now count what they build as GitHub's runner does and stop at its limit, instead of building it all first: a 110 KB expression no longer takes 1.8 GB, deeply nested `toJSON()` 700 MB, or a text of many expressions 800 MB and more. Everything under the limits evaluates as before.
-* An action.yml with very many keys in one mapping no longer takes minutes to read (each key was compared with every key before it: 100,000 keys took 15 s), and a `hashFiles()` pattern with many `*` or `**` no longer takes exponential time that cancelling the job could not stop (`*a*a*a*a*a*a*a*a*b` against a name of 40 `a`s took 19 s, `**/a` six times over a directory 100 deep over a minute); both are now linear or close to it, matching exactly as before.
+
+* Problem matchers, long logs, large expressions and `hashFiles()` patterns no longer take gigabytes of memory or minutes of time. ([#111](https://github.com/Open-Blue/zig-runner/pull/111), [#112](https://github.com/Open-Blue/zig-runner/pull/112), [#113](https://github.com/Open-Blue/zig-runner/pull/113), [#114](https://github.com/Open-Blue/zig-runner/pull/114))
+* A step run again after a cached failure keeps what earlier steps wrote to `GITHUB_ENV` and `GITHUB_PATH`. ([#95](https://github.com/Open-Blue/zig-runner/pull/95))
+* A session the Dagger engine refuses no longer takes down every job on the runner. ([#109](https://github.com/Open-Blue/zig-runner/pull/109))
+* Very deeply nested input no longer crashes the runner. ([#110](https://github.com/Open-Blue/zig-runner/pull/110))
+
 ### Security
-* Secrets are masked in every form they take, and wherever they leave the runner. A multi-line secret (a PEM key, a JSON key file) or one saved with a trailing newline was never masked in logs, since logs are masked line by line: now each line of it is, along with the whole value, its JSON-escaped, base64 and URL-encoded forms, longest first. Annotations (`::error`, `::warning`, problem matchers) were sent to GitHub unmasked, and so were step names that named a secret; both are now masked as the log is, and annotation messages cut at 4096 bytes as GitHub cuts them. A job output holding an `::add-mask::` value is now skipped like one holding a secret.
-* tls.zig, the one package compiled into the runner, is now checked against its `.hash` in `build.zig.zon` by CI's tests and the release's binaries too, which fetch it with git rather than `zig build`; Renovate proposes new tls.zig commits and new commits of GitHub's expression test cases. The README, THIRD_PARTY.md, BENCHMARKS.md and the deployment files describe the pipeline as it now is (daily releases, the `automerge` workflow, the Lean proofs, the weekly comparisons) and link the deployment guide and specification in Lementknight/zig-actions-runner.
+
+* Secrets are masked in every form they take: each line of a multi-line one, and JSON, base64 and URL-encoded. Annotations and step names are masked too. ([#108](https://github.com/Open-Blue/zig-runner/pull/108))
+
+Also changes to tests, CI, docs and code layout ([#117](https://github.com/Open-Blue/zig-runner/pull/117), [#121](https://github.com/Open-Blue/zig-runner/pull/121), [#122](https://github.com/Open-Blue/zig-runner/pull/122)).
+
+[Every commit since v0.13.2](https://github.com/Open-Blue/zig-runner/compare/v0.13.2...v0.14.0)
 
 ## v0.13.2 - 2026-10-27
 
+Only changes to CI, docs and dependencies.
+
+[Every commit since v0.13.1](https://github.com/Open-Blue/zig-runner/compare/v0.13.1...v0.13.2)
+
 ## v0.13.1 - 2026-10-27
+
 ### Fixed
-* A step replayed from the step cache now logs its output as the live run did: stdout and stderr in the order they were written, blank lines included, so `::add-mask::`, `::stop-commands::`, `::set-output` and problem matchers apply as they did. A step's script now sends its stderr to its stdout. And a step can no longer print another step's `::zig-step::` marker and have its lines counted as that step's, which kept a later replayed step's output (its `::set-output` lines included) from being processed: the runner's markers carry a per-job secret the step does not see. The first run after this change replays no step.
+
+* A replayed step logs its output exactly as the live run did, so masks, outputs and problem matchers apply. One step can no longer pass its lines off as another's. ([#85](https://github.com/Open-Blue/zig-runner/pull/85))
+
+[Every commit since v0.13.0](https://github.com/Open-Blue/zig-runner/compare/v0.13.0...v0.13.1)
 
 ## v0.13.0 - 2026-10-27
+
 ### Added
-* An `action.yml` may now have quoted strings and flow collections (`[...]`, `{...}`) over several lines, with comments, and explicit keys (`? key` then `: value`, `{? k: v}`): they read as Go's YAML reader (go-yaml v3) reads them, folding included, where they were refused before. Reading YAML is also stricter where it misread before: `\/` and other escapes YAML does not have, plain values starting with `,` `%` `@` `|` and the like, a comment followed by more of a plain value, control characters and invalid UTF-8 are errors, as go-yaml says.
+
+* An `action.yml` may have strings, lists and maps over several lines. YAML that was misread before is now an error. ([#84](https://github.com/Open-Blue/zig-runner/pull/84))
+
 ### Fixed
-* With step caching (the default), uv's project environment no longer goes in a per-ref cache volume (`RUNNER_UV_ENV_IN_CACHE`): a replayed `uv sync` writes nothing there, so a re-run of an older commit could run its tests against the dependencies a newer commit's job had synced. The environment now stays in the workspace in jobs whose steps are cached, where a replay restores it exactly; uv's download and wheel cache keeps its volume. Jobs without step caching still get the environment in the volume. A `uv sync` that does run now copies from uv's cache instead of hardlinking (about 27 s against 0.2 s for flask on a Raspberry Pi's SD card, 0.12 s against 0.04 s on an NVMe laptop).
+
+* With step caching, a re-run of an older commit no longer gets the Python dependencies of a newer one from `uv`. ([#82](https://github.com/Open-Blue/zig-runner/pull/82))
+
+[Every commit since v0.12.2](https://github.com/Open-Blue/zig-runner/compare/v0.12.2...v0.13.0)
 
 ## v0.12.2 - 2026-10-27
+
 ### Fixed
-* With step caching (the default), a step that read the event payload without naming `GITHUB_EVENT_PATH` (a script in a file reading a `workflow_dispatch` input, say) could be replayed with an earlier run's payload. Such a step is now given the JSON string `"zig-runner-withheld"` there instead, as it is given that constant for the run-specific variables, so reading a field fails visibly; a step whose script names `GITHUB_EVENT_PATH` or `/github/workflow/event.json` runs every time and gets the real payload. `RUNNER_ENFORCE_VOLATILE=false` restores GitHub's behaviour.
-* Expressions evaluate as GitHub's runner does where its two evaluators differ: `case()` evaluates only the value it picks, `format()` an argument only when a placeholder needs it, and `a[k]` evaluates `k` only when `a` is an array or an object. So an error in what is never needed (`case(true, 1, fromJSON('{'))`, `format('{0}', 1, fromJSON('{'))`) is no longer an error, as on GitHub.
-* With step caching, a step that failed was replayed as failed on every re-run, until an input changed, so a failure from a network blip or a runner out of memory stuck. A failure the cache answers with is now discarded and the step runs again for real; its replayed output is never shown.
+
+* A replayed step can no longer show an earlier run's event payload. A step that reads the payload must name `GITHUB_EVENT_PATH` or its file. ([#78](https://github.com/Open-Blue/zig-runner/pull/78))
+* `case()`, `format()` and indexing evaluate only the values they need, as on GitHub. ([#79](https://github.com/Open-Blue/zig-runner/pull/79))
+* A failed step is run again on a re-run instead of being replayed as failed. ([#80](https://github.com/Open-Blue/zig-runner/pull/80))
+
+[Every commit since v0.12.1](https://github.com/Open-Blue/zig-runner/compare/v0.12.1...v0.12.2)
 
 ## v0.12.1 - 2026-10-27
 
+Only changes to CI, docs and dependencies.
+
+[Every commit since v0.12.0](https://github.com/Open-Blue/zig-runner/compare/v0.12.0...v0.12.1)
+
 ## v0.12.0 - 2026-10-27
+
 ### Added
-* Problem matchers read Unicode categories and blocks as GitHub's runner does (.NET 8): `\p{L}`, `\P{Lu}`, `\p{IsBasicLatin}`, in classes too (`[\p{L}\d]`), with .NET's own list of block names and Unicode 15.0's categories, as .NET 8 has them. A matcher using one went inert before. Unknown names and `\pL` are errors, as in .NET.
+
+* Problem matchers read Unicode categories and blocks, such as `\p{L}`, as GitHub's runner does. ([#67](https://github.com/Open-Blue/zig-runner/pull/67))
+
 ### Fixed
-* The HPACK decoder for the Dagger engine's gRPC headers no longer reads freed memory when a header added to the dynamic table takes its name from an entry that adding it evicts (RFC 7541 §4.4): the name was freed before it was copied, giving a wrong header name or a crash. It also refuses a dynamic table size update after a block's first field, as RFC 7541 §4.2 requires, instead of applying it. Found by comparing with Go's HPACK (hpack-diff.sh).
-* In problem matchers, `\w` and `\b` take `İ` (U+0130) as a word character, as .NET's ECMAScript mode does; it was taken as punctuation.
-* A workflow or action file with a flow collection holding an entry that reads nothing (`a: [}]`, `{]}`, `[1, , 2]`) no longer makes the runner allocate until it runs out of memory: it is invalid YAML, as GitHub and Go's YAML reader say. Found by the new fuzz tests.
+
+* The runner no longer reads freed memory when it decodes some of the Dagger engine's headers. ([#66](https://github.com/Open-Blue/zig-runner/pull/66))
+* Invalid YAML such as `[1, , 2]` is refused instead of using up the runner's memory. ([#63](https://github.com/Open-Blue/zig-runner/pull/63))
+
+[Every commit since v0.11.4](https://github.com/Open-Blue/zig-runner/compare/v0.11.4...v0.12.0)
 
 ## v0.11.4 - 2026-10-27
+
 ### Fixed
-* Expressions have GitHub's memory limit, counted as GitHub counts it (1048576 bytes; a string as 26 bytes plus two per UTF-16 code unit, per level of the expression, as actions/runner's evaluator does), instead of a looser 10 MiB of strings built. An expression GitHub refuses for memory is refused here too, and one it runs runs. All 1020 of GitHub's expression test cases now pass.
+
+* Expressions have GitHub's own memory limit. All 1020 of GitHub's expression test cases now pass. ([#62](https://github.com/Open-Blue/zig-runner/pull/62))
+
+[Every commit since v0.11.3](https://github.com/Open-Blue/zig-runner/compare/v0.11.3...v0.11.4)
 
 ## v0.11.3 - 2026-10-27
+
 ### Fixed
-* When a job ended, the runner closed the Dagger session's log pipe while its reader thread could still be reading it, so the reader could read another file that reused the descriptor. Found by ThreadSanitizer, which now runs over the tests in CI.
+
+* The end of a job no longer risks reading another file in place of the engine's log. ([#61](https://github.com/Open-Blue/zig-runner/pull/61))
+
+[Every commit since v0.11.2](https://github.com/Open-Blue/zig-runner/compare/v0.11.2...v0.11.3)
 
 ## v0.11.2 - 2026-10-27
+
 ### Security
-* A step can no longer crash the runner or make it allocate gigabytes by printing its own step marker: `echo '::zig-step::begin 4000000000'` made the log sink grow an array to about 32 GB. A marker naming no step of the job is now the step's output. Also fixed: a panic when a local action's path is 256 to 400 bytes long, and an overflow reading a corrupt log spool.
+
+* A step can no longer crash the runner, or make it use gigabytes of memory, by printing one of the runner's own markers. ([#59](https://github.com/Open-Blue/zig-runner/pull/59))
+
+[Every commit since v0.11.1](https://github.com/Open-Blue/zig-runner/compare/v0.11.1...v0.11.2)
 
 ## v0.11.1 - 2026-10-27
+
 ### Fixed
-* `hashFiles('--follow-symbolic-links', …)` works in a job, as on GitHub: links are followed, and a link back up the tree is skipped instead of walked for ever, decided by `realpath` in the job's container (Dagger's API gives no canonical paths). It was refused before.
+
+* `hashFiles('--follow-symbolic-links', …)` works, as on GitHub. ([#57](https://github.com/Open-Blue/zig-runner/pull/57))
+
+[Every commit since v0.11.0](https://github.com/Open-Blue/zig-runner/compare/v0.11.0...v0.11.1)
 
 ## v0.11.0 - 2026-10-27
 
+Only changes to CI, docs and dependencies.
+
+[Every commit since v0.10.0](https://github.com/Open-Blue/zig-runner/compare/v0.10.0...v0.11.0)
+
 ## v0.10.0 - 2026-10-27
+
 ### Added
-* Problem matchers read their regular expressions as GitHub's runner does (.NET, with RegexOptions.CultureInvariant | ECMAScript), so patterns that were refused or misread now work: lookahead and lookbehind, backreferences (numbered and named), named groups numbered as .NET numbers them, `\b`, atomic groups, conditionals, inline options (`(?i)` and the rest), class subtraction, octal escapes (`\033`, which colour-coded linter matchers use, never matched before), `\x`, `\u`, `\c`, and matching by character rather than by byte (a class like `[→↗]` or `.` against `é`). All 77 distinct patterns in 80 problem matcher files published on GitHub, and about 140000 random patterns' inputs, answer as .NET does. `\p{…}` (Unicode categories) is still refused, loudly.
+
+* Problem matchers read their regular expressions as GitHub's runner does, including lookahead, backreferences and named groups. ([#53](https://github.com/Open-Blue/zig-runner/pull/53))
+
+[Every commit since v0.9.3](https://github.com/Open-Blue/zig-runner/compare/v0.9.3...v0.10.0)
 
 ## v0.9.3 - 2026-10-27
+
 ### Fixed
-* `hashFiles()` now finds files exactly as GitHub's does and gives the same hash: its search is @actions/glob (what GitHub's runner runs it with, on Node) ported to Zig, reading the job's container through Dagger's API instead of Dagger's glob. Files are hashed in GitHub's order (depth-first, each directory's entries in byte order), so with several files the result is GitHub's hash too, where it differed before. Every pattern feature @actions/glob has works (classes, POSIX classes, escapes, `~`), and unknown `--` options are refused as GitHub refuses them. `--follow-symbolic-links` is refused for now: it needs canonical paths, which Dagger's API does not give.
+
+* `hashFiles()` gives the same hash as GitHub's, and supports every pattern GitHub's does.
+
+[Every commit since v0.9.2](https://github.com/Open-Blue/zig-runner/compare/v0.9.2...v0.9.3)
 
 ## v0.9.2 - 2026-10-27
+
 ### Fixed
-* `hashFiles()` selects the files GitHub's does, checked against GitHub's own script on @actions/glob: a pattern matching a directory brings in everything below it again (Dagger's glob lists nothing for `src/*/**`, so `hashFiles('src/*')` missed the files in `src`'s subdirectories); a trailing `/` matches directories only (`*/` is every file in a subdirectory, not every file); a symbolic link to a directory is skipped instead of failing the step; and a `.` or `..` segment in a pattern is refused, as GitHub refuses it.
+
+* `hashFiles()` selects the files GitHub's does, including those in subdirectories of a matched directory. ([#41](https://github.com/Open-Blue/zig-runner/pull/41))
+
+[Every commit since v0.9.1](https://github.com/Open-Blue/zig-runner/compare/v0.9.1...v0.9.2)
 
 ## v0.9.1 - 2026-10-27
+
 ### Fixed
-* An `action.yml` with flow collections nested 100000 deep (`[[[…`) crashed the runner; past 64 levels they are now refused as unsupported. `Null` and `NULL` read as null, as YAML 1.2 reads them (only `null` and `~` did), and an explicit key in a flow mapping (`{? key : value}`) is refused instead of misread. Found by comparing the YAML reader with Go's go.yaml.in/yaml/v3 on 188 action.yml files from popular actions (all read the same) and 10000 random files.
+
+* An `action.yml` with extremely deep nesting is refused instead of crashing the runner, and `Null` and `NULL` read as null.
+
+[Every commit since v0.9.0](https://github.com/Open-Blue/zig-runner/compare/v0.9.0...v0.9.1)
 
 ## v0.9.0 - 2026-10-26
-### Added
-* CI checks the expression evaluator against GitHub's own expression test cases (from actions/languageservices): all but 1 of 1020 pass (GitHub's memory limit, which the runner keeps looser on purpose). Failures are listed in `runner/tools/exprcorpus-failing.txt`, and CI fails when a case breaks or when a listed one starts passing. `.github/scripts/expr-conformance.sh --report` shows what GitHub expects for each.
+
 ### Changed
-* CI's test jobs on GitHub's runners call the compiler directly instead of through `zig build`, skipping the cold compile of Zig's build system: 15 s instead of 119 s on a laptop, where those steps took 81-116 s. The project's own runners still use `zig build test`.
-* TLS to the database uses the [tls.zig](https://github.com/ianic/tls.zig) package (MIT, pinned in `build.zig.zon`) instead of a patched copy of Zig 0.17's TLS client, which had to be copied again with every Zig release. It answers a server that asks for a client certificate, as Tiger Data does, which std's client still cannot. Verification is unchanged: tested against TimescaleDB requesting client certificates, the full test suite passes over TLS, and an untrusted CA or a wrong host name is still refused.
+
+* TLS to the database uses the tls.zig package, which works with servers that ask for a client certificate. ([#36](https://github.com/Open-Blue/zig-runner/pull/36))
+
 ### Fixed
-* Workflow and action input can no longer crash the runner: indexing an array with a number no index can be (`foo[1e30]`, `foo[Infinity]`), a `timeout-minutes` too large to hold (`1e300`, `inf`), and an expression nested 100000 deep (`!!!…`, possible in an `action.yml`, which GitHub does not check) each stopped the whole runner. Expressions nested deeper than GitHub's limit of 50 are refused as GitHub refuses them, a long `&&`/`||` chain is evaluated without recursing, `fromJSON` refuses input nested more than 1000 deep, and the string-building functions stop at 10 MiB per expression instead of growing until memory runs out.
-* Expressions evaluate as on GitHub where they differed: number literals and string-to-number coercion follow JavaScript's `Number()` (`.5`, `+1`, `-Infinity`, `0o17`, `0b101`; `-0xFF` is an error), numbers print with 15 significant digits, `NaN` is falsy, `case()` is supported, strings compare by their upper-case forms beyond ASCII (`'ü' == 'Ü'`, and `'a' < '['`), `a[*]` works and an index after a filter applies to each element, `a[true]` indexes like `a[1]`, `join()` of an object is empty, an empty expression is null, and an unknown function, a wrong number of arguments, or a name that is no context is an error when parsing, as GitHub reports them.
-* More expressions evaluate as on GitHub, found by comparing 100000 random expressions with Gitea's evaluator and settling each difference against GitHub's source: `true`, `false`, `null`, `NaN` and `Infinity` are keywords only spelled so (`TRUE` is an unknown name); only a context, a function's result or a parenthesised expression can be indexed (`'abc'[0]` is an error); `1E-2` is one number token; a fractional index is rounded down; `a >= a` is true for arrays and objects; `contains`, `startsWith` and `endsWith` are false for an array or object argument; `toJSON` writes NaN and Infinity as `null`; `case()` evaluates all its arguments, as every function does; and a `*` filter's result stays a filter through a function (`case(c, a.*, b.*).name`).
+
+* Extreme values and very deep nesting in a workflow or action file no longer crash the runner. ([#35](https://github.com/Open-Blue/zig-runner/pull/35))
+* Expressions evaluate as on GitHub in many more cases: number formats, comparisons, indexing, `case()` and `join()`. ([#37](https://github.com/Open-Blue/zig-runner/pull/37), [#38](https://github.com/Open-Blue/zig-runner/pull/38))
+
+Also changes to tests, CI, docs and code layout ([#33](https://github.com/Open-Blue/zig-runner/pull/33), [#35](https://github.com/Open-Blue/zig-runner/pull/35)).
+
+[Every commit since v0.8.0](https://github.com/Open-Blue/zig-runner/compare/v0.8.0...v0.9.0)
 
 ## v0.8.0 - 2026-10-26
+
 ### Changed
-* Runners start at once after a restart that finds stale registrations: those are removed in the background, still only once they have stayed offline for 60 s. The first runner listened after 3 s instead of 81 s.
+
+* Runners start at once after a restart. Stale registrations are removed in the background: the first runner listens after 3 s instead of 81 s. ([#32](https://github.com/Open-Blue/zig-runner/pull/32))
+
 ### Fixed
-* A request no longer fails after meeting 8 kept-alive connections the server had closed: it tries past every idle connection the pool keeps (33 tries, not 8). 16 runners registering at once left 16 such connections to GitHub a minute later, and the next request failed.
+
+* A request no longer fails after meeting several connections the server had already closed. ([#32](https://github.com/Open-Blue/zig-runner/pull/32))
+
+[Every commit since v0.7.0](https://github.com/Open-Blue/zig-runner/compare/v0.7.0...v0.8.0)
 
 ## v0.7.0 - 2026-10-26
+
 ### Added
-* `RUNNER_ZIG_LOCAL_CACHE=true` (or `--zig-local-cache`) keeps Zig's local cache between jobs, in a cache volume of its own: about 1.2 s off each `zig build test` of zig-runner itself (10%), and 4-6 s when the repository's previous build had the same source. Off by default, because Zig never removes anything from that cache: it grows by about 50 MB per source version built, until the engine collects it.
-### Changed
-* `zig build test` also compiles the runner, so CI fails on a compile error in code the tests never reach (the runner's main loop), where it passed before.
+
+* `RUNNER_ZIG_LOCAL_CACHE=true` keeps Zig's local cache between jobs. Off by default, because the cache only grows. ([#31](https://github.com/Open-Blue/zig-runner/pull/31))
+
 ### Fixed
-* `RUNNER_UV_ENV_IN_CACHE` (and `--uv-env-in-cache`) takes effect: it was read but never passed on, so uv's environment always went in its cache volume.
+
+* `RUNNER_UV_ENV_IN_CACHE` (and `--uv-env-in-cache`) takes effect: it was read but never passed on, so uv's environment always went in its cache volume. ([#31](https://github.com/Open-Blue/zig-runner/pull/31))
+
+Also changes to tests, CI, docs and code layout ([#29](https://github.com/Open-Blue/zig-runner/pull/29)).
+
+[Every commit since v0.6.2](https://github.com/Open-Blue/zig-runner/compare/v0.6.2...v0.7.0)
 
 ## v0.6.2 - 2026-10-26
+
 ### Fixed
-* A database that is slow or stops answering no longer holds up jobs: log lines and run-state rows are written by background tasks, never on a job's path. With the database paused for 60 s, jobs on 4 runners took 69-70 s instead of 17-19 s; now 16-17 s, and every line and row still reaches it.
+
+* A slow or stopped database no longer holds up jobs: logs and run state are written in the background. ([#30](https://github.com/Open-Blue/zig-runner/pull/30))
+
+[Every commit since v0.6.1](https://github.com/Open-Blue/zig-runner/compare/v0.6.1...v0.6.2)
 
 ## v0.6.1 - 2026-10-26
+
 ### Fixed
-* Long-running runners: every connection to GitHub uses TCP keepalive, so one whose peer went away fails within about 90 s instead of waiting forever; a certificate rejected because the HTTP client still judged it by the time the process started gets a fresh client and is tried again; and a job log near the 64 MiB cap is uploaded whole, where its headers took the file past the cap and the upload was empty.
+
+* Long-running runners no longer hang on dead connections or fail on renewed certificates, and logs near 64 MiB upload whole. ([#28](https://github.com/Open-Blue/zig-runner/pull/28))
+
+[Every commit since v0.6.0](https://github.com/Open-Blue/zig-runner/compare/v0.6.0...v0.6.1)
 
 ## v0.6.0 - 2026-10-26
-### Added
-* BENCHMARKS.md: what was measured on the reference Raspberry Pi, this week's numbers and the earlier study's, with their verdicts.
+
 ### Changed
-* A runner starts its next job about 6 s sooner: 3-4 s between two jobs instead of 9 s, measured on a laptop with 4 runners. The end of a job no longer waits out a 5 s sleep in the cancel watch, uploads its step logs at once instead of one after another, and leaves deleting its session and registration to the background.
+
+* A runner starts its next job about 6 s sooner: 3-4 s between jobs instead of 9 s.
+
 ### Fixed
-* Runners recover from a dropped network: a poll unanswered for 90 s is given up and sent again, where a laptop that slept left every runner offline until restarted. A failed acquirejob (connection error or 5xx) is tried again for up to 15.5 s instead of leaving the job for GitHub to reassign 70 s later.
+
+* Runners recover from a dropped network or a laptop's sleep instead of staying offline until restarted.
+
+Also changes to tests, CI, docs and code layout.
+
+[Every commit since v0.5.0](https://github.com/Open-Blue/zig-runner/compare/v0.5.0...v0.6.0)
 
 ## v0.5.0 - 2026-10-25
-### Changed
-* CI keeps Zig unpacked in the tool cache and checks the tree against a pinned digest instead of unpacking it every job: Install Zig takes 2-10 s instead of 9-16 s on razorbill and no longer writes 588 MB to its SD card.
+
 ### Fixed
-* The Dagger engine gets 80 s to stop instead of Docker's 10 s, so a reboot or restart no longer wipes its cache: on razorbill the next job went from 56 s to 249 s.
+
+* The Dagger engine gets 80 s to stop, so a restart no longer wipes its cache. ([#23](https://github.com/Open-Blue/zig-runner/pull/23))
+
+Also changes to tests, CI, docs and code layout ([#24](https://github.com/Open-Blue/zig-runner/pull/24)).
+
+[Every commit since v0.4.1](https://github.com/Open-Blue/zig-runner/compare/v0.4.1...v0.5.0)
 
 ## v0.4.1 - 2026-10-20
+
 ### Fixed
-* zig-runner-deploy finds the plain zig-runner.service as well as zig-runner@*.service instances, and refuses a unit systemd does not know (a mistyped UNITS) before installing anything, instead of installing, failing to restart it, and rolling every instance back
+
+* `zig-runner-deploy` finds the plain `zig-runner.service`, and refuses a mistyped unit before it installs anything. ([#22](https://github.com/Open-Blue/zig-runner/pull/22))
+
+[Every commit since v0.4.0](https://github.com/Open-Blue/zig-runner/compare/v0.4.0...v0.4.1)
 
 ## v0.4.0 - 2026-10-20
+
 ### Added
-* CI runs the database tests against TimescaleDB, and they fail rather than skip when CI requires a database (ZIG_TEST_REQUIRE_DB); the GitHub client is tested over real connections to a local HTTP server, including that its token never follows a redirect to another host; and the stale-registration cleanup is tested across pages
-* Releases deploy themselves to razorbill: the release workflow records a GitHub deployment, and zig-runner-deploy on the machine (a systemd timer) installs it once its checksum and provenance check out (built by release.yml from that tag on GitHub's runners), restarts every runner instance, and reports success, or puts the previous binary back and reports failure
+
+* Releases can deploy themselves: `zig-runner-deploy` installs a release once its checksum and provenance check out, and puts the old one back if it fails. ([#21](https://github.com/Open-Blue/zig-runner/pull/21))
+
 ### Fixed
-* A runner whose repository was renamed or transferred registers under its current name, with a warning to update GH_SCOPE, and follows GitHub's redirects for requests without a body (it could not remove its registration: HttpRedirectLocationOversize); a runner removes the registrations a stopped runner of its own left behind; and a job failed before its steps (refused, or an unsupported container or services) fails in "Set up job", with "Complete job" keeping its own log
+
+* A runner follows a renamed or transferred repository, and removes registrations left by a stopped runner of its own. ([#17](https://github.com/Open-Blue/zig-runner/pull/17))
+
+Also changes to tests, CI, docs and code layout ([#19](https://github.com/Open-Blue/zig-runner/pull/19)).
+
+[Every commit since v0.3.1](https://github.com/Open-Blue/zig-runner/compare/v0.3.1...v0.4.0)
 
 ## v0.3.1 - 2026-10-20
-### Changed
-* CI tests on the project's own runners once their repository variables are set (PROD_RUNNER for pushes to main, PREPROD_RUNNER for pull requests and the merge queue), on GitHub's runner until then; Zig is cached between jobs in RUNNER_TOOL_CACHE and checked against its checksum every time
+
+Only changes to tests, CI, docs and code layout ([#9](https://github.com/Open-Blue/zig-runner/pull/9)).
+
+[Every commit since v0.3.0](https://github.com/Open-Blue/zig-runner/compare/v0.3.0...v0.3.1)
 
 ## v0.3.0 - 2026-10-20
+
 ### Added
-* A prod runner runs only trusted jobs: RUNNER_TRUSTED_REFS and RUNNER_TRUSTED_EVENTS fail every job from another ref or event, or whose workflow file comes from another ref, before any step runs. Pull requests go to a pre-prod runner on a machine of its own (deploy/runner.preprod.env.example)
+
+* `RUNNER_TRUSTED_REFS` and `RUNNER_TRUSTED_EVENTS` make a production runner refuse every job from another ref or event before any step runs. ([#6](https://github.com/Open-Blue/zig-runner/pull/6))
+
+[Every commit since v0.2.3](https://github.com/Open-Blue/zig-runner/compare/v0.2.3...v0.3.0)
 
 ## v0.2.3 - 2026-10-20
+
 ### Added
-* Releases are built by GoReleaser and carry signed build provenance (gh attestation verify), for the binaries and the image; the image also carries an SBOM and is scanned by Trivy, with its Dockerfile, before it is pushed; the Dockerfile pins its base image by digest and checks Zig against its checksum; Renovate replaces Dependabot and also keeps the image digests and the Zig, changie, GoReleaser and Trivy versions current; and OpenSSF Scorecard grades the repository weekly
+
+* Release binaries and the image carry signed build provenance, which `gh attestation verify` checks. The image also has an SBOM and is scanned before it is published. ([#6](https://github.com/Open-Blue/zig-runner/pull/6))
+
+[Every commit since v0.2.2](https://github.com/Open-Blue/zig-runner/compare/v0.2.2...v0.2.3)
 
 ## v0.2.2 - 2026-10-20
+
 ### Security
-* The workflows grant no permissions by default and keep no credentials after checkout; actions are pinned by commit and kept current by Dependabot; Zig and changie are checked against pinned checksums; the release deploy key is loaded only in the step that pushes; the release starts from a push to main instead of pull_request_target; and CI checks the workflows with actionlint and zizmor
+
+* The project's workflows grant no permissions by default, keep no credentials, and pin their actions and tools. ([#7](https://github.com/Open-Blue/zig-runner/pull/7))
+
+[Every commit since v0.2.1](https://github.com/Open-Blue/zig-runner/compare/v0.2.1...v0.2.2)
 
 ## v0.2.1 - 2026-10-20
-### Added
-* Releases are cut by CI on every merge into main, following semantic versioning: the branch prefix picks the bump (bugfix/, hotfix/, ci/ patch; feature/, feat/, release/, docs/, perf/, refactor/ minor; the breaking label major), CI rejects other prefixes, and the release commits build.zig.zon and the changelog to main, tags them, and uses the changie notes for the GitHub release
-### Changed
-* The code follows written conventions: no function over 70 lines, no line over 100 columns outside tests; the long functions were split into named helpers
-* Every Dagger GraphQL query is built by a small query builder (`src/dagger/query.zig`), which escapes every argument and closes what it opens; no query text is written by hand
+
 ### Removed
-* The repository holds only what the runner needs to build, run and deploy. The design documents, the specification, the deployment guide, the measurements, the Agda proofs and the development tools stay in Lementknight/zig-actions-runner
+
+* The repository holds only what the runner needs to build, run and deploy. The design documents stay in Lementknight/zig-actions-runner. ([#5](https://github.com/Open-Blue/zig-runner/pull/5))
+
+Also changes to tests, CI, docs and code layout ([#5](https://github.com/Open-Blue/zig-runner/pull/5)).
+
+[Every commit since v0.2.0](https://github.com/Open-Blue/zig-runner/compare/v0.2.0...v0.2.1)
 
 ## v0.2.0 - 2026-10-13
 
@@ -1094,14 +1236,18 @@ More Docker commands work inside a job, rootless runners can run `services:`, me
 
 * The release workflow lowercases the image name and can rebuild a tag's image
 
+[Every commit since v0.1.0](https://github.com/Open-Blue/zig-runner/compare/v0.1.0...v0.2.0)
+
 ## v0.1.0 - 2026-10-13
+
+The first version: a GitHub Actions runner that runs each job's steps in a Dagger engine.
 
 ### Added
 
-* The runner: registers itself with GitHub as a just-in-time runner, takes jobs from the broker, runs their steps in a Dagger engine, and reports step and job logs to GitHub's results service
+* The runner registers itself with GitHub, takes jobs, runs their steps in a Dagger engine and reports the logs.
 * `run:` steps in bash, sh and python; `uses:` steps for composite, JavaScript (on Bun, with Node as the fallback) and Docker actions, local actions, and their pre and post scripts
 * A built-in checkout in place of actions/checkout: submodules, tags, full history, and the refs actions/checkout leaves
-* Workflow commands in step output (`::add-mask::`, `::group::`, …), file commands (GITHUB_ENV, GITHUB_OUTPUT, GITHUB_PATH, GITHUB_STEP_SUMMARY), `hashFiles()`, OIDC tokens for jobs with `id-token: write`
+* Workflow commands (`::add-mask::`, `::group::` and others), file commands such as `GITHUB_ENV` and `GITHUB_OUTPUT`, `hashFiles()`, and OIDC tokens.
 * Step caching: unchanged steps are reused across runs through Dagger's cache; steps that use secrets always run
 * Package managers' caches kept across jobs in Dagger cache volumes
 * Steps may use the job's Dagger engine themselves
