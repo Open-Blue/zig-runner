@@ -858,8 +858,9 @@ const Warmer = struct {
         if (!w.native_done and !w.stopping()) w.onceNative(.all);
     }
 
-    /// The seeds jobs want built, if any.
+    /// The seeds jobs want built, and those verified since the last look, if any.
     fn wanted(w: *Warmer) void {
+        if (w.c.cfg.zig_seed_registry) |r| r.passOn(&w.seed_builds);
         if (w.seed_builds.pending() and !w.stopping()) w.onceNative(.wanted);
     }
 
@@ -3036,6 +3037,16 @@ test "the pre-warm builds the Zig seeds jobs ran without, each once, and nothing
     w.wanted();
     try std.testing.expectEqual(@as(u32, 1), FakeNative.calls.load(.acquire));
     try std.testing.expect(!w.seed_builds.pending());
+
+    // A release verified while the pool runs is built before a job wants it, once.
+    var registry: @import("zig_release.zig").Registry = .{ .io = std.testing.io, .gpa = std.testing.allocator, .online = false };
+    defer registry.deinit();
+    cfg.zig_seed_registry = &registry;
+    try registry.add(.{ .seeds = &.{.{ .version = "0.19.0", .sha256 = "22" }}, .unverified = &.{} });
+    w.wanted();
+    w.wanted();
+    try std.testing.expectEqual(@as(u32, 2), FakeNative.calls.load(.acquire));
+    try std.testing.expectEqualStrings("0.19.0", FakeNative.opts.zig_seeds[0].version);
 }
 
 test "a pre-warm that found everything in the store is not learned from: the cold warm's estimate stays" {
