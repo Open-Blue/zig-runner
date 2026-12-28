@@ -13,6 +13,7 @@
 //! placeholder needs it, and `a[k]` evaluates `a` first and `k` only when `a` is an array or an
 //! object. So an error in what is never needed is no error, as in a workflow on GitHub (#64).
 const std = @import("std");
+const json_text = @import("json_text.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1319,7 +1320,7 @@ const JsonOut = struct {
     fn str(j: *JsonOut, s: []const u8) Error!void {
         try j.room(utf16Len(s) + 2);
         const start = j.aw.written().len;
-        std.json.Stringify.value(s, .{}, &j.aw.writer) catch return error.OutOfMemory;
+        json_text.write(&j.aw.writer, s) catch return error.OutOfMemory;
         try j.wrote(start);
     }
 
@@ -1757,6 +1758,8 @@ test "the * object filter selects from arrays and objects, and maps through prop
     try std.testing.expect(!(try evalCondition(ar, "contains(labels.*.name, 'nope')", s)));
     // An element without the property contributes nothing: three labels, two names.
     try std.testing.expectEqualStrings("[\n  \"bug\",\n  \"docs\"\n]", try evalStr(ar, "toJSON(labels.*.name)", s));
+    // Text that is not UTF-8 is still a string (an output of a program that prints Latin-1).
+    try std.testing.expectEqualStrings("\"caf\u{fffd}\"", try evalStr(ar, "toJSON('caf\xe9')", s));
 
     // Over an object, `*` selects its values — `job.services.*.id` is GitHub's example.
     try std.testing.expectEqualStrings("7 7", try evalStr(ar, "join(services.*.id, ' ')", s));

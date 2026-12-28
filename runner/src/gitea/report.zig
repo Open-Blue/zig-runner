@@ -826,6 +826,30 @@ test "a job's steps, rows and result are reported to Gitea with their ranges" {
     try std.testing.expect(!has(all, "s3cr3t"));
 }
 
+test "what a job prints, puts out and summarises that is not UTF-8 is a string to the instance" {
+    var rig: Rig = undefined;
+    var r = try rig.init(.forgejo, &.{"only"}, &.{});
+    defer rig.deinit(&r);
+    try r.setOutputs(&.{.{ .name = "v", .value = "out caf\xe9" }});
+    try rig.server.reply("UpdateTask", "200 OK", "{\"state\":{},\"sentOutputs\":[\"v\"]}");
+    r.say("before\nlog caf\xe9 \xff\xfe\nafter");
+    try rig.server.reply("UpdateStepSummary", "200 OK", "{}");
+    const steps = [_]job_steps.StepResult{.{ .name = "only", .outcome = .success, .started_ms = 1_000, .completed_ms = 2_000 }};
+    const summaries = [_][]const u8{"# caf\xe9"};
+    try r.finish(rig.arena.allocator(), .success, .{ .steps = @constCast(&steps), .runner_error = null, .succeeded = true }, &summaries);
+    try std.testing.expect(has(rig.lastTask(), "\"outputs\":{\"v\":\"out caf\u{fffd}\"}"));
+    try std.testing.expect(has(rig.server.nth("UpdateStepSummary", 0).body, "\"content\":\"# caf\u{fffd}\""));
+    const logs = try rig.server.bodies("UpdateLog");
+    defer {
+        for (logs) |b| std.testing.allocator.free(b);
+        std.testing.allocator.free(logs);
+    }
+    const all = try std.mem.join(std.testing.allocator, "", logs);
+    defer std.testing.allocator.free(all);
+    try std.testing.expect(has(all, "\"content\":\"log caf\u{fffd} \u{fffd}\u{fffd}\""));
+    try std.testing.expect(has(all, "\"content\":\"after\""));
+}
+
 test "Forgejo is sent the steps by workflow index only, and the summaries" {
     var rig: Rig = undefined;
     var r = try rig.init(.forgejo, &.{"only"}, &.{});
