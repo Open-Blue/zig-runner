@@ -260,7 +260,7 @@ own RSA code (`github/rsa_sign.zig`), as Zig's std only verifies RSA.
 
 ### The build cache
 
-On GitHub's runners, the Database tests, Tests (x86_64), End to end and Native tests as root jobs
+On GitHub's runners, the Database tests, Tests (x86_64), End to end and Root tests jobs
 restore the unpacked toolchain and `runner/rust/target` with `.github/actions/rust-cache` (actions/cache), under exact
 keys of the OS, architecture, the action, the install and build scripts, `runner/rust/**`,
 `install-zig.sh` and the job. A miss is a full build, never a restore from older inputs. Only a

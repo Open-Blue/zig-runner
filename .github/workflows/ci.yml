@@ -81,6 +81,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           BASE_BRANCH: ${{ github.event.merge_group.base_ref }}
+          # The parts that `native-root-gate-*`, which are required, wait for.
+          QUEUE_WATCH_ALSO: Root tests (
         run: .github/scripts/queue-fail-fast.sh
 
 
@@ -589,35 +591,25 @@ jobs:
       contents: read # to check out the code
     steps: *test-steps
 
-  # The native backend's tests as root, on both architectures, in two parts each. As root they run
+  # The native backend's tests as root, on both architectures, in four parts each. As root they run
   # one at a time (a root job takes the host's first free slot of ids and addresses,
-  # runner/tools/test_shards.zig, `serial`): about 200 s on one runner, which held the whole run
-  # back. ZIG_TEST_PART=K/N gives each part its share by measured time (test_shards.zig's `heavy`,
-  # longest first to the lighter part; the rest every N-th), so the parts run side by side, end
-  # close together, and together are the suite. Each part is a required check of its own (the "main and release
-  # branches" ruleset). Not on main: a push runs `zig build test` on prod (`test`).
+  # runner/tools/test_shards.zig, `serial`): 760 to 820 s on one runner. ZIG_TEST_PART=K/N gives
+  # each part its share by measured time (test_shards.zig's `heavy`, longest first to the lighter
+  # part; the rest every N-th), so the parts run side by side, end close together, and together are
+  # the suite. Only in the merge queue, and not for a docs-only change (docs/CI.md, "Heavy jobs run in
+  # the merge queue"). The ruleset does not name the parts: it requires the four checks of
+  # `native-root-gate-*` below, so their number is this file's to choose.
   native-root:
-    name: Native tests as root (${{ matrix.arch }}, ${{ matrix.part }}/2)
-    # Never skipped as a job on a pull request or in the merge queue, even for a docs-only change:
-    # a matrix job skipped by its `if:` reports one check under its unexpanded name ("Native tests
-    # as root (${{ matrix.arch }}, ${{ matrix.part }}/2)"), so the four required checks named for
-    # its parts would never report and would hold the merge. Each part runs instead, and its steps
-    # skip themselves (PARTS skip) on a pull request, and in a merge group Changes says is docs only
-    # (`code` false): a runner for seconds, each part reporting under its own name. On this
-    # repository's own pull requests that runner is the pre-prod pool's, which starts at once, so
-    # the parts run only in the merge queue and never wait twice for a hosted runner (docs/CI.md,
-    # "Heavy jobs run in the merge queue"); a fork's pull request skips them on a hosted runner.
+    name: Root tests (${{ matrix.arch }}, ${{ matrix.part }}/4)
     needs: changes
-    if: ${{ !cancelled() && github.event_name != 'push' }}
-    runs-on: ${{ github.event_name == 'pull_request' && contains(vars.PREPROD_POOL, 'x86_64') && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted","pre-prod","x86_64"]') || matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && needs.changes.outputs.code != 'false' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     timeout-minutes: 30
     # The store stress test's workers for 10 s, and 10 s more with the deferred sync, where it defaults to 30 and 15:
     # analysis.yml runs it for minutes on every change to the store and nightly, and here it was 46 s
     # of a Tests job and 31 s of the longest root part.
     env:
       ZIG_TEST_STORE_STRESS_SECONDS: "10"
-      # run in the merge queue for a change that is not docs only; skip everywhere else.
-      PARTS: ${{ github.event_name == 'merge_group' && needs.changes.outputs.code != 'false' && 'run' || 'skip' }}
     permissions:
       contents: read # to check out the code
     strategy:
@@ -625,44 +617,36 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x86_64, arm64]
-        part: [1, 2]
+        part: [1, 2, 3, 4]
     steps:
-      - name: Skipped here
-        if: env.PARTS == 'skip'
-        run: echo "This part runs only in the merge queue, and not for a docs-only change (docs/CI.md, \"Heavy jobs run in the merge queue\" and \"Docs-only changes\")"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: env.PARTS == 'run'
         with:
           persist-credentials: false
 
       # What this image gives the job, as facts in its log, and a failure naming a missing tool
       # (image-preflight.sh), not a test that blames itself.
       - name: Runner image preflight
-        if: env.PARTS == 'run'
         run: .github/scripts/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
 
       - name: Install Zig
-        if: env.PARTS == 'run'
         run: .github/scripts/install-zig.sh
 
       # The Rust toolchain and the network library's build outputs, restored from the last run
       # with the same inputs and saved after this one (.github/actions/rust-cache); a miss builds as before.
-      # One entry per arch, shared by the two parts: they build the same variants (the arch is in the key).
+      # End to end's entry, which a push to main saves (this job never runs on one): both build the
+      # network library for musl and nothing else. There is none for arm64, which builds it.
       - name: Rust build cache
-        if: env.PARTS == 'run' && runner.environment == 'github-hosted'
         uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
         with:
-          name: native-root
+          name: e2e
           tools: stable
 
       # As the tests' output in `test`: only text to this job, never its workflow commands
       # (zig-test.sh stops them).
       - name: Test, as root
-        if: env.PARTS == 'run'
         working-directory: runner
         env:
-          PART: ${{ matrix.part }}/2
+          PART: ${{ matrix.part }}/4
           # Every test's time in the log (longest first): what tools/test_shards.zig's `heavy` table is
           # refreshed from, which shares the root tests out between the parts by time.
           ZIG_TEST_TIMES: "1"
@@ -682,7 +666,7 @@ jobs:
       # warning each, with the table line to write, and the job's summary. Never a failure: a
       # clock tells when the split is worth refreshing, not whether the code works.
       - name: The split's table of times
-        if: ${{ !cancelled() && env.PARTS == 'run' }}
+        if: ${{ !cancelled() }}
         env:
           HEAVY_DRIFT: ${{ runner.temp }}/heavy-drift
         run: |
@@ -704,8 +688,57 @@ jobs:
       # Nothing may be left under the tests' temporary directory, nor a chain of directories deeper
       # than 32 levels there (tools/test_shards.zig checks each run, naming the tests).
       - name: Test leftovers
-        if: env.PARTS == 'run'
         run: .github/scripts/tmp-leaks.sh
+
+  # What the ruleset requires of the root tests: four names it has had since they ran in two parts
+  # per architecture. A gate is skipped, which a required check counts as passing and which takes
+  # no runner, when every part passed or none had to run; else it runs, and fails (`always()`: a
+  # cancelled part must not leave its gate skipped, which would pass). It waits for the parts
+  # (`needs`), so it reports nothing before they end. Jobs of their own and not a matrix, which
+  # reports one check under its unexpanded name when it is skipped.
+  native-root-gate-1:
+    name: Native tests as root (x86_64, 1/2)
+    needs: [changes, native-root]
+    if: &native-root-gate-if >-
+      ${{ always() && github.event_name == 'merge_group'
+      && needs.changes.outputs.code != 'false' && needs.native-root.result != 'success' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps: &native-root-gate-steps
+      - name: A root part did not pass
+        env:
+          RESULT: ${{ needs.native-root.result }}
+        run: |
+          echo "::error title=root tests::Root tests: $RESULT (this run's \"Root tests\" jobs say which part, and why)"
+          exit 1
+
+  native-root-gate-2:
+    name: Native tests as root (x86_64, 2/2)
+    needs: [changes, native-root]
+    if: *native-root-gate-if
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps: *native-root-gate-steps
+
+  native-root-gate-3:
+    name: Native tests as root (arm64, 1/2)
+    needs: [changes, native-root]
+    if: *native-root-gate-if
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps: *native-root-gate-steps
+
+  native-root-gate-4:
+    name: Native tests as root (arm64, 2/2)
+    needs: [changes, native-root]
+    if: *native-root-gate-if
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps: *native-root-gate-steps
 
   # The tests on arm64, rootless; as root they are `native-root`'s. Apart from the release builds
   # (release.yml's Release builds (arm64)), which used to run first in the same job and held the

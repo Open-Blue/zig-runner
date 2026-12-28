@@ -8,7 +8,7 @@
 #   3. `zig build -Doptimize=ReleaseSafe` in runner/, the README's own command
 #   4. `--check` with no token, as the README checks a machine before its token: it must say the
 #      machine is ready, accepting nothing unsafe, and change nothing (IPv4 forwarding, the store)
-#   5. the native tests as root, ZIG_RUNNER_REQUIRE_NATIVE=1 (CI's "Native tests as root", both parts)
+#   5. the native tests as root, ZIG_RUNNER_REQUIRE_NATIVE=1 (CI's "Root tests", in two parts)
 #   6. a real job through the built binary: `--exec-job` on a saved job, run natively, so it needs
 #      no credentials, no Docker and no GitHub (it pulls ubuntu:24.04 itself)
 #   7. optionally, a runner registered with GitHub (below)
@@ -153,7 +153,7 @@ do_build() {
 
 do_tests() {
 	cd "$root/runner"
-	# CI runs the suite in two parts; one machine runs them in turn. Both run even when the first
+	# CI runs the suite in parts; one machine runs them in turn. Both run even when the first
 	# fails, so one run reports every failure, and the stage fails if either did.
 	local rc=0 part
 	for part in 1/2 2/2; do
