@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'A process a step leaves running (`npm start &`, a database an action starts) now runs until the job ends, and later steps reach it, as on GitHub. It used to end with its step, so a later step found nothing listening (#978). From such a step on, nothing in the job is stored for replay; a build tool''s daemon counts, so `--no-daemon` keeps the step cache. On a root runner on Linux 5.14 or later; elsewhere such a process still ends with its step. Every step is stored again once after this update, as each step''s script changed.'
-time: 2026-12-27T23:55:00.000000-05:00

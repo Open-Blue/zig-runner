@@ -1,3 +1,0 @@
-kind: Added
-body: 'A job''s `docker exec` runs in its running container (`-i`, `-t`, `-d`, `-e`, `-w`, `-u`): in the container''s namespaces and cgroup, as its user, with its capabilities and seccomp filter, its exit code the CLI''s.'
-time: 2026-12-27T06:30:00.000000+00:00

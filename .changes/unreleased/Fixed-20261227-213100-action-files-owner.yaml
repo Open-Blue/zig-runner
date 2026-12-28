@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'An action''s own files belong to the user its steps run as, as on GitHub. An action that changes them, such as actions/setup-dotnet@v2, failed with `EPERM: operation not permitted`.'
-time: 2026-12-27T21:31:00.000000-05:00

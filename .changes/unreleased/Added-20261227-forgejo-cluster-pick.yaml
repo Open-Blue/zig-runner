@@ -1,3 +1,0 @@
-kind: Added
-body: 'Forgejo runners on several machines can pick from one instance as a cluster (`RUNNER_CLUSTER_PEERS`, with `RUNNER_FORGEJO_JOB_PICK`). Each machine ranks the waiting jobs its own way, so two rarely race for one job. A job never run on a machine is left a few seconds (`RUNNER_CLUSTER_COLD_DELAY`) for a machine whose caches are warm for it. Only one machine keeps room for a heavy job that has waited.'
-time: 2026-12-27T05:00:00.000000+00:00

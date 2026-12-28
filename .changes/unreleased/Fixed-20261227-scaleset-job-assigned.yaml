@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'A pool listening as a scale set (`RUNNER_SCALE_SET`) runs the jobs github.com assigns it: it makes a runner for each job the service assigns (`JobAssigned`), which github.com does without offering the job first, and the capacity it sends is the jobs it has plus what its runners and memory have room for, not its idle runners.'
-time: 2026-12-27T05:00:00.000000+00:00

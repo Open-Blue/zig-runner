@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'In the systemd journal, the output of steps is now at the level `debug` and the runner''s own lines at `info`: `journalctl -p info` shows the runner''s alone, and journald''s rate limit counts the two apart. Every console line of a step''s output has its `[job N step M …]` prefix, a long one in pieces of 8 KiB, and a job or step name with a line break in it no longer splits the runner''s own line.'
-time: 2026-12-27T11:00:00.000000+00:00
