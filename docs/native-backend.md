@@ -484,6 +484,10 @@ symlink). Both kinds mix freely.
   digest and size, kept content-addressed; layers applied into one flattened directory under the
   manifest's digest. Layers download in parallel while earlier ones unpack: up to 8 at once,
   as many as the gate's `fetchConcurrency` allows for the layers and cores (3 with no gate).
+- `oci/landing.zig`: a layer unpacks while it still downloads, so an image of one large layer (the
+  default image) does not wait for its last byte first. What is unpacked then is not checked yet:
+  the image gets its name, and so can run, only once every blob is whole with its digest right.
+  A download that fails or comes wrong is the error the job sees, not what its bytes unpacked to.
 - **Tags**: a tag's resolution is reused for `RUNNER_IMAGE_TAG_TTL` seconds (300), then checked with
   one `HEAD` of the manifest (Docker Hub does not count it). A digest-pinned image in the store
   needs no request when an anonymous pull resolved it; one pulled with credentials is recorded as

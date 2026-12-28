@@ -112,6 +112,7 @@ comptime {
     _ = @import("native/nft.zig");
     _ = @import("native/key_diff.zig");
     _ = @import("native/oci/layer.zig");
+    _ = @import("native/oci/landing.zig");
     _ = @import("native/oci/zstd.zig");
     _ = @import("c_alloc.zig");
     _ = @import("tsan_mremap.zig");

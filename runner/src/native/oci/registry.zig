@@ -19,6 +19,7 @@ const net_client = @import("../../net_client.zig");
 const Allocator = std.mem.Allocator;
 const ratelimit = @import("../../github/ratelimit.zig");
 const Sha256 = @import("../../sha256.zig").Sha256;
+const Landing = @import("landing.zig");
 const disk = @import("../disk.zig");
 
 /// An image reference, normalized as Docker does: `ubuntu:24.04` is
@@ -274,11 +275,15 @@ pub const Client = struct {
     }
 
     /// A blob into `file`, checked against its digest and size as it arrives.
-    pub fn blob(c: *Client, digest: []const u8, size: u64, file: std.Io.File) !void {
+    pub fn blob(c: *Client, digest: []const u8, size: u64, file: std.Io.File, landing: ?*Landing) !void {
         const url = try std.fmt.allocPrint(c.arena, "{s}://{s}/v2/{s}/blobs/{s}", .{
             c.ref.scheme(), c.ref.host, c.ref.repository, digest,
         });
-        var body: Body = .{ .file = .{ .file = file, .limit = size } };
+        var body: Body = .{ .file = .{
+            .file = file,
+            .limit = size,
+            .landing = if (landing) |l| .{ .to = l, .io = c.io } else null,
+        } };
         _ = try c.get(url, "*/*", &body);
         var sum: [32]u8 = undefined;
         body.file.hash.final(&sum);
@@ -1031,6 +1036,8 @@ pub const Body = union(enum) {
         /// Data waiting for its write (`write_batch`), allocated by `take` and freed by it.
         pending: []u8 = &.{},
         pending_len: usize = 0,
+        /// Told of each write, for a reader of the file while it grows.
+        landing: ?struct { to: *Landing, io: std.Io } = null,
     },
 
     /// The data of a file body that waits for its write, written.
@@ -1041,6 +1048,7 @@ pub const Body = union(enum) {
         try writeAll(f.file, f.pending[0..f.pending_len]);
         // Into the store: its floor is looked at every so often (`disk.grew`).
         disk.grew(f.pending_len);
+        if (f.landing) |l| l.to.add(l.io, f.pending_len);
         f.pending_len = 0;
     }
 

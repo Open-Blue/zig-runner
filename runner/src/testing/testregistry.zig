@@ -35,6 +35,8 @@ pub const Route = struct {
     redirect: bool = false,
     /// Only this many bytes of the body are sent, whole length declared, and the connection closed.
     cut_at: ?usize = null,
+    /// The body's first `after` bytes are sent, and the rest once `go` is set.
+    hold: ?struct { after: usize, go: *std.atomic.Value(bool) } = null,
 };
 
 pub const Server = struct {
@@ -208,6 +210,15 @@ fn answer(s: *Server, conn: Io.net.Stream) bool {
             if (rt.cut_at) |n| {
                 out.print("HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ rt.content_type, rt.body.len }) catch return false;
                 out.writeAll(rt.body[0..n]) catch return false;
+                out.flush() catch return false;
+                return false;
+            }
+            if (rt.hold) |h| {
+                out.print("HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ rt.content_type, rt.body.len }) catch return false;
+                out.writeAll(rt.body[0..h.after]) catch return false;
+                out.flush() catch return false;
+                while (!h.go.load(.acquire)) std.Thread.yield() catch {};
+                out.writeAll(rt.body[h.after..]) catch return false;
                 out.flush() catch return false;
                 return false;
             }
@@ -1392,7 +1403,7 @@ test "native oci blob: a declared size of 0 allows no body, and a download cut o
     // A blob that says it is 0 bytes and has a body: refused, and nothing written.
     const zero = try tmp.dir.createFile(io, "zero", .{});
     defer zero.close(io);
-    if (c.blob(small_digest, 0, zero)) |_| return error.TestExpectedError else |e| {
+    if (c.blob(small_digest, 0, zero, null)) |_| return error.TestExpectedError else |e| {
         try testing.expect(e == error.BodyTooLarge or e == error.ResponseTooLarge);
     }
     try testing.expectEqual(@as(u64, 0), (try zero.stat(io)).size);
@@ -1401,8 +1412,131 @@ test "native oci blob: a declared size of 0 allows no body, and a download cut o
     // after the error (the file holds only what was written before, here nothing).
     const cut = try tmp.dir.createFile(io, "cut", .{});
     defer cut.close(io);
-    if (c.blob(big_digest, big.len, cut)) |_| return error.TestExpectedError else |_| {}
+    if (c.blob(big_digest, big.len, cut, null)) |_| return error.TestExpectedError else |_| {}
     try testing.expectEqual(@as(u64, 0), (try cut.stat(io)).size);
+}
+
+/// An image of one layer: a small file, then one of 4 MB. The route of its blob, last of `routes`.
+fn bigLayerImage(arena: Allocator) !struct { routes: []Route, blob: *Route } {
+    var t: layer.TestTar = .{ .a = arena };
+    try t.add(.{ .path = "first", .body = "early\n" });
+    const big = try arena.alloc(u8, 4 << 20);
+    for (big, 0..) |*b, i| b.* = @truncate(i *% 31 +% (i >> 8));
+    try t.add(.{ .path = "big", .body = big });
+    const bytes = try t.finish();
+    const img = try testImage(arena, "test/big", "1", &.{bytes}, "\"A=1\"", false);
+    const routes = try arena.dupe(Route, img.routes);
+    for (routes) |*rt| if (rt.body.len == bytes.len) return .{ .routes = routes, .blob = rt };
+    return error.TestUnexpectedResult;
+}
+
+test "native oci pull: a layer unpacks while it is still arriving, and is an image only once it is whole" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const store: Store = .{ .root = try tmp.dir.realPathFileAlloc(io, ".", arena) };
+    const img = try bigLayerImage(arena);
+    var go: std.atomic.Value(bool) = .init(false);
+    img.blob.hold = .{ .after = 3 << 20, .go = &go };
+    var server: Server = .{ .routes = img.routes };
+    try server.start();
+    defer server.stop();
+    // Before `stop`, which waits for the answer being held.
+    defer go.store(true, .release);
+
+    const Task = struct {
+        store: Store,
+        ref: []const u8,
+        got: anyerror!void = error.TestUnexpectedResult,
+        fn run(t: *@This()) void {
+            var ta: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer ta.deinit();
+            var why: []const u8 = "";
+            t.got = if (pullTag(ta.allocator(), t.store, t.ref, 0, &why)) |_| {} else |e| e;
+        }
+    };
+    var t: Task = .{ .store = store, .ref = try server.image(arena, "test/big:1") };
+    var task = try io.concurrent(Task.run, .{&t});
+    defer task.await(io);
+    // The rest of the blob is not sent before the first file is there, so it came from a part.
+    var waited_ms: u32 = 0;
+    const early = while (waited_ms < 30_000) : (waited_ms += 5) {
+        if (try unpacked(arena, tmp.dir, "first")) |at| break at;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.TestUnexpectedResult;
+    // It has no name an image is found by yet.
+    try testing.expect(std.mem.indexOf(u8, early, "/.tmp-") != null);
+    go.store(true, .release);
+    task.await(io);
+    try t.got;
+    const whole = (try unpacked(arena, tmp.dir, "big")).?;
+    try testing.expect(std.mem.indexOf(u8, whole, "/.tmp-") == null);
+}
+
+/// The path of an unpacked image's `name` in the store, whether the image is whole yet or not.
+fn unpacked(arena: Allocator, dir: std.Io.Dir, name: []const u8) !?[]const u8 {
+    const io = testing.io;
+    var images = dir.openDir(io, "oci/images", .{ .iterate = true }) catch return null;
+    defer images.close(io);
+    var it = images.iterate();
+    while (try it.next(io)) |e| {
+        const at = try std.fmt.allocPrint(arena, "oci/images/{s}/rootfs/{s}", .{ e.name, name });
+        if (dir.access(io, at, .{})) |_| return at else |_| {}
+    }
+    return null;
+}
+
+test "native oci pull: a layer that came wrong or not to its end is no image, though it had begun to unpack" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = testing.io;
+    for ([_]enum { other_bytes, cut }{ .other_bytes, .cut }) |how| {
+        errdefer std.debug.print("ERROR with the layer {t}\n", .{how});
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const store: Store = .{ .root = try tmp.dir.realPathFileAlloc(io, ".", arena) };
+        const routes = switch (how) {
+            // The gzip header's time is another: the same tar, so its diff id is right, and only
+            // the blob's own digest tells.
+            .other_bytes => routes: {
+                const img = try testImage(arena, "test/big", "1", &.{&layer.test_gzip}, "\"A=1\"", false);
+                const routes = try arena.dupe(Route, img.routes);
+                for (routes) |*rt| if (std.mem.eql(u8, rt.body, &layer.test_gzip)) {
+                    const other = try arena.dupe(u8, rt.body);
+                    other[4] ^= 1;
+                    rt.body = other;
+                };
+                break :routes routes;
+            },
+            .cut => routes: {
+                const img = try bigLayerImage(arena);
+                img.blob.cut_at = 3 << 20;
+                break :routes img.routes;
+            },
+        };
+        var server: Server = .{ .routes = routes };
+        try server.start();
+        defer server.stop();
+        var why: []const u8 = "";
+        if (pullTag(arena, store, try server.image(arena, "test/big:1"), 0, &why)) |_| return error.TestExpectedError else |e| switch (how) {
+            .other_bytes => try testing.expectEqual(error.DigestMismatch, e),
+            // What the download said, not what its missing end did to the archive.
+            .cut => try testing.expect(e != error.ReadFailed and e != error.UnexpectedEndOfStream and e != error.DiffIdMismatch),
+        }
+        for ([_][]const u8{ "oci/images", "oci/blobs/sha256" }) |d| {
+            var left = tmp.dir.openDir(io, d, .{ .iterate = true }) catch continue;
+            defer left.close(io);
+            var it = left.iterate();
+            while (try it.next(io)) |e| if (!std.mem.endsWith(u8, e.name, ".lock")) {
+                std.debug.print("ERROR left behind: {s}/{s}\n", .{ d, e.name });
+                return error.TestUnexpectedResult;
+            };
+        }
+    }
 }
 
 test "native oci pull: a kept-alive connection the registry closed is replaced; a registry that never answers fails, after a bounded number of tries" {
