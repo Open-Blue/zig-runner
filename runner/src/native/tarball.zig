@@ -184,14 +184,28 @@ fn shellQuote(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeByte('\'');
 }
 
+pub const Owner = struct { uid: u32, gid: u32 };
+
+/// The end of a script that root ran to fetch an action into `mount`: the tree is the step user's,
+/// as on GitHub, where the runner's own user fetches it. An action may change its own files
+/// (setup-dotnet makes its installer executable). In the fetch's own layer: a later chown would
+/// copy every file up into another. Links are not followed out of the tree.
+pub fn handOver(w: *std.Io.Writer, mount: []const u8, uid: u32, gid: u32) !void {
+    if (uid == 0 and gid == 0) return;
+    try w.print("chown -hR {d}:{d} ", .{ uid, gid });
+    try shellQuote(w, mount);
+    try w.writeByte('\n');
+}
+
 /// What came of `fetchInto`: the commit the archive holds, or why it could not be had.
 pub const Fetched = union(enum) { sha: []const u8, failed: []const u8 };
 
 /// Downloads `src`, then extracts it into `mount` in a new layer of the job (which the caller keys
-/// or keeps), as the user `uid`:`gid`. The commit is `expect` when the caller knows it, else the one GitHub's pax header
+/// or keeps), as the user `uid`:`gid`, and gives the tree to `owner` when there is one (an action's,
+/// extracted by root where the step user cannot make a directory). The commit is `expect` when the caller knows it, else the one GitHub's pax header
 /// records. Never fails the job by itself: a download or an extraction that fails is `.failed`
 /// with why, for the step to say.
-pub fn fetchInto(b: *Backend, mount: []const u8, src: Source, expect: ?[]const u8, uid: u32, gid: u32) !Fetched {
+pub fn fetchInto(b: *Backend, mount: []const u8, src: Source, expect: ?[]const u8, uid: u32, gid: u32, owner: ?Owner) !Fetched {
     const arena = b.arena;
     b.preflights += 1;
     const dir = try std.fmt.allocPrint(arena, "{s}/source-{d}", .{ b.dir, b.preflights });
@@ -210,7 +224,10 @@ pub fn fetchInto(b: *Backend, mount: []const u8, src: Source, expect: ?[]const u
     if (try commitMismatch(arena, expect, archived)) |msg| return .{ .failed = msg };
     const sha: []const u8 = archived orelse expect orelse "";
 
-    const script = try extractScript(arena, mount);
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    try aw.writer.writeAll(try extractScript(arena, mount));
+    if (owner) |o| try handOver(&aw.writer, mount, o.uid, o.gid);
+    const script = aw.written();
     const saved = b.binds;
     b.binds = try std.mem.concat(arena, sandbox.Spec.Bind, &.{ saved, &.{.{
         .host = dir,
@@ -1147,6 +1164,34 @@ test "a remote action fetched in an image with no git: its archive extracted, th
     try std.testing.expect(!srv.cdn_saw_auth.load(.acquire));
 }
 
+test "root runner: an action from its archive, in an image with no git, is the step user's to change" {
+    try Backend.requireRoot();
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try Backend.testConfig(arena, &tmp);
+    const ar = try testArchiveOf(arena, &tmp, "printf 'runs:\\n  using: composite\\n  steps:\\n    - shell: bash\\n" ++
+        "      run: cd $GITHUB_ACTION_PATH; echo not-mine=$(find . ! -user $(id -u) | wc -l); chmod 700 data.txt && echo changed-by-$(id -u)\\n' " ++
+        "> action.yml; echo marker > data.txt");
+    try Backend.runnerRootfs(arena, ar.root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "nogit.sh", .data = "#!/bin/sh\necho \"sh: 1: git: not found\" >&2\nexit 127\n", .flags = .{ .permissions = .fromMode(0o755) } });
+    cfg.binds = try std.mem.concat(arena, sandbox.Spec.Bind, &.{ cfg.binds, &.{.{
+        .host = try std.fmt.allocPrint(arena, "{s}/nogit.sh", .{ar.root}),
+        .at = "/usr/bin/git",
+    }} });
+    var srv: TestServer = .{ .archive_path = "/o/act/archive/v1.tar.gz", .body = ar.tgz };
+    try srv.start();
+    defer srv.stop();
+    var job = testJob(&.{usesStep("act", "o", "act", "v1", &.{})});
+    job.github.server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.port});
+    const r = try Backend.runNativeJob(arena, cfg, job, .runner);
+    try expectSucceeded(r.res, r.text, 1);
+    try Backend.expectLines(r.text, &.{ "not-mine=0", "changed-by-1001" });
+}
+
 test "an action on a host the workflow names is not downloaded by the runner in an image with no git; the instance's own server still is" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -1395,7 +1440,7 @@ test "fetch retry: a tarball whose unpacking fails leaves no layer behind, so a 
     defer b.deinit();
     const src = try actionSource(arena, try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.port}), "o/act", "v1");
     const before = b.layers.items.len;
-    const got = try fetchInto(&b, "/github/_actions/o/act/v1", src, null, 0, 0);
+    const got = try fetchInto(&b, "/github/_actions/o/act/v1", src, null, 0, 0, null);
     try std.testing.expect(got == .failed);
     try std.testing.expect(std.mem.startsWith(u8, got.failed, "could not unpack "));
     try std.testing.expectEqual(before, b.layers.items.len);

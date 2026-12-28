@@ -1072,7 +1072,8 @@ makes the directories it creates 0755.
 
 **The action loader** (`native/actions.zig`). `preload` fetches every remote action of the job
 (composite actions' nested ones too) by git in the job's image, before "Set up job", into the job's
-layers at `/github/_actions/<owner>/<repo>/<ref>`, keyed by repository and resolved commit. A fetch
+layers at `/github/_actions/<owner>/<repo>/<ref>`, keyed by repository, resolved commit and step
+user, whose files they are, as on GitHub: an action may change its own. A fetch
 that fails on the network is retried (`steps/fetch_retry.zig`: up to 5 attempts, 4-32 s apart with
 jitter, within a 180 s budget per job; never a 404, refused credentials or a cut past 64 MiB), each
 retry a `##[warning]` in the log. git ends a transfer under 1 KB/s for 30 s. The built-in checkout

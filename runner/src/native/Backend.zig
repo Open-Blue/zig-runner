@@ -2396,6 +2396,60 @@ fn ownedBy(arena: Allocator, uid: u32, gid: u32, tool_dir: []const u8, container
     return std.fmt.allocPrint(arena, " && chown -R {d}:{d} {s}{s}", .{ uid, gid, work, tool });
 }
 
+/// GitHub's `ImageOS` for the job's image, from its own os-release: `ubuntu24` for Ubuntu 24.04.
+/// Actions pick a build for the system with it (erlef/setup-beam fails without it). Null for any
+/// other system, which GitHub has no name for, and for an image that does not say.
+fn imageOs(arena: Allocator, rootfs: []const u8) !?[]const u8 {
+    const text = for ([_][]const u8{ "/etc/os-release", "/usr/lib/os-release" }) |path| {
+        switch (try sandbox.readFollowingIn(arena, rootfs, path, 64 << 10)) {
+            .text => |t| break t,
+            else => {},
+        }
+    } else return null;
+    var ubuntu = false;
+    var major: []const u8 = "";
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    while (lines.next()) |line| {
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const value = std.mem.trim(u8, line[eq + 1 ..], "\"' \t");
+        if (std.mem.eql(u8, line[0..eq], "ID")) ubuntu = std.mem.eql(u8, value, "ubuntu");
+        if (std.mem.eql(u8, line[0..eq], "VERSION_ID"))
+            major = value[0 .. std.mem.indexOfScalar(u8, value, '.') orelse value.len];
+    }
+    if (!ubuntu or major.len == 0) return null;
+    for (major) |c| if (!std.ascii.isDigit(c)) return null;
+    return try std.fmt.allocPrint(arena, "ubuntu{s}", .{major});
+}
+
+test "ImageOS: Ubuntu's release as GitHub names it, nothing for another system or an image that does not say" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "etc");
+    try tmp.dir.createDirPath(io, "usr/lib");
+    try std.testing.expectEqual(null, try imageOs(arena, root));
+    // As Ubuntu has it: the file under /usr/lib, and a relative link to it in /etc.
+    try tmp.dir.writeFile(io, .{ .sub_path = "usr/lib/os-release", .data = "PRETTY_NAME=\"Ubuntu 24.04.3 LTS\"\nVERSION_ID=\"24.04\"\nID=ubuntu\nID_LIKE=debian\n" });
+    try std.testing.expectEqualStrings("ubuntu24", (try imageOs(arena, root)).?);
+    try tmp.dir.symLink(io, "../usr/lib/os-release", "etc/os-release", .{});
+    try std.testing.expectEqualStrings("ubuntu24", (try imageOs(arena, root)).?);
+    for ([_][]const u8{
+        "ID=debian\nVERSION_ID=\"13\"\n",
+        "ID=linuxmint\nID_LIKE=ubuntu\nVERSION_ID=\"22.1\"\n",
+        "ID=ubuntu\n",
+        "ID=ubuntu\nVERSION_ID=\"\"\n",
+        "ID=ubuntu\nVERSION_ID=devel\n",
+        "",
+    }) |text| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "usr/lib/os-release", .data = text });
+        try std.testing.expectEqual(null, try imageOs(arena, root));
+    }
+}
+
 /// The base's environment, user and working directory (`base`): the image's, the provisioning's
 /// and workspace's, GitHub's defaults and the job's `env:`, in that order. What carries a secret
 /// is a plain variable here, as it is in the step's process: it is in no key or record (only
@@ -2436,6 +2490,8 @@ fn baseEnv(b: *Backend, ev: *Evaluator, plan: anytype) !void {
     try b.put(job_steps.mark_env, plan.mark);
     for (b.cache_plan.env.items) |e| try b.put(e.name, e.value);
     for (try ev.defaultEnv()) |e| try b.put(e.name, e.value);
+    // Not in a `container:` job, which on GitHub does not see the machine's own variables either.
+    if (ev.job.container == null) if (try imageOs(b.arena, b.rootfs)) |v| try b.put("ImageOS", v);
     for (try ev.withoutReapplied(ev.job_env.items)) |e| try b.put(e.name, e.value);
     // Last, and set even when no tree was found, so a workflow's own value never stands in for
     // the runner's. Part of every step's key: see `checkToolTrees`.
@@ -3956,7 +4012,7 @@ fn fetchCheckoutTarball(b: *Backend, x: *Exec, co: job_mod.Checkout, f_in: job_s
     }
     var retry = x.fetchRetry("repository", num, b.fetch_backoff_ms);
     retry.at.budget = &b.fetch_budget;
-    while (true) switch (try tarball.fetchInto(b, f.mount, src, if (checkout.isSha(f.want)) f.want else null, b.uid, b.gid)) {
+    while (true) switch (try tarball.fetchInto(b, f.mount, src, if (checkout.isSha(f.want)) f.want else null, b.uid, b.gid, null)) {
         .sha => {
             if (claim.key) |k| try b.publishTop(k, .fetch, .{ .log = "", .fc = "" });
             f.result = .{ .dir = "native" };
@@ -8549,17 +8605,28 @@ pub fn requireRoot() !void {
 }
 
 /// What `set_up.provision_runner_script` gives the runner user (/tmp for all, /github and its home
-/// its own), and a sudo the job's root owns at /opt/sudo, as the provisioned image has (the
+/// its own), in the tests' rootfs under `root`.
+pub fn runnerRootfs(arena: Allocator, root: []const u8) !void {
+    const setup = try std.fmt.allocPrint(arena,
+        \\set -e
+        \\cd '{s}'
+        \\chmod 1777 rootfs/tmp
+        \\mkdir -p rootfs/github rootfs/home/runner
+        \\chown 1001:1001 rootfs/github rootfs/home/runner
+    , .{root});
+    const made = try std.process.run(arena, std.testing.io, .{ .argv = &.{ "sh", "-c", setup } });
+    try std.testing.expect(made.term == .exited and made.term.exited == 0);
+}
+
+/// `runnerRootfs`, and a sudo the job's root owns at /opt/sudo, as the provisioned image has (the
 /// host's, in the bound /usr, is owned by an id the job does not map), with its sudoers and PAM
 /// configuration, in the tests' rootfs under `root`.
 pub fn sudoRootfs(arena: Allocator, root: []const u8) !void {
+    try runnerRootfs(arena, root);
     const setup = try std.fmt.allocPrint(arena,
         \\set -e
         \\cd '{s}'
         \\mkdir -p rootfs/opt rootfs/run rootfs/var/lib rootfs/etc/sudoers.d
-        \\chmod 1777 rootfs/tmp
-        \\mkdir -p rootfs/github rootfs/home/runner
-        \\chown 1001:1001 rootfs/github rootfs/home/runner
         \\cp /usr/bin/sudo rootfs/opt/sudo && chmod 4755 rootfs/opt/sudo
         \\mkdir -p rootfs/opt/sudo-plugins
         \\cp /usr/libexec/sudo/sudoers.so rootfs/opt/sudo-plugins/
@@ -9789,6 +9856,7 @@ fn testImageLayersWith(arena: Allocator, etc_files: bool) ![]const []const u8 {
         if (etc_files or std.mem.eql(u8, f, "etc/ld.so.cache")) try t.add(.{ .path = f });
     }
     try t.add(.{ .path = "etc/marker", .body = "from the image\n" });
+    try t.add(.{ .path = "etc/os-release", .body = "ID=ubuntu\nVERSION_ID=\"24.04\"\n" });
     try t.add(.{ .path = "etc/gone", .body = "x" });
     var t2: oci_layer.TestTar = .{ .a = arena };
     try t2.add(.{ .path = "etc/.wh.gone" });
@@ -9934,7 +10002,7 @@ test "a container job's options on the native backend: --user and --env, the res
     const as_root = std.os.linux.geteuid() == 0;
     const user = if (as_root) "app" else "root";
     var job = testJob(&.{testStep("echo uid=$(id -u) gid=$(id -g); echo A=$A BOTH=$BOTH; " ++
-        "echo SPACED=$SPACED; echo home-is[$HOME]; pwd; touch /__w/_temp/mine && echo wrote")});
+        "echo SPACED=$SPACED; echo home-is[$HOME]; echo os-is[$ImageOS]; pwd; touch /__w/_temp/mine && echo wrote")});
     job.container = .{
         .name = "",
         .image = .{ .lit = try server.image(arena, "test/opts:1") },
@@ -9962,6 +10030,8 @@ test "a container job's options on the native backend: --user and --env, the res
         // The container's `env:` is after the options on `docker create`: it wins.
         "A=1 BOTH=container",
         "SPACED=two words",
+        // Ubuntu by its os-release, but `ImageOS` is the machine's, which a container has not.
+        "os-is[]",
         "/__w/r/r",
         "wrote",
         try std.fmt.allocPrint(arena, "Container options: 3 `--env`, `--user` {s}; 4 understood " ++
