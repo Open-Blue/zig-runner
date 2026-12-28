@@ -155,7 +155,8 @@ grep -q ' /proc/sys/fs/binfmt_misc ' /proc/mounts || mount -t binfmt_misc binfmt
 mkdir -p /store/tmp /store/state /store/native
 export TMPDIR=/store/tmp
 export RUNNER_PREWARM="$SWEEP_PREWARM" RUNNER_COUNT="$SWEEP_RUNNERS"
-export RUNNER_TRUSTED_REFS=refs/heads/main,refs/heads/master RUNNER_TRUSTED_EVENTS="$SWEEP_EVENTS"
+# A target is pushed under its own default branch, whatever it is called (4.x).
+export RUNNER_TRUSTED_REFS="*" RUNNER_TRUSTED_EVENTS="$SWEEP_EVENTS"
 export RUNNER_LABELS="$SWEEP_LABELS" RUNNER_NATIVE_DOCKER_API=true
 export RUNNER_PLATFORM=gitea RUNNER_GITEA_URL="$FORGE_URL" RUNNER_GITEA_FETCH_INTERVAL=1
 export RUNNER_GITEA_REGISTRATION_TOKEN="$(</live/reg-token)"
@@ -182,6 +183,15 @@ IN
 		tail -n 30 "$out/runner.log" >&2
 		exit 1
 	}
+	# The first jobs would share the jobs' memory with the pre-warm's Zig seed build: on a 6 GB VM two
+	# Maven builds beside it sat at the total and never ended.
+	if [[ ${ZR_SWEEP_PREWARM:-false} == true ]]; then
+		for _ in $(seq 600); do
+			grep -aq '^pre-warm: native store ready' "$out/runner.log" && break
+			sleep 1
+		done
+		grep -a '^pre-warm: native store ready' "$out/runner.log" | cut -c1-200 || echo "compat-sweep: the pre-warm was not done in 600 s; starting beside it" >&2
+	fi
 	echo "compat-sweep: instance at $url, runner registered; results in $out"
 
 	printf 'target\tcommit\tworkflow\tjob\tlabels\tresult\n' >"$out/summary.tsv"
