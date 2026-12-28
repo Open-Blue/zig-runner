@@ -312,6 +312,34 @@ ICU 212 MB and 90 MB, `libncurses6` under 1 MB. The job's `/` went from 835 to 1
 native provisioning took 48 s, where it had taken 31-37 s; the image pinned in
 `steps/provisioned_pin.zig` is pulled instead ("The rootfs", above, has the times).
 
+**A browser's libraries.** `libgtk-3-0t64`, `libgbm1`, `libnss3` and `libasound2t64`, which a browser
+that a job downloads links: the sweep's alpine stopped as Cypress started, on `libglib-2.0.so.0`.
+With them Cypress 15.18.0 passes its own smoke test under `xvfb-run`. No browser is installed;
+GitHub's image has Chrome, Chromium, Edge and Firefox.
+
+**Small tools, and builds.** 25 packages of GitHub's list that workflows call without installing
+them (`set_up.provision_packages` has the names: autoconf, automake, libtool, ping, ip, 7z,
+shellcheck, sqlite3 and so on), CMake and Ninja, and Clang 18 beside GCC, which stays `cc`.
+
+**A JDK.** OpenJDK 17 from the Ubuntu archive, without its GUI libraries. 17 is GitHub's default on
+Ubuntu 24.04 (Temurin, there). A job in the default image has `JAVA_HOME` and `JAVA_HOME_17_X64`,
+as on GitHub, unless it sets its own. Maven runs on it. Other versions are `actions/setup-java`'s.
+
+What these four add, on amd64 (apt's own figures, 2026-12-28; 710 MB measured with `du` in all, and
+42 s to install in a container on zr-test3):
+
+| | Installed | Download |
+|---|---|---|
+| A browser's libraries | 108 MB | 26 MB |
+| Small tools | 52 MB | 14 MB |
+| CMake and Ninja | 50 MB | 14 MB |
+| Clang | 243 MB | 51 MB |
+| OpenJDK 17 | 273 MB | 120 MB |
+
+The image pulled ready made is 752 MB to download on amd64, where it was 472 MB. On zr-test3 (4 CPUs,
+6 GB, a slow shared disk) a release build pulls it in about 90 s, and installing the packages there
+took 78 s and 123 s.
+
 **Dev libraries.** Native addons and builds link against libraries whose headers GitHub's image
 has. The provisioning installs those the most common need, from the Ubuntu archive as the other
 packages are (the versions and installed sizes of 2026-12-19, Ubuntu 24.04, `--no-install-recommends`):
@@ -328,28 +356,23 @@ packages are (the versions and installed sizes of 2026-12-19, Ubuntu 24.04, `--n
 About 19 MB together (dpkg's `Installed-Size`); measured as #838's were, on zr-test2 (the pull test,
 twice each), the job's `/` went from 817 to 835 MB and the cold native provisioning took 31-37 s, as
 it did without them (36-37 s): the apt install's time is in its download and unpack of the rest. Left out: `libicu-dev` (on GitHub's list; 82 MB with
-`libicu74` and `icu-devtools`, four times all of these) and the rest of GitHub's (X11, GTK, the browsers' libraries),
+`libicu74` and `icu-devtools`, four times all of these) and the rest of GitHub's,
 which an operator adds with a rootfs of their own (`RUNNER_NATIVE_ROOTFS`, below).
 
-**No JDK.** Maven needs one, and GitHub's image has five (Temurin 8 to 25, 17 the default). Here
-`mvn` runs once a step has one, which `actions/setup-java` gives; a Maven workflow usually runs it
-first (the compatibility sweep's gson did, then failed on `mvn: command not found`). A JDK would
-cost as much again as all the tools together. Measured on zr-test2 (4 CPU, 6 GB, Ubuntu 26.04
-host), provisioning the default image from cold: natively (the pull test, `ZIG_RUNNER_TEST_PULL=1`;
-"Provisioned natively in", and `du -smx /` in the job), and in Docker (the container's writable
-layer):
+**What the first tools cost.** Measured on zr-test2 (4 CPU, 6 GB, Ubuntu 26.04 host), before the
+packages above, provisioning the default image from cold: natively (the pull test,
+`ZIG_RUNNER_TEST_PULL=1`; "Provisioned natively in", and `du -smx /` in the job), and in Docker (the
+container's writable layer):
 
 | | Native: time | Native: job's / | Docker: time | Docker: layer |
 |---|---|---|---|---|
 | apt packages only (before) | 27 s | 509 MB | 50-55 s | 464 MB |
 | with these tools | 35-37 s | 815 MB | 60-68 s | 769 MB |
-| and `openjdk-17-jdk-headless` | | | 74 s | 1035 MB |
 
 The tools add Node 137 MB (`node` itself 120), buildx 72, the Docker CLI 42, gh 40, Maven 11,
 Yarn 6. The provisioned rootfs is made once per store and script (`rootfs/<key>`, the script's
 hash in the key) and every job's layers stack on it, so a warm job pays none of this; a new script
-makes a new rootfs, and the old one goes with the images' cap ("Eviction"). An operator who wants a
-JDK in every job can provision their own rootfs (`RUNNER_NATIVE_ROOTFS`, below).
+makes a new rootfs, and the old one goes with the images' cap ("Eviction").
 
 #### Running it
 

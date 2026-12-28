@@ -1,0 +1,6 @@
+component: Jobs and steps
+kind: Added
+body: The default image has a JDK (17), Clang, CMake, Ninja, what Cypress and other downloaded browsers link, and 25 small tools such as `shellcheck` and `sqlite3`.
+time: 2026-12-28T08:27:03.912748-05:00
+custom:
+    PR: ""

@@ -48,28 +48,53 @@ const Allocator = std.mem.Allocator;
 /// The pre-warm logs a fingerprint of what got installed (`package_fingerprint_script`), so a
 /// seed is identifiable.
 const provision_packages = [_][]const u8{
-    "git",            "git-lfs",     "ca-certificates", "curl",              "wget",
-    "xz-utils",       "bzip2",       "zstd",            "zip",               "unzip",
-    "jq",             "sudo",        "gnupg",           "openssh-client",    "rsync",
-    "file",           "lsb-release", "tzdata",          "build-essential",   "pkg-config",
-    "python3",        "python3-pip", "python3-venv",    "python-is-python3", "postgresql-client",
+    "git",            "git-lfs",       "ca-certificates", "curl",              "wget",
+    "xz-utils",       "bzip2",         "zstd",            "zip",               "unzip",
+    "jq",             "sudo",          "gnupg",           "openssh-client",    "rsync",
+    "file",           "lsb-release",   "tzdata",          "build-essential",   "pkg-config",
+    "python3",        "python3-pip",   "python3-venv",    "python-is-python3", "postgresql-client",
     "netcat-openbsd", "procps",
     // In GitHub's image, though its list of apt packages does not name it (the base it is built
     // from has it). mendhak/docker-http-https-echo's tests.sh, green on ubuntu-latest, does its
     // arithmetic with it, and stopped at `bc: command not found` here (the compatibility sweep,
     // 2026-12-27).
-         "bc",
+           "bc",
     // The headers and libraries that native addons and builds most often link, as GitHub's image
     // has them: libpq (`pg_config`, node-postgres's `pg-native`), zlib (`libz.a`, GraalVM's
     // native-image), OpenSSL, libffi, libyaml and SQLite (Ruby's, Python's and Node's native
     // gems and modules). Sizes in docs/native-backend.md, "The default image's tools".
                  "libpq-dev",         "zlib1g-dev",
-    "libssl-dev",     "libffi-dev",  "libyaml-dev",     "libsqlite3-dev",
+    "libssl-dev",     "libffi-dev",    "libyaml-dev",     "libsqlite3-dev",
     // A display for browser tests (`xvfb-run`, which needs xauth), PowerShell's ICU, and what
     // MariaDB's client links. GitHub's image has each. Sizes in docs/native-backend.md too.
        "xvfb",
-    "xauth",          "libicu74",    "libncurses6",
+    "xauth",          "libicu74",      "libncurses6",
+    // What a browser that a job downloads links (Cypress's Electron, Playwright's and Puppeteer's
+    // Chromium): GitHub's image has these through the browsers it ships. No browser is here.
+        "libgtk-3-0t64",     "libgbm1",
+    "libnss3",        "libasound2t64",
+    // Small tools of GitHub's that workflows call without installing them.
+    "acl",             "autoconf",          "automake",
+    "bison",          "brotli",        "dnsutils",        "flex",              "iproute2",
+    "iputils-ping",   "libtool",       "lz4",             "m4",                "net-tools",
+    "p7zip-full",     "parallel",      "patchelf",        "pigz",              "shellcheck",
+    "sqlite3",        "sshpass",       "telnet",          "time",              "tree",
+    "yamllint",       "zsync",
+    // C and C++ builds beside GCC, and the JDK that is GitHub's default on Ubuntu 24.04
+    // (`java_home`). `cc` stays GCC.
+            "cmake",           "ninja-build",       "clang",
+    java_package,
 };
+
+/// The default image's JDK, and where Ubuntu's package puts it. A job there gets it as `JAVA_HOME`
+/// and `java_home_name`, GitHub's name for it (on Arm as well, by its image's list).
+const java_version = "17";
+const java_package = "openjdk-" ++ java_version ++ "-jdk-headless";
+pub const java_home = "/usr/lib/jvm/java-" ++ java_version ++ "-openjdk-" ++ switch (@import("builtin").cpu.arch) {
+    .aarch64 => "arm64",
+    else => "amd64",
+};
+pub const java_home_name = "JAVA_HOME_" ++ java_version ++ "_X64";
 
 /// The tools that GitHub's `ubuntu-latest` has and the Ubuntu archive has no current version of,
 /// at the versions its image lists (actions/runner-images, Ubuntu2404-Readme.md, 20261129.29.1).
@@ -79,9 +104,8 @@ const provision_packages = [_][]const u8{
 ///   With it `npm`, `npx` and `corepack` (`corepack enable pnpm` gives pnpm).
 /// - Yarn 1: the npm registry's tarball, against the registry's sha512 `integrity`. No native
 ///   code and no dependencies, so unpacked as npm would (`npm i -g`), without asking the registry.
-/// - Maven: archive.apache.org's tarball, its signature by a key in Maven's KEYS. It needs a JDK,
-///   which setup-java gives (GitHub's image has Temurin 17 as well; see docs/native-backend.md,
-///   "The default image's tools", for why this one has none).
+/// - Maven: archive.apache.org's tarball, its signature by a key in Maven's KEYS. It runs
+///   on the image's JDK (`java_home`), or on setup-java's.
 /// - The Docker CLI and buildx: download.docker.com's `docker-ce-cli` and `docker-buildx-plugin`
 ///   for noble, as Docker's apt repository lists them in Packages, whose hash is in the
 ///   InRelease signed by Docker's key (9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88). The

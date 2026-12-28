@@ -2453,6 +2453,34 @@ fn imageOs(arena: Allocator, rootfs: []const u8) !?[]const u8 {
     return try std.fmt.allocPrint(arena, "ubuntu{s}", .{major});
 }
 
+/// Whether the job's image has the default image's JDK: an operator's own rootfs may not.
+fn hasJava(arena: Allocator, rootfs: []const u8) !bool {
+    return try sandbox.readFollowingIn(arena, rootfs, set_up.java_home ++ "/release", 64 << 10) == .text;
+}
+
+test "JAVA_HOME: a job gets the image's JDK where there is one, and its own value wins" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    var steps = [_]job_mod.Step{testStep("echo \"java[$JAVA_HOME][$" ++ set_up.java_home_name ++ "]\"")};
+    var job = testJob(&steps);
+    const without = try runNativeJob(arena, cfg, job, .root);
+    try expectLines(without.text, &.{"java[][]"});
+
+    const dir = "rootfs" ++ set_up.java_home;
+    try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/release", .data = "JAVA_VERSION=\"17\"\n" });
+    const with = try runNativeJob(arena, cfg, job, .root);
+    try expectLines(with.text, &.{"java[" ++ set_up.java_home ++ "][" ++ set_up.java_home ++ "]"});
+    job.env = &.{.{ .name = "JAVA_HOME", .value = .{ .lit = "/mine" } }};
+    const own = try runNativeJob(arena, cfg, job, .root);
+    try expectLines(own.text, &.{"java[/mine][" ++ set_up.java_home ++ "]"});
+}
+
 test "ImageOS: Ubuntu's release as GitHub names it, nothing for another system or an image that does not say" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -2524,6 +2552,10 @@ fn baseEnv(b: *Backend, ev: *Evaluator, plan: anytype) !void {
     for (try ev.defaultEnv()) |e| try b.put(e.name, e.value);
     // Not in a `container:` job, which on GitHub does not see the machine's own variables either.
     if (ev.job.container == null) if (try imageOs(b.arena, b.rootfs)) |v| try b.put("ImageOS", v);
+    if (ev.job.container == null and b.envValue("JAVA_HOME") == null and try hasJava(b.arena, b.rootfs)) {
+        try b.put("JAVA_HOME", set_up.java_home);
+        try b.put(set_up.java_home_name, set_up.java_home);
+    }
     for (try ev.withoutReapplied(ev.job_env.items)) |e| try b.put(e.name, e.value);
     // Last, and set even when no tree was found, so a workflow's own value never stands in for
     // the runner's. Part of every step's key: see `checkToolTrees`.
@@ -10103,6 +10135,8 @@ fn testImageLayersWith(arena: Allocator, etc_files: bool) ![]const []const u8 {
     try t.add(.{ .path = "etc/marker", .body = "from the image\n" });
     try t.add(.{ .path = "etc/os-release", .body = "ID=ubuntu\nVERSION_ID=\"24.04\"\n" });
     try t.add(.{ .path = "etc/gone", .body = "x" });
+    // An image of the operator's or a workflow's choosing may have the default image's JDK too.
+    try t.add(.{ .path = set_up.java_home[1..] ++ "/release", .body = "JAVA_VERSION=\"17\"\n" });
     var t2: oci_layer.TestTar = .{ .a = arena };
     try t2.add(.{ .path = "etc/.wh.gone" });
     return arena.dupe([]const u8, &.{ try t.finish(), try t2.finish() });
@@ -10247,7 +10281,7 @@ test "a container job's options on the native backend: --user and --env, the res
     const as_root = std.os.linux.geteuid() == 0;
     const user = if (as_root) "app" else "root";
     var job = testJob(&.{testStep("echo uid=$(id -u) gid=$(id -g); echo A=$A BOTH=$BOTH; " ++
-        "echo SPACED=$SPACED; echo home-is[$HOME]; echo os-is[$ImageOS]; pwd; touch /__w/_temp/mine && echo wrote")});
+        "echo SPACED=$SPACED; echo home-is[$HOME]; echo os-is[$ImageOS]; echo java-is[$JAVA_HOME]; pwd; touch /__w/_temp/mine && echo wrote")});
     job.container = .{
         .name = "",
         .image = .{ .lit = try server.image(arena, "test/opts:1") },
@@ -10277,6 +10311,8 @@ test "a container job's options on the native backend: --user and --env, the res
         "SPACED=two words",
         // Ubuntu by its os-release, but `ImageOS` is the machine's, which a container has not.
         "os-is[]",
+        // Nor the machine's JAVA_HOME, though this image has a JDK where the default one does.
+        "java-is[]",
         "/__w/r/r",
         "wrote",
         try std.fmt.allocPrint(arena, "Container options: 3 `--env`, `--user` {s}; 4 understood " ++
@@ -12466,12 +12502,17 @@ fn defaultImageJob(ready: bool) !void {
     cfg.rootfs = "";
     cfg.binds = &.{};
     // What GitHub's ubuntu-latest has and jobs call without a setup action (`set_up.provisioned_tools`).
-    // Maven needs a JDK, which the image has none of (setup-java's): `mvn` is there and says so.
     var steps = [_]job_mod.Step{
         testStep("set -e; git --version; python3 --version; jq --version; " ++
             "grep PRETTY /etc/os-release; node --version; npm --version; npx --version; yarn --version; " ++
             "docker --version; docker buildx version; gh --version; " ++
-            "mvn -v 2>&1 | grep -q JAVA_HOME && echo \"mvn $(readlink /usr/bin/mvn)\"; " ++
+            "mvn -v; echo \"mvn $(readlink /usr/bin/mvn)\"; " ++
+            "\"$JAVA_HOME/bin/javac\" -version; echo \"java home: $JAVA_HOME_17_X64\"; " ++
+            "cmake --version; ninja --version; clang --version; cc --version; " ++
+            // One command of each small tool's package, all of them there or the step fails.
+            "for c in getfacl autoconf automake bison brotli dig flex ip ping libtoolize lz4 m4 ifconfig 7z parallel " ++
+            "patchelf pigz shellcheck sqlite3 sshpass telnet tree yamllint zsync /usr/bin/time; do " ++
+            "command -v $c >/dev/null || { echo \"no $c\"; exit 1; }; done; echo small-tools-\"there\"; " ++
             // The dev libraries native addons and builds link (`set_up.provision_packages`): libpq's
             // `pg_config` (node-postgres's `pg-native`), zlib's static `libz.a` (GraalVM's native-image).
             "pg_config --version; ls /usr/lib/$(uname -m)-linux-gnu/libz.a; " ++
@@ -12480,6 +12521,8 @@ fn defaultImageJob(ready: bool) !void {
             "echo \"bc: $(echo '6*7' | bc)\"; " ++
             // A display (Xvfb), and the library MariaDB's client links.
             "xvfb-run sh -c 'echo \"display: $DISPLAY\"'; ldconfig -p | grep -m1 -o 'libncurses.so.6 '; " ++
+            // What a downloaded browser links (Cypress's, Playwright's).
+            "echo \"browser libraries: $(ldconfig -p | grep -c -E '^[[:space:]]*(libgtk-3\\.so\\.0|libgbm\\.so\\.1|libnss3\\.so|libasound\\.so\\.2) ')\"; " ++
             "echo \"job root: $(du -smx / 2>/dev/null | cut -f1) MB\""),
         // `shell: pwsh`: one that passes, a failure of PowerShell's own, a program's (whatever its code,
         // PowerShell ends with 1 when it is given a command, as on GitHub), and a
@@ -12517,6 +12560,10 @@ fn defaultImageJob(ready: bool) !void {
         "bc: 42",                              "display: :",
         "libncurses.so.6",                     "pwsh " ++ tools.powershell,
         "from-pwsh has 18",                    "exit code 1.",
+        "browser libraries: 4",                "java home: " ++ set_up.java_home,
+        "javac 17.",                           "Java version: 17.",
+        "cmake version 3.",                    "clang version 18",
+        "cc (Ubuntu 13",                       "small-tools-there",
     }) |e| try std.testing.expect(std.mem.indexOf(u8, text, e) != null);
     try std.testing.expectEqual(!ready, std.mem.indexOf(u8, text, "Provisioned natively in") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "not-stopped") == null);
