@@ -1500,6 +1500,31 @@ test "a Docker action's own PID 1 hears a native cancel, as `docker stop` tells 
     try std.testing.expectEqual(job_steps.Outcome.success, r.res.steps[1].outcome);
 }
 
+test "a Docker action that ignores every signal is dead at the ladder's end, whatever it started" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try Backend.testConfig(arena, &tmp);
+    cfg.images = try testImage(arena, &tmp, "zr-test/tool:1",
+        \\{"config":{"Env":["PATH=/usr/bin:/bin"]}}
+    );
+    // It ends by itself if the kill fails, and the checks below then fail.
+    var s1 = dockerStep("zr-test/tool:1", &.{
+        .{ .name = "entrypoint", .value = .{ .lit = "sh" } },
+        .{ .name = "args", .value = .{ .lit = Backend.ownSleeps(arena, "-c \"trap '' INT TERM HUP; setsid sleep 613.87 & " ++
+            "sleep 0.2; for i in $(seq 1 300); do sleep 0.1; done; echo out''lived-the-ladder\"") } },
+    });
+    s1.name = "action";
+    const r = try Backend.runCancelled(arena, cfg, testJob(&.{s1}), .{ .when = "613.87", .grace_ms = 3_000 });
+    errdefer std.debug.print("took {d} ms:\n{s}\n", .{ r.took_ms, r.text });
+    try std.testing.expectEqual(job_steps.Outcome.cancelled, r.res.steps[0].outcome);
+    try Backend.expectLines(r.text, &.{"The step did not stop: killing it."});
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "outlived-the-ladder") == null);
+    try std.testing.expect(!Backend.processRuns("613.87"));
+}
+
 test "unsupported: a docker:// step needs its image in the native store, run as root" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();

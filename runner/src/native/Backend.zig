@@ -7768,7 +7768,7 @@ fn waitForProcess(number: []const u8) !void {
 /// namespace. The numbers are the tests' own. Exactly that command line, or `sleep` behind a path or a shebang's
 /// arguments (RHEL's single-binary coreutils shows `/usr/bin/coreutils --coreutils-prog-shebang=sleep
 /// /usr/bin/sleep 613.7`): a step's `sh -c` holds its script's text too.
-fn processRuns(number: []const u8) bool {
+pub fn processRuns(number: []const u8) bool {
     const io = std.testing.io;
     var name_buf: [64]u8 = undefined;
     var fixed_buf: [256]u8 = undefined;
