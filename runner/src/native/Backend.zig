@@ -17041,6 +17041,19 @@ const api_tools =
     \\
 ;
 
+/// The start of a step's python that talks to the API: `ask(METHOD, PATH, BODY)`, its answer's JSON.
+const api_client =
+    \\import http.client, json, os, socket, sys, time
+    \\class Conn(http.client.HTTPConnection):
+    \\    def connect(self): self.sock = socket.socket(socket.AF_UNIX); self.sock.connect("/var/run/docker.sock")
+    \\def ask(method, path, body=None):
+    \\    k = Conn("d"); k.request(method, "/v1.52" + path, json.dumps(body) if body else None, {"Content-Type": "application/json"} if body else {})
+    \\    r = k.getresponse(); text = r.read(); k.close()
+    \\    if r.status >= 400: sys.exit("%s %s: %s" % (method, path, text.decode()))
+    \\    return json.loads(text) if text else None
+    \\
+;
+
 test "native docker api: docker run's requests make a sandbox of the job's: its image, stdout and stderr apart, its exit code, no socket; one started in a step runs into the next, and goes with the job" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -17414,14 +17427,8 @@ test "native docker api: a container's health checks run in it as its user, agai
     const script = api_tools ++
         \\c -X POST 'http://localhost/v1.52/images/create?fromImage=zr-test/run&tag=1' >/dev/null
         \\cat > /tmp/health.py <<'EOF'
-        \\import http.client, json, os, socket, sys, time
-        \\class Conn(http.client.HTTPConnection):
-        \\    def connect(self): self.sock = socket.socket(socket.AF_UNIX); self.sock.connect("/var/run/docker.sock")
-        \\def ask(method, path, body=None):
-        \\    k = Conn("d"); k.request(method, "/v1.52" + path, json.dumps(body) if body else None, {"Content-Type": "application/json"} if body else {})
-        \\    r = k.getresponse(); text = r.read(); k.close()
-        \\    if r.status >= 400: sys.exit("%s %s: %s" % (method, path, text.decode()))
-        \\    return json.loads(text) if text else None
+        \\
+    ++ api_client ++
         \\def health(name): return ask("GET", "/containers/%s/json" % name)["State"]["Health"]
         \\def run(name, cmd, check, **more):
         \\    check = dict({"Interval": 100000000}, **check)
@@ -17482,6 +17489,86 @@ test "native docker api: a container's health checks run in it as its user, agai
         "bad ended: unhealthy",
     });
     try std.testing.expect(std.mem.indexOf(u8, got.text, "slow stdout: left-1") == null);
+}
+
+test "native docker api: a restart policy runs a container again, on its files, its volumes and its binds, until it succeeds, is stopped, or the job ends" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try apiRunConfig(arena, &tmp);
+    const first = api_tools ++
+        \\c -X POST 'http://localhost/v1.52/images/create?fromImage=zr-test/run&tag=1' >/dev/null
+        \\mkdir -p "$PWD/w"
+        \\cat > /tmp/again.py <<'EOF'
+        \\
+    ++ api_client ++
+        \\def run(name, cmd, policy, **host):
+        \\    ask("POST", "/containers/create?name=" + name, {"Image": "zr-test/run:1", "Cmd": ["sh", "-c", cmd], "Labels": {"of": "test"}, "HostConfig": dict({"RestartPolicy": policy}, **host)})
+        \\    ask("POST", "/containers/%s/start" % name)
+        \\def state(name): return ask("GET", "/containers/%s/json" % name)
+        \\def until(name, ok):
+        \\    while True:
+        \\        s = state(name)
+        \\        if ok(s): return s
+        \\        time.sleep(0.02)
+        \\def over(s): return s["State"]["Status"] == "exited"
+        \\def said(s): return "%s %s after %d" % (s["State"]["Status"], s["State"]["ExitCode"], s["RestartCount"])
+        \\count = "n=$(cat %s 2>/dev/null || echo 0); n=$((n+1)); echo $n > %s; echo own >> /own; echo out-$n-$(grep -c own /own); echo err-$n >&2; [ $n -ge 3 ] || exit 7"
+        \\run("third", count % ("/v/n", "/v/n"), {"Name": "on-failure"}, Binds=["kept:/v"])
+        \\print("third is", said(until("third", over)))
+        \\run("twice", "echo again; exit 5", {"Name": "on-failure", "MaximumRetryCount": 1})
+        \\print("twice is", said(until("twice", over)))
+        \\run("bound", count % ("/w/n", "/w/n"), {"Name": "on-failure"}, Binds=[os.getcwd() + "/w:/w"])
+        \\print("bound is", said(until("bound", over)))
+        \\# Up on its second run, where an exec and a stop find it.
+        \\run("served", "[ -e /was ] || { touch /was; exit 1; }; trap 'echo told; exit 0' TERM; touch /up; while :; do sleep 0.05; done", {"Name": "always"})
+        \\until("served", lambda s: s["RestartCount"] == 1 and not s["State"]["Restarting"])
+        \\e = ask("POST", "/containers/served/exec", {"Cmd": ["sh", "-c", "until [ -e /up ]; do sleep 0.02; done"], "AttachStdout": True})["Id"]
+        \\ask("POST", "/exec/%s/start" % e, {"Detach": True})
+        \\while ask("GET", "/exec/%s/json" % e)["Running"]: time.sleep(0.02)
+        \\print("exec in served:", ask("GET", "/exec/%s/json" % e)["ExitCode"])
+        \\ask("POST", "/containers/served/stop?t=60")
+        \\print("served is", said(state("served")))
+        \\# Failing on and on into the next step, and past it to the job's end.
+        \\run("loop", "echo round; exit 9", {"Name": "unless-stopped"})
+        \\print("loop goes on:", until("loop", lambda s: s["RestartCount"] >= 3)["State"]["Running"])
+        \\EOF
+        \\python3 /tmp/again.py
+        \\for n in third bound; do frames "/v1.52/containers/$n/logs?stdout=1&stderr=1" | sed "s/^/$n /"; done
+        \\frames '/v1.52/containers/twice/logs?stdout=1' | sort | uniq -c | sed 's/^ */twice /'
+        \\c "http://localhost/v1.52/events?since=0&until=$(date +%s.%N)" | python3 -c 'import json, sys
+        \\told = [(e["Action"], e["Actor"]["Attributes"]) for e in map(json.loads, sys.stdin)]
+        \\print("served told", *[w + at.get("exitCode", "") + at.get("signal", "") + ("+" if "restarting" in at else "") for w, at in told if at["name"] == "served" and at["of"] == "test"])'
+    ;
+    const second =
+        \\before=$(curl -sS --unix-socket /var/run/docker.sock http://d/v1.52/containers/loop/json | python3 -c 'import json, sys; print(json.load(sys.stdin)["RestartCount"])')
+        \\while [ "$(curl -sS --unix-socket /var/run/docker.sock http://d/v1.52/containers/loop/json | python3 -c 'import json, sys; print(json.load(sys.stdin)["RestartCount"])')" -le "$before" ]; do sleep 0.05; done
+        \\echo "and in the next step, $((40 + 2))"
+    ;
+    const got = try runNativeJob(arena, cfg, testJob(&.{ testStep(first), testStep(second) }), .root);
+    errdefer std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    try expectAll(got.text, &.{
+        "third is exited 0 after 2",
+        "third stdout: out-1-1",
+        "third stdout: out-2-2",
+        "third stdout: out-3-3",
+        "third stderr: err-1",
+        "third stderr: err-3",
+        "twice is exited 5 after 1",
+        "twice 2 stdout: again",
+        "exec in served: 0",
+        "served is exited 0 after 1",
+        "served told create start die1+ start kill15 die0 stop",
+        "loop goes on: True",
+        "and in the next step, 42",
+    });
+    // A kernel before 6.15 gives a bind to one run only, and the container says so.
+    if (std.mem.indexOf(u8, got.text, "bound is exited 0 after 2") != null) {
+        try expectAll(got.text, &.{ "bound stdout: out-3-3", "bound stderr: err-3" });
+    } else try expectAll(got.text, &.{ "bound is exited 125 after 1", "bound stderr: zig-runner: the container was not run again: it has bind mounts" });
 }
 
 test "native docker api: the docker CLI's docker run, -d, logs, ps, inspect, wait, kill, rm and pull, when the host has one" {

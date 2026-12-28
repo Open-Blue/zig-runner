@@ -267,9 +267,8 @@ pub const Runs = struct {
         _ = linux.unlink(fifo);
         if (linux.errno(linux.mknodat(linux.AT.FDCWD, fifo, linux.S.IFIFO | 0o600, 0)) != .SUCCESS)
             return "the container's stderr could not be made";
-        const rfd = linux.open(fifo, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
-        if (linux.errno(rfd) != .SUCCESS) return "the container's stderr could not be opened";
-        run.stderr_fd = std.math.cast(linux.fd_t, rfd) orelse return "the container's stderr could not be opened";
+        run.fifo = fifo;
+        run.stderr_fd = run.openStderr() orelse return "the container's stderr could not be opened";
         const stop_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
         if (linux.errno(stop_rc) != .SUCCESS) return "no eventfd for the container";
         run.stop_fd = std.math.cast(linux.fd_t, stop_rc) orelse return "no eventfd for the container";
@@ -313,16 +312,16 @@ pub const Runs = struct {
         // `-p 8080:8888`: the job's 8080 relayed to the container's 8888, for as long as it runs.
         if (table.relayedElsewhere(c)) |port|
             return try std.fmt.allocPrint(a, "driver failed programming external connectivity on endpoint {s}: " ++
-                "Bind for 0.0.0.0:{d} failed: port is already allocated", .{ c.name, port });
+                "Bind for 0.0.0.0:{d} failed: port is already allocated", .{ try table.nameOf(a, c), port });
         switch (try x.relayPorts(b, ra, cfg.ports)) {
             .none => {},
             .relay => |relay| run.relay = relay,
             .failed => |why| return try std.fmt.allocPrint(a, "driver failed programming external connectivity on " ++
-                "endpoint {s}: {s}", .{ c.name, why }),
+                "endpoint {s}: {s}", .{ try table.nameOf(a, c), why }),
         }
         // From here the run is the table's to know of: it runs, or it ends with why not.
         given = true;
-        table.started(c, .{ .ptr = run, .signalFn = Run.signal, .execFn = Run.execTarget }, null, realMs());
+        table.started(c, run.control(), null, realMs());
         const thread = std.Thread.spawn(.{ .stack_size = run_stack }, Run.main, .{run}) catch |e| {
             table.finish(c, 125, switch (e) {
                 error.OutOfMemory => "the container's thread could not start: out of memory",
@@ -355,8 +354,9 @@ const run_stack = 4 << 20;
 /// The stack of a container's health checks' thread: an exec's start, as a connection's.
 const check_stack = 1 << 20;
 
-/// One run of a container: its sandbox's spec, what stops it, and its stderr. Held by its thread
-/// and by `start` until the helper has begun (`refs`); the last to let go frees it.
+/// A container from its start until it is over, run again as often as its restart policy has it:
+/// its sandbox's spec, what stops it, and its stderr. Held by its thread and by `start` until the
+/// helper has begun (`refs`); the last to let go frees it.
 const Run = struct {
     runs: *Runs,
     table: *docker_containers.Table,
@@ -368,12 +368,15 @@ const Run = struct {
     self_exe: []const u8 = "",
     upper: []const u8 = "",
     running: sandbox.Running = .{},
+    /// The FIFO its stderr comes through, and the runner's end of it.
+    fifo: [:0]const u8 = "",
     stderr_fd: linux.fd_t = -1,
     /// Its binds' mounts for this start (`treeBinds`): the helper opens them, and moves them into
     /// place.
     mounts: []linux.fd_t = &.{},
     /// Readable once the helper is gone: the stderr reader takes what is left and ends.
     stop_fd: linux.fd_t = -1,
+    /// Its first process has ended once.
     done: std.atomic.Value(bool) = .init(false),
     refs: std.atomic.Value(u32) = .init(2),
     /// `-p` under another number (`Runs.relayPorts`): stopped when the container ends.
@@ -449,16 +452,55 @@ const Run = struct {
         };
     }
 
+    fn control(r: *Run) docker_containers.Control {
+        return .{ .ptr = r, .signalFn = signal, .execFn = execTarget };
+    }
+
+    fn openStderr(r: *const Run) ?linux.fd_t {
+        const rc = linux.open(r.fifo, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
+        return if (linux.errno(rc) == .SUCCESS) std.math.cast(linux.fd_t, rc) else null;
+    }
+
     fn main(r: *Run) void {
-        const io = r.runs.io;
+        const t = r.table;
+        const c = r.c;
+        while (true) {
+            var arena: std.heap.ArenaAllocator = .init(r.runs.gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const ended = r.once(a);
+            var failure = ended.failure;
+            // Only what the container itself came to: a sandbox that failed would fail again.
+            if (failure.len == 0 and !ended.killed) if (t.again(c, ended.code, realMs())) |ms| {
+                if (t.pause(c, ms)) if (r.renew(a) catch |e| @errorName(e)) |why| {
+                    failure = why;
+                    t.output(c, .stderr, std.fmt.allocPrint(a, "zig-runner: the container was not run again: {s}\n", .{why}) catch
+                        "zig-runner: the container was not run again\n");
+                } else if (t.resumed(c, r.control(), realMs())) continue;
+            };
+            // Before it is seen to have ended, so a container started next may publish the port.
+            r.stopRelay();
+            // A sandbox that failed is Docker's 125, as a daemon's own failure to run one is.
+            t.finish(c, if (failure.len > 0) 125 else ended.code, failure, realMs());
+            break;
+        }
+        r.drop();
+        // Last: the run's own things are let go first; once it is not counted, the job's end may
+        // free the table.
+        t.runEnded();
+    }
+
+    /// Its first process run to its end, with its output and its health checks. A failure is the
+    /// sandbox's, but not of one that was killed.
+    fn once(r: *Run, a: Allocator) sandbox.Ended {
         const t = r.table;
         const c = r.c;
         const reader: ?std.Thread = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, readStderr, .{r}) catch null;
-        const checker: ?std.Thread = if (r.table.healthWait(c, 0) == null) null else std.Thread.spawn(.{ .stack_size = check_stack }, checkHealth, .{r}) catch |e| blk: {
+        const checker: ?std.Thread = if (t.healthWait(c, 0) == null) null else std.Thread.spawn(.{ .stack_size = check_stack }, checkHealth, .{r}) catch |e| blk: {
             logfmt.warn("container_not_checked", "container={f} err={t}", .{ logfmt.q(&c.id), e });
             break :blk null;
         };
-        const ended = sandbox.run(r.arena.allocator(), io, r.argv_prefix, r.spec, &r.running, r.output()) catch |e|
+        var ended = sandbox.run(a, r.runs.io, r.argv_prefix, r.spec, &r.running, r.output()) catch |e|
             sandbox.Ended{ .code = 125, .failure = @errorName(e) };
         // The helper is gone, and with it every process of the container: no writer is left.
         const one: u64 = 1;
@@ -469,23 +511,42 @@ const Run = struct {
         }
         if (checker) |th| th.join();
         r.done.store(true, .release);
-        const failure = ended.failure;
-        if (failure.len > 0 and !ended.killed) {
-            const line = std.fmt.allocPrint(r.arena.allocator(), "zig-runner: the container's sandbox failed: {s}\n", .{failure}) catch
+        if (ended.killed) ended.failure = "";
+        if (ended.failure.len > 0) {
+            const line = std.fmt.allocPrint(a, "zig-runner: the container's sandbox failed: {s}\n", .{ended.failure}) catch
                 "zig-runner: the container's sandbox failed\n";
             t.output(c, .stderr, line);
         }
-        if (ended.code != 0 and !ended.killed and failure.len == 0) if (t.portNote(r.arena.allocator(), c) catch null) |note|
+        if (ended.code != 0 and !ended.killed and ended.failure.len == 0) if (t.portNote(a, c) catch null) |note|
             t.output(c, .stderr, note);
-        // Before it is seen to have ended, so a container started next may publish the port.
-        r.stopRelay();
-        // A sandbox that failed is Docker's 125, as a daemon's own failure to run one is.
-        const code: i32 = if (failure.len > 0 and !ended.killed) 125 else ended.code;
-        t.finish(c, code, if (ended.killed) "" else failure, realMs());
-        r.drop();
-        // Last: the run's own things are let go first; once it is not counted, the job's end may
-        // free the table.
-        t.runEnded();
+        return ended;
+    }
+
+    /// What one run used up made anew for the next: its stderr's reading end, its stop, and its
+    /// binds' mounts, each in the descriptor it had, which its spec names. Why it cannot be, else null.
+    fn renew(r: *Run, a: Allocator) !?[]const u8 {
+        var drained: u64 = 0;
+        _ = linux.read(r.stop_fd, std.mem.asBytes(&drained).ptr, @sizeOf(u64));
+        // Opened again: this end tells of the last run's writers, who are gone.
+        const err = r.openStderr() orelse return "its stderr could not be opened";
+        if (!replace(r.stderr_fd, err)) return "its stderr could not be opened";
+        const cfg = r.c.config;
+        for (cfg.trees, cfg.binds, r.mounts) |tree, bd, m| {
+            const got = try stepbind.again(a, tree, bd.src) orelse return "it has bind mounts, which this kernel gives a " ++
+                "container once (Linux 6.15 clones them for each run)";
+            switch (got) {
+                .tree => |x| if (!replace(m, x.mount)) return "its bind mount could not be held",
+                .refused => |why| return why.message,
+            }
+        }
+        return null;
+    }
+
+    /// `new` in `old`'s place, under its number.
+    fn replace(old: linux.fd_t, new: linux.fd_t) bool {
+        defer _ = linux.close(new);
+        // `EFD.CLOEXEC` is `O_CLOEXEC`'s value, as Linux defines it.
+        return linux.errno(linux.dup3(new, old, linux.EFD.CLOEXEC)) == .SUCCESS;
     }
 
     /// The container's health checks, one after another until its helper is gone (`stop_fd`).

@@ -87,6 +87,8 @@ ID, a network's ID or name, a volume's name), which does not.
 | `GET` | `/containers/{id}/logs` | `docker logs` | 2 |
 | `GET` | `/containers/{id}/json` | `docker inspect` | 2 |
 | `DELETE` | `/containers/{id}` | `docker rm` | 2 |
+| `POST` | `/containers/{id}/rename` | `docker rename`; `docker compose up` when a service changed | 4 |
+| `GET` | `/events` | `docker events` of containers; an attached `docker compose up` | 4 |
 | `POST` | `/grpc` | `docker buildx build` (BuildKit's API, upgraded to h2c) | 5 |
 | `POST` | `/session` | the CLI's session for a build (upgraded to h2c) | 5 |
 | `POST` | `/containers/{id}/exec` | `docker exec` in a container of the job's; buildx's two `buildctl` commands in its builder | 2, 5b |
@@ -199,7 +201,7 @@ gets:
 - the job's network namespace, and the job's cgroup (with its services).
 
 It has no Docker socket and none of the job's cache volumes: only the binds it asks for (below), and
-volumes of its own ([stage 4](#4-compose-networks-names-volumes-and-health-checks-done)).
+volumes of its own ([stage 4](#4-compose-done-but-for-what-is-named-below)).
 Whatever is still running when the job ends,
 cancelled or not, is killed and waited for before the job's teardown goes on; its files go with the
 job's directory.
@@ -211,9 +213,10 @@ does not have gets Docker's 404, and the CLI pulls it and tries again.
 
 **How it is kept:** the containers are a per-job table (`docker_containers.zig`), gone with the job.
 A container's output is a file in its directory, written as Docker's multiplexed stream: each piece
-behind an 8-byte header that says whether it is stdout or stderr and how long it is. Its stderr
+behind a header that says whether it is stdout or stderr, how long it is and when it came. Its stderr
 reaches the runner through a FIFO the sandbox's helper opens for it, so the two stay apart, as
-Docker keeps them. `logs` and `attach` read the file from where they start; the file is the stream.
+Docker keeps them. `logs` and `attach` read the file from where they start. `logs` serves
+`--timestamps`, `--since`, `--tail` and `-f`, but not `--until`.
 It is bounded (256 MiB a container): past that, output is dropped and the log says so once.
 
 **A TTY (`docker run -t`):** the container's program gets a pty, as runc gives one:
@@ -279,7 +282,7 @@ $PWD:/src` works as it does on GitHub's hosted runners.
 - **The kernel:** `open_tree`, `move_mount` and `mount_setattr` need Linux 5.12. An older kernel
   gets a 501 that says so.
 
-Named and anonymous volumes are [stage 4](#4-compose-networks-names-volumes-and-health-checks-done)'s;
+Named and anonymous volumes are [stage 4](#4-compose-done-but-for-what-is-named-below)'s;
 `--volumes-from` and `--mount type=tmpfs` are still 501.
 
 **`docker exec` (#946):** a process in the running container, as `runc exec` starts one. It is
@@ -470,7 +473,7 @@ and `GET /images/{name}/get` answer the job's image as the tar Docker 25 and lat
 `repositories`, the legacy file older `docker save`s wrote beside `manifest.json`, is not written:
 nothing that reads `manifest.json` needs it.
 
-### 4. Compose (networks, names, volumes and health checks: done)
+### 4. Compose (done, but for what is named below)
 
 **Endpoints:** those under `/networks` and `/volumes`, and the container options Compose sets.
 
@@ -537,19 +540,33 @@ a check that passes or `unhealthy` after `retries` failures in a row, for as lon
 - `services:` have a checker of their own (`health.zig`): it only has to say once that a service is
   ready.
 
+**Restart policies** (`--restart`, Compose's `restart:`): `always`, `unless-stopped` (the same here, as
+no daemon starts again under a job) and `on-failure[:N]`. A container whose process ended runs again on
+its own files, volumes and binds, after Docker's pause: 100 ms, doubled each time up to a minute, and
+100 ms again after a run of ten seconds. Between runs it is `restarting`, as in Docker.
+
+- `docker stop`, `kill` and `rm -f` end it for good, in its pause too. So does the job's end: nothing
+  runs again once the job's containers are being stopped.
+- It keeps its name and its published ports while it is between runs.
+- A container whose sandbox could not be made does not run again: it would fail the same way.
+- Before Linux 6.15 a container with bind mounts runs once (see "Each start" in
+  [stage 2](#2-docker-run-done-partly)): it ends with 125, and its log says why it was not run again.
+- `docker logs -f` and `attach` end with each run, as Docker's do, and Compose follows the next.
+
+**Events** (`api_events.zig`): `docker events` tells of containers alone: `create`, `start`, `die`, `kill`,
+`stop`, `destroy`, `rename` and `health_status`. The last 256 are kept for `--since`. Docker also tells of
+execs, attaches, images, networks and volumes: a filter for those is answered, with nothing.
+
 **Limits**, per job: 64 networks, 256 volumes; per container: 32 networks, 64 aliases on each, 128
 mounts.
 
 #### Not served yet
 
-`docker compose up -d`, `ps`, `logs`, `exec`, `stop` and `down` (`-v`) work for a file that asks for none
-of these; each is 501 by name:
+`docker compose up` (attached, `-d`, `--wait`, `--abort-on-container-exit`), `ps`, `logs`, `exec`, `stop` and
+`down` (`-v`) work for a file that asks for none of these; each is 501 by name:
 
-- **Restart policies** (`restart: always`).
 - **A container's stdin**, which `docker compose run` always asks for, and `docker run -i`.
-- **`/events`**, which an attached `docker compose up` listens to.
-- **Restart, rename, top, and `cp`.** `up` renames when it replaces a container whose service
-  changed: `down` first.
+- **`docker restart`, `top` and `cp`.**
 - **tmpfs mounts, `extra_hosts`, and a mount inside another** (`.:/app` with `/app/node_modules`).
 
 ### 5. BuildKit and buildx (done: buildx's `docker` driver, and `docker-container` as 5b)

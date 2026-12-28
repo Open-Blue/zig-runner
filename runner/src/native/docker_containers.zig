@@ -41,6 +41,7 @@ const container_names = @import("container_names.zig");
 const api_networks = @import("api_networks.zig");
 const api_volumes = @import("api_volumes.zig");
 const api_health = @import("api_health.zig");
+const api_events = @import("api_events.zig");
 const logfmt = @import("../logfmt.zig");
 
 /// The most containers a job keeps at once, running or not: one more is refused until some are
@@ -121,6 +122,8 @@ pub const Config = struct {
     volumes: []const api_volumes.Mount = &.{},
     /// Its health check: the request's over its image's `HEALTHCHECK`.
     health: ?api_health.Check = null,
+    /// `--restart`: whether it runs again once it has ended (`Table.again`).
+    restart: Restart = .{},
     /// Its network as the request named it (`HostConfig.NetworkMode`).
     network_mode: []const u8 = api_networks.default_name,
     /// The networks it is made in. Read at its create alone: from then on they are
@@ -146,6 +149,35 @@ fn freeAll(gpa: Allocator, items: []const []const u8) void {
     for (items) |i| gpa.free(i);
     gpa.free(items);
 }
+
+/// A restart policy (`HostConfig.RestartPolicy`).
+const Restart = struct {
+    kind: Kind = .no,
+    /// `on-failure:N`: the most times it runs again; 0 for no limit.
+    max: u32 = 0,
+
+    pub const Kind = enum {
+        no,
+        always,
+        /// As `always` here: they differ only once Docker's daemon itself starts again.
+        @"unless-stopped",
+        @"on-failure",
+    };
+
+    fn wants(p: Restart, code: i32, restarts: u32) bool {
+        return switch (p.kind) {
+            .no => false,
+            .always, .@"unless-stopped" => true,
+            .@"on-failure" => code != 0 and (p.max == 0 or restarts < p.max),
+        };
+    }
+};
+
+/// Docker's pauses before a container runs again: the first, doubled each time up to the last,
+/// and the first again after a run of `settled_ms`.
+const first_pause_ms = 100;
+const last_pause_ms = 60_000;
+const settled_ms = 10_000;
 
 /// A bind mount of the calling step's `src` at the container's `dst`: what the container writes
 /// there the step sees, and the other way round.
@@ -191,8 +223,6 @@ pub const Container = struct {
     table: *Table,
     arena: std.heap.ArenaAllocator,
     id: [64]u8,
-    /// Without Docker's leading `/`.
-    name: []const u8,
     /// Its directory in the job's: `<scratch>/C<n>` (`dir`).
     n: u32,
     dir: []const u8,
@@ -201,10 +231,21 @@ pub const Container = struct {
     log_fd: linux.fd_t,
 
     // Under the table's lock from here.
+    /// Without Docker's leading `/`; the table's allocator's. A rename changes it, so an answer
+    /// has it from a `Snapshot`, or `Table.nameOf`.
+    name: []const u8,
     state: State = .created,
     /// A start is under way (`Table.beginStart`): another is refused, and its state is not yet
     /// `running`.
     starting: bool = false,
+    /// It has ended and will run again after a pause (`Table.again`). It is `running` to everyone
+    /// but who would signal it or exec in it, as in Docker.
+    restarting: bool = false,
+    /// How many times it has run again since its start, and the last pause before that.
+    restarts: u32 = 0,
+    pause_ms: u32 = 0,
+    /// It was stopped or killed since its start: it does not run again.
+    stopping: bool = false,
     started_ms: i64 = 0,
     finished_ms: i64 = 0,
     exit_code: i32 = 0,
@@ -213,6 +254,8 @@ pub const Container = struct {
     /// How many times it has ended: a `wait?condition=next-exit` waits for one more.
     exits: u32 = 0,
     log_size: u64 = 0,
+    /// When the last of its output came.
+    log_ms: i64 = 0,
     log_full: bool = false,
     control: ?Control = null,
     /// Out of the table: a `docker rm`, or `--rm` once it ended. Found by nothing.
@@ -239,14 +282,21 @@ pub const Container = struct {
 /// What `Table.snapshot` copies of a container for one answer: its state as it was.
 pub const Snapshot = struct {
     c: *Container,
+    name: []const u8,
     state: State,
     started_ms: i64,
     finished_ms: i64,
     exit_code: i32,
     failure: []const u8,
     restarting: bool = false,
+    restarts: u32 = 0,
     endpoints: []const Endpoint = &.{},
     health: ?api_health.Health = null,
+
+    /// Docker's word for its state.
+    pub fn word(s: Snapshot) []const u8 {
+        return if (s.restarting) "restarting" else s.state.text();
+    }
 };
 
 pub const Error = error{
@@ -280,6 +330,7 @@ pub const Table = struct {
     volumes: api_volumes.Set = .{},
     /// The hosts file every container has, once one has started (`hostsFile`).
     names: ?container_names.Names = null,
+    events: api_events.Log = .{},
 
     pub fn init(gpa: Allocator, io: std.Io, scratch: []const u8) Table {
         var t: Table = .{ .gpa = gpa, .io = io, .scratch = scratch, .networks = undefined };
@@ -294,6 +345,7 @@ pub const Table = struct {
         t.watchers.deinit(t.gpa);
         t.networks.deinit(t.gpa);
         t.volumes.deinit(t.gpa);
+        t.events.deinit(t.gpa);
         if (t.names) |*n| n.close();
     }
 
@@ -370,7 +422,8 @@ pub const Table = struct {
         errdefer c.arena.deinit();
         errdefer t.freeEndpoints(c);
         const a = c.arena.allocator();
-        c.name = if (name) |want| try a.dupe(u8, trimSlash(want)) else try std.fmt.allocPrint(a, "zr_{s}", .{id[0..12]});
+        c.name = if (name) |want| try t.gpa.dupe(u8, trimSlash(want)) else try std.fmt.allocPrint(t.gpa, "zr_{s}", .{id[0..12]});
+        errdefer t.gpa.free(c.name);
         c.dir = try std.fmt.allocPrint(a, "{s}/C{d}", .{ t.scratch, n });
         c.config = try copyConfig(a, cfg);
         const volumes = try a.dupe(api_volumes.Mount, c.config.volumes);
@@ -408,6 +461,7 @@ pub const Table = struct {
         t.created += 1;
         // The table's, and the caller's.
         c.refs = 2;
+        t.tell(c, "create", &.{});
         t.notify();
         return c;
     }
@@ -451,6 +505,7 @@ pub const Table = struct {
         for (c.config.trees) |tree| tree.close();
         t.freeEndpoints(c);
         freeAll(t.gpa, c.held);
+        t.gpa.free(c.name);
         if (c.health) |*h| h.deinit(t.gpa);
         c.arena.deinit();
         t.gpa.destroy(c);
@@ -476,7 +531,10 @@ pub const Table = struct {
         return .{
             .endpoints = ends,
             .c = c,
+            .name = try a.dupe(u8, c.name),
             .state = c.state,
+            .restarting = c.restarting,
+            .restarts = c.restarts,
             .started_ms = c.started_ms,
             .finished_ms = c.finished_ms,
             .exit_code = c.exit_code,
@@ -516,6 +574,9 @@ pub const Table = struct {
         if (c.state == .running) return error.Running;
         for (c.endpoints.items) |e| if (t.networks.find(&e.network) == null) return error.NoSuchNetwork;
         c.starting = true;
+        c.stopping = false;
+        c.restarts = 0;
+        c.pause_ms = 0;
         c.refs += 1;
         t.runs += 1;
     }
@@ -539,10 +600,8 @@ pub const Table = struct {
         c.starting = false;
         if (control) |ctl| {
             c.state = .running;
-            c.control = ctl;
-            c.started_ms = now_ms;
             c.failure = "";
-            if (c.health) |*h| h.begin();
+            t.runsLocked(c, ctl, now_ms);
             // Before its first process runs: it finds itself by name, too.
             t.nameLocked(c);
             t.notify();
@@ -555,6 +614,108 @@ pub const Table = struct {
         t.release(c);
         // Last: once no run is counted `stopAll` returns, and the table may be freed.
         t.runEnded();
+    }
+
+    /// Its first process is about to run, for the first time since its start or again. Under the
+    /// lock.
+    fn runsLocked(t: *Table, c: *Container, control: Control, now_ms: i64) void {
+        c.control = control;
+        c.started_ms = now_ms;
+        if (c.health) |*h| h.begin();
+        t.tell(c, "start", &.{});
+    }
+
+    /// The container's first process has ended with `code`, and its restart policy has it run
+    /// again: the pause before that, in milliseconds. Null when it does not (it has no policy for
+    /// this, or was stopped): the run is then `finish`ed.
+    pub fn again(t: *Table, c: *Container, code: i32, now_ms: i64) ?u32 {
+        t.lock();
+        defer t.unlock();
+        if (c.stopping or !c.config.restart.wants(code, c.restarts)) return null;
+        c.pause_ms = if (c.pause_ms == 0 or now_ms - c.started_ms >= settled_ms) first_pause_ms else @min(c.pause_ms * 2, last_pause_ms);
+        c.restarts += 1;
+        c.restarting = true;
+        t.endedLocked(c, code, now_ms);
+        t.notify();
+        return c.pause_ms;
+    }
+
+    /// Waits out the pause `again` gave. False when the container was stopped meanwhile.
+    pub fn pause(t: *Table, c: *Container, ms: u32) bool {
+        const w: linux.fd_t = t.watch() catch -1;
+        defer if (w >= 0) t.unwatch(w);
+        const until = monoMs() + ms;
+        while (true) {
+            t.lock();
+            const over = c.stopping;
+            t.unlock();
+            if (over) return false;
+            const left = until -| monoMs();
+            if (left == 0) return true;
+            // No eventfd: looked at again every few milliseconds instead.
+            _ = waitEvent(w, -1, std.math.lossyCast(i32, if (w >= 0) left else @min(left, 5)));
+        }
+    }
+
+    /// The pause is over and the container runs again, as `control` signals it. False when it was
+    /// stopped before this: it does not, and the run is `finish`ed.
+    pub fn resumed(t: *Table, c: *Container, control: Control, now_ms: i64) bool {
+        t.lock();
+        defer t.unlock();
+        if (c.stopping) return false;
+        c.restarting = false;
+        t.runsLocked(c, control, now_ms);
+        t.notify();
+        return true;
+    }
+
+    /// The container's first process is gone, whatever comes next. Under the lock.
+    fn endedLocked(t: *Table, c: *Container, code: i32, now_ms: i64) void {
+        c.control = null;
+        c.exit_code = code;
+        // After all it wrote: `docker logs --since` this has only what a next run writes.
+        c.finished_ms = @max(now_ms, c.log_ms + 1);
+        c.exits += 1;
+        if (c.health) |*h| h.end();
+        var code_buf: [16]u8 = undefined;
+        var secs_buf: [24]u8 = undefined;
+        const own = [_]Label{
+            .{ .name = "execDuration", .value = std.fmt.bufPrint(&secs_buf, "{d}", .{@divTrunc(@max(now_ms - c.started_ms, 0), 1000)}) catch "0" },
+            .{ .name = "exitCode", .value = std.fmt.bufPrint(&code_buf, "{d}", .{code}) catch "" },
+            .{ .name = "restarting", .value = "true" },
+        };
+        t.tell(c, "die", own[0..if (c.restarting) 3 else 2]);
+    }
+
+    /// An event of `c`'s (`docker events`), with `own` attributes besides those every one has.
+    /// Under the lock. One there is no memory for is not told.
+    fn tell(t: *Table, c: *const Container, action: []const u8, own: []const Label) void {
+        const every = [_]Label{ .{ .name = "image", .value = c.config.image }, .{ .name = "name", .value = c.name } };
+        const attributes = std.mem.concat(t.gpa, Label, &.{ c.config.labels, &every, own }) catch return;
+        defer t.gpa.free(attributes);
+        t.events.add(t.gpa, .{ .seq = 0, .ns = std.Io.Clock.real.now(t.io).nanoseconds, .action = action, .id = c.id, .attributes = attributes }) catch return;
+    }
+
+    /// `docker stop` has done what it was asked for.
+    pub fn stopped(t: *Table, c: *const Container) void {
+        t.lock();
+        defer t.unlock();
+        t.tell(c, "stop", &.{});
+        t.notify();
+    }
+
+    /// The events after the `seq`th, copied into `a`.
+    pub fn eventsAfter(t: *Table, a: Allocator, seq: u64) ![]const api_events.Event {
+        t.lock();
+        defer t.unlock();
+        return t.events.after(a, seq);
+    }
+
+    /// The newest event's `seq`.
+    pub fn lastEvent(t: *Table) u64 {
+        t.lock();
+        defer t.unlock();
+        return t.events.last;
     }
 
     /// A run is over, and touches the table no more after this: the runner's last call, made
@@ -572,15 +733,17 @@ pub const Table = struct {
     /// Past `max_log_bytes` it is dropped, and the log says so once.
     pub fn output(t: *Table, c: *Container, stream: Stream, bytes: []const u8) void {
         if (bytes.len == 0) return;
+        const now_ms = std.Io.Clock.real.now(t.io).toMilliseconds();
         t.lock();
         defer t.unlock();
         if (c.log_full) return;
+        c.log_ms = @max(c.log_ms, now_ms);
         const max_frame = std.math.maxInt(u32);
         var rest = bytes;
         while (rest.len > 0) {
             const piece = rest[0..@min(rest.len, max_frame)];
             rest = rest[piece.len..];
-            if (c.log_size + 8 + piece.len > max_log_bytes) {
+            if (c.log_size + frame_head + piece.len > max_log_bytes) {
                 c.log_full = true;
                 const note = std.fmt.comptimePrint("zig-runner: this container's output past {d} MiB is not kept\n", .{max_log_bytes >> 20});
                 _ = writeFrame(c, .stderr, note);
@@ -596,15 +759,12 @@ pub const Table = struct {
 
     /// The container's run has ended: with `code`, and `failure` when its sandbox failed. Its
     /// control is dropped, and with `--rm` it is removed. Its run's reference goes: the run
-    /// touches it no more. The run itself is counted until `runEnded`.
+    /// touches it no more. The run itself is counted until `runEnded`. One that was to run again
+    /// (`again`) and does not has ended already: its code and its end stay what they were.
     pub fn finish(t: *Table, c: *Container, code: i32, failure: []const u8, now_ms: i64) void {
         t.lock();
         c.state = .exited;
-        c.control = null;
-        c.exit_code = code;
-        c.finished_ms = now_ms;
-        c.exits += 1;
-        if (c.health) |*h| h.end();
+        if (c.restarting) c.restarting = false else t.endedLocked(c, code, now_ms);
         c.failure = c.arena.allocator().dupe(u8, failure) catch "";
         t.nameLocked(c);
         const drop = c.config.auto_remove and !c.removed;
@@ -619,13 +779,34 @@ pub const Table = struct {
         t.release(c);
     }
 
-    /// Sends `sig` to a running container (`Control`). `error.NotRunning` when it is not.
+    /// Sends `sig` to a running container (`Control`), which then does not run again once it has
+    /// ended. `error.NotRunning` when it is not running. One about to run again just does not.
     pub fn signal(t: *Table, c: *Container, sig: linux.SIG) error{NotRunning}!void {
-        t.lock();
-        defer t.unlock();
-        const ctl = c.control orelse return error.NotRunning;
-        if (c.state != .running) return error.NotRunning;
-        if (!ctl.signal(sig)) return error.NotRunning;
+        while (true) {
+            {
+                t.lock();
+                defer t.unlock();
+                if (c.state != .running) return error.NotRunning;
+                const first = !c.stopping;
+                t.stopLocked(c);
+                var buf: [8]u8 = undefined;
+                const own = [_]Label{.{ .name = "signal", .value = std.fmt.bufPrint(&buf, "{d}", .{@backingInt(sig)}) catch "" }};
+                if (c.restarting) return if (first) t.tell(c, "kill", &own);
+                const ctl = c.control orelse return error.NotRunning;
+                if (ctl.signal(sig)) return t.tell(c, "kill", &own);
+                if (c.restarts == 0) return error.NotRunning;
+            }
+            // Its next run has no process yet, or its last one is just gone: known in a moment.
+            _ = linux.nanosleep(&.{ .sec = 0, .nsec = 1_000_000 }, null);
+        }
+    }
+
+    /// `c` is not to run again once it has ended. Under the lock.
+    fn stopLocked(t: *Table, c: *Container) void {
+        if (c.stopping) return;
+        c.stopping = true;
+        // Its pause is over (`pause`).
+        if (c.restarting) t.notify();
     }
 
     /// How long until the running container's next health check, `since` ms after its start
@@ -642,7 +823,13 @@ pub const Table = struct {
         t.lock();
         defer t.unlock();
         const h = if (c.health) |*h| h else return;
+        const before = h.status;
         h.take(t.gpa, c.config.health.?, r, since) catch return;
+        if (h.status != before) switch (h.status) {
+            .starting => {},
+            .healthy => t.tell(c, "health_status: healthy", &.{}),
+            .unhealthy => t.tell(c, "health_status: unhealthy", &.{}),
+        };
         t.notify();
     }
 
@@ -653,10 +840,38 @@ pub const Table = struct {
         t.lock();
         defer t.unlock();
         if (c.removed) return error.NoSuchContainer;
+        if (c.restarting) return error.Restarting;
         const ctl = c.control orelse return error.NotRunning;
         if (c.state != .running) return error.NotRunning;
         const f = ctl.execFn orelse return null;
         return (try f(ctl.ptr, a)) orelse error.NotRunning;
+    }
+
+    /// Its name now, in `a`.
+    pub fn nameOf(t: *Table, a: Allocator, c: *const Container) ![]const u8 {
+        t.lock();
+        defer t.unlock();
+        return a.dupe(u8, c.name);
+    }
+
+    /// `docker rename`: the container called `name` from here on, by the job's other containers
+    /// too.
+    pub fn rename(t: *Table, c: *Container, name: []const u8) !void {
+        if (!validName(name)) return error.InvalidName;
+        const new = try t.gpa.dupe(u8, trimSlash(name));
+        errdefer t.gpa.free(new);
+        t.lock();
+        defer t.unlock();
+        if (c.removed) return error.NoSuchContainer;
+        if (eql(c.name, new)) return error.SameName;
+        for (t.list.items) |o| if (eql(o.name, new)) return error.NameInUse;
+        const old = c.name;
+        defer t.gpa.free(old);
+        c.name = new;
+        t.nameLocked(c);
+        var buf: [256]u8 = undefined;
+        t.tell(c, "rename", &.{.{ .name = "oldName", .value = std.fmt.bufPrint(&buf, "/{s}", .{old}) catch old }});
+        t.notify();
     }
 
     /// Whether it is running, or about to be.
@@ -674,6 +889,7 @@ pub const Table = struct {
             t.lock();
             defer t.unlock();
             if (c.removed) return error.NoSuchContainer;
+            if (c.restarting and !force) return error.Restarting;
             if ((c.state == .running or c.starting) and !force) return error.Running;
         }
         if (force) try t.killAndWait(c, wake_fd);
@@ -697,6 +913,7 @@ pub const Table = struct {
         while (true) {
             t.lock();
             const busy = c.state == .running or c.starting;
+            t.stopLocked(c);
             if (c.control) |ctl| if (c.state == .running) {
                 _ = ctl.signal(.KILL);
             };
@@ -720,6 +937,7 @@ pub const Table = struct {
             if (!m.anonymous or t.volumeUserLocked(m.volume) != null) continue;
             if (t.volumes.take(m.volume)) |v| c.leaving.appendAssumeCapacity(v);
         };
+        t.tell(c, "destroy", &.{});
     }
 
     /// The directories of the volumes that went with `c`, once nothing of it runs.
@@ -745,9 +963,12 @@ pub const Table = struct {
         defer t.unwatch(w);
         while (true) {
             t.lock();
-            for (t.list.items) |c| if (c.control) |ctl| {
-                if (c.state == .running) _ = ctl.signal(.KILL);
-            };
+            for (t.list.items) |c| {
+                t.stopLocked(c);
+                if (c.control) |ctl| if (c.state == .running) {
+                    _ = ctl.signal(.KILL);
+                };
+            }
             const left = t.runs;
             t.unlock();
             if (left == 0) return;
@@ -758,9 +979,12 @@ pub const Table = struct {
     fn stopAllPolling(t: *Table) void {
         while (true) {
             t.lock();
-            for (t.list.items) |c| if (c.control) |ctl| {
-                if (c.state == .running) _ = ctl.signal(.KILL);
-            };
+            for (t.list.items) |c| {
+                t.stopLocked(c);
+                if (c.control) |ctl| if (c.state == .running) {
+                    _ = ctl.signal(.KILL);
+                };
+            }
             const left = t.runs;
             t.unlock();
             if (left == 0) return;
@@ -1078,14 +1302,19 @@ pub fn waitEvent(fd: linux.fd_t, wake_fd: linux.fd_t, ms: i32) bool {
     return true;
 }
 
-/// One frame of Docker's multiplexed stream at the log's end: the stream, three zero bytes, the
-/// length (big-endian), the bytes. Under the table's lock.
+/// The head of each of the log's frames: Docker's own of its multiplexed stream (the stream, three
+/// zero bytes, the length, big-endian), then when the bytes came, in milliseconds since the epoch.
+pub const frame_head = 16;
+
+/// One frame at the log's end: its head, then its bytes. Under the table's lock.
 fn writeFrame(c: *Container, stream: Stream, bytes: []const u8) bool {
-    var head: [8]u8 = .{ @backingInt(stream), 0, 0, 0, 0, 0, 0, 0 };
+    var head: [frame_head]u8 = @splat(0);
+    head[0] = @backingInt(stream);
     std.mem.writeInt(u32, head[4..8], @intCast(bytes.len), .big);
+    std.mem.writeInt(i64, head[8..16], c.log_ms, .big);
     if (!pwriteAll(c.log_fd, &head, c.log_size)) return false;
-    if (!pwriteAll(c.log_fd, bytes, c.log_size + 8)) return false;
-    c.log_size += 8 + bytes.len;
+    if (!pwriteAll(c.log_fd, bytes, c.log_size + frame_head)) return false;
+    c.log_size += frame_head + bytes.len;
     return true;
 }
 
@@ -1121,9 +1350,34 @@ pub fn readLog(c: *const Container, buf: []u8, at: u64, end: u64) []const u8 {
     return buf[0..done];
 }
 
-/// Docker's frame header of `bytes`, which must be at least 8 long.
-pub fn frameHead(bytes: []const u8) struct { stream: u8, len: u32 } {
-    return .{ .stream = bytes[0], .len = std.mem.readInt(u32, bytes[4..8], .big) };
+/// A frame's head, from its `frame_head` bytes.
+pub fn frameHead(bytes: *const [frame_head]u8) struct { stream: u8, len: u32, ms: i64 } {
+    return .{ .stream = bytes[0], .len = std.mem.readInt(u32, bytes[4..8], .big), .ms = std.mem.readInt(i64, bytes[8..16], .big) };
+}
+
+fn monoMs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return std.math.lossyCast(u64, ts.sec) * 1000 + std.math.lossyCast(u64, ts.nsec) / std.time.ns_per_ms;
+}
+
+/// `HostConfig.RestartPolicy`, or Docker's words for what it refuses.
+fn restartOf(a: Allocator, v: std.json.Value) !union(enum) { ok: Restart, refused: []const u8 } {
+    if (v == .null) return .{ .ok = .{} };
+    if (v != .object) return .{ .refused = "invalid restart policy: it is not an object" };
+    const name = if (v.object.get("Name")) |n| stringOf(n) orelse "?" else "";
+    const max: i64 = if (v.object.get("MaximumRetryCount")) |m| switch (m) {
+        .null => 0,
+        .integer => |i| i,
+        else => -1,
+    } else 0;
+    const kind: Restart.Kind = if (name.len == 0) .no else std.meta.stringToEnum(Restart.Kind, name) orelse
+        return .{ .refused = try std.fmt.allocPrint(a, "invalid restart policy: unknown policy '{s}'; use one of 'no', 'always', " ++
+            "'on-failure', or 'unless-stopped'", .{try clean(a, name)}) };
+    if (kind != .@"on-failure" and max != 0)
+        return .{ .refused = "invalid restart policy: maximum retry count can only be used with 'on-failure'" };
+    const n = std.math.cast(u32, max) orelse return .{ .refused = "invalid restart policy: maximum retry count cannot be negative" };
+    return .{ .ok = .{ .kind = kind, .max = n } };
 }
 
 /// Docker's rule for a container's name: `[a-zA-Z0-9][a-zA-Z0-9_.-]+`, an optional `/` first.
@@ -1182,6 +1436,7 @@ fn copyConfig(a: Allocator, cfg: Config) !Config {
         // The endpoints' (`Table.create`).
         .joins = &.{},
         .health = if (cfg.health) |h| try h.dupe(a) else null,
+        .restart = cfg.restart,
     };
 }
 
@@ -1231,6 +1486,7 @@ pub const Request = struct {
     joins: []const api_networks.Join = &.{},
     /// `Healthcheck` (`--health-cmd` and the rest): what it does not give is the image's.
     health: ?api_health.Check = null,
+    restart: Restart = .{},
     /// Docker's `Warnings`: what was asked for and is taken as Docker on this host would.
     warnings: []const []const u8 = &.{},
 };
@@ -1333,6 +1589,8 @@ pub fn parseCreate(a: Allocator, body: []const u8) !Parsed {
         }
     }
     if (req.image.len == 0) return refuse(400, "the container's config names no Image");
+    if (req.auto_remove and req.restart.kind != .no)
+        return refuse(400, "can't create 'AutoRemove' container with restart policy");
     if (try anonymousOf(a, anonymous, &req)) |why| return why;
     if (try checkMounts(a, req)) |why| return why;
     req.joins = switch (try api_networks.parseJoins(a, req.network_mode, endpoints)) {
@@ -1359,8 +1617,10 @@ fn hostConfig(a: Allocator, obj: std.json.ObjectMap, req: *Request) !?Parsed {
                 "network {s} (docker run --network); a container has the job's network", .{try clean(a, mode)}));
             req.network_mode = mode;
         } else if (eql(key, "RestartPolicy")) {
-            const name = if (v == .object) (if (v.object.get("Name")) |n| stringOf(n) orelse "" else "") else "";
-            if (name.len > 0 and !eql(name, "no")) return try notYet(a, "a restart policy (--restart)");
+            switch (try restartOf(a, v)) {
+                .ok => |p| req.restart = p,
+                .refused => |why| return refuse(400, why),
+            }
         } else if (eql(key, "PortBindings")) {
             if (try portBindings(a, v, &req.ports)) |why| return why;
         } else if (eql(key, "LogConfig")) {
@@ -1920,6 +2180,7 @@ pub fn configFor(a: Allocator, req: Request, img: *const docker_images.Image, sh
         .network_mode = if (req.network_mode.len > 0 and !eql(req.network_mode, "default")) req.network_mode else api_networks.default_name,
         .joins = req.joins,
         .health = api_health.over(req.health, img.config.healthcheck),
+        .restart = req.restart,
     };
 }
 
@@ -2040,7 +2301,10 @@ test "docker api containers: what a container may never have is 400, what is not
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[{\"HostPort\":\"8080\"}],\"81/tcp\":[{\"HostPort\":\"8080\"}]}}}", .status = 400, .says = "0.0.0.0:8080 failed: port is already allocated" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[{\"HostPort\":\"8080-8081\"}]}}}", .status = 501, .says = "publishing port 80 as 8080-8081" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"x/tcp\":[{\"HostPort\":\"8080\"}]}}}", .status = 400, .says = "invalid containerPort" },
-        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"always\"}}}", .status = 501, .says = "--restart" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"nope\"}}}", .status = 400, .says = "unknown policy 'nope'" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"always\",\"MaximumRetryCount\":2}}}", .status = 400, .says = "only be used with 'on-failure'" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"on-failure\",\"MaximumRetryCount\":-1}}}", .status = 400, .says = "cannot be negative" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"AutoRemove\":true,\"RestartPolicy\":{\"Name\":\"always\"}}}", .status = 400, .says = "with restart policy" },
         .{ .body = "{\"Image\":\"a\",\"Tty\":\"yes\"}", .status = 400, .says = "Tty" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"ConsoleSize\":[24]}}", .status = 400, .says = "ConsoleSize" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"ConsoleSize\":[-1,80]}}", .status = 400, .says = "ConsoleSize" },
@@ -2235,18 +2499,120 @@ test "docker api containers: names are Docker's, looked up by ID, name or a pref
     const by_prefix = try t.find(c.id[0..5]);
     t.release(by_prefix);
     try testing.expectEqual(c, by_prefix);
-    // Its output, as Docker's frames.
+    // Its output, as Docker's frames, each with when it came.
     t.output(c, .stdout, "out\n");
     t.output(c, .stderr, "err\n");
     var buf: [64]u8 = undefined;
     const log = readLog(c, &buf, 0, t.logState(c).size);
-    try testing.expectEqualSlices(u8, "\x01\x00\x00\x00\x00\x00\x00\x04out\n\x02\x00\x00\x00\x00\x00\x00\x04err\n", log);
+    try testing.expectEqual(@as(usize, 2 * (frame_head + 4)), log.len);
+    try testing.expectEqualSlices(u8, "\x01\x00\x00\x00\x00\x00\x00\x04", log[0..8]);
+    try testing.expect(std.mem.readInt(i64, log[8..16], .big) > 0);
+    try testing.expectEqualStrings("out\n", log[16..20]);
+    try testing.expectEqualSlices(u8, "\x02\x00\x00\x00\x00\x00\x00\x04", log[20..28]);
+    try testing.expectEqualStrings("err\n", log[36..40]);
     // Removed while a request holds it: gone from the table, its memory kept for the request.
     const held = try t.find("web");
     try t.remove(c, false, false, -1);
     try testing.expectError(error.NoSuchContainer, t.find("web"));
     try testing.expectEqualStrings("web", held.name);
     t.release(held);
+}
+
+/// What signals a container of a test that has no process.
+const no_control: Control = .{ .ptr = &no_process, .signalFn = signalNone };
+var no_process: u8 = 0;
+
+fn signalNone(_: *anyopaque, _: linux.SIG) bool {
+    return true;
+}
+
+test "docker api containers: a restart policy: which ends run again, Docker's pauses between them, and none once it is stopped" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t: Table = .init(testing.allocator, testing.io, try tmp.dir.realPathFileAlloc(testing.io, ".", a));
+    defer t.deinit();
+    var cfg: Config = .{
+        .image = "x",
+        .image_id = "sha256:0",
+        .lowers = &.{},
+        .entrypoint = &.{},
+        .cmd = &.{},
+        .argv = &.{"sh"},
+        .env = &.{},
+        .workdir = "/",
+        .user = "",
+        .hostname = "h",
+        .labels = &.{},
+        .auto_remove = false,
+        .shm_size = 0,
+        .stop_timeout = null,
+        .restart = .{ .kind = .always },
+    };
+    // The pause doubles to its most; a run of ten seconds has it begin again.
+    const c = try t.create(cfg, "again", t.newId(), 0);
+    defer t.release(c);
+    try t.beginStart(c);
+    t.started(c, no_control, null, 1000);
+    var now: i64 = 1000;
+    for ([_]u32{ 100, 200, 400, 800, 1600, 3200, 6400, 12_800, 25_600, 51_200, 60_000, 60_000 }, 1..) |want, n| {
+        now += 9_999;
+        try testing.expectEqual(@as(?u32, want), t.again(c, 0, now));
+        const s = try t.snapshot(a, c);
+        try testing.expect(s.restarting and s.state == .running);
+        try testing.expectEqual(@as(usize, s.restarts), n);
+        try testing.expectError(error.Running, t.beginStart(c));
+        try testing.expectError(error.Restarting, t.remove(c, false, false, -1));
+        try testing.expectError(error.Restarting, t.execTarget(a, c));
+        try testing.expect(t.resumed(c, no_control, now));
+    }
+    now += settled_ms;
+    try testing.expectEqual(@as(?u32, 100), t.again(c, 0, now));
+    // Stopped in its pause: the pause is over at once, and it does not run again.
+    try t.signal(c, .TERM);
+    try testing.expect(!t.pause(c, std.math.maxInt(u32)));
+    try testing.expect(!t.resumed(c, no_control, now));
+    const exits = t.logState(c).exits;
+    t.finish(c, 7, "", now + 5);
+    t.runEnded();
+    const s = try t.snapshot(a, c);
+    try testing.expect(s.state == .exited and !s.restarting);
+    // It ended when its process did, with that code, once.
+    try testing.expectEqual(@as(i32, 0), s.exit_code);
+    try testing.expectEqual(now, s.finished_ms);
+    try testing.expectEqual(exits, t.logState(c).exits);
+    // Started again it is as new: its count, its pause, and that it was stopped.
+    try t.beginStart(c);
+    t.started(c, no_control, null, now);
+    try testing.expectEqual(@as(u32, 0), (try t.snapshot(a, c)).restarts);
+    try testing.expectEqual(@as(?u32, 100), t.again(c, 0, now));
+    try testing.expect(t.resumed(c, no_control, now));
+    // Killed while it runs: its end is its last.
+    try t.signal(c, .KILL);
+    try testing.expectEqual(@as(?u32, null), t.again(c, 137, now));
+    t.finish(c, 137, "", now);
+    t.runEnded();
+
+    // `on-failure:2`: a failure, twice; and never a success.
+    cfg.restart = .{ .kind = .@"on-failure", .max = 2 };
+    const f = try t.create(cfg, "failing", t.newId(), 0);
+    defer t.release(f);
+    try t.beginStart(f);
+    t.started(f, no_control, null, now);
+    for (0..2) |_| {
+        try testing.expect(t.again(f, 1, now) != null);
+        try testing.expect(t.resumed(f, no_control, now));
+    }
+    try testing.expectEqual(@as(?u32, null), t.again(f, 1, now));
+    t.finish(f, 1, "", now);
+    t.runEnded();
+    try t.beginStart(f);
+    t.started(f, no_control, null, now);
+    try testing.expectEqual(@as(?u32, null), t.again(f, 0, now));
+    t.finish(f, 0, "", now);
+    t.runEnded();
 }
 
 test "docker api containers: a container that could not have all its volumes leaves none made for it, and takes none that was there" {

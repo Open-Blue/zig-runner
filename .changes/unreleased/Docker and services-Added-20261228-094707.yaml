@@ -1,0 +1,6 @@
+component: Docker and services
+kind: Added
+body: '`docker compose up` works attached and when a service changed, and containers have restart policies (`restart: always`); `docker events`, `docker rename` and `docker logs --since` too'
+time: 2026-12-28T09:47:07.831179-05:00
+custom:
+    PR: ""
