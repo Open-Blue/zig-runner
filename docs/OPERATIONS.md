@@ -32,7 +32,7 @@ trust, and the runner itself enforces the split.
   (docs/CI.md, "Rings"): the release candidates and staged rollout planned after it (#550, rings 4
   and 5) were dropped, and a release reaches a machine by hand ("Updating").
 
-Workflows name `prod`, `pre-prod` or `qa`, never just `zig`, which every one of this project's
+Workflows name `prod`, `pre-prod`, `nightly` or `qa`, never just `zig`, which every one of this project's
 runners carries.
 
 ### The pre-prod pool
@@ -70,7 +70,8 @@ gh variable delete PREPROD_POOL
 | zr-test2 (x86_64, 4 vCPU) | root | the same | 1 | `*` |
 | razorbill (arm64, a Pi, beside prod) | rootless, an unprivileged user without sudo | `self-hosted,linux,zig,pre-prod,arm64` | 1 | `refs/pull/*,refs/heads/gh-readonly-queue/*` |
 
-Every one sets `RUNNER_TRUSTED_EVENTS=pull_request,merge_group` and `RUNNER_REFUSE_FORKS=true`
+Every one sets `RUNNER_TRUSTED_EVENTS=pull_request,merge_group` (kingfisher two more, for the
+nightly's fuzzing, below) and `RUNNER_REFUSE_FORKS=true`
 (`deploy/runner.preprod.env.example`). `root` is for jobs that need a root runner (`services:`,
 `ports:`); none of the jobs above asks for it yet. Database tests has a `services:` database, which
 a rootless runner refuses: it is x86_64 only, and every x86_64 machine above is root. To set one up:
@@ -126,6 +127,21 @@ a rootless runner refuses: it is x86_64 only, and every x86_64 machine above is 
    pull_request,merge_group` (razorbill: its refs) and `refusing every fork's pull request and
    workflow_run (RUNNER_REFUSE_FORKS)`.
 
+**The nightly's fuzzing.** The four Fuzz jobs of `analysis` take a processor for each target they
+run, for half an hour, and can run on kingfisher: four of its six runners and at most 20 of its 32
+threads, at a time of night when the merge queue is quiet. They have a label of their own,
+`nightly`, which the pool's small VMs must not carry. In kingfisher's env file, add `nightly` to
+`RUNNER_LABELS` and make the trusted events `pull_request,merge_group,schedule,workflow_dispatch`
+(a schedule runs `main`'s code, and a dispatch takes write access to the repository; without them
+the runner refuses the jobs), and restart the runner. Then, on and off:
+
+```sh
+gh variable set NIGHTLY_POOL --body x86_64
+gh variable delete NIGHTLY_POOL
+```
+
+A run by hand from a branch, and a pull request's, stay on GitHub's runners.
+
 **A fork's code never runs on the pool.** Three defences, each enough on its own for a fork's pull
 request:
 
@@ -140,7 +156,8 @@ request:
   them into the job, which no workflow can change. A head that is missing (a fork deleted since) is
   refused too. `RUNNER_TRUSTED_EVENTS=pull_request,merge_group` fails every other event, so
   `pull_request_target`, `workflow_run` and `issue_comment` (which run `main`'s workflow and can
-  check out a fork's code), a push and a dispatch run nothing there.
+  check out a fork's code) and a push run nothing there, nor, but on kingfisher, a schedule or a
+  dispatch: neither can come from a fork.
 - **Nothing to take.** No job routed to the pool reads a secret or an environment (End to end,
   which does, stays hosted), and the machine holds only the runner's own registration credentials,
   which no step can read. On a root runner `RUNNER_TRUSTED_REFS=*` makes every job untrusted: the
