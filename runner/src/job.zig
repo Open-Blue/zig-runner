@@ -762,15 +762,43 @@ pub const Shell = struct {
             .{ "bash", "--noprofile --norc -e -o pipefail {0}" },
             .{ "sh", "-e {0}" },
             .{ "python", "{0}" },
+            .{ "pwsh", "-command \". '{0}'\"" },
         };
         for (known) |k| if (std.ascii.eqlIgnoreCase(program, k[0])) return k[1];
         return "";
     }
+
+    /// `args` as words, as .NET splits the one string GitHub's runner starts the program with:
+    /// at spaces and tabs outside double quotes, which are dropped, `\"` being a quote itself.
+    pub fn words(s: Shell, arena: Allocator) Allocator.Error![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        var word: std.ArrayList(u8) = .empty;
+        var in_word = false;
+        var quoted = false;
+        var i: usize = 0;
+        while (i < s.args.len) : (i += 1) {
+            const c = s.args[i];
+            if (!quoted and (c == ' ' or c == '\t')) {
+                if (in_word) try out.append(arena, try word.toOwnedSlice(arena));
+                in_word = false;
+                continue;
+            }
+            in_word = true;
+            if (c == '"') {
+                quoted = !quoted;
+            } else if (c == '\\' and i + 1 < s.args.len and s.args[i + 1] == '"') {
+                i += 1;
+                try word.append(arena, '"');
+            } else try word.append(arena, c);
+        }
+        if (in_word) try out.append(arena, try word.toOwnedSlice(arena));
+        return out.items;
+    }
 };
 
 /// Any program whose arguments name the script file as `{0}` (`node {0}`, `bash -l {0}`,
-/// `/bin/bash --login -eo pipefail {0}`), or `bash`, `sh` or `python` alone, as GitHub accepts
-/// them. PowerShell and cmd are refused on purpose (`unsupportedShell`).
+/// `/bin/bash --login -eo pipefail {0}`), or `bash`, `sh`, `python` or `pwsh` alone, as GitHub
+/// accepts them. Windows PowerShell and cmd are refused (`unsupportedShell`).
 pub fn validShell(sh: []const u8) bool {
     const s = Shell.parse(sh);
     if (s.program.len == 0 or isWindowsShell(s.program)) return false;
@@ -779,22 +807,21 @@ pub fn validShell(sh: []const u8) bool {
 
 fn isWindowsShell(program: []const u8) bool {
     const prog = std.fs.path.basenamePosix(program);
-    for ([_][]const u8{ "pwsh", "powershell", "cmd" }) |w|
+    for ([_][]const u8{ "powershell", "cmd" }) |w|
         if (std.ascii.eqlIgnoreCase(prog, w)) return true;
     return false;
 }
 
-/// Why a shell is refused, for the step's log. PowerShell is left out on purpose (it needs .NET),
-/// and cmd is Windows-only; anything else lacks `{0}`, as GitHub's runner says.
+/// Why a shell is refused, for the step's log. `powershell` (Windows PowerShell; `pwsh` is the one
+/// for Linux) and cmd are Windows-only; anything else lacks `{0}`, as GitHub's runner says.
 pub fn unsupportedShell(arena: Allocator, sh: []const u8) Allocator.Error![]const u8 {
     const prog = std.fs.path.basenamePosix(Shell.parse(sh).program);
-    const why = if (std.ascii.eqlIgnoreCase(prog, "pwsh") or
-        std.ascii.eqlIgnoreCase(prog, "powershell"))
-        "PowerShell is not supported (it needs .NET); use `shell: bash`"
+    const why = if (std.ascii.eqlIgnoreCase(prog, "powershell"))
+        "Windows PowerShell is Windows-only; use `shell: pwsh`"
     else if (std.ascii.eqlIgnoreCase(prog, "cmd"))
         "cmd is Windows-only; use `shell: bash`"
     else
-        "a shell must be bash, sh or python, or a command with {0} for the script file, " ++
+        "a shell must be bash, sh, python or pwsh, or a command with {0} for the script file, " ++
             "such as `bash -l {0}` or `node {0}`";
     return std.fmt.allocPrint(arena, "unsupported shell '{s}': {s}", .{ sh, why });
 }
@@ -1724,24 +1751,23 @@ test "malformed job" {
 test "unsupportedShell says why" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
-    try std.testing.expectEqualStrings("unsupported shell 'pwsh': PowerShell is not supported (it needs .NET); use `shell: bash`", try unsupportedShell(a.allocator(), "pwsh"));
-    try std.testing.expect(std.mem.indexOf(u8, try unsupportedShell(a.allocator(), "powershell -command {0}"), "needs .NET") != null);
+    try std.testing.expectEqualStrings("unsupported shell 'powershell': Windows PowerShell is Windows-only; use `shell: pwsh`", try unsupportedShell(a.allocator(), "powershell"));
+    try std.testing.expect(std.mem.indexOf(u8, try unsupportedShell(a.allocator(), "powershell -command {0}"), "Windows-only") != null);
     try std.testing.expect(std.mem.indexOf(u8, try unsupportedShell(a.allocator(), "cmd"), "Windows-only") != null);
     // A program named without {0} is told what a shell must be.
     try std.testing.expect(std.mem.indexOf(u8, try unsupportedShell(a.allocator(), "fish"), "a command with {0}") != null);
 }
 
-test "validShell: bash, sh, python, or any program given {0}, as on GitHub" {
+test "validShell: bash, sh, python, pwsh, or any program given {0}, as on GitHub" {
     const ok = [_][]const u8{
         "bash",        "sh",        "python",      "BASH",        "/usr/bin/python3 {0}",
         "bash -l {0}", "sh -x {0}", "python {0}",  "python3 {0}", "perl  -w {0}",
         "node {0}",    "ruby {0}",  "/bin/sh {0}",
-    } ++ .{"/bin/bash --login -eo pipefail {0}"};
+    } ++ .{ "/bin/bash --login -eo pipefail {0}", "pwsh", "pwsh -File {0}", "/usr/bin/pwsh -NoLogo -File {0}" };
     for (ok) |sh| try std.testing.expect(validShell(sh));
-    // `pwsh` is a non-goal (it needs .NET), and a program without {0} has no place for the
-    // script, which GitHub refuses too.
+    // A program without {0} has no place for the script, which GitHub refuses too.
     const bad = [_][]const u8{
-        "pwsh", "powershell", "cmd", "pwsh -File {0}", "bash -l", "node", "fish", "", " {0}",
+        "powershell", "cmd", "powershell -File {0}", "pwsh -NoLogo", "bash -l", "node", "fish", "", " {0}",
     };
     for (bad) |sh| try std.testing.expect(!validShell(sh));
 }
@@ -1754,6 +1780,23 @@ test "Shell.parse splits at the first space and gives a lone program its default
     try std.testing.expectEqualStrings("node", node.program);
     try std.testing.expectEqualStrings("--no-warnings {0}", node.args);
     try std.testing.expectEqualStrings("", Shell.parse("ruby").args);
+}
+
+test "Shell.words splits at spaces outside double quotes, as .NET does" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const Case = struct { []const u8, []const []const u8 };
+    for ([_]Case{
+        .{ "bash", &.{ "--noprofile", "--norc", "-e", "-o", "pipefail", "{0}" } },
+        .{ "pwsh", &.{ "-command", ". '{0}'" } },
+        .{ "perl  -w\t{0} ", &.{ "-w", "{0}" } },
+        .{ "bash -c \"echo \\\"hi\\\"; . {0}\"", &.{ "-c", "echo \"hi\"; . {0}" } },
+        .{ "x \"\" a\\b {0}", &.{ "", "a\\b", "{0}" } },
+    }) |c| {
+        const got = try Shell.parse(c[0]).words(a.allocator());
+        try std.testing.expectEqual(c[1].len, got.len);
+        for (c[1], got) |want, word| try std.testing.expectEqualStrings(want, word);
+    }
 }
 
 test "uses: references keep their directory and inputs; local actions; docker:// images" {

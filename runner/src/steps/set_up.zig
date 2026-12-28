@@ -38,7 +38,7 @@ const Allocator = std.mem.Allocator;
 /// on GitHub, and many call `sudo apt-get`), compilers and `make`, Python with pip and venv (and
 /// `python`), `psql` for a Postgres service, archive and transfer tools, and what composite actions
 /// often use (`jq`, `curl`); and then `provisioned_tools` (Node.js, Yarn, Maven, the Docker CLI and
-/// buildx, gh). Installed once per store: the native backend keeps the provisioned
+/// buildx, gh, PowerShell). Installed once per store: the native backend keeps the provisioned
 /// base, and the pre-warm builds it before the first job.
 ///
 /// The packages are not pinned: they come from the archive on the day this exec runs,
@@ -65,6 +65,10 @@ const provision_packages = [_][]const u8{
     // gems and modules). Sizes in docs/native-backend.md, "The default image's tools".
                  "libpq-dev",         "zlib1g-dev",
     "libssl-dev",     "libffi-dev",  "libyaml-dev",     "libsqlite3-dev",
+    // A display for browser tests (`xvfb-run`, which needs xauth), PowerShell's ICU, and what
+    // MariaDB's client links. GitHub's image has each. Sizes in docs/native-backend.md too.
+       "xvfb",
+    "xauth",          "libicu74",    "libncurses6",
 };
 
 /// The tools that GitHub's `ubuntu-latest` has and the Ubuntu archive has no current version of,
@@ -83,6 +87,7 @@ const provision_packages = [_][]const u8{
 ///   InRelease signed by Docker's key (9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88). The
 ///   CLI only: the job's Docker API answers it at /var/run/docker.sock (`native/docker_api.zig`).
 /// - gh: the GitHub CLI's release tarball, against the release's checksums file.
+/// - PowerShell (`shell: pwsh`): its release's tarball, against the release's hashes.sha256.
 pub const provisioned_tools = struct {
     pub const node = "22.23.5";
     pub const yarn = "1.22.22";
@@ -90,6 +95,7 @@ pub const provisioned_tools = struct {
     pub const docker_cli = "28.0.4";
     pub const buildx = "0.39.1";
     pub const gh = "2.106.0";
+    pub const powershell = "7.6.10";
 
     const docker_deb = "1~ubuntu.24.04~noble";
     const docker_pool = "https://download.docker.com/linux/ubuntu/dists/noble/pool/stable/";
@@ -99,11 +105,13 @@ pub const provisioned_tools = struct {
         "amd64) node_arch=x64 node_sha=cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8 " ++
         "cli_sha=b1069d84a0b4d9ecb196df7890e0aa872a738c227403507d0e9cb5aa7ce1568f " ++
         "buildx_sha=a9ecd4ab59dbd52f395d07712a840bc7d145c5f8bec4880d5531e0443aeceba5 " ++
-        "gh_sha=a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033 ;; " ++
+        "gh_sha=a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033 " ++
+        "pwsh_sha=e261cabc91c78a9afe8d1e5f24731ab0d38204735ab2ec94b0af55102652e10d ;; " ++
         "arm64) node_arch=arm64 node_sha=2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09 " ++
         "cli_sha=9f021d54d3337167e2e2928be5bcbcc9226aa7a7c80e7475a1a59ffe6abb964f " ++
         "buildx_sha=e9d8cb9bf7683a576c6ce4469799af65c78eec195bdc23ca3bc219cb3a83b35a " ++
-        "gh_sha=5e8a0c51e1a8345f36bd0b8bb88604b6a5388df16f3ab3e3b9b6d794fa223a67 ;; " ++
+        "gh_sha=5e8a0c51e1a8345f36bd0b8bb88604b6a5388df16f3ab3e3b9b6d794fa223a67 " ++
+        "pwsh_sha=439432cdecf4418413b9a8f547e3ab4d9b40e8e4258913ec3d15fc92c67a9235 ;; " ++
         "*) echo \"provision: no pinned tools for $(dpkg --print-architecture)\" >&2; exit 1 ;; esac";
 
     /// Downloads into a directory of its own, each checked before it is unpacked, which is then
@@ -126,6 +134,9 @@ pub const provisioned_tools = struct {
         "fetch cli.deb " ++ docker_pool ++ "$arch/docker-ce-cli_" ++ docker_cli ++ "-" ++ docker_deb ++ "_$arch.deb $cli_sha",
         "fetch buildx.deb " ++ docker_pool ++ "$arch/docker-buildx-plugin_" ++ buildx ++ "-" ++ docker_deb ++ "_$arch.deb $buildx_sha",
         "fetch gh.tar.gz https://github.com/cli/cli/releases/download/v" ++ gh ++ "/gh_" ++ gh ++ "_linux_$arch.tar.gz $gh_sha",
+        // Its names for the architectures are Node's.
+        "fetch pwsh.tar.gz https://github.com/PowerShell/PowerShell/releases/download/v" ++ powershell ++
+            "/powershell-" ++ powershell ++ "-linux-$node_arch.tar.gz $pwsh_sha",
         "tar -xJf \"$tools/node.tar.xz\" -C /usr/local --strip-components=1 --no-same-owner",
         "rm -rf /usr/local/include/node /usr/local/share/doc/node /usr/local/CHANGELOG.md /usr/local/README.md /usr/local/LICENSE",
         "mkdir -p /usr/local/lib/node_modules/yarn",
@@ -137,6 +148,10 @@ pub const provisioned_tools = struct {
         "dpkg -i \"$tools/cli.deb\" \"$tools/buildx.deb\" >/dev/null",
         "tar -xzf \"$tools/gh.tar.gz\" -C \"$tools\" --no-same-owner",
         "install -m 0755 \"$tools\"/gh_*/bin/gh /usr/bin/gh",
+        "mkdir -p /opt/microsoft/powershell/7",
+        "tar -xzf \"$tools/pwsh.tar.gz\" -C /opt/microsoft/powershell/7 --no-same-owner",
+        "chmod 0755 /opt/microsoft/powershell/7/pwsh",
+        "ln -sf /opt/microsoft/powershell/7/pwsh /usr/bin/pwsh",
         "rm -rf \"$tools\"",
     };
 
@@ -1016,8 +1031,8 @@ test "every tool the provision script downloads is checked against a pinned dige
             for (digest) |c| try std.testing.expect(std.ascii.isHex(c));
         }
     }
-    // Node, Yarn, Maven, the Docker CLI, buildx and gh.
-    try std.testing.expectEqual(@as(usize, 6), fetches);
+    // Node, Yarn, Maven, the Docker CLI, buildx, gh and PowerShell.
+    try std.testing.expectEqual(@as(usize, 7), fetches);
     // In both variants, and before the runner variant's user is made.
     try std.testing.expect(std.mem.indexOf(u8, provision_script, script) != null);
     try std.testing.expect(std.mem.startsWith(u8, provision_runner_script, provision_script));

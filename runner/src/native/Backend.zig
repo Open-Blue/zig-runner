@@ -2583,7 +2583,7 @@ pub fn execScript(
         try files.appendSlice(arena, mount_files.items);
         if (step_run.script_secret != null) try files.append(arena, .{
             .path = try scripts.scriptPath(arena, fc, resolved.run.shell),
-            .contents = resolved.run.script,
+            .contents = try scripts.scriptText(arena, resolved.run.script, resolved.run.shell),
         });
 
         const step_env = switch (resolved) {
@@ -12459,20 +12459,35 @@ test "the default image pulled and provisioned natively, then a job in it (ZIG_R
     cfg.binds = &.{};
     // What GitHub's ubuntu-latest has and jobs call without a setup action (`set_up.provisioned_tools`).
     // Maven needs a JDK, which the image has none of (setup-java's): `mvn` is there and says so.
-    var job = testJob(&.{testStep("set -e; git --version; python3 --version; jq --version; " ++
-        "grep PRETTY /etc/os-release; node --version; npm --version; npx --version; yarn --version; " ++
-        "docker --version; docker buildx version; gh --version; " ++
-        "mvn -v 2>&1 | grep -q JAVA_HOME && echo \"mvn $(readlink /usr/bin/mvn)\"; " ++
-        // The dev libraries native addons and builds link (`set_up.provision_packages`): libpq's
-        // `pg_config` (node-postgres's `pg-native`), zlib's static `libz.a` (GraalVM's native-image).
-        "pg_config --version; ls /usr/lib/$(uname -m)-linux-gnu/libz.a; " ++
-        "pkg-config --modversion libssl libffi yaml-0.1 sqlite3 | tr '\\n' ' '; echo; " ++
-        // `bc`, which GitHub's image has though its apt list does not name it.
-        "echo \"bc: $(echo '6*7' | bc)\"; " ++
-        "echo \"job root: $(du -smx / 2>/dev/null | cut -f1) MB\"")});
+    var steps = [_]job_mod.Step{
+        testStep("set -e; git --version; python3 --version; jq --version; " ++
+            "grep PRETTY /etc/os-release; node --version; npm --version; npx --version; yarn --version; " ++
+            "docker --version; docker buildx version; gh --version; " ++
+            "mvn -v 2>&1 | grep -q JAVA_HOME && echo \"mvn $(readlink /usr/bin/mvn)\"; " ++
+            // The dev libraries native addons and builds link (`set_up.provision_packages`): libpq's
+            // `pg_config` (node-postgres's `pg-native`), zlib's static `libz.a` (GraalVM's native-image).
+            "pg_config --version; ls /usr/lib/$(uname -m)-linux-gnu/libz.a; " ++
+            "pkg-config --modversion libssl libffi yaml-0.1 sqlite3 | tr '\\n' ' '; echo; " ++
+            // `bc`, which GitHub's image has though its apt list does not name it.
+            "echo \"bc: $(echo '6*7' | bc)\"; " ++
+            // A display (Xvfb), and the library MariaDB's client links.
+            "xvfb-run sh -c 'echo \"display: $DISPLAY\"'; ldconfig -p | grep -m1 -o 'libncurses.so.6 '; " ++
+            "echo \"job root: $(du -smx / 2>/dev/null | cut -f1) MB\""),
+        // `shell: pwsh`: one that passes, a failure of PowerShell's own, a program's (whatever its code,
+        // PowerShell ends with 1 when it is given a command, as on GitHub), and a
+        // script that holds a secret, which is a file of the sandbox's making.
+        pwshStep("Write-Host \"pwsh $($PSVersionTable.PSVersion)\"; \"K=from-pwsh\" >> $env:GITHUB_ENV"),
+        pwshStep("Get-Item /not-there\nWrite-Host not-\"\"stopped"),
+        pwshStep("sh -c 'exit 3'"),
+        pwshStep("Write-Host \"$env:K has $('s3cr3t-token-value'.Length)\"\nGet-Item /not-there"),
+    };
+    for (steps[2..]) |*st| st.continue_on_error = .{ .lit = "true" };
+    var job = testJob(&steps);
+    job.secrets = &.{"s3cr3t-token-value"};
     job.github.repository = "o/r";
     var w: std.Io.Writer.Allocating = .init(arena);
     var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+    log.setSecrets(try @import("../redact.zig").expand(arena, job.secrets));
     const res = try job_steps.run(arena, std.testing.io, .{
         .native = cfg,
         .step_user = .root,
@@ -12491,8 +12506,20 @@ test "the default image pulled and provisioned natively, then a job in it (ZIG_R
         "Docker version " ++ tools.docker_cli, "github.com/docker/buildx v" ++ tools.buildx,
         "gh version " ++ tools.gh,             "mvn /usr/share/apache-maven-" ++ tools.maven ++ "/bin/mvn",
         "PostgreSQL ",                         "-linux-gnu/libz.a",
-        "bc: 42",
+        "bc: 42",                              "display: :",
+        "libncurses.so.6",                     "pwsh " ++ tools.powershell,
+        "from-pwsh has 18",                    "exit code 1.",
     }) |e| try std.testing.expect(std.mem.indexOf(u8, text, e) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "not-stopped") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "s3cr3t") == null);
+    for ([_]job_steps.Outcome{ .success, .success, .failure, .failure, .failure }, res.steps[0..5]) |want, st|
+        try std.testing.expectEqual(want, st.outcome);
+}
+
+fn pwshStep(script: []const u8) job_mod.Step {
+    var st = testStep(script);
+    st.action.script.shell = .{ .lit = "pwsh" };
+    return st;
 }
 
 // --- the step cache (the layer store) ---
