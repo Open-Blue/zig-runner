@@ -778,6 +778,11 @@ zr-qa:   qa, x86_64       = sudo incus --project ci start zr-qa 2>/dev/null || s
 (cowbird's VMs are Incus VMs: "On cowbird (Incus)", below. `incus start` fails on a VM that is
 already running, hence the second half; `sudo multipass start <vm>` needs none.)
 
+The queue can also be a Gitea's (1.25 or later) or a Forgejo's: `SCALE_PLATFORM=gitea` or `forgejo`,
+with `SCALE_GITEA_URL`, `SCALE_GITEA_SCOPE` (`repo:<owner>/<name>`, `org:<name>`, `user` or `admin`)
+and `SCALE_GITEA_API_TOKEN`, an access token that may read that scope's jobs, in place of `GH_TOKEN`
+and `GH_SCOPE`. A poll is then one call, which on Gitea lists at most 50 waiting jobs.
+
 A queued job whose `runs-on` includes every label of a rule, and perhaps more, is a job for that
 rule's machine; labels match without regard to case, as GitHub matches them. The name before the
 `:` is optional, and is what pauses the rule (below); a line without one, `labels = command`, is
@@ -794,7 +799,7 @@ poll asks again, and a token GitHub refuses (401, 403, 404) stops the scaler wit
 permission it needs.
 
 For each rule with a queued job, the rule's command runs, with `/bin/sh -c`, as the scaler's user,
-in a process group of its own, with the scaler's environment less `GH_TOKEN`. The scaler does not ask
+in a process group of its own, with the scaler's environment less its token. The scaler does not ask
 GitHub whether a runner with those labels is already online: listing a repository's self-hosted
 runners takes "Administration: read", which reads every runner's name and labels, where the queue
 needs only "Actions: read". The command must therefore do nothing when the machine is already up,
@@ -872,6 +877,74 @@ More memory needs none of this: an Incus VM takes it while it runs (below).
 `sudo touch /run/zig-runner-scale/all` pauses every machine at once (`sudo rm` it after), and
 `journalctl -u zig-runner-scale -g scale_paused` shows what waited meanwhile. A rule without a name
 is paused by `all` alone: name the rule (`zr-test: pre-prod, x86_64 = ...`) to pause it by itself.
+
+### Several machines as one cluster
+
+Alone, the scaler starts every machine a queued job matches, whether the ones already up have room
+or not. Told by the machines how they are doing, it can do better: it **wakes one machine at a
+time, and only for a job that none awake has room for**, and it **packs** jobs onto the machines
+already at work, so that the others reach their idle exit. The scaler is then the cluster's
+coordinator. It works for GitHub (classic runners and scale sets), Gitea and Forgejo alike: every
+job still goes from the forge to a runner, and the coordinator hands out none.
+
+On the coordinator, `SCALE_LISTEN` is where the machines reach it, an address of its own and a port
+(a tailnet's or a private network's; `0.0.0.0` is refused), and `SCALE_CLUSTER_KEYS_FILE` a file of
+one key a machine, `name key`, that only the scaler's user may read. A name is a rule's name; a rule
+whose name has no key is as described above. Machines of the cluster may have the same labels, which
+other rules may not:
+
+```text
+# /etc/zig-runner-scale.rules: started from the first, spared from the last
+big:   linux, x86_64 = ssh -o BatchMode=yes big-host sudo incus start big
+small: linux, x86_64 = wakeonlan 00:00:5e:00:53:01
+```
+
+On each machine, the pool that reports (one a machine: a key is one pool's) gets
+`RUNNER_CLUSTER_COORDINATOR=http://<address>:<port>` and `RUNNER_CLUSTER_KEY_FILE`, a file with that
+machine's key alone. (A machine with an `http_proxy` names the coordinator in `no_proxy`.) It needs the memory gate, which is on by default and knows what there is room
+for, and `RUNNER_IDLE_EXIT` with the power-off drop-in if it is to be spared. Making a key, on the
+coordinator and then on the machine:
+
+```sh
+# once: the file, the scaler's user's alone
+sudo install -m 0600 -o zr-scale /dev/null /etc/zig-runner-cluster.keys
+# for each machine: its line, printed for the machine
+echo "small $(openssl rand -hex 32)" | sudo tee -a /etc/zig-runner-cluster.keys
+# on the machine, as the runner's user (root here): paste the key without the name, then Ctrl-D
+sudo install -m 0600 /dev/stdin /etc/zig-runner-cluster.key
+```
+
+Every 3 s the pool says how many jobs it has and how many more it has room for, and is answered
+whether to take new ones. What the coordinator does with it:
+
+- **waking**: at each poll, a queued job is counted against the room of a machine that is awake (heard
+  from in the last 10 s) and has the job's labels. For one that is left over, the first machine in
+  the rules file that is asleep is started, and no other for that job until it is heard from, or 2
+  minutes after its command worked. A machine that never says anything is tried after the others. A
+  job that has waited 60 s for room a machine said it had counts as left over too, so a machine
+  that is wrong about itself strands no job;
+- **packing**: a machine that has nothing to do and has an idle exit is **drained** (told to take no
+  new job) while another that takes all its jobs is awake and has had room for a minute without a
+  break. Of two with nothing to do, the last in the rules file is drained. It is let take jobs again
+  as soon as the other is full or gone, or a queued job needs it. A job it already has runs on.
+
+Every answer runs out after 10 s. With the coordinator stopped or out of reach, each machine takes
+jobs as if there were none, and none is drained; machines asleep stay asleep, as with any scaler
+that is stopped. After a restart the coordinator listens for 10 s before it decides, so it starts
+nothing for the cluster at its first poll. A machine that is up but cannot reach the coordinator
+counts as asleep, and its command is run: like any rule's, it must do nothing then.
+
+The messages are signed both ways with the machine's key (HMAC-SHA256) and hold a time: one that was
+recorded and is played back is refused, as is one from a clock more than 30 s off, so the machines
+need NTP. They are not encrypted, and hold only the counts. Open the port to the machines alone, for
+example `sudo ufw allow in on tailscale0 to any port 8590 proto tcp`.
+
+In the scaler's log, `kind=cluster_listening`, `kind=cluster_awake name=small jobs=0 room=2` when a
+machine is heard after a silence, `kind=cluster_drain name=small drain=true` and `false`, and
+`warn: kind=cluster_beat_refused` for messages with no machine's key. In the runner's, `cluster: the
+coordinator hears this machine`, `cluster: drained: this machine takes no new job`, and once each
+time it is lost, `warn: kind=cluster_coordinator_lost`. `--once` and `--dry-run` do not listen, and
+take every machine of the cluster to be asleep.
 
 ### On cowbird (Incus)
 

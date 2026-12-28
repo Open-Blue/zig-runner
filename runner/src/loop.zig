@@ -15,6 +15,7 @@ const admission = @import("admission.zig");
 const handleJob = @import("loop/job.zig").handleJob;
 const SpoolDir = @import("loop/job.zig").SpoolDir;
 const say = @import("loop/exchange.zig").say;
+const cluster = @import("cluster.zig");
 const sayLine = @import("loop/exchange.zig").sayLine;
 const masked = @import("loop/exchange.zig").masked;
 const fail = @import("loop/exchange.zig").fail;
@@ -246,6 +247,25 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
     else
         null;
     defer if (sampling) |*f| f.cancel(c.io);
+    // Tells the cluster's coordinator how the machine is doing. Without its task, jobs are taken as if
+    // there were no coordinator.
+    var agent: cluster.Agent = undefined;
+    var telling: ?std.Io.Future(void) = null;
+    defer if (telling) |*f| f.cancel(c.io);
+    if (memory) |m| if (c.cfg.cluster_coordinator.len > 0) {
+        const file = c.cfg.cluster_key_file;
+        const key = cluster.readKey(c.arena, c.io, file) catch |e| {
+            try logfmt.line(c.err, .err, "config", "setting=RUNNER_CLUSTER_KEY_FILE file={f} why={f}", .{
+                logfmt.q(file), logfmt.q(cluster.explainKey(e)),
+            });
+            return .config;
+        };
+        agent = .{ .c = c, .memory = m, .url = c.cfg.cluster_coordinator, .key = key };
+        telling = c.io.concurrent(cluster.Agent.run, .{&agent}) catch |e| none: {
+            sayLine(c, .warn, "cluster_agent_off", "err={t}", .{e});
+            break :none null;
+        };
+    };
     // In the background, so no runner waits for it to listen for jobs.
     const warmer = if (n > 0) try Warmer.init(c, memory, n) else null;
     defer if (warmer) |w| w.stop();
@@ -479,6 +499,7 @@ pub fn admit(c: Runner, g: *admission.Gate, hold: admission.Hold) !bool {
     holdingBack(c, g, hold);
     // Read before each look, so that a change between the look and the wait is not missed.
     var seen = g.pool.changes();
+    var last = hold;
     while (true) {
         // In steps, so a stop is not kept waiting, and a reservation that dropped is looked at
         // at once, not at the end of the `recheck`.
@@ -489,9 +510,10 @@ pub fn admit(c: Runner, g: *admission.Gate, hold: admission.Hold) !bool {
         }
         if (stopRequested()) return false;
         seen = g.pool.changes();
-        if (checkGate(c, g) == null) break;
+        last = checkGate(c, g) orelse break;
     }
-    sayUnallocated(c, "'{s}': memory is back; taking jobs again", .{c.name});
+    const over = if (last == .drained) "the drain is over" else "memory is back";
+    sayUnallocated(c, "'{s}': {s}; taking jobs again", .{ c.name, over });
     g.announced = false;
     return true;
 }
@@ -1641,6 +1663,8 @@ pub const Listener = struct {
                 .forced => |h| sayUnallocated(l.c, "job '{s}' is acquired without the room it " ++
                     "asks for, as nothing else runs or is about to: {f}", .{ w.name(), h }),
                 .held => |h| {
+                    // Not this machine's to run for as long as it is drained, whatever its room.
+                    if (h == .drained) break;
                     if (!w.told) sayUnallocated(l.c, "job '{s}' waits in GitHub's queue for " ++
                         "room in memory: {f}", .{ w.name(), h });
                     w.told = true;
@@ -3371,6 +3395,69 @@ test "an idle pool stops after RUNNER_IDLE_EXIT, removes its registration, and e
     try std.testing.expectEqual(@as(u32, 2), server.runners.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), server.runner_deletes.load(.acquire));
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "idle: no job for 900 s (RUNNER_IDLE_EXIT)") != null);
+}
+
+test "a pool tells its coordinator how it is doing, and a drained one asks for no job" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    // It has another machine with room, so it answers that this one is spared.
+    var coordinator: cluster.TestServer = undefined;
+    try coordinator.start();
+    defer coordinator.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var lock: sink.StdoutSink.Lock = .{ .io = io };
+    var t: RateTest = undefined;
+    var c = try t.init(arena, &server, &out.writer);
+    t.log.stdout.lock = &lock;
+    t.cfg.prewarm = false;
+    t.cfg.log_spool_dir = "";
+    t.cfg.native_store = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    t.cfg.idle_exit_secs = 900;
+    t.cfg.cluster_coordinator = coordinator.url;
+    t.cfg.cluster_key_file = try cluster.testKeyFile(arena, &tmp, cluster.testKey('b', 32), 0o600);
+    var idle: Idle = .init(io, 15 * std.time.ms_per_min, 0);
+    idle.clock = idleTestClock;
+    idle.step_ms = 10;
+    idle_test_now.store(0, .release);
+    c.idle = &idle;
+    stop_signals.store(0, .release);
+    idle_stop.store(false, .release);
+    defer idle_stop.store(false, .release);
+
+    const Pool = struct {
+        fn run(cc: Runner, code: *Exit) void {
+            code.* = pool(cc, 1) catch .config;
+        }
+    };
+    var code: Exit = .done;
+    var running = try io.concurrent(Pool.run, .{ c, &code });
+    defer running.cancel(io);
+    // Its registration has no credentials and fails, again and again, until the drain holds it back.
+    while (true) {
+        lock.mu.lockUncancelable(io);
+        const held = std.mem.indexOf(u8, out.written(), "holding back from new jobs: the cluster's coordinator") != null;
+        lock.mu.unlock(io);
+        if (held) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    // Drained, it is idle, and stops for it.
+    idle_test_now.store(15 * std.time.ms_per_min, .release);
+    running.await(io);
+    try std.testing.expectEqual(Exit.idle, code);
+
+    // A key others may read is no key: the pool does not start.
+    idle_stop.store(false, .release);
+    _ = try cluster.testKeyFile(arena, &tmp, cluster.testKey('b', 32), 0o644);
+    try std.testing.expectEqual(Exit.config, try pool(c, 1));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "setting=RUNNER_CLUSTER_KEY_FILE") != null);
 }
 
 test "a stop signal during an idle stop makes it an ordinary stop, so the machine stays up" {

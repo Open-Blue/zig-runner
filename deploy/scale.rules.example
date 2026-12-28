@@ -11,6 +11,8 @@
 # many jobs wait. A file `all` pauses every rule. Rules that share a command share its name.
 #   sudo touch /run/zig-runner-scale/zr-test   # before `multipass stop zr-test`
 #   sudo rm /run/zig-runner-scale/zr-test      # once it is back
+# Two rules may have the same labels only when both names have a key in SCALE_CLUSTER_KEYS_FILE
+# (docs/OPERATIONS.md, "Several machines as one cluster").
 # A line without a name (`labels = command`) is a rule only `all` pauses.
 #
 # cowbird's VMs: zr-test serves [self-hosted, pre-prod, x86_64], zr-qa [self-hosted, qa, x86_64].
