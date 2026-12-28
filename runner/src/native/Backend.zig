@@ -3750,7 +3750,7 @@ pub fn fetchCheckout(b: *Backend, x: *Exec, co: job_mod.Checkout, num: u32) !job
         if (f.depth > 0) try w.print(" --depth={d}", .{f.depth});
         try w.print("{s}\n", .{recursive});
     }
-    try w.print("find . -exec touch -h -d @{d} {{}} +\n", .{checkout.mtime});
+    try w.writeAll(checkout.stamp_script);
 
     // The job's token as GitHub expects it over HTTPS, in git's environment, never on its
     // command line.

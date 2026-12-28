@@ -1070,6 +1070,9 @@ key, not a checksum of what it copies; identical instructions in two stages shar
 makes no empty layer; a fetched action's context has no `.git`; no build timestamps; `--chmod`
 makes the directories it creates 0755.
 
+**What a fetch needs of the job's image:** a shell, coreutils, and git, or `tar` and `gzip` with no
+git. `find` is used when it is there.
+
 **The action loader** (`native/actions.zig`). `preload` fetches every remote action of the job
 (composite actions' nested ones too) by git in the job's image, before "Set up job", into the job's
 layers at `/github/_actions/<owner>/<repo>/<ref>`, keyed by repository and resolved commit. A fetch
