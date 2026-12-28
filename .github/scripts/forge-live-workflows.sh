@@ -118,6 +118,27 @@ jobs:
         with: {path: earlier, key: "replay-${{ github.run_id }}"}
 EOF
 		;;
+	# The speed comparison's job (speed-compare.sh): short steps, so that its time is the runner's own.
+	# Every run's steps differ by `n`, so that none is replayed from the step cache.
+	speed)
+		cat <<'EOF'
+name: speed
+on:
+  workflow_dispatch:
+    inputs:
+      n: {type: string, required: true}
+jobs:
+  j:
+    runs-on: live
+    steps:
+      - uses: https://github.com/actions/checkout@v4
+      - run: echo "${{ inputs.n }}" > n
+      - run: mkdir files && for i in $(seq 3000); do echo "${{ inputs.n }} $i" > files/$i; done
+      - run: test "$(cat files/* | wc -l)" = 3000 && echo "${{ inputs.n }}"
+      - run: rm -r files && echo "${{ inputs.n }}"
+      - run: seq 2000 | sed "s/^/${{ inputs.n }} /"
+EOF
+		;;
 	# A burst: three jobs at once, which a pool of three takes in one fetch from a Forgejo that
 	# has `taskCapacity` (14 and later); forge-live.sh looks for that fetch in the runner's log.
 	burst)

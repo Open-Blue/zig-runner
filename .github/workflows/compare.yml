@@ -22,6 +22,16 @@ name: compare
 # The seed is the run number (or the one given), and is printed: a failure reproduces locally with
 # the same script and seed.
 #
+# Weekly too, for what no pull request shows:
+#
+#   oldest-kernel.sh   the root tests on Linux 5.19, the oldest the runner supports (README.md)
+#   image-tools.sh     the default image's pinned tools against the versions GitHub's image has
+#   speed-compare.sh   the time a job takes against the last release's; by hand on a branch, against
+#                      `main` or the ref given
+#
+# A scheduled run that does not pass opens an issue, and the next that passes closes it
+# (nightly-issue.sh).
+#
 # The tools' own Go is linted here too (go-lint.sh: go vet, staticcheck, the race detector, and
 # govulncheck for information), as ci.yml does on a pull request that changes them.
 
@@ -33,6 +43,9 @@ on:
       seed:
         description: Random seed (default the run number)
         required: false
+      base:
+        description: What the speed comparison measures against
+        default: main
 
 permissions: {}
 
@@ -74,6 +87,84 @@ jobs:
             dockerfile-diff) .github/scripts/dockerfile-diff.sh ;;
           esac
 
+  # Every other machine CI has runs a newer kernel, so a change that needs one passes everywhere else.
+  # The tests are compiled here and run as root in a VM (oldest-kernel.sh), without the merge
+  # queue's parts: once a week, one machine is enough.
+  oldest-kernel:
+    name: Root tests on Linux 5.19
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Zig
+        run: .github/scripts/install-zig.sh
+
+      - name: Install QEMU
+        run: sudo .github/scripts/apt.sh install --no-install-recommends qemu-system-x86
+
+      - name: Test, as root, on Linux 5.19
+        env:
+          ZIG_RUNNER_REQUIRE_NATIVE: "1"
+          ZIG_TEST_NATIVE_AS_ROOT: "1"
+          ZIG_TEST_OLDEST_KERNEL: "1"
+          ZIG_TEST_STORE_STRESS_SECONDS: "10"
+        run: |
+          .github/scripts/native-service-images.sh "$RUNNER_TEMP/native-images"
+          ZIG_RUNNER_SERVICE_IMAGES="$RUNNER_TEMP/native-images" .github/scripts/zig-test.sh
+
+  image-tools:
+    name: The default image's tools
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Against the versions GitHub's image has
+        run: .github/scripts/image-tools.sh
+
+  # Both builds from source, the same way, then the same jobs on each in turns (speed-compare.sh).
+  speed:
+    name: Speed
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the base's commit
+
+      - name: Install Zig
+        run: .github/scripts/install-zig.sh
+
+      - name: Build both
+        env:
+          BASE: ${{ inputs.base }}
+        run: |
+          base=${BASE:-$(git describe --tags --abbrev=0 --match 'v*')}
+          git rev-parse -q --verify "origin/$base^{commit}" >/dev/null && base=origin/$base
+          echo "The base is $base ($(git rev-parse --short "$base^{commit}")), the new build $(git rev-parse --short HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+          git worktree add -q --detach "$RUNNER_TEMP/base" "$base"
+          "$RUNNER_TEMP/base/.github/scripts/e2e.sh" build "$RUNNER_TEMP/runner-base"
+          .github/scripts/e2e.sh build "$RUNNER_TEMP/runner-new"
+
+      - name: Compare
+        env:
+          ZR_FORGE_DIR: ${{ runner.temp }}/forge-live
+          ZR_FORGE_LOCK: ${{ runner.temp }}/forge-live.lock
+          SPEED_LIMIT: ${{ github.event_name == 'schedule' && '20' || '' }}
+        run: .github/scripts/speed-compare.sh "$RUNNER_TEMP/runner-base" "$RUNNER_TEMP/runner-new"
+
   # The tools' own Go, linted (go-lint.sh) as on a pull request that changes them, so a new
   # staticcheck check or a new toolchain's vet finds what pull requests have not touched. Then
   # govulncheck, informational: the tools only read inputs CI makes or pins, so a vulnerability
@@ -96,3 +187,25 @@ jobs:
         if: ${{ !cancelled() }}
         continue-on-error: true
         run: .github/scripts/go-lint.sh vuln
+
+  # Nothing else shows a scheduled run's result.
+  weekly-result:
+    name: Weekly result
+    if: ${{ always() && github.event_name == 'schedule' }}
+    needs: [compare, oldest-kernel, image-tools, speed, lint]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # to check out the script
+      issues: write # to open, comment on and close the weekly run's issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Open or close the weekly run's issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_TITLE: The weekly compare run does not pass
+          NEEDS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: .github/scripts/nightly-issue.sh
