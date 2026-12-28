@@ -456,8 +456,9 @@ The workflows are written to be hard to turn against the repository.
   on the day they are installed, and the pre-warm logs their fingerprint. Where one is pinned
   (`runner/src/steps/provisioned_pin.zig`, checked by `.github/scripts/provisioned-pin.sh`), the
   runner pulls the default image already provisioned, built by `provisioned image` from the
-  runner's own script, signed and by digest, instead of installing the packages (22-45 s, and
-  Ubuntu's mirrors) on every new machine and empty store. A pull that fails provisions as before,
+  runner's own script, signed and by digest, instead of installing the packages from
+  Ubuntu's mirrors on every new machine and empty store ([native-backend.md](native-backend.md),
+  "The rootfs", has the times). A pull that fails provisions as before,
   and `RUNNER_PROVISIONED_IMAGE=false` never pulls it. zizmor is installed
   from PyPI by hash. GitHub's expression test cases are pinned by commit, the Rust crates by `Cargo.lock`'s checksums. Zig, changie,
   checksec, gitleaks and the Rust toolchain are checked against pinned checksums before they run;

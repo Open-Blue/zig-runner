@@ -264,8 +264,10 @@ jobs' cgroups need `/sys/fs/cgroup` writable, or `Delegate=yes` with `RUNNER_NAT
 The runner pulls and provisions the default image itself (P3). Where the build pins one
 (`runner/src/steps/provisioned_pin.zig`), a job in the default image pulls the pre-provisioned
 image the "provisioned image" workflow built instead
-(`ghcr.io/open-blue/zig-runner-base:<fingerprint>-<root|runner>@<digest>`), which saves the 22-45 s
-of `apt-get`. Its fingerprint is `sha256(default_image, "\n", script)[:12]`, taken from the
+(`ghcr.io/open-blue/zig-runner-base:<fingerprint>-<root|runner>@<digest>`). How much that saves
+depends on the disk, since unpacking writes 1.2 GB: a small job on an empty store took 20 s instead
+of 37 s on a fast disk, and 51 s instead of 56 s on a VM with a slow, shared one, where rounds
+varied by more than that (medians of 3, 2026-12-28). It also needs no Ubuntu mirror. Its fingerprint is `sha256(default_image, "\n", script)[:12]`, taken from the
 runner binary itself, so `set_up.zig` holds the only copy of the script. A failed pull is said in
 "Set up job" and the base is provisioned with apt as before. `RUNNER_PROVISIONED_IMAGE=false`
 never pulls it.
@@ -307,7 +309,7 @@ FluentValidation and go-sql-driver/mysql each stopped for want of one. Measured 
 zr-test2, amd64: Xvfb adds 235 MB (Mesa and LLVM, mostly) and 73 MB to the download, PowerShell with
 ICU 212 MB and 90 MB, `libncurses6` under 1 MB. The job's `/` went from 835 to 1241 MB, and the cold
 native provisioning took 48 s, where it had taken 31-37 s; the image pinned in
-`steps/provisioned_pin.zig` is pulled instead.
+`steps/provisioned_pin.zig` is pulled instead ("The rootfs", above, has the times).
 
 **Dev libraries.** Native addons and builds link against libraries whose headers GitHub's image
 has. The provisioning installs those the most common need, from the Ubuntu archive as the other

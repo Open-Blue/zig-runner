@@ -75,7 +75,9 @@ get_token() {
 }
 
 token=''
-# fetch REF OUT: a manifest or blob by tag or digest, anonymously (the token asked for once).
+# fetch KIND DIGEST OUT: a manifest or blob by digest, anonymously (the token asked for once). The
+# registry is trusted for nothing: bytes that do not hash to the digest are refused. -L: ghcr.io
+# answers a blob with a redirect to its storage, to which curl does not send the token on.
 fetch() {
 	if [[ -z $token ]]; then
 		token=$(get_token) || {
@@ -83,7 +85,14 @@ fetch() {
 			return 75
 		}
 	fi
-	curl -fsS --retry 2 -o "$2" -H "Authorization: Bearer $token" -H "Accept: $accept" "$registry/$1"
+	curl -fsSL --retry 2 -o "$3" -H "Authorization: Bearer $token" -H "Accept: $accept" "$registry/$1/$2" || {
+		echo "provisioned-pin: could not fetch $registry/$1/$2" >&2
+		return 75
+	}
+	if [[ sha256:$(sha256sum <"$3" | cut -d' ' -f1) != "$2" ]]; then
+		echo "provisioned-pin: what ghcr.io returned for $2 does not hash to it" >&2
+		return 1
+	fi
 }
 
 check_variant() {
@@ -101,15 +110,7 @@ check_variant() {
 	local dir
 	dir=$(mktemp -d)
 	trap 'rm -rf "$dir"' RETURN
-	fetch "manifests/$digest" "$dir/index" || {
-		echo "provisioned-pin: $v: could not fetch $registry/manifests/$digest" >&2
-		return 75
-	}
-	# The registry is trusted for nothing: the bytes must be the pinned digest's.
-	if [[ sha256:$(sha256sum <"$dir/index" | cut -d' ' -f1) != "$digest" ]]; then
-		echo "provisioned-pin: $v: what ghcr.io returned for $digest does not hash to it" >&2
-		return 1
-	fi
+	fetch manifests "$digest" "$dir/index" || return
 	if ! jq -e '.mediaType == "application/vnd.oci.image.index.v1+json"
 		and ([.manifests[].platform | select(. != null) | "\(.os)/\(.architecture)"]
 		     | (index("linux/amd64") != null and index("linux/arm64") != null))' "$dir/index" >/dev/null; then
@@ -119,9 +120,9 @@ check_variant() {
 	local arch m cfg got
 	for arch in amd64 arm64; do
 		m=$(jq -r --arg a "$arch" '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a) | .digest' "$dir/index" | head -n1)
-		fetch "manifests/$m" "$dir/manifest" || return 75
+		fetch manifests "$m" "$dir/manifest" || return
 		cfg=$(jq -r .config.digest "$dir/manifest")
-		fetch "blobs/$cfg" "$dir/config" || return 75
+		fetch blobs "$cfg" "$dir/config" || return
 		got=$(jq -r --arg l "$label" '.config.Labels[$l] // ""' "$dir/config")
 		if [[ $got != "$fp-$v" ]]; then
 			echo "provisioned-pin: $v: the $arch image says it is for '$got', the pin for '$fp-$v'" >&2
