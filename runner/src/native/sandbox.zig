@@ -426,6 +426,11 @@ pub fn run(
     var inherit: std.ArrayList(std.Io.File) = .empty;
     if (spec.enter) |e| for ([_]linux.fd_t{ e.user, e.mnt, e.uts, e.ipc, e.pid, e.net, e.root }) |fd|
         try inherit.append(arena, .{ .handle = fd, .flags = .{ .nonblocking = false } });
+    // The spec holds the step's secrets: through a pipe, never on disk or on a command line. One
+    // line (JSON's strings escape their newlines); the pipe then stays open as the lifeline.
+    var json: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(spec, .{}, &json.writer);
+    try json.writer.writeByte('\n');
     const spawned = phases.now();
     var child = try std.process.spawn(io, .{
         .argv = argv,
@@ -435,11 +440,20 @@ pub fn run(
         .stderr = .pipe,
         .inherit_files = inherit.items,
     });
-    // The spec holds the step's secrets: through a pipe, never on disk or on a command line. One
-    // line (JSON's strings escape their newlines); the pipe then stays open as the lifeline.
-    var json: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(spec, .{}, &json.writer);
-    try json.writer.writeByte('\n');
+    // An API container's helper, held by a pidfd before anything can reap it: an exec finds its
+    // PID 1 through it (`helperOf`), never a process that took its pid after.
+    const pidfd: linux.fd_t = if (spec.docker != null) blk: {
+        const rc = linux.pidfd_open(child.id.?, 0);
+        break :blk if (linux.errno(rc) == .SUCCESS) std.math.cast(linux.fd_t, rc) orelse -1 else -1;
+    } else -1;
+    running.spawned(io, child.id.?, pidfd);
+    defer running.end(io);
+    if (out.upFn) |up| if (!up(out.ptr)) {
+        // It has no spec, so it has run nothing.
+        std.crypto.secureZero(u8, json.written());
+        child.kill(io);
+        return .{ .code = 0, .failure = "", .killed = true, .ended = phases.now(), .spawned = spawned };
+    };
     {
         // A task's cancel waits for `finish`'s read: taken here, it would end nothing.
         const protection = io.swapCancelProtection(.blocked);
@@ -448,15 +462,8 @@ pub fn run(
     }
     // Sent: no copy of a secret is left in the runner's memory for longer than it must be.
     std.crypto.secureZero(u8, json.written());
-    // An API container's helper, held by a pidfd before anything can reap it: an exec finds its
-    // PID 1 through it (`helperOf`), never a process that took its pid after.
-    const pidfd: linux.fd_t = if (spec.docker != null) blk: {
-        const rc = linux.pidfd_open(child.id.?, 0);
-        break :blk if (linux.errno(rc) == .SUCCESS) std.math.cast(linux.fd_t, rc) orelse -1 else -1;
-    } else -1;
-    running.begin(io, child.stdin.?, child.id.?, pidfd);
+    running.begin(io, child.stdin.?);
     child.stdin = null;
-    defer running.end(io);
     var ended = try finish(arena, io, &child, running, out);
     ended.spawned = spawned;
     if (ended.killed and ended.code == 0 and spec.docker == null) ended.code = stopped_code;
@@ -542,6 +549,9 @@ const stopped_code = 137;
 pub const Output = struct {
     ptr: *anyopaque,
     chunkFn: *const fn (ptr: *anyopaque, bytes: []const u8) void,
+    /// Called once the helper is there (`Running.helperOf` finds it) and before it is told what
+    /// to run. False to run nothing: the helper is killed, and `run` says so (`Ended.killed`).
+    upFn: ?*const fn (ptr: *anyopaque) bool = null,
     /// Set once any output has come, for a watch on another task (`Backend.execLimited`'s quiet
     /// limit): kept here, not in a wrapping `Output`, which would cast its `ptr` back.
     heard: ?*std.atomic.Value(bool) = null,
@@ -566,13 +576,22 @@ pub const Running = struct {
     /// The helper's pid, and an API container's pidfd of it (`run`), until it has ended (`end`).
     pid: linux.pid_t = 0,
     pidfd: linux.fd_t = -1,
+    /// It is there, and has no lifeline yet (`spawned` to `begin`).
+    starting: bool = false,
 
-    fn begin(r: *Running, io: std.Io, lifeline: std.Io.File, pid: linux.pid_t, pidfd: linux.fd_t) void {
+    fn spawned(r: *Running, io: std.Io, pid: linux.pid_t, pidfd: linux.fd_t) void {
+        r.mu.lockUncancelable(io);
+        defer r.mu.unlock(io);
+        r.pid = pid;
+        r.pidfd = pidfd;
+        r.starting = true;
+    }
+
+    fn begin(r: *Running, io: std.Io, lifeline: std.Io.File) void {
         r.mu.lockUncancelable(io);
         defer r.mu.unlock(io);
         r.begun = true;
-        r.pid = pid;
-        r.pidfd = pidfd;
+        r.starting = false;
         if (r.stopped) {
             lifeline.close(io);
             r.killed = true;
@@ -587,7 +606,7 @@ pub const Running = struct {
     pub fn helperOf(r: *Running, io: std.Io) ?struct { pid: linux.pid_t, pidfd: linux.fd_t } {
         r.mu.lockUncancelable(io);
         defer r.mu.unlock(io);
-        if (r.lifeline == null or r.pidfd < 0) return null;
+        if ((r.lifeline == null and !r.starting) or r.pidfd < 0) return null;
         const rc = linux.fcntl(r.pidfd, linux.F.DUPFD_CLOEXEC, 0);
         if (linux.errno(rc) != .SUCCESS) return null;
         return .{ .pid = r.pid, .pidfd = std.math.cast(linux.fd_t, rc) orelse return null };
@@ -635,6 +654,7 @@ pub const Running = struct {
         defer r.mu.unlock(io);
         if (r.lifeline) |f| f.close(io);
         r.lifeline = null;
+        r.starting = false;
         if (r.pidfd >= 0) _ = linux.close(r.pidfd);
         r.pidfd = -1;
     }
@@ -4275,4 +4295,25 @@ test "sandbox: a TTY's master goes over the socket as SCM_RIGHTS, and a message 
     std.mem.writeInt(i32, other[@offsetOf(linux.cmsghdr, "level")..][0..4], linux.SOL.SOCKET, native_endian);
     std.mem.writeInt(i32, other[@offsetOf(linux.cmsghdr, "type")..][0..4], linux.SCM.CREDENTIALS, native_endian);
     try std.testing.expectEqual(@as(?linux.fd_t, null), fdIn(&other));
+}
+
+test "a helper that has yet to be told its program is found, and hears a signal only once it was" {
+    const io = std.testing.io;
+    var fds: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })));
+    defer _ = linux.close(fds[0]);
+    var r: Running = .{};
+    try std.testing.expect(r.helperOf(io) == null);
+    // This process stands in for the helper.
+    const rc = linux.pidfd_open(linux.getpid(), 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    r.spawned(io, linux.getpid(), std.math.cast(linux.fd_t, rc).?);
+    const h = r.helperOf(io) orelse return error.TestUnexpectedResult;
+    _ = linux.close(h.pidfd);
+    try std.testing.expectEqual(linux.getpid(), h.pid);
+    try std.testing.expect(!r.warn(io, .TERM) and !r.hasBegun(io));
+    r.begin(io, .{ .handle = fds[1], .flags = .{ .nonblocking = false } });
+    try std.testing.expect(r.warn(io, .TERM) and r.hasBegun(io));
+    r.end(io);
+    try std.testing.expect(r.helperOf(io) == null);
 }

@@ -543,14 +543,15 @@ a check that passes or `unhealthy` after `retries` failures in a row, for as lon
 **Restart policies** (`--restart`, Compose's `restart:`): `always`, `unless-stopped` (the same here, as
 no daemon starts again under a job) and `on-failure[:N]`. A container whose process ended runs again on
 its own files, volumes and binds, after Docker's pause: 100 ms, doubled each time up to a minute, and
-100 ms again after a run of ten seconds. Between runs it is `restarting`, as in Docker.
+100 ms again after a run of ten seconds. Until its next process is there it is `restarting`, and an exec
+or an attach is refused (409), as in Docker: once it is `running`, an exec finds it.
 
 - `docker stop`, `kill` and `rm -f` end it for good, in its pause too. So does the job's end: nothing
   runs again once the job's containers are being stopped.
 - It keeps its name and its published ports while it is between runs.
 - A container whose sandbox could not be made does not run again: it would fail the same way.
 - Before Linux 6.15 a container with bind mounts runs once (see "Each start" in
-  [stage 2](#2-docker-run-done-partly)): it ends with 125, and its log says why it was not run again.
+  [stage 2](#2-docker-run-done-partly)): it keeps that run's exit code, and its log says why it was not run again.
 - `docker logs -f` and `attach` end with each run, as Docker's do, and Compose follows the next.
 
 **Events** (`api_events.zig`): `docker events` tells of containers alone: `create`, `start`, `die`, `kill`,

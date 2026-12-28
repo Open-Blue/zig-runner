@@ -17570,7 +17570,91 @@ test "native docker api: a restart policy runs a container again, on its files, 
     // A kernel before 6.15 gives a bind to one run only, and the container says so.
     if (std.mem.indexOf(u8, got.text, "bound is exited 0 after 2") != null) {
         try expectAll(got.text, &.{ "bound stdout: out-3-3", "bound stderr: err-3" });
-    } else try expectAll(got.text, &.{ "bound is exited 125 after 1", "bound stderr: zig-runner: the container was not run again: it has bind mounts" });
+    } else try expectAll(got.text, &.{ "bound is exited 7 after 1", "bound stderr: zig-runner: the container was not run again: it has bind mounts" });
+}
+
+// Each run held before it has a helper (`api_run.hold`), and asked about there.
+test "native docker api: a container is running once an exec finds it, at its start and at each run after; one stopped before that does not run" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try apiRunConfig(arena, &tmp);
+    api_run.test_hold = true;
+    defer api_run.test_hold = false;
+    const script = api_tools ++
+        \\c -X POST 'http://localhost/v1.52/images/create?fromImage=zr-test/run&tag=1' >/dev/null
+        \\cat > /tmp/held.py <<'EOF'
+        \\
+    ++ api_client ++
+        \\import threading
+        \\def raw(method, path, body=None):
+        \\    k = Conn("d"); k.request(method, "/v1.52" + path, json.dumps(body) if body else None, {"Content-Type": "application/json"} if body else {})
+        \\    r = k.getresponse(); text = r.read(); k.close(); return r.status, text
+        \\def create(name, cmd="exit 0"):
+        \\    ask("POST", "/containers/create?name=" + name, {"Image": "zr-test/run:1", "Cmd": ["sh", "-c", cmd], "HostConfig": {"RestartPolicy": {"Name": "always"}}})
+        \\def state(name): return ask("GET", "/containers/%s/json" % name)
+        \\def start(name):
+        \\    t = threading.Thread(target=ask, args=("POST", "/containers/%s/start" % name)); t.start(); return t
+        \\def held(name, times):
+        \\    while raw("GET", "/containers/%s/logs?stdout=1" % name)[1].count(b"held") < times: time.sleep(0.01)
+        \\def exec_in(name, cmd):
+        \\    status, text = raw("POST", "/containers/%s/exec" % name, {"Cmd": ["sh", "-c", cmd]})
+        \\    if status != 201: return "%d %s" % (status, json.loads(text)["message"].replace(state(name)["Id"], "ID"))
+        \\    e = json.loads(text)["Id"]
+        \\    status, text = raw("POST", "/exec/%s/start" % e, {"Detach": True})
+        \\    if status != 200: return "%d %s" % (status, json.loads(text)["message"].replace(state(name)["Id"], "ID"))
+        \\    while ask("GET", "/exec/%s/json" % e)["Running"]: time.sleep(0.01)
+        \\    return "code %s" % ask("GET", "/exec/%s/json" % e)["ExitCode"]
+        \\def said(name):
+        \\    s = state(name); return "%s, running %s, code %s" % (s["State"]["Status"], s["State"]["Running"], s["State"]["ExitCode"])
+        \\up = "[ -e /was ] || { touch /was; exit 4; }; trap 'exit 0' TERM; touch /up; while :; do sleep 0.05; done"
+        \\create("held-a", up)
+        \\t = start("held-a"); held("held-a", 1)
+        \\print("before its first run it is", said("held-a"))
+        \\create("go-held-a-0"); t.join(); held("held-a", 2)
+        \\print("before its second run it is", said("held-a"))
+        \\print("an exec then:", exec_in("held-a", "exit 6"))
+        \\# Its status alone: one let in would stream on.
+        \\k = Conn("d"); k.request("POST", "/v1.52/containers/held-a/attach?stream=1&stdout=1"); print("an attach then:", k.getresponse().status); k.close()
+        \\create("go-held-a-1")
+        \\while state("held-a")["State"]["Restarting"]: pass
+        \\print("an exec once it runs:", exec_in("held-a", "until [ -e /up ]; do sleep 0.02; done; exit 6"))
+        \\print("in its second run it is", said("held-a"))
+        \\ask("POST", "/containers/held-a/stop?t=60")
+        \\print("stopped it is", said("held-a"))
+        \\# Stopped where its second run has no helper yet.
+        \\create("held-b", "echo ran; exit 4"); create("go-held-b-0")
+        \\start("held-b").join(); held("held-b", 2)
+        \\ask("POST", "/containers/held-b/stop?t=60")
+        \\print("stopped before its second run it is", said("held-b"), "and ran", raw("GET", "/containers/held-b/logs?stdout=1")[1].count(b"ran"))
+        \\# And before its first: the stop waits for the start.
+        \\create("held-c", "trap 'exit 0' TERM; while :; do sleep 0.05; done")
+        \\t = start("held-c"); held("held-c", 1)
+        \\killed = []
+        \\s = threading.Thread(target=lambda: killed.append(raw("POST", "/containers/held-c/kill")[0])); s.start()
+        \\s.join(0.5) # One that does not wait is over by then.
+        \\create("go-held-c-0"); s.join(); t.join()
+        \\while killed == [204] and state("held-c")["State"]["Running"]: time.sleep(0.01)
+        \\print("killed at its start:", killed, "it is", said("held-c"))
+        \\EOF
+        \\python3 /tmp/held.py
+    ;
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+    errdefer std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    try expectAll(got.text, &.{
+        "before its first run it is created, running False, code 0",
+        "before its second run it is restarting, running True, code 4",
+        "an exec then: 409 Container ID is restarting, wait until the container is running",
+        "an attach then: 409",
+        "an exec once it runs: code 6",
+        "in its second run it is running, running True, code 0",
+        "stopped it is exited, running False, code 0",
+        "stopped before its second run it is exited, running False, code 4 and ran 1",
+        "killed at its start: [204] it is exited, running False, code 137",
+    });
 }
 
 test "native docker api: the docker CLI's docker run, -d, logs, ps, inspect, wait, kill, rm and pull, when the host has one" {

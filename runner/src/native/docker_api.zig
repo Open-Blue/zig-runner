@@ -2126,6 +2126,11 @@ fn killContainer(a: Allocator, s: *Server, name: []const u8, query: []const u8) 
     return empty_answer;
 }
 
+/// An exec or an attach of a container in the pause before its next run, in Docker's words.
+fn isRestarting(a: Allocator, id: []const u8) !Answer {
+    return failure(a, 409, try std.fmt.allocPrint(a, "Container {s} is restarting, wait until the container is running", .{id}));
+}
+
 /// `POST /containers/{id}/resize?h=&w=`: a TTY's new size, as the CLI sends it for `docker run
 /// -t` from a terminal. Answered, and not applied: the pty's master is the sandbox helper's
 /// (`sandbox.copyPty`), out of the runner's reach, so a TTY container keeps the size its create
@@ -2321,7 +2326,8 @@ fn stateJson(a: Allocator, snap: docker_containers.Snapshot) !struct {
         .Status = snap.word(),
         .Running = snap.state == .running,
         .Restarting = snap.restarting,
-        .ExitCode = snap.exit_code,
+        // Of its last run only once that is over, as Docker has it.
+        .ExitCode = if (snap.state == .running and !snap.restarting) 0 else snap.exit_code,
         .Error = snap.failure,
         .StartedAt = try timeOrZero(a, snap.started_ms),
         .FinishedAt = try timeOrZero(a, snap.finished_ms),
@@ -3493,6 +3499,7 @@ fn jobExecCreate(a: Allocator, s: *Server, name: []const u8, body: []const u8) !
         .refused => |r| return failure(a, r.status, r.message),
     };
     if (!t.isRunning(c)) return failure(a, 409, try std.fmt.allocPrint(a, "Container {s} is not running", .{&c.id}));
+    if ((try t.snapshot(a, c)).restarting) return isRestarting(a, &c.id);
     if (s.cfg.runner == null) return failure(a, 501, "not supported by zig-runner yet: docker exec (this job's API has no runner)");
     const e = try s.gpa.create(JobExec);
     e.* = .{ .arena = .init(s.gpa), .id = t.newId(), .container = c.id, .req = undefined };
@@ -4269,6 +4276,7 @@ fn serveAttach(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handof
     const snap = t.snapshot(a, c) catch return finishWith(s, fd, a, req, Answer.oom, false);
     if (snap.state == .exited and stream and !logs)
         return finishWith(s, fd, a, req, answerOrOom(a, failure(a, 409, "You cannot attach to a stopped container, start it first")), false);
+    if (snap.restarting) return finishWith(s, fd, a, req, answerOrOom(a, isRestarting(a, &c.id)), false);
     const st = t.logState(c);
     const tty = c.config.tty;
     const ok = if (req.upgrade)
@@ -7048,10 +7056,16 @@ test "docker api: a container that runs again: its state, its events, its logs s
     try testing.expect(std.mem.startsWith(u8, fieldAt(ps.array.items[0], &.{"Status"}).string, "Restarting (4) "));
     try testing.expectEqual(@as(u16, 304), (try call(f.path, a, "POST", "/containers/again/start")).status);
     try expectAnswer(try call(f.path, a, "DELETE", "/containers/again"), 409, "container is restarting: stop the container before removing or force remove");
+    try expectAnswer(try postJson(f.path, a, "/containers/again/exec", "{\"Cmd\":[\"true\"]}"), 409, "is restarting, wait until the container is running");
+    try expectAnswer(try call(f.path, a, "POST", "/containers/again/attach?stream=1&stdout=1"), 409, "is restarting, wait until the container is running");
     // Its next run's output alone, as Compose asks for it: since the end of its last.
     const finished = fieldAt(r, &.{ "State", "FinishedAt" }).string;
     try testing.expect(t.resumed(c, nothing_to_signal, wallMs()));
     t.output(c, .stdout, "second\n");
+    // Up again, it has no exit code of its own yet.
+    const again = try getJson(f.path, a, "/containers/again/json");
+    try testing.expectEqualStrings("running", fieldAt(again, &.{ "State", "Status" }).string);
+    try testing.expectEqual(@as(i64, 0), fieldAt(again, &.{ "State", "ExitCode" }).integer);
     var stamp: [40]u8 = undefined;
     const ended_ms = (try t.snapshot(a, c)).finished_ms;
     try testing.expectEqualStrings(finished, try timefmt.isoTime(a, ended_ms));

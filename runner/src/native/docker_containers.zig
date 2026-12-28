@@ -640,16 +640,20 @@ pub const Table = struct {
         return c.pause_ms;
     }
 
+    /// Whether it was stopped or killed since its start.
+    pub fn isStopping(t: *Table, c: *const Container) bool {
+        t.lock();
+        defer t.unlock();
+        return c.stopping;
+    }
+
     /// Waits out the pause `again` gave. False when the container was stopped meanwhile.
     pub fn pause(t: *Table, c: *Container, ms: u32) bool {
         const w: linux.fd_t = t.watch() catch -1;
         defer if (w >= 0) t.unwatch(w);
         const until = monoMs() + ms;
         while (true) {
-            t.lock();
-            const over = c.stopping;
-            t.unlock();
-            if (over) return false;
+            if (t.isStopping(c)) return false;
             const left = until -| monoMs();
             if (left == 0) return true;
             // No eventfd: looked at again every few milliseconds instead.
@@ -657,8 +661,9 @@ pub const Table = struct {
         }
     }
 
-    /// The pause is over and the container runs again, as `control` signals it. False when it was
-    /// stopped before this: it does not, and the run is `finish`ed.
+    /// The pause is over and the container runs again, as `control` signals it: called once there
+    /// is something to signal and to exec in, as `started` is. False when it was stopped before
+    /// this: it does not, and the run is `finish`ed.
     pub fn resumed(t: *Table, c: *Container, control: Control, now_ms: i64) bool {
         t.lock();
         defer t.unlock();
@@ -780,12 +785,14 @@ pub const Table = struct {
     }
 
     /// Sends `sig` to a running container (`Control`), which then does not run again once it has
-    /// ended. `error.NotRunning` when it is not running. One about to run again just does not.
+    /// ended. `error.NotRunning` when it is not running. One about to run again just does not; one
+    /// being started is signalled once it runs, as Docker's kill waits for the start.
     pub fn signal(t: *Table, c: *Container, sig: linux.SIG) error{NotRunning}!void {
         while (true) {
-            {
+            wait: {
                 t.lock();
                 defer t.unlock();
+                if (c.starting) break :wait;
                 if (c.state != .running) return error.NotRunning;
                 const first = !c.stopping;
                 t.stopLocked(c);
@@ -794,9 +801,8 @@ pub const Table = struct {
                 if (c.restarting) return if (first) t.tell(c, "kill", &own);
                 const ctl = c.control orelse return error.NotRunning;
                 if (ctl.signal(sig)) return t.tell(c, "kill", &own);
-                if (c.restarts == 0) return error.NotRunning;
             }
-            // Its next run has no process yet, or its last one is just gone: known in a moment.
+            // Its helper is not told its program yet, or is just gone: known in a moment.
             _ = linux.nanosleep(&.{ .sec = 0, .nsec = 1_000_000 }, null);
         }
     }
@@ -2526,6 +2532,15 @@ fn signalNone(_: *anyopaque, _: linux.SIG) bool {
     return true;
 }
 
+/// How many signals more `signalLate` does not hear.
+var deaf: u32 = 0;
+
+fn signalLate(_: *anyopaque, _: linux.SIG) bool {
+    if (deaf == 0) return true;
+    deaf -= 1;
+    return false;
+}
+
 test "docker api containers: a restart policy: which ends run again, Docker's pauses between them, and none once it is stopped" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -2551,6 +2566,16 @@ test "docker api containers: a restart policy: which ends run again, Docker's pa
         .stop_timeout = null,
         .restart = .{ .kind = .always },
     };
+    // Signalled where its helper cannot hear it yet: again until it does, in its first run too.
+    deaf = 2;
+    const late = try t.create(cfg, "late", t.newId(), 0);
+    defer t.release(late);
+    try t.beginStart(late);
+    t.started(late, .{ .ptr = &no_process, .signalFn = signalLate }, null, 0);
+    try t.signal(late, .TERM);
+    try testing.expectEqual(@as(u32, 0), deaf);
+    t.finish(late, 0, "", 0);
+    t.runEnded();
     // The pause doubles to its most; a run of ten seconds has it begin again.
     const c = try t.create(cfg, "again", t.newId(), 0);
     defer t.release(c);
