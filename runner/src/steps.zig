@@ -3000,6 +3000,81 @@ test "a second cancel can shorten the grace period, never lengthen it" {
     try std.testing.expectEqual(@as(i64, 2_000), c.hard_deadline_ms.load(.acquire));
 }
 
+test "a whole job: a step past its timeout fails the job, unless it may: what needs success is skipped" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    for ([_]bool{ false, true }) |may_fail| {
+        var hog = testStep("hog");
+        hog.timeout_minutes = .{ .lit = "1" };
+        if (may_fail) hog.continue_on_error = .{ .lit = "true" };
+        var after = testStep("after");
+        after.condition = "success()";
+        var on_failure = testStep("on-failure");
+        on_failure.condition = "failure()";
+        // One of the last two runs, whichever way it goes.
+        var fake: FakeExec = .{ .arena = arena, .answers = &.{ .{ .hold = true }, .{ .out = "ran\n" } } };
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const res = (try runFaked(arena, &tmp, &fake, .{
+            .test_timeout_unit_ms = 300,
+        }, testJob(&.{ hog, after, on_failure }))).res;
+        try std.testing.expectEqual(@as(u32, 1), fake.aborted.load(.acquire));
+        const outcomes: [3]Outcome = if (may_fail) .{ .failure, .success, .skipped } else .{ .failure, .skipped, .success };
+        for (outcomes, res.steps) |expected, got| try std.testing.expectEqual(expected, got.outcome);
+        try std.testing.expectEqual(may_fail, res.succeeded);
+        try std.testing.expect(!res.cancelled);
+    }
+}
+
+/// Cancels the job, with no time left, once its step runs.
+fn cancelOnceHeld(fake: *FakeExec, cancel: *Cancel) void {
+    const io = std.testing.io;
+    while (!fake.holding.load(.acquire)) io.sleep(.fromMilliseconds(5), .awake) catch return;
+    cancel.request(deadlineNow(io));
+}
+
+test "a whole job: one cancelled in its last step is cancelled, not failed" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    // Two actions whose posts ask how the job ended: the step's own end is what tells them.
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{ .{ .out = "main\n" }, .{ .out = "main\n" }, .{ .hold = true }, .{ .out = "post-ran\n" } },
+        .repos = &.{
+            .{ .url = "https://github.com/o/ok.git", .files = &.{
+                .{ "action.yml", "runs:\n  using: node24\n  main: m.js\n  post: p.js\n  post-if: success()\n" },
+                .{ "m.js", "" },
+                .{ "p.js", "" },
+            } },
+            .{ .url = "https://github.com/o/cancelled.git", .files = &.{
+                .{ "action.yml", "runs:\n  using: node24\n  main: m.js\n  post: p.js\n  post-if: cancelled()\n" },
+                .{ "m.js", "" },
+                .{ "p.js", "" },
+            } },
+        },
+    };
+    var cancel: Cancel = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cancelling = try std.testing.io.concurrent(cancelOnceHeld, .{ &fake, &cancel });
+    defer cancelling.cancel(std.testing.io);
+    const steps = [_]job_mod.Step{
+        usesStep("ok", "o", "ok", "v1", &.{}),
+        usesStep("cancelled", "o", "cancelled", "v1", &.{}),
+        testStep("last"),
+    };
+    const ran = try runFaked(arena, &tmp, &fake, .{ .cancel = &cancel }, testJob(&steps));
+    const res = ran.res;
+    errdefer std.debug.print("{s}\n", .{ran.text});
+    for ([_]Outcome{ .success, .success, .cancelled }, res.steps) |expected, got| try std.testing.expectEqual(expected, got.outcome);
+    try std.testing.expect(res.cancelled and !res.succeeded);
+    try std.testing.expectEqual(@as(usize, 1), res.extra.len);
+    try std.testing.expect(std.mem.indexOf(u8, (try fakeStep(&fake, 4)).script, "o/cancelled/v1/p.js") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.text, "post-ran") != null);
+}
+
 test "a cancel before the first step: the steps that survive it run and are reported (#437)" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
