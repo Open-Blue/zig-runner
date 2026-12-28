@@ -53,8 +53,9 @@ timeout=${E2E_TIMEOUT:-600}
 # it (the jobs' lists and logs) by hard_end, so that the step's limit in ci.yml is never what ends it.
 suite_end=$((SECONDS + ${E2E_SUITE_LIMIT:-1800}))
 hard_end=$((suite_end + 90))
-out=$(realpath -m "${E2E_OUT:-${RUNNER_TEMP:-/tmp}/e2e}")
+out=${E2E_OUT:-${RUNNER_TEMP:-/tmp}/e2e}
 mkdir -p "$out"
+out=$(realpath "$out")
 rootfs=/var/lib/zig-runner-e2e/rootfs
 # The container make_rootfs provisions in; wait_rootfs looks into it for its status lines.
 rootfs_container=zig-runner-e2e-rootfs
@@ -68,7 +69,8 @@ usage() {
 
 build() {
 	local bin scratch target=(-target x86_64-linux-musl)
-	bin=$(realpath -m "${1:?}")
+	bin=${1:?}
+	[[ $bin == /* ]] || bin=$PWD/$bin
 	# ThreadSanitizer's runtime needs glibc's dynamic loader: built for the native target (glibc,
 	# dynamic, a PIE still), as zig-test.sh's are, since the release's static PIE (musl, #283)
 	# crashes at startup with it. The runner re-executes itself for the native backend's steps

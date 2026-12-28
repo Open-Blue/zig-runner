@@ -9,7 +9,9 @@
 #     run=CMD     the check, from the root of the tree being checked (`cd runner && ...` for the
 #                 runner's): its output is shown only if it fails
 #     hint=TEXT   what to do when it fails, shown with the failure
-#     tags=a,b    for picking checks out: fast, slow, zig, shell, lint, workflows, go, models
+#     tags=a,b    for picking checks out: fast, slow, zig, shell, lint, workflows, go, models. The
+#                 slow ones are skipped when only docs or comments changed (changes.sh), the
+#                 linux ones on any other system: CI runs them
 #     when=REGEX  runs only when a changed file (one per line in $ZR_CHANGED) matches; else skipped
 #     group=NAME  checks of one group run one after another, in the order listed (a later one
 #                 needs an earlier one's tree, or both are too heavy at once); groups and the
@@ -34,23 +36,23 @@ check pre-push "zig fmt" tags=fast,zig \
 
 # The runner's checks that build share runner/.zig-cache, and tmp-leaks.sh empties its tmp/, where
 # a build in progress keeps its files: one at a time, in group zig.
-check pre-push "build and tests" tags=slow,zig group=zig show='^[0-9]+ passed;' \
+check pre-push "build and tests" tags=slow,zig,linux group=zig show='^[0-9]+ passed;' \
 	run='cd runner && ../.github/scripts/zig-test.sh' \
 	hint='the build or the tests failed (runner/: ../.github/scripts/zig-test.sh)'
 
-check pre-push "files the tests left" tags=slow,zig group=zig \
+check pre-push "files the tests left" tags=slow,zig,linux group=zig \
 	run='cd runner && ../.github/scripts/tmp-leaks.sh' \
 	hint='the tests left files under runner/.zig-cache/tmp (above; removed)'
 
-check pre-push "every test file is compiled" tags=zig group=zig \
+check pre-push "every test file is compiled" tags=slow,zig,linux group=zig \
 	run='cd runner && ../.github/scripts/test-files.sh' \
 	hint="a file's tests are not in the test binary: ../.github/scripts/test-files.sh shows which"
 
-check pre-push "GitHub's expression cases" tags=zig group=zig \
+check pre-push "GitHub's expression cases" tags=slow,zig group=zig \
 	run='cd runner && ../.github/scripts/expr-conformance.sh' \
 	hint='../.github/scripts/expr-conformance.sh --report shows what changed'
 
-check pre-push "the tests on overlayfs, in Docker" tags=slow,zig group=zig when="$runner_code" show='^[0-9]+ passed;' \
+check pre-push "the tests on overlayfs, in Docker" tags=slow,zig,linux group=zig when="$runner_code" show='^[0-9]+ passed;' \
 	run='command -v docker >/dev/null && docker info >/dev/null 2>&1 || {
 	echo "the runner'"'"'s code changed, and its tests on overlayfs need Docker running (CI'"'"'s \"Test, on overlayfs\")"
 	exit 1
@@ -58,7 +60,7 @@ check pre-push "the tests on overlayfs, in Docker" tags=slow,zig group=zig when=
 cd runner && ZIG_TEST_IN_CONTAINER=1 ZIG_TEST_MIN_PASSED=500 ../.github/scripts/zig-test.sh && ../.github/scripts/tmp-leaks.sh' \
 	hint='the tests failed on overlayfs (runner/: ZIG_TEST_IN_CONTAINER=1 ../.github/scripts/zig-test.sh)'
 
-check pre-push "ZLint, and its suppressed errors" tags=lint,zig group=zig when="$runner_code" \
+check pre-push "ZLint, and its suppressed errors" tags=lint,zig,linux group=zig when="$runner_code" \
 	run='cd runner && ../.github/scripts/zlint.sh && ../.github/scripts/zlint.sh suppressed-errors' \
 	hint='a new catch {} or catch unreachable, or another finding: ../.github/scripts/zlint.sh shows it'
 
@@ -91,7 +93,7 @@ check pre-push "shfmt" tags=fast,shell,lint when="$shell_code" \
 	run='.github/scripts/shfmt.sh' \
 	hint='.github/scripts/shfmt.sh -w formats them (the pre-commit formats what is staged)'
 
-check pre-push "hadolint" tags=lint when='(^|/)Dockerfile' \
+check pre-push "hadolint" tags=lint,linux when='(^|/)Dockerfile' \
 	run='.github/scripts/hadolint.sh' \
 	hint='.github/scripts/hadolint.sh shows the findings'
 
@@ -118,7 +120,8 @@ done' \
 
 check pre-push "SPIN, the store's models" tags=slow,models \
 	when='^proofs/spin/|^\.github/workflows/store-model\.yml$|^\.github/scripts/spin[a-z-]*\.sh$' \
-	run='command -v spin >/dev/null || { echo "the models changed, and checking them needs SPIN 6.5.2 (.github/scripts/spin.sh)"; exit 1; }
+	show='^not run: ' \
+	run='command -v spin >/dev/null || { echo "not run: SPIN 6.5.2 is not installed; CI checks the models (store-model.yml)"; exit 0; }
 SPIN_DIR="${SPIN_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zig-runner-spin}" .github/scripts/spin.sh' \
 	hint='SPIN found an error: .github/scripts/spin.sh shows it'
 
@@ -151,7 +154,7 @@ check pre-commit "unsafe constructs ratchet" tags=fast,zig when='^runner/src/.*\
 	run='.github/scripts/unsafe-ratchet.sh --staged' \
 	hint='more unsafe casts than the baseline in what is staged: .github/scripts/unsafe-ratchet.sh --staged shows which'
 
-check pre-commit "ZLint" tags=lint,zig when='^runner/.*\.zig$|^runner/zlint\.json$|^\.github/scripts/zlint' \
+check pre-commit "ZLint" tags=lint,zig,linux when='^runner/.*\.zig$|^runner/zlint\.json$|^\.github/scripts/zlint' \
 	run='cd runner && ../.github/scripts/zlint.sh && ../.github/scripts/zlint.sh suppressed-errors' \
 	hint='a new catch {} or catch unreachable, or another finding: ../.github/scripts/zlint.sh shows it (it reads the working tree)'
 

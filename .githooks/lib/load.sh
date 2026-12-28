@@ -44,6 +44,18 @@ load_checks() {
 	}
 }
 
+# Why the check at index $1 is not needed for this change, or nothing. The pre-push hook sets
+# ZR_CODE to what changes.sh prints: code=false when only docs or comments changed.
+not_needed() {
+	if [[ -n ${c_whens[$1]} ]] && ! grep -qE "${c_whens[$1]}" "$ZR_CHANGED"; then
+		echo "no matching files"
+	elif [[ ,${c_tags[$1]}, == *,linux,* && $(uname) != Linux ]]; then
+		echo "needs Linux"
+	elif [[ ${ZR_CODE:-} == code=false && ,${c_tags[$1]}, == *,slow,* ]]; then
+		echo "only docs or comments changed"
+	fi
+}
+
 # The index of the check NAME, or nothing.
 check_index() {
 	local i

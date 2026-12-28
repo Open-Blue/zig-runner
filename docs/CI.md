@@ -95,13 +95,19 @@ code: another file, no file at all, a push to `main`, or a Changes job that fail
 the heavy jobs running, never skipped. `codeql` skips the same files with `paths-ignore`, as
 none of its checks is required.
 
+A file counts as docs too when only its comments changed. `comment-only.py` parses it on both sides
+and compares: shell as `bash --pretty-print` prints it, YAML as a tree with each `run:` script
+read as shell, Zig without its `//` lines. A change to any other file type, to a file's mode, or to
+one it cannot parse is code. The linters run all the same, since some comments are meant for them.
+`comment-only-test.py` has the cases. `git push` skips its slow checks by the same rule.
+
 Root tests are a matrix, and a matrix job skipped as a whole reports one check under its unexpanded
 name, so no required check names its parts. The four that the ruleset has, "Native tests as root
 (…)", are jobs of their own (`native-root-gate-*`) that wait for the parts. Each is skipped, and takes
 no runner, when every part passed or none had to run, and otherwise runs and fails. How many parts
 there are is therefore `ci.yml`'s to change, with no change to the ruleset.
 
-What reads these files still runs: Workflows (changie's entries in `.changes/`) and `security`'s
+What reads these files still runs: Workflows (changie's entries in `.changes/`, `zig fmt`) and `security`'s
 Secrets (every file) are never skipped. A check that starts reading docs must run on a docs-only
 change too: keep its job unconditional, or take its files out of the rule in `changes.sh`.
 

@@ -100,7 +100,8 @@ Until you do, `zig build` and `zig build test` print a one-line note saying so (
   When the matching files changed: actionlint, zizmor and the required check names;
   shellcheck and shfmt; hadolint; `gofmt` and `go vet`;
   SPIN (`spin.sh` runs as many configurations at once as the cores and memory it is given allow,
-  cgroup limits included; `SPIN_JOBS=N` fixes the number). A small change takes under a minute.
+  cgroup limits included; `SPIN_JOBS=N` fixes the number). A small change takes under a minute; one
+  of docs or comments alone skips the slow checks ([docs/CI.md](docs/CI.md), "Docs-only changes").
 
 The checks are listed once, in [`.githooks/checks.sh`](.githooks/checks.sh): what each runs, when
 it runs (the changed files it looks at), its tags, and what to do when it fails. Checks run at the
@@ -118,8 +119,8 @@ remove the directory when it grows too big.
 
 **On another host.** `ZR_HOOKS_REMOTE=user@host git push` runs pre-push's checks there instead, over
 ssh ([`.githooks/lib/remote.sh`](.githooks/lib/remote.sh)). Use it where this machine's own run is
-slow or partial: a Mac runs the checks in a Linux VM, where the native backend's sandbox tests skip,
-and its Zig need not be the project's, since nothing is built here.
+slow or partial: the runner builds only for Linux, so a Mac skips its build and tests and leaves
+them to CI. This machine's Zig need not be the project's then, since nothing is built here.
 
 - **What travels:** each pushed commit, as a git bundle of what main does not hold, over ssh's stdin.
   The host keeps a clone (`ZR_HOOKS_REMOTE_DIR`, default `~/zig-runner-hooks`), fetches main from the

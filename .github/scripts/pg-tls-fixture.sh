@@ -14,9 +14,8 @@
 # service container), copies them in over SQL and runs init.sh there (`tls`). Used the same way by
 # hand.
 set -euo pipefail
-dir=$(realpath -m "${1:?usage: pg-tls-fixture.sh DIR}")
-mkdir -p "$dir"
-cd "$dir"
+mkdir -p "${1:?usage: pg-tls-fixture.sh DIR}"
+cd "$1"
 days=2
 
 # The CA, and a CA nobody trusts, to see the refusal.

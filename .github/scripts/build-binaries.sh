@@ -13,7 +13,8 @@
 #   build-binaries.sh <version> <out-dir>      e.g. build-binaries.sh v0.14.0 dist
 set -euo pipefail
 version=${1:?usage: build-binaries.sh VERSION OUT_DIR}
-out=$(realpath -m "${2:?usage: build-binaries.sh VERSION OUT_DIR}")
+mkdir -p "${2:?usage: build-binaries.sh VERSION OUT_DIR}"
+out=$(realpath "$2")
 debug=${DEBUG_INFO:-}
 scripts=$(realpath "$(dirname "$0")")
 cd "$(dirname "$0")/../../runner"

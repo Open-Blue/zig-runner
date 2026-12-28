@@ -21,10 +21,12 @@
 # (addZrNet).
 set -euo pipefail
 arch=${1:?usage: build-zr-net.sh ARCH OUT.a}
-out=$(realpath -m "${2:?usage: build-zr-net.sh ARCH OUT.a}")
+out=${2:?usage: build-zr-net.sh ARCH OUT.a}
+[[ $out == /* ]] || out=$PWD/$out
 here=$(cd "$(dirname "$0")" && pwd)
 libc=${3:-musl}
-deps=${4:+$(realpath -m "$4")}
+deps=${4:-}
+[[ -z $deps || $deps == /* ]] || deps=$PWD/$deps
 case $libc in
 musl | gnu | tsan) ;;
 *)

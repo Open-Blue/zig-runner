@@ -56,9 +56,9 @@ remote_check() {
 	done
 	read -ra ssh <<<"${ZR_HOOKS_REMOTE_SSH:-ssh}"
 	say "checking ${sha:0:8} on $ZR_HOOKS_REMOTE"
-	# The verbose and exclude settings go along; nothing else of this machine's environment.
+	# The verbose and exclude settings and what the change needs go along; nothing else of this machine's environment.
 	"${ssh[@]}" "$ZR_HOOKS_REMOTE" \
-		"env PRE_PUSH_VERBOSE=$(remote_quote "${PRE_PUSH_VERBOSE:-}") LEFTHOOK_EXCLUDE=$(remote_quote "${LEFTHOOK_EXCLUDE:-}") ZR_HOOKS=$(remote_quote "${ZR_HOOKS:-}") bash -c \"\$(printf %s $script | base64 -d)\" remote-checks.sh$args" <"$bundle"
+		"env PRE_PUSH_VERBOSE=$(remote_quote "${PRE_PUSH_VERBOSE:-}") ZR_CODE=$(remote_quote "${ZR_CODE:-}") LEFTHOOK_EXCLUDE=$(remote_quote "${LEFTHOOK_EXCLUDE:-}") ZR_HOOKS=$(remote_quote "${ZR_HOOKS:-}") bash -c \"\$(printf %s $script | base64 -d)\" remote-checks.sh$args" <"$bundle"
 	status=$?
 	rm -f "$bundle"
 	return "$status"
