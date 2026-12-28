@@ -1,0 +1,6 @@
+component: Docker and services
+kind: Added
+body: 'Containers'' health checks run in the job''s Docker API: `docker compose up --wait`, `depends_on: condition: service_healthy` and a Dockerfile''s `HEALTHCHECK` work'
+time: 2026-12-28T09:28:03.635699-05:00
+custom:
+    PR: ""

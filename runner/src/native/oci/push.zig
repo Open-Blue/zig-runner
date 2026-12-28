@@ -767,6 +767,10 @@ fn writeConfig(
         }
         try js.endObject();
     }
+    if (cfg.healthcheck) |h| {
+        try js.objectField("Healthcheck");
+        try js.write(h);
+    }
     try js.endObject();
     try js.objectField("rootfs");
     try js.beginObject();
@@ -1276,6 +1280,7 @@ test "native oci push: a built image on a flattened base goes up and comes back 
         .cmd = &.{"/app/main"},
         .workdir = "/app",
         .labels = &.{.{ .name = "org.opencontainers.image.title", .value = "app" }},
+        .healthcheck = .{ .test_cmd = &.{ "CMD-SHELL", "ready" }, .interval_ns = 5_000_000_000 },
     };
     const pushed = push(arena, testing.allocator, io, store, .{
         .lowers = &.{ l2.root, l1.root, b.root },
@@ -1301,6 +1306,7 @@ test "native oci push: a built image on a flattened base goes up and comes back 
             WorkingDir: []const u8,
             Env: []const []const u8,
             Labels: std.json.ArrayHashMap([]const u8),
+            Healthcheck: struct { Test: []const []const u8, Interval: u64 },
         },
         rootfs: struct { diff_ids: []const []const u8 },
         history: []const struct { created_by: []const u8 },
@@ -1309,6 +1315,8 @@ test "native oci push: a built image on a flattened base goes up and comes back 
     try testing.expectEqualStrings("2023-11-14T22:13:20Z", cfg.created);
     try testing.expectEqualStrings("/app/main", cfg.config.Cmd[0]);
     try testing.expectEqualStrings("app", cfg.config.Labels.map.get("org.opencontainers.image.title").?);
+    try testing.expectEqualStrings("ready", cfg.config.Healthcheck.Test[1]);
+    try testing.expectEqual(@as(u64, 5_000_000_000), cfg.config.Healthcheck.Interval);
     try testing.expectEqual(@as(usize, 3), cfg.rootfs.diff_ids.len);
     try testing.expectEqual(@as(usize, 3), cfg.history.len);
 

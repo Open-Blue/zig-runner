@@ -26,6 +26,7 @@
 
 const std = @import("std");
 const images = @import("images.zig");
+const health = @import("health.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -58,6 +59,8 @@ pub const Config = struct {
     user: []const u8 = "",
     /// Its `LABEL`s, by name, each once.
     labels: []const images.Label = &.{},
+    /// Its `HEALTHCHECK`: what a container of it is checked by, unless its create says otherwise.
+    healthcheck: ?health.ImageCheck = null,
 };
 
 pub const Image = struct {
@@ -153,6 +156,7 @@ pub const Index = struct {
                     .workdir = try a.dupe(u8, img.config.workdir),
                     .user = try a.dupe(u8, img.config.user),
                     .labels = try dupeLabels(a, img.config.labels),
+                    .healthcheck = if (img.config.healthcheck) |h| try h.dupe(a) else null,
                 },
                 .lowers = try dupeAll(a, img.lowers),
                 .base = try a.dupe(u8, img.base),

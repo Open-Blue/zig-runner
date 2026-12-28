@@ -91,6 +91,7 @@ comptime {
     _ = @import("native/container_names.zig");
     _ = @import("native/api_networks.zig");
     _ = @import("native/api_volumes.zig");
+    _ = @import("native/api_health.zig");
     _ = @import("native/api_run.zig");
     _ = @import("native/container_exec.zig");
     _ = @import("native/cgroup.zig");

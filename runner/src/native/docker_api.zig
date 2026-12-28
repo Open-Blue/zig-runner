@@ -55,6 +55,7 @@ const api_buildx = @import("api_buildx.zig");
 const api_binfmt = @import("api_binfmt.zig");
 const api_networks = @import("api_networks.zig");
 const api_volumes = @import("api_volumes.zig");
+const api_health = @import("api_health.zig");
 const stepbind = @import("stepbind.zig");
 const container_exec = @import("container_exec.zig");
 const oci_push = @import("oci/push.zig");
@@ -1963,6 +1964,7 @@ fn imageInspectJson(a: Allocator, n: docker_images.Named) ![]const u8 {
             .Entrypoint = orNull(img.config.entrypoint),
             .WorkingDir = img.config.workdir,
             .Labels = try labelMap(a, img.config.labels),
+            .Healthcheck = img.config.healthcheck,
         },
         .Architecture = archName(),
         .Os = "linux",
@@ -2199,6 +2201,8 @@ fn stateJson(a: Allocator, snap: docker_containers.Snapshot) !struct {
     Error: []const u8,
     StartedAt: []const u8,
     FinishedAt: []const u8,
+    /// Null for a container with no health check, which is how Compose tells.
+    Health: ?HealthJson,
 } {
     return .{
         .Status = snap.state.text(),
@@ -2207,7 +2211,25 @@ fn stateJson(a: Allocator, snap: docker_containers.Snapshot) !struct {
         .Error = snap.failure,
         .StartedAt = try timeOrZero(a, snap.started_ms),
         .FinishedAt = try timeOrZero(a, snap.finished_ms),
+        .Health = if (snap.health) |h| try healthJson(a, h) else null,
     };
+}
+
+const HealthJson = struct {
+    Status: api_health.Status,
+    FailingStreak: u32,
+    Log: []const struct { Start: []const u8, End: []const u8, ExitCode: i32, Output: []const u8 },
+};
+
+fn healthJson(a: Allocator, h: api_health.Health) !HealthJson {
+    const log = try a.alloc(std.meta.Child(@FieldType(HealthJson, "Log")), h.logged);
+    for (h.log[0..h.logged], log) |r, *o| o.* = .{
+        .Start = try timefmt.isoTime(a, r.start_ms),
+        .End = try timefmt.isoTime(a, r.end_ms),
+        .ExitCode = r.code,
+        .Output = r.output,
+    };
+    return .{ .Status = h.status, .FailingStreak = h.streak, .Log = log };
 }
 
 fn timeOrZero(a: Allocator, ms: i64) ![]const u8 {
@@ -2303,16 +2325,24 @@ fn inspectContainer(a: Allocator, s: *Server, name: []const u8) !Answer {
             .OnBuild = null,
             .Labels = try labelMap(a, cfg.labels),
             .StopTimeout = cfg.stop_timeout,
+            .Healthcheck = cfg.health,
         },
         .NetworkSettings = .{ .Bridge = "", .SandboxID = "", .Ports = published, .Networks = try endpointsJson(a, snap), .IPAddress = "" },
     }) };
 }
 
-/// `docker ps`'s Status: `Created`, `Up 3 seconds`, `Exited (0) 2 minutes ago`.
+/// `docker ps`'s Status: `Created`, `Up 3 seconds (healthy)`, `Exited (0) 2 minutes ago`.
 fn statusText(a: Allocator, snap: docker_containers.Snapshot, now_ms: i64) ![]const u8 {
     return switch (snap.state) {
         .created => "Created",
-        .running => std.fmt.allocPrint(a, "Up {s}", .{try humanDuration(a, now_ms - snap.started_ms)}),
+        .running => std.fmt.allocPrint(a, "Up {s}{s}", .{
+            try humanDuration(a, now_ms - snap.started_ms),
+            if (snap.health) |h| switch (h.status) {
+                .starting => " (health: starting)",
+                .healthy => " (healthy)",
+                .unhealthy => " (unhealthy)",
+            } else "",
+        }),
         .exited => std.fmt.allocPrint(a, "Exited ({d}) {s} ago", .{ snap.exit_code, try humanDuration(a, now_ms - snap.finished_ms) }),
     };
 }
@@ -2333,12 +2363,13 @@ fn humanDuration(a: Allocator, ms: i64) ![]const u8 {
 }
 
 /// `docker ps` filters this stage applies: `name` (a part of the name; `^` and `$` anchor it),
-/// `id` (a prefix), `status` and `label` (`key` or `key=value`). Another is refused by name: a
+/// `id` (a prefix), `status`, `health` and `label` (`key` or `key=value`). Another is refused by name: a
 /// filter not applied would list the wrong containers.
 const PsFilters = struct {
     name: []const []const u8 = &.{},
     id: []const []const u8 = &.{},
     status: []const []const u8 = &.{},
+    health: []const []const u8 = &.{},
     label: []const []const u8 = &.{},
 };
 
@@ -2354,6 +2385,7 @@ fn psFilters(a: Allocator, text: []const u8) !union(enum) { ok: PsFilters, refus
         if (std.mem.eql(u8, key, "name")) f.name = values //
         else if (std.mem.eql(u8, key, "id")) f.id = values //
         else if (std.mem.eql(u8, key, "status")) f.status = values //
+        else if (std.mem.eql(u8, key, "health")) f.health = values //
         else if (std.mem.eql(u8, key, "label")) f.label = values //
         else return .{ .refused = try std.fmt.allocPrint(a, "not supported by zig-runner yet: GET /containers/json " ++
             "with the filter {s}", .{try cleanText(a, key, 64)}) };
@@ -2378,6 +2410,13 @@ fn psMatches(f: PsFilters, snap: docker_containers.Snapshot) bool {
     if (f.status.len > 0) {
         const hit = for (f.status) |want| {
             if (std.mem.eql(u8, want, snap.state.text())) break true;
+        } else false;
+        if (!hit) return false;
+    }
+    if (f.health.len > 0) {
+        const have = if (snap.health) |h| @tagName(h.status) else "none";
+        const hit = for (f.health) |want| {
+            if (std.mem.eql(u8, want, have)) break true;
         } else false;
         if (!hit) return false;
     }
@@ -3493,7 +3532,7 @@ fn relayExec(s: *Server, fd: linux.fd_t, child: *std.process.Child, initial: ?[]
     var stdin_fd: linux.fd_t = if (child.stdin) |f| f.handle else -1;
     var out_fd: linux.fd_t = child.stdout.?.handle;
     var err_fd: linux.fd_t = child.stderr.?.handle;
-    for ([_]linux.fd_t{ stdin_fd, out_fd, err_fd }) |f| if (f >= 0) setNonblocking(f);
+    for ([_]linux.fd_t{ stdin_fd, out_fd, err_fd }) |f| if (f >= 0) container_exec.setNonblocking(f);
     const pid_rc = linux.pidfd_open(child.id.?, 0);
     const pidfd: linux.fd_t = if (linux.errno(pid_rc) == .SUCCESS) std.math.cast(linux.fd_t, pid_rc) orelse -1 else -1;
     defer if (pidfd >= 0) {
@@ -3624,13 +3663,6 @@ fn relayRead(s: *Server, fd: linux.fd_t, which: *linux.fd_t, buf: []u8, stream: 
         client_out.* = false;
     };
     return true;
-}
-
-fn setNonblocking(fd: linux.fd_t) void {
-    const flags = linux.fcntl(fd, linux.F.GETFL, 0);
-    if (linux.errno(flags) != .SUCCESS) return;
-    // `SOCK_NONBLOCK` is `O_NONBLOCK`'s value, as Linux defines it.
-    _ = linux.fcntl(fd, linux.F.SETFL, flags | linux.SOCK.NONBLOCK);
 }
 
 /// `PUT /containers/{builder}/archive?path=/etc`: buildx's copy of the builder's BuildKit config,
@@ -6725,6 +6757,81 @@ fn fieldAt(v: std.json.Value, keys: []const []const u8) std.json.Value {
 const compose_db =
     \\{"Image":"sleeper:1","Labels":{"com.docker.compose.project":"app","com.docker.compose.service":"db"},"HostConfig":{"Binds":["app_dbdata:/var/lib/data:rw"],"NetworkMode":"app_back","RestartPolicy":{"Name":"","MaximumRetryCount":0},"ExtraHosts":[]},"NetworkingConfig":{"EndpointsConfig":{"app_back":{"IPAMConfig":null,"Links":null,"Aliases":["app-db-1","db","database"],"DriverOpts":null,"GwPriority":0,"NetworkID":"","DNSNames":null}}}}
 ;
+
+test "docker api: a container's health check: the image's or the create's, shown by inspect and ps while checks come in, and unhealthy once it has ended" {
+    var fr: FakeRunner = .{};
+    var f = try startRunning(&fr);
+    errdefer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = f.path;
+    var img = testImage('7');
+    img.config.cmd = &.{"sleep"};
+    img.config.healthcheck = .{ .test_cmd = &.{ "CMD-SHELL", "ready" }, .retries = 1 };
+    _ = try f.server.images.put(img, "checked:1");
+    const inspected = try call(p, a, "GET", "/images/checked:1/json");
+    try testing.expect(std.mem.indexOf(u8, inspected.body, "\"Healthcheck\":{\"Test\":[\"CMD-SHELL\",\"ready\"],\"Retries\":1}") != null);
+
+    const State = struct {
+        fn of(path: []const u8, al: Allocator, name: []const u8) !std.json.ObjectMap {
+            const r = try call(path, al, "GET", try std.fmt.allocPrint(al, "/containers/{s}/json", .{name}));
+            try testing.expectEqual(@as(u16, 200), r.status);
+            return (try std.json.parseFromSliceLeaky(std.json.Value, al, r.body, .{})).object;
+        }
+        fn health(path: []const u8, al: Allocator, name: []const u8) !std.json.Value {
+            return (try of(path, al, name)).get("State").?.object.get("Health").?;
+        }
+        /// The names `docker ps -a` lists with the filter `health=want`.
+        fn listed(path: []const u8, al: Allocator, want: []const u8) !usize {
+            const r = try call(path, al, "GET", try std.fmt.allocPrint(al, "/containers/json?all=1&filters=%7B%22health%22:%5B%22{s}%22%5D%7D", .{want}));
+            return (try std.json.parseFromSliceLeaky(std.json.Value, al, r.body, .{})).array.items.len;
+        }
+    };
+    try testing.expectEqual(@as(u16, 201), (try createWith(p, a, "?name=own", "{\"Image\":\"checked:1\",\"Healthcheck\":{\"Interval\":2000000000}}")).status);
+    try testing.expectEqual(@as(u16, 201), (try createWith(p, a, "?name=off", "{\"Image\":\"checked:1\",\"Healthcheck\":{\"Test\":[\"NONE\"]}}")).status);
+    // Compose takes a null for a container with no health check.
+    try testing.expect(try State.health(p, a, "off") == .null);
+    const check = (try State.of(p, a, "own")).get("Config").?.object.get("Healthcheck").?.object;
+    try testing.expectEqualStrings("ready", check.get("Test").?.array.items[1].string);
+    try testing.expectEqual(@as(i64, 2_000_000_000), check.get("Interval").?.integer);
+    for ([_][]const u8{ "own", "off" }) |name|
+        try testing.expectEqual(@as(u16, 204), (try call(p, a, "POST", try std.fmt.allocPrint(a, "/containers/{s}/start", .{name}))).status);
+    try testing.expectEqualStrings("starting", (try State.health(p, a, "own")).object.get("Status").?.string);
+    try testing.expectEqual(@as(usize, 1), try State.listed(p, a, "starting"));
+    try testing.expectEqual(@as(usize, 1), try State.listed(p, a, "none"));
+
+    const t = &f.server.containers;
+    // Let go of before the server, which owns it, is finished.
+    const c = try t.find("own");
+    var held = true;
+    errdefer if (held) t.release(c);
+    try testing.expectEqual(@as(?u64, 2000), t.healthWait(c, 0));
+    t.checked(c, .{ .start_ms = 1000, .end_ms = 2000, .code = 0, .output = "fine\n" }, 0);
+    const ps = try call(p, a, "GET", "/containers/json");
+    try testing.expect(std.mem.indexOf(u8, ps.body, "(healthy)") != null);
+    try testing.expectEqual(@as(usize, 1), try State.listed(p, a, "healthy"));
+    t.checked(c, .{ .start_ms = 3000, .end_ms = 4000, .code = 7, .output = "lost" }, 0);
+    const now = (try State.health(p, a, "own")).object;
+    // One failure is enough for the image's one retry.
+    try testing.expectEqualStrings("unhealthy", now.get("Status").?.string);
+    try testing.expectEqual(@as(i64, 1), now.get("FailingStreak").?.integer);
+    const log = now.get("Log").?.array.items;
+    try testing.expectEqual(@as(usize, 2), log.len);
+    try testing.expectEqualStrings("fine\n", log[0].object.get("Output").?.string);
+    try testing.expectEqualStrings("1970-01-01T00:00:03.000Z", log[1].object.get("Start").?.string);
+    try testing.expectEqual(@as(i64, 7), log[1].object.get("ExitCode").?.integer);
+
+    // Healthy when it is killed, and Docker's word for it after; starting when it is started again.
+    t.checked(c, .{ .start_ms = 5000, .end_ms = 5000, .code = 0, .output = "" }, 0);
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "POST", "/containers/own/stop?t=0")).status);
+    try testing.expectEqualStrings("unhealthy", (try State.health(p, a, "own")).object.get("Status").?.string);
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "POST", "/containers/own/start")).status);
+    try testing.expectEqualStrings("starting", (try State.health(p, a, "own")).object.get("Status").?.string);
+    t.release(c);
+    held = false;
+    _ = f.finish();
+}
 
 test "docker api: a Compose project's network and volume: made, joined by its containers, shown by inspect and ps, held while they are used, then gone" {
     var fr: FakeRunner = .{};

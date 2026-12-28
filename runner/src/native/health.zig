@@ -53,9 +53,9 @@ const Health = struct {
 
 /// Docker's defaults: a check every 30 s, given 30 s, unhealthy after 3 failures; every 5 s during
 /// a start period.
-const default_interval_ms = 30_000;
-const default_retries = 3;
-const default_start_interval_ms = 5_000;
+pub const default_interval_ms = 30_000;
+pub const default_retries = 3;
+pub const default_start_interval_ms = 5_000;
 
 /// When a service's health checks run and what their outcomes mean, as Docker's health monitor
 /// decides it (moby's `daemon/health.go`). Times are milliseconds since the service started.
@@ -369,6 +369,32 @@ pub const ImageCheck = struct {
     start_period_ns: u64 = 0,
     start_interval_ns: u64 = 0,
     retries: u32 = 0,
+
+    pub fn dupe(c: ImageCheck, a: Allocator) Allocator.Error!ImageCheck {
+        var out = c;
+        const words = try a.alloc([]const u8, c.test_cmd.len);
+        for (c.test_cmd, words) |w, *o| o.* = try a.dupe(u8, w);
+        out.test_cmd = words;
+        return out;
+    }
+
+    /// As Docker writes one, in an image's config and a container's: what is not set left out.
+    pub fn jsonStringify(c: ImageCheck, js: anytype) !void {
+        try js.beginObject();
+        if (c.test_cmd.len > 0) {
+            try js.objectField("Test");
+            try js.write(c.test_cmd);
+        }
+        inline for (.{
+            .{ "Interval", "interval_ns" },        .{ "Timeout", "timeout_ns" },
+            .{ "StartPeriod", "start_period_ns" }, .{ "StartInterval", "start_interval_ns" },
+            .{ "Retries", "retries" },
+        }) |f| if (@field(c, f[1]) != 0) {
+            try js.objectField(f[0]);
+            try js.write(@field(c, f[1]));
+        };
+        try js.endObject();
+    }
 };
 
 /// The service's health check: `--health-cmd` and the other `--health-*` options over the image's

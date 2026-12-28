@@ -199,7 +199,7 @@ gets:
 - the job's network namespace, and the job's cgroup (with its services).
 
 It has no Docker socket and none of the job's cache volumes: only the binds it asks for (below), and
-volumes of its own ([stage 4](#4-compose-networks-names-and-volumes-done)).
+volumes of its own ([stage 4](#4-compose-networks-names-volumes-and-health-checks-done)).
 Whatever is still running when the job ends,
 cancelled or not, is killed and waited for before the job's teardown goes on; its files go with the
 job's directory.
@@ -279,7 +279,7 @@ $PWD:/src` works as it does on GitHub's hosted runners.
 - **The kernel:** `open_tree`, `move_mount` and `mount_setattr` need Linux 5.12. An older kernel
   gets a 501 that says so.
 
-Named and anonymous volumes are [stage 4](#4-compose-networks-names-and-volumes-done)'s;
+Named and anonymous volumes are [stage 4](#4-compose-networks-names-volumes-and-health-checks-done)'s;
 `--volumes-from` and `--mount type=tmpfs` are still 501.
 
 **`docker exec` (#946):** a process in the running container, as `runc exec` starts one. It is
@@ -329,8 +329,8 @@ its zero value (as the CLI sends every one it was not given) asks for nothing.
 - Not yet (501): `--volumes-from`, tmpfs mounts, one mount inside another, stdin
   (`-i`), `--network none` and `--network container:NAME`, a UDP or SCTP port under another number (`-p
   5353:53/udp`), `-p` on an address other than `0.0.0.0`, `::` or `127.0.0.1`, restart
-  policies, resource limits per container, any `--security-opt` but `no-new-privileges`, health
-  checks, and any option not named here.
+  policies, resource limits per container, any `--security-opt` but `no-new-privileges`,
+  and any option not named here.
 
 **Not yet (501, each naming what is missing):** `attach` to a running container's stdin, `top`, `stats`, `cp`, `export`, `pause`, `rename`, `update`, `restart`;
 `docker logs --timestamps`, `--since`, `--until`; a pull by digest; `docker kill -s` with a signal
@@ -470,7 +470,7 @@ and `GET /images/{name}/get` answer the job's image as the tar Docker 25 and lat
 `repositories`, the legacy file older `docker save`s wrote beside `manifest.json`, is not written:
 nothing that reads `manifest.json` needs it.
 
-### 4. Compose (networks, names and volumes: done)
+### 4. Compose (networks, names, volumes and health checks: done)
 
 **Endpoints:** those under `/networks` and `/volumes`, and the container options Compose sets.
 
@@ -523,6 +523,20 @@ A volume in use by any container, running or not, is not removed (409).
 - `Mountpoint` and a mount's `Source` are empty: the directory is no path of the job's.
 - A driver other than `local`, and driver options, are 501.
 
+**Health checks** (`api_health.zig`), from the create (`--health-cmd`, Compose's `healthcheck:`) over
+the image's `HEALTHCHECK`, which a Dockerfile built in the job keeps too. Each check is an exec in the
+container, as its own user, and the container's health is Docker's: `starting`, then `healthy` after
+a check that passes or `unhealthy` after `retries` failures in a row, for as long as it runs.
+`docker inspect` has the last five checks and what they wrote; `docker ps` shows and filters on it.
+`docker compose up --wait` and `depends_on: condition: service_healthy` ask for no more than that.
+
+- A container's checks start at least 100 ms apart, however short an interval is asked for.
+- `localhost` in a container is 127.0.0.1 alone, whatever the host's own hosts file says, as Docker's
+  containers have no `::1`: `wget http://localhost:8080/` finds a server that listens on IPv4 only.
+- The shell form runs under `/bin/sh`: a Dockerfile's `SHELL` is not kept with its image.
+- `services:` have a checker of their own (`health.zig`): it only has to say once that a service is
+  ready.
+
 **Limits**, per job: 64 networks, 256 volumes; per container: 32 networks, 64 aliases on each, 128
 mounts.
 
@@ -531,7 +545,6 @@ mounts.
 `docker compose up -d`, `ps`, `logs`, `exec`, `stop` and `down` (`-v`) work for a file that asks for none
 of these; each is 501 by name:
 
-- **Health checks**, so `depends_on: condition: service_healthy` too.
 - **Restart policies** (`restart: always`).
 - **A container's stdin**, which `docker compose run` always asks for, and `docker run -i`.
 - **`/events`**, which an attached `docker compose up` listens to.

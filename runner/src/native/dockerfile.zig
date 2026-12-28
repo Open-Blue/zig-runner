@@ -32,13 +32,14 @@
 //! platform, `RUN` with a `--mount` other than a cache or a secret, `--network` or `--security`,
 //! `COPY` with `--parents` or
 //! `--exclude`, a heredoc script with a `#!` line, and an escape directive other than `\`.
-//! Metadata Docker records but a Docker action never uses (`EXPOSE`, `VOLUME`, `STOPSIGNAL`, `HEALTHCHECK`, `MAINTAINER`) is accepted and ignored.
+//! Metadata Docker records but a Docker action never uses (`EXPOSE`, `VOLUME`, `STOPSIGNAL`, `MAINTAINER`) is accepted and ignored.
 
 const std = @import("std");
 const logfmt = @import("../logfmt.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const images = @import("images.zig");
+const health = @import("health.zig");
 const layers = @import("layers.zig");
 const layer_view = @import("layer_view.zig");
 const oci_layer = @import("oci/layer.zig");
@@ -49,7 +50,7 @@ const KeyHasher = @import("Store.zig").KeyHasher;
 const Allocator = std.mem.Allocator;
 const View = layer_view.View;
 
-pub const Kind = enum { from, run, copy, add, env, workdir, entrypoint, cmd, arg, user, label, shell, ignored };
+pub const Kind = enum { from, run, copy, add, env, workdir, entrypoint, cmd, arg, user, label, shell, healthcheck, ignored };
 
 /// A heredoc's body, as `RUN <<EOF` and `COPY <<EOF /file` carry one.
 const Heredoc = struct {
@@ -168,12 +169,12 @@ fn directive(line: []const u8) ?struct { name: []const u8, value: []const u8 } {
 
 fn kindOf(word: []const u8) ?Kind {
     const known = [_]struct { []const u8, Kind }{
-        .{ "from", .from },             .{ "run", .run },            .{ "copy", .copy },
-        .{ "add", .add },               .{ "env", .env },            .{ "workdir", .workdir },
-        .{ "entrypoint", .entrypoint }, .{ "cmd", .cmd },            .{ "arg", .arg },
-        .{ "user", .user },             .{ "label", .label },        .{ "shell", .shell },
-        .{ "expose", .ignored },        .{ "volume", .ignored },     .{ "stopsignal", .ignored },
-        .{ "healthcheck", .ignored },   .{ "maintainer", .ignored },
+        .{ "from", .from },               .{ "run", .run },            .{ "copy", .copy },
+        .{ "add", .add },                 .{ "env", .env },            .{ "workdir", .workdir },
+        .{ "entrypoint", .entrypoint },   .{ "cmd", .cmd },            .{ "arg", .arg },
+        .{ "user", .user },               .{ "label", .label },        .{ "shell", .shell },
+        .{ "expose", .ignored },          .{ "volume", .ignored },     .{ "stopsignal", .ignored },
+        .{ "healthcheck", .healthcheck }, .{ "maintainer", .ignored },
     };
     for (known) |k| if (std.ascii.eqlIgnoreCase(word, k[0])) return k[1];
     return null;
@@ -994,6 +995,8 @@ const Planner = struct {
                     st.cfg.cmd = try p.command(&st, x);
                     st.cmd_set = true;
                 },
+                // Kept with the image: what checks a container of it (`api_health.zig`).
+                .healthcheck => st.cfg.healthcheck = try p.healthcheck(x),
                 .run => {
                     // `--mount=type=cache` and `type=secret` flags taken off the front; any other
                     // flag refused.
@@ -1129,6 +1132,49 @@ const Planner = struct {
             }
         }
         return std.mem.concat(arena, []const u8, &.{ st.shell, &.{script} });
+    }
+
+    /// `HEALTHCHECK [--interval=... --timeout=... --start-period=... --start-interval=...
+    /// --retries=N] CMD command`, or `HEALTHCHECK NONE`, which drops the base image's.
+    fn healthcheck(p: *Planner, ins: Instruction) !health.ImageCheck {
+        const arena = p.arena;
+        var check: health.ImageCheck = .{};
+        var text = ins.text;
+        while (std.mem.startsWith(u8, text, "--")) {
+            const end = std.mem.indexOfAny(u8, text, " \t") orelse text.len;
+            const flag = text[0..end];
+            text = std.mem.trimStart(u8, text[end..], " \t");
+            const eq = std.mem.indexOfScalar(u8, flag, '=') orelse
+                return p.refuseFmt(ins.line, "`HEALTHCHECK {s}` has no value", .{flag});
+            const value = flag[eq + 1 ..];
+            if (std.mem.eql(u8, flag[0..eq], "--retries")) {
+                check.retries = std.fmt.parseInt(u32, value, 10) catch
+                    return p.refuseFmt(ins.line, "`HEALTHCHECK {s}` is not a number", .{flag});
+                continue;
+            }
+            const field = inline for (.{
+                .{ "--interval", "interval_ns" },         .{ "--timeout", "timeout_ns" },
+                .{ "--start-period", "start_period_ns" }, .{ "--start-interval", "start_interval_ns" },
+            }) |f| {
+                if (std.mem.eql(u8, flag[0..eq], f[0])) break &@field(check, f[1]);
+            } else return p.refuseFmt(ins.line, "`HEALTHCHECK {s}` is not an option of Docker's", .{flag});
+            const ms = health.parseDurationMs(value) orelse
+                return p.refuseFmt(ins.line, "`HEALTHCHECK {s}` is not a duration, as 5s or 1m30s", .{flag});
+            field.* = @as(u64, ms) * std.time.ns_per_ms;
+        }
+        const end = std.mem.indexOfAny(u8, text, " \t") orelse text.len;
+        const rest = std.mem.trim(u8, text[end..], " \t");
+        if (std.ascii.eqlIgnoreCase(text[0..end], "NONE")) {
+            if (rest.len > 0) return p.refuse(ins.line, "`HEALTHCHECK NONE` takes no arguments");
+            return .{ .test_cmd = &.{"NONE"} };
+        }
+        if (!std.ascii.eqlIgnoreCase(text[0..end], "CMD") or rest.len == 0)
+            return p.refuse(ins.line, "`HEALTHCHECK` takes `CMD` and a command, or `NONE`");
+        check.test_cmd = if (try jsonForm(arena, rest)) |words_|
+            try std.mem.concat(arena, []const u8, &.{ &.{"CMD"}, words_ })
+        else
+            try std.mem.concat(arena, []const u8, &.{ &.{"CMD-SHELL"}, &.{rest} });
+        return check;
     }
 
     const PlannedCopy = struct { op: Copy, evaluated: []const u8, reads: []const u8 };
@@ -2687,6 +2733,36 @@ test "plan: LABELs in the image's config: the base's first, a later one over an 
     try std.testing.expect(p.stages[0].steps[1].op == .none);
     const other = try planOf(arena, "FROM base AS one\nARG V=2\nLABEL version=9", &f, &ctx);
     try std.testing.expect(!std.mem.eql(u8, &p.stages[0].steps[1].key, &other.stages[0].steps[1].key));
+}
+
+test "plan: HEALTHCHECK in the image's config: its options, both forms of its command, the base's kept, and NONE" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var f: FixedBases = .{ .arena = arena, .config = .{ .rootfs = "", .healthcheck = .{ .test_cmd = &.{ "CMD", "/base" } } } };
+    var ctx: Fixed = .{};
+    const p = try planOf(arena,
+        \\FROM base AS kept
+        \\ENV A=1
+        \\FROM kept AS shell
+        \\HEALTHCHECK --interval=1m30s --timeout=2s --start-period=1s --start-interval=500ms --retries=4 \
+        \\  CMD curl -f http://localhost/ || exit 1
+        \\FROM shell AS words
+        \\healthcheck cmd ["/ready", "-q"]
+        \\FROM words
+        \\HEALTHCHECK NONE
+    , &f, &ctx);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "CMD", "/base" }), p.stages[0].config.healthcheck.?.test_cmd);
+    const shell = p.stages[1].config.healthcheck.?;
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "CMD-SHELL", "curl -f http://localhost/ || exit 1" }), shell.test_cmd);
+    try std.testing.expectEqual(@as(u64, 90_000_000_000), shell.interval_ns);
+    try std.testing.expectEqual(@as(u64, 2_000_000_000), shell.timeout_ns);
+    try std.testing.expectEqual(@as(u64, 1_000_000_000), shell.start_period_ns);
+    try std.testing.expectEqual(@as(u64, 500_000_000), shell.start_interval_ns);
+    try std.testing.expectEqual(@as(u32, 4), shell.retries);
+    // Another HEALTHCHECK is the whole of it: nothing of the one before.
+    try std.testing.expectEqualDeep(@as(?health.ImageCheck, .{ .test_cmd = &.{ "CMD", "/ready", "-q" } }), p.stages[2].config.healthcheck);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"NONE"}), p.stages[3].config.healthcheck.?.test_cmd);
 }
 
 test "plan: ARG scopes: before FROM only FROM sees it, a stage redeclares it, platform arguments are the runner's" {
