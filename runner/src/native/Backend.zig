@@ -6151,7 +6151,9 @@ fn provision(b: *Backend, img: oci.Image, script: []const u8, err_msg: *[]const 
     }
     var ph: Store.KeyHasher = .plain("below a provisioning");
     ph.field(img.manifest);
-    ph.field(if (b.how.userns == .mapped) "" else "rootless");
+    // "owners": a root runner up to v1.2.0 kept trees whose nested directories were nobody's,
+    // under a key without it.
+    ph.field(if (b.how.userns == .mapped) "owners" else "rootless");
     var kh: Store.KeyHasher = .init(.step);
     kh.core(ph.final(), script, vars.items);
     const key_hex = Store.hex(kh.final());
@@ -6200,7 +6202,7 @@ const Provision = struct {
         defer b.workdir = workdir;
         var out: Captured = .{ .arena = arena };
         const ended = try b.exec(p.script, p.env, &.{}, 0, 0, out.output());
-        const top = b.layers.items[b.layers.items.len - 1];
+        const top = &b.layers.items[b.layers.items.len - 1];
         const upper = top.path;
         // The step's layer is consumed; the job's other layers, if any, stay.
         defer {
@@ -6212,10 +6214,12 @@ const Provision = struct {
             p.why = try std.fmt.allocPrint(arena, "{s}{s} (exit {d})", .{ ended.failure, out.tailLines(8), ended.code });
             return error.ProvisionFailed;
         }
-        // On a root runner the layer belongs to the job's range of ids (unless its upper was written
-        // through an idmapped mount, with the image's own already): back to the image's.
-        const shift: u32 = if (b.how.userns == .mapped and !top.canonical) b.idBase() else 0;
-        ImageStore.flatten(arena, b.io, p.img.rootfs, .{ .dir = upper, .id_shift = shift }, try std.fmt.allocPrint(arena, "{s}/rootfs", .{dir})) catch |e| {
+        // The rootfs is a tree with the image's ids, and so must the layer be.
+        b.canonicalize(top) catch |e| {
+            p.why = "its layer could not be given the image's ids";
+            return e;
+        };
+        ImageStore.flatten(arena, b.io, p.img.rootfs, upper, try std.fmt.allocPrint(arena, "{s}/rootfs", .{dir})) catch |e| {
             p.why = try std.fmt.allocPrint(arena, "its layer could not be flattened: {s}", .{@errorName(e)});
             return e;
         };
@@ -11411,6 +11415,62 @@ test "native provisioning: a step on the pulled image, flattened and kept under 
     // A failing script fails with its output's last line, and leaves nothing under its key.
     try std.testing.expectError(error.BaseContainerFailed, b.provision(pulled, "echo the reason; exit 7", &err_msg));
     try std.testing.expect(std.mem.indexOf(u8, err_msg, "the reason (exit 7)") != null);
+}
+
+test "root runner: a provisioned image has the ids its script gave, however deep, linked or set-id" {
+    try requireRoot();
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    const img = try testregistry.testImage(arena, "test/prov", "1", try testImageLayers(arena), "\"PATH=/usr/bin:/bin\"", false);
+    var server: testregistry.Server = .{ .routes = img.routes };
+    try server.start();
+    defer server.stop();
+    // Written through an idmapped mount, and shifted after the step.
+    for ([_]bool{ true, false }) |idmapped| {
+        var b = try init(arena, io, std.testing.allocator, cfg);
+        defer b.deinit();
+        b.idmapped_upper = idmapped;
+        b.idmapped_min_entries = 0;
+        var why: []const u8 = "";
+        const pulled = try b.pull(try server.image(arena, "test/prov:1"), null, &why);
+        // Directories below new ones, below one the image has and below one made again (opaque);
+        // a file with two names; a set-id one. The script differs, so each way has its own key.
+        const script = try std.fmt.allocPrint(arena, "true {} && mkdir -p /srv/a/b/c /root/d/e && " ++
+            "rm -r /home/app && mkdir -p /home/app/f/g && echo x > /srv/a/b/one && " ++
+            "ln /srv/a/b/one /srv/a/two && ln -s two /srv/a/link && " ++
+            "chown -R 1001:1002 /srv/a /root/d /home/app/f && chmod 6755 /srv/a/b/one && " ++
+            "chmod 2775 /srv/a/b/c", .{idmapped});
+        var err_msg: []const u8 = "";
+        const rootfs = b.provision(pulled, script, &err_msg) catch |e| {
+            std.debug.print("provision: {s}\n", .{err_msg});
+            return e;
+        };
+        const Want = struct { []const u8, u32, u32, u32 };
+        for ([_]Want{
+            .{ "srv", 0, 0, 0o755 },                .{ "srv/a", 1001, 1002, 0o755 },
+            .{ "srv/a/b", 1001, 1002, 0o755 },      .{ "srv/a/b/c", 1001, 1002, 0o2775 },
+            .{ "root", 0, 0, 0o755 },               .{ "root/d", 1001, 1002, 0o755 },
+            .{ "root/d/e", 1001, 1002, 0o755 },     .{ "home/app", 0, 0, 0o755 },
+            .{ "home/app/f", 1001, 1002, 0o755 },   .{ "home/app/f/g", 1001, 1002, 0o755 },
+            .{ "srv/a/b/one", 1001, 1002, 0o6755 }, .{ "srv/a/two", 1001, 1002, 0o6755 },
+            .{ "srv/a/link", 1001, 1002, 0o777 },   .{ "etc/passwd", 0, 0, 0o644 },
+        }) |w| {
+            const p = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ rootfs, w[0] }, 0);
+            var st: std.os.linux.Statx = undefined;
+            const mask: std.os.linux.STATX = .{ .UID = true, .GID = true, .MODE = true };
+            const rc = std.os.linux.statx(std.os.linux.AT.FDCWD, p, std.os.linux.AT.SYMLINK_NOFOLLOW, mask, &st);
+            try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+            std.testing.expectEqualSlices(u32, &.{ w[1], w[2], w[3] }, &.{ st.uid, st.gid, st.mode & 0o7777 }) catch |e| {
+                std.debug.print("{s}, idmapped {}: {d}:{d} {o}\n", .{ w[0], idmapped, st.uid, st.gid, st.mode });
+                return e;
+            };
+        }
+    }
 }
 
 test "native pre-provisioned image: pulled as the rootfs; nothing pinned, a stale pin or the setting leaves it to apt; a failed pull says why" {

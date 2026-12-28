@@ -441,7 +441,7 @@ fn makeImage(_: *anyopaque, dir: []const u8) anyerror!void {
 fn makeFlat(_: *anyopaque, dir: []const u8) anyerror!void {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
-    try OciStore.flatten(a.allocator(), std.testing.io, flat_lower, .{ .dir = flat_upper }, try print(a.allocator(), "{s}/fs", .{dir}));
+    try OciStore.flatten(a.allocator(), std.testing.io, flat_lower, flat_upper, try print(a.allocator(), "{s}/fs", .{dir}));
 }
 
 fn makeOther(_: *anyopaque, dir: []const u8) anyerror!void {
