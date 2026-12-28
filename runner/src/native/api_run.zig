@@ -22,6 +22,7 @@
 //! can ask, and one at a time with builds. The container's run then uses nothing of the Backend's
 //! but what it was given at its start.
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const Allocator = std.mem.Allocator;
 const Backend = @import("Backend.zig");
@@ -321,8 +322,8 @@ pub const Runs = struct {
         }
         // From here the run is the table's to know of: it runs, or it ends with why not.
         given = true;
-        table.started(c, run.control(), null, realMs());
         const thread = std.Thread.spawn(.{ .stack_size = run_stack }, Run.main, .{run}) catch |e| {
+            table.started(c, run.control(), null, realMs());
             table.finish(c, 125, switch (e) {
                 error.OutOfMemory => "the container's thread could not start: out of memory",
                 else => "the container's thread could not start",
@@ -341,6 +342,22 @@ pub const Runs = struct {
         return null;
     }
 };
+
+/// A test's: each run of a container called `held…` waits before it has a helper (`hold`).
+pub var test_hold: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+
+/// Says `held` in the container's log, then waits for a container called `go-<its name>-<how many
+/// times it has run again>`, or for a stop.
+fn hold(t: *docker_containers.Table, a: Allocator, c: *docker_containers.Container) !void {
+    const snap = try t.snapshot(a, c);
+    if (!std.mem.startsWith(u8, snap.name, "held")) return;
+    const go = try std.fmt.allocPrint(a, "go-{s}-{d}", .{ snap.name, snap.restarts });
+    t.output(c, .stdout, "held\n");
+    while (!t.isStopping(c)) {
+        if (t.find(go)) |g| return t.release(g) else |_| {}
+        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 1_000_000 }, null);
+    }
+}
 
 /// `nobody` in the job's range of ids, as the services' relay runs.
 const nobody = 65534;
@@ -376,6 +393,10 @@ const Run = struct {
     mounts: []linux.fd_t = &.{},
     /// Readable once the helper is gone: the stderr reader takes what is left and ends.
     stop_fd: linux.fd_t = -1,
+    /// The table knows of its first run (`up`).
+    announced: bool = false,
+    /// The health checks' thread of this run.
+    checker: ?std.Thread = null,
     /// Its first process has ended once.
     done: std.atomic.Value(bool) = .init(false),
     refs: std.atomic.Value(u32) = .init(2),
@@ -404,10 +425,15 @@ const Run = struct {
         gpa.destroy(r);
     }
 
+    /// The run that `control` and `output` gave out as their `ptr`.
+    fn of(ptr: *anyopaque) *Run {
+        return @ptrCast(@alignCast(ptr));
+    }
+
     /// The table's `Control`: KILL stops it for good (a helper still starting too), TERM and INT
     /// warn it (`sandbox.Running.warn`).
     fn signal(ptr: *anyopaque, sig: linux.SIG) bool {
-        const r: *Run = @ptrCast(@alignCast(ptr));
+        const r = of(ptr);
         const io = r.runs.io;
         if (sig == .KILL) {
             r.running.stop(io);
@@ -419,7 +445,7 @@ const Run = struct {
     /// The table's `Control.execFn`, under its lock (so the run is there): what `docker exec`
     /// needs of the container, copied into `a`. Null once its helper has ended.
     fn execTarget(ptr: *anyopaque, a: Allocator) anyerror!?container_exec.Target {
-        const r: *Run = @ptrCast(@alignCast(ptr));
+        const r = of(ptr);
         const h = r.running.helperOf(r.runs.io) orelse return null;
         errdefer _ = linux.close(h.pidfd);
         const spec = r.spec;
@@ -476,7 +502,7 @@ const Run = struct {
                     failure = why;
                     t.output(c, .stderr, std.fmt.allocPrint(a, "zig-runner: the container was not run again: {s}\n", .{why}) catch
                         "zig-runner: the container was not run again\n");
-                } else if (t.resumed(c, r.control(), realMs())) continue;
+                } else continue;
             };
             // Before it is seen to have ended, so a container started next may publish the port.
             r.stopRelay();
@@ -496,10 +522,7 @@ const Run = struct {
         const t = r.table;
         const c = r.c;
         const reader: ?std.Thread = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, readStderr, .{r}) catch null;
-        const checker: ?std.Thread = if (t.healthWait(c, 0) == null) null else std.Thread.spawn(.{ .stack_size = check_stack }, checkHealth, .{r}) catch |e| blk: {
-            logfmt.warn("container_not_checked", "container={f} err={t}", .{ logfmt.q(&c.id), e });
-            break :blk null;
-        };
+        if (builtin.is_test) if (test_hold) hold(t, a, c) catch |e| std.debug.panic("the hold: {t}", .{e});
         var ended = sandbox.run(a, r.runs.io, r.argv_prefix, r.spec, &r.running, r.output()) catch |e|
             sandbox.Ended{ .code = 125, .failure = @errorName(e) };
         // The helper is gone, and with it every process of the container: no writer is left.
@@ -509,7 +532,13 @@ const Run = struct {
             var buf: [stderr_buf]u8 = undefined;
             r.drainStderr(&buf);
         }
-        if (checker) |th| th.join();
+        if (r.checker) |th| th.join();
+        r.checker = null;
+        // A first run that got no helper: it has run, and failed.
+        if (!r.announced) {
+            r.announced = true;
+            t.started(c, r.control(), null, realMs());
+        }
         r.done.store(true, .release);
         if (ended.killed) ended.failure = "";
         if (ended.failure.len > 0) {
@@ -520,6 +549,24 @@ const Run = struct {
         if (ended.code != 0 and !ended.killed and ended.failure.len == 0) if (t.portNote(a, c) catch null) |note|
             t.output(c, .stderr, note);
         return ended;
+    }
+
+    /// `sandbox.Output.upFn`: the helper is there, so an exec and a stop find it, and has yet to
+    /// be told its program. Only now is the container running to the API's clients, as Docker says
+    /// it once its process is there. False when it was stopped in the pause before this run.
+    fn up(ptr: *anyopaque) bool {
+        const r = of(ptr);
+        if (r.announced) {
+            if (!r.table.resumed(r.c, r.control(), realMs())) return false;
+        } else {
+            r.announced = true;
+            r.table.started(r.c, r.control(), null, realMs());
+        }
+        if (r.table.healthWait(r.c, 0) != null) r.checker = std.Thread.spawn(.{ .stack_size = check_stack }, checkHealth, .{r}) catch |e| blk: {
+            logfmt.warn("container_not_checked", "container={f} err={t}", .{ logfmt.q(&r.c.id), e });
+            break :blk null;
+        };
+        return true;
     }
 
     /// What one run used up made anew for the next: its stderr's reading end, its stop, and its
@@ -602,11 +649,11 @@ const Run = struct {
     }
 
     fn output(r: *Run) sandbox.Output {
-        return .{ .ptr = r, .chunkFn = chunk };
+        return .{ .ptr = r, .chunkFn = chunk, .upFn = up };
     }
 
     fn chunk(ptr: *anyopaque, bytes: []const u8) void {
-        const r: *Run = @ptrCast(@alignCast(ptr));
+        const r = of(ptr);
         r.table.output(r.c, .stdout, bytes);
     }
 
