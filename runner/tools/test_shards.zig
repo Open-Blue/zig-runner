@@ -1171,10 +1171,11 @@ fn runOne(run: *Run, shard: *?Shard, id: u8, index: u32) void {
         });
     } else if (flags.status == .skip) {
         _ = run.skipped.fetchAdd(1, .monotonic);
-        // A test that says why it skipped (a native one that cannot make a sandbox) keeps saying
-        // it, on one line; a silent skip is silent.
-        const why = std.mem.trim(u8, text, " \r\n");
-        if (why.len > 0) {
+        // On one line, with why when the test said it (a native one that cannot make a sandbox).
+        // One that did not is named too: a test that never runs anywhere has to be seen.
+        const said = std.mem.trim(u8, text, " \r\n");
+        const why = if (said.len > 0) said else "the test does not say why";
+        {
             const line = run.gpa.dupe(u8, why) catch return;
             defer run.gpa.free(line);
             std.mem.replaceScalar(u8, line, '\n', ' ');

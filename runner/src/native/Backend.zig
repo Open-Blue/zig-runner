@@ -11922,7 +11922,17 @@ fn cachedConfig(arena: Allocator, tmp: *std.testing.TmpDir) !struct { cfg: Confi
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const shared = try std.fmt.allocPrint(arena, "{s}/shared", .{root});
     // On a root runner the job's root is nobody on the host.
-    _ = std.os.linux.chmod(try arena.dupeSentinel(u8, shared, 0), 0o777);
+    const shared_z = try arena.dupeSentinel(u8, shared, 0);
+    _ = std.os.linux.chmod(shared_z, 0o777);
+    // What one job makes there the next can write, whichever slot's ids each got: other tests' jobs
+    // take slots at the same time. A default ACL (version 2; the owner, the group and the others,
+    // each with every permission), as the steps' umask would take that from the mode.
+    const all_may = "\x02\x00\x00\x00" ++
+        "\x01\x00\x07\x00\xff\xff\xff\xff" ++
+        "\x04\x00\x07\x00\xff\xff\xff\xff" ++
+        "\x20\x00\x07\x00\xff\xff\xff\xff";
+    const acl = std.os.linux.setxattr(shared_z, "system.posix_acl_default", all_may, all_may.len, 0);
+    if (std.os.linux.errno(acl) != .SUCCESS) std.debug.print("no default ACL on {s}\n", .{shared});
     cfg.binds = try std.mem.concat(arena, sandbox.Spec.Bind, &.{
         cfg.binds,
         &.{.{ .host = shared, .at = "/shared", .read_only = false }},
@@ -15412,7 +15422,7 @@ test "native docker api: a buildx build FROM a private image has the client's do
     const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
     if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
     try std.testing.expect(got.res.succeeded);
-    if (std.mem.indexOf(u8, got.text, "buildx: none") != null) return;
+    if (std.mem.indexOf(u8, got.text, "buildx: none") != null) return skip(false, "no docker buildx on this machine");
     errdefer std.debug.print("{s}\n", .{got.text});
     try expectAll(got.text, &.{ "from the image", "loaded: sha256:" });
     try std.testing.expect(std.mem.indexOf(u8, got.text, "build: failed") == null);
@@ -15481,7 +15491,7 @@ test "native docker api: docker buildx build with the docker driver, as build-pu
     const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
     if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
     try std.testing.expect(got.res.succeeded);
-    if (std.mem.indexOf(u8, got.text, "buildx: none") != null) return;
+    if (std.mem.indexOf(u8, got.text, "buildx: none") != null) return skip(false, "no docker buildx on this machine");
     // --load: the image the job's, its ID what buildx wrote, its labels both, the args its RUN's,
     // the ignored file not sent.
     // What the step printed, not its script's line that printed it.
@@ -15593,7 +15603,7 @@ test "native docker api: docker buildx with setup-buildx-action's default docker
     const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
     if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
     try std.testing.expect(got.res.succeeded);
-    if (std.mem.indexOf(u8, got.text, "buildx: none") != null) return;
+    if (std.mem.indexOf(u8, got.text, "buildx: none") != null) return skip(false, "no docker buildx on this machine");
     try expectAll(got.text, &.{
         "inspect: Driver: docker-container",
         "inspect: Status: running",
@@ -15779,7 +15789,7 @@ test "native docker api: docker buildx build --cache-from and --cache-to type=gh
             const got = try runNativeJob(arena, fork, job, .root);
             if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
             try std.testing.expect(got.res.succeeded);
-            if (std.mem.indexOf(u8, got.text, "buildx: none") != null) return;
+            if (std.mem.indexOf(u8, got.text, "buildx: none") != null) return skip(false, "no docker buildx on this machine");
             try expectAll(got.text, &.{
                 "made: 42",
                 "exporting cache to the runner's layer store (type=gha)",
@@ -15791,7 +15801,7 @@ test "native docker api: docker buildx build --cache-from and --cache-to type=gh
     const first = try runNativeJob(arena, cfg, job, .root);
     if (!first.res.succeeded) std.debug.print("{s}\n", .{first.text});
     try std.testing.expect(first.res.succeeded);
-    if (std.mem.indexOf(u8, first.text, "buildx: none") != null) return;
+    if (std.mem.indexOf(u8, first.text, "buildx: none") != null) return skip(false, "no docker buildx on this machine");
     try expectAll(first.text, &.{
         "importing cache from the runner's layer store (type=gha)",
         "nothing is fetched from GitHub's cache service",
@@ -15912,7 +15922,7 @@ test "native docker api: docker buildx build --secret: a RUN's secret mounts as 
     const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
     if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
     try std.testing.expect(got.res.succeeded);
-    if (std.mem.indexOf(u8, got.text, "buildx: none") != null) return;
+    if (std.mem.indexOf(u8, got.text, "buildx: none") != null) return skip(false, "no docker buildx on this machine");
     const root = std.os.linux.geteuid() == 0;
     try expectAll(got.text, &.{
         // At /run/secrets/<id>, 0400 and root's, the value's length; nothing else there.
@@ -16519,7 +16529,7 @@ test "native docker api: the docker CLI's docker run, -d, logs, ps, inspect, wai
     const got = try runNativeJob(arena, cfg, testJob(&.{testStep(cli)}), .root);
     if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
     try std.testing.expect(got.res.succeeded);
-    if (std.mem.indexOf(u8, got.text, "cli: none") != null) return;
+    if (std.mem.indexOf(u8, got.text, "cli: none") != null) return skip(false, "no docker CLI on this machine");
     try expectAll(got.text, &.{
         "Unable to find image 'zr-test/run:1' locally",
         "cli exit: 3",
