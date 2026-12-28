@@ -938,6 +938,7 @@ pub fn execute(
         .zig_seeds_unverified = zig_seeds.unverified,
         .zig_seed_registry = cfg.zig_seed_registry,
         .step_cache = c.cfg.step_cache,
+        .hooks = c.cfg.hooks,
         .step_user = c.cfg.step_user,
         .provisioned_image = c.cfg.provisioned_image,
         .cancel = cancel,

@@ -445,6 +445,47 @@ A job without `container:` runs on the release its `runs-on` names, as on GitHub
 
 What each image has: [native-backend.md](native-backend.md#the-default-images-tools).
 
+### Job hooks
+
+Two settings in the runner's own environment run a script of yours around every job, on GitHub,
+Gitea and Forgejo alike. They have the names GitHub's runner gives them, and each is the absolute
+path of a `.sh` or `.ps1` file on the host:
+
+```sh
+ACTIONS_RUNNER_HOOK_JOB_STARTED=/etc/zig-runner/job-started.sh
+ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/etc/zig-runner/job-completed.sh
+```
+
+The first is the step "Set up runner", before the job's containers and its first step. The second
+is "Complete runner", after its last post step and the containers' stop; it runs whether the job
+succeeded, failed or was cancelled. As on GitHub, a hook that exits with anything but 0 fails the
+job (after a failed start only steps with `if: always()` or `failure()` run), it has no timeout of
+its own, and workflow commands and files such as `GITHUB_ENV` and `GITHUB_STEP_SUMMARY` work in it.
+A job that fails in "Set up job" runs neither.
+
+The differences from GitHub's runner:
+
+- **A hook runs in the job's sandbox, never on the host.** It is a step like the job's own, with the
+  same user, files and limits, in the `container:` image when the job has one. It cannot clean up
+  the host, read the host's files or use its credentials. GitHub's hooks run on the host as the
+  runner's user.
+- **Only the one file is there,** read-only. The runner reads it again for each job (at most 1 MiB),
+  so an edit needs no restart, and a script it `source`s from beside it is not found.
+- **It starts with the runner's environment for a step,** without the workflow's `env:`, the job
+  container's `env:` or what steps wrote to `GITHUB_ENV` and `GITHUB_PATH`. (GitHub's does see
+  `GITHUB_PATH`.)
+- **A bad path stops the runner at start-up,** and fails the `job-hooks` line of `--check`. If the
+  file goes away later, each job fails at that step, as on GitHub.
+- **It always runs,** so the steps after a started hook always run too: with one set, no step's
+  result is replayed from the step cache.
+
+A `.ps1` hook needs `pwsh` in the image. Do not put secrets in a script: the job can read it.
+
+A job cannot set, change or skip a hook. But the completed hook runs where the job has been: a job
+that is root in its sandbox can have replaced `bash`, and a `container:` job chose the image. So
+use the started hook of jobs without `container:` to enforce something, and the completed hook to
+report.
+
 ## Checking a machine
 
 `zig-runner --check` says whether this machine can run native jobs with the runner's settings,
@@ -486,6 +527,7 @@ every check whatever came before:
 | `sandbox` | one step's sandbox, running `true`, cannot be made |
 | `apparmor` | a rootless runner's sandbox failed and Ubuntu restricts user namespaces (the line says how to install the runner's profile) |
 | `services` | never: a rootless runner that lacks what a job's own network and ids need says what (a `skip`), and such a job fails in "Set up job" ("Rootless runners and services") |
+| `job-hooks` | (only with a hook set) a job hook's path is not absolute, not a `.sh` or `.ps1` file, or cannot be read ("Job hooks") |
 | `rootfs` | `RUNNER_NATIVE_ROOTFS` is set and cannot be read |
 | `image` | (`--check=pull` only) the default image cannot be pulled, or a step cannot run in it |
 
