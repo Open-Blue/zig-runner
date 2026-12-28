@@ -1,6 +1,0 @@
-component: Docker and services
-kind: Fixed
-body: '`docker buildx build` and `docker compose build` in a `run:` step work after `setup-buildx-action`; they failed reading the event file. Compose 2 can build images too.'
-time: 2026-12-28T14:05:25.595645-05:00
-custom:
-    PR: "1012"

@@ -1,6 +1,0 @@
-component: Jobs and steps
-kind: Fixed
-body: 'A slow download from ziglang.org no longer holds up a job or a start: Zig releases are checked in the background, and a job that comes first runs without the ready-made cache.'
-time: 2026-12-28T13:08:54.698002-05:00
-custom:
-    PR: "1011"

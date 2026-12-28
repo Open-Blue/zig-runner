@@ -1,6 +1,0 @@
-component: Jobs and steps
-kind: Added
-body: An image layer unpacks while it still downloads, and the default image is unpacked without its compressed copy on disk, so the first job on an empty store starts sooner.
-time: 2026-12-28T09:18:52.964826-05:00
-custom:
-    PR: ""
