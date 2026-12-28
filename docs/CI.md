@@ -33,13 +33,13 @@ its tests need, and Stress loads the whole machine it is on.
 
 | Job | Pool | Why |
 | --- | --- | --- |
-| Tests (x86_64), Tests (arm64) | yes | `zig build test` in a native step, as on prod; the native backend's own tests skip there (a step cannot make sandboxes), and run in Native tests as root and the cold lane. Tests (arm64) runs on 16 KiB pages there, as prod. |
+| Tests (x86_64), Tests (arm64) | yes | `zig build test` in a native step, as on prod; the native backend's own tests skip there (a step cannot make sandboxes), and run in Root tests and the cold lane. Tests (arm64) runs on 16 KiB pages there, as prod. |
 | Release builds, Release builds (arm64), Binaries (check), Binaries (same as zig build) | yes | Zig cross-compiles, checksec and an artifact: nothing a native step lacks. |
 | Changes (`ci` and `release`) | yes | a git diff (`changes.sh`) that every other job waits for: on the pool it starts at once, where a hosted runner kept the whole run waiting for minutes. A fetch or diff that fails there runs everything, so the move can only cost time. |
 | Database tests | yes | TimescaleDB is the job's service container (`services:` are native on the pool's root runners), its TLS set up over SQL once it is healthy (`ci-database.sh tls`), so no step needs Docker; on GitHub's runner too, about 25 s before the first step there. ThreadSanitizer needs the pool's hosts at `vm.mmap_rnd_bits=28` ([OPERATIONS.md](OPERATIONS.md), "The pre-prod pool"): with Ubuntu's 32 its runtime turns ASLR off with `personality`, which the step's seccomp filter refuses. |
 | Tests (x86_64, cold) | no | the merge queue's second Tests (x86_64), on purpose cold and hosted: a build that works only with a warm cache, or only on the pool, fails here, and the rootless native tests, the overlayfs pass and the full-disk test run on every merge. |
 | Tests (arm64, cold) | no | the same for Tests (arm64), on GitHub's arm64 runner: the rootless native tests, the image preflight and the 4 KiB page check, as before the pool. |
-| Native tests as root (×4) | no | they make sandboxes (namespaces, mounts, nftables, cgroups) as root; a native step has Docker's seccomp and no host root. |
+| Root tests (×8) | no | they make sandboxes (namespaces, mounts, nftables, cgroups) as root; a native step has Docker's seccomp and no host root. |
 | End to end | no | it runs the runner as root with sudo and needs Docker (`docker export`) and the `e2e` environment's secret, which no pool job gets. |
 | Live runner build | yes | Zig builds the runner the two Live jobs run, once for both, and passes it on as an artifact. |
 | Live gitea, Live forgejo | no | the runner in a `docker run --privileged` container, which a job's Docker API refuses. |
@@ -53,8 +53,8 @@ CI may cache and parallelise for speed. The cost of a cold build is measured on 
 ## Required checks
 
 The ruleset for `main` requires these, and each reports on every pull request and in the merge
-queue: "Workflows", "Tests (x86_64)", "Tests (x86_64, cold)", "Tests (arm64)", "Tests (arm64, cold)", "Native tests as root (…)" in two parts
-per architecture, "Database tests", "End to end", `release`'s "Binaries (check)", "Binaries
+queue: "Workflows", "Tests (x86_64)", "Tests (x86_64, cold)", "Tests (arm64)", "Tests (arm64, cold)", the four "Native tests as root (…)"
+(gates over Root tests, below), "Database tests", "End to end", `release`'s "Binaries (check)", "Binaries
 (same as zig build)", "Release builds", "Release builds (arm64)" and "Image", and `security`'s
 "Secrets".
 
@@ -71,9 +71,9 @@ top of `main` anyway:
 
 - End to end and Live Gitea and Forgejo are skipped on a pull request by their `if:`, which a
   required check counts as passing.
-- Native tests as root runs its parts' steps only in a merge group (its `PARTS`). On a pull request
-  the parts still report under their names (below), on the pool's runner for this repository's
-  pull requests, where they wait for nothing, and on a hosted one for a fork's.
+- Root tests, the native backend's root-only tests in four parts per architecture, are skipped on a
+  pull request too. No ruleset names them: the four required "Native tests as root (…)" are gates
+  that wait for them (below).
 - The cold lanes were already merge-queue only (below).
 
 A failure these find is found in the queue, not on the pull request: the queue takes the pull
@@ -95,9 +95,11 @@ code: another file, no file at all, a push to `main`, or a Changes job that fail
 the heavy jobs running, never skipped. `codeql` skips the same files with `paths-ignore`, as
 none of its checks is required.
 
-"Native tests as root" is the exception: a matrix job skipped as a whole reports one check under
-its unexpanded name, so the four required checks named for its parts would never report and would
-hold the merge. It always runs, and its parts skip their own steps (on a pull request too: above).
+Root tests are a matrix, and a matrix job skipped as a whole reports one check under its unexpanded
+name, so no required check names its parts. The four that the ruleset has, "Native tests as root
+(…)", are jobs of their own (`native-root-gate-*`) that wait for the parts. Each is skipped, and takes
+no runner, when every part passed or none had to run, and otherwise runs and fails. How many parts
+there are is therefore `ci.yml`'s to change, with no change to the ruleset.
 
 What reads these files still runs: Workflows (changie's entries in `.changes/`) and `security`'s
 Secrets (every file) are never skipped. A check that starts reading docs must run on a docs-only
@@ -151,7 +153,7 @@ Dependency updates come from Dependabot (`.github/dependabot.yml`), as in action
   authority and is higher by the page cache. `proc` misses processes that double-fork away from the
   command and commands shorter than one 0.2 s sample (`unavailable`, as before); on TERM or INT the
   script stops the command and its sampler and removes its temp file.
-- **Native tests as root**: the native backend's root-only tests, in two parts per architecture,
+- **Root tests**: the native backend's root-only tests, in four parts per architecture, on a machine each since they run one at a time,
   split by measured time: the tests of a second and more (`test_shards.zig`'s `heavy`, refreshed
   from the parts' `time:` lines) go longest first to the lighter part, the rest alternate. A test a
   minute or more off its time there (or missing from it), its time scaled by how the listed tests
@@ -162,7 +164,7 @@ Dependency updates come from Dependabot (`.github/dependabot.yml`), as in action
   exhaustive ones, which the Tests jobs run (`test_shards.zig`).
 - **Queue fail-fast**: in the merge queue only, on the pre-prod pool (not with the pool off), and
   not a required check. It watches the merge group's commit (`queue-fail-fast.sh`), and at the
-  first required check that fails it cancels every run of that commit still going. The queue does
+  first required check, or part of Root tests, that fails it cancels every run of that commit still going. The queue does
   not take an entry out at its first failure: the group holds the entries ahead of it, and GitHub
   waits for those to decide which one broke it, while the failed group's other jobs held hosted
   runners, a dozen of them, ahead of groups that could still merge. Cancelling is right either way:

@@ -64,7 +64,7 @@ Tests that need something extra skip without it and say why:
   build test`. Ubuntu's user manager delegates only `cpu memory pids`, not `cpuset`, and there the
   `--cpuset-cpus` test fails instead of skipping. Some need root (`ZIG_TEST_NATIVE_AS_ROOT=1`); run
   those in a privileged container with a memory cap (`docker run --privileged --memory=6g
-  --memory-swap=6g`), one at a time, as CI's "Native tests as root" job does, or on a machine you
+  --memory-swap=6g`), one at a time, as CI's "Root tests" jobs do, or on a machine you
   can lose, as `.github/scripts/fresh-install.sh` does, from `runner/`:
 
   ```sh

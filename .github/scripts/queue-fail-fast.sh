@@ -16,7 +16,9 @@
 #
 # Environment: GITHUB_TOKEN (Actions: write, to cancel; Checks: read), GITHUB_REPOSITORY,
 # GITHUB_SHA (the merge group's commit), GITHUB_RUN_ID (this run, cancelled last), BASE_BRANCH (the
-# group's base, `main` or `refs/heads/main`), QUEUE_WATCH_POLL (seconds between looks, 30). Each look is one request:
+# group's base, `main` or `refs/heads/main`), QUEUE_WATCH_ALSO (the start of the names of checks no
+# ruleset has, whose failure counts as a required one's: the parts a required check waits for, which
+# would otherwise be known to have failed only once the last part ends), QUEUE_WATCH_POLL (seconds between looks, 30). Each look is one request:
 # the job token's 1,000 an hour per repository are shared by every job.
 set -euo pipefail
 
@@ -25,6 +27,7 @@ BASE_BRANCH=${BASE_BRANCH#refs/heads/}
 api=${GITHUB_API_URL:-https://api.github.com}
 poll=${QUEUE_WATCH_POLL:-30}
 self=${QUEUE_WATCH_NAME:-Queue fail-fast}
+also=${QUEUE_WATCH_ALSO:-}
 
 call() {
 	local method=$1 path=$2
@@ -62,9 +65,10 @@ while :; do
 		sleep "$poll"
 		continue
 	fi
-	verdict=$(jq -r --argjson req "$required" --arg self "$self" '
+	verdict=$(jq -r --argjson req "$required" --arg self "$self" --arg also "$also" '
 		[.check_runs[] | select(.name | IN($req[]))] as $r
-		| ($r | map(select(.status == "completed" and (.conclusion | IN("success", "skipped", "neutral") | not))) | map(.name) | unique) as $failed
+		| [.check_runs[] | select((.name | IN($req[])) or ($also != "" and (.name | startswith($also))))] as $watched
+		| ($watched | map(select(.status == "completed" and (.conclusion | IN("success", "skipped", "neutral") | not))) | map(.name) | unique) as $failed
 		| ($req - ($r | map(select(.status == "completed")) | map(.name))) as $waiting
 		| ([.check_runs[] | select(.status != "completed" and .name != $self)] | length) as $going
 		| if ($failed | length) > 0 then "failed\t" + ($failed | join(", "))

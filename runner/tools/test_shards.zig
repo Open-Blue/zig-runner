@@ -90,8 +90,8 @@ fn slow(name: []const u8) bool {
 }
 
 /// The tests that take the longest in the root run (measured by ZIG_TEST_TIMES=1 on CI's hosted
-/// runners, 2026-12-14, merge queue run 49353777549, x86_64 and arm64 averaged; the weight is
-/// tenths of a second; the ones of 1 s and more, which together are 546 s of the 620 s the root
+/// runners, 2026-12-28, one merge queue run, x86_64 and arm64 averaged; the weight is
+/// tenths of a second; the ones of 1 s and more, which together are 700 s of the 787 s the root
 /// tests take). As root every native test runs alone, so a part takes the sum of its tests' times,
 /// and sharing out every N-th test left one part with most of the long ones. These are shared out
 /// first, each to the part with the least weight so far (longest first: the table stays sorted),
@@ -102,70 +102,109 @@ fn slow(name: []const u8) bool {
 /// root part with ZIG_TEST_TIMES=1 (`time:` lines, longest first), and put the tests of 1 s and more here; a test missing or out of date only
 /// makes the parts less equal, never drops or repeats a test.
 const heavy = [_]struct { u32, []const u8 }{
-    .{ 1377, "root runner: a native checkout and an action's fetch resolve through the job's resolver, as root and as the runner user, with a Zig seed below" },
-    .{ 530, "a native job cancelled by GitHub at the end of any phase leaves nothing and the next job runs" },
-    .{ 530, "a native job cancelled by the runner at the end of any phase leaves nothing and the next job runs" },
-    .{ 231, "native nft: a job's frames to a link-local group address reach nothing of the host's" },
-    .{ 210, "native nft: a job's frames carry its veth's MAC, and cannot add or move entries of the bridge's table (#616)" },
+    .{ 1329, "root runner: a native checkout and an action's fetch resolve through the job's resolver, as root and as the runner user, with a Zig seed below" },
+    .{ 448, "a native job cancelled by the runner at the end of any phase leaves nothing and the next job runs" },
+    .{ 369, "root runner: a step stalled at its job's memory limit is stopped, saying so, and the job goes on" },
+    .{ 258, "a native job cancelled by GitHub at the end of any phase leaves nothing and the next job runs" },
+    .{ 211, "native nft: a job's frames carry its veth's MAC, and cannot add or move entries of the bridge's table (#616)" },
     .{ 202, "native docker api: while job A is running, job B cannot reach A's socket, finds no other socket, and has an API of its own" },
     .{ 186, "root runner: a job's own network, out of reach of the host's services and other jobs" },
+    .{ 186, "root runner: with the memory watch off, a thrashing step is never stopped for a stall" },
     .{ 184, "root runner: a native job resolves through a nameserver only another interface reaches, and reaches nothing else there" },
-    .{ 166, "native nft: a job's packets carry its own source address, and nothing else of its use of the bridge changes" },
+    .{ 167, "native nft: a job's packets carry its own source address, and nothing else of its use of the bridge changes" },
+    .{ 165, "root runner: a step that fills its page cache at its memory limit is not stopped" },
+    .{ 157, "native Zig local cache, no seed: a real Zig compile in a repo job builds and runs, as root and as the runner user, with the cargo target cache on and off (ZIG_RUNNER_TEST_ZIG)" },
     .{ 143, "native nft: a job reaches an instance Docker publishes, and a job cannot use the rule for anything else" },
+    .{ 139, "root runner: all native jobs together stay under the limit on their parent" },
+    .{ 109, "native store under load: with the deferred sync, jobs miss one another's pending layers" },
     .{ 108, "native store under load: processes share one store under a small cap" },
-    .{ 107, "native store under load: with the deferred sync, jobs miss one another's pending layers" },
-    .{ 105, "a native step that forks all through the ladder leaves nothing at its end" },
-    .{ 105, "a container job's ports: published on the host, never another job's nor a bridge's, gone with the job; a taken port fails it; a bare one is the kernel's pick" },
-    .{ 80, "a native step that takes no SIGINT hears SIGTERM 7500 ms on, and its end counts as cancelled" },
-    .{ 72, "root runner: all native jobs together stay under the limit on their parent" },
-    .{ 63, "root runner: a native job's runaway is OOM-killed in its own cgroup, a fork bomb stops at pids.max" },
-    .{ 63, "native services: the host and other jobs cannot reach a job's services (root runner)" },
-    .{ 62, "root runner: a job the runner does not vouch for does not run where no total can hold" },
-    .{ 58, "root runner: a container job's --cpus 0.5 sets the job's cpu.max and throttles a busy loop, with no engine" },
+    .{ 106, "a native step that forks all through the ladder leaves nothing at its end" },
+    .{ 106, "root runner: a step that leaves nothing running keeps no sandbox, and one whose output is held still ends" },
+    .{ 103, "a container job's ports: published on the host, never another job's nor a bridge's, gone with the job; a taken port fails it; a bare one is the kernel's pick" },
+    .{ 103, "native services: postgres and redis from real images (ZIG_RUNNER_SERVICE_IMAGES), as root and rootless" },
+    .{ 90, "root runner: a native job's runaway is OOM-killed in its own cgroup, a fork bomb stops at pids.max" },
+    .{ 81, "a native step that takes no SIGINT hears SIGTERM 7500 ms on, and its end counts as cancelled" },
+    .{ 76, "root runner: an OOM kill takes every process of a step's cgroup, and the job goes on" },
+    .{ 69, "native nft: a job's frames to a link-local group address reach nothing of the host's" },
+    .{ 67, "native nft: a job reaches the internet but not the host's LAN, unless the operator allows it" },
+    .{ 67, "root runner: out of memory in the sandbox a step left takes the step or what was left, and the job goes on" },
+    .{ 66, "fetch retry: a fetch that printed and then goes quiet past the quiet limit is not stopped, an action's or a checkout's" },
+    .{ 63, "root runner: a job the runner does not vouch for does not run where no total can hold" },
+    .{ 62, "native services: the host and other jobs cannot reach a job's services (root runner)" },
+    .{ 50, "root runner: a step cancelled in the sandbox an earlier one left goes alone, and the job's end takes the rest" },
+    .{ 49, "native docker api: a container's health checks run in it as its user, again and again: starting, healthy, unhealthy; one past its timeout is killed" },
+    .{ 48, "native services: health checks as Docker runs them: not before the interval, the start period's failures uncounted, retries honoured" },
+    .{ 48, "root runner: a container job's --cpus 0.5 sets the job's cpu.max and throttles a busy loop, with no engine" },
     .{ 45, "fetch retry: an action fetch that never answers is stopped at the attempt's limit and tried again" },
     .{ 44, "root runner: with no swap a job past what the gate reserves is not held there" },
     .{ 43, "root runner: a job's source address pin is on the host while it runs, and gone after (#603)" },
     .{ 38, "each post script of a native job hears its own SIGINT at the job's limit" },
     .{ 35, "native cgroup: under pressure the lower job's steps are frozen and use no CPU, the higher job's go on, and the pause ends" },
-    .{ 34, "fetch retry: the job's budget ends the retries of a network that never answers" },
     .{ 34, "a native step that ignores every signal is dead at the ladder's end, whatever it started" },
-    .{ 27, "native nft: a job reaches the internet but not the host's LAN, unless the operator allows it" },
-    .{ 25, "native tool trees: a job's first step ends the epoch of the tool cache for those that have not checked yet" },
-    .{ 25, "native hashFiles: calls that each hold memory and need more run in turn, none waits on another for good" },
-    .{ 25, "a published port's quiet connections make way for a newcomer, and idle ones are closed" },
-    .{ 25, "native eviction under a real job: a seed and a volume stay until it ends, and a seed built again is a new key" },
+    .{ 34, "fetch retry: the job's budget ends the retries of a network that never answers" },
+    .{ 33, "a Docker action that ignores every signal is dead at the ladder's end, whatever it started" },
+    .{ 32, "on a root runner, a Docker action as the image's USER writes the workspace and file commands" },
+    .{ 31, "root runner: steps in the sandbox an earlier one left: the runner user's, their secrets, hashFiles, and none stored" },
+    .{ 27, "native hashFiles: calls that each hold memory and need more run in turn, none waits on another for good" },
+    .{ 26, "fetch retry: a checkout that prints nothing is stopped at the quiet limit and tried again, and the step succeeds" },
+    .{ 26, "native tool trees: a job's first step ends the epoch of the tool cache for those that have not checked yet" },
+    .{ 25, "fetch retry: an action fetch that prints nothing is stopped at the quiet limit, well before the attempt's, and tried again" },
+    .{ 24, "JavaScript actions natively: pre, main and post with their inputs, state, outputs and post-if" },
+    .{ 24, "native eviction under a real job: a seed and a volume stay until it ends, and a seed built again is a new key" },
+    .{ 24, "native services: a service has no docker.sock, whether or not the job has a Docker API, and no layer holds one" },
     .{ 24, "native step cache: with the deferred sync, a job that lost a key to another's pending layer keeps caching its later steps" },
-    .{ 23, "root runner: a native step's fork bomb that ignores signals goes at the ladder's end" },
+    .{ 24, "root runner: a native step's fork bomb that ignores signals goes at the ladder's end" },
+    .{ 24, "root runner: a step that ends the last process an earlier one left goes on, as do the steps after it" },
+    .{ 24, "root runner: the sandbox a step left killed under a later step fails that one, and the next has its files" },
     .{ 23, "a container job's named volumes: kept between jobs, filled from the image once, apart by scope and repository, :ro read-only" },
+    .{ 23, "native docker api: docker run -v binds the asking step's own paths, both ways: a file read, a directory written and seen by the next step with the same owners, :ro refused, a symlink resolved in the step's root, a missing -v source made and a missing --mount one refused" },
+    .{ 23, "native services in a network and ids of the job's own, rootless as on a root runner: the service's own user, the host unreachable" },
+    .{ 23, "native services: by name and on localhost, health checks and port probes, logs, teardown" },
+    .{ 22, "native docker api: a step's docker build is built by the runner, its RUN without the socket, the image the job's for later steps" },
+    .{ 22, "native services from a Gitea task: by name and on localhost, the task's own cmd, health check and teardown" },
     .{ 21, "a published port with no idle timeout keeps a quiet connection" },
-    .{ 20, "native oci pull: requests per job for a cached image, by reference form (#551)" },
-    .{ 20, "native cgroup: an explicit --cpu-shares weight is written after the priority's, and so wins" },
-    .{ 20, "native cgroup: a job's directory left frozen is thawed when it is made again" },
     .{ 20, "download: a body that stops arriving is given up at read_idle, not at the whole download's limit" },
-    .{ 19, "the tests' runaway and fork bomb end by themselves, with no limit on them" },
-    .{ 16, "native services: postgres and redis from real images (ZIG_RUNNER_SERVICE_IMAGES, root)" },
-    .{ 15, "native eviction: jobs racing collects never lose a volume they hold" },
+    .{ 20, "native cgroup: a job's directory left frozen is thawed when it is made again" },
+    .{ 20, "native cgroup: an explicit --cpu-shares weight is written after the priority's, and so wins" },
+    .{ 20, "native oci pull: requests per job for a cached image, by reference form (#551)" },
+    .{ 20, "the tests' runaway and fork bomb end by themselves, with no limit on them" },
+    .{ 18, "native docker api: docker buildx build with the docker driver, as build-push-action runs it: --load with its labels, args and ignore file, docker build through it, --push with its provenance, by the digests buildx reports" },
+    .{ 17, "a container job's ports, volumes and options given by expressions: evaluated as the job starts, held to what literal ones are" },
+    .{ 17, "native trust: a fork's pull request on a runner that vouches for pull requests reaches nothing a trusted job reads or replays" },
+    .{ 17, "root runner: a step that meets the kept sandbox as it ends runs in one of its own, on its files" },
+    .{ 16, "native cargo target cache: a repo job finds the target directories the last one left, in its workspace as cargo leaves them, rm -rf and CARGO_TARGET_DIR as without it, untrusted jobs apart" },
+    .{ 16, "native tool trees: an installing step replays while its tree is held, not once changed" },
+    .{ 16, "root runner: each native step's log says its memory peak, the next step's its own" },
     .{ 15, "native eviction: jobs racing collects never lose a tree they hold, and make one at a time" },
-    .{ 15, "native trust: a fork's pull request on a runner that vouches for pull requests reaches nothing a trusted job reads or replays" },
-    .{ 15, "root runner: a job the runner does not vouch for reaches nothing a trusted job reads or replays" },
-    .{ 15, "root runner: each native step's log says its memory peak, the next step's its own" },
+    .{ 15, "native eviction: jobs racing collects never lose a volume they hold" },
+    .{ 15, "on a root runner, what a Docker action writes in the workspace is the runner user's" },
+    .{ 15, "root runner: what a step leaves running lives until the job ends, with its files, sockets, pid and memory" },
     .{ 14, "native docker api: a step that made a request beyond ping, version and info is not stored, even one it never read the answer of; the next runs uncached" },
-    .{ 13, "native tool trees: an installing step replays while its tree is held, not once changed" },
-    .{ 13, "native nft: rules made by several makers at once are all made, none lost to the others" },
+    .{ 14, "native docker api: docker buildx build --cache-from and --cache-to type=gha are the layer store's, in the job's trust scope: a fork's build never gives a layer to the repository's; other caches skipped with a warning" },
+    .{ 14, "native hashFiles: many links to one long chain follow it once" },
     .{ 13, "native eviction under a real job: its rootfs and image are its overlay's lowers, and stay" },
+    .{ 13, "native services see a step's connections from the job's address, by name and on localhost, and their own from their loopback (#901)" },
+    .{ 13, "native services: an image given by an expression is the matrix leg's, evaluated when the service starts" },
+    .{ 13, "native services: setuid programs work as in Docker, reaching the job's root and no more; no-new-privileges, health checks and root steps keep the flag" },
+    .{ 13, "native step cache: a checkout with submodules never replays one without, or with fewer" },
+    .{ 13, "root runner: a job the runner does not vouch for reaches nothing a trusted job reads or replays" },
+    .{ 13, "the native checkout's submodules: `true` the first level, `recursive` all, `false` none" },
+    .{ 12, "a task's cancel that lands in a sink's write of a native step's output is not lost" },
+    .{ 12, "native docker api: a job container volume or --tmpfs around the socket's path gives the job no API, and the job still runs" },
+    .{ 12, "native hashFiles: steps read the files the steps before them left, replayed or run, and a changed file is not served a stale replay" },
+    .{ 12, "native nft: rules made by several makers at once are all made, none lost to the others" },
+    .{ 12, "native services: a health check inherits no descriptor the runner was started with" },
+    .{ 12, "native services: options carried out in the service's own sandbox: env, workdir, entrypoint, hostname, tmpfs" },
     .{ 12, "native step cache: two jobs with one key at once run it once; the other replays it" },
-    .{ 12, "native hashFiles: many links to one long chain follow it once" },
-    .{ 12, "native cargo target cache: two repo jobs share cargo's target directory, a roll does not move a running job's, an untrusted job and a job without the option do not" },
-    .{ 12, "native step cache: a checkout with submodules never replays one without, or with fewer" },
-    .{ 11, "a task's cancel that lands in a sink's write of a native step's output is not lost" },
-    .{ 11, "the native checkout's submodules: `true` the first level, `recursive` all, `false` none" },
-    .{ 11, "native hashFiles: a directory of thousands of entries costs its entries, not the matching of each" },
-    .{ 11, "root runner: an idmapped upper leaves the layers the shift does, and each reads the other's store" },
     .{ 11, "download: a 429 or 5xx is tried again (Retry-After honoured), a persistent one gives up, a 404 is not retried" },
-    .{ 10, "native oci pull: with a record, a 401, a 403 and a 404 are errors; a 503, 429 and no answer fall back; an evicted image does not; a bad record is not trusted" },
+    .{ 11, "native docker api: docker exec runs in a running container: its namespaces, cgroup, capabilities and filter, -e, -w, -u, stdin, exit code, -t and -d; the exec goes with the container, and a stopped one is refused" },
+    .{ 11, "native hashFiles: a directory of thousands of entries costs its entries, not the matching of each" },
+    .{ 11, "root runner: an action's files are the step user's, who may change them, and its tree is kept per user" },
+    .{ 10, "native docker api: a buildx build FROM a private image has the client's docker login, through its session; the credentials reach the token service alone and stay nowhere, and a job without them is refused the image" },
     .{ 10, "native oci pull: a registry that answers 429 gives the last known digest; a first pull waits out Retry-After" },
+    .{ 10, "native oci pull: with a record, a 401, a 403 and a 404 are errors; a 503, 429 and no answer fall back; an evicted image does not; a bad record is not trusted" },
+    .{ 10, "native step cache: a sparse checkout never replays a full one, nor the reverse" },
     .{ 10, "native store: a job that announced its end and never settled does not hold a batch for longer than the window, and is withdrawn" },
-    .{ 10, "a published UDP port takes only so many new clients a second" },
 };
 
 fn heavyWeight(name: []const u8) ?u32 {
@@ -634,7 +673,7 @@ test "every test is in exactly one part, the heavy ones shared by weight" {
         try names.append(arena, try std.fmt.allocPrint(arena, "native.Y.test.small {d}", .{i}));
         if (i % 7 == 0) try names.append(arena, try std.fmt.allocPrint(arena, "native.Y.test.a container job's ports {d}", .{i}));
     }
-    for ([_]usize{ 1, 2, 3 }) |of| {
+    for ([_]usize{ 1, 2, 3, 4 }) |of| {
         const counts = try arena.alloc(u8, names.items.len);
         @memset(counts, 0);
         for (0..of) |k| {
@@ -643,15 +682,15 @@ test "every test is in exactly one part, the heavy ones shared by weight" {
         }
         for (counts) |c| try std.testing.expectEqual(@as(u8, 1), c);
     }
-    // Two parts: the heavy tests' weights differ by less than the lightest of them.
-    var weight = [2]u32{ 0, 0 };
-    for (0..2) |k| {
-        const in = try inPart(arena, names.items, .{ .index = k, .of = 2 });
+    // CI's four parts: the heavy tests' weights differ by less than the lightest of them.
+    var weight: [4]u32 = @splat(0);
+    for (&weight, 0..) |*w, k| {
+        const in = try inPart(arena, names.items, .{ .index = k, .of = weight.len });
         for (names.items, in) |name, x| {
-            if (x) weight[k] += heavyWeight(name) orelse 0;
+            if (x) w.* += heavyWeight(name) orelse 0;
         }
     }
-    try std.testing.expect(@max(weight[0], weight[1]) - @min(weight[0], weight[1]) < 20);
+    try std.testing.expect(std.mem.max(u32, &weight) - std.mem.min(u32, &weight) < 20);
 }
 
 test "the heavy table is longest first, and a time far off its weight is reported" {
@@ -706,7 +745,7 @@ test "every test is in exactly one part when the heavy table is stale or names r
         try names.append(arena, small);
         if (i % 4 == 0) try names.append(arena, small);
     }
-    for ([_]usize{ 1, 2, 3 }) |of| {
+    for ([_]usize{ 1, 2, 3, 4 }) |of| {
         const counts = try arena.alloc(u8, names.items.len);
         @memset(counts, 0);
         for (0..of) |k| {

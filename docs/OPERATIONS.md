@@ -46,11 +46,11 @@ pool takes the jobs it can run off that queue:
 | `ci`'s Tests (x86_64), Database tests; `release`'s Binaries (check), Binaries (same as zig build), Release builds | the pool, x86_64 |
 | `ci`'s Tests (arm64); `release`'s Release builds (arm64) | the pool, arm64 |
 | `ci`'s Tests (x86_64, cold) and Tests (arm64, cold), the merge queue only | GitHub's runners, cold, so a build that works only warm, or only on the pool, still fails before `main`, and the rootless native tests run on every merge |
-| Native tests as root, End to end, Live gitea and forgejo, Workflows, `release`'s Image | GitHub's runner (docs/CI.md, "Where jobs run", says why each) |
+| Root tests, End to end, Live gitea and forgejo, Workflows, `release`'s Image | GitHub's runner (docs/CI.md, "Where jobs run", says why each) |
 
 On the pool, a Tests job runs `zig build test` (`.github/scripts/self-hosted-test.sh`), as prod
 does. The native backend's own tests skip there, since a native step cannot make sandboxes of its
-own; Native tests as root and the cold lanes run them on GitHub's runners.
+own; Root tests and the cold lanes run them on GitHub's runners.
 
 **On and off.** The repository variable `PREPROD_POOL` names the lanes that use the pool:
 `x86_64`, `arm64`, or both. Unset (the default), every job runs where it did before the pool. With
