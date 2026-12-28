@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # The names of the tests in runner/src that a change adds or edits, one a line: those whose
 # `test "name" {` ... `}` holds a line the change touched, so a pull request's new test is run
-# under Valgrind (analysis.yml's Valgrind job) the night before it would otherwise be.
+# under Valgrind and ThreadSanitizer (analysis.yml) the night before it would otherwise be.
 #
-#   changed-tests.sh BASE      the tests changed between the commit BASE and HEAD
+#   changed-tests.sh BASE          the tests changed between the commit BASE and HEAD
+#   changed-tests.sh BASE native   of those, the native backend's: what the pass as root runs
 #
 # A name is a --test-filter for zig-valgrind.sh, which matches it anywhere in a test's full name.
 # Only tests with a quoted name are found. A name that is empty (it would match every test), or
@@ -15,7 +16,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-base=${1:?usage: changed-tests.sh BASE}
+base=${1:?usage: changed-tests.sh BASE [native]}
+only=${2:-}
 git cat-file -e "$base^{commit}" 2>/dev/null ||
 	git fetch -q --depth=1 --no-tags origin "$base"
 
@@ -33,7 +35,10 @@ git diff -U0 -M --diff-filter=AMR "$base" HEAD -- 'runner/src/*.zig' |
 		}
 	' |
 	while IFS=$'\t' read -r file first last; do
-		awk -v first="$first" -v last="$last" '
+		# "native" anywhere in the full name, which starts with the file's path: zig-test.sh's filter.
+		all=1
+		[[ $only != native || $file == *native* ]] || all=0
+		awk -v first="$first" -v last="$last" -v all="$all" '
 			/^test "/ {
 				name = $0
 				sub(/^test "/, "", name)
@@ -44,7 +49,7 @@ git diff -U0 -M --diff-filter=AMR "$base" HEAD -- 'runner/src/*.zig' |
 				closing = ($0 ~ /\}[ \t]*$/)
 			}
 			inside && (closing || /^}/) {
-				if (start <= last && NR >= first && name != "" && name !~ /[\\"]/) print name
+				if (start <= last && NR >= first && name != "" && name !~ /[\\"]/ && (all || name ~ /native/)) print name
 				inside = 0
 				closing = 0
 			}
