@@ -340,7 +340,8 @@ What these four add, on amd64 (apt's own figures, 2026-12-28; 710 MB measured wi
 | Clang | 243 MB | 51 MB |
 | OpenJDK 17 | 273 MB | 120 MB |
 
-The image pulled ready made is 752 MB to download on amd64, where it was 472 MB. On zr-test3 (4 CPUs,
+The image pulled ready made is 647 MB to download on amd64 for 24.04 (732 MB for 26.04), where
+v1.4.0's was 472 MB. On zr-test3 (4 CPUs,
 6 GB, a slow shared disk) a release build pulls it in about 90 s, and installing the packages there
 took 78 s and 123 s.
 

@@ -1105,7 +1105,7 @@ per pool: a `low` job reaches the top within 8 minutes); native jobs get `cpu.we
 `io.weight` and, for a high one, `memory.low` from the level.
 
 **The policy file's format is experimental** until it has run on real pools (#983
-decides, by v1.5.0, whether it stays): its fields, its globs and its first-match order may change
+decides, by v1.6.0, whether it stays): its fields, its globs and its first-match order may change
 between releases. A level in `ZIG_RUNNER_PRIORITY` and the `RUNNER_PRIORITY_*` settings are not
 part of that note.
 
@@ -1128,15 +1128,15 @@ on Gitea and Forgejo, where the runner enforces the job's limit, both move.
 
 ### Listening as a scale set (#231)
 
-**Experimental** until it has run on a real pool (#941 decides, by v1.5.0, whether it stays); the
-classic runner per slot stays the default.
+**Experimental** until a real pool has also held a job back for memory and renewed the queue's token
+(#941 decides, by v1.6.0, whether it stays); the classic runner per slot stays the default.
 
 A classic runner polls GitHub for a job and is handed one before it knows what it is, so the gate
 can only hold a job it already owns. With `RUNNER_SCALE_SET=<name>` the pool listens as a runner
 scale set instead, the way GitHub's Actions Runner Controller does: it holds one message session
 for the scale set, and tells the service with each poll how many jobs it can hold: the jobs it has,
 and how many more it has idle runners and memory for, each at the least a polling runner reserves
-(`RUNNER_NATIVE_PER_JOB_MB`).
+(`RUNNER_NATIVE_MEM_PER_JOB_MB`).
 
 On github.com (and newer GitHub Enterprise Servers) that number is the only say the pool has. The
 service assigns jobs to the scale set up to it and says so ("scale set '<name>' was assigned job
@@ -1167,8 +1167,8 @@ name, event) before any runner takes it, and the gate decides before the job is 
 It uses the credential the runner registers with, `GH_TOKEN` or a GitHub App (`GH_APP_ID`,
 `GH_APP_PRIVATE_KEY_FILE`); no App is needed. For a repository, a fine-grained token or App needs
 Administration read and write (a classic token, `repo`); for an organization, Self-hosted runners
-read and write and Administration read (a classic token, `admin:org`). It has not yet run against
-GitHub with a token alone, only against a test server. Its requests show in the
+read and write and Administration read (a classic token, `admin:org`). It has run against
+github.com with a token, for a repository; not yet for an organization or with an App. Its requests show in the
 `request:` lines like the others, with no token in them. `--dry-run` says
 the scale set it would listen as.
 

@@ -10,6 +10,57 @@ Versions up to v0.2.0 were released from
 runner was developed; their entries below are written from those releases' notes.
 
 
+## v1.5.0 - 2026-12-28
+Docker Compose works in jobs, jobs run on the Ubuntu release their label names, and the default image has the compilers and tools more projects need.
+
+**Before you upgrade**
+
+* `ubuntu-latest` jobs move to Ubuntu 26.04, as on GitHub. Set `RUNNER_IMAGE=ubuntu:24.04` to keep every job on 24.04. A runner that serves both releases keeps both images.
+* On GitHub, a runner that serves both releases asks GitHub which one a job wants. In a private repository that needs `permissions: actions: read`; without it the job runs on 24.04.
+* The first job after the update fetches the default image again. It is larger: 647 MB to download on 24.04 and 732 MB on 26.04 (x86-64), up from 472 MB, and about 2 GB unpacked.
+* An `action.yml` with an unquoted value such as `key: some: text` is refused. Put the value in quotes.
+
+### Jobs and steps
+
+**Added**
+
+* The default image has a JDK (17), Clang, CMake, Ninja, the libraries Cypress and other downloaded browsers need, and 25 small tools such as `shellcheck` and `sqlite3`. ([#1000](https://github.com/Open-Blue/zig-runner/pull/1000))
+* An image layer unpacks while it still downloads, and the default image is unpacked without its compressed copy on disk, so the first job on an empty store starts sooner. ([#1002](https://github.com/Open-Blue/zig-runner/pull/1002))
+* Jobs run on the Ubuntu release their label names: `ubuntu-latest` and `ubuntu-26.04` get 26.04, `ubuntu-24.04` stays. `RUNNER_IMAGE=ubuntu:24.04` keeps every job on 24.04. ([#1005](https://github.com/Open-Blue/zig-runner/pull/1005))
+
+**Fixed**
+
+* An `action.yml` with a value such as `key: some: text`, which YAML needs in quotes, is refused with its line, as on GitHub, instead of being read as text. ([#1010](https://github.com/Open-Blue/zig-runner/pull/1010))
+* A slow download from ziglang.org no longer holds up a job or a start: Zig releases are checked in the background, and a job that comes first runs without the ready-made cache. ([#1011](https://github.com/Open-Blue/zig-runner/pull/1011))
+* Preparing the default image downloads Maven from Maven Central: archive.apache.org is often slow or unreachable. A host that does not answer is given up on after 20 seconds a try. ([#1012](https://github.com/Open-Blue/zig-runner/pull/1012))
+
+### Docker and services
+
+**Added**
+
+* Containers in a job find each other by name and can use networks and named volumes. ([#994](https://github.com/Open-Blue/zig-runner/pull/994))
+* Containers' health checks run in the job's Docker API: `docker compose up --wait`, `depends_on: condition: service_healthy` and a Dockerfile's `HEALTHCHECK` work. ([#1003](https://github.com/Open-Blue/zig-runner/pull/1003))
+* `docker compose up` shows its services' logs and recreates a service that changed, and containers have restart policies (`restart: always`); `docker events`, `docker rename` and `docker logs --since` work too. ([#1004](https://github.com/Open-Blue/zig-runner/pull/1004))
+* The default image has Docker Compose, in the version GitHub's image of the same Ubuntu release has: 2.38.2 on 24.04 and 5.1.3 on 26.04. ([#1012](https://github.com/Open-Blue/zig-runner/pull/1012))
+
+**Fixed**
+
+* `docker buildx build` and `docker compose build` in a `run:` step work after `setup-buildx-action`; they failed reading the event file. Compose 2 can build images too. ([#1012](https://github.com/Open-Blue/zig-runner/pull/1012))
+
+### Memory and disk
+
+**Fixed**
+
+* A job that compiles, then tests, keeps its memory for both: no other job is let in between the two and then runs them out of memory. ([#996](https://github.com/Open-Blue/zig-runner/pull/996))
+
+### Gitea and Forgejo
+
+**Added**
+
+* A runner registers itself with an access token: set `RUNNER_GITEA_API_TOKEN` and `RUNNER_GITEA_SCOPE`. It keeps only its own credentials. ([#995](https://github.com/Open-Blue/zig-runner/pull/995))
+
+[Updating a machine](https://github.com/Open-Blue/zig-runner/blob/v1.5.0/docs/OPERATIONS.md#updating) · [Every commit since v1.4.0](https://github.com/Open-Blue/zig-runner/compare/v1.4.0...v1.5.0)
+
 ## v1.4.0 - 2026-12-28
 PowerShell steps work, a new machine starts from a ready-made job image, and Gitea and Forgejo jobs skip unchanged steps on later runs.
 

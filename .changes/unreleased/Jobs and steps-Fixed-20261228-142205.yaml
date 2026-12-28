@@ -1,6 +1,0 @@
-component: Jobs and steps
-kind: Fixed
-body: 'Preparing the default image downloads Maven from Maven Central: archive.apache.org is often slow or unreachable. A host that does not answer is given up on after 20 seconds a try.'
-time: 2026-12-28T14:22:05.560647-05:00
-custom:
-    PR: "1012"

@@ -1,6 +1,0 @@
-component: Gitea and Forgejo
-kind: Added
-body: 'A runner registers itself with an access token: set `RUNNER_GITEA_API_TOKEN` and `RUNNER_GITEA_SCOPE`. It keeps only its own credentials.'
-time: 2026-12-28T08:19:04.903096-05:00
-custom:
-    PR: ""
