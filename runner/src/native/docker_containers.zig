@@ -37,6 +37,7 @@ const container_options = @import("container_options.zig");
 const Store = @import("Store.zig");
 const stepbind = @import("stepbind.zig");
 const container_exec = @import("container_exec.zig");
+const devices = @import("devices.zig");
 const container_names = @import("container_names.zig");
 const api_networks = @import("api_networks.zig");
 const api_volumes = @import("api_volumes.zig");
@@ -99,6 +100,8 @@ pub const Config = struct {
     /// `--security-opt no-new-privileges`: setuid programs gain nothing. Without it they reach
     /// the job's own root, as in Docker (`sandbox.Spec.no_new_privs`).
     no_new_privs: bool = false,
+    /// `--device /dev/kvm` and `--gpus` (`devices.zig`).
+    devices: devices.Ask = .{},
     /// `docker run -t`: a pty as its stdin, stdout and stderr, its output one stream
     /// (`sandbox.Spec.Docker.tty`), and `docker logs` and attach give it raw, as Docker does.
     tty: bool = false,
@@ -1416,6 +1419,7 @@ fn copyConfig(a: Allocator, cfg: Config) !Config {
         .shm_size = cfg.shm_size,
         .stop_timeout = cfg.stop_timeout,
         .no_new_privs = cfg.no_new_privs,
+        .devices = cfg.devices,
         .tty = cfg.tty,
         .rows = cfg.rows,
         .cols = cfg.cols,
@@ -1477,6 +1481,8 @@ pub const Request = struct {
     stop_timeout: ?u32,
     /// `HostConfig.SecurityOpt`'s `no-new-privileges` (`container_options.noNewPrivileges`).
     no_new_privs: bool = false,
+    /// `HostConfig.Devices` (`--device`) and `DeviceRequests` (`--gpus`).
+    devices: devices.Ask = .{},
     /// `HostConfig.PortBindings` (`-p`).
     ports: []const Port = &.{},
     /// `Tty` (`docker run -t`), and `HostConfig.ConsoleSize` as rows and columns.
@@ -1666,8 +1672,18 @@ fn hostConfig(a: Allocator, obj: std.json.ObjectMap, req: *Request) !?Parsed {
         } else if (eql(key, "CapAdd")) {
             if (!isZero(v)) return refuse(400, "added capabilities (--cap-add) are not allowed: a container " ++
                 "has the capabilities a step has");
-        } else if (eql(key, "Devices") or eql(key, "DeviceRequests") or eql(key, "DeviceCgroupRules")) {
-            if (!isZero(v)) return refuse(400, "the host's devices are not given to a container");
+        } else if (eql(key, "Devices") or eql(key, "DeviceRequests")) {
+            if (isZero(v)) continue;
+            if (v != .array) return refuse(400, try std.fmt.allocPrint(a, "the container's {s} is not a list", .{key}));
+            for (v.array.items) |item| {
+                if (item != .object) return refuse(400, try std.fmt.allocPrint(a, "the container's {s} is not a list of objects", .{key}));
+                const why = if (eql(key, "Devices")) device(item.object, req) else gpus(item.object, req);
+                if (why) |w| return refuse(400, try std.fmt.allocPrint(a, "the host's devices are not given to a container but " ++
+                    "for /dev/kvm and GPUs: this one {s}", .{w}));
+            }
+        } else if (eql(key, "DeviceCgroupRules")) {
+            if (!isZero(v)) return refuse(400, "device rules (--device-cgroup-rule) are not given to a container: " ++
+                "it has no device but those it names");
         } else if (eql(key, "CgroupParent") or eql(key, "Cgroup")) {
             if (!isZero(v)) return refuse(400, "a container's cgroup is the job's");
         } else if (eql(key, "Binds")) {
@@ -1693,6 +1709,44 @@ fn hostConfig(a: Allocator, obj: std.json.ObjectMap, req: *Request) !?Parsed {
         }
     }
     return null;
+}
+
+/// One of `Devices`: what `--device` says, in three fields. Why not, or null.
+fn device(o: std.json.ObjectMap, req: *Request) ?[]const u8 {
+    const host = stringOf(o.get("PathOnHost") orelse .null) orelse "";
+    const at = stringOf(o.get("PathInContainer") orelse .null) orelse "";
+    const permissions = stringOf(o.get("CgroupPermissions") orelse .null) orelse "";
+    return devices.askDevice(&req.devices, host, if (at.len > 0) at else host, if (permissions.len > 0) permissions else "rwm");
+}
+
+/// One of `DeviceRequests`, as the CLI makes them of `--gpus`: `Count` (-1 for all) or `DeviceIDs`.
+fn gpus(o: std.json.ObjectMap, req: *Request) ?[]const u8 {
+    if (req.devices.gpus != .none) return "names GPUs twice";
+    const driver = stringOf(o.get("Driver") orelse .null) orelse "";
+    if (driver.len > 0 and !eql(driver, "nvidia")) return "names a driver other than nvidia";
+    if (!isZero(o.get("Options") orelse .null)) return "has options, which are not carried out";
+    var asked = false;
+    const sets = o.get("Capabilities") orelse .null;
+    if (sets == .array) for (sets.array.items) |set| {
+        if (set != .array) return "has capabilities that are not lists";
+        for (set.array.items) |c| {
+            if (!devices.capability(stringOf(c) orelse "")) return devices.only_compute;
+            asked = true;
+        }
+    };
+    if (!asked) return "is a request for something other than a GPU";
+    const ids = o.get("DeviceIDs") orelse .null;
+    if (!isZero(ids)) {
+        if (ids != .array) return devices.by_number;
+        var cards: u64 = 0;
+        for (ids.array.items) |id| cards |= devices.cardBit(stringOf(id) orelse "") orelse return devices.by_number;
+        req.devices.gpus = .{ .cards = cards };
+        return null;
+    }
+    const count = o.get("Count") orelse return "names no GPUs";
+    if (count != .integer) return "has a count that is not a number";
+    req.devices.gpus = if (count.integer == -1) .all else .{ .count = std.math.cast(u32, count.integer) orelse return "has a count of GPUs below 1" };
+    return if (count.integer == 0) "has a count of GPUs below 1" else null;
 }
 
 /// `-p`: a container has the job's network, so its ports are on the job's addresses already. A
@@ -2177,6 +2231,7 @@ pub fn configFor(a: Allocator, req: Request, img: *const docker_images.Image, sh
         .shm_size = req.shm_size,
         .stop_timeout = req.stop_timeout,
         .no_new_privs = req.no_new_privs,
+        .devices = req.devices,
         .ports = req.ports,
         .tty = req.tty,
         .rows = req.rows,
@@ -2291,7 +2346,12 @@ test "docker api containers: what a container may never have is 400, what is not
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Privileged\":true}}", .status = 400, .says = "privileged" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"NetworkMode\":\"host\"}}", .status = 400, .says = "host's network" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"CapAdd\":[\"SYS_ADMIN\"]}}", .status = 400, .says = "--cap-add" },
-        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Devices\":[{\"PathOnHost\":\"/dev/kvm\"}]}}", .status = 400, .says = "devices" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Devices\":[{\"PathOnHost\":\"/dev/fuse\"}]}}", .status = 400, .says = "but for /dev/kvm and GPUs" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Devices\":[{\"PathOnHost\":\"/dev/kvm\",\"PathInContainer\":\"/dev/sda\"}]}}", .status = 400, .says = "but for /dev/kvm and GPUs" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"DeviceRequests\":[{\"Count\":-1,\"Capabilities\":[[\"tpu\"]]}]}}", .status = 400, .says = "compute and utility" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"DeviceRequests\":[{\"Driver\":\"cdi\",\"DeviceIDs\":[\"nvidia.com/gpu=all\"]}]}}", .status = 400, .says = "a driver other than nvidia" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"DeviceRequests\":[{\"Count\":0,\"Capabilities\":[[\"gpu\"]]}]}}", .status = 400, .says = "below 1" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"DeviceCgroupRules\":[\"c 1:3 rwm\"]}}", .status = 400, .says = "--device-cgroup-rule" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PidMode\":\"host\"}}", .status = 400, .says = "PidMode host" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"../d:/x\"]}}", .status = 400, .says = "includes invalid characters for a local volume name" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"data:/x:shared\"]}}", .status = 400, .says = "invalid mode: shared" },

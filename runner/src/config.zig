@@ -262,6 +262,9 @@ pub const Config = struct {
     /// device and inode): what every job holds its list to (`Backend.configFor`). Null when it
     /// was not checked, which allows none.
     native_host_allowed: ?[]const NativeBackend.HostPathEntry = null,
+    /// The host's devices native jobs may have, `kvm` and `nvidia` (`RUNNER_NATIVE_DEVICES`,
+    /// `native/devices.zig`); empty, the default, allows none.
+    native_devices: []const u8 = "",
     /// Host paths mounted with the host's ids where the kernel cannot idmap their filesystem
     /// (`RUNNER_NATIVE_HOST_PATHS_UNMAPPED`, `sandbox.bindHostIn`); off, such a step fails.
     native_host_paths_unmapped: bool = false,
@@ -832,6 +835,7 @@ pub const Config = struct {
         if (environ.get("RUNNER_NATIVE_PORT_RANGE")) |v| c.native_port_range = v;
         if (environ.get("RUNNER_NATIVE_PORT_IDLE_TIMEOUT")) |v| c.native_port_idle_timeout = try num(u64, v);
         if (environ.get("RUNNER_NATIVE_HOST_PATHS")) |v| c.native_host_paths = v;
+        if (environ.get("RUNNER_NATIVE_DEVICES")) |v| c.native_devices = v;
         if (environ.get("RUNNER_NATIVE_HOST_PATHS_UNMAPPED")) |v| c.native_host_paths_unmapped = try boolean(v);
         if (environ.get("RUNNER_NATIVE_DOCKER_API")) |v| c.native_docker_api = try boolean(v);
         if (environ.get("RUNNER_NATIVE_DOCKER_API_UNTRUSTED")) |v| c.native_docker_api_untrusted = try boolean(v);
@@ -990,6 +994,7 @@ pub const Config = struct {
         else if (eq(key, "native-port-range")) c.native_port_range = val //
         else if (eq(key, "native-port-idle-timeout")) c.native_port_idle_timeout = try num(u64, val) //
         else if (eq(key, "native-host-paths")) c.native_host_paths = val //
+        else if (eq(key, "native-devices")) c.native_devices = val //
         else if (eq(key, "native-host-paths-unmapped")) c.native_host_paths_unmapped = try boolean(val) //
         else if (eq(key, "native-docker-api")) c.native_docker_api = try boolean(val) //
         else if (eq(key, "native-docker-api-untrusted")) c.native_docker_api_untrusted = try boolean(val) //

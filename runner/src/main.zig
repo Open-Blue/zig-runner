@@ -37,6 +37,7 @@ const logfmt = @import("logfmt.zig");
 const scale = @import("scale.zig");
 const token_cmd = @import("token_cmd.zig");
 const check = @import("check.zig");
+const devices = @import("native/devices.zig");
 const env_file = @import("env_file.zig");
 
 /// Warnings and errors in one format (`logfmt`). Stack traces are allowed in a `-Dstrip` build too
@@ -130,6 +131,7 @@ comptime {
     _ = @import("native/health.zig");
     _ = @import("native/memory_stall.zig");
     _ = @import("native/container_options.zig");
+    _ = @import("native/devices.zig");
     _ = @import("native/images.zig");
     _ = @import("native/forward.zig");
     _ = @import("native/rootless_net.zig");
@@ -205,6 +207,7 @@ comptime {
     if (builtin.is_test) {
         _ = @import("testing/alloc_failures.zig");
         _ = @import("testing/dbtest.zig");
+        _ = @import("testing/devices.zig");
         _ = @import("testing/dockerfile_oracle.zig");
         _ = @import("testing/fuzz.zig");
         _ = @import("testing/job_oracle.zig");
@@ -308,6 +311,16 @@ pub fn main(process_init: std.process.Init) !u8 {
         });
         return @backingInt(Exit.config);
     };
+
+    var found: devices.Allowed = .{};
+    if (try devices.refusedAtStart(arena, io, cfg.native_devices, std.os.linux.geteuid(), &found)) |r| {
+        // A driver that is not loaded yet may be soon: a code systemd restarts on.
+        const code: Exit = if (r.may_pass) .native else .config;
+        try logfmt.line(err, .err, "config", "setting=" ++ devices.setting ++ " entry={f} why={f} exit={d}", .{
+            logfmt.q(r.entry), logfmt.q(r.why), @backingInt(code),
+        });
+        return @backingInt(code);
+    }
 
     // Where logs and run state go: DATABASE_URL / PG* when set, else stdout only.
     const pg_cfg = cfg.pgConfig(arena, init.environ_map) catch |e| {

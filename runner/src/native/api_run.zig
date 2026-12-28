@@ -36,6 +36,7 @@ const forward = @import("forward.zig");
 const api_build = @import("api_build.zig");
 const stepbind = @import("stepbind.zig");
 const container_exec = @import("container_exec.zig");
+const devices = @import("devices.zig");
 const api_volumes = @import("api_volumes.zig");
 const api_health = @import("api_health.zig");
 const logfmt = @import("../logfmt.zig");
@@ -264,6 +265,8 @@ pub const Runs = struct {
         for (own_binds) |*bd| if (std.mem.eql(u8, bd.at, "/etc/hosts")) {
             bd.host = etc_hosts;
         };
+        var no_device: []const u8 = "";
+        const job_devices = try devices.give(ra, b.job_allowed, cfg.devices, &no_device) orelse return no_device;
         const fifo = try std.fmt.allocPrintSentinel(ra, "{s}/{s}/err", .{ b.dir, rel }, 0);
         _ = linux.unlink(fifo);
         if (linux.errno(linux.mknodat(linux.AT.FDCWD, fifo, linux.S.IFIFO | 0o600, 0)) != .SUCCESS)
@@ -306,6 +309,7 @@ pub const Runs = struct {
             .cgroup = if (b.job_cgroup) |j| j.servicesDir() else null,
             .image_layers = @intCast(lowers.len),
             .container_opts = .{ .hostname = cfg.hostname, .shm_size = cfg.shm_size },
+            .devices = job_devices,
             // With `-t`, a pty is its stdin, stdout and stderr, read into the helper's stdout:
             // all of its output comes as stdout, as Docker's log of a TTY container has it.
             .docker = .{ .stderr = fifo, .tty = cfg.tty, .rows = cfg.rows, .cols = cfg.cols },

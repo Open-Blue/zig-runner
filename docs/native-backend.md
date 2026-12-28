@@ -1020,7 +1020,8 @@ expression is refused; one expression per entry works.
 | `--cpus`, `--cpu-quota`, `--cpu-period` | The job's `cpu.max`, as Docker computes it. More CPUs than the machine has is accepted (never throttles). |
 | `-c`/`--cpu-shares` | The job's `cpu.weight`, converted as systemd does (1024 is 100), not as runc does. |
 | `--cpuset-cpus`, `--cpuset-mems` | The job's `cpuset`, checked against what the kernel gives it. |
-| `--privileged`, `--cap-add`, `--cap-drop`, `--security-opt`, `--device`, `--userns`, `--network`, `--pid`, `--ipc`, `--uts`, `--cgroup-parent`, `--cgroupns`, `--sysctl`, `--runtime`, `--gpus` | Never native: each asks for more than the sandbox grants. |
+| `--device /dev/kvm`, `--gpus` | The host's device, where the operator allows it ([Devices](#devices)). |
+| `--privileged`, `--cap-add`, `--cap-drop`, `--security-opt`, `--userns`, `--network`, `--pid`, `--ipc`, `--uts`, `--cgroup-parent`, `--cgroupns`, `--sysctl`, `--runtime`, and any other `--device` | Never native: each asks for more than the sandbox grants. |
 | Everything else | Refused: the job fails. |
 
 The cpu and cpuset flags need the controllers delegated to the job's parent; where they are not,
@@ -1071,6 +1072,68 @@ differ from Docker on purpose:
 - **Bounded**: 64 ports, non-blocking connects, idle connections closed after 5 minutes
   (`RUNNER_NATIVE_PORT_IDLE_TIMEOUT`), UDP clients capped per second.
 - Untrusted jobs publish nothing; ranges, IPv6, `sctp` and rootless runners fail the job.
+
+### Devices
+
+A job may use the machine's `/dev/kvm` and its NVIDIA GPUs where the operator says so
+(`native/devices.zig`). Off by default: `RUNNER_NATIVE_DEVICES=kvm,nvidia` allows both, or either
+alone. Only a root runner gives one, and only to a job it vouches for: never to a fork's pull
+request. No other device of the host's is ever given.
+
+| Job | What it has |
+|---|---|
+| No `container:` | Every device allowed, as a step on GitHub's Linux machines has `/dev/kvm`. |
+| `container:` | What its `options:` ask for: `--device /dev/kvm`, `--gpus all`. |
+| `docker run` in a step (the [Docker API](docker-api.md)) | What its own `--device /dev/kvm` and `--gpus` ask for, whatever the job itself has. |
+| Services, Docker actions, `docker build` | None. |
+
+A job that asks for a device it may not have fails in "Set up job", naming the setting. A job that
+did not ask, and may have none, runs as it always did.
+
+`--gpus` takes `all`, a number, `count=` and `device=0,1` (quoted, as Docker's CLI wants it), with the
+capabilities `gpu`, `compute` and `utility`. Cards are numbered as `nvidia-smi` numbers them. A card's
+UUID, `graphics` and other capabilities, a card's node by `--device /dev/nvidia0`, a CDI name
+(`nvidia.com/gpu=all`) and GPUs of other makers are refused.
+
+**What the job gets.** Nodes in its own `/dev`: `kvm`; for GPUs `nvidiactl`, `nvidia-uvm` and
+`nvidia<n>` for each of its cards. The helper makes them on a tmpfs of its own, with the numbers the
+host's nodes have and mode 0666, since the owner and group of the host's `/dev/kvm` have no id in the
+job. The host's nodes are not touched. The job gains no capability, the seccomp filter is the same, and
+`/dev/nvidia-uvm-tools`, `/dev/nvidia-modeset` and `/dev/nvidia-caps` (MIG) are left out.
+
+**The driver's files.** A GPU's user libraries must be the kernel module's exact version, so an image
+cannot bring them. The host's are bound, each file read-only, nosuid and nodev, into the image's
+library directory (`/usr/lib/<arch>-linux-gnu`, else `/usr/lib64` or `/usr/lib`), where its loader looks
+with no `ldconfig`: `libcuda.so.1`, `libnvidia-ml.so.1`, `libnvidia-ptxjitcompiler.so.1`, the compiler
+libraries those load, and `nvidia-smi`. These are what nvidia-container-toolkit calls `compute` and
+`utility`. The toolkit is not needed. CUDA itself (`libcudart`, `nvcc`) comes from the job's image.
+
+**When it is checked.** At the start, a device that is not there stops the runner, saying what is
+missing (`zig-runner --check` says it too). Each job checks again: a card that is gone, or a driver
+updated without a reboot, is closed for it with a `device_closed` warning.
+
+**No step is replayed** in a job that has a device, since what a step does with one is in no key. With
+the setting on, that is every vouched job with no `container:`, so allow devices on the runners that
+need them and send such jobs there by label.
+
+**What it exposes.** Allow a device only where you would trust the job with the machine:
+
+- **More kernel to attack.** `/dev/kvm` opens KVM's ioctls to the job, and a GPU opens NVIDIA's kernel
+  driver, which is large. A bug in either can be a way out of the sandbox. The seccomp filter does not
+  look inside an ioctl.
+- **A shared card.** With `RUNNER_COUNT` above 1, or several `docker run`s, jobs use the card at the same
+  time. Nothing divides its memory or its time between them, and one job can fail another by using it up.
+  `nvidia-smi` shows a job the whole card's use. For one GPU job at a time, use a runner with
+  `RUNNER_COUNT=1`.
+- **The card's memory.** The runner does not clear it between jobs, and it is in no job's `memory.max`. On
+  the one driver tried (595), a job that read 5 GB of new memory after another had filled it found nothing
+  of the other's. That is the driver's doing, not a promise of the runner's.
+- **The card's state.** Persistence, power limits, clocks and compute mode need the host's
+  `CAP_SYS_ADMIN`, so a job cannot change them. A job that hangs the card leaves it hung for the next.
+
+**Limits.** An image needs glibc: the driver's libraries do not load in Alpine. The step that many
+workflows have to open `/dev/kvm` with a udev rule (`99-kvm4all.rules`) is not needed, and its
+`udevadm` calls fail where there is no udev, as in a job. MIG slices are not supported.
 
 ### Job priority (#549)
 

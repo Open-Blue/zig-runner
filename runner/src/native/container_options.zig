@@ -15,7 +15,9 @@
 //! `--cpuset-cpus`, `--cpuset-mems` (`cpuset.cpus`, `cpuset.mems`), `--pids-limit` (`pids.max`,
 //! lowered only) and `--memory-swap` (the job's own `memory.swap.max`, as Docker reads it, up to what the
 //! runner allows: `swapMax`).
-//! Refused, never ignored: `--privileged`, `--cap-add`, `--security-opt`, `--device`,
+//! `--device /dev/kvm` and `--gpus` are read here and given where the operator allows them
+//! (`devices.zig`); any other device is refused.
+//! Refused, never ignored: `--privileged`, `--cap-add`, `--security-opt`,
 //! `--network`, `--pid`, `--ipc`, `--userns` and the rest change the container beyond what the
 //! sandbox grants, so a job that silently lost one would run differently from its workflow. The
 //! job fails in "Set up job" instead, with the flag named.
@@ -33,6 +35,7 @@
 const std = @import("std");
 const job_mod = @import("../job.zig");
 const health = @import("health.zig");
+const devices = @import("devices.zig");
 
 const Allocator = std.mem.Allocator;
 const checkList = @import("cgroup.zig").checkList;
@@ -84,6 +87,9 @@ pub const Options = struct {
     /// How many flags were understood and have no effect natively (`--workdir`, `--health-*`,
     /// `--init`; for a service `--name` and `--label`), for "Set up job" to say so.
     no_effect: u32 = 0,
+    /// `--device /dev/kvm` and `--gpus`: a job container's, given where the operator allows them
+    /// (`devices.whyNot`).
+    devices: devices.Ask = .{},
 
     /// The job's own `memory.swap.max` for `--memory-swap`, as Docker reads it: the flag is memory
     /// plus swap, so swap is the difference. No flag, 0, or a value equal to `--memory` is no swap
@@ -182,6 +188,8 @@ const valued = [_]Flag{
     .{ .long = "--cpuset-mems" },
     .{ .long = "--pids-limit" },
     .{ .long = "--memory-swap" },
+    .{ .long = "--device" },
+    .{ .long = "--gpus" },
     .{ .long = "--health-cmd" },
     .{ .long = "--health-interval" },
     .{ .long = "--health-timeout" },
@@ -236,6 +244,8 @@ fn parseIn(arena: Allocator, text: []const u8, why: *[]const u8, who: Subject) E
         if (value.len == 0) return refuse(arena, why, w, "has an empty value");
         if (!service) for ([_][]const u8{ "--entrypoint", "--name", "--label", "--security-opt" }) |only|
             if (std.mem.eql(u8, name, only)) return refuse(arena, why, w, "is not carried out natively");
+        if (service) for ([_][]const u8{ "--device", "--gpus" }) |only|
+            if (std.mem.eql(u8, name, only)) return refuse(arena, why, w, "is not carried out natively for a service");
         if (service) for (job_limits) |limit| if (std.mem.eql(u8, name, limit))
             return refuse(arena, why, w, "is not carried out for a service natively: a job's " ++
                 "services share one cgroup, under the job's limits");
@@ -255,6 +265,10 @@ fn parseIn(arena: Allocator, text: []const u8, why: *[]const u8, who: Subject) E
             if (!userIsPlain(value)) return refuse(arena, why, w, "is not a user, a uid, or " ++
                 "user:group");
             out.user = value;
+        } else if (std.mem.eql(u8, name, "--device")) {
+            if (devices.parseDevice(&out.devices, value)) |reason| return refuse(arena, why, w, reason);
+        } else if (std.mem.eql(u8, name, "--gpus")) {
+            if (devices.parseGpus(&out.devices, value)) |reason| return refuse(arena, why, w, reason);
         } else if (std.mem.eql(u8, name, "--hostname")) {
             if (!hostnameIsPlain(value)) return refuse(arena, why, w, "is not a hostname " ++
                 "(letters, digits, `-` and `.`, at most 64 characters)");
@@ -979,6 +993,17 @@ pub fn unsupported(jc: job_mod.Service, provisioned: bool) ?[]const u8 {
     return unsupportedWith(jc, provisioned, false);
 }
 
+/// What devices a job container's literal `options:` ask for; none of one that is not read.
+pub fn devicesAsked(jc: job_mod.Service) devices.Ask {
+    const text = switch (jc.options orelse return .{}) {
+        .lit => |l| l,
+        .expr => return .{},
+    };
+    var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+    var why: []const u8 = "";
+    return (parse(fba.allocator(), text, &why) catch return .{}).devices;
+}
+
 /// `unsupported`, where `socket_ok` is whether a volume at `/var/run/docker.sock` is carried out
 /// (the job has a Docker API of its own, which it then gives up).
 pub fn unsupportedWith(jc: job_mod.Service, provisioned: bool, socket_ok: bool) ?[]const u8 {
@@ -1311,20 +1336,25 @@ test "options refused, never ignored: what the sandbox does not carry out" {
     defer a.deinit();
     const arena = a.allocator();
     for ([_][]const u8{
-        "--blkio-weight", "--memory-reservation", "--privileged",    "--cap-add",   "--device",
-        "--security-opt", "--cap-drop",           "--ulimit",        "--network",   "--net",
-        "--uts",          "--oom-score-adj",      "--tty",           "-t",          "-i",
-        "--volume",       "-v",                   "--publish",       "-p",          "--entrypoint",
-        "--name",         "--env-file",           "--label",         "--group-add", "--pid",
-        "--ipc",          "--gpus",               "--platform",      "--read-only", "--dns",
-        "--sysctl",       "--oom-kill-disable",   "--mount",         "--pull",      "--userns",
-        "--cgroupns",     "--cgroup-parent",      "--cpu-rt-period", "--restart",   "--runtime",
+        "--blkio-weight", "--memory-reservation",  "--privileged",    "--cap-add",   "--device",
+        "--security-opt", "--cap-drop",            "--ulimit",        "--network",   "--net",
+        "--uts",          "--oom-score-adj",       "--tty",           "-t",          "-i",
+        "--volume",       "-v",                    "--publish",       "-p",          "--entrypoint",
+        "--name",         "--env-file",            "--label",         "--group-add", "--pid",
+        "--ipc",          "--blkio-weight-device", "--platform",      "--read-only", "--dns",
+        "--sysctl",       "--oom-kill-disable",    "--mount",         "--pull",      "--userns",
+        "--cgroupns",     "--cgroup-parent",       "--cpu-rt-period", "--restart",   "--runtime",
     }) |flag| {
         // With a value and without, and among honoured flags: the flag is what is named.
         try expectRefused(arena, try std.fmt.allocPrint(arena, "{s} 1", .{flag}), flag);
         try expectRefused(arena, try std.fmt.allocPrint(arena, "--env A=1 {s}", .{flag}), flag);
         try expectRefused(arena, try std.fmt.allocPrint(arena, "{s}=1", .{flag}), flag);
     }
+    // Of the host's devices, only /dev/kvm and NVIDIA GPUs for compute can be asked for
+    // (`devices.zig`).
+    for ([_][]const u8{ "--gpus", "--gpus 0", "--gpus=GPU-1", "--gpus all,capabilities=display" }) |text|
+        try expectRefused(arena, text, "--gpus");
+    try expectRefused(arena, "--device /dev/kvm --device /dev/sda", "--device");
     // One refused flag among honoured ones refuses the lot.
     try expectRefused(arena, "--user 1001 --blkio-weight 1 --env A=1", "--blkio-weight");
     // Not an option at all.
@@ -1378,6 +1408,8 @@ test "a service's options: what its own sandbox carries out, read by the job con
         "--pids-limit 100",
         "--memory-swap -1",
         "--privileged",
+        "--device /dev/kvm",
+        "--gpus all",
         "--network host",
         "--network-alias db",
         "--restart always",
@@ -1513,7 +1545,7 @@ test "unsupported: ports and volumes fall back, options by what they hold" {
 
     // The sandbox's own powers are not for a workflow to ask for: each is refused by name.
     for ([_][]const u8{
-        "--privileged",   "--cap-add SYS_ADMIN", "--security-opt seccomp=unconfined", "--device /dev/kvm",
+        "--privileged",   "--cap-add SYS_ADMIN", "--security-opt seccomp=unconfined", "--device /dev/fuse",
         "--network host", "--net=host",          "--pid=host",                        "--ipc host",
         "--userns host",  "--blkio-weight 2",
     }) |flag| {

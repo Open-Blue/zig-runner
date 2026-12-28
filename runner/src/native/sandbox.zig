@@ -32,6 +32,7 @@ const health = @import("health.zig");
 const net = @import("net.zig");
 const phases = @import("phases.zig");
 const host_paths = @import("host_paths.zig");
+const devices = @import("devices.zig");
 const container_options = @import("container_options.zig");
 
 const Allocator = std.mem.Allocator;
@@ -134,6 +135,9 @@ pub const Spec = struct {
     /// A job container's `options:` the sandbox carries out (`container_options.zig`), for the
     /// job's own steps: a Docker action's container has none of them, as on GitHub.
     container_opts: ContainerOpts = .{},
+    /// The host's devices this sandbox has (`devices.zig`), only on a root runner (`mapped`): a node
+    /// for each in its `/dev`, and the GPU driver's files.
+    devices: devices.Given = .{},
     /// A container the job's Docker API runs (`api_run.zig`): `argv` is its PID 1, found as
     /// `docker run` finds it and signalled as `docker kill` signals it, and its stderr is apart
     /// from its stdout (`Docker.stderr`).
@@ -969,6 +973,7 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
             check("unshare(mount)", linux.unshare(linux.CLONE.NEWNS));
             makePrivate();
             marks.namespaces = phases.now();
+            if (spec.devices.nodes.len > 0) stageNodes(arena, spec.devices.nodes);
             // A container for another user than the job's: the job's overlay, and so the shares,
             // are seen through the ids that swap the two (`jobView`), in this mount namespace.
             const view: ?JobView = if (spec.enter != null) null else if (spec.container) |c|
@@ -1159,7 +1164,7 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
         else
             .{ .search = .{ .name = spec.argv[0], .env = env } };
         const in_image = spec.container != null or spec.docker != null;
-        stepInit(arena, root, shmSize(spec), workdir, spec.uid, spec.gid, spec.groups, nnp, alive[0], in_image, stderr, pty, program, argv, envp, report[1]);
+        stepInit(arena, root, shmSize(spec), spec.devices.nodes, workdir, spec.uid, spec.gid, spec.groups, nnp, alive[0], in_image, stderr, pty, program, argv, envp, report[1]);
     }
     _ = linux.close(alive[0]);
     // The child has its own: the FIFO's end is the container's processes' alone, and so is the
@@ -1885,6 +1890,7 @@ fn bindAll(arena: Allocator, spec: Spec, volume_ns: ?linux.fd_t, trees: []const 
         if (bd.make and (spec.container == null or bd.in_container)) makeDirsIn(arena, root, bd.at, owner);
         if (bd.tree) makeTreeTarget(arena, root, bd.at, isDir(tree), owner);
     }
+    const driver = driverTargets(arena, root, spec.devices.files, owner);
     for (spec.binds, trees, 0..) |bd, tree, i| {
         if (bd.tree) {
             bindTreeIn(arena, root, bd.at, tree);
@@ -1910,6 +1916,77 @@ fn bindAll(arena: Allocator, spec: Spec, volume_ns: ?linux.fd_t, trees: []const 
         if (bd.read_only) add |= linux.MS.RDONLY;
         if (bd.nosuid) add |= linux.MS.NOSUID | linux.MS.NODEV;
         if (add != 0) remountWith(arena, root, bd.at, add);
+    }
+    for (spec.devices.files, driver) |f, at| bindDriverFile(arena, root, f.host, at);
+}
+
+/// Where in the step's root each of the GPU driver's files goes, its mount point made (an empty
+/// file, as nvidia-container-toolkit leaves one in a container): a program at its own path, a
+/// library in the image's own directory for them, where its loader looks without a cache
+/// (`ld.so.cache`) that names it.
+fn driverTargets(arena: Allocator, root: linux.fd_t, files: []const devices.File, owner: ?u32) []const []const u8 {
+    const out = arena.alloc([]const u8, files.len) catch oom();
+    for (files, out) |f, *at| {
+        at.* = if (f.at[0] == '/') f.at else std.fs.path.join(arena, &.{ libraryDir(arena, root), f.at }) catch oom();
+        makeTreeTarget(arena, root, at.*, false, owner);
+    }
+    return out;
+}
+
+/// The first of `devices.library_dirs` the image has.
+fn libraryDir(arena: Allocator, root: linux.fd_t) []const u8 {
+    for (devices.library_dirs) |dir| {
+        _ = linux.close(dirResolved(arena, root, dir, resolve_no_xdev) orelse continue);
+        return dir;
+    }
+    return devices.library_dirs[devices.library_dirs.len - 1];
+}
+
+/// The host's `host` (canonical, `devices.zig`) at `at`, opened with no symlink followed:
+/// read-only, nosuid and nodev.
+fn bindDriverFile(arena: Allocator, root: linux.fd_t, host: []const u8, at: []const u8) void {
+    const slash = checked("open the host's root", linux.open("/", .{ .ACCMODE = .RDONLY, .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0));
+    defer _ = linux.close(slash);
+    const file = switch (openIn(slash, z(arena, host[1..]), .{ .ACCMODE = .RDONLY, .PATH = true }, 0, resolve_no_symlinks)) {
+        .fd => |fd| fd,
+        .err => |e| fatal(about(arena, "open the GPU driver's", host), @backingInt(e)),
+    };
+    defer _ = linux.close(file);
+    const tree = checked(about(arena, "clone the mount of", host), openTree(file, "", linux.AT.EMPTY_PATH));
+    var attr: MountAttr = .{ .set = 0x1 | 0x2 | 0x4 };
+    check(about(arena, "make read-only", host), linux.syscall5(
+        .mount_setattr,
+        fdArg(tree),
+        @intFromPtr(""),
+        linux.AT.EMPTY_PATH,
+        @intFromPtr(&attr),
+        @sizeOf(MountAttr),
+    ));
+    bindTreeIn(arena, root, at, tree);
+    _ = linux.close(tree);
+}
+
+/// Where the sandbox's device nodes are made, in the job's directory.
+const nodes_dir = "devices";
+
+/// The devices' nodes, made on a tmpfs of the helper's own while it is the host's root, for
+/// `makeDev` to bind: nothing made in the job's user namespace may open a device. Open to every id,
+/// as the job's are none the host's node would know (`/dev/kvm` is root's and the `kvm` group's on
+/// Ubuntu), and the host's own nodes are left as they are. The tmpfs goes with the step's root.
+fn stageNodes(arena: Allocator, nodes: []const devices.Node) void {
+    _ = linux.mkdir(nodes_dir, 0o755);
+    check("mount the tmpfs for device nodes", linux.mount(
+        "tmpfs",
+        nodes_dir,
+        "tmpfs",
+        linux.MS.NOSUID | linux.MS.NOEXEC,
+        @intFromPtr("mode=0755,size=64k"),
+    ));
+    for (nodes) |n| {
+        const at = std.fmt.allocPrintSentinel(arena, nodes_dir ++ "/{s}", .{n.name}, 0) catch oom();
+        check(about(arena, "make the device node", at), linux.mknodat(linux.AT.FDCWD, at, linux.S.IFCHR | 0o666, devices.number(n.major, n.minor)));
+        // Past the umask.
+        check(about(arena, "open to the job", at), linux.chmod(at, 0o666));
     }
 }
 
@@ -3305,6 +3382,7 @@ fn stepInit(
     arena: Allocator,
     root: linux.fd_t,
     shm_size: u64,
+    nodes: []const devices.Node,
     workdir: [*:0]const u8,
     uid: u32,
     gid: u32,
@@ -3320,7 +3398,7 @@ fn stepInit(
     report: linux.fd_t,
 ) noreturn {
     armParentDeath(alive);
-    makeDev(arena, root, shm_size);
+    makeDev(arena, root, shm_size, nodes);
     mountIn(arena, root, "/proc", "proc", "proc", linux.MS.NOSUID | linux.MS.NODEV |
         linux.MS.NOEXEC, null);
     // The host's /sys, read-only with every mount under it, as BuildKit mounts sysfs read-only.
@@ -3675,18 +3753,20 @@ fn resolvedIn(arena: Allocator, root: linux.fd_t, fd: linux.fd_t) []const u8 {
 
 /// A /dev of the nodes a step needs, bound from the host's, as runc builds one: not the host's
 /// whole /dev, which would hand a step its disks.
-fn makeDev(arena: Allocator, root: linux.fd_t, shm_size: u64) void {
+fn makeDev(arena: Allocator, root: linux.fd_t, shm_size: u64, nodes: []const devices.Node) void {
     const ms = linux.MS;
     mountIn(arena, root, "/dev", "tmpfs", "tmpfs", ms.NOSUID | ms.NOEXEC, "mode=755,size=65536k");
     for ([_][]const u8{ "null", "zero", "full", "random", "urandom", "tty" }) |name| {
         const at = std.fmt.allocPrint(arena, "/dev/{s}", .{name}) catch oom();
-        const node: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true };
-        switch (openIn(root, z(arena, at[1..]), node, 0o666, 0)) {
-            .fd => |f| _ = linux.close(f),
-            .err => |e| fatal(about(arena, "make", at), @backingInt(e)),
-        }
-        _ = bindIn(arena, root, at, at, true);
+        bindNode(arena, root, at, at);
     }
+    // The job's devices, where they were made (`stageNodes`), from the job's directory.
+    for (nodes) |n| bindNode(
+        arena,
+        root,
+        std.fmt.allocPrint(arena, nodes_dir ++ "/{s}", .{n.name}) catch oom(),
+        std.fmt.allocPrint(arena, "/dev/{s}", .{n.name}) catch oom(),
+    );
     const dev = dirIn(arena, root, "/dev") orelse fatal("open /dev", @as(u32, 0));
     defer _ = linux.close(dev);
     for ([_][*:0]const u8{ "pts", "shm", "mqueue" }) |d| _ = linux.mkdirat(dev, d, 0o755);
@@ -3703,6 +3783,16 @@ fn makeDev(arena: Allocator, root: linux.fd_t, shm_size: u64) void {
         .{ "/proc/self/fd/2", "stderr" },
     };
     for (links) |l| _ = linux.symlinkat(l[0], dev, l[1]);
+}
+
+/// The node `from` bound at `at`, over an empty file made there.
+fn bindNode(arena: Allocator, root: linux.fd_t, from: []const u8, at: []const u8) void {
+    const file: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true };
+    switch (openIn(root, z(arena, at[1..]), file, 0o666, 0)) {
+        .fd => |f| _ = linux.close(f),
+        .err => |e| fatal(about(arena, "make", at), @backingInt(e)),
+    }
+    _ = bindIn(arena, root, from, at, true);
 }
 
 /// Mounts `source` at `at` inside the overlay, `at` resolved inside it, and fails the step when

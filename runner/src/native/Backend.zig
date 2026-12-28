@@ -48,6 +48,7 @@ const images = @import("images.zig");
 const container_options = @import("container_options.zig");
 const publish = @import("publish.zig");
 const host_paths = @import("host_paths.zig");
+const devices = @import("devices.zig");
 const native_actions = @import("actions.zig");
 const tarball = @import("tarball.zig");
 const fetch_retry = @import("../steps/fetch_retry.zig");
@@ -121,6 +122,12 @@ allowed_host_paths: []const host_paths.Entry = &.{},
 host_paths_unmapped: bool = false,
 /// `Config.host_paths_closed`, said in "Set up job" when the job binds a host path.
 host_paths_closed: []const []const u8 = &.{},
+/// `Config.devices`: the host's devices jobs may have here.
+allowed_devices: devices.Allowed = .{},
+/// What of them this job may have, its own and its containers' (`takeDevices`).
+job_allowed: devices.Allowed = .{},
+/// What its steps have.
+job_devices: devices.Given = .{},
 /// The shell that makes the job container's anonymous volumes in the base (`containerVolumes`),
 /// and how many named ones it binds from the store.
 volume_dirs: ?[]const u8 = null,
@@ -454,6 +461,8 @@ pub const Config = struct {
     /// `RUNNER_NATIVE_HOST_PATHS_UNMAPPED`: a host path on a filesystem the kernel cannot idmap
     /// is mounted with the host's ids, instead of failing the step (`sandbox.bindHostIn`).
     host_paths_unmapped: bool = false,
+    /// `RUNNER_NATIVE_DEVICES`: the host's devices found on the machine now (`devices.present`).
+    devices: devices.Allowed = .{},
     /// `RUNNER_NATIVE_DOCKER_API`: the job gets a Docker-compatible API on a socket in its
     /// directory, bound into its steps (`docker_api.zig`).
     docker_api: bool = false,
@@ -676,6 +685,7 @@ pub fn settingsFor(
         .host_paths = allowed,
         .host_paths_closed = closed.items,
         .host_paths_unmapped = cfg.native_host_paths_unmapped,
+        .devices = if (vouched) try devicesNow(arena, io, cfg.native_devices) else .{},
         .docker_api = cfg.native_docker_api,
         .docker_api_untrusted = cfg.native_docker_api_untrusted,
         .rootfs = cfg.native_rootfs,
@@ -742,6 +752,16 @@ fn procLabel(buf: []u8) ?[]const u8 {
     const n = linux.read(fd, buf.ptr, buf.len);
     if (linux.errno(n) != .SUCCESS) return null;
     return buf[0..n];
+}
+
+/// The devices of `RUNNER_NATIVE_DEVICES` (`raw`) that are there for this job; one that is gone since
+/// the runner started, or whose driver was updated under it, is said.
+fn devicesNow(arena: Allocator, io: std.Io, raw: []const u8) !devices.Allowed {
+    if (raw.len == 0 or std.os.linux.geteuid() != 0) return .{};
+    var closed: std.ArrayList(devices.Refusal) = .empty;
+    const found = try devices.present(arena, io, raw, &closed);
+    for (closed.items) |c| logfmt.warn("device_closed", "setting={s} device={f} detail={f}", .{ devices.setting, logfmt.q(c.entry), logfmt.q(c.why) });
+    return found;
 }
 
 pub const HostPathRefusal = host_paths.Refusal;
@@ -912,6 +932,8 @@ pub fn containerUnsupported(job: job_mod.Job, opts: job_steps.Options, cfg: Conf
     // apart only in `base`, where its volume gives up the API first (`containerVolumes`).
     const api = cfg.docker_api and (cfg.vouched or cfg.docker_api_untrusted);
     if (container_options.unsupportedWith(jc, opts.provision and default_image, api)) |why| return why;
+    // Which cards, and a fork's pull request, are for `takeDevices`.
+    if (devices.whyNot(container_device, container_options.devicesAsked(jc), cfg.devices, cfg.vouched)) |why| return why;
     if ((jc.ports.len > 0 or jc.ports_expr != null) and std.os.linux.geteuid() != 0)
         return "a job container's `ports:` need the job's own network, which a rootless " ++
             "runner does not give: its steps already share the host's (phase 5)";
@@ -1351,6 +1373,7 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
         .allowed_host_paths = cfg.host_paths,
         .host_paths_unmapped = cfg.host_paths_unmapped,
         .host_paths_closed = cfg.host_paths_closed,
+        .allowed_devices = cfg.devices,
         .flatten_at = @max(2, cfg.flatten_at),
         .idmapped_upper = cfg.idmapped_upper,
         .idmapped_min_entries = cfg.idmapped_min_entries,
@@ -2255,6 +2278,7 @@ pub fn base(
     // paths and named volumes, not for a job whose scope is `untrusted` unless the operator says
     // so. No step has run yet, so none has reached it.
     if (!b.docker_api_untrusted and !std.mem.eql(u8, b.scope, "repo")) try b.dropDockerApi(untrusted_api_why);
+    try b.takeDevices(ev, err_msg);
     b.check_run_id = ev.job.check_run_id;
     b.ident = .{ b.scope, b.repository, ev.job.github.workflow, ev.job.job_id, ev.job.display_name };
     const event = try ev.eventJson();
@@ -4733,6 +4757,7 @@ fn runIn(
         .volume_id_base = volumeIdBase(b.subid_base),
         .container = container,
         .container_opts = b.sandbox_opts,
+        .devices = if (container == null) b.job_devices else .{},
         // Rootless, a later step could not enter it: the runtime files it needs are bound by the
         // host's root.
         .keep = keep and b.how.userns == .mapped and b.job_cgroup != null and b.job_cgroup.?.canKill(arena),
@@ -6178,6 +6203,40 @@ fn seedVolume(b: *Backend, volume: sandbox.Spec.Bind) error{Canceled}!?[]const u
         out.tail(),
     }) catch "`cp -a` failed";
     return null;
+}
+
+const container_device = "the job container's";
+
+/// The host's devices the job has (`devices.zig`): what a job container's `options:` ask for, or
+/// every one the operator allows for a job with no `container:`, as its steps on GitHub's machines
+/// have the machine's. None for a job the runner does not vouch for, or a fork's pull request: one
+/// that asks fails, never run without it. A Docker action's container has none, as GitHub passes it
+/// none. What a step reads from a device is in no key, so nothing is replayed.
+fn takeDevices(b: *Backend, ev: *Evaluator, err_msg: *[]const u8) !void {
+    const arena = b.arena;
+    const trusted = b.vouched and std.mem.eql(u8, b.scope, "repo") and b.how.userns == .mapped;
+    if (trusted) b.job_allowed = b.allowed_devices;
+    if (b.docker_api_server) |s| s.devices = b.job_allowed;
+    if (ev.job.container != null) {
+        const ask = b.container_opts.devices;
+        if (devices.whyNot(container_device, ask, b.job_allowed, trusted)) |why| {
+            b.job_fault = true;
+            err_msg.* = why;
+            return error.BaseContainerFailed;
+        }
+        var why: []const u8 = "";
+        b.job_devices = try devices.give(arena, b.job_allowed, ask, &why) orelse {
+            b.job_fault = true;
+            err_msg.* = try std.fmt.allocPrint(arena, container_device ++ " `--gpus` asks for {s}", .{why});
+            return error.BaseContainerFailed;
+        };
+    } else b.job_devices = try devices.everything(arena, b.job_allowed);
+    if (!b.job_devices.any()) return;
+    try b.notes.append(arena, try std.fmt.allocPrint(arena, "Devices: {s}, allowed by " ++ devices.setting ++ "{s}", .{
+        try b.job_devices.names(arena),
+        if (b.store != null) ". Step cache: off for this job, as what a step does with a device is in no key" else "",
+    }));
+    b.store = null;
 }
 
 /// Whether the job container lists a host-path volume.
