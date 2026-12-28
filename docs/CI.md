@@ -124,7 +124,7 @@ Dependency updates come from Dependabot (`.github/dependabot.yml`), as in action
 
 - **Workflows**: actionlint and [zizmor](https://docs.zizmor.sh), shellcheck and shfmt, hadolint,
   the image and vendored-C pins, the required check names (`check-names.sh`), the unsafe constructs
-  ratchet, and the changelog entries (`changie batch --dry-run`). Also, as steps:
+  ratchet, and the changelog entries (`changie batch --dry-run`, each with a known area and at most 200 characters). Also, as steps:
   - **ZLint**: [ZLint](https://github.com/DonIsaac/zlint), pinned and checked against its
     release's checksum, with the rules that find bugs (`runner/zlint.json`; the script says why
     each other rule is off), and its suppressed-errors rule against a baseline of `catch {}` sites
@@ -300,13 +300,12 @@ tag's image from its release's binaries, after approval in the `prod` environmen
 Releases are cut by hand, as in actions/runner:
 
 1. Look for what can go first (CONTRIBUTING.md, "Before a release"). Then, on a `release/vX.Y.Z`
-   branch from `main`: `changie batch auto && changie merge` (the version is
-   the one `changie next auto` prints, from the kinds of the unreleased entries), and set
-   `.version` in `runner/build.zig.zon` to it. Open the pull request; it merges like any other.
-   `.github/scripts/install-changie.sh` fetches the pinned changie into
-   `${RUNNER_TEMP:-/tmp}/changie-<version>`. Between the two commands, edit
-   the batched `.changes/vX.Y.Z.md` into notes a reader can use (CONTRIBUTING.md, "Changelog"): it
-   is what the GitHub release shows. `release/*` branches are ordinary pull request
+   branch from `main`: `changie batch auto` (the version is the one `changie next auto` prints, from
+   the kinds of the unreleased entries). Edit the batched `.changes/vX.Y.Z.md` into notes a reader
+   can use (CONTRIBUTING.md, "Changelog"): it is what the GitHub release shows. Then `changie
+   merge`, which also sets `.version` in `runner/build.zig.zon`. Open the pull request; it merges
+   like any other. `.github/scripts/install-changie.sh` fetches the pinned changie into
+   `${RUNNER_TEMP:-/tmp}/changie-<version>`. `release/*` branches are ordinary pull request
    branches: the rules that protect `main` do not cover them.
 2. Smoke-test `main` on a pool of your own (CONTRIBUTING.md, "Before a release"). With the QA ring
    on, the commit must have passed it: `release`'s first job, "QA passed", asks

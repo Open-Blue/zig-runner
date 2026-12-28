@@ -206,7 +206,17 @@ jobs:
       - name: changie's entries
         run: |
           if compgen -G '.changes/unreleased/*.yaml' >/dev/null; then
-            changie batch auto --dry-run >/dev/null
+            notes=$(changie batch auto --dry-run)
+            # `changie new` refuses these; a file written by hand gets past it.
+            areas=$(sed -n '/^components:/,/^componentFormat:/s/^    - /### /p' .changie.yaml)
+            if grep '^###' <<<"$notes" | grep -vxF "$areas"; then
+              echo "::error::an entry's component is missing or not one of .changie.yaml's"
+              exit 1
+            fi
+            if sed -E 's/ \(\[#[0-9]+\]\([^)]*\)\)$//' <<<"$notes" | grep -E '^\* .{201,}'; then
+              echo "::error::an entry is over 200 characters (CONTRIBUTING.md, \"Changelog\")"
+              exit 1
+            fi
           fi
 
       # The default job image (runner/src/steps.zig), the shared base of every job, pinned by

@@ -53,7 +53,8 @@ rest; either way it is cheaper to know them before you start.
   collide:
 
   ```sh
-  changie new --interactive=false --kind Added --body "What changed, for someone running the runner"
+  changie new --interactive=false --component "Jobs and steps" --kind Added \
+    --body "What changed, for someone running the runner"
   ```
 
   It lands in `.changes/unreleased/`. A new feature is `Added`. CONTRIBUTING.md, "Versioning",
