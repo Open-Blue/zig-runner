@@ -4,7 +4,7 @@
 # filesystems (paths, modes, owners, sizes, content hashes, link targets) and the image configs
 # (env, entrypoint, cmd, working directory, user) compared. A fixture's differences.txt lists what
 # the native build does differently on purpose (docs/native-backend.md); any other difference
-# fails. The comparison itself is runner/src/native/dockerfile_oracle.zig's test, which needs
+# fails. The comparison itself is runner/src/testing/dockerfile_oracle.zig's test, which needs
 # root (owners): this prepares what it reads, then runs it as root with sudo, or does only the
 # first half with PREPARE_ONLY=1 and says where it left it, for a container to run the second.
 #

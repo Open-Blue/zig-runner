@@ -6332,7 +6332,7 @@ test "docker api: a container option not served is refused by name before anythi
 
 // --- push (stage 3) ---
 
-const testregistry = @import("oci/testregistry.zig");
+const testregistry = @import("../testing/testregistry.zig");
 
 /// A layout of blobs made up from the image's ID: a layer, and a config naming it.
 pub fn fakeLayout(a: Allocator, req: LayoutRequest) !oci_push.Layout {

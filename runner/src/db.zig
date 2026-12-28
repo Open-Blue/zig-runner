@@ -460,7 +460,7 @@ test "integration: state upserts are idempotent, keep created_at and started_at,
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var sc = try @import("dbtest.zig").Scratch.create(arena);
+    var sc = try @import("testing/dbtest.zig").Scratch.create(arena);
     defer sc.destroy();
     var store = try Store.open(std.testing.allocator, std.testing.io, sc.cfg, sc.schema);
     defer store.close();

@@ -1,16 +1,20 @@
 //! Fakes and fixtures shared by the tests of `steps.zig` and the files split out of it: the steps
 //! and jobs the tests run, and a fake exec (`FakeExec`).
 
+comptime {
+    @import("only.zig").tests();
+}
+
 const std = @import("std");
 const job_mod = @import("../job.zig");
 const ran_env = @import("../steps.zig").ran_env;
 const mark_env = @import("../steps.zig").mark_env;
 const marker = @import("../steps.zig").marker;
-const scripts = @import("scripts.zig");
+const scripts = @import("../steps/scripts.zig");
 const docker_action = @import("../native/docker_action.zig");
 const images = @import("../native/images.zig");
 const config = @import("../config.zig");
-const js = @import("js.zig");
+const js = @import("../steps/js.zig");
 const Backend = @import("../native/Backend.zig");
 const sandbox = @import("../native/sandbox.zig");
 const sink = @import("../sink.zig");

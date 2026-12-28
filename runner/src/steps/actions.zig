@@ -22,13 +22,13 @@ const ActionOut = @import("Exec.zig").ActionOut;
 const LoadResult = @import("Exec.zig").LoadResult;
 const Loaded = @import("Exec.zig").Loaded;
 const shellLine = @import("scripts.zig").shellLine;
-const FakeExec = @import("testing.zig").FakeExec;
-const runFaked = @import("testing.zig").runFaked;
-const fakeStep = @import("testing.zig").fakeStep;
-const envValue = @import("testing.zig").envValue;
-const testStep = @import("testing.zig").testStep;
-const testJob = @import("testing.zig").testJob;
-const usesStep = @import("testing.zig").usesStep;
+const FakeExec = @import("../testing/steps.zig").FakeExec;
+const runFaked = @import("../testing/steps.zig").runFaked;
+const fakeStep = @import("../testing/steps.zig").fakeStep;
+const envValue = @import("../testing/steps.zig").envValue;
+const testStep = @import("../testing/steps.zig").testStep;
+const testJob = @import("../testing/steps.zig").testJob;
+const usesStep = @import("../testing/steps.zig").usesStep;
 
 const Allocator = std.mem.Allocator;
 

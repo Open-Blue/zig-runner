@@ -8,12 +8,16 @@
 //! (which reads a text as GitHub's `TemplateReader` does, and which `exprdiff` compares with
 //! Gitea's evaluator), and the job's template through `expr.evalString`. So the rewrite into
 //! `format()` is what is checked, and not that it is the same rewrite.
+
+comptime {
+    @import("only.zig").tests();
+}
 const std = @import("std");
 const job_mod = @import("../job.zig");
 const expr = @import("../expr.zig");
 const context_mod = @import("../context.zig");
-const task_mod = @import("task.zig");
-const convert = @import("job.zig");
+const task_mod = @import("../gitea/task.zig");
+const convert = @import("../gitea/job.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -392,11 +396,11 @@ const testing = std.testing;
 
 /// The corpus: tasks Gitea and Forgejo handed out for runner-bench's workflows (and the two
 /// fixtures' workflow), cut to the parts the conversion reads, with the model's answers.
-const corpus_names = @embedFile("testdata/corpus/INDEX");
-const model_answers = @embedFile("testdata/corpus-model.jsonl");
+const corpus_names = @embedFile("../gitea/testdata/corpus/INDEX");
+const model_answers = @embedFile("../gitea/testdata/corpus-model.jsonl");
 
 fn taskText(comptime name: []const u8) []const u8 {
-    return @embedFile("testdata/corpus/" ++ name);
+    return @embedFile("../gitea/testdata/corpus/" ++ name);
 }
 
 test "the job built from each task of the corpus is what Gitea's model reads from it" {

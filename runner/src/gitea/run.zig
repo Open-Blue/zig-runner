@@ -452,7 +452,7 @@ test "a job past its timeout is cancelled as a timeout, with a grace; one that e
 }
 
 test "a cancel from the instance reaches a running job through the pump's heartbeat" {
-    const testserver = @import("testserver.zig");
+    const testserver = @import("../testing/gitea_testserver.zig");
     var server: testserver.Server = undefined;
     try server.start();
     defer server.stop();

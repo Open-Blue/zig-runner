@@ -1104,7 +1104,7 @@ fn capability(arena: Allocator, dir: linux.fd_t, name: []const u8) !?[]const u8 
 
 const testing = std.testing;
 const layer = @import("layer.zig");
-const testregistry = @import("testregistry.zig");
+const testregistry = @import("../../testing/testregistry.zig");
 
 /// The rootless runner's view: the test's own user is root in the image.
 fn ownIds() LayerStore.Ids {

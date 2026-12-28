@@ -1831,7 +1831,7 @@ test "actionsEnvironment: the name, and the url as a token or a plain string" {
 }
 
 test "allocation failures: the job message" {
-    const af = @import("alloc_failures.zig");
+    const af = @import("testing/alloc_failures.zig");
     const S = struct {
         fn run(a: Allocator, json: []const u8) !void {
             var arena: af.Scratch = .init(a);

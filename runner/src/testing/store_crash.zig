@@ -50,14 +50,18 @@
 //!
 //! Each prints what it checked, and fails with what was wrong.
 
+comptime {
+    @import("only.zig").tests();
+}
+
 const std = @import("std");
 const linux = std.os.linux;
 
 const Allocator = std.mem.Allocator;
-const Store = @import("Store.zig");
-const OciStore = @import("oci/Store.zig");
-const evict = @import("evict.zig");
-const volumes = @import("volumes.zig");
+const Store = @import("../native/Store.zig");
+const OciStore = @import("../native/oci/Store.zig");
+const evict = @import("../native/evict.zig");
+const volumes = @import("../native/volumes.zig");
 const print = std.fmt.allocPrint;
 
 const spec_env = "ZIG_TEST_STORE_CRASH";

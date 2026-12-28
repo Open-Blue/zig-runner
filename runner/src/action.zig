@@ -490,7 +490,7 @@ test "parseUses" {
 }
 
 test "allocation failures: action metadata, valid and not" {
-    const af = @import("alloc_failures.zig");
+    const af = @import("testing/alloc_failures.zig");
     const S = struct {
         /// Whatever the text is, the parse answers or runs out of memory: what it says of an
         /// invalid file is made in the same memory.

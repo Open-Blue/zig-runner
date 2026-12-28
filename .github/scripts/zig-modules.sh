@@ -71,12 +71,12 @@ zig_target_arch() {
 # coverage instrumentation: Zig's fuzzer asks for it of C code too and then cannot link it (or
 # panics at start when the counters and the pc table disagree).
 zig_libzstd_args() {
-	local zstd=src/vendor/zstd
+	local zstd=vendor/zstd
 	# shellcheck disable=SC2034,SC2054 # for the caller; the commas are one flag's list
 	libzstd_args=(-cflags -O3 -ffreestanding -fno-sanitize=undefined
 		-fno-sanitize-coverage=edge,trace-pc-guard,inline-8bit-counters,pc-table,trace-cmp,trace-div,trace-gep
 		-DDEBUGLEVEL=0 -DZSTD_LEGACY_SUPPORT=0 -DZSTD_DISABLE_ASM -DXXH_NAMESPACE=ZSTD_
-		-Isrc/vendor/shim -I"$zstd" -I"$zstd"/common --
+		-Ivendor/shim -I"$zstd" -I"$zstd"/common --
 		"$zstd"/common/{debug,entropy_common,error_private,fse_decompress,xxhash,zstd_common}.c
 		"$zstd"/decompress/{huf_decompress,zstd_ddict,zstd_decompress,zstd_decompress_block}.c)
 }
@@ -85,7 +85,7 @@ zig_libzstd_args() {
 # ARCH (x86_64 or aarch64) to the module before them: runner/build.zig's `addLibzlibng`, the same
 # files and flags. From runner/.
 zig_libzlibng_args() {
-	local z=src/vendor/zlib-ng arch_files arch_flags
+	local z=vendor/zlib-ng arch_files arch_flags
 	case $1 in
 	x86_64)
 		arch_files=("$z"/arch/x86/{chunkset_sse2,chorba_sse2}.c)
@@ -105,8 +105,23 @@ zig_libzlibng_args() {
 		-fno-sanitize-coverage=edge,trace-pc-guard,inline-8bit-counters,pc-table,trace-cmp,trace-div,trace-gep
 		-DNDEBUG -DZLIBNG_NATIVE_API -DDISABLE_RUNTIME_CPU_DETECTION -DWITH_OPTIM -DHAVE_ATTRIBUTE_ALIGNED
 		-DHAVE_BUILTIN_ASSUME_ALIGNED -DHAVE_BUILTIN_CTZ -DHAVE_BUILTIN_CTZLL -DHAVE_VISIBILITY_HIDDEN
-		"${arch_flags[@]}" -Isrc/vendor/shim -I"$z" --
+		"${arch_flags[@]}" -Ivendor/shim -I"$z" --
 		"$z"/{adler32,crc32_braid_comb,crc32,functable,inflate,inftrees,zutil}.c
 		"$z"/arch/generic/{adler32_c,adler32_fold_c,crc32_braid_c,crc32_chorba_c,crc32_fold_c}.c
 		"${arch_files[@]}")
+}
+
+# require_tests SCRATCH BIN FILTER...: fails unless each FILTER names a test the binary BIN holds. A
+# binary compiled with filters that name nothing runs no test and exits 0. From runner/.
+require_tests() {
+	local scratch=$1 bin=$2 names filter
+	shift 2
+	zig build-exe tools/test_shards.zig -femit-bin="$scratch/test_shards"
+	names=$("$scratch/test_shards" --names "$bin")
+	for filter in "$@"; do
+		if ! grep -q -F -- "$filter" <<<"$names"; then
+			echo "::error::no test's name contains '$filter': its filter runs nothing" >&2
+			return 1
+		fi
+	done
 }

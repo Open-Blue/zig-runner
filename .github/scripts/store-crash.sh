@@ -4,7 +4,7 @@
 # workflow's Store crash job). Until this the store's durability was only read: the order of its
 # fsyncs, its `syncfs`, its rename and the check once per boot were reviewed (#298), never run.
 #
-#   store-crash.sh build DIR     compiles the Zig half (runner/src/native/store_crash.zig) and
+#   store-crash.sh build DIR     compiles the Zig half (runner/src/testing/store_crash.zig) and
 #                                replay-log, into DIR
 #   store-crash.sh crash DIR     as root: a sequence of store operations on ext4 over dm-log-writes,
 #                                then the disk put back as it was at each flush, each FUA and each
@@ -85,6 +85,7 @@ build() {
 	zig_modules "$out" "$out/version"
 	# shellcheck disable=SC2154 # zig_modules sets it
 	zig test "${modules[@]}" --test-filter "native store crash" --test-no-exec -femit-bin="$out/test"
+	require_tests "$out" "$out/test" "native store crash"
 }
 
 # The Zig half: store_test MODE ROOT ARG, with ZIG_TEST_STORE_CRASH_MARK and _FLIP set by the caller.

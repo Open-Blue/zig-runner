@@ -116,9 +116,7 @@ comptime {
     _ = @import("native/oci/registry.zig");
     _ = @import("native/oci/Store.zig");
     _ = @import("native/oci/image.zig");
-    _ = @import("native/oci/testregistry.zig");
     _ = @import("native/oci/push.zig");
-    _ = @import("native/key_vectors.zig");
     _ = @import("native/phases.zig");
     _ = @import("native/services.zig");
     _ = @import("native/health.zig");
@@ -131,13 +129,10 @@ comptime {
     _ = @import("native/volumes.zig");
     _ = @import("native/docker_action.zig");
     _ = @import("native/dockerfile.zig");
-    _ = @import("native/dockerfile_oracle.zig");
     _ = @import("native/layer_view.zig");
     _ = @import("native/layers.zig");
     _ = @import("native/tool_trees.zig");
     _ = @import("native/hash_files.zig");
-    _ = @import("native/store_stress.zig");
-    _ = @import("native/store_crash.zig");
     _ = @import("native/actions.zig");
     _ = @import("native/tarball.zig");
     _ = @import("redact.zig");
@@ -151,7 +146,6 @@ comptime {
     _ = @import("gitea/state.zig");
     _ = @import("gitea/task.zig");
     _ = @import("gitea/job.zig");
-    _ = @import("gitea/job_oracle.zig");
     _ = @import("gitea/client.zig");
     _ = @import("gitea/poller.zig");
     _ = @import("gitea/report.zig");
@@ -183,7 +177,6 @@ comptime {
     _ = @import("uuid.zig");
     _ = @import("expr.zig");
     _ = @import("glob.zig");
-    _ = @import("alloc_failures.zig");
     _ = @import("context.zig");
     _ = @import("commands.zig");
     _ = @import("regex.zig");
@@ -191,11 +184,25 @@ comptime {
     _ = @import("zig_release.zig");
     _ = @import("token_cmd.zig");
     _ = @import("matcher.zig");
-    _ = @import("fuzz.zig");
     _ = @import("pg.zig");
     _ = @import("db.zig");
     _ = @import("pgsink.zig");
-    _ = @import("dbtest.zig");
+}
+
+// Test support and the tests in it, which only the test build compiles (`testing/only.zig`). Not in
+// a `test` block: a run with a filter leaves out the blocks it does not name, and these files with it.
+comptime {
+    if (builtin.is_test) {
+        _ = @import("testing/alloc_failures.zig");
+        _ = @import("testing/dbtest.zig");
+        _ = @import("testing/dockerfile_oracle.zig");
+        _ = @import("testing/fuzz.zig");
+        _ = @import("testing/job_oracle.zig");
+        _ = @import("testing/key_vectors.zig");
+        _ = @import("testing/store_crash.zig");
+        _ = @import("testing/store_stress.zig");
+        _ = @import("testing/testregistry.zig");
+    }
 }
 
 const Exit = loop.Exit;
@@ -436,7 +443,7 @@ test "a token GitHub refuses stops the start before its downloads, as a refused 
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     var url_buf: [64]u8 = undefined;

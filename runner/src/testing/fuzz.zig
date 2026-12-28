@@ -16,39 +16,43 @@
 //! The `analysis` workflow runs each for a bounded number of runs every night, in groups
 //! (`.github/scripts/fuzz-group.sh`): a new target goes into one of its lists. A crash
 //! it finds belongs in the corpus once fixed.
+
+comptime {
+    @import("only.zig").tests();
+}
 const std = @import("std");
 const linux = std.os.linux;
 
-const commands = @import("commands.zig");
-const expr = @import("expr.zig");
-const glob = @import("glob.zig");
-const matcher = @import("matcher.zig");
-const minisign = @import("minisign.zig");
-const regex = @import("regex.zig");
-const yaml = @import("yaml.zig");
-const image = @import("native/oci/image.zig");
-const layer = @import("native/oci/layer.zig");
-const dockerfile = @import("native/dockerfile.zig");
-const zstd = @import("native/oci/zstd.zig");
-const libzstd = @import("native/oci/libzstd.zig");
-const zlibng = @import("native/oci/zlibng.zig");
-const tls_stream = @import("tls_stream.zig");
-const net_client = @import("net_client.zig");
-const testserver = @import("github/testserver.zig");
-const registry = @import("native/oci/registry.zig");
-const tarball = @import("native/tarball.zig");
-const redact = @import("redact.zig");
-const sink = @import("sink.zig");
-const job_steps = @import("steps.zig");
-const JobLog = @import("steps/JobLog.zig");
-const scripts = @import("steps/scripts.zig");
-const job_mod = @import("job.zig");
-const exchange = @import("loop/exchange.zig");
-const loop_job = @import("loop/job.zig");
-const runservice = @import("github/runservice.zig");
-const hpack = @import("hpack.zig");
-const h2 = @import("h2.zig");
-const protobuf = @import("protobuf.zig");
+const commands = @import("../commands.zig");
+const expr = @import("../expr.zig");
+const glob = @import("../glob.zig");
+const matcher = @import("../matcher.zig");
+const minisign = @import("../minisign.zig");
+const regex = @import("../regex.zig");
+const yaml = @import("../yaml.zig");
+const image = @import("../native/oci/image.zig");
+const layer = @import("../native/oci/layer.zig");
+const dockerfile = @import("../native/dockerfile.zig");
+const zstd = @import("../native/oci/zstd.zig");
+const libzstd = @import("../native/oci/libzstd.zig");
+const zlibng = @import("../native/oci/zlibng.zig");
+const tls_stream = @import("../tls_stream.zig");
+const net_client = @import("../net_client.zig");
+const testserver = @import("github_testserver.zig");
+const registry = @import("../native/oci/registry.zig");
+const tarball = @import("../native/tarball.zig");
+const redact = @import("../redact.zig");
+const sink = @import("../sink.zig");
+const job_steps = @import("../steps.zig");
+const JobLog = @import("../steps/JobLog.zig");
+const scripts = @import("../steps/scripts.zig");
+const job_mod = @import("../job.zig");
+const exchange = @import("../loop/exchange.zig");
+const loop_job = @import("../loop/job.zig");
+const runservice = @import("../github/runservice.zig");
+const hpack = @import("../hpack.zig");
+const h2 = @import("../h2.zig");
+const protobuf = @import("../protobuf.zig");
 
 const Smith = std.testing.Smith;
 
@@ -1787,7 +1791,7 @@ fn tlsRecords(_: void, smith: *Smith) !void {
     var flags_buf: [8]u8 = undefined;
     const flags = take(smith, &flags_buf);
     const verify = flags.len > 0 and flags[0] & 1 != 0;
-    const before = @import("zr_net.zig").heap().bytes;
+    const before = @import("../zr_net.zig").heap().bytes;
     {
         const p = tls_stream.Probe.init(.{
             .host = "db.example",
@@ -1805,11 +1809,11 @@ fn tlsRecords(_: void, smith: *Smith) !void {
         }
         // What the library holds for one connection is bounded by its buffers (rustls limits what it
         // keeps unread to 64 KiB of plaintext and about as much of ciphertext), however much it was fed.
-        const during = @import("zr_net.zig").heap().bytes;
+        const during = @import("../zr_net.zig").heap().bytes;
         try std.testing.expect(during <= before + 512 * 1024 + total / 8);
     }
     // And all of it is returned when the connection is.
-    try std.testing.expect(@import("zr_net.zig").heap().bytes <= before + 64 * 1024);
+    try std.testing.expect(@import("../zr_net.zig").heap().bytes <= before + 64 * 1024);
 }
 
 // --- HTTP responses (the network library's hyper, behind the C ABI) ---

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# The libzstd the runner decompresses zstd layers with (runner/src/vendor/zstd), vendored from the
+# The libzstd the runner decompresses zstd layers with (runner/vendor/zstd), vendored from the
 # release tarball, pinned by version and SHA-256 here. Only the decompressor's files, as upstream
 # has them (lib/ is the directory's root); the shims for a build without a libc are the runner's
-# own (runner/src/vendor/shim).
+# own (runner/vendor/shim).
 #
-#   vendor-zstd.sh           replaces runner/src/vendor/zstd with the pinned release's files
+#   vendor-zstd.sh           replaces runner/vendor/zstd with the pinned release's files
 #   vendor-zstd.sh --check   fails when the vendored files differ from it (CI's "Workflows" job)
 #
 # To update (by hand: move `version`, and this check then fails until `sha256` follows, as for the
@@ -16,7 +16,7 @@ cd "$(dirname "$0")/../.."
 
 version=1.6.0
 sha256=2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
-dest=runner/src/vendor/zstd
+dest=runner/vendor/zstd
 files=(
 	LICENSE COPYING
 	lib/zstd.h lib/zstd_errors.h

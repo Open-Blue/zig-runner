@@ -1216,7 +1216,7 @@ directory and kept files, every field prefixed with its length as a u64 little-e
 digests are a sorted walk with each entry's xattrs counted.
 
 The format is held by fixed vectors: `runner/src/native/testdata/step_keys.tsv`, checked by
-`runner/src/native/key_vectors.zig` (steps, bases, the digest below a base, Dockerfile build keys,
+`runner/src/testing/key_vectors.zig` (steps, bases, the digest below a base, Dockerfile build keys,
 layer digests). A format that sorts the environment or drops a length, a count or a tag fails them
 on purpose.
 

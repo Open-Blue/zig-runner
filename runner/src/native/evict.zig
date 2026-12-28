@@ -2369,7 +2369,7 @@ fn chainLimits(full: bool, real_ms: i64) Limits {
 }
 
 test "native eviction: a chain of directories deeper than a pass gets through goes, a pass at a time" {
-    const full = @import("../alloc_failures.zig").full();
+    const full = @import("../testing/alloc_failures.zig").full();
     const depth: usize = if (full) 30_000 else 2_500;
     const f = try Fixture.init();
     defer f.deinit();
@@ -2589,7 +2589,7 @@ test "native eviction: a chain of directories with no files is bounded by the bu
 }
 
 test "native eviction: names a job planted under a dead tree do not stop the removal" {
-    const full = @import("../alloc_failures.zig").full();
+    const full = @import("../testing/alloc_failures.zig").full();
     const depth: usize = if (full) 20_000 else 2_500;
     const f = try Fixture.init();
     defer f.deinit();

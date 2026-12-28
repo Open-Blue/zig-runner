@@ -175,6 +175,10 @@ jobs:
       - name: One log format
         run: .github/scripts/log-format.sh
 
+      # Every path a workflow lists names a file (workflow-paths.sh).
+      - name: The workflows' paths
+        run: .github/scripts/workflow-paths.sh
+
       # No test in runner/src fails because something took a few seconds: a slow machine is not a
       # broken one (test-clocks.sh).
       - name: Tests' time limits
@@ -209,7 +213,7 @@ jobs:
             sleep $((attempt * 15))
           done
 
-      # The libzstd vendored under runner/src/vendor/zstd, which decompresses zstd layers: checked
+      # The libzstd vendored under runner/vendor/zstd, which decompresses zstd layers: checked
       # to be the files of the release vendor-zstd.sh pins, byte for byte. Fetched from GitHub's
       # release assets; only a fetch that fails (exit 75) is tried again, twice, after a pause.
       - name: vendored libzstd
@@ -222,7 +226,7 @@ jobs:
             sleep $((attempt * 15))
           done
 
-      # The zlib-ng vendored under runner/src/vendor/zlib-ng, which inflates gzip layers: checked
+      # The zlib-ng vendored under runner/vendor/zlib-ng, which inflates gzip layers: checked
       # to be the files of the commit vendor-zlib-ng.sh pins (and the three headers its CMake would
       # generate), byte for byte. Fetched from GitHub; only a fetch that fails (exit 75) is tried
       # again, twice, after a pause.

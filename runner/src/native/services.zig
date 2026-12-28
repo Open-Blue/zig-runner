@@ -572,8 +572,8 @@ test "the services' names in the job's hosts file: each its own address, and onl
 
 // --- tests ---
 
-const testStep = @import("../steps/testing.zig").testStep;
-const testJob = @import("../steps/testing.zig").testJob;
+const testStep = @import("../testing/steps.zig").testStep;
+const testJob = @import("../testing/steps.zig").testJob;
 
 /// A fixture image in the test's images directory (`Config.images`): the test's rootfs, with the
 /// host's /usr bound in for services as for steps (`Config.service_binds`), and a configuration

@@ -27,9 +27,9 @@ const runner_home = @import("../steps.zig").runner_home;
 const docker_home = @import("../steps.zig").docker_home;
 const Backend = @import("../native/Backend.zig");
 const container_options = @import("../native/container_options.zig");
-const testStep = @import("testing.zig").testStep;
-const testJob = @import("testing.zig").testJob;
-const usesStep = @import("testing.zig").usesStep;
+const testStep = @import("../testing/steps.zig").testStep;
+const testJob = @import("../testing/steps.zig").testJob;
+const usesStep = @import("../testing/steps.zig").usesStep;
 
 const Allocator = std.mem.Allocator;
 

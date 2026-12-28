@@ -1323,8 +1323,8 @@ fn combined(arena: Allocator, layer: []const u8, fc: u32) ![]const u8 {
 
 const sink = @import("../sink.zig");
 const runner_config = @import("../config.zig");
-const testStep = @import("../steps/testing.zig").testStep;
-const testJob = @import("../steps/testing.zig").testJob;
+const testStep = @import("../testing/steps.zig").testStep;
+const testJob = @import("../testing/steps.zig").testJob;
 
 /// An image in the native store at `<tmp>/images`, as `images.zig` reads it: a rootfs of a few
 /// directories (the tests bind the host's /usr over it, as over the job's) holding

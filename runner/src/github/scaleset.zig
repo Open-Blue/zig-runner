@@ -555,7 +555,7 @@ fn Text(comptime cap: usize) type {
 }
 
 /// A configuration whose GitHub is `server`, for the repository o/r.
-fn testConfig(arena: Allocator, server: *const @import("testserver.zig").Server) !Config {
+fn testConfig(arena: Allocator, server: *const @import("../testing/github_testserver.zig").Server) !Config {
     var buf: [64]u8 = undefined;
     return .{
         .gh_token = "ghp_test",
@@ -569,7 +569,7 @@ test "the client makes the scale set and its session, polls, acquires, makes a J
     defer a.deinit();
     const arena = a.allocator();
     const io = std.testing.io;
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     const fake = &server.scale;
@@ -664,7 +664,7 @@ test "a second listener for a scale set is refused its session, not retried" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     const cfg = try testConfig(arena, &server);

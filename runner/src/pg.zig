@@ -937,7 +937,7 @@ test "SCRAM-SHA-256 matches the RFC 7677 test vector" {
 fn testConfig(arena: Allocator) !Config {
     var env = try std.testing.environ.createMap(arena);
     if (env.get("ZIG_TEST_PG_URL")) |url| return parseUrl(arena, url);
-    return (try fromEnv(&env)) orelse @import("dbtest.zig").unavailable(&env);
+    return (try fromEnv(&env)) orelse @import("testing/dbtest.zig").unavailable(&env);
 }
 
 test "integration: connect, query, error recovery, COPY (needs a database)" {
@@ -1062,7 +1062,7 @@ test "a server that accepts and never answers is given up, connecting and in a s
 /// `ZIG_TEST_PG_TLS_DIR` (the Database tests job and a developer's container set it), else skipped.
 fn tlsConfig(arena: Allocator, user: []const u8, certs: struct { root: []const u8 = "ca.pem", cert: []const u8 = "", key: []const u8 = "" }) !Config {
     var env = try std.testing.environ.createMap(arena);
-    const dir = env.get("ZIG_TEST_PG_TLS_DIR") orelse return @import("dbtest.zig").unavailable(&env);
+    const dir = env.get("ZIG_TEST_PG_TLS_DIR") orelse return @import("testing/dbtest.zig").unavailable(&env);
     var cfg = try testConfig(arena);
     cfg.user = user;
     cfg.sslmode = .require;

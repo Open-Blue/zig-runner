@@ -493,7 +493,7 @@ fn parse(comptime T: type, arena: Allocator, text: []const u8) !T {
     return std.json.parseFromSliceLeaky(T, arena, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
 }
 
-fn testConfig(arena: Allocator, server: *const @import("testserver.zig").Server) !Config {
+fn testConfig(arena: Allocator, server: *const @import("../testing/github_testserver.zig").Server) !Config {
     var buf: [64]u8 = undefined;
     return .{
         .gh_token = "",
@@ -509,7 +509,7 @@ test "a registration token registers a runner that signs in with its own key, an
     defer a.deinit();
     const arena = a.allocator();
     const io = std.testing.io;
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     const cfg = try testConfig(arena, &server);
@@ -566,7 +566,7 @@ test "a refused registration token says why" {
     defer a.deinit();
     const arena = a.allocator();
     const io = std.testing.io;
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     const cfg = try testConfig(arena, &server);
@@ -582,7 +582,7 @@ test "on the pipelines flow, the agent is added to the group's pool and listens 
     defer a.deinit();
     const arena = a.allocator();
     const io = std.testing.io;
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     var cfg = try testConfig(arena, &server);

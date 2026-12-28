@@ -3545,7 +3545,7 @@ test "build: a context's .dockerignore leaves files out of COPY, patterns, and t
 }
 
 test "allocation failures: a Dockerfile parsed, substituted and planned" {
-    const af = @import("../alloc_failures.zig");
+    const af = @import("../testing/alloc_failures.zig");
     const S = struct {
         fn parseOnly(a: Allocator, text: []const u8) !void {
             var arena: af.Scratch = .init(a);

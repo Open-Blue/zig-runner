@@ -1,12 +1,16 @@
 //! A fake Gitea for tests: an HTTP/1.1 server on 127.0.0.1 and an ephemeral port that answers
 //! `POST /api/actions/runner.v1.RunnerService/<Method>` with what the test queued for that method
 //! (`reply`), and remembers each call (`calls`), headers and body included. A method with nothing
-//! queued answers as an instance without it does: 404 with a Connect error. As `github/testserver`,
+//! queued answers as an instance without it does: 404 with a Connect error. As `testing/github_testserver`,
 //! it is real connections, so the client's headers and deadlines are tested as they go out.
 //! A Forgejo API call (`GET /api/v1/<path>`, the job pick's look, `pick.zig`) is a method too,
 //! named by its path after `/api/v1/`, query included, its `Authorization` header remembered.
 //! An answer can be lost on its way (`replyLost`), and a call with the lost one's request key is
 //! answered it again, as Forgejo answers a fetch's tasks again for its key.
+
+comptime {
+    @import("only.zig").tests();
+}
 const std = @import("std");
 const logfmt = @import("../logfmt.zig");
 const Io = std.Io;

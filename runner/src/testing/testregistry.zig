@@ -15,13 +15,17 @@
 //! its next request and finds it closed, as a connection Docker Hub closed after a minute idle
 //! is found; with `Server.mute`, no request is ever answered.
 
+comptime {
+    @import("only.zig").tests();
+}
+
 const std = @import("std");
 const linux = std.os.linux;
 const Io = std.Io;
-const layer = @import("layer.zig");
+const layer = @import("../native/oci/layer.zig");
 
 const Allocator = std.mem.Allocator;
-const Sha256 = @import("../../sha256.zig").Sha256;
+const Sha256 = @import("../sha256.zig").Sha256;
 
 pub const Route = struct {
     path: []const u8,
@@ -637,9 +641,9 @@ fn respondPush(out: *Io.Writer, status: []const u8, extra: []const u8, ct: []con
 
 // --- the pull's tests ---
 
-const image = @import("image.zig");
-const registry_api = @import("registry.zig");
-const Store = @import("Store.zig");
+const image = @import("../native/oci/image.zig");
+const registry_api = @import("../native/oci/registry.zig");
+const Store = @import("../native/oci/Store.zig");
 const testing = std.testing;
 
 test "native oci pull: token auth with credentials, an index, gzip and zstd layers, a CDN redirect without the token, and the store's copy after" {
@@ -1364,7 +1368,7 @@ test "native oci pull: on a disk that is really full, the pull says so, with the
 }
 
 test "native oci blob: a declared size of 0 allows no body, and a download cut off halfway writes nothing more to the file" {
-    const registry = @import("registry.zig");
+    const registry = @import("../native/oci/registry.zig");
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -1412,7 +1416,7 @@ test "native oci pull: a kept-alive connection the registry closed is replaced; 
     try t.add(.{ .path = "f", .body = "kept" });
     const img = try testImage(arena, "test/stale", "1", &.{ try t.finish(), &layer.test_gzip }, "", true);
     const store: Store = .{ .root = try tmp.dir.realPathFileAlloc(io, ".", arena) };
-    const creds: @import("registry.zig").Credentials = .{ .username = "user", .password = "pass" };
+    const creds: @import("../native/oci/registry.zig").Credentials = .{ .username = "user", .password = "pass" };
 
     // Every answer looks kept alive and its connection is then closed: each request after the
     // first (the token's, on the registry's host here, the manifests', the blobs', the CDN's)
@@ -1460,7 +1464,7 @@ test "native oci pull: a token request reset is sent again, a bounded number of 
     try t.add(.{ .path = "f", .body = "kept" });
     const img = try testImage(arena, "test/reset", "1", &.{try t.finish()}, "", false);
     const store: Store = .{ .root = try tmp.dir.realPathFileAlloc(io, ".", arena) };
-    const creds: @import("registry.zig").Credentials = .{ .username = "user", .password = "pass" };
+    const creds: @import("../native/oci/registry.zig").Credentials = .{ .username = "user", .password = "pass" };
 
     var server: Server = .{ .routes = img.routes, .private = true, .resets = .init(1) };
     try server.start();
@@ -1501,7 +1505,7 @@ test "native oci pull of the default image from Docker Hub (ZIG_RUNNER_TEST_PULL
     defer tmp.cleanup();
     const io = testing.io;
     const store: Store = .{ .root = try tmp.dir.realPathFileAlloc(io, ".", arena) };
-    const job_steps = @import("../../steps.zig");
+    const job_steps = @import("../steps.zig");
     var why: []const u8 = "";
     const t0 = std.Io.Clock.awake.now(io).toMilliseconds();
     const got = image.pull(arena, testing.allocator, io, store, .{
@@ -1542,7 +1546,7 @@ test "bench: a cold image pull (ZIG_RUNNER_BENCH_PULL=<image>; ZIG_RUNNER_BENCH_
     const arena = a.allocator();
     const env = try testing.environ.createMap(arena);
     const image_name = env.get("ZIG_RUNNER_BENCH_PULL") orelse return error.SkipZigTest;
-    const admission = @import("../../admission.zig");
+    const admission = @import("../admission.zig");
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
@@ -1559,7 +1563,7 @@ test "bench: a cold image pull (ZIG_RUNNER_BENCH_PULL=<image>; ZIG_RUNNER_BENCH_
     {
         // What the policy chooses for these layers now, as `Prefetch.start` asks it.
         var w: []const u8 = "";
-        std.debug.print("bench pull: the policy would fetch {d} of 11 layers at a time ({s})\n", .{ gate.fetchConcurrency(11, @import("../../zr_net.zig").cores(), 8, &w), w });
+        std.debug.print("bench pull: the policy would fetch {d} of 11 layers at a time ({s})\n", .{ gate.fetchConcurrency(11, @import("../zr_net.zig").cores(), 8, &w), w });
     }
     var ru0: std.os.linux.rusage = undefined;
     _ = std.os.linux.getrusage(0, &ru0);
@@ -1583,7 +1587,7 @@ test "bench: a cold image pull (ZIG_RUNNER_BENCH_PULL=<image>; ZIG_RUNNER_BENCH_
 }
 
 test "allocation failures: a pull through token auth, an index, gzip and zstd layers and a redirect" {
-    const af = @import("../../alloc_failures.zig");
+    const af = @import("alloc_failures.zig");
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -1611,10 +1615,10 @@ test "allocation failures: a pull through token auth, an index, gzip and zstd la
     // leaked, and no other error.
     const S = struct {
         var run_count: usize = 0;
-        fn pull(a_: Allocator, root_: []const u8, reference_: []const u8, creds: ?@import("registry.zig").Credentials) !void {
+        fn pull(a_: Allocator, root_: []const u8, reference_: []const u8, creds: ?@import("../native/oci/registry.zig").Credentials) !void {
             return pullWith(a_, testing.allocator, root_, reference_, creds);
         }
-        fn pullWith(a_: Allocator, gpa_: Allocator, root_: []const u8, reference_: []const u8, creds: ?@import("registry.zig").Credentials) !void {
+        fn pullWith(a_: Allocator, gpa_: Allocator, root_: []const u8, reference_: []const u8, creds: ?@import("../native/oci/registry.zig").Credentials) !void {
             var scratch: af.Scratch = .init(a_);
             defer scratch.deinit();
             const arena_ = scratch.allocator();
@@ -1631,7 +1635,7 @@ test "allocation failures: a pull through token auth, an index, gzip and zstd la
             try testing.expectEqual(@as(usize, 1), got.env.len);
         }
     };
-    const creds: ?@import("registry.zig").Credentials = .{ .username = "user", .password = "pass" };
+    const creds: ?@import("../native/oci/registry.zig").Credentials = .{ .username = "user", .password = "pass" };
     try af.checkOne(S.pull, .{ root, reference, creds });
 
     // A pinned reference seen before: its ref file is read (`image.pull`'s first lookup), and the
@@ -1649,7 +1653,7 @@ test "allocation failures: a pull through token auth, an index, gzip and zstd la
         first.lock.close(io);
     }
     const K = struct {
-        fn again(a_: Allocator, root_: []const u8, reference_: []const u8, creds_: ?@import("registry.zig").Credentials) !void {
+        fn again(a_: Allocator, root_: []const u8, reference_: []const u8, creds_: ?@import("../native/oci/registry.zig").Credentials) !void {
             var scratch: af.Scratch = .init(a_);
             defer scratch.deinit();
             var why: []const u8 = "";
@@ -1688,7 +1692,7 @@ test "allocation failures: a pull through token auth, an index, gzip and zstd la
 }
 
 test "allocation failures: a registry's refusal keeps its status, and running out of memory is not hidden by it" {
-    const af = @import("../../alloc_failures.zig");
+    const af = @import("alloc_failures.zig");
     var server: Server = .{};
     try server.start();
     defer server.stop();

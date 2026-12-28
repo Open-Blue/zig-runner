@@ -4116,7 +4116,7 @@ const Simulation = struct {
 };
 
 test "whatever jobs come, none waits for ever and together they stay in the jobs' total" {
-    const seeds: u64 = if (@import("alloc_failures.zig").full()) 5000 else 250;
+    const seeds: u64 = if (@import("testing/alloc_failures.zig").full()) 5000 else 250;
     for (0..seeds) |seed| {
         var prng: std.Random.DefaultPrng = .init(seed);
         var sim: Simulation = .{ .f = .{ .tmp = std.testing.tmpDir(.{}) } };

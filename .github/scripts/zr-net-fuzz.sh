@@ -2,7 +2,7 @@
 # cargo-fuzz's targets for the network library (runner/rust/zr-net/fuzz; docs/rust-net.md): what an
 # HTTP server answers the client with, what a caller's request becomes on the wire, what a TLS
 # server sends, and what a WebSocket server sends after the upgrade. They share the C ABI Zig calls,
-# and Zig's own fuzz targets (runner/src/fuzz.zig,
+# and Zig's own fuzz targets (runner/src/testing/fuzz.zig,
 # "HTTP responses", "TLS records") run the same code from the other side, in analysis.yml's Fuzz
 # job; these are libFuzzer with AddressSanitizer, which needs the nightly Rust (install-rust-nightly.sh).
 #

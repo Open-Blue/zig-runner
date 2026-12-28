@@ -18,11 +18,11 @@ const DockerRun = @import("Exec.zig").DockerRun;
 const ImageInfo = @import("Exec.zig").ImageInfo;
 const Loaded = @import("Exec.zig").Loaded;
 const Phase = @import("Exec.zig").Phase;
-const FakeExec = @import("testing.zig").FakeExec;
-const runFaked = @import("testing.zig").runFaked;
-const envValue = @import("testing.zig").envValue;
-const testJob = @import("testing.zig").testJob;
-const usesStep = @import("testing.zig").usesStep;
+const FakeExec = @import("../testing/steps.zig").FakeExec;
+const runFaked = @import("../testing/steps.zig").runFaked;
+const envValue = @import("../testing/steps.zig").envValue;
+const testJob = @import("../testing/steps.zig").testJob;
+const usesStep = @import("../testing/steps.zig").usesStep;
 
 const Allocator = std.mem.Allocator;
 

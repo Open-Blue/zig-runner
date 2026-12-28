@@ -514,7 +514,7 @@ pub const Config = struct {
     /// Tests: the host's resolver file a root runner's jobs get theirs from (`net.jobResolver`),
     /// instead of the host's own (`net.resolv_paths`).
     test_resolv_conf: []const u8 = "",
-    /// Tests of the steps code (`steps/testing.zig`'s `FakeExec`): every exec is answered by it
+    /// Tests of the steps code (`testing/steps.zig`'s `FakeExec`): every exec is answered by it
     /// instead of run in a sandbox, so those tests run where no sandbox can be made.
     test_exec: ?TestExec = null,
     /// Tests: a directory the job's memory watch reads as its cgroup (`memory_stall.Stall`), for
@@ -523,12 +523,12 @@ pub const Config = struct {
     test_memory_dir: []const u8 = "",
 };
 
-/// What answers a job's execs in tests (`Config.test_exec`): the fake of `steps/testing.zig`,
+/// What answers a job's execs in tests (`Config.test_exec`): the fake of `testing/steps.zig`,
 /// which, given the exec's argv and env and the directory of the layer it would write, sends the
 /// exec's output to `out` and writes into the layer what the exec would have (`FakeExec.run`),
 /// and stops the exec under way as `abort` stops a sandbox's (`FakeExec.abort`).
 /// Only in tests: the runner itself never imports the fake.
-pub const TestExec = if (builtin.is_test) *@import("../steps/testing.zig").FakeExec else noreturn;
+pub const TestExec = if (builtin.is_test) *@import("../testing/steps.zig").FakeExec else noreturn;
 
 /// One layer of the job's overlay.
 pub const Layer = struct {
@@ -6611,8 +6611,8 @@ pub const Captured = struct {
 // --- tests ---
 
 const sink = @import("../sink.zig");
-const testStep = @import("../steps/testing.zig").testStep;
-const testJob = @import("../steps/testing.zig").testJob;
+const testStep = @import("../testing/steps.zig").testStep;
+const testJob = @import("../testing/steps.zig").testJob;
 const forward = @import("forward.zig");
 
 /// A native backend for tests, or `error.SkipZigTest` with the reason printed when this machine
@@ -10039,7 +10039,7 @@ test "a job's directory and lock are let go once, when its set-up fails after th
     b.deinit();
 }
 
-const testregistry = @import("oci/testregistry.zig");
+const testregistry = @import("../testing/testregistry.zig");
 const oci_layer = @import("oci/layer.zig");
 
 /// A small image for the native pull's job tests, as layers: the directories and links of the

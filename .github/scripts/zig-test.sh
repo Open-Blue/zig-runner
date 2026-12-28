@@ -87,7 +87,7 @@ run+=(--test-cmd bash --test-cmd -c --test-cmd 'until [ -e "$0" ]; do sleep 0.2;
 	--test-cmd "$scratch/runner.rc")
 # ZIG_TEST_NATIVE_AS_ROOT=1: only the native backend's tests, as root (sudo), where they take the
 # root runner's path: each job its own range of ids and its own network. The store's stress test
-# (src/native/store_stress.zig) and the cancel-point sweep (src/native/Backend.zig) keep their
+# (src/testing/store_stress.zig) and the cancel-point sweep (src/native/Backend.zig) keep their
 # settings under sudo. TSAN_OPTIONS goes through it too, or the root run loses .github/tsan.supp
 # (tokio's epoll hand-over is reported at every socket), and so does ZIG_TEST_SANITIZE_THREAD, or
 # test_shards takes the root run's tests for plain ones: 4 shards at 128 MB each on zr-test2's

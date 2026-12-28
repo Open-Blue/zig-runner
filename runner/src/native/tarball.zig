@@ -579,9 +579,9 @@ const Io = std.Io;
 const job_mod = @import("../job.zig");
 const job_steps = @import("../steps.zig");
 const sink = @import("../sink.zig");
-const testStep = @import("../steps/testing.zig").testStep;
-const testJob = @import("../steps/testing.zig").testJob;
-const usesStep = @import("../steps/testing.zig").usesStep;
+const testStep = @import("../testing/steps.zig").testStep;
+const testJob = @import("../testing/steps.zig").testJob;
+const usesStep = @import("../testing/steps.zig").usesStep;
 
 /// GitHub's two hosts for a tarball, on 127.0.0.1: `api_path` answers 302 to `/cdn` on "localhost"
 /// (a host that must never see the token, as codeload must not), `archive_path` answers the
@@ -904,7 +904,7 @@ test "an allocation that fails is OutOfMemory, not a failed download" {
         var index: usize = 0;
         while (true) : (index += 1) {
             var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = index });
-            var scratch = @import("../alloc_failures.zig").Scratch.init(if (in_arena) failing.allocator() else std.testing.allocator);
+            var scratch = @import("../testing/alloc_failures.zig").Scratch.init(if (in_arena) failing.allocator() else std.testing.allocator);
             defer scratch.deinit();
             const gpa = if (in_arena) std.testing.allocator else failing.allocator();
             if (downloadFailure(scratch.allocator(), gpa, io, with_token, dest)) |msg| {
