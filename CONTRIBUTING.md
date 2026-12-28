@@ -267,6 +267,18 @@ Use the command rather than writing the YAML by hand, so the file names don't co
 requests. The release batches the entries into the version's notes (`changie batch auto &&
 changie merge`), which are also its GitHub release's notes.
 
+Release notes are read by people deciding whether to update, so an entry is one or two plain
+sentences, 200 characters at most (`changie new` refuses more): what works now, or what to do
+differently. How the bug worked, what was measured and which tests cover it belong in the pull
+request; how to use a setting belongs in its docs page.
+
+The release then edits its `.changes/vX.Y.Z.md`, before `changie merge`:
+
+- a sentence or two at the top saying what the release is for;
+- "Before you upgrade", with everything that behaves differently or needs doing, if anything does;
+- a link to the pull request after each entry;
+- one entry where several describe one change, and bold headings by area past about ten entries.
+
 ## Code style
 
 [docs/STYLE.md](docs/STYLE.md): Zig's style guide for names, semantic compression for when to make

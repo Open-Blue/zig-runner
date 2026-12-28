@@ -6,6 +6,10 @@ versionExt: md
 versionFormat: '## {{.Version}} - {{.Time.Format "2006-01-02"}}'
 kindFormat: '### {{.Kind}}'
 changeFormat: '* {{.Body}}'
+footerFormat: "\n[Updating a machine](https://github.com/Open-Blue/zig-runner/blob/{{.Version}}/docs/OPERATIONS.md#updating) · [Every commit since {{.PreviousVersion}}](https://github.com/Open-Blue/zig-runner/compare/{{.PreviousVersion}}...{{.Version}})"
+# One or two plain sentences: the pull request has the rest (CONTRIBUTING.md, "Changelog").
+body:
+    maxLength: 200
 kinds:
     - label: Added
       auto: minor
