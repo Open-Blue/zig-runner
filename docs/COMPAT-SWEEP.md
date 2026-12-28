@@ -66,19 +66,21 @@ Linux jobs only, at the commits of the day.
 | mojo | Perl | 7 of 7 pass | |
 | sidekiq | Ruby, Redis and other services | 16 of 16 pass | |
 | hono | Bun, Deno, workerd | 6 pass, 4 fail | `workerd` hung on a home folder it could not write: zig-runner gap, fixed in #977. The four are Gitea differences |
-| go-sql-driver/mysql | a database started by an action | 2 pass; in all 5 MySQL jobs the test suite passes, then the coverage upload fails | `mysqld` was gone in the step after the one that started it: zig-runner gap, fixed (#978). coveralls.io does not know the test copy of the repository. MariaDB (three of four tried): its client wants `libncurses.so.6`, which the default image does not have. The lockfile job asks api.github.com with the instance's token |
+| go-sql-driver/mysql | a database started by an action | 2 pass; in all 5 MySQL jobs the test suite passes, then the coverage upload fails | `mysqld` was gone in the step after the one that started it: zig-runner gap, fixed (#978). coveralls.io does not know the test copy of the repository. MariaDB: its client wanted `libncurses.so.6`, which the image has since v1.4.0; the three that finished in the rerun pass the suite and stop at the upload too. The lockfile job asks api.github.com with the instance's token |
 | hiredis | job containers, a VM action | RockyLinux 8 passes | Ubuntu: packages.redis.io answers our network with 403. The CMake jobs: the instance's token |
-| FluentValidation | .NET | fails | wants PowerShell, which the default image does not have |
-| alpine | a browser under Xvfb | fails | wants Xvfb, which the default image does not have |
+| FluentValidation | .NET | passes since v1.4.0 | wanted PowerShell, which the default image now has. Its Windows job has no runner here |
+| alpine | a browser under Xvfb | passes since the image has a browser's libraries | wanted Xvfb (in the image since v1.4.0), then the libraries Cypress links |
 | go-redis, end to end | Docker Compose | fails | wants Docker Compose, which the default image does not have |
 | fmt | C++ compilers of an older Ubuntu | fails | wants clang-11 of Ubuntu 22.04 on a 24.04 image |
 | hlint | Haskell | not finished in an hour | a long build on a small VM |
 
 ### Ranked, what is left
 
-1. **Tools GitHub's image has and the default image does not:** PowerShell, Docker Compose, Xvfb,
-   `libncurses6` (small). Each is to be weighed against the image's size.
-2. **An Ubuntu 22.04 image** for jobs that ask for one.
+1. **Tools GitHub's image has and the default image does not:** Docker Compose. PowerShell,
+   Xvfb and `libncurses6` came with v1.4.0, and a browser's libraries, a JDK, Clang, CMake and 25
+   small tools after it.
+2. **An Ubuntu 26.04 image**, which GitHub's `ubuntu-latest` now is. (Ubuntu 22.04, which fmt's job
+   asks for, is `container: ubuntu:22.04`.)
 3. The memory of a cold start on a small machine.
 
 ## Fourth rerun, 2026-12-25 (the MLP check, a third time)
