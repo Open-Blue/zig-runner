@@ -1487,8 +1487,8 @@ test "a Docker action's own PID 1 hears a native cancel, as `docker stop` tells 
     );
     var s1 = dockerStep("zr-test/tool:1", &.{
         .{ .name = "entrypoint", .value = .{ .lit = "sh" } },
-        .{ .name = "args", .value = .{ .lit = "-c \"trap 'echo int > got-int; exit 0' INT; " ++
-            "sleep 613.77 & wait\"" } },
+        .{ .name = "args", .value = .{ .lit = Backend.ownSleeps(arena, "-c \"trap 'echo int > got-int; exit 0' INT; " ++
+            "sleep 613.77 & wait\"") } },
     });
     s1.name = "action";
     var s2 = testStep("cat got-int");

@@ -6864,7 +6864,7 @@ test "a cancel stops a native step, and every process it started, well inside th
     defer tmp.cleanup();
     const cfg = try testConfig(arena, &tmp);
 
-    var s1 = testStep("sleep 613.70 & sleep 613.70");
+    var s1 = testStep(ownSleeps(arena, "sleep 613.70 & sleep 613.70"));
     s1.name = "long";
     var s2 = testStep("echo after");
     s2.condition = "always()";
@@ -6898,7 +6898,7 @@ test "root runner: a cancel of a job whose steps are frozen thaws them first, an
     gated.gate = &gate;
     gate.leave(true);
     gate.assigned(admission.jobKey("o/r", "ci.yml", "cancel while frozen"));
-    var s1 = testStep("trap 'echo cleaned-up' INT\nsleep 613.80\necho not\"\"-this");
+    var s1 = testStep(ownSleeps(arena, "trap 'echo cleaned-up' INT\nsleep 613.80\necho not\"\"-this"));
     s1.name = "frozen";
     // Frozen, SIGINT would wait in the cgroup until the pause was over (90 s): thawed, it is heard.
     const r = try runCancelled(arena, gated, testJob(&.{s1}), .{ .when = "613.80", .freeze = &gate });
@@ -7030,8 +7030,8 @@ test "a cancel's SIGINT reaches a native step's foreground child, and the step's
 
     // A signal to the shell alone would wait for its `sleep`, as on GitHub, whose runner signals
     // only the step's entry process.
-    const s1 = testStep("trap 'echo cleaned-up; echo int > got-int' INT\nsleep 613.71\n" ++
-        "echo not\"\"-this");
+    const s1 = testStep(ownSleeps(arena, "trap 'echo cleaned-up; echo int > got-int' INT\nsleep 613.71\n" ++
+        "echo not\"\"-this"));
     var s2 = testStep("cat got-int");
     s2.condition = "always()";
     const r = try runCancelled(arena, cfg, testJob(&.{ s1, s2 }), .{ .when = "613.71" });
@@ -7058,8 +7058,8 @@ test "a native step that takes no SIGINT hears SIGTERM 7500 ms on, and its end c
     defer tmp.cleanup();
     const cfg = try testConfig(arena, &tmp);
 
-    const s1 = testStep("trap '' INT\ntrap 'echo cleaned-up; echo term > got-term; exit 0' TERM\n" ++
-        "sleep 613.72 &\nwait");
+    const s1 = testStep(ownSleeps(arena, "trap '' INT\ntrap 'echo cleaned-up; echo term > got-term; exit 0' TERM\n" ++
+        "sleep 613.72 &\nwait"));
     var s2 = testStep("cat got-term");
     s2.condition = "always()";
     const r = try runCancelled(arena, cfg, testJob(&.{ s1, s2 }), .{ .when = "613.72" });
@@ -7084,9 +7084,9 @@ test "a native step that ignores every signal is dead at the ladder's end, whate
 
     // A session of its own, a subshell, a plain background job: all ignoring what the shell does.
     // Each ends by itself if the kill fails, and the checks below then fail.
-    const job = testJob(&.{testStep("trap '' INT TERM HUP\nsetsid sleep 613.73 &\n" ++
+    const job = testJob(&.{testStep(ownSleeps(arena, "trap '' INT TERM HUP\nsetsid sleep 613.73 &\n" ++
         "( sleep 613.73; : ) &\nsleep 613.73 &\nsleep 0.2\nfor i in $(seq 1 300); do sleep 0.1; " ++
-        "done\necho out\"\"lived-the-ladder")});
+        "done\necho out\"\"lived-the-ladder"))});
     const r = try runCancelled(arena, cfg, job, .{
         .when = "613.73",
         .grace_ms = 3_000,
@@ -7117,8 +7117,8 @@ test "a native step that forks all through the ladder leaves nothing at its end"
     const cfg = try testConfig(arena, &tmp);
 
     // Slowly enough to need no limit of its own: this test also runs with no cgroup.
-    const job = testJob(&.{testStep("trap '' INT TERM\n" ++
-        "for i in $(seq 1 300); do sleep 613.74 & sleep 0.1; done\necho out\"\"lived-the-ladder")});
+    const job = testJob(&.{testStep(ownSleeps(arena, "trap '' INT TERM\n" ++
+        "for i in $(seq 1 300); do sleep 613.74 & sleep 0.1; done\necho out\"\"lived-the-ladder"))});
     // No cancel limit near: only the ladder's own last stage can end it.
     const r = try runCancelled(arena, cfg, job, .{ .when = "613.74" });
     errdefer std.debug.print("took {d} ms:\n{s}\n", .{ r.took_ms, r.text });
@@ -7446,7 +7446,7 @@ test "a task's cancel stops a native step at once, and the job's own end still r
                 .native = cfg_,
                 .step_user = .root,
                 .gpa = std.testing.allocator,
-            }, testJob(&.{testStep("sleep 613.91")}), &log);
+            }, testJob(&.{testStep(ownSleeps(arena_, "sleep 613.91"))}), &log);
         }
     };
     var job = try io.concurrent(Job.run, .{ arena, cfg });
@@ -7490,7 +7490,7 @@ test "a task's cancel that lands in a sink's write of a native step's output is 
 
         fn run(s: *@This(), b: *Backend) anyerror!sandbox.Ended {
             // It ends by itself if the cancel is lost, and the check below then fails.
-            return b.exec("echo first; sleep 613.92", &.{"PATH=/usr/bin:/bin"}, &.{}, 0, 0, .{
+            return b.exec(ownSleeps(b.arena, "echo first; sleep 613.92"), &.{"PATH=/usr/bin:/bin"}, &.{}, 0, 0, .{
                 .ptr = s,
                 .chunkFn = chunk,
             });
@@ -7723,6 +7723,38 @@ fn cancelOnce(cancel: *job_steps.Cancel, plan: CancelPlan, at: *std.atomic.Value
     cancel.requestBecause(job_steps.deadlineNow(io) + plan.grace_ms, plan.why);
 }
 
+/// `text` with the numbers of its `sleep`s (`processRuns`) made this process's own: another run of
+/// the tests on this machine, or another test's process beside this one, has others.
+pub fn ownSleeps(arena: Allocator, text: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var rest = text;
+    while (std.mem.indexOf(u8, rest, "61")) |at| {
+        const number = at + 4 < rest.len and rest[at + 2] >= '1' and rest[at + 2] <= '3' and rest[at + 3] == '.' and
+            std.ascii.isDigit(rest[at + 4]) and (at == 0 or !std.ascii.isDigit(rest[at - 1]));
+        const end = at + @as(usize, if (number) 4 else 2);
+        out.appendSlice(arena, rest[0..end]) catch @panic("OOM");
+        if (number) out.print(arena, "{d:0>7}", .{linuxPid()}) catch @panic("OOM");
+        rest = rest[end..];
+    }
+    out.appendSlice(arena, rest) catch @panic("OOM");
+    return out.items;
+}
+
+fn linuxPid() u32 {
+    return std.math.cast(u32, std.os.linux.getpid()).?;
+}
+
+test "ownSleeps: a test's sleep numbers are this process's, and nothing else changes" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const pid = linuxPid();
+    try std.testing.expectEqualStrings(
+        try std.fmt.allocPrint(arena, "sleep 613.{d:0>7}70 & sleep 611.{d:0>7}5; sleep 0.1 61 6135 1613.70", .{ pid, pid }),
+        ownSleeps(arena, "sleep 613.70 & sleep 611.5; sleep 0.1 61 6135 1613.70"),
+    );
+}
+
 /// Waits until `processRuns(number)`, for a minute at the most: whoever waits then fails on what
 /// it expected, and does not hang.
 fn waitForProcess(number: []const u8) !void {
@@ -7732,14 +7764,16 @@ fn waitForProcess(number: []const u8) !void {
     }
 }
 
-/// Whether a `sleep <number>` runs on this machine, seen from outside any namespace. The numbers
-/// are the tests' own. Exactly that command line, or `sleep` behind a path or a shebang's
+/// Whether a `sleep <number>` of this process's tests (`ownSleeps`) runs, seen from outside any
+/// namespace. The numbers are the tests' own. Exactly that command line, or `sleep` behind a path or a shebang's
 /// arguments (RHEL's single-binary coreutils shows `/usr/bin/coreutils --coreutils-prog-shebang=sleep
 /// /usr/bin/sleep 613.7`): a step's `sh -c` holds its script's text too.
 fn processRuns(number: []const u8) bool {
     const io = std.testing.io;
     var name_buf: [64]u8 = undefined;
-    const want = std.fmt.bufPrint(&name_buf, "sleep\x00{s}\x00", .{number}) catch return false;
+    var fixed_buf: [256]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&fixed_buf);
+    const want = std.fmt.bufPrint(&name_buf, "sleep\x00{s}\x00", .{ownSleeps(fixed.allocator(), number)}) catch return false;
     var proc = std.Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return false;
     defer proc.close(io);
     var it = proc.iterate();
@@ -8277,7 +8311,11 @@ test "secrets reach native steps under their aliases, in scripts and in working 
     const cfg = try testConfig(arena, &tmp);
     var s1 = testStep("echo token-length=${#TOKEN}; mkdir -p /tmp/wd-s3cr3t-token");
     s1.env = &.{.{ .name = "TOKEN", .value = .{ .lit = "s3cr3t-token" } }};
-    var s2 = testStep("pwd");
+    // The command that enters the directory (the step's shell's parent) names the alias, not the
+    // value: any process of the machine can read a command line. That command holds this script
+    // too, so the patterns do not match themselves, and the script does not hold the secret.
+    var s2 = testStep("pwd; tr '\\0' ' ' < /proc/$PPID/cmdline > /tmp/entered-by; " ++
+        "echo enters=$(grep -c '^( [c]d ' /tmp/entered-by) names-value=$(grep -c '[w]d-s3cr' /tmp/entered-by)");
     s2.action.script.working_directory = .{ .lit = "/tmp/wd-s3cr3t-token" };
     // A script holding the secret: a file bound from a tmpfs of the step's own, never written
     // into the layer, which is on the store's disk.
@@ -8300,6 +8338,7 @@ test "secrets reach native steps under their aliases, in scripts and in working 
     try expectLines(r.text, &.{
         "token-length=12",
         "stdout] /tmp/wd-s3cr3t-token",
+        "enters=1 names-value=0",
         "script-fs=tmpfs",
         "script-mount tmpfs",
         "scripts-left=0",
@@ -11785,12 +11824,12 @@ test "root runner: a step cancelled in the sandbox an earlier one left goes alon
     defer parent.remove(arena);
     // One that hears its signal, and one that ignores every signal, with a session of its own.
     for ([_]struct { script: []const u8, when: []const u8, said: []const u8, grace_ms: i64 }{
-        .{ .script = "trap 'echo cleaned\"\"-up' INT\nsleep 613.91\necho not\"\"-this", .when = "613.91", .said = "cleaned-up", .grace_ms = 30_000 },
-        .{ .script = "trap '' INT TERM HUP\nsetsid sleep 613.92 &\nsleep 613.92\necho not\"\"-this", .when = "613.92", .said = "killing it", .grace_ms = 2_000 },
+        .{ .script = ownSleeps(arena, "trap 'echo cleaned\"\"-up' INT\nsleep 613.91\necho not\"\"-this"), .when = "613.91", .said = "cleaned-up", .grace_ms = 30_000 },
+        .{ .script = ownSleeps(arena, "trap '' INT TERM HUP\nsetsid sleep 613.92 &\nsleep 613.92\necho not\"\"-this"), .when = "613.92", .said = "killing it", .grace_ms = 2_000 },
     }) |c| {
         var last = testStep(beating);
         last.condition = "always()";
-        const r = try runCancelled(arena, cfg, testJob(&.{ testStep(beats ++ "sleep 613.93 >/dev/null 2>&1 &"), testStep(c.script), last }), .{
+        const r = try runCancelled(arena, cfg, testJob(&.{ testStep(ownSleeps(arena, beats ++ "sleep 613.93 >/dev/null 2>&1 &")), testStep(c.script), last }), .{
             .when = c.when,
             .grace_ms = c.grace_ms,
         });
@@ -12756,6 +12795,97 @@ test "nothing is keyed above a layer with no key: what a Docker action or a moun
     try std.testing.expectEqual(@as(usize, 3), b.layers.items.len);
     try std.testing.expect(b.layers.items[2].key == null);
     try std.testing.expect(try b.keyFor(.step, "true", &.{}, 0, 0) == null);
+}
+
+test "native step cache: who runs a step, where, in which groups and with which files are in its key" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var b: Backend = undefined;
+    b.store = .{ .root = "/nowhere" };
+    b.arena = arena;
+    b.pending = null;
+    b.env = .empty;
+    b.workdir = "/w";
+    b.uid = 1001;
+    b.gid = 1001;
+    b.groups = &.{};
+    b.layers = .empty;
+    try b.layers.append(arena, .{ .name = "l0", .path = "/l0", .key = @splat(7) });
+    const file: sandbox.Spec.File = .{ .path = "/f", .contents = "one", .keep = true };
+    var other = file;
+    other.contents = "two";
+
+    var keys: std.ArrayList(Store.Key) = .empty;
+    const plain = (try b.keyFor(.step, "true", &.{}, 1001, 1001)).?;
+    try keys.append(arena, plain);
+    try keys.append(arena, (try b.keyFor(.step, "false", &.{}, 1001, 1001)).?);
+    try keys.append(arena, (try b.keyFor(.step, "true", &.{}, 0, 1001)).?);
+    try keys.append(arena, (try b.keyFor(.step, "true", &.{}, 1001, 0)).?);
+    try keys.append(arena, (try b.keyFor(.step, "true", &.{file}, 1001, 1001)).?);
+    try keys.append(arena, (try b.keyFor(.step, "true", &.{other}, 1001, 1001)).?);
+    b.workdir = "/elsewhere";
+    try keys.append(arena, (try b.keyFor(.step, "true", &.{}, 1001, 1001)).?);
+    b.workdir = "/w";
+    b.groups = &.{27};
+    try keys.append(arena, (try b.keyFor(.step, "true", &.{}, 1001, 1001)).?);
+    b.groups = &.{ 27, 999 };
+    try keys.append(arena, (try b.keyFor(.step, "true", &.{}, 1001, 1001)).?);
+    for (keys.items, 0..) |x, i| for (keys.items[i + 1 ..], i + 1..) |y, j| {
+        errdefer std.debug.print("keys {d} and {d} are the same\n", .{ i, j });
+        try std.testing.expect(!std.mem.eql(u8, &x, &y));
+    };
+    // And all as they were give the first key again.
+    b.groups = &.{};
+    const again = (try b.keyFor(.step, "true", &.{}, 1001, 1001)).?;
+    try std.testing.expectEqualSlices(u8, &plain, &again);
+}
+
+test "native step cache: a job container's options are in the key of all its steps" {
+    const none: Below = .{
+        .format = Store.store_format,
+        .scope = "repo",
+        .repository = "o/r",
+        .fingerprint = "the same rootfs",
+        .userns = "mapped",
+        .binds = &.{},
+    };
+    var hostname = none;
+    hostname.container_opts = "hostname=a";
+    var other = none;
+    other.container_opts = "hostname=b";
+    const keys = [_]Store.Key{ belowKey(none, null), belowKey(hostname, null), belowKey(other, null) };
+    try std.testing.expect(!std.mem.eql(u8, &keys[0], &keys[1]));
+    try std.testing.expect(!std.mem.eql(u8, &keys[0], &keys[2]));
+    try std.testing.expect(!std.mem.eql(u8, &keys[1], &keys[2]));
+}
+
+test "native step cache: a step that can be replayed is given no run-specific value, however it asks for one" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = try cachedConfig(arena, &tmp);
+    // The first step's text names no variable whole, so it is not known to read one. The second's
+    // does, so it always runs, and has the value.
+    const hidden = testStep("echo x >> /shared/hidden; n=RUN_ID; eval \"echo hidden=\\$GITHUB_$n.\"");
+    const shown = testStep("echo x >> /shared/shown; echo shown=$GITHUB_RUN_ID.");
+    var job = testJob(&.{ hidden, shown });
+    job.context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"github":{"t":2,"d":[{"k":"run_id","v":"70707"}]}}
+    , .{});
+    for ([_][]const u8{ "j1", "j2" }) |ran| {
+        const got = try runCached(arena, c.cfg, job, ran);
+        errdefer std.debug.print("{s}\n", .{got.text});
+        try expectSucceeded(got);
+        try expectLines(got.text, &.{
+            "] hidden=" ++ job_steps.volatile_sentinel ++ ".",
+            "] shown=70707.",
+        });
+    }
+    try std.testing.expectEqual(@as(usize, 1), runs(arena, c.shared, "hidden"));
+    try std.testing.expectEqual(@as(usize, 2), runs(arena, c.shared, "shown"));
 }
 
 test "native step cache: nothing after a Docker action is replayed or kept, nor can its image be stale" {
@@ -14308,13 +14438,13 @@ test "root runner: a native step's fork bomb that ignores signals goes at the la
     cfg.cgroup.memory_max_mb = 256;
     cfg.cgroup.pids_max = 64;
     // Of builtins, as `bombStep`, and with an end of its own, should the kill fail.
-    const job = testJob(&.{testStep("trap '' INT TERM\nsleep 613.75 &\n" ++
+    const job = testJob(&.{testStep(ownSleeps(arena, "trap '' INT TERM\nsleep 613.75 &\n" ++
         "bomb() {\n" ++
         "  if [ \"$1\" -gt 0 ]; then bomb $(($1 - 1)) & bomb $(($1 - 1)) & fi\n" ++
         "  until [ $SECONDS -ge 20 ]; do :; done\n" ++
         "}\n" ++
         "bomb 9\n" ++
-        "echo out\"\"lived-the-ladder")});
+        "echo out\"\"lived-the-ladder"))});
     const r = try runCancelled(arena, cfg, job, .{ .when = "613.75", .grace_ms = 2_000 });
     errdefer std.debug.print("took {d} ms:\n{s}\n", .{ r.took_ms, r.text });
     try std.testing.expectEqual(job_steps.Outcome.cancelled, r.res.steps[0].outcome);
@@ -16776,7 +16906,7 @@ test "native docker api: docker run's requests make a sandbox of the job's: its 
         \\c -X POST http://localhost/v1.52/containers/left/start
         \\echo "left running: $(c http://localhost/v1.52/containers/left/json | grep -o '"Running":[a-z]*')"
     ;
-    const got = try runNativeJob(arena, cfg, testJob(&.{ testStep(first), testStep(second) }), .root);
+    const got = try runNativeJob(arena, cfg, testJob(&.{ testStep(first), testStep(ownSleeps(arena, second)) }), .root);
     if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
     try std.testing.expect(got.res.succeeded);
     try expectAll(got.text, &.{
@@ -16838,7 +16968,7 @@ test "native docker api: docker run -u with a uid past the job's 65536 runs as i
         \\echo "other high: $(c -X POST -H 'Content-Type: application/json' -d '{}' "http://localhost/v1.52/exec/$o/start")"
         \\c -X POST 'http://localhost/v1.52/containers/bg/kill?signal=KILL'
     ;
-    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(ownSleeps(arena, script))}), .root);
     if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
     try std.testing.expect(got.res.succeeded);
     if (std.os.linux.geteuid() != 0) {
@@ -17251,7 +17381,7 @@ test "native docker api: docker exec runs in a running container: its namespaces
         \\echo "with the container: $(code "$long")"
         \\echo "stopped: $(mk true)"
     ;
-    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(ownSleeps(arena, script))}), .root);
     if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
     try std.testing.expect(got.res.succeeded);
     try expectAll(got.text, &.{
@@ -17260,7 +17390,7 @@ test "native docker api: docker exec runs in a running container: its namespaces
         "stderr: err",
         "stdout: A=1 pwd=/tmp",
         "stdout: in the image",
-        "stdout: pid1=sleep 612.5",
+        ownSleeps(arena, "stdout: pid1=sleep 612.5"),
         "stdout: same-mnt",
         "stdout: same-pid",
         "stdout: same-net",
@@ -17310,7 +17440,7 @@ test "native docker api: a job cancelled while its container runs takes the cont
         \\c -X POST http://localhost/v1.52/containers/held/start
         \\sleep 613.19
     ;
-    const r = try runCancelled(arena, cfg, testJob(&.{testStep(script)}), .{ .when = "613.19" });
+    const r = try runCancelled(arena, cfg, testJob(&.{testStep(ownSleeps(arena, script))}), .{ .when = "613.19" });
     try std.testing.expect(!r.res.succeeded);
     try std.testing.expect(!processRuns("612.73"));
     try std.testing.expect(std.mem.indexOf(u8, r.text, "Canceled") == null);

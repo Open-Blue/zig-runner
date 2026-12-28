@@ -1159,8 +1159,8 @@ test "a Dockerfile's RUN stopped by a native cancel stores no layer, though its 
     // A script that ends 0 during the stop, with its work half done.
     try testRepo(arena, &tmp, "half", &.{
         .{ "action.yml", "runs:\n  using: docker\n  image: Dockerfile\n" },
-        .{ "Dockerfile", "FROM zr-test/base:1\nRUN trap 'echo half-done > /half-done; exit 0' INT; " ++
-            "sleep 613.78 & wait\n" },
+        .{ "Dockerfile", Backend.ownSleeps(arena, "FROM zr-test/base:1\nRUN trap 'echo half-done > /half-done; exit 0' INT; " ++
+            "sleep 613.78 & wait\n") },
     });
     var job = testJob(&.{usesStep("half", "o", "half", "v1", &.{})});
     job.github.server_url = "file:///srv/git";
@@ -1208,7 +1208,7 @@ test "each post script of a native job hears its own SIGINT at the job's limit" 
     var job = testJob(&.{
         usesStep("post1", "o", "post1", "v1", &.{}),
         usesStep("post2", "o", "post2", "v1", &.{}),
-        testStep("sleep 613.79"),
+        testStep(Backend.ownSleeps(arena, "sleep 613.79")),
     });
     job.github.server_url = "file:///srv/git";
     // The ladder's window opens 3 s in: the first post script hears SIGINT then, and the second
@@ -1253,7 +1253,7 @@ test "root runner: a post step that runs as a non-root user, signalled at its st
     }});
     var job = testJob(&.{
         usesStep("user", "o", "user", "v1", &.{}),
-        testStep("sleep 613.86"),
+        testStep(Backend.ownSleeps(arena, "sleep 613.86")),
     });
     job.github.server_url = "file:///srv/git";
     const r = try Backend.runCancelled(arena, cfg, job, .{ .when = "613.86", .grace_ms = 10_000 });
