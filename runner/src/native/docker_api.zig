@@ -53,6 +53,8 @@ const registry = @import("oci/registry.zig");
 const buildkit = @import("buildkit.zig");
 const api_buildx = @import("api_buildx.zig");
 const api_binfmt = @import("api_binfmt.zig");
+const api_networks = @import("api_networks.zig");
+const api_volumes = @import("api_volumes.zig");
 const stepbind = @import("stepbind.zig");
 const container_exec = @import("container_exec.zig");
 const oci_push = @import("oci/push.zig");
@@ -451,6 +453,7 @@ pub const Server = struct {
             .info_body = info_body,
             .bucket = .init(@as(u64, cfg.limits.burst) * 1000 << 32 | (nowMs() & 0xffff_ffff)),
         };
+        s.containers.networks.default_created_ms = wallMs();
         s.thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, acceptLoop, .{s});
         return s;
     }
@@ -1099,7 +1102,7 @@ const Answer = struct {
 };
 
 const Handoff = struct {
-    kind: enum { create, pull, push, save, wait, attach, logs, grpc, session, exec_create, job_exec_create, exec_start, archive, load },
+    kind: enum { create, pull, push, save, wait, attach, logs, grpc, session, exec_create, job_exec_create, exec_start, archive, load, network_create, network_connect, network_disconnect, volume_create },
     /// The container's name or ID, or the image's name for a push, as the path gave it.
     target: []const u8 = "",
     query: []const u8,
@@ -1128,6 +1131,7 @@ fn reasonOf(status: u16) []const u8 {
         200 => "OK",
         201 => "Created",
         204 => "No Content",
+        403 => "Forbidden",
         304 => "Not Modified",
         400 => "Bad Request",
         404 => "Not Found",
@@ -1273,19 +1277,19 @@ fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answ
         .container_archive => try failure(a, 501, "not supported by zig-runner yet: docker cp into a container of the job's"),
         .exec_start => .{ .status = 200, .body = "", .handoff = .{ .kind = .exec_start, .target = name, .query = query } },
         .exec_inspect => try inspectExec(a, s, name),
-        .volume_remove => {
-            // The builder's state volume is the only one the API has.
-            if (!std.mem.startsWith(u8, name, api_buildx.prefix))
-                return try failure(a, 501, "not supported by zig-runner yet: docker volume rm of a volume not buildx's builder's");
-            const st = &s.builders;
-            st.lock(s.io);
-            defer st.unlock(s.io);
-            return switch (st.removeVolume(name)) {
-                .removed => empty_answer,
-                .in_use => try failure(a, 409, try std.fmt.allocPrint(a, "remove {s}: volume is in use", .{try cleanText(a, name, 200)})),
-                .none => try failure(a, 404, try std.fmt.allocPrint(a, "get {s}: no such volume", .{try cleanText(a, name, 200)})),
-            };
-        },
+        .networks => try listNetworks(a, s, query),
+        .network_create => .{ .status = 200, .body = "", .handoff = .{ .kind = .network_create, .query = query } },
+        .network_inspect => try inspectNetwork(a, s, name),
+        .network_connect => .{ .status = 200, .body = "", .handoff = .{ .kind = .network_connect, .target = name, .query = query } },
+        .network_disconnect => .{ .status = 200, .body = "", .handoff = .{ .kind = .network_disconnect, .target = name, .query = query } },
+        .network_remove => try removeNetwork(a, s, name),
+        .volumes => try listVolumes(a, s, query),
+        .volume_create => .{ .status = 200, .body = "", .handoff = .{ .kind = .volume_create, .query = query } },
+        .volume_inspect => if (try s.containers.volumeView(a, name)) |v|
+            .{ .status = 200, .body = try jsonLine(a, try volumeJson(a, v)) }
+        else
+            try noSuchVolume(a, name),
+        .volume_remove => try removeVolume(a, s, name, query),
     };
 }
 
@@ -1327,6 +1331,16 @@ pub const endpoints = [_]Endpoint{
     .{ .method = "PUT", .path = "/containers/{id}/archive", .route = .container_archive, .serves = "" },
     .{ .method = "POST", .path = "/exec/{id}/start", .route = .exec_start, .serves = "" },
     .{ .method = "GET", .path = "/exec/{id}/json", .route = .exec_inspect, .serves = "" },
+    // Networks and volumes (stage 4), a buildx builder's state volume among them.
+    .{ .method = "GET", .path = "/networks", .route = .networks, .serves = "docker network" },
+    .{ .method = "POST", .path = "/networks/create", .route = .network_create, .serves = "" },
+    .{ .method = "GET", .path = "/networks/{id}", .route = .network_inspect, .serves = "" },
+    .{ .method = "POST", .path = "/networks/{id}/connect", .route = .network_connect, .serves = "" },
+    .{ .method = "POST", .path = "/networks/{id}/disconnect", .route = .network_disconnect, .serves = "" },
+    .{ .method = "DELETE", .path = "/networks/{id}", .route = .network_remove, .serves = "" },
+    .{ .method = "GET", .path = "/volumes", .route = .volumes, .serves = "docker volume" },
+    .{ .method = "POST", .path = "/volumes/create", .route = .volume_create, .serves = "" },
+    .{ .method = "GET", .path = "/volumes/{id}", .route = .volume_inspect, .serves = "" },
     .{ .method = "DELETE", .path = "/volumes/{id}", .route = .volume_remove, .serves = "docker buildx rm" },
 };
 
@@ -1390,6 +1404,15 @@ pub const Route = enum {
     container_archive,
     exec_start,
     exec_inspect,
+    networks,
+    network_create,
+    network_inspect,
+    network_connect,
+    network_disconnect,
+    network_remove,
+    volumes,
+    volume_create,
+    volume_inspect,
     volume_remove,
 };
 
@@ -2012,6 +2035,7 @@ fn startContainer(a: Allocator, s: *Server, name: []const u8) !Answer {
     t.beginStart(c) catch |e| return switch (e) {
         error.Running => not_modified,
         error.AlreadyStarting => failure(a, 409, "the container is already starting"),
+        error.NoSuchNetwork => networkGone(a, t, c),
         else => noSuchContainer(a, name),
     };
     const why = runner.startFn(runner.ptr, a, t, c) catch |e| (if (e == error.OutOfMemory)
@@ -2025,6 +2049,13 @@ fn startContainer(a: Allocator, s: *Server, name: []const u8) !Answer {
     return empty_answer;
 }
 
+/// A container whose network was removed since: Docker's words.
+fn networkGone(a: Allocator, t: *docker_containers.Table, c: *const docker_containers.Container) !Answer {
+    return failure(a, 404, try std.fmt.allocPrint(a, "failed to set up container networking: network {s} not found", .{
+        (try t.missingNetwork(a, c)) orelse "of the container",
+    }));
+}
+
 /// A start of setup-qemu's `tonistiigi/binfmt` (`api_binfmt.zig`): no sandbox, its answer read
 /// from the host's handlers, written as its output, and its run ended with its code at once.
 fn startBinfmt(a: Allocator, s: *Server, c: *docker_containers.Container, command: api_binfmt.Command) !Answer {
@@ -2032,6 +2063,7 @@ fn startBinfmt(a: Allocator, s: *Server, c: *docker_containers.Container, comman
     t.beginStart(c) catch |e| return switch (e) {
         error.Running => not_modified,
         error.AlreadyStarting => failure(a, 409, "the container is already starting"),
+        error.NoSuchNetwork => networkGone(a, t, c),
         else => noSuchContainer(a, c.name),
     };
     const said = api_binfmt.answer(a, s.cfg.binfmt_dir, command) catch |e| {
@@ -2134,8 +2166,8 @@ fn stopContainer(a: Allocator, s: *Server, name: []const u8, query: []const u8) 
     return empty_answer;
 }
 
-/// `DELETE /containers/{id}`: `force` kills a running one first; `v` (its anonymous volumes) has
-/// nothing to do: a container has none.
+/// `DELETE /containers/{id}`: `force` kills a running one first; `v` removes its anonymous volumes
+/// with it.
 fn removeContainer(a: Allocator, s: *Server, name: []const u8, query: []const u8) !Answer {
     const t = &s.containers;
     const c = t.find(name) catch return noSuchContainer(a, name);
@@ -2143,7 +2175,8 @@ fn removeContainer(a: Allocator, s: *Server, name: []const u8, query: []const u8
     if (try queryParam(a, query, "link")) |l| if (isTrue(l))
         return failure(a, 501, "not supported by zig-runner yet: removing a link (docker rm --link)");
     const force = if (try queryParam(a, query, "force")) |f| isTrue(f) else false;
-    t.remove(c, force, s.wake_fd) catch |e| return switch (e) {
+    const volumes = if (try queryParam(a, query, "v")) |v| isTrue(v) else false;
+    t.remove(c, force, volumes, s.wake_fd) catch |e| return switch (e) {
         error.Running => failure(a, 409, try std.fmt.allocPrint(a, "cannot remove container \"/{s}\": " ++
             "container is running: stop the container before removing or force remove", .{c.name})),
         error.NoSuchContainer => noSuchContainer(a, name),
@@ -2241,7 +2274,7 @@ fn inspectContainer(a: Allocator, s: *Server, name: []const u8) !Answer {
         .AppArmorProfile = "",
         .ExecIDs = null,
         .HostConfig = .{
-            .NetworkMode = "bridge",
+            .NetworkMode = cfg.network_mode,
             .AutoRemove = cfg.auto_remove,
             .RestartPolicy = .{ .Name = "no", .MaximumRetryCount = @as(u32, 0) },
             .LogConfig = .{ .Type = "json-file", .Config = empty_object },
@@ -2250,7 +2283,7 @@ fn inspectContainer(a: Allocator, s: *Server, name: []const u8) !Answer {
             .PortBindings = try portMap(a, cfg.ports, ""),
         },
         .GraphDriver = .{ .Name = "overlay2", .Data = null },
-        .Mounts = &[_][]const u8{},
+        .Mounts = try mountsJson(a, cfg),
         .Config = .{
             .Hostname = cfg.hostname,
             .Domainname = "",
@@ -2271,7 +2304,7 @@ fn inspectContainer(a: Allocator, s: *Server, name: []const u8) !Answer {
             .Labels = try labelMap(a, cfg.labels),
             .StopTimeout = cfg.stop_timeout,
         },
-        .NetworkSettings = .{ .Bridge = "", .SandboxID = "", .Ports = published, .Networks = empty_object, .IPAddress = "" },
+        .NetworkSettings = .{ .Bridge = "", .SandboxID = "", .Ports = published, .Networks = try endpointsJson(a, snap), .IPAddress = "" },
     }) };
 }
 
@@ -2503,9 +2536,9 @@ fn listContainers(a: Allocator, s: *Server, query: []const u8) !Answer {
         Labels: std.json.ArrayHashMap([]const u8),
         State: []const u8,
         Status: []const u8,
-        HostConfig: struct { NetworkMode: []const u8 = "bridge" } = .{},
-        NetworkSettings: struct { Networks: @TypeOf(empty_object) = empty_object } = .{},
-        Mounts: []const []const u8 = &.{},
+        HostConfig: struct { NetworkMode: []const u8 },
+        NetworkSettings: struct { Networks: std.json.ArrayHashMap(EndpointJson) },
+        Mounts: []const MountJson,
     };
     var out: std.ArrayList(Summary) = .empty;
     for (snaps) |snap| {
@@ -2525,6 +2558,9 @@ fn listContainers(a: Allocator, s: *Server, query: []const u8) !Answer {
             .Ports = if (snap.state == .running) try psPorts(a, c.config.ports) else &.{},
             .State = snap.state.text(),
             .Status = try statusText(a, snap, now),
+            .HostConfig = .{ .NetworkMode = c.config.network_mode },
+            .NetworkSettings = .{ .Networks = try endpointsJson(a, snap) },
+            .Mounts = try mountsJson(a, c.config),
         });
     }
     return .{ .status = 200, .body = try jsonLine(a, out.items) };
@@ -2546,7 +2582,325 @@ fn serveHandoff(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Hando
         .exec_start => serveExecStart(s, fd, a, req, h, prefix),
         .archive => serveArchive(s, fd, a, req, h, prefix),
         .load => serveLoad(s, fd, a, req, prefix),
+        .network_create, .network_connect, .network_disconnect, .volume_create => serveRecord(s, fd, a, req, h, prefix),
     }
+}
+
+// --- networks and volumes (stage 4, `api_networks.zig`, `api_volumes.zig`) ---
+
+/// A create of a network or a volume, or a container's connect or disconnect: its small body read
+/// whole, then carried out.
+fn serveRecord(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff, prefix: []const u8) void {
+    var src: BodySource = .{ .s = s, .fd = fd, .idle_ms = s.cfg.limits.body_idle_ms };
+    src.start(prefix);
+    const max: u64 = if (h.kind == .volume_create) api_volumes.max_body else api_networks.max_body;
+    const got = smallBody(s, fd, a, req, &src, max) catch return finishWith(s, fd, a, req, Answer.oom, false);
+    const body = switch (got) {
+        .answer => |x| return if (x.status != 0) finishWith(s, fd, a, req, x, false),
+        .body => |b| b,
+    };
+    finishWith(s, fd, a, req, answerOrOom(a, switch (h.kind) {
+        .network_create => createNetwork(a, s, body),
+        .volume_create => createVolume(a, s, body),
+        else => changeNetwork(a, s, h.target, body, h.kind == .network_connect),
+    }), true);
+}
+
+fn createNetwork(a: Allocator, s: *Server, body: []const u8) !Answer {
+    const req = switch (try api_networks.parseCreate(a, body)) {
+        .ok => |r| r,
+        .refused => |r| return failure(a, r.status, r.message),
+    };
+    const id = s.containers.createNetwork(req, wallMs()) catch |e| return switch (e) {
+        error.NameInUse => failure(a, 409, try std.fmt.allocPrint(a, "network with name {s} already exists", .{req.name})),
+        error.Full => failure(a, 500, std.fmt.comptimePrint("this job has {d} networks, its most: remove some first " ++
+            "(docker network rm)", .{api_networks.max_networks})),
+        error.OutOfMemory => error.OutOfMemory,
+    };
+    return .{ .status = 201, .body = try jsonLine(a, .{ .Id = &id, .Warning = "" }) };
+}
+
+fn noSuchNetwork(a: Allocator, name: []const u8) !Answer {
+    return failure(a, 404, try std.fmt.allocPrint(a, "network {s} not found", .{try cleanText(a, name, 200)}));
+}
+
+/// `docker network connect` and `disconnect`: the container's names there come or go at once, in
+/// every container that runs.
+fn changeNetwork(a: Allocator, s: *Server, name: []const u8, body: []const u8, connect_it: bool) !Answer {
+    const req = switch (try api_networks.parseChange(a, name, body)) {
+        .ok => |r| r,
+        .refused => |r| return failure(a, r.status, r.message),
+    };
+    const t = &s.containers;
+    const c = t.find(req.container) catch return noSuchContainer(a, req.container);
+    defer t.release(c);
+    const done = if (connect_it) t.connect(c, name, req.aliases) else t.disconnect(c, name);
+    done catch |e| return switch (e) {
+        error.NoSuchNetwork => noSuchNetwork(a, name),
+        error.NoSuchContainer => noSuchContainer(a, req.container),
+        error.AliasOnDefault => failure(a, 400, api_networks.alias_on_default),
+        error.AlreadyConnected => failure(a, 403, try std.fmt.allocPrint(a, "endpoint with name {s} already exists in network {s}", .{ c.name, try cleanText(a, name, 200) })),
+        error.NotConnected => failure(a, 403, try std.fmt.allocPrint(a, "container {s} is not connected to network {s}", .{ &c.id, try cleanText(a, name, 200) })),
+        error.OutOfMemory => error.OutOfMemory,
+    };
+    // Docker's is 200, with nothing in it.
+    return .{ .status = 200, .body = "", .content_type = "text/plain; charset=utf-8" };
+}
+
+/// A network as inspect and the list show it: a bridge, as asked for, that says what it is
+/// (`Options`) and gives no addresses, since it has none of its own.
+fn networkJson(a: Allocator, v: docker_containers.Table.NetworkView, with_members: bool) !NetworkJson {
+    var containers: std.json.ArrayHashMap(NetworkMember) = .{};
+    if (with_members) for (v.members) |m| try containers.map.put(a, try a.dupe(u8, &m.container), .{ .Name = m.name, .EndpointID = try a.dupe(u8, &m.endpoint) });
+    var options: std.json.ArrayHashMap([]const u8) = .{};
+    try options.map.put(a, api_networks.what_label, api_networks.what_it_is);
+    return .{
+        .Name = v.name,
+        .Id = try a.dupe(u8, &v.id),
+        .Created = try timeOrZero(a, v.created_ms),
+        .Attachable = v.attachable,
+        .Containers = containers,
+        .Options = options,
+        .Labels = try labelMap(a, v.labels),
+    };
+}
+
+const NetworkMember = struct {
+    Name: []const u8,
+    EndpointID: []const u8,
+    MacAddress: []const u8 = "",
+    IPv4Address: []const u8 = "",
+    IPv6Address: []const u8 = "",
+};
+
+const NetworkJson = struct {
+    Name: []const u8,
+    Id: []const u8,
+    Created: []const u8,
+    Scope: []const u8 = "local",
+    Driver: []const u8 = "bridge",
+    EnableIPv4: bool = true,
+    EnableIPv6: bool = false,
+    IPAM: struct { Driver: []const u8 = "default", Options: ?u8 = null, Config: []const struct {} = &.{} } = .{},
+    Internal: bool = false,
+    Attachable: bool,
+    Ingress: bool = false,
+    ConfigFrom: struct { Network: []const u8 = "" } = .{},
+    ConfigOnly: bool = false,
+    Containers: std.json.ArrayHashMap(NetworkMember),
+    Options: std.json.ArrayHashMap([]const u8),
+    Labels: std.json.ArrayHashMap([]const u8),
+};
+
+fn inspectNetwork(a: Allocator, s: *Server, name: []const u8) !Answer {
+    const v = (try s.containers.networkView(a, name)) orelse return noSuchNetwork(a, name);
+    return .{ .status = 200, .body = try jsonLine(a, try networkJson(a, v, true)) };
+}
+
+/// `docker network ls`, with the filters `name` (a part of it), `id` (its start), `label`,
+/// `driver`, `scope` and `type`; another is refused by name, as `docker ps`'s are.
+fn listNetworks(a: Allocator, s: *Server, query: []const u8) !Answer {
+    const keys = [_][]const u8{ "name", "id", "label", "driver", "scope", "type" };
+    const f = switch (try listFilters(a, query, "/networks", &keys)) {
+        .ok => |f| f,
+        .refused => |answer| return answer,
+    };
+    var out: std.ArrayList(NetworkJson) = .empty;
+    for (try s.containers.networkViews(a)) |v| {
+        const kind: []const u8 = if (std.mem.eql(u8, v.name, api_networks.default_name)) "builtin" else "custom";
+        if (!anyOf(f[0], v.name, nameMatches) or !anyOf(f[1], &v.id, startsWith) or !labelsMatch(f[2], v.labels) or
+            !anyOf(f[3], "bridge", equal) or !anyOf(f[4], "local", equal) or !anyOf(f[5], kind, equal)) continue;
+        try out.append(a, try networkJson(a, v, false));
+    }
+    return .{ .status = 200, .body = try jsonLine(a, out.items) };
+}
+
+/// The values of each of `keys` in a list's `filters`; the answer that refuses any other key.
+fn listFilters(a: Allocator, query: []const u8, comptime path: []const u8, comptime keys: []const []const u8) !union(enum) {
+    ok: [keys.len][]const []const u8,
+    refused: Answer,
+} {
+    var f: [keys.len][]const []const u8 = @splat(&.{});
+    const text = (try queryParam(a, query, "filters")) orelse "";
+    if (text.len == 0) return .{ .ok = f };
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch return .{ .refused = try failure(a, 400, "the filters are not JSON") };
+    if (v != .object) return .{ .refused = try failure(a, 400, "the filters are not a JSON object") };
+    var it = v.object.iterator();
+    next: while (it.next()) |kv| {
+        const values = (try filterValues(a, kv.value_ptr.*)) orelse return .{ .refused = try failure(a, 400, "a filter's values are not a list") };
+        inline for (keys, 0..) |key, i| if (std.mem.eql(u8, kv.key_ptr.*, key)) {
+            f[i] = values;
+            continue :next;
+        };
+        return .{ .refused = try failure(a, 501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: GET " ++ path ++
+            " with the filter {s}", .{try cleanText(a, kv.key_ptr.*, 64)})) };
+    }
+    return .{ .ok = f };
+}
+
+/// Whether `text` is one of what a filter asks for (`wants`; none asks for nothing).
+fn anyOf(wants: []const []const u8, text: []const u8, comptime matches: fn ([]const u8, []const u8) bool) bool {
+    if (wants.len == 0) return true;
+    return for (wants) |w| {
+        if (matches(text, w)) break true;
+    } else false;
+}
+
+fn startsWith(text: []const u8, want: []const u8) bool {
+    return std.mem.startsWith(u8, text, want);
+}
+
+fn equal(text: []const u8, want: []const u8) bool {
+    return std.mem.eql(u8, text, want);
+}
+
+fn removeNetwork(a: Allocator, s: *Server, name: []const u8) !Answer {
+    return switch (try s.containers.removeNetwork(a, name)) {
+        .removed => empty_answer,
+        .none => noSuchNetwork(a, name),
+        .default => failure(a, 403, api_networks.default_name ++ " is a pre-defined network and cannot be removed"),
+        .active => |v| failure(a, 403, try std.fmt.allocPrint(a, "error while removing network: network {s} has active " ++
+            "endpoints (name:\"{s}\" id:\"{s}\")", .{ v.name, v.members[0].name, v.members[0].endpoint[0..12] })),
+    };
+}
+
+/// A volume as inspect and the list show it. `Mountpoint` is empty: its directory is no path of
+/// the job's, and a step that would read one there is not told of one.
+fn volumeJson(a: Allocator, v: docker_containers.Table.VolumeView) !VolumeJson {
+    return .{ .CreatedAt = try timeOrZero(a, v.created_ms), .Labels = try labelMap(a, v.labels), .Name = v.name };
+}
+
+const VolumeJson = struct {
+    CreatedAt: []const u8,
+    Driver: []const u8 = "local",
+    Labels: std.json.ArrayHashMap([]const u8),
+    Mountpoint: []const u8 = "",
+    Name: []const u8,
+    Options: ?u8 = null,
+    Scope: []const u8 = "local",
+    Status: struct { @"zig-runner": []const u8 = api_volumes.what_it_is } = .{},
+};
+
+fn listVolumes(a: Allocator, s: *Server, query: []const u8) !Answer {
+    const keys = [_][]const u8{ "name", "label", "driver" };
+    const f = switch (try listFilters(a, query, "/volumes", &keys)) {
+        .ok => |f| f,
+        .refused => |answer| return answer,
+    };
+    var out: std.ArrayList(VolumeJson) = .empty;
+    for (try s.containers.volumeViews(a)) |v| {
+        if (!anyOf(f[0], v.name, nameMatches) or !labelsMatch(f[1], v.labels) or !anyOf(f[2], "local", equal)) continue;
+        try out.append(a, try volumeJson(a, v));
+    }
+    return .{ .status = 200, .body = try jsonLine(a, .{ .Volumes = out.items, .Warnings = null }) };
+}
+
+const volumes_full = std.fmt.comptimePrint("this job has {d} volumes, its most: remove some first (docker volume rm)", .{api_volumes.max_volumes});
+
+fn createVolume(a: Allocator, s: *Server, body: []const u8) !Answer {
+    const req = switch (try api_volumes.parseCreate(a, body)) {
+        .ok => |r| r,
+        .refused => |r| return failure(a, r.status, r.message),
+    };
+    const made = s.containers.newId();
+    const v = s.containers.createVolume(a, if (req.name.len > 0) req.name else &made, req.labels, wallMs()) catch |e| return switch (e) {
+        error.VolumesFull => failure(a, 500, volumes_full),
+        error.OutOfMemory => error.OutOfMemory,
+    };
+    return .{ .status = 201, .body = try jsonLine(a, try volumeJson(a, v)) };
+}
+
+fn noSuchVolume(a: Allocator, name: []const u8) !Answer {
+    return failure(a, 404, try std.fmt.allocPrint(a, "get {s}: no such volume", .{try cleanText(a, name, 200)}));
+}
+
+/// `docker volume rm`: a buildx builder's state volume (`docker buildx rm`), or one of the job's.
+/// `force` is for one that is not there; one in use stays, as Docker's does.
+fn removeVolume(a: Allocator, s: *Server, name: []const u8, query: []const u8) !Answer {
+    if (std.mem.startsWith(u8, name, api_buildx.prefix)) {
+        const st = &s.builders;
+        st.lock(s.io);
+        defer st.unlock(s.io);
+        switch (st.removeVolume(name)) {
+            .removed => return empty_answer,
+            .in_use => return failure(a, 409, try std.fmt.allocPrint(a, "remove {s}: volume is in use", .{try cleanText(a, name, 200)})),
+            .none => {},
+        }
+    }
+    const force = if (try queryParam(a, query, "force")) |f| isTrue(f) else false;
+    return switch (s.containers.removeVolume(name)) {
+        .removed => empty_answer,
+        .none => if (force) empty_answer else noSuchVolume(a, name),
+        .in_use => |id| failure(a, 409, try std.fmt.allocPrint(a, "remove {s}: volume is in use - [{s}]", .{ name, &id })),
+    };
+}
+
+/// One of a container's mounts, as `docker inspect` and `docker ps` have it. A volume's `Source`
+/// is empty, as its `Mountpoint` is.
+const MountJson = struct {
+    Type: []const u8,
+    Name: ?[]const u8 = null,
+    Source: []const u8,
+    Destination: []const u8,
+    Driver: ?[]const u8 = null,
+    Mode: []const u8,
+    RW: bool,
+    Propagation: []const u8,
+};
+
+fn mountsJson(a: Allocator, cfg: docker_containers.Config) ![]const MountJson {
+    var out: std.ArrayList(MountJson) = .empty;
+    for (cfg.binds) |b| try out.append(a, .{
+        .Type = "bind",
+        .Source = b.src,
+        .Destination = b.dst,
+        .Mode = if (b.read_only) "ro" else "",
+        .RW = !b.read_only,
+        .Propagation = "rprivate",
+    });
+    for (cfg.volumes) |v| try out.append(a, .{
+        .Type = "volume",
+        .Name = v.volume,
+        .Source = "",
+        .Destination = v.dst,
+        .Driver = "local",
+        .Mode = if (v.read_only) "ro" else "",
+        .RW = !v.read_only,
+        .Propagation = "",
+    });
+    return out.items;
+}
+
+/// A container's networks by name, as inspect and `docker ps` have them: which each is, and what
+/// the container is called there. No address: it is the job's own.
+const EndpointJson = struct {
+    IPAMConfig: ?u8 = null,
+    Links: ?u8 = null,
+    Aliases: ?[]const []const u8,
+    DriverOpts: ?u8 = null,
+    GwPriority: u32 = 0,
+    NetworkID: []const u8,
+    EndpointID: []const u8,
+    Gateway: []const u8 = "",
+    IPAddress: []const u8 = "",
+    MacAddress: []const u8 = "",
+    IPPrefixLen: u32 = 0,
+    IPv6Gateway: []const u8 = "",
+    GlobalIPv6Address: []const u8 = "",
+    GlobalIPv6PrefixLen: u32 = 0,
+    DNSNames: ?[]const []const u8,
+};
+
+fn endpointsJson(a: Allocator, snap: docker_containers.Snapshot) !std.json.ArrayHashMap(EndpointJson) {
+    var m: std.json.ArrayHashMap(EndpointJson) = .{};
+    const c = snap.c;
+    for (snap.endpoints) |*e| try m.map.put(a, e.name, .{
+        .Aliases = orNull(e.aliases),
+        .NetworkID = &e.network,
+        .EndpointID = if (snap.state == .running) &e.id else "",
+        .DNSNames = if (std.mem.eql(u8, e.name, api_networks.default_name)) null else try std.mem.concat(a, []const u8, &.{ &.{c.name}, e.aliases, &.{c.id[0..12]} }),
+    });
+    return m;
 }
 
 // --- buildx's docker-container builder, stood in for (stage 5b, `api_buildx.zig`) ---
@@ -3503,6 +3857,15 @@ fn createContainer(a: Allocator, s: *Server, query: []const u8, body: []const u8
             "[a-zA-Z0-9][a-zA-Z0-9_.-] are allowed", .{try cleanText(a, name.?, 300)})),
         error.Full => failure(a, 500, std.fmt.comptimePrint("this job has {d} containers, its most: remove some " ++
             "first", .{docker_containers.max_containers})),
+        // Not Docker's 404: to the CLI a create's 404 is a missing image, which it goes and pulls.
+        error.NoSuchNetwork => failure(a, 400, try std.fmt.allocPrint(a, "network {s} not found", .{
+            for (req.joins) |j| {
+                if ((try t.networkView(a, j.network)) == null) break try cleanText(a, j.network, 200);
+            } else "of the container",
+        })),
+        // Two names of one network.
+        error.AlreadyConnected => failure(a, 400, "the container is in one network twice"),
+        error.VolumesFull => failure(a, 500, volumes_full),
         error.OutOfMemory => error.OutOfMemory,
         else => failure(a, 500, try std.fmt.allocPrint(a, "the container could not be made: {t}", .{e})),
     };
@@ -4200,7 +4563,7 @@ fn infoJson(a: Allocator, cfg: Config) ![]const u8 {
         .DriverStatus = [_][2][]const u8{},
         .Plugins = .{
             .Volume = [_][]const u8{"local"},
-            .Network = [_][]const u8{ "bridge", "host", "null" },
+            .Network = [_][]const u8{"bridge"},
             .Authorization = null,
             .Log = [_][]const u8{"local"},
         },
@@ -4476,14 +4839,13 @@ test "docker api: every other endpoint is 501 naming the method and the path" {
     var f = try Fixture.start(test_cfg);
     defer _ = f.finish();
     const prefix = "not supported by zig-runner yet: ";
-    try expectMessage(&f, "GET", "/networks", 501, prefix ++ "GET /networks");
+    try expectMessage(&f, "POST", "/networks/prune", 501, prefix ++ "POST /networks/prune");
     try expectMessage(&f, "GET", "/v1.43/containers/x/top", 501, prefix ++ "GET /containers/x/top");
-    // A copy or a volume's removal is buildx's builder's alone (stage 5b): any other is refused by
-    // name. An exec is a running container's of the job's (`docker exec`); none is named x.
+    // A copy is buildx's builder's alone (stage 5b): any other is refused by name. An exec is a running container's of the job's (`docker exec`); none is named x.
     try expectMessage(&f, "POST", "/v1.43/containers/x/exec", 404, "No such container: x");
     try expectMessage(&f, "PUT", "/containers/x/archive?path=%2F", 501, prefix ++ "docker cp into a container of the job's");
-    try expectMessage(&f, "DELETE", "/volumes/data", 501, prefix ++ "docker volume rm of a volume not buildx's builder's");
-    try expectMessage(&f, "POST", "/volumes/create", 501, prefix ++ "POST /volumes/create");
+    try expectMessage(&f, "DELETE", "/volumes/data", 404, "get data: no such volume");
+    try expectMessage(&f, "POST", "/volumes/prune", 501, prefix ++ "POST /volumes/prune");
     try expectMessage(&f, "GET", "/v1.52/images/alpine/history", 501, prefix ++ "GET /images/alpine/history");
     try expectMessage(&f, "POST", "/_ping", 501, prefix ++ "POST /_ping");
     try expectMessage(&f, "GET", "/", 501, prefix ++ "GET /");
@@ -5360,7 +5722,7 @@ test "docker api: a client that sends a body forever is let go after the drain l
     defer _ = f.finish();
     const fd = try connect(f.path);
     defer _ = linux.close(fd);
-    const head = "POST /networks/create HTTP/1.1\r\nHost: d\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const head = "POST /networks/prune HTTP/1.1\r\nHost: d\r\nTransfer-Encoding: chunked\r\n\r\n";
     const r = try askOn(fd, head, 3000);
     defer testing.allocator.free(r.text);
     try testing.expectEqual(@as(u16, 501), statusOf(r.text));
@@ -5453,7 +5815,7 @@ test "docker api: the log line's counts" {
     var f = try Fixture.start(test_cfg);
     const a = try get(f.path, "/_ping");
     testing.allocator.free(a);
-    const b = try get(f.path, "/networks");
+    const b = try get(f.path, "/plugins");
     testing.allocator.free(b);
     const c = try ask(f.path, "junk\r\n\r\n", 3000);
     testing.allocator.free(c.text);
@@ -6328,6 +6690,224 @@ test "docker api: a container option not served is refused by name before anythi
     try testing.expectEqualStrings("[]\n", ps.body);
     try testing.expectEqual(@as(u16, 404), (try call(f.path, a, "POST", "/containers/nope/start")).status);
     try testing.expectEqual(@as(u16, 404), (try call(f.path, a, "GET", "/containers/nope/logs?stdout=1")).status);
+}
+
+/// `POST target` with the JSON `body`, on a connection of its own.
+fn postJson(path: []const u8, a: Allocator, target: []const u8, body: []const u8) !struct { status: u16, body: []const u8 } {
+    const req = try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n" ++
+        "Content-Length: {d}\r\n\r\n{s}", .{ target, body.len, body });
+    const r = try ask(path, req, 3000);
+    defer testing.allocator.free(r.text);
+    return .{ .status = statusOf(r.text), .body = try a.dupe(u8, bodyOf(r.text)) };
+}
+
+fn expectAnswer(got: anytype, status: u16, says: []const u8) !void {
+    errdefer std.debug.print("ERROR answered {d}: {s}\n", .{ got.status, got.body });
+    try testing.expectEqual(status, got.status);
+    try expectContains(got.body, says);
+}
+
+/// `GET target`, read as JSON.
+fn getJson(path: []const u8, a: Allocator, target: []const u8) !std.json.Value {
+    const got = try call(path, a, "GET", target);
+    try testing.expectEqual(@as(u16, 200), got.status);
+    return std.json.parseFromSliceLeaky(std.json.Value, a, got.body, .{});
+}
+
+/// What is at `keys` in `v`, an object in an object.
+fn fieldAt(v: std.json.Value, keys: []const []const u8) std.json.Value {
+    var here = v;
+    for (keys) |k| here = if (here == .object) here.object.get(k) orelse .null else .null;
+    return here;
+}
+
+/// Compose 5.8.1's create of a service's container, less its fields at their zeros.
+const compose_db =
+    \\{"Image":"sleeper:1","Labels":{"com.docker.compose.project":"app","com.docker.compose.service":"db"},"HostConfig":{"Binds":["app_dbdata:/var/lib/data:rw"],"NetworkMode":"app_back","RestartPolicy":{"Name":"","MaximumRetryCount":0},"ExtraHosts":[]},"NetworkingConfig":{"EndpointsConfig":{"app_back":{"IPAMConfig":null,"Links":null,"Aliases":["app-db-1","db","database"],"DriverOpts":null,"GwPriority":0,"NetworkID":"","DNSNames":null}}}}
+;
+
+test "docker api: a Compose project's network and volume: made, joined by its containers, shown by inspect and ps, held while they are used, then gone" {
+    var fr: FakeRunner = .{};
+    var f = try startRunning(&fr);
+    defer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = f.path;
+    try expectAnswer(try call(p, a, "GET", "/v1.52/networks/app_back"), 404, "network app_back not found");
+    try expectAnswer(try call(p, a, "GET", "/v1.52/volumes/app_dbdata"), 404, "get app_dbdata: no such volume");
+    // A container in a network that is not there is not made, nor is its volume; and not Docker's
+    // 404, which sends the CLI to pull its image.
+    try expectAnswer(try createWith(p, a, "?name=app-db-1", compose_db), 400, "network app_back not found");
+    try expectAnswer(try call(p, a, "GET", "/volumes/app_dbdata"), 404, "no such volume");
+
+    const vol = "{\"Labels\":{\"com.docker.compose.project\":\"app\"},\"Name\":\"app_dbdata\"}";
+    try expectAnswer(try postJson(p, a, "/v1.52/volumes/create", vol), 201, "\"Name\":\"app_dbdata\"");
+    // Again is the one there is, as Docker's.
+    try expectAnswer(try postJson(p, a, "/v1.52/volumes/create", vol), 201, "\"Name\":\"app_dbdata\"");
+    const net = "{\"Name\":\"app_back\",\"Labels\":{\"com.docker.compose.project\":\"app\"}}";
+    const made = try postJson(p, a, "/v1.52/networks/create", net);
+    try testing.expectEqual(@as(u16, 201), made.status);
+    const net_id = try idOf(a, made.body);
+    try expectAnswer(try postJson(p, a, "/v1.52/networks/create", net), 409, "network with name app_back already exists");
+    // Compose finds both by its project's label, and `docker network ls` has the default one too.
+    const by_label = "?filters=%7B%22label%22%3A%7B%22com.docker.compose.project%3Dapp%22%3Atrue%7D%7D";
+    const nets = try getJson(p, a, "/networks" ++ by_label);
+    try testing.expectEqual(@as(usize, 1), nets.array.items.len);
+    try testing.expectEqualStrings(net_id, fieldAt(nets.array.items[0], &.{"Id"}).string);
+    try testing.expectEqual(@as(usize, 2), (try getJson(p, a, "/networks")).array.items.len);
+    try testing.expectEqual(@as(usize, 1), fieldAt(try getJson(p, a, "/volumes" ++ by_label), &.{"Volumes"}).array.items.len);
+    try testing.expectEqual(@as(usize, 0), fieldAt(try getJson(p, a, "/volumes?filters=%7B%22name%22%3A%5B%22nope%22%5D%7D"), &.{"Volumes"}).array.items.len);
+    try expectAnswer(try call(p, a, "GET", "/networks?filters=%7B%22dangling%22%3A%5B%22true%22%5D%7D"), 501, "with the filter dangling");
+
+    const c = try createWith(p, a, "?name=app-db-1", compose_db);
+    try testing.expectEqual(@as(u16, 201), c.status);
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "POST", "/containers/app-db-1/start")).status);
+    // What Compose reads to tell that a container is as its file says: the network's ID, the
+    // volume's name and where it is.
+    const got = try getJson(p, a, "/v1.52/containers/app-db-1/json");
+    const ps = (try getJson(p, a, "/v1.52/containers/json")).array.items[0];
+    for ([_]std.json.Value{ got, ps }) |v| {
+        const end = fieldAt(v, &.{ "NetworkSettings", "Networks", "app_back" });
+        try testing.expectEqualStrings(net_id, fieldAt(end, &.{"NetworkID"}).string);
+        try testing.expectEqualStrings("database", fieldAt(end, &.{"Aliases"}).array.items[2].string);
+        try testing.expectEqualStrings("app_back", fieldAt(v, &.{ "HostConfig", "NetworkMode" }).string);
+        const m = fieldAt(v, &.{"Mounts"}).array.items[0];
+        try testing.expectEqualStrings("volume", fieldAt(m, &.{"Type"}).string);
+        try testing.expectEqualStrings("app_dbdata", fieldAt(m, &.{"Name"}).string);
+        try testing.expectEqualStrings("/var/lib/data", fieldAt(m, &.{"Destination"}).string);
+    }
+    // The network says who is in it, and what it is.
+    const inspected = try getJson(p, a, "/networks/app_back");
+    try testing.expectEqualStrings("app-db-1", fieldAt(inspected, &.{ "Containers", try idOf(a, c.body), "Name" }).string);
+    try expectContains(fieldAt(inspected, &.{ "Options", "zig-runner" }).string, "the job's one network");
+    // Lists the CLI decodes as lists: a string there ends every `docker network ls`.
+    try testing.expectEqual(@as(usize, 0), fieldAt(inspected, &.{ "IPAM", "Config" }).array.items.len);
+
+    // Held: the network by a container that is up, the volume by any.
+    try expectAnswer(try call(p, a, "DELETE", "/networks/app_back"), 403, "network app_back has active endpoints (name:\\\"app-db-1\\\"");
+    try expectAnswer(try call(p, a, "DELETE", "/volumes/app_dbdata?force=1"), 409, "volume is in use");
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "POST", "/containers/app-db-1/kill")).status);
+    _ = try call(p, a, "POST", "/containers/app-db-1/wait");
+    try expectAnswer(try call(p, a, "DELETE", "/volumes/app_dbdata"), 409, "volume is in use");
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "DELETE", try std.fmt.allocPrint(a, "/networks/{s}", .{net_id}))).status);
+    try expectAnswer(try call(p, a, "POST", "/containers/app-db-1/start"), 404, "network app_back not found");
+    // `down -v` removes its containers with their anonymous volumes; a named one stays for its own.
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "DELETE", "/containers/app-db-1?force=1&v=1")).status);
+    try testing.expectEqual(@as(u16, 200), (try call(p, a, "GET", "/volumes/app_dbdata")).status);
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "DELETE", "/volumes/app_dbdata?force=1")).status);
+    try testing.expectEqual(@as(u16, 404), (try call(p, a, "DELETE", "/volumes/app_dbdata")).status);
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "DELETE", "/volumes/app_dbdata?force=1")).status);
+    try expectAnswer(try call(p, a, "DELETE", "/networks/bridge"), 403, "pre-defined network");
+}
+
+test "docker api: a container's names resolve in every container while it runs, and as its networks change" {
+    var fr: FakeRunner = .{};
+    var f = try startRunning(&fr);
+    defer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = f.path;
+    // As the first start on a real runner makes it.
+    const path = try f.server.containers.hostsFile(a, "127.0.0.1 localhost\n", "10.0.0.7");
+    const Hosts = struct {
+        path: []const u8,
+        fn has(h: @This(), al: Allocator, name: []const u8) !bool {
+            const text = try std.Io.Dir.cwd().readFileAlloc(testing.io, h.path, al, .limited(1 << 20));
+            const line = try std.fmt.allocPrint(al, "\n10.0.0.7\t{s}\n", .{name});
+            return std.mem.indexOf(u8, text, line) != null;
+        }
+    };
+    const hosts: Hosts = .{ .path = path };
+    _ = try postJson(p, a, "/networks/create", "{\"Name\":\"app_back\"}");
+    _ = try postJson(p, a, "/networks/create", "{\"Name\":\"front\"}");
+    const c = try createWith(p, a, "?name=app-db-1", compose_db);
+    try testing.expectEqual(@as(u16, 201), c.status);
+    try testing.expect(!try hosts.has(a, "db"));
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "POST", "/containers/app-db-1/start")).status);
+    const names = [_][]const u8{ "app-db-1", (try idOf(a, c.body))[0..12], "db", "database" };
+    for (names) |n| try testing.expect(try hosts.has(a, n));
+    // A name more, and gone again; the default network gives no aliases.
+    try testing.expectEqual(@as(u16, 200), (try postJson(p, a, "/networks/front/connect", "{\"Container\":\"app-db-1\",\"EndpointConfig\":{\"Aliases\":[\"pg\"]}}")).status);
+    try testing.expect(try hosts.has(a, "pg"));
+    try expectAnswer(try postJson(p, a, "/networks/front/connect", "{\"Container\":\"app-db-1\"}"), 403, "already exists in network front");
+    try expectAnswer(try postJson(p, a, "/networks/bridge/connect", "{\"Container\":\"app-db-1\",\"EndpointConfig\":{\"Aliases\":[\"x\"]}}"), 400, "user-defined networks");
+    try testing.expectEqual(@as(u16, 200), (try postJson(p, a, "/networks/front/disconnect", "{\"Container\":\"app-db-1\",\"Force\":false}")).status);
+    try testing.expect(!try hosts.has(a, "pg"));
+    try testing.expect(try hosts.has(a, "db"));
+    try expectAnswer(try postJson(p, a, "/networks/front/disconnect", "{\"Container\":\"app-db-1\"}"), 403, "is not connected to network front");
+    try expectAnswer(try postJson(p, a, "/networks/nope/connect", "{\"Container\":\"app-db-1\"}"), 404, "network nope not found");
+    try expectAnswer(try postJson(p, a, "/networks/front/connect", "{\"Container\":\"nope\"}"), 404, "No such container: nope");
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "POST", "/containers/app-db-1/kill")).status);
+    _ = try call(p, a, "POST", "/containers/app-db-1/wait");
+    for (names) |n| try testing.expect(!try hosts.has(a, n));
+}
+
+test "docker api: an anonymous volume goes with docker rm -v and --rm, and stays without, or while another container has it" {
+    var fr: FakeRunner = .{};
+    var f = try startRunning(&fr);
+    defer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = f.path;
+    const anonymous = "{\"Image\":\"x:1\",\"Cmd\":[\"echo\",\"hi\"],\"Volumes\":{\"/data\":{}}}";
+    const Count = struct {
+        fn volumes(path: []const u8, al: Allocator) !usize {
+            return fieldAt(try getJson(path, al, "/volumes"), &.{"Volumes"}).array.items.len;
+        }
+    };
+    try testing.expectEqual(@as(u16, 201), (try createWith(p, a, "?name=one", anonymous)).status);
+    const m = fieldAt(try getJson(p, a, "/containers/one/json"), &.{"Mounts"}).array.items[0];
+    const name = fieldAt(m, &.{"Name"}).string;
+    try testing.expectEqual(@as(usize, 64), name.len);
+    // Taken by its name, as Compose's recreate hands one on.
+    const other = try std.fmt.allocPrint(a, "{{\"Image\":\"x:1\",\"HostConfig\":{{\"Mounts\":[{{\"Type\":\"volume\",\"Source\":\"{s}\",\"Target\":\"/data\"}}]}}}}", .{name});
+    try testing.expectEqual(@as(u16, 201), (try createWith(p, a, "?name=two", other)).status);
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "DELETE", "/containers/one?v=1")).status);
+    try testing.expectEqual(@as(usize, 1), try Count.volumes(p, a));
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "DELETE", "/containers/two?v=1")).status);
+    try testing.expectEqual(@as(usize, 1), try Count.volumes(p, a));
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "DELETE", try std.fmt.allocPrint(a, "/volumes/{s}", .{name}))).status);
+
+    try testing.expectEqual(@as(u16, 201), (try createWith(p, a, "?name=three", anonymous)).status);
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "DELETE", "/containers/three")).status);
+    try testing.expectEqual(@as(usize, 1), try Count.volumes(p, a));
+    try testing.expectEqual(@as(u16, 201), (try createWith(p, a, "?name=four", anonymous)).status);
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "DELETE", "/containers/four?v=1")).status);
+    try testing.expectEqual(@as(usize, 1), try Count.volumes(p, a));
+    // `docker run --rm`: gone by the time its client is told that the container is.
+    const rm = "{\"Image\":\"sleeper:1\",\"Volumes\":{\"/data\":{}},\"HostConfig\":{\"AutoRemove\":true}}";
+    try testing.expectEqual(@as(u16, 201), (try createWith(p, a, "?name=five", rm)).status);
+    try testing.expectEqual(@as(usize, 2), try Count.volumes(p, a));
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "POST", "/containers/five/start")).status);
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "POST", "/containers/five/stop?t=0")).status);
+    _ = try call(p, a, "POST", "/containers/five/wait?condition=removed");
+    try testing.expectEqual(@as(usize, 1), try Count.volumes(p, a));
+}
+
+test "docker api: a container that ends because its port was taken is told of the job's one network, and by whom it may be; one that ends otherwise is not" {
+    var fr: FakeRunner = .{};
+    var f = try startRunning(&fr);
+    defer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = f.path;
+    const t = &f.server.containers;
+    try testing.expectEqual(@as(u16, 201), (try createWith(p, a, "?name=app-db-1", "{\"Image\":\"sleeper:1\"}")).status);
+    try testing.expectEqual(@as(u16, 204), (try call(p, a, "POST", "/containers/app-db-1/start")).status);
+    try testing.expectEqual(@as(u16, 201), (try createWith(p, a, "?name=other-db-1", "{\"Image\":\"x:1\"}")).status);
+    const c = try t.find("other-db-1");
+    defer t.release(c);
+    t.output(c, .stderr, "FATAL: could not create any TCP/IP sockets\n");
+    try testing.expectEqual(null, try t.portNote(a, c));
+    t.output(c, .stderr, "LOG: could not bind IPv4 address \"0.0.0.0\": Address in use\n");
+    const note = (try t.portNote(a, c)).?;
+    try expectContains(note, "other-db-1 could not listen");
+    try expectContains(note, "share one network");
+    try expectContains(note, "Running now: app-db-1\n");
 }
 
 // --- push (stage 3) ---

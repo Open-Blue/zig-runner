@@ -88,6 +88,9 @@ comptime {
     _ = @import("native/docker_images.zig");
     _ = @import("native/api_build.zig");
     _ = @import("native/docker_containers.zig");
+    _ = @import("native/container_names.zig");
+    _ = @import("native/api_networks.zig");
+    _ = @import("native/api_volumes.zig");
     _ = @import("native/api_run.zig");
     _ = @import("native/container_exec.zig");
     _ = @import("native/cgroup.zig");

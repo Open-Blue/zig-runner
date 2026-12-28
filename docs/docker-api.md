@@ -60,7 +60,7 @@ The endpoints the runner answers today, in the order a request is matched agains
 "Set up job" note lists; a test fails if the router serves anything else. Other documents link
 here rather than repeat it. An optional `/v1.NN` prefix (1.24 to 1.52) comes before each path;
 `{name}` is an image's name, which may hold `/`s, and `{id}` a container's ID or name (an exec's
-ID, a volume's name), which does not.
+ID, a network's ID or name, a volume's name), which does not.
 
 | Method | Path | Serves | Stage |
 |---|---|---|---|
@@ -93,13 +93,22 @@ ID, a volume's name), which does not.
 | `PUT` | `/containers/{id}/archive` | buildx's copy of its builder's (empty) config | 5b |
 | `POST` | `/exec/{id}/start` | the exec, run (a hijacked stream; `-d` answered at once) | 2, 5b |
 | `GET` | `/exec/{id}/json` | its state and exit code | 2, 5b |
-| `DELETE` | `/volumes/{id}` | `docker buildx rm`: its builder's state volume | 5b |
+| `GET` | `/networks` | `docker network ls` | 4 |
+| `POST` | `/networks/create` | `docker network create` | 4 |
+| `GET` | `/networks/{id}` | `docker network inspect` | 4 |
+| `POST` | `/networks/{id}/connect` | `docker network connect` | 4 |
+| `POST` | `/networks/{id}/disconnect` | `docker network disconnect` | 4 |
+| `DELETE` | `/networks/{id}` | `docker network rm` | 4 |
+| `GET` | `/volumes` | `docker volume ls` | 4 |
+| `POST` | `/volumes/create` | `docker volume create` | 4 |
+| `GET` | `/volumes/{id}` | `docker volume inspect` | 4 |
+| `DELETE` | `/volumes/{id}` | `docker volume rm`; `docker buildx rm`: its builder's state volume | 4, 5b |
 
 The `docker-container` driver's builder shares the container entries with the job's own
 containers: its GPU probe and its `buildx_buildkit_*` container answer as [stage 5b](#5b-the-docker-container-driver-stood-in-for)
 says, any other container as stage 2 does: an exec of the builder's is its `buildctl`, any other
-is `docker exec` in a container of the job's. A copy or a volume's removal of anything but the
-builder's is 501 naming it (`docker cp`, `docker volume rm`). Anything else gets
+is `docker exec` in a container of the job's. A copy into anything but the
+builder's is 501 naming it (`docker cp`). Anything else gets
 HTTP 501 with `not supported by zig-runner yet: <METHOD> <path>`; `/build?version=2` gets a hint
 that BuildKit's builds come through `/grpc`. Each stage below says what its endpoints do.
 
@@ -189,7 +198,8 @@ gets:
   it;
 - the job's network namespace, and the job's cgroup (with its services).
 
-It has no Docker socket and none of the job's volumes, except the binds it asks for (below).
+It has no Docker socket and none of the job's cache volumes: only the binds it asks for (below), and
+volumes of its own ([stage 4](#4-compose-networks-names-and-volumes-done)).
 Whatever is still running when the job ends,
 cancelled or not, is killed and waited for before the job's teardown goes on; its files go with the
 job's directory.
@@ -269,8 +279,8 @@ $PWD:/src` works as it does on GitHub's hosted runners.
 - **The kernel:** `open_tree`, `move_mount` and `mount_setattr` need Linux 5.12. An older kernel
   gets a 501 that says so.
 
-Named and anonymous volumes (`-v name:/path`), `--volumes-from` and `--mount type=volume` or
-`type=tmpfs` are still 501, each saying that bind mounts are served.
+Named and anonymous volumes are [stage 4](#4-compose-networks-names-and-volumes-done)'s;
+`--volumes-from` and `--mount type=tmpfs` are still 501.
 
 **`docker exec` (#946):** a process in the running container, as `runc exec` starts one. It is
 `container_exec.zig`.
@@ -316,8 +326,8 @@ its zero value (as the CLI sends every one it was not given) asks for nothing.
   `--uts` or `--userns host`, `--device`, `--cap-add`, `--cgroup-parent`. Two privileged
   containers are stood in for instead, and run nothing: buildx's builder (5b) and setup-qemu's
   `tonistiigi/binfmt` ([QEMU's binfmt handlers](#qemus-binfmt-handlers)).
-- Not yet (501): named volumes (`-v name:/path`, `--mount type=volume`), `--volumes-from`, stdin
-  (`-i`), other networks and their aliases, a UDP or SCTP port under another number (`-p
+- Not yet (501): `--volumes-from`, tmpfs mounts, one mount inside another, stdin
+  (`-i`), `--network none` and `--network container:NAME`, a UDP or SCTP port under another number (`-p
   5353:53/udp`), `-p` on an address other than `0.0.0.0`, `::` or `127.0.0.1`, restart
   policies, resource limits per container, any `--security-opt` but `no-new-privileges`, health
   checks, and any option not named here.
@@ -460,21 +470,74 @@ and `GET /images/{name}/get` answer the job's image as the tar Docker 25 and lat
 `repositories`, the legacy file older `docker save`s wrote beside `manifest.json`, is not written:
 nothing that reads `manifest.json` needs it.
 
-### 4. Compose
+### 4. Compose (networks, names and volumes: done)
 
-**Endpoints:** `/networks` (create, connect, inspect, remove), `/volumes` (create, inspect, remove),
-and the container options compose sets: labels, aliases, health checks, depends-on waits.
-
-**Served by:**
-
-- `volumes.zig`, for volumes;
-- `net.zig`, for networks;
-- the name resolution `services:` already gives a job (`Backend.serviceHosts`).
-
-A job has one network today. Compose's networks start as aliases on it, and separate networks are a
-later choice.
+**Endpoints:** those under `/networks` and `/volumes`, and the container options Compose sets.
 
 **What it shows:** multi-container wiring: names, networks and start order.
+
+What the real CLI sends was recorded first (Compose 5.8.1 against Docker 29.1.3, through a proxy).
+`docker compose` is a client like any other: for each project it makes a network and its volumes,
+then creates, starts and inspects containers, finding its own again by their labels.
+
+#### As built
+
+**A network is a name, not a wall** (`api_networks.zig`). A job has one network, and every container
+of it is there. `docker network create` keeps a record: an ID, a name, labels, and which containers
+joined with which aliases. `docker network inspect` says so (`Options`: `zig-runner`), and gives no
+subnet, since there is none. What follows from it:
+
+- **Containers of two networks reach each other.** An option that asks for a wall or an address is
+  501 by name: `--internal`, a subnet or a fixed address, IPv6, a driver other than `bridge`, any
+  `-o` option.
+- **A port has one listener in the whole job.** Two postgres containers, each on 5432, are fine on
+  Docker; here the second one's bind fails. When a container ends with an error and its output
+  says an address was in use, its log gets a last line from the runner that says why and lists what
+  else is running. Give one of them another port.
+- **A container listening on 127.0.0.1 alone** is still reached by the job's steps and other
+  containers on `localhost`, which on Docker it is not.
+- Removing a network a running container is in is Docker's 403; a container whose network was
+  removed while it was stopped does not start (404).
+
+**Names** (`container_names.zig`). While it runs, a container's name, short ID, hostname and network
+aliases (Compose's service names among them) resolve in every container of the job, whichever
+networks they are in, and not in the job's steps, as on Docker. They are lines of one hosts file
+bound at `/etc/hosts` in every container, changed in place, so a container already running finds one
+started later. Service names of two containers (`--scale`, two projects with a `db` each) are one
+line: every name leads to the same place.
+
+On a root runner a name stands for the job's own address, not the loopback, so postgres asks another
+container for its password as it does on Docker (its image trusts only 127.0.0.1). A rootless job has
+no address of its own: there a name is 127.0.0.1, and such a server trusts its neighbours.
+
+**Volumes** (`api_volumes.zig`). `-v name:/path`, `-v /path`, `--mount type=volume` and Compose's
+`volumes:` are directories of the job's: they outlive their containers and go with the job. A new
+one is filled from the image of the first container that mounts it, with the owners and modes the
+image has there, unless `nocopy` is asked for. An anonymous one goes with `docker rm -v` and `--rm`.
+A volume in use by any container, running or not, is not removed (409).
+
+- The runner fills a volume only before any container has had it, since it writes as root on a root
+  runner. So a volume first mounted where the image has nothing stays empty, where Docker would fill
+  it from a later container's image.
+- A path the image declares as a `VOLUME` is in the container's own layer, not in a volume.
+- `Mountpoint` and a mount's `Source` are empty: the directory is no path of the job's.
+- A driver other than `local`, and driver options, are 501.
+
+**Limits**, per job: 64 networks, 256 volumes; per container: 32 networks, 64 aliases on each, 128
+mounts.
+
+#### Not served yet
+
+`docker compose up -d`, `ps`, `logs`, `exec`, `stop` and `down` (`-v`) work for a file that asks for none
+of these; each is 501 by name:
+
+- **Health checks**, so `depends_on: condition: service_healthy` too.
+- **Restart policies** (`restart: always`).
+- **A container's stdin**, which `docker compose run` always asks for, and `docker run -i`.
+- **`/events`**, which an attached `docker compose up` listens to.
+- **Restart, rename, top, and `cp`.** `up` renames when it replaces a container whose service
+  changed: `down` first.
+- **tmpfs mounts, `extra_hosts`, and a mount inside another** (`.:/app` with `/app/node_modules`).
 
 ### 5. BuildKit and buildx (done: buildx's `docker` driver, and `docker-container` as 5b)
 
@@ -1036,6 +1099,8 @@ Every endpoint that builds or starts a container gives a step more reach. The ru
   since GitHub's runners have Docker by default?
 - **Shared images?** Should built images be shareable across jobs of the same trust scope (a
   `docker build` in one job, `docker run` in the next), as layers already are?
-- **Networks.** One network per job with aliases, or real separate networks for compose?
+- **Networks.** Real separate networks for Compose, each container with an address of its own? The
+  one network with names serves most files; two containers on one port, and tests that a network
+  keeps something out, need more.
 - **The order of stages 2 and 3.** For build-and-push pipelines, push matters more than run. Real
   workflows should decide.

@@ -21,6 +21,9 @@
 //! -f` frees nothing the stream reads. A change of any container (output, state, removal) wakes
 //! every request that waits on one (`Table.watch`), and each looks again at what it waits for.
 //!
+//! The job's networks and volumes (`api_networks.zig`, `api_volumes.zig`) are the table's too, under
+//! its lock: a container joins and uses them, and only the containers say whether one may go.
+//!
 //! Nothing here is shared between jobs, and it all goes with the job's API (`Table.stopAll`):
 //! every container still running is killed, and waited for, before the job's teardown goes on.
 
@@ -34,12 +37,18 @@ const container_options = @import("container_options.zig");
 const Store = @import("Store.zig");
 const stepbind = @import("stepbind.zig");
 const container_exec = @import("container_exec.zig");
+const container_names = @import("container_names.zig");
+const api_networks = @import("api_networks.zig");
+const api_volumes = @import("api_volumes.zig");
+const logfmt = @import("../logfmt.zig");
 
 /// The most containers a job keeps at once, running or not: one more is refused until some are
 /// removed.
 pub const max_containers = 256;
 /// The most of a container's output kept: past it, what it writes is dropped, and said once.
 const max_log_bytes: u64 = 256 << 20;
+/// The most binds and volumes one container has.
+const max_mounts = 128;
 /// A request's body, a create's JSON: Docker's own are a few KB.
 pub const max_create_bytes = 1 << 20;
 
@@ -107,7 +116,33 @@ pub const Config = struct {
     /// step's namespaces (`stepbind.clone`), one per bind, the container's own, closed when it
     /// goes (`Table.free`).
     trees: []const stepbind.Tree = &.{},
+    /// Its volumes (`-v NAME:DST`, `-v DST`, `--mount type=volume`).
+    volumes: []const api_volumes.Mount = &.{},
+    /// Its network as the request named it (`HostConfig.NetworkMode`).
+    network_mode: []const u8 = api_networks.default_name,
+    /// The networks it is made in. Read at its create alone: from then on they are
+    /// `Container.endpoints`, which connect and disconnect change.
+    joins: []const api_networks.Join = &.{.{ .network = api_networks.default_name }},
 };
+
+/// A container in a network: which, what else it is called there, and the ID Docker gives the
+/// pair. Its strings are the table's allocator's.
+pub const Endpoint = struct {
+    network: [64]u8,
+    name: []const u8,
+    aliases: []const []const u8,
+    id: [64]u8,
+
+    fn free(e: Endpoint, gpa: Allocator) void {
+        gpa.free(e.name);
+        freeAll(gpa, e.aliases);
+    }
+};
+
+fn freeAll(gpa: Allocator, items: []const []const u8) void {
+    for (items) |i| gpa.free(i);
+    gpa.free(items);
+}
 
 /// A bind mount of the calling step's `src` at the container's `dst`: what the container writes
 /// there the step sees, and the other way round.
@@ -182,6 +217,13 @@ pub const Container = struct {
     /// Its binds' own mounts went to a start (`api_run.zig`, a kernel that clones no detached
     /// mount): another start has none. Only a start, one at a time, uses it.
     binds_moved: bool = false,
+    /// The networks it is in now.
+    endpoints: std.ArrayList(Endpoint) = .empty,
+    /// The names it has in the containers' hosts file (`Table.names`): some only while it runs.
+    held: []const []const u8 = &.{},
+    /// Its anonymous volumes, out of the table with it (`unlistLocked`), to be removed: room for
+    /// all of them from its create.
+    leaving: std.ArrayList(*api_volumes.Volume) = .empty,
     refs: u32 = 1,
 
     fn shortId(c: *const Container) []const u8 {
@@ -198,6 +240,7 @@ pub const Snapshot = struct {
     exit_code: i32,
     failure: []const u8,
     restarting: bool = false,
+    endpoints: []const Endpoint = &.{},
 };
 
 pub const Error = error{
@@ -209,6 +252,8 @@ pub const Error = error{
     AlreadyStarting,
     Full,
     InvalidName,
+    /// A network it asks for, or was in, that is not there (`Table.missingNetwork`).
+    NoSuchNetwork,
 } || Allocator.Error;
 
 pub const Table = struct {
@@ -225,9 +270,15 @@ pub const Table = struct {
     runs: u32 = 0,
     /// Every container ever created, for `Stats`.
     created: u32 = 0,
+    networks: api_networks.Set,
+    volumes: api_volumes.Set = .{},
+    /// The hosts file every container has, once one has started (`hostsFile`).
+    names: ?container_names.Names = null,
 
     pub fn init(gpa: Allocator, io: std.Io, scratch: []const u8) Table {
-        return .{ .gpa = gpa, .io = io, .scratch = scratch };
+        var t: Table = .{ .gpa = gpa, .io = io, .scratch = scratch, .networks = undefined };
+        t.networks = .{ .default_id = t.newId() };
+        return t;
     }
 
     /// Frees every container. `stopAll` first: nothing runs, and no request holds one.
@@ -235,6 +286,9 @@ pub const Table = struct {
         for (t.list.items) |c| t.free(c);
         t.list.deinit(t.gpa);
         t.watchers.deinit(t.gpa);
+        t.networks.deinit(t.gpa);
+        t.volumes.deinit(t.gpa);
+        if (t.names) |*n| n.close();
     }
 
     fn lock(t: *Table) void {
@@ -308,10 +362,18 @@ pub const Table = struct {
             .log_fd = -1,
         };
         errdefer c.arena.deinit();
+        errdefer t.freeEndpoints(c);
         const a = c.arena.allocator();
         c.name = if (name) |want| try a.dupe(u8, trimSlash(want)) else try std.fmt.allocPrint(a, "zr_{s}", .{id[0..12]});
         c.dir = try std.fmt.allocPrint(a, "{s}/C{d}", .{ t.scratch, n });
         c.config = try copyConfig(a, cfg);
+        const volumes = try a.dupe(api_volumes.Mount, c.config.volumes);
+        // An anonymous volume's name is an ID of its own, as Docker's.
+        for (volumes) |*v| if (v.volume.len == 0) {
+            v.volume = try a.dupe(u8, &t.newId());
+        };
+        c.config.volumes = volumes;
+        c.leaving = try .initCapacity(a, volumes.len);
         const cwd = std.Io.Dir.cwd();
         try cwd.createDirPath(t.io, c.dir);
         errdefer Store.removeTree(a, t.io, c.dir);
@@ -325,7 +387,15 @@ pub const Table = struct {
         // Checked again: another create may have taken the name meanwhile.
         if (t.list.items.len >= max_containers) return error.Full;
         for (t.list.items) |o| if (std.mem.eql(u8, o.name, c.name)) return error.NameInUse;
-        try t.list.append(t.gpa, c);
+        for (cfg.joins) |j| try t.joinLocked(c, t.networks.find(j.network) orelse return error.NoSuchNetwork, j.aliases);
+        try t.list.ensureUnusedCapacity(t.gpa, 1);
+        // Last of what can fail: the volumes made for a container that is not are taken back.
+        var made: std.ArrayList([]const u8) = try .initCapacity(a, c.config.volumes.len);
+        errdefer for (made.items) |v| api_volumes.Set.free(t.gpa, t.volumes.take(v).?);
+        for (c.config.volumes) |v| {
+            if (try t.volumes.ensure(t.gpa, t.scratch, v.volume, &.{}, now_ms)) made.appendAssumeCapacity(v.volume);
+        }
+        t.list.appendAssumeCapacity(c);
         t.created += 1;
         // The table's, and the caller's.
         c.refs = 2;
@@ -370,8 +440,16 @@ pub const Table = struct {
     fn free(t: *Table, c: *Container) void {
         if (c.log_fd >= 0) _ = linux.close(c.log_fd);
         for (c.config.trees) |tree| tree.close();
+        t.freeEndpoints(c);
+        freeAll(t.gpa, c.held);
         c.arena.deinit();
         t.gpa.destroy(c);
+    }
+
+    fn freeEndpoints(t: *Table, c: *Container) void {
+        for (c.endpoints.items) |e| e.free(t.gpa);
+        c.endpoints.deinit(t.gpa);
+        c.endpoints = .empty;
     }
 
     /// Its state now, copied into `a`.
@@ -383,7 +461,10 @@ pub const Table = struct {
 
     fn snapshotLocked(t: *Table, a: Allocator, c: *Container) !Snapshot {
         _ = t;
+        const ends = try a.dupe(Endpoint, c.endpoints.items);
+        for (ends) |*e| e.* = .{ .network = e.network, .name = try a.dupe(u8, e.name), .aliases = try dupeAll(a, e.aliases), .id = e.id };
         return .{
+            .endpoints = ends,
             .c = c,
             .state = c.state,
             .started_ms = c.started_ms,
@@ -422,6 +503,7 @@ pub const Table = struct {
         if (c.removed) return error.NoSuchContainer;
         if (c.starting) return error.AlreadyStarting;
         if (c.state == .running) return error.Running;
+        for (c.endpoints.items) |e| if (t.networks.find(&e.network) == null) return error.NoSuchNetwork;
         c.starting = true;
         c.refs += 1;
         t.runs += 1;
@@ -449,6 +531,8 @@ pub const Table = struct {
             c.control = ctl;
             c.started_ms = now_ms;
             c.failure = "";
+            // Before its first process runs: it finds itself by name, too.
+            t.nameLocked(c);
             t.notify();
             t.unlock();
             return;
@@ -509,12 +593,14 @@ pub const Table = struct {
         c.finished_ms = now_ms;
         c.exits += 1;
         c.failure = c.arena.allocator().dupe(u8, failure) catch "";
+        t.nameLocked(c);
         const drop = c.config.auto_remove and !c.removed;
-        if (drop) t.unlistLocked(c);
+        if (drop) t.unlistLocked(c, true);
         t.notify();
         t.unlock();
         if (drop) {
             t.removeDir(c);
+            t.dropLeaving(c);
             t.release(c);
         }
         t.release(c);
@@ -550,8 +636,9 @@ pub const Table = struct {
     }
 
     /// `docker rm`: out of the table and its directory removed. A running one is refused, or
-    /// killed and waited for when `force`d; `wake_fd` (the server's stop) ends that wait.
-    pub fn remove(t: *Table, c: *Container, force: bool, wake_fd: linux.fd_t) !void {
+    /// killed and waited for when `force`d; `wake_fd` (the server's stop) ends that wait. With
+    /// `volumes` (`docker rm -v`) its anonymous ones go too.
+    pub fn remove(t: *Table, c: *Container, force: bool, volumes: bool, wake_fd: linux.fd_t) !void {
         {
             t.lock();
             defer t.unlock();
@@ -564,10 +651,11 @@ pub const Table = struct {
             t.unlock();
             return error.NoSuchContainer;
         }
-        t.unlistLocked(c);
+        t.unlistLocked(c, volumes);
         t.notify();
         t.unlock();
         t.removeDir(c);
+        t.dropLeaving(c);
         t.release(c);
     }
 
@@ -588,13 +676,25 @@ pub const Table = struct {
     }
 
     /// Takes `c` out of the list, and drops the table's reference to it in the caller's
-    /// `release` that follows. Under the lock.
-    fn unlistLocked(t: *Table, c: *Container) void {
+    /// `release` that follows. With `volumes`, the ones made for it alone (`-v /path`) go at the same
+    /// moment, so no one sees the container gone and them there; one another container took by its
+    /// name stays. Under the lock.
+    fn unlistLocked(t: *Table, c: *Container, volumes: bool) void {
         c.removed = true;
         for (t.list.items, 0..) |o, i| if (o == c) {
             _ = t.list.orderedRemove(i);
             break;
         };
+        if (volumes) for (c.config.volumes) |m| {
+            if (!m.anonymous or t.volumeUserLocked(m.volume) != null) continue;
+            if (t.volumes.take(m.volume)) |v| c.leaving.appendAssumeCapacity(v);
+        };
+    }
+
+    /// The directories of the volumes that went with `c`, once nothing of it runs.
+    fn dropLeaving(t: *Table, c: *Container) void {
+        for (c.leaving.items) |v| t.dropVolume(v);
+        c.leaving.clearRetainingCapacity();
     }
 
     fn removeDir(t: *Table, c: *Container) void {
@@ -643,6 +743,281 @@ pub const Table = struct {
         t.lock();
         defer t.unlock();
         return .{ .size = c.log_size, .live = c.state == .running or c.starting, .removed = c.removed, .exits = c.exits };
+    }
+
+    // --- networks, names and volumes (stage 4) ---
+
+    /// `c` put in the network `net`, called `aliases` there too. Under the lock.
+    fn joinLocked(t: *Table, c: *Container, net: api_networks.Ref, aliases: []const []const u8) !void {
+        for (c.endpoints.items) |e| if (eql(&e.network, &net.id)) return error.AlreadyConnected;
+        try c.endpoints.ensureUnusedCapacity(t.gpa, 1);
+        const name = try t.gpa.dupe(u8, net.name);
+        errdefer t.gpa.free(name);
+        const kept = try t.gpa.alloc([]const u8, aliases.len);
+        var n: usize = 0;
+        errdefer {
+            for (kept[0..n]) |k| t.gpa.free(k);
+            t.gpa.free(kept);
+        }
+        for (aliases, kept) |alias, *k| {
+            k.* = try t.gpa.dupe(u8, alias);
+            n += 1;
+        }
+        c.endpoints.appendAssumeCapacity(.{ .network = net.id, .name = name, .aliases = kept, .id = t.newId() });
+    }
+
+    /// Whether `c` is up, as a network counts its containers: running, or being started.
+    fn isUp(c: *const Container) bool {
+        return c.state == .running or c.starting;
+    }
+
+    /// The hosts file every container gets (`container_names.zig`), its path in `a`: made at the
+    /// first start from `base`, the job's own, with `address` for each container's name.
+    pub fn hostsFile(t: *Table, a: Allocator, base: []const u8, address: []const u8) ![]const u8 {
+        t.lock();
+        defer t.unlock();
+        const path = try std.fmt.allocPrint(a, "{s}/container-hosts", .{t.scratch});
+        if (t.names == null) t.names = try .open(t.gpa, path, base, address);
+        return path;
+    }
+
+    /// What `c` is called now in the containers' hosts file: while it runs, its name, its short ID,
+    /// its hostname and its aliases, as Docker's DNS has them; else nothing. Under the lock.
+    fn nameLocked(t: *Table, c: *Container) void {
+        const names = if (t.names) |*n| n else return;
+        const before = c.held;
+        c.held = &.{};
+        if (c.state == .running) c.held = t.holdNames(names, c) catch |e| blk: {
+            logfmt.warn("container_not_named", "container={f} err={t}", .{ logfmt.q(c.name), e });
+            break :blk &.{};
+        };
+        // After the new ones: a name it keeps resolves throughout.
+        for (before) |n| names.drop(n);
+        freeAll(t.gpa, before);
+    }
+
+    fn holdNames(t: *Table, names: *container_names.Names, c: *const Container) ![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (out.items) |n| {
+                names.drop(n);
+                t.gpa.free(n);
+            }
+            out.deinit(t.gpa);
+        }
+        try t.holdName(names, &out, c.name);
+        try t.holdName(names, &out, c.shortId());
+        try t.holdName(names, &out, c.config.hostname);
+        for (c.endpoints.items) |e| for (e.aliases) |alias| try t.holdName(names, &out, alias);
+        return out.toOwnedSlice(t.gpa);
+    }
+
+    fn holdName(t: *Table, names: *container_names.Names, out: *std.ArrayList([]const u8), name: []const u8) !void {
+        // Every container's `localhost` is its own, whatever is called that.
+        if (!container_names.valid(name) or std.ascii.eqlIgnoreCase(name, "localhost")) return;
+        for (out.items) |o| if (std.ascii.eqlIgnoreCase(o, name)) return;
+        try out.ensureUnusedCapacity(t.gpa, 1);
+        const kept = try t.gpa.dupe(u8, name);
+        errdefer t.gpa.free(kept);
+        try names.hold(kept);
+        out.appendAssumeCapacity(kept);
+    }
+
+    /// One network as an answer has it, copied.
+    pub const NetworkView = struct {
+        id: [64]u8,
+        name: []const u8,
+        labels: []const Label,
+        attachable: bool,
+        created_ms: i64,
+        /// The containers in it that are up.
+        members: []const Member,
+
+        pub const Member = struct { container: [64]u8, name: []const u8, endpoint: [64]u8 };
+    };
+
+    fn networkViewLocked(t: *Table, a: Allocator, ref: api_networks.Ref) !NetworkView {
+        var members: std.ArrayList(NetworkView.Member) = .empty;
+        for (t.list.items) |c| if (isUp(c)) for (c.endpoints.items) |e| if (eql(&e.network, &ref.id))
+            try members.append(a, .{ .container = c.id, .name = try a.dupe(u8, c.name), .endpoint = e.id });
+        return .{
+            .id = ref.id,
+            .name = try a.dupe(u8, ref.name),
+            .labels = if (ref.made) |n| try copyLabels(a, n.labels) else &.{},
+            .attachable = if (ref.made) |n| n.attachable else false,
+            .created_ms = if (ref.made) |n| n.created_ms else t.networks.default_created_ms,
+            .members = members.items,
+        };
+    }
+
+    /// Every network: the default one, then those made, in that order.
+    pub fn networkViews(t: *Table, a: Allocator) ![]const NetworkView {
+        t.lock();
+        defer t.unlock();
+        const out = try a.alloc(NetworkView, t.networks.list.items.len + 1);
+        out[0] = try t.networkViewLocked(a, t.networks.default());
+        for (t.networks.list.items, out[1..]) |n, *o| o.* = try t.networkViewLocked(a, t.networks.find(&n.id).?);
+        return out;
+    }
+
+    pub fn networkView(t: *Table, a: Allocator, name: []const u8) !?NetworkView {
+        t.lock();
+        defer t.unlock();
+        return try t.networkViewLocked(a, t.networks.find(name) orelse return null);
+    }
+
+    pub fn createNetwork(t: *Table, req: api_networks.Create, now_ms: i64) ![64]u8 {
+        const id = t.newId();
+        t.lock();
+        defer t.unlock();
+        try t.networks.add(t.gpa, id, req, now_ms);
+        return id;
+    }
+
+    /// `docker network rm`: refused while a container that is up is in it, `active` (its name, in
+    /// `a`). One that is not, and starts later, is told the network is gone (`beginStart`).
+    pub fn removeNetwork(t: *Table, a: Allocator, name: []const u8) !union(enum) { removed, none, default, active: NetworkView } {
+        t.lock();
+        defer t.unlock();
+        const ref = t.networks.find(name) orelse return .none;
+        if (ref.made == null) return .default;
+        const view = try t.networkViewLocked(a, ref);
+        if (view.members.len > 0) return .{ .active = view };
+        t.networks.remove(t.gpa, ref.id);
+        return .removed;
+    }
+
+    /// The first network of `c`'s that is gone, in `a`.
+    pub fn missingNetwork(t: *Table, a: Allocator, c: *const Container) !?[]const u8 {
+        t.lock();
+        defer t.unlock();
+        for (c.endpoints.items) |e| if (t.networks.find(&e.network) == null) return try a.dupe(u8, e.name);
+        return null;
+    }
+
+    pub fn connect(t: *Table, c: *Container, network: []const u8, aliases: []const []const u8) !void {
+        t.lock();
+        defer t.unlock();
+        if (c.removed) return error.NoSuchContainer;
+        const net = t.networks.find(network) orelse return error.NoSuchNetwork;
+        if (net.made == null and aliases.len > 0) return error.AliasOnDefault;
+        try t.joinLocked(c, net, aliases);
+        t.nameLocked(c);
+    }
+
+    pub fn disconnect(t: *Table, c: *Container, network: []const u8) !void {
+        t.lock();
+        defer t.unlock();
+        if (c.removed) return error.NoSuchContainer;
+        const net = t.networks.find(network) orelse return error.NoSuchNetwork;
+        for (c.endpoints.items, 0..) |e, i| if (eql(&e.network, &net.id)) {
+            _ = c.endpoints.orderedRemove(i);
+            e.free(t.gpa);
+            return t.nameLocked(c);
+        };
+        return error.NotConnected;
+    }
+
+    /// One volume as an answer has it, copied.
+    pub const VolumeView = struct { name: []const u8, labels: []const Label, created_ms: i64 };
+
+    fn volumeViewOf(a: Allocator, v: *const api_volumes.Volume) !VolumeView {
+        return .{ .name = try a.dupe(u8, v.name), .labels = try copyLabels(a, v.labels), .created_ms = v.created_ms };
+    }
+
+    pub fn volumeViews(t: *Table, a: Allocator) ![]const VolumeView {
+        t.lock();
+        defer t.unlock();
+        const out = try a.alloc(VolumeView, t.volumes.list.items.len);
+        for (t.volumes.list.items, out) |v, *o| o.* = try volumeViewOf(a, v);
+        return out;
+    }
+
+    pub fn volumeView(t: *Table, a: Allocator, name: []const u8) !?VolumeView {
+        t.lock();
+        defer t.unlock();
+        return try volumeViewOf(a, t.volumes.find(name) orelse return null);
+    }
+
+    /// `docker volume create`: the volume `name` as it is now, made if there was none.
+    pub fn createVolume(t: *Table, a: Allocator, name: []const u8, labels: []const Label, now_ms: i64) !VolumeView {
+        t.lock();
+        defer t.unlock();
+        _ = try t.volumes.ensure(t.gpa, t.scratch, name, labels, now_ms);
+        return volumeViewOf(a, t.volumes.find(name).?);
+    }
+
+    /// The container that has the volume `name`, up or not. Under the lock.
+    fn volumeUserLocked(t: *Table, name: []const u8) ?*const Container {
+        for (t.list.items) |c| for (c.config.volumes) |v| if (eql(v.volume, name)) return c;
+        return null;
+    }
+
+    /// `docker volume rm`: refused while a container has it, running or not, `in_use` (its ID).
+    pub fn removeVolume(t: *Table, name: []const u8) union(enum) { removed, none, in_use: [64]u8 } {
+        const v = blk: {
+            t.lock();
+            defer t.unlock();
+            if (t.volumes.find(name) == null) return .none;
+            if (t.volumeUserLocked(name)) |c| return .{ .in_use = c.id };
+            break :blk t.volumes.take(name).?;
+        };
+        t.dropVolume(v);
+        return .removed;
+    }
+
+    /// A volume no container has and no name leads to: its directory removed, and it freed.
+    fn dropVolume(t: *Table, v: *api_volumes.Volume) void {
+        if (v.used) {
+            var arena: std.heap.ArenaAllocator = .init(t.gpa);
+            defer arena.deinit();
+            Store.removeTree(arena.allocator(), t.io, v.dir);
+        }
+        api_volumes.Set.free(t.gpa, v);
+    }
+
+    /// The directory of the volume `name`, which a container being started has (so it stays), and
+    /// whether a container has had it yet.
+    pub fn volumeDir(t: *Table, name: []const u8) ?struct { dir: []const u8, used: bool } {
+        t.lock();
+        defer t.unlock();
+        const v = t.volumes.find(name) orelse return null;
+        return .{ .dir = v.dir, .used = v.used };
+    }
+
+    /// A container is about to have the volume `name`: the runner writes in it no more.
+    pub fn volumeUsed(t: *Table, name: []const u8) void {
+        t.lock();
+        defer t.unlock();
+        if (t.volumes.find(name)) |v| v.used = true;
+    }
+
+    /// Why a container that failed (`c`, ended or about to) could not listen, when its last output
+    /// says an address was in use; null when it says nothing of it. Every container has the job's
+    /// one network, where a port has one listener: two databases, each alone in its container on
+    /// Docker, meet here, and the program's own words do not say with whom.
+    pub fn portNote(t: *Table, a: Allocator, c: *Container) !?[]const u8 {
+        const end = t.logState(c).size;
+        var buf: [16 * 1024]u8 = undefined;
+        const tail = readLog(c, &buf, end -| buf.len, end);
+        const said = for ([_][]const u8{ "address already in use", "address in use", "eaddrinuse" }) |w| {
+            if (std.ascii.findIgnoreCase(tail, w) != null) break true;
+        } else false;
+        if (!said) return null;
+        var others: std.ArrayList(u8) = .empty;
+        t.lock();
+        defer t.unlock();
+        for (t.list.items) |o| {
+            if (o == c or o.state != .running) continue;
+            if (others.items.len > 200) {
+                try others.appendSlice(a, ", ...");
+                break;
+            }
+            try others.print(a, "{s}{s}", .{ if (others.items.len > 0) ", " else "", o.name });
+        }
+        return try std.fmt.allocPrint(a, "zig-runner: {s} could not listen: an address it wanted is in use. This job's " ++
+            "containers and steps share one network, so a port has one listener among them; give one of them another " ++
+            "port. Running now: {s}\n", .{ c.name, if (others.items.len > 0) others.items else "no other container" });
     }
 
     /// Counts for the job's log line.
@@ -734,8 +1109,6 @@ fn trimSlash(name: []const u8) []const u8 {
 }
 
 fn copyConfig(a: Allocator, cfg: Config) !Config {
-    const labels = try a.alloc(Label, cfg.labels.len);
-    for (cfg.labels, labels) |l, *o| o.* = .{ .name = try a.dupe(u8, l.name), .value = try a.dupe(u8, l.value) };
     return .{
         .image = try a.dupe(u8, cfg.image),
         .image_id = try a.dupe(u8, cfg.image_id),
@@ -747,7 +1120,7 @@ fn copyConfig(a: Allocator, cfg: Config) !Config {
         .workdir = try a.dupe(u8, cfg.workdir),
         .user = try a.dupe(u8, cfg.user),
         .hostname = try a.dupe(u8, cfg.hostname),
-        .labels = labels,
+        .labels = try copyLabels(a, cfg.labels),
         .auto_remove = cfg.auto_remove,
         .shm_size = cfg.shm_size,
         .stop_timeout = cfg.stop_timeout,
@@ -766,7 +1139,24 @@ fn copyConfig(a: Allocator, cfg: Config) !Config {
             break :binds out;
         },
         .trees = try a.dupe(stepbind.Tree, cfg.trees),
+        .volumes = volumes: {
+            const out = try a.dupe(api_volumes.Mount, cfg.volumes);
+            for (out) |*v| {
+                v.volume = try a.dupe(u8, v.volume);
+                v.dst = try a.dupe(u8, v.dst);
+            }
+            break :volumes out;
+        },
+        .network_mode = try a.dupe(u8, cfg.network_mode),
+        // The endpoints' (`Table.create`).
+        .joins = &.{},
     };
+}
+
+pub fn copyLabels(a: Allocator, labels: []const Label) ![]const Label {
+    const out = try a.alloc(Label, labels.len);
+    for (labels, out) |l, *o| o.* = .{ .name = try a.dupe(u8, l.name), .value = try a.dupe(u8, l.value) };
+    return out;
 }
 
 fn dupeAll(a: Allocator, items: []const []const u8) Allocator.Error![]const []const u8 {
@@ -802,6 +1192,11 @@ pub const Request = struct {
     cols: u16 = 0,
     /// `HostConfig.Binds` (`-v`) and `HostConfig.Mounts`' binds (`--mount type=bind`).
     binds: []const Bind = &.{},
+    /// Named volumes in both, and `Volumes`' anonymous ones (`-v /path`).
+    volumes: []const api_volumes.Mount = &.{},
+    /// `HostConfig.NetworkMode`, and with `NetworkingConfig` the networks it is in.
+    network_mode: []const u8 = "",
+    joins: []const api_networks.Join = &.{},
     /// Docker's `Warnings`: what was asked for and is taken as Docker on this host would.
     warnings: []const []const u8 = &.{},
 };
@@ -810,8 +1205,10 @@ pub const Parsed = union(enum) {
     ok: Request,
     /// Docker's status and message: 400 for what a container may never have here, 501 for what is
     /// not built yet.
-    refused: struct { status: u16, message: []const u8 },
+    refused: Refusal,
 };
+
+pub const Refusal = container_exec.Refusal;
 
 /// The create's JSON body (Docker's `Config`, with `HostConfig` and `NetworkingConfig` in it), as
 /// the docker CLI sends it. Every option is either carried out or refused by name: an option at its
@@ -834,6 +1231,8 @@ pub fn parseCreate(a: Allocator, body: []const u8) !Parsed {
         .shm_size = 0,
         .stop_timeout = null,
     };
+    var anonymous: std.json.Value = .null;
+    var endpoints: std.json.Value = .null;
     var it = root.object.iterator();
     while (it.next()) |kv| {
         const key = kv.key_ptr.*;
@@ -876,9 +1275,8 @@ pub fn parseCreate(a: Allocator, body: []const u8) !Parsed {
         } else if (eql(key, "OpenStdin") or eql(key, "AttachStdin") or eql(key, "StdinOnce")) {
             if (!isZero(v)) return try notYet(a, "a container's stdin (docker run -i)");
         } else if (eql(key, "Volumes")) {
-            // The CLI puts only anonymous volumes here (`-v /path`); a bind's target it leaves out.
-            if (!isZero(v)) return try notYet(a, "anonymous volumes (docker run -v /path); a bind mount " ++
-                "(docker run -v /src:/path) is served");
+            // Anonymous ones (`-v /path`), taken last: a mount given for the path is the path's.
+            anonymous = v;
         } else if (eql(key, "Healthcheck")) {
             if (!isZero(v)) return try notYet(a, "a container's health check (--health-cmd)");
         } else if (eql(key, "HostConfig")) {
@@ -886,7 +1284,9 @@ pub fn parseCreate(a: Allocator, body: []const u8) !Parsed {
             if (v != .object) return refuse(400, "the container's HostConfig is not an object");
             if (try hostConfig(a, v.object, &req)) |why| return why;
         } else if (eql(key, "NetworkingConfig")) {
-            if (try networking(a, v)) |why| return why;
+            if (v == .null) continue;
+            if (v != .object) return refuse(400, "the container's NetworkingConfig is not an object");
+            endpoints = v.object.get("EndpointsConfig") orelse .null;
         } else if (eql(key, "AttachStdout") or eql(key, "AttachStderr") or eql(key, "ExposedPorts") or
             eql(key, "ArgsEscaped") or eql(key, "OnBuild") or eql(key, "Shell"))
         {
@@ -896,7 +1296,12 @@ pub fn parseCreate(a: Allocator, body: []const u8) !Parsed {
         }
     }
     if (req.image.len == 0) return refuse(400, "the container's config names no Image");
-    if (try checkBinds(a, req.binds)) |why| return why;
+    if (try anonymousOf(a, anonymous, &req)) |why| return why;
+    if (try checkMounts(a, req)) |why| return why;
+    req.joins = switch (try api_networks.parseJoins(a, req.network_mode, endpoints)) {
+        .ok => |list| list,
+        .refused => |why| return .{ .refused = why },
+    };
     return .{ .ok = req };
 }
 
@@ -913,8 +1318,9 @@ fn hostConfig(a: Allocator, obj: std.json.ObjectMap, req: *Request) !?Parsed {
             if (mode.len == 0 or eql(mode, "default") or eql(mode, "bridge")) continue;
             if (eql(mode, "host")) return refuse(400, "the host's network is not given to a container: " ++
                 "it has the job's network, as the job's steps do");
-            return try notYet(a, try std.fmt.allocPrint(a, "the network {s} (docker run --network); a container " ++
-                "has the job's network", .{try clean(a, mode)}));
+            if (eql(mode, "none") or std.mem.startsWith(u8, mode, "container:")) return try notYet(a, try std.fmt.allocPrint(a, "the " ++
+                "network {s} (docker run --network); a container has the job's network", .{try clean(a, mode)}));
+            req.network_mode = mode;
         } else if (eql(key, "RestartPolicy")) {
             const name = if (v == .object) (if (v.object.get("Name")) |n| stringOf(n) orelse "" else "") else "";
             if (name.len > 0 and !eql(name, "no")) return try notYet(a, "a restart policy (--restart)");
@@ -966,8 +1372,8 @@ fn hostConfig(a: Allocator, obj: std.json.ObjectMap, req: *Request) !?Parsed {
         } else if (eql(key, "Mounts")) {
             if (try mountsOf(a, v, req)) |why| return why;
         } else if (eql(key, "VolumesFrom") or eql(key, "VolumeDriver")) {
-            if (!isZero(v)) return try notYet(a, "volumes (--volumes-from, --volume-driver); bind mounts " ++
-                "(docker run -v /src:/path, --mount type=bind) are served");
+            if (!isZero(v)) return try notYet(a, "another container's volumes or another driver's " ++
+                "(--volumes-from, --volume-driver); named volumes (docker run -v name:/path) are served");
         } else if (eql(key, "SecurityOpt")) {
             if (v == .null) continue;
             if (v != .array) return refuse(400, "the container's SecurityOpt is not a list of strings");
@@ -1049,8 +1455,10 @@ fn bindsOf(a: Allocator, v: std.json.Value, req: *Request) !?Parsed {
         if (parts.items.len < 2 or parts.items.len > 3 or parts.items[0].len == 0 or parts.items[1].len == 0)
             return refuse(400, try std.fmt.allocPrint(a, "invalid volume specification: '{s}'", .{try clean(a, spec)}));
         const src = parts.items[0];
-        if (src[0] != '/') return try notYet(a, try std.fmt.allocPrint(a, "named volumes (docker run -v {s}:...); " ++
-            "a bind mount of an absolute path (docker run -v /src:/path) is served", .{try clean(a, src)}));
+        if (src[0] != '/') {
+            if (try namedVolume(a, spec, parts.items, req)) |why| return why;
+            continue;
+        }
         var b: Bind = .{ .src = try cleanPath(a, src), .dst = "", .make = true };
         b.dst = switch (try targetOf(a, parts.items[1])) {
             .ok => |t| t,
@@ -1087,18 +1495,66 @@ fn bindsOf(a: Allocator, v: std.json.Value, req: *Request) !?Parsed {
     return null;
 }
 
-/// `HostConfig.Mounts`: a `type=bind` one is served; a missing source is refused, as Docker's
-/// `--mount` refuses one.
+/// `NAME:DST[:OPTIONS]` of `HostConfig.Binds`: a volume of the job's, made if there is none.
+fn namedVolume(a: Allocator, spec: []const u8, parts: []const []const u8, req: *Request) !?Parsed {
+    if (try api_volumes.badName(a, parts[0])) |why| return refuse(400, why);
+    var m: api_volumes.Mount = .{ .volume = parts[0], .dst = "" };
+    m.dst = switch (try targetOf(a, parts[1])) {
+        .ok => |t| t,
+        .refused => |why| return refuse(400, try std.fmt.allocPrint(a, "invalid volume specification: '{s}': {s}", .{ try clean(a, spec), why })),
+    };
+    if (parts.len == 3) {
+        var opts = std.mem.splitScalar(u8, parts[2], ',');
+        while (opts.next()) |opt| {
+            if (eql(opt, "ro")) {
+                m.read_only = true;
+            } else if (eql(opt, "nocopy")) {
+                m.nocopy = true;
+            } else if (!eql(opt, "rw") and !eql(opt, "z") and !eql(opt, "Z")) {
+                // Its SELinux label is a volume's own on Docker, and nothing here. A propagation is
+                // a bind's.
+                return refuse(400, try std.fmt.allocPrint(a, "invalid mode: {s}", .{try clean(a, parts[2])}));
+            }
+        }
+    }
+    req.volumes = try std.mem.concat(a, api_volumes.Mount, &.{ req.volumes, &.{m} });
+    return null;
+}
+
+/// `Volumes`: an anonymous volume at each path that no other mount has, as Docker makes them.
+fn anonymousOf(a: Allocator, v: std.json.Value, req: *Request) !?Parsed {
+    if (v == .null) return null;
+    if (v != .object) return refuse(400, "the container's Volumes are not an object");
+    var out: std.ArrayList(api_volumes.Mount) = .empty;
+    var it = v.object.iterator();
+    next: while (it.next()) |kv| {
+        if (kv.key_ptr.len == 0) return refuse(400, "invalid volume specification: ''");
+        const at = switch (try targetOf(a, kv.key_ptr.*)) {
+            .ok => |t| t,
+            .refused => |why| return refuse(400, try std.fmt.allocPrint(a, "invalid volume specification: '{s}': {s}", .{ try clean(a, kv.key_ptr.*), why })),
+        };
+        for (req.binds) |b| if (eql(b.dst, at)) continue :next;
+        for (req.volumes) |o| if (eql(o.dst, at)) continue :next;
+        try out.append(a, .{ .volume = "", .dst = at, .anonymous = true });
+    }
+    req.volumes = try std.mem.concat(a, api_volumes.Mount, &.{ req.volumes, out.items });
+    return null;
+}
+
+/// `HostConfig.Mounts`: `type=bind` and `type=volume` ones are served; a missing source of a bind
+/// is refused, as Docker's `--mount` refuses one.
 fn mountsOf(a: Allocator, v: std.json.Value, req: *Request) !?Parsed {
     if (v == .null) return null;
     if (v != .array) return refuse(400, "the container's Mounts is not a list");
     var binds: std.ArrayList(Bind) = .empty;
+    var volumes: std.ArrayList(api_volumes.Mount) = .empty;
     for (v.array.items) |m| {
         if (m != .object) return refuse(400, "a mount is not an object");
         var kind: []const u8 = "";
         var src: []const u8 = "";
         var dst: []const u8 = "";
         var read_only = false;
+        var nocopy = false;
         var it = m.object.iterator();
         while (it.next()) |kv| {
             const key = kv.key_ptr.*;
@@ -1115,12 +1571,31 @@ fn mountsOf(a: Allocator, v: std.json.Value, req: *Request) !?Parsed {
                 // Docker for Mac's; nothing on Linux.
             } else if (eql(key, "BindOptions")) {
                 if (try bindOptions(a, val)) |why| return why;
+            } else if (eql(key, "VolumeOptions")) {
+                if (val == .null) continue;
+                if (val != .object) return refuse(400, "a mount's VolumeOptions is not an object");
+                var opts = val.object.iterator();
+                while (opts.next()) |o| {
+                    if (eql(o.key_ptr.*, "NoCopy")) nocopy = o.value_ptr.* == .bool and o.value_ptr.bool //
+                    else if (!isZero(o.value_ptr.*)) return try notYet(a, try std.fmt.allocPrint(a, "the volume option {s} " ++
+                        "(--mount type=volume,volume-...)", .{try clean(a, o.key_ptr.*)}));
+                }
             } else if (!isZero(val)) {
                 return try notYet(a, try std.fmt.allocPrint(a, "the mount option {s}", .{try clean(a, key)}));
             }
         }
+        if (eql(kind, "volume")) {
+            if (dst.len == 0) return refuse(400, "invalid mount config for type \"volume\": field Target must not be empty");
+            if (src.len > 0) if (try api_volumes.badName(a, src)) |why| return refuse(400, why);
+            const at = switch (try targetOf(a, dst)) {
+                .ok => |t| t,
+                .refused => |why| return refuse(400, why),
+            };
+            try volumes.append(a, .{ .volume = src, .dst = at, .read_only = read_only, .nocopy = nocopy, .anonymous = src.len == 0 });
+            continue;
+        }
         if (!eql(kind, "bind")) return try notYet(a, try std.fmt.allocPrint(a, "mounts of type {s} (--mount type={s}); " ++
-            "a bind mount (--mount type=bind) is served", .{ try clean(a, kind), try clean(a, kind) }));
+            "a bind mount (--mount type=bind) and a volume (type=volume) are served", .{ try clean(a, kind), try clean(a, kind) }));
         if (src.len == 0) return refuse(400, "invalid mount config for type \"bind\": field Source must not be empty");
         if (dst.len == 0) return refuse(400, "invalid mount config for type \"bind\": field Target must not be empty");
         if (src[0] != '/') return refuse(400, try std.fmt.allocPrint(a, "invalid mount config for type \"bind\": invalid " ++
@@ -1132,6 +1607,7 @@ fn mountsOf(a: Allocator, v: std.json.Value, req: *Request) !?Parsed {
         try binds.append(a, .{ .src = try cleanPath(a, src), .dst = at, .read_only = read_only });
     }
     req.binds = try std.mem.concat(a, Bind, &.{ req.binds, binds.items });
+    req.volumes = try std.mem.concat(a, api_volumes.Mount, &.{ req.volumes, volumes.items });
     return null;
 }
 
@@ -1158,13 +1634,11 @@ fn bindOptions(a: Allocator, v: std.json.Value) !?Parsed {
     return null;
 }
 
-/// A bind's target, clean, or Docker's reason to refuse it.
+/// A mount's target, clean, or Docker's reason to refuse it.
 fn targetOf(a: Allocator, dst: []const u8) !union(enum) { ok: []const u8, refused: []const u8 } {
-    if (dst[0] != '/') return .{ .refused = try std.fmt.allocPrint(a, "invalid mount config for type \"bind\": " ++
-        "invalid mount path: '{s}' mount path must be absolute", .{try clean(a, dst)}) };
+    if (dst[0] != '/') return .{ .refused = try std.fmt.allocPrint(a, "invalid mount path: '{s}' mount path must be absolute", .{try clean(a, dst)}) };
     const at = try cleanPath(a, dst);
-    if (at.len == 1) return .{ .refused = "invalid mount config for type \"bind\": invalid specification: " ++
-        "destination can't be '/'" };
+    if (at.len == 1) return .{ .refused = "invalid specification: destination can't be '/'" };
     return .{ .ok = at };
 }
 
@@ -1191,27 +1665,30 @@ fn cleanPath(a: Allocator, path: []const u8) ![]const u8 {
     return out.items;
 }
 
-/// The binds together, as Docker's create checks them, and what the sandbox may not have: two at
+/// The mounts together, as Docker's create checks them, and what the sandbox may not have: two at
 /// one target, a target the sandbox mounts itself (`/proc`, `/sys`, `/dev`, and the files it
-/// puts in `/etc`) or one inside another bind's, a source in the step's `/proc`, `/sys` or `/dev`.
-fn checkBinds(a: Allocator, binds: []const Bind) !?Parsed {
-    for (binds, 0..) |b, i| {
-        for (binds[0..i]) |o| {
-            if (eql(o.dst, b.dst)) return refuse(400, try std.fmt.allocPrint(a, "Duplicate mount point: {s}", .{b.dst}));
-            if (container_options.under(b.dst, o.dst) or container_options.under(o.dst, b.dst))
-                return try notYet(a, try std.fmt.allocPrint(a, "a bind mount inside another ({s} and {s})", .{ o.dst, b.dst }));
+/// puts in `/etc`) or one inside another mount's, a bind's source in the step's `/proc`, `/sys` or
+/// `/dev`.
+fn checkMounts(a: Allocator, req: Request) !?Parsed {
+    if (req.binds.len + req.volumes.len > max_mounts) return refuse(400, std.fmt.comptimePrint("more than {d} mounts", .{max_mounts}));
+    const targets = try a.alloc([]const u8, req.binds.len + req.volumes.len);
+    for (req.binds, targets[0..req.binds.len]) |b, *t| t.* = b.dst;
+    for (req.volumes, targets[req.binds.len..]) |v, *t| t.* = v.dst;
+    for (targets, 0..) |dst, i| {
+        for (targets[0..i]) |o| {
+            if (eql(o, dst)) return refuse(400, try std.fmt.allocPrint(a, "Duplicate mount point: {s}", .{dst}));
+            if (container_options.under(dst, o) or container_options.under(o, dst))
+                return try notYet(a, try std.fmt.allocPrint(a, "a mount inside another ({s} and {s})", .{ o, dst }));
         }
-        for ([_][]const u8{ "/proc", "/sys", "/dev" }) |t| {
-            if (container_options.under(b.dst, t)) return refuse(400, try std.fmt.allocPrint(a, "the bind mount at {s} " ++
-                "is inside {s}, which the sandbox mounts itself", .{ b.dst, t }));
-            if (container_options.under(b.src, t)) return refuse(400, try std.fmt.allocPrint(a, "the bind mount's " ++
-                "source {s} is in the step's {s}, which a container is not given", .{ b.src, t }));
-        }
+        for ([_][]const u8{ "/proc", "/sys", "/dev" }) |t| if (container_options.under(dst, t))
+            return refuse(400, try std.fmt.allocPrint(a, "the mount at {s} is inside {s}, which the sandbox mounts itself", .{ dst, t }));
         for ([_][]const u8{ "/etc/hosts", "/etc/resolv.conf", "/etc/hostname" }) |f| {
-            if (eql(b.dst, f) or container_options.under(f, b.dst)) return refuse(400, try std.fmt.allocPrint(a, "the " ++
-                "bind mount at {s} would cover {s}, which the sandbox puts in place itself", .{ b.dst, f }));
+            if (eql(dst, f) or container_options.under(f, dst)) return refuse(400, try std.fmt.allocPrint(a, "the " ++
+                "mount at {s} would cover {s}, which the sandbox puts in place itself", .{ dst, f }));
         }
     }
+    for (req.binds) |b| for ([_][]const u8{ "/proc", "/sys", "/dev" }) |t| if (container_options.under(b.src, t))
+        return refuse(400, try std.fmt.allocPrint(a, "the bind mount's source {s} is in the step's {s}, which a container is not given", .{ b.src, t }));
     return null;
 }
 
@@ -1221,27 +1698,9 @@ fn parsePort(text: []const u8) ?u16 {
     return if (n == 0) null else n;
 }
 
-/// `NetworkingConfig`: only the default network, which is the job's.
-fn networking(a: Allocator, v: std.json.Value) !?Parsed {
-    if (v == .null) return null;
-    if (v != .object) return refuse(400, "the container's NetworkingConfig is not an object");
-    const eps = v.object.get("EndpointsConfig") orelse return null;
-    if (eps == .null) return null;
-    if (eps != .object) return refuse(400, "the container's EndpointsConfig is not an object");
-    var it = eps.object.iterator();
-    while (it.next()) |kv| {
-        const name = kv.key_ptr.*;
-        if (!eql(name, "bridge") and !eql(name, "default"))
-            return try notYet(a, try std.fmt.allocPrint(a, "the network {s}; a container has the job's network", .{try clean(a, name)}));
-        if (!isZero(kv.value_ptr.*))
-            return try notYet(a, "network options (aliases, addresses); they come with stage 4");
-    }
-    return null;
-}
-
 /// Whether a JSON value asks for nothing: `null`, `false`, `0`, `""`, or a list or object of only
 /// such values (as `RestartPolicy {"Name":"","MaximumRetryCount":0}` or `ConsoleSize [0,0]`).
-fn isZero(v: std.json.Value) bool {
+pub fn isZero(v: std.json.Value) bool {
     return switch (v) {
         .null => true,
         .bool => |b| !b,
@@ -1262,7 +1721,7 @@ fn isZero(v: std.json.Value) bool {
 
 /// Docker's `strslice`: a list of strings, or one string, or null (an empty list). Null when it is
 /// none of those.
-fn strslice(a: Allocator, v: std.json.Value) !?[]const []const u8 {
+pub fn strslice(a: Allocator, v: std.json.Value) !?[]const []const u8 {
     switch (v) {
         .null => return &.{},
         .string => |s| {
@@ -1279,7 +1738,7 @@ fn strslice(a: Allocator, v: std.json.Value) !?[]const []const u8 {
     }
 }
 
-fn labelsOf(a: Allocator, v: std.json.Value) !?[]const Label {
+pub fn labelsOf(a: Allocator, v: std.json.Value) !?[]const Label {
     if (v == .null) return &.{};
     if (v != .object) return null;
     var out: std.ArrayList(Label) = .empty;
@@ -1288,7 +1747,7 @@ fn labelsOf(a: Allocator, v: std.json.Value) !?[]const Label {
     return out.items;
 }
 
-fn stringOf(v: std.json.Value) ?[]const u8 {
+pub fn stringOf(v: std.json.Value) ?[]const u8 {
     return switch (v) {
         .string => |s| s,
         .null => "",
@@ -1296,7 +1755,7 @@ fn stringOf(v: std.json.Value) ?[]const u8 {
     };
 }
 
-fn eql(x: []const u8, y: []const u8) bool {
+pub fn eql(x: []const u8, y: []const u8) bool {
     return std.mem.eql(u8, x, y);
 }
 
@@ -1370,7 +1829,7 @@ fn execRefused(status: u16, message: []const u8) ExecParsed {
 }
 
 /// A client's text, cut and printable, for a message.
-fn clean(a: Allocator, text: []const u8) ![]const u8 {
+pub fn clean(a: Allocator, text: []const u8) ![]const u8 {
     const cut = text[0..@min(text.len, 100)];
     const out = try a.dupe(u8, cut);
     for (out) |*ch| if (ch.* < ' ' or ch.* >= 127) {
@@ -1420,6 +1879,9 @@ pub fn configFor(a: Allocator, req: Request, img: *const docker_images.Image, sh
         .rows = req.rows,
         .cols = req.cols,
         .binds = req.binds,
+        .volumes = req.volumes,
+        .network_mode = if (req.network_mode.len > 0 and !eql(req.network_mode, "default")) req.network_mode else api_networks.default_name,
+        .joins = req.joins,
     };
 }
 
@@ -1526,7 +1988,13 @@ test "docker api containers: what a container may never have is 400, what is not
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"CapAdd\":[\"SYS_ADMIN\"]}}", .status = 400, .says = "--cap-add" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Devices\":[{\"PathOnHost\":\"/dev/kvm\"}]}}", .status = 400, .says = "devices" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PidMode\":\"host\"}}", .status = 400, .says = "PidMode host" },
-        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"data:/x\"]}}", .status = 501, .says = "named volumes" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"../d:/x\"]}}", .status = 400, .says = "includes invalid characters for a local volume name" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"data:/x:shared\"]}}", .status = 400, .says = "invalid mode: shared" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"data:/dev\"]}}", .status = 400, .says = "sandbox mounts itself" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/w:/app\"]},\"Volumes\":{\"/app/node_modules\":{}}}", .status = 501, .says = "a mount inside another (/app and /app/node_modules)" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"NetworkMode\":\"none\"}}", .status = 501, .says = "the network none" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"NetworkMode\":\"container:db\"}}", .status = 501, .says = "the network container:db" },
+        .{ .body = "{\"Image\":\"a\",\"Healthcheck\":{\"Test\":[\"CMD\",\"true\"]}}", .status = 501, .says = "health check" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"VolumesFrom\":[\"other\"]}}", .status = 501, .says = "--volumes-from" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Memory\":1048576}}", .status = 501, .says = "HostConfig.Memory" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"53/udp\":[{\"HostIp\":\"\",\"HostPort\":\"5353\"}]}}}", .status = 501, .says = "publishing the udp port 53 as 5353" },
@@ -1540,7 +2008,7 @@ test "docker api containers: what a container may never have is 400, what is not
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"ConsoleSize\":[-1,80]}}", .status = 400, .says = "ConsoleSize" },
         .{ .body = "{\"Image\":\"a\",\"OpenStdin\":true}", .status = 501, .says = "stdin" },
         .{ .body = "{\"Image\":\"a\",\"SomethingNew\":{\"x\":1}}", .status = 501, .says = "SomethingNew" },
-        .{ .body = "{\"Image\":\"a\",\"NetworkingConfig\":{\"EndpointsConfig\":{\"mynet\":{}}}}", .status = 501, .says = "mynet" },
+        .{ .body = "{\"Image\":\"a\",\"NetworkingConfig\":{\"EndpointsConfig\":{\"mynet\":{\"IPAMConfig\":{\"IPv4Address\":\"10.9.0.2\"}}}}}", .status = 501, .says = "IPAMConfig on the network mynet" },
         .{ .body = "{\"Image\":\"a\",\"WorkingDir\":\"rel\"}", .status = 400, .says = "absolute path" },
         .{ .body = "{\"Cmd\":[\"x\"]}", .status = 400, .says = "no Image" },
         .{ .body = "[1]", .status = 400, .says = "not a JSON object" },
@@ -1595,7 +2063,7 @@ test "docker api containers: -v and --mount type=bind are binds of the step's pa
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/a:/dev/x\"]}}", .status = 400, .says = "sandbox mounts itself" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/a:/etc/hosts\"]}}", .status = 400, .says = "puts in place itself" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/a:/etc\"]}}", .status = 400, .says = "puts in place itself" },
-        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Mounts\":[{\"Type\":\"volume\",\"Source\":\"v\",\"Target\":\"/x\"}]}}", .status = 501, .says = "type volume" },
+        .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Mounts\":[{\"Type\":\"volume\",\"Source\":\"vv\",\"Target\":\"/x\",\"VolumeOptions\":{\"Subpath\":\"s\"}}]}}", .status = 501, .says = "volume option Subpath" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Mounts\":[{\"Type\":\"tmpfs\",\"Target\":\"/x\"}]}}", .status = 501, .says = "type tmpfs" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Mounts\":[{\"Type\":\"bind\",\"Target\":\"/x\"}]}}", .status = 400, .says = "Source must not be empty" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"rel\",\"Target\":\"/x\"}]}}", .status = 400, .says = "must be absolute" },
@@ -1603,6 +2071,22 @@ test "docker api containers: -v and --mount type=bind are binds of the step's pa
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"/a\",\"Target\":\"/x\",\"BindOptions\":{\"NonRecursive\":true}}]}}", .status = 501, .says = "NonRecursive" },
     };
     for (cases) |c| try expectRefused(a, c.body, c.status, c.says);
+}
+
+test "docker api containers: volumes by name, by --mount and without one, each where it is asked for; a path another mount has gets no anonymous one" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const req = try parsedOk(a, "{\"Image\":\"a\",\"Volumes\":{\"/w/\":{},\"/anon\":{},\"/data\":{}},\"HostConfig\":{" ++
+        "\"Binds\":[\"dbdata:/data/:ro,nocopy\",\"/src:/w\"]," ++
+        "\"Mounts\":[{\"Type\":\"volume\",\"Source\":\"cache\",\"Target\":\"/cache\",\"VolumeOptions\":{\"NoCopy\":true}},{\"Type\":\"volume\",\"Target\":\"/tmpdata\"}]}}");
+    try testing.expectEqual(@as(usize, 1), req.binds.len);
+    try testing.expectEqualDeep(@as([]const api_volumes.Mount, &.{
+        .{ .volume = "dbdata", .dst = "/data", .read_only = true, .nocopy = true },
+        .{ .volume = "cache", .dst = "/cache", .nocopy = true },
+        .{ .volume = "", .dst = "/tmpdata", .anonymous = true },
+        .{ .volume = "", .dst = "/anon", .anonymous = true },
+    }), req.volumes);
 }
 
 test "docker api containers: SecurityOpt's no-new-privileges is carried out, any other option is 501" {
@@ -1721,10 +2205,27 @@ test "docker api containers: names are Docker's, looked up by ID, name or a pref
     try testing.expectEqualSlices(u8, "\x01\x00\x00\x00\x00\x00\x00\x04out\n\x02\x00\x00\x00\x00\x00\x00\x04err\n", log);
     // Removed while a request holds it: gone from the table, its memory kept for the request.
     const held = try t.find("web");
-    try t.remove(c, false, -1);
+    try t.remove(c, false, false, -1);
     try testing.expectError(error.NoSuchContainer, t.find("web"));
     try testing.expectEqualStrings("web", held.name);
     t.release(held);
+}
+
+test "docker api containers: a container that could not have all its volumes leaves none made for it, and takes none that was there" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = Table.init(testing.allocator, testing.io, try tmp.dir.realPathFileAlloc(testing.io, ".", a));
+    defer t.deinit();
+    for (0..api_volumes.max_volumes - 1) |i| _ = try t.createVolume(a, try std.fmt.allocPrint(a, "had{d}", .{i}), &.{}, 1);
+    const req = try parsedOk(a, "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"had0:/a\",\"new1:/b\",\"new2:/c\"]}}");
+    const cfg = try configFor(a, req, &.{ .id = "sha256:0", .created_ms = 1, .config = .{}, .lowers = &.{} }, "abc");
+    try testing.expectError(error.VolumesFull, t.create(cfg, "one", t.newId(), 1));
+    try testing.expect(try t.volumeView(a, "had0") != null);
+    try testing.expectEqual(null, try t.volumeView(a, "new1"));
+    try testing.expectEqual(null, try t.volumeView(a, "new2"));
 }
 
 test "an exec's config as the docker CLI sends it: carried out, its zero values asking for nothing; any other option refused by name" {

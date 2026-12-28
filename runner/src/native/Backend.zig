@@ -17260,6 +17260,88 @@ test "native docker api: a container's setuid programs work as in Docker, reachi
     });
 }
 
+test "native docker api: containers find each other by name and alias, one started later too, and not over the loopback; a volume is filled from the image and outlives its containers; a port taken is said" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try apiRunConfig(arena, &tmp);
+    // The image has a file, another user's, where the volume is mounted.
+    const srv = try std.fmt.allocPrint(arena, "images/{s}/rootfs/srv/data", .{try images.key(arena, "zr-test/run:1")});
+    try tmp.dir.createDirPath(std.testing.io, srv);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}/seed", .{srv}), .data = "from-the-image\n" });
+    const as_root = std.os.linux.geteuid() == 0;
+    if (as_root) {
+        const z = try arena.dupeSentinel(u8, try tmp.dir.realPathFileAlloc(std.testing.io, srv, arena), 0);
+        try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.chown(z, 999, 998)));
+    }
+    const setup = api_tools ++
+        \\post() { c -X POST -H 'Content-Type: application/json' -d "$2" "http://localhost/v1.52$1"; echo; }
+        \\make() { # NAME ALIAS COMMAND [HOSTCONFIG]
+        \\  post "/containers/create?name=$1" "{\"Image\":\"zr-test/run:1\",\"Cmd\":[\"sh\",\"-c\",\"$3\"],\"HostConfig\":{\"NetworkMode\":\"back\"$4},\"NetworkingConfig\":{\"EndpointsConfig\":{\"back\":{\"Aliases\":[\"$2\"]}}}}" >/dev/null
+        \\  c -X POST "http://localhost/v1.52/containers/$1/start"; }
+        \\wait_for() { c -X POST "http://localhost/v1.52/containers/$1/wait"; }
+        \\get='python3 -c \"import sys,time,urllib.request as u\nfor i in range(600):\n  try: print(u.urlopen(sys.argv[1],timeout=60).read().decode().strip()); break\n  except OSError: time.sleep(0.1)\"'
+        \\
+    ;
+    const first = setup ++
+        \\c -X POST 'http://localhost/v1.52/images/create?fromImage=zr-test/run&tag=1' >/dev/null
+        \\post /networks/create '{"Name":"back"}' >/dev/null
+        \\vol=',"Binds":["data:/srv/data"]'
+        \\make web api 'cd /srv/data; stat -c \"seed owner: %u:%g dir %a\" seed . >&2; echo page-of-web > index.html; exec python3 -m http.server 18471' "$vol"
+        \\make early e1 "$get http://late:18472/"
+        \\make late l1 'mkdir /w; cd /w; echo page-of-late > index.html; exec python3 -m http.server 18472'
+        \\echo "early waited: $(wait_for early)"
+        \\frames '/v1.52/containers/early/logs?stdout=1&stderr=1' | sed 's/^/early /'
+        \\make asks a1 "$get http://api:18471/index.html; $get http://web:18471/seed; grep -c . /etc/hosts >/dev/null && echo hosts-read; (echo x >> /etc/hosts) 2>/dev/null || echo hosts-read-only"
+        \\wait_for asks >/dev/null; frames '/v1.52/containers/asks/logs?stdout=1' | sed 's/^/asks /'
+        \\frames '/v1.52/containers/web/logs?stderr=1' | sed 's/^/web /'
+        \\getent hosts web >/dev/null || echo "a step does not know web"
+        \\make taken t1 'exec python3 -m http.server 18471'
+        \\echo "taken waited: $(wait_for taken)"
+        \\frames '/v1.52/containers/taken/logs?stderr=1' | grep zig-runner: | sed 's/^/taken /'
+    ;
+    const second = setup ++
+        \\c -X DELETE 'http://localhost/v1.52/containers/web?force=1&v=1'
+        \\echo "volume in the way: $(c -X DELETE http://localhost/v1.52/networks/back)"
+        \\make again g1 'cat /srv/data/index.html /srv/data/seed; (echo x > /srv/data/new) 2>/dev/null || echo volume-read-only; getent hosts web || echo web is gone' ',"Binds":["data:/srv/data:ro"]'
+        \\wait_for again >/dev/null; frames '/v1.52/containers/again/logs?stdout=1' | sed 's/^/again /'
+        \\c -X DELETE http://localhost/v1.52/containers/again
+        \\echo "volume rm: $(c -X DELETE -o /dev/null -w '%{http_code}' http://localhost/v1.52/volumes/data)"
+    ;
+    const got = try runNativeJob(arena, cfg, testJob(&.{ testStep(first), testStep(second) }), .root);
+    errdefer std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    try expectAll(got.text, &.{
+        // `early` ran before `late` was made: its hosts file changed under it.
+        "early waited: {\"StatusCode\":0}",
+        "early stdout: page-of-late",
+        "asks stdout: page-of-web",
+        "asks stdout: from-the-image",
+        "asks stdout: hosts-read",
+        "asks stdout: hosts-read-only",
+        "a step does not know web",
+        "taken waited: {\"StatusCode\":1}",
+        "taken stderr: zig-runner: taken could not listen",
+        "error while removing network: network back has active endpoints (name:",
+        "again stdout: page-of-web",
+        "again stdout: from-the-image",
+        "again stdout: volume-read-only",
+        "again stdout: web is gone",
+        "volume rm: 204",
+    });
+    const at = std.mem.indexOf(u8, got.text, "Running now: ").?;
+    const now = got.text[at..std.mem.indexOfScalarPos(u8, got.text, at, '\n').?];
+    try std.testing.expect(std.mem.indexOf(u8, now, "web") != null and std.mem.indexOf(u8, now, "late") != null);
+    if (as_root) {
+        // The image's owners, as the job's ids; and the client seen at the job's address, not the
+        // loopback a server may trust.
+        try expectAll(got.text, &.{"web stderr: seed owner: 999:998 dir 755"});
+        try std.testing.expect(std.mem.indexOf(u8, got.text, "web stderr: 127.0.0.1 ") == null);
+    }
+}
+
 test "native docker api: the docker CLI's docker run, -d, logs, ps, inspect, wait, kill, rm and pull, when the host has one" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
