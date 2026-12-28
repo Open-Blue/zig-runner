@@ -450,7 +450,7 @@ pub const Config = struct {
     });
 
     /// `Unsafe`'s names, for the error that lists them.
-    pub const unsafe_names = names: {
+    const unsafe_names = names: {
         var text: []const u8 = "";
         for (std.meta.fieldNames(Unsafe), 0..) |n, i| text = text ++ (if (i > 0) ", " else "") ++ n;
         break :names text;

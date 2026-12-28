@@ -69,7 +69,7 @@ pub const Error = error{
     UnsupportedCompression,
 } || Allocator.Error || FsError || std.Io.Cancelable;
 
-pub const FsError = error{FsFailed};
+const FsError = error{FsFailed};
 
 /// The last failing call, for the message (`FsError` carries no detail).
 pub threadlocal var last_fs_error: struct { op: []const u8 = "", errno: linux.E = .SUCCESS } = .{};
@@ -284,7 +284,7 @@ pub const Entry = struct {
     xattrs: []const Xattr = &.{},
 };
 
-pub const Xattr = struct { name: []const u8, value: []const u8 };
+const Xattr = struct { name: []const u8, value: []const u8 };
 
 /// ustar, GNU long names and links, and PAX (path, linkpath, size, uid, gid, mtime and
 /// `SCHILY.xattr.*`), which is what image builders write. Strings live in `scratch` until the
@@ -486,8 +486,8 @@ const Pax = struct {
 
 /// The whiteout prefix, and the name that makes a directory opaque (what lower layers had in it
 /// is gone), from the OCI image spec ("Whiteouts").
-pub const wh_prefix = ".wh.";
-pub const wh_opaque = ".wh..wh..opq";
+const wh_prefix = ".wh.";
+const wh_opaque = ".wh..wh..opq";
 
 fn applyTar(
     gpa: Allocator,
@@ -745,7 +745,7 @@ pub fn removeAt(io: std.Io, parent: linux.fd_t, name: [:0]const u8) (FsError || 
 
 /// The directory at `path` in the rootfs, made (with its parents, mode 0755) when missing, for
 /// the `*at` calls. Symlinks on the way are followed inside the rootfs.
-pub fn ensureDir(a: Allocator, root: linux.fd_t, path: []const u8) Error!linux.fd_t {
+fn ensureDir(a: Allocator, root: linux.fd_t, path: []const u8) Error!linux.fd_t {
     const p = try a.dupeSentinel(u8, if (path.len == 0) "." else path, 0);
     const flags: linux.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .PATH = true };
     switch (sandbox.openIn(root, p, flags, 0, 0)) {

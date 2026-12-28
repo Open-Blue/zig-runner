@@ -25,7 +25,7 @@ const admission = @import("../admission.zig");
 const cgroup = @import("../native/cgroup.zig");
 
 /// A step's figures, as the line shows them. Null is `?`.
-pub const Figures = struct {
+const Figures = struct {
     job: u64,
     step: u32,
     name: []const u8,
@@ -95,7 +95,7 @@ fn tenths(w: *std.Io.Writer, us: anytype) std.Io.Writer.Error!void {
 }
 
 /// What a cgroup has counted so far; null for a file that could not be read.
-pub const Counters = struct {
+const Counters = struct {
     cpu_us: ?u64 = null,
     io_read: ?u64 = null,
     io_write: ?u64 = null,

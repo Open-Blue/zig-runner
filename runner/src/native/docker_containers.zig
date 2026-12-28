@@ -39,7 +39,7 @@ const container_exec = @import("container_exec.zig");
 /// removed.
 pub const max_containers = 256;
 /// The most of a container's output kept: past it, what it writes is dropped, and said once.
-pub const max_log_bytes: u64 = 256 << 20;
+const max_log_bytes: u64 = 256 << 20;
 /// A request's body, a create's JSON: Docker's own are a few KB.
 pub const max_create_bytes = 1 << 20;
 
@@ -126,7 +126,7 @@ pub const Port = struct {
     container: u16,
     proto: Proto = .tcp,
 
-    pub const Proto = enum { tcp, udp, sctp };
+    const Proto = enum { tcp, udp, sctp };
 
     /// A container has the job's network, so a port published as itself needs nothing; one under
     /// another number needs the relay.
@@ -184,7 +184,7 @@ pub const Container = struct {
     binds_moved: bool = false,
     refs: u32 = 1,
 
-    pub fn shortId(c: *const Container) []const u8 {
+    fn shortId(c: *const Container) []const u8 {
         return c.id[0..12];
     }
 };
@@ -1241,7 +1241,7 @@ fn networking(a: Allocator, v: std.json.Value) !?Parsed {
 
 /// Whether a JSON value asks for nothing: `null`, `false`, `0`, `""`, or a list or object of only
 /// such values (as `RestartPolicy {"Name":"","MaximumRetryCount":0}` or `ConsoleSize [0,0]`).
-pub fn isZero(v: std.json.Value) bool {
+fn isZero(v: std.json.Value) bool {
     return switch (v) {
         .null => true,
         .bool => |b| !b,
@@ -1308,7 +1308,7 @@ fn notYet(a: Allocator, what: []const u8) !Parsed {
     return refuse(501, try std.fmt.allocPrint(a, "not supported by zig-runner yet: {s}", .{what}));
 }
 
-pub const ExecParsed = union(enum) {
+const ExecParsed = union(enum) {
     ok: container_exec.Request,
     refused: container_exec.Refusal,
 };

@@ -53,7 +53,7 @@ pub const Options = struct {
     help: bool = false,
 };
 
-pub const ArgError = error{ UnknownFlag, MissingFlagValue };
+const ArgError = error{ UnknownFlag, MissingFlagValue };
 
 /// The command's flags, `args` being what follows `token`. `--env-file` is read before (as the
 /// runner reads it, `main.readEnvFile`) and passed over here.
@@ -97,8 +97,6 @@ pub const Failure = struct {
     status: std.http.Status = .ok,
     message: []const u8 = "",
 };
-
-pub const MintError = error{ Refused, BadResponse, RateLimited } || Allocator.Error;
 
 /// A registration token for `cfg.scope` on GitHub, with `GH_TOKEN` or the App (`cfg.app_auth`).
 pub fn mintGithub(arena: Allocator, io: std.Io, cfg: *const Config, failure: *Failure) !Token {
@@ -157,13 +155,13 @@ fn parseToken(arena: Allocator, body: []const u8) error{ BadResponse, OutOfMemor
 
 /// The path under `/api/v1/` of `scope`'s runners: `user`, `admin`, `orgs/<name>` or
 /// `repos/<owner>/<name>`.
-pub fn scopePath(arena: Allocator, scope: []const u8) Allocator.Error![]const u8 {
+fn scopePath(arena: Allocator, scope: []const u8) Allocator.Error![]const u8 {
     if (std.mem.eql(u8, scope, "user") or std.mem.eql(u8, scope, "admin")) return scope;
     if (std.mem.startsWith(u8, scope, "org:")) return std.fmt.allocPrint(arena, "orgs/{s}", .{scope["org:".len..]});
     return std.fmt.allocPrint(arena, "repos/{s}", .{scope["repo:".len..]});
 }
 
-pub const WriteError = error{ NotSimple, Unchanged };
+const WriteError = error{ NotSimple, Unchanged };
 
 /// `text`, an env file's, with `name` set to `value` (a token: nothing to quote). Every line that
 /// assigns `name` is that assignment now, and with none it is added at the end; every other line
@@ -171,7 +169,7 @@ pub const WriteError = error{ NotSimple, Unchanged };
 /// is not closed on the line) is `error.NotSimple`: left for the operator to edit. The text is
 /// read back, as the runner reads it, to be sure: `name` must be `value` and every other setting
 /// what it was, else `error.Unchanged`.
-pub fn setInEnvFile(arena: Allocator, text: []const u8, name: []const u8, value: []const u8) (WriteError || Allocator.Error)![]const u8 {
+fn setInEnvFile(arena: Allocator, text: []const u8, name: []const u8, value: []const u8) (WriteError || Allocator.Error)![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var found = false;
     var lines = std.mem.splitScalar(u8, text, '\n');

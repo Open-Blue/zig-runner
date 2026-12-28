@@ -25,7 +25,7 @@ const Backend = @import("Backend.zig");
 const Allocator = std.mem.Allocator;
 
 /// Where the downloaded archive is in the step: its directory, bound read-only.
-pub const bind_at = "/tmp/zig-runner-source";
+const bind_at = "/tmp/zig-runner-source";
 const archive_name = "source.tar.gz";
 
 /// The most a repository's archive may be. GitHub's own limit on a tarball is not documented; this
@@ -70,7 +70,7 @@ const library_attempts = 2;
 
 /// GitHub's API for a server: `api.github.com` for github.com, `<server>/api/v3` for a GitHub
 /// Enterprise Server, `api.<host>` for GitHub's data-residency hosts (`*.ghe.com`).
-pub fn apiBase(arena: Allocator, server_url: []const u8) ![]const u8 {
+fn apiBase(arena: Allocator, server_url: []const u8) ![]const u8 {
     const server = std.mem.trimEnd(u8, server_url, "/");
     const uri = std.Uri.parse(server) catch return std.fmt.allocPrint(arena, "{s}/api/v3", .{server});
     var buf: [std.Io.net.HostName.max_len]u8 = undefined;
@@ -444,7 +444,7 @@ fn writeAll(file: std.Io.File, bytes: []const u8) !void {
 /// The commit GitHub (and `git archive`) record in the archive's pax global header, `comment=<sha>`:
 /// the tar's first entry, read from the first 1 KiB of the decompressed stream. Null when there is
 /// none or it is not a 40-digit hex string. Nothing else in the archive is read here.
-pub fn commitOf(arena: Allocator, io: std.Io, path: []const u8) !?[]const u8 {
+fn commitOf(arena: Allocator, io: std.Io, path: []const u8) !?[]const u8 {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     var rbuf: [4096]u8 = undefined;

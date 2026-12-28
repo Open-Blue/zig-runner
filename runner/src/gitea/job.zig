@@ -630,7 +630,7 @@ const TemplateError = error{ Unclosed, EmptyExpression, OutOfMemory };
 /// `text` as GitHub's `TemplateReader` reads a string: a literal when it holds no `${{`; the
 /// expression itself when it is one `${{ }}` and nothing else; otherwise `format('<text>', e0, e1)`
 /// with the text between the expressions, its quotes and braces doubled, as the format string.
-pub fn templateOf(arena: Allocator, text: []const u8) TemplateError!Template {
+fn templateOf(arena: Allocator, text: []const u8) TemplateError!Template {
     if (std.mem.indexOf(u8, text, "${{") == null) return .{ .lit = text };
     const Segment = struct { before: []const u8, body: []const u8 };
     var segments: std.ArrayList(Segment) = .empty;
@@ -739,7 +739,7 @@ fn callerEvent(call: Value) ?[]const u8 {
 }
 
 /// Where a job's runtime token came from.
-pub const RuntimeTokenSource = enum {
+const RuntimeTokenSource = enum {
     /// The context's `forgejo_runtime_token`: Forgejo's own key, which stays when it drops the other.
     forgejo_key,
     /// The context's `gitea_runtime_token`.
@@ -787,7 +787,7 @@ fn runtimeTokenOf(t: task_mod.Task) struct { token: []const u8, source: RuntimeT
 /// `forgejo_actions_id_token_request_url` and `_token`. Forgejo (15 and later) sends both for a job
 /// with `enable-openid-connect: true`, but never for a fork's pull request; without them a step
 /// gets neither (forgejo-runner sets both empty).
-pub fn idTokenOf(context: Value) struct { url: []const u8, token: []const u8 } {
+fn idTokenOf(context: Value) struct { url: []const u8, token: []const u8 } {
     const url = contextString(context, "forgejo_actions_id_token_request_url");
     const token = contextString(context, "forgejo_actions_id_token_request_token");
     if (url.len == 0 or token.len == 0) return .{ .url = "", .token = "" };

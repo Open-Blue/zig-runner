@@ -205,7 +205,7 @@ pub const Subnet = struct {
 /// there) its second. Link-local, so it shadows nothing a job reaches (the jobs' rules block the
 /// range beyond the host); it never leaves the job's namespace, where the services' traffic out
 /// is masqueraded as the job's (`nft.servicesRules`).
-pub const services_subnet: Subnet = .{ .base = .{ 169, 254, 42, 0 }, .prefix = 24 };
+const services_subnet: Subnet = .{ .base = .{ 169, 254, 42, 0 }, .prefix = 24 };
 /// A job's services beyond this have no address in `services_subnet`.
 pub const max_services = 64;
 /// The job's end of a service's veth pair: `zs<n>` (`serviceLink`).
@@ -224,7 +224,7 @@ pub fn serviceGateway(n: u32) [4]u8 {
     return Subnet.bytes(services_subnet.int() + 4 * n + 1);
 }
 
-pub fn serviceLink(buf: *[16]u8, n: u32) []const u8 {
+fn serviceLink(buf: *[16]u8, n: u32) []const u8 {
     // `zs` and a u32 fit: the empty name, which no link has, is never returned.
     return std.fmt.bufPrint(buf, service_link_prefix ++ "{d}", .{n}) catch buf[0..0];
 }
@@ -686,7 +686,7 @@ pub const Socket = struct {
 
     /// Inside a job's namespace: `lo` and `eth0` up, `lo` with `lo_ipv6` too, `eth0` with slot
     /// `n`'s address, and the default route through the bridge.
-    pub fn configureJob(s: *Socket, subnet: Subnet, slot: u32) !void {
+    fn configureJob(s: *Socket, subnet: Subnet, slot: u32) !void {
         const lo = s.index("lo") orelse return error.NoLoopback;
         try s.up(lo);
         try s.addLoopbackIpv6(lo);
@@ -1057,7 +1057,7 @@ pub const legacy_tables_why = "this host has iptables-legacy tables (" ++ ip_tab
 /// changing nothing: `natRules` warns of it and then acts, and `zig-runner --check` reports it
 /// (`check.zig`). `ip_forward` is `ip_forward_path`'s text, `ip_tables_names` the legacy tables'
 /// list (`ip_tables_names_path`, empty where the kernel has none).
-pub const ForwardFindings = struct {
+const ForwardFindings = struct {
     /// IPv4 forwarding is off: `natRules` turns it on, host-wide, and it stays on.
     forwarding_off: bool,
     /// `policy_accepts_why`.
@@ -1204,7 +1204,7 @@ fn fromRouteHex(v: u32) u32 {
 /// uplink. Read again for each job, so a host whose resolver changes while the runner runs
 /// (Tailscale coming up) gives the next job the new one, and the rules follow
 /// (`Backend.natRulesFor`).
-pub const Resolver = struct {
+const Resolver = struct {
     /// The job's /etc/resolv.conf.
     conf: []const u8,
     /// Its nameservers: IPv4, none on the loopback or in the jobs' subnet, at most `max_nameservers`.
@@ -1229,7 +1229,7 @@ const retry_attempts = 5;
 
 /// What Docker and BuildKit fall back to when the host names no nameserver a container can
 /// reach.
-pub const fallback_nameservers = [_][4]u8{ .{ 8, 8, 8, 8 }, .{ 8, 8, 4, 4 } };
+const fallback_nameservers = [_][4]u8{ .{ 8, 8, 8, 8 }, .{ 8, 8, 4, 4 } };
 
 /// The job's resolver from the first of `paths` that names a nameserver it can reach, else the
 /// first readable one's search domains and options with the public fallback.
@@ -1250,7 +1250,7 @@ pub fn jobResolver(arena: Allocator, io: std.Io, paths: []const []const u8, subn
 
 /// A host's resolv.conf for a job's network (`Resolver`): every line kept but the nameservers a
 /// job cannot reach, and those past `max_nameservers`.
-pub fn filterResolvConf(arena: Allocator, text: []const u8, subnet: Subnet, source: []const u8) !Resolver {
+fn filterResolvConf(arena: Allocator, text: []const u8, subnet: Subnet, source: []const u8) !Resolver {
     var out: std.ArrayList(u8) = .empty;
     var kept: std.ArrayList([4]u8) = .empty;
     var has_timeout = false;

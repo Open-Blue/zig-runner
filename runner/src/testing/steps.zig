@@ -241,7 +241,7 @@ pub const FakeExec = struct {
 };
 
 /// What a job run on a `FakeExec` gave (`runFaked`): its result, and its log as text.
-pub const Faked = struct { res: Result, text: []const u8 };
+const Faked = struct { res: Result, text: []const u8 };
 
 /// Runs `job` on the native backend with `fake` answering its execs: in `tmp`, a rootfs of
 /// directories only (the base needs nothing from it) and the job's store. `opts` as given, with

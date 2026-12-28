@@ -113,7 +113,7 @@ pub const Options = struct {
 };
 
 /// What a job's `memory.swap.max` is (`Options.swapMax`).
-pub const SwapMax = union(enum) {
+const SwapMax = union(enum) {
     none,
     bytes: u64,
     unlimited,
@@ -128,7 +128,7 @@ pub const SwapMax = union(enum) {
     }
 };
 
-pub const AddHost = struct { name: []const u8, ip: []const u8 };
+const AddHost = struct { name: []const u8, ip: []const u8 };
 
 /// One `--tmpfs path[:options]`, the options Docker takes that stay within the sandbox.
 pub const Tmpfs = struct {
@@ -149,7 +149,7 @@ pub const Error = error{ Refused, OutOfMemory };
 /// for it alone is (`--env`, `--user`, `--workdir`, `--entrypoint`, `--hostname`, `--shm-size`,
 /// `--tmpfs` and the health checks, `services.zig`); what would be the job's (`--add-host`, the
 /// job's hosts file; the resource limits, of the cgroup its services share) is refused.
-pub const Subject = union(enum) {
+const Subject = union(enum) {
     job_container,
     /// The service's name in `services:`.
     service: []const u8,
@@ -393,7 +393,7 @@ const max_cpu_quota: u64 = (1 << 44) - 1;
 const min_pids_limit: i64 = 16;
 /// The period Docker gives `--cpus` (moby `daemon/daemon_unix.go`, `getCPUResources`: `period :=
 /// uint64(100 * time.Millisecond / time.Microsecond)`; `quota := NanoCPUs * period / 1e9`) and the kernel's default for a quota alone.
-pub const default_cpu_period: u32 = 100_000;
+const default_cpu_period: u32 = 100_000;
 
 /// What the job's `cpu.max` is: `quota` microseconds of CPU time per `period`.
 pub const CpuMax = struct { quota: u64, period: u32 };
@@ -774,7 +774,7 @@ pub fn tmpfsHides(path: []const u8) ?[]const u8 {
 /// The one rule for a job with no cgroup of its own (`RUNNER_NATIVE_CGROUP=none`), where a tmpfs
 /// is charged to nobody: every `--tmpfs` has a `size=`, and the sizes and `--shm-size` add up to
 /// at most `unaccounted_limit`. Why the options are refused, or null.
-pub const unaccounted_limit: u64 = 1 << 30;
+const unaccounted_limit: u64 = 1 << 30;
 pub fn withoutCgroup(o: Options) ?[]const u8 {
     var total: u64 = o.shm_size orelse 0;
     for (o.tmpfs) |t| {
@@ -797,14 +797,14 @@ pub fn withoutCgroup(o: Options) ?[]const u8 {
 /// allows the directory, and failed then). Refused, with why: an anonymous
 /// read-only volume (that would need a mount of its own), and a target that is not a plain
 /// directory of the container.
-pub fn parseVolume(arena: Allocator, raw: []const u8, why: *[]const u8) Error!Volume {
+fn parseVolume(arena: Allocator, raw: []const u8, why: *[]const u8) Error!Volume {
     return parseVolumeWith(arena, raw, why, false);
 }
 
 /// `parseVolume`; with `socket_ok` a target at the runner's `/var/run/docker.sock` is read, not
 /// refused: the job has the option for a Docker API of its own on, and gives up the API where
 /// its own volume is (`Backend.dropDockerApi`) instead of going to another backend.
-pub fn parseVolumeWith(arena: Allocator, raw: []const u8, why: *[]const u8, socket_ok: bool) Error!Volume {
+fn parseVolumeWith(arena: Allocator, raw: []const u8, why: *[]const u8, socket_ok: bool) Error!Volume {
     return volumeIn(arena, raw, why, socket_ok) catch |e| {
         if (e == error.Refused) why.* = try std.fmt.allocPrint(arena, "a job container's {s}", .{why.*});
         return e;

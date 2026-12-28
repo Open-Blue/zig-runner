@@ -47,7 +47,7 @@ const Allocator = std.mem.Allocator;
 /// versions; snapshot.ubuntu.com serves amd64 only (not ubuntu-ports, which arm64 installs from).
 /// The pre-warm logs a fingerprint of what got installed (`package_fingerprint_script`), so a
 /// seed is identifiable.
-pub const provision_packages = [_][]const u8{
+const provision_packages = [_][]const u8{
     "git",            "git-lfs",     "ca-certificates", "curl",              "wget",
     "xz-utils",       "bzip2",       "zstd",            "zip",               "unzip",
     "jq",             "sudo",        "gnupg",           "openssh-client",    "rsync",
@@ -798,7 +798,7 @@ const rust_tools = [_][]const u8{ "cargo", "rust", "rustup", "rustc" };
 /// it, so a miss there failed the job (v0.22.0: a script file that installs into it, such as
 /// zig-runner's install-zig.sh, names it nowhere in the workflow). A step's key holds its mounts,
 /// so a job's keys change only when its mounts do.
-pub fn cachesUsed(job: job_mod.Job) [package_cache_dirs.len]bool {
+fn cachesUsed(job: job_mod.Job) [package_cache_dirs.len]bool {
     var used: [package_cache_dirs.len]bool = @splat(false);
     for (job.steps) |st| for (package_cache_dirs, &used) |d, *u| switch (st.action) {
         .script => |s| switch (s.script) {

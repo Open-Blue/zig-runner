@@ -218,7 +218,7 @@ pub fn secure(arena: Allocator, io: std.Io, root: []const u8, how: Prepare) !?[]
 /// it). Checked along the path as given and along the path it resolves to, so a symlink on the
 /// way is safe only where it cannot be changed and points somewhere that cannot either. Null
 /// when none.
-pub fn unsafeParents(arena: Allocator, io: std.Io, root: []const u8, owner: u32) !?[]const u8 {
+fn unsafeParents(arena: Allocator, io: std.Io, root: []const u8, owner: u32) !?[]const u8 {
     const real = try std.Io.Dir.cwd().realPathFileAlloc(io, root, arena);
     for ([_][]const u8{ root, real }) |path|
         if (try unsafeFrom(arena, std.fs.path.dirname(path), root, owner)) |why| return why;
@@ -485,7 +485,7 @@ fn recordFault(kind: Kind, rec: Record) ?anyerror {
 /// is why a layer whose data had not reached the disk can be told from one that had: a pending
 /// layer (`Meta.pending`) of another boot is one a crash may have emptied.
 const boot_id_len = 36;
-pub const BootId = [boot_id_len]u8;
+const BootId = [boot_id_len]u8;
 const pending_line = "pending ";
 
 /// What a pending layer's page cache belongs to: the boot, and the mount of the store's filesystem
@@ -1464,7 +1464,7 @@ fn mountOf(fd: linux.fd_t) ?u64 {
 /// The jobs' end settles of this process that share one `syncfs` (`settleEnd`), and the settle
 /// descriptor it goes through: opened before any job's own (`syncCursor`), on the store's
 /// filesystem, kept for the process. Under `mu`, but `syncs` and the test hooks.
-pub const end_batch = struct {
+const end_batch = struct {
     var mu: std.Io.Mutex = .init;
     var done: std.Io.Condition = .init;
     var fd: ?linux.fd_t = null;
@@ -1473,7 +1473,7 @@ pub const end_batch = struct {
     var opened_ns: u64 = 0;
     /// When the latest `syncfs` through `fd` that failed had returned, 0 for none: a job whose
     /// descriptor took the error state before it is one that error may concern.
-    pub var failed_ns: u64 = 0;
+    var failed_ns: u64 = 0;
     /// The jobs waiting for the next `syncfs`; whether a job leads one (gathering or syncing).
     var waiting: [max]*Ticket = undefined;
     var n_waiting: usize = 0;
@@ -1482,7 +1482,7 @@ pub const end_batch = struct {
     pub var ending: u32 = 0;
     /// Tests: the `syncfs` calls of batches, and an error to give in place of the next ones'.
     pub var syncs: std.atomic.Value(u32) = .init(0);
-    pub var test_errno: ?linux.E = null;
+    var test_errno: ?linux.E = null;
 
     /// The most jobs one batch serves; one more settles on its own.
     const max = 64;
@@ -2215,7 +2215,7 @@ pub fn treeBytes(arena: Allocator, io: std.Io, p: []const u8) !u64 {
     return (try treeSize(arena, io, p)).bytes;
 }
 
-pub const TreeSize = struct {
+const TreeSize = struct {
     /// Each inode counted once.
     bytes: u64 = 0,
     /// Each name: a hard link's every name, as a walk of the tree meets them.
@@ -2223,7 +2223,7 @@ pub const TreeSize = struct {
 };
 
 /// `treeBytes`, and the tree's entries with them, in the one walk.
-pub fn treeSize(arena: Allocator, io: std.Io, p: []const u8) !TreeSize {
+fn treeSize(arena: Allocator, io: std.Io, p: []const u8) !TreeSize {
     const root = try openRoot(arena, p);
     defer _ = linux.close(root);
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;

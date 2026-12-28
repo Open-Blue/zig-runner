@@ -711,7 +711,7 @@ fn jobConclusion(result: job_steps.Result) runservice.Conclusion {
 /// cycle's arena so the collector can be pointed at it here, where it cannot be forgotten: the
 /// first extraction of handleJob dropped that one line, and only an unused-parameter error caught
 /// it.
-pub const JobSpool = struct {
+const JobSpool = struct {
     spool: sink.Spool,
     dir: std.Io.Dir,
     /// The file's name in `dir`.
@@ -1329,7 +1329,7 @@ const Renewer = struct {
     cancel: *job_steps.Cancel,
     stop: std.atomic.Value(bool) = .init(false),
 
-    pub const interval_secs = 60;
+    const interval_secs = 60;
 
     fn run(r: *Renewer) void {
         var reported = false;

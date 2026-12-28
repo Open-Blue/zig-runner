@@ -42,7 +42,7 @@ pub const Failure = struct {
 pub const Flavor = enum { gitea, forgejo };
 
 /// The header a Forgejo fetch's request key goes in (`Client.fetchTask`).
-pub const request_key_header = "x-runner-request-key";
+const request_key_header = "x-runner-request-key";
 
 pub const Client = struct {
     flavor: Flavor = .gitea,
@@ -480,7 +480,7 @@ pub const StepState = struct {
 
 /// `TaskState`: `steps` are the workflow file's, by index (both instances), `reported_steps` the
 /// steps as the runner ran them, in display order (Gitea only).
-pub const TaskState = struct {
+const TaskState = struct {
     id: i64,
     result: Result = .unspecified,
     started_ms: i64 = 0,
@@ -496,7 +496,7 @@ pub const TaskReport = struct {
 };
 
 /// What `updateTask` is answered.
-pub const Updated = struct {
+const Updated = struct {
     /// Not `unspecified` when the instance has ended the task itself, a cancel.
     result: Result,
     sent_outputs: []const []const u8,
@@ -534,7 +534,7 @@ fn writeStep(w: *std.Io.Writer, st: StepState, reported: bool) !void {
     try w.writeByte('}');
 }
 
-pub const RegisterRequest = struct {
+const RegisterRequest = struct {
     name: []const u8,
     token: []const u8,
     version: []const u8,
@@ -543,7 +543,7 @@ pub const RegisterRequest = struct {
     capabilities: []const []const u8 = &.{},
 };
 
-pub const DeclareRequest = struct {
+const DeclareRequest = struct {
     version: []const u8,
     labels: []const []const u8,
     capabilities: []const []const u8 = &.{},

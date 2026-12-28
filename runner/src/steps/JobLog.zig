@@ -771,7 +771,7 @@ pub const Marker = union(enum) {
 };
 
 /// What `scan` finds in a line: the output before the marker, the marker and its `mark`.
-pub const Scan = struct {
+const Scan = struct {
     /// Step output that preceded the marker on the same line (output without a trailing newline).
     before: []const u8,
     marker: Marker,
@@ -806,7 +806,7 @@ pub fn scan(line: []const u8) ?Scan {
 }
 
 /// A piece of an exec's output: its span (the exec), its stream and its text (`SpanDemux`).
-pub const LogRecord = struct {
+const LogRecord = struct {
     /// The span's id ("" when the record has none).
     span: []const u8,
     /// 1 stdout, 2 stderr, 0 unknown.
@@ -837,7 +837,7 @@ pub const SpanDemux = struct {
         partial: std.ArrayList(u8) = .empty,
     };
 
-    pub const max_line_bytes = 1024 * 1024;
+    const max_line_bytes = 1024 * 1024;
 
     pub fn onRecord(ptr: *anyopaque, rec: LogRecord) void {
         const d: *SpanDemux = @ptrCast(@alignCast(ptr));

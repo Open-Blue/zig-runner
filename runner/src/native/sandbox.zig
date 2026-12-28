@@ -747,7 +747,7 @@ pub fn openIn(
 }
 
 /// What `readIn` finds.
-pub const LayerFile = union(enum) { text: []const u8, missing, whiteout };
+const LayerFile = union(enum) { text: []const u8, missing, whiteout };
 
 /// The contents of `path` in a layer, read by the runner: resolved inside the layer and through no
 /// symlink. `missing` when it is not a regular file there; `whiteout` when the layer deletes it (an
@@ -2189,7 +2189,7 @@ fn bindHostIn(arena: Allocator, root: linux.fd_t, bd: Spec.Bind, userns: ?linux.
 
 /// The host directory `host` (canonical), opened from `/` with no symlink followed: a link put
 /// anywhere in its path since it was checked fails the open (ELOOP).
-pub fn openHostPath(arena: Allocator, host: []const u8) union(enum) { fd: linux.fd_t, err: linux.E } {
+fn openHostPath(arena: Allocator, host: []const u8) union(enum) { fd: linux.fd_t, err: linux.E } {
     std.debug.assert(host.len > 1 and host[0] == '/');
     const slash_rc = linux.open("/", .{ .ACCMODE = .RDONLY, .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
     if (linux.errno(slash_rc) != .SUCCESS) return .{ .err = linux.errno(slash_rc) };
@@ -3599,7 +3599,7 @@ pub fn installSeccomp() void {
 }
 
 /// Docker's default `/dev/shm`, which `--shm-size` replaces.
-pub const default_shm_size: u64 = 64 << 20;
+const default_shm_size: u64 = 64 << 20;
 
 /// `/dev/shm`'s size for the step: `--shm-size` of the job container's options, for its own steps.
 fn shmSize(spec: Spec) u64 {
@@ -3977,7 +3977,7 @@ fn writeProc(path: [*:0]const u8, text: []const u8) void {
 }
 
 /// The env, with HOME from the image's /etc/passwd when it has none, as runc sets it.
-pub fn withHome(arena: Allocator, root: linux.fd_t, spec: Spec) []const []const u8 {
+fn withHome(arena: Allocator, root: linux.fd_t, spec: Spec) []const []const u8 {
     for (spec.env) |e| if (std.mem.startsWith(u8, e, "HOME=")) return spec.env;
     const home = passwdHome(arena, root, spec.uid) orelse "/";
     const extra = std.fmt.allocPrint(arena, "HOME={s}", .{home}) catch oom();

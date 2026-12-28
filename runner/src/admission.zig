@@ -91,15 +91,15 @@ pub const Limits = struct {
 /// run short, so the next run reserves half as much again (Borg raises a reservation at once, and
 /// HTCondor retries a killed job with a larger request). Capped at the job's `memory.max` and the
 /// machine's memory (`Admission.oomRaise`).
-pub const oom_raise_num = 3;
-pub const oom_raise_den = 2;
+const oom_raise_num = 3;
+const oom_raise_den = 2;
 
 /// After a job is killed for memory, no big job starts beside others for this long
 /// (`Admission.cooldownHold`): the kill frees memory at once, but the neighbours that ran when it
 /// happened are still growing, and the ones started in the same minutes are not in `MemAvailable`
 /// yet. oomd waits 15 s after an action; this is twice that, as a gate looks only every few
 /// seconds (`Admission.recheck`). Not a setting.
-pub const oom_cooldown_ms = 30 * std.time.ms_per_s;
+const oom_cooldown_ms = 30 * std.time.ms_per_s;
 
 /// The `memory.high` of a native job that reserves `est_mb` (learned, or `native_per_job_mb`):
 /// twice the estimate, since a job varies with what it is given (a cache missed, a larger change),
@@ -110,7 +110,7 @@ pub const oom_cooldown_ms = 30 * std.time.ms_per_s;
 /// `memory.max`'s (`RUNNER_NATIVE_MEMORY_MAX_MB`) to do. A job not learned yet gets 1 GB. This is
 /// where a job starts: `Admission.growHigh` raises it while the host has memory to spare. It takes
 /// swap to work at all: with none it stops a job dead, and it is not set (`Gate.noHigh`).
-pub fn nativeHighMb(est_mb: u32) u32 {
+fn nativeHighMb(est_mb: u32) u32 {
     return est_mb *| 2 +| high_headroom_mb;
 }
 
@@ -123,11 +123,11 @@ const tiny_share = 16;
 
 /// How much a native job's `memory.high` grows at a time (`Admission.growHigh`), and how close to
 /// it its working set comes first.
-pub const high_step_mb = 256;
-pub const high_grow_margin_mb = 256;
+const high_step_mb = 256;
+const high_grow_margin_mb = 256;
 
 /// Where the signals are read; tests point these at fixtures.
-pub const Paths = struct {
+const Paths = struct {
     meminfo: []const u8 = "/proc/meminfo",
     pressure: []const u8 = "/proc/pressure/memory",
     /// Read for the health line only (`Admission.heartbeat`), never by the gate.
@@ -144,20 +144,20 @@ pub const Paths = struct {
 
 /// How long a job's memory takes to show in `MemAvailable`: `zig build test` reached the Dagger
 /// engine's cap about 90 s after four started at once on razorbill.
-pub const ramp_ms = 120 * std.time.ms_per_s;
+const ramp_ms = 120 * std.time.ms_per_s;
 
 /// Once held, a runner resumes only with this much more memory than it needed to be let through,
 /// and with pressure and swap growth under half their limits, so that a machine sitting at a
 /// threshold does not hold and resume runners on alternate checks.
-pub const resume_margin_mb = 256;
+const resume_margin_mb = 256;
 
 /// A job whose name ran no longer than this in each of its last `Learned.kept` runs is expected to
 /// finish soon: it may start beside a job waiting for room, if it fits without it (#415).
-pub const short_run_ms = 60 * std.time.ms_per_s;
+const short_run_ms = 60 * std.time.ms_per_s;
 
 /// A job that went ahead of the one waiting for room and has run this long was not as short as it
 /// was learned: no more go ahead on the strength of a learned run time while it runs.
-pub const overdue_ms = 2 * short_run_ms;
+const overdue_ms = 2 * short_run_ms;
 
 /// The pool's shared view of memory: one per process, used by every runner's `Gate`.
 pub const Admission = struct {
@@ -227,7 +227,7 @@ pub const Admission = struct {
 
     /// Where the jobs' shared total is read (`totalRoomMb`), and the total the runner writes on that
     /// parent, which counts until it is there (the parent is made at the first job).
-    pub const Total = struct {
+    const Total = struct {
         dir_buf: [256]u8 = @splat(0),
         dir_len: usize = 0,
         cap_mb: ?u64 = null,
@@ -326,7 +326,7 @@ pub const Admission = struct {
         name_buf: [name_max]u8 = @splat(0),
         name_len: u8 = 0,
 
-        pub const name_max = 20;
+        const name_max = 20;
 
         fn cgroup(s: *const Slot) ?[]const u8 {
             return if (s.cgroup_len > 0) s.cgroup_buf[0..s.cgroup_len] else null;
@@ -769,7 +769,7 @@ pub const Admission = struct {
     }
 
     /// A job a scale-set listener is offered, before it is acquired (#231).
-    pub const Offered = struct {
+    const Offered = struct {
         /// `JobAvailable`'s `runnerRequestId`, which the runner given the job finds it by
         /// (`Gate.take`). Never 0.
         request_id: u64,
@@ -790,7 +790,7 @@ pub const Admission = struct {
     };
 
     /// How an offered job fares at the gate (`offer`).
-    pub const Offer = union(enum) {
+    const Offer = union(enum) {
         /// It fits: it reserves this much from now, under its request id.
         admitted: u32,
         /// No room for it now: it is not acquired, and stays in GitHub's queue.
@@ -1486,7 +1486,7 @@ pub const Gate = struct {
 
     /// Memory one layer download in flight takes: the write buffer (1 MiB), zr-net's body queue (1 MiB,
     /// up to 1.5 MiB with a read landing: call.rs's queue test) and the connection's buffers.
-    pub const fetch_mb = 4;
+    const fetch_mb = 4;
 
     /// How many layers of an image the job downloads at once, chosen when the pull starts: as many as
     /// there are layers still to fetch and cores left by the pool's other running jobs (each counted
@@ -1513,7 +1513,7 @@ pub const Gate = struct {
     }
 
     /// How a named job fares at the gate (`Gate.start`).
-    pub const Start = union(enum) {
+    const Start = union(enum) {
         /// It may run: it reserves its estimate from now, for `ramp_ms` or until it ends (of the
         /// jobs' shared total for longer: `Admission.growMb`).
         started,
@@ -1691,7 +1691,7 @@ pub const Gate = struct {
     /// every pause that ended, and the one under way. A step's and the job's timeouts are
     /// extended by what this gained while they ran, so a pause never eats a `timeout-minutes`.
     /// Pauses do not overlap (a slot is paused or not), so none is counted twice.
-    pub fn pausedMs(g: *Gate) i64 {
+    fn pausedMs(g: *Gate) i64 {
         const a = g.pool;
         a.mu.lockUncancelable(a.io);
         defer a.mu.unlock(a.io);
@@ -1951,9 +1951,9 @@ pub const Learned = struct {
     /// without it the estimate fell in one step, from the heaviest of the last five runs to the
     /// next, the run after a rare heavy one left them. By 1/8 a run, the estimate halves in
     /// about five runs; counted in runs, not hours, as a job that runs rarely is also seen rarely.
-    pub const decay_den = 8;
+    const decay_den = 8;
     /// The longest run kept: 12 days, so that it fits the table's u32 and the file.
-    pub const max_run_ms = 1 << 30;
+    const max_run_ms = 1 << 30;
 
     const Entry = struct {
         key: u64,
@@ -2064,7 +2064,7 @@ pub const Learned = struct {
 // ---- What jobs took, kept between runs (#407) ----
 
 /// Where the learned estimates are kept between runs.
-pub const Persist = struct {
+const Persist = struct {
     /// The file; its temp file is `path` + ".tmp".
     path: []const u8,
     identity: Identity,
@@ -2076,13 +2076,13 @@ pub const Persist = struct {
 
     /// At most this often a change is written; a later one waits for the next look, and the pool's
     /// end writes what is left (`Admission.flush`).
-    pub const min_interval_ms = 10 * std.time.ms_per_s;
+    const min_interval_ms = 10 * std.time.ms_per_s;
 };
 
 /// What the estimates were measured on: a machine's memory accounting differs from another's, so a
 /// file written elsewhere is wrong here (#407). So is one the Dagger backend wrote (`backend
 /// dagger`), whose engine read a job as something else.
-pub const Identity = struct {
+const Identity = struct {
     machine_buf: [64]u8 = undefined,
     machine_len: usize = 0,
     /// `MemTotal`, in MB; 0 when unknown.
@@ -2127,7 +2127,7 @@ pub const Identity = struct {
 };
 
 /// What `Admission.restore` found.
-pub const Restore = union(enum) {
+const Restore = union(enum) {
     /// No file: a first start.
     absent,
     /// The estimates read.
@@ -2262,7 +2262,7 @@ fn parseRuns(words: *std.mem.TokenIterator(u8, .scalar), tag: []const u8, runs: 
 
 /// Writes `data` to `path` so that a reader finds the old file or the whole new one: to a temp file
 /// beside it, synced, renamed over it, and the directory synced for the rename.
-pub fn writeFileAtomic(io: std.Io, path: []const u8, data: []const u8) !void {
+fn writeFileAtomic(io: std.Io, path: []const u8, data: []const u8) !void {
     const linux = std.os.linux;
     const cwd = std.Io.Dir.cwd();
     var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -2299,7 +2299,7 @@ const file_max_bytes = 48 * 1024;
 // ---- A reservation that can never fit (#406) ----
 
 /// A setting whose one job could never start on this machine.
-pub const Misfit = struct {
+const Misfit = struct {
     /// One job's reservation and the setting it comes from.
     setting: []const u8,
     setting_mb: u32,
@@ -2375,7 +2375,7 @@ pub fn jobKeyIn(trusted: bool, repository: []const u8, workflow_ref: []const u8,
 }
 
 /// What may start without showing in memory yet: how many jobs, and what they reserve together.
-pub const Reservation = struct {
+const Reservation = struct {
     jobs: u32,
     mb: u64 = 0,
     /// What the jobs past their ramp are still expected to take (`Admission.growMb`): counted
@@ -2444,7 +2444,7 @@ const Gb = struct {
 };
 
 /// What the decision reads; null is "no signal".
-pub const Signals = struct {
+const Signals = struct {
     available_mb: ?u64 = null,
     /// PSI `some avg10`, in hundredths of a percent.
     pressure: ?u32 = null,
@@ -2495,7 +2495,7 @@ pub fn decide(limits: Limits, s: Signals, reserved: Reservation, holding: bool) 
 /// Swap growth as a rate over at least `window_ms`. Runners check at irregular times (before each
 /// poll, about every 50 s, and every `Admission.recheck` while held), so the rate is measured
 /// against a baseline at least that old, and kept between measurements.
-pub const SwapGrowth = struct {
+const SwapGrowth = struct {
     base: ?struct { used_mb: u64, at_ms: i64 } = null,
     rate: ?u64 = null,
 
@@ -2561,14 +2561,14 @@ pub fn read(io: std.Io, paths: Paths) Sample {
 /// (`Gate.native`); this was first written for a container engine's cgroup, whose numbers the
 /// examples above are. Null unless usage is readable.
 /// What the jobs' shared total leaves, and that total, in MB (#906).
-pub const TotalRoom = struct { room_mb: u64, total_mb: u64 };
+const TotalRoom = struct { room_mb: u64, total_mb: u64 };
 
 /// The room under the jobs' parent `dir`: its `memory.max` (or `cap_mb`, the total the runner writes
 /// there, while the parent is not made yet or still says `max`) less its working set
 /// (`workingSetMb`), and less still where a cgroup above it, under `root`, has a lower limit for
 /// what it holds (a container's, or a slice's that holds other runners too). Null with no limit
 /// anywhere.
-pub fn totalRoomMb(io: std.Io, root: []const u8, dir: []const u8, cap_mb: ?u64) ?TotalRoom {
+fn totalRoomMb(io: std.Io, root: []const u8, dir: []const u8, cap_mb: ?u64) ?TotalRoom {
     var best: ?TotalRoom = null;
     const own_mb: ?u64 = if (readBytes(io, dir, "memory.max")) |b| b >> 20 else cap_mb;
     if (own_mb) |limit| best = .{ .room_mb = limit -| (workingSetMb(io, dir) orelse 0), .total_mb = limit };
@@ -2627,7 +2627,7 @@ pub fn parseStat(text: []const u8, key: []const u8) ?u64 {
 }
 
 /// The cgroup v2 path in /proc/<pid>/cgroup ("0::/system.slice/docker-<id>.scope").
-pub fn parseProcCgroup(text: []const u8) ?[]const u8 {
+fn parseProcCgroup(text: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, "0::/")) return line["0::".len..];
@@ -2706,7 +2706,7 @@ fn hundredths(s: []const u8) ?u32 {
 // ---- A memory budget shared by the pools of one machine ----
 
 /// What the other pools of the machine have reserved and not yet used (`Budget.peers`).
-pub const Peers = struct { jobs: u32 = 0, mb: u64 = 0 };
+const Peers = struct { jobs: u32 = 0, mb: u64 = 0 };
 
 /// The record the pools of one machine keep of what each has reserved for jobs that do not show
 /// in `MemAvailable` yet. Each pool's gate counts only its own reservations (`Admission.reserved`),
@@ -2753,7 +2753,7 @@ pub const Budget = struct {
     const max_expiry_ms = 2 * ramp_ms;
 
     /// One of this pool's reservations: a job started and still ramping up.
-    pub const Mine = struct { slot: u32, mb: u64, expiry_ms: i64 };
+    const Mine = struct { slot: u32, mb: u64, expiry_ms: i64 };
 
     /// A budget for this process in the pool `pool`; null when its start time cannot be read, and
     /// the pools then do not share one.
@@ -2920,7 +2920,7 @@ const health_wrap = 160;
 
 /// Whether the health line is due: the setting is on, a job runs or waits, and `interval_ms` have
 /// passed since the last (or none was said yet).
-pub fn healthDue(interval_ms: u32, last_ms: ?i64, now_ms: i64, active: bool) bool {
+fn healthDue(interval_ms: u32, last_ms: ?i64, now_ms: i64, active: bool) bool {
     if (interval_ms == 0 or !active) return false;
     const last = last_ms orelse return true;
     return now_ms - last >= interval_ms;
@@ -2928,7 +2928,7 @@ pub fn healthDue(interval_ms: u32, last_ms: ?i64, now_ms: i64, active: bool) boo
 
 /// Whether the idle `health: proc` line is due: the setting is on and `interval_ms` have passed
 /// since the last health line of any kind (or none was said yet).
-pub fn idleHealthDue(interval_ms: u32, last_ms: ?i64, now_ms: i64) bool {
+fn idleHealthDue(interval_ms: u32, last_ms: ?i64, now_ms: i64) bool {
     if (interval_ms == 0) return false;
     const last = last_ms orelse return true;
     return now_ms - last >= interval_ms;
@@ -2936,7 +2936,7 @@ pub fn idleHealthDue(interval_ms: u32, last_ms: ?i64, now_ms: i64) bool {
 
 /// What the machine and the gate look like, for one health line. A field that could not be read
 /// (another OS, a kernel without PSI) is null and prints as "?". PSI in hundredths of a percent.
-pub const HealthSnapshot = struct {
+const HealthSnapshot = struct {
     available_mb: ?u64 = null,
     swap_free_mb: ?u64 = null,
     mem_some: ?u32 = null,
@@ -2952,7 +2952,7 @@ pub const HealthSnapshot = struct {
 };
 
 /// A job running, for the health line.
-pub const HealthJob = struct {
+const HealthJob = struct {
     name_buf: [Admission.Slot.name_max]u8 = @splat(0),
     name_len: u8 = 0,
     elapsed_ms: i64,
@@ -2975,7 +2975,7 @@ fn copyPrintable(dest: []u8, name: []const u8) usize {
 
 /// The machine's files for a health line: memory, swap, pressure and load. The gate's parsers on
 /// the gate's paths, read into buffers on the stack.
-pub fn readHealth(io: std.Io, paths: Paths) HealthSnapshot {
+fn readHealth(io: std.Io, paths: Paths) HealthSnapshot {
     var h: HealthSnapshot = .{};
     var mem_buf: [4096]u8 = undefined;
     if (std.Io.Dir.cwd().readFile(io, paths.meminfo, &mem_buf)) |text| {
@@ -3040,7 +3040,7 @@ const Elapsed = struct {
 /// `health: mem_avail=2310M swap_free=1024M psi_mem=0.12/0.00 psi_io=1.50 load=0.52/0.40/0.35
 /// reserved=3072M running=2 waiting=1 jobs=[build@3m12s=812M zig@45s=~1843M]`. A job's memory is
 /// its cgroup's working set. `more` jobs were not listed. Writes no newline at the end.
-pub fn writeHealth(
+fn writeHealth(
     w: *std.Io.Writer,
     h: HealthSnapshot,
     jobs: []const HealthJob,

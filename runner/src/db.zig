@@ -10,7 +10,7 @@ const pg = @import("pg.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub const RunRow = struct {
+const RunRow = struct {
     id: u64,
     repo: []const u8,
     workflow: []const u8,
@@ -25,7 +25,7 @@ pub const RunRow = struct {
     completed_at: ?[]const u8 = null,
 };
 
-pub const JobRow = struct {
+const JobRow = struct {
     id: u64,
     run_id: u64,
     name: []const u8,
@@ -36,7 +36,7 @@ pub const JobRow = struct {
     completed_at: ?[]const u8 = null,
 };
 
-pub const StepRow = struct {
+const StepRow = struct {
     job_id: u64,
     /// Step 0 is "Set up job"; the workflow's steps are 1..n.
     number: u32,
@@ -51,7 +51,7 @@ fn text(w: *Io.Writer, v: ?[]const u8) Io.Writer.Error!void {
     if (v) |s| try pg.quote(w, s) else try w.writeAll("NULL");
 }
 
-pub fn writeUpsertRun(w: *Io.Writer, r: RunRow) Io.Writer.Error!void {
+fn writeUpsertRun(w: *Io.Writer, r: RunRow) Io.Writer.Error!void {
     try w.print(
         "INSERT INTO runs (id, repo, workflow, event, branch, sha, status, conclusion, " ++
             "completed_at) VALUES ({d}, ",
@@ -79,7 +79,7 @@ pub fn writeUpsertRun(w: *Io.Writer, r: RunRow) Io.Writer.Error!void {
         "conclusion = EXCLUDED.conclusion, completed_at = EXCLUDED.completed_at");
 }
 
-pub fn writeUpsertJob(w: *Io.Writer, j: JobRow) Io.Writer.Error!void {
+fn writeUpsertJob(w: *Io.Writer, j: JobRow) Io.Writer.Error!void {
     try w.print(
         "INSERT INTO jobs (id, run_id, name, runner_name, status, conclusion, started_at, " ++
             "completed_at) VALUES ({d}, {d}, ",
@@ -103,7 +103,7 @@ pub fn writeUpsertJob(w: *Io.Writer, j: JobRow) Io.Writer.Error!void {
         "completed_at = EXCLUDED.completed_at");
 }
 
-pub fn writeUpsertStep(w: *Io.Writer, s: StepRow) Io.Writer.Error!void {
+fn writeUpsertStep(w: *Io.Writer, s: StepRow) Io.Writer.Error!void {
     try w.print(
         "INSERT INTO steps (job_id, number, name, status, conclusion, started_at, completed_at) " ++
             "VALUES ({d}, {d}, ",
@@ -127,7 +127,7 @@ pub fn writeUpsertStep(w: *Io.Writer, s: StepRow) Io.Writer.Error!void {
 
 /// `SET search_path TO "<schema>", public` with the identifier quoted (public keeps TimescaleDB's
 /// functions visible).
-pub fn writeSetSchema(w: *Io.Writer, schema: []const u8) Io.Writer.Error!void {
+fn writeSetSchema(w: *Io.Writer, schema: []const u8) Io.Writer.Error!void {
     try w.writeAll("SET search_path TO \"");
     for (schema) |c| {
         if (c == '"') try w.writeAll("\"\"") else try w.writeByte(c);

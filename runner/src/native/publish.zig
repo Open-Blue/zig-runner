@@ -36,7 +36,7 @@ const Allocator = std.mem.Allocator;
 pub const setting = "RUNNER_NATIVE_PORT_ADDRESSES";
 pub const default_addresses = [_][4]u8{.{ 127, 0, 0, 1 }};
 /// The operator's range for host ports a job names (`8080:80`).
-pub const range_setting = "RUNNER_NATIVE_PORT_RANGE";
+const range_setting = "RUNNER_NATIVE_PORT_RANGE";
 
 /// Host ports a job may name, inclusive.
 pub const Range = struct {

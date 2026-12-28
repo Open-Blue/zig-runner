@@ -7,7 +7,7 @@ const std = @import("std");
 
 /// The longest wait a retry honours without a deadline of its own: a job's cancel or its end must
 /// win over a server that asks for an hour.
-pub const max_wait_ms: i64 = 60 * std.time.ms_per_s;
+const max_wait_ms: i64 = 60 * std.time.ms_per_s;
 
 /// What the headers of a response ask for, in milliseconds; 0 for no request. `now_ms` is the
 /// wall clock. A 403 only asks when it names a rate limit (Retry-After, or remaining 0): any other
@@ -64,12 +64,12 @@ pub fn limit(
 
 /// The longest one wait for a spent rate limit lasts: GitHub's primary limit resets within the
 /// hour. A runner still limited then waits again.
-pub const max_limit_wait_ms: i64 = std.time.ms_per_hour;
+const max_limit_wait_ms: i64 = std.time.ms_per_hour;
 /// The least: a reset already past (this machine's clock ahead of GitHub's) is not asked again
 /// at once, and again, until the clocks agree.
-pub const min_limit_wait_ms: i64 = 5 * std.time.ms_per_s;
+const min_limit_wait_ms: i64 = 5 * std.time.ms_per_s;
 /// Added to every wait, so that the request goes after GitHub's reset, not on its second.
-pub const limit_margin_ms: i64 = std.time.ms_per_s;
+const limit_margin_ms: i64 = std.time.ms_per_s;
 
 /// A `Retry-After` value: whole seconds, or an HTTP date (IMF-fixdate, the form GitHub uses).
 /// Seconds too many for any integer are the longest wait, not garbage. A negative number, text,

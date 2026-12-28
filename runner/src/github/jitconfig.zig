@@ -209,7 +209,7 @@ test "a refusal says why" {
 }
 
 /// Parse the `generate-jitconfig` response body.
-pub fn parseResponse(arena: Allocator, body: []const u8) Error!Jit {
+fn parseResponse(arena: Allocator, body: []const u8) Error!Jit {
     const Resp = struct {
         runner: struct { id: u64, name: []const u8 },
         encoded_jit_config: []const u8,

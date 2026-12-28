@@ -75,7 +75,7 @@ pub const Actions = struct {
     /// Every request refused, as for a token without the permission.
     refuse: bool = false,
 
-    pub const RunJobs = struct { run: u64, body: []const u8 };
+    const RunJobs = struct { run: u64, body: []const u8 };
 };
 
 pub const Server = struct {

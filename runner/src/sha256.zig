@@ -23,7 +23,7 @@ const builtin = @import("builtin");
 const Compress = *const fn (state: *[8]u32, blocks: []const u8) void;
 
 pub const Sha256 = struct {
-    pub const block_length = 64;
+    const block_length = 64;
     pub const digest_length = 32;
     pub const Options = struct {};
 
@@ -101,7 +101,7 @@ pub const Sha256 = struct {
 };
 
 /// What the CPU can do, as far as SHA-256 is concerned. Read once; tests pass their own.
-pub const Features = struct {
+const Features = struct {
     /// The architecture's SHA-2 instructions (aarch64's `sha256h`, x86_64's SHA-NI) are usable.
     accelerated: bool = false,
 };

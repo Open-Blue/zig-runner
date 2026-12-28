@@ -22,7 +22,7 @@ const Blake2b512 = std.crypto.hash.blake2.Blake2b512;
 /// minisign using this public key"), checked there on 2026-10-31.
 pub const public_key = "RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U";
 
-pub const max_versions = 3;
+const max_versions = 3;
 
 /// The release tarball for this machine's architecture (the engine's: they share a host). A
 /// development build is under `builds/`, a release under `download/<version>/`.
@@ -63,7 +63,7 @@ pub fn versions(arena: std.mem.Allocator, list: []const u8) ![]const []const u8 
     return out.items;
 }
 
-pub const CheckError = minisign.Error || error{WrongFile};
+const CheckError = minisign.Error || error{WrongFile};
 
 /// The seed for `version` when `minisig` is a valid signature of `tarball` by `pk` whose trusted
 /// comment names this release's file (so another release's signed tarball cannot stand in).
@@ -178,7 +178,7 @@ pub fn resolve(
 /// stands for the next. The file is the runner's own, written by it alone (mode 0600, replaced as
 /// a whole), as trusted as a `RUNNER_ZIG_SEED` pin: the seed build still checks the tarball it
 /// downloads against the digest.
-pub const kept_file = "zig-seeds";
+const kept_file = "zig-seeds";
 
 /// The seeds of a kept file's text. A line that is not a version and a sha256 is left out, so a
 /// damaged file costs a download, never a wrong seed's name.

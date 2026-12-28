@@ -204,7 +204,7 @@ fn isNumberChar(c: u8) bool {
 /// is 0, a decimal with an optional sign, point and exponent (`-.5`, `1E+2`), `Infinity` with an
 /// optional sign, and unsigned `0x`, `0o` and `0b` integers. Anything else is NaN. Stricter than
 /// `std.fmt.parseFloat`, which also takes `inf`, `nan`, underscores and hex floats.
-pub fn jsNumber(text: []const u8) f64 {
+fn jsNumber(text: []const u8) f64 {
     const t = std.mem.trim(u8, text, " \t\r\n\x0b\x0c");
     if (t.len == 0) return 0;
     const nan = std.math.nan(f64);
@@ -670,7 +670,7 @@ fn parse(
 
 // --- coercion ---
 
-pub fn toBool(v: Value) bool {
+fn toBool(v: Value) bool {
     return switch (v) {
         .null => false,
         .boolean => |b| b,
@@ -680,7 +680,7 @@ pub fn toBool(v: Value) bool {
     };
 }
 
-pub fn toNumber(v: Value) f64 {
+fn toNumber(v: Value) f64 {
     return switch (v) {
         .null => 0,
         .boolean => |b| if (b) 1 else 0,

@@ -25,7 +25,7 @@ const zstd = std.compress.zstd;
 const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
 
-pub const max_window: u64 = 128 << 20;
+const max_window: u64 = 128 << 20;
 const block_max = zstd.block_size_max;
 const max_slack = 32 << 20;
 const reader_bytes = 64 * 1024;

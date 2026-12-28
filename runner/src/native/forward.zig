@@ -63,7 +63,7 @@ pub const Spec = struct {
         to: ?[4]u8 = null,
     };
 
-    pub const GuardSpec = struct { subnet: [4]u8, prefix: u8 };
+    const GuardSpec = struct { subnet: [4]u8, prefix: u8 };
 
     pub const Limits = struct {
         /// A connection to the job's port that has not completed in this long is given up: the
@@ -372,7 +372,7 @@ pub const Guard = struct {
     /// `allows`, its verdict on `peer:port` kept `verdict_ms`: a UDP client's datagrams are not
     /// each a read of the routes, and a route changed still counts within the second. The verdict
     /// that expires first makes way when all are in use.
-    pub fn allowsCached(g: *Guard, peer: [4]u8, port: u16, now: u64) bool {
+    fn allowsCached(g: *Guard, peer: [4]u8, port: u16, now: u64) bool {
         var slot = &g.verdicts[0];
         for (&g.verdicts) |*v| {
             if (v.until > now and v.port == port and std.mem.eql(u8, &v.peer, &peer)) return v.ok;
@@ -398,7 +398,7 @@ fn inSubnet(a: [4]u8, base: [4]u8, prefix: u8) bool {
 /// Whether `peer` is reached directly (no gateway) through a link of `route`'s
 /// (`/proc/net/route`'s text) that `local` says is the host's own containers' or VMs'. Lines that
 /// cannot be read count as no link's.
-pub fn onLocal(route: []const u8, peer: [4]u8, local: *const fn ([]const u8) bool) bool {
+fn onLocal(route: []const u8, peer: [4]u8, local: *const fn ([]const u8) bool) bool {
     var lines = std.mem.splitScalar(u8, route, '\n');
     _ = lines.next();
     const want = std.mem.readInt(u32, &peer, .little);
@@ -429,7 +429,7 @@ fn isLocal(name: []const u8) bool {
 /// or a link into another namespace, as a veth is (Calico routes each pod's /32 out of one): its
 /// `iflink` is not its own `ifindex`, and it has no `lower_*` device (a VLAN or macvlan of the
 /// LAN's NIC has one). A name or file that cannot be read counts as local.
-pub fn isLocalAt(sys: []const u8, name: []const u8) bool {
+fn isLocalAt(sys: []const u8, name: []const u8) bool {
     // Not a name the kernel gives an interface, nor one that leaves `sys`.
     if (name.len == 0 or name.len > 15 or std.mem.indexOfScalar(u8, name, '/') != null) return true;
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return true;

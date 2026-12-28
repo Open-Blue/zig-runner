@@ -286,7 +286,7 @@ test "a long line is cut where no secret spans the cut, so each part masks as th
 
 /// The shortest line of a multi-line secret masked on its own. A JSON key file's `{` and `}` lines
 /// would otherwise mask every brace of every log; the whole value and its longer lines still are.
-pub const min_line = 4;
+const min_line = 4;
 
 /// What one secret must be masked as, wherever it appears, as GitHub's runner masks a secret
 /// (`InitializeSecretMasker` in Worker.cs, `AddMaskCommandExtension`, the encoders HostContext.cs
@@ -422,7 +422,7 @@ pub fn expand(arena: std.mem.Allocator, secrets: []const []const u8) std.mem.All
     return out.items;
 }
 
-pub fn sortLongestFirst(list: [][]const u8) void {
+fn sortLongestFirst(list: [][]const u8) void {
     std.mem.sort([]const u8, list, {}, struct {
         fn longer(_: void, a: []const u8, b: []const u8) bool {
             return a.len > b.len;

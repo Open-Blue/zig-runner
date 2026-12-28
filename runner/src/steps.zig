@@ -246,7 +246,7 @@ pub const StepResult = struct {
 /// `runNative` can hand it to the caller to run after the result is reported. It holds the job's
 /// slot, subnet, cgroup and store lock until it has run, so it must run before the caller starts
 /// another job, and before the memory gate lets go of the job (`admission.Gate.ended`).
-pub const Teardown = struct {
+const Teardown = struct {
     backend: *Backend,
     arena: Allocator,
     phases: ?[]const u8 = null,
@@ -471,7 +471,7 @@ pub const Watch = struct {
     /// `memory_stalled`: the job stalled at its memory limit (`Control.memory`), and the step was
     /// killed at once, as the kernel's OOM kill would have: a step that waits for memory cannot
     /// act on a signal.
-    pub const Interrupt = enum { none, timed_out, cancelled, memory_stalled };
+    const Interrupt = enum { none, timed_out, cancelled, memory_stalled };
 
     /// `_sigintTimeout` and `_sigtermTimeout` in `ProcessInvoker.cs`, which are fixed there too.
     const sigint_ms = 7_500;
@@ -522,7 +522,7 @@ pub const Watch = struct {
     }
 
     /// The error line of a step stopped for a memory stall (`end` returned `memory_stalled`).
-    pub fn stallLine(w: *const Watch) []const u8 {
+    fn stallLine(w: *const Watch) []const u8 {
         return w.stall_buf[0..w.stall_len];
     }
 

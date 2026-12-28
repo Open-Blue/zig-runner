@@ -131,28 +131,28 @@ const named_otherwise = words(
 
 /// `personality`'s arguments Docker's profile allows: PER_LINUX, PER_LINUX32, UNAME26,
 /// UNAME26 | PER_LINUX32, and 0xffffffff, which asks for the current one.
-pub const allowed_personalities = [_]u32{ 0x0, 0x8, 0x20000, 0x20008, 0xffffffff };
+const allowed_personalities = [_]u32{ 0x0, 0x8, 0x20000, 0x20008, 0xffffffff };
 
 /// `socket`'s address families Docker's profile allows: below 3 (AF_UNSPEC, AF_UNIX, AF_INET),
 /// and these. Not AF_AX25, AF_IPX, AF_APPLETALK, AF_NETROM, AF_ROSE, AF_DECnet, AF_NETBEUI,
 /// AF_SECURITY, AF_KEY's neighbours, AF_ALG, AF_NFC, AF_VSOCK and the like.
-pub const allowed_families = [_]u32{
+const allowed_families = [_]u32{
     7,  8,  9,  10, 13, 14, 15, 16, 17, 18, 21, 22, 24, 26, 27, 28, 29, 30, 31, 32, 33, 35, 36,
     39, 41, 42, 43, 44, 45,
 };
 
 /// clone's flags that make namespaces (NEWNS, NEWCGROUP, NEWUTS, NEWIPC, NEWUSER, NEWPID, NEWNET):
 /// the profile allows `clone` only without any of them.
-pub const clone_namespace_flags: u32 = 0x7E020000;
+const clone_namespace_flags: u32 = 0x7E020000;
 
 /// What the filter answers: allow, or fail with an errno.
-pub const ret_allow: u32 = 0x7fff0000;
-pub const ret_errno: u32 = 0x00050000;
-pub const ret_eperm: u32 = ret_errno | 1;
-pub const ret_enosys: u32 = ret_errno | 38;
+const ret_allow: u32 = 0x7fff0000;
+const ret_errno: u32 = 0x00050000;
+const ret_eperm: u32 = ret_errno | 1;
+const ret_enosys: u32 = ret_errno | 38;
 
 /// `AUDIT_ARCH_X86_64` and `AUDIT_ARCH_AARCH64` (std's `AUDIT.ARCH` does not compile in 0.17).
-pub fn auditArch(arch: Arch) u32 {
+fn auditArch(arch: Arch) u32 {
     return switch (arch) {
         .x86_64 => 0xC000003E,
         .aarch64 => 0xC00000B7,
@@ -175,7 +175,7 @@ pub fn number(comptime arch: Arch, comptime name: []const u8) ?u32 {
 
 /// The highest number of any call the profile names on `arch`: one above it is newer than the
 /// profile, and gets ENOSYS.
-pub fn maxKnown(comptime arch: Arch) u32 {
+fn maxKnown(comptime arch: Arch) u32 {
     return comptime max: {
         @setEvalBranchQuota(200_000);
         var max: u32 = 0;
@@ -207,7 +207,7 @@ fn allowedNumbers(comptime arch: Arch) []const u32 {
     return &final;
 }
 
-pub const SockFilter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
+const SockFilter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
 const bpf_ld_w_abs = 0x20;
 const bpf_jeq = 0x15;
 const bpf_jgt = 0x25;

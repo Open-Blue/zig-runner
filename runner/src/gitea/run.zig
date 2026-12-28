@@ -34,13 +34,13 @@ const Allocator = std.mem.Allocator;
 const Reporter = report.Reporter;
 
 /// GitHub's default `timeout-minutes` of a job, which the instances do not apply to a runner.
-pub const default_timeout_minutes = 360;
+const default_timeout_minutes = 360;
 
 /// How many minutes the job may run, from its `timeout-minutes` as written (the whole number of
 /// them, as GitHub's cast leaves them); `default_timeout_minutes` when it sets none or sets
 /// something that is not a positive number. A year at the most, so the sum with the clock cannot
 /// overflow.
-pub fn timeoutMinutes(written: ?[]const u8) i64 {
+fn timeoutMinutes(written: ?[]const u8) i64 {
     const t = written orelse return default_timeout_minutes;
     const n = std.fmt.parseFloat(f64, std.mem.trim(u8, t, " ")) catch return default_timeout_minutes;
     if (!(n >= 1)) return default_timeout_minutes;
@@ -50,7 +50,7 @@ pub fn timeoutMinutes(written: ?[]const u8) i64 {
 /// Cancels the job when it has run for its `timeout-minutes`, as GitHub does through the session:
 /// the running step is stopped, `if: always()` steps and post steps get the usual grace, and the
 /// job is reported cancelled (GitHub shows a job that timed out cancelled).
-pub const JobTimeout = struct {
+const JobTimeout = struct {
     io: std.Io,
     log: *sink.LogSink,
     cancel: *job_steps.Cancel,

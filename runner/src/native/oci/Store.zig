@@ -79,7 +79,7 @@ pub fn prepare(s: Store, arena: Allocator, io: std.Io) !void {
 }
 
 /// How a missing directory is made: `makeFn` fills the empty directory it is given.
-pub const Maker = struct {
+const Maker = struct {
     ptr: *anyopaque,
     makeFn: *const fn (ptr: *anyopaque, dir: []const u8) anyerror!void,
 };
@@ -121,7 +121,7 @@ pub fn holdDir(arena: Allocator, io: std.Io, dir: []const u8) !?std.Io.File {
 }
 
 /// What `tryHoldDir` found.
-pub const TryHeld = union(enum) {
+const TryHeld = union(enum) {
     /// There, and held as `holdDir` holds it.
     held: std.Io.File,
     /// Not there, and no one was making it.

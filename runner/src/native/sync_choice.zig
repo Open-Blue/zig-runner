@@ -39,7 +39,7 @@ const busy_dirty_kib = 256 * 1024;
 pub const quiet_limit = 64;
 pub const mid_limit = 512;
 /// 4096 files from 16 threads at 1.2-2.3 ms each is 0.3-0.6 s, against a `syncfs` of seconds.
-pub const busy_limit = 4096;
+const busy_limit = 4096;
 
 pub fn limitFor(load: Load) u64 {
     if (load.io_some == null and load.dirty_kib == null) return mid_limit;
@@ -64,7 +64,7 @@ pub fn read(io: std.Io) Load {
 }
 
 /// `Dirty:` plus `Writeback:`, in KiB; null when either line is missing.
-pub fn dirtyKib(meminfo: []const u8) ?u64 {
+fn dirtyKib(meminfo: []const u8) ?u64 {
     var sum: u64 = 0;
     var found: u8 = 0;
     var lines = std.mem.splitScalar(u8, meminfo, '\n');

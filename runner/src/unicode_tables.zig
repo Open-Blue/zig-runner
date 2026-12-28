@@ -437,7 +437,7 @@ pub const run_categories = [2892]Category{
 };
 
 /// A block's ranges are `block_ranges[first..][0..count]`, first and last inclusive.
-pub const Block = struct { name: []const u8, first: u16, count: u16 };
+const Block = struct { name: []const u8, first: u16, count: u16 };
 
 pub const blocks = [112]Block{
     .{ .name = "IsAlphabeticPresentationForms", .first = 0, .count = 1 },

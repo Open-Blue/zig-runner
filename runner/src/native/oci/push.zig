@@ -505,7 +505,7 @@ fn pushAttested(
 
 /// The in-toto statement of `predicate` (SLSA v0.2 provenance) about the image manifest
 /// `subject`: named as BuildKit names it, `pkg:docker/<repository>@<tag>?platform=...`.
-pub fn statementOf(arena: Allocator, ref: registry.Ref, platform: image.Platform, subject: []const u8, predicate: []const u8) ![]const u8 {
+fn statementOf(arena: Allocator, ref: registry.Ref, platform: image.Platform, subject: []const u8, predicate: []const u8) ![]const u8 {
     const name = try std.fmt.allocPrint(arena, "pkg:docker/{s}/{s}@{s}?platform=linux%2F{s}", .{
         ref.registry, ref.repository, ref.tag, platform.architecture,
     });
@@ -517,14 +517,14 @@ pub fn statementOf(arena: Allocator, ref: registry.Ref, platform: image.Platform
 }
 
 /// A layer as a blob: its descriptor, and the digest of its tar (the config's diff id).
-pub const LayerBlob = struct { blob: registry.Blob, diff_id: []const u8 };
+const LayerBlob = struct { blob: registry.Blob, diff_id: []const u8 };
 
 /// The record kept beside a layer's directory once it was made a blob: `<digest> <diff id> <size>`.
 const record_name = "oci-blob";
 
 /// The layer directory `dir` as a gzip-compressed OCI layer in the store's blobs: made once, and
 /// then taken from its record (`record_name`) for as long as its blob is in the store.
-pub fn layerBlob(arena: Allocator, gpa: Allocator, io: std.Io, store: Store, dir: []const u8, ids: LayerStore.Ids, why: *[]const u8) !LayerBlob {
+fn layerBlob(arena: Allocator, gpa: Allocator, io: std.Io, store: Store, dir: []const u8, ids: LayerStore.Ids, why: *[]const u8) !LayerBlob {
     const cwd = std.Io.Dir.cwd();
     const record = try std.fmt.allocPrint(arena, "{s}/{s}", .{ std.fs.path.dirname(dir) orelse ".", record_name });
     if (try readRecord(arena, io, store, record)) |kept| return kept;

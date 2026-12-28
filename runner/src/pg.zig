@@ -23,9 +23,9 @@ const zr_net = @import("zr_net.zig");
 const Io = std.Io;
 
 /// PostgreSQL's port, when the URL or PGPORT names none.
-pub const default_port = 5432;
+const default_port = 5432;
 
-pub const SslMode = enum {
+const SslMode = enum {
     /// Plain TCP. For local development containers.
     disable,
     /// TLS, verifying the certificate chain against the system CAs and the host name (Tiger Data).
@@ -122,7 +122,7 @@ pub fn parseUrl(arena: Allocator, url: []const u8) ParseError!Config {
     return cfg;
 }
 
-pub fn parseSslMode(s: []const u8) ParseError!SslMode {
+fn parseSslMode(s: []const u8) ParseError!SslMode {
     if (std.mem.eql(u8, s, "disable")) return .disable;
     if (std.mem.eql(u8, s, "require") or std.mem.eql(u8, s, "verify-full") or
         std.mem.eql(u8, s, "verify-ca")) return .require;
@@ -231,7 +231,7 @@ pub const ServerError = struct {
     message: []const u8 = "",
 };
 
-pub fn parseErrorFields(body: []const u8) ServerError {
+fn parseErrorFields(body: []const u8) ServerError {
     var e: ServerError = .{};
     var i: usize = 0;
     while (i < body.len and body[i] != 0) {
@@ -250,7 +250,7 @@ pub fn parseErrorFields(body: []const u8) ServerError {
 }
 
 /// A DataRow body: int16 column count, then each column as int32 length (-1 = NULL) and bytes.
-pub fn parseDataRow(
+fn parseDataRow(
     arena: Allocator,
     body: []const u8,
 ) (error{BadMessage} || Allocator.Error)![]const ?[]const u8 {
@@ -279,7 +279,7 @@ pub fn parseDataRow(
 const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-pub const Scram = struct {
+const Scram = struct {
     client_nonce: []const u8,
     /// `n=<user>,r=<nonce>`
     client_first_bare: []const u8,
@@ -302,7 +302,7 @@ pub const Scram = struct {
     }
 
     /// The initial response: GS2 header (no channel binding) plus the bare message.
-    pub fn clientFirst(s: Scram, arena: Allocator) Allocator.Error![]const u8 {
+    fn clientFirst(s: Scram, arena: Allocator) Allocator.Error![]const u8 {
         return std.fmt.allocPrint(arena, "n,,{s}", .{s.client_first_bare});
     }
 
@@ -312,14 +312,14 @@ pub const Scram = struct {
         expected_server_final: []const u8,
     };
 
-    pub const ScramError = error{
+    const ScramError = error{
         BadServerFirst,
         BadNonce,
         BadSalt,
         BadIterations,
     } || Allocator.Error || error{ WeakParameters, OutputTooLong };
 
-    pub fn clientFinal(
+    fn clientFinal(
         s: Scram,
         arena: Allocator,
         password: []const u8,
@@ -706,7 +706,7 @@ pub const Client = struct {
         _ = try c.query(arena_state.allocator(), sql);
     }
 
-    pub const Rows = []const []const ?[]const u8;
+    const Rows = []const []const ?[]const u8;
 
     /// Runs a statement and returns all rows of its last result as text. Rows live in `arena`.
     pub fn query(c: *Client, arena: Allocator, sql: []const u8) Error!Rows {

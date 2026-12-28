@@ -62,7 +62,7 @@ const Sha256 = @import("../sha256.zig").Sha256;
 /// The newest API version served, answered as `API-Version`.
 pub const api_version = "1.52";
 /// The oldest one a request's `/vX.Y` prefix may name, as Docker 29's daemon accepts.
-pub const min_api_version = "1.24";
+const min_api_version = "1.24";
 const newest_minor = 52;
 const oldest_minor = 24;
 
@@ -71,12 +71,12 @@ pub const socket_at = "/var/run/docker.sock";
 /// What the job's steps get in their environment (a workflow's own `env:` wins).
 pub const env_host = "unix://" ++ socket_at;
 
-pub const buildkit_hint = "not supported by zig-runner yet: BuildKit's builds as POST /build?version=2; " ++
+const buildkit_hint = "not supported by zig-runner yet: BuildKit's builds as POST /build?version=2; " ++
     "docker buildx build (and docker build, which runs it) is served through /grpc and /session";
 /// What a `docker-container` driver's builder container is told of a request not stood in for.
-pub const builder_container_hint = "buildx's builder container (its docker-container driver, " ++
+const builder_container_hint = "buildx's builder container (its docker-container driver, " ++
     "moby/buildkit), which zig-runner stands in for: its BuildKit is the runner's own";
-pub const build_stage_1b = "not supported by zig-runner yet (stage 1b)";
+const build_stage_1b = "not supported by zig-runner yet (stage 1b)";
 
 pub const Limits = struct {
     /// The most bytes of a request's line and headers.
@@ -1331,7 +1331,7 @@ pub const endpoints = [_]Endpoint{
 };
 
 /// One endpoint of `endpoints`.
-pub const Endpoint = struct {
+const Endpoint = struct {
     method: []const u8,
     /// The path after the version prefix. At most one parameter: `{name}`, an image's name, which
     /// may hold `/`s (`localhost:5000/app:v1`), or `{id}`, a container's ID or name (or an exec's

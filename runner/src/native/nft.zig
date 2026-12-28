@@ -285,7 +285,7 @@ pub fn blockedHere() ?Blocked {
 }
 
 /// The table of a job's services' rules, in the job's network namespace.
-pub const services_table = "zig_runner_services";
+const services_table = "zig_runner_services";
 
 /// A job's services' rules (#901), made in the job's network namespace by each service's helper
 /// as it makes the service's own (`net.serviceUp`), the table replaced whole in one transaction, so
@@ -350,7 +350,7 @@ pub fn servicesRules(subnet: net.Subnet) ?[]const u8 {
 /// dropped. Read and written under `lock_path`. Without the directory (no /run/zig-runner) nothing
 /// is shared. A runner from before the nameservers' lines skips them (`dns` is no address), and
 /// drops them when it writes: until the newer one's next rules.
-pub var reach_path: [:0]const u8 = "/run/zig-runner/reach";
+var reach_path: [:0]const u8 = "/run/zig-runner/reach";
 
 /// The most lines kept, and the most instances the merged rules carry.
 const max_shared = 32;

@@ -830,7 +830,7 @@ const off_only_checkout_inputs = [_][]const u8{
     "github-server-url",
 };
 
-pub const CheckoutResult = union(enum) { ok: Checkout, unsupported: []const u8 };
+const CheckoutResult = union(enum) { ok: Checkout, unsupported: []const u8 };
 
 /// The checkout inputs with an absolute `path` inside `workspace` made relative to it, as
 /// actions/checkout resolves `path` against GITHUB_WORKSPACE and takes any path under it
@@ -1144,7 +1144,7 @@ fn literal(v: Value) ?[]const u8 {
 }
 
 /// A literal or an expression token as a `Template`; null for containers and null.
-pub fn tokenTemplate(v: Value) ?Template {
+fn tokenTemplate(v: Value) ?Template {
     if (literal(v)) |l| return .{ .lit = l };
     if (v == .object and tokenType(v) == Token.expression) {
         const e = v.object.get("expr") orelse return null;
@@ -1279,7 +1279,7 @@ fn runtime(root: Value) Runtime {
     return r;
 }
 
-pub fn jobToken(root: Value) ?[]const u8 {
+fn jobToken(root: Value) ?[]const u8 {
     for (endpoints(root)) |ep| {
         if (path(ep, &.{ "authorization", "parameters", "AccessToken" })) |t| return t;
     }

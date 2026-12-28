@@ -76,7 +76,7 @@ pub const Reading = struct {
 /// `memory.high` of `high_bytes` and `memory.max` of `max_bytes` (null: `max`, none). `high`
 /// counts only where `memory.high` is at the reclaim point under the limit (`cgroup.reclaimHigh`)
 /// or above it: lower, it is where a job with swap is slowed, short of its limit.
-pub fn limitEvents(events: []const u8, high_bytes: ?u64, max_bytes: ?u64) ?u64 {
+fn limitEvents(events: []const u8, high_bytes: ?u64, max_bytes: ?u64) ?u64 {
     const max = admission.parseStat(events, "max") orelse return null;
     const high = admission.parseStat(events, "high") orelse 0;
     const limit = max_bytes orelse return max;
@@ -85,7 +85,7 @@ pub fn limitEvents(events: []const u8, high_bytes: ?u64, max_bytes: ?u64) ?u64 {
 }
 
 /// The `full` line's `total` of a PSI file.
-pub fn parseFullTotal(text: []const u8) ?u64 {
+fn parseFullTotal(text: []const u8) ?u64 {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |l| {
         if (!std.mem.startsWith(u8, l, "full ")) continue;
@@ -106,7 +106,7 @@ pub fn read(io: std.Io, dir: []const u8) ?Reading {
 
 /// The jobs' parent's (`parent`): its PSI, and its own limit reached, from `memory.events.local`
 /// (`memory.events` there counts every job's own too).
-pub fn readTotal(io: std.Io, parent: []const u8) ?Reading {
+fn readTotal(io: std.Io, parent: []const u8) ?Reading {
     return readEvents(io, parent, "memory.events.local");
 }
 
@@ -242,7 +242,7 @@ pub fn line(buf: []u8, limit: ?u64, peak: ?u64, f: Found) []const u8 {
 }
 
 /// Where a job stands among the jobs sharing its parent (`younger`).
-pub const Rank = struct {
+const Rank = struct {
     /// The jobs' cgroups under the parent, this one's included.
     jobs: u32,
     /// How many of them were made after this one.
@@ -253,7 +253,7 @@ pub const Rank = struct {
 /// cgroup's inode number is its cgroup id, which the kernel hands out in increasing order (64-bit
 /// since Linux 5.5), so a larger one was made later, and every runner on the parent reads the same
 /// order. Null when `dir` cannot be looked at.
-pub fn younger(io: std.Io, parent: []const u8, dir: []const u8) ?Rank {
+fn younger(io: std.Io, parent: []const u8, dir: []const u8) ?Rank {
     const own = (std.Io.Dir.cwd().statFile(io, dir, .{}) catch return null).inode;
     var d = std.Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return null;
     defer d.close(io);
@@ -273,7 +273,7 @@ pub fn younger(io: std.Io, parent: []const u8, dir: []const u8) ?Rank {
 /// The step's error line for a stall at the jobs' shared total `limit` (bytes, the parent's
 /// `memory.max`), as `line` has it for the job's own: `rank` is the job's among them, `peak` its
 /// own memory peak (bytes) when known.
-pub fn totalLine(buf: []u8, limit: ?u64, peak: ?u64, rank: Rank, f: Found) []const u8 {
+fn totalLine(buf: []u8, limit: ?u64, peak: ?u64, rank: Rank, f: Found) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     w.writeAll("The jobs stalled at their shared memory limit (") catch return w.buffered();
     if (limit) |l| {

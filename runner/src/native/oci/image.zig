@@ -96,7 +96,7 @@ pub const Image = struct {
     reused: ?[]const u8 = null,
 };
 
-pub const Pulled = struct { layers: usize, bytes: u64, ms: i64, devices: u64 };
+const Pulled = struct { layers: usize, bytes: u64, ms: i64, devices: u64 };
 
 /// Pulls `req.image` into `store`, or finds it there. On failure, `why` says what went wrong.
 pub fn pull(

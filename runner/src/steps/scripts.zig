@@ -122,12 +122,12 @@ pub fn stepScriptFc(
 /// The `trap` keeps this shell, which reports the step's end, through the signals a stop sends
 /// every process of the step: they are the step's own shell's to act on. A caught signal, unlike an
 /// ignored one, is back at its default in what the shell starts.
-pub const stream_prologue = "exec 2>&1\ntrap : INT TERM\n";
+const stream_prologue = "exec 2>&1\ntrap : INT TERM\n";
 
 /// `echo '<marker><kind> <n>' "$ZIG_RUNNER_MARK"`: a marker that carries the job's secret (see
 /// `mark_env`). The variable's name, not its value, is in the script, so the script text (part of
 /// the step's cache key) is the same in every job.
-pub fn writeMarkerEcho(w: *std.Io.Writer, kind: []const u8, n: u32) !void {
+fn writeMarkerEcho(w: *std.Io.Writer, kind: []const u8, n: u32) !void {
     try w.print("echo '{s}{s} {d}' \"${{" ++ mark_env ++ "-}}\"\n", .{ marker, kind, n });
 }
 
@@ -138,7 +138,7 @@ pub fn writeMarkerEcho(w: *std.Io.Writer, kind: []const u8, n: u32) !void {
 /// 100 ms apart, and that bookkeeping, eight processes in about 20 ms, put the marker a batch
 /// late after a third of the steps.) The bookkeeping prints nothing, so the marker still follows
 /// every line of the step.
-pub fn writeEndMarker(w: *std.Io.Writer, n: u32) !void {
+fn writeEndMarker(w: *std.Io.Writer, n: u32) !void {
     try writeMarkerEcho(w, "end", n);
 }
 
@@ -210,7 +210,7 @@ fn writeRunScript(
 /// pull request's title). When each file instead ran to the next marker line, a value holding
 /// `::zig-file-command::env` and lines after it, in a heredoc of GITHUB_OUTPUT, was read as the
 /// step's GITHUB_ENV: `BASH_ENV=...` there ran code in every later step.
-pub fn writeCombinedFileCommands(
+fn writeCombinedFileCommands(
     w: *std.Io.Writer,
     arena: Allocator,
     prefix: []const u8,
@@ -341,7 +341,7 @@ test "the combined file the script writes is read back part by part" {
 /// `<env_cmd>-u <aliases> NAME=value ... GITHUB_OUTPUT=... GITHUB_ACTION=... `: what a step's
 /// command starts with, so it gets its env (secret values expanded from their aliases, see
 /// `Resolved.run`).
-pub fn writeEnvCommand(
+fn writeEnvCommand(
     w: *std.Io.Writer,
     arena: Allocator,
     env_cmd: []const u8,

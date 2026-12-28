@@ -261,7 +261,7 @@ pub var process_flights: Flights = .{};
 /// remembered once nobody is waiting, so a job that arrives later walks the tree itself, whatever
 /// the tree's times say: a write to a file moves no directory's mtime, and only the file's own
 /// ctime shows it.
-pub const Flights = struct {
+const Flights = struct {
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     /// One per volume (`key`) with a caller in `checkOnce`. Few; looked at in order.
@@ -443,7 +443,7 @@ const max_verdict_bytes = 3 * max_env + max_note + 4096;
 /// A verdict older than this is not used. Any host-side change to the volume while no job is in it
 /// is seen by the next job at the latest this long after the last job left. Measured on the boot
 /// clock, so setting the wall clock neither keeps a verdict past this nor ends it early.
-pub const verdict_max_age_ms: i64 = 60 * 60 * 1000;
+const verdict_max_age_ms: i64 = 60 * 60 * 1000;
 
 /// What the volume's lock file looked like (`leftBy`): the last open of the volume set its mtime.
 pub const Left = struct { ino: u64, sec: i64, nsec: u32 };
@@ -480,7 +480,7 @@ fn bootId(arena: Allocator, io: std.Io) ?[]const u8 {
 }
 
 /// The verdict of the lists at `lists` removed: whether none is left there.
-pub fn dropVerdict(arena: Allocator, io: std.Io, lists: []const u8) bool {
+fn dropVerdict(arena: Allocator, io: std.Io, lists: []const u8) bool {
     const path = std.fmt.allocPrint(arena, "{s}/{s}", .{ lists, verdict_name }) catch return false;
     std.Io.Dir.cwd().deleteFile(io, path) catch |e| switch (e) {
         error.FileNotFound => return true,
@@ -524,7 +524,7 @@ pub fn dropVerdicts(arena: Allocator, io: std.Io, store: []const u8) void {
 /// every reader reads before the first removal, and no step runs before its own job's. A verdict
 /// that cannot be removed is not used, as the next reader would use it after a step wrote.
 /// `left` is the lock file as the job found it before it set its own mtime.
-pub fn takeVerdict(
+fn takeVerdict(
     arena: Allocator,
     io: std.Io,
     lists: []const u8,
@@ -1782,7 +1782,7 @@ fn keepList(t: Allocator, io: std.Io, path: []const u8, text: []const u8) void {
 
 /// The filesystem `fd` is on, 0 if that cannot be told: `struct statfs`'s `f_type`, first, a long
 /// on x86_64 and aarch64.
-pub fn fsType(fd: linux.fd_t) u64 {
+fn fsType(fd: linux.fd_t) u64 {
     var st: [120]u8 align(8) = undefined;
     if (linux.errno(linux.syscall2(.fstatfs, std.math.cast(usize, fd) orelse return 0, @intFromPtr(&st))) != .SUCCESS)
         return 0;
@@ -1792,7 +1792,7 @@ pub fn fsType(fd: linux.fd_t) u64 {
 /// Whether a read lease on this filesystem is refused while a writable mapping holds the file:
 /// only those it was seen on (the test "a file a shared mapping still writes"). A file anywhere
 /// else is read again at each check, which costs a read and never trust.
-pub fn leasesSeeMappings(fs_type: u64) bool {
+fn leasesSeeMappings(fs_type: u64) bool {
     const ext4 = 0xef53;
     const tmpfs = 0x01021994;
     return fs_type == ext4 or fs_type == tmpfs;

@@ -528,7 +528,7 @@ pub const Config = struct {
 /// exec's output to `out` and writes into the layer what the exec would have (`FakeExec.run`),
 /// and stops the exec under way as `abort` stops a sandbox's (`FakeExec.abort`).
 /// Only in tests: the runner itself never imports the fake.
-pub const TestExec = if (builtin.is_test) *@import("../testing/steps.zig").FakeExec else noreturn;
+const TestExec = if (builtin.is_test) *@import("../testing/steps.zig").FakeExec else noreturn;
 
 /// One layer of the job's overlay.
 pub const Layer = struct {
@@ -607,7 +607,7 @@ pub const ids_reserved: u64 = @as(u64, ids_per_slot) * (net.max_slots + 1) + net
 
 /// Slot `n`'s one host id for a `docker run -u` user or group past its 65536 (`-u 1001000`),
 /// just past the cache volumes' range: the slot's own, so no other job's files share it.
-pub fn highId(subid_base: u32, n: u32) u32 {
+fn highId(subid_base: u32, n: u32) u32 {
     return volumeIdBase(subid_base) + ids_per_slot + n;
 }
 
@@ -781,7 +781,7 @@ pub fn hostPathsOf(
 }
 
 /// A process's executable, for the helpers it starts (`Config.self_exe`).
-pub const Exe = struct {
+const Exe = struct {
     /// What runs it: its path, or `/proc/<pid>/exe` once that path is gone.
     path: []const u8,
     /// The path it was started from, once that is gone or another file is there; else "".
@@ -821,7 +821,7 @@ fn jobLimits(arena: Allocator, io: std.Io, cg: cgroup.Config) error{Canceled}!bo
 }
 
 /// How sandboxes are started on this machine (`launch`).
-pub const Launch = struct {
+const Launch = struct {
     argv_prefix: []const []const u8,
     userns: sandbox.Userns,
 };
@@ -836,7 +836,7 @@ pub const image_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:
 const runner_uid = volumes.runner_uid;
 /// Overlay takes at most 500 lower layers, and its options one page: past this many, the stack
 /// is merged into one layer (`flatten`), which costs directories and hard links.
-pub const default_flatten_at = 100;
+const default_flatten_at = 100;
 
 /// Why this job cannot run natively yet, or null when it can: the first thing it uses that the
 /// native backend does not do yet (docs/native-backend.md, "Phases"). Decided before anything
@@ -883,7 +883,7 @@ pub fn unsupported(io: std.Io, job: job_mod.Job, opts: job_steps.Options, cfg: C
 /// phase 4's per-job resource limits (`Config.job_limits`), and only on a root runner: a rootless
 /// one's job has a network and a range of ids of its own only for its services
 /// (docs/rootless-services.md, "Security"), and its steps' root is the runner's own user.
-pub fn untrustedRefusal(cfg: Config) ?[]const u8 {
+fn untrustedRefusal(cfg: Config) ?[]const u8 {
     if (!cfg.job_limits) return "native steps run only in jobs this runner vouches for " ++
         "(RUNNER_TRUSTED_REFS) until each job has cgroup limits of its own (phase 4)";
     if (std.os.linux.geteuid() != 0) return "native steps run jobs this runner does not vouch " ++
@@ -967,7 +967,7 @@ pub fn reprobe(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config) error{
 
 var probe_mu: std.Io.Mutex = .init;
 var probe_cache: ProbeCache = .{};
-pub const probe_backoff_ms = 5 * 60 * 1000;
+const probe_backoff_ms = 5 * 60 * 1000;
 
 /// The probe's last answer and when it was found (`usable`), kept in a buffer of its own since
 /// the arena it came from is a job's.
@@ -1141,7 +1141,7 @@ var rules_for: [256]u8 = undefined;
 var rules_len: usize = 0;
 
 /// The host's files that say which ids are taken (`idsClash`).
-pub const IdFiles = struct {
+const IdFiles = struct {
     subuid: []const u8,
     subgid: []const u8,
     passwd: []const u8,
@@ -1809,7 +1809,7 @@ pub fn serviceBinds(b: *Backend) []const sandbox.Spec.Bind {
         b.etc_binds;
 }
 
-pub const ServiceDirs = struct {
+const ServiceDirs = struct {
     image: []const u8,
     upper: []const u8,
     work: []const u8,
@@ -3580,7 +3580,7 @@ pub const SeedBuilds = struct {
 };
 
 /// What `warm` makes: what a job with no `container:` starts from, and the seeds a Zig job gets.
-pub const Warm = struct {
+const Warm = struct {
     /// The job's image (`job_steps.resolveImage`).
     image: []const u8,
     /// Provisioned, as the default image is (`set_up.provision_script`).
@@ -3591,7 +3591,7 @@ pub const Warm = struct {
 };
 
 /// Where a fetched action's repository is: the layer whose directory holds it, and its commit.
-pub const FetchedTree = struct { layer: []const u8, sha: []const u8 };
+const FetchedTree = struct { layer: []const u8, sha: []const u8 };
 
 /// What `warm` found and what it made, in milliseconds each.
 pub const Warmed = struct {
@@ -4324,11 +4324,11 @@ pub fn execOn(
 
 pub const default_fetch_attempt_limit_ms: u64 = 15 * 60 * 1000;
 
-pub const default_fetch_quiet_limit_ms: u64 = 60 * 1000;
+const default_fetch_quiet_limit_ms: u64 = 60 * 1000;
 
 /// What `execLimited` found: how the script ended, and whether it was stopped for its time
 /// (`timed_out`) or for printing nothing at all within its quiet limit (`silent`).
-pub const Limited = struct { ended: sandbox.Ended, timed_out: bool, silent: bool = false };
+const Limited = struct { ended: sandbox.Ended, timed_out: bool, silent: bool = false };
 
 /// Why a fetch stopped by its quiet limit failed, for its warning and its step's error.
 pub fn quietWhy(arena: Allocator, quiet_ms: u64) ![]const u8 {
@@ -4388,7 +4388,7 @@ pub fn execBuild(
 /// between steps, or one the job's Docker API asked for during a step (`api`), which uses
 /// nothing the step's own run does: not its `Running`, its overlay's directories, its socket, or
 /// a flatten of the job's layers under it (`api_build.zig`).
-pub const BuildAt = struct {
+const BuildAt = struct {
     running: *sandbox.Running,
     /// The job overlay's upper, work and merged directories, in the job's.
     upper: []const u8,
@@ -4704,7 +4704,7 @@ fn pushLayer(b: *Backend, name: []const u8, path: []const u8, canonical: bool) !
 /// namespace, one helper spawn of about 2.4 ms for the job, which the shift's 30 us an entry pays
 /// back at about 80 entries. So a job starts with the shift and starts using the idmapped upper at
 /// the first step expected to make a layer that large.
-pub const idmapped_min_entries_default = 80;
+const idmapped_min_entries_default = 80;
 
 /// Whether the step about to run writes its upper idmapped rather than shifted afterwards
 /// (`chooseUpper`), by whether its job has its namespace and what is known of its layer: its
@@ -5025,7 +5025,7 @@ fn belowParts(arena: Allocator, in: Below) ![]const key_diff.Component {
 }
 
 /// What `below` hashes, as values: the store's format and what it reads from the job.
-pub const Below = struct {
+const Below = struct {
     format: []const u8,
     scope: []const u8,
     repository: []const u8,
@@ -5296,7 +5296,7 @@ fn publishTop(b: *Backend, key: Store.Key, kind: Store.Kind, rec_in: Store.Recor
 
 /// The stack's top layer, the job's own (not the store's), dropped and removed: an exec whose
 /// layer nothing after it may see (`actions.readOwn`).
-pub fn dropTop(b: *Backend) void {
+fn dropTop(b: *Backend) void {
     const top = b.layers.getLastOrNull() orelse return;
     if (top.key != null or top.shared) return;
     _ = b.layers.pop();
@@ -7668,7 +7668,7 @@ test "unsupported: what a job cannot run natively with, and the first reason giv
 const sigint_ms = 7_500;
 
 /// How `runCancelled` cancels a job.
-pub const CancelPlan = struct {
+const CancelPlan = struct {
     /// A number on a `sleep` the job runs (`processRuns`): the cancel comes once it is running.
     when: []const u8,
     /// What the job's cancel limit leaves, from the cancel.
@@ -8827,7 +8827,7 @@ pub fn runnerRootfs(arena: Allocator, root: []const u8) !void {
 /// `runnerRootfs`, and a sudo the job's root owns at /opt/sudo, as the provisioned image has (the
 /// host's, in the bound /usr, is owned by an id the job does not map), with its sudoers and PAM
 /// configuration, in the tests' rootfs under `root`.
-pub fn sudoRootfs(arena: Allocator, root: []const u8) !void {
+fn sudoRootfs(arena: Allocator, root: []const u8) !void {
     try runnerRootfs(arena, root);
     const setup = try std.fmt.allocPrint(arena,
         \\set -e

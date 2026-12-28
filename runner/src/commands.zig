@@ -252,7 +252,7 @@ test "paths and the blocked name" {
 
 // --- workflow commands printed by a step: `::name key=value,...::data`, or `##[name ...]data` ---
 
-pub const Workflow = union(enum) {
+const Workflow = union(enum) {
     /// Not a command, an unknown one, or commands are stopped: log the line as it is.
     none,
     /// Mask this value in all later output; the line itself is not logged.

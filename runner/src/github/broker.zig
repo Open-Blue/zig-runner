@@ -74,7 +74,7 @@ pub fn call(
     return request(arena, io, method, url, payload, .{ .token = token, .resend = resend });
 }
 
-pub const RequestOptions = struct {
+const RequestOptions = struct {
     /// What to do about an unknown outcome (`Resend`). No default: every call site says.
     resend: Resend,
     /// Sent as `Authorization: Bearer`. Leave null for signed URLs (blob storage rejects extra

@@ -276,7 +276,7 @@ pub const Live = struct {
         l.end(e.log_step, e.name, conclusionOf(e.outcome, false), e.started_ms, e.completed_ms);
     }
 
-    pub fn conclusionOf(outcome: job_steps.Outcome, continued: bool) Conclusion {
+    fn conclusionOf(outcome: job_steps.Outcome, continued: bool) Conclusion {
         return switch (outcome) {
             .success => .success,
             .failure => if (continued) .success else .failure,
@@ -542,7 +542,7 @@ fn writeStep(
 }
 
 /// A feed message: actions/runner's `TimelineRecordFeedLinesWrapper`, camelCase.
-pub fn feedMessage(
+fn feedMessage(
     arena: Allocator,
     step_id: []const u8,
     lines: []const []const u8,

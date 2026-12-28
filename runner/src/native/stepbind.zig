@@ -83,7 +83,7 @@ pub const Caller = struct {
 
 /// Whether `caller` is one of the job's sandboxes'. Its mount namespace is not the runner's, and
 /// each of what `job` knows holds for it.
-pub fn inJob(a: Allocator, caller: Caller, job: Job) !bool {
+fn inJob(a: Allocator, caller: Caller, job: Job) !bool {
     const ns = try Namespaces.ofJob(a, caller, job) orelse return false;
     ns.close();
     return true;

@@ -47,7 +47,7 @@ pub const Create = union(enum) {
 };
 
 /// Whether `ref` is `tonistiigi/binfmt` on Docker Hub (any tag or digest).
-pub fn isBinfmtImage(ref: []const u8) bool {
+fn isBinfmtImage(ref: []const u8) bool {
     const name = ref[0 .. std.mem.indexOfScalar(u8, ref, '@') orelse ref.len];
     var buf: [400]u8 = undefined;
     const n = docker_images.normalize(&buf, name) catch return false;

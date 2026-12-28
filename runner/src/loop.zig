@@ -59,7 +59,7 @@ pub fn stopRequested() bool {
 
 /// The pool stopped for want of jobs and for nothing else: a stop signal (systemctl stop, a
 /// deploy's restart) during the idle stop makes it an ordinary stop, so the machine stays up.
-pub fn idleExit() bool {
+fn idleExit() bool {
     return idle_stop.load(.acquire) and stop_signals.load(.acquire) == 0;
 }
 
@@ -648,7 +648,7 @@ fn runnerNameBuf(buf: []u8, c: Runner) ![]const u8 {
 /// once when one would have its room without it, or when the jobs' steps beside it are short of
 /// memory (`admission.Gate.jobsNeed`), and starts again once the pool has been without a job for a
 /// while (`again_ms`). What it had made whole by then (the image, the provisioning, a seed) stays.
-pub const Warmer = struct {
+const Warmer = struct {
     c: Runner,
     /// Backs the warm.
     arena: std.heap.ArenaAllocator,
@@ -692,7 +692,7 @@ pub const Warmer = struct {
     /// The longest `RUNNER_PREWARM=before-listen` keeps the pool from listening: over four times
     /// the 209 s a Raspberry Pi 5 took on an empty store, so a slow disk or network still
     /// finishes, and a warm that hangs does not keep a machine out of the pool for good.
-    pub const before_listen_max_ms_default = 15 * 60 * std.time.ms_per_s;
+    const before_listen_max_ms_default = 15 * 60 * std.time.ms_per_s;
 
     /// What the warm is learned under at the gate.
     pub const job_name = "zig-runner pre-warm";
@@ -737,7 +737,7 @@ pub const Warmer = struct {
     /// starts and when it ends, with how long it took. A failed warm, or one that runs past
     /// `before_listen_max_ms` (cancelled, said), lets the pool listen: the first job makes what it
     /// needs, as without a pre-warm. A stop ends the wait at once, with no "ready" said.
-    pub fn beforeListen(w: *Warmer) void {
+    fn beforeListen(w: *Warmer) void {
         w.native_done = true;
         const t0 = std.Io.Clock.awake.now(w.c.io).toMilliseconds();
         sayUnallocated(w.c, "pre-warm before listening: no runner registers until the native store " ++
@@ -1131,7 +1131,7 @@ fn copyJit(arena: Allocator, jit: jitconfig.Jit) !jitconfig.Jit {
 
 /// The pool's work as GitHub's runner scale set (`RUNNER_SCALE_SET`, #231): `poolWith`'s serving,
 /// whose runners take their JIT configs from the listener, and whose listener runs beside them.
-pub const ScaleSetServing = struct {
+const ScaleSetServing = struct {
     l: *Listener,
 
     /// Before the runners start: the listener's place at the gate, and its task.

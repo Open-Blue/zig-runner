@@ -38,7 +38,7 @@ pub const Blob = struct {
 };
 
 /// Lines of one step (`step` set) or of the whole job (`step` null), in arrival order.
-pub fn formatBlob(
+fn formatBlob(
     arena: Allocator,
     lines: []const sink.CollectedLine,
     step: ?u32,
@@ -204,7 +204,7 @@ pub fn upload(arena: Allocator, io: std.Io, job: job_mod.Job, which: Which, blob
     return uploadRetrying(arena, io, job, which, blob, .{});
 }
 
-pub fn uploadRetrying(
+fn uploadRetrying(
     arena: Allocator,
     io: std.Io,
     job: job_mod.Job,
@@ -504,7 +504,7 @@ fn putBlob(arena: Allocator, io: std.Io, url: []const u8, blob: Blob) !broker.Re
 /// (`StepLogs.max_bytes`, 38 s), a job's up to 64 MiB (`sink.CollectSink.max_bytes`), and a
 /// Raspberry Pi on a slow uplink sends far less than a server: a fixed 30 s would cut off a big
 /// log that was still going up.
-pub fn blobDeadline(bytes: usize) std.Io.Duration {
+fn blobDeadline(bytes: usize) std.Io.Duration {
     const base = http.request_deadline.nanoseconds;
     const ns = base + @as(i96, @intCast(bytes / blob_rate)) * std.time.ns_per_s;
     return .{ .nanoseconds = @min(ns, blob_deadline_max.nanoseconds) };

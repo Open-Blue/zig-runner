@@ -150,7 +150,7 @@ pub fn transientDownload(text: []const u8) bool {
 
 /// The wait before attempt `attempt + 1` (`attempt` counts from 1): `base_ms` doubled for each
 /// attempt before it, at most `cap_ms`, then a random half to all of it.
-pub fn delayMs(io: std.Io, base_ms: i64, attempt: u32) i64 {
+fn delayMs(io: std.Io, base_ms: i64, attempt: u32) i64 {
     const doublings: u6 = @min(attempt -| 1, 16);
     const full = @min(std.math.shl(i64, base_ms, doublings), @max(cap_ms, base_ms));
     var r: [2]u8 = undefined;
@@ -213,7 +213,7 @@ fn awakeMs(io: std.Io) i64 {
 }
 
 /// One fetch's attempts. `again` is asked after each failure.
-pub const Attempts = struct {
+const Attempts = struct {
     io: std.Io,
     budget: ?*Budget = null,
     /// When the attempt now running began.

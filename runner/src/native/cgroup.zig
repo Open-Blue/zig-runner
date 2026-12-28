@@ -53,7 +53,7 @@ const Allocator = std.mem.Allocator;
 /// Where the cgroup v2 hierarchy is mounted.
 pub const mount_point = "/sys/fs/cgroup";
 /// The jobs' tree on a root runner when `RUNNER_NATIVE_CGROUP` names none.
-pub const default_parent = mount_point ++ "/zig-runner";
+const default_parent = mount_point ++ "/zig-runner";
 /// `pids.max` by default: well above what a build's processes and threads reach (`zig build
 /// test` on 16 cores runs about 100, a browser test suite a few hundred), and far below what lets
 /// a fork bomb take a machine. Every thread counts.
@@ -61,7 +61,7 @@ pub const default_pids_max: u32 = 8192;
 /// How many jobs' `pids.max` all jobs together may hold (`Limits.pids_total`): a pool's jobs reach
 /// a few hundred each, and this keeps four fork bombs at once short of a machine's `threads-max`
 /// (about 60 000 on 8 GB).
-pub const pids_total_jobs = 4;
+const pids_total_jobs = 4;
 /// The most `pids.max` takes (`PID_MAX_LIMIT` on 64 bits): more would be refused, and the job with
 /// it.
 const pids_limit: u32 = 4 << 20;
@@ -204,11 +204,11 @@ pub fn canSwap(all: All, io: std.Io, allowance: ?u64) bool {
 
 /// Swap a job needs free to be slowed at `memory.high` instead of stopped there: its allowance,
 /// at most this floor (an allowance of a terabyte does not mean the machine must have one free).
-pub const swap_floor = 512 << 20;
+const swap_floor = 512 << 20;
 
 /// Whether a machine with `total` bytes of swap and `free` of it left can take what a job with
 /// `allowance` bytes (null: any) may swap.
-pub fn swapRoom(total: u64, free: u64, allowance: ?u64) bool {
+fn swapRoom(total: u64, free: u64, allowance: ?u64) bool {
     if (total == 0) return false;
     return free >= @min(allowance orelse swap_floor, swap_floor);
 }
@@ -266,7 +266,7 @@ const Cache = struct {
 };
 
 /// The text "Set up job" gives a rootless runner without a cgroup to delegate.
-pub const not_delegated = "the runner is not root and RUNNER_NATIVE_CGROUP does not name a " ++
+const not_delegated = "the runner is not root and RUNNER_NATIVE_CGROUP does not name a " ++
     "cgroup delegated to it (`self` under `systemd-run --user --scope -p Delegate=yes`, or a " ++
     "unit with `Delegate=yes`)";
 
@@ -577,7 +577,7 @@ pub fn cpuWeight(shares: u64) u32 {
 /// (`/sys/devices/system/cpu/possible`, at most 8192 on x86 and 4096 on arm64 today), which a
 /// list is checked against when the job's cgroup is made (`cpusetAvailable`); this is only a
 /// generous bound so that a list never costs more than its text, with no table to outgrow.
-pub const max_list_id: usize = 1 << 20;
+const max_list_id: usize = 1 << 20;
 
 const IdRange = struct { lo: usize, hi: usize };
 
@@ -607,7 +607,7 @@ const ListIterator = struct {
     }
 };
 
-pub const ListError = error{ Malformed, TooLarge };
+const ListError = error{ Malformed, TooLarge };
 
 /// Whether `text` is a list of numbers and ranges, naming no id from `max_list_id` up.
 pub fn checkList(text: []const u8) ListError!void {
@@ -906,7 +906,7 @@ pub const Job = struct {
         return done;
     }
 
-    pub const Applied = struct { cpu: bool = false, io: bool = false, memory: bool = false };
+    const Applied = struct { cpu: bool = false, io: bool = false, memory: bool = false };
 
     /// What the cpuset controller allows the job, `cpuset.cpus.effective` or
     /// `cpuset.mems.effective` (`file`), as the kernel writes it (`0-3,5`), asking for the

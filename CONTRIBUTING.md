@@ -211,7 +211,9 @@ to read. So:
 - **Experiments end.** Anything marked experimental names an open issue that says what decides
   whether it is kept or removed, and by which release. Today: the scale-set listener (#941) and the
   job-priority policy file (#983).
-- **Private by default.** A declaration is `pub` when another file uses it, not before.
+- **Private by default.** A declaration is `pub` when another file uses it, not before
+  (`.github/scripts/needless-pub.sh`, in the pre-push hook and CI): ZLint finds a private one that
+  nothing uses, and cannot tell for a public one.
 - **A tool earns its place.** A script that answered one question once stays out of the repository;
   the answer goes in the docs or the pull request. One that is kept says who runs it: CI, a hook, or
   a person, by hand.

@@ -184,7 +184,7 @@ pub const TokenRequest = struct {
 };
 
 /// Every manifest type a pull takes, the platform-independent lists first.
-pub const manifest_accept = "application/vnd.oci.image.index.v1+json, " ++
+const manifest_accept = "application/vnd.oci.image.index.v1+json, " ++
     "application/vnd.docker.distribution.manifest.list.v2+json, " ++
     "application/vnd.oci.image.manifest.v1+json, " ++
     "application/vnd.docker.distribution.manifest.v2+json";
@@ -232,7 +232,7 @@ pub const Client = struct {
     /// environment's proxy resolves goes through it: its egress policy is the operator's.
     deny: net_client.Deny = .none,
 
-    pub const Access = enum { pull, push };
+    const Access = enum { pull, push };
 
     pub const Manifest = struct {
         bytes: []const u8,
@@ -909,10 +909,10 @@ const Source = struct {
 
 /// The first error of a registry's refusal: `{"errors":[{"code":"...","message":"..."}]}`
 /// (the distribution spec's error format).
-pub const RegistryError = struct { code: []const u8, message: []const u8 };
+const RegistryError = struct { code: []const u8, message: []const u8 };
 
 /// The first error of `body` in the registry's format, or null when it is not in it.
-pub fn parseRegistryError(arena: Allocator, body: []const u8) Allocator.Error!?RegistryError {
+fn parseRegistryError(arena: Allocator, body: []const u8) Allocator.Error!?RegistryError {
     const E = struct { code: []const u8 = "", message: []const u8 = "" };
     const Doc = struct { errors: []const E = &.{} };
     const doc = std.json.parseFromSliceLeaky(Doc, arena, body, .{ .ignore_unknown_fields = true }) catch |e|
@@ -1103,7 +1103,7 @@ fn writeAll(file: std.Io.File, bytes: []const u8) !void {
     }
 }
 
-pub const Challenge = struct {
+const Challenge = struct {
     scheme: enum { bearer, basic },
     realm: []const u8 = "",
     service: ?[]const u8 = null,

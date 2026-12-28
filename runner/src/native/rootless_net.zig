@@ -144,7 +144,7 @@ fn userName(arena: Allocator, io: std.Io, passwd: []const u8, uid: u32) []const 
 
 /// The first id of the first range in a subordinate ids file's `text` that is `name`'s (or
 /// `uid`'s, as a number) and holds `ids_mapped`, within 32 bits; null when there is none.
-pub fn rangeOf(text: []const u8, name: []const u8, uid: u32) ?u32 {
+fn rangeOf(text: []const u8, name: []const u8, uid: u32) ?u32 {
     var buf: [10]u8 = undefined;
     const uid_text = std.fmt.bufPrint(&buf, "{d}", .{uid}) catch return null;
     var lines = std.mem.splitScalar(u8, text, '\n');

@@ -150,7 +150,7 @@ fn errorOf(code: i32) Error {
     };
 }
 
-pub const Timings = struct {
+const Timings = struct {
     dns_ns: ?u64 = null,
     connect_ns: ?u64 = null,
     tls_ns: ?u64 = null,
@@ -792,7 +792,7 @@ extern fn zr_net_ws_free(ws: ?*WsHandle) void;
 /// a cancel ends a wait where it blocks. Must not move after `open`.
 pub const Ws = struct {
     /// A peer that reads nothing for this long is not waited for: `send` fails with `error.Timeout`.
-    pub const default_send_wait: Io.Duration = .fromSeconds(10);
+    const default_send_wait: Io.Duration = .fromSeconds(10);
 
     io: Io,
     handle: *WsHandle,
@@ -1010,7 +1010,7 @@ pub const Ws = struct {
         return w.send(ws_text, payload);
     }
 
-    pub fn sendBinary(w: *Ws, payload: []const u8) Error!void {
+    fn sendBinary(w: *Ws, payload: []const u8) Error!void {
         return w.send(ws_binary, payload);
     }
 
