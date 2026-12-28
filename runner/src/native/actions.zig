@@ -1354,32 +1354,37 @@ test "JavaScript actions natively: pre, main and post with their inputs, state, 
     const who = [_]job_mod.Input{.{ .name = "who", .value = .{ .lit = "world" } }};
     var s2 = testStep("echo OUT=$OUT");
     s2.env = &.{.{ .name = "OUT", .value = .{ .expr = "steps.js.outputs.out" } }};
-    var job = testJob(&.{ usesStep("js", "o", "js", "v1", &who), s2, usesStep("no", "o", "jsno", "v1", &.{}) });
-    job.github.server_url = "file:///srv/git";
+    // Then with a process an earlier step left running, whose sandbox the actions share
+    // (`Backend.KeptSandbox`): the runtime is bound in it only once the first action needs it.
+    for ([_][]const u8{ "true", Backend.leaves }) |before| {
+        var job = testJob(&.{ testStep(before), usesStep("js", "o", "js", "v1", &who), s2, usesStep("no", "o", "jsno", "v1", &.{}), testStep(Backend.left_runs) });
+        job.github.server_url = "file:///srv/git";
 
-    var w: std.Io.Writer.Allocating = .init(arena);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, io, .{
-        .native = cfg,
-        .step_user = .root,
-        .gpa = std.testing.allocator,
-    }, job, &log);
-    const text = w.written();
-    errdefer std.debug.print("{s}\n", .{text});
-    try std.testing.expect(res.succeeded);
-    const expect = [_][]const u8{
-        "Engine: native",
-        "pre world",
-        "main world state=pre repo=o/js node=/github/_runtime/bin/node npx=/github/_runtime/bin/npx",
-        "OUT=42",
-        "second main",
-        "post state=main",
-    };
-    for (expect) |e| if (std.mem.indexOf(u8, text, e) == null) {
-        std.debug.print("missing {s}\n", .{e});
-        return error.TestUnexpectedResult;
-    };
-    try std.testing.expect(std.mem.indexOf(u8, text, "never") == null);
+        var w: std.Io.Writer.Allocating = .init(arena);
+        var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+        const res = try job_steps.run(arena, io, .{
+            .native = cfg,
+            .step_user = .root,
+            .gpa = std.testing.allocator,
+        }, job, &log);
+        const text = w.written();
+        errdefer std.debug.print("{s}\n", .{text});
+        try std.testing.expect(res.succeeded);
+        const expect = [_][]const u8{
+            "Engine: native",
+            "pre world",
+            "main world state=pre repo=o/js node=/github/_runtime/bin/node npx=/github/_runtime/bin/npx",
+            "OUT=42",
+            "second main",
+            "post state=main",
+        };
+        for (expect) |e| if (std.mem.indexOf(u8, text, e) == null) {
+            std.debug.print("missing {s}\n", .{e});
+            return error.TestUnexpectedResult;
+        };
+        try std.testing.expect(std.mem.indexOf(u8, text, "never") == null);
+        if (before.len > "true".len) try Backend.expectLeft(cfg, text);
+    }
 }
 
 test "a JavaScript action Bun refuses runs again with Node natively, and the steps after it run" {

@@ -799,6 +799,13 @@ const reclaim_margin: u64 = 16 << 20;
 /// The job's children where steps and services run, when the kernel can group-kill (`Job.split`).
 const steps_name = "steps";
 const services_name = "services";
+/// The child of `steps` that holds what a step left running (`Job.leave`).
+const left_name = "left";
+/// The children of `steps` where the steps run that share a sandbox an earlier one left running,
+/// one for each (`Job.entered`).
+const entered_prefix = "entered-";
+/// In one of those, where the step's own processes are, apart from its helper: what a stop kills.
+pub const entered_step = "/step";
 
 /// One job's cgroup.
 pub const Job = struct {
@@ -968,6 +975,48 @@ pub const Job = struct {
         return j;
     }
 
+    /// What a step left running moved to a child of `steps`, so that the steps after it can have
+    /// their own beside it, each killed for memory as a group and paused with `steps`. Of what was
+    /// left, a kill takes only the process that ran out, as on GitHub: not a server beside it, nor
+    /// the PID 1 under every later step. False when it forks faster than it can be moved: all then
+    /// stay one cgroup, without the group kill.
+    pub fn leave(j: Job, arena: Allocator, io: std.Io) bool {
+        const steps = j.steps_dir orelse return false;
+        _ = write(arena, steps, "memory.oom.group", "0");
+        const left = std.fmt.allocPrint(arena, "{s}/" ++ left_name, .{steps}) catch return false;
+        mkdir(arena, left) catch return false;
+        var buf: [64 * 1024]u8 = undefined;
+        // What a process forks is where its parent is, so each round leaves fewer.
+        for (0..100) |_| {
+            const procs = readIn(io, steps, "cgroup.procs", &buf) catch return false;
+            if (procs.len == 0) return write(arena, steps, "cgroup.subtree_control", "+memory") == .SUCCESS;
+            var pids = std.mem.tokenizeScalar(u8, procs, '\n');
+            while (pids.next()) |pid| _ = write(arena, left, "cgroup.procs", pid);
+        }
+        return false;
+    }
+
+    /// `leave` undone, once nothing of what was left runs: the steps are in `steps` again.
+    pub fn unleave(j: Job, arena: Allocator) void {
+        const steps = j.steps_dir orelse return;
+        _ = write(arena, steps, "cgroup.subtree_control", "-memory");
+        _ = write(arena, steps, "memory.oom.group", "1");
+    }
+
+    /// The cgroup of the `n`th step in a sandbox an earlier one left running.
+    pub fn entered(j: Job, arena: Allocator, n: u32) ![]const u8 {
+        const dir = try std.fmt.allocPrint(arena, "{s}/" ++ entered_prefix ++ "{d}", .{ j.stepsDir(), n });
+        try mkdir(arena, dir);
+        _ = write(arena, dir, "memory.oom.group", "1");
+        return dir;
+    }
+
+    /// Whether the kernel can kill a cgroup whole (Linux 5.14), as stopping such a step needs.
+    pub fn canKill(j: Job, arena: Allocator) bool {
+        const p = std.fmt.allocPrintSentinel(arena, "{s}/cgroup.kill", .{j.dir}, 0) catch return false;
+        return linux.errno(linux.access(p, linux.W_OK)) == .SUCCESS;
+    }
+
     /// The `steps` child with `memory.oom.group`, and a `services` one without. The kernel's flag
     /// kills the victim's whole group (the highest cgroup with it, below the one whose limit ran
     /// out), so it goes where only steps are: set on the job it would take a service and the
@@ -1078,6 +1127,7 @@ pub const Job = struct {
         const p = arena.dupeSentinel(u8, j.dir, 0) catch return false;
         // The killed processes leave the cgroup as they exit, which takes a moment.
         for (0..200) |_| {
+            if (io) |i| removeEntered(arena, i, std.fmt.allocPrint(arena, "{s}/" ++ steps_name, .{j.dir}) catch "");
             removeEmpty(arena, j.dir, steps_name);
             removeEmpty(arena, j.dir, services_name);
             switch (linux.errno(linux.rmdir(p))) {
@@ -1092,6 +1142,19 @@ pub const Job = struct {
         return false;
     }
 };
+
+/// The children of `steps` that are empty (`Job.leave`, `Job.entered`), removed.
+fn removeEntered(arena: Allocator, io: std.Io, steps: []const u8) void {
+    var dir = std.Io.Dir.cwd().openDir(io, steps, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |e| {
+        if (e.kind != .directory) continue;
+        const step = std.fmt.allocPrint(arena, "{s}" ++ entered_step, .{e.name}) catch return;
+        removeEmpty(arena, steps, step);
+        removeEmpty(arena, steps, e.name);
+    }
+}
 
 /// `dir/name` removed if it is there and empty; the kernel refuses any other.
 fn removeEmpty(arena: Allocator, dir: []const u8, name: []const u8) void {

@@ -19,7 +19,8 @@
 //! none, the host's /etc/resolv.conf and /etc/hosts, a /dev of a few nodes, /proc for the step's
 //! PID namespace with runc's masked and read-only paths, the working directory made when it is
 //! missing, umask 022, Docker's default capability set and seccomp profile (its allow list,
-//! `seccomp.zig`), and killing every process of the step when its first one ends.
+//! `seccomp.zig`), and killing every process of the step when its first one ends (unless the steps after it are to
+//! find them: `Spec.keep`, "a step's processes that outlive it").
 //!
 //! Every path inside the overlay is resolved inside it (`openIn`): the layers are the steps' to
 //! write, and a symlink a step left must not send the helper to the host's files.
@@ -143,6 +144,32 @@ pub const Spec = struct {
     /// starts as the job's root, none for one that starts as another user (the runner user's
     /// sudo). A rootless runner always sets it.
     no_new_privs: ?bool = null,
+    /// A step of the job's: what it leaves running in the background lives until the job ends, as
+    /// on GitHub (`Kept`). Otherwise its first process's end is every process's. Only on a root
+    /// runner (`mapped`), with a cgroup.
+    keep: bool = false,
+    /// The sandbox an earlier step left running (`Kept`): this one runs in it (`enterStep`)
+    /// rather than on an overlay of its own, or, a Docker action's `container`, shares its files.
+    enter: ?Enter = null,
+
+    /// PID 1's namespaces and root, as descriptors the helper inherits.
+    pub const Enter = struct {
+        user: linux.fd_t,
+        mnt: linux.fd_t,
+        uts: linux.fd_t,
+        ipc: linux.fd_t,
+        pid: linux.fd_t,
+        net: linux.fd_t,
+        root: linux.fd_t,
+        /// A cgroup for this step's processes, below the steps', which the helper makes: a stop
+        /// of the step reaches them and nothing an earlier step left.
+        step_cgroup: []const u8 = "",
+        /// The binds (`Spec.binds`) made since the kept step began, for this step alone.
+        binds: []const Bind = &.{},
+        /// A Docker action's: the job's user, by the container's ids, who is given what its root
+        /// makes or changes in the shares (`giveChanged`). Null when that user is root.
+        give: ?struct { uid: u32, gid: u32 } = null,
+    };
 
     pub const Docker = struct {
         /// A FIFO (absolute), which the runner made and holds open for reading: the container's
@@ -347,10 +374,43 @@ pub const Ended = struct {
     helper: phases.Helper = .{},
     spawned: u64 = 0,
     ended: u64 = 0,
+    /// The step left processes running, and its helper keeps them (`Spec.keep`): the caller's to
+    /// stop.
+    kept: ?Kept = null,
 };
 
+/// A step that ended with processes of its own still running (`Spec.keep`): its helper, which
+/// goes on discarding what they print, and holds their sandbox until `stop`.
+pub const Kept = struct {
+    child: std.process.Child,
+    lifeline: std.Io.File,
+    /// The sandbox's PID 1 (`reapAll`), by the runner's own PID namespace; 0 for a step that ran in
+    /// an earlier one's sandbox, whose helper only holds its output.
+    pid: linux.pid_t,
+
+    /// Every process of the sandbox killed, and the helper waited for.
+    pub fn stop(k: *Kept, io: std.Io) void {
+        k.lifeline.close(io);
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        _ = k.child.wait(io) catch |e| std.log.debug("native: a kept step's helper: {t}", .{e});
+    }
+};
+
+/// The helper's line for `Ended.kept` on its stderr, after its phases': PID 1 and the step's code.
+const kept_prefix = "zr-kept ";
+
+fn takeKept(text: []const u8) ?struct { pid: linux.pid_t, code: i32 } {
+    if (!std.mem.startsWith(u8, text, kept_prefix)) return null;
+    var it = std.mem.tokenizeAny(u8, text[kept_prefix.len..], " \n");
+    const pid = std.fmt.parseInt(linux.pid_t, it.next() orelse return null, 10) catch return null;
+    const code = std.fmt.parseInt(i32, it.next() orelse return null, 10) catch return null;
+    return .{ .pid = pid, .code = code };
+}
+
 /// Starts the helper and streams the step's output to `out` (`Output.chunk`) as it arrives;
-/// returns once the step and every process it started have ended. `Running` lets another task
+/// returns once the step and every process it started have ended, or, with `Spec.keep`, once the
+/// step has and what it left running is the caller's (`Ended.kept`). `Running` lets another task
 /// stop it (`Running.kill`).
 pub fn run(
     arena: Allocator,
@@ -363,6 +423,9 @@ pub fn run(
     const argv = try std.mem.concat(arena, []const u8, &.{ argv_prefix, &.{command} });
     // Nothing of the runner's environment (its tokens among it): the step's is in the spec.
     var empty: std.process.Environ.Map = .init(arena);
+    var inherit: std.ArrayList(std.Io.File) = .empty;
+    if (spec.enter) |e| for ([_]linux.fd_t{ e.user, e.mnt, e.uts, e.ipc, e.pid, e.net, e.root }) |fd|
+        try inherit.append(arena, .{ .handle = fd, .flags = .{ .nonblocking = false } });
     const spawned = phases.now();
     var child = try std.process.spawn(io, .{
         .argv = argv,
@@ -370,6 +433,7 @@ pub fn run(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
+        .inherit_files = inherit.items,
     });
     // The spec holds the step's secrets: through a pipe, never on disk or on a command line. One
     // line (JSON's strings escape their newlines); the pipe then stays open as the lifeline.
@@ -435,9 +499,23 @@ fn finish(
         if (n == 0) break;
         try failure.appendSlice(arena, buf[0..n]);
     }
+    const said = phases.Helper.take(failure.items);
+    // What a stop reached first is ended by it: waited for, as any stopped step.
+    if (takeKept(said.rest)) |k| if (running.release(io)) |lifeline| {
+        child.stdout.?.close(io);
+        child.stdout = null;
+        child.stderr.?.close(io);
+        child.stderr = null;
+        return .{
+            .code = k.code,
+            .failure = "",
+            .helper = said.helper,
+            .ended = phases.now(),
+            .kept = .{ .child = child.*, .lifeline = lifeline, .pid = k.pid },
+        };
+    };
     const term = try child.wait(io);
     const waited = phases.now();
-    const said = phases.Helper.take(failure.items);
     const code: i32 = switch (term) {
         .exited => |c| c,
         .signal => |s| 128 + @as(i32, @intCast(@backingInt(s))),
@@ -446,7 +524,7 @@ fn finish(
     const killed = running.wasKilled(io);
     return .{
         .code = if (killed and code == 0) stopped_code else code,
-        .failure = std.mem.trimEnd(u8, said.rest, "\n"),
+        .failure = if (takeKept(said.rest) != null) "" else std.mem.trimEnd(u8, said.rest, "\n"),
         .killed = killed,
         .helper = said.helper,
         .ended = waited,
@@ -538,6 +616,16 @@ pub const Running = struct {
         r.mu.lockUncancelable(io);
         defer r.mu.unlock(io);
         return r.killed;
+    }
+
+    /// The lifeline of a step that ended and is kept (`Kept`), the caller's now; null when it was
+    /// stopped or warned before.
+    fn release(r: *Running, io: std.Io) ?std.Io.File {
+        r.mu.lockUncancelable(io);
+        defer r.mu.unlock(io);
+        if (r.killed) return null;
+        defer r.lifeline = null;
+        return r.lifeline;
     }
 
     fn end(r: *Running, io: std.Io) void {
@@ -639,7 +727,7 @@ pub fn openIn(
     for (0..open_tries) |try_no| {
         const rc = linux.syscall4(
             .openat2,
-            @as(usize, @bitCast(@as(isize, root))),
+            fdArg(root),
             @intFromPtr(path),
             @intFromPtr(&how),
             @sizeOf(OpenHow),
@@ -812,7 +900,9 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
     // First, so every process the step makes, and this helper, is held to the job's limits.
     if (spec.cgroup) |dir| joinCgroup(arena, dir);
     // Before anything is forked, so the step's processes and its children inherit it.
-    setOomScoreAdj(spec.env);
+    // One whose sandbox may be kept, or is, gives it to the step's processes alone (`OomScore`).
+    const score: ?OomScore = if (spec.container == null and (spec.keep or spec.enter != null)) .open() else null;
+    if (score == null) setOomScoreAdj(spec.env);
     // Files a step creates get the modes they get under runc.
     _ = linux.syscall1(.umask, 0o022);
     check("chdir to the job directory", linux.chdir(z(arena, spec.root)));
@@ -820,6 +910,7 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
     // helper is still the host's user that may.
     const status: linux.fd_t = if (spec.service) |s| health.openStatus(arena, s.status) else -1;
     const stderr: linux.fd_t = if (spec.docker) |d| openStderr(arena, d.stderr) else -1;
+    if (spec.enter) |e| if (spec.container == null) return enterStep(arena, spec, e, score.?, marks, early);
     const trees = openTrees(arena, spec);
 
     // 1. The user namespace, and the overlay mounted in a mount namespace the helper owns. The
@@ -839,7 +930,10 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
             // root's), the overlay mounted, and only then into the namespace.
             if (spec.netns) |p| joinNetns(arena, p);
             serviceNetwork(arena, spec);
-            const userns = jobUserns(spec);
+            const userns = if (spec.enter != null and spec.container.?.owner != null)
+                swappedUserns(spec, spec.container.?.owner.?)
+            else
+                jobUserns(spec);
             // The cache volumes' on-disk ids, seen as the job's.
             var volumes = false;
             for (spec.binds) |bd| volumes = volumes or bd.volume or bd.host_path;
@@ -852,12 +946,12 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
             marks.namespaces = phases.now();
             // A container for another user than the job's: the job's overlay, and so the shares,
             // are seen through the ids that swap the two (`jobView`), in this mount namespace.
-            const view: ?JobView = if (spec.container) |c|
+            const view: ?JobView = if (spec.enter != null) null else if (spec.container) |c|
                 (if (c.owner) |o| jobView(arena, spec, o) else null)
             else
                 null;
             const slot_dir: ?[]const u8 = if (view != null) job_view_dir else null;
-            lowers = idmapLowers(arena, lowers, image_layers, spec.canonical, if (view) |v| v.canonical else userns, slot_dir);
+            if (spec.enter == null) lowers = idmapLowers(arena, lowers, image_layers, spec.canonical, if (view) |v| v.canonical else userns, slot_dir);
             marks.idmap = phases.now();
             var job_spec = spec;
             if (view != null) {
@@ -866,7 +960,7 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
             } else if (spec.upper_canonical) {
                 canonicalUpper(arena, spec, &job_spec);
             }
-            mountOverlay(arena, job_spec, lowers, false);
+            if (spec.enter) |e| bindKept(arena, spec, e) else mountOverlay(arena, job_spec, lowers, false);
             if (view) |v| {
                 _ = linux.close(v.canonical);
                 _ = linux.close(v.slot);
@@ -997,7 +1091,11 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
         else
             bindSecretIn(arena, files_root, f, i);
     }
-    if (files_root != root) _ = linux.close(files_root);
+    const give = if (spec.enter) |e| e.give != null else false;
+    if (files_root != root and !give) _ = linux.close(files_root);
+    // The clock files are stamped by, which may be a tick behind the exact one.
+    var began: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME_COARSE, &began);
 
     // 3. PID 1, told by `alive` whether the helper is still there once it has re-armed its
     // parent-death signal; then until the step ends or the lifeline closes.
@@ -1007,11 +1105,25 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
     const workdir = z(arena, spec.workdir);
     var alive: [2]linux.fd_t = undefined;
     check("make a pipe", linux.pipe2(&alive, .{ .CLOEXEC = true }));
+    // A step whose processes may be kept: PID 1 is the helper's own (`reapAll`), which says here how
+    // the step's program ended and hears whether it is to stay, and the output comes through the helper, which can then end it
+    // for the runner while a process still holds it.
+    var output: [2]linux.fd_t = .{ -1, -1 };
+    var report: [2]linux.fd_t = .{ -1, -1 };
+    if (spec.keep) {
+        check("make the output's pipe", linux.pipe2(&output, .{ .CLOEXEC = true }));
+        check("make a socket", linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &report));
+    }
     marks.root = phases.now();
-    const pid = linux.fork();
-    check("fork", pid);
+    if (score) |o| o.raise(spec.env);
+    const pid = checked("fork", linux.fork());
+    if (pid != 0) if (score) |o| o.restore();
     if (pid == 0) {
         _ = linux.close(alive[1]);
+        if (spec.keep) {
+            check("take the output's pipe", linux.dup2(output[1], 1));
+            for ([_]linux.fd_t{ output[0], output[1], report[0] }) |fd| _ = linux.close(fd);
+        }
         // no_new_privs on a rootless runner always. On a root runner a setuid program can reach
         // only the job's own root, bounded still by the capabilities and seccomp below: a
         // service or API container goes without the flag unless it asked for it, as in Docker,
@@ -1022,17 +1134,29 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
         else
             .{ .search = .{ .name = spec.argv[0], .env = env } };
         const in_image = spec.container != null or spec.docker != null;
-        stepInit(arena, root, shmSize(spec), workdir, spec.uid, spec.gid, spec.groups, nnp, alive[0], in_image, stderr, pty, program, argv, envp);
+        stepInit(arena, root, shmSize(spec), workdir, spec.uid, spec.gid, spec.groups, nnp, alive[0], in_image, stderr, pty, program, argv, envp, report[1]);
     }
     _ = linux.close(alive[0]);
     // The child has its own: the FIFO's end is the container's processes' alone, and so is the
     // pty's socket, so the reader hears its end if PID 1 fails before it hands the pty over.
     if (stderr >= 0) _ = linux.close(stderr);
     if (pty.sock >= 0) _ = linux.close(pty.sock);
+    var kept = false;
     const st = if (spec.service) |s|
-        health.supervise(arena, spec, s, @intCast(pid), root, status, env)
-    else
-        superviseStep(@intCast(pid), spec.container != null or spec.docker != null, early);
+        health.supervise(arena, spec, s, pid, root, status, env)
+    else if (spec.keep) blk: {
+        _ = linux.close(output[1]);
+        _ = linux.close(report[1]);
+        var step: KeptStep = .{
+            .pid = pid,
+            .output = output[0],
+            .report = report[0],
+            .warning = .init(null),
+        };
+        const st = step.supervise(early);
+        kept = step.kept;
+        break :blk st;
+    } else superviseStep(pid, spec.container != null or spec.docker != null, early);
     // The container's processes are gone with its PID 1, and with them every end of the pty's
     // slave: the reader takes what is left in the pty and ends.
     if (pty_reader) |r| waitReader(r);
@@ -1043,15 +1167,508 @@ fn runStep(arena: Allocator, spec: Spec, marks: *phases.Helper, early: []const u
         if (f.build_secret) continue;
         unlinkAt(arena, root, f.path);
     };
+    if (give) for (spec.container.?.shares) |sh|
+        giveChanged(arena, files_root, sh.from, began, spec.enter.?.give.?.uid, spec.enter.?.give.?.gid);
     // Deepest first: a build secret's file, then the directories made for it, each if still empty.
     var k = stubs.items.len;
     while (k > 0) {
         k -= 1;
         removeIn(arena, root, stubs.items[k]);
     }
+    if (kept) holdKept(marks, pid, codeOf(st), output[0]);
+    return codeOf(st);
+}
+
+/// A wait status as a shell reports it: the exit code, or 128 and the signal.
+fn codeOf(st: u32) u8 {
     if (linux.W.IFEXITED(st)) return linux.W.EXITSTATUS(st);
     if (linux.W.IFSIGNALED(st)) return @truncate(128 + @backingInt(linux.W.TERMSIG(st)));
     return 128;
+}
+
+// --- a step's processes that outlive it ---
+//
+// On GitHub what a step leaves running (`npm start &`, a database an action started) runs until the
+// job ends, and later steps use it. Here a step is a sandbox, so what it leaves keeps its sandbox:
+// its PID 1 is `reapAll`, not the step's shell; its helper tells the runner the step's end, and
+// stays (`holdKept`); and every later step of the job runs inside that sandbox (`enterStep`), with
+// the same processes, files, /tmp, sockets and shared memory, in a cgroup of its own, so a stop
+// of the step is not a stop of what was there before it. The runner stops the helper when the job
+// ends (`Kept.stop`).
+
+/// How long a step that left something running is waited for once its program has ended: until
+/// what is left ends too, or prints nothing for `quiet_ms`; never past `drain_ms`, which is what
+/// GitHub's runner gives the output of such a step (`ProcessInvoker.cs`).
+const quiet_ms = 1000;
+const drain_ms = 5000;
+
+/// A step under `Spec.keep`, watched by its helper: in the sandbox it made (`report`) or one it
+/// entered (`cgroup`).
+const KeptStep = struct {
+    /// PID 1, or the step's own process in a sandbox it entered.
+    pid: linux.pid_t,
+    /// What the step prints, passed on to the runner. -1 once every process has let go of it.
+    output: linux.fd_t,
+    /// Where PID 1 says how the step's program ended (`reapAll`); -1 once it has.
+    report: linux.fd_t = -1,
+    /// `report` then, where PID 1 is told to stay (`stay`).
+    pid1: linux.fd_t = -1,
+    cgroup: ?StepCgroup = null,
+    warning: Warning,
+    warned: bool = false,
+    /// Whether what is left is kept: else it is killed once the step's program has ended.
+    keep: bool = true,
+    /// Set by `supervise`: processes are left, and are kept.
+    kept: bool = false,
+
+    /// Until the step has ended: its program's wait status. As `superviseStep`, but for what may
+    /// still run after.
+    fn supervise(s: *KeptStep, early: []const u8) u32 {
+        const pidfd = checked("watch the step", linux.pidfd_open(s.pid, 0));
+        defer _ = linux.close(pidfd);
+        var status: ?u32 = null;
+        var ended_at: u64 = 0;
+        var heard_at: u64 = 0;
+        var stopped = false;
+        for (early) |byte| stopped = stopped or !s.warn(byte);
+        while (!stopped) {
+            s.warning.tend();
+            var wait_ms: i32 = if (s.warning.busy()) 20 else -1;
+            if (status != null) {
+                // A step that was warned and has ended takes what it left with it.
+                if (s.warned or !s.keep) break;
+                const now = nowMs();
+                const until = @min(ended_at + drain_ms, @max(ended_at, heard_at) + quiet_ms);
+                if (now >= until) {
+                    s.kept = s.stay();
+                    if (!s.kept) {
+                        _ = waitFor(s.pid);
+                        s.finishOutput();
+                    }
+                    return status.?;
+                }
+                wait_ms = std.math.lossyCast(i32, until - now);
+            }
+            // In a sandbox it entered, the step is over once its program has ended and nothing
+            // holds its output: what else it left is the sandbox's.
+            if (s.cgroup != null and status != null and s.output < 0) return status.?;
+            var fds = [_]linux.pollfd{
+                .{ .fd = 0, .events = linux.POLL.IN, .revents = 0 },
+                .{ .fd = if (s.cgroup != null and status != null) -1 else pidfd, .events = linux.POLL.IN, .revents = 0 },
+                .{ .fd = s.report, .events = linux.POLL.IN, .revents = 0 },
+                .{ .fd = s.output, .events = linux.POLL.IN, .revents = 0 },
+            };
+            const n = linux.poll(&fds, fds.len, wait_ms);
+            if (linux.errno(n) == .INTR) continue;
+            check("wait for the step or its stop", n);
+            if (fds[0].revents != 0) {
+                var byte: [1]u8 = undefined;
+                const got = linux.read(0, &byte, 1);
+                if (linux.errno(got) == .INTR) continue;
+                stopped = got != 1 or !s.warn(byte[0]);
+                continue;
+            }
+            if (fds[3].revents != 0) {
+                heard_at = nowMs();
+                if (!passOn(s.output, 1)) s.closeOutput();
+            }
+            if (fds[2].revents != 0) {
+                var st: u32 = 0;
+                const got = linux.read(s.report, std.mem.asBytes(&st), @sizeOf(u32));
+                if (linux.errno(got) == .INTR) continue;
+                s.pid1 = s.report;
+                s.report = -1;
+                if (got == @sizeOf(u32)) {
+                    status = st;
+                    ended_at = nowMs();
+                }
+                continue;
+            }
+            if (fds[1].revents != 0) {
+                // PID 1 ends last, with the program's own code; it says that first, so only one
+                // that was killed has said nothing.
+                const st = waitFor(s.pid);
+                if (s.cgroup == null) {
+                    s.finishOutput();
+                    return status orelse st;
+                }
+                status = st;
+                ended_at = nowMs();
+            }
+        }
+        s.warning.drop();
+        if (s.cgroup) |c| c.kill() else _ = linux.kill(s.pid, .KILL);
+        // Reaped above already when its program ended in a sandbox it entered.
+        const st = if (s.cgroup != null and status != null) status.? else waitFor(s.pid);
+        s.finishOutput();
+        return status orelse st;
+    }
+
+    /// PID 1 told to outlive what is left: the job's next steps run in its sandbox, and the kernel
+    /// ends them with it. False if it is ending already, with nothing left. One a step entered has
+    /// been told.
+    fn stay(s: *KeptStep) bool {
+        if (s.cgroup != null) return true;
+        while (true) {
+            const n = linux.sendto(s.pid1, "s", 1, linux.MSG.NOSIGNAL, null, 0);
+            if (linux.errno(n) != .INTR) return linux.errno(n) == .SUCCESS;
+        }
+    }
+
+    /// `Warning.take`, for a step in a sandbox it entered told to its cgroup's processes: `kill(-1)`
+    /// would tell what earlier steps left too.
+    fn warn(s: *KeptStep, byte: u8) bool {
+        s.warned = true;
+        const c = s.cgroup orelse return s.warning.take(byte);
+        const sig = Warning.signalOf(byte) orelse return false;
+        c.signal(sig);
+        return true;
+    }
+
+    /// The rest of the output, once nothing is left to write to it.
+    fn finishOutput(s: *KeptStep) void {
+        while (s.output >= 0) if (!passOn(s.output, 1)) s.closeOutput();
+    }
+
+    fn closeOutput(s: *KeptStep) void {
+        _ = linux.close(s.output);
+        s.output = -1;
+    }
+};
+
+fn nowMs() u64 {
+    return phases.now() / std.time.ns_per_ms;
+}
+
+fn waitFor(pid: linux.pid_t) u32 {
+    var status: i32 = 0;
+    while (true) {
+        const rc = linux.waitpid(pid, &status, 0);
+        if (linux.errno(rc) == .INTR) continue;
+        check("wait for the step", rc);
+        return waitStatus(status);
+    }
+}
+
+/// What the pipe `from` holds moved to `to` (`splice`: not copied through the helper). False at its
+/// end, or once nobody reads `to`.
+fn passOn(from: linux.fd_t, to: linux.fd_t) bool {
+    const splice_f_move = 1;
+    while (true) {
+        const n = linux.syscall6(.splice, fdArg(from), 0, fdArg(to), 0, 1 << 20, splice_f_move);
+        switch (linux.errno(n)) {
+            .SUCCESS => return n > 0,
+            .INTR => {},
+            else => return false,
+        }
+    }
+}
+
+/// The helper of a step that ended and left something running (`KeptStep`): the runner told, its
+/// ends of the step's output and its own errors closed, then here until the lifeline closes, with
+/// what is printed thrown away, so a process that prints is neither held up nor ended by it. `pid`
+/// is the sandbox's PID 1, or 0 for a step in a sandbox it entered.
+fn holdKept(marks: *phases.Helper, pid: linux.pid_t, code: u8, output_in: linux.fd_t) noreturn {
+    marks.end = phases.now();
+    var buf: [256]u8 = undefined;
+    const line = marks.line(&buf);
+    _ = linux.write(2, line.ptr, line.len);
+    const said = std.fmt.bufPrint(&buf, kept_prefix ++ "{d} {d}\n", .{ pid, code }) catch oom();
+    _ = linux.write(2, said.ptr, said.len);
+    // The helper's /dev is the step's now (`pivot_root`), and a process of the job's could have put
+    // anything there: a pipe nobody reads stands for /dev/null.
+    var sink: [2]linux.fd_t = undefined;
+    check("make a pipe", linux.pipe2(&sink, .{ .CLOEXEC = true }));
+    for ([_]linux.fd_t{ 1, 2 }) |fd| _ = linux.dup2(sink[1], fd);
+    var output = output_in;
+    var scrap: [64 * 1024]u8 = undefined;
+    while (true) {
+        var fds = [_]linux.pollfd{
+            .{ .fd = 0, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = output, .events = linux.POLL.IN, .revents = 0 },
+        };
+        if (linux.errno(linux.poll(&fds, fds.len, -1)) != .SUCCESS) continue;
+        if (fds[0].revents != 0) break;
+        if (fds[1].revents != 0) {
+            const n = linux.read(output, &scrap, scrap.len);
+            if (linux.errno(n) == .INTR) continue;
+            if (linux.errno(n) != .SUCCESS or n == 0) {
+                _ = linux.close(output);
+                output = -1;
+            }
+        }
+    }
+    if (pid > 0) {
+        _ = linux.kill(pid, .KILL);
+        _ = waitFor(pid);
+    }
+    linux.exit_group(0);
+}
+
+/// PID 1 of a step whose processes may be kept: the step's program is its child (forked here, the
+/// caller goes on as it), and it reaps whatever is orphaned to it. It says on `report` how the
+/// program ended, and ends itself, with the program's code, once no process is left, unless it was
+/// told there to stay (`KeptStep.stay`): then only its helper ends it. It runs no
+/// code of the job's and reads nothing of it; not dumpable, so the job's root can neither trace
+/// it nor reach the runner's binary or a descriptor through its /proc.
+fn reapAll(report: linux.fd_t) void {
+    check("not be dumpable", linux.prctl(@backingInt(linux.PR.SET_DUMPABLE), 0, 0, 0, 0));
+    const program = checked("fork the step's program", linux.fork());
+    if (program == 0) {
+        _ = linux.close(report);
+        return;
+    }
+    const devnull = checked("open /dev/null", linux.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0));
+    for ([_]linux.fd_t{ 0, 1, 2 }) |fd| _ = linux.dup2(devnull, fd);
+    const only: linux.fd_t = 3;
+    if (report != only) _ = linux.dup2(report, only);
+    _ = linux.close_range(only + 1, std.math.maxInt(linux.fd_t), .{ .UNSHARE = false, .CLOEXEC = false });
+    _ = linux.chdir("/");
+    // Blocked, it stays pending until it is waited for below. The program was forked without it.
+    var child_ended = linux.sigemptyset();
+    linux.sigaddset(&child_ended, .CHLD);
+    _ = linux.sigprocmask(linux.SIG.BLOCK, &child_ended, null);
+    var code: u8 = 128;
+    var stays = false;
+    while (true) {
+        var status: i32 = 0;
+        const pid = linux.waitpid(-1, &status, 0);
+        switch (linux.errno(pid)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            // No child is left, and every process here is its child, one's descendant, or of a step
+            // that entered, whose orphans are its children yet.
+            else => {
+                if (!stays) stays = toldToStay(only);
+                if (!stays) linux.exit_group(code);
+                _ = linux.syscall4(.rt_sigtimedwait, @intFromPtr(&child_ended), 0, 0, linux.NSIG / 8);
+                continue;
+            },
+        }
+        if (pid != fdArg(program)) continue;
+        const st = waitStatus(status);
+        code = codeOf(st);
+        _ = linux.write(only, std.mem.asBytes(&st), @sizeOf(u32));
+    }
+}
+
+/// Whether PID 1's helper told it to stay. Nothing can be said after: a helper that tries hears
+/// that PID 1 is ending (EPIPE), so the two never differ on it.
+fn toldToStay(report: linux.fd_t) bool {
+    _ = linux.shutdown(report, linux.SHUT.RD);
+    var byte: [1]u8 = undefined;
+    const n = linux.recvfrom(report, &byte, 1, linux.MSG.DONTWAIT, null, null);
+    return linux.errno(n) == .SUCCESS and n == 1;
+}
+
+/// The cgroup of a step in a sandbox it entered (`Spec.Enter.step_cgroup`), opened while the helper
+/// is still the host's root: the kernel goes by who opened it.
+const StepCgroup = struct {
+    procs: linux.fd_t,
+    end: linux.fd_t,
+
+    fn make(arena: Allocator, dir: []const u8) StepCgroup {
+        const e = linux.errno(linux.mkdir(z(arena, dir), 0o755));
+        if (e != .SUCCESS and e != .EXIST) fatal(about(arena, "make the step's cgroup", dir), @backingInt(e));
+        return .{ .procs = open(arena, dir, "cgroup.procs", .RDWR), .end = open(arena, dir, "cgroup.kill", .WRONLY) };
+    }
+
+    fn open(arena: Allocator, dir: []const u8, name: []const u8, mode: std.posix.ACCMODE) linux.fd_t {
+        const path = std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, name }) catch oom();
+        const rc = linux.open(z(arena, path), .{ .ACCMODE = mode, .CLOEXEC = true }, 0);
+        return checked(about(arena, "open the step's", name), rc);
+    }
+
+    fn join(c: StepCgroup) void {
+        check("join the step's cgroup", linux.write(c.procs, "0", 1));
+    }
+
+    fn kill(c: StepCgroup) void {
+        check("stop the step", linux.write(c.end, "1", 1));
+    }
+
+    fn signal(c: StepCgroup, sig: linux.SIG) void {
+        var buf: [64 * 1024]u8 = undefined;
+        const n = linux.pread(c.procs, &buf, buf.len, 0);
+        if (linux.errno(n) != .SUCCESS) return;
+        var it = std.mem.tokenizeScalar(u8, buf[0..n], '\n');
+        while (it.next()) |word| {
+            const pid = std.fmt.parseInt(linux.pid_t, word, 10) catch continue;
+            if (pid > 0) _ = linux.kill(pid, sig);
+        }
+    }
+};
+
+/// What the helper says when a sandbox takes no new process, before anything of the step has run.
+pub const enter_refused = "start a process in the sandbox an earlier step left";
+
+/// A step in the sandbox an earlier one left running. Its namespaces are joined, then its mount
+/// namespace copied: the files are the same ones, and what is mounted for this step (a secret's
+/// file, a runtime's directory) is this step's alone, gone with it.
+fn enterStep(arena: Allocator, spec: Spec, e: Spec.Enter, score: OomScore, marks: *phases.Helper, early: []const u8) u8 {
+    const group: StepCgroup = .make(arena, e.step_cgroup);
+    const trees = arena.alloc(linux.fd_t, e.binds.len) catch oom();
+    for (e.binds, trees) |bd, *t| t.* = cloneBind(arena, bd);
+    check("enter the job's network", linux.setns(e.net, linux.CLONE.NEWNET));
+    check("enter the job's user namespace", linux.setns(e.user, linux.CLONE.NEWUSER));
+    check("setgroups", linux.setgroups(0, no_groups));
+    check("setgid", linux.setgid(0));
+    check("setuid", linux.setuid(0));
+    marks.namespaces = phases.now();
+    marks.idmap = marks.namespaces;
+    check("enter the job's files", linux.setns(e.mnt, linux.CLONE.NEWNS));
+    check("enter the job's files", linux.fchdir(e.root));
+    check("enter the job's files", linux.chroot("."));
+    check("unshare(mount)", linux.unshare(linux.CLONE.NEWNS));
+    makePrivate();
+    const root = checked("open the job's files", linux.open("/", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0));
+    marks.overlay = phases.now();
+    for (e.binds, trees) |bd, tree| {
+        if (bd.make) makeDirsIn(arena, root, bd.at, null);
+        const target = targetIn(arena, root, bd.at, false) orelse fatal(about(arena, "find", bd.at), @as(u32, 2));
+        defer _ = linux.close(target);
+        moveTree(arena, tree, target, bd.at);
+        _ = linux.close(tree);
+    }
+    marks.binds = phases.now();
+    enterFiles(arena, root, spec.files);
+    const env = withHome(arena, root, spec);
+    check("enter the job's hostname", linux.setns(e.uts, linux.CLONE.NEWUTS));
+    check("enter the job's IPC", linux.setns(e.ipc, linux.CLONE.NEWIPC));
+    // Until the program's exec the child runs the runner's binary among the job's processes, which may
+    // not trace it nor open that binary through its /proc.
+    check("not be dumpable", linux.prctl(@backingInt(linux.PR.SET_DUMPABLE), 0, 0, 0, 0));
+    check("enter the job's processes", linux.setns(e.pid, linux.CLONE.NEWPID));
+    const argv = zList(arena, spec.argv);
+    const envp = zList(arena, env);
+    const workdir = z(arena, spec.workdir);
+    var alive: [2]linux.fd_t = undefined;
+    var output: [2]linux.fd_t = undefined;
+    check("make a pipe", linux.pipe2(&alive, .{ .CLOEXEC = true }));
+    check("make the output's pipe", linux.pipe2(&output, .{ .CLOEXEC = true }));
+    marks.root = phases.now();
+    score.raise(spec.env);
+    const pid = linux.fork();
+    if (pid != 0) score.restore();
+    if (linux.errno(pid) != .SUCCESS) {
+        // Its PID 1 is ending, or the job is out of processes. The runner may run the step in a new
+        // sandbox (`Backend.execIn`), over these files.
+        check("return to the job's files", linux.setns(e.mnt, linux.CLONE.NEWNS));
+        for (spec.files) |f| if (!f.keep) unlinkAt(arena, e.root, f.path);
+        check(enter_refused, pid);
+    }
+    if (pid == 0) {
+        _ = linux.close(alive[1]);
+        group.join();
+        armParentDeath(alive[0]);
+        check("take the output's pipe", linux.dup2(output[1], 1));
+        for ([_]linux.fd_t{ e.user, e.mnt, e.uts, e.ipc, e.pid, e.net, e.root }) |fd| _ = linux.close(fd);
+        _ = linux.mkdir(workdir, 0o755);
+        check("chdir to the working directory", linux.chdir(workdir));
+        const nnp = spec.no_new_privs orelse (spec.uid == 0);
+        startProgram(arena, spec.uid, spec.gid, spec.groups, nnp, alive[0], false, -1, -1, .{ .path = spec.exec }, argv, envp);
+    }
+    _ = linux.close(alive[0]);
+    _ = linux.close(output[1]);
+    var step: KeptStep = .{
+        .pid = checked(enter_refused, pid),
+        .output = output[0],
+        .cgroup = group,
+        .warning = .init(null),
+        .keep = spec.keep,
+    };
+    const st = step.supervise(early);
+    // A secret file's empty target goes from the sandbox's own namespace, where nothing is mounted
+    // on it, which takes this one's mount with it.
+    check("return to the job's files", linux.setns(e.mnt, linux.CLONE.NEWNS));
+    for (spec.files) |f| if (!f.keep) unlinkAt(arena, e.root, f.path);
+    if (step.kept) holdKept(marks, 0, codeOf(st), step.output);
+    return codeOf(st);
+}
+
+/// `files` for a step in a sandbox it entered: one that stays is written there, a secret's to a
+/// tmpfs of this step's mount namespace, unmounted from its place once the file is bound.
+fn enterFiles(arena: Allocator, root: linux.fd_t, files: []const Spec.File) void {
+    var held: linux.fd_t = -1;
+    const staging = "/sys";
+    for (files, 0..) |f, i| {
+        if (f.keep) {
+            writeFileIn(arena, root, f, null);
+            continue;
+        }
+        if (held < 0) {
+            check("mount the tmpfs for secret files", linux.mount(
+                "tmpfs",
+                staging,
+                "tmpfs",
+                linux.MS.NOSUID | linux.MS.NODEV,
+                @intFromPtr("mode=0700,size=16m"),
+            ));
+            const rc = linux.open(staging, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+            held = checked("open the tmpfs for secret files", rc);
+        }
+        const name = z(arena, std.fmt.allocPrint(arena, "{d}", .{i}) catch oom());
+        const new: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true };
+        const fd = checked("write a secret file for the step", linux.openat(held, name, new, f.mode));
+        writeAll(fd, f.contents);
+        _ = linux.close(fd);
+        const at = createIn(arena, root, f.path, f.mode, false);
+        defer _ = linux.close(at);
+        const tree = checked("bind a secret file for the step", openTree(held, name, 0));
+        moveTree(arena, tree, at, f.path);
+        _ = linux.close(tree);
+    }
+    if (held < 0) return;
+    _ = linux.close(held);
+    check("unmount the tmpfs for secret files", linux.umount2(staging, linux.MNT.DETACH));
+}
+
+/// `open_tree(OPEN_TREE_CLONE)`: a detached copy of the mount at `path` from `dirfd`.
+fn openTree(dirfd: linux.fd_t, path: [*:0]const u8, flags: u32) usize {
+    const open_tree_clone = 1;
+    return linux.syscall3(
+        .open_tree,
+        fdArg(dirfd),
+        @intFromPtr(path),
+        open_tree_clone | linux.SOCK.CLOEXEC | flags,
+    );
+}
+
+/// A bind made since the kept step began, as a detached mount, cloned while the helper is the
+/// host's root: a JavaScript action's runtime or a downloaded archive (`Backend.applyMounts`,
+/// `tarball.fetchInto`), read-only host paths of the runner's own. No other kind is added to a job
+/// once its steps run.
+fn cloneBind(arena: Allocator, bd: Spec.Bind) linux.fd_t {
+    if (bd.volume or bd.host_path or bd.tree or bd.optional or !bd.read_only)
+        fatal(about(arena, "bind in a sandbox that runs already", bd.at), @as(u32, 95));
+    const tree = checked(about(arena, "clone the mount of", bd.host), openTree(linux.AT.FDCWD, z(arena, bd.host), 0));
+    var attr: MountAttr = .{ .set = 0x1 | (if (bd.nosuid) @as(u64, 0x2 | 0x4) else 0) };
+    check(about(arena, "make read-only", bd.host), linux.syscall5(
+        .mount_setattr,
+        fdArg(tree),
+        @intFromPtr(""),
+        linux.AT.EMPTY_PATH,
+        @intFromPtr(&attr),
+        @sizeOf(MountAttr),
+    ));
+    return tree;
+}
+
+/// For a Docker action's container while a step's sandbox is kept: that sandbox's files, live, in
+/// place of the job's overlay (an overlay is mounted once: a second one over the same layer would
+/// not see the first's changes).
+fn bindKept(arena: Allocator, spec: Spec, e: Spec.Enter) void {
+    const own = checked("open the helper's mount namespace", linux.open("/proc/self/ns/mnt", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0));
+    defer _ = linux.close(own);
+    check("enter the job's files", linux.setns(e.mnt, linux.CLONE.NEWNS));
+    const at_recursive = 0x8000;
+    const tree = checked("clone the job's files", openTree(e.root, "", linux.AT.EMPTY_PATH | at_recursive));
+    check("return from the job's files", linux.setns(own, linux.CLONE.NEWNS));
+    check("chdir to the job directory", linux.chdir(z(arena, spec.root)));
+    const at = checked("open the job's mount point", linux.open(z(arena, spec.merged), .{ .ACCMODE = .RDONLY, .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0));
+    moveTree(arena, tree, at, spec.merged);
+    _ = linux.close(tree);
+    _ = linux.close(at);
 }
 
 /// The write end of an API container's stderr FIFO (`Spec.Docker`). Its reader is the runner's,
@@ -1645,6 +2262,44 @@ fn pickOomScoreAdj(env: []const []const u8, current: i32) i32 {
     return @max(want, current);
 }
 
+/// This helper's `oom_score_adj`, raised for what it forks and then back to the runner's. A sandbox
+/// that is kept ends with its helper or its PID 1, and either may be the largest process left just
+/// after the kernel killed one that ran out: until that one's memory is freed the kernel may kill
+/// another, which must be a step's. (PID 1's is set by the runner: `Backend.keepSandbox`.)
+const OomScore = struct {
+    fd: linux.fd_t,
+    was: i32,
+
+    /// Best effort, as `setOomScoreAdj`.
+    fn open() OomScore {
+        const none: OomScore = .{ .fd = -1, .was = 0 };
+        const rc = linux.open("/proc/self/oom_score_adj", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return none;
+        const fd = std.math.cast(linux.fd_t, rc) orelse return none;
+        var buf: [16]u8 = undefined;
+        const n = linux.pread(fd, &buf, buf.len, 0);
+        if (linux.errno(n) != .SUCCESS) return none;
+        return .{ .fd = fd, .was = std.fmt.parseInt(i32, std.mem.trim(u8, buf[0..n], " \n"), 10) catch return none };
+    }
+
+    /// In the job's user namespace, where neither this nor `restore` needs a privilege: the kernel
+    /// lets a process go back down to what it was given.
+    fn raise(o: OomScore, env: []const []const u8) void {
+        o.set(pickOomScoreAdj(env, o.was));
+    }
+
+    fn restore(o: OomScore) void {
+        o.set(o.was);
+    }
+
+    fn set(o: OomScore, value: i32) void {
+        if (o.fd < 0) return;
+        var buf: [16]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{d}", .{value}) catch return;
+        _ = linux.pwrite(o.fd, text.ptr, text.len, 0);
+    }
+};
+
 /// Sets this process's `oom_score_adj`, which its children inherit across fork and exec, in or
 /// out of a namespace. Raising a value needs no privilege, and neither seccomp (installed later,
 /// in the step's init) nor no_new_privs touches a write to /proc. Best effort: it never fails a
@@ -1857,6 +2512,21 @@ fn swapRanges(inside: u32, outside: u32, count: u32, a: u32, b: u32, host_root: 
     return out[0..n];
 }
 
+test "native.sandbox: a kept sandbox's PID 1 and its helper never differ on whether it stays" {
+    for ([_]bool{ true, false }) |helper_first| {
+        var report: [2]linux.fd_t = undefined;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &report)));
+        defer for (report) |fd| {
+            _ = linux.close(fd);
+        };
+        var step: KeptStep = .{ .pid = 0, .output = -1, .pid1 = report[0], .warning = .init(null) };
+        const said = if (helper_first) step.stay() else null;
+        const told = toldToStay(report[1]);
+        try std.testing.expectEqual(helper_first, told);
+        try std.testing.expectEqual(told, said orelse step.stay());
+    }
+}
+
 test "a signal waits for a step's own PID 1 to handle it, and goes on once it does" {
     // Memcheck installs its own handler for every signal, so /proc/<pid>/status shows USR2 as
     // caught before the test has: what `handles` reads cannot be told apart from the test's own.
@@ -2010,6 +2680,81 @@ test "ownedDirAt makes a directory and refuses a link or a file in its place" {
     try std.testing.expect(ownedDirAt(dir, "DANGLING", me) != .SUCCESS);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "FILE", .data = "x" });
     try std.testing.expect(ownedDirAt(dir, "FILE", me) != .SUCCESS);
+}
+
+/// The job's user namespace with the job's user and the image's `USER` exchanged
+/// (`Container.Owner`), for a container over a kept sandbox's files (`bindKept`): its overlay is
+/// mounted already, so the exchange is in the container's own ids, and in how its image is seen,
+/// rather than in the job's layers (`jobView`). What the job's user owns is the image's user's.
+fn swappedUserns(spec: Spec, o: Spec.Container.Owner) linux.fd_t {
+    const count = spec.id_count;
+    if (o.uid >= count or o.gid >= count or o.job_uid >= count or o.job_gid >= count)
+        fatal("find the image's user among the job's ids", @as(u32, 22));
+    var u: [swap_ranges]Range = undefined;
+    var g: [swap_ranges]Range = undefined;
+    return mappedRanges(
+        swapRanges(0, spec.id_base, count, o.job_uid, o.uid, false, &u),
+        swapRanges(0, spec.id_base, count, o.job_gid, o.gid, false, &g),
+    );
+}
+
+/// What root owns under `path` in `job` and was made or changed since `began`, given to `uid`:`gid`:
+/// a Docker action's files, for the steps after it, as `docker_action.ownShared` gives them where
+/// the action has a layer of its own. Through no symlink and into no other mount. Depth first, so
+/// only one directory a level is open, however many a directory has.
+fn giveChanged(arena: Allocator, job: linux.fd_t, path: []const u8, began: linux.timespec, uid: u32, gid: u32) void {
+    const Level = struct { dir: linux.fd_t, buf: *align(8) [8 * 1024]u8, off: usize = 0, len: usize = 0 };
+    const flags: linux.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+    const at = dirIn(arena, job, path) orelse return;
+    defer _ = linux.close(at);
+    giveOne(at, "", began, uid, gid);
+    var levels: std.ArrayList(Level) = .empty;
+    // The buffers of the levels left, for the next ones as deep.
+    var spare: std.ArrayList(*align(8) [8 * 1024]u8) = .empty;
+    var next: ?linux.fd_t = switch (openIn(at, ".", flags, 0, resolve_no_xdev)) {
+        .fd => |fd| fd,
+        .err => return,
+    };
+    while (true) {
+        if (next) |dir| {
+            const buf = spare.pop() orelse &(arena.alignedAlloc([8 * 1024]u8, .@"8", 1) catch oom())[0];
+            levels.append(arena, .{ .dir = dir, .buf = buf }) catch oom();
+            next = null;
+        }
+        if (levels.items.len == 0) return;
+        const level = &levels.items[levels.items.len - 1];
+        if (level.off >= level.len) {
+            const n = linux.getdents64(level.dir, level.buf, level.buf.len);
+            if (linux.errno(n) != .SUCCESS or n == 0) {
+                _ = linux.close(level.dir);
+                spare.append(arena, level.buf) catch oom();
+                _ = levels.pop();
+                continue;
+            }
+            level.off = 0;
+            level.len = n;
+        }
+        const entry = level.buf[level.off..level.len];
+        const kind = entry[@offsetOf(linux.dirent64, "type")];
+        const text = std.mem.sliceTo(entry[@offsetOf(linux.dirent64, "name")..], 0);
+        const name = z(arena, text);
+        level.off += std.mem.readInt(u16, entry[@offsetOf(linux.dirent64, "reclen")..][0..2], .native);
+        if (std.mem.eql(u8, text, ".") or std.mem.eql(u8, text, "..")) continue;
+        giveOne(level.dir, name, began, uid, gid);
+        if (kind == linux.DT.DIR) switch (openIn(level.dir, name, flags, 0, resolve_no_xdev)) {
+            .fd => |fd| next = fd,
+            .err => {},
+        };
+    }
+}
+
+fn giveOne(dir: linux.fd_t, name: [*:0]const u8, began: linux.timespec, uid: u32, gid: u32) void {
+    var st: linux.Statx = undefined;
+    const at = linux.AT.SYMLINK_NOFOLLOW | linux.AT.EMPTY_PATH;
+    if (linux.errno(linux.statx(dir, name, at, .{ .UID = true, .CTIME = true, .MODE = true }, &st)) != .SUCCESS) return;
+    if (st.uid != 0) return;
+    if (st.ctime.sec < began.sec or (st.ctime.sec == began.sec and st.ctime.nsec < began.nsec)) return;
+    _ = linux.fchownat(dir, name, uid, gid, at);
 }
 
 /// The job's directory seen with the job's user's ids and the step's user's exchanged
@@ -2298,7 +3043,7 @@ fn superviseStep(pid: linux.pid_t, own_program: bool, early: []const u8) u32 {
             var status: i32 = 0;
             const done = linux.waitpid(pid, &status, linux.W.NOHANG);
             if (linux.errno(done) == .SUCCESS and done == @as(usize, @intCast(pid)))
-                return @bitCast(status);
+                return waitStatus(status);
         }
     }
     if (stopped) _ = linux.kill(pid, .KILL);
@@ -2310,7 +3055,7 @@ fn superviseStep(pid: linux.pid_t, own_program: bool, early: []const u8) u32 {
         check("wait for the step", rc);
         break;
     }
-    return @bitCast(status);
+    return waitStatus(status);
 }
 
 /// One stage of a stop in the helper (`Running.warn`): a signal to every process of the step, so a
@@ -2329,9 +3074,9 @@ fn superviseStep(pid: linux.pid_t, own_program: bool, early: []const u8) u32 {
 /// the ladder's last stage needs no fork.
 const Warning = struct {
     /// PID 1, for a Docker action's container, whose first process is the action's own: it is
-    /// signalled as `docker stop` would. A `run:` step's PID 1 is the `sh -c` around the step's
-    /// shell (`scripts.stepScriptFc`), which is left alone: it reports the step's end, and where
-    /// `sh` is bash it would act on a signal and end the namespace under a step still cleaning up.
+    /// signalled as `docker stop` would. A `run:` step's own `sh -c`, around the step's shell
+    /// (`scripts.stepScriptFc`), hears the signal and goes on, as its `trap` asks: it reports the
+    /// step's end, once the step's shell has cleaned up.
     pid1: ?linux.pid_t,
     /// A signal no process could be forked for yet.
     pending: ?linux.SIG = null,
@@ -2359,13 +3104,18 @@ const Warning = struct {
         return w;
     }
 
-    /// A byte from the lifeline: false when it is no warning, which stops the step.
-    fn take(w: *Warning, byte: u8) bool {
-        const sig: linux.SIG = switch (byte) {
+    /// The signal a byte from the lifeline asks for; null when it is no warning.
+    fn signalOf(byte: u8) ?linux.SIG {
+        return switch (byte) {
             @backingInt(linux.SIG.INT) => .INT,
             @backingInt(linux.SIG.TERM) => .TERM,
-            else => return false,
+            else => null,
         };
+    }
+
+    /// A byte from the lifeline: false when it is no warning, which stops the step.
+    fn take(w: *Warning, byte: u8) bool {
+        const sig = signalOf(byte) orelse return false;
         w.drop();
         w.held = if (w.pid1 != null) sig else null;
         w.pending = sig;
@@ -2535,6 +3285,7 @@ fn stepInit(
     program: Program,
     argv: [*:null]const ?[*:0]const u8,
     envp: [*:null]const ?[*:0]const u8,
+    report: linux.fd_t,
 ) noreturn {
     armParentDeath(alive);
     makeDev(arena, root, shm_size);
@@ -2558,9 +3309,28 @@ fn stepInit(
     // A TTY container's pty, of its own /dev/pts (`makeDev`), while PID 1 is still the
     // namespace's root: its master to the helper's reader, its slave the program's below.
     const slave: linux.fd_t = if (pty.sock >= 0) openPty(arena, pty, uid, gid) else -1;
+    if (report >= 0) reapAll(report);
+    startProgram(arena, uid, gid, groups, no_new_privs, alive, in_image, stderr, slave, program, argv, envp);
+}
 
+/// The step's program, from a process already at its root and in its namespaces: its capabilities,
+/// seccomp filter, user, standard streams and signals, then the exec.
+fn startProgram(
+    arena: Allocator,
+    uid: u32,
+    gid: u32,
+    groups: []const u32,
+    no_new_privs: bool,
+    alive: linux.fd_t,
+    in_image: bool,
+    stderr: linux.fd_t,
+    slave: linux.fd_t,
+    program: Program,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]const u8,
+) noreturn {
     dropCapabilities();
-    // The filter goes in while PID 1 is still the namespace's root: without no_new_privs (the
+    // The filter goes in while the process is still the namespace's root: without no_new_privs (the
     // runner user on a root runner), installing one takes CAP_SYS_ADMIN, which the bounding set
     // no longer holds but the effective set does until `setuid` or exec. It binds every process
     // the step makes, sudo's root included.
@@ -2966,7 +3736,7 @@ fn cloneTreeReadOnly(
     const empty: u32 = if (path.len == 0) linux.AT.EMPTY_PATH else 0;
     const tree = linux.syscall3(
         .open_tree,
-        @as(usize, @bitCast(@as(isize, dirfd))),
+        fdArg(dirfd),
         @intFromPtr(z(arena, path)),
         open_tree_clone | at_recursive | linux.SOCK.CLOEXEC | empty,
     );
@@ -3260,6 +4030,22 @@ pub fn zList(arena: Allocator, items: []const []const u8) [*:null]const ?[*:0]co
 pub fn check(what: []const u8, rc: usize) void {
     const e = linux.errno(rc);
     if (e != .SUCCESS) fatal(what, @backingInt(e));
+}
+
+/// `check`, and what the call gave: a descriptor or a pid.
+fn checked(what: []const u8, rc: usize) i32 {
+    check(what, rc);
+    return std.math.cast(i32, rc) orelse fatal(what, @as(u32, 75));
+}
+
+/// A wait status as the `W` macros take it.
+fn waitStatus(status: i32) u32 {
+    return @as(u32, @bitCast(status));
+}
+
+/// A descriptor as a system call's argument, `AT.FDCWD` included.
+fn fdArg(fd: linux.fd_t) usize {
+    return @bitCast(@as(isize, fd));
 }
 
 /// "<what> <path>", for `fatal`.

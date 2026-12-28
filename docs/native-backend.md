@@ -150,6 +150,29 @@ On a root runner, each step runs:
 
 Steps run on the host's kernel, as containers do: a kernel bug is a breakout.
 
+#### What a step leaves running
+
+On GitHub a server a step starts (`npm start &`, a database an action sets up) runs until the job
+ends, and later steps use it. So a step's sandbox ends with the step only when nothing is left in it:
+
+- **The sandbox stays** when processes do. Its PID 1 is the helper's own (`sandbox.reapAll`), which
+  outlives the step's program, and what it left: a later step may stop the server and go on. The steps after it, JavaScript actions included, enter that sandbox
+  (`Backend.KeptSandbox`, `sandbox.enterStep`): they see the same files, processes, sockets and
+  `/dev/shm`. A Docker action keeps its own container, over the same live files.
+- **The step ends when its program does.** Output a process still holds open is waited for until it
+  has been quiet for 1 s, and for 5 s at most, GitHub's own limit. What it prints later is dropped,
+  and its writes keep working.
+- **Nothing is stored or replayed from that step on**: no layer holds a running process. A build
+  tool that leaves a daemon (Gradle, `dotnet build-server`) so ends the job's step cache there; its
+  own switch for that (`--no-daemon`) keeps it.
+- **Memory.** What was left moves to `steps/left` in the job's cgroup, and each later step runs in a
+  child of its own beside it. A step that runs out goes as a group, as ever; of what was left, only
+  the process that ran out goes.
+- **A step that is stopped** takes what it started with it, and leaves what earlier steps started.
+- **The job's end** ends it all, before the containers and the network go.
+
+Only on a root runner with a cgroup, on Linux 5.14 or later. Elsewhere a step's processes end with it.
+
 #### Stopping a step
 
 A cancel, a `timeout-minutes` and a runner's stop take one route, `steps.Watch`, which warns the
@@ -165,8 +188,8 @@ step before it kills it (#379), as GitHub's runner does (`ProcessInvoker.cs`: SI
   once. The cost: a wrapper that forwards signals (`timeout`, `npm`, `make`) has its child hear
   SIGINT twice, as Ctrl-C in a terminal does.
 - **The end** is the lifeline closing: the helper SIGKILLs PID 1 and the kernel kills the whole PID
-  namespace, background processes and fork bombs included. `cgroup.kill` is the job's end, not a
-  step's.
+  namespace, background processes and fork bombs included. `cgroup.kill` is the job's end, and that
+  of a step in a sandbox an earlier one left, whose PID 1 has to stay.
 - **Freeze** (job priority, below) is thawed before every signal; a frozen process takes none.
 
 #### Rootless
@@ -175,7 +198,8 @@ Rootless is for tests and the laptop, off unless `RUNNER_NATIVE_ROOTLESS=1`: wit
 that is not root refuses to start, saying why. A user namespace maps
 the runner's user to root, with overlay's `userxattr` (Linux 5.11). Only one id is mapped and steps
 share the host's network, so a job container's `ports:`, non-root image users for the steps and the
-provisioned default image fail the job ("What native does not run yet"). Per-job cgroups need a
+provisioned default image fail the job ("What native does not run yet"). What a step leaves running ends with the step.
+Per-job cgroups need a
 delegated cgroup: `systemd-run --user --scope -p Delegate=yes zig-runner ...` with
 `RUNNER_NATIVE_CGROUP=self`.
 

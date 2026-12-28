@@ -897,7 +897,8 @@ pub const SpanDemux = struct {
                     if (n >= 1 and n <= d.sh.ended.len) d.sh.ended[n - 1].store(true, .release);
                     d.sh.flush();
                     d.sh.advance();
-                    span.step = null;
+                    // The span is still the step's: what it left running may print a little more
+                    // (`sandbox.KeptStep`), as GitHub's log shows.
                 },
                 .service => |n| span.service = n,
             }
