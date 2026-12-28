@@ -132,8 +132,8 @@ pub const Java = struct {
 ///   code and no dependencies, so unpacked as npm would (`npm i -g`), without asking the registry.
 /// - Maven: archive.apache.org's tarball, its signature by a key in Maven's KEYS. It runs
 ///   on the image's JDK (`Java`), or on setup-java's.
-/// - The Docker CLI and buildx: download.docker.com's `docker-ce-cli` and `docker-buildx-plugin`
-///   for the release, as Docker's apt repository lists them in Packages, whose hash is in the
+/// - The Docker CLI, buildx and Compose: download.docker.com's `docker-ce-cli`,
+///   `docker-buildx-plugin` and `docker-compose-plugin` for the release, as Docker's apt repository lists them in Packages, whose hash is in the
 ///   InRelease signed by Docker's key (9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88). The
 ///   CLI only: the job's Docker API answers it at /var/run/docker.sock (`native/docker_api.zig`).
 /// - gh: the GitHub CLI's release tarball, against the release's checksums file.
@@ -148,12 +148,14 @@ pub const Tools = struct {
     docker_deb: []const u8,
     buildx_deb: []const u8,
     buildx: []const u8 = "0.39.1",
+    compose_deb: []const u8,
+    compose: []const u8,
     gh: []const u8,
     powershell: []const u8,
     amd64: Digests,
     arm64: Digests,
 
-    const Digests = struct { node: []const u8, cli: []const u8, buildx: []const u8, gh: []const u8, pwsh: []const u8 };
+    const Digests = struct { node: []const u8, cli: []const u8, buildx: []const u8, compose: []const u8, gh: []const u8, pwsh: []const u8 };
 
     pub fn of(r: ubuntu.Release) Tools {
         return switch (r) {
@@ -164,12 +166,15 @@ pub const Tools = struct {
                 .docker_cli = "28.0.4",
                 .docker_deb = "1~ubuntu.24.04~noble",
                 .buildx_deb = "1~ubuntu.24.04~noble",
+                .compose_deb = "1~ubuntu.24.04~noble",
+                .compose = "2.38.2",
                 .gh = "2.106.0",
                 .powershell = "7.6.10",
                 .amd64 = .{
                     .node = "cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8",
                     .cli = "b1069d84a0b4d9ecb196df7890e0aa872a738c227403507d0e9cb5aa7ce1568f",
                     .buildx = "a9ecd4ab59dbd52f395d07712a840bc7d145c5f8bec4880d5531e0443aeceba5",
+                    .compose = "098185f3421e8e734c1b016934937cf88da4cda5c78b76fe74e7340e26f490a0",
                     .gh = "a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033",
                     .pwsh = "e261cabc91c78a9afe8d1e5f24731ab0d38204735ab2ec94b0af55102652e10d",
                 },
@@ -177,6 +182,7 @@ pub const Tools = struct {
                     .node = "2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09",
                     .cli = "9f021d54d3337167e2e2928be5bcbcc9226aa7a7c80e7475a1a59ffe6abb964f",
                     .buildx = "e9d8cb9bf7683a576c6ce4469799af65c78eec195bdc23ca3bc219cb3a83b35a",
+                    .compose = "a260b04739b43fb5b297023c99c046b279a169e737c2f5873114d0a9dbfc7387",
                     .gh = "5e8a0c51e1a8345f36bd0b8bb88604b6a5388df16f3ab3e3b9b6d794fa223a67",
                     .pwsh = "439432cdecf4418413b9a8f547e3ab4d9b40e8e4258913ec3d15fc92c67a9235",
                 },
@@ -188,12 +194,15 @@ pub const Tools = struct {
                 .docker_cli = "29.4.2",
                 .docker_deb = "2~ubuntu.26.04~resolute",
                 .buildx_deb = "1~ubuntu.26.04~resolute",
+                .compose_deb = "1~ubuntu.26.04~resolute",
+                .compose = "5.1.3",
                 .gh = "2.107.0",
                 .powershell = "7.6.11",
                 .amd64 = .{
                     .node = "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17",
                     .cli = "1b8b6ae143c302702914f0dc1871308b8dc977d5fa4b4dbef27f05ff83877a7d",
                     .buildx = "969bbbb85df032d7a3f79153e009fb42ad1e659fafcc2d15a8f73420bbde78a4",
+                    .compose = "6bfa9f56d817bcd9a251aeafcee3ac524ec7b2d083e2a99327a95a82230dca17",
                     .gh = "3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270",
                     .pwsh = "8c0150127a24e1d2058b725d205fde9c64217934f9ff7bb1b5e14ccc68a2d798",
                 },
@@ -201,6 +210,7 @@ pub const Tools = struct {
                     .node = "1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31",
                     .cli = "a13acad8bed9eb11898833a630c3c56f910eb597b20ae0ce6c5c6f1952b098fe",
                     .buildx = "be64ebeab8719c48135002b5d46c97e40a5e182c9b8471f659598473582a972b",
+                    .compose = "1c31674a8c457abf21c84931c8f9ee7928965381049826e57b31fee8ba49662c",
                     .gh = "2aa49071b5cc4665ae6f3af7d513f874fa9a648daf0aa4107f0630444ffbca1f",
                     .pwsh = "92e565d57588b625d3f086b94101bc5b1250cc22d07f50b02b1f7313fee7ebb0",
                 },
@@ -213,7 +223,7 @@ pub const Tools = struct {
         const S = struct {
             fn set(comptime node_arch: []const u8, comptime d: Digests) []const u8 {
                 return "node_arch=" ++ node_arch ++ " node_sha=" ++ d.node ++ " cli_sha=" ++ d.cli ++
-                    " buildx_sha=" ++ d.buildx ++ " gh_sha=" ++ d.gh ++ " pwsh_sha=" ++ d.pwsh ++ " ;; ";
+                    " buildx_sha=" ++ d.buildx ++ " compose_sha=" ++ d.compose ++ " gh_sha=" ++ d.gh ++ " pwsh_sha=" ++ d.pwsh ++ " ;; ";
             }
         };
         return "case $(dpkg --print-architecture) in " ++
@@ -224,7 +234,7 @@ pub const Tools = struct {
     /// Downloads into a directory of its own, each checked before it is unpacked, which is then
     /// removed. Where each goes is where GitHub's image has it: node, npm and yarn under
     /// /usr/local, Maven under /usr/share with `mvn` in /usr/bin, docker and gh in /usr/bin and
-    /// buildx as the CLI's plugin. Node's C headers (`include/`, 65 MB) are left out: node-gyp
+    /// buildx and Compose as the CLI's plugins. Node's C headers (`include/`, 65 MB) are left out: node-gyp
     /// downloads them when an addon is built, as it does for a setup-node version without them.
     /// One line of commands joined by `&&`, as the rest of the script: the "provisioned image"
     /// workflow passes it as one build argument, and those are a list of lines.
@@ -243,6 +253,7 @@ pub const Tools = struct {
                 "-bin.tar.gz " ++ t.maven_sha,
             "fetch cli.deb " ++ docker_pool ++ "$arch/docker-ce-cli_" ++ t.docker_cli ++ "-" ++ t.docker_deb ++ "_$arch.deb $cli_sha",
             "fetch buildx.deb " ++ docker_pool ++ "$arch/docker-buildx-plugin_" ++ t.buildx ++ "-" ++ t.buildx_deb ++ "_$arch.deb $buildx_sha",
+            "fetch compose.deb " ++ docker_pool ++ "$arch/docker-compose-plugin_" ++ t.compose ++ "-" ++ t.compose_deb ++ "_$arch.deb $compose_sha",
             "fetch gh.tar.gz https://github.com/cli/cli/releases/download/v" ++ t.gh ++ "/gh_" ++ t.gh ++ "_linux_$arch.tar.gz $gh_sha",
             // Its names for the architectures are Node's.
             "fetch pwsh.tar.gz https://github.com/PowerShell/PowerShell/releases/download/v" ++ t.powershell ++
@@ -255,7 +266,7 @@ pub const Tools = struct {
             "ln -sf ../lib/node_modules/yarn/bin/yarn.js /usr/local/bin/yarnpkg",
             "tar -xzf \"$tools/maven.tar.gz\" -C /usr/share --no-same-owner",
             "ln -sf /usr/share/apache-maven-" ++ t.maven ++ "/bin/mvn /usr/bin/mvn",
-            "dpkg -i \"$tools/cli.deb\" \"$tools/buildx.deb\" >/dev/null",
+            "dpkg -i \"$tools/cli.deb\" \"$tools/buildx.deb\" \"$tools/compose.deb\" >/dev/null",
             "tar -xzf \"$tools/gh.tar.gz\" -C \"$tools\" --no-same-owner",
             "install -m 0755 \"$tools\"/gh_*/bin/gh /usr/bin/gh",
             "mkdir -p /opt/microsoft/powershell/7",

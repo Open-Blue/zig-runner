@@ -26,7 +26,7 @@ for release in noble:2404 resolute:2604; do
 	name=${release%:*}
 	list=$(curl -fsSL --retry 5 "$readmes/Ubuntu${release#*:}-Readme.md")
 	echo "image-tools: $name, GitHub's image $(sed -n 's/^- Image Version: //p' <<<"$list")"
-	for tool in "node:Node.js" "yarn:Yarn" "maven:Maven" "docker_cli:Docker Client" "buildx:Docker-Buildx" "gh:GitHub CLI" "powershell:PowerShell"; do
+	for tool in "node:Node.js" "yarn:Yarn" "maven:Maven" "docker_cli:Docker Client" "buildx:Docker-Buildx" "compose:Docker Compose" "gh:GitHub CLI" "powershell:PowerShell"; do
 		ours=$(pin "$name" "${tool%%:*}")
 		theirs=$(awk -v t="- ${tool#*:} " 'index($0, t) == 1 { print substr($0, length(t) + 1); exit }' <<<"$list")
 		if [[ -z $ours || -z $theirs || $ours != "$theirs" ]]; then
