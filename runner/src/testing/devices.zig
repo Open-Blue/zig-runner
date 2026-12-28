@@ -59,7 +59,7 @@ const Ran = struct {
     }
 };
 
-const Who = struct { trusted: bool = true, step_cache: bool = false };
+const Who = struct { trusted: bool = true, step_cache: bool = false, hooks: job_steps.hooks.Paths = .{} };
 
 fn run(arena: Allocator, cfg: Backend.Config, job: job_mod.Job, who: Who) !Ran {
     var w: std.Io.Writer.Allocating = .init(arena);
@@ -69,6 +69,7 @@ fn run(arena: Allocator, cfg: Backend.Config, job: job_mod.Job, who: Who) !Ran {
         .step_user = .root,
         .trusted = who.trusted,
         .step_cache = who.step_cache,
+        .hooks = who.hooks,
         .gpa = testing.allocator,
     }, job, &log);
     const why = if (res.runner_error) |e| try std.mem.concat(arena, u8, &.{ e, "\n", w.written() }) else w.written();
@@ -300,6 +301,44 @@ test "native devices: a job container has what its options ask for and no more, 
         const r = try run(arena, c.cfg, job, .{ .trusted = c.trusted });
         errdefer std.debug.print("for: {s}\n", .{c.says});
         try expectRefused(r, &.{c.says});
+    }
+}
+
+test "native devices: the operator's job hooks have the devices the job's steps have, and none where the job has none" {
+    try needRoot();
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try Backend.testConfig(arena, &tmp);
+    cfg.devices = devices.testAllowed(&.{});
+    var in_image = try imageConfig(arena, cfg);
+    in_image.devices = cfg.devices;
+    const img = try testregistry.testImage(arena, "test/img", "1", try imageLayers(arena), image_env, true);
+    var server: testregistry.Server = .{ .routes = img.routes };
+    try server.start();
+    defer server.stop();
+    const image = try server.image(arena, "test/img:1");
+    const who: Who = .{ .hooks = .{
+        .started = try driverFile(arena, &tmp, "started.sh", comptime listDev("ran-started[")),
+        .completed = try driverFile(arena, &tmp, "completed.sh", comptime listDev("ran-completed[")),
+    } };
+    const Case = struct { options: ?[]const u8 = null, fork: bool = false, has: []const u8 };
+    for ([_]Case{
+        .{ .has = "kvm=1:3:666 nvidia-uvm=1:7:666 nvidia0=1:5:666 nvidia1=1:5:666 nvidiactl=1:3:666" },
+        .{ .options = "--device /dev/kvm", .has = "kvm=1:3:666" },
+        .{ .options = "", .has = "" },
+        .{ .fork = true, .has = "" },
+    }) |c| {
+        errdefer std.debug.print("options: {s}, a fork's: {}\n", .{ c.options orelse "(no container)", c.fork });
+        var job = testJob(&.{testStep(comptime listDev("ran-step["))});
+        if (c.fork) job.context_data = try forkContext(arena);
+        if (c.options) |o| job.container = .{ .name = "", .image = .{ .lit = image }, .options = .{ .lit = o } };
+        const r = try run(arena, if (c.options == null) cfg else in_image, job, who);
+        try expectRan(r);
+        for ([_][]const u8{ "ran-started[", "ran-step[", "ran-completed[" }) |at|
+            try testing.expectEqualStrings(c.has, try r.extra(arena, at));
     }
 }
 

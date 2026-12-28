@@ -1085,6 +1085,7 @@ request. No other device of the host's is ever given.
 | No `container:` | Every device allowed, as a step on GitHub's Linux machines has `/dev/kvm`. |
 | `container:` | What its `options:` ask for: `--device /dev/kvm`, `--gpus all`. |
 | `docker run` in a step (the [Docker API](docker-api.md)) | What its own `--device /dev/kvm` and `--gpus` ask for, whatever the job itself has. |
+| The operator's [job hooks](OPERATIONS.md#job-hooks) | What the job's own steps have: they run in the same sandbox. |
 | Services, Docker actions, `docker build` | None. |
 
 A job that asks for a device it may not have fails in "Set up job", naming the setting. A job that
