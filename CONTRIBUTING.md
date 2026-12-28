@@ -260,7 +260,8 @@ Then look for what can go, in a pull request of its own before the release's:
 file under `.changes/unreleased/`, made in the pull request that makes the change:
 
 ```sh
-changie new --interactive=false --kind Fixed --body "What changed, for someone running the runner"
+changie new --interactive=false --component "Jobs and steps" --kind Fixed \
+  --body "What changed, for someone running the runner" --custom PR=123
 ```
 
 Use the command rather than writing the YAML by hand, so the file names don't collide across pull
@@ -272,12 +273,15 @@ sentences, 200 characters at most (`changie new` refuses more): what works now, 
 differently. How the bug worked, what was measured and which tests cover it belong in the pull
 request; how to use a setting belongs in its docs page.
 
+`--component` is the area it is about, one of the list in `.changie.yaml`: the notes are grouped by
+it. `PR` is the pull request's number, which becomes a link; leave it out while there is none.
+
 The release then edits its `.changes/vX.Y.Z.md`, before `changie merge`:
 
 - a sentence or two at the top saying what the release is for;
 - "Before you upgrade", with everything that behaves differently or needs doing, if anything does;
-- a link to the pull request after each entry;
-- one entry where several describe one change, and bold headings by area past about ten entries.
+- the pull request's link where an entry has none;
+- one entry where several describe one change.
 
 ## Code style
 
