@@ -7,8 +7,9 @@
 //! started again finds what it left), the job's ids, Docker's capabilities and the seccomp filter,
 //! the job's network namespace, its processes in the job's cgroup (with the services, held to the
 //! job's limits), its first process PID 1 of its own namespace. It has no Docker socket, as a
-//! build's RUN has none, and none of the job's volumes; its binds (`-v SRC:DST`) are the asking
-//! step's own paths (`stepbind.zig`). Nothing in it is more than a step could have.
+//! build's RUN has none, and none of the job's cache volumes; its binds (`-v SRC:DST`) are the asking
+//! step's own paths (`stepbind.zig`), its volumes directories of the job's (`api_volumes.zig`).
+//! Nothing in it is more than a step could have.
 //!
 //! It runs on a thread of its own (`Run.main`), for as long as it runs: past the step that started
 //! it (`docker run -d`), to the job's end at most, when the API's stop kills it
@@ -34,6 +35,7 @@ const forward = @import("forward.zig");
 const api_build = @import("api_build.zig");
 const stepbind = @import("stepbind.zig");
 const container_exec = @import("container_exec.zig");
+const api_volumes = @import("api_volumes.zig");
 
 const ended_step = "the step that asked for this has ended";
 
@@ -239,6 +241,26 @@ pub const Runs = struct {
             }
         }
         if (held) c.binds_moved = true;
+        const volumes = try ra.alloc(sandbox.Spec.Bind, cfg.volumes.len);
+        for (cfg.volumes, volumes) |v, *o| {
+            const vol = table.volumeDir(v.volume) orelse return try std.fmt.allocPrint(a, "get {s}: no such volume", .{v.volume});
+            if (!vol.used) {
+                api_volumes.prepare(x.gpa, x.io, vol.dir, .{
+                    .layers = if (v.nocopy) &.{} else cfg.lowers,
+                    .opaque_xattr = b.opaqueXattr(),
+                    .at = v.dst,
+                    .id_base = if (b.how.userns == .mapped) b.idBase() else null,
+                }) catch |e| return try std.fmt.allocPrint(a, "filling the volume {s} from the image's {s}: {t}", .{ v.volume, v.dst, e });
+                table.volumeUsed(v.volume);
+            }
+            // Its files are the job's ids already, as the container's own layer's are.
+            o.* = .{ .host = vol.dir, .at = v.dst, .read_only = v.read_only, .make = true };
+        }
+        const own_binds = try ra.dupe(sandbox.Spec.Bind, b.serviceBinds());
+        const etc_hosts = try table.hostsFile(ra, hostsOf(ra, x.io, own_binds), try containerAddress(ra, b));
+        for (own_binds) |*bd| if (std.mem.eql(u8, bd.at, "/etc/hosts")) {
+            bd.host = etc_hosts;
+        };
         const fifo = try std.fmt.allocPrintSentinel(ra, "{s}/{s}/err", .{ b.dir, rel }, 0);
         _ = linux.unlink(fifo);
         if (linux.errno(linux.mknodat(linux.AT.FDCWD, fifo, linux.S.IFIFO | 0o600, 0)) != .SUCCESS)
@@ -265,9 +287,9 @@ pub const Runs = struct {
             // Its command is found as `docker run` finds it, in its own PATH.
             .exec = "",
             .env = cfg.env,
-            // The job's resolver and hosts file, as a service has them; no socket, no volume;
-            // and its binds, the asking step's paths (`treeBinds`).
-            .binds = try std.mem.concat(ra, sandbox.Spec.Bind, &.{ b.serviceBinds(), try treeBinds(ra, cfg, run.mounts) }),
+            // The job's resolver, as a service has it, and the containers' hosts file; no socket;
+            // its volumes, and its binds, the asking step's paths (`treeBinds`).
+            .binds = try std.mem.concat(ra, sandbox.Spec.Bind, &.{ own_binds, volumes, try treeBinds(ra, cfg, run.mounts) }),
             .userns = b.how.userns,
             // As Docker runs it: setuid programs reach the job's own root, unless the request
             // asked for `no-new-privileges`.
@@ -443,6 +465,8 @@ const Run = struct {
                 "zig-runner: the container's sandbox failed\n";
             t.output(c, .stderr, line);
         }
+        if (ended.code != 0 and !ended.killed and failure.len == 0) if (t.portNote(r.arena.allocator(), c) catch null) |note|
+            t.output(c, .stderr, note);
         // Before it is seen to have ended, so a container started next may publish the port.
         r.stopRelay();
         // A sandbox that failed is Docker's 125, as a daemon's own failure to run one is.
@@ -507,6 +531,25 @@ const Run = struct {
         }
     }
 };
+
+/// The job's hosts file, as its services have it: what a container's has below the containers'
+/// names (`container_names.zig`).
+fn hostsOf(a: Allocator, io: std.Io, binds: []const sandbox.Spec.Bind) []const u8 {
+    for (binds) |bd| if (std.mem.eql(u8, bd.at, "/etc/hosts"))
+        return std.Io.Dir.cwd().readFileAlloc(io, bd.host, a, .limited(1 << 20)) catch break;
+    return "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n";
+}
+
+/// What a container's name stands for: the job's own address on a root runner, where every
+/// container has it, so a server that trusts its loopback (postgres's `trust`) asks another
+/// container for its password, as on Docker (#901). A rootless job has no such address of its own:
+/// the loopback.
+fn containerAddress(a: Allocator, b: *Backend) ![]const u8 {
+    const slot = b.slot orelse return "127.0.0.1";
+    if (b.how.userns != .mapped or try b.networkPath() == null) return "127.0.0.1";
+    const ip = b.subnet.jobAddress(slot.n);
+    return std.fmt.allocPrint(a, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] });
+}
 
 /// A file of an image of several layers, top first, as the overlay would show it: the first layer
 /// that has it, or "" when one hides it or none has it.

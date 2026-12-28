@@ -98,6 +98,13 @@ pub const View = struct {
         v.fds.clearRetainingCapacity();
     }
 
+    /// Closes every descriptor opened since there were `n` (`fds.items.len` then): no entry found
+    /// since may be used any more.
+    pub fn closeSince(v: *View, n: usize) void {
+        for (v.fds.items[n..]) |fd| _ = linux.close(fd);
+        v.fds.shrinkRetainingCapacity(n);
+    }
+
     /// `name` in the directory `dir`, as the merge shows it; null when it is not there.
     pub fn child(v: *View, dir: Entry, name: []const u8) !?Entry {
         std.debug.assert(dir.kind == .dir);

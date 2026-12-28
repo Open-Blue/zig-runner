@@ -301,7 +301,8 @@ The Docker CLI is the client only: the daemon side is the job's Docker API at
 `/var/run/docker.sock` ("The job's Docker API"), where the CLI looks without `DOCKER_HOST`. Node's
 C headers are left out (65 MB): node-gyp downloads them when an addon is built. pnpm is
 `corepack enable pnpm` away, as on GitHub, whose image does not have it either. Docker Compose is
-not installed: it needs networks, which the job's Docker API does not have yet ([docker-api.md](docker-api.md), "Compose").
+not installed: the job's Docker API serves its networks and volumes, but not yet health checks or
+restart policies, which most Compose files ask for ([docker-api.md](docker-api.md), "Compose").
 
 **A display, and two libraries.** `xvfb` and `xauth` (`xvfb-run`, for browser tests), `libicu74`
 (PowerShell's), and `libncurses6` (MariaDB's client). The compatibility sweep's alpine,
