@@ -11,17 +11,21 @@
 //! end. What is checked there is that a failure comes back as `error.OutOfMemory`, not as an
 //! answer or as some other error. The HPACK decoder frees its own memory, so its leaks are
 //! checked too. image.zig, job.zig and layer.zig test their private parsers the same way.
+
+comptime {
+    @import("only.zig").tests();
+}
 const std = @import("std");
 
-const expr = @import("expr.zig");
-const glob = @import("glob.zig");
-const hpack = @import("hpack.zig");
-const exchange = @import("loop/exchange.zig");
-const regex = @import("regex.zig");
-const runservice = @import("github/runservice.zig");
-const yaml = @import("yaml.zig");
-const layer = @import("native/oci/layer.zig");
-const registry = @import("native/oci/registry.zig");
+const expr = @import("../expr.zig");
+const glob = @import("../glob.zig");
+const hpack = @import("../hpack.zig");
+const exchange = @import("../loop/exchange.zig");
+const regex = @import("../regex.zig");
+const runservice = @import("../github/runservice.zig");
+const yaml = @import("../yaml.zig");
+const layer = @import("../native/oci/layer.zig");
+const registry = @import("../native/oci/registry.zig");
 
 const Allocator = std.mem.Allocator;
 const check = std.testing.checkAllAllocationFailures;

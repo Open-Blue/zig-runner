@@ -333,11 +333,11 @@ pub const PgSink = struct {
 
 // --- tests ---
 
-fn countLogs(sc: *@import("dbtest.zig").Scratch) !u64 {
+fn countLogs(sc: *@import("testing/dbtest.zig").Scratch) !u64 {
     return std.fmt.parseInt(u64, try sc.scalar("select count(*) from job_logs"), 10);
 }
 
-fn testSink(sc: *@import("dbtest.zig").Scratch, inner: *sink.LogSink) PgSink {
+fn testSink(sc: *@import("testing/dbtest.zig").Scratch, inner: *sink.LogSink) PgSink {
     return .{
         .gpa = std.testing.allocator,
         .io = std.testing.io,
@@ -351,7 +351,7 @@ test "integration: batches are written with gapless seq, redaction and the right
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var sc = try @import("dbtest.zig").Scratch.create(arena);
+    var sc = try @import("testing/dbtest.zig").Scratch.create(arena);
     defer sc.destroy();
     // job_logs has no foreign key, so no run or job rows are needed (SPEC §4).
     var console_out: Io.Writer.Allocating = .init(arena);
@@ -386,7 +386,7 @@ test "integration: a quiet job's last lines are written by the background flushe
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var sc = try @import("dbtest.zig").Scratch.create(arena);
+    var sc = try @import("testing/dbtest.zig").Scratch.create(arena);
     defer sc.destroy();
     var buf: [1024]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
@@ -412,7 +412,7 @@ test "integration: a database outage never fails the caller; lines are kept and 
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var sc = try @import("dbtest.zig").Scratch.create(arena);
+    var sc = try @import("testing/dbtest.zig").Scratch.create(arena);
     defer sc.destroy();
     var buf: [1024]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
@@ -467,7 +467,7 @@ test "integration: a line's number in its step reaches the database, and a runne
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var sc = try @import("dbtest.zig").Scratch.create(arena);
+    var sc = try @import("testing/dbtest.zig").Scratch.create(arena);
     defer sc.destroy();
     var console_out: Io.Writer.Allocating = .init(arena);
     var console: sink.LogSink = .{ .stdout = .{ .writer = &console_out.writer } };

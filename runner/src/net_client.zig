@@ -1098,7 +1098,7 @@ pub const Ws = struct {
 
 // --- tests the std oracle (deleted in R6, in git history as `net_oracle.zig`) used to cover, now against the test server alone ---
 
-const testserver = @import("github/testserver.zig");
+const testserver = @import("testing/github_testserver.zig");
 
 test "the request line has every figure it measured, for a plain request" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1348,7 +1348,7 @@ test "a stream closed before its end gives up its connection and still logs its 
 }
 
 test "allocation failures: a request through the network library (the arena path)" {
-    const af = @import("alloc_failures.zig");
+    const af = @import("testing/alloc_failures.zig");
     var server: testserver.Server = undefined;
     try server.start();
     defer server.stop();

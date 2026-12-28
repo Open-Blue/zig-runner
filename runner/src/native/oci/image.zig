@@ -769,7 +769,7 @@ test "native oci platform pick: linux on this architecture, its variant first, n
 }
 
 test "allocation failures: OCI manifests, indexes and image configs" {
-    const af = @import("../../alloc_failures.zig");
+    const af = @import("../../testing/alloc_failures.zig");
     const S = struct {
         fn manifest(a: Allocator, bytes: []const u8, ok: bool) !void {
             var arena: af.Scratch = .init(a);

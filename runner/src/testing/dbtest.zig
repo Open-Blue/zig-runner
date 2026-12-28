@@ -2,8 +2,12 @@
 //! data. Used only from tests. Skipped (error.SkipZigTest) unless PG* variables or ZIG_TEST_PG_URL
 //! are set; with ZIG_TEST_REQUIRE_DB set, as in CI's database job, a test that cannot reach its
 //! database fails instead, so a misconfigured job cannot pass by skipping them all.
+
+comptime {
+    @import("only.zig").tests();
+}
 const std = @import("std");
-const pg = @import("pg.zig");
+const pg = @import("../pg.zig");
 
 const Allocator = std.mem.Allocator;
 

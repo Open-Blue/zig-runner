@@ -3,7 +3,7 @@ name: analysis
 # Zig-specific analysis of the runner's own code, nightly (docs/CI.md). CodeQL and Semgrep
 # read no Zig, so these search where the tests and ci's ThreadSanitizer pass do not look:
 #
-#   Fuzz (GROUP)   runner/src/fuzz.zig's targets, in four groups, each target with Zig's coverage-
+#   Fuzz (GROUP)   runner/src/testing/fuzz.zig's targets, in four groups, each target with Zig's coverage-
 #                  guided fuzzer for a bounded number of runs (.github/scripts/fuzz-group.sh): the
 #                  parsers that read what registries, workflows, jobs and servers hand the runner,
 #                  and the text paths that guard secrets and a job's environment (masking, file
@@ -38,7 +38,7 @@ name: analysis
 #                  (.github/scripts/zig-stress.sh), with the database, as four jobs of 25 rounds,
 #                  on x86_64 and on arm64 (weakly ordered memory); the first failing round fails
 #                  its job, its output an artifact (stress-output-ARCH-K).
-#   Store stress   the native layer store under load (runner/src/native/store_stress.zig): eight
+#   Store stress   the native layer store under load (runner/src/testing/store_stress.zig): eight
 #                  processes sharing one store under a small cap, ten minutes rootless and ten as
 #                  root, on x86_64 and arm64, where ci runs it for 30 s each. A failure prints the
 #                  seed that runs the same workers again (ZIG_TEST_STORE_STRESS_SEED).

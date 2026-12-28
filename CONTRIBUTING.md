@@ -38,7 +38,7 @@ has 4 cores). Measure with both, and say the machine's load. Each run keeps its 
 run that starts without them, as on CI's hosted runners.
 
 Exhaustive sweeps run sampled by default, so that a test run stays short: the allocation-failure
-tests (`runner/src/alloc_failures.zig`) fail the first and last allocations of a run and, of each
+tests (`runner/src/testing/alloc_failures.zig`) fail the first and last allocations of a run and, of each
 place that allocates (told by its call stack), its first visits, then every power of two, and its
 last; the bit-flip fuzz tests flip every bit of a seed's header and end and every 7th between; the
 two long eviction tests and the many-entries hashFiles test use smaller trees (the eviction ones with

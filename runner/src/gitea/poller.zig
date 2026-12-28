@@ -730,7 +730,7 @@ const Rig = struct {
     }
 };
 
-const testserver = @import("testserver.zig");
+const testserver = @import("../testing/gitea_testserver.zig");
 const Idle = @import("../loop/idle.zig").Idle;
 
 /// A Forgejo answer with tasks `ids` (the first as `task`, the others as `additionalTasks`), each a

@@ -362,7 +362,7 @@ test "on GitHub, the registration token is made for the scope with the runner's 
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     var buf: [64]u8 = undefined;
@@ -378,7 +378,7 @@ test "on GitHub, the registration token is made for the scope with the runner's 
     try testing.expectEqual(@as(u32, 1), server.scale.registrations);
 }
 
-fn forgeConfig(arena: Allocator, server: *const @import("gitea/testserver.zig").Server, platform: config_mod.Platform) !Config {
+fn forgeConfig(arena: Allocator, server: *const @import("testing/gitea_testserver.zig").Server, platform: config_mod.Platform) !Config {
     var buf: [64]u8 = undefined;
     return .{
         .gh_token = "",
@@ -393,7 +393,7 @@ test "Forgejo makes the registration token on GET, Gitea on POST, each with the 
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var server: @import("gitea/testserver.zig").Server = undefined;
+    var server: @import("testing/gitea_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     const path = "orgs/acme/actions/runners/registration-token";
@@ -414,7 +414,7 @@ test "a forge that moved the registration token to the other method is asked tha
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var server: @import("gitea/testserver.zig").Server = undefined;
+    var server: @import("testing/gitea_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     const path = "repos/o/r/actions/runners/registration-token";
@@ -436,7 +436,7 @@ test "a token the forge refuses for the scope is said with the forge's status an
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var server: @import("gitea/testserver.zig").Server = undefined;
+    var server: @import("testing/gitea_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     try server.reply("admin/actions/runners/registration-token", "403 Forbidden", "{\"message\":\"token does not have at least one of required scope(s): [write:admin]\"}");

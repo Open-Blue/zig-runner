@@ -559,7 +559,7 @@ test "native store: an upper flattened onto its lower, whiteouts and opaque dire
 }
 
 test "allocation failures: a directory's lock file" {
-    const af = @import("../../alloc_failures.zig");
+    const af = @import("../../testing/alloc_failures.zig");
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const tmp_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
@@ -584,7 +584,7 @@ test "allocation failures: a directory's lock file" {
 }
 
 test "allocation failures: a directory made where a dead runner left a half-made one" {
-    const af = @import("../../alloc_failures.zig");
+    const af = @import("../../testing/alloc_failures.zig");
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);

@@ -285,12 +285,12 @@ review reads `Cargo.lock`. `docs/THIRD_PARTY.md` lists the direct dependencies.
 ## Validation
 
 - **Tests**: `cargo test` through the C ABI as Zig drives it (`.github/scripts/cargo-test.sh`), and
-  the Zig suite against in-process servers (`github/testserver.zig`, `ws_server.zig`): phases,
+  the Zig suite against in-process servers (`testing/github_testserver.zig`, `ws_server.zig`): phases,
   redirects and credentials, proxies, stale connections, streaming bounds, cancels, the feed's
   frames on the wire, and live Postgres TLS with client certificates and a private CA in the
   Database tests job.
 - **Fuzzing** at the ABI, where untrusted bytes enter: the Zig targets `HTTP responses`,
-  `HTTP streams` and `TLS records` (`zig-fuzz.sh`, `src/fuzz_corpus/`), and cargo-fuzz under
+  `HTTP streams` and `TLS records` (`zig-fuzz.sh`, `src/testing/fuzz_corpus/`), and cargo-fuzz under
   AddressSanitizer (`http_response`, `request_spec`, `tls_records`, `ws_frames`;
   `zr-net-fuzz.sh`). Pull requests that change the runner build them; the nightly run fuzzes them.
 - **Valgrind** (`zig-valgrind.sh`) runs the tests that call into Rust. A static musl binary hides

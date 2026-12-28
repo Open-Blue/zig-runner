@@ -263,7 +263,7 @@ Tests:
 - At the bottom of `native/Backend.zig`, through `runOptionsJob`: a job with the option whose
   step prints `ulimit -n`, and a second run with another limit, whose step runs again instead of
   replaying the first. These need user namespaces.
-- `native/key_vectors.zig` and `native/testdata/step_keys.tsv` hold the key format. They should
+- `testing/key_vectors.zig` and `native/testdata/step_keys.tsv` hold the key format. They should
   not change: an empty `opts_key` keys as before. If they fail, you changed the format, not just
   added an input.
 
@@ -342,7 +342,7 @@ Tests, at the bottom of `dockerfile.zig`:
 **The oracle.** `runner/tools/dockerfile_oracle/` holds fixtures that BuildKit and the native
 builder both build. `.github/scripts/dockerfile-diff.sh` compares the filesystems (paths, modes,
 owners, sizes, hashes, link targets) and the image configs, weekly in `compare.yml`, through the
-test in `native/dockerfile_oracle.zig`. Add `runner/tools/dockerfile_oracle/copy-exclude/ctx/`
+test in `testing/dockerfile_oracle.zig`. Add `runner/tools/dockerfile_oracle/copy-exclude/ctx/`
 with a `Dockerfile` and its context. A base image must be pinned by digest in
 `runner/tools/dockerfile_oracle/bases.txt`. If the native build differs on purpose, list each
 difference in the fixture's `differences.txt` (`<path or config field>\t<why>`), as
@@ -390,7 +390,7 @@ it in `stepOutput`. Three things to keep in mind:
 Tests: "workflow commands" and its neighbours at the bottom of `commands.zig` for parsing, and
 the tests at the bottom of `steps/JobLog.zig` for what a command does to the log. `fuzz.zig`
 already feeds arbitrary lines to `parseWorkflow`. A test that needs a whole job runs it on the
-native backend's fake: `runFaked` in `steps/testing.zig`, with a `FakeExec` that prints the
+native backend's fake: `runFaked` in `testing/steps.zig`, with a `FakeExec` that prints the
 command's line.
 
 **File commands are not this seam.** `GITHUB_OUTPUT`, `GITHUB_ENV` and their siblings are files,

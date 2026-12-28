@@ -445,7 +445,7 @@ test "installation tokens are cached, refreshed 5 minutes before expiry, and aft
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     const io = std.testing.io;
@@ -475,7 +475,7 @@ test "the installation is found from the scope when not configured" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     const io = std.testing.io;

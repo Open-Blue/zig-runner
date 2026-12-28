@@ -57,6 +57,10 @@
 //!   anything else 404, with GitHub's `{"message":"Not Found"}`
 //!
 //! Every connection accepted is counted in `Server.accepts`.
+
+comptime {
+    @import("only.zig").tests();
+}
 const std = @import("std");
 const Io = std.Io;
 const net_client = @import("../net_client.zig");

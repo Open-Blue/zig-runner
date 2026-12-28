@@ -1168,7 +1168,7 @@ test "allocation failures: a layer applied, with PAX headers, whiteouts, gzip an
             try apply(gpa, testing.io, fd, &r, "", .{ .owners = false }, &totals);
         }
     };
-    const af = @import("../../alloc_failures.zig");
+    const af = @import("../../testing/alloc_failures.zig");
     try af.checkNoLeaks(S.run, .{ root, plain });
     try af.checkNoLeaks(S.run, .{ root, @as([]const u8, &test_gzip) });
     try af.checkNoLeaks(S.run, .{ root, @as([]const u8, &test_zstd) });

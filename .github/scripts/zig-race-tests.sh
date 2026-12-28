@@ -5,12 +5,13 @@
 #
 # Each filter is a part of a test's name (Zig matches any one; a test's name is its file's module
 # path and the test's string, `pg.test.a server that accepts and never answers ...`), so a new test
-# named in the same terms is hunted too.
+# named in the same terms is hunted too. One that no test's name contains any more fails the build
+# (`require_tests`).
 race_filters=(
 	# Cancellation: a job's cancel and its grace, a stop, a cancel watch, a native step's processes.
 	cancel
 	# Deadlines and timeouts: a peer that accepts and never answers, or goes silent.
-	deadline timeout 'never answer' silent silence 'stops answering'
+	deadline timeout 'never answer' silent 'stops answering'
 	# The memory gate: admission, its reservations and the pre-warm through it.
 	admission.test 'memory gate' 'the gate'
 	# The native store and its locks; a job's directory and lock, volumes taken in turn.
@@ -23,8 +24,6 @@ race_filters=(
 	upload
 	# A job's Docker API: its threads, its deadlines, its stop (`docker api:` tests).
 	'docker api:'
-	# The step cache's output keys after an always() step: it failed once in the merge queue (#293).
-	'output keys: the step after one that always runs'
 )
 
 # race_build SCRATCH [FLAG...]: compiles the runner (for the native backend's tests, which run steps
@@ -42,6 +41,7 @@ race_build() {
 	# shellcheck disable=SC2154 # zig_modules sets it
 	zig build-exe "${modules[@]}" --name runner -femit-bin="$scratch/runner"
 	zig test "${modules[@]}" "${filters[@]}" --test-no-exec -femit-bin="$scratch/test"
+	require_tests "$scratch" "$scratch/test" "${race_filters[@]}"
 	export ZIG_RUNNER_TEST_EXE="$scratch/runner" ZIG_TEST_CANCEL_SWEEP=one
 	# shellcheck disable=SC2034 # for the caller
 	race_test=$scratch/test

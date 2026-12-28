@@ -876,7 +876,7 @@ test "native oci zstd: a stream that is wrong is refused with a reason, never re
     // else the first `flip_head` bytes, the frame and block headers, and every `flip_every`th after).
     const copy = try a.dupe(u8, level19[0..3000]);
     defer a.free(copy);
-    const full = @import("../../alloc_failures.zig").full();
+    const full = @import("../../testing/alloc_failures.zig").full();
     for (0..copy.len) |i| {
         if (!full and i >= flip_head and i % flip_every != 0) continue;
         const was = copy[i];
@@ -997,14 +997,14 @@ test "native oci zstd: a match reaches back within the window and no further, as
 test "native oci zstd: what libzstd refuses and std's decoder takes: a tree that is not complete, a literal stream not used up" {
     const a = testing.allocator;
     // A tree of weights 2, 1, 2 (the last symbol takes what is left: 8 - 5 = 3, not a power of two).
-    const tree = @embedFile("../../fuzz_corpus/zstd/hand-huffman-direct-f0.zst");
+    const tree = @embedFile("../../testing/fuzz_corpus/zstd/hand-huffman-direct-f0.zst");
     const copy = try a.dupe(u8, tree);
     defer a.free(copy);
     try testing.expectEqual(0x11, copy[62]);
     copy[62] = 0x12;
     try testing.expectError(error.IncompleteHuffmanTree, decompressAll(a, copy));
     // One bit of the first of four streams, the last read, changed: the symbols no longer use the stream up.
-    const streams = @embedFile("../../fuzz_corpus/zstd/hand-huffman-direct-f1.zst");
+    const streams = @embedFile("../../testing/fuzz_corpus/zstd/hand-huffman-direct-f1.zst");
     const flipped = try a.dupe(u8, streams);
     defer a.free(flipped);
     flipped[69] ^= 1;
@@ -1032,7 +1032,7 @@ test "native oci zstd: a window over the limit is refused, and a failed stream s
 }
 
 test "allocation failures: the Zig zstd decoder, from its state to a window grown for a frame" {
-    const af = @import("../../alloc_failures.zig");
+    const af = @import("../../testing/alloc_failures.zig");
     const S = struct {
         fn run(gpa: Allocator, compressed: []const u8) !void {
             const got = try decompressAll(gpa, compressed);

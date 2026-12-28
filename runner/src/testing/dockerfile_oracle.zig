@@ -22,12 +22,16 @@
 //! documented one that did not happen (the list does not go stale). As root, so owners can be
 //! compared, in the container `.github/scripts/dockerfile-diff.sh` runs.
 
+comptime {
+    @import("only.zig").tests();
+}
+
 const std = @import("std");
 const linux = std.os.linux;
-const Backend = @import("Backend.zig");
-const docker_action = @import("docker_action.zig");
-const images = @import("images.zig");
-const Store = @import("Store.zig");
+const Backend = @import("../native/Backend.zig");
+const docker_action = @import("../native/docker_action.zig");
+const images = @import("../native/images.zig");
+const Store = @import("../native/Store.zig");
 
 const Allocator = std.mem.Allocator;
 const Sha256 = @import("../sha256.zig").Sha256;

@@ -206,7 +206,7 @@ pub fn sessionBody(arena: Allocator, s: Settings, owner: []const u8) ![]const u8
 }
 
 test "over real connections: the token stays on its host, and redirects are followed by the library's rules" {
-    const TestServer = @import("testserver.zig").Server;
+    const TestServer = @import("../testing/github_testserver.zig").Server;
     var server: TestServer = undefined;
     try server.start();
     defer server.stop();
@@ -273,7 +273,7 @@ test "over real connections: the token stays on its host, and redirects are foll
 }
 
 test "a request never answered is given up at its deadline, and tried once on a new connection" {
-    const TestServer = @import("testserver.zig").Server;
+    const TestServer = @import("../testing/github_testserver.zig").Server;
     var server: TestServer = undefined;
     try server.start();
     defer server.stop();
@@ -326,7 +326,7 @@ test "a request never answered is given up at its deadline, and tried once on a 
 }
 
 test "a kept-alive connection that went silent is dropped, and the request tried on a new one" {
-    const TestServer = @import("testserver.zig").Server;
+    const TestServer = @import("../testing/github_testserver.zig").Server;
     var server: TestServer = undefined;
     try server.start();
     defer server.stop();
@@ -362,7 +362,7 @@ test "parseSettings" {
 }
 
 test "request lines: timed, without the query or a token, and a 429's rate limit headers and retry-after" {
-    const TestServer = @import("testserver.zig").Server;
+    const TestServer = @import("../testing/github_testserver.zig").Server;
     var server: TestServer = undefined;
     try server.start();
     defer server.stop();

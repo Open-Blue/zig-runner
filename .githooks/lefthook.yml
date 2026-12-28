@@ -93,6 +93,11 @@ pre-push-checks:
       run: |-
         "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'short time limits in tests'
       fail_text: "a test that fails when something takes a few seconds: give it 30 s (.github/scripts/test-clocks.sh shows which)"
+    - name: "the workflows' paths"
+      tags: [fast, workflows]
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'the workflows'\'' paths'
+      fail_text: "a workflow lists a path that no file has, and so never runs for it (.github/scripts/workflow-paths.sh)"
     - name: "shellcheck"
       tags: [fast, shell, lint]
       skip:

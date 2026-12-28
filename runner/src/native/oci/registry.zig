@@ -1234,7 +1234,7 @@ test "native oci registry errors: the registry's code and message, or nothing fo
     try testing.expect(try parseRegistryError(arena, "{\"errors\":[]}") == null);
 }
 
-const testregistry = @import("testregistry.zig");
+const testregistry = @import("../../testing/testregistry.zig");
 const request_log = @import("../../github/request_log.zig");
 
 /// A push's blobs, in files of `dir` (layers) and in memory (the config).

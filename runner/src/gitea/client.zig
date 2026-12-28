@@ -620,7 +620,7 @@ fn refusal(arena: Allocator, r: broker.Response) Failure {
     return .{ .status = r.status, .code = w.code, .message = w.message[0..@min(w.message.len, 200)] };
 }
 
-const testserver = @import("testserver.zig");
+const testserver = @import("../testing/gitea_testserver.zig");
 
 fn testClient(s: *const testserver.Server, buf: []u8) Client {
     return .{ .url = s.url(buf), .deadline = .fromSeconds(5) };

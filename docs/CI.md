@@ -165,7 +165,7 @@ Dependency updates come from Dependabot (`.github/dependabot.yml`), as in action
   without it, with new runs.
 
 The GitHub client's tests run over real connections to a local server
-(`src/github/testserver.zig`), so how it handles redirects and tokens is tested, not described.
+(`src/testing/github_testserver.zig`), so how it handles redirects and tokens is tested, not described.
 
 ### End to end
 
@@ -385,7 +385,7 @@ A night with a job that did not pass opens the issue "The nightly analysis run d
 adds to it when it is open, and the next night that passes closes it
 (`.github/scripts/nightly-issue.sh`). A job cut off at its time limit counts as not passed.
 
-- **Fuzz** runs each of `runner/src/fuzz.zig`'s targets with Zig's coverage-guided fuzzer
+- **Fuzz** runs each of `runner/src/testing/fuzz.zig`'s targets with Zig's coverage-guided fuzzer
   (`.github/scripts/zig-fuzz.sh`, LLVM-built, for a bounded number of runs): an image layer's tar,
   PAX and paths applied beside a directory it must not reach; image references, registry challenges
   and manifests; expressions, YAML, regular expressions, `hashFiles()` patterns, minisign

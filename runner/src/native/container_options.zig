@@ -1805,7 +1805,7 @@ test "without a job cgroup: an unsized tmpfs is refused, and sizes are capped" {
 }
 
 test "allocation failures: a container's options, ports and volumes" {
-    const af = @import("../alloc_failures.zig");
+    const af = @import("../testing/alloc_failures.zig");
     // A refusal says why in the arena, and when that allocation fails the answer is out of memory,
     // not `Refused` (which would refuse the job over a lack of memory). So a refused input
     // is `Refused` in every run that is not failed, and `checkOne` fails any run where an allocation

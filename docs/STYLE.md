@@ -44,8 +44,24 @@ must not mean opening many files.
   JavaScript runtimes, output keys, service containers) and be crossed rarely. Code that calls
   itself across a boundary in both directions belongs in one file (actions and composite steps).
 - Tests sit at the bottom of the file whose behaviour they test, including the ones that run a whole
-  job through `steps.run` on the native backend's fake. Shared fakes go in `testing.zig` next to the code that uses them.
+  job through `steps.run` on the native backend's fake. Shared fakes go in
+  `runner/src/testing/`.
 - Constants sit next to the code that reads them, not in a file of constants.
+
+### Where a new file goes
+
+| What | Where |
+|---|---|
+| The runner's own logic | `runner/src/`, in the directory of what it belongs to (`native/`, `steps/`, `gitea/`, `github/`, `loop/`) |
+| Test support: fakes, test servers, fuzz targets and their corpora, stress and crash tests, comparisons with another implementation | `runner/src/testing/` |
+| Another project's code, as published | `runner/vendor/`, written by its `vendor-*.sh` script and never by hand |
+| A program for development that is not in the runner | `runner/tools/` |
+| A check of the repository | `.github/scripts/` |
+
+A file in `runner/src/testing/` starts with `comptime { @import("only.zig").tests(); }`, so a runner
+whose own code uses it does not compile (`test-files.sh` checks that each has it). Two files stay in
+`runner/src/` for a tool's sake (`gitea_job_corpus.zig`, `hashfiles_corpus.zig`): a Zig module cannot
+import from above its root file.
 
 ## The rest: TigerStyle
 

@@ -522,7 +522,7 @@ mod tests {
     }
 
     /// Writes the server's first flight (ServerHello to Finished, with a CertificateRequest) for TLS
-    /// 1.3 and 1.2, as seeds of the Zig fuzz target "TLS records" (runner/src/fuzz_corpus/tls):
+    /// 1.3 and 1.2, as seeds of the Zig fuzz target "TLS records" (runner/src/testing/fuzz_corpus/tls):
     /// `ZR_WRITE_SEEDS=dir cargo test write_the_fuzz_seeds`.
     #[test]
     fn write_the_fuzz_seeds() {

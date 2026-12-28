@@ -5393,7 +5393,7 @@ test "native store: a collect leaves what the store holds known, publishes add t
 }
 
 test "allocation failures: a key's lock" {
-    const af = @import("../alloc_failures.zig");
+    const af = @import("../testing/alloc_failures.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -5428,7 +5428,7 @@ fn failureTree(io: std.Io, base: []const u8, name: []const u8, arena: Allocator)
 }
 
 test "allocation failures: a layer published, found and settled" {
-    const af = @import("../alloc_failures.zig");
+    const af = @import("../testing/alloc_failures.zig");
     const io = std.testing.io;
     var setup: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer setup.deinit();
@@ -5493,7 +5493,7 @@ test "allocation failures: a layer published, found and settled" {
 }
 
 test "allocation failures: a collect over the cap evicts, under it keeps" {
-    const af = @import("../alloc_failures.zig");
+    const af = @import("../testing/alloc_failures.zig");
     const io = std.testing.io;
     var setup: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer setup.deinit();
@@ -5543,7 +5543,7 @@ test "allocation failures: a collect over the cap evicts, under it keeps" {
 }
 
 test "allocation failures: a tree's size and digest, its ids shifted, layers flattened" {
-    const af = @import("../alloc_failures.zig");
+    const af = @import("../testing/alloc_failures.zig");
     const io = std.testing.io;
     var setup: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer setup.deinit();

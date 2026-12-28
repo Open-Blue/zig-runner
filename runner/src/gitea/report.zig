@@ -731,7 +731,7 @@ pub fn jobResult(run: job_steps.Result) Result {
 
 // --- tests ------------------------------------------------------------------------------------------
 
-const testserver = @import("testserver.zig");
+const testserver = @import("../testing/gitea_testserver.zig");
 
 /// A reporter against the fake instance, for the tests below.
 const Rig = struct {

@@ -3,9 +3,9 @@
 //! faster (docs/BENCHMARKS.md, "zstd layers: libzstd against the runner's own decoder"). The Zig decoder stays
 //! as the oracle: the tests and "fuzz: libzstd" hold this one to it, byte for byte.
 //!
-//! libzstd 1.6.0 is vendored in `src/vendor/zstd` (`.github/scripts/vendor-zstd.sh`) and compiled
+//! libzstd 1.6.0 is vendored in `vendor/zstd` (`.github/scripts/vendor-zstd.sh`) and compiled
 //! without a libc, as the runner links none: its allocations come from `c_alloc.zig` (through
-//! `src/vendor/shim/stdlib.h`) and `memcpy` and its kin from the compiler's runtime. Only the
+//! `vendor/shim/stdlib.h`) and `memcpy` and its kin from the compiler's runtime. Only the
 //! decompressor is built.
 //!
 //! As the Zig decoder does, it skips the frame's checksum (the blob's digest is checked by whoever
@@ -246,7 +246,7 @@ test "libzstd: a window over the limit is refused" {
 }
 
 test "allocation failures: libzstd's reader, its state and its buffers" {
-    const af = @import("../../alloc_failures.zig");
+    const af = @import("../../testing/alloc_failures.zig");
     const S = struct {
         fn run(gpa: Allocator, compressed: []const u8) !void {
             var in: Reader = .fixed(compressed);

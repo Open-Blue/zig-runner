@@ -38,26 +38,30 @@
 //! A seed fixes each worker's jobs, builds and pauses; the processes' interleaving
 //! and the steps' own nonces and sleeps are the machine's.
 
+comptime {
+    @import("only.zig").tests();
+}
+
 const std = @import("std");
 const Sha256 = @import("../sha256.zig").Sha256;
 const builtin = @import("builtin");
 const linux = std.os.linux;
 
 const Allocator = std.mem.Allocator;
-const Backend = @import("Backend.zig");
-const collector = @import("collector.zig");
-const reaper = @import("reaper.zig");
-const Store = @import("Store.zig");
-const evict = @import("evict.zig");
-const layers = @import("layers.zig");
-const OciStore = @import("oci/Store.zig");
+const Backend = @import("../native/Backend.zig");
+const collector = @import("../native/collector.zig");
+const reaper = @import("../native/reaper.zig");
+const Store = @import("../native/Store.zig");
+const evict = @import("../native/evict.zig");
+const layers = @import("../native/layers.zig");
+const OciStore = @import("../native/oci/Store.zig");
 const job_steps = @import("../steps.zig");
 const native_reused_note = @import("../steps/JobLog.zig").native_reused_note;
 const sink = @import("../sink.zig");
 const job_mod = @import("../job.zig");
 const set_up = @import("../steps/set_up.zig");
-const testStep = @import("../steps/testing.zig").testStep;
-const testJob = @import("../steps/testing.zig").testJob;
+const testStep = @import("steps.zig").testStep;
+const testJob = @import("steps.zig").testJob;
 const print = std.fmt.allocPrint;
 
 /// Set in a worker's environment: `root|index|seed|cap`. A worker runs until `<root>/stop` is

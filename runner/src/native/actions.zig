@@ -583,9 +583,9 @@ fn readAction(
 // --- tests ---
 
 const sink = @import("../sink.zig");
-const testStep = @import("../steps/testing.zig").testStep;
-const testJob = @import("../steps/testing.zig").testJob;
-const usesStep = @import("../steps/testing.zig").usesStep;
+const testStep = @import("../testing/steps.zig").testStep;
+const testJob = @import("../testing/steps.zig").testJob;
+const usesStep = @import("../testing/steps.zig").usesStep;
 
 /// A repository `o/<name>` at `<tmp>/git/o/<name>.git`, bare, holding `files` in one commit
 /// tagged `v1`: what the job fetches as `file:///srv/git/o/<name>.git` (`testActions`).

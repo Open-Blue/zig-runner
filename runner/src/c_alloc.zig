@@ -1,5 +1,5 @@
-//! The allocator the runner's C libraries (libzstd, zlib-ng: `src/vendor`) allocate from. They are
-//! built without a libc, as the runner links none, and `src/vendor/shim/stdlib.h` points their
+//! The allocator the runner's C libraries (libzstd, zlib-ng: `vendor`) allocate from. They are
+//! built without a libc, as the runner links none, and `vendor/shim/stdlib.h` points their
 //! `malloc`, `calloc` and `free` here.
 //!
 //! The memory is `std.heap.smp_allocator`'s, with its size in front so `free` can give it back.

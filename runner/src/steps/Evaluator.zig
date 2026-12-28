@@ -17,8 +17,8 @@ const withEntries = @import("../steps.zig").withEntries;
 const reach = @import("../gitea/reach.zig");
 const event_path = @import("../steps.zig").event_path;
 const isVolatile = @import("../steps.zig").isVolatile;
-const testJob = @import("testing.zig").testJob;
-const testStep = @import("testing.zig").testStep;
+const testJob = @import("../testing/steps.zig").testJob;
+const testStep = @import("../testing/steps.zig").testStep;
 
 const Allocator = std.mem.Allocator;
 

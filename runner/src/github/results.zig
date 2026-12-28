@@ -636,7 +636,7 @@ test "a kept log's blobs are read as they go up, as formatBlob makes them, throu
     try std.testing.expectEqual(@as(u64, big_all.bytes), sent.fullCount());
 
     // And into a request, over a real connection.
-    const TestServer = @import("testserver.zig").Server;
+    const TestServer = @import("../testing/github_testserver.zig").Server;
     var server: TestServer = undefined;
     try server.start();
     defer server.stop();
@@ -666,7 +666,7 @@ test "request bodies" {
 }
 
 test "allocation failures: a response's string" {
-    const af = @import("../alloc_failures.zig");
+    const af = @import("../testing/alloc_failures.zig");
     const S = struct {
         fn run(a: Allocator, body: []const u8) !void {
             var arena: af.Scratch = .init(a);
@@ -691,7 +691,7 @@ test "jsonString: no string at the key is null, not an error" {
 }
 
 /// A log of 3 lines (6 bytes) to the results service at `server`.
-fn testUpload(server: *const @import("testserver.zig").Server, which: Which, retry: Retry) Result {
+fn testUpload(server: *const @import("../testing/github_testserver.zig").Server, which: Which, retry: Retry) Result {
     var url_buf: [64]u8 = undefined;
     const job: job_mod.Job = .{
         .plan_id = "P",
@@ -715,7 +715,7 @@ fn testUpload(server: *const @import("testserver.zig").Server, which: Which, ret
 const quick: Retry = .{ .delays_ms = &.{ 1, 1, 1, 1 } };
 
 test "a blob upload that failed on a blip is made again, with a new signed URL, and goes up once" {
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     server.results_fail = 1;
@@ -737,7 +737,7 @@ test "a blob upload that failed on a blip is made again, with a new signed URL, 
 }
 
 test "a failed registration is made again without sending the blob again" {
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     server.results_fail = 2;
@@ -750,7 +750,7 @@ test "a failed registration is made again without sending the blob again" {
 }
 
 test "a blob upload the server took and dropped is written again from its start, and the server gets the same bytes" {
-    const testserver = @import("testserver.zig");
+    const testserver = @import("../testing/github_testserver.zig");
     var server: testserver.Server = undefined;
     try server.start();
     defer server.stop();
@@ -793,7 +793,7 @@ test "a blob upload the server took and dropped is written again from its start,
 }
 
 test "a failure of the request itself is not tried again" {
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     server.results_fail = 10;
@@ -806,7 +806,7 @@ test "a failure of the request itself is not tried again" {
 }
 
 test "tries stop at the budget, however many delays are left" {
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     server.results_fail = 100;
@@ -842,7 +842,7 @@ test "what is worth trying again" {
 }
 
 test "a 429 with Retry-After is waited out before the next try, not retried at once" {
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     server.results_fail = 1;
@@ -858,7 +858,7 @@ test "a 429 with Retry-After is waited out before the next try, not retried at o
 }
 
 test "a 429 with Retry-After from the blob store itself is waited out too" {
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     server.results_fail = 1;
@@ -873,7 +873,7 @@ test "a 429 with Retry-After from the blob store itself is waited out too" {
 }
 
 test "a 403 with x-ratelimit-remaining 0 waits for the reset" {
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     server.results_fail = 1;
@@ -893,7 +893,7 @@ test "a 403 with x-ratelimit-remaining 0 waits for the reset" {
 test "a 403 with x-ratelimit-remaining 0 whose reset has already passed is tried again, not taken for a refusal" {
     // The test above under a slow build (ThreadSanitizer) read its response after its reset; the
     // limit was then taken for a refusal and the upload failed.
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     server.results_fail = 1;
@@ -921,7 +921,7 @@ test "a Retry-After longer than the budget gives up at once, not after the wait"
 
     // End to end: one request is made, and the retry ends there (a sleep to the 30 s would have
     // let the budget's check run again and a second request through, or hung this test).
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     server.results_fail = 100;

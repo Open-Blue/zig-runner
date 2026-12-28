@@ -671,7 +671,7 @@ test "integration: a job failed before its steps is recorded with Set up job fai
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var sc = try @import("../dbtest.zig").Scratch.create(arena);
+    var sc = try @import("../testing/dbtest.zig").Scratch.create(arena);
     defer sc.destroy();
     var store = try db.Store.open(std.testing.allocator, std.testing.io, sc.cfg, sc.schema);
     defer store.close();
@@ -2077,7 +2077,7 @@ test "acquirejob is tried again after a 5xx or a failed connection, not after a 
     defer a.deinit();
     const arena = a.allocator();
     const io = std.testing.io;
-    var server: @import("../github/testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     var url_buf: [64]u8 = undefined;
@@ -2141,7 +2141,7 @@ test "acquirejob is tried again after a 5xx or a failed connection, not after a 
 }
 
 /// Raises the stop signal once `accepted` connections have reached `server` (or at once, with 0).
-fn raiseStopAfter(io: std.Io, server: *const @import("../github/testserver.zig").Server, accepted: u32) void {
+fn raiseStopAfter(io: std.Io, server: *const @import("../testing/github_testserver.zig").Server, accepted: u32) void {
     while (server.accepts.load(.acquire) < accepted) io.sleep(.fromMilliseconds(5), .awake) catch return;
     io.sleep(.fromMilliseconds(50), .awake) catch return;
     stop_signals.store(1, .release);
@@ -2149,7 +2149,7 @@ fn raiseStopAfter(io: std.Io, server: *const @import("../github/testserver.zig")
 
 test "a stop ends a long wait: the stop path is taken, not the timer" {
     const io = std.testing.io;
-    var server: @import("../github/testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     stop_signals.store(0, .release);
@@ -2168,7 +2168,7 @@ test "acquirejob's wait on Retry-After ends at a stop, without another request" 
     defer a.deinit();
     const arena = a.allocator();
     const io = std.testing.io;
-    var server: @import("../github/testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     var url_buf: [64]u8 = undefined;

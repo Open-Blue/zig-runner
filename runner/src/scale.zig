@@ -1272,7 +1272,7 @@ test "backoffMs: 30 s doubling up to 10 minutes" {
     try testing.expectEqual(@as(i64, 600_000), backoffMs(std.math.maxInt(u32)));
 }
 
-const testserver = @import("github/testserver.zig");
+const testserver = @import("testing/github_testserver.zig");
 
 /// A GitHub with run 11 queued and run 12 in progress: 11's one job for pre-prod x86_64 (queued),
 /// 12's for QA (one done, one queued) and for an arm64 pre-prod machine no rule names.

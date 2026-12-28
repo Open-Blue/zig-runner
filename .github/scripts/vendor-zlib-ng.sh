@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# The zlib-ng the runner inflates gzip layers with (runner/src/vendor/zlib-ng), vendored from its git
+# The zlib-ng the runner inflates gzip layers with (runner/vendor/zlib-ng), vendored from its git
 # repository, pinned by tag and commit here (a commit names its tree: git checks it). Only the
 # inflater's files and the headers they include, copied unchanged, and three headers zlib-ng's
 # CMake would generate, made here as it makes them: zconf-ng.h and zlib_name_mangling-ng.h from
 # their templates with nothing set, and zlib-ng.h from its template without a symbol prefix. The
-# shims for a build without a libc are the runner's own (runner/src/vendor/shim).
+# shims for a build without a libc are the runner's own (runner/vendor/shim).
 #
-#   vendor-zlib-ng.sh           replaces runner/src/vendor/zlib-ng with the pinned release's files
+#   vendor-zlib-ng.sh           replaces runner/vendor/zlib-ng with the pinned release's files
 #   vendor-zlib-ng.sh --check   fails when the vendored files differ from it (CI's "Workflows" job)
 #
 # To update (by hand: move `tag`, and this check then fails until `commit` follows): set `commit`
@@ -19,7 +19,7 @@ cd "$(dirname "$0")/../.."
 
 tag=2.3.3
 commit=12731092979c6d07f42da27da673a9f6c7b13586
-dest=runner/src/vendor/zlib-ng
+dest=runner/vendor/zlib-ng
 files=(
 	adler32.c adler32_p.h arch/arm/acle_intrins.h arch/arm/adler32_neon.c arch/arm/arm_features.h
 	arch/arm/arm_functions.h arch/arm/chunkset_neon.c arch/arm/neon_intrins.h arch_functions.h

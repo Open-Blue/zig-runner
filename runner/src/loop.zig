@@ -2460,7 +2460,7 @@ const RateTest = struct {
     cfg: Config,
     log: sink.LogSink,
 
-    fn init(t: *RateTest, arena: Allocator, server: *const @import("github/testserver.zig").Server, w: *std.Io.Writer) !Runner {
+    fn init(t: *RateTest, arena: Allocator, server: *const @import("testing/github_testserver.zig").Server, w: *std.Io.Writer) !Runner {
         var url_buf: [64]u8 = undefined;
         t.cfg = .{
             .gh_token = "t",
@@ -2476,7 +2476,7 @@ const RateTest = struct {
 test "GitHub's rate limit, spent, is waited out: the runner registers, warned, without the hint" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     var buf: [4096]u8 = undefined;
@@ -2505,7 +2505,7 @@ test "GitHub's rate limit, spent, is waited out: the runner registers, warned, w
 test "a registration refused without a rate limit's signs stops the runner, with the hint" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     var buf: [4096]u8 = undefined;
@@ -2528,7 +2528,7 @@ test "a stop ends the wait for GitHub's rate limit: the runner stops, nothing re
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const io = std.testing.io;
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     var buf: [4096]u8 = undefined;
@@ -2539,7 +2539,7 @@ test "a stop ends the wait for GitHub's rate limit: the runner stops, nothing re
     server.runners_limited = 100;
 
     const Stopper = struct {
-        fn run(i: std.Io, s: *const @import("github/testserver.zig").Server) void {
+        fn run(i: std.Io, s: *const @import("testing/github_testserver.zig").Server) void {
             while (s.runners.load(.acquire) == 0) i.sleep(.fromMilliseconds(1), .awake) catch return;
             stop_signals.store(1, .release);
         }
@@ -2560,7 +2560,7 @@ test "a stop ends the wait for GitHub's rate limit: the runner stops, nothing re
 test "a removal that meets GitHub's rate limit waits it out, and is not reported left behind" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     var buf: [4096]u8 = undefined;
@@ -2604,7 +2604,7 @@ test "a runner short of memory stops asking for jobs, and asks again once memory
     const arena = a.allocator();
     const io = std.testing.io;
     // The broker: every poll is handed a job, whose acquirejob then answers 404.
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     var url_buf: [64]u8 = undefined;
@@ -2776,7 +2776,7 @@ test "a stop signal ends a long poll in flight on the library, promptly, and the
     defer a.deinit();
     const io = std.testing.io;
     // The broker's /silent: the request is read and never answered, as a long poll that finds no job.
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     var url_buf: [64]u8 = undefined;
@@ -3267,7 +3267,7 @@ test "a job request that comes as the pool stops for idleness is not acquired; o
     const arena = a.allocator();
     const io = std.testing.io;
     // The broker: every poll is handed a job, whose acquirejob then answers 404.
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     var url_buf: [64]u8 = undefined;
@@ -3311,7 +3311,7 @@ test "an idle pool stops after RUNNER_IDLE_EXIT, removes its registration, and e
     defer a.deinit();
     const arena = a.allocator();
     const io = std.testing.io;
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -3389,7 +3389,7 @@ test "a registration made as the pool stops for idleness opens no session, and i
 /// with a memory gate of the test's: `n` runners, GitHub at `server` (the repository o/r), what
 /// is said in `out`, each runner's errors in a buffer of its own.
 const ScaleSetTest = struct {
-    const testserver = @import("github/testserver.zig");
+    const testserver = @import("testing/github_testserver.zig");
 
     cfg: Config,
     log: sink.LogSink,
@@ -3504,7 +3504,7 @@ fn writeAvailable(dir: std.Io.Dir, mb: u64) !void {
     });
 }
 
-const FakeScale = @import("github/testserver.zig").ScaleSet;
+const FakeScale = @import("testing/github_testserver.zig").ScaleSet;
 
 fn acquiredCount(f: *FakeScale) usize {
     return f.get("acquired_len");
@@ -3514,7 +3514,7 @@ test "a scale set's job that fits is acquired and run; a stop ends the session (
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     const fake = &server.scale;
@@ -3535,7 +3535,7 @@ test "a scale set's job that fits is acquired and run; a stop ends the session (
     // The runner's cycle ran with the JIT runner made for the job: it said so, and removed that
     // registration at its end (the fake's has no credentials, so the job itself goes no further).
     const Done = struct {
-        fn ok(s: *@import("github/testserver.zig").Server) bool {
+        fn ok(s: *@import("testing/github_testserver.zig").Server) bool {
             return s.runner_deletes.load(.acquire) == 1;
         }
     };
@@ -3560,7 +3560,7 @@ test "a job github.com assigns the scale set (JobAssigned) gets a runner, nothin
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     const fake = &server.scale;
@@ -3583,7 +3583,7 @@ test "a job github.com assigns the scale set (JobAssigned) gets a runner, nothin
     // A JIT runner was made, and its cycle ran and removed it at its end (the fake's has no
     // credentials, so no job comes to it).
     try ScaleSetTest.eventually(&server, struct {
-        fn ok(s: *@import("github/testserver.zig").Server) bool {
+        fn ok(s: *@import("testing/github_testserver.zig").Server) bool {
             return s.runner_deletes.load(.acquire) == 1;
         }
     }.ok);
@@ -3601,7 +3601,7 @@ test "a scale set's capacity is the room the gate has, not its idle runners (#94
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     const fake = &server.scale;
@@ -3629,7 +3629,7 @@ test "a scale set's job with no room is not acquired, and is once memory frees (
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     const fake = &server.scale;
@@ -3677,7 +3677,7 @@ test "of two jobs offered to one runner the higher priority is acquired first (#
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     const fake = &server.scale;
@@ -3754,7 +3754,7 @@ test "an expired scale-set session is made anew, and jobs are acquired on the ne
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     const fake = &server.scale;
@@ -3794,7 +3794,7 @@ test "a scale set another process listens as stops the pool as a configuration e
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     server.scale.set("conflict", true);
@@ -3813,7 +3813,7 @@ test "an untrusted job is acquired at the least reservation; the trust gate refu
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     const fake = &server.scale;
@@ -3880,7 +3880,7 @@ test "a slot registers its runner once from a registration token, keeps it, neve
     const io = std.testing.io;
     // The runner's key is made by openssl: none here, nothing to register with.
     _ = registration.newKey(arena, io) catch return error.SkipZigTest;
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     var tmp = std.testing.tmpDir(.{});
@@ -3931,7 +3931,7 @@ test "a slot with no runner kept and no registration token stops, saying what to
     defer a.deinit();
     const arena = a.allocator();
     const io = std.testing.io;
-    var server: @import("github/testserver.zig").Server = undefined;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     var tmp = std.testing.tmpDir(.{});

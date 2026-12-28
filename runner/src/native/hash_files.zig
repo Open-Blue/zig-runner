@@ -1649,7 +1649,7 @@ test "native hashFiles: a directory of thousands of entries costs its entries, n
     defer f.cleanup();
     // Thousands of entries 200 levels down: 4000, and 12000 with ZIG_TEST_FULL=1 (the file's
     // creation is most of this test).
-    const files: usize = if (@import("../alloc_failures.zig").full()) 12000 else 4000;
+    const files: usize = if (@import("../testing/alloc_failures.zig").full()) 12000 else 4000;
     try deepDir(&f, 200, files);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const got = try hashFiles(failing.allocator(), f.arena, std.testing.io, try f.stackOf(&.{"l0"}, .{}), "/ws", "/home/runner", &.{"**"});
@@ -2410,7 +2410,7 @@ const NoResize = struct {
 };
 
 test "allocation failures: hashFiles over layers, links and exclusions" {
-    const af = @import("../alloc_failures.zig");
+    const af = @import("../testing/alloc_failures.zig");
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     var f = try Fixture.init(a.allocator());

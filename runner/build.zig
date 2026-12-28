@@ -116,7 +116,7 @@ pub fn build(b: *std.Build) void {
     // set here fixes the step's whole environment at configure time, so ZIG_TEST_FULL, PG* and the
     // rest would be those of the first `zig build` after the build script last changed.
     if (!shard_tests) run_tests.setEnvironmentVariable("ZIG_RUNNER_TEST_EXE", ".zig-cache/native-step/runner");
-    // One fuzz target of the build's (src/fuzz.zig, `fuzz`). An option and not a variable of the
+    // One fuzz target of the build's (src/testing/fuzz.zig, `fuzz`). An option and not a variable of the
     // caller's: the line above fixes the run's environment when the build is configured, so a second
     // target's variable would not be seen. It reaches the run alone, so every target shares a compile.
     const fuzz_target = b.option([]const u8, "fuzz-target", "The one fuzz target to run, by its test's name after \"fuzz: \"");
@@ -175,7 +175,7 @@ fn versionFile(b: *std.Build) std.Build.LazyPath {
     return git.captureStdOut(.{ .basename = "version" });
 }
 
-/// libzstd's decompressor (`src/vendor/zstd`, 1.6.0) for the layer path (`src/native/oci/libzstd.zig`),
+/// libzstd's decompressor (`vendor/zstd`, 1.6.0) for the layer path (`src/native/oci/libzstd.zig`),
 /// compiled without a libc, as the runner links none. The files and flags are
 /// `.github/scripts/zig-modules.sh`'s too: "Binaries (same as zig build)" compares the two builds
 /// byte for byte.
@@ -187,7 +187,7 @@ fn versionFile(b: *std.Build) std.Build.LazyPath {
 fn addLibzstd(module: *std.Build.Module) void {
     const b = module.owner;
     module.addCSourceFiles(.{
-        .root = b.path("src/vendor/zstd"),
+        .root = b.path("vendor/zstd"),
         .files = &.{
             "common/debug.c",
             "common/entropy_common.c",
@@ -211,12 +211,12 @@ fn addLibzstd(module: *std.Build.Module) void {
             "-DXXH_NAMESPACE=ZSTD_",
         },
     });
-    module.addIncludePath(b.path("src/vendor/shim"));
-    module.addIncludePath(b.path("src/vendor/zstd"));
-    module.addIncludePath(b.path("src/vendor/zstd/common"));
+    module.addIncludePath(b.path("vendor/shim"));
+    module.addIncludePath(b.path("vendor/zstd"));
+    module.addIncludePath(b.path("vendor/zstd/common"));
 }
 
-/// zlib-ng's inflater (`src/vendor/zlib-ng`, 2.3.3) for gzip layers (`src/native/oci/zlibng.zig`),
+/// zlib-ng's inflater (`vendor/zlib-ng`, 2.3.3) for gzip layers (`src/native/oci/zlibng.zig`),
 /// built like libzstd above (`.github/scripts/zig-modules.sh`, `zig_libzlibng_args`, has the same
 /// files and flags). Without runtime CPU detection: the SIMD each architecture's baseline has
 /// (SSE2, NEON) is compiled in, which a release binary may rely on and which measured 3 times
@@ -266,10 +266,10 @@ fn addLibzlibng(module: *std.Build.Module, arch: std.Target.Cpu.Arch) void {
         },
         else => @panic("zlib-ng is vendored for x86_64 and aarch64"),
     };
-    const root = b.path("src/vendor/zlib-ng");
+    const root = b.path("vendor/zlib-ng");
     module.addCSourceFiles(.{ .root = root, .files = common, .flags = flags });
     module.addCSourceFiles(.{ .root = root, .files = arch_files, .flags = flags });
-    module.addIncludePath(b.path("src/vendor/zlib-ng"));
+    module.addIncludePath(b.path("vendor/zlib-ng"));
 }
 
 /// The network library (`rust/zr-net`, docs/rust-net.md): cargo builds it as a static archive for

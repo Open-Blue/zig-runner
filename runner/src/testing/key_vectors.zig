@@ -24,20 +24,24 @@
 //! the model's `walkPreimage` of each: the last test makes each tree and checks
 //! `Store.treeDigestTo`, the walk `Store.layerDigest` hashes, writes the same bytes.
 
+comptime {
+    @import("only.zig").tests();
+}
+
 const std = @import("std");
-const Store = @import("Store.zig");
-const Backend = @import("Backend.zig");
-const dockerfile = @import("dockerfile.zig");
-const layers = @import("layers.zig");
+const Store = @import("../native/Store.zig");
+const Backend = @import("../native/Backend.zig");
+const dockerfile = @import("../native/dockerfile.zig");
+const layers = @import("../native/layers.zig");
 
 const Sha256 = @import("../sha256.zig").Sha256;
 const Allocator = std.mem.Allocator;
 
-const vectors = @embedFile("testdata/step_keys.tsv");
+const vectors = @embedFile("../native/testdata/step_keys.tsv");
 
 pub const Binding = struct { name: []const u8, value: []const u8 };
 pub const File = struct { path: []const u8, contents: []const u8, mode: u64 };
-pub const Bind = @import("sandbox.zig").Spec.Bind;
+pub const Bind = @import("../native/sandbox.zig").Spec.Bind;
 
 /// What a key is given (`Backend.keyFor`): the tag (0 a base, 1 a step's exec or a checkout's
 /// fetch), the parent's key (for a base, the digest below it), the script, the whole env in the

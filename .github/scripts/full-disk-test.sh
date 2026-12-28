@@ -21,6 +21,7 @@ git describe --tags --always --dirty --abbrev=8 >"$scratch/version"
 . ../.github/scripts/zig-modules.sh
 zig_modules "$scratch" "$scratch/version"
 zig test "${modules[@]}" --test-filter "really full" -femit-bin="$scratch/tests" --test-no-exec
+require_tests "$scratch" "$scratch/tests" "really full"
 # The tmpfs is a mount of the sandbox; the test's own scratch directory stays on the real disk.
 bwrap --bind / / --dev /dev --proc /proc --size 67108864 --tmpfs /mnt \
 	--setenv ZIG_RUNNER_FULL_DISK /mnt "$scratch/tests"

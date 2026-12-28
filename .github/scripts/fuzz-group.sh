@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Several fuzz targets of runner/src/fuzz.zig, one after another in one job (the analysis
+# Several fuzz targets of runner/src/testing/fuzz.zig, one after another in one job (the analysis
 # workflow's Fuzz):
 #
 #   fuzz-group.sh OUT [RUNS] <LIST

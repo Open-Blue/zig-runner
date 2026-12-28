@@ -31,16 +31,16 @@ const noteReusedSteps = @import("steps/JobLog.zig").noteReusedSteps;
 const Evaluator = @import("steps/Evaluator.zig");
 const StepCtx = @import("steps/Evaluator.zig").StepCtx;
 const shellLine = @import("steps/scripts.zig").shellLine;
-const testregistry = @import("native/oci/testregistry.zig");
+const testregistry = @import("testing/testregistry.zig");
 const oci_layer = @import("native/oci/layer.zig");
-const testStep = @import("steps/testing.zig").testStep;
-const testJob = @import("steps/testing.zig").testJob;
-const usesStep = @import("steps/testing.zig").usesStep;
-const FakeExec = @import("steps/testing.zig").FakeExec;
-const runFaked = @import("steps/testing.zig").runFaked;
-const fakeStep = @import("steps/testing.zig").fakeStep;
-const hasEnv = @import("steps/testing.zig").hasEnv;
-const envValue = @import("steps/testing.zig").envValue;
+const testStep = @import("testing/steps.zig").testStep;
+const testJob = @import("testing/steps.zig").testJob;
+const usesStep = @import("testing/steps.zig").usesStep;
+const FakeExec = @import("testing/steps.zig").FakeExec;
+const runFaked = @import("testing/steps.zig").runFaked;
+const fakeStep = @import("testing/steps.zig").fakeStep;
+const hasEnv = @import("testing/steps.zig").hasEnv;
+const envValue = @import("testing/steps.zig").envValue;
 
 const admission = @import("admission.zig");
 

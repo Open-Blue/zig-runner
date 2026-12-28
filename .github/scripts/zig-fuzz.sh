@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One fuzz target of runner/src/fuzz.zig, for a bounded number of runs (fuzz-group.sh runs a list
+# One fuzz target of runner/src/testing/fuzz.zig, for a bounded number of runs (fuzz-group.sh runs a list
 # of them, for the analysis workflow):
 #
 #   zig-fuzz.sh TARGET RUNS MINUTES [OUT]
@@ -38,6 +38,23 @@ rm -f .zig-cache/f/crash .zig-cache/f/in*
 # The coverage of the binary, which every target shares: without it the report of this target would
 # start from the runs and the coverage of the ones before it.
 rm -rf .zig-cache/v
+
+# The fuzzer keeps a target's corpus under a hash of its test's name, which changed with fuzz.zig's
+# move to src/testing/: the old one is renamed, once. To remove at v1.4.0, when every kept one has been.
+if [[ -d .zig-cache/f ]]; then
+	cat >"$out/dirs.zig" <<-'EOF'
+		const std = @import("std");
+		pub fn main(init: std.process.Init) !void {
+		    var args = init.minimal.args.iterate();
+		    _ = args.skip();
+		    while (args.next()) |name| std.debug.print("{s} ", .{&std.fmt.hex(std.hash.Wyhash.hash(0, name))});
+		    std.debug.print("\n", .{});
+		}
+	EOF
+	read -r old new < <(zig run "$out/dirs.zig" -- "fuzz.test.fuzz: $target" "testing.fuzz.test.fuzz: $target" 2>&1)
+	rm "$out/dirs.zig"
+	[[ ! -d .zig-cache/f/$old || -d .zig-cache/f/$new ]] || mv ".zig-cache/f/$old" ".zig-cache/f/$new"
+fi
 
 # The packages first, tried three times: a failed lookup of github.com once failed a fuzz job
 # that had nothing to do with its target ("NameServerFailure").

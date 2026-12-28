@@ -543,7 +543,7 @@ test "with a GitHub App, a 401 gets a new installation token and one more try" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var server: @import("testserver.zig").Server = undefined;
+    var server: @import("../testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
     const io = std.testing.io;

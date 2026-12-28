@@ -62,6 +62,7 @@ for name in "$@"; do filter+=(--test-filter "$name"); done
 # checked here, so it runs as compiled, outside Valgrind (--trace-children=no, the default).
 zig build-exe "${modules[@]}" --name runner -femit-bin="$scratch/runner"
 zig test "${modules[@]}" "${filter[@]}" --test-no-exec -femit-bin="$scratch/test"
+require_tests "$scratch" "$scratch/test" "$@"
 export ZIG_RUNNER_TEST_EXE="$scratch/runner"
 
 stop="valgrind-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"

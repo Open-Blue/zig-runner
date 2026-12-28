@@ -119,7 +119,7 @@ test "a state file that is not state is refused, not registered over" {
 }
 
 test "allocation failures: the state saved and loaded" {
-    const af = @import("../alloc_failures.zig");
+    const af = @import("../testing/alloc_failures.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;

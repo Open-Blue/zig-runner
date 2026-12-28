@@ -402,6 +402,13 @@ pub fn main(init: std.process.Init) !u8 {
     // The first shard tells what the tests are.
     var first = try Shard.start(arena, io, listening);
     const names = try first.testNames(arena);
+    // A filter that names nothing, or a file that nothing imports any more: a pass here would say
+    // the tests ran.
+    if (names.len == 0) {
+        first.stop(io);
+        std.debug.print("test_shards: {s} holds no tests: does its --test-filter name one?\n", .{args[1]});
+        return 1;
+    }
     const shards = @max(1, @min(wanted, names.len));
     // A part is chosen here, test by test: the binary itself would run them all. One shard is no
     // exception: the leak check is made here, and the binary ends with the last test.

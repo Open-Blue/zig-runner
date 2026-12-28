@@ -1400,7 +1400,7 @@ test "native volumes: the job's caches, by scope and step user, as the Dagger ba
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("npm ci && zig build test && uv sync")});
     job.github.repository = "o/r";
     job.github.ref = "refs/heads/main";
@@ -1516,7 +1516,7 @@ test "native volumes: whatever an untrusted job names, its volumes stay in its o
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("npm ci && zig build test && uv sync")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = false, .zig_local_cache = true };
@@ -1561,7 +1561,7 @@ test "native volumes: the pre-warm names a seed where a job's plan does, for eac
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("zig build test")});
     job.github.repository = "o/r";
     const seed: config.ZigSeed = .{ .version = "0.17.0", .sha256 = "ab" };
@@ -1735,7 +1735,7 @@ test "native volumes: the last job out leaves the tool cache's trees for the nex
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const cwd = std.Io.Dir.cwd();
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -1818,7 +1818,7 @@ test "native volumes: jobs that open before any step ran share the verdict, and 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -1860,7 +1860,7 @@ test "native volumes: an open that is not this process's ends the epoch, for tho
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -1901,7 +1901,7 @@ test "native volumes: an epoch is of one scope, ends with its last member, and a
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -1964,7 +1964,7 @@ test "native volumes: a step that mounts a volume ends the epochs of it and of t
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -1998,7 +1998,7 @@ test "native volumes: the step user's volume shares a verdict as any other, and 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -2067,7 +2067,7 @@ test "native volumes: a job's lock on the step user's lock file stops sharing an
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -2098,7 +2098,7 @@ test "native volumes: no verdict is made of a volume while a job holds the other
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -2250,7 +2250,7 @@ test "native volumes: a verdict is not used after the volume was opened by anyth
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -2294,7 +2294,7 @@ test "native volumes: a job waits for the last job's walk and is still cancelled
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     var cancel: job_steps.Cancel = .{};
@@ -2373,7 +2373,7 @@ test "native volumes: the last job's walk runs after it let go, holds the volume
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -2403,7 +2403,7 @@ test "native volumes: a job that opens the volume waits for the last job's walk 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -2445,7 +2445,7 @@ test "native volumes: a cancelled open does not wait for the last job's walk" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     var cancel: job_steps.Cancel = .{};
@@ -2469,7 +2469,7 @@ test "native volumes: a walk with no thread to run on is the caller's, its descr
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -2503,7 +2503,7 @@ test "native volumes: a runner that stops ends the last job's walk and frees its
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };
@@ -2526,7 +2526,7 @@ test "native volumes: a runner that stops while a walk runs waits for it, and th
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const testing = @import("../steps/testing.zig");
+    const testing = @import("../testing/steps.zig");
     var job = testing.testJob(&.{testing.testStep("echo")});
     job.github.repository = "o/r";
     const opts: Options = .{ .package_caches = true, .trusted = true, .tool_trees = true };

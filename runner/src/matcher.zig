@@ -692,7 +692,7 @@ test "the newest matcher is tried first, and one GitHub would drop passes the li
 }
 
 test "allocation failures: a matcher file loaded, with a pattern refused and a file that is not one" {
-    const af = @import("alloc_failures.zig");
+    const af = @import("testing/alloc_failures.zig");
     const S = struct {
         /// Out of memory is never the matcher's refusal or a bad file; those are as without it.
         fn run(a: std.mem.Allocator, text: []const u8) !void {
