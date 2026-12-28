@@ -3,4 +3,4 @@ kind: Added
 body: '`zig-runner scale` can coordinate a cluster: it starts one machine at a time, only when none awake has room, and packs jobs onto fewer. It also watches Gitea and Forgejo queues.'
 time: 2026-12-28T14:35:03.331559-05:00
 custom:
-    PR: "1012"
+    PR: "1013"
