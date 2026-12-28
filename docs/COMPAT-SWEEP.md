@@ -4,6 +4,83 @@ Eleven open-source repositories' own CI workflows, unchanged, run on zig-runner 
 does not work natively. The first run (2026-12-19, runner 9ecfd399) is at the end. Each rerun,
 against the fixes aimed at the gaps of the one before, comes above it, the latest first.
 
+## Fifth rerun, 2026-12-27 (before v1.3.0)
+
+The same eleven repositories, commits and settings as the fourth rerun, on zr-test2. The runner was
+444db2a7: main at beafefd3 with #962 and #967, which merged after it. The gaps the fourth rerun
+ranked were closed by then: `docker images` filters (#919), `docker run -t`, ports under another
+number and bind mounts (#920).
+
+### Per repository
+
+Linux jobs only, as passed / failed / cancelled / skipped. "Before" is the fourth rerun.
+
+| Repo | Before | After | What changed |
+|---|---|---|---|
+| chalk | 2 / 0 / 0 / 0 | 2 / 0 / 0 / 0 | |
+| itsdangerous | 6 / 0 / 0 / 0 | 6 / 0 / 0 / 0 | |
+| chi | 4 / 0 / 0 / 0 | 4 / 0 / 0 / 0 | |
+| pgmgr | 6 / 0 / 0 / 0 | 6 / 0 / 0 / 0 | in a run of its own: gson held both runners until the time was up |
+| zig-clap | 6 / 0 / 0 / 0 | 6 / 0 / 0 / 0 | |
+| anyhow | 9 / 2 / 0 / 0 | 9 / 2 / 0 / 0 | |
+| gson | 7 / 1 / 1 / 0 | 1 / 1 / 4 / 0, 3 not finished | the first jobs ran beside the pre-warm, and all were short of memory (below) |
+| gson, 3.5 GB | 9 / 0 / 0 / 0 | 9 / 0 / 0 / 0 | |
+| node-postgres | 10 / 1 / 0 / 0, 1 not finished | 7 / 5 / 0 / 0 | all ended within the cap; the suite's own time limits, beside another job |
+| node-postgres, one job at a time | 10 / 2 / 0 / 0 | 11 / 1 / 0 / 0 | |
+| whoami | 0 / 1 / 0 / 0 | 0 / 1 / 0 / 0 | |
+| podinfo | 0 / 1 / 0 / 0 | 0 / 1 / 0 / 0 | |
+| http-https-echo | 0 / 1 / 0 / 0 | 0 / 1 / 0 / 0 | no handler, by design |
+| http-https-echo, qemu-aarch64 registered | 0 / 1 / 0 / 0 | 0 / 1 / 0 / 0 | the repository's `tests.sh` passes for the first time; the job fails later, at a step for GitHub's code scanning |
+| **All, default settings** | **50 / 7 / 1 / 0, 1 not finished** | **41 / 11 / 4 / 0, 3 not finished** | 59 jobs |
+
+The default settings did worse than before, for gson and node-postgres alone, and both by load on
+this 6 GB, 4-CPU VM. With each at the settings that suit it (gson at 3.5 GB, node-postgres one job
+at a time) 53 of the 59 pass.
+
+### What still fails
+
+| Repo, job | Cause | Whose |
+|---|---|---|
+| gson at 2.0 GB, on a new store | the pre-warm built Zig's seed while two Maven builds started, in one shared total. The stall check stopped JDK 17, and fail-fast cancelled four | zig-runner gap, fixed in #972: the pre-warm gives way to jobs that are short of memory. Two builds of unknown size can still be too much for 2.0 GB |
+| node-postgres: five jobs, two at a time | four ran past the suite's own limits of 2 s and 5 s, a different test each time. Node.js 26 x PostgreSQL 17 aborted in libuv (`uv__finish_close`) in pg-native's test | the repository's timing-sensitive tests. The abort did not come back |
+| node-postgres: Node.js 26 x PostgreSQL 17, one at a time | `Timeout of 2000ms exceeded` in pg-native's test. The other eleven passed, with the other four of the row above | the same |
+| anyhow: Documentation, Outdated; podinfo: test | `gh attestation verify` asks api.github.com with the instance's token: HTTP 401 | Gitea difference (harness) |
+| http-https-echo, with the handler | the upload of the scan's result (SARIF) gets a 404 from Gitea, which has no code scanning | Gitea difference |
+| http-https-echo, without it | no arm64 handler on the host | the operator's to register |
+| whoami: Main Process | golangci-lint built with Go 1.26, on Go `stable` (1.27) | repository's own (toolchain drift) |
+
+The sweep now waits until the store is ready before it pushes the first repository, when it was
+asked to pre-warm (`ZR_SWEEP_PREWARM=true`): the first ones had been measuring the cold start.
+
+### A second group: fourteen new repositories
+
+Chosen for what the first eleven do not use: other languages, services, setup actions, containers.
+Linux jobs only, at the commits of the day.
+
+| Repo | What it adds | Result | What failed, and whose |
+|---|---|---|---|
+| plug | Elixir | 2 of 2 pass | |
+| Slim | PHP | 9 of 9 pass | |
+| flask | Python, uv | 10 of 10 pass | |
+| channels_redis | a Redis service | 6 of 6 pass | |
+| mojo | Perl | 7 of 7 pass | |
+| sidekiq | Ruby, Redis and other services | 16 of 16 pass | |
+| hono | Bun, Deno, workerd | 6 pass, 4 fail | `workerd` hung on a home folder it could not write: zig-runner gap, fixed in #977. The four are Gitea differences |
+| go-sql-driver/mysql | a database started by an action | 2 pass; in all 5 MySQL jobs the test suite passes, then the coverage upload fails | `mysqld` was gone in the step after the one that started it: zig-runner gap, fixed (#978). coveralls.io does not know the test copy of the repository. MariaDB (three of four tried): its client wants `libncurses.so.6`, which the default image does not have. The lockfile job asks api.github.com with the instance's token |
+| hiredis | job containers, a VM action | RockyLinux 8 passes | Ubuntu: packages.redis.io answers our network with 403. The CMake jobs: the instance's token |
+| FluentValidation | .NET | fails | wants PowerShell, which the default image does not have |
+| alpine | a browser under Xvfb | fails | wants Xvfb, which the default image does not have |
+| go-redis, end to end | Docker Compose | fails | wants Docker Compose, which the default image does not have |
+| fmt | C++ compilers of an older Ubuntu | fails | wants clang-11 of Ubuntu 22.04 on a 24.04 image |
+| hlint | Haskell | not finished in an hour | a long build on a small VM |
+
+### Ranked, what is left
+
+1. **Tools GitHub's image has and the default image does not:** PowerShell, Docker Compose, Xvfb,
+   `libncurses6` (small). Each is to be weighed against the image's size.
+2. **An Ubuntu 22.04 image** for jobs that ask for one.
+3. The memory of a cold start on a small machine.
+
 ## Fourth rerun, 2026-12-25 (the MLP check, a third time)
 
 The same eleven repositories, commits, script and settings as the third rerun, on zr-test2: Gitea
