@@ -39,6 +39,7 @@
 
 const std = @import("std");
 const logfmt = @import("../logfmt.zig");
+const json_text = @import("../json_text.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 
@@ -1112,7 +1113,7 @@ fn error_json(a: Allocator, message: []const u8) Answer {
 fn jsonMessage(a: Allocator, message: []const u8) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     try out.writer.writeAll("{\"message\":");
-    try std.json.Stringify.value(message, .{}, &out.writer);
+    try json_text.write(&out.writer, message);
     try out.writer.writeAll("}\n");
     return out.written();
 }

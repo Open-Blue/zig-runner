@@ -9,6 +9,7 @@
 const std = @import("std");
 const broker = @import("../github/broker.zig");
 const timefmt = @import("../timefmt.zig");
+const json_text = @import("../json_text.zig");
 const task_mod = @import("task.zig");
 
 const Allocator = std.mem.Allocator;
@@ -296,9 +297,9 @@ pub const Client = struct {
             try w.writeAll(",\"outputs\":{");
             for (report.outputs, 0..) |o, i| {
                 if (i > 0) try w.writeByte(',');
-                try std.json.Stringify.value(o.name, .{}, w);
+                try json_text.write(w, o.name);
                 try w.writeByte(':');
-                try std.json.Stringify.value(o.value, .{}, w);
+                try json_text.write(w, o.value);
             }
             try w.writeByte('}');
         }
@@ -340,7 +341,7 @@ pub const Client = struct {
             for (rows, 0..) |r, i| {
                 if (i > 0) try w.writeByte(',');
                 try w.print("{{\"time\":\"{s}\",\"content\":", .{try timefmt.isoTime(arena, @max(r.time_ms, 0))});
-                try std.json.Stringify.value(r.content, .{}, w);
+                try json_text.write(w, r.content);
                 try w.writeByte('}');
             }
             try w.writeByte(']');
@@ -373,7 +374,7 @@ pub const Client = struct {
         for (summaries, 0..) |sm, i| {
             if (i > 0) try w.writeByte(',');
             try w.print("{{\"stepNumber\":\"{d}\",\"content\":", .{sm.step});
-            try std.json.Stringify.value(sm.content, .{}, w);
+            try json_text.write(w, sm.content);
             try w.writeByte('}');
         }
         try w.writeAll("]}");
@@ -525,7 +526,7 @@ fn writeStep(w: *std.Io.Writer, st: StepState, reported: bool) !void {
     if (reported) {
         if (st.name.len > 0) {
             try w.writeAll(",\"name\":");
-            try std.json.Stringify.value(st.name, .{}, w);
+            try json_text.write(w, st.name);
         }
         if (st.stage != .unspecified) try w.print(",\"stage\":\"{s}\"", .{st.stage.wire()});
         if (st.number != 0) try w.print(",\"number\":\"{d}\"", .{st.number});

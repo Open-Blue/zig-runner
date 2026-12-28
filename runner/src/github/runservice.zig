@@ -4,6 +4,7 @@
 const std = @import("std");
 const broker = @import("broker.zig");
 const EnvVar = @import("../job.zig").EnvVar;
+const json_text = @import("../json_text.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -113,19 +114,7 @@ pub fn complete(
     /// runner leaves it out (`CompleteJobRequest.EnvironmentUrl`, `EmitDefaultValue = false`).
     environment_url: ?[]const u8,
 ) !broker.Response {
-    // Outputs as the runner sends them: name -> {value, isSecret} (actions/runner's VariableValue).
-    var out_json: std.Io.Writer.Allocating = .init(arena);
-    const w = &out_json.writer;
-    try w.writeByte('{');
-    for (outputs, 0..) |o, i| {
-        if (i > 0) try w.writeByte(',');
-        try std.json.Stringify.value(o.name, .{}, w);
-        try w.writeAll(":{\"value\":");
-        try std.json.Stringify.value(o.value, .{}, w);
-        try w.writeAll(",\"isSecret\":false}");
-    }
-    try w.writeByte('}');
-    const outputs_json = out_json.written();
+    const outputs_json = try outputsJson(arena, outputs);
     const body = try std.fmt.allocPrint(
         arena,
         "{{\"planId\":\"{s}\",\"jobId\":\"{s}\",\"conclusion\":\"{s}\",\"outputs\":{s}," ++
@@ -143,12 +132,35 @@ pub fn complete(
     return post(arena, io, req, token, "completejob", body, .once_more);
 }
 
+/// Outputs as the runner sends them: name -> {value, isSecret} (actions/runner's VariableValue).
+fn outputsJson(arena: Allocator, outputs: []const EnvVar) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    try w.writeByte('{');
+    for (outputs, 0..) |o, i| {
+        if (i > 0) try w.writeByte(',');
+        try json_text.write(w, o.name);
+        try w.writeAll(":{\"value\":");
+        try json_text.write(w, o.value);
+        try w.writeAll(",\"isSecret\":false}");
+    }
+    try w.writeByte('}');
+    return out.written();
+}
+
+test "an output that is not UTF-8 is a string in completejob, as any other" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const got = try outputsJson(a.allocator(), &.{ .{ .name = "v", .value = "caf\xe9" }, .{ .name = "w", .value = "ok" } });
+    try std.testing.expectEqualStrings("{\"v\":{\"value\":\"caf\u{fffd}\",\"isSecret\":false},\"w\":{\"value\":\"ok\",\"isSecret\":false}}", got);
+}
+
 /// `,"environmentUrl":"<url>"` for completejob's body, or nothing without a url.
 fn environmentUrlField(arena: Allocator, url: ?[]const u8) ![]const u8 {
     const u = url orelse return "";
     var out: std.Io.Writer.Allocating = .init(arena);
     try out.writer.writeAll(",\"environmentUrl\":");
-    try std.json.Stringify.value(u, .{}, &out.writer);
+    try json_text.write(&out.writer, u);
     return out.written();
 }
 

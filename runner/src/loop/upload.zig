@@ -5,6 +5,7 @@
 const std = @import("std");
 const Config = @import("../config.zig").Config;
 const job_mod = @import("../job.zig");
+const json_text = @import("../json_text.zig");
 const job_steps = @import("../steps.zig");
 const results = @import("../github/results.zig");
 const http = @import("../github/http.zig");
@@ -674,9 +675,9 @@ pub fn annotationsJson(
 ) ![]const u8 {
     const Item = struct {
         level: []const u8,
-        message: []const u8,
-        title: ?[]const u8 = null,
-        path: ?[]const u8 = null,
+        message: json_text.Text,
+        title: ?json_text.Text = null,
+        path: ?json_text.Text = null,
         startLine: ?u32 = null,
         endLine: ?u32 = null,
         startColumn: ?u32 = null,
@@ -695,9 +696,9 @@ pub fn annotationsJson(
                 an.level,
                 "error",
             )) "FAILURE" else if (std.mem.eql(u8, an.level, "warning")) "WARNING" else "NOTICE",
-            .message = cutUtf8(try redact.alloc(arena, an.message, secrets), max_annotation_message),
-            .title = if (an.title) |t| (if (t.len > 0) try redact.alloc(arena, t, secrets) else null) else null,
-            .path = if (an.file) |f| (if (f.len > 0) try redact.alloc(arena, f, secrets) else null) else null,
+            .message = .{ .s = cutUtf8(try redact.alloc(arena, an.message, secrets), max_annotation_message) },
+            .title = if (an.title) |t| (if (t.len > 0) .{ .s = try redact.alloc(arena, t, secrets) } else null) else null,
+            .path = if (an.file) |f| (if (f.len > 0) .{ .s = try redact.alloc(arena, f, secrets) } else null) else null,
             .startLine = line,
             .endLine = propertyNumber(an.end_line) orelse line,
             .startColumn = col,
@@ -730,6 +731,17 @@ test "annotations: GitHub's levels, the place they point to, and the step they c
     , json);
 }
 
+test "annotations and steps whose text is not UTF-8 are strings, as any other" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const shown = [_]Shown{.{ .id = "b", .number = 1, .name = "Build caf\xe9", .log_step = 1, .conclusion = "failed" }};
+    const json = try annotationsJson(ar, &shown, &.{.{ .step = 1, .an = .{ .level = "error", .message = "m\xe9", .title = "t\xe9", .file = "f\xe9" } }}, &.{});
+    for ([_][]const u8{ "\"message\":\"m\u{fffd}\"", "\"title\":\"t\u{fffd}\"", "\"path\":\"f\u{fffd}\"" }) |want|
+        try std.testing.expect(std.mem.indexOf(u8, json, want) != null);
+    try std.testing.expect(std.mem.indexOf(u8, try stepResultsJson(ar, &shown), "\"name\":\"Build caf\u{fffd}\"") != null);
+}
+
 test "annotations are masked as the log is, and cut where GitHub cuts them" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -756,7 +768,7 @@ pub fn stepResultsJson(arena: Allocator, shown: []const Shown) ![]const u8 {
     const Item = struct {
         external_id: []const u8,
         number: u32,
-        name: []const u8,
+        name: json_text.Text,
         status: []const u8,
         conclusion: []const u8,
         started_at: ?[]const u8,
@@ -766,7 +778,7 @@ pub fn stepResultsJson(arena: Allocator, shown: []const Shown) ![]const u8 {
     for (items, shown) |*it, s| it.* = .{
         .external_id = s.id,
         .number = s.number,
-        .name = s.name,
+        .name = .{ .s = s.name },
         .status = "completed",
         .conclusion = s.conclusion,
         .started_at = if (s.started_ms > 0) try timefmt.isoTime(arena, s.started_ms) else null,

@@ -8,6 +8,7 @@
 const std = @import("std");
 const job_steps = @import("steps.zig");
 const job_mod = @import("job.zig");
+const json_text = @import("json_text.zig");
 const sink = @import("sink.zig");
 const feed = @import("github/feed.zig");
 const results = @import("github/results.zig");
@@ -527,7 +528,7 @@ fn writeStep(
     try w.writeAll("{\"external_id\":");
     try std.json.Stringify.value(id, .{}, w);
     try w.print(",\"number\":{d},\"name\":", .{number});
-    try std.json.Stringify.value(name, .{}, w);
+    try json_text.write(w, name);
     const status: u8 = if (completed) status_completed else status_in_progress;
     try w.print(",\"status\":{d}", .{status});
     if (started_ms > 0)
@@ -550,7 +551,12 @@ pub fn feedMessage(
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
     try w.print("{{\"count\":{d},\"value\":", .{lines.len});
-    try std.json.Stringify.value(lines, .{}, w);
+    try w.writeByte('[');
+    for (lines, 0..) |line, i| {
+        if (i > 0) try w.writeByte(',');
+        try json_text.write(w, line);
+    }
+    try w.writeByte(']');
     try w.writeAll(",\"stepId\":");
     try std.json.Stringify.value(step_id, .{}, w);
     try w.print(",\"startLine\":{d}}}", .{start_line});
@@ -563,6 +569,13 @@ test "feed message: the lines, their step and where they start in its log" {
     try std.testing.expectEqualStrings(
         \\{"count":2,"value":["one","two \"2\""],"stepId":"abc","startLine":5}
     , try feedMessage(a.allocator(), "abc", &.{ "one", "two \"2\"" }, 5));
+}
+
+test "feed message: a line that is not UTF-8 is a string, as any other" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const got = try feedMessage(a.allocator(), "s", &.{ "one", "caf\xe9", "" }, 1);
+    try std.testing.expectEqualStrings("{\"count\":3,\"value\":[\"one\",\"caf\u{fffd}\",\"\"],\"stepId\":\"s\",\"startLine\":1}", got);
 }
 
 test "steps update: in progress, then completed with a conclusion" {
