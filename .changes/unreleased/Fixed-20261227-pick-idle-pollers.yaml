@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'With `RUNNER_FORGEJO_JOB_PICK`, a job that fits the machine only without the room its other idle runners keep while they poll no longer waits forever on an idle machine: it runs alone, as a job too big for the machine does.'
-time: 2026-12-27T05:00:00.000000+00:00

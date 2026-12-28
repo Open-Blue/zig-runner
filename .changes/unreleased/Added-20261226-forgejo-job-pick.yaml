@@ -1,3 +1,0 @@
-kind: Added
-body: 'A Forgejo pool can choose its jobs by memory (#231): with `RUNNER_FORGEJO_JOB_PICK` (`repo:<owner>/<name>`, `org:<name>`, `user` or `admin`) and a Forgejo API token in `RUNNER_FORGEJO_PEEK_TOKEN`, each runner looks at the jobs waiting for its labels and takes, by its handle, the first the memory gate has room for, so a heavy job is left on the instance for a runner that has room instead of being taken and held. A failed look falls back to a plain fetch that round. Forgejo 15 and later; Gitea refuses the setting. docs/GITEA.md, "Choosing jobs by memory", has the details.'
-time: 2026-12-26T12:00:00.000000-05:00
