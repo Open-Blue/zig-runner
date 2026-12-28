@@ -780,9 +780,14 @@ fn hasJobs(io: std.Io, dir: []const u8) bool {
 /// full of page cache and OOM-killed the step (#867): on zr-test2, in a cgroup by hand at 256 MiB,
 /// writing 600 MB and reading it back was killed in 9 runs of 41, once with 184 MB of clean
 /// inactive file pages, none dirty, at the kill, and 4 writers of 200 MB each in 7 of 16; with
-/// the multi-gen LRU off 0 of 16, and with this `memory.high` 0 of 16. In a job,
-/// `fills its page cache past` failed 4 runs of 4 without it, and passed 4 of 4 with it; at 4 MiB
-/// under the limit it still failed 6 of 6.
+/// the multi-gen LRU off 0 of 16, and with this `memory.high` 0 of 16. In a job, 4 writers of
+/// 200 MB at once, each read back, 8 times over, were killed in 7 runs of 7 without it,
+/// and in 6 of 6 at 4 MiB under the limit.
+///
+/// It cannot help with pages under writeback, which nobody can reclaim: with a disk slow enough for
+/// them to fill the limit the same writers were killed with it in 2 runs of 13 (221 and 239 MB
+/// of 256 being written). So no test runs them, as its result would be the disk's; that each job has
+/// this limit is what the tests check.
 ///
 /// No further under: past `memory.high` the kernel delays a job by the square of how far past it
 /// is, against `memory.high`, which is what holds back a job whose memory cannot be reclaimed
