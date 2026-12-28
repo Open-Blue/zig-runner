@@ -459,6 +459,7 @@ pub fn run(
     defer running.end(io);
     var ended = try finish(arena, io, &child, running, out);
     ended.spawned = spawned;
+    if (ended.killed and ended.code == 0 and spec.docker == null) ended.code = stopped_code;
     return ended;
 }
 
@@ -523,7 +524,7 @@ fn finish(
     };
     const killed = running.wasKilled(io);
     return .{
-        .code = if (killed and code == 0) stopped_code else code,
+        .code = code,
         .failure = if (takeKept(said.rest) != null) "" else std.mem.trimEnd(u8, said.rest, "\n"),
         .killed = killed,
         .helper = said.helper,
@@ -533,7 +534,8 @@ fn finish(
 
 const max_failure_bytes = 16 * 1024;
 
-/// The code of a step stopped that exited 0 (`Ended`): what the kill gives, 128 + SIGKILL.
+/// The code of a step stopped that exited 0 (`Ended`): what the kill gives, 128 + SIGKILL. A
+/// container of the job's API that ends well when it is asked to has ended with 0, as on Docker.
 const stopped_code = 137;
 
 /// Where `run` hands the step's output, in pieces as read (not lines).
