@@ -1307,7 +1307,7 @@ fn execJobFile(
         try err.print("cannot parse job: {s}\n", .{@errorName(e)});
         return @backingInt(Exit.config);
     };
-    log.setSecrets(job.secrets);
+    log.setSecrets(try @import("redact.zig").expand(arena, job.secrets));
     // A native job's last-out walk of the tool cache runs on a thread: ended before this returns.
     defer tool_trees.process_idle_walks.stopAll(io);
     const res = try job_steps.run(arena, io, .{

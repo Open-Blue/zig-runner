@@ -293,12 +293,21 @@ for amd64 and arm64:
 | Docker CLI (`docker`) | 28.0.4 | download.docker.com `docker-ce-cli` for noble (signed InRelease) | /usr/bin |
 | Docker Buildx | 0.39.1 | download.docker.com `docker-buildx-plugin` | /usr/libexec/docker/cli-plugins |
 | GitHub CLI (`gh`) | 2.106.0 | github.com/cli/cli release (its checksums file) | /usr/bin |
+| PowerShell (`pwsh`, `shell: pwsh`) | 7.6.10 | github.com/PowerShell/PowerShell release (its hashes.sha256) | /opt/microsoft/powershell/7 |
 
 The Docker CLI is the client only: the daemon side is the job's Docker API at
 `/var/run/docker.sock` ("The job's Docker API"), where the CLI looks without `DOCKER_HOST`. Node's
 C headers are left out (65 MB): node-gyp downloads them when an addon is built. pnpm is
 `corepack enable pnpm` away, as on GitHub, whose image does not have it either. Docker Compose is
-not installed.
+not installed: it needs networks, which the job's Docker API does not have yet ([docker-api.md](docker-api.md), "Compose").
+
+**A display, and two libraries.** `xvfb` and `xauth` (`xvfb-run`, for browser tests), `libicu74`
+(PowerShell's), and `libncurses6` (MariaDB's client). The compatibility sweep's alpine,
+FluentValidation and go-sql-driver/mysql each stopped for want of one. Measured on 2026-12-28 on
+zr-test2, amd64: Xvfb adds 235 MB (Mesa and LLVM, mostly) and 73 MB to the download, PowerShell with
+ICU 212 MB and 90 MB, `libncurses6` under 1 MB. The job's `/` went from 835 to 1241 MB, and the cold
+native provisioning took 48 s, where it had taken 31-37 s; the image pinned in
+`steps/provisioned_pin.zig` is pulled instead.
 
 **Dev libraries.** Native addons and builds link against libraries whose headers GitHub's image
 has. The provisioning installs those the most common need, from the Ubuntu archive as the other

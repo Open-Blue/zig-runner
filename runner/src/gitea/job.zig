@@ -1169,7 +1169,7 @@ test "run steps: shell, working directory, step fields and the names GitHub give
         \\          echo two
         \\        if: ${{ failure() }}
         \\      - run: x
-        \\        shell: pwsh
+        \\        shell: powershell
         \\      - run: y
         \\        shell: node {0}
         \\        continue-on-error: ${{ matrix.exp }}

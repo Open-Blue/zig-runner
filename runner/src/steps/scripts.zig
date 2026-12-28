@@ -167,7 +167,7 @@ fn writeRunScript(
     const path = try scriptPath(arena, fc, sc.shell);
     if (!sc.script_mounted) {
         try w.writeAll("printf '%s' ");
-        try shellQuote(w, sc.script);
+        try shellQuote(w, try scriptText(arena, sc.script, sc.shell));
         try w.print(" > {s}\n", .{path});
     }
     if (sc.shell == null) try w.writeAll("if command -v bash >/dev/null 2>&1; then " ++
@@ -433,7 +433,20 @@ fn shellExtension(shell: ?[]const u8) []const u8 {
     const prog = job_mod.Shell.parse(s).program;
     if (std.ascii.eqlIgnoreCase(prog, "bash") or std.ascii.eqlIgnoreCase(prog, "sh")) return "sh";
     if (std.ascii.eqlIgnoreCase(prog, "python")) return "py";
+    if (std.ascii.eqlIgnoreCase(prog, "pwsh")) return "ps1";
     return "";
+}
+
+/// What a step's script file holds: the script, and for `pwsh` what GitHub's runner puts around it
+/// (ScriptHandlerHelpers.cs, `FixUpScriptContents`, which goes by the name exactly as written). An
+/// error of PowerShell's own stops the script, and the last program's exit code is the step's;
+/// without them a failed command would pass.
+pub fn scriptText(arena: Allocator, script: []const u8, shell: ?[]const u8) Allocator.Error![]const u8 {
+    if (!std.mem.eql(u8, shellTemplate(shell).program, "pwsh")) return script;
+    return std.mem.concat(arena, u8, &.{
+        "$ErrorActionPreference = 'stop'\n",                                            script, "\n",
+        "if ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) { exit $LASTEXITCODE }",
+    });
 }
 
 /// The command that runs the script file `path`: the program and each argument, quoted, with
@@ -450,21 +463,20 @@ fn writeShellCommand(
         try shellQuote(w, t.program);
         try w.writeByte(' ');
     }
-    var it = std.mem.tokenizeAny(u8, t.args, " \t");
-    while (it.next()) |word| {
+    for (try t.words(arena)) |word| {
         try shellQuote(w, try std.mem.replaceOwned(u8, arena, word, "{0}", path));
         try w.writeByte(' ');
     }
 }
 
 /// The `shell:` line of a run step's log header, as GitHub's runner prints it: the program and its
-/// arguments, with a bare `bash`, `sh` or `python` as its full path.
+/// arguments, with a bare `bash`, `sh`, `python` or `pwsh` as its full path.
 pub fn shellLine(arena: Allocator, shell: ?[]const u8) ![]const u8 {
     const t = shellTemplate(shell);
     // Verified against `ubuntu-latest` on the same workflow: a bare `python` prints as
     // `shell: /usr/bin/python {0}`, exactly as bash and sh do.
     const bare = std.mem.eql(u8, t.program, "bash") or std.mem.eql(u8, t.program, "sh") or
-        std.mem.eql(u8, t.program, "python");
+        std.mem.eql(u8, t.program, "python") or std.mem.eql(u8, t.program, "pwsh");
     const full = if (bare)
         try std.fmt.allocPrint(arena, "/usr/bin/{s}", .{t.program})
     else
@@ -491,7 +503,7 @@ pub fn secretAlias(arena: Allocator, i: usize) ![]const u8 {
 
 test "each shell's script extension is GitHub's: the program as written, in any case" {
     // `_extensions` in actions/runner's ScriptHandlerHelpers.cs, keyed by the first word of
-    // `shell:` (`ParseShellOptionString`); the Windows shells are refused before this.
+    // `shell:` (`ParseShellOptionString`); the Windows-only shells are refused before this.
     const Case = struct { ?[]const u8, []const u8 };
     for ([_]Case{
         .{ null, "sh" },
@@ -501,6 +513,8 @@ test "each shell's script extension is GitHub's: the program as written, in any 
         .{ "sh -x {0}", "sh" },
         .{ "python", "py" },
         .{ "Python {0}", "py" },
+        .{ "pwsh", "ps1" },
+        .{ "pwsh -File {0}", "ps1" },
         .{ "python3 {0}", "" },
         .{ "/bin/bash --login -e {0}", "" },
         .{ "/usr/bin/python {0}", "" },
@@ -570,6 +584,18 @@ test "script quotes, applies env, shell and working directory, and propagates th
     // names it (#214).
     const py3 = try stepScript(a.allocator(), 6, .{ .run = .{ .script = "print(1)", .shell = "python3 {0}", .working_directory = null, .env = &.{} } }, "x");
     try std.testing.expect(std.mem.indexOf(u8, py3, "'python3' '/tmp/zig-runner-step-6' )") != null);
+    // `shell: pwsh`, as GitHub runs it: the script between the two lines that make a failure the
+    // step's, dot-sourced from a `.ps1` file.
+    const ps = try stepScript(a.allocator(), 8, .{ .run = .{ .script = "Write-Host hi", .shell = "pwsh", .working_directory = null, .env = &.{} } }, "x");
+    const ps_text = try scriptText(a.allocator(), "Write-Host hi", "pwsh");
+    try std.testing.expectEqualStrings("$ErrorActionPreference = 'stop'\nWrite-Host hi\n" ++
+        "if ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) { exit $LASTEXITCODE }", ps_text);
+    var quoted: std.Io.Writer.Allocating = .init(a.allocator());
+    try shellQuote(&quoted.writer, ps_text);
+    try std.testing.expect(std.mem.indexOf(u8, ps, try std.fmt.allocPrint(a.allocator(), "printf '%s' {s} > /tmp/zig-runner-step-8.ps1\n", .{quoted.written()})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, ps, "'pwsh' '-command' '. '\\''/tmp/zig-runner-step-8.ps1'\\''' )") != null);
+    try std.testing.expectEqualStrings("shell: /usr/bin/pwsh -command \". '{0}'\"", try shellLine(a.allocator(), "pwsh"));
+    try std.testing.expectEqualStrings("x", try scriptText(a.allocator(), "x", "bash"));
     // A bash step is unaffected: still `.sh`.
     try std.testing.expect(std.mem.indexOf(u8, custom, ".sh' )") != null);
     // Any other program runs the script as GitHub runs it: its file has no extension, and the
