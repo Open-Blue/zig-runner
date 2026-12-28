@@ -245,6 +245,8 @@ test "oracle: the Dockerfile builder builds what BuildKit builds" {
     cfg.images = images_dir;
     // The images' own /usr: the tests' binds of the host's would hide it from every RUN.
     cfg.binds = &.{};
+    // `ADD <url>` downloads from a server on this machine's own, private address.
+    cfg.add_allow_private = true;
     var b = try Backend.init(arena, io, std.testing.allocator, cfg);
     defer b.deinit();
 
