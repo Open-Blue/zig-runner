@@ -142,9 +142,10 @@ pub const Config = struct {
     scale_set: []const u8 = "",
     /// Absent means "log to stdout only" (StdoutSink).
     database_url: ?[]const u8 = null,
-    /// Base image for jobs. The default (pinned by digest; its bare name means the same) gets git,
-    /// curl and CA certificates installed (kept in the native store); a custom image is used as is.
-    image: []const u8 = @import("steps.zig").default_image,
+    /// Base image for jobs, used as is. Empty: the Ubuntu release that the runner's labels, or the
+    /// job's, name (`loop/job_image.zig`), with GitHub's most used tools installed; the bare name
+    /// of one (`ubuntu:24.04`) gives every job that one.
+    image: []const u8 = "",
     log_flush_lines: u32 = 200,
     log_flush_ms: u32 = 500,
     /// What runs JavaScript actions (`runs.using: node*`). Bun by default; Node for exact Node

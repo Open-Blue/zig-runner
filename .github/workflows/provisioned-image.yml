@@ -1,7 +1,7 @@
-# The provisioned image: the default job image (runner/src/steps.zig, `default_image`) with the
-# runner's packages installed (set_up.zig, `provision_script` and `provision_runner_script`), for
-# linux/amd64 and linux/arm64, on GitHub's container registry, one image per way steps run (root and
-# the runner user) tagged `<fingerprint>-<variant>`. The runner pulls it, by the digest pinned in
+# The provisioned images: the default job images (runner/src/steps/ubuntu.zig, one per Ubuntu
+# release) with the runner's packages installed (set_up.zig, `provisionScript`), for linux/amd64 and
+# linux/arm64, on GitHub's container registry, one image per release and way steps run (root and the
+# runner user) tagged `<fingerprint>-<variant>`. The runner pulls it, by the digest pinned in
 # runner/src/steps/provisioned_pin.zig, instead of running apt-get on every new machine and empty
 # store (22-45 s, and Ubuntu's mirrors).
 #
@@ -23,7 +23,7 @@ on:
   pull_request:
     paths:
       - runner/provisioned.Dockerfile
-      - runner/src/steps.zig
+      - runner/src/steps/ubuntu.zig
       - runner/src/steps/set_up.zig
       - runner/src/steps/provisioned.zig
       - runner/src/main.zig
@@ -33,7 +33,7 @@ on:
     branches: [main]
     paths:
       - runner/provisioned.Dockerfile
-      - runner/src/steps.zig
+      - runner/src/steps/ubuntu.zig
       - runner/src/steps/set_up.zig
       - runner/src/steps/provisioned.zig
       - runner/src/main.zig
@@ -84,7 +84,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-        variant: [root, runner]
+        variant: [24.04-root, 24.04-runner, 26.04-root, 26.04-runner]
     env:
       IMAGE_OWNER: ${{ github.repository_owner }}
     steps:
@@ -105,8 +105,9 @@ jobs:
         id: mirror
         env:
           ARCH: ${{ matrix.arch }}
+          SUITE: ${{ startsWith(matrix.variant, '26.04') && 'resolute' || 'noble' }}
         run: |
-          prefix=$(.github/scripts/apt.sh mirror-prefix "$ARCH" noble)
+          prefix=$(.github/scripts/apt.sh mirror-prefix "$ARCH" "$SUITE")
           echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
           # After the script, the sources are put back: the published image never keeps the mirror.
           [[ -z $prefix ]] || echo "suffix=$(.github/scripts/apt.sh mirror-suffix)" >> "$GITHUB_OUTPUT"
@@ -121,6 +122,8 @@ jobs:
           password: ${{ github.token }}
       # Pushed by digest, untagged: the tag goes on the index of both architectures, once both exist
       # (the next job). On a pull request it is only built, so the script is proved to build.
+      # zstd (provisioned.zig, `layout`): a sixth less to download than gzip, and unpacked with a
+      # third of the CPU time. One layer: it is unpacked as it downloads, and rebuilt whole anyway.
       - name: Build
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -135,7 +138,7 @@ jobs:
             SCRIPT=${{ steps.mirror.outputs.prefix }}${{ fromJSON(needs.plan.outputs.plan)[matrix.variant].script }}${{ steps.mirror.outputs.suffix }}
             VARIANT=${{ matrix.variant }}
             FINGERPRINT=${{ fromJSON(needs.plan.outputs.plan)[matrix.variant].fingerprint }}
-          outputs: ${{ env.PUBLISH == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=cacheonly' }}
+          outputs: ${{ env.PUBLISH == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true,compression=zstd,compression-level=19,force-compression=true', env.IMAGE) || 'type=cacheonly' }}
       - name: Digest
         if: env.PUBLISH == 'true'
         env:
@@ -169,7 +172,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [root, runner]
+        variant: [24.04-root, 24.04-runner, 26.04-root, 26.04-runner]
     env:
       IMAGE_OWNER: ${{ github.repository_owner }}
       FINGERPRINT: ${{ fromJSON(needs.plan.outputs.plan)[matrix.variant].fingerprint }}

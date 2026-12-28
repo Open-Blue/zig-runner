@@ -184,6 +184,10 @@ to the instance as written, and the runner does not read the part after the name
 backend (the native rootfs, or `container:` when the workflow names one). Name a label for what a
 job needs (`zig`, `arm64`), and keep `prod`-style labels for runners with trust rules.
 
+A job without `container:` runs on the Ubuntu its `runs-on` names: `ubuntu-latest` and
+`ubuntu-26.04` are 26.04, `ubuntu-24.04` and any other label 24.04
+([OPERATIONS.md](OPERATIONS.md#which-ubuntu-a-job-runs-on)).
+
 ## Trust
 
 A workflow can be changed by a pull request, so the trust rules of
@@ -261,7 +265,7 @@ and `forgejo/runner` (`internal/app/run/runner.go`, `act/runner/run_context.go`)
 | `ACTIONS_RUNTIME_URL`, `ACTIONS_RUNTIME_TOKEN`, `ACTIONS_RESULTS_URL` | the instance's artifact service, the task's runtime token | the same | set for the steps that run an action (not for `run:` steps, as on GitHub): `ACTIONS_RUNTIME_URL` is the instance's `/api/actions_pipeline/`, `ACTIONS_RESULTS_URL` the instance, `ACTIONS_RUNTIME_TOKEN` the task's runtime token, which the log masks |
 | `ACTIONS_CACHE_URL`, `ACTIONS_CACHE_MODE` | the runner's cache proxy | the same | `ACTIONS_CACHE_URL` is the runner's own cache service, for the steps that run an action; `ACTIONS_CACHE_MODE` is not set (see "Artifacts and the cache") |
 | `ACTIONS_ID_TOKEN_REQUEST_URL`, `_TOKEN` | from the task's context, when it has them | from `forgejo_actions_id_token_request_*`, empty without them | the same, on every step, when the task has them (Forgejo 15 and later, for a job with `enable-openid-connect: true`, never a fork's pull request); not set without them. The token is masked; the URL moves with the instance's address when that is the host's loopback (see "Reaching the instance from a job") |
-| `ImageOS` | set by act | set by act | what the job's image is, as GitHub writes it: `ubuntu24` in the default image, not set in an image that is not Ubuntu nor, as on GitHub, in a `container:` job. `runs-on: ubuntu-22.04` does not change it: the image is still 24.04 |
+| `ImageOS` | set by act | set by act | what the job's image is, as GitHub writes it: `ubuntu24` or `ubuntu26` in the default images, not set in an image that is not Ubuntu nor, as on GitHub, in a `container:` job. `runs-on: ubuntu-22.04` does not make it 22: such a job gets 24.04 ("Labels") |
 | `JAVA_HOME`, `JAVA_HOME_17_X64` | the job image's own | the job image's own | the default image's JDK, as on GitHub; not set in an image without it nor in a `container:` job |
 | `ACT`, `ACT_SKIP_CHECKOUT`, `JOB_CONTAINER_NAME` | set by act | set by act | not set: they name the runner's implementation |
 | `RUNNER_PERFLOG`, `RUNNER_TRACKING_ID` | `/dev/null` and empty, unless the runner's own environment sets them (`gitea/act`'s `withGithubEnv`) | the same | `/dev/null` and empty (set, with no value), on Gitea and Forgejo |

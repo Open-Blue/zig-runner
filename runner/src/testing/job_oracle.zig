@@ -66,7 +66,7 @@ const Comparer = struct {
         c.context_data = j.context_data;
         const o = m.object;
         try c.eqText("name", str(o, "name"), j.display_name);
-        try c.eqList("runs_on", o.get("runs_on"), conv.runs_on);
+        try c.eqList("runs_on", o.get("runs_on"), conv.job.runs_on.?);
         try c.eqText("if", str(o, "if"), conv.condition);
         try c.optionalTemplate("timeout_minutes", str(o, "timeout_minutes"), conv.timeout_minutes, null);
         try c.optionalTemplate("continue_on_error", str(o, "continue_on_error"), conv.continue_on_error, "false");

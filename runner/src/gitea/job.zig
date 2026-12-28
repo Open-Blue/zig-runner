@@ -42,9 +42,6 @@ pub const Converted = struct {
     job: job_mod.Job,
     /// Where `job.job_token` (ACTIONS_RUNTIME_TOKEN) came from, for the task's log.
     runtime_token_source: RuntimeTokenSource = .none,
-    /// `runs-on`: the labels the instance matched to this runner. The server has already chosen
-    /// the runner by them; they are kept for the log.
-    runs_on: []const []const u8 = &.{},
     /// The job's `if`, as written ("" when it sets none: Gitea adds `always()`). The instance has
     /// evaluated it before it handed the task over.
     condition: []const u8 = "",
@@ -140,6 +137,7 @@ const Builder = struct {
             .defaults_run = dflt.run,
             .defaults_error = dflt.err,
             .context_data = try b.contextData(t, jn),
+            .runs_on = try labels(arena, jn.get("runs-on")),
             .steps = steps,
         };
         const oidc = idTokenOf(t.context);
@@ -148,7 +146,6 @@ const Builder = struct {
         return .{
             .job = j,
             .runtime_token_source = rt.source,
-            .runs_on = try labels(arena, jn.get("runs-on")),
             .condition = if (jn.get("if")) |c| c.scalarText() orelse "" else "",
             .timeout_minutes = if (jn.get("timeout-minutes")) |n| try b.optionalTemplate(n) else null,
             .continue_on_error = if (jn.get("continue-on-error")) |n|
@@ -1008,7 +1005,7 @@ test "Gitea's fixture becomes the job GitHub's message would" {
     try testing.expectEqualStrings("1", j.job_id);
     try testing.expectEqual(@as(u64, 1), j.check_run_id);
     try testing.expectEqualStrings("hello (1)", j.display_name);
-    try testing.expectEqualStrings("ubuntu-latest", c.runs_on[0]);
+    try testing.expectEqualStrings("ubuntu-latest", c.job.runs_on.?[0]);
     try testing.expectEqualStrings("always()", c.condition);
     try testing.expectEqual(@as(usize, 3), j.steps.len);
 
@@ -1596,8 +1593,8 @@ test "container, services, defaults, env, outputs, environment and the job's own
     // A job's display name is its text as written: GitHub evaluates it before it sends it, and so
     // does the instance, which has put the matrix's values in.
     try testing.expectEqualStrings("Build ${{ matrix.os }}", j.display_name);
-    try testing.expectEqualStrings("self-hosted", c.runs_on[0]);
-    try testing.expectEqualStrings("linux", c.runs_on[1]);
+    try testing.expectEqualStrings("self-hosted", c.job.runs_on.?[0]);
+    try testing.expectEqualStrings("linux", c.job.runs_on.?[1]);
     try testing.expectEqualStrings("github.ref == 'refs/heads/main'", c.condition);
     try testing.expectEqualStrings("15", c.timeout_minutes.?.lit);
     try testing.expectEqualStrings("true", c.continue_on_error.lit);

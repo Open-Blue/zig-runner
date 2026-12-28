@@ -34,7 +34,7 @@ const job_steps = @import("steps.zig");
 const memory_stall = @import("native/memory_stall.zig");
 
 /// The default image by its name, without its digest.
-const default_image_name = job_steps.default_image[0..std.mem.indexOfScalar(u8, job_steps.default_image, '@').?];
+const default_image_name = job_steps.ubuntu.default.name();
 
 pub const Verdict = enum { ok, warn, fail, skip };
 
@@ -99,7 +99,7 @@ pub fn run(
     try w.line(try servicesLine(arena, native, root));
     if (cfg.check_pull) try w.line(try sandboxLine(arena, io, gpa, native, tmpBase(environ), true));
     // Pulled now, the default image needs no line of its own.
-    if (!cfg.check_pull or native.rootfs.len > 0) try w.line(rootfsLine(io, native.rootfs));
+    if (!cfg.check_pull or native.rootfs.len > 0) try w.line(try rootfsLine(arena, io, cfg, native.rootfs));
     const s = summarize(lines.items);
     try s.write(out);
     return s.code;
@@ -510,10 +510,17 @@ fn servicesLine(arena: Allocator, native: Backend.Config, root: bool) !Line {
     };
 }
 
-fn rootfsLine(io: std.Io, rootfs: []const u8) Line {
+fn rootfsLine(arena: Allocator, io: std.Io, cfg: *const Config, rootfs: []const u8) !Line {
     const name = "rootfs";
-    if (rootfs.len == 0) return .{ .verdict = .skip, .name = name, .detail = "the default image " ++
-        "(" ++ default_image_name ++ ") is pulled at the first job: --check=pull tries it now" };
+    if (rootfs.len == 0) {
+        var releases: job_steps.ubuntu.Offered.Buf = undefined;
+        const images: @import("loop/job_image.zig").Warm = .of(cfg, &releases);
+        return .{ .verdict = .skip, .name = name, .detail = try std.fmt.allocPrint(arena, "jobs start from {s}{s}, " ++
+            "pulled at the first job: --check=pull tries it now", .{
+            job_steps.imageName(images.image),
+            if (images.too.len > 0) " or another release, as their label says" else "",
+        }) };
+    }
     std.Io.Dir.accessAbsolute(io, rootfs, .{}) catch
         return .{ .verdict = .fail, .name = name, .detail = "the native rootfs (RUNNER_NATIVE_ROOTFS) cannot be read" };
     return .{ .verdict = .ok, .name = name, .detail = "the native rootfs (RUNNER_NATIVE_ROOTFS) is there" };

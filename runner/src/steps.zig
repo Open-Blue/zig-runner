@@ -46,22 +46,12 @@ const admission = @import("admission.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The image a job runs in without `container:`, and the shared base every job's chain starts
-/// from (set_up.zig provisions it). Pinned by its multi-arch index digest, which a moved tag cannot
-/// change: one pin serves amd64 and arm64/v8. The pin is moved by hand,
-/// and CI checks on every pull request that it is still an index for both
-/// (.github/scripts/ubuntu-pin.sh), which prints the digest too.
-pub const default_image = "ubuntu:24.04" ++
-    "@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b";
-/// The default image's name, which a workflow's `container:` or the config's image may give:
-/// `resolveImage` makes it the pinned image, so it is provisioned and keyed as the default is.
-const default_image_name = default_image[0..std.mem.indexOfScalar(u8, default_image, '@').?];
+pub const ubuntu = @import("steps/ubuntu.zig");
 
-/// `default_image` for its bare name, any other image as given (a custom tag or digest is the
-/// user's choice, used as is and not provisioned).
-pub fn resolveImage(image: []const u8) []const u8 {
-    return if (std.mem.eql(u8, image, default_image_name)) default_image else image;
-}
+/// The image a job runs in without `container:` when nothing names another, and the shared base
+/// its chain starts from (set_up.zig provisions it).
+pub const default_image = ubuntu.default.image();
+pub const resolveImage = ubuntu.resolve;
 
 /// An image without its digest: what binaries built in it depend on (its release), not which
 /// rebuild of it the pin names.
@@ -713,6 +703,11 @@ pub const Options = struct {
     /// caller logs them. Null: none.
     step_ends: ?*std.Io.Writer.Allocating = null,
     image: []const u8 = default_image,
+    /// What the job is told of how its image was chosen, in "Set up job" ("": nothing).
+    image_note: []const u8 = "",
+    /// The other Ubuntu releases that `warmNative` has ready besides `image`, for a runner whose
+    /// labels name more than one.
+    warm_too: []const ubuntu.Release = &.{},
     /// Installed into the image before the job (one cached exec). Used for the default image only,
     /// which has no git; a custom image is expected to bring what it needs.
     provision: bool = true,
@@ -1155,9 +1150,10 @@ pub fn warmNative(
         f.cancel(io);
     };
     const image = resolveImage(opts.image);
-    const provision = opts.provision and std.mem.eql(u8, image, default_image);
+    const provision = opts.provision and ubuntu.Release.of(image) != null;
     return b.warm(.{
         .image = image,
+        .too = if (opts.provision) opts.warm_too else &.{},
         .provision = provision,
         .as_runner = provision and opts.step_user == .runner,
         .seeds = if (opts.package_caches) opts.zig_seeds else &.{},
@@ -1834,6 +1830,7 @@ fn runStepsPaused(
 
     if (try setUpJob(&x, opts, results)) |failed| return failed;
     if (base.tool_trees_note) |note| x.setUpLine(note);
+    if (opts.image_note.len > 0) x.setUpLine(opts.image_note);
     if (opts.backend_note) |note| x.setUpLine(note);
     for (native.notes.items) |note| x.setUpLine(note);
     if (sh.step_debug) x.setUpLine(try std.fmt.allocPrint(arena, "##[debug]Native " ++
@@ -4378,25 +4375,7 @@ test "a secret variable set again through GITHUB_ENV as a plain value loses its 
     try std.testing.expectEqualStrings("anonymous", envValue((try fakeStep(&fake, 2)).env, "TOKEN").?);
 }
 
-test "the default image is pinned by digest, and its bare name resolves to the pin" {
-    // A truncated or upper-case paste fails here, before CI's ubuntu-pin.sh asks Docker Hub.
-    try std.testing.expectEqualStrings("ubuntu:24.04", default_image_name);
-    try expectDigest(default_image[default_image_name.len..]);
-    try std.testing.expectEqualStrings(default_image, resolveImage("ubuntu:24.04"));
-    try std.testing.expectEqualStrings(default_image, resolveImage(default_image));
-    // Another tag, or another digest of the same tag, is the user's image, as given.
-    for ([_][]const u8{ "ubuntu:22.04", "ubuntu:latest", "ubuntu", "ubuntu:24.04@sha256:0000000000000000000000000000000000000000000000000000000000000000" }) |other|
-        try std.testing.expectEqualStrings(other, resolveImage(other));
+test "an image's name is what is before its digest" {
     try std.testing.expectEqualStrings("ubuntu:24.04", imageName(default_image));
     try std.testing.expectEqualStrings("custom/image:1", imageName("custom/image:1"));
-}
-
-fn expectDigest(digest: []const u8) !void {
-    try std.testing.expect(std.mem.startsWith(u8, digest, "@sha256:"));
-    const hex = digest["@sha256:".len..];
-    try std.testing.expectEqual(@as(usize, 64), hex.len);
-    for (hex) |c| switch (c) {
-        '0'...'9', 'a'...'f' => {},
-        else => return error.TestUnexpectedResult,
-    };
 }

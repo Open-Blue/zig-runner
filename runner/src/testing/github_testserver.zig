@@ -39,6 +39,8 @@
 //!                body for run <id>, else 404. Each counted in `Server.actions_calls`; the first
 //!                `actions.limited` answer 403 for a spent rate limit, and with `actions.refuse`
 //!                every one is a plain 403 (`zig-runner scale`'s reads of the queue).
+//!   /repos/o/r/actions/jobs/<id>  200, `Server.actions.job.body` for its id and its token, a
+//!                plain 403 for another token, else 404; counted in `actions_calls` too
 //!   /results/twirp/results.services.receiver.Receiver/<Method>  200, a `logs_url` naming
 //!                /results-blob for the Get...SignedBlobURL methods, "{}" for the rest; /results-blob
 //!                (PUT) 201. Each kind counted in `Server.results`. The first `results_fail`
@@ -74,6 +76,8 @@ pub const Actions = struct {
     limited: u32 = 0,
     /// Every request refused, as for a token without the permission.
     refuse: bool = false,
+
+    job: struct { id: u64 = 0, token: []const u8 = "", body: []const u8 = "" } = .{},
 
     const RunJobs = struct { run: u64, body: []const u8 };
 };
@@ -433,6 +437,14 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
         }
     } else if (ScaleSet.serves(path)) {
         s.scale.answer(out, port, method, path, auth, capacity, request_body);
+    } else if (std.mem.cutPrefix(u8, path, "/repos/o/r/actions/jobs/")) |id| {
+        _ = s.actions_calls.fetchAdd(1, .acq_rel);
+        const j = s.actions.job;
+        if (!std.mem.eql(u8, std.mem.cutPrefix(u8, auth, "Bearer ") orelse "", j.token)) {
+            respond(out, "403 Forbidden", null, "{\"message\":\"Resource not accessible by integration\"}");
+        } else if ((std.fmt.parseInt(u64, id, 10) catch 0) == j.id) {
+            respond(out, "200 OK", null, j.body);
+        } else respond(out, "404 Not Found", null, "{\"message\":\"Not Found\"}");
     } else if (std.mem.startsWith(u8, path, "/repos/o/r/actions/runs?") or
         std.mem.startsWith(u8, path, "/repos/o/r/actions/runs/"))
     {

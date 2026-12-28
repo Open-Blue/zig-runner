@@ -175,6 +175,7 @@ comptime {
     _ = @import("loop.zig");
     _ = @import("loop/job.zig");
     _ = @import("loop/exchange.zig");
+    _ = @import("loop/job_image.zig");
     _ = @import("loop/upload.zig");
     _ = @import("loop/idle.zig");
     _ = @import("scale.zig");
@@ -1009,10 +1010,10 @@ fn keyDiff(arena: std.mem.Allocator, init: std.process.Init, args: []const [:0]c
     return code;
 }
 
-/// `--provision-script`: the shell script the default image is provisioned with when steps run as
-/// the runner user (`set_up.provision_runner_script`), for making the native backend's rootfs
-/// from `ubuntu:24.04` (docs/native-backend.md, "The rootfs"; .github/scripts/e2e.sh);
-/// `--provision-script=root` is the root user's. `--provisioned-image=root|runner` prints the image
+/// `--provision-script`: the shell script `ubuntu:24.04` is provisioned with when steps run as the
+/// runner user (`set_up.provisionScript`), for making the native backend's rootfs
+/// (docs/native-backend.md, "The rootfs"; .github/scripts/e2e.sh); `--provision-script=VARIANT` is
+/// another release's or user's (`26.04-root`). `--provisioned-image=VARIANT` prints the image
 /// the pre-provisioned image is built on and its fingerprint (`provisioned.describe`), for the
 /// workflow that builds and tags it. Answered, as `--version`, before the configuration is read.
 fn printProvisionIfAsked(io: std.Io, args: []const [:0]const u8) !bool {
@@ -1023,9 +1024,9 @@ fn printProvisionIfAsked(io: std.Io, args: []const [:0]const u8) !bool {
         if (!script and !image) continue;
         const variant = std.meta.stringToEnum(
             provisioned.Variant,
-            if (std.mem.indexOfScalar(u8, arg, '=')) |at| arg[at + 1 ..] else "runner",
+            if (std.mem.indexOfScalar(u8, arg, '=')) |at| arg[at + 1 ..] else "24.04-runner",
         ) orelse {
-            logfmt.err("bad_argument", "arg={f} expected=root|runner", .{logfmt.q(arg)});
+            logfmt.err("bad_argument", "arg={f} expected=24.04-root|24.04-runner|26.04-root|26.04-runner", .{logfmt.q(arg)});
             return error.InvalidArgument;
         };
         var out_buf: [256]u8 = undefined;
@@ -1317,7 +1318,7 @@ fn execJobFile(
     // A native job's last-out walk of the tool cache runs on a thread: ended before this returns.
     defer tool_trees.process_idle_walks.stopAll(io);
     const res = try job_steps.run(arena, io, .{
-        .image = cfg.image,
+        .image = if (cfg.image.len > 0) cfg.image else job_steps.default_image,
         .js_runtime = cfg.js_runtime,
         .gpa = init.gpa,
         .package_caches = cfg.package_caches,

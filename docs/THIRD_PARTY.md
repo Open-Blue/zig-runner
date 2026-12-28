@@ -38,8 +38,9 @@ The lock file lists the others (all permissive; the tokio skeleton adds `pin-pro
 ## Used at run time, not included
 
 The runner pulls these images when jobs run; none of them is part of this repository or its builds:
-- `ubuntu:24.04` and the Ubuntu packages provisioned into it (their own licenses), also published as
-  `ghcr.io/open-blue/zig-runner-base` (the same image with the packages installed);
+- `ubuntu:24.04` and `ubuntu:26.04`, and the Ubuntu packages provisioned into them (their own
+  licenses), also published as `ghcr.io/open-blue/zig-runner-base` (the same images with the packages
+  installed);
 - `oven/bun` (MIT) and `node` (MIT), the JavaScript runtimes for actions;
 - whatever images and actions workflows themselves name.
 

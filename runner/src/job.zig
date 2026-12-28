@@ -228,6 +228,8 @@ pub const Job = struct {
     job_token: []const u8,
     /// GitHub's numeric job id (`contextData.job.check_run_id`), 0 when absent. Used as the DB key.
     check_run_id: u64,
+    /// `runs-on`, where the platform says it with the job (GitHub does not).
+    runs_on: ?[]const []const u8 = null,
     /// The job's name as shown on GitHub (`jobDisplayName`).
     display_name: []const u8 = "",
     /// `container:`: the image every step runs in, with its env and registry credentials (the
