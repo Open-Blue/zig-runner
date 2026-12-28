@@ -258,31 +258,24 @@ pub fn removeTree(io: std.Io, path: []const u8) void {
 
 // --- a step's upper flattened onto its lower ---
 
-/// How `flatten` reads an overlay upper: what marks a directory opaque (`trusted.overlay.opaque`
-/// on a root runner, `user.overlay.opaque` under `userxattr`), and the shift from the host's ids
-/// back to the image's (a root runner's upper belongs to the job's range).
-pub const Upper = struct {
-    dir: []const u8,
-    id_shift: u32 = 0,
-};
-
 /// `dest` as `lower` with the step's upper over it, as overlay showed it to the step, flattened:
 /// `lower`'s files hard-linked (never written: the rootfs a step leaves is a new tree of links,
 /// and a replaced file is a new inode), then the upper's entries moved in, whiteouts removing
-/// what they hide, opaque directories emptied first, owners shifted back to the image's ids and
-/// overlay's own xattrs dropped. The upper is consumed.
-pub fn flatten(arena: Allocator, io: std.Io, lower: []const u8, upper: Upper, dest: []const u8) !void {
+/// what they hide, opaque directories emptied first and overlay's own xattrs dropped. The upper has
+/// the image's ids already (a root runner's is given them first, `native/Store.zig`'s `unshift`),
+/// and is consumed.
+pub fn flatten(arena: Allocator, io: std.Io, lower: []const u8, upper: []const u8, dest: []const u8) !void {
     const l = try openDir(arena, lower);
     defer _ = linux.close(l);
     try std.Io.Dir.cwd().createDirPath(io, dest);
     const d = try openDir(arena, dest);
     defer _ = linux.close(d);
-    try copyMeta(l, d, 0);
+    try copyMeta(l, d);
     try cloneTree(io, l, d, 0);
-    const u = try openDir(arena, upper.dir);
+    const u = try openDir(arena, upper);
     defer _ = linux.close(u);
-    try mergeTree(io, u, d, upper.id_shift, 0);
-    try copyMeta(u, d, upper.id_shift);
+    try mergeTree(io, u, d, 0);
+    try copyMeta(u, d);
 }
 
 fn openDir(arena: Allocator, path: []const u8) !linux.fd_t {
@@ -324,13 +317,13 @@ fn cloneTree(io: std.Io, src: linux.fd_t, dst: linux.fd_t, depth: u32) !void {
             const t = try openSub(dst, z);
             defer _ = linux.close(t);
             try cloneTree(io, s, t, depth + 1);
-            try copyMeta(s, t, 0);
+            try copyMeta(s, t);
         } else if (linux.errno(linux.linkat(src, z, dst, z, 0)) != .SUCCESS) return error.CloneFailed;
     }
 }
 
 /// The upper's entries moved over `dst` (see `flatten`).
-fn mergeTree(io: std.Io, src: linux.fd_t, dst: linux.fd_t, shift: u32, depth: u32) !void {
+fn mergeTree(io: std.Io, src: linux.fd_t, dst: linux.fd_t, depth: u32) !void {
     if (depth > max_depth) return error.TreeTooDeep;
     // Names first: entries are moved out of `src` while it is read.
     var names: std.ArrayList([]const u8) = .empty;
@@ -360,15 +353,13 @@ fn mergeTree(io: std.Io, src: linux.fd_t, dst: linux.fd_t, shift: u32, depth: u3
             if (there and dst_st.mode & linux.S.IFMT == linux.S.IFDIR and !opaqueDir(s)) {
                 const t = try openSub(dst, z);
                 defer _ = linux.close(t);
-                try mergeTree(io, s, t, shift, depth + 1);
-                try copyMeta(s, t, shift);
+                try mergeTree(io, s, t, depth + 1);
+                try copyMeta(s, t);
                 continue;
             }
             // New, opaque, or over something that is not a directory: the upper's, whole.
             if (there) try layer.removeAt(io, dst, z);
-            try shiftTree(io, s, shift, depth + 1);
-        } else if (shift > 0) {
-            try shiftOwner(src, z, shift);
+            try plainTree(io, s, depth + 1);
         }
         if (linux.errno(linux.renameat(src, z, dst, z)) != .SUCCESS) return error.MergeFailed;
     }
@@ -402,9 +393,9 @@ fn opaqueDir(fd: linux.fd_t) bool {
     return false;
 }
 
-/// A directory moved whole from an upper: its entries' owners shifted, overlay's xattrs dropped
-/// and its whiteouts (an opaque directory over one that had files) removed.
-fn shiftTree(io: std.Io, dir: linux.fd_t, shift: u32, depth: u32) !void {
+/// A directory moved whole from an upper: overlay's xattrs dropped and its whiteouts (an opaque
+/// directory over one that had files) removed.
+fn plainTree(io: std.Io, dir: linux.fd_t, depth: u32) !void {
     if (depth > max_depth) return error.TreeTooDeep;
     dropOverlayXattrs(dir);
     var names: std.ArrayList([]const u8) = .empty;
@@ -427,47 +418,18 @@ fn shiftTree(io: std.Io, dir: linux.fd_t, shift: u32, depth: u32) !void {
         if (kind == linux.S.IFDIR) {
             const s = try openSub(dir, z);
             defer _ = linux.close(s);
-            try shiftTree(io, s, shift, depth + 1);
+            try plainTree(io, s, depth + 1);
         }
-        if (shift > 0) try shiftOwner(dir, z, shift);
     }
-    if (shift > 0) try shiftFd(dir, shift);
 }
 
-fn shiftOwner(dir: linux.fd_t, name: [*:0]const u8, shift: u32) !void {
-    var st: linux.Statx = undefined;
-    if (linux.errno(linux.statx(dir, name, linux.AT.SYMLINK_NOFOLLOW, .{ .UID = true, .GID = true, .MODE = true }, &st)) != .SUCCESS)
-        return error.MergeFailed;
-    if (linux.errno(linux.fchownat(dir, name, unshift(st.uid, shift), unshift(st.gid, shift), linux.AT.SYMLINK_NOFOLLOW)) != .SUCCESS)
-        return error.MergeFailed;
-    // Changing the owner cleared set-uid and set-gid bits; not on a symlink, which has no mode.
-    if (st.mode & linux.S.IFMT != linux.S.IFLNK) _ = linux.fchmodat(dir, name, st.mode & 0o7777);
-}
-
-fn shiftFd(fd: linux.fd_t, shift: u32) !void {
-    var st: linux.Statx = undefined;
-    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .UID = true, .GID = true, .MODE = true }, &st)) != .SUCCESS)
-        return error.MergeFailed;
-    if (linux.errno(linux.fchown(fd, unshift(st.uid, shift), unshift(st.gid, shift))) != .SUCCESS)
-        return error.MergeFailed;
-    _ = linux.fchmod(fd, st.mode & 0o7777);
-}
-
-/// An id of the job's range as the image's; one outside it (none should be) as the overflow id.
-fn unshift(id: u32, shift: u32) u32 {
-    return if (id >= shift and id - shift < 65536) id - shift else 65534;
-}
-
-/// `dst`'s mode, owner and times from `src`'s (owners shifted back by `shift`).
-fn copyMeta(src: linux.fd_t, dst: linux.fd_t, shift: u32) !void {
+/// `dst`'s mode, owner and times from `src`'s.
+fn copyMeta(src: linux.fd_t, dst: linux.fd_t) !void {
     var st: linux.Statx = undefined;
     const mask: linux.STATX = .{ .MODE = true, .UID = true, .GID = true, .MTIME = true, .ATIME = true };
     if (linux.errno(linux.statx(src, "", linux.AT.EMPTY_PATH, mask, &st)) != .SUCCESS) return error.MergeFailed;
-    if (linux.geteuid() == 0) {
-        const uid = if (shift > 0) unshift(st.uid, shift) else st.uid;
-        const gid = if (shift > 0) unshift(st.gid, shift) else st.gid;
-        if (linux.errno(linux.fchown(dst, uid, gid)) != .SUCCESS) return error.MergeFailed;
-    }
+    if (linux.geteuid() == 0 and linux.errno(linux.fchown(dst, st.uid, st.gid)) != .SUCCESS)
+        return error.MergeFailed;
     _ = linux.fchmod(dst, st.mode & 0o7777);
     const times = [2]linux.timespec{
         .{ .sec = @intCast(st.atime.sec), .nsec = @intCast(st.atime.nsec) },
@@ -575,7 +537,7 @@ test "native store: an upper flattened onto its lower, whiteouts and opaque dire
     const have_opq = linux.errno(linux.setxattr(opq, "user.overlay.opaque", "y", 1, 0)) == .SUCCESS;
 
     const lower = try std.fmt.allocPrint(arena, "{s}/lower", .{base});
-    try flatten(arena, io, lower, .{ .dir = try std.fmt.allocPrint(arena, "{s}/upper", .{base}) }, try std.fmt.allocPrint(arena, "{s}/out", .{base}));
+    try flatten(arena, io, lower, try std.fmt.allocPrint(arena, "{s}/upper", .{base}), try std.fmt.allocPrint(arena, "{s}/out", .{base}));
 
     const read = struct {
         fn f(dir: std.Io.Dir, ar: Allocator, p: []const u8) ![]const u8 {

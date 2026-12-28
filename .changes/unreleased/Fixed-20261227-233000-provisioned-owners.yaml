@@ -1,0 +1,3 @@
+kind: Fixed
+body: 'On a root runner, directories inside the runner user''s home in the default job image, such as `~/.config` and `~/.local`, belonged to nobody, so tools that keep their settings there failed or hung (Cloudflare''s wrangler waited forever). They are the runner user''s now, and files the image''s setup gives capabilities keep them. The runner makes its default image again on the first job after the update, which takes that job about half a minute longer.'
+time: 2026-12-27T23:30:00.000000-05:00
