@@ -630,38 +630,55 @@ test "memory stall: a job that leaves gives those left at the shared total a who
         .{ .at = window_ms - every, .leaves = true, .comes = false, .stops = 2 * window_ms - every },
         .{ .at = window_ms - every, .leaves = true, .comes = true, .stops = 2 * window_ms - every },
         .{ .at = window_ms - every, .leaves = false, .comes = true, .stops = window_ms },
-    }) |case| {
+    }) |case| for (0..3) |older| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.createDirPath(io, "jobs/other");
-        try tmp.dir.createDirPath(io, "jobs/mine");
+        // A file system hands out inode numbers in its own order: make the three first, then name
+        // them by their numbers, so that the job watched has 0, 1 and 2 of the others older than it.
+        const Dir = struct { name: []const u8, inode: std.Io.File.INode };
+        var dirs: [3]Dir = undefined;
+        for (&dirs, [_][]const u8{ "a", "b", "c" }) |*d, name| {
+            try tmp.dir.createDirPath(io, name);
+            d.* = .{ .name = name, .inode = (try tmp.dir.statFile(io, name, .{})).inode };
+        }
+        std.mem.sort(Dir, &dirs, {}, struct {
+            fn before(_: void, x: Dir, y: Dir) bool {
+                return x.inode < y.inode;
+            }
+        }.before);
+        const other = dirs[if (older == 0) 1 else 0].name;
+        const new = dirs[if (older == 2) 1 else 2].name;
+        try tmp.dir.createDirPath(io, "jobs");
+        try tmp.dir.rename(other, tmp.dir, "jobs/other", io);
+        try tmp.dir.rename(dirs[older].name, tmp.dir, "jobs/mine", io);
         const parent = try tmp.dir.realPathFileAlloc(io, "jobs", arena);
         const mine = try std.fmt.allocPrint(arena, "{s}/mine", .{parent});
         var stall: Stall = .init(mine, window_ms, 50);
         var stopped: ?i64 = null;
         var now: i64 = 0;
-        while (now <= 4 * window_ms and stopped == null) : (now += every) {
+        while (now <= 5 * window_ms and stopped == null) : (now += every) {
             const ms: u64 = @abs(now);
             if (now == case.at) {
-                if (case.comes) try tmp.dir.createDirPath(io, "jobs/new");
+                if (case.comes) try tmp.dir.rename(new, tmp.dir, "jobs/new", io);
                 if (case.leaves) try tmp.dir.deleteTree(io, "jobs/other");
             }
             try fakeCgroup(tmp.dir, "jobs/mine", ms * 10, 0, 0, total);
             try fakeCgroup(tmp.dir, "jobs", ms * 600, ms, ms, total);
             var buf: [512]u8 = undefined;
             const said = stall.check(io, 1, now, &buf) orelse continue;
-            // Another file system hands out inode numbers in its own order: who is the youngest is
-            // the test's above.
             if (case.leaves and !case.comes) try std.testing.expect(std.mem.indexOf(u8, said, "it is the only job there. ") != null);
             stopped = now;
         }
         const got = stopped orelse return error.TestExpectedStall;
-        // A window more for the job that came or stayed, if it counts as younger here.
-        if (got != case.stops and got != case.stops + window_ms) {
-            std.debug.print("stopped at {d}, not {d}: {any}\n", .{ got, case.stops, case });
+        // A window more for each younger job that is there at the end.
+        var want = case.stops;
+        if (!case.leaves and older == 0) want += window_ms;
+        if (case.comes and older < 2) want += window_ms;
+        if (got != want) {
+            std.debug.print("stopped at {d}, not {d}, with {d} older: {any}\n", .{ got, want, older, case });
             return error.TestUnexpectedResult;
         }
-    }
+    };
 }
 
 test "memory stall: the longest line for a stall at the shared total fits the step's" {
