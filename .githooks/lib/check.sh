@@ -2,8 +2,8 @@
 # Runs one of .githooks/checks.sh's checks, as both hook runners do, or by hand:
 #
 #   .githooks/lib/check.sh HOOK NAME           e.g. .githooks/lib/check.sh pre-push shfmt
-#   .githooks/lib/check.sh --skip HOOK NAME    succeeds when the check would be skipped: no changed
-#                                              file matches its when= (lefthook's `skip: run:`)
+#   .githooks/lib/check.sh --skip HOOK NAME    succeeds when the check would be skipped, as this
+#                                              change does not need it (lefthook's `skip: run:`)
 #
 # From the root of the tree being checked. Its output is kept, and shown only when it fails: the
 # last 60 lines, and where the rest is. When it passes, the lines matching its show= (the tests'
@@ -34,7 +34,7 @@ fi
 export ZR_CHANGED
 
 if $skip; then
-	[[ -n ${c_whens[i]} ]] && ! grep -qE "${c_whens[i]}" "$ZR_CHANGED"
+	[[ -n $(not_needed "$i") ]]
 	exit
 fi
 

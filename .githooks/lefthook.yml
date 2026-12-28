@@ -43,27 +43,39 @@ pre-push-checks:
         piped: true
         jobs:
           - name: "build and tests"
-            tags: [slow, zig]
+            tags: [slow, zig, linux]
+            skip:
+              - run: |-
+                  "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'build and tests'
             run: |-
               "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'build and tests'
             fail_text: "the build or the tests failed (runner/: ../.github/scripts/zig-test.sh)"
           - name: "files the tests left"
-            tags: [slow, zig]
+            tags: [slow, zig, linux]
+            skip:
+              - run: |-
+                  "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'files the tests left'
             run: |-
               "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'files the tests left'
             fail_text: "the tests left files under runner/.zig-cache/tmp (above; removed)"
           - name: "every test file is compiled"
-            tags: [zig]
+            tags: [slow, zig, linux]
+            skip:
+              - run: |-
+                  "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'every test file is compiled'
             run: |-
               "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'every test file is compiled'
             fail_text: "a file's tests are not in the test binary: ../.github/scripts/test-files.sh shows which"
           - name: "GitHub's expression cases"
-            tags: [zig]
+            tags: [slow, zig]
+            skip:
+              - run: |-
+                  "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'GitHub'\''s expression cases'
             run: |-
               "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'GitHub'\''s expression cases'
             fail_text: "../.github/scripts/expr-conformance.sh --report shows what changed"
           - name: "the tests on overlayfs, in Docker"
-            tags: [slow, zig]
+            tags: [slow, zig, linux]
             skip:
               - run: |-
                   "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'the tests on overlayfs, in Docker'
@@ -71,7 +83,7 @@ pre-push-checks:
               "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'the tests on overlayfs, in Docker'
             fail_text: "the tests failed on overlayfs (runner/: ZIG_TEST_IN_CONTAINER=1 ../.github/scripts/zig-test.sh)"
           - name: "ZLint, and its suppressed errors"
-            tags: [lint, zig]
+            tags: [lint, zig, linux]
             skip:
               - run: |-
                   "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'ZLint, and its suppressed errors'
@@ -120,7 +132,7 @@ pre-push-checks:
         "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'shfmt'
       fail_text: ".github/scripts/shfmt.sh -w formats them (the pre-commit formats what is staged)"
     - name: "hadolint"
-      tags: [lint]
+      tags: [lint, linux]
       skip:
         - run: |-
             "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'hadolint'
@@ -216,7 +228,7 @@ pre-commit-checks:
         "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-commit 'unsafe constructs ratchet'
       fail_text: "more unsafe casts than the baseline in what is staged: .github/scripts/unsafe-ratchet.sh --staged shows which"
     - name: "ZLint"
-      tags: [lint, zig]
+      tags: [lint, zig, linux]
       skip:
         - run: |-
             "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-commit 'ZLint'

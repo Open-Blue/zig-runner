@@ -44,7 +44,7 @@ has_tag() {
 }
 
 # Which checks run: picked by --tag and --job (the others are not listed), and of those, skipped by
-# LEFTHOOK_EXCLUDE's tags or a when= no changed file matches.
+# LEFTHOOK_EXCLUDE's tags or a change that does not need it (load.sh, not_needed).
 idx=() skipped=()
 for i in "${!c_names[@]}"; do
 	if ((${#tags_wanted[@]} + ${#jobs_wanted[@]})); then
@@ -56,8 +56,8 @@ for i in "${!c_names[@]}"; do
 	why=""
 	if [[ -n ${LEFTHOOK_EXCLUDE:-} ]] && has_tag "${c_tags[i]}" "$LEFTHOOK_EXCLUDE"; then
 		why="tags"
-	elif [[ -n ${c_whens[i]} ]] && ! grep -qE "${c_whens[i]}" "$ZR_CHANGED"; then
-		why="no matching files"
+	else
+		why=$(not_needed "$i")
 	fi
 	idx+=("$i")
 	skipped[i]=$why

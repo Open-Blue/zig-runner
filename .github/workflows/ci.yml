@@ -179,6 +179,14 @@ jobs:
       - name: Unsafe constructs ratchet
         run: .github/scripts/unsafe-ratchet.sh
 
+      # Here, not in Tests, so that it runs on a change of comments alone too. Named, not `.`:
+      # zig-pkg/ holds the dependencies, in their own style.
+      - name: Install Zig
+        run: .github/scripts/install-zig.sh
+      - name: Format check
+        working-directory: runner
+        run: zig fmt --check build.zig build.zig.zon src tools
+
       # A `pub` that no other file names is private instead, so that ZLint sees it fall out of use.
       - name: Private by default
         run: .github/scripts/needless-pub.sh
@@ -191,6 +199,9 @@ jobs:
       # Every path a workflow lists names a file (workflow-paths.sh).
       - name: The workflows' paths
         run: .github/scripts/workflow-paths.sh
+
+      - name: Which changes are comments alone
+        run: .github/scripts/comment-only-test.py
 
       # No test in runner/src fails because something took a few seconds: a slow machine is not a
       # broken one (test-clocks.sh).
@@ -475,11 +486,6 @@ jobs:
         with:
           name: test
           tools: stable
-      # Named, not `.`: zig-pkg/ holds the dependencies once anything has built, in their own style.
-      - name: Format check
-        working-directory: runner
-        run: zig fmt --check build.zig build.zig.zon src tools
-
       # The network library's own tests (runner/rust/zr-net), which the Zig tests below reach only
       # through the C ABI: TLS against an in-process server, the roots, malformed input.
       - name: Rust tests

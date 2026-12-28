@@ -45,6 +45,9 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 	else
 		changed=$(git ls-tree -r --name-only "$local_sha")
 	fi
+	ZR_CODE=code=true
+	[[ -z $base ]] || ZR_CODE=$(GITHUB_OUTPUT='' .github/scripts/changes.sh "$base" "$local_sha" 2>/dev/null) || ZR_CODE=code=true
+	export ZR_CODE
 
 	if [[ -n ${ZR_HOOKS_REMOTE:-} ]]; then
 		changed_file=$(mktemp -t pre-push-changed.XXXXXX)
@@ -66,6 +69,9 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 	printf '%s\n' "$changed" >"$ZR_CHANGED"
 	git worktree add --detach --quiet "$tree" "$local_sha"
 	say "checking $branch at ${local_sha:0:8}"
+	[[ $(uname) == Linux ]] ||
+		say "not on Linux: the runner is not built or tested here, CI does that (or set ZR_HOOKS_REMOTE)"
+	[[ $ZR_CODE == code=true ]] || say "only docs or comments changed: the slow checks are skipped"
 	# The checks and the runner are this checkout's; what they check is the worktree's. A
 	# contributor's lefthook-local.yml (git ignores it) is read from here.
 	(cd "$tree" && ZR_HOOKS_DIR="$top/.githooks" "$top/.githooks/lib/run-checks.sh" pre-push) ||

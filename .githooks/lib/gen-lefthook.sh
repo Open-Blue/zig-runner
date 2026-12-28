@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Writes .githooks/lefthook.yml, lefthook's config, from .githooks/checks.sh: one job per check,
-# which runs it through check.sh, and is skipped (check.sh --skip) when no changed file matches its
-# when=. A group= is a piped group: one at a time, and the rest skipped after one fails.
+# which runs it through check.sh, and is skipped (check.sh --skip) when the change or the machine has
+# no use for it. A group= is a piped group: one at a time, and the rest skipped after one fails.
 #
 #   .githooks/lib/gen-lefthook.sh            write it
 #   .githooks/lib/gen-lefthook.sh --check    fail if it is not what checks.sh says (pre-push runs this)
@@ -27,7 +27,7 @@ job() {
 		tags=${c_tags[i]}
 		printf '%s  tags: [%s]\n' "$p" "${tags//,/, }"
 	fi
-	if [[ -n ${c_whens[i]} ]]; then
+	if [[ -n ${c_whens[i]} || ,${c_tags[i]}, == *,slow,* || ,${c_tags[i]}, == *,linux,* ]]; then
 		printf '%s  skip:\n%s    - run: |-\n' "$p" "$p"
 		# shellcheck disable=SC2016 # for the shell lefthook starts
 		printf '%s        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip %s %s\n' "$p" "$hook" "$(shq "${c_names[i]}")"
