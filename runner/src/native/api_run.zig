@@ -36,6 +36,8 @@ const api_build = @import("api_build.zig");
 const stepbind = @import("stepbind.zig");
 const container_exec = @import("container_exec.zig");
 const api_volumes = @import("api_volumes.zig");
+const api_health = @import("api_health.zig");
+const logfmt = @import("../logfmt.zig");
 
 const ended_step = "the step that asked for this has ended";
 
@@ -350,6 +352,9 @@ const stderr_buf = 32 * 1024;
 /// A container's run thread's stack: `sandbox.run` and the JSON of its spec, as a step's task.
 const run_stack = 4 << 20;
 
+/// The stack of a container's health checks' thread: an exec's start, as a connection's.
+const check_stack = 1 << 20;
+
 /// One run of a container: its sandbox's spec, what stops it, and its stderr. Held by its thread
 /// and by `start` until the helper has begun (`refs`); the last to let go frees it.
 const Run = struct {
@@ -449,6 +454,10 @@ const Run = struct {
         const t = r.table;
         const c = r.c;
         const reader: ?std.Thread = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, readStderr, .{r}) catch null;
+        const checker: ?std.Thread = if (r.table.healthWait(c, 0) == null) null else std.Thread.spawn(.{ .stack_size = check_stack }, checkHealth, .{r}) catch |e| blk: {
+            logfmt.warn("container_not_checked", "container={f} err={t}", .{ logfmt.q(&c.id), e });
+            break :blk null;
+        };
         const ended = sandbox.run(r.arena.allocator(), io, r.argv_prefix, r.spec, &r.running, r.output()) catch |e|
             sandbox.Ended{ .code = 125, .failure = @errorName(e) };
         // The helper is gone, and with it every process of the container: no writer is left.
@@ -458,6 +467,7 @@ const Run = struct {
             var buf: [stderr_buf]u8 = undefined;
             r.drainStderr(&buf);
         }
+        if (checker) |th| th.join();
         r.done.store(true, .release);
         const failure = ended.failure;
         if (failure.len > 0 and !ended.killed) {
@@ -476,6 +486,58 @@ const Run = struct {
         // Last: the run's own things are let go first; once it is not counted, the job's end may
         // free the table.
         t.runEnded();
+    }
+
+    /// The container's health checks, one after another until its helper is gone (`stop_fd`).
+    fn checkHealth(r: *Run) void {
+        const start_ms = monoMs();
+        while (r.table.healthWait(r.c, monoMs() - start_ms)) |ms| {
+            var fds = [_]linux.pollfd{.{ .fd = r.stop_fd, .events = linux.POLL.IN, .revents = 0 }};
+            const until = monoMs() + ms;
+            while (true) {
+                const rc = linux.poll(&fds, 1, std.math.lossyCast(i32, until -| monoMs()));
+                if (linux.errno(rc) == .INTR) continue;
+                if (linux.errno(rc) != .SUCCESS or rc != 0) return;
+                if (monoMs() >= until) break;
+            }
+            const began = monoMs();
+            const began_wall = realMs();
+            var arena: std.heap.ArenaAllocator = .init(r.runs.gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const got = r.checkOnce(a) catch |e| Said{
+                .code = -1,
+                .output = std.fmt.allocPrint(a, "the check could not be run: {t}", .{e}) catch "the check could not be run",
+            };
+            const said = got orelse continue;
+            r.table.checked(r.c, .{ .start_ms = began_wall, .end_ms = realMs(), .code = said.code, .output = said.output }, began - start_ms);
+        }
+    }
+
+    const Said = struct { code: i32, output: []const u8 };
+
+    /// One check, an exec in the container as its own user, as Docker runs it. Null when the
+    /// container ended under it: that is no failure of the check's.
+    fn checkOnce(r: *Run, a: Allocator) !?Said {
+        const check = r.c.config.health.?;
+        const target = r.table.execTarget(a, r.c) catch |e| switch (e) {
+            error.NotRunning, error.NoSuchContainer => return null,
+            else => return e,
+        } orelse return null;
+        var child = switch (try container_exec.start(a, r.runs.io, target, .{
+            .argv = (try api_health.argvOf(a, check)).?,
+            .stdout = true,
+            .stderr = true,
+        })) {
+            .child => |c| c,
+            .refused => |why| return if (why.status == 409) null else .{ .code = -1, .output = why.message },
+        };
+        const timeout = api_health.timeout(check);
+        const got = try container_exec.capture(a, r.runs.io, &child, api_health.max_output, timeout, r.stop_fd) orelse return null;
+        if (got.timed_out) return .{ .code = -1, .output = try std.fmt.allocPrint(a, "Health check exceeded timeout ({d}ms)", .{timeout}) };
+        // Its bytes as text, for the JSON they are shown in.
+        const text = try std.fmt.allocPrint(a, "{f}{s}", .{ std.unicode.fmtUtf8(got.output), if (got.cut) "..." else "" });
+        return .{ .code = got.code, .output = text };
     }
 
     fn output(r: *Run) sandbox.Output {
@@ -566,6 +628,12 @@ fn dupeAll(a: Allocator, items: []const []const u8) ![]const []const u8 {
     const out = try a.alloc([]const u8, items.len);
     for (items, out) |i, *o| o.* = try a.dupe(u8, i);
     return out;
+}
+
+fn monoMs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return std.math.lossyCast(u64, ts.sec) * 1000 + std.math.lossyCast(u64, ts.nsec) / std.time.ns_per_ms;
 }
 
 fn realMs() i64 {

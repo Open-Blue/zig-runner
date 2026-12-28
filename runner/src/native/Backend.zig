@@ -17390,6 +17390,89 @@ test "native docker api: containers find each other by name and alias, one start
     }
 }
 
+test "native docker api: a container's health checks run in it as its user, again and again: starting, healthy, unhealthy; one past its timeout is killed" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try apiRunConfig(arena, &tmp);
+    const as_root = std.os.linux.geteuid() == 0;
+    // The checked container runs as 1001 then, and writes in /tmp.
+    if (as_root) try runnerRootfs(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ cfg.images, try images.key(arena, "zr-test/run:1") }));
+    const script = api_tools ++
+        \\c -X POST 'http://localhost/v1.52/images/create?fromImage=zr-test/run&tag=1' >/dev/null
+        \\cat > /tmp/health.py <<'EOF'
+        \\import http.client, json, os, socket, sys, time
+        \\class Conn(http.client.HTTPConnection):
+        \\    def connect(self): self.sock = socket.socket(socket.AF_UNIX); self.sock.connect("/var/run/docker.sock")
+        \\def ask(method, path, body=None):
+        \\    k = Conn("d"); k.request(method, "/v1.52" + path, json.dumps(body) if body else None, {"Content-Type": "application/json"} if body else {})
+        \\    r = k.getresponse(); text = r.read(); k.close()
+        \\    if r.status >= 400: sys.exit("%s %s: %s" % (method, path, text.decode()))
+        \\    return json.loads(text) if text else None
+        \\def health(name): return ask("GET", "/containers/%s/json" % name)["State"]["Health"]
+        \\def run(name, cmd, check, **more):
+        \\    check = dict({"Interval": 100000000}, **check)
+        \\    ask("POST", "/containers/create?name=" + name, dict({"Image": "zr-test/run:1", "Cmd": ["sh", "-c", cmd], "Healthcheck": check}, **more))
+        \\    ask("POST", "/containers/%s/start" % name)
+        \\    print("%s at first:" % name, health(name)["Status"])
+        \\def until(name, ok):
+        \\    while True:
+        \\        h = health(name)
+        \\        if ok(h): return h
+        \\        time.sleep(0.05)
+        \\def last(h): return "%s %s" % (h["Log"][-1]["ExitCode"], h["Log"][-1]["Output"].strip())
+        \\# Up once the file is there, and down once it is gone: it is checked for as long as it runs.
+        \\run("up", "while [ ! -e /tmp/go ]; do sleep 0.05; done; touch /tmp/up; while [ ! -e /tmp/down ]; do sleep 0.05; done; rm /tmp/up; sleep 600",
+        \\    {"Test": ["CMD-SHELL", "ls /tmp/up >&2 && echo $WORD-$(id -u)"], "Retries": 1000}, Env=["WORD=seen"], User=os.environ["AS"])
+        \\h = until("up", lambda h: len(h["Log"]) == 5)
+        \\print("up before:", h["Status"], h["Log"][-1]["ExitCode"] != 0)
+        \\def mark(name, path):
+        \\    e = ask("POST", "/containers/%s/exec" % name, {"Cmd": ["touch", path], "AttachStdout": True})["Id"]
+        \\    ask("POST", "/exec/%s/start" % e, {"Detach": True})
+        \\    while ask("GET", "/exec/%s/json" % e)["Running"]: time.sleep(0.05)
+        \\    if ask("GET", "/exec/%s/json" % e)["ExitCode"] != 0: sys.exit("could not make " + path)
+        \\mark("up", "/tmp/go")
+        \\h = until("up", lambda h: h["Status"] == "healthy")
+        \\print("up says:", h["Status"], h["FailingStreak"], last(h).replace("\n", " "))
+        \\mark("up", "/tmp/down")
+        \\h = until("up", lambda h: h["FailingStreak"] > 2)
+        \\print("up after:", h["Status"], h["FailingStreak"] >= 3)
+        \\run("bad", "sleep 600", {"Test": ["CMD", "sh", "-c", "echo no; exit 3"], "Retries": 2})
+        \\h = until("bad", lambda h: h["Status"] == "unhealthy")
+        \\print("bad says:", h["Status"], h["FailingStreak"] >= 2, last(h))
+        \\# Each check says, in what the container prints, how many before it are still there. Its
+        \\# sleep has closed its streams: that is no end.
+        \\slow = "s=77; n=0; for p in /proc/[0-9]*/cmdline; do case \"$(tr '\\0' ' ' < $p 2>/dev/null)\" in \"sleep 8$s \"*) n=$((n+1));; esac; done; echo left-$n >> /tmp/left; exec sleep 8$s >&- 2>&-"
+        \\run("slow", "touch /tmp/left; exec tail -f /tmp/left", {"Test": ["CMD-SHELL", slow], "Timeout": 1000000000, "Retries": 3})
+        \\h = until("slow", lambda h: h["Status"] == "unhealthy")
+        \\print("slow says:", h["Status"], last(h))
+        \\ask("POST", "/containers/bad/stop?t=0")
+        \\print("bad ended:", health("bad")["Status"])
+        \\EOF
+        \\AS="${AS_USER}" python3 /tmp/health.py
+        \\until frames '/v1.52/containers/slow/logs?stdout=1' | grep -q left-; do sleep 0.1; done
+        \\frames '/v1.52/containers/slow/logs?stdout=1' | sort -u | sed 's/^/slow /'
+    ;
+    const user = if (as_root) "AS_USER=1001\n" else "AS_USER=0\n";
+    // `slow` and `up` still run, and are checked, when the job ends: its end does not wait for them.
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(try std.mem.concat(arena, u8, &.{ user, script }))}), .root);
+    errdefer std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    try expectAll(got.text, &.{
+        "up at first: starting",
+        "up before: starting True",
+        if (as_root) "up says: healthy 0 0 /tmp/up seen-1001" else "up says: healthy 0 0 /tmp/up seen-0",
+        "up after: healthy True",
+        "bad says: unhealthy True 3 no",
+        "slow says: unhealthy -1 Health check exceeded timeout (1000ms)",
+        "slow stdout: left-0",
+        "bad ended: unhealthy",
+    });
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "slow stdout: left-1") == null);
+}
+
 test "native docker api: the docker CLI's docker run, -d, logs, ps, inspect, wait, kill, rm and pull, when the host has one" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();

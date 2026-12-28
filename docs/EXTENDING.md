@@ -289,8 +289,8 @@ flowchart LR
 ```
 
 - **`parse`** reads the text as Docker's parser does and maps the instruction word through
-  `kindOf`. A word it does not know is refused with its line. `EXPOSE`, `VOLUME`, `STOPSIGNAL`,
-  `HEALTHCHECK` and `MAINTAINER` map to `.ignored`: accepted, recorded nowhere.
+  `kindOf`. A word it does not know is refused with its line. `EXPOSE`, `VOLUME`, `STOPSIGNAL`
+  and `MAINTAINER` map to `.ignored`: accepted, recorded nowhere.
 - **`plan`** (`Planner.run`, the `switch (x.kind)` per instruction) evaluates substitutions and
   updates the stage's config. It produces three things per instruction:
   - `evaluated`: the instruction as evaluated;

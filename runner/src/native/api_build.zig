@@ -278,6 +278,7 @@ pub fn imageOf(
         field(&h, l.name);
         field(&h, l.value);
     }
+    if (config.healthcheck) |c| field(&h, try std.json.Stringify.valueAlloc(a, c, .{}));
     const id = try std.fmt.allocPrint(a, "sha256:{s}", .{&std.fmt.bytesToHex(h.finalResult(), .lower)});
     // Copied: what the build made is in its own arena, gone when it returns.
     return .{
@@ -290,6 +291,7 @@ pub fn imageOf(
             .workdir = try a.dupe(u8, config.workdir),
             .user = try a.dupe(u8, config.user),
             .labels = try docker_images.dupeLabels(a, config.labels),
+            .healthcheck = if (config.healthcheck) |c| try c.dupe(a) else null,
         },
         .lowers = try dupeAll(a, lowers),
         .base = try a.dupe(u8, base),
@@ -339,6 +341,15 @@ test "an API build's image ID is what the image is: its layers and its config" {
     try std.testing.expect(!std.mem.eql(u8, one.id, labelled.id));
     try std.testing.expectEqualStrings("team", labelled.config.labels[0].name);
     try std.testing.expectEqualStrings("ci", labelled.config.labels[0].value);
+    // And its health check.
+    const checked = try imageOf(a, &.{ "/s/1/fs", "/i/rootfs" }, .{
+        .rootfs = "",
+        .cmd = &.{"sh"},
+        .healthcheck = .{ .test_cmd = &.{ "CMD", "/ready" }, .retries = 2 },
+    }, "", 1);
+    try std.testing.expect(!std.mem.eql(u8, one.id, checked.id));
+    try std.testing.expectEqualStrings("/ready", checked.config.healthcheck.?.test_cmd[1]);
+    try std.testing.expectEqual(@as(u32, 2), checked.config.healthcheck.?.retries);
 }
 
 test "a build asked for while no sandbox runs is refused, and close waits for the builds inside" {

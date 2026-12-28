@@ -212,6 +212,94 @@ pub fn start(a: Allocator, io: std.Io, t: Target, req: Request) !Started {
     return .{ .child = child };
 }
 
+/// What a helper's exec came to, for one the runner itself asked for.
+pub const Captured = struct {
+    code: i32,
+    /// Its stdout and stderr as they came, the first `max` bytes.
+    output: []const u8,
+    cut: bool,
+    /// It was still running after `timeout_ms`, and was killed.
+    timed_out: bool,
+};
+
+/// Waits for the exec of `child` (`start`), at most `timeout_ms`, keeping `max` bytes of what it
+/// writes. Null when `stop_fd` became readable first: it is killed and waited for.
+pub fn capture(a: Allocator, io: std.Io, child: *std.process.Child, max: usize, timeout_ms: u64, stop_fd: linux.fd_t) !?Captured {
+    var streams = [_]linux.fd_t{ child.stdout.?.handle, child.stderr.?.handle };
+    for (streams) |f| setNonblocking(f);
+    const pid = child.id.?;
+    const rc = linux.pidfd_open(pid, 0);
+    const pidfd = if (linux.errno(rc) == .SUCCESS) std.math.cast(linux.fd_t, rc) orelse -1 else -1;
+    defer if (pidfd >= 0) {
+        _ = linux.close(pidfd);
+    };
+    const deadline = nowMs() +| timeout_ms;
+    var out: std.ArrayList(u8) = .empty;
+    var cut = false;
+    var end: enum { ended, timed_out, stopped } = .ended;
+    var buf: [4096]u8 = undefined;
+    // Until it ends, not until its streams do: it may close them and run on.
+    while (pidfd >= 0 or streams[0] >= 0 or streams[1] >= 0) {
+        var fds = [_]linux.pollfd{
+            .{ .fd = streams[0], .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = streams[1], .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = pidfd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = stop_fd, .events = linux.POLL.IN, .revents = 0 },
+        };
+        const left = deadline -| nowMs();
+        const n = linux.poll(&fds, fds.len, std.math.lossyCast(i32, left));
+        if (linux.errno(n) == .INTR) continue;
+        if (linux.errno(n) != .SUCCESS) break;
+        if (fds[3].revents != 0) end = .stopped else if (left == 0) end = .timed_out;
+        if (end != .ended) {
+            // The exec dies with its helper (`sandbox.armParentDeath`).
+            _ = linux.kill(pid, .KILL);
+            break;
+        }
+        for (&streams, fds[0..2]) |*fd, ready| while (fd.* >= 0 and (ready.revents != 0 or fds[2].revents != 0)) {
+            const got = linux.read(fd.*, &buf, buf.len);
+            switch (linux.errno(got)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                .AGAIN => break,
+                else => {
+                    fd.* = -1;
+                    break;
+                },
+            }
+            if (got == 0) {
+                fd.* = -1;
+                break;
+            }
+            const kept = @min(got, max - out.items.len);
+            const fits = if (out.appendSlice(a, buf[0..kept])) |_| true else |_| false;
+            cut = cut or kept < got or !fits;
+            // The other stream, the deadline and the stop have their turn, unless this is the end.
+            if (fds[2].revents == 0) break;
+        };
+        // The helper has ended: what the exec left running may hold its output, which is not waited for.
+        if (fds[2].revents != 0) break;
+    }
+    const term = child.wait(io) catch return .{ .code = failed_code, .output = out.items, .cut = cut, .timed_out = false };
+    if (end == .stopped) return null;
+    return .{
+        .code = switch (term) {
+            .exited => |c| c,
+            else => 128,
+        },
+        .output = out.items,
+        .cut = cut,
+        .timed_out = end == .timed_out,
+    };
+}
+
+pub fn setNonblocking(fd: linux.fd_t) void {
+    const flags = linux.fcntl(fd, linux.F.GETFL, 0);
+    if (linux.errno(flags) != .SUCCESS) return;
+    // `SOCK_NONBLOCK` is `O_NONBLOCK`'s value, as Linux defines it.
+    _ = linux.fcntl(fd, linux.F.SETFL, flags | linux.SOCK.NONBLOCK);
+}
+
 fn refused(status: u16, message: []const u8) Started {
     return .{ .refused = .{ .status = status, .message = message } };
 }

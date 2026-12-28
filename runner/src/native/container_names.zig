@@ -63,6 +63,10 @@ pub const Names = struct {
     /// The job's own lines, before any container's. A line of the loopback's stays as it is
     /// (`localhost` is the container's, whatever is named so); any other gets a line per name, so
     /// one name can be covered without the rest.
+    ///
+    /// `::1` is not a container's `localhost`, whatever the host's file says: Docker's containers
+    /// have no `::1`, so there a check such as `wget http://localhost:8080/` reaches a server that
+    /// listens on IPv4 alone. busybox's `wget` tries only the first address it finds.
     fn takeBase(n: *Names, base: []const u8) !void {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(n.gpa);
@@ -71,7 +75,12 @@ pub const Names = struct {
             const text = raw[0 .. std.mem.indexOfScalar(u8, raw, '#') orelse raw.len];
             var words = std.mem.tokenizeAny(u8, text, " \t\r");
             const address = words.next() orelse continue;
-            if (std.mem.startsWith(u8, address, "127.") or std.mem.eql(u8, address, "::1")) {
+            if (std.mem.eql(u8, address, "::1")) {
+                while (words.next()) |name| if (!std.ascii.eqlIgnoreCase(name, "localhost"))
+                    try out.print(n.gpa, "::1\t{s}\n", .{name});
+                continue;
+            }
+            if (std.mem.startsWith(u8, address, "127.")) {
                 try out.print(n.gpa, "{s}\n", .{std.mem.trim(u8, text, " \t\r")});
                 continue;
             }
@@ -216,7 +225,9 @@ test "a container's name resolves while one has it, in the file every container 
         }
     };
     var text = try Reader.now(a, f);
-    try testing.expectEqualStrings("127.0.0.1,::1,", try lookup(a, text, "localhost"));
+    // 127.0.0.1 alone, as in a container of Docker's.
+    try testing.expectEqualStrings("127.0.0.1,", try lookup(a, text, "localhost"));
+    try testing.expectEqualStrings("::1,", try lookup(a, text, "ip6-localhost"));
     try testing.expectEqualStrings("169.254.42.2,", try lookup(a, text, "postgres"));
     try testing.expectEqualStrings("169.254.42.2,", try lookup(a, text, "pg"));
 

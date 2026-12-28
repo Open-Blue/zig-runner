@@ -40,6 +40,7 @@ const container_exec = @import("container_exec.zig");
 const container_names = @import("container_names.zig");
 const api_networks = @import("api_networks.zig");
 const api_volumes = @import("api_volumes.zig");
+const api_health = @import("api_health.zig");
 const logfmt = @import("../logfmt.zig");
 
 /// The most containers a job keeps at once, running or not: one more is refused until some are
@@ -118,6 +119,8 @@ pub const Config = struct {
     trees: []const stepbind.Tree = &.{},
     /// Its volumes (`-v NAME:DST`, `-v DST`, `--mount type=volume`).
     volumes: []const api_volumes.Mount = &.{},
+    /// Its health check: the request's over its image's `HEALTHCHECK`.
+    health: ?api_health.Check = null,
     /// Its network as the request named it (`HostConfig.NetworkMode`).
     network_mode: []const u8 = api_networks.default_name,
     /// The networks it is made in. Read at its create alone: from then on they are
@@ -224,6 +227,8 @@ pub const Container = struct {
     /// Its anonymous volumes, out of the table with it (`unlistLocked`), to be removed: room for
     /// all of them from its create.
     leaving: std.ArrayList(*api_volumes.Volume) = .empty,
+    /// What its health check found; null for a container that has none.
+    health: ?api_health.Health = null,
     refs: u32 = 1,
 
     fn shortId(c: *const Container) []const u8 {
@@ -241,6 +246,7 @@ pub const Snapshot = struct {
     failure: []const u8,
     restarting: bool = false,
     endpoints: []const Endpoint = &.{},
+    health: ?api_health.Health = null,
 };
 
 pub const Error = error{
@@ -374,6 +380,9 @@ pub const Table = struct {
         };
         c.config.volumes = volumes;
         c.leaving = try .initCapacity(a, volumes.len);
+        if (c.config.health) |check| if (try api_health.argvOf(a, check) != null) {
+            c.health = .{};
+        };
         const cwd = std.Io.Dir.cwd();
         try cwd.createDirPath(t.io, c.dir);
         errdefer Store.removeTree(a, t.io, c.dir);
@@ -442,6 +451,7 @@ pub const Table = struct {
         for (c.config.trees) |tree| tree.close();
         t.freeEndpoints(c);
         freeAll(t.gpa, c.held);
+        if (c.health) |*h| h.deinit(t.gpa);
         c.arena.deinit();
         t.gpa.destroy(c);
     }
@@ -471,6 +481,7 @@ pub const Table = struct {
             .finished_ms = c.finished_ms,
             .exit_code = c.exit_code,
             .failure = try a.dupe(u8, c.failure),
+            .health = if (c.health) |h| try h.dupe(a) else null,
         };
     }
 
@@ -531,6 +542,7 @@ pub const Table = struct {
             c.control = ctl;
             c.started_ms = now_ms;
             c.failure = "";
+            if (c.health) |*h| h.begin();
             // Before its first process runs: it finds itself by name, too.
             t.nameLocked(c);
             t.notify();
@@ -592,6 +604,7 @@ pub const Table = struct {
         c.exit_code = code;
         c.finished_ms = now_ms;
         c.exits += 1;
+        if (c.health) |*h| h.end();
         c.failure = c.arena.allocator().dupe(u8, failure) catch "";
         t.nameLocked(c);
         const drop = c.config.auto_remove and !c.removed;
@@ -613,6 +626,24 @@ pub const Table = struct {
         const ctl = c.control orelse return error.NotRunning;
         if (c.state != .running) return error.NotRunning;
         if (!ctl.signal(sig)) return error.NotRunning;
+    }
+
+    /// How long until the running container's next health check, `since` ms after its start
+    /// (`api_health.wait`); null when it has none.
+    pub fn healthWait(t: *Table, c: *Container, since: u64) ?u64 {
+        t.lock();
+        defer t.unlock();
+        return api_health.wait(c.config.health orelse return null, (c.health orelse return null).status, since);
+    }
+
+    /// A health check of the running container is over (`api_health.Health.take`): its run says so,
+    /// and only until its `finish`.
+    pub fn checked(t: *Table, c: *Container, r: api_health.Result, since: u64) void {
+        t.lock();
+        defer t.unlock();
+        const h = if (c.health) |*h| h else return;
+        h.take(t.gpa, c.config.health.?, r, since) catch return;
+        t.notify();
     }
 
     /// What an exec in the running container needs (`Control.execFn`), under the lock, so its run
@@ -1150,6 +1181,7 @@ fn copyConfig(a: Allocator, cfg: Config) !Config {
         .network_mode = try a.dupe(u8, cfg.network_mode),
         // The endpoints' (`Table.create`).
         .joins = &.{},
+        .health = if (cfg.health) |h| try h.dupe(a) else null,
     };
 }
 
@@ -1197,6 +1229,8 @@ pub const Request = struct {
     /// `HostConfig.NetworkMode`, and with `NetworkingConfig` the networks it is in.
     network_mode: []const u8 = "",
     joins: []const api_networks.Join = &.{},
+    /// `Healthcheck` (`--health-cmd` and the rest): what it does not give is the image's.
+    health: ?api_health.Check = null,
     /// Docker's `Warnings`: what was asked for and is taken as Docker on this host would.
     warnings: []const []const u8 = &.{},
 };
@@ -1278,7 +1312,10 @@ pub fn parseCreate(a: Allocator, body: []const u8) !Parsed {
             // Anonymous ones (`-v /path`), taken last: a mount given for the path is the path's.
             anonymous = v;
         } else if (eql(key, "Healthcheck")) {
-            if (!isZero(v)) return try notYet(a, "a container's health check (--health-cmd)");
+            req.health = switch (try api_health.parse(a, v)) {
+                .ok => |c| c,
+                .refused => |why| return refuse(why.status, why.message),
+            };
         } else if (eql(key, "HostConfig")) {
             if (v == .null) continue;
             if (v != .object) return refuse(400, "the container's HostConfig is not an object");
@@ -1882,6 +1919,7 @@ pub fn configFor(a: Allocator, req: Request, img: *const docker_images.Image, sh
         .volumes = req.volumes,
         .network_mode = if (req.network_mode.len > 0 and !eql(req.network_mode, "default")) req.network_mode else api_networks.default_name,
         .joins = req.joins,
+        .health = api_health.over(req.health, img.config.healthcheck),
     };
 }
 
@@ -1994,7 +2032,7 @@ test "docker api containers: what a container may never have is 400, what is not
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Binds\":[\"/w:/app\"]},\"Volumes\":{\"/app/node_modules\":{}}}", .status = 501, .says = "a mount inside another (/app and /app/node_modules)" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"NetworkMode\":\"none\"}}", .status = 501, .says = "the network none" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"NetworkMode\":\"container:db\"}}", .status = 501, .says = "the network container:db" },
-        .{ .body = "{\"Image\":\"a\",\"Healthcheck\":{\"Test\":[\"CMD\",\"true\"]}}", .status = 501, .says = "health check" },
+        .{ .body = "{\"Image\":\"a\",\"Healthcheck\":{\"Test\":[\"CMD\",\"true\"],\"Interval\":1}}", .status = 400, .says = "cannot be less than 1ms" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"VolumesFrom\":[\"other\"]}}", .status = 501, .says = "--volumes-from" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"Memory\":1048576}}", .status = 501, .says = "HostConfig.Memory" },
         .{ .body = "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":{\"53/udp\":[{\"HostIp\":\"\",\"HostPort\":\"5353\"}]}}}", .status = 501, .says = "publishing the udp port 53 as 5353" },
