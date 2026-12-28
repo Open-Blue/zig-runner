@@ -1,3 +1,0 @@
-kind: Added
-body: '`shell: pwsh` runs a step in PowerShell, as GitHub''s runner does: an error stops the script, and the last program''s failure fails the step. The default image has PowerShell 7.6.10; another image needs its own. `powershell` and `cmd` are still refused, as Windows-only. The arguments of a custom `shell:` may now be quoted, as on GitHub.'
-time: 2026-12-28T10:00:00.000000-05:00

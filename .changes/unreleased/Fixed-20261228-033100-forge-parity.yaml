@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'On Gitea and Forgejo, unchanged steps are replayed from the step cache in later runs. The forge''s own names for a run''s values (`GITEA_RUN_ID`, `FORGEJO_SHA`, `FORGEJO_RUN_ID` and the like) were part of every step''s key, so no later run matched. They are now treated as their `GITHUB_` names are: a step whose script names one runs every time and gets the real value; any other finds `zig-runner-withheld` there.'
-time: 2026-12-28T03:31:00.000000-05:00

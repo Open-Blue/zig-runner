@@ -1,3 +1,0 @@
-kind: Added
-body: 'The default image has Xvfb (`xvfb-run`, for browser tests), PowerShell, and `libncurses6`, which MariaDB''s client needs, as GitHub''s ubuntu-latest does. Unpacked, it grows from about 835 MB to 1241 MB. A new machine, or an empty store, pulls the image ready made instead of installing its packages: a first job took 20 s instead of 37 s on a fast disk, and about the same as before on a slow one.'
-time: 2026-12-28T10:01:00.000000-05:00
