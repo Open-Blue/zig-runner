@@ -185,10 +185,11 @@ pub const Resolved = union(enum) {
         /// (`secretAlias`) and `working_directory` is null: in the command, its `cd` would be in
         /// the step's key (#102).
         working_directory_alias: ?[]const u8 = null,
-        /// A Forgejo job: `GITHUB_ACTION`, `GITHUB_ACTION_PATH`, `_REPOSITORY` and `_REF` each
-        /// get a `FORGEJO_` twin with the same value, as forgejo-runner sets them
-        /// (`act/runner/run_context.go`, `withGithubEnv`; docs/GITEA.md).
-        forgejo_twins: bool = false,
+        /// Whose job it is. A Forgejo job's `GITHUB_ACTION`, `GITHUB_ACTION_PATH`, `_REPOSITORY`
+        /// and `_REF` each get a `FORGEJO_` twin with the same value, as forgejo-runner sets them
+        /// (`act/runner/run_context.go`, `withGithubEnv`; docs/GITEA.md); and what is withheld from
+        /// a step (`withhold_volatile`) is under the forge's own names too (`forgeCopy`).
+        forge: job_mod.Forge = .github,
     },
     checkout: Fetched,
 };
@@ -1906,6 +1907,11 @@ fn finishJob(x: *Exec, opts: Options, results: []StepResult) !Result {
     }
     result.extra = x.extra.items;
     result.next_log_step = x.next_log_step;
+    // They leave the runner other than through the log, whichever forge they go to: masked here,
+    // when every mask the steps added is known.
+    for (x.summaries) |*md| if (md.len > 0) {
+        md.* = x.sh.redactedOrWithheld(arena, md.*);
+    };
     result.summaries = x.summaries;
     try jobOutputs(arena, x.ev, x.sh, job.*, &result);
     try environmentUrl(arena, x.ev, x.sh, job.*, &result);
@@ -2047,6 +2053,53 @@ pub const volatile_env = [_][]const u8{
     "GITHUB_ACTOR_ID",         "GITHUB_WORKFLOW_REF", "GITHUB_WORKFLOW_SHA", "GITHUB_REF_PROTECTED",
 };
 
+/// The `GITHUB_` variables, less that prefix, that a Forgejo job has again as `FORGEJO_`, as
+/// forgejo-runner copies them (docs/GITEA.md has the table).
+const forgejo_copies = [_][]const u8{
+    "WORKFLOW",  "RUN_ATTEMPT", "RUN_ID",     "RUN_NUMBER", "ACTOR",        "REPOSITORY",        "EVENT_NAME",       "EVENT_PATH",
+    "WORKSPACE", "SHA",         "REF",        "REF_NAME",   "REF_TYPE",     "JOB",               "REPOSITORY_OWNER", "RETENTION_DAYS",
+    "BASE_REF",  "HEAD_REF",    "SERVER_URL", "API_URL",    "WORKFLOW_REF",
+    // Empty here, as their GitHub names are outside an action; an action's steps get
+    // both set to the action's (`scripts.writeEnvCommand`, `docker_action.processEnv`).
+    "ACTION_REPOSITORY", "ACTION_REF",
+};
+
+/// The forge's own name for the variable `name`, which its jobs have with the same value; null
+/// when it has none.
+pub fn forgeCopy(arena: Allocator, forge: job_mod.Forge, name: []const u8) Allocator.Error!?[]const u8 {
+    if (!std.mem.startsWith(u8, name, "GITHUB_")) return null;
+    const part = name["GITHUB_".len..];
+    switch (forge) {
+        .github => return null,
+        .gitea => return if (std.mem.eql(u8, part, "RUN_ID")) "GITEA_RUN_ID" else null,
+        .forgejo => {
+            for (forgejo_copies) |c| if (std.mem.eql(u8, c, part))
+                return try std.fmt.allocPrint(arena, "FORGEJO_{s}", .{part});
+            return null;
+        },
+    }
+}
+
+/// `name` as GitHub has it: `GITEA_<X>` and `FORGEJO_<X>` are `GITHUB_<X>` again (`forgeCopy`), so
+/// what differs between runs under one name does under the other.
+fn githubPart(name: []const u8) ?[]const u8 {
+    for ([_][]const u8{ "GITHUB_", "GITEA_", "FORGEJO_" }) |p|
+        if (std.mem.startsWith(u8, name, p)) return name[p.len..];
+    return null;
+}
+
+/// Whether `script` names the variable `name`, or one of the forges' copies of it.
+fn namesVariable(script: []const u8, name: []const u8) bool {
+    if (std.mem.indexOf(u8, script, name) != null) return true;
+    const part = githubPart(name) orelse return false;
+    for ([_][]const u8{ "GITEA_", "FORGEJO_" }) |p| {
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, script, at, p)) |i| : (at = i + 1)
+            if (std.mem.startsWith(u8, script[i + p.len ..], part)) return true;
+    }
+    return false;
+}
+
 /// What a step that did not name a run-specific value is given instead of one.
 ///
 /// `readsRunSpecific` below is a syntactic test — it looks for the name in the script text — and it
@@ -2075,15 +2128,19 @@ pub const withheld_event = "\"" ++ volatile_sentinel ++ "\"";
 /// (the volatile ones, and the event payload: its variable or its file). Scripts the step runs from
 /// files are not looked into; such a step is given `volatile_sentinel` and `withheld_event` instead.
 pub fn readsRunSpecific(script: []const u8) bool {
-    for (volatile_env) |v| if (std.mem.indexOf(u8, script, v) != null) return true;
-    return std.mem.indexOf(u8, script, "GITHUB_EVENT_PATH") != null or
+    for (volatile_env) |v| if (namesVariable(script, v)) return true;
+    return namesVariable(script, "GITHUB_EVENT_PATH") or
         std.mem.indexOf(u8, script, event_path) != null;
 }
 
 /// Whether `name` is an environment variable whose value differs between jobs, so it is kept out of
-/// exec cache keys.
+/// exec cache keys: a forge's own copy of one (`forgeCopy`) as much as GitHub's.
 pub fn isVolatile(name: []const u8) bool {
-    for (volatile_env) |v| if (std.mem.eql(u8, v, name)) return true;
+    const part = githubPart(name);
+    for (volatile_env) |v| {
+        if (std.mem.eql(u8, v, name)) return true;
+        if (part) |p| if (githubPart(v)) |q| if (std.mem.eql(u8, p, q)) return true;
+    }
     return false;
 }
 
@@ -4138,6 +4195,31 @@ test "a script that names the commit or a ref runs every time; one that does not
     try std.testing.expect(readsRunSpecific("echo ${GITHUB_HEAD_REF}"));
     try std.testing.expect(!readsRunSpecific("go test ./..."));
     try std.testing.expect(isVolatile("GITHUB_SHA") and isVolatile("GITHUB_REF_NAME") and !isVolatile("GITHUB_REPOSITORY"));
+    // Gitea's and Forgejo's own names for them.
+    try std.testing.expect(readsRunSpecific("echo $GITEA_RUN_ID") and readsRunSpecific("echo ${FORGEJO_SHA}"));
+    try std.testing.expect(readsRunSpecific("jq . $FORGEJO_EVENT_PATH") and !readsRunSpecific("echo $FORGEJO_REPOSITORY $GITEA_ACTIONS"));
+    try std.testing.expect(isVolatile("GITEA_RUN_ID") and isVolatile("FORGEJO_REF_NAME"));
+    try std.testing.expect(!isVolatile("FORGEJO_REPOSITORY") and !isVolatile("GITEA_ACTIONS") and !isVolatile("FORGEJO_NAME") and !isVolatile("SHA"));
+}
+
+test "a step summary is masked before it leaves the steps: the job's secrets, and masks steps add" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const steps = [_]job_mod.Step{ testStep("x"), testStep("y") };
+    var job = testJob(&steps);
+    job.secrets = &.{"s3cr3t-value"};
+    // The second step's mask is the first step's to hide too: the summaries go out at the end.
+    var fake: FakeExec = .{ .arena = arena, .answers = &.{
+        .{ .fc = &.{.{ "step_summary", "# s3cr3t-value and later-mask\n" }} },
+        .{ .out = "::add-mask::later-mask\n", .fc = &.{.{ "step_summary", "later-mask, czNjcjN0LXZhbHVl\n" }} },
+    } };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const res = (try runFaked(arena, &tmp, &fake, .{}, job)).res;
+    try std.testing.expect(res.summaries.len >= 2);
+    try std.testing.expectEqualStrings("# *** and ***\n", res.summaries[0]);
+    try std.testing.expectEqualStrings("***, ***\n", res.summaries[1]);
 }
 
 test "a step whose env fails to evaluate fails the job, continue-on-error or not" {

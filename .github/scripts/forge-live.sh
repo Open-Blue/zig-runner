@@ -15,6 +15,8 @@
 #   cache-*    actions/cache v4 and v3 against the runner's cache service: a save, a restore in a
 #              later run by the key and by a restore key's prefix, a miss, and a fork's pull request
 #              (from an organization's fork) whose save a trusted run after it does not restore
+#   replay     the same workflow twice: the second run's unchanged step must come from the step cache
+#              (what it wrote is the first run's), though the forge's variables name another run
 #   burst      three jobs at once for the pool's three runners; on Forgejo 14 and later they must
 #              come in one fetch (`taskCapacity`, the runner's log says so)
 #   oidc       Forgejo 15 and later only: `enable-openid-connect: true`, and an id token requested
@@ -142,7 +144,7 @@ main() {
 		((major >= 14)) && batch=1
 		((major >= 15)) && oidc=1 recover=1
 	fi
-	workflows="actions env services artifacts features cache-save cache-restore cache-pr cache-check burst"
+	workflows="actions env services artifacts features cache-save cache-restore cache-pr cache-check replay burst"
 	((oidc)) && workflows+=" oidc"
 	((recover)) && workflows+=" pick lost"
 	echo "forge-live: $forge $version: several tasks a fetch checked: $batch, OIDC checked: $oidc, a lost answer checked: $recover"
@@ -320,7 +322,10 @@ IN
 		echo "forge-live: $forge $w: ${state:-no result} (wanted $want)"
 		[[ $state == "$want" ]] || failed=1
 	}
-	dispatch() { api -o /dev/null -X POST -d '{"ref":"main"}' "$url/api/v1/repos/zradmin/main/actions/workflows/$1.yml/dispatches"; }
+	dispatch() { # workflow [inputs, as JSON]
+		local inputs=${2:-'{}'}
+		api -o /dev/null -X POST -d "{\"ref\":\"main\",\"inputs\":$inputs}" "$url/api/v1/repos/zradmin/main/actions/workflows/$1.yml/dispatches"
+	}
 	# A fork's pull request: the repository forked into an organization, a commit there, and the
 	# pull request opened from it (by the repository's owner, so no approval is waited for).
 	fork_pr() {
@@ -341,6 +346,8 @@ IN
 	done
 	run_one cache-pr success "$(latest)" fork_pr
 	run_one cache-check success "$(latest)" dispatch cache-check
+	run_one replay success "$(latest)" dispatch replay '{"again":"no"}'
+	run_one replay success "$(latest)" dispatch replay '{"again":"yes"}'
 	run_one burst success "$(latest)" dispatch burst
 	if ((batch)) && ! grep -aqE "the instance sent [23] tasks for [23] runner" "$out/runner.log"; then
 		echo "forge-live: $forge burst: the three jobs did not come in one fetch (taskCapacity)" >&2
