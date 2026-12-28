@@ -15,6 +15,7 @@ const Store = @import("Store.zig");
 const admission = @import("../../admission.zig");
 const zr_net = @import("../../zr_net.zig");
 const disk = @import("../disk.zig");
+const Landing = @import("landing.zig");
 const linux = std.os.linux;
 
 const Allocator = std.mem.Allocator;
@@ -593,16 +594,15 @@ const Unpack = struct {
                 u.why = try std.fmt.allocPrint(arena, "{s}: layer {d} is a {s}, not a tar layer", .{ u.image, n, l.mediaType });
                 return error.UnsupportedLayer;
             }
-            const path = try ahead.wait(i);
-            const f = try cwd.openFile(io, path, .{});
-            defer f.close(io);
             var buf: [64 * 1024]u8 = undefined;
-            var fr = f.reader(io, &buf);
-            layer.apply(u.gpa, io, root, &fr.interface, diff_id, .{ .owners = u.owners }, &u.totals) catch |e| {
+            var tail: Landing.Tail = .init(ahead.landing(i), io, &buf);
+            layer.apply(u.gpa, io, root, &tail.interface, diff_id, .{ .owners = u.owners }, &u.totals) catch |e| {
                 // A cancel is the job's stop, not a bad layer: nothing is said of it. One that came
                 // while the blob was read reaches `layer` as a read that failed.
-                const read_canceled = if (fr.err) |re| re == error.Canceled else false;
-                if (e == error.Canceled or (e == error.ReadFailed and read_canceled)) return error.Canceled;
+                if (e == error.Canceled or tail.canceled) return error.Canceled;
+                // It unpacked what had not been checked yet: a download that failed, or came wrong,
+                // is what is said, not what became of its bytes.
+                if (e != error.FsFailed) try ahead.wait(i);
                 if (e == error.FsFailed) if (layer.lastNoRoom()) |room| {
                     u.why = try std.fmt.allocPrint(arena, "{s}: no room in the store to unpack layer {d} ({s}): {s}", .{
                         u.image, n, l.digest, disk.noRoom(arena, u.store.root, room),
@@ -618,15 +618,16 @@ const Unpack = struct {
                 return e;
             };
         }
+        // Every blob whole, its digest right, and in the store: until then the rootfs has no name.
+        for (0..layers.len) |i| try ahead.wait(i);
         try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}/config.json", .{dir}), .data = raw });
         try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}/manifest.json", .{dir}), .data = u.manifest });
     }
 };
 
-/// The layers' blobs fetched while the earlier ones unpack, `fetchers` at a time, in order. A
-/// blob goes into the store (renamed into place once it is whole and on disk) as it did when each
-/// was fetched just before its turn; what changes is that the wait for the registry overlaps the
-/// unpacking, which on a real network was most of a pull.
+/// The layers' blobs fetched while they and the earlier ones unpack, `fetchers` at a time, in
+/// order: each is read as it arrives (`landing`). A blob goes into the store (renamed into place
+/// once it is whole and on disk), and `wait` says whether it did.
 const Prefetch = struct {
     u: *Unpack,
     layers: []const Descriptor,
@@ -646,6 +647,7 @@ const Prefetch = struct {
 
     const Slot = struct {
         done: std.Io.Event = .unset,
+        landing: Landing = .{},
         path: []const u8,
         /// Bytes fetched (0 when the store had the blob).
         bytes: u64 = 0,
@@ -677,22 +679,31 @@ const Prefetch = struct {
     fn stop(p: *Prefetch, io: std.Io) void {
         p.next.store(p.slots.len, .monotonic);
         p.group.cancel(io);
-        for (p.slots) |s| if (s.why.len > 0) p.u.gpa.free(s.why);
+        for (p.slots) |*s| {
+            s.landing.close(io);
+            if (s.why.len > 0) p.u.gpa.free(s.why);
+        }
     }
 
-    /// Layer `i`'s blob in the store, once it is there.
-    fn wait(p: *Prefetch, i: usize) ![]const u8 {
+    /// Layer `i`'s blob, to be read as it arrives.
+    fn landing(p: *Prefetch, i: usize) *Landing {
         const s = &p.slots[i];
-        if (p.running == 0) {
+        if (p.running == 0 and !s.done.isSet()) {
             var client = p.u.client.*;
             p.fetch(&client, p.u.arena, i);
-        } else s.done.waitUncancelable(p.u.io);
+        }
+        return &s.landing;
+    }
+
+    /// Returns once layer `i`'s blob is in the store, or with why it is not.
+    fn wait(p: *Prefetch, i: usize) !void {
+        const s = &p.slots[i];
+        try s.done.wait(p.u.io);
         p.u.bytes += s.bytes;
         if (s.err) |e| {
             if (s.why.len > 0) p.u.client.why = try p.u.arena.dupe(u8, s.why);
             return e;
         }
-        return s.path;
     }
 
     /// A fetch task: layers taken in turn until there are none, with a client and a memory of its
@@ -715,8 +726,10 @@ const Prefetch = struct {
     fn fetch(p: *Prefetch, client: *registry.Client, arena: Allocator, i: usize) void {
         const s = &p.slots[i];
         defer s.done.set(p.u.io);
+        // A reader waits for no more: `blob` has said so of one that came whole.
+        defer s.landing.finish(p.u.io, false);
         if (!layerType(p.layers[i].mediaType)) return;
-        s.bytes = p.blob(client, arena, p.layers[i], s.path) catch |e| {
+        s.bytes = p.blob(client, arena, p.layers[i], s) catch |e| {
             s.err = e;
             if (client.why.len > 0) s.why = p.u.gpa.dupe(u8, client.why) catch "";
             return;
@@ -724,26 +737,33 @@ const Prefetch = struct {
     }
 
     /// The layer's blob in the store, fetched when it is not there yet: the bytes fetched.
-    fn blob(p: *Prefetch, c: *registry.Client, arena: Allocator, l: Descriptor, path: []const u8) !u64 {
+    fn blob(p: *Prefetch, c: *registry.Client, arena: Allocator, l: Descriptor, s: *Slot) !u64 {
         const io = p.u.io;
         const cwd = std.Io.Dir.cwd();
-        if (cwd.access(io, path, .{})) |_| {
+        if (cwd.openFile(io, s.path, .{})) |f| {
             // Its last use, which an eviction goes by, on the file's own mtime.
-            _ = linux.utimensat(linux.AT.FDCWD, try arena.dupeSentinel(u8, path, 0), null, 0);
+            _ = linux.utimensat(f.handle, null, null, 0);
+            const size = f.length(io) catch |e| {
+                f.close(io);
+                return e;
+            };
+            s.landing.begin(io, f, size);
+            s.landing.finish(io, true);
             return 0;
-        } else |e| if (e == error.Canceled) return e;
+        } else |e| if (e != error.FileNotFound) return e;
         const tmp = try p.u.store.blobTemp(arena, io, l.digest);
-        const f = try cwd.createFile(io, tmp, .{ .exclusive = true });
+        const f = try cwd.createFile(io, tmp, .{ .exclusive = true, .read = true });
+        s.landing.begin(io, f, 0);
         {
-            defer f.close(io);
             errdefer cwd.deleteFile(io, tmp) catch {};
-            try c.blob(l.digest, l.size, f);
+            try c.blob(l.digest, l.size, f, &s.landing);
+            s.landing.finish(io, true);
             // On disk before its name is: a blob is trusted by its path, and an unpacked one is
             // not fetched again. A filesystem that delays allocation says it has no room here.
             const synced = linux.errno(linux.fsync(f.handle));
             if (synced != .SUCCESS) return disk.roomError(synced) orelse error.Sync;
         }
-        try cwd.rename(tmp, cwd, path, io);
+        try cwd.rename(tmp, cwd, s.path, io);
         return l.size;
     }
 };
