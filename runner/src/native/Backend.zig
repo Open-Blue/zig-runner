@@ -12968,6 +12968,51 @@ test "native step cache: two jobs with one key at once run it once; the other re
     try std.testing.expectEqual(@as(usize, 1), notes);
 }
 
+test "native step cache: a cancel ends a step's wait for the key another job runs" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a.allocator());
+    const s: Store = .{ .root = root };
+    try Store.prepare(a.allocator(), io, root, .{ .check_parents = false });
+    const key: Store.Key = @splat(7);
+    var never: std.atomic.Value(bool) = .init(false);
+    const other = try s.lockKey(a.allocator(), io, key, &never);
+    defer other.close(io);
+
+    var b: Backend = undefined;
+    // The waiter's own arena: it allocates while this thread does not.
+    var wa: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer wa.deinit();
+    b.arena = wa.allocator();
+    b.io = io;
+    b.store = s;
+    b.pending = null;
+    b.timings = .{};
+    b.gate = null;
+    b.test_exec = null;
+    b.running = .{};
+    b.waiting = .init(false);
+    b.stop_wait = .init(false);
+    // With nothing to stop, a cancel's stage says so, and the watch asks again.
+    try std.testing.expectEqual(job_steps.Control.Warned.nothing, warn(&b, .INT));
+    var waiter = try io.concurrent(claimKey, .{ &b, key, "step 1" });
+    defer if (waiter.cancel(io)) |c| c.release(io) else |_| {};
+    for (0..600) |_| {
+        if (b.waiting.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(50), .awake);
+    } else return error.TestUnexpectedResult;
+    // The lock is still the other's: the wait ends by the cancel alone.
+    try std.testing.expectEqual(job_steps.Control.Warned.ended, warn(&b, .INT));
+    for (0..600) |_| {
+        if (!b.waiting.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(50), .awake);
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectError(error.Stopped, waiter.await(io));
+}
+
 /// The files in `shared` whose names start with `prefix`: one for each run of a step that makes one.
 fn madeBy(io: std.Io, shared: []const u8, prefix: []const u8) usize {
     var dir = std.Io.Dir.cwd().openDir(io, shared, .{ .iterate = true }) catch return 0;
