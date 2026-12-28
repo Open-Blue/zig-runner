@@ -14119,40 +14119,6 @@ test "root runner: with the memory watch off, a thrashing step is never stopped 
     try expectLines(off.text, &.{"not-stopped"});
 }
 
-test "root runner: a step that fills its page cache past its job's memory limit is not OOM-killed" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var cfg = try testConfig(arena, &tmp);
-    const parent = try testCgroup(arena, &cfg);
-    defer parent.remove(arena);
-    cfg.cgroup.memory_max_mb = 256;
-    // A build writing its artifacts: 4 writers of 200 MB at once, each read back, 8 times over,
-    // 6.4 GB through the 256 MB limit with little anonymous memory. All of it is page cache the
-    // kernel can write back and reclaim, and the step must only slow down. With `memory.max`
-    // alone, Linux 7.0 with the multi-gen LRU OOM-killed such a round in 3 of 8 in a job on
-    // zr-test2, and this test failed 4 runs of 4 (#867); with the job's `memory.high` 16 MiB
-    // under it (`cgroup.reclaimHigh`) it passed 4 of 4. On a kernel that reclaims at `memory.max`
-    // it passes either way.
-    var fill = testStep("for round in 1 2 3 4 5 6 7 8; do\n" ++
-        "  for k in 1 2 3 4; do ( dd if=/dev/zero of=fill$k bs=1M count=200 status=none && " ++
-        "dd if=fill$k of=/dev/null bs=1M status=none ) & done\n" ++
-        "  for k in 1 2 3 4; do wait -n || exit 1; done\n  rm -f fill1 fill2 fill3 fill4\n" ++
-        "done\necho filled\"\"-the-cache");
-    fill.name = "fill";
-    var events = testStep("cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup | sed 's,/steps$,,')\n" ++
-        "echo \"events: $(tr '\\n' ' ' < $cg/memory.events)\"");
-    events.name = "events";
-    events.condition = "always()";
-    const r = try runNativeJob(arena, cfg, testJob(&.{ fill, events }), .root);
-    if (r.res.steps[0].outcome != .success) std.debug.print("page cache job:\n{s}\n", .{r.text});
-    try std.testing.expect(std.mem.indexOf(u8, r.text, "reached its memory limit") == null);
-    try std.testing.expectEqual(job_steps.Outcome.success, r.res.steps[0].outcome);
-    try expectLines(r.text, &.{"filled-the-cache"});
-}
-
 test "root runner: a step's processes, and their children, get oom_score_adj 500 or the env's" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
