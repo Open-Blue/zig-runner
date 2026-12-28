@@ -30,7 +30,9 @@ race_filters=(
 # through it: zig-test.sh) and only the tests race_filters names, each module with FLAG...; sets
 # race_test to the test binary and exports ZIG_RUNNER_TEST_EXE, and ZIG_TEST_CANCEL_SWEEP=one: the
 # cancel-point sweep (a `cancel` test) cancels at one phase picked each run, not at all of them,
-# which under load takes most of a stress round's time limit.
+# which under load takes most of a stress round's time limit. The memory gate's random jobs
+# (`whatever jobs come`, the same ones every run) are fewer with it too: they took up to two thirds
+# of a round.
 race_build() {
 	local scratch=$1 f
 	shift

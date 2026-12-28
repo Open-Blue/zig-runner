@@ -4116,7 +4116,10 @@ const Simulation = struct {
 };
 
 test "whatever jobs come, none waits for ever and together they stay in the jobs' total" {
-    const seeds: u64 = if (@import("testing/alloc_failures.zig").full()) 5000 else 250;
+    // One thread, fixed seeds and a made-up time: the same jobs every run, however busy the machine.
+    // So the stress rounds, which run this again and again (zig-race-tests.sh), take a few of them.
+    const rounds = if (std.testing.environ.getPosix("ZIG_TEST_CANCEL_SWEEP")) |v| std.mem.eql(u8, v, "one") else false;
+    const seeds: u64 = if (@import("testing/alloc_failures.zig").full()) 5000 else if (rounds) 10 else 250;
     for (0..seeds) |seed| {
         var prng: std.Random.DefaultPrng = .init(seed);
         var sim: Simulation = .{ .f = .{ .tmp = std.testing.tmpDir(.{}) } };
