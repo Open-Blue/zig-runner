@@ -224,6 +224,10 @@ pub const Admission = struct {
     /// A job was held that would have its room without the pool's pre-warm (`heldByWarm`), since
     /// the pre-warm under way started: it is to stop (`Gate.jobsNeed`).
     warm_in_way: bool = false,
+    /// Until when (awake clock, ms) the cluster's coordinator asks this machine to take no new job
+    /// (`drainUntil`, `cluster.zig`): it passes by itself, so a coordinator that is gone holds
+    /// nothing.
+    drain_until_ms: i64 = std.math.minInt(i64),
 
     /// Where the jobs' shared total is read (`totalRoomMb`), and the total the runner writes on that
     /// parent, which counts until it is there (the parent is made at the first job).
@@ -342,6 +346,54 @@ pub const Admission = struct {
     pub fn init(io: std.Io, limits: Limits, slots: []Slot) Admission {
         @memset(slots, .{});
         return .{ .io = io, .limits = limits, .slots = slots };
+    }
+
+    /// Takes no new job until `until_ms` (awake clock), or takes them again from now on when that is
+    /// past. What runs, waits at the gate or was admitted goes on.
+    pub fn drainUntil(a: *Admission, until_ms: i64) void {
+        a.mu.lockUncancelable(a.io);
+        defer a.mu.unlock(a.io);
+        const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
+        const was = a.drained(now_ms);
+        a.drain_until_ms = until_ms;
+        if (was != a.drained(now_ms)) a.changed();
+    }
+
+    fn drained(a: *const Admission, now_ms: i64) bool {
+        return now_ms < a.drain_until_ms;
+    }
+
+    /// The jobs here (running, waiting at the gate, or about to start), and how many more there is
+    /// room for: what a machine tells the cluster's coordinator.
+    pub const Load = struct { jobs: u32, room: u32 };
+
+    /// The room is what `roomFor` counts, with every runner that has no job free: one polling
+    /// holds none of it, and a drain is not looked at, since the coordinator that asked for it
+    /// counts on the room to end it.
+    pub fn load(a: *Admission) Load {
+        a.mu.lockUncancelable(a.io);
+        defer a.mu.unlock(a.io);
+        const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
+        const signal = a.signals(now_ms);
+        var jobs = std.math.lossyCast(u32, a.pendingCount());
+        for (a.slots) |s| jobs += @intFromBool(!s.warm and (s.waiting or s.running()));
+        // The last slot is the pre-warm's.
+        const free = std.math.lossyCast(u32, a.slots.len) -| 1 -| jobs;
+        const n = a.fits(signal, a.withHead(a.reserved(now_ms, 0, false), null, now_ms), free);
+        const alone = jobs == 0 and a.peers.jobs == 0 and free > 0;
+        return .{ .jobs = jobs, .room = if (alone) @max(n, 1) else n };
+    }
+
+    /// How many jobs of a name not known, up to `most`, fit beside `base`.
+    fn fits(a: *const Admission, signal: Signals, base: Reservation, most: u32) u32 {
+        var n: u32 = 0;
+        while (n < most) : (n += 1) {
+            var r = base;
+            r.jobs += n + 1;
+            r.mb += @as(u64, n + 1) * a.unknown();
+            if (decide(a.limits, signal, r, false) != null) break;
+        }
+        return n;
     }
 
     /// The count of events that may have lowered a reservation: a held runner looks again when
@@ -816,6 +868,7 @@ pub const Admission = struct {
         a.mu.lockUncancelable(a.io);
         defer a.mu.unlock(a.io);
         const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
+        if (a.drained(now_ms)) return .{ .held = .drained };
         const signal = a.signals(now_ms);
         const full_est = a.startEstimate(o.key);
         const est: u32 = if (o.trusted) full_est else @min(Learned.min_mb, full_est);
@@ -874,17 +927,12 @@ pub const Admission = struct {
         a.mu.lockUncancelable(a.io);
         defer a.mu.unlock(a.io);
         const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
+        if (a.drained(now_ms)) return 0;
         const signal = a.signals(now_ms);
         var started: u32 = 0;
         for (a.slots) |s| started += @intFromBool(s.running());
         const base = a.withHead(a.reserved(now_ms, a.polling + (out -| started), false), null, now_ms);
-        var n: u32 = 0;
-        while (n < most) : (n += 1) {
-            var r = base;
-            r.jobs += n + 1;
-            r.mb += @as(u64, n + 1) * a.unknown();
-            if (decide(a.limits, signal, r, false) != null) break;
-        }
+        const n = a.fits(signal, base, most);
         if (n > 0 or out > 0 or a.peers.jobs > 0 or a.pendingCount() > 0) return n;
         for (a.slots) |s| if (!s.warm and (s.waiting or s.running())) return n;
         return 1;
@@ -1444,6 +1492,13 @@ pub const Gate = struct {
         a.mu.lockUncancelable(a.io);
         defer a.mu.unlock(a.io);
         const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
+        // Before the room: a machine with nothing running would be let through without any.
+        if (!g.warm and a.drained(now_ms)) {
+            g.forced = null;
+            if (g.claimed) a.polling -= 1;
+            g.claimed = false;
+            return .drained;
+        }
         const signal = a.signals(now_ms);
         // A runner asks beside every runner polling; the warm asks for itself alone.
         const asking = if (g.warm) 1 else a.polling + @intFromBool(!g.claimed);
@@ -2397,6 +2452,8 @@ pub const Hold = union(enum) {
     swap: struct { now: u64, limit: u32 },
     /// A job was killed for memory a moment ago and others still run (`Admission.cooldownHold`).
     cooldown: struct { left_ms: u64 },
+    /// The cluster's coordinator asks this machine to take no new job (`Admission.drainUntil`).
+    drained,
 
     pub fn format(h: Hold, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (h) {
@@ -2428,6 +2485,8 @@ pub const Hold = union(enum) {
                 s.now,
                 s.limit,
             }),
+            .drained => try w.writeAll("the cluster's coordinator packs jobs onto other machines " ++
+                "(RUNNER_CLUSTER_COORDINATOR)"),
         }
     }
 };
@@ -6626,4 +6685,64 @@ test "a cancel that comes while the gate reads its files is still there for its 
     var f = try std.testing.io.concurrent(T.task, .{ &x.warm, &kept });
     f.cancel(std.testing.io);
     try std.testing.expectEqual([4]bool{ true, true, true, true }, kept);
+}
+
+test "a drained machine takes no new job by any path, runs what it has, and is let go by time alone" {
+    const io = std.testing.io;
+    var slots: [3]Admission.Slot = undefined;
+    var pending: [2]Admission.Pending = @splat(.{});
+    var pool: Admission = .init(io, .{ .native_per_job_mb = 1024 }, &slots);
+    pool.pending = &pending;
+    pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
+    var gates: [2]Gate = .{ .{ .pool = &pool, .slot = 0 }, .{ .pool = &pool, .slot = 1 } };
+    try std.testing.expect(gates[0].check() == null);
+    try std.testing.expect(gates[1].check() == null);
+    const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+    var seen = pool.changes();
+    pool.drainUntil(now_ms + std.time.ms_per_hour);
+    try std.testing.expect(pool.changes() != seen);
+    // The one polling gives its place back at its next look; the other was handed a job before it.
+    try std.testing.expect(gates[0].check().? == .drained);
+    try std.testing.expect(gates[0].check().? == .drained);
+    gates[1].leave(true);
+    try std.testing.expectEqual(@as(u32, 0), pool.polling);
+    gates[1].assigned(1);
+    try std.testing.expect(gates[1].start() != .wait);
+    try std.testing.expectEqual(@as(u32, 0), pool.roomFor(2, 0));
+    try std.testing.expect(pool.offer(.{ .request_id = 7, .key = 1 }).held == .drained);
+    // The coordinator is told the room there is without the drain, which it counts on to end it.
+    try std.testing.expectEqual(Admission.Load{ .jobs = 1, .room = 1 }, pool.load());
+    // Told the same again: no runner is woken for it.
+    seen = pool.changes();
+    pool.drainUntil(now_ms + 2 * std.time.ms_per_hour);
+    try std.testing.expectEqual(seen, pool.changes());
+    // Its time has come: nobody has to say so.
+    pool.drain_until_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+    try std.testing.expect(gates[0].check() == null);
+    try std.testing.expect(pool.offer(.{ .request_id = 7, .key = 1 }) == .admitted);
+}
+
+test "a machine's load: runners polling take none of its room, and one with nothing to do has some" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    // 1536 MB kept free and room for two jobs of 1024 MB.
+    try tmp.dir.writeFile(io, .{ .sub_path = "meminfo", .data = "MemAvailable: 3700000 kB\n" });
+    var slots: [5]Admission.Slot = undefined;
+    var pool: Admission = .init(io, .{ .native_per_job_mb = 1024 }, &slots);
+    pool.paths = .{
+        .meminfo = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/meminfo", .{&tmp.sub_path}),
+        .pressure = "/nonexistent",
+    };
+    var gates: [2]Gate = .{ .{ .pool = &pool, .slot = 0 }, .{ .pool = &pool, .slot = 1 } };
+    for (&gates) |*g| try std.testing.expect(g.check() == null);
+    try std.testing.expectEqual(Admission.Load{ .jobs = 0, .room = 2 }, pool.load());
+    gates[0].leave(true);
+    try std.testing.expectEqual(Admission.Load{ .jobs = 1, .room = 1 }, pool.load());
+    try tmp.dir.writeFile(io, .{ .sub_path = "meminfo", .data = "MemAvailable: 1700000 kB\n" });
+    try std.testing.expectEqual(Admission.Load{ .jobs = 1, .room = 0 }, pool.load());
+    // Nothing runs: a job would run alone, whatever its size.
+    _ = gates[0].ended();
+    try std.testing.expectEqual(Admission.Load{ .jobs = 0, .room = 1 }, pool.load());
 }

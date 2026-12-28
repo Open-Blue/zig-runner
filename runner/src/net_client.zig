@@ -228,7 +228,8 @@ pub const Options = struct {
     read_idle: ?Io.Duration = null,
     /// Null for none (a long poll, a request that lasts as long as something else does).
     deadline: ?Io.Duration = http.request_deadline,
-    /// Whether the call writes its `request:` line (off for a request to this machine).
+    /// Whether the call writes its `request:` line (off for a request to this machine, or one made
+    /// every few seconds). With `why`, off is also no warning when it fails: the caller says it.
     log: bool = true,
     /// Which attempt this is, for the line's `retry`.
     retry: u32 = 0,
@@ -483,8 +484,10 @@ const Live = struct {
             const m = try arena.alloc(u8, info_.message_len);
             const n = @min(zr_net_call_copy(l.call, 2, m.ptr, m.len), m.len);
             var url_buf: [300]u8 = undefined;
-            // A cancel is the caller's, not the request's failure: no warning for it.
-            if (errorOf(info_.@"error") != error.Canceled)
+            // A cancel is the caller's, not the request's failure: no warning for it. Nor for a
+            // request made every few seconds with no line of its own, whose caller has the message.
+            const quiet = !probe.opts.log and probe.opts.why != null;
+            if (errorOf(info_.@"error") != error.Canceled and !quiet)
                 logfmt.warn("net_request_failed", "method={f} url={f} err={t} detail={f}", .{
                     logfmt.q(method), logfmt.q(request_log.urlForLog(&url_buf, url)), errorOf(info_.@"error"), logfmt.q(m[0..n]),
                 });

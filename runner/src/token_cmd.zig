@@ -179,7 +179,7 @@ fn parseToken(arena: Allocator, body: []const u8) error{ BadResponse, OutOfMemor
 
 /// The path under `/api/v1/` of `scope`'s runners: `user`, `admin`, `orgs/<name>` or
 /// `repos/<owner>/<name>`.
-fn scopePath(arena: Allocator, scope: []const u8) Allocator.Error![]const u8 {
+pub fn scopePath(arena: Allocator, scope: []const u8) Allocator.Error![]const u8 {
     if (std.mem.eql(u8, scope, "user") or std.mem.eql(u8, scope, "admin")) return scope;
     if (std.mem.startsWith(u8, scope, "org:")) return std.fmt.allocPrint(arena, "orgs/{s}", .{scope["org:".len..]});
     return std.fmt.allocPrint(arena, "repos/{s}", .{scope["repo:".len..]});

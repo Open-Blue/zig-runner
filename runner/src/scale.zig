@@ -35,17 +35,28 @@
 //! the file is gone (`kind=scale_resumed`). A command already running when the file comes is not
 //! stopped.
 //!
+//! With `SCALE_LISTEN` the scaler also hears from the machines (`cluster.zig`): it then runs the
+//! command of one machine at a time, and only for a job that none awake has room for (`wake`), and
+//! several machines may have the same labels. A rule whose name has no key in
+//! `SCALE_CLUSTER_KEYS_FILE` is as it is without.
+//!
+//! The queue may also be a Gitea's or a Forgejo's (`SCALE_PLATFORM`), one call a poll.
+//!
 //! A stop (SIGTERM, SIGINT) ends the commands still running before the scaler exits: their process
 //! groups get SIGTERM, and SIGKILL `Shell.grace_ms` later. SIGTERM first because a `sudo` can relay
 //! it to the command it runs as root, where a SIGKILL ends the `sudo` alone and leaves its command
 //! running.
 const std = @import("std");
-const Config = @import("config.zig").Config;
+const config = @import("config.zig");
+const Config = config.Config;
+const cluster = @import("cluster.zig");
+const gitea = @import("gitea/client.zig");
 const jitconfig = @import("github/jitconfig.zig");
 const loop = @import("loop.zig");
 const logfmt = @import("logfmt.zig");
 
 const Allocator = std.mem.Allocator;
+const matches = cluster.matches;
 
 /// The scaler's settings, from the environment.
 pub const Settings = struct {
@@ -53,8 +64,13 @@ pub const Settings = struct {
     api: []const u8 = "https://api.github.com",
     /// A token that can read the repository's Actions: a fine-grained one with "Actions: read".
     token: []const u8,
-    owner: []const u8,
-    repo: []const u8,
+    owner: []const u8 = "",
+    repo: []const u8 = "",
+    /// Whose queue it is; with `gitea` or `forgejo`, the instance's address and the scope whose jobs
+    /// `token` lists there (`Config.validForgejoJobPick`), in place of `owner` and `repo`.
+    platform: config.Platform = .github,
+    forge_url: []const u8 = "",
+    forge_scope: []const u8 = "",
     rules_file: []const u8,
     /// Between two polls.
     interval_ms: i64 = 30 * std.time.ms_per_s,
@@ -68,6 +84,10 @@ pub const Settings = struct {
     /// Where a file named after a rule's name pauses it, and a file `all` every rule. Only root and
     /// the scaler's user can write there (the unit's `RuntimeDirectory=`).
     pause_dir: []const u8 = "/run/zig-runner-scale",
+    /// Where it hears from the machines (`cluster.zig`), and the file of their keys: both or
+    /// neither.
+    listen: ?std.Io.net.IpAddress = null,
+    keys_file: []const u8 = "",
 
     pub const Error = error{
         MissingGhToken,
@@ -77,31 +97,49 @@ pub const Settings = struct {
         MissingRulesFile,
         InvalidNumber,
         IntervalTooShort,
+        InvalidPlatform,
+        InvalidForge,
+        MissingForgeToken,
+        ListenWithoutKeys,
+        InvalidListen,
     };
 
     /// `GH_TOKEN`, `GH_SCOPE` (owner/repo), `SCALE_RULES_FILE`, and optionally `SCALE_INTERVAL`,
-    /// `SCALE_COOLDOWN` and `SCALE_COMMAND_TIMEOUT` (durations: `30s`, `5m`, `1h`, or seconds) and
-    /// `SCALE_PAUSE_DIR`. Values are borrowed from `environ`.
+    /// `SCALE_COOLDOWN` and `SCALE_COMMAND_TIMEOUT` (durations: `30s`, `5m`, `1h`, or seconds),
+    /// `SCALE_PAUSE_DIR`, and `SCALE_LISTEN` with `SCALE_CLUSTER_KEYS_FILE`. With `SCALE_PLATFORM`
+    /// `gitea` or `forgejo`, `SCALE_GITEA_URL`, `SCALE_GITEA_API_TOKEN` and `SCALE_GITEA_SCOPE` in
+    /// place of the first two. Values are borrowed from `environ`.
     pub fn load(environ: *const std.process.Environ.Map) Error!Settings {
-        const token = nonEmpty(environ.get("GH_TOKEN")) orelse return error.MissingGhToken;
-        const scope_text = nonEmpty(environ.get("GH_SCOPE")) orelse return error.MissingGhScope;
-        const scope = @import("config.zig").Scope.parse(scope_text) catch return error.InvalidScope;
-        const repo = switch (scope) {
-            .repo => |r| r,
-            // GitHub has no list of an organization's queued runs: every repository's would be
-            // asked, each poll.
-            .org => return error.OrgScope,
-        };
-        var s: Settings = .{
-            .token = token,
-            .owner = repo.owner,
-            .repo = repo.name,
-            .rules_file = nonEmpty(environ.get("SCALE_RULES_FILE")) orelse return error.MissingRulesFile,
-        };
+        var s: Settings = .{ .token = "", .rules_file = "" };
+        if (nonEmpty(environ.get("SCALE_PLATFORM"))) |v|
+            s.platform = std.meta.stringToEnum(config.Platform, v) orelse return error.InvalidPlatform;
+        if (s.platform == .github) {
+            s.token = nonEmpty(environ.get("GH_TOKEN")) orelse return error.MissingGhToken;
+            const scope_text = nonEmpty(environ.get("GH_SCOPE")) orelse return error.MissingGhScope;
+            const scope = config.Scope.parse(scope_text) catch return error.InvalidScope;
+            const repo = switch (scope) {
+                .repo => |r| r,
+                // GitHub has no list of an organization's queued runs: every repository's would be
+                // asked, each poll.
+                .org => return error.OrgScope,
+            };
+            s.owner = repo.owner;
+            s.repo = repo.name;
+        } else {
+            s.forge_url = environ.get("SCALE_GITEA_URL") orelse "";
+            s.forge_scope = environ.get("SCALE_GITEA_SCOPE") orelse "";
+            if (!Config.validGiteaUrl(s.forge_url) or !Config.validForgejoJobPick(s.forge_scope)) return error.InvalidForge;
+            s.token = nonEmpty(environ.get("SCALE_GITEA_API_TOKEN")) orelse return error.MissingForgeToken;
+        }
+        s.rules_file = nonEmpty(environ.get("SCALE_RULES_FILE")) orelse return error.MissingRulesFile;
         if (environ.get("SCALE_INTERVAL")) |v| s.interval_ms = try ms(v);
         if (environ.get("SCALE_COOLDOWN")) |v| s.cooldown_ms = try ms(v);
         if (environ.get("SCALE_COMMAND_TIMEOUT")) |v| s.command_timeout_ms = try ms(v);
         if (nonEmpty(environ.get("SCALE_PAUSE_DIR"))) |v| s.pause_dir = v;
+        const listen_text = nonEmpty(environ.get("SCALE_LISTEN"));
+        s.keys_file = nonEmpty(environ.get("SCALE_CLUSTER_KEYS_FILE")) orelse "";
+        if ((listen_text == null) != (s.keys_file.len == 0)) return error.ListenWithoutKeys;
+        if (listen_text) |v| s.listen = cluster.listenAddress(v) orelse return error.InvalidListen;
         // Twice a minute is GitHub's budget for a token's 5000 requests an hour with a few runs a
         // poll; faster spends it on nothing a machine's 30 s boot would notice.
         if (s.interval_ms < 5 * std.time.ms_per_s or s.command_timeout_ms == 0) return error.IntervalTooShort;
@@ -130,6 +168,16 @@ pub const Settings = struct {
             error.InvalidNumber => "SCALE_INTERVAL, SCALE_COOLDOWN and SCALE_COMMAND_TIMEOUT are " ++
                 "durations up to a day: 30s, 5m, 1h, or a number of seconds.",
             error.IntervalTooShort => "SCALE_INTERVAL is at least 5s, and SCALE_COMMAND_TIMEOUT above 0.",
+            error.InvalidPlatform => "SCALE_PLATFORM is github (the default), gitea or forgejo.",
+            error.InvalidForge => "SCALE_PLATFORM=gitea or forgejo needs SCALE_GITEA_URL, the " ++
+                "instance's address (https://gitea.example.com), and SCALE_GITEA_SCOPE, whose jobs " ++
+                "to watch: repo:<owner>/<name>, org:<name>, user or admin.",
+            error.MissingForgeToken => "SCALE_GITEA_API_TOKEN is not set: an access token of the " ++
+                "instance that may read SCALE_GITEA_SCOPE's jobs.",
+            error.ListenWithoutKeys => "SCALE_LISTEN and SCALE_CLUSTER_KEYS_FILE go together: the " ++
+                "address the machines reach this one at, and the file of their keys, `name key` a line.",
+            error.InvalidListen => "SCALE_LISTEN is an address of this machine and a port " ++
+                "(192.0.2.7:8590): not a name, and not 0.0.0.0, which is every network it is on.",
         };
     }
 };
@@ -174,8 +222,10 @@ fn badName(name: []const u8) ?[]const u8 {
 const RuleError = struct { line: usize = 0, why: []const u8 = "" };
 
 /// The rules in `text` (see the file's comment), or `error.InvalidRules` with the first fault in
-/// `why`: a scaler that would silently drop a rule would leave its machine off.
-fn parseRules(arena: Allocator, text: []const u8, why: *RuleError) error{ InvalidRules, OutOfMemory }!Rules {
+/// `why`: a scaler that would silently drop a rule would leave its machine off. Two rules may have
+/// the same labels when both are machines of the cluster (`machines`): one of them is started at a
+/// time.
+fn parseRules(arena: Allocator, text: []const u8, machines: []const cluster.Named, why: *RuleError) error{ InvalidRules, OutOfMemory }!Rules {
     var rules: std.ArrayList(Rule) = .empty;
     var commands: std.ArrayList([]const u8) = .empty;
     var names: std.ArrayList(?[]const u8) = .empty;
@@ -212,7 +262,9 @@ fn parseRules(arena: Allocator, text: []const u8, why: *RuleError) error{ Invali
                 for (labels.items) |seen| if (std.mem.eql(u8, seen, lower)) break :fault "a label twice";
                 try labels.append(arena, lower);
             }
-            for (rules.items) |r| if (sameSet(r.labels, labels.items)) {
+            for (rules.items) |r| if (sameSet(r.labels, labels.items) and
+                !(named(machines, r.name) and named(machines, name)))
+            {
                 break :fault try std.fmt.allocPrint(arena, "the same labels as line {d}", .{r.line});
             };
             const index = for (commands.items, 0..) |c, i| {
@@ -243,6 +295,11 @@ fn parseRules(arena: Allocator, text: []const u8, why: *RuleError) error{ Invali
     return .{ .rules = rules.items, .commands = commands.items, .names = names.items };
 }
 
+fn named(machines: []const cluster.Named, name: ?[]const u8) bool {
+    for (machines) |m| if (std.mem.eql(u8, m.name, name orelse return false)) return true;
+    return false;
+}
+
 fn sameName(a: ?[]const u8, b: ?[]const u8) bool {
     if (a == null or b == null) return a == null and b == null;
     return std.mem.eql(u8, a.?, b.?);
@@ -253,17 +310,6 @@ fn sameSet(a: []const []const u8, b: []const []const u8) bool {
     for (a) |x| {
         for (b) |y| {
             if (std.mem.eql(u8, x, y)) break;
-        } else return false;
-    }
-    return true;
-}
-
-/// Whether a job asking for `job_labels` (its `runs-on`) is one for `rule_labels`'s machine: it
-/// asks for every one of them, and perhaps more. Without regard to case, as GitHub matches labels.
-pub fn matches(rule_labels: []const []const u8, job_labels: []const []const u8) bool {
-    for (rule_labels) |want| {
-        for (job_labels) |have| {
-            if (std.ascii.eqlIgnoreCase(want, have)) break;
         } else return false;
     }
     return true;
@@ -336,6 +382,49 @@ fn queuedJobs(
     return .{ .jobs = jobs.items, .calls = calls };
 }
 
+/// The jobs waiting on a Gitea or a Forgejo: one call. The most a Gitea lists at once is 50, enough
+/// to know which machines to start.
+fn forgeJobs(arena: Allocator, io: std.Io, s: *const Settings, failure: *gitea.Failure) !Queue {
+    const client: gitea.Client = .{
+        .flavor = if (s.platform == .gitea) .gitea else .forgejo,
+        .url = s.forge_url,
+    };
+    const Wire = struct {
+        id: u64,
+        run_id: u64 = 0,
+        name: ?[]const u8 = null,
+        status: []const u8 = "",
+        /// The labels it asks for: Forgejo's name of them, and Gitea's.
+        runs_on: ?[]const []const u8 = null,
+        labels: ?[]const []const u8 = null,
+    };
+    const scope = try @import("token_cmd.zig").scopePath(arena, s.forge_scope);
+    const list: []const Wire = if (s.platform == .gitea) list: {
+        const path = try std.fmt.allocPrint(arena, "{s}/actions/jobs?status=queued&limit=50", .{scope});
+        const body = try client.rest(arena, io, path, s.token, failure);
+        const List = struct { jobs: ?[]const Wire = null };
+        const parsed = std.json.parseFromSliceLeaky(List, arena, body, .{ .ignore_unknown_fields = true }) catch
+            return error.BadResponse;
+        break :list parsed.jobs orelse &.{};
+    } else list: {
+        // Without `labels`, every job waiting or running. None at all is `null`, Go's nil slice.
+        const path = try std.fmt.allocPrint(arena, "{s}/actions/runners/jobs", .{scope});
+        const body = try client.rest(arena, io, path, s.token, failure);
+        const parsed = std.json.parseFromSliceLeaky(?[]const Wire, arena, body, .{ .ignore_unknown_fields = true }) catch
+            return error.BadResponse;
+        break :list parsed orelse &.{};
+    };
+    const waiting = if (s.platform == .gitea) "queued" else "waiting";
+    var jobs: std.ArrayList(Job) = .empty;
+    for (list) |j| if (std.mem.eql(u8, j.status, waiting)) try jobs.append(arena, .{
+        .id = j.id,
+        .run_id = j.run_id,
+        .name = j.name orelse "",
+        .labels = j.runs_on orelse j.labels orelse &.{},
+    });
+    return .{ .jobs = jobs.items, .calls = 1 };
+}
+
 /// The body of a GET that GitHub answered 2xx.
 fn get(arena: Allocator, io: std.Io, cfg: *const Config, url: []const u8, refusal: *jitconfig.Refusal) ![]const u8 {
     refusal.* = .{};
@@ -389,9 +478,15 @@ pub const Command = struct {
     failures: u32 = 0,
     /// Not run again before this: the cooldown after a success, the backoff after a failure.
     not_before_ms: i64 = 0,
+    /// When it was seen to have worked, its last run; null when that failed, or there was none.
+    worked_ms: ?i64 = null,
     /// The task it runs in, when it runs in one (`Shell`).
     future: ?std.Io.Future(void) = null,
 };
+
+/// How long a machine of the cluster has, once its command worked, to boot and be heard from before
+/// another is started for the jobs it was started for.
+const boot_wait_ms = 2 * std.time.ms_per_min;
 
 /// The waits after failures in a row: 30 s, then doubling, up to 10 minutes.
 fn backoffMs(failures: u32) i64 {
@@ -414,6 +509,8 @@ fn Scaler(comptime Launcher: type) type {
         launcher: *Launcher,
         out: *std.Io.Writer,
         dry_run: bool = false,
+        /// The machines the scaler hears from (`SCALE_LISTEN`).
+        coordinator: ?*cluster.Coordinator = null,
         /// `pauseFile`'s path, valid until its next call.
         pause_path: [4096]u8 = undefined,
 
@@ -447,6 +544,10 @@ fn Scaler(comptime Launcher: type) type {
             s.collect(now_ms);
             var launched: u32 = 0;
             for (s.commands, 0..) |*cmd, ci| {
+                if (s.member(ci)) {
+                    if (cmd.paused_said and s.pausedBy(cmd) == null) s.resumed(cmd);
+                    continue;
+                }
                 var wanted: ?Want = null;
                 for (jobs) |*j| for (s.rules) |*rule| {
                     if (rule.command != ci or !matches(rule.labels, j.labels)) continue;
@@ -459,34 +560,118 @@ fn Scaler(comptime Launcher: type) type {
                     if (cmd.paused_said and s.pausedBy(cmd) == null) s.resumed(cmd);
                     continue;
                 };
-                if (cmd.running or now_ms < cmd.not_before_ms) continue;
-                if (s.pausedBy(cmd)) |file| {
-                    // Said once, not at every poll: the operator paused it and knows.
-                    if (!cmd.paused_said) s.info("scale_paused", "rule={d} name={f} jobs={d} job={d} command={f} pause_file={f}", .{
-                        want.rule.line, logfmt.q(cmd.name orelse ""), want.count, want.job.id, logfmt.q(cmd.text),
-                        logfmt.q(file),
-                    });
-                    cmd.paused_said = true;
-                    continue;
-                }
-                if (cmd.paused_said) s.resumed(cmd);
-                cmd.running = true;
-                cmd.started_ms = now_ms;
-                cmd.done.store(false, .release);
+                if (cmd.running or now_ms < cmd.not_before_ms or s.paused(cmd, want)) continue;
+                s.start(cmd, want, now_ms);
                 launched += 1;
-                s.info("scale_start", "rule={d} labels={f} jobs={d} job={d} job_name={f} command={f}{s}", .{
-                    want.rule.line,
-                    Labels{ .items = want.rule.labels },
-                    want.count,
-                    want.job.id,
-                    logfmt.q(want.job.name),
-                    logfmt.q(cmd.text),
-                    if (s.dry_run) " dry_run=true" else "",
-                });
-                s.launcher.launch(cmd);
             }
+            if (s.coordinator) |c| launched += s.wake(c, now_ms, jobs) catch |e| none: {
+                logfmt.line(s.out, .warn, "scale_wake_failed", "err={t}", .{e}) catch |le|
+                    std.log.debug("scale: log: {t}", .{le});
+                break :none 0;
+            };
             s.flush();
             return launched;
+        }
+
+        /// Whether the command is a machine's of the cluster (`wake` decides on it).
+        fn member(s: *const Self, command: usize) bool {
+            const c = s.coordinator orelse return false;
+            for (c.members) |m| if (m.command == command) return true;
+            return false;
+        }
+
+        /// Starts machines of the cluster for the jobs that none awake has room for: one at a time,
+        /// so while one that a job is for boots, that job starts no other. Returns how many were
+        /// started (jobs for different machines start one each).
+        fn wake(s: *Self, c: *cluster.Coordinator, now_ms: i64, jobs: []const Job) !u32 {
+            if (!c.settled(now_ms)) return 0;
+            var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
+            defer arena_state.deinit();
+            const waiting = try c.uncovered(Job, arena_state.allocator(), now_ms, jobs);
+            var launched: u32 = 0;
+            for (waiting) |job| {
+                const m = s.candidate(c, now_ms, job, waiting) orelse continue;
+                s.start(&s.commands[m.command], s.wantOf(m, job, waiting), now_ms);
+                launched += 1;
+            }
+            return launched;
+        }
+
+        /// The machine to start for `job`: the first in the rules file that is not awake. One that was
+        /// started and never heard from comes after the others, the one started longest ago
+        /// first. Null while one boots, or when there is none to start now.
+        fn candidate(
+            s: *Self,
+            c: *cluster.Coordinator,
+            now_ms: i64,
+            job: *const Job,
+            waiting: []const *const Job,
+        ) ?*const cluster.Member {
+            for (c.members) |*m| if (m.takes(job.labels)) {
+                const cmd = &s.commands[m.command];
+                if (cmd.running) return null;
+                const worked = cmd.worked_ms orelse continue;
+                if (now_ms - worked < boot_wait_ms and !c.heard(m, now_ms, cmd.started_ms).since) return null;
+            };
+            var best: ?*const cluster.Member = null;
+            var best_silent: i64 = 0;
+            for (c.members) |*m| if (m.takes(job.labels)) {
+                const cmd = &s.commands[m.command];
+                const heard = c.heard(m, now_ms, cmd.started_ms);
+                if (heard.awake) continue;
+                // Heard from since it was started, and gone again: it stopped, and its cooldown
+                // says nothing.
+                const stopped = cmd.worked_ms != null and heard.since;
+                if (now_ms < cmd.not_before_ms and !stopped) continue;
+                if (s.paused(cmd, s.wantOf(m, job, waiting))) continue;
+                // 0 before any that was silent: the awake clock does not go back to it.
+                const silent = if (cmd.worked_ms != null and !stopped) @max(cmd.started_ms, 1) else 0;
+                if (best == null or silent < best_silent) {
+                    best = m;
+                    best_silent = silent;
+                }
+            };
+            return best;
+        }
+
+        fn wantOf(s: *const Self, m: *const cluster.Member, job: *const Job, waiting: []const *const Job) Want {
+            var count: usize = 0;
+            for (waiting) |j| count += @intFromBool(m.takes(j.labels));
+            const rule = for (s.rules) |*r| {
+                if (r.command == m.command and matches(r.labels, job.labels)) break r;
+            } else unreachable; // `m` takes the job: one of its rules does
+            return .{ .rule = rule, .job = job, .count = count };
+        }
+
+        /// Whether an operator paused `cmd`, which `want` asks for. Said once, not at every poll: the
+        /// operator paused it and knows.
+        fn paused(s: *Self, cmd: *Command, want: Want) bool {
+            if (s.pausedBy(cmd)) |file| {
+                if (!cmd.paused_said) s.info("scale_paused", "rule={d} name={f} jobs={d} job={d} command={f} pause_file={f}", .{
+                    want.rule.line, logfmt.q(cmd.name orelse ""), want.count, want.job.id, logfmt.q(cmd.text),
+                    logfmt.q(file),
+                });
+                cmd.paused_said = true;
+                return true;
+            }
+            if (cmd.paused_said) s.resumed(cmd);
+            return false;
+        }
+
+        fn start(s: *Self, cmd: *Command, want: Want, now_ms: i64) void {
+            cmd.running = true;
+            cmd.started_ms = now_ms;
+            cmd.done.store(false, .release);
+            s.info("scale_start", "rule={d} labels={f} jobs={d} job={d} job_name={f} command={f}{s}", .{
+                want.rule.line,
+                Labels{ .items = want.rule.labels },
+                want.count,
+                want.job.id,
+                logfmt.q(want.job.name),
+                logfmt.q(cmd.text),
+                if (s.dry_run) " dry_run=true" else "",
+            });
+            s.launcher.launch(cmd);
         }
 
         /// The ends of the commands that ended: a success starts the cooldown and clears the failures,
@@ -501,12 +686,14 @@ fn Scaler(comptime Launcher: type) type {
                 const took_ms = now_ms - cmd.started_ms;
                 if (cmd.outcome.ok()) {
                     cmd.failures = 0;
+                    cmd.worked_ms = now_ms;
                     cmd.not_before_ms = now_ms + s.settings.cooldown_ms;
                     s.info("scale_started", "command={f} took_ms={d} again_after_s={d}", .{
                         logfmt.q(cmd.text), took_ms, @divTrunc(s.settings.cooldown_ms, std.time.ms_per_s),
                     });
                 } else {
                     cmd.failures +|= 1;
+                    cmd.worked_ms = null;
                     const wait = backoffMs(cmd.failures);
                     cmd.not_before_ms = now_ms + wait;
                     logfmt.line(s.out, .warn, "scale_command_failed", "command={f} {f} took_ms={d} failures={d} retry_s={d}", .{
@@ -757,8 +944,13 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Wri
         try logfmt.line(out, .err, "config", "setting=SCALE_RULES_FILE file={f} err={t}", .{ logfmt.q(settings.rules_file), e });
         return @backingInt(loop.Exit.config);
     };
+    var keys_why: []const u8 = "";
+    const machines: []const cluster.Named = if (settings.listen == null) &.{} else cluster.readKeys(arena, io, settings.keys_file, &keys_why) catch |e| switch (e) {
+        error.InvalidKeys => return badKeys(out, &settings, keys_why),
+        else => return e,
+    };
     var why: RuleError = .{};
-    const rules = parseRules(arena, text, &why) catch |e| switch (e) {
+    const rules = parseRules(arena, text, machines, &why) catch |e| switch (e) {
         error.InvalidRules => {
             try logfmt.line(out, .err, "config", "setting=SCALE_RULES_FILE file={f} line={d} why={f}", .{
                 logfmt.q(settings.rules_file), why.line, logfmt.q(why.why),
@@ -767,9 +959,13 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Wri
         },
         else => return e,
     };
+    const members = membersOf(arena, rules, machines, &keys_why) catch |e| switch (e) {
+        error.InvalidKeys => return badKeys(out, &settings, keys_why),
+        else => return e,
+    };
     // The commands get the scaler's environment, less its token: a start command has no use for it.
     var child_env = try init.environ_map.clone(arena);
-    _ = child_env.swapRemove("GH_TOKEN");
+    for ([_][]const u8{ "GH_TOKEN", "SCALE_GITEA_API_TOKEN" }) |secret| _ = child_env.swapRemove(secret);
     var shell: Shell = .{ .io = io, .environ = &child_env, .timeout_ms = settings.command_timeout_ms };
     var dry: DryRun = .{};
     var cfg: Config = .{
@@ -780,17 +976,69 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Wri
     for (rules.rules) |r| try out.print("info: kind=scale_rule line={d} name={f} labels={f} command={f}\n", .{
         r.line, logfmt.q(r.name orelse ""), Labels{ .items = r.labels }, logfmt.q(rules.commands[r.command]),
     });
-    try out.print("info: kind=scale_watching repo={s}/{s} interval_s={d} cooldown_s={d} pause_dir={f}\n", .{
-        settings.owner,                                     settings.repo,                @divTrunc(settings.interval_ms, std.time.ms_per_s),
-        @divTrunc(settings.cooldown_ms, std.time.ms_per_s), logfmt.q(settings.pause_dir),
+    if (settings.platform == .github)
+        try out.print("info: kind=scale_watching repo={s}/{s}", .{ settings.owner, settings.repo })
+    else
+        try out.print("info: kind=scale_watching platform={t} url={f} scope={f}", .{
+            settings.platform, logfmt.q(settings.forge_url), logfmt.q(settings.forge_scope),
+        });
+    try out.print(" interval_s={d} cooldown_s={d} pause_dir={f}\n", .{
+        @divTrunc(settings.interval_ms, std.time.ms_per_s), @divTrunc(settings.cooldown_ms, std.time.ms_per_s),
+        logfmt.q(settings.pause_dir),
     });
     try out.flush();
-    const code = if (dry_run)
-        try watchWith(DryRun, &dry, init.gpa, io, &cfg, rules, &settings, out, once)
+    var coordinator: cluster.Coordinator = .{ .gpa = init.gpa, .io = io, .members = members, .started_ms = now(io) };
+    defer coordinator.deinit();
+    // One poll hears from no machine, and a dry run would drain them: every one counts as asleep.
+    const listens = !once and !dry_run;
+    if (!listens) coordinator.started_ms -= std.time.ms_per_min;
+    var listening: ?std.Io.Future(void) = if (settings.listen) |address| (if (listens)
+        try io.concurrent(cluster.Coordinator.listen, .{ &coordinator, address })
     else
-        try watchWith(Shell, &shell, init.gpa, io, &cfg, rules, &settings, out, once);
+        null) else null;
+    defer if (listening) |*l| l.cancel(io);
+    const c: ?*cluster.Coordinator = if (members.len > 0) &coordinator else null;
+    const code = if (dry_run)
+        try watchWith(DryRun, &dry, init.gpa, io, &cfg, rules, &settings, c, out, once)
+    else
+        try watchWith(Shell, &shell, init.gpa, io, &cfg, rules, &settings, c, out, once);
     try out.flush();
     return @backingInt(code);
+}
+
+fn badKeys(out: *std.Io.Writer, s: *const Settings, why: []const u8) !u8 {
+    try logfmt.line(out, .err, "config", "setting=SCALE_CLUSTER_KEYS_FILE file={f} why={f}", .{ logfmt.q(s.keys_file), logfmt.q(why) });
+    return @backingInt(loop.Exit.config);
+}
+
+/// The machines whose keys are `keys`, each with the rules of its name, in the rules file's order. A
+/// key for a name with no rule, or whose rules have several commands, is `error.InvalidKeys`.
+fn membersOf(
+    arena: Allocator,
+    rules: Rules,
+    keys: []const cluster.Named,
+    why: *[]const u8,
+) error{ InvalidKeys, OutOfMemory }![]cluster.Member {
+    var out: std.ArrayList(cluster.Member) = .empty;
+    for (rules.names, 0..) |name, command| for (keys) |k| {
+        if (!std.mem.eql(u8, k.name, name orelse continue)) continue;
+        for (out.items) |m| if (std.mem.eql(u8, m.name, k.name)) {
+            why.* = try std.fmt.allocPrint(arena, "{s}: its rules have several commands, and a machine has one", .{k.name});
+            return error.InvalidKeys;
+        };
+        var labels: std.ArrayList([]const []const u8) = .empty;
+        for (rules.rules) |r| if (r.command == command) try labels.append(arena, r.labels);
+        try out.append(arena, .{ .name = k.name, .key = k.key, .rules = labels.items, .command = command });
+    };
+    for (keys) |k| {
+        for (out.items) |m| {
+            if (std.mem.eql(u8, m.name, k.name)) break;
+        } else {
+            why.* = try std.fmt.allocPrint(arena, "{s}: no rule has this name", .{k.name});
+            return error.InvalidKeys;
+        }
+    }
+    return out.items;
 }
 
 /// `watch` with a scaler that launches with `launcher`.
@@ -802,6 +1050,7 @@ fn watchWith(
     cfg: *const Config,
     rules: Rules,
     settings: *const Settings,
+    coordinator: ?*cluster.Coordinator,
     out: *std.Io.Writer,
     once: bool,
 ) !loop.Exit {
@@ -809,6 +1058,7 @@ fn watchWith(
     defer arena.deinit();
     var scaler = try Scaler(L).init(arena.allocator(), io, rules, settings, launcher, out);
     scaler.dry_run = L == DryRun;
+    scaler.coordinator = coordinator;
     return watch(gpa, io, cfg, &scaler, once);
 }
 
@@ -826,7 +1076,9 @@ pub fn watch(gpa: Allocator, io: std.Io, cfg: *const Config, scaler: anytype, on
         const arena = arena_state.allocator();
         var refusal: jitconfig.Refusal = .{};
         var wait_ms = s.interval_ms;
-        if (queuedJobs(arena, io, cfg, s, &refusal)) |q| {
+        var failure: gitea.Failure = .{};
+        const queue = if (s.platform == .github) queuedJobs(arena, io, cfg, s, &refusal) else forgeJobs(arena, io, s, &failure);
+        if (queue) |q| {
             _ = scaler.act(now(io), q.jobs);
         } else |e| switch (e) {
             error.Canceled => return .done,
@@ -852,6 +1104,20 @@ pub fn watch(gpa: Allocator, io: std.Io, cfg: *const Config, scaler: anytype, on
                 else => try logfmt.line(out, .warn, "scale_poll_failed", "http={d} message={f} retry_s={d}", .{
                     @backingInt(refusal.status), logfmt.q(refusal.message), @divTrunc(wait_ms, std.time.ms_per_s),
                 }),
+            },
+            error.Unauthenticated, error.Rejected => {
+                // No such scope, or a version that does not list its jobs: waiting changes neither.
+                if (e == error.Unauthenticated or failure.status == .not_found) {
+                    try logfmt.line(out, .err, "gitea_refused", "http={d} message={f} hint={f}", .{
+                        @backingInt(failure.status),                                               logfmt.q(failure.message),
+                        logfmt.q("SCALE_GITEA_API_TOKEN must read the jobs of SCALE_GITEA_SCOPE"),
+                    });
+                    try out.flush();
+                    return .github;
+                }
+                try logfmt.line(out, .warn, "scale_poll_failed", "http={d} message={f} retry_s={d}", .{
+                    @backingInt(failure.status), logfmt.q(failure.message), @divTrunc(wait_ms, std.time.ms_per_s),
+                });
             },
             else => try logfmt.line(out, .warn, "scale_poll_failed", "err={t} retry_s={d}", .{
                 e, @divTrunc(wait_ms, std.time.ms_per_s),
@@ -927,7 +1193,7 @@ test "rules: labels and a command a line, comments and blank lines skipped, labe
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     var why: RuleError = .{};
-    const r = try parseRules(a.allocator(), cowbird_rules, &why);
+    const r = try parseRules(a.allocator(), cowbird_rules, &.{}, &why);
     try testing.expectEqual(@as(usize, 2), r.rules.len);
     try testing.expectEqual(@as(usize, 2), r.rules[0].line);
     try testing.expectEqualStrings("pre-prod", r.rules[0].labels[0]);
@@ -936,11 +1202,11 @@ test "rules: labels and a command a line, comments and blank lines skipped, labe
     try testing.expectEqualStrings("qa", r.rules[1].labels[0]);
     try testing.expectEqual(@as(usize, 4), r.rules[1].line);
     // Two rules with one command share it.
-    const shared = try parseRules(a.allocator(), "a = start x\nb = start x\nc = start y\n", &why);
+    const shared = try parseRules(a.allocator(), "a = start x\nb = start x\nc = start y\n", &.{}, &why);
     try testing.expectEqual(@as(usize, 2), shared.commands.len);
     try testing.expectEqual(shared.rules[0].command, shared.rules[1].command);
     // A command may have an `=` of its own.
-    const eq = try parseRules(a.allocator(), "qa = FOO=1 start\n", &why);
+    const eq = try parseRules(a.allocator(), "qa = FOO=1 start\n", &.{}, &why);
     try testing.expectEqualStrings("FOO=1 start", eq.commands[0]);
 }
 
@@ -953,7 +1219,7 @@ test "rules: a name before the labels, optional; the old lines still parse" {
         \\zr-test : root,x86_64 = sudo multipass start zr-test
         \\qa, x86_64 = sudo multipass start zr-qa
         \\vm.2_b: arm64 = FOO=a:b start
-    , &why);
+    , &.{}, &why);
     try testing.expectEqual(@as(usize, 4), r.rules.len);
     try testing.expectEqualStrings("zr-test", r.rules[0].name.?);
     try testing.expectEqualStrings("pre-prod", r.rules[0].labels[0]);
@@ -994,7 +1260,7 @@ test "rules that do not parse are refused at startup, saying the line and why" {
     };
     for (cases) |c| {
         var why: RuleError = .{};
-        try testing.expectError(error.InvalidRules, parseRules(a.allocator(), c.text, &why));
+        try testing.expectError(error.InvalidRules, parseRules(a.allocator(), c.text, &.{}, &why));
         try testing.expectEqual(c.line, why.line);
         try testing.expect(std.mem.indexOf(u8, why.why, c.why) != null);
     }
@@ -1048,7 +1314,7 @@ const Rig = struct {
     fn init(r: *Rig, text: []const u8) !void {
         r.* = .{ .arena = .init(testing.allocator), .out = .init(testing.allocator) };
         var why: RuleError = .{};
-        const rules = try parseRules(r.arena.allocator(), text, &why);
+        const rules = try parseRules(r.arena.allocator(), text, &.{}, &why);
         r.scaler = try Scaler(FakeLaunch).init(r.arena.allocator(), testing.io, rules, &r.settings, &r.fake, &r.out.writer);
     }
 
@@ -1247,6 +1513,208 @@ test "a file `all` pauses every rule, named or not" {
     try testing.expectEqual(@as(usize, 3), r.count("kind=scale_resumed"));
 }
 
+/// The rig as the coordinator of its rules' machines, `awake` of which say they have a unit of room.
+const ClusterRig = struct {
+    r: Rig,
+    c: cluster.Coordinator,
+
+    const text =
+        \\big:    linux, x64 = start big
+        \\small:  linux, x64 = start small
+        \\arm:    linux, arm64 = start arm
+        \\extra:  macos = start extra
+    ;
+    const keys = [_]cluster.Named{
+        .{ .name = "big", .key = cluster.testKey('b', 32) },
+        .{ .name = "small", .key = cluster.testKey('s', 32) },
+        .{ .name = "arm", .key = cluster.testKey('a', 32) },
+    };
+    const x64 = [_]Job{ queuedJob(1, &.{ "linux", "x64" }), queuedJob(2, &.{ "linux", "x64" }) };
+
+    fn init(k: *ClusterRig) !void {
+        try k.r.init("a = b");
+        const arena = k.r.arena.allocator();
+        var why: RuleError = .{};
+        const rules = try parseRules(arena, text, &keys, &why);
+        k.r.scaler = try Scaler(FakeLaunch).init(arena, testing.io, rules, &k.r.settings, &k.r.fake, &k.r.out.writer);
+        var keys_why: []const u8 = "";
+        const members = try membersOf(arena, rules, &keys, &keys_why);
+        k.c = .{ .gpa = testing.allocator, .io = testing.io, .members = members, .started_ms = -std.time.ms_per_min };
+        k.r.scaler.coordinator = &k.c;
+    }
+
+    fn deinit(k: *ClusterRig) void {
+        k.c.deinit();
+        k.r.deinit();
+    }
+
+    fn awake(k: *ClusterRig, i: usize, now_ms: i64, room: u32) void {
+        k.c.members[i].heard_ms = now_ms;
+        k.c.members[i].beat.room = room;
+    }
+
+    /// The commands run by a poll at `now_ms`.
+    fn poll(k: *ClusterRig, now_ms: i64, jobs: []const Job) []const []const u8 {
+        const before = k.r.launched().len;
+        _ = k.r.scaler.act(now_ms, jobs);
+        return k.r.launched()[before..];
+    }
+
+    fn expect(started: []const []const u8, want: []const []const u8) !void {
+        try testing.expectEqual(want.len, started.len);
+        for (started, want) |s, w| try testing.expectEqualStrings(w, s);
+    }
+};
+
+test "machines of the cluster are started one at a time, the next once the last is up and full" {
+    var k: ClusterRig = undefined;
+    try k.init();
+    defer k.deinit();
+    k.r.fake.outcome = null;
+    // Two jobs, two machines asleep: one starts. A job for others starts its own.
+    try ClusterRig.expect(k.poll(0, &ClusterRig.x64), &.{"start big"});
+    try testing.expect(std.mem.indexOf(u8, k.r.out.written(), "kind=scale_start rule=1 labels=linux,x64 jobs=2 job=1") != null);
+    try ClusterRig.expect(k.poll(30_000, &.{ ClusterRig.x64[0], queuedJob(3, &.{ "linux", "arm64" }) }), &.{"start arm"});
+    // Its command is over, and it boots.
+    k.r.fake.end(.{ .exited = 0 });
+    try ClusterRig.expect(k.poll(60_000, &ClusterRig.x64), &.{});
+    try ClusterRig.expect(k.poll(90_000, &ClusterRig.x64), &.{});
+    // Up, with room for one of the two.
+    k.awake(0, 119_000, 1);
+    try ClusterRig.expect(k.poll(120_000, ClusterRig.x64[0..1]), &.{});
+    try ClusterRig.expect(k.poll(120_000, &ClusterRig.x64), &.{"start small"});
+}
+
+test "no machine is started while one awake has room, nor before those awake had time to say so" {
+    var k: ClusterRig = undefined;
+    try k.init();
+    defer k.deinit();
+    k.c.started_ms = 0;
+    // The rule with no key is as it is without a cluster.
+    const jobs = ClusterRig.x64 ++ [_]Job{queuedJob(4, &.{"macos"})};
+    try ClusterRig.expect(k.poll(1000, &jobs), &.{"start extra"});
+    k.awake(1, 29_000, 2);
+    try ClusterRig.expect(k.poll(30_000, &ClusterRig.x64), &.{});
+    // The room is not there after all: another is started.
+    k.awake(1, 91_000, 2);
+    try ClusterRig.expect(k.poll(92_000, &ClusterRig.x64), &.{"start big"});
+}
+
+test "a machine that was started and is not heard from comes after the others, and is started again" {
+    var k: ClusterRig = undefined;
+    try k.init();
+    defer k.deinit();
+    const job = ClusterRig.x64[0..1];
+    try ClusterRig.expect(k.poll(0, job), &.{"start big"});
+    try ClusterRig.expect(k.poll(1000, job), &.{});
+    try ClusterRig.expect(k.poll(1000 + boot_wait_ms - 1, job), &.{});
+    try ClusterRig.expect(k.poll(1000 + boot_wait_ms, job), &.{"start small"});
+    // Neither has a word to say (no key on them, perhaps): each is started at its cooldown, as
+    // without a cluster, the one started longest ago first.
+    try ClusterRig.expect(k.poll(1000 + 2 * boot_wait_ms, job), &.{});
+    try ClusterRig.expect(k.poll(1000 + 3 * boot_wait_ms, job), &.{"start big"});
+    try ClusterRig.expect(k.poll(2000 + 3 * boot_wait_ms, job), &.{});
+    try ClusterRig.expect(k.poll(10 * std.time.ms_per_min, job), &.{"start small"});
+}
+
+test "a machine that was started in vain is not the first choice for the next job" {
+    var k: ClusterRig = undefined;
+    try k.init();
+    defer k.deinit();
+    const job = ClusterRig.x64[0..1];
+    try ClusterRig.expect(k.poll(0, job), &.{"start big"});
+    try ClusterRig.expect(k.poll(1000, &.{}), &.{});
+    // Its cooldown is long over, and it was not heard from: the other, though later in the file.
+    try ClusterRig.expect(k.poll(20 * std.time.ms_per_min, job), &.{"start small"});
+}
+
+test "a machine that was up and went to sleep is started without waiting out its cooldown; a failure is" {
+    var k: ClusterRig = undefined;
+    try k.init();
+    defer k.deinit();
+    const job = ClusterRig.x64[0..1];
+    try ClusterRig.expect(k.poll(0, job), &.{"start big"});
+    k.awake(0, 20_000, 1);
+    try ClusterRig.expect(k.poll(21_000, &.{}), &.{});
+    try ClusterRig.expect(k.poll(60_000, job), &.{"start big"});
+    // The command fails: the next machine at once, and this one after its backoff.
+    k.r.fake.outcome = .{ .exited = 1 };
+    k.awake(0, 70_000, 1);
+    try ClusterRig.expect(k.poll(100_000, job), &.{"start big"});
+    try ClusterRig.expect(k.poll(101_000, job), &.{"start small"});
+    try ClusterRig.expect(k.poll(102_000, job), &.{});
+    try ClusterRig.expect(k.poll(132_000, job), &.{"start big"});
+}
+
+test "a paused machine of the cluster is passed over for the next, said once" {
+    var k: ClusterRig = undefined;
+    try k.init();
+    defer k.deinit();
+    try k.r.pauseDir();
+    try k.r.pause("big");
+    const job = ClusterRig.x64[0..1];
+    try ClusterRig.expect(k.poll(0, job), &.{"start small"});
+    try ClusterRig.expect(k.poll(1000, job), &.{});
+    try k.r.pause("small");
+    try ClusterRig.expect(k.poll(10 * std.time.ms_per_min, job), &.{});
+    try ClusterRig.expect(k.poll(11 * std.time.ms_per_min, job), &.{});
+    try testing.expectEqual(@as(usize, 1), k.r.count("kind=scale_paused rule=1 name=big"));
+    try testing.expectEqual(@as(usize, 1), k.r.count("kind=scale_paused rule=2 name=small"));
+    try k.r.unpause("big");
+    try ClusterRig.expect(k.poll(12 * std.time.ms_per_min, &.{}), &.{});
+    try testing.expectEqual(@as(usize, 1), k.r.count("kind=scale_resumed name=big"));
+}
+
+test "two rules have the same labels only as two machines of the cluster" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var why: RuleError = .{};
+    try testing.expectError(error.InvalidRules, parseRules(a.allocator(), ClusterRig.text, ClusterRig.keys[0..1], &why));
+    try testing.expectEqual(@as(usize, 2), why.line);
+    const r = try parseRules(a.allocator(), ClusterRig.text, &ClusterRig.keys, &why);
+    try testing.expectEqual(@as(usize, 4), r.rules.len);
+
+    // The machines are in the rules' order, whatever the keys'.
+    var keys_why: []const u8 = "";
+    const members = try membersOf(a.allocator(), r, &.{ ClusterRig.keys[2], ClusterRig.keys[1], ClusterRig.keys[0] }, &keys_why);
+    try testing.expectEqualStrings("big", members[0].name);
+    try testing.expectEqualStrings("arm", members[2].name);
+    try testing.expectError(error.InvalidKeys, membersOf(a.allocator(), r, &.{.{ .name = "none", .key = "" }}, &keys_why));
+    try testing.expectEqualStrings("none: no rule has this name", keys_why);
+    const two = try parseRules(a.allocator(), "m: a = start\nm: b = begin", &.{}, &why);
+    try testing.expectError(error.InvalidKeys, membersOf(a.allocator(), two, &.{.{ .name = "m", .key = "" }}, &keys_why));
+}
+
+test "settings: where to listen goes with the keys, and a Gitea or Forgejo has its own token and scope" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("GH_TOKEN", "t");
+    try env.put("GH_SCOPE", "o/r");
+    try env.put("SCALE_RULES_FILE", "/r");
+    try testing.expectEqual(null, (try Settings.load(&env)).listen);
+    try env.put("SCALE_LISTEN", "192.0.2.7:8590");
+    try testing.expectError(error.ListenWithoutKeys, Settings.load(&env));
+    try env.put("SCALE_CLUSTER_KEYS_FILE", "/k");
+    try testing.expectEqual(@as(u16, 8590), (try Settings.load(&env)).listen.?.getPort());
+    try env.put("SCALE_LISTEN", "0.0.0.0:8590");
+    try testing.expectError(error.InvalidListen, Settings.load(&env));
+    _ = env.swapRemove("SCALE_LISTEN");
+    try testing.expectError(error.ListenWithoutKeys, Settings.load(&env));
+    _ = env.swapRemove("SCALE_CLUSTER_KEYS_FILE");
+
+    try env.put("SCALE_PLATFORM", "gitlab");
+    try testing.expectError(error.InvalidPlatform, Settings.load(&env));
+    try env.put("SCALE_PLATFORM", "forgejo");
+    try env.put("SCALE_GITEA_URL", "https://forge.example");
+    try testing.expectError(error.InvalidForge, Settings.load(&env));
+    try env.put("SCALE_GITEA_SCOPE", "org:acme");
+    try testing.expectError(error.MissingForgeToken, Settings.load(&env));
+    try env.put("SCALE_GITEA_API_TOKEN", "ft");
+    const s = try Settings.load(&env);
+    try testing.expectEqualStrings("ft", s.token);
+    try testing.expectEqualStrings("org:acme", s.forge_scope);
+}
+
 test "a stop ends the commands still running before the scaler exits" {
     var r: Rig = undefined;
     try r.init(cowbird_rules);
@@ -1415,7 +1883,7 @@ fn stopRealCommand(comptime command: []const u8, grace_ms: i64, ended_by: []cons
     var sh: Shell = .{ .io = testing.io, .environ = &env, .timeout_ms = 10 * std.time.ms_per_min, .grace_ms = grace_ms };
     const settings: Settings = .{ .token = "t", .owner = "o", .repo = "r", .rules_file = "", .pause_dir = "/nonexistent/zr-scale-pause" };
     var why: RuleError = .{};
-    const rules = try parseRules(a.allocator(), try std.fmt.allocPrint(a.allocator(), "vm: pre-prod = " ++ command, .{ready}), &why);
+    const rules = try parseRules(a.allocator(), try std.fmt.allocPrint(a.allocator(), "vm: pre-prod = " ++ command, .{ready}), &.{}, &why);
     var scaler = try Scaler(Shell).init(a.allocator(), testing.io, rules, &settings, &sh, &out.writer);
     try testing.expectEqual(@as(u32, 1), scaler.act(0, &.{queuedJob(1, &.{"pre-prod"})}));
     const pgid = scaler.commands[0].pgid;
@@ -1451,4 +1919,48 @@ test "a stop ends a running command's process group: SIGKILL after the grace, fo
     // SIGTERM ignored by the shell and the sleeps it starts (an ignored signal stays ignored
     // across exec).
     try stopRealCommand("trap '' TERM; sleep 60 & touch {s}; wait", 200, " signal=9 ");
+}
+
+const forge_testserver = @import("testing/gitea_testserver.zig");
+
+test "a poll against Gitea and Forgejo starts the machines their waiting jobs ask for; a refused token stops it" {
+    const cases = [_]struct { platform: config.Platform, path: []const u8, body: []const u8 }{
+        .{ .platform = .gitea, .path = "orgs/acme/actions/jobs?status=queued&limit=50", .body =
+        \\{"total_count":2,"jobs":[{"id":7,"run_id":3,"name":"Tests","status":"queued","labels":["pre-prod","x86_64"]},
+        \\  {"id":8,"run_id":3,"name":"Lint","status":"in_progress","labels":["qa","x86_64"]}]}
+        },
+        .{ .platform = .forgejo, .path = "orgs/acme/actions/runners/jobs", .body =
+        \\[{"id":7,"run_id":3,"name":"Tests","status":"waiting","runs_on":["pre-prod","x86_64"],"handle":"h"},
+        \\ {"id":8,"run_id":3,"name":"Lint","status":"running","runs_on":["qa","x86_64"]}]
+        },
+    };
+    for (cases) |case| {
+        var server: forge_testserver.Server = undefined;
+        try server.start();
+        defer server.stop();
+        var url_buf: [64]u8 = undefined;
+        var r: Rig = undefined;
+        try r.init(cowbird_rules);
+        defer r.deinit();
+        r.settings.platform = case.platform;
+        r.settings.forge_url = server.url(&url_buf);
+        r.settings.forge_scope = "org:acme";
+        const cfg: Config = .{ .gh_token = "", .scope = undefined };
+        try server.reply(case.path, "200 OK", case.body);
+        try testing.expectEqual(loop.Exit.done, try watch(testing.allocator, testing.io, &cfg, &r.scaler, true));
+        try testing.expectEqual(@as(usize, 1), r.launched().len);
+        try testing.expectEqualStrings("sudo multipass start zr-test", r.launched()[0]);
+        try testing.expectEqual(@as(usize, 1), r.count("job=7 job_name=Tests"));
+        // None waiting, as each says it.
+        try server.reply(case.path, "200 OK", if (case.platform == .gitea) "{\"jobs\":null}" else "null");
+        try testing.expectEqual(loop.Exit.done, try watch(testing.allocator, testing.io, &cfg, &r.scaler, true));
+        try testing.expectEqual(@as(usize, 0), r.count("scale_poll_failed"));
+        try server.reply(case.path, "500 Internal Server Error", "{\"message\":\"busy\"}");
+        try testing.expectEqual(loop.Exit.done, try watch(testing.allocator, testing.io, &cfg, &r.scaler, true));
+        try testing.expectEqual(@as(usize, 1), r.count("warn: kind=scale_poll_failed http=500"));
+        try server.reply(case.path, "403 Forbidden", "{\"message\":\"no scope\"}");
+        try testing.expectEqual(loop.Exit.github, try watch(testing.allocator, testing.io, &cfg, &r.scaler, true));
+        try testing.expectEqual(@as(usize, 1), r.count("error: kind=gitea_refused http=403"));
+        try testing.expectEqualStrings("Bearer t", server.nth(case.path, 0).authorization);
+    }
 }

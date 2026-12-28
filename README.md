@@ -125,7 +125,8 @@ why its default is what it is. The ones most setups touch:
   machine has room for it. See [docs/OPERATIONS.md](docs/OPERATIONS.md), "Memory".
 - **Machines that run only when there is work.** `RUNNER_IDLE_EXIT=15m` stops a runner that has
   had no job for 15 minutes, with exit 6, which a systemd drop-in turns into a power-off; on the
-  host, `zig-runner scale` starts the machine again when a job is queued for it. See
+  host, `zig-runner scale` starts the machine again when a job is queued for it, and of
+  several starts only as many as the jobs need. See
   [docs/OPERATIONS.md](docs/OPERATIONS.md), "Machines that run only when there is work".
 
 ### Rootless native runners on Ubuntu

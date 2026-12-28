@@ -130,6 +130,11 @@ pub const Config = struct {
     /// Seconds a job no job of whose name ran here is left for a machine that ran one
     /// (`RUNNER_CLUSTER_COLD_DELAY`), at most `RUNNER_PRIORITY_AGE_SECS`; 0: taken at once.
     cluster_cold_delay_secs: u32 = 10,
+    /// The scaler that the pool tells how it is doing, and that may ask it to take no new job
+    /// (`RUNNER_CLUSTER_COORDINATOR`, `cluster.zig`): `http://<address>:<port>`. Empty: none.
+    cluster_coordinator: []const u8 = "",
+    /// The file of this machine's key there (`RUNNER_CLUSTER_KEY_FILE`).
+    cluster_key_file: []const u8 = "",
     /// Where the runner keeps what must survive a restart: a Gitea runner's registration
     /// (`gitea/state.zig`). Empty: `/var/lib/zig-runner` for root, else the user's state directory.
     state_dir: []const u8 = "",
@@ -504,6 +509,7 @@ pub const Config = struct {
         InvalidGiteaScope,
         MissingForgejoPeekToken,
         InvalidClusterPeers,
+        InvalidClusterCoordinator,
     };
 
     /// What to tell the operator for an error whose name does not say how to fix it.
@@ -579,6 +585,10 @@ pub const Config = struct {
                 "names the machines picking from the instance, separated by commas, each name:mb or name " ++
                 "(1 to 64 letters, digits, '.', '_' or '-'; each once), this one among them as " ++
                 "RUNNER_CLUSTER_NAME (or RUNNER_NAME_PREFIX).",
+            error.InvalidClusterCoordinator => "RUNNER_CLUSTER_COORDINATOR is the scaler's address " ++
+                "(http://<address>:<port>, its SCALE_LISTEN) and goes with RUNNER_CLUSTER_KEY_FILE, the " ++
+                "file of this machine's key there, and with the memory gate (RUNNER_ADMISSION), " ++
+                "which knows what there is room for.",
             error.CheckWithOtherMode => "--check is a mode of its own: drop --dry-run, " ++
                 "--exec-job and --db-check.",
             error.MissingGiteaUrl => "RUNNER_PLATFORM=gitea or forgejo needs RUNNER_GITEA_URL, the " ++
@@ -668,6 +678,10 @@ pub const Config = struct {
             if (c.forgejo_job_pick.len == 0 or !pick.Cluster.valid(c.cluster_peers, c.clusterName()))
                 return error.InvalidClusterPeers;
         }
+        if (c.cluster_coordinator.len > 0 or c.cluster_key_file.len > 0) {
+            if (!validGiteaUrl(c.cluster_coordinator) or c.cluster_key_file.len == 0 or !c.admission)
+                return error.InvalidClusterCoordinator;
+        }
         if (c.platform != .github) {
             // The runner's own credentials come from the state file once it has registered; the
             // registration token is asked for then, not here (`gitea/state.zig`).
@@ -754,6 +768,8 @@ pub const Config = struct {
         if (environ.get("RUNNER_GITEA_SCOPE")) |v| c.gitea_scope = v;
         if (environ.get("RUNNER_CLUSTER_PEERS")) |v| c.cluster_peers = v;
         if (environ.get("RUNNER_CLUSTER_NAME")) |v| c.cluster_name = v;
+        if (environ.get("RUNNER_CLUSTER_COORDINATOR")) |v| c.cluster_coordinator = v;
+        if (environ.get("RUNNER_CLUSTER_KEY_FILE")) |v| c.cluster_key_file = v;
         if (environ.get("RUNNER_CLUSTER_COLD_DELAY")) |v| c.cluster_cold_delay_secs = try num(u32, v);
         if (environ.get("RUNNER_STATE_DIR")) |v| c.state_dir = v;
         if (environ.get("RUNNER_GROUP_ID")) |v| c.runner_group_id = try num(u64, v);
@@ -913,6 +929,8 @@ pub const Config = struct {
         else if (eq(key, "gitea-scope")) c.gitea_scope = val //
         else if (eq(key, "cluster-peers")) c.cluster_peers = val //
         else if (eq(key, "cluster-name")) c.cluster_name = val //
+        else if (eq(key, "cluster-coordinator")) c.cluster_coordinator = val //
+        else if (eq(key, "cluster-key-file")) c.cluster_key_file = val //
         else if (eq(key, "cluster-cold-delay")) c.cluster_cold_delay_secs = try num(u32, val) //
         else if (eq(key, "state-dir")) c.state_dir = val //
         else if (eq(key, "group-id")) c.runner_group_id = try num(u64, val) //
@@ -1108,7 +1126,7 @@ pub const Config = struct {
     }
 
     /// `http://` or `https://`, a host, and no path: the RPC paths are appended to it.
-    fn validGiteaUrl(u: []const u8) bool {
+    pub fn validGiteaUrl(u: []const u8) bool {
         const rest = if (std.mem.startsWith(u8, u, "https://"))
             u["https://".len..]
         else if (std.mem.startsWith(u8, u, "http://"))
@@ -2205,6 +2223,31 @@ test "RUNNER_CLUSTER_PEERS goes with the job pick and names this machine once am
     for ([_][]const u8{ "a,c", "b,b", "b:x", "b:", ":1,b", "b,,a", "b,a/c" }) |bad| {
         try env.put("RUNNER_CLUSTER_PEERS", bad);
         try std.testing.expectError(error.InvalidClusterPeers, Config.load(&env, &.{"runner"}));
+    }
+}
+
+test "RUNNER_CLUSTER_COORDINATOR goes with a key and the memory gate, on every forge" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    for ([_][]const u8{ "github", "gitea" }) |platform| {
+        try env.put("RUNNER_PLATFORM", platform);
+        try env.put("RUNNER_GITEA_URL", "http://127.0.0.1:3300");
+        try env.put("GH_TOKEN", "t");
+        try env.put("GH_SCOPE", "o/r");
+        try env.put("RUNNER_CLUSTER_COORDINATOR", "http://192.0.2.7:8590");
+        _ = env.swapRemove("RUNNER_CLUSTER_KEY_FILE");
+        try std.testing.expectError(error.InvalidClusterCoordinator, Config.load(&env, &.{"runner"}));
+        try env.put("RUNNER_CLUSTER_KEY_FILE", "/etc/zig-runner-cluster.key");
+        const c = try Config.load(&env, &.{"runner"});
+        try std.testing.expectEqualStrings("http://192.0.2.7:8590", c.cluster_coordinator);
+        try std.testing.expectEqualStrings("/etc/zig-runner-cluster.key", c.cluster_key_file);
+        try env.put("RUNNER_ADMISSION", "0");
+        try std.testing.expectError(error.InvalidClusterCoordinator, Config.load(&env, &.{"runner"}));
+        _ = env.swapRemove("RUNNER_ADMISSION");
+        for ([_][]const u8{ "", "192.0.2.7:8590", "http://192.0.2.7:8590/v1" }) |bad| {
+            try env.put("RUNNER_CLUSTER_COORDINATOR", bad);
+            try std.testing.expectError(error.InvalidClusterCoordinator, Config.load(&env, &.{"runner"}));
+        }
     }
 }
 

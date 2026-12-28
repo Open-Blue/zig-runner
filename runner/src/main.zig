@@ -179,6 +179,7 @@ comptime {
     _ = @import("loop/upload.zig");
     _ = @import("loop/idle.zig");
     _ = @import("scale.zig");
+    _ = @import("cluster.zig");
     _ = @import("logfmt.zig");
     _ = @import("timefmt.zig");
     _ = @import("uuid.zig");

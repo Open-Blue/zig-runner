@@ -22,6 +22,9 @@
 #   oidc       Forgejo 15 and later only: `enable-openid-connect: true`, and an id token requested
 #              with ACTIONS_ID_TOKEN_REQUEST_URL and _TOKEN by a run step (curl) and an action
 #              (getIDToken), its claims checked
+#   queue      with no runner yet, `zig-runner scale` looking at the instance's queue: the burst's
+#              three jobs, waiting, ask for the machine with their label (with --setup-only too,
+#              given --bin)
 #   pick       Forgejo 15 and later only: the runner again with RUNNER_FORGEJO_JOB_PICK=user and a
 #              read-only API token; a job must be taken by its handle (the runner's log says so)
 #   cluster    with pick, a second runner of its own (its state, store and name) beside it, the two
@@ -170,6 +173,28 @@ main() {
 	for r in act main; do
 		api -o /dev/null -X POST -d "{\"name\":\"$r\",\"auto_init\":true,\"default_branch\":\"main\"}" "$url/api/v1/user/repos"
 	done
+	# The scaler's look at the queue (`zig-runner scale`), with no runner yet: the burst's three jobs
+	# must each ask for the machine of a rule with their label, and none for one of another's.
+	queue_check() {
+		printf 'live = true\nother = true\n' >"$dir/scale-rules-$forge"
+		api -o /dev/null -X POST -d '{"ref":"main"}' "$url/api/v1/repos/zradmin/main/actions/workflows/burst.yml/dispatches"
+		local scope said=""
+		for scope in repo:zradmin/main user admin; do
+			for _ in $(seq 30); do
+				said=$(SCALE_PLATFORM=$forge SCALE_GITEA_URL=$url SCALE_GITEA_SCOPE=$scope SCALE_GITEA_API_TOKEN=$(<"$token_file") \
+				SCALE_RULES_FILE=$dir/scale-rules-$forge "$bin" scale --once --dry-run 2>&1) || break
+				! grep -q "kind=scale_start.*jobs=3 " <<<"$said" || break
+				sleep 1
+			done
+			if ! grep -q "kind=scale_start rule=1 .*jobs=3 " <<<"$said" || grep -q "kind=scale_start rule=2" <<<"$said"; then
+				echo "forge-live: $forge queue: the scaler did not see the burst's three jobs at $scope; it said:" >&2
+				echo "$said" >&2
+				exit 1
+			fi
+		done
+		rm -f "$dir/scale-rules-$forge"
+		echo "forge-live: $forge queue: the scaler sees the three waiting jobs"
+	}
 	# shellcheck source=/dev/null
 	source "$script_dir/forge-live-workflows.sh"
 	# shellcheck disable=SC2154 # defined by the file above
@@ -181,6 +206,7 @@ main() {
 		put main ".gitea/workflows/$w.yml" "$(workflow "$w" "$url" "$port" "$prefix")"
 	done
 	api "$url/api/v1/repos/zradmin/main/contents/.gitea/workflows/${workflows%% *}.yml" >/dev/null
+	((speed)) || [[ ! -x $bin ]] || queue_check
 	if ((setup_only)); then
 		echo "forge-live: $forge is up at $url, repositories and workflows made, registration token made"
 		exit 0
