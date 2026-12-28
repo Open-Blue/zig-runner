@@ -262,6 +262,10 @@ chain: std.ArrayList(std.Io.File) = .empty,
 flatten_at: usize = default_flatten_at,
 /// The file keeping the user namespace the idmapped uppers' mounts use (`keepUserns`), once made.
 upper_userns: ?[]const u8 = null,
+/// What an earlier step left running, and the sandbox it is in.
+kept: ?KeptSandbox = null,
+/// How many processes' cgroups were made beside what a step left running (`cgroup.Job.entered`).
+entered: std.atomic.Value(u32) = .init(0),
 upper_userns_tried: bool = false,
 /// Whether a step's upper may be written through an idmapped mount (`idmappedUpper`): the
 /// config's say, `Config.idmapped_upper`.
@@ -543,6 +547,33 @@ pub const Layer = struct {
     canonical: bool = false,
     /// Its shift to the canonical ids failed part way (`canonicalize`): never shifted again.
     poisoned: bool = false,
+    /// The layer of a step whose processes went on (`KeptSandbox`), and of every step that ran in
+    /// its sandbox after it: never stored, nor dropped for one of them.
+    shared: bool = false,
+};
+
+/// The sandbox of the first step that left a process running (`sandbox.Kept`), in which every later
+/// step of the job runs, as on GitHub, where the job's steps share one machine. Its layer is the
+/// stack's top until the job ends, so nothing is stored or replayed from that step on.
+const KeptSandbox = struct {
+    first: sandbox.Kept,
+    /// The helpers of later steps whose output a process of theirs still holds.
+    later: std.ArrayList(sandbox.Kept) = .empty,
+    pidfd: std.os.linux.fd_t,
+    ns: sandbox.Spec.Enter,
+    /// The binds it has.
+    binds: []const sandbox.Spec.Bind,
+
+    /// Whether its PID 1 runs: the job's limits, or a step, may have ended it and all in it.
+    fn alive(k: *const KeptSandbox) bool {
+        return !k.endedWithin(0);
+    }
+
+    fn endedWithin(k: *const KeptSandbox, ms: i32) bool {
+        var fds = [_]std.os.linux.pollfd{.{ .fd = k.pidfd, .events = std.os.linux.POLL.IN, .revents = 0 }};
+        const rc = std.os.linux.poll(&fds, 1, ms);
+        return std.os.linux.errno(rc) == .SUCCESS and rc > 0;
+    }
 };
 
 /// Past systemd's ranges: its containers' (systemd-nspawn's private users and nsresourced's,
@@ -1998,6 +2029,7 @@ pub fn deinit(b: *Backend) void {
     defer b.store_cfg.withdrawSettle(b.io);
     // First: their helpers hold the job's directory and network, and are in its cgroup. The
     // published ports go with their relay.
+    b.stopKept();
     b.stopDockerApi();
     if (b.publisher) |*p| p.stop(b.io);
     b.publisher = null;
@@ -2620,13 +2652,17 @@ pub fn execScript(
         const peak: ?cgroup.Peak = if (b.job_cgroup) |j| cgroup.Peak.open(j.stepsDir()) else null;
         defer if (peak) |p| p.close();
         const api_before = b.apiBeyond();
-        const ended = try b.exec(
-            script,
+        const ended = try b.execIn(
+            &.{ "sh", "-c", script },
             try b.envStrings(extra.items),
             files.items,
             b.uid,
             b.gid,
             live.output(),
+            null,
+            true,
+            null,
+            true,
         );
         // Killed for the task's cancel (`sandbox.finish` re-armed it): taken here, so the step's
         // own end below (its secrets' files, its output, its peak) is done whole, and the job ends
@@ -2635,7 +2671,8 @@ pub fn execScript(
         const layer = b.layers.items[b.layers.items.len - 1].path;
         // The helper removes it; when it was stopped before it could, the runner does, so no later
         // step's layers hold the secret. A mount's file (a runtime's shim) stays for the steps after.
-        for (files.items) |f| if (!f.keep) sandbox.unlinkIn(arena, layer, f.path);
+        // Not from under a mounted sandbox: the empty file a stopped step left there holds nothing.
+        if (b.kept == null) for (files.items) |f| if (!f.keep) sandbox.unlinkIn(arena, layer, f.path);
         // Every line is in: the pipe is closed only once every process of the step has ended.
         demux.flushPartial();
         try b.limitsReached(x, num);
@@ -2672,6 +2709,8 @@ pub fn execScript(
         const used_api = b.apiBeyond() != api_before;
         if (used_api and x.sh.step_debug) x.sh.append(num, "##[debug]Docker API: this step used the job's " ++
             "API beyond /_ping, /version and /info, so it is not stored for replay");
+        if (ended.kept != null and x.sh.step_debug) x.sh.append(num, "##[debug]This step left processes running: they " ++
+            "run until the job ends, and neither it nor the steps after it are stored for replay");
         if (claim.key) |k| if (ended.code == 0 and out.code == 0 and !used_api) if (live.record) |r|
             try b.publishTop(k, .step, .{ .log = r.items, .fc = all orelse "" });
         return out;
@@ -4280,7 +4319,7 @@ pub fn execOn(
     out: sandbox.Output,
     container: ?sandbox.Spec.Container,
 ) !sandbox.Ended {
-    return b.execIn(argv, env, files, uid, gid, out, container, true, null);
+    return b.execIn(argv, env, files, uid, gid, out, container, true, null, false);
 }
 
 pub const default_fetch_attempt_limit_ms: u64 = 15 * 60 * 1000;
@@ -4342,7 +4381,7 @@ pub fn execBuild(
     container: sandbox.Spec.Container,
     at: BuildAt,
 ) !sandbox.Ended {
-    return b.execIn(argv, env, at.files, uid, gid, out, container, false, at);
+    return b.execIn(argv, env, at.files, uid, gid, out, container, false, at, false);
 }
 
 /// Where a build's RUN runs in the job (`execBuild`): a Docker action's, on the job thread
@@ -4375,8 +4414,19 @@ fn execIn(
     container: ?sandbox.Spec.Container,
     new_layer: bool,
     at: ?BuildAt,
+    keep: bool,
 ) !sandbox.Ended {
     const arena = b.arena;
+    if (at == null) if (b.kept) |*k| {
+        if (k.alive()) {
+            const ended = try b.runKept(k, argv, env, files, uid, gid, out, container, keep);
+            // It was ending as the step entered it: nothing of the step has run.
+            const refused = std.mem.indexOf(u8, ended.failure, sandbox.enter_refused) != null;
+            if (!refused or !k.endedWithin(5_000)) return ended;
+        }
+        // Ended, with all in it: its layer is the job's as any step's is, and the next goes on it.
+        b.stopKept();
+    };
     // Never under an API build: the step it runs during has the layers as they are.
     const api = if (at) |x| x.api else false;
     if (!api and b.layers.items.len >= b.flatten_at) b.flattenTimed() catch |e| return if (e == error.LayerNotShifted or e == error.Canceled) e else .{
@@ -4387,7 +4437,146 @@ fn execIn(
     // A container with an owner has its own idmaps of the job's directory (`sandbox.jobView`).
     const owned = if (container) |c| c.owner != null else false;
     const idmapped = new_layer and !owned and b.upperIdmapped() and try b.idmappedUpper();
-    return b.runIn(argv, env, files, uid, gid, out, container, new_layer, idmapped, at);
+    return b.runIn(argv, env, files, uid, gid, out, container, new_layer, idmapped, at, keep);
+}
+
+/// Every process an earlier step left running killed, and their sandbox gone.
+fn stopKept(b: *Backend) void {
+    var k = b.kept orelse return;
+    b.kept = null;
+    k.first.stop(b.io);
+    for (k.later.items) |*l| l.stop(b.io);
+    if (b.job_cgroup) |j| j.unleave(b.arena);
+    for ([_]std.os.linux.fd_t{ k.pidfd, k.ns.user, k.ns.mnt, k.ns.uts, k.ns.ipc, k.ns.pid, k.ns.net, k.ns.root }) |fd|
+        _ = std.os.linux.close(fd);
+}
+
+/// The sandbox of a step that ended with processes running, for the steps after it. One that
+/// cannot be entered (its processes ended meanwhile) is stopped, as if it had left none.
+fn keepSandbox(b: *Backend, kept_in: sandbox.Kept) !void {
+    var kept = kept_in;
+    const opened = openSandbox(b.arena, kept.pid) orelse return kept.stop(b.io);
+    b.kept = .{ .first = kept, .pidfd = opened.pidfd, .ns = opened.ns, .binds = b.binds };
+    b.layers.items[b.layers.items.len - 1].shared = true;
+    b.sameOomScore(kept);
+    if (b.job_cgroup) |j| if (!j.leave(b.arena, b.io))
+        logfmt.warn("native_left_cgroup", "path={f} why=not_moved", .{logfmt.q(j.dir)});
+}
+
+/// PID 1 made as unlikely a victim of the kernel's as its helper is (`sandbox.OomScore`). Best effort.
+fn sameOomScore(b: *Backend, kept: sandbox.Kept) void {
+    const helper = kept.child.id orelse return;
+    var from: [64]u8 = undefined;
+    var to: [64]u8 = undefined;
+    var buf: [16]u8 = undefined;
+    const cwd = std.Io.Dir.cwd();
+    const score = cwd.readFile(b.io, std.fmt.bufPrint(&from, "/proc/{d}/oom_score_adj", .{helper}) catch return, &buf) catch return;
+    cwd.writeFile(b.io, .{
+        .sub_path = std.fmt.bufPrint(&to, "/proc/{d}/oom_score_adj", .{kept.pid}) catch return,
+        .data = score,
+        .flags = .{ .truncate = false },
+    }) catch |e| logfmt.warn("native_left_oom_score", "why={t}", .{e});
+}
+
+/// PID 1's namespaces and root, and a pidfd of it that shows, once they are open, that it still ran.
+/// Its helper has not waited for it, so its pid is no other process's.
+fn openSandbox(arena: Allocator, pid: std.os.linux.pid_t) ?struct { pidfd: std.os.linux.fd_t, ns: sandbox.Spec.Enter } {
+    var fds: [8]std.os.linux.fd_t = undefined;
+    const names = [_][]const u8{ "ns/user", "ns/mnt", "ns/uts", "ns/ipc", "ns/pid", "ns/net", "root" };
+    var n: usize = 0;
+    var ok = false;
+    defer if (!ok) for (fds[0..n]) |fd| {
+        _ = std.os.linux.close(fd);
+    };
+    const pidfd = std.os.linux.pidfd_open(pid, 0);
+    if (std.os.linux.errno(pidfd) != .SUCCESS) return null;
+    fds[0] = std.math.cast(std.os.linux.fd_t, pidfd) orelse return null;
+    n = 1;
+    for (names, 0..) |name, i| {
+        const path = std.fmt.allocPrintSentinel(arena, "/proc/{d}/{s}", .{ pid, name }, 0) catch return null;
+        const root = i == names.len - 1;
+        const rc = std.os.linux.open(path, .{ .ACCMODE = .RDONLY, .PATH = root, .DIRECTORY = root, .CLOEXEC = true }, 0);
+        if (std.os.linux.errno(rc) != .SUCCESS) return null;
+        fds[n] = std.math.cast(std.os.linux.fd_t, rc) orelse return null;
+        n += 1;
+    }
+    ok = true;
+    return .{ .pidfd = fds[0], .ns = .{
+        .user = fds[1],
+        .mnt = fds[2],
+        .uts = fds[3],
+        .ipc = fds[4],
+        .pid = fds[5],
+        .net = fds[6],
+        .root = fds[7],
+    } };
+}
+
+/// An exec in the sandbox an earlier step left running (`sandbox.enterStep`), or a Docker action's
+/// `container` over its files. What it writes is in that sandbox's layer: no layer is pushed.
+fn runKept(
+    b: *Backend,
+    k: *KeptSandbox,
+    argv: []const []const u8,
+    env: []const []const u8,
+    files: []const sandbox.Spec.File,
+    uid: u32,
+    gid: u32,
+    out: sandbox.Output,
+    container: ?sandbox.Spec.Container,
+    keep: bool,
+) !sandbox.Ended {
+    const arena = b.arena;
+    var enter = k.ns;
+    const group = try b.job_cgroup.?.entered(arena, b.entered.fetchAdd(1, .monotonic));
+    enter.step_cgroup = try std.fmt.allocPrint(arena, "{s}" ++ cgroup.entered_step, .{group});
+    var binds: std.ArrayList(sandbox.Spec.Bind) = .empty;
+    for (b.binds) |bd| {
+        const has = for (k.binds) |o| {
+            if (std.mem.eql(u8, o.at, bd.at)) break true;
+        } else false;
+        if (!has) try binds.append(arena, bd);
+    }
+    enter.binds = binds.items;
+    if (container != null and b.uid != 0) {
+        const owner = container.?.owner;
+        enter.give = if (owner) |o| .{ .uid = o.uid, .gid = o.gid } else .{ .uid = b.uid, .gid = b.gid };
+    }
+    const groups = if (container) |c| (if (c.owner) |o| o.groups else &.{}) else if (uid == b.uid and gid == b.gid) b.groups else &.{};
+    volumes.endEpochs(b.io, b.binds);
+    const gate = b.api_builds;
+    if (gate) |g| g.open(b);
+    const run = sandbox.run(arena, b.io, b.how.argv_prefix, .{
+        .root = b.dir,
+        .lowers = &.{},
+        .upper = "",
+        .work = "W",
+        .merged = "M",
+        .workdir = b.workdir,
+        .uid = uid,
+        .gid = gid,
+        .groups = groups,
+        .argv = argv,
+        .env = env,
+        .files = files,
+        .binds = b.binds,
+        .userns = b.how.userns,
+        .id_base = b.idBase(),
+        .id_count = ids_per_slot,
+        .netns = b.networkPath() catch null,
+        .mount_points = if (b.docker_api_server != null) api_mount_points else mount_points,
+        .cgroup = group,
+        .volume_id_base = volumeIdBase(b.subid_base),
+        .container = container,
+        .container_opts = b.sandbox_opts,
+        .keep = keep and container == null,
+        .enter = enter,
+    }, &b.running, out);
+    if (gate) |g| g.close();
+    const ended = try run;
+    b.timings.helper(arena, ended.helper, ended.spawned, ended.ended);
+    if (ended.kept) |held| try k.later.append(arena, held);
+    return ended;
 }
 
 /// `execIn` after its layers are in order: the step run, its upper written through an idmapped
@@ -4404,6 +4593,7 @@ fn runIn(
     new_layer: bool,
     idmapped: bool,
     at: ?BuildAt,
+    keep: bool,
 ) !sandbox.Ended {
     const arena = b.arena;
     const api = if (at) |x| x.api else false;
@@ -4441,6 +4631,9 @@ fn runIn(
         lowers[n - 1 - i] = l.name;
         canonical[n - 1 - i] = l.canonical;
     }
+    // A build while a step's sandbox is kept: it reads nothing of the job's overlay, and that
+    // sandbox's layer is another overlay's upper.
+    const live_top: usize = @intFromBool(b.kept != null);
     // Before the process exists: from then on a step may write to a tree, and no job is told of
     // the trees by a verdict again (`tool_trees.Epochs`). Every start with a volume mounted, a
     // step, an action's pre or post script, a Docker build or a set-up script alike.
@@ -4451,7 +4644,7 @@ fn runIn(
     if (gate) |g| g.open(b);
     const run = sandbox.run(arena, b.io, b.how.argv_prefix, .{
         .root = b.dir,
-        .lowers = lowers,
+        .lowers = lowers[live_top..],
         .upper = upper,
         .work = if (at) |x| x.work else "W",
         .merged = if (at) |x| x.merged else "M",
@@ -4471,14 +4664,20 @@ fn runIn(
         .netns = netns,
         .join = b.join,
         .mount_points = if (b.docker_api_server != null) api_mount_points else mount_points,
-        .cgroup = if (b.job_cgroup) |j| j.stepsDir() else null,
+        .cgroup = if (b.job_cgroup) |j| (if (b.kept == null)
+            j.stepsDir()
+        else
+            try j.entered(arena, b.entered.fetchAdd(1, .monotonic))) else null,
         .image_layers = @intCast(b.seed_layers.items.len + 1 + @intFromBool(b.cargo_layer != null)),
-        .canonical = canonical,
+        .canonical = canonical[live_top..],
         .upper_canonical = idmapped,
         .upper_userns = if (idmapped) ((try b.keepUserns()) orelse "") else "",
         .volume_id_base = volumeIdBase(b.subid_base),
         .container = container,
         .container_opts = b.sandbox_opts,
+        // Rootless, a later step could not enter it: the runtime files it needs are bound by the
+        // host's root.
+        .keep = keep and b.how.userns == .mapped and b.job_cgroup != null and b.job_cgroup.?.canKill(arena),
     }, if (at) |x| x.running else &b.running, out);
     // The builds stopped and returned before the job goes on.
     if (gate) |g| g.close();
@@ -4486,6 +4685,7 @@ fn runIn(
     // The timings are the job thread's.
     if (!api) b.timings.helper(arena, ended.helper, ended.spawned, ended.ended);
     if (new_layer) try b.pushLayer(upper, upper_path, idmapped);
+    if (ended.kept) |kept| try b.keepSandbox(kept);
     return ended;
 }
 
@@ -4616,7 +4816,7 @@ const idmapped_trial = "mkdir /idmapped-trial && echo x > /idmapped-trial/f && "
 fn tryIdmappedUpper(b: *Backend) error{Canceled}!?[]const u8 {
     const arena = b.arena;
     var out: Captured = .{ .arena = arena };
-    const ended = b.runIn(&.{ "sh", "-c", idmapped_trial }, &.{"PATH=/usr/bin:/bin"}, &.{}, 0, 0, out.output(), null, true, true, null) catch |e|
+    const ended = b.runIn(&.{ "sh", "-c", idmapped_trial }, &.{"PATH=/usr/bin:/bin"}, &.{}, 0, 0, out.output(), null, true, true, null, false) catch |e|
         return if (e == error.Canceled) error.Canceled else @errorName(e);
     const top = b.layers.pop() orelse return "no layer was made";
     defer removeTree(arena, b.io, top.path);
@@ -5036,6 +5236,7 @@ fn publishTop(b: *Backend, key: Store.Key, kind: Store.Kind, rec_in: Store.Recor
     const pend: ?Pending = if (b.pending) |p| if (std.mem.eql(u8, &p.key, &key)) p else null else null;
     if (pend) |p| rec.components = key_diff.render(arena, p.comps) catch "";
     if (rec.log.len > Store.max_record_bytes) return;
+    if (b.layers.items[b.layers.items.len - 1].shared) return;
     // Room first: once the layer has moved, the job must hold it and point at it.
     b.held.ensureUnusedCapacity(arena, 1) catch return;
     b.chain.ensureUnusedCapacity(arena, 1) catch return;
@@ -5097,7 +5298,7 @@ fn publishTop(b: *Backend, key: Store.Key, kind: Store.Kind, rec_in: Store.Recor
 /// layer nothing after it may see (`actions.readOwn`).
 pub fn dropTop(b: *Backend) void {
     const top = b.layers.getLastOrNull() orelse return;
-    if (top.key != null) return;
+    if (top.key != null or top.shared) return;
     _ = b.layers.pop();
     Store.removeTree(b.arena, b.io, top.path);
 }
@@ -5119,6 +5320,7 @@ pub fn dropPushedSince(b: *Backend, mark: u64) void {
 pub fn keyFetched(b: *Backend, what: []const u8) !void {
     if (b.store == null) return;
     const fetched = b.layers.pop() orelse return;
+    if (fetched.shared) return b.layers.appendAssumeCapacity(fetched);
     const parent = if (b.layers.items.len > 0)
         b.layers.items[b.layers.items.len - 1].key
     else
@@ -11473,6 +11675,350 @@ test "root runner: a provisioned image has the ids its script gave, however deep
     }
 }
 
+/// A job's steps in a container of the tests' image, and its log: for what a step leaves running.
+fn keptJob(arena: Allocator, tmp: *std.testing.TmpDir, steps: []const job_mod.Step) ![]const u8 {
+    try requireRoot();
+    const cfg = try testConfig(arena, tmp);
+    if (std.mem.eql(u8, cfg.cgroup.parent, "none")) {
+        const env = try std.testing.environ.createMap(arena);
+        return skip(std.mem.eql(u8, env.get("ZIG_RUNNER_REQUIRE_NATIVE") orelse "", "1"), "no cgroup for the tests' jobs");
+    }
+    const img = try testregistry.testImage(arena, "test/img", "1", try testImageLayers(arena), "\"PATH=/usr/bin:/bin\"", true);
+    var server: testregistry.Server = .{ .routes = img.routes };
+    try server.start();
+    defer server.stop();
+    var job = testJob(steps);
+    job.container = .{ .name = "", .image = .{ .lit = try server.image(arena, "test/img:1") } };
+    var w: std.Io.Writer.Allocating = .init(arena);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+    const res = try job_steps.run(arena, std.testing.io, .{
+        .native = cfg,
+        .step_user = .root,
+        .gpa = std.testing.allocator,
+    }, job, &log);
+    errdefer std.debug.print("{s}\n", .{w.written()});
+    try std.testing.expect(res.succeeded);
+    return w.written();
+}
+
+/// A script that leaves a process running, so its sandbox is kept for the steps after it. A test of
+/// what then happens ends with `left_runs` and `expectLeft`: without a sandbox kept, it would pass
+/// for the wrong reason.
+pub const leaves = "sleep 600 >/dev/null 2>&1 &\necho $! > /tmp/left\n";
+
+/// A script that says what the process of `leaves` is, if that step ran.
+pub const left_runs = "if [ -e /tmp/left ]; then echo \"left=$(tr '\\0' ' ' < /proc/$(cat /tmp/left)/cmdline)\"; fi\n";
+
+/// That the process of `leaves` still ran at `left_runs`, where a sandbox can be kept: as root, with
+/// a cgroup.
+pub fn expectLeft(cfg: Config, text: []const u8) !void {
+    if (std.os.linux.geteuid() != 0) return;
+    try std.testing.expect(!std.mem.eql(u8, cfg.cgroup.parent, "none"));
+    try expectLines(text, &.{"left=sleep 600"});
+}
+
+/// A shell's wait for a condition, for a minute at the most, then a failure that names it: a test
+/// whose condition never comes fails, and does not hang.
+const wait_until = "wait_until() { for i in $(seq 1200); do eval \"$1\" && return 0; sleep .05; done; echo \"never: $1\"; exit 1; }\n";
+
+/// A script that leaves a process writing the time to `/tmp/beat` (`beating`).
+const beats = wait_until ++ "(while :; do date +%s%N > /tmp/beat.new; mv /tmp/beat.new /tmp/beat; sleep .1; done) >/dev/null 2>&1 &\n" ++
+    "wait_until '[ -e /tmp/beat ]'\n";
+
+/// A script that says whether `/tmp/beat`, which a process of an earlier step keeps writing, changes.
+const beating = "a=$(cat /tmp/beat); for i in $(seq 300); do [ \"$(cat /tmp/beat)\" = \"$a\" ] || { echo beating; exit 0; }; sleep .1; done; exit 1";
+
+fn expectLogged(text: []const u8, wanted: []const []const u8) !void {
+    for (wanted) |want| std.testing.expect(std.mem.indexOf(u8, text, want) != null) catch |e| {
+        std.debug.print("not in the log: {s}\n{s}\n", .{ want, text });
+        return e;
+    };
+}
+
+test "root runner: what a step leaves running lives until the job ends, with its files, sockets, pid and memory" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const text = try keptJob(arena, &tmp, &.{
+        testStep(wait_until ++ "(while :; do date +%s%N > /tmp/beat.new; mv /tmp/beat.new /tmp/beat; sleep .1; done) >/dev/null 2>&1 &\n" ++
+            "echo $! > /tmp/pid; echo shared > /dev/shm/s\n" ++
+            "python3 -c 'import socket,os\ns=socket.socket(socket.AF_UNIX); s.bind(\"/tmp/sock\"); s.listen()\n" ++
+            "while True:\n c,_=s.accept(); c.sendall(b\"answered\\n\"); c.close()' >/dev/null 2>&1 &\n" ++
+            "wait_until '[ -e /tmp/beat ] && [ -S /tmp/sock ]'; echo out=1 >> $GITHUB_OUTPUT; echo V=from-first >> $GITHUB_ENV"),
+        testStep(beating),
+        testStep("cat /dev/shm/s; echo v=$V; python3 -c 'import socket\ns=socket.socket(socket.AF_UNIX); s.connect(\"/tmp/sock\"); print(\"socket\", s.recv(99).decode())'"),
+        testStep(wait_until ++ "echo written > /tmp/later; kill $(cat /tmp/pid) && echo killed; wait_until '! kill -0 $(cat /tmp/pid) 2>/dev/null'"),
+        testStep("[ -d /proc/$(cat /tmp/pid) ] || echo stopped; cat /tmp/later"),
+    });
+    try expectLogged(text, &.{ "] beating", "] shared", "v=from-first", "socket answered", "] killed", "] stopped", "] written" });
+}
+
+test "root runner: a step that leaves nothing running keeps no sandbox, and one whose output is held still ends" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The second step's process holds its output and prints for ever; the third leaves one too,
+    // in the second's sandbox. Their own output is whole, and neither process is ended by its print.
+    const text = try keptJob(arena, &tmp, &.{
+        testStep("(sleep .01; echo late) & seq 1 20000 | tail -1; test $$ -ne 1"),
+        testStep(wait_until ++ "(while echo noise; do date +%s%N > /tmp/n; mv /tmp/n /tmp/beat; sleep .01; done) & wait_until '[ -e /tmp/beat ]'; echo second"),
+        testStep(wait_until ++ "(while echo more; do date +%s%N > /tmp/m; mv /tmp/m /tmp/beat2; sleep .01; done) & wait_until '[ -e /tmp/beat2 ]'; seq 1 20000 | tail -1; echo third"),
+        testStep(beating),
+        testStep(wait_until ++ "cp /tmp/beat2 /tmp/was; wait_until '! cmp -s /tmp/beat2 /tmp/was'; echo both"),
+    });
+    try expectLogged(text, &.{ "] late", "] 20000", "] second", "] third", "] beating", "] both" });
+}
+
+test "root runner: a step cancelled in the sandbox an earlier one left goes alone, and the job's end takes the rest" {
+    try requireRoot();
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    const parent = try testCgroup(arena, &cfg);
+    defer parent.remove(arena);
+    // One that hears its signal, and one that ignores every signal, with a session of its own.
+    for ([_]struct { script: []const u8, when: []const u8, said: []const u8, grace_ms: i64 }{
+        .{ .script = "trap 'echo cleaned\"\"-up' INT\nsleep 613.91\necho not\"\"-this", .when = "613.91", .said = "cleaned-up", .grace_ms = 30_000 },
+        .{ .script = "trap '' INT TERM HUP\nsetsid sleep 613.92 &\nsleep 613.92\necho not\"\"-this", .when = "613.92", .said = "killing it", .grace_ms = 2_000 },
+    }) |c| {
+        var last = testStep(beating);
+        last.condition = "always()";
+        const r = try runCancelled(arena, cfg, testJob(&.{ testStep(beats ++ "sleep 613.93 >/dev/null 2>&1 &"), testStep(c.script), last }), .{
+            .when = c.when,
+            .grace_ms = c.grace_ms,
+        });
+        errdefer std.debug.print("took {d} ms:\n{s}\n", .{ r.took_ms, r.text });
+        try std.testing.expectEqual(job_steps.Outcome.cancelled, r.res.steps[1].outcome);
+        try expectLines(r.text, &.{c.said});
+        try std.testing.expect(std.mem.indexOf(u8, r.text, "not-this") == null);
+        try std.testing.expect(!processRuns(c.when));
+        try std.testing.expect(!processRuns("613.93"));
+        // The `always()` step ran where the ladder left it time.
+        if (c.grace_ms > sigint_ms) {
+            try std.testing.expectEqual(job_steps.Outcome.success, r.res.steps[2].outcome);
+            try expectLines(r.text, &.{"] beating"});
+        }
+        // No cgroup of a job is left.
+        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, parent.dir, .{ .iterate = true });
+        defer dir.close(std.testing.io);
+        var it = dir.iterate();
+        while (try it.next(std.testing.io)) |e| try std.testing.expect(e.kind != .directory);
+    }
+}
+
+test "root runner: out of memory in the sandbox a step left takes the step or what was left, and the job goes on" {
+    try requireRoot();
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    const parent = try testCgroup(arena, &cfg);
+    defer parent.remove(arena);
+    // Under a smaller limit the kernel delays a hog for long before it kills it (`cgroup.reclaimHigh`).
+    cfg.cgroup.memory_max_mb = 512;
+    const hog = "python3 -c 'x = []\nfor _ in range(128): x.append(b\"x\" * (8 << 20))\nprint(\"no limit\", \"stopped it\")'";
+    // A step's own hog goes with its step; what an earlier step left stays.
+    var after = testStep(beating);
+    after.condition = "always()";
+    const own = try runNativeJob(arena, cfg, testJob(&.{ testStep(beats), testStep(hog), after }), .root);
+    errdefer std.debug.print("{s}\n", .{own.text});
+    try std.testing.expect(own.res.steps[1].outcome != .success);
+    try std.testing.expectEqual(job_steps.Outcome.success, own.res.steps[2].outcome);
+    try expectLines(own.text, &.{ "The job reached its memory limit (512 MB", "] beating" });
+    try std.testing.expect(std.mem.indexOf(u8, own.text, "no limit stopped it") == null);
+    // A hog left running goes, and what holds the sandbox never does, though the kernel may kill a
+    // second process while the first one's memory is being freed (Linux 7.0). That is the largest,
+    // here the running step's, and the hog may still be ending when the next step starts: so two
+    // steps wait for its end, either of which may be taken, and only the one after them is judged.
+    const second = testStep(wait_until ++ "python3 -c 'import time; x = b\"x\" * (30 << 20); time.sleep(60)' & touch /tmp/go; wait_until '[ -s /tmp/hog ]'; kill $!");
+    var third = second;
+    third.condition = "always()";
+    var last = testStep("echo \"the hog: $(cat /tmp/hog)\"; echo \"scores: $(for p in 1 self; do cat /proc/$p/oom_score_adj; done | tr '\\n' ' ')\"; " ++ beating);
+    last.condition = "always()";
+    const left = try runNativeJob(arena, cfg, testJob(&.{
+        testStep(beats ++ "(wait_until '[ -e /tmp/go ]'; " ++ hog ++ " || echo $? > /tmp/hog) >/dev/null 2>&1 &"),
+        second,
+        third,
+        last,
+    }), .root);
+    errdefer std.debug.print("{s}\n", .{left.text});
+    try std.testing.expectEqual(job_steps.Outcome.success, left.res.steps[3].outcome);
+    try expectLines(left.text, &.{ "the hog: 137", "] beating" });
+    // The sandbox's PID 1 has the runner's own score, a step's processes theirs.
+    var own_buf: [16]u8 = undefined;
+    const own_score = std.mem.trim(u8, try std.Io.Dir.cwd().readFile(std.testing.io, "/proc/self/oom_score_adj", &own_buf), " \n");
+    try expectLines(left.text, &.{try std.fmt.allocPrint(arena, "scores: {s} 500", .{own_score})});
+}
+
+/// Every process that a step of the jobs under `jobs` left running killed, and their PID 1, once the
+/// file `marker` is there: this test's own, where a process's name could be another run's.
+fn killKept(jobs: []const u8, marker: []const u8) void {
+    const io = std.testing.io;
+    for (0..600) |_| {
+        if (std.Io.Dir.cwd().access(io, marker, .{})) |_| break else |_| {}
+        io.sleep(.fromMilliseconds(100), .awake) catch return;
+    } else return;
+    var dir = std.Io.Dir.cwd().openDir(io, jobs, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |e| {
+        if (e.kind != .directory) continue;
+        var buf: [256]u8 = undefined;
+        const at = std.fmt.bufPrint(&buf, "{s}/steps/left/cgroup.kill", .{e.name}) catch return;
+        const f = dir.openFile(io, at, .{ .mode = .write_only }) catch continue;
+        defer f.close(io);
+        f.writeStreamingAll(io, "1") catch |err| std.debug.print("cgroup.kill: {t}\n", .{err});
+    }
+}
+
+test "root runner: the sandbox a step left killed under a later step fails that one, and the next has its files" {
+    try requireRoot();
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = try cachedConfig(arena, &tmp);
+    var cfg = c.cfg;
+    const parent = try testCgroup(arena, &cfg);
+    defer parent.remove(arena);
+    var killer = try std.testing.io.concurrent(killKept, .{ parent.dir, try std.fmt.allocPrint(arena, "{s}/second", .{c.shared}) });
+    defer killer.cancel(std.testing.io);
+    var after = testStep("cat first second; " ++ leaves);
+    after.condition = "always()";
+    var last = testStep("cat first second; " ++ left_runs);
+    last.condition = "always()";
+    const r = try runNativeJob(arena, cfg, testJob(&.{
+        testStep("echo by-first > first; " ++ leaves),
+        testStep("echo by-second > second; touch /shared/second; sleep 60"),
+        after,
+        last,
+    }), .root);
+    errdefer std.debug.print("{s}\n", .{r.text});
+    try std.testing.expectEqual(job_steps.Outcome.failure, r.res.steps[1].outcome);
+    for (r.res.steps[2..4]) |st| try std.testing.expectEqual(job_steps.Outcome.success, st.outcome);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.text, "] by-first"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.text, "] by-second"));
+    try expectLeft(cfg, r.text);
+}
+
+test "root runner: a step that ends the last process an earlier one left goes on, as do the steps after it" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // As an action that starts a server and shuts it down in its post step. A process orphaned
+    // after that is reaped still, and one left then runs on.
+    const text = try keptJob(arena, &tmp, &.{
+        testStep(wait_until ++ leaves),
+        testStep(wait_until ++ "kill $(cat /tmp/left); wait_until '[ ! -e /proc/'$(cat /tmp/left)' ]'\n" ++
+            "sleep 1; (sh -c 'echo $$ > /tmp/orphan' &); wait_until '[ -s /tmp/orphan ]'\n" ++
+            "wait_until '[ ! -e /proc/'$(cat /tmp/orphan)' ]'; echo went-on"),
+        testStep("echo nothing-left; " ++ leaves),
+        testStep(left_runs),
+    });
+    try expectLogged(text, &.{ "went-on", "nothing-left", "left=sleep 600" });
+}
+
+test "root runner: a step that meets the kept sandbox as it ends runs in one of its own, on its files" {
+    try requireRoot();
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const linux = std.os.linux;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    const parent = try testCgroup(arena, &cfg);
+    defer parent.remove(arena);
+    var b = try init(arena, std.testing.io, std.testing.allocator, cfg);
+    defer b.deinit();
+    const env: []const []const u8 = &.{"PATH=/usr/bin:/bin"};
+    var out: Captured = .{ .arena = arena };
+    _ = try b.execIn(&.{ "sh", "-c", "echo by-first > /tmp/first; " ++ leaves }, env, &.{}, 0, 0, out.output(), null, true, null, true);
+    const k = if (b.kept) |*k| k else return error.TestUnexpectedResult;
+
+    // A PID 1 ends only once every process of its namespace is waited for. One that is this test's
+    // child, killed with it and not waited for, holds it there: ending, not yet ended.
+    const own = linux.open("/proc/self/ns/pid", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    const own_fd = std.math.cast(linux.fd_t, own) orelse return error.TestUnexpectedResult;
+    defer _ = linux.close(own_fd);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setns(k.ns.pid, linux.CLONE.NEWPID)));
+    const forked = linux.fork();
+    if (forked == 0) while (true) {
+        _ = linux.poll(&.{}, 0, -1);
+    };
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setns(own_fd, linux.CLONE.NEWPID)));
+    const child = std.math.cast(linux.pid_t, forked) orelse return error.TestUnexpectedResult;
+    const Reaper = struct {
+        fn run(pid: linux.pid_t) void {
+            // After the step below has met it. Sooner or later, the step ends as it should.
+            std.testing.io.sleep(.fromMilliseconds(500), .awake) catch {};
+            var status: i32 = 0;
+            _ = linux.waitpid(pid, &status, 0);
+        }
+    };
+    _ = linux.kill(k.first.pid, .KILL);
+    var info: linux.siginfo_t = undefined;
+    const ended_child = linux.waitid(.PID, child, &info, linux.W.EXITED | linux.W.NOWAIT, null);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(ended_child));
+    try std.testing.expect(k.alive());
+    const reaper_thread = try std.Thread.spawn(.{}, Reaper.run, .{child});
+    defer reaper_thread.join();
+    const next = try b.execIn(&.{ "sh", "-c", "cat /tmp/first" }, env, &.{}, 0, 0, out.output(), null, true, null, true);
+    try std.testing.expectEqualStrings("", next.failure);
+    try std.testing.expectEqual(@as(i32, 0), next.code);
+    try std.testing.expect(std.mem.indexOf(u8, out.text.items, "by-first") != null);
+    try std.testing.expect(b.kept == null);
+}
+
+test "root runner: steps in the sandbox an earlier one left: the runner user's, their secrets, hashFiles, and none stored" {
+    try requireRoot();
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = try cachedConfig(arena, &tmp);
+    try runnerRootfs(arena, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const s0 = testStep("echo x >> /shared/s0; printf one > lock.txt");
+    const s1 = testStep("echo x >> /shared/s1; printf two > lock.txt; " ++ beats);
+    var s2 = testStep("echo x >> /shared/s2; echo key=$K. uid=$(id -u) owner=$(stat -c %u lock.txt)");
+    s2.env = &.{.{ .name = "K", .value = .{ .expr = "hashFiles('**/lock.txt')" } }};
+    // A script that holds the secret itself is a file the sandbox makes, and removes.
+    var secret = testStep("echo x >> /shared/secret; echo the token has $(printf %s s3cr3t-token-value | wc -c) and $TOKEN; ls -l $0");
+    secret.env = &.{.{ .name = "TOKEN", .value = .{ .lit = "s3cr3t-token-value" } }};
+    const s4 = testStep("[ -e /tmp/zig-runner-step-3.sh ] || [ -e /tmp/zig-runner-step-4.sh ] && exit 1; grep -rl 's3cr[3]t' /tmp . && exit 1; echo no-secret-left\n" ++ beating);
+    var job = testJob(&.{ s0, s1, s2, secret, s4 });
+    job.secrets = &.{"s3cr3t-token-value"};
+    for ([_][]const u8{ "j1", "j2" }) |ran| {
+        const got = try runCachedAs(arena, c.cfg, job, ran, .runner);
+        try expectSucceeded(got);
+        try expectLines(got.text, &.{
+            try std.fmt.allocPrint(arena, "key={s}. uid=1001 owner=1001", .{&hashOfFiles(&.{"two"})}),
+            "the token has 18 and s3cr3t-token-value",
+            "] no-secret-left",
+            "] beating",
+        });
+    }
+    // The step before the one that left a process is replayed, and nothing from that one on.
+    try std.testing.expectEqual(@as(usize, 1), runs(arena, c.shared, "s0"));
+    for ([_][]const u8{ "s1", "s2", "secret" }) |name|
+        try std.testing.expectEqual(@as(usize, 2), runs(arena, c.shared, name));
+    try std.testing.expectEqual(@as(usize, 2), try storeLayers(arena, c.cfg.store));
+}
+
 test "native pre-provisioned image: pulled as the rootfs; nothing pinned, a stale pin or the setting leaves it to apt; a failed pull says why" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -15304,30 +15850,36 @@ test "native docker api: a step's docker build is built by the runner, its RUN w
         \\echo "listed: $(docker images --format '{{.Repository}}:{{.Tag}}' | sort | tr '\n' ' ')"
         \\docker tag cli:1 cli:2 && docker rmi cli:1 >/dev/null && echo "cmd: $(docker image inspect -f '{{json .Config.Cmd}}' cli:2)"
     ;
-    const job = testJob(&.{ testStep(build), testStep(later), testStep(cli) });
-    const got = try runNativeJob(arena, cfg, job, .root);
-    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
-    try std.testing.expect(got.res.succeeded);
-    try expectAll(got.text, &.{
-        "{\"stream\":\"RUN echo \\\"built for $WHO\\\"",
-        // The RUN's lines, in however many stream messages its pipe gave them: two writes are one
-        // read or two by the machine's timing.
-        "built for zr\\n",
-        "no-socket-in-run",
-        "{\"aux\":{\"ID\":\"sha256:",
-        "Successfully tagged mine:1",
-        "inspect: {\"Id\":\"sha256:",
-        "\"Cmd\":[\"/app/run\"]",
-        "\"RepoTags\":[\"mine:1\"]",
-        "derived: built for zr built for zr hi ",
-        "Successfully tagged derived:1",
-    });
-    if (std.mem.indexOf(u8, got.text, "cli: none") == null) try expectAll(got.text, &.{
-        "built for cli",
-        "Successfully tagged cli:1",
-        "listed: cli:1 derived:1 mine:1 ",
-        "cmd: [\"/app/run\"]",
-    });
+    // Then from the sandbox a process of an earlier step keeps (`KeptSandbox`).
+    for ([_][]const u8{ "true", leaves }) |before| {
+        // A context of its own, so that its RUNs run again.
+        const mark = try std.fmt.allocPrint(arena, "mkdir -p /tmp/ctx/app; echo {d} > /tmp/ctx/app/round; {s}", .{ before.len, before });
+        const job = testJob(&.{ testStep(mark), testStep(build), testStep(later), testStep(cli), testStep(left_runs) });
+        const got = try runNativeJob(arena, cfg, job, .root);
+        if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+        try std.testing.expect(got.res.succeeded);
+        if (before.len > "true".len) try expectLeft(cfg, got.text);
+        try expectAll(got.text, &.{
+            "{\"stream\":\"RUN echo \\\"built for $WHO\\\"",
+            // The RUN's lines, in however many stream messages its pipe gave them: two writes are one
+            // read or two by the machine's timing.
+            "built for zr\\n",
+            "no-socket-in-run",
+            "{\"aux\":{\"ID\":\"sha256:",
+            "Successfully tagged mine:1",
+            "inspect: {\"Id\":\"sha256:",
+            "\"Cmd\":[\"/app/run\"]",
+            "\"RepoTags\":[\"mine:1\"]",
+            "derived: built for zr built for zr hi ",
+            "Successfully tagged derived:1",
+        });
+        if (std.mem.indexOf(u8, got.text, "cli: none") == null) try expectAll(got.text, &.{
+            "built for cli",
+            "Successfully tagged cli:1",
+            "listed: cli:1 derived:1 mine:1 ",
+            "cmd: [\"/app/run\"]",
+        });
+    }
 }
 
 test "native docker api: a step's docker push sends the image its job built, by its digests; a root runner's job not to the host's loopback" {
@@ -16431,30 +16983,34 @@ test "native docker api: docker run -v binds the asking step's own paths, both w
     const second =
         \\echo "next step saw: $(cat "$PWD/bt/w")"
     ;
-    const got = try runNativeJob(arena, cfg, testJob(&.{ testStep(first), testStep(second) }), .root);
-    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
-    try std.testing.expect(got.res.succeeded);
-    try expectAll(got.text, &.{
-        "file stdout: from-the-step",
-        "again: from-the-container",
-        "next step saw: from-the-container",
-        "Read-only file system",
-        "ro left: f ",
-        "link stdout: step-copy",
-        "made: in-made owner=0 step=0",
-        "create mount: \"message\":\"invalid mount config for type \\\"bind\\\": bind source path does not exist:",
-        " 400",
-        "mount made: no",
-    });
-    try std.testing.expect(std.mem.indexOf(u8, got.text, "host-secret") == null);
-    // The container sees the step's files with the owners the step sees.
-    // The last: the first is the script's own line, echoed.
-    const owners = std.mem.lastIndexOf(u8, got.text, "owners: step=") orelse return error.TestUnexpectedResult;
-    const line = got.text[owners..][0 .. std.mem.indexOfScalar(u8, got.text[owners..], '\n') orelse got.text.len - owners];
-    var it = std.mem.splitSequence(u8, line["owners: step=".len..], " container=");
-    const step_owner = it.next().?;
-    try std.testing.expect(step_owner.len > 0);
-    try std.testing.expectEqualStrings(step_owner, it.next() orelse "");
+    // Then from the sandbox a process of an earlier step keeps (`KeptSandbox`).
+    for ([_][]const u8{ "true", leaves }) |before| {
+        const got = try runNativeJob(arena, cfg, testJob(&.{ testStep(before), testStep(first), testStep(second), testStep(left_runs) }), .root);
+        if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+        try std.testing.expect(got.res.succeeded);
+        if (before.len > "true".len) try expectLeft(cfg, got.text);
+        try expectAll(got.text, &.{
+            "file stdout: from-the-step",
+            "again: from-the-container",
+            "next step saw: from-the-container",
+            "Read-only file system",
+            "ro left: f ",
+            "link stdout: step-copy",
+            "made: in-made owner=0 step=0",
+            "create mount: \"message\":\"invalid mount config for type \\\"bind\\\": bind source path does not exist:",
+            " 400",
+            "mount made: no",
+        });
+        try std.testing.expect(std.mem.indexOf(u8, got.text, "host-secret") == null);
+        // The container sees the step's files with the owners the step sees.
+        // The last: the first is the script's own line, echoed.
+        const owners = std.mem.lastIndexOf(u8, got.text, "owners: step=") orelse return error.TestUnexpectedResult;
+        const line = got.text[owners..][0 .. std.mem.indexOfScalar(u8, got.text[owners..], '\n') orelse got.text.len - owners];
+        var it = std.mem.splitSequence(u8, line["owners: step=".len..], " container=");
+        const step_owner = it.next().?;
+        try std.testing.expect(step_owner.len > 0);
+        try std.testing.expectEqualStrings(step_owner, it.next() orelse "");
+    }
 }
 
 test "native docker api: a container's setuid programs work as in Docker, reaching the job's root and no more; SecurityOpt no-new-privileges blocks them" {

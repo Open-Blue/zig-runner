@@ -306,7 +306,11 @@ pub fn run(
     defer Backend.removeTree(arena, b.io, upper_path);
     if (b.how.userns == .mapped) {
         const p = try arena.dupeSentinel(u8, upper_path, 0);
-        _ = std.os.linux.chown(p, b.idBase(), b.idBase());
+        // The container's root's: over a kept sandbox, its ids and the job's user's are exchanged
+        // (`sandbox.swappedUserns`), and that user may be root.
+        const root: u32 = if (b.kept != null and b.uid == 0) step_user.uid else 0;
+        const root_gid: u32 = if (b.kept != null and b.gid == 0) step_user.gid else 0;
+        _ = std.os.linux.chown(p, b.idBase() + root, b.idBase() + root_gid);
         _ = std.os.linux.chmod(p, 0o755);
     }
 
@@ -354,7 +358,9 @@ pub fn run(
     // The layer's ids are the slot's host ids, or the canonical ones when its upper was written
     // through an idmapped mount (`Backend.idmappedUpper`).
     const host_base: u32 = if (b.layers.items[b.layers.items.len - 1].canonical) 0 else b.idBase();
-    if (b.how.userns == .mapped and b.uid != 0) for (try shares(arena, x.ev.workspace)) |sh|
+    // A kept sandbox's layer is mounted, and holds what other steps wrote too: there the action's
+    // helper has done it (`sandbox.giveChanged`).
+    if (b.kept == null and b.how.userns == .mapped and b.uid != 0) for (try shares(arena, x.ev.workspace)) |sh|
         ownShared(b.io, layer, sh.from, host_base + b.uid, host_base + b.gid);
     var answer: std.Io.Writer.Allocating = .init(arena);
     try std.json.Stringify.value(.{
@@ -1541,34 +1547,39 @@ test "on a root runner, what a Docker action writes in the workspace is the runn
     const tmp_dir = try std.fmt.allocPrintSentinel(arena, "{s}/tmp", .{cfg.rootfs}, 0);
     try std.testing.expectEqual(@as(usize, 0), std.os.linux.chmod(tmp_dir, 0o1777));
 
-    var s1 = testStep("echo kept > kept.txt");
-    s1.name = "job";
-    const s2 = dockerStep("zr-test/tool:1", &.{
-        .{ .name = "entrypoint", .value = .{ .lit = "sh" } },
-        .{ .name = "args", .value = .{ .lit = "-c \"id -u; echo made > made.txt; mkdir sub; " ++
-            "echo x > sub/f; ln -s /etc/passwd link; echo changed >> kept.txt\"" } },
-    });
-    const s3 = testStep("id -u; echo more >> made.txt && echo more >> sub/f && " ++
-        "echo more >> kept.txt && stat -c 'owner %u' made.txt sub sub/f kept.txt . && " ++
-        "stat -c 'link %u' /etc/passwd");
-    const job = testJob(&.{ s1, s2, s3 });
+    // The second time with a process the first step leaves running, whose sandbox the action and
+    // the steps after it then share (`Backend.KeptSandbox`).
+    for ([_][]const u8{ "", Backend.leaves }) |left| {
+        var s1 = testStep(try std.fmt.allocPrint(arena, "{s}echo kept > kept.txt", .{left}));
+        s1.name = "job";
+        const s2 = dockerStep("zr-test/tool:1", &.{
+            .{ .name = "entrypoint", .value = .{ .lit = "sh" } },
+            .{ .name = "args", .value = .{ .lit = "-c \"id -u; echo made > made.txt; mkdir sub; " ++
+                "echo x > sub/f; ln -s /etc/passwd link; echo changed >> kept.txt\"" } },
+        });
+        const s3 = testStep("id -u; echo more >> made.txt && echo more >> sub/f && " ++
+            "echo more >> kept.txt && stat -c 'owner %u' made.txt sub sub/f kept.txt . && " ++
+            "stat -c 'link %u' /etc/passwd\n" ++ Backend.left_runs);
+        const job = testJob(&.{ s1, s2, s3 });
 
-    var w: std.Io.Writer.Allocating = .init(arena);
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
-    const res = try job_steps.run(arena, io, .{
-        .native = cfg,
-        .step_user = .runner,
-        .gpa = std.testing.allocator,
-    }, job, &log);
-    const text = w.written();
-    errdefer std.debug.print("{s}\n", .{text});
-    for (res.steps) |st| try std.testing.expectEqual(job_steps.Outcome.success, st.outcome);
-    // The action ran as root, the step after it as the runner user, and every file the action
-    // made or changed is the runner user's; the symlink's target was not followed.
-    try std.testing.expect(std.mem.indexOf(u8, text, "step 2 stdout] 0") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "step 3 stdout] 1001") != null);
-    try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, text, "owner 1001"));
-    try std.testing.expect(std.mem.indexOf(u8, text, "link 0") != null);
+        var w: std.Io.Writer.Allocating = .init(arena);
+        var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+        const res = try job_steps.run(arena, io, .{
+            .native = cfg,
+            .step_user = .runner,
+            .gpa = std.testing.allocator,
+        }, job, &log);
+        const text = w.written();
+        errdefer std.debug.print("{s}\n", .{text});
+        for (res.steps) |st| try std.testing.expectEqual(job_steps.Outcome.success, st.outcome);
+        // The action ran as root, the step after it as the runner user, and every file the action
+        // made or changed is the runner user's; the symlink's target was not followed.
+        try std.testing.expect(std.mem.indexOf(u8, text, "step 2 stdout] 0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "step 3 stdout] 1001") != null);
+        try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, text, "owner 1001"));
+        try std.testing.expect(std.mem.indexOf(u8, text, "link 0") != null);
+        if (left.len > 0) try Backend.expectLeft(cfg, text);
+    }
 
     // The action as the job's first step makes the file commands' directory, as root: the
     // runner user's step after it still writes its own there (runner-bench's e2e `docker` job).
@@ -1726,11 +1737,14 @@ test "on a root runner, a Docker action as the image's USER writes the workspace
     const tmp_dir = try std.fmt.allocPrintSentinel(arena, "{s}/tmp", .{cfg.rootfs}, 0);
     try std.testing.expectEqual(@as(usize, 0), std.os.linux.chmod(tmp_dir, 0o1777));
 
-    for ([_]struct { user: runner_config.StepUser, job: u32 }{
+    for ([_]struct { user: runner_config.StepUser, job: u32, left: []const u8 = "" }{
         .{ .user = .runner, .job = 1001 },
         .{ .user = .root, .job = 0 },
+        // Over the sandbox of a process the first step leaves running (`Backend.KeptSandbox`).
+        .{ .user = .runner, .job = 1001, .left = Backend.leaves },
+        .{ .user = .root, .job = 0, .left = Backend.leaves },
     }) |c| {
-        var s1 = testStep("echo kept > kept.txt; mkdir keep-dir; echo in-dir > keep-dir/f");
+        var s1 = testStep(try std.fmt.allocPrint(arena, "{s}echo kept > kept.txt; mkdir keep-dir; echo in-dir > keep-dir/f", .{c.left}));
         s1.name = "job";
         // As the image's user: it reads and changes what the job made, makes its own files and
         // directories, writes its file commands and /github/home, has its group, and writes
@@ -1749,7 +1763,7 @@ test "on a root runner, a Docker action as the image's USER writes the workspace
         const s3 = testStep("id -u; echo more >> made.txt && echo more >> sub/f && " ++
             "echo more >> kept.txt && stat -c 'owner %u' made.txt sub sub/f kept.txt . && " ++
             "stat -c 'home %u' /github/home/h && test \"$FROM_ACTION\" = yes && echo env ok; " ++
-            "ls keep-dir | wc -l");
+            "ls keep-dir | wc -l\n" ++ Backend.left_runs);
         const job = testJob(&.{ s1, s2, s3 });
 
         var w: std.Io.Writer.Allocating = .init(arena);
@@ -1772,6 +1786,7 @@ test "on a root runner, a Docker action as the image's USER writes the workspace
         try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, text, owner));
         const home_owner = try std.fmt.allocPrint(arena, "home {d}", .{c.job});
         try std.testing.expect(std.mem.indexOf(u8, text, home_owner) != null);
+        if (c.left.len > 0) try Backend.expectLeft(cfg, text);
 
         // The action as the job's first step, as the image's user: its file commands are
         // applied, and the job's user's step after it writes its own beside them.

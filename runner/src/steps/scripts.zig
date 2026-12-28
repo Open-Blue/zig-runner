@@ -118,7 +118,11 @@ pub fn stepScriptFc(
 /// `tee` of both streams into a file command) would keep the pipes apart, at the price of every
 /// step's output stored twice and a process between the step and its output, and was not worth
 /// it.
-pub const stream_prologue = "exec 2>&1\n";
+///
+/// The `trap` keeps this shell, which reports the step's end, through the signals a stop sends
+/// every process of the step: they are the step's own shell's to act on. A caught signal, unlike an
+/// ignored one, is back at its default in what the shell starts.
+pub const stream_prologue = "exec 2>&1\ntrap : INT TERM\n";
 
 /// `echo '<marker><kind> <n>' "$ZIG_RUNNER_MARK"`: a marker that carries the job's secret (see
 /// `mark_env`). The variable's name, not its value, is in the script, so the script text (part of
@@ -581,7 +585,7 @@ test "script quotes, applies env, shell and working directory, and propagates th
     try std.testing.expect(std.mem.indexOf(u8, w, marker ++ "begin 2") != null);
     try std.testing.expect(std.mem.endsWith(u8, w, "exit $rc\n"));
     // One stream from the first line, and markers with the job's secret by name only (#71).
-    try std.testing.expect(std.mem.startsWith(u8, w, "exec 2>&1\necho '" ++ marker ++ "begin 2' \"${ZIG_RUNNER_MARK-}\"\n"));
+    try std.testing.expect(std.mem.startsWith(u8, w, stream_prologue ++ "echo '" ++ marker ++ "begin 2' \"${ZIG_RUNNER_MARK-}\"\n"));
     // The end marker straight after the step, with nothing started in between (`writeEndMarker`).
     const end_2 = "echo '" ++ marker ++ "end 2' \"${ZIG_RUNNER_MARK-}\"\n";
     try std.testing.expect(std.mem.indexOf(u8, w, ")\nrc=$?\n" ++ end_2 ++ "rm -f ") != null);
