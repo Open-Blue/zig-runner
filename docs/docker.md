@@ -37,17 +37,8 @@ The runner reads the Dockerfile itself. It refuses `ONBUILD`, `COPY --parents`, 
 
 ## What is different
 
-- **Logging in.** `docker login` and `docker/login-action` fail with
-  `not supported by zig-runner yet: POST /v1.NN/auth`. The `docker` command can log in without a
-  daemon, so point that one step at a socket that does not exist:
-
-  ```yaml
-  - uses: docker/login-action@v4
-    env:
-      DOCKER_HOST: unix:///nonexistent
-  ```
-
-  Later steps then pull, build and push with that login.
+- **Logging in.** `docker login` and `docker/login-action` work. On a root runner they cannot reach a
+  registry on the job's own `localhost`, and neither can `docker push`.
 - **One network.** All containers of a job share one network. They find each other by name, but two
   of them cannot listen on the same port, even in two Compose networks.
 - **Ports** are published to your job, not to the machine. `localhost:8080` in a step reaches
