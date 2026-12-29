@@ -82,7 +82,6 @@ jobs:
         run: |
           prefix=$(.github/scripts/apt.sh mirror-prefix "$ARCH" "$SUITE")
           echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
-          # After the script, the sources are put back: the published image never keeps the mirror.
           [[ -z $prefix ]] || echo "suffix=$(.github/scripts/apt.sh mirror-suffix)" >> "$GITHUB_OUTPUT"
       - name: Image name
         run: echo "IMAGE=ghcr.io/${IMAGE_OWNER,,}/zig-runner-base" >> "$GITHUB_ENV"

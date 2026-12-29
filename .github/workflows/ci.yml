@@ -28,7 +28,6 @@ jobs:
       - name: Docs only, or code
         id: changes
         env:
-          # The merge group's main; the pull request's base. Neither on a push: everything runs.
           BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
         run: |
           if [[ -n $BASE ]]; then
@@ -59,7 +58,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           BASE_BRANCH: ${{ github.event.merge_group.base_ref }}
-          # The parts that `native-root-gate-*`, which are required, wait for.
           QUEUE_WATCH_ALSO: Root tests (
         run: .github/scripts/queue-fail-fast.sh
 
@@ -162,7 +160,6 @@ jobs:
         run: |
           if compgen -G '.changes/unreleased/*.yaml' >/dev/null; then
             notes=$(changie batch auto --dry-run)
-            # `changie new` refuses these; a file written by hand gets past it.
             areas=$(sed -n '/^components:/,/^componentFormat:/s/^    - /### /p' .changie.yaml)
             if grep '^###' <<<"$notes" | grep -vxF "$areas"; then
               echo "::error::an entry's component is missing or not one of .changie.yaml's"
@@ -323,13 +320,7 @@ jobs:
         working-directory: runner
         run: |
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
-            # GitHub's runner can make the native backend's sandboxes, so its tests must run here,
-            # not skip (src/native/Backend.zig, `testConfig`): rootless here; as root, the path
-            # with each job's own ids and network (nft makes its NAT), in `native-root`.
-            # Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; lift it on this throwaway VM.
             ../.github/scripts/allow-userns.sh
-            # A rootless job's own network for its services (docs/rootless-services.md): without
-            # slirp4netns the services tests skip rootless, saying so.
             sudo ../.github/scripts/apt.sh install slirp4netns uidmap
             ZIG_RUNNER_REQUIRE_NATIVE=1 ../.github/scripts/memory-peak.sh compile-and-run -- ../.github/scripts/zig-test.sh
           else
@@ -341,8 +332,6 @@ jobs:
 
       - name: Test, on overlayfs
         if: runner.environment == 'github-hosted'
-        # Several times the step's time, so a test that does not finish fails here, not at the
-        # job's limit.
         timeout-minutes: 5
         working-directory: runner
         env:
@@ -393,7 +382,6 @@ jobs:
     permissions:
       contents: read # to check out the code
     strategy:
-      # Every part reports: one failing does not hide what the others find.
       fail-fast: false
       matrix:
         arch: [x86_64, arm64]
@@ -422,10 +410,7 @@ jobs:
           ZIG_TEST_TIMES: "1"
           HEAVY_DRIFT: ${{ runner.temp }}/heavy-drift
         run: |
-          # Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; lift it on this throwaway VM.
           ../.github/scripts/allow-userns.sh
-          # Real postgres and redis images for the native services test (native/services.zig),
-          # which needs root: their entrypoints change to the images' own users.
           ../.github/scripts/native-service-images.sh "$RUNNER_TEMP/native-images"
           ZIG_RUNNER_REQUIRE_NATIVE=1 ZIG_TEST_NATIVE_AS_ROOT=1 ZIG_TEST_PART="$PART" ZIG_TEST_HEAVY_CHECK="$HEAVY_DRIFT" \
             ZIG_RUNNER_SERVICE_IMAGES="$RUNNER_TEMP/native-images" ../.github/scripts/zig-test.sh
@@ -445,7 +430,6 @@ jobs:
             echo '~~~'
           } >>"$GITHUB_STEP_SUMMARY"
           while IFS=$'\t' read -r took table line; do
-            # The workflow command's own escapes: a test name is text, never a command.
             line=${line//%/%25}
             echo "::warning title=heavy table out of date::took ${took} s (scaled), table ${table} s; write ${line}"
           done <"$HEAVY_DRIFT"
@@ -534,7 +518,6 @@ jobs:
         working-directory: runner
         run: |
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
-            # Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; lift it on this throwaway VM.
             ../.github/scripts/allow-userns.sh
             ZIG_RUNNER_REQUIRE_NATIVE=1 ../.github/scripts/zig-test.sh
           else
@@ -784,7 +767,6 @@ jobs:
           name: forge-live-runner
           path: ${{ runner.temp }}
 
-      # An artifact keeps no file modes.
       - name: The runner
         run: |
           chmod +x "$RUNNER_TEMP/zig-runner"

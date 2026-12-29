@@ -1,6 +1,3 @@
-# Dependency updates, as actions/runner takes them. Everything else (Zig, the vendored C, the
-# tools pinned by checksum in .github/scripts, the image digests in runner/src) is updated by hand;
-# CI's pin checks fail until a changed pin and its checksum agree (docs/CI.md, "Dependencies").
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -9,8 +6,6 @@ updates:
       - /.github/actions/rust-cache
     schedule:
       interval: weekly
-    # CodeQL's init, analyze and upload-sarif must be the same version: one bumped alone fails
-    # CodeQL's analysis (#776, #780), so they come in one pull request.
     groups:
       codeql-action:
         patterns:
@@ -27,9 +22,6 @@ updates:
       - /runner/rust/zr-net/fuzz
     schedule:
       interval: weekly
-    # One pull request a week per directory, not one per crate: each runs the whole of CI twice
-    # (its own checks, then the merge queue), and four of them (#783-#786) queued behind one another for an hour.
-    # A major version stays a pull request of its own, as its changes need reading.
     groups:
       cargo:
         patterns:
@@ -38,8 +30,6 @@ updates:
           - minor
           - patch
 
-  # The comparison oracles in runner/tools (Go): CI runs them, no release ships them. Their `go`
-  # line is the toolchain CI uses (go-lint.sh takes the highest) and is raised by hand.
   - package-ecosystem: gomod
     directories:
       - /runner/tools/exprdiff
