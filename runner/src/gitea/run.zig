@@ -4,9 +4,8 @@
 //!
 //! What GitHub's `handleJob` does for itself and this does not: acquire (the instance handed the
 //! task over already), the hold's renewal and the cancel watch on the session (`UpdateTask` is the
-//! heartbeat and the cancel), the live feed and the results service (the instance takes rows),
-//! completejob (the final `UpdateTask`) and the run-state database (a platform's job ids are not
-//! GitHub's check-run ids, so these jobs write none: `Runner.store` stays null for them).
+//! heartbeat and the cancel), the live feed and the results service (the instance takes rows) and
+//! completejob (the final `UpdateTask`).
 //!
 //! What GitHub does for the job and the runner does here: the job's `timeout-minutes` (GitHub
 //! enforces it by cancelling through the session; here `JobTimeout` cancels through the same

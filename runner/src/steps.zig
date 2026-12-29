@@ -675,7 +675,7 @@ pub const Watch = struct {
     }
 };
 
-/// Told when each step starts and finishes, so run state can be recorded at those transitions.
+/// Told when each step starts and finishes.
 pub const Observer = struct {
     ptr: *anyopaque,
     startedFn: *const fn (ptr: *anyopaque, number: u32, name: []const u8, started_ms: i64) void,
@@ -1542,7 +1542,7 @@ test "timeoutMs reads timeout-minutes, and a number too large to hold is a year"
 fn stepCondition(x: *Exec, step: job_mod.Step, res: *StepResult, num: u32, sc: expr.Scope) !bool {
     const ev = x.ev;
     const arena = x.arena;
-    // Evaluated with `secrets` in scope, and shown on GitHub, in the live view and in the database.
+    // Evaluated with `secrets` in scope, and shown on GitHub, and in the live view.
     if (step.name_expr) |ne| res.name = try x.sh.redacted(arena, expr.evalString(arena, ne, sc) catch step.name);
     const should_run = expr.evalCondition(arena, step.condition, sc) catch {
         const msg = try std.fmt.allocPrint(

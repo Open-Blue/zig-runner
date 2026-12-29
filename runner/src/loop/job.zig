@@ -1,5 +1,5 @@
-//! One job, from acquire to completejob: the job's log and spool, its native run, the
-//! run state in the database, and what watches it meanwhile (the hold renewer, the cancel watch
+//! One job, from acquire to completejob: the job's log and spool, its native run, and
+//! what watches it meanwhile (the hold renewer, the cancel watch
 //! and the stop deadline).
 //!
 //! Two parts of it are not GitHub's. What a job needs once it is parsed (a place at the memory
@@ -7,7 +7,7 @@
 //! learns) is `Admitted`, `openSpool`, `awaitRoom`, `unrunnable`, `execute` and `reportCache`,
 //! and the Gitea and Forgejo runner (`gitea/run.zig`) calls them for its own jobs. What is GitHub's
 //! alone is `handleJob`'s acquire, its renewer, its cancel watch, the live feed and the uploads of
-//! its results service, completejob and the run-state database; a platform supplies its own around
+//! its results service, and completejob; a platform supplies its own around
 //! the shared part, through the step observer and the log's listener.
 
 const std = @import("std");
@@ -25,12 +25,10 @@ const packageCacheScope = @import("../steps/set_up.zig").packageCacheScope;
 const job_steps = @import("../steps.zig");
 const native_reused_note = @import("../steps/JobLog.zig").native_reused_note;
 const zig_release = @import("../zig_release.zig");
-const db = @import("../db.zig");
 const sink = @import("../sink.zig");
 const redact = @import("../redact.zig");
 const logfmt = @import("../logfmt.zig");
 const nft = @import("../native/nft.zig");
-const timefmt = @import("../timefmt.zig");
 const Live = @import("../live.zig").Live;
 const admission = @import("../admission.zig");
 const priority = @import("../priority.zig");
@@ -53,155 +51,10 @@ const testRunner = @import("../loop.zig").testRunner;
 
 const Allocator = std.mem.Allocator;
 
-/// Writes run state at the transitions SPEC §5.2 names: job start, step start, step end, job end.
-/// Database errors are counted and reported at the end; they never fail the job.
-const Reporter = struct {
-    store: *db.Store,
-    arena: Allocator,
-    io: std.Io,
-    job_id: u64,
-    run_id: u64,
-    /// A write that fails is not reported where it is made (`catch {}` below): the store counts
-    /// it, since with its writer a row fails after the call that queued it has returned, and
-    /// `finishReporter` reports how many failed since this count, taken when the job started.
-    failed_before: u64 = 0,
-
-    fn observer(r: *Reporter) job_steps.Observer {
-        return .{ .ptr = r, .startedFn = stepStartedFn, .finishedFn = stepFinishedFn };
-    }
-
-    fn iso(r: *Reporter, ms: i64) ?[]const u8 {
-        if (ms <= 0) return null;
-        return timefmt.isoTime(r.arena, ms) catch null;
-    }
-
-    /// Writes that failed since the job started (any runner's: they share the database).
-    fn failures(r: *Reporter) u64 {
-        return r.store.failed.load(.monotonic) -| r.failed_before;
-    }
-
-    fn stepStartedFn(ptr: *anyopaque, number: u32, name: []const u8, started_ms: i64) void {
-        const r: *Reporter = @ptrCast(@alignCast(ptr));
-        r.store.upsertStep(.{
-            .job_id = r.job_id,
-            .number = number,
-            .name = name,
-            .status = "in_progress",
-            .started_at = r.iso(started_ms),
-        }) catch {};
-    }
-
-    fn stepFinishedFn(ptr: *anyopaque, number: u32, res: job_steps.StepResult) void {
-        const r: *Reporter = @ptrCast(@alignCast(ptr));
-        r.store.upsertStep(.{
-            .job_id = r.job_id,
-            .number = number,
-            .name = res.name,
-            .status = "completed",
-            .conclusion = stepConclusion(res),
-            .started_at = r.iso(res.started_ms),
-            .completed_at = r.iso(res.completed_ms),
-        }) catch {};
-    }
-
-    fn jobStarted(r: *Reporter, job: job_mod.Job, runner_name: []const u8, now_ms: i64) void {
-        const g = job.github;
-        r.store.upsertRun(.{
-            .id = r.run_id,
-            .repo = g.repository,
-            .workflow = if (g.workflow.len > 0) g.workflow else "(unknown)",
-            .event = nonEmpty(g.event_name),
-            .branch = nonEmpty(g.ref_name),
-            .sha = nonEmpty(g.sha),
-            .status = "in_progress",
-        }) catch {};
-        r.store.upsertJob(.{
-            .id = r.job_id,
-            .run_id = r.run_id,
-            .name = jobName(job),
-            .runner_name = runner_name,
-            .status = "in_progress",
-            .started_at = r.iso(now_ms),
-        }) catch {};
-        // Step 0 is "Set up job" (db/migrations/001_init.sql): registration, acquiring and parsing.
-        r.store.upsertStep(.{
-            .job_id = r.job_id,
-            .number = 0,
-            .name = "Set up job",
-            .status = "completed",
-            .conclusion = "success",
-            .started_at = r.iso(now_ms),
-            .completed_at = r.iso(now_ms),
-        }) catch {};
-    }
-
-    /// "Set up job" failed after all: the job failed before its steps (refused, unsupported, or an
-    /// action that could not be resolved). `jobStarted` recorded it as a success, as it is for
-    /// every job that reaches its steps; GitHub shows it failed, and so must the database.
-    fn setUpFailed(r: *Reporter, started_ms: i64, now_ms: i64) void {
-        r.store.upsertStep(.{
-            .job_id = r.job_id,
-            .number = 0,
-            .name = "Set up job",
-            .status = "completed",
-            .conclusion = "failure",
-            .started_at = r.iso(started_ms),
-            .completed_at = r.iso(now_ms),
-        }) catch {};
-    }
-
-    fn jobFinished(
-        r: *Reporter,
-        job: job_mod.Job,
-        runner_name: []const u8,
-        conclusion: []const u8,
-        started_ms: i64,
-        now_ms: i64,
-    ) void {
-        r.store.upsertJob(.{
-            .id = r.job_id,
-            .run_id = r.run_id,
-            .name = jobName(job),
-            .runner_name = runner_name,
-            .status = "completed",
-            .conclusion = conclusion,
-            .started_at = r.iso(started_ms),
-            .completed_at = r.iso(now_ms),
-        }) catch {};
-        // One runner handles one job, so the run's state follows this job (SPEC §5.2).
-        const g = job.github;
-        r.store.upsertRun(.{
-            .id = r.run_id,
-            .repo = g.repository,
-            .workflow = if (g.workflow.len > 0) g.workflow else "(unknown)",
-            .event = nonEmpty(g.event_name),
-            .branch = nonEmpty(g.ref_name),
-            .sha = nonEmpty(g.sha),
-            .status = "completed",
-            .conclusion = conclusion,
-            .completed_at = r.iso(now_ms),
-        }) catch {};
-    }
-};
-
-fn nonEmpty(s: []const u8) ?[]const u8 {
-    return if (s.len == 0) null else s;
-}
-
 pub fn jobName(job: job_mod.Job) []const u8 {
     if (job.display_name.len > 0) return job.display_name;
     if (job.github.job.len > 0) return job.github.job;
     return "job";
-}
-
-/// Same vocabulary as the DB's `steps.conclusion`: success | failure | cancelled | skipped.
-fn stepConclusion(res: job_steps.StepResult) []const u8 {
-    return switch (res.outcome) {
-        .success => "success",
-        .failure => if (res.continued) "success" else "failure",
-        .cancelled => "cancelled",
-        .skipped, .not_run => "skipped",
-    };
 }
 
 /// The runner's session, kept listening while a job runs (see `CancelWatch`).
@@ -432,7 +285,7 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
         collect.collect.listener = null;
         step_logs.deinit();
     }
-    // For the runner's own console and database only: the job's log starts as GitHub's does.
+    // For the runner's own console only: the job's log starts as GitHub's does.
     try sayAcquired(c.log, c.arena, job);
     // Named, the job asks the gate for its own room: a native pool's runners reserved little to
     // be handed it.
@@ -440,12 +293,11 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
     counted.started();
 
     const job_started_ms = std.Io.Clock.real.now(c.io).toMilliseconds();
-    var reporter = try startReporter(c, job, job_started_ms);
     // Each step's `step-end:` line, made as it ends, logged with the job's `native phases`.
     var step_ends: std.Io.Writer.Allocating = .init(c.arena);
     var step_ends_said = false;
     defer if (!step_ends_said) sayStepEnds(c, &step_ends);
-    const result = runJobSteps(c, job, log, &cancel, &live, &step_logs, if (reporter) |*r| r else null, &step_ends) catch |e|
+    const result = runJobSteps(c, job, log, &cancel, &step_logs, &step_ends) catch |e|
         try runnerFailedJob(c, job, log, e);
     // A native job's teardown (its eviction of the store, its network, its cgroup) comes after its
     // result is reported to GitHub, not before: the result does not depend on it. It runs on every
@@ -463,9 +315,6 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
     };
 
     const completion = try logCompleteJob(c, job, log, &live, result, job_started_ms);
-    if (reporter) |*r| {
-        try finishReporter(c, r, job, result, job_started_ms);
-    }
     try reportCache(c, job, log);
     const shown = try upload.shownSteps(c.arena, live.ids, job, result, job_started_ms, completion);
     const kept = log.collect.kept();
@@ -642,66 +491,6 @@ test "the job acquired line says whose job it is, on one line whatever the ref i
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "\n"));
 }
 
-/// The run-state rows at the job's end, and a note when any of its writes failed.
-fn finishReporter(
-    c: Runner,
-    r: *Reporter,
-    job: job_mod.Job,
-    result: job_steps.Result,
-    job_started_ms: i64,
-) !void {
-    const ended_ms = std.Io.Clock.real.now(c.io).toMilliseconds();
-    recordFinished(r, job, c.name, result, job_started_ms, ended_ms);
-    const failed = r.failures();
-    if (failed > 0) try logfmt.line(c.err, .warn, "run_state_writes_failed", "job={d} failed={d} last={f}", .{
-        job.check_run_id, failed, logfmt.q(r.store.lastError(c.arena)),
-    });
-}
-
-/// The job's end in the run-state database: its conclusion, and "Set up job" failed when the job
-/// failed before its steps.
-fn recordFinished(
-    r: *Reporter,
-    job: job_mod.Job,
-    runner_name: []const u8,
-    result: job_steps.Result,
-    started_ms: i64,
-    ended_ms: i64,
-) void {
-    if (result.set_up_failed) r.setUpFailed(started_ms, ended_ms);
-    r.jobFinished(job, runner_name, reporterConclusion(result), started_ms, ended_ms);
-}
-
-test "integration: a job failed before its steps is recorded with Set up job failed" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var sc = try @import("../testing/dbtest.zig").Scratch.create(arena);
-    defer sc.destroy();
-    var store = try db.Store.open(std.testing.allocator, std.testing.io, sc.cfg, sc.schema);
-    defer store.close();
-
-    const job: job_mod.Job = .{
-        .plan_id = "p",
-        .job_id = "j",
-        .job_token = "t",
-        .check_run_id = 7,
-        .secrets = &.{},
-        .steps = &.{},
-        .github = .{ .repository = "o/r", .run_id = "42", .workflow = "ci", .event_name = "pull_request" },
-    };
-    var r: Reporter = .{ .store = &store, .arena = arena, .io = std.testing.io, .job_id = 7, .run_id = 42 };
-    const started: i64 = 1_760_000_000_000;
-    r.jobStarted(job, "zig-1", started);
-    // Recorded as a success when the job starts, as for every job that reaches its steps.
-    try std.testing.expectEqualStrings("success", try sc.scalar("select conclusion from steps where job_id = 7 and number = 0"));
-
-    recordFinished(&r, job, "zig-1", try failedInSetUp(arena, 0), started, started + 500);
-    try std.testing.expectEqual(@as(u64, 0), r.failures());
-    try std.testing.expectEqualStrings("failure", try sc.scalar("select conclusion from steps where job_id = 7 and number = 0"));
-    try std.testing.expectEqualStrings("completed/failure", try sc.scalar("select status || '/' || conclusion from jobs where id = 7"));
-}
-
 /// What completejob is told: cancelled first, then whether every step that had to succeed did.
 fn jobConclusion(result: job_steps.Result) runservice.Conclusion {
     if (result.cancelled) return .canceled;
@@ -802,50 +591,18 @@ pub const SpoolDir = struct {
     }
 };
 
-/// The job's conclusion as the run-state database records it.
-fn reporterConclusion(result: job_steps.Result) []const u8 {
-    if (result.cancelled) return "cancelled";
-    return if (result.succeeded) "success" else "failure";
-}
-
-/// Run state in the database, when there is one and the job can be identified. The reporter is
-/// returned by value and the caller keeps it, because the spool pointer into `collect` is set here.
-fn startReporter(c: Runner, job: job_mod.Job, job_started_ms: i64) !?Reporter {
-    const st = c.store orelse return null;
-    const run_id = std.fmt.parseInt(u64, job.github.run_id, 10) catch 0;
-    if (run_id == 0 or job.check_run_id == 0) {
-        try logfmt.line(c.err, .warn, "run_state_not_recorded", "job={d} reason=no_run_id", .{job.check_run_id});
-        return null;
-    }
-    var reporter: Reporter = .{
-        .store = st,
-        .arena = c.arena,
-        .io = c.io,
-        .job_id = job.check_run_id,
-        .run_id = run_id,
-        .failed_before = st.failed.load(.monotonic),
-    };
-    reporter.jobStarted(job, c.name, job_started_ms);
-    return reporter;
-}
-
 /// The steps, run natively — or failed up front (`unrunnable`).
 fn runJobSteps(
     c: Runner,
     job: job_mod.Job,
     log: *sink.LogSink,
     cancel: *job_steps.Cancel,
-    live: *Live,
-    /// Told of the steps first; passes them on to `live`.
+    /// Told of the steps first; passes them on to the live view.
     step_logs: *upload.StepLogs,
-    reporter: ?*Reporter,
     step_ends: ?*std.Io.Writer.Allocating,
 ) !job_steps.Result {
     if (try unrunnable(c, job, log)) |failed| return failed;
-    return execute(c, job, log, cancel, observer: {
-        live.next = if (reporter) |r| r.observer() else null;
-        break :observer step_logs.observer();
-    }, step_ends);
+    return execute(c, job, log, cancel, step_logs.observer(), step_ends);
 }
 
 /// A job whose steps ended in an error of the runner's own rather than a result: failed in "Set up
@@ -1056,7 +813,7 @@ test "the gate learns a job in its trust scope, and not at all from one the runn
     pool.slots[0].peak_mb = 5000;
     var cancel: job_steps.Cancel = .{};
     var log: sink.LogSink = .{ .collect = .{ .arena = arena, .io = std.testing.io, .inner = &stdout_log } };
-    const result = try runJobSteps(runner, job, &log, &cancel, undefined, undefined, null, null);
+    const result = try runJobSteps(runner, job, &log, &cancel, undefined, null);
     try std.testing.expect(result.set_up_failed);
     try std.testing.expect(gate.ended() == null);
     try std.testing.expectEqual(@as(usize, 0), pool.learned.len);

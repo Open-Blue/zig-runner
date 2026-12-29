@@ -34,13 +34,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "tls_records"
-path = "fuzz_targets/tls_records.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "ws_frames"
 path = "fuzz_targets/ws_frames.rs"
 test = false

@@ -15,7 +15,7 @@ The runner runs other people's workflows, so these matter most:
 
 - **Trust enforcement** (`runner/src/trust.zig`): a job from an untrusted ref or event that runs
   on a runner configured to refuse it (docs/OPERATIONS.md, "Environments").
-- **Secrets**: a secret, token or credential that reaches a log, an annotation, the database or a
+- **Secrets**: a secret, token or credential that reaches a log, an annotation or a
   step that should not see it (`runner/src/redact.zig`, `runner/src/sink.zig`).
 - **Escaping a job**: a step that reaches the runner's own process, its credentials, the host, or
   another job.

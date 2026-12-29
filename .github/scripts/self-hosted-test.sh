@@ -19,7 +19,7 @@
 #   backend's tests skip, not fail, where their sandboxes cannot be made, as in a native step
 #   (Docker's seccomp refuses their namespaces), so ZIG_RUNNER_REQUIRE_NATIVE cannot be asked for
 #   here, and a mistake that skips them, or most tests, would otherwise stay green. 1086 pass with
-#   the native and database tests skipped (a machine that cannot make sandboxes, 2026-11-13; 1234
+#   the native tests skipped (a machine that cannot make sandboxes, 2026-11-13; 1234
 #   in all); 900 leaves room for tests that differ by architecture.
 set -euo pipefail
 cd "$(dirname "$0")/../../runner"

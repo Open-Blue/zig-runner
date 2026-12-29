@@ -57,15 +57,6 @@ if [[ ${ZIG_TEST_SANITIZE_THREAD:-} == 1 ]]; then
 	runner=("${modules[@]}")
 fi
 
-# ZIG_TEST_WAIT_FOR_DB=1: between compiling the tests and running them, wait for the database
-# ci-database.sh started, which comes up while they compile (CI's Database tests job).
-run=()
-if [[ ${ZIG_TEST_WAIT_FOR_DB:-} == 1 ]]; then
-	# shellcheck disable=SC2016 # expanded by that bash, not this one
-	run=(--test-cmd bash --test-cmd -c --test-cmd '"$0" wait && exec "$@"'
-		--test-cmd "$(realpath ../.github/scripts/ci-database.sh)")
-fi
-
 # The native backend's tests run steps through the runner binary (`zig-runner native-step`), as
 # build.zig's test step gives it to them. It compiles beside the tests; they start once it is
 # there, or once its compile failed (the tests then fail on the missing binary).
@@ -83,7 +74,7 @@ export ZIG_RUNNER_TEST_ZIG
 ) &
 exe=$!
 # shellcheck disable=SC2016 # expanded by that bash, not this one
-run+=(--test-cmd bash --test-cmd -c --test-cmd 'until [ -e "$0" ]; do sleep 0.2; done; exec "$@"'
+run=(--test-cmd bash --test-cmd -c --test-cmd 'until [ -e "$0" ]; do sleep 0.2; done; exec "$@"'
 	--test-cmd "$scratch/runner.rc")
 # ZIG_TEST_NATIVE_AS_ROOT=1: only the native backend's tests, as root (sudo), where they take the
 # root runner's path: each job its own range of ids and its own network. The store's stress test

@@ -8,7 +8,7 @@
 # The runner image (ImageOS, ImageVersion), the kernel, the page size, whether /sys/fs/cgroup is
 # cgroup v2, then each tool's path and version. The native backend's tests use `ip netns`,
 # unshare, python3 (the services' and the network tests' helpers) and nsenter; docker is the
-# overlayfs step's, the database's and the image builds'. nft is printed where asked: the backend
+# overlayfs step's, and the image builds'. nft is printed where asked: the backend
 # speaks netlink itself, so the binary is a fact to know, not a need.
 set -uo pipefail
 

@@ -1,6 +1,6 @@
 # The network library (zr-net)
 
-All of the runner's HTTP, the live WebSocket feed, the database's TLS and the RS256 signing of its
+All of the runner's HTTP, the live WebSocket feed and the RS256 signing of its
 JWTs go through one library in Rust, `runner/rust/zr-net` (hyper, rustls with `ring`, tokio-tungstenite), behind a small C ABI.
 The runner has one network and TLS stack, with exact timings and no shims around `std.Io`. Zig's
 `std.http.Client` is not used in production.
@@ -45,12 +45,11 @@ runner/rust/
     src/client.rs, call.rs, proxy.rs, roots.rs   the HTTP client
     src/body.rs            streaming bodies
     src/ws.rs              WebSocket
-    src/tls.rs             sans-IO rustls for Postgres
+    src/tls.rs             rustls's crypto provider, and what its errors mean
     src/rsa.rs             RS256 signing with ring
     fuzz/                  cargo-fuzz targets
 runner/src/zr_net.zig      the Zig side: externs, error mapping, typed wrappers
 runner/src/net_client.zig  the HTTP client's Zig API (`fetch`, `open`, `Ws`)
-runner/src/tls_stream.zig  Postgres TLS's Zig side
 ```
 
 One crate, `staticlib` for Zig and `rlib` for `cargo test`. Release profile: `opt-level = "s"`,
@@ -146,8 +145,7 @@ or TLS of its own; with redirects the phases are the last hop's.
 - **Roots** (`roots.rs`): the system's, through `rustls-native-certs` (`SSL_CERT_FILE`,
   `SSL_CERT_DIR`, the usual paths), loaded once per process, read again after an hour, and again
   when a handshake fails with an unknown issuer (at most once a minute; the connection is then made
-  once more). No built-in roots: a machine with none fails naming the paths searched. Shared with
-  Postgres.
+  once more). No built-in roots: a machine with none fails naming the paths searched.
 - **User-Agent** `zig-runner/<version>` (GitHub refuses requests with none); a call may override
   it. **No `Accept-Encoding`** unless a call asks, and no automatic decompression. No cookies.
 
@@ -193,26 +191,6 @@ writes one `request:` line for the upgrade.
   queued messages were never sent; nothing is sent again.
 - **Memory**: about 63 KiB per `wss://` connection (tungstenite's buffers set to 16 KiB from the
   default 128 KiB).
-
-## Postgres TLS
-
-Zig keeps the socket, the `SSLRequest` exchange and `std.Io` cancellation (`pg.zig`). After the
-`S`, `tls_stream.zig` drives the sans-IO handle (`tls.rs`: no I/O, no threads, no tokio;
-`zr_net_tls_*`) and gives `pg.zig` an `Io.Reader` and `Io.Writer`, so the protocol code is
-untouched. The handshake runs on the caller's thread inside the connect's deadline. Errors carry a
-kind (`unknown_issuer`, `name_mismatch`, `expired`, `certificate`, `alert`, `protocol`, `eof`,
-`config`) and the library's text.
-
-- **Configuration** (libpq's names): `sslmode=require`, `verify-full` and `verify-ca` check the
-  chain and the name; `no-verify`; `disable`. `sslrootcert`, `sslcert`, `sslkey` in the URL, or
-  `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`; without `sslkey` the key is looked for in `sslcert`'s
-  file. `sslrootcert` replaces the system roots.
-- **Client certificates**: PEM chain and key, ECDSA (PKCS#8, SEC1) and RSA (PKCS#8, PKCS#1).
-- **Stricter than older clients, for private CAs** (rustls-webpki): a CA certificate presented as
-  the server's own is refused (`certificate`), a name only in the subject with no subjectAltName is
-  `name_mismatch`, an IP address needs an IP SAN. `.github/scripts/pg-tls-fixture.sh` makes an
-  acceptable CA, server and client set. `sslmode=no-verify` is unaffected.
-- **Memory**: about 40 KB of Rust heap per connection, none after `close`.
 
 ## RS256
 
@@ -287,11 +265,10 @@ review reads `Cargo.lock`. `docs/THIRD_PARTY.md` lists the direct dependencies.
 - **Tests**: `cargo test` through the C ABI as Zig drives it (`.github/scripts/cargo-test.sh`), and
   the Zig suite against in-process servers (`testing/github_testserver.zig`, `ws_server.zig`): phases,
   redirects and credentials, proxies, stale connections, streaming bounds, cancels, the feed's
-  frames on the wire, and live Postgres TLS with client certificates and a private CA in the
-  Database tests job.
-- **Fuzzing** at the ABI, where untrusted bytes enter: the Zig targets `HTTP responses`,
-  `HTTP streams` and `TLS records` (`zig-fuzz.sh`, `src/testing/fuzz_corpus/`), and cargo-fuzz under
-  AddressSanitizer (`http_response`, `request_spec`, `tls_records`, `ws_frames`;
+  frames on the wire.
+- **Fuzzing** at the ABI, where untrusted bytes enter: the Zig targets `HTTP responses`
+  and `HTTP streams` (`zig-fuzz.sh`, `src/testing/fuzz_corpus/`), and cargo-fuzz under
+  AddressSanitizer (`http_response`, `request_spec`, `ws_frames`;
   `zr-net-fuzz.sh`). Pull requests that change the runner build them; the nightly run fuzzes them.
 - **Valgrind** (`zig-valgrind.sh`) runs the tests that call into Rust. A static musl binary hides
   malloc from it, so it checks Zig's buffers and Rust's reads but not Rust's heap blocks; the

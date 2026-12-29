@@ -1,9 +1,7 @@
 //! What the runner's network calls share around the library (`net_client.zig`): the limit of one
-//! request (`request_deadline`), `within` (a function run next to a timer, cancelled when the time
-//! passes or the caller is cancelled) and the keepalive of the sockets Zig itself opens (the
-//! database's).
+//! request (`request_deadline`) and `within` (a function run next to a timer, cancelled when the time
+//! passes or the caller is cancelled).
 const std = @import("std");
-const builtin = @import("builtin");
 
 /// How long one request to GitHub may take, from connecting to the last byte of its answer, before
 /// it is given up (`within`). GitHub's API and results service answer in well under a second, the
@@ -100,39 +98,6 @@ fn sleep(io: std.Io, d: std.Io.Duration) void {
     io.sleep(d, .awake) catch {};
 }
 
-/// Seconds idle before a connection is probed, between probes, and probes unanswered before it is
-/// given up: a peer that went away (the machine slept, the network dropped) is noticed within about
-/// 90 s even by a request that is only waiting to read, which nothing else would ever interrupt.
-const keepalive_idle_secs = 60;
-const keepalive_interval_secs = 10;
-const keepalive_probes = 3;
-
-/// How long data sent may go unacknowledged before the kernel gives the connection up
-/// (`TCP_USER_TIMEOUT`), the same 90 s. Keepalive probes only an idle connection: a request written
-/// to a peer that had silently gone away is retransmitted instead, for as long as Linux's
-/// `tcp_retries2` allows, about 15 minutes, and a log upload read its answer for 17 (razorbill,
-/// 2026-10-28). A slow peer still acknowledges what it gets, so only a dead one is cut off.
-const unacked_limit_ms = (keepalive_idle_secs + keepalive_probes * keepalive_interval_secs) *
-    1000;
-
-/// Turns on TCP keepalive for a connection's socket, and the limit on unacknowledged data. Best
-/// effort: a socket that refuses keeps working as before.
-pub fn keepAlive(fd: std.posix.socket_t) void {
-    if (builtin.os.tag != .linux) return;
-    const linux = std.os.linux;
-    const on: c_int = 1;
-    const idle: c_int = keepalive_idle_secs;
-    const interval: c_int = keepalive_interval_secs;
-    const probes: c_int = keepalive_probes;
-    const unacked: c_uint = unacked_limit_ms;
-    const P = std.posix;
-    P.setsockopt(fd, linux.SOL.SOCKET, linux.SO.KEEPALIVE, std.mem.asBytes(&on)) catch return;
-    P.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPIDLE, std.mem.asBytes(&idle)) catch {};
-    P.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPINTVL, std.mem.asBytes(&interval)) catch {};
-    P.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPCNT, std.mem.asBytes(&probes)) catch {};
-    P.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.USER_TIMEOUT, std.mem.asBytes(&unacked)) catch {};
-}
-
 fn quickly(x: u32) u32 {
     return x + 1;
 }
@@ -147,36 +112,4 @@ test "withinStrict: the result, a timeout as null, and no task to bound it is Un
     try std.testing.expectEqual(@as(?void, null), try withinStrict(io, .fromMilliseconds(50), forever, .{io}));
     // `within` itself runs the function here, with no limit; `withinStrict` does not.
     try std.testing.expectError(error.Unbounded, withinStrict(std.Io.failing, .fromSeconds(5), quickly, .{1}));
-}
-
-test "keepAlive turns TCP keepalive on, with its timings and the limit on unacked data" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-    const io = std.testing.io;
-    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
-    var listener = try addr.listen(io, .{ .reuse_address = true });
-    defer listener.deinit(io);
-    const stream = try listener.socket.address.connect(io, .{ .mode = .stream });
-    defer stream.close(io);
-    const fd = stream.socket.handle;
-
-    keepAlive(fd);
-    const linux = std.os.linux;
-    const Opt = struct { level: i32, name: u32, want: c_int };
-    for ([_]Opt{
-        .{ .level = linux.SOL.SOCKET, .name = linux.SO.KEEPALIVE, .want = 1 },
-        .{ .level = linux.IPPROTO.TCP, .name = linux.TCP.KEEPIDLE, .want = keepalive_idle_secs },
-        .{
-            .level = linux.IPPROTO.TCP,
-            .name = linux.TCP.KEEPINTVL,
-            .want = keepalive_interval_secs,
-        },
-        .{ .level = linux.IPPROTO.TCP, .name = linux.TCP.KEEPCNT, .want = keepalive_probes },
-        .{ .level = linux.IPPROTO.TCP, .name = linux.TCP.USER_TIMEOUT, .want = unacked_limit_ms },
-    }) |o| {
-        var got: c_int = 0;
-        var len: linux.socklen_t = @sizeOf(c_int);
-        const rc = linux.getsockopt(fd, o.level, o.name, std.mem.asBytes(&got), &len);
-        try std.testing.expectEqual(@as(usize, 0), rc);
-        try std.testing.expectEqual(o.want, got);
-    }
 }

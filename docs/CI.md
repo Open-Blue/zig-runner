@@ -36,7 +36,7 @@ its tests need, and Stress loads the whole machine it is on.
 | Tests (x86_64), Tests (arm64) | yes | `zig build test` in a native step, as on prod; the native backend's own tests skip there (a step cannot make sandboxes), and run in Root tests and the cold lane. Tests (arm64) runs on 16 KiB pages there, as prod. |
 | Release builds, Release builds (arm64), Binaries (check), Binaries (same as zig build) | yes | Zig cross-compiles, checksec and an artifact: nothing a native step lacks. |
 | Changes (`ci` and `release`) | yes | a git diff (`changes.sh`) that every other job waits for: on the pool it starts at once, where a hosted runner kept the whole run waiting for minutes. A fetch or diff that fails there runs everything, so the move can only cost time. |
-| Database tests | yes | TimescaleDB is the job's service container (`services:` are native on the pool's root runners), its TLS set up over SQL once it is healthy (`ci-database.sh tls`), so no step needs Docker; on GitHub's runner too, about 25 s before the first step there. ThreadSanitizer needs the pool's hosts at `vm.mmap_rnd_bits=28` ([OPERATIONS.md](OPERATIONS.md), "The pre-prod pool"): with Ubuntu's 32 its runtime turns ASLR off with `personality`, which the step's seccomp filter refuses. |
+| Database tests | yes | every test under ThreadSanitizer (the name is left from the Postgres mode it once tested, and the ruleset requires it). ThreadSanitizer needs the pool's hosts at `vm.mmap_rnd_bits=28` ([OPERATIONS.md](OPERATIONS.md), "The pre-prod pool"): with Ubuntu's 32 its runtime turns ASLR off with `personality`, which the step's seccomp filter refuses. |
 | Tests (x86_64, cold) | no | the merge queue's second Tests (x86_64), on purpose cold and hosted: a build that works only with a warm cache, or only on the pool, fails here, and the rootless native tests, the overlayfs pass and the full-disk test run on every merge. |
 | Tests (arm64, cold) | no | the same for Tests (arm64), on GitHub's arm64 runner: the rootless native tests, the image preflight and the 4 KiB page check, as before the pool. |
 | Root tests (×8) | no | they make sandboxes (namespaces, mounts, nftables, cgroups) as root; a native step has Docker's seccomp and no host root. |
@@ -166,7 +166,7 @@ Dependency updates come from Dependabot (`.github/dependabot.yml`), as in action
   ran on that machine so a slower runner names none for being slower, is a warning on the part
   and in its summary, with the line to write (`ZIG_TEST_HEAVY_CHECK`); never a failure. In ci the
   store stress test runs for 10 s, where analysis runs it for minutes.
-- **Database tests**: against TimescaleDB, every test under ThreadSanitizer but the single-threaded
+- **Database tests**: every test under ThreadSanitizer but the single-threaded
   exhaustive ones, which the Tests jobs run (`test_shards.zig`).
 - **Queue fail-fast**: in the merge queue only, on the pre-prod pool (not with the pool off), and
   not a required check. It watches the merge group's commit (`queue-fail-fast.sh`), and at the
@@ -430,7 +430,7 @@ adds to it when it is open, and the next night that passes closes it
   `runner/src/tsan_mremap.zig` is that interceptor, in these builds only, and
   `tsan-mremap-check.sh` checks before the tests that it is still needed and hides no real race.
 - **Stress** runs the concurrency-sensitive tests (cancels, deadlines, the memory gate, the native
-  store's locks, the database, the broker's long-poll, log uploads;
+  store's locks, the broker's long-poll, log uploads;
   `.github/scripts/zig-race-tests.sh` names them) 100 times under stress-ng's CPU and memory load,
   and fails on the first round that fails, with its output as an artifact
   (`.github/scripts/zig-stress.sh`). It runs as four jobs of 25 rounds, "Stress (1/4)" to "(4/4)",

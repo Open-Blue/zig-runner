@@ -18,7 +18,6 @@ const builtin = @import("builtin");
 const Sha256 = @import("../sha256.zig").Sha256;
 const job_mod = @import("../job.zig");
 const config = @import("../config.zig");
-const pg = @import("../pg.zig");
 const expr = @import("../expr.zig");
 const job_steps = @import("../steps.zig");
 const zig_release = @import("../zig_release.zig");
@@ -449,7 +448,7 @@ pub const Config = struct {
     /// How long a published port's connection may be quiet before the relay closes it, in
     /// milliseconds (`RUNNER_NATIVE_PORT_IDLE_TIMEOUT`); 0 never closes one for that.
     port_idle_ms: u64 = 300_000,
-    /// The ports of the runner's own endpoints (its database, Docker), never
+    /// The ports of the runner's own endpoints (Docker's), never
     /// published (`publish.reservedPorts`).
     reserved_ports: []const u16 = &.{},
     /// The directories a job container's host-path volume may be in (`RUNNER_NATIVE_HOST_PATHS`,
@@ -676,12 +675,8 @@ pub fn settingsFor(
         .port_addresses = publish.parseAddresses(arena, cfg.native_port_addresses) catch &publish.default_addresses,
         .port_range = publish.parseRange(cfg.native_port_range) orelse publish.default_range,
         .port_idle_ms = cfg.native_port_idle_timeout *| 1000,
-        // As `main.zig` found them (the database's from `PG*` too); else from the settings.
-        .reserved_ports = cfg.native_reserved_ports orelse try publish.reservedPorts(
-            arena,
-            if (cfg.database_url) |u| if (pg.parseUrl(arena, u)) |c| c.port else |_| null else null,
-            &.{cfg.docker_socket},
-        ),
+        // As `main.zig` found them; else from the settings.
+        .reserved_ports = cfg.native_reserved_ports orelse try publish.reservedPorts(arena, &.{cfg.docker_socket}),
         .host_paths = allowed,
         .host_paths_closed = closed.items,
         .host_paths_unmapped = cfg.native_host_paths_unmapped,

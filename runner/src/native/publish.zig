@@ -19,7 +19,7 @@
 //! processes reach; an entry with no address takes the first one), host ports named explicitly only
 //! inside `RUNNER_NATIVE_PORT_RANGE` (49152-65535 by default, IANA's dynamic range, where no
 //! service is registered: a job must not take 5432 while the host's PostgreSQL is down and collect
-//! what its clients send), never a port of the runner's own endpoints (its database, the Docker
+//! what its clients send), never a port of the runner's own endpoints (the Docker
 //! daemon), and none for a job the runner does not vouch for (a fork's pull
 //! request included): its port would be a way in to code no one reviewed, on the host's address.
 //! A bare port gets one the kernel picks from its ephemeral range, as Docker's does, never one of
@@ -62,11 +62,10 @@ pub fn parseRange(text: []const u8) ?Range {
     return .{ .lo = lo, .hi = hi };
 }
 
-/// The ports of the runner's own endpoints that a job must never publish on the host: the
-/// database's (`port`), and those of `urls` given as `tcp://host:port` or `host:port` (Docker's). A unix socket (a path, or another scheme's URL) has none.
-pub fn reservedPorts(arena: Allocator, db_port: ?u16, urls: []const []const u8) ![]const u16 {
+/// The ports of the runner's own endpoints that a job must never publish on the host:
+/// those of `urls` given as `tcp://host:port` or `host:port` (Docker's). A unix socket (a path, or another scheme's URL) has none.
+pub fn reservedPorts(arena: Allocator, urls: []const []const u8) ![]const u16 {
     var out: std.ArrayList(u16) = .empty;
-    if (db_port) |p| try out.append(arena, p);
     for (urls) |url| {
         const u = std.mem.trim(u8, url, " \t");
         const rest = if (std.mem.startsWith(u8, u, "tcp://"))
@@ -155,8 +154,8 @@ pub fn plan(
         }
         if (p.host != 0 and std.mem.indexOfScalar(u16, operator.reserved, p.host) != null) {
             why.* = try std.fmt.allocPrint(arena, "the job container's port {f} publishes host " ++
-                "port {d}, which is one of the runner's own endpoints (its database or " ++
-                "Docker)", .{ Shown{ .p = p, .address = address }, p.host });
+                "port {d}, which is one of the runner's own endpoints " ++
+                "(Docker's)", .{ Shown{ .p = p, .address = address }, p.host });
             return error.Refused;
         }
         if (p.host != 0 and !operator.range.has(p.host)) {
@@ -318,10 +317,10 @@ test "publish: the operator's range, and the runner's own endpoints' ports" {
         try std.testing.expect(parseRange(t) == null);
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
-    const got = try reservedPorts(a.allocator(), 5432, &.{
+    const got = try reservedPorts(a.allocator(), &.{
         "tcp://127.0.0.1:1234", "unix:///run/buildkit.sock", "tcp://[::1]:2375/", "docker-container://engine",
         // Written without its scheme, as Docker takes it; a path and another scheme have no port.
         "127.0.0.1:2376",       "/var/run/docker.sock",      "ssh://ci@build:22", "localhost",
     });
-    try std.testing.expectEqualSlices(u16, &.{ 5432, 1234, 2375, 2376 }, got);
+    try std.testing.expectEqualSlices(u16, &.{ 1234, 2375, 2376 }, got);
 }
