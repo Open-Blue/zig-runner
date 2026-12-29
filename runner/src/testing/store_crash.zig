@@ -1,6 +1,6 @@
 //! The layer store across a crash and across a disk that fails writes (`Store.zig`, and the
 //! rename-published trees of `oci/Store.zig` and `volumes.zig`): the half of a test that
-//! `.github/scripts/store-crash.sh` drives on a throwaway machine, where root can put a
+//! `.github/scripts/test/store-crash.sh` drives on a throwaway machine, where root can put a
 //! device-mapper target under an ext4 (dm-log-writes records every block write, so the disk can
 //! be put back as it was at each flush; dm-flakey makes writes fail). This file runs the store's
 //! operations and checks the store; the script owns the devices. Without

@@ -1,7 +1,7 @@
 //! Regular expressions as GitHub's runner reads a problem matcher's: actions/runner's IssueMatcher.cs
 //! compiles each with .NET's `new Regex(pattern, RegexOptions.CultureInvariant |
 //! RegexOptions.ECMAScript)` and reads groups by number. This is that, in Zig: what .NET accepts in
-//! that mode, with its answers. `.github/scripts/regex-diff.sh` compares it with .NET itself, on the
+//! that mode, with its answers. `.github/scripts/compare/regex-diff.sh` compares it with .NET itself, on the
 //! patterns problem matchers published on GitHub use and on random ones.
 //!
 //! **What ECMAScript mode means in .NET**, and so here (each checked against .NET):

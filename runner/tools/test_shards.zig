@@ -18,7 +18,7 @@
 //!
 //! Tests that cannot run beside each other run one after another (`serial`). One shard, or one
 //! test (a `--test-filter`), runs the binary itself, as without this program.
-//! `--names` only prints the binary's test names, one a line, as `.github/scripts/test-files.sh`
+//! `--names` only prints the binary's test names, one a line, as `.github/scripts/lint/test-files.sh`
 //! compares them with the source's. ZIG_TEST_SHARDS=N sets the number of shards; the default is the
 //! cores this process may use, fewer where the memory it may use (its cgroup's memory.max and those
 //! above it, MemAvailable) holds fewer at what a shard needs (`shardsInMemory`; ZIG_TEST_SHARD_MB

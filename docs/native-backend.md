@@ -273,7 +273,7 @@ taken from the runner binary itself, so `set_up.zig` holds the only copy of the 
 never pulls it.
 
 `RUNNER_NATIVE_ROOTFS` overrides both with a directory the operator made
-(`zig-runner --provision-script` prints the script; `.github/scripts/e2e.sh rootfs` does it).
+(`zig-runner --provision-script` prints the script; `.github/scripts/e2e/e2e.sh rootfs` does it).
 To change it, rename a new directory over the old one between jobs, or touch
 `.zig-runner-provisioned` in it after an in-place change: the store's layers are keyed on the
 rootfs's fingerprint (`Store.rootfsFingerprint`).
@@ -1200,7 +1200,7 @@ redirect: loopback, link-local, cloud metadata addresses, the job subnet and Doc
 always refused; RFC1918, CGNAT and ULA unless `RUNNER_NATIVE_ADD_ALLOW_PRIVATE=1`. Behind a proxy,
 an `ADD` by name fails unless `RUNNER_NATIVE_ADD_VIA_PROXY=1`.
 
-Differences from BuildKit on purpose, checked weekly by `.github/scripts/dockerfile-diff.sh` against
+Differences from BuildKit on purpose, checked weekly by `.github/scripts/compare/dockerfile-diff.sh` against
 the fixtures in `runner/tools/dockerfile_oracle`: a `COPY --from` a stage is keyed by the stage's
 key, not a checksum of what it copies; identical instructions in two stages share layers; `WORKDIR`
 makes no empty layer; a fetched action's context has no `.git`; no build timestamps; `--chmod`

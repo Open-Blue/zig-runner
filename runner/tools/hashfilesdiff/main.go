@@ -1,4 +1,4 @@
-// Command hashfilesdiff writes the test tree and the cases .github/scripts/hashfiles-diff.sh
+// Command hashfilesdiff writes the test tree and the cases .github/scripts/compare/hashfiles-diff.sh
 // compares the runner's hashFiles() (runner/src/glob.zig) with GitHub's on.
 //
 //	go run . -out <dir> [-n 400] [-seed 1]     a tree in <dir>/tree, cases in <dir>/cases.json

@@ -1865,7 +1865,7 @@ fn fillDisk(path: [:0]const u8) !u64 {
 }
 
 // Needs a small filesystem that really fills, which no test can make without privilege: run in a
-// mount namespace of its own, as `.github/scripts/full-disk-test.sh` does, which sets
+// mount namespace of its own, as `.github/scripts/test/full-disk-test.sh` does, which sets
 // ZIG_RUNNER_FULL_DISK to a directory on it. Skipped everywhere else.
 test "native eviction: the disk's floor frees room on a disk that is really full" {
     const f = try Fixture.init();

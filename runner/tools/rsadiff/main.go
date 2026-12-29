@@ -1,4 +1,4 @@
-// Command rsadiff writes the keys, messages and signatures .github/scripts/rsa-diff.sh checks the
+// Command rsadiff writes the keys, messages and signatures .github/scripts/compare/rsa-diff.sh checks the
 // runner's RS256 signing (ring, through zr-net's zr_net_rs256_sign and runner/src/zr_net.zig)
 // against: SHA-256 RSASSA-PKCS1-v1_5, signed by Go's crypto/rsa SignPKCS1v15. The scheme is
 // deterministic, so the signatures must be the same byte for byte.

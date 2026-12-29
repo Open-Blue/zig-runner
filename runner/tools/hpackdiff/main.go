@@ -1,4 +1,4 @@
-// Command hpackdiff writes the HPACK header blocks .github/scripts/hpack-diff.sh decodes with the
+// Command hpackdiff writes the HPACK header blocks .github/scripts/compare/hpack-diff.sh decodes with the
 // runner's decoder (runner/src/hpack.zig), each with the header list it must give.
 //
 //	go run . -out <cases.jsonl> [-n 2000] [-seed 1]

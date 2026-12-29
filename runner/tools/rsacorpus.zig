@@ -1,4 +1,4 @@
-//! The Zig half of `.github/scripts/rsa-diff.sh`: signs the messages runner/tools/rsadiff wrote
+//! The Zig half of `.github/scripts/compare/rsa-diff.sh`: signs the messages runner/tools/rsadiff wrote
 //! with the runner's RS256 signing (`zr_net.rs256Sign`: ring, through zr-net's C ABI), from the
 //! same keys, and compares the signatures with Go's crypto/rsa SignPKCS1v15, byte for byte. A key
 //! ring does not take (primes that are not a multiple of 512 bits, a modulus outside 2048 to 4096

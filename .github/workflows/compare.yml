@@ -31,23 +31,23 @@ jobs:
           persist-credentials: false
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Compare
         env:
           TOOL: ${{ matrix.tool }}
           SEED: ${{ inputs.seed || github.run_number }}
         run: |
-          echo "seed $SEED: reproduce with .github/scripts/$TOOL.sh '' $SEED"
+          echo "seed $SEED: reproduce with .github/scripts/compare/$TOOL.sh '' $SEED"
           case "$TOOL" in
-            expr-diff) .github/scripts/expr-diff.sh 20000 "$SEED" ;;
-            yaml-diff) .github/scripts/yaml-diff.sh 2000 "$SEED" ;;
-            hashfiles-diff) .github/scripts/hashfiles-diff.sh 400 "$SEED" ;;
-            regex-diff) .github/scripts/regex-diff.sh 2000 "$SEED" ;;
-            hpack-diff) .github/scripts/hpack-diff.sh 3000 "$SEED" ;;
-            rsa-diff) .github/scripts/rsa-diff.sh 2000 "$SEED" ;;
-            gitea-job-diff) .github/scripts/gitea-job-diff.sh ;;
-            dockerfile-diff) .github/scripts/dockerfile-diff.sh ;;
+            expr-diff) .github/scripts/compare/expr-diff.sh 20000 "$SEED" ;;
+            yaml-diff) .github/scripts/compare/yaml-diff.sh 2000 "$SEED" ;;
+            hashfiles-diff) .github/scripts/compare/hashfiles-diff.sh 400 "$SEED" ;;
+            regex-diff) .github/scripts/compare/regex-diff.sh 2000 "$SEED" ;;
+            hpack-diff) .github/scripts/compare/hpack-diff.sh 3000 "$SEED" ;;
+            rsa-diff) .github/scripts/compare/rsa-diff.sh 2000 "$SEED" ;;
+            gitea-job-diff) .github/scripts/compare/gitea-job-diff.sh ;;
+            dockerfile-diff) .github/scripts/compare/dockerfile-diff.sh ;;
           esac
 
   oldest-kernel:
@@ -62,10 +62,10 @@ jobs:
           persist-credentials: false
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Install QEMU
-        run: sudo .github/scripts/apt.sh install --no-install-recommends qemu-system-x86
+        run: sudo .github/scripts/setup/apt.sh install --no-install-recommends qemu-system-x86
 
       - name: Test, as root, on Linux 5.19
         env:
@@ -74,8 +74,8 @@ jobs:
           ZIG_TEST_OLDEST_KERNEL: "1"
           ZIG_TEST_STORE_STRESS_SECONDS: "10"
         run: |
-          .github/scripts/native-service-images.sh "$RUNNER_TEMP/native-images"
-          ZIG_RUNNER_SERVICE_IMAGES="$RUNNER_TEMP/native-images" .github/scripts/zig-test.sh
+          .github/scripts/setup/native-service-images.sh "$RUNNER_TEMP/native-images"
+          ZIG_RUNNER_SERVICE_IMAGES="$RUNNER_TEMP/native-images" .github/scripts/test/zig-test.sh
 
   image-tools:
     name: The default image's tools
@@ -89,7 +89,7 @@ jobs:
           persist-credentials: false
 
       - name: Against the versions GitHub's image has
-        run: .github/scripts/image-tools.sh
+        run: .github/scripts/compare/image-tools.sh
 
   speed:
     name: Speed
@@ -104,7 +104,7 @@ jobs:
           fetch-depth: 0 # the base's commit
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Build both
         env:
@@ -114,15 +114,15 @@ jobs:
           git rev-parse -q --verify "origin/$base^{commit}" >/dev/null && base=origin/$base
           echo "The base is $base ($(git rev-parse --short "$base^{commit}")), the new build $(git rev-parse --short HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
           git worktree add -q --detach "$RUNNER_TEMP/base" "$base"
-          "$RUNNER_TEMP/base/.github/scripts/e2e.sh" build "$RUNNER_TEMP/runner-base"
-          .github/scripts/e2e.sh build "$RUNNER_TEMP/runner-new"
+          "$RUNNER_TEMP/base/.github/scripts/e2e/e2e.sh" build "$RUNNER_TEMP/runner-base"
+          .github/scripts/e2e/e2e.sh build "$RUNNER_TEMP/runner-new"
 
       - name: Compare
         env:
           ZR_FORGE_DIR: ${{ runner.temp }}/forge-live
           ZR_FORGE_LOCK: ${{ runner.temp }}/forge-live.lock
           SPEED_LIMIT: ${{ github.event_name == 'schedule' && '20' || '' }}
-        run: .github/scripts/speed-compare.sh "$RUNNER_TEMP/runner-base" "$RUNNER_TEMP/runner-new"
+        run: .github/scripts/compare/speed-compare.sh "$RUNNER_TEMP/runner-base" "$RUNNER_TEMP/runner-new"
 
   lint:
     name: Go tools
@@ -136,12 +136,12 @@ jobs:
           persist-credentials: false
 
       - name: go vet, staticcheck and the race detector
-        run: .github/scripts/go-lint.sh
+        run: .github/scripts/lint/go-lint.sh
 
       - name: govulncheck (informational)
         if: ${{ !cancelled() }}
         continue-on-error: true
-        run: .github/scripts/go-lint.sh vuln
+        run: .github/scripts/lint/go-lint.sh vuln
 
   weekly-result:
     name: Weekly result
@@ -162,4 +162,4 @@ jobs:
           ISSUE_TITLE: The weekly compare run does not pass
           NEEDS: ${{ toJSON(needs) }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: .github/scripts/nightly-issue.sh
+        run: .github/scripts/ci/nightly-issue.sh

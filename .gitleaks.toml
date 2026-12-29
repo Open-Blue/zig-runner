@@ -1,4 +1,4 @@
-# gitleaks' configuration (security.yml, .github/scripts/install-gitleaks.sh): its default rules,
+# gitleaks' configuration (security.yml, .github/scripts/setup/install-gitleaks.sh): its default rules,
 # and the findings in this repository's history that are not secrets, each allowed as narrowly as
 # it can be (one rule, one file, the line's shape, all three: condition = "AND", as gitleaks'
 # default is any one of the file and the line) with why. A new finding fails the job; if it is

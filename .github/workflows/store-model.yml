@@ -12,8 +12,8 @@ on:
       - runner/src/native/volumes.zig
       - runner/src/native/oci/Store.zig
       - .github/workflows/store-model.yml
-      - .github/scripts/spin.sh
-      - .github/scripts/apt-pinned.sh
+      - .github/scripts/test/spin.sh
+      - .github/scripts/setup/apt-pinned.sh
   pull_request:
     paths:
       - proofs/spin/**
@@ -24,8 +24,8 @@ on:
       - runner/src/native/volumes.zig
       - runner/src/native/oci/Store.zig
       - .github/workflows/store-model.yml
-      - .github/scripts/spin.sh
-      - .github/scripts/apt-pinned.sh
+      - .github/scripts/test/spin.sh
+      - .github/scripts/setup/apt-pinned.sh
   schedule:
     - cron: "41 5 * * 1" # Mondays, 05:41 UTC
   workflow_dispatch:
@@ -52,8 +52,8 @@ jobs:
         env:
           SPIN_VERSION: 6.5.2+dfsg-2build1
         run: |
-          sudo .github/scripts/apt-pinned.sh --no-install-recommends "spin=$SPIN_VERSION"
+          sudo .github/scripts/setup/apt-pinned.sh --no-install-recommends "spin=$SPIN_VERSION"
           spin -V
 
       - name: Check the store's locking
-        run: .github/scripts/spin.sh
+        run: .github/scripts/test/spin.sh

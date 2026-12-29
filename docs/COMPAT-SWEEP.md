@@ -549,7 +549,7 @@ comes after the first failure: node-postgres's `services:` jobs and http-https-e
 
 ## First run, 2026-12-19
 
-`.github/scripts/compat-sweep.sh` starts a throwaway Gitea 28.3.0 in
+`.github/scripts/e2e/compat-sweep.sh` starts a throwaway Gitea 28.3.0 in
 Docker and the runner (root, native backend, `RUNNER_NATIVE_DOCKER_API=true`, labels
 `ubuntu-latest,ubuntu-26.04,ubuntu-24.04,ubuntu-22.04`, 2 jobs at once) in a privileged container,
 as `forge-live.sh` does. For each repository it pushes the default branch's full history and tags,

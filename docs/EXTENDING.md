@@ -42,12 +42,12 @@ rest; either way it is cheaper to know them before you start.
   job in the process. Input from a workflow, a registry, a client or the network is validated
   and returned as an error (STYLE.md, "Assertions").
 - **ZLint, and its suppressed-errors baseline.** The pre-push hook runs ZLint
-  (`.github/scripts/zlint.sh`, rules in `runner/zlint.json`) and then checks every `catch {}` and
-  `catch unreachable` against `.github/scripts/zlint-suppressed.baseline`. A new one fails. Fix
+  (`.github/scripts/lint/zlint.sh`, rules in `runner/zlint.json`) and then checks every `catch {}` and
+  `catch unreachable` against `.github/scripts/lint/zlint-suppressed.baseline`. A new one fails. Fix
   it, or, if it is meant (best-effort cleanup, say), add it with
-  `.github/scripts/zlint.sh suppressed-errors --update` and say why in the pull request. A
+  `.github/scripts/lint/zlint.sh suppressed-errors --update` and say why in the pull request. A
   `catch {}` that swallows `error.Canceled` is the bug this check was made for.
-- **The unsafe-constructs ratchet** (`.github/scripts/unsafe-ratchet.sh`) runs on every push.
+- **The unsafe-constructs ratchet** (`.github/scripts/lint/unsafe-ratchet.sh`) runs on every push.
   Read its output if it fails.
 - **A changelog entry.** Every pull request adds one, made with changie so the file names don't
   collide:
@@ -63,7 +63,7 @@ rest; either way it is cheaper to know them before you start.
   runner supports. A new feature is not finished until they say so.
 
 To run a subset of the tests while you work, `ZIG_TEST_FILTER="docker api"
-.github/scripts/zig-test.sh` runs the tests whose names contain the filter, the way CI runs them.
+.github/scripts/test/zig-test.sh` runs the tests whose names contain the filter, the way CI runs them.
 Native tests need user namespaces, and some need root (`ZIG_TEST_NATIVE_AS_ROOT=1`, in a
 privileged container, as CONTRIBUTING.md says).
 
@@ -341,7 +341,7 @@ Tests, at the bottom of `dockerfile.zig`:
   unchanged.
 
 **The oracle.** `runner/tools/dockerfile_oracle/` holds fixtures that BuildKit and the native
-builder both build. `.github/scripts/dockerfile-diff.sh` compares the filesystems (paths, modes,
+builder both build. `.github/scripts/compare/dockerfile-diff.sh` compares the filesystems (paths, modes,
 owners, sizes, hashes, link targets) and the image configs, weekly in `compare.yml`, through the
 test in `testing/dockerfile_oracle.zig`. Add `runner/tools/dockerfile_oracle/copy-exclude/ctx/`
 with a `Dockerfile` and its context. A base image must be pinned by digest in
@@ -428,12 +428,12 @@ with no hook on the scope fails with "hashFiles() is not supported here".
 Tests and oracles:
 
 - "functions" and its neighbours at the bottom of `expr.zig`.
-- **GitHub's own cases.** `.github/scripts/expr-conformance.sh` runs GitHub's expression test
+- **GitHub's own cases.** `.github/scripts/test/expr-conformance.sh` runs GitHub's expression test
   cases (`actions/languageservices`) through `runner/tools/exprcorpus.zig`, and checks the
   failures against `runner/tools/exprcorpus-failing.txt`, the cases the runner does not pass yet.
   A function that makes more cases pass removes them from the list: `expr-conformance.sh
   --update` rewrites it, and `--report` shows each disagreement. The pre-push hook and CI run it.
-- **A second evaluator.** `.github/scripts/expr-diff.sh` (`runner/tools/exprdiff`) generates
+- **A second evaluator.** `.github/scripts/compare/expr-diff.sh` (`runner/tools/exprdiff`) generates
   random expressions and compares the runner's answers with Gitea's evaluator, in `compare.yml`.
   Gitea's evaluator is not GitHub's, so a disagreement says only that one of the two is wrong.
 - `fuzz.zig` evaluates arbitrary expressions; a new function is covered by it as it is.

@@ -2,7 +2,7 @@
 // (gitea.dev/actionslib, derived from nektos/act) gives for them, as a test file in the format of
 // GitHub's own expression cases (actions/languageservices, expressions/testdata). The runner's
 // harness, runner/tools/exprcorpus.zig, then runs them through runner/src/expr.zig and prints every
-// disagreement. .github/scripts/expr-diff.sh does all of it.
+// disagreement. .github/scripts/compare/expr-diff.sh does all of it.
 //
 //	go run . -n 5000 -seed 1 -out <dir>/generated.json
 //

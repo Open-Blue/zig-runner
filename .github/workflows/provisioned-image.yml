@@ -9,7 +9,7 @@ on:
       - runner/src/steps/provisioned.zig
       - runner/src/main.zig
       - .github/workflows/provisioned-image.yml
-      - .github/scripts/provisioned-pin.sh
+      - .github/scripts/release/provisioned-pin.sh
   push:
     branches: [main]
     paths:
@@ -45,10 +45,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
       - name: Plan
         id: plan
-        run: echo "plan=$(.github/scripts/provisioned-pin.sh fingerprints)" >> "$GITHUB_OUTPUT"
+        run: echo "plan=$(.github/scripts/release/provisioned-pin.sh fingerprints)" >> "$GITHUB_OUTPUT"
 
   build:
     name: Provisioned image (${{ matrix.variant }}, ${{ matrix.arch }})
@@ -80,9 +80,9 @@ jobs:
           ARCH: ${{ matrix.arch }}
           SUITE: ${{ startsWith(matrix.variant, '26.04') && 'resolute' || 'noble' }}
         run: |
-          prefix=$(.github/scripts/apt.sh mirror-prefix "$ARCH" "$SUITE")
+          prefix=$(.github/scripts/setup/apt.sh mirror-prefix "$ARCH" "$SUITE")
           echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
-          [[ -z $prefix ]] || echo "suffix=$(.github/scripts/apt.sh mirror-suffix)" >> "$GITHUB_OUTPUT"
+          [[ -z $prefix ]] || echo "suffix=$(.github/scripts/setup/apt.sh mirror-suffix)" >> "$GITHUB_OUTPUT"
       - name: Image name
         run: echo "IMAGE=ghcr.io/${IMAGE_OWNER,,}/zig-runner-base" >> "$GITHUB_ENV"
       - name: Log in to the registry

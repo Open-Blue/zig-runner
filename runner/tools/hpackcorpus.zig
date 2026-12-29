@@ -1,4 +1,4 @@
-//! The Zig half of `.github/scripts/hpack-diff.sh`: decodes the header blocks
+//! The Zig half of `.github/scripts/compare/hpack-diff.sh`: decodes the header blocks
 //! runner/tools/hpackdiff wrote with src/hpack.zig, one Decoder per connection, block after block,
 //! and compares each header list with the one Go encoded (or, for a broken block, with what Go's
 //! decoder made of it).

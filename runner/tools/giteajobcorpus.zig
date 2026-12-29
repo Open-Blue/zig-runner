@@ -1,4 +1,4 @@
-//! The Zig half of `.github/scripts/gitea-job-diff.sh`: builds the `job.Job` of each task in a
+//! The Zig half of `.github/scripts/compare/gitea-job-diff.sh`: builds the `job.Job` of each task in a
 //! directory (Gitea and Forgejo's answers of FetchTask) and compares it with what Gitea's workflow
 //! model, run by `runner/tools/gitea-jobdiff`, reads from the same task.
 //!

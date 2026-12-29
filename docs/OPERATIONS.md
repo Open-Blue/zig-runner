@@ -48,7 +48,7 @@ pool takes the jobs it can run off that queue:
 | `ci`'s Tests (x86_64, cold) and Tests (arm64, cold), the merge queue only | GitHub's runners, cold, so a build that works only warm, or only on the pool, still fails before `main`, and the rootless native tests run on every merge |
 | Root tests, End to end, Live gitea and forgejo, Workflows, `release`'s Image | GitHub's runner (docs/CI.md, "Where jobs run", says why each) |
 
-On the pool, a Tests job runs `zig build test` (`.github/scripts/self-hosted-test.sh`), as prod
+On the pool, a Tests job runs `zig build test` (`.github/scripts/test/self-hosted-test.sh`), as prod
 does. The native backend's own tests skip there, since a native step cannot make sandboxes of its
 own; Root tests and the cold lanes run them on GitHub's runners.
 
@@ -368,7 +368,7 @@ caches (`repo` or `untrusted`, never across them):
   cache volume instead, which took cargo's output out of the workspace; that is gone, and the
   option no longer needs `RUNNER_ZIG_LOCAL_CACHE`.
 
-`.github/scripts/build-zr-net.sh` (zig-runner's own Rust library) uses both: its target
+`.github/scripts/build/build-zr-net.sh` (zig-runner's own Rust library) uses both: its target
 directory, `runner/rust/target`, is kept as any is; it keeps cargo's home in
 the job's temp directory unless `~/.cargo/registry` is a mount of its own, and builds with
 `--frozen` first when the registry has crates, so a job whose crates.io lookup fails still builds
@@ -608,7 +608,7 @@ host's own addresses. A rootless runner still runs only the jobs it vouches for.
 To try it by hand on a test machine, as the runner's user:
 
 ```sh
-cd runner && ZIG_TEST_FILTER="native services" ../.github/scripts/zig-test.sh
+cd runner && ZIG_TEST_FILTER="native services" ../.github/scripts/test/zig-test.sh
 ```
 
 The services tests skip rootless, saying what is missing, on a machine without these.
@@ -685,7 +685,7 @@ waits for approval in `prod`, and moves `latest` only for the newest version tag
 
 ## A fresh install
 
-`.github/scripts/fresh-install.sh` tests what the README says on a machine with nothing of ours on
+`.github/scripts/test/fresh-install.sh` tests what the README says on a machine with nothing of ours on
 it (#377). As root, from a fresh `git clone`, it installs the packages the build and the sandbox
 need, installs Zig with `install-zig.sh` (pinned, checked against ziglang.org's checksum), builds
 with `zig build -Doptimize=ReleaseSafe`, checks the machine with `--check` and no token (it must
@@ -701,7 +701,7 @@ disk, Debian 13, no snapshot schedule, SSH only, and a billing budget alert set 
 
 ```sh
 git clone https://github.com/Open-Blue/zig-runner && cd zig-runner
-sudo .github/scripts/fresh-install.sh
+sudo .github/scripts/test/fresh-install.sh
 ```
 
 **Delete the VM afterwards**: a stopped VM still charges for its disk. The root tests start
@@ -1432,7 +1432,7 @@ error: kind=upload_failed job=123 what=job_log name="" detail=NameServerFailure
   character is double-quoted, with `\"`, `\\`, `\n` and `\xNN` escapes, so a line is one line
   and a value never reads as a key. `err=` is a Zig error's name or a system error's (`Busy`,
   `FileNotFound`), `job=` a check run id, `path=` a path.
-- Every warning and error of the runner's own names its kind (`.github/scripts/log-format.sh`
+- Every warning and error of the runner's own names its kind (`.github/scripts/lint/log-format.sh`
   fails CI on one that does not). Some, by part of the runner:
   - the step store: `store_below_floor` and `store_still_below_floor` (the store's filesystem
     under `RUNNER_NATIVE_MIN_FREE_PCT`, with `free_mib`, `floor_pct`, what was evicted and

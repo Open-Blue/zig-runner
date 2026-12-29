@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
 
       - name: Install gitleaks
-        run: .github/scripts/install-gitleaks.sh
+        run: .github/scripts/setup/install-gitleaks.sh
 
       - name: Scan
         env:
@@ -53,7 +53,7 @@ jobs:
           persist-credentials: false
 
       - name: cargo-deny
-        run: .github/scripts/cargo-deny.sh
+        run: .github/scripts/lint/cargo-deny.sh
 
   dependency-review:
     name: Dependency review

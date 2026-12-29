@@ -13828,7 +13828,7 @@ test "native step cache: measured, replay per step and the store's size over 50 
 test "native phases: where a cached job's time goes, cold and replayed" {
     // A measurement, not a check: ZIG_RUNNER_NATIVE_PHASES=<runs> runs it, each run a cold job
     // in a store of its own then the same job replayed. It prints each job's phases as the
-    // runner logs them, for .github/scripts/native-phases.sh (`zig build test ... 2>&1 |
+    // runner logs them, for .github/scripts/e2e/native-phases.sh (`zig build test ... 2>&1 |
     // native-phases.sh`). ZIG_RUNNER_NATIVE_PHASES_DIR puts the stores there (a slow disk's
     // mount) instead of the tests' temporary directory.
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -13870,7 +13870,7 @@ test "native phases: where a cached job's time goes, cold and replayed" {
 test "native phases: where the set-up goes when jobs start together" {
     // A measurement, not a check: ZIG_RUNNER_NATIVE_BURST=<jobs> starts that many jobs at once on
     // one store, as a burst of a workflow's jobs does, and prints each job's phases as the runner
-    // logs them (`.github/scripts/native-phases.sh`). As root, so that each job has its own
+    // logs them (`.github/scripts/e2e/native-phases.sh`). As root, so that each job has its own
     // cgroup, slot and network.
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();

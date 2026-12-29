@@ -56,7 +56,7 @@ must not mean opening many files.
 | Test support: fakes, test servers, fuzz targets and their corpora, stress and crash tests, comparisons with another implementation | `runner/src/testing/` |
 | Another project's code, as published | `runner/vendor/`, written by its `vendor-*.sh` script and never by hand |
 | A program for development that is not in the runner | `runner/tools/` |
-| A check of the repository | `.github/scripts/` |
+| A check of the repository | `.github/scripts/lint/` |
 
 A file in `runner/src/testing/` starts with `comptime { @import("only.zig").tests(); }`, so a runner
 whose own code uses it does not compile (`test-files.sh` checks that each has it). Two files stay in

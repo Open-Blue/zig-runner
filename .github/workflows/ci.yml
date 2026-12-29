@@ -31,7 +31,7 @@ jobs:
           BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
         run: |
           if [[ -n $BASE ]]; then
-            .github/scripts/changes.sh "$BASE"
+            .github/scripts/ci/changes.sh "$BASE"
           else
             echo "code=true" | tee -a "$GITHUB_OUTPUT"
           fi
@@ -40,7 +40,7 @@ jobs:
         continue-on-error: true
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-        run: .github/scripts/growth.sh "$BASE" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: .github/scripts/ci/growth.sh "$BASE" | tee -a "$GITHUB_STEP_SUMMARY"
 
   queue-fail-fast:
     name: Queue fail-fast
@@ -59,7 +59,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           BASE_BRANCH: ${{ github.event.merge_group.base_ref }}
           QUEUE_WATCH_ALSO: Root tests (
-        run: .github/scripts/queue-fail-fast.sh
+        run: .github/scripts/ci/queue-fail-fast.sh
 
   workflows:
     name: Workflows
@@ -73,10 +73,10 @@ jobs:
           persist-credentials: false
 
       - name: ZLint
-        run: .github/scripts/zlint.sh
+        run: .github/scripts/lint/zlint.sh
 
       - name: ZLint (suppressed-errors)
-        run: .github/scripts/zlint.sh suppressed-errors
+        run: .github/scripts/lint/zlint.sh suppressed-errors
 
       - name: Go caches' key
         id: go_cache
@@ -93,7 +93,7 @@ jobs:
           path: |
             ${{ steps.go_cache.outputs.build }}
             ${{ steps.go_cache.outputs.mod }}
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.version }}-${{ hashFiles('.github/scripts/go-lint.sh', '.github/scripts/actionlint.sh', 'runner/tools/*/go.mod', 'runner/tools/*/go.sum', '.github/workflows/ci.yml') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.version }}-${{ hashFiles('.github/scripts/lint/go-lint.sh', '.github/scripts/lint/actionlint.sh', 'runner/tools/*/go.mod', 'runner/tools/*/go.sum', '.github/workflows/ci.yml') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.version }}-
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name != 'push'
@@ -101,60 +101,60 @@ jobs:
           path: |
             ${{ steps.go_cache.outputs.build }}
             ${{ steps.go_cache.outputs.mod }}
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.version }}-${{ hashFiles('.github/scripts/go-lint.sh', '.github/scripts/actionlint.sh', 'runner/tools/*/go.mod', 'runner/tools/*/go.sum', '.github/workflows/ci.yml') }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.version }}-${{ hashFiles('.github/scripts/lint/go-lint.sh', '.github/scripts/lint/actionlint.sh', 'runner/tools/*/go.mod', 'runner/tools/*/go.sum', '.github/workflows/ci.yml') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_cache.outputs.version }}-
 
       - name: go vet, staticcheck and the race detector
-        run: .github/scripts/go-lint.sh
+        run: .github/scripts/lint/go-lint.sh
 
       - name: actionlint
-        run: .github/scripts/actionlint.sh
+        run: .github/scripts/lint/actionlint.sh
 
       - name: Required check names
         env:
           GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/check-names.sh
+        run: .github/scripts/lint/check-names.sh
 
       - name: shellcheck
-        run: .github/scripts/shellcheck.sh
+        run: .github/scripts/lint/shellcheck.sh
 
       - name: shfmt
-        run: .github/scripts/shfmt.sh
+        run: .github/scripts/lint/shfmt.sh
 
       - name: hadolint
-        run: .github/scripts/hadolint.sh
+        run: .github/scripts/lint/hadolint.sh
 
       - name: Unsafe constructs ratchet
-        run: .github/scripts/unsafe-ratchet.sh
+        run: .github/scripts/lint/unsafe-ratchet.sh
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
       - name: Format check
         working-directory: runner
         run: zig fmt --check build.zig build.zig.zon src tools
 
       - name: Private by default
-        run: .github/scripts/needless-pub.sh
+        run: .github/scripts/lint/needless-pub.sh
 
       - name: One log format
-        run: .github/scripts/log-format.sh
+        run: .github/scripts/lint/log-format.sh
 
       - name: The workflows' paths
-        run: .github/scripts/workflow-paths.sh
+        run: .github/scripts/lint/workflow-paths.sh
 
       - name: Which changes are comments alone
-        run: .github/scripts/comment-only-test.py
+        run: .github/scripts/ci/comment-only-test.py
 
       - name: No comment lines in YAML
         run: |
-          .github/scripts/yaml-comments-test.py
-          .github/scripts/yaml-comments.py
+          .github/scripts/lint/yaml-comments-test.py
+          .github/scripts/lint/yaml-comments.py
 
       - name: Tests' time limits
-        run: .github/scripts/test-clocks.sh
+        run: .github/scripts/lint/test-clocks.sh
 
       - name: changie's checksum
-        run: .github/scripts/install-changie.sh
+        run: .github/scripts/setup/install-changie.sh
 
       - name: changie's entries
         run: |
@@ -175,7 +175,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             status=0
-            .github/scripts/ubuntu-pin.sh || status=$?
+            .github/scripts/lint/ubuntu-pin.sh || status=$?
             ((status == 75 && attempt < 3)) || exit "$status"
             echo "::warning::ubuntu-pin.sh could not reach Docker Hub (attempt $attempt of 3): trying again"
             sleep $((attempt * 15))
@@ -185,7 +185,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             status=0
-            .github/scripts/vendor-zstd.sh --check || status=$?
+            .github/scripts/build/vendor-zstd.sh --check || status=$?
             ((status == 75 && attempt < 3)) || exit "$status"
             echo "::warning::vendor-zstd.sh could not fetch zstd (attempt $attempt of 3): trying again"
             sleep $((attempt * 15))
@@ -195,7 +195,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             status=0
-            .github/scripts/vendor-zlib-ng.sh --check || status=$?
+            .github/scripts/build/vendor-zlib-ng.sh --check || status=$?
             ((status == 75 && attempt < 3)) || exit "$status"
             echo "::warning::vendor-zlib-ng.sh could not fetch zlib-ng (attempt $attempt of 3): trying again"
             sleep $((attempt * 15))
@@ -205,7 +205,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             status=0
-            .github/scripts/provisioned-pin.sh check || status=$?
+            .github/scripts/release/provisioned-pin.sh check || status=$?
             ((status == 75 && attempt < 3)) || exit "$status"
             echo "::warning::provisioned-pin.sh could not reach ghcr.io (attempt $attempt of 3): trying again"
             sleep $((attempt * 15))
@@ -217,7 +217,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             status=0
-            .github/scripts/zizmor.sh --format github .github/workflows || status=$?
+            .github/scripts/lint/zizmor.sh --format github .github/workflows || status=$?
             ((status == 1 && attempt < 3)) || exit "$status"
             echo "::warning::zizmor could not run (exit 1; attempt $attempt of 3), most likely a failed request to GitHub: trying again"
             sleep $((attempt * 15))
@@ -239,7 +239,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Rust build cache
         if: runner.environment == 'github-hosted'
@@ -255,29 +255,29 @@ jobs:
         run: |
           git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch -q --depth=1 --no-tags origin "$BASE"
           inputs=$(git diff --name-only "$BASE" HEAD -- runner/rust .github/actions/rust-cache \
-            .github/scripts/build-zr-net.sh .github/scripts/cargo-test.sh .github/scripts/zig-cc.sh \
-            .github/scripts/zig-cc-env.sh .github/scripts/zig-cc-host.sh .github/scripts/zig-ar.sh \
-            .github/scripts/install-rust.sh .github/scripts/install-rust-nightly.sh \
-            .github/scripts/install-zig.sh .github/scripts/rust-image-free-check.sh)
+            .github/scripts/build/build-zr-net.sh .github/scripts/test/cargo-test.sh .github/scripts/build/zig-cc.sh \
+            .github/scripts/build/zig-cc-env.sh .github/scripts/build/zig-cc-host.sh .github/scripts/build/zig-ar.sh \
+            .github/scripts/setup/install-rust.sh .github/scripts/setup/install-rust-nightly.sh \
+            .github/scripts/setup/install-zig.sh .github/scripts/build/rust-image-free-check.sh)
           if [[ -z $inputs ]]; then
             echo "rust-image-free-check: no Rust build input changed since $BASE; not run"
             exit 0
           fi
           echo "rust-image-free-check: Rust build inputs changed:"
           while IFS= read -r input; do echo "  $input"; done <<<"$inputs"
-          .github/scripts/rust-image-free-check.sh
+          .github/scripts/build/rust-image-free-check.sh
 
       - name: Rust tests, under ThreadSanitizer
-        run: .github/scripts/cargo-test.sh tsan
+        run: .github/scripts/test/cargo-test.sh tsan
 
       - name: Test, under ThreadSanitizer
-        run: .github/scripts/zig-test.sh
+        run: .github/scripts/test/zig-test.sh
 
       - name: Test leftovers
-        run: .github/scripts/tmp-leaks.sh
+        run: .github/scripts/test/tmp-leaks.sh
 
       - name: A killed test's leftovers
-        run: ZIG_TEST_KILL_CHECK=1 .github/scripts/zig-test.sh
+        run: ZIG_TEST_KILL_CHECK=1 .github/scripts/test/zig-test.sh
 
   test:
     name: Tests (x86_64)
@@ -296,10 +296,10 @@ jobs:
 
       - name: Runner image preflight
         if: runner.environment == 'github-hosted'
-        run: .github/scripts/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
+        run: .github/scripts/ci/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Rust build cache
         if: runner.environment == 'github-hosted'
@@ -308,27 +308,27 @@ jobs:
           name: test
           tools: stable
       - name: Rust tests
-        run: .github/scripts/cargo-test.sh
+        run: .github/scripts/test/cargo-test.sh
 
       - name: Rust lints
-        run: .github/scripts/clippy.sh
+        run: .github/scripts/lint/clippy.sh
 
       - name: Expressions against GitHub's test cases
-        run: .github/scripts/expr-conformance.sh
+        run: .github/scripts/test/expr-conformance.sh
 
       - name: Test
         working-directory: runner
         run: |
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
-            ../.github/scripts/allow-userns.sh
-            sudo ../.github/scripts/apt.sh install slirp4netns uidmap
-            ZIG_RUNNER_REQUIRE_NATIVE=1 ../.github/scripts/memory-peak.sh compile-and-run -- ../.github/scripts/zig-test.sh
+            ../.github/scripts/setup/allow-userns.sh
+            sudo ../.github/scripts/setup/apt.sh install slirp4netns uidmap
+            ZIG_RUNNER_REQUIRE_NATIVE=1 ../.github/scripts/test/memory-peak.sh compile-and-run -- ../.github/scripts/test/zig-test.sh
           else
-            ../.github/scripts/self-hosted-test.sh
+            ../.github/scripts/test/self-hosted-test.sh
           fi
 
       - name: Test leftovers
-        run: .github/scripts/tmp-leaks.sh
+        run: .github/scripts/test/tmp-leaks.sh
 
       - name: Test, on overlayfs
         if: runner.environment == 'github-hosted'
@@ -337,10 +337,10 @@ jobs:
         env:
           ZIG_TEST_IN_CONTAINER: "1"
           ZIG_TEST_MIN_PASSED: "500"
-        run: ../.github/scripts/zig-test.sh
+        run: ../.github/scripts/test/zig-test.sh
 
       - name: Test leftovers
-        run: .github/scripts/tmp-leaks.sh
+        run: .github/scripts/test/tmp-leaks.sh
 
       - name: Eviction on a really full disk
         if: runner.environment == 'github-hosted'
@@ -348,15 +348,15 @@ jobs:
         env:
           FULL_DISK_REQUIRED: "1"
         run: |
-          sudo .github/scripts/apt.sh install bubblewrap
-          .github/scripts/full-disk-test.sh
+          sudo .github/scripts/setup/apt.sh install bubblewrap
+          .github/scripts/test/full-disk-test.sh
 
       - name: The hashFiles comparison tool compiles
         working-directory: runner
         run: zig build-exe --dep runner --dep corpus -Mroot=tools/hashfilescorpus.zig -Mrunner=src/hashfiles_corpus.zig -Mcorpus=tools/corpus.zig --name hashfilescorpus -fno-emit-bin
 
       - name: Every test file is compiled
-        run: .github/scripts/test-files.sh
+        run: .github/scripts/lint/test-files.sh
 
   test-cold:
     name: Tests (x86_64, cold)
@@ -392,10 +392,10 @@ jobs:
           persist-credentials: false
 
       - name: Runner image preflight
-        run: .github/scripts/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
+        run: .github/scripts/ci/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Rust build cache
         uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
@@ -410,10 +410,10 @@ jobs:
           ZIG_TEST_TIMES: "1"
           HEAVY_DRIFT: ${{ runner.temp }}/heavy-drift
         run: |
-          ../.github/scripts/allow-userns.sh
-          ../.github/scripts/native-service-images.sh "$RUNNER_TEMP/native-images"
+          ../.github/scripts/setup/allow-userns.sh
+          ../.github/scripts/setup/native-service-images.sh "$RUNNER_TEMP/native-images"
           ZIG_RUNNER_REQUIRE_NATIVE=1 ZIG_TEST_NATIVE_AS_ROOT=1 ZIG_TEST_PART="$PART" ZIG_TEST_HEAVY_CHECK="$HEAVY_DRIFT" \
-            ZIG_RUNNER_SERVICE_IMAGES="$RUNNER_TEMP/native-images" ../.github/scripts/zig-test.sh
+            ZIG_RUNNER_SERVICE_IMAGES="$RUNNER_TEMP/native-images" ../.github/scripts/test/zig-test.sh
 
       - name: The split's table of times
         if: ${{ !cancelled() }}
@@ -435,7 +435,7 @@ jobs:
           done <"$HEAVY_DRIFT"
 
       - name: Test leftovers
-        run: .github/scripts/tmp-leaks.sh
+        run: .github/scripts/test/tmp-leaks.sh
 
   native-root-gate-1:
     name: Native tests as root (x86_64, 1/2)
@@ -498,7 +498,7 @@ jobs:
 
       - name: Runner image preflight
         if: runner.environment == 'github-hosted'
-        run: .github/scripts/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
+        run: .github/scripts/ci/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
 
       - name: Page size
         if: runner.environment == 'github-hosted'
@@ -512,20 +512,20 @@ jobs:
           fi
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Test
         working-directory: runner
         run: |
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
-            ../.github/scripts/allow-userns.sh
-            ZIG_RUNNER_REQUIRE_NATIVE=1 ../.github/scripts/zig-test.sh
+            ../.github/scripts/setup/allow-userns.sh
+            ZIG_RUNNER_REQUIRE_NATIVE=1 ../.github/scripts/test/zig-test.sh
           else
-            ../.github/scripts/self-hosted-test.sh
+            ../.github/scripts/test/self-hosted-test.sh
           fi
 
       - name: Test leftovers
-        run: .github/scripts/tmp-leaks.sh
+        run: .github/scripts/test/tmp-leaks.sh
 
   test-arm64-cold:
     name: Tests (arm64, cold)
@@ -558,7 +558,7 @@ jobs:
           persist-credentials: false
 
       - name: Runner image preflight
-        run: .github/scripts/image-preflight.sh docker
+        run: .github/scripts/ci/image-preflight.sh docker
 
       - name: Whether the suite's GitHub App is set up
         id: go
@@ -575,7 +575,7 @@ jobs:
 
       - name: Install Zig
         if: steps.go.outputs.run == 'true'
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Rust build cache
         if: steps.go.outputs.run == 'true' && runner.environment == 'github-hosted'
@@ -586,12 +586,12 @@ jobs:
 
       - name: Build the runner
         if: steps.go.outputs.run == 'true'
-        run: .github/scripts/e2e.sh build "$RUNNER_TEMP/zig-runner"
+        run: .github/scripts/e2e/e2e.sh build "$RUNNER_TEMP/zig-runner"
 
       - name: The native rootfs's cache key
         if: steps.go.outputs.run == 'true'
         id: rootfs_key
-        run: echo "key=$(.github/scripts/e2e.sh rootfs-key)" >>"$GITHUB_OUTPUT"
+        run: echo "key=$(.github/scripts/e2e/e2e.sh rootfs-key)" >>"$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.go.outputs.run == 'true'
         id: rootfs_cache
@@ -608,7 +608,7 @@ jobs:
         run: |
           echo "rootfs cache: $([ "$ROOTFS_HIT" = true ] && echo hit || echo "miss, built with apt"), key $ROOTFS_KEY"
           mkdir -p "$RUNNER_TEMP/e2e"
-          nohup .github/scripts/e2e.sh rootfs "$RUNNER_TEMP/zig-runner" >"$RUNNER_TEMP/e2e/rootfs.log" 2>&1 &
+          nohup .github/scripts/e2e/e2e.sh rootfs "$RUNNER_TEMP/zig-runner" >"$RUNNER_TEMP/e2e/rootfs.log" 2>&1 &
 
       - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         if: steps.go.outputs.run == 'true'
@@ -635,10 +635,10 @@ jobs:
           E2E_ZIG_RUNNER_REF: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           label="e2e-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-native"
-          GH_APP_PRIVATE_KEY_FILE="$RUNNER_TEMP/e2e-app.pem" .github/scripts/e2e.sh start "$RUNNER_TEMP/zig-runner" native "$label"
+          GH_APP_PRIVATE_KEY_FILE="$RUNNER_TEMP/e2e-app.pem" .github/scripts/e2e/e2e.sh start "$RUNNER_TEMP/zig-runner" native "$label"
           status=0
-          .github/scripts/e2e.sh check "$label" native || status=$?
-          .github/scripts/e2e.sh stop || status=1
+          .github/scripts/e2e/e2e.sh check "$label" native || status=$?
+          .github/scripts/e2e/e2e.sh stop || status=1
           exit "$status"
 
       - name: The runner's log, on a failure
@@ -657,7 +657,7 @@ jobs:
       - name: Clean up
         if: ${{ always() && steps.go.outputs.run == 'true' }}
         run: |
-          .github/scripts/e2e.sh stop || true
+          .github/scripts/e2e/e2e.sh stop || true
           rm -f "$RUNNER_TEMP/e2e-app.pem"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -681,7 +681,7 @@ jobs:
 
       - name: The native rootfs's cache key
         id: rootfs_key
-        run: echo "key=$(.github/scripts/e2e.sh rootfs-key)" >>"$GITHUB_OUTPUT"
+        run: echo "key=$(.github/scripts/e2e/e2e.sh rootfs-key)" >>"$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: rootfs_cache
         with:
@@ -691,7 +691,7 @@ jobs:
 
       - name: Install Zig
         if: steps.rootfs_cache.outputs.cache-hit != 'true'
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Rust build cache
         if: steps.rootfs_cache.outputs.cache-hit != 'true'
@@ -702,7 +702,7 @@ jobs:
 
       - name: Build the runner
         if: steps.rootfs_cache.outputs.cache-hit != 'true'
-        run: .github/scripts/e2e.sh build "$RUNNER_TEMP/zig-runner"
+        run: .github/scripts/e2e/e2e.sh build "$RUNNER_TEMP/zig-runner"
 
       - name: Make the native rootfs
         if: steps.rootfs_cache.outputs.cache-hit != 'true'
@@ -710,7 +710,7 @@ jobs:
           E2E_ROOTFS_CACHE: ${{ runner.temp }}/e2e-rootfs-cache
           E2E_ROOTFS_CACHE_SAVE: "1"
         run: |
-          .github/scripts/e2e.sh rootfs "$RUNNER_TEMP/zig-runner"
+          .github/scripts/e2e/e2e.sh rootfs "$RUNNER_TEMP/zig-runner"
           test -s "$E2E_ROOTFS_CACHE/rootfs.tar"
 
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -733,10 +733,10 @@ jobs:
           persist-credentials: false
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Build the runner
-        run: .github/scripts/e2e.sh build "$RUNNER_TEMP/zig-runner"
+        run: .github/scripts/e2e/e2e.sh build "$RUNNER_TEMP/zig-runner"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -777,7 +777,7 @@ jobs:
           ZR_FORGE_DIR: ${{ runner.temp }}/forge-live
           ZR_FORGE_LOCK: ${{ runner.temp }}/forge-live.lock
           FORGE: ${{ matrix.forge }}
-        run: .github/scripts/forge-live.sh --forge "$FORGE" --bin "$RUNNER_TEMP/zig-runner"
+        run: .github/scripts/e2e/forge-live.sh --forge "$FORGE" --bin "$RUNNER_TEMP/zig-runner"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}

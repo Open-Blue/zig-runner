@@ -15,7 +15,7 @@ runs as root or rootless, what the job did, and the runner's log around it, with
 You need:
 
 - The project's Zig (`minimum_zig_version` in `runner/build.zig.zon`) first on `PATH`, or
-  `ZIG=/path/to/zig`. `.github/scripts/install-zig.sh` installs it, checked, and prints where. The
+  `ZIG=/path/to/zig`. `.github/scripts/setup/install-zig.sh` installs it, checked, and prints where. The
   build fetches its own Rust toolchain ([docs/rust-net.md](docs/rust-net.md)).
 - Docker, for the overlayfs test run (the pre-push hook's "tests on overlayfs").
 - Optional, for the hooks when the matching files change: Go (actionlint and the Go tools), python3
@@ -28,7 +28,7 @@ cd runner
 zig build test
 ```
 
-`.github/scripts/zig-test.sh` runs the same tests the way CI does, by calling the compiler
+`.github/scripts/test/zig-test.sh` runs the same tests the way CI does, by calling the compiler
 directly. `ZIG_TEST_FILTER="native eviction"` runs a subset, and `ZIG_TEST_PART=K/N` one part of N.
 
 `ZIG_TEST_TIMES=1` prints every test's wall time (longest first), each shard's busy time and the
@@ -44,7 +44,7 @@ last; the bit-flip fuzz tests flip every bit of a seed's header and end and ever
 two long eviction tests and the many-entries hashFiles test use smaller trees (the eviction ones with
 a clock that stands still, so that a pass removes the same on every machine). `ZIG_TEST_FULL=1` runs
 every allocation, every bit and the full-size trees: do it after changing code such a test covers
-(`ZIG_TEST_FULL=1 zig build test`, or through `.github/scripts/zig-test.sh`). The nightly's "Tests,
+(`ZIG_TEST_FULL=1 zig build test`, or through `.github/scripts/test/zig-test.sh`). The nightly's "Tests,
 every sweep in full" job (`.github/workflows/analysis.yml`) runs it, so what a pull request's
 sampled run skips is checked in full that night. A new sweep of this
 kind should take its samples from `alloc_failures.zig` (`full()`, `sampledIndex`) and say what it
@@ -65,11 +65,11 @@ Tests that need something extra skip without it and say why:
   `--cpuset-cpus` test fails instead of skipping. Some need root (`ZIG_TEST_NATIVE_AS_ROOT=1`); run
   those in a privileged container with a memory cap (`docker run --privileged --memory=6g
   --memory-swap=6g`), one at a time, as CI's "Root tests" jobs do, or on a machine you
-  can lose, as `.github/scripts/fresh-install.sh` does, from `runner/`:
+  can lose, as `.github/scripts/test/fresh-install.sh` does, from `runner/`:
 
   ```sh
-  ZIG_RUNNER_REQUIRE_NATIVE=1 ZIG_TEST_NATIVE_AS_ROOT=1 ZIG_TEST_PART=1/2 ../.github/scripts/zig-test.sh
-  ZIG_RUNNER_REQUIRE_NATIVE=1 ZIG_TEST_NATIVE_AS_ROOT=1 ZIG_TEST_PART=2/2 ../.github/scripts/zig-test.sh
+  ZIG_RUNNER_REQUIRE_NATIVE=1 ZIG_TEST_NATIVE_AS_ROOT=1 ZIG_TEST_PART=1/2 ../.github/scripts/test/zig-test.sh
+  ZIG_RUNNER_REQUIRE_NATIVE=1 ZIG_TEST_NATIVE_AS_ROOT=1 ZIG_TEST_PART=2/2 ../.github/scripts/test/zig-test.sh
   ```
 
   The script runs the tests under `sudo` itself. On a 4-vCPU, 5.9 GB VM the two parts took 15
@@ -212,14 +212,14 @@ to read. So:
   whether it is kept or removed, and by which release. Today: the scale-set listener (#941) and the
   job-priority policy file (#983).
 - **Private by default.** A declaration is `pub` when another file uses it, not before
-  (`.github/scripts/needless-pub.sh`, in the pre-push hook and CI): ZLint finds a private one that
+  (`.github/scripts/lint/needless-pub.sh`, in the pre-push hook and CI): ZLint finds a private one that
   nothing uses, and cannot tell for a public one.
 - **A tool earns its place.** A script that answered one question once stays out of the repository;
   the answer goes in the docs or the pull request. One that is kept says who runs it: CI, a hook, or
   a person, by hand.
 
 Each pull request's "Changes" job shows how many lines it adds and removes, separately for the
-runner's code, tests, tooling and docs (`.github/scripts/growth.sh BASE` prints the same). It is for
+runner's code, tests, tooling and docs (`.github/scripts/ci/growth.sh BASE` prints the same). It is for
 information: nothing fails on it, since a limit would reward cramped code and missing tests.
 
 ## Versioning
@@ -238,7 +238,7 @@ So file a change as Changed or Removed only when it breaks something a user reli
 
 ### Before a release
 
-Run the end-to-end suite against a pool built from `main` (`.github/scripts/e2e.sh check <its
+Run the end-to-end suite against a pool built from `main` (`.github/scripts/e2e/e2e.sh check <its
 label>`, docs/CI.md, "End to end"): CI tests the runner on hosted runners, and a release is the
 first time many machines run it.
 

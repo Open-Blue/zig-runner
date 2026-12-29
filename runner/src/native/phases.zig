@@ -1,7 +1,7 @@
 //! Where a native job's time goes: each phase of its set-up, of every sandbox a step runs in, of
 //! every layer it publishes, and of its teardown, as samples in microseconds. "Set up job" shows
 //! the set-up phases and each step its own with step debug (ACTIONS_STEP_DEBUG); the runner's log
-//! gets one line per job with all of them (`summary`), which .github/scripts/native-phases.sh
+//! gets one line per job with all of them (`summary`), which .github/scripts/e2e/native-phases.sh
 //! turns into per-phase medians.
 //!
 //! The helper's own phases (its namespaces, idmapped lowers, overlay, binds and the step's root)

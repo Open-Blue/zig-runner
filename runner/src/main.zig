@@ -1017,7 +1017,7 @@ fn keyDiff(arena: std.mem.Allocator, init: std.process.Init, args: []const [:0]c
 
 /// `--provision-script`: the shell script `ubuntu:24.04` is provisioned with when steps run as the
 /// runner user (`set_up.provisionScript`), for making the native backend's rootfs
-/// (docs/native-backend.md, "The rootfs"; .github/scripts/e2e.sh); `--provision-script=VARIANT` is
+/// (docs/native-backend.md, "The rootfs"; .github/scripts/e2e/e2e.sh); `--provision-script=VARIANT` is
 /// another release's or user's (`26.04-root`). `--provisioned-image=VARIANT` prints the image
 /// the pre-provisioned image is built on and its fingerprint (`provisioned.describe`), for the
 /// workflow that builds and tags it. Answered, as `--version`, before the configuration is read.

@@ -46,7 +46,7 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 		changed=$(git ls-tree -r --name-only "$local_sha")
 	fi
 	ZR_CODE=code=true
-	[[ -z $base ]] || ZR_CODE=$(GITHUB_OUTPUT='' .github/scripts/changes.sh "$base" "$local_sha" 2>/dev/null) || ZR_CODE=code=true
+	[[ -z $base ]] || ZR_CODE=$(GITHUB_OUTPUT='' .github/scripts/ci/changes.sh "$base" "$local_sha" 2>/dev/null) || ZR_CODE=code=true
 	export ZR_CODE
 
 	if [[ -n ${ZR_HOOKS_REMOTE:-} ]]; then

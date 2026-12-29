@@ -1,4 +1,4 @@
-// Command regexdiff writes the cases .github/scripts/regex-diff.sh compares the runner's regular
+// Command regexdiff writes the cases .github/scripts/compare/regex-diff.sh compares the runner's regular
 // expressions (runner/src/regex.zig) with .NET's on: problem matchers' patterns as GitHub's
 // runner compiles them (reference/, .NET with RegexOptions.CultureInvariant | ECMAScript).
 //

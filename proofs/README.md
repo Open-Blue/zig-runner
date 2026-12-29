@@ -9,7 +9,7 @@ above it. `spin/cfg/` holds their configurations and mutants. The sections below
 model covers, what it checks, what it found, and what it leaves out.
 
 ```
-.github/scripts/spin.sh   # every model's configurations and mutants, side by side on the cores
+.github/scripts/test/spin.sh   # every model's configurations and mutants, side by side on the cores
                           # (SPIN_JOBS=N fixes how many at once); about 65 s on a 12-thread laptop
 ```
 
@@ -152,7 +152,7 @@ the store; the bytes a meta counts; the LRU order and the byte cap (any entry ma
 `layerDigest`'s file; the rootfs, the provisioning store (`oci/Store.zig`) and flattening; a hand
 deleting an entry's lock file (the store is the runner's alone, `Store.prepare`); readdir returning
 an entry twice; what a publish's order among its own files buys (nothing of a `.tmp-` is visible;
-the disk's side is `.github/scripts/store-crash.sh`, on a real ext4); and more runners, keys or
+the disk's side is `.github/scripts/test/store-crash.sh`, on a real ext4); and more runners, keys or
 steps than the bounds.
 
 ## The deferred sync

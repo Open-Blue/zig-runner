@@ -1,7 +1,7 @@
 //! Runs GitHub's expression test cases (actions/languageservices, expressions/testdata) through
 //! the runner's evaluator (src/expr.zig) and prints each case where they disagree, then a count
 //! per file. With `--failing`, only the names of the cases that disagree, one per line.
-//! `.github/scripts/expr-conformance.sh` fetches the cases and builds and runs this.
+//! `.github/scripts/test/expr-conformance.sh` fetches the cases and builds and runs this.
 //!
 //!     exprcorpus <testdata dir> [--failing]
 //!

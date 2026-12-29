@@ -3,7 +3,7 @@
 //! faster (docs/BENCHMARKS.md, "zstd layers: libzstd against the runner's own decoder"). The Zig decoder stays
 //! as the oracle: the tests and "fuzz: libzstd" hold this one to it, byte for byte.
 //!
-//! libzstd 1.6.0 is vendored in `vendor/zstd` (`.github/scripts/vendor-zstd.sh`) and compiled
+//! libzstd 1.6.0 is vendored in `vendor/zstd` (`.github/scripts/build/vendor-zstd.sh`) and compiled
 //! without a libc, as the runner links none: its allocations come from `c_alloc.zig` (through
 //! `vendor/shim/stdlib.h`) and `memcpy` and its kin from the compiler's runtime. Only the
 //! decompressor is built.
