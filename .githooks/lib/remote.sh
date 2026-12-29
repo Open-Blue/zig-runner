@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Runs pre-push's checks on another host over ssh (CONTRIBUTING.md, "Git hooks").
+# Runs pre-push's checks on another host over ssh (CONTRIBUTING.md, "Run the checks on another host").
 
 remote_quote() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
 

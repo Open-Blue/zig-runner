@@ -1,7 +1,6 @@
-//! Cache volumes for native jobs (docs/native-backend.md, P4): host directories bound into every
-//! step, as BuildKit's cache mounts are. A volume is never part of a
-//! step's layers, so it is never part of what P2 will key a step on (`Input.mounts` in the
-//! model), and it outlives the job.
+//! Cache volumes for native jobs: host directories bound into every step, as BuildKit's cache
+//! mounts are. A volume is never part of a step's layers, so it is never part of a step's key, and
+//! it outlives the job.
 //!
 //! The volumes' names, paths and rules are `set_up.zig`'s:
 //! one per package manager the job uses (`set_up.cachesUsed`), the tool cache for every job,
@@ -1502,7 +1501,7 @@ test "native volumes: the job's caches, by scope and step user, as the Dagger ba
     off.package_caches = false;
     const none = try plan(arena, io, store, off, "repo", job, job_steps.default_image, false, false, null);
     try std.testing.expectEqual(@as(usize, 0), none.binds.items.len);
-    // With step caching (P2), uv's environment stays in the workspace (#70).
+    // With step caching, uv's environment stays in the workspace (#70).
     var cached = try plan(arena, io, store, opts, "repo", job, job_steps.default_image, false, true, null);
     defer cached.release(io);
     try std.testing.expect(cached.uv_env == null);

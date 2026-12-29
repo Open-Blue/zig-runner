@@ -187,7 +187,7 @@ if [[ -r $restrict && $(cat "$restrict") == 1 ]]; then
 		echo 0 >"$restrict"
 	else
 		echo "note: AppArmor restricts unprivileged user namespaces here; rootless native tests may fail" \
-			"(FRESH_INSTALL_LIFT_APPARMOR=1, or the README's profile)"
+			"(FRESH_INSTALL_LIFT_APPARMOR=1, or the profile in docs/running.md)"
 	fi
 fi
 

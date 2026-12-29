@@ -1,8 +1,8 @@
-//! A native job's `services:` (docs/native-backend.md, P6): "Initialize containers" starts each
-//! service as a long-running sandbox of its own (`sandbox.zig`, as a step's, from its image's
-//! filesystem, `images.zig`), each in a network namespace of its own joined to the job's
-//! (`net.serviceUp`); waits until each is ready (`health.zig`); and "Stop containers" stops them
-//! and prints their logs. The log lines are `steps/services.zig`'s, shared.
+//! A native job's `services:`: "Initialize containers" starts each service as a long-running
+//! sandbox of its own (`sandbox.zig`, as a step's, from its image's filesystem, `images.zig`), each
+//! in a network namespace of its own joined to the job's (`net.serviceUp`); waits until each is
+//! ready (`health.zig`); and "Stop containers" stops them and prints their logs. The log lines are
+//! `steps/services.zig`'s, shared.
 //!
 //! How a job sees its services, as on GitHub's runner: by name (`postgres:5432`, an `/etc/hosts`
 //! line of the job's for each, naming the service's address, `Backend.serviceHosts`) and on
@@ -10,8 +10,8 @@
 //! `forward.zig` to the service's address. Either way the service sees the job's address, not its
 //! own loopback, as a container on Docker's bridge sees the gateway's (#901): a server that trusts
 //! its loopback (postgres's `host all all 127.0.0.1/32 trust`) asks a step for its password as on
-//! GitHub. Nothing outside the job reaches them: the job's network is its own (P1's isolation),
-//! and so are its services'.
+//! GitHub. Nothing outside the job reaches them: the job's network is its own, and so are its
+//! services'.
 //!
 //! A service runs as a step does, but until it is stopped: its own mount, PID, UTS and IPC
 //! namespaces, the job's ids (its root is nobody on the host), Docker's capabilities and the
@@ -142,7 +142,7 @@ pub fn start(b: *Backend, x: *Exec) !bool {
     }) catch {};
     ev.diag = "";
     const sc = try ev.scope(&.{});
-    // A `container:` job's image, pulled for the job's base (P3): said here.
+    // A `container:` job's image, pulled for the job's base: said here.
     if (x.job.container != null) {
         x.pullJobContainer(ls) catch |e| {
             ok = false;
@@ -321,7 +321,7 @@ fn startOne(
         // A network of its own, joined to the job's (#901).
         .service_net = if (try ownNetworks(b)) index else null,
         .mount_points = Backend.mount_points,
-        // P4: the service's helper and everything it starts are in the job's cgroup, held to
+        // The service's helper and everything it starts are in the job's cgroup, held to
         // the job's limits and measured with it.
         .cgroup = if (b.job_cgroup) |j| j.servicesDir() else null,
         .service = .{ .status = dirs.status, .health = check, .ports = ports.items },
@@ -493,7 +493,7 @@ pub fn stop(b: *Backend, x: *Exec) !void {
             s.name,
         }));
     }
-    // The job container (P3's pulled image) goes with the job, as on GitHub's runner.
+    // The job container goes with the job, as on GitHub's runner.
     if (x.job.container != null) x.sh.append(
         ls,
         try std.fmt.allocPrint(x.arena, "Stop and remove container: job ({s})", .{x.job_image}),
@@ -679,7 +679,7 @@ fn reachable(addr: [4]u8, port: u16) bool {
 
 /// `Backend.testConfig` for a job with services. Rootless, with what a job's own network and ids
 /// need, as this machine has them (`Backend.rootlessServices`), or the test is skipped, saying
-/// what is missing: subordinate ids for the user, `uidmap` and slirp4netns (docs/rootless-services.md).
+/// what is missing: subordinate ids for the user, `uidmap` and slirp4netns.
 fn servicesConfig(arena: Allocator, tmp: *std.testing.TmpDir) !Backend.Config {
     var cfg = try Backend.testConfig(arena, tmp);
     if (std.os.linux.geteuid() == 0) return cfg;

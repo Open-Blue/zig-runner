@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# What RUNNER_ALLOC_TRACE_FRAMES costs the runner in CPU (docs/BENCHMARKS.md, "Allocation stacks").
+# What RUNNER_ALLOC_TRACE_FRAMES costs the runner in CPU.
 set -euo pipefail
 bin=${1:?usage: alloc-traces.sh BINARY OUT_DIR [ROUNDS]} out=${2:?usage: alloc-traces.sh BINARY OUT_DIR [ROUNDS]} rounds=${3:-5}
 [[ -x $bin ]] || {

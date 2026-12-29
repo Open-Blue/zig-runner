@@ -1,5 +1,5 @@
-//! An image pulled natively into the store (docs/native-backend.md, P3): the reference resolved
-//! at its registry (`registry.zig`), a multi-platform index narrowed to this machine's platform
+//! An image pulled natively into the store: the reference resolved at its registry
+//! (`registry.zig`), a multi-platform index narrowed to this machine's platform
 //! (linux/amd64, or linux/arm64 on the Pi), the platform's manifest, its config and its layers
 //! fetched as content-addressed blobs and checked against their digests, and the layers applied
 //! in order to one directory (`layer.zig`). The flattened rootfs is kept under the manifest's
@@ -649,9 +649,9 @@ const Prefetch = struct {
     /// Downloads at once when there is no gate to ask (tests, `pullAt`): what it was before the pull
     /// chose them.
     const default_fetchers = 3;
-    /// The most downloads at once. Measured on a 12-thread laptop against loopback servers (docs/rust-net.md,
-    /// "Workers and concurrent pulls"): 8 streams as fast with 8 workers as with 12. Where a pull's
-    /// layers unpack more slowly than they download, wider does nothing more.
+    /// The most downloads at once. Measured on a 12-thread laptop against loopback servers
+    /// (`WORKER_CAP` in `rust/zr-net/src/runtime.rs`): 8 streams as fast with 8 workers as with 12.
+    /// Where a pull's layers unpack more slowly than they download, wider does nothing more.
     const max_fetchers = 8;
 
     const Slot = struct {
@@ -675,7 +675,7 @@ const Prefetch = struct {
             g.fetchConcurrency(layers.len, zr_net.cores(), max_fetchers, &why)
         else
             default_fetchers;
-        // Once per pull, for the jobs' logs (P9, the server runs): what was chosen and what limited it.
+        // Once per pull, for the jobs' logs: what was chosen and what limited it.
         std.log.info("native: {s}: {d} layers, fetching {d} at a time ({s}; {d} cores)", .{ u.image, layers.len, fetchers, why, zr_net.cores() });
         for (0..@min(fetchers, layers.len)) |_| {
             p.group.concurrent(u.io, run, .{p}) catch break;

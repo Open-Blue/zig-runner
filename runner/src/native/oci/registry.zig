@@ -6,7 +6,7 @@
 //! `401` naming a `Bearer` realm (a token service, Docker Hub's `auth.docker.io`) or `Basic`, then
 //! the token (asked for with the credentials, as Basic, when there are any) or the credentials
 //! themselves on every request after. Authorization is a privileged header: the network library
-//! (`net_client`, docs/rust-net.md) drops it on a redirect to another origin (a blob's CDN), as
+//! (`rust/zr-net/src/client.rs`) drops it on a redirect to another origin (a blob's CDN), as
 //! Docker does. Blobs stream: the body is hashed and written to its file as it arrives, through the
 //! library's queue of a fixed size, so a layer of any size costs the same memory.
 //!

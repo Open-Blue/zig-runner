@@ -1,5 +1,6 @@
-//! A job container's `options:` on the native backend (docs/native-backend.md, "Job container
-//! options"): the `docker create` flags a native job can honour, and a refusal for every other.
+//! A job container's `options:` on the native backend
+//! (docs/decisions/0038-container-requests-are-met-or-refused.md): the `docker create` flags a
+//! native job can honour, and a refusal for every other.
 //!
 //! GitHub's runner appends the string to `docker create` for the job container, after the flags
 //! it builds itself but before the `-e` of the container's `env:` (so that wins over an `-e` here,
@@ -984,11 +985,11 @@ pub fn volumesWith(arena: Allocator, list: []const job_mod.Template, why: *[]con
 }
 
 /// Why a job container cannot be native, or null: its `ports:`, any of its `volumes:` that
-/// `volumes` does not carry out, and any of its `options:` that `parse` does not carry out
-/// (docs/native-backend.md, "Job container options"). `provisioned` is whether its image is the
-/// one the runner provisions, whose step user is `RUNNER_STEP_USER`'s choice, not the
-/// container's. A field with an expression in it is left to when the job starts, where this is
-/// asked again of the container its expressions give (`evaluated` is then true of it).
+/// `volumes` does not carry out, and any of its `options:` that `parse` does not carry out.
+/// `provisioned` is whether its image is the one the runner provisions, whose step user is
+/// `RUNNER_STEP_USER`'s choice, not the container's. A field with an expression in it is left to
+/// when the job starts, where this is asked again of the container its expressions give
+/// (`evaluated` is then true of it).
 pub fn unsupported(jc: job_mod.Service, provisioned: bool) ?[]const u8 {
     return unsupportedWith(jc, provisioned, false);
 }

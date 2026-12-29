@@ -1,7 +1,7 @@
-//! The layer store under load (`Store.zig`, docs/native-backend.md, P2): several processes share
-//! one store, as a pool's runners do, each running jobs whose steps hit overlapping keys and
-//! Dockerfile builds whose layers overlap (`layers.zig`), under a cap so small that eviction runs
-//! after nearly every job. The workers are this test binary again, each running only the worker
+//! The layer store under load (`Store.zig`): several processes share one store, as a pool's runners
+//! do, each running jobs whose steps hit overlapping keys and Dockerfile builds whose layers
+//! overlap (`layers.zig`), under a cap so small that eviction runs after nearly every job. The
+//! workers are this test binary again, each running only the worker
 //! test (`worker_test`) through the test runner's own protocol (`--listen=-`).
 //!
 //! What must hold, checked while they run and once they stopped:

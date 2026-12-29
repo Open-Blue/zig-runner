@@ -1,8 +1,8 @@
-//! The health check of a container made through the job's Docker API (stage 4 of
-//! docs/docker-api.md): what a create asks for over its image's `HEALTHCHECK`, when a check runs,
-//! and what its outcome means, each as Docker's daemon decides it (moby's `daemon/health.go`). The
-//! checks themselves are execs in the container (`api_run.zig`), one after another for as long as
-//! it runs; what they found is the container's `State.Health` (`docker_containers.zig`).
+//! The health check of a container made through the job's Docker API: what a create asks for over
+//! its image's `HEALTHCHECK`, when a check runs, and what its outcome means, each as Docker's
+//! daemon decides it (moby's `daemon/health.go`). The checks themselves are execs in the container
+//! (`api_run.zig`), one after another for as long as it runs; what they found is the container's
+//! `State.Health` (`docker_containers.zig`).
 //!
 //! It is not `health.zig`'s `Probe`, which answers once whether a service of the job is ready and
 //! then stops: Docker goes on checking, and a healthy container can turn unhealthy and back.

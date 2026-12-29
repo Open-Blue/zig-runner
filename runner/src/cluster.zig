@@ -1,8 +1,8 @@
 //! The cluster: a runner's pool that tells a coordinator how it is doing, and the coordinator, which
-//! is `zig-runner scale` with `SCALE_LISTEN` (docs/OPERATIONS.md, "Several machines as one
-//! cluster"). The coordinator wakes one machine at a time, and only for a job that no machine awake
-//! has room for; and it tells a machine it can spare to take no new job (a drain), so that jobs pack
-//! onto fewer machines and the spared one reaches its idle exit (`RUNNER_IDLE_EXIT`).
+//! is `zig-runner scale` with `SCALE_LISTEN`. The coordinator wakes one machine at a time, and only
+//! for a job that no machine awake has room for; and it tells a machine it can spare to take no new
+//! job (a drain), so that jobs pack onto fewer machines and the spared one reaches its idle exit
+//! (`RUNNER_IDLE_EXIT`).
 //!
 //! Every forge's jobs still reach a runner from the forge alone: nothing here hands out a job, or
 //! can lose one. What the coordinator says is a hint that expires (`expiry_ms`): with no

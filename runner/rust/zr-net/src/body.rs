@@ -1,9 +1,9 @@
-//! Streaming bodies (docs/rust-net.md, "Streaming"): a response whose body the caller reads as it
-//! arrives, and a request body the caller writes as it is sent, each through a queue of a fixed size
-//! (`QUEUE_LIMIT`) so that memory never depends on the size of the body: a full queue stops the
-//! reader of the socket (TCP's window does the rest) or tells the writer to wait. Nothing here blocks
-//! a thread: the caller waits on the call's descriptor through `std.Io`, which this side writes one
-//! byte to (`Wake`) when something it may be waiting for happens.
+//! Streaming bodies: a response whose body the caller reads as it arrives, and a request body the
+//! caller writes as it is sent, each through a queue of a fixed size (`QUEUE_LIMIT`) so that memory
+//! never depends on the size of the body: a full queue stops the reader of the socket (TCP's window
+//! does the rest) or tells the writer to wait. Nothing here blocks a thread: the caller waits on
+//! the call's descriptor through `std.Io`, which this side writes one byte to (`Wake`) when
+//! something it may be waiting for happens.
 use crate::client::{Code, Fail};
 use http_body_util::Full;
 use hyper::body::{Body, Bytes, Frame, SizeHint};

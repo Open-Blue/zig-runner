@@ -1,5 +1,5 @@
 //! The native backend for one job: its steps run in sandboxes of the runner's own (`sandbox.zig`),
-//! each on an overlay of the layers the steps before it left (docs/native-backend.md).
+//! each on an overlay of the layers the steps before it left.
 //!
 //! It sits below the step script. Everything above it is the shared step code:
 //! `job_steps.runSteps` evaluates conditions, env, timeouts and `continue-on-error`,
@@ -410,7 +410,7 @@ pub const Config = struct {
     /// The runner vouches for the job (`trust.vouches`). Jobs it does not vouch for run natively
     /// only once `job_limits` holds, on a root runner (`untrustedRefusal`).
     vouched: bool = false,
-    /// Each job runs in a cgroup of its own with `memory.max` and `pids.max` (phase 4): set by
+    /// Each job runs in a cgroup of its own with `memory.max` and `pids.max`: set by
     /// `configFor` when there is a parent to make it under and neither limit is configured away.
     /// False, a job the runner does not vouch for fails in "Set up job", saying why: with no
     /// limits, a fork bomb or a memory hog could take the machine.
@@ -436,7 +436,7 @@ pub const Config = struct {
     /// The private prefixes jobs may reach anyway (`RUNNER_NATIVE_EGRESS_ALLOW`, `net.lan_blocked`).
     egress_allow: []const net.Prefix = &.{},
     /// Host paths mounted into every step. Tests bind the host's /usr into a rootfs of a few
-    /// directories; phase 4's cache volumes will be these.
+    /// directories.
     binds: []const sandbox.Spec.Bind = &.{},
     /// The host addresses a job container's `ports:` may be published on, the first for an
     /// entry that names none (`RUNNER_NATIVE_PORT_ADDRESSES`, `publish.zig`): 127.0.0.1 alone
@@ -490,7 +490,7 @@ pub const Config = struct {
     /// (`RUNNER_NATIVE_DEFER_COLLECT`, `Store.defer_collect`).
     defer_collect: bool = true,
     /// Tests: services' images from a directory filled ahead (`images.find`: `rootfs/` and
-    /// `config.json` per reference) instead of P3's pull; "" pulls them, as in production.
+    /// `config.json` per reference) instead of the pull; "" pulls them, as in production.
     images: []const u8 = "",
     /// Host paths mounted into every service: tests bind the host's /usr into a fixture image.
     service_binds: []const sandbox.Spec.Bind = &.{},
@@ -827,8 +827,8 @@ pub fn exeOf(arena: Allocator, io: std.Io, pid: std.os.linux.pid_t) Exe {
     return .{ .path = named };
 }
 
-/// Whether each job gets a cgroup of its own with `memory.max` and `pids.max` (P5's
-/// `Config.job_limits`): a parent to make it under, and no limit configured away, of the job's or
+/// Whether each job gets a cgroup of its own with `memory.max` and `pids.max`
+/// (`Config.job_limits`): a parent to make it under, and no limit configured away, of the job's or
 /// of all jobs'. `init` fails a job the runner does not vouch for when its cgroup could not be
 /// made after all (`jobCgroup`), so this never lets one run unlimited.
 fn jobLimits(arena: Allocator, io: std.Io, cg: cgroup.Config) error{Canceled}!bool {
@@ -857,9 +857,8 @@ const runner_uid = volumes.runner_uid;
 const default_flatten_at = 100;
 
 /// Why this job cannot run natively yet, or null when it can: the first thing it uses that the
-/// native backend does not do yet (docs/native-backend.md, "Phases"). Decided before anything
-/// runs, for the whole job: a job native cannot run fails in "Set up job" with this reason.
-/// What this machine can do is `usable`'s.
+/// native backend does not do yet. Decided before anything runs, for the whole job: a job native
+/// cannot run fails in "Set up job" with this reason. What this machine can do is `usable`'s.
 pub fn unsupported(io: std.Io, job: job_mod.Job, opts: job_steps.Options, cfg: Config) ?[]const u8 {
     if (cfg.rootfs.len > 0) std.Io.Dir.accessAbsolute(io, cfg.rootfs, .{}) catch
         return "the native rootfs (RUNNER_NATIVE_ROOTFS) cannot be read";
@@ -897,13 +896,12 @@ pub fn unsupported(io: std.Io, job: job_mod.Job, opts: job_steps.Options, cfg: C
 }
 
 /// Why a job the runner does not vouch for cannot run natively here, or null when it can: only
-/// with every phase 5 isolation in place (Docker's seccomp allow list, the nftables rules) and
-/// phase 4's per-job resource limits (`Config.job_limits`), and only on a root runner: a rootless
-/// one's job has a network and a range of ids of its own only for its services
-/// (docs/rootless-services.md, "Security"), and its steps' root is the runner's own user.
+/// with resource limits per job (`Config.job_limits`), and only on a root runner: a rootless one's
+/// job has a network and a range of ids of its own only for its services, and its steps' root is
+/// the runner's own user.
 fn untrustedRefusal(cfg: Config) ?[]const u8 {
     if (!cfg.job_limits) return "native steps run only in jobs this runner vouches for " ++
-        "(RUNNER_TRUSTED_REFS) until each job has cgroup limits of its own (phase 4)";
+        "(RUNNER_TRUSTED_REFS) until each job has cgroup limits of its own";
     if (std.os.linux.geteuid() != 0) return "native steps run jobs this runner does not vouch " ++
         "for only on a root runner (a rootless job has a network of its own only for its " ++
         "services, and its steps' root is the runner's own user)";
@@ -931,7 +929,7 @@ pub fn containerUnsupported(job: job_mod.Job, opts: job_steps.Options, cfg: Conf
     if (devices.whyNot(container_device, container_options.devicesAsked(jc), cfg.devices, cfg.vouched)) |why| return why;
     if ((jc.ports.len > 0 or jc.ports_expr != null) and std.os.linux.geteuid() != 0)
         return "a job container's `ports:` need the job's own network, which a rootless " ++
-            "runner does not give: its steps already share the host's (phase 5)";
+            "runner does not give: its steps already share the host's";
     return null;
 }
 
@@ -942,7 +940,7 @@ pub fn containerUnsupported(job: job_mod.Job, opts: job_steps.Options, cfg: Conf
 /// when the service starts (`serviceSpec`) and pulled then, as a literal one is.
 fn servicesUnsupported(job: job_mod.Job, cfg: Config) ?[]const u8 {
     // A rootless runner's job gets a network and ids of its own for them, where the machine has
-    // what they need (docs/rootless-services.md).
+    // what they need.
     if (std.os.linux.geteuid() != 0) switch (cfg.rootless_services) {
         .ready => {},
         .missing => |why| return why,
@@ -1026,7 +1024,7 @@ const ProbeCache = struct {
 pub fn rootlessRefusal(cfg: Config, euid: std.os.linux.uid_t) ?[]const u8 {
     if (euid == 0 or cfg.rootless) return null;
     return "the runner is not root, and rootless native steps have only one id mapped " ++
-        "(RUNNER_NATIVE_ROOTLESS=1 runs them anyway; subordinate ids are phase 5's)";
+        "(RUNNER_NATIVE_ROOTLESS=1 runs them anyway)";
 }
 
 test "a runner that is not root is refused at start-up and per job, unless rootless steps are accepted" {
@@ -1490,7 +1488,7 @@ fn startDockerApi(b: *Backend, id: []const u8, cfg_delay: u32) !void {
 const untrusted_api_why = "the runner does not vouch for this job, or it is a pull request from " ++
     "a fork (its cache scope is `untrusted`), and the API builds images and runs containers " ++
     "from what the job sends. RUNNER_NATIVE_DOCKER_API_UNTRUSTED=true gives it to such jobs " ++
-    "too (docs/OPERATIONS.md)";
+    "too (docs/running.md, \"Choose what it trusts\")";
 
 /// Gives the job no Docker API after all, because the job binds the socket's path itself (a
 /// container volume at or around `/var/run`, `/run` or the socket), or its scope is `untrusted`
@@ -1793,11 +1791,11 @@ fn withBind(
     return out;
 }
 
-/// A rootless job's own network and ids, for its services (`rootless_net.zig`,
-/// docs/rootless-services.md): made when they start, before the first, and joined by every
-/// sandbox from then on, the steps' included (`join`), as a root runner's job's network is
-/// (`jobNetwork`). Its resolver is the host's, as a root runner's job's (`jobBinds`), reached
-/// through slirp4netns. On failure `why` says what failed, and the job's services do not start.
+/// A rootless job's own network and ids, for its services (`rootless_net.zig`): made when they
+/// start, before the first, and joined by every sandbox from then on, the steps' included (`join`),
+/// as a root runner's job's network is (`jobNetwork`). Its resolver is the host's, as a root
+/// runner's job's (`jobBinds`), reached through slirp4netns. On failure `why` says what failed, and
+/// the job's services do not start.
 pub fn rootlessNetwork(b: *Backend, why: *[]const u8) !void {
     const arena = b.arena;
     const tools = b.rootless_tools orelse {
@@ -1824,7 +1822,7 @@ pub fn rootlessNetwork(b: *Backend, why: *[]const u8) !void {
 }
 
 /// What every service gets mounted (`services.zig`): the job's resolver and hosts file, and
-/// `Config.service_binds`. Never the steps' binds (phase 4's cache volumes will be those).
+/// `Config.service_binds`. Never the steps' binds.
 pub fn serviceBinds(b: *Backend) []const sandbox.Spec.Bind {
     return std.mem.concat(b.arena, sandbox.Spec.Bind, &.{ b.service_binds, b.etc_binds }) catch
         b.etc_binds;
@@ -2257,7 +2255,7 @@ pub fn base(
     t = b.timings.since(arena, .caches, t);
     try b.baseEnv(ev, plan);
     if (b.cache_plan.cargo_slot != null) b.cargo_ws = ev.workspace;
-    // Not with services (P6): what a step got from a service (its image, its env, its data) is
+    // Not with services: what a step got from a service (its image, its env, its data) is
     // in no key, so a replay could stand for a run against another service. Nor with a named
     // volume or a host path: what a step read from it or wrote to it is in no key and no layer,
     // so a replay would stand for a run against other contents and leave the volume as it was.
@@ -4338,7 +4336,7 @@ pub fn opaqueXattr(b: *const Backend) [:0]const u8 {
     return if (b.how.userns == .mapped) "trusted.overlay.opaque" else "user.overlay.opaque";
 }
 
-/// Layer `i`'s path (P7's callers; P2's `Layer.path`).
+/// Layer `i`'s path (`Layer.path`).
 pub fn layerPath(b: *Backend, i: usize) ![]const u8 {
     return b.layers.items[i].path;
 }
@@ -4915,14 +4913,13 @@ fn layerName(b: *Backend, kind: u8) ![]const u8 {
     return std.fmt.allocPrint(b.arena, "{c}{d}", .{ kind, b.next_layer });
 }
 
-/// The key of an exec of `script` on the stack as it is, in P8's format (`Store.KeyHasher`):
-/// `Key = parent · script · stable env` (docs/native-backend.md, P8). Null
-/// without the store, or when the stack's top is not in it (a step that always runs, or failed,
-/// or was not published, a Docker action's step, a JavaScript action's mount points): nothing
-/// after such a layer is replayed or published, as in BuildKit a new parent makes every later
-/// key new, so what an image or a mount holds never needs to be in a key
-/// (`Native.ops_keep_chained`). The env is the container's in its order, without the
-/// volatile names (`Store.stableEnv`). After P8's core come what its model does not have yet: who
+/// The key of an exec of `script` on the stack as it is, in `Store.KeyHasher`'s format:
+/// `Key = parent · script · stable env`. Null without the store, or when the stack's top is not in
+/// it (a step that always runs, or failed, or was not published, a Docker action's step, a
+/// JavaScript action's mount points): nothing after such a layer is replayed or published, as in
+/// BuildKit a new parent makes every later key new, so what an image or a mount holds never needs
+/// to be in a key (`Native.ops_keep_chained`). The env is the container's in its order, without the
+/// volatile names (`Store.stableEnv`). After that core (`KeyHasher.core`) comes the rest: who
 /// runs it and where, and the files written for it that stay (the event file, when it is not a
 /// variable). A base has no parent: in its place, the digest of what every layer above it
 /// depends on (`below`).
@@ -5120,9 +5117,10 @@ const Below = struct {
 };
 
 /// `below`'s digest (`KeyHasher.plain("below a base")`, then each field). `bytes`, when given,
-/// receives the preimage: P8's key vectors (`key_vectors.zig`) check it against the model's.
+/// receives the preimage: the key vectors (`key_vectors.zig`) check it against the model's.
 /// The seeds and which binds are cache volumes (`Bind.volume`) come last, and only when the job
-/// has either (the model's `belowTail`): a job with neither hashes what it did before P4.
+/// has either (the model's `belowTail`): a job with neither hashes what it did before there were
+/// any.
 pub fn belowKey(in: Below, bytes: ?*std.Io.Writer) Store.Key {
     var h: Store.KeyHasher = .{ .h = .init(.{}), .bytes = bytes };
     h.field("below a base");
@@ -5482,7 +5480,7 @@ const pull_deadline: std.Io.Duration = .fromSeconds(30 * 60);
 /// The rootfs the job's steps start from, made natively: the job's image pulled (or found in the
 /// store), and provisioned when it is the default one, as a native step of its own keyed like any
 /// other (`provision`). With the operator's rootfs (`Config.rootfs`), the provisioned default
-/// image is that directory instead, as in P1. Then who the image's `USER` is.
+/// image is that directory instead. Then who the image's `USER` is.
 fn prepareRootfs(b: *Backend, ev: *Evaluator, plan: anytype, err_msg: *[]const u8) !void {
     const arena = b.arena;
     const default = job_steps.ubuntu.Release.of(plan.job_image) != null;
@@ -5622,7 +5620,7 @@ fn readContainerOptions(b: *Backend, ev: *Evaluator, err_msg: *[]const u8) !void
                 "or around {s}, where the API's socket is bound", .{ fs.target, at }));
     };
     // A tmpfs and /dev/shm are charged to the memory cgroup of the job; with none, they would pin
-    // host memory nobody accounts for (docs/native-backend.md, "Job container options").
+    // host memory nobody accounts for.
     if (b.job_cgroup == null) if (container_options.withoutCgroup(o)) |reason| {
         err_msg.* = reason;
         return error.BaseContainerFailed;
@@ -6449,10 +6447,10 @@ fn pullInto(
 }
 
 /// The default image provisioned (`set_up.provisionScript`), in one cached exec: a native step
-/// on the pulled image, its layer keyed by the image, the script and its env (P2's
-/// `Store.KeyHasher`) and flattened onto the image (`ImageStore.flatten`), so it runs once per
+/// on the pulled image, its layer keyed by the image, the script and its env
+/// (`Store.KeyHasher`) and flattened onto the image (`ImageStore.flatten`), so it runs once per
 /// store. The provisioned rootfs is a whole tree with the image's ids, shared across slots and
-/// across stores' keys, not one of P2's stacked layers with a record.
+/// across stores' keys, not one of the stacked layers with a record.
 fn provision(b: *Backend, img: oci.Image, script: []const u8, err_msg: *[]const u8) ![]const u8 {
     const arena = b.arena;
     var env: std.ArrayList([]const u8) = .empty;
@@ -6460,7 +6458,7 @@ fn provision(b: *Backend, img: oci.Image, script: []const u8, err_msg: *[]const 
     if (for (img.env) |e| {
         if (std.mem.startsWith(u8, e, "PATH=")) break false;
     } else true) try env.append(arena, "PATH=" ++ image_path);
-    // P2's key (`Store.KeyHasher`, P8's preimage): the image's manifest (and whether its files
+    // The store's key (`Store.KeyHasher`): the image's manifest (and whether its files
     // are a rootless runner's) as the parent, the script, and the env in the container's order.
     var vars: std.ArrayList(job_mod.EnvVar) = .empty;
     for (env.items) |kv| {
@@ -6479,8 +6477,8 @@ fn provision(b: *Backend, img: oci.Image, script: []const u8, err_msg: *[]const 
     const started = std.Io.Clock.awake.now(b.io).toMilliseconds();
     var p: Provision = .{ .b = b, .img = img, .script = script, .env = env.items };
     const store: ImageStore = .{ .root = b.store_cfg.root };
-    // Under `rootfs/`, not P2's `layers/`: a provisioned rootfs is a whole tree with the image's
-    // ids, not a stacked layer with a record, and P2's `collect` must not take it for a broken
+    // Under `rootfs/`, not `layers/`: a provisioned rootfs is a whole tree with the image's
+    // ids, not a stacked layer with a record, and `Store.collect` must not take it for a broken
     // entry (nor its `.tmp-` for a dead publisher's).
     const made = store.ensure(arena, b.io, "rootfs", key, .{ .ptr = &p, .makeFn = Provision.make }) catch |e| {
         if (e == error.Canceled) return e;
@@ -7662,8 +7660,8 @@ test "unsupported: what a job cannot run natively with, and the first reason giv
 
     var with_services = run_only;
     with_services.services = &.{.{ .name = "pg", .image = .{ .lit = "postgres" } }};
-    // Services are native on a root runner, their images pulled by P3 (before, P6 refused them
-    // without its images directory); rootless they have no network of the job's own.
+    // Services are native on a root runner, their images pulled; rootless they have no network of
+    // the job's own.
     if (std.os.linux.geteuid() == 0)
         try std.testing.expect(unsupported(io, with_services, root, ok) == null)
     else
@@ -7738,7 +7736,7 @@ test "unsupported: what a job cannot run natively with, and the first reason giv
     remote.vouched = false;
     try expectReason("vouches", unsupported(io, run_only, root, remote));
     try expectReason("cgroup limits", unsupported(io, run_only, root, remote));
-    // With phase 4's limits, on a root runner only.
+    // With the job's limits, on a root runner only.
     remote.job_limits = true;
     if (std.os.linux.geteuid() == 0)
         try std.testing.expect(unsupported(io, run_only, root, remote) == null)
@@ -13769,8 +13767,8 @@ test "native step cache: past its cap the store lets go of every layer no job ho
 }
 
 test "native step cache: measured, replay per step and the store's size over 50 jobs" {
-    // A measurement, not a check: ZIG_RUNNER_NATIVE_BENCH=1 runs it (docs/native-backend.md, P2's
-    // numbers), best under `-Doptimize=ReleaseSafe`.
+    // A measurement, not a check: ZIG_RUNNER_NATIVE_BENCH=1 runs it, best under
+    // `-Doptimize=ReleaseSafe`.
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -14458,11 +14456,11 @@ const Untrusted = enum {
     unvouched,
 };
 
-/// The trust boundary of the native backend, end to end (docs/native-backend.md, "Trust scopes"):
-/// a trusted job of a repository fills every place the repository's jobs share, an untrusted job
-/// of the same repository then does everything a hostile one can to reach them, and nothing a
-/// trusted job reads or replays has changed. Every shared place is listed in the pull request
-/// that added this, with what keeps it apart.
+/// The trust boundary of the native backend, end to end
+/// (docs/decisions/0009-untrusted-jobs-share-nothing.md): a trusted job of a repository fills every
+/// place the repository's jobs share, an untrusted job of the same repository then does everything
+/// a hostile one can to reach them, and nothing a trusted job reads or replays has changed. Every
+/// shared place is listed in the pull request that added this, with what keeps it apart.
 fn expectUntrustedLeavesTrustedAlone(arena: Allocator, kind: Untrusted) !void {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

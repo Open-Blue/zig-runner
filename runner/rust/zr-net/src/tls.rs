@@ -31,9 +31,8 @@ pub enum Kind {
 /// release), and the provider cannot be put together any other way: its random source and key
 /// loader are private to rustls. The one provider rustls has with post-quantum groups is aws-lc-rs:
 /// a second, much larger C and assembly library for `zig cc` to cross-build on both arches into
-/// byte-identical archives (docs/rust-net.md, "Build"), and the crypto of every connection
-/// swapped, for one key exchange group. `expect`, not `allow`: if this stops being deprecated, or
-/// goes, the build says so here.
+/// byte-identical archives, and the crypto of every connection swapped, for one key exchange group.
+/// `expect`, not `allow`: if this stops being deprecated, or goes, the build says so here.
 #[expect(deprecated, reason = "ring has no post-quantum key exchange; see above")]
 pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(ring::default_provider())

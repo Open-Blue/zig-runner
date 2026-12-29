@@ -1,7 +1,7 @@
-//! HTTP/2 (RFC 9113) without TLS, and gRPC over it: what BuildKit's API speaks (docs/docker-api.md,
-//! stage 5). The Docker API hands a connection here once it has said `101 Switching Protocols`
-//! (`Upgrade: h2c`): on `/grpc` this end is the server, on `/session` it is the client, as BuildKit
-//! then calls the docker CLI for its files.
+//! HTTP/2 (RFC 9113) without TLS, and gRPC over it: what BuildKit's API speaks
+//! (docs/decisions/0023-buildkit-stand-in.md). The Docker API hands a connection here once it has
+//! said `101 Switching Protocols` (`Upgrade: h2c`): on `/grpc` this end is the server, on
+//! `/session` it is the client, as BuildKit then calls the docker CLI for its files.
 //!
 //! A `Conn` is one connection, either end. One thread reads it (`Conn.run`): it takes each frame
 //! in, keeps the streams' state, answers SETTINGS and PING, and wakes whoever waits on a stream.

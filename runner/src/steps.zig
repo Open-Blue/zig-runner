@@ -181,8 +181,8 @@ pub const Resolved = union(enum) {
         working_directory_alias: ?[]const u8 = null,
         /// Whose job it is. A Forgejo job's `GITHUB_ACTION`, `GITHUB_ACTION_PATH`, `_REPOSITORY`
         /// and `_REF` each get a `FORGEJO_` twin with the same value, as forgejo-runner sets them
-        /// (`act/runner/run_context.go`, `withGithubEnv`; docs/GITEA.md); and what is withheld from
-        /// a step (`withhold_volatile`) is under the forge's own names too (`forgeCopy`).
+        /// (`act/runner/run_context.go`, `withGithubEnv`); and what is withheld from a step
+        /// (`withhold_volatile`) is under the forge's own names too (`forgeCopy`).
         forge: job_mod.Forge = .github,
     },
     checkout: Fetched,
@@ -744,8 +744,8 @@ pub const Options = struct {
     /// Give a step that did not name a run-specific value `volatile_sentinel` instead of the real
     /// one, and `withheld_event` instead of the event payload. On by default: without it, such a step is replayed with an
     /// earlier run's value: withholding it discharges the one hypothesis behind step caching that
-    /// the runner can discharge rather than assume (docs/SPEC.md).
-    /// `RUNNER_ENFORCE_VOLATILE=false` restores GitHub's behaviour for a workflow that needs it.
+    /// the runner can discharge rather than assume. `RUNNER_ENFORCE_VOLATILE=false` restores
+    /// GitHub's behaviour for a workflow that needs it.
     enforce_volatile: bool = true,
     /// Reuse unchanged steps' results across runs (see `volatile_env`). The runner turns this on
     /// (`RUNNER_STEP_CACHE`, on by default).
@@ -989,7 +989,7 @@ fn runNative(
         // A cancel, the task's or GitHub's, is not a set-up that failed.
         if (stoppedSetUp(opts, e)) return stoppedBeforeSteps(io, &sh, results);
         const what = if (why.len > 0) why else @errorName(e);
-        // A job that would have no limits (P4, P5's `job_limits`, #367; `Backend.jobCgroup` says
+        // A job that would have no limits (`Config.job_limits`, #367; `Backend.jobCgroup` says
         // why).
         if (e == error.NoJobLimits) return try fail(&sh, results, try std.fmt.allocPrint(
             arena,
@@ -2082,7 +2082,7 @@ pub const volatile_env = [_][]const u8{
 };
 
 /// The `GITHUB_` variables, less that prefix, that a Forgejo job has again as `FORGEJO_`, as
-/// forgejo-runner copies them (docs/GITEA.md has the table).
+/// forgejo-runner copies them.
 const forgejo_copies = [_][]const u8{
     "WORKFLOW",  "RUN_ATTEMPT", "RUN_ID",     "RUN_NUMBER", "ACTOR",        "REPOSITORY",        "EVENT_NAME",       "EVENT_PATH",
     "WORKSPACE", "SHA",         "REF",        "REF_NAME",   "REF_TYPE",     "JOB",               "REPOSITORY_OWNER", "RETENTION_DAYS",
@@ -2133,14 +2133,13 @@ fn namesVariable(script: []const u8, name: []const u8) bool {
 /// `readsRunSpecific` below is a syntactic test — it looks for the name in the script text — and it
 /// cannot be made sound: a script reaches the value through a file it sources, a program that reads
 /// the environment, or a name built from pieces. Such a step is then replayed with an earlier run's
-/// value, which is wrong rather than merely stale (docs/STUDY.md experiment 2, and the B1 check in
-/// properties/). So a step that did not name one does not get one. The value is a constant, so the
-/// step's cache key is unaffected; it is in the script's own `env` prefix, so it is part of that
-/// key and cannot vary; and it is visible, so a step that prints it says so in its log.
+/// value, which is wrong rather than merely stale. So a step that did not name one does not get
+/// one. The value is a constant, so the step's cache key is unaffected; it is in the script's own
+/// `env` prefix, so it is part of that key and cannot vary; and it is visible, so a step that
+/// prints it says so in its log.
 ///
-/// This is a deliberate divergence from GitHub's runner, which always sets the real values. See
-/// docs/SPEC.md "Where this runner differs from GitHub's" for why it is sound: an unmarked step's
-/// input becomes a function of its cache key.
+/// This is a deliberate divergence from GitHub's runner, which always sets the real values.
+/// It is sound because an unmarked step's input becomes a function of its cache key.
 pub const volatile_sentinel = "zig-runner-withheld";
 
 /// What a replayable step finds at GITHUB_EVENT_PATH instead of the event payload: the payload

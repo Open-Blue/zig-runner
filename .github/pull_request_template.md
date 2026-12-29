@@ -1,10 +1,10 @@
-<!-- CONTRIBUTING.md, "Making a change". A vulnerability fix goes through docs/SECURITY.md first. -->
+<!-- CONTRIBUTING.md, "Make a change". A vulnerability fix goes through docs/SECURITY.md first. -->
 
 ## What changed, and why
 
 <!-- What it does now that it did not before, and the issue it closes ("Closes #N"). -->
 
-<!-- If it replaces something: the old version is gone, or the release that removes it. If it adds a setting: why a good default is not enough. If it is experimental: the issue that decides whether it stays, and by which release. (CONTRIBUTING.md, "Keeping it small".) -->
+<!-- If it replaces something: the old version is gone, or the release that removes it. If it adds a setting: why a good default is not enough. If it is experimental: the issue that decides whether it stays, and by which release. (CONTRIBUTING.md, "Keep it small".) -->
 
 ## Changelog
 

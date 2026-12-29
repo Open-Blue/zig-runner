@@ -1,4 +1,4 @@
-//! BuildKit's API for the job's Docker API (stage 5): what `docker buildx build` and
+//! BuildKit's API for the job's Docker API: what `docker buildx build` and
 //! docker/build-push-action ask of Docker's own `docker` driver, answered by the runner's native
 //! Dockerfile builder. No BuildKit runs, and no LLB is evaluated.
 //!
@@ -1181,7 +1181,7 @@ fn listWorkers(c: *Call) !void {
 }
 
 /// The BuildKit version the CLI is told: the one whose API buildx's docker driver was captured
-/// against (docs/docker-api.md), what the gates on it (build-push-action's) are about.
+/// against, what the gates on it (build-push-action's) are about.
 const buildkit_version = "v0.26.2";
 
 fn info(c: *Call) !void {
@@ -4186,8 +4186,8 @@ test "buildkit: a gha cache (--cache-from, --cache-to type=gha) is the layer sto
     try testing.expectEqual(h2.Status.ok, pong.status);
     for ([_][]const u8{ "cache.gha", "cache.s3" }) |cap| try testing.expect(std.mem.indexOf(u8, pong.messages[0], cap) != null);
 
-    // As buildx 0.30.1 and 0.39.1 sent them (captured, docs/docker-api.md): the token and the
-    // service's address in each entry, the imports again as the frontend's cache-imports.
+    // As buildx 0.30.1 and 0.39.1 sent them (captured): the token and the service's address in each
+    // entry, the imports again as the frontend's cache-imports.
     const token = "zr-gha-runtime-token-5d2b";
     const imports_json = "[{\"Type\":\"gha\",\"Attrs\":{\"scope\":\"s1\",\"token\":\"" ++ token ++
         "\",\"url\":\"https://results.example/\",\"url_v2\":\"https://results.example/\"}}]";

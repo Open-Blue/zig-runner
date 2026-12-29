@@ -1,5 +1,6 @@
-//! Host-path volumes of a native job container (docs/native-backend.md, "Job container
-//! options"): `volumes: - /srv/data:/data[:ro]`, a directory of the host bound into the job.
+//! Host-path volumes of a native job container
+//! (docs/decisions/0038-container-requests-are-met-or-refused.md): `volumes: -
+//! /srv/data:/data[:ro]`, a directory of the host bound into the job.
 //!
 //! Off by default. The operator allows directories with `RUNNER_NATIVE_HOST_PATHS` (colon- or
 //! comma-separated absolute paths); a job may bind one of them or a directory below one, and

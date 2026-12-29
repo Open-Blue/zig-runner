@@ -1,7 +1,7 @@
 //! One image layer applied to a rootfs directory: the blob decompressed (gzip, zstd or plain, by
 //! its first bytes; xz and bzip2 told and refused), its tar read with owners, modes, times, hard links and xattrs, and every entry
 //! written inside the rootfs and nowhere else. OCI's whiteouts are applied as they are met, so the
-//! directory is the image flattened, as `docker export` gives it (docs/native-backend.md, P3).
+//! directory is the image flattened, as `docker export` gives it.
 //!
 //! The archive is the registry's, so every path in it is hostile until proven otherwise:
 //!

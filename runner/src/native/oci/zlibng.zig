@@ -1,7 +1,6 @@
 //! gzip decompression of layer blobs with zlib-ng's inflater, as a `std.Io.Reader`: it replaced
-//! `std.compress.flate` on the layer path because it inflates 3 times faster (docs/BENCHMARKS.md,
-//! "gzip layers: zlib-ng against std"). std's decoder stays as the oracle: the tests and "fuzz:
-//! zlib-ng" hold this one to it, byte for byte.
+//! `std.compress.flate` on the layer path because it inflates 3 times faster. std's decoder stays
+//! as the oracle: the tests and "fuzz: zlib-ng" hold this one to it, byte for byte.
 //!
 //! zlib-ng 2.3.3 is vendored in `vendor/zlib-ng` (`.github/scripts/build/vendor-zlib-ng.sh`) and
 //! compiled without a libc, as the runner links none: its allocations come from `c_alloc.zig`

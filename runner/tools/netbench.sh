@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The network library's HTTP client in several builds, against one local server (docs/BENCHMARKS.md).
+# The network library's HTTP client in several builds, against one local server (docs/decisions/0025-one-baseline-build.md).
 set -euo pipefail
 rounds=${1:?usage: netbench.sh ROUNDS RUNS VARIANT...}
 runs=${2:?usage: netbench.sh ROUNDS RUNS VARIANT...}

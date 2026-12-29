@@ -37,17 +37,16 @@
 //! its own estimate (`Gate.start`) with the job's hold renewed, one job at a time under the lock so
 //! that a burst of heavy ones is let through only as far as there is room.
 //!
-//! A job (`Gate.native`, docs/native-backend.md P4) is measured in a cgroup of its own, from
-//! nothing, so never beside another job. The Dagger backend's engine measured a job as the
-//! engine's growth while it ran, a different quantity, which the gate learned in a table of its
-//! own; that table and its reservation (`RUNNER_MEM_PER_JOB_MB`) went with the engine (#732), and
-//! a gate file that still holds it is read without it. The default (`Limits.native_per_job_mb`) is
-//! low: razorbill's six native runners held e2e jobs of a few MB for 87-150 s each behind 1.5 GB
-//! reserved per job not learned yet, sized for `zig build test` on the engine. What lets it be low
-//! is the cgroup: a job
-//! that outgrows its estimate meets its `memory.high` (`nativeHighMb`) and is slowed and reclaimed
-//! there, rather than taking memory its neighbours were admitted against; while the host has
-//! memory to spare the limit moves out of its way (`Admission.growHigh`).
+//! A job (`Gate.native`) is measured in a cgroup of its own, from nothing, so never beside another
+//! job. The Dagger backend's engine measured a job as the engine's growth while it ran, a different
+//! quantity, which the gate learned in a table of its own; that table and its reservation
+//! (`RUNNER_MEM_PER_JOB_MB`) went with the engine (#732), and a gate file that still holds it is
+//! read without it. The default (`Limits.native_per_job_mb`) is low: razorbill's six native runners
+//! held e2e jobs of a few MB for 87-150 s each behind 1.5 GB reserved per job not learned yet,
+//! sized for `zig build test` on the engine. What lets it be low is the cgroup: a job that outgrows
+//! its estimate meets its `memory.high` (`nativeHighMb`) and is slowed and reclaimed there, rather
+//! than taking memory its neighbours were admitted against; while the host has memory to spare the
+//! limit moves out of its way (`Admission.growHigh`).
 const proc_stats = @import("proc_stats.zig");
 const std = @import("std");
 const logfmt = @import("logfmt.zig");
@@ -2640,23 +2639,17 @@ pub fn read(io: std.Io, paths: Paths) Sample {
 }
 
 /// A cgroup's working set in MB: `memory.current` less what the kernel reclaims first and
-/// cheaply as the cgroup nears its cap, `inactive_file` and `slab_reclaimable`. The engine's
-/// cache is file-backed and large (image layers, the step and package caches), and the reclaimable
-/// slab is the dentries and inodes of the files it hashes and reads: the Zig tool cache's 19,505
-/// files every job (docs/BENCHMARKS.md), 180-270 MB on razorbill at idle, where the gate charged 1.3 GB
-/// for an engine whose own heap was about 650 MB. Counting either would hold runners, and raise a
-/// job's learned size (#144), for memory the engine gives up the moment a job needs it (#126).
-/// Active file pages stay counted: they are being read, dropping them turns into reads from the SD
-/// card, and without them two unknown 1536 MB jobs would poll at idle on razorbill, the shape of
-/// #144. `MemAvailable` leaves both out the same way, so the host's signal and the engine's agree
-/// about the same bytes. Dirty and writeback pages sit inside `inactive_file` and are left out
-/// although the card must take them first: the gate under-charges most during provisioning's
-/// apt-get (622 MB written, and the dentries of every file unpacked), a known under-charge left for
-/// its own change. `docker stats` and the kubelet subtract `inactive_file` only, so on the Pi they
-/// read the reclaimable slab higher than the log. A key missing from memory.stat subtracts nothing,
-/// so the gate can only charge more than meant. A native job's own cgroup is read so
-/// (`Gate.native`); this was first written for a container engine's cgroup, whose numbers the
-/// examples above are. Null unless usage is readable.
+/// cheaply as the cgroup nears its cap, `inactive_file` and `slab_reclaimable`: files the job read
+/// or wrote and is done with, and the dentries and inodes of every file it opened. Counting either
+/// would hold runners, and raise a job's learned size (#144), for memory given up the moment a job
+/// needs it (#126). Active file pages stay counted: they are being read, and dropping them turns
+/// into reads from the disk. `MemAvailable` leaves both out the same way, so the host's signal and
+/// the cgroup's agree about the same bytes. Dirty and writeback pages sit inside `inactive_file`
+/// and are left out although the disk must take them first: the gate under-charges most during
+/// provisioning's apt-get (622 MB written, and the dentries of every file unpacked), a known
+/// under-charge left for its own change. `docker stats` and the kubelet subtract `inactive_file`
+/// only, so they read higher than the log by the reclaimable slab. A key missing from memory.stat
+/// subtracts nothing, so the gate can only charge more than meant. Null unless usage is readable.
 /// What the jobs' shared total leaves, and that total, in MB (#906).
 const TotalRoom = struct { room_mb: u64, total_mb: u64 };
 

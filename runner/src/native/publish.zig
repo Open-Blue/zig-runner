@@ -1,5 +1,6 @@
-//! A job container's `ports:` on the native backend (docs/native-backend.md, "Job container
-//! options"): each published from the host into the job's network, as `docker create -p` does.
+//! A job container's `ports:` on the native backend
+//! (docs/decisions/0038-container-requests-are-met-or-refused.md): each published from the host
+//! into the job's network, as `docker create -p` does.
 //!
 //! By a relay of the runner's own (`forward.zig` with `Spec.publish`), not by nftables. It listens
 //! on the host's address and port in the runner's network namespace, then joins the job's, where

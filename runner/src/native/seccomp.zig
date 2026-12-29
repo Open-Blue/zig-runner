@@ -1,10 +1,10 @@
-//! A step's seccomp filter (docs/native-backend.md, P5): Docker's default profile as Docker applies
-//! it to a container with its default capabilities, an allow list. A call it does not name fails
-//! with EPERM, and a call newer than any it names fails with ENOSYS, as runc makes it, so a C
-//! library falls back to an older one. Its argument conditions are kept: `clone` without namespace
-//! flags, `clone3` as ENOSYS (its flags are in memory, out of a filter's reach, so the C library
-//! falls back to `clone`), `personality` with Docker's five values only, and `socket` with the
-//! address families Docker allows.
+//! A step's seccomp filter: Docker's default profile as Docker applies it to a container with its
+//! default capabilities, an allow list. A call it does not name fails with EPERM, and a call newer
+//! than any it names fails with ENOSYS, as runc makes it, so a C library falls back to an older
+//! one. Its argument conditions are kept: `clone` without namespace flags, `clone3` as ENOSYS (its
+//! flags are in memory, out of a filter's reach, so the C library falls back to `clone`),
+//! `personality` with Docker's five values only, and `socket` with the address families Docker
+//! allows.
 //!
 //! The profile is moby/profiles' `seccomp/default.json` at 6fe7deb1b9fb (2026-09-17). Its
 //! capability-gated rules are applied as for Docker's default capabilities (`sandbox.docker_caps`):
@@ -346,7 +346,7 @@ fn expectArch(comptime arch: Arch) !void {
     };
     inline for (refused) |name| if (comptime number(arch, name)) |nr|
         try t.expectEqual(ret_eperm, evaluate(prog, a, nr, 0));
-    // Calls Docker refuses by leaving them out, which P1's deny list allowed.
+    // Calls Docker refuses by leaving them out, which the deny list before this one allowed.
     inline for (.{ "migrate_pages", "lsm_list_modules" }) |name|
         try t.expect(number(arch, name) != null);
     // clone: plain threads and forks, never a namespace.

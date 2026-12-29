@@ -1,9 +1,9 @@
 /*
  * Eviction beside the layers, at the level of system calls (runner/src/native/evict.zig,
- * volumes.open, and oci/Store.zig's hold and ensure; docs/native-backend.md, "Eviction").
- * StoreLockingModel.pml is the layers', whose lock is inside each entry. Here the lock is beside
- * the entry (`<dir>.lock`), and an eviction removes it. SPIN checks it (proofs/README.md,
- * "Eviction beside the layers").
+ * volumes.open, and oci/Store.zig's hold and ensure;
+ * docs/decisions/0035-eviction-obeys-the-disk.md). StoreLockingModel.pml is the layers', whose lock
+ * is inside each entry. Here the lock is beside the entry (`<dir>.lock`), and an eviction removes
+ * it. SPIN checks it (proofs/README.md, "Eviction beside the layers").
  *
  * An entry is a directory a job uses by its path until the job ends: a volume, made in place by
  * whoever opens it first, or a tree (a rootfs, an image, a seed), made aside under the lock taken

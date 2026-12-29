@@ -1,8 +1,8 @@
-//! The native backend's layer store (docs/native-backend.md, P2): the layers steps left, kept
-//! between jobs under the key of what made them, so a step whose inputs are unchanged since an
-//! earlier job is replayed instead of run. It does what BuildKit's cache would, and keeps the step
-//! cache's key (docs/native-backend.md, P8): a step's key is its parent's key, its script and its
-//! stable environment, never the volatile variables or the mounts' content.
+//! The native backend's layer store: the layers steps left, kept between jobs under the key of what
+//! made them, so a step whose inputs are unchanged since an earlier job is replayed instead of run.
+//! It does what BuildKit's cache would, and keeps the step cache's key: a step's key is its
+//! parent's key, its script and its stable environment, never the volatile variables or the mounts'
+//! content.
 //!
 //! On disk, under the store's directory (`RUNNER_NATIVE_STORE`, mode 0700):
 //!
@@ -83,15 +83,15 @@ pub fn hex(k: Key) [2 * Sha256.digest_length]u8 {
 /// finds none of the layers an older one left (`collect` removes them, as not whole).
 pub const store_format = "zig-runner native store 5";
 
-/// What a key is of (P8's tag, docs/native-backend.md): a job's base, a step's container (a
-/// `run:` step's exec, or a checkout's fetch), or one keyed on what a step produced.
+/// What a key is of: a job's base, a step's container (a `run:` step's exec, or a checkout's
+/// fetch), or one keyed on what a step produced.
 pub const Tag = enum(u64) { base = 0, step = 1, output_keyed = 2 };
 
-/// A key, from its preimage as P8 fixes it (docs/native-backend.md, P8; test vectors in
+/// A key, from its preimage (docs/decisions/0008-step-key-is-its-inputs.md; test vectors in
 /// `native/testdata/step_keys.tsv`): the tag as a u64, then the parent's key, the
 /// script's text, the count of stable bindings and each name and value (`core`), every field
 /// prefixed with its length as a u64, little-endian, so two different lists of fields never hash
-/// alike. What the runner adds to P8's model (who runs it, where, the files kept) follows the
+/// alike. The rest of what a key is made of (who runs it, where, the files kept) follows the
 /// core (`Backend.keyFor`).
 pub const KeyHasher = struct {
     h: Sha256,
@@ -111,7 +111,7 @@ pub const KeyHasher = struct {
         return k;
     }
 
-    /// P8's core after the tag: the parent's key, the script, and the stable env in the
+    /// The core, after the tag: the parent's key, the script, and the stable env in the
     /// container's order (`stableEnv`), counted first.
     pub fn core(k: *KeyHasher, parent: Key, script: []const u8, env: anytype) void {
         k.field(&parent);
@@ -2474,7 +2474,7 @@ pub fn treeDigest(arena: Allocator, io: std.Io, p: []const u8, depth: Depth, ids
     return treeDigestTo(arena, io, p, depth, ids, null);
 }
 
-/// `treeDigest`, with its preimage written to `bytes` when given: P8's layer vectors
+/// `treeDigest`, with its preimage written to `bytes` when given: the layer vectors
 /// (`key_vectors.zig`) check it against the fixed vectors in `testdata/step_keys.tsv`.
 pub fn treeDigestTo(
     arena: Allocator,
@@ -2580,8 +2580,8 @@ fn digestedXattr(name: []const u8) bool {
     return true;
 }
 
-/// Counted first, so the last xattr and the content after it cannot be told apart otherwise (P8,
-/// `Native.walk_injective`: a symlink's target is a field like an xattr's name).
+/// Counted first, so the last xattr and the content after it cannot be told apart otherwise
+/// (a symlink's target is a field like an xattr's name).
 fn digestXattrs(arena: Allocator, h: *KeyHasher, dir: linux.fd_t, n: Node) !void {
     const p = try procPath(arena, dir, n.name);
     const names = try xattrNames(arena, p);
@@ -2702,8 +2702,7 @@ pub fn rootfsFingerprint(arena: Allocator, io: std.Io, rootfs: []const u8, store
     return k;
 }
 
-/// The file, in the rootfs, that says it was provisioned again: touched after changing it in place
-/// (docs/native-backend.md, "The rootfs").
+/// The file, in the rootfs, that says it was provisioned again: touched after changing it in place.
 pub const rootfs_stamp = ".zig-runner-provisioned";
 
 /// Whether `rootfs` is a tree the store made: `<store>/rootfs/<key>/rootfs` or
@@ -4472,9 +4471,9 @@ test "native store: a key's lock: the waiting task's cancel ends its wait" {
     try std.testing.expectError(error.Canceled, waiter.cancel(io));
 }
 
-test "native store: a key's preimage is P8's: tag, parent, script, then the stable env counted" {
-    // P8's vector `volatile-absent` (native/testdata/step_keys.tsv on its branch): GITHUB_RUN_ID
-    // is volatile, so the env counts 2.
+test "native store: a key's preimage is the model's: tag, parent, script, then the stable env counted" {
+    // The vector `volatile-absent` (native/testdata/step_keys.tsv): GITHUB_RUN_ID is volatile, so
+    // the env counts 2.
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     // `init(.step)`, with the bytes seen from the tag on.

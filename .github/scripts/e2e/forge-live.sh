@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks the runner against a real, throwaway Gitea or Forgejo (docs/CI.md, "Live Gitea and Live Forgejo").
+# Checks the runner against a real, throwaway Gitea or Forgejo (CONTRIBUTING.md, "How CI is organised").
 set -euo pipefail
 main() {
 	forge=gitea bin="" out="" setup_only=0 speed=0

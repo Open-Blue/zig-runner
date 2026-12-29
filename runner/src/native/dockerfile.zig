@@ -1,6 +1,6 @@
-//! A Dockerfile interpreter for Docker actions on the native backend (docs/native-backend.md, P7):
-//! the instructions actions use (`FROM`, `RUN`, `COPY`, `ADD`, `ENV`, `WORKDIR`, `ENTRYPOINT`,
-//! `CMD`, `ARG`, `USER`, `LABEL`, `SHELL`), each a keyed step of a build, as BuildKit keys its own.
+//! A Dockerfile interpreter for Docker actions on the native backend: the instructions actions use
+//! (`FROM`, `RUN`, `COPY`, `ADD`, `ENV`, `WORKDIR`, `ENTRYPOINT`, `CMD`, `ARG`, `USER`, `LABEL`,
+//! `SHELL`), each a keyed step of a build, as BuildKit keys its own.
 //!
 //! `parse` reads the file as Docker's parser does (comments, parser directives, `\` continuations,
 //! instruction words in any case, JSON and shell forms, heredocs); `plan` evaluates it:
@@ -12,7 +12,7 @@
 //! (`contextDigest`). An instruction that changes only the config gets a key and no layer, so a
 //! later `RUN` that sees it is keyed on it. `build` makes the layers that are not in the store
 //! yet (`layers.zig`): `COPY` and `ADD` by the runner, `RUN` through `Runner`, the sandbox.
-//! Every preimage is in P8's format (docs/native-backend.md, P8).
+//! Every preimage is in the store's format (`Store.KeyHasher`).
 //!
 //! Multi-stage builds are a chain of builds: a stage that starts `FROM` an earlier one continues
 //! its keys, and `COPY --from` a stage is keyed on that stage's final key, so a
@@ -23,9 +23,11 @@
 //! the view of the layers so far, so a directory that is there keeps its mode and owner and a
 //! link on the way leads where it would in the image.
 //!
-//! Where it differs from BuildKit, on purpose (docs/native-backend.md lists them): a layer's key
-//! holds what the instruction was made from, so an identical prefix of two Dockerfiles, or of
-//! two stages, is one set of layers in the store; the layers hold no timestamps of the build.
+//! Where it differs from BuildKit, on purpose: a layer's key holds what the instruction was made
+//! from, so an identical prefix of two Dockerfiles, or of two stages, is one set of layers in the
+//! store; the layers hold no timestamps of the build; `WORKDIR` makes no empty layer; a fetched
+//! action's build context has no `.git`; and the directories a `COPY --chmod` makes on the way to
+//! its destination are 0755, not the `--chmod` mode.
 //!
 //! What it refuses, with the reason, so the action fails as a build that cannot run would:
 //! `ADD` of an xz or bzip2 archive or of a git repository, `ONBUILD`, `FROM` for another

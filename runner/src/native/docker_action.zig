@@ -1,7 +1,7 @@
-//! Docker actions on the native backend (docs/native-backend.md, P7): a `docker://` step runs in
-//! its image's filesystem (`images.zig`) as a sandbox of its own (`sandbox.Spec.Container`), with
-//! the job's workspace and its file-command, home and workflow directories bound in at the paths
-//! GitHub binds them (`shares`), its command started as `docker run` starts it.
+//! Docker actions on the native backend: a `docker://` step runs in its image's filesystem
+//! (`images.zig`) as a sandbox of its own (`sandbox.Spec.Container`), with the job's workspace and
+//! its file-command, home and workflow directories bound in at the paths GitHub binds them
+//! (`shares`), its command started as `docker run` starts it.
 //!
 //! Everything about what the action gets is the shared step code's (`steps/docker.zig`): its
 //! argv (`Exec.containerArgv`), its env (`Exec.containerEnv`), the step's log group, the file
@@ -126,7 +126,7 @@ pub fn userReason(arena: Allocator, lowers: []const []const u8, ref: []const u8,
 }
 
 /// Why a job's Docker actions cannot run natively yet, or null: each `docker://` step's image
-/// must be pulled natively (P3, `find`) and its `USER` one the job's ids reach (`userReason`).
+/// must be pulled natively (`find`) and its `USER` one the job's ids reach (`userReason`).
 /// `Backend.unsupported` leaves these steps to this, since it needs the image's config.
 pub fn unsupported(
     arena: Allocator,
@@ -156,7 +156,7 @@ pub fn unsupported(
     return null;
 }
 
-/// `ref`'s image: pulled natively into the store at `store` (P3, `Backend.pullAt`), or from the
+/// `ref`'s image: pulled natively into the store at `store` (`Backend.pullAt`), or from the
 /// tests' directory when `dir` is set (`images.lookup`). A pull that fails is `missing`, with why.
 /// `held` is the job's list of locks (`Backend.held`), which keeps the image from eviction until
 /// the job ends; null when no job will use it.
@@ -876,7 +876,7 @@ pub fn buildImageWith(b: *Backend, bd: Build, o: BuildOptions) !Built {
         else => e,
     };
     if (o.plan) |out| out.* = p;
-    // P2's layer store: published there, held for the job, evicted under its cap.
+    // The job's layer store: published there, held for the job, evicted under its cap.
     const store: layers.Store = .{
         .dir = b.dir,
         .store = b.store_cfg,
@@ -1090,7 +1090,7 @@ const BuildRunner = struct {
         }
         // Stopped, it may be half done whatever it exited with: never a layer for the store.
         if (ended.killed) return ended.code;
-        // The layer gets the canonical ids, as P2 gives a step's before it is stored
+        // The layer gets the canonical ids, as a step's does before it is stored
         // (`Store.unshift`, #276), so it serves every slot. Half shifted, it must not be stored.
         if (mapped) Store.unshift(b.arena, b.io, upper, b.slotIds()) catch |e| {
             if (e == error.Canceled) return e;
@@ -1250,7 +1250,7 @@ test "a RUN's progress shows its script, or its exec form whole" {
 /// action's env with the runtime's (`Exec.containerEnv`), its secrets by value, then the file
 /// commands and GITHUB_ACTION, last so nothing points them elsewhere (`writeEnvCommand`). The
 /// runner's markers and the event variable are not in it, as the script's `env -u` leaves them out.
-/// Secret values reach the helper over its stdin, never a command line, as P1's steps' do.
+/// Secret values reach the helper over its stdin, never a command line, as the steps' do.
 fn processEnv(
     arena: Allocator,
     x: *Exec,
@@ -1538,7 +1538,7 @@ test "unsupported: a docker:// step needs its image in the native store, run as 
     const Case = struct { image: []const u8, store: []const u8, why: ?[]const u8 };
     for ([_]Case{
         .{ .image = "zr-test/root:1", .store = dir, .why = null },
-        // Without the tests' directory the image is pulled (P3); not done here (no network).
+        // Without the tests' directory the image is pulled; not done here (no network).
         .{ .image = "zr-test/other:1", .store = dir, .why = "zr-test/other:1 is not in the tests' images directory" },
         .{ .image = "zr-test/user:1", .store = dir, .why = "USER actionuser" },
     }) |c| {

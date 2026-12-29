@@ -18,7 +18,7 @@
 //!     is the one name for this job on both sides, which logs and `UpdateTask` use.
 //!   - `check_run_id` is the task id too (0 if it does not fit).
 //!   - `job_token` is the context's `forgejo_runtime_token`, else its `gitea_runtime_token` (what every action step gets as
-//!     `ACTIONS_RUNTIME_TOKEN`; Gitea also accepts it as an API bearer, docs/GITEA.md), else, as
+//!     `ACTIONS_RUNTIME_TOKEN`; Gitea also accepts it as an API bearer), else, as
 //!     act_runner does for an instance that sends none, the job's token (`runtimeTokenOf`), or
 //!     empty. There is no `completejob` here to use it.
 //!   - The job's own `runs-on`, `if`, `timeout-minutes` and `continue-on-error` have no field in
@@ -796,7 +796,7 @@ fn idTokenOf(context: Value) struct { url: []const u8, token: []const u8 } {
 /// sets them (`internal/app/run/runner.go`), with the job's runtime token as `ACTIONS_RUNTIME_TOKEN`
 /// (`job_token`). Made from the server the job reaches the instance by, so a job whose instance is on
 /// the host's loopback has them rewritten with it (`run.zig`). The instance has no cache service:
-/// `ACTIONS_CACHE_URL` is the runner's own (`cache.zig`), set by `run.zig` (docs/GITEA.md).
+/// `ACTIONS_CACHE_URL` is the runner's own (`cache.zig`), set by `run.zig`.
 pub fn runtimeFor(arena: Allocator, server_url: []const u8) Allocator.Error!job_mod.Runtime {
     return .{
         .pipelines_url = try std.fmt.allocPrint(arena, "{s}/api/actions_pipeline/", .{std.mem.trimEnd(u8, server_url, "/")}),

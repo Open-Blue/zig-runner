@@ -209,7 +209,7 @@ pub fn logFn(
 /// A message of Zig's `SafeAllocator` (a leak at exit, with the stack it was allocated from) as
 /// `kind=SafeAllocator exe_base=0x… msg="…"`: one line, its stack's lines quoted into it, and the
 /// address the executable was loaded at, which an address in the stack less is the one `addr2line`
-/// finds in the release's debug info (docs/OPERATIONS.md, "Reading a leak report").
+/// finds in the release's debug info (docs/running.md, "Read a leak report").
 fn allocatorMessage(m: *std.Io.Writer, base: usize, comptime format: []const u8, args: anytype) void {
     var raw_buf: [1536]u8 = undefined;
     var raw: std.Io.Writer = .fixed(&raw_buf);

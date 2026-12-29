@@ -43,7 +43,7 @@ pub const usage =
     \\GitHub uses GH_TOKEN or the GitHub App (GH_APP_*). Gitea and Forgejo use
     \\RUNNER_GITEA_API_TOKEN, an access token of an owner or admin of the scope (Gitea:
     \\write:repository, write:organization, write:user or write:admin to match).
-    \\See docs/OPERATIONS.md, "Making a registration token".
+    \\See docs/running.md, "Get a token".
     \\
 ;
 

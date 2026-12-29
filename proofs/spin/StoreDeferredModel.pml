@@ -1,12 +1,12 @@
 /*
  * The native layer store's deferred sync (runner/src/native/Store.zig, `publishTimed`,
- * `settlePending`, `readEntry`; Backend.zig, `deinit`; docs/native-backend.md, "A job's last layer
- * is made durable after its result"). A publish does not wait for its layer's data: it renames the
- * entry in with a meta that says `pending` and names the boot (the kernel's boot_id). The job
- * makes the previous layer durable when it publishes the next one, and the last at its end, after
- * its result was reported: the data synced, then the meta written again as durable (meta.new,
- * fsynced, renamed over meta, its directory fsynced). SPIN checks it (proofs/README.md, "The
- * deferred sync").
+ * `settlePending`, `readEntry`; Backend.zig, `deinit`;
+ * docs/decisions/0011-last-layer-synced-after-the-report.md). A publish does not wait for its
+ * layer's data: it renames the entry in with a meta that says `pending` and names the boot (the
+ * kernel's boot_id). The job makes the previous layer durable when it publishes the next one, and
+ * the last at its end, after its result was reported: the data synced, then the meta written again
+ * as durable (meta.new, fsynced, renamed over meta, its directory fsynced). SPIN checks it
+ * (proofs/README.md, "The deferred sync").
  *
  * StoreLockingModel.pml models the locking and an entry that is durable when it is renamed in;
  * this model models what that one does not, the entry that is not: one runner's job a process, its

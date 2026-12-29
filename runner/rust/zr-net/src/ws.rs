@@ -1,9 +1,9 @@
-//! The WebSocket client (docs/rust-net.md, "The WebSocket feed"): `tokio-tungstenite` on the
-//! connection the HTTP client makes (`Client::transport`: the same proxy, roots, TLS, timeouts and
-//! socket options), behind the C ABI. A `Ws` is a handle like a `Call`: `zr_net_ws_connect` returns at
-//! once with a descriptor that becomes readable when something happened (the upgrade finished, the
-//! send queue went below half after it was full, a message arrived, the connection ended), which the
-//! Zig side waits on through `std.Io`, so its deadlines and cancel apply where it blocks.
+//! The WebSocket client: `tokio-tungstenite` on the connection the HTTP client makes
+//! (`Client::transport`: the same proxy, roots, TLS, timeouts and socket options), behind the C
+//! ABI. A `Ws` is a handle like a `Call`: `zr_net_ws_connect` returns at once with a descriptor
+//! that becomes readable when something happened (the upgrade finished, the send queue went below
+//! half after it was full, a message arrived, the connection ended), which the Zig side waits on
+//! through `std.Io`, so its deadlines and cancel apply where it blocks.
 //!
 //! Ping, pong and the close handshake are the library's: a ping from the peer is answered while the
 //! caller does nothing, a close from the peer is answered and ends the connection, and

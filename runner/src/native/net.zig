@@ -1,8 +1,7 @@
-//! A job's own network on a root runner (docs/native-backend.md, P1): a network namespace for all
-//! of the job's steps, joined to a bridge of the runner's (`bridge`) by a veth pair, with an
-//! address of its own and a default route through the bridge. So each job has its own `lo` and
-//! port space, and no step reaches the host's 127.0.0.1, as BuildKit's CNI network gives each
-//! exec.
+//! A job's own network on a root runner: a network namespace for all of the job's steps, joined to
+//! a bridge of the runner's (`bridge`) by a veth pair, with an address of its own and a default
+//! route through the bridge. So each job has its own `lo` and port space, and no step reaches the
+//! host's 127.0.0.1, as BuildKit's CNI network gives each exec.
 //!
 //! Links, addresses and routes are made over rtnetlink here, with no `ip`; the NAT that takes the
 //! jobs' traffic out, and the rules that keep them from the host and each other, over nftables
@@ -1010,7 +1009,7 @@ pub fn allowed(buf: *[max_reach]Reach) []const Reach {
 ///   iptables-nft `FORWARD` and `DOCKER-USER` chains (Docker's and ufw's, whose policies drop)
 ///   accept the bridge's traffic and leave the deciding to the runner's table.
 /// - To `zr0` from the host's own processes (`OUTPUT`), replies only, as routed traffic to it:
-///   nothing reaches a job that the job did not ask for, its services' ports included (P6).
+///   nothing reaches a job that the job did not ask for, its services' ports included.
 ///
 /// On failure, what went wrong.
 pub fn natRules(
@@ -1035,7 +1034,7 @@ pub fn natRules(
             });
         };
         logfmt.warn("ip_forward_turned_on", "sysctl=net.ipv4.ip_forward value=1 detail={f}", .{
-            logfmt.q("host-wide, for the jobs' NAT; it stays on (docs/native-backend.md)"),
+            logfmt.q("host-wide, for the jobs' NAT; it stays on"),
         });
     }
     if (found.policy_accepts) logfmt.warn("forward_policy_accepts", "detail={f}", .{logfmt.q(policy_accepts_why)});

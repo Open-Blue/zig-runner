@@ -1,5 +1,5 @@
-//! `docker network` and a container's networks through the job's Docker API (`docker_api.zig`,
-//! stage 4 of docs/docker-api.md): what `docker compose` makes one of per project.
+//! `docker network` and a container's networks through the job's Docker API (`docker_api.zig`;
+//! docs/decisions/0041-one-network-per-job.md): what `docker compose` makes one of per project.
 //!
 //! A job has one network, its own, and every container is in it. So a network here is a record: a
 //! name, an ID and labels, which containers join and leave, and the aliases each joined with. What

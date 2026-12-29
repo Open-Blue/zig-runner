@@ -1,5 +1,5 @@
-//! `docker/setup-qemu-action`, answered from the host's binfmt handlers (docs/docker-api.md,
-//! "QEMU's binfmt handlers").
+//! `docker/setup-qemu-action`, answered from the host's binfmt handlers
+//! (docs/decisions/0033-binfmt-is-the-operators.md).
 //!
 //! The action runs `docker run --rm --privileged tonistiigi/binfmt` three times: with `--version`,
 //! with `--install <platforms>`, which registers QEMU's user-mode emulators in the kernel's
@@ -170,7 +170,7 @@ fn readProc(path: [:0]const u8, buf: []u8) ?[]const u8 {
 
 const pre_register = "an operator registers them on the host once, with the F flag: " ++
     "`docker run --privileged --rm tonistiigi/binfmt --install all` as root, or Ubuntu's qemu-user-binfmt " ++
-    "package (docs/docker-api.md, \"QEMU's binfmt handlers\")";
+    "package (docs/docker.md, \"Other platforms\")";
 
 /// The answer to `command`, from the handlers in `dir` (`host_dir`).
 pub fn answer(a: Allocator, dir: []const u8, command: Command) !Answer {

@@ -70,15 +70,14 @@ const npm_node_shim =
 ;
 
 /// The ids of a runtime's files (`runtimeQuery`'s answer): the files' host paths in the native
-/// store, the image pulled by P3 (`docker_action.find`), as
-/// `host:<path>` ids that the native backend binds (`Backend.applyMounts`), nosuid and nodev. On
-/// musl (any image is native since P3: `container: alpine`), the musl runtime with its C++ runtime
-/// (`libs`), taken from the image's /usr/lib. Null with `msg` when the
-/// image cannot be had.
+/// store, the image pulled into it (`docker_action.find`), as `host:<path>` ids that the native
+/// backend binds (`Backend.applyMounts`), nosuid and nodev. On musl (any image may be the job's:
+/// `container: alpine`), the musl runtime with its C++ runtime (`libs`), taken from the image's
+/// /usr/lib. Null with `msg` when the image cannot be had.
 fn runtimeFiles(x: *Exec, rt: RuntimeSource, msg: *[]const u8) !?std.json.Value {
     const arena = x.arena;
     const b = x.native;
-    // P3's pull (or the tests' images directory) of the runtime's image.
+    // The runtime's image, pulled (or from the tests' images directory).
     const img = switch (try docker_action.find(arena, b.gpa, b.io, b.images_dir, b.store_cfg.root, rt.image, b.image_tag_ttl_s, &b.held)) {
         .image => |i| i,
         .missing => |why| {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compiles and runs the runner's tests, without `zig build` (docs/CI.md, "test").
+# Compiles and runs the runner's tests, without `zig build` (CONTRIBUTING.md, "Run the tests").
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 

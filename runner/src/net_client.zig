@@ -1,9 +1,9 @@
-//! The runner's HTTP client: the network library's (`rust/zr-net/src/client.rs`, docs/rust-net.md)
-//! behind `fetch`. A request is handed to the library, which runs it on its runtime, and this file
-//! waits for it through std.Io on a descriptor the library makes readable when it has finished, so
-//! a deadline or a cancel ends the wait where it blocks and drops the request (and its connection).
-//! Each request logs one `request:` line (`github/request_log.zig`) with the library's own,
-//! exact, DNS, connect, TLS and first-byte times.
+//! The runner's HTTP client: the network library's (`rust/zr-net/src/client.rs`) behind `fetch`. A
+//! request is handed to the library, which runs it on its runtime, and this file waits for it
+//! through std.Io on a descriptor the library makes readable when it has finished, so a deadline or
+//! a cancel ends the wait where it blocks and drops the request (and its connection). Each request
+//! logs one `request:` line (`github/request_log.zig`) with the library's own, exact, DNS, connect,
+//! TLS and first-byte times.
 //!
 //! `fetch` reads the whole answer. `open` gives the head and then the body as it arrives (`Stream`),
 //! through a queue of a fixed size in the library, so a download of any size costs the same memory;

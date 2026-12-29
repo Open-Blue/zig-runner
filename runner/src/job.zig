@@ -280,8 +280,8 @@ pub const Job = struct {
     /// on GitHub, its job token (one token). On Gitea and Forgejo the job token is the runtime
     /// token (`ACTIONS_RUNTIME_TOKEN`): git sends its token as HTTP Basic, which the instance does
     /// not take a runtime token in (it takes it as a Bearer, for its API and artifact services, as
-    /// the task's actions user; docs/GITEA.md). The secret `GITHUB_TOKEN` is the task's token for
-    /// the repository, and with none there is no token ("").
+    /// the task's actions user). The secret `GITHUB_TOKEN` is the task's token for the repository,
+    /// and with none there is no token ("").
     pub fn gitToken(job: Job) []const u8 {
         for (job.secret_vars) |sv|
             if (std.mem.eql(u8, sv.name, "GITHUB_TOKEN") and sv.value.len > 0) return sv.value;
@@ -344,8 +344,7 @@ pub const Github = struct {
     /// Where an action named `owner/repo@ref` is fetched from, when that is not `server_url`
     /// (Gitea's `DEFAULT_ACTIONS_URL`, #520 G5).
     actions_url: []const u8 = "",
-    /// Which software sent the job; what a Gitea or Forgejo job's git and variables are
-    /// (docs/GITEA.md).
+    /// Which software sent the job; what a Gitea or Forgejo job's git and variables are.
     forge: Forge = .github,
     /// For the `runs` and `jobs` rows.
     run_id: []const u8 = "",

@@ -1,6 +1,6 @@
-# The runner as a systemd service, running every job's steps natively (docs/native-backend.md,
-# "Under deploy/zig-runner.service"). It runs as root: its sandboxes need CAP_SYS_ADMIN and
-# CAP_NET_ADMIN. Install, from the repository's root (README.md, "Quick start"):
+# The runner as a systemd service, running every job's steps natively. It runs as root: its
+# sandboxes need CAP_SYS_ADMIN and CAP_NET_ADMIN. Install, from the repository's root (README.md,
+# "Quick start"):
 #
 #   sudo install -m 0755 runner /usr/local/bin/zig-runner      # the release binary or zig-out/bin/runner
 #   sudo install -m 0600 deploy/runner.env.example /etc/zig-runner.env   # then set GH_TOKEN and GH_SCOPE

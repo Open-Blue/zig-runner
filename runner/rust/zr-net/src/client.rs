@@ -1,10 +1,10 @@
-//! The HTTP/1.1 client (docs/rust-net.md, "HTTP semantics"): hyper's connection API under our own
-//! pool, connector and timers, so the figures of the `request:` line are exact: DNS is timed around
-//! the resolver, connect around the TCP connect (`TCP_NODELAY`, keepalive and `TCP_USER_TIMEOUT` set
-//! there), TLS around the handshake, first byte from the request being handed to the connection to
-//! the response's head. Bodies are read whole (`run`) or streamed (`open` and `pump`, R4, through
-//! `body.rs`'s bounded queues). Redirects are followed here, and the credentials stay behind when
-//! one leaves the origin.
+//! The HTTP/1.1 client: hyper's connection API under our own pool, connector and timers, so the
+//! figures of the `request:` line are exact: DNS is timed around the resolver, connect around the
+//! TCP connect (`TCP_NODELAY`, keepalive and `TCP_USER_TIMEOUT` set there), TLS around the
+//! handshake, first byte from the request being handed to the connection to the response's head.
+//! Bodies are read whole (`run`) or streamed (`open` and `pump`, R4, through `body.rs`'s bounded
+//! queues). Redirects are followed here, and the credentials stay behind when one leaves the
+//! origin.
 use crate::body::{DownStream, Payload, ReqBody};
 use crate::proxy::Proxy;
 use crate::roots;

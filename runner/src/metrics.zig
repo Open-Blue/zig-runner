@@ -1,4 +1,4 @@
-//! What the pool counts, for Prometheus (`RUNNER_METRICS_LISTEN`, docs/OPERATIONS.md, "Metrics"):
+//! What the pool counts, for Prometheus (`RUNNER_METRICS_LISTEN`, docs/running.md, "Watch it"):
 //! the health and job-end lines' figures as numbers to graph, at `GET /metrics` on an address the
 //! operator names. Off by default.
 //!

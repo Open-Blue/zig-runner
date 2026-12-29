@@ -1,5 +1,5 @@
-//! The host's devices a job may have (docs/native-backend.md, "Devices"): `/dev/kvm` and NVIDIA
-//! GPUs, and nothing else of the host's `/dev`.
+//! The host's devices a job may have: `/dev/kvm` and NVIDIA GPUs, and nothing else of the host's
+//! `/dev`.
 //!
 //! Off by default. The operator allows them by kind with `RUNNER_NATIVE_DEVICES` (`kvm`, `nvidia`,
 //! comma-separated), and only a root runner's jobs that the runner vouches for get one. A job

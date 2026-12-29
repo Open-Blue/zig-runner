@@ -1,7 +1,7 @@
-//! One step in a sandbox of its own (docs/native-backend.md, P1): a fresh overlay on the job's
-//! layers, user, mount, PID, UTS and IPC namespaces (and the job's network namespace on a root
-//! runner), a minimal /dev, /proc with its sensitive files masked, pivot_root, Docker's default
-//! capabilities, no_new_privs, a seccomp filter, and `sh -c <script>`.
+//! One step in a sandbox of its own: a fresh overlay on the job's layers, user, mount, PID, UTS and
+//! IPC namespaces (and the job's network namespace on a root runner), a minimal /dev, /proc with
+//! its sensitive files masked, pivot_root, Docker's default capabilities, no_new_privs, a seccomp
+//! filter, and `sh -c <script>`.
 //!
 //! The runner is multi-threaded, and a thread may not unshare a user namespace, so each step runs
 //! in a helper process: the runner's own binary started as `zig-runner native-step` (`command`).
@@ -1896,7 +1896,7 @@ fn bindAll(arena: Allocator, spec: Spec, volume_ns: ?linux.fd_t, trees: []const 
             bindTreeIn(arena, root, bd.at, tree);
             continue;
         }
-        // Nor the job's cache volumes (P4): a Docker action's container gets none.
+        // Nor the job's cache volumes: a Docker action's container gets none.
         if (spec.container != null and (bd.volume or bd.host_path) and !bd.in_container) continue;
         if (bd.volume and bd.overlay.len > 0) {
             overlayVolumeIn(arena, root, spec, bd, volume_ns, i);
@@ -3056,7 +3056,7 @@ fn idmapMount(arena: Allocator, layer: []const u8, at: []const u8, userns: linux
 }
 
 /// `rootfs` mounted idmapped through `userns` at `at` in the job's directory, for an overlay's
-/// lower layer (a Docker action's image, P7); `at`, as overlay takes it.
+/// lower layer (a Docker action's image); `at`, as overlay takes it.
 fn idmapped(arena: Allocator, rootfs: []const u8, userns: linux.fd_t, at: []const u8) []const u8 {
     idmapLayer(arena, rootfs, at, userns);
     return at;

@@ -1,9 +1,9 @@
-//! An image the runner holds, made into what a registry takes, and pushed: stage 3 of
-//! docs/docker-api.md (`docker push`). A job's `docker build` leaves an image as directories (its
-//! layers in the native layer store, top first, and its base image's flattened rootfs last) and a
-//! config (`docker_images.Image`); a registry takes blobs named by their digests and a manifest
-//! naming them. This file makes the one into the other and hands it to the registry client
-//! (`registry.Client.pushImage`), which speaks the distribution protocol.
+//! An image the runner holds, made into what a registry takes, and pushed (`docker push`). A job's
+//! `docker build` leaves an image as directories (its layers in the native layer store, top first,
+//! and its base image's flattened rootfs last) and a config (`docker_images.Image`); a registry
+//! takes blobs named by their digests and a manifest naming them. This file makes the one into the
+//! other and hands it to the registry client (`registry.Client.pushImage`), which speaks the
+//! distribution protocol.
 //!
 //! - **A layer** is its directory as an OCI layer: a tar of its entries in byte order of names,
 //!   overlay's whiteouts (a character device 0:0) as `.wh.<name>` and its opaque directories as

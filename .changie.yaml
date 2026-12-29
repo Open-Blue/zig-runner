@@ -24,7 +24,7 @@ replacements:
     - path: runner/build.zig.zon
       find: '^    \.version = ".*",$'
       replace: '    .version = "{{.VersionNoPrefix}}",'
-footerFormat: "\n[Updating a machine](https://github.com/Open-Blue/zig-runner/blob/{{.Version}}/docs/OPERATIONS.md#updating) · [Every commit since {{.PreviousVersion}}](https://github.com/Open-Blue/zig-runner/compare/{{.PreviousVersion}}...{{.Version}})"
+footerFormat: "\n[Updating a machine](https://github.com/Open-Blue/zig-runner/blob/{{.Version}}/docs/running.md#update) · [Every commit since {{.PreviousVersion}}](https://github.com/Open-Blue/zig-runner/compare/{{.PreviousVersion}}...{{.Version}})"
 body:
     maxLength: 200
 kinds:

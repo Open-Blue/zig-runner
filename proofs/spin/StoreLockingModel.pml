@@ -1,10 +1,9 @@
 /*
  * The native layer store's locking protocol at the level of system calls
- * (runner/src/native/Store.zig, its callers in Backend.zig and layers.zig; docs/native-backend.md,
- * P2). The step cache's design treats a store operation as one step on whole entries; this model
- * is what lets it: the flocks, the temporary and dead names, the renames, the half-removed trees
- * and the processes that die between any two system calls. SPIN checks it (proofs/README.md, "The
- * store's locking").
+ * (runner/src/native/Store.zig, its callers in Backend.zig and layers.zig). The step cache's design
+ * treats a store operation as one step on whole entries; this model is what lets it: the flocks,
+ * the temporary and dead names, the renames, the half-removed trees and the processes that die
+ * between any two system calls. SPIN checks it (proofs/README.md, "The store's locking").
  *
  * Several runner processes share one store. Each runs one job of `Steps` steps; a step is either a
  * cached `run:` step (a key in StepKeys: the key's flock while it runs, Backend.claimKey and

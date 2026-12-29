@@ -3,11 +3,12 @@
 //! directories made once and published by rename.
 //!
 //! "The directory under key K, made by `make` if it is not there yet" (`ensure`), with a lock per
-//! key so runners sharing the store never make one twice. Keys are P2's (`Store.KeyHasher`, in
-//! `Backend.provision`). A provisioned rootfs lives under `rootfs/`, apart from P2's `layers/`
-//! (stacked layers with records, which P2's `collect` evicts): it is a whole tree with the image's
-//! ids, flattened because only the lowest lower is idmapped. A job holds what it uses shared on
-//! the lock beside it (`hold`, `ensure`) until it ends, and `evict.zig` takes what no job holds.
+//! key so runners sharing the store never make one twice. Keys are the layer store's
+//! (`Store.KeyHasher`, in `Backend.provision`). A provisioned rootfs lives under `rootfs/`, apart
+//! from `layers/` (stacked layers with records, which the layer store's `collect` evicts): it is a
+//! whole tree with the image's ids, flattened because only the lowest lower is idmapped. A job
+//! holds what it uses shared on the lock beside it (`hold`, `ensure`) until it ends, and
+//! `evict.zig` takes what no job holds.
 //!
 //!   <store>/oci/blobs/sha256/<hex>     a blob, written only once its digest checked
 //!   <store>/oci/refs/pinned-<hex>.<platform>  a pinned index's manifest for this platform, as

@@ -1,5 +1,5 @@
-//! `docker volume` and a container's volumes through the job's Docker API (`docker_api.zig`, stage
-//! 4 of docs/docker-api.md): `docker run -v data:/path`, `-v /path`, Compose's `volumes:`.
+//! `docker volume` and a container's volumes through the job's Docker API (`docker_api.zig`):
+//! `docker run -v data:/path`, `-v /path`, Compose's `volumes:`.
 //!
 //! A volume is a directory in the job's (`vol<n>`): it outlives the containers that use it, and
 //! goes with the job, as every file of the job does. It is not the store's (`volumes.zig`, whose

@@ -2046,7 +2046,7 @@ fn copyPatterns(_: void, smith: *Smith) !void {
     if (std.mem.indexOfAny(u8, pattern, "*?[\\") == null) try std.testing.expectEqual(std.mem.eql(u8, pattern, name), hit);
 }
 
-// --- HTTP/2 and gRPC (the Docker API's BuildKit connections, docs/docker-api.md stage 5) ---
+// --- HTTP/2 and gRPC (the Docker API's BuildKit connections) ---
 
 test "fuzz: HPACK" {
     try fuzz(@src(), {}, hpackBlocks, .{

@@ -1,6 +1,5 @@
-//! The containers a job's Docker API knows (`docker_api.zig`, stage 2 of docs/docker-api.md):
-//! what `docker create` and `docker run` made, for `docker start`, `wait`, `kill`, `logs`, `ps`,
-//! `inspect` and `rm`.
+//! The containers a job's Docker API knows (`docker_api.zig`): what `docker create` and `docker
+//! run` made, for `docker start`, `wait`, `kill`, `logs`, `ps`, `inspect` and `rm`.
 //!
 //! What Docker's daemon keeps for every container of the host, a job keeps here for itself:
 //!
@@ -1009,7 +1008,7 @@ pub const Table = struct {
         return .{ .size = c.log_size, .live = c.state == .running or c.starting, .removed = c.removed, .exits = c.exits };
     }
 
-    // --- networks, names and volumes (stage 4) ---
+    // --- networks, names and volumes ---
 
     /// `c` put in the network `net`, called `aliases` there too. Under the lock.
     fn joinLocked(t: *Table, c: *Container, net: api_networks.Ref, aliases: []const []const u8) !void {

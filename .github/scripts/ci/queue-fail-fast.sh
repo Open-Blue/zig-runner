@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cancels a merge group's runs once a required check has failed (docs/CI.md, "merge queue").
+# Cancels a merge group's runs once a required check has failed (CONTRIBUTING.md, "How CI is organised").
 set -euo pipefail
 
 : "${GITHUB_TOKEN:?}" "${GITHUB_REPOSITORY:?}" "${GITHUB_SHA:?}" "${GITHUB_RUN_ID:?}" "${BASE_BRANCH:?}"

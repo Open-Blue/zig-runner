@@ -1,7 +1,7 @@
-//! When a native service is ready (docs/native-backend.md, P6), decided in its sandbox's helper
-//! (`sandbox.runStep`), which already holds the service's first process as its child: so the
-//! process a health check joins can never be another one that took its pid, and a check runs in
-//! the service's namespaces with nothing but a `fork`.
+//! When a native service is ready, decided in its sandbox's helper (`sandbox.runStep`), which
+//! already holds the service's first process as its child: so the process a health check joins can
+//! never be another one that took its pid, and a check runs in the service's namespaces with
+//! nothing but a `fork`.
 //!
 //! A service is ready, as on GitHub, when its health check passes: `options: --health-cmd ...`,
 //! or the image's own `HEALTHCHECK` (`healthFor`). Without one, it is ready when each of its

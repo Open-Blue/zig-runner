@@ -32,7 +32,7 @@
 //! ZIG_TEST_TIMES=1 prints every test's wall time (`time: 1.234 s name`, longest first) and each
 //! shard's busy time and test count before the totals line; off by default (only the five slowest
 //! tests past 2 s are named). `ZIG_TEST_FULL=1` is read by the tests, not here: it runs their
-//! exhaustive sweeps (see CONTRIBUTING.md).
+//! exhaustive sweeps (CONTRIBUTING.md, "Run the tests").
 //!
 //! A leak check, like the allocator's for memory, for the temporary directories `std.testing.tmpDir`
 //! makes (`.zig-cache/tmp`, under the working directory): what is there after the run, and was not

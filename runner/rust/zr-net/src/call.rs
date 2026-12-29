@@ -1,8 +1,8 @@
-//! The C ABI of the HTTP client (docs/rust-net.md, "How a Zig caller waits"): a `Client` per process,
-//! a `Call` per request. `zr_net_call_start` returns at once with a descriptor that becomes readable
-//! when the request has finished; the Zig side waits for it through `std.Io` (so its cancellation and
-//! deadlines apply where it blocks), then reads the result. Cancelling or freeing a call drops its
-//! request, which closes its connection. Everything is copied in and out: no pointer is kept.
+//! The C ABI of the HTTP client: a `Client` per process, a `Call` per request. `zr_net_call_start`
+//! returns at once with a descriptor that becomes readable when the request has finished; the Zig
+//! side waits for it through `std.Io` (so its cancellation and deadlines apply where it blocks),
+//! then reads the result. Cancelling or freeing a call drops its request, which closes its
+//! connection. Everything is copied in and out: no pointer is kept.
 //!
 //! Streaming (R4, `body.rs`): a call may stream its response (`FLAG_STREAM_RESPONSE`: it finishes
 //! when the head is there, and the body is read with `zr_net_body_read` as it arrives) and/or its

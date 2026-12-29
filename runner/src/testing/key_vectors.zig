@@ -1,4 +1,5 @@
-//! The native step store's key against fixed vectors in P8's format (docs/native-backend.md, P8).
+//! The native step store's key against fixed vectors in the store's key format
+//! (docs/decisions/0008-step-key-is-its-inputs.md).
 //!
 //! `testdata/step_keys.tsv` was written by the Lean model of the key, which was removed on
 //! 2026-12-06; the file now stands by itself, and a change to it is a change of the store's key
@@ -7,15 +8,16 @@
 //! a base's key (`Store.KeyHasher.init(tag)`, `core`, then `Backend.keyFor`'s tail), `below` lines
 //! for the digest below a base (`Backend.below`). Two checks:
 //!
-//! - the preimage: a key's bytes as P2's `Store.KeyHasher` writes them, and the digest below a
+//! - the preimage: a key's bytes as `Store.KeyHasher` writes them, and the digest below a
 //!   base's, must be the model's;
 //! - the relation: a key function must give equal keys exactly where the model does. This half
 //!   holds of any sound spelling, so it applies to the store's key
 //!   whatever bytes it hashes.
 //!
-//! Both go through P2's own code: keys through `Store.KeyHasher` (`init`, `core`, its `bytes`
-//! writer) and `Store.stableEnv`, with `keyFor`'s tail, which needs a `Backend`, written out here
-//! as `keyFor` writes it; the digest below a base through `Backend.belowKey`, which `below` calls.
+//! Both go through the store's own code: keys through `Store.KeyHasher` (`init`, `core`, its
+//! `bytes` writer) and `Store.stableEnv`, with `keyFor`'s tail, which needs a `Backend`, written
+//! out here as `keyFor` writes it; the digest below a base through `Backend.belowKey`, which
+//! `below` calls.
 //!
 //! `buildfrom`, `buildstep` and `buildlayer` lines are a Dockerfile build's keys, through
 //! `dockerfile.fromKey`, `dockerfile.stepKey` and `layers.layerKey`.
@@ -65,7 +67,7 @@ const BelowInput = struct {
     fingerprint: []const u8,
     userns: []const u8,
     binds: []const Bind,
-    /// P4's Zig cache seeds' layers; which binds are cache volumes is `Bind.volume`.
+    /// The Zig cache seeds' layers; which binds are cache volumes is `Bind.volume`.
     seeds: []const []const u8 = &.{},
 };
 
@@ -92,7 +94,7 @@ const BuildLayerInput = struct {
 const KeyFn = fn (Allocator, KeyInput) anyerror![32]u8;
 const BelowFn = fn (Allocator, BelowInput) anyerror![32]u8;
 
-/// A key's preimage, through P2's `Store.KeyHasher`: the tag, `core` (parent, script, the env
+/// A key's preimage, through `Store.KeyHasher`: the tag, `core` (parent, script, the env
 /// through `Store.stableEnv`), then `Backend.keyFor`'s tail: uid, gid, the working directory, the
 /// count of kept files and each one's path, contents and mode.
 fn keyPreimage(gpa: Allocator, in: KeyInput) ![]u8 {
@@ -116,7 +118,7 @@ fn keyPreimage(gpa: Allocator, in: KeyInput) ![]u8 {
     }
     const key = h.final();
     const bytes = try w.toOwnedSlice();
-    // The digest P2 computes is the digest of these bytes.
+    // The digest the store computes is the digest of these bytes.
     var check: [32]u8 = undefined;
     Sha256.hash(bytes, &check, .{});
     std.debug.assert(std.mem.eql(u8, &check, &key));
@@ -171,12 +173,12 @@ fn buildLayerPreimage(gpa: Allocator, in: BuildLayerInput) ![]u8 {
     return w.toOwnedSlice();
 }
 
-/// The key P2 gives, through `Store.KeyHasher`.
+/// The key the store gives, through `Store.KeyHasher`.
 pub fn storeKey(gpa: Allocator, in: KeyInput) ![32]u8 {
     return sha(gpa, try keyPreimage(gpa, in));
 }
 
-/// The digest below a base P2 gives, through `Backend.belowKey`.
+/// The digest below a base the store gives, through `Backend.belowKey`.
 fn storeBelow(gpa: Allocator, in: BelowInput) ![32]u8 {
     return sha(gpa, try belowPreimage(gpa, in));
 }
@@ -263,7 +265,7 @@ fn belowSide(arena: Allocator, it: *Fields) !Side {
     const fingerprint = try unhex(arena, it.next().?);
     const userns = try unhex(arena, it.next().?);
     var binds: std.ArrayList(Bind) = .empty;
-    // With P4's volumes, a fifth part: whether the bind is a cache volume.
+    // In lines with cache volumes, a fifth part: whether the bind is a cache volume.
     for (try itemsOf(arena, it.next().?, 4, 5)) |p| try binds.append(arena, .{
         .host = try unhex(arena, p[0]),
         .at = try unhex(arena, p[1]),
@@ -271,7 +273,7 @@ fn belowSide(arena: Allocator, it: *Fields) !Side {
         .optional = std.mem.eql(u8, p[3], "1"),
         .volume = p.len == 5 and std.mem.eql(u8, p[4], "1"),
     });
-    // P4's seeds, only when the job has them.
+    // The Zig cache seeds, only when the job has them.
     var seeds: std.ArrayList([]const u8) = .empty;
     var last = it.next().?;
     if (std.mem.startsWith(u8, last, "seeds=")) {
@@ -472,7 +474,7 @@ fn makeTree(arena: Allocator, io: std.Io, root: []const u8, entries: []const u8)
     return true;
 }
 
-test "native layer digests: P2's walk writes the model's bytes" {
+test "native layer digests: the store's walk writes the model's bytes" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -498,7 +500,7 @@ test "native layer digests: P2's walk writes the model's bytes" {
         var w: std.Io.Writer.Allocating = .init(arena);
         _ = try Store.treeDigestTo(arena, io, root, .content, outside, &w.writer);
         std.testing.expectEqualSlices(u8, want, w.written()) catch |err| {
-            std.debug.print("layer vector {s}: P2's walk is not the model's\n", .{name});
+            std.debug.print("layer vector {s}: the store's walk is not the model's\n", .{name});
             return err;
         };
         checked += 1;
