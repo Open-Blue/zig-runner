@@ -21,8 +21,8 @@ acquired, both take the same path.
 
 ## What follows
 
-- It is experimental. It has run on github.com for a repository with a token, but not for an
-  organization or with a GitHub App.
+- It has passed its checks on github.com for one repository with a token (#941). For an
+  organization, or with a GitHub App, it is still experimental: nobody has run it that way.
 - The memory gate and the trust rules must work the same on both paths.
 - Only one process may listen as a given scale set.
 - Forgejo has a way of its own (`gitea/pick.zig`). Gitea has none: its API cannot take one chosen
