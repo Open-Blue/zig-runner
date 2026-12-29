@@ -71,4 +71,5 @@ jobs:
             MIT, MIT-0, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD, Zlib, Unicode-3.0,
             Unicode-DFS-2016
           allow-dependencies-licenses: >-
-            pkg:golang/golang.org/x/net, pkg:npm/minimatch, pkg:cargo/libfuzzer-sys
+            pkg:golang/golang.org/x/net, pkg:npm/minimatch, pkg:cargo/libfuzzer-sys,
+            pkg:pypi/owlrl, pkg:pypi/wcwidth
