@@ -256,6 +256,13 @@ pub const PushRequest = struct {
     progress: registry.Progress,
 };
 
+/// What `POST /auth` hands the runner (`Runner.loginFn`). Its credentials are never logged, and
+/// never in a message.
+pub const LoginRequest = struct { server: registry.Ref, creds: registry.Credentials };
+
+/// Each but `ok` says why, for the client.
+pub const Login = union(enum) { ok, refused: []const u8, unsupported: []const u8, failed: []const u8 };
+
 pub const Pushed = union(enum) {
     pushed: registry.Pushed,
     /// Why not, shown to the CLI as the push's error.
@@ -294,6 +301,8 @@ pub const Runner = struct {
     /// Pushes `req.image` to `req.target` (`oci/push.zig`): its manifest's digest and size, or why
     /// not. A cancel is returned as the error it is.
     pushFn: *const fn (ptr: *anyopaque, a: Allocator, req: PushRequest) anyerror!Pushed,
+    /// Whether the registry takes the credentials (`docker login`).
+    loginFn: *const fn (ptr: *anyopaque, a: Allocator, req: LoginRequest) anyerror!Login,
     /// `req.image` as an OCI image layout (`oci/push.zig`), or why not.
     layoutFn: *const fn (ptr: *anyopaque, a: Allocator, req: LayoutRequest) anyerror!Laid,
     /// A bind mount's source as `caller` of the job sees it (the API socket's peer, the step
@@ -1108,7 +1117,7 @@ const Answer = struct {
 };
 
 const Handoff = struct {
-    kind: enum { create, pull, push, save, wait, attach, logs, events, grpc, session, exec_create, job_exec_create, exec_start, archive, load, network_create, network_connect, network_disconnect, volume_create },
+    kind: enum { create, pull, push, login, save, wait, attach, logs, events, grpc, session, exec_create, job_exec_create, exec_start, archive, load, network_create, network_connect, network_disconnect, volume_create },
     /// The container's name or ID, or the image's name for a push, as the path gave it.
     target: []const u8 = "",
     query: []const u8,
@@ -1140,6 +1149,7 @@ fn reasonOf(status: u16) []const u8 {
         403 => "Forbidden",
         304 => "Not Modified",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         409 => "Conflict",
         413 => "Payload Too Large",
@@ -1258,6 +1268,7 @@ fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answ
             return .{ .status = 201, .body = "", .content_type = "text/plain; charset=utf-8" };
         },
         .image_push => .{ .status = 200, .body = "", .handoff = .{ .kind = .push, .target = name, .query = query } },
+        .login => .{ .status = 200, .body = "", .handoff = .{ .kind = .login, .query = query } },
         .image_save => .{ .status = 200, .body = "", .handoff = .{ .kind = .save, .target = name, .query = query } },
         .image_remove => {
             const force = if (try queryParam(a, query, "force")) |f| isTrue(f) else false;
@@ -1310,6 +1321,7 @@ pub const endpoints = [_]Endpoint{
     .{ .method = "HEAD", .path = "/_ping", .route = .ping, .serves = "" },
     .{ .method = "GET", .path = "/version", .route = .version, .serves = "docker version" },
     .{ .method = "GET", .path = "/info", .route = .info, .serves = "docker info" },
+    .{ .method = "POST", .path = "/auth", .route = .login, .serves = "docker login" },
     .{ .method = "POST", .path = "/build", .route = .build, .serves = "docker build" },
     .{ .method = "GET", .path = "/images/json", .route = .images, .serves = "docker images" },
     .{ .method = "POST", .path = "/images/create", .route = .pull, .serves = "docker pull" },
@@ -1388,6 +1400,7 @@ pub const Route = enum {
     ping,
     version,
     info,
+    login,
     build,
     images,
     pull,
@@ -2737,6 +2750,7 @@ fn serveHandoff(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Hando
         .create => serveCreate(s, fd, a, req, h.query, prefix),
         .pull => servePull(s, fd, a, req, h.query),
         .push => servePush(s, fd, a, req, h),
+        .login => serveLogin(s, fd, a, req, prefix),
         .save => serveSave(s, fd, a, req, h),
         .wait => serveWait(s, fd, a, req, h),
         .attach => serveAttach(s, fd, a, req, h),
@@ -4514,6 +4528,43 @@ fn pushOf(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff) !?
         }
     }
     return stream.end();
+}
+
+/// `POST /auth`: `docker login`, which asks whether the registry takes the credentials and then
+/// keeps them itself, in the job's own files.
+fn serveLogin(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, prefix: []const u8) void {
+    var src: BodySource = .{ .s = s, .fd = fd, .idle_ms = s.cfg.limits.body_idle_ms };
+    src.start(prefix);
+    const got = smallBody(s, fd, a, req, &src, 64 << 10) catch return finishWith(s, fd, a, req, Answer.oom, false);
+    const body = switch (got) {
+        .answer => |x| return if (x.status != 0) finishWith(s, fd, a, req, x, false),
+        .body => |b| b,
+    };
+    finishWith(s, fd, a, req, answerOrOom(a, loginOf(s, a, body)), true);
+}
+
+fn loginOf(s: *Server, a: Allocator, body: []const u8) !Answer {
+    const runner = s.cfg.runner orelse return failure(a, 501, "not supported by zig-runner " ++
+        "yet: docker login (this job's API has no runner)");
+    const To = struct { serveraddress: []const u8 = "" };
+    const malformed = "the login is not Docker's JSON credentials";
+    const to = std.json.parseFromSliceLeaky(To, a, body, .{ .ignore_unknown_fields = true }) catch |e|
+        return if (e == error.OutOfMemory) e else failure(a, 400, malformed);
+    const given = registry.parseAuthConfig(a, body) catch |e| return switch (e) {
+        error.OutOfMemory => e,
+        error.BadRegistryAuth => failure(a, 400, malformed),
+    };
+    const creds = given orelse return failure(a, 400, "the login has no user name or password");
+    const server = registry.parseServer(to.serveraddress) catch
+        return failure(a, 400, try std.fmt.allocPrint(a, "not a registry: {s}", .{try cleanText(a, to.serveraddress, 200)}));
+    const done = runner.loginFn(runner.ptr, a, .{ .server = server, .creds = creds }) catch |e|
+        Login{ .failed = try failedBy(a, "the login", e) };
+    return switch (done) {
+        .ok => .{ .status = 200, .body = try jsonLine(a, .{ .Status = "Login Succeeded", .IdentityToken = "" }) },
+        .refused => |why| failure(a, 401, why),
+        .unsupported => |why| failure(a, 501, why),
+        .failed => |why| failure(a, 500, why),
+    };
 }
 
 // --- save ---
@@ -6479,7 +6530,13 @@ const FakeRunner = struct {
     }
 
     fn runner(fr: *FakeRunner) Runner {
-        return .{ .ptr = fr, .pullFn = pull, .startFn = start, .pushFn = push, .layoutFn = layout };
+        return .{ .ptr = fr, .pullFn = pull, .startFn = start, .pushFn = push, .loginFn = login, .layoutFn = layout };
+    }
+
+    fn login(_: *anyopaque, a: Allocator, req: LoginRequest) anyerror!Login {
+        var c: registry.Client = .{ .arena = a, .io = testing.io, .ref = req.server, .creds = req.creds };
+        c.login() catch |e| return if (e == error.Unauthorized) .{ .refused = c.why } else .{ .failed = @errorName(e) };
+        return .ok;
     }
 
     /// The image's layout: with a `store`, the real one; else of blobs made up in memory.
@@ -7641,6 +7698,46 @@ test "docker api: docker push of a built image to a registry: its real digests, 
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, again.body, "{\"status\":\"Layer already exists\""));
     try expectContains(again.body, try std.fmt.allocPrint(a, "v1: digest: {s} size: {d}", .{ digest, m.len }));
     try testing.expectEqual(sessions, server.sessions.load(.acquire));
+}
+
+test "docker api: docker login: the registry is asked, for no repository; a wrong password is its refusal, and is never repeated" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var server: testregistry.PushRegistry = .{ .private = true };
+    try server.start();
+    defer server.stop();
+    var fr: FakeRunner = .{};
+    var f = try startRunning(&fr);
+    defer _ = f.finish();
+
+    const Case = struct { password: []const u8, address: []const u8, status: u16, says: []const u8 };
+    const here = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{server.port});
+    for ([_]Case{
+        .{ .password = "pass", .address = here, .status = 200, .says = "{\"Status\":\"Login Succeeded\",\"IdentityToken\":\"\"}" },
+        .{ .password = "wrong-one", .address = here, .status = 401, .says = "token service answered HTTP 401" },
+        .{ .password = "wrong-one", .address = "a b", .status = 400, .says = "not a registry: a b" },
+    }) |c| {
+        const body = try std.fmt.allocPrint(a, "{{\"username\":\"user\",\"password\":\"{s}\",\"serveraddress\":\"{s}\"}}", .{ c.password, c.address });
+        const got = try postAuth(f.path, a, body);
+        errdefer std.debug.print("{s} as {s}:\n{s}\n", .{ c.address, c.password, got });
+        try testing.expectEqual(c.status, statusOf(got));
+        try expectContains(bodyOf(got), c.says);
+        try testing.expect(std.mem.indexOf(u8, got, "wrong-one") == null);
+    }
+    try testing.expect(std.mem.indexOf(u8, (try server.seen(a))[0], "scope=") == null);
+
+    for ([_][]const u8{ "{\"serveraddress\":\"ghcr.io\"}", "not JSON" }) |body|
+        try testing.expectEqual(@as(u16, 400), statusOf(try postAuth(f.path, a, body)));
+}
+
+fn postAuth(path: []const u8, a: Allocator, body: []const u8) ![]const u8 {
+    const fd = try connect(path);
+    defer _ = linux.close(fd);
+    const req = try std.fmt.allocPrint(a, "POST /v1.52/auth HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" ++
+        "Content-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+    _ = linux.sendto(fd, req.ptr, req.len, linux.MSG.NOSIGNAL, null, 0);
+    return readUntil(a, fd, "}\n");
 }
 
 test "docker api: docker save of a built image: Docker's archive, each blob what its name says, the config's diff ids its layers'; another's image refused" {

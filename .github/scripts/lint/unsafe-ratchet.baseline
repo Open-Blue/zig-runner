@@ -1,7 +1,7 @@
 # How many times each construct appears in runner/src's code (.github/scripts/lint/unsafe-ratchet.sh).
 @bitCast	15
-@ptrCast	84
-@alignCast	81
+@ptrCast	85
+@alignCast	82
 @intCast	255
 @ptrFromInt	4
 catch unreachable	11
