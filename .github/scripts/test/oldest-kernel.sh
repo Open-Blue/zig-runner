@@ -78,7 +78,6 @@ paths=()
 while IFS= read -r p; do [[ -z $p ]] || paths+=("$(realpath "$p")"); done <<<"${OLDEST_KERNEL_PATHS:-}"
 command=()
 for arg in "$@"; do
-	# The compiler gives its test binary's path relative to where it runs.
 	if [[ -f $arg ]]; then
 		arg=$(realpath "$arg")
 		paths+=("$arg")
@@ -88,7 +87,7 @@ done
 # copy PATH... [tar's options]: into the disk, at the same paths.
 copy() { sudo tar -cPf - --transform='flags=rh;s,^/,,' "$@" | sudo tar -xf - -C "$mnt"; }
 copy --exclude="$top/.git" --exclude="$top/runner/.zig-cache" --exclude="$top/runner/zig-out" "$top"
-((${#paths[@]} == 0)) || copy "${paths[@]}" # the test binary is in the compiler's cache, left out above
+((${#paths[@]} == 0)) || copy "${paths[@]}" # some are in the compiler's cache, left out above
 
 {
 	echo '#!/usr/bin/env bash'

@@ -13,7 +13,8 @@ cd "$(dirname "$0")/../../../runner"
 # shellcheck source=.github/scripts/build/zig-modules.sh
 . ../.github/scripts/build/zig-modules.sh
 
-scratch=$(mktemp -d)
+mkdir -p .zig-cache
+scratch=$(mktemp -d "$PWD/.zig-cache/zig-test.XXXXXX") # not /tmp, which can be memory
 # The tests' output is only text to the job running this, never its workflow commands: the native
 # backend's tests write `##[error]` lines into their jobs' logs (the process and memory limits),
 # which would otherwise become CI's own annotations. On stderr, where the tests write, so each
@@ -58,24 +59,16 @@ if [[ ${ZIG_TEST_SANITIZE_THREAD:-} == 1 ]]; then
 fi
 
 # The native backend's tests run steps through the runner binary (`zig-runner native-step`), as
-# build.zig's test step gives it to them. It compiles beside the tests; they start once it is
-# there, or once its compile failed (the tests then fail on the missing binary).
+# build.zig's test step gives it to them. It compiles beside the tests.
 export ZIG_RUNNER_TEST_EXE="$scratch/runner"
 # The Zig that builds the tests, for the native tests that run a real `zig build` in a job.
 ZIG_RUNNER_TEST_ZIG=$(dirname "$(realpath "$(command -v zig)")")
 export ZIG_RUNNER_TEST_ZIG
-(
-	rc=0
-	zig build-exe tools/test_shards.zig -femit-bin="$scratch/test_shards" &
-	shards_exe=$!
-	zig build-exe "${runner[@]}" --name runner -femit-bin="$scratch/runner" || rc=$?
-	wait "$shards_exe" || rc=$?
-	echo "$rc" >"$scratch/runner.rc"
-) &
-exe=$!
-# shellcheck disable=SC2016 # expanded by that bash, not this one
-run=(--test-cmd bash --test-cmd -c --test-cmd 'until [ -e "$0" ]; do sleep 0.2; done; exec "$@"'
-	--test-cmd "$scratch/runner.rc")
+zig build-exe tools/test_shards.zig -femit-bin="$scratch/test_shards" &
+shards_exe=$!
+zig build-exe "${runner[@]}" --name runner -femit-bin="$scratch/runner" &
+runner_exe=$!
+run=()
 # ZIG_TEST_NATIVE_AS_ROOT=1: only the native backend's tests, as root (sudo), where they take the
 # root runner's path: each job its own range of ids and its own network. The store's stress test
 # (src/testing/store_stress.zig) and the cancel-point sweep (src/native/Backend.zig) keep their
@@ -94,9 +87,9 @@ if [[ ${ZIG_TEST_NATIVE_AS_ROOT:-} == 1 ]]; then
 	if [[ ${ZIG_TEST_OLDEST_KERNEL:-} == 1 ]]; then
 		OLDEST_KERNEL_PATHS=$(printf '%s\n' "$scratch" "$ZIG_RUNNER_TEST_ZIG" "${ZIG_RUNNER_SERVICE_IMAGES:-}")
 		export OLDEST_KERNEL_PATHS
-		run+=(--test-cmd "$PWD/../.github/scripts/test/oldest-kernel.sh" --test-cmd "$root_env")
+		run+=("$PWD/../.github/scripts/test/oldest-kernel.sh" "$root_env")
 	else
-		run+=(--test-cmd sudo --test-cmd "--preserve-env=$root_env")
+		run+=(sudo "--preserve-env=$root_env")
 	fi
 fi
 if [[ -n ${ZIG_TEST_FILTER:-} ]]; then
@@ -111,8 +104,8 @@ fi
 # requests test on. Overlayfs differs where tests can notice (it grants a read lease over a
 # writable mapping, #332's test relied on the opposite). The user is the host's, not root; Docker's default seccomp refuses the namespaces
 # the native backend needs, so its tests skip, as on that runner. The tests write into the
-# container's /tmp (their `.zig-cache/tmp` is relative to it); the scratch directory and the test
-# binary's are mounted read-only at their own paths.
+# container's /tmp (their `.zig-cache/tmp` is relative to it); the scratch directory, with the test
+# binary, is mounted read-only at its own path.
 if [[ ${ZIG_TEST_IN_CONTAINER:-} == 1 ]]; then
 	image=$(tr -d '\n' <../runner/src/steps/ubuntu.zig | grep -oE '"ubuntu:24\.04" *\+\+ *"@sha256:[a-f0-9]{64}"' | tr -d '" +')
 	[[ -n $image ]] || {
@@ -124,16 +117,15 @@ if [[ ${ZIG_TEST_IN_CONTAINER:-} == 1 ]]; then
 		((attempt < 3)) || exit 1
 		sleep $((attempt * 10))
 	done
-	# The test binary's path is the compiler's, relative; the container needs it whole.
 	cat >"$scratch/in-container" <<'SCRIPT'
 #!/usr/bin/env bash
 set -uo pipefail
-image=$1 scratch=$2 shards=$3 bin=$(realpath "$4")
+image=$1 scratch=$2 shards=$3 bin=$4
 # ZIG_TEST_CONTAINER_ARGS: more arguments for `docker run`, such as memory limits.
 read -ra extra <<<"${ZIG_TEST_CONTAINER_ARGS:-}"
 # --init: a step's timeout sends SIGTERM, which a container's PID 1 would otherwise ignore.
 docker run --rm --init --user "$(id -u):$(id -g)" -w /tmp "${extra[@]}" \
-	-v "$scratch:$scratch:ro" -v "$(dirname "$bin"):$(dirname "$bin"):ro" \
+	-v "$scratch:$scratch:ro" \
 	-e ZIG_RUNNER_TEST_EXE -e ZIG_TEST_SHARDS -e ZIG_TEST_SHARD_MB -e ZIG_TEST_FULL -e ZIG_TEST_TIMES "$image" "$shards" "$bin" 2>&1 | tee "$scratch/container.log"
 status=${PIPESTATUS[0]}
 # ZIG_TEST_MIN_PASSED: a floor on the tests that passed, so a mistake that skips nearly all of
@@ -146,19 +138,21 @@ fi
 exit "$status"
 SCRIPT
 	chmod +x "$scratch/in-container"
-	run+=(--test-cmd "$scratch/in-container" --test-cmd "$image" --test-cmd "$scratch")
+	run+=("$scratch/in-container" "$image" "$scratch")
 fi
 # ZIG_TEST_KILL_CHECK=1: not the tests, but leak-kill-test.sh, which kills the deep-chain eviction
 # test in the middle and checks that the next run removes what it left.
 if [[ ${ZIG_TEST_KILL_CHECK:-} == 1 ]]; then
 	filter=(--test-filter "a chain of directories deeper than a pass gets through")
-	run+=(--test-cmd "$PWD/../.github/scripts/test/leak-kill-test.sh" --test-cmd "$scratch/test_shards" --test-cmd-bin)
+	run+=("$PWD/../.github/scripts/test/leak-kill-test.sh" "$scratch/test_shards")
 else
 	# The tests run in several processes (tools/test_shards.zig), which this starts; the same program
 	# `zig build test` runs. ZIG_TEST_SHARDS=1 runs the test binary through it too: it checks what the
 	# tests leave in .zig-cache/tmp.
-	run+=(--test-cmd "$scratch/test_shards" --test-cmd-bin)
+	run+=("$scratch/test_shards")
 fi
-zig test "${tests[@]}" "${filter[@]}" "${run[@]}"
-wait "$exe"
-exit "$(cat "$scratch/runner.rc")"
+# Run from here and not by `zig test`, which would hold the 2.4 GB of its compile until they end.
+zig test "${tests[@]}" "${filter[@]}" --test-no-exec -femit-bin="$scratch/tests"
+wait "$shards_exe"
+wait "$runner_exe"
+"${run[@]}" "$scratch/tests"
