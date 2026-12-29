@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Fuzzes several targets at once. LIST has one a line: `TARGET = RUNS`.
-#
-#   fuzz-group.sh OUT [RUNS] <LIST    RUNS replaces every line's; FUZZ_JOBS at once
+# fuzz-group.sh OUT [RUNS] <LIST: fuzzes several targets at once. LIST has one a line: `TARGET = RUNS`.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:?usage: fuzz-group.sh OUT [RUNS] <LIST}
@@ -41,7 +39,7 @@ for ((slot = 0; slot < jobs; slot++)); do
 	cp -al "$cache/o" "$scratch/$slot/o"
 done
 
-fuzz() { # INDEX SLOT: one target, in the slot's cache
+fuzz() {
 	local target=${targets[$1]} dir=$scratch/$2 started=$SECONDS result=ok corpus
 	local at=$out/${target// /-}
 	rm -rf "$dir/f"

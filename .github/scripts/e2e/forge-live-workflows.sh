@@ -24,7 +24,7 @@ runs:
         fi
 '
 
-workflow() { # name url port prefix
+workflow() {
 	local name=$1 url=$2 port=$3 prefix=$4
 	case $name in
 	actions)
@@ -86,10 +86,8 @@ jobs:
             test "$GITEA_RUN_ID" = "$GITHUB_RUN_ID"
           fi
           test "${{ github.server_url }}" = "@URL@"
-          # Both runners' act sets these two: a file that exists, and set with no value.
           test "$RUNNER_PERFLOG" = /dev/null
           test "${RUNNER_TRACKING_ID-unset}" = ""
-          # No OIDC without enable-openid-connect: neither variable (forgejo-runner sets both empty).
           test -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
 EOF
 		;;
@@ -250,7 +248,6 @@ jobs:
       - uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e
         with: {name: probe, path: dl}
       - run: test "$(cat dl/out.txt)" = hello-artifact
-      # (Pinned by commit: v4 of each, as the first run fetched them; they run beside the runtime token.)
 EOF
 		;;
 	cache-save)

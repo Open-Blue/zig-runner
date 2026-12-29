@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Runs a command up to three times while it exits with STATUS (a failed request, not a finding).
-#
-#   retry.sh STATUS COMMAND...
+# retry.sh STATUS COMMAND...: runs a command up to three times while it exits with STATUS (a failed request, not a finding).
 set -euo pipefail
 
 again=${1:?} status=0

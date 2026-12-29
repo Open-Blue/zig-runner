@@ -1,9 +1,5 @@
 #!/usr/bin/env bash
 # The provisioned default images: what they are made from, their tags and their pinned digests.
-#
-#   provisioned-pin.sh check           the registry has what the pin names; exits 75 if it cannot ask
-#   provisioned-pin.sh fingerprints    what to build and how to tag it, as JSON
-#   provisioned-pin.sh update          pins what the "provisioned image" workflow published
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
@@ -13,7 +9,7 @@ label=dev.zig-runner.provision-fingerprint
 accept='application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
 variants=(24.04-root 24.04-runner 26.04-root 26.04-runner)
 
-pin_of() { # VARIANT FIELD
+pin_of() {
 	awk -v v="$1" -v f="$2" 'index($0, ".@\"" v "\" = ") {
 		if (match($0, "\\." f " = \"[^\"]*\"")) { split(substr($0, RSTART, RLENGTH), part, "\""); print part[2] }
 	}' "$pin_file"
@@ -58,7 +54,7 @@ get_token() {
 }
 
 token=''
-fetch() { # KIND DIGEST OUT: a manifest or blob by digest, anonymously
+fetch() {
 	if [[ -z $token ]]; then
 		token=$(get_token) || {
 			echo "provisioned-pin: could not get an anonymous token from ghcr.io" >&2

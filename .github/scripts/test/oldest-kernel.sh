@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Runs a command as root in a VM with the oldest kernel the runner supports.
-#
-#   oldest-kernel.sh ENV COMMAND...    ENV: the variables to keep, by commas
+# oldest-kernel.sh ENV COMMAND...: runs a command as root in a VM with the oldest kernel the runner supports.
 set -euo pipefail
 
 kernel=5.19.0-50-generic
@@ -33,7 +31,7 @@ trap cleanup EXIT
 cache=${OLDEST_KERNEL_CACHE:-$work}
 mkdir -p "$cache" "$mnt" "$work/kernel"
 
-fetch() { # FILE URL SHA256: into the cache, checked every time
+fetch() {
 	[[ -f $cache/$1 ]] || curl -fsSL --retry 5 -o "$cache/$1" "$2"
 	echo "$3  $cache/$1" | sha256sum -c --quiet -
 }

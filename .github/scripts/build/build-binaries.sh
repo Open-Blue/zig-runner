@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# The release's binaries, stripped, with their debug info beside them.
-#
-#   build-binaries.sh <version> <out-dir>      e.g. build-binaries.sh v0.14.0 dist
+# build-binaries.sh <version> <out-dir>: the release's binaries, stripped, with their debug info beside them.
 set -euo pipefail
 version=${1:?usage: build-binaries.sh VERSION OUT_DIR}
 mkdir -p "${2:?usage: build-binaries.sh VERSION OUT_DIR}"

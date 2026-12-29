@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# The network library's tests.
-#
-#   cargo-test.sh [tsan]    tsan: under ThreadSanitizer, with the pinned nightly
+# cargo-test.sh [tsan]: the network library's tests.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 if [[ -n ${RUNNER_TEMP:-} && -z ${CARGO_HOME:-} ]]; then

@@ -6,7 +6,7 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
 : >"$scratch/empty.zig"
-build() { # name module
+build() {
 	zig build-exe -lc -fsanitize-thread --dep mremap -Mroot=tools/tsan_mremap_check.zig \
 		-fsanitize-thread -Mmremap="$2" -femit-bin="$scratch/$1"
 }
@@ -16,7 +16,7 @@ build with src/tsan_mremap.zig
 wait "$without"
 
 status=0
-expect() { # reported|clean binary case what-it-means
+expect() {
 	local want=$1 bin=$2 case=$3 rc=0 got
 	TSAN_OPTIONS="exitcode=66" "$scratch/$bin" "$case" >"$scratch/log" 2>&1 || rc=$?
 	got=broken

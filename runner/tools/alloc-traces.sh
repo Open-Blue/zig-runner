@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # What RUNNER_ALLOC_TRACE_FRAMES costs the runner in CPU (docs/BENCHMARKS.md, "Allocation stacks").
-#
-#   sudo tools/alloc-traces.sh BINARY OUT_DIR [ROUNDS]
 set -euo pipefail
 bin=${1:?usage: alloc-traces.sh BINARY OUT_DIR [ROUNDS]} out=${2:?usage: alloc-traces.sh BINARY OUT_DIR [ROUNDS]} rounds=${3:-5}
 [[ -x $bin ]] || {
@@ -22,11 +20,11 @@ head='{"plan":{"planId":"alloc-traces"},"jobId":"alloc-traces",
  "contextData":{"github":{"t":2,"d":[{"k":"repository","v":"zr/measure"},{"k":"sha","v":"0123456789012345678901234567890123456789"},{"k":"ref","v":"refs/heads/main"},{"k":"ref_name","v":"main"},{"k":"event_name","v":"push"},{"k":"workflow_ref","v":"zr/measure/.github/workflows/m.yml@refs/heads/main"}]}},
  "resources":{"endpoints":[{"name":"SystemVssConnection","url":"https://pipelines.invalid/","authorization":{"parameters":{"AccessToken":"none"},"scheme":"OAuth"},"data":{}}]},
  "steps":['
-step() { # id name script
+step() {
 	printf '{"type":"action","reference":{"type":"script"},"id":"%s","name":"%s","contextName":"%s","condition":"success()","inputs":{"type":2,"map":[{"Key":{"lit":"script"},"Value":{"lit":%s}}]}}' \
 		"$1" "$2" "$1" "$(jq -Rs . <<<"$3")"
 }
-zig_job() { # nonce
+zig_job() {
 	local setup run
 	# shellcheck disable=SC2016 # $T and the rest expand in the job's step, not here
 	setup='set -e; T=/opt/hostedtoolcache/zr-alloc-traces; if [ ! -x $T/zig/zig ]; then mkdir -p $T/zig; curl -fsSL -o z.tar.xz https://ziglang.org/download/0.17.0/zig-'"$arch"'-linux-0.17.0.tar.xz; echo "'"$zig_sum"'  z.tar.xz" | sha256sum -c; tar -xJf z.tar.xz -C $T/zig --strip-components=1; fi; if [ ! -d $T/proj ]; then mkdir -p $T/proj && cd $T/proj && $T/zig/zig init >/dev/null; fi; echo ready'
@@ -34,7 +32,7 @@ zig_job() { # nonce
 T=/opt/hostedtoolcache/zr-alloc-traces; cp -r \$T/proj p && cd p && ZIG_LOCAL_CACHE_DIR=\$T/lcache ZIG_GLOBAL_CACHE_DIR=\$T/gcache \$T/zig/zig build test --summary all"
 	printf '%s%s,%s]}' "$head" "$(step s1 Zig "$setup")" "$(step s2 'zig build test' "$run")"
 }
-burst_job() { # nonce
+burst_job() {
 	local logs work
 	logs="# $1
 for i in \$(seq 1 20000); do echo \"test \$i/20000 the_test_name_\$i...OK\"; done"
@@ -43,7 +41,7 @@ for i in \$(seq 1 200); do echo \"k\$i=v\$i\" >> \"\$GITHUB_ENV\"; echo \"o\$i=v
 	printf '%s%s,%s,%s]}' "$head" "$(step s1 Logs "$logs")" "$(step s2 'Env and outputs' "$work")" "$(step s3 'More logs' "$logs")"
 }
 
-run_job() { # FRAMES JOB TAG: the job, its runner in a cgroup of its own
+run_job() {
 	local cg=/sys/fs/cgroup/zr-alloc-traces-$3
 	mkdir "$cg"
 	local TIMEFORMAT='%U %S %R'
@@ -58,7 +56,7 @@ run_job() { # FRAMES JOB TAG: the job, its runner in a cgroup of its own
 	}
 }
 
-self() { # TAG: the runner's own CPU seconds for one job, and its process tree's
+self() {
 	awk -v s="$(cat "$out/$1.self")" '{printf "%.3f %.3f\n", s, $1 + $2}' "$out/$1.time"
 }
 

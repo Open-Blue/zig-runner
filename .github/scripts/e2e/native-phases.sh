@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Where native jobs' time goes: medians of the "native phases" lines in a runner's log.
-#
-#   native-phases.sh [LOG...]           a runner's log, or stdin
+# native-phases.sh [LOG...]: where native jobs' time goes: medians of the "native phases" lines in a runner's log.
 set -euo pipefail
 
 order="store sweep dir cgroup resolver slot nat netns image provision caches actions base claim
@@ -27,9 +25,6 @@ table() {
 	BEGIN { setup = "store sweep dir cgroup resolver slot nat netns image provision caches actions base"
 		teardown = "services cgroup_rm tool_walk veth_rm tree_rm collect" }
 	{
-		# A jobs store upkeep that ran after its end returned (`collector.zig`) has a line of its
-		# own, naming the jobs it served: its parts count as samples like the jobs, its total as
-		# `upkeep` (`collect` is then only the hand-over), once for the line.
 		up = index($0, "store upkeep of job(s) ")
 		at = index($0, "native phases (ms): ")
 		if (up > 0) {
@@ -81,7 +76,7 @@ input=$(cat "$@")
 printf '%s\n' "$input" | table
 if [[ ${NATIVE_PHASES_BY_JOB:-} == 1 ]]; then
 	names=$(printf '%s\n' "$input" | sed -nE "s/.*job [^ ]+ '([^']*)': native phases.*/\1/p" | sort -u)
-	upkeep_of() { # NAME: the upkeep lines that name one of its jobs
+	upkeep_of() {
 		local ids
 		ids=$(printf '%s\n' "$input" | grep -F "'$1': native phases" | sed -nE "s/.*job ([0-9]+) '.*/\1/p" | paste -sd'|')
 		[[ -n $ids ]] && printf '%s\n' "$input" | grep -E "store upkeep of job\(s\) ([0-9]+,)*($ids)[, ]" || true

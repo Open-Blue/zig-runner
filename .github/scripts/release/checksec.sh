@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# The release binaries' hardening: PIE, RELRO, no executable stack (docs/CI.md, "Hardening").
-#
-#   checksec.sh BINARY...
+# checksec.sh BINARY...: the release binaries' hardening: PIE, RELRO, no executable stack (docs/CI.md, "Hardening").
 set -euo pipefail
 (($# > 0)) || {
 	echo "usage: checksec.sh BINARY..." >&2

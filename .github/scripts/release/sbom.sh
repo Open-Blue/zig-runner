@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# The software bill of materials of a release's binaries.
-#
-#   sbom.sh TAG SHA256SUMS > OUT.spdx.json
+# sbom.sh TAG SHA256SUMS > OUT.spdx.json: the software bill of materials of a release's binaries.
 set -euo pipefail
 
 tag=${1:?usage: sbom.sh TAG SHA256SUMS}

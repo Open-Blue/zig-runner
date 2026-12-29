@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Downloads a published release's binaries and verifies them.
-#
-#   release-binaries.sh [--complete] <tag> <dir>      e.g. release-binaries.sh v0.14.0 dist
+# release-binaries.sh [--complete] <tag> <dir>: downloads a published release's binaries and verifies them.
 set -euo pipefail
 
 complete=

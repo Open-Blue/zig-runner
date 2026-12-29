@@ -1,9 +1,5 @@
 #!/usr/bin/env bash
 # The expression evaluator on GitHub's own test cases.
-#
-#   expr-conformance.sh            check against the list
-#   expr-conformance.sh --report   every disagreement, with what GitHub expects and what the runner gives
-#   expr-conformance.sh --update   rewrite the list from this run
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 

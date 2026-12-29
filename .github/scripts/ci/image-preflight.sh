@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-# Says what the machine's image has, and fails naming every tool the job needs and it lacks.
-#
-#   image-preflight.sh TOOL...    `TOOL?` may be missing
+# image-preflight.sh TOOL...: says what the machine's image has, and fails naming every tool the job needs and it lacks.
 set -uo pipefail
 
-tool_version() { # TOOL: the first line of the tool's own version output
+tool_version() {
 	case $1 in
 	ip) ip -V 2>&1 ;;
 	openssl) openssl version 2>&1 ;;

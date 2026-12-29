@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # Runs zizmor, the workflow security linter, with the arguments given.
-#
-#   zizmor.sh --format github .github/workflows
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 

@@ -1,11 +1,5 @@
 #!/usr/bin/env bash
 # Checks the runner against a real, throwaway Gitea or Forgejo (docs/CI.md, "Live Gitea and Live Forgejo").
-#
-#   forge-live.sh --forge gitea|forgejo --bin PATH [--out DIR] [--setup-only | --speed N]
-#       --bin         a static build of the runner (e2e.sh build)
-#       --setup-only  start the instance and make the repositories, no runner
-#       --speed       N runs of one job instead of the checks (speed-compare.sh)
-#   ZR_FORGE_HOST, ZR_FORGE_PORT, ZR_FORGE_DIR, ZR_FORGE_LOCK and ZR_FORGE_IMAGE replace its defaults.
 set -euo pipefail
 main() {
 	forge=gitea bin="" out="" setup_only=0 speed=0
@@ -17,7 +11,7 @@ main() {
 		--out) out=$2 && shift 2 ;;
 		--setup-only) setup_only=1 && shift ;;
 		--speed) speed=$2 && shift 2 ;;
-		*) sed -n '2,/^set -e/p' "$0" | sed 's/^# \{0,1\}//' | head -n -1 && exit 2 ;;
+		*) echo "usage: forge-live.sh --forge gitea|forgejo --bin PATH [--out DIR] [--setup-only | --speed RUNS]" >&2 && exit 2 ;;
 		esac
 	done
 	case $forge in
@@ -105,7 +99,7 @@ main() {
 		--token-name peek --scopes read:repository,read:user --raw >"$dir/peek-token-$forge"
 	umask 022
 	api() { curl -fsS -H "Authorization: token $(<"$token_file")" -H 'Content-Type: application/json' "$@"; }
-	put() { # repository path text
+	put() {
 		api -o /dev/null -X POST \
 			-d "{\"content\":\"$(printf '%s' "$3" | base64 -w0)\",\"message\":\"m\",\"branch\":\"main\"}" \
 			"$url/api/v1/repos/zradmin/$1/contents/$2"
@@ -158,9 +152,6 @@ main() {
 #!/bin/bash
 set -e
 export DEBIAN_FRONTEND=noninteractive
-# A hosted VM has no IPv6 route and Ubuntu's archive answers its IPv6 addresses first: apt is held
-# to IPv4, retries, and gives up on a silent server. The VM's own mirror (APT_MIRROR, what the host's
-# sources name: Azure's) replaces archive.ubuntu.com and security.ubuntu.com in the container's.
 mkdir -p /etc/apt/apt.conf.d
 printf 'Acquire::ForceIPv4 "true";\nAcquire::Retries "5";\nAcquire::http::Timeout "20";\n' >/etc/apt/apt.conf.d/99zr-live
 if [ -n "${APT_MIRROR:-}" ]; then
@@ -168,7 +159,6 @@ if [ -n "${APT_MIRROR:-}" ]; then
 		[ -f "$f" ] && sed -i -E "s#https?://[A-Za-z0-9.]*(archive|security)[.]ubuntu[.]com/ubuntu/?#$APT_MIRROR#g" "$f"
 	done
 fi
-# Also in /out/apt-facts, which the host prints in the job log (runner.log is only its tail on failure).
 say() {
 	echo "$*"
 	echo "$*" >>/out/apt-facts
@@ -192,24 +182,14 @@ nft add table ip filter
 nft add chain ip filter FORWARD '{ type filter hook forward priority 0; policy drop; }'
 mkdir -p /store/tmp /store/state /store/native
 export TMPDIR=/store/tmp
-# Three runners, for the burst: the runs before it come one at a time, so one runner takes each.
 export RUNNER_PREWARM=false RUNNER_COUNT=3
-# No Zig seed: no workflow here builds Zig, and each start of the runner would download the release
-# (57 MB, from ziglang.org) before it fetched a task. A slow ziglang.org (173 s once) held the lost
-# check's runner, started again, past the 180 s a run may go without moving (e2e.sh does the same).
 export RUNNER_ZIG_SEED_VERSIONS=
-# Pull requests too, for cache-pr: a fork's is run, in the untrusted scope (its head is the fork).
 export RUNNER_TRUSTED_REFS='refs/heads/main,refs/pull/*' RUNNER_TRUSTED_EVENTS=workflow_dispatch,pull_request RUNNER_LABELS=live
 export RUNNER_PLATFORM="$FORGE_PLATFORM" RUNNER_GITEA_URL="$FORGE_URL" RUNNER_GITEA_FETCH_INTERVAL=1
 export RUNNER_GITEA_REGISTRATION_TOKEN="$(</live/reg-token)"
 export RUNNER_STATE_DIR=/store/state RUNNER_NATIVE_STORE=/store/native RUNNER_NAME_PREFIX=live
 export RUNNER_NATIVE_CGROUP=/sys/fs/cgroup/zr.slice RUNNER_HEALTH_IDLE_INTERVAL=2 RUNNER_HEALTH_INTERVAL=3600
 /live/runner || echo "forge-live: the runner exited $?"
-# The job pick's check: forge-live.sh leaves /out/pick-on and stops the runner, which starts again,
-# registered as before, choosing its jobs by their handles (RUNNER_FORGEJO_JOB_PICK).
-# With it a second machine, as a runner of its own (its state, store and name), picking from the
-# same instance: the two know of each other (RUNNER_CLUSTER_PEERS), and the pick checks after
-# the burst run again on both.
 if [ -f /out/pick-on ]; then
 	export RUNNER_FORGEJO_JOB_PICK=user RUNNER_FORGEJO_PEEK_TOKEN="$(</live/peek-token)" RUNNER_COUNT=1
 	export RUNNER_CLUSTER_PEERS=live,peer RUNNER_CLUSTER_COLD_DELAY=2
@@ -222,8 +202,6 @@ if [ -f /out/pick-on ]; then
 	wait "$peer" || true
 	unset RUNNER_CLUSTER_PEERS RUNNER_CLUSTER_COLD_DELAY RUNNER_FORGEJO_JOB_PICK RUNNER_FORGEJO_PEEK_TOKEN
 fi
-# The lost-answer check: forge-live.sh leaves the proxy's address in /out/lost-url and stops the
-# runner, which starts again through the proxy, as a runner of its own (one, its own state).
 [ -f /out/lost-url ] || exit 0
 RUNNER_GITEA_URL="$(</out/lost-url)"
 export RUNNER_GITEA_URL RUNNER_COUNT=1 RUNNER_STATE_DIR=/store/state-lost RUNNER_NAME_PREFIX=lost
@@ -256,7 +234,7 @@ IN
 	latest() {
 		api "$url/api/v1/repos/zradmin/main/actions/runs?limit=1" | python3 -I -c 'import json,sys; r=json.load(sys.stdin)["workflow_runs"]; print(max([x["id"] for x in r], default=0))'
 	}
-	run_one() { # name want before start...
+	run_one() {
 		local w=$1 want=$2 before=$3 rid=0 state="" seen="" quiet=0 waited=0 now
 		shift 3
 		"$@"
@@ -279,7 +257,7 @@ IN
 		echo "forge-live: $forge $w: ${state:-no result} (wanted $want)"
 		[[ $state == "$want" ]] || failed=1
 	}
-	dispatch() { # WORKFLOW KEY=VALUE...
+	dispatch() {
 		local inputs=${2:-'{}'}
 		api -o /dev/null -X POST -d "{\"ref\":\"main\",\"inputs\":$inputs}" "$url/api/v1/repos/zradmin/main/actions/workflows/$1.yml/dispatches"
 	}

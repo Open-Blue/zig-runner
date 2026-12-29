@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# The casts and assertions that skip Zig's checks may go down, never up, without a new baseline.
-#
-#   unsafe-ratchet.sh [--update | --staged]    --staged reads git's index, as the pre-commit hook does
+# unsafe-ratchet.sh [--update | --staged]: the casts and assertions that skip Zig's checks may go down, never up, without a new baseline.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
@@ -11,7 +9,7 @@ constructs=('@bitCast' '@ptrCast' '@alignCast' '@intCast' '@ptrFromInt' 'catch u
 staged=false
 [[ ${1:-} != --staged ]] || staged=true
 
-code() { # the lines that are not comments, from the files or git's index
+code() {
 	if $staged; then
 		git grep --cached -h -v -E '^[[:space:]]*//' -- 'runner/src/*.zig' 'runner/src/**/*.zig' || true
 	else

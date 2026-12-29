@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
 # The names of the tests that a change adds or edits, one a line.
-#
-#   changed-tests.sh BASE          the tests changed between the commit BASE and HEAD
-#   changed-tests.sh BASE native   of those, the native backend's: what the pass as root runs
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
@@ -32,7 +29,6 @@ git diff -U0 -M --diff-filter=AMR "$base" HEAD -- 'runner/src/*.zig' |
 				sub(/" *\{.*$/, "", name)
 				start = NR
 				inside = 1
-				# `test "x" { ... }` on one line ends there.
 				closing = ($0 ~ /\}[ \t]*$/)
 			}
 			inside && (closing || /^}/) {

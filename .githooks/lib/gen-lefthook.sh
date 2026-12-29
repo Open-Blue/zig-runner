@@ -1,21 +1,17 @@
 #!/usr/bin/env bash
 # Writes .githooks/lefthook.yml from .githooks/checks.sh.
-#
-#   gen-lefthook.sh            write it
-#   gen-lefthook.sh --check    fail if it is not what checks.sh says (pre-push runs this)
-#   gen-lefthook.sh --stdout   print it
 set -euo pipefail
 # shellcheck source=.githooks/lib/load.sh
 . "$(dirname "$0")/load.sh"
 out=$githooks/lefthook.yml
 
-yq() { # TEXT: as a YAML double-quoted string
+yq() {
 	local s=${1//\\/\\\\}
 	printf '"%s"' "${s//\"/\\\"}"
 }
 shq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
 
-job() { # HOOK I INDENT: check I as a job
+job() {
 	local hook=$1 i=$2 p=$3 tags
 	printf '%s- name: %s\n' "$p" "$(yq "${c_names[i]}")"
 	if [[ -n ${c_tags[i]} ]]; then

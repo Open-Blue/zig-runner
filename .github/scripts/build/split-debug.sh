@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Splits an unstripped build into a stripped binary and its compressed debug info.
-#
-#   split-debug.sh <unstripped> <binary> <debug>
+# split-debug.sh <unstripped> <binary> <debug>: splits an unstripped build into a stripped binary and its compressed debug info.
 set -euo pipefail
 full=${1:?usage: split-debug.sh UNSTRIPPED BINARY DEBUG}
 bin=${2:?usage: split-debug.sh UNSTRIPPED BINARY DEBUG}

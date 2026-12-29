@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
 # Runs real open-source repositories' own CI workflows on the runner (docs/COMPAT-SWEEP.md).
-#
-#   compat-sweep.sh --bin PATH [--out DIR] [--repos FILE] [--only NAME[,NAME]] [--keep]
 set -euo pipefail
 
 labels_ours=ubuntu-latest,ubuntu-26.04,ubuntu-24.04,ubuntu-22.04,linux,self-hosted,x64
 
-default_targets() { # docs/COMPAT-SWEEP.md's, at the commits it ran
+default_targets() {
 	cat <<'EOF'
 chalk https://github.com/chalk/chalk main.yml 96a79b9fd859b1d0b9e2d2a6ea53803262f22a7f
 itsdangerous https://github.com/pallets/itsdangerous tests.yaml 672971d66a2ef9f85151e53283113f33d642dabd
@@ -31,7 +29,7 @@ main() {
 		--repos) repos=$2 && shift 2 ;;
 		--only) only=$2 && shift 2 ;;
 		--keep) keep=1 && shift ;;
-		*) sed -n '2,/^set -e/p' "$0" | sed 's/^# \{0,1\}//' | head -n -1 && exit 2 ;;
+		*) echo "usage: compat-sweep.sh --bin PATH [--out DIR] [--repos FILE] [--only NAME[,NAME]] [--keep]" >&2 && exit 2 ;;
 		esac
 	done
 	[[ -x $bin ]] || { echo "compat-sweep: no runner at '$bin' (--bin)" >&2 && exit 2; }
@@ -106,14 +104,10 @@ echo "+cpu +memory +pids +io" >/sys/fs/cgroup/cgroup.subtree_control
 mkdir -p /sys/fs/cgroup/zr.slice
 nft add table ip filter
 nft add chain ip filter FORWARD '{ type filter hook forward priority 0; policy drop; }'
-# The host's binfmt handlers, as an installed runner sees them: a container's /proc has no
-# binfmt_misc mounted, and the runner answers setup-qemu from it (docs/docker-api.md, "QEMU's
-# binfmt handlers"). A privileged container is in the host's user namespace, so this is its table.
 grep -q ' /proc/sys/fs/binfmt_misc ' /proc/mounts || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
 mkdir -p /store/tmp /store/state /store/native
 export TMPDIR=/store/tmp
 export RUNNER_PREWARM="$SWEEP_PREWARM" RUNNER_COUNT="$SWEEP_RUNNERS"
-# A target is pushed under its own default branch, whatever it is called (4.x).
 export RUNNER_TRUSTED_REFS="*" RUNNER_TRUSTED_EVENTS="$SWEEP_EVENTS"
 export RUNNER_LABELS="$SWEEP_LABELS" RUNNER_NATIVE_DOCKER_API=true
 export RUNNER_PLATFORM=gitea RUNNER_GITEA_URL="$FORGE_URL" RUNNER_GITEA_FETCH_INTERVAL=1
@@ -170,7 +164,7 @@ IN
 	column -t -s $'\t' "$out/summary.tsv"
 }
 
-api() { # token-file curl-args...
+api() {
 	local t=$1
 	shift
 	curl -fsS -H "Authorization: token $(<"$t")" -H 'Content-Type: application/json' "$@"
@@ -178,7 +172,7 @@ api() { # token-file curl-args...
 
 pyj() { python3 -I -c "$1"; }
 
-progress_lines() { # runner.log
+progress_lines() {
 	grep -avc -e '^health:' -e 'path=/api/actions/runner\.v1\.RunnerService/' -e ': UpdateTask failed' "$1" 2>/dev/null || true
 }
 

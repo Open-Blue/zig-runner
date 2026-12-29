@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Runs a hook's checks with bash alone, where lefthook is not there.
-#
-#   bash-runner.sh HOOK [--tag TAG]... [--job NAME]...
+# bash-runner.sh HOOK [--tag TAG]... [--job NAME]...: runs a hook's checks with bash alone, where lefthook is not there.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=.githooks/lib/load.sh
@@ -28,7 +26,7 @@ if [[ -z ${ZR_CHANGED:-} ]]; then
 fi
 export ZR_CHANGED
 
-has_tag() { # A,B A,C: whether the lists share a tag
+has_tag() {
 	local t
 	for t in ${1//,/ }; do [[ ,$2, != *",$t,"* ]] || return 0; done
 	return 1
@@ -118,7 +116,7 @@ clear_live() {
 	printf '\033[%dA' "$shown" >&2
 	shown=0
 }
-draw() { # the checks running now, redrawn in place
+draw() {
 	local i t last
 	t=$(now)
 	clear_live

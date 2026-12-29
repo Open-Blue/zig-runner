@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # The far side of ZR_HOOKS_REMOTE: checks a commit that arrives as a git bundle on stdin.
-#
-#   remote-checks.sh DIR URL SHA LOCK PATH_FIRST CHANGED_B64 < bundle
 set -uo pipefail
 dir=$1 url=$2 sha=$3 lock=$4 path_first=$5 changed_b64=$6
 say() { printf '\033[2mpre-push (remote %s): %s\033[0m\n' "$(hostname)" "$*" >&2; }

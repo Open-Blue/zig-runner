@@ -1,10 +1,5 @@
 #!/usr/bin/env bash
 # Installs Ubuntu packages, from a mirror when the archive does not answer.
-#
-#   apt.sh install [apt-get options] PACKAGE[=VERSION]...    as root
-#   apt.sh mirror-prefix ARCH CODENAME    for a container build: the command that picks a mirror
-#   apt.sh mirror-suffix                  and the one that puts the sources back
-#   apt.sh probe ARCH CODENAME            one line on how the archive answers now
 set -euo pipefail
 
 apt_dir=${APT_DIR:-/etc/apt}
@@ -26,7 +21,7 @@ mirrors_for() {
 	esac
 }
 
-primary_probe() { # ARCH CODENAME: the archive's own index
+primary_probe() {
 	if [[ -n ${APT_PRIMARY_PROBE:-} ]]; then
 		echo "$APT_PRIMARY_PROBE"
 	elif [[ $1 == amd64 ]]; then
@@ -36,7 +31,7 @@ primary_probe() { # ARCH CODENAME: the archive's own index
 	fi
 }
 
-answers() { # URL: within seconds; what it said is in `probe_said`
+answers() {
 	if ! command -v curl >/dev/null; then
 		probe_said="$1: not probed (no curl), taken to answer"
 		return 0
@@ -53,7 +48,7 @@ answers() { # URL: within seconds; what it said is in `probe_said`
 	return "$rc"
 }
 
-rewrite_command() { # MIRROR DIR: the sed command that points the sources in DIR at it
+rewrite_command() {
 	printf '%s' "mkdir -p $backup && cp -a --parents $2/sources.list $2/sources.list.d $2/apt-mirrors.txt $backup 2>/dev/null; " \
 		"for f in $2/sources.list $2/sources.list.d/*.sources $2/sources.list.d/*.list $2/apt-mirrors.txt; do " \
 		"[ -f \"\$f\" ] && sed -i -E 's#$official#$1#g' \"\$f\"; done; true"
@@ -63,7 +58,7 @@ mirror_suffix() {
 	printf ' && %s' "cp -a $backup/${1:?apt dir}/. $1/ && rm -rf $backup"
 }
 
-mirror_prefix() { # ARCH CODENAME: prints the command; what it probed goes to stderr
+mirror_prefix() {
 	local arch=${1:?arch} codename=${2:?codename} mirror
 	if answers "$(primary_probe "$arch" "$codename")"; then
 		echo "apt.sh: $probe_said; the container keeps its own sources" >&2
@@ -81,7 +76,7 @@ mirror_prefix() { # ARCH CODENAME: prints the command; what it probed goes to st
 	echo "apt.sh: no fallback mirror answered either; the container keeps its own sources" >&2
 }
 
-probe_primary() { # ARCH CODENAME: never fails
+probe_primary() {
 	answers "$(primary_probe "${1:?arch}" "${2:?codename}")" || true
 	echo "$probe_said"
 }
@@ -98,7 +93,7 @@ apt_install() {
 	}
 	arch=$(dpkg --print-architecture)
 
-	attempt() { # each step has a time limit
+	attempt() {
 		local opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
 		timeout 300 apt-get update -q --error-on=any "${opts[@]}" &&
 			DEBIAN_FRONTEND=noninteractive timeout 600 apt-get install -y -q "${flags[@]}" "${opts[@]}" "$@"

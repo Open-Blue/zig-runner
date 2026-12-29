@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
 # Runs one of .githooks/checks.sh's checks.
-#
-#   check.sh HOOK NAME           for example: check.sh pre-push shfmt
-#   check.sh --skip HOOK NAME    succeeds when this change does not need the check
 set -uo pipefail
 # shellcheck source=.githooks/lib/load.sh
 . "$(dirname "$0")/load.sh"

@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# The regular expressions against .NET's, which GitHub's problem matchers use.
-#
-#   regex-diff.sh [random patterns] [seed]     defaults: 2000, 1
+# regex-diff.sh [random patterns] [seed]: the regular expressions against .NET's, which GitHub's problem matchers use.
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 

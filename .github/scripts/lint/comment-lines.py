@@ -3,7 +3,7 @@
 
     comment-lines.py [--fix] [FILE...]    --fix removes them; no FILE means every tracked one
 
-A shell script may start with a header: what it does and how it is called, in at most 12 lines.
+A shell script may start with a header: what it does, in one line.
 """
 import os
 import re
@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 PARSERS = runpy.run_path(os.path.join(os.path.dirname(__file__), "../ci/comment-only.py"))
-HEADER_LINES = 12
+HEADER_LINES = 1
 COMMENT = re.compile(r"\s*#")
 TRACKED = ["*.yml", "*.yaml", "*.sh", ".githooks/pre-commit", ".githooks/pre-push", ":!runner/vendor", ":!runner/tools/dockerfile_oracle"]
 DIRECTIVE = re.compile(r"\s*#\s*(shellcheck|zizmor:|yaml-language-server:)")
@@ -74,9 +74,11 @@ def main(args):
     for path in files:
         with open(path) as f:
             lines = f.readlines()
-        if not is_yaml(path) and header(lines)[1] > HEADER_LINES:
+        first, count = header(lines)
+        said = sum(not DIRECTIVE.match(line) for line in lines[first : first + count])
+        if not is_yaml(path) and said > HEADER_LINES:
             long += 1
-            print(f"{path}: its header is {header(lines)[1]} lines, over {HEADER_LINES}: say less, or say it in docs/")
+            print(f"{path}: its header is {said} lines, over {HEADER_LINES}: say less, or say it in docs/")
         found = comments(path, lines)
         total += len(found)
         if found and fix:

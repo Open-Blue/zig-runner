@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
 # The network library's HTTP client in several builds, against one local server (docs/BENCHMARKS.md).
-#
-#   tools/netbench.sh ROUNDS RUNS VARIANT...    a VARIANT is NAME=SETTINGS for cargo; the first is the baseline
-#   tools/netbench.sh 5 8 s= o3=CARGO_PROFILE_RELEASE_OPT_LEVEL=3
 set -euo pipefail
 rounds=${1:?usage: netbench.sh ROUNDS RUNS VARIANT...}
 runs=${2:?usage: netbench.sh ROUNDS RUNS VARIANT...}

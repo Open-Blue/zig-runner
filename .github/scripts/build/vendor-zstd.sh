@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
 # The vendored libzstd (runner/vendor/zstd), pinned here by version and SHA-256.
-#
-#   vendor-zstd.sh           replaces runner/vendor/zstd with the pinned release's files
-#   vendor-zstd.sh --check   fails when the vendored files differ from it (CI's "Workflows" job)
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 

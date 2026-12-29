@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # The network library (runner/rust/zr-net) as a static archive for one architecture.
-#
-#   build-zr-net.sh x86_64|aarch64 OUT.a [musl|gnu|tsan [DEPS]]    DEPS: a make file of what it read
 set -euo pipefail
 arch=${1:?usage: build-zr-net.sh ARCH OUT.a}
 out=${2:?usage: build-zr-net.sh ARCH OUT.a}
@@ -52,7 +50,7 @@ if [[ -n ${RUNNER_TEMP:-} && -z ${CARGO_HOME:-} ]] &&
 	! awk -v p="$HOME/.cargo/registry" '$5 == p { found = 1 } END { exit !found }' /proc/self/mountinfo 2>/dev/null; then
 	export CARGO_HOME=$RUNNER_TEMP/cargo-home
 fi
-cargo_release() { # offline first, when every crate is already here
+cargo_release() {
 	local cache=${CARGO_HOME:-$HOME/.cargo}/registry/cache log
 	if compgen -G "$cache/*/*.crate" >/dev/null; then
 		log=$(mktemp)

@@ -1,11 +1,5 @@
 # shellcheck shell=bash
 # Runs pre-push's checks on another host over ssh (CONTRIBUTING.md, "Git hooks").
-#
-#   ZR_HOOKS_REMOTE=user@host    where the checks run
-#   ZR_HOOKS_REMOTE_SSH=CMD      the ssh command (ssh)
-#   ZR_HOOKS_REMOTE_DIR=DIR      the host's clone of the project (zig-runner-hooks)
-#   ZR_HOOKS_REMOTE_LOCK=FILE    a lock shared with the host's other heavy work
-#   ZR_HOOKS_REMOTE_PATH=DIRS    put first on the host's PATH
 
 remote_quote() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
 

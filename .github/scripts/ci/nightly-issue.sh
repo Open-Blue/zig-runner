@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # Reports a scheduled workflow's failure as an issue.
-#
-#   NEEDS='toJSON(needs)' RUN_URL=URL GH_TOKEN=TOKEN [ISSUE_TITLE=TITLE] nightly-issue.sh
 set -euo pipefail
 title=${ISSUE_TITLE:-The nightly analysis run does not pass}
 

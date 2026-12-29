@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# The YAML reader against go.yaml.in/yaml/v3.
-#
-#   yaml-diff.sh [random files of each kind] [seed]     defaults: 2000, 1
+# yaml-diff.sh [random files of each kind] [seed]: the YAML reader against go.yaml.in/yaml/v3.
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 

@@ -1,14 +1,5 @@
 #!/usr/bin/env bash
 # The end-to-end suite: real workflows from GitHub through the real runner (docs/CI.md, "End to end").
-#
-#   e2e.sh check LABEL [BACKEND]    the suite, on the runners already serving LABEL
-#   e2e.sh build BIN [tsan]         the runner; tsan: under ThreadSanitizer
-#   e2e.sh rootfs BIN               the native backend's rootfs, in the cache's or made
-#   e2e.sh rootfs-key               the rootfs's cache key
-#   e2e.sh start BIN BACKEND LABEL  a pool of the runner, in the background
-#   e2e.sh stop                     stops it with SIGTERM; fails if that takes over 60 s
-#   e2e.sh races BACKEND            fails on a ThreadSanitizer report in the pass's logs
-#   e2e.sh logs                     the runners' logs, for a failed job
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
@@ -24,7 +15,16 @@ rootfs=/var/lib/zig-runner-e2e/rootfs
 rootfs_container=zig-runner-e2e-rootfs
 
 usage() {
-	sed -n 's/^#   \(e2e\.sh .*\)/\1/p' "$0" >&2
+	cat >&2 <<-'USAGE'
+		e2e.sh check LABEL [BACKEND]    the suite, on the runners already serving LABEL
+		e2e.sh build BIN [tsan]         the runner; tsan: under ThreadSanitizer
+		e2e.sh rootfs BIN               the native backend's rootfs, in the cache's or made
+		e2e.sh rootfs-key               the rootfs's cache key
+		e2e.sh start BIN BACKEND LABEL  a pool of the runner, in the background
+		e2e.sh stop                     stops it with SIGTERM; fails if that takes over 60 s
+		e2e.sh races BACKEND            fails on a ThreadSanitizer report in the pass's logs
+		e2e.sh logs                     the runners' logs, for a failed job
+	USAGE
 	exit 2
 }
 
@@ -49,7 +49,7 @@ build() {
 	fi
 }
 
-make_rootfs() { # BIN: the provisioned image as a directory, from E2E_ROOTFS_CACHE when it holds it
+make_rootfs() {
 	local bin image prefix script conf cache=${E2E_ROOTFS_CACHE:-} recipe
 	mkdir -p "$out"
 	echo $$ >"$out/rootfs.pid"
@@ -123,7 +123,7 @@ rootfs_status() {
 	echo "container $state; fetched: ${fetched:-nothing yet}; running: ${procs:-no apt or dpkg}; archive now: $(.github/scripts/setup/apt.sh probe "$(dpkg --print-architecture)" noble)"
 }
 
-wait_rootfs() { # until `e2e.sh rootfs` has left $rootfs.ok, or $rootfs.failed, at most $timeout s
+wait_rootfs() {
 	local start=$SECONDS deadline=$((SECONDS + timeout)) pid="" waited=0 next=60 status="none taken yet" said=0
 	while ((SECONDS < deadline)); do
 		if ((! said)) && grep -aqE '^(rootfs: (apt held|from the cache)|apt.sh: )' "$out/rootfs.log" 2>/dev/null; then
@@ -192,7 +192,7 @@ stop() {
 	return 1
 }
 
-stuck_runner() { # PID: what a runner that ignored SIGTERM is doing
+stuck_runner() {
 	local pid=${1:?} runner t f
 	local backend=${backend:-$(cat "$out/runner.backend" 2>/dev/null || true)}
 	echo "::group::${2:-why the runner did not stop}"
@@ -225,7 +225,7 @@ stuck_runner() { # PID: what a runner that ignored SIGTERM is doing
 	echo "::endgroup::"
 }
 
-races() { # BACKEND: fails on a ThreadSanitizer report in the pass's logs
+races() {
 	local backend=${1:?} f n total=0 stop
 	stop="races-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 	echo "::stop-commands::$stop"
@@ -255,14 +255,14 @@ fail() {
 	failures=$((failures + 1))
 }
 
-dispatch() { # WORKFLOW KEY=VALUE...
+dispatch() {
 	local wf=$1 kv args=()
 	shift
 	for kv; do args+=(-f "inputs[${kv%%=*}]=${kv#*=}"); done
 	api -X POST "repos/$repo/actions/workflows/$wf/dispatches" -f ref="$ref" "${args[@]}" >/dev/null
 }
 
-find_run() { # WORKFLOW TITLE: the run's ID, once it is listed
+find_run() {
 	local id err='' tries ef
 	ef=$(mktemp)
 	for tries in $(seq 60); do
@@ -322,7 +322,7 @@ wait_run() {
 }
 
 jobs_of() { api "repos/$repo/actions/runs/$1/attempts/${2:-1}/jobs?per_page=50"; }
-jobs_settled() { # ID [ATTEMPT]: the run's jobs once each has a conclusion
+jobs_settled() {
 	local jobs="" raw="" ghosts
 	for _ in $(seq 20); do
 		raw=$(jobs_of "$@" 2>/dev/null) || raw=""
@@ -340,13 +340,13 @@ jobs_settled() { # ID [ATTEMPT]: the run's jobs once each has a conclusion
 	printf '%s\n' "$jobs"
 }
 
-distinct_jobs() { # reads a list of jobs
+distinct_jobs() {
 	jq -c '.jobs |= (. as $all | map(. as $j | select(
 		((.runner_name // "") != "" or .conclusion != null) or
 		([$all[] | select(.name == $j.name and ((.runner_name // "") != "" or .conclusion != null))] | length) == 0)))'
 }
 
-run_conclusion() { # ID: the run's conclusion, re-read while it is still null
+run_conclusion() {
 	local c=""
 	for _ in $(seq 20); do
 		c=$(api "repos/$repo/actions/runs/$1" --jq '.conclusion // empty' 2>/dev/null) || c=""
@@ -357,7 +357,7 @@ run_conclusion() { # ID: the run's conclusion, re-read while it is still null
 	echo "$c"
 }
 
-uploads_failed() { # JOB_ID: what the runner under test says of the job's log uploads that failed
+uploads_failed() {
 	grep -hF -- "kind=upload_failed job=$1 " "$out/runner-$backend.log" 2>/dev/null |
 		sed -E 's/^error: kind=upload_failed job=[0-9]+ //' | tr '\n' ';' || true
 }
@@ -380,7 +380,7 @@ job_log() {
 	echo "(no log: ${why:-empty}${said:+; the runner: $said})"
 }
 
-record() { # WORKFLOW ATTEMPT JOBS_JSON: a row of timings.tsv for each job, with its log in $out/logs
+record() {
 	local wf=$1 attempt=$2 jobs=$3 id name conclusion queue run on
 	while IFS=$'\t' read -r id name conclusion queue run; do
 		job_log "$id" "$conclusion" >"$out/logs/$backend-$wf-$name-$attempt.log"
@@ -393,7 +393,7 @@ record() { # WORKFLOW ATTEMPT JOBS_JSON: a row of timings.tsv for each job, with
 		secs(.started_at; .completed_at)] | @tsv' <<<"$jobs")
 }
 
-rerun_cache() { # ATTEMPT: reruns the `cache` job of the e2e run, as that attempt, and records it
+rerun_cache() {
 	local job
 	job=$(jobs_of "$main" $(($1 - 1)) | jq -r '[.jobs[] | select(.name == "cache")] | max_by(.id) | .id')
 	if [[ -z $job ]] || ! api -X POST "repos/$repo/actions/jobs/$job/rerun" >/dev/null; then
@@ -404,32 +404,32 @@ rerun_cache() { # ATTEMPT: reruns the `cache` job of the e2e run, as that attemp
 	record e2e "$1" "$(jobs_settled "$main" "$1" | jq '{jobs: [[.jobs[] | select(.name == "cache")] | max_by(.id)]}')"
 }
 
-check_attempt() { # ATTEMPT: that attempt of `cache` succeeded
+check_attempt() {
 	local state
 	state=$(awk -F'\t' -v b="$backend" -v a="$1" '$1 == b && $3 == "cache" && $4 == a { print $5 }' "$out/timings.tsv")
 	[[ $state == success ]] || fail "e2e/cache, attempt $1: ${state:-missing}, not success"
 }
 
-check_replay() { # ATTEMPT: that attempt of `cache` succeeded with its steps replayed
+check_replay() {
 	local log=$out/logs/$backend-e2e-cache-$1.log
 	check_attempt "$1"
 	expect "$log" "Reused from" "e2e/cache, attempt $1"
 	echo "rerun (attempt $1): $(grep -cF 'Reused from' "$log" || true) steps replayed"
 }
 
-stuck_run() { # ID: where a run that did not finish is, per job: its status, and the step it is in
+stuck_run() {
 	jobs_of "$1" 2>/dev/null | jq -r '.jobs[]? | "  \(.name): \(.status) \(.conclusion // "")" +
 		(([.steps[]? | select(.status == "in_progress") | .name] | join(", ")) as $s | if $s == "" then "" else " (in step: \($s))" end)' >&2 || true
 }
 
-cancel_runs() { # The suite's runs, cancelled if still going, when it ends early
+cancel_runs() {
 	local r
 	for r in ${main:-} ${cancel:-}; do
 		api -X POST "repos/$repo/actions/runs/$r/cancel" >/dev/null 2>&1 || true
 	done
 }
 
-expect() { # FILE TEXT [WHAT]: the log has the line
+expect() {
 	grep -qF -- "$2" "$1" && return 0
 	if [[ $(head -c 8 "$1") == "(no log:" ]]; then
 		fail "${3:-$(basename "$1" .log)}: no \"$2\", for the log is missing: $(<"$1")"
@@ -548,7 +548,7 @@ check() {
 	echo "e2e ($backend): every check passed"
 }
 
-logs() { # with workflow commands off and tokens cut out
+logs() {
 	local f stop
 	for f in "$out"/rootfs.log "$out"/runner-*.log; do
 		[[ -e $f ]] || continue

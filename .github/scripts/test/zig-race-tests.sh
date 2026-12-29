@@ -10,7 +10,7 @@ race_filters=(
 	'docker api:'
 )
 
-race_build() { # SCRATCH [FLAG...]: the runner, and the race tests as `race_test`
+race_build() {
 	local scratch=$1 f
 	shift
 	git describe --tags --always --dirty --abbrev=8 >"$scratch/version"

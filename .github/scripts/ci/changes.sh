@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Whether a change touches anything but docs and comments (docs/CI.md, "Docs-only changes").
-#
-#   changes.sh BASE [HEAD]    prints code=true or code=false; an empty BASE (a push) is code
+# changes.sh BASE [HEAD]: whether a change touches anything but docs and comments (docs/CI.md, "Docs-only changes").
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 

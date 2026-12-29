@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # A test's time limit is at least 30 s, or its line says why not after `// clock-bound:`.
-#
-#   test-clocks.sh
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 root=${TEST_CLOCKS_ROOT:-runner/src}
@@ -20,7 +18,6 @@ found=$(find "$root" -name '*.zig' -type f -print0 | sort -z | xargs -0 awk -v l
 			number = hit
 			sub(/.*<=? /, "", number)
 			gsub(/[^0-9]/, "", number)
-			# "300 * std.time.ms_per_s": seconds and minutes, not milliseconds.
 			if (after ~ /^ \* std\.time\.ms_per_s/) number *= 1000
 			if (after ~ /^ \* std\.time\.ms_per_min/) number *= 60000
 			if (number + 0 < least) printf "%s:%d: %s\n", FILENAME, FNR, $0

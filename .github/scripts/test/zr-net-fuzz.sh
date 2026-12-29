@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
 # The network library's libFuzzer targets.
-#
-#   zr-net-fuzz.sh build
-#   zr-net-fuzz.sh run SECONDS      each target
 set -euo pipefail
 
 version=0.13.2

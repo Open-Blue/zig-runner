@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# The native Dockerfile builder against BuildKit: files and image config.
-#
-#   dockerfile-diff.sh [name filter]    needs Docker, Python 3 and (for the second half) sudo
+# dockerfile-diff.sh [name filter]: the native Dockerfile builder against BuildKit: files and image config.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 

@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
 # Lints the runner's Zig with ZLint (docs/CI.md, "ZLint's rules").
-#
-#   zlint.sh
-#   zlint.sh suppressed-errors [--update]    `catch {}` and `catch unreachable` against the baseline
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 

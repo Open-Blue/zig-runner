@@ -1,11 +1,5 @@
 #!/usr/bin/env bash
 # What a new user does on a new machine: build, test, check and run a job. Use a machine that is safe to lose.
-#
-#   sudo .github/scripts/test/fresh-install.sh
-#   FRESH_INSTALL_SKIP_TESTS=1       not the native tests
-#   FRESH_INSTALL_LIFT_APPARMOR=1    allow sandboxes for the run; never in a container
-#   FRESH_INSTALL_REGISTER=1         also register with GitHub (GH_SCOPE and GH_TOKEN); never on a public repository
-#   FRESH_INSTALL_WORK, FRESH_INSTALL_STORE    its directories; the store's must be root's
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -30,7 +24,7 @@ if [[ ${SUDO_UID:-0} =~ ^[0-9]+$ && ${SUDO_UID:-0} != 0 && $(stat -c %u "$root")
 	export HOME
 fi
 
-as_owner() { # CMD...: as the user who ran sudo
+as_owner() {
 	if [[ -z $owner_uid ]]; then
 		"$@"
 		return
@@ -41,7 +35,7 @@ as_owner() { # CMD...: as the user who ran sudo
 
 lifted_apparmor=0
 restrict=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
-finish() { # puts the AppArmor setting and the checkout's owner back
+finish() {
 	if ((lifted_apparmor)); then
 		echo 1 >"$restrict" || true
 	fi
@@ -51,7 +45,7 @@ finish() { # puts the AppArmor setting and the checkout's owner back
 }
 trap finish EXIT
 
-stage() { # NAME CMD...: runs CMD with its output in $log/NAME.log, echoing the tail on failure
+stage() {
 	local name=$1 start=$SECONDS
 	shift
 	echo "== $name"
@@ -103,7 +97,7 @@ do_tests() {
 	return $rc
 }
 
-do_check() { # `--check` with no credentials leaves the machine as it was
+do_check() {
 	local fwd_before existed=0 dir free_mb cap_mb rc=0
 	fwd_before=$(cat /proc/sys/net/ipv4/ip_forward)
 	[[ -e $store ]] && existed=1
@@ -135,7 +129,7 @@ do_check() { # `--check` with no credentials leaves the machine as it was
 	fi
 }
 
-write_job() { # two script steps, as GitHub would send them
+write_job() {
 	cat >"$work/job.json" <<'JSON'
 {"plan":{"planId":"fresh-install"},"jobId":"fresh-install",
  "contextData":{"github":{"t":2,"d":[{"k":"repository","v":"fresh/install"},{"k":"sha","v":"0123456789012345678901234567890123456789"},{"k":"ref","v":"refs/heads/main"},{"k":"ref_name","v":"main"},{"k":"event_name","v":"push"},{"k":"workflow_ref","v":"fresh/install/.github/workflows/fresh.yml@refs/heads/main"}]}},

@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Runs a command and logs its memory peak.
-#
-#   memory-peak.sh PHASE -- COMMAND...
+# memory-peak.sh PHASE -- COMMAND...: runs a command and logs its memory peak.
 set -uo pipefail
 
 phase=${1:?usage: memory-peak.sh PHASE -- COMMAND...}

@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Repeats the concurrency tests under CPU and memory load.
-#
-#   zig-stress.sh ROUNDS OUT
+# zig-stress.sh ROUNDS OUT: repeats the concurrency tests under CPU and memory load.
 set -euo pipefail
 rounds=${1:?usage: zig-stress.sh ROUNDS OUT}
 out=${2:?usage: zig-stress.sh ROUNDS OUT}
