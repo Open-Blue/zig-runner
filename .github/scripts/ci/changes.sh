@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Whether a change touches anything but docs and comments: CI's "Changes" jobs (ci.yml,
+# Whether a change touches anything but docs and comments: CI's "Changes" jobs (test.yml, e2e.yml,
 # release.yml), whose output `code` the heavy jobs read (docs/CI.md, "Docs-only changes"),
 # and the pre-push hook.
 #
-#   changes.sh BASE [HEAD]    the files changed between the two commits
+#   changes.sh BASE [HEAD]    the files changed between the two commits; an empty BASE (a push) is code
 #
 # Prints `code=true` or `code=false`, and appends it to $GITHUB_OUTPUT when that is set.
 #
@@ -23,7 +23,8 @@ result() {
 	exit 0
 }
 
-base=${1:?usage: changes.sh BASE [HEAD]} head=${2:-HEAD}
+base=${1?usage: changes.sh BASE [HEAD]} head=${2:-HEAD}
+[[ -n $base ]] || result true
 if ! { git cat-file -e "$base^{commit}" 2>/dev/null ||
 	git fetch -q --depth=1 --no-tags origin "$base"; }; then
 	echo "::warning title=changes::could not fetch $base: running everything"

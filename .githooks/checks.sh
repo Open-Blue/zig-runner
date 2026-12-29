@@ -154,11 +154,11 @@ check pre-commit "shfmt (formats)" tags=fast,shell when="$shell_code" \
 
 # Quick checks that pre-push also runs, here too so a commit does not wait for the push to fail:
 # each well under a second.
-check pre-commit "unsafe constructs ratchet" tags=fast,zig when='^runner/src/.*\.zig$|^\.github/scripts/unsafe-ratchet\.' \
+check pre-commit "unsafe constructs ratchet" tags=fast,zig when='^runner/src/.*\.zig$|^\.github/scripts/lint/unsafe-ratchet\.' \
 	run='.github/scripts/lint/unsafe-ratchet.sh --staged' \
 	hint='more unsafe casts than the baseline in what is staged: .github/scripts/lint/unsafe-ratchet.sh --staged shows which'
 
-check pre-commit "ZLint" tags=lint,zig,linux when='^runner/.*\.zig$|^runner/zlint\.json$|^\.github/scripts/zlint' \
+check pre-commit "ZLint" tags=lint,zig,linux when='^runner/.*\.zig$|^runner/zlint\.json$|^\.github/scripts/lint/zlint' \
 	run='cd runner && ../.github/scripts/lint/zlint.sh && ../.github/scripts/lint/zlint.sh suppressed-errors' \
 	hint='a new catch {} or catch unreachable, or another finding: ../.github/scripts/lint/zlint.sh shows it (it reads the working tree)'
 

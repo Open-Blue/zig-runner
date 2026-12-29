@@ -9,7 +9,7 @@
 #   tools/hotbench.sh ROUNDS RUNS VARIANT... [-- hotbench's arguments after <rounds>]
 #   tools/hotbench.sh 11 10 baseline= native=-Dcpu=native -- --zst L.tar.zst --gz L.tar.gz
 #
-# The workflows ci.yml and release.yml are always given. ZIG picks the compiler (default: zig).
+# The workflows test.yml and release.yml are always given. ZIG picks the compiler (default: zig).
 set -euo pipefail
 rounds=${1:?usage: hotbench.sh ROUNDS RUNS VARIANT... [-- ARGS]}
 runs=${2:?usage: hotbench.sh ROUNDS RUNS VARIANT... [-- ARGS]}
@@ -36,7 +36,7 @@ done
 for ((run = 0; run < runs; run++)); do
 	for ((k = 0; k < ${#names[@]}; k++)); do
 		name=${names[(run + k) % ${#names[@]}]}
-		"$scratch/$name/bin/hotbench" "$rounds" "$@" ../.github/workflows/ci.yml ../.github/workflows/release.yml |
+		"$scratch/$name/bin/hotbench" "$rounds" "$@" ../.github/workflows/test.yml ../.github/workflows/release.yml |
 			grep -v '^#' | sed "s/^/$name\t/" >>"$scratch/rounds.tsv"
 	done
 done

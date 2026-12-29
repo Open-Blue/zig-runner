@@ -1,0 +1,132 @@
+name: lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+
+permissions: {}
+
+concurrency:
+  group: lint-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  workflows:
+    name: Workflows
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read # to check out the workflows and the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: ZLint
+        run: .github/scripts/lint/zlint.sh
+
+      - name: ZLint (suppressed-errors)
+        run: .github/scripts/lint/zlint.sh suppressed-errors
+
+      - name: Go caches' key
+        id: go_cache
+        env:
+          PREFIX: go-${{ runner.os }}-${{ runner.arch }}
+          INPUTS: ${{ hashFiles('.github/scripts/lint/go-lint.sh', '.github/scripts/lint/actionlint.sh', 'runner/tools/*/go.mod', 'runner/tools/*/go.sum', '.github/workflows/lint.yml') }}
+        run: |
+          {
+            echo "prefix=$PREFIX-$(go env GOVERSION)-"
+            echo "key=$PREFIX-$(go env GOVERSION)-$INPUTS"
+            echo "build=$(go env GOCACHE)"
+            echo "mod=$(go env GOMODCACHE)"
+          } >>"$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push'
+        with:
+          path: |
+            ${{ steps.go_cache.outputs.build }}
+            ${{ steps.go_cache.outputs.mod }}
+          key: ${{ steps.go_cache.outputs.key }}
+          restore-keys: ${{ steps.go_cache.outputs.prefix }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name != 'push'
+        with:
+          path: |
+            ${{ steps.go_cache.outputs.build }}
+            ${{ steps.go_cache.outputs.mod }}
+          key: ${{ steps.go_cache.outputs.key }}
+          restore-keys: ${{ steps.go_cache.outputs.prefix }}
+
+      - name: go vet, staticcheck and the race detector
+        run: .github/scripts/lint/go-lint.sh
+
+      - name: actionlint
+        run: .github/scripts/lint/actionlint.sh
+
+      - name: Required check names
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/lint/check-names.sh
+
+      - name: shellcheck
+        run: .github/scripts/lint/shellcheck.sh
+
+      - name: shfmt
+        run: .github/scripts/lint/shfmt.sh
+
+      - name: hadolint
+        run: .github/scripts/lint/hadolint.sh
+
+      - name: Unsafe constructs ratchet
+        run: .github/scripts/lint/unsafe-ratchet.sh
+
+      - name: Install Zig
+        run: .github/scripts/setup/install-zig.sh
+      - name: Format check
+        working-directory: runner
+        run: zig fmt --check build.zig build.zig.zon src tools
+
+      - name: Private by default
+        run: .github/scripts/lint/needless-pub.sh
+
+      - name: One log format
+        run: .github/scripts/lint/log-format.sh
+
+      - name: The workflows' paths
+        run: .github/scripts/lint/workflow-paths.sh
+
+      - name: Which changes are comments alone
+        run: .github/scripts/ci/comment-only-test.py
+
+      - name: No comment lines in YAML
+        run: |
+          .github/scripts/lint/yaml-comments-test.py
+          .github/scripts/lint/yaml-comments.py
+
+      - name: Tests' time limits
+        run: .github/scripts/lint/test-clocks.sh
+
+      - name: changie's checksum
+        run: .github/scripts/setup/install-changie.sh
+
+      - name: changie's entries
+        run: .github/scripts/lint/changelog.sh
+
+      - name: ubuntu's pin
+        run: .github/scripts/ci/retry.sh 75 .github/scripts/lint/ubuntu-pin.sh
+
+      - name: vendored libzstd
+        run: .github/scripts/ci/retry.sh 75 .github/scripts/build/vendor-zstd.sh --check
+
+      - name: vendored zlib-ng
+        run: .github/scripts/ci/retry.sh 75 .github/scripts/build/vendor-zlib-ng.sh --check
+
+      - name: provisioned images' pin
+        run: .github/scripts/ci/retry.sh 75 .github/scripts/release/provisioned-pin.sh check
+
+      - name: zizmor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/ci/retry.sh 1 .github/scripts/lint/zizmor.sh --format github .github/workflows

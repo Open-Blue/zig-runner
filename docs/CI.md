@@ -5,7 +5,7 @@ What each workflow checks, and how the workflows are hardened. For making a chan
 
 ## Where jobs run
 
-Pushes to `main` run `ci` on the project's own runner, prod (the repository variable `PROD_RUNNER`
+Pushes to `main` run `test` on the project's own runner, prod (the repository variable `PROD_RUNNER`
 holds its `runs-on` labels as JSON; unset, a hosted runner stands in), so every merge exercises the
 runner itself. Prod is arm64 with 16 KiB pages and overlayfs, which hosted runners don't cover:
 check `main`'s CI after a merge. There the tests compile on prod itself.
@@ -35,7 +35,7 @@ its tests need, and Stress loads the whole machine it is on.
 | --- | --- | --- |
 | Tests (x86_64), Tests (arm64) | yes | `zig build test` in a native step, as on prod; the native backend's own tests skip there (a step cannot make sandboxes), and run in Root tests and the cold lane. Tests (arm64) runs on 16 KiB pages there, as prod. |
 | Release builds, Release builds (arm64), Binaries (check), Binaries (same as zig build) | yes | Zig cross-compiles, checksec and an artifact: nothing a native step lacks. |
-| Changes (`ci` and `release`) | yes | a git diff (`changes.sh`) that every other job waits for: on the pool it starts at once, where a hosted runner kept the whole run waiting for minutes. A fetch or diff that fails there runs everything, so the move can only cost time. |
+| Changes (`test`, `e2e` and `release`) | yes | a git diff (`changes.sh`) that every other job waits for: on the pool it starts at once, where a hosted runner kept the whole run waiting for minutes. A fetch or diff that fails there runs everything, so the move can only cost time. |
 | Database tests | yes | every test under ThreadSanitizer (the name is left from the Postgres mode it once tested, and the ruleset requires it). ThreadSanitizer needs the pool's hosts at `vm.mmap_rnd_bits=28` ([OPERATIONS.md](OPERATIONS.md), "The pre-prod pool"): with Ubuntu's 32 its runtime turns ASLR off with `personality`, which the step's seccomp filter refuses. |
 | Tests (x86_64, cold) | no | the merge queue's second Tests (x86_64), on purpose cold and hosted: a build that works only with a warm cache, or only on the pool, fails here, and the rootless native tests, the overlayfs pass and the full-disk test run on every merge. |
 | Tests (arm64, cold) | no | the same for Tests (arm64), on GitHub's arm64 runner: the rootless native tests, the image preflight and the 4 KiB page check, as before the pool. |
@@ -86,7 +86,7 @@ container), `.github/scripts/e2e/forge-live.sh`, and `e2e.sh check` against a ru
 
 A pull request or merge group whose every changed file is Markdown under `docs/`
 (`docs/**/*.md`), a top-level `*.md` (README.md, CONTRIBUTING.md...) or under `.changes/` skips
-the heavy jobs. The first job of `ci` and `release`, **Changes**
+the heavy jobs. The first job of `test`, `e2e` and `release`, **Changes**
 (`.github/scripts/ci/changes.sh`), diffs the change against its base (a pull request's base, a merge
 group's `base_sha`; a rename counts both paths) and says `code=false` for docs only. The heavy
 jobs (Tests, Database tests, Release builds, End to end, Live Gitea and Forgejo, Binaries and
@@ -105,7 +105,7 @@ Root tests are a matrix, and a matrix job skipped as a whole reports one check u
 name, so no required check names its parts. The four that the ruleset has, "Native tests as root
 (…)", are jobs of their own (`native-root-gate-*`) that wait for the parts. Each is skipped, and takes
 no runner, when every part passed or none had to run, and otherwise runs and fails. How many parts
-there are is therefore `ci.yml`'s to change, with no change to the ruleset.
+there are is therefore `test.yml`'s to change, with no change to the ruleset.
 
 What reads these files still runs: Workflows (changie's entries in `.changes/`, `zig fmt`) and `security`'s
 Secrets (every file) are never skipped. A check that starts reading docs must run on a docs-only
@@ -119,7 +119,10 @@ holds no pull request.
 
 | Workflow | When | What |
 | --- | --- | --- |
-| `ci` | pull requests, merge queue, `main` | workflows, format, build, tests, release builds, end to end |
+| `lint` | pull requests, merge queue, `main` | formatting, linters, pins and the repository's own rules |
+| `test` | pull requests, merge queue, `main` | the tests, on both architectures, under ThreadSanitizer, and as root (merge queue) |
+| `e2e` | merge queue; `main` keeps its cache | the built runner against GitHub, Gitea and Forgejo |
+| `merge queue` | merge queue | cancels a group that can no longer merge |
 | `release` | version tags; pull requests and the merge queue (build only) | binaries, image, provenance |
 | `qa` | `main`, by hand on `main`; once `QA_POOL` is set | the commit's own release binaries on the QA machines, its tests there, and a verdict per commit (the QA ring) |
 | `store model` | changes to the store or its models, weekly | the store's models, with SPIN |
@@ -152,7 +155,7 @@ developer's machine.
 `install-zig.sh` is also at the top: `Open-Blue/runner-bench`'s end-to-end workflow checks out this
 repository and runs it there, for old versions as well as new ones.
 
-### ci
+### lint
 
 - **Workflows**: actionlint and [zizmor](https://docs.zizmor.sh), shellcheck and shfmt, hadolint,
   the image and vendored-C pins, the required check names (`check-names.sh`), the unsafe constructs
@@ -163,6 +166,9 @@ repository and runs it there, for old versions as well as new ones.
     that were read and meant. CodeQL and Semgrep read no Zig, so this is the runner's static
     analysis.
   - **Go tools**: `go vet`, staticcheck and the race detector over the comparison tools.
+
+### test
+
 - **Tests (x86_64)** and **Tests (arm64)**: format, build and tests, natively on each architecture
   as on prod; on x86_64 also the tests on overlayfs, in Docker ("Test, on overlayfs"), and GitHub's
   own expression test cases. On hosted runners CI calls the compiler directly
@@ -183,21 +189,24 @@ repository and runs it there, for old versions as well as new ones.
   from the parts' `time:` lines) go longest first to the lighter part, the rest alternate. A test a
   minute or more off its time there (or missing from it), its time scaled by how the listed tests
   ran on that machine so a slower runner names none for being slower, is a warning on the part
-  and in its summary, with the line to write (`ZIG_TEST_HEAVY_CHECK`); never a failure. In ci the
+  and in its summary, with the line to write (`ZIG_TEST_HEAVY_CHECK`); never a failure. In `test` the
   store stress test runs for 10 s, where analysis runs it for minutes.
 - **Database tests**: every test under ThreadSanitizer but the single-threaded
   exhaustive ones, which the Tests jobs run (`test_shards.zig`).
-- **Queue fail-fast**: in the merge queue only, on the pre-prod pool (not with the pool off), and
-  not a required check. It watches the merge group's commit (`queue-fail-fast.sh`), and at the
-  first required check, or part of Root tests, that fails it cancels every run of that commit still going. The queue does
-  not take an entry out at its first failure: the group holds the entries ahead of it, and GitHub
-  waits for those to decide which one broke it, while the failed group's other jobs held hosted
-  runners, a dozen of them, ahead of groups that could still merge. Cancelling is right either way:
-  if the entries ahead pass, this one is taken out; if one of them fails, this one is built again
-  without it, with new runs.
 
 The GitHub client's tests run over real connections to a local server
 (`src/testing/github_testserver.zig`), so how it handles redirects and tokens is tested, not described.
+
+### merge queue
+
+**Queue fail-fast** runs in the merge queue only, on the pre-prod pool (not with the pool off), and
+not a required check. It watches the merge group's commit (`queue-fail-fast.sh`), and at the
+first required check, or part of Root tests, that fails it cancels every run of that commit still going. The queue does
+not take an entry out at its first failure: the group holds the entries ahead of it, and GitHub
+waits for those to decide which one broke it, while the failed group's other jobs held hosted
+runners, a dozen of them, ahead of groups that could still merge. Cancelling is right either way:
+if the entries ahead pass, this one is taken out; if one of them fails, this one is built again
+without it, with new runs.
 
 ### End to end
 
@@ -271,7 +280,7 @@ after a deploy. Releasing ("Releasing", below) and updating a machine
 
 ### The QA ring
 
-`qa` (`.github/workflows/qa.yml`, ring 3 of #550) runs on every push to `main`, beside `ci`, on the
+`qa` (`.github/workflows/qa.yml`, ring 3 of #550) runs on every push to `main`, beside `test`, on the
 QA machines (`[self-hosted, qa, x86_64]` and `[self-hosted, qa, arm64]`), once the repository
 variable `QA_POOL` names the lane (`x86_64`, `arm64`, or both). Unset, it runs nothing.
 [docs/OPERATIONS.md](OPERATIONS.md), "The QA ring", has the machines and their setup; their runners
@@ -410,7 +419,7 @@ the workflow or its scripts runs it too, once marked ready (a draft gets none), 
 tests it adds or edits under Valgrind and in ThreadSanitizer, native
 (`.github/scripts/ci/changed-tests.sh`), Fuzz at 50K runs a target, one Stress job of 5 rounds, Store
 stress for 90 seconds a pass, Store crash, and ThreadSanitizer, end to end. None of these is a required check. What a pull request leaves to the night:
-every test under Valgrind, every native test under ThreadSanitizer (`ci`'s Database tests runs the
+every test under Valgrind, every native test under ThreadSanitizer (`test`'s Database tests runs the
 rest under it on every pull request), the full fuzz budgets, 100 stress rounds, ten-minute store stress passes,
 and every test with its sweeps in full (`ZIG_TEST_FULL=1`).
 

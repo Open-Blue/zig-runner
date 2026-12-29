@@ -1,0 +1,26 @@
+name: merge queue
+
+on:
+  merge_group:
+
+permissions: {}
+
+jobs:
+  queue-fail-fast:
+    name: Queue fail-fast
+    if: github.event_name == 'merge_group' && contains(vars.PREPROD_POOL, 'x86_64')
+    runs-on: ${{ fromJSON('["self-hosted","pre-prod","x86_64"]') }}
+    timeout-minutes: 90
+    permissions:
+      actions: write # to cancel the merge group's runs
+      checks: read # to read the merge group's checks
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Watch the required checks
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BASE_BRANCH: ${{ github.event.merge_group.base_ref }}
+          QUEUE_WATCH_ALSO: Root tests (
+        run: .github/scripts/ci/queue-fail-fast.sh
