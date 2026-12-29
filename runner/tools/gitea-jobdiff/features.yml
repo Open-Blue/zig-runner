@@ -1,7 +1,3 @@
-# Everything the conversion of a Gitea or Forgejo task reads that the e2e suite's workflows do not
-# use: a job container, services, defaults at both levels, matrix values of every type, step
-# conditions, continue-on-error and timeouts as expressions, `with`, the `uses` forms, and
-# expressions with quotes and braces around them.
 name: features
 on:
   workflow_dispatch:

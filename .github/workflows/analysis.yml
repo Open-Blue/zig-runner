@@ -1,6 +1,4 @@
 name: analysis
-
-
 on:
   schedule:
     - cron: "41 3 * * *" # Every day, 03:41 UTC
@@ -176,8 +174,6 @@ jobs:
           if [ -n "$BASE" ]; then
             .github/scripts/changed-tests.sh "$BASE" >"$RUNNER_TEMP/valgrind-tests"
           fi
-          # Every test only where there is no base to compare with: the night and a run by hand.
-          # A pull request runs the tests it adds or edits, whatever else it changes.
           if [ -z "$BASE" ]; then
             echo "mode=all" >>"$GITHUB_OUTPUT"
             echo "Valgrind: every test"
@@ -188,7 +184,6 @@ jobs:
             echo "mode=none" >>"$GITHUB_OUTPUT"
             echo "Valgrind: this change adds or edits no test: skipped"
           fi
-          # Test names are the author's text: a `::error::x` in one must not be read as a command.
           stop="tests-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
           echo "::stop-commands::$stop"
           cat "$RUNNER_TEMP/valgrind-tests"
@@ -198,7 +193,6 @@ jobs:
         if: steps.tests.outputs.mode != 'none'
         run: .github/scripts/install-zig.sh
 
-      # Ubuntu's own package, checked by apt against the archive's signed index.
       - name: Install Valgrind
         if: steps.tests.outputs.mode != 'none'
         run: |
@@ -266,7 +260,6 @@ jobs:
             echo "ThreadSanitizer: this change adds or edits no test: skipped"
           fi
           [ ! -s "$RUNNER_TEMP/tsan-tests-root" ] || echo "root=true" >>"$GITHUB_OUTPUT"
-          # Test names are the author's text: a `::error::x` in one must not be read as a command.
           stop="tests-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
           echo "::stop-commands::$stop"
           cat "$RUNNER_TEMP/tsan-tests"
@@ -383,8 +376,6 @@ jobs:
             echo "::$stop::"
             echo "::endgroup::"
           done
-          # The whole logs, tokens masked, as an artifact: the 300 lines above are the end of a run,
-          # and a leg whose jobs never started (11-19, Dagger) has its cause at the start.
           mkdir -p "$RUNNER_TEMP/e2e-logs"
           for f in "$RUNNER_TEMP"/e2e/rootfs.log "$RUNNER_TEMP"/e2e/runner-*.log; do
             [ -e "$f" ] || continue
@@ -473,7 +464,6 @@ jobs:
           ZIG_TEST_STORE_STRESS_SECONDS: ${{ github.event_name == 'pull_request' && '90' || '600' }}
           ZIG_TEST_STORE_STRESS_PROCS: "8"
         run: |
-          # Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; lift it on this throwaway VM.
           ../.github/scripts/allow-userns.sh
           ../.github/scripts/zig-test.sh
           ZIG_TEST_NATIVE_AS_ROOT=1 ../.github/scripts/zig-test.sh

@@ -4,7 +4,6 @@ headerPath: header.tpl.md
 changelogPath: docs/CHANGELOG.md
 versionExt: md
 versionFormat: '## {{.Version}} - {{.Time.Format "2006-01-02"}}'
-# An entry names the area of the runner it is about, and the notes are grouped by it, in this order.
 components:
     - Jobs and steps
     - Docker and services
@@ -15,20 +14,17 @@ components:
 componentFormat: '### {{.Component}}'
 kindFormat: '**{{.Kind}}**'
 changeFormat: '* {{.Body}}{{if .Custom.PR}} ([#{{.Custom.PR}}](https://github.com/Open-Blue/zig-runner/pull/{{.Custom.PR}})){{end}}'
-# Optional: the number is not known until the pull request is open. The release fills in the missing.
 custom:
     - key: PR
       label: Pull request number
       type: int
       minInt: 1
       optional: true
-# `changie merge` sets the version the runner builds.
 replacements:
     - path: runner/build.zig.zon
       find: '^    \.version = ".*",$'
       replace: '    .version = "{{.VersionNoPrefix}}",'
 footerFormat: "\n[Updating a machine](https://github.com/Open-Blue/zig-runner/blob/{{.Version}}/docs/OPERATIONS.md#updating) · [Every commit since {{.PreviousVersion}}](https://github.com/Open-Blue/zig-runner/compare/{{.PreviousVersion}}...{{.Version}})"
-# One or two plain sentences: the pull request has the rest (CONTRIBUTING.md, "Changelog").
 body:
     maxLength: 200
 kinds:
