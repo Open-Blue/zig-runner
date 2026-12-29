@@ -106,7 +106,7 @@ rootfs_key() {
 	inputs=$({
 		sed -n '/^make_rootfs() {/,/^}/p' .github/scripts/e2e/e2e.sh
 		cat runner/src/steps/ubuntu.zig runner/src/steps/set_up.zig .github/scripts/setup/apt.sh
-	} | sha256sum | cut -c1-32)
+	} | grep -vE '^[[:space:]]*(#|//|$)' | sha256sum | cut -c1-32)
 	echo "e2e-rootfs-v1-$(uname -s)-$(dpkg --print-architecture)-$inputs"
 }
 
