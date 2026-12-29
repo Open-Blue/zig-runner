@@ -1,0 +1,37 @@
+@base <https://github.com/Open-Blue/zig-runner/blob/main/> .
+@prefix zr: <docs/ontology/vocabulary.ttl#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+
+[] a sh:NodeShape ;
+    sh:targetClass zr:Decision ;
+    sh:closed true ;
+    sh:ignoredProperties ( <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ) ;
+    sh:property
+        [ sh:path dcterms:title ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path dcterms:date ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:date ] ,
+        [ sh:path zr:status ; sh:minCount 1 ; sh:maxCount 1 ;
+          sh:in ( "proposed" "accepted" "replaced" "dropped" ) ] ,
+        [ sh:path zr:governs ; sh:class zr:Component ] ,
+        [ sh:path dcterms:replaces ; sh:class zr:Decision ;
+          sh:node [ sh:property [ sh:path zr:status ; sh:hasValue "replaced" ] ] ;
+          sh:message "A decision that another one replaces has the status 'replaced'." ] ,
+        [ sh:path dcterms:source ] .
+
+[] a sh:NodeShape ;
+    sh:targetClass zr:Component ;
+    sh:property
+        [ sh:path rdfs:label ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rdfs:comment ; sh:minCount 1 ; sh:maxCount 1 ; sh:maxLength 160 ] ,
+        [ sh:path zr:implementedIn ; sh:minCount 1 ] ,
+        [ sh:path zr:handles ; sh:class zr:Concept ] ,
+        [ sh:path zr:uses ; sh:class zr:Component ] .
+
+[] a sh:NodeShape ;
+    sh:targetClass zr:Concept ;
+    sh:property
+        [ sh:path skos:prefLabel ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path skos:definition ; sh:minCount 1 ; sh:maxCount 1 ; sh:maxLength 200 ] .

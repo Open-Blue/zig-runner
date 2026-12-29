@@ -1,0 +1,224 @@
+@base <https://github.com/Open-Blue/zig-runner/blob/main/> .
+@prefix zr: <docs/ontology/vocabulary.ttl#> .
+@prefix : <docs/ontology/map.ttl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+
+:JobConcept a zr:Concept ;
+    skos:prefLabel "Job" ;
+    skos:definition "The unit a forge hands to a runner: steps that run one after another on one machine." .
+
+:StepConcept a zr:Concept ;
+    skos:prefLabel "Step" ;
+    skos:definition "One command or action of a job. Each runs in a sandbox of its own." .
+
+:LayerConcept a zr:Concept ;
+    skos:prefLabel "Layer" ;
+    skos:definition "The files one step changed, kept under a key made of everything the step could see." .
+
+:ReplayConcept a zr:Concept ;
+    skos:prefLabel "Replay" ;
+    skos:definition "Using a kept layer and log instead of running a step whose key has not changed." .
+
+:ImageConcept a zr:Concept ;
+    skos:prefLabel "Image" ;
+    skos:definition "The root filesystem a job, service or Docker action starts from." .
+
+:CacheVolumeConcept a zr:Concept ;
+    skos:prefLabel "Cache volume" ;
+    skos:definition "A directory kept between jobs, such as a package manager's downloads." .
+
+:TrustConcept a zr:Concept ;
+    skos:prefLabel "Trust scope" ;
+    skos:definition "Which jobs may share caches: a pull request's job never writes what a trusted job reads." .
+
+:PoolConcept a zr:Concept ;
+    skos:prefLabel "Pool" ;
+    skos:definition "The runners of one process. They share the machine's memory and the layer store." .
+
+:ActionConcept a zr:Concept ;
+    skos:prefLabel "Action" ;
+    skos:definition "A packaged step that a workflow names with `uses:`." .
+
+:ServiceConcept a zr:Concept ;
+    skos:prefLabel "Service" ;
+    skos:definition "A container that runs beside a job's steps, such as a database." .
+
+:ExpressionConcept a zr:Concept ;
+    skos:prefLabel "Expression" ;
+    skos:definition "The `${{ }}` text of a workflow, worked out while the job runs." .
+
+:SecretConcept a zr:Concept ;
+    skos:prefLabel "Secret" ;
+    skos:definition "A value that is masked wherever a job's log would show it." .
+
+:ForgeConcept a zr:Concept ;
+    skos:prefLabel "Forge" ;
+    skos:definition "The site that hands out jobs: GitHub, Gitea or Forgejo." .
+
+:Pool a zr:Component ;
+    rdfs:label "Pool" ;
+    rdfs:comment "Registers the runners, waits for jobs and starts each one." ;
+    zr:implementedIn <runner/src/loop.zig> ,
+        <runner/src/loop> ;
+    zr:handles :PoolConcept , :JobConcept ;
+    zr:uses :Admission , :GitHub , :Forgejo , :Steps , :NativeBackend .
+
+:Configuration a zr:Component ;
+    rdfs:label "Configuration" ;
+    rdfs:comment "Reads the settings, checks the machine and reports the version." ;
+    zr:implementedIn <runner/src/config.zig> ,
+        <runner/src/env_file.zig> ,
+        <runner/src/check.zig> ,
+        <runner/src/token_cmd.zig> .
+
+:Admission a zr:Component ;
+    rdfs:label "Admission" ;
+    rdfs:comment "Takes a job only while the machine has the memory for it, and in order of priority." ;
+    zr:implementedIn <runner/src/admission.zig> ,
+        <runner/src/priority.zig> ;
+    zr:handles :PoolConcept , :JobConcept ;
+    zr:uses :Cluster .
+
+:TrustRules a zr:Component ;
+    rdfs:label "Trust rules" ;
+    rdfs:comment "Decides which jobs a runner takes and which caches they see." ;
+    zr:implementedIn <runner/src/trust.zig> ;
+    zr:handles :TrustConcept .
+
+:GitHub a zr:Component ;
+    rdfs:label "GitHub client" ;
+    rdfs:comment "Speaks GitHub's runner protocol: registration, messages, live logs and results." ;
+    zr:implementedIn <runner/src/github> ,
+        <runner/src/job.zig> ,
+        <runner/src/context.zig> ,
+        <runner/src/live.zig> ;
+    zr:handles :ForgeConcept ;
+    zr:uses :Network .
+
+:Forgejo a zr:Component ;
+    rdfs:label "Gitea and Forgejo client" ;
+    rdfs:comment "Speaks their runner protocol and turns a task into a job like GitHub's." ;
+    zr:implementedIn <runner/src/gitea> ;
+    zr:handles :ForgeConcept ;
+    zr:uses :Network .
+
+:Steps a zr:Component ;
+    rdfs:label "Steps" ;
+    rdfs:comment "Runs a job's steps in order, whatever they are made of." ;
+    zr:implementedIn <runner/src/steps.zig> ,
+        <runner/src/steps> ,
+        <runner/src/commands.zig> ,
+        <runner/src/action.zig> ;
+    zr:handles :StepConcept , :ActionConcept ;
+    zr:uses :Expressions , :NativeBackend , :Logs .
+
+:Expressions a zr:Component ;
+    rdfs:label "Expressions" ;
+    rdfs:comment "Works out `${{ }}`, `if:` and `hashFiles()` as GitHub does." ;
+    zr:implementedIn <runner/src/expr.zig> ,
+        <runner/src/yaml.zig> ,
+        <runner/src/glob.zig> ;
+    zr:handles :ExpressionConcept .
+
+:Logs a zr:Component ;
+    rdfs:label "Logs" ;
+    rdfs:comment "Collects a job's log, masks its secrets and finds its annotations." ;
+    zr:implementedIn <runner/src/sink.zig> ,
+        <runner/src/redact.zig> ,
+        <runner/src/matcher.zig> ,
+        <runner/src/regex.zig> ;
+    zr:handles :SecretConcept .
+
+:NativeBackend a zr:Component ;
+    rdfs:label "Native backend" ;
+    rdfs:comment "Gives a job its sandboxes, layers, network and limits, with no container engine." ;
+    zr:implementedIn <runner/src/native/Backend.zig> ;
+    zr:handles :JobConcept , :StepConcept ;
+    zr:uses :Sandbox , :LayerStore , :JobNetwork , :Services , :Images , :DockerApi .
+
+:Sandbox a zr:Component ;
+    rdfs:label "Sandbox" ;
+    rdfs:comment "One step's namespaces, mounts, limits and system call filter." ;
+    zr:implementedIn <runner/src/native/sandbox.zig> ,
+        <runner/src/native/seccomp.zig> ,
+        <runner/src/native/cgroup.zig> ,
+        <runner/src/native/devices.zig> ;
+    zr:handles :StepConcept .
+
+:LayerStore a zr:Component ;
+    rdfs:label "Layer store" ;
+    rdfs:comment "Keeps the layers steps leave, replays them, and evicts what is old." ;
+    zr:implementedIn <runner/src/native/Store.zig> ,
+        <runner/src/native/layers.zig> ,
+        <runner/src/native/collector.zig> ,
+        <runner/src/native/evict.zig> ,
+        <runner/src/native/reaper.zig> ,
+        <runner/src/native/key_diff.zig> ;
+    zr:handles :LayerConcept , :ReplayConcept .
+
+:CacheVolumes a zr:Component ;
+    rdfs:label "Cache volumes" ;
+    rdfs:comment "Directories and tools that jobs keep between runs." ;
+    zr:implementedIn <runner/src/native/volumes.zig> ,
+        <runner/src/native/tool_trees.zig> ;
+    zr:handles :CacheVolumeConcept , :TrustConcept ;
+    zr:uses :TrustRules .
+
+:Images a zr:Component ;
+    rdfs:label "Images" ;
+    rdfs:comment "Pulls, unpacks and pushes images." ;
+    zr:implementedIn <runner/src/native/oci> ,
+        <runner/src/native/images.zig> ;
+    zr:handles :ImageConcept ;
+    zr:uses :Network , :LayerStore .
+
+:JobNetwork a zr:Component ;
+    rdfs:label "Job network" ;
+    rdfs:comment "A network for each job, its ports and its firewall rules." ;
+    zr:implementedIn <runner/src/native/net.zig> ,
+        <runner/src/native/nft.zig> ,
+        <runner/src/native/forward.zig> ,
+        <runner/src/native/rootless_net.zig> ;
+    zr:handles :JobConcept .
+
+:Services a zr:Component ;
+    rdfs:label "Services" ;
+    rdfs:comment "Starts a job's services and waits until they are healthy." ;
+    zr:implementedIn <runner/src/native/services.zig> ,
+        <runner/src/native/health.zig> ;
+    zr:handles :ServiceConcept ;
+    zr:uses :Sandbox , :Images , :JobNetwork .
+
+:DockerApi a zr:Component ;
+    rdfs:label "Docker API" ;
+    rdfs:comment "Answers `docker build`, `run`, `push`, Compose and buildx inside a job, with no daemon." ;
+    zr:implementedIn <runner/src/native/docker_api.zig> ,
+        <runner/src/native/buildkit.zig> ,
+        <runner/src/native/dockerfile.zig> ,
+        <runner/src/native/docker_containers.zig> ;
+    zr:handles :ImageConcept , :ServiceConcept ;
+    zr:uses :Sandbox , :Images , :LayerStore , :JobNetwork .
+
+:Network a zr:Component ;
+    rdfs:label "Network library" ;
+    rdfs:comment "HTTP, TLS and WebSockets, in Rust, behind a small C interface." ;
+    zr:implementedIn <runner/src/net_client.zig> ,
+        <runner/src/zr_net.zig> ,
+        <runner/rust/zr-net> .
+
+:Cluster a zr:Component ;
+    rdfs:label "Scaler and cluster" ;
+    rdfs:comment "Starts machines when jobs wait, and shares jobs between them." ;
+    zr:implementedIn <runner/src/scale.zig> ,
+        <runner/src/cluster.zig> ;
+    zr:handles :PoolConcept ;
+    zr:uses :GitHub .
+
+:Observability a zr:Component ;
+    rdfs:label "Metrics and log lines" ;
+    rdfs:comment "The runner's own log format, health line and Prometheus metrics." ;
+    zr:implementedIn <runner/src/metrics.zig> ,
+        <runner/src/logfmt.zig> ,
+        <runner/src/proc_stats.zig> ;
+    zr:handles :PoolConcept .

@@ -1,0 +1,38 @@
+@base <https://github.com/Open-Blue/zig-runner/blob/main/> .
+@prefix zr: <docs/ontology/vocabulary.ttl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+
+<docs/ontology/vocabulary.ttl> a owl:Ontology ;
+    dcterms:title "The words the map of zig-runner is written in" .
+
+zr:Concept a owl:Class ;
+    rdfs:subClassOf skos:Concept ;
+    rdfs:comment "A thing the runner deals with, such as a job or a layer." .
+
+zr:Component a owl:Class ;
+    rdfs:comment "A part of the runner that has code of its own." .
+
+zr:Decision a owl:Class ;
+    rdfs:comment "A choice that shaped the runner, with a record in docs/decisions/." .
+
+zr:handles a owl:ObjectProperty ;
+    rdfs:domain zr:Component ; rdfs:range zr:Concept ;
+    rdfs:comment "The component is where the concept's rules are." .
+
+zr:implementedIn a owl:ObjectProperty ;
+    rdfs:domain zr:Component ;
+    rdfs:comment "A file or folder with the component's code." .
+
+zr:uses a owl:ObjectProperty ;
+    rdfs:domain zr:Component ; rdfs:range zr:Component .
+
+zr:governs a owl:ObjectProperty ;
+    rdfs:domain zr:Decision ; rdfs:range zr:Component ;
+    rdfs:comment "Read the decision before changing the component." .
+
+zr:status a owl:DatatypeProperty ;
+    rdfs:domain zr:Decision ;
+    rdfs:comment "proposed, accepted, replaced or dropped." .
