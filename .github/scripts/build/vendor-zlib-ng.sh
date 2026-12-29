@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
 # The vendored zlib-ng (runner/vendor/zlib-ng), pinned here by tag and commit.
-#
-#   vendor-zlib-ng.sh           replaces runner/vendor/zlib-ng with the pinned release's files
-#   vendor-zlib-ng.sh --check   fails when the vendored files differ from it (CI's "Workflows" job)
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 

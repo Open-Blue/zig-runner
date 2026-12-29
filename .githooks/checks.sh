@@ -1,6 +1,5 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2016 # the commands run later, in check.sh, which expands them
-# The hooks' checks: what each runs, when, and what to do when it fails.
 
 runner_code='^runner/|^\.github/scripts/(test/zig-test\.sh|build/zig-modules\.sh|lint/zlint)'
 shell_code='\.sh$|^\.githooks/'

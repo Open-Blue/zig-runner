@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # The default image's pinned tools against the versions GitHub's own image lists.
-#
-#   image-tools.sh    exits 1 when a tool differs, with a line for each
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 readmes=${IMAGE_TOOLS_URL:-https://raw.githubusercontent.com/actions/runner-images/main/images/ubuntu}

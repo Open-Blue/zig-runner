@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# The tests under Valgrind.
-#
-#   zig-valgrind.sh [TEST_FILTER...]    ZIG_VALGRIND_LLVM=1: built by LLVM
+# zig-valgrind.sh [TEST_FILTER...]: the tests under Valgrind.
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 

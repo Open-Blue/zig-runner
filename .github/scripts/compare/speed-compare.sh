@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Whether jobs got slower: the same job on two builds of the runner, in turns.
-#
-#   speed-compare.sh BASE NEW [ROUNDS] [RUNS]    two runner binaries (e2e.sh build)
+# speed-compare.sh BASE NEW [ROUNDS] [RUNS]: whether jobs got slower: the same job on two builds of the runner, in turns.
 set -euo pipefail
 usage="usage: speed-compare.sh BASE NEW [ROUNDS] [RUNS]"
 declare -A bin=([base]=$(realpath "${1:?$usage}") [new]=$(realpath "${2:?$usage}"))

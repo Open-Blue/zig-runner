@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# How much a change grows the repository, by kind (CONTRIBUTING.md, "Keeping it small").
-#
-#   growth.sh BASE    what changed between the commit BASE and HEAD, as a Markdown table
+# growth.sh BASE: how much a change grows the repository, by kind (CONTRIBUTING.md, "Keeping it small").
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 base=${1:?usage: growth.sh BASE}
@@ -24,7 +22,7 @@ split='/^test( |$)/ || /^mod tests \{/ { inside = 1 }
 	inside + 0 == want { print }
 	/^}/ || /^test .*}$/ { inside = 0 }'
 
-place() { # COMMIT SIDE PATH
+place() {
 	local commit=$1 side=$2 path=$3 to
 	git cat-file -e "$commit:$path" 2>/dev/null || return 0
 	to=$work/$side/$(kind "$path")/$path

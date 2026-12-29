@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # Fails for a `pub` in runner/src that no other file names (CONTRIBUTING.md, "Keeping it small").
-#
-#   needless-pub.sh          list them; exit 1 when there are any
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 

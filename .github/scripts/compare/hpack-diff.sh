@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# The HPACK decoder against Go's, on random connections.
-#
-#   hpack-diff.sh [connections] [seed]     defaults: 2000, 1
+# hpack-diff.sh [connections] [seed]: the HPACK decoder against Go's, on random connections.
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 

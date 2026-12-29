@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Runs a hook's checks: with lefthook where Go can build it, else with bash-runner.sh.
-#
-#   run-checks.sh HOOK [--tag TAG]... [--job NAME]...
+# run-checks.sh HOOK [--tag TAG]... [--job NAME]...: runs a hook's checks: with lefthook where Go can build it, else with bash-runner.sh.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 hook=${1:?usage: run-checks.sh HOOK [--tag TAG]... [--job NAME]...}
@@ -12,7 +10,7 @@ patch=$here/lefthook-elapsed.patch
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/zig-runner-hooks/lefthook-$lefthook_version-$(git hash-object "$patch" | cut -c1-12)
 say() { printf '\033[2m%s: %s\033[0m\n' "$hook" "$*" >&2; }
 
-lefthook_bin() { # the pinned lefthook, built once into the cache
+lefthook_bin() {
 	[[ -x $cache/lefthook ]] && echo "$cache/lefthook" && return
 	command -v go >/dev/null || return 1
 	say "building lefthook $lefthook_version, with the hooks' patch, once, into $cache (ZR_HOOKS=bash runs without it)"

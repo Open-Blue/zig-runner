@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # Eviction on a disk that is really full: a small tmpfs.
-#
-#   full-disk-test.sh        from anywhere
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 

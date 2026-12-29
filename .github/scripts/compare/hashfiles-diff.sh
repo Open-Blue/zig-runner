@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# hashFiles() against GitHub's, on awkward paths and random patterns.
-#
-#   hashfiles-diff.sh [cases] [seed]     defaults: 400, 1
+# hashfiles-diff.sh [cases] [seed]: hashFiles() against GitHub's, on awkward paths and random patterns.
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 

@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# RS256 signatures against Go's, byte for byte, on random keys and messages.
-#
-#   rsa-diff.sh [messages] [seed]     defaults: 2000, 1
+# rsa-diff.sh [messages] [seed]: RS256 signatures against Go's, byte for byte, on random keys and messages.
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 # shellcheck source=.github/scripts/build/zig-modules.sh

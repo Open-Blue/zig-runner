@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
 # Cancels a merge group's runs once a required check has failed (docs/CI.md, "merge queue").
-#
-#   QUEUE_WATCH_ALSO=PREFIX    checks no ruleset requires, watched too
-#   QUEUE_WATCH_POLL=30        seconds between looks
 set -euo pipefail
 
 : "${GITHUB_TOKEN:?}" "${GITHUB_REPOSITORY:?}" "${GITHUB_SHA:?}" "${GITHUB_RUN_ID:?}" "${BASE_BRANCH:?}"

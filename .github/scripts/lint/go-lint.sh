@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
 # Lints the comparison tools' Go.
-#
-#   go-lint.sh          go vet, staticcheck and the race detector
-#   go-lint.sh vuln     known vulnerabilities (weekly)
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner/tools"
 

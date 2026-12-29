@@ -10,7 +10,7 @@ fail() {
 
 say() { printf '\033[2m%s: %s\033[0m\n' "$hook" "$*" >&2; }
 
-use_zig() { # the Zig that build.zig.zon names, first on PATH, from $ZIG or PATH
+use_zig() {
 	local want have
 	want=$(sed -n 's/^ *\.minimum_zig_version = "\(.*\)",$/\1/p' "$1/runner/build.zig.zon")
 	if [[ -n ${ZIG:-} ]]; then PATH="$(dirname "$ZIG"):$PATH"; fi

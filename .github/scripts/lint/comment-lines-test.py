@@ -19,7 +19,8 @@ CASES = [
 ]
 TOP = "#!/usr/bin/env bash\n# What it does.\n"
 SCRIPTS = [
-    (TOP + "# why\nset -e\n\n# why\necho a # b\n", TOP + "# why\nset -e\n\necho a # b\n"),
+    (TOP + "set -e\n\n# why\necho a # b\n", TOP + "set -e\n\necho a # b\n"),
+    (TOP + "# shellcheck disable=SC2086\nb $c\n", TOP + "# shellcheck disable=SC2086\nb $c\n"),
     (TOP + "cat <<X\n# text\nX\n", TOP + "cat <<X\n# text\nX\n"),
     (TOP + "a='\n# text\n'\n", TOP + "a='\n# text\n'\n"),
     (TOP + "if a; then\n\t# why\n\t# shellcheck disable=SC2086\n\tb $c\nfi\n", TOP + "if a; then\n\t# shellcheck disable=SC2086\n\tb $c\nfi\n"),
@@ -40,10 +41,10 @@ with tempfile.TemporaryDirectory() as tmp:
             print(f"{before!r} -> {got!r}, not {want!r} (check exited {check})")
     path = os.path.join(tmp, "long.sh")
     with open(path, "w") as f:
-        f.write("#!/bin/bash\n" + "# more\n" * 13 + "a\n")
+        f.write("#!/bin/bash\n" + "# more\n" * 2 + "a\n")
     if subprocess.run([sys.executable, SCRIPT, path], capture_output=True).returncode == 0:
         failed += 1
-        print("a header of 13 lines passes")
+        print("a header of 2 lines passes")
 total = len(CASES) + len(SCRIPTS) + 1
 print(f"{total - failed} of {total} cases pass")
 sys.exit(failed > 0)

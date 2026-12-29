@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# The expression evaluator against Gitea's, on random expressions.
-#
-#   expr-diff.sh [count] [seed] [depth]     defaults: 20000, 1, 5
+# expr-diff.sh [count] [seed] [depth]: the expression evaluator against Gitea's, on random expressions.
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 

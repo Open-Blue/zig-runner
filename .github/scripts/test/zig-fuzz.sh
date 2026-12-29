@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Fuzzes one target of runner/src/testing/fuzz.zig.
-#
-#   zig-fuzz.sh TARGET RUNS MINUTES [OUT]    what it finds goes to OUT
+# zig-fuzz.sh TARGET RUNS MINUTES [OUT]: fuzzes one target of runner/src/testing/fuzz.zig.
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 

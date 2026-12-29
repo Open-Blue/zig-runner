@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # The pinned nightly Rust, for ThreadSanitizer and fuzzing. Sourced: it sets RUST_NIGHTLY_HOME.
-#
-#   install-rust-nightly.sh     prints RUST_NIGHTLY_HOME
 set -euo pipefail
 
 rust_date=2026-11-10

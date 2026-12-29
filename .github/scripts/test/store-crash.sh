@@ -1,9 +1,5 @@
 #!/usr/bin/env bash
 # Crashes the native store at every point of its disk writes, and checks what is left (proofs/README.md).
-#
-#   store-crash.sh build DIR     as anyone
-#   store-crash.sh crash DIR     as root: every flush, write and mark of a log of the disk
-#   store-crash.sh errors DIR    as root: a disk that fails writes
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
@@ -49,11 +45,11 @@ build() {
 	require_tests "$out" "$out/test" "native store crash"
 }
 
-store_test() { # MODE ROOT ARG
+store_test() {
 	ZIG_TEST_STORE_CRASH="$1 $2 $work/scratch ${3:-}" "$work/test"
 }
 
-mkdev() { # NAME SIZE: a loop device on a new SIZE disk image with ext4 on it, in `dev`
+mkdev() {
 	truncate -s "$2" "$work/$1.img"
 	dev=$(losetup --find --show "$work/$1.img")
 	loops+=("$dev")
@@ -77,7 +73,7 @@ mount_at() {
 	mounted+=("${@: -1}")
 }
 
-need_target() { # NAME: fails naming the module this kernel lacks
+need_target() {
 	modprobe "$1" || {
 		echo "::error title=Store crash::this kernel ($(uname -r)) has no $1: $(modprobe -n -v "$1" 2>&1 | tail -n 1)"
 		exit 1
@@ -186,7 +182,7 @@ crash() {
 	controls "$(tail -n 1 "$w/points.txt" | cut -d' ' -f1)"
 }
 
-point() { # LIMIT MARK KIND: the disk as it was after LIMIT entries of the log, mounted and checked
+point() {
 	local limit=$1 mark=$2 kind=$3 w=$work why=
 	restore "$limit"
 	if ! mount_point; then
@@ -208,7 +204,7 @@ point() { # LIMIT MARK KIND: the disk as it was after LIMIT entries of the log, 
 	fi
 }
 
-restore() { # LIMIT: `point_dev` a loop device on the base disk with the first LIMIT entries replayed
+restore() {
 	cp --sparse=always "$work/base.img" "$work/point.img"
 	point_dev=$(losetup --find --show "$work/point.img")
 	"$work/replay-log" --log "$work/log.img" --replay "$point_dev" --limit "$1"

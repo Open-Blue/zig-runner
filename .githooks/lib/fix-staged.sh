@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Formats what is staged.
-#
-#   fix-staged.sh zig|go|sh
+# fix-staged.sh zig|go|sh: formats what is staged.
 set -uo pipefail
 kind=${1:?usage: fix-staged.sh zig|go|sh}
 : "${ZR_CHANGED:?the pre-commit sets ZR_CHANGED, the staged files}"
@@ -26,7 +24,7 @@ sh)
 	;;
 esac
 
-ours() { # FILE: whether it is this kind's
+ours() {
 	case $kind in
 	zig) [[ $1 == *.zig || $1 == *.zon ]] && [[ $1 != runner/zig-pkg/* ]] ;;
 	go) [[ $1 == *.go ]] ;;

@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # Checks the store's models with SPIN (proofs/README.md).
-#
-#   SPIN_JOBS, SPIN_MEM_MB    how many models at once, and the memory they share
 set -euo pipefail
 set -m
 
@@ -17,7 +15,7 @@ if [[ $(spin -V 2>&1) != "$version" ]]; then
 fi
 python3 -I "$here/cfg.py" --check
 
-build() { # NAME safety|liveness: the verifier, pan-KIND
+build() {
 	local name=$1 kind=$2
 	if [[ $kind == safety ]]; then
 		spin -o2 -a "$name.pml" >spin-safety.out 2>&1 &&
@@ -28,11 +26,11 @@ build() { # NAME safety|liveness: the verifier, pan-KIND
 	fi
 }
 
-live() { # PROPERTY: its report in pan-PROPERTY.out
+live() {
 	./pan-liveness -m1000000 -w"$hw" -a -f -N "$1" >"pan-$1.out" 2>&1 || true
 }
 
-table_bits() { # STATES: pan's -w
+table_bits() {
 	local ns=$1 hw=22
 	if [[ -n $ns ]]; then
 		hw=19
@@ -41,7 +39,7 @@ table_bits() { # STATES: pan's -w
 	echo "$hw"
 }
 
-cgroup_limits() { # sets cg_cpus and cg_mem
+cgroup_limits() {
 	local root=${SPIN_CGROUP_ROOT:-/sys/fs/cgroup} rel d f q p v cur c
 	cg_cpus='' cg_mem=''
 	rel=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null) || rel=''
@@ -77,7 +75,7 @@ est_mb() {
 	echo $((150 + (8 << $(table_bits "$ns")) / 1048576 + ${ns:-0} * bytes / 1048576))
 }
 
-plan_jobs() { # sets jobs and mem_mb
+plan_jobs() {
 	local avail cpus mem
 	cpus=$(nproc)
 	cgroup_limits
@@ -90,7 +88,7 @@ plan_jobs() { # sets jobs and mem_mb
 		echo "spin: no MemAvailable in /proc/meminfo; the memory limit is the cgroup's, if any" >&2
 	fi
 	if [[ -n $cg_mem ]] && { [[ -z $avail ]] || ((cg_mem < avail)); }; then avail=$cg_mem; fi
-	mem_mb=-1 # not looked at
+	mem_mb=-1
 	if [[ -n $avail ]]; then mem_mb=$((avail * 70 / 100)); fi
 	jobs=$cpus
 	if [[ -n ${SPIN_MEM_MB:-} ]]; then mem_mb=$SPIN_MEM_MB; fi
@@ -100,7 +98,7 @@ plan_jobs() { # sets jobs and mem_mb
 	fi
 }
 
-check_env() { # SPIN_JOBS and SPIN_MEM_MB are positive integers
+check_env() {
 	local v
 	for v in SPIN_JOBS SPIN_MEM_MB; do
 		if [[ -n ${!v:-} && ! ${!v} =~ ^[1-9][0-9]*$ ]]; then
@@ -113,7 +111,7 @@ check_env() { # SPIN_JOBS and SPIN_MEM_MB are positive integers
 stored() { sed -n 's/^ *\([0-9]*\) states, stored.*/\1/p' "$1"; }
 elapsed() { sed -n 's/^pan: elapsed time \(.*\)/\1/p' "$1"; }
 
-check() { # NAME: its verdict in result
+check() {
 	local name=$1 w="$dir/$1" started=$SECONDS first want ltl p verdict ns hw
 	rm -rf "${w:?}"
 	mkdir -p "$w"
@@ -185,7 +183,7 @@ running=0
 used=0
 declare -A cost
 mkdir -p "$dir"
-exec 9>"$dir/lock" # one run at a time in a directory
+exec 9>"$dir/lock"
 if ! flock -n 9; then
 	echo "spin: $dir is in use by another run; waiting for it"
 	flock 9

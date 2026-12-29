@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # The pinned Rust, in the tool cache. Sourced: it puts cargo on PATH.
-#
-#   . install-rust.sh    sets RUST_HOME and puts its bin on PATH; run, it prints RUST_HOME
 set -euo pipefail
 
 rust_version=1.99.1

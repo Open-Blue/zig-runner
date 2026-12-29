@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
 # The runner's hot paths in several builds, in turns (docs/BENCHMARKS.md, "CPU features").
-#
-#   tools/hotbench.sh ROUNDS RUNS VARIANT... [-- ARGS]    a VARIANT is NAME=FLAGS for zig build; the first is the baseline
-#   tools/hotbench.sh 11 10 baseline= native=-Dcpu=native -- --zst L.tar.zst --gz L.tar.gz
 set -euo pipefail
 rounds=${1:?usage: hotbench.sh ROUNDS RUNS VARIANT... [-- ARGS]}
 runs=${2:?usage: hotbench.sh ROUNDS RUNS VARIANT... [-- ARGS]}

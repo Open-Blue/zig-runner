@@ -1,7 +1,5 @@
 # shellcheck shell=bash
 # The runner's modules as runner/build.zig makes them, for calling the compiler without `zig build`.
-#
-#   zig_modules SCRATCH VERSION_FILE [FLAG...]    sets `modules`, the compiler's arguments
 zig_modules() {
 	local scratch=$1 version=$2
 	shift 2
@@ -19,14 +17,14 @@ zig_modules() {
 		"$@" -Mbuild_version="$version" "${zr_net_args[@]}")
 }
 
-zig_zr_net_args() { # SCRATCH ARCH LIBC: sets `zr_net_args` to the link inputs of the network library
+zig_zr_net_args() {
 	local scratch=$1 arch=$2 libc=$3
 	[[ -f $scratch/libzr_net-$arch-$libc.a ]] || ../.github/scripts/build/build-zr-net.sh "$arch" "$scratch/libzr_net-$arch-$libc.a" "$libc" || return 1
 	# shellcheck disable=SC2034 # for the caller
 	zr_net_args=(-lc -lunwind "$scratch/libzr_net-$arch-$libc.a")
 }
 
-zig_target_arch() { # FLAG...: the architecture the compiler is asked for
+zig_target_arch() {
 	local prev=""
 	for a in "$@"; do
 		if [[ $prev == -target ]]; then
@@ -38,7 +36,7 @@ zig_target_arch() { # FLAG...: the architecture the compiler is asked for
 	echo native
 }
 
-zig_libzstd_args() { # with no trapping checks, which cost it a fifth of its speed
+zig_libzstd_args() {
 	local zstd=vendor/zstd
 	# shellcheck disable=SC2034,SC2054 # for the caller; the commas are one flag's list
 	libzstd_args=(-cflags -O3 -ffreestanding -fno-sanitize=undefined
@@ -49,7 +47,7 @@ zig_libzstd_args() { # with no trapping checks, which cost it a fifth of its spe
 		"$zstd"/decompress/{huf_decompress,zstd_ddict,zstd_decompress,zstd_decompress_block}.c)
 }
 
-zig_libzlibng_args() { # ARCH: sets `libzlibng_args` to the arguments that add zlib-ng's inflater for ARCH
+zig_libzlibng_args() {
 	local z=vendor/zlib-ng arch_files arch_flags
 	case $1 in
 	x86_64)
@@ -76,7 +74,7 @@ zig_libzlibng_args() { # ARCH: sets `libzlibng_args` to the arguments that add z
 		"${arch_files[@]}")
 }
 
-require_tests() { # SCRATCH BIN FILTER...: each FILTER names a test in BIN
+require_tests() {
 	local scratch=$1 bin=$2 names filter
 	shift 2
 	zig build-exe tools/test_shards.zig -femit-bin="$scratch/test_shards"

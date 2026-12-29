@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Sets the address randomisation that ThreadSanitizer can work with (vm.mmap_rnd_bits=28).
-#
-#   mmap-rnd-bits.sh BITS
+# mmap-rnd-bits.sh BITS: sets the address randomisation that ThreadSanitizer can work with (vm.mmap_rnd_bits=28).
 set -uo pipefail
 
 bits=${1:?usage: mmap-rnd-bits.sh BITS}

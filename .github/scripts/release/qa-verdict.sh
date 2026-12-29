@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
 # The QA ring's verdict on a commit of main (docs/CI.md, "The QA ring").
-#
-#   qa-verdict.sh decide OUT.json       this run's verdict; exits 1 unless it is a pass
-#   qa-verdict.sh query SHA [LANE...]   exits 0 when SHA passed QA (and each LANE)
 set -euo pipefail
 
 api_url=${GITHUB_API_URL:-https://api.github.com}
 repo=${GITHUB_REPOSITORY:-Open-Blue/zig-runner}
 
 usage() {
-	sed -n 's/^#   \(qa-verdict\.sh .*\)/\1/p' "$0" >&2
+	echo "usage: qa-verdict.sh decide OUT.json | qa-verdict.sh query SHA [LANE...]" >&2
 	exit 2
 }
 
@@ -20,14 +17,14 @@ api() {
 		"$api_url/repos/$repo/$1"
 }
 
-runs() { # WORKFLOW SHA EVENTS: the ids of WORKFLOW's runs on SHA from one of EVENTS
+runs() {
 	api "actions/workflows/$1/runs?head_sha=$2&per_page=100" | jq -r --argjson events "$3" '
 		[.workflow_runs[] | select(.event as $e | $events | index($e))
 			| select(.head_branch == "main" or (.head_branch | startswith("gh-readonly-queue/main/")))]
 		| sort_by(.run_started_at) | reverse | .[].id'
 }
 
-conclusions() { # RUN NAME: the conclusion of each of RUN's latest jobs named NAME, one a line
+conclusions() {
 	api "actions/runs/$1/jobs?filter=latest&per_page=100" |
 		jq -r --arg name "$2" '.jobs[] | select(.name == $name) | .conclusion // .status'
 }

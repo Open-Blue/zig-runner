@@ -1,13 +1,5 @@
 #!/usr/bin/env bash
 # Compiles and runs the runner's tests, without `zig build` (docs/CI.md, "test").
-#
-#   ZIG_TEST_FILTER=NAMES           only tests whose names contain one of these lines
-#   ZIG_TEST_NATIVE_AS_ROOT=1       the native backend's tests, as root
-#   ZIG_TEST_IN_CONTAINER=1         in Docker, on overlayfs
-#   ZIG_TEST_OLDEST_KERNEL=1        with AS_ROOT: in a VM (oldest-kernel.sh)
-#   ZIG_TEST_SANITIZE_THREAD=1      under ThreadSanitizer
-#   ZIG_TEST_KILL_CHECK=1           a killed test's leftovers (leak-kill-test.sh)
-#   ZIG_RUNNER_REQUIRE_NATIVE=1     fail, not skip, where a sandbox cannot be made
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 
@@ -86,15 +78,11 @@ if [[ ${ZIG_TEST_IN_CONTAINER:-} == 1 ]]; then
 #!/usr/bin/env bash
 set -uo pipefail
 image=$1 scratch=$2 shards=$3 bin=$4
-# ZIG_TEST_CONTAINER_ARGS: more arguments for `docker run`, such as memory limits.
 read -ra extra <<<"${ZIG_TEST_CONTAINER_ARGS:-}"
-# --init: a step's timeout sends SIGTERM, which a container's PID 1 would otherwise ignore.
 docker run --rm --init --user "$(id -u):$(id -g)" -w /tmp "${extra[@]}" \
 	-v "$scratch:$scratch:ro" \
 	-e ZIG_RUNNER_TEST_EXE -e ZIG_TEST_SHARDS -e ZIG_TEST_SHARD_MB -e ZIG_TEST_FULL -e ZIG_TEST_TIMES "$image" "$shards" "$bin" 2>&1 | tee "$scratch/container.log"
 status=${PIPESTATUS[0]}
-# ZIG_TEST_MIN_PASSED: a floor on the tests that passed, so a mistake that skips nearly all of
-# them (the container's directory, the runner binary) cannot stay green.
 passed=$(sed -n 's/^\([0-9][0-9]*\) passed;.*/\1/p' "$scratch/container.log" | tail -n 1)
 if ((status == 0)) && ((${passed:-0} < ${ZIG_TEST_MIN_PASSED:-1})); then
 	echo "zig-test.sh: ${passed:-0} tests passed in the container, fewer than the ${ZIG_TEST_MIN_PASSED:-1} expected" >&2

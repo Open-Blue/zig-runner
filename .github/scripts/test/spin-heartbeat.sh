@@ -9,7 +9,7 @@ proc_start() {
 	echo "${f[19]:-}"
 }
 
-stop_groups() { # PGID...: TERM, then KILL
+stop_groups() {
 	local g i alive
 	for g; do kill -TERM -- "-$g" 2>/dev/null || true; done
 	wait "$@" 2>/dev/null || true
@@ -23,7 +23,7 @@ stop_groups() { # PGID...: TERM, then KILL
 	wait "$@" 2>/dev/null || true
 }
 
-spin_stop() { # HEARTBEAT_PID WORKER_PID...
+spin_stop() {
 	local heartbeat=$1
 	shift
 	[[ -z $heartbeat ]] || kill "$heartbeat" 2>/dev/null || true

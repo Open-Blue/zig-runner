@@ -42,7 +42,7 @@ load_checks() {
 	}
 }
 
-not_needed() { # INDEX: why this change does not need the check, or nothing
+not_needed() {
 	if [[ -n ${c_whens[$1]} ]] && ! grep -qE "${c_whens[$1]}" "$ZR_CHANGED"; then
 		echo "no matching files"
 	elif [[ ,${c_tags[$1]}, == *,linux,* && $(uname) != Linux ]]; then
@@ -52,7 +52,7 @@ not_needed() { # INDEX: why this change does not need the check, or nothing
 	fi
 }
 
-check_index() { # NAME: the check's index, or nothing
+check_index() {
 	local i
 	for i in "${!c_names[@]}"; do
 		[[ ${c_names[i]} != "$1" ]] || {

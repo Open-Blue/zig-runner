@@ -138,13 +138,11 @@ if rs:
         if ctx not in on_pr:
             errors.append(f"ruleset {ruleset!r} requires {ctx!r}, which is not a job run on pull requests and in the merge queue")
 else:
-    # Read, but naming no required check: in CI that is as much a failure as unreadable.
     if os.environ.get("GITHUB_ACTIONS") == "true":
         errors.append("the rulesets were read and name no required status check")
     else:
         print("check-names: no required checks from the rulesets, so none were checked", file=sys.stderr)
 
-# Names this cannot fill in, said once.
 for u in unfilled:
     print(f"check-names: {u} (not checked)", file=sys.stderr)
 for e in errors:

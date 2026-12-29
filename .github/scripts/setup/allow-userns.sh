@@ -12,7 +12,7 @@ else
 fi
 key=$proc/kernel/apparmor_restrict_unprivileged_userns
 
-value() { # FILE: its content, or "absent" when the kernel has no such file
+value() {
 	if [[ -r $1 ]]; then cat "$1"; else echo absent; fi
 }
 

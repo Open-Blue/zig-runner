@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # Warnings and errors go through runner/src/logfmt.zig, so that each has a kind an alert can use.
-#
-#   log-format.sh
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 

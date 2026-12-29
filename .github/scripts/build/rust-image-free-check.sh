@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Proves that a Rust build uses nothing of the machine's C toolchain (docs/rust-net.md, "The build cache").
-#
-#   rust-image-free-check.sh [BASE]   with BASE, only if something the Rust build reads changed since
+# rust-image-free-check.sh [BASE]: proves that a Rust build uses nothing of the machine's C toolchain (docs/rust-net.md, "The build cache").
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 if [[ -n ${1:-} ]]; then
