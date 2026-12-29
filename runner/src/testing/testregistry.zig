@@ -526,6 +526,7 @@ pub const PushRegistry = struct {
         const path_end = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
         const path = target[0..path_end];
         const query = target[path_end..];
+        if (std.mem.eql(u8, path, "/v2/")) return respondPush(out, "200 OK", "", "application/json", "{}", head);
         s.lock();
         defer s.mu.unlock();
         const m = s.mem.allocator();

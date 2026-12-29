@@ -3688,7 +3688,11 @@ const FakeRunner = struct {
     provenance: []const u8 = "",
 
     fn runner(fr: *FakeRunner) docker_api.Runner {
-        return .{ .ptr = fr, .pullFn = pull, .startFn = start, .pushFn = push, .layoutFn = layout };
+        return .{ .ptr = fr, .pullFn = pull, .startFn = start, .pushFn = push, .loginFn = login, .layoutFn = layout };
+    }
+
+    fn login(_: *anyopaque, _: Allocator, _: docker_api.LoginRequest) anyerror!docker_api.Login {
+        return error.NotHere;
     }
 
     fn layout(_: *anyopaque, a: Allocator, req: docker_api.LayoutRequest) anyerror!docker_api.Laid {

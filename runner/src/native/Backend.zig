@@ -16419,6 +16419,42 @@ test "native docker api: a step's docker push sends the image its job built, by 
     try std.testing.expect(std.mem.indexOf(u8, cfg_text, "\"Cmd\":[\"cat\",\"/built\"]") != null);
 }
 
+test "native docker api: a step's docker login, by the docker CLI; a root runner's job not to the host's loopback" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    cfg.docker_api = true;
+    var server: testregistry.PushRegistry = .{ .private = true };
+    try server.start();
+    defer server.stop();
+    const script = try std.fmt.allocPrint(arena,
+        \\export HOME=/tmp/home; mkdir -p "$HOME"
+        \\if ! command -v docker >/dev/null; then echo "cli: ""none"; exit 0; fi
+        \\echo "right"": $(echo pass | docker login -u user --password-stdin 127.0.0.1:{d} 2>&1 | tr '\n' ' ')"
+        \\echo "wrong"": $(echo nope | docker login -u user --password-stdin 127.0.0.1:{d} 2>&1 | tr '\n' ' ')"
+    , .{ server.port, server.port });
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+    if (!got.res.succeeded) std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    if (std.mem.indexOf(u8, got.text, "cli: none") != null) return skip(false, "no docker CLI on this machine");
+    const right = got.text[(std.mem.indexOf(u8, got.text, "right: ") orelse return error.TestUnexpectedResult)..];
+    if (std.os.linux.geteuid() == 0) {
+        try expectAll(right, &.{"not supported by zig-runner yet: 127.0.0.1:"});
+        try std.testing.expectEqual(@as(u32, 0), server.unauthorized.load(.acquire));
+        return;
+    }
+    const wrong = std.mem.indexOf(u8, right, "wrong: ") orelse return error.TestUnexpectedResult;
+    if (std.mem.indexOf(u8, right[0..wrong], "Login Succeeded") == null) {
+        std.debug.print("{s}\n", .{got.text});
+        return error.TestUnexpectedResult;
+    }
+    try expectAll(right[wrong..], &.{"HTTP 401"});
+    try std.testing.expect(std.mem.indexOf(u8, right[wrong..], "Login Succeeded") == null);
+}
+
 test "native docker api: a buildx build FROM a private image has the client's docker login, through its session; the credentials reach the token service alone and stay nowhere, and a job without them is refused the image" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();

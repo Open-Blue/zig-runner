@@ -50,10 +50,26 @@ pub const Ref = struct {
     }
 
     pub fn format(r: Ref, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (r.repository.len == 0) return w.writeAll(r.registry);
         try w.print("{s}/{s}", .{ r.registry, r.repository });
         if (r.digest) |d| try w.print("@{s}", .{d}) else try w.print(":{s}", .{r.tag});
     }
 };
+
+/// The registry a `docker login` names (`ghcr.io`, `https://index.docker.io/v1/`, or "" for Docker
+/// Hub), as a reference to no repository of it.
+pub fn parseServer(address: []const u8) error{InvalidImageReference}!Ref {
+    const at = if (std.mem.indexOf(u8, address, "://")) |i| address[i + 3 ..] else address;
+    const named = at[0 .. std.mem.indexOfScalar(u8, at, '/') orelse at.len];
+    const hub = named.len == 0 or std.mem.eql(u8, named, "docker.io") or
+        std.mem.eql(u8, named, "index.docker.io") or std.mem.eql(u8, named, "registry-1.docker.io");
+    if (!hub and !validHost(named)) return error.InvalidImageReference;
+    return .{
+        .registry = if (hub) "docker.io" else named,
+        .host = if (hub) "registry-1.docker.io" else named,
+        .repository = "",
+    };
+}
 
 fn hostOnly(host_port: []const u8) []const u8 {
     if (std.mem.startsWith(u8, host_port, "[")) {
@@ -233,7 +249,7 @@ pub const Client = struct {
     /// environment's proxy resolves goes through it: its egress policy is the operator's.
     deny: net_client.Deny = .none,
 
-    const Access = enum { pull, push };
+    const Access = enum { pull, push, login };
 
     pub const Manifest = struct {
         bytes: []const u8,
@@ -493,6 +509,14 @@ pub const Client = struct {
     }
 
     const max_waits = 2;
+
+    /// Whether the registry takes `creds`, as Docker's daemon asks for a `docker login`: its API's
+    /// root, answering the challenge. `why` says why not.
+    pub fn login(c: *Client) !void {
+        c.access = .login;
+        var body: Body = .{ .memory = .{ .arena = c.arena, .limit = 64 * 1024 } };
+        _ = try c.get(try std.fmt.allocPrint(c.arena, "{s}/v2/", .{try c.origin()}), "*/*", &body);
+    }
 
     /// GET `url` into `body`, answering one auth challenge. The response's content type.
     fn get(c: *Client, url: []const u8, accept: []const u8, body: *Body) ![]const u8 {
@@ -777,6 +801,7 @@ pub const Client = struct {
     /// push (Docker's order), and `pull` on each repository it mounts from.
     fn tokenScopes(c: Client) ![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
+        if (c.access == .login) return out.items;
         try out.append(c.arena, try std.fmt.allocPrint(c.arena, "repository:{s}:{s}", .{
             c.ref.repository, if (c.access == .push) "pull,push" else "pull",
         }));
@@ -938,7 +963,11 @@ fn parseRegistryError(arena: Allocator, body: []const u8) Allocator.Error!?Regis
 pub fn parseRegistryAuth(arena: Allocator, header: []const u8) error{ OutOfMemory, BadRegistryAuth }!?Credentials {
     const text = std.mem.trim(u8, header, " ");
     if (text.len == 0) return null;
-    const json = try decodeBase64(arena, text) orelse return error.BadRegistryAuth;
+    return parseAuthConfig(arena, try decodeBase64(arena, text) orelse return error.BadRegistryAuth);
+}
+
+/// The same credentials from the JSON itself, as `docker login` sends it.
+pub fn parseAuthConfig(arena: Allocator, json: []const u8) error{ OutOfMemory, BadRegistryAuth }!?Credentials {
     const A = struct {
         username: []const u8 = "",
         password: []const u8 = "",

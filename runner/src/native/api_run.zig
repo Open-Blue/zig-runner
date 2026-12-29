@@ -50,7 +50,7 @@ pub const Runs = struct {
     gate: *api_build.Builds,
 
     pub fn runner(x: *Runs) docker_api.Runner {
-        return .{ .ptr = x, .pullFn = pull, .startFn = start, .pushFn = push, .layoutFn = layout, .bindFn = bind };
+        return .{ .ptr = x, .pullFn = pull, .startFn = start, .pushFn = push, .loginFn = login, .layoutFn = layout, .bindFn = bind };
     }
 
     /// `docker run -v SRC:DST`: SRC cloned from the step that asked (`caller`), once it is found to be
@@ -125,6 +125,29 @@ pub const Runs = struct {
             return .{ .failed = why };
         };
         return .{ .pushed = pushed };
+    }
+
+    /// `docker login`: from the runner's network, so to no address a push would not go to.
+    fn login(ptr: *anyopaque, a: Allocator, req: docker_api.LoginRequest) anyerror!docker_api.Login {
+        const x: *Runs = @ptrCast(@alignCast(ptr));
+        const b = x.gate.enter() orelse return .{ .failed = ended_step };
+        defer x.gate.leave();
+        var c: registry.Client = .{
+            .arena = a,
+            .io = x.io,
+            .ref = req.server,
+            .creds = req.creds,
+            .deny = if (b.how.userns == .mapped) .local else .none,
+        };
+        c.login() catch |e| return switch (e) {
+            error.Canceled, error.OutOfMemory => e,
+            error.Unauthorized => .{ .refused = c.why },
+            error.AddressRefused => .{ .unsupported = try std.fmt.allocPrint(a, "not supported by " ++
+                "zig-runner yet: {s}; this job has a network of its own, and the runner signs in " ++
+                "from the host's", .{c.why}) },
+            else => .{ .failed = if (c.why.len > 0) c.why else try std.fmt.allocPrint(a, "{f}: {t}", .{ c.ref, e }) },
+        };
+        return .ok;
     }
 
     /// BuildKit's `oci` and `docker` exporters (`docker buildx build --load` on buildx's
