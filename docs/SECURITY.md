@@ -14,7 +14,7 @@ advisory published with it.
 The runner runs other people's workflows, so these matter most:
 
 - **Trust enforcement** (`runner/src/trust.zig`): a job from an untrusted ref or event that runs
-  on a runner configured to refuse it (docs/OPERATIONS.md, "Environments").
+  on a runner configured to refuse it (docs/running.md, "Environments").
 - **Secrets**: a secret, token or credential that reaches a log, an annotation or a
   step that should not see it (`runner/src/redact.zig`, `runner/src/sink.zig`).
 - **Escaping a job**: a step that reaches the runner's own process, its credentials, the host, or
@@ -26,4 +26,4 @@ The runner runs other people's workflows, so these matter most:
 ## Supported versions
 
 The latest release. Older ones get no fixes. A machine is updated by hand, to a release it checks
-first ([docs/OPERATIONS.md](OPERATIONS.md), "Updating").
+first ([docs/running.md](running.md), "Updating").

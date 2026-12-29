@@ -5,7 +5,7 @@ governs: [NativeBackend]
 issues: [727, 729]
 ---
 
-# 1. Steps run natively, with no container engine
+# 21. Steps run natively, with no container engine
 
 ## Why
 

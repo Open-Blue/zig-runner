@@ -1,318 +1,237 @@
 # Contributing
 
-Thanks for helping. This page covers setting up, making a change, and how a change reaches a
-release. The CI pipeline itself is in [docs/CI.md](docs/CI.md).
+Thanks for helping. This page takes you from a clone to a merged change. To learn how the runner
+works first, read [docs/tour.md](docs/tour.md), which follows one job through the code.
 
-Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md) (the Contributor Covenant
-2.1). Report a conduct problem privately, as it says.
+Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md). Report a vulnerability
+privately, as [docs/SECURITY.md](docs/SECURITY.md) says, never in an issue.
 
-Report a vulnerability privately, as [docs/SECURITY.md](docs/SECURITY.md) says, not in an issue.
-Report a bug in an issue (its form asks for these) with the runner's version, the forge, whether it
-runs as root or rootless, what the job did, and the runner's log around it, with secrets removed.
+## Set up
 
-## Set-up
+The runner builds and runs on Linux. On a Mac you can edit and commit, and leave the tests to CI or
+[to another host](#run-the-checks-on-another-host). You need:
 
-You need:
+- **Zig**, the version in `minimum_zig_version` in `runner/build.zig.zon`, first on `PATH`.
+  `.github/scripts/setup/install-zig.sh` downloads and checks it, and prints where it is.
+- **Docker**, for the tests on overlayfs and some linters.
+- **Go** and **python3** with venv, only when you change workflows or the tools written in them.
 
-- The project's Zig (`minimum_zig_version` in `runner/build.zig.zon`) first on `PATH`, or
-  `ZIG=/path/to/zig`. `.github/scripts/setup/install-zig.sh` installs it, checked, and prints where. The
-  build fetches its own Rust toolchain ([docs/rust-net.md](docs/rust-net.md)).
-- Docker, for the overlayfs test run (the pre-push hook's "tests on overlayfs").
-- Optional, for the hooks when the matching files change: Go (actionlint and the Go tools), python3
-  with venv (zizmor), and `spin` (the store's and the release pipeline's models).
-
-Build and test:
+The build fetches its own Rust. Then:
 
 ```sh
+git config core.hooksPath .githooks   # once per clone: see "Git hooks"
 cd runner
 zig build test
 ```
 
-`.github/scripts/test/zig-test.sh` runs the same tests the way CI does, by calling the compiler
-directly. `ZIG_TEST_FILTER="native eviction"` runs a subset, and `ZIG_TEST_PART=K/N` one part of N.
+## Run the tests
 
-`ZIG_TEST_TIMES=1` prints every test's wall time (longest first), each shard's busy time and the
-tests' summed time before the totals line; `ZIG_TEST_SHARDS=4` sets the number of shards (CI's Pi
-has 4 cores). Measure with both, and say the machine's load. Each run keeps its tests' times in
-`runner/.zig-cache/test-times`, and the next starts the longest first; delete the file to measure a
-run that starts without them, as on CI's hosted runners.
+`.github/scripts/test/zig-test.sh` runs the same tests faster, because it skips compiling Zig's
+build system. The header of the script lists its settings. The ones you will use:
 
-Exhaustive sweeps run sampled by default, so that a test run stays short: the allocation-failure
-tests (`runner/src/testing/alloc_failures.zig`) fail the first and last allocations of a run and, of each
-place that allocates (told by its call stack), its first visits, then every power of two, and its
-last; the bit-flip fuzz tests flip every bit of a seed's header and end and every 7th between; the
-two long eviction tests and the many-entries hashFiles test use smaller trees (the eviction ones with
-a clock that stands still, so that a pass removes the same on every machine). `ZIG_TEST_FULL=1` runs
-every allocation, every bit and the full-size trees: do it after changing code such a test covers
-(`ZIG_TEST_FULL=1 zig build test`, or through `.github/scripts/test/zig-test.sh`). The nightly's "Tests,
-every sweep in full" job (`.github/workflows/analysis.yml`) runs it, so what a pull request's
-sampled run skips is checked in full that night. A new sweep of this
-kind should take its samples from `alloc_failures.zig` (`full()`, `sampledIndex`) and say what it
-skips. Waits on a deadline in a test (a pass of the eviction, a peer that never answers) are bounded
-by what the code guarantees (a count of passes, a short deadline for the silent request and a long
-one for the answered), never by a wall-clock allowance: a machine at load 30 runs those out.
+| Command, from the repository's root | What it does |
+|---|---|
+| `ZIG_TEST_FILTER="native eviction" .github/scripts/test/zig-test.sh` | Only the tests whose names contain that |
+| `ZIG_TEST_TIMES=1 .github/scripts/test/zig-test.sh` | Prints how long each test took |
+| `ZIG_TEST_FULL=1 .github/scripts/test/zig-test.sh` | Every case of the tests that otherwise try a sample |
 
-Tests that need something extra skip without it and say why:
+A test that needs something your machine lacks is skipped and says why.
 
-- **Native backend tests** need user namespaces. On Ubuntu 23.10 and later, AppArmor's
-  `kernel.apparmor_restrict_unprivileged_userns=1` stops them, and they skip with `this machine
-  cannot make a native step's sandbox (native step: open a user namespace map failed ...)`: 158 of
-  them on Ubuntu 26.04. The README's AppArmor profile covers only `/usr/local/bin/zig-runner`, not
-  the test binary, so lift the restriction for the run, as CI does, and set it back after:
-  `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, then `=1`. A few more need a
-  delegated cgroup: `ZIG_RUNNER_TEST_CGROUP=self systemd-run --user --scope -p Delegate=yes zig
-  build test`. Ubuntu's user manager delegates only `cpu memory pids`, not `cpuset`, and there the
-  `--cpuset-cpus` test fails instead of skipping. Some need root (`ZIG_TEST_NATIVE_AS_ROOT=1`); run
-  those in a privileged container with a memory cap (`docker run --privileged --memory=6g
-  --memory-swap=6g`), one at a time, as CI's "Root tests" jobs do, or on a machine you
-  can lose, as `.github/scripts/test/fresh-install.sh` does, from `runner/`:
+**Tests that make sandboxes** need user namespaces. Ubuntu 23.10 and later restrict them, so lift
+that while you test, and put it back after:
 
-  ```sh
-  ZIG_RUNNER_REQUIRE_NATIVE=1 ZIG_TEST_NATIVE_AS_ROOT=1 ZIG_TEST_PART=1/2 ../.github/scripts/test/zig-test.sh
-  ZIG_RUNNER_REQUIRE_NATIVE=1 ZIG_TEST_NATIVE_AS_ROOT=1 ZIG_TEST_PART=2/2 ../.github/scripts/test/zig-test.sh
-  ```
+```sh
+sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0   # then =1
+```
 
-  The script runs the tests under `sudo` itself. On a 4-vCPU, 5.9 GB VM the two parts took 15
-  minutes together ([docs/OPERATIONS.md](docs/OPERATIONS.md), "A fresh install").
+**Tests that need root** change the machine's network and mounts. Run them only on a machine you
+can lose. CI runs them for you in the merge queue:
+
+```sh
+ZIG_RUNNER_REQUIRE_NATIVE=1 ZIG_TEST_NATIVE_AS_ROOT=1 .github/scripts/test/zig-test.sh
+```
+
+Two rules for a new test. It fails before your change and passes after it. And it never fails
+because the machine is busy: give a wait 30 seconds or more, or count passes instead of time.
 
 ## Git hooks
 
-`.githooks` runs CI's pull-request checks before code leaves your machine. Turn them on once per
-clone:
+The hooks run CI's checks before code leaves your machine. **pre-commit** takes seconds: it looks
+for secrets, formats what you staged and lints it. **pre-push** checks exactly the commits you push,
+in a separate worktree: the branch's name, the build, the tests, and the linters for the files you
+changed. It skips the slow checks when only docs or comments changed.
+
+[.githooks/checks.sh](.githooks/checks.sh) lists every check, when it runs, and what to do when it
+fails. To run some by hand:
 
 ```sh
-git config core.hooksPath .githooks
+.githooks/lib/run-checks.sh pre-push --tag fast   # every quick one
+.githooks/lib/check.sh pre-push shfmt             # one, by name
 ```
 
-Until you do, `zig build` and `zig build test` print a one-line note saying so (silent in CI).
+`LEFTHOOK_EXCLUDE=slow git push` leaves the slow checks to CI. Don't use `--no-verify`, which
+leaves out all of them. After adding a check to `checks.sh`, run `.githooks/lib/gen-lefthook.sh`.
 
-- **pre-commit** refuses a commit on `main`, checks that what is staged holds no secret (gitleaks,
-  with CI's `.gitleaks.toml`; skipped with a note when gitleaks is not installed), and formats what
-  is staged (`zig fmt`, `gofmt`, `shfmt`), staging the fix, and runs actionlint on staged workflows.
-  A file with edits you have not staged keeps them as they were: only its staged content is
-  formatted, and the hook says so. When Zig is staged it also runs the quick checks pre-push would
-  fail on: the unsafe constructs ratchet (on the staged content) and ZLint (which reads the working
-  tree); when the hooks are staged, that `lefthook.yml` is current. Each takes under a second.
-- **pre-push** checks exactly the commits being pushed, in a temporary worktree. Always: the branch
-  name's prefix, `zig fmt`, GitHub's expression cases, the build and tests, and the unsafe
-  constructs ratchet. When runner code changed: the tests again on overlayfs (in Docker) and ZLint.
-  When the matching files changed: actionlint, zizmor and the required check names;
-  shellcheck and shfmt; hadolint; `gofmt` and `go vet`;
-  SPIN (`spin.sh` runs as many configurations at once as the cores and memory it is given allow,
-  cgroup limits included; `SPIN_JOBS=N` fixes the number). A small change takes under a minute; one
-  of docs or comments alone skips the slow checks ([docs/CI.md](docs/CI.md), "Docs-only changes").
+### Run the checks on another host
 
-The checks are listed once, in [`.githooks/checks.sh`](.githooks/checks.sh): what each runs, when
-it runs (the changed files it looks at), its tags, and what to do when it fails. Checks run at the
-same time, except a group (the runner's build and tests, which share a cache) and the pre-commit's,
-which run one after another. While they run you see each running check and its latest line; as one
-ends, its name, and its output if it failed; then a summary with each check's time, why one was
-skipped, and the fix for one that failed. A check's own output is hidden unless it fails.
-`PRE_PUSH_VERBOSE=1 git push` shows every check's output.
+`ZR_HOOKS_REMOTE=user@host git push` runs pre-push's checks on a Linux machine over ssh, and pushes
+from yours. The host needs git, Zig and Docker, and no access to the project.
+[.githooks/lib/remote.sh](.githooks/lib/remote.sh) lists the other settings.
 
-The build caches outlive each push's worktree: Zig's local cache and zr-net's cargo target are kept
-in `~/.cache/zig-runner-hooks` (`zig-local`, `cargo-target`), so a push compiles only what it changed.
-Before, each push compiled the runner and its tests from nothing, twice (the build and tests, then
-the overlayfs run). `ZIG_LOCAL_CACHE_DIR` and `CARGO_TARGET_DIR` move them. Nothing evicts them:
-remove the directory when it grows too big.
+## Make a change
 
-**On another host.** `ZR_HOOKS_REMOTE=user@host git push` runs pre-push's checks there instead, over
-ssh ([`.githooks/lib/remote.sh`](.githooks/lib/remote.sh)). Use it where this machine's own run is
-slow or partial: the runner builds only for Linux, so a Mac skips its build and tests and leaves
-them to CI. This machine's Zig need not be the project's then, since nothing is built here.
+1. **Branch from `main`**, with one of these prefixes: `feature/`, `feat/`, `bugfix/`, `hotfix/`,
+   `security/`, `ci/`, `release/`, `docs/`, `perf/`, `refactor/`. The prefix only sorts branches.
+2. **Read the decisions behind the files you change**, if there are any:
+   `.github/scripts/lint/docs.sh why runner/src/expr.zig`.
+3. **Add a changelog entry** if a user can see the change (below).
+4. **Open a pull request**, as a draft until it is ready. To bring it up to date, rebase it. `main`
+   takes no merge commits.
 
-- **What travels:** each pushed commit, as a git bundle of what main does not hold, over ssh's stdin.
-  The host keeps a clone (`ZR_HOOKS_REMOTE_DIR`, default `~/zig-runner-hooks`), fetches main from the
-  project's own URL, and checks the commit out in a worktree of its own.
-- **Whose checks:** the commit's own (its `.githooks`), as CI runs a pull request's. The push itself
-  still goes from this machine, so the host needs no credentials of the project's.
-- **What the host needs:** git, Zig, Rust, and Docker (the overlayfs run, and shellcheck's image).
-  Go is needed for actionlint, the Go modules' gofmt and go vet, and lefthook (without Go,
-  `bash-runner.sh` shows the same checks). zizmor needs python3 with venv. shfmt, hadolint and ZLint
-  fetch their own pinned binaries. `gh` is optional: without it, the required check names are
-  skipped, saying so. `ZR_HOOKS_REMOTE_PATH` puts directories first on the host's PATH
-  (`:`-separated, `~` its home).
-- **Sharing the host:** `ZR_HOOKS_REMOTE_LOCK=FILE` takes turns with the host's other heavy work, as
-  a flock on FILE.
-- **Reaching the host:** `ZR_HOOKS_REMOTE_SSH` is the ssh command, for a key or a jump host.
+An agent or a person who did not write the change reviews it. The maintainer then puts it in the
+merge queue. No approval is required, but nothing merges with a failed check. For a pull request
+from a fork, the maintainer first allows its workflows to run. After the merge, check that `main`'s
+own CI is green: its tests run as a job of this runner, which a pull request's may not.
 
-For example, a Linux box reached through a jump host, whose Zig, Rust and Go are in a tool cache:
-
-```sh
-export ZR_HOOKS_REMOTE=me@build-box
-export ZR_HOOKS_REMOTE_SSH="ssh -i $HOME/.ssh/build-box -J jump-host"
-export ZR_HOOKS_REMOTE_LOCK=/tmp/heavy.lock
-export ZR_HOOKS_REMOTE_PATH="~/toolcache/zig/0.17.0/zig-x86_64-linux-0.17.0:~/toolcache/rust/1.99.1/x86_64/bin:~/toolcache/go/1.27.5/go/bin"
-git push -u origin HEAD
-```
-
-A user outside the host's docker group can put a `docker` of its own first on that PATH, one that
-runs `sudo -n docker "$@"`.
-
-Two runners show this, both from `checks.sh`:
-
-- **[lefthook](https://github.com/evilmartians/lefthook)**, when Go is installed: built once, pinned
-  (v2.3.2), into `~/.cache/zig-runner-hooks`, with one patch of ours
-  ([`.githooks/lib/lefthook-elapsed.patch`](.githooks/lib/lefthook-elapsed.patch)): its spinner
-  shows how long each running check has taken, once it has taken 5 s. Bumping lefthook means
-  checking that the patch still applies. Its config, [`.githooks/lefthook.yml`](.githooks/lefthook.yml),
-  is written from `checks.sh` by `.githooks/lib/gen-lefthook.sh` (pre-push fails when it is stale).
-  The hooks hand their checks to lefthook; don't `lefthook install`. A `lefthook-local.yml` at the
-  repository's root (git ignores it) changes things for you alone, such as leaving the slow checks
-  out:
-
-  ```yaml
-  pre-push-checks:
-    exclude_tags: [slow]
-  ```
-
-- **plain bash**, without Go, or with `ZR_HOOKS=bash` (`ZR_HOOKS=lefthook` insists on the other).
-  It shows the same, and reads `LEFTHOOK_EXCLUDE`, not `lefthook-local.yml`.
-
-`LEFTHOOK_EXCLUDE=slow git push` leaves out the checks tagged `slow` with either runner (the tags:
-`fast`, `slow`, `zig`, `shell`, `lint`, `workflows`, `go`, `models`). To run checks by hand on your
-checkout, against what your branch changed since `main`:
-
-```sh
-.githooks/lib/run-checks.sh pre-push --tag fast   # or --job shfmt; ZR_HOOKS=bash for the other runner
-.githooks/lib/check.sh pre-push shfmt             # one check, its output if it fails
-```
-
-To add a check, add a `check` line to `checks.sh` and run `.githooks/lib/gen-lefthook.sh`.
-
-CI checks the same things whatever the hooks did. Don't push with `--no-verify`.
-
-## Making a change
-
-1. **Branch from `main`** with a prefix (`feature/`, `feat/`, `bugfix/`, `hotfix/`, `security/`,
-   `ci/`, `release/`, `docs/`, `perf/` or `refactor/`); the pre-push hook refuses a
-   branch without one. The prefix only sorts branches: the release's bump comes from the
-   changelog entries (below).
-2. **Add a changelog entry** with `changie new` (below), if the change is one users can see.
-3. **Open a pull request.** A draft until it's ready. Its checks run on GitHub's hosted runners;
-   once they pass, it joins the merge queue, which runs them again on top of `main`.
-4. **After the merge,** `main`'s own CI runs on the project's runner (prod), which the hosted
-   runners can't stand in for: arm64, 16 KiB pages and overlayfs. Check it is green.
-
-A fix comes with a test that fails before it and passes after, and new functionality with tests of
-what it does. A change users can see adds a changelog entry, a refactor that changes behavior
-included; a change only to docs, tests or CI adds none, and its pull request says so.
-
-### Keeping it small
-
-Most of the code here is written quickly, and what is never removed is what makes a repository hard
-to read. So:
-
-- **Replacing means deleting.** A change that replaces something removes the old version in the same
-  pull request, or names the release that will.
-- **A new setting says why a good default is not enough**, in the pull request and where
-  `deploy/runner.env.example` describes it: which users need different values, and why the runner
-  cannot work it out for itself.
-- **Experiments end.** Anything marked experimental names an open issue that says what decides
-  whether it is kept or removed, and by which release. Today: the scale-set listener (#941) and the
-  job-priority policy file (#983).
-- **Private by default.** A declaration is `pub` when another file uses it, not before
-  (`.github/scripts/lint/needless-pub.sh`, in the pre-push hook and CI): ZLint finds a private one that
-  nothing uses, and cannot tell for a public one.
-- **A tool earns its place.** A script that answered one question once stays out of the repository;
-  the answer goes in the docs or the pull request. One that is kept says who runs it: CI, a hook, or
-  a person, by hand.
-
-Each pull request's "Changes" job shows how many lines it adds and removes, separately for the
-runner's code, tests, tooling and docs (`.github/scripts/ci/growth.sh BASE` prints the same). It is for
-information: nothing fails on it, since a limit would reward cramped code and missing tests.
-
-## Versioning
-
-Releases follow [semantic versioning](https://semver.org/) and are cut by hand ([docs/CI.md](docs/CI.md),
-"Releasing"). The bump comes from the unreleased changelog entries' kinds, and the largest one wins
-(`changie next auto` prints the next version):
-
-| Kind | Bump |
-| --- | --- |
-| Fixed, Security | patch: `v1.2.3` → `v1.2.4` |
-| Added, Deprecated | minor: `v1.2.3` → `v1.3.0` |
-| Changed, Removed | major: `v1.2.3` → `v2.0.0` |
-
-So file a change as Changed or Removed only when it breaks something a user relies on.
-
-### Before a release
-
-Run the end-to-end suite against a pool built from `main` (`.github/scripts/e2e/e2e.sh check <its
-label>`, docs/CI.md, "End to end"): CI tests the runner on hosted runners, and a release is the
-first time many machines run it.
-
-Then look for what can go, in a pull request of its own before the release's:
-
-- **What has each check found?** For each tool, nightly check and hook: has it found anything since
-  it was added, and does something else cover it? One that has found nothing and is covered goes.
-  Checks for failures that are rare but serious, such as the store's crash recovery, stay whatever
-  they have found. Tests are never removed to lower the line count.
-- **Scripts nothing runs.** Every script under `.github/scripts/` and `runner/tools/` is run by CI, a
-  hook or another script, or says that it is run by hand and which page describes it. Remove the
-  others.
-- **Vendored code and dependencies.** Only what the runner uses, and one version of each.
-- **Experiments whose release this is.** Keep or remove each one, as its issue says.
-
-## Changelog
-
-[docs/CHANGELOG.md](docs/CHANGELOG.md) is kept with [changie](https://changie.dev). Each change is a
-file under `.changes/unreleased/`, made in the pull request that makes the change:
+### Changelog
 
 ```sh
 changie new --interactive=false --component "Jobs and steps" --kind Fixed \
   --body "What changed, for someone running the runner" --custom PR=123
 ```
 
-Use the command rather than writing the YAML by hand, so the file names don't collide across pull
-requests. The release batches the entries into the version's notes (`changie batch auto &&
-changie merge`), which are also its GitHub release's notes.
+The areas for `--component` are in [.changie.yaml](.changie.yaml). Write one or two plain sentences,
+200 characters at most: what works now, or what to do differently. A change only to docs, tests or
+CI needs no entry.
 
-Release notes are read by people deciding whether to update, so an entry is one or two plain
-sentences, 200 characters at most (`changie new` refuses more): what works now, or what to do
-differently. How the bug worked, what was measured and which tests cover it belong in the pull
-request; how to use a setting belongs in its docs page.
+Releases follow [semantic versioning](https://semver.org/). The kinds of the unreleased entries set
+the next version, and the largest wins:
 
-`--component` is the area it is about, one of the list in `.changie.yaml`: the notes are grouped by
-it. `PR` is the pull request's number, which becomes a link; leave it out while there is none.
+| Kind | Next version |
+|---|---|
+| Fixed, Security | patch, `v1.2.3` to `v1.2.4` |
+| Added, Deprecated | minor, `v1.2.3` to `v1.3.0` |
+| Changed, Removed | major, `v1.2.3` to `v2.0.0`: only for what breaks something a user relies on |
 
-The release then edits its `.changes/vX.Y.Z.md`, before `changie merge`:
+### Keep it small
 
-- a sentence or two at the top saying what the release is for;
-- "Before you upgrade", with everything that behaves differently or needs doing, if anything does;
-- the pull request's link where an entry has none;
-- one entry where several describe one change.
+- **Replacing means deleting.** Remove the old version in the same pull request, or name the release
+  that will.
+- **A new setting needs a reason** why a good default is not enough. Describe it in
+  `deploy/runner.env.example`.
+- **An experiment names an open issue** that says what decides whether it stays.
+- **A declaration is `pub`** only when another file uses it.
+- **A script stays** only if CI, a hook or a named person runs it.
 
 ## Code style
 
-[docs/STYLE.md](docs/STYLE.md): Zig's style guide for names, semantic compression for when to make
-an abstraction, Locality of Behaviour for where code lives, and TigerStyle for the rest, in that
-order when they disagree.
+`zig fmt` formats the code. Beyond that:
 
-Two project rules:
+- **Names** follow Zig's own style guide: functions `camelCase`, types `TitleCase`, the rest
+  `snake_case`. Use GitHub's word where it has one. Avoid names that say nothing, such as `utils`.
+- **Extract code when it repeats**, not when it is long. A function whose steps happen once stays
+  whole.
+- **Keep things where they are read.** Prefer a few deep files. Tests go at the bottom of the file
+  they test, and test support in `runner/src/testing/`.
+- **Assert only what would be a bug in this code.** A failed assertion stops every job of the
+  process. Check what comes from a workflow, a registry or the network, and return an error.
+- **Comments say why**, not what. Name other code in backticks, and update what cites it when you
+  rename it.
+- **Lines are at most 100 columns.** `zig fmt` does not wrap them for you.
+- **Moving code** is a pull request of its own, with no change in behaviour.
 
-- **Native ports, not dependencies.** GitHub runner features are reimplemented in Zig here. Node,
-  .NET and other tools appear only as test oracles, which the `compare` workflow checks the Zig code
-  against.
-- **Fixes live in the runner.** Performance and portability come from the runner's own code, never
-  from tuning the host it runs on.
+Three rules come from bugs the runner has had:
 
-## Review and merging
+- **Refuse, never ignore.** If a job asks for something the runner cannot do, fail in "Set up job"
+  and name it.
+- **A cancel is not a failure.** Pass `error.Canceled` on. Never catch it, log it as an error, or
+  report it as a failed job.
+- **The step cache never replays wrongly.** What changes a step's result is part of its key, or the
+  step is not stored.
 
-The project has one maintainer, and most of its changes are written by AI coding agents working
-for them. Merging needs no human approval, and no second person reviews a change. What gates a
-merge is:
+## Where to start
 
-- **The merge queue's required checks** ([docs/CI.md](docs/CI.md), "Required checks"), run again on
-  top of `main`. The queue merges nothing that fails one.
-- **A review by an agent that did not write the change**, reading the diff on its own. Its findings
-  are fixed, or answered, before the change is queued.
-- **The maintainer queueing it** (or turning on auto-merge).
+Each of these has a table or a `switch` to add to, and tests to copy at the bottom of the file. If
+the docs list what the runner supports there, update them too.
 
-Workflows from outside contributors' pull requests wait for the maintainer's approval before they
-run.
+**An endpoint of the Docker API.** Add an entry to `endpoints` and `Route` in
+[native/docker_api.zig](runner/src/native/docker_api.zig). The compiler then asks for its case in
+`route`. An endpoint must never give a step something it could not already do. Test it with a
+request shaped like the real `docker` command's. `GET /images/{name}/history` is not served yet.
 
-`main` keeps a linear history: the merge queue rebases each pull request's commits onto `main`, and
-the branch ruleset refuses merge commits. To bring a branch up to date, rebase it (`git rebase
-origin/main`, then `git push --force-with-lease`); don't merge `main` into it. A pull request
-stacked on another is rebased onto its base the same way (`git rebase --onto`).
+**An option of `container:` or a service.** `parseIn` in
+[native/container_options.zig](runner/src/native/container_options.zig) reads it or refuses it.
+`readContainerOptions` in `native/Backend.zig` applies it to a job's container, and `startOne` in
+`native/services.zig` to a service. If a step can see the difference, add the option to `opts_key`
+in `setUpSandboxOptions`, which makes it part of the step's key. `--ulimit` is refused today.
+
+**A Dockerfile instruction or flag.** In
+[native/dockerfile.zig](runner/src/native/dockerfile.zig), `parse` reads the file, `plan` works out
+each instruction and its key, and `build` makes the layers. What a flag changes belongs in the key.
+Add a Dockerfile to `runner/tools/dockerfile_oracle/`, which
+`.github/scripts/compare/dockerfile-diff.sh` builds with BuildKit too and compares. `COPY --exclude`
+is refused today.
+
+**An expression function.** Add it to `functions` and `callFunction` in
+[expr.zig](runner/src/expr.zig). It must answer as GitHub does, errors included.
+`.github/scripts/test/expr-conformance.sh` runs GitHub's own test cases. When more of them pass, run
+it with `--update`. `git show 31e7824e`, which added `case()`, is a model.
+
+## Decision records
+
+A decision record says why we chose one way over another, for whoever is about to change it. Add one
+when your change makes a choice that binds later changes and that the code does not explain. How
+something works is not a decision.
+
+1. Copy a file in [docs/decisions/](docs/decisions/) to the next free number, as
+   `NNNN-short-name.md`. Its heading starts with the same number.
+2. Write three short sections: Why, Decision, What follows. Name what you rejected.
+3. In the header, `governs` lists the parts it binds, by their names in
+   [docs/ontology/map.ttl](docs/ontology/map.ttl). Leave it out if there are none. To replace an
+   older record, list its file name without `.md` in `replaces`, and set its status to `replaced`.
+4. Run `.github/scripts/lint/docs.sh --fix`, which checks the records and rewrites
+   [docs/README.md](docs/README.md). Don't edit that page's tables by hand.
+
+## How CI is organised
+
+A step in a workflow is mostly one script in `.github/scripts/`, so you can run it yourself.
+
+| Workflow | When | What it checks |
+|---|---|---|
+| `lint` | pull requests, queue, `main` | Formatting, linters, the changelog, the docs' map |
+| `test` | pull requests, queue, `main` | The tests on x86_64 and arm64, and under ThreadSanitizer; as root in the queue |
+| `e2e` | queue | The built runner against GitHub, Gitea and Forgejo |
+| `release` | pull requests, queue, tags | The binaries and the image; a tag publishes them |
+| `security`, `codeql` | pull requests, weekly | Secrets, dependencies and known mistakes |
+| `store model` | changes to the layer store, weekly | The store's locking, with SPIN |
+| `analysis` | nightly; shorter on pull requests that change the code | Fuzzing, Valgrind, races, stress |
+| `compare` | weekly | Our answers against other implementations' |
+
+The slowest jobs run only in the merge queue, so a green pull request can still fail there. A change
+to docs or comments alone skips the heavy jobs.
+
+### When a check fails
+
+1. Open the job. The failing step's name leads you to its script in the workflow file.
+2. Run that script on your machine. Most say what to do.
+3. If your change is not the cause, look for an open issue, then run the job again. Don't raise a
+   limit or skip a test to get past it.
+
+| Check | Usual fix |
+|---|---|
+| Format check | `zig fmt build.zig build.zig.zon src tools`, in `runner/` |
+| ZLint (suppressed-errors) | Handle the error. If ignoring it is right, run `.github/scripts/lint/zlint.sh suppressed-errors --update` and say why in the pull request |
+| Unsafe constructs ratchet | Avoid the new cast, or run `.github/scripts/lint/unsafe-ratchet.sh --update` and say why |
+| The docs' map and index | `.github/scripts/lint/docs.sh --fix` |
+| Secrets | If it is a real secret, revoke it first. If not, allow it in `.gitleaks.toml`, saying why |
+
+## Release
+
+For the maintainer. Look first for what can go: experiments that are over, scripts nothing runs.
+
+1. On a `release/vX.Y.Z` branch, run `changie batch auto`. Edit `.changes/vX.Y.Z.md` into notes a
+   reader can use, with a "Before you upgrade" part if anything needs doing. Run `changie merge`,
+   which also sets the version in `runner/build.zig.zon`. Merge it as any pull request.
+2. Try `main` on a pool of your own: `.github/scripts/e2e/e2e.sh check LABEL`.
+3. Check that `main`'s own CI is green, then tag the merged commit:
+   `git tag -a vX.Y.Z -m vX.Y.Z COMMIT && git push origin vX.Y.Z`. `release.yml` does the rest.
