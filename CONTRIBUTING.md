@@ -27,13 +27,15 @@ zig build test
 ## Run the tests
 
 `.github/scripts/test/zig-test.sh` runs the same tests faster, because it skips compiling Zig's
-build system. The header of the script lists its settings. The ones you will use:
+build system. The settings you will use:
 
 | Command, from the repository's root | What it does |
 |---|---|
 | `ZIG_TEST_FILTER="native eviction" .github/scripts/test/zig-test.sh` | Only the tests whose names contain that |
 | `ZIG_TEST_TIMES=1 .github/scripts/test/zig-test.sh` | Prints how long each test took |
 | `ZIG_TEST_FULL=1 .github/scripts/test/zig-test.sh` | Every case of the tests that otherwise try a sample |
+| `ZIG_TEST_SANITIZE_THREAD=1 .github/scripts/test/zig-test.sh` | Under ThreadSanitizer, which reports data races |
+| `ZIG_TEST_IN_CONTAINER=1 .github/scripts/test/zig-test.sh` | In a Docker container, so on overlayfs |
 
 A test that needs something your machine lacks is skipped and says why.
 
@@ -75,8 +77,14 @@ leaves out all of them. After adding a check to `checks.sh`, run `.githooks/lib/
 ### Run the checks on another host
 
 `ZR_HOOKS_REMOTE=user@host git push` runs pre-push's checks on a Linux machine over ssh, and pushes
-from yours. The host needs git, Zig and Docker, and no access to the project.
-[.githooks/lib/remote.sh](.githooks/lib/remote.sh) lists the other settings.
+from yours. The host needs git, Zig and Docker, and no access to the project. Optional settings:
+
+| Variable | What it sets |
+|---|---|
+| `ZR_HOOKS_REMOTE_SSH` | The ssh command, if not `ssh` |
+| `ZR_HOOKS_REMOTE_DIR` | The host's copy of the project, if not `zig-runner-hooks` |
+| `ZR_HOOKS_REMOTE_LOCK` | A lock file shared with the host's other heavy work |
+| `ZR_HOOKS_REMOTE_PATH` | Directories to put first on the host's `PATH` |
 
 ## Make a change
 
