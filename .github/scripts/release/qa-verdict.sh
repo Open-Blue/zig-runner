@@ -10,7 +10,7 @@
 #
 # A pass is: the build of the commit's release binaries passed, every lane QA_POOL named (x86_64,
 # arm64) passed, and the commit's own runner already served real jobs: the merge queue's "End to
-# end" (ci.yml) on this same commit passed. The queue fast-forwards main to the commit it tested,
+# end" (e2e.yml) on this same commit passed. The queue fast-forwards main to the commit it tested,
 # so a commit that reached main through it has one; one pushed past the queue has none, and fails
 # here, as a release from it would ship a runner no real job ran on.
 #
@@ -57,7 +57,7 @@ decide() {
 	[[ $build == success ]] || reasons+=("the build of the commit's binaries: $build")
 	[[ $tests == success ]] || reasons+=("the lanes $(jq -r 'join(", ")' <<<"$lanes"): $tests")
 	# The merge queue's End to end on this commit: every one that ran (not skipped) passed, and one did.
-	if ! run=$(runs ci.yml "$sha" '["merge_group"]'); then
+	if ! run=$(runs e2e.yml "$sha" '["merge_group"]'); then
 		e2e=unreadable
 	else
 		seen=0

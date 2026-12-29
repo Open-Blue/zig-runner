@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The merge queue's fail-fast: CI's "Queue fail-fast" job (ci.yml, merge groups only). It watches
+# The merge queue's fail-fast: the "Queue fail-fast" job (merge-queue.yml). It watches
 # the merge group's commit, and when a check the base branch's rulesets require has failed, it
-# cancels every workflow run of that commit still going (ci's own last), so the group's other jobs
+# cancels every workflow run of that commit still going (this one last), so the group's other jobs
 # stop holding runners for a group that cannot merge. It ends when one has failed (exit 1, naming
 # it) or when every required check has passed or been skipped (exit 0).
 #
@@ -52,7 +52,7 @@ cancel_all() {
 		echo "queue-fail-fast: cancelling run $id"
 		call POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/cancel" >/dev/null || echo "::warning title=queue-fail-fast::could not cancel run $id"
 	done
-	echo "queue-fail-fast: cancelling this run ($GITHUB_RUN_ID), its own other jobs with it"
+	echo "queue-fail-fast: cancelling this run ($GITHUB_RUN_ID)"
 	call POST "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel" >/dev/null || echo "::warning title=queue-fail-fast::could not cancel this run"
 }
 

@@ -38,14 +38,14 @@ runners carries.
 ### The pre-prod pool
 
 Pull requests and merge groups used to wait 5 to 24 minutes (at most about 40) for one of the 20
-hosted runners a free plan has at once, for jobs that take 5 to 10; one `ci` run is 13 jobs. The
+hosted runners a free plan has at once, for jobs that take 5 to 10; one change's checks are 13 jobs and more. The
 pool takes the jobs it can run off that queue:
 
 | Job | Where |
 | --- | --- |
-| `ci`'s Tests (x86_64), Database tests; `release`'s Binaries (check), Binaries (same as zig build), Release builds | the pool, x86_64 |
-| `ci`'s Tests (arm64); `release`'s Release builds (arm64) | the pool, arm64 |
-| `ci`'s Tests (x86_64, cold) and Tests (arm64, cold), the merge queue only | GitHub's runners, cold, so a build that works only warm, or only on the pool, still fails before `main`, and the rootless native tests run on every merge |
+| `test`'s Tests (x86_64), Database tests; `release`'s Binaries (check), Binaries (same as zig build), Release builds | the pool, x86_64 |
+| `test`'s Tests (arm64); `release`'s Release builds (arm64) | the pool, arm64 |
+| `test`'s Tests (x86_64, cold) and Tests (arm64, cold), the merge queue only | GitHub's runners, cold, so a build that works only warm, or only on the pool, still fails before `main`, and the rootless native tests run on every merge |
 | Root tests, End to end, Live gitea and forgejo, Workflows, `release`'s Image | GitHub's runner (docs/CI.md, "Where jobs run", says why each) |
 
 On the pool, a Tests job runs `zig build test` (`.github/scripts/test/self-hosted-test.sh`), as prod
@@ -175,7 +175,7 @@ external contributors" makes a maintainer approve every fork's run first, wherev
 
 Ring 3 of #550, the last: each commit of `main` gets its own runner build, run on the project's
 own machines, and a pass or fail that `release` asks for by commit before it publishes a tag.
-`.github/workflows/qa.yml` runs on every push to `main`; prod still runs `main`'s `ci` as before.
+`.github/workflows/qa.yml` runs on every push to `main`; prod still runs `main`'s `test` as before.
 docs/CI.md, "The QA ring", has its jobs and what a pass means.
 
 The QA runners are the pre-prod machines, each with a second unit beside its pre-prod one,

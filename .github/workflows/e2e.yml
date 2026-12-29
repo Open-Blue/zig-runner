@@ -1,0 +1,275 @@
+name: e2e
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+
+permissions: {}
+
+concurrency:
+  group: e2e-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Changes
+    if: github.event_name == 'merge_group'
+    runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read # to check out the code and fetch the base
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Docs only, or code
+        id: changes
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+        run: .github/scripts/ci/changes.sh "$BASE"
+
+  e2e:
+    name: End to end
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && github.event_name == 'merge_group' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    environment: e2e
+    env:
+      E2E_TIMEOUT: 240
+      E2E_SUITE_LIMIT: 300
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Runner image preflight
+        run: .github/scripts/ci/image-preflight.sh docker
+
+      - name: Whether the suite's GitHub App is set up
+        id: go
+        env:
+          HAVE_KEY: ${{ secrets.E2E_GH_APP_PRIVATE_KEY != '' }}
+          APP_ID: ${{ vars.E2E_GH_APP_ID }}
+        run: |
+          if [ "$HAVE_KEY" != true ] || [ -z "$APP_ID" ]; then
+            echo "::notice::End to end skipped: the e2e environment's secret E2E_GH_APP_PRIVATE_KEY or variable E2E_GH_APP_ID is not available (a pull request from a fork, or not set up yet)"
+            echo "run=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "run=true" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Zig
+        if: steps.go.outputs.run == 'true'
+        run: .github/scripts/setup/install-zig.sh
+
+      - name: Rust build cache
+        if: steps.go.outputs.run == 'true' && runner.environment == 'github-hosted'
+        uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
+        with:
+          name: e2e
+          tools: stable
+
+      - name: Build the runner
+        if: steps.go.outputs.run == 'true'
+        run: .github/scripts/e2e/e2e.sh build "$RUNNER_TEMP/zig-runner"
+
+      - name: The native rootfs's cache key
+        if: steps.go.outputs.run == 'true'
+        id: rootfs_key
+        run: echo "key=$(.github/scripts/e2e/e2e.sh rootfs-key)" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.go.outputs.run == 'true'
+        id: rootfs_cache
+        with:
+          path: ${{ runner.temp }}/e2e-rootfs-cache
+          key: ${{ steps.rootfs_key.outputs.key }}
+
+      - name: Make the native rootfs
+        if: steps.go.outputs.run == 'true'
+        env:
+          E2E_ROOTFS_CACHE: ${{ runner.temp }}/e2e-rootfs-cache
+          ROOTFS_HIT: ${{ steps.rootfs_cache.outputs.cache-hit }}
+          ROOTFS_KEY: ${{ steps.rootfs_key.outputs.key }}
+        run: |
+          echo "rootfs cache: $([ "$ROOTFS_HIT" = true ] && echo hit || echo "miss, built with apt"), key $ROOTFS_KEY"
+          mkdir -p "$RUNNER_TEMP/e2e"
+          nohup .github/scripts/e2e/e2e.sh rootfs "$RUNNER_TEMP/zig-runner" >"$RUNNER_TEMP/e2e/rootfs.log" 2>&1 &
+
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        if: steps.go.outputs.run == 'true'
+        id: app
+        with:
+          client-id: ${{ vars.E2E_GH_APP_ID }}
+          private-key: ${{ secrets.E2E_GH_APP_PRIVATE_KEY }}
+          owner: Open-Blue
+          repositories: runner-bench
+          permission-actions: write
+
+      - name: The runner's key
+        if: steps.go.outputs.run == 'true'
+        env:
+          KEY: ${{ secrets.E2E_GH_APP_PRIVATE_KEY }}
+        run: (umask 077 && printf '%s\n' "$KEY" >"$RUNNER_TEMP/e2e-app.pem")
+
+      - name: End to end, native
+        if: ${{ !cancelled() && steps.go.outputs.run == 'true' }}
+        timeout-minutes: 12
+        env:
+          GH_APP_ID: ${{ vars.E2E_GH_APP_ID }}
+          E2E_GH_TOKEN: ${{ steps.app.outputs.token }}
+          E2E_ZIG_RUNNER_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          label="e2e-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-native"
+          GH_APP_PRIVATE_KEY_FILE="$RUNNER_TEMP/e2e-app.pem" .github/scripts/e2e/e2e.sh start "$RUNNER_TEMP/zig-runner" native "$label"
+          status=0
+          .github/scripts/e2e/e2e.sh check "$label" native || status=$?
+          .github/scripts/e2e/e2e.sh stop || status=1
+          exit "$status"
+
+      - name: The runner's log, on a failure
+        if: ${{ failure() && steps.go.outputs.run == 'true' }}
+        run: .github/scripts/e2e/e2e.sh logs
+
+      - name: Clean up
+        if: ${{ always() && steps.go.outputs.run == 'true' }}
+        run: |
+          .github/scripts/e2e/e2e.sh stop || true
+          rm -f "$RUNNER_TEMP/e2e-app.pem"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.go.outputs.run == 'true' }}
+        with:
+          name: e2e-timings
+          path: ${{ runner.temp }}/e2e/timings.tsv
+          if-no-files-found: ignore
+
+  e2e-rootfs:
+    name: End to end rootfs cache
+    if: github.event_name == 'push'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The native rootfs's cache key
+        id: rootfs_key
+        run: echo "key=$(.github/scripts/e2e/e2e.sh rootfs-key)" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: rootfs_cache
+        with:
+          path: ${{ runner.temp }}/e2e-rootfs-cache
+          key: ${{ steps.rootfs_key.outputs.key }}
+          lookup-only: true
+
+      - name: Install Zig
+        if: steps.rootfs_cache.outputs.cache-hit != 'true'
+        run: .github/scripts/setup/install-zig.sh
+
+      - name: Rust build cache
+        if: steps.rootfs_cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
+        with:
+          name: e2e
+          tools: stable
+
+      - name: Build the runner
+        if: steps.rootfs_cache.outputs.cache-hit != 'true'
+        run: .github/scripts/e2e/e2e.sh build "$RUNNER_TEMP/zig-runner"
+
+      - name: Make the native rootfs
+        if: steps.rootfs_cache.outputs.cache-hit != 'true'
+        env:
+          E2E_ROOTFS_CACHE: ${{ runner.temp }}/e2e-rootfs-cache
+          E2E_ROOTFS_CACHE_SAVE: "1"
+        run: |
+          .github/scripts/e2e/e2e.sh rootfs "$RUNNER_TEMP/zig-runner"
+          test -s "$E2E_ROOTFS_CACHE/rootfs.tar"
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.rootfs_cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/e2e-rootfs-cache
+          key: ${{ steps.rootfs_key.outputs.key }}
+
+  forge-live-build:
+    name: Live runner build
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && github.event_name == 'merge_group' }}
+    runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Zig
+        run: .github/scripts/setup/install-zig.sh
+
+      - name: Build the runner
+        run: .github/scripts/e2e/e2e.sh build "$RUNNER_TEMP/zig-runner"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: forge-live-runner
+          path: ${{ runner.temp }}/zig-runner
+          if-no-files-found: error
+          retention-days: 1
+
+  forge-live:
+    name: Live ${{ matrix.forge }}
+    needs: forge-live-build
+    if: ${{ !cancelled() && needs.forge-live-build.result == 'success' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read # to check out the code
+    strategy:
+      fail-fast: false
+      matrix:
+        forge: [gitea, forgejo]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: forge-live-runner
+          path: ${{ runner.temp }}
+
+      - name: The runner
+        run: |
+          chmod +x "$RUNNER_TEMP/zig-runner"
+          "$RUNNER_TEMP/zig-runner" --version
+
+      - name: Run the workflows
+        env:
+          ZR_FORGE_DIR: ${{ runner.temp }}/forge-live
+          ZR_FORGE_LOCK: ${{ runner.temp }}/forge-live.lock
+          FORGE: ${{ matrix.forge }}
+        run: .github/scripts/e2e/forge-live.sh --forge "$FORGE" --bin "$RUNNER_TEMP/zig-runner"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: forge-live-${{ matrix.forge }}
+          path: |
+            ${{ runner.temp }}/forge-live/run-*/runner.log
+            ${{ runner.temp }}/forge-live/run-*/runner-pick.log
+            ${{ runner.temp }}/forge-live/run-*/runner-peer.log
+            ${{ runner.temp }}/forge-live/run-*/runner-lost.log
+            ${{ runner.temp }}/forge-live/run-*/proxy.log
+          if-no-files-found: ignore

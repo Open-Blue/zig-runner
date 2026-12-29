@@ -15,7 +15,7 @@
 # RUNNER_TRUSTED_REFS has refs/heads/main): `e2e.sh check laptop`. gh's own login is used, or
 # E2E_GH_TOKEN (Actions: read and write on runner-bench) when set. BACKEND only labels the timings.
 #
-# CI's "End to end" job (ci.yml) builds the runner and serves the suite itself, on GitHub's runner,
+# CI's "End to end" job (e2e.yml) builds the runner and serves the suite itself, on GitHub's runner,
 # root through sudo:
 #
 #   e2e.sh build BIN [tsan]         the runner, x86_64 ReleaseSafe, compiled directly (zig-modules.sh);
@@ -26,6 +26,7 @@
 #   e2e.sh start BIN BACKEND LABEL  a pool of the runner, in the background, serving LABEL
 #   e2e.sh stop                     stop it, as a deployment stops it (SIGTERM); fails if it has
 #                                   not stopped 60 s on (it is then killed)
+#   e2e.sh logs                        the rootfs's and the runners' logs, for a failed job
 #   e2e.sh races BACKEND            fails on a ThreadSanitizer report in that pass's runner log or
 #                                   job logs (a tsan build's; stop the runner first)
 #
@@ -50,7 +51,7 @@ repo=${E2E_REPO:-Open-Blue/runner-bench}
 ref=${E2E_REF:-main}
 timeout=${E2E_TIMEOUT:-600}
 # `check`'s own clock, from the script's start: every wait ends by suite_end, and the reads after
-# it (the jobs' lists and logs) by hard_end, so that the step's limit in ci.yml is never what ends it.
+# it (the jobs' lists and logs) by hard_end, so that the step's limit in e2e.yml is never what ends it.
 suite_end=$((SECONDS + ${E2E_SUITE_LIMIT:-1800}))
 hard_end=$((suite_end + 90))
 out=${E2E_OUT:-${RUNNER_TEMP:-/tmp}/e2e}
@@ -99,7 +100,7 @@ build() {
 # script its own (--provision-script). Writes $rootfs.ok, or $rootfs.failed, which `start` waits on,
 # and its pid to $out/rootfs.pid, so that `start` can tell a build that is slow from one that died.
 #
-# From E2E_ROOTFS_CACHE instead, when it holds a rootfs (rootfs.tar, restored by ci.yml's
+# From E2E_ROOTFS_CACHE instead, when it holds a rootfs (rootfs.tar, restored by e2e.yml's
 # actions/cache under `rootfs_key`) whose recipe (rootfs.recipe: the image, the architecture and
 # the provision script's hash) is this binary's: apt from Ubuntu's archive, which has run at
 # 20 MB a minute and failed the job at its 240 s wait, then only runs when what makes the rootfs
@@ -148,7 +149,7 @@ make_rootfs() {
 		docker export "$rootfs_container" | sudo tar -x -C "$rootfs"; then
 		# The provisioning stamp, as the recipe makes it (docs/native-backend.md, "The rootfs").
 		sudo touch "$rootfs/.zig-runner-provisioned"
-		# For actions/cache to save (a push to main, ci.yml): written before the .ok, so a caller
+		# For actions/cache to save (a push to main, e2e.yml): written before the .ok, so a caller
 		# that waits on it finds the tar whole. The runner user's file, of root's tar.
 		if [[ -n $cache && ${E2E_ROOTFS_CACHE_SAVE:-} == 1 ]]; then
 			mkdir -p "$cache"
@@ -249,7 +250,7 @@ start() {
 	# Native is the only backend; BACKEND stays an argument as it names the pass's logs and timings.
 	[[ $backend == native ]] || usage
 	wait_rootfs
-	# Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; the helper lifts it, as ci.yml's Test does.
+	# Ubuntu's AppArmor (24.04 on) blocks unprivileged user namespaces; the helper lifts it, as test.yml's Test does.
 	.github/scripts/setup/allow-userns.sh
 	log=$out/runner-$backend.log
 	# One runner per job the suite runs at once (eight), on a machine that is the suite's alone:
@@ -334,7 +335,7 @@ stuck_runner() {
 
 # A ThreadSanitizer report anywhere in a pass's logs: the runner's own (its threads), and the
 # jobs' (a helper's report is the step's failure). Each report is printed, with any token-shaped
-# string masked, as ci.yml's log step does, and only as text: the jobs' logs hold their workflow
+# string masked, as `logs` does, and only as text: the jobs' logs hold their workflow
 # commands.
 races() {
 	local backend=${1:?} f n total=0 stop
@@ -743,12 +744,27 @@ check() {
 	echo "e2e ($backend): every check passed"
 }
 
+# The workflow commands in a log are not this job's, so they are off while it prints, and tokens are cut out.
+logs() {
+	local f stop
+	for f in "$out"/rootfs.log "$out"/runner-*.log; do
+		[[ -e $f ]] || continue
+		stop="e2e-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+		echo "::group::$(basename "$f")"
+		echo "::stop-commands::$stop"
+		tail -n 300 "$f" | sed -E 's/(gh[opsu]|github_pat)_[A-Za-z0-9_]{20,}/***/g'
+		echo "::$stop::"
+		echo "::endgroup::"
+	done
+}
+
 case ${1:-} in
 build) build "${2:?}" "${3:-}" ;;
 rootfs) make_rootfs "${2:?}" ;;
 rootfs-key) rootfs_key ;;
 start) start "$@" ;;
 stop) stop ;;
+logs) logs ;;
 distinct-jobs) distinct_jobs ;;
 races) races "${2:?}" ;;
 check) check "$@" ;;
