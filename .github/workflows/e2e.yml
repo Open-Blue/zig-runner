@@ -90,15 +90,16 @@ jobs:
         with:
           path: ${{ runner.temp }}/e2e-rootfs-cache
           key: ${{ steps.rootfs_key.outputs.key }}
+          restore-keys: e2e-rootfs-v1-Linux-amd64- # e2e.sh uses it only if its recipe is this one's
 
       - name: Make the native rootfs
         if: steps.go.outputs.run == 'true'
         env:
           E2E_ROOTFS_CACHE: ${{ runner.temp }}/e2e-rootfs-cache
-          ROOTFS_HIT: ${{ steps.rootfs_cache.outputs.cache-hit }}
+          ROOTFS_FOUND: ${{ steps.rootfs_cache.outputs.cache-matched-key }}
           ROOTFS_KEY: ${{ steps.rootfs_key.outputs.key }}
         run: |
-          echo "rootfs cache: $([ "$ROOTFS_HIT" = true ] && echo hit || echo "miss, built with apt"), key $ROOTFS_KEY"
+          echo "rootfs cache: wanted $ROOTFS_KEY, found ${ROOTFS_FOUND:-none}"
           mkdir -p "$RUNNER_TEMP/e2e"
           nohup .github/scripts/e2e/e2e.sh rootfs "$RUNNER_TEMP/zig-runner" >"$RUNNER_TEMP/e2e/rootfs.log" 2>&1 &
 
@@ -120,7 +121,7 @@ jobs:
 
       - name: End to end, native
         if: ${{ !cancelled() && steps.go.outputs.run == 'true' }}
-        timeout-minutes: 12
+        timeout-minutes: 20
         env:
           GH_APP_ID: ${{ vars.E2E_GH_APP_ID }}
           E2E_GH_TOKEN: ${{ steps.app.outputs.token }}

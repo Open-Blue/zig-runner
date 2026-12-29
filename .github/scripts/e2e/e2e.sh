@@ -6,6 +6,7 @@ cd "$(dirname "$0")/../../.."
 repo=${E2E_REPO:-Open-Blue/runner-bench}
 ref=${E2E_REF:-main}
 timeout=${E2E_TIMEOUT:-600}
+rootfs_timeout=${E2E_ROOTFS_TIMEOUT:-600}
 suite_end=$((SECONDS + ${E2E_SUITE_LIMIT:-1800}))
 hard_end=$((suite_end + 90))
 out=${E2E_OUT:-${RUNNER_TEMP:-/tmp}/e2e}
@@ -124,7 +125,7 @@ rootfs_status() {
 }
 
 wait_rootfs() {
-	local start=$SECONDS deadline=$((SECONDS + timeout)) pid="" waited=0 next=60 status="none taken yet" said=0
+	local start=$SECONDS deadline=$((SECONDS + rootfs_timeout)) pid="" waited=0 next=60 status="none taken yet" said=0
 	while ((SECONDS < deadline)); do
 		if ((! said)) && grep -aqE '^(rootfs: (apt held|from the cache)|apt.sh: )' "$out/rootfs.log" 2>/dev/null; then
 			grep -aE '^(rootfs: (apt held|from the cache|not (in|from) the cache)|apt.sh: )' "$out/rootfs.log" | head -n 8
