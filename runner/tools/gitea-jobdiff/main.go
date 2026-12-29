@@ -4,7 +4,7 @@
 // normalized JSON, one line for each task: its steps with their kind, `uses`, `run` text, `if`, `with` and `env`, and its
 // env, container, services, defaults, outputs and matrix. The runner's side,
 // runner/tools/giteajobcorpus.zig, builds the job.Job from the same task and compares the two.
-// .github/scripts/gitea-job-diff.sh does all of it.
+// .github/scripts/compare/gitea-job-diff.sh does all of it.
 //
 //	go run . -out <answers.jsonl> <corpus dir>
 //

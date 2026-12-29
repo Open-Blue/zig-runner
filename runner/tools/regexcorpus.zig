@@ -1,4 +1,4 @@
-//! The Zig half of `.github/scripts/regex-diff.sh`: compiles each case's pattern with
+//! The Zig half of `.github/scripts/compare/regex-diff.sh`: compiles each case's pattern with
 //! src/regex.zig and compares what it makes of each input with what .NET made of it, as GitHub's
 //! runner compiles problem matchers (tools/regexdiff/reference).
 //!

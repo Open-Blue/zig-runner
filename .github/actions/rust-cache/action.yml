@@ -20,8 +20,8 @@ runs:
     - id: keys
       shell: bash
       env:
-        TOOLS_KEY: rust-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.tools }}-${{ hashFiles('.github/actions/rust-cache/action.yml', '.github/scripts/install-rust.sh', '.github/scripts/install-rust-nightly.sh', '.github/scripts/clippy.sh', 'runner/rust/rust-toolchain.toml') }}
-        TARGET_KEY: rust-target-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ hashFiles('.github/actions/rust-cache/action.yml', 'runner/rust/**', '!runner/rust/target/**', '.github/scripts/build-zr-net.sh', '.github/scripts/cargo-test.sh', '.github/scripts/zig-cc.sh', '.github/scripts/zig-cc-host.sh', '.github/scripts/zig-cc-env.sh', '.github/scripts/zig-ar.sh', '.github/scripts/install-rust.sh', '.github/scripts/install-rust-nightly.sh', '.github/scripts/install-zig.sh') }}
+        TOOLS_KEY: rust-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.tools }}-${{ hashFiles('.github/actions/rust-cache/action.yml', '.github/scripts/setup/install-rust.sh', '.github/scripts/setup/install-rust-nightly.sh', '.github/scripts/lint/clippy.sh', 'runner/rust/rust-toolchain.toml') }}
+        TARGET_KEY: rust-target-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ hashFiles('.github/actions/rust-cache/action.yml', 'runner/rust/**', '!runner/rust/target/**', '.github/scripts/build/build-zr-net.sh', '.github/scripts/test/cargo-test.sh', '.github/scripts/build/zig-cc.sh', '.github/scripts/build/zig-cc-host.sh', '.github/scripts/build/zig-cc-env.sh', '.github/scripts/build/zig-ar.sh', '.github/scripts/setup/install-rust.sh', '.github/scripts/setup/install-rust-nightly.sh', '.github/scripts/setup/install-zig.sh') }}
       run: |
         echo "rust-cache: runner image ${ImageOS:-unset} ${ImageVersion:-unset} (information; not in the keys)"
         echo "tools=$TOOLS_KEY" >>"$GITHUB_OUTPUT"

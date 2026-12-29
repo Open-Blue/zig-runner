@@ -19,10 +19,10 @@ runs=${2:?usage: netbench.sh ROUNDS RUNS VARIANT...}
 shift 2
 here=$(cd "$(dirname "$0")" && pwd)
 scripts=$here/../../.github/scripts
-# shellcheck source=.github/scripts/install-rust.sh
-. "$scripts/install-rust.sh" >&2
-# shellcheck source=.github/scripts/zig-cc-env.sh
-. "$scripts/zig-cc-env.sh"
+# shellcheck source=.github/scripts/setup/install-rust.sh
+. "$scripts/setup/install-rust.sh" >&2
+# shellcheck source=.github/scripts/build/zig-cc-env.sh
+. "$scripts/build/zig-cc-env.sh"
 triple=$(uname -m)-unknown-linux-musl
 zig_cc_env "$triple"
 # An executable, which the library never is: `zig cc` brings musl's start files and libc itself,

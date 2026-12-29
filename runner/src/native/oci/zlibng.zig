@@ -3,7 +3,7 @@
 //! "gzip layers: zlib-ng against std"). std's decoder stays as the oracle: the tests and "fuzz:
 //! zlib-ng" hold this one to it, byte for byte.
 //!
-//! zlib-ng 2.3.3 is vendored in `vendor/zlib-ng` (`.github/scripts/vendor-zlib-ng.sh`) and
+//! zlib-ng 2.3.3 is vendored in `vendor/zlib-ng` (`.github/scripts/build/vendor-zlib-ng.sh`) and
 //! compiled without a libc, as the runner links none: its allocations come from `c_alloc.zig`
 //! (through `vendor/shim/stdlib.h`). Only the inflater is built, with the SIMD each
 //! architecture's baseline has (SSE2, NEON) and no runtime CPU detection.

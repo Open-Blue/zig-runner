@@ -1,6 +1,6 @@
 # cargo-deny (https://github.com/EmbarkStudios/cargo-deny) over zr-net's dependencies: licenses
 # outside the list, known advisories, crates from anywhere but crates.io, and duplicate versions.
-# docs/rust-net.md, "Supply chain"; run by .github/scripts/cargo-deny.sh.
+# docs/rust-net.md, "Supply chain"; run by .github/scripts/lint/cargo-deny.sh.
 [graph]
 targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
 

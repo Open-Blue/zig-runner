@@ -5,12 +5,12 @@ pub fn build(b: *std.Build) void {
     const sanitize_thread = b.option(bool, "sanitize-thread", "Build with ThreadSanitizer") orelse null;
     // musl, as the release is, whatever the machine's libc: the network library is built for musl and
     // two libcs in one process is a crash (zig-modules.sh has the same default). ThreadSanitizer's
-    // runtime needs glibc's loader (.github/scripts/zig-test.sh), so its builds take glibc.
+    // runtime needs glibc's loader (.github/scripts/test/zig-test.sh), so its builds take glibc.
     const target = b.standardTargetOptions(.{ .default_target = .{ .abi = if (sanitize_thread == true) .gnu else .musl } });
     const optimize = b.standardOptimizeOption(.{});
     // Release builds for deployment drop debug info (`zig build -Doptimize=ReleaseSafe -Dstrip`).
     // The release's binaries are built with it and stripped after, the debug info kept beside them
-    // (.github/scripts/split-debug.sh): a -Dstrip build is other code, which no debug info fits.
+    // (.github/scripts/build/split-debug.sh): a -Dstrip build is other code, which no debug info fits.
     const strip = b.option(bool, "strip", "Omit debug information") orelse null;
     // A position-independent executable, static still: the kernel loads it at a random address, so
     // its code is not where an exploit of the runner (root on prod, reading untrusted input) knows
@@ -69,7 +69,7 @@ pub fn build(b: *std.Build) void {
     b.step("hotbench", "Build the hot-path microbenchmarks (tools/hotbench.zig)").dependOn(&b.addInstallArtifact(hotbench, .{}).step);
 
     // `zig build test -Dtest-filter='fuzz: ' -Dfuzz-target=YAML --fuzz=100K`: one fuzz target at a
-    // time from a build of them all, as the analysis workflow runs them (.github/scripts/zig-fuzz.sh).
+    // time from a build of them all, as the analysis workflow runs them (.github/scripts/test/zig-fuzz.sh).
     const test_filters = b.option([]const []const u8, "test-filter", "Only the tests whose names contain this") orelse &.{};
     // `-Dllvm`: the tests compiled by LLVM rather than Zig's own x86_64 backend, which instruments
     // no code for the fuzzer (`--fuzz` then fails on an empty coverage file).
@@ -84,7 +84,7 @@ pub fn build(b: *std.Build) void {
     const shard_tests = b.option(bool, "shard-tests", "Run the tests in several processes (default: unless -Dllvm)") orelse
         (use_llvm != true);
     // `zig build test-compile`: everything `test` compiles, without running it, so that CI can
-    // report the memory peak of the compile and of the run apart (.github/scripts/memory-peak.sh).
+    // report the memory peak of the compile and of the run apart (.github/scripts/test/memory-peak.sh).
     // `test` after it only runs: its compiles are in the cache.
     const compile_step = b.step("test-compile", "Compile the tests, the runner and the test runner without running them");
     compile_step.dependOn(&tests.step);
@@ -176,7 +176,7 @@ fn versionFile(b: *std.Build) std.Build.LazyPath {
 
 /// libzstd's decompressor (`vendor/zstd`, 1.6.0) for the layer path (`src/native/oci/libzstd.zig`),
 /// compiled without a libc, as the runner links none. The files and flags are
-/// `.github/scripts/zig-modules.sh`'s too: "Binaries (same as zig build)" compares the two builds
+/// `.github/scripts/build/zig-modules.sh`'s too: "Binaries (same as zig build)" compares the two builds
 /// byte for byte.
 ///
 /// `-fno-sanitize=undefined`: Zig's trapping checks cost libzstd a fifth of its speed. `-O3` and not
@@ -216,7 +216,7 @@ fn addLibzstd(module: *std.Build.Module) void {
 }
 
 /// zlib-ng's inflater (`vendor/zlib-ng`, 2.3.3) for gzip layers (`src/native/oci/zlibng.zig`),
-/// built like libzstd above (`.github/scripts/zig-modules.sh`, `zig_libzlibng_args`, has the same
+/// built like libzstd above (`.github/scripts/build/zig-modules.sh`, `zig_libzlibng_args`, has the same
 /// files and flags). Without runtime CPU detection: the SIMD each architecture's baseline has
 /// (SSE2, NEON) is compiled in, which a release binary may rely on and which measured 3 times
 /// std's inflater; the AVX2 and other newer code zlib-ng would choose at run time is left out
@@ -272,7 +272,7 @@ fn addLibzlibng(module: *std.Build.Module, arch: std.Target.Cpu.Arch) void {
 }
 
 /// The network library (`rust/zr-net`, docs/rust-net.md): cargo builds it as a static archive for
-/// the target with `zig cc` (`.github/scripts/build-zr-net.sh`, which the release runs too), and the
+/// the target with `zig cc` (`.github/scripts/build/build-zr-net.sh`, which the release runs too), and the
 /// module links it. Rust's standard library is built on libc, so this is where the runner starts
 /// linking musl (Zig's own), and Rust's unwinder (Zig's bundled libunwind) for the symbols std
 /// references even with `panic = "abort"`.
@@ -286,7 +286,7 @@ fn addLibzlibng(module: *std.Build.Module, arch: std.Target.Cpu.Arch) void {
 /// registry, which Cargo.lock pins by checksum.
 fn addZrNet(module: *std.Build.Module, arch: std.Target.Cpu.Arch, abi: std.Target.Abi, sanitize_thread: bool) void {
     const b = module.owner;
-    const cargo = b.addSystemCommand(&.{ "../.github/scripts/build-zr-net.sh", @tagName(arch) });
+    const cargo = b.addSystemCommand(&.{ "../.github/scripts/build/build-zr-net.sh", @tagName(arch) });
     const archive = cargo.addOutputFileArg("libzr_net.a");
     // Under ThreadSanitizer the archive is built instrumented too (nightly Rust, `-Zsanitizer=thread`).
     cargo.addArg(if (sanitize_thread) "tsan" else if (abi.isMusl()) "musl" else "gnu");

@@ -289,7 +289,7 @@ pub const Result = struct {
     /// $GITHUB_STEP_SUMMARY per log step (index = log step - 1; empty when none was written).
     summaries: []const []const u8 = &.{},
     /// On the native backend: where the job's time went, phase by phase (`native/phases.zig`),
-    /// its teardown included, for the runner's own log (.github/scripts/native-phases.sh).
+    /// its teardown included, for the runner's own log (.github/scripts/e2e/native-phases.sh).
     native_phases: ?[]const u8 = null,
     /// With `native_phases`: what the network's rules dropped of the job's traffic.
     blocked: ?nft.Blocked = null,

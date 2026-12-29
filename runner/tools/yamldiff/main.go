@@ -2,7 +2,7 @@
 // actionslib read workflows and action.yml files with) and writes, one JSON line per file, the tree
 // in the shape runner/src/yaml.zig produces: every scalar a string, null for an empty value, `~`
 // and the null words, and mappings as ordered [key, value] pairs. runner/tools/yamlcorpus.zig
-// compares yaml.zig's tree for the same file. .github/scripts/yaml-diff.sh does all of it.
+// compares yaml.zig's tree for the same file. .github/scripts/compare/yaml-diff.sh does all of it.
 //
 //	go run . <file>... > expected.jsonl
 //	go run . -gen 500 -seed 1 -out <dir>     write 500 random YAML files of each kind instead

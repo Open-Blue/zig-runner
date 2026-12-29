@@ -217,7 +217,7 @@ own RSA code (`github/rsa_sign.zig`), as Zig's std only verifies RSA.
 ## Build
 
 - **One recipe.** `build.zig` (`addZrNet`) and `zig-modules.sh` (CI's tests, Valgrind, TSan, e2e,
-  and `build-binaries.sh` for the release) both run `.github/scripts/build-zr-net.sh <arch> <out>`,
+  and `build-binaries.sh` for the release) both run `.github/scripts/build/build-zr-net.sh <arch> <out>`,
   so `zig build` and the release give byte-identical binaries (CI's "Binaries (same as zig
   build)" compares them). Both arches, cross-built on either host. The only C compiler cargo needs
   (for ring) is `zig cc` (`zig-cc.sh`).
@@ -257,12 +257,12 @@ still logged.
 
 `runner/rust/deny.toml` (licenses allow-list: MIT, Apache-2.0, Apache-2.0 WITH LLVM-exception,
 ISC, BSD-3-Clause, Unicode-3.0, Zlib; advisories; crates.io only; wildcards denied), run by
-`.github/scripts/cargo-deny.sh` in `security.yml` on pull requests and weekly. GitHub's dependency
+`.github/scripts/lint/cargo-deny.sh` in `security.yml` on pull requests and weekly. GitHub's dependency
 review reads `Cargo.lock`. `docs/THIRD_PARTY.md` lists the direct dependencies.
 
 ## Validation
 
-- **Tests**: `cargo test` through the C ABI as Zig drives it (`.github/scripts/cargo-test.sh`), and
+- **Tests**: `cargo test` through the C ABI as Zig drives it (`.github/scripts/test/cargo-test.sh`), and
   the Zig suite against in-process servers (`testing/github_testserver.zig`, `ws_server.zig`): phases,
   redirects and credentials, proxies, stale connections, streaming bounds, cancels, the feed's
   frames on the wire.
@@ -289,7 +289,7 @@ idle blocking-pool thread at a test process's end. ring's C is not instrumented.
 ## Risks
 
 - **A panic aborts the runner.** Clippy's `unwrap_used`, `expect_used` and `indexing_slicing` are
-  denied outside tests (`src/lib.rs`), and `.github/scripts/clippy.sh` runs clippy with
+  denied outside tests (`src/lib.rs`), and `.github/scripts/lint/clippy.sh` runs clippy with
   `-D warnings` in CI, with a clippy of the pinned Rust's version.
 - **Two heaps and the runtime's threads** in a small process: counted (`rust=`), and measured at
   about 63 KiB per feed connection.

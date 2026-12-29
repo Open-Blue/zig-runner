@@ -1,5 +1,5 @@
 //! The pre-provisioned default images the runner pulls instead of provisioning (provisioned.zig),
-//! pinned by digest. Written by `.github/scripts/provisioned-pin.sh update` after the
+//! pinned by digest. Written by `.github/scripts/release/provisioned-pin.sh update` after the
 //! "provisioned image" workflow published them, never by hand. An empty digest pins none: the
 //! runner provisions with apt, as it did before there was an image.
 

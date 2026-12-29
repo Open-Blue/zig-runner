@@ -13,7 +13,7 @@
 //! by this thread, and the pages are then moved onto it. Accesses after the move are checked as any
 //! others, so a real race on the grown buffer is still reported.
 //!
-//! `.github/scripts/tsan-mremap-check.sh` checks all of this, and fails once a program without this
+//! `.github/scripts/test/tsan-mremap-check.sh` checks all of this, and fails once a program without this
 //! file is no longer reported: Zig's TSan then intercepts `mremap` (or its page allocator's stopped
 //! mattering), and this file, its import in `main.zig` and the check can go.
 const std = @import("std");

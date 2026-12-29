@@ -11,17 +11,17 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/analysis.yml
-      - .github/scripts/zig-fuzz.sh
-      - .github/scripts/fuzz-group.sh
-      - .github/scripts/zr-net-fuzz.sh
-      - .github/scripts/install-rust-nightly.sh
+      - .github/scripts/test/zig-fuzz.sh
+      - .github/scripts/test/fuzz-group.sh
+      - .github/scripts/test/zr-net-fuzz.sh
+      - .github/scripts/setup/install-rust-nightly.sh
       - runner/rust/**
-      - .github/scripts/zig-valgrind.sh
-      - .github/scripts/changed-tests.sh
+      - .github/scripts/test/zig-valgrind.sh
+      - .github/scripts/ci/changed-tests.sh
       - .github/valgrind.supp
-      - .github/scripts/zig-race-tests.sh
-      - .github/scripts/zig-stress.sh
-      - .github/scripts/store-crash.sh
+      - .github/scripts/test/zig-race-tests.sh
+      - .github/scripts/test/zig-stress.sh
+      - .github/scripts/test/store-crash.sh
       - runner/src/**
       - runner/build.zig
 permissions: {}
@@ -80,7 +80,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: The corpora's key
         id: key
@@ -98,7 +98,7 @@ jobs:
         env:
           TARGETS: ${{ matrix.targets }}
           RUNS: ${{ inputs.runs || (github.event_name == 'pull_request' && '50K' || '') }}
-        run: .github/scripts/fuzz-group.sh "$RUNNER_TEMP/fuzz" "$RUNS" <<<"$TARGETS"
+        run: .github/scripts/test/fuzz-group.sh "$RUNNER_TEMP/fuzz" "$RUNS" <<<"$TARGETS"
 
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
@@ -127,7 +127,7 @@ jobs:
 
       - name: Build the targets
         if: github.event_name == 'pull_request'
-        run: .github/scripts/zr-net-fuzz.sh build
+        run: .github/scripts/test/zr-net-fuzz.sh build
 
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name != 'pull_request'
@@ -138,7 +138,7 @@ jobs:
 
       - name: Fuzz
         if: github.event_name != 'pull_request'
-        run: .github/scripts/zr-net-fuzz.sh run 60
+        run: .github/scripts/test/zr-net-fuzz.sh run 60
 
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
@@ -172,7 +172,7 @@ jobs:
         run: |
           : >"$RUNNER_TEMP/valgrind-tests"
           if [ -n "$BASE" ]; then
-            .github/scripts/changed-tests.sh "$BASE" >"$RUNNER_TEMP/valgrind-tests"
+            .github/scripts/ci/changed-tests.sh "$BASE" >"$RUNNER_TEMP/valgrind-tests"
           fi
           if [ -z "$BASE" ]; then
             echo "mode=all" >>"$GITHUB_OUTPUT"
@@ -191,17 +191,17 @@ jobs:
 
       - name: Install Zig
         if: steps.tests.outputs.mode != 'none'
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Install Valgrind
         if: steps.tests.outputs.mode != 'none'
         run: |
-          sudo .github/scripts/apt.sh install --no-install-recommends valgrind
+          sudo .github/scripts/setup/apt.sh install --no-install-recommends valgrind
           valgrind --version
 
       - name: Every test under memcheck
         if: steps.tests.outputs.mode == 'all'
-        run: .github/scripts/zig-valgrind.sh
+        run: .github/scripts/test/zig-valgrind.sh
 
       - name: The changed tests under memcheck
         if: steps.tests.outputs.mode == 'changed'
@@ -210,7 +210,7 @@ jobs:
           ZIG_VALGRIND_STALL: "480"
         run: |
           mapfile -t tests <"$RUNNER_TEMP/valgrind-tests"
-          .github/scripts/zig-valgrind.sh "${tests[@]}"
+          .github/scripts/test/zig-valgrind.sh "${tests[@]}"
 
   tsan-native:
     name: ThreadSanitizer, native (${{ matrix.arch }})
@@ -235,10 +235,10 @@ jobs:
           persist-credentials: false
 
       - name: Runner image preflight
-        run: .github/scripts/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
+        run: .github/scripts/ci/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Which tests to run
         id: tests
@@ -250,8 +250,8 @@ jobs:
             echo "ThreadSanitizer: every native test"
             exit 0
           fi
-          .github/scripts/changed-tests.sh "$BASE" >"$RUNNER_TEMP/tsan-tests"
-          .github/scripts/changed-tests.sh "$BASE" native >"$RUNNER_TEMP/tsan-tests-root"
+          .github/scripts/ci/changed-tests.sh "$BASE" >"$RUNNER_TEMP/tsan-tests"
+          .github/scripts/ci/changed-tests.sh "$BASE" native >"$RUNNER_TEMP/tsan-tests-root"
           if [ -s "$RUNNER_TEMP/tsan-tests" ]; then
             echo "mode=changed" >>"$GITHUB_OUTPUT"
             echo "ThreadSanitizer: the tests this change adds or edits"
@@ -270,13 +270,13 @@ jobs:
         env:
           MODE: ${{ steps.tests.outputs.mode }}
         run: |
-          .github/scripts/allow-userns.sh
-          .github/scripts/mmap-rnd-bits.sh 28
+          .github/scripts/setup/allow-userns.sh
+          .github/scripts/setup/mmap-rnd-bits.sh 28
           if [ "$MODE" = changed ]; then
             ZIG_TEST_FILTER=$(cat "$RUNNER_TEMP/tsan-tests")
             export ZIG_TEST_FILTER
           fi
-          .github/scripts/zig-test.sh
+          .github/scripts/test/zig-test.sh
 
       - name: As root, with the service images
         if: steps.tests.outputs.mode == 'all' || steps.tests.outputs.root == 'true'
@@ -287,9 +287,9 @@ jobs:
             ZIG_TEST_FILTER=$(cat "$RUNNER_TEMP/tsan-tests-root")
             export ZIG_TEST_FILTER
           fi
-          .github/scripts/native-service-images.sh "$RUNNER_TEMP/native-images"
+          .github/scripts/setup/native-service-images.sh "$RUNNER_TEMP/native-images"
           ZIG_TEST_NATIVE_AS_ROOT=1 ZIG_RUNNER_SERVICE_IMAGES="$RUNNER_TEMP/native-images" \
-            .github/scripts/zig-test.sh
+            .github/scripts/test/zig-test.sh
 
   tsan-e2e:
     name: ThreadSanitizer, end to end
@@ -319,19 +319,19 @@ jobs:
 
       - name: Install Zig
         if: steps.go.outputs.run == 'true'
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Build the runner, under ThreadSanitizer
         if: steps.go.outputs.run == 'true'
         run: |
-          .github/scripts/mmap-rnd-bits.sh 28
-          .github/scripts/e2e.sh build "$RUNNER_TEMP/zig-runner" tsan
+          .github/scripts/setup/mmap-rnd-bits.sh 28
+          .github/scripts/e2e/e2e.sh build "$RUNNER_TEMP/zig-runner" tsan
 
       - name: Make the native rootfs
         if: steps.go.outputs.run == 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/e2e"
-          nohup .github/scripts/e2e.sh rootfs "$RUNNER_TEMP/zig-runner" >"$RUNNER_TEMP/e2e/rootfs.log" 2>&1 &
+          nohup .github/scripts/e2e/e2e.sh rootfs "$RUNNER_TEMP/zig-runner" >"$RUNNER_TEMP/e2e/rootfs.log" 2>&1 &
 
       - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         if: steps.go.outputs.run == 'true'
@@ -357,11 +357,11 @@ jobs:
           E2E_ZIG_RUNNER_REF: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           label="tsan-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-native"
-          GH_APP_PRIVATE_KEY_FILE="$RUNNER_TEMP/e2e-app.pem" .github/scripts/e2e.sh start "$RUNNER_TEMP/zig-runner" native "$label"
+          GH_APP_PRIVATE_KEY_FILE="$RUNNER_TEMP/e2e-app.pem" .github/scripts/e2e/e2e.sh start "$RUNNER_TEMP/zig-runner" native "$label"
           status=0
-          .github/scripts/e2e.sh check "$label" native || status=$?
-          .github/scripts/e2e.sh stop || status=1
-          .github/scripts/e2e.sh races native || status=1
+          .github/scripts/e2e/e2e.sh check "$label" native || status=$?
+          .github/scripts/e2e/e2e.sh stop || status=1
+          .github/scripts/e2e/e2e.sh races native || status=1
           exit "$status"
 
       - name: The runner's log, on a failure
@@ -392,7 +392,7 @@ jobs:
       - name: Clean up
         if: ${{ always() && steps.go.outputs.run == 'true' }}
         run: |
-          .github/scripts/e2e.sh stop || true
+          .github/scripts/e2e/e2e.sh stop || true
           rm -f "$RUNNER_TEMP/e2e-app.pem"
 
   stress:
@@ -413,17 +413,17 @@ jobs:
           persist-credentials: false
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Install stress-ng
         run: |
-          sudo .github/scripts/apt-pinned.sh --no-install-recommends stress-ng=0.20.01-1
+          sudo .github/scripts/setup/apt-pinned.sh --no-install-recommends stress-ng=0.20.01-1
           stress-ng --version
 
       - name: Tests under load
         env:
           ROUNDS: ${{ github.event_name == 'pull_request' && '5' || '25' }}
-        run: .github/scripts/zig-stress.sh "$ROUNDS" "$RUNNER_TEMP/stress"
+        run: .github/scripts/test/zig-stress.sh "$ROUNDS" "$RUNNER_TEMP/stress"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
@@ -451,10 +451,10 @@ jobs:
           persist-credentials: false
 
       - name: Runner image preflight
-        run: .github/scripts/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
+        run: .github/scripts/ci/image-preflight.sh python3 ip unshare nsenter docker 'nft?'
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Stress, rootless and as root
         working-directory: runner
@@ -464,9 +464,9 @@ jobs:
           ZIG_TEST_STORE_STRESS_SECONDS: ${{ github.event_name == 'pull_request' && '90' || '600' }}
           ZIG_TEST_STORE_STRESS_PROCS: "8"
         run: |
-          ../.github/scripts/allow-userns.sh
-          ../.github/scripts/zig-test.sh
-          ZIG_TEST_NATIVE_AS_ROOT=1 ../.github/scripts/zig-test.sh
+          ../.github/scripts/setup/allow-userns.sh
+          ../.github/scripts/test/zig-test.sh
+          ZIG_TEST_NATIVE_AS_ROOT=1 ../.github/scripts/test/zig-test.sh
 
   store-crash:
     name: Store crash
@@ -481,16 +481,16 @@ jobs:
           persist-credentials: false
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Build
-        run: .github/scripts/store-crash.sh build "$RUNNER_TEMP/store-crash"
+        run: .github/scripts/test/store-crash.sh build "$RUNNER_TEMP/store-crash"
 
       - name: Write errors
-        run: sudo .github/scripts/store-crash.sh errors "$RUNNER_TEMP/store-crash"
+        run: sudo .github/scripts/test/store-crash.sh errors "$RUNNER_TEMP/store-crash"
 
       - name: Crash points
-        run: sudo .github/scripts/store-crash.sh crash "$RUNNER_TEMP/store-crash"
+        run: sudo .github/scripts/test/store-crash.sh crash "$RUNNER_TEMP/store-crash"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
@@ -513,13 +513,13 @@ jobs:
           persist-credentials: false
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Every test, in full
         env:
           ZIG_TEST_FULL: "1"
           ZIG_TEST_TIMES: "1"
-        run: .github/scripts/zig-test.sh
+        run: .github/scripts/test/zig-test.sh
 
   nightly-result:
     name: Nightly result
@@ -539,4 +539,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: .github/scripts/nightly-issue.sh
+        run: .github/scripts/ci/nightly-issue.sh

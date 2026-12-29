@@ -6,7 +6,7 @@
 #
 #   docker buildx build --target prebuilt --platform linux/amd64,linux/arm64 -t <registry>/zig-runner runner/
 #
-# (after `.github/scripts/build-binaries.sh <version> dist` and copying dist/zig-runner-linux-x86_64
+# (after `.github/scripts/build/build-binaries.sh <version> dist` and copying dist/zig-runner-linux-x86_64
 # and -aarch64 to runner/prebuilt/runner-amd64 and runner-arm64). There is no from-source stage:
 # the runner's build needs Rust and Zig (docs/rust-net.md), neither of which an Alpine stage has.
 # deploy/compose.yaml pulls the published image.

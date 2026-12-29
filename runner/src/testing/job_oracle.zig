@@ -1,7 +1,7 @@
 //! The Zig half of the oracle for `gitea/job.zig`: compares the `job.Job` it builds from a task
 //! with what Gitea's own workflow model (gitea.dev/actionslib, `runner/tools/gitea-jobdiff`) reads
 //! from the same task's payload. The unit tests run it over the committed corpus and the model's
-//! committed answers; `.github/scripts/gitea-job-diff.sh` runs it over answers made fresh.
+//! committed answers; `.github/scripts/compare/gitea-job-diff.sh` runs it over answers made fresh.
 //!
 //! The model gives each text as written, with its `${{ }}`; the job has templates. They are not
 //! compared as text but by what they evaluate to: the model's text through `expr.interpolate`

@@ -1,4 +1,4 @@
-//! The Zig half of `.github/scripts/hashfiles-diff.sh`: runs src/glob.zig, the runner's hashFiles()
+//! The Zig half of `.github/scripts/compare/hashfiles-diff.sh`: runs src/glob.zig, the runner's hashFiles()
 //! search, on a tree on the local disk and compares the files it hashes, in order, and the hash
 //! with what GitHub's script (tools/hashfilesdiff/reference.mjs) reported for the same tree. It
 //! also runs the native backend's `hashFiles()` (src/native/hash_files.zig, which reads the job's

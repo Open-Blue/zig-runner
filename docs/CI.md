@@ -79,7 +79,7 @@ top of `main` anyway:
 A failure these find is found in the queue, not on the pull request: the queue takes the pull
 request out and builds the ones behind it without it. For a risky change, run them before queueing
 it: the root parts as CONTRIBUTING.md says (on a machine you can lose, or in a privileged
-container), `.github/scripts/forge-live.sh`, and `e2e.sh check` against a runner of runner-bench.
+container), `.github/scripts/e2e/forge-live.sh`, and `e2e.sh check` against a runner of runner-bench.
 
 
 ### Docs-only changes
@@ -87,7 +87,7 @@ container), `.github/scripts/forge-live.sh`, and `e2e.sh check` against a runner
 A pull request or merge group whose every changed file is Markdown under `docs/`
 (`docs/**/*.md`), a top-level `*.md` (README.md, CONTRIBUTING.md...) or under `.changes/` skips
 the heavy jobs. The first job of `ci` and `release`, **Changes**
-(`.github/scripts/changes.sh`), diffs the change against its base (a pull request's base, a merge
+(`.github/scripts/ci/changes.sh`), diffs the change against its base (a pull request's base, a merge
 group's `base_sha`; a rename counts both paths) and says `code=false` for docs only. The heavy
 jobs (Tests, Database tests, Release builds, End to end, Live Gitea and Forgejo, Binaries and
 Image) are then skipped by their `if:`, which a required check counts as passing. Anything else is
@@ -133,6 +133,25 @@ holds no pull request.
 Dependency updates come from Dependabot (`.github/dependabot.yml`), as in actions/runner: see
 "Dependencies" below.
 
+### The scripts
+
+A workflow's steps are mostly one line: a script in `.github/scripts/`, which also runs on a
+developer's machine.
+
+| Folder | What is in it |
+|---|---|
+| `lint/` | Checks that read the repository and build nothing or little |
+| `build/` | The runner, its network library, and the vendored C code |
+| `test/` | The test suites, fuzzing, and what watches them |
+| `e2e/` | The built runner against GitHub, Gitea and Forgejo |
+| `compare/` | The runner's answers against another implementation's |
+| `release/` | A release's binaries, images and verdict |
+| `setup/` | Installs tools and prepares a machine |
+| `ci/` | What runs for a change, and what happens when it fails |
+
+`install-zig.sh` is also at the top: `Open-Blue/runner-bench`'s end-to-end workflow checks out this
+repository and runs it there, for old versions as well as new ones.
+
 ### ci
 
 - **Workflows**: actionlint and [zizmor](https://docs.zizmor.sh), shellcheck and shfmt, hadolint,
@@ -147,7 +166,7 @@ Dependency updates come from Dependabot (`.github/dependabot.yml`), as in action
 - **Tests (x86_64)** and **Tests (arm64)**: format, build and tests, natively on each architecture
   as on prod; on x86_64 also the tests on overlayfs, in Docker ("Test, on overlayfs"), and GitHub's
   own expression test cases. On hosted runners CI calls the compiler directly
-  (`.github/scripts/zig-test.sh`) rather than `zig build`, which first spends about 100 s compiling
+  (`.github/scripts/test/zig-test.sh`) rather than `zig build`, which first spends about 100 s compiling
   Zig's build system. On the pre-prod pool and prod, `self-hosted-test.sh` runs `zig build test`
   instead, holding a floor of 900 passed tests. In the merge queue, with the x86_64 lane on the
   pool, **Tests (x86_64, cold)** runs the same steps on GitHub's runner (the same job's steps, by a
@@ -182,7 +201,7 @@ The GitHub client's tests run over real connections to a local server
 
 ### End to end
 
-"End to end" (`.github/scripts/e2e.sh`) runs the runner built from the change for real, in the
+"End to end" (`.github/scripts/e2e/e2e.sh`) runs the runner built from the change for real, in the
 merge queue only ("Heavy jobs run in the merge queue"), on a hosted runner, with a provisioned
 rootfs. It registers just-in-time runners on the private `Open-Blue/runner-bench` under a label
 of the run's own,
@@ -208,11 +227,11 @@ the same 240 s wait, until it is on main.
 Everything on runner-bench is done as the GitHub App `zig-runner-e2e`, whose key is the `e2e`
 environment's secret. A pull request from a fork doesn't get it, so the job skips its steps and
 still reports. Before a release, run the same suite by hand
-against a pool from `main`: `.github/scripts/e2e.sh check <its label>`, with gh logged in.
+against a pool from `main`: `.github/scripts/e2e/e2e.sh check <its label>`, with gh logged in.
 
 ### Live Gitea and Live Forgejo
 
-"Live gitea" and "Live forgejo" (`.github/scripts/forge-live.sh`) run the Gitea and Forgejo support
+"Live gitea" and "Live forgejo" (`.github/scripts/e2e/forge-live.sh`) run the Gitea and Forgejo support
 against a real instance of each, on a hosted runner, with no secrets: a throwaway instance (a
 container, published on the VM's own address, its default actions URL its own), the runner built from
 the pull request ("Live runner build", once for both) in a privileged container with a memory limit, and
@@ -265,7 +284,7 @@ run only pushes to `main` and dispatches from it, so no pull request's code reac
   build's binary for it, checked against `SHA256SUMS` and run (`--version` must name this commit),
   then the commit's tests through `zig build test` (`self-hosted-test.sh`) with the QA runner's
   trusted caches, and the test leftovers check.
-- **QA verdict**: the commit's pass or fail (`.github/scripts/qa-verdict.sh decide`), also written
+- **QA verdict**: the commit's pass or fail (`.github/scripts/release/qa-verdict.sh decide`), also written
   as JSON to the artifact `qa-verdict-<sha>` and the run's summary. It passes when the build and
   every lane passed and the merge queue's "End to end" passed on this same commit. The queue
   fast-forwards `main` to the commit it tested, so every commit that reached `main` through it has
@@ -283,7 +302,7 @@ by workflow file, event and branch rather than by a check's name, which any work
 and exits 0 only when its "QA verdict" passed, and "QA (<lane>)" for each lane named:
 
 ```sh
-.github/scripts/qa-verdict.sh query "$(git rev-parse origin/main)" x86_64 arm64
+.github/scripts/release/qa-verdict.sh query "$(git rev-parse origin/main)" x86_64 arm64
 ```
 
 A run again (a re-run, or `gh workflow run qa.yml --ref main` for `main`'s head) replaces the
@@ -294,7 +313,7 @@ no merge. A release does wait on it: `release` publishes a tag only from a commi
 ### release
 
 A version tag (`vX.Y.Z`) runs `release`: the binaries (compiled directly,
-`.github/scripts/build-binaries.sh`), and the image from those same binaries after a
+`.github/scripts/build/build-binaries.sh`), and the image from those same binaries after a
 [Trivy](https://trivy.dev) scan, each with signed build provenance. On pull requests and in the
 merge queue, `release` builds and scans the same and publishes nothing ("Binaries (check)",
 "Binaries (same as zig build)", "Release builds", "Release builds (arm64)" and "Image").
@@ -317,12 +336,12 @@ Releases are cut by hand, as in actions/runner:
    the kinds of the unreleased entries). Edit the batched `.changes/vX.Y.Z.md` into notes a reader
    can use (CONTRIBUTING.md, "Changelog"): it is what the GitHub release shows. Then `changie
    merge`, which also sets `.version` in `runner/build.zig.zon`. Open the pull request; it merges
-   like any other. `.github/scripts/install-changie.sh` fetches the pinned changie into
+   like any other. `.github/scripts/setup/install-changie.sh` fetches the pinned changie into
    `${RUNNER_TEMP:-/tmp}/changie-<version>`. `release/*` branches are ordinary pull request
    branches: the rules that protect `main` do not cover them.
 2. Smoke-test `main` on a pool of your own (CONTRIBUTING.md, "Before a release"). With the QA ring
    on, the commit must have passed it: `release`'s first job, "QA passed", asks
-   (`.github/scripts/qa-verdict.sh query <commit> <QA_POOL's lanes>`) and publishes nothing when
+   (`.github/scripts/release/qa-verdict.sh query <commit> <QA_POOL's lanes>`) and publishes nothing when
    the verdict failed or is missing. Check it before tagging; a failed one is run again with
    `gh workflow run qa.yml --ref main` on `main`'s head, or fixed and the next commit tagged.
    With `QA_POOL` unset the release goes ahead, with a warning that it was not checked.
@@ -360,7 +379,7 @@ until a changed pin and its checksum agree.
 Secrets is a required check; Dependency review is not.
 
 - **Secrets** runs [gitleaks](https://github.com/gitleaks/gitleaks)
-  (`.github/scripts/install-gitleaks.sh`, pinned by version and checksum) over the pull request's
+  (`.github/scripts/setup/install-gitleaks.sh`, pinned by version and checksum) over the pull request's
   own commits, again over the merge queue's, and weekly over `main`'s whole history, failing on
   any finding. The log names the
   rule, file, line and commit, never the value. A finding that isn't a secret (a test fixture, an
@@ -389,7 +408,7 @@ setup, which must stay off for its uploads to be accepted. Every run analyzes al
 Nightly, at full length, for the runner's own code. A pull request that changes the runner's code,
 the workflow or its scripts runs it too, once marked ready (a draft gets none), in miniature: the
 tests it adds or edits under Valgrind and in ThreadSanitizer, native
-(`.github/scripts/changed-tests.sh`), Fuzz at 50K runs a target, one Stress job of 5 rounds, Store
+(`.github/scripts/ci/changed-tests.sh`), Fuzz at 50K runs a target, one Stress job of 5 rounds, Store
 stress for 90 seconds a pass, Store crash, and ThreadSanitizer, end to end. None of these is a required check. What a pull request leaves to the night:
 every test under Valgrind, every native test under ThreadSanitizer (`ci`'s Database tests runs the
 rest under it on every pull request), the full fuzz budgets, 100 stress rounds, ten-minute store stress passes,
@@ -397,15 +416,15 @@ and every test with its sweeps in full (`ZIG_TEST_FULL=1`).
 
 A night with a job that did not pass opens the issue "The nightly analysis run does not pass", or
 adds to it when it is open, and the next night that passes closes it
-(`.github/scripts/nightly-issue.sh`). A job cut off at its time limit counts as not passed.
+(`.github/scripts/ci/nightly-issue.sh`). A job cut off at its time limit counts as not passed.
 
 - **Fuzz** runs each of `runner/src/testing/fuzz.zig`'s targets with Zig's coverage-guided fuzzer
-  (`.github/scripts/zig-fuzz.sh`, LLVM-built, for a bounded number of runs): an image layer's tar,
+  (`.github/scripts/test/zig-fuzz.sh`, LLVM-built, for a bounded number of runs): an image layer's tar,
   PAX and paths applied beside a directory it must not reach; image references, registry challenges
   and manifests; expressions, YAML, regular expressions, `hashFiles()` patterns, minisign
   signatures, workflow commands and problem matchers; and the runner's zstd decoder against std's,
   input for input. The targets run in four jobs ("Fuzz (images)", "Fuzz (workflow files)", "Fuzz
-  (job output)" and "Fuzz (network and compression)"; `.github/scripts/fuzz-group.sh`), each of
+  (job output)" and "Fuzz (network and compression)"; `.github/scripts/test/fuzz-group.sh`), each of
   which compiles them once and runs its own three at a time (five on a machine with 16 processors or
   more), the longest first; a new target is a line in one of the lists in
   `analysis.yml`. Each target's corpus is kept in the Actions cache, with its group's. A crash,
@@ -413,7 +432,7 @@ adds to it when it is open, and the next night that passes closes it
   artifact, and the group's other targets still run. `zig build test`
   runs the same targets over their seed corpus every time. Locally: `zig build test -Dllvm --fuzz`,
   with `-Dfuzz-target=YAML` for one target.
-- **Valgrind** runs every test under memcheck (`.github/scripts/zig-valgrind.sh`), for reads of
+- **Valgrind** runs every test under memcheck (`.github/scripts/test/zig-valgrind.sh`), for reads of
   memory never written and accesses outside an allocation, which Debug's safety checks miss.
   Known-benign reports are suppressed in `.github/valgrind.supp`, each with why. A run that stops
   making progress is stopped, naming the test it was in.
@@ -431,14 +450,14 @@ adds to it when it is open, and the next night that passes closes it
   `tsan-mremap-check.sh` checks before the tests that it is still needed and hides no real race.
 - **Stress** runs the concurrency-sensitive tests (cancels, deadlines, the memory gate, the native
   store's locks, the broker's long-poll, log uploads;
-  `.github/scripts/zig-race-tests.sh` names them) 100 times under stress-ng's CPU and memory load,
+  `.github/scripts/test/zig-race-tests.sh` names them) 100 times under stress-ng's CPU and memory load,
   and fails on the first round that fails, with its output as an artifact
-  (`.github/scripts/zig-stress.sh`). It runs as four jobs of 25 rounds, "Stress (1/4)" to "(4/4)",
+  (`.github/scripts/test/zig-stress.sh`). It runs as four jobs of 25 rounds, "Stress (1/4)" to "(4/4)",
   and again on arm64, "Stress (arm64, 1/4)" to "(arm64, 4/4)": arm64's memory is weakly ordered,
   so a race x86_64 hides can show there. A pull request runs one x86_64 job of 5 rounds.
 ### compare
 
-Weekly, the comparison tools (`.github/scripts/*-diff.sh`) check the expression evaluator, YAML
+Weekly, the comparison tools (`.github/scripts/compare/`) check the expression evaluator, YAML
 reader, `hashFiles()`, problem matcher regular expressions and RS256 signing (ring, through the
 network library's C ABI; `rsa-diff.sh` builds the library) against the implementations they follow, on fresh random cases. One of them, `gitea-job-diff.sh`, has no
 random cases: it compares the `job.Job` built from each Gitea and Forgejo task in a committed
@@ -447,7 +466,7 @@ corpus with what Gitea's own workflow model reads from the same task. Another,
 with the runner's native builder (as root, in the job) and compares the filesystems (paths, modes,
 owners, sizes, hashes, link targets) and the image configs; a fixture's `differences.txt` lists
 what the native build does differently on purpose. It also lints the tools' own Go
-(`.github/scripts/go-lint.sh`: `go vet`, a pinned staticcheck, the race detector, and govulncheck
+(`.github/scripts/lint/go-lint.sh`: `go vet`, a pinned staticcheck, the race detector, and govulncheck
 for information).
 
 Three more checks run with them, for what no pull request shows:
@@ -481,9 +500,9 @@ The workflows are written to be hard to turn against the repository.
 - **Pinned inputs.** Actions are pinned by commit and images by digest, not by tag, which their
   owner can move. That covers BuildKit and its SBOM scanner, the JavaScript runtimes for actions (`oven/bun` and `node`,
   `runner/src/steps/js.zig`), and the job base images `ubuntu:24.04` and `ubuntu:26.04`
-  (`runner/src/steps/ubuntu.zig`, checked by `.github/scripts/ubuntu-pin.sh`). The packages provisioning installs come from the Ubuntu archive
+  (`runner/src/steps/ubuntu.zig`, checked by `.github/scripts/lint/ubuntu-pin.sh`). The packages provisioning installs come from the Ubuntu archive
   on the day they are installed, and the pre-warm logs their fingerprint. Where one is pinned
-  (`runner/src/steps/provisioned_pin.zig`, checked by `.github/scripts/provisioned-pin.sh`), the
+  (`runner/src/steps/provisioned_pin.zig`, checked by `.github/scripts/release/provisioned-pin.sh`), the
   runner pulls the default image already provisioned, built by `provisioned image` from the
   runner's own script, signed and by digest, instead of installing the packages from
   Ubuntu's mirrors on every new machine and empty store ([native-backend.md](native-backend.md),
@@ -519,11 +538,11 @@ The workflows are written to be hard to turn against the repository.
   executable (W^X). PIE costs 0-3% on the hot paths ([docs/BENCHMARKS.md](BENCHMARKS.md),
   "Position-independent executable"). Intel CET is not available: Zig 0.17 has no
   `-fcf-protection` for Zig code. [checksec](https://github.com/slimm609/checksec) 3.2
-  (`.github/scripts/checksec.sh`, pinned by version and checksum) fails the release, and on pull
+  (`.github/scripts/release/checksec.sh`, pinned by version and checksum) fails the release, and on pull
   requests "Binaries (check)", on any binary without PIE, full RELRO, NX or W^X:
 
   ```sh
-  .github/scripts/checksec.sh zig-runner-linux-x86_64 zig-runner-linux-aarch64
+  .github/scripts/release/checksec.sh zig-runner-linux-x86_64 zig-runner-linux-aarch64
   ```
 
 - **Scanned.** Trivy checks the Dockerfile and the image before a push, with its vulnerability

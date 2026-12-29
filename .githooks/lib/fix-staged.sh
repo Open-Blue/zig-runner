@@ -16,13 +16,13 @@ case $kind in
 zig) fmt=(zig fmt --stdin) ;;
 go) fmt=(gofmt) ;;
 sh)
-	# The pinned shfmt .github/scripts/shfmt.sh checks with, in its default style; that script
+	# The pinned shfmt .github/scripts/lint/shfmt.sh checks with, in its default style; that script
 	# fetches and verifies it (whether the whole tree is formatted is not this script's to say).
-	.github/scripts/shfmt.sh >/dev/null 2>&1 || true
-	version=$(sed -n 's/^version=//p' .github/scripts/shfmt.sh)
+	.github/scripts/lint/shfmt.sh >/dev/null 2>&1 || true
+	version=$(sed -n 's/^version=//p' .github/scripts/lint/shfmt.sh)
 	found=("${RUNNER_TOOL_CACHE:-${RUNNER_TEMP:-/tmp}}/shfmt/$version"/shfmt_*)
 	[[ -x ${found[0]} ]] || {
-		echo "no shfmt $version (.github/scripts/shfmt.sh fetches it)"
+		echo "no shfmt $version (.github/scripts/lint/shfmt.sh fetches it)"
 		exit 1
 	}
 	fmt=("${found[0]}")
@@ -38,7 +38,7 @@ ours() {
 	case $kind in
 	zig) [[ $1 == *.zig || $1 == *.zon ]] && [[ $1 != runner/zig-pkg/* ]] ;;
 	go) [[ $1 == *.go ]] ;;
-	# As .github/scripts/shellcheck.sh finds scripts: by their #! line, or `# shellcheck shell=`.
+	# As .github/scripts/lint/shellcheck.sh finds scripts: by their #! line, or `# shellcheck shell=`.
 	sh) [[ $1 == *.sh ]] || git show ":$1" | grep -qsE '^#!/usr/bin/env (bash|sh)|^#!/bin/(ba)?sh|^# shellcheck shell=(ba)?sh' ;;
 	esac
 }

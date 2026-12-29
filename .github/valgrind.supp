@@ -1,4 +1,4 @@
-# Valgrind suppressions for the runner's tests (.github/scripts/zig-valgrind.sh). Only reports known
+# Valgrind suppressions for the runner's tests (.github/scripts/test/zig-valgrind.sh). Only reports known
 # to be benign belong here, each with a comment saying why; a report that is a bug is fixed instead.
 # zig-valgrind.sh prints a suppression for every report (--gen-suppressions=all) to copy from.
 

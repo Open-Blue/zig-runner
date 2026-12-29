@@ -25,7 +25,7 @@ Docker (only the Compose deployment below uses it). Get the binary one of two wa
   login from the release's own provenance bundle); the same commands make a first install. You still need a checkout (or the `deploy/` files) for the
   settings and the service below.
 - **A build.** You need Zig 0.17 and, on a bare machine, `git curl xz-utils sudo nftables iproute2
-  util-linux procps` (the native backend needs the last four). `.github/scripts/install-zig.sh`
+  util-linux procps` (the native backend needs the last four). `.github/scripts/setup/install-zig.sh`
   installs the pinned Zig after checking ziglang.org's published checksum and prints where it put
   it (under `/tmp` unless `RUNNER_TOOL_CACHE` names a directory); or download it from
   [ziglang.org](https://ziglang.org/download/) and check the checksum yourself. The build also
@@ -69,7 +69,7 @@ checks that the machine can run native steps, and exits 4 with the reason if it 
 "What the machine needs", below). To run it under Docker instead,
 `docker compose -f deploy/compose.yaml up`.
 
-[.github/scripts/fresh-install.sh](.github/scripts/fresh-install.sh) builds it, runs the native
+[.github/scripts/test/fresh-install.sh](.github/scripts/test/fresh-install.sh) builds it, runs the native
 tests as root and runs a job, with no token, on a throwaway machine
 ([docs/OPERATIONS.md](docs/OPERATIONS.md), "A fresh install").
 

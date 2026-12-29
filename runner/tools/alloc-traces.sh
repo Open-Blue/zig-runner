@@ -25,7 +25,7 @@ store=/var/tmp/zr-alloc-traces-store
 mkdir -p "$out" "$store"
 rm -f "$out"/*.failed
 arch=$(uname -m)
-# Zig 0.17.0's tarball, as .github/scripts/install-zig.sh pins it.
+# Zig 0.17.0's tarball, as .github/scripts/setup/install-zig.sh pins it.
 case $arch in
 x86_64) zig_sum=1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026 ;;
 aarch64) zig_sum=9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8 ;;

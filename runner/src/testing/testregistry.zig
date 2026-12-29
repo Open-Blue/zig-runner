@@ -1329,7 +1329,7 @@ test "native oci pull: a blob that does not match its digest is refused and not 
 }
 
 // Needs a small filesystem that really fills, which no test can make without privilege: run in a
-// mount namespace of its own, as `.github/scripts/full-disk-test.sh` does, which sets
+// mount namespace of its own, as `.github/scripts/test/full-disk-test.sh` does, which sets
 // ZIG_RUNNER_FULL_DISK to a directory on it. Skipped everywhere else.
 test "native oci pull: on a disk that is really full, the pull says so, with the filesystem and how full it is" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);

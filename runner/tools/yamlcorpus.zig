@@ -1,6 +1,6 @@
 //! Compares src/yaml.zig with go.yaml.in/yaml/v3 file by file: reads the trees
 //! runner/tools/yamldiff wrote (one JSON line per file) and parses each file with yaml.zig.
-//! `.github/scripts/yaml-diff.sh` fetches the files and builds and runs both.
+//! `.github/scripts/compare/yaml-diff.sh` fetches the files and builds and runs both.
 //!
 //!     yamlcorpus <expected.jsonl> <dir of the files>
 //!

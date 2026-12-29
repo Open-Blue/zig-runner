@@ -43,13 +43,13 @@ jobs:
           echo "lanes=$json" >>"$GITHUB_OUTPUT"
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Build for x86_64 and aarch64
-        run: .github/scripts/build-binaries.sh "qa-${GITHUB_SHA::12}" "$RUNNER_TEMP/dist"
+        run: .github/scripts/build/build-binaries.sh "qa-${GITHUB_SHA::12}" "$RUNNER_TEMP/dist"
 
       - name: Hardening
-        run: .github/scripts/checksec.sh "$RUNNER_TEMP/dist/zig-runner-linux-x86_64" "$RUNNER_TEMP/dist/zig-runner-linux-aarch64"
+        run: .github/scripts/release/checksec.sh "$RUNNER_TEMP/dist/zig-runner-linux-x86_64" "$RUNNER_TEMP/dist/zig-runner-linux-aarch64"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -94,14 +94,14 @@ jobs:
             { echo "::error::$bin --provision-script has no apt-get install" && exit 1; }
 
       - name: Install Zig
-        run: .github/scripts/install-zig.sh
+        run: .github/scripts/setup/install-zig.sh
 
       - name: Test
         working-directory: runner
-        run: ../.github/scripts/self-hosted-test.sh
+        run: ../.github/scripts/test/self-hosted-test.sh
 
       - name: Test leftovers
-        run: .github/scripts/tmp-leaks.sh
+        run: .github/scripts/test/tmp-leaks.sh
 
   verdict:
     name: QA verdict
@@ -123,7 +123,7 @@ jobs:
           QA_LANES: ${{ needs.build.outputs.lanes || '[]' }}
           QA_BUILD: ${{ needs.build.result }}
           QA_TESTS: ${{ needs.lane.result }}
-        run: .github/scripts/qa-verdict.sh decide "$RUNNER_TEMP/qa-verdict.json"
+        run: .github/scripts/release/qa-verdict.sh decide "$RUNNER_TEMP/qa-verdict.json"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}

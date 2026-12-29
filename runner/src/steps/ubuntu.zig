@@ -10,7 +10,7 @@ pub const Release = enum {
 
     /// Pinned by its multi-arch index digest, which a moved tag cannot change: one pin serves
     /// amd64 and arm64/v8. The pins are moved by hand, and CI checks on every pull request that
-    /// each is still an index for both (.github/scripts/ubuntu-pin.sh), which prints the tags'
+    /// each is still an index for both (.github/scripts/lint/ubuntu-pin.sh), which prints the tags'
     /// digests too.
     pub fn image(r: Release) []const u8 {
         return switch (r) {

@@ -14,7 +14,7 @@
 //! `zig build test -Dllvm --fuzz` runs them continuously, mutating the seeds (Zig's fuzzer, with a
 //! web UI showing coverage; LLVM, since Zig's own x86_64 backend instruments nothing for it).
 //! The `analysis` workflow runs each for a bounded number of runs every night, in groups
-//! (`.github/scripts/fuzz-group.sh`): a new target goes into one of its lists. A crash
+//! (`.github/scripts/test/fuzz-group.sh`): a new target goes into one of its lists. A crash
 //! it finds belongs in the corpus once fixed.
 
 comptime {
@@ -58,7 +58,7 @@ const Smith = std.testing.Smith;
 /// `std.testing.fuzz` for the test that calls it, unless the build was asked for another target
 /// (`zig build test -Dfuzz-target='YAML'`, build.zig): it is then skipped, so the fuzzer, which
 /// fuzzes the tests that called `std.testing.fuzz`, never sees it. Which target runs is so a matter
-/// of the run and not of the compile, and one build serves them all (.github/scripts/zig-fuzz.sh).
+/// of the run and not of the compile, and one build serves them all (.github/scripts/test/zig-fuzz.sh).
 fn fuzz(
     comptime src: std.builtin.SourceLocation,
     context: anytype,
