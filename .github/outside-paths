@@ -1,0 +1,11 @@
+# Files used from outside this repository, which its own checks cannot see: PATH, then who uses it.
+.github/scripts/install-zig.sh runner-bench's workflows
+.github/scripts/setup/install-zig.sh the line above, which runs it, and people building it (docs/running.md)
+deploy/compose.yaml people running it in Docker (docs/running.md)
+deploy/runner.env.example people installing the runner (README.md)
+deploy/zig-runner.service people installing the runner (README.md)
+deploy/zig-runner-scale.service people installing the scaler (docs/running.md)
+deploy/scale.env.example people installing the scaler (docs/running.md)
+deploy/scale.rules.example people installing the scaler (docs/running.md)
+deploy/zig-runner-idle-poweroff.conf people installing the scaler (docs/running.md)
+deploy/apparmor/usr.local.bin.zig-runner people running it without root (docs/running.md)

@@ -96,8 +96,9 @@ from yours. The host needs git, Zig and Docker, and no access to the project. Op
 4. **Open a pull request**, as a draft until it is ready. To bring it up to date, rebase it. `main`
    takes no merge commits.
 
-An agent or a person who did not write the change reviews it. The maintainer then puts it in the
-merge queue. No approval is required, but nothing merges with a failed check. For a pull request
+An agent or a person who did not write the change reviews it. For an agent, that is a new one, with
+[.claude/agents/reviewer.md](.claude/agents/reviewer.md) as its instructions. The maintainer then
+puts the change in the merge queue. No approval is required, but nothing merges with a failed check. For a pull request
 from a fork, the maintainer first allows its workflows to run. After the merge, check that `main`'s
 own CI is green: its tests run as a job of this runner, which a pull request's may not.
 
@@ -230,6 +231,8 @@ to docs or comments alone skips the heavy jobs.
 | Format check | `zig fmt build.zig build.zig.zon src tools`, in `runner/` |
 | ZLint (suppressed-errors) | Handle the error. If ignoring it is right, run `.github/scripts/lint/zlint.sh suppressed-errors --update` and say why in the pull request |
 | Unsafe constructs ratchet | Avoid the new cast, or run `.github/scripts/lint/unsafe-ratchet.sh --update` and say why |
+| "N tests passed, fewer than expected" | Find the tests that are gone or now skip. If that is meant, lower `ZIG_TEST_MIN_PASSED` where the message's job sets it, and say why |
+| Workflow paths | A file that a workflow, a hook or [another repository](.github/outside-paths) uses has moved. Correct the path, or leave a forwarder |
 | The docs' map and index | `.github/scripts/lint/docs.sh --fix` |
 | Secrets | If it is a real secret, revoke it first. If not, allow it in `.gitleaks.toml`, saying why |
 

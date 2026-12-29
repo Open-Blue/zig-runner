@@ -29,7 +29,7 @@ check pre-push "the tests on overlayfs, in Docker" tags=slow,zig,linux group=zig
 	echo "the runner'"'"'s code changed, and its tests on overlayfs need Docker running (CI'"'"'s \"Test, on overlayfs\")"
 	exit 1
 }
-cd runner && ZIG_TEST_IN_CONTAINER=1 ZIG_TEST_MIN_PASSED=500 ../.github/scripts/test/zig-test.sh && ../.github/scripts/test/tmp-leaks.sh' \
+cd runner && ZIG_TEST_IN_CONTAINER=1 ZIG_TEST_MIN_PASSED=1570 ../.github/scripts/test/zig-test.sh && ../.github/scripts/test/tmp-leaks.sh' \
 	hint='the tests failed on overlayfs (runner/: ZIG_TEST_IN_CONTAINER=1 ../.github/scripts/test/zig-test.sh)'
 
 check pre-push "ZLint, and its suppressed errors" tags=lint,zig,linux group=zig when="$runner_code" \

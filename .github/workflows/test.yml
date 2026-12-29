@@ -74,13 +74,10 @@ jobs:
         run: .github/scripts/test/cargo-test.sh tsan
 
       - name: Test, under ThreadSanitizer
-        run: .github/scripts/test/zig-test.sh
+        run: ZIG_TEST_MIN_PASSED=1550 .github/scripts/test/zig-test.sh
 
       - name: Test leftovers
         run: .github/scripts/test/tmp-leaks.sh
-
-      - name: A killed test's leftovers
-        run: ZIG_TEST_KILL_CHECK=1 .github/scripts/test/zig-test.sh
 
   test:
     name: Tests (x86_64)
@@ -125,7 +122,7 @@ jobs:
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             ../.github/scripts/setup/allow-userns.sh
             sudo ../.github/scripts/setup/apt.sh install slirp4netns uidmap
-            ZIG_RUNNER_REQUIRE_NATIVE=1 ../.github/scripts/test/memory-peak.sh compile-and-run -- ../.github/scripts/test/zig-test.sh
+            ZIG_TEST_MIN_PASSED=1790 ZIG_RUNNER_REQUIRE_NATIVE=1 ../.github/scripts/test/memory-peak.sh compile-and-run -- ../.github/scripts/test/zig-test.sh
           else
             ../.github/scripts/test/self-hosted-test.sh
           fi
@@ -139,11 +136,16 @@ jobs:
         working-directory: runner
         env:
           ZIG_TEST_IN_CONTAINER: "1"
-          ZIG_TEST_MIN_PASSED: "500"
+          ZIG_TEST_MIN_PASSED: "1570"
         run: ../.github/scripts/test/zig-test.sh
 
       - name: Test leftovers
         run: .github/scripts/test/tmp-leaks.sh
+
+      - name: A killed test's leftovers
+        if: runner.environment == 'github-hosted'
+        timeout-minutes: 10
+        run: ZIG_TEST_KILL_CHECK=1 .github/scripts/test/zig-test.sh
 
       - name: Eviction on a really full disk
         if: runner.environment == 'github-hosted'
@@ -211,6 +213,7 @@ jobs:
         env:
           PART: ${{ matrix.part }}/4
           ZIG_TEST_TIMES: "1"
+          ZIG_TEST_MIN_PASSED: "235"
           HEAVY_DRIFT: ${{ runner.temp }}/heavy-drift
         run: |
           ../.github/scripts/setup/allow-userns.sh
@@ -306,7 +309,7 @@ jobs:
         run: |
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             ../.github/scripts/setup/allow-userns.sh
-            ZIG_RUNNER_REQUIRE_NATIVE=1 ../.github/scripts/test/zig-test.sh
+            ZIG_TEST_MIN_PASSED=1790 ZIG_RUNNER_REQUIRE_NATIVE=1 ../.github/scripts/test/zig-test.sh
           else
             ../.github/scripts/test/self-hosted-test.sh
           fi

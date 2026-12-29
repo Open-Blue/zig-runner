@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Every path in a workflow's `paths:` names a file that exists.
+# Every path that a workflow's `paths:`, a hook or .github/outside-paths names is a file that exists.
 set -euo pipefail
 cd "${1:-$(dirname "$0")/../../..}"
 
@@ -43,5 +43,13 @@ for hook in pre-commit pre-push; do
 		done <<<"${c_whens[i]//|^/$'\n'^}"
 	done
 done
+while read -r path user || [[ -n $path ]]; do
+	[[ -n $path && $path != \#* ]] || continue
+	count=$((count + 1))
+	if ! grep -qxF "$path" <<<"$files"; then
+		echo "::error file=.github/outside-paths::$path is gone, and is used by $user: leave a file there that runs the new one, or change them first and remove the line"
+		status=1
+	fi
+done <.github/outside-paths
 ((status == 0)) && echo "workflow-paths: $count paths, each names a tracked file"
 exit "$status"
