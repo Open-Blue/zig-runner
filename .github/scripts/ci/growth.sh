@@ -1,14 +1,7 @@
 #!/usr/bin/env bash
-# How much a change grows the repository: lines added and removed, separately for the runner's code,
-# tests, tooling, docs and vendored code (CONTRIBUTING.md, "Keeping it small"). For information
-# only: CI's "Changes" job writes it to its summary, and nothing fails on it.
+# How much a change grows the repository, by kind (CONTRIBUTING.md, "Keeping it small").
 #
 #   growth.sh BASE    what changed between the commit BASE and HEAD, as a Markdown table
-#
-# Zig and Rust keep unit tests in the file they test, so each such file is split in two before it is
-# compared: its top-level `test` blocks (`mod tests` in Rust) count as tests, the rest as code. A
-# file moved within its kind counts only the lines that changed in it; one moved from one kind to
-# another counts as removed from the first and added to the second.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 base=${1:?usage: growth.sh BASE}
@@ -26,14 +19,12 @@ kind() {
 	esac
 }
 
-# The lines of a file that are in top-level test blocks (`-v want=1`), or that are not (`want=0`).
 # shellcheck disable=SC2016 # awk's $0, not the shell's
 split='/^test( |$)/ || /^mod tests \{/ { inside = 1 }
 	inside + 0 == want { print }
 	/^}/ || /^test .*}$/ { inside = 0 }'
 
-# Copies PATH as it is in COMMIT to SIDE (a or b), under its kind.
-place() {
+place() { # COMMIT SIDE PATH
 	local commit=$1 side=$2 path=$3 to
 	git cat-file -e "$commit:$path" 2>/dev/null || return 0
 	to=$work/$side/$(kind "$path")/$path
@@ -59,7 +50,6 @@ echo "| | Added | Removed | Net |"
 echo "| --- | ---: | ---: | ---: |"
 for k in code tests tooling docs vendored; do
 	mkdir -p "$work/a/$k" "$work/b/$k"
-	# git diff ends with 1 when the two differ.
 	stat=$(cd "$work" && git diff --no-index --shortstat -M "a/$k" "b/$k") || true
 	added=$(grep -o '[0-9]* insertion' <<<"$stat" | cut -d' ' -f1) || added=0
 	removed=$(grep -o '[0-9]* deletion' <<<"$stat" | cut -d' ' -f1) || removed=0

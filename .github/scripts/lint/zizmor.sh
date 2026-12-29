@@ -1,10 +1,5 @@
 #!/usr/bin/env bash
-# Runs zizmor, the workflow security linter, with the arguments given: CI's "Workflows" job and the
-# pre-push hook run this. It is installed from PyPI into a virtual environment, from
-# .github/zizmor-requirements.txt, which pins the version and the hash of every file: pip refuses
-# anything else (--require-hashes, wheels only), so a package swapped on PyPI cannot run here. The
-# environment is kept in $ZIZMOR_VENV (default: under $RUNNER_TEMP, else ~/.cache) and made again
-# when the requirements change. Needs python3 with venv.
+# Runs zizmor, the workflow security linter, with the arguments given.
 #
 #   zizmor.sh --format github .github/workflows
 set -euo pipefail

@@ -1,15 +1,5 @@
 #!/usr/bin/env bash
-# Compares the runner's regular expressions (runner/src/regex.zig) with .NET's, as GitHub's runner
-# compiles problem matchers (RegexOptions.CultureInvariant | ECMAScript), on two sets of patterns:
-#
-#   - every "regexp" in the problem matchers listed in runner/tools/regexdiff/matchers.txt
-#     (published on GitHub; fetched now, read-only, and not kept);
-#   - random patterns over what .NET's ECMAScript mode takes (runner/tools/regexdiff, Go).
-#
-# Each with inputs the patterns were built to match, mutations of them, and log lines. .NET runs in
-# the dotnet SDK container (runner/tools/regexdiff/reference); runner/tools/regexcorpus.zig runs
-# regex.zig and prints every disagreement. Needs Go, Docker and network access; CI runs it weekly
-# (compare.yml), not on pull requests.
+# The regular expressions against .NET's, which GitHub's problem matchers use.
 #
 #   regex-diff.sh [random patterns] [seed]     defaults: 2000, 1
 set -euo pipefail

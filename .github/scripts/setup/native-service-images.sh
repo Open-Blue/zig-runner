@@ -1,19 +1,5 @@
 #!/usr/bin/env bash
-# Fills a native image store's stand-in (runner/src/native/images.zig) with the images the native
-# services test runs (runner/src/native/services.zig, "postgres and redis from real images"):
-# each image's filesystem, as `docker export` gives it, under <dir>/<reference>/rootfs, and its
-# configuration under <dir>/<reference>/config.json. Until phase 3's native pull, this is how an
-# operator makes one too (docs/native-backend.md, P6). CI's hosted test job runs it before the
-# native tests' root pass and points ZIG_RUNNER_SERVICE_IMAGES at <dir>.
-#
-# The images are pinned by their multi-arch index digests and filed under their tags, which the
-# test reads from <dir> (one per name), so a bump here needs no edit there. The filesystem is
-# unpacked as root (sudo when not), so its files keep the image's owners: a service's entrypoint
-# changes to its own user (postgres, redis) and must find its files as the image has them.
-#
-# `native-service-images.sh <dir> rootless` unpacks them as the user instead, owned by the user, as a
-# rootless runner's own pull unpacks an image: for the test's rootless pass, whose services run in a
-# user namespace where the user is root (docs/rootless-services.md).
+# Saves the service images that the native tests start.
 set -euo pipefail
 
 dir=${1:?usage: native-service-images.sh <dir> [rootless]}

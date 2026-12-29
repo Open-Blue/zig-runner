@@ -1,12 +1,5 @@
 #!/usr/bin/env bash
-# clippy over the network library (runner/rust/zr-net), with the pinned Rust (install-rust.sh) and a
-# clippy of the same version, whose tarball is checked against a digest here. The library's policy
-# (docs/rust-net.md, "Risks"): `-D warnings`, and the crate itself denies `unwrap_used`, `expect_used`
-# and `indexing_slicing` outside its tests (src/lib.rs), so a regression fails here.
-#
-# The pinned tree is checked against a digest by install-rust.sh and is not changed: clippy's two
-# binaries go in a directory of their own, beside a link to the toolchain's libraries (they find
-# librustc_driver through `../lib`).
+# Lints the network library (runner/rust/zr-net) with a pinned clippy.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=.github/scripts/setup/install-rust.sh
@@ -27,8 +20,6 @@ aarch64)
 esac
 clippy_file=clippy-$rust_version-$rust_arch-unknown-linux-gnu
 clippy_home=$rust_tool/clippy-$rust_arch
-# What is in the tool cache is checked on every use, as the toolchain's tree is: the digest of the two
-# binaries (cargo-clippy then clippy-driver, concatenated) is pinned here, and a mismatch installs again.
 clippy_have() { [[ -x $clippy_home/bin/cargo-clippy && -x $clippy_home/bin/clippy-driver && $(cat "$clippy_home/bin/cargo-clippy" "$clippy_home/bin/clippy-driver" | sha256sum | cut -d' ' -f1) == "$clippy_bins_sum" ]]; }
 if ! clippy_have; then
 	clippy_work=$(mktemp -d)
@@ -49,13 +40,11 @@ if ! clippy_have; then
 		exit 1
 	}
 fi
-# In a job, cargo's registry goes in the job's temp directory, as in cargo-test.sh (#543).
 if [[ -n ${RUNNER_TEMP:-} && -z ${CARGO_HOME:-} ]]; then
 	export CARGO_HOME=$RUNNER_TEMP/cargo-home
 fi
 cd "$here/../../../runner/rust/zr-net"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/../target}
-# The pinned cargo and rustc first on PATH (install-rust.sh), clippy's binaries before any rustup shim.
 PATH=$RUST_HOME/bin:$clippy_home/bin:$PATH
 echo "clippy.sh: $(cargo --version), clippy from $clippy_home" >&2
 cargo clippy --locked --lib -- -D warnings

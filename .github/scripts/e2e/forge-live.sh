@@ -1,54 +1,11 @@
 #!/usr/bin/env bash
-# Live checks of the Gitea and Forgejo support (#520) against a real instance: a throwaway Gitea or
-# Forgejo (a container, published on 127.0.0.1), the real runner binary (native backend, no engine)
-# in a privileged container with a memory limit, as the native tests run it, and workflows
-# dispatched through the instance's API. What they check:
-#
-#   actions    `uses:` as Gitea's model reads it: a bare owner/repo@ref (the instance's default
-#              actions URL, configured as the instance itself here), `self:`, an absolute URL, a directory of the
-#              action's repository, and `$/path` of the workflow's own repository
-#   env        the variables the instance's own runner sets (GITEA_*, FORGEJO_*, no trailing slash
-#              on GITHUB_SERVER_URL, no token in the environment; docs/GITEA.md)
-#   services   a service reached by name and on localhost, and started with the workflow's `cmd:`
-#   features   the checkout of the workflow's repository, outputs, a masked secret, a failing step
-#              (the run must end `failure`)
-#   cache-*    actions/cache v4 and v3 against the runner's cache service: a save, a restore in a
-#              later run by the key and by a restore key's prefix, a miss, and a fork's pull request
-#              (from an organization's fork) whose save a trusted run after it does not restore
-#   replay     the same workflow twice: the second run's unchanged step must come from the step cache
-#              (what it wrote is the first run's), though the forge's variables name another run
-#   burst      three jobs at once for the pool's three runners; on Forgejo 14 and later they must
-#              come in one fetch (`taskCapacity`, the runner's log says so)
-#   oidc       Forgejo 15 and later only: `enable-openid-connect: true`, and an id token requested
-#              with ACTIONS_ID_TOKEN_REQUEST_URL and _TOKEN by a run step (curl) and an action
-#              (getIDToken), its claims checked
-#   queue      with no runner yet, `zig-runner scale` looking at the instance's queue: the burst's
-#              three jobs, waiting, ask for the machine with their label (with --setup-only too,
-#              given --bin)
-#   pick       Forgejo 15 and later only: the runner again with RUNNER_FORGEJO_JOB_PICK=user and a
-#              read-only API token; a job must be taken by its handle (the runner's log says so)
-#   cluster    with pick, a second runner of its own (its state, store and name) beside it, the two
-#              as a cluster (RUNNER_CLUSTER_PEERS): the burst again, which both pick from, each
-#              saying it is one of two; how many each took and the races lost are printed
-#   lost       Forgejo 15 and later only: the runner again, through a proxy that loses the first
-#              answer with a task (forge-live-proxy.py); the fetch after it, with the same request
-#              key, must be answered that task, and the run must end `success`
+# Checks the runner against a real, throwaway Gitea or Forgejo (docs/CI.md, "Live Gitea and Live Forgejo").
 #
 #   forge-live.sh --forge gitea|forgejo --bin PATH [--out DIR] [--setup-only | --speed N]
-#       --forge       which instance to start (ZR_FORGE_IMAGE overrides its image)
-#       --bin         the runner (a static musl build: e2e.sh build)
-#       --out         where the runner's log and the run logs go (a new directory under $ZR_FORGE_DIR)
-#       --setup-only  start the instance, make the repositories and the registration token, check
-#                     that they are there and stop (no runner, nothing privileged)
-#       --speed       not the checks: N runs of the `speed` workflow, one at a time, whose times the
-#                     runner's log has (speed-compare.sh)
-#
-# Environment: ZR_FORGE_HOST (the instance's address; the VM's own address, or the loopback for --setup-only),
-# ZR_FORGE_DIR (~/.cache/zr-forge-live), ZR_FORGE_PORT (3398; the proxy's is the next), ZR_FORGE_LOCK
-# (~/.cache/zig-runner-locks/root-tests.lock, held while the runner's container runs). The
-# containers and the token files are removed when it ends. The steps reach the instance at
-# 127.0.0.1:<port>, which the runner makes reachable from a job's network (gitea/reach.zig); a
-# container's name does not resolve there.
+#       --bin         a static build of the runner (e2e.sh build)
+#       --setup-only  start the instance and make the repositories, no runner
+#       --speed       N runs of one job instead of the checks (speed-compare.sh)
+#   ZR_FORGE_HOST, ZR_FORGE_PORT, ZR_FORGE_DIR, ZR_FORGE_LOCK and ZR_FORGE_IMAGE replace its defaults.
 set -euo pipefail
 main() {
 	forge=gitea bin="" out="" setup_only=0 speed=0
@@ -67,7 +24,6 @@ main() {
 	gitea)
 		image=${ZR_FORGE_IMAGE:-gitea/gitea@sha256:8967bf9deaf3c5c4adae13519436dc1b20c646ac83fe37ae810c933a1045227d}
 		cli=gitea prefix=GITEA
-		# Gitea takes `github` or `self`; Forgejo any URL.
 		default_actions=self
 		;;
 	forgejo)
@@ -77,16 +33,8 @@ main() {
 		;;
 	*) echo "forge-live: --forge is gitea or forgejo" >&2 && exit 2 ;;
 	esac
-	# The runner's container: Ubuntu 24.04 by digest. It is privileged (the native backend makes
-	# namespaces, mounts and cgroups, and its network rules, `nft`, are for this ephemeral VM only:
-	# a FORWARD chain that drops, as Docker leaves one; never on a machine that routes).
 	base=${ZR_FORGE_BASE:-ubuntu:24.04@sha256:2198e4c65076e9cb0b3d695219df667c0e3b0072da64ca3c2648aca17dcecaf5}
 	port=${ZR_FORGE_PORT:-3398}
-	# The instance's address as a job reaches it: the VM's own, not the loopback, so that the
-	# addresses the instance puts in its answers (the artifact service's upload URLs are made from
-	# its ROOT_URL) are ones a job's network reaches too (`gitea/reach.zig` opens them).
-	# A local --setup-only keeps to the loopback (it runs no job); a run with the runner needs the
-	# address, and does not go on with a loopback ROOT_URL when it finds none.
 	host=${ZR_FORGE_HOST:-}
 	if [[ -z $host ]]; then
 		if ((setup_only)); then
@@ -126,11 +74,6 @@ main() {
 	docker rm -f "$runner" "$instance" >/dev/null 2>&1 || true
 	docker volume rm "$store" >/dev/null 2>&1 || true
 
-	# The instance: its default actions URL is itself, so that a bare `owner/repo@ref`
-	# resolves to the repositories made below.
-	# Published on the host's own address, as most people run an instance in Docker: Docker's NAT
-	# rewrites the destination, and the jobs' firewall rule (native/nft.zig) matches the address the
-	# job dialled (`ct original`), so a job reaches it (docs/GITEA.md, "Reaching the instance").
 	docker run -d --name "$instance" --memory=1g --oom-score-adj=800 -p "$host:$port:3000" \
 		-e "${prefix}__security__INSTALL_LOCK=true" -e "${prefix}__actions__ENABLED=true" \
 		-e "${prefix}__actions__DEFAULT_ACTIONS_URL=$default_actions" -e "${prefix}__server__ROOT_URL=$url/" \
@@ -140,8 +83,6 @@ main() {
 		sleep 1
 	done
 	curl -fsS -o /dev/null "$url/api/v1/version" || { docker logs "$instance" 2>&1 | tail -20 >&2 && exit 1; }
-	# What the instance's version has: Forgejo answers several tasks a fetch from 14, id tokens and
-	# a fetch's tasks again for its request key from 15.
 	version=$(curl -fsS "$url/api/v1/version" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["version"])')
 	major=${version%%.*}
 	[[ $major =~ ^[0-9]+$ ]] || major=0
@@ -160,7 +101,6 @@ main() {
 	umask 077
 	docker exec -u git "$instance" "$cli" admin user generate-access-token --username zradmin --scopes all --raw >"$token_file"
 	docker exec -u git "$instance" "$cli" actions generate-runner-token --scope zradmin | tail -n1 >"$reg_file"
-	# The job pick's look (Forgejo 15 and later): a token that reads, and nothing more.
 	((recover)) && docker exec -u git "$instance" "$cli" admin user generate-access-token --username zradmin \
 		--token-name peek --scopes read:repository,read:user --raw >"$dir/peek-token-$forge"
 	umask 022
@@ -173,8 +113,6 @@ main() {
 	for r in act main; do
 		api -o /dev/null -X POST -d "{\"name\":\"$r\",\"auto_init\":true,\"default_branch\":\"main\"}" "$url/api/v1/user/repos"
 	done
-	# The scaler's look at the queue (`zig-runner scale`), with no runner yet: the burst's three jobs
-	# must each ask for the machine of a rule with their label, and none for one of another's.
 	queue_check() {
 		printf 'live = true\nother = true\n' >"$dir/scale-rules-$forge"
 		api -o /dev/null -X POST -d '{"ref":"main"}' "$url/api/v1/repos/zradmin/main/actions/workflows/burst.yml/dispatches"
@@ -212,10 +150,7 @@ main() {
 		exit 0
 	fi
 
-	# What the privileged runner container sees: the runner, its script and the registration token,
-	# and not the admin API token beside them.
 	rdir=$dir/runner-$forge
-	# The VM's own archive mirror, when its sources name one (a hosted runner's: azure.archive.ubuntu.com).
 	apt_mirror=$(grep -hoE 'https?://[A-Za-z0-9.]*azure[.]archive[.]ubuntu[.]com/ubuntu/?' /etc/apt/sources.list /etc/apt/sources.list.d/* /etc/apt/apt-mirrors.txt 2>/dev/null | head -n 1 || true)
 	echo "forge-live: container apt mirror: ${apt_mirror:-none named by the host sources (the image archive)}"
 	mkdir -p "$rdir"
@@ -308,7 +243,6 @@ IN
 		grep -aq "registered runner\|registered earlier" "$out/runner.log" 2>/dev/null && break
 		sleep 1
 	done
-	# What the container's apt used (and, when it failed, said), in the job's log either way.
 	cat "$out/apt-facts" >&2 2>/dev/null || true
 	grep -aq "registered runner\|registered earlier" "$out/runner.log" || {
 		echo "forge-live: the runner did not register; its log:" >&2
@@ -322,7 +256,6 @@ IN
 	latest() {
 		api "$url/api/v1/repos/zradmin/main/actions/runs?limit=1" | python3 -I -c 'import json,sys; r=json.load(sys.stdin)["workflow_runs"]; print(max([x["id"] for x in r], default=0))'
 	}
-	# Waits for the run after `before` that `start` (a command) starts, and checks it ends `want`.
 	run_one() { # name want before start...
 		local w=$1 want=$2 before=$3 rid=0 state="" seen="" quiet=0 waited=0 now
 		shift 3
@@ -333,15 +266,9 @@ IN
 			sleep 1
 		done
 		((rid > before)) || { echo "forge-live: $w: no run appeared" >&2 && failed=1 && return; }
-		# Gitea says `completed` and the conclusion; Forgejo, the conclusion as the status.
-		# Waited for while it moves, not for a fixed time: a run on a slow or busy machine takes
-		# longer, but one that is stuck stops changing. Progress is the run's state changing or
-		# the runner logging anything but its health lines (said every 2 s, job or not); 180 s
-		# with neither is a stuck run, and 15 minutes is the most any of these runs may take.
 		while ((quiet < 180 && waited < 900)); do
 			state=$(api "$url/api/v1/repos/zradmin/main/actions/runs/$rid" | python3 -I -c 'import json,sys; r=json.load(sys.stdin); s=r["status"]; print((r.get("conclusion") or "") if s == "completed" else s)')
 			case $state in success | failure | cancelled | skipped) break ;; esac
-			# Both runners' logs: the one started again through the proxy writes its own.
 			now="$state $({ cat "$out/runner.log" "$out/runner-pick.log" "$out/runner-lost.log" 2>/dev/null || true; } | grep -avc 'health:' || true)"
 			if [[ $now != "$seen" ]]; then seen=$now quiet=0; else ((quiet += 2)); fi
 			sleep 2
@@ -352,12 +279,10 @@ IN
 		echo "forge-live: $forge $w: ${state:-no result} (wanted $want)"
 		[[ $state == "$want" ]] || failed=1
 	}
-	dispatch() { # workflow [inputs, as JSON]
+	dispatch() { # WORKFLOW KEY=VALUE...
 		local inputs=${2:-'{}'}
 		api -o /dev/null -X POST -d "{\"ref\":\"main\",\"inputs\":$inputs}" "$url/api/v1/repos/zradmin/main/actions/workflows/$1.yml/dispatches"
 	}
-	# A fork's pull request: the repository forked into an organization, a commit there, and the
-	# pull request opened from it (by the repository's owner, so no approval is waited for).
 	fork_pr() {
 		api -o /dev/null -X POST -d '{"username":"zrfork"}' "$url/api/v1/orgs"
 		api -o /dev/null -X POST -d '{"organization":"zrfork"}' "$url/api/v1/repos/zradmin/main/forks"
@@ -392,7 +317,6 @@ IN
 	fi
 	if ((oidc)); then run_one oidc success "$(latest)" dispatch oidc; fi
 	if ((recover)); then
-		# The runner again, choosing its jobs: a job taken by its handle.
 		touch "$out/pick-on"
 		docker exec "$runner" pkill -TERM -x runner || true
 		for _ in $(seq 60); do
@@ -400,8 +324,6 @@ IN
 			sleep 1
 		done
 		run_one pick success "$(latest)" dispatch pick
-		# By either machine: the peer polls from its own start on, and the job is cold on both, so
-		# whichever looks first once the cold delay is over takes it.
 		if ! cat "$out/runner-pick.log" "$out/runner-peer.log" 2>/dev/null | grep -aE "picked job '[^']+' \(job [0-9]+\) by its handle" >/dev/null; then
 			for l in pick peer; do
 				echo "forge-live: $forge pick: no job was taken by its handle; the $l runner's log:" >&2
@@ -409,13 +331,10 @@ IN
 			done
 			failed=1
 		fi
-		# A look that fails falls back without failing the run, so it is checked here.
 		if grep -aq "kind=forgejo_job_pick_failed" "$out/runner-pick.log" 2>/dev/null; then
 			echo "forge-live: $forge pick: looking at the waiting jobs failed" >&2
 			failed=1
 		fi
-		# Both machines, as a cluster: the burst's three jobs, each taken by its handle by one of
-		# them. Which takes how many is the instance's timing, so it is said, not checked.
 		for _ in $(seq 60); do
 			grep -aq "registered runner\|registered earlier" "$out/runner-peer.log" 2>/dev/null && break
 			sleep 1
@@ -436,7 +355,6 @@ IN
 		echo "forge-live: $forge cluster: $takes job(s) taken by their handles, $raced race(s) lost;" \
 			"live: $(grep -ac "picked job" "$out/runner-pick.log" || true), peer: $(grep -ac "picked job" "$out/runner-peer.log" || true)"
 		grep -aE "forgejo job pick|picked job|forgejo_job_pick|taken by another runner" "$out/runner-pick.log" "$out/runner-peer.log" 2>/dev/null || true
-		# The proxy runs here, on the address the runner's container (the host's network) dials.
 		lost_port=$((port + 1))
 		python3 -I "$script_dir/forge-live-proxy.py" "$host" "$lost_port" "$host" "$port" "$out/proxy.log" &
 		proxy_pid=$!
@@ -471,8 +389,6 @@ IN
 	if ((failed)); then
 		echo "forge-live: a run did not end as it should; the runner's log:" >&2
 		tail -n 80 "$out/runner.log" >&2
-		# The runner started again through the proxy logs on its own (the container's root owns
-		# runner.log, so the host cannot add to it).
 		if [[ -s $out/runner-lost.log ]]; then
 			echo "forge-live: the log of the runner started again through the proxy:" >&2
 			tail -n 80 "$out/runner-lost.log" >&2

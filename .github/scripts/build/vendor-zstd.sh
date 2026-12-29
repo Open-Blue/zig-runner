@@ -1,16 +1,8 @@
 #!/usr/bin/env bash
-# The libzstd the runner decompresses zstd layers with (runner/vendor/zstd), vendored from the
-# release tarball, pinned by version and SHA-256 here. Only the decompressor's files, as upstream
-# has them (lib/ is the directory's root); the shims for a build without a libc are the runner's
-# own (runner/vendor/shim).
+# The vendored libzstd (runner/vendor/zstd), pinned here by version and SHA-256.
 #
 #   vendor-zstd.sh           replaces runner/vendor/zstd with the pinned release's files
 #   vendor-zstd.sh --check   fails when the vendored files differ from it (CI's "Workflows" job)
-#
-# To update (by hand: move `version`, and this check then fails until `sha256` follows, as for the
-# other pins whose checksums it cannot compute): change `sha256` (the release's own .sha256 file has it), run this, and
-# build both targets (zig-modules.sh and runner/build.zig list the C files). A fetch that fails
-# exits 75 (EX_TEMPFAIL), which the CI step tries again.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
@@ -44,7 +36,6 @@ fi
 tar -xzf "$scratch/zstd.tar.gz" -C "$scratch"
 src=$scratch/zstd-$version
 
-# Where upstream's file lands: lib/ is the directory's root.
 vendored() { echo "$dest/${1#lib/}"; }
 
 if [[ ${1:-} == --check ]]; then
@@ -55,7 +46,6 @@ if [[ ${1:-} == --check ]]; then
 			status=1
 		}
 	done
-	# Nothing else may be in the directory.
 	expected=$(for f in "${files[@]}"; do vendored "$f"; done | sort)
 	found=$(find "$dest" -type f | sort)
 	[[ $expected == "$found" ]] || {

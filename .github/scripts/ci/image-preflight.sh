@@ -1,19 +1,10 @@
 #!/usr/bin/env bash
-# What the runner image gives a job, said in its log as facts, one line each, and a failure that
-# names every tool the job needs and the image lacks (a missing tool otherwise fails as the test
-# that uses it, which gets the blame):
+# Says what the machine's image has, and fails naming every tool the job needs and it lacks.
 #
-#   image-preflight.sh TOOL...    TOOL must be there; TOOL? is printed, and its absence is no failure
-#
-# The runner image (ImageOS, ImageVersion), the kernel, the page size, whether /sys/fs/cgroup is
-# cgroup v2, then each tool's path and version. The native backend's tests use `ip netns`,
-# unshare, python3 (the services' and the network tests' helpers) and nsenter; docker is the
-# overlayfs step's, and the image builds'. nft is printed where asked: the backend
-# speaks netlink itself, so the binary is a fact to know, not a need.
+#   image-preflight.sh TOOL...    `TOOL?` may be missing
 set -uo pipefail
 
-# tool_version TOOL: the first line of the tool's own version output.
-tool_version() {
+tool_version() { # TOOL: the first line of the tool's own version output
 	case $1 in
 	ip) ip -V 2>&1 ;;
 	openssl) openssl version 2>&1 ;;

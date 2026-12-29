@@ -1,56 +1,8 @@
 #!/usr/bin/env bash
-# Lints the runner's Zig with ZLint (https://github.com/DonIsaac/zlint), an unofficial linter that
-# reads Zig's syntax tree and its own semantic analysis: CI's "Lint" job. CodeQL and Semgrep read
-# no Zig, so this is the runner's own code's only static analysis besides the compiler.
+# Lints the runner's Zig with ZLint (docs/CI.md, "ZLint's rules").
 #
-# The rules are runner/zlint.json's (JSON, which takes no comments, so the reasons are here). A
-# finding is fixed, or kept with `// zlint-disable <rule> -- <why>` before the file's first
-# declaration: v0.10.0 parses `zlint-disable-next-line` but does not apply it yet (its linter.zig,
-# "TODO: support next-line diagnostics"), so a directive covers a whole file.
-#
-# Errors, the rules that find bugs:
-#   homeless-try              a `try` where no error can be returned
-#   no-unresolved             an @import of a file that is not there
-#   unused-decls              declarations nothing uses: dead code, or a name meant to be used
-#   must-return-ref           a method returning a copy of what it should point to
-#   returned-stack-reference  a pointer to a local, returned
-#   useless-error-return      a function declared to return errors that never does
-# Off:
-#   suppressed-errors         `catch {}` and `catch unreachable`. Its first run found 124: 8 bugs,
-#                             fixed (a lost `error.Canceled`, which std.Io delivers once; dropped
-#                             outputs and masks on out-of-memory), and 116 meant (best-effort
-#                             cleanup and logs, timer tasks, buffers sized for their output), each
-#                             read. Without line-level directives the meant ones can only be kept
-#                             by turning it off for most of the files, so it is off here and runs
-#                             nightly instead (`zlint.sh suppressed-errors`, below); turn it on
-#                             here, with a directive per kept line, once ZLint applies them
-#                             (v0.10.0 is still the newest release on 2026-11-02).
-#   duplicate-case            v0.10.0 takes prongs with several ranges or items for duplicates (18
-#                             false findings, none real); the compiler refuses a real duplicate
-#   unsafe-undefined          `undefined` as a field's default is how this code declares buffers
-#                             and state filled before use; Debug's safety checks and Valgrind
-#                             (zig-valgrind.sh) catch a read of it
-#   no-print                  the tests and corpus tools print with std.debug.print on purpose
-#   avoid-as, case-convention, empty-file, line-length, no-catch-return, no-return-try,
-#   allocator-first-param     style: Zig's style guide (docs/STYLE.md) and `zig fmt` decide it
-#
-# The binary is the release's, checked against the SHA-256 pinned here (GitHub's own digest of the
-# release asset), as install-zig.sh checks Zig: a new version means new checksums, from
-# `gh release view vX.Y.Z -R DonIsaac/zlint --json assets`. v0.10.0 is built with Zig 0.16 and
-# reads this repository's Zig 0.17 sources without a parse error; a newer Zig whose syntax it
-# cannot read fails here, loudly, as a parse error.
-#
-#   zlint.sh                              the rules above, as CI's "Workflows" job runs them
-#   zlint.sh suppressed-errors            that rule alone, against zlint-suppressed.baseline
-#   zlint.sh suppressed-errors --update   the baseline rewritten from what it finds now
-#
-# suppressed-errors alone is analysis.yml's nightly "ZLint (suppressed-errors)" job. The baseline
-# lists the sites read and meant, each by its file and a fingerprint of its line (the line's text,
-# its whitespace collapsed, hashed), so a line that only moves stays known. A site not in it fails
-# the job, listed and annotated on its line: it is fixed, or added with --update in a pull request
-# that says why it is meant. Identical lines in one file share a fingerprint and are counted, so a
-# new one names all of them. A listed site no longer found (fixed, or its line edited) is
-# reported, not failed; --update drops it.
+#   zlint.sh
+#   zlint.sh suppressed-errors [--update]    `catch {}` and `catch unreachable` against the baseline
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 
@@ -86,17 +38,14 @@ suppressed_errors() {
 	scratch=$(mktemp -d)
 	# shellcheck disable=SC2064 # the path is known now
 	trap "rm -rf '$scratch'" EXIT
-	# runner/zlint.json with every rule off but this one.
 	jq '.rules |= (map_values("off") + {"suppressed-errors": "error"})' zlint.json >"$scratch/config.json"
 	"$bin" --config "$scratch/config.json" --format json --no-summary "${lint[@]}" >"$scratch/found.json" || status=$?
-	# Anything else (a syntax error, a rule a new version turns on by default) is not this check's.
 	if ((status > 1)) || jq -e 'select(.code != "suppressed-errors")' "$scratch/found.json" >/dev/null; then
 		jq -r 'select(.code != "suppressed-errors") | "\(.source_name):\(.labels[0].start.line): \(.code): \(.message)"' \
 			"$scratch/found.json" >&2 || true
 		echo "ZLint did not run cleanly (exit $status): see above" >&2
 		exit 1
 	fi
-	# One finding a line: file, line, column, fingerprint, text.
 	jq -r 'select(.code == "suppressed-errors") | [.source_name, .labels[0].start.line, .labels[0].start.column] | @tsv' \
 		"$scratch/found.json" |
 		while IFS=$'\t' read -r file line column; do
@@ -110,14 +59,13 @@ suppressed_errors() {
 	if [[ $update == --update ]]; then
 		{
 			echo "# ZLint's suppressed-errors sites, each read and meant: file, fingerprint, the line."
-			echo "# Written by \`.github/scripts/lint/zlint.sh suppressed-errors --update\`; zlint.sh says how."
+			echo "# Written by \`.github/scripts/lint/zlint.sh suppressed-errors --update\`."
 			cut -f1,4,5 "$scratch/found.tsv" | LC_ALL=C sort
 		} >"$baseline"
 		echo "zlint-suppressed.baseline: $found sites"
 		return
 	fi
 
-	# Each baseline entry used up once; what is left over on either side is new, or gone.
 	awk -F'\t' -v gone="$scratch/gone.tsv" '
 		NR == FNR { if ($0 !~ /^#/ && NF) { kept[$1 FS $2]++; texts[$1 FS $2] = $3 }; next }
 		{ key = $1 FS $4; if (kept[key] > 0) kept[key]--; else print }
@@ -151,7 +99,6 @@ suppressed_errors() {
 
 case ${1:-} in
 "")
-	# `github`: each finding an annotation on its line, outside a terminal too.
 	format=default
 	[[ -n ${GITHUB_ACTIONS:-} ]] && format=github
 	"$bin" --deny-warnings --format "$format" "${lint[@]}"

@@ -1,20 +1,7 @@
 #!/usr/bin/env bash
-# What keeping each allocation's stack (RUNNER_ALLOC_TRACE_FRAMES, docs/OPERATIONS.md, "Reading a
-# leak report") costs the runner in CPU, on a real machine (docs/BENCHMARKS.md, "Allocation
-# stacks"). As root: jobs run through --exec-job, natively, with 8 frames and with 0 in turn,
-# ROUNDS times: a warm `zig build test` (Zig and the project's caches in the tool cache, so the
-# second job on is warm) and a burst of 4 jobs at once, each printing 40,000 lines and writing 400
-# env and output lines. The runner's own CPU is what a cgroup of its own used (cpu.stat), its
-# steps' being in their jobs' cgroups; the process tree's (bash's `time`) is the job's. The store is
-# /var/tmp/zr-alloc-traces-store, apart from a runner's own; Zig is downloaded from ziglang.org
-# into the tool cache once, checked against install-zig.sh's checksum. Run by hand, before a change
-# to how the stacks are kept.
+# What RUNNER_ALLOC_TRACE_FRAMES costs the runner in CPU (docs/BENCHMARKS.md, "Allocation stacks").
 #
 #   sudo tools/alloc-traces.sh BINARY OUT_DIR [ROUNDS]
-#   sudo tools/alloc-traces.sh ./zig-runner-linux-aarch64 /var/tmp/alloc-traces 6
-#
-# Prints, per workload and frame count, the jobs, the runner's own CPU, the whole tree's, and the
-# runner's per job.
 set -euo pipefail
 bin=${1:?usage: alloc-traces.sh BINARY OUT_DIR [ROUNDS]} out=${2:?usage: alloc-traces.sh BINARY OUT_DIR [ROUNDS]} rounds=${3:-5}
 [[ -x $bin ]] || {
@@ -25,7 +12,6 @@ store=/var/tmp/zr-alloc-traces-store
 mkdir -p "$out" "$store"
 rm -f "$out"/*.failed
 arch=$(uname -m)
-# Zig 0.17.0's tarball, as .github/scripts/setup/install-zig.sh pins it.
 case $arch in
 x86_64) zig_sum=1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026 ;;
 aarch64) zig_sum=9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8 ;;
@@ -57,9 +43,7 @@ for i in \$(seq 1 200); do echo \"k\$i=v\$i\" >> \"\$GITHUB_ENV\"; echo \"o\$i=v
 	printf '%s%s,%s,%s]}' "$head" "$(step s1 Logs "$logs")" "$(step s2 'Env and outputs' "$work")" "$(step s3 'More logs' "$logs")"
 }
 
-# run_job FRAMES JOB TAG: the job, its runner in a cgroup of its own (the steps' are under the
-# runner's, /sys/fs/cgroup/zig-runner), whose cpu.stat is then the runner's own CPU.
-run_job() {
+run_job() { # FRAMES JOB TAG: the job, its runner in a cgroup of its own
 	local cg=/sys/fs/cgroup/zr-alloc-traces-$3
 	mkdir "$cg"
 	local TIMEFORMAT='%U %S %R'
@@ -74,12 +58,10 @@ run_job() {
 	}
 }
 
-# self TAG: the runner's own CPU seconds for one job, and its process tree's.
-self() {
+self() { # TAG: the runner's own CPU seconds for one job, and its process tree's
 	awk -v s="$(cat "$out/$1.self")" '{printf "%.3f %.3f\n", s, $1 + $2}' "$out/$1.time"
 }
 
-# Warm-up: Zig into the tool cache, the image pulled and provisioned.
 zig_job warm >"$out/zig-warm.json"
 run_job 0 "$out/zig-warm.json" warmup
 burst_job warm >"$out/burst-warm.json"
@@ -96,7 +78,6 @@ for r in $(seq 1 "$rounds"); do
 	done
 done
 
-# A failed job measures nothing: no totals then, and the script fails.
 if compgen -G "$out/*.failed" >/dev/null; then
 	echo "alloc-traces: $(find "$out" -name "*.failed" | wc -l | tr -d " ") job(s) did not succeed; see $out/*.out" >&2
 	exit 1

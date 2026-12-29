@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The unreleased changelog entries: each has a known area and at most 200 characters (CONTRIBUTING.md, "Changelog").
+# The unreleased changelog entries: each has a known area and at most 200 characters.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 

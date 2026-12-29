@@ -1,11 +1,5 @@
 #!/usr/bin/env bash
-# That runner/src/tsan_mremap.zig, ThreadSanitizer's missing `mremap` interceptor, is needed, works
-# and hides nothing (zig-test.sh runs this under ZIG_TEST_SANITIZE_THREAD=1):
-#
-# - a buffer moved onto a finished thread's stack is reported without it, though it is no race.
-#   Once it is not, the file is no longer needed: remove it, its import and this check;
-# - with it, that is not reported;
-# - with it, a real race on a buffer grown by `mremap` still is.
+# ThreadSanitizer sees `mremap` through runner/src/tsan_mremap.zig.
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 scratch=$(mktemp -d)
@@ -24,7 +18,6 @@ wait "$without"
 status=0
 expect() { # reported|clean binary case what-it-means
 	local want=$1 bin=$2 case=$3 rc=0 got
-	# The report's own exit status, whatever TSAN_OPTIONS the caller has.
 	TSAN_OPTIONS="exitcode=66" "$scratch/$bin" "$case" >"$scratch/log" 2>&1 || rc=$?
 	got=broken
 	if grep -q "^$case: done" "$scratch/log"; then

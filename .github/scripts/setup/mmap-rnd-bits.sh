@@ -1,14 +1,7 @@
 #!/usr/bin/env bash
-# ThreadSanitizer's runtime cannot place its shadow memory with Ubuntu's 32 bits of address-space
-# randomness, so its jobs lower vm.mmap_rnd_bits. This reads the key, prints it before, writes the
-# value (sudo sysctl), reads it back and fails, saying why, when the key is missing, the write is
-# refused, or the value read back is not the one written (a quiet failure here shows up later as
-# a TSan crash far from its cause).
+# Sets the address randomisation that ThreadSanitizer can work with (vm.mmap_rnd_bits=28).
 #
-#   .github/scripts/setup/mmap-rnd-bits.sh BITS
-#
-# The key is root's to read as well as to write (mode 0600), so it is read with sudo too. PROC_SYS
-# replaces /proc/sys, SYSCTL the write command and READ the read command, to try it against fakes.
+#   mmap-rnd-bits.sh BITS
 set -uo pipefail
 
 bits=${1:?usage: mmap-rnd-bits.sh BITS}

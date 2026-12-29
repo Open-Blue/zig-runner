@@ -1,11 +1,5 @@
 #!/usr/bin/env bash
-# Checks the runner's expression evaluator (runner/src/expr.zig) against GitHub's own test cases:
-# the ones actions/languageservices keeps in expressions/testdata (MIT, Copyright GitHub), fetched
-# at the commit pinned below. runner/tools/exprcorpus.zig runs them.
-#
-# The cases the runner does not pass yet are listed in runner/tools/exprcorpus-failing.txt. This
-# fails when a case outside that list fails (a regression) and when a listed case passes (take it
-# off the list), so the list is always exactly what is left to do.
+# The expression evaluator on GitHub's own test cases.
 #
 #   expr-conformance.sh            check against the list
 #   expr-conformance.sh --report   every disagreement, with what GitHub expects and what the runner gives

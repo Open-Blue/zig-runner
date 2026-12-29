@@ -1,34 +1,7 @@
 #!/usr/bin/env bash
-# One fuzz target of runner/src/testing/fuzz.zig, for a bounded number of runs (fuzz-group.sh runs a list
-# of them, for the analysis workflow):
+# Fuzzes one target of runner/src/testing/fuzz.zig.
 #
-#   zig-fuzz.sh TARGET RUNS MINUTES [OUT]
-#
-# TARGET is a test's name after "fuzz: " ("OCI layer"), RUNS what Zig's fuzzer takes (`100K`,
-# `2M`), MINUTES the time it gets. Zig's fuzzer (`zig build test --fuzz=RUNS`) mutates the test's
-# seed corpus, guided by coverage, and keeps what it found in runner/.zig-cache/f, which the
-# workflow carries from one night to the next. Its instrumentation needs LLVM (`-Dllvm`): Zig's own
-# x86_64 backend instruments nothing, and the run then fails on an empty coverage file.
-#
-# Every target is in the one test binary, and `-Dfuzz-target` says which of them runs, so only the
-# first target on a machine waits for the compile (about 100 s): the next finds it in the cache.
-#
-# The fuzzer has no time limit of its own, and none per input, so RUNS is the bound and MINUTES
-# catches an input that hangs the target: RUNS should take well under MINUTES. Outcomes:
-#
-#   exit 0  all RUNS done, no failure; the coverage report is printed
-#   exit 1  a crash, a failed check or a leak: the input is copied to OUT/crash (Zig saves it as
-#           .zig-cache/f/crash); a hang (MINUTES ran out): the inputs in flight (.zig-cache/f/in*)
-#           are copied to OUT; or the build failed
-#
-# The first run of the workflow found a crash in hashFiles() that this script then called nothing
-# found: Zig's own exit status says nothing about the test's, below.
-#
-# ZIG_LOCAL_CACHE_DIR is the cache to use in place of runner/.zig-cache: two targets at once need one
-# each, as the crash, the inputs in flight and the coverage have fixed names in it (fuzz-group.sh).
-#
-# Each failure is a `::error` naming the target. A crash's input reproduces as a corpus entry of
-# its test (`@embedFile` it into the test's `.corpus`), which `zig build test` then runs every time.
+#   zig-fuzz.sh TARGET RUNS MINUTES [OUT]    what it finds goes to OUT
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 
@@ -39,12 +12,8 @@ out=${4:-${RUNNER_TEMP:-/tmp}/fuzz}
 cache=${ZIG_LOCAL_CACHE_DIR:-.zig-cache}
 mkdir -p "$out"
 rm -f "$cache"/f/crash "$cache"/f/in*
-# The coverage of the binary, which every target shares: without it the report of this target would
-# start from the runs and the coverage of the ones before it.
 rm -rf "$cache/v"
 
-# The packages first, tried three times: a failed lookup of github.com once failed a fuzz job
-# that had nothing to do with its target ("NameServerFailure").
 for attempt in 1 2 3; do
 	zig build --fetch && break
 	((attempt < 3)) || exit 1
@@ -52,23 +21,14 @@ for attempt in 1 2 3; do
 	sleep $((attempt * 15))
 done
 
-# The corpora on the machine as the run starts (this target's, and in a group its neighbours'): the
-# fuzzer says nothing while it runs, so a run that ends at the time limit leaves this and its own
-# timing as the facts to tell a slow target from a hang.
-# (No directory on a first run: `find` fails, and pipefail with it.)
 corpus_files=$({ find -L "$cache/f" -type f 2>/dev/null || true; } | wc -l)
 corpus_bytes=$({ find -L "$cache/f" -type f -printf '%s\n' 2>/dev/null || true; } | awk '{ s += $1 } END { print s + 0 }')
 echo "fuzz: $target: $runs runs asked, $minutes minutes allowed, from corpora of $corpus_files files, $corpus_bytes bytes"
 started=$SECONDS
 
-# The tests' output is only text to the job (zig-test.sh): an input can hold `::` lines.
 stop="fuzz-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 echo "::stop-commands::$stop"
 status=0
-# In chunks of a million runs, each a `zig build --fuzz` of its own on the corpus the last one kept
-# (the runs add up: the report says "Runs: 20466 -> 1026029" for each), so that the job says how
-# long each chunk took: the fuzzer itself says nothing until it finishes, and a target that gets
-# dearer from night to night shows in the chunks of one night. The time limit is the whole run's.
 case $runs in
 *[Kk]) total=$((${runs%[Kk]} * 1000)) ;;
 *[Mm]) total=$((${runs%[Mm]} * 1000000)) ;;
@@ -89,7 +49,6 @@ while ((remaining > 0)); do
 	fi
 	chunk_started=$SECONDS
 	chunk_status=0
-	# GNU timeout signals the whole process group: the build runner and the test it runs.
 	timeout --kill-after=30 "$left" \
 		zig build test -Dllvm -Dtest-filter="fuzz: " -Dfuzz-target="$target" --fuzz="$n" 2>&1 | tee "$out/chunk.log" ||
 		chunk_status=$?
@@ -108,9 +67,7 @@ done
 echo "::$stop::"
 echo "fuzz: $target: $done_runs runs in $((SECONDS - started)) s (exit $status)"
 
-# `zig build --fuzz=N` exits 0 even when the test failed (Zig 0.17 prints the failure, saves the
-# input, and goes on to its report), so the crash file and the build runner's `error:` lines decide.
-if ((status == 0)) && [[ ! -e "$cache/f/crash" ]] && ! grep -q '^error: ' "$out/log"; then
+if ((status == 0)) && [[ ! -e "$cache/f/crash" ]] && ! grep -q '^error: ' "$out/log"; then # zig build --fuzz exits 0 on a failure too
 	echo "fuzz: $target: $runs runs, nothing found"
 	exit 0
 fi

@@ -1,24 +1,8 @@
 #!/usr/bin/env bash
-# The QA ring's verdict on one commit of main (#550, ring 3; docs/CI.md, "The QA ring"), and the
-# query release.yml asks of it before it publishes a tag.
+# The QA ring's verdict on a commit of main (docs/CI.md, "The QA ring").
 #
-#   qa-verdict.sh decide OUT.json       qa.yml's verdict job: this run's verdict, written to OUT.json
-#                                       and the job's summary; exits 1 unless it is a pass
-#   qa-verdict.sh query SHA [LANE...]   exits 0 when SHA's latest QA run on main has a passing
-#                                       "QA verdict" (and a passing "QA (LANE)" for each LANE named),
-#                                       saying which run; 1 when it has none, or it failed
-#
-# A pass is: the build of the commit's release binaries passed, every lane QA_POOL named (x86_64,
-# arm64) passed, and the commit's own runner already served real jobs: the merge queue's "End to
-# end" (e2e.yml) on this same commit passed. The queue fast-forwards main to the commit it tested,
-# so a commit that reached main through it has one; one pushed past the queue has none, and fails
-# here, as a release from it would ship a runner no real job ran on.
-#
-# `decide` takes the jobs' results from the environment: QA_LANES (the lanes as a JSON array),
-# QA_BUILD and QA_TESTS (`needs.<job>.result`), and the run's own GITHUB_SHA, GITHUB_REPOSITORY,
-# GITHUB_SERVER_URL and GITHUB_RUN_ID. Both read the Actions API with GH_TOKEN (Actions: read).
-# Runs are looked up by workflow file, event and branch, not by a check's name, which any
-# workflow (a pull request's too) can give one of its jobs.
+#   qa-verdict.sh decide OUT.json       this run's verdict; exits 1 unless it is a pass
+#   qa-verdict.sh query SHA [LANE...]   exits 0 when SHA passed QA (and each LANE)
 set -euo pipefail
 
 api_url=${GITHUB_API_URL:-https://api.github.com}
@@ -36,17 +20,14 @@ api() {
 		"$api_url/repos/$repo/$1"
 }
 
-# runs WORKFLOW SHA EVENTS: the ids of WORKFLOW's runs on SHA from one of EVENTS (a jq array) on
-# main (or the merge queue's branch for main), newest first.
-runs() {
+runs() { # WORKFLOW SHA EVENTS: the ids of WORKFLOW's runs on SHA from one of EVENTS
 	api "actions/workflows/$1/runs?head_sha=$2&per_page=100" | jq -r --argjson events "$3" '
 		[.workflow_runs[] | select(.event as $e | $events | index($e))
 			| select(.head_branch == "main" or (.head_branch | startswith("gh-readonly-queue/main/")))]
 		| sort_by(.run_started_at) | reverse | .[].id'
 }
 
-# conclusions RUN NAME: the conclusion of each of RUN's latest jobs named NAME, one a line.
-conclusions() {
+conclusions() { # RUN NAME: the conclusion of each of RUN's latest jobs named NAME, one a line
 	api "actions/runs/$1/jobs?filter=latest&per_page=100" |
 		jq -r --arg name "$2" '.jobs[] | select(.name == $name) | .conclusion // .status'
 }
@@ -56,7 +37,6 @@ decide() {
 	local e2e=missing reasons=() run id c seen
 	[[ $build == success ]] || reasons+=("the build of the commit's binaries: $build")
 	[[ $tests == success ]] || reasons+=("the lanes $(jq -r 'join(", ")' <<<"$lanes"): $tests")
-	# The merge queue's End to end on this commit: every one that ran (not skipped) passed, and one did.
 	if ! run=$(runs e2e.yml "$sha" '["merge_group"]'); then
 		e2e=unreadable
 	else

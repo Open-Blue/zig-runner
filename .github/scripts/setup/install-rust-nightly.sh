@@ -1,20 +1,7 @@
 #!/usr/bin/env bash
-# The nightly Rust of the ThreadSanitizer builds (build-zr-net.sh with `tsan`): runner/rust/zr-net
-# built with `-Zsanitizer=thread -Zbuild-std`, so TSan sees the library's atomics and locks and its
-# standard library's, which Zig's own TSan cannot see in an uninstrumented archive (docs/rust-net.md,
-# "ThreadSanitizer"). The nightly of 2026-11-10 (rustc 1.102.0-nightly, ac8310ba6), installed the way
-# install-rust.sh installs the stable one: dated tarballs (immutable, unlike `nightly`), each checked
-# against the SHA-256 that day's manifest gives
-# (https://static.rust-lang.org/dist/2026-11-10/channel-rust-nightly.toml), no rustup, the unpacked
-# tree checked against a digest. rust-src is in it for -Zbuild-std; only the gnu host target's
-# standard library, the one TSan builds use, is installed (build-std rebuilds it instrumented).
-# A new nightly means new hashes from the manifest of its date and a new cargo cache key.
+# The pinned nightly Rust, for ThreadSanitizer and fuzzing. Sourced: it sets RUST_NIGHTLY_HOME.
 #
-#   . install-rust-nightly.sh   sets RUST_NIGHTLY_HOME and puts its bin on PATH
 #   install-rust-nightly.sh     prints RUST_NIGHTLY_HOME
-#
-# Sourced, its variables are the caller's: each is `rust_`-prefixed, as install-rust.sh's are, so
-# none takes a name a caller uses (build-zr-net.sh's `arch`).
 set -euo pipefail
 
 rust_date=2026-11-10
@@ -43,15 +30,11 @@ aarch64)
 esac
 rust_sums+=(rust-src-nightly=cecf04d03254f8d42935eab3f1d8fa427b2135f9f9acd1f6d1c8860614571868)
 
-# actions/tool-cache's layout, TOOL/VERSION/NAME, which zig-runner's "Set up job" digests (the tool
-# cache is the one place that lasts between jobs on a self-hosted runner, jobs can write it, and the
-# tree is checked below as install-zig.sh checks Zig's). Outside a runner: ~/.cache.
 rust_root=${RUNNER_TOOL_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/zig-runner-rust}
 rust_tool=$rust_root/rust-nightly/$rust_date
 RUST_NIGHTLY_HOME=$rust_tool/$rust_arch
 rust_digest() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1); }
-# Only regular files and directories are in the digest: a link planted in the tree would not be.
-rust_plain() { [[ -z $(find "$1" ! -type f ! -type d -print -quit 2>/dev/null) ]]; }
+rust_plain() { [[ -z $(find "$1" ! -type f ! -type d -print -quit 2>/dev/null) ]]; } # a link or a pipe would be in no digest
 rust_how="reused $RUST_NIGHTLY_HOME, its files matching their digest"
 if ! { [[ -x $RUST_NIGHTLY_HOME/bin/cargo ]] && rust_plain "$RUST_NIGHTLY_HOME" && [[ $(rust_digest "$RUST_NIGHTLY_HOME") == "$rust_tree_sum" ]]; }; then
 	rust_work=$(mktemp -d)
@@ -66,12 +49,9 @@ if ! { [[ -x $RUST_NIGHTLY_HOME/bin/cargo ]] && rust_plain "$RUST_NIGHTLY_HOME" 
 		done
 		echo "$rust_sum  $rust_work/$rust_file.tar.xz" | sha256sum -c --quiet - >&2
 		tar -xJf "$rust_work/$rust_file.tar.xz" -C "$rust_work"
-		# A fixed prefix, so the manifests hold no temporary path and the tree's digest is the same
-		# on every machine; the files land under --destdir.
 		"$rust_work/$rust_file/install.sh" --prefix=/rust --destdir="$rust_work/home" --disable-ldconfig >&2
 		rm -rf "${rust_work:?}/$rust_file" "$rust_work/$rust_file.tar.xz"
 	done
-	# install.log and uninstall.sh name the temporary directory, and the manifests the destdir.
 	sed -i "s|file:$rust_work/home|file:|" "$rust_work"/home/rust/lib/rustlib/manifest-*
 	rm -f "$rust_work/home/rust/lib/rustlib/install.log" "$rust_work/home/rust/lib/rustlib/uninstall.sh"
 	rust_got=$(rust_digest "$rust_work/home/rust")

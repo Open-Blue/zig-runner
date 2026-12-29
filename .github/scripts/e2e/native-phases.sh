@@ -1,19 +1,7 @@
 #!/usr/bin/env bash
-# Where native jobs' time goes: the runner's "job N 'NAME': native phases (ms): ..." lines
-# (runner/src/native/phases.zig) from its log, as per-phase medians. Each line holds every phase
-# of one job, a phase's samples joined by commas: the set-up's and teardown's once a job, each
-# sandbox's (spawn ... exit) and each publish's (unshift ... rename) once each time.
+# Where native jobs' time goes: medians of the "native phases" lines in a runner's log.
 #
 #   native-phases.sh [LOG...]           a runner's log, or stdin
-#   journalctl -u zig-runner@bench.service --since '-1 hour' | native-phases.sh
-#   NATIVE_PHASES_BY_JOB=1 native-phases.sh LOG    one table per job name as well
-#
-# Per phase: how many samples, their median, the 90th percentile and the largest, and the median
-# of each job's total for the phase (what it adds to a job). A job's store upkeep that ran after its
-# end returned has its own line ("store upkeep of job(s) IDS"): read here too, its total as `upkeep`,
-# one sample for the pass, which serves every job it names; by job it goes to the jobs it names. Then the median job's set-up (store
-# to base) and teardown (services to collect). The e2e harness prints it after a native pass
-# (e2e.sh check); on razorbill, from the bench instance's journal after a run of the suite.
 set -euo pipefail
 
 order="store sweep dir cgroup resolver slot nat netns image provision caches actions base claim
@@ -93,8 +81,7 @@ input=$(cat "$@")
 printf '%s\n' "$input" | table
 if [[ ${NATIVE_PHASES_BY_JOB:-} == 1 ]]; then
 	names=$(printf '%s\n' "$input" | sed -nE "s/.*job [^ ]+ '([^']*)': native phases.*/\1/p" | sort -u)
-	# A name's jobs' upkeep lines too: those that name one of its job ids.
-	upkeep_of() {
+	upkeep_of() { # NAME: the upkeep lines that name one of its jobs
 		local ids
 		ids=$(printf '%s\n' "$input" | grep -F "'$1': native phases" | sed -nE "s/.*job ([0-9]+) '.*/\1/p" | paste -sd'|')
 		[[ -n $ids ]] && printf '%s\n' "$input" | grep -E "store upkeep of job\(s\) ([0-9]+,)*($ids)[, ]" || true

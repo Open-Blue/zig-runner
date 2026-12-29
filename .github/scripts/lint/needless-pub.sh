@@ -1,13 +1,7 @@
 #!/usr/bin/env bash
-# Private by default (CONTRIBUTING.md, "Keeping it small"): fails for a `pub` declaration in
-# runner/src that no other Zig file names. A private one that falls out of use is then found by
-# ZLint, which cannot tell for a public one.
+# Fails for a `pub` in runner/src that no other file names (CONTRIBUTING.md, "Keeping it small").
 #
 #   needless-pub.sh          list them; exit 1 when there are any
-#
-# By name, not by meaning: a declaration whose name another file uses for something else passes, so
-# this never asks for a `pub` the compiler needs. Names in `outside` are read by Zig's standard
-# library, which finds them only when they are public.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 

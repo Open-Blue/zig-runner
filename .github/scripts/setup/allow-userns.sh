@@ -1,19 +1,5 @@
 #!/usr/bin/env bash
-# Lets an unprivileged user create user namespaces, which the runner's native backend does for every
-# rootless sandbox. Ubuntu's AppArmor (24.04 on) refuses them by default
-# (`kernel.apparmor_restrict_unprivileged_userns=1`), so CI's throwaway VMs lift that before their
-# native tests. The key is the kernel's, not ours: a runner image whose kernel lacks it made the bare
-# `sysctl -w` this replaces fail every native job with "cannot stat /proc/sys/...", which says
-# nothing of the cause. So this says which kernel it found, whether the key exists, and its value
-# before and after, and a kernel without the key (nothing there restricts user namespaces through
-# AppArmor) is a note, not a failure. If user namespaces are refused anyway, the log then holds the
-# other switches that can do it.
-#
-#   allow-userns.sh
-#
-# Writes with sudo (nothing when already root); fails if the value is not 0 afterwards. Never run
-# it on a machine you use for other things: it lifts a protection. ALLOW_USERNS_PROC_SYS (default
-# /proc/sys) and ALLOW_USERNS_SUDO (default sudo) exist to try it against fakes.
+# Lets this machine's users make sandboxes, which Ubuntu's AppArmor forbids by default.
 set -euo pipefail
 
 proc=${ALLOW_USERNS_PROC_SYS:-/proc/sys}
@@ -26,8 +12,7 @@ else
 fi
 key=$proc/kernel/apparmor_restrict_unprivileged_userns
 
-# value FILE: its content, or "absent" when the kernel has no such file.
-value() {
+value() { # FILE: its content, or "absent" when the kernel has no such file
 	if [[ -r $1 ]]; then cat "$1"; else echo absent; fi
 }
 

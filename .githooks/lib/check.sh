@@ -1,16 +1,8 @@
 #!/usr/bin/env bash
-# Runs one of .githooks/checks.sh's checks, as both hook runners do, or by hand:
+# Runs one of .githooks/checks.sh's checks.
 #
-#   .githooks/lib/check.sh HOOK NAME           e.g. .githooks/lib/check.sh pre-push shfmt
-#   .githooks/lib/check.sh --skip HOOK NAME    succeeds when the check would be skipped, as this
-#                                              change does not need it (lefthook's `skip: run:`)
-#
-# From the root of the tree being checked. Its output is kept, and shown only when it fails: the
-# last 60 lines, and where the rest is. When it passes, the lines matching its show= (the tests'
-# count, the files a formatter changed), if it has one. PRE_PUSH_VERBOSE=1 shows the whole output either way.
-#
-# The changed files are read from $ZR_CHANGED (a file, one path per line), which the hooks set. By
-# hand, without it: what this branch changed since it left main, and what is not committed yet.
+#   check.sh HOOK NAME           for example: check.sh pre-push shfmt
+#   check.sh --skip HOOK NAME    succeeds when this change does not need the check
 set -uo pipefail
 # shellcheck source=.githooks/lib/load.sh
 . "$(dirname "$0")/load.sh"

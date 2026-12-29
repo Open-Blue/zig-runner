@@ -1,26 +1,5 @@
 #!/usr/bin/env bash
-# The tests on one of the project's own runners (prod, or the pre-prod pool: docs/CI.md, "Where
-# jobs run"), where a step is a native sandbox: `zig build test`, whose cache the runner may keep,
-# as developers build. GitHub's runners call zig-test.sh instead (their cache always starts empty).
-#
-#   self-hosted-test.sh
-#
-# - The compile and the run apart, each with the memory peak it reached, as one `memory-peak:` line
-#   (memory-peak.sh): the Pi's compile has peaked within a few percent of its job's 3.1 GB limit
-#   and killed one run. `test` after `test-compile` only runs.
-# - On ARM64 (the Pi), -j1 compiles the tests and the runner one after the other: together they
-#   peak at about 1.7 GB, one at a time about 1 GB, so two jobs fit under its 4 GB cap instead of
-#   queueing behind its memory gate. Each job takes about 25 s longer, and the pool finishes about
-#   38% more of them.
-# - The tests' output is only text to the job, never its workflow commands: the native backend's
-#   tests write `##[error]` lines into their jobs' logs (the process and memory limits), which would
-#   otherwise become the job's annotations (zig-test.sh does the same for its own runs).
-# - A floor on the tests that passed (as the overlayfs step's, ZIG_TEST_MIN_PASSED): the native
-#   backend's tests skip, not fail, where their sandboxes cannot be made, as in a native step
-#   (Docker's seccomp refuses their namespaces), so ZIG_RUNNER_REQUIRE_NATIVE cannot be asked for
-#   here, and a mistake that skips them, or most tests, would otherwise stay green. 1086 pass with
-#   the native tests skipped (a machine that cannot make sandboxes, 2026-11-13; 1234
-#   in all); 900 leaves room for tests that differ by architecture.
+# `zig build test` as the project's own machines run it, with a floor on the tests that passed.
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 

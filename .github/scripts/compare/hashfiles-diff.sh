@@ -1,17 +1,5 @@
 #!/usr/bin/env bash
-# Compares the runner's hashFiles() (runner/src/glob.zig, the search; the hash as the runner computes
-# it) with GitHub's on a test tree of awkward paths and random pattern sets, down to the hash:
-#
-#   - GitHub's: actions/runner's hashFiles script on @actions/glob 0.7, in a node container
-#     (runner/tools/hashfilesdiff/reference.mjs), installed from its package-lock.json by npm ci;
-#   - the runner's: glob.zig on the same tree, read from the local disk
-#     (runner/tools/hashfilescorpus.zig);
-#   - the native backend's: native/hash_files.zig on the same tree as a layer (its hash and its
-#     failures; it gives no file list).
-#
-# Both read the same directories, so the files must be the same, in the same order, with the same
-# hash.
-# Needs Go and Docker. CI runs it weekly (compare.yml), not on pull requests.
+# hashFiles() against GitHub's, on awkward paths and random patterns.
 #
 #   hashfiles-diff.sh [cases] [seed]     defaults: 400, 1
 set -euo pipefail

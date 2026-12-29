@@ -1,18 +1,8 @@
 #!/usr/bin/env bash
-# The network library's HTTP client (rust/zr-net/examples/netbench.rs) in several builds, run in
-# turn against one TLS server on loopback (docs/BENCHMARKS.md, "The network library's build").
-# Each VARIANT is NAME=SETTINGS: environment assignments for cargo
-# (CARGO_PROFILE_RELEASE_OPT_LEVEL=3), `--features X`, and RUSTFLAGS_EXTRA=FLAG for one more rustc
-# flag (no spaces). The first variant is the baseline the others are compared with, and its binary
-# is also the server, so that only the client's build differs. Built as build-zr-net.sh builds the
-# library: the pinned Rust, `zig cc`, the musl target, the release profile. Run by hand, before a
-# change to how the library is built.
+# The network library's HTTP client in several builds, against one local server (docs/BENCHMARKS.md).
 #
-#   tools/netbench.sh ROUNDS RUNS VARIANT...
+#   tools/netbench.sh ROUNDS RUNS VARIANT...    a VARIANT is NAME=SETTINGS for cargo; the first is the baseline
 #   tools/netbench.sh 5 8 s= o3=CARGO_PROFILE_RELEASE_OPT_LEVEL=3
-#
-# Prints, per benchmark and build, the median round in ms (wall, and the client's CPU as NAME-cpu),
-# its interquartile range, its fastest, and the median's change from the first variant.
 set -euo pipefail
 rounds=${1:?usage: netbench.sh ROUNDS RUNS VARIANT...}
 runs=${2:?usage: netbench.sh ROUNDS RUNS VARIANT...}
@@ -25,8 +15,6 @@ scripts=$here/../../.github/scripts
 . "$scripts/build/zig-cc-env.sh"
 triple=$(uname -m)-unknown-linux-musl
 zig_cc_env "$triple"
-# An executable, which the library never is: `zig cc` brings musl's start files and libc itself,
-# and Rust's own copies of them would be linked twice.
 export "CARGO_TARGET_$(tr a-z- A-Z_ <<<"$triple")_RUSTFLAGS=-C link-self-contained=no"
 cd "$here/../rust/zr-net"
 scratch=$(mktemp -d)

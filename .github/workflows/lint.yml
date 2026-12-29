@@ -100,10 +100,10 @@ jobs:
       - name: Which changes are comments alone
         run: .github/scripts/ci/comment-only-test.py
 
-      - name: No comment lines in YAML
+      - name: Comments on a line of their own
         run: |
-          .github/scripts/lint/yaml-comments-test.py
-          .github/scripts/lint/yaml-comments.py
+          .github/scripts/lint/comment-lines-test.py
+          .github/scripts/lint/comment-lines.py
 
       - name: Tests' time limits
         run: .github/scripts/lint/test-clocks.sh

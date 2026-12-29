@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# Runs shellcheck over every shell script in the repository: CI's "Workflows" job and the pre-push hook
-# run this. The scripts are found by their #! line, or for one sourced, its `# shellcheck shell=bash`,
-# so a new one is checked without being listed.
-# The checker itself runs from its image, pinned by digest, so every run uses the same version.
+# Lints every shell script, found by its first line.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 

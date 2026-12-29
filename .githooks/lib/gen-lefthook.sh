@@ -1,26 +1,21 @@
 #!/usr/bin/env bash
-# Writes .githooks/lefthook.yml, lefthook's config, from .githooks/checks.sh: one job per check,
-# which runs it through check.sh, and is skipped (check.sh --skip) when the change or the machine has
-# no use for it. A group= is a piped group: one at a time, and the rest skipped after one fails.
+# Writes .githooks/lefthook.yml from .githooks/checks.sh.
 #
-#   .githooks/lib/gen-lefthook.sh            write it
-#   .githooks/lib/gen-lefthook.sh --check    fail if it is not what checks.sh says (pre-push runs this)
-#   .githooks/lib/gen-lefthook.sh --stdout   print it
+#   gen-lefthook.sh            write it
+#   gen-lefthook.sh --check    fail if it is not what checks.sh says (pre-push runs this)
+#   gen-lefthook.sh --stdout   print it
 set -euo pipefail
 # shellcheck source=.githooks/lib/load.sh
 . "$(dirname "$0")/load.sh"
 out=$githooks/lefthook.yml
 
-# A YAML double-quoted string.
-yq() {
+yq() { # TEXT: as a YAML double-quoted string
 	local s=${1//\\/\\\\}
 	printf '"%s"' "${s//\"/\\\"}"
 }
-# A shell single-quoted word.
 shq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
 
-# job HOOK I INDENT: check I as a job.
-job() {
+job() { # HOOK I INDENT: check I as a job
 	local hook=$1 i=$2 p=$3 tags
 	printf '%s- name: %s\n' "$p" "$(yq "${c_names[i]}")"
 	if [[ -n ${c_tags[i]} ]]; then

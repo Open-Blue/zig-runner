@@ -1,15 +1,7 @@
 #!/usr/bin/env bash
-# A scheduled workflow's result (analysis nightly, compare weekly) as an issue, so that a night that fails, or is cut off at a
-# job's time limit, is seen: a scheduled run has no pull request to turn red, and its eight stress
-# jobs ran into their limit four nights in a row before anyone looked.
+# Reports a scheduled workflow's failure as an issue.
 #
-#   nightly-issue.sh
-#
-# A night with a job that did not succeed opens the issue, or adds a comment to the open one; the
-# next night that passes closes it. One issue at a time, found by its title.
-#
-# Environment: NEEDS (the workflow's `toJSON(needs)`), ISSUE_TITLE (default the nightly's), RUN_URL, GH_TOKEN (issues: write),
-# GITHUB_REPOSITORY.
+#   NEEDS='toJSON(needs)' RUN_URL=URL GH_TOKEN=TOKEN [ISSUE_TITLE=TITLE] nightly-issue.sh
 set -euo pipefail
 title=${ISSUE_TITLE:-The nightly analysis run does not pass}
 

@@ -161,11 +161,26 @@ repository and runs it there, for old versions as well as new ones.
   the image and vendored-C pins, the required check names (`check-names.sh`), the unsafe constructs
   ratchet, and the changelog entries (`changie batch --dry-run`, each with a known area and at most 200 characters). Also, as steps:
   - **ZLint**: [ZLint](https://github.com/DonIsaac/zlint), pinned and checked against its
-    release's checksum, with the rules that find bugs (`runner/zlint.json`; the script says why
-    each other rule is off), and its suppressed-errors rule against a baseline of `catch {}` sites
+    release's checksum, with the rules that find bugs (`runner/zlint.json`; "ZLint's rules",
+    below, says why the others are off), and its suppressed-errors rule against a baseline of `catch {}` sites
     that were read and meant. CodeQL and Semgrep read no Zig, so this is the runner's static
     analysis.
   - **Go tools**: `go vet`, staticcheck and the race detector over the comparison tools.
+
+#### ZLint's rules
+
+`runner/zlint.json` turns on the rules that find bugs. The others are off:
+
+| Rule | Why it is off |
+|---|---|
+| `suppressed-errors` | runs by itself, against the baseline of sites that were read and meant |
+| `duplicate-case` | v0.10.0 reports prongs with several ranges; the compiler refuses a real duplicate |
+| `unsafe-undefined` | buffers here are declared `undefined` and filled before use; Valgrind catches a read before that |
+| `no-print` | the tests and tools print on purpose |
+| the rest | style, which `zig fmt` and [STYLE.md](STYLE.md) decide |
+
+A finding is fixed, or kept with `// zlint-disable <rule> -- <why>` at the top of the file: v0.10.0 does not
+apply `zlint-disable-next-line`.
 
 ### test
 

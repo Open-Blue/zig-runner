@@ -1,18 +1,9 @@
 #!/usr/bin/env bash
-# Checks the default job images, named in runner/src/steps/ubuntu.zig, one per Ubuntu release: the
-# base a job's chain starts from, provisioned by set_up.zig. CI's "Workflows" job runs this on every
-# pull request. Each pin must be a literal in a fixed shape (split over two lines with ++), and a
-# multi-arch index on Docker Hub covering both machines the
-# runner deploys to (linux/amd64 and linux/arm64/v8), whose bytes hash to the pinned digest. So a
-# ubuntu update, or a re-wrapped literal, fails here, not
-# on a runner. Docker Hub's registry API is asked anonymously with curl, no Docker needed; the
-# tag's current digest is printed too, which is how to pin by hand. A fetch that fails exits 75
-# (EX_TEMPFAIL), which the CI step tries again.
+# The default images' pinned digests exist on Docker Hub, for both architectures. Exits 75 if it cannot ask.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
 source=runner/src/steps/ubuntu.zig
-# Each constant's two lines joined, then the quotes, spaces and ++ dropped: ubuntu:<tag>@sha256:<hex>.
 mapfile -t found < <(tr -d '\n' <"$source" |
 	grep -oE '"ubuntu:[A-Za-z0-9._-]+" *\+\+ *"@sha256:[a-f0-9]{64}"' | tr -d '" +')
 if ((${#found[@]} != 2)); then
@@ -28,7 +19,6 @@ token=$(curl -fsS --retry 2 \
 	echo "ubuntu-pin: could not get an anonymous token from Docker Hub" >&2
 	exit 75
 }
-# A file, not a variable: the bytes are hashed as served, trailing newline and all.
 index=$(mktemp)
 trap 'rm -f "$index"' EXIT
 
@@ -43,12 +33,10 @@ check() {
 		echo "ubuntu-pin: could not fetch $address from Docker Hub" >&2
 		exit 75
 	}
-	# The registry is trusted for nothing: the bytes must be the pinned digest's.
 	if [[ "sha256:$(sha256sum <"$index" | cut -d' ' -f1)" != "$digest" ]]; then
 		echo "ubuntu-pin: what Docker Hub returned for $address does not hash to its digest" >&2
 		exit 1
 	fi
-	# The index itself: the engine picks its platform from it, so both deploy targets must be listed.
 	if ! jq -e '
 		(.mediaType == "application/vnd.oci.image.index.v1+json"
 		 or .mediaType == "application/vnd.docker.distribution.manifest.list.v2+json")
@@ -60,7 +48,6 @@ check() {
 		exit 1
 	fi
 
-	# Informational: a tag that moved on is an update to make by hand, not a failure.
 	current=$(curl -fsS --retry 2 -o /dev/null -D - -H "Authorization: Bearer $token" \
 		-H "Accept: $accept" "$registry/manifests/$tag" |
 		tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }') || current=unknown

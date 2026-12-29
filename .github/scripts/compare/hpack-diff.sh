@@ -1,9 +1,5 @@
 #!/usr/bin/env bash
-# Compares the runner's HPACK decoder (runner/src/hpack.zig) with golang.org/x/net/http2/hpack on
-# random connections: runner/tools/hpackdiff (Go) encodes random header lists block after block,
-# with table size changes and evictions, and now and then a broken block that Go's decoder answers;
-# runner/tools/hpackcorpus.zig decodes the same blocks with hpack.zig and prints every block that
-# decodes differently. Needs Go.
+# The HPACK decoder against Go's, on random connections.
 #
 #   hpack-diff.sh [connections] [seed]     defaults: 2000, 1
 set -euo pipefail

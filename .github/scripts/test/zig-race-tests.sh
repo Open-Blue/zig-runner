@@ -1,37 +1,16 @@
 # shellcheck shell=bash
-# The runner's concurrency-sensitive tests, which the `analysis` workflow's Stress job runs again and
-# again under load (zig-stress.sh): the ones whose outcome hangs on which thread gets there first or
-# how long something took. Sourced from runner/, after zig-modules.sh.
-#
-# Each filter is a part of a test's name (Zig matches any one; a test's name is its file's module
-# path and the test's string, `github.feed.test.a feed that accepts and never answers ...`), so a new test
-# named in the same terms is hunted too. One that no test's name contains any more fails the build
-# (`require_tests`).
+# The tests whose outcome depends on timing, which zig-stress.sh repeats. Each filter is part of a test's name.
 race_filters=(
-	# Cancellation: a job's cancel and its grace, a stop, a cancel watch, a native step's processes.
 	cancel
-	# Deadlines and timeouts: a peer that accepts and never answers, or goes silent.
 	deadline timeout 'never answer' silent
-	# The memory gate: admission, its reservations and the pre-warm through it.
 	admission.test 'memory gate' 'the gate'
-	# The native store and its locks; a job's directory and lock, volumes taken in turn.
 	'native store' 'native volumes' 'directory and lock'
-	# The broker's long-poll, a job's cancel watch over it, the poll loop.
 	broker.test. poll
-	# Log uploads, each step's as it ends and the rest at the job's end.
 	upload
-	# A job's Docker API: its threads, its deadlines, its stop (`docker api:` tests).
 	'docker api:'
 )
 
-# race_build SCRATCH [FLAG...]: compiles the runner (for the native backend's tests, which run steps
-# through it: zig-test.sh) and only the tests race_filters names, each module with FLAG...; sets
-# race_test to the test binary and exports ZIG_RUNNER_TEST_EXE, and ZIG_TEST_CANCEL_SWEEP=one: the
-# cancel-point sweep (a `cancel` test) cancels at one phase picked each run, not at all of them,
-# which under load takes most of a stress round's time limit. The memory gate's random jobs
-# (`whatever jobs come`, the same ones every run) are fewer with it too: they took up to two thirds
-# of a round.
-race_build() {
+race_build() { # SCRATCH [FLAG...]: the runner, and the race tests as `race_test`
 	local scratch=$1 f
 	shift
 	git describe --tags --always --dirty --abbrev=8 >"$scratch/version"

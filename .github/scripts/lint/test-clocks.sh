@@ -1,17 +1,7 @@
 #!/usr/bin/env bash
-# No test in runner/src takes a slow machine for a broken one: a limit on how long something took is
-# at least 30 s. Such a limit is there to tell a hang, or a wait of a minute and more, from an end,
-# and costs nothing when the test passes; at 1 to 5 s it failed beside a build on the same machine.
-# CI's "Workflows" job and the pre-push hook run this.
+# A test's time limit is at least 30 s, or its line says why not after `// clock-bound:`.
 #
-#   .github/scripts/lint/test-clocks.sh
-#
-# It reads the lines that hold a time (`took`, `elapsed`, `waited_ms`, a clock's `now` less a start)
-# under a number of milliseconds. A counter of sleeps (`waited < 200`) has no unit to read, so that
-# one is for the reviewer. Where a shorter limit is what the test is about, say why on its line, after
-# `// clock-bound:`.
-#
-# To try it against a fixture: TEST_CLOCKS_ROOT replaces runner/src.
+#   test-clocks.sh
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 root=${TEST_CLOCKS_ROOT:-runner/src}

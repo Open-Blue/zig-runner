@@ -1,19 +1,7 @@
 #!/usr/bin/env bash
-# Whether a change touches anything but docs and comments: CI's "Changes" jobs (test.yml, e2e.yml,
-# release.yml), whose output `code` the heavy jobs read (docs/CI.md, "Docs-only changes"),
-# and the pre-push hook.
+# Whether a change touches anything but docs and comments (docs/CI.md, "Docs-only changes").
 #
-#   changes.sh BASE [HEAD]    the files changed between the two commits; an empty BASE (a push) is code
-#
-# Prints `code=true` or `code=false`, and appends it to $GITHUB_OUTPUT when that is set.
-#
-# Docs-only (`code=false`) is a change whose every file is Markdown under docs/ (docs/**/*.md), a
-# top-level *.md (README.md, CONTRIBUTING.md, SECURITY.md...), or under .changes/ (changie's entries
-# and versions). A file whose comments alone changed counts too (comment-only.py). Anything else, and anything this cannot tell, is code: no file changed, a BASE that
-# cannot be fetched, a git that fails. The checks that read those files run on every change anyway
-# (the Workflows job's changie entries, security's Secrets), so they are not skipped by this.
-#
-# Renames are two paths (--no-renames): a file moved from runner/ into docs/ is a change to runner/.
+#   changes.sh BASE [HEAD]    prints code=true or code=false; an empty BASE (a push) is code
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
@@ -30,7 +18,6 @@ if ! { git cat-file -e "$base^{commit}" 2>/dev/null ||
 	echo "::warning title=changes::could not fetch $base: running everything"
 	result true
 fi
-# The diff to a file first, so a git that fails is told from an empty change.
 list=$(mktemp)
 trap 'rm -f "$list"' EXIT
 if ! git diff --name-only --no-renames -z "$base" "$head" >"$list"; then

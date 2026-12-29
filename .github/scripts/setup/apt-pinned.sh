@@ -1,12 +1,5 @@
 #!/usr/bin/env bash
-# apt.sh install for packages pinned to an exact version (PACKAGE=VERSION), which keeps the pin and
-# says what changed when it fails: the archive's versions of each pinned package (apt-cache policy
-# and madison), so the log shows what the archive has now, not only that the pin is gone. The pin
-# stays on purpose: a new version fails here until it has been checked.
-#
-#   sudo .github/scripts/setup/apt-pinned.sh [apt-get options] PACKAGE=VERSION...
-#
-# APT_SH replaces apt.sh, to try it against a fake.
+# Installs Ubuntu packages at exact versions, for tools whose version a result depends on.
 set -uo pipefail
 
 apt_sh=${APT_SH:-$(dirname "$0")/apt.sh}

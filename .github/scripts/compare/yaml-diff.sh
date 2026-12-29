@@ -1,16 +1,5 @@
 #!/usr/bin/env bash
-# Compares the runner's YAML reader (runner/src/yaml.zig, which reads action.yml files) with
-# go.yaml.in/yaml/v3 (what nektos/act and Gitea's actionslib use), in two ways:
-#
-#   - the action.yml of every repository in runner/tools/yamldiff/repos.txt, fetched now from
-#     GitHub (read-only, unauthenticated) and not kept;
-#   - random YAML that runner/tools/yamldiff writes, as many files with Go's encoder (in every
-#     style it has) as written as text (multi-line quoted scalars and flow collections, explicit
-#     keys, and some files that are not YAML at all).
-#
-# runner/tools/yamlcorpus.zig compares the trees. yaml.zig may refuse what is outside its subset
-# (it says so); reading something differently, or reading what Go refuses, fails. Needs Go and
-# network access; CI runs it weekly (compare.yml), not on pull requests.
+# The YAML reader against go.yaml.in/yaml/v3.
 #
 #   yaml-diff.sh [random files of each kind] [seed]     defaults: 2000, 1
 set -euo pipefail

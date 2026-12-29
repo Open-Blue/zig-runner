@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# What `zig build test` does, by calling the compiler directly: the runner's tests, and the runner
-# itself compiled (as build.zig's test step does, since the tests never reach its main loop).
+# Compiles and runs the runner's tests, without `zig build` (docs/CI.md, "test").
 #
-# For GitHub's hosted runners, whose caches always start empty: `zig build` first compiles Zig's own
-# build system, about 100 s on one core with an empty cache (Zig 0.17; 0.14.1 took 12 s), before it
-# builds anything. Directly, the tests took 14.5 s instead of 118.7 s on a laptop, and the hosted
-# test jobs spent 81-116 s on that step. The project's own runners keep the cache in a volume and use
-# `zig build test`, as developers do. The module graph is zig-modules.sh's.
+#   ZIG_TEST_FILTER=NAMES           only tests whose names contain one of these lines
+#   ZIG_TEST_NATIVE_AS_ROOT=1       the native backend's tests, as root
+#   ZIG_TEST_IN_CONTAINER=1         in Docker, on overlayfs
+#   ZIG_TEST_OLDEST_KERNEL=1        with AS_ROOT: in a VM (oldest-kernel.sh)
+#   ZIG_TEST_SANITIZE_THREAD=1      under ThreadSanitizer
+#   ZIG_TEST_KILL_CHECK=1           a killed test's leftovers (leak-kill-test.sh)
+#   ZIG_RUNNER_REQUIRE_NATIVE=1     fail, not skip, where a sandbox cannot be made
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 
@@ -15,10 +16,6 @@ cd "$(dirname "$0")/../../../runner"
 
 mkdir -p .zig-cache
 scratch=$(mktemp -d "$PWD/.zig-cache/zig-test.XXXXXX") # not /tmp, which can be memory
-# The tests' output is only text to the job running this, never its workflow commands: the native
-# backend's tests write `##[error]` lines into their jobs' logs (the process and memory limits),
-# which would otherwise become CI's own annotations. On stderr, where the tests write, so each
-# lands before and after their output; the exit status is the tests' still.
 stop="tests-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 echo "::stop-commands::$stop" >&2
 trap 'echo "::$stop::" >&2; rm -rf "$scratch"' EXIT
@@ -26,20 +23,11 @@ git describe --tags --always --dirty --abbrev=8 >"$scratch/version"
 
 zig_modules "$scratch" "$scratch/version"
 plain=("${modules[@]}")
-# ZIG_TEST_SANITIZE_THREAD=1: the tests under ThreadSanitizer (build.zig's -Dsanitize-thread), which
-# fails them on a data race they run into; and the runner binary below, the native backend's helper
-# (one `zig-runner native-step` per step), whose report lands on its stderr, which the runner takes
-# for the sandbox's failure. TSan's runtime needs glibc's dynamic loader: the native target links
-# it, a PIE still, where the release's static PIE (musl, #283) crashes at startup.
 tests=("${plain[@]}")
 runner=("${plain[@]}")
 if [[ ${ZIG_TEST_SANITIZE_THREAD:-} == 1 ]]; then
-	# The one report that is not a race (.github/tsan.supp: tokio's epoll hand-over).
 	tsan_supp=$(realpath ../.github/tsan.supp)
 	export TSAN_OPTIONS="suppressions=$tsan_supp ${TSAN_OPTIONS:-}"
-	# A race report is symbolized by llvm-symbolizer when there is one (a versioned name on hosted
-	# images): TSan's fallback, addr2line once per frame on the test binary, ran past the Database
-	# tests job's 20 minutes on #696 and #698, and the report never reached the log.
 	symbolizer=$(command -v llvm-symbolizer || true)
 	if [[ -z $symbolizer ]]; then
 		newest=$(compgen -c llvm-symbolizer- | sort -V | tail -n 1 || true)
@@ -51,17 +39,13 @@ if [[ ${ZIG_TEST_SANITIZE_THREAD:-} == 1 ]]; then
 	else
 		echo "zig-test.sh: no llvm-symbolizer found; ThreadSanitizer reports fall back to addr2line (slow)" >&2
 	fi
-	# TSan does not intercept `mremap`; src/tsan_mremap.zig does, checked here.
 	../.github/scripts/test/tsan-mremap-check.sh >&2
 	zig_modules "$scratch" "$scratch/version" -fsanitize-thread
 	tests=("${modules[@]}")
 	runner=("${modules[@]}")
 fi
 
-# The native backend's tests run steps through the runner binary (`zig-runner native-step`), as
-# build.zig's test step gives it to them. It compiles beside the tests.
 export ZIG_RUNNER_TEST_EXE="$scratch/runner"
-# The Zig that builds the tests, for the native tests that run a real `zig build` in a job.
 ZIG_RUNNER_TEST_ZIG=$(dirname "$(realpath "$(command -v zig)")")
 export ZIG_RUNNER_TEST_ZIG
 zig build-exe tools/test_shards.zig -femit-bin="$scratch/test_shards" &
@@ -69,17 +53,6 @@ shards_exe=$!
 zig build-exe "${runner[@]}" --name runner -femit-bin="$scratch/runner" &
 runner_exe=$!
 run=()
-# ZIG_TEST_NATIVE_AS_ROOT=1: only the native backend's tests, as root (sudo), where they take the
-# root runner's path: each job its own range of ids and its own network. The store's stress test
-# (src/testing/store_stress.zig) and the cancel-point sweep (src/native/Backend.zig) keep their
-# settings under sudo. TSAN_OPTIONS goes through it too, or the root run loses .github/tsan.supp
-# (tokio's epoll hand-over is reported at every socket), and so does ZIG_TEST_SANITIZE_THREAD, or
-# test_shards takes the root run's tests for plain ones: 4 shards at 128 MB each on zr-test2's
-# 2.3 GB, where the machine ran out of memory and killed a step of the page-cache test (#889).
-# ZIG_TEST_OLDEST_KERNEL=1, with it: in a VM on the oldest kernel the runner supports
-# (oldest-kernel.sh), as root there, instead of on this machine through sudo.
-# ZIG_TEST_FILTER: only the tests whose names contain it, or one of its lines (with ZIG_TEST_NATIVE_AS_ROOT=1, it
-# should name native tests only), as the nightly analysis workflow runs the stress test alone.
 filter=()
 if [[ ${ZIG_TEST_NATIVE_AS_ROOT:-} == 1 ]]; then
 	filter=(--test-filter native)
@@ -98,14 +71,6 @@ if [[ -n ${ZIG_TEST_FILTER:-} ]]; then
 		[[ -z $name ]] || filter+=(--test-filter "$name")
 	done <<<"$ZIG_TEST_FILTER"
 fi
-# ZIG_TEST_IN_CONTAINER=1: the tests run in a Docker container of the default job image
-# (runner/src/steps/ubuntu.zig), as the project's own runner runs them on a push to main, where the
-# working directory is the container's overlayfs: not the host's ext4 or tmpfs, which pull
-# requests test on. Overlayfs differs where tests can notice (it grants a read lease over a
-# writable mapping, #332's test relied on the opposite). The user is the host's, not root; Docker's default seccomp refuses the namespaces
-# the native backend needs, so its tests skip, as on that runner. The tests write into the
-# container's /tmp (their `.zig-cache/tmp` is relative to it); the scratch directory, with the test
-# binary, is mounted read-only at its own path.
 if [[ ${ZIG_TEST_IN_CONTAINER:-} == 1 ]]; then
 	image=$(tr -d '\n' <../runner/src/steps/ubuntu.zig | grep -oE '"ubuntu:24\.04" *\+\+ *"@sha256:[a-f0-9]{64}"' | tr -d '" +')
 	[[ -n $image ]] || {
@@ -140,19 +105,13 @@ SCRIPT
 	chmod +x "$scratch/in-container"
 	run+=("$scratch/in-container" "$image" "$scratch")
 fi
-# ZIG_TEST_KILL_CHECK=1: not the tests, but leak-kill-test.sh, which kills the deep-chain eviction
-# test in the middle and checks that the next run removes what it left.
 if [[ ${ZIG_TEST_KILL_CHECK:-} == 1 ]]; then
 	filter=(--test-filter "a chain of directories deeper than a pass gets through")
 	run+=("$PWD/../.github/scripts/test/leak-kill-test.sh" "$scratch/test_shards")
 else
-	# The tests run in several processes (tools/test_shards.zig), which this starts; the same program
-	# `zig build test` runs. ZIG_TEST_SHARDS=1 runs the test binary through it too: it checks what the
-	# tests leave in .zig-cache/tmp.
 	run+=("$scratch/test_shards")
 fi
-# Run from here and not by `zig test`, which would hold the 2.4 GB of its compile until they end.
 zig test "${tests[@]}" "${filter[@]}" --test-no-exec -femit-bin="$scratch/tests"
 wait "$shards_exe"
 wait "$runner_exe"
-"${run[@]}" "$scratch/tests"
+"${run[@]}" "$scratch/tests" # not by `zig test`, which would hold 2.4 GB of its compile until they end

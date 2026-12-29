@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
-# The runner's own warnings and errors go through runner/src/logfmt.zig (`logfmt.warn(kind, ...)`,
-# `logfmt.err`), so each has a kind an alert can key on (docs/OPERATIONS.md, "The runner's warnings
-# and errors"). This fails on a `std.log.warn` or `std.log.err` anywhere else in runner/src, naming
-# where; whole-line comments are left out. CI's "Workflows" job and the pre-push hook run this.
+# Warnings and errors go through runner/src/logfmt.zig, so that each has a kind an alert can use.
 #
-#   .github/scripts/lint/log-format.sh
+#   log-format.sh
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
