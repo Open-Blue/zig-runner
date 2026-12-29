@@ -20,12 +20,12 @@
 //! job from running.
 //!
 //! With `RUNNER_CLUSTER_PEERS` the pick knows the other machines picking from the same instance
-//! (the cluster design's phase 1; no coordinator): each machine ranks the jobs by a hash of the
-//! job and its own name (rendezvous hashing), so two machines with room usually reach for
-//! different jobs; a machine that has not run a job of the name waits `RUNNER_CLUSTER_COLD_DELAY`
-//! before it takes it, so a machine that has, with its caches warm for it, gets it first; and of the
-//! machines big enough for a heavy job that has waited, only one keeps room for it, chosen by the
-//! same hash, so the others go on taking light jobs (`Cluster`).
+//! (no coordinator): each machine ranks the jobs by a hash of the job and its own name (rendezvous
+//! hashing), so two machines with room usually reach for different jobs; a machine that has not run
+//! a job of the name waits `RUNNER_CLUSTER_COLD_DELAY` before it takes it, so a machine that has,
+//! with its caches warm for it, gets it first; and of the machines big enough for a heavy job that
+//! has waited, only one keeps room for it, chosen by the same hash, so the others go on taking
+//! light jobs (`Cluster`).
 const std = @import("std");
 const admission = @import("../admission.zig");
 const client_mod = @import("client.zig");

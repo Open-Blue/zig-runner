@@ -1,7 +1,7 @@
 # ThreadSanitizer suppressions for the runner's tests and e2e runs (zig-test.sh, e2e.sh).
 #
 # The Rust side is instrumented (build-zr-net.sh `tsan`: nightly Rust, -Zsanitizer=thread
-# -Zbuild-std; docs/rust-net.md, "ThreadSanitizer"), so a race in or across it is reported like
+# -Zbuild-std), so a race in or across it is reported like
 # one in Zig. One report is not a race, and is suppressed by the frame that makes it:
 #
 # tokio registers a socket with epoll and hands the kernel a pointer to the socket's ScheduledIo as
@@ -14,7 +14,7 @@
 race:tokio::runtime::io::registration_set::RegistrationSet>::allocate
 
 # A thread that finished and was not joined, reported once at the process's end. The runtime lives as
-# long as the process (docs/rust-net.md, "Threading and the runtime"): tokio's blocking pool (the
+# long as the process (runner/rust/zr-net/src/runtime.rs): tokio's blocking pool (the
 # getaddrinfo threads) keeps the handle of a thread that has gone idle for
 # its 10 s and left, to join it at the next spawn or at shutdown, and a test process ends with the
 # runtime still started. Not a race, and not a leak that grows: the pool's size is capped.

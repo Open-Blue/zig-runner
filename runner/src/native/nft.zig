@@ -1,5 +1,5 @@
-//! The jobs' NAT and firewall rules over nftables netlink (docs/native-backend.md, P5): a native
-//! port of what P1 made with `iptables`, with no `nft` or `iptables` binary at runtime.
+//! The jobs' NAT and firewall rules over nftables netlink: a native port of what the runner once
+//! made with `iptables`, with no `nft` or `iptables` binary at runtime.
 //!
 //! The rules live in a table of the runner's own, `ip zig_runner`, replaced whole and atomically
 //! (one netlink batch) whenever they are made:
@@ -42,7 +42,7 @@
 //!   What the rule does not do: it does not check a job's source address, which no rule here does
 //!   (a job can send as another job's address on the shared bridge, in the first direction; #603).
 //! - `output` (filter): to the bridge, replies only. No process of the host's reaches a job, its
-//!   services' ports included (P6's `not_asked`).
+//!   services' ports included.
 //!
 //! nftables runs every base chain on a hook, and a packet must be accepted by all of them: a drop
 //! in ours holds whatever the host's other tables say, but an accept in ours cannot overturn a
@@ -54,8 +54,8 @@
 //! of the bridge's. They are written exactly as iptables-nft writes those rules (meta, cmp,
 //! counter, immediate), so iptables, Docker and ufw read and keep them as their own; any other
 //! form would make iptables call the table incompatible and refuse to change it. Rules there that
-//! name the bridge are the runner's (P1's too, made by `iptables`): they are removed and made again
-//! in the same batch, so the rules are never doubled and P1's are replaced.
+//! name the bridge are the runner's (an older one's too, made by `iptables`): they are removed and
+//! made again in the same batch, so the rules are never doubled and the older ones are replaced.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -290,8 +290,8 @@ const services_table = "zig_runner_services";
 /// A job's services' rules (#901), made in the job's network namespace by each service's helper
 /// as it makes the service's own (`net.serviceUp`), the table replaced whole in one transaction, so
 /// helpers starting together make the same rules. Into a service, only what it answers and what
-/// another service sends: nothing from beyond the job reaches one, as nothing reaches a job
-/// (P6); a step's connections are the job's own, not forwarded. Out of the job, its services'
+/// another service sends: nothing from beyond the job reaches one, as nothing reaches a job;
+/// a step's connections are the job's own, not forwarded. Out of the job, its services'
 /// traffic as the job's address (masqueraded), under the job's own rules: the host's on a root
 /// runner, `jobEgress`'s on a rootless one. Null when made, else why not.
 pub fn servicesRules(subnet: net.Subnet) ?[]const u8 {
@@ -910,7 +910,7 @@ fn ruleBatch(
     b.goTo(Blocked.host_chain);
     b.endRule(r);
 
-    // output: to the bridge, replies only (P6): what the host's own processes send a job.
+    // output: to the bridge, replies only: what the host's own processes send a job.
     r = b.rule(table, "output", linux.NLM_F_APPEND);
     b.ifname(.oif, .eq, bridge_name);
     b.replies();
@@ -1569,7 +1569,7 @@ const Socket = struct {
         var accept_buf: [3][]const u8 = undefined;
         var accept: std.ArrayList([]const u8) = .initBuffer(&accept_buf);
         // The iptables-nft chains to accept the jobs' traffic in, where the host has them, and
-        // the runner's rules in them and in the chains where P1 put its own.
+        // the runner's rules in them and in the chains where an older runner put its own.
         for ([_][]const u8{ "FORWARD", "DOCKER-USER" }) |name| {
             if (try s.chain("filter", name) != null) accept.appendBounded(name) catch {};
         }
@@ -1721,7 +1721,8 @@ const Socket = struct {
     }
 
     /// Adds to `out` every rule of `ip <tbl> <chain>` that matches an interface named as the
-    /// bridge: the runner's, made by this or by P1. Nothing when the host has no such chain.
+    /// bridge: the runner's, made by this or by an older one. Nothing when the host has no such
+    /// chain.
     fn bridgeRules(
         s: *Socket,
         tbl: []const u8,

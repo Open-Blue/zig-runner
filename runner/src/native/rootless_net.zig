@@ -1,6 +1,7 @@
-//! A rootless job's own user and network namespaces, for its `services:` (#353,
-//! docs/rootless-services.md). A root runner gives each job a range of ids and a network on its
-//! bridge (`net.upMain`); a rootless runner cannot, so for a job with services:
+//! A rootless job's own user and network namespaces, for its `services:` (#353;
+//! docs/decisions/0036-rootless-services-use-slirp4netns.md). A root runner gives each job a range
+//! of ids and a network on its bridge (`net.upMain`); a rootless runner cannot, so for a job with
+//! services:
 //!
 //! - **Ids.** A helper of the runner's (`zig-runner native-rootless-net`) makes a user namespace,
 //!   and the runner has it mapped by `newuidmap` and `newgidmap` (Ubuntu's `uidmap`): the job's
@@ -124,7 +125,7 @@ pub fn prerequisites(
     if (apparmor.restricted and std.mem.startsWith(u8, apparmor.label, "unconfined")) return .{ .missing = no_services ++
         "user namespaces the runner makes itself, which Ubuntu restricts here " ++
         "(kernel.apparmor_restrict_unprivileged_userns=1) with no AppArmor profile granting them to the " ++
-        "runner: install deploy/apparmor/usr.local.bin.zig-runner (docs/OPERATIONS.md, \"Rootless\")" };
+        "runner: install deploy/apparmor/usr.local.bin.zig-runner (docs/running.md, \"Without root\")" };
     return .{ .ready = tools };
 }
 

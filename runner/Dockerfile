@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
-# The runner as a container image: one static binary and the CA certificates it verifies GitHub and
-# the database with, nothing else (about 2 MB). The image is built from the release's own binaries
+# The runner as a container image: one static binary and the CA certificates it verifies GitHub
+# with, nothing else (about 2 MB). The image is built from the release's own binaries
 # (checked and attested) in prebuilt/runner-<amd64|arm64>, so it holds exactly the binaries the
 # release does, without compiling them a second time:
 #
@@ -8,10 +8,8 @@
 #
 # (after `.github/scripts/build/build-binaries.sh <version> dist` and copying dist/zig-runner-linux-x86_64
 # and -aarch64 to runner/prebuilt/runner-amd64 and runner-arm64). There is no from-source stage:
-# the runner's build needs Rust and Zig (docs/rust-net.md), neither of which an Alpine stage has.
-# deploy/compose.yaml pulls the published image.
-#
-# Steps run in the Dagger engine, not here; deploy/compose.yaml runs the two together.
+# the runner's build needs Rust and Zig, neither of which an Alpine stage has.
+# deploy/compose.yaml runs the published image.
 
 # Pinned by digest, which a moved tag cannot change; Dependabot moves the pin.
 FROM --platform=$BUILDPLATFORM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS certs

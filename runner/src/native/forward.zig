@@ -1,10 +1,10 @@
-//! A native job's published service ports (docs/native-backend.md, P6): `ports: ['15432:5432']`
-//! makes `localhost:15432` in the job's steps reach the service's 5432, as a job on GitHub's
-//! runner reaches a container's published port, and `5432` its `localhost:5432`. Each service has
-//! a network namespace of its own (`net.serviceUp`), so this small TCP relay of the runner's own
-//! listens on the job's loopback and connects to the service's address (`Map.to`): the service
-//! sees the job's address, as a container sees Docker's proxy's (#901). A job whose services
-//! share its network relays only a port published under another number, to the loopback.
+//! A native job's published service ports: `ports: ['15432:5432']` makes `localhost:15432` in the
+//! job's steps reach the service's 5432, as a job on GitHub's runner reaches a container's
+//! published port, and `5432` its `localhost:5432`. Each service has a network namespace of its own
+//! (`net.serviceUp`), so this small TCP relay of the runner's own listens on the job's loopback and
+//! connects to the service's address (`Map.to`): the service sees the job's address, as a container
+//! sees Docker's proxy's (#901). A job whose services share its network relays only a port
+//! published under another number, to the loopback.
 //!
 //! It is a helper (`zig-runner native-forward`), as the job's network is made by one: a thread of
 //! the runner must not change its namespace. Its spec is one line of JSON on stdin, which then
@@ -32,7 +32,7 @@ pub const Spec = struct {
     /// The id the relay runs as once it listens: a host id of the job's range on a root runner,
     /// the job's `nobody` in its own user namespace with `join`.
     id: ?u32 = null,
-    /// The job's cgroup (P4), joined first: the relay is held to the job's limits and killed
+    /// The job's cgroup, joined first: the relay is held to the job's limits and killed
     /// with it.
     cgroup: ?[]const u8 = null,
     ports: []const Map,

@@ -1,7 +1,7 @@
 //! A blob on its way into the store, read while it is still arriving: the task that downloads it
 //! says how much of the file there is (`add`) and how it ended (`finish`), and the unpacking side
 //! reads up to there and waits for more (`Tail`). So a layer unpacks while it downloads, which for
-//! an image of one large layer is most of a pull (docs/native-backend.md, "P3: the OCI image pull").
+//! an image of one large layer is most of a pull.
 //!
 //! A blob nobody reads again (`image.Request.keep_blobs`) is never a file: it passes through a
 //! queue, and its download waits while the unpacking is behind. On a slow disk the blob's write

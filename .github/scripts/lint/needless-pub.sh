@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fails for a `pub` in runner/src that no other file names (CONTRIBUTING.md, "Keeping it small").
+# Fails for a `pub` in runner/src that no other file names (CONTRIBUTING.md, "Keep it small").
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 

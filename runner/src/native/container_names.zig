@@ -1,6 +1,7 @@
-//! The names of a job's containers (`docker_containers.zig`, stage 4 of docs/docker-api.md): one
-//! hosts file for all of them, bound at `/etc/hosts` in each, so a container finds another by its
-//! name, its aliases and Compose's service names, one started later too.
+//! The names of a job's containers (`docker_containers.zig`;
+//! docs/decisions/0041-one-network-per-job.md): one hosts file for all of them, bound at
+//! `/etc/hosts` in each, so a container finds another by its name, its aliases and Compose's
+//! service names, one started later too.
 //!
 //! Docker answers these names from a DNS server in each container's network. Here every container
 //! has the job's one network, so a name is a line of a file: the job's address and the name. The

@@ -476,12 +476,12 @@ pub fn defaultEnv(ev: *const Evaluator) ![]const job_mod.EnvVar {
 }
 
 /// What a Gitea or Forgejo runner (act_runner, forgejo-runner) sets besides GitHub's, as of
-/// `gitea/act_runner` `internal/app/run/runner.go` and `forgejo/runner` `act/runner/run_context.go`
-/// (docs/GITEA.md has the table): Gitea's `GITEA_ACTIONS`, its runner version and run id, and
+/// `gitea/act_runner` `internal/app/run/runner.go` and `forgejo/runner`
+/// `act/runner/run_context.go`: Gitea's `GITEA_ACTIONS`, its runner version and run id, and
 /// Forgejo's `FORGEJO_ACTIONS`, its runner version and a `FORGEJO_` twin of the `GITHUB_` ones it
-/// copies. `GITHUB_TOKEN` and `FORGEJO_TOKEN` are not set in the environment (docs/GITEA.md says why).
-/// Both runners' act also sets `RUNNER_PERFLOG` (`/dev/null` unless the runner's own environment
-/// names a file) and `RUNNER_TRACKING_ID` (empty unless it does), in `withGithubEnv`.
+/// copies. `GITHUB_TOKEN` and `FORGEJO_TOKEN` are not set in the environment. Both runners' act
+/// also sets `RUNNER_PERFLOG` (`/dev/null` unless the runner's own environment names a file) and
+/// `RUNNER_TRACKING_ID` (empty unless it does), in `withGithubEnv`.
 fn forgeEnv(ev: *const Evaluator, out: *std.ArrayList(job_mod.EnvVar)) !void {
     const version = @import("../version.zig").string;
     if (ev.job.github.forge != .github) try out.appendSlice(ev.arena, &.{

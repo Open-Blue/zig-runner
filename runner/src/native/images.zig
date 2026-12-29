@@ -1,13 +1,13 @@
-//! The images native services and Docker actions start from (docs/native-backend.md, P6, P7):
-//! what they need of an image is its filesystem as a directory and its configuration (`Image`).
-//! P3's pull gives them (`fromPulled`, through `Backend.pullImage` and `Backend.pullAt`).
+//! The images native services and Docker actions start from: what they need of an image is its
+//! filesystem as a directory and its configuration (`Image`). The pull gives them (`fromPulled`,
+//! through `Backend.pullImage` and `Backend.pullAt`).
 //!
 //! Tests (and the real-images root test) can instead fill a directory (`Backend.Config.images`),
-//! in one of two layouts, P6's for services (`find`) and P7's for Docker actions (`lookup`; its
+//! in one of two layouts, one for services (`find`) and one for Docker actions (`lookup`; its
 //! `<key>` is the normalised reference, percent-encoded, `key`). Debt: one layout.
 //!
-//! P6's layout (`find`): one entry per reference, named as the reference is written with each `/`
-//! as `+` (`postgres:17`, `ghcr.io+o+db:1`), holding `rootfs/` (the image's filesystem, as
+//! The services' layout (`find`): one entry per reference, named as the reference is written with
+//! each `/` as `+` (`postgres:17`, `ghcr.io+o+db:1`), holding `rootfs/` (the image's filesystem, as
 //! `docker export` gives it, owned as in the image) and `config.json` (its configuration, as
 //! `docker image inspect --format '{{json .}}'` prints it, or an OCI image configuration). A
 //! reference with no tag or digest is also looked for as `:latest`.
@@ -34,7 +34,7 @@ pub const Image = struct {
     labels: []const Label = &.{},
     /// `sha256:...`, when the configuration says which digest it was pulled as.
     digest: ?[]const u8 = null,
-    /// The platform's manifest's digest, when P3's pull gave the image (`fromPulled`): what the
+    /// The platform's manifest's digest, when the pull gave the image (`fromPulled`): what the
     /// image is, config and layers. A tag moved, or an index that changed for another platform,
     /// is told apart by this and not by the reference (or by `digest`, an index's).
     manifest: ?[]const u8 = null,
@@ -101,7 +101,7 @@ pub fn find(arena: Allocator, io: std.Io, dir: []const u8, ref: []const u8) !?Im
     return image;
 }
 
-/// An image P3's pull gave (`oci.Image`): its rootfs, and its configuration from the
+/// An image the pull gave (`oci.Image`): its rootfs, and its configuration from the
 /// `config.json` beside it in the store (`oci/images/<manifest>/`), with the digest the reference
 /// resolved to and the platform's manifest's.
 pub fn fromPulled(

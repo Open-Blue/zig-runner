@@ -14,7 +14,7 @@ time. The project's own license is in [LICENSE](../LICENSE).
 
 ## Dependencies
 
-### Rust crates and libc (from the network library, `runner/rust/zr-net`, docs/rust-net.md)
+### Rust crates and libc (from the network library, `runner/rust/zr-net`)
 
 Fetched by cargo at build time from crates.io, pinned by `runner/rust/zr-net/Cargo.lock` (cargo checks each crate's checksum; builds are `--locked`) and compiled into the runner as a static library. `cargo-deny` (`runner/rust/deny.toml`, `.github/scripts/lint/cargo-deny.sh`) fails a build for a license outside MIT, Apache-2.0, ISC, BSD-3-Clause, Unicode-3.0 or Zlib, for an advisory, or for a source other than crates.io.
 

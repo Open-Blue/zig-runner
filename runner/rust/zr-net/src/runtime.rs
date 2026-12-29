@@ -4,10 +4,10 @@ use tokio::runtime::{Builder, Runtime};
 
 static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
 
-/// The most workers the default starts. Measured on a 12-thread laptop (docs/rust-net.md, "Workers and
-/// concurrent pulls"): 8 streams finished in 208 ms with 8 workers and 212 ms with 12, 32 streams in 190 and
-/// 198 ms; 4 workers took 286 and 229 ms. A machine with many more cores has not been measured (the
-/// 36-thread server is to be): `RUNNER_NET_THREADS` overrides it.
+/// The most workers the default starts. Measured on a 12-thread laptop: 8 streams finished in 208
+/// ms with 8 workers and 212 ms with 12, 32 streams in 190 and 198 ms; 4 workers took 286 and 229
+/// ms. A machine with many more cores has not been measured (the 36-thread server is to be):
+/// `RUNNER_NET_THREADS` overrides it.
 pub const WORKER_CAP: usize = 8;
 
 /// The cores this process may use, as std reads them: the affinity mask and, on Linux, the cgroup's
@@ -16,7 +16,7 @@ pub fn cores() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get())
 }
 
-/// One worker per core it may use, up to `WORKER_CAP`. Parked workers cost nothing (docs/rust-net.md).
+/// One worker per core it may use, up to `WORKER_CAP`. Parked workers cost nothing.
 pub fn default_workers() -> usize {
     if let Some(n) = std::env::var("RUNNER_NET_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0) {
         return n;
@@ -45,7 +45,7 @@ pub fn start(threads: u32) -> i32 {
 }
 
 /// The runtime's handle, starting it with the default workers when nothing has: the first network
-/// call does that, as docs/rust-net.md says.
+/// call does that.
 pub fn handle() -> Option<tokio::runtime::Handle> {
     if RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).is_none() && start(0) != 0 {
         return None;

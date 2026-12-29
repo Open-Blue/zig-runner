@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lints the runner's Zig with ZLint (docs/CI.md, "ZLint's rules").
+# Lints the runner's Zig with ZLint.
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 

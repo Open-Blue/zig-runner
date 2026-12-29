@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# growth.sh BASE: how much a change grows the repository, by kind (CONTRIBUTING.md, "Keeping it small").
+# growth.sh BASE: how much a change grows the repository, by kind (CONTRIBUTING.md, "Keep it small").
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 base=${1:?usage: growth.sh BASE}

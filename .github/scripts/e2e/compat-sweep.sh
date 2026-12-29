@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs real open-source repositories' own CI workflows on the runner (docs/COMPAT-SWEEP.md).
+# Runs real open-source repositories' own CI workflows on the runner.
 set -euo pipefail
 
 labels_ours=ubuntu-latest,ubuntu-26.04,ubuntu-24.04,ubuntu-22.04,linux,self-hosted,x64

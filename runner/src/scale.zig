@@ -1,4 +1,4 @@
-//! `zig-runner scale`: starts a machine when a job is queued for it (docs/OPERATIONS.md, "Machines
+//! `zig-runner scale`: starts a machine when a job is queued for it (docs/running.md, "Machines
 //! that run only when there is work"). It runs on the host the machines live on (a laptop with
 //! Multipass VMs), and with the runner's idle exit (`RUNNER_IDLE_EXIT`, `loop/idle.zig`) a runner
 //! machine is up only while there is work for it.

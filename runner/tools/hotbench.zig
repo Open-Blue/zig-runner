@@ -1,10 +1,10 @@
 //! CPU-bound microbenchmarks of the runner's hot paths, for comparing builds of the same code
-//! (docs/BENCHMARKS.md, "Position-independent executable", "CPU features"): expression evaluation
-//! (src/expr.zig), workflow YAML parsing (src/yaml.zig), the hashFiles() glob's walk over an
-//! in-memory tree (src/glob.zig), secret masking (src/redact.zig), SHA-256 of a 32 MiB buffer with
-//! std's (what a baseline build of std gives) and with the runner's own (src/sha256.zig, what the
-//! store and the layer path hash with: the CPU's SHA-2 instructions when it has them), and a
-//! layer's decoding with libzstd and zlib-ng (src/native/oci), when given its zstd and gzip files.
+//! (docs/decisions/0025-one-baseline-build.md): expression evaluation (src/expr.zig), workflow YAML
+//! parsing (src/yaml.zig), the hashFiles() glob's walk over an in-memory tree (src/glob.zig),
+//! secret masking (src/redact.zig), SHA-256 of a 32 MiB buffer with std's (what a baseline build of
+//! std gives) and with the runner's own (src/sha256.zig, what the store and the layer path hash
+//! with: the CPU's SHA-2 instructions when it has them), and a layer's decoding with libzstd and
+//! zlib-ng (src/native/oci), when given its zstd and gzip files.
 //!
 //!     zig build hotbench -Doptimize=ReleaseSafe -Dstrip [-Dcpu=...]
 //!     zig-out/bin/hotbench <rounds> [--zst layer.tar.zst] [--gz layer.tar.gz] <workflow.yml>...

@@ -1,16 +1,15 @@
-//! Layers by key (docs/native-backend.md, P2 and P7): the narrowest interface the Dockerfile
-//! builder needs, "the layer stored under key K, or store this directory under K", over P2's
-//! layer store (`Store.zig`). A layer is published there by one rename that never replaces (two
-//! builders of one key keep the first), held shared while the job uses it, and evicted least
-//! recently used under the store's cap like a step's. Its record is empty: a build layer is never
-//! replayed as a step.
+//! Layers by key: the narrowest interface the Dockerfile builder needs, "the layer stored under key
+//! K, or store this directory under K", over the layer store (`Store.zig`). A layer is published
+//! there by one rename that never replaces (two builders of one key keep the first), held shared
+//! while the job uses it, and evicted least recently used under the store's cap like a step's. Its
+//! record is empty: a build layer is never replayed as a step.
 //!
 //! The keys are the builder's own 64-hex sha256 (`dockerfile.plan`), hashed with the store's
-//! format, the job's trust scope (`Backend.scope`) and how ids are mapped into a P2 key: a job the
-//! runner does not vouch for, or a vouched fork's pull request, builds its own layers and never
-//! leaves one a trusted job takes, as `Backend.below` keeps a step's layers apart, and neither do
-//! a root and a rootless runner's jobs meet. A build layer's files have the image's ids
-//! (`docker_action.unshift`), not a job's range, so one layer serves every slot.
+//! format, the job's trust scope (`Backend.scope`) and how ids are mapped into a key of the layer
+//! store's: a job the runner does not vouch for, or a vouched fork's pull request, builds its own
+//! layers and never leaves one a trusted job takes, as `Backend.below` keeps a step's layers apart,
+//! and neither do a root and a rootless runner's jobs meet. A build layer's files have the image's
+//! ids (`docker_action.unshift`), not a job's range, so one layer serves every slot.
 
 const std = @import("std");
 const P2Store = @import("Store.zig");
@@ -20,7 +19,7 @@ const Allocator = std.mem.Allocator;
 pub const Store = struct {
     /// Where a layer is built before it is published: the job's directory.
     dir: []const u8,
-    /// P2's layer store.
+    /// The layer store.
     store: P2Store,
     /// The locks of the layers in use, held until the job ends (`Backend.held`).
     held: *std.ArrayList(std.Io.File),
@@ -83,7 +82,7 @@ pub const Store = struct {
             try s.held.append(arena, first.layer.lock);
             return first.layer.fs;
         }
-        // Kind `fetch`: a tree with an empty record, never replayed as a step's (P2 has no
+        // Kind `fetch`: a tree with an empty record, never replayed as a step's (the store has no
         // `build` kind yet).
         const layer = try s.store.publish(arena, io, k, .fetch, built, .{ .log = "", .fc = "" });
         try s.held.append(arena, layer.lock);

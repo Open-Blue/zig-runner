@@ -1,4 +1,4 @@
-//! buildx's `docker-container` driver, stood in for (stage 5b of docs/docker-api.md).
+//! buildx's `docker-container` driver, stood in for (docs/decisions/0023-buildkit-stand-in.md).
 //!
 //! `docker/setup-buildx-action` makes a builder of its own by default: buildx asks the daemon for a
 //! privileged `moby/buildkit` container named `buildx_buildkit_<builder>0`, starts it, and talks to
@@ -783,7 +783,7 @@ fn clean(a: Allocator, text: []const u8) ![]const u8 {
 const testing = std.testing;
 
 /// The builder's create as buildx 0.30.1 sent it to Docker 29.1.3 (`docker buildx create
-/// --driver docker-container --bootstrap`, captured: docs/docker-api.md).
+/// --driver docker-container --bootstrap`, captured).
 pub const captured_builder =
     \\{"Hostname":"","Domainname":"","User":"","AttachStdin":false,"AttachStdout":false,"AttachStderr":false,"Tty":false,"OpenStdin":false,"StdinOnce":false,"Env":null,"Cmd":["--allow-insecure-entitlement=network.host"],"Image":"moby/buildkit:buildx-stable-1","Volumes":null,"WorkingDir":"","Entrypoint":null,"OnBuild":null,"Labels":null,"HostConfig":{"Binds":null,"ContainerIDFile":"","LogConfig":{"Type":"","Config":null},"NetworkMode":"","PortBindings":null,"RestartPolicy":{"Name":"unless-stopped","MaximumRetryCount":0},"AutoRemove":false,"VolumeDriver":"","VolumesFrom":null,"ConsoleSize":[0,0],"CapAdd":null,"CapDrop":null,"CgroupnsMode":"","Dns":null,"DnsOptions":null,"DnsSearch":null,"ExtraHosts":null,"GroupAdd":null,"IpcMode":"","Cgroup":"","Links":null,"OomScoreAdj":0,"PidMode":"","Privileged":true,"PublishAllPorts":false,"ReadonlyRootfs":false,"SecurityOpt":null,"UTSMode":"","UsernsMode":"","ShmSize":0,"Isolation":"","CpuShares":0,"Memory":0,"NanoCpus":0,"CgroupParent":"","BlkioWeight":0,"BlkioWeightDevice":null,"BlkioDeviceReadBps":null,"BlkioDeviceWriteBps":null,"BlkioDeviceReadIOps":null,"BlkioDeviceWriteIOps":null,"CpuPeriod":0,"CpuQuota":0,"CpuRealtimePeriod":0,"CpuRealtimeRuntime":0,"CpusetCpus":"","CpusetMems":"","Devices":null,"DeviceCgroupRules":null,"DeviceRequests":null,"MemoryReservation":0,"MemorySwap":0,"MemorySwappiness":null,"OomKillDisable":null,"PidsLimit":null,"Ulimits":null,"CpuCount":0,"CpuPercent":0,"IOMaximumIOps":0,"IOMaximumBandwidth":0,"Mounts":[{"Type":"volume","Source":"buildx_buildkit_zrcap0_state","Target":"/var/lib/buildkit"}],"MaskedPaths":null,"ReadonlyPaths":null,"Init":true},"NetworkingConfig":{"EndpointsConfig":null}}
 ;

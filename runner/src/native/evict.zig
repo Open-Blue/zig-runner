@@ -1,7 +1,7 @@
-//! Eviction of what sits beside the layers (docs/native-backend.md, "Eviction"): the cache
-//! volumes under `volumes/`, and the images, provisioned rootfs and Zig cache seeds under `oci/`,
-//! `rootfs/` and `seeds/`, which `Store.collect` runs after each job, under its `gc.lock`, so
-//! one runner at a time does this and another finding it busy goes on.
+//! Eviction of what sits beside the layers: the cache volumes under `volumes/`, and the images,
+//! provisioned rootfs and Zig cache seeds under `oci/`, `rootfs/` and `seeds/`, which
+//! `Store.collect` runs after each job, under its `gc.lock`, so one runner at a time does this and
+//! another finding it busy goes on.
 //!
 //! Each entry is a directory with a lock file beside it (`<dir>.lock`), which a job holds shared
 //! until it ends. The file's mtime is the entry's last use, and `<dir>.size` its bytes when last

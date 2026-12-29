@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The runner's hot paths in several builds, in turns (docs/BENCHMARKS.md, "CPU features").
+# The runner's hot paths in several builds, in turns (docs/decisions/0025-one-baseline-build.md).
 set -euo pipefail
 rounds=${1:?usage: hotbench.sh ROUNDS RUNS VARIANT... [-- ARGS]}
 runs=${2:?usage: hotbench.sh ROUNDS RUNS VARIANT... [-- ARGS]}

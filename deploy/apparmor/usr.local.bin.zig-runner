@@ -2,10 +2,10 @@
 #
 # Those releases (24.04 by default, `kernel.apparmor_restrict_unprivileged_userns=1`) let an
 # unprivileged process make a user namespace only when an AppArmor profile with a `userns` rule
-# confines it. The rootless native backend needs one (docs/native-backend.md, "Rootless"); this is
-# Ubuntu's documented narrow fix, a profile for the one binary instead of lifting the sysctl for
-# the whole machine (https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces).
-# It is optional: a runner as root, or on a host without the restriction, does not need it.
+# confines it. A rootless runner needs one; this is Ubuntu's documented narrow fix, a profile for
+# the one binary instead of lifting the sysctl for the whole machine
+# (https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces). It is optional: a
+# runner as root, or on a host without the restriction, does not need it.
 #
 # What it grants: `userns`, so /usr/local/bin/zig-runner, and the helpers it starts from that same
 # path (`--exec-job` and the sandbox helper are the one binary), may create user namespaces.

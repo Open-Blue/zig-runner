@@ -2,7 +2,7 @@
 //! stops as on a stop signal (waiting runners end their sessions and remove their registrations)
 //! and the process exits with `loop.Exit.idle`, so that a systemd drop-in can power the machine
 //! off (deploy/zig-runner-idle-poweroff.conf) until `zig-runner scale` starts it again for the
-//! next job (docs/OPERATIONS.md, "Machines that run only when there is work").
+//! next job (docs/running.md, "Machines that run only when there is work").
 //!
 //! The decision and a job's start exclude each other: a runner takes a job only through `begin`,
 //! which says no once the pool has decided to stop, and the pool decides only while no job is

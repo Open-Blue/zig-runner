@@ -15,7 +15,8 @@ pub fn build(b: *std.Build) void {
     // A position-independent executable, static still: the kernel loads it at a random address, so
     // its code is not where an exploit of the runner (root on prod, reading untrusted input) knows
     // to find it. On by default, so the release (build-binaries.sh, zig-modules.sh's -fPIE), the
-    // image and a developer's build are the same binary; it costs 0-3% on the hot paths (docs/BENCHMARKS.md).
+    // image and a developer's build are the same binary; it costs 0-3% on the hot paths
+    // (docs/decisions/0025-one-baseline-build.md).
     const pie = b.option(bool, "pie", "Build a position-independent executable (default: true)") orelse true;
 
     // The build's own version, in every job's "Set up job" and in `--version`. Answering "which
@@ -271,11 +272,12 @@ fn addLibzlibng(module: *std.Build.Module, arch: std.Target.Cpu.Arch) void {
     module.addIncludePath(b.path("vendor/zlib-ng"));
 }
 
-/// The network library (`rust/zr-net`, docs/rust-net.md): cargo builds it as a static archive for
-/// the target with `zig cc` (`.github/scripts/build/build-zr-net.sh`, which the release runs too), and the
-/// module links it. Rust's standard library is built on libc, so this is where the runner starts
-/// linking musl (Zig's own), and Rust's unwinder (Zig's bundled libunwind) for the symbols std
-/// references even with `panic = "abort"`.
+/// The network library (`rust/zr-net`, docs/decisions/0013-one-network-library-in-rust.md): cargo
+/// builds it as a static archive for the target with `zig cc`
+/// (`.github/scripts/build/build-zr-net.sh`, which the release runs too), and the module links it.
+/// Rust's standard library is built on libc, so this is where the runner starts linking musl (Zig's
+/// own), and Rust's unwinder (Zig's bundled libunwind) for the symbols std references even with
+/// `panic = "abort"`.
 ///
 /// The step is cached on what the archive is built from, which the script names in a dependency
 /// file: the crate's sources (cargo's dep-info), Cargo.toml, Cargo.lock and the scripts. It does not

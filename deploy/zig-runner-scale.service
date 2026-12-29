@@ -1,4 +1,4 @@
-# `zig-runner scale`: starts a runner machine when a job is queued for it (docs/OPERATIONS.md,
+# `zig-runner scale`: starts a runner machine when a job is queued for it (docs/running.md,
 # "Machines that run only when there is work"). It runs on the host the machines live on (a laptop
 # with Multipass VMs), not on a runner machine, and runs each rule's command as the unit's user.
 # Install, as root:

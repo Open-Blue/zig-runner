@@ -1,9 +1,10 @@
-//! The native store's filesystem as the runner's own writes see it (docs/native-backend.md,
-//! "Eviction"). What an image pull fetches, what an image's layers unpack and what a cache save
-//! writes are counted (`grew`), and every `check_every` bytes of them the disk's floor is looked at
-//! (`evict.watch` says how): a job's end is not the only time the store can make room, so one job
-//! cannot fill the disk between two ends. A write that fails for want of room says so (`noRoom`),
-//! naming the filesystem and how full it is, rather than a bare `WriteFailed`.
+//! The native store's filesystem as the runner's own writes see it
+//! (docs/decisions/0035-eviction-obeys-the-disk.md). What an image pull fetches, what an image's
+//! layers unpack and what a cache save writes are counted (`grew`), and every `check_every` bytes
+//! of them the disk's floor is looked at (`evict.watch` says how): a job's end is not the only time
+//! the store can make room, so one job cannot fill the disk between two ends. A write that fails
+//! for want of room says so (`noRoom`), naming the filesystem and how full it is, rather than a
+//! bare `WriteFailed`.
 //!
 //! A leaf: the registry's client, the layer unpacker and the cache server import it, and know
 //! nothing of eviction.

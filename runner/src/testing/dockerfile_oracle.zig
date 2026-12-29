@@ -1,6 +1,6 @@
 //! The Dockerfile builder against BuildKit: the same Dockerfiles built both ways, the filesystems
-//! and the image configs compared (docs/native-backend.md, "The Dockerfile builder"; run by
-//! `.github/scripts/compare/dockerfile-diff.sh`, weekly in compare.yml).
+//! and the image configs compared (`native/dockerfile.zig` says where they differ on purpose; run
+//! by `.github/scripts/compare/dockerfile-diff.sh`, weekly in compare.yml).
 //!
 //! `ZIG_RUNNER_DOCKERFILE_ORACLE` names a directory the script made (this test is skipped
 //! without it):

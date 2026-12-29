@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# changes.sh BASE [HEAD]: whether a change touches anything but docs and comments (docs/CI.md, "Docs-only changes").
+# changes.sh BASE [HEAD]: whether a change touches anything but docs and comments (CONTRIBUTING.md, "How CI is organised").
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 

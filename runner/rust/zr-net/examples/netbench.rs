@@ -1,7 +1,8 @@
 //! The HTTP client's throughput through its C ABI, as the runner drives it (`call.rs`), over TLS to a
-//! loopback server: for comparing builds of the library (its opt-level, its allocator; docs/BENCHMARKS.md,
-//! "The network library's build"). `runner/tools/netbench.sh` builds the variants and runs them in turn,
-//! against one server process built the release's way, so only the client's build differs.
+//! loopback server: for comparing builds of the library (its opt-level, its allocator;
+//! docs/decisions/0025-one-baseline-build.md). `runner/tools/netbench.sh` builds the variants and
+//! runs them in turn, against one server process built the release's way, so only the client's
+//! build differs.
 //!
 //!     netbench serve CA_PEM_OUT          prints the port, serves until killed
 //!     netbench client PORT CA_PEM ROUNDS

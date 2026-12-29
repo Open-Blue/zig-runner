@@ -40,7 +40,7 @@ const env_file = @import("env_file.zig");
 /// Warnings and errors in one format (`logfmt`). Stack traces are allowed in a `-Dstrip` build too
 /// (Zig allows them only with debug info), as in the release's, stripped after the build: a leak
 /// report and a panic give their addresses, which the release's debug info resolves
-/// (docs/OPERATIONS.md, "Reading a leak report").
+/// (docs/running.md, "Read a leak report").
 pub const std_options: std.Options = .{ .logFn = logfmt.logFn, .allow_stack_tracing = true };
 
 /// How many frames of each allocation's stack the heap keeps in a ReleaseSafe build, so that a leak
@@ -627,7 +627,7 @@ fn tokenMain(init: std.process.Init, args: []const [:0]const u8, err: *std.Io.Wr
         if (cfg.gitea_api_token.len == 0) {
             try logfmt.line(err, .err, "token", "missing=RUNNER_GITEA_API_TOKEN detail={f}", .{logfmt.q(
                 "an access token of an owner or admin of the scope makes the registration token " ++
-                    "(docs/GITEA.md, \"Making a registration token\")",
+                    "(docs/gitea.md, \"Set it up\")",
             )});
             return @backingInt(Exit.config);
         }
@@ -1017,10 +1017,10 @@ fn keyDiff(arena: std.mem.Allocator, init: std.process.Init, args: []const [:0]c
 
 /// `--provision-script`: the shell script `ubuntu:24.04` is provisioned with when steps run as the
 /// runner user (`set_up.provisionScript`), for making the native backend's rootfs
-/// (docs/native-backend.md, "The rootfs"; .github/scripts/e2e/e2e.sh); `--provision-script=VARIANT` is
-/// another release's or user's (`26.04-root`). `--provisioned-image=VARIANT` prints the image
-/// the pre-provisioned image is built on and its fingerprint (`provisioned.describe`), for the
-/// workflow that builds and tags it. Answered, as `--version`, before the configuration is read.
+/// (.github/scripts/e2e/e2e.sh); `--provision-script=VARIANT` is another release's or user's
+/// (`26.04-root`). `--provisioned-image=VARIANT` prints the image the pre-provisioned image is
+/// built on and its fingerprint (`provisioned.describe`), for the workflow that builds and tags it.
+/// Answered, as `--version`, before the configuration is read.
 fn printProvisionIfAsked(io: std.Io, args: []const [:0]const u8) !bool {
     for (args[1..]) |arg| {
         const script = std.mem.eql(u8, arg, "--provision-script") or

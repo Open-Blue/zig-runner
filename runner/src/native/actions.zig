@@ -1,6 +1,6 @@
-//! `uses:` actions on the native backend (docs/native-backend.md, P7): each remote action fetched
-//! by git in the job's image into the job's layers, at `/github/_actions/<owner>/<repo>/<ref>`
-//! (`mountFor`), and its `action.yml` read from there.
+//! `uses:` actions on the native backend: each remote action fetched by git in the job's image into
+//! the job's layers, at `/github/_actions/<owner>/<repo>/<ref>` (`mountFor`), and its `action.yml`
+//! read from there.
 //!
 //! Whether a job can run is decided before the job starts, for the whole job. What a `uses:`
 //! action is, though, is in its `action.yml`. So `preload` fetches every remote action the job
@@ -370,7 +370,7 @@ fn fetch(b: *Backend, job: job_mod.Job, u: job_mod.Uses) !Exec.LoadResult {
             const mark = b.layers_pushed;
             const ran = try b.execLimited(&.{ "sh", "-c", aw.written() }, env, &.{git_config_file}, 0, 0, out.output(), b.fetch_attempt_limit_ms, b.fetch_quiet_limit_ms);
             ended = ran.ended;
-            // `sh` found no git in the image (any image is native since P3, not only the provisioned
+            // `sh` found no git in the image (any image may be the job's, not only the provisioned
             // default one): the action's tarball instead (`tarball.zig`), here and for the job's later
             // fetches.
             if (Backend.gitMissing(ended, &out)) {

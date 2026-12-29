@@ -262,7 +262,7 @@ pub const CollectedLine = struct { step: u32, seq: u64, ts_ms: i64, text: []cons
 /// A job's log on disk, written as it is logged, so that the copy the upload reads is not the only
 /// copy and does not sit in memory for the length of the job. Other runners spool the same way:
 /// Airflow's task handlers write a local file and serve it live, Buildkite's agent has
-/// `--enable-job-log-tmpfile` (docs/RELATED.md, "Streaming a step's output").
+/// `--enable-job-log-tmpfile`.
 ///
 /// A record is `<step> <seq> <ts_ms> <bytes>\n<text>\n`, length-prefixed so a line may contain
 /// anything. Writing is best-effort: logging must never fail a job, so a failed write turns the

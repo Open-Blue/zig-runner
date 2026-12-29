@@ -2,26 +2,29 @@
 //! bound into every step at `/var/run/docker.sock`, and a thread of the runner that answers on it.
 //!
 //! What it answers is `endpoints`, the one table of them: the router serves a request only through
-//! the entry it matches, and the "Set up job" note and docs/docker-api.md ("What is served") are
-//! made from it or follow it. Stage 1a of docs/docker-api.md is the skeleton (`/_ping`, `/version`,
-//! `/info`), so that a step's `docker` CLI finds a server, says what it is and learns plainly what
-//! is not there yet; stage 1b adds `docker build` (the classic builder, `Config.builder`, through
-//! `serveBuild`) and the job's own images (`docker_images.zig`); stage 2 adds `docker run` and the
-//! job's own containers (`docker_containers.zig`), each a sandbox of the job's started by
-//! `Config.runner` (`api_run.zig`), whose create checks every option (`parseCreate`: carried out
-//! or refused by name, never ignored), and whose attach, wait and logs take over the connection
-//! (`serveAttach`, `serveWait`, `serveLogs`); stage 3 adds `docker push` (`oci/push.zig`, through
-//! `Runner.pushFn` and `servePush`); stage 5 adds BuildKit's API (`buildkit.zig`), for `docker
-//! buildx build` and docker/build-push-action with the `docker` driver: `/grpc` and `/session`,
-//! each upgraded to h2c (BuildKit's Control and gateway; the CLI's session, its files and
-//! credentials); stage 5b stands in for the builder of buildx's `docker-container` driver
-//! (`api_buildx.zig`), so that docker/setup-buildx-action's default builder works with no
-//! container run: the entries it shares with the job's own images and containers answer for its
-//! pull of moby/buildkit, its GPU probe and its `buildx_buildkit_*` container first
-//! (`standIn`), and its execs and state volume have entries of their own, as has `docker load` of
-//! what its `--load` sends (`serveLoad`: an image of this job's builds, named). Everything else is 501
-//! `{"message":"not supported by zig-runner yet: <METHOD> <path>"}`; `/build?version=2` gets the
-//! hint of what is served instead.
+//! the entry it matches, and the "Set up job" note is made from it:
+//!
+//! - `/_ping`, `/version` and `/info`, so that a step's `docker` CLI finds a server;
+//! - `docker build` with the classic builder (`Config.builder`, through `serveBuild`), and the
+//!   job's own images (`docker_images.zig`);
+//! - `docker run` and the job's own containers (`docker_containers.zig`), each a sandbox of the
+//!   job's started by `Config.runner` (`api_run.zig`), whose create checks every option
+//!   (`parseCreate`: carried out or refused by name, never ignored), and whose attach, wait and
+//!   logs take over the connection (`serveAttach`, `serveWait`, `serveLogs`);
+//! - `docker push` (`oci/push.zig`, through `Runner.pushFn` and `servePush`);
+//! - networks and volumes (`api_networks.zig`, `api_volumes.zig`);
+//! - BuildKit's API (`buildkit.zig`), for `docker buildx build` and docker/build-push-action with
+//!   the `docker` driver: `/grpc` and `/session`, each upgraded to h2c (BuildKit's Control and
+//!   gateway; the CLI's session, its files and credentials);
+//! - the builder of buildx's `docker-container` driver, stood in for (`api_buildx.zig`), so that
+//!   docker/setup-buildx-action's default builder works with no container run: the entries it
+//!   shares with the job's own images and containers answer for its pull of moby/buildkit, its GPU
+//!   probe and its `buildx_buildkit_*` container first (`standIn`), and its execs and state volume
+//!   have entries of their own, as has `docker load` of what its `--load` sends (`serveLoad`: an
+//!   image of this job's builds, named).
+//!
+//! Everything else is 501 `{"message":"not supported by zig-runner yet: <METHOD> <path>"}`;
+//! `/build?version=2` gets the hint of what is served instead.
 //!
 //! An optional `/v1.NN` prefix is stripped (1.24 to 1.52 are served; others get Docker's own 400).
 //!
@@ -365,13 +368,13 @@ pub const Server = struct {
     gpa: Allocator,
     io: std.Io,
     cfg: Config,
-    /// The job's images (stage 1b): its tags, and what each image is.
+    /// The job's images: its tags, and what each image is.
     images: docker_images.Index,
-    /// The job's containers (stage 2).
+    /// The job's containers.
     containers: docker_containers.Table,
-    /// BuildKit's sessions, builds and provenance (stage 5).
+    /// BuildKit's sessions, builds and provenance.
     buildkit: buildkit.Hub = .{},
-    /// buildx's docker-container builders, stood in for (stage 5b).
+    /// buildx's docker-container builders, stood in for.
     builders: api_buildx.Stand = .{},
     /// The execs of the job's own containers (`docker exec`).
     execs: JobExecs = .{},
@@ -1314,8 +1317,7 @@ fn route(a: Allocator, s: *Server, method: []const u8, target: []const u8) !Answ
 
 /// Every endpoint the API serves, in the order a request is matched against them: `route`
 /// answers a request only through the entry it matches, and anything that matches none is 501.
-/// The "Set up job" note lists their `serves` (`served_commands`), and docs/docker-api.md, "What
-/// is served", is this table for readers.
+/// The "Set up job" note lists their `serves` (`served_commands`).
 pub const endpoints = [_]Endpoint{
     .{ .method = "GET", .path = "/_ping", .route = .ping, .serves = "" },
     .{ .method = "HEAD", .path = "/_ping", .route = .ping, .serves = "" },
@@ -1345,15 +1347,15 @@ pub const endpoints = [_]Endpoint{
     .{ .method = "DELETE", .path = "/containers/{id}", .route = .container_remove, .serves = "docker rm" },
     .{ .method = "POST", .path = "/containers/{id}/rename", .route = .container_rename, .serves = "docker rename" },
     .{ .method = "GET", .path = "/events", .route = .events, .serves = "docker events" },
-    // BuildKit's API (stage 5), each an upgrade to h2c.
+    // BuildKit's API, each an upgrade to h2c.
     .{ .method = "POST", .path = "/grpc", .route = .grpc, .serves = "docker buildx build" },
     .{ .method = "POST", .path = "/session", .route = .session, .serves = "" },
-    // buildx's docker-container builder, stood in for (stage 5b): its execs and its state volume.
+    // buildx's docker-container builder, stood in for: its execs and its state volume.
     .{ .method = "POST", .path = "/containers/{id}/exec", .route = .container_exec, .serves = "docker exec, docker buildx create" },
     .{ .method = "PUT", .path = "/containers/{id}/archive", .route = .container_archive, .serves = "" },
     .{ .method = "POST", .path = "/exec/{id}/start", .route = .exec_start, .serves = "" },
     .{ .method = "GET", .path = "/exec/{id}/json", .route = .exec_inspect, .serves = "" },
-    // Networks and volumes (stage 4), a buildx builder's state volume among them.
+    // Networks and volumes, a buildx builder's state volume among them.
     .{ .method = "GET", .path = "/networks", .route = .networks, .serves = "docker network" },
     .{ .method = "POST", .path = "/networks/create", .route = .network_create, .serves = "" },
     .{ .method = "GET", .path = "/networks/{id}", .route = .network_inspect, .serves = "" },
@@ -1490,7 +1492,7 @@ pub const served_commands = blk: {
     break :blk out;
 };
 
-// --- builds (stage 1b) ---
+// --- builds ---
 
 /// `POST /build`: its query checked, its body (the context, a tar, plain or compressed)
 /// received into a file and unpacked into a directory of the job's, then built by
@@ -1892,7 +1894,7 @@ const BuildStream = struct {
     }
 };
 
-// --- images (stage 1b) ---
+// --- images ---
 
 /// Docker's answer to what the index refused.
 fn imageFailure(a: Allocator, e: docker_images.Error, name: []const u8) !Answer {
@@ -2033,7 +2035,7 @@ fn removedJson(a: Allocator, r: docker_images.Removed) ![]const u8 {
     return out.written();
 }
 
-// --- containers (stage 2) ---
+// --- containers ---
 
 /// The wall clock, in milliseconds since the epoch: when a container was made, started, ended.
 fn wallMs() i64 {
@@ -2766,7 +2768,7 @@ fn serveHandoff(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Hando
     }
 }
 
-// --- networks and volumes (stage 4, `api_networks.zig`, `api_volumes.zig`) ---
+// --- networks and volumes (`api_networks.zig`, `api_volumes.zig`) ---
 
 /// A create of a network or a volume, or a container's connect or disconnect: its small body read
 /// whole, then carried out.
@@ -3083,7 +3085,7 @@ fn endpointsJson(a: Allocator, snap: docker_containers.Snapshot) !std.json.Array
     return m;
 }
 
-// --- buildx's docker-container builder, stood in for (stage 5b, `api_buildx.zig`) ---
+// --- buildx's docker-container builder, stood in for (`api_buildx.zig`) ---
 
 /// What buildx's docker-container builder gets of an entry the job's own images and containers
 /// have too: its pull of moby/buildkit (answered, nothing pulled, the pull remembered) and that
@@ -3950,7 +3952,7 @@ fn serveCreate(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, query: []
 
 /// `fd` is the API's connection, whose peer a bind mount's source is seen by.
 fn createContainer(a: Allocator, s: *Server, query: []const u8, body: []const u8, fd: linux.fd_t) !Answer {
-    // buildx's builder and its GPU probe: recorded, never run (stage 5b).
+    // buildx's builder and its GPU probe: recorded, never run.
     const asked = if (try queryParam(a, query, "name")) |n| (if (n.len > 0) n else null) else null;
     switch (try api_buildx.classify(a, asked, body)) {
         .other => {},
@@ -4440,7 +4442,7 @@ fn decodeBase64(a: Allocator, text: []const u8) ?[]const u8 {
     return out;
 }
 
-// --- push (stage 3) ---
+// --- push ---
 
 /// `POST /images/{name}/push?tag=`: `docker push`, by the runner (`Runner.pushFn`, over
 /// `oci/push.zig`), of the job's image `name:tag`, or of every tag of `name` when there is no tag
@@ -5107,7 +5109,8 @@ test "docker api: every other endpoint is 501 naming the method and the path" {
     const prefix = "not supported by zig-runner yet: ";
     try expectMessage(&f, "POST", "/networks/prune", 501, prefix ++ "POST /networks/prune");
     try expectMessage(&f, "GET", "/v1.43/containers/x/top", 501, prefix ++ "GET /containers/x/top");
-    // A copy is buildx's builder's alone (stage 5b): any other is refused by name. An exec is a running container's of the job's (`docker exec`); none is named x.
+    // A copy is buildx's builder's alone: any other is refused by name. An exec is a running
+    // container's of the job's (`docker exec`); none is named x.
     try expectMessage(&f, "POST", "/v1.43/containers/x/exec", 404, "No such container: x");
     try expectMessage(&f, "PUT", "/containers/x/archive?path=%2F", 501, prefix ++ "docker cp into a container of the job's");
     try expectMessage(&f, "DELETE", "/volumes/data", 404, "get data: no such volume");
@@ -6499,7 +6502,7 @@ test "docker api: settle returns at once for an idle connection opened before th
     try testing.expectEqual(@as(u16, 200), statusOf(again.text));
 }
 
-// --- containers (stage 2), with a fake runner ---
+// --- containers, with a fake runner ---
 
 /// A runner whose containers are threads of the test's: a container's command says what it does.
 /// `echo WORDS` writes them; `both` writes `out` on stdout and `err` on stderr; `exit N` ends
@@ -7477,7 +7480,7 @@ test "docker api: a container that ends because its port was taken is told of th
     try expectContains(note, "Running now: app-db-1\n");
 }
 
-// --- push (stage 3) ---
+// --- push ---
 
 const testregistry = @import("../testing/testregistry.zig");
 

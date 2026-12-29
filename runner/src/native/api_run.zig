@@ -1,6 +1,6 @@
-//! `docker run` through the job's Docker API (`docker_api.zig`, stage 2 of #448): the API's
+//! `docker run` through the job's Docker API (`docker_api.zig`, #448): the API's
 //! `Runner`, which starts the job's containers, pulls their images, and pushes the job's images
-//! (`docker push`, stage 3: `Runs.push`).
+//! (`docker push`: `Runs.push`).
 //!
 //! A container is a sandbox of the job's, as a service is (`services.zig`): a fresh overlay on its
 //! image's layers (`C<n>/U` in the job's directory, kept until it is removed, so a container

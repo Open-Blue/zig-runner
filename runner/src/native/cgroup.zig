@@ -1,11 +1,11 @@
-//! A cgroup v2 per native job (docs/native-backend.md, P4): `memory.max` and `pids.max` hold a
-//! runaway job inside its own limits, so a memory hog is OOM-killed in its own cgroup and a fork
-//! bomb stops at its own process limit, without touching its neighbours; `memory.current` and
-//! `memory.stat` give the memory gate (`admission.zig`) the job's own working set, where one
-//! cgroup for every job would charge each for all of them; and `memory.high`, from
-//! what the gate reserves for the job (`Job.setHigh`), slows a job that outgrows that before it
-//! takes its neighbours' memory, below `memory.max`, which kills. That needs swap: with none,
-//! there is nothing to reclaim its memory into, and it stops dead (`canSwap`).
+//! A cgroup v2 per native job: `memory.max` and `pids.max` hold a runaway job inside its own
+//! limits, so a memory hog is OOM-killed in its own cgroup and a fork bomb stops at its own process
+//! limit, without touching its neighbours; `memory.current` and `memory.stat` give the memory gate
+//! (`admission.zig`) the job's own working set, where one cgroup for every job would charge each
+//! for all of them; and `memory.high`, from what the gate reserves for the job (`Job.setHigh`),
+//! slows a job that outgrows that before it takes its neighbours' memory, below `memory.max`, which
+//! kills. That needs swap: with none, there is nothing to reclaim its memory into, and it stops
+//! dead (`canSwap`).
 //!
 //! Each step's helper joins the job's cgroup before it does anything else (`sandbox.zig`), so
 //! every process of the step is born in it; the runner never is. Between steps the cgroup is

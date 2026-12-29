@@ -315,10 +315,10 @@ pub const Config = struct {
     /// divergence from GitHub's runner: see SPEC "Where this runner differs from GitHub's".
     enforce_volatile: bool = true,
     /// Where a job's log is spooled while it runs, so the copy the upload reads is not held in
-    /// memory for the length of the job (see `sink.Spool` and docs/RELATED.md, "Streaming a step's
-    /// output"). The files go in the runner's own directory under it, `zig-runner-<uid>`, mode 0700
-    /// (`SpoolDir`). Empty keeps the lines in memory, as before. A directory the runner cannot use
-    /// is reported once and then ignored, because logging must never fail a job.
+    /// memory for the length of the job (see `sink.Spool`). The files go in the runner's own
+    /// directory under it, `zig-runner-<uid>`, mode 0700 (`SpoolDir`). Empty keeps the lines in
+    /// memory, as before. A directory the runner cannot use is reported once and then ignored,
+    /// because logging must never fail a job.
     log_spool_dir: []const u8 = "/tmp",
     /// Put uv's project environment inside its cache volume, so uv can hardlink into it instead of
     /// copying every file (28.6 s against 0.2 s on a Raspberry Pi; see SPEC §6 "Package caches").
@@ -406,13 +406,14 @@ pub const Config = struct {
     shared_memory_budget: bool = true,
     /// Seconds a running job may go on after a stop signal before the runner cancels it, as GitHub
     /// cancels one: its step stopped, `if: always()` steps and post scripts still run, the job
-    /// reported cancelled. An update restarts the runner (docs/OPERATIONS.md) and expects jobs
-    /// to finish, but a stop must not wait on a stuck one (#127). 0 cancels at once. The service's
-    /// `TimeoutStopSec` leaves room for this and the cancel (`stop_cancel_ms` in loop/job.zig).
+    /// reported cancelled. An update restarts the runner (docs/running.md, "Update") and expects
+    /// jobs to finish, but a stop must not wait on a stuck one (#127). 0 cancels at once. The
+    /// service's `TimeoutStopSec` leaves room for this and the cancel (`stop_cancel_ms` in
+    /// loop/job.zig).
     stop_grace_secs: u32 = 600,
     /// Seconds with no job in any of the process's runners after which the runner stops as on a
     /// stop signal and exits with `loop.Exit.idle` (`RUNNER_IDLE_EXIT`, `loop/idle.zig`), so that
-    /// the machine it runs on can be powered off until there is work again (docs/OPERATIONS.md,
+    /// the machine it runs on can be powered off until there is work again (docs/running.md,
     /// "Machines that run only when there is work"). 0, the default, never.
     idle_exit_secs: u32 = 0,
     /// Dev: run a saved acquirejob response through the executor without contacting GitHub.
@@ -522,12 +523,12 @@ pub const Config = struct {
             error.ProdTrustsNoRef => "RUNNER_LABELS includes prod, but RUNNER_TRUSTED_REFS is " ++
                 "not set, so this runner would fail every job. Set it to the refs prod may run " ++
                 "(RUNNER_TRUSTED_REFS=refs/heads/main,refs/tags/v*), or to * to trust every ref " ++
-                "(docs/OPERATIONS.md, \"Environments\").",
+                "(docs/running.md, \"Choose what it trusts\").",
             error.DaggerRemoved => "The Dagger backend is gone: zig-runner runs every job's steps " ++
                 "natively, with no engine. Remove RUNNER_BACKEND, RUNNER_ENGINE and " ++
                 "RUNNER_DAGGER_NESTING (or --backend, --engine, --dagger-nesting) from this " ++
                 "runner's settings, and give it what the native backend needs " ++
-                "(docs/native-backend.md). Jobs native cannot run fail in Set up job, saying why.",
+                "(docs/running.md, \"Check the machine\"). Jobs native cannot run fail in Set up job, saying why.",
             error.InvalidNativeRootfs => "RUNNER_NATIVE_ROOTFS is a directory's absolute path: " ++
                 "overlay takes it as a layer from the job's directory.",
             error.InvalidNativePortAddresses => "RUNNER_NATIVE_PORT_ADDRESSES is a list of IPv4 " ++
@@ -572,7 +573,7 @@ pub const Config = struct {
             error.InvalidCheck => "--check takes no value, or =pull to pull the default image " ++
                 "and run a step in it too.",
             error.UnknownUnsafe => "--accept-unsafe takes the names of --check's unsafe findings, " ++
-                "separated by commas: " ++ unsafe_names ++ " (docs/OPERATIONS.md, \"Checking a machine\").",
+                "separated by commas: " ++ unsafe_names ++ " (docs/running.md, \"Check the machine\").",
             error.AcceptUnsafeWithoutCheck => "--accept-unsafe only goes with --check: the runner " ++
                 "itself refuses nothing it names.",
             error.InvalidMetricsListen => "RUNNER_METRICS_LISTEN is an IP address of this machine " ++
@@ -586,7 +587,7 @@ pub const Config = struct {
             error.InvalidGiteaScope => "RUNNER_GITEA_SCOPE is for RUNNER_PLATFORM=gitea or forgejo, and " ++
                 "names where the runner registers itself: repo:<owner>/<name>, org:<name>, user or admin.",
             error.MissingForgejoPeekToken => "RUNNER_FORGEJO_JOB_PICK needs RUNNER_FORGEJO_PEEK_TOKEN, " ++
-                "a Forgejo access token that may read that scope's runners and jobs (docs/GITEA.md).",
+                "a Forgejo access token that may read that scope's runners and jobs (docs/gitea.md, \"Choose jobs by memory\").",
             error.InvalidClusterPeers => "RUNNER_CLUSTER_PEERS goes with RUNNER_FORGEJO_JOB_PICK, and " ++
                 "names the machines picking from the instance, separated by commas, each name:mb or name " ++
                 "(1 to 64 letters, digits, '.', '_' or '-'; each once), this one among them as " ++

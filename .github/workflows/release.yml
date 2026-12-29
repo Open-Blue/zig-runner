@@ -115,7 +115,7 @@ jobs:
           zon=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",$/\1/p' runner/build.zig.zon)
           echo "release-gate: build.zig.zon says $zon"
           if [ "v$zon" != "$TAG" ]; then
-            echo "::error::$TAG, but runner/build.zig.zon says $zon: set .version in the release pull request (docs/CI.md, \"Releasing\")"
+            echo "::error::$TAG, but runner/build.zig.zon says $zon: set .version in the release pull request (CONTRIBUTING.md, \"Release\")"
             exit 1
           fi
 

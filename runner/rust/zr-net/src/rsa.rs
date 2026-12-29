@@ -1,6 +1,6 @@
 //! RS256 (RSASSA-PKCS1-v1_5 with SHA-256) signing with ring, for the runner's JWTs: the JIT runner's
-//! client assertion and a GitHub App's JWT (docs/rust-net.md, "RS256"). The key comes as its parts,
-//! as `.credentials_rsaparams` and a PEM's RSAPrivateKey both hold them; Zig reads those formats.
+//! client assertion and a GitHub App's JWT. The key comes as its parts, as `.credentials_rsaparams`
+//! and a PEM's RSAPrivateKey both hold them; Zig reads those formats.
 use ring::rand::SystemRandom;
 use ring::rsa::{KeyPair, KeyPairComponents, PublicKeyComponents};
 use ring::signature::RSA_PKCS1_SHA256;

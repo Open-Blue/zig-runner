@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2021"
 license = "MIT"
 publish = false
-description = "The runner's network stack (HTTP, WebSocket, TLS for Postgres) behind a small C ABI; see docs/rust-net.md"
+description = "The runner's network stack (HTTP, WebSocket, TLS) behind a small C ABI"
 
 [lib]
 crate-type = ["staticlib", "rlib"]

@@ -62,11 +62,11 @@ const provision_packages = [_][]const u8{
     // The headers and libraries that native addons and builds most often link, as GitHub's image
     // has them: libpq (`pg_config`, node-postgres's `pg-native`), zlib (`libz.a`, GraalVM's
     // native-image), OpenSSL, libffi, libyaml and SQLite (Ruby's, Python's and Node's native
-    // gems and modules). Sizes in docs/native-backend.md, "The default image's tools".
+    // gems and modules).
                  "libpq-dev",         "zlib1g-dev",
     "libssl-dev",     "libffi-dev",  "libyaml-dev",     "libsqlite3-dev",
     // A display for browser tests (`xvfb-run`, which needs xauth), PowerShell's ICU, and what
-    // MariaDB's client links. GitHub's image has each. Sizes in docs/native-backend.md too.
+    // MariaDB's client links. GitHub's image has each.
        "xvfb",
     "xauth",          "libncurses6",
     // What a browser that a job downloads links (Cypress's Electron, Playwright's and Puppeteer's
@@ -1070,7 +1070,7 @@ test "a job shares the repository's volumes only when the code it runs is the re
 
 // The Zig cache seed (`Options.zig_seeds`): the global cache `zig build --help` leaves on a trivial
 // `build.zig`, so no Zig job compiles the build runner (Zig 0.17's "maker") itself: 104 s on one
-// core and about 1 GB; a cold `zig build test` of zig-runner went from 146 s to 49 s (README.md).
+// core and about 1 GB; a cold `zig build test` of zig-runner went from 146 s to 49 s.
 // Zig trusts what it finds in `o/` without checking it, so the seed comes from trusted inputs only:
 // the Zig tarball, checked against the pinned sha256 inside the exec, and a `build.zig` the runner
 // writes. Nothing a job produced or can write goes in, which is why one seed may go to every

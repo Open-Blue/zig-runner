@@ -1,4 +1,4 @@
-# `zig_cc_env TRIPLE` points cargo's C compiler, linker and archiver at the pinned Zig (docs/rust-net.md).
+# `zig_cc_env TRIPLE` points cargo's C compiler, linker and archiver at the pinned Zig.
 zig_glibc=2.28
 zig_cc_env() {
 	local triple=$1 here host host_upper upper

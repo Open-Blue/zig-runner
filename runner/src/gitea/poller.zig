@@ -561,8 +561,8 @@ fn connect(c: loop.Runner) !Connected {
     const itself = cfg.gitea_registration_token.len == 0 and cfg.gitea_api_token.len > 0 and cfg.gitea_scope.len > 0;
     if (cfg.gitea_registration_token.len == 0 and !itself) {
         try logfmt.line(c.err, .err, "config", "what=no_registration path={f}/{f} missing=RUNNER_GITEA_REGISTRATION_TOKEN detail={f}", .{
-            logfmt.q(dir),                                                                                                   logfmt.q(file),
-            logfmt.q("or RUNNER_GITEA_API_TOKEN and RUNNER_GITEA_SCOPE, for the runner to register itself (docs/GITEA.md)"),
+            logfmt.q(dir),                                                                                                                  logfmt.q(file),
+            logfmt.q("or RUNNER_GITEA_API_TOKEN and RUNNER_GITEA_SCOPE, for the runner to register itself (docs/gitea.md, \"Set it up\")"),
         });
         return .{ .exit = .config };
     }

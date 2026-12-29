@@ -1,4 +1,4 @@
-//! The network library (`rust/zr-net`, docs/rust-net.md) behind its C ABI. R1: the version and the
+//! The network library (`rust/zr-net`) behind its C ABI. R1: the version and the
 //! runtime's lifetime; the HTTP, WebSocket and TLS calls arrive with R2 to R6. And RS256 signing
 //! with ring (`rs256Sign`), for the runner's JWTs.
 const std = @import("std");

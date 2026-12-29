@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The end-to-end suite: real workflows from GitHub through the real runner (docs/CI.md, "End to end").
+# The end-to-end suite: real workflows from GitHub through the real runner (CONTRIBUTING.md, "How CI is organised").
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 

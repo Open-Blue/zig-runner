@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The QA ring's verdict on a commit of main (docs/CI.md, "The QA ring").
+# The QA ring's verdict on a commit of main.
 set -euo pipefail
 
 api_url=${GITHUB_API_URL:-https://api.github.com}

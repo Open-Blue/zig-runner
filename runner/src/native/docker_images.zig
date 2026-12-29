@@ -1,6 +1,5 @@
-//! The images a job's Docker API knows (`docker_api.zig`, stage 1b of docs/docker-api.md): what
-//! `docker build -t` made, under the names `docker tag` gave them, for `docker image inspect`,
-//! `docker images` and `docker rmi`.
+//! The images a job's Docker API knows (`docker_api.zig`): what `docker build -t` made, under the
+//! names `docker tag` gave them, for `docker image inspect`, `docker images` and `docker rmi`.
 //!
 //! What Docker keeps in its daemon for every user of the host, a job keeps here for itself:
 //!
@@ -10,7 +9,7 @@
 //! - **A tag** is a name pointing at one image. Many tags may point at one image; an image with no
 //!   tag stays until it is removed by ID, as Docker's dangling images do.
 //! - **The ID** is the runner's own (`sha256:` and 64 hex digits), not Docker's: what the builder
-//!   says the image is. A push gives the image its real OCI digests (stage 3, `oci/push.zig`).
+//!   says the image is. A push gives the image its real OCI digests (`oci/push.zig`).
 //!
 //! Nothing here is shared between jobs or trust scopes, and it all goes with the job's API.
 //!
@@ -70,7 +69,7 @@ pub const Image = struct {
     created_ms: i64,
     config: Config,
     /// Its layers in the native store, top first, the base's rootfs last: what a container of it is
-    /// made of (stage 2).
+    /// made of.
     lowers: []const []const u8,
     /// The registry reference its base image came from (a build's `FROM`, a pull's own name), or
     /// "" when unknown (`FROM scratch`): a push mounts the base's blobs from there

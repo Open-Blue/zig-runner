@@ -31,5 +31,5 @@ for release in noble:2404 resolute:2604; do
 		fi
 	done
 done
-((differ == 0)) || echo "Bump them in runner/src/steps/set_up.zig, with their digests, and publish the image again (docs/native-backend.md)"
+((differ == 0)) || echo "Bump them in runner/src/steps/set_up.zig, with their digests, and publish the image again"
 exit "$differ"
