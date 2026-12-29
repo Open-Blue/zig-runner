@@ -4,7 +4,6 @@ const builtin = @import("builtin");
 const zig_release = @import("zig_release.zig");
 const metrics = @import("metrics.zig");
 const logfmt = @import("logfmt.zig");
-const pg = @import("pg.zig");
 const admission = @import("admission.zig");
 const pick = @import("gitea/pick.zig");
 const trust = @import("trust.zig");
@@ -147,14 +146,10 @@ pub const Config = struct {
     /// listener for the process is told of each job before any runner has it, and the memory gate
     /// decides on that job before it is acquired (`loop.Listener`). Empty: the classic path.
     scale_set: []const u8 = "",
-    /// Absent means "log to stdout only" (StdoutSink).
-    database_url: ?[]const u8 = null,
     /// Base image for jobs, used as is. Empty: the Ubuntu release that the runner's labels, or the
     /// job's, name (`loop/job_image.zig`), with GitHub's most used tools installed; the bare name
     /// of one (`ubuntu:24.04`) gives every job that one.
     image: []const u8 = "",
-    log_flush_lines: u32 = 200,
-    log_flush_ms: u32 = 500,
     /// What runs JavaScript actions (`runs.using: node*`). Bun by default; Node for exact Node
     /// behaviour.
     js_runtime: JsRuntime = .bun,
@@ -252,7 +247,7 @@ pub const Config = struct {
     /// (`RUNNER_NATIVE_PORT_IDLE_TIMEOUT`, `native/forward.zig`); 0 never closes one for that.
     native_port_idle_timeout: u64 = 300,
     /// The ports of the runner's own endpoints, which no job publishes (`publish.reservedPorts`),
-    /// as `main.zig` found them: its database's, and a `tcp://` Docker host's.
+    /// as `main.zig` found them: a `tcp://` Docker host's.
     native_reserved_ports: ?[]const u16 = null,
     /// The host directories a native job container's `volumes:` may bind, colon- or
     /// comma-separated (`RUNNER_NATIVE_HOST_PATHS`, `native/host_paths.zig`); empty, the default,
@@ -420,9 +415,6 @@ pub const Config = struct {
     /// the machine it runs on can be powered off until there is work again (docs/OPERATIONS.md,
     /// "Machines that run only when there is work"). 0, the default, never.
     idle_exit_secs: u32 = 0,
-    /// Connect to the configured database, report what is there, and exit (no GitHub credentials
-    /// needed).
-    db_check: bool = false,
     /// Dev: run a saved acquirejob response through the executor without contacting GitHub.
     exec_job: ?[]const u8 = null,
     /// `--check`: check this machine for native jobs and exit (`check.zig`), with no credentials
@@ -438,7 +430,7 @@ pub const Config = struct {
     env_file: ?[]const u8 = null,
 
     /// The flags that take no value (`modeFlag`), for the scan for `--env-file` before loading.
-    pub const value_less_flags = [_][]const u8{ "--db-check", "--dry-run", "--once", "--check" };
+    pub const value_less_flags = [_][]const u8{ "--dry-run", "--once", "--check" };
 
     /// What `--check` finds that leaves the host or the jobs less protected or less bounded than
     /// the safe default (`check.zig`): each fails the check unless `--accept-unsafe` names it.
@@ -571,7 +563,7 @@ pub const Config = struct {
             error.InvalidScope => "GH_SCOPE is owner/repo for a repository, or org:NAME for an " ++
                 "organization (a bare name is neither).",
             error.UnknownFlag, error.MissingFlagValue => "A flag is --name=value or --name " ++
-                "value; the ones with no value are --version, --dry-run, --once, --db-check and " ++
+                "value; the ones with no value are --version, --dry-run, --once and " ++
                 "--check (or --check=pull). --env-file=PATH reads settings from an env file, and " ++
                 "--accept-unsafe=NAME accepts an unsafe finding of --check. " ++
                 "There is no --help: the settings are environment variables, each described in " ++
@@ -603,8 +595,8 @@ pub const Config = struct {
                 "(http://<address>:<port>, its SCALE_LISTEN) and goes with RUNNER_CLUSTER_KEY_FILE, the " ++
                 "file of this machine's key there, and with the memory gate (RUNNER_ADMISSION), " ++
                 "which knows what there is room for.",
-            error.CheckWithOtherMode => "--check is a mode of its own: drop --dry-run, " ++
-                "--exec-job and --db-check.",
+            error.CheckWithOtherMode => "--check is a mode of its own: drop --dry-run " ++
+                "and --exec-job.",
             error.MissingGiteaUrl => "RUNNER_PLATFORM=gitea or forgejo needs RUNNER_GITEA_URL, the " ++
                 "instance's address (https://gitea.example.com).",
             error.InvalidGiteaUrl => "RUNNER_GITEA_URL is the instance's address, http:// or " ++
@@ -658,7 +650,7 @@ pub const Config = struct {
         try native_net.Prefix.checkList(c.native_egress_allow);
         if (!native_publish.validAddresses(c.native_port_addresses)) return error.InvalidNativePortAddresses;
         if (native_publish.parseRange(c.native_port_range) == null) return error.InvalidNativePortRange;
-        if (c.check and (c.dry_run or c.exec_job != null or c.db_check)) return error.CheckWithOtherMode;
+        if (c.check and (c.dry_run or c.exec_job != null)) return error.CheckWithOtherMode;
         if (!c.check and c.accept_unsafe.count() > 0) return error.AcceptUnsafeWithoutCheck;
         if (c.native_subid_base < NativeBackend.min_subid_base) return error.InvalidNativeSubidBase;
         // A window is a pause in every job's end, while it waits for jobs that may not come: a day's
@@ -707,7 +699,7 @@ pub const Config = struct {
             c.scope = .{ .org = "gitea" };
             return c;
         }
-        if (c.exec_job != null or c.db_check) {
+        if (c.exec_job != null) {
             // Offline mode: no GitHub credentials needed.
             c.gh_token = creds.token orelse "";
             c.scope = .{ .org = "offline" };
@@ -789,11 +781,11 @@ pub const Config = struct {
         if (environ.get("RUNNER_GROUP_ID")) |v| c.runner_group_id = try num(u64, v);
         if (environ.get("RUNNER_NAME_PREFIX")) |v| c.name_prefix = v;
         if (environ.get("RUNNER_SCALE_SET")) |v| c.scale_set = v;
-        if (environ.get("DATABASE_URL")) |v| c.database_url = v;
+        if (environ.get("DATABASE_URL") != null) databaseIgnored("DATABASE_URL");
         if (environ.get("DAGGER_CMD")) |v| daggerIgnored("DAGGER_CMD", v);
         if (environ.get("RUNNER_IMAGE")) |v| c.image = v;
-        if (environ.get("LOG_FLUSH_LINES")) |v| c.log_flush_lines = try num(u32, v);
-        if (environ.get("LOG_FLUSH_MS")) |v| c.log_flush_ms = try num(u32, v);
+        if (environ.get("LOG_FLUSH_LINES") != null) databaseIgnored("LOG_FLUSH_LINES");
+        if (environ.get("LOG_FLUSH_MS") != null) databaseIgnored("LOG_FLUSH_MS");
         if (environ.get("RUNNER_JS_RUNTIME")) |v| c.js_runtime = try jsRuntime(v);
         if (environ.get("RUNNER_ENGINE")) |v| try daggerSetting("RUNNER_ENGINE", v, "none");
         if (environ.get("RUNNER_ENGINE_CONTAINER")) |v| daggerIgnored("RUNNER_ENGINE_CONTAINER", v);
@@ -906,8 +898,7 @@ pub const Config = struct {
 
     /// The flags that take no value and choose what the process does. True when `arg` was one.
     fn modeFlag(c: *Config, arg: []const u8) bool {
-        if (std.mem.eql(u8, arg, "--db-check")) c.db_check = true //
-        else if (std.mem.eql(u8, arg, "--dry-run")) c.dry_run = true //
+        if (std.mem.eql(u8, arg, "--dry-run")) c.dry_run = true //
         else if (std.mem.eql(u8, arg, "--once")) c.once = true //
         else if (std.mem.eql(u8, arg, "--check")) c.check = true //
         else return false;
@@ -956,11 +947,11 @@ pub const Config = struct {
         else if (eq(key, "group-id")) c.runner_group_id = try num(u64, val) //
         else if (eq(key, "name-prefix")) c.name_prefix = val //
         else if (eq(key, "scale-set")) c.scale_set = val //
-        else if (eq(key, "database-url")) c.database_url = val //
+        else if (eq(key, "database-url")) databaseIgnored("--database-url") //
         else if (eq(key, "dagger-cmd")) daggerIgnored("--dagger-cmd", val) //
         else if (eq(key, "image")) c.image = val //
-        else if (eq(key, "log-flush-lines")) c.log_flush_lines = try num(u32, val) //
-        else if (eq(key, "log-flush-ms")) c.log_flush_ms = try num(u32, val) //
+        else if (eq(key, "log-flush-lines")) databaseIgnored("--log-flush-lines") //
+        else if (eq(key, "log-flush-ms")) databaseIgnored("--log-flush-ms") //
         else if (eq(key, "js-runtime")) c.js_runtime = try jsRuntime(val) //
         else if (eq(key, "engine")) try daggerSetting("--engine", val, "none") //
         else if (eq(key, "engine-container")) daggerIgnored("--engine-container", val) //
@@ -1051,28 +1042,13 @@ pub const Config = struct {
         else return error.UnknownFlag;
     }
 
-    /// Where logs and run state go: `DATABASE_URL` / `--database-url`, else the standard PG*
-    /// variables. Null means the runner logs to stdout only (StdoutSink).
-    pub fn pgConfig(
-        c: *const Config,
-        arena: std.mem.Allocator,
-        environ: *const std.process.Environ.Map,
-    ) pg.ParseError!?pg.Config {
-        if (c.database_url) |u| return try pg.parseUrl(arena, u);
-        return pg.fromEnv(environ);
-    }
-
     /// How many `secrets` there can be.
-    pub const secrets_max = 6;
+    pub const secrets_max = 5;
 
     /// Secrets that must never appear in output (SPEC §9).
     pub fn secrets(c: *const Config, buf: *[secrets_max][]const u8) []const []const u8 {
         buf[0] = c.gh_token;
         var n: usize = 1;
-        if (c.database_url) |u| {
-            buf[n] = u;
-            n += 1;
-        }
         if (c.gitea_registration_token.len > 0) {
             buf[n] = c.gitea_registration_token;
             n += 1;
@@ -1179,6 +1155,14 @@ pub const Config = struct {
             logfmt.q(name),
             logfmt.q(val),
             logfmt.q("how every runner runs now that the Dagger backend is gone; the setting can be removed"),
+        });
+    }
+
+    fn databaseIgnored(name: []const u8) void {
+        // Without the value: it can hold a password.
+        logfmt.warn("config", "setting={f} ignored=true detail={f}", .{
+            logfmt.q(name),
+            logfmt.q("the Postgres mode is gone: jobs' logs go to the journal; it can be removed"),
         });
     }
 
@@ -1342,11 +1326,11 @@ test "load: env then flag override" {
     defer env.deinit();
     try env.put("GH_TOKEN", "t");
     try env.put("GH_SCOPE", "o/r");
-    try env.put("LOG_FLUSH_MS", "10");
-    const args = [_][:0]const u8{ "runner", "--labels=a,b", "--log-flush-ms", "20", "--dry-run" };
+    try env.put("RUNNER_STOP_GRACE_SECS", "10");
+    const args = [_][:0]const u8{ "runner", "--labels=a,b", "--stop-grace-secs", "20", "--dry-run" };
     const c = try Config.load(&env, &args);
     try std.testing.expectEqualStrings("a,b", c.labels);
-    try std.testing.expectEqual(@as(u32, 20), c.log_flush_ms);
+    try std.testing.expectEqual(@as(u32, 20), c.stop_grace_secs);
     try std.testing.expect(c.dry_run);
 }
 
@@ -1412,11 +1396,14 @@ test "--runners and RUNNER_COUNT" {
     try std.testing.expect((try Config.load(&env, &.{ "runner", "--once" })).once);
 }
 
-test "--db-check needs no GitHub credentials" {
+test "a setting of the Postgres mode, which is gone, does not stop the runner" {
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
-    const c = try Config.load(&env, &.{ "runner", "--db-check" });
-    try std.testing.expect(c.db_check);
+    try env.put("GH_TOKEN", "t");
+    try env.put("GH_SCOPE", "o/r");
+    try env.put("DATABASE_URL", "postgres://u:p@h/db");
+    try env.put("LOG_FLUSH_MS", "not a number");
+    _ = try Config.load(&env, &.{ "runner", "--database-url=postgres://u:p@h/db" });
 }
 
 test "--check needs no credentials, and still stops on a bad setting" {
@@ -1453,7 +1440,7 @@ test "--check needs no credentials, and still stops on a bad setting" {
     try std.testing.expect(std.mem.indexOf(u8, Config.explain(error.UnknownUnsafe).?, "rootless, forward-policy, iptables-legacy, cgroups, disk-uncapped") != null);
     try std.testing.expectError(error.AcceptUnsafeWithoutCheck, Config.load(&env, &.{ "runner", "--dry-run", "--accept-unsafe=rootless" }));
     // It is a mode of its own.
-    for ([_][:0]const u8{ "--dry-run", "--db-check", "--exec-job=job.json" }) |other|
+    for ([_][:0]const u8{ "--dry-run", "--exec-job=job.json" }) |other|
         try std.testing.expectError(error.CheckWithOtherMode, Config.load(&env, &.{ "runner", "--check", other }));
     // Gitea and Forgejo runners have no token to check either, and their settings are checked.
     try env.put("RUNNER_PLATFORM", "forgejo");
@@ -2191,7 +2178,6 @@ test "RUNNER_GITEA_API_TOKEN, which zig-runner token makes registration tokens w
     try env.put("RUNNER_GITEA_REGISTRATION_TOKEN", "reg-secret");
     try env.put("RUNNER_FORGEJO_PEEK_TOKEN", "peek-secret");
     try env.put("RUNNER_GITEA_API_TOKEN", "api-secret");
-    try env.put("DATABASE_URL", "postgres://u:p@h/db");
     // GitHub's, read whatever the platform: one more secret the buffer must hold.
     try env.put("RUNNER_GITHUB_REGISTRATION_TOKEN", "areg-secret");
     const c = try Config.load(&env, &.{"runner"});

@@ -1,7 +1,7 @@
 //! The trusted roots, loaded once and shared by every connection: the system's (the bundle
 //! `SSL_CERT_FILE` names, or `SSL_CERT_DIR`, or the usual system paths), kept for an hour and then
 //! read again, so a bundle that was updated reaches a runner that has run for weeks. A PEM given
-//! by the caller (`sslrootcert`) replaces them, as libpq's does.
+//! by the caller replaces them.
 use rustls::pki_types::{pem::PemObject, CertificateDer};
 use rustls::RootCertStore;
 use std::sync::{Arc, Mutex};

@@ -31,8 +31,6 @@ pub const Live = struct {
     /// GitHub's id for each log step: 0 "Set up job", 1..n the job's steps (their own ids), then
     /// the runner's own steps. `completejob` uses the same ids.
     ids: []const []const u8,
-    /// Forwarded the job's step events (the database's run state).
-    next: ?job_steps.Observer = null,
 
     mu: std.Io.Mutex = .init,
     /// Lines logged but not sent, per log step (guarded by `mu`).
@@ -236,7 +234,6 @@ pub const Live = struct {
     fn stepStarted(ptr: *anyopaque, number: u32, name: []const u8, started_ms: i64) void {
         const l: *Live = @ptrCast(@alignCast(ptr));
         l.begin(number, name, started_ms);
-        if (l.next) |o| o.startedFn(o.ptr, number, name, started_ms);
     }
 
     fn stepFinished(ptr: *anyopaque, number: u32, res: job_steps.StepResult) void {
@@ -252,7 +249,6 @@ pub const Live = struct {
             res.started_ms,
             if (res.completed_ms > 0) res.completed_ms else now,
         );
-        if (l.next) |o| o.finishedFn(o.ptr, number, res);
     }
 
     fn extraStarted(

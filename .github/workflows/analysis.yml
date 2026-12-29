@@ -33,9 +33,9 @@ name: analysis
 #                  allocation-failure, bit-flip and long-chain tests that ci and pull requests
 #                  run sampled, in full (nightly, not on pull requests).
 #   Stress         the concurrency-sensitive tests (.github/scripts/zig-race-tests.sh: cancels,
-#                  deadlines, the memory gate, the native store's locks, the database, the
+#                  deadlines, the memory gate, the native store's locks, the
 #                  broker's long-poll, log uploads) 100 times over under CPU and memory load
-#                  (.github/scripts/zig-stress.sh), with the database, as four jobs of 25 rounds,
+#                  (.github/scripts/zig-stress.sh), as four jobs of 25 rounds,
 #                  on x86_64 and on arm64 (weakly ordered memory); the first failing round fails
 #                  its job, its output an artifact (stress-output-ARCH-K).
 #   Store stress   the native layer store under load (runner/src/testing/store_stress.zig): eight
@@ -195,9 +195,6 @@ jobs:
               # zlib-ng's inflater against std's.
               zlib-ng = 500K
               minisign = 1M
-              # What a TLS server sends the network library's rustls (the database's TLS, docs/rust-net.md):
-              # the runs set below are a first guess, to be set from the first run's timing as zstd's was.
-              TLS records = 300K
               # The same answers read as a stream (the queue between the connection and the reader), and
               # an upload written into a server that may answer before it is sent and close.
               HTTP streams = 100K
@@ -249,7 +246,7 @@ jobs:
           if-no-files-found: ignore
 
   # The network library's libFuzzer targets (runner/rust/zr-net/fuzz): the same code Zig's
-  # "HTTP responses" and "TLS records" targets reach, from Rust, under libFuzzer and
+  # "HTTP responses" target reaches, from Rust, under libFuzzer and
   # AddressSanitizer (nightly Rust). A pull request only builds them (the build is what a change
   # to the library can break); the night runs each for a minute on top of the corpus it kept.
   zr-net-fuzz:
@@ -613,23 +610,10 @@ jobs:
         arch: ${{ fromJSON(github.event_name == 'pull_request' && '["x86_64"]' || '["x86_64", "arm64"]') }}
     permissions:
       contents: read # to check out the code
-    # The database's tests run too (ci.yml's Database tests job, whose database this is), and fail
-    # without it rather than skip.
-    env:
-      PGHOST: 127.0.0.1
-      PGPORT: "5432"
-      PGUSER: postgres
-      PGPASSWORD: ci-only
-      PGDATABASE: tsdb
-      PGSSLMODE: disable
-      ZIG_TEST_REQUIRE_DB: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Start the database
-        run: .github/scripts/ci-database.sh start
 
       - name: Install Zig
         run: .github/scripts/install-zig.sh
@@ -640,9 +624,6 @@ jobs:
         run: |
           sudo .github/scripts/apt-pinned.sh --no-install-recommends stress-ng=0.20.01-1
           stress-ng --version
-
-      - name: Wait for the database
-        run: .github/scripts/ci-database.sh wait
 
       - name: Tests under load
         env:

@@ -102,8 +102,7 @@ pub fn build(b: *std.Build) void {
         run_shards.addArtifactArg(tests);
         break :run run_shards;
     } else b.addRunArtifact(tests);
-    // Which tests run depends on the environment (PG*, ZIG_TEST_PG_URL, ZIG_TEST_REQUIRE_DB), which
-    // the cache does not see: a run without a database would otherwise be replayed as the run with.
+    // Which tests run depends on the environment (ZIG_TEST_*), which the cache does not see.
     run_tests.has_side_effects = true;
     // The native backend's tests run steps in sandboxes, which the runner binary makes
     // (`native/sandbox.zig`, `zig-runner native-step`): they are told where it is installed.

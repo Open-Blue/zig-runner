@@ -9,7 +9,6 @@ const auth = @import("github/auth.zig");
 const broker = @import("github/broker.zig");
 const registration = @import("github/registration.zig");
 const job_steps = @import("steps.zig");
-const db = @import("db.zig");
 const sink = @import("sink.zig");
 const admission = @import("admission.zig");
 const metrics = @import("metrics.zig");
@@ -43,7 +42,7 @@ const Allocator = std.mem.Allocator;
 /// `idle` is a pool that had no job for `RUNNER_IDLE_EXIT` and stopped (`loop/idle.zig`): its own
 /// code, so that a unit can power the machine off after it and after nothing else
 /// (deploy/zig-runner-idle-poweroff.conf).
-pub const Exit = enum(u8) { done = 0, config = 1, github = 2, db = 3, native = 4, internal = 5, idle = 6 };
+pub const Exit = enum(u8) { done = 0, config = 1, github = 2, native = 4, internal = 5, idle = 6 };
 
 /// The pool decided to stop for want of jobs (`RUNNER_IDLE_EXIT`, `watchIdle`): a stop as a signal's,
 /// but the process then exits with `Exit.idle`, unless a signal came too.
@@ -92,8 +91,6 @@ pub const Runner = struct {
     secrets: []const []const u8,
     /// The runner's registration name; `serve` gives each cycle a new one.
     name: []const u8,
-    /// Where run state is written (SPEC §5.2); null when the runner has no database.
-    store: ?*db.Store = null,
     /// Where `serve` keeps the previous cycle's ending, running in the background (`endCycle`);
     /// null ends a cycle in place, as tests and one-off commands do.
     ending: ?*?std.Io.Future(void) = null,
@@ -143,7 +140,7 @@ pub const Cycle = union(enum) {
 
 /// Runs `n` runners in this process as concurrent tasks (`std.Io.Group`), each serving jobs one
 /// after another (`serve`) with its own registrations and memory per job.
-/// They share the configuration, the log sinks and the database connection (all safe to share).
+/// They share the configuration, and the log sinks (all safe to share).
 /// Returns once every runner has stopped: the most severe exit code among them.
 pub fn pool(c: Runner, n: u32) !Exit {
     if (c.cfg.scale_set.len == 0) return poolWith(c, n, {});

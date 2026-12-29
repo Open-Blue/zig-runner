@@ -185,7 +185,6 @@ the job in "Set up job", saying which.
 - `runner/`: the source, `build.zig`, and the `Dockerfile` for the runner image
 - `deploy/`: the systemd units (the runner, its idle power-off drop-in, the scaler), the Compose
   file, example env files, the AppArmor profile
-- `db/migrations/`: the schema for the optional Postgres mode (run state and logs)
 - `proofs/`: SPIN models of the native store
 
 ## Origin
@@ -197,7 +196,7 @@ schema by [@rafayet-git](https://github.com/rafayet-git), and the design documen
 deployment guide, measurements and Agda proofs. Releases v0.1.0 and v0.2.0 were made there. This
 repository carries the runner's history, and only what it needs to build, run and deploy.
 
-Comments in `runner/src`, `db` and `proofs` cite three documents from that work ("SPEC §3",
+Comments in `runner/src` and `proofs` cite three documents from that work ("SPEC §3",
 "DESIGN §6", "STUDY.md §3.6"). They are at the commit the runner was split from, so the section
 numbers match:
 [SPEC.md](https://github.com/Lementknight/zig-actions-runner/blob/7641a69/docs/SPEC.md)

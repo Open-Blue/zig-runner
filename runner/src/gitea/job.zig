@@ -16,7 +16,7 @@
 //! Where the task has no counterpart in `job.Job`:
 //!   - `plan_id` and `job_id` are the task's id, as text. The instance has no plan, and the task id
 //!     is the one name for this job on both sides, which logs and `UpdateTask` use.
-//!   - `check_run_id` is the task id too (0 if it does not fit), the database's key for the job.
+//!   - `check_run_id` is the task id too (0 if it does not fit).
 //!   - `job_token` is the context's `forgejo_runtime_token`, else its `gitea_runtime_token` (what every action step gets as
 //!     `ACTIONS_RUNTIME_TOKEN`; Gitea also accepts it as an API bearer, docs/GITEA.md), else, as
 //!     act_runner does for an instance that sends none, the job's token (`runtimeTokenOf`), or

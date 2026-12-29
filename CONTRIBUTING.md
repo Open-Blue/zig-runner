@@ -74,7 +74,6 @@ Tests that need something extra skip without it and say why:
 
   The script runs the tests under `sudo` itself. On a 4-vCPU, 5.9 GB VM the two parts took 15
   minutes together ([docs/OPERATIONS.md](docs/OPERATIONS.md), "A fresh install").
-- **Database tests** run when `PG*` or `ZIG_TEST_PG_URL` point at a Postgres.
 
 ## Git hooks
 

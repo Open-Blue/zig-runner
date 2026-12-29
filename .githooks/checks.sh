@@ -24,8 +24,8 @@
 #
 # A hook whose checks must not run at the same time says so: `hook_piped HOOK`.
 
-# The runner's code, its database schema, and the scripts its tests run by.
-runner_code='^runner/|^db/|^\.github/scripts/(zig-test|zig-modules|zlint)\.sh$|^\.github/scripts/zlint-suppressed\.baseline$'
+# The runner's code, and the scripts its tests run by.
+runner_code='^runner/|^\.github/scripts/(zig-test|zig-modules|zlint)\.sh$|^\.github/scripts/zlint-suppressed\.baseline$'
 shell_code='\.sh$|^\.githooks/'
 
 # ── pre-push: what CI's pull-request checks would say, on exactly the commits being pushed ──

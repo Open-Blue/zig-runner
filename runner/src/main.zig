@@ -19,9 +19,6 @@ const tool_trees = @import("native/tool_trees.zig");
 const native_publish = @import("native/publish.zig");
 const trust = @import("trust.zig");
 const job_mod = @import("job.zig");
-const db = @import("db.zig");
-const pg = @import("pg.zig");
-const redact = @import("redact.zig");
 const sink = @import("sink.zig");
 const net_client = @import("net_client.zig");
 const request_log = @import("github/request_log.zig");
@@ -196,9 +193,6 @@ comptime {
     _ = @import("zig_release.zig");
     _ = @import("token_cmd.zig");
     _ = @import("matcher.zig");
-    _ = @import("pg.zig");
-    _ = @import("db.zig");
-    _ = @import("pgsink.zig");
 }
 
 // Test support and the tests in it, which only the test build compiles (`testing/only.zig`). Not in
@@ -206,7 +200,6 @@ comptime {
 comptime {
     if (builtin.is_test) {
         _ = @import("testing/alloc_failures.zig");
-        _ = @import("testing/dbtest.zig");
         _ = @import("testing/devices.zig");
         _ = @import("testing/dockerfile_oracle.zig");
         _ = @import("testing/fuzz.zig");
@@ -322,14 +315,9 @@ pub fn main(process_init: std.process.Init) !u8 {
         return @backingInt(code);
     }
 
-    // Where logs and run state go: DATABASE_URL / PG* when set, else stdout only.
-    const pg_cfg = cfg.pgConfig(arena, init.environ_map) catch |e| {
-        try logfmt.line(err, .err, "config", "setting=database err={t}", .{e});
-        return @backingInt(Exit.config);
-    };
-    const secrets = try allSecrets(arena, &cfg, pg_cfg);
+    const secrets = try allSecrets(arena, &cfg);
     // The ports a job container must never publish on the host (`native/publish.zig`).
-    cfg.native_reserved_ports = try native_publish.reservedPorts(arena, if (pg_cfg) |p| p.port else null, &.{
+    cfg.native_reserved_ports = try native_publish.reservedPorts(arena, &.{
         cfg.docker_socket,
         init.environ_map.get("DOCKER_HOST") orelse "",
     });
@@ -347,26 +335,10 @@ pub fn main(process_init: std.process.Init) !u8 {
     };
     defer console.close();
 
-    var db_sink: sink.LogSink = undefined;
-    var log: *sink.LogSink = &console;
-    var store: ?db.Store = null;
-    const live = !cfg.dry_run and cfg.exec_job == null and !cfg.db_check and !cfg.check;
-    if (pg_cfg) |dbcfg| if (live and cfg.platform == .github) {
-        try openDatabase(init, dbcfg, &cfg, &console, secrets, err, &db_sink, &store);
-        log = &db_sink;
-    } else if (live) try console.say(
-        "the database is not used for Gitea and Forgejo jobs: their task ids would collide with " ++
-            "GitHub's job ids in a shared store (#520), so their logs go to the console only",
-    );
-    defer if (store != null) {
-        log.close();
-        store.?.close();
-    };
-
+    const log = &console;
     const name = try runnerName(arena, io, cfg.name_prefix);
 
     if (cfg.check) return machineCheck(init, &cfg, &stdout.interface, err);
-    if (cfg.db_check) return dbCheck(init, pg_cfg, secrets, &stdout.interface, err);
     if (cfg.exec_job) |path| return execJobFile(init, &cfg, path, log, err);
     if (cfg.dry_run) return dryRun(arena, log, name, &cfg);
     if (cfg.env_file) |path| try warnReadable(io, err, "--env-file", path);
@@ -402,7 +374,7 @@ pub fn main(process_init: std.process.Init) !u8 {
     var sweep: StaleSweep = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .log = log };
     sweep.start(stale);
     defer sweep.stop();
-    const result = runPool(init, &cfg, log, err, secrets, name, if (store) |*st| st else null);
+    const result = runPool(init, &cfg, log, err, secrets, name);
     // A job's upkeep of the store that its end handed to a thread is let finish: its syncs and the
     // eviction of what a failed one left in doubt without a limit, its collect within one
     // (`collector.drain`). A second signal ends the wait at once. A collect still running then is
@@ -749,7 +721,7 @@ fn resolveZigSeeds(
 }
 
 /// A Gitea or Forgejo pool (`gitea/poller.zig`): none of the GitHub set-up above applies (App,
-/// registrations to settle, stale sweep, database). The native and Zig seed checks (`WarmUp`, run
+/// registrations to settle, stale sweep). The native and Zig seed checks (`WarmUp`, run
 /// by the pool once the instance took the runner's registration), the HTTP client and the end's
 /// wait for the native store's upkeep are the jobs' own, as GitHub's.
 fn giteaMain(
@@ -1002,12 +974,10 @@ fn runPool(
     err: *std.Io.Writer,
     secrets: []const []const u8,
     name: []const u8,
-    store: ?*db.Store,
 ) !u8 {
     // The last job out's tool-cache walks, on threads of their own, end before the process does.
     defer tool_trees.process_idle_walks.stopAll(init.io);
-    var c = runnerOf(init, cfg, log, err, secrets, name);
-    c.store = store;
+    const c = runnerOf(init, cfg, log, err, secrets, name);
     return @backingInt(try loop.pool(c, cfg.runners));
 }
 
@@ -1073,63 +1043,15 @@ fn printProvisionIfAsked(io: std.Io, args: []const [:0]const u8) !bool {
     return false;
 }
 
-/// Everything that must never appear in output: the configuration's secrets, and the database
-/// password when there is one.
+/// Everything that must never appear in output: the configuration's secrets.
 fn allSecrets(
     arena: std.mem.Allocator,
     cfg: *const Config,
-    pg_cfg: ?pg.Config,
 ) ![]const []const u8 {
     var secret_buf: [Config.secrets_max][]const u8 = undefined;
     var list: std.ArrayList([]const u8) = .empty;
     try list.appendSlice(arena, cfg.secrets(&secret_buf));
-    if (pg_cfg) |p| if (p.password.len > 0) try list.append(arena, p.password);
     return list.items;
-}
-
-/// The database, for logs and run state. Dialled once here so a wrong password or a stopped
-/// database is in the journal at startup rather than at the first job — but never fatal. The
-/// database holds logs and run state, both of which the runner is documented to treat as a logging
-/// concern and never as a job failure (SPEC §5.1); refusing to start made an optional subsystem
-/// able to take CI down, and with systemd's restart policy it crash-looped with jobs queued behind
-/// it. The store and the log sink both dial again as work arrives, so this recovers on its own.
-/// `db_sink` and `store` are the caller's, because the caller's `log` points at the sink.
-fn openDatabase(
-    init: std.process.Init,
-    dbcfg: pg.Config,
-    cfg: *const Config,
-    console: *sink.LogSink,
-    secrets: []const []const u8,
-    err: *std.Io.Writer,
-    db_sink: *sink.LogSink,
-    store: *?db.Store,
-) !void {
-    const io = init.io;
-    store.* = db.Store.open(init.gpa, io, dbcfg, null) catch |e| lazy: {
-        var e_buf: [128]u8 = undefined;
-        var e_w: std.Io.Writer = .fixed(&e_buf);
-        redact.write(&e_w, @errorName(e), secrets) catch {};
-        try logfmt.line(err, .warn, "database_unavailable", "err={f} action=console_logging_and_retry", .{logfmt.q(e_w.buffered())});
-        // Flushed here, not left to the `defer`: this is the first message the runner writes
-        // that is followed by the process *continuing*, and without the flush it sat in the
-        // buffer for the life of the pool. A warning nobody can read is the silent failure the
-        // probe exists to prevent (checked on the Pi: the line was missing from the journal).
-        try err.flush();
-        break :lazy .init(init.gpa, io, dbcfg, null);
-    };
-    db_sink.* = .{ .postgres = .{
-        .gpa = init.gpa,
-        .io = io,
-        .cfg = dbcfg,
-        .inner = console,
-        .secrets = secrets,
-        .flush_lines = cfg.log_flush_lines,
-        .flush_ms = cfg.log_flush_ms,
-    } };
-    try db_sink.postgres.startFlusher();
-    // Rows are written in the background from here on: neither a slow database nor one that has
-    // stopped answering holds up a job (`Store.writer`).
-    try store.*.?.startWriter();
 }
 
 /// The registration name: the configured prefix and a random suffix, new for every process.
@@ -1399,76 +1321,6 @@ fn execJobFile(
     if (res.runner_error) |m| try err.print("job error:\n{s}\n", .{m});
     try err.print("job {s}\n", .{if (res.succeeded) "succeeded" else "failed"});
     return @backingInt(if (res.succeeded) Exit.done else Exit.github);
-}
-
-/// `--db-check`: connect with the configured settings and report what is there. Prints no
-/// credentials and no host name (CI logs of public repositories are public).
-fn dbCheck(
-    init: std.process.Init,
-    pg_cfg: ?pg.Config,
-    secrets: []const []const u8,
-    out: *std.Io.Writer,
-    err: *std.Io.Writer,
-) !u8 {
-    const arena = init.arena.allocator();
-    const io = init.io;
-    defer out.flush() catch {};
-
-    const cfg = pg_cfg orelse {
-        try logfmt.line(err, .err, "config", "setting=database detail=\"no database configured: set DATABASE_URL or " ++
-            "PGHOST/PGUSER/PGDATABASE (and PGPASSWORD, PGSSLMODE)\"", .{});
-        return @backingInt(Exit.config);
-    };
-    const c = pg.Client.connect(init.gpa, io, cfg) catch |e| {
-        var e_buf: [128]u8 = undefined;
-        var e_w: std.Io.Writer = .fixed(&e_buf);
-        redact.write(&e_w, @errorName(e), secrets) catch {};
-        try logfmt.line(err, .err, "database_unavailable", "err={f}", .{logfmt.q(e_w.buffered())});
-        return @backingInt(Exit.db);
-    };
-    defer c.close();
-
-    try out.print(
-        "connected (TLS {s}, sslmode={s})\n",
-        .{ if (c.tls != null) "on" else "off", @tagName(cfg.sslmode) },
-    );
-    const version = (try c.query(arena, "select version()"))[0][0] orelse "?";
-    const server = version[0 .. std.mem.indexOf(u8, version, " on ") orelse version.len];
-    try out.print("server: {s}\n", .{server});
-    const ts = try c.query(
-        arena,
-        "select extversion from pg_extension where extname = 'timescaledb'",
-    );
-    try out.print("timescaledb: {s}\n", .{if (ts.len > 0) ts[0][0].? else "not installed"});
-
-    const tables = try c.query(
-        arena,
-        "select string_agg(tablename, ' ' order by tablename) from pg_tables " ++
-            "where schemaname = current_schema() and " ++
-            "tablename in ('runs','jobs','steps','job_logs')",
-    );
-    const listed: ?[]const u8 = if (tables.len > 0) tables[0][0] else null;
-    try out.print(
-        "tables in the default schema: {s}\n",
-        .{listed orelse "none (apply db/migrations/001_init.sql)"},
-    );
-    if (ts.len > 0) {
-        const ht = try c.query(
-            arena,
-            "select count(*) from timescaledb_information.hypertables " ++
-                "where hypertable_schema = current_schema() and hypertable_name = 'job_logs'",
-        );
-        try out.print(
-            "job_logs is a hypertable: {s}\n",
-            .{if (std.mem.eql(u8, ht[0][0].?, "1")) "yes" else "no"},
-        );
-    }
-    const leftovers = try c.query(
-        arena,
-        "select count(*) from information_schema.schemata where schema_name like 'zig\\_it\\_%'",
-    );
-    try out.print("leftover test schemas (zig_it_*): {s}\n", .{leftovers[0][0].?});
-    return @backingInt(Exit.done);
 }
 
 test "a dry run says the scale set it would listen as, or the runner it would register (#231)" {

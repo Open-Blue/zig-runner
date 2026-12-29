@@ -1,8 +1,7 @@
-//! LogSink (SPEC §5.1). The runner must work with `StdoutSink` alone; `PostgresSink` comes with M5.
+//! LogSink (SPEC §5.1). The runner must work with `StdoutSink` alone.
 const std = @import("std");
 const linux = std.os.linux;
 const redact = @import("redact.zig");
-const pgsink = @import("pgsink.zig");
 
 pub const Stream = enum { stdout, stderr };
 
@@ -405,11 +404,9 @@ pub const CollectSink = struct {
         const text = aw.written();
         s.cache = null;
         const seq = s.nextSeq(step_number);
-        // The number goes down with the line, so the database row and the line GitHub shows carry
-        // the same one rather than two counters that happen to agree.
         // The console is a copy: a write cut there (a cancel, a closed pipe) does not lose the line
         // from the job's own log, which is kept below before the console's error is returned.
-        const forwarded = s.inner.appendStep(job_id, step_number, seq, stream, text);
+        const forwarded = s.inner.append(job_id, step_number, stream, text);
         if (s.listener) |l| l.onLine(l.ptr, step_number, seq, text);
         try s.keep(step_number, seq, text);
         return forwarded;
@@ -592,24 +589,6 @@ pub const Kept = struct {
 pub const LogSink = union(enum) {
     stdout: StdoutSink,
     collect: CollectSink,
-    postgres: pgsink.PgSink,
-
-    /// As `append`, with the line's number in its own step where the caller knows it. Only
-    /// `CollectSink` does; everything else logs through `append`.
-    pub fn appendStep(
-        s: *LogSink,
-        job_id: u64,
-        step_number: u32,
-        step_seq: ?u64,
-        stream: Stream,
-        line: []const u8,
-    ) Error!void {
-        return switch (s.*) {
-            .postgres => |*p| p.appendStep(job_id, step_number, step_seq, stream, line),
-            // The console and the collector show a line the same way whatever its number is.
-            else => s.append(job_id, step_number, stream, line),
-        };
-    }
 
     pub fn append(
         s: *LogSink,
@@ -624,12 +603,11 @@ pub const LogSink = union(enum) {
     }
 
     /// A line from the runner itself that belongs to no job (registering, waiting for work): the
-    /// console prints it without a job and step, and no job's log, here or in the database, gets
-    /// it. A message about one job goes through `append` with that job's id, to stay in its log.
+    /// console prints it without a job and step, and no job's log gets it. A message about one job goes through `append` with that job's id, to stay in its log.
     pub fn say(s: *LogSink, line: []const u8) Error!void {
         switch (s.*) {
             .stdout => |*o| try o.say(line),
-            inline .collect, .postgres => |*impl| try impl.inner.say(line),
+            .collect => |*c| try c.inner.say(line),
         }
     }
 
@@ -647,11 +625,6 @@ pub const LogSink = union(enum) {
                 c.secrets = secrets;
                 c.index = null;
             },
-            .postgres => |*p| {
-                p.secrets = secrets;
-                p.index = null;
-                p.inner.setSecrets(secrets);
-            },
             inline else => |*impl| {
                 impl.secrets = secrets;
                 impl.index = null;
@@ -663,11 +636,6 @@ pub const LogSink = union(enum) {
     /// each change to `set`, which can move its list.
     pub fn setSecretSet(s: *LogSink, set: *const redact.Set) void {
         switch (s.*) {
-            .postgres => |*p| {
-                p.secrets = set.all.items;
-                p.index = set;
-                p.inner.setSecretSet(set);
-            },
             inline else => |*impl| {
                 impl.secrets = set.all.items;
                 impl.index = set;

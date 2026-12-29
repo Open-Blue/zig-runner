@@ -71,9 +71,8 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    Pre["checks<br/>native host paths,<br/>secrets, reserved ports"] --> Sink["log sink<br/>console, or Postgres<br/>on GitHub"]
+    Pre["checks<br/>native host paths,<br/>secrets, reserved ports"] --> Sink["log sink<br/>console"]
     Sink --> Mode{"mode"}
-    Mode -->|"--db-check"| DbCheck["dbCheck"]
     Mode -->|"--exec-job"| ExecJob["execJobFile<br/>run a saved job offline"]
     Mode -->|"--dry-run"| Dry["dryRun"]
     Mode -->|"live"| Next(["continues below"])
@@ -104,7 +103,7 @@ per job; systemd and Compose restart on exit 4, and the runner probes again.
 `settleRegistrations` follows a renamed repository and finds stale runners from earlier runs, which
 `StaleSweep` removes later. Gitea's pool ends the same way, through `loop.poolWith`.
 
-Exit codes (`loop.Exit`): 0 done, 1 config, 2 github, 3 db, 4 native, 5 internal, 6 idle. Exit 5
+Exit codes (`loop.Exit`): 0 done, 1 config, 2 github, 4 native, 5 internal, 6 idle. Exit 5
 is a runner stopped by an error of its own (`runner_stopped`), which systemd restarts. A job's
 error never stops the runner: a step's fails the step (`steps.runnerFailed`), any other fails the
 job (`loop/job.zig` `runnerFailedJob`). A first SIGTERM or SIGINT asks every loop to stop
@@ -221,9 +220,8 @@ flowchart LR
 ```mermaid
 flowchart LR
     Room{"native<br/>gate?"} -->|"yes"| Await["awaitRoom<br/>Gate.start: started,<br/>wait or forced"]
-    Room -->|"no"| Rep
-    Await --> Rep["startReporter<br/>Postgres, if any"]
-    Rep --> U{"unrunnable?<br/>trust refused or<br/>unsupported"}
+    Room -->|"no"| U
+    Await --> U{"unrunnable?<br/>trust refused or<br/>unsupported"}
     U -->|"yes"| SetUpFail(["fail in Set up job;<br/>gate learns nothing"])
     U -->|"no"| Run(["Backend.configFor,<br/>then job_steps.run<br/>section 9"])
 ```
@@ -602,7 +600,7 @@ flowchart LR
     Scr["stepScriptFc<br/>exec 2>&1, a begin<br/>marker, the script in<br/>its shell, file commands<br/>combined into all_n"] --> BE["the sandbox<br/>runs it"]
     BE --> Attr["JobLog<br/>lines to steps<br/>by marker"]
     Attr --> Cmd["stepOutput<br/>workflow commands,<br/>matchers"]
-    Cmd --> Sink["sink redacts every<br/>line: console,<br/>Postgres, Live, logs"]
+    Cmd --> Sink["sink redacts every<br/>line: console,<br/>Live, logs"]
 ```
 
 ```mermaid
@@ -833,7 +831,7 @@ flowchart LR
 
 ## 14. The network library
 
-All production HTTP, WebSocket and Postgres TLS goes through `zr-net`, a Rust crate (`runner/rust/
+All production HTTP and WebSocket traffic goes through `zr-net`, a Rust crate (`runner/rust/
 zr-net`: hyper, rustls, tokio-tungstenite) behind a C ABI. See [rust-net.md](rust-net.md).
 
 ```mermaid
@@ -844,9 +842,6 @@ flowchart LR
     Rust -.->|"socketpair fd<br/>readable"| NC
     NC --> Log(["one request: line<br/>timings, rate limits"])
 ```
-
-Postgres TLS is the exception: `tls_stream.zig` drives a sans-IO rustls handle, and Zig keeps the
-socket.
 
 ## 15. Where things live
 
@@ -862,10 +857,10 @@ socket.
 | Gitea and Forgejo | `gitea/` (`client`, `poller`, `task`, `job`, `run`, `report`, `reach`) |
 | Job and step execution | `steps.zig`, `steps/` (`set_up`, `Evaluator`, `Exec`, `scripts`, `actions`, `js`, `docker`, `checkout`, `services`) |
 | Expressions, contexts | `expr.zig`, `context.zig` |
-| Logs, commands, masking | `steps/JobLog.zig`, `commands.zig`, `matcher.zig`, `redact.zig`, `sink.zig`, `pgsink.zig` |
+| Logs, commands, masking | `steps/JobLog.zig`, `commands.zig`, `matcher.zig`, `redact.zig`, `sink.zig` |
 | Native: job and step | `native/Backend.zig`, `native/sandbox.zig`, `native/seccomp.zig`, `native/cgroup.zig` |
 | Native: store and eviction | `native/Store.zig`, `native/evict.zig`, `native/reaper.zig`, `native/collector.zig`, `native/volumes.zig` |
 | Native: images | `native/oci/`, `native/images.zig`, `native/dockerfile.zig`, `native/docker_action.zig` |
 | Native: network | `native/net.zig`, `native/nft.zig`, `native/forward.zig`, `native/publish.zig`, `native/dns_probe.zig` |
 | Native: services, Docker API | `native/services.zig`, `native/health.zig`, `native/docker_api.zig`, `native/api_build.zig`, `native/docker_images.zig`, `native/docker_containers.zig`, `native/api_run.zig`, `native/buildkit.zig`, `native/h2.zig`, `native/protobuf.zig` |
-| Network library | `net_client.zig`, `zr_net.zig`, `tls_stream.zig`, `runner/rust/zr-net` |
+| Network library | `net_client.zig`, `zr_net.zig`, `runner/rust/zr-net` |

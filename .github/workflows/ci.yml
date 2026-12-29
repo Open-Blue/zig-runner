@@ -307,21 +307,7 @@ jobs:
             sleep $((attempt * 15))
           done
 
-  # The database tests, which skip themselves without a database: here against TimescaleDB, as
-  # deployments use, and required to run (ZIG_TEST_REQUIRE_DB), so this job cannot pass by skipping
-  # them. Every test runs here, so here they run under ThreadSanitizer, which fails them on a data
-  # race. One job: its tests take about 45 s under ThreadSanitizer since the single-threaded
-  # exhaustive ones are left to the Tests jobs (test_shards.zig), and compiling them about 115 s,
-  # which parts each paid again (three parts took three runners and about 345 runner-seconds for
-  # what one does in about 160, still shorter than the longest root part).
-  #
-  # On the pre-prod pool, as Tests (x86_64) (docs/CI.md, "Where jobs run"): a native step has no
-  # Docker, so the database is a service container, on GitHub's runner too, where it costs about
-  # 25 s before the first step (GitHub starts services first; native refuses a service whose image
-  # is an expression, so it cannot be there on one runner only). Its TLS is set up over SQL once it
-  # is healthy (ci-database.sh tls). ThreadSanitizer needs the pool's hosts at vm.mmap_rnd_bits=28
-  # (docs/OPERATIONS.md, "The pre-prod pool"): with more, its runtime turns ASLR off to place its
-  # shadow memory, a `personality` the step's seccomp filter refuses, and most runs die at start.
+  # Every test under ThreadSanitizer. Named for the database it once tested: a ruleset requires the name.
   database:
     name: Database tests
     needs: changes
@@ -330,50 +316,12 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read # to check out the code
-    # The image is ci-database.sh's, pinned by digest (change both together). Healthy, so ready for
-    # the first step, once it answers over TCP: during its first start the image runs a temporary
-    # server for its init scripts that listens on the socket only, and is not yet the database.
-    services:
-      tsdb:
-        image: timescale/timescaledb:latest-pg17@sha256:b56a3f51991df1f79d0c1a0841cad5c5fa8058fdd6a3ee6886394a6d4c174538
-        env:
-          POSTGRES_PASSWORD: ci-only
-          POSTGRES_DB: tsdb
-          # Passwords on 127.0.0.1 too: initdb leaves localhost on trust, and the job shares the
-          # service's network, so its tests connect from there (a wrong password got in; the
-          # docker run before reached it through a published port, from Docker's bridge).
-          POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
-          # The image's timescaledb-tune reads the cgroup's memory.max, which a native service's
-          # /sys/fs/cgroup does not show, and panics (exit 2) before the database is up. Tuning
-          # changes nothing the tests check.
-          NO_TS_TUNE: "true"
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -q -h 127.0.0.1 -U postgres"
-          --health-interval 2s --health-timeout 5s --health-retries 90
     env:
-      PGHOST: 127.0.0.1
-      PGPORT: "5432"
-      PGUSER: postgres
-      PGPASSWORD: ci-only
-      PGDATABASE: tsdb
-      PGSSLMODE: disable
-      ZIG_TEST_REQUIRE_DB: "1"
       ZIG_TEST_SANITIZE_THREAD: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      # What this image gives the job, as facts in its log, and a failure naming a missing tool
-      # (image-preflight.sh), not a test that blames itself: the database's set-up needs these, on
-      # GitHub's image and on the default job image the pool's steps run in.
-      - name: Runner image preflight
-        run: .github/scripts/image-preflight.sh psql pg_isready openssl
-
-      - name: The database's TLS
-        run: .github/scripts/ci-database.sh tls
 
       - name: Install Zig
         run: .github/scripts/install-zig.sh
@@ -423,7 +371,7 @@ jobs:
       # Without `zig build`, whose first step here would be compiling Zig's build system (about
       # 100 s): on GitHub's runner this job's cache always starts empty (zig-test.sh). The pool keeps
       # Zig's cache in a volume, so there it is only the shorter way.
-      - name: Test, with the database
+      - name: Test, under ThreadSanitizer
         run: .github/scripts/zig-test.sh
 
       # Nothing may be left under the tests' temporary directory, nor a chain of directories deeper
@@ -501,8 +449,7 @@ jobs:
       - name: Expressions against GitHub's test cases
         run: .github/scripts/expr-conformance.sh
 
-      # The database tests skip themselves here: the Database tests job runs them. On GitHub's
-      # runners, whose cache always starts empty, without `zig build` (zig-test.sh); on the
+      # On GitHub's runners, whose cache always starts empty, without `zig build` (zig-test.sh); on the
       # project's own (prod and the pre-prod pool), through it, as developers build
       # (self-hosted-test.sh, which says why it holds a floor on the tests that passed).
       - name: Test

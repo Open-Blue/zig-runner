@@ -73,8 +73,7 @@ gh variable delete PREPROD_POOL
 Every one sets `RUNNER_TRUSTED_EVENTS=pull_request,merge_group` (kingfisher two more, for the
 nightly's fuzzing, below) and `RUNNER_REFUSE_FORKS=true`
 (`deploy/runner.preprod.env.example`). `root` is for jobs that need a root runner (`services:`,
-`ports:`); none of the jobs above asks for it yet. Database tests has a `services:` database, which
-a rootless runner refuses: it is x86_64 only, and every x86_64 machine above is root. To set one up:
+`ports:`); none of the jobs above asks for it yet. To set one up:
 
 1. Install the binary as in "Updating".
 2. Write its env file from `deploy/runner.preprod.env.example`: the labels, count and trusted refs
@@ -490,7 +489,7 @@ report.
 
 `zig-runner --check` says whether this machine can run native jobs with the runner's settings,
 before it has a token (#798). It needs no credentials (a `GH_TOKEN` given is not used), contacts
-neither GitHub, Gitea nor a database, and changes nothing on the host. Run it as the user the
+neither GitHub nor Gitea, and changes nothing on the host. Run it as the user the
 service runs as, with the service's settings:
 
 ```sh
