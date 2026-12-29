@@ -1,15 +1,3 @@
-# Written by .githooks/lib/gen-lefthook.sh from .githooks/checks.sh: change that, then run this.
-#
-# lefthook (github.com/evilmartians/lefthook) runs the hooks' checks when Go is there to build it
-# (.githooks/lib/run-checks.sh), as .githooks/pre-push and pre-commit hand them over; it is not
-# installed as the hooks itself, and its hooks are named pre-push-checks and pre-commit-checks, not
-# git's, so it leaves working out the changed files to them. Each job runs one check through
-# .githooks/lib/check.sh.
-# CONTRIBUTING.md, "Git hooks".
-
-# A muted teal and a muted red of the same lightness (256-colour 66 and 131): red beside blue on a
-# dark background seems to sit apart (chromostereopsis), the brighter the more, and a brighter line
-# seems wider (irradiation). The plain bash runner draws the same.
 colors:
   cyan: 66
   red: 131
@@ -28,7 +16,6 @@ output:
 
 pre-push-checks:
   parallel: true
-  # A rebase or a merge replays commits that were checked when they were made.
   skip:
     - merge
     - rebase
@@ -115,6 +102,14 @@ pre-push-checks:
       run: |-
         "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'the workflows'\'' paths'
       fail_text: "a workflow lists a path that no file has, and so never runs for it (.github/scripts/workflow-paths.sh)"
+    - name: "no comment lines in YAML"
+      tags: [fast, lint]
+      skip:
+        - run: |-
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'no comment lines in YAML'
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'no comment lines in YAML'
+      fail_text: ".github/scripts/yaml-comments.py --fix removes them (a comment after a value may stay)"
     - name: "shellcheck"
       tags: [fast, shell, lint]
       skip:
@@ -190,7 +185,6 @@ pre-push-checks:
 
 pre-commit-checks:
   piped: true
-  # A rebase or a merge replays commits that were checked when they were made.
   skip:
     - merge
     - rebase

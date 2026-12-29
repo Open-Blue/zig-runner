@@ -44,7 +44,6 @@ hook() {
 	printf "\n%s-checks:\n" "$hook"
 	if $c_piped; then echo "  piped: true"; else echo "  parallel: true"; fi
 	cat <<-'EOF'
-		  # A rebase or a merge replays commits that were checked when they were made.
 		  skip:
 		    - merge
 		    - rebase
@@ -67,18 +66,6 @@ hook() {
 
 generate() {
 	cat <<-'EOF'
-		# Written by .githooks/lib/gen-lefthook.sh from .githooks/checks.sh: change that, then run this.
-		#
-		# lefthook (github.com/evilmartians/lefthook) runs the hooks' checks when Go is there to build it
-		# (.githooks/lib/run-checks.sh), as .githooks/pre-push and pre-commit hand them over; it is not
-		# installed as the hooks itself, and its hooks are named pre-push-checks and pre-commit-checks, not
-		# git's, so it leaves working out the changed files to them. Each job runs one check through
-		# .githooks/lib/check.sh.
-		# CONTRIBUTING.md, "Git hooks".
-
-		# A muted teal and a muted red of the same lightness (256-colour 66 and 131): red beside blue on a
-		# dark background seems to sit apart (chromostereopsis), the brighter the more, and a brighter line
-		# seems wider (irradiation). The plain bash runner draws the same.
 		colors:
 		  cyan: 66
 		  red: 131

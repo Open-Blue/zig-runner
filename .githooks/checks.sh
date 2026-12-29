@@ -85,6 +85,10 @@ check pre-push "the workflows' paths" tags=fast,workflows \
 	run='.github/scripts/workflow-paths.sh' \
 	hint='a workflow lists a path that no file has, and so never runs for it (.github/scripts/workflow-paths.sh)'
 
+check pre-push "no comment lines in YAML" tags=fast,lint when='\.ya?ml$' \
+	run='.github/scripts/yaml-comments.py' \
+	hint='.github/scripts/yaml-comments.py --fix removes them (a comment after a value may stay)'
+
 check pre-push "shellcheck" tags=fast,shell,lint when="$shell_code" \
 	run='.github/scripts/shellcheck.sh' \
 	hint='.github/scripts/shellcheck.sh shows the findings'

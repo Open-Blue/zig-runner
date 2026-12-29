@@ -3,7 +3,7 @@ name: analysis
 
 on:
   schedule:
-    - cron: "41 3 * * *" # nightly, 03:41 UTC
+    - cron: "41 3 * * *" # Every day, 03:41 UTC
   workflow_dispatch:
     inputs:
       runs:
@@ -46,19 +46,13 @@ jobs:
         include:
           - group: images
             targets: |
-              # 8M took 6 minutes on 11-13, 29 on 11-18, and ran out of the 30 on 11-19: not a hang (the
-              # input in flight replays in 0.0 s) but each run costing more; under investigation.
               OCI manifests = 8M
               tarball sources and pax header = 8M
-              # Slows as its corpus grows (more files per layer): 3M took 27 minutes with a kept one.
               OCI layer = 1M
               OCI references and challenges = 8M
           - group: workflow files
             targets: |
               regular expressions = 1M
-              # What an action's Dockerfile is, read by the native builder before the job's first step:
-              # its parser and planner (stages, heredocs, flags, ARG scopes) and COPY's pattern matcher.
-              # No I/O: a run costs microseconds, so many runs fit in the time.
               Dockerfile builder = 2M
               hashFiles patterns = 1M
               expressions = 1M
@@ -66,50 +60,20 @@ jobs:
               COPY patterns = 3M
           - group: job output
             targets: |
-              # The text paths that guard secrets and a job's environment: about ten minutes of
-              # fuzzing each, from their first run here (pull request #300): 600 runs a second for
-              # secret masking (each run a whole step's log through records, line cuts, commands and
-              # masking), 2,300 for file commands and 4,600 for job messages, with
-              # room for corpora that grow.
               secret masking = 300K
               problem matchers = 3M
               file commands = 1M
-              # Slows as its corpus grows toward 4 KiB inputs (a run costs in proportion to its input,
-              # 0.05 ms at 512 bytes and 0.24 ms at 4 KiB on a laptop, and no input more): a million
-              # runs took 170 s on 12-16, 300 on 12-18 and 401 on 12-21, when 3M ran out of the 30
-              # minutes (#884). 1M is under 7 minutes at that speed, after a build of up to 5, with
-              # room for the speed to halve again.
               workflow commands = 1M
               job messages = 2M
           - group: network and compression
             targets: |
               libzstd = 500K
-              # The Docker API's BuildKit connections (stage 5): HPACK's decoder, a server's HTTP/2
-              # frames, and gRPC's messages walked as protobuf. No I/O.
-              # HPACK: a run costs in proportion to its input (0.4 to 0.6 ms for the 2 KiB in flight
-              # when it ran out, on a laptop): a million runs took 440 to 760 s on GitHub's runner from
-              # 12-17 to 12-21, so 3M ran out of the 30 minutes on 12-17 and 12-19 (#884). 1M is under
-              # 13 minutes at the slowest, plus the build.
               HPACK = 1M
-              # What an HTTP server answers the network library's client with (hyper's parsing and our
-              # redirect, header and body handling), one loopback server per run.
               HTTP responses = 100K
-              # Two decoders per input, std's slow one among them (libzstd's target runs the runner's
-              # decoder and libzstd instead): about 500 runs a second on a laptop
-              # and 1,000 on GitHub's runner (the first run, pull request #426: 200K in 3 minutes after
-              # a 2 minute build), so about ten minutes, with room for a corpus that grows.
               zstd = 500K
-              # HTTP2 frames: a run sends at most 256 KiB (http2_run_bytes in fuzz.zig), over a heap
-              # that is not the testing allocator. Before both, a 4-byte flood decoded 2 MB of HPACK
-              # (130 ms) and it ran 209 runs a second on an arm64 laptop, out of the 30 minutes on
-              # 12-19 to 12-21 (#884); now 2,100 to 2,900, as before 12-18, when 1M took 12 minutes
-              # with the build here.
               HTTP2 frames = 1M
-              # zlib-ng's inflater against std's.
               zlib-ng = 500K
               minisign = 1M
-              # The same answers read as a stream (the queue between the connection and the reader), and
-              # an upload written into a server that may answer before it is sent and close.
               HTTP streams = 100K
               gRPC messages = 3M
     steps:

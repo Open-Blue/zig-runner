@@ -26,6 +26,7 @@ CASES = [
     ("w.yml", STEP % "echo a", STEP % "echo b", False),
     ("w.yml", STEP % "echo a", STEP % "# ${{ github.head_ref }}\n          echo a", False),
     ("w.yml", "shell: python\n" + STEP % "# why\n          a", "shell: python\n" + STEP % "a", False),
+    ("w.yml", "shell: bash\n" + STEP % "# why\n          a", "shell: bash\n" + STEP % "a", True),
     ("a.zig", "// why\nconst a = 1;\n", "const a = 1;\n", True),
     ("a.zig", "const a =\n    \\\\// text\n;\n", "const a =\n    \\\\\n;\n", False),
     ("a.zig", 'const a = "//b";\n', 'const a = "//c";\n', False),
