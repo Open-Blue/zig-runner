@@ -9,7 +9,7 @@ on:
       - "*.md"
       - ".changes/**"
   schedule:
-    - cron: "41 6 * * 1"
+    - cron: "41 6 * * 1" # Mondays, 06:41 UTC
 
 permissions: {}
 

@@ -4,8 +4,7 @@
 #
 #   fuzz-group.sh OUT [RUNS] <LIST
 #
-# LIST has a target to a line, `TARGET = RUNS` ("YAML = 5M"); empty lines and lines starting with
-# `#` are notes. RUNS, when given and not empty, replaces every line's own. Each target goes through
+# LIST has a target to a line, `TARGET = RUNS` ("YAML = 5M"). RUNS, when given and not empty, replaces every line's own. Each target goes through
 # zig-fuzz.sh with 50 minutes of its own, and leaves what it found in OUT/TARGET (its spaces as
 # dashes). A target takes one core, so FUZZ_JOBS of them run at once: 3 on GitHub's four cores, 5 on a
 # machine with 16 or more (which other jobs share). They start in the list's order: the longest
@@ -29,7 +28,7 @@ out=$(cd "$out" && pwd)
 targets=()
 runs=()
 while IFS= read -r line; do
-	[[ $line =~ ^[[:space:]]*(#.*)?$ ]] && continue
+	[[ $line =~ ^[[:space:]]*$ ]] && continue
 	if [[ ! $line =~ ^[[:space:]]*([^=]*[^=[:space:]])[[:space:]]*=[[:space:]]*([0-9]+[KkMm]?)[[:space:]]*$ ]]; then
 		echo "::error::fuzz-group.sh: not \"TARGET = RUNS\": $line"
 		exit 2

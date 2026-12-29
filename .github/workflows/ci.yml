@@ -147,6 +147,11 @@ jobs:
       - name: Which changes are comments alone
         run: .github/scripts/comment-only-test.py
 
+      - name: No comment lines in YAML
+        run: |
+          .github/scripts/yaml-comments-test.py
+          .github/scripts/yaml-comments.py
+
       - name: Tests' time limits
         run: .github/scripts/test-clocks.sh
 

@@ -30,7 +30,7 @@ def yaml(text):
     """The document as nested tuples, its `run:` scripts parsed as bash."""
     from yaml import MappingNode, SequenceNode, compose
 
-    other_shell = re.search(r"\bshell:\s*(?!bash\b)", text)
+    other_shell = re.search(r"\bshell:(?!\s*bash\b)", text)
 
     def tree(node, key=None):
         if isinstance(node, MappingNode):
