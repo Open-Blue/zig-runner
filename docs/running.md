@@ -224,9 +224,9 @@ The scaler starts from the top of the rules file and lets machines sleep from th
 stops, every machine that is awake takes jobs as usual.
 
 **Leave a job in the queue until it fits.** Normally a runner learns how large a job is only after
-it has it. `RUNNER_SCALE_SET=NAME` (GitHub, experimental) tells GitHub how many jobs there is room
-for, and workflows then say `runs-on: NAME`. On Forgejo, see [Choose jobs by
-memory](gitea.md#choose-jobs-by-memory).
+it has it. `RUNNER_SCALE_SET=NAME` (GitHub) tells GitHub how many jobs there is room for, and
+workflows then say `runs-on: NAME`. It is still experimental for an organization or with a GitHub
+App. On Forgejo, see [Choose jobs by memory](gitea.md#choose-jobs-by-memory).
 
 ## Watch it
 
