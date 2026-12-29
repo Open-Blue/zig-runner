@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# heavy-drift.sh FILE: the tests test_shards.zig's heavy table has the wrong time for, as warnings and in the job's summary.
+# heavy-drift.sh FILE: the tests that test_shards.zig's heavy table has the wrong time for.
 set -euo pipefail
 
 drift=${1:?}

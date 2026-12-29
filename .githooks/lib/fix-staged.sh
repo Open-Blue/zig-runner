@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
-# Formats what is staged, for the pre-commit, so a commit goes in formatted rather than refused:
+# Formats what is staged.
 #
-#   .githooks/lib/fix-staged.sh zig|go|sh
-#
-# The staged files of that kind ($ZR_CHANGED lists them) are formatted as staged (git show :FILE),
-# and the formatted content is staged in their place. A file staged whole is formatted in the
-# working tree too. A file with edits not staged keeps them, unformatted and still unstaged: only
-# its staged content changes, and it says so. Fails only when the formatter cannot read a file.
+#   fix-staged.sh zig|go|sh
 set -uo pipefail
 kind=${1:?usage: fix-staged.sh zig|go|sh}
 : "${ZR_CHANGED:?the pre-commit sets ZR_CHANGED, the staged files}"
@@ -16,8 +11,6 @@ case $kind in
 zig) fmt=(zig fmt --stdin) ;;
 go) fmt=(gofmt) ;;
 sh)
-	# The pinned shfmt .github/scripts/lint/shfmt.sh checks with, in its default style; that script
-	# fetches and verifies it (whether the whole tree is formatted is not this script's to say).
 	.github/scripts/lint/shfmt.sh >/dev/null 2>&1 || true
 	version=$(sed -n 's/^version=//p' .github/scripts/lint/shfmt.sh)
 	found=("${RUNNER_TOOL_CACHE:-${RUNNER_TEMP:-/tmp}}/shfmt/$version"/shfmt_*)
@@ -33,12 +26,10 @@ sh)
 	;;
 esac
 
-# Whether the staged FILE is this kind's.
-ours() {
+ours() { # FILE: whether it is this kind's
 	case $kind in
 	zig) [[ $1 == *.zig || $1 == *.zon ]] && [[ $1 != runner/zig-pkg/* ]] ;;
 	go) [[ $1 == *.go ]] ;;
-	# As .github/scripts/lint/shellcheck.sh finds scripts: by their #! line, or `# shellcheck shell=`.
 	sh) [[ $1 == *.sh ]] || git show ":$1" | grep -qsE '^#!/usr/bin/env (bash|sh)|^#!/bin/(ba)?sh|^# shellcheck shell=(ba)?sh' ;;
 	esac
 }

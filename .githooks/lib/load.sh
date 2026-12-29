@@ -1,7 +1,5 @@
 # shellcheck shell=bash
-# Reads .githooks/checks.sh: `load_checks HOOK` fills, for that hook's checks in the order listed,
-# the arrays c_names, c_runs, c_hints, c_tags, c_whens, c_groups and c_shows, and sets c_piped when
-# the hook's checks run one at a time. Sourced by check.sh, gen-lefthook.sh and bash-runner.sh.
+# Reads .githooks/checks.sh: `load_checks HOOK` fills the arrays c_names, c_runs, c_hints and so on.
 githooks=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
 check() {
@@ -44,9 +42,7 @@ load_checks() {
 	}
 }
 
-# Why the check at index $1 is not needed for this change, or nothing. The pre-push hook sets
-# ZR_CODE to what changes.sh prints: code=false when only docs or comments changed.
-not_needed() {
+not_needed() { # INDEX: why this change does not need the check, or nothing
 	if [[ -n ${c_whens[$1]} ]] && ! grep -qE "${c_whens[$1]}" "$ZR_CHANGED"; then
 		echo "no matching files"
 	elif [[ ,${c_tags[$1]}, == *,linux,* && $(uname) != Linux ]]; then
@@ -56,8 +52,7 @@ not_needed() {
 	fi
 }
 
-# The index of the check NAME, or nothing.
-check_index() {
+check_index() { # NAME: the check's index, or nothing
 	local i
 	for i in "${!c_names[@]}"; do
 		[[ ${c_names[i]} != "$1" ]] || {
@@ -67,8 +62,6 @@ check_index() {
 	done
 }
 
-# The files a check looks at when it is run by hand, not by a hook: what this branch changed since
-# it left main, and what is not committed yet. ZR_CHANGED names a file of them, one per line.
 changed_by_hand() {
 	local base list
 	list=$(mktemp -t zr-changed.XXXXXX)

@@ -1,15 +1,7 @@
 #!/usr/bin/env bash
-# Compares the runner's expression evaluator (runner/src/expr.zig) with Gitea's (gitea.dev/actionslib)
-# on random expressions: runner/tools/exprdiff (Go) writes them with actionslib's answers, in the
-# format of GitHub's own cases, and runner/tools/exprcorpus.zig runs them through expr.zig. Needs Go.
+# The expression evaluator against Gitea's, on random expressions.
 #
 #   expr-diff.sh [count] [seed] [depth]     defaults: 20000, 1, 5
-#
-# Every disagreement is printed with both answers. actionslib is not GitHub: settle each one against
-# GitHub's implementation (actions/languageservices, expressions/src), and where actionslib is the
-# one that is wrong, steer the generator clear of it (see the comment in exprdiff/main.go). CI runs
-# it weekly (compare.yml), not on pull requests: it is a search for cases GitHub's own
-# (expr-conformance.sh) do not cover.
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 

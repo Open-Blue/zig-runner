@@ -1,23 +1,14 @@
 #!/usr/bin/env bash
-# Before a push: the branch name's prefix (CI's "Workflows"; it decides the release,
-# CONTRIBUTING.md "Versioning") and not main; then .githooks/checks.sh's pre-push checks, the ones
-# CI runs on a pull request, on exactly the commits being pushed (each is checked out in a
-# temporary worktree, so uncommitted changes neither help nor hurt). A check of the runner's code
-# runs only when a file it looks at changed. CONTRIBUTING.md, "Git hooks".
+# Before a push: the branch's name, then CI's pull-request checks on exactly the commits being pushed.
 set -euo pipefail
 hook=pre-push
 top=$(git rev-parse --show-toplevel)
 cd "$top"
 . .githooks/common.sh
-# Git may hand hooks these; inside the worktree they would point back here.
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
-# The build caches outlive each push's worktree: Zig's (the compiler's local cache, which is the
-# worktree's own otherwise, so every push compiled the runner and its tests from nothing) and
-# cargo's for zr-net. What a push did not change is a lookup.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE # in the worktree they would point back here
 cache_root=${XDG_CACHE_HOME:-$HOME/.cache}/zig-runner-hooks
 export ZIG_LOCAL_CACHE_DIR=${ZIG_LOCAL_CACHE_DIR:-$cache_root/zig-local}
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$cache_root/cargo-target}
-# ZR_HOOKS_REMOTE: the checks run on that host instead (.githooks/lib/remote.sh says how).
 if [[ -n ${ZR_HOOKS_REMOTE:-} ]]; then
 	# shellcheck source=.githooks/lib/remote.sh
 	. .githooks/lib/remote.sh
@@ -37,7 +28,6 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 	*) fail "'$branch' needs one of the prefixes feature/, feat/, bugfix/, hotfix/, security/, ci/, release/, docs/, perf/ or refactor/ (CONTRIBUTING.md)" ;;
 	esac
 
-	# What changed: against the remote branch, or where a new branch left main.
 	base=$remote_sha
 	[[ $base == "$zero" ]] && base=$(git merge-base "$local_sha" origin/main 2>/dev/null || echo "")
 	if [[ -n $base ]]; then
@@ -72,8 +62,6 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 	[[ $(uname) == Linux ]] ||
 		say "not on Linux: the runner is not built or tested here, CI does that (or set ZR_HOOKS_REMOTE)"
 	[[ $ZR_CODE == code=true ]] || say "only docs or comments changed: the slow checks are skipped"
-	# The checks and the runner are this checkout's; what they check is the worktree's. A
-	# contributor's lefthook-local.yml (git ignores it) is read from here.
 	(cd "$tree" && ZR_HOOKS_DIR="$top/.githooks" "$top/.githooks/lib/run-checks.sh" pre-push) ||
 		fail "$branch at ${local_sha:0:8}: a check failed (above)"
 	git worktree remove --force "$tree"

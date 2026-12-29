@@ -1,25 +1,14 @@
 #!/usr/bin/env bash
-# A test killed in the middle cannot clean up after itself: the next run must. Run as the test
-# command of zig-test.sh with ZIG_TEST_KILL_CHECK=1 (which compiles only the deep-chain eviction
-# test), it gets the test_shards program and the test binary:
-#
-#   1. the binary runs in a directory of its own, and is killed (SIGKILL) once its chain of
-#      directories is a few hundred deep, so that a tmp directory with the chain in it is left;
-#   2. test_shards runs the binary again there, with ZIG_TEST_SWEEP_AGE_S=0, and must remove what
-#      the first left (and say so), pass, and leave nothing under .zig-cache/tmp.
-#
-# Where the chain cannot be made (overlayfs refuses it, and the test skips), there is nothing to kill.
+# A killed test cannot clean up after itself: checks that the next run does (zig-test.sh, ZIG_TEST_KILL_CHECK=1).
 set -euo pipefail
 shards=$(realpath "$1")
 bin=$(realpath "$2")
-# On the disk of the build, not /tmp: a tmpfs makes the chain in a blink, before it can be killed.
 mkdir -p .zig-cache
 scratch=$(mktemp -d "$PWD/.zig-cache/kill-test.XXXXXX")
 pid=
 cleanup() {
 	[[ -z $pid ]] || kill -9 "$pid" 2>/dev/null || true
-	# find's -delete walks by descriptor: the chain is too deep to name.
-	find "$scratch" -mindepth 1 -delete 2>/dev/null || true
+	find "$scratch" -mindepth 1 -delete 2>/dev/null || true # by descriptor: the chain is too deep to name
 	rmdir "$scratch" 2>/dev/null || true
 }
 trap cleanup EXIT

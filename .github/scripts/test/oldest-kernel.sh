@@ -1,17 +1,7 @@
 #!/usr/bin/env bash
-# Runs a command on the oldest kernel the runner supports (README.md: Linux 5.19), in a VM: CI's
-# machines all run newer ones, so a change that needs a newer kernel would pass everywhere else.
+# Runs a command as root in a VM with the oldest kernel the runner supports.
 #
-#   oldest-kernel.sh ENV COMMAND...    COMMAND as root in the VM, with ENV's variables (names, by commas)
-#
-# zig-test.sh runs the native tests through it (ZIG_TEST_OLDEST_KERNEL=1). The VM's system is
-# Ubuntu 26.04, as the host's, so that what the host compiled runs there; its kernel is the 5.19 that
-# Ubuntu 22.04 had. The disk is made with all it needs, at the host's own paths: this checkout,
-# COMMAND's files and the directories in OLDEST_KERNEL_PATHS (one a line). It boots, runs COMMAND on
-# its console, writes the status and powers off. No ssh, no cloud-init.
-#
-# x86_64 with /dev/kvm, and root through sudo. OLDEST_KERNEL_CACHE keeps the downloads (default: a
-# temporary directory). OLDEST_KERNEL_MB is the VM's memory (default: half the machine's).
+#   oldest-kernel.sh ENV COMMAND...    ENV: the variables to keep, by commas
 set -euo pipefail
 
 kernel=5.19.0-50-generic
@@ -26,7 +16,6 @@ shift
 	exit 1
 }
 
-# Not /tmp, which may be a tmpfs: the VM's disk takes some GB.
 work=$(mktemp -d -p "${RUNNER_TEMP:-/var/tmp}")
 free=$(df --output=avail -BG "$work" | tail -n 1 | tr -dc 0-9)
 ((free >= 12)) || {
@@ -44,8 +33,7 @@ trap cleanup EXIT
 cache=${OLDEST_KERNEL_CACHE:-$work}
 mkdir -p "$cache" "$mnt" "$work/kernel"
 
-# fetch FILE URL SHA256: into the cache, checked every time.
-fetch() {
+fetch() { # FILE URL SHA256: into the cache, checked every time
 	[[ -f $cache/$1 ]] || curl -fsSL --retry 5 -o "$cache/$1" "$2"
 	echo "$3  $cache/$1" | sha256sum -c --quiet -
 }
@@ -69,10 +57,8 @@ sudo cp -r "$work/kernel/lib/modules/$kernel" "$mnt/usr/lib/modules/"
 sudo depmod -b "$mnt/usr" "$kernel" 2>/dev/null || sudo depmod -b "$mnt" "$kernel"
 : | sudo tee "$mnt/etc/fstab" >/dev/null
 sudo touch "$mnt/etc/cloud/cloud-init.disabled"
-# The VM's own card only: networkd would take the jobs' interfaces off the runner's bridge.
 printf '[Match]\nName=en*\n[Network]\nDHCP=yes\n' | sudo tee "$mnt/etc/systemd/network/10-dhcp.network" >/dev/null
 
-# The files, at their own paths. The checkout without its history and the compiler's cache.
 top=$(cd "$(dirname "$0")/../../.." && pwd)
 paths=()
 while IFS= read -r p; do [[ -z $p ]] || paths+=("$(realpath "$p")"); done <<<"${OLDEST_KERNEL_PATHS:-}"
@@ -84,7 +70,6 @@ for arg in "$@"; do
 	fi
 	command+=("$arg")
 done
-# copy PATH... [tar's options]: into the disk, at the same paths.
 copy() { sudo tar -cPf - --transform='flags=rh;s,^/,,' "$@" | sudo tar -xf - -C "$mnt"; }
 copy --exclude="$top/.git" --exclude="$top/runner/.zig-cache" --exclude="$top/runner/zig-out" "$top"
 ((${#paths[@]} == 0)) || copy "${paths[@]}" # some are in the compiler's cache, left out above
@@ -96,7 +81,6 @@ copy --exclude="$top/.git" --exclude="$top/runner/.zig-cache" --exclude="$top/ru
 	for name in "${names[@]}"; do [[ -z ${!name+set} ]] || printf 'export %s=%q\n' "$name" "${!name}"; done
 	# shellcheck disable=SC2016 # the VM's shell expands it
 	echo 'echo "oldest-kernel: running on Linux $(uname -r)"'
-	# As Docker leaves CI's machines: the runner warns of a host that forwards for its neighbours.
 	echo 'nft add table ip filter && nft add chain ip filter FORWARD "{ type filter hook forward priority 0; policy drop; }"'
 	printf 'cd %q && mkdir -p .zig-cache/tmp &&' "$PWD"
 	printf ' %q' "${command[@]}"
@@ -119,12 +103,10 @@ UNIT
 sudo mkdir -p "$mnt/etc/systemd/system/multi-user.target.wants"
 sudo ln -s ../oldest-kernel.service "$mnt/etc/systemd/system/multi-user.target.wants/"
 sudo ln -sf /dev/null "$mnt/etc/systemd/system/serial-getty@ttyS0.service"
-# /tmp on the disk, as on CI's machines: a tmpfs there would hide the files put in it.
 sudo ln -sf /dev/null "$mnt/etc/systemd/system/tmp.mount"
 sudo umount "$mnt"
 
 mb=${OLDEST_KERNEL_MB:-$(($(awk '/^MemTotal/ {print $2}' /proc/meminfo) / 2048))}
-# IDE, whose driver is in this kernel: it has virtio's as modules, which would need an initrd.
 sudo qemu-system-x86_64 -machine pc,accel=kvm -cpu host -smp "$(nproc)" -m "$mb" \
 	-display none -monitor none -serial stdio -no-reboot \
 	-drive "file=$work/disk,format=raw,if=ide,cache=unsafe" -nic user,model=virtio-net-pci,ipv6=off \

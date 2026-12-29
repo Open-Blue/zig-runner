@@ -1,25 +1,8 @@
 #!/usr/bin/env bash
-# The merge queue's fail-fast: the "Queue fail-fast" job (merge-queue.yml). It watches
-# the merge group's commit, and when a check the base branch's rulesets require has failed, it
-# cancels every workflow run of that commit still going (this one last), so the group's other jobs
-# stop holding runners for a group that cannot merge. It ends when one has failed (exit 1, naming
-# it) or when every required check has passed or been skipped (exit 0).
+# Cancels a merge group's runs once a required check has failed (docs/CI.md, "merge queue").
 #
-# Why: the queue does not take an entry out at its first failure. A group holds the changes of the
-# entries ahead of it, and GitHub waits for those before deciding which one broke it; meanwhile the
-# failed group's other jobs ran on, a dozen of them waiting minutes each for the free plan's few
-# hosted runners, ahead of groups that could still merge (#784's, 2026-12-18). Cancelling is right
-# either way: if the entries ahead pass, this one is taken out; if one of them fails, this one is
-# built again without it, as a new commit with new runs.
-#
-#   queue-fail-fast.sh
-#
-# Environment: GITHUB_TOKEN (Actions: write, to cancel; Checks: read), GITHUB_REPOSITORY,
-# GITHUB_SHA (the merge group's commit), GITHUB_RUN_ID (this run, cancelled last), BASE_BRANCH (the
-# group's base, `main` or `refs/heads/main`), QUEUE_WATCH_ALSO (the start of the names of checks no
-# ruleset has, whose failure counts as a required one's: the parts a required check waits for, which
-# would otherwise be known to have failed only once the last part ends), QUEUE_WATCH_POLL (seconds between looks, 30). Each look is one request:
-# the job token's 1,000 an hour per repository are shared by every job.
+#   QUEUE_WATCH_ALSO=PREFIX    checks no ruleset requires, watched too
+#   QUEUE_WATCH_POLL=30        seconds between looks
 set -euo pipefail
 
 : "${GITHUB_TOKEN:?}" "${GITHUB_REPOSITORY:?}" "${GITHUB_SHA:?}" "${GITHUB_RUN_ID:?}" "${BASE_BRANCH:?}"
@@ -36,7 +19,6 @@ call() {
 		-H "X-GitHub-Api-Version: 2022-11-28" "$api/$path"
 }
 
-# The checks the branch's active rulesets require (repository and organisation ones alike).
 required=$(call GET "repos/$GITHUB_REPOSITORY/rules/branches/$BASE_BRANCH?per_page=100" |
 	jq -c '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context] | unique')
 if [[ $required == '[]' ]]; then
@@ -58,8 +40,6 @@ cancel_all() {
 
 idle=0
 while :; do
-	# A look that fails is not a verdict: the next one may answer. (Under `set -e` a failed
-	# substitution in an assignment would end the script, so it is caught here.)
 	if ! runs=$(call GET "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100"); then
 		echo "queue-fail-fast: could not read the checks; looking again in ${poll}s"
 		sleep "$poll"
@@ -86,11 +66,8 @@ while :; do
 		exit 0
 		;;
 	ended*)
-		# Nothing is going and some required check has not reported. Between a job ending and
-		# the jobs that need it starting there is a moment with nothing going, so only three such
-		# looks in a row end the watch: a check that never reports is not this job's to judge.
 		idle=$((idle + 1))
-		if ((idle < 3)); then
+		if ((idle < 3)); then # between a job and the ones that need it, nothing runs for a moment
 			sleep "$poll"
 			continue
 		fi

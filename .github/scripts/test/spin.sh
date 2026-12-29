@@ -1,30 +1,8 @@
 #!/usr/bin/env bash
-# Model-checks the native store's models with SPIN: proofs/spin/<Module>Model.pml, StoreLocking's,
-# StoreDeferred's and StoreEviction's (proofs/README.md).
-# SPIN is 6.5.2, Ubuntu's spin 6.5.2+dfsg-2build1 (store-model.yml pins the package), and any other
-# version fails here, so a changed SPIN is a change made on purpose.
+# Checks the store's models with SPIN (proofs/README.md).
 #
-# Each proofs/spin/<Module>*.pml but <Module>Model.pml is a configuration written from the
-# proofs/spin/cfg .cfg of the same name (proofs/spin/cfg.py; a stale one fails the job). A configuration of the
-# protocol as the code has it must hold, and must reach exactly the states its `spin-states:` line
-# says, the reference (cfg.py copies it from the .cfg). A different count means the Promela changed
-# in a way its comments do not say: change both, and the count with them. A configuration with
-# temporal properties (its `spin-ltl:` line) then checks each of them alone, with SPIN's weak fairness (pan -a -f), on the model built with LIVENESS. A
-# mutant, the code with one guard taken away, says "must fail: <property>" in its first line and must
-# fail with that invariant's assertion, or, for a temporal property, with that property's claim.
-#
-# The search is exhaustive: no bitstate or hash compaction, which may miss states, and no partial
-# order reduction, which reduces nothing here (every step touches the shared store) and costs time.
-# The configurations run side by side, each in its own directory under $SPIN_DIR, as many at once as
-# the machine gives this script (see "Concurrency" below). Their
-# output is not interleaved: pan prints its report once, at the end, so each configuration says when
-# it starts and, with its verdict, when it ends (a line naming it, in the order they finish), and a
-# heartbeat line says every minute which are still running. The ordered verdicts follow at the end.
-#
-# Locally: .github/scripts/test/spin.sh (spin 6.5.2, gcc and python3 on the PATH).
+#   SPIN_JOBS, SPIN_MEM_MB    how many models at once, and the memory they share
 set -euo pipefail
-# Job control: each worker below leads a process group of its own, so that the EXIT trap, or the
-# heartbeat after a SIGKILL, ends it with the spin, gcc and pan it runs.
 set -m
 
 version="Spin Version 6.5.2 -- 6 December 2019"
@@ -39,11 +17,7 @@ if [[ $(spin -V 2>&1) != "$version" ]]; then
 fi
 python3 -I "$here/cfg.py" --check
 
-# build <name> safety|liveness: spin -a and gcc in the current directory, pan-<kind> the verifier.
-# The safety one has no never claim; the liveness one has the stutter of LIVENESS and the claims.
-# A variable no step reads (a ghost a mutant does not check) stays in the state (-o2), as it is in
-# the model's.
-build() {
+build() { # NAME safety|liveness: the verifier, pan-KIND
 	local name=$1 kind=$2
 	if [[ $kind == safety ]]; then
 		spin -o2 -a "$name.pml" >spin-safety.out 2>&1 &&
@@ -54,16 +28,11 @@ build() {
 	fi
 }
 
-# live <property>: pan-liveness on one claim, its report in pan-<property>.out.
-live() {
+live() { # PROPERTY: its report in pan-PROPERTY.out
 	./pan-liveness -m1000000 -w"$hw" -a -f -N "$1" >"pan-$1.out" 2>&1 || true
 }
 
-# table_bits <states>: pan's -w, the hash table's size as a power of two; <states> is the spin-states
-# line, empty for a mutant. The table is 2^bits slots of 8 bytes: 32 MB for a mutant (2^22), not the
-# 512 MB of -w26. The size is only speed, never which states are found (each slot is a chain): about
-# twice the states, at most 2^26.
-table_bits() {
+table_bits() { # STATES: pan's -w
 	local ns=$1 hw=22
 	if [[ -n $ns ]]; then
 		hw=19
@@ -72,23 +41,7 @@ table_bits() {
 	echo "$hw"
 }
 
-# Concurrency. A worker is a core and the memory of its pan: the hash table, 8 bytes a slot, and every
-# state it stores (the state vector and pan's overhead). Memory, not cores, ran out on a laptop with
-# 16 cores in a 4 GB scope: the biggest checks would have held 2 GB at once each, and the kernel
-# killed one, and systemd then the whole scope. So the script starts a configuration only while
-# both fit what it is given:
-#   cores   the smaller of nproc (affinity) and the CPU quota (cpu.max, cgroup v2) of its cgroup or
-#           any ancestor, rounded down, at least 1;
-#   memory  70% of what is left under the smallest memory.max or memory.high of its cgroup and its
-#           ancestors (their limit minus what they hold now) and of MemAvailable, against the sum of
-#           the running configurations' estimates (est_mb). One configuration always runs, however
-#           large its estimate.
-# SPIN_JOBS=N overrides both: N at a time, the memory not looked at. SPIN_MEM_MB=M overrides the
-# memory it may use. Only the number running at once changes, never a configuration or its verdict.
-
-# cgroup_limits: cg_cpus (a count) and cg_mem (MB left), set to the cgroup's limits, empty without.
-# SPIN_CGROUP_ROOT is for tests.
-cgroup_limits() {
+cgroup_limits() { # sets cg_cpus and cg_mem
 	local root=${SPIN_CGROUP_ROOT:-/sys/fs/cgroup} rel d f q p v cur c
 	cg_cpus='' cg_mem=''
 	rel=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null) || rel=''
@@ -114,12 +67,6 @@ cgroup_limits() {
 	done
 }
 
-# est_mb <name>: the megabytes pan peaks at on this configuration, from its spin-states line and
-# table_bits: 150 for the compile, the report and a mutant's states to its violation, the hash table,
-# and the states times bytes each, measured on 2026-11-15 (peak RSS of each pan, run alone) and
-# rounded up by 10 to 20%: StoreLocking 2025 MB for 16.5 M states, -crash 1719 for 14.7 M, -faults
-# 1330 for 10.8 M, StoreEviction-crash 1260 for 7.4 M, StoreEviction 593 for 3.1 M; the mutants and
-# the rest 12 to 230 MB.
 est_mb() {
 	local ns bytes
 	ns=$(sed -n 's/^ \* spin-states: \([0-9]*\).*/\1/p' "$here/$1.pml")
@@ -130,8 +77,7 @@ est_mb() {
 	echo $((150 + (8 << $(table_bits "$ns")) / 1048576 + ${ns:-0} * bytes / 1048576))
 }
 
-# plan_jobs: jobs, how many at once, and mem_mb, the budget their estimates must fit.
-plan_jobs() {
+plan_jobs() { # sets jobs and mem_mb
 	local avail cpus mem
 	cpus=$(nproc)
 	cgroup_limits
@@ -154,8 +100,7 @@ plan_jobs() {
 	fi
 }
 
-# check_env: SPIN_JOBS and SPIN_MEM_MB, when set, are positive decimal integers.
-check_env() {
+check_env() { # SPIN_JOBS and SPIN_MEM_MB are positive integers
 	local v
 	for v in SPIN_JOBS SPIN_MEM_MB; do
 		if [[ -n ${!v:-} && ! ${!v} =~ ^[1-9][0-9]*$ ]]; then
@@ -168,8 +113,7 @@ check_env() {
 stored() { sed -n 's/^ *\([0-9]*\) states, stored.*/\1/p' "$1"; }
 elapsed() { sed -n 's/^pan: elapsed time \(.*\)/\1/p' "$1"; }
 
-# check <name>: compiles and runs one configuration in $dir/<name>; the verdict is in result.
-check() {
+check() { # NAME: its verdict in result
 	local name=$1 w="$dir/$1" started=$SECONDS first want ltl p verdict ns hw
 	rm -rf "${w:?}"
 	mkdir -p "$w"
@@ -182,7 +126,6 @@ check() {
 	ns=$(sed -n 's/^ \* spin-states: \([0-9]*\).*/\1/p' "$name.pml")
 	hw=$(table_bits "$ns")
 	if [[ -n $want && " $ltl " == *" $want "* ]]; then
-		# A mutant that must fail a temporal property: its claim's violation, under fairness.
 		if ! build "$name" liveness; then
 			verdict="$name: spin -a or gcc failed"
 		elif live "$want" && grep -qE '^pan:1: (acceptance cycle|claim violated)' "pan-$want.out"; then
@@ -234,7 +177,6 @@ for f in "$here"/*.pml; do
 	f=$(basename "$f" .pml)
 	[[ $f == *Model ]] || names+=("$f")
 done
-# The largest first, so the long ones start at once.
 mapfile -t names < <(for n in "${names[@]}"; do
 	printf '%s %s\n' "$(sed -n 's/^ \* spin-states: \([0-9]*\).*/\1/p' "$here/$n.pml")" "$n"
 done | sort -k1,1nr | cut -d' ' -f2)
@@ -243,11 +185,7 @@ running=0
 used=0
 declare -A cost
 mkdir -p "$dir"
-# One run at a time in a directory: the pre-push hooks of two worktrees share one, and a second run
-# would delete the first's configurations under it. The lock is on this file, held through fd 9,
-# which every worker inherits: workers that outlive a SIGKILLed script still hold it until they end,
-# so a later run waits for them.
-exec 9>"$dir/lock"
+exec 9>"$dir/lock" # one run at a time in a directory
 if ! flock -n 9; then
 	echo "spin: $dir is in use by another run; waiting for it"
 	flock 9
@@ -255,9 +193,6 @@ fi
 plan_jobs
 : >"$dir/finished"
 : >"$dir/workers"
-# Nothing outlives this script, on any path. The EXIT trap ends the heartbeat and every worker's
-# process group (INT and TERM exit, so the trap runs); for the death no trap sees, the heartbeat asks
-# after this script at every tick and, when it is gone, ends the groups listed in $dir/workers.
 heartbeat=
 pids=()
 trap 'spin_stop "$heartbeat" "${pids[@]}"' EXIT
@@ -275,7 +210,6 @@ pending=("${names[@]}")
 while ((${#pending[@]})); do
 	pick=-1
 	if ((running < jobs)); then
-		# The first, the largest, that fits; with none running, the first however large.
 		for i in "${!pending[@]}"; do
 			e=$(est_mb "${pending[$i]}")
 			if ((running == 0 || mem_mb < 0 || used + e <= mem_mb)); then
@@ -287,7 +221,6 @@ while ((${#pending[@]})); do
 	if ((pick < 0)); then
 		done_pid=''
 		wait -n -p done_pid || true
-		# Only a worker frees its share (not the heartbeat, say).
 		if [[ -n $done_pid && -n ${cost[$done_pid]:-} ]]; then
 			used=$((used - cost[$done_pid]))
 			unset "cost[$done_pid]"

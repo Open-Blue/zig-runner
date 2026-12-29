@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""The cases yaml-comments.py is held to: (before, after --fix)."""
+"""The cases comment-lines.py is held to: (before, after --fix)."""
 import os
 import subprocess
 import sys
 import tempfile
 
-SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "yaml-comments.py")
+SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "comment-lines.py")
 STEP = "steps:\n  - run: |\n"
 CASES = [
     ("# why\n\non: push # when\n", "on: push # when\n"),
@@ -17,11 +17,18 @@ CASES = [
     (STEP + "      # why\n      cat <<X\n      # text\n      X\n", STEP + "      cat <<X\n      # text\n      X\n"),
     (STEP + "      # shellcheck disable=SC2086\n      echo $a\n", STEP + "      # shellcheck disable=SC2086\n      echo $a\n"),
 ]
+TOP = "#!/usr/bin/env bash\n# What it does.\n"
+SCRIPTS = [
+    (TOP + "# why\nset -e\n\n# why\necho a # b\n", TOP + "# why\nset -e\n\necho a # b\n"),
+    (TOP + "cat <<X\n# text\nX\n", TOP + "cat <<X\n# text\nX\n"),
+    (TOP + "a='\n# text\n'\n", TOP + "a='\n# text\n'\n"),
+    (TOP + "if a; then\n\t# why\n\t# shellcheck disable=SC2086\n\tb $c\nfi\n", TOP + "if a; then\n\t# shellcheck disable=SC2086\n\tb $c\nfi\n"),
+]
 
 failed = 0
 with tempfile.TemporaryDirectory() as tmp:
-    path = os.path.join(tmp, "a.yml")
-    for before, want in CASES:
+    for name, before, want in [("a.yml", *c) for c in CASES] + [("a.sh", *c) for c in SCRIPTS]:
+        path = os.path.join(tmp, name)
         with open(path, "w") as f:
             f.write(before)
         check = subprocess.run([sys.executable, SCRIPT, path], capture_output=True).returncode
@@ -31,5 +38,12 @@ with tempfile.TemporaryDirectory() as tmp:
         if got != want or check != (before != want):
             failed += 1
             print(f"{before!r} -> {got!r}, not {want!r} (check exited {check})")
-print(f"{len(CASES) - failed} of {len(CASES)} cases pass")
+    path = os.path.join(tmp, "long.sh")
+    with open(path, "w") as f:
+        f.write("#!/bin/bash\n" + "# more\n" * 13 + "a\n")
+    if subprocess.run([sys.executable, SCRIPT, path], capture_output=True).returncode == 0:
+        failed += 1
+        print("a header of 13 lines passes")
+total = len(CASES) + len(SCRIPTS) + 1
+print(f"{total - failed} of {total} cases pass")
 sys.exit(failed > 0)

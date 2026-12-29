@@ -1,5 +1,4 @@
-# The repositories' files for forge-live.sh: sourced, it defines `act_action` (a composite action
-# that says who ran it, in an output) and `workflow NAME URL PORT PREFIX` (the workflow's text).
+# The workflows forge-live.sh puts in its repositories.
 
 act_action='name: hello
 inputs:
@@ -94,8 +93,6 @@ jobs:
           test -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
 EOF
 		;;
-	# The second run is told it is one (`again`), and compares what its first step wrote, which names
-	# nothing of the run, with what the first run's did.
 	replay)
 		cat <<'EOF'
 name: replay
@@ -118,8 +115,6 @@ jobs:
         with: {path: earlier, key: "replay-${{ github.run_id }}"}
 EOF
 		;;
-	# The speed comparison's job (speed-compare.sh): short steps, so that its time is the runner's own.
-	# Every run's steps differ by `n`, so that none is replayed from the step cache.
 	speed)
 		cat <<'EOF'
 name: speed
@@ -139,8 +134,6 @@ jobs:
       - run: seq 2000 | sed "s/^/${{ inputs.n }} /"
 EOF
 		;;
-	# A burst: three jobs at once, which a pool of three takes in one fetch from a Forgejo that
-	# has `taskCapacity` (14 and later); forge-live.sh looks for that fetch in the runner's log.
 	burst)
 		cat <<'EOF'
 name: burst
@@ -155,8 +148,6 @@ jobs:
       - run: echo "job ${{ matrix.n }} of the burst"
 EOF
 		;;
-	# The job pick's check (Forgejo 15 and later; forge-live.sh puts this one only there): one job,
-	# looked at through the API and taken by its handle.
 	pick)
 		cat <<'EOF'
 name: pick
@@ -168,8 +159,6 @@ jobs:
       - run: echo "a task taken by its handle"
 EOF
 		;;
-	# The lost-answer check (Forgejo 15 and later; forge-live.sh puts this one only there): one
-	# job, whose first answer the proxy loses.
 	lost)
 		cat <<'EOF'
 name: lost
@@ -181,8 +170,6 @@ jobs:
       - run: echo "a task whose first answer was lost"
 EOF
 		;;
-	# OIDC id tokens (Forgejo 15 and later; forge-live.sh puts this one only there): a run step
-	# requests one with curl, and an action with @actions/core's getIDToken.
 	oidc)
 		cat <<'EOF'
 name: oidc
@@ -266,10 +253,6 @@ jobs:
       # (Pinned by commit: v4 of each, as the first run fetched them; they run beside the runtime token.)
 EOF
 		;;
-	# actions/cache against the runner's cache service (gitea/cache.zig), v4.3.0 and v3.4.3 by
-	# commit: cache-save keeps entries, cache-restore (a later run) restores them by key and by a
-	# restore key's prefix and misses an absent key; cache-pr, a fork's pull request, neither reads
-	# them nor writes what cache-check, a trusted run after it, restores.
 	cache-save)
 		cat <<'EOF'
 name: cache-save

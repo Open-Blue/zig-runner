@@ -1,6 +1,5 @@
 # shellcheck shell=bash
-# Shared by the hooks (CONTRIBUTING.md, "Git hooks"): what they print, and finding the Zig the project
-# builds with. The hook that sources this sets `hook` to its own name first.
+# What both hooks share. The hook that sources it sets `hook` to its own name first.
 : "${hook:?set by the hook that sources this}"
 
 fail() {
@@ -11,10 +10,7 @@ fail() {
 
 say() { printf '\033[2m%s: %s\033[0m\n' "$hook" "$*" >&2; }
 
-# Zig as runner/build.zig.zon's minimum_zig_version names it, first on PATH: from $ZIG when set (a
-# path to the zig binary), else whatever `zig` is. Another version formats and compiles
-# differently, which is a CI failure the hook would not have caught.
-use_zig() {
+use_zig() { # the Zig that build.zig.zon names, first on PATH, from $ZIG or PATH
 	local want have
 	want=$(sed -n 's/^ *\.minimum_zig_version = "\(.*\)",$/\1/p' "$1/runner/build.zig.zon")
 	if [[ -n ${ZIG:-} ]]; then PATH="$(dirname "$ZIG"):$PATH"; fi

@@ -102,14 +102,14 @@ pre-push-checks:
       run: |-
         "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'the workflows'\'' paths'
       fail_text: "a workflow lists a path that no file has, and so never runs for it (.github/scripts/lint/workflow-paths.sh)"
-    - name: "no comment lines in YAML"
+    - name: "comments on a line of their own"
       tags: [fast, lint]
       skip:
         - run: |-
-            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'no comment lines in YAML'
+            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'comments on a line of their own'
       run: |-
-        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'no comment lines in YAML'
-      fail_text: ".github/scripts/lint/yaml-comments.py --fix removes them (a comment after a value may stay)"
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'comments on a line of their own'
+      fail_text: ".github/scripts/lint/comment-lines.py --fix removes them (a comment after a value may stay)"
     - name: "shellcheck"
       tags: [fast, shell, lint]
       skip:

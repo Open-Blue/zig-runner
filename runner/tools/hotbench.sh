@@ -1,15 +1,8 @@
 #!/usr/bin/env bash
-# The runner's hot paths (tools/hotbench.zig) in several builds of the same code, run in turn so
-# that drift in the machine (heat, other load) falls on every build alike (docs/BENCHMARKS.md,
-# "CPU features"). Each VARIANT is NAME=FLAGS, FLAGS the `zig build hotbench` options beyond
-# `-Doptimize=ReleaseSafe -Dstrip` (the release's); the first variant is the baseline the others
-# are compared with. Prints, per benchmark and build, the median round in ms, its interquartile
-# range, its fastest, and the median's change from the first variant.
+# The runner's hot paths in several builds, in turns (docs/BENCHMARKS.md, "CPU features").
 #
-#   tools/hotbench.sh ROUNDS RUNS VARIANT... [-- hotbench's arguments after <rounds>]
+#   tools/hotbench.sh ROUNDS RUNS VARIANT... [-- ARGS]    a VARIANT is NAME=FLAGS for zig build; the first is the baseline
 #   tools/hotbench.sh 11 10 baseline= native=-Dcpu=native -- --zst L.tar.zst --gz L.tar.gz
-#
-# The workflows test.yml and release.yml are always given. ZIG picks the compiler (default: zig).
 set -euo pipefail
 rounds=${1:?usage: hotbench.sh ROUNDS RUNS VARIANT... [-- ARGS]}
 runs=${2:?usage: hotbench.sh ROUNDS RUNS VARIANT... [-- ARGS]}
@@ -31,8 +24,6 @@ for v in "${variants[@]}"; do
 	"${ZIG:-zig}" build hotbench -Doptimize=ReleaseSafe -Dstrip "${flags[@]}" --prefix "$scratch/$name"
 	names+=("$name")
 done
-# The order rotates every run: whichever runs second in a pair can measure a few percent slower
-# on a quiet machine (an order effect seen with PIE).
 for ((run = 0; run < runs; run++)); do
 	for ((k = 0; k < ${#names[@]}; k++)); do
 		name=${names[(run + k) % ${#names[@]}]}
@@ -41,7 +32,6 @@ for ((run = 0; run < runs; run++)); do
 	done
 done
 
-# Per benchmark and build: the rounds sorted, then their quartiles. Times in milliseconds.
 printf '%-14s %-12s %10s %21s %10s %9s\n' benchmark build median "IQR" fastest change
 for name in "${names[@]}"; do
 	LC_ALL=C sort -t$'\t' -k2,2 -k3,3n <(awk -F'\t' -v n="$name" '$1 == n' "$scratch/rounds.tsv")

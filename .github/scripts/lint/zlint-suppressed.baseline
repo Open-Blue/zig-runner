@@ -1,5 +1,5 @@
 # ZLint's suppressed-errors sites, each read and meant: file, fingerprint, the line.
-# Written by `.github/scripts/lint/zlint.sh suppressed-errors --update`; zlint.sh says how.
+# Written by `.github/scripts/lint/zlint.sh suppressed-errors --update`.
 src/expr.zig	7613333f1b89398c	const n = std.unicode.utf8Encode(@intCast(c), &buf) catch unreachable;
 src/expr.zig	b854a1489067ccef	unreachable) catch n;
 src/github/http.zig	028fd2f114672af9	P.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPIDLE, std.mem.asBytes(&idle)) catch {};

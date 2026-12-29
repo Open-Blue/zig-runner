@@ -1,13 +1,7 @@
 #!/usr/bin/env bash
-# Writes the release's SBOM (SPDX 2.3, JSON) to stdout: the release binaries listed in SHA256SUMS
-# with their digests, and what is compiled into them: the Rust crates runner/rust/zr-net/Cargo.lock pins,
-# musl and libunwind (Zig's bundled copies), and Zig's standard library, from the Zig on PATH that built them.
-# The runner links nothing else, so that is everything. release.yml attests it for each binary and attaches it to
-# the release.
+# The software bill of materials of a release's binaries.
 #
-#   .github/scripts/release/sbom.sh v0.12.0 dist/SHA256SUMS > zig-runner.spdx.json
-#
-# Licenses are the ones docs/THIRD_PARTY.md gives; a package missing below is NOASSERTION until added.
+#   sbom.sh TAG SHA256SUMS > OUT.spdx.json
 set -euo pipefail
 
 tag=${1:?usage: sbom.sh TAG SHA256SUMS}
@@ -15,7 +9,6 @@ sums=${2:?usage: sbom.sh TAG SHA256SUMS}
 repo=${GITHUB_REPOSITORY:-Open-Blue/zig-runner}
 lock="$(dirname "$0")/../../../runner/rust/zr-net/Cargo.lock"
 
-# Cargo.lock's crates as "name version checksum" lines (the runner's own crate has no checksum).
 crates=$(awk '
 	/^\[\[package\]\]/ { name = ""; version = ""; sum = "" }
 	/^name = / { name = $3; gsub(/"/, "", name) }
@@ -26,7 +19,6 @@ zig_version=$(zig version)
 
 {
 	while read -r digest file; do
-		# A binary's debug info (build-binaries.sh) is no package: nothing runs from it.
 		[[ $file != *.debug ]] || continue
 		jq -n --arg file "$file" --arg digest "$digest" --arg tag "$tag" --arg repo "$repo" '{
 			kind: "binary", SPDXID: ("SPDXRef-Binary-" + ($file | gsub("[^A-Za-z0-9.-]"; "-"))), name: $file, versionInfo: $tag,

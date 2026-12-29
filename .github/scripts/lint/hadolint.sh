@@ -1,13 +1,5 @@
 #!/usr/bin/env bash
-# Lints the repository's Dockerfiles with hadolint (https://github.com/hadolint/hadolint): CI's
-# "Workflows" job. Every rule is on, at its own level, and any finding fails; one that is meant is
-# kept with `# hadolint ignore=DLxxxx` on the line before its instruction, after a comment that
-# says why (runner/Dockerfile has the examples).
-#
-# The binary is the release's, checked against the SHA-256 pinned here (the release's
-# checksums.sha256, which GitHub's own digest of each asset matches), as zlint.sh checks ZLint. A
-# new version (Dependabot's or by hand) fails here until its checksums are updated, from
-# `gh release view vX.Y.Z -R hadolint/hadolint --json assets`.
+# Lints the Dockerfiles. A finding that is meant: `# hadolint ignore=DLxxxx` above its instruction.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
@@ -36,9 +28,6 @@ if ! verified &>/dev/null; then
 fi
 chmod +x "$bin"
 
-# Not the oracle's fixtures: they are inputs to the Dockerfile builder, written to use what BuildKit
-# accepts (a relative WORKDIR, a root USER, ADD of a file, heredocs hadolint cannot parse) and to
-# be built as they are, so they are not meant to follow the rules.
 mapfile -t dockerfiles < <(git ls-files ':(glob)**/Dockerfile' ':(glob)**/Dockerfile.*' ':(glob)**/*.Dockerfile' ':(exclude)runner/tools/dockerfile_oracle')
 "$bin" "${dockerfiles[@]}"
 echo "hadolint: ${#dockerfiles[@]} Dockerfiles, no findings"

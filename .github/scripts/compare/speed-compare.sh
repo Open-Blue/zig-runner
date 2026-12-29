@@ -1,17 +1,7 @@
 #!/usr/bin/env bash
-# Whether jobs got slower: the same job on two builds of the runner, on one machine, in turns.
+# Whether jobs got slower: the same job on two builds of the runner, in turns.
 #
 #   speed-compare.sh BASE NEW [ROUNDS] [RUNS]    two runner binaries (e2e.sh build)
-#
-# Each round starts a new Gitea and a new store for each build (forge-live.sh --speed), the order
-# reversed every other round so that a drift of the machine falls on both, and runs the job RUNS
-# times (default 10; the first, which fills the store, is not counted) in ROUNDS rounds (default 2).
-# The times are the runner's own (native/phases.zig), so waiting for Gitea is not in them. The
-# steps' commands (`run`) are listed but left out of the total: they are the job's, not the runner's.
-#
-# It prints a table (Markdown, also to GITHUB_STEP_SUMMARY). A slower time is no failure, as a clock
-# on a shared machine says where to look and not whether the code works, unless SPEED_LIMIT says
-# from how many percent it is one: the weekly run's, so that a clear slowdown opens its issue.
 set -euo pipefail
 usage="usage: speed-compare.sh BASE NEW [ROUNDS] [RUNS]"
 declare -A bin=([base]=$(realpath "${1:?$usage}") [new]=$(realpath "${2:?$usage}"))
@@ -25,7 +15,6 @@ for ((round = 1; round <= rounds; round++)); do
 	((round % 2)) || order=(new base)
 	for build in "${order[@]}"; do
 		"$here/../e2e/forge-live.sh" --forge gitea --bin "${bin[$build]}" --out "$out/$build-$round" --speed "$((runs + 1))" >&2
-		# The first job fills the store: not counted.
 		grep -a "native phases (ms): " "$out/$build-$round/runner.log" | tail -n +2 | sed "s/^/$build /" >>"$out/phases"
 	done
 done

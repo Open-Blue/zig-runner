@@ -1,15 +1,11 @@
 #!/usr/bin/env bash
-# The default image's pinned tools (runner/src/steps/set_up.zig, `Tools`) against the versions
-# GitHub's own image lists: they are pinned to match it, and nothing else says when it moves on.
+# The default image's pinned tools against the versions GitHub's own image lists.
 #
 #   image-tools.sh    exits 1 when a tool differs, with a line for each
-#
-# A list that cannot be fetched, or no longer names a tool, fails too: it is never taken for a match.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 readmes=${IMAGE_TOOLS_URL:-https://raw.githubusercontent.com/actions/runner-images/main/images/ubuntu}
 
-# pin RELEASE FIELD: the release's own pin, or the default of all of them.
 pin() {
 	awk -v release="$1" -v field="$2" '
 		{ if (match($0, "^ *(\\." field "|" field ": \\[\\]const u8) = \"[^\"]*\"")) { split(substr($0, RSTART, RLENGTH), q, "\""); v = q[2] } else v = "" }

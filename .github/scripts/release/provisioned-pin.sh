@@ -1,21 +1,9 @@
 #!/usr/bin/env bash
-# The pre-provisioned default images (runner/src/steps/provisioned.zig) and their pin
-# (runner/src/steps/provisioned_pin.zig): the one place that reads and writes both.
+# The provisioned default images: what they are made from, their tags and their pinned digests.
 #
-#   provisioned-pin.sh check         what CI's "Workflows" job runs: the pin, if there is one, names an
-#                                    index on ghcr.io that covers linux/amd64 and linux/arm64, whose
-#                                    bytes hash to the pinned digest, and whose images carry the label
-#                                    the workflow gave them: the fingerprint the pin says. (That the
-#                                    fingerprint is this build's, the script's and the base image's, is
-#                                    a unit test's; this is that the registry holds what the pin says.)
-#   provisioned-pin.sh fingerprints  JSON for the workflow: per variant (24.04-root, ...), the image to build
-#                                    on, the fingerprint to tag with, and the script to run, all printed
-#                                    by the runner itself, so no second copy of the script exists.
-#   provisioned-pin.sh update        writes the pin from ghcr.io's tags of the current fingerprints:
-#                                    run it after the "provisioned image" workflow published them.
-#
-# `fingerprints` and `update` compile the runner (ZIG_RUNNER_BIN names one already built).
-# A registry that cannot be reached exits 75 (EX_TEMPFAIL), which CI tries again.
+#   provisioned-pin.sh check           the registry has what the pin names; exits 75 if it cannot ask
+#   provisioned-pin.sh fingerprints    what to build and how to tag it, as JSON
+#   provisioned-pin.sh update          pins what the "provisioned image" workflow published
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
@@ -23,18 +11,14 @@ pin_file=runner/src/steps/provisioned_pin.zig
 registry=https://ghcr.io/v2/open-blue/zig-runner-base
 label=dev.zig-runner.provision-fingerprint
 accept='application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
-# As provisioned.zig names them (`Variant`).
 variants=(24.04-root 24.04-runner 26.04-root 26.04-runner)
 
-# pin_of VARIANT FIELD: the field (fingerprint or digest) of the variant's pin.
-pin_of() {
+pin_of() { # VARIANT FIELD
 	awk -v v="$1" -v f="$2" 'index($0, ".@\"" v "\" = ") {
 		if (match($0, "\\." f " = \"[^\"]*\"")) { split(substr($0, RSTART, RLENGTH), part, "\""); print part[2] }
 	}' "$pin_file"
 }
 
-# runner_bin: sets `bin` to a runner binary (ZIG_RUNNER_BIN, or one compiled here, removed when this
-# script ends). Not in a command substitution: its cleanup would run before the binary is used.
 bin=''
 build_dir=''
 cleanup() { [[ -z $build_dir ]] || rm -rf "$build_dir"; }
@@ -46,7 +30,6 @@ runner_bin() {
 		return
 	fi
 	build_dir=$(mktemp -d)
-	# The module graph is zig-modules.sh's, as for every build here; the version is no matter.
 	printf 'provisioned-pin' >"$build_dir/version"
 	pushd runner >/dev/null
 	# shellcheck source=.github/scripts/build/zig-modules.sh
@@ -75,10 +58,7 @@ get_token() {
 }
 
 token=''
-# fetch KIND DIGEST OUT: a manifest or blob by digest, anonymously (the token asked for once). The
-# registry is trusted for nothing: bytes that do not hash to the digest are refused. -L: ghcr.io
-# answers a blob with a redirect to its storage, to which curl does not send the token on.
-fetch() {
+fetch() { # KIND DIGEST OUT: a manifest or blob by digest, anonymously
 	if [[ -z $token ]]; then
 		token=$(get_token) || {
 			echo "provisioned-pin: could not get an anonymous token from ghcr.io" >&2
@@ -142,7 +122,6 @@ update() {
 	plan=$(fingerprints)
 	for v in "${variants[@]}"; do
 		fp=$(jq -r --arg v "$v" '.[$v].fingerprint' <<<"$plan")
-		# The tag's index digest, as the registry reports it.
 		digest=$(curl -fsS --retry 2 -o /dev/null -D - -H "Authorization: Bearer $token" -H "Accept: $accept" \
 			"$registry/manifests/$fp-$v" | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }') || digest=''
 		if [[ -z $digest ]]; then
@@ -160,7 +139,6 @@ case ${1:-} in
 fingerprints) fingerprints ;;
 update) update ;;
 check)
-	# An unpinned variant needs no registry at all.
 	for v in "${variants[@]}"; do
 		status=0
 		check_variant "$v" || status=$?

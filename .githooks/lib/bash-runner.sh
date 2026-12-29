@@ -1,15 +1,7 @@
 #!/usr/bin/env bash
-# Runs a hook's checks (.githooks/checks.sh) with nothing but bash, where lefthook is not there:
-# the same checks, run the same way (check.sh), shown as lefthook shows them. While they run, a
-# live list: a spinner, a clock and the latest line of each running check. As each ends, its name
-# beside a bar, teal when it passed and red, with its output, when it failed. Then a summary of
-# every check ([✓] [✗] [-]) with its time, why one was skipped, and what to do about a failure.
+# Runs a hook's checks with bash alone, where lefthook is not there.
 #
-#   .githooks/lib/bash-runner.sh HOOK [--tag TAG]... [--job NAME]...
-#
-# --tag and --job pick checks, as lefthook's do; LEFTHOOK_EXCLUDE=tag,... leaves some out (shown as
-# skipped). A group= runs one check at a time, and the rest are skipped after one fails.
-# run-checks.sh picks this runner or lefthook.
+#   bash-runner.sh HOOK [--tag TAG]... [--job NAME]...
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=.githooks/lib/load.sh
@@ -36,15 +28,12 @@ if [[ -z ${ZR_CHANGED:-} ]]; then
 fi
 export ZR_CHANGED
 
-# has_tag "a,b" "a,c": whether the two lists share a tag.
-has_tag() {
+has_tag() { # A,B A,C: whether the lists share a tag
 	local t
 	for t in ${1//,/ }; do [[ ,$2, != *",$t,"* ]] || return 0; done
 	return 1
 }
 
-# Which checks run: picked by --tag and --job (the others are not listed), and of those, skipped by
-# LEFTHOOK_EXCLUDE's tags or a change that does not need it (load.sh, not_needed).
 idx=() skipped=()
 for i in "${!c_names[@]}"; do
 	if ((${#tags_wanted[@]} + ${#jobs_wanted[@]})); then
@@ -72,9 +61,6 @@ now() { date +%s.%N; }
 secs() { awk -v a="$1" -v b="$2" 'BEGIN{d=b-a; if (d<1) printf "%dms", d*1000; else printf "%.2fs", d}'; }
 log_of() { printf '%s/%02d.log' "$logs" "$1"; }
 
-# A unit runs its checks one after another, each into its own log, writing NN.began when one starts
-# and NN.status ("CODE END") when it ends; after a failure the rest get "skip:REASON". A check of no
-# group is a unit of its own; a group is one unit; a piped hook is one unit of them all.
 run_unit() {
 	local i failed=""
 	for i; do
@@ -117,10 +103,6 @@ done
 
 dim=$'\033[2m' red=$'\033[31m' green=$'\033[32m' grey=$'\033[90m' off=$'\033[0m'
 spin_c=$'\033[38;5;66m'
-# The bar: ▎, a quarter block on the cell's left edge, which terminals draw themselves, to the pixel.
-# A muted teal and a muted red of the same lightness (lefthook.yml's colours): red beside blue on a
-# dark background seems to sit apart (chromostereopsis), the brighter the more, and a brighter line
-# seems wider (irradiation).
 bar=▎ bar_ok=$'\033[38;5;66m' bar_bad=$'\033[38;5;131m'
 spin=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
 tty=false
@@ -136,8 +118,7 @@ clear_live() {
 	printf '\033[%dA' "$shown" >&2
 	shown=0
 }
-# The live list: the checks running now, redrawn in place.
-draw() {
+draw() { # the checks running now, redrawn in place
 	local i t last
 	t=$(now)
 	clear_live
@@ -173,7 +154,6 @@ while ((running > 0)); do
 			printf '%s%s%s %s %s❯%s\n' "$bar_ok" "$bar" "$off" "${c_names[i]}" "$dim" "$off" >&2
 			sed "s/^/$bar_ok$bar$off   $dim/; s/\$/$off/" "$(log_of "$i")" >&2
 		else
-			# One unbroken bar: red down the failing check's output too.
 			printf '%s%s%s %s%s ❯ exit status %s%s\n' "$bar_bad" "$bar" "$off" "$red" "${c_names[i]}" "$code" "$off" >&2
 			sed "s/^/$bar_bad$bar$off   /" "$(log_of "$i")" >&2
 		fi

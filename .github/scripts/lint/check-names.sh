@@ -1,20 +1,8 @@
 #!/usr/bin/env bash
-# Checks that each check a branch ruleset requires is a job of a workflow that runs on pull
-# requests and in the merge queue (read from the API; skipped, saying so, where the rulesets cannot
-# be read): a required check renamed or removed in a workflow and not in the ruleset holds every
-# pull request.
-#
-# A job's name is its `name:`, or its id, with `${{ matrix.KEY }}` filled in from its matrix (a
-# name this cannot fill in is said, and not checked). CI's Workflows job and the pre-push hook run
-# this.
-#
-#   check-names.sh
+# Every check that a branch ruleset requires is a job that runs on pull requests and in the merge queue.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
-# In CI a ruleset that cannot be read is a failure, naming why: the check was skipped quietly
-# there when the image lost `gh`, and a required check renamed in one place went unseen. Outside
-# CI (the pre-push hook, a laptop without a login) it is skipped, and said so.
 unreadable() {
 	if [[ ${GITHUB_ACTIONS:-} == true ]]; then
 		echo "::error title=check-names cannot read the rulesets::$1 (runner image ${ImageOS:-unknown} ${ImageVersion:-unknown})"

@@ -1,15 +1,7 @@
 #!/usr/bin/env bash
-# A ratchet on the casts and assertions that skip Zig's checks, in runner/src: how many times each
-# appears may go down, never up, without unsafe-ratchet.baseline (beside this script) being
-# raised in the same change, where a reviewer sees it. CI's "Workflows" job runs this.
+# The casts and assertions that skip Zig's checks may go down, never up, without a new baseline.
 #
-#   .github/scripts/lint/unsafe-ratchet.sh            check the counts against the baseline
-#   .github/scripts/lint/unsafe-ratchet.sh --update   write the current counts as the baseline
-#   .github/scripts/lint/unsafe-ratchet.sh --staged   check what is staged (git's index), as the
-#                                                pre-commit hook does, not the working tree
-#
-# Whole-line comments are left out, so a comment may name a construct; code is counted per
-# occurrence, not per line.
+#   unsafe-ratchet.sh [--update | --staged]    --staged reads git's index, as the pre-commit hook does
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
@@ -19,8 +11,7 @@ constructs=('@bitCast' '@ptrCast' '@alignCast' '@intCast' '@ptrFromInt' 'catch u
 staged=false
 [[ ${1:-} != --staged ]] || staged=true
 
-# The code's lines, whole-line comments left out: the working tree's files, or the index's.
-code() {
+code() { # the lines that are not comments, from the files or git's index
 	if $staged; then
 		git grep --cached -h -v -E '^[[:space:]]*//' -- 'runner/src/*.zig' 'runner/src/**/*.zig' || true
 	else

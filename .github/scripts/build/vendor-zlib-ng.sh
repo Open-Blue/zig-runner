@@ -1,19 +1,8 @@
 #!/usr/bin/env bash
-# The zlib-ng the runner inflates gzip layers with (runner/vendor/zlib-ng), vendored from its git
-# repository, pinned by tag and commit here (a commit names its tree: git checks it). Only the
-# inflater's files and the headers they include, copied unchanged, and three headers zlib-ng's
-# CMake would generate, made here as it makes them: zconf-ng.h and zlib_name_mangling-ng.h from
-# their templates with nothing set, and zlib-ng.h from its template without a symbol prefix. The
-# shims for a build without a libc are the runner's own (runner/vendor/shim).
+# The vendored zlib-ng (runner/vendor/zlib-ng), pinned here by tag and commit.
 #
 #   vendor-zlib-ng.sh           replaces runner/vendor/zlib-ng with the pinned release's files
 #   vendor-zlib-ng.sh --check   fails when the vendored files differ from it (CI's "Workflows" job)
-#
-# To update (by hand: move `tag`, and this check then fails until `commit` follows): set `commit`
-# to what `git ls-remote
-# https://github.com/zlib-ng/zlib-ng <tag>` says, run this, and build both targets (zig-modules.sh and runner/build.zig list the C files, which
-# arch_functions.h and functable.c may change). A fetch that fails exits 75 (EX_TEMPFAIL), which
-# the CI step tries again.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
@@ -37,8 +26,6 @@ files=(
 	trees_tbl.h zbuild.h zendian.h zmemory.h zutil.c zutil.h zutil_p.h
 )
 
-# The tag must still name the pinned commit: a change that moves only `tag` fails here,
-# with the commit to pin in its message.
 named=$(git ls-remote https://github.com/zlib-ng/zlib-ng "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n1 | cut -f1) || {
 	echo "vendor-zlib-ng: could not look up zlib-ng $tag" >&2
 	exit 75
@@ -63,7 +50,6 @@ git -C "$src" checkout -q FETCH_HEAD
 	exit 1
 }
 
-# The generated headers, as CMake makes them for this build (no symbol prefix, nothing configured).
 generated="$scratch/generated"
 mkdir -p "$generated"
 cp "$src/zconf-ng.h.in" "$generated/zconf-ng.h"
@@ -88,7 +74,6 @@ if [[ ${1:-} == --check ]]; then
 			status=1
 		}
 	done
-	# Nothing else may be in the directory.
 	expected=$(printf '%s\n' "${files[@]}" zconf-ng.h zlib-ng.h zlib_name_mangling-ng.h | sort)
 	found=$(cd "$dest" && find . -type f | sed 's|^\./||' | sort)
 	[[ $expected == "$found" ]] || {

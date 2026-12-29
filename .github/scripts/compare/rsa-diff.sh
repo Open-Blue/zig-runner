@@ -1,10 +1,5 @@
 #!/usr/bin/env bash
-# Compares the runner's RS256 signing (ring, through zr-net's zr_net_rs256_sign and
-# runner/src/zr_net.zig's rs256Sign, for the JIT runner's and a GitHub App's JWTs) with Go's
-# crypto/rsa SignPKCS1v15 on random keys and messages: runner/tools/rsadiff (Go) makes the keys
-# and signs, runner/tools/rsacorpus.zig signs the same messages through the library call and prints
-# every signature that is not the same byte for byte, and every key refused that should not be,
-# with its key. Needs Go, and builds the network library (build-zr-net.sh, the pinned Rust).
+# RS256 signatures against Go's, byte for byte, on random keys and messages.
 #
 #   rsa-diff.sh [messages] [seed]     defaults: 2000, 1
 set -euo pipefail

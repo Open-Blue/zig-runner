@@ -1,18 +1,5 @@
 #!/usr/bin/env bash
-# The hardening every release binary must have, checked with checksec (slimm609/checksec, the Go
-# rewrite), which fails on any it lacks (docs/CI.md, "Hardening"):
-#
-#   nx             a non-executable stack
-#   separate_code  W^X: no segment both writable and executable, code apart from data
-#   pie            a position-independent executable (static PIE), so the kernel loads it at a
-#                  random address
-#   relro          full RELRO: what the loader relocates is read-only before the runner's own code
-#                  runs (static PIE, BIND_NOW)
-#
-# Run on both binaries by CI's Release builds, on every change that can affect them, and by the
-# release before anything is published. The download is checked against the checksum checksec's
-# release publishes (checksec_checksums.sha512), pinned here, so a changed or replaced tarball fails
-# the job; a new version (Dependabot's or by hand) fails until its checksum is updated.
+# The release binaries' hardening: PIE, RELRO, no executable stack (docs/CI.md, "Hardening").
 #
 #   checksec.sh BINARY...
 set -euo pipefail
@@ -22,7 +9,6 @@ set -euo pipefail
 }
 
 version=3.2.0
-# checksec_<version>_linux_<arch>.tar.gz in the release's checksec_checksums.sha512.
 case $(uname -m) in
 x86_64)
 	arch=amd64
@@ -51,7 +37,6 @@ tar -xzf "$dir/checksec.tar.gz" -C "$dir" checksec
 
 status=0
 for bin in "$@"; do
-	# --no-warnings: the aarch64 binary, read on x86_64, draws "missing libc", for FORTIFY alone.
 	"$dir/checksec" file "$bin" --no-banner --no-warnings --color never \
 		--fail-if nx,separate_code,pie,relro || status=1
 done

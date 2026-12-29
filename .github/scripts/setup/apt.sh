@@ -1,54 +1,18 @@
 #!/usr/bin/env bash
-# apt for CI, which keeps working when Ubuntu's own archive does not (archive.ubuntu.com,
-# azure.archive.ubuntu.com, security.ubuntu.com and ports.ubuntu.com all failed to resolve for
-# hours on 2026-11-11, and every job that used apt failed with them).
+# Installs Ubuntu packages, from a mirror when the archive does not answer.
 #
-#   sudo .github/scripts/setup/apt.sh install [apt-get options] PACKAGE[=VERSION]...
-#       apt-get update and install against the sources the machine has. On Ubuntu, if either
-#       fails, the sources are pointed at the first fallback mirror for the machine's architecture,
-#       main archive and -security alike, and both are run again; then at the next one. When none
-#       works the sources are put back as they were and the script fails. Elsewhere (Debian, say)
-#       there is no fallback: the configured sources alone, bounded as on Ubuntu.
-#   apt.sh mirror-prefix ARCH CODENAME
-#       For a container build, which has no apt.sh: prints a shell command, ending in "&& ", that
-#       repoints the container's sources at a fallback mirror, or prints nothing when the primary
-#       archive answers (or no mirror does). A caller puts it in front of the build's own script.
-#   apt.sh mirror-suffix
-#       The command, starting with " && ", that undoes mirror-prefix: after the build's script, so a
-#       published image's sources are exactly what they would be without the fallback.
-#   apt.sh probe ARCH CODENAME
-#       One line on how the primary archive answers now (status and time, or curl's error), for a
-#       job waiting on a build to log. Always exits 0.
-#
-# Every choice, and every probe behind it, is said on stderr (`apt.sh: …`), so a job's log names a
-# slow or silent archive and the mirror taken instead of showing a build that seems to hang.
-#
-# The trust is unchanged. Only the URIs are rewritten: the keyrings (Signed-By) stay Ubuntu's, and
-# apt checks every index and package against them, so a mirror can serve only what Ubuntu signed.
-# The mirrors are plain http as Ubuntu's own archive is: a fresh container has no ca-certificates
-# to check https with. They carry the same pockets as the archive (release, -updates, -security),
-# so a pinned package=version resolves as it does there.
-#
-# Environment, to try it against fakes: APT_DIR (default /etc/apt), APT_MIRRORS (space
-# separated, replaces the list for the architecture), APT_PRIMARY_PROBE (the URL that tells whether
-# the primary archive answers).
+#   apt.sh install [apt-get options] PACKAGE[=VERSION]...    as root
+#   apt.sh mirror-prefix ARCH CODENAME    for a container build: the command that picks a mirror
+#   apt.sh mirror-suffix                  and the one that puts the sources back
+#   apt.sh probe ARCH CODENAME            one line on how the archive answers now
 set -euo pipefail
 
 apt_dir=${APT_DIR:-/etc/apt}
-# Where mirror-prefix keeps the container's own sources, until mirror-suffix puts them back.
 backup=/var/tmp/zig-runner-apt-orig
 
-# The first mirror that answers is used. Kept to ones that carry every pocket (checked 2026-11-11
-# for noble and resolute); ubuntu-ports (arm64) is not on kernel.org.
 amd64_mirrors="http://mirrors.edge.kernel.org/ubuntu/ http://mirror.us.leaseweb.net/ubuntu/"
 arm64_mirrors="http://mirrors.ocf.berkeley.edu/ubuntu-ports/ http://ftp.tu-chemnitz.de/pub/linux/ubuntu-ports/"
 
-# GitHub's hosted runners list the archive in /etc/apt/apt-mirrors.txt (azure.archive first, then
-# archive and security, which sources.list.d/ubuntu.sources names as mirror+file:), so that file is
-# rewritten too.
-#
-# The hosts of Ubuntu's own archive, as they appear in a source's URI (regional and cloud names
-# included), and nothing else: other repositories on the machine are left alone.
 official='https?://[A-Za-z0-9.]*(archive|security|ports)[.]ubuntu[.]com/ubuntu(-ports)?/?'
 
 mirrors_for() {
@@ -62,8 +26,7 @@ mirrors_for() {
 	esac
 }
 
-# The path of the archive's own index for CODENAME, on the primary archive of ARCH.
-primary_probe() {
+primary_probe() { # ARCH CODENAME: the archive's own index
 	if [[ -n ${APT_PRIMARY_PROBE:-} ]]; then
 		echo "$APT_PRIMARY_PROBE"
 	elif [[ $1 == amd64 ]]; then
@@ -73,13 +36,7 @@ primary_probe() {
 	fi
 }
 
-# Whether URL answers within seconds. apt itself is slow to give up on a name that does not
-# resolve (minutes, with its retries), so each archive and mirror is asked with curl first. With no
-# curl (a bare container) everything is taken to answer, and apt's own failure decides.
-#
-# What it found is left in `probe_said` (the URL, its HTTP status and time, or curl's error), for the
-# job's log: a slow or silent archive is then named there, not left to look like a hung build.
-answers() {
+answers() { # URL: within seconds; what it said is in `probe_said`
 	if ! command -v curl >/dev/null; then
 		probe_said="$1: not probed (no curl), taken to answer"
 		return 0
@@ -90,30 +47,23 @@ answers() {
 	if ((rc == 0)); then
 		probe_said="$1 answered: $said"
 	else
-		# curl says its error once per try: the last is enough. It retries only what may pass (a
-		# timeout, a refused connection, 5xx), so a 404 is one try.
 		probe_said="$1 failed (curl exit $rc, last try $said: $(tail -n 1 "$errors")); up to 3 tries of at most 10 s each"
 	fi
 	rm -f "$errors"
 	return "$rc"
 }
 
-# The sed command that points every Ubuntu archive URI at MIRROR, over the source files in DIR.
-rewrite_command() {
+rewrite_command() { # MIRROR DIR: the sed command that points the sources in DIR at it
 	printf '%s' "mkdir -p $backup && cp -a --parents $2/sources.list $2/sources.list.d $2/apt-mirrors.txt $backup 2>/dev/null; " \
 		"for f in $2/sources.list $2/sources.list.d/*.sources $2/sources.list.d/*.list $2/apt-mirrors.txt; do " \
 		"[ -f \"\$f\" ] && sed -i -E 's#$official#$1#g' \"\$f\"; done; true"
 }
 
-# The command that puts a container's sources back as mirror-prefix found them, for the end of a
-# build whose image is published: the image must not keep the mirror (only the lists, which the
-# provision script removes itself). Printed with its " && ", to go after the build's own script.
 mirror_suffix() {
 	printf ' && %s' "cp -a $backup/${1:?apt dir}/. $1/ && rm -rf $backup"
 }
 
-# Its choice and every probe behind it are said on stderr, in the job's log; stdout is the command.
-mirror_prefix() {
+mirror_prefix() { # ARCH CODENAME: prints the command; what it probed goes to stderr
 	local arch=${1:?arch} codename=${2:?codename} mirror
 	if answers "$(primary_probe "$arch" "$codename")"; then
 		echo "apt.sh: $probe_said; the container keeps its own sources" >&2
@@ -131,8 +81,7 @@ mirror_prefix() {
 	echo "apt.sh: no fallback mirror answered either; the container keeps its own sources" >&2
 }
 
-# One line on how the primary archive of ARCH answers now, for a waiting job's log; never fails.
-probe_primary() {
+probe_primary() { # ARCH CODENAME: never fails
 	answers "$(primary_probe "${1:?arch}" "${2:?codename}")" || true
 	echo "$probe_said"
 }
@@ -149,8 +98,7 @@ apt_install() {
 	}
 	arch=$(dpkg --print-architecture)
 
-	# One apt-get update and install, each bounded, so a dead archive costs minutes, not the job.
-	attempt() {
+	attempt() { # each step has a time limit
 		local opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
 		timeout 300 apt-get update -q --error-on=any "${opts[@]}" &&
 			DEBIAN_FRONTEND=noninteractive timeout 600 apt-get install -y -q "${flags[@]}" "${opts[@]}" "$@"
@@ -158,16 +106,12 @@ apt_install() {
 
 	codename=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release)
 
-	# The fallback mirrors are Ubuntu's, and so is the probe: on Debian, or anything else, there is
-	# no archive of ours to check or replace, so the machine's own sources are used, bounded as
-	# always. Probing Ubuntu's archive for trixie answered 404, and every mirror after it.
 	if [[ $(sed -n 's/^ID=//p' /etc/os-release | tr -d '"') != ubuntu ]]; then
 		echo "apt.sh: not Ubuntu; installing from the configured sources, with no fallback mirror" >&2
 		attempt "$@"
 		return
 	fi
 
-	# The sources as configured, when their archive answers.
 	if answers "$(primary_probe "$arch" "$codename")"; then
 		echo "apt.sh: $probe_said; installing from the configured sources" >&2
 		attempt "$@" && return 0
@@ -176,7 +120,6 @@ apt_install() {
 		echo "apt.sh: $probe_said" >&2
 	fi
 
-	# The originals, kept so each mirror is tried from them, and put back when none works.
 	saved=$(mktemp -d)
 	sources=("$apt_dir/sources.list" "$apt_dir"/sources.list.d/*.sources "$apt_dir"/sources.list.d/*.list "$apt_dir/apt-mirrors.txt")
 	local f
@@ -223,7 +166,6 @@ probe)
 	probe_primary "$@"
 	;;
 mirror-list)
-	# The default mirrors of ARCH, one per line.
 	APT_MIRRORS='' mirrors_for "${2:?ARCH}" | tr ' ' '\n'
 	;;
 *)
