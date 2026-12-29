@@ -48,7 +48,7 @@ run=()
 filter=()
 if [[ ${ZIG_TEST_NATIVE_AS_ROOT:-} == 1 ]]; then
 	filter=(--test-filter native)
-	root_env=ZIG_RUNNER_TEST_EXE,ZIG_RUNNER_TEST_ZIG,ZIG_RUNNER_REQUIRE_NATIVE,ZIG_RUNNER_SERVICE_IMAGES,ZIG_RUNNER_DOCKERFILE_ORACLE,ZIG_RUNNER_DOCKERFILE_ORACLE_ONLY,ZIG_TEST_STORE_STRESS_SECONDS,ZIG_TEST_STORE_STRESS_PROCS,ZIG_TEST_STORE_STRESS_SEED,ZIG_TEST_CANCEL_SWEEP,ZIG_TEST_CANCEL_SWEEP_SEED,ZIG_TEST_SHARDS,ZIG_TEST_SHARD_MB,ZIG_TEST_PART,ZIG_TEST_TIMES,ZIG_TEST_HEAVY_CHECK,ZIG_TEST_FULL,ZIG_TEST_SANITIZE_THREAD,TSAN_OPTIONS
+	root_env=ZIG_RUNNER_TEST_EXE,ZIG_RUNNER_TEST_ZIG,ZIG_RUNNER_REQUIRE_NATIVE,ZIG_RUNNER_SERVICE_IMAGES,ZIG_RUNNER_DOCKERFILE_ORACLE,ZIG_RUNNER_DOCKERFILE_ORACLE_ONLY,ZIG_TEST_STORE_STRESS_SECONDS,ZIG_TEST_STORE_STRESS_PROCS,ZIG_TEST_STORE_STRESS_SEED,ZIG_TEST_CANCEL_SWEEP,ZIG_TEST_CANCEL_SWEEP_SEED,ZIG_TEST_SHARDS,ZIG_TEST_SHARD_MB,ZIG_TEST_PART,ZIG_TEST_TIMES,ZIG_TEST_HEAVY_CHECK,ZIG_TEST_FULL,ZIG_TEST_MIN_PASSED,ZIG_TEST_SANITIZE_THREAD,TSAN_OPTIONS
 	if [[ ${ZIG_TEST_OLDEST_KERNEL:-} == 1 ]]; then
 		OLDEST_KERNEL_PATHS=$(printf '%s\n' "$scratch" "$ZIG_RUNNER_TEST_ZIG" "${ZIG_RUNNER_SERVICE_IMAGES:-}")
 		export OLDEST_KERNEL_PATHS
@@ -76,19 +76,12 @@ if [[ ${ZIG_TEST_IN_CONTAINER:-} == 1 ]]; then
 	done
 	cat >"$scratch/in-container" <<'SCRIPT'
 #!/usr/bin/env bash
-set -uo pipefail
+set -euo pipefail
 image=$1 scratch=$2 shards=$3 bin=$4
 read -ra extra <<<"${ZIG_TEST_CONTAINER_ARGS:-}"
-docker run --rm --init --user "$(id -u):$(id -g)" -w /tmp "${extra[@]}" \
+exec docker run --rm --init --user "$(id -u):$(id -g)" -w /tmp "${extra[@]}" \
 	-v "$scratch:$scratch:ro" \
-	-e ZIG_RUNNER_TEST_EXE -e ZIG_TEST_SHARDS -e ZIG_TEST_SHARD_MB -e ZIG_TEST_FULL -e ZIG_TEST_TIMES "$image" "$shards" "$bin" 2>&1 | tee "$scratch/container.log"
-status=${PIPESTATUS[0]}
-passed=$(sed -n 's/^\([0-9][0-9]*\) passed;.*/\1/p' "$scratch/container.log" | tail -n 1)
-if ((status == 0)) && ((${passed:-0} < ${ZIG_TEST_MIN_PASSED:-1})); then
-	echo "zig-test.sh: ${passed:-0} tests passed in the container, fewer than the ${ZIG_TEST_MIN_PASSED:-1} expected" >&2
-	exit 1
-fi
-exit "$status"
+	-e ZIG_RUNNER_TEST_EXE -e ZIG_TEST_SHARDS -e ZIG_TEST_SHARD_MB -e ZIG_TEST_FULL -e ZIG_TEST_TIMES -e ZIG_TEST_MIN_PASSED="${ZIG_TEST_MIN_PASSED:-1}" "$image" "$shards" "$bin"
 SCRIPT
 	chmod +x "$scratch/in-container"
 	run+=("$scratch/in-container" "$image" "$scratch")

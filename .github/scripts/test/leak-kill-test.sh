@@ -14,15 +14,15 @@ cleanup() {
 trap cleanup EXIT
 cd "$scratch"
 
-"$bin" >"$scratch/first.log" 2>&1 &
+ZIG_TEST_FULL=1 "$bin" >"$scratch/first.log" 2>&1 & # the deepest chain, so there is time to kill it
 pid=$!
 tries=0
 until [[ -n $(find .zig-cache/tmp -mindepth 300 -maxdepth 300 -type d -print -quit 2>/dev/null) ]]; do
 	if ! kill -0 "$pid" 2>/dev/null; then
 		cat "$scratch/first.log" >&2
-		echo "leak-kill-test: the test ended before its chain was deep (skipped here?); nothing to kill" >&2
+		echo "leak-kill-test: the test ended before its chain was deep (skipped here?), so the check checks nothing" >&2
 		pid=
-		exit 0
+		exit 1
 	fi
 	tries=$((tries + 1))
 	if ((tries > 3000)); then

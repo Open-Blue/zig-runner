@@ -27,6 +27,10 @@ npm-debug.log*
 # Runner work directories
 _work/
 
+# What an agent keeps for itself
+.claude/worktrees/
+.claude/settings.local.json
+
 # Editors and OS
 .vscode/
 .idea/

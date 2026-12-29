@@ -518,6 +518,7 @@ jobs:
       - name: Every test, in full
         env:
           ZIG_TEST_FULL: "1"
+          ZIG_TEST_MIN_PASSED: "1540"
           ZIG_TEST_TIMES: "1"
         run: .github/scripts/test/zig-test.sh
 

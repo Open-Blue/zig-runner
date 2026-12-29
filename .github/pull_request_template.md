@@ -14,6 +14,10 @@
 
 <!-- The tests that fail before this change and pass after, and what you ran: `zig build test`, the native tests as root, ThreadSanitizer, `e2e.sh`... Say where (machine, architecture, root or rootless). -->
 
+## Review
+
+<!-- Who reviewed it without having written it, what they found, and what you did about each point. -->
+
 ## After the merge
 
 - [ ] I will check that `main`'s own CI, which runs on prod (arm64, 16 KiB pages, overlayfs), is green for this commit.

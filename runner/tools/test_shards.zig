@@ -33,6 +33,8 @@
 //! shard's busy time and test count before the totals line; off by default (only the five slowest
 //! tests past 2 s are named). `ZIG_TEST_FULL=1` is read by the tests, not here: it runs their
 //! exhaustive sweeps (CONTRIBUTING.md, "Run the tests").
+//! ZIG_TEST_MIN_PASSED=N fails a run in which fewer tests passed, so tests that were lost, or that
+//! skip where they should run, are noticed.
 //!
 //! A leak check, like the allocator's for memory, for the temporary directories `std.testing.tmpDir`
 //! makes (`.zig-cache/tmp`, under the working directory): what is there after the run, and was not
@@ -424,6 +426,7 @@ pub fn main(init: std.process.Init) !u8 {
     const tsan = if (init.environ_map.get("ZIG_TEST_SANITIZE_THREAD")) |v| std.mem.eql(u8, v, "1") else false;
     const wanted = try shardsInMemory(arena, io, init.environ_map, try shardCount(init.environ_map), tsan);
     const part = try partOf(init.environ_map);
+    const least = try leastPassed(init.environ_map);
     const age_s = ageOf(init.environ_map);
     // What the sweep and the leak check say goes to a buffer, printed here: their own tests read it
     // instead, and stay silent (a test step that writes to stderr is shown as `run test w` with a
@@ -526,7 +529,27 @@ pub fn main(init: std.process.Init) !u8 {
     std.debug.print("{d} passed; {d} skipped; {d} failed ({d} shards, {d:.1} s).\n", .{
         run.passed.load(.monotonic), run.skipped.load(.monotonic), failed, shards, seconds,
     });
-    return if (failed == 0) 0 else 1;
+    const passed = run.passed.load(.monotonic);
+    if (passed < least)
+        std.debug.print("{d} tests passed, fewer than the {d} expected: tests were removed, or skip where they should run. If that is meant, lower the number and say why in the pull request.\n", .{ passed, least });
+    return if (failed == 0 and passed >= least) 0 else 1;
+}
+
+/// ZIG_TEST_MIN_PASSED, or 0.
+fn leastPassed(environ_map: *const std.process.Environ.Map) !usize {
+    const text = environ_map.get("ZIG_TEST_MIN_PASSED") orelse return 0;
+    return std.fmt.parseUnsigned(usize, text, 10) catch {
+        std.debug.print("ZIG_TEST_MIN_PASSED={s}: a number of tests\n", .{text});
+        return error.InvalidMinPassed;
+    };
+}
+
+test "ZIG_TEST_MIN_PASSED is the fewest tests that must pass, none when unset" {
+    var environ_map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ_map.deinit();
+    try std.testing.expectEqual(0, try leastPassed(&environ_map));
+    try environ_map.put("ZIG_TEST_MIN_PASSED", "3");
+    try std.testing.expectEqual(3, try leastPassed(&environ_map));
 }
 
 /// Where each test's time is kept between runs, for `longestFirst`: in the build's cache, never
