@@ -10,7 +10,7 @@ const net_client = @import("../net_client.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const version = "2.338.0";
+pub const version = "2.339.1";
 
 pub const Settings = struct {
     agent_id: u64,
