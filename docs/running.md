@@ -8,6 +8,7 @@ How to install the runner, decide what it may run, and keep it healthy. For Gite
 
 The [quick start](../README.md#quick-start) installs a release as a systemd service, with
 `zig-runner setup`. In a script, give it `--token` and `--firewall`, and it asks nothing.
+The token may be a personal access token ("Get a token", below): `setup` uses it once and keeps nothing.
 
 Each run adds one runner, which runs one job at a time. It is a service of its own, named after the
 repository or by `--name`:
