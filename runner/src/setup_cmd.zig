@@ -380,7 +380,13 @@ fn statusField(status: []const u8, name: []const u8) []const u8 {
 
 /// `Setup.desktop`'s variables in `environ`, a process's NUL-separated environment.
 fn desktopIn(arena: Allocator, environ: []const u8) Allocator.Error!?[]const []const u8 {
-    const wanted = [_][]const u8{ "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_CURRENT_DESKTOP", "DBUS_SESSION_BUS_ADDRESS" };
+    // The first two are a screen; the last two rows are how xdg-open finds the user's browser: a snap's or
+    // a flatpak's is listed in XDG_DATA_DIRS alone. The rest may be secret, and is not passed on.
+    const wanted = [_][]const u8{
+        "DISPLAY",          "WAYLAND_DISPLAY",     "XAUTHORITY",      "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_DATA_DIRS",    "XDG_DATA_HOME",       "XDG_CONFIG_DIRS", "XDG_CONFIG_HOME", "XDG_CURRENT_DESKTOP",
+        "KDE_FULL_SESSION", "KDE_SESSION_VERSION", "DESKTOP_SESSION", "BROWSER",         "PATH",
+    };
     var out: std.ArrayList([]const u8) = .empty;
     var screen = false;
     var all = std.mem.tokenizeScalar(u8, environ, 0);
@@ -617,6 +623,10 @@ test "setup opens a browser only on the desktop of the user who ran it" {
     const env = (try desktopIn(a.allocator(), "HOME=/home/u\x00WAYLAND_DISPLAY=wayland-0\x00XDG_RUNTIME_DIR=/run/user/1000\x00")).?;
     try testing.expectEqual(@as(usize, 2), env.len);
     try testing.expectEqualStrings("WAYLAND_DISPLAY=wayland-0", env[0]);
+    // Where a snap's browser is listed, as Ubuntu's Firefox is.
+    const snap = (try desktopIn(a.allocator(), "DISPLAY=:0\x00AWS_SECRET_ACCESS_KEY=x\x00XDG_DATA_DIRS=/usr/share/:/var/lib/snapd/desktop\x00")).?;
+    try testing.expectEqual(@as(usize, 2), snap.len);
+    try testing.expectEqualStrings("XDG_DATA_DIRS=/usr/share/:/var/lib/snapd/desktop", snap[1]);
     // A server; a forwarded or left-over display over ssh.
     try testing.expectEqual(null, try desktopIn(a.allocator(), "HOME=/home/u\x00DISPLAY=\x00XDG_RUNTIME_DIR=/run/user/1000\x00"));
     try testing.expectEqual(null, try desktopIn(a.allocator(), "DISPLAY=:0\x00SSH_CONNECTION=10.0.0.1 1 10.0.0.2 22\x00"));
