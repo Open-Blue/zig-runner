@@ -32,12 +32,12 @@ pub const command = "setup";
 const program_path = "/usr/local/bin/zig-runner";
 const settings_dir = "/etc/zig-runner";
 const unit_path = "/etc/systemd/system/zig-runner@.service";
-const firewall_path = "/etc/systemd/system/zig-runner-firewall.service";
+pub const firewall_path = "/etc/systemd/system/zig-runner-firewall.service";
 const unit = @embedFile("service_unit");
 
 /// The rule docs/running.md gives for `forward-policy`, made again at each boot. After
 /// nftables.service, whose start empties the ruleset.
-const firewall_unit =
+pub const firewall_unit =
     \\[Unit]
     \\Description=Drop traffic this machine would pass between its neighbours (zig-runner setup)
     \\After=nftables.service
