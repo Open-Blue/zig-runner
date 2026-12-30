@@ -11,7 +11,8 @@ privately, as [docs/SECURITY.md](docs/SECURITY.md) says, never in an issue.
 The runner builds and runs on Linux. On a Mac you can edit and commit, and leave the tests to CI or
 [to another host](#run-the-checks-on-another-host). You need:
 
-- **Zig**, the version in `minimum_zig_version` in `runner/build.zig.zon`, first on `PATH`.
+- **Zig**, `minimum_zig_version` in `runner/build.zig.zon` or a later patch release of it, first on
+  `PATH`. CI uses exactly the minimum.
   `.github/scripts/setup/install-zig.sh` downloads and checks it, and prints where it is.
 - **Docker**, for the tests on overlayfs and some linters.
 - **Go** and **python3** with venv, only when you change workflows or the tools written in them.
