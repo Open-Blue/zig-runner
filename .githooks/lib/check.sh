@@ -27,6 +27,11 @@ if $skip; then
 	exit
 fi
 
+[[ ${c_needs[i]} != docker ]] || docker_up || {
+	echo "Docker is not running here, and this check needs it: start Docker, then try again"
+	exit 1
+}
+
 log=$(mktemp -t "zr-check.XXXXXX")
 bash -o pipefail -c "${c_runs[i]}" >"$log" 2>&1
 status=$?

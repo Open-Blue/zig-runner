@@ -43,7 +43,10 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 		changed_file=$(mktemp -t pre-push-changed.XXXXXX)
 		printf '%s\n' "$changed" >"$changed_file"
 		remote_check "$local_sha" "$changed_file" "$top/.githooks" || {
+			status=$?
 			rm -f "$changed_file"
+			((status != 3 && status != 255)) || exit 1
+			((status != 2)) || fail "$ZR_HOOKS_REMOTE could not start the checks (above); env -u ZR_HOOKS_REMOTE git push runs them on this machine"
 			fail "$branch at ${local_sha:0:8}: a check failed on $ZR_HOOKS_REMOTE (above)"
 		}
 		rm -f "$changed_file"
@@ -62,8 +65,11 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 	[[ $(uname) == Linux ]] ||
 		say "not on Linux: the runner is not built or tested here, CI does that (or set ZR_HOOKS_REMOTE)"
 	[[ $ZR_CODE == code=true ]] || say "only docs or comments changed: the slow checks are skipped"
-	(cd "$tree" && ZR_HOOKS_DIR="$top/.githooks" "$top/.githooks/lib/run-checks.sh" pre-push) ||
+	(cd "$tree" && ZR_HOOKS_DIR="$top/.githooks" "$top/.githooks/lib/run-checks.sh" pre-push) || {
+		status=$?
+		((status != 3)) || exit 1
 		fail "$branch at ${local_sha:0:8}: a check failed (above)"
+	}
 	git worktree remove --force "$tree"
 	rm -f "$ZR_CHANGED"
 	trap - EXIT

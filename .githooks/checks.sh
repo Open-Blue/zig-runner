@@ -24,12 +24,8 @@ check pre-push "GitHub's expression cases" tags=slow,zig group=zig \
 	run='cd runner && ../.github/scripts/test/expr-conformance.sh' \
 	hint='../.github/scripts/test/expr-conformance.sh --report shows what changed'
 
-check pre-push "the tests on overlayfs, in Docker" tags=slow,zig,linux group=zig when="$runner_code" show='^[0-9]+ passed;' \
-	run='command -v docker >/dev/null && docker info >/dev/null 2>&1 || {
-	echo "the runner'"'"'s code changed, and its tests on overlayfs need Docker running (CI'"'"'s \"Test, on overlayfs\")"
-	exit 1
-}
-cd runner && ZIG_TEST_IN_CONTAINER=1 ZIG_TEST_MIN_PASSED=1570 ../.github/scripts/test/zig-test.sh && ../.github/scripts/test/tmp-leaks.sh' \
+check pre-push "the tests on overlayfs, in Docker" tags=slow,zig,linux group=zig needs=docker when="$runner_code" show='^[0-9]+ passed;' \
+	run='cd runner && ZIG_TEST_IN_CONTAINER=1 ZIG_TEST_MIN_PASSED=1570 ../.github/scripts/test/zig-test.sh && ../.github/scripts/test/tmp-leaks.sh' \
 	hint='the tests failed on overlayfs (runner/: ZIG_TEST_IN_CONTAINER=1 ../.github/scripts/test/zig-test.sh)'
 
 check pre-push "ZLint, and its suppressed errors" tags=lint,zig,linux group=zig when="$runner_code" \
@@ -60,7 +56,7 @@ check pre-push "comments on a line of their own" tags=fast,lint when="\.ya?ml$|$
 	run='.github/scripts/lint/comment-lines.py' \
 	hint='.github/scripts/lint/comment-lines.py --fix removes them (a comment after a value may stay)'
 
-check pre-push "shellcheck" tags=fast,shell,lint when="$shell_code" \
+check pre-push "shellcheck" tags=fast,shell,lint needs=docker when="$shell_code" \
 	run='.github/scripts/lint/shellcheck.sh' \
 	hint='.github/scripts/lint/shellcheck.sh shows the findings'
 
@@ -68,7 +64,7 @@ check pre-push "shfmt" tags=fast,shell,lint when="$shell_code" \
 	run='.github/scripts/lint/shfmt.sh' \
 	hint='.github/scripts/lint/shfmt.sh -w formats them (the pre-commit formats what is staged)'
 
-check pre-push "hadolint" tags=lint,linux when='(^|/)Dockerfile' \
+check pre-push "hadolint" tags=lint,linux needs=docker when='(^|/)Dockerfile' \
 	run='.github/scripts/lint/hadolint.sh' \
 	hint='.github/scripts/lint/hadolint.sh shows the findings'
 
