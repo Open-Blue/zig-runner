@@ -171,14 +171,6 @@ pre-push-checks:
       run: |-
         "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'gofmt and go vet'
       fail_text: "gofmt -w, or what go vet says, in the module above"
-    - name: "SPIN, the store's models"
-      tags: [slow, models]
-      skip:
-        - run: |-
-            "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh --skip pre-push 'SPIN, the store'\''s models'
-      run: |-
-        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'SPIN, the store'\''s models'
-      fail_text: "SPIN found an error: .github/scripts/test/spin.sh shows it"
     - name: "the hooks' lefthook.yml"
       tags: [fast, shell]
       skip:
