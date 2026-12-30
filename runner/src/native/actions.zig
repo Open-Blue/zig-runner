@@ -364,7 +364,9 @@ fn fetch(b: *Backend, job: job_mod.Job, u: job_mod.Uses) !Exec.LoadResult {
     var retry = fetch_retry.Retrying.init(b.io, cancel, b.fetch_backoff_ms, "action", &b.fetch_budget, b.live_log, 0);
     // Once the image is known to have no git, its script is not run again.
     if (!b.no_git) {
-        const env = try gitEnv(b, job, from.token);
+        var env = try gitEnv(b, job, from.token);
+        var sha256 = checkout_mod.isSha256(ref);
+        if (sha256) env = try std.mem.concat(arena, []const u8, &.{ env, &.{checkout_mod.sha256_env} });
         while (true) {
             out = .{ .arena = arena };
             const mark = b.layers_pushed;
@@ -379,6 +381,12 @@ fn fetch(b: *Backend, job: job_mod.Job, u: job_mod.Uses) !Exec.LoadResult {
                 break;
             }
             if (ended.failure.len == 0 and ended.code == 0) break;
+            if (!sha256 and checkout_mod.remoteIsSha256(out.text.items)) {
+                sha256 = true;
+                env = try std.mem.concat(arena, []const u8, &.{ env, &.{checkout_mod.sha256_env} });
+                b.dropPushedSince(mark);
+                continue;
+            }
             stopped = if (ran.timed_out)
                 try std.fmt.allocPrint(arena, "the fetch took longer than {d} seconds", .{b.fetch_attempt_limit_ms / 1000})
             else if (ran.silent)
@@ -457,11 +465,11 @@ fn fetch(b: *Backend, job: job_mod.Job, u: job_mod.Uses) !Exec.LoadResult {
     // The tree is the commit's, whoever fetched it and when: keyed so, the base and the steps
     // above it keep their keys from job to job (`Backend.keyFetched`).
     // Whose it is counts too: the same commit fetched for another step user is another tree.
-    if (sha.len == 40) try b.keyFetched(try std.fmt.allocPrint(arena, "an action's tree: {s}/{s}.git " ++
+    if (checkout_mod.isSha(sha)) try b.keyFetched(try std.fmt.allocPrint(arena, "an action's tree: {s}/{s}.git " ++
         "at {s} in {s}, its directories too, of {d}:{d}", .{ server, repository, sha, mount, b.uid, b.gid }));
 
     const layer = try b.layerPath(b.layers.items.len - 1);
-    if (sha.len == 40) try b.fetched_trees.put(arena, tree_key, .{ .layer = layer, .sha = sha });
+    if (checkout_mod.isSha(sha)) try b.fetched_trees.put(arena, tree_key, .{ .layer = layer, .sha = sha });
     return readAction(b, u, ref_label, repository, ref, mount, layer, sha);
 }
 
@@ -574,7 +582,7 @@ fn readAction(
         .path = path,
         .sub = u.path,
         .ref_label = ref_label,
-        .sha = if (sha.len == 40) sha else "",
+        .sha = if (checkout_mod.isSha(sha)) sha else "",
         .repository = repository,
         .ref = ref,
     } };
@@ -593,8 +601,17 @@ fn testRepo(arena: Allocator, tmp: *std.testing.TmpDir, name: []const u8, files:
     return testRepoAt(arena, tmp, "", name, files);
 }
 
+/// `testRepo` whose commits are `hash`'s (`sha1`, `sha256`); its commit.
+fn testRepoOf(arena: Allocator, tmp: *std.testing.TmpDir, hash: []const u8, name: []const u8, files: []const [2][]const u8) ![]const u8 {
+    return makeRepo(arena, tmp, hash, "", name, files);
+}
+
 /// `testRepo` on another server: `file:///srv/git/<server>/o/<name>.git`, for `server` not "".
 fn testRepoAt(arena: Allocator, tmp: *std.testing.TmpDir, server: []const u8, name: []const u8, files: []const [2][]const u8) !void {
+    _ = try makeRepo(arena, tmp, "sha1", server, name, files);
+}
+
+fn makeRepo(arena: Allocator, tmp: *std.testing.TmpDir, hash: []const u8, server: []const u8, name: []const u8, files: []const [2][]const u8) ![]const u8 {
     const io = std.testing.io;
     const at = if (server.len > 0) try std.fmt.allocPrint(arena, "{s}/", .{server}) else "";
     const work = try std.fmt.allocPrint(arena, "work/{s}{s}", .{ at, name });
@@ -611,16 +628,19 @@ fn testRepoAt(arena: Allocator, tmp: *std.testing.TmpDir, server: []const u8, na
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const script = try std.fmt.allocPrint(arena,
         \\set -e
+        \\export GIT_DEFAULT_HASH={s}
         \\cd '{s}/{s}'
         \\git init -q -b main . && git add -A
         \\git -c user.name=t -c user.email=t@t commit -q -m one && git tag v1 && git branch v1/b
         \\git clone -q --bare . '{s}/git/{s}o/{s}.git'
-    , .{ root, work, root, at, name });
+        \\git rev-parse HEAD
+    , .{ hash, root, work, root, at, name });
     const res = try std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", script } });
     if (res.term != .exited or res.term.exited != 0) {
         std.debug.print("{s}\n", .{res.stderr});
         return error.GitFailed;
     }
+    return std.mem.trim(u8, res.stdout, "\n");
 }
 
 /// A native backend whose jobs fetch actions from `<tmp>/git`, bound in at /srv/git, with
@@ -835,6 +855,44 @@ test "a job with an action keeps its steps cached: the action's tree is keyed by
     try std.testing.expect(std.mem.indexOf(u8, texts[0], native_reused_note) == null);
     try std.testing.expect(std.mem.count(u8, texts[1], native_reused_note) >= 1);
     try std.testing.expect(std.mem.indexOf(u8, texts[1], "after the action") != null);
+}
+
+test "an action in a SHA-256 repository, at a tag and at its commit, is fetched and keyed as any other" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testActions(arena, &tmp);
+    const sha = try testRepoOf(arena, &tmp, "sha256", "comp", &.{.{
+        "action.yml",
+        "runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo composite step\n",
+    }});
+    try std.testing.expectEqual(@as(usize, 64), sha.len);
+    const downloaded = try std.fmt.allocPrint(arena, "(SHA:{s})", .{sha});
+    for ([_][]const u8{ "v1", sha }, 0..) |ref, i| {
+        // The step after differs, so that the second ref's first job replays nothing of the first's.
+        const after = testStep(try std.fmt.allocPrint(arena, "echo after-{d}", .{i}));
+        var job = testJob(&.{ usesStep("comp", "o", "comp", ref, &.{}), after });
+        job.github.server_url = "file:///srv/git";
+        for (0..2) |run| {
+            var w: std.Io.Writer.Allocating = .init(arena);
+            var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+            const res = try job_steps.run(arena, std.testing.io, .{
+                .native = cfg,
+                .step_user = .root,
+                .step_cache = true,
+                .test_ran_marker = try std.fmt.allocPrint(arena, "ran-{d}-{d}", .{ i, run }),
+                .gpa = std.testing.allocator,
+            }, job, &log);
+            const text = w.written();
+            errdefer std.debug.print("{s}, run {d}:\n{s}\n", .{ ref, run, text });
+            for (res.steps) |st| try std.testing.expectEqual(job_steps.Outcome.success, st.outcome);
+            try std.testing.expect(std.mem.indexOf(u8, text, "composite step") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text, downloaded) != null);
+            if (run == 1) try std.testing.expect(std.mem.indexOf(u8, text, native_reused_note) != null);
+        }
+    }
 }
 
 test "root runner: an action's files are the step user's, who may change them, and its tree is kept per user" {

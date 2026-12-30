@@ -12,7 +12,7 @@
 //! The archive is read by `tar` in the sandbox, as the job's root and no more: nothing the archive
 //! names can reach outside the job's layer. The runner reads only its first 1 KiB of it, for the
 //! commit GitHub records in the pax header, which is bounded and never trusted for more than a
-//! 40-digit hex string.
+//! 40- or 64-digit hex string.
 
 const std = @import("std");
 const logfmt = @import("../logfmt.zig");
@@ -297,7 +297,7 @@ fn downloadFailure(arena: Allocator, gpa: Allocator, io: std.Io, src: Source, pa
     return null;
 }
 
-/// Why the archive is not the commit that was asked for, or null: `expect` (a 40-digit hex commit
+/// Why the archive is not the commit that was asked for, or null: `expect` (a full hex commit
 /// the job named, or null for a branch or a tag) against the commit the archive records. An
 /// archive that records none cannot be compared and is taken as the request.
 fn commitMismatch(arena: Allocator, expect: ?[]const u8, archived: ?[]const u8) !?[]const u8 {
@@ -443,7 +443,7 @@ fn writeAll(file: std.Io.File, bytes: []const u8) !void {
 
 /// The commit GitHub (and `git archive`) record in the archive's pax global header, `comment=<sha>`:
 /// the tar's first entry, read from the first 1 KiB of the decompressed stream. Null when there is
-/// none or it is not a 40-digit hex string. Nothing else in the archive is read here.
+/// none or it is not a 40- or 64-digit hex string. Nothing else in the archive is read here.
 fn commitOf(arena: Allocator, io: std.Io, path: []const u8) !?[]const u8 {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
@@ -759,7 +759,12 @@ const TestServer = struct {
 /// A repository at `<tmp>/src` with a file, an executable, a nested file and a link, committed;
 /// its commit, and its `git archive` as GitHub's tarball has it (`o-r-<sha7>/` and the pax header).
 fn testArchive(arena: Allocator, tmp: *std.testing.TmpDir) !TestArchive {
-    return testArchiveOf(arena, tmp, "echo from-the-archive > file; printf '#!/bin/sh\\necho hi\\n' > run.sh; chmod 755 run.sh; " ++
+    return testArchiveIn(arena, tmp, "sha1");
+}
+
+/// `testArchive` of a repository whose commits are `hash`'s.
+fn testArchiveIn(arena: Allocator, tmp: *std.testing.TmpDir, hash: []const u8) !TestArchive {
+    return makeArchive(arena, tmp, hash, "echo from-the-archive > file; printf '#!/bin/sh\\necho hi\\n' > run.sh; chmod 755 run.sh; " ++
         "mkdir -p sub/deeper; echo nested > sub/deeper/n.txt; ln -s file link");
 }
 
@@ -767,12 +772,16 @@ const TestArchive = struct { sha: []const u8, tgz: []const u8, root: []const u8 
 
 /// `testArchive` of a repository `files` (shell, run in its work tree) makes.
 fn testArchiveOf(arena: Allocator, tmp: *std.testing.TmpDir, files: []const u8) !TestArchive {
+    return makeArchive(arena, tmp, "sha1", files);
+}
+
+fn makeArchive(arena: Allocator, tmp: *std.testing.TmpDir, hash: []const u8, files: []const u8) !TestArchive {
     const io = std.testing.io;
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const make = try std.fmt.allocPrint(arena, "set -e; cd '{s}'; git init -q -b main src; cd src; {s}; " ++
+    const make = try std.fmt.allocPrint(arena, "set -e; cd '{s}'; git init -q --object-format={s} -b main src; cd src; {s}; " ++
         "git add -A; git -c user.name=t -c user.email=t@t commit -q -m first; " ++
         "sha=$(git rev-parse HEAD); git archive --format=tar.gz --prefix=o-r-$(echo $sha | cut -c1-7)/ -o ../src.tgz HEAD; " ++
-        "echo $sha", .{ root, files });
+        "echo $sha", .{ root, hash, files });
     const made = std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", make } }) catch return error.SkipZigTest;
     if (made.term != .exited or made.term.exited != 0) return error.SkipZigTest;
     const tgz = try tmp.dir.readFileAlloc(io, "src.tgz", arena, .limited(1 << 20));
@@ -783,11 +792,14 @@ test "commitOf reads the commit out of a real git archive" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const ar = try testArchive(arena, &tmp);
-    const got = try commitOf(arena, std.testing.io, try std.fmt.allocPrint(arena, "{s}/src.tgz", .{ar.root}));
-    try std.testing.expectEqualStrings(ar.sha, got.?);
+    for ([_][]const u8{ "sha1", "sha256" }, [_]usize{ 40, 64 }) |hash, digits| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const ar = try testArchiveIn(arena, &tmp, hash);
+        const got = try commitOf(arena, std.testing.io, try std.fmt.allocPrint(arena, "{s}/src.tgz", .{ar.root}));
+        try std.testing.expectEqual(digits, ar.sha.len);
+        try std.testing.expectEqualStrings(ar.sha, got.?);
+    }
 }
 
 test "download: the token goes to the API and not to where it redirects; failures say why" {
@@ -1058,6 +1070,10 @@ test "an archive extracted in an image with no find has the same tree, modes and
 }
 
 test "native checkout in an image with no git: the tarball's tree is the git checkout's (oracle), and the token stays with the API" {
+    for ([_][]const u8{ "sha1", "sha256" }) |hash| try tarballMatchesGit(hash);
+}
+
+fn tarballMatchesGit(hash: []const u8) !void {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -1065,7 +1081,7 @@ test "native checkout in an image with no git: the tarball's tree is the git che
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg = try Backend.testConfig(arena, &tmp);
-    const ar = try testArchive(arena, &tmp);
+    const ar = try testArchiveIn(arena, &tmp, hash);
     // The oracle's repository, at a file:// URL the steps see at the same path.
     try tmp.dir.createDirPath(io, "o");
     const cloned = try std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", try std.fmt.allocPrint(arena, "cd '{s}' && git clone -q --bare src o/r.git", .{ar.root}) } });
