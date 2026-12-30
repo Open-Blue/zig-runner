@@ -1,6 +1,6 @@
 component: Running the runner
 kind: Added
-body: '`zig-runner setup --url URL` checks a new machine, registers a runner with GitHub and starts it as a service.'
+body: '`zig-runner setup --url URL` checks a new machine, registers a runner with GitHub and starts it as a service; each run adds another.'
 time: 2026-12-30T05:30:00.000000-05:00
 custom:
     PR: "0"

@@ -1,6 +1,11 @@
-//! `zig-runner setup`: a new machine's first runner, in one command. It checks the machine,
-//! registers a runner with a registration token (given, made with the `gh` CLI's login, or pasted), writes `/etc/zig-runner.env`, installs this program
-//! and the systemd unit (`deploy/zig-runner.service`, in the binary), and starts the service.
+//! `zig-runner setup`: one more runner on this machine, in one command. It checks the machine,
+//! registers a runner with a registration token (given, made with the `gh` CLI's login, or pasted), writes its settings, installs this
+//! program and a systemd unit, and starts the service.
+//!
+//! Each runner is a service of its own, `zig-runner@NAME`, with its settings in
+//! `/etc/zig-runner/NAME.env`. NAME is its `RUNNER_NAME_PREFIX` too, which keeps its registration and
+//! learned job sizes apart; the runners share the store, the slots and the memory budget, as any
+//! pools on one machine do.
 //!
 //! Nothing is written before the machine is ready and GitHub has taken the token. The token is used
 //! here and never stored: the service starts with the runner's own key (`registration.save`).
@@ -18,8 +23,8 @@ const net = @import("native/net.zig");
 pub const command = "setup";
 
 const program_path = "/usr/local/bin/zig-runner";
-const settings_path = "/etc/zig-runner.env";
-const unit_path = "/etc/systemd/system/zig-runner.service";
+const settings_dir = "/etc/zig-runner";
+const unit_path = "/etc/systemd/system/zig-runner@.service";
 const firewall_path = "/etc/systemd/system/zig-runner-firewall.service";
 const unit = @embedFile("service_unit");
 
@@ -29,7 +34,6 @@ const firewall_unit =
     \\[Unit]
     \\Description=Drop traffic this machine would pass between its neighbours (zig-runner setup)
     \\After=nftables.service
-    \\Before=zig-runner.service
     \\
     \\[Service]
     \\Type=oneshot
@@ -42,14 +46,16 @@ const firewall_unit =
 ;
 
 pub const usage =
-    \\Usage: sudo zig-runner setup --url=URL [--token=TOKEN] [--labels=LABELS] [--firewall]
+    \\Usage: sudo zig-runner setup --url=URL [--token=TOKEN] [--name=NAME] [--labels=LABELS] [--firewall]
     \\
-    \\Sets this machine up as a self-hosted runner and starts it as a systemd service.
+    \\Adds a self-hosted runner to this machine and starts it as a systemd service of its own.
+    \\Each run adds one more, for the same repository or another.
     \\
     \\  --url=URL        https://github.com/OWNER/REPO, or https://github.com/ORG
     \\  --token=TOKEN    a runner registration token. Without it, setup offers to make one with
     \\                   your GitHub login (the gh CLI), or shows the page to copy it from.
     \\                   It lasts an hour, is used once and is not kept
+    \\  --name=NAME      the runner's name here (default the repository's, then REPO-2, REPO-3)
     \\  --labels=LABELS  what jobs name in runs-on (default self-hosted,linux,zig)
     \\  --firewall       add the firewall rule a machine without one needs, without asking
     \\
@@ -60,6 +66,7 @@ pub const usage =
 pub const Options = struct {
     url: []const u8 = "",
     token: []const u8 = "",
+    name: []const u8 = "",
     labels: []const u8 = (Config{ .gh_token = "", .scope = .{ .org = "" } }).labels,
     firewall: bool = false,
     help: bool = false,
@@ -95,6 +102,8 @@ pub fn parseArgs(args: []const [:0]const u8) ArgError!Options {
             o.url = val;
         } else if (std.mem.eql(u8, key, "token")) {
             o.token = val;
+        } else if (std.mem.eql(u8, key, "name")) {
+            o.name = val;
         } else if (std.mem.eql(u8, key, "labels")) {
             o.labels = val;
         } else return error.UnknownFlag;
@@ -122,16 +131,60 @@ fn validLabels(labels: []const u8) bool {
     return true;
 }
 
-fn settingsText(arena: Allocator, scope: []const u8, labels: []const u8) Allocator.Error![]const u8 {
+fn settingsText(arena: Allocator, name: []const u8, scope: []const u8, labels: []const u8) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena,
         \\# Written by zig-runner setup. Every setting: https://github.com/Open-Blue/zig-runner/blob/main/deploy/runner.env.example
         \\GH_SCOPE={s}
+        \\RUNNER_NAME_PREFIX={s}
         \\RUNNER_GITHUB_REGISTRATIONS=true
         \\RUNNER_LABELS={s}
         \\# Only jobs from these branches and tags run; any other job fails.
         \\RUNNER_TRUSTED_REFS=refs/heads/main,refs/tags/v*
         \\
-    , .{ scope, labels });
+    , .{ scope, name, labels });
+}
+
+/// The most a runner's name has here: GitHub's 64 also hold the machine's name and a suffix.
+const name_max = 24;
+
+/// It goes into a file's, a systemd unit's and GitHub's name as it is. `zig` is the name of the
+/// runner in `/etc/zig-runner.env`, installed by hand.
+fn validName(name: []const u8) bool {
+    if (name.len == 0 or name.len > name_max or !std.ascii.isAlphanumeric(name[0]) or std.mem.eql(u8, name, "zig")) return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "-_.", c) == null) return false;
+    return true;
+}
+
+/// The `n`th name to try for a runner of `scope`: `REPO`, `REPO-2`, `REPO-3`.
+fn nameFor(arena: Allocator, scope: []const u8, n: usize) Allocator.Error![]const u8 {
+    const from = if (std.mem.lastIndexOfAny(u8, scope, "/:")) |i| i + 1 else 0;
+    var base = std.mem.trimStart(u8, scope[from..], "-_.");
+    if (base.len == 0) base = "runner";
+    if (n == 1 and base.len <= name_max) return base;
+    const suffix = if (n == 1) "" else try std.fmt.allocPrint(arena, "-{d}", .{n});
+    return std.fmt.allocPrint(arena, "{s}{s}", .{ base[0..@min(base.len, name_max - suffix.len)], suffix });
+}
+
+/// The runner's name on GitHub: this machine's, `name`, and a suffix no other has.
+fn githubName(arena: Allocator, io: Io, host: []const u8, name: []const u8) Allocator.Error![]const u8 {
+    var suffix: [4]u8 = undefined;
+    io.random(&suffix);
+    const machine = try arena.dupe(u8, host[0..@min(host.len, 24)]);
+    for (machine) |*c| if (!std.ascii.isAlphanumeric(c.*)) {
+        c.* = '-';
+    };
+    return std.fmt.allocPrint(arena, "{s}-{s}-{x}", .{ if (machine.len > 0) machine else "runner", name, suffix });
+}
+
+/// `zig-runner@.service`: `deploy/zig-runner.service`, with each instance's own settings file.
+fn templateUnit(arena: Allocator) Allocator.Error![]const u8 {
+    var text: []const u8 = unit[std.mem.indexOf(u8, unit, "[Unit]").?..];
+    for ([_][2][]const u8{
+        .{ "runner pool\n", "runner %i\n" },
+        .{ "After=network-online.target\n", "After=network-online.target zig-runner-firewall.service\n" },
+        .{ "EnvironmentFile=/etc/zig-runner.env\n", "EnvironmentFile=" ++ settings_dir ++ "/%i.env\n" },
+    }) |change| text = try std.mem.replaceOwned(u8, arena, text, change[0], change[1]);
+    return std.fmt.allocPrint(arena, "# Written by zig-runner setup: one service for each " ++ settings_dir ++ "/NAME.env.\n{s}", .{text});
 }
 
 /// One set-up, with where it writes to: another directory in the tests.
@@ -167,19 +220,21 @@ const Setup = struct {
         try f.writeStreamingAll(s.io, text);
     }
 
-    /// Registers a runner for `cfg` and keeps it where the service looks (`loop.claimOrRegister`):
-    /// its name, or null when GitHub refused, with why in `refusal`.
-    fn register(s: Setup, cfg: *const Config, state_dir: []const u8, token: []const u8, refusal: *jitconfig.Refusal) !?[]const u8 {
-        var suffix: [4]u8 = undefined;
-        s.io.random(&suffix);
-        const name = try std.fmt.allocPrint(s.arena, "{s}-{x}", .{ cfg.name_prefix, suffix });
+    /// Whether a runner here has `name`, or left its registration.
+    fn taken(s: Setup, state_dir: []const u8, name: []const u8) !bool {
+        return s.exists(try settingsPath(s.arena, name)) or s.exists(try registrationsDir(s.arena, name, state_dir));
+    }
+
+    /// Registers the runner `name` for `cfg` and keeps it where the service looks
+    /// (`loop.claimOrRegister`): its name, or null when GitHub refused, with why in `refusal`.
+    fn register(s: Setup, cfg: *const Config, name: []const u8, state_dir: []const u8, token: []const u8, refusal: *jitconfig.Refusal) !?[]const u8 {
         const key = try registration.newKey(s.arena, s.io);
         const jit = registration.register(s.arena, s.io, cfg, token, name, key, refusal) catch |e| switch (e) {
             error.RegistrationRefused => return null,
             else => return e,
         };
         try Io.Dir.cwd().createDirPath(s.io, state_dir);
-        var kept = try registration.save(s.arena, s.io, try registrationsDir(s.arena, cfg, state_dir), jit);
+        var kept = try registration.save(s.arena, s.io, try registrationsDir(s.arena, cfg.name_prefix, state_dir), jit);
         kept.release(s.io);
         return jit.runner_name;
     }
@@ -205,20 +260,21 @@ const Setup = struct {
         return found;
     }
 
-    /// This program at `program_path`, unless it is what runs already.
+    /// This program at `program_path`, unless one is there: the other runners' too, updated on its own
+    /// (docs/running.md, "Update").
     fn install(s: Setup) !void {
+        if (s.exists(program_path)) return;
         const self = try std.process.executablePathAlloc(s.io, s.arena);
-        if (std.mem.eql(u8, self, program_path)) return;
         const cwd = Io.Dir.cwd();
         try cwd.createDirPath(s.io, std.fs.path.dirname(program_path).?);
         try cwd.copyFile(self, cwd, program_path, s.io, .{ .permissions = .fromMode(0o755) });
     }
 
     /// Whether the service is still up after 10 s: a runner GitHub or the machine refuses stops sooner.
-    fn staysUp(s: Setup) !bool {
+    fn staysUp(s: Setup, service: []const u8) !bool {
         for (0..10) |_| {
             try s.io.sleep(.fromSeconds(1), .awake);
-            if (!s.runs(&.{ "systemctl", "is-active", "--quiet", "zig-runner.service" })) return false;
+            if (!s.runs(&.{ "systemctl", "is-active", "--quiet", service })) return false;
         }
         return true;
     }
@@ -370,8 +426,12 @@ fn tokenRefusal(token: []const u8) ?[]const u8 {
 
 const Findings = struct { failures: usize = 0, firewall: bool = false };
 
-fn registrationsDir(arena: Allocator, cfg: *const Config, state_dir: []const u8) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}/github-registrations-{s}", .{ state_dir, cfg.name_prefix });
+fn registrationsDir(arena: Allocator, name: []const u8, state_dir: []const u8) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}/github-registrations-{s}", .{ state_dir, name });
+}
+
+fn settingsPath(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, settings_dir ++ "/{s}.env", .{name});
 }
 
 pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer) !u8 {
@@ -394,6 +454,8 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
     if (o.token.len == 0 and !try Io.File.stdin().isTty(io))
         return s.stop(.config, "there is no terminal to ask at, so --token is needed. {s} shows one", .{try tokenPage(arena, scope)});
     if (!validLabels(o.labels)) return s.stop(.config, "--labels takes letters, digits, dots, dashes and commas", .{});
+    if (o.name.len > 0 and !validName(o.name)) return s.stop(.config, "--name takes up to {d} letters, digits, dots, dashes and " ++
+        "underscores, and not \"zig\"", .{name_max});
     if (std.os.linux.geteuid() != 0) return s.stop(.config, "it needs root: run it with sudo", .{});
     if (!s.exists("/run/systemd/system")) return s.stop(.config, "this machine does not run systemd. docs/running.md has " ++
         "other ways to run it", .{});
@@ -405,13 +467,18 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
     try environ.put("RUNNER_GITHUB_REGISTRATIONS", "true");
     try environ.put("RUNNER_LABELS", o.labels);
     try environ.put("RUNNER_TRUSTED_REFS", "refs/heads/main,refs/tags/v*");
+    const state_dir = "/var/lib/zig-runner";
+    var name = o.name;
+    if (name.len > 0) {
+        if (try s.taken(state_dir, name)) return s.stop(.config, "this machine has a runner named {s} already. Choose another " ++
+            "--name, or leave it out", .{name});
+    } else for (1..1000) |n| {
+        name = try nameFor(arena, scope, n);
+        if (validName(name) and !try s.taken(state_dir, name)) break;
+    } else return s.stop(.config, "no free name for the runner: give one with --name", .{});
+    try environ.put("RUNNER_NAME_PREFIX", name);
     const cfg = Config.load(&environ, &.{"zig-runner"}) catch |e|
         return s.stop(.config, "{s}", .{Config.explain(e) orelse @errorName(e)});
-    const state_dir = try cfg.stateDir(arena, &environ);
-
-    for ([_][]const u8{ settings_path, unit_path, try registrationsDir(arena, &cfg, state_dir) }) |path| if (s.exists(path))
-        return s.stop(.config, "this machine has a runner already ({s} is there). To change its settings, edit {s}, then: " ++
-            "sudo systemctl restart zig-runner", .{ path, settings_path });
 
     var found = try s.checkMachine(init, &environ, &cfg);
     if (found.firewall and found.failures == 0) {
@@ -437,18 +504,23 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
     if (tokenRefusal(token)) |why| return s.stop(.config, "{s}", .{why});
     try s.say("Registering with {s}...", .{o.url});
     var refusal: jitconfig.Refusal = .{};
-    const name = s.register(&cfg, state_dir, token, &refusal) catch |e|
+    const uts = std.posix.uname();
+    const on_github = try githubName(arena, io, std.mem.sliceTo(&uts.nodename, 0), name);
+    const registered = s.register(&cfg, on_github, state_dir, token, &refusal) catch |e|
         return s.stop(.github, "the runner could not be registered ({t})", .{e});
-    if (name == null) return s.stop(.github, "GitHub refused the token (HTTP {d}). It lasts an hour and is for one repository or " ++
+    if (registered == null) return s.stop(.github, "GitHub refused the token (HTTP {d}). It lasts an hour and is for one repository or " ++
         "organization: get a new one from the same page and run this again", .{@backingInt(refusal.status)});
 
     try s.install();
-    try s.write(settings_path, try settingsText(arena, scope, o.labels), .fromMode(0o600));
-    try s.write(unit_path, unit, .fromMode(0o644));
-    if (!s.runs(&.{ "systemctl", "daemon-reload" }) or !s.runs(&.{ "systemctl", "enable", "--now", "zig-runner.service" }) or
-        !try s.staysUp())
+    const settings_path = try settingsPath(arena, name);
+    _ = try Io.Dir.cwd().createDirPathStatus(io, settings_dir, .fromMode(0o700));
+    try s.write(settings_path, try settingsText(arena, name, scope, o.labels), .fromMode(0o600));
+    if (!s.exists(unit_path)) try s.write(unit_path, try templateUnit(arena), .fromMode(0o644));
+    const service = try std.fmt.allocPrint(arena, "zig-runner@{s}.service", .{name});
+    if (!s.runs(&.{ "systemctl", "daemon-reload" }) or !s.runs(&.{ "systemctl", "enable", "--now", service }) or
+        !try s.staysUp(service))
     {
-        try s.say("\nThe runner is registered, but its service did not start. Its log says why:\n  journalctl -u zig-runner", .{});
+        try s.say("\nThe runner is registered, but its service did not start. Its log says why:\n  journalctl -u zig-runner@{s}", .{name});
         return @backingInt(Exit.internal);
     }
     try s.say(
@@ -457,8 +529,9 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
         \\  It runs jobs with:  runs-on: [{s}]
         \\  It takes jobs from: main and tags starting with v. Any other job, pull requests too, fails.
         \\  Settings:           {s}
-        \\  Log:                journalctl -u zig-runner -f
-    , .{ name.?, o.labels, settings_path });
+        \\  Log:                journalctl -u zig-runner@{s} -f
+        \\Run setup again to add another runner to this machine.
+    , .{ registered.?, o.labels, settings_path, name });
     return @backingInt(Exit.done);
 }
 
@@ -501,6 +574,25 @@ test "setup takes the token alone or the page's whole command, and no other kind
     try testing.expect(answered("", true) and !answered("", false) and answered("Yes", false) and !answered("n", true));
 }
 
+test "each runner on a machine has a name, a settings file and a service of its own" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    try testing.expectEqualStrings("test-repo", try nameFor(arena, "o/test-repo", 1));
+    try testing.expectEqualStrings("test-repo-2", try nameFor(arena, "o/test-repo", 2));
+    try testing.expectEqualStrings("acme-3", try nameFor(arena, "org:acme", 3));
+    try testing.expectEqualStrings("github", try nameFor(arena, "o/.github", 1));
+    for (1..12) |n| try testing.expect(validName(try nameFor(arena, "o/a-repository-with-quite-a-long-name", n)));
+    for ([_][]const u8{ "", "zig", "-x", "a/b", "a b", "a%i", "0123456789012345678901234" }) |bad| try testing.expect(!validName(bad));
+    const on_github = try githubName(arena, testing.io, "build_box.example.a-long-domain.net", "0123456789012345678901-9");
+    try testing.expect(on_github.len <= 64 and std.mem.startsWith(u8, on_github, "build-box-example-a-long"));
+
+    const text = try templateUnit(arena);
+    for ([_][]const u8{ "EnvironmentFile=/etc/zig-runner/%i.env\n", "runner %i\n", " zig-runner-firewall.service\n", "KillMode=mixed\n" }) |has|
+        try testing.expect(std.mem.indexOf(u8, text, has) != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zig-runner.env") == null);
+}
+
 test "setup opens a browser only on the desktop of the user who ran it" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
@@ -523,11 +615,12 @@ test "setup's settings load, and trust main and version tags alone" {
     const arena = a.allocator();
     const env_file = @import("env_file.zig");
     var environ: std.process.Environ.Map = .init(arena);
-    try env_file.apply(&environ, try env_file.parse(arena, try settingsText(arena, "o/r", "self-hosted,zig")));
+    try env_file.apply(&environ, try env_file.parse(arena, try settingsText(arena, "r-2", "o/r", "self-hosted,zig")));
     const cfg = try Config.load(&environ, &.{"zig-runner"});
     try testing.expect(cfg.github_registrations);
     try testing.expectEqualStrings("r", cfg.scope.repo.name);
     try testing.expectEqualStrings("self-hosted,zig", cfg.labels);
+    try testing.expectEqualStrings("r-2", cfg.name_prefix);
     try testing.expectEqualStrings("refs/heads/main,refs/tags/v*", cfg.trusted_refs);
     try testing.expectEqualStrings("", cfg.github_registration_token);
 }
@@ -548,13 +641,17 @@ test "setup keeps the runner it registers where the service claims it, and not t
         .gh_token = "",
         .scope = .{ .repo = .{ .owner = "o", .name = "r" } },
         .github_registrations = true,
+        .name_prefix = "r-2",
         .github_api = try arena.dupe(u8, server.url(&buf, "127.0.0.1", "")),
     };
     var out: Io.Writer.Allocating = .init(arena);
     const s: Setup = .{ .arena = arena, .io = io, .out = &out.writer };
     var refusal: jitconfig.Refusal = .{};
-    const name = (try s.register(&cfg, state, "AREGTOKEN", &refusal)).?;
-    const dir = try registrationsDir(arena, &cfg, state);
+    try testing.expect(!try s.taken(state, "r-2"));
+    const name = (try s.register(&cfg, "host-r-2-0", state, "AREGTOKEN", &refusal)).?;
+    try testing.expect(try s.taken(state, "r-2"));
+    try testing.expect(!try s.taken(state, "r-3"));
+    const dir = try registrationsDir(arena, "r-2", state);
     var claimed = (try registration.claim(arena, io, dir)).?;
     defer claimed.release(io);
     try testing.expectEqualStrings(name, claimed.jit.runner_name);

@@ -7,8 +7,28 @@ How to install the runner, decide what it may run, and keep it healthy. For Gite
 ## Install
 
 The [quick start](../README.md#quick-start) installs a release as a systemd service, with
-`zig-runner setup`. In a script, give it `--token` and `--firewall`, and it asks nothing. It registers one runner, which runs one job at a time, and writes a short
-`/etc/zig-runner.env`. After changing that file, run `sudo systemctl restart zig-runner`. Three other ways:
+`zig-runner setup`. In a script, give it `--token` and `--firewall`, and it asks nothing.
+
+Each run adds one runner, which runs one job at a time. It is a service of its own, named after the
+repository or by `--name`:
+
+```sh
+systemctl list-units 'zig-runner@*'          # the runners on this machine
+sudoedit /etc/zig-runner/NAME.env            # one's settings; then restart it
+sudo systemctl restart zig-runner@NAME
+```
+
+To remove one, stop it, delete its files, and remove it on GitHub under Settings, Actions, Runners:
+
+```sh
+sudo systemctl disable --now zig-runner@NAME
+sudo rm -r /etc/zig-runner/NAME.env /var/lib/zig-runner/github-registrations-NAME
+```
+
+The rest of this guide says `/etc/zig-runner.env` and `zig-runner`, as in an install by hand. For a
+runner made by `setup`, read `/etc/zig-runner/NAME.env` and `zig-runner@NAME`.
+
+Three other ways:
 
 **Install it by hand,** to use a token or a GitHub App, or to choose every setting first. Put the
 release's program at `/usr/local/bin/zig-runner`, then, from a clone of this repository:
@@ -124,7 +144,8 @@ short:
   that. A job that needs more is stopped, and its log says so.
 
 If jobs are stopped for memory, lower `RUNNER_COUNT`, or give the machine more. Prefer one runner
-process with a higher `RUNNER_COUNT` to several processes on one machine.
+process with a higher `RUNNER_COUNT` to several processes on one machine, as several runs of `setup`
+make: they share one store and wait for each other's new jobs, but each has the two thirds for itself.
 
 ## Update
 
@@ -140,7 +161,7 @@ gh attestation verify "$file" --repo Open-Blue/zig-runner \
   --source-ref "refs/tags/$tag" --deny-self-hosted-runners
 sudo install -m 0755 "$file" /usr/local/bin/zig-runner.new
 sudo mv -f /usr/local/bin/zig-runner.new /usr/local/bin/zig-runner
-sudo systemctl restart zig-runner
+sudo systemctl restart zig-runner            # made by setup: 'zig-runner@*'
 ```
 
 Without a GitHub login, download the files with `curl`, and `zig-runner.provenance.intoto.jsonl`
