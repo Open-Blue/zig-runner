@@ -41,7 +41,8 @@ It gets a registration token with your `gh` login if you agree. Without `gh`, it
 GitHub to copy one from, or shows its address where there is no browser.
 
 It checks the machine, registers the runner, and starts it as a service that comes back after a
-reboot. It asks before it adds a firewall rule. If something is missing, it says what and stops.
+reboot. It asks before it adds a firewall rule. If something is missing, it says what and stops. Run
+it again to add another runner, for the same repository or another.
 
 **3. Send it a job.** Push this to `main` as `.github/workflows/hello.yml`:
 
