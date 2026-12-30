@@ -40,6 +40,9 @@ sudo ./zig-runner setup --url https://github.com/OWNER/REPO
 It gets a registration token with your `gh` login if you agree. Without `gh`, it opens the page on
 GitHub to copy one from, or shows its address where there is no browser.
 
+For Gitea or Forgejo, give your repository's page there, such as
+`--url https://git.example.com/OWNER/REPO`. It finds out which of the two it is.
+
 It checks the machine, registers the runner, and starts it as a service that comes back after a
 reboot. It asks before it adds a firewall rule. If something is missing, it says what and stops. Run
 it again to add another runner, for the same repository or another.

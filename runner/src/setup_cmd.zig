@@ -1,13 +1,14 @@
 //! `zig-runner setup`: one more runner on this machine, in one command. It checks the machine,
-//! registers a runner with a registration token (given, made with the `gh` CLI's login, or pasted), writes its settings, installs this
-//! program and a systemd unit, and starts the service.
+//! registers a runner with a registration token (given, made with the `gh` CLI's login, or pasted),
+//! writes its settings, installs this program and a systemd unit, and starts the service. The runner is
+//! for GitHub, or the Gitea or Forgejo instance `--url` is on.
 //!
 //! Each runner is a service of its own, `zig-runner@NAME`, with its settings in
 //! `/etc/zig-runner/NAME.env`. NAME is its `RUNNER_NAME_PREFIX` too, which keeps its registration and
 //! learned job sizes apart; the runners share the store, the slots and the memory budget, as any
 //! pools on one machine do.
 //!
-//! Nothing is written before the machine is ready and GitHub has taken the token. The token is used
+//! Nothing is written before the machine is ready and the forge has taken the token. The token is used
 //! here and never stored: the service starts with the runner's own key (`registration.save`).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -20,6 +21,10 @@ const request_log = @import("github/request_log.zig");
 const registration = @import("github/registration.zig");
 const token_cmd = @import("token_cmd.zig");
 const net = @import("native/net.zig");
+const broker = @import("github/broker.zig");
+const forge_poller = @import("gitea/poller.zig");
+const forge_state = @import("gitea/state.zig");
+const Platform = @import("config.zig").Platform;
 
 pub const command = "setup";
 
@@ -52,17 +57,19 @@ pub const usage =
     \\Adds a self-hosted runner to this machine and starts it as a systemd service of its own.
     \\Each run adds one more, for the same repository or another.
     \\
-    \\  --url=URL        https://github.com/OWNER/REPO, or https://github.com/ORG
+    \\  --url=URL        the page of your repository or organization on GitHub, or on a Gitea or
+    \\                   Forgejo instance: https://github.com/OWNER/REPO, https://git.example.com/ORG.
+    \\                   The address of an instance alone is for all of it
     \\  --token=TOKEN    a runner registration token. Without it, setup offers to make one with
     \\                   your GitHub login (the gh CLI), or shows the page to copy it from.
     \\                   A personal access token works too: setup makes one with it, which needs
     \\                   "Administration: Read and write" on the repository ("Self-hosted runners:
-    \\                   Read and write" on an organization). Neither is kept
+    \\                   Read and write" on an organization). So does a Gitea or Forgejo access
+    \\                   token, with write:repository, write:organization, write:user or (all of the
+    \\                   instance) write:admin. Neither is kept
     \\  --name=NAME      the runner's name here (default the repository's, then REPO-2, REPO-3)
     \\  --labels=LABELS  what jobs name in runs-on (default self-hosted,linux,zig)
     \\  --firewall       add the firewall rule a machine without one needs, without asking
-    \\
-    \\For Gitea and Forgejo, see docs/gitea.md.
     \\
 ;
 
@@ -134,17 +141,99 @@ fn validLabels(labels: []const u8) bool {
     return true;
 }
 
-fn settingsText(arena: Allocator, name: []const u8, scope: []const u8, labels: []const u8) Allocator.Error![]const u8 {
+/// Where the runner is registered.
+const Target = struct {
+    platform: Platform,
+    /// `GH_SCOPE`, or `RUNNER_GITEA_SCOPE`'s form.
+    scope: []const u8,
+    /// The instance's address: none for GitHub.
+    instance: []const u8 = "",
+    /// What a runner of it is named after here.
+    named: []const u8,
+    /// Where a registration token is shown.
+    page: []const u8,
+
+    fn forge(t: Target) []const u8 {
+        return switch (t.platform) {
+            .github => "GitHub",
+            .gitea => "Gitea",
+            .forgejo => "Forgejo",
+        };
+    }
+
+    /// What to do on `page`, before it is pasted here.
+    fn hint(t: Target) []const u8 {
+        return switch (t.platform) {
+            .github => token_hint,
+            .gitea => "Click \"Create new Runner\" there, copy the registration token, and paste it here: ",
+            .forgejo => "Click \"Show registration token\" there, copy it, and paste it here: ",
+        };
+    }
+
+    /// The settings that say so, in the check's environment and the runner's file.
+    fn settings(t: Target, arena: Allocator) Allocator.Error![]const [2][]const u8 {
+        return arena.dupe([2][]const u8, if (t.platform == .github) &.{
+            .{ "GH_SCOPE", t.scope },
+            .{ "RUNNER_GITHUB_REGISTRATIONS", "true" },
+        } else &.{
+            .{ "RUNNER_PLATFORM", @tagName(t.platform) },
+            .{ "RUNNER_GITEA_URL", t.instance },
+        });
+    }
+};
+
+/// A page on another host than github.com: the instance, and the owner and repository, or the owner
+/// alone, or neither.
+const ForgePage = struct { instance: []const u8, owner: []const u8 = "", repo: []const u8 = "" };
+
+/// `url` as a page of a Gitea or Forgejo instance at the root of its host, or null when it is none.
+fn forgePage(url: []const u8) ?ForgePage {
+    const scheme = std.mem.indexOf(u8, url, "://") orelse return null;
+    const host_at = scheme + "://".len;
+    const host_end = std.mem.indexOfScalarPos(u8, url, host_at, '/') orelse url.len;
+    const host = url[host_at..host_end];
+    for (host) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "-.:[]", c) == null) return null;
+    if (!Config.validGiteaUrl(url[0..host_end])) return null;
+    for ([_][]const u8{ "github.com", "www.github.com" }) |h| if (std.ascii.eqlIgnoreCase(host, h)) return null;
+    var path = std.mem.trim(u8, url[host_end..], "/");
+    if (std.mem.endsWith(u8, path, ".git")) path = path[0 .. path.len - ".git".len];
+    for (path) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "-_./", c) == null) return null;
+    const slash = std.mem.indexOfScalar(u8, path, '/') orelse return .{ .instance = url[0..host_end], .owner = path };
+    const repo = path[slash + 1 ..];
+    if (repo.len == 0 or std.mem.indexOfScalar(u8, repo, '/') != null) return null;
+    return .{ .instance = url[0..host_end], .owner = path[0..slash], .repo = repo };
+}
+
+/// The instance's page of its runners for `scope`, where a registration token is shown.
+fn forgeTokenPage(arena: Allocator, platform: Platform, instance: []const u8, scope: []const u8) Allocator.Error![]const u8 {
+    const path = if (std.mem.eql(u8, scope, "admin"))
+        if (platform == .gitea) "-/admin" else "admin"
+    else if (std.mem.eql(u8, scope, "user"))
+        "user/settings"
+    else if (std.mem.startsWith(u8, scope, "org:"))
+        try std.fmt.allocPrint(arena, "org/{s}/settings", .{scope["org:".len..]})
+    else
+        try std.fmt.allocPrint(arena, "{s}/settings", .{scope["repo:".len..]});
+    return std.fmt.allocPrint(arena, "{s}/{s}/actions/runners", .{ instance, path });
+}
+
+/// Whether `body` is what a version call answers, not a page of some other site.
+fn hasVersion(arena: Allocator, body: []const u8) bool {
+    const v = std.json.parseFromSliceLeaky(struct { version: []const u8 }, arena, body, .{ .ignore_unknown_fields = true }) catch return false;
+    return v.version.len > 0;
+}
+
+fn settingsText(arena: Allocator, name: []const u8, target: Target, labels: []const u8) Allocator.Error![]const u8 {
+    var where: std.ArrayList(u8) = .empty;
+    for (try target.settings(arena)) |line| try where.print(arena, "{s}={s}\n", .{ line[0], line[1] });
     return std.fmt.allocPrint(arena,
         \\# Written by zig-runner setup. Every setting: https://github.com/Open-Blue/zig-runner/blob/main/deploy/runner.env.example
-        \\GH_SCOPE={s}
-        \\RUNNER_NAME_PREFIX={s}
-        \\RUNNER_GITHUB_REGISTRATIONS=true
+        \\{s}RUNNER_NAME_PREFIX={s}
         \\RUNNER_LABELS={s}
         \\# Only jobs from these branches and tags run; any other job fails.
         \\RUNNER_TRUSTED_REFS=refs/heads/main,refs/tags/v*
         \\
-    , .{ scope, name, labels });
+    , .{ where.items, name, labels });
 }
 
 /// The most a runner's name has here: GitHub's 64 also hold the machine's name and a suffix.
@@ -156,7 +245,7 @@ fn isPlaceholder(url: []const u8) bool {
     return std.mem.endsWith(u8, page, "/OWNER/REPO") or std.mem.endsWith(u8, page, "/ORG");
 }
 
-/// It goes into a file's, a systemd unit's and GitHub's name as it is. `zig` is the name of the
+/// It goes into a file's, a systemd unit's and the forge's name as it is. `zig` is the name of the
 /// runner in `/etc/zig-runner.env`, installed by hand.
 fn validName(name: []const u8) bool {
     if (name.len == 0 or name.len > name_max or !std.ascii.isAlphanumeric(name[0]) or std.mem.eql(u8, name, "zig")) return false;
@@ -174,8 +263,8 @@ fn nameFor(arena: Allocator, scope: []const u8, n: usize) Allocator.Error![]cons
     return std.fmt.allocPrint(arena, "{s}{s}", .{ base[0..@min(base.len, name_max - suffix.len)], suffix });
 }
 
-/// The runner's name on GitHub: this machine's, `name`, and a suffix no other has.
-fn githubName(arena: Allocator, io: Io, host: []const u8, name: []const u8) Allocator.Error![]const u8 {
+/// The runner's name on the forge: this machine's, `name`, and a suffix no other has.
+fn remoteName(arena: Allocator, io: Io, host: []const u8, name: []const u8) Allocator.Error![]const u8 {
     var suffix: [4]u8 = undefined;
     io.random(&suffix);
     const machine = try arena.dupe(u8, host[0..@min(host.len, 24)]);
@@ -231,7 +320,76 @@ const Setup = struct {
 
     /// Whether a runner here has `name`, or left its registration.
     fn taken(s: Setup, state_dir: []const u8, name: []const u8) !bool {
-        return s.exists(try settingsPath(s.arena, name)) or s.exists(try registrationsDir(s.arena, name, state_dir));
+        return s.exists(try settingsPath(s.arena, name)) or s.exists(try registrationsDir(s.arena, name, state_dir)) or
+            s.exists(try std.fs.path.join(s.arena, &.{ state_dir, try forge_state.fileName(s.arena, name) }));
+    }
+
+    fn get(s: Setup, instance: []const u8, path: []const u8, token: ?[]const u8) !broker.Response {
+        return broker.request(s.arena, s.io, .GET, try std.fmt.allocPrint(s.arena, "{s}{s}", .{ instance, path }), null, .{ .token = token, .resend = .once_more });
+    }
+
+    /// Which forge is at `instance`, or null when neither is. One that shows nothing without a login
+    /// answers 401 or 403.
+    fn platformOf(s: Setup, instance: []const u8) !?Platform {
+        const calls = [_]struct { path: []const u8, platform: Platform }{
+            .{ .path = "/api/forgejo/v1/version", .platform = .forgejo },
+            .{ .path = "/api/v1/version", .platform = .gitea },
+        };
+        for (calls) |call| {
+            const r = try s.get(instance, call.path, null);
+            switch (r.status) {
+                .ok => if (hasVersion(s.arena, r.body)) return call.platform,
+                .unauthorized, .forbidden => return call.platform,
+                else => {},
+            }
+        }
+        return null;
+    }
+
+    /// The scope of `owner`'s own runners: an organization's, or a user's. With `credential`, the user
+    /// must be its own, as its runners are all it can add: null for another. Without, an owner the
+    /// instance does not show is taken for a private organization.
+    fn ownerScope(s: Setup, instance: []const u8, owner: []const u8, credential: ?[]const u8) !?[]const u8 {
+        const org = try std.fmt.allocPrint(s.arena, "org:{s}", .{owner});
+        if ((try s.get(instance, try std.fmt.allocPrint(s.arena, "/api/v1/orgs/{s}", .{owner}), credential)).status == .ok) return org;
+        if (credential == null) {
+            const r = try s.get(instance, try std.fmt.allocPrint(s.arena, "/api/v1/users/{s}", .{owner}), null);
+            return if (r.status == .ok) "user" else org;
+        }
+        const r = try s.get(instance, "/api/v1/user", credential);
+        if (r.status != .ok) return null;
+        const me = std.json.parseFromSliceLeaky(struct { login: []const u8 }, s.arena, r.body, .{ .ignore_unknown_fields = true }) catch return null;
+        return if (std.ascii.eqlIgnoreCase(me.login, owner)) "user" else null;
+    }
+
+    fn forgeTarget(s: Setup, platform: Platform, page: ForgePage) !Target {
+        const scope = if (page.repo.len > 0)
+            try std.fmt.allocPrint(s.arena, "repo:{s}/{s}", .{ page.owner, page.repo })
+        else if (page.owner.len > 0)
+            (try s.ownerScope(page.instance, page.owner, null)).?
+        else
+            "admin";
+        const host = page.instance[std.mem.indexOf(u8, page.instance, "://").? + 3 ..];
+        return .{
+            .platform = platform,
+            .scope = scope,
+            .instance = page.instance,
+            .named = if (page.repo.len > 0) page.repo else if (page.owner.len > 0) page.owner else host[0 .. std.mem.indexOfScalar(u8, host, ':') orelse host.len],
+            .page = try forgeTokenPage(s.arena, platform, page.instance, scope),
+        };
+    }
+
+    /// Registers the runner `name` on `cfg`'s instance with `token`, a registration token or (with
+    /// `credential_scope`) an access token, and keeps it where the service looks (`forge_poller`).
+    fn enroll(s: Setup, cfg: *const Config, name: []const u8, state_dir: []const u8, token: []const u8, credential_scope: ?[]const u8, refusal: *forge_poller.Refusal) ![]const u8 {
+        var with = cfg.*;
+        if (credential_scope) |scope| {
+            with.gitea_api_token = token;
+            with.gitea_scope = scope;
+        } else with.gitea_registration_token = token;
+        const made = try forge_poller.enroll(s.arena, s.io, &with, name, refusal);
+        try forge_state.save(s.arena, s.io, state_dir, try forge_state.fileName(s.arena, cfg.name_prefix), made.state);
+        return made.state.name;
     }
 
     /// A registration token made with `credential`, which only this call sees.
@@ -286,7 +444,7 @@ const Setup = struct {
         try cwd.copyFile(self, cwd, program_path, s.io, .{ .permissions = .fromMode(0o755) });
     }
 
-    /// Whether the service is still up after 10 s: a runner GitHub or the machine refuses stops sooner.
+    /// Whether the service is still up after 10 s: a runner the forge or the machine refuses stops sooner.
     fn staysUp(s: Setup, service: []const u8) !bool {
         for (0..10) |_| {
             try s.io.sleep(.fromSeconds(1), .awake);
@@ -324,28 +482,29 @@ const Setup = struct {
         return if (text.len > 0) text else null;
     }
 
-    /// A registration token for `scope`: made with the user's `gh` login when they agree, else pasted.
+    /// A registration token for `target`: on GitHub made with the user's `gh` login when they agree,
+    /// else pasted.
     /// Null when neither gave one.
-    fn findToken(s: Setup, scope: []const u8, sudo_user: ?[]const u8) !?[]const u8 {
+    fn findToken(s: Setup, target: Target, sudo_user: ?[]const u8) !?[]const u8 {
         var said: []const u8 = "";
-        if (try s.gh(sudo_user, &.{ "user", "--jq", ".login" }, &said)) |login| {
+        if (target.platform == .github) if (try s.gh(sudo_user, &.{ "user", "--jq", ".login" }, &said)) |login| {
             if (try s.ask(try std.fmt.allocPrint(s.arena, "Use your GitHub login (gh, as {s}) to register this runner?", .{login}), true)) {
-                if (try s.gh(sudo_user, &.{ "-X", "POST", try tokenPath(s.arena, scope), "--jq", ".token" }, &said)) |t| return t;
+                if (try s.gh(sudo_user, &.{ "-X", "POST", try tokenPath(s.arena, target.scope), "--jq", ".token" }, &said)) |t| return t;
                 try s.say("  gh could not make a token: {s}", .{said});
             }
-        }
-        const page = try tokenPage(s.arena, scope);
+        };
+        const page = target.page;
         if (sudo_user) |u| if (try s.desktop()) |env| {
             try s.out.print("Press Enter to open {s} in your browser: ", .{page});
             const line = try s.readLine() orelse return null;
             // Pasted already, from a page opened by hand.
             if (line.len > 0) return tokenIn(line);
             try s.openPage(u, env, page);
-            try s.out.writeAll(token_hint);
+            try s.out.writeAll(target.hint());
             return tokenIn(try s.readLine() orelse return null);
         };
         try s.say("Open this page in a browser:\n  {s}", .{page});
-        try s.out.writeAll(token_hint);
+        try s.out.writeAll(target.hint());
         return tokenIn(try s.readLine() orelse return null);
     }
 
@@ -447,8 +606,14 @@ fn validToken(token: []const u8) bool {
     return token.len > 0;
 }
 
-/// A GitHub credential (`ghp_`, `github_pat_`, `gho_`...), which makes a registration token but is not one.
-fn isCredential(token: []const u8) bool {
+/// A credential, which makes a registration token but is not one: GitHub's (`ghp_`, `github_pat_`,
+/// `gho_`...), or an access token of Gitea or Forgejo, 40 hexadecimal digits. Their registration tokens
+/// have other letters.
+fn isCredential(platform: Platform, token: []const u8) bool {
+    if (platform != .github) {
+        for (token) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
+        return token.len == 40;
+    }
     return std.mem.startsWith(u8, token, "github_pat_") or
         (token.len > 4 and std.mem.startsWith(u8, token, "gh") and token[3] == '_');
 }
@@ -478,23 +643,34 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
     }
     if (o.url.len == 0) return s.stop(.config, "--url is needed: your repository's page, https://github.com/OWNER/REPO", .{});
     if (isPlaceholder(o.url)) return s.stop(.config, "{s} is the example's address: put your own repository or organization in it", .{o.url});
-    const scope = try scopeOf(arena, o.url) orelse return s.stop(.config, "--url must be https://github.com/OWNER/REPO or " ++
-        "https://github.com/ORG (Gitea and Forgejo: docs/gitea.md)", .{});
-    if (o.token.len > 0 and !validToken(o.token)) return s.stop(.config, "--token is not a token. {s} shows one", .{try tokenPage(arena, scope)});
-    if (o.token.len == 0 and !try Io.File.stdin().isTty(io))
-        return s.stop(.config, "there is no terminal to ask at, so --token is needed. {s} shows one", .{try tokenPage(arena, scope)});
+    const github = try scopeOf(arena, o.url);
+    const page: ?ForgePage = if (github == null) forgePage(o.url) orelse return s.stop(.config, "--url must be the page of a repository " ++
+        "or an organization, such as https://github.com/OWNER/REPO, or of one on a Gitea or Forgejo instance at the root of " ++
+        "its host: https://git.example.com/OWNER/REPO", .{}) else null;
     if (!validLabels(o.labels)) return s.stop(.config, "--labels takes letters, digits, dots, dashes and commas", .{});
     if (o.name.len > 0 and !validName(o.name)) return s.stop(.config, "--name takes up to {d} letters, digits, dots, dashes and " ++
         "underscores, and not \"zig\"", .{name_max});
     if (std.os.linux.geteuid() != 0) return s.stop(.config, "it needs root: run it with sudo", .{});
     if (!s.exists("/run/systemd/system")) return s.stop(.config, "this machine does not run systemd. docs/running.md has " ++
         "other ways to run it", .{});
-    if (!s.runs(&.{ "openssl", "version" })) return s.stop(.config, "openssl is missing: install it (sudo apt install openssl)", .{});
+    const target: Target = if (page) |p| target: {
+        const platform = s.platformOf(p.instance) catch |e| return s.stop(.github, "{s} does not answer ({t})", .{ p.instance, e });
+        break :target s.forgeTarget(platform orelse return s.stop(.config, "{s} is not a Gitea or Forgejo instance: neither one's " ++
+            "API answers there", .{p.instance}), p) catch |e| return s.stop(.github, "{s} does not answer ({t})", .{ p.instance, e });
+    } else .{
+        .platform = .github,
+        .scope = github.?,
+        .named = github.?,
+        .page = try tokenPage(arena, github.?),
+    };
+    if (o.token.len > 0 and !validToken(o.token)) return s.stop(.config, "--token is not a token. {s} shows one", .{target.page});
+    if (o.token.len == 0 and !try Io.File.stdin().isTty(io))
+        return s.stop(.config, "there is no terminal to ask at, so --token is needed. {s} shows one", .{target.page});
+    if (target.platform == .github and !s.runs(&.{ "openssl", "version" })) return s.stop(.config, "openssl is missing: install it (sudo apt install openssl)", .{});
 
     var environ: std.process.Environ.Map = .init(arena);
     try environ.put("PATH", init.environ_map.get("PATH") orelse "/usr/sbin:/usr/bin:/sbin:/bin");
-    try environ.put("GH_SCOPE", scope);
-    try environ.put("RUNNER_GITHUB_REGISTRATIONS", "true");
+    for (try target.settings(arena)) |line| try environ.put(line[0], line[1]);
     try environ.put("RUNNER_LABELS", o.labels);
     try environ.put("RUNNER_TRUSTED_REFS", "refs/heads/main,refs/tags/v*");
     const state_dir = "/var/lib/zig-runner";
@@ -503,7 +679,7 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
         if (try s.taken(state_dir, name)) return s.stop(.config, "this machine has a runner named {s} already. Choose another " ++
             "--name, or leave it out", .{name});
     } else for (1..1000) |n| {
-        name = try nameFor(arena, scope, n);
+        name = try nameFor(arena, target.named, n);
         if (validName(name) and !try s.taken(state_dir, name)) break;
     } else return s.stop(.config, "no free name for the runner: give one with --name", .{});
     try environ.put("RUNNER_NAME_PREFIX", name);
@@ -529,28 +705,49 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
         return s.stop(.native, "fix what the check found above, then run it again. docs/running.md, \"Check the machine\", " ++
             "explains each one", .{});
 
-    var token = if (o.token.len > 0) o.token else try s.findToken(scope, init.environ_map.get("SUDO_USER")) orelse
+    var token = if (o.token.len > 0) o.token else try s.findToken(target, init.environ_map.get("SUDO_USER")) orelse
         return s.stop(.config, "no token was given", .{});
     if (!validToken(token)) return s.stop(.config, "that is not a token", .{});
-    if (isCredential(token)) {
+    const credential = isCredential(target.platform, token);
+    if (credential and target.platform == .github) {
         var failure: token_cmd.Failure = .{};
         token = s.mint(&cfg, token, &failure) catch |e| return s.stop(.github, "GitHub made no registration token with that " ++
             "personal access token ({t}, HTTP {d}: {s}). It needs \"Administration: Read and write\" on the repository, or " ++
             "\"Self-hosted runners: Read and write\" on the organization", .{ e, @backingInt(failure.status), failure.message });
     }
-    try s.say("Registering with {s}...", .{o.url});
-    var refusal: jitconfig.Refusal = .{};
+    try s.say("Registering with {s} ({s})...", .{ o.url, target.forge() });
     const uts = std.posix.uname();
-    const on_github = try githubName(arena, io, std.mem.sliceTo(&uts.nodename, 0), name);
-    const registered = s.register(&cfg, on_github, state_dir, token, &refusal) catch |e|
-        return s.stop(.github, "the runner could not be registered ({t})", .{e});
-    if (registered == null) return s.stop(.github, "GitHub refused the token (HTTP {d}). It lasts an hour and is for one repository or " ++
-        "organization: get a new one from the same page and run this again", .{@backingInt(refusal.status)});
+    const remote = try remoteName(arena, io, std.mem.sliceTo(&uts.nodename, 0), name);
+    const registered = if (target.platform == .github) registered: {
+        var refusal: jitconfig.Refusal = .{};
+        const made = s.register(&cfg, remote, state_dir, token, &refusal) catch |e|
+            return s.stop(.github, "the runner could not be registered ({t})", .{e});
+        break :registered made orelse return s.stop(.github, "GitHub refused the token (HTTP {d}). It lasts an hour and is for one " ++
+            "repository or organization: get a new one from the same page and run this again", .{@backingInt(refusal.status)});
+    } else registered: {
+        var scope: ?[]const u8 = null;
+        if (credential) scope = if (page.?.repo.len > 0 or page.?.owner.len == 0)
+            target.scope
+        else
+            (s.ownerScope(target.instance, page.?.owner, token) catch |e| return s.stop(.github, "{s} does not answer ({t})", .{ target.instance, e })) orelse
+                return s.stop(.config, "that access token is not valid, or not for {s}: it must be that user's, or of a member of that organization", .{page.?.owner});
+        var refusal: forge_poller.Refusal = .{};
+        break :registered s.enroll(&cfg, remote, state_dir, token, scope, &refusal) catch |e| switch (e) {
+            error.Rejected, error.Unauthenticated => return s.stop(.github, "{s} refused the {s} (HTTP {d}: {s}). {s} shows a registration token", .{
+                target.forge(),
+                if (credential) @as([]const u8, "access token: it needs the write permission for that page's runners") else "registration token",
+                @backingInt(refusal.failure.status),
+                refusal.failure.message,
+                target.page,
+            }),
+            else => return s.stop(.github, "the runner could not be registered ({t})", .{e}),
+        };
+    };
 
     try s.install();
     const settings_path = try settingsPath(arena, name);
     _ = try Io.Dir.cwd().createDirPathStatus(io, settings_dir, .fromMode(0o700));
-    try s.write(settings_path, try settingsText(arena, name, scope, o.labels), .fromMode(0o600));
+    try s.write(settings_path, try settingsText(arena, name, target, o.labels), .fromMode(0o600));
     if (!s.exists(unit_path)) try s.write(unit_path, try templateUnit(arena), .fromMode(0o644));
     const service = try std.fmt.allocPrint(arena, "zig-runner@{s}.service", .{name});
     if (!s.runs(&.{ "systemctl", "daemon-reload" }) or !s.runs(&.{ "systemctl", "enable", "--now", service }) or
@@ -567,7 +764,7 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
         \\  Settings:           {s}
         \\  Log:                journalctl -u zig-runner@{s} -f
         \\Run setup again to add another runner to this machine.
-    , .{ registered.?, o.labels, settings_path, name });
+    , .{ registered, o.labels, settings_path, name });
     return @backingInt(Exit.done);
 }
 
@@ -612,8 +809,14 @@ test "setup takes the token alone or the page's whole command, and tells a crede
     try testing.expectEqualStrings("ATOKEN", tokenIn("--token ATOKEN --labels x").?);
     try testing.expectEqual(@as(?[]const u8, null), tokenIn(""));
     try testing.expect(validToken("A_TOKEN-1") and !validToken("") and !validToken("A\r\nX: y"));
-    for ([_][]const u8{ "ghp_abc", "gho_abc", "github_pat_abc" }) |t| try testing.expect(isCredential(t));
-    for ([_][]const u8{ "ATOKEN", "GHP_ABC", "gh", "ghost" }) |t| try testing.expect(!isCredential(t));
+    for ([_][]const u8{ "ghp_abc", "gho_abc", "github_pat_abc" }) |t| try testing.expect(isCredential(.github, t));
+    for ([_][]const u8{ "ATOKEN", "GHP_ABC", "gh", "ghost" }) |t| try testing.expect(!isCredential(.github, t));
+    // As Gitea 28 and Forgejo 16 make them.
+    for ([_]Platform{ .gitea, .forgejo }) |p| {
+        try testing.expect(isCredential(p, "9f0a1b2c3d4e5f60718293a4b5c6d7e8f9012345"));
+        for ([_][]const u8{ "9ZbbZZz1ZZZz2ZZzzZzzZZZ34ZZ5zzzZZ6z7z8ZZ", "Zz9Z99z9zZ_zzZzzzZZzZZzZ9ZZZZ9zZ9zZz9-_z9Zz", "9f0a" }) |t|
+            try testing.expect(!isCredential(p, t));
+    }
     try testing.expect(answered("", true) and !answered("", false) and answered("Yes", false) and !answered("n", true));
 }
 
@@ -627,7 +830,7 @@ test "each runner on a machine has a name, a settings file and a service of its 
     try testing.expectEqualStrings("github", try nameFor(arena, "o/.github", 1));
     for (1..12) |n| try testing.expect(validName(try nameFor(arena, "o/a-repository-with-quite-a-long-name", n)));
     for ([_][]const u8{ "", "zig", "-x", "a/b", "a b", "a%i", "0123456789012345678901234" }) |bad| try testing.expect(!validName(bad));
-    const on_github = try githubName(arena, testing.io, "build_box.example.a-long-domain.net", "0123456789012345678901-9");
+    const on_github = try remoteName(arena, testing.io, "build_box.example.a-long-domain.net", "0123456789012345678901-9");
     try testing.expect(on_github.len <= 64 and std.mem.startsWith(u8, on_github, "build-box-example-a-long"));
 
     const text = try templateUnit(arena);
@@ -662,7 +865,7 @@ test "setup's settings load, and trust main and version tags alone" {
     const arena = a.allocator();
     const env_file = @import("env_file.zig");
     var environ: std.process.Environ.Map = .init(arena);
-    try env_file.apply(&environ, try env_file.parse(arena, try settingsText(arena, "r-2", "o/r", "self-hosted,zig")));
+    try env_file.apply(&environ, try env_file.parse(arena, try settingsText(arena, "r-2", .{ .platform = .github, .scope = "o/r", .named = "o/r", .page = "" }, "self-hosted,zig")));
     const cfg = try Config.load(&environ, &.{"zig-runner"});
     try testing.expect(cfg.github_registrations);
     try testing.expectEqualStrings("r", cfg.scope.repo.name);
@@ -710,4 +913,141 @@ test "setup keeps the runner it registers where the service claims it, and not t
     const file = try std.fmt.allocPrint(arena, "{s}/{s}.json", .{ dir, name });
     const text = try Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(1 << 16));
     try testing.expect(std.mem.indexOf(u8, text, "AREGTOKEN") == null and std.mem.indexOf(u8, text, "ghp_test") == null);
+}
+
+test "a page on another host is a Gitea or Forgejo instance's: its scope's page of runners" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const repo = forgePage("https://git.example.com:3000/acme/app.git/").?;
+    try testing.expectEqualStrings("https://git.example.com:3000", repo.instance);
+    try testing.expectEqualStrings("acme", repo.owner);
+    try testing.expectEqualStrings("app", repo.repo);
+    const owner = forgePage("http://10.0.0.2:3000/acme").?;
+    try testing.expectEqualStrings("acme", owner.owner);
+    try testing.expectEqualStrings("", owner.repo);
+    for ([_][]const u8{ "https://git.example.com", "https://git.example.com/" }) |all|
+        try testing.expectEqualStrings("", forgePage(all).?.owner);
+    for ([_][]const u8{
+        "git.example.com/o/r",              "ftp://git.example.com/o/r",      "https:///o/r",              "https://git.example.com/sub/o/r",
+        "https://git.example.com/o/r\nX=1", "https://git.example.com\nX=1/o", "https://u@git.example/o",   "https://github.com/o/r/settings",
+        "http://github.com/o/r",            "https://GitHub.com/o/r",         "https://git.example/o/r?x",
+    }) |bad| try testing.expectEqual(null, forgePage(bad));
+
+    const pages = [_]struct { Platform, []const u8, []const u8 }{
+        .{ .gitea, "repo:acme/app", "https://g/acme/app/settings/actions/runners" },
+        .{ .forgejo, "org:acme", "https://g/org/acme/settings/actions/runners" },
+        .{ .forgejo, "user", "https://g/user/settings/actions/runners" },
+        .{ .gitea, "admin", "https://g/-/admin/actions/runners" },
+        .{ .forgejo, "admin", "https://g/admin/actions/runners" },
+    };
+    for (pages) |p| try testing.expectEqualStrings(p[2], try forgeTokenPage(arena, p[0], "https://g", p[1]));
+}
+
+const forge_server = @import("testing/gitea_testserver.zig");
+
+/// A `Setup` against a fake instance.
+const ForgeRig = struct {
+    server: forge_server.Server = undefined,
+    arena: std.heap.ArenaAllocator,
+    out: Io.Writer.Allocating = undefined,
+    url: []const u8 = undefined,
+    s: Setup = undefined,
+
+    fn init(r: *ForgeRig) !void {
+        r.* = .{ .arena = .init(testing.allocator) };
+        const arena = r.arena.allocator();
+        try r.server.start();
+        var buf: [64]u8 = undefined;
+        r.url = try arena.dupe(u8, r.server.url(&buf));
+        r.out = .init(arena);
+        r.s = .{ .arena = arena, .io = testing.io, .out = &r.out.writer };
+    }
+
+    fn deinit(r: *ForgeRig) void {
+        r.server.stop();
+        r.arena.deinit();
+    }
+};
+
+test "setup tells Forgejo from Gitea, and neither from another site" {
+    // What `/api/forgejo/v1/version` and `/api/v1/version` answer.
+    const version = "{\"version\":\"16.0.7+gitea-1.22.0\"}";
+    const cases = [_]struct { [2][]const u8, [2][]const u8, ?Platform }{
+        .{ .{ "200 OK", version }, .{ "200 OK", version }, .forgejo },
+        .{ .{ "404 Not Found", "Not Found" }, .{ "200 OK", version }, .gitea },
+        .{ .{ "403 Forbidden", "{}" }, .{ "403 Forbidden", "{}" }, .forgejo },
+        .{ .{ "404 Not Found", "" }, .{ "401 Unauthorized", "{}" }, .gitea },
+        .{ .{ "200 OK", "<html>" }, .{ "200 OK", "<html>" }, null },
+        .{ .{ "404 Not Found", "" }, .{ "404 Not Found", "" }, null },
+    };
+    for (cases) |c| {
+        var r: ForgeRig = undefined;
+        try r.init();
+        defer r.deinit();
+        try r.server.reply("", c[0][0], c[0][1]);
+        try r.server.reply("version", c[1][0], c[1][1]);
+        try testing.expectEqual(c[2], try r.s.platformOf(r.url));
+    }
+}
+
+test "the scope of an owner's page: an organization, or the user, whom an access token must be" {
+    var r: ForgeRig = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.server.replyAlways("orgs/acme", "200 OK", "{}");
+    try r.server.replyAlways("orgs/Ann", "404 Not Found", "{}");
+    try r.server.replyAlways("users/Ann", "200 OK", "{}");
+    try r.server.replyAlways("orgs/hidden", "404 Not Found", "{}");
+    try r.server.replyAlways("users/hidden", "404 Not Found", "{}");
+    try r.server.replyAlways("user", "200 OK", "{\"login\":\"ann\"}");
+    for ([_]?[]const u8{ null, "tok" }) |token| {
+        try testing.expectEqualStrings("org:acme", (try r.s.ownerScope(r.url, "acme", token)).?);
+        try testing.expectEqualStrings("user", (try r.s.ownerScope(r.url, "Ann", token)).?);
+    }
+    try testing.expectEqualStrings("org:hidden", (try r.s.ownerScope(r.url, "hidden", null)).?);
+    // Another user's: `user` would add the runner to the token's own account.
+    try testing.expectEqual(null, try r.s.ownerScope(r.url, "hidden", "tok"));
+}
+
+test "setup keeps the Gitea or Forgejo runner it registers where the service looks, and neither token" {
+    const reg = "{\"runner\":{\"id\":\"7\",\"uuid\":\"uuid-r\",\"token\":\"key-r\",\"name\":\"host-app-0\"}}";
+    const env_file = @import("env_file.zig");
+    for ([_]Platform{ .gitea, .forgejo }) |platform| for ([_]bool{ false, true }) |credential| {
+        var r: ForgeRig = undefined;
+        try r.init();
+        defer r.deinit();
+        const arena = r.arena.allocator();
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const state = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(testing.io, ".", arena), "state" });
+        const target = try r.s.forgeTarget(platform, .{ .instance = r.url, .owner = "acme", .repo = "app" });
+        var environ: std.process.Environ.Map = .init(arena);
+        const text = try settingsText(arena, "app", target, "self-hosted,zig");
+        try env_file.apply(&environ, try env_file.parse(arena, text));
+        const cfg = try Config.load(&environ, &.{"zig-runner"});
+        try testing.expectEqual(platform, cfg.platform);
+        try testing.expectEqualStrings(r.url, cfg.gitea_url);
+        try testing.expectEqualStrings("refs/heads/main,refs/tags/v*", cfg.trusted_refs);
+
+        const runners = "repos/acme/app/actions/runners";
+        try r.server.replyAlways("Register", "200 OK", reg);
+        try r.server.replyAlways(runners ++ "/registration-token", "200 OK", "{\"token\":\"made-reg\"}");
+        try r.server.replyAlways(runners, "201 Created", "{\"id\":8,\"uuid\":\"uuid-c\",\"token\":\"key-c\"}");
+        try testing.expect(!try r.s.taken(state, "app"));
+        var refusal: forge_poller.Refusal = .{};
+        const name = try r.s.enroll(&cfg, "host-app-0", state, "given", if (credential) target.scope else null, &refusal);
+        try testing.expectEqualStrings("host-app-0", name);
+        try testing.expect(try r.s.taken(state, "app") and !try r.s.taken(state, "app-2"));
+        const kept = (try forge_state.load(arena, testing.io, state, try forge_state.fileName(arena, cfg.name_prefix))).?;
+        const outright = credential and platform == .forgejo;
+        try testing.expectEqualStrings(if (outright) "key-c" else "key-r", kept.token);
+        try testing.expectEqualStrings(cfg.gitea_url, kept.url);
+        if (!outright) try testing.expect(std.mem.indexOf(u8, r.server.nth("Register", 0).body, if (credential) "\"made-reg\"" else "\"given\"") != null);
+        if (credential) try testing.expectEqualStrings("Bearer given", r.server.nth(if (outright) runners else runners ++ "/registration-token", 0).authorization);
+        const file = try std.fs.path.join(arena, &.{ state, try forge_state.fileName(arena, "app") });
+        const saved = try Io.Dir.cwd().readFileAlloc(testing.io, file, arena, .limited(1 << 16));
+        for ([_][]const u8{ "given", "made-reg" }) |t|
+            try testing.expect(std.mem.indexOf(u8, saved, t) == null and std.mem.indexOf(u8, text, t) == null);
+    };
 }
