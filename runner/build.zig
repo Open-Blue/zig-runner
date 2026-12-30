@@ -34,6 +34,7 @@ pub fn build(b: *std.Build) void {
             .sanitize_thread = sanitize_thread,
             .imports = &.{
                 .{ .name = "build_version", .module = version },
+                .{ .name = "service_unit", .module = b.createModule(.{ .root_source_file = b.path("../deploy/zig-runner.service") }) },
             },
         }),
     });

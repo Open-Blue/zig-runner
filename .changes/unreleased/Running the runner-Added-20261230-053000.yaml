@@ -1,0 +1,6 @@
+component: Running the runner
+kind: Added
+body: '`zig-runner setup --url URL --token TOKEN` checks a new machine, registers a runner with GitHub and starts it as a service.'
+time: 2026-12-30T05:30:00.000000-05:00
+custom:
+    PR: "0"
