@@ -13,6 +13,7 @@ const check = @import("check.zig");
 const jitconfig = @import("github/jitconfig.zig");
 const request_log = @import("github/request_log.zig");
 const registration = @import("github/registration.zig");
+const net = @import("native/net.zig");
 
 pub const command = "setup";
 
@@ -261,10 +262,73 @@ const Setup = struct {
                 try s.say("  gh could not make a token: {s}", .{said});
             }
         }
-        try s.say("Open {s}\nand paste the token it shows after --token:", .{try tokenPage(s.arena, scope)});
+        const page = try tokenPage(s.arena, scope);
+        if (sudo_user) |u| if (try s.desktop()) |env| {
+            try s.out.print("Press Enter to open {s} in your browser: ", .{page});
+            const line = try s.readLine() orelse return null;
+            // Pasted already, from a page opened by hand.
+            if (line.len > 0) return tokenIn(line);
+            try s.openPage(u, env, page);
+            try s.out.writeAll("Paste the token the page shows after --token: ");
+            return tokenIn(try s.readLine() orelse return null);
+        };
+        try s.say("Open this page in a browser:\n  {s}", .{page});
+        try s.out.writeAll("Paste the token it shows after --token: ");
         return tokenIn(try s.readLine() orelse return null);
     }
+
+    /// What a program needs to show a window to the user who ran sudo (`NAME=value`s), or null when
+    /// they have no desktop here: over ssh, or on a server. sudo hides these from this process, but
+    /// has them itself.
+    fn desktop(s: Setup) !?[]const []const u8 {
+        var pid = std.os.linux.getppid();
+        for (0..4) |_| {
+            const status = s.proc(pid, "status") orelse return null;
+            if (std.mem.eql(u8, statusField(status, "Name:"), "sudo")) return desktopIn(s.arena, s.proc(pid, "environ") orelse return null);
+            pid = std.fmt.parseInt(std.os.linux.pid_t, statusField(status, "PPid:"), 10) catch return null;
+        }
+        return null;
+    }
+
+    fn proc(s: Setup, pid: std.os.linux.pid_t, file: []const u8) ?[]const u8 {
+        const path = std.fmt.allocPrint(s.arena, "/proc/{d}/{s}", .{ pid, file }) catch return null;
+        return net.readProc(s.arena, s.io, path);
+    }
+
+    /// `setsid --fork`: a browser this starts neither holds setup up nor ends with it.
+    fn openPage(s: Setup, user: []const u8, env: []const []const u8, page: []const u8) !void {
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(s.arena, &.{ "sudo", "-n", "-H", "-u", user, "--", "env" });
+        try argv.appendSlice(s.arena, env);
+        try argv.appendSlice(s.arena, &.{ "setsid", "--fork", "xdg-open", page });
+        var child = std.process.spawn(s.io, .{ .argv = argv.items, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return;
+        _ = child.wait(s.io) catch return;
+    }
 };
+
+fn statusField(status: []const u8, name: []const u8) []const u8 {
+    var lines = std.mem.splitScalar(u8, status, '\n');
+    while (lines.next()) |l| if (std.mem.startsWith(u8, l, name)) return std.mem.trim(u8, l[name.len..], " \t");
+    return "";
+}
+
+/// `Setup.desktop`'s variables in `environ`, a process's NUL-separated environment.
+fn desktopIn(arena: Allocator, environ: []const u8) Allocator.Error!?[]const []const u8 {
+    const wanted = [_][]const u8{ "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_CURRENT_DESKTOP", "DBUS_SESSION_BUS_ADDRESS" };
+    var out: std.ArrayList([]const u8) = .empty;
+    var screen = false;
+    var all = std.mem.tokenizeScalar(u8, environ, 0);
+    while (all.next()) |v| {
+        const eq = std.mem.indexOfScalar(u8, v, '=') orelse continue;
+        if (eq + 1 == v.len) continue;
+        if (std.mem.eql(u8, v[0..eq], "SSH_CONNECTION")) return null;
+        for (wanted, 0..) |w, i| if (std.mem.eql(u8, v[0..eq], w)) {
+            try out.append(arena, v);
+            if (i < 2) screen = true;
+        };
+    }
+    return if (screen) out.items else null;
+}
 
 fn answered(line: []const u8, default: bool) bool {
     if (line.len == 0) return default;
@@ -435,6 +499,22 @@ test "setup takes the token alone or the page's whole command, and no other kind
     try testing.expect(tokenRefusal("github_pat_abc") != null);
     try testing.expect(tokenRefusal("A\r\nX: y") != null);
     try testing.expect(answered("", true) and !answered("", false) and answered("Yes", false) and !answered("n", true));
+}
+
+test "setup opens a browser only on the desktop of the user who ran it" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const env = (try desktopIn(a.allocator(), "HOME=/home/u\x00WAYLAND_DISPLAY=wayland-0\x00XDG_RUNTIME_DIR=/run/user/1000\x00")).?;
+    try testing.expectEqual(@as(usize, 2), env.len);
+    try testing.expectEqualStrings("WAYLAND_DISPLAY=wayland-0", env[0]);
+    // A server; a forwarded or left-over display over ssh.
+    try testing.expectEqual(null, try desktopIn(a.allocator(), "HOME=/home/u\x00DISPLAY=\x00XDG_RUNTIME_DIR=/run/user/1000\x00"));
+    try testing.expectEqual(null, try desktopIn(a.allocator(), "DISPLAY=:0\x00SSH_CONNECTION=10.0.0.1 1 10.0.0.2 22\x00"));
+    var out: Io.Writer.Allocating = .init(a.allocator());
+    const s: Setup = .{ .arena = a.allocator(), .io = testing.io, .out = &out.writer };
+    const pid = std.os.linux.getpid();
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a.allocator(), "{d}", .{pid}), statusField(s.proc(pid, "status").?, "Pid:"));
+    try testing.expectEqualStrings("7", statusField("Name:\tsudo\nPPid:\t7\n", "PPid:"));
 }
 
 test "setup's settings load, and trust main and version tags alone" {
