@@ -28,6 +28,37 @@ sudo rm -r /etc/zig-runner/NAME.env /var/lib/zig-runner/github-registrations-NAM
 # On Gitea and Forgejo: /etc/zig-runner/NAME.env /var/lib/zig-runner/gitea-runner-NAME.json
 ```
 
+**In a virtual machine.** With `--vm`, the runner gets a virtual machine of its own, so a job that
+breaks out of its container is still not on your machine:
+
+```sh
+sudo apt install incus qemu-system-x86 ovmf     # on arm64: incus qemu-system-arm qemu-efi-aarch64
+sudo incus admin init --minimal
+sudo zig-runner setup --url https://github.com/OWNER/REPO --vm
+```
+
+Each run makes one more, from Ubuntu's cloud image, named `zig-runner-NAME`. It starts with your
+machine and stays on. It has 4 processors, 8 GiB of memory and a disk that grows to 60 GiB;
+`--cpus` and `--memory` change the first two. `setup` refuses when the memory of the machines Incus
+runs, plus 2 GiB for yours, is more than there is, unless you add `--overcommit`.
+
+```sh
+incus list                                      # the virtual machines
+sudo incus exec zig-runner-NAME -- bash         # a shell in one, where the rest of this guide applies
+sudo incus delete --force zig-runner-NAME       # then remove the runner on its page
+```
+
+If `setup` says the virtual machine cannot reach the forge, your machine's firewall blocks Incus's
+network. With Docker, see
+[Incus's own guide](https://linuxcontainers.org/incus/docs/main/howto/network_bridge_firewalld/#prevent-connectivity-issues-with-incus-and-docker).
+With `ufw`:
+
+```sh
+sudo ufw allow in on incusbr0
+sudo ufw route allow in on incusbr0
+sudo ufw route allow out on incusbr0
+```
+
 The rest of this guide says `/etc/zig-runner.env` and `zig-runner`, as in an install by hand. For a
 runner made by `setup`, read `/etc/zig-runner/NAME.env` and `zig-runner@NAME`.
 

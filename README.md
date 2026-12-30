@@ -45,7 +45,8 @@ For Gitea or Forgejo, give your repository's page there, such as
 
 It checks the machine, registers the runner, and starts it as a service that comes back after a
 reboot. It asks before it adds a firewall rule. If something is missing, it says what and stops. Run
-it again to add another runner, for the same repository or another.
+it again to add another runner, for the same repository or another. With `--vm`, each runner gets
+a [virtual machine of its own](docs/running.md#install).
 
 **3. Send it a job.** Push this to `main` as `.github/workflows/hello.yml`:
 

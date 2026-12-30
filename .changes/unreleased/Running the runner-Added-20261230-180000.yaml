@@ -1,0 +1,6 @@
+component: Running the runner
+kind: Added
+body: "`zig-runner setup --vm` puts the runner in an Incus virtual machine of its own, made from Ubuntu's cloud image."
+time: 2026-12-30T13:20:00.000000-05:00
+custom:
+    PR: "1035"

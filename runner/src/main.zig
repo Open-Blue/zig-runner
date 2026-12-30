@@ -194,6 +194,7 @@ comptime {
     _ = @import("zig_release.zig");
     _ = @import("token_cmd.zig");
     _ = @import("setup_cmd.zig");
+    _ = @import("setup_vm.zig");
     _ = @import("matcher.zig");
 }
 

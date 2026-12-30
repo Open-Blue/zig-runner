@@ -25,6 +25,7 @@ const broker = @import("github/broker.zig");
 const forge_poller = @import("gitea/poller.zig");
 const forge_state = @import("gitea/state.zig");
 const Platform = @import("config.zig").Platform;
+const setup_vm = @import("setup_vm.zig");
 
 pub const command = "setup";
 
@@ -45,6 +46,8 @@ const firewall_unit =
     \\Type=oneshot
     \\RemainAfterExit=yes
     \\ExecStart=nft "add table ip filter; add chain ip filter FORWARD { type filter hook forward priority 0; policy drop; }"
+    \\ExecStart=nft add rule ip filter FORWARD iifname "incusbr0" accept
+    \\ExecStart=nft add rule ip filter FORWARD oifname "incusbr0" ct state established,related accept
     \\
     \\[Install]
     \\WantedBy=multi-user.target
@@ -52,7 +55,7 @@ const firewall_unit =
 ;
 
 pub const usage =
-    \\Usage: sudo zig-runner setup --url=URL [--token=TOKEN] [--name=NAME] [--labels=LABELS] [--firewall]
+    \\Usage: sudo zig-runner setup --url=URL [--token=TOKEN] [--name=NAME] [--labels=LABELS] [--firewall] [--vm]
     \\
     \\Adds a self-hosted runner to this machine and starts it as a systemd service of its own.
     \\Each run adds one more, for the same repository or another.
@@ -66,10 +69,17 @@ pub const usage =
     \\                   "Administration: Read and write" on the repository ("Self-hosted runners:
     \\                   Read and write" on an organization). So does a Gitea or Forgejo access
     \\                   token, with write:repository, write:organization, write:user or (all of the
-    \\                   instance) write:admin. Neither is kept
+    \\                   instance) write:admin. Neither is kept.
+    \\                   With --token=- it is read from standard input
     \\  --name=NAME      the runner's name here (default the repository's, then REPO-2, REPO-3)
     \\  --labels=LABELS  what jobs name in runs-on (default self-hosted,linux,zig)
     \\  --firewall       add the firewall rule a machine without one needs, without asking
+    \\
+    \\  --vm             put the runner in a virtual machine of its own (Incus), which starts with
+    \\                   this machine
+    \\  --cpus=N         its processors (default 4)
+    \\  --memory=SIZE    its memory (default 8GiB, or half of a smaller machine's)
+    \\  --overcommit     make it though this machine's memory or disk may not be enough for all
     \\
 ;
 
@@ -79,6 +89,10 @@ pub const Options = struct {
     name: []const u8 = "",
     labels: []const u8 = (Config{ .gh_token = "", .scope = .{ .org = "" } }).labels,
     firewall: bool = false,
+    vm: bool = false,
+    cpus: []const u8 = "",
+    memory: []const u8 = "",
+    overcommit: bool = false,
     help: bool = false,
 };
 
@@ -95,6 +109,14 @@ pub fn parseArgs(args: []const [:0]const u8) ArgError!Options {
         }
         if (std.mem.eql(u8, arg, "--firewall")) {
             o.firewall = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--vm")) {
+            o.vm = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--overcommit")) {
+            o.overcommit = true;
             continue;
         }
         if (!std.mem.startsWith(u8, arg, "--")) return error.UnknownFlag;
@@ -116,6 +138,10 @@ pub fn parseArgs(args: []const [:0]const u8) ArgError!Options {
             o.name = val;
         } else if (std.mem.eql(u8, key, "labels")) {
             o.labels = val;
+        } else if (std.mem.eql(u8, key, "cpus")) {
+            o.cpus = val;
+        } else if (std.mem.eql(u8, key, "memory")) {
+            o.memory = val;
         } else return error.UnknownFlag;
     }
     return o;
@@ -142,7 +168,7 @@ fn validLabels(labels: []const u8) bool {
 }
 
 /// Where the runner is registered.
-const Target = struct {
+pub const Target = struct {
     platform: Platform,
     /// `GH_SCOPE`, or `RUNNER_GITEA_SCOPE`'s form.
     scope: []const u8,
@@ -247,14 +273,14 @@ fn isPlaceholder(url: []const u8) bool {
 
 /// It goes into a file's, a systemd unit's and the forge's name as it is. `zig` is the name of the
 /// runner in `/etc/zig-runner.env`, installed by hand.
-fn validName(name: []const u8) bool {
+pub fn validName(name: []const u8) bool {
     if (name.len == 0 or name.len > name_max or !std.ascii.isAlphanumeric(name[0]) or std.mem.eql(u8, name, "zig")) return false;
     for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "-_.", c) == null) return false;
     return true;
 }
 
 /// The `n`th name to try for a runner of `scope`: `REPO`, `REPO-2`, `REPO-3`.
-fn nameFor(arena: Allocator, scope: []const u8, n: usize) Allocator.Error![]const u8 {
+pub fn nameFor(arena: Allocator, scope: []const u8, n: usize) Allocator.Error![]const u8 {
     const from = if (std.mem.lastIndexOfAny(u8, scope, "/:")) |i| i + 1 else 0;
     var base = std.mem.trimStart(u8, scope[from..], "-_.");
     if (base.len == 0) base = "runner";
@@ -286,33 +312,33 @@ fn templateUnit(arena: Allocator) Allocator.Error![]const u8 {
 }
 
 /// One set-up, with where it writes to: another directory in the tests.
-const Setup = struct {
+pub const Setup = struct {
     arena: Allocator,
     io: Io,
     out: *Io.Writer,
 
-    fn say(s: Setup, comptime fmt: []const u8, args: anytype) !void {
+    pub fn say(s: Setup, comptime fmt: []const u8, args: anytype) !void {
         try s.out.print(fmt ++ "\n", args);
         try s.out.flush();
     }
 
-    fn stop(s: Setup, code: Exit, comptime fmt: []const u8, args: anytype) !u8 {
+    pub fn stop(s: Setup, code: Exit, comptime fmt: []const u8, args: anytype) !u8 {
         try s.say("\nNot set up: " ++ fmt, args);
         return @backingInt(code);
     }
 
-    fn exists(s: Setup, path: []const u8) bool {
+    pub fn exists(s: Setup, path: []const u8) bool {
         Io.Dir.cwd().access(s.io, path, .{}) catch |e| return e != error.FileNotFound;
         return true;
     }
 
-    fn runs(s: Setup, argv: []const []const u8) bool {
+    pub fn runs(s: Setup, argv: []const []const u8) bool {
         const r = std.process.run(s.arena, s.io, .{ .argv = argv, .stdout_limit = .limited(1 << 20) }) catch return false;
         return r.term == .exited and r.term.exited == 0;
     }
 
     /// Created, never opened: nothing already at the path is written over.
-    fn write(s: Setup, path: []const u8, text: []const u8, permissions: Io.File.Permissions) !void {
+    pub fn write(s: Setup, path: []const u8, text: []const u8, permissions: Io.File.Permissions) !void {
         var f = try Io.Dir.cwd().createFile(s.io, path, .{ .exclusive = true, .permissions = permissions });
         defer f.close(s.io);
         try f.writeStreamingAll(s.io, text);
@@ -485,7 +511,7 @@ const Setup = struct {
     /// A registration token for `target`: on GitHub made with the user's `gh` login when they agree,
     /// else pasted.
     /// Null when neither gave one.
-    fn findToken(s: Setup, target: Target, sudo_user: ?[]const u8) !?[]const u8 {
+    pub fn findToken(s: Setup, target: Target, sudo_user: ?[]const u8) !?[]const u8 {
         var said: []const u8 = "";
         if (target.platform == .github) if (try s.gh(sudo_user, &.{ "user", "--jq", ".login" }, &said)) |login| {
             if (try s.ask(try std.fmt.allocPrint(s.arena, "Use your GitHub login (gh, as {s}) to register this runner?", .{login}), true)) {
@@ -601,7 +627,7 @@ fn tokenIn(line: []const u8) ?[]const u8 {
 }
 
 /// Whether every character is a token's: it goes into a header as it is.
-fn validToken(token: []const u8) bool {
+pub fn validToken(token: []const u8) bool {
     for (token) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
     return token.len > 0;
 }
@@ -616,6 +642,12 @@ fn isCredential(platform: Platform, token: []const u8) bool {
     }
     return std.mem.startsWith(u8, token, "github_pat_") or
         (token.len > 4 and std.mem.startsWith(u8, token, "gh") and token[3] == '_');
+}
+
+/// `MemTotal` of /proc/meminfo's text, in MiB.
+pub fn memTotalMib(meminfo: []const u8) ?u64 {
+    var words = std.mem.tokenizeAny(u8, statusField(meminfo, "MemTotal:"), " kB");
+    return (std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null) / 1024;
 }
 
 const Findings = struct { failures: usize = 0, firewall: bool = false };
@@ -633,7 +665,7 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
     const io = init.io;
     const s: Setup = .{ .arena = arena, .io = io, .out = out };
     request_log.enabled.store(false, .monotonic);
-    const o = parseArgs(args) catch |e| return s.stop(.config, "{s}. See zig-runner setup --help", .{switch (e) {
+    var o = parseArgs(args) catch |e| return s.stop(.config, "{s}. See zig-runner setup --help", .{switch (e) {
         error.UnknownFlag => "there is a flag it does not know",
         error.MissingFlagValue => "the last flag needs a value",
     }});
@@ -647,10 +679,18 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
     const page: ?ForgePage = if (github == null) forgePage(o.url) orelse return s.stop(.config, "--url must be the page of a repository " ++
         "or an organization, such as https://github.com/OWNER/REPO, or of one on a Gitea or Forgejo instance at the root of " ++
         "its host: https://git.example.com/OWNER/REPO", .{}) else null;
+    if (std.mem.eql(u8, o.token, "-")) {
+        var buf: [4096]u8 = undefined;
+        var r = Io.File.stdin().readerStreaming(io, &buf);
+        const line = r.interface.takeDelimiterExclusive('\n') catch "";
+        o.token = try arena.dupe(u8, std.mem.trim(u8, line, " \r\t"));
+        if (o.token.len == 0) return s.stop(.config, "--token=- found no token on standard input", .{});
+    }
     if (!validLabels(o.labels)) return s.stop(.config, "--labels takes letters, digits, dots, dashes and commas", .{});
     if (o.name.len > 0 and !validName(o.name)) return s.stop(.config, "--name takes up to {d} letters, digits, dots, dashes and " ++
         "underscores, and not \"zig\"", .{name_max});
     if (std.os.linux.geteuid() != 0) return s.stop(.config, "it needs root: run it with sudo", .{});
+    if (!o.vm and (o.cpus.len > 0 or o.memory.len > 0 or o.overcommit)) return s.stop(.config, "--cpus, --memory and --overcommit go with --vm", .{});
     if (!s.exists("/run/systemd/system")) return s.stop(.config, "this machine does not run systemd. docs/running.md has " ++
         "other ways to run it", .{});
     const target: Target = if (page) |p| target: {
@@ -666,6 +706,7 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
     if (o.token.len > 0 and !validToken(o.token)) return s.stop(.config, "--token is not a token. {s} shows one", .{target.page});
     if (o.token.len == 0 and !try Io.File.stdin().isTty(io))
         return s.stop(.config, "there is no terminal to ask at, so --token is needed. {s} shows one", .{target.page});
+    if (o.vm) return setup_vm.main(s, o, target, init.environ_map.get("SUDO_USER"));
     if (target.platform == .github and !s.runs(&.{ "openssl", "version" })) return s.stop(.config, "openssl is missing: install it (sudo apt install openssl)", .{});
 
     var environ: std.process.Environ.Map = .init(arena);
@@ -690,8 +731,8 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
     if (found.firewall and found.failures == 0) {
         try s.say("  The runner turns on IP forwarding, and this machine has no firewall rule for it: it would pass\n" ++
             "  traffic between its neighbours. Setup can add a rule that drops forwarded traffic, now and at\n" ++
-            "  each boot. Jobs still reach the internet. If this machine hosts virtual machines, allow their\n" ++
-            "  traffic yourself first.", .{});
+            "  each boot. Jobs still reach the internet. Incus's virtual machines do too. If this machine\n" ++
+            "  hosts others, allow their traffic yourself first.", .{});
         if (!o.firewall and !try s.ask("  Add the rule?", false))
             return s.stop(.native, "the rule was not added. Run it again with --firewall to add it", .{});
         if (!s.runs(&.{ "nft", "--version" })) return s.stop(.native, "nft is missing: install it (sudo apt install nftables)", .{});
@@ -787,6 +828,11 @@ test "setup's flags, and the scope of a page on GitHub" {
     try testing.expectEqualStrings("T", o.token);
     try testing.expect(o.firewall);
     try testing.expectEqualStrings("self-hosted,linux,zig", o.labels);
+    const vm = try parseArgs(&.{ "--vm", "--cpus=2", "--memory", "4GiB", "--overcommit" });
+    try testing.expect(vm.vm and vm.overcommit and !o.vm);
+    try testing.expectEqualStrings("2", vm.cpus);
+    try testing.expectEqualStrings("4GiB", vm.memory);
+    try testing.expectEqual(8052, memTotalMib("MemTotal:        8245632 kB\nMemFree: 1 kB\n").?);
     try testing.expectError(error.UnknownFlag, parseArgs(&.{"--tokn=T"}));
     try testing.expectError(error.MissingFlagValue, parseArgs(&.{"--url"}));
 
