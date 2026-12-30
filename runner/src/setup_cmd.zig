@@ -648,6 +648,8 @@ test "setup keeps the runner it registers where the service claims it, and not t
     defer a.deinit();
     const arena = a.allocator();
     const io = testing.io;
+    // The runner's key is made by openssl: none here, nothing to register with.
+    _ = registration.newKey(arena, io) catch return error.SkipZigTest;
     var server: @import("testing/github_testserver.zig").Server = undefined;
     try server.start();
     defer server.stop();
