@@ -73,6 +73,20 @@ pub fn run(
     cfg: *const Config,
     out: *std.Io.Writer,
 ) !u8 {
+    const s = summarize(try inspect(arena, io, gpa, environ, cfg, out));
+    try s.write(out);
+    return s.code;
+}
+
+/// `run` without the summary: what each check found, for `setup_cmd.zig` too.
+pub fn inspect(
+    arena: Allocator,
+    io: std.Io,
+    gpa: Allocator,
+    environ: *const std.process.Environ.Map,
+    cfg: *const Config,
+    out: *std.Io.Writer,
+) ![]const Line {
     var lines: std.ArrayList(Line) = .empty;
     const w: Writer = .{ .out = out, .lines = &lines, .arena = arena, .accepted = cfg.accept_unsafe };
     const native = try Backend.settingsFor(arena, io, environ, cfg, true);
@@ -103,9 +117,7 @@ pub fn run(
     if (cfg.check_pull) try w.line(try sandboxLine(arena, io, gpa, native, tmpBase(environ), true));
     // Pulled now, the default image needs no line of its own.
     if (!cfg.check_pull or native.rootfs.len > 0) try w.line(try rootfsLine(arena, io, cfg, native.rootfs));
-    const s = summarize(lines.items);
-    try s.write(out);
-    return s.code;
+    return lines.items;
 }
 
 /// The operator's job hooks: the scripts can be read, as the runner's start wants them.

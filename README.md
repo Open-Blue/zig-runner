@@ -22,45 +22,26 @@ Windows jobs. A job that needs something the runner lacks fails in "Set up job",
 You need a Linux machine (kernel 5.19 or later, x86_64 or arm64), root, about 40 GB of free disk,
 and a repository you administer.
 
-**1. Install the latest release and the example settings.**
+**1. Download the latest release.**
 
 ```sh
-git clone https://github.com/Open-Blue/zig-runner && cd zig-runner
 file=zig-runner-linux-$(uname -m)
 url=https://github.com/Open-Blue/zig-runner/releases/latest/download
 curl -fLO "$url/$file" -fLO "$url/SHA256SUMS"
-sha256sum --check --ignore-missing SHA256SUMS
-sudo install -m 0755 "$file" /usr/local/bin/zig-runner
-sudo install -m 0600 deploy/runner.env.example /etc/zig-runner.env
+sha256sum --check --ignore-missing SHA256SUMS && install -m 0755 "$file" zig-runner
 ```
 
-**2. Check the machine.** This changes nothing.
+**2. Set it up.** In your repository on GitHub, open Settings, Actions, Runners, "New self-hosted
+runner". The page shows a `--url` and a `--token`:
 
 ```sh
-sudo zig-runner --check --env-file=/etc/zig-runner.env
+sudo ./zig-runner setup --url https://github.com/OWNER/REPO --token TOKEN
 ```
 
-The last line should be `check: ready`. A new machine often fails `forward-policy`, because it has
-no firewall yet: [Check the machine](docs/running.md#check-the-machine) has the two commands to run.
+This checks the machine, registers the runner, and starts it as a service that comes back after a
+reboot. It asks before it adds a firewall rule. If something is missing, it says what and stops.
 
-**3. Give it a token.** Make a [fine-grained
-token](https://github.com/settings/personal-access-tokens/new) for your repository, with the
-permission "Administration: Read and write". Put it in the settings as `GH_TOKEN`, and the
-repository as `GH_SCOPE=owner/repo`:
-
-```sh
-sudoedit /etc/zig-runner.env
-```
-
-**4. Start it.**
-
-```sh
-sudo install -m 0644 deploy/zig-runner.service /etc/systemd/system/
-sudo systemctl enable --now zig-runner
-journalctl -u zig-runner -f
-```
-
-**5. Send it a job.** Push this to `main` as `.github/workflows/hello.yml`:
+**3. Send it a job.** Push this to `main` as `.github/workflows/hello.yml`:
 
 ```yaml
 on: push
@@ -71,7 +52,7 @@ jobs:
       - run: echo "Hello from $(hostname)"
 ```
 
-The example settings run jobs from `main` and version tags only. Pull requests are refused until you
+It runs jobs from `main` and version tags only. Pull requests are refused until you
 [choose otherwise](docs/running.md#choose-what-it-trusts).
 
 ## Where to go next

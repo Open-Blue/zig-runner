@@ -33,6 +33,7 @@ const build_version = @import("version.zig");
 const logfmt = @import("logfmt.zig");
 const scale = @import("scale.zig");
 const token_cmd = @import("token_cmd.zig");
+const setup_cmd = @import("setup_cmd.zig");
 const check = @import("check.zig");
 const devices = @import("native/devices.zig");
 const env_file = @import("env_file.zig");
@@ -192,6 +193,7 @@ comptime {
     _ = @import("minisign.zig");
     _ = @import("zig_release.zig");
     _ = @import("token_cmd.zig");
+    _ = @import("setup_cmd.zig");
     _ = @import("matcher.zig");
 }
 
@@ -258,6 +260,13 @@ pub fn main(process_init: std.process.Init) !u8 {
     if (args.len >= 2 and std.mem.eql(u8, args[1], token_cmd.command)) {
         defer net_client.deinit();
         return tokenMain(init, args, err);
+    }
+    if (args.len >= 2 and std.mem.eql(u8, args[1], setup_cmd.command)) {
+        defer net_client.deinit();
+        var out_buf: [4096]u8 = undefined;
+        var out_w: std.Io.File.Writer = .initStreaming(.stdout(), io, &out_buf);
+        defer out_w.interface.flush() catch |e| std.log.debug("setup: stdout: {t}", .{e});
+        return setup_cmd.main(init, args[2..], &out_w.interface);
     }
     if (try printProvisionIfAsked(io, args)) return @backingInt(Exit.done);
 

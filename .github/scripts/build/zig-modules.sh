@@ -13,8 +13,8 @@ zig_modules() {
 	zig_libzlibng_args "$arch"
 	zig_zr_net_args "$scratch" "$arch" "$libc"
 	# shellcheck disable=SC2034,SC2154 # for the caller; the C and Rust arguments are set above
-	modules=(-fPIE "$@" --dep build_version -Mroot=src/main.zig "${libzstd_args[@]}" "${libzlibng_args[@]}"
-		"$@" -Mbuild_version="$version" "${zr_net_args[@]}")
+	modules=(-fPIE "$@" --dep build_version --dep service_unit -Mroot=src/main.zig "${libzstd_args[@]}" "${libzlibng_args[@]}"
+		"$@" -Mbuild_version="$version" "$@" -Mservice_unit=../deploy/zig-runner.service "${zr_net_args[@]}")
 }
 
 zig_zr_net_args() {

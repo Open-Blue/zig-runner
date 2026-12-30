@@ -6,7 +6,18 @@ How to install the runner, decide what it may run, and keep it healthy. For Gite
 
 ## Install
 
-The [quick start](../README.md#quick-start) installs a release as a systemd service. Two other ways:
+The [quick start](../README.md#quick-start) installs a release as a systemd service, with
+`zig-runner setup`. It registers one runner, which runs one job at a time, and writes a short
+`/etc/zig-runner.env`. After changing that file, run `sudo systemctl restart zig-runner`. Three other ways:
+
+**Install it by hand,** to use a token or a GitHub App, or to choose every setting first. Put the
+release's program at `/usr/local/bin/zig-runner`, then, from a clone of this repository:
+
+```sh
+sudo install -m 0600 deploy/runner.env.example /etc/zig-runner.env   # then fill it in
+sudo install -m 0644 deploy/zig-runner.service /etc/systemd/system/
+sudo systemctl enable --now zig-runner
+```
 
 **Build it.** On a bare Debian or Ubuntu machine, install `git curl xz-utils` first. The script
 installs the pinned Zig and prints where, so you can put that folder on your `PATH`. The build
