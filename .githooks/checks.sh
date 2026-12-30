@@ -93,13 +93,6 @@ check pre-push "gofmt and go vet" tags=go,lint when='^\.github/tools/' \
 done' \
 	hint='gofmt -w, or what go vet says, in the module above'
 
-check pre-push "SPIN, the store's models" tags=slow,models \
-	when='^proofs/spin/|^\.github/workflows/store-model\.yml$|^\.github/scripts/test/spin[a-z-]*\.sh$' \
-	show='^not run: ' \
-	run='command -v spin >/dev/null || { echo "not run: SPIN 6.5.2 is not installed; CI checks the models (store-model.yml)"; exit 0; }
-SPIN_DIR="${SPIN_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zig-runner-spin}" .github/scripts/test/spin.sh' \
-	hint='SPIN found an error: .github/scripts/test/spin.sh shows it'
-
 check pre-push "the hooks' lefthook.yml" tags=fast,shell when='^\.githooks/' \
 	run='.githooks/lib/gen-lefthook.sh --check' \
 	hint='.githooks/lefthook.yml is not what checks.sh says: .githooks/lib/gen-lefthook.sh writes it'

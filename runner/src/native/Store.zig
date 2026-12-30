@@ -802,8 +802,8 @@ pub fn isDir(p: []const u8) bool {
 /// put back, left in the temporary entry and logged, never deleted.
 ///
 /// The caller holds the key's lock (`lockKey`) until this returns: `collect` takes a temporary
-/// entry whose key's lock is free for one a dead runner left, and removes it
-/// (proofs/spin/StoreLockingModel.pml). Refused (`error.KeyNotLocked`) when no one holds it, before
+/// entry whose key's lock is free for one a dead runner left, and removes it.
+/// Refused (`error.KeyNotLocked`) when no one holds it, before
 /// anything moves.
 pub fn publish(
     s: Store,
@@ -1878,7 +1878,7 @@ fn evict(s: Store, arena: Allocator, io: std.Io, name: []const u8) bool {
 /// `evict` once the entry's lock file is open (`lock`, null when it has none). The lock counts only
 /// on the file the path names now, as in `open` and `lockKey`: an entry evicted by another runner
 /// since the file was opened leaves it unlinked and free, and the rename by name would then take
-/// the entry published there since, which a job holds (proofs/spin/StoreLockingModel.pml).
+/// the entry published there since, which a job holds.
 fn evictOpened(s: Store, arena: Allocator, io: std.Io, name: []const u8, lock: ?std.Io.File) bool {
     const cwd = std.Io.Dir.cwd();
     const full = std.fmt.allocPrint(arena, "{s}/layers/{s}", .{ s.root, name }) catch return false;
@@ -4992,7 +4992,7 @@ test "native store: a record that cannot be replayed is refused, and a broken en
 }
 
 test "native store: an eviction whose entry went meanwhile leaves the one published since" {
-    // The counterexample of proofs/spin/StoreLockingModel.pml: `collect` opened an entry's lock
+    // `collect` opened an entry's lock
     // file to evict it; another runner, finding the entry broken, evicted it first, and a job published the
     // key again and held it; `collect`'s LOCK_EX on the old, unlinked lock file succeeded, and its
     // rename by name took the new entry from under the job.

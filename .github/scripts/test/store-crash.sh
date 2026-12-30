@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Crashes the native store at every point of its disk writes, and checks what is left (proofs/README.md).
+# Crashes the native store at every point of its disk writes, and checks what is left.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 

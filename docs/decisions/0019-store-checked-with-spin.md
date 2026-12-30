@@ -1,10 +1,13 @@
 ---
-status: accepted
+status: dropped
 date: 2026-12-06
 issues: [424, 660]
 ---
 
 # 19. The layer store's locking is model checked with SPIN, not proved
+
+Dropped on 2026-12-30: the models were a holdover from the prototype, and were removed.
+`store_stress.zig` and `store_crash.zig` test the store itself. The rest is the decision as it stood.
 
 ## Why
 
