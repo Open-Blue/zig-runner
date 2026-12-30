@@ -37,8 +37,8 @@ sha256sum --check --ignore-missing SHA256SUMS && install -m 0755 "$file" zig-run
 sudo ./zig-runner setup --url https://github.com/OWNER/REPO
 ```
 
-It gets a registration token with your `gh` login if you agree. Without `gh`, it shows the page on
-GitHub to copy one from.
+It gets a registration token with your `gh` login if you agree. Without `gh`, it opens the page on
+GitHub to copy one from, or shows its address where there is no browser.
 
 It checks the machine, registers the runner, and starts it as a service that comes back after a
 reboot. It asks before it adds a firewall rule. If something is missing, it says what and stops.
