@@ -18,6 +18,7 @@ const check = @import("check.zig");
 const jitconfig = @import("github/jitconfig.zig");
 const request_log = @import("github/request_log.zig");
 const registration = @import("github/registration.zig");
+const token_cmd = @import("token_cmd.zig");
 const net = @import("native/net.zig");
 
 pub const command = "setup";
@@ -54,7 +55,9 @@ pub const usage =
     \\  --url=URL        https://github.com/OWNER/REPO, or https://github.com/ORG
     \\  --token=TOKEN    a runner registration token. Without it, setup offers to make one with
     \\                   your GitHub login (the gh CLI), or shows the page to copy it from.
-    \\                   It lasts an hour, is used once and is not kept
+    \\                   A personal access token works too: setup makes one with it, which needs
+    \\                   "Administration: Read and write" on the repository ("Self-hosted runners:
+    \\                   Read and write" on an organization). Neither is kept
     \\  --name=NAME      the runner's name here (default the repository's, then REPO-2, REPO-3)
     \\  --labels=LABELS  what jobs name in runs-on (default self-hosted,linux,zig)
     \\  --firewall       add the firewall rule a machine without one needs, without asking
@@ -223,6 +226,13 @@ const Setup = struct {
     /// Whether a runner here has `name`, or left its registration.
     fn taken(s: Setup, state_dir: []const u8, name: []const u8) !bool {
         return s.exists(try settingsPath(s.arena, name)) or s.exists(try registrationsDir(s.arena, name, state_dir));
+    }
+
+    /// A registration token made with `credential`, which only this call sees.
+    fn mint(s: Setup, cfg: *const Config, credential: []const u8, failure: *token_cmd.Failure) ![]const u8 {
+        var with = cfg.*;
+        with.gh_token = credential;
+        return (try token_cmd.mintGithub(s.arena, s.io, &with, failure)).token;
     }
 
     /// Registers the runner `name` for `cfg` and keeps it where the service looks
@@ -415,13 +425,16 @@ fn tokenIn(line: []const u8) ?[]const u8 {
     return last;
 }
 
-/// Why `token` is no registration token, or null.
-fn tokenRefusal(token: []const u8) ?[]const u8 {
-    if (std.mem.startsWith(u8, token, "github_pat_") or (std.mem.startsWith(u8, token, "gh") and std.mem.indexOfScalar(u8, token, '_') != null))
-        return "that is a personal access token, not a runner registration token";
-    for (token) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-')
-        return "that is not a runner registration token";
-    return null;
+/// Whether every character is a token's: it goes into a header as it is.
+fn validToken(token: []const u8) bool {
+    for (token) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
+    return token.len > 0;
+}
+
+/// A GitHub credential (`ghp_`, `github_pat_`, `gho_`...), which makes a registration token but is not one.
+fn isCredential(token: []const u8) bool {
+    return std.mem.startsWith(u8, token, "github_pat_") or
+        (token.len > 4 and std.mem.startsWith(u8, token, "gh") and token[3] == '_');
 }
 
 const Findings = struct { failures: usize = 0, firewall: bool = false };
@@ -450,7 +463,7 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
     if (o.url.len == 0) return s.stop(.config, "--url is needed: your repository's page, https://github.com/OWNER/REPO", .{});
     const scope = try scopeOf(arena, o.url) orelse return s.stop(.config, "--url must be https://github.com/OWNER/REPO or " ++
         "https://github.com/ORG (Gitea and Forgejo: docs/gitea.md)", .{});
-    if (tokenRefusal(o.token)) |why| return s.stop(.config, "--token: {s}. {s} shows one", .{ why, try tokenPage(arena, scope) });
+    if (o.token.len > 0 and !validToken(o.token)) return s.stop(.config, "--token is not a token. {s} shows one", .{try tokenPage(arena, scope)});
     if (o.token.len == 0 and !try Io.File.stdin().isTty(io))
         return s.stop(.config, "there is no terminal to ask at, so --token is needed. {s} shows one", .{try tokenPage(arena, scope)});
     if (!validLabels(o.labels)) return s.stop(.config, "--labels takes letters, digits, dots, dashes and commas", .{});
@@ -499,9 +512,15 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
         return s.stop(.native, "fix what the check found above, then run it again. docs/running.md, \"Check the machine\", " ++
             "explains each one", .{});
 
-    const token = if (o.token.len > 0) o.token else try s.findToken(scope, init.environ_map.get("SUDO_USER")) orelse
+    var token = if (o.token.len > 0) o.token else try s.findToken(scope, init.environ_map.get("SUDO_USER")) orelse
         return s.stop(.config, "no token was given", .{});
-    if (tokenRefusal(token)) |why| return s.stop(.config, "{s}", .{why});
+    if (!validToken(token)) return s.stop(.config, "that is not a token", .{});
+    if (isCredential(token)) {
+        var failure: token_cmd.Failure = .{};
+        token = s.mint(&cfg, token, &failure) catch |e| return s.stop(.github, "GitHub made no registration token with that " ++
+            "personal access token ({t}, HTTP {d}: {s}). It needs \"Administration: Read and write\" on the repository, or " ++
+            "\"Self-hosted runners: Read and write\" on the organization", .{ e, @backingInt(failure.status), failure.message });
+    }
     try s.say("Registering with {s}...", .{o.url});
     var refusal: jitconfig.Refusal = .{};
     const uts = std.posix.uname();
@@ -562,15 +581,14 @@ test "setup's flags, and the scope of a page on GitHub" {
     try testing.expect(!validLabels("a\nRUNNER_TRUSTED_REFS=*"));
 }
 
-test "setup takes the token alone or the page's whole command, and no other kind of token" {
+test "setup takes the token alone or the page's whole command, and tells a credential from it" {
     try testing.expectEqualStrings("ATOKEN", tokenIn("ATOKEN").?);
     try testing.expectEqualStrings("ATOKEN", tokenIn("./config.sh --url https://github.com/o/r --token ATOKEN").?);
     try testing.expectEqualStrings("ATOKEN", tokenIn("--token ATOKEN --labels x").?);
     try testing.expectEqual(@as(?[]const u8, null), tokenIn(""));
-    try testing.expectEqual(@as(?[]const u8, null), tokenRefusal("ATOKEN"));
-    try testing.expect(tokenRefusal("ghp_abc") != null);
-    try testing.expect(tokenRefusal("github_pat_abc") != null);
-    try testing.expect(tokenRefusal("A\r\nX: y") != null);
+    try testing.expect(validToken("A_TOKEN-1") and !validToken("") and !validToken("A\r\nX: y"));
+    for ([_][]const u8{ "ghp_abc", "gho_abc", "github_pat_abc" }) |t| try testing.expect(isCredential(t));
+    for ([_][]const u8{ "ATOKEN", "GHP_ABC", "gh", "ghost" }) |t| try testing.expect(!isCredential(t));
     try testing.expect(answered("", true) and !answered("", false) and answered("Yes", false) and !answered("n", true));
 }
 
@@ -648,7 +666,10 @@ test "setup keeps the runner it registers where the service claims it, and not t
     const s: Setup = .{ .arena = arena, .io = io, .out = &out.writer };
     var refusal: jitconfig.Refusal = .{};
     try testing.expect(!try s.taken(state, "r-2"));
-    const name = (try s.register(&cfg, "host-r-2-0", state, "AREGTOKEN", &refusal)).?;
+    var failure: token_cmd.Failure = .{};
+    const token = try s.mint(&cfg, "ghp_test", &failure);
+    try testing.expectEqualStrings("AREGTOKEN", token);
+    const name = (try s.register(&cfg, "host-r-2-0", state, token, &refusal)).?;
     try testing.expect(try s.taken(state, "r-2"));
     try testing.expect(!try s.taken(state, "r-3"));
     const dir = try registrationsDir(arena, "r-2", state);
@@ -657,5 +678,5 @@ test "setup keeps the runner it registers where the service claims it, and not t
     try testing.expectEqualStrings(name, claimed.jit.runner_name);
     const file = try std.fmt.allocPrint(arena, "{s}/{s}.json", .{ dir, name });
     const text = try Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(1 << 16));
-    try testing.expect(std.mem.indexOf(u8, text, "AREGTOKEN") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "AREGTOKEN") == null and std.mem.indexOf(u8, text, "ghp_test") == null);
 }
