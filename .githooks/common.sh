@@ -15,6 +15,8 @@ use_zig() {
 	want=$(sed -n 's/^ *\.minimum_zig_version = "\(.*\)",$/\1/p' "$1/runner/build.zig.zon")
 	if [[ -n ${ZIG:-} ]]; then PATH="$(dirname "$ZIG"):$PATH"; fi
 	have=$(zig version 2>/dev/null || true)
-	[[ $have == "$want" ]] ||
-		fail "the project builds with Zig $want, and \`zig\` here is ${have:-missing}; put Zig $want first on PATH or set ZIG=/path/to/zig"
+	if ! [[ $have =~ ^${want%.*}\.([0-9]+)$ ]] || ((BASH_REMATCH[1] < ${want##*.})); then
+		fail "the project builds with Zig ${want%.*}, from $want on, and \`zig\` here is ${have:-missing}; put one first on PATH or set ZIG=/path/to/zig"
+	fi
+	[[ $have == "$want" ]] || say "Zig $have here, $want in CI: if they disagree, CI decides"
 }
