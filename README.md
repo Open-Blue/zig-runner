@@ -31,14 +31,16 @@ curl -fLO "$url/$file" -fLO "$url/SHA256SUMS"
 sha256sum --check --ignore-missing SHA256SUMS && install -m 0755 "$file" zig-runner
 ```
 
-**2. Set it up.** In your repository on GitHub, open Settings, Actions, Runners, "New self-hosted
-runner". The page shows a `--url` and a `--token`:
+**2. Set it up.**
 
 ```sh
-sudo ./zig-runner setup --url https://github.com/OWNER/REPO --token TOKEN
+sudo ./zig-runner setup --url https://github.com/OWNER/REPO
 ```
 
-This checks the machine, registers the runner, and starts it as a service that comes back after a
+It gets a registration token with your `gh` login if you agree. Without `gh`, it shows the page on
+GitHub to copy one from.
+
+It checks the machine, registers the runner, and starts it as a service that comes back after a
 reboot. It asks before it adds a firewall rule. If something is missing, it says what and stops.
 
 **3. Send it a job.** Push this to `main` as `.github/workflows/hello.yml`:

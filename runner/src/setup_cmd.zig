@@ -1,5 +1,5 @@
 //! `zig-runner setup`: a new machine's first runner, in one command. It checks the machine,
-//! registers a runner with a registration token, writes `/etc/zig-runner.env`, installs this program
+//! registers a runner with a registration token (given, made with the `gh` CLI's login, or pasted), writes `/etc/zig-runner.env`, installs this program
 //! and the systemd unit (`deploy/zig-runner.service`, in the binary), and starts the service.
 //!
 //! Nothing is written before the machine is ready and GitHub has taken the token. The token is used
@@ -41,13 +41,14 @@ const firewall_unit =
 ;
 
 pub const usage =
-    \\Usage: sudo zig-runner setup --url=URL --token=TOKEN [--labels=LABELS] [--firewall]
+    \\Usage: sudo zig-runner setup --url=URL [--token=TOKEN] [--labels=LABELS] [--firewall]
     \\
     \\Sets this machine up as a self-hosted runner and starts it as a systemd service.
     \\
     \\  --url=URL        https://github.com/OWNER/REPO, or https://github.com/ORG
-    \\  --token=TOKEN    the token from Settings, Actions, Runners, "New self-hosted runner";
-    \\                   it lasts an hour, is used once and is not kept
+    \\  --token=TOKEN    a runner registration token. Without it, setup offers to make one with
+    \\                   your GitHub login (the gh CLI), or shows the page to copy it from.
+    \\                   It lasts an hour, is used once and is not kept
     \\  --labels=LABELS  what jobs name in runs-on (default self-hosted,linux,zig)
     \\  --firewall       add the firewall rule a machine without one needs, without asking
     \\
@@ -221,17 +222,87 @@ const Setup = struct {
         return true;
     }
 
-    fn ask(s: Setup, comptime question: []const u8) !bool {
-        if (!try Io.File.stdin().isTty(s.io)) return false;
-        try s.out.writeAll(question ++ " [y/N] ");
+    /// The line typed at the terminal, or null when there is none to type at, or its input ended.
+    fn readLine(s: Setup) !?[]const u8 {
+        if (!try Io.File.stdin().isTty(s.io)) return null;
         try s.out.flush();
-        var buf: [64]u8 = undefined;
+        var buf: [4096]u8 = undefined;
         var r = Io.File.stdin().readerStreaming(s.io, &buf);
-        const answer = r.interface.takeDelimiterExclusive('\n') catch return false;
-        return std.ascii.eqlIgnoreCase(std.mem.trim(u8, answer, " \r\t"), "y") or
-            std.ascii.eqlIgnoreCase(std.mem.trim(u8, answer, " \r\t"), "yes");
+        const line = r.interface.takeDelimiterExclusive('\n') catch return null;
+        return try s.arena.dupe(u8, std.mem.trim(u8, line, " \r\t"));
+    }
+
+    fn ask(s: Setup, question: []const u8, default: bool) !bool {
+        try s.out.print("{s} [{s}] ", .{ question, if (default) "Y/n" else "y/N" });
+        return answered(try s.readLine() orelse return false, default);
+    }
+
+    /// `gh` with `args`, as the user who ran sudo, whose login it is: its output, or null when it is
+    /// not there or failed, with what it said in `said`.
+    fn gh(s: Setup, sudo_user: ?[]const u8, args: []const []const u8, said: *[]const u8) !?[]const u8 {
+        var argv: std.ArrayList([]const u8) = .empty;
+        if (sudo_user) |u| try argv.appendSlice(s.arena, &.{ "sudo", "-n", "-H", "-u", u, "--" });
+        try argv.appendSlice(s.arena, &.{ "gh", "api", "--hostname", "github.com" });
+        try argv.appendSlice(s.arena, args);
+        const r = std.process.run(s.arena, s.io, .{ .argv = argv.items, .stdout_limit = .limited(1 << 16), .stderr_limit = .limited(1 << 16) }) catch return null;
+        said.* = std.mem.trim(u8, r.stderr, " \r\n");
+        if (r.term != .exited or r.term.exited != 0) return null;
+        const text = std.mem.trim(u8, r.stdout, " \r\n");
+        return if (text.len > 0) text else null;
+    }
+
+    /// A registration token for `scope`: made with the user's `gh` login when they agree, else pasted.
+    /// Null when neither gave one.
+    fn findToken(s: Setup, scope: []const u8, sudo_user: ?[]const u8) !?[]const u8 {
+        var said: []const u8 = "";
+        if (try s.gh(sudo_user, &.{ "user", "--jq", ".login" }, &said)) |login| {
+            if (try s.ask(try std.fmt.allocPrint(s.arena, "Use your GitHub login (gh, as {s}) to register this runner?", .{login}), true)) {
+                if (try s.gh(sudo_user, &.{ "-X", "POST", try tokenPath(s.arena, scope), "--jq", ".token" }, &said)) |t| return t;
+                try s.say("  gh could not make a token: {s}", .{said});
+            }
+        }
+        try s.say("Open {s}\nand paste the token it shows after --token:", .{try tokenPage(s.arena, scope)});
+        return tokenIn(try s.readLine() orelse return null);
     }
 };
+
+fn answered(line: []const u8, default: bool) bool {
+    if (line.len == 0) return default;
+    return std.ascii.eqlIgnoreCase(line, "y") or std.ascii.eqlIgnoreCase(line, "yes");
+}
+
+/// GitHub's page that shows a new registration token for `scope` (`GH_SCOPE`'s form).
+fn tokenPage(arena: Allocator, scope: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.startsWith(u8, scope, "org:"))
+        return std.fmt.allocPrint(arena, "https://github.com/organizations/{s}/settings/actions/runners/new", .{scope["org:".len..]});
+    return std.fmt.allocPrint(arena, "https://github.com/{s}/settings/actions/runners/new", .{scope});
+}
+
+fn tokenPath(arena: Allocator, scope: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.startsWith(u8, scope, "org:"))
+        return std.fmt.allocPrint(arena, "orgs/{s}/actions/runners/registration-token", .{scope["org:".len..]});
+    return std.fmt.allocPrint(arena, "repos/{s}/actions/runners/registration-token", .{scope});
+}
+
+/// The token in what was pasted: it alone, or the page's whole `./config.sh --url ... --token ...`.
+fn tokenIn(line: []const u8) ?[]const u8 {
+    var words = std.mem.tokenizeAny(u8, line, " \t");
+    var last: ?[]const u8 = null;
+    while (words.next()) |w| {
+        if (std.mem.eql(u8, w, "--token")) return words.next();
+        last = w;
+    }
+    return last;
+}
+
+/// Why `token` is no registration token, or null.
+fn tokenRefusal(token: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, token, "github_pat_") or (std.mem.startsWith(u8, token, "gh") and std.mem.indexOfScalar(u8, token, '_') != null))
+        return "that is a personal access token, not a runner registration token";
+    for (token) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-')
+        return "that is not a runner registration token";
+    return null;
+}
 
 const Findings = struct { failures: usize = 0, firewall: bool = false };
 
@@ -252,13 +323,12 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
         try out.writeAll(usage);
         return @backingInt(Exit.done);
     }
-    if (o.url.len == 0 or o.token.len == 0) return s.stop(.config, "--url and --token are both needed. On GitHub, open the " ++
-        "repository's Settings, Actions, Runners, \"New self-hosted runner\": the page shows both", .{});
+    if (o.url.len == 0) return s.stop(.config, "--url is needed: your repository's page, https://github.com/OWNER/REPO", .{});
     const scope = try scopeOf(arena, o.url) orelse return s.stop(.config, "--url must be https://github.com/OWNER/REPO or " ++
         "https://github.com/ORG (Gitea and Forgejo: docs/gitea.md)", .{});
-    if (std.mem.startsWith(u8, o.token, "gh") and std.mem.indexOfScalar(u8, o.token, '_') != null)
-        return s.stop(.config, "--token is a personal access token. Give the registration token that Settings, Actions, " ++
-            "Runners, \"New self-hosted runner\" shows after --token", .{});
+    if (tokenRefusal(o.token)) |why| return s.stop(.config, "--token: {s}. {s} shows one", .{ why, try tokenPage(arena, scope) });
+    if (o.token.len == 0 and !try Io.File.stdin().isTty(io))
+        return s.stop(.config, "there is no terminal to ask at, so --token is needed. {s} shows one", .{try tokenPage(arena, scope)});
     if (!validLabels(o.labels)) return s.stop(.config, "--labels takes letters, digits, dots, dashes and commas", .{});
     if (std.os.linux.geteuid() != 0) return s.stop(.config, "it needs root: run it with sudo", .{});
     if (!s.exists("/run/systemd/system")) return s.stop(.config, "this machine does not run systemd. docs/running.md has " ++
@@ -285,7 +355,7 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
             "  traffic between its neighbours. Setup can add a rule that drops forwarded traffic, now and at\n" ++
             "  each boot. Jobs still reach the internet. If this machine hosts virtual machines, allow their\n" ++
             "  traffic yourself first.", .{});
-        if (!o.firewall and !try s.ask("  Add the rule?"))
+        if (!o.firewall and !try s.ask("  Add the rule?", false))
             return s.stop(.native, "the rule was not added. Run it again with --firewall to add it", .{});
         if (!s.runs(&.{ "nft", "--version" })) return s.stop(.native, "nft is missing: install it (sudo apt install nftables)", .{});
         if (!s.exists(firewall_path)) try s.write(firewall_path, firewall_unit, .fromMode(0o644));
@@ -298,9 +368,12 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
         return s.stop(.native, "fix what the check found above, then run it again. docs/running.md, \"Check the machine\", " ++
             "explains each one", .{});
 
+    const token = if (o.token.len > 0) o.token else try s.findToken(scope, init.environ_map.get("SUDO_USER")) orelse
+        return s.stop(.config, "no token was given", .{});
+    if (tokenRefusal(token)) |why| return s.stop(.config, "{s}", .{why});
     try s.say("Registering with {s}...", .{o.url});
     var refusal: jitconfig.Refusal = .{};
-    const name = s.register(&cfg, state_dir, o.token, &refusal) catch |e|
+    const name = s.register(&cfg, state_dir, token, &refusal) catch |e|
         return s.stop(.github, "the runner could not be registered ({t})", .{e});
     if (name == null) return s.stop(.github, "GitHub refused the token (HTTP {d}). It lasts an hour and is for one repository or " ++
         "organization: get a new one from the same page and run this again", .{@backingInt(refusal.status)});
@@ -344,8 +417,24 @@ test "setup's flags, and the scope of a page on GitHub" {
     try testing.expectEqualStrings("org:acme", (try scopeOf(arena, "https://github.com/acme")).?);
     for ([_][]const u8{ "https://github.com/", "https://github.com/o/r/settings", "https://git.example/o/r", "o/r", "https://github.com/o/r\nX=1" }) |bad|
         try testing.expectEqual(@as(?[]const u8, null), try scopeOf(arena, bad));
+    try testing.expectEqualStrings("https://github.com/o/r/settings/actions/runners/new", try tokenPage(arena, "o/r"));
+    try testing.expectEqualStrings("https://github.com/organizations/acme/settings/actions/runners/new", try tokenPage(arena, "org:acme"));
+    try testing.expectEqualStrings("repos/o/r/actions/runners/registration-token", try tokenPath(arena, "o/r"));
+    try testing.expectEqualStrings("orgs/acme/actions/runners/registration-token", try tokenPath(arena, "org:acme"));
     try testing.expect(validLabels("self-hosted,gpu.a100"));
     try testing.expect(!validLabels("a\nRUNNER_TRUSTED_REFS=*"));
+}
+
+test "setup takes the token alone or the page's whole command, and no other kind of token" {
+    try testing.expectEqualStrings("ATOKEN", tokenIn("ATOKEN").?);
+    try testing.expectEqualStrings("ATOKEN", tokenIn("./config.sh --url https://github.com/o/r --token ATOKEN").?);
+    try testing.expectEqualStrings("ATOKEN", tokenIn("--token ATOKEN --labels x").?);
+    try testing.expectEqual(@as(?[]const u8, null), tokenIn(""));
+    try testing.expectEqual(@as(?[]const u8, null), tokenRefusal("ATOKEN"));
+    try testing.expect(tokenRefusal("ghp_abc") != null);
+    try testing.expect(tokenRefusal("github_pat_abc") != null);
+    try testing.expect(tokenRefusal("A\r\nX: y") != null);
+    try testing.expect(answered("", true) and !answered("", false) and answered("Yes", false) and !answered("n", true));
 }
 
 test "setup's settings load, and trust main and version tags alone" {
