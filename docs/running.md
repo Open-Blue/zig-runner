@@ -19,11 +19,13 @@ sudoedit /etc/zig-runner/NAME.env            # one's settings; then restart it
 sudo systemctl restart zig-runner@NAME
 ```
 
-To remove one, stop it, delete its files, and remove it on GitHub under Settings, Actions, Runners:
+To remove one, stop it, delete its files, and remove it on GitHub, Gitea or Forgejo under Settings,
+Actions, Runners:
 
 ```sh
 sudo systemctl disable --now zig-runner@NAME
 sudo rm -r /etc/zig-runner/NAME.env /var/lib/zig-runner/github-registrations-NAME
+# On Gitea and Forgejo: /etc/zig-runner/NAME.env /var/lib/zig-runner/gitea-runner-NAME.json
 ```
 
 The rest of this guide says `/etc/zig-runner.env` and `zig-runner`, as in an install by hand. For a

@@ -5,8 +5,32 @@ differs. For the rest, read [running.md](running.md).
 
 ## Set it up
 
-Install the runner as in the [quick start](../README.md#quick-start), without a GitHub token. Put
-this in `/etc/zig-runner.env`, in place of `GH_TOKEN` and `GH_SCOPE`:
+Follow the [quick start](../README.md#quick-start), with your repository's page on the instance:
+
+```sh
+sudo ./zig-runner setup --url https://git.example.com/OWNER/REPO
+```
+
+`setup` finds out whether it is Gitea or Forgejo, and opens the page that shows the registration
+token, or gives its address. On Gitea, click **Create new Runner** there. On Forgejo, click **Show
+registration token**, not "Create new runner". Paste the token, and the runner starts.
+
+| `--url` | The runner takes jobs of |
+|---|---|
+| `https://git.example.com/OWNER/REPO` | That repository |
+| `https://git.example.com/NAME` | Every repository of the organization, or of your own user |
+| `https://git.example.com` | The whole instance, which needs an administrator |
+
+**Without visiting the website,** paste an access token instead, or give it with `--token`. It needs
+the write permission for that scope: `write:repository`, `write:organization`, `write:user` or
+`write:admin`. `setup` uses it once and keeps neither token.
+
+The instance must be at the root of its host, not under a path.
+
+### By hand
+
+In an [install by hand](running.md#install), put this in `/etc/zig-runner.env`, in place of
+`GH_TOKEN` and `GH_SCOPE`:
 
 ```sh
 RUNNER_PLATFORM=forgejo                    # or gitea
@@ -20,8 +44,7 @@ The registration token is under Actions, Runners, in the settings of the instanc
 a user or a repository. It is needed once. The runner then keeps its own credentials in
 `/var/lib/zig-runner`, and you can remove the token.
 
-**Without visiting the website,** give an access token and a scope instead. The runner registers
-itself at its first start:
+**With an access token** and a scope instead, the runner registers itself at its first start:
 
 ```sh
 RUNNER_GITEA_API_TOKEN=...

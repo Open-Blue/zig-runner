@@ -566,32 +566,9 @@ fn connect(c: loop.Runner) !Connected {
         });
         return .{ .exit = .config };
     }
-    var refusal: token_cmd.Failure = .{};
-    const created: ?token_cmd.Created = if (itself and cfg.platform == .forgejo)
-        token_cmd.createForgejo(c.arena, c.io, cfg, cfg.gitea_scope, c.name, &refusal) catch |e|
-            return explainRefusal(c, "create_runner", e, refusal)
-    else
-        null;
-    const st: state_mod.State = if (created) |made| .{
-        .url = cfg.gitea_url,
-        .id = made.id,
-        .uuid = made.uuid,
-        .token = made.token,
-        .name = c.name,
-    } else st: {
-        const token = if (itself)
-            (token_cmd.mintForge(c.arena, c.io, cfg, cfg.gitea_scope, &refusal) catch |e|
-                return explainRefusal(c, "registration_token", e, refusal)).token
-        else
-            cfg.gitea_registration_token;
-        const r = client.register(c.arena, c.io, .{
-            .name = c.name,
-            .token = token,
-            .version = build_version.string,
-            .labels = labels,
-        }, &failure) catch |e| return explain(c, "register", e, failure);
-        break :st .{ .url = cfg.gitea_url, .id = r.id, .uuid = r.uuid, .token = r.token, .name = r.name };
-    };
+    var refusal: Refusal = .{};
+    const enrolled = enroll(c.arena, c.io, cfg, c.name, &refusal) catch |e| return explain(c, refusal.what, e, refusal.failure);
+    const st = enrolled.state;
     state_mod.save(c.arena, c.io, dir, file, st) catch |e| {
         // Not fatal: the runner works, and registers again at its next start.
         var buf: [512]u8 = undefined;
@@ -600,7 +577,7 @@ fn connect(c: loop.Runner) !Connected {
         }));
     };
     // Saved first: a runner created is on the instance whatever comes next, and the next start uses it.
-    if (created != null) {
+    if (enrolled.created) {
         client.uuid = st.uuid;
         client.token = st.token;
         _ = client.declare(c.arena, c.io, .{ .version = build_version.string, .labels = labels }, &failure) catch |e|
@@ -612,6 +589,49 @@ fn connect(c: loop.Runner) !Connected {
         .{ st.name, st.id, cfg.labels },
     ));
     return .{ .ok = st };
+}
+
+/// The call of `enroll` that failed, and what the instance said.
+pub const Refusal = struct {
+    what: []const u8 = "",
+    failure: Failure = .{},
+
+    fn api(r: *Refusal, e: anyerror, said: token_cmd.Failure) anyerror {
+        r.failure = .{ .status = said.status, .message = said.message };
+        return if (e == error.Refused) error.Rejected else e;
+    }
+};
+
+/// A new runner on the instance, for the caller to save. One `created` outright has no labels until
+/// it declares them.
+const Enrolled = struct { state: state_mod.State, created: bool };
+
+/// Registers the runner `name` with the registration token, or with the access token in its scope
+/// (#952): on Forgejo outright.
+pub fn enroll(arena: Allocator, io: std.Io, cfg: *const Config, name: []const u8, refusal: *Refusal) !Enrolled {
+    var token = cfg.gitea_registration_token;
+    if (token.len == 0) {
+        var said: token_cmd.Failure = .{};
+        if (cfg.platform == .forgejo) {
+            refusal.what = "create_runner";
+            const made = token_cmd.createForgejo(arena, io, cfg, cfg.gitea_scope, name, &said) catch |e| return refusal.api(e, said);
+            if (made) |m| return .{
+                .state = .{ .url = cfg.gitea_url, .id = m.id, .uuid = m.uuid, .token = m.token, .name = name },
+                .created = true,
+            };
+        }
+        refusal.what = "registration_token";
+        token = (token_cmd.mintForge(arena, io, cfg, cfg.gitea_scope, &said) catch |e| return refusal.api(e, said)).token;
+    }
+    refusal.what = "register";
+    const client: Client = .{ .url = cfg.gitea_url, .flavor = flavorOf(cfg) };
+    const r = try client.register(arena, io, .{
+        .name = name,
+        .token = token,
+        .version = build_version.string,
+        .labels = try splitLabels(arena, cfg.labels),
+    }, &refusal.failure);
+    return .{ .state = .{ .url = cfg.gitea_url, .id = r.id, .uuid = r.uuid, .token = r.token, .name = r.name }, .created = false };
 }
 
 /// Tells the operator why a call at start-up failed, and stops the process: neither a refused
@@ -628,11 +648,6 @@ fn explain(c: loop.Runner, what: []const u8, e: anyerror, failure: Failure) !Con
     }
     try c.err.flush();
     return .{ .exit = .github };
-}
-
-/// `explain`, for a call to the instance's API with the access token (`token_cmd`).
-fn explainRefusal(c: loop.Runner, what: []const u8, e: anyerror, r: token_cmd.Failure) !Connected {
-    return explain(c, what, if (e == error.Refused) error.Rejected else e, .{ .status = r.status, .message = r.message });
 }
 
 fn flavorOf(cfg: *const Config) client_mod.Flavor {
