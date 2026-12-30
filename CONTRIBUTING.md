@@ -63,6 +63,9 @@ for secrets, formats what you staged and lints it. **pre-push** checks exactly t
 in a separate worktree: the branch's name, the build, the tests, and the linters for the files you
 changed. It skips the slow checks when only docs or comments changed.
 
+The checks run on your machine. Some run in a container: if Docker is not running, the push stops
+before the first check and lists them.
+
 [.githooks/checks.sh](.githooks/checks.sh) lists every check, when it runs, and what to do when it
 fails. To run some by hand:
 
@@ -77,7 +80,8 @@ leaves out all of them. After adding a check to `checks.sh`, run `.githooks/lib/
 ### Run the checks on another host
 
 `ZR_HOOKS_REMOTE=user@host git push` runs pre-push's checks on a Linux machine over ssh, and pushes
-from yours. The host needs git, Zig and Docker, and no access to the project. Optional settings:
+from yours. The host needs git, Zig and Docker, and no access to the project. Set it for one push at a
+time: exported, it sends every push's checks there. Optional settings:
 
 | Variable | What it sets |
 |---|---|

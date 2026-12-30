@@ -5,6 +5,18 @@ here=$(cd "$(dirname "$0")" && pwd)
 hook=${1:?usage: run-checks.sh HOOK [--tag TAG]... [--job NAME]...}
 export ZR_HOOKS_DIR=${ZR_HOOKS_DIR:-$(dirname "$here")}
 
+if (($# == 1)) && [[ -n ${ZR_CHANGED:-} ]]; then
+	# shellcheck source=.githooks/lib/load.sh
+	. "$here/load.sh"
+	load_checks "$hook"
+	wanted=$(docker_wanted_by)
+	[[ -z $wanted ]] || docker_up || {
+		printf '\033[31m%s:\033[0m Docker is not running on %s, and these checks need it:\n%s\n' "$hook" "$(hostname)" "$wanted" >&2
+		echo "Start Docker there, and check that \`docker info\` answers. No check was run." >&2
+		exit 3
+	}
+fi
+
 lefthook_version=v2.3.2
 patch=$here/lefthook-elapsed.patch
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/zig-runner-hooks/lefthook-$lefthook_version-$(git hash-object "$patch" | cut -c1-12)
