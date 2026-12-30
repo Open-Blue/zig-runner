@@ -335,11 +335,11 @@ const Setup = struct {
             // Pasted already, from a page opened by hand.
             if (line.len > 0) return tokenIn(line);
             try s.openPage(u, env, page);
-            try s.out.writeAll("Paste the token the page shows after --token: ");
+            try s.out.writeAll(token_hint);
             return tokenIn(try s.readLine() orelse return null);
         };
         try s.say("Open this page in a browser:\n  {s}", .{page});
-        try s.out.writeAll("Paste the token it shows after --token: ");
+        try s.out.writeAll(token_hint);
         return tokenIn(try s.readLine() orelse return null);
     }
 
@@ -406,6 +406,10 @@ fn answered(line: []const u8, default: bool) bool {
     if (line.len == 0) return default;
     return std.ascii.eqlIgnoreCase(line, "y") or std.ascii.eqlIgnoreCase(line, "yes");
 }
+
+/// GitHub answers 404, not its sign-in page, to who may not see the settings.
+const token_hint = "If it is a 404 page, sign in to GitHub there as an administrator, then open it again.\n" ++
+    "Paste the token it shows after --token: ";
 
 /// GitHub's page that shows a new registration token for `scope` (`GH_SCOPE`'s form).
 fn tokenPage(arena: Allocator, scope: []const u8) Allocator.Error![]const u8 {
