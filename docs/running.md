@@ -7,7 +7,7 @@ How to install the runner, decide what it may run, and keep it healthy. For Gite
 ## Install
 
 The [quick start](../README.md#quick-start) installs a release as a systemd service, with
-`zig-runner setup`. It registers one runner, which runs one job at a time, and writes a short
+`zig-runner setup`. In a script, give it `--token` and `--firewall`, and it asks nothing. It registers one runner, which runs one job at a time, and writes a short
 `/etc/zig-runner.env`. After changing that file, run `sudo systemctl restart zig-runner`. Three other ways:
 
 **Install it by hand,** to use a token or a GitHub App, or to choose every setting first. Put the
