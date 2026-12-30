@@ -655,7 +655,7 @@ test "fuzz: tarball sources and pax header" {
 
 /// The URLs built from a job's server, repository and ref, and the commit read out of the first
 /// bytes of an archive a server sent (`native/tarball.zig`): no input panics, a URL stays one URL
-/// whose path starts where it should, and a commit is 40 hex digits or nothing.
+/// whose path starts where it should, and a commit is 40 or 64 hex digits or nothing.
 fn tarballs(_: void, smith: *Smith) !void {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -690,7 +690,7 @@ fn tarballs(_: void, smith: *Smith) !void {
     _ = try std.fmt.bufPrint(block[124..136], "{o:0>11}", .{record.len});
     @memcpy(block[512..][0..record.len], record);
     const got = try tarball.paxCommit(arena, block[0 .. 512 + record.len + 512]);
-    if (got) |c| try std.testing.expect(c.len == 40 and for (c) |ch| {
+    if (got) |c| try std.testing.expect((c.len == 40 or c.len == 64) and for (c) |ch| {
         if (!std.ascii.isHex(ch)) break false;
     } else true);
     // And the raw bytes as they come, not framed.

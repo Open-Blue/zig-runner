@@ -3960,7 +3960,9 @@ pub fn fetchCheckout(b: *Backend, x: *Exec, co: job_mod.Checkout, num: u32) !job
     // caching it is a layer like a step's, keyed on its script (the URL and the commit), never
     // on the token in `extra`. A branch or tag moves, so its fetch always runs. The tags it reads
     // move too, with the commit staying: their digest is part of the key (`tagsDigest`).
-    const env = try b.envStrings(b.env.items, extra.items);
+    var env = try b.envStrings(b.env.items, extra.items);
+    var sha256 = checkout.isSha256(f.want);
+    if (sha256) env = try std.mem.concat(arena, []const u8, &.{ env, &.{checkout.sha256_env} });
     const submodule_tags = tagsInSubmodules(f.tags, co);
     const tags: ?[]const u8 = if (f.tags and checkout.isSha(f.want) and !submodule_tags)
         try b.tagsDigest(f.url, env)
@@ -4016,6 +4018,12 @@ pub fn fetchCheckout(b: *Backend, x: *Exec, co: job_mod.Checkout, num: u32) !job
         if (ended.code == 0 and ended.failure.len == 0 and !ended.killed) break;
         // A kill that was not the quiet limit's is the step's timeout or the job's cancel.
         if ((ended.killed and !ran.silent) or gitMissing(ended, &out)) break;
+        if (!sha256 and checkout.remoteIsSha256(out.text.items)) {
+            sha256 = true;
+            env = try std.mem.concat(arena, []const u8, &.{ env, &.{checkout.sha256_env} });
+            b.dropPushedSince(mark);
+            continue;
+        }
         const said = if (ran.silent) stopped else if (ended.failure.len > 0) ended.failure else out.text.items;
         const again = try retry.plan(arena, try std.fmt.allocPrint(arena, "{s}@{s}", .{ f.repo, f.ref_label }), said, ran.silent or fetch_retry.transientText(said));
         b.dropPushedSince(mark);
@@ -7997,14 +8005,14 @@ test "the native checkout: the commit, its .git, and the checkout's fixed time" 
 /// A repository with a submodule that has a submodule: `o/r.git` holds `sub` (file `in-sub`), which
 /// holds `deep` (file `in-deep`), all at file:// URLs under the returned root, which the job's
 /// sandbox sees at the same path (`cfg.binds`). Null when git is missing.
-fn submoduleRepos(arena: Allocator, cfg: *Config, tmp: *std.testing.TmpDir) !?struct {
+fn submoduleRepos(arena: Allocator, cfg: *Config, tmp: *std.testing.TmpDir, hash: []const u8) !?struct {
     root: []const u8,
     sha: []const u8,
 } {
     const io = std.testing.io;
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const g = "git -c user.name=t -c user.email=t@t -c protocol.file.allow=always";
-    const make = try std.fmt.allocPrint(arena, "set -e; cd '{[r]s}'; " ++
+    const make = try std.fmt.allocPrint(arena, "set -e; export GIT_DEFAULT_HASH={[h]s}; cd '{[r]s}'; " ++
         "for n in deep sub r; do git init -q -b main --bare o/$n.git; git init -q -b main src-$n; done; " ++
         "cd src-deep; echo in-deep > in-deep; git add .; {[g]s} commit -q -m deep; " ++
         "git push -q ../o/deep.git HEAD:refs/heads/main; cd ../src-sub; echo in-sub > in-sub; " ++
@@ -8014,6 +8022,7 @@ fn submoduleRepos(arena: Allocator, cfg: *Config, tmp: *std.testing.TmpDir) !?st
         "{[g]s} commit -q -m r; git push -q ../o/r.git HEAD:refs/heads/main", .{
         .r = root,
         .g = g,
+        .h = hash,
     });
     const made = std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", make } }) catch return null;
     if (made.term != .exited or made.term.exited != 0) {
@@ -8046,7 +8055,7 @@ test "the native checkout's submodules: `true` the first level, `recursive` all,
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg = try testConfig(arena, &tmp);
-    const repos = (try submoduleRepos(arena, &cfg, &tmp)) orelse
+    const repos = (try submoduleRepos(arena, &cfg, &tmp, "sha1")) orelse
         return skip(false, "git is not installed");
 
     // What actions/checkout leaves for each: the submodule's files and its own submodule's.
@@ -8092,6 +8101,47 @@ test "the native checkout's submodules: `true` the first level, `recursive` all,
     }
 }
 
+test "the native checkout of a SHA-256 repository: by its commit and by a branch, with submodules and tags" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var c = try cachedConfig(arena, &tmp);
+    const repos = (try submoduleRepos(arena, &c.cfg, &tmp, "sha256")) orelse
+        return skip(false, "git is not installed");
+    try std.testing.expectEqual(@as(usize, 64), repos.sha.len);
+    const Case = struct { ref: ?[]const u8, with: []const job_mod.Input = &.{}, deep: []const u8 = "no", replayed: usize };
+    const cases = [_]Case{
+        .{ .ref = null, .replayed = 2 },
+        .{ .ref = repos.sha, .with = &.{.{ .name = "fetch-depth", .value = .{ .lit = "0" } }}, .replayed = 2 },
+        .{ .ref = "main", .replayed = 0 },
+        .{ .ref = "main", .with = &.{.{ .name = "submodules", .value = .{ .lit = "recursive" } }}, .deep = "yes", .replayed = 0 },
+    };
+    const check = testStep("echo format=$(git rev-parse --show-object-format) head=$(git rev-parse HEAD) " ++
+        "deep=$(test -f sub/deep/in-deep && echo yes || echo no) status=$(git status --porcelain | wc -l)");
+    for (cases, 0..) |case, i| {
+        var co = testStep("");
+        co.name = "checkout";
+        const ref: []const job_mod.Input = if (case.ref) |r| &.{.{ .name = "ref", .value = .{ .lit = r } }} else &.{};
+        co.action = .{ .checkout = try std.mem.concat(arena, job_mod.Input, &.{ ref, case.with }) };
+        var job = testJob(&.{ co, check });
+        job.github.server_url = try std.fmt.allocPrint(arena, "file://{s}", .{repos.root});
+        job.github.sha = repos.sha;
+        job.env = &file_repos_env;
+        const want = try std.fmt.allocPrint(arena, "format=sha256 head={s} deep={s} status=0", .{ repos.sha, case.deep });
+        for ([_][]const u8{ "a", "b" }) |run| {
+            const got = try runCached(arena, c.cfg, job, try std.fmt.allocPrint(arena, "{s}{d}", .{ run, i }));
+            errdefer std.debug.print("case {d}{s}, wanted {s}:\n{s}\n", .{ i, run, want, got.text });
+            try expectSucceeded(got);
+            try std.testing.expect(std.mem.indexOf(u8, got.text, want) != null);
+            // A commit's checkout is replayed; a branch's never is.
+            if (run[0] == 'b' and case.replayed > 0)
+                try std.testing.expectEqual(case.replayed, std.mem.count(u8, got.text, native_reused_note));
+        }
+    }
+}
+
 test "native step cache: a checkout with submodules never replays one without, or with fewer" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -8099,7 +8149,7 @@ test "native step cache: a checkout with submodules never replays one without, o
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var c = try cachedConfig(arena, &tmp);
-    const repos = (try submoduleRepos(arena, &c.cfg, &tmp)) orelse
+    const repos = (try submoduleRepos(arena, &c.cfg, &tmp, "sha1")) orelse
         return skip(false, "git is not installed");
 
     // The same commit three ways, each leaving something else: each runs its checkout once and
@@ -8139,7 +8189,7 @@ test "native step cache: a checkout with submodules and tags is fetched again, n
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var c = try cachedConfig(arena, &tmp);
-    const repos = (try submoduleRepos(arena, &c.cfg, &tmp)) orelse
+    const repos = (try submoduleRepos(arena, &c.cfg, &tmp, "sha1")) orelse
         return skip(false, "git is not installed");
 
     // A submodule's tags move with the commit staying, and the key has only the top repository's.

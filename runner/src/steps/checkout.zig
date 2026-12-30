@@ -11,11 +11,36 @@ const Allocator = std.mem.Allocator;
 
 // --- checkout resolution ---
 
-/// Whether `s` is a full 40-digit hexadecimal commit id.
+/// Whether `s` is a full hexadecimal commit id: 40 digits (SHA-1) or 64 (SHA-256).
 pub fn isSha(s: []const u8) bool {
-    if (s.len != 40) return false;
+    if (s.len != 40 and s.len != 64) return false;
     for (s) |c| if (!std.ascii.isHex(c)) return false;
     return true;
+}
+
+/// Makes the fetch's `git init` a SHA-256 repository. In the environment, not the script, which is
+/// the step's key.
+pub const sha256_env = "GIT_DEFAULT_HASH=sha256";
+
+/// Whether `ref` can only be a SHA-256 repository's commit.
+pub fn isSha256(ref: []const u8) bool {
+    return ref.len == 64 and isSha(ref);
+}
+
+/// Whether git's message says the remote is a SHA-256 repository and the local one is not: a branch
+/// or a tag does not tell which before the fetch.
+pub fn remoteIsSha256(said: []const u8) bool {
+    return std.mem.indexOf(u8, said, "mismatched algorithms: client sha1; server sha256") != null;
+}
+
+test "a commit id is 40 or 64 hexadecimal digits" {
+    const t = std.testing;
+    const a: [65]u8 = @splat('a');
+    try t.expect(isSha(a[0..40]) and !isSha256(a[0..40]));
+    try t.expect(isSha(a[0..64]) and isSha256(a[0..64]));
+    for ([_]usize{ 0, 39, 41, 63, 65 }) |len| try t.expect(!isSha(a[0..len]));
+    const g: [64]u8 = @splat('g');
+    try t.expect(!isSha(&g));
 }
 
 /// The time checked-out files get: 2000-01-01 00:00 UTC (see `query`).
