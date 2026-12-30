@@ -133,6 +133,18 @@ const Host = struct {
             if (e == error.OutOfMemory) error.OutOfMemory else null;
     }
 
+    /// The rule an earlier `setup` added here, brought up to date when it does not let Incus through.
+    fn openFirewall(h: Host) !bool {
+        const s = h.s;
+        const now = Io.Dir.cwd().readFileAlloc(s.io, setup.firewall_path, s.arena, .limited(64 << 10)) catch |e|
+            return e == error.FileNotFound;
+        if (std.mem.indexOf(u8, now, "incusbr0") != null) return true;
+        try s.say("Letting Incus's network through the firewall rule setup added before...", .{});
+        try Io.Dir.cwd().deleteFile(s.io, setup.firewall_path);
+        try s.write(setup.firewall_path, setup.firewall_unit, .fromMode(0o644));
+        return s.runs(&.{ "systemctl", "daemon-reload" }) and s.runs(&.{ "systemctl", "restart", "zig-runner-firewall.service" });
+    }
+
     /// Ubuntu's image in Incus's store: downloaded once, and checked against Ubuntu's own sums.
     /// Why not, or null.
     fn fetchImage(h: Host) !?[]const u8 {
@@ -268,6 +280,8 @@ pub fn main(s: setup.Setup, o: setup.Options, target: setup.Target, sudo_user: ?
     const token = if (o.token.len > 0) o.token else try s.findToken(target, sudo_user) orelse return s.stop(.config, "no token was given", .{});
     if (!setup.validToken(token)) return s.stop(.config, "that is not a token", .{});
 
+    if (!try h.openFirewall()) return s.stop(.native, "the firewall rule an earlier setup added blocks virtual machines, and could " ++
+        "not be updated: systemctl status zig-runner-firewall says why", .{});
     if (try h.fetchImage()) |why| return s.stop(.native, "Ubuntu's image could not be had: {s}", .{why});
     try s.say("Making the virtual machine {s} ({s} CPUs, {d} MiB)...", .{ machine, cpus, memory });
     const made = try h.run(&.{
