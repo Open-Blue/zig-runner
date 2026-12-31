@@ -24,7 +24,7 @@ done
 for ((run = 0; run < runs; run++)); do
 	for ((k = 0; k < ${#names[@]}; k++)); do
 		name=${names[(run + k) % ${#names[@]}]}
-		"$scratch/$name/bin/hotbench" "$rounds" "$@" ../.github/workflows/test.yml ../.github/workflows/release.yml |
+		"$scratch/$name/bin/hotbench" "$rounds" "$@" ../.github/workflows/analysis.yml ../.github/workflows/release.yml |
 			grep -v '^#' | sed "s/^/$name\t/" >>"$scratch/rounds.tsv"
 	done
 done
